@@ -208,7 +208,7 @@ impl Kind {
 
     /// Its index in [`Kind::ALL`].
     pub fn index(self) -> usize {
-        self as usize - 1
+        usize::from(self.wire_byte()) - 1
     }
 
     pub fn name(self) -> &'static str {
@@ -298,7 +298,10 @@ impl Name {
             Kind::FileItems => Some(self),
             Kind::Units if self == Name::units() => Some(Name::file(b"Cargo.toml")),
             Kind::Units => Some(Name { kind: Kind::FileItems, subject: self.subject }),
-            _ => None,
+            Kind::UnitGraph | Kind::Fetch | Kind::ModuleScope | Kind::Group | Kind::Expansion
+            | Kind::Signature | Kind::ImplBucket | Kind::BodyCheck | Kind::Code | Kind::Test
+            | Kind::CrateScope | Kind::MacroModule | Kind::Surface | Kind::Owners | Kind::Script
+            | Kind::Links | Kind::Native | Kind::Given | Kind::Lint => None,
         }
     }
 
@@ -508,7 +511,47 @@ pub fn digest(domain: &'static str, bytes: &[u8]) -> ContentId {
 
 #[cfg(test)]
 mod tests {
-    use super::Kind;
+    use super::*;
+    use crate::cells::{Cell, CellRead};
+
+    #[test]
+    fn cache_keys_match_their_wire_preimages() {
+        let tool = Tool(ContentId([1; 32]));
+        let name = Name::new(Kind::BodyCheck, ContentId([2; 32]));
+        let source = ContentId([3; 32]);
+        let mut task = [1u8; 97];
+        task[32] = 10; // BodyCheck
+        task[33..65].copy_from_slice(&name.subject.0);
+        task[65..].copy_from_slice(&source.0);
+        let key = task_key(tool, name, &source);
+        assert_eq!(key, Key(ContentId::of(TASK_DOMAIN, &task)));
+
+        let reads = [(name, source)];
+        let mut value = [0u8; 179];
+        value[..32].copy_from_slice(&key.0.0);
+        value[32..97].copy_from_slice(&task[32..]);
+        let whole = Key(ContentId::of(VALUE_DOMAIN, &value[..97]));
+        assert_eq!(value_key(key, &reads), whole);
+        assert_eq!(value_key_with_cells(key, &reads, &[]), whole);
+
+        let mut facts = [0u8; 73];
+        facts[..8].copy_from_slice(&1u64.to_le_bytes());
+        facts[8..].copy_from_slice(&task[32..]);
+        assert_eq!(facts_digest(&reads), ContentId::of(FACTS_DOMAIN, &facts));
+
+        let cell = CellRead {
+            name: Name::new(Kind::ImplBucket, ContentId([4; 32])),
+            cell: Cell([5; 16]),
+            saw: ContentId([6; 32]),
+        };
+        assert_eq!(Kind::from_wire_byte(0xCE), None);
+        value[97] = 0xCE;
+        value[98] = 9; // ImplBucket
+        value[99..131].copy_from_slice(&cell.name.subject.0);
+        value[131..147].copy_from_slice(&cell.cell.0);
+        value[147..].copy_from_slice(&cell.saw.0);
+        assert_eq!(value_key_with_cells(key, &reads, &[cell]), Key(ContentId::of(VALUE_DOMAIN, &value)));
+    }
 
     #[test]
     fn kind_wire_bytes_are_dense_and_round_trip() {
@@ -520,6 +563,8 @@ mod tests {
             assert_eq!(Kind::from_wire_byte(byte), Some(kind));
             assert_eq!(Kind::from_u8(byte), Some(kind));
         }
+        // Name's derived Ord and wire comparisons must agree even across kind boundaries.
+        assert!(Kind::ALL.windows(2).all(|pair| pair[0] < pair[1]));
 
         for byte in 0u8..=255 {
             let decoded = Kind::from_wire_byte(byte);

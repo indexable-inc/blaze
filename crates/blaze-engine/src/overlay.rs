@@ -215,12 +215,10 @@ impl CellDelta {
     /// `mask` so a genuinely affected reader can be missed and caught by the oracle.
     #[inline]
     pub(crate) const fn with_plant(self, plant: Plant) -> Self {
-        match (self.mask, plant) {
-            (Some(bits), Plant::DropBloomBit) => Self {
-                id: self.id,
-                mask: Some(bits & bits.wrapping_sub(1)),
-            },
-            _ => self,
+        if let (Some(bits), Plant::DropBloomBit) = (self.mask, plant) {
+            Self { id: self.id, mask: Some(bits & bits.wrapping_sub(1)) }
+        } else {
+            self
         }
     }
 }
@@ -459,11 +457,11 @@ impl<'a> ReadAudit<'a> {
             if row_exists(&id.of) || before.rows.contains_key(&id.of) {
                 continue;
             }
-            if cell.is_some() != before.cells.contains_key(id)
-                && let Some(readers) = before.readers.get(id)
-            {
-                for &reader in readers.iter() {
-                    self.membership(reader, *id, cell.is_none());
+            if cell.is_some() != before.cells.contains_key(id) {
+                if let Some(readers) = before.readers.get(id) {
+                    for &reader in readers.iter() {
+                        self.membership(reader, *id, cell.is_none());
+                    }
                 }
             }
         }
@@ -496,7 +494,7 @@ impl<'a> ReadAudit<'a> {
         for (id, edits) in work.readers.iter() {
             let row_exists = match last_of {
                 Some((prev, exists)) if prev == id.of => exists,
-                _ => {
+                Some(_) | None => {
                     let exists = work.rows.get(&id.of).is_some_and(Option::is_some);
                     last_of = Some((id.of, exists));
                     exists
@@ -518,7 +516,7 @@ impl<'a> ReadAudit<'a> {
 impl<'a> Answer<'a> {
     /// Retain writes above immutable pages. If the caller drives a second request from
     /// the folded view before saving it, keep both requests relative to the same root.
-    fn keep_work(&mut self, mut next: Work<'a>) {
+    fn keep_work(&mut self, mut next: Work<'a>) -> Result<(), EngineError> {
         self.serial = next.serial;
         for (&name, &with) in next.findings.iter() {
             if with {
@@ -529,7 +527,7 @@ impl<'a> Answer<'a> {
         }
         let Some(mut prior) = self.work.take() else {
             self.work = Some(next);
-            return;
+            return Ok(());
         };
         prior.serial = next.serial;
         // A later row supersedes earlier filter writes even when its edge
@@ -558,9 +556,10 @@ impl<'a> Answer<'a> {
         prior.cells.finish_order();
         // Keep the newest membership for an edge across requests. Each column is
         // sorted and contains each (cell,reader) at most once.
-        prior.readers = ReaderEdits::merge_newer(prior.readers, next.readers, next.alloc);
+        prior.readers = ReaderEdits::try_merge_newer(prior.readers, next.readers, next.alloc)?;
         prior.reader_blooms.append(&mut next.reader_blooms);
         self.work = Some(prior);
+        Ok(())
     }
 
     /// Attach the proof from the writer's authenticated record to the decoded answer
@@ -861,7 +860,7 @@ impl<'a> Fold<'a> for Answer<'a> {
         if self.stored.is_some() {
             let audited = self.read_audit.take().transpose()?.is_some();
             let alloc = work.alloc;
-            self.keep_work(work);
+            self.keep_work(work)?;
             if audited {
                 self.read_audit = Some(Ok(ReadAudit::from_pages(&self, alloc)?));
             }
@@ -1054,12 +1053,13 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
                     out.push(id.of);
                 }
             }
-        } else if let Some(task) = self.last.task(&name)
-            && self.last_facts(task)?.is_some()
-            && let Some(cells) = self.last.reads(task)
-        {
-            for cell in cells {
-                out.push(self.id_of(cell, name)?.of);
+        } else if let Some(task) = self.last.task(&name) {
+            if self.last_facts(task)?.is_some() {
+                if let Some(cells) = self.last.reads(task) {
+                    for cell in cells {
+                        out.push(self.id_of(cell, name)?.of);
+                    }
+                }
             }
         }
         out.sort_unstable();
@@ -1134,9 +1134,11 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
         } else {
             false
         };
-        if !has_seen && let Some(cells) = self.last.reads(task) {
-            for cell in cells {
-                reads.push(self.id_of(cell, name)?);
+        if !has_seen {
+            if let Some(cells) = self.last.reads(task) {
+                for cell in cells {
+                    reads.push(self.id_of(cell, name)?);
+                }
             }
         }
         let mut defines = Vec::new_in(alloc);
@@ -1199,10 +1201,10 @@ impl<'a, L: LastAnswer> Overlay<'a, L> {
     /// counts (the module's "Stale counts").
     pub fn put_row(&mut self, name: Name, row: Row<'a>) {
         for (id, seen) in row.reads.iter() {
-            if self.stale.contains_key(id) && *seen != self.digest(id)
-                && let Some(count) = self.stale.get_mut(id)
-            {
-                *count += 1;
+            if self.stale.contains_key(id) && *seen != self.digest(id) {
+                if let Some(count) = self.stale.get_mut(id) {
+                    *count += 1;
+                }
             }
         }
         self.work.rows.insert(name, Some(row));

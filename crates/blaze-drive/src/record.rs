@@ -371,7 +371,12 @@ fn open_in<'a>(bytes: &'a [u8], payload: Option<&'a [u8]>) -> Result<Stored<'a>,
                 if tag > 2 {
                     return Err(r.error(WireWhy::Tag(tag)));
                 }
-                r.id()?;
+                let id = r.id()?;
+                // A file uses only the edition byte. Reject alternate encodings
+                // before WholeView::parts discards the rest of this field.
+                if tag == 1 && id.0[1..].iter().any(|&byte| byte != 0) {
+                    return Err(r.error(WireWhy::Pad));
+                }
                 r.u32().map(|_| ())
             })?;
             let npaths = r.count(PATH_LEAST)?;
@@ -544,6 +549,26 @@ impl<'a> Iterator for Findings<'a> {
 #[cfg(test)]
 mod head_tests {
     use super::*;
+
+    #[test]
+    fn file_part_requires_zero_padding_after_edition() {
+        let heap = blaze_own::testing::heap();
+        let name = Name::units();
+        let part = Part { name, locate: Locate::File { edition: DATA_FILE }, place: 0 };
+        let listed = Listed { parts: &[part], paths: &[], findings: &[] };
+        let zero = ContentId([0; 32]);
+        let head = write_listed_head(name, zero, zero, &[], &listed, 0, heap.alloc());
+        let Ok(Stored::Whole(record)) = open(&head) else { panic!("expected whole record") };
+        assert!(record.parts().eq([part]));
+        let mut bytes = [0u8; 256];
+        let bytes = &mut bytes[..head.len()];
+        bytes.copy_from_slice(head.as_slice());
+        // The empty lists and payload length after this file part are all zero.
+        let edition = bytes.iter().rposition(|&byte| byte == DATA_FILE).expect("file edition");
+        bytes[edition + 31] = 1;
+        assert!(matches!(open(bytes), Err(err) if err.why == WireWhy::Pad));
+        assert!(matches!(open_parts(bytes, &[]), Err(err) if err.why == WireWhy::Pad));
+    }
 
     #[test]
     fn shape_retains_read_names_and_cell_keys() {

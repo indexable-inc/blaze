@@ -42,6 +42,19 @@ pub(super) fn claim(row: &Row<'_>, file: Name, owed: bool) -> Option<Claim> {
     (!owed && row.file == file).then_some(Claim { key: row.key, phase: row.phase, source: row.source })
 }
 
+fn file_record<'a>(file: Name, bits: u8, count: usize, alloc: SharedAlloc<'a>) -> Result<SVec<'a, u8>, PagesError> {
+    let overflow = || PagesError::Total { page: content_page_of(file, bits), field: "file members" };
+    let wire_count = u32::try_from(count).map_err(|_| overflow())?;
+    let capacity = count.checked_mul(FILE_MEMBER)
+        .and_then(|n| n.checked_add(NAME + 4))
+        .filter(|&n| isize::try_from(n).is_ok())
+        .ok_or_else(overflow)?;
+    let mut record = SVec::with_capacity_in(capacity, alloc);
+    put_name(&mut record, file);
+    record.extend_from_slice(&wire_count.to_le_bytes());
+    Ok(record)
+}
+
 pub(super) fn put_member(bytes: &mut SVec<'_, u8>, name: Name, claim: Option<Claim>) {
     put_name(bytes, name);
     bytes.push(u8::from(claim.is_some()));
@@ -102,7 +115,7 @@ pub(super) fn empty_directory(alloc: SharedAlloc<'_>) -> Root<'_> {
     }
 }
 
-pub(super) fn directory<'a>(kept: &Kept<'_>, alloc: SharedAlloc<'a>) -> Root<'a> {
+pub(super) fn directory<'a>(kept: &Kept<'_>, alloc: SharedAlloc<'a>) -> Result<Root<'a>, PagesError> {
     let answer = &kept.answer;
     let mut root = empty_directory(alloc);
     root.owed_cells.extend(answer.owed_cells.iter().map(|(&id, &at)| (id, at)));
@@ -111,12 +124,13 @@ pub(super) fn directory<'a>(kept: &Kept<'_>, alloc: SharedAlloc<'a>) -> Root<'a>
         if row.phase.stage == Stage::Units {
             root.units.push(name);
         }
-        root.outlines += u32::from(row.phase.stage == Stage::Outlines);
+        root.outlines = root.outlines.checked_add(u32::from(row.phase.stage == Stage::Outlines))
+            .ok_or(PagesError::Total { page: ROOT_PAGE, field: "outline count" })?;
         if row.failed || row.findings > 0 {
             root.findings.insert(name, row.findings);
         }
     }
-    root
+    Ok(root)
 }
 
 pub(super) fn encode_radix_shard<'a>(bits: u8, shard: u32, keys: &[Key], alloc: SharedAlloc<'a>) -> Option<(Key, SVec<'a, u8>)> {
@@ -333,7 +347,7 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
                 }
                 (None, Some(&(&dn, &dd))) => {
                     delta.next();
-                    if let Some(d) = dd && predicate(dn) {
+                    if let Some(d) = dd.filter(|_| predicate(dn)) {
                         visit(dn, d);
                     }
                 }
@@ -346,14 +360,14 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
                     }
                     core::cmp::Ordering::Greater => {
                         delta.next();
-                        if let Some(d) = dd && predicate(dn) {
+                        if let Some(d) = dd.filter(|_| predicate(dn)) {
                             visit(dn, d);
                         }
                     }
                     core::cmp::Ordering::Equal => {
                         base.next();
                         delta.next();
-                        if let Some(d) = dd && predicate(dn) {
+                        if let Some(d) = dd.filter(|_| predicate(dn)) {
                             visit(dn, d);
                         }
                     }
@@ -377,7 +391,7 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
                 }
                 (None, Some(&(&dn, &dp))) => {
                     delta.next();
-                    if let Some(p) = dp && self.has_file(&dn) {
+                    if let Some(p) = dp.filter(|_| self.has_file(&dn)) {
                         visit(dn, p);
                     }
                 }
@@ -390,14 +404,14 @@ impl<'l, 'a> DirOverlay<'l, 'a> {
                     }
                     core::cmp::Ordering::Greater => {
                         delta.next();
-                        if let Some(p) = dp && self.has_file(&dn) {
+                        if let Some(p) = dp.filter(|_| self.has_file(&dn)) {
                             visit(dn, p);
                         }
                     }
                     core::cmp::Ordering::Equal => {
                         base.next();
                         delta.next();
-                        if let Some(p) = dp && self.has_file(&dn) {
+                        if let Some(p) = dp.filter(|_| self.has_file(&dn)) {
                             visit(dn, p);
                         }
                     }
@@ -1660,13 +1674,13 @@ fn merge_one_reader_ids<'a>(
                 if tasks.name_of(tid).is_none() {
                     continue;
                 }
-                while let Some(&(etid, add)) = edit_slice.get(ei) && etid < tid {
+                while let Some(&(etid, add)) = edit_slice.get(ei).filter(|edit| edit.0 < tid) {
                     ei += 1;
                     if add {
                         push_id(etid, None, &mut scratch.out_ids, &mut scratch.out_blooms);
                     }
                 }
-                if let Some(&(etid, add)) = edit_slice.get(ei) && etid == tid {
+                if let Some(&(etid, add)) = edit_slice.get(ei).filter(|edit| edit.0 == tid) {
                     ei += 1;
                     if add {
                         push_id(etid, old_b, &mut scratch.out_ids, &mut scratch.out_blooms);
@@ -1689,13 +1703,13 @@ fn merge_one_reader_ids<'a>(
             }
             scratch.fallback_old_ids.sort_unstable_by_key(|&(tid, _)| tid);
             for &(tid, old_b) in scratch.fallback_old_ids.iter() {
-                while let Some(&(etid, add)) = edit_slice.get(ei) && etid < tid {
+                while let Some(&(etid, add)) = edit_slice.get(ei).filter(|edit| edit.0 < tid) {
                     ei += 1;
                     if add {
                         push_id(etid, None, &mut scratch.out_ids, &mut scratch.out_blooms);
                     }
                 }
-                if let Some(&(etid, add)) = edit_slice.get(ei) && etid == tid {
+                if let Some(&(etid, add)) = edit_slice.get(ei).filter(|edit| edit.0 == tid) {
                     ei += 1;
                     if add {
                         push_id(etid, old_b, &mut scratch.out_ids, &mut scratch.out_blooms);
@@ -1891,18 +1905,19 @@ where
         let count = replacement
             .and_then(|s| s.as_ref())
             .map_or(old_members.len() / bep7::FILE_MEMBER_V7, |names| names.len());
-        let mut record = SVec::with_capacity_in(NAME + 4 + count * FILE_MEMBER, alloc);
-        put_name(&mut record, file);
-        put_u32(&mut record, count);
+        let mut record = file_record(file, last.bits, count, alloc)?;
         let mut all_stand = true;
         let mut member = |name: Name| -> Result<(), PagesError> {
             if !work.rows.contains_key(&name)
                 && last.owed_tasks.get(&name) == work.owed_tasks.get(&name)
-                && let Some(base_page) = base
-                && let Some(saved) = base_page.member_v7(old_members, name, None)
             {
-                all_stand &= bep7::write_flat_file_member_from_v7(base_page.dicts(), None, saved, &mut record);
-                return Ok(());
+                if let Some(base_page) = base {
+                    if let Some(saved) = base_page.member_v7(old_members, name, None) {
+                        all_stand &= bep7::write_flat_file_member_from_v7(base_page.dicts(), None, saved, &mut record)
+                            .map_err(|count| PagesError::Count { page: content_page_of(file, last.bits), count })?;
+                        return Ok(());
+                    }
+                }
             }
             let claim = if work.owed_tasks.contains_key(&name) {
                 None
@@ -1983,14 +1998,12 @@ where
     total = total.saturating_add(u64::try_from((bep7::RECORD_V7 + ID) * (kept_old_records + new_records)).unwrap_or(u64::MAX));
     let mut old_reader_iter = old_readers.iter().peekable();
     for (id, changes) in work.readers.iter() {
-        while let Some(&&(ok, _, ob)) = old_reader_iter.peek() && ok < id {
+        while let Some(&(_, _, ob)) = old_reader_iter.next_if(|entry| entry.0 < id) {
             total = total.saturating_add(u64::try_from(ob.len()).unwrap_or(u64::MAX));
-            old_reader_iter.next();
         }
         let mut old_count = 0usize;
-        if let Some(&&(ok, _, ob)) = old_reader_iter.peek() && ok == id {
+        if let Some(&(_, _, ob)) = old_reader_iter.next_if(|entry| entry.0 == id) {
             old_count = usize::try_from(view::word(ob.get(4..).unwrap_or(&[]))).unwrap_or(0);
-            old_reader_iter.next();
         }
         let adds = changes.iter().filter(|&(_, add)| add).count();
         let removes = changes.iter().filter(|&(_, add)| !add).count();
@@ -2020,19 +2033,13 @@ where
     {
         let mut updates = work.rows.iter().peekable();
         for &(k, page, old_bytes) in old_rows.iter() {
-            while let Some(&(&name, val)) = updates.peek() && named(name) < k {
-                updates.next();
-                if let Some(row) = val
-                    && let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(name, new_bits)).unwrap_or(0))
-                {
+            while let Some((&name, val)) = updates.next_if(|entry| named(*entry.0) < k) {
+                if let (Some(row), Some(buf)) = (val, bufs.get_mut(usize::try_from(content_page_of(name, new_bits)).unwrap_or(0))) {
                     buf.push_source(ROWS, EntrySource::RowRef { name, row, blooms: row_blooms });
                 }
             }
-            if let Some(&(&name, val)) = updates.peek() && named(name) == k {
-                updates.next();
-                if let Some(row) = val
-                    && let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(name, new_bits)).unwrap_or(0))
-                {
+            if let Some((&name, val)) = updates.next_if(|entry| named(*entry.0) == k) {
+                if let (Some(row), Some(buf)) = (val, bufs.get_mut(usize::try_from(content_page_of(name, new_bits)).unwrap_or(0))) {
                     buf.push_source(ROWS, EntrySource::RowRef { name, row, blooms: row_blooms });
                 }
             } else if let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(k.of, new_bits)).unwrap_or(0)) {
@@ -2040,9 +2047,7 @@ where
             }
         }
         for (&name, val) in updates {
-            if let Some(row) = val
-                && let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(name, new_bits)).unwrap_or(0))
-            {
+            if let (Some(row), Some(buf)) = (val, bufs.get_mut(usize::try_from(content_page_of(name, new_bits)).unwrap_or(0))) {
                 buf.push_source(ROWS, EntrySource::RowRef { name, row, blooms: row_blooms });
             }
         }
@@ -2052,19 +2057,13 @@ where
     {
         let mut updates = work.cells.iter().peekable();
         for &(k, page, old_bytes) in old_cells.iter() {
-            while let Some(&(&id, val)) = updates.peek() && id < k {
-                updates.next();
-                if let Some((digest, moved)) = val
-                    && let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(id.of, new_bits)).unwrap_or(0))
-                {
+            while let Some((&id, val)) = updates.next_if(|entry| *entry.0 < k) {
+                if let (Some((digest, moved)), Some(buf)) = (val, bufs.get_mut(usize::try_from(content_page_of(id.of, new_bits)).unwrap_or(0))) {
                     buf.push_source(CELLS, EntrySource::CellVal { id, digest: *digest, moved: *moved });
                 }
             }
-            if let Some(&(&id, val)) = updates.peek() && id == k {
-                updates.next();
-                if let Some((digest, moved)) = val
-                    && let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(id.of, new_bits)).unwrap_or(0))
-                {
+            if let Some((&id, val)) = updates.next_if(|entry| *entry.0 == k) {
+                if let (Some((digest, moved)), Some(buf)) = (val, bufs.get_mut(usize::try_from(content_page_of(id.of, new_bits)).unwrap_or(0))) {
                     buf.push_source(CELLS, EntrySource::CellVal { id, digest: *digest, moved: *moved });
                 }
             } else if let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(k.of, new_bits)).unwrap_or(0)) {
@@ -2072,9 +2071,7 @@ where
             }
         }
         for (&id, val) in updates {
-            if let Some((digest, moved)) = val
-                && let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(id.of, new_bits)).unwrap_or(0))
-            {
+            if let (Some((digest, moved)), Some(buf)) = (val, bufs.get_mut(usize::try_from(content_page_of(id.of, new_bits)).unwrap_or(0))) {
                 buf.push_source(CELLS, EntrySource::CellVal { id, digest: *digest, moved: *moved });
             }
         }
@@ -2096,19 +2093,13 @@ where
     {
         let mut updates = file_updates.iter().peekable();
         for &(k, page, old_bytes) in old_files.iter() {
-            while let Some(&(&uk, val)) = updates.peek() && uk < k {
-                updates.next();
-                if let Some(rec) = val
-                    && let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(uk.of, new_bits)).unwrap_or(0))
-                {
+            while let Some((&uk, val)) = updates.next_if(|entry| *entry.0 < k) {
+                if let (Some(rec), Some(buf)) = (val, bufs.get_mut(usize::try_from(content_page_of(uk.of, new_bits)).unwrap_or(0))) {
                     buf.push_source(FILES, EntrySource::FileFlat(rec.as_slice()));
                 }
             }
-            if let Some(&(&uk, val)) = updates.peek() && uk == k {
-                updates.next();
-                if let Some(rec) = val
-                    && let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(uk.of, new_bits)).unwrap_or(0))
-                {
+            if let Some((&uk, val)) = updates.next_if(|entry| *entry.0 == k) {
+                if let (Some(rec), Some(buf)) = (val, bufs.get_mut(usize::try_from(content_page_of(uk.of, new_bits)).unwrap_or(0))) {
                     buf.push_source(FILES, EntrySource::FileFlat(rec.as_slice()));
                 }
             } else if let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(k.of, new_bits)).unwrap_or(0)) {
@@ -2116,9 +2107,7 @@ where
             }
         }
         for (&uk, val) in updates {
-            if let Some(rec) = val
-                && let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(uk.of, new_bits)).unwrap_or(0))
-            {
+            if let (Some(rec), Some(buf)) = (val, bufs.get_mut(usize::try_from(content_page_of(uk.of, new_bits)).unwrap_or(0))) {
                 buf.push_source(FILES, EntrySource::FileFlat(rec.as_slice()));
             }
         }
@@ -2128,19 +2117,13 @@ where
     {
         let mut updates = cause_updates.iter().peekable();
         for &(k, page, old_bytes) in old_causes.iter() {
-            while let Some(&(&uk, val)) = updates.peek() && uk < k {
-                updates.next();
-                if let Some((serial, cause)) = val
-                    && let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(uk.of, new_bits)).unwrap_or(0))
-                {
+            while let Some((&uk, val)) = updates.next_if(|entry| *entry.0 < k) {
+                if let (Some((serial, cause)), Some(buf)) = (val, bufs.get_mut(usize::try_from(content_page_of(uk.of, new_bits)).unwrap_or(0))) {
                     buf.push_source(CAUSES, EntrySource::CauseVal { name: uk.of, serial: *serial, cause: *cause });
                 }
             }
-            if let Some(&(&uk, val)) = updates.peek() && uk == k {
-                updates.next();
-                if let Some((serial, cause)) = val
-                    && let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(uk.of, new_bits)).unwrap_or(0))
-                {
+            if let Some((&uk, val)) = updates.next_if(|entry| *entry.0 == k) {
+                if let (Some((serial, cause)), Some(buf)) = (val, bufs.get_mut(usize::try_from(content_page_of(uk.of, new_bits)).unwrap_or(0))) {
                     buf.push_source(CAUSES, EntrySource::CauseVal { name: uk.of, serial: *serial, cause: *cause });
                 }
             } else if let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(k.of, new_bits)).unwrap_or(0)) {
@@ -2148,9 +2131,7 @@ where
             }
         }
         for (&uk, val) in updates {
-            if let Some((serial, cause)) = val
-                && let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(uk.of, new_bits)).unwrap_or(0))
-            {
+            if let (Some((serial, cause)), Some(buf)) = (val, bufs.get_mut(usize::try_from(content_page_of(uk.of, new_bits)).unwrap_or(0))) {
                 buf.push_source(CAUSES, EntrySource::CauseVal { name: uk.of, serial: *serial, cause: *cause });
             }
         }
@@ -2160,19 +2141,13 @@ where
     {
         let mut updates = record_updates.iter().peekable();
         for &(k, page, old_bytes) in old_records.iter() {
-            while let Some(&(&uk, val)) = updates.peek() && uk < k {
-                updates.next();
-                if let Some(key) = val
-                    && let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(uk.of, new_bits)).unwrap_or(0))
-                {
+            while let Some((&uk, val)) = updates.next_if(|entry| *entry.0 < k) {
+                if let (Some(key), Some(buf)) = (val, bufs.get_mut(usize::try_from(content_page_of(uk.of, new_bits)).unwrap_or(0))) {
                     buf.push_source(RECORDS, EntrySource::RecordVal { name: uk.of, key: *key });
                 }
             }
-            if let Some(&(&uk, val)) = updates.peek() && uk == k {
-                updates.next();
-                if let Some(key) = val
-                    && let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(uk.of, new_bits)).unwrap_or(0))
-                {
+            if let Some((&uk, val)) = updates.next_if(|entry| *entry.0 == k) {
+                if let (Some(key), Some(buf)) = (val, bufs.get_mut(usize::try_from(content_page_of(uk.of, new_bits)).unwrap_or(0))) {
                     buf.push_source(RECORDS, EntrySource::RecordVal { name: uk.of, key: *key });
                 }
             } else if let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(k.of, new_bits)).unwrap_or(0)) {
@@ -2180,9 +2155,7 @@ where
             }
         }
         for (&uk, val) in updates {
-            if let Some(key) = val
-                && let Some(buf) = bufs.get_mut(usize::try_from(content_page_of(uk.of, new_bits)).unwrap_or(0))
-            {
+            if let (Some(key), Some(buf)) = (val, bufs.get_mut(usize::try_from(content_page_of(uk.of, new_bits)).unwrap_or(0))) {
                 buf.push_source(RECORDS, EntrySource::RecordVal { name: uk.of, key: *key });
             }
         }
@@ -2195,8 +2168,7 @@ where
     {
         let mut updates = work.readers.iter().peekable();
         for &(k, page, old_bytes) in old_readers.iter() {
-            while let Some(&(id, changes)) = updates.peek() && id < k {
-                updates.next();
+            while let Some((id, changes)) = updates.next_if(|entry| entry.0 < k) {
                 if let Some(span) =
                     merge_one_reader_names(id, None, Some(changes), blooms_opt, &mut reader_scratch, &mut merged_arena)
                 {
@@ -2251,6 +2223,7 @@ where
     let mut records = SVec::with_capacity_in(built.len(), alloc);
     let mut live_pages = 0u32;
     for one in built {
+        let one = one.result?;
         if one.changed {
             root.bytes = root
                 .bytes
@@ -2305,7 +2278,7 @@ fn merge_page<'a, A: Allocator + Copy>(
     index: u32,
     alloc: SharedAlloc<'a>,
     scratch: A,
-) -> (SVec<'a, u8>, SVec<'a, (Name, Key)>) {
+) -> Result<(SVec<'a, u8>, SVec<'a, (Name, Key)>), PagesError> {
     let edit_caps: [usize; SECTIONS] = [
         change.rows.len(),
         change.cells.len(),
@@ -2523,8 +2496,8 @@ fn merge_page<'a, A: Allocator + Copy>(
                 for bytes in bp.entries(READERS) {
                     let key = bp.entry_key(READERS, bytes);
                     while edits.peek().is_some_and(|item| *item.0 < key) {
-                        if let Some((&id, &cell_edits)) = edits.next()
-                            && let Some(span) = merge_one_reader_names(
+                        if let Some(span) = edits.next().and_then(|(&id, &cell_edits)| {
+                            merge_one_reader_names(
                                 id,
                                 None,
                                 cell_edits,
@@ -2532,15 +2505,15 @@ fn merge_page<'a, A: Allocator + Copy>(
                                 &mut reader_scratch,
                                 &mut merged_arena,
                             )
-                        {
+                        }) {
                             let slot = merged_spans.len();
                             merged_spans.push(span);
                             reader_slots.push(Ok(slot));
                         }
                     }
                     if edits.peek().is_some_and(|item| *item.0 == key) {
-                        if let Some((&id, &cell_edits)) = edits.next()
-                            && let Some(span) = merge_one_reader_names(
+                        if let Some(span) = edits.next().and_then(|(&id, &cell_edits)| {
+                            merge_one_reader_names(
                                 id,
                                 Some((bp, bytes)),
                                 cell_edits,
@@ -2548,7 +2521,7 @@ fn merge_page<'a, A: Allocator + Copy>(
                                 &mut reader_scratch,
                                 &mut merged_arena,
                             )
-                        {
+                        }) {
                             let slot = merged_spans.len();
                             merged_spans.push(span);
                             reader_slots.push(Ok(slot));
@@ -2594,7 +2567,7 @@ fn merge_page<'a, A: Allocator + Copy>(
     // Compact BEP9 mode: task sections are ordered strictly ascending by `TaskId(u32)`,
     // and cell sections (`CELLS`, `OWED_CELLS`, `READERS`) strictly ascending by `CellNo(u32)`!
     let Some(t) = tasks else {
-        return (SVec::new_in(alloc), SVec::new_in(alloc));
+        return Err(PagesError::Magic { page: index });
     };
     let task_key = |name: Name| -> u32 { t.id_of(name).map_or(u32::MAX, |id| id.0) };
     let cell_key = |id: CellId| -> u32 { t.cell_no_of(&id).map_or(u32::MAX, |cno| cno.0) };
@@ -2606,9 +2579,7 @@ fn merge_page<'a, A: Allocator + Copy>(
         if let Some(bp) = base {
             for bytes in bp.entries(ROWS) {
                 let tid = view::word(bytes);
-                if let Some(name) = t.name_of(TaskId(tid))
-                    && !change.rows.contains_key(&name)
-                {
+                if t.name_of(TaskId(tid)).is_some_and(|name| !change.rows.contains_key(&name)) {
                     order.push((tid, sec.len()));
                     sec.push(EntrySource::from_page(bp, bytes));
                 }
@@ -2628,9 +2599,7 @@ fn merge_page<'a, A: Allocator + Copy>(
         if let Some(bp) = base {
             for bytes in bp.entries(CELLS) {
                 let cno = view::word(bytes);
-                if let Some(cid) = t.cell_id_of(CellNo(cno))
-                    && !change.cells.contains_key(&cid)
-                {
+                if t.cell_id_of(CellNo(cno)).is_some_and(|cid| !change.cells.contains_key(&cid)) {
                     order.push((cno, sec.len()));
                     sec.push(EntrySource::from_page(bp, bytes));
                 }
@@ -2650,9 +2619,7 @@ fn merge_page<'a, A: Allocator + Copy>(
         if let Some(bp) = base {
             for bytes in bp.entries(OWED_CELLS) {
                 let cno = view::word(bytes);
-                if let Some(cid) = t.cell_id_of(CellNo(cno))
-                    && !change.owed_cells.contains_key(&cid)
-                {
+                if t.cell_id_of(CellNo(cno)).is_some_and(|cid| !change.owed_cells.contains_key(&cid)) {
                     order.push((cno, sec.len()));
                     sec.push(EntrySource::from_page(bp, bytes));
                 }
@@ -2672,9 +2639,7 @@ fn merge_page<'a, A: Allocator + Copy>(
         if let Some(bp) = base {
             for bytes in bp.entries(OWED_TASKS) {
                 let tid = view::word(bytes);
-                if let Some(name) = t.name_of(TaskId(tid))
-                    && !change.owed_tasks.contains_key(&name)
-                {
+                if t.name_of(TaskId(tid)).is_some_and(|name| !change.owed_tasks.contains_key(&name)) {
                     order.push((tid, sec.len()));
                     sec.push(EntrySource::from_page(bp, bytes));
                 }
@@ -2694,9 +2659,7 @@ fn merge_page<'a, A: Allocator + Copy>(
         if let Some(bp) = base {
             for bytes in bp.entries(FILES) {
                 let tid = view::word(bytes);
-                if let Some(name) = t.name_of(TaskId(tid))
-                    && !change.files.contains_key(&name)
-                {
+                if t.name_of(TaskId(tid)).is_some_and(|name| !change.files.contains_key(&name)) {
                     order.push((tid, sec.len()));
                     sec.push(EntrySource::from_page(bp, bytes));
                 }
@@ -2716,9 +2679,7 @@ fn merge_page<'a, A: Allocator + Copy>(
         if let Some(bp) = base {
             for bytes in bp.entries(CAUSES) {
                 let tid = view::word(bytes);
-                if let Some(name) = t.name_of(TaskId(tid))
-                    && !change.causes.contains_key(&name)
-                {
+                if t.name_of(TaskId(tid)).is_some_and(|name| !change.causes.contains_key(&name)) {
                     order.push((tid, sec.len()));
                     sec.push(EntrySource::from_page(bp, bytes));
                 }
@@ -2738,9 +2699,7 @@ fn merge_page<'a, A: Allocator + Copy>(
         if let Some(bp) = base {
             for bytes in bp.entries(RECORDS) {
                 let tid = view::word(bytes);
-                if let Some(name) = t.name_of(TaskId(tid))
-                    && !change.records.contains_key(&name)
-                {
+                if t.name_of(TaskId(tid)).is_some_and(|name| !change.records.contains_key(&name)) {
                     order.push((tid, sec.len()));
                     sec.push(EntrySource::from_page(bp, bytes));
                 }
@@ -2787,13 +2746,12 @@ fn merge_page<'a, A: Allocator + Copy>(
     }
     for (&id, &cell_edits) in change.readers.iter() {
         let already_on_base = base.is_some_and(|bp| bp.readers_ids(&id, Some(t)).len() > 0);
-        if !already_on_base
-            && let Some(span) =
-                merge_one_reader_ids(id, None, cell_edits, bloom_edits, t, &mut reader_scratch, &mut merged_arena)
-        {
-            let slot = merged_spans.len();
-            merged_spans.push(span);
-            reader_keyed.push((cell_key(id), Ok(slot)));
+        if !already_on_base {
+            if let Some(span) = merge_one_reader_ids(id, None, cell_edits, bloom_edits, t, &mut reader_scratch, &mut merged_arena) {
+                let slot = merged_spans.len();
+                merged_spans.push(span);
+                reader_keyed.push((cell_key(id), Ok(slot)));
+            }
         }
     }
     drop(reader_scratch);
@@ -2845,6 +2803,11 @@ pub struct PageJob<'b, 'c, 'a, 'm, 't> {
 /// The merged and hashed result of one [`PageJob`].
 pub struct PageBuilt<'a> {
     index: u32,
+    result: Result<MergedPage<'a>, PagesError>,
+}
+
+struct MergedPage<'a> {
+    index: u32,
     base_len: u64,
     new_len: u64,
     key: Key,
@@ -2882,11 +2845,15 @@ impl PageJob<'_, '_, '_, '_, '_> {
     /// `Frame`) for temporary dictionary tables and merge lists. Runs 100% of row/cell/reader
     /// encoding and BLAKE3 hashing in parallel on worker threads.
     pub fn run_in<'a, A: Allocator + Copy>(&self, alloc: SharedAlloc<'a>, scratch: A) -> PageBuilt<'a> {
-        match self.kind {
+        PageBuilt { index: self.index, result: self.try_run_in(alloc, scratch) }
+    }
+
+    fn try_run_in<'a, A: Allocator + Copy>(&self, alloc: SharedAlloc<'a>, scratch: A) -> Result<MergedPage<'a>, PagesError> {
+        Ok(match self.kind {
             PageJobKind::Merge { base, change, bloom_edits, page_flags, tasks, last_key } => {
                 let base_len = base.map_or(0, |p| u64::try_from(p.len()).unwrap_or(u64::MAX));
                 let (bytes, records) =
-                    merge_page(base, change, bloom_edits, page_flags, tasks, self.bits, self.index, alloc, scratch);
+                    merge_page(base, change, bloom_edits, page_flags, tasks, self.bits, self.index, alloc, scratch)?;
                 let new_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 let key = if bytes.is_empty() { Key::default() } else { content_key(&bytes) };
                 let changed = key != Key::default() && key != last_key;
@@ -2895,15 +2862,15 @@ impl PageJob<'_, '_, '_, '_, '_> {
                 } else {
                     (SVec::new_in(alloc), SVec::new_in(alloc))
                 };
-                PageBuilt { index: self.index, base_len, new_len, key, bytes, records, changed }
+                MergedPage { index: self.index, base_len, new_len, key, bytes, records, changed }
             }
-            PageJobKind::Repage { buf } => match buf.finish_in(self.bits, self.index, alloc, scratch) {
+            PageJobKind::Repage { buf } => match buf.finish_in(self.bits, self.index, alloc, scratch)? {
                 Some((bytes, records)) => {
                     let new_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                     let key = content_key(&bytes);
-                    PageBuilt { index: self.index, base_len: 0, new_len, key, bytes, records, changed: true }
+                    MergedPage { index: self.index, base_len: 0, new_len, key, bytes, records, changed: true }
                 }
-                None => PageBuilt {
+                None => MergedPage {
                     index: self.index,
                     base_len: 0,
                     new_len: 0,
@@ -2913,7 +2880,7 @@ impl PageJob<'_, '_, '_, '_, '_> {
                     changed: false,
                 },
             },
-        }
+        })
     }
 }
 
@@ -3004,18 +2971,19 @@ fn file_changes<'w, 'm, 'a>(
         let count = replacement
             .and_then(|s| s.as_ref())
             .map_or(old_members.len() / bep7::FILE_MEMBER_V7, |names| names.len());
-        let mut record = Vec::with_capacity_in(NAME + 4 + count * FILE_MEMBER, delta.alloc);
-        put_name(&mut record, file);
-        put_u32(&mut record, count);
+        let mut record = file_record(file, last.bits, count, delta.alloc)?;
         let mut all_stand = true;
         let mut member = |name: Name| -> Result<(), PagesError> {
             if !work.rows.contains_key(&name)
                 && last.owed_tasks.get(&name) == work.owed_tasks.get(&name)
-                && let Some(base_page) = base
-                && let Some(saved) = base_page.member_v7(old_members, name, tasks)
             {
-                all_stand &= bep7::write_flat_file_member_from_v7(base_page.dicts(), tasks, saved, &mut record);
-                return Ok(());
+                if let Some(base_page) = base {
+                    if let Some(saved) = base_page.member_v7(old_members, name, tasks) {
+                        all_stand &= bep7::write_flat_file_member_from_v7(base_page.dicts(), tasks, saved, &mut record)
+                            .map_err(|count| PagesError::Count { page: content_page_of(file, last.bits), count })?;
+                        return Ok(());
+                    }
+                }
             }
             let claim = if work.owed_tasks.contains_key(&name) {
                 None
@@ -3039,9 +3007,11 @@ fn file_changes<'w, 'm, 'a>(
             if let Some(t) = tasks {
                 let mut existing: SVec<'a, Name> = SVec::with_capacity_in(count, delta.alloc);
                 for m in old_members.chunks_exact(bep7::FILE_MEMBER_V7) {
-                    if let Some(n) = t.name_of(TaskId(view::word(m))) {
-                        existing.push(n);
-                    }
+                    let raw = view::word(m);
+                    let name = t.name_of(TaskId(raw)).ok_or(PagesError::Count {
+                        page: content_page_of(file, last.bits), count: raw,
+                    })?;
+                    existing.push(name);
                 }
                 existing.sort_unstable();
                 for name in existing {
@@ -3187,9 +3157,10 @@ where
     }
     let mut sorted_cells: SVec<'a, (TaskId, Cell)> = Vec::with_capacity_in(new_cells.len(), alloc);
     for cid in new_cells.iter() {
-        if let Some(of) = tasks.id_of(cid.of)
-            && tasks.cell_no_of_parts(of, cid.cell).is_none()
-        {
+        let of = tasks.id_of(cid.of).ok_or(PagesError::Total {
+            page: content_page_of(cid.of, last.bits), field: "cell owner in task table",
+        })?;
+        if tasks.cell_no_of_parts(of, cid.cell).is_none() {
             sorted_cells.push((of, cid.cell));
         }
     }
@@ -3261,9 +3232,10 @@ where
         let page_budget = PAGE_BYTES << half_bits;
         if added > page_budget / 2
             && bits_kept_partitioned(last.bytes.saturating_add(added), Some(last.bits)) > last.bits
-            && let Some(encoded) = try_repage(kept, last, source, work, get_record, &mut run_pages, alloc)?
         {
-            return Ok(encoded);
+            if let Some(encoded) = try_repage(kept, last, source, work, get_record, &mut run_pages, alloc)? {
+                return Ok(encoded);
+            }
         }
     }
 
@@ -3360,6 +3332,7 @@ where
         let mut records = SVec::with_capacity_in(built.len(), alloc);
         let mut page_deltas = SVec::with_capacity_in(built.len(), alloc);
         for one in built {
+            let one = one.result?;
             dir.bytes = dir
                 .bytes
                 .checked_sub(one.base_len)
@@ -3425,15 +3398,14 @@ where
         let mut records = SVec::with_capacity_in(built.len(), alloc);
         let mut page_deltas = SVec::with_capacity_in(built.len(), alloc);
         for one in built {
+            let one = one.result?;
             dir.bytes = dir
                 .bytes
                 .checked_sub(one.base_len)
                 .and_then(|n| n.checked_add(one.new_len))
                 .ok_or(PagesError::Total { page: one.index, field: "page byte count" })?;
             let (shard_idx, slot_idx) = Root::shard_of(usize::try_from(one.index).unwrap_or(usize::MAX));
-            if let Some(shard) = touched_shards.get_mut(&shard_idx)
-                && let Some(slot) = shard.keys.get_mut(slot_idx)
-            {
+            if let Some(slot) = touched_shards.get_mut(&shard_idx).and_then(|shard| shard.keys.get_mut(slot_idx)) {
                 let old = *slot;
                 if old != one.key {
                     if old == Key::default() && one.key != Key::default() {

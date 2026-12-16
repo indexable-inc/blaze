@@ -49,6 +49,13 @@ pub(super) fn id(bytes: &[u8]) -> ContentId {
     ContentId(fixed::<ID>(bytes, "content id"))
 }
 
+pub(super) fn name_bytes(wanted: Name) -> [u8; NAME] {
+    let mut needle = [0u8; NAME];
+    needle[0] = wanted.kind.wire_byte();
+    needle[1..].copy_from_slice(&wanted.subject.0);
+    needle
+}
+
 pub(super) fn name(bytes: &[u8]) -> Name {
     let [byte] = fixed::<1>(bytes, "name's kind");
     let Some(kind) = Kind::from_wire_byte(byte) else {
@@ -153,9 +160,7 @@ impl<'b> PageDicts<'b> {
     }
 
     pub(super) fn find_name(&self, wanted: Name) -> Option<u32> {
-        let mut needle = [0u8; NAME];
-        needle[0] = wanted.kind.wire_byte();
-        needle[1..].copy_from_slice(&wanted.subject.0);
+        let needle = name_bytes(wanted);
         let (at, _) = crate::search(self.names_count(), |i| {
             let off = i.saturating_mul(NAME);
             self.names.get(off..off.saturating_add(NAME)).unwrap_or(&[]).cmp(&needle[..])
@@ -588,27 +593,6 @@ pub struct StoredRow<'b> {
     global_delta: bool,
 }
 
-pub(super) fn row_facts(b: &[u8]) -> RowFacts {
-    const PHASE: usize = NAME + ID;
-    const FILE: usize = PHASE + 3;
-    const SOURCE: usize = FILE + NAME;
-    const OUT: usize = SOURCE + ID;
-    const SERIAL: usize = OUT + ID;
-    const FINDINGS: usize = SERIAL + 8;
-    let [flags] = fixed::<1>(b.get(FINDINGS + 4..).unwrap_or(&[]), "row flags");
-    RowFacts {
-        key: Key(id(b.get(NAME..).unwrap_or(&[]))),
-        phase: phase(b.get(PHASE..).unwrap_or(&[])),
-        file: name(b.get(FILE..).unwrap_or(&[])),
-        source: id(b.get(SOURCE..).unwrap_or(&[])),
-        out: id(b.get(OUT..).unwrap_or(&[])),
-        serial: serial(b.get(SERIAL..).unwrap_or(&[])),
-        findings: word(b.get(FINDINGS..).unwrap_or(&[])),
-        inline: flags & INLINE != 0,
-        failed: flags & FAILED != 0,
-    }
-}
-
 fn row_facts_v7(b: &[u8], dicts: PageDicts<'_>, tasks: Option<&TaskTable<'_>>) -> Option<RowFacts> {
     let [flags] = fixed::<1>(b.get(ROW_FIXED_V7 - 9..).unwrap_or(&[]), "row flags");
     let file_raw = word(b.get(11..).unwrap_or(&[]));
@@ -695,28 +679,6 @@ fn search_reads_gen_v7(
 }
 
 impl<'b> StoredRow<'b> {
-    /// Flat `BEH1` header-shard row reader (`headers.rs`).
-    pub(super) fn from_checked(b: &'b [u8]) -> Self {
-        let definitions = usize::try_from(word(b.get(ROW_FIXED - 8..).unwrap_or(&[]))).unwrap_or(0);
-        let observations = usize::try_from(word(b.get(ROW_FIXED - 4..).unwrap_or(&[]))).unwrap_or(0);
-        let tail = b.get(ROW_FIXED..).unwrap_or(&[]);
-        let def_end = definitions.saturating_mul(DEFINE).min(tail.len());
-        let (defines, lists) = tail.split_at(def_end);
-        let read_end = observations.saturating_mul(READ).min(lists.len());
-        let (reads, by_cell) = lists.split_at(read_end);
-        Self {
-            facts: row_facts(b),
-            defines,
-            reads,
-            reads_count: observations,
-            by_cell,
-            bloom_runs: &[],
-            dicts: None,
-            gen_reads: false,
-            global_delta: false,
-        }
-    }
-
     /// `BEP9` page row reader (handles both compact delta-varint and self-contained modes).
     pub(super) fn from_checked_v7(
         b: &'b [u8],
@@ -2323,10 +2285,10 @@ impl<'b> VerifiedPage<'b> {
                 return;
             };
             for (raw_id, bloom) in ids.iter().zip(blooms.iter()) {
-                if bloom != ModBloom::ALL
-                    && let Some(name) = t.name_of(TaskId(raw_id))
-                {
-                    visit(name, bloom);
+                if bloom != ModBloom::ALL {
+                    if let Some(name) = t.name_of(TaskId(raw_id)) {
+                        visit(name, bloom);
+                    }
                 }
             }
         } else {
@@ -2361,14 +2323,14 @@ impl<'b> VerifiedPage<'b> {
         match (delta.mask, blooms_opt) {
             (Some(mask), Some(blooms)) => {
                 for (raw_id, bloom) in ids.iter().zip(blooms.iter()) {
-                    if bloom.intersects(mask)
-                        && let Some(name) = resolve(raw_id)
-                    {
-                        out.push(name);
+                    if bloom.intersects(mask) {
+                        if let Some(name) = resolve(raw_id) {
+                            out.push(name);
+                        }
                     }
                 }
             }
-            _ => {
+            (None, _) | (Some(_), None) => {
                 for raw_id in ids.iter() {
                     if let Some(name) = resolve(raw_id) {
                         out.push(name);

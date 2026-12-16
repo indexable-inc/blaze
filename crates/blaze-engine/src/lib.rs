@@ -93,6 +93,6 @@ pub use crate::last::{Found, LastAnswer, LastError, LastRow, ReadOf, Touched, se
 pub use crate::last_mem::{Ask, MemDefines, MemReads, MemSeen, StoredPages};
 pub use crate::overlay::{CellDelta, Fold, Generations, ModBloom, Overlay, RowFacts, Taken, Work};
 pub use crate::project::{PROJECT_MIN_RETIRED_FILES, ProjectStats, ProjectedBase, project_kept_base, should_project_kept_base};
-pub use crate::readers::{Edits, EditsIter, FLOOR_BYTES_PER_EDGE, IndexCost, Mapped, Paired, ReaderEdits, ReaderEditsIter, ReaderIndex};
+pub use crate::readers::{Edits, EditsIter, FLOOR_BYTES_PER_EDGE, IndexCost, Mapped, Paired, ReaderEdits, ReaderEditsIter, ReaderIndex, ReaderIndexOverflow};
 pub use crate::runs::{Runs, RunsCost};
 pub use crate::task_table::{CELL_CHUNK_SIZE, CellNo, TASK_CHUNK_MAGIC, TASK_CHUNK_SIZE, TaskChunk, TaskId, TaskTable, TaskTablePlant};

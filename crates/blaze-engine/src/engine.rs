@@ -165,7 +165,7 @@ use blaze_own::{Alloc, BTreeMap, BTreeSet, DropWith, LinearGuard, SharedAlloc, V
 use crate::cell_table::CellTable;
 use crate::last::{LastAnswer, LastError, Touched};
 use crate::overlay::{BatchRow, Fold, Overlay, ReadAudit, RowFacts};
-use crate::readers::{IndexCost, NameKey, Paired, ReaderEdits, ReaderIndex, canonicalize, merge_readers, name_order};
+use crate::readers::{IndexCost, NameKey, Paired, ReaderEdits, ReaderIndex, ReaderIndexOverflow, canonicalize, merge_readers, name_order};
 
 /// A vector over a `Sync` allocator: what a buffer holds and a view reads.
 pub type SVec<'a, T> = Vec<T, SharedAlloc<'a>>;
@@ -701,9 +701,7 @@ impl<'a> Readers<'a> {
     /// Prefer [`Readers::from_pairs`], [`Readers::from_rows`], or [`Readers::apply_edits`] for
     /// bulk construction.
     pub fn insert(&mut self, id: CellId, reader: Name) {
-        if let Some(existing) = self.get(&id)
-            && existing.binary_search(&reader).is_ok()
-        {
+        if self.get(&id).is_some_and(|existing| existing.binary_search(&reader).is_ok()) {
             return;
         }
         let edits = ReaderEdits::from_single(id, reader, true, self.alloc);
@@ -1182,6 +1180,8 @@ pub const WAVE_CAP: u16 = 1 << 12;
 /// Why a request stopped. Each names the thing (rule 19).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EngineError {
+    /// A membership write or its canonical rank exceeded the reverse index's limits.
+    ReaderIndex { error: ReaderIndexOverflow },
     /// A task the phase named got no result.
     NoResult { name: Name },
     /// A result for a task the phase did not name.
@@ -1264,9 +1264,16 @@ impl From<LastError> for EngineError {
     }
 }
 
+impl From<ReaderIndexOverflow> for EngineError {
+    fn from(error: ReaderIndexOverflow) -> EngineError {
+        EngineError::ReaderIndex { error }
+    }
+}
+
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            EngineError::ReaderIndex { error } => write!(f, "reverse index: {error}"),
             EngineError::NoResult { name } => write!(f, "{name:?} was entered and gave no result (engine.rs `merge`)"),
             EngineError::Unplanned { name } => write!(f, "a result for {name:?}, which the phase did not enter (engine.rs `merge`)"),
             EngineError::TwoValues { name } => write!(f, "two different results for {name:?} (rule 21, engine.rs `merge`)"),
@@ -1821,9 +1828,11 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             let all = selected.len() == names.len();
             if all {
                 self.pending.remove(&phase);
-            } else if !selected.is_empty() && let Some(pending) = self.pending.get_mut(&phase) {
-                for name in selected.iter() {
-                    pending.remove(name);
+            } else if !selected.is_empty() {
+                if let Some(pending) = self.pending.get_mut(&phase) {
+                    for name in selected.iter() {
+                        pending.remove(name);
+                    }
                 }
             }
             if !selected.is_empty() {
@@ -1876,7 +1885,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             if self.plant != Plant::RemakesUnneeded && !self.planned.contains_key(&name) && self.view.made_only(name)? {
                 continue;
             }
-            if let Some(stale) = self.consider(phase, name)? && made_seen.insert(stale) {
+            if let Some(stale) = self.consider(phase, name)?.filter(|&stale| made_seen.insert(stale)) {
                 made_rows.push(stale);
             }
         }
@@ -1984,17 +1993,15 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             }
         };
         let Some(cause) = cause else { return Ok(None) };
-        if let Cause::ReadMoved { read, .. } = cause
-            && matches!(phase.stage, Stage::Heads | Stage::Bodies)
-            && read.of != name
-            && self.stale_made(read.of)?
-        {
-            if phase.wave >= WAVE_CAP {
-                return Err(EngineError::WaveTooDeep { reader: name, read, wave: phase.wave });
+        if let Cause::ReadMoved { read, .. } = cause {
+            if matches!(phase.stage, Stage::Heads | Stage::Bodies) && read.of != name && self.stale_made(read.of)? {
+                if phase.wave >= WAVE_CAP {
+                    return Err(EngineError::WaveTooDeep { reader: name, read, wave: phase.wave });
+                }
+                let alloc = self.alloc;
+                self.pending.entry(Phase::new(phase.stage, phase.wave + 1)).or_insert_with(|| BTreeSet::new_in(alloc)).insert(name);
+                return Ok(Some(read.of));
             }
-            let alloc = self.alloc;
-            self.pending.entry(Phase::new(phase.stage, phase.wave + 1)).or_insert_with(|| BTreeSet::new_in(alloc)).insert(name);
-            return Ok(Some(read.of));
         }
         self.opened.push(cause);
         self.tasks.push(Task { planned, key });
@@ -2311,7 +2318,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         }
         let after = match self.passed {
             Some(passed) if passed > grower.phase => passed,
-            _ => grower.phase,
+            Some(_) | None => grower.phase,
         };
         if planned.len() > GROWN_CAP {
             return Err(EngineError::GrownTooMany { by, count: u32::try_from(planned.len()).unwrap_or(u32::MAX) });
@@ -2495,8 +2502,10 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 return Err(EngineError::TwoValues { name: one.name });
             }
             let passed = if one.phase.stage < Stage::Heads { self.passed } else { self.file_passed.get(&file).copied() };
-            if one.name != file && let Some(passed) = passed && one.phase <= passed {
-                return Err(EngineError::FiledLate { file, name: one.name, phase: one.phase, passed });
+            if one.name != file {
+                if let Some(passed) = passed.filter(|&passed| one.phase <= passed) {
+                    return Err(EngineError::FiledLate { file, name: one.name, phase: one.phase, passed });
+                }
             }
             names.push(one.name);
         }
@@ -2847,8 +2856,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     // An inline maker can finish between this task's entry and
                     // its merge. A new task must agree with that first result.
                     if opened.get(at) == Some(&Cause::New)
-                        && let Some(row) = self.view.row_now(result.name)
-                        && (row.planned(result.name) != task.planned || !same(row, result))
+                        && self.view.row_now(result.name).is_some_and(|row| row.planned(result.name) != task.planned || !same(row, result))
                     {
                         return Err(EngineError::TwoValues { name: result.name });
                     }
@@ -2902,10 +2910,9 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 }
                 Err(_) => {
                     // A row of this request's serial is one this request put.
-                    if let Some(row) = self.view.row_now(name)
-                        && row.serial == self.serial
-                        && (row.planned(name) != one.planned || !same(row, &one.done))
-                    {
+                    if self.view.row_now(name).is_some_and(|row| {
+                        row.serial == self.serial && (row.planned(name) != one.planned || !same(row, &one.done))
+                    }) {
                         return Err(EngineError::TwoValues { name });
                     }
                 }
@@ -2913,10 +2920,10 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         }
         // Each result's read list: each cell once (invariant 9).
         for result in done.iter().chain(kept.iter().map(|one| &one.done)) {
-            if cfg!(debug_assertions)
-                && let Some(read) = read_twice(&result.reads, self.alloc)
-            {
-                return Err(EngineError::ReadTwice { name: result.name, read });
+            if cfg!(debug_assertions) {
+                if let Some(read) = read_twice(&result.reads, self.alloc) {
+                    return Err(EngineError::ReadTwice { name: result.name, read });
+                }
             }
         }
         // Results are in task order now: both are sorted by name and matched one to one. Every
@@ -3089,9 +3096,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             return Ok(());
         }
         let mut at = planned.phase;
-        if let Some((phase, read)) = moved_in
-            && planned.phase <= phase
-        {
+        if let Some((phase, read)) = moved_in.filter(|&(phase, _)| planned.phase <= phase) {
             let waved = matches!(phase.stage, Stage::Heads | Stage::Bodies) && planned.phase.stage == phase.stage;
             if !waved {
                 return Err(EngineError::BackwardRead { reader: planned.name, read, reader_phase: planned.phase, phase });
@@ -3345,7 +3350,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.report.retired += 1;
             self.clear_bloom_skipped_for_reader(name);
             self.view.set_findings(name, false);
-            self.index.write_reader_batch(name, &row.reads, false);
+            self.index.try_write_reader_batch(name, &row.reads, false)?;
             let mut prev_of: Option<Name> = None;
             for id in row.reads.iter() {
                 if id.of != name && prev_of != Some(id.of) {
@@ -3426,7 +3431,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
     }
 
     fn unread(&mut self, id: CellId, reader: Name) -> Result<(), EngineError> {
-        self.index.write(id, reader, false);
+        self.index.try_write(id, reader, false)?;
         // A made record that lost a reader may have none left (invariant 10).
         if id.of != reader && self.view.row(id.of)?.is_some_and(|row| row.inline) {
             self.orphans.insert(id.of);
@@ -3443,7 +3448,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                 self.unread(id, reader)?;
             }
             for &(id, _) in reads {
-                self.index.write(id, reader, true);
+                self.index.try_write(id, reader, true)?;
             }
             return Ok(());
         }
@@ -3462,7 +3467,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
                     i += 1;
                 }
                 core::cmp::Ordering::Greater => {
-                    self.index.write(now, reader, true);
+                    self.index.try_write(now, reader, true)?;
                     j += 1;
                 }
                 core::cmp::Ordering::Equal => {
@@ -3476,7 +3481,7 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             self.unread(id, reader)?;
         }
         for &at in &order[j..] {
-            self.index.write(reads[at as usize].0, reader, true);
+            self.index.try_write(reads[at as usize].0, reader, true)?;
         }
         Ok(())
     }
@@ -3601,8 +3606,10 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
             return Err(EngineError::ViewRefused { phase: self.passed });
         }
         self.retire_orphans()?;
-        if let Some((&phase, names)) = self.pending.first_key_value() && let Some(&name) = names.first() {
-            return Err(EngineError::StillPending { phase, name });
+        if let Some((&phase, names)) = self.pending.first_key_value() {
+            if let Some(&name) = names.first() {
+                return Err(EngineError::StillPending { phase, name });
+            }
         }
         if !self.has_prior_rows && self.plant == Plant::None {
             // Cold fast path: `last` had zero standing rows and zero prior owed cells, so no prior
@@ -3724,7 +3731,7 @@ impl<'a, S: Scope, L: Fold<'a>, R: ReaderIndex<'a>> Engine<'a, S, L, R> {
         let mut cost = self.index.cost();
         cost.phase_allocations_max = self.report.index.phase_allocations_max;
         self.report.index = cost;
-        let edits = self.index.finish(self.alloc);
+        let edits = self.index.try_finish(self.alloc)?;
         self.view.put_readers(edits)?;
         self.view.check_last()?;
         let touched = self.view.touched();
