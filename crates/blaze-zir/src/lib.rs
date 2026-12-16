@@ -391,6 +391,7 @@ pub struct ZirFile {
     pub token_inputs: Vec<RangeU32>,
     pub token_contexts: Vec<u32>,
     pub origin_map: Vec<Origin>,
+    /// Rendered items keep holes in parser-token order for deferred body lookup.
     pub holes: Vec<Hole>,
     surface_record: Option<blaze_surface::OwnedFileItems>,
     surface_digest: [u8; 32],
@@ -413,6 +414,14 @@ impl ZirFile {
     pub fn item_count(&self) -> usize { self.item_kind.len() }
     pub fn inst_count(&self) -> usize { self.tags.len() }
     pub fn item_metadata(&self, item: usize) -> ItemMetadata { self.item_metadata[item] }
+
+    // The expander may provide holes in any order. Order them once when finalizing
+    // rendered items. Eager fragments retain the expander's original sequence.
+    fn order_rendered_holes(&mut self) {
+        if self.rendered_expansion && !self.holes.is_sorted_by_key(|hole| hole.token) {
+            self.holes.sort_unstable_by_key(|hole| hole.token);
+        }
+    }
 
     /// Lower only the requested outlined function body. The parent remains byte-identical.
     /// A body slab has the same record schema as a file or macro expansion slab.
@@ -456,11 +465,11 @@ impl ZirFile {
             file.token_inputs.extend_from_iter(tokens.as_range().map(|token| {
                 parent.token_input(token as u32).expect("rendered expansion token has provenance")
             }));
-            file.holes.extend_from_iter(self.holes.iter().filter_map(|hole| {
-                tokens.as_range().contains(&(hole.token as usize)).then(|| Hole {
-                    token: hole.token - tokens.start,
-                    ..*hole
-                })
+            let first = self.holes.partition_point(|hole| hole.token < tokens.start);
+            let end = self.holes.partition_point(|hole| hole.token < tokens.end);
+            file.holes.extend_from_iter(self.holes[first..end].iter().map(|hole| Hole {
+                token: hole.token - tokens.start,
+                ..*hole
             }));
         }
         let file = lower::lower_tokens(LinearGuard::dismiss(file), parser::TopEntryPoint::Expr, false)?;
@@ -483,6 +492,38 @@ impl ZirFile {
             surface_record: None, surface_digest: [0; 32], surface_names: Vec::new(),
             edition, extensions, verification: VerificationEnabled::Disabled, source_len: 0, rendered_expansion: false,
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn deferred_bodies_select_only_their_own_rendered_holes() {
+    use blaze_expand::{HoleOf, TokenOrigin};
+    use crate::scratch::guard;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let text = "fn a(){0u32} fn b(){} fn c(){0u32}";
+        let places = [
+            (0, 2, 0), (3, 4, 1), (4, 5, 2), (5, 6, 3), (6, 7, 4), (7, 11, 5), (11, 12, 6),
+            (13, 15, 7), (16, 17, 8), (17, 18, 9), (18, 19, 10), (19, 20, 11), (20, 21, 12),
+            (22, 24, 13), (25, 26, 14), (26, 27, 15), (27, 28, 16), (28, 29, 17),
+            (29, 33, 18), (33, 34, 19),
+        ];
+        let tokens = blaze_expand::lex(text, blaze_expand::Edition::E2021, alloc).expect("tokens");
+        let origins = places.iter().map(|&(_, _, index)| TokenOrigin::Def(index));
+        let mut expansion = expand::test_expansion(tokens, origins, Some(18));
+        expansion.holes.push(blaze_expand::Hole { token: 5, of: HoleOf::Column });
+        let mut scratch = OutlineScratch::new_in(alloc);
+        let slab = guard(ZirSlab::from_expansion(&expansion, Edition::Edition2021, Extensions::NONE, RenderedItems {
+            text, columns: None, places: &places, scratch: &mut scratch,
+        }).expect("rendered expansion"), alloc);
+        let first = guard(slab.file.lower_body(ItemIdx(0)).expect("first body"), alloc);
+        let middle = guard(slab.file.lower_body(ItemIdx(1)).expect("middle body"), alloc);
+        let last = guard(slab.file.lower_body(ItemIdx(2)).expect("last body"), alloc);
+        assert_eq!(first.view().holes, &[Hole::new(1, HoleOf::Column)]);
+        assert!(middle.view().holes.is_empty());
+        assert_eq!(last.view().holes, &[Hole::new(1, HoleOf::Line)]);
     }
 }
 

@@ -21,10 +21,12 @@
 //! Every question is a row of the record's read list (`value_reads`, flagged [`BY_USES`]):
 //! [`reads_hold`] asks each again.
 
+use blaze_hash::cap::Map;
 use blaze_own::{Alloc, cap::Vec};
 use parser::SyntaxKind::USE;
 
-use crate::body::form::{BadRow, NameIdx, Node, RowIdx, ScopeId};
+use crate::body::form::{BadRow, NameIdx, Node, ScopeId};
+use crate::body::resolve_local;
 use crate::body::view::{TextAt, ZirBodyView};
 use crate::body::{ValueName, ValueNames};
 use crate::{Guarded, scratch::vector};
@@ -79,7 +81,7 @@ pub struct InScope<'a, 'b> {
 }
 
 /// The `use`s and item names of the blocks around `scope`. With `own_item`, only those inside
-/// the nearest block that declares an item named `name` (the module doc's order).
+/// the nearest block that declares `name` in the value namespace.
 pub fn in_scope<'a, 'b>(
     v: &ZirBodyView<'b>,
     scope: ScopeId,
@@ -98,8 +100,8 @@ pub fn in_scope<'a, 'b>(
         let block = v.scope(s)?;
         let uses_before = found.uses.len();
         let mut declares = false;
-        for i in block.items.start..block.items.start + block.items.len {
-            let item = v.local_item(v.row(RowIdx(i))?)?;
+        for &row in v.rows(block.items)? {
+            let item = v.local_item(row)?;
             if item.syntax == USE as u16 {
                 found.uses.value_mut().push(BlockUse {
                     depth,
@@ -109,7 +111,9 @@ pub fn in_scope<'a, 'b>(
                     range: item.range,
                 });
             } else if let Some(n) = item.name {
-                declares |= v.name(n)? == name;
+                if own_item && v.name(n)? == name {
+                    declares |= resolve_local::value(v, item, n)?.is_some();
+                }
                 found.locals.value_mut().push(v.name_text(n)?);
             }
         }
@@ -125,8 +129,7 @@ pub fn in_scope<'a, 'b>(
 }
 
 /// Asks `names` what `name`, an identifier pattern written in `scope`, is through the `use`s
-/// around it. `own_item`: an item of one of the blocks answers for the name in the value
-/// namespace (the lowering's own `local_value`).
+/// around it. Set `own_item` when a block declares the name in the value namespace.
 pub fn ask(
     v: &ZirBodyView<'_>,
     scope: ScopeId,
@@ -135,6 +138,12 @@ pub fn ask(
     names: &mut dyn ValueNames,
 ) -> Result<Asked, TextAt> using alloc: Alloc<'_> {
     let found = in_scope(v, scope, v.name(name)?, own_item)?;
+    ask_found(v, name, &found, names)
+}
+
+fn ask_found(
+    v: &ZirBodyView<'_>, name: NameIdx, found: &InScope<'_, '_>, names: &mut dyn ValueNames,
+) -> Result<Asked, TextAt> {
     if found.uses.is_empty() {
         return Ok(Asked::NoUses);
     }
@@ -142,6 +151,40 @@ pub fn ask(
         Some(answer) => Asked::Bound(answer),
         None => Asked::Unbound,
     })
+}
+
+/// Each visible import list depends only on the starting block and the nearest
+/// block declaring the value. Share it across names, including during replay.
+pub(super) struct Lookup<'a, 'b> {
+    items: resolve_local::Items<'a>,
+    lists: crate::scratch::Guarded<'a, Map<(u32, Option<u32>), InScope<'a, 'b>>>,
+}
+
+impl<'a, 'b> Lookup<'a, 'b> {
+    pub(super) fn new(alloc: Alloc<'a>) -> Self {
+        Self {
+            items: resolve_local::Items::new(alloc),
+            lists: crate::scratch::guard(Map::new(), alloc),
+        }
+    }
+
+    pub(super) fn resolve(
+        &mut self, v: &ZirBodyView<'b>, scope: ScopeId, name: NameIdx, names: &mut dyn ValueNames,
+    ) -> Result<(Option<ValueName>, Asked), TextAt> using alloc: Alloc<'a> {
+        let hash = v.name(name)?;
+        let (owner, uses) = self.items.lookup(v, scope, hash)?;
+        let local = owner.map(|(_, answer)| answer);
+        if !uses {
+            return Ok((local, Asked::NoUses));
+        }
+        let key = (scope.0, owner.map(|(s, _)| s.0));
+        if !self.lists.contains_key(&key) {
+            let found = in_scope(v, scope, hash, owner.is_some())?;
+            self.lists.insert(key, found);
+        }
+        let found = self.lists.get(&key).expect("just indexed this scope");
+        Ok((local, ask_found(v, name, found, names)?))
+    }
 }
 
 /// The read-list row of one question [`ask`] answered; `None` for [`Asked::NoUses`].
@@ -168,6 +211,7 @@ pub fn reads_hold(
     view: &ZirBodyView<'_>,
     names: &mut dyn ValueNames,
 ) -> Result<bool, TextAt> using alloc: Alloc<'_> {
+    let mut blocks = Lookup::new(alloc);
     for row in view.value_reads.iter() {
         let Some(answer) = ValueName::of_code(row.tag) else {
             return Err(TextAt::Row(BadRow { column: "value_reads", tag: row.tag }));
@@ -180,9 +224,55 @@ pub fn reads_hold(
             continue;
         }
         let was = if row.flags & UNBOUND != 0 { Asked::Unbound } else { Asked::Bound(answer) };
-        if ask(view, ScopeId(row.b), name, row.flags & OWN_ITEM != 0, names)? != was {
+        let (local, asked) = blocks.resolve(view, ScopeId(row.b), name, names)?;
+        if local.is_some() != (row.flags & OWN_ITEM != 0) || asked != was {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::body::{Edition, NoModule, Pat, PatId, TestCfg, lower_body};
+
+    #[test]
+    fn pattern_lookup_skips_type_items_and_lexes_constructor_trivia() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for text in [
+            "fn f() { type C = u8; const C: u8 = 1; let C = 1; }",
+            "fn f() { const C: u8 = 1; { type C = u8; let C = 1; } }",
+            "fn f() { const C: u8 = 1; { struct C { x: u8 } let C = 1; } }",
+            "fn f() { struct S /* comment */; let S = (); }",
+            "fn f() { struct/**/r#S /* nested /* ; */ */ // line\n; let S = (); }",
+        ] {
+            let body = lower_body(text, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).unwrap();
+            let view = body.view();
+            assert!(matches!(view.pat(PatId(0)).unwrap(), Pat::Path(_)), "{text}");
+            assert!(view.value_reads.is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn inner_imports_survive_type_names_and_share_one_list_on_replay() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let body = lower_body(
+            "fn f() { const C: u8 = 1; const D: u8 = 2; { type C = u8; use m::*; let C = 1; let D = 2; } }",
+            Edition::E2024, &mut TestCfg, &mut NoModule, alloc,
+        ).unwrap();
+        let view = body.view();
+        assert_eq!(view.value_reads.len(), 2);
+        let mut blocks = Lookup::new(alloc);
+        for row in view.value_reads {
+            assert_eq!(row.flags, BY_USES | OWN_ITEM | UNBOUND);
+            let (local, asked) = with alloc = alloc {
+                blocks.resolve(&view, ScopeId(row.b), NameIdx(row.a), &mut NoModule)
+            }.unwrap();
+            assert_eq!(local, Some(ValueName::Const));
+            assert_eq!(asked, Asked::Unbound);
+        }
+        assert_eq!(blocks.lists.len(), 1);
+        assert!(with alloc = alloc { reads_hold(&view, &mut NoModule) }.unwrap());
+    }
 }

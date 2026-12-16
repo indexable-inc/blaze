@@ -145,6 +145,9 @@ fn take_words(ranges: &[Range], pos: &mut usize, n: u32) -> Range {
 }
 
 struct Level<'l, 't, 'a> {
+    // The caller's next closing node ends in its own text, even when
+    // there is no intervening token after a nested expansion.
+    caller_end: u32,
     output: Output,
     at: usize,
     toks: Toks<'l, 't, 'a>,
@@ -170,11 +173,25 @@ fn run_events<'s>(
     let scratch = m.scratch_allocator();
     let alloc = m.allocator();
     let mut levels = vector::<Level<'_, '_, 's>>(scratch);
+    // The public BodyCall borrows a contiguous stack. Keep its prefix across
+    // calls, borrowing item text directly. Marks and generated names need
+    // stable storage because expansion appends can move the machine's buffers.
+    let mut starts = vector::<u32>(scratch);
+    let mut bytes = vector::<u8>(scratch);
+    if expand.is_some() && !m.out.buffers.0.mark_starts.is_empty() {
+        with alloc = scratch {
+            starts.extend_from_slice(&m.out.buffers.0.mark_starts);
+            bytes.extend_from_slice(&m.out.buffers.0.mark_bytes);
+        }
+    }
+    let generated = guard(blaze_own::cap::SharedSegs::new(), scratch);
+    let mut locals = vector::<LocalMacro<'_>>(scratch);
     // The calls this body has run, every nesting counted: past the budget, a call is refused.
     let mut spent = 0u32;
     loop {
-        if let Some(Level { output, at, toks }) = levels.last_mut() {
+        if let Some(Level { output, at, toks, caller_end }) = levels.last_mut() {
             let Some((step, next)) = output.step(*at) else {
+                m.last_end = *caller_end;
                 levels.pop();
                 continue;
             };
@@ -182,6 +199,11 @@ fn run_events<'s>(
             apply(m, step, toks);
         } else if !base(m) {
             break;
+        }
+        // Observe pops even between calls. A later sibling may reuse the
+        // same stack depth for a different definition.
+        if locals.len() > m.local_macro_count() {
+            locals.truncate(m.local_macro_count());
         }
         let Some(request) = m.take_request() else { continue };
         let Some(expand) = expand.as_deref_mut() else {
@@ -200,8 +222,10 @@ fn run_events<'s>(
         let mut out = BodyOut::new_in(alloc);
         // The body's cfg set answers the call's `cfg!`; it is back before the next step.
         let cfg = m.lend_cfg();
-        let mut locals = vector::<LocalMacro<'_>>(alloc);
-        with alloc = alloc { locals.extend_from_iter(m.local_macros()) };
+        while locals.len() < m.local_macro_count() {
+            let added = m.local_macro(locals.len(), &generated, &starts, &bytes);
+            with alloc = scratch { locals.push(added) };
+        }
         let call = BodyCall {
             path: request.path_range.of(m.text()),
             path_mark: m.mark_at(request.path_range.start),
@@ -214,13 +238,12 @@ fn run_events<'s>(
             locals: &locals,
             expansions: m.expansions(),
         };
+        let local = super::by_name::local_index(call.path, call.path_mark, call.locals);
         let expansion = with alloc = alloc { expand.expand_body(call, &mut *cfg, &mut out) };
-        // The locals read the machine's text, which the expansion is appended to next.
-        drop(locals);
         m.return_cfg(cfg);
         match expansion {
             Expansion::Expanded => {
-                let mut ranges = m.append_expansion(&request, &out);
+                let mut ranges = m.append_expansion(&request, local, &out);
                 if request.fragment == blaze_expand::Fragment::Expr && out.non_local {
                     strip_trailing_expr_semis(&mut out.words.parser, &mut ranges);
                 }
@@ -229,7 +252,7 @@ fn run_events<'s>(
                 let output = request.fragment.entry().parse(tokens);
                 with alloc = scratch {
                     levels.reserve(1);
-                    levels.push(Level { output, at: 0, toks: Toks::Words { ranges, pos: 0 } });
+                    levels.push(Level { caller_end: m.last_end, output, at: 0, toks: Toks::Words { ranges, pos: 0 } });
                 }
             }
             Expansion::Unsupported => m.unexpanded(request, Why::NotExpanded),
@@ -696,5 +719,129 @@ impl ZirFile {
         expand: &mut dyn Expand, alloc: Alloc<'a>,
     ) -> Result<ZirBody<'a, '_>, Need<'a>> {
         self.view().lower_item_body_expanding(item, cfg, values, expand, alloc)
+    }
+}
+
+#[cfg(test)]
+pub(super) mod macro_tests {
+    use blaze_expand::{
+        DefAt, DefSite, ExpandCx, Export, HostError, IncludeAs, Included, LocalInner,
+        MacroDefinition, Place, PlaceOf, ProcCall, Produced, TokenStream,
+    };
+    use blaze_own::Alloc;
+    use blaze_surface::{ContentId, CrateItemKey};
+    use crate::body::{
+        Edition, Expr, ExprId, NoModule, Pat, PatId, TestCfg, ZirBody, by_name::ByName,
+        lower_body_expanding,
+    };
+
+    pub(crate) struct NoHost;
+
+    impl ExpandCx for NoHost {
+        fn env(&self, _: &str) -> Result<Option<&str>, HostError> {
+            panic!("unexpected environment read")
+        }
+
+        fn cfg(&self, _: &TokenStream<'_>) -> Result<bool, HostError> {
+            panic!("unexpected cfg query")
+        }
+
+        fn include(&self, _: &str, _: IncludeAs) -> Result<Included<'_>, HostError> {
+            panic!("unexpected include")
+        }
+
+        fn place(&self, _: PlaceOf) -> Result<Place<'_>, HostError> {
+            panic!("unexpected position query")
+        }
+
+        fn run_proc_macro<'a>(
+            &self, _: &MacroDefinition<'_>, _: ProcCall<'_>, _: Alloc<'a>,
+        ) -> Result<Produced<'a>, HostError> {
+            panic!("unexpected proc macro")
+        }
+    }
+
+    pub(crate) fn def_at() -> DefAt {
+        DefAt {
+            site: DefSite { krate: CrateItemKey(ContentId([7; 32])), module: None },
+            edition: Edition::E2024,
+            export: Export::Local,
+            local_inner: LocalInner::No,
+            transparency: None,
+        }
+    }
+
+    fn lower(text: &str) -> ZirBody<'static, '_> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut expand = ByName::new(&[], def_at(), NoHost, alloc);
+        let body = lower_body_expanding(
+            text, Edition::E2024, &mut TestCfg, &mut NoModule, &mut expand, alloc,
+        ).expect("local macro body");
+        assert!(expand.findings().is_empty(), "{:?}", expand.findings());
+        assert!(body.view().diags.is_empty(), "{:?}", body.view().diags);
+        body
+    }
+
+    #[test]
+    fn local_templates_capture_each_definition_even_with_raw_shadowing() {
+        for text in [
+            "fn f() {
+                let x = 1; macro_rules! read { () => { x } } let _ = read!();
+                let x = 2; macro_rules! read { () => { x } } let _ = read!();
+            }",
+            "fn f() {
+                let x = 1; macro_rules! m { () => { x } } let _ = m!();
+                let x = 2; macro_rules! r#m { () => { x + 0 } } let _ = m!();
+            }",
+        ] {
+            let body = lower(text);
+            let view = body.view();
+            let mut bindings = (0..view.pats.len()).filter_map(|i| {
+                let id = PatId(i as u32);
+                let Pat::Bind { name, .. } = view.pat(id).unwrap() else { return None };
+                (view.name_text(name).unwrap() == "x").then_some(id)
+            });
+            let first = bindings.next().unwrap();
+            let second = bindings.next().unwrap();
+            let captures = (0..view.exprs.len()).filter_map(|i| {
+                let Expr::Local { pat, .. } = view.expr(ExprId(i as u32)).unwrap() else { return None };
+                Some(pat)
+            });
+            assert!(captures.eq([first, second]), "{text}");
+        }
+    }
+
+    #[test]
+    fn visible_macros_follow_scope_pop_and_same_depth_replacement() {
+        let body = lower("fn f() {
+            macro_rules! m { () => { 1 } }
+            let _ = m!();
+            { macro_rules! m { () => { 2 } } let _ = (m!(), m!()); }
+            { macro_rules! m { () => { 3 } } let _ = m!(); }
+            let _ = m!();
+        }");
+        let view = body.view();
+        let literals = (0..view.exprs.len()).filter_map(|i| {
+            let id = ExprId(i as u32);
+            let Expr::Lit(_) = view.expr(id).unwrap() else { return None };
+            Some(view.text_at(view.expr_range(id).unwrap()).unwrap())
+        });
+        assert!(literals.eq(["1", "2", "2", "3", "1"]));
+    }
+
+    #[test]
+    fn nested_macro_ends_restore_the_written_repeat_length() {
+        let body = lower("fn f() {
+            macro_rules! one { () => { 1 } }
+            macro_rules! n { () => { 2 + one!() } }
+            let _ = [0u8; 1 + n!()];
+        }");
+        let view = body.view();
+        assert_eq!(view.expansion_calls().count(), 2);
+        let len = (0..view.exprs.len()).find_map(|i| {
+            let Expr::Repeat { len, .. } = view.expr(ExprId(i as u32)).unwrap() else { return None };
+            Some(len)
+        }).expect("repeat length");
+        assert_eq!(view.text_at(view.expr_range(len).unwrap()).unwrap(), "1 + n!()");
     }
 }

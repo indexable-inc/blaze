@@ -80,22 +80,12 @@ impl TopClauseState {
         Self { prev_top_kind: IMPL_KW, in_for_binder: false, bound_lifetime: false }
     }
 
-    fn is_delegation_boundary(&self, next: Option<SyntaxKind>, in_where: bool) -> bool {
-        use SyntaxKind::{BANG, COLON, COLON2, PLUS, SELF_TYPE_KW, UNDERSCORE};
-
-        let complete = matches!(
+    fn is_delegation_boundary(&self, in_where: bool) -> bool {
+        use SyntaxKind::{BANG, SELF_TYPE_KW, UNDERSCORE};
+        matches!(
             self.prev_top_kind,
             IDENT | SELF_TYPE_KW | R_ANGLE | R_PAREN | R_BRACK | UNDERSCORE | BANG
-        ) || (self.prev_top_kind == LIFETIME_IDENT && (in_where || self.bound_lifetime))
-            || (in_where && self.prev_top_kind == COMMA);
-        complete && next.is_some_and(|kind| {
-            !(kind == COLON2 && self.prev_top_kind == COMMA)
-                && !matches!(
-                    kind,
-                    COLON | COMMA | PLUS | L_CURLY | SEMICOLON | WHERE_KW
-                        | R_ANGLE | R_PAREN | R_BRACK
-                )
-        })
+        ) || self.bound_lifetime || (in_where && self.prev_top_kind == COMMA)
     }
 
     fn on_step(&mut self, was_top: bool, is_top: bool, kind: SyntaxKind, d: Delim) {
@@ -108,13 +98,112 @@ impl TopClauseState {
                 self.bound_lifetime = false;
                 self.prev_top_kind = FOR_KW;
             } else {
-                self.bound_lifetime =
-                    kind == LIFETIME_IDENT && self.prev_top_kind == SyntaxKind::PLUS;
+                self.bound_lifetime = kind == LIFETIME_IDENT
+                    && matches!(self.prev_top_kind, SyntaxKind::PLUS | SyntaxKind::COLON);
                 self.prev_top_kind =
                     if d == Delim::Arrow { SyntaxKind::THIN_ARROW } else { kind };
             }
         }
     }
+}
+
+/// Read the suffix after contextual `by`. Outside a turbofish, `<` and `>` may be
+/// comparisons. A top-level semicolon or `where` ends the expression.
+fn delegation_target<'t>(
+    text: &'t str,
+    lexed: &parser::LexedStr<'_>,
+    edition: Edition,
+    after_comma: bool,
+    mut suffix: impl Iterator<Item = Tok>,
+) -> Result<Option<&'t str>, HeaderError> {
+    use SyntaxKind::{COLON, COLON2, EQ, PLUS};
+    let Some(first) = suffix.next() else { return Ok(None) };
+    if matches!(first.kind, COMMA | PLUS | SEMICOLON | WHERE_KW | R_ANGLE | R_PAREN | R_BRACK)
+        || (after_comma && first.kind == COLON2)
+        || (first.kind == COLON && (after_comma || !text[first.start..].starts_with("::")))
+    {
+        return Ok(None);
+    }
+    let mut depth = Brackets::default();
+    let mut last = first;
+    let mut path_separator = false;
+    let mut needs_rhs = false;
+    for tok in core::iter::once(first).chain(suffix) {
+        if depth.group == 0 && matches!(tok.kind, WHERE_KW | SEMICOLON) {
+            if depth.angle != 0 || needs_rhs {
+                return Err(HeaderError::Unclosed);
+            }
+            return Ok(text.get(first.start..last.end));
+        }
+        // After a comma, `by<T>: Copy` is another predicate. A qualified
+        // expression such as `<T as Tr>::get(self)` has a double colon.
+        if depth.is_top() && after_comma && matches!(first.kind, L_ANGLE | L_PAREN)
+            && tok.kind == COLON && !(last.kind == COLON && last.end == tok.start)
+            && !text[tok.start..].starts_with("::")
+        {
+            return Ok(None);
+        }
+        // LexedStr splits `::`, `>>` and arrows into their individual punctuation.
+        // Within `::<...>`, use the same nested type walk as the impl header.
+        let d = delim(tok.kind, matches!(last.kind, MINUS | EQ) && last.end == tok.start);
+        // A `>` outside the turbofish is an operator and needs a right operand.
+        needs_rhs = depth.is_top() && d == Delim::CloseAngle;
+        if depth.angle != 0 || (path_separator && tok.kind == L_ANGLE) {
+            depth.step(d)
+        } else {
+            depth.step_group(d)
+        }
+        .map_err(|()| HeaderError::Unclosed)?;
+        path_separator = tok.kind == COLON2
+            || (tok.kind == COLON && last.kind == COLON && last.end == tok.start);
+        last = tok;
+    }
+    if !depth.is_top() || needs_rhs {
+        return Err(HeaderError::Unclosed);
+    }
+    if last.kind != R_CURLY {
+        return Ok(text.get(first.start..last.end));
+    }
+
+    // A header can end in a block expression, and a whole item can end in overrides.
+    // Let the grammar's expr_no_struct distinguish the two in this ambiguous case.
+    use parser::{Extensions, OutlineStrStep, StrStep, TopEntryPoint};
+    let input = lexed.to_input(parser_edition(edition));
+    // An isolated item has no crate attributes from which to detect its extensions.
+    let tokens = input.tokens().with_extensions(Extensions::ALL_BLAZE);
+    let output = TopEntryPoint::SourceFile.parse_outline(tokens);
+    let mut offset = 0usize;
+    let mut nesting = 0usize;
+    let mut end = None;
+    let mut recovered = false;
+    let complete = lexed.intersperse_trivia_outline(&output, &mut |step| match step {
+        OutlineStrStep::Step(StrStep::Enter { kind }) => {
+            if nesting > 0 || (kind == SyntaxKind::IMPL_DELEGATE && offset < first.start) {
+                nesting += 1;
+            }
+        }
+        OutlineStrStep::Step(StrStep::Exit) => {
+            if nesting > 0 {
+                nesting -= 1;
+                if nesting == 0 {
+                    end = Some(offset);
+                }
+            }
+        }
+        OutlineStrStep::Step(StrStep::Token { text, .. }) | OutlineStrStep::Lazy { text, .. } => {
+            offset += text.len();
+        }
+        OutlineStrStep::Step(StrStep::Error { msg, pos }) => {
+            // A signature alone can end with the delegate's closing brace. Only
+            // the absent impl body at that boundary is expected.
+            recovered |= pos != last.end || msg != "expected `{` or `;`";
+        }
+    });
+    if !complete || recovered {
+        return Err(HeaderError::Unclosed);
+    }
+    let target = end.and_then(|end| text.get(first.start..end)).filter(|s| !s.is_empty());
+    target.map(Some).ok_or(HeaderError::Unclosed)
 }
 
 /// The header `text` of an impl item read in `edition`, its parameter names in `alloc`.
@@ -147,7 +236,7 @@ pub fn impl_header<'t, 'a>(
             Some(tok) if tok.kind == IDENT && word(tok) == "default" => {
                 flags = flags.union(ImplFlags::DEFAULT);
             }
-            _ => break,
+            Some(_) | None => break,
         }
         at += 1;
     }
@@ -166,11 +255,10 @@ pub fn impl_header<'t, 'a>(
             at += 1;
             match walk.next(tok.kind, tok_delim(&toks, i)) {
                 ParamTok::Start => {
-                    let name = match tok.kind {
-                        LIFETIME_IDENT => None,
-                        CONST_KW => toks.get(i + 1).filter(|it| it.kind == IDENT).map(word),
-                        IDENT => Some(word(&tok)),
-                        _ => None,
+                    let name = if tok.kind == CONST_KW {
+                        toks.get(i + 1).filter(|it| it.kind == IDENT).map(word)
+                    } else {
+                        (tok.kind == IDENT).then(|| word(&tok))
                     };
                     if let Some(name) = name {
                         params.push(name);
@@ -191,7 +279,7 @@ pub fn impl_header<'t, 'a>(
     let mut depth = Brackets::default();
     let mut split = None;
     let mut end = toks.len();
-    let mut delegate_by: Option<usize> = None;
+    let mut delegate_expr = None;
     let mut in_where = false;
     let mut top_state = TopClauseState::new();
     for i in at..toks.len() {
@@ -203,11 +291,15 @@ pub fn impl_header<'t, 'a>(
             } else if split.is_some()
                 && kind == IDENT
                 && word(&toks[i]) == "by"
-                && top_state.is_delegation_boundary(toks.get(i + 1).map(|t| t.kind), in_where)
+                && top_state.is_delegation_boundary(in_where)
             {
-                end = end.min(i);
-                delegate_by = Some(i);
-                break;
+                delegate_expr = delegation_target(
+                    text, &lexed, edition, top_state.prev_top_kind == COMMA, toks[i + 1..].iter().copied(),
+                )?;
+                if delegate_expr.is_some() {
+                    end = end.min(i);
+                    break;
+                }
             } else if kind == WHERE_KW && split.is_some() {
                 end = end.min(i);
                 in_where = true;
@@ -226,27 +318,6 @@ pub fn impl_header<'t, 'a>(
     let span = |from: usize, to: usize| -> Option<&'t str> {
         (from < to).then(|| text.get(toks[from].start..toks[to - 1].end).map(str::trim)).flatten()
     };
-    // Extract optional `by <expr>` delegation target either directly after self_ty or after
-    // a `where` clause (before `{` or `;`).
-    let mut delegate_expr = None;
-    if let Some(by_idx) = delegate_by {
-        let mut d = Brackets::default();
-        let mut del_end = toks.len();
-        for i in by_idx + 1..toks.len() {
-            let kind = toks[i].kind;
-            if d.is_top() && matches!(kind, WHERE_KW | L_CURLY | SEMICOLON) {
-                del_end = i;
-                break;
-            }
-            if d.step(tok_delim(&toks, i)).is_err() {
-                return Err(HeaderError::Unclosed);
-            }
-        }
-        if !d.is_top() {
-            return Err(HeaderError::Unclosed);
-        }
-        delegate_expr = span(by_idx + 1, del_end);
-    }
     let (trait_, self_ty) = match split {
         Some(split) => {
             // Only a trait before `for` can be negated. In `impl !`, the bang
@@ -268,7 +339,7 @@ pub fn impl_header<'t, 'a>(
     Ok(ImplHeader { flags, params: params.freeze(), trait_, self_ty, delegate_expr })
 }
 
-/// Zero-allocation extraction of the optional `by <expr>` trait delegation target from an
+/// Extract the optional `by <expr>` trait delegation target from an
 /// `impl` header or full `impl` item text.
 ///
 /// Returns `None` immediately without lexing when `"by"` does not appear in `text`.
@@ -287,9 +358,6 @@ pub fn impl_delegate_expr<'t>(text: &'t str, edition: Edition) -> Option<&'t str
     let mut seen_for = false;
     let mut in_where = false;
     let mut top_state = TopClauseState::new();
-    let mut by_end: Option<usize> = None;
-    let mut expr_start: Option<usize> = None;
-    let mut expr_end: usize = 0;
 
     for i in 0..lexed.len() {
         let start = offset;
@@ -304,15 +372,7 @@ pub fn impl_delegate_expr<'t>(text: &'t str, edition: Edition) -> Option<&'t str
         let word = text.get(start..offset).unwrap_or("");
         let was_top = depth.is_top();
         if was_top {
-            if let Some(after_by) = by_end {
-                if matches!(kind, WHERE_KW | L_CURLY | SEMICOLON) {
-                    break;
-                }
-                if expr_start.is_none() && start >= after_by {
-                    expr_start = Some(start);
-                }
-                expr_end = offset;
-            } else if !seen_impl {
+            if !seen_impl {
                 if kind == IMPL_KW {
                     seen_impl = true;
                 }
@@ -326,17 +386,20 @@ pub fn impl_delegate_expr<'t>(text: &'t str, edition: Edition) -> Option<&'t str
                 in_where = true;
             } else if matches!(kind, L_CURLY | SEMICOLON) {
                 return None;
-            } else if kind == IDENT && word == "by" {
-                let next = (i + 1..lexed.len()).map(|j| lexed.kind(j)).find(|k| !k.is_trivia());
-                if top_state.is_delegation_boundary(next, in_where) {
-                    by_end = Some(offset);
+            } else if kind == IDENT && word == "by" && top_state.is_delegation_boundary(in_where) {
+                let mut end = offset;
+                let suffix = (i + 1..lexed.len()).filter_map(|j| {
+                    let start = end;
+                    end += lexed.text_len(j);
+                    let kind = lexed.kind(j);
+                    (!kind.is_trivia()).then_some(Tok { kind, start, end })
+                });
+                match delegation_target(text, &lexed, edition, top_state.prev_top_kind == COMMA, suffix) {
+                    Ok(Some(target)) => return Some(target),
+                    Ok(None) => {}
+                    Err(_) => return None,
                 }
             }
-        } else if by_end.is_some() {
-            if expr_start.is_none() {
-                expr_start = Some(start);
-            }
-            expr_end = offset;
         }
         if depth.step(d).is_err() {
             return None;
@@ -344,9 +407,7 @@ pub fn impl_delegate_expr<'t>(text: &'t str, edition: Edition) -> Option<&'t str
         // A closing delimiter completes the type even when the opener was its first token.
         top_state.on_step(was_top, depth.is_top(), kind, d);
     }
-    let s = expr_start?;
-    let slice = text.get(s..expr_end)?.trim();
-    (!slice.is_empty()).then_some(slice)
+    None
 }
 
 /// Why an item's declared lifetimes were not counted ([`declared_lifetimes`]).
@@ -478,7 +539,7 @@ pub fn declared_lifetimes(text: &str, edition: Edition) -> Result<u16, GenericsE
 /// Bitmask of an `impl` item's type/const generic parameter indices (`0..64`, lifetimes omitted,
 /// matching `impl_header`'s `params` / `PNode::Param(p)` numbering) marked `#[may_dangle]`
 /// (RFC 1327, e.g. `unsafe impl<#[may_dangle] T: ?Sized, A: Allocator> Drop for Arc<T, A>` ->
-/// bit 0 set). One pass over the tokens, nothing kept (rule 11).
+/// bit 0 set). Only an unsafe impl can opt out of strict drop checking.
 pub fn impl_may_dangle_params(text: &str, edition: Edition) -> Result<u64, GenericsError> {
     #[derive(Clone, Copy)]
     enum At {
@@ -494,6 +555,7 @@ pub fn impl_may_dangle_params(text: &str, edition: Edition) -> Result<u64, Gener
     let mut params = Params::new();
     let mut mask = 0u64;
     let mut param_idx = 0u32;
+    let mut unsafe_impl = false;
     let mut has_may_dangle = false;
     let mut prev: Option<(SyntaxKind, usize)> = None;
     let mut offset = 0;
@@ -511,6 +573,10 @@ pub fn impl_may_dangle_params(text: &str, edition: Edition) -> Result<u64, Gener
                 if group == 0 && kind == IMPL_KW {
                     At::Open
                 } else {
+                    if group == 0 {
+                        unsafe_impl = kind == UNSAFE_KW
+                            || (unsafe_impl && (kind == CONST_KW || (kind == IDENT && word == "default")));
+                    }
                     let mut brackets = Brackets { group, angle: 0 };
                     brackets.step_group(d).map_err(|()| GenericsError::Unclosed)?;
                     At::Seek { group: brackets.group }
@@ -524,24 +590,27 @@ pub fn impl_may_dangle_params(text: &str, edition: Edition) -> Result<u64, Gener
                 }
             }
             At::In => {
-                if params.attr && params.depth.group == 1 && kind == IDENT && word == "may_dangle" {
-                    has_may_dangle = true;
+                // Inspect the entire attribute at its own opening bracket. The next
+                // two non-trivia tokens must be exactly the bare name and the close.
+                if unsafe_impl && params.pound && kind == L_BRACK {
+                    let mut tail = (i + 1..lexed.len()).filter(|&j| !lexed.kind(j).is_trivia());
+                    if let Some(name) = tail.next() {
+                        has_may_dangle |= lexed.kind(name) == IDENT
+                            && lexed.text(name) == "may_dangle"
+                            && tail.next().is_some_and(|j| lexed.kind(j) == R_BRACK);
+                    }
+                } else if kind == COMMA && params.depth.is_top() {
+                    has_may_dangle = false;
                 }
                 match params.next(kind, d) {
                     ParamTok::End => return Ok(mask),
                     ParamTok::Unclosed => return Err(GenericsError::Unclosed),
                     ParamTok::Start => {
-                        match kind {
-                            IDENT => {
-                                if has_may_dangle && param_idx < 64 {
-                                    mask |= 1u64 << param_idx;
-                                }
-                                param_idx = param_idx.saturating_add(1);
-                            }
-                            CONST_KW => {
-                                param_idx = param_idx.saturating_add(1);
-                            }
-                            _ => {}
+                        if kind == IDENT && has_may_dangle && param_idx < 64 {
+                            mask |= 1u64 << param_idx;
+                        }
+                        if matches!(kind, IDENT | CONST_KW) {
+                            param_idx = param_idx.saturating_add(1);
                         }
                         has_may_dangle = false;
                         At::In
@@ -608,17 +677,17 @@ enum Delim {
     CloseGroup,
     OpenAngle,
     CloseAngle,
-    /// The `>` of a `->`: no bracket.
+    /// The `>` of a `->` or `=>`: no bracket.
     Arrow,
     Other,
 }
 
-fn delim(kind: SyntaxKind, prev_minus_adjacent: bool) -> Delim {
+fn delim(kind: SyntaxKind, arrow_prefix: bool) -> Delim {
     match kind {
         L_PAREN | L_BRACK | L_CURLY => Delim::OpenGroup,
         R_PAREN | R_BRACK | R_CURLY => Delim::CloseGroup,
         L_ANGLE => Delim::OpenAngle,
-        R_ANGLE if prev_minus_adjacent => Delim::Arrow,
+        R_ANGLE if arrow_prefix => Delim::Arrow,
         R_ANGLE => Delim::CloseAngle,
         _ => Delim::Other,
     }
@@ -715,6 +784,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn may_dangle_requires_unsafe_and_a_bare_attribute() {
+        let mask = |src: &str| impl_may_dangle_params(src, Edition::E2024);
+        for src in [
+            "impl<#[may_dangle] T> Drop for S<T>",
+            "#[attr(unsafe)] impl<#[may_dangle] T> Drop for S<T>",
+            "unsafe impl<#[rustfmt::may_dangle] T> Drop for S<T>",
+            "unsafe impl<#[foo::may_dangle] T> Drop for S<T>",
+            "unsafe impl<#[::may_dangle] T> Drop for S<T>",
+            "unsafe impl<#[may_dangle::x] T> Drop for S<T>",
+            "unsafe impl<#[may_dangle(x)] T> Drop for S<T>",
+            "unsafe impl<#[may_dangle = true] T> Drop for S<T>",
+            "unsafe impl<#[cfg_attr(x, may_dangle)] T> Drop for S<T>",
+        ] {
+            assert_eq!(mask(src), Ok(0), "{src}");
+        }
+        assert_eq!(
+            mask("#[outer] const unsafe impl<#[may_dangle] 'a, T, const N: usize, \
+                  #[a] #[ /* x */ may_dangle /* y */ ] #[b] U, V> Drop for S<'a, T, N, U, V>"),
+            Ok(0b100),
+        );
+    }
+
+    #[test]
+    fn delegation_rejects_unclosed_turbofish_and_recovered_expressions() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for src in [
+            "impl Tr for S by self.get::<T;",
+            "impl Tr for S by self.get::<T>>;",
+            "impl Tr for S by self.get::<T>> where T: Copy;",
+            "impl Tr for S by self.get::<T>>",
+            "impl Tr for S by self.get::<Vec<T>();",
+            "impl Tr for S by self.get::<fn() -> T;",
+            "impl Tr for S by self.inner unexpected {}",
+        ] {
+            let error = with alloc = alloc { impl_header(src, Edition::E2024).unwrap_err() };
+            assert_eq!(error, HeaderError::Unclosed, "{src}");
+            assert_eq!(impl_delegate_expr(src, Edition::E2024), None, "{src}");
+        }
+    }
+
+    #[test]
     fn delegation_requires_a_complete_type_or_bound() {
         let alloc = blaze_own::testing::heap().alloc();
         for (src, ty, target) in [
@@ -732,9 +842,29 @@ mod tests {
             ("impl Tr for S where T: crate::by<U> {}", "S", None),
             ("impl Tr for S where T: Clone, by: Copy {}", "S", None),
             ("impl Tr for S where T: Clone, by::Tr: Copy {}", "S", None),
+            ("impl<'a, T: 'a> Tr for W<'a, T> where &'a by<T>: Copy {}", "W<'a, T>", None),
+            ("impl Tr for S where &mut 'a by<T>: Copy {}", "S", None),
+            ("impl Tr for S where &'a mut by<T>: Copy {}", "S", None),
+            ("impl Tr for S where by<T>: Copy {}", "S", None),
+            ("impl Tr for S where T: Clone, by<T>: Copy {}", "S", None),
             ("impl Tr for S where T: for<'a> by<'a> {}", "S", None),
             ("impl Tr for dyn for<'a> by<'a> {}", "dyn for<'a> by<'a>", None),
             ("impl Tr for S by self.inner {}", "S", Some("self.inner")),
+            (
+                "impl Tr for S by with numeric(acc = f32) { self.inner } {}",
+                "S",
+                Some("with numeric(acc = f32) { self.inner }"),
+            ),
+            (
+                "impl Tr for S by self.get::<fn() -> Vec<T>>();",
+                "S",
+                Some("self.get::<fn() -> Vec<T>>()"),
+            ),
+            ("impl Tr for S by a < b;", "S", Some("a < b")),
+            ("impl Tr for S by self.get::<A<B>>();", "S", Some("self.get::<A<B>>()")),
+            ("impl Tr for S by self.get::<T>> 1;", "S", Some("self.get::<T>> 1")),
+            ("impl Tr for S by self.get::<T>() >> 1;", "S", Some("self.get::<T>() >> 1")),
+            ("impl Tr for S by self.a >> 1;", "S", Some("self.a >> 1")),
             ("impl Tr for S by ::module::get(self) {}", "S", Some("::module::get(self)")),
             ("impl Tr for dyn Trait + 'static by self.0 {}", "dyn Trait + 'static", Some("self.0")),
             ("impl Tr for Wrap<T> by self.0 {}", "Wrap<T>", Some("self.0")),
@@ -744,6 +874,21 @@ mod tests {
             ("impl Tr for [T] by self.0 {}", "[T]", Some("self.0")),
             ("impl Tr for S where T: Clone by self.0 {}", "S", Some("self.0")),
             ("impl Tr for S where T: Clone, by self.0 {}", "S", Some("self.0")),
+            ("impl Tr for S where T: 'a by self.0;", "S", Some("self.0")),
+            ("impl Tr for S where T: Clone, by <T as Tr>::get(self);", "S", Some("<T as Tr>::get(self)")),
+            ("impl Tr for S by { let v = self.0; v };", "S", Some("{ let v = self.0; v }")),
+            ("impl Tr for S by { self.0 }", "S", Some("{ self.0 }")),
+            ("impl Tr for S by { self.0 } { fn f() {} }", "S", Some("{ self.0 }")),
+            (
+                "impl Read for Wrapper by if self.flag { self.left } else { self.right };",
+                "Wrapper",
+                Some("if self.flag { self.left } else { self.right }"),
+            ),
+            (
+                "impl Tr for S where T: Clone by if self.n < 2 { self.x } else { self.y }",
+                "S",
+                Some("if self.n < 2 { self.x } else { self.y }"),
+            ),
         ] {
             let header = with alloc = alloc { impl_header(src, Edition::E2024).unwrap() };
             assert_eq!(header.self_ty, ty, "{src}");

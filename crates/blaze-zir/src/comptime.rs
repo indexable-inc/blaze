@@ -1,7 +1,7 @@
 //! Direct ZIR structural registration and extraction for Blaze's 2040 typed comptime
 //! metaprogramming (`Type::struct_from` synthesized structs and `comptime for` `impl` blocks).
 //!
-//! Zero re-lexing, zero token streams, zero string pasting:
+//! Direct registration without constructing source files or token streams:
 //! - [`synthesize_struct_slab`] registers a validated [`SynthesizedStructEntry`] directly as a
 //!   first-class `ItemKind::Struct` + `ItemKind::Field` [`ZirSlab`] passing [`ZirView::validate`].
 //! - [`expand_impl_for_to_slab`] registers an [`ExpandedAssocList`] directly as a first-class
@@ -19,6 +19,7 @@ use blaze_comptime::{
 };
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
+use blaze_surface::WrittenVis;
 use parser::{Edition, Extensions, SyntaxKind as K};
 
 use crate::{
@@ -27,6 +28,7 @@ use crate::{
 };
 
 const SYNTH_FIELD_HASH_DOMAIN: &str = "blaze.zir.synth_field.v1";
+const SYNTH_IMPL_HASH_DOMAIN: &str = "blaze.zir.synth_impl.v1";
 const SYNTH_ASSOC_HASH_DOMAIN: &str = "blaze.zir.synth_assoc.v1";
 
 /// Converts a comptime [`StructRepr`] into ZIR's [`ReprMetadata`].
@@ -156,7 +158,14 @@ pub fn expand_impl_for_to_slab(
     let impl_name_ptr = push_zir_name_with_detail(&mut file, impl_target_name, "")?;
     let impl_data = (K::IMPL as u64) | ((total_insts as u64) << 32);
     push_synth_inst(&mut file, ZirTag::ImplHead, 0, impl_data, 0);
-    let digest = expanded.digest();
+    // The field expansion alone is shared by impls on different receivers.
+    // Commit to the full receiver spelling, including its generic arguments.
+    let mut key = Hasher::new_derive_key(SYNTH_IMPL_HASH_DOMAIN);
+    key.update(&[edition as u8, extensions.bits()]);
+    key.update(&(impl_target_name.len() as u64).to_le_bytes());
+    key.update(impl_target_name.as_bytes());
+    key.update(&expanded.digest());
+    let digest = key.finalize();
     push_synth_item(
         &mut file,
         ItemKind::Impl,
@@ -175,12 +184,14 @@ pub fn expand_impl_for_to_slab(
         let name = expanded.item_name(item);
         let body_snippet = expanded.str_at(item.body_snippet);
         let name_ptr = push_zir_name_with_detail(&mut file, name, body_snippet)?;
-        let (kind, syntax, tag) = match item.kind {
-            AssocItemKind::Fn => (ItemKind::Fn, K::FN, ZirTag::FnSig),
-            AssocItemKind::Const => (ItemKind::Const, K::CONST, ZirTag::Item),
-            AssocItemKind::Type => (ItemKind::Type, K::TYPE_ALIAS, ZirTag::Item),
+        let (kind, syntax, tag, mut flags) = match item.kind {
+            AssocItemKind::Fn => (ItemKind::Fn, K::FN, ZirTag::FnSig, template_fn_modifiers(body_snippet)),
+            AssocItemKind::Const => (ItemKind::Const, K::CONST, ZirTag::Item, inst_flags::CONST),
+            AssocItemKind::Type => (ItemKind::Type, K::TYPE_ALIAS, ZirTag::Item, 0),
         };
-        let flags = if item.vis.is_pub() { inst_flags::PUBLIC } else { 0 };
+        if item.vis.is_pub() {
+            flags |= inst_flags::PUBLIC;
+        }
         let data = (syntax as u64) | (1u64 << 32);
         push_synth_inst(&mut file, tag, flags, data, child_idx);
 
@@ -439,6 +450,49 @@ pub fn extract_comptime_for_blocks<'a>(
     LinearGuard::dismiss(out)
 }
 
+// ExpandedAssocList keeps the declaration text but has no modifier column.
+// Stream just the prefix through `fn`, ignoring attributes and pub(...) groups.
+// A caller supplying only the parameter/body suffix has no written modifiers.
+fn template_fn_modifiers(text: &str) -> u8 {
+    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind as T, tokenize};
+
+    let mut flags = 0;
+    let mut depth = 0usize;
+    let mut after_pub = false;
+    let mut start = 0;
+    for token in tokenize(text, FrontmatterAllowed::No, Cpu::BASELINE) {
+        let end = start + token.len as usize;
+        let spelling = &text[start..end];
+        start = end;
+        if matches!(token.kind, T::Whitespace | T::LineComment { .. } | T::BlockComment { .. }) {
+            continue;
+        }
+        if depth == 0 {
+            // A suffix can itself mention `unsafe fn` in a bound or return type.
+            if matches!(token.kind, T::Lt | T::OpenBrace)
+                || (token.kind == T::OpenParen && !after_pub)
+            {
+                return 0;
+            }
+            after_pub = spelling == "pub";
+        }
+        if matches!(token.kind, T::OpenBracket | T::OpenParen | T::OpenBrace) {
+            depth += 1;
+        } else if matches!(token.kind, T::CloseBracket | T::CloseParen | T::CloseBrace) {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && token.kind == T::Ident {
+            match spelling {
+                "fn" => return flags,
+                "unsafe" => flags |= inst_flags::UNSAFE,
+                "const" => flags |= inst_flags::CONST,
+                "async" => flags |= inst_flags::ASYNC,
+                _ => {}
+            }
+        }
+    }
+    0
+}
+
 fn assoc_kind(byte: u8) -> Option<AssocItemKind> {
     match ItemKind::from_byte(byte)? {
         ItemKind::Fn => Some(AssocItemKind::Fn),
@@ -460,25 +514,50 @@ pub fn extract_comptime_for_template_items<'a>(
         CapVec::<ZirComptimeForTemplateItem<'a>>::new(),
         move |v: CapVec<ZirComptimeForTemplateItem<'a>>| v.drop_with(alloc),
     );
-    for i in 0..view.item_kind.len() {
-        if view.item_parent[i] != block.impl_item.0 {
+    // The loop's preorder instruction range indexes only its own declarations.
+    // Jump over each child subtree, including any items nested in its body.
+    let root = block.for_inst.0 as usize;
+    if view.tags.get(root).copied() != Some(ZirTag::Loop as u8) {
+        return LinearGuard::dismiss(out);
+    }
+    let end = root + (view.data[root] >> 32) as usize;
+    let mut cursor = root + 1;
+    let outline = view.outline();
+    while cursor < end {
+        let inst = cursor;
+        cursor += 1;
+        let item = ItemIdx(view.inst_item[inst]);
+        let i = item.0 as usize;
+        if view.item_parent.get(i) != Some(&block.impl_item.0)
+            || view.item_sig_range[i].start as usize != inst
+        {
             continue;
         }
+        cursor = cursor.max(view.item_body_range[i].end as usize);
         let toks = view.item_tokens[i];
         if toks.start < block.token_range.start || toks.end > block.token_range.end {
             continue;
         }
         let Some(kind) = assoc_kind(view.item_kind[i]) else { continue };
-        let root = view.item_sig_range[i].start as usize;
-        let vis = if view.flags[root] & inst_flags::PUBLIC != 0 {
-            FieldVis::Pub
-        } else {
-            FieldVis::Private
+        // PUBLIC on parsed instructions means a `pub` token was present.
+        // Only an unrestricted declaration may export a synthetic PUBLIC bit.
+        let vis = match outline.item(item).expect("loop child in item directory").visibility() {
+            WrittenVis::Pub => FieldVis::Pub,
+            WrittenVis::Crate => FieldVis::PubCrate,
+            WrittenVis::Super => FieldVis::PubSuper,
+            WrittenVis::In(path) => match &view.strings[path.start as usize..path.end as usize] {
+                b"crate" => FieldVis::PubCrate,
+                b"super" => FieldVis::PubSuper,
+                // FieldVis cannot encode arbitrary paths. Keep the original
+                // spelling in the snippet and never widen its visibility.
+                _ => FieldVis::Private,
+            },
+            WrittenVis::Private | WrittenVis::SelfOnly | WrittenVis::WithoutIn(_) => FieldVis::Private,
         };
         let name_template = view.item_name_text(i);
-        let body_snippet = view.item_source_text(i).unwrap_or("");
+        let body_snippet = view.item_source_text(i).expect("template source in validated loop");
         out.push(ZirComptimeForTemplateItem {
-            item: ItemIdx(i as u32),
+            item,
             kind,
             vis,
             name_template,
@@ -505,78 +584,43 @@ pub fn extract_impl_receiver_name<'a>(view: ZirView<'a>, impl_item: ItemIdx) -> 
     if *view.item_kind.get(idx)? != ItemKind::Impl as u8 {
         return None;
     }
-    let sig = *view.item_sig_tokens.get(idx)?;
-    let start = sig.start as usize;
-    let end = sig.end as usize;
-    if end <= start || end > view.raw_tokens.len() {
-        return None;
-    }
-
-    // Locate top-level `impl` keyword (skipping attributes).
-    let mut impl_kw = None;
-    let mut depth = 0u32;
-    for t in start..end {
-        match parser::word_kind(view.raw_tokens[t]) {
-            K::L_BRACK | K::L_PAREN | K::L_CURLY => depth += 1,
-            K::R_BRACK | K::R_PAREN | K::R_CURLY => depth = depth.saturating_sub(1),
-            K::IMPL_KW if depth == 0 => {
-                impl_kw = Some(t);
+    // The parser already delimited the generic list, optional trait and
+    // receiver. Walk only direct children of IMPL. Neither split nor joined
+    // arrows inside a type can terminate a generic list or introduce a `for`.
+    let sig = *view.item_sig_range.get(idx)?;
+    let mut cursor = sig.start as usize + 1;
+    let mut after_impl = false;
+    let mut receiver = None;
+    while cursor < sig.end as usize {
+        let tag = view.tags[cursor];
+        let data = view.data[cursor];
+        let syntax = data as u16;
+        if tag == ZirTag::Token as u8 {
+            if syntax == K::IMPL_KW as u16 {
+                after_impl = true;
+            } else if syntax == K::FOR_KW as u16 {
+                receiver = None;
+            }
+            cursor += 1;
+        } else if tag == ZirTag::MacroCall as u8 {
+            cursor += 1;
+        } else {
+            if syntax == K::WHERE_CLAUSE as u16 || syntax == K::IMPL_DELEGATE as u16 {
                 break;
             }
-            _ => {}
+            if after_impl && syntax != K::GENERIC_PARAM_LIST as u16 {
+                receiver = Some(view.inst_tokens[cursor]);
+            }
+            cursor += (data >> 32) as usize;
         }
     }
-    let mut scan = impl_kw? + 1;
-    // Skip optional impl generic parameter list `<...>`.
-    if scan < end && parser::word_kind(view.raw_tokens[scan]) == K::L_ANGLE {
-        let mut angles = 1u32;
-        scan += 1;
-        while scan < end && angles > 0 {
-            match parser::word_kind(view.raw_tokens[scan]) {
-                K::L_ANGLE => angles += 1,
-                K::R_ANGLE => angles -= 1,
-                _ => {}
-            }
-            scan += 1;
-        }
-    }
-    // Skip optional `const` / `!` qualifiers.
-    while scan < end
-        && matches!(parser::word_kind(view.raw_tokens[scan]), K::CONST_KW | K::BANG)
-    {
-        scan += 1;
-    }
-    // Find top-level `for` (trait impl) and `where` / `{` end boundary.
-    let mut for_kw = None;
-    let mut header_end = end;
-    let mut paren_depth = 0u32;
-    let mut angle_depth = 0u32;
-    for t in scan..end {
-        match parser::word_kind(view.raw_tokens[t]) {
-            K::L_BRACK | K::L_PAREN | K::L_CURLY => paren_depth += 1,
-            K::R_BRACK | K::R_PAREN | K::R_CURLY => paren_depth = paren_depth.saturating_sub(1),
-            K::L_ANGLE if paren_depth == 0 => angle_depth += 1,
-            K::R_ANGLE if paren_depth == 0 => angle_depth = angle_depth.saturating_sub(1),
-            K::FOR_KW if paren_depth == 0 && angle_depth == 0 => {
-                for_kw = Some(t);
-            }
-            K::WHERE_KW if paren_depth == 0 && angle_depth == 0 => {
-                header_end = t;
-                break;
-            }
-            _ => {}
-        }
-    }
-    let ty_start = match for_kw {
-        Some(f) => f + 1,
-        None => scan,
-    };
-    if ty_start >= header_end {
+    let tokens = receiver?;
+    if tokens.is_empty() {
         return None;
     }
-    let lo = view.token_ranges[ty_start].start as usize;
-    let hi = view.token_ranges[header_end - 1].end as usize;
-    core::str::from_utf8(view.strings.get(lo..hi)?).ok().map(str::trim)
+    let lo = view.token_ranges.get(tokens.start as usize)?.start as usize;
+    let hi = view.token_ranges.get((tokens.end - 1) as usize)?.end as usize;
+    core::str::from_utf8(view.strings.get(lo..hi)?).ok()
 }
 
 /// Collects explicit (non-`comptime for`) associated items already declared on `impl_item`
@@ -590,25 +634,34 @@ pub fn extract_explicit_impl_items<'a>(
         CapVec::<ExistingAssocItem<'a>>::new(),
         move |v: CapVec<ExistingAssocItem<'a>>| v.drop_with(alloc),
     );
+    if view.item_kind.get(impl_item.0 as usize).copied() != Some(ItemKind::Impl as u8) {
+        return LinearGuard::dismiss(out);
+    }
     // An item belongs to a loop iff a loop starting no later than the item
     // reaches its end. Prefix maxima cover nested and unordered loop ranges.
     let mut ranges = crate::scratch::guard(CapVec::<RangeU32>::with_capacity(for_blocks.len()), alloc);
     for block in for_blocks {
         ranges.push(block.token_range);
     }
-    ranges.sort_unstable_by_key(|range| range.start);
-    let mut furthest = 0;
-    for range in ranges.as_mut_slice() {
-        furthest = furthest.max(range.end);
-        range.end = furthest;
+    if !ranges.as_slice().windows(2).all(|pair| pair[0].start <= pair[1].start) {
+        ranges.sort_unstable_by_key(|range| range.start);
     }
-    for i in 0..view.item_kind.len() {
+    let mut past = 0;
+    let mut furthest = 0;
+    // Items and extracted loops are both in preorder. Merge once within
+    // this impl, retaining the furthest enclosing end for nested loops.
+    let first = impl_item.0 as usize + 1;
+    let end = impl_item.0 as usize + view.item_subtree_size(impl_item.0) as usize;
+    for i in first..end {
         if view.item_parent[i] != impl_item.0 {
             continue;
         }
         let toks = view.item_tokens[i];
-        let past = ranges.partition_point(|range| range.start <= toks.start);
-        if past != 0 && toks.end <= ranges[past - 1].end {
+        while past < ranges.len() && ranges[past].start <= toks.start {
+            furthest = furthest.max(ranges[past].end);
+            past += 1;
+        }
+        if past != 0 && toks.end <= furthest {
             continue;
         }
         let Some(kind) = assoc_kind(view.item_kind[i]) else { continue };
@@ -706,6 +759,116 @@ mod tests {
     use super::*;
     use crate::lower_file;
     use crate::scratch::guard;
+
+    #[test]
+    fn impl_receiver_uses_parsed_types_across_arrows() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = br#"
+            impl<F: Fn() -> u8> W<F> {}
+            impl<F: Fn() -> u8> Trait<fn() -> u8> for W<F> where F: Copy {}
+            impl Trait for W<fn() -> u8> {}
+        "#;
+        with alloc = alloc {
+            let file = guard(lower_file(src, Edition::Edition2024, Extensions::NONE).unwrap(), alloc);
+            let view = file.view();
+            assert_eq!(extract_impl_receiver_name(view, ItemIdx(0)), Some("W<F>"));
+            assert_eq!(extract_impl_receiver_name(view, ItemIdx(1)), Some("W<F>"));
+            assert_eq!(extract_impl_receiver_name(view, ItemIdx(2)), Some("W<fn() -> u8>"));
+        }
+    }
+
+    #[test]
+    fn impl_loops_partition_restricted_templates_and_explicit_items() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ext = parser::BlazeEdition::Blaze2026_11.default_extensions();
+        let src = br#"
+            impl W {
+                comptime for f in S::FIELDS {
+                    pub(crate) const unsafe fn get_{f.name}() {}
+                    pub(super) async fn set_{f.name}() {}
+                }
+                fn between() {}
+                comptime for f in S::FIELDS {
+                    pub(self) fn local_{f.name}() {}
+                    pub(in crate::nested) fn scoped_{f.name}() {}
+                }
+            }
+            impl Other { fn outside() {} }
+        "#;
+        with alloc = alloc {
+            let file = guard(lower_file(src, Edition::Edition2024, ext).unwrap(), alloc);
+            let view = file.view();
+            let blocks = guard(extract_comptime_for_blocks(view, ItemIdx(0)), alloc);
+            assert_eq!(blocks.len(), 2);
+            let first = guard(extract_comptime_for_template_items(view, blocks[0]), alloc);
+            let second = guard(extract_comptime_for_template_items(view, blocks[1]), alloc);
+            assert_eq!(first.len(), 2);
+            assert_eq!(second.len(), 2);
+            assert_eq!(first[0].vis, FieldVis::PubCrate);
+            assert_eq!(first[1].vis, FieldVis::PubSuper);
+            assert_eq!(second[0].vis, FieldVis::Private);
+            assert_eq!(second[1].vis, FieldVis::Private);
+            let reversed = [blocks[1], blocks[0]];
+            let explicit = guard(extract_explicit_impl_items(view, ItemIdx(0), &reversed), alloc);
+            assert_eq!(explicit.as_slice(), &[ExistingAssocItem { kind: AssocItemKind::Fn, name: "between" }]);
+        }
+    }
+
+    #[test]
+    fn template_modifiers_stop_before_suffix_types() {
+        for suffix in [
+            "(&self) -> unsafe fn() { callback }",
+            "<const N: usize, F: Fn(unsafe fn())>(&self) {}",
+            "#[attr(async, unsafe)] pub(crate) (&self) -> unsafe fn() { callback }",
+            "{ const F: unsafe fn() = callback; }",
+        ] {
+            assert_eq!(template_fn_modifiers(suffix), 0, "{suffix}");
+        }
+        assert_eq!(
+            template_fn_modifiers(
+                "#[attr(unsafe)] pub /* visibility */ (in crate::m) async fn f() -> unsafe fn() {}",
+            ),
+            inst_flags::ASYNC,
+        );
+    }
+
+    #[test]
+    fn synthetic_signatures_preserve_modifiers_and_commit_to_the_receiver() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let ext = parser::BlazeEdition::Blaze2026_11.default_extensions();
+        with alloc = alloc {
+            let mut arena = guard(ComptimeTypeArena::new(), alloc);
+            let ty = arena.prim(PrimType::U64).unwrap();
+            let source = arena.register_source_struct(
+                "S", TypeKey::of_named("S"), StructRepr::Rust,
+                &[FieldDesc::pub_field("id", ty)],
+            ).unwrap();
+            let templates = [
+                AssocItemTemplate {
+                    kind: AssocItemKind::Fn, vis: FieldVis::PubCrate,
+                    name_template: "get_{f.name}",
+                    body_snippet: "pub(crate) const /* async */ unsafe fn get_{f.name}() {}",
+                },
+                AssocItemTemplate {
+                    kind: AssocItemKind::Fn, vis: FieldVis::Pub,
+                    name_template: "set_{f.name}",
+                    body_snippet: "#[attr(unsafe)] pub async fn set_{f.name}() { unsafe {} }",
+                },
+            ];
+            let expanded = guard(expand_impl_for(&arena, source, "f", &templates, &[]).unwrap(), alloc);
+            let slab = guard(expand_impl_for_to_slab("A<u8>", &expanded, Edition::Edition2024, ext).unwrap(), alloc);
+            let view = slab.view();
+            assert_eq!(view.flags[1], inst_flags::CONST | inst_flags::UNSAFE);
+            assert_eq!(view.flags[2], inst_flags::PUBLIC | inst_flags::ASYNC);
+            for receiver in ["B<u8>", "A<u16>"] {
+                let other = guard(expand_impl_for_to_slab(receiver, &expanded, Edition::Edition2024, ext).unwrap(), alloc);
+                for i in 0..3 {
+                    assert_ne!(view.item_sig_hash[i], other.view().item_sig_hash[i]);
+                    assert_ne!(view.item_body_hash[i], other.view().item_body_hash[i]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn synthesized_struct_slab_passes_validate_with_zero_tokens() {

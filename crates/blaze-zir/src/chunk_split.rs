@@ -20,9 +20,10 @@
 #![forbid(unsafe_code)]
 #![blaze::sans_io]
 
-use blaze_lex::{Cpu, DocStyle, FrontmatterAllowed, TokenKind, skip_body, tokenize, validate};
+use blaze_lex::{Cpu, validate};
 use blaze_own::{Alloc, cap::Vec};
 use crate::scratch::guard;
+use crate::split::{End, scan};
 use blaze_surface::Range;
 
 /// Files strictly smaller than 64 KiB take the O(1) whole-file fast path with zero scanning.
@@ -156,10 +157,6 @@ fn to_u32_offset(at: usize) -> Result<u32, ChunkSplitError> {
     u32::try_from(at).map_err(|_| ChunkSplitError::SourceTooLarge { len: at })
 }
 
-fn wide_offset(at: u32) -> Result<usize, ChunkSplitError> {
-    usize::try_from(at).map_err(|_| ChunkSplitError::SourceTooLarge { len: usize::MAX })
-}
-
 fn fast_whole_file<'a>(end: u32) -> Result<ChunkPlan<'a>, ChunkSplitError>
 using alloc: Alloc<'a> {
     let mut chunks = guard(
@@ -168,37 +165,6 @@ using alloc: Alloc<'a> {
     );
     chunks.try_push(Range::new(0, end)).map_err(|_| ChunkSplitError::AllocFailed)?;
     Ok(ChunkPlan { chunks: chunks.freeze(), path: SplitPath::FastWholeFile, bytes_scanned: 0 })
-}
-
-/// Pending top-level cut decided once the next non-trivia token arrives.
-#[derive(Clone, Copy)]
-enum Pending {
-    /// No boundary candidate is open.
-    None,
-    /// Saw a top-level `;` at depth 0; cut after it unless an inner doc comment or `#![...]` follows.
-    Semi(u32),
-    /// Saw a top-level `}` closing a depth-0 brace group; cut after it when what follows starts an item.
-    Brace(u32),
-    /// Saw `#` after a top-level `;` or `}`; cut unless `!` follows (`#![...]` inner attribute).
-    Pound(u32),
-}
-
-fn is_trivia(kind: TokenKind) -> bool {
-    matches!(
-        kind,
-        TokenKind::Whitespace
-            | TokenKind::LineComment { doc_style: None }
-            | TokenKind::BlockComment { doc_style: None, .. }
-    )
-}
-
-fn is_doc(kind: TokenKind, style: DocStyle) -> bool {
-    match kind {
-        TokenKind::LineComment { doc_style } | TokenKind::BlockComment { doc_style, .. } => {
-            doc_style == Some(style)
-        }
-        _ => false,
-    }
 }
 
 /// Scans a mega-file once using SIMD `skip_body` + exact top-level tokenization, cutting only at
@@ -216,93 +182,22 @@ using alloc: Alloc<'a> {
         alloc,
     );
 
-    let cpu = Cpu::BASELINE;
-    // Preserve shebang (`#!` that is not an inner attribute `#![`) inside chunk 0.
-    let mut pos = if bytes.starts_with(b"#!") && !bytes.starts_with(b"#![") {
-        blaze_memchr::memchr(b'\n', bytes).map_or(bytes.len(), |nl| nl + 1)
-    } else {
-        0
-    };
-    let mut frontmatter = FrontmatterAllowed::Yes;
-    let mut depth: u32 = 0;
-    let mut pending = Pending::None;
-    let mut chunk_start: u32 = 0;
-
-    'restart: while pos < bytes.len() {
-        let mut at = pos;
-        for token in tokenize(&text[pos..], frontmatter, cpu) {
-            let start = at;
-            let token_len = wide_offset(token.len)?;
-            at += token_len;
-            let kind = token.kind;
-            if is_trivia(kind) {
-                continue;
+    let mut chunk_start = 0u32;
+    // The caller already proved that every offset fits u32. Only allocation
+    // failure stops the visitor; an unclosed group belongs to the final chunk.
+    let outcome = scan(text, 0, |cut| {
+        let size = usize::try_from(cut - chunk_start).expect("chunk fits the source slice");
+        if size >= target_chunk_bytes {
+            let pushed = with alloc = alloc { chunks.try_push(Range::new(chunk_start, cut)) };
+            if pushed.is_err() {
+                return false;
             }
-
-            let (confirmed_cut, next_pending) = match pending {
-                Pending::None => (None, Pending::None),
-                Pending::Semi(cut) | Pending::Brace(cut) if kind == TokenKind::Pound => {
-                    (None, Pending::Pound(cut))
-                }
-                Pending::Pound(cut) => {
-                    // `#` followed by `!` is an inner attribute `#![...]`: never split before it.
-                    // `#` followed by `[` is an outer attribute `#[...]`: confirm cut BEFORE `#`
-                    // so the outer attribute stays attached to the following item!
-                    let ok = kind != TokenKind::Bang;
-                    (ok.then_some(cut), Pending::None)
-                }
-                Pending::Semi(cut) => {
-                    let ok = !is_doc(kind, DocStyle::Inner);
-                    (ok.then_some(cut), Pending::None)
-                }
-                Pending::Brace(cut) => {
-                    let word = &text[start..at];
-                    let starts_item = (kind == TokenKind::Ident && word != "as" && word != "else")
-                        || kind == TokenKind::RawIdent
-                        || is_doc(kind, DocStyle::Outer);
-                    (starts_item.then_some(cut), Pending::None)
-                }
-            };
-            pending = next_pending;
-
-            if let Some(cut) = confirmed_cut {
-                let cut_usize = wide_offset(cut)?;
-                let start_usize = wide_offset(chunk_start)?;
-                if cut > chunk_start
-                    && cut < end
-                    && cut_usize.saturating_sub(start_usize) >= target_chunk_bytes
-                {
-                    chunks.try_push(Range::new(chunk_start, cut)).map_err(|_| ChunkSplitError::AllocFailed)?;
-                    chunk_start = cut;
-                }
-            }
-
-            match kind {
-                TokenKind::OpenBrace if depth == 0 => {
-                    let Ok(inside) = skip_body(cpu, &text[start..]) else {
-                        // Unclosed top-level `{`: stop cutting so the tail stays one whole chunk.
-                        break 'restart;
-                    };
-                    pos = start + inside + 1;
-                    let brace_end = to_u32_offset(pos)?;
-                    pending = Pending::Brace(brace_end);
-                    frontmatter = FrontmatterAllowed::No;
-                    continue 'restart;
-                }
-                TokenKind::Semi if depth == 0 => {
-                    let semi_end = to_u32_offset(at)?;
-                    pending = Pending::Semi(semi_end);
-                }
-                TokenKind::OpenParen | TokenKind::OpenBracket | TokenKind::OpenBrace => {
-                    depth = depth.saturating_add(1);
-                }
-                TokenKind::CloseParen | TokenKind::CloseBracket | TokenKind::CloseBrace => {
-                    depth = depth.saturating_sub(1);
-                }
-                _ => {}
-            }
+            chunk_start = cut;
         }
-        break;
+        true
+    });
+    if outcome == End::Stopped {
+        return Err(ChunkSplitError::AllocFailed);
     }
 
     chunks.try_push(Range::new(chunk_start, end)).map_err(|_| ChunkSplitError::AllocFailed)?;
@@ -319,6 +214,19 @@ mod tests {
     use super::*;
     use crate::scratch::Guarded;
     use crate::file_items::{Assembled, Outline, outline, outline_item};
+
+    #[test]
+    fn mega_file_keeps_inner_attributes_with_the_first_macro_only() {
+        let text = "//! docs\n/*! more */\n#![cfg(all(x, y))]\nm!{}\nn!{}\nfn next() {}";
+        let cfg = SplitConfig { threshold_bytes: 0, target_chunk_bytes: 1 };
+        let plan = with alloc = heap().alloc() { split_source_chunks_with(text, cfg) };
+        let Ok(plan) = plan else { panic!("valid macro items") };
+        assert_eq!(plan.len(), 3);
+        let chunks = plan.chunks();
+        assert_eq!(&text[chunks[0].to_usize()], "//! docs\n/*! more */\n#![cfg(all(x, y))]\nm!{}");
+        assert_eq!(&text[chunks[1].to_usize()], "\nn!{}");
+        assert_eq!(&text[chunks[2].to_usize()], "\nfn next() {}");
+    }
 
     #[test]
     fn small_file_below_threshold_takes_o1_fast_path_with_zero_scan() {

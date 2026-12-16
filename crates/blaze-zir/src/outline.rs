@@ -306,7 +306,10 @@ impl<'a> OutlineItem<'a> {
                         || kind == K::TUPLE_FIELD_LIST as u16
                 })
             }
-            _ => None,
+            ItemKind::Fn | ItemKind::Trait | ItemKind::Impl | ItemKind::Mod | ItemKind::Use
+            | ItemKind::Const | ItemKind::Static | ItemKind::Type | ItemKind::MacroDef
+            | ItemKind::MacroCall | ItemKind::ExternBlock | ItemKind::ExternCrate | ItemKind::Field
+            | ItemKind::MacroRules | ItemKind::TraitAlias | ItemKind::Machine => None,
         }
     }
 

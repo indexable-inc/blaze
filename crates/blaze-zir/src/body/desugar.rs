@@ -113,47 +113,9 @@ impl Machine<'_, '_, '_, '_> {
         self.put_expr(Expr::Block { stmts: List { start, len: idx(stmts.len()) }, tail, scope, kind }, r)
     }
 
-    /// Recognizes `for pat in col_root.indices() { .. }` where `pat` is a binding pattern and
-    /// `head` is a zero-arg `.indices()` call on a local container `col_root`.
-    fn detect_for_indices(&self, pat: PatId, head: ExprId) -> Option<PatId> {
-        let pat_node = self.out.buffers.0.pats.get(pat.0 as usize).copied()?;
-        if !matches!(Pat::decode(pat_node), Ok(Pat::Bind { .. })) {
-            return None;
-        }
-        let indices_name = crate::body::form::Name::of("indices").0;
-        let mut cur = head;
-        for _ in 0..8 {
-            let expr = Expr::decode(self.out.buffers.0.exprs.get(cur.0 as usize).copied()?).ok()?;
-            if let Expr::Paren(inner) = expr {
-                cur = inner;
-                continue;
-            }
-            let Expr::MethodCall { row, .. } = expr else { return None };
-            let m = MethodCall::decode(self.out.buffers.0.rows.get(row.0 as usize).copied()?).ok()?;
-            if m.args.len != 0 || self.out.buffers.0.names.get(m.name.0 as usize).copied() != Some(indices_name) {
-                return None;
-            }
-            let mut recv = m.receiver;
-            for _ in 0..8 {
-                let r_expr = Expr::decode(self.out.buffers.0.exprs.get(recv.0 as usize).copied()?).ok()?;
-                if let Expr::Local { pat: col_root, .. } = r_expr {
-                    return Some(col_root);
-                }
-                let (Expr::Paren(inner) | Expr::Ref { operand: inner, .. }) = r_expr else { return None };
-                recv = inner;
-            }
-            return None;
-        }
-        None
-    }
-
     /// `for PAT in HEAD BODY`; the user's `break`s and `continue`s target `inner_loop`.
     pub(crate) fn for_loop(&mut self, pat: PatId, head: ExprId, body: ExprId, cost: LoopCost, r: Range) -> ForParts {
         let head_r = self.out.buffers.0.expr_ranges[head.0 as usize];
-        let loop_source = match self.detect_for_indices(pat, head) {
-            Some(col_root) => LoopSource::ForIndices { pat, col_root },
-            None => LoopSource::ForLoop,
-        };
         // `None => break`
         let break_ = self.put_expr(Expr::Break { value: None, target: None }, r);
         let none = self.lang_variant_pat(LangItem::OptionNone, &[], r);
@@ -170,7 +132,9 @@ impl Machine<'_, '_, '_, '_> {
         let inner = self.put_expr(Expr::Match { scrutinee: next, arms, source: MatchSource::ForLoop }, head_r);
         let stmt = self.put_stmt(Stmt::Expr { expr: inner, semi: false });
         let loop_body = self.block_of(&[stmt], None, BlockKind::Plain, r);
-        let inner_loop = self.put_expr(Expr::Loop { body: loop_body, source: loop_source, cost }, r);
+        // ForIndices authorizes bounds elision. Only method resolution can prove
+        // that indices() is the compiler-provided method on this container.
+        let inner_loop = self.put_expr(Expr::Loop { body: loop_body, source: LoopSource::ForLoop, cost }, r);
         if let Ok(Expr::Break { value, .. }) = Expr::decode(self.out.buffers.0.exprs[break_.0 as usize]) {
             self.out.buffers.0.exprs[break_.0 as usize] = Expr::Break { value, target: Some(inner_loop) }.encode();
         }
@@ -773,17 +737,22 @@ impl Machine<'_, '_, '_, '_> {
             kids.clear();
             let mut rest = None;
             for (k, p) in below.iter().zip(below_pats) {
-                match (n.shape, k.shape) {
-                    (Shape::Tuple | Shape::TupleStruct(_), Shape::Rest) => {
-                        rest = rest.or(Some(idx(kids.len())));
+                match k.shape {
+                    // Only sequence children can be Rest. A slice stores that pattern
+                    // in its list, while tuples store only its position.
+                    Shape::Rest => {
+                        if rest.is_some() {
+                            let at = self.out.buffers.0.expr_ranges[k.expr.0 as usize];
+                            self.diag(DiagKind::Syntax, at);
+                        } else {
+                            rest = Some(idx(kids.len()));
+                            if matches!(n.shape, Shape::Slice) {
+                                kids.push(p.0);
+                            }
+                        }
                     }
-                    (Shape::Slice, Shape::Rest) => {
-                        rest = rest.or(Some(idx(kids.len())));
-                        kids.push(p.0);
-                    }
-                    (Shape::Place | Shape::Wild | Shape::Rest | Shape::Struct { .. }, Shape::Rest)
-                    | (_, Shape::Place | Shape::Wild | Shape::Struct { .. } | Shape::Tuple
-                        | Shape::TupleStruct(_) | Shape::Slice) => kids.push(p.0),
+                    Shape::Place | Shape::Wild | Shape::Struct { .. } | Shape::Tuple
+                    | Shape::TupleStruct(_) | Shape::Slice => kids.push(p.0),
                 }
             }
             let pat = match n.shape {
@@ -969,4 +938,52 @@ enum Shape {
     Slice,
     TupleStruct(PathIdx),
     Struct { path: PathIdx, rest: bool },
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::body::{DiagKind, Edition, Expr, ExprId, LoopSource, NoModule, TestCfg, lower_body};
+
+    #[test]
+    fn indices_spelling_never_proves_bounds() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for src in [
+            "fn f(a: [u8; 1]) { for i in a.indices() { let _ = a[i]; } }",
+            "fn f(a: &[u8]) { for i in ((&a).indices()) { let _ = a[i]; } }",
+            "fn f(a: Soa<Row>) { for i in a.indices() {} }",
+        ] {
+            let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).unwrap();
+            let view = body.view();
+            assert!(view.diags.is_empty(), "{src}");
+            let mut loops = 0;
+            for i in 0..view.exprs.len() {
+                if let Expr::Loop { source, .. } = view.expr(ExprId(i as u32)).unwrap() {
+                    assert_eq!(source, LoopSource::ForLoop, "{src}");
+                    loops += 1;
+                }
+            }
+            assert_eq!(loops, 1, "{src}");
+        }
+    }
+
+    #[test]
+    fn assignment_rest_is_unique_per_sequence() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for src in [
+            "fn f() { (.., x, ..) = (1, 2); }",
+            "fn f() { S(.., x, ..) = S(1, 2); }",
+            "fn f() { [.., x, ..] = [1, 2]; }",
+        ] {
+            let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).unwrap();
+            let view = body.view();
+            let mut diags = view.diags();
+            let diag = diags.next().expect(src).unwrap();
+            assert_eq!(diag.kind, DiagKind::Syntax);
+            assert_eq!(diag.range.raw().start as usize, src.rfind("..").unwrap());
+            assert!(diags.next().is_none());
+        }
+        let src = "fn f() { (.., S(x, ..), [.., y]) = (1, S(2), [3]); }";
+        let body = lower_body(src, Edition::E2024, &mut TestCfg, &mut NoModule, alloc).unwrap();
+        assert!(body.view().diags.is_empty());
+    }
 }

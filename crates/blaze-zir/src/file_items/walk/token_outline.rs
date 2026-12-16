@@ -84,7 +84,7 @@ pub enum TokenOutlineRefused {
     /// The view does not reach its record's end, so its words carry no pad for the parser: an
     /// outline is of a whole record.
     NotWhole { offset: u32, tokens: u32 },
-    /// The parse's steps took `read` tokens of a record of `tokens`.
+    /// The parse's steps did not consume the record with balanced nodes.
     Steps { read: u32, tokens: u32 },
 }
 
@@ -96,7 +96,7 @@ impl core::fmt::Display for TokenOutlineRefused {
                 "a token outline of {tokens} tokens from token {offset}: a view that does not reach its record's end"
             ),
             TokenOutlineRefused::Steps { read, tokens } => {
-                write!(f, "a token outline whose parse read {read} of the record's {tokens} tokens")
+                write!(f, "incomplete token outline or unbalanced nodes after {read} of {tokens} tokens")
             }
         }
     }
@@ -133,7 +133,7 @@ pub fn outline_token_record<'a>(
     let mut open = vector::<Open>(alloc);
     let mut at = 0u32;
     for step in output.iter() {
-        match step {
+        let exits = match step {
             Step::Enter { kind } => {
                 let parent = open.last().copied();
                 let entry = match parent.is_some_and(|p| p.list) && !is_error_entry(kind) {
@@ -159,40 +159,51 @@ pub fn outline_token_record<'a>(
                 let list = kind == SOURCE_FILE
                     || (is_list(kind) && parent.is_some_and(|p| p.entry.is_some()));
                 open.push(Open { kind, start: at, entry, list });
+                0
             }
-            Step::Exit => {
-                let node = open.pop().expect("the parse exits only a node it entered");
-                let range = TokenRange::new(node.start, at);
-                if let Some(index) = node.entry {
-                    let ends = u32::try_from(out.entries.len()).expect("entries counted in u32");
-                    let entry = &mut out.entries[index as usize];
-                    entry.extent = range;
-                    entry.end = ends;
-                }
-                // A node directly in an entry: its outer attribute, or its name.
-                if let Some(owner) = open.last().and_then(|o| o.entry) {
-                    let entry = &mut out.entries[owner as usize];
-                    match node.kind {
-                        ATTR => {
-                            out.attrs.push(range);
-                            let attrs =
-                                u32::try_from(out.attrs.len()).expect("attributes counted in u32");
-                            entry.attrs.end = attrs;
-                        }
-                        child if is_name_child(entry.kind, child) && !range.is_empty() => {
-                            entry.name.get_or_insert(range.start);
-                        }
-                        _ => {}
-                    }
+            Step::Exit => 1,
+            Step::Token { n_input_tokens, .. } => {
+                at += u32::from(n_input_tokens);
+                0
+            }
+            // One record token ends one field in `x.0. y` and two in `x.0.1`.
+            Step::FloatSplit { ends_in_dot } => {
+                at += 1;
+                if ends_in_dot { 1 } else { 2 }
+            }
+            Step::Error { .. } => {
+                out.errors.push(at);
+                0
+            }
+        };
+        for _ in 0..exits {
+            let Some(node) = open.pop() else {
+                return Err(TokenOutlineRefused::Steps { read: at, tokens: count });
+            };
+            if matches!(step, Step::FloatSplit { .. }) && node.kind != FIELD_EXPR {
+                return Err(TokenOutlineRefused::Steps { read: at, tokens: count });
+            }
+            let range = TokenRange::new(node.start, at);
+            if let Some(index) = node.entry {
+                let ends = u32::try_from(out.entries.len()).expect("entries counted in u32");
+                let entry = &mut out.entries[index as usize];
+                entry.extent = range;
+                entry.end = ends;
+            }
+            // A node directly in an entry: its outer attribute, or its name.
+            if let Some(owner) = open.last().and_then(|o| o.entry) {
+                let entry = &mut out.entries[owner as usize];
+                if node.kind == ATTR {
+                    out.attrs.push(range);
+                    entry.attrs.end =
+                        u32::try_from(out.attrs.len()).expect("attributes counted in u32");
+                } else if is_name_child(entry.kind, node.kind) && !range.is_empty() {
+                    entry.name.get_or_insert(range.start);
                 }
             }
-            Step::Token { n_input_tokens, .. } => at += u32::from(n_input_tokens),
-            // A float literal read as a field's parts is still one token of the record.
-            Step::FloatSplit { .. } => at += 1,
-            Step::Error { .. } => out.errors.push(at),
         }
     }
-    if at != count {
+    if at != count || !open.is_empty() {
         return Err(TokenOutlineRefused::Steps { read: at, tokens: count });
     }
     for entry in out.entries.iter_mut() {
@@ -201,4 +212,38 @@ pub fn outline_token_record<'a>(
             .part(&[u8::from(verification.is_enabled())]).id(&digest).finish();
     }
     Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn split_fields_preserve_following_siblings_and_item_extents() {
+    use blaze_expand::{OriginMaps, TokenOrigin, Transparency, lex, token_record};
+    use blaze_own::testing::{TestArena, TestArenaOpts};
+
+    for text in [
+        "fn first() { x.0.1 } fn next() {}",
+        "fn first() { x.0. field } fn next() {}",
+    ] {
+        let storage = TestArena::new(TestArenaOpts { .. });
+        let arena = storage.arena();
+        let alloc = arena.alloc();
+        let stream = lex(text, blaze_expand::Edition::E2024, alloc).expect("fixture lexes");
+        let mut origins = vector::<TokenOrigin>(alloc);
+        with alloc = alloc {
+            origins.resize(stream.len(), TokenOrigin::Made(Transparency::Transparent));
+            let record = token_record(arena, &stream, &origins, &OriginMaps::NONE)
+                .expect("fixture token record");
+            let tokens = Tokens::open(record).expect("record opens");
+            let outline = outline_token_record(tokens, crate::detect_verification_enabled(text))
+                .expect("balanced field exits");
+            assert!(outline.errors().is_empty(), "{text}");
+            let entries = outline.entries();
+            assert_eq!(entries.len(), 2, "{text}");
+            assert_eq!(outline.name(&entries[0], tokens), Some("first"));
+            assert_eq!(outline.name(&entries[1], tokens), Some("next"));
+            assert_eq!(entries[0].extent.end, entries[1].extent.start);
+            assert_eq!(entries[1].extent.end, u32::try_from(tokens.len()).expect("fixture fits"));
+            assert_eq!(entries[1].parent, None);
+        }
+    }
 }

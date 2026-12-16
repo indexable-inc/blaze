@@ -17,15 +17,15 @@
 //! | `attrs` (all but `Doc`) | `cfg`, `cfg_attr`, `derive`, `path`, `macro_use`, `macro_export`, `lang`, `proc_macro*`, `rustc_builtin_macro`, attribute macros | each one's text and whether inner |
 //! | `body`'s first byte (struct, variant) | unit or tuple struct also a value; a braced variant is no value | the form byte |
 //! | `Fn`/`Const`/`Static`'s `body_holds_items` | `BodySrc::of`: the body's blocks are scanned for items | the flag, and the body-elided structural digest (`nested::digest_body_blocks`) when set |
-//! | the whole text under an attribute macro or a derive | the call's input (`CallSrc::input`) | the whole digest ([`Item::hash`]) |
+//! | the whole text under an attribute macro or a derive | the call's input (`CallSrc::input`) | the entry's raw bytes, including its children |
 //! | `Impl`'s header (`impl_header`: the signature without its outer attributes) | the impl's trait path, self type and parameters | [`Item::signature_hash`] |
 //! | `Use`'s `tree` | `use_leaves` | its text |
 //! | `ExternCrate`'s `rename` | the name it binds | its form and text |
 //! | `Mod`'s `inline`, `path` | the module's file | the flag and the path's text |
-//! | `MacroRules`'s `exported` and body; `MacroDef`'s body | the rules' shapes, the macro's tokens | the whole digest |
-//! | `MacroCall`'s `path` and `input` | the call's path and its tokens | the whole digest |
+//! | `MacroRules`'s `exported` and body; `MacroDef`'s body | the rules' shapes, the macro's tokens | the entry's raw bytes |
+//! | `MacroCall`'s `path` and `input` | the call's path and its tokens | the entry's raw bytes |
 //! | `ExternBlock` | its entries are lowered in its place | its ABI's text |
-//! | `Error`, `Unhandled` | a note | the whole digest |
+//! | `Error`, `Unhandled` | a note | the entry's raw bytes |
 //! | `range` (`ItemText::text`, `Member::text`, `Loc`) | where its text is: a position, not a name | no: positions are not in a surface (rule 71) |
 //!
 //! Not in it: parameter and return types, field types (`Field`'s `ty`, `default`), a variant's
@@ -297,7 +297,8 @@ fn message(
         }
     }
     if whole {
-        sink.part(&[1]).id(&item.hash);
+        // A macro can observe layout inside children whose item hashes omit trivia.
+        sink.part(&[1]).id(&item.hash).part(&text.as_bytes()[item.range.to_usize()]);
     } else {
         sink.part(&[0]);
     }
@@ -434,4 +435,26 @@ pub fn surface_digest(
         };
     }
     hasher.finish()
+}
+
+#[cfg(test)]
+#[test]
+fn names_digest_tracks_field_layout_for_macro_inputs() {
+    use blaze_surface::{Edition, ItemIndex};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let digest = |text: &str| {
+        let outline = crate::file_items::outline(text, Edition::E2024, alloc);
+        assert!(outline.errors().is_empty());
+        outline.names_digest(ItemIndex(0))
+    };
+    assert_ne!(
+        digest("#[derive(D)] struct S { x: u8 }"),
+        digest("#[derive(D)] struct S { x:    u8 }"),
+    );
+    assert_ne!(
+        digest("#[inspect] enum E { V { x: u8 } }"),
+        digest("#[inspect] enum E { V { x: /*gap*/ u8 } }"),
+    );
+    assert_eq!(digest("struct P { y: u8 }"), digest("struct P { y:    u8 }"));
 }

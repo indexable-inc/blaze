@@ -83,6 +83,17 @@ pub fn call_site_path(path: &str, mark: Option<crate::body::mark_site::TextMark>
         && crate::body::mark_site::local_inner_crate(mark, first, segment_count, absolute).is_none()
 }
 
+/// Expansion and template capture must select the same lexical definition.
+pub(super) fn local_index(
+    path: &str, mark: Option<crate::body::mark_site::TextMark>, locals: &[LocalMacro<'_>],
+) -> Option<usize> {
+    if locals.is_empty() || path.contains(':') || !call_site_path(path, mark) {
+        return None;
+    }
+    let name = strip_raw_ident(path.trim());
+    locals.iter().rposition(|l| strip_raw_ident(l.name) == name)
+}
+
 /// Why a call's path names no macro.
 #[derive(Clone, Copy, Debug)]
 pub enum NoMacro<'a> {
@@ -564,16 +575,14 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
 
     /// The `macro_rules!` or `macro` of the body a single-name `path` names (the last written
     /// of the name in scope), as a definition in the body's crate at `edition`.
-    fn local(&self, path: &str, locals: &[LocalMacro<'_>], edition: Edition) -> Option<Result<MacroDefinition<'a>, Refused<'a>>> {
-        let name = strip_raw_ident(path.trim());
-        let written = locals.iter().rev().find(|l| strip_raw_ident(l.name) == name)?;
-        let Some(site) = self.local_site() else { return Some(Err(Refused::Unknown(NoMacro::LocalWithoutCrate))) };
+    fn local(&self, written: LocalMacro<'_>, edition: Edition) -> Result<MacroDefinition<'a>, Refused<'a>> {
+        let site = self.local_site().ok_or(Refused::Unknown(NoMacro::LocalWithoutCrate))?;
         let at = DefAt { site, edition, export: Export::Local, local_inner: LocalInner::No, transparency: None };
         let lex_text = |text: &str, marks: InputMarks<'_>| match marks.is_empty() {
             true => lex(text, edition, self.alloc),
             false => blaze_expand::lex_marked(text, edition, &|at| marks.mark_at(at), self.alloc),
         };
-        Some(match written.form {
+        match written.form {
             LocalForm::Rules { text, marks } => {
                 lex_text(text, marks).map(|body| MacroDefinition::rules(body, at)).map_err(|e| Refused::Failed(Failure::Lex(e)))
             }
@@ -586,7 +595,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
             LocalForm::Macro2Expanded { expansion, start, end } => self
                 .expanded_slice(expansion, start, end, false)
                 .and_then(|stream| macro2_of_stream(&stream, at, self.alloc).map_err(Refused::Failed)),
-        })
+        }
     }
 
     /// Where the path of `call` is written: a call in text takes its first word's mark from the
@@ -661,17 +670,32 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
         edition: Edition,
         inside: Inside,
         depth: u32,
-        locals: &[LocalMacro<'_>],
+        scope: &CallScope<'_>,
         written: Option<u32>,
     ) -> Result<CallFrame<'d, 'a>, Refused<'a>> {
         // The written call this one is, or is nested in through eager input: a nested call's
         // own `PathAt` has none (`PathAt::of`), so the outermost's is carried down.
         let written = at.written.map(|range| range.start).or(written);
-        let def_site_only = at.mark.is_some_and(|m| m.transparency == blaze_expand::Transparency::Opaque)
-            || crate::body::mark_site::local_inner_crate(at.mark, path.trim(), 1, false).is_some();
-        let resolved = match if def_site_only { None } else { self.local(path, locals, edition) } {
-            Some(def) => Resolved::Def(def?),
-            None => self.resolve(path, at, ProcKind::FnLike).map_err(Refused::Unknown)?,
+        // Use the feed's mark for the outer call so the capture stack and
+        // expander agree even when the path was forwarded as a fragment.
+        let mark = if depth == 0 { scope.call.path_mark.or(at.mark) } else { at.mark };
+        let local = local_index(path, mark, scope.call.locals);
+        let resolved = match local {
+            Some(i) => Resolved::Def(self.local(scope.call.locals[i], edition)?),
+            None => {
+                // Resolve each path at its own site. The enclosing expansion
+                // stays available to eager children of absolute calls.
+                let mut at = at;
+                let call = scope.call;
+                if call.range.start >= call.expansions.item_len && call_site_path(path, at.mark) {
+                    let block = scope.block.get_or_init(|| match &self.names {
+                        Names::Lists(_) => Ok(None),
+                        Names::Caller(names) => names.expansion_block(call.expansions, call.range),
+                    });
+                    at.block = (*block).map_err(|why| Refused::Unknown(NoMacro::Block(why)))?;
+                }
+                self.resolve(path, at, ProcKind::FnLike).map_err(Refused::Unknown)?
+            }
         };
         Ok(CallFrame {
             input,
@@ -681,7 +705,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
             depth,
             written,
             written_range: at.written,
-            block: at.block,
+            local: local.is_some(),
             answers: vector(self.alloc),
             pending: with alloc = self.alloc { GuardedVec::empty() },
         })
@@ -699,13 +723,14 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
         edition: Edition,
         inside: Inside,
         depth: u32,
-        locals: &[LocalMacro<'_>],
+        body_call: BodyCall<'_>,
         mut cfg: Option<&mut (dyn crate::body::Cfg + '_)>,
         written: Option<u32>,
-    ) -> Result<(ContentId, TokenStream<'a>, bool), Refused<'a>> {
+    ) -> Result<(ContentId, TokenStream<'a>, bool, bool), Refused<'a>> {
         let alloc = self.alloc;
         let mut parents = vector::<CallFrame<'d, 'a>>(alloc);
-        let mut current = self.call_frame(path, at, input, site, edition, inside, depth, locals, written)?;
+        let scope = CallScope { call: body_call, block: core::cell::OnceCell::new() };
+        let mut current = self.call_frame(path, at, input, site, edition, inside, depth, &scope, written)?;
         loop {
             // Each completed child contributes one answer in the expander's order.
             if let Some(&n) = current.pending.get(current.answers.len()) {
@@ -727,7 +752,6 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                     .map_err(|e| Refused::Failed(Failure::Stream(e)))?;
                 let child_at = PathAt {
                     written: current.written_range,
-                    block: current.block,
                     ..PathAt::of_range(&current.input, path_start, path_end)
                 };
                 let child = self.call_frame(
@@ -738,7 +762,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                     edition,
                     Inside::EagerInput,
                     current.depth + 1,
-                    locals,
+                    &scope,
                     current.written,
                 )?;
                 with alloc = alloc {
@@ -810,7 +834,6 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                                 .map_err(|e| Refused::Failed(Failure::Stream(e)))?;
                             let next_at = PathAt {
                                 written: current.written_range,
-                                block: current.block,
                                 ..PathAt::of_range(&tokens, next_call.path.0, next_call.path.1)
                             };
                             current = self.call_frame(
@@ -821,7 +844,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                                 edition,
                                 Inside::EagerInput,
                                 current.depth + 1,
-                                locals,
+                                &scope,
                                 current.written,
                             )?;
                             continue;
@@ -840,7 +863,7 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
                             Resolved::Failed { def, .. } => def.site().krate,
                         };
                         let non_local = self.local_site().is_some_and(|local| def_krate != local.krate);
-                        return Ok((key, tokens, non_local));
+                        return Ok((key, tokens, non_local, current.local));
                     }
                 }
                 Ok(Expanded::NeedsExpanded(nested)) if current.answers.is_empty() && current.depth < EAGER_DEPTH => {
@@ -929,6 +952,13 @@ impl<'d: 'a, 'a, C: ExpandCx> ByName<'d, 'a, C> {
     }
 }
 
+/// One lazy lookup per eager call tree. An absolute call with no
+/// call-site children never needs a readable block.
+struct CallScope<'s> {
+    call: BodyCall<'s>,
+    block: core::cell::OnceCell<Result<Option<blaze_surface::ItemKey>, &'static str>>,
+}
+
 /// One frame on [`ByName::call`]'s eager-input stack.
 struct CallFrame<'d, 'a> {
     input: TokenStream<'a>,
@@ -938,7 +968,7 @@ struct CallFrame<'d, 'a> {
     depth: u32,
     written: Option<u32>,
     written_range: Option<blaze_surface::Range>,
-    block: Option<blaze_surface::ItemKey>,
+    local: bool,
     answers: Guarded<'a, cap::Vec<TokenStream<'a>>>,
     pending: GuardedVec<'a, NestedCall>,
 }
@@ -1170,41 +1200,32 @@ impl<'d: 'a, 'a, C: ExpandCx> Expand for ByName<'d, 'a, C> {
     fn expand_body<'out>(
         &mut self, call: BodyCall<'_>, cfg: &mut dyn crate::body::Cfg, out: &mut BodyOut<'out>,
     ) -> Expansion using alloc: Alloc<'out> {
-        let mut at = self.path_at(&call);
-        // A call an expansion wrote, with a path read at the call site: read in the innermost
-        // block around it, which may be a block that expansion wrote (`PathAt::block`).
-        // A body's own `macro_rules!` of a one-word path is in textual scope first (`call`'s
-        // `local`), and no block is read for it.
-        let local = !at.mark.is_some_and(|m| m.local_inner || m.transparency == blaze_expand::Transparency::Opaque)
-            && call.locals.iter().any(|l| strip_raw_ident(l.name) == strip_raw_ident(call.path.trim()));
-        if !local && call.range.start >= call.expansions.item_len && call_site_path(call.path, at.mark) {
-            let block = match &self.names {
-                Names::Lists(_) => Ok(None),
-                Names::Caller(names) => names.expansion_block(call.expansions, call.range),
-            };
-            match block {
-                Ok(block) => at.block = block,
-                Err(why) => {
-                    self.note_finding(call.range, call.path, NotExpanded::NoMacro(NoMacro::Block(why)));
-                    return Expansion::Unsupported;
-                }
-            }
-        }
+        let at = self.path_at(&call);
         let before = self.reads.list().len();
         let result = self
             .input_and_site(call.input, call.input_marks, at, call.edition)
-            .and_then(|(input, site)| self.call(call.path, at, input, site, call.edition, Inside::Plain, 0, call.locals, Some(cfg), None));
+            .and_then(|(input, site)| self.call(call.path, at, input, site, call.edition, Inside::Plain, 0, call, Some(cfg), None));
         // Its reads (an eager input's nested calls' included) joined on success and on the
         // call's error alike (`call`): placed at this call.
         self.note_reads(Some(call.range), call.path, blaze_surface::CallShape::FnLike, before);
         match result {
-            Ok((key, tokens, non_local)) => {
+            Ok((key, tokens, non_local, local)) => {
+                // The canonical expansion key fingerprints content. A local
+                // template also needs a lexical identity: distinct invocations
+                // may have identical content yet see different bindings. Use
+                // the same identity when sealing tokens forwarded to children.
+                let hygiene = if local {
+                    let mut h = blaze_ids::Hasher::new("blaze zir local macro invocation 1");
+                    h.id(&key).part(&call.range.start.to_le_bytes()).finish()
+                } else {
+                    key
+                };
                 out.key = key;
-                out.words = blaze_expand::body_words(&tokens, key, alloc);
+                out.words = blaze_expand::body_words(&tokens, hygiene, alloc);
                 out.non_local = non_local;
                 with alloc = self.alloc {
                     self.buffers.expansions.reserve(1);
-                    self.buffers.expansions.push((key, tokens));
+                    self.buffers.expansions.push((hygiene, tokens));
                 }
                 Expansion::Expanded
             }
@@ -1234,4 +1255,56 @@ impl<'d: 'a, 'a, C: ExpandCx> Expand for ByName<'d, 'a, C> {
 #[inline]
 fn strip_raw_ident(name: &str) -> &str {
     name.strip_prefix("r#").unwrap_or(name)
+}
+
+#[cfg(test)]
+mod eager_tests {
+    use super::{Alloc, BuiltinFn, ByName, DefSite, Edition, MacroDefinition, MacroNames, NoMacro, PathAt, ProcKind, Resolved, last_name};
+    use crate::body::feed::macro_tests::{NoHost, def_at};
+    use crate::body::{Expansions, NoModule, TestCfg, lower_body_expanding};
+    use blaze_surface::{ContentId, ItemKey, Range};
+
+    const BLOCK: ItemKey = ItemKey(ContentId([17; 32]));
+
+    struct Names;
+
+    impl<'d> MacroNames<'d> for Names {
+        fn resolve<'a>(
+            &self, path: &str, at: PathAt, _: ProcKind, alloc: Alloc<'a>,
+        ) -> Result<Resolved<'d, 'a>, NoMacro<'a>>
+        where
+            'd: 'a,
+        {
+            let builtin = match last_name(path) {
+                Some("concat") if path.trim_start().starts_with(':') => BuiltinFn::Concat,
+                // Only the expansion block imports this alias of stringify!.
+                Some("pick") if at.block == Some(BLOCK) => BuiltinFn::Stringify,
+                Some(_) | None => return Err(NoMacro::NotListed),
+            };
+            Ok(Resolved::Def(MacroDefinition::builtin_fn(builtin, def_at(), alloc)))
+        }
+
+        fn local_site(&self) -> Option<DefSite> {
+            Some(def_at().site)
+        }
+
+        fn expansion_block(&self, expansions: Expansions<'_>, call: Range) -> Result<Option<ItemKey>, &'static str> {
+            assert!(expansions.holding(call.start).is_some());
+            Ok(Some(BLOCK))
+        }
+    }
+
+    #[test]
+    fn absolute_eager_parent_preserves_the_childs_expansion_block() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut expand = ByName::with_names(&Names, NoHost, alloc);
+        let src = "fn f() {
+            macro_rules! outer { () => {{ use crate::inner::pick; ::core::concat!(pick!(inside)) }} }
+            outer!()
+        }";
+        let body = lower_body_expanding(src, Edition::E2024, &mut TestCfg, &mut NoModule, &mut expand, alloc)
+            .expect("body");
+        assert!(expand.findings().is_empty(), "{:?}", expand.findings());
+        assert_eq!(body.view().expansion_text(1).expect("concat expansion").trim(), "\"inside\"");
+    }
 }

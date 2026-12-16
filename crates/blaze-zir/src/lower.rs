@@ -398,10 +398,17 @@ fn token_start(file: &ZirFile, token: u32) -> u32 {
 fn token_end(file: &ZirFile, token: u32) -> u32 {
     if token == 0 { 0 } else { file.token_ranges[(token - 1) as usize].end }
 }
+/// Attribute matching reads identifier names. The underlying token spelling
+/// stays intact for macro inputs, diagnostics and fingerprints.
 fn token_text(file: &ZirFile, token: u32) -> &str {
     let range = file.token_ranges[token as usize];
     // Source was validated before the lexer supplied UTF-8 token boundaries.
-    core::str::from_utf8(&file.strings[range.as_range()]).expect("lexer UTF-8 boundary")
+    let text = core::str::from_utf8(&file.strings[range.as_range()]).expect("lexer UTF-8 boundary");
+    if parser::word_kind(file.raw_tokens[token as usize]) == K::IDENT {
+        text.strip_prefix("r#").unwrap_or(text)
+    } else {
+        text
+    }
 }
 
 #[blaze::max_complexity(O(1))]
