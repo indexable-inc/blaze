@@ -1,8 +1,8 @@
 {
   "crate": "blaze-core",
-  "status": "dirty",
-  "wave": 1,
-  "last_pr": 3877,
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3893,
   "fixed": [
     {
       "pr": 3877,
@@ -16,25 +16,58 @@
         "crates/blaze-core/src/fs/linux.rs",
         "crates/blaze-core/src/net/udp.rs"
       ]
+    },
+    {
+      "pr": 3893,
+      "lane": "H28",
+      "severity": "P0",
+      "summary": "Clear Wave-2 P0/P1 io_uring, IOCP, FS, net, watch, and request-handler concurrency/FD/I/O bugs (56 files across core/std/sys)",
+      "mechanism": "Drained queued inotify watch growth via O(1) VecDeque with generation dedup, looped read_open_into_vec past i32::MAX until EOF or +1 growth probe byte, hardened request/{direct_net,handler,direct} capacity/cancel/offset-0/overflow invariants, and fixed io_uring/IOCP/temp-file/socket/span/watch teardown races.",
+      "files": [
+        "crates/blaze-core/src/fs.rs",
+        "crates/blaze-core/src/fs/beneath.rs",
+        "crates/blaze-core/src/fs/linux.rs",
+        "crates/blaze-core/src/handle.rs",
+        "crates/blaze-core/src/host.rs",
+        "crates/blaze-core/src/interrupt.rs",
+        "crates/blaze-core/src/iocp.rs",
+        "crates/blaze-core/src/iocp/files.rs",
+        "crates/blaze-core/src/net.rs",
+        "crates/blaze-core/src/net/udp.rs",
+        "crates/blaze-core/src/request/direct.rs",
+        "crates/blaze-core/src/request/direct_net.rs",
+        "crates/blaze-core/src/request/handler.rs",
+        "crates/blaze-core/src/shared.rs",
+        "crates/blaze-core/src/sockopt.rs",
+        "crates/blaze-core/src/spans.rs",
+        "crates/blaze-core/src/threads.rs",
+        "crates/blaze-core/src/threads/inline.rs",
+        "crates/blaze-core/src/uring.rs",
+        "crates/blaze-core/src/uring/files.rs",
+        "crates/blaze-core/src/uring/flight.rs",
+        "crates/blaze-core/src/wait/parking.rs"
+      ]
     }
   ],
   "open": [
     {
-      "severity": "P0",
-      "summary": "Fix uring ungrown drain and i32::MAX growth probe overflow (H28)",
+      "severity": "P2",
+      "summary": "Eliminate Effect::Truncate TOCTOU in request/handler.rs by adding an existing-only truncate driver effect",
       "files": [
-        "crates/blaze-core/src/"
+        "crates/blaze-core/src/request/handler.rs"
       ],
-      "blocked_by": null
+      "blocked_by": "Requires introducing an existing-only open/truncate driver effect across driver backends without breaking existing Effect API."
     }
   ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-2 uring fixes active in H28."
+    "notes": "Wave-2 core concurrency/FD/I/O fixes landed in #3893 (H28, 56 files across blaze-core/blaze-std/blaze-sys). Architectural follow-up: request/handler.rs Effect::Truncate still has a TOCTOU window that requires an existing-only driver effect."
   },
   "conclusions": [
     "Rendezvous channel uses monotonic ticket pairing with checked timeout deadlines (#3877).",
-    "UDP CMSG parsing bounds-checks all control payloads and Linux fs sync/truncate calls retry EINTR (#3877)."
+    "UDP CMSG parsing bounds-checks all control payloads and Linux fs sync/truncate calls retry EINTR (#3877).",
+    "Inotify ungrown watch-growth starvation, read_open_into_vec i32::MAX growth-probe skip, and Wave-2 io_uring/IOCP/request-handler/watch races are fixed (#3893).",
+    "Architectural note: crates/blaze-core/src/request/handler.rs Effect::Truncate has a TOCTOU hazard that needs a dedicated existing-only driver effect."
   ]
 }

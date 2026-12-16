@@ -1,8 +1,8 @@
 {
   "crate": "blaze-expand",
-  "status": "dirty",
-  "wave": 1,
-  "last_pr": 3876,
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3882,
   "fixed": [
     {
       "pr": 3876,
@@ -16,24 +16,56 @@
         "crates/blaze-expand/src/rules/mod.rs",
         "crates/blaze-expand/src/rules/oracle_tests.rs"
       ]
+    },
+    {
+      "pr": 3882,
+      "lane": "H26",
+      "severity": "P0",
+      "summary": "Fix all 8 Wave-2 P0/P1 macro_rules, derive(Eq), lexing, Unicode, cfg(version), concat_bytes, and cfg-attr scan bugs",
+      "mechanism": "Validated lockstep repetition cardinalities and depth-aware ${len()}, returned terminal Ambiguous outcomes across matchers, emitted AssertParamIsEq obligations in #[derive(Eq)], preserved forwarded pat/literal opacity, removed synthetic parens in lex_inside, used blaze-unicode canonical equality/NFD hashing for identifiers, unified unbounded streaming cfg(version) parsing, eliminated O(N^2) concat_bytes rebuilds, and collapsed consecutive cfg removals.",
+      "files": [
+        "crates/blaze-expand/Cargo.toml",
+        "crates/blaze-expand/src/attr_path.rs",
+        "crates/blaze-expand/src/builtin.rs",
+        "crates/blaze-expand/src/cfg.rs",
+        "crates/blaze-expand/src/derive.rs",
+        "crates/blaze-expand/src/extent.rs",
+        "crates/blaze-expand/src/item.rs",
+        "crates/blaze-expand/src/literal.rs",
+        "crates/blaze-expand/src/origin_column.rs",
+        "crates/blaze-expand/src/rules/dispatch.rs",
+        "crates/blaze-expand/src/rules/input.rs",
+        "crates/blaze-expand/src/rules/linear.rs",
+        "crates/blaze-expand/src/rules/matcher.rs",
+        "crates/blaze-expand/src/rules/mod.rs",
+        "crates/blaze-expand/src/rules/oracle_tests.rs",
+        "crates/blaze-expand/src/rules/transcribe.rs",
+        "crates/blaze-expand/src/tokens.rs",
+        "crates/blaze-expand/tests/expand.rs",
+        "crates/blaze-expand/tests/kept.rs",
+        "crates/blaze-expand/tests/rules_diff.expected"
+      ]
     }
   ],
   "open": [
     {
-      "severity": "P0",
-      "summary": "Resolve 8 ranked Wave-2 P0/P1 bugs in blaze-expand (H26)",
+      "severity": "P2",
+      "summary": "Sync root Cargo.lock to record blaze-unicode dependency added to blaze-expand in #3882 during unified build pass",
       "files": [
-        "crates/blaze-expand/src/"
+        "Cargo.lock",
+        "crates/blaze-expand/Cargo.toml"
       ],
-      "blocked_by": null
+      "blocked_by": "Deferred to unified end-of-wave build pass per Horde strict crate scope."
     }
   ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "8 ranked P0/P1s active in H26."
+    "notes": "All 8 Wave-2 P0/P1 bugs fixed in #3882 (H26). Root Cargo.lock needs blaze-unicode added to blaze-expand during the unified build pass."
   },
   "conclusions": [
-    "Macro literal suffix_len matching and committed-arm transcription fallthrough are fixed and oracle-tested (#3876)."
+    "Macro literal suffix_len matching and committed-arm transcription fallthrough are fixed and oracle-tested (#3876).",
+    "All 8 Wave-2 P0/P1 macro_rules, derive(Eq), lex_inside, Unicode canonical identifier, unbounded cfg(version), linear concat_bytes!, and cfg-attr removal bugs are fixed (#3882).",
+    "Build-pass note: Cargo.lock needs blaze-unicode added under blaze-expand during the unified end-of-wave build pass."
   ]
 }

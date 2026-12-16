@@ -1,8 +1,8 @@
 {
   "crate": "blaze-std",
-  "status": "dirty",
-  "wave": 1,
-  "last_pr": 3877,
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3893,
   "fixed": [
     {
       "pr": 3877,
@@ -16,26 +16,46 @@
         "crates/blaze-std/src/io.rs",
         "crates/blaze-std/src/secret.rs"
       ]
-    }
-  ],
-  "open": [
+    },
     {
+      "pr": 3893,
+      "lane": "H28",
       "severity": "P1",
-      "summary": "Bound Queue::try_pop spin loop to eliminate unbounded spin hazard (H28)",
+      "summary": "Bound Queue::try_pop spin loop and fix rt/flight/io/net cancellation and socket-leak races (56 files across core/std/sys)",
+      "mechanism": "Introduced typed Take::Pending in Queue::try_pop so try_recv never spins unboundedly when a producer has reserved tail before publishing slot.seq; fixed rt result-publication and reaper stalls, flight/sharded_flight unwind/reentrancy/retry races, and cancelled-close socket leaks.",
       "files": [
-        "crates/blaze-std/src/"
-      ],
-      "blocked_by": null
+        "crates/blaze-std/src/cx.rs",
+        "crates/blaze-std/src/io.rs",
+        "crates/blaze-std/src/io/fast.rs",
+        "crates/blaze-std/src/io/read_write.rs",
+        "crates/blaze-std/src/io/req.rs",
+        "crates/blaze-std/src/io/tests.rs",
+        "crates/blaze-std/src/net.rs",
+        "crates/blaze-std/src/net/datagrams.rs",
+        "crates/blaze-std/src/net/fast.rs",
+        "crates/blaze-std/src/net/socket_addr.rs",
+        "crates/blaze-std/src/rt.rs",
+        "crates/blaze-std/src/sync.rs",
+        "crates/blaze-std/src/sync/chan.rs",
+        "crates/blaze-std/src/sync/flight.rs",
+        "crates/blaze-std/src/sync/memo.rs",
+        "crates/blaze-std/src/sync/once.rs",
+        "crates/blaze-std/src/sync/sharded_flight.rs",
+        "crates/blaze-std/src/tests/flight.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-2 Queue::try_pop fix active in H28."
+    "notes": "Wave-2 Queue::try_pop and rt/flight/io/net concurrency fixes landed in #3893 (H28, 56 files across blaze-core/blaze-std/blaze-sys). Paired architectural note tracked in blaze-core: request/handler.rs Effect::Truncate TOCTOU needs an existing-only driver effect."
   },
   "conclusions": [
     "ct_eq_u64 and ct_mask_from_bool were audited and verified constant-time/sound (do not re-investigate).",
     "cpu.rs movemask_* and dot_* SIMD helpers were audited and verified sound (do not re-investigate).",
-    "PollWake Dekker wakeup, Secret unwind zeroize, direct_io CQE/STATX_WRITE_ATOMIC, and git STAMP_MOST are fixed (#3877)."
+    "PollWake Dekker wakeup, Secret unwind zeroize, direct_io CQE/STATX_WRITE_ATOMIC, and git STAMP_MOST are fixed (#3877).",
+    "Queue::try_pop uses typed Take::Pending to prevent unbounded spin, and rt/flight/sharded_flight/io/net cancellation and socket-leak races are fixed (#3893).",
+    "Cross-crate architectural note from #3893: crates/blaze-core/src/request/handler.rs Effect::Truncate TOCTOU requires an existing-only driver effect."
   ]
 }
