@@ -322,14 +322,7 @@ pub fn frame(stream: &[u8]) -> Result<Frame, WireError> {
     if stream.len() < HEADER {
         return Ok(Frame::Need { least: HEADER });
     }
-    let (kind, body) = header(stream)?;
-    let cap = match kind {
-        KIND_ENDED => ENDED_BODY_CAP,
-        _ => STACKS_CAP - HEADER,
-    };
-    if body > cap {
-        return Err(WireError::TooLong { what: "body", len: body, cap });
-    }
+    let (_, body) = header(stream)?;
     match stream.len() >= HEADER + body {
         true => Ok(Frame::Whole { len: HEADER + body }),
         false => Ok(Frame::Need { least: HEADER + body }),
@@ -346,12 +339,19 @@ fn header(bytes: &[u8]) -> Result<(u8, usize), WireError> {
         return Err(WireError::Version { found: version });
     }
     let kind = bytes[8];
-    if kind != KIND_ENDED && kind != KIND_STACKS {
-        return Err(WireError::Tag { at: 8, byte: kind });
-    }
+    let cap = match kind {
+        KIND_ENDED => ENDED_BODY_CAP,
+        KIND_STACKS => STACKS_CAP - HEADER,
+        byte => return Err(WireError::Tag { at: 8, byte }),
+    };
     zero(bytes, 9, 12)?;
     zero(bytes, 20, 24)?;
-    Ok((kind, le32(bytes, 16) as usize))
+    // Both framing and direct opens add HEADER only after this bound, even on 32-bit hosts.
+    let body = le32(bytes, 16) as usize;
+    if body > cap {
+        return Err(WireError::TooLong { what: "body", len: body, cap });
+    }
+    Ok((kind, body))
 }
 
 fn zero(bytes: &[u8], from: usize, to: usize) -> Result<(), WireError> {

@@ -130,6 +130,23 @@ struct Sim {
 /// The simulated writable data area: apart from the reservation, as the native one is.
 const DATA: u64 = 0x9_0000_0000;
 
+impl Sim {
+    fn new(alloc: Alloc<'static>) -> Self {
+        Self {
+            next: AREA,
+            stubbed: guard(cap::Vec::new(), alloc),
+            published: guard(cap::Vec::new(), alloc),
+            copied: guard(cap::Vec::new(), alloc),
+            order: guard(cap::Vec::new(), alloc),
+            written: guard(cap::Vec::new(), alloc),
+            ender: None,
+            data_next: DATA,
+            rooms: guard(cap::Vec::new(), alloc),
+            alloc,
+        }
+    }
+}
+
 impl Memory for Sim {
     fn stub(&mut self, slot: SlotId) -> Result<(), RunModeError> {
         with alloc = self.alloc { self.stubbed.get_mut().0.push(slot); }
@@ -153,8 +170,9 @@ impl Memory for Sim {
     }
 
     fn reserve(&mut self, len: usize, align: usize) -> Result<u64, RunModeError> {
-        let at = self.next.next_multiple_of(align as u64);
-        self.next = at + len as u64;
+        let at = self.next.checked_next_multiple_of(align as u64)
+            .ok_or(RunModeError::AreaFull { want: len as u64, left: u64::MAX - self.next })?;
+        self.next = at.checked_add(len as u64).ok_or(RunModeError::AreaFull { want: len as u64, left: u64::MAX - at })?;
         Ok(at)
     }
 
@@ -247,18 +265,7 @@ fn run_declaring(
     for (symbol, bytes) in statics {
         with alloc = alloc { told.get_mut().0.push(Told { symbol: WireSymbol(symbol.0), record: store.put(bytes) }); }
     }
-    let mut memory = Sim {
-        next: AREA,
-        stubbed: guard(cap::Vec::new(), alloc),
-        published: guard(cap::Vec::new(), alloc),
-        copied: guard(cap::Vec::new(), alloc),
-        order: guard(cap::Vec::new(), alloc),
-        written: guard(cap::Vec::new(), alloc),
-        ender: None,
-        data_next: DATA,
-        rooms: guard(cap::Vec::new(), alloc),
-        alloc,
-    };
+    let mut memory = Sim::new(alloc);
     let mut mode = RunMode::new(alloc);
     let mut acts = guard(cap::Vec::new(), alloc);
     let entry = mode.start(F, &mut acts).expect("the entry is numbered");
@@ -518,6 +525,62 @@ const N: Symbol = Symbol([0x77; 32]);
 const ADRP_X1: u32 = 0x9000_0001;
 const LDR_X1: u32 = 0xF940_0021;
 
+#[test]
+fn rejected_tls_descriptor_never_creates_a_pthread_key() {
+    let alloc = Alloc::global();
+    let duplicate = run_with(tls_code(alloc), [(DESC, datum(Place::ReadOnly, HELLO, &[], alloc))], false, 1);
+    assert_eq!(duplicate.result, Err(RunModeError::StaticTwice { symbol: WireSymbol(DESC.0) }));
+    assert_eq!(duplicate.memory.ender, None);
+
+    let mut mode = RunMode::new(alloc);
+    let mut memory = Sim::new(alloc);
+    let mut acts = guard(cap::Vec::new(), alloc);
+    mode.slots.bound_outside.insert(DESC.0, ());
+    mode.tell_thread_locals(WireSymbol(DESC.0), WireSymbol(ENDER.0), &mut acts).unwrap();
+    assert_eq!(mode.make_thread_locals(&mut memory), Err(RunModeError::DefinedAfterBound { symbol: DESC }));
+    assert_eq!(memory.ender, None);
+
+    let mut mode = RunMode::new(alloc);
+    mode.tell_thread_locals(WireSymbol(DESC.0), WireSymbol(ENDER.0), &mut acts).unwrap();
+    memory.next = u64::MAX - 15;
+    assert!(matches!(mode.make_thread_locals(&mut memory), Err(RunModeError::AreaFull { .. })));
+    assert_eq!(memory.ender, None);
+}
+
+#[test]
+fn tls_words_keep_first_use_indexes_through_table_growth() {
+    let alloc = Alloc::global();
+    let mut mode = RunMode::new(alloc);
+    let mut memory = Sim::new(alloc);
+    let mut acts = guard(cap::Vec::new(), alloc);
+    mode.tell_thread_locals(WireSymbol(DESC.0), WireSymbol(ENDER.0), &mut acts).unwrap();
+    mode.make_thread_locals(&mut memory).unwrap();
+    let made = super::thread_locals::made(&mut mode.thread_locals, RecordId([0; 32]), N).unwrap();
+    let mut words = [0u64; 64];
+    for (index, word) in words.iter_mut().enumerate() {
+        let symbol = Symbol([63 - index as u8; 32]);
+        let template = super::StaticAt { index: index as u32, at: DATA, len: 8, align: 8 };
+        *word = made.index_word(symbol, Ok(template), &mut memory).unwrap();
+        let writes = &memory.written.get().0;
+        let (at, bytes) = &writes[writes.len() - 2];
+        assert_eq!(*at, *word);
+        assert_eq!(bytes.get().0.as_slice(), &(index as u64).to_le_bytes());
+        let (count_at, count) = writes.last().unwrap();
+        assert_eq!(*count_at, AREA + blaze_code::tls::DESC_COUNT as u64);
+        assert_eq!(count.get().0.as_slice(), &(index as u64 + 1).to_le_bytes());
+    }
+    let writes = memory.written.get().0.len();
+    for (index, word) in words.iter().enumerate().rev() {
+        let symbol = Symbol([63 - index as u8; 32]);
+        assert_eq!(made.index_word(symbol, Err(RunModeError::ThreadLocalsFull), &mut memory), Ok(*word));
+    }
+    assert_eq!(memory.written.get().0.len(), writes);
+    memory.next = u64::MAX - 7;
+    let template = super::StaticAt { index: 64, at: DATA, len: 8, align: 8 };
+    assert!(matches!(made.index_word(N, Ok(template), &mut memory), Err(RunModeError::AreaFull { .. })));
+    assert_eq!(memory.written.get().0.len(), writes, "failed index reservation must not advance the row count");
+}
+
 /// `g`: the access sequence's two loads, `adrp x0, DESC; ldr x0, [x0, DESC]` (the descriptor's
 /// address) and `adrp x1, N; ldr x1, [x1, N]` (`N`'s index), then `ret`.
 fn tls_code(alloc: Alloc<'static>) -> Guarded<'static, cap::Vec<u8>> {
@@ -567,7 +630,8 @@ fn a_thread_local_is_numbered_from_its_template_before_the_record_naming_it() {
     assert_eq!(&row.1.get().0[..], &var_row(4, 8, *n_at, 4)[..], "row 0 is N's template");
     let count = m.written.get().0.iter().find(|(at, _)| *at == desc_at + DESC_COUNT as u64).expect("count written");
     assert_eq!(&count.1.get().0[..], &1u64.to_le_bytes()[..], "one row");
-    let index_word = m.written.get().0.last().expect("the index word written");
+    let index_word = &m.written.get().0[1];
+    assert_eq!(m.written.get().0.last().unwrap().0, desc_at + DESC_COUNT as u64);
     assert_eq!(&index_word.1.get().0[..], &0u64.to_le_bytes()[..], "N's index is 0");
     assert_eq!(m.order.get().0.last().copied(), Some("store"), "g's word after every row and word: {:?}", m.order.get().0.as_slice());
     let (code_at, code) = &m.copied.get().0[0];

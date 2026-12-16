@@ -233,7 +233,8 @@ pub fn start_in<C: Clock + Send + 'static>(
     // Hold a shared advisory lock (`LOCK_SH`) on `<runs_dir>/viewer.lock` for the viewer's exact
     // lifetime so `blaze run` and `blaze gc` can probe non-blocking `LOCK_EX` to detect a live
     // viewer without racing a fast-exiting child's `.telem`/`.meta` cleanup.
-    let viewer_lock = acquire_viewer_lock(&config.runs_dir, alloc.local());
+    let viewer_lock = acquire_viewer_lock(&config.runs_dir, alloc.local())
+        .map_err(|io| ViewerError::RunsDir { path: config.runs_dir.join(blaze_launch::telemetry::VIEWER_LOCK_LEAF), io })?;
     let bind_addr = SocketAddr::from(([127, 0, 0, 1], config.port));
     let listener = TcpListener::bind(bind_addr).map_err(|io| ViewerError::Bind { addr: bind_addr, io })?;
     let addr = listener.local_addr().map_err(|io| ViewerError::Bind { addr: bind_addr, io })?;
@@ -346,7 +347,7 @@ struct Conn<'a> {
 }
 
 /// Advisory shared flock on `<runs_dir>/viewer.lock`, released automatically when `OwnedFd` drops.
-fn acquire_viewer_lock(runs_dir: &Path, alloc: Alloc<'_>) -> Option<blaze_sys::posix::io::OwnedFd> {
+fn acquire_viewer_lock(runs_dir: &Path, alloc: Alloc<'_>) -> io::Result<blaze_sys::posix::io::OwnedFd> {
     let dir_bytes = runs_dir.as_os_str().as_bytes();
     let leaf = blaze_launch::telemetry::VIEWER_LOCK_LEAF.as_bytes();
     let mut path = guard(with alloc = alloc { CapVec::with_capacity(dir_bytes.len() + 1 + leaf.len() + 1) }, alloc);
@@ -356,7 +357,7 @@ fn acquire_viewer_lock(runs_dir: &Path, alloc: Alloc<'_>) -> Option<blaze_sys::p
         path.extend_from_slice(leaf);
         path.push(0);
     }
-    let cstr = CStr::from_bytes_with_nul(path.as_slice()).ok()?;
+    let cstr = CStr::from_bytes_with_nul(path.as_slice()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let sys_path = blaze_sys::Path::new(cstr);
     let owned = blaze_sys::posix::io::open(
         sys_path,
@@ -365,13 +366,13 @@ fn acquire_viewer_lock(runs_dir: &Path, alloc: Alloc<'_>) -> Option<blaze_sys::p
             | blaze_sys::posix::io::OpenFlags::CLOSE_ON_EXEC,
         0o600,
     )
-    .ok()?;
+    .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
     blaze_sys::posix::io::flock(
         owned.fd(),
         blaze_sys::posix::io::LockOp::SHARED | blaze_sys::posix::io::LockOp::NONBLOCK,
     )
-    .ok()?;
-    Some(owned)
+    .map_err(|errno| io::Error::from_raw_os_error(i32::from(errno.raw())))?;
+    Ok(owned)
 }
 
 /// The viewer's thread: the core, and what it waits on.
@@ -382,17 +383,17 @@ struct Loop<'a> {
     runs_dir: Guarded<'a, CapVec<u8>>,
     listener: TcpListener,
     watch: Watch,
-    /// Shared advisory flock on `<runs_dir>/viewer.lock` held for the viewer's lifetime.
-    _viewer_lock: Option<blaze_sys::posix::io::OwnedFd>,
     pump: Pump<'a, Mapped>,
     conns: Covariant<'a, CapVec<Conn<'a>>>,
     next_conn: u64,
     fds: Guarded<'a, CapVec<PollFd>>,
     seen: Guarded<'a, CapVec<Seen>>,
+    /// Fields drop in declaration order. Release the lock after the ring mappings and sockets.
+    _viewer_lock: blaze_sys::posix::io::OwnedFd,
 }
 
 impl<'a> Loop<'a> {
-    fn new(config: &ViewerConfig, listener: TcpListener, watch: Watch, viewer_lock: Option<blaze_sys::posix::io::OwnedFd>, alloc: Alloc<'a>, now: Duration) -> Loop<'a> {
+    fn new(config: &ViewerConfig, listener: TcpListener, watch: Watch, viewer_lock: blaze_sys::posix::io::OwnedFd, alloc: Alloc<'a>, now: Duration) -> Loop<'a> {
         Loop {
             alloc,
             idle_expiry: config.idle_expiry,
@@ -649,6 +650,7 @@ impl<'a> Loop<'a> {
     /// reads and writes, then new connections. `watched` is where the connections' pollfds
     /// start.
     fn take_ready(&mut self, watched: usize, now: Duration) -> Option<Ended> {
+        self.pump.woke(now);
         let listener_ready = self.fds.first().is_some_and(|fd| fd.found() != PollEvents::NONE);
         if let Some(polled) = self.fds.as_slice().get(1..watched) {
             self.seen.clear();
@@ -736,7 +738,8 @@ fn read_conn<'a>(conn: &mut Conn<'a>, pump: &mut Pump<'a, Mapped>, alloc: Alloc<
         if conn.inbox.get().0.len() >= room {
             break;
         }
-        match conn.stream.read(&mut chunk) {
+        let available = chunk.len().min(room - conn.inbox.get().0.len());
+        match conn.stream.read(&mut chunk[..available]) {
             Ok(0) => {
                 conn.gone = true;
                 return;
@@ -819,6 +822,7 @@ fn answer<'a>(conn: &mut Conn<'a>, pump: &mut Pump<'a, Mapped>, alloc: Alloc<'a>
                 conn.deadline = None;
                 // Its runs and builds are queued after the handshake.
                 pump.viewer_joined(conn.id);
+                take_frames(conn, pump, now);
                 return;
             }
             Some(_) => push_http(&mut conn.outbox.get_mut().0, "503 Service Unavailable", "text/plain", cors, b"viewer client cap reached", alloc),
@@ -854,7 +858,7 @@ fn route<'a>(
         ("GET", "/api/runs") => push_http(out, "200 OK", "application/json", cors, pump.runs_json().as_bytes(), alloc),
         ("GET", "/api/builds") => push_http(out, "200 OK", "application/json", cors, pump.builds_json().as_bytes(), alloc),
         ("GET", "/api/topology") => push_http(out, "200 OK", "application/json", cors, host_topology_json().as_bytes(), alloc),
-        ("GET", "/api/source") => match read_source_snippet_json(query) {
+        ("GET", "/api/source") => match read_source_snippet_json(query, alloc) {
             Some(body) => push_http(out, "200 OK", "application/json", cors, body.as_bytes(), alloc),
             None => push_http(out, "404 Not Found", "application/json", cors, br#"{"error":"source unavailable"}"#, alloc),
         },
@@ -914,7 +918,7 @@ fn take_frames<'a>(conn: &mut Conn<'a>, pump: &mut Pump<'a, Mapped>, now: Durati
         };
         match opcode {
             0x8 => {
-                with alloc = conn.outbox.get().1 { push_ws_frame(&mut conn.outbox.get_mut().0, 0x88, &[]); }
+                queue_frame(conn, 0x88, &[]);
                 pump.viewer_left(conn.id);
                 close(conn, now);
                 return;
@@ -922,8 +926,9 @@ fn take_frames<'a>(conn: &mut Conn<'a>, pump: &mut Pump<'a, Mapped>, now: Durati
             0x9 => {
                 let mut pong = [0u8; 125];
                 let wrote = unmask(rest.get(start..start.saturating_add(len)).unwrap_or(&[]), mask, &mut pong);
-                with alloc = conn.outbox.get().1 {
-                    push_ws_frame(&mut conn.outbox.get_mut().0, 0x8a, pong.get(..wrote).unwrap_or(&[]));
+                queue_frame(conn, 0x8a, &pong[..wrote]);
+                if conn.gone {
+                    return;
                 }
             }
             _ => {}
@@ -960,7 +965,7 @@ fn client_frame(bytes: &[u8]) -> ClientFrame {
     let (len, at) = match second & 0x7f {
         126 => match bytes.get(2..4) {
             Some(&[high, low]) => (u64::from(u16::from_be_bytes([high, low])), 4),
-            _ => return ClientFrame::Partial,
+            Some(_) | None => return ClientFrame::Partial,
         },
         127 => match bytes.get(2..10).and_then(|word| <[u8; 8]>::try_from(word).ok()) {
             Some(word) => (u64::from_be_bytes(word), 10),
@@ -995,12 +1000,15 @@ fn unmask(masked: &[u8], mask: [u8; 4], into: &mut [u8]) -> usize {
 }
 
 /// A server-to-client (unmasked) RFC 6455 frame (`0x81` text, `0x82` binary), appended to `out`.
-fn push_ws_frame(out: &mut CapVec<u8>, fin_opcode: u8, payload: &[u8]) using alloc: Alloc<'_> {
-    out.push(fin_opcode);
+fn push_ws_frame(out: &mut CapVec<u8>, sent: usize, fin_opcode: u8, payload: &[u8]) -> bool using alloc: Alloc<'_> {
     let len = payload.len();
-    if let Ok(short) = u8::try_from(len)
-        && short <= 125
-    {
+    let header = if len <= 125 { 2 } else if len <= 65535 { 4 } else { 10 };
+    let room = MOST_QUEUED.saturating_sub(out.len().saturating_sub(sent));
+    if len.saturating_add(header) > room {
+        return false;
+    }
+    out.push(fin_opcode);
+    if let Ok(short @ 0..=125) = u8::try_from(len) {
         out.push(short);
     } else if let Ok(medium) = u16::try_from(len) {
         out.push(126);
@@ -1010,6 +1018,7 @@ fn push_ws_frame(out: &mut CapVec<u8>, fin_opcode: u8, payload: &[u8]) using all
         out.extend_from_slice(&u64::try_from(len).unwrap_or(u64::MAX).to_be_bytes());
     }
     out.extend_from_slice(payload);
+    true
 }
 
 /// A frame queued for viewer `conn`; one that would put it [`MOST_QUEUED`] behind closes it.
@@ -1018,20 +1027,19 @@ fn queue_frame(conn: &mut Conn<'_>, fin_opcode: u8, payload: &[u8]) {
         return;
     }
     let queued = conn.outbox.get().0.len().saturating_sub(conn.sent);
-    if queued.saturating_add(payload.len()) > MOST_QUEUED {
+    let accepted = with alloc = conn.outbox.get().1 {
+        push_ws_frame(&mut conn.outbox.get_mut().0, conn.sent, fin_opcode, payload)
+    };
+    if !accepted {
         report(format_args!("blaze viewer: viewer {} is {queued} bytes behind: closed", conn.id.0));
         conn.gone = true;
-        return;
     }
-    with alloc = conn.outbox.get().1 { push_ws_frame(&mut conn.outbox.get_mut().0, fin_opcode, payload); }
 }
 
 /// What is queued for `conn` written without waiting; an answered connection's side closed.
 fn flush(conn: &mut Conn<'_>) {
     // Bounded by what is queued: each write takes some of it, or the loop ends.
-    while let Some(left) = conn.outbox.get().0.get(conn.sent..)
-        && !left.is_empty()
-    {
+    while let Some(left) = conn.outbox.get().0.get(conn.sent..).filter(|left| !left.is_empty()) {
         match conn.stream.write(left) {
             Ok(0) => {
                 conn.gone = true;
@@ -1096,7 +1104,16 @@ fn nanos_since_epoch(at: SystemTime) -> u64 {
 
 /// The file at `path`, refused (`FileTooLarge`) past `most` bytes.
 fn read_bounded<'a, P: AsRef<Path> + ?Sized>(path: &P, most: usize, alloc: Alloc<'a>) -> io::Result<Guarded<'a, CapVec<u8>>> {
-    let mut file = fs::File::open(path)?;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // The viewer has one event loop. A FIFO must not wait for a writer on open.
+    // Check the descriptor we actually read and bound the reads even if it grows.
+    let flags = i32::try_from(blaze_sys::posix::io::OpenFlags::NONBLOCK.bits())
+        .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+    let mut file = fs::OpenOptions::new().read(true).custom_flags(flags).open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
     let mut bytes = guard(CapVec::new(), alloc);
     let mut chunk = [0u8; 8192];
     // Bounded by `most`: each read adds to `bytes` or ends the loop.
@@ -1117,7 +1134,7 @@ fn read_bounded<'a, P: AsRef<Path> + ?Sized>(path: &P, most: usize, alloc: Alloc
 fn allowed_cors_origin(origin: Option<&str>) -> &str {
     match origin {
         Some(o) if o == "https://ix.dev" || o.starts_with("http://127.0.0.1:") || o.starts_with("http://localhost:") => o,
-        _ => "https://ix.dev",
+        Some(_) | None => "https://ix.dev",
     }
 }
 
@@ -1241,9 +1258,8 @@ fn percent_decode(input: &str) -> String {
     }
 }
 
-/// Reads a bounded 7-line source snippet around `line` for hover code peek (`file` must be a
-/// regular `.rs`/`.ts`/`.c`/`.h` source file without `..` traversal, <= 256 KiB).
-fn read_source_snippet_json(query: &str) -> Option<String> {
+/// Reads up to 2500 lines of a regular source file of at most 512 KiB.
+fn read_source_snippet_json(query: &str, alloc: Alloc<'_>) -> Option<String> {
     let mut file: Option<String> = None;
     let mut line: usize = 1;
     for pair in query.split('&') {
@@ -1267,11 +1283,8 @@ fn read_source_snippet_json(query: &str) -> Option<String> {
     if !matches!(ext, "rs" | "ts" | "js" | "c" | "h" | "cpp" | "toml") {
         return None;
     }
-    let meta = std::fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() > 512 * 1024 {
-        return None;
-    }
-    let content = std::fs::read_to_string(path).ok()?;
+    let bytes = read_bounded(path, 512 * 1024, alloc).ok()?;
+    let content = core::str::from_utf8(&bytes).ok()?;
     let mut out = format!(r#"{{"file":"{}","line":{line},"full":true,"lines":["#, escape_json(&path_str));
     let mut first = true;
     for (idx, text) in content.lines().take(2500).enumerate() {
@@ -1383,10 +1396,95 @@ mod tests {
             for (len, header) in [(0usize, 2usize), (125, 2), (126, 4), (65535, 4), (65536, 10)] {
                 let mut out = guard(CapVec::new(), alloc);
                 let payload = guard(CapVec::from_elem(7u8, len), alloc);
-                push_ws_frame(&mut out, 0x82, &payload);
+                assert!(push_ws_frame(&mut out, 0, 0x82, &payload));
                 assert_eq!(out.len(), header + len, "a frame of {len} bytes");
             }
         }
+    }
+
+    #[test]
+    fn viewer_bounds_the_open_file_and_rejects_nonregular_input() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let dir = env::temp_dir();
+        assert!(matches!(read_bounded(&dir, 10, alloc), Err(error) if error.kind() == io::ErrorKind::InvalidInput));
+        let path = dir.join(format!("blaze-viewer-source-{}.rs", process::id()));
+        fs::write(&path, b"abcd").expect("write source");
+        assert_eq!(read_bounded(&path, 4, alloc).expect("source at limit").as_slice(), b"abcd");
+        assert!(matches!(read_bounded(&path, 3, alloc), Err(error) if error.kind() == io::ErrorKind::FileTooLarge));
+        fs::remove_file(path).expect("remove source");
+    }
+
+    #[test]
+    fn a_close_already_buffered_with_the_upgrade_needs_no_second_wake() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let _peer = TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+        let (stream, _) = listener.accept().expect("accept");
+        let mut pump: Pump<'_, Mapped> = Pump::new(pump::Config::new(DEFAULT_IDLE_EXPIRY), Duration::ZERO, alloc);
+        let request = b"GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n\x88\x80abcd";
+        let mut conn = Conn {
+            id: ConnId(1),
+            stream,
+            phase: Phase::Reading,
+            inbox: guard(with alloc = alloc { CapVec::from_slice(request) }, alloc),
+            outbox: guard(CapVec::new(), alloc),
+            sent: 0,
+            deadline: None,
+            gone: false,
+        };
+        answer(&mut conn, &mut pump, alloc, Duration::ZERO);
+        assert_eq!(pump.viewers(), 0);
+        assert_eq!(conn.phase, Phase::Closing { shut: false });
+        assert!(conn.outbox.ends_with(&[0x88, 0]));
+    }
+
+    #[test]
+    fn control_frames_count_their_headers_against_the_queue_limit() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut out = guard(CapVec::from_elem(0u8, MOST_QUEUED - 3), alloc);
+            assert!(!push_ws_frame(&mut out, 0, 0x8a, b"hi"));
+            assert_eq!(out.len(), MOST_QUEUED - 3);
+            assert!(push_ws_frame(&mut out, 1, 0x8a, b"hi"));
+            assert!(!push_ws_frame(&mut out, 1, 0x88, &[]));
+        }
+    }
+
+    #[test]
+    fn viewer_refuses_to_start_without_the_collection_lock() {
+        let dir = env::temp_dir().join(format!("blaze-viewer-lock-test-{}", process::id()));
+        let lock = dir.join(blaze_launch::telemetry::VIEWER_LOCK_LEAF);
+        fs::create_dir_all(&lock).expect("a directory cannot be opened read-write as the lock file");
+        let config = ViewerConfig { runs_dir: dir.clone(), port: 0, idle_expiry: DEFAULT_IDLE_EXPIRY };
+        let result = start_in(config, blaze_own::testing::heap().shared(), Monotonic::new());
+        assert!(matches!(result, Err(ViewerError::RunsDir { path, .. }) if path == lock));
+        fs::remove_dir(lock).expect("remove lock directory");
+        fs::remove_dir(dir).expect("remove runs directory");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn directory_notifications_coalesce_and_leave_the_next_batch_pollable() {
+        let dir = env::temp_dir().join(format!("blaze-viewer-watch-test-{}", process::id()));
+        fs::create_dir(&dir).expect("create runs directory");
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut watch = watch_runs_dir(&dir, alloc).expect("watch runs directory");
+        for i in 0..150 {
+            fs::write(dir.join(i.to_string()), b"").expect("create entry");
+        }
+        with alloc = alloc {
+            let mut fds = guard(CapVec::new(), alloc);
+            let mut seen = guard(CapVec::new(), alloc);
+            watch.poll_fds(&mut fds);
+            for _ in 0..2 {
+                assert_eq!(blaze_sys::posix::io::poll(&mut fds, Some(blaze_sys::Timespec::ZERO)), Ok(1));
+                watch.take(&fds, &mut seen).expect("read notifications");
+                assert_eq!(seen.as_slice(), &[Seen::DirChanged]);
+                seen.clear();
+            }
+        }
+        drop(watch);
+        fs::remove_dir_all(dir).expect("remove runs directory");
     }
 
     #[test]
@@ -1411,8 +1509,15 @@ mod tests {
         .expect("send upgrade");
 
         let mut head = [0u8; 512];
-        let n = ws.read(&mut head).expect("read handshake");
-        let hdr_end = find_header_end(&head[..n]).expect("complete http response header");
+        let mut n = 0;
+        let hdr_end = loop {
+            let got = ws.read(&mut head[n..]).expect("read handshake");
+            assert_ne!(got, 0, "incomplete http response header");
+            n += got;
+            if let Some(end) = find_header_end(&head[..n]) {
+                break end;
+            }
+        };
         let text = core::str::from_utf8(&head[..hdr_end]).expect("utf8 handshake");
         assert!(text.starts_with("HTTP/1.1 101 Switching Protocols"), "unexpected response: {text}");
         assert!(text.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo="), "bad accept: {text}");
@@ -1430,7 +1535,10 @@ mod tests {
             r#"{"id":"run-live-test","package":"demo-app","command":"blaze run","status":"running","exit_code":null,"errors":0,"warnings":1,"reached":40,"found":36,"made":4,"placed":36,"resolved":4,"frontend_built":"no","recompile_reason":"Certificate changed","phases":[]}"#,
         )
         .expect("write build json");
-        let telem_cpath = CString::new(telem_path.as_os_str().as_encoded_bytes()).expect("cpath");
+        // Publish the ring only once both events are present. Otherwise a tick
+        // between pushes can legitimately split this test's expected batch.
+        let staged = dir.join("run-live-test.pending");
+        let telem_cpath = CString::new(staged.as_os_str().as_encoded_bytes()).expect("cpath");
         let ring = MappedRing::create(&telem_cpath, 64).expect("create ring");
         assert!(ring.ring().try_push(Event::span_enter(
             1,
@@ -1448,6 +1556,8 @@ mod tests {
             512,
             [0x1000, 0x2000, 0x3000],
         )));
+
+        fs::rename(&staged, &telem_path).expect("publish ring");
 
         // 5. Read WebSocket frames until we see both the live build snapshot and the packed
         //    binary event batch frame (`0x82`, magic `'B'`, version `1`, 2 x 64B Events). Each
@@ -1471,11 +1581,12 @@ mod tests {
                     saw_builds = true;
                 }
                 // Locate binary batch header: [b'B', 1, 13, 0, b"run-live-test"...]
-                if !saw_binary_events
-                    && let Some(pos) = raw_stream.windows(17).position(|w| {
-                        w[0] == pump::BIN_EVENT_MAGIC && w[1] == pump::BIN_EVENT_VERSION && &w[4..17] == b"run-live-test"
-                    })
-                {
+                if saw_binary_events {
+                    continue;
+                }
+                if let Some(pos) = raw_stream.windows(17).position(|w| {
+                    w[0] == pump::BIN_EVENT_MAGIC && w[1] == pump::BIN_EVENT_VERSION && &w[4..17] == b"run-live-test"
+                }) {
                     let hdr_len = (4 + 13 + 7) & !7; // 24 bytes
                     if raw_stream.len() >= pos + hdr_len + 128 {
                         let ev_bytes = &raw_stream[pos + hdr_len..pos + hdr_len + 128];

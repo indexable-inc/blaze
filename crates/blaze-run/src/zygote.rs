@@ -61,6 +61,7 @@
 
 use core::fmt;
 
+use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::{Alloc, VecDeque};
 
 use crate::guarded::{GuardedString, GuardedVec};
@@ -297,16 +298,42 @@ impl<'a> Finished<'a> {
     /// The result record's ending for the plan's verdict `why` on this run.
     pub fn ended(&self, why: Failure) -> Result<Ended<'_>, Mismatch> {
         let message = self.text.as_str();
-        let ended = match (why, self.how) {
-            (Failure::Panicked, How::Reported(Said::Panicked { at })) => Ended::Panicked { message, at },
-            (Failure::PanicTextMissing, How::Reported(Said::Panicked { at })) => Ended::PanicTextMissing { message, at },
-            (Failure::DidNotPanic, How::Reported(Said::Returned)) => Ended::DidNotPanic,
-            (Failure::Refused, How::Reported(Said::Refused { refusal })) => Ended::Refused { refusal, what: message },
-            (Failure::Signal { number }, How::Signal { .. }) => Ended::Signal { number },
+        let mismatch = Mismatch { row: self.row, why, how: self.how };
+        let ended = match why {
+            Failure::Panicked | Failure::PanicTextMissing => {
+                let How::Reported(Said::Panicked { at }) = self.how else { return Err(mismatch) };
+                if why == Failure::Panicked {
+                    Ended::Panicked { message, at }
+                } else {
+                    Ended::PanicTextMissing { message, at }
+                }
+            }
+            Failure::DidNotPanic => {
+                let How::Reported(Said::Returned) = self.how else { return Err(mismatch) };
+                Ended::DidNotPanic
+            }
+            Failure::Refused => {
+                let How::Reported(Said::Refused { refusal }) = self.how else { return Err(mismatch) };
+                Ended::Refused { refusal, what: message }
+            }
+            Failure::Signal { number } => {
+                if self.how != (How::Signal { number }) {
+                    return Err(mismatch);
+                }
+                Ended::Signal { number }
+            }
             // The plan's own measure of the overrun: it decided the kill.
-            (Failure::TimedOut { after }, How::TimedOut { .. }) => Ended::TimedOut { after },
-            (Failure::NoReport { code }, How::NoReport { torn, .. }) => Ended::NoReport { code, torn },
-            _ => return Err(Mismatch { row: self.row, why, how: self.how }),
+            Failure::TimedOut { after } => {
+                let How::TimedOut { .. } = self.how else { return Err(mismatch) };
+                Ended::TimedOut { after }
+            }
+            Failure::NoReport { code } => {
+                let How::NoReport { code: actual, torn } = self.how else { return Err(mismatch) };
+                if code != actual {
+                    return Err(mismatch);
+                }
+                Ended::NoReport { code, torn }
+            }
         };
         Ok(ended)
     }
@@ -400,6 +427,8 @@ enum State {
     Dumping { until: Nanos },
     /// Its group killed at `at`.
     Killed { at: Nanos },
+    /// Reaped at the deadline or later, before a tick requested stacks.
+    LateExit { at: Nanos },
 }
 
 struct Live<'a> {
@@ -411,8 +440,8 @@ struct Live<'a> {
     deadline: Nanos,
     state: State,
     report: GuardedVec<'a, u8>,
-    /// More than [`STREAM_CAP`] came on descriptor 3: nothing of it counts.
-    report_over: bool,
+    /// Includes discarded bytes after crossing [`STREAM_CAP`].
+    report_total: u64,
     report_open: bool,
     output_open: bool,
     capture: Capture<'a>,
@@ -433,6 +462,9 @@ struct Queued {
 /// The zygote's children: at most `width` running at once.
 pub struct Pool<'a> {
     width: u32,
+    /// Queued and live undecided rows. Reaping an already decided child cannot remove
+    /// a later request for its row.
+    pending: Set<u32, FixedState, Alloc<'a>>,
     queue: VecDeque<Queued, Alloc<'a>>,
     live: GuardedVec<'a, Live<'a>>,
     done: VecDeque<Finished<'a>, Alloc<'a>>,
@@ -448,6 +480,7 @@ impl<'a> Pool<'a> {
         }
         Ok(Pool {
             width,
+            pending: Set::new(SetOpts { hasher: FixedState, alloc, capacity: None }),
             queue: VecDeque::new_in(alloc),
             live: GuardedVec::new_in(alloc),
             done: VecDeque::new_in(alloc),
@@ -459,9 +492,7 @@ impl<'a> Pool<'a> {
 
     /// Queue test row `row`, to be killed `budget` after its fork.
     pub fn ask(&mut self, row: u32, test: TestId, budget: Nanos) -> Result<(), PoolError> {
-        let queued = self.queue.iter().any(|queued| queued.row == row);
-        let live = self.live.iter().any(|live| live.row == row && !live.decided);
-        if queued || live {
+        if !self.pending.insert(row) {
             return Err(PoolError::TwoAsked { row });
         }
         self.queue.push_back(Queued { row, test, budget });
@@ -470,7 +501,7 @@ impl<'a> Pool<'a> {
 
     /// Children running or being forked: what the width bounds.
     pub fn running(&self) -> usize {
-        self.live.iter().filter(|live| !live.decided).count()
+        self.pending.len() - self.queue.len()
     }
 
     /// Starts what fits.
@@ -486,7 +517,7 @@ impl<'a> Pool<'a> {
                 deadline: Nanos(0),
                 state: State::Forking,
                 report: GuardedVec::new_in(self.alloc),
-                report_over: false,
+                report_total: 0,
                 report_open: true,
                 output_open: true,
                 capture: Capture::new(self.alloc),
@@ -537,8 +568,8 @@ impl<'a> Pool<'a> {
             }
             Stream::Report => {}
         }
-        if live.report_over || live.report.len() + bytes.len() > STREAM_CAP {
-            live.report_over = true;
+        live.report_total = live.report_total.saturating_add(bytes.len() as u64);
+        if live.report_total > STREAM_CAP as u64 {
             live.report.clear();
             return Ok(());
         }
@@ -580,10 +611,20 @@ impl<'a> Pool<'a> {
             self.live.remove_swap(at);
             return Ok(());
         }
+        // The driver drains ready pipes and reaps before the next tick. A late reap
+        // must not turn a late report into a pass, even if both pipes already closed.
+        if live.state == State::Running && now >= live.deadline {
+            live.state = State::LateExit { at: now };
+        }
         if (live.report_open || live.output_open) && live.leftover.is_none() {
             // Something it started holds a pipe: kill the group; decide by the grace's end.
             live.leftover = Some(now.after(GRACE));
-            out.extend([Effect::Kill { child }]);
+            if !matches!(live.state, State::Killed { .. }) {
+                out.extend([Effect::Kill { child }]);
+                if matches!(live.state, State::Dumping { .. }) {
+                    live.state = State::Killed { at: now };
+                }
+            }
         }
         self.settle_if_whole(at, now);
         Ok(())
@@ -608,7 +649,7 @@ impl<'a> Pool<'a> {
                     live.state = State::Killed { at: now };
                     out.extend([Effect::Kill { child: live.child }]);
                 }
-                _ => {}
+                State::Forking | State::Running | State::Dumping { .. } | State::Killed { .. } | State::LateExit { .. } => {}
             }
             let live = &self.live[at];
             let leftover_due = live.leftover.is_some_and(|due| now >= due);
@@ -631,7 +672,7 @@ impl<'a> Pool<'a> {
             .filter(|live| !live.decided)
             .filter_map(|live| {
                 let state = match live.state {
-                    State::Forking => None,
+                    State::Forking | State::LateExit { .. } => None,
                     State::Running if live.exited.is_none() => Some(live.deadline),
                     State::Running => None,
                     State::Dumping { until } => Some(until),
@@ -639,7 +680,8 @@ impl<'a> Pool<'a> {
                 };
                 match (state, live.leftover) {
                     (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
+                    (Some(a), None) => Some(a),
+                    (None, b) => b,
                 }
             })
             .min()
@@ -677,23 +719,24 @@ impl<'a> Pool<'a> {
         let killed_stands = false;
         let live = &mut self.live[at];
         live.decided = true;
+        self.pending.remove(&live.row);
         let report = core::mem::replace(&mut live.report, GuardedVec::new_in(alloc));
         let timed_out = match live.state {
             State::Dumping { .. } => Some(now),
-            State::Killed { at } => Some(at),
+            State::Killed { at } | State::LateExit { at } => Some(at),
             State::Forking | State::Running => None,
         };
-        let read = read_stream(report.as_slice(), live.row, check_digest, timed_out.is_some());
-        let read = match live.report_over {
+        let stacks_asked = matches!(live.state, State::Dumping { .. } | State::Killed { .. });
+        let read = match live.report_total > STREAM_CAP as u64 {
             true => Read::Bad,
-            false => read,
+            false => read_stream(report.as_slice(), live.row, check_digest, stacks_asked),
         };
 
         let mut finished = Finished {
             row: live.row,
             test: live.test,
             micros: now.0.saturating_sub(live.started.0) / 1_000,
-            how: How::NoReport { code: 0, torn: report.len() as u64 },
+            how: How::NoReport { code: 0, torn: live.report_total },
             keep: Ok(()),
             entered: GuardedVec::new_in(alloc),
             reads: GuardedVec::new_in(alloc),
@@ -718,9 +761,9 @@ impl<'a> Pool<'a> {
             (Some(killed), _, _) => How::TimedOut { after: Nanos(killed.0.saturating_sub(live.started.0)) },
             (None, Some(Status::Signaled { number }), _) => How::Signal { number },
             (None, Some(Status::Exited { code: 0 }), Some(report)) => take(&mut finished, &report),
-            (None, Some(Status::Exited { code }), _) => How::NoReport { code, torn: report.len() as u64 },
+            (None, Some(Status::Exited { code }), _) => How::NoReport { code, torn: live.report_total },
             // Not reaped and not killed: only a leftover pipe's end decides that, after a reap.
-            (None, None, _) => How::NoReport { code: -1, torn: report.len() as u64 },
+            (None, None, _) => How::NoReport { code: -1, torn: live.report_total },
         };
         live.capture.cut();
         finished.total = live.capture.total;
@@ -751,28 +794,33 @@ fn read_stream(bytes: &[u8], row: u32, check_digest: bool, stacks_asked: bool) -
         match wire::open_with(&bytes[from..from + len], check_digest) {
             Ok(Message::Ended(report)) if report.row == row && ended.is_none() => ended = Some(report),
             Ok(Message::Stacks(frames)) if frames.row == row && stacks.is_none() && stacks_asked => stacks = Some(frames),
-            Ok(_) | Err(_) => return Read::Bad,
+            Ok(Message::Ended(_) | Message::Stacks(_)) | Err(_) => return Read::Bad,
         }
         from += len;
     }
     Read::Good { ended, stacks }
 }
 
-/// Holds whole messages ending in a `Stacks` (checked fully when the run is decided).
+/// Holds whole messages including exactly one `Stacks` (checked fully when the run is decided).
 fn holds_stacks(bytes: &[u8]) -> bool {
     let mut from = 0;
-    let mut saw = false;
-    while from < bytes.len() {
+    let mut stacks = 0;
+    // At most one report and one stack dump are legal. Never rescan an arbitrary
+    // prefix of duplicate frames on every byte delivered during the grace period.
+    for _ in 0..2 {
+        if from == bytes.len() {
+            break;
+        }
         match wire::frame(&bytes[from..]) {
             Ok(Frame::Whole { len }) => {
                 // The kind byte of a whole header (wire.rs: 1 is `Stacks`).
-                saw |= bytes[from + 8] == 1;
+                stacks += u8::from(bytes[from + 8] == 1);
                 from += len;
             }
             Ok(Frame::Need { .. }) | Err(_) => return false,
         }
     }
-    saw
+    from == bytes.len() && stacks == 1
 }
 
 /// A counted report copied out into the result.

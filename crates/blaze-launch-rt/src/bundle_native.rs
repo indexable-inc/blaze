@@ -1153,6 +1153,41 @@ mod tests {
         let mut natives = DlNatives::empty_for_bundle();
         natives.open_path(&out_path[..path_len], LIBRARY).expect("dlopen materialized BNL2");
         let word_slots = [NativeWordSlot { slot: SlotId(1), is_new: false }];
+        // Reject invalid tables and even a malformed final row before any write.
+        struct BadCell<'a> { image: &'a mut DlNatives, word_at: u64, cell_at: u64 }
+        impl native_lib::Natives for BadCell<'_> {
+            fn open(&mut self, _: RecordId) -> Result<u64, native_lib::NativeError> {
+                Ok(0x1000)
+            }
+            fn descriptor(&mut self, record: RecordId) -> Result<native_lib::Descriptor, native_lib::NativeError> {
+                let mut d = native_lib::Natives::descriptor(self.image, record)?;
+                d.word_at = self.word_at;
+                d.pointers = 2;
+                d.pointer_at = 0x100;
+                d.init_at = 0x180;
+                Ok(d)
+            }
+            fn pointer_row(&mut self, address: u64) -> native_lib::PointerRow {
+                let at = if address == 0x1100 { 0x300 } else { self.cell_at };
+                native_lib::PointerRow { at, word: 0, pad: 0 }
+            }
+            fn write_word(&mut self, address: u64, _: u64) {
+                panic!("write at {address:#x} before validation completed");
+            }
+            fn lookup(&mut self, _: &str) -> Option<u64> {
+                unreachable!("no bindings during native load")
+            }
+        }
+        for (word_at, cell_at) in [
+            (0x80, u64::MAX), (0x80, 0x110), (0x108, 0x200), (0x180, 0x200),
+            (0x80, 0x179), (0x80, 0x87),
+        ] {
+            let mut bad = BadCell { image: &mut natives, word_at, cell_at };
+            assert!(matches!(
+                NativeLoad::start(LIBRARY, &word_slots, &mut bad, &mut SlotsOnly),
+                Err(RunModeError::Native(native_lib::NativeError::Range { .. }))
+            ));
+        }
         let loaded = NativeLoad::start(LIBRARY, &word_slots, &mut natives, &mut SlotsOnly)
             .expect("NativeLoad::start reuses pre-opened handle and fills word 0");
         assert_eq!((loaded.record, loaded.inits), (LIBRARY, 1));
@@ -1175,5 +1210,28 @@ mod tests {
         assert_eq!(c_seven(), 7);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn native_pointer_cell_in_packed_data_preserves_neighbors() {
+        use crate::native_lib::Natives;
+        let mut storage = [0xa5a5_a5a5_a5a5_a5a5u64; 2];
+        let cell = storage.as_mut_ptr() as u64 + 1;
+        let value = 0x1234_5678_aabb_ccddu64;
+        DlNatives::empty_for_bundle().write_word(cell, value);
+        let mut expected = [0xa5u8; 16];
+        expected[1..9].copy_from_slice(&value.to_ne_bytes());
+        assert_eq!(storage[0].to_ne_bytes(), expected[..8]);
+        assert_eq!(storage[1].to_ne_bytes(), expected[8..]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn invalid_initializer_ranges_are_refused_before_reading() {
+        use crate::native_lib::{Loaded, NativeError, run_inits};
+        for inits_at in [0, 0x1001, u64::MAX - 7] {
+            let loaded = Loaded { record: RecordId([0; 32]), base: 0, inits_at, inits: 2 };
+            assert!(matches!(run_inits(loaded), Err(crate::run_mode::RunModeError::Native(NativeError::Range { .. }))));
+        }
     }
 }

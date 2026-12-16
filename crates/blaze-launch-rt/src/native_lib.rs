@@ -80,6 +80,8 @@ pub enum NativeError {
     /// Pointer row `row`'s reserved field is not zero: written by another form than this
     /// reader's.
     Reserved { record: RecordId, row: u32 },
+    /// An image-relative range wraps, is null, is misaligned or aliases another table.
+    Range { record: RecordId, what: &'static str, base: u64, offset: u64, len: u64 },
     /// The parent sent a second `Native` (this one naming `record`): a run has one library.
     Twice { record: RecordId },
     /// The parent sent no `Native` within `bound_ms` of the launcher's start, or ended first:
@@ -186,6 +188,11 @@ impl fmt::Display for NativeError {
                 hex(f, record)?;
                 write!(f, "'s pointer row {row} has a non-zero reserved field (blaze-native descriptor.rs, BNL2)")
             }
+            NativeError::Range { record, what, base, offset, len } => {
+                f.write_str("the native library record ")?;
+                hex(f, record)?;
+                write!(f, " has an invalid {what} range at {base:#x} + {offset:#x} ({len} bytes)")
+            }
             NativeError::Twice { record } => {
                 f.write_str("the parent sent a second native library, ")?;
                 hex(f, record)?;
@@ -254,6 +261,19 @@ pub struct NativeWordSlot {
 /// The load's order (the module's steps 1 to 4).
 pub struct NativeLoad;
 
+// The loader supplies the mapped image. Check the entire address calculation before
+// indexing it, including the final cell. C data in packed structs can be unaligned.
+fn native_range(record: RecordId, what: &'static str, base: u64, offset: u64, len: u64, align: u64)
+    -> Result<u64, RunModeError>
+{
+    let invalid = || RunModeError::Native(NativeError::Range { record, what, base, offset, len });
+    let start = base.checked_add(offset).ok_or_else(invalid)?;
+    if len != 0 && (start == 0 || start % align != 0 || start.checked_add(len).is_none()) {
+        return Err(invalid());
+    }
+    Ok(start)
+}
+
 impl NativeLoad {
     /// Stubs each newly declared slot through `memory`, opens the record, checks the descriptor,
     /// fills word i with `memory.thunk(slot_i)`, then each pointer row's cell with its word's
@@ -275,33 +295,65 @@ impl NativeLoad {
         match d.check() {
             Ok(()) => {}
             Err(DescriptorError::Old { tag }) => return refuse(NativeError::Old { record, tag }),
-            Err(_) => return refuse(NativeError::Magic { record, got: d.magic }),
+            Err(DescriptorError::Magic { got }) => return refuse(NativeError::Magic { record, got }),
+            Err(DescriptorError::NotDylib | DescriptorError::ElfField { .. } | DescriptorError::NoData
+                | DescriptorError::Truncated { .. } | DescriptorError::Unmapped { .. }) => {
+                return refuse(NativeError::NoDescriptor { record });
+            }
         }
         let declared = u32::try_from(slots.len()).unwrap_or(u32::MAX);
-        if d.words != declared {
+        if d.words != declared || slots.len() > u32::MAX as usize {
             return refuse(NativeError::Words { record, image: d.words, declared });
         }
-        for (index, &word) in slots.iter().enumerate() {
-            let offset = u64::try_from(index).unwrap_or(u64::MAX).saturating_mul(8);
-            natives.write_word(base + d.word_at + offset, memory.thunk(word.slot));
+        let words_len = 8 * u64::from(d.words);
+        let words = native_range(record, "word", base, d.word_at, words_len, 8)?;
+        let inits_len = 8 * u64::from(d.inits);
+        let inits_at = native_range(record, "initializer", base, d.init_at, inits_len, 8)?;
+        let rows_len = POINTER_ROW_LEN * u64::from(d.pointers);
+        let rows = native_range(record, "pointer table", base, d.pointer_at, rows_len, 8)?;
+        if words_len != 0 && rows_len != 0 && words < rows + rows_len && rows < words + words_len {
+            return refuse(NativeError::Range {
+                record, what: "words overlapping rows", base, offset: d.word_at, len: words_len,
+            });
+        }
+        let overlaps_inits = |start: u64, len: u64| {
+            inits_len != 0 && len != 0 && start < inits_at + inits_len && inits_at < start + len
+        };
+        if overlaps_inits(words, words_len) || overlaps_inits(rows, rows_len) {
+            return refuse(NativeError::Range {
+                record, what: "initializers overlapping words or rows", base, offset: d.init_at, len: inits_len,
+            });
         }
         // Checked whole before the first cell is written: a refused row leaves no half-filled
         // data behind (the process stops on the error anyway, but nothing ran with it).
         for row in 0..d.pointers {
-            let r = natives.pointer_row(base + d.pointer_at + POINTER_ROW_LEN * u64::from(row));
+            let r = natives.pointer_row(rows + POINTER_ROW_LEN * u64::from(row));
             if r.pad != 0 {
                 return refuse(NativeError::Reserved { record, row });
             }
             if r.word >= d.words {
                 return refuse(NativeError::PointerWord { record, row, word: r.word, words: d.words });
             }
+            let cell = native_range(record, "pointer cell", base, r.at, 8, 1)?;
+            // A cell must never change a later row between validation and use.
+            if cell < rows + rows_len && rows < cell + 8 {
+                return refuse(NativeError::Range { record, what: "pointer cell overlapping rows", base, offset: r.at, len: 8 });
+            }
+            if overlaps_inits(cell, 8) || (cell < words + words_len && words < cell + 8) {
+                return refuse(NativeError::Range {
+                    record, what: "pointer cell overlapping initializers or words", base, offset: r.at, len: 8,
+                });
+            }
+        }
+        for (index, &word) in slots.iter().enumerate() {
+            natives.write_word(words + 8 * index as u64, memory.thunk(word.slot));
         }
         for row in 0..d.pointers {
-            let r = natives.pointer_row(base + d.pointer_at + POINTER_ROW_LEN * u64::from(row));
+            let r = natives.pointer_row(rows + POINTER_ROW_LEN * u64::from(row));
             let word_idx = usize::try_from(r.word).unwrap_or(usize::MAX);
             natives.write_word(base + r.at, memory.thunk(slots[word_idx].slot));
         }
-        Ok(Loaded { record, base, inits_at: base + d.init_at, inits: d.inits })
+        Ok(Loaded { record, base, inits_at, inits: d.inits })
     }
 }
 
@@ -759,9 +811,9 @@ impl Natives for DlNatives {
     fn write_word(&mut self, address: u64, value: u64) {
         // SAFETY: `address` is a word cell (`base + word_at + 8 * i`, `i < words`) or a pointer
         // row's cell (`base + at`), both in the image's writable `__DATA` (W4: `__blaze_words`
-        // and `__data` are rw-, never `SG_READ_ONLY`), 8-aligned by the layout. No thread runs
+        // and `__data` are rw-, never `SG_READ_ONLY`). Byte arrays require only alignment 1. No thread runs
         // the image's code yet: the init list and the entry run after every cell is written.
-        unsafe { (address as *mut u64).write_volatile(value) }
+        unsafe { (address as *mut [u8; 8]).write_volatile(value.to_ne_bytes()) }
     }
 
     fn lookup(&mut self, name: &str) -> Option<u64> {
@@ -798,18 +850,16 @@ impl Natives for DlNatives {
                 // SAFETY: `self.handle` is a live `HMODULE` and `cname` is NUL-terminated.
                 if let Some(proc_fn) = unsafe {
                     blaze_sys::windows::system::GetProcAddress(self.handle, cname.as_ptr())
-                } && let Ok(addr) = u64::try_from((proc_fn as *const ()).addr())
-                {
-                    return Some(addr);
+                } {
+                    return Some((proc_fn as *const ()).addr() as u64);
                 }
             }
             for &aux in &self.extra_handles[..self.extra_len] {
                 // SAFETY: `aux` is a live `HMODULE` and `cname` is NUL-terminated.
                 if let Some(proc_fn) = unsafe {
                     blaze_sys::windows::system::GetProcAddress(aux, cname.as_ptr())
-                } && let Ok(addr) = u64::try_from((proc_fn as *const ()).addr())
-                {
-                    return Some(addr);
+                } {
+                    return Some((proc_fn as *const ()).addr() as u64);
                 }
             }
         }
@@ -906,6 +956,7 @@ pub fn run_inits_with(loaded: Loaded, argc: core::ffi::c_int, argv: *const *cons
     if loaded.inits == 0 {
         return Ok(());
     }
+    native_range(loaded.record, "initializer", loaded.inits_at, 0, 8 * u64::from(loaded.inits), 8)?;
     use core::ffi::{c_char, c_int};
     type Init = extern "C" fn(c_int, *const *const c_char, *const *const c_char);
     #[cfg(target_os = "macos")]

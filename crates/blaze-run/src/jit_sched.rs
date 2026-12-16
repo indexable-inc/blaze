@@ -28,7 +28,7 @@
 
 use core::fmt;
 
-use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_hash::{FixedState, Map, MapOpts, OrderSet, OrderSetOpts};
 use blaze_own::cap::Vec as CapVec;
 use blaze_own::{Alloc, DropWith, LinearGuard, VecDeque};
 
@@ -475,7 +475,9 @@ struct CompileJobState<'a> {
     seq: u64,
     affinity: Option<u64>,
     waiters: GuardedVec<'a, Waiter>,
-    dependents: GuardedVec<'a, JobKey>,
+    // One edge per blocked symbol, in first-attachment order even when a shared
+    // static has many callers or a symbol reattaches after a timeout.
+    dependents: OrderSet<JobKey, FixedState, Alloc<'a>>,
 }
 
 struct BlockedDemand<'a> {
@@ -697,10 +699,7 @@ impl<'a> JitScheduler<'a> {
             let started_at = job.status.started_at();
             for waiter in job.waiters.iter() {
                 let (dl, _) = waiter_deadline(started_at, waiter.asked_at, bound);
-                earliest = Some(match earliest {
-                    Some(cur) if cur <= dl => cur,
-                    _ => dl,
-                });
+                earliest = Some(earliest.map_or(dl, |cur| cur.min(dl)));
             }
         }
         for (_, blk) in self.blocked.iter() {
@@ -710,10 +709,7 @@ impl<'a> JitScheduler<'a> {
                 .and_then(|dep_job| dep_job.status.started_at());
             for waiter in blk.waiters.iter() {
                 let (dl, _) = waiter_deadline(dep_started, waiter.asked_at, bound);
-                earliest = Some(match earliest {
-                    Some(cur) if cur <= dl => cur,
-                    _ => dl,
-                });
+                earliest = Some(earliest.map_or(dl, |cur| cur.min(dl)));
             }
         }
         earliest
@@ -910,7 +906,7 @@ impl<'a> JitScheduler<'a> {
                 seq,
                 affinity,
                 waiters: blk.waiters,
-                dependents: GuardedVec::new_in(self.alloc),
+                dependents: OrderSet::new(OrderSetOpts { hasher: FixedState, alloc: self.alloc, capacity: None }),
             };
             self.jobs.insert(key, state);
             self.demand_queue.push_back(key);
@@ -989,7 +985,7 @@ impl<'a> JitScheduler<'a> {
                 seq,
                 affinity,
                 waiters,
-                dependents: GuardedVec::new_in(self.alloc),
+                dependents: OrderSet::new(OrderSetOpts { hasher: FixedState, alloc: self.alloc, capacity: None }),
             },
         );
         self.demand_queue.push_back(key);
@@ -1017,7 +1013,19 @@ impl<'a> JitScheduler<'a> {
         #[cfg(test)]
         let drop_extra_plant = self.is_plant(JitPlant::DropExtraWaiters);
         if let Some(blk) = self.blocked.get_mut(&symbol_key) {
-            blk.waiting_on = Some(dep_key);
+            // A re-probe may redirect a live demand before its old dependency
+            // starts. No waiter need expire to make that queued job orphaned.
+            if let Some(old) = blk.waiting_on.replace(dep_key).filter(|old| *old != dep_key) {
+                let job = self.jobs.get_mut(&old).expect("blocked dependency has a job");
+                if job.status == CompileStatus::Queued {
+                    job.dependents.shift_remove(&symbol_key);
+                    if job.dependents.is_empty() && job.waiters.is_empty() {
+                        self.jobs.remove(&old);
+                        self.demand_queue.retain(|key| *key != old);
+                        out.extend([JitEffect::AbandonQueued { run: old.run, symbol: old.symbol }]);
+                    }
+                }
+            }
             if let Some(w) = waiter {
                 #[cfg(test)]
                 let drop_extra = drop_extra_plant && !blk.waiters.is_empty();
@@ -1040,9 +1048,7 @@ impl<'a> JitScheduler<'a> {
             if dep_job.affinity.is_none() {
                 dep_job.affinity = dep_affinity;
             }
-            if !dep_job.dependents.contains(&symbol_key) {
-                dep_job.dependents.push(symbol_key);
-            }
+            dep_job.dependents.insert(symbol_key);
             if dep_job.class == JobClass::Speculative {
                 dep_job.class = JobClass::Demand;
                 match dep_job.status {
@@ -1059,8 +1065,8 @@ impl<'a> JitScheduler<'a> {
             }
         } else {
             let seq = self.alloc_seq();
-            let mut dependents = GuardedVec::with_capacity_in(1, self.alloc);
-            dependents.push(symbol_key);
+            let mut dependents = OrderSet::new(OrderSetOpts { hasher: FixedState, alloc: self.alloc, capacity: Some(1) });
+            dependents.insert(symbol_key);
             self.jobs.insert(
                 dep_key,
                 CompileJobState {
@@ -1134,7 +1140,7 @@ impl<'a> JitScheduler<'a> {
                 seq,
                 affinity,
                 waiters: GuardedVec::new_in(self.alloc),
-                dependents: GuardedVec::new_in(self.alloc),
+                dependents: OrderSet::new(OrderSetOpts { hasher: FixedState, alloc: self.alloc, capacity: None }),
             },
         );
         self.spec_queue.push(key);
@@ -1753,6 +1759,23 @@ impl<'a> JitScheduler<'a> {
         }
         for key in keys.as_slice().iter().copied() {
             self.blocked.remove(&key);
+        }
+
+        // A queued dependency can have no direct waiters. Drop its stale edges
+        // in one pass after expiry, before a free worker can pick up orphan work.
+        if !keys.as_slice().is_empty() {
+            let jobs = &mut self.jobs;
+            let blocked = &self.blocked;
+            self.demand_queue.retain(|key| {
+                let job = jobs.get_mut(key).expect("queued demand has a job");
+                job.dependents.retain(|symbol| blocked.get(symbol).is_some_and(|blk| blk.waiting_on == Some(*key)));
+                if job.waiters.is_empty() && job.dependents.is_empty() {
+                    jobs.remove(key);
+                    out.extend([JitEffect::AbandonQueued { run: key.run, symbol: key.symbol }]);
+                    return false;
+                }
+                true
+            });
         }
 
         self.escalate_deferred_osr_on_tick(out);
@@ -3196,7 +3219,18 @@ mod tests {
                                     JitEffect::WakeWaiter { symbol, waiter, .. } => {
                                         pending_waiters.remove(&(waiter.thread.0, symbol.0));
                                     }
-                                    _ => {}
+                                    JitEffect::SettleDemand { .. }
+                                    | JitEffect::FailDemand { .. }
+                                    | JitEffect::FinishSpeculative { .. }
+                                    | JitEffect::AbandonSpeculative { .. }
+                                    | JitEffect::EvictSpeculative { .. }
+                                    | JitEffect::AbandonQueued { .. }
+                                    | JitEffect::ResumeBlockedDemand { .. }
+                                    | JitEffect::DispatchTierUp { .. }
+                                    | JitEffect::EmitTierUpReady { .. }
+                                    | JitEffect::EmitTierUpSkip { .. }
+                                    | JitEffect::DispatchOsr { .. }
+                                    | JitEffect::EmitOsrReady { .. } => {}
                                 }
                             }
                         }
@@ -3239,7 +3273,18 @@ mod tests {
                         JitEffect::WakeWaiter { symbol, waiter, .. } => {
                             pending_waiters.remove(&(waiter.thread.0, symbol.0));
                         }
-                        _ => {}
+                        JitEffect::SettleDemand { .. }
+                        | JitEffect::FailDemand { .. }
+                        | JitEffect::FinishSpeculative { .. }
+                        | JitEffect::AbandonSpeculative { .. }
+                        | JitEffect::EvictSpeculative { .. }
+                        | JitEffect::AbandonQueued { .. }
+                        | JitEffect::ResumeBlockedDemand { .. }
+                        | JitEffect::DispatchTierUp { .. }
+                        | JitEffect::EmitTierUpReady { .. }
+                        | JitEffect::EmitTierUpSkip { .. }
+                        | JitEffect::DispatchOsr { .. }
+                        | JitEffect::EmitOsrReady { .. } => {}
                     }
                 }
             }
@@ -3248,6 +3293,75 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    #[test]
+    fn shared_static_resumes_each_symbol_once_in_attachment_order() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut sched = JitScheduler::new(JitConfig::new(1, 0, Nanos(10)), alloc).expect("scheduler");
+        let mut out = GuardedVec::new_in(alloc);
+        let run = RunId(1);
+        let dep = sym(255);
+        for i in (0..256u16).rev() {
+            let symbol = sym_u16(i);
+            for thread in [2 * u64::from(i), 2 * u64::from(i) + 1] {
+                let waiter = Waiter { run, thread: ThreadId(thread), slot: None, asked_at: Nanos(0) };
+                sched.step(JitEvent::BlockDemandOn {
+                    run, symbol, dep, waiter: Some(waiter), now: Nanos(0),
+                }, &mut out).expect("attach waiter");
+            }
+        }
+        assert_eq!(out.len(), 1);
+        let job = sched.jobs.get(&JobKey { run, symbol: dep }).expect("shared job");
+        assert_eq!(job.dependents.len(), 256);
+        out.clear();
+        sched.step(JitEvent::CompileFinished {
+            worker: JitWorkerId(0), run, symbol: dep, ok: true, now: Nanos(1),
+        }, &mut out).expect("finish dependency");
+        assert_eq!(out.len(), 256);
+        for (i, &effect) in (0..256u16).rev().zip(out.iter()) {
+            assert_eq!(effect, JitEffect::ResumeBlockedDemand { run, symbol: sym_u16(i) });
+        }
+    }
+
+    #[test]
+    fn queued_static_is_abandoned_only_after_its_last_dependent_expires() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut sched = JitScheduler::new(JitConfig::new(1, 0, Nanos(10)), alloc).expect("scheduler");
+        let mut out = GuardedVec::new_in(alloc);
+        let run = RunId(1);
+        let dep = sym(3);
+        sched.step(JitEvent::EnqueueSpeculative {
+            run, symbol: sym(4), weight: 1, now: Nanos(0),
+        }, &mut out).expect("occupy worker");
+        out.clear();
+        for id in [1u8, 2] {
+            let now = Nanos(u64::from(id));
+            let waiter = Waiter { run, thread: ThreadId(now.0), slot: None, asked_at: now };
+            sched.step(JitEvent::BlockDemandOn {
+                run, symbol: sym(id), dep, waiter: Some(waiter), now,
+            }, &mut out).expect("queue dependency");
+        }
+        let redirected = sym(5);
+        sched.step(JitEvent::BlockDemandOn {
+            run, symbol: sym(1), dep: redirected, waiter: None, now: Nanos(3),
+        }, &mut out).expect("leave second caller on original dependency");
+        assert!(out.is_empty());
+        sched.step(JitEvent::BlockDemandOn {
+            run, symbol: sym(1), dep, waiter: None, now: Nanos(4),
+        }, &mut out).expect("return to original dependency");
+        assert_eq!(out.as_slice(), &[JitEffect::AbandonQueued { run, symbol: redirected }]);
+        assert!(!sched.is_compile_active(run, redirected));
+        out.clear();
+        sched.step(JitEvent::Tick { now: Nanos(16) }, &mut out).expect("expire first");
+        assert_eq!(out.len(), 1);
+        assert!(sched.is_compile_active(run, dep));
+        out.clear();
+        sched.step(JitEvent::Tick { now: Nanos(17) }, &mut out).expect("expire last");
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[1], JitEffect::AbandonQueued { run, symbol: dep });
+        assert!(!sched.is_compile_active(run, dep));
+        assert!(sched.demand_queue.is_empty());
     }
 
     #[test]

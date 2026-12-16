@@ -15,6 +15,12 @@ fn trap(pc: u64) -> Struck {
     Struck { sig: SIGTRAP, pc: Some(pc), address: pc, write: None }
 }
 
+#[test]
+fn final_page_and_row_need_no_one_past_address() {
+    let row = Row::new(Kind::Code, u64::MAX - 31, 32, CodeSymbol([1; 32]), RecordId([2; 32]));
+    assert_eq!(code_window(trap(u64::MAX), &[row]), Some((u64::MAX - 16, 17)));
+}
+
 /// The std-hello stop's shape (+0x3fc in a function's code): the whole 32 bytes; a pc 8 bytes
 /// into its row: 8 before it; a pc 4 bytes before its row's end: 4 from it; a pc 8 bytes past
 /// a page edge: from the edge; a pc in a datum or in no row: none; a SIGSEGV at the pc's own

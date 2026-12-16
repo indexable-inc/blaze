@@ -28,7 +28,7 @@ use blaze_sim::{Broke, Config as SimConfig, Tape, Verdict, check, control};
 
 use super::{harness, key, oracle};
 use crate::TestId;
-use crate::property::{ChildEnd, PropAct, PropPlant, PropVerdict, Property, PropertyConfig, write_tape};
+use crate::property::{ChildEnd, PropAct, PropPlant, PropVerdict, Property, PropertyConfig, PropertyError, write_tape};
 
 /// The shrink runs each check declares; the parent's cap is above it.
 const SHRINK: u32 = 500;
@@ -76,24 +76,63 @@ fn child(spec: &Spec<'_>, fails: Fails) -> Result<(Vec<u8>, ChildEnd), Broke> {
     let plan = Plan::open(&shape, &front).map_err(harness)?;
     let config = SimConfig::cases(16).shrink_runs(SHRINK);
     let mut writer = Writer::new(Bytes(&mut page), shape);
+    let exit = |verdict| match verdict {
+        Verdict::Passed(_) => ChildEnd::Exited(0),
+        Verdict::Failed(_) | Verdict::NotAFunction { .. } | Verdict::DrewNothing { .. }
+        | Verdict::AllDiscarded { .. } | Verdict::Unreached { .. } | Verdict::Misfit { .. } => ChildEnd::Exited(101),
+    };
     let how = match fails {
-        Fails::Returns => {
-            match search_on_board(config, 1, &plan, &mut writer, returning).map_err(harness)? {
-                Verdict::Passed(_) => ChildEnd::Exited(0),
-                _ => ChildEnd::Exited(101),
-            }
-        }
+        Fails::Returns => exit(search_on_board(config, 1, &plan, &mut writer, returning).map_err(harness)?),
         Fails::Panics => match catch_unwind(AssertUnwindSafe(|| search_on_board(config, 1, &plan, &mut writer, panicking))) {
-            Ok(ran) => match ran.map_err(harness)? {
-                Verdict::Passed(_) => ChildEnd::Exited(0),
-                _ => ChildEnd::Exited(101),
-            },
+            Ok(ran) => exit(ran.map_err(harness)?),
             // SIGABRT: a panic aborts where blaze builds without unwinding.
             Err(_) => ChildEnd::Signaled(6),
         },
     };
     drop(writer);
     Ok((page, how))
+}
+
+#[test]
+fn replay_rejects_extra_seeds_and_another_cases_progress_without_consuming_the_run() {
+    use blaze_sim::board::{Declared, TailWord, Tally};
+
+    let given = [&LEAST[..]];
+    let spec = Spec {
+        target_check: 1, given: &given, seeds: Seeds::Range { first: 0, count: 0 },
+        budget: Budget::NONE, record_cap: 64, coverage_bytes: 0,
+    };
+    let alloc = blaze_own::testing::heap().alloc();
+    let config = PropertyConfig { most_shrink_runs: 0 };
+    let mut property = with alloc = alloc { Property::new(TestId(key(1)), config) };
+    let mut out = LinearGuard::new(CapVec::new(), |values: CapVec<PropAct>| values.drop_with(alloc));
+    let (page, how) = child(&spec, Fails::Returns).expect("initial failure");
+    let board = Board::open(&page).expect("first board");
+    with alloc = alloc { property.ended(&board, how, &mut out).expect("replay"); }
+    let [PropAct::Replay(run)] = out.as_slice() else { panic!("expected one replay") };
+    let run = *run;
+    out.clear();
+    assert_eq!(property.tape(), &LEAST[..]);
+    let replay = run.spec(&given);
+    let seeded = Spec { seeds: Seeds::Range { first: 0, count: 1 }, ..replay };
+    let (extra, how) = child(&seeded, Fails::Returns).expect("extra seed");
+    let shape = Shape::of(&replay).expect("shape");
+    let mut wrong = vec![0; shape.end()];
+    encode(&replay, &mut wrong).expect("replay plan");
+    let mut writer = Writer::new(Bytes(&mut wrong), shape);
+    writer.begin(1, 1, Declared { first: 0, cases: 1, shrink_runs: 0, most_choices: run.budget.most_choices }).expect("check");
+    writer.start_case(1, Tally::ZERO, TailWord::Calm, &[9]).expect("other prefix");
+    drop(writer);
+    for page in [&extra, &wrong] {
+        let board = Board::open(page).expect("well-formed board");
+        let result = with alloc = alloc { property.ran(run.id, &board, how, &mut out) };
+        assert_eq!(result, Err(PropertyError::NotTheCandidate { id: run.id }));
+        assert!(out.is_empty());
+    }
+    let (page, how) = child(&replay, Fails::Returns).expect("correct replay");
+    let board = Board::open(&page).expect("replay board");
+    with alloc = alloc { property.ran(run.id, &board, how, &mut out).expect("accepted"); }
+    assert!(matches!(out.as_slice(), [PropAct::Done(PropVerdict::Failed { .. })]));
 }
 
 /// Runs the first child on `given`, then every run the machine asks for, to its verdict;
@@ -125,6 +164,7 @@ fn drive(given: &[&[u64]], fails: Fails, plant: PropPlant) -> Result<(), Broke> 
             PropAct::RunCandidate(rerun) | PropAct::Replay(rerun) => rerun,
         };
         runs += 1;
+        oracle(rerun.id == runs, || format!("rerun {} arrived at step {runs}", rerun.id))?;
         oracle(runs <= SHRINK + 1, || {
             format!("the machine ran {runs} children, past {SHRINK} shrink runs and the replay of the least tape")
         })?;

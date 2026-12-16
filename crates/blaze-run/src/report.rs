@@ -354,33 +354,46 @@ fn failure_json(out: &mut dyn Write, style: Style, ending: &Ending<'_>) -> fmt::
     json_str(out, ending.path)?;
     write!(out, ",\"micros\":{},\"ended\":", failed.micros)?;
     json_str(out, failure_key(failed.ended.why()))?;
-    let (message, at) = match failed.ended {
-        Ended::Panicked { message, .. } | Ended::PanicTextMissing { message, .. } => (Some(message), ending.at),
-        _ => (None, None),
-    };
+    let mut message = None;
+    let mut at = None;
+    let mut signal = None;
+    let mut code = None;
+    let mut after = None;
+    let mut refused = None;
+    let mut what = None;
+    match failed.ended {
+        Ended::Panicked { message: text, .. } | Ended::PanicTextMissing { message: text, .. } => {
+            message = Some(text);
+            at = ending.at;
+        }
+        Ended::DidNotPanic => {}
+        Ended::Signal { number } => signal = Some(number),
+        Ended::NoReport { code: status, .. } => code = Some(status),
+        Ended::TimedOut { after: elapsed } => after = Some(elapsed),
+        Ended::Refused { refusal, what: detail } => {
+            refused = Some(refusal_key(refusal));
+            what = Some(detail);
+        }
+    }
     out.write_str(",\"message\":")?;
     opt_str(out, message)?;
     out.write_str(",\"at\":")?;
     opt_str(out, at)?;
     out.write_str(",\"signal\":")?;
-    match failed.ended {
-        Ended::Signal { number } => write!(out, "{number}")?,
-        _ => out.write_str("null")?,
+    match signal {
+        Some(number) => write!(out, "{number}")?,
+        None => out.write_str("null")?,
     }
     out.write_str(",\"exit_code\":")?;
-    match failed.ended {
-        Ended::NoReport { code, .. } => write!(out, "{code}")?,
-        _ => out.write_str("null")?,
+    match code {
+        Some(code) => write!(out, "{code}")?,
+        None => out.write_str("null")?,
     }
     out.write_str(",\"after_ns\":")?;
-    match failed.ended {
-        Ended::TimedOut { after } => write!(out, "{}", after.0)?,
-        _ => out.write_str("null")?,
+    match after {
+        Some(after) => write!(out, "{}", after.0)?,
+        None => out.write_str("null")?,
     }
-    let (refused, what) = match failed.ended {
-        Ended::Refused { refusal, what } => (Some(refusal_key(refusal)), Some(what)),
-        _ => (None, None),
-    };
     out.write_str(",\"refused\":")?;
     opt_str(out, refused)?;
     out.write_str(",\"what\":")?;
@@ -426,6 +439,10 @@ impl Counts {
 
     fn not_kept_total(&self) -> u32 {
         self.not_kept.iter().sum()
+    }
+
+    fn success(&self) -> bool {
+        self.failed == 0 && self.not_run == 0
     }
 }
 
@@ -482,7 +499,7 @@ fn write_summary(
 ) -> Result<(), ReportError> using alloc: Alloc<'_> {
     let not_run_count = u32::try_from(not_run.len()).map_err(|_| ReportError::TooMany { count: not_run.len() })?;
     let mut not_run_order = LinearGuard::new(Vec::from_slice(not_run), |rows: Vec<NotRun<'_>>| rows.drop_with(alloc));
-    not_run_order.sort_unstable_by(|a, b| (a.path, a.test).cmp(&(b.path, b.test)));
+    not_run_order.sort_unstable_by_key(|row| row.test);
     let count = u32::try_from(entries.len()).map_err(|_| ReportError::TooMany { count: entries.len() })?;
     let flaky_count = u32::try_from(flaky.len()).map_err(|_| ReportError::TooMany { count: flaky.len() })?;
 
@@ -538,6 +555,7 @@ fn write_summary(
         }
     }
 
+    not_run_order.sort_unstable_by(|a, b| (a.path, a.test).cmp(&(b.path, b.test)));
     let mut counts = Counts::of(entries);
     counts.not_run = not_run_count;
     for one in not_run_order.iter() {
@@ -592,7 +610,7 @@ fn summary_text(
             }
             Outcome::Passed { kept: Err(why), .. } if style.verbose => match entry.not_kept_detail {
                 Some(detail) if !detail.is_empty() => writeln!(out, "not kept {}: {}: {detail}", entry.path, NotKeptWords(why))?,
-                _ => writeln!(out, "not kept {}: {}", entry.path, NotKeptWords(why))?,
+                Some(_) | None => writeln!(out, "not kept {}: {}", entry.path, NotKeptWords(why))?,
             },
             Outcome::Passed { kept: Err(_), .. }
             | Outcome::Cached(_)
@@ -613,9 +631,9 @@ fn summary_text(
         )?;
     }
     out.write_str("test result: ")?;
-    match counts.failed + counts.not_run {
-        0 => paint(out, style, GREEN, "ok")?,
-        _ => paint(out, style, RED, "FAILED")?,
+    match counts.success() {
+        true => paint(out, style, GREEN, "ok")?,
+        false => paint(out, style, RED, "FAILED")?,
     }
     write!(
         out,
@@ -691,8 +709,8 @@ fn write_not_kept_note(
         let mut more = false;
         for &at in by_path {
             let entry = &entries[at as usize];
+            let Some(detail) = entry.not_kept_detail else { continue };
             if matches!(entry.outcome, Outcome::Passed { kept: Err(w), .. } if w == *why)
-                && let Some(detail) = entry.not_kept_detail
                 && !detail.is_empty()
                 && !details[..shown].contains(&detail)
             {
@@ -701,6 +719,7 @@ fn write_not_kept_note(
                     shown += 1;
                 } else {
                     more = true;
+                    break;
                 }
             }
         }
@@ -781,10 +800,7 @@ fn summary_json(
     write!(
         out,
         "{{\"event\":\"summary\",\"result\":\"{}\",\"ran\":{},\"passed\":{},\"failed\":{},\"reused\":{},\"not_kept\":{},\"not_kept_by\":{{",
-        match counts.failed + counts.not_run {
-            0 => "ok",
-            _ => "failed",
-        },
+        if counts.success() { "ok" } else { "failed" },
         counts.passed + counts.failed,
         counts.passed,
         counts.failed,

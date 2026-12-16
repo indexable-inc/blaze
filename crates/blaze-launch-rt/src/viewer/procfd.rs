@@ -15,10 +15,12 @@ use super::resources::{Refused, Resources, ResourcesError};
 
 /// `call` refused for process `pid` with `errno`.
 fn refused(call: &'static str, pid: u32, errno: Errno) -> ResourcesError {
-    let refused = match errno {
-        Errno::Srch | Errno::NoEnt => Refused::Gone,
-        Errno::Perm | Errno::Acces => Refused::Denied,
-        _ => Refused::Failed,
+    let refused = if matches!(errno, Errno::Srch | Errno::NoEnt) {
+        Refused::Gone
+    } else if matches!(errno, Errno::Perm | Errno::Acces) {
+        Refused::Denied
+    } else {
+        Refused::Failed
     };
     ResourcesError { call, pid, errno: errno.raw(), name: errno.name(), refused }
 }

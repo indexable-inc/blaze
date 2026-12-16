@@ -1,4 +1,4 @@
-//! Lock-free multi-producer single-consumer (MPSC) shared-memory telemetry ring
+//! Multi-producer multi-consumer (MPMC) shared-memory telemetry ring
 //! (bounded Vyukov ring, zero allocations, zero locks, O(1) non-blocking drop when full).
 //!
 //! Program threads push fixed 64-byte [`Event`]s from observe stubs (`observe.rs`),
@@ -17,8 +17,8 @@
 //!   [`MAX_CAS_TRIES`] attempts per rule 18; full or contended increments `dropped` and
 //!   returns `false`), verifies `cell.seq.load(Acquire) == pos - idx`, writes `cell.event`, and
 //!   publishes `cell.seq.store((pos - idx) + 1, Release)`.
-//! - **Consumer (`pop`)**: checks `cell.seq.load(Acquire) == (head - idx) + 1`, reads
-//!   `cell.event`, publishes `cell.seq.store((head - idx) + cap, Release)`, and advances `head`.
+//! - **Consumer (`pop`)**: checks `cell.seq.load(Acquire) == (head - idx) + 1`, claims
+//!   `head` by CAS, reads `cell.event`, then publishes `cell.seq.store((head - idx) + cap, Release)`.
 //!
 //! Because `cell.event` is written strictly before the `Release` store of `pos + 1` and read
 //! strictly after the matching `Acquire` load, and never overwritten until the consumer's
@@ -29,7 +29,7 @@ use core::cell::UnsafeCell;
 use core::fmt;
 use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering, fence};
+use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 pub use blaze_launch::telemetry::{
     AllocOp, Event, EventKind, IoOp, MAGIC, SHADOW_DEPTH, SpanId, VAR, VERSION,
@@ -111,7 +111,7 @@ pub(crate) enum RingPlant {
 /// Shared-memory ring header (cache-line aligned).
 #[repr(C, align(64))]
 pub struct Header {
-    magic: [u8; 8],
+    magic: AtomicU64,
     version: u32,
     cap: u32,
     mask: u64,
@@ -156,7 +156,7 @@ pub struct Telemetry<'r> {
 }
 
 // SAFETY: `Telemetry` only accesses atomic header/turn words and synchronized `Cell::event`
-// slots according to the Vyukov MPSC turn protocol.
+// slots according to the Vyukov MPMC turn protocol.
 unsafe impl Send for Telemetry<'_> {}
 unsafe impl Sync for Telemetry<'_> {}
 
@@ -205,12 +205,17 @@ impl<'r> Telemetry<'r> {
         let _ = Self::check_region(base, bytes, cap)?;
         let cells = unsafe { NonNull::new_unchecked(base.as_ptr().add(Self::cells_offset()).cast::<Cell>()) };
         for i in 0..cap {
-            // SAFETY: `i < cap`, within the initialized region (`bytes >= need` checked above).
-            let cell = unsafe { &*cells.as_ptr().add(usize::try_from(i).unwrap_or(usize::MAX)) };
-            cell.seq.store(0, Ordering::Relaxed);
-            unsafe { ptr::write(cell.event.get(), Event::EMPTY) };
+            // SAFETY: the checked exclusive region covers all cap slots, even if uninitialized.
+            unsafe {
+                cells.as_ptr().add(i as usize).write(Cell {
+                    seq: AtomicU64::new(0),
+                    event: UnsafeCell::new(Event::EMPTY),
+                });
+            }
         }
-        // SAFETY: every cell is now zero-initialized for lap 0.
+        // SAFETY: the first header word is aligned and exclusively owned until publication.
+        unsafe { base.cast::<AtomicU64>().as_ptr().write(AtomicU64::new(0)) };
+        // SAFETY: magic is zero and all cells are ready for lap 0.
         unsafe { Self::init_zeroed(base, bytes, cap) }
     }
 
@@ -220,8 +225,10 @@ impl<'r> Telemetry<'r> {
     ///
     /// # Safety
     ///
-    /// `base..base + bytes` must be live, writable, exclusively-owned for `'r`, and every byte
-    /// from `Self::cells_offset()` through `Self::bytes_for(cap)` must be zero.
+    /// `base..base + bytes` must be live, writable and exclusively owned for `'r`.
+    /// The atomic magic word must already be initialized to zero and every cell
+    /// must have a zero sequence and a valid event (zero-filled cells suffice).
+    /// For a fresh zero-filled mapping, concurrent attachers may poll the magic word.
     pub unsafe fn init_zeroed(base: NonNull<u8>, bytes: usize, cap: u32) -> Result<Telemetry<'r>, TelemetryError> {
         let _ = Self::check_region(base, bytes, cap)?;
         let header = base.cast::<Header>();
@@ -229,25 +236,19 @@ impl<'r> Telemetry<'r> {
         // header and all `cap` cells. Exclusive access is guaranteed by the caller.
         let cells = unsafe { NonNull::new_unchecked(base.as_ptr().add(Self::cells_offset()).cast::<Cell>()) };
         let mask = u64::from(cap - 1);
-        // SAFETY: exclusive write to header before publishing `MAGIC` with a release fence.
+        // SAFETY: a fresh file can already be mapped elsewhere. Write only the
+        // unpublished fields, leaving the atomic magic word untouched until release.
         unsafe {
-            ptr::write(
-                header.as_ptr(),
-                Header {
-                    magic: [0; 8],
-                    version: VERSION,
-                    cap,
-                    mask,
-                    tail: AtomicU64::new(0),
-                    head: AtomicU64::new(0),
-                    dropped: AtomicU64::new(0),
-                    shadow_overflows: AtomicU64::new(0),
-                    unwound_spans: AtomicU64::new(0),
-                },
-            );
-            fence(Ordering::Release);
-            (*header.as_ptr()).magic = MAGIC;
-            fence(Ordering::Release);
+            let h = header.as_ptr();
+            ptr::addr_of_mut!((*h).version).write(VERSION);
+            ptr::addr_of_mut!((*h).cap).write(cap);
+            ptr::addr_of_mut!((*h).mask).write(mask);
+            ptr::addr_of_mut!((*h).tail).write(AtomicU64::new(0));
+            ptr::addr_of_mut!((*h).head).write(AtomicU64::new(0));
+            ptr::addr_of_mut!((*h).dropped).write(AtomicU64::new(0));
+            ptr::addr_of_mut!((*h).shadow_overflows).write(AtomicU64::new(0));
+            ptr::addr_of_mut!((*h).unwound_spans).write(AtomicU64::new(0));
+            (*h).magic.store(u64::from_ne_bytes(MAGIC), Ordering::Release);
         }
         Ok(Telemetry { header, cells, cap, mask, _region: PhantomData })
     }
@@ -258,7 +259,8 @@ impl<'r> Telemetry<'r> {
     /// # Safety
     ///
     /// `base..base + bytes` must be a live, shared read/write mapping initialized by
-    /// [`Telemetry::init`] that stays mapped for `'r`.
+    /// [`Telemetry::init`] that stays mapped for `'r`. A fresh zeroed mapping may still
+    /// be initializing via [`Telemetry::init_zeroed`], in which case attach can return BadMagic.
     pub unsafe fn attach(base: NonNull<u8>, bytes: usize) -> Result<Telemetry<'r>, TelemetryError> {
         let addr = base.as_ptr() as usize;
         let align = core::mem::align_of::<Cell>();
@@ -270,15 +272,14 @@ impl<'r> Telemetry<'r> {
             return Err(TelemetryError::TooSmall { have: bytes, need: min });
         }
         let header = base.cast::<Header>();
-        fence(Ordering::Acquire);
-        // SAFETY: `bytes >= size_of::<Header>()` and aligned.
-        let (magic, version, cap, mask) = unsafe {
-            let h = &*header.as_ptr();
-            (h.magic, h.version, h.cap, h.mask)
-        };
+        // SAFETY: only the aligned magic word may be accessed before publication.
+        let magic = unsafe { (*header.as_ptr()).magic.load(Ordering::Acquire) }.to_ne_bytes();
         if magic != MAGIC {
             return Err(TelemetryError::BadMagic { got: magic });
         }
+        // SAFETY: the acquire observed the release publishing all immutable fields.
+        let h = unsafe { header.as_ref() };
+        let (version, cap, mask) = (h.version, h.cap, h.mask);
         if version != VERSION {
             return Err(TelemetryError::BadVersion { got: version });
         }
@@ -349,7 +350,7 @@ impl<'r> Telemetry<'r> {
         false
     }
 
-    /// Single-consumer pop. Returns `None` if empty or if the next slot's producer is mid-write.
+    /// Returns `None` if empty, the next producer is mid-write, or another reader won the slot.
     pub fn pop(&self) -> Option<Event> {
         let h = self.header();
         let pos = h.head.load(Ordering::Relaxed);
@@ -361,11 +362,16 @@ impl<'r> Telemetry<'r> {
         if diff != 0 {
             return None;
         }
+        // Independent viewers may attach to the same mapping. Claim the ticket before
+        // reading so no other reader can release the cell under us. The turn, not head,
+        // synchronizes the payload with the producer.
+        if h.head.compare_exchange(pos, pos.wrapping_add(1), Ordering::Relaxed, Ordering::Relaxed).is_err() {
+            return None;
+        }
         // SAFETY: `turn == (pos - idx) + 1` with `Acquire` synchronizes with the producer's
-        // `Release` after writing `cell.event`; this is the sole consumer.
+        // `Release` after writing `cell.event`. The head CAS grants this consumer the slot.
         let event = unsafe { ptr::read(cell.event.get()) };
         cell.seq.store(expected.wrapping_add(u64::from(self.cap)), Ordering::Release);
-        h.head.store(pos.wrapping_add(1), Ordering::Relaxed);
         Some(event)
     }
 
@@ -474,7 +480,9 @@ impl MappedRing {
     /// attach as a ring; the mapping stays leaked either way, as the process is about to stop.
     pub fn install_forever(self) -> Result<&'static Telemetry<'static>, TelemetryError> {
         let leaked = std::boxed::Box::leak(std::boxed::Box::new(self));
-        install_global(leaked.base, leaked.bytes)?;
+        // SAFETY: the leaked mapping remains live until process exit.
+        let ring = unsafe { Telemetry::attach(leaked.base, leaked.bytes) }?;
+        ACTIVE_HEADER.store(ring.header.as_ptr(), Ordering::SeqCst);
         Ok(&leaked.ring)
     }
 }
@@ -499,41 +507,59 @@ fn map_fd(fd: blaze_sys::Fd, bytes: usize) -> Result<NonNull<u8>, TelemetryError
 // --- Process-global active telemetry sink (single Acquire load when disabled) ---
 
 static ACTIVE_HEADER: AtomicPtr<Header> = AtomicPtr::new(ptr::null_mut());
-static ACTIVE_CELLS: AtomicPtr<Cell> = AtomicPtr::new(ptr::null_mut());
-static ACTIVE_MASK: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_CAP: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+// Aligned header pointers carry a low bit only for borrowed mappings. Process-lifetime
+// rings need no reader accounting on the hot path.
+const BORROWED: usize = 1;
+static READERS: AtomicU64 = AtomicU64::new(0);
 
 /// Serializes unit tests that install the process-global telemetry ring.
 #[cfg(test)]
 pub(crate) static TEST_GLOBAL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Installs an initialized shared-memory ring as this process's global telemetry sink.
-/// Validates the mapping once up front so `emit` is a single Acquire load + direct ring push.
+/// Keep the mapping live through the next `clear_global`, including after replacement.
 pub fn install_global(base: NonNull<u8>, bytes: usize) -> Result<(), TelemetryError> {
-    // SAFETY: caller passes a live initialized ring valid until `clear_global` or process exit.
+    // SAFETY: caller passes a live initialized ring valid until clear_global returns.
     let ring = unsafe { Telemetry::attach(base, bytes) }?;
-    ACTIVE_CELLS.store(ring.cells.as_ptr(), Ordering::Relaxed);
-    ACTIVE_MASK.store(ring.mask, Ordering::Relaxed);
-    ACTIVE_CAP.store(ring.cap, Ordering::Relaxed);
-    ACTIVE_HEADER.store(ring.header.as_ptr(), Ordering::Release);
+    ACTIVE_HEADER.store(ring.header.as_ptr().map_addr(|addr| addr | BORROWED), Ordering::SeqCst);
     Ok(())
 }
 
-/// Clears the global telemetry sink (used by tests between runs).
+/// Detach before waiting so new emitters cannot extend the borrowed mapping's lifetime.
+/// The mapping owner serializes install and clear and never clears from an emit hook.
 pub fn clear_global() {
-    ACTIVE_HEADER.store(ptr::null_mut(), Ordering::Release);
-    ACTIVE_CELLS.store(ptr::null_mut(), Ordering::Relaxed);
-    ACTIVE_MASK.store(0, Ordering::Relaxed);
-    ACTIVE_CAP.store(0, Ordering::Relaxed);
+    ACTIVE_HEADER.store(ptr::null_mut(), Ordering::SeqCst);
+    while READERS.load(Ordering::SeqCst) != 0 {
+        core::hint::spin_loop();
+    }
+}
+
+struct Reader;
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        READERS.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[inline]
-fn active_ring() -> Option<Telemetry<'static>> {
-    let header = NonNull::new(ACTIVE_HEADER.load(Ordering::Acquire))?;
-    let cells = NonNull::new(ACTIVE_CELLS.load(Ordering::Relaxed))?;
-    let mask = ACTIVE_MASK.load(Ordering::Relaxed);
-    let cap = ACTIVE_CAP.load(Ordering::Relaxed);
-    Some(Telemetry { header, cells, cap, mask, _region: PhantomData })
+fn with_active_ring<R>(use_ring: impl FnOnce(&Telemetry<'_>) -> R) -> Option<R> {
+    let mut raw = ACTIVE_HEADER.load(Ordering::Acquire);
+    let _reader = if raw.addr() & BORROWED != 0 {
+        // In the SC order either clear sees the pin or this reload sees the detachment.
+        // Use the reloaded pointer even when a new mapping reused the old address.
+        READERS.fetch_add(1, Ordering::SeqCst);
+        raw = ACTIVE_HEADER.load(Ordering::SeqCst);
+        Some(Reader)
+    } else {
+        None
+    };
+    let header = NonNull::new(raw.map_addr(|addr| addr & !BORROWED))?;
+    // SAFETY: pinned or leaked mapping. Both immutable dimensions and the cells come
+    // from this one validated header, even across concurrent replacement.
+    let h = unsafe { header.as_ref() };
+    let cells = unsafe { header.cast::<u8>().add(Telemetry::cells_offset()).cast::<Cell>() };
+    Some(use_ring(&Telemetry { header, cells, mask: h.mask, cap: h.cap, _region: PhantomData }))
 }
 
 /// Returns whether a global telemetry ring is currently installed (one Acquire load).
@@ -582,15 +608,14 @@ pub fn current_cpu_and_node() -> (u16, u8) {
 #[must_use = "a dropped event must be decided on; hooks that cannot act on it call `emit_lossy`"]
 #[inline]
 pub fn emit(mut event: Event) -> bool {
-    let Some(ring) = active_ring() else {
-        return false;
-    };
-    if event.cpu == blaze_launch::telemetry::CPU_UNKNOWN {
-        let (cpu, node) = current_cpu_and_node();
-        event.cpu = cpu;
-        event.flags = node;
-    }
-    ring.try_push(event)
+    with_active_ring(|ring| {
+        if event.cpu == blaze_launch::telemetry::CPU_UNKNOWN {
+            let (cpu, node) = current_cpu_and_node();
+            event.cpu = cpu;
+            event.flags = node;
+        }
+        ring.try_push(event)
+    }).unwrap_or(false)
 }
 
 /// The one home for best-effort emits from hooks on the program's hot path (alloc, IO, sync,
@@ -604,16 +629,12 @@ pub fn emit_lossy(event: Event) {
 
 /// Increments the global ring's `shadow_overflows` counter, if installed.
 pub fn record_shadow_overflow() {
-    if let Some(ring) = active_ring() {
-        ring.record_shadow_overflow();
-    }
+    let _ = with_active_ring(|ring| ring.record_shadow_overflow());
 }
 
 /// Increments the global ring's `unwound_spans` counter, if installed.
 pub fn record_unwound_span() {
-    if let Some(ring) = active_ring() {
-        ring.record_unwound_span();
-    }
+    let _ = with_active_ring(|ring| ring.record_unwound_span());
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -814,6 +835,14 @@ mod tests {
         let raw = unsafe { std::alloc::alloc_zeroed(layout) };
         let base = NonNull::new(raw).ok_or_else(|| String::from("alloc failed"))?;
         let ring = unsafe { Telemetry::init(base, bytes, CAP) }.map_err(|e| e.to_string())?;
+        // Plant only during a serial prefill. Overwriting unread slots concurrently
+        // with producers or a consumer would make the oracle itself data-racy.
+        let prefill = u64::from(CAP) + 1;
+        for seq in 1..=prefill {
+            let mut event = Event::hook_hit(0, Slot(0), seq, seq);
+            event.b = seq;
+            let _ = ring.try_push_with(event, plant);
+        }
         let ring_ref = &ring;
         let done = core::sync::atomic::AtomicBool::new(false);
         let received = core::sync::atomic::AtomicU64::new(0);
@@ -864,10 +893,10 @@ mod tests {
             let mut handles = Vec::new();
             for tid in 0..PRODUCERS {
                 handles.push(s.spawn(move || {
-                    for seq in 1..=PER_PRODUCER {
+                    for seq in prefill + 1..=prefill + PER_PRODUCER {
                         let mut ev = Event::hook_hit(tid, Slot(tid), seq, seq);
                         ev.b = seq ^ (u64::from(tid) << 32);
-                        let _ = ring_ref.try_push_with(ev, plant);
+                        let _ = ring_ref.try_push(ev);
                         if tid == 0 && seq == u64::from(CAP) * 2 {
                             start_consumer_ref.store(true, Ordering::Release);
                         }
@@ -890,7 +919,7 @@ mod tests {
         if errs > 0 {
             return Err(format!("saw {errs} torn/corrupted/reordered events"));
         }
-        let total_sent = u64::from(PRODUCERS) * PER_PRODUCER;
+        let total_sent = prefill + u64::from(PRODUCERS) * PER_PRODUCER;
         if rec + stats.dropped != total_sent {
             return Err(format!(
                 "accounting mismatch: received({rec}) + dropped({}) != sent({total_sent})",
@@ -900,7 +929,7 @@ mod tests {
         Ok((rec, stats.dropped))
     }
 
-    /// The invariant: the lock-free MPSC telemetry ring delivers whole events without tearing or out-of-turn reads and accounts for every dropped event exactly.
+    /// The invariant: the MPMC telemetry ring delivers whole events without tearing or out-of-turn reads and accounts for every dropped event exactly.
     #[test]
     fn mpsc_ring_delivers_whole_events_with_exact_drop_accounting() {
         let (received, dropped) = run_mpsc(RingPlant::None).expect("clean ring must pass");
@@ -963,6 +992,87 @@ mod tests {
             blaze_sys::Path::new(cpath),
             blaze_sys::posix::proc::Unlink::File,
         );
+    }
+
+    #[test]
+    fn borrowed_ring_stays_pinned_through_replacement_and_clear() {
+        let _lock = TEST_GLOBAL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut a = [0; 256];
+        let mut b = [0; 256];
+        let first_path = temp_ring_path(b"blaze-telem-first-", &mut a);
+        let next_path = temp_ring_path(b"blaze-telem-next-", &mut b);
+        let first = MappedRing::create(first_path, 64).expect("first");
+        let next = MappedRing::create(next_path, 16).expect("next");
+        install_global(first.base, first.bytes).expect("install");
+        std::thread::scope(|scope| {
+            with_active_ring(|old| {
+                install_global(next.base, next.bytes).expect("replace");
+                assert_eq!(with_active_ring(|new| (new.cells, new.mask)), Some((next.ring.cells, 15)));
+                scope.spawn(clear_global);
+                while is_active() {
+                    std::thread::yield_now();
+                }
+                assert_ne!(READERS.load(Ordering::SeqCst), 0);
+                assert_eq!((old.cells, old.mask), (first.ring.cells, 63));
+            }).expect("borrowed ring");
+        });
+        assert!(!is_active());
+        unlink_ring(first_path);
+        unlink_ring(next_path);
+    }
+
+    #[test]
+    fn concurrent_viewers_claim_each_ticket_once() {
+        let mut buf = [0; 256];
+        let path = temp_ring_path(b"blaze-telem-viewers-", &mut buf);
+        let writer = MappedRing::create(path, 64).expect("create");
+        let reader = MappedRing::attach_file(path).expect("attach");
+        for i in 0..64 {
+            assert!(writer.ring().try_push(Event::hook_hit(0, Slot(0), i, i)));
+        }
+        let seen = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for ring in [writer.ring(), reader.ring()] {
+                let seen = &seen;
+                scope.spawn(move || {
+                    ring.drain(64, |event| {
+                        let bit = 1u64 << event.a;
+                        assert_eq!(seen.fetch_or(bit, Ordering::Relaxed) & bit, 0);
+                    });
+                });
+            }
+        });
+        assert_eq!(seen.load(Ordering::Relaxed), u64::MAX);
+        unlink_ring(path);
+    }
+
+    #[test]
+    fn attach_sees_unpublished_magic_or_the_complete_header() {
+        let bytes = Telemetry::bytes_for(64).expect("ring size");
+        let layout = core::alloc::Layout::from_size_align(bytes, 128).expect("aligned ring");
+        // SAFETY: zeroed storage lives through both threads.
+        let base = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }).expect("ring");
+        let shared = AtomicPtr::new(base.as_ptr());
+        // SAFETY: the fresh mapping has an unpublished zero magic word.
+        assert_eq!(unsafe { Telemetry::attach(base, bytes) }.err(), Some(TelemetryError::BadMagic { got: [0; 8] }));
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let ptr = NonNull::new(shared.load(Ordering::Relaxed)).expect("ring");
+                // SAFETY: sole initializer of the fresh mapping.
+                unsafe { Telemetry::init_zeroed(ptr, bytes, 64) }.expect("initialize");
+            });
+            // SAFETY: only magic is accessed until initialization completes.
+            match unsafe { Telemetry::attach(base, bytes) } {
+                Ok(ring) => assert_eq!(ring.stats(), Stats { cap: 64, ..Stats::default() }),
+                Err(TelemetryError::BadMagic { got }) => assert_eq!(got, [0; 8]),
+                Err(err) => panic!("partially published header: {err}"),
+            }
+        });
+        // SAFETY: the initializer joined and the storage is still live.
+        let stats = unsafe { Telemetry::attach(base, bytes) }.expect("published").stats();
+        assert_eq!(stats, Stats { cap: 64, ..Stats::default() });
+        // SAFETY: all users have finished.
+        unsafe { std::alloc::dealloc(base.as_ptr(), layout) };
     }
 
     #[test]

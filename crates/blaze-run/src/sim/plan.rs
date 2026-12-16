@@ -139,10 +139,10 @@ impl Spec {
 
     /// The reference: whether a run that ends by itself passes (Reference, "Testing attributes").
     fn passes(&self, exit: Exit<'_>) -> bool {
-        match (self.should_panic, exit) {
-            (0, Exit::Returned) => true,
-            (1 | 2, Exit::Panicked { .. }) => true,
-            _ => false,
+        match exit {
+            Exit::Returned => self.should_panic == 0,
+            Exit::Panicked { .. } => matches!(self.should_panic, 1 | 2),
+            Exit::Signal { .. } | Exit::Refused | Exit::Killed | Exit::NoReport { .. } => false,
         }
     }
 }
@@ -306,7 +306,8 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                                 Outcome::Failed { .. } => {
                                     head[t] = Some(HeadRow { last: Last::Failed, micros: micros[t], asks: fresh.asks });
                                 }
-                                _ => {}
+                                Outcome::Cached(Basis::Unchanged) | Outcome::Passed { kept: Ok(()), .. }
+                                | Outcome::Ignored | Outcome::Bench => {}
                             }
                             reports.push((t, outcome));
                         }
@@ -434,13 +435,12 @@ fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                 }
             }
             // Nothing needless: a kept pass none of whose asks moved is not run again.
-            if let Some(HeadRow { last: Last::Passed { .. }, asks, .. }) = &head_before[t]
-                && !config.run_all
-                && !asks.iter().any(|ask| moved.contains(ask))
-            {
-                oracle(*outcome == Outcome::Cached(Basis::Unchanged), || {
-                    format!("test {t} reported {outcome:?}; none of its asks moved, so its pass stands")
-                })?;
+            if let Some(HeadRow { last: Last::Passed { .. }, asks, .. }) = &head_before[t] {
+                if !config.run_all && !asks.iter().any(|ask| moved.contains(ask)) {
+                    oracle(*outcome == Outcome::Cached(Basis::Unchanged), || {
+                        format!("test {t} reported {outcome:?}; none of its asks moved, so its pass stands")
+                    })?;
+                }
             }
         }
     }
@@ -572,9 +572,59 @@ fn cold_tests_start_in_asked_order_preserving_suite_grouping() {
     warm.decide(&[asked[0], asked[3], asked[4]], &kept, &[], &Postings::EMPTY, Nanos(0), &mut out).expect("warm decide");
     let first = out.as_slice().iter().find_map(|effect| match *effect {
         Effect::Start { test, .. } => Some(test),
-        _ => None,
+        Effect::Report { .. } | Effect::Look { .. } | Effect::Kill { .. } | Effect::File { .. } | Effect::Unsettle { .. } => None,
     });
     assert_eq!(first, Some(ids[3]), "longer recorded test must still start first");
+
+    let mut parallel = Plan::new(config, alloc).expect("parallel plan");
+    parallel.decide(&[asked[0], asked[3], asked[4]], &kept, &[], &Postings::EMPTY, Nanos(0), &mut out).expect("decide");
+    parallel.not_run(ids[4], Nanos(1), &mut out).expect("start row zero a tick later");
+    out.clear();
+    parallel.tick(DEADLINE.after(Nanos(1)), &mut out);
+    assert_eq!(out.as_slice(), &[Effect::Kill { test: ids[0] }, Effect::Kill { test: ids[3] }]);
+    assert!(!parallel.done(), "killed runs still occupy width until reaped");
+    assert_eq!(parallel.next_deadline(), None);
+}
+
+#[test]
+fn completion_polls_follow_live_work_across_a_long_finished_prefix() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let config = Config {
+        width: 2, deadline: DEADLINE, run_all: false, ignored: Ignored::Skip, benches: false,
+        filter: Filter::All, skip: &NO_SKIP, fail_fast: crate::plan::FailFast::On,
+    };
+    let asked: Vec<_> = (0..4096).map(|i| Asked {
+        test: test_id(i), path: "t", ignore: None, should_panic: ShouldPanic::No, bench: false,
+    }).collect();
+    let mut out = Own::new_in(alloc);
+    let mut plan = Plan::new(config, alloc).expect("plan");
+    assert!(!plan.done());
+    plan.decide(&asked, &[], &[], &Postings::EMPTY, Nanos(0), &mut out).expect("decide");
+    for (i, row) in asked.iter().enumerate() {
+        assert!(!plan.done());
+        assert_eq!(plan.next_deadline(), Some(Nanos(i.saturating_sub(1) as u64).after(DEADLINE)));
+        out.clear();
+        plan.not_run(row.test, Nanos(i as u64 + 1), &mut out).expect("release in start order");
+    }
+    assert!(plan.done());
+    assert_eq!(plan.next_deadline(), None);
+
+    // The last lookup can outlive every started and queued run.
+    let mut plan = Plan::new(config, alloc).expect("plan");
+    let kept = [Kept { test: asked[0].test, last: Last::Unsettled { address: Address(key(0)) }, micros: 0 }];
+    plan.decide(&asked[..4], &kept, &[], &Postings::EMPTY, Nanos(0), &mut out).expect("decide");
+    out.clear();
+    plan.tick(DEADLINE, &mut out);
+    assert_eq!(out.as_slice(), &[Effect::Kill { test: asked[1].test }, Effect::Kill { test: asked[2].test }]);
+    assert_eq!(plan.next_deadline(), None);
+    plan.ended(asked[1].test, Ran { exit: Exit::Killed, keep: Ok(()), micros: 1 }, DEADLINE, &mut out).expect("fail fast");
+    plan.not_run(asked[2].test, DEADLINE, &mut out).expect("release killed");
+    assert!(!plan.done());
+    assert!(plan.looked(asked[2].test, true, DEADLINE, &mut out).is_err());
+    assert!(!plan.done());
+    plan.looked(asked[0].test, false, DEADLINE, &mut out).expect("late miss");
+    assert_eq!(plan.fail_fast_skipped(), 2);
+    assert!(plan.done());
 }
 
 fn check_fail_fast(tape: &Tape, plant: Plant) -> Result<(), Broke> {

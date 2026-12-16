@@ -353,7 +353,7 @@ impl Code {
         let whole = len.checked_add(data);
         match whole {
             Some(whole) if len != 0 && len % page == 0 && data % page == 0 => Ok(whole),
-            _ => Err(SysError { call: "mapping code", errno: Errno::Inval.raw().into(), at: 0, len }),
+            Some(_) | None => Err(SysError { call: "mapping code", errno: Errno::Inval.raw().into(), at: 0, len }),
         }
     }
 
@@ -362,7 +362,7 @@ impl Code {
         match at.checked_add(len) {
             Some(end) if end <= self.len => Ok(()),
             // EFAULT, as the kernel would say of an address outside a mapping.
-            _ => Err(SysError { call, errno: Errno::Fault.raw().into(), at, len }),
+            Some(_) | None => Err(SysError { call, errno: Errno::Fault.raw().into(), at, len }),
         }
     }
 
@@ -632,8 +632,10 @@ impl Drop for CodePatchBatch<'_> {
             debug_assert!(false, "CodePatchBatch dropped with {} unflushed executable span(s); call finish()", self.len);
             for i in 0..self.len {
                 let (lo, hi) = self.spans[i];
-                if hi > lo && let Ok(guard) = self.code.open_write_window("patch_batch_drop", lo, hi - lo) {
-                    let _ = guard.flush_icache_only();
+                if hi > lo {
+                    if let Ok(guard) = self.code.open_write_window("patch_batch_drop", lo, hi - lo) {
+                        let _ = guard.flush_icache_only();
+                    }
                 }
             }
             let _ = settle_cores();

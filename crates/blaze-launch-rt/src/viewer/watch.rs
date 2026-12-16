@@ -156,9 +156,8 @@ mod macos {
                     let (filter, fflags, ident) = (event.filter, event.fflags, event.ident);
                     if filter == Filter::VNODE {
                         seen.push(if fflags.bits() & gone != 0 { Seen::DirGone } else { Seen::DirChanged });
-                    } else if filter == Filter::PROC
-                        && let Ok(pid) = u32::try_from(ident)
-                    {
+                    } else if filter == Filter::PROC {
+                        let pid = u32::try_from(ident).map_err(|_| refused("kevent(EVFILT_PROC pid)", Errno::Inval))?;
                         seen.push(Seen::Exited(pid));
                     }
                 }
@@ -245,28 +244,26 @@ mod linux {
                     | InotifyMask::IGNORED.bits()
                     | InotifyMask::UNMOUNT.bits();
                 let mut bytes = [0u8; 4096];
-                // Bounded by what the descriptor holds: it is nonblocking, and says EAGAIN once
-                // read empty.
-                loop {
-                    let got = match read(self.inotify.fd(), &mut bytes) {
-                        Ok(0) | Err(Errno::Again) => break,
-                        Ok(got) => got,
-                        Err(errno) => return Err(refused("read(the runs directory's inotify)", errno)),
-                    };
-                    for event in InotifyEvents::new(bytes.get(..got).unwrap_or(&[])) {
-                        // An overflow lost events: one more listing reads what they said.
-                        seen.push(if event.mask.bits() & gone != 0 { Seen::DirGone } else { Seen::DirChanged });
-                    }
+                // One batch per wake. Continuous directory writes must not starve
+                // pidfds or grow the event queue. Unread bytes remain pollable.
+                let got = match read(self.inotify.fd(), &mut bytes) {
+                    Err(Errno::Again | Errno::Intr) => 0,
+                    Ok(got) => got,
+                    Err(errno) => return Err(refused("read(the runs directory's inotify)", errno)),
+                };
+                if got != 0 {
+                    let lost_dir = InotifyEvents::new(&bytes[..got]).any(|event| event.mask.bits() & gone != 0);
+                    seen.push(if lost_dir { Seen::DirGone } else { Seen::DirChanged });
                 }
             }
             // A pidfd polls readable once its process has exited: reported, and closed. The
             // pidfds were pushed in the slots' order.
             let mut ready = pidfds.iter();
             for slot in self.exits.iter_mut().filter(|slot| slot.is_some()) {
-                if ready.next().is_some_and(|fd| fd.found() != PollEvents::NONE)
-                    && let Some((pid, _closed)) = slot.take()
-                {
-                    seen.push(Seen::Exited(pid));
+                if ready.next().is_some_and(|fd| fd.found() != PollEvents::NONE) {
+                    if let Some((pid, _closed)) = slot.take() {
+                        seen.push(Seen::Exited(pid));
+                    }
                 }
             }
             Ok(())

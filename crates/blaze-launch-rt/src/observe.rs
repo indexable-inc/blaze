@@ -1263,7 +1263,7 @@ pub mod test_reads {
 
     use blaze_core::lock::Lock;
     use blaze_launch::{KEPT, Kept};
-    use blaze_own::cap::{String, Vec};
+    use blaze_own::cap::{BTreeSet, String, Vec};
     use blaze_own::{Alloc, DropWith, Erased, Inline, LinearGuard, String as OwnString, Vec as OwnVec};
     use blaze_run::oscall::{
         Access, Allowed, CheckoutClass, Clock, MAX_READS_PER_TEST, Op, ReadKind, Where,
@@ -1309,7 +1309,7 @@ pub mod test_reads {
         reads: OwnVec<RecordedRead, Kept>,
         keep: Result<(), NotKept>,
         refused: Option<(Refusal, OwnString<Kept>)>,
-        open_dirs: KeptGuard<Vec<usize>>,
+        open_dirs: KeptGuard<BTreeSet<usize>>,
     }
 
     impl TestRecorder {
@@ -1430,7 +1430,7 @@ pub mod test_reads {
                 reads: OwnVec::new_in(KEPT),
                 keep: Ok(()),
                 refused: None,
-                open_dirs: keep(Vec::new()),
+                open_dirs: keep(BTreeSet::new()),
             }
         };
         *RECORDER.lock() = Some(rec);
@@ -1558,8 +1558,10 @@ pub mod test_reads {
 
     fn access_of_oflag(oflag: c_int) -> Access {
         let mode = oflag & io::O_ACCMODE;
-        let write_bits = (io::OpenFlags::CREATE | io::OpenFlags::TRUNCATE | io::OpenFlags::APPEND).bits() as c_int;
-        let writes = mode != (io::OpenFlags::READ.bits() as c_int) || (oflag & write_bits) != 0;
+        let write_bits = (io::OpenFlags::TRUNCATE | io::OpenFlags::APPEND).bits() as c_int;
+        let writes = mode != (io::OpenFlags::READ.bits() as c_int)
+            || needs_open_mode(oflag)
+            || (oflag & write_bits) != 0;
         if writes { Access::Write } else { Access::Read }
     }
 
@@ -1590,6 +1592,18 @@ pub mod test_reads {
         }
     }
 
+    /// Linux O_TMPFILE requires a mode too. O_DIRECTORY alone takes no argument.
+    pub(super) fn needs_open_mode(flags: c_int) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let tmpfile = 0o20000000 | io::OpenFlags::DIRECTORY.bits() as c_int;
+            if flags & tmpfile == tmpfile {
+                return true;
+            }
+        }
+        flags & io::OpenFlags::CREATE.bits() as c_int != 0
+    }
+
     /// Recording wrapper for `open(2)`.
     ///
     /// # Safety
@@ -1605,8 +1619,8 @@ pub mod test_reads {
             set_errno(c_int::from(Errno::Perm.raw()));
             return -1;
         }
-        if (oflag & (io::OpenFlags::CREATE.bits() as c_int)) != 0 {
-            // SAFETY: POSIX requires a `mode_t` (promoted to `c_uint`) variadic argument when `O_CREAT` is set.
+        if needs_open_mode(oflag) {
+            // SAFETY: these flags require a variadic mode argument from the caller.
             let mode: c_uint = unsafe { args.next_arg() };
             // SAFETY: forwards validated arguments to C-library `open`.
             unsafe { libc_interpose::open(path, oflag, mode) }
@@ -1632,8 +1646,8 @@ pub mod test_reads {
             set_errno(c_int::from(Errno::Perm.raw()));
             return -1;
         }
-        if (oflag & (io::OpenFlags::CREATE.bits() as c_int)) != 0 {
-            // SAFETY: POSIX requires a `mode_t` (promoted to `c_uint`) variadic argument when `O_CREAT` is set.
+        if needs_open_mode(oflag) {
+            // SAFETY: these flags require a variadic mode argument from the caller.
             let mode: c_uint = unsafe { args.next_arg() };
             // SAFETY: forwards validated arguments to C-library `openat`.
             unsafe { libc_interpose::openat(dirfd, path, oflag, mode) }
@@ -1702,9 +1716,7 @@ pub mod test_reads {
         }
         // SAFETY: forwards caller's `path` to C-library `opendir`.
         let dirp = unsafe { libc_interpose::opendir(path) };
-        if !dirp.is_null()
-            && let Some(_reentry) = ReentryGuard::try_enter()
-        {
+        if let Some(_reentry) = (!dirp.is_null()).then(ReentryGuard::try_enter).flatten() {
             let mut guard = RECORDER.lock();
             if let Some(rec) = guard.as_mut() {
                 let ptr_id = dirp.addr();
@@ -1713,7 +1725,7 @@ pub mod test_reads {
                         rec.mark_not_kept(NotKept::Descriptor);
                     } else {
                         with alloc = RECORDER_ALLOC.handle() {
-                            rec.open_dirs.push(ptr_id);
+                            rec.open_dirs.insert(ptr_id);
                         }
                     }
                 }
@@ -1729,14 +1741,12 @@ pub mod test_reads {
     ///
     /// Same ABI and pointer preconditions as POSIX `readdir(DIR *dirp)`.
     pub unsafe extern "C" fn observe_readdir(dirp: *mut libc_interpose::DIR) -> *mut libc_interpose::dirent {
-        if !dirp.is_null()
-            && let Some(_reentry) = ReentryGuard::try_enter()
-        {
+        if let Some(_reentry) = (!dirp.is_null()).then(ReentryGuard::try_enter).flatten() {
             let mut guard = RECORDER.lock();
-            if let Some(rec) = guard.as_mut()
-                && !rec.open_dirs.contains(&dirp.addr())
-            {
-                let _ = rec.record_op(Op::UnseenDescriptor);
+            if let Some(rec) = guard.as_mut() {
+                if !rec.open_dirs.contains(&dirp.addr()) {
+                    let _ = rec.record_op(Op::UnseenDescriptor);
+                }
             }
         }
         // SAFETY: forwards caller's `dirp` to C-library `readdir`.
@@ -1749,14 +1759,12 @@ pub mod test_reads {
     ///
     /// Same ABI and pointer preconditions as POSIX `closedir(DIR *dirp)`.
     pub unsafe extern "C" fn observe_closedir(dirp: *mut libc_interpose::DIR) -> c_int {
-        if !dirp.is_null()
-            && let Some(_reentry) = ReentryGuard::try_enter()
-        {
+        if let Some(_reentry) = (!dirp.is_null()).then(ReentryGuard::try_enter).flatten() {
             let mut guard = RECORDER.lock();
-            if let Some(rec) = guard.as_mut()
-                && let Some(pos) = rec.open_dirs.iter().position(|&id| id == dirp.addr())
-            {
-                rec.open_dirs.remove_swap(pos);
+            if let Some(rec) = guard.as_mut() {
+                with alloc = RECORDER_ALLOC.handle() {
+                    rec.open_dirs.remove(&dirp.addr());
+                }
             }
         }
         // SAFETY: forwards caller's `dirp` to C-library `closedir`.
@@ -2581,10 +2589,12 @@ mod tests {
             let _ = observe_stat(file_a_c.as_ptr(), &mut st);
             let _ = observe_lstat(file_a_c.as_ptr(), &mut st);
             let _ = observe_fstatat(io::CWD.raw(), file_a_c.as_ptr(), &mut st, 0);
-            let dirp = observe_opendir(fixtures_c.as_ptr());
-            if !dirp.is_null() {
+            // Interleave closes with reads on the remaining streams.
+            let dirs = core::array::from_fn::<_, 16, _>(|_| observe_opendir(fixtures_c.as_ptr()));
+            for dirp in dirs.into_iter().rev() {
+                assert!(!dirp.is_null());
                 let _ = observe_readdir(dirp);
-                let _ = observe_closedir(dirp);
+                assert_eq!(observe_closedir(dirp), 0);
             }
             let _ = observe_getenv(env_c.as_ptr());
             let _ = observe_getenv(tmpdir_c.as_ptr());
@@ -2635,6 +2645,18 @@ mod tests {
 /// its result.
 #[cfg(all(test, unix, target_arch = "x86_64"))]
 mod x64_tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn observed_open_forwards_mode_for_tmpfile_but_not_directory() {
+        use super::test_reads::needs_open_mode;
+        use blaze_sys::posix::io::OpenFlags;
+
+        let directory = OpenFlags::DIRECTORY.bits() as i32;
+        assert!(!needs_open_mode(directory));
+        assert!(needs_open_mode(OpenFlags::CREATE.bits() as i32));
+        assert!(needs_open_mode(directory | 0o20000000 | OpenFlags::WRITE.bits() as i32));
+    }
+
     use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
     use super::*;

@@ -48,25 +48,7 @@ static KEY: AtomicUsize = AtomicUsize::new(0);
 /// Makes the launcher's one pthread key, once. Called by the control thread before the first
 /// thread-local static is defined, so before any thread can reach [`get`].
 pub fn key() -> Result<pthread_key_t, i32> {
-    match KEY.load(Ordering::Acquire) {
-        0 => {
-            #[cfg(target_os = "macos")]
-            let key = thread::key_create(Some(ended)).map_err(|error| i32::from(error.raw()))?;
-            #[cfg(not(target_os = "macos"))]
-            let key = {
-                let mut key: pthread_key_t = 0;
-                // SAFETY: `key` is a live out-parameter and `ended` is a process-lifetime destructor.
-                let refused = unsafe { thread::pthread_key_create(&mut key, Some(ended)) };
-                if refused != 0 {
-                    return Err(refused);
-                }
-                key
-            };
-            KEY.store(key as usize + 1, Ordering::Release);
-            Ok(key)
-        }
-        made => Ok((made - 1) as pthread_key_t),
-    }
+    crate::threads::ensure_key(&KEY, Some(ended))
 }
 
 /// The key's destructor: `table` is the ending thread's [`Table`].
@@ -80,14 +62,9 @@ unsafe extern "C" fn ended(table: *mut c_void) {
         // Not yet: the program's own thread-local destructors may still run and read a
         // copy. Setting the value again has the system call this again in its next round
         // (POSIX: up to PTHREAD_DESTRUCTOR_ITERATIONS, at least 4).
-        if let Ok(key) = key() {
-            #[cfg(target_os = "macos")]
-            // SAFETY: this live key's destructor expects the table the current thread owns.
-            let _ = unsafe { thread::set_specific(key, table.cast()) };
-            #[cfg(not(target_os = "macos"))]
-            // SAFETY: the key is this module's; the value is the table this thread owns.
-            unsafe { thread::pthread_setspecific(key, table.cast()) };
-        }
+        let key = (KEY.load(Ordering::Acquire) - 1) as pthread_key_t;
+        // SAFETY: the published key never changes and this thread owns its table.
+        unsafe { crate::threads::bind_key(key, table.cast()) };
         return;
     }
     // SAFETY: as above; the box was made by `get` and is dropped once, here.
@@ -116,12 +93,8 @@ unsafe extern "C" fn get(var: *const Var) -> *mut u8 {
     if table.is_null() {
         // alloc: one table a thread that touches a thread-local, freed as the thread ends.
         table = Box::into_raw(Box::new(Table { copies: Vec::new(), rounds: 0 }));
-        #[cfg(target_os = "macos")]
-        // SAFETY: this live key's destructor expects the newly boxed table for this thread.
-        let _ = unsafe { thread::set_specific(key, table.cast()) };
-        #[cfg(not(target_os = "macos"))]
-        // SAFETY: the key is this module's; the value is a table this thread now owns.
-        unsafe { thread::pthread_setspecific(key, table.cast()) };
+        // SAFETY: this live key's destructor expects the newly boxed table.
+        unsafe { crate::threads::bind_key(key, table.cast()) };
     }
     // SAFETY: the table is this thread's own: no other thread has its address.
     let table = unsafe { &mut *table };

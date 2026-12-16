@@ -131,7 +131,7 @@ pub fn maybe_apply_env_overlay() -> Result<Option<AppliedOverlay>, StartupOverla
     let overlay_path = PathBuf::from(overlay_os);
     let slots_path = match std::env::var_os(ENV_BLAZE_OVERLAY_SLOTS) {
         Some(custom) if !custom.is_empty() => PathBuf::from(custom),
-        _ => {
+        Some(_) | None => {
             let exe = std::env::current_exe().map_err(StartupOverlayError::CurrentExe)?;
             let mut raw = exe.into_os_string();
             raw.push(SLOTS_SIDECAR_SUFFIX);
@@ -465,11 +465,11 @@ impl GotPageRwGuard {
                     got_vm_addr: swap.got_vm_addr,
                 }
             })?;
-            let page = addr & mask;
-            if !addrs.contains(&page) {
-                addrs.push(page);
-            }
+            addrs.push(addr & mask);
         }
+        // Swaps are in symbol order. Avoid scanning all prior pages for each slot.
+        addrs.sort_unstable();
+        addrs.dedup();
         let mut guard = Self { pages: std::vec::Vec::with_capacity(addrs.len()), page_size };
         for page_addr in addrs {
             let ptr = NonNull::new(page_addr as *mut u8).ok_or(
@@ -606,6 +606,32 @@ mod tests {
         declare(&mut rec, &BasicDeclares).expect("declare");
         let sealed = if platform.is_x86_64() { seal_x86_64(rec) } else { seal(rec) }.expect("seal");
         encoded(&sealed, alloc)
+    }
+
+    #[test]
+    fn got_guard_unlocks_interleaved_pages_once_in_address_order() {
+        let page = sys::page().expect("page size");
+        // SAFETY: private anonymous pages owned exclusively by this test.
+        let base = unsafe {
+            mmap(None, 2 * page, Prot::READ, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0)
+        }
+        .expect("map GOT pages");
+        let first = base.addr().get();
+        let swaps = [page, 0, page + 8, 8].map(|offset| GotSwap {
+            symbol: Symbol::of_name("overlay_page"),
+            got_vm_addr: (first + offset) as u64,
+            expected_old_addr: 0,
+            new_exec_addr: 0,
+            home_vm_addr: 0,
+            has_live_got_stub: false,
+        });
+        let guard = GotPageRwGuard::unlock_pages(&swaps, page).expect("unlock GOT pages");
+        assert_eq!(guard.pages.len(), 2);
+        assert_eq!(guard.pages[0], base);
+        assert_eq!(guard.pages[1].addr().get(), first + page);
+        drop(guard);
+        // SAFETY: the guard has released the two pages and no references remain.
+        unsafe { munmap(base, 2 * page) }.expect("unmap GOT pages");
     }
 
     #[test]

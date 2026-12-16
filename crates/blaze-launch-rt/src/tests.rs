@@ -22,6 +22,29 @@ use crate::{Config, Driver, EditError, Error, Place, Records, Shared, arch};
 /// How long a test waits for another thread before it fails, naming what it waited for.
 const PATIENCE: Duration = Duration::from_secs(30);
 
+#[test]
+fn mapping_includes_table_even_when_area_alone_fits_u64() {
+    let page = sys::page().expect("system page size") as u64;
+    let area = u64::MAX & !(page - 1);
+    let config = Config { slots: 1, area };
+    let result = Driver::new_in(config, blaze_own::testing::heap().shared());
+    assert!(matches!(result, Err(Error::Reach(_))));
+}
+
+#[test]
+fn failed_stub_installation_preserves_the_write_error() {
+    let page = sys::page().expect("system page size");
+    let layout = crate::drive::DriverLayout {
+        slots: 1,
+        stubs: 2 * page,
+        thunks: 128,
+        area: page,
+        area_len: page as u64,
+    };
+    let result = Driver::new_with_layout(layout, blaze_own::testing::heap().shared());
+    assert!(matches!(result, Err(Error::Sys(why)) if why.call == "write" && why.at == layout.stubs));
+}
+
 /// The code of `extern "C" fn() -> u32 { n }`: `mov w0, #n; ret`.
 #[cfg(target_arch = "aarch64")]
 fn returns(n: u16) -> Vec<u8> {

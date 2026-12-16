@@ -220,3 +220,13 @@ fn startup_is_first_calls_in_order() {
     let startup = calls.record();
     assert_eq!(startup.order[..], [symbol(5), symbol(3), symbol(9), symbol(1)]);
 }
+
+#[test]
+fn startup_preserves_descending_calls_across_tree_splits() {
+    let mut calls = FirstCalls::new_in(Alloc::global());
+    for n in (0..256).rev().chain(0..256) {
+        calls.called(symbol(n));
+    }
+    let startup = calls.record();
+    assert!(startup.order.iter().copied().eq((0..256).rev().map(symbol)));
+}

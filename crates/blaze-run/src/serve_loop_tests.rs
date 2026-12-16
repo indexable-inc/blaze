@@ -333,6 +333,44 @@ fn serving_answers_each_ask_once_in_order_and_ends() {
     controls(Config::cases(512), serve_case);
 }
 
+#[test]
+fn simultaneous_exit_and_deadline_only_kill_the_still_live_child() {
+    let scratch = blaze_own::testing::heap().alloc();
+    let mut serve: ServeLoop<'_, Sim> = with alloc = scratch { ServeLoop::new(1).expect("one worker") };
+    let mut effects = GuardedVec::new_in(scratch);
+    for child in [ChildId(0), ChildId(1)] {
+        serve.step(Nanos(0), Event::Started { child, deadline: Nanos(10) }, &mut effects).expect("start");
+    }
+    serve.step(Nanos(10), Event::Exited { child: ChildId(0) }, &mut effects).expect("exit");
+    assert!(matches!(effects.as_slice(), [
+        Effect::Kill { child: ChildId(1), .. }, Effect::Reap { child: ChildId(0), .. },
+    ]));
+    assert_eq!(serve.next_wake(), None);
+}
+
+#[test]
+fn answers_dropped_before_reap_still_count_as_unanswered() {
+    let scratch = blaze_own::testing::heap().alloc();
+    let mut serve: ServeLoop<'_, Sim> = with alloc = scratch { ServeLoop::new(1).expect("one worker") };
+    let mut effects = GuardedVec::new_in(scratch);
+    let child = ChildId(0);
+    let token = Token { child: 0, n: 0 };
+    for event in [
+        Event::Started { child, deadline: Nanos(10) },
+        Event::Asked { child, ask: token },
+        Event::Stop,
+        Event::Made { worker: WorkerId(0), answer: token },
+        Event::Asked { child, ask: Token { child: 0, n: 1 } },
+        Event::Exited { child },
+    ] {
+        serve.step(Nanos(0), event, &mut effects).expect("legal event");
+    }
+    assert!(matches!(effects.as_slice(), [
+        Effect::Give { .. }, Effect::Kill { .. }, Effect::Dropped { .. },
+        Effect::Reap { unanswered: 2, .. }, Effect::Ended,
+    ]));
+}
+
 /// The one time value: the earliest live child's deadline, and a wake at it kills that child.
 #[test]
 fn the_next_wake_is_the_earliest_live_deadline() {

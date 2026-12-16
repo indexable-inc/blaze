@@ -41,10 +41,11 @@
 
 use core::fmt;
 
+use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::Alloc;
 
 use crate::guarded::{GuardedString, GuardedVec};
-use crate::oscall::{Allowed, Asked, Class, Observe, Op, classify, first_reason};
+use crate::oscall::{Allowed, Asked, Class, MAX_READS_PER_TEST, Observe, Op, classify, first_reason};
 use crate::plan::NotKept;
 use crate::postings::{FnName, ReadName};
 use crate::result::{Place, Refusal, capped};
@@ -236,7 +237,7 @@ pub struct Child<'s, 'a> {
     spec: Spec<'s>,
     profile: GuardedString<'a>,
     at: At,
-    reads: GuardedVec<'a, ReadName>,
+    reads: Set<ReadName, FixedState, Alloc<'a>>,
     keep: Result<(), NotKept>,
     refused: Option<(Refusal, GuardedString<'a>)>,
     alloc: Alloc<'a>,
@@ -261,7 +262,7 @@ impl<'s, 'a> Child<'s, 'a> {
             spec,
             profile,
             at: At::Step(0),
-            reads: GuardedVec::new_in(alloc),
+            reads: Set::new(SetOpts { hasher: FixedState, alloc, capacity: None }),
             keep: Ok(()),
             refused: None,
             alloc,
@@ -325,15 +326,16 @@ impl<'s, 'a> Child<'s, 'a> {
                 unique += 1;
             }
         }
-        self.reads.sort_unstable();
-        self.reads.dedup();
+        let mut reads = GuardedVec::with_capacity_in(self.reads.len(), alloc);
+        reads.extend(self.reads.iter().copied());
+        reads.sort_unstable();
         let outcome = match (&self.refused, ending) {
             (Some((refusal, what)), _) => Outcome::Refused { refusal: *refusal, what: capped(what.as_str()) },
             (None, Ending::Returned) => Outcome::Returned,
             (None, Ending::Panicked { message, at }) => Outcome::Panicked { message: capped(message), at },
         };
         let report =
-            Report { row: self.spec.row, outcome, keep: self.keep, entered: &entered[..unique], reads: self.reads.as_slice() };
+            Report { row: self.spec.row, outcome, keep: self.keep, entered: &entered[..unique], reads: reads.as_slice() };
         wire::encode(&report, alloc).map_err(ReportError::Wire)
     }
 }
@@ -358,27 +360,33 @@ impl core::error::Error for ReportError<'_> {}
 
 impl<'a> Observe for Child<'_, 'a> {
     fn saw(&mut self, op: Op<'_>) -> Allowed {
-        match classify(&op) {
+        let why = match classify(&op) {
             Class::Ask(asked) => {
-                self.reads.push(read_name(&asked));
-                Allowed::Go
+                let name = read_name(&asked);
+                if self.reads.len() < MAX_READS_PER_TEST {
+                    self.reads.insert(name);
+                    return Allowed::Go;
+                }
+                if self.reads.contains(&name) {
+                    return Allowed::Go;
+                }
+                NotKept::Untraced
             }
-            Class::Own => Allowed::Go,
-            Class::NotKept(why) => {
-                self.keep = match self.keep {
-                    Ok(()) => Err(why),
-                    Err(was) => Err(first_reason(was, why)),
-                };
-                Allowed::Go
-            }
+            Class::Own => return Allowed::Go,
+            Class::NotKept(why) => why,
             Class::Refused { refusal, what } => {
                 // The first refusal names the run; the test is ending.
                 if self.refused.is_none() {
                     let text = GuardedString::from_str_in(capped(what), self.alloc);
                     self.refused = Some((refusal, text));
                 }
-                Allowed::Stop
+                return Allowed::Stop;
             }
-        }
+        };
+        self.keep = match self.keep {
+            Ok(()) => Err(why),
+            Err(was) => Err(first_reason(was, why)),
+        };
+        Allowed::Go
     }
 }

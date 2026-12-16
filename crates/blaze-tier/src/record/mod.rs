@@ -30,7 +30,7 @@
 
 use blaze_code::record::{InstanceKey, LEAST_CODE_ALIGN, LEAST_RELRO_ALIGN, Pad, PositionRow, Read, Space, Symbol, Target, TrapRow, Word};
 use blaze_code::unwind::{Frame, Row};
-use blaze_own::{Alloc, cap::Vec};
+use blaze_own::{Alloc, cap::{BTreeMap, Vec}};
 
 use crate::Reg;
 
@@ -39,10 +39,12 @@ mod form;
 mod place;
 pub mod stencil;
 
-// Keep the low 32 bits of fields the seal subsequently checks against section sizes.
-fn low_u32(value: usize) -> u32 {
-    let [a, b, c, d, ..] = value.to_le_bytes();
-    u32::from_le_bytes([a, b, c, d])
+// OWN_RELRO and OWN_CODE occupy the last two indices, even before deduplication.
+pub(crate) fn checked_target_count(count: usize) -> Result<u32, FormError> {
+    match u32::try_from(count) {
+        Ok(n) if n <= blaze_code::record::OWN_RELRO => Ok(n),
+        Ok(_) | Err(_) => Err(FormError::TooLarge { what: "targets" }),
+    }
 }
 
 pub use declared::{Declare, Declared, DeclaredKind, DeclaredRow, Declares, declare};
@@ -119,7 +121,8 @@ pub struct Reloc {
 pub struct LoopHeader {
     /// The header's first code byte.
     pub at: u32,
-    /// Its live values: `live[first..first + count]`, sorted by value.
+    /// Its live values: `live[first..first + count]`, sorted by value. Nonempty
+    /// slices have nondecreasing starts in header order.
     pub first: u32,
     pub count: u32,
 }
@@ -185,6 +188,10 @@ pub struct Position {
 /// Grow the public buffers with the allocator passed to [`Self::new_in`], which also frees them.
 pub struct Emitted<'a> {
     alloc: Alloc<'a>,
+    // The append API returns a target index. Keep its first failure until seal.
+    append_too_large: Option<&'static str>,
+    // Construction only. Public rows may change, so validate a hit against the row.
+    name_index: BTreeMap<Symbol, usize>,
     pub code: Vec<u8>,
     pub relro: Vec<u8>,
     pub targets: Vec<Target>,
@@ -235,6 +242,7 @@ pub struct Emitted<'a> {
 impl Drop for Emitted<'_> {
     fn drop(&mut self) {
         with alloc = self.alloc {
+            self.name_index.clear();
             self.code.clear_and_free();
             self.relro.clear_and_free();
             self.targets.clear_and_free();
@@ -262,6 +270,8 @@ impl<'a> Emitted<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Emitted<'a> {
         Emitted {
             alloc,
+            append_too_large: None,
+            name_index: BTreeMap::new(),
             code: Vec::new(),
             relro: Vec::new(),
             targets: Vec::new(),
@@ -293,9 +303,26 @@ impl<'a> Emitted<'a> {
         self.alloc
     }
 
+    fn finish_emission(&mut self) -> Result<(), FormError> {
+        with alloc = self.alloc { self.name_index.clear(); }
+        if let Some(what) = self.append_too_large {
+            return Err(FormError::TooLarge { what });
+        }
+        checked_target_count(self.targets.len())?;
+        Ok(())
+    }
+
     /// Appends `target` and returns its index (equal targets are merged by [`seal`]).
+    /// On overflow the index is unusable and [`seal`] returns [`FormError::TooLarge`].
     pub fn target(&mut self, target: Target) -> u32 {
-        let idx = low_u32(self.targets.len());
+        // A Vec<Target> cannot have usize::MAX elements.
+        let idx = match checked_target_count(self.targets.len() + 1) {
+            Ok(count) => count - 1,
+            Err(_) => {
+                self.append_too_large.get_or_insert("targets");
+                return blaze_code::record::OWN_CODE;
+            }
+        };
         with alloc = self.alloc { self.targets.push(target); }
         idx
     }
@@ -314,10 +341,40 @@ impl<'a> Emitted<'a> {
 
     fn outside_in_space(&mut self, name: &str, space: Space) -> u32 {
         let symbol = Symbol::of_name(name);
-        if !self.names.iter().any(|&(s, _, _)| s == symbol) {
-            let at = low_u32(self.text.len());
-            let len = low_u32(name.len());
+        // Seed from public rows and rebuild if a lookup exposes a moved or removed row.
+        let existing = if self.names.len() < 8 {
+            self.names.iter().position(|&(s, _, _)| s == symbol)
+        } else {
+            let moved = self.name_index.get(&symbol).is_some_and(|&i| self.names.get(i).map(|row| row.0) != Some(symbol));
+            if self.name_index.is_empty() || moved {
+                with alloc = self.alloc {
+                    self.name_index.clear();
+                    for (i, &(s, _, _)) in self.names.iter().enumerate() {
+                        let _ = self.name_index.insert(s, i);
+                    }
+                }
+            }
+            self.name_index.get(&symbol).copied()
+        };
+        // Preserve a conflicting spelling for seal to reject, even on an index hit.
+        let known = existing.is_some_and(|i| {
+            let (_, at, len) = self.names[i];
+            let start = usize::try_from(at).expect("name offset fits in usize");
+            let len = usize::try_from(len).expect("name length fits in usize");
+            self.text.get(start..).and_then(|tail| tail.get(..len)) == Some(name.as_bytes())
+        });
+        if !known {
+            let (at, len) = match declared::text_range(self.text.len(), name.len()) {
+                Ok(range) => range,
+                Err(_) => {
+                    self.append_too_large.get_or_insert("names' text");
+                    return self.target(Target { space, symbol });
+                }
+            };
             with alloc = self.alloc {
+                if !self.name_index.is_empty() {
+                    let _ = self.name_index.insert(symbol, self.names.len());
+                }
                 self.text.extend_from_slice(name.as_bytes());
                 self.names.push((symbol, at, len));
             }

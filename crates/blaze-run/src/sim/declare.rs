@@ -567,3 +567,56 @@ fn a_second_slot_for_one_instance_is_caught() {
 fn a_record_published_before_its_targets_are_told_is_caught() {
     control(SimConfig::cases(4000), Plant::None, Plant::PublishBeforeTell, "published before its targets were told", run);
 }
+
+#[test]
+fn refused_target_batch_does_not_mark_unsent_declarations_as_told() {
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+        let mut parent = LinearGuard::new(
+            Parent::growing(&[function(C)], CONFIG, 2, &alloc).expect("a parent"),
+            |p| p.free(&alloc),
+        );
+        let mut out = GuardedVec::new_in(*alloc.alloc());
+        parent.start(&[SlotId(0)], &[], Nanos(0), &mut out).expect("start");
+        out.clear();
+        let named = targets(C);
+        let found = Named { fast: record(C), targets: &named, optimized: None };
+        assert_eq!(parent.looked_named(SlotId(0), Some(found), &Manifest, &alloc, &mut out),
+            Err(crate::parent::Error::Full { most: 2 }));
+        assert!(out.is_empty());
+        parent.need_symbol(ThreadId(1), symbol(X), &Manifest, Nanos(1), &alloc, &mut out).expect("X");
+        assert_eq!(out.first(), Some(&Effect::Declare { symbol: symbol(X), slot: SlotId(1) }));
+    });
+}
+
+#[test]
+fn full_waiter_queue_rolls_back_only_the_new_symbol_notice() {
+    use crate::parent::Error;
+
+    with_brand(|brand| {
+        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+        let config = Config { most_waiters: 1, ..CONFIG };
+        let mut parent = LinearGuard::new(
+            Parent::growing(&[], config, 2, &alloc).expect("a parent"),
+            |p| p.free(&alloc),
+        );
+        let mut out = GuardedVec::new_in(*alloc.alloc());
+        parent.need_symbol(ThreadId(1), symbol(X), &Manifest, Nanos(0), &alloc, &mut out).expect("X");
+        let prior = out.clone();
+        for (n, slot) in [(X, SlotId(0)), (A, SlotId(1))] {
+            assert_eq!(parent.need_symbol(ThreadId(2), symbol(n), &Manifest, Nanos(1), &alloc, &mut out),
+                Err(Error::TooManyWaiters { most: 1, slot }));
+            assert_eq!(out, prior);
+        }
+        let found = Named { fast: record(X), targets: &[], optimized: None };
+        parent.looked_named(SlotId(0), Some(found), &Manifest, &alloc, &mut out).expect("release X's waiter");
+        out.clear();
+        parent.need_symbol(ThreadId(2), symbol(X), &Manifest, Nanos(2), &alloc, &mut out).expect("known X");
+        parent.need_symbol(ThreadId(2), symbol(A), &Manifest, Nanos(3), &alloc, &mut out).expect("retry A");
+        assert!(matches!(out.as_slice(), [
+            Effect::Answer { slot: SlotId(0), .. },
+            Effect::Declare { symbol: named, slot: SlotId(1) },
+            Effect::Lookup { slot: SlotId(1), .. },
+        ] if *named == symbol(A)));
+    });
+}

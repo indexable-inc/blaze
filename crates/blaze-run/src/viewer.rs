@@ -185,6 +185,11 @@ pub fn read(bytes: &[u8], most_slots: usize, slots: &mut GuardedVec<'_, SlotId>)
     if len > most_slots as u64 {
         return Err(Bad::TooMany { slots: len, most: most_slots });
     }
+    // Even the shortest slot occupies one byte. A length head alone must
+    // never drive an allocation, even with an unrestricted caller cap.
+    if len > (bytes.len() - reader.at) as u64 {
+        return Err(Bad::Truncated { at: bytes.len() });
+    }
     slots.reserve(len as usize);
     for _ in 0..len {
         let at = reader.at;
@@ -296,6 +301,16 @@ impl ViewerLifecycle {
 #[cfg(test)]
 mod presence_tests {
     use super::*;
+
+    #[test]
+    fn a_truncated_slot_array_cannot_reserve_its_declared_length() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut bytes = GuardedVec::from_slice_in(&[0x85, 1, 0, 1, TRUE], alloc);
+        head(ARRAY, usize::MAX as u64, &mut bytes);
+        let mut slots = GuardedVec::new_in(alloc);
+        assert_eq!(read(&bytes, usize::MAX, &mut slots), Err(Bad::Truncated { at: bytes.len() }));
+        assert!(slots.is_empty());
+    }
 
     #[test]
     fn open_decision_opens_only_when_requested_and_zero_viewers() {

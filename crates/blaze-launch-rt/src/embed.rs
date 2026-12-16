@@ -543,6 +543,8 @@ impl core::error::Error for EmbedError {}
 /// `blaze_launch::record::Record` placement via `Loaded` on Unix.
 struct EmbedRecords {
     raw_code: BTreeMap<[u8; 32], Vec<u8>>,
+    /// Includes this batch, excludes unused stubs left by a larger refused batch.
+    logical_slots: u32,
     #[cfg(unix)]
     loaded: Option<Loaded>,
     #[cfg(unix)]
@@ -555,6 +557,7 @@ impl EmbedRecords {
         let _ = data_bytes;
         Self {
             raw_code: BTreeMap::new(),
+            logical_slots: 0,
             #[cfg(unix)]
             loaded: None,
             #[cfg(unix)]
@@ -566,7 +569,8 @@ impl EmbedRecords {
     fn ensure_loaded(&mut self) -> Result<&mut Loaded, String> {
         if self.loaded.is_none() {
             let page = sys::page().map_err(|e| e.to_string())?;
-            let len = self.data_bytes.max(page).next_multiple_of(page);
+            let len = self.data_bytes.max(page).checked_next_multiple_of(page)
+                .ok_or_else(|| "embedded data reservation overflows page rounding".to_owned())?;
             self.loaded = Some(Loaded::new_with_data_bytes(len)?);
         }
         Ok(self.loaded.as_mut().expect("loaded initialized above"))
@@ -641,7 +645,8 @@ impl Records for EmbedRecords {
         }
         #[cfg(unix)]
         {
-            self.ensure_loaded()?.code(bind, place, into)
+            let bounded = Place { slots: place.slots.min(self.logical_slots), ..place };
+            self.ensure_loaded()?.code(bind, bounded, into)
         }
         #[cfg(not(unix))]
         {
@@ -653,7 +658,9 @@ impl Records for EmbedRecords {
     fn placed(&mut self, at: u64, len: u64) -> Result<(), String> {
         #[cfg(unix)]
         if let Some(loaded) = self.loaded.as_mut() {
-            if loaded.named(at).is_some() {
+            // A return PC may be one past the previous body. Only an exact
+            // start belongs to a record that needs placement notification.
+            if loaded.named(at).is_some_and(|(start, _)| start == at) {
                 return loaded.placed(at, len);
             }
         }
@@ -696,6 +703,13 @@ struct RuntimeResources {
 }
 
 impl RuntimeResources {
+    fn reserve_bzex_data(&mut self, map_len: usize, size: usize) -> Result<usize, SysError> {
+        // Windows can fail to commit after the virtual reservation succeeded.
+        // Transfer ownership to teardown before making that fallible call.
+        assert!(self.bzex_data.is_none(), "BZEX01 data already mapped");
+        self.bzex_data.insert(Data::map(map_len)?).reserve(size, 1)
+    }
+
     fn teardown(&mut self) {
         if let (Some(driver), Some(records)) = (self.driver.as_mut(), self.records.as_mut()) {
             // Drain any pending thread events and retire/forget every finished epoch before unmap.
@@ -733,6 +747,8 @@ pub struct EmbeddedRuntime {
     by_symbol: BTreeMap<[u8; 32], Slot>,
     by_name: BTreeMap<String, Slot>,
     placed_slots: Vec<bool>,
+    /// Fully initialized stub slots at the end of the table left by refused edits.
+    spare_slots: u32,
     entry_slot: Option<Slot>,
     bzex_header: Option<Header>,
     next_txn: u64,
@@ -744,7 +760,11 @@ impl EmbeddedRuntime {
     pub fn empty(opts: EmbedOpts) -> Result<Self, EmbedError> {
         let page = sys::page().map_err(EmbedError::Sys)? as u64;
         let slots = opts.slots.max(1);
-        let area = opts.area_bytes.max(page).next_multiple_of(page);
+        let area = opts.area_bytes.max(page).checked_next_multiple_of(page)
+            .filter(|&len| len <= drive::REACH)
+            .ok_or(EmbedError::Driver(drive::Error::Core(blaze_launch::Error::Config {
+                what: "embedded code reservation exceeds call reach", value: opts.area_bytes,
+            })))?;
         let driver = Driver::new_in(Config { slots, area }, opts.alloc).map_err(EmbedError::Driver)?;
         let shared = driver.shared();
         let records = EmbedRecords::new(opts.data_bytes);
@@ -758,6 +778,7 @@ impl EmbeddedRuntime {
             by_symbol: BTreeMap::new(),
             by_name: BTreeMap::new(),
             placed_slots: Vec::new(),
+            spare_slots: 0,
             entry_slot: None,
             bzex_header: None,
             next_txn: 1,
@@ -824,9 +845,7 @@ impl EmbeddedRuntime {
         resolver: &R,
         opts: EmbedOpts,
     ) -> Result<Self, EmbedError> {
-        if let Some(expected) = opts.expected_digest
-            && image.digest() != expected
-        {
+        if let Some(expected) = opts.expected_digest.filter(|&id| image.digest() != id) {
             return Err(EmbedError::DigestMismatch {
                 what: "sealed BZEX01 record",
                 expected,
@@ -901,10 +920,7 @@ impl EmbeddedRuntime {
             .map_err(|_| EmbedError::Bzex(BzexError::Overflow { what: "data_reserved_len" }))?;
         let data_base: u64 = if data_reserved > 0 {
             let map_len = data_reserved.next_multiple_of(page);
-            let mut data = Data::map(map_len).map_err(EmbedError::Sys)?;
-            let base = data.reserve(data_reserved, 1).map_err(EmbedError::Sys)? as u64;
-            resources.bzex_data = Some(data);
-            base
+            resources.reserve_bzex_data(map_len, data_reserved).map_err(EmbedError::Sys)? as u64
         } else {
             0
         };
@@ -939,6 +955,15 @@ impl EmbeddedRuntime {
         image.rebase(driver.code_mut(), data_base as usize, &outside_addrs, |off, delta| {
             resources.bzex_data.as_mut().expect("validated BZEX01 data fix").add_u64_le(off, delta)
         }).map_err(EmbedError::Sys)?;
+
+        // Finish copied instructions after rebasing and before any slot can name a body.
+        if !dirty.is_empty() {
+            let mut batch = driver.code_mut().begin_patch_batch();
+            for span in dirty {
+                batch.record_exec_range(span.start, span.len()).map_err(EmbedError::Sys)?;
+            }
+            let _ = batch.finish().map_err(EmbedError::Sys)?;
+        }
 
         // 4. Populate static pointer words.
         for i in 0..view.static_count() {
@@ -983,21 +1008,13 @@ impl EmbeddedRuntime {
             by_symbol.insert(entry.symbol, slot);
         }
 
-        // Only copied executable pages need icache maintenance.
-        if !dirty.is_empty() {
-            let mut batch = driver.code_mut().begin_patch_batch();
-            for span in dirty {
-                batch.record_exec_range(span.start, span.len()).map_err(EmbedError::Sys)?;
-            }
-            let _ = batch.finish().map_err(EmbedError::Sys)?;
-        }
-
         Ok(Self {
             resources,
             shared,
             by_symbol,
             by_name: BTreeMap::new(),
             placed_slots,
+            spare_slots: 0,
             entry_slot: Some(Slot(0)),
             bzex_header: Some(view.header),
             next_txn: 1,
@@ -1022,9 +1039,7 @@ impl EmbeddedRuntime {
 
         if bytes.starts_with(&blaze_ids::extent::MANIFEST_MAGIC) {
             use blaze_ids::extent::{ExtentManifestMode, ManifestHeader};
-            if let Some(expected) = opts.expected_digest
-                && expected != root_id.0
-            {
+            if let Some(expected) = opts.expected_digest.filter(|&id| id != root_id.0) {
                 return Err(EmbedError::DigestMismatch {
                     what: "store BZEX01 root", expected, got: root_id.0,
                 });
@@ -1328,9 +1343,9 @@ impl EmbeddedRuntime {
                         });
                     }
                     #[cfg(target_arch = "aarch64")]
-                    if !code.len().is_multiple_of(4) {
+                    if align < 4 || !code.len().is_multiple_of(4) {
                         return Err(EmbedError::InvalidCodePayload {
-                            what: "AArch64 raw code length must be a multiple of 4 bytes",
+                            what: "AArch64 raw code alignment and length must be multiples of 4 bytes",
                         });
                     }
                     let got = blaze_blake3::hash(code);
@@ -1378,35 +1393,55 @@ impl EmbeddedRuntime {
             }
         }
 
-        // Phase 2: Resolve existing slots or declare new ones, load verified bytes into records.
+        // Assign one slot per symbol before declaring any. A failed edit leaves
+        // fully initialized, unpublished stubs that the next batch can reuse.
+        let driver = self.resources.driver.as_mut().expect("driver live");
+        let mut next = driver.declared_slots() - self.spare_slots;
         let mut target_slots = Vec::with_capacity(prepared.len());
-        let mut newly_declared = Vec::new();
+        let mut newly_declared = BTreeMap::new();
         for p in &prepared {
             let slot = if let Some(&existing) = self.by_symbol.get(&p.symbol) {
                 existing
             } else {
-                let driver = self.resources.driver.as_mut().expect("driver live");
-                let slot = driver.declare(1).map_err(EmbedError::Driver)?;
-                newly_declared.push((p.symbol, slot));
+                let slot = Slot(next);
+                if newly_declared.insert(p.symbol, slot).is_some() {
+                    return Err(EmbedError::InvalidCodePayload { what: "duplicate new symbol in reload" });
+                }
+                next = next.checked_add(1).ok_or(EmbedError::InvalidCodePayload {
+                    what: "reload exceeds slot numbering",
+                })?;
                 slot
             };
             target_slots.push(slot);
+        }
+        let declared = driver.declared_slots();
+        if next > declared {
+            if let Err(why) = driver.declare(next - declared) {
+                // Only a capacity refusal leaves the previous tail intact.
+                if driver.declared_slots() != declared {
+                    self.spare_slots = 0;
+                }
+                return Err(EmbedError::Driver(why));
+            }
+            self.spare_slots += next - declared;
         }
 
         // Populate verified payloads into `EmbedRecords`.
         {
             let records = self.records_mut();
-            for p in &prepared {
+            let staged = prepared.iter().try_for_each(|p| {
                 match items[p.item_index].payload {
-                    ReloadPayload::RawCode { id, code, .. } => {
-                        records.insert_raw(id, code)?;
-                    }
+                    ReloadPayload::RawCode { id, code, .. } => records.insert_raw(id, code),
                     ReloadPayload::LaunchRecord { id, bytes, .. } => {
                         records
                             .record(id, bytes)
-                            .map_err(|why| EmbedError::RecordDecode { why })?;
+                            .map_err(|why| EmbedError::RecordDecode { why })
                     }
                 }
+            });
+            if let Err(why) = staged {
+                records.release();
+                return Err(why);
             }
         }
 
@@ -1438,8 +1473,13 @@ impl EmbeddedRuntime {
             else {
                 return Err(EmbedError::UnsupportedFeature { what: "runtime already torn down" });
             };
+            records.logical_slots = next;
             let res = driver.edit(txn, &binds, together, records);
             records.release();
+            // A broken commit may already have published some of these slots.
+            if !matches!(&res, Err(EditError::Failed(_))) {
+                self.spare_slots = driver.declared_slots() - next;
+            }
             res.map_err(EmbedError::Edit)?
         };
 
@@ -1800,6 +1840,100 @@ mod tests {
     }
 
     #[test]
+    fn failed_data_reservation_stays_owned_until_teardown() {
+        let page = sys::page().expect("page");
+        let mut resources = RuntimeResources { driver: None, records: None, bzex_data: None };
+        assert!(resources.reserve_bzex_data(page, page + 1).is_err());
+        assert_eq!(resources.bzex_data.as_ref().expect("mapping retained").used(), 0);
+        resources.teardown();
+        assert!(resources.bzex_data.is_none());
+    }
+
+    #[test]
+    fn compact_reservations_reject_page_overflow() {
+        let mut opts = EmbedOpts::new(blaze_own::testing::heap().shared());
+        opts.area_bytes = u64::MAX;
+        assert!(matches!(EmbeddedRuntime::empty(opts), Err(EmbedError::Driver(_))));
+        opts.area_bytes = u64::MAX - (sys::page().expect("page") as u64 - 1);
+        assert!(matches!(EmbeddedRuntime::empty(opts), Err(EmbedError::Driver(_))));
+        #[cfg(unix)]
+        assert!(EmbedRecords::new(usize::MAX).ensure_loaded().is_err());
+    }
+
+    #[test]
+    fn refused_reloads_preserve_slot_capacity() {
+        let mut opts = EmbedOpts::new(blaze_own::testing::heap().shared());
+        opts.slots = 2;
+        opts.area_bytes = sys::page().expect("page") as u64;
+        let mut rt = EmbeddedRuntime::empty(opts).expect("empty");
+        let code = emit_ret_const(42);
+        let id = RecordId(blaze_blake3::hash(&code));
+        let a = ReloadItem::raw_code("a", id, &code, 16, Tier::Zero);
+        let b = ReloadItem::raw_code("b", id, &code, 16, Tier::Zero);
+        let c = ReloadItem::raw_code("c", id, &code, 16, Tier::Zero);
+        assert!(matches!(
+            rt.reload_records(&[a, a], ReloadMode::Independent),
+            Err(EmbedError::InvalidCodePayload { .. })
+        ));
+        assert!(matches!(
+            rt.reload_records(&[a, b, c], ReloadMode::Independent),
+            Err(EmbedError::Driver(_))
+        ));
+        let large = vec![0u8; opts.area_bytes as usize];
+        let large_id = RecordId(blaze_blake3::hash(&large));
+        let too_big = ReloadItem::raw_code("large", large_id, &large, 16, Tier::Zero);
+        assert!(matches!(
+            rt.reload_records(&[a, too_big], ReloadMode::Independent),
+            Err(EmbedError::Edit(EditError::Failed(_)))
+        ));
+        assert_eq!(rt.symbol_count(), 0);
+        assert!(rt.records_mut().raw_code.is_empty());
+        #[cfg(unix)]
+        {
+            let record = Record {
+                #[cfg(target_arch = "aarch64")]
+                arch: Arch::Aarch64,
+                #[cfg(target_arch = "x86_64")]
+                arch: Arch::X86_64,
+                name: "caller",
+                what: What::Code,
+                bytes: &code,
+                size: code.len() as u64,
+                align: 16,
+                places: List::of(&[blaze_launch::record::Place::Function]),
+                data: List::of(&[]),
+                fixups: List::of(&[]),
+                unwind: None,
+            };
+            let mut bytes = Vec::new();
+            record.encode(&mut bytes);
+            let id = RecordId(blaze_blake3::hash(&bytes));
+            let caller = ReloadItem::launch_record("caller", id, &bytes, &[1], Tier::Zero);
+            rt.records_mut().data_bytes = usize::MAX;
+            assert!(matches!(
+                rt.reload_records(&[a, caller], ReloadMode::Independent),
+                Err(EmbedError::RecordDecode { .. })
+            ));
+            assert!(rt.records_mut().raw_code.is_empty());
+            rt.records_mut().data_bytes = opts.data_bytes;
+            assert!(matches!(
+                rt.reload_records(&[caller], ReloadMode::Independent),
+                Err(EmbedError::Edit(EditError::Failed(drive::Error::Record { why, .. })))
+                    if why.contains("names slot 1")
+            ));
+        }
+        #[cfg(target_arch = "aarch64")]
+        assert!(matches!(
+            rt.reload_records(&[ReloadItem::raw_code("a", id, &code, 2, Tier::Zero)], ReloadMode::Independent),
+            Err(EmbedError::InvalidCodePayload { .. })
+        ));
+        rt.reload_records(&[b], ReloadMode::Independent).expect("reuse first stub");
+        rt.reload_records(&[c], ReloadMode::Independent).expect("reuse remaining stub");
+        assert_eq!(rt.lookup_symbol("b").expect("b").slot(), Slot(0));
+        assert_eq!(rt.lookup_symbol("c").expect("c").slot(), Slot(1));
+    }
+
+    #[test]
     fn bzex_load_call_i64_call_bytes_atomic_hotswap_and_clean_drop() {
         let host_bias_fn: extern "C" fn() -> i64 = test_host_bias;
         let host_entries = [("host_bias", host_bias_fn as usize as u64)];
@@ -1890,6 +2024,9 @@ mod tests {
         #[cfg(target_arch = "x86_64")]
         let arch = Arch::X86_64;
         let code_bytes = emit_ret_const(77);
+        // End the record exactly at the next 8-byte boundary on both architectures.
+        #[cfg(target_arch = "x86_64")]
+        let code_bytes = [code_bytes.as_slice(), &[0x90, 0x90]].concat();
         let rec = Record {
             arch,
             name: "store_fn",
@@ -1941,9 +2078,16 @@ mod tests {
         // 2. Load raw `CodeRecord` from store & invoke.
         #[cfg(unix)]
         {
-            let rt_rec = EmbeddedRuntime::from_store(&store, rec_id, &NoExternalResolver, opts)
+            let mut rt_rec = EmbeddedRuntime::from_store(&store, rec_id, &NoExternalResolver, opts)
                 .expect("from_store CodeRecord");
             assert_eq!(rt_rec.call_i64("store_fn", &[]).expect("call store_fn"), 77);
+            let raw = emit_ret_const(88);
+            let raw_id = RecordId(blaze_blake3::hash(&raw));
+            let item = ReloadItem::raw_code("adjacent", raw_id, &raw, 8, Tier::Zero);
+            rt_rec.reload_records(&[item], ReloadMode::Independent).expect("adjacent raw body");
+            let start = rt_rec.shared.target(Slot(0)).expect("record body");
+            assert_eq!(rt_rec.shared.target(Slot(1)), Some(start + code_bytes.len()));
+            assert_eq!(rt_rec.call_i64("adjacent", &[]).expect("call adjacent"), 88);
             drop(rt_rec);
         }
 

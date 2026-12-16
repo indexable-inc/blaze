@@ -262,6 +262,43 @@ fn a_thread_behind_a_freed_body_is_refused() {
 }
 
 #[test]
+fn late_threads_hold_only_bodies_retired_after_their_epoch() {
+    with_brand(|brand| {
+        let raw = blaze_own::testing::heap().alloc();
+        let alloc = BrandedAlloc::new(raw, brand);
+        let mut core = LinearGuard::new(Slots::new(1, 8, &alloc).expect("table"), |c| c.free(&alloc));
+        let mut out = GuardedVec::new_in(raw);
+        for n in 0..128 {
+            core.thread_began(ThreadId(n), 0, &alloc).expect("begin");
+        }
+        for n in 0..4 {
+            core.publish(SlotId(0), Tier::Fast, CodeRef(key(n)), &alloc, &mut out).expect("publish");
+        }
+        let late = ThreadId(128);
+        core.thread_began(late, 1, &alloc).expect("late registration");
+        for n in 0..128 {
+            if n % 2 == 0 {
+                core.thread_ended(ThreadId(n)).expect("end");
+            } else {
+                core.report(ThreadId(n), 3, &[], true).expect("clear");
+            }
+        }
+        out.clear();
+        assert_eq!(core.collect(&alloc, &mut out), 1);
+        assert_eq!(out.as_slice(), &[Write::Free { body: Body(0) }]);
+        core.report(late, 3, &[], false).expect("incomplete");
+        assert_eq!(core.collect(&alloc, &mut out), 0);
+        core.report(late, 2, &[], true).expect("through epoch two");
+        assert_eq!(core.collect(&alloc, &mut out), 1);
+        core.thread_ended(late).expect("end late thread");
+        assert_eq!(core.collect(&alloc, &mut out), 1);
+        assert_eq!(out.as_slice(), &[
+            Write::Free { body: Body(0) }, Write::Free { body: Body(1) }, Write::Free { body: Body(2) },
+        ]);
+    });
+}
+
+#[test]
 fn collecting_interleaved_batches_preserves_the_survivors_stamp_order() {
     with_brand(|brand| {
         let raw = blaze_own::testing::heap().alloc();

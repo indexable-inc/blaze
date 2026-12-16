@@ -71,8 +71,8 @@ pub struct Loaded {
     data: Data,
     /// Where each datum placed so far is, by its id.
     placed: BTreeMap<[u8; 32], u64>,
-    /// By number: `None` until defined.
-    statics: Vec<Option<Static>>,
+    /// Wire numbers may be sparse. Allocate only for definitions received.
+    statics: BTreeMap<u32, Static>,
     /// The outside symbols asked for so far: the address, or `None` for one that is not in
     /// the process.
     externs: BTreeMap<Box<str>, Option<u64>>,
@@ -112,7 +112,7 @@ impl Loaded {
             held: BTreeMap::new(),
             data,
             placed: BTreeMap::new(),
-            statics: Vec::new(), // alloc: the launcher's tables, for the life of the process
+            statics: BTreeMap::new(),
             externs: BTreeMap::new(),
             thread_locals: 0,
             bodies: BTreeMap::new(),
@@ -133,9 +133,7 @@ impl Loaded {
     /// live pointers into any code or data managed by this `Loaded` instance.
     pub(crate) unsafe fn release(mut self) {
         for (_, body) in core::mem::take(&mut self.bodies) {
-            if let Some((entry, fde)) = body.frame
-                && body.registered
-            {
+            if let (Some((entry, fde)), true) = (body.frame, body.registered) {
                 // SAFETY: each registered entry was registered once in `placed` and is
                 // deregistered once here while zero threads can unwind through it.
                 unsafe { unwind::deregister(entry, fde) };
@@ -179,7 +177,7 @@ impl Loaded {
         record: &Record<'_>,
         refs: wire::List<'_, u32>,
         place: Place,
-        statics: &[Option<Static>],
+        statics: &BTreeMap<u32, Static>,
         externs: &mut BTreeMap<Box<str>, Option<u64>>,
     ) -> Result<Vec<Bound>, String> {
         if refs.len() != record.numbered() {
@@ -202,7 +200,7 @@ impl Loaded {
                     let slot = Slot(number());
                     match (place.word(slot), place.thunk(slot)) {
                         (Some(word), Some(thunk)) => Bound::Function { word, thunk },
-                        _ => {
+                        (None, _) | (Some(_), None) => {
                             // alloc: an error
                             return Err(format!(
                                 "`{}` names slot {}, and {} are declared",
@@ -213,7 +211,7 @@ impl Loaded {
                 }
                 Named::Static => {
                     let number = number();
-                    match statics.get(number as usize).copied().flatten() {
+                    match statics.get(&number).copied() {
                         Some(Static::At(address)) => Bound::At(address),
                         #[cfg(target_arch = "aarch64")]
                         Some(Static::Tls(var)) => {
@@ -302,6 +300,31 @@ fn own(name: &str) -> Option<u64> {
     crate::signals::own(name, crate::signals::Path::Launcher)
 }
 
+/// Image decoding bounds the FDE header only. Before handing a rebased entry to
+/// the system unwinder, check the extent and links written by frame::write_entry.
+fn image_frame(data: &[u8], entry: usize, fde: usize, start: u64, len: u64) -> Option<()> {
+    let bytes = data.get(entry..)?;
+    let word = |bytes: &[u8]| Some(u32::from_le_bytes(*bytes.first_chunk::<4>()?) as usize);
+    if entry % 8 != 0 || fde % 8 != 0 || fde < 24 || word(bytes)?.checked_add(4)? != fde
+        || word(bytes.get(4..)?)? != 0
+    {
+        return None;
+    }
+    let record = bytes.get(fde..)?;
+    let end = word(record)?.checked_add(4)?;
+    if end < 32 || end % 8 != 0 || word(record.get(end..)?)? != 0
+        || word(record.get(4..)?)? != fde.checked_add(4)?
+        || record.get(8..16)? != start.to_le_bytes()
+    {
+        return None;
+    }
+    let span = u64::from_le_bytes(*record.get(16..)?.first_chunk::<8>()?);
+    if span == 0 || span > len || start.checked_add(span).is_none() {
+        return None;
+    }
+    Some(())
+}
+
 impl Records for Loaded {
     fn record(&mut self, id: RecordId, bytes: &[u8]) -> Result<(), String> {
         let hash = blaze_blake3::hash(bytes);
@@ -327,19 +350,15 @@ impl Records for Loaded {
                 // alloc: an error
                 return Err(format!("static {} is defined by `{}`, a function's record", def.number, record.name));
             };
-            let number = def.number as usize;
-            if statics.get(number).is_some_and(Option::is_some) {
+            if statics.contains_key(&def.number) {
                 // alloc: an error
                 return Err(format!("static {} (`{}`) is defined twice", def.number, record.name));
-            }
-            if statics.len() <= number {
-                statics.resize(number + 1, None);
             }
             let (Ok(size), align) = (usize::try_from(record.size), record.align as usize) else {
                 // alloc: an error
                 return Err(format!("`{}` is {} bytes, past the address space", record.name, record.size));
             };
-            statics[number] = Some(match thread_local {
+            statics.insert(def.number, match thread_local {
                 false => {
                     let address = data
                         .reserve(size, align)
@@ -370,15 +389,19 @@ impl Records for Loaded {
             let record = Loaded::held(held, &def.record)?;
             let bounds = Loaded::bounds(&record, def.refs, place, statics, externs)?;
             let addresses = Loaded::data_of(&record, &bounds, data, placed, scratch)?;
-            place::place_static(&record, &bounds, &addresses, scratch)
-                .map_err(|why| format!("the static `{}`: {why}", record.name))?;
-            match statics[def.number as usize] {
+            // The decoder bounds fixups by the supplied bytes. An all-zero
+            // static has none and its mapping or TLS copy is already zeroed.
+            if !record.bytes.is_empty() {
+                place::place_static(&record, &bounds, &addresses, scratch)
+                    .map_err(|why| format!("the static `{}`: {why}", record.name))?;
+            }
+            match statics[&def.number] {
                 // Zeroes are what the mapping holds already.
-                Some(Static::At(address)) if !record.bytes.is_empty() => data
+                Static::At(address) if !record.bytes.is_empty() => data
                     .fill(address as usize, scratch)
                     .map_err(|why| format!("the static `{}`: {why}", record.name))?,
-                Some(Static::At(_)) | None => {}
-                Some(Static::Tls(var)) if !record.bytes.is_empty() => {
+                Static::At(_) => {}
+                Static::Tls(var) if !record.bytes.is_empty() => {
                     // alloc: a thread-local's initial bytes, leaked beside its `Var`
                     let init: &'static [u8] = Box::leak(scratch.clone().into_boxed_slice()); // clone: the bytes kept for the life of the process
                     // SAFETY: `var` is the `Var` leaked above for this static and not yet
@@ -387,7 +410,7 @@ impl Records for Loaded {
                     let var = unsafe { &mut *var.cast_mut() };
                     (var.init, var.init_len) = (init.as_ptr(), init.len());
                 }
-                Some(Static::Tls(_)) => {}
+                Static::Tls(_) => {}
             }
         }
         Ok(())
@@ -445,9 +468,7 @@ impl Records for Loaded {
             // alloc: an error
             return Err(format!("the code at {at:#x} was placed and no record was asked for it"));
         };
-        if let Some((entry, fde)) = body.frame
-            && !body.registered
-        {
+        if let (Some((entry, fde)), false) = (body.frame, body.registered) {
             // SAFETY: the entry's bytes are in the data mapping, which is never unmapped
             // and whose ranges are written once (`code` wrote these and nothing names them
             // but this); the function it describes was just written at the address it
@@ -463,7 +484,7 @@ impl Records for Loaded {
     }
 
     fn static_at(&self, number: u32) -> Option<usize> {
-        match self.statics.get(number as usize).copied().flatten() {
+        match self.statics.get(&number).copied() {
             Some(Static::At(address)) => Some(address as usize),
             Some(Static::Tls(_)) | None => None,
         }
@@ -531,19 +552,29 @@ impl Records for Loaded {
         let bases = Bases { code: place.words, data: base as u64, outside: &outside, tls_thunk, tls: &args };
         image.rebase(&bases).map_err(|why| why.to_string())?;
         data.fill(base, &image.data).map_err(|why| format!("the image's data: {why}"))?;
-        for of in &image.statics {
-            statics.push(match of {
-                None => None,
-                Some(StaticAt::Data(at)) => Some(Static::At(base as u64 + at)),
-                Some(StaticAt::Tls(var)) => Some(Static::Tls(vars[*var as usize])),
-            });
+        for (number, of) in image.statics.iter().enumerate() {
+            if let Some(of) = of {
+                let number = u32::try_from(number).map_err(|_| "image static number exceeds 32 bits")?;
+                statics.insert(number, match of {
+                    StaticAt::Data(at) => Static::At(base as u64 + at),
+                    StaticAt::Tls(var) => Static::Tls(vars[*var as usize]),
+                });
+            }
         }
         for (id, at) in &image.datums {
             placed.insert(*id, base as u64 + at);
         }
         for body in &image.bodies {
-            let frame = body.frame.map(|(entry, fde)| (base + entry as usize, fde as usize));
-            let at = area + body.at;
+            let at = area.checked_add(body.at)
+                .ok_or_else(|| format!("`{}`: image body address overflows", body.name))?;
+            let frame = match body.frame {
+                Some((entry, fde)) => {
+                    image_frame(&image.data, entry as usize, fde as usize, at, body.len)
+                        .ok_or_else(|| format!("`{}`: invalid unwind entry at {entry:#x} in the image", body.name))?;
+                    Some((base + entry as usize, fde as usize))
+                }
+                None => None,
+            };
             // Not on macOS: its standard library asks dyld's image list (`symbols`).
             #[cfg(target_os = "linux")]
             crate::symbols::add(place.words as usize, crate::drive::REACH as usize, at - place.words, body.len, &body.name);
@@ -563,10 +594,74 @@ impl Records for Loaded {
     }
 }
 
-#[cfg(all(test, target_os = "linux", target_env = "gnu"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn sparse_static_numbers_cost_one_entry_per_definition() {
+        let mut loaded = Loaded::new_with_data_bytes(crate::sys::page().expect("page")).expect("mapping");
+        let mut bytes = Vec::new();
+        Record {
+            arch: ARCH,
+            what: What::Static { mutable: false, thread_local: false },
+            align: 1,
+            size: 1,
+            bytes: &[42],
+            fixups: wire::List::of(&[]),
+            places: wire::List::of(&[]),
+            data: wire::List::of(&[]),
+            unwind: None,
+            name: "sparse",
+        }.encode(&mut bytes);
+        let record = RecordId(blaze_blake3::hash(&bytes));
+        loaded.record(record, &bytes).expect("record");
+        let def = wire::StaticDef { number: u32::MAX, record, refs: wire::List::of(&[]) };
+        let place = Place { at: 0, words: 0, thunks: 0, slots: 0 };
+        loaded.statics(core::slice::from_ref(&def), place).expect("definition");
+        assert_eq!(loaded.statics.len(), 1);
+        assert_eq!(loaded.static_at(0), None);
+        assert_eq!(loaded.static_at(u32::MAX), Some(loaded.data.base()));
+        assert!(loaded.statics(core::slice::from_ref(&def), place).is_err());
+        let mut zero = Record::decode(&bytes).expect("record");
+        zero.bytes = &[];
+        zero.size = 1024;
+        let mut zero_bytes = Vec::new();
+        zero.encode(&mut zero_bytes);
+        let id = RecordId(blaze_blake3::hash(&zero_bytes));
+        loaded.record(id, &zero_bytes).expect("zero record");
+        loaded.statics(&[wire::StaticDef { number: 1, record: id, ..def }], place).expect("zero static");
+        assert_eq!(loaded.scratch.as_slice(), &[42]);
+        // SAFETY: no code or pointers escaped the test.
+        unsafe { loaded.release() };
+    }
+
+    #[test]
+    fn image_frames_require_complete_linked_entries_and_a_terminator() {
+        let rows = blaze_launch::record::Unwind {
+            code_align: 1, data_align: -8, return_address: 16,
+            cie: &[], fde: &[], personality: None, lsda: None,
+        };
+        let mut data = Vec::new();
+        let fde = unwind::entry(&rows, 64, 4, None, None, &mut data).expect("entry");
+        assert_eq!(image_frame(&data, 0, fde, 64, 8), Some(()));
+        for end in 0..data.len() {
+            assert_eq!(image_frame(&data[..end], 0, fde, 64, 8), None);
+        }
+        assert_eq!(image_frame(&data, 0, fde, 72, 8), None);
+        assert_eq!(image_frame(&data, 0, fde, 64, 3), None);
+        data[fde + 16..fde + 24].fill(0);
+        assert_eq!(image_frame(&data, 0, fde, 64, 8), None);
+        data[fde + 16..fde + 24].copy_from_slice(&4u64.to_le_bytes());
+        let high = u64::MAX - 3;
+        data[fde + 8..fde + 16].copy_from_slice(&high.to_le_bytes());
+        assert_eq!(image_frame(&data, 0, fde, high, 4), None);
+        data[fde + 8..fde + 16].copy_from_slice(&64u64.to_le_bytes());
+        data[fde + 4] ^= 1;
+        assert_eq!(image_frame(&data, 0, fde, 64, 8), None);
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[test]
     fn loaded_outside_resolves_glibc_nonshared_symbols() {
         unsafe extern "C" {

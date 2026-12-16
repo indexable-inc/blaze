@@ -259,10 +259,8 @@ impl<'a> Resources<'a> {
         self.fd_count = self.fd_count.saturating_add(1);
         match fd_link(target) {
             FdLink::Socket(inode) => {
-                if let Ok(at) = sockets.binary_search_by_key(&inode, |&(of, _)| of)
-                    && let Some(&(_, socket)) = sockets.get(at)
-                {
-                    self.push_socket(socket);
+                if let Ok(at) = sockets.binary_search_by_key(&inode, |&(of, _)| of) {
+                    self.push_socket(sockets[at].1);
                 }
             }
             FdLink::Path(path) => self.push_file(path),

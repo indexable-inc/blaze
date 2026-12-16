@@ -1014,7 +1014,7 @@ mod tests {
                 loop {
                     match shared.wait() {
                         Event::Stop => break,
-                        _ => {}
+                        Event::Thread(_) | Event::Need { .. } | Event::Frame(_) | Event::Closed(_) | Event::Flush => {}
                     }
                 }
             });

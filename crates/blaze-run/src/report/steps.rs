@@ -78,7 +78,7 @@ impl<'r> Steps<'r> {
     pub const fn new(entered: &'r [&'r str], inside: Option<usize>) -> Result<Steps<'r>, StepsError> {
         match inside {
             Some(at) if at >= entered.len() => Err(StepsError::Inside { inside: at, entered: entered.len() }),
-            _ => Ok(Steps { entered, inside }),
+            Some(_) | None => Ok(Steps { entered, inside }),
         }
     }
 

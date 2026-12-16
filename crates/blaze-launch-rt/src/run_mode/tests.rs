@@ -29,6 +29,118 @@ const AREA: u64 = WORDS + 0x4000_0000;
 const F: Symbol = Symbol([1; 32]);
 const G: Symbol = Symbol([2; 32]);
 
+#[test]
+fn close_refuses_a_partial_frame_or_record_even_without_waiters() {
+    let alloc = Alloc::global();
+    let mut acts = guard(cap::Vec::new(), alloc);
+    let id = RecordId([7; 32]);
+    let mut wire = std::vec::Vec::new();
+    Down::Bytes { record: id, at: 0, total: 2, part: &[1] }.encode(1, &mut wire).unwrap();
+    let mut partial = RunMode::new(alloc);
+    let cut = wire.len() - 1;
+    partial.on(Event::Frame(&wire[..cut]), &mut acts).unwrap();
+    assert_eq!(partial.on(Event::Closed, &mut acts), Err(RunModeError::Wire(super::WireError::Short { at: cut })));
+
+    let mut mode = RunMode::new(alloc);
+    mode.on(Event::Frame(&wire), &mut acts).unwrap();
+    assert_eq!(mode.on(Event::Closed, &mut acts), Err(RunModeError::Sent {
+        record: id,
+        why: super::SentRefused::Partial { got: 1, total: 2 },
+    }));
+}
+
+#[test]
+fn slot_signature_replay_cannot_change_the_live_abi() {
+    let alloc = Alloc::global();
+    let mut acts = guard(cap::Vec::new(), alloc);
+    let mut mode = RunMode::new(alloc);
+    let slot = Slot(7);
+    let (local, _) = mode.declare_pair(WireSymbol(F.0), slot).unwrap();
+    let initial = super::FnSigHash([1; 32]);
+    let same = [super::SlotSig { slot, sig_hash: initial }; 2];
+    mode.down(Down::SlotSig { pairs: List::of(&same) }, &mut acts).unwrap();
+    let changed = [super::SlotSig { slot, sig_hash: super::FnSigHash([2; 32]) }];
+    assert!(matches!(
+        mode.down(Down::SlotSig { pairs: List::of(&changed) }, &mut acts),
+        Err(RunModeError::Wire(super::WireError::Range { .. }))
+    ));
+    assert_eq!(mode.sig_hash(local), Some(initial));
+}
+
+#[test]
+fn pending_statics_preserve_order_and_detect_duplicates_across_frames_after_growth() {
+    use blaze_launch::wire::data::Datum;
+    let alloc = Alloc::global();
+    let mut acts = guard(cap::Vec::new(), alloc);
+    let mut mode = RunMode::new(alloc);
+    let data: [Datum; 40] = core::array::from_fn(|i| {
+        let mut symbol = [0; 32];
+        symbol[31] = i as u8; // shared prefix forces collisions during growth
+        Datum { symbol: WireSymbol(symbol), record: RecordId([i as u8; 32]) }
+    });
+    mode.down(Down::Data { data: List::of(&data) }, &mut acts).unwrap();
+    for (i, row) in data.iter().enumerate() {
+        assert_eq!(mode.told.entries.get().0[i], (row.symbol.0, row.record));
+    }
+    assert_eq!(
+        mode.down(Down::Data { data: List::of(&data[39..]) }, &mut acts),
+        Err(RunModeError::StaticTwice { symbol: data[39].symbol })
+    );
+}
+
+#[test]
+fn promotion_clear_deduplicates_only_until_drain() {
+    let mut mode = RunMode::new(Alloc::global());
+    let slots = [Slot(64), Slot(63), Slot(super::MOST_SLOTS - 1), Slot(0)];
+    for _ in 0..2 {
+        for slot in slots {
+            mode.record_cleared_promote_slot(slot);
+            mode.record_cleared_promote_slot(slot);
+        }
+        let mut drained = std::vec::Vec::new();
+        mode.drain_cleared_promote_slots(|slot| drained.push(slot));
+        assert_eq!(drained.as_slice(), &slots);
+    }
+}
+
+#[test]
+fn osr_publishes_before_arming_and_forwards_the_arm_failure() {
+    use crate::poll::{OsrRegistry, PlacedRecords};
+
+    let registry = OsrRegistry::new();
+    let denied = crate::sys::SysError { call: "arm", errno: 13, at: 0, len: 4096 };
+    let result = RunMode::publish_osr(&registry, AREA, 2, AREA + 64, || {
+        assert_eq!(registry.variant(AREA, 2), Some(AREA + 64));
+        Err(denied)
+    });
+    assert_eq!(result, Err(RunModeError::Sys(denied)));
+    let refused = RunMode::publish_osr(&registry, AREA, 3, 0, || panic!("armed without a target"));
+    assert!(matches!(refused, Err(RunModeError::NotBuilt { .. })));
+}
+
+#[test]
+fn patch_cancels_queued_osr_before_copy_and_blocks_requests_for_retired_layout() {
+    let alloc = Alloc::global();
+    let mut mode = RunMode::new(alloc);
+    let mut acts = guard(cap::Vec::new(), alloc);
+    let mut writes = guard(cap::Vec::new(), alloc);
+    let mut memory = Sim::new(alloc);
+    let source = One { id: RecordId([1; 32]), bytes: guard(cap::Vec::new(), alloc) };
+    mode.enable_tier_up(1, 1);
+    assert!(!mode.notify_hot(SlotId(u32::MAX), &mut memory).unwrap());
+    let (local, _) = mode.declare_pair(WireSymbol(F.0), Slot(7)).unwrap();
+    assert!(!mode.request_osr(local, 0, 1, 1).unwrap());
+    mode.observe.publish(Slot(local.0), AREA, &mut writes);
+    with alloc = alloc { mode.fast_code_at.get_mut().0.push(AREA); }
+    assert!(mode.request_osr(local, 0, 1, 1).unwrap());
+    mode.queue_install_osr(local, 0, source.id, &[], &mut acts);
+    mode.observe.publish(Slot(local.0), AREA + 64, &mut writes);
+    assert!(!mode.request_osr(local, 0, 1, 1).unwrap());
+    mode.install_osr(local, 0, source.id, &source, &mut memory).unwrap();
+    assert!(mode.position_inputs.get().0.is_empty());
+    assert!(memory.log.is_empty());
+}
+
 pub(super) fn encoded_record<'a>(sealed: &Sealed<'_>) -> Guarded<'a, cap::Vec<u8>> using alloc: Alloc<'a> {
     guard(encoded(sealed, alloc).into_vec(), alloc)
 }

@@ -17,8 +17,8 @@
 //! ```
 //!
 //! An entry reads the flag once and jumps: a call resolves old or new at that load. It
-//! changes no register a call passes anything in: x16 on AArch64 (the register a call
-//! through a word already holds its target in), none on x86-64.
+//! changes no argument register: on AArch64 x17 holds the flag and x16 the target,
+//! on x86-64 no register changes.
 //!
 //! # The stubs (launcher.md, section 1)
 //!
@@ -84,19 +84,22 @@ mod encode {
 /// is set, else to `old`.
 #[cfg(target_arch = "aarch64")]
 pub fn gate_entry(at: u64, flag: u64, old: u64, new: u64) -> Result<[u8; 40], OutOfReach> {
+    use blaze_code::a64::{Reg, adr};
     use encode::{BR_X16, cbnz, ldr_literal};
 
-    let back = flag.wrapping_sub(at) as i64;
-    if back % 4 != 0 || !(-(1 << 20)..(1 << 20)).contains(&back) {
-        return Err(OutOfReach { what: "a gate entry's load of its flag", from: at, to: flag });
+    let far = OutOfReach { what: "a gate entry's load of its flag", from: at, to: flag };
+    if flag % GATE_ALIGN != 0 || at % GATE_ALIGN != 0 {
+        return Err(far);
     }
+    // Acquire the commit before any subsequent slot read in the new body. Keep
+    // the destination in x16, the register inspected by asynchronous stack walks.
     let code = [
-        ldr_literal(16, back), //  0: ldr  x16, flag
-        cbnz(16, 12),          //  4: cbnz x16, 16
-        ldr_literal(16, 16),   //  8: ldr  x16, old (at 24)
-        BR_X16,                // 12: br   x16
-        ldr_literal(16, 16),   // 16: ldr  x16, new (at 32)
-        BR_X16,                // 20: br   x16
+        adr(Reg::X17, at, flag).map_err(|_| far)?, //  0: adr  x17, flag
+        0xc8df_fe31,                                //  4: ldar x17, [x17]
+        ldr_literal(16, 24),                        //  8: ldr  x16, new (at 32)
+        cbnz(17, 8),                                // 12: cbnz x17, 20
+        ldr_literal(16, 8),                         // 16: ldr  x16, old (at 24)
+        BR_X16,                                     // 20: br   x16
     ];
     let mut bytes = [0; 40];
     for (index, word) in code.iter().enumerate() {
@@ -132,21 +135,25 @@ pub fn gate_entry(at: u64, flag: u64, old: u64, new: u64) -> Result<[u8; 40], Ou
 }
 
 /// The entry thunk at address `at` of the slot whose word is at `word`:
-/// `adrp x16, word; ldr x16, [x16, word's offset in its page]; br x16`.
+/// `adrp x16, word; add x16, x16, #lo12; ldar x16, [x16]; br x16`.
 #[cfg(target_arch = "aarch64")]
 pub fn thunk(at: u64, word: u64) -> Result<[u8; THUNK], OutOfReach> {
-    use blaze_code::a64::{adrp_to, lo12};
+    use blaze_code::a64::{add_lo12, adrp_to};
     use encode::BR_X16;
 
-    /// `adrp x16, 0` and `ldr x16, [x16, #0]`, whose fields blaze-code's one encoders fill.
+    /// `adrp x16, 0`.
     const ADRP_X16: u32 = 0x9000_0010;
-    const LDR_X16_X16: u32 = 0xf940_0210;
+    const ADD_X16_X16: u32 = 0x9100_0210;
+    const LDAR_X16_X16: u32 = 0xc8df_fe10;
     let far = OutOfReach { what: "an entry thunk's load of its word", from: at, to: word };
+    if word % 8 != 0 || at % 4 != 0 {
+        return Err(far);
+    }
     // The page: refused past 4 GiB of pages by the encoder itself, whoever calls it.
     let page = adrp_to(ADRP_X16, at, word).map_err(|_| far)?;
-    // The 8-byte load's offset in the page: refused unless the word is 8-aligned.
-    let load = lo12(LDR_X16_X16, word, 3).ok_or(far)?;
-    let code = [page, load, BR_X16, 0];
+    // LDAR pairs with the slot publication and has no immediate offset.
+    let address = add_lo12(ADD_X16_X16, word);
+    let code = [page, address, LDAR_X16_X16, BR_X16];
     let mut bytes = [0; THUNK];
     for (index, instruction) in code.iter().enumerate() {
         bytes[index * 4..index * 4 + 4].copy_from_slice(&instruction.to_le_bytes());
@@ -282,10 +289,32 @@ pub unsafe extern "C" fn resolver() {
         "ldp x0, x1, [sp, #16]",
         "ldp x29, x30, [sp], #224",
         // The call again, as every call is made: load the word, jump.
-        "ldr x16, [x17]",
+        "ldar x16, [x17]",
         "br x16",
         resolve = sym crate::table::resolve,
     )
+}
+
+#[cfg(all(test, target_arch = "aarch64"))]
+#[test]
+fn slot_and_commit_loads_acquire_the_published_target() {
+    use blaze_code::a64::{adr_target, adrp_add_target, read32};
+
+    let code = thunk(0x4000, 0x1ff8).expect("aligned slot");
+    assert_eq!(read32(&code, 4), 0x913f_e210); // add x16, x16, #0xff8
+    assert_eq!(adrp_add_target(read32(&code, 0), read32(&code, 4), 0x4000), Some(0x1ff8));
+    assert_eq!(read32(&code, 8), 0xc8df_fe10); // ldar x16, [x16]
+    assert_eq!(read32(&code, 12), encode::BR_X16);
+    assert!(thunk(0x4000, 0x1ffc).is_err());
+
+    let gate = gate_entry(0x4000, 0x3ff8, 8, 16).expect("aligned gate");
+    assert_eq!(adr_target(read32(&gate, 0), 0x4000), Some(0x3ff8));
+    assert_eq!(read32(&gate, 4), 0xc8df_fe31); // ldar x17, [x17]
+    assert_eq!(read32(&gate, 8), 0x5800_00d0); // ldr x16, .+24
+    assert_eq!(read32(&gate, 12), 0xb500_0051); // cbnz x17, .+8
+    assert_eq!(read32(&gate, 16), 0x5800_0050); // ldr x16, .+8
+    assert_eq!(read32(&gate, 20), encode::BR_X16);
+    assert!(gate_entry(0x4000, 0x3ffc, 8, 16).is_err());
 }
 
 #[cfg(all(test, target_arch = "aarch64"))]

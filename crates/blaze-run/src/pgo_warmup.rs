@@ -98,7 +98,15 @@ fn plan_pgo_warmup_impl<'a>(
         return GuardedVec::new();
     }
 
-    let mut out = GuardedVec::with_capacity(weights.len().min(budget.max_jobs));
+    // Every k arrivals, keep just the best k. A discarded candidate can never
+    // re-enter that prefix. Linear partitions cost O(n) in total and only
+    // the final k rows need sorting.
+    let k = if ignore_cap { weights.len() } else { budget.max_jobs };
+    let batch = k.saturating_mul(2);
+    let rank = |a: &WarmupCandidate, b: &WarmupCandidate| {
+        b.weight.cmp(&a.weight).then_with(|| a.symbol.cmp(&b.symbol))
+    };
+    let mut out = GuardedVec::with_capacity(weights.len().min(k));
     for &(symbol, weight) in weights {
         if weight < budget.min_weight || already_placed(&symbol) {
             continue;
@@ -108,10 +116,16 @@ fn plan_pgo_warmup_impl<'a>(
             weight,
             want_opt: weight >= budget.opt_threshold,
         });
+        if out.len() == batch {
+            if !drop_sort {
+                out.as_mut_slice().select_nth_unstable_by(k, rank);
+            }
+            out.truncate(k);
+        }
     }
 
     if !drop_sort {
-        out.sort_unstable_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.symbol.cmp(&b.symbol)));
+        out.sort_unstable_by(rank);
     }
     if !ignore_cap {
         out.truncate(budget.max_jobs);
@@ -333,6 +347,20 @@ mod tests {
         let zero_budget = WarmupBudget { max_jobs: 0, ..budget };
         let got_zero = plan_pgo_warmup(&weights, &|_| false, zero_budget, alloc);
         assert!(got_zero.is_empty());
+    }
+
+    #[test]
+    fn warmup_retains_only_two_batches_even_when_the_hottest_arrive_last() {
+        let weights: std::vec::Vec<_> = (0..4096u64).map(|weight| (sym(0), weight)).collect();
+        let budget = WarmupBudget { max_jobs: 8, max_frontier_steps: 8, min_weight: 0, opt_threshold: 4092 };
+        let counting = blaze_own::testing::Counting::new(blaze_own::testing::heap().alloc());
+        let erased = blaze_own::Erased::new(&counting);
+        {
+            let got = plan_pgo_warmup(&weights, &|_| false, budget, erased.handle());
+            assert_eq!(got.as_slice(), reference_plan(&weights, &BTreeSet::new(), budget).as_slice());
+            assert!(counting.live_bytes() <= 2 * budget.max_jobs * core::mem::size_of::<WarmupCandidate>());
+        }
+        counting.assert_empty();
     }
 
     #[test]

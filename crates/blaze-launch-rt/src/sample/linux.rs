@@ -22,7 +22,7 @@
 use core::alloc::Allocator;
 use core::ffi::{c_int, c_void};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use blaze_sys::{Errno, Timespec};
 use blaze_sys::linux::sample::{TimerId, timer_create_thread_cpu, timer_delete, timer_settime};
@@ -51,6 +51,22 @@ fn encode_timer(timer: TimerId) -> u64 {
 /// with the handler `on_tick::<A>` of the same `A`.
 static STARTED: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 
+// Reserve installation without exposing a table to either registration or the handler.
+// A Table contains u64 atomics, so this unaligned sentinel cannot name one.
+const INSTALLING: *mut () = ptr::without_provenance_mut(1);
+
+fn install(
+    started: &AtomicPtr<()>,
+    table: *mut (),
+    set_action: impl FnOnce() -> Result<(), SampleError>,
+) -> Result<(), SampleError> {
+    started.compare_exchange(ptr::null_mut(), INSTALLING, Ordering::AcqRel, Ordering::Acquire)
+        .map_err(|_| SampleError::AlreadyStarted)?;
+    let result = set_action();
+    started.store(if result.is_ok() { table } else { ptr::null_mut() }, Ordering::Release);
+    result
+}
+
 struct Slot<A: Allocator> {
     phase: AtomicU32,
     /// The thread's kernel id (`gettid`), as the handler compares it.
@@ -61,6 +77,8 @@ struct Slot<A: Allocator> {
     high: AtomicU64,
     /// Ticks this thread may still take.
     budget: AtomicU64,
+    /// Brackets the final stop check, guest reads and ring publication.
+    capturing: AtomicBool,
     /// Ownership of one armed timer, or NO_TIMER.
     timer: AtomicU64,
     /// This thread's entries; its handler is the only producer.
@@ -70,6 +88,7 @@ struct Slot<A: Allocator> {
 /// The program threads' sampling state: a fixed table, each slot with its ring, allocated once.
 pub struct Table<A: Allocator> {
     slots: super::Slots<Slot<A>, A>,
+    cursor: AtomicUsize,
     code: CodeRange,
     plan: Plan,
     signal: c_int,
@@ -106,11 +125,12 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
                 low: AtomicU64::new(0),
                 high: AtomicU64::new(0),
                 budget: AtomicU64::new(0),
+                capturing: AtomicBool::new(false),
                 timer: AtomicU64::new(NO_TIMER),
                 ring: Ring::try_new_in(ring_capacity, alloc.clone())?,
             })
         })?;
-        Ok(Table { slots, code, plan, signal, stopped: AtomicBool::new(false) })
+        Ok(Table { slots, cursor: AtomicUsize::new(0), code, plan, signal, stopped: AtomicBool::new(false) })
     }
 
     /// Installs the handler for the table's signal and makes this the process's started table.
@@ -122,20 +142,19 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
             return Err(SampleError::SignalTaken { signal: self.signal });
         }
         let me = ptr::from_ref(self).cast_mut().cast::<()>();
-        if STARTED.compare_exchange(ptr::null_mut(), me, Ordering::AcqRel, Ordering::Acquire).is_err() {
-            return Err(SampleError::AlreadyStarted);
-        }
         let handler: extern "C" fn(c_int, *mut signal::siginfo_t, *mut c_void) = on_tick::<A>;
         let action = signal::sigaction {
             sa_sigaction: handler as usize,
             sa_flags: signal::SA_SIGINFO | signal::SA_RESTART | signal::SA_ONSTACK,
             ..signal::sigaction::DEFAULT
         };
-        // SAFETY: the process-lifetime three-argument handler is async-signal-safe on the
-        // interrupted thread's alternate stack. STARTED names a static table of the same A.
-        unsafe { signal::set_action(self.signal, &action) }
-            .map(|_| ())
-            .map_err(|error| SampleError::Kernel { call: "sigaction", code: i32::from(error.raw()), thread: u32::MAX })
+        install(&STARTED, me, || {
+            // SAFETY: the process-lifetime handler is async-signal-safe and ignores
+            // INSTALLING until the static table of the same A is published.
+            unsafe { signal::set_action(self.signal, &action) }
+                .map(|_| ())
+                .map_err(|error| SampleError::Kernel { call: "sigaction", code: i32::from(error.raw()), thread: u32::MAX })
+        })
     }
 
     /// Registers the calling thread, the runtime's thread `index`, and starts its CPU timer.
@@ -150,12 +169,9 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
         let (low, high) = crate::sys::stack()
             .map_err(|error| SampleError::Kernel { call: error.call, code: error.errno, thread: index })?;
         let tid = gettid();
-        let Some((at, slot)) = self
-            .slots
-            .iter()
-            .enumerate()
-            .find(|(_, slot)| slot.phase.compare_exchange(FREE, WRITING, Ordering::AcqRel, Ordering::Relaxed).is_ok())
-        else {
+        let Some((at, slot)) = super::claim_slot(&self.slots, &self.cursor, |slot| {
+            slot.phase.compare_exchange(FREE, WRITING, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+        }) else {
             return Err(SampleError::Full { capacity: self.slots.len() as u32 });
         };
         slot.tid.store(tid, Ordering::Relaxed);
@@ -235,6 +251,12 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
         for slot in self.slots.iter() {
             slot.budget.store(0, Ordering::Relaxed);
             let deleted = take_and_delete_with(slot, &delete);
+            // A handler which saw stopped=false inside capture_if_running has
+            // already raised this flag in the SeqCst order. Drain it before
+            // returning the code mappings and rings to the caller.
+            while slot.capturing.load(Ordering::SeqCst) {
+                core::hint::spin_loop();
+            }
             if first.is_ok() {
                 first = deleted;
             }
@@ -294,7 +316,7 @@ extern "C" fn on_tick<A: Allocator + Clone + Sync + 'static>(
 
 fn tick<A: Allocator + Clone + Sync + 'static>(info: *mut signal::siginfo_t, context: *mut c_void) {
     let started = STARTED.load(Ordering::Acquire);
-    if started.is_null() || info.is_null() || context.is_null() {
+    if started.is_null() || started == INSTALLING || info.is_null() || context.is_null() {
         return;
     }
     // SAFETY: `STARTED` is set only by `Table::<A>::start` from a `&'static Table<A>`, the same `A`
@@ -318,12 +340,22 @@ fn tick<A: Allocator + Clone + Sync + 'static>(info: *mut signal::siginfo_t, con
     if slot.budget.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| left.checked_sub(1)).is_err() {
         return;
     }
-    let regs = regs_of(context.cast_const().cast::<signal::ucontext_t>());
-    let bounds = Bounds { low: slot.low.load(Ordering::Relaxed), high: slot.high.load(Ordering::Relaxed) };
-    let thread = slot.index.load(Ordering::Relaxed);
-    // `capture` reads only checked addresses of this thread's own stack and placed code; `push`
-    // only atomics: neither locks, allocates nor panics.
-    slot.ring.push(capture(regs, bounds, table.code, thread, &Direct));
+    capture_if_running(&table.stopped, &slot.capturing, || {
+        let regs = regs_of(context.cast_const().cast::<signal::ucontext_t>());
+        let bounds = Bounds { low: slot.low.load(Ordering::Relaxed), high: slot.high.load(Ordering::Relaxed) };
+        let thread = slot.index.load(Ordering::Relaxed);
+        slot.ring.push(capture(regs, bounds, table.code, thread, &Direct));
+    });
+}
+
+fn capture_if_running(stopped: &AtomicBool, capturing: &AtomicBool, take: impl FnOnce()) {
+    // The timer targets its owning thread and the kernel blocks this signal
+    // during the handler. Only this handler can set the slot's flag.
+    capturing.store(true, Ordering::SeqCst);
+    if !stopped.load(Ordering::SeqCst) {
+        take();
+    }
+    capturing.store(false, Ordering::SeqCst);
 }
 
 /// The interrupted registers.
@@ -348,7 +380,7 @@ fn regs_of(context: *const signal::ucontext_t) -> Regs {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(blaze_check)))]
 mod timer_tests {
     use core::cell::Cell;
     use std::alloc::Global;
@@ -358,6 +390,41 @@ mod timer_tests {
     fn table() -> Table<Global> {
         let plan = Plan { period_ns: 10, deadline_ns: 100, max_samples: 10 };
         Table::try_new_in(1, 1, CodeRange::default(), plan, signal::SIGPROF, Global).expect("one slot")
+    }
+
+    #[test]
+    fn failed_signal_install_never_exposes_table_and_allows_retry() {
+        let started = AtomicPtr::new(ptr::null_mut());
+        let table = table();
+        let me = ptr::from_ref(&table).cast_mut().cast::<()>();
+        let failure = SampleError::Kernel { call: "sigaction", code: 22, thread: u32::MAX };
+        assert_eq!(install(&started, me, || {
+            assert_eq!(started.load(Ordering::Acquire), INSTALLING);
+            assert_eq!(install(&started, me, || Ok(())), Err(SampleError::AlreadyStarted));
+            Err(failure)
+        }), Err(failure));
+        assert!(started.load(Ordering::Acquire).is_null());
+        install(&started, me, || Ok(())).expect("retry");
+        assert_eq!(started.load(Ordering::Acquire), me);
+    }
+
+    #[test]
+    fn stop_drains_admitted_capture_and_rejects_late_ticks() {
+        let table = table();
+        let slot = table.slots.get(0).expect("slot");
+        std::thread::scope(|scope| {
+            capture_if_running(&table.stopped, &slot.capturing, || {
+                scope.spawn(|| {
+                    table.stop().expect("stop");
+                    assert!(!slot.capturing.load(Ordering::SeqCst));
+                });
+                while !table.stopped.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                assert!(slot.capturing.load(Ordering::SeqCst));
+            });
+        });
+        capture_if_running(&table.stopped, &slot.capturing, || panic!("capture after stop"));
     }
 
     #[test]

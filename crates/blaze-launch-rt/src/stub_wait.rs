@@ -213,6 +213,19 @@ struct Cell {
     row: AtomicU32,
 }
 
+impl Cell {
+    // A different row may have freed this cell. Acquiring our row does not
+    // order that pop, so a stale lap alone cannot prove the ring full.
+    // An RMW reads the immediate predecessor in modification order.
+    fn confirm_sequence(&self, pos: u64, observed: u64) -> u64 {
+        if observed < pos {
+            self.seq.fetch_add(0, Ordering::Acquire)
+        } else {
+            observed
+        }
+    }
+}
+
 /// A fixed-capacity lock-free queue of row indices: any thread pushes, the control thread
 /// pops (any number may: a pop claims its position by compare-and-swap). No allocation: its
 /// cells are in the [`Waiters`]' mapping.
@@ -248,7 +261,7 @@ impl Ring {
         let mut pos = self.tail.load(Ordering::Relaxed);
         for _ in 0..RACES {
             let cell = self.cell(pos);
-            let seq = cell.seq.load(Ordering::Acquire);
+            let seq = cell.confirm_sequence(pos, cell.seq.load(Ordering::Acquire));
             match (seq as i64).wrapping_sub(pos as i64) {
                 0 => match self.tail.compare_exchange_weak(pos, pos + 1, Ordering::Relaxed, Ordering::Relaxed) {
                     Ok(_) => {
@@ -392,6 +405,7 @@ pub(crate) enum Plant {
 /// The rows and the ring: see the module's documentation.
 pub struct Waiters {
     rows: &'static [Row],
+    next_probe: AtomicU32,
     ring: Ring,
 }
 
@@ -458,7 +472,11 @@ impl Waiters {
         let (rows, cells) = unsafe {
             (core::slice::from_raw_parts(rows, count), core::slice::from_raw_parts(cells.cast_const(), count))
         };
-        Ok(Waiters { rows, ring: Ring { cells, head: AtomicU64::new(0), tail: AtomicU64::new(0) } })
+        Ok(Waiters {
+            rows,
+            next_probe: AtomicU32::new(0),
+            ring: Ring { cells, head: AtomicU64::new(0), tail: AtomicU64::new(0) },
+        })
     }
 
     /// How many rows there are: `most_waiters`.
@@ -481,7 +499,11 @@ impl Waiters {
     /// [`Waiters::claim`], with `plant` for the model test's control.
     pub(crate) fn claim_with(&self, slot: u32, thread: u64, plant: Plant) -> Result<u32, Full> {
         let full = Full { slot, most: self.most() };
-        for (index, row) in self.rows.iter().enumerate() {
+        // Spread a burst across distinct cache lines instead of contending on
+        // every occupied prefix. The ticket is only a hint, even when it wraps.
+        let start = self.next_probe.fetch_add(1, Ordering::Relaxed) as usize % self.rows.len();
+        for index in (start..self.rows.len()).chain(0..start) {
+            let row = &self.rows[index];
             // Acquire: the row's last holder released it after reading its answer.
             if row.state.compare_exchange(FREE, WAITING, Ordering::Acquire, Ordering::Relaxed).is_err() {
                 continue;
@@ -505,7 +527,11 @@ impl Waiters {
             // "Capacity" proves: as full as no free row, and named the same way.
             return match pushed {
                 Ok(()) => Ok(index),
-                Err(RingRefused) => Err(full),
+                Err(RingRefused) => {
+                    // No index was published, so only this claimer can see the row.
+                    row.state.store(FREE, Ordering::Release);
+                    Err(full)
+                }
             };
         }
         Err(full)

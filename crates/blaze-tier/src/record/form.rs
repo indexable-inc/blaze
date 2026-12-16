@@ -220,7 +220,7 @@ pub enum FormError {
     LoopsUnsorted { at: u32 },
     /// The loop header at `at` is not inside the code.
     LoopOutside { at: u32 },
-    /// Loop header `header`'s live range runs past the live values.
+    /// Loop header `header`'s live range runs past the list or a nonempty range starts out of order.
     LiveRange { header: u32 },
     /// Loop header `header`'s live values are not sorted by value, each once.
     LiveUnsorted { header: u32 },
@@ -246,7 +246,7 @@ pub enum FormError {
     ReadsUnsorted { row: u32 },
     /// Name `row` is not after the name before it by symbol.
     NamesUnsorted { row: u32 },
-    /// The name of `symbol` is past the text or not UTF-8.
+    /// The name of `symbol` is out of bounds, invalid as a UTF-8 C name, or conflicts with a duplicate.
     NameText { symbol: Symbol },
     /// A name is kept for `symbol` and no outside target is it.
     NameUnused { symbol: Symbol },
@@ -286,7 +286,7 @@ pub enum FormError {
     TrapOutside { at: u32 },
     /// The trap row at `at` names site byte `u32::MAX`, the form's word for no site.
     TrapSite { at: u32 },
-    /// The trap row at `at` says register `x{reg}` holds the switched value, past `x30`.
+    /// The trap row at `at` names a register outside the target's general registers.
     HeldReg { at: u32, reg: u8 },
     /// The trap row at `at`'s subject keeps a nonzero discriminant past its count (one form:
     /// rule 25).
@@ -341,7 +341,7 @@ impl fmt::Display for FormError {
             FormError::Unwind(error) => write!(f, "{error}"),
             FormError::LoopsUnsorted { at } => write!(f, "a code record's loop header at {at} is not after the one before it {rule}"),
             FormError::LoopOutside { at } => write!(f, "a code record's loop header at {at} is not inside its code {rule}"),
-            FormError::LiveRange { header } => write!(f, "a code record's loop header {header} has live values past the list {rule}"),
+            FormError::LiveRange { header } => write!(f, "a code record's loop header {header} has an out-of-bounds or out-of-order live range {rule}"),
             FormError::LiveUnsorted { header } => {
                 write!(f, "a code record's loop header {header} has live values not sorted by value, each once {rule}")
             }
@@ -360,7 +360,7 @@ impl fmt::Display for FormError {
             FormError::PositionSpan { at } => write!(f, "a code record's position at {at} has a span that ends before it starts {rule}"),
             FormError::ReadsUnsorted { row } => write!(f, "a code record's read {row} is not after the one before it by fact {rule}"),
             FormError::NamesUnsorted { row } => write!(f, "a code record's name {row} is not after the one before it by symbol {rule}"),
-            FormError::NameText { symbol } => write!(f, "a code record's name of {symbol} is past its text or not UTF-8 {rule}"),
+            FormError::NameText { symbol } => write!(f, "a code record's name of {symbol} is out of bounds, invalid as a UTF-8 C name, or conflicts with a duplicate {rule}"),
             FormError::NameUnused { symbol } => write!(f, "a code record keeps a name for {symbol}, which no outside target is {rule}"),
             FormError::NameMissing { symbol } => write!(f, "a code record names the outside symbol {symbol} but keeps no name for it {rule}"),
             FormError::OtherForm { found, reads } => write!(
@@ -397,7 +397,7 @@ impl fmt::Display for FormError {
             FormError::TrapOutside { at } => write!(f, "a code record's trap row at {at} is not an instruction of its code {rule}"),
             FormError::TrapSite { at } => write!(f, "a code record's trap row at {at} names site {NO_SITE}, the form's word for no site {rule}"),
             FormError::HeldReg { at, reg } => {
-                write!(f, "a code record's trap row at {at} says register x{reg} holds the switched value, past x{MOST_HELD_REG} {rule}")
+                write!(f, "a code record's trap row at {at} names invalid general register {reg} for its architecture {rule}")
             }
             FormError::SubjectRest { at } => {
                 write!(f, "a code record's trap row at {at} keeps a nonzero discriminant past its subject's count {rule}")
@@ -427,8 +427,6 @@ pub struct Sealed<'a> {
     record: Emitted<'a>,
     /// The unwind frame's word (`Frame::word`), 0 for none: computed once by the seal.
     unwind_word: u32,
-    /// Header flags word (`0` for ARM64, [`FLAG_X86_64`] for variable-length x86-64).
-    flags: u32,
 }
 
 impl<'a> Sealed<'a> {
@@ -442,7 +440,7 @@ impl<'a> Sealed<'a> {
 
     /// Whether this sealed record carries [`FLAG_X86_64`] (variable-length x86-64 instructions).
     pub fn is_x86_64(&self) -> bool {
-        self.flags & FLAG_X86_64 != 0
+        self.record.is_x86_64
     }
 }
 
@@ -455,16 +453,18 @@ impl<'a> Sealed<'a> {
 /// rows, and traps; ARM64 records keep strict 4-byte alignment verification.
 pub fn seal<'a>(e: Emitted<'a>) -> Result<Sealed<'a>, FormError> {
     let is_x64 = e.is_x86_64 || e.relocs.iter().any(|r| matches!(r.kind, RelocKind::Pc32 | RelocKind::GotPc32));
-    with alloc = e.alloc { seal_with_flags(e, if is_x64 { FLAG_X86_64 } else { 0 }) }
+    with alloc = e.alloc { seal_for_arch(e, is_x64) }
 }
 
 /// Like [`seal`], explicitly marking a record as variable-length x86-64 ([`FLAG_X86_64`]) even
 /// when it contains zero relocations (e.g. a leaf function with `ud2` traps or loop headers).
 pub fn seal_x86_64<'a>(e: Emitted<'a>) -> Result<Sealed<'a>, FormError> {
-    with alloc = e.alloc { seal_with_flags(e, FLAG_X86_64) }
+    with alloc = e.alloc { seal_for_arch(e, true) }
 }
 
-fn seal_with_flags<'a>(mut e: Emitted<'a>, flags: u32) -> Result<Sealed<'a>, FormError> using alloc: Alloc<'a> {
+fn seal_for_arch<'a>(mut e: Emitted<'a>, is_x64: bool) -> Result<Sealed<'a>, FormError> using alloc: Alloc<'a> {
+    e.is_x86_64 = is_x64;
+    e.finish_emission()?;
     let lens = [
         e.code.len(),
         e.relro.len(),
@@ -557,17 +557,21 @@ fn seal_with_flags<'a>(mut e: Emitted<'a>, flags: u32) -> Result<Sealed<'a>, For
         if !used {
             continue;
         }
-        let start = usize::try_from(start).expect("name offset fits in usize");
-        let length = usize::try_from(len).expect("name length fits in usize");
-        let Some(bytes) = text.get(start..).and_then(|tail| tail.get(..length)) else {
-            return Err(FormError::NameText { symbol });
+        let name = |at: u32, len: u32| {
+            let error = FormError::NameText { symbol };
+            let start = usize::try_from(at).map_err(|_| error)?;
+            let length = usize::try_from(len).map_err(|_| error)?;
+            text.get(start..).and_then(|tail| tail.get(..length)).ok_or(error)
         };
-        let at = e.text.len();
-        if u32::try_from(at + bytes.len()).is_err() {
-            return Err(FormError::TooLarge { what: SECTION_NAME[TEXT] });
+        let bytes = name(start, len)?;
+        for &(_, other, size) in &group[1..] {
+            if (other, size) != (start, len) && name(other, size)? != bytes {
+                return Err(FormError::NameText { symbol });
+            }
         }
+        let (at, len) = declared::text_range(e.text.len(), bytes.len())?;
         e.text.extend_from_slice(bytes);
-        e.names.push((symbol, u32::try_from(at).expect("record index fits in u32"), len));
+        e.names.push((symbol, at, len));
     }
     drop(names);
     // The declared rows by symbol, equal rows merged, their names after the C names.
@@ -577,8 +581,8 @@ fn seal_with_flags<'a>(mut e: Emitted<'a>, flags: u32) -> Result<Sealed<'a>, For
         Some(frame) => frame.word().map_err(FormError::Unwind)?,
         None => 0,
     };
-    check(&Mem(&e, flags))?;
-    Ok(Sealed { record: e, unwind_word, flags })
+    check(&Mem(&e))?;
+    Ok(Sealed { record: e, unwind_word })
 }
 
 /// Owned encoding. Only the allocator, independent of the input record, must stay live.
@@ -681,7 +685,7 @@ pub fn encode(s: &Sealed<'_>, out: &mut impl RecordSink) {
         put32(out, u32::try_from(count).expect("section length fits in u32"));
     }
     // The flags, the alignments' word, the reserved word.
-    put32(out, s.flags);
+    put32(out, if s.is_x86_64() { FLAG_X86_64 } else { 0 });
     out.extend_from_slice(&[r.code_align, r.relro_align, 0, 0]);
     put32(out, 0);
     out.extend_from_slice(&r.code);
@@ -1034,7 +1038,8 @@ pub(super) fn is_import(kind: RelocKind) -> bool {
 }
 
 /// An encoded record read in place ([`read`]): every tag and every rule checked once, so the
-/// accessors index without checking again.
+/// accessors only need to check caller-supplied indices. Indexed accessors panic
+/// if the index is outside the corresponding section's row count.
 #[derive(Clone, Copy)]
 pub struct RecordView<'b> {
     bytes: &'b [u8],
@@ -1092,6 +1097,22 @@ mod verified_tests {
     fn fixture() -> RecordBytes<'static> {
         let alloc = blaze_own::testing::heap().alloc();
         encoded(&seal(every(alloc)).unwrap(), alloc)
+    }
+
+    #[test]
+    #[should_panic(expected = "record row index out of bounds")]
+    fn oversized_target_index_cannot_alias_row_zero() {
+        let bytes = fixture();
+        // Multiplying this index by the target stride (40) would wrap to zero.
+        let _ = read(bytes.as_slice()).unwrap().target(usize::MAX / 8 + 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "live range out of bounds")]
+    fn forged_header_cannot_extend_past_the_live_list() {
+        let bytes = fixture();
+        let view = read(bytes.as_slice()).unwrap();
+        let _ = view.live_of(super::LoopHeader { at: 0, first: u32::MAX, count: 1 });
     }
 
     #[test]
@@ -1270,6 +1291,7 @@ fn layout(bytes: &[u8]) -> Result<RecordView<'_>, FormError> {
     }
     let mut parts: [&[u8]; SECTIONS] = [&[]; SECTIONS];
     let counts = counts.map(|count| usize::try_from(count).expect("validated section count fits in usize"));
+    super::checked_target_count(counts[TARGETS])?;
     let mut at = HEAD;
     for (i, part) in parts.iter_mut().enumerate() {
         let used = counts[i] * ROW[i];
@@ -1409,6 +1431,7 @@ impl<'b> RecordView<'b> {
     }
 
     fn row_of(&self, section: usize, i: usize) -> &'b [u8] {
+        assert!(i < self.rows_of(section), "record row index out of bounds");
         let at = i * ROW[section];
         &self.parts[section][at..at + ROW[section]]
     }
@@ -1492,9 +1515,14 @@ impl<'b> RecordView<'b> {
     }
 
     /// Header `header`'s live values, in place: `live[first..first + count]` as indices.
+    ///
+    /// # Panics
+    /// Panics if the supplied header's range is outside this record's live values.
     pub fn live_of(&self, header: LoopHeader) -> core::ops::Range<usize> {
         let first = usize::try_from(header.first).expect("live index fits in usize");
-        first..first + usize::try_from(header.count).expect("live count fits in usize")
+        let count = usize::try_from(header.count).expect("live count fits in usize");
+        let end = first.checked_add(count).filter(|&end| end <= self.lives()).expect("live range out of bounds");
+        first..end
     }
 
     pub fn polls(&self) -> usize {
@@ -1549,7 +1577,7 @@ impl<'b> RecordView<'b> {
         let (_, at, len) = self.name_row(i);
         let start = usize::try_from(at).expect("name offset fits in usize");
         let len = usize::try_from(len).expect("name length fits in usize");
-        core::str::from_utf8(self.parts[TEXT].get(start..)?.get(..len)?).ok()
+        Some(core::str::from_utf8(&self.parts[TEXT][start..][..len]).expect("validated UTF-8 name"))
     }
 
     /// The count of declared instances (D106: what a walk follows from this record).
@@ -1746,11 +1774,11 @@ trait Rows {
 }
 
 /// A record in memory after the seal's sorting; every length fits a `u32` (checked first).
-struct Mem<'r, 'a>(&'r Emitted<'a>, u32);
+struct Mem<'r, 'a>(&'r Emitted<'a>);
 
 impl Rows for Mem<'_, '_> {
     fn is_x86_64(&self) -> bool {
-        self.1 & FLAG_X86_64 != 0
+        self.0.is_x86_64
     }
     fn code_len(&self) -> u32 {
         u32::try_from(self.0.code.len()).expect("section length fits in u32")
@@ -2062,6 +2090,105 @@ mod arch_reloc_tests {
             reject_retagged(kind, 0, FLAG_X86_64);
         }
     }
+
+    #[test]
+    fn live_ranges_share_sorted_prefixes_without_rescanning_or_skipping_the_boundary() {
+        use super::{Live, LoopHeader, Place, Reg};
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let make = |first, last| {
+                let mut e = Emitted::new_in(alloc);
+                e.code.extend_from_slice(&[0; 12]);
+                for value in [0, 1, 2, last] {
+                    e.live.push(Live { value, place: Place::Reg(Reg(9)) });
+                }
+                e.loops.push(LoopHeader { at: 0, first: 1, count: 2 });
+                e.loops.push(LoopHeader { at: 4, first: 1, count: 2 });
+                e.loops.push(LoopHeader { at: 8, first, count: 2 });
+                seal(e)
+            };
+            assert!(make(2, 3).is_ok());
+            assert_eq!(make(2, 2).err(), Some(FormError::LiveUnsorted { header: 2 }));
+            assert_eq!(make(0, 3).err(), Some(FormError::LiveRange { header: 2 }));
+
+            let mut e = Emitted::new_in(alloc);
+            e.code.extend_from_slice(&[0; 5]);
+            e.loops.push(LoopHeader { at: 4, first: 0, count: 0 });
+            assert_eq!(seal(e).err(), Some(FormError::LoopOutside { at: 4 }));
+        }
+    }
+
+    #[test]
+    fn register_numbers_must_exist_on_the_record_architecture() {
+        use super::{Held, Live, Place, Reg, TrapKind, TrapRow};
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            for (x64, reg) in [(false, 31), (false, 64), (true, 16), (true, 48)] {
+                let mut e = Emitted::new_in(alloc);
+                e.is_x86_64 = x64;
+                e.live.push(Live { value: 0, place: Place::Reg(Reg(reg)) });
+                assert_eq!(seal(e).err(), Some(FormError::Tag { section: "live values", row: 0, byte: reg }));
+            }
+            let mut e = Emitted::new_in(alloc);
+            e.is_x86_64 = true;
+            e.code.extend_from_slice(&[0x0f, 0x0b]);
+            e.traps.push(TrapRow { at: 0, kind: TrapKind::Intrinsic, site: None, held: Held::Reg(16), subject: None });
+            assert_eq!(seal(e).err(), Some(FormError::HeldReg { at: 0, reg: 16 }));
+        }
+    }
+
+    #[test]
+    fn both_landing_tables_require_whole_instructions_and_disjoint_ranges() {
+        use super::{Action, Frame, Row, UnwindError};
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let make = || {
+                let mut e = Emitted::new_in(alloc);
+                e.code.extend_from_slice(&[0; 17]);
+                e.unwind_frame = Some(Frame::PLAIN);
+                e
+            };
+            let row = Row { start: 8, len: 4, landing: 16, action: Action::Cleanup };
+            for raw in [true, false] {
+                let mut e = make();
+                if raw { e.pads.push(row.pad()); } else { e.unwind.push(row); }
+                assert!(matches!(seal(e), Err(FormError::Unwind(UnwindError::PadLanding { landing: 16, .. }))));
+            }
+            let mut e = make();
+            let pad = Row { landing: 12, ..row }.pad();
+            e.pads.push(pad);
+            e.pads.push(pad);
+            assert_eq!(seal(e).err(), Some(FormError::Unwind(UnwindError::PadsOverlap { start: 8 })));
+            let mut e = make();
+            e.pads.push(super::Pad { action: 99, ..pad });
+            assert_eq!(seal(e).err(), Some(FormError::Unwind(UnwindError::PadAction { start: 8, action: 99 })));
+        }
+    }
+
+    #[test]
+    fn c_names_reject_nul_and_prove_text_tiling_before_decoding() {
+        use super::{HEAD, NAMES, ROW, TARGETS};
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut e = Emitted::new_in(alloc);
+            e.outside("puts\0alias");
+            assert_eq!(seal(e).err(), Some(FormError::NameText { symbol: Symbol::of_name("puts\0alias") }));
+
+            let mut e = Emitted::new_in(alloc);
+            e.outside("puts");
+            e.outside("exit");
+            let mut bytes = encoded(&seal(e).unwrap(), alloc);
+            let raw = bytes.as_mut_slice();
+            let names = HEAD + 2 * ROW[TARGETS];
+            let offset = names + ROW[NAMES] + 32;
+            raw[offset..offset + 4].copy_from_slice(&0u32.to_le_bytes());
+            raw[names + 2 * ROW[NAMES]] = 255;
+            let body = raw.len() - DIGEST;
+            let sum = digest(&raw[..body]);
+            raw[body..].copy_from_slice(&sum);
+            assert_eq!(read(raw).err(), Some(FormError::TextLayout { section: "names", row: 1 }));
+        }
+    }
 }
 
 /// Every rule of the form (the module's documentation lists them), once, in one place: the seal
@@ -2186,21 +2313,35 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
             return Err(FormError::WordRelocOverlap { at: x.at });
         }
     }
-    for i in 0..r.pads() {
-        let pad = r.pad(i);
-        let past = u64::from(pad.start) + u64::from(pad.len);
-        if past > u64::from(code) || pad.landing >= code {
-            return Err(FormError::PadOutside { start: pad.start });
+    check_unwind(r, code, is_x64)?;
+    // Reg::hw masks to five bits. Reject aliases before a poll can read a
+    // different register, even for rows no header currently references.
+    for i in 0..r.lives() {
+        if let Place::Reg(Reg(reg)) = r.live(i).place {
+            let valid = match arch {
+                Arch::Arm64 => matches!(reg, 0..=30 | 32..=63),
+                Arch::X86_64 => matches!(reg, 0..=15 | 32..=47),
+            };
+            if !valid {
+                return Err(FormError::Tag {
+                    section: SECTION_NAME[LIVE],
+                    row: u32::try_from(i).expect("record index fits in u32"),
+                    byte: reg,
+                });
+            }
         }
     }
-    check_unwind(r, code, is_x64)?;
-    // The loop map.
+    // Emitters append lives in header order. Shared sorted slices are fine:
+    // with monotone starts, only the suffix beyond sorted_end needs checking,
+    // including the comparison across that boundary.
+    let mut last_start = 0usize;
+    let mut sorted_end = 0usize;
     for i in 0..r.loops() {
         let h = r.loop_header(i);
         if i > 0 && r.loop_header(i - 1).at >= h.at {
             return Err(FormError::LoopsUnsorted { at: h.at });
         }
-        if h.at >= code || (!is_x64 && h.at % INST != 0) {
+        if h.at >= code || (!is_x64 && (h.at % INST != 0 || code - h.at < INST)) {
             return Err(FormError::LoopOutside { at: h.at });
         }
         let from = u64::from(h.first);
@@ -2210,11 +2351,19 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
         }
         let from = usize::try_from(from).expect("validated live index fits in usize");
         let to = usize::try_from(to).expect("validated live end fits in usize");
-        for k in from + 1..to {
+        if from == to {
+            continue;
+        }
+        if from < last_start {
+            return Err(FormError::LiveRange { header: u32::try_from(i).expect("record index fits in u32") });
+        }
+        last_start = from;
+        for k in (from + 1).max(sorted_end)..to {
             if r.live(k - 1).value >= r.live(k).value {
                 return Err(FormError::LiveUnsorted { header: u32::try_from(i).expect("record index fits in u32") });
             }
         }
+        sorted_end = sorted_end.max(to);
     }
     for i in 0..r.polls() {
         let p = r.poll(i);
@@ -2269,7 +2418,8 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
     check_alignments(code_align, relro_align)?;
     check_traps(r, code, is_x64)?;
     check_slots(r)?;
-    check_names(r)?;
+    // Prove text tiling before walking the bytes of each C name. Otherwise
+    // many overlapping rows can force repeated scans of the entire text.
     declared::check(
         r.declared_rows(),
         |i| r.declared_row(i),
@@ -2278,7 +2428,8 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
         r.names(),
         |i| r.name_row(i),
         r.text().len(),
-    )
+    )?;
+    check_names(r)
 }
 
 fn check_alignments(code_align: u8, relro_align: u8) -> Result<(), FormError> {
@@ -2296,16 +2447,16 @@ fn check_alignments(code_align: u8, relro_align: u8) -> Result<(), FormError> {
 /// `INST` alignment and the minimum prologue is `push rbp; mov rbp, rsp` (4B) plus saved GPRs.
 fn check_unwind(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError> {
     let rows = r.unwind_rows();
-    let Some(frame) = r.frame_of_unwind() else {
-        return match rows {
-            0 => Ok(()),
-            n => Err(FormError::Unwind(UnwindError::PadsWithoutFrame { pads: u32::try_from(n).expect("record index fits in u32") })),
-        };
+    let prologue = match r.frame_of_unwind() {
+        Some(frame) => if is_x64 { frame.x64_prologue() } else { frame.prologue() },
+        None if rows == 0 => 0,
+        None => return Err(FormError::Unwind(UnwindError::PadsWithoutFrame {
+            pads: u32::try_from(rows).expect("record index fits in u32"),
+        })),
     };
-    let prologue = if is_x64 { frame.x64_prologue() } else { frame.prologue() };
-    let mut end = 0u64;
-    for i in 0..rows {
-        let row = r.unwind_row(i);
+    // Consumers may use either table. Validate each independently, including
+    // records with raw landing pads but no unwind description.
+    let check_row = |row: Row, end: u64| -> Result<u64, FormError> {
         if row.len == 0 || (!is_x64 && (row.start % INST != 0 || row.len % INST != 0)) {
             return Err(FormError::Unwind(UnwindError::PadShape { start: row.start, len: row.len }));
         }
@@ -2319,16 +2470,30 @@ fn check_unwind(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError>
         if u64::from(row.start) < end {
             return Err(FormError::Unwind(UnwindError::PadsOverlap { start: row.start }));
         }
-        end = past;
         let landing_ok = match row.action {
             Action::Continue => row.landing == 0,
             Action::Cleanup | Action::Catch | Action::Terminate => {
-                row.landing >= prologue && (is_x64 || row.landing % INST == 0) && row.landing < code
+                row.landing != 0 && row.landing >= prologue && row.landing < code
+                    && (is_x64 || (row.landing % INST == 0 && code - row.landing >= INST))
             }
         };
         if !landing_ok {
             return Err(FormError::Unwind(UnwindError::PadLanding { start: row.start, landing: row.landing, action: row.action }));
         }
+        Ok(past)
+    };
+    let mut end = 0u64;
+    for i in 0..r.pads() {
+        let Pad { start, len, landing, action } = r.pad(i);
+        if u64::from(start) + u64::from(len) > u64::from(code) || landing >= code {
+            return Err(FormError::PadOutside { start });
+        }
+        let action = Action::of_code(action).ok_or(FormError::Unwind(UnwindError::PadAction { start, action }))?;
+        end = check_row(Row { start, len, landing, action }, end)?;
+    }
+    end = 0;
+    for i in 0..rows {
+        end = check_row(r.unwind_row(i), end)?;
     }
     Ok(())
 }
@@ -2339,7 +2504,7 @@ fn subject_tail_is_zero(subject: &Subject) -> bool {
 }
 
 /// Trap rows: by offset, one a `brk` (ARM64, 4B aligned) or `ud2` (x86-64, 2B unaligned), each
-/// inside the code, no site the form's word for none, no held register past `x30`, no subject
+/// inside the code, no site the form's word for none, no held register past `x30`/`r15`, no subject
 /// discriminant kept past its count.
 fn check_traps(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError> {
     let min_trap_len = if is_x64 { 2u64 } else { u64::from(INST) };
@@ -2355,7 +2520,8 @@ fn check_traps(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError> 
             return Err(FormError::TrapSite { at: t.at });
         }
         if let Held::Reg(reg) = t.held {
-            if reg > MOST_HELD_REG {
+            let last = if is_x64 { 15 } else { MOST_HELD_REG };
+            if reg > last {
                 return Err(FormError::HeldReg { at: t.at, reg });
             }
         }
@@ -2430,7 +2596,7 @@ fn check_slots(r: &impl Rows) -> Result<(), FormError> {
     Ok(())
 }
 
-/// Names: sorted by symbol and unique, each inside the text and UTF-8, each an outside target's,
+/// Names: sorted by symbol and unique, each inside the text and NUL-free UTF-8, each an outside target's,
 /// and every outside target named.
 fn check_names(r: &impl Rows) -> Result<(), FormError> {
     let text = r.text();
@@ -2442,7 +2608,7 @@ fn check_names(r: &impl Rows) -> Result<(), FormError> {
         let start = usize::try_from(at).expect("name offset fits in usize");
         let len = usize::try_from(len).expect("name length fits in usize");
         let bytes = text.get(start..).and_then(|tail| tail.get(..len)).ok_or(FormError::NameText { symbol })?;
-        if core::str::from_utf8(bytes).is_err() {
+        if bytes.contains(&0) || core::str::from_utf8(bytes).is_err() {
             return Err(FormError::NameText { symbol });
         }
         let used = search(r.targets(), |t| r.target(t), &Target { space: Space::Outside, symbol }).is_some()

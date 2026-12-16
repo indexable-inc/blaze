@@ -150,7 +150,9 @@ pub fn write<'a>(events: &[RunEvent]) -> GuardedVec<'a, u8> using alloc: Alloc<'
     let keys = column(&mut writer, events, |event| Some(row(event).3));
     let checkouts = column(&mut writer, events, |event| match event {
         RunEvent::Began { checkout, .. } => Some(checkout.0),
-        _ => None,
+        RunEvent::Compiling { .. } | RunEvent::Published { .. } | RunEvent::Tiered { .. }
+        | RunEvent::Failed { .. } | RunEvent::TestPassed { .. } | RunEvent::TestFailed { .. }
+        | RunEvent::Memory { .. } | RunEvent::Ended { .. } => None,
     });
     let root = writer.next::<Batch>();
     let field = |offset: usize| root + offset as u64;

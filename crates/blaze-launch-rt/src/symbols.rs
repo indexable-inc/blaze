@@ -193,7 +193,7 @@ pub unsafe extern "C" fn iterate(
         }
         let fd = match table.file {
             Some((fd, of)) if of == table.bodies.len() => fd,
-            _ => match kept(&file(&table.bodies)) {
+            Some(_) | None => match kept(&file(&table.bodies)) {
                 Ok(fd) => {
                     table.file = Some((fd, table.bodies.len()));
                     fd

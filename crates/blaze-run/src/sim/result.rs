@@ -168,11 +168,11 @@ impl Store {
     fn at(&self) -> AtAddress<'_> {
         let pass = self.pass.as_deref().map(|bytes| match open(bytes) {
             Ok(Verdict::Pass(pass)) => pass,
-            other => panic!("the pass slot holds {other:?}"),
+            other @ (Ok(Verdict::Fail(_)) | Err(_)) => panic!("the pass slot holds {other:?}"),
         });
         let failure = self.failure.as_deref().map(|bytes| match open(bytes) {
             Ok(Verdict::Fail(failure)) => failure,
-            other => panic!("the failure slot holds {other:?}"),
+            other @ (Ok(Verdict::Pass(_)) | Err(_)) => panic!("the failure slot holds {other:?}"),
         });
         AtAddress { pass, failure }
     }

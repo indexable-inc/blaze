@@ -204,6 +204,8 @@ pub enum ShmRingError {
     MappingTooSmall { mapped_len: usize, required_bytes: usize },
     /// Attached region base pointer was not 64-byte aligned.
     MisalignedBase { addr: usize },
+    /// Creation requires fresh backing so it cannot reset a live ring.
+    BackingNotFresh { magic: u64 },
     /// Attached shared-memory magic header did not match [`SHM_RING_MAGIC`].
     BadMagic { found: [u8; 8] },
     /// Attached shared-memory version did not match [`SHM_RING_VERSION`].
@@ -233,6 +235,9 @@ impl fmt::Display for ShmRingError {
             ),
             ShmRingError::MisalignedBase { addr } => {
                 write!(f, "shm_jit_ring: mapping base {addr:#x} is not 64-byte aligned")
+            }
+            ShmRingError::BackingNotFresh { magic } => {
+                write!(f, "shm_jit_ring: creation requires zero magic, found {magic:#x}")
             }
             ShmRingError::BadMagic { found } => {
                 write!(f, "shm_jit_ring: bad header magic {found:?} (expected {SHM_RING_MAGIC:?})")
@@ -597,10 +602,18 @@ impl ShmPromoteRing {
     ///
     /// The caller must have sized `fd` to at least [`ShmPromoteRing::required_bytes`] before
     /// calling this constructor and must keep that extent backed while any view is live.
+    /// The first word must be zero. Use `attach_shared_fd` for an existing ring.
     #[cfg(unix)]
     pub fn create_on_shared_fd(fd: Fd, config: ShmRingConfig) -> Result<Self, ShmRingError> {
         let layout = ShmRingLayout::compute(config)?;
         let base = map_shared_fd(fd, layout.total_bytes)?;
+        // SAFETY: the mapping starts with an aligned atomic magic word. Claim it
+        // before touching any cells so another creator cannot reset a live queue.
+        let magic = unsafe { &*base.as_ptr().cast::<AtomicU64>() };
+        if let Err(found) = magic.compare_exchange(0, u64::MAX, Ordering::AcqRel, Ordering::Acquire) {
+            unmap_region(base, layout.total_bytes);
+            return Err(ShmRingError::BackingNotFresh { magic: found });
+        }
         Ok(init_mapped_region(base, layout.total_bytes, layout))
     }
 
@@ -1004,7 +1017,12 @@ impl ShmPromoteRing {
             let native_addr = offset_usize.and_then(|off| native_base.checked_add(off));
 
             match (slot_table.get(slot_idx_usize), native_addr) {
-                (Some(slot_word), Some(addr)) if addr != 0 && done.code_len > 0 => {
+                (Some(slot_word), Some(addr))
+                    if done.slot_idx < self.slot_count()
+                        && addr != 0
+                        && done.code_len > 0
+                        && addr.checked_add(done.code_len as usize).is_some() =>
+                {
                     before_swap(done, addr);
                     // Release (`STLR` on AArch64): publishes the compiled native machine code
                     // (synchronized via `Acquire` on `DoneCell::seq`) and `before_swap` metadata
@@ -1185,8 +1203,7 @@ fn init_mapped_region(
         unsafe { ptr::write(word_ptr, AtomicU64::new(0)) };
     }
 
-    // Initialize the cache-line-padded header with `magic = 0` first, then publish `SHM_RING_MAGIC`
-    // last via `Ordering::Release` so concurrent attachers synchronize cleanly on `magic`.
+    // Concurrent attachers can already load magic. Never overwrite it non-atomically.
     let header_value = ShmPromoteRingHeader {
         meta: RingMetaLine {
             magic: AtomicU64::new(0),
@@ -1228,14 +1245,20 @@ fn init_mapped_region(
             _pad: [0; 4],
         },
     };
-    let header_ptr = base.as_ptr().cast::<ShmPromoteRingHeader>();
-    // SAFETY: `base` is page-aligned (>= 64B), large enough for `ShmPromoteRingHeader`, and
-    // exclusively owned during initialization.
-    unsafe { ptr::write(header_ptr, header_value) };
+    let prefix = size_of::<AtomicU64>();
+    // SAFETY: both repr(C) headers start with magic. The remaining bytes are
+    // disjoint and exclusively owned until publication, including any padding.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            ptr::addr_of!(header_value).cast::<u8>().add(prefix),
+            base.as_ptr().add(prefix),
+            size_of::<ShmPromoteRingHeader>() - prefix,
+        );
+    }
 
     let magic_ptr = base.as_ptr().cast::<AtomicU64>();
     // SAFETY: `magic` sits at byte offset 0 of `ShmPromoteRingHeader` (64-byte aligned) and was
-    // just initialized above.
+    // either zero from anonymous mapping or claimed by the shared creator.
     let magic_atomic = unsafe { &*magic_ptr };
     // Release (`STLR` on AArch64): publishes every cell and header metadata write above before
     // any concurrent attacher's `Acquire` load can observe `SHM_RING_MAGIC`.
@@ -1369,8 +1392,30 @@ mod tests {
         }
         file.set_len(required_bytes as u64).expect("size exact backing");
         let ring = ShmPromoteRing::create_on_shared_fd(fd, config).expect("initialize exact fit");
+        assert_eq!(
+            ShmPromoteRing::create_on_shared_fd(fd, config).err(),
+            Some(ShmRingError::BackingNotFresh { magic: super::SHM_RING_MAGIC_U64 })
+        );
         let view = ShmPromoteRing::attach_shared_fd(fd, required_bytes).expect("attach exact fit");
         assert_eq!(view.mapped_len(), ring.mapped_len());
+    }
+
+    #[test]
+    fn malformed_completions_cannot_publish_entry_points() {
+        let ring = ShmPromoteRing::create_anonymous(ShmRingConfig {
+            req_capacity: 2, done_capacity: 4, slot_count: 1,
+        }).expect("tiny ring");
+        let slots = [AtomicUsize::new(7), AtomicUsize::new(8)];
+        for (slot_idx, native_offset, code_len) in [(1, 1, 4), (0, u64::MAX - 2, 4), (0, 0, 4), (0, 1, 0)] {
+            let done = PromoteDone { slot_idx, native_offset, code_len, epoch: 1 };
+            assert_eq!(ring.try_push_done(done), DonePushStatus::Pushed);
+        }
+        let report = ring.drain_ready_slots_with_hooks(
+            &slots, 0, 4, |_, _| panic!("before invalid swap"), |_, _| panic!("after invalid swap"),
+        );
+        assert_eq!(report.rejected, 4);
+        assert_eq!(report.swapped, 0);
+        assert_eq!(slots.map(AtomicUsize::into_inner), [7, 8]);
     }
 
     #[test]
