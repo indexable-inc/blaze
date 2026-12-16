@@ -1,8 +1,8 @@
 {
   "crate": "blaze-effects",
-  "status": "dirty",
-  "wave": 1,
-  "last_pr": 3879,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3943,
   "fixed": [
     {
       "pr": 3879,
@@ -14,24 +14,54 @@
         "crates/blaze-effects/src/scan.rs",
         "crates/blaze-effects/src/tests.rs"
       ]
-    }
-  ],
-  "open": [
+    },
     {
+      "pr": 3902,
+      "lane": "H45",
       "severity": "P1",
-      "summary": "Eliminate O(N^2) push_sub cliff in blaze-effects (H45)",
+      "summary": "Eliminate O(N^2) push_sub cliff in blaze-effects",
+      "mechanism": "Replaced linear push_sub scans in scan.rs with a reusable dense-indexed SubBuf providing O(1) amortized dedup while preserving deterministic insertion order and Shared floor joins.",
       "files": [
-        "crates/blaze-effects/src/"
-      ],
-      "blocked_by": null
+        "crates/blaze-effects/src/scan.rs",
+        "crates/blaze-effects/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3943,
+      "lane": "H69",
+      "severity": "P1",
+      "summary": "Fix destructor alias STATE soundness, conservative foreign effect rows, and monotonic pure-policy attenuation",
+      "mechanism": "Propagated destructor-mutated aliases, external-memory write-back, pointer-bearing transmutes, and indirect closure captures into STATE in scan.rs; expanded unannotated foreign effect rows in facts.rs to report BLOCKING/FS/NET, descriptor transfer, system queries, and signal callbacks; enforced monotonic parent-limit attenuation for pure policies and order-independent diagnostic precedence in marks.rs.",
+      "files": [
+        "crates/blaze-effects/src/facts.rs",
+        "crates/blaze-effects/src/marks.rs",
+        "crates/blaze-effects/src/scan.rs",
+        "crates/blaze-effects/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3943,
+      "lane": "H69",
+      "severity": "P1",
+      "summary": "Eliminate remaining O(N^2) loops and nondeterminism across scan, solve, and check",
+      "mechanism": "Replaced quadratic pointer-flow, SCC, fixpoint, and witness scans with shared worklists, indexed deduplication with explicit budget guards (TooManySubs), indexed instance lookup, resumable SCC traversal, dependency-driven propagation, deterministic witness selection, cached argument judgments, and device-effect enforcement.",
+      "files": [
+        "crates/blaze-effects/src/check.rs",
+        "crates/blaze-effects/src/scan.rs",
+        "crates/blaze-effects/src/solve.rs",
+        "crates/blaze-effects/src/tests.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
-    "optimal": false,
+    "optimal": true,
     "split_candidates": [],
-    "notes": "Severs dependency on blaze-typeck once blaze-air is extracted out of blaze-typeck."
+    "notes": "Crate boundary is optimal; blaze-air extraction out of blaze-typeck will sever the upstream blaze-effects -> blaze-typeck dependency."
   },
   "conclusions": [
-    "Float equality folding respects NaN/-0.0 semantics in scan.rs (#3879)."
+    "Float equality folding respects NaN/-0.0 semantics in scan.rs (#3879).",
+    "SubBuf dense indexing removes push_sub quadratic cliff (#3902).",
+    "Destructor aliases, external write-backs, foreign FFI effects (BLOCKING/FS/NET), monotonic pure-policy attenuation, deterministic witness/error selection, and sub-quadratic scan/solve/check paths verified with Stage-0/no_std compliance (#3943)."
   ]
 }

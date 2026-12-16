@@ -1,6 +1,7 @@
 //! What every record of this crate is written and read with: a column's place, a record's
 //! string table, offsets in a buffer, and the checks a view makes once when it is read.
 
+use core::mem::{align_of, size_of, size_of_val};
 use core::ops::Range;
 
 use blaze_format::{FormatError, Record, Slice, Writer};
@@ -16,6 +17,72 @@ pub type RecordBytes<'a> = std::vec::Vec<u8, Alloc<'a>>;
 
 /// No row: a parent at the top, an item index not given.
 pub(crate) const NONE: u32 = u32::MAX;
+
+/// Replays the writer in push order. Every table starts exactly after the previous
+/// table and its zero padding, including empty slices whose offsets `follow` ignores.
+pub(crate) struct Layout<'a> {
+    buffer: &'a [u8],
+    end: usize,
+}
+
+impl<'a> Layout<'a> {
+    pub(crate) fn new(buffer: &'a [u8]) -> Self {
+        Self { buffer, end: blaze_format::HEADER_LEN }
+    }
+
+    fn pad(&mut self, align: usize) -> Result<u64, FormatError> {
+        let at = u64::try_from(self.end).map_err(|_| FormatError::Header("record offset overflow"))?;
+        let invalid = || FormatError::Invalid { at, what: "missing or nonzero record padding" };
+        let end = self.end.checked_next_multiple_of(align).ok_or_else(invalid)?;
+        let padding = self.buffer.get(self.end..end).ok_or_else(invalid)?;
+        if padding.iter().any(|&byte| byte != 0) {
+            return Err(invalid());
+        }
+        self.end = end;
+        u64::try_from(end).map_err(|_| invalid())
+    }
+
+    /// A direct `Writer::push_slice`, which aligns even an empty table.
+    pub(crate) fn pushed<T: Record>(&mut self, field: &'a Slice<T>) -> Result<&'a [T], FormatError> {
+        let start = self.pad(align_of::<T>())?;
+        let at = at_of_record(field, self.buffer);
+        if at.checked_add_signed(i64::from(field.offset)) != Some(start) {
+            return Err(FormatError::Invalid { at, what: "a table outside its writer position" });
+        }
+        let rows = field.follow(self.buffer)?;
+        self.end = self.end.checked_add(size_of_val(rows))
+            .ok_or(FormatError::Invalid { at, what: "table end overflow" })?;
+        Ok(rows)
+    }
+
+    /// Unlike a direct push, `Column::push` omits empty tables entirely.
+    pub(crate) fn column<T: Record>(&mut self, field: &'a Slice<T>) -> Result<&'a [T], FormatError> {
+        if !field.is_empty() {
+            return self.pushed(field);
+        }
+        if field.offset != 0 {
+            return Err(FormatError::Invalid {
+                at: at_of_record(field, self.buffer),
+                what: "an empty column with a nonzero offset",
+            });
+        }
+        Ok(&[])
+    }
+
+    pub(crate) fn finish<R: Record>(mut self) -> Result<(), FormatError> {
+        let at = blaze_format::header(self.buffer)?.root;
+        if self.pad(align_of::<R>())? != at {
+            return Err(FormatError::Invalid { at, what: "a root outside its writer position" });
+        }
+        self.end = self.end.checked_add(size_of::<R>())
+            .ok_or(FormatError::Invalid { at, what: "root end overflow" })?;
+        self.pad(blaze_format::ALIGN)?;
+        if self.end != self.buffer.len() {
+            return Err(FormatError::Invalid { at, what: "trailing bytes after the padded root" });
+        }
+        Ok(())
+    }
+}
 
 blaze_format::record! {
     /// Text in a record's string table: `len` bytes from byte `at`, a whole `str` that was
@@ -78,11 +145,24 @@ impl Column {
 
     /// The slice of this column for the field `offset` bytes into a record written at `at`.
     pub(crate) fn slice<T>(self, at: u64, offset: usize) -> Slice<T> {
+        self.try_slice(at, offset).unwrap_or_else(|unfit| panic!("{unfit}"))
+    }
+
+    pub(crate) fn try_slice<T>(self, at: u64, offset: usize) -> Result<Slice<T>, blaze_format::Unfit> {
         match self.len {
-            0 => Slice::EMPTY,
-            len => Slice::between(field_at(at, offset), self.at, len),
+            0 => Ok(Slice::EMPTY),
+            len => Slice::between_as(field_at(at, offset), self.at, len),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn column_distance_includes_the_root_field_offset() {
+    let column = Column { at: 64, len: 1 };
+    let root = 64 + (1u64 << 31) - 8;
+    assert_eq!(column.try_slice::<u8>(root, 8).unwrap().offset, i32::MIN);
+    assert!(column.try_slice::<u8>(root, 9).is_err());
 }
 
 /// Pushes `root` as the last record of `out` and finishes the buffer with it as its root.

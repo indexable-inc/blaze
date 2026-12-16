@@ -40,10 +40,14 @@ const SHARED_ATOMIC: AirTy = AirTy(13);
 const BOOL: AirTy = AirTy(14);
 const FLOAT: AirTy = AirTy(15);
 const SHARED_WORD_REF: AirTy = AirTy(16);
-const SUB_ROOTS: u32 = 80;
+const SLOT_PTR: AirTy = AirTy(17);
+const WRITER: AirTy = AirTy(18);
+const WRITER_REF: AirTy = AirTy(19);
+const WRITER_PTR: AirTy = AirTy(20);
+const SUB_ROOTS: u32 = 1024;
 
 const KEYS: &[u128] = &[
-    0x03, 0x04, 0x10, 0x11, 0x12, 0x18, 0x19, 0x1a, 0x1b, 0x20, 0x21, 0x30, 0x31, 0x40, 0x50, 0x60,
+    0x03, 0x04, 0x05, 0x10, 0x11, 0x12, 0x18, 0x19, 0x1a, 0x1b, 0x20, 0x21, 0x30, 0x31, 0x40, 0x50, 0x60,
     0x61, 0x72, 0x99,
 ];
 
@@ -63,7 +67,7 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
     let mut tys = PortableTys::new();
     for ty in [
         PortableTy::Unit,
-        PortableTy::U32,
+        if inst == 0x83 { PortableTy::I32 } else { PortableTy::U32 },
         PortableTy::Adt { item: item(0x03), args: Range::EMPTY },
         PortableTy::SharedRef(CELL),
         PortableTy::RawConst(CELL),
@@ -79,13 +83,17 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
         PortableTy::Bool,
         PortableTy::F32,
         PortableTy::SharedRef(SHARED_WORD),
+        PortableTy::RawMut(SHARED_CELL),
+        PortableTy::Adt { item: item(0x05), args: Range::EMPTY },
+        PortableTy::MutRef(WRITER),
+        PortableTy::RawMut(WRITER),
     ] {
         tys.push(ty);
     }
     let mut f = Fixture { body: AirBodyBuilder::new(tys), block_start: 0 };
     for &key in KEYS {
         let kind = match key {
-            0x03 | 0x04 => ref_kind::ADT,
+            0x03 | 0x04 | 0x05 => ref_kind::ADT,
             0x20 | 0x21 => ref_kind::STATIC,
             0x30 | 0x31 => ref_kind::CLOSURE_OWNER,
             0x60 => ref_kind::INTRINSIC,
@@ -179,8 +187,8 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
             let seven = f.constant(WORD, ConstKind::Scalar { bits: 7 });
             f.assign(ret, Value::Use(seven), (0, 1));
         }
-        0x32 | 0x33 => {
-            let (ty, owner, captures) = if inst == 0x32 {
+        0x32 | 0x33 | 0x82 => {
+            let (ty, owner, captures) = if inst != 0x33 {
                 let cell = f.local(SHARED_CELL, LocalKind::Param(0));
                 (CAPTURING, 0x30, f.operands(&[Operand::Copy(cell)]))
             } else {
@@ -189,7 +197,13 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
             let dest = f.local(ty, LocalKind::Temp(0));
             let callee = f.callee(owner);
             f.stmt(StmtKind::MakeClosure { dest, callee, captures, kind: ClosureKind::Fn }, (0, 4));
-            f.call(0x40, &[Operand::Move(dest)], (5, 25));
+            if inst == 0x82 {
+                let id = CalleeId(u32::try_from(f.body.callees.len()).expect("fixture callee"));
+                f.body.callees.push(Callee::Value(Operand::Move(dest)));
+                f.stmt(StmtKind::TailCall { callee: id, args: Range::EMPTY }, (5, 25));
+            } else {
+                f.call(0x40, &[Operand::Move(dest)], (5, 25));
+            }
         }
         0x61 => f.call(0x60, &[], (0, 13)),
         0x62 => f.call(0x61, &[], (0, 10)),
@@ -300,9 +314,127 @@ fn fixture(inst: u128) -> AirBody using alloc: Alloc<'_> {
             let slot = f.borrow_shared(merged, SHARED_WORD_REF);
             f.call(0x12, &[first, Operand::Copy(slot)], (3, 4));
         }
+        0x7b | 0x7c | 0x7d | 0x84 | 0x85 => {
+            // The slot initially points at our own cell. Only the destructor writes
+            // the shared parameter into it, either from self or from the context.
+            let shared = f.local(SHARED_CELL, LocalKind::Param(0));
+            let writer = if inst == 0x85 {
+                // The slot address escapes through memory supplied by the caller.
+                let ptr = f.local(WRITER_PTR, LocalKind::Param(1));
+                f.project(ptr, Proj::Deref, WRITER)
+            } else {
+                f.local(WRITER, LocalKind::Temp(2))
+            };
+            let own = f.local(CELL, LocalKind::Temp(0));
+            let slot = f.borrow_shared(own, SHARED_CELL);
+            let address = f.project(writer, Proj::Field(0), SLOT_PTR);
+            if inst == 0x84 {
+                // Many possible targets of one field, with the observed slot last.
+                for i in 0..SUB_ROOTS {
+                    let other = f.local(SHARED_CELL, LocalKind::Temp(3 + i));
+                    f.assign(other, Value::Use(Operand::Copy(slot)), (3, 4));
+                    f.assign(address, Value::RawAddress { place: other, mutable: true }, (4, 5));
+                }
+            }
+            f.assign(address, Value::RawAddress { place: slot, mutable: true }, (4, 5));
+            let source = f.project(writer, Proj::Field(1), SHARED_CELL);
+            let input = if matches!(inst, 0x7b | 0x84 | 0x85) { shared } else { slot };
+            f.assign(source, Value::Use(Operand::Copy(input)), (5, 6));
+            let drop = if inst == 0x7c {
+                StmtKind::DropWith {
+                    place: writer,
+                    ctx: f.body.places[shared.index()].local,
+                    is_bump_alloc: false,
+                    needs_drop: true,
+                    next: Block(1),
+                    unwind: Unwind::Continue,
+                }
+            } else if inst == 0x84 {
+                let ptr = f.local(WRITER_PTR, LocalKind::Temp(3 + SUB_ROOTS));
+                f.assign(ptr, Value::RawAddress { place: writer, mutable: true }, (5, 6));
+                let place = f.project(ptr, Proj::Deref, WRITER);
+                StmtKind::DropPlace { place, next: Block(1), unwind: Unwind::Continue }
+            } else {
+                StmtKind::DropPlace { place: writer, next: Block(1), unwind: Unwind::Continue }
+            };
+            f.stmt(drop, (6, 7));
+            let one = f.constant(WORD, ConstKind::Scalar { bits: 1 });
+            f.call(0x10, &[Operand::Copy(slot), one], (8, 9));
+        }
+        0x7e | 0x7f => {
+            let this = f.local(WRITER_REF, LocalKind::Param(0));
+            let writer = f.project(this, Proj::Deref, WRITER);
+            let address = f.project(writer, Proj::Field(0), SLOT_PTR);
+            let slot = f.project(address, Proj::Deref, SHARED_CELL);
+            let input = if inst == 0x7e {
+                f.project(writer, Proj::Field(1), SHARED_CELL)
+            } else {
+                f.local(SHARED_CELL, LocalKind::Param(1))
+            };
+            f.stmt(StmtKind::StorePlace { place: slot, value: Operand::Copy(input) }, (0, 1));
+        }
+        0x80 => {
+            // Each block depends on the next in storage order. Execution visits
+            // them backwards, so every read is initialized.
+            let shared = f.local(SHARED_CELL, LocalKind::Param(0));
+            let result = f.local(SHARED_CELL, LocalKind::Temp(0));
+            f.stmt(StmtKind::Goto(Block(SUB_ROOTS + 1)), (0, 1));
+            let mut dest = result;
+            for i in 1..=SUB_ROOTS {
+                let src = f.local(SHARED_CELL, LocalKind::Temp(i));
+                f.assign(dest, Value::Use(Operand::Copy(src)), (1, 2));
+                let next = if i == 1 { SUB_ROOTS + 2 } else { i - 1 };
+                f.stmt(StmtKind::Goto(Block(next)), (2, 3));
+                dest = src;
+            }
+            f.assign(dest, Value::Use(Operand::Copy(shared)), (3, 4));
+            f.stmt(StmtKind::Goto(Block(SUB_ROOTS)), (4, 5));
+            let one = f.constant(WORD, ConstKind::Scalar { bits: 1 });
+            f.call(0x10, &[Operand::Copy(result), one], (5, 6));
+        }
+        0x81 => {
+            let mut inputs = guard(blaze_own::cap::Vec::new(), alloc);
+            for i in 0..SUB_ROOTS {
+                inputs.push(f.local(CONST_CELL_PTR, LocalKind::Param(i)));
+            }
+            let dest = f.local(MUT_WORD_PTR, LocalKind::Temp(0));
+            for &place in inputs.iter().rev().chain(inputs.iter()) {
+                let cast = Value::Cast {
+                    kind: CastKind::PtrToPtr,
+                    operand: Operand::Copy(place),
+                    ty: MUT_WORD_PTR,
+                };
+                f.assign(dest, cast, (0, 1));
+            }
+        }
+        0x86 => {
+            let mut inputs = guard(blaze_own::cap::Vec::new(), alloc);
+            for i in 0..SUB_ROOTS {
+                inputs.push(f.local(SHARED_CELL, LocalKind::Param(i)));
+            }
+            let merged = f.local(SHARED_CELL, LocalKind::Temp(0));
+            for &input in inputs.iter() {
+                f.assign(merged, Value::Use(Operand::Copy(input)), (0, 1));
+            }
+            for _ in 0..SUB_ROOTS {
+                f.call(0x11, &[Operand::Copy(merged)], (1, 2));
+            }
+        }
+        0x83 | 0x87 => {
+            let zero = f.constant(WORD, ConstKind::Scalar { bits: 0 });
+            let cond = f.local(BOOL, LocalKind::Temp(0));
+            f.assign(cond, Value::Binary { op: BinOp::Lt, lhs: zero, rhs: zero }, (0, 1));
+            f.body.cases.push(SwitchCase { value: 1, target: Block(1) });
+            let cases = Range { start: 0, end: 1 };
+            f.stmt(
+                StmtKind::SwitchInt { on: Operand::Copy(cond), cases, otherwise: Block(2) },
+                (1, 2),
+            );
+            f.call(0x50, &[], (2, 3));
+        }
         _ => panic!("no body k{inst:x}"),
     }
-    if inst != 0x75 {
+    if !matches!(inst, 0x75 | 0x82) {
         f.stmt(StmtKind::Return, (0, 0));
     }
     let Fixture { body, .. } = f;
@@ -424,6 +556,7 @@ impl Fixture {
 
 struct Facts<'a> {
     body: AirBodyView<'a>,
+    width: Option<u32>,
 }
 
 impl EffectFacts for Facts<'_> {
@@ -431,15 +564,21 @@ impl EffectFacts for Facts<'_> {
     type Need = u128;
     type Error = Infallible;
 
+    fn int_width(&self, ty: AirTy) -> Option<(bool, u32)> {
+        self.width.filter(|_| ty == WORD).map(|width| {
+            (matches!(self.body.tys.get(ty), Some(PortableTy::I32)), width)
+        })
+    }
+
     fn shape(&self, ty: AirTy) -> Result<Answer<Shape, u128>, Infallible> {
         Ok(Answer::Have(match self.body.tys.get(ty).expect("fixture type") {
-            PortableTy::Unit | PortableTy::U32 => Shape::Scalar,
+            PortableTy::Unit | PortableTy::U32 | PortableTy::I32 => Shape::Scalar,
             PortableTy::SharedRef(pointee) => Shape::Ref { mutable: false, pointee },
             PortableTy::MutRef(pointee) => Shape::Ref { mutable: true, pointee },
             PortableTy::RawConst(pointee) => Shape::Ptr { mutable: false, pointee },
             PortableTy::RawMut(pointee) => Shape::Ptr { mutable: true, pointee },
             PortableTy::Bool | PortableTy::Char | PortableTy::Never | PortableTy::I8
-            | PortableTy::I16 | PortableTy::I32 | PortableTy::I64 | PortableTy::I128
+            | PortableTy::I16 | PortableTy::I64 | PortableTy::I128
             | PortableTy::Isize | PortableTy::U8 | PortableTy::U16 | PortableTy::U64
             | PortableTy::U128 | PortableTy::Usize | PortableTy::BitInt { .. }
             | PortableTy::F16 | PortableTy::F32 | PortableTy::F64 | PortableTy::F128
@@ -500,6 +639,8 @@ impl EffectFacts for Facts<'_> {
         style: DropStyle,
     ) -> Result<Answer<Option<Target<u128>>, u128>, Infallible> {
         let target = match (ty, style) {
+            (WRITER, DropStyle::Ordinary) => Some(Target::Body(0x7e)),
+            (WRITER, DropStyle::Contextual { context: SHARED_CELL, .. }) => Some(Target::Body(0x7f)),
             (
                 CELL,
                 DropStyle::Contextual {
@@ -559,7 +700,7 @@ impl<'w> Source for Src<'w> {
         let body = guard(fixture(inst), alloc);
         let verified =
             body.verify().unwrap_or_else(|e| panic!("k{inst:x} AIR verification failed: {e:?}"));
-        let facts = Facts { body: verified.view() };
+        let facts = Facts { body: verified.view(), width: None };
         Ok(match scan(verified, &facts)? {
             Answer::Have(s) => Answer::Have(Known::Scan(s)),
             Answer::Need(n) => Answer::Need(n),
@@ -596,24 +737,24 @@ fn pure(root: u128) -> Result<(), crate::check::Violation<u128>> {
 }
 
 #[test]
-fn substitutions_join_by_argument_and_root_in_first_seen_order() {
+fn substitutions_join_in_argument_and_root_order() {
     use crate::{Mode, Root, Sub};
 
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {
         let body = guard(fixture(0x7a), alloc);
         let verified = body.verify().expect("substitution fixture");
-        let facts = Facts { body: verified.view() };
+        let facts = Facts { body: verified.view(), width: None };
         let Answer::Have(result) = scan(verified, &facts).expect("scan substitutions") else {
             panic!("unexpected pending fixture");
         };
         let result = guard(result, alloc);
         assert_eq!(result.calls.len(), 2);
-        let mut direct = result.subs_of(&result.calls[0]).iter().copied();
-        let mut indirect = result.subs_of(&result.calls[1]).iter().copied();
+        let mut direct = result.subs_of(&result.calls[0]).expect("direct range").iter().copied();
+        let mut indirect = result.subs_of(&result.calls[1]).expect("indirect range").iter().copied();
         let first = Sub { arg: 0, root: Root::Param(0), floor: Mode::Excl };
         assert_eq!(indirect.next(), Some(first));
-        let params = (0..SUB_ROOTS).rev().map(Root::Param);
+        let params = (0..SUB_ROOTS).map(Root::Param);
         for root in params.chain(core::iter::once(Root::Global)) {
             // Only the direct Opaque facts take the shared hop of the slot's value.
             assert_eq!(direct.next(), Some(Sub { arg: 0, root, floor: Mode::Shared }));
@@ -780,6 +921,30 @@ fn a_missing_callee_is_a_need_then_resumes() {
 }
 
 #[test]
+fn destructor_alias_writes_reach_later_shared_mutations() {
+    for root in [0x7b, 0x7c, 0x84, 0x85] {
+        assert_eq!(pure(root).unwrap_err().word, EffectSet::STATE);
+        assert_chain(root, STATE, &[root, 0x10]);
+    }
+    assert_eq!(pure(0x7d), Ok(()));
+}
+
+#[test]
+fn repeated_shared_casts_emit_one_via_per_parameter_in_parameter_order() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let solver = guard(solved(&WORLD, &[0x81]), alloc);
+        let summary = solver.summary(0x81).expect("settled shared casts");
+        assert!(summary.via.iter().map(|v| v.param).eq(0..SUB_ROOTS));
+    }
+}
+
+#[test]
+fn reverse_order_alias_chain_reaches_the_only_mutation() {
+    assert_chain(0x80, STATE, &[0x80, 0x10]);
+}
+
+#[test]
 fn contextual_drop_passes_the_contexts_reach_to_the_destructor() {
     let v = pure(0x71).unwrap_err();
     assert_eq!(v.word, EffectSet::STATE);
@@ -887,7 +1052,6 @@ fn foreign_and_core_arch_effect_tables_are_honest() {
         "pthread_threadid_np",
         "pthread_get_stackaddr_np",
         "pthread_get_stacksize_np",
-        "pthread_getattr_np",
         "pthread_attr_getstack",
         "pthread_attr_destroy",
         "clock_gettime",
@@ -951,4 +1115,288 @@ fn foreign_and_core_arch_effect_tables_are_honest() {
     assert_eq!(core_arch_intrinsic_effect_row("llvm.x86.sse42.crc32.64.64"), Some(EffectSet::PURE));
     assert_eq!(core_arch_intrinsic_effect_row("__isb"), Some(EffectSet::STATE));
     assert_eq!(core_arch_intrinsic_effect_row("unknown_llvm_intrinsic"), None);
+}
+
+#[test]
+fn foreign_rows_include_blocking_and_each_reachable_host_domain() {
+    use crate::{core_arch_intrinsic_effect_row, foreign_effect_row};
+
+    let block = EffectSet::BLOCK.union(EffectSet::STATE);
+    let fs = block.union(EffectSet::FS);
+    let net = block.union(EffectSet::NET);
+    for (name, required) in [
+        ("stat", fs),
+        ("openat", fs),
+        ("realpath", fs.union(EffectSet::ALLOC)),
+        ("pthread_getattr_np", fs.union(EffectSet::ALLOC)),
+        ("socket", net),
+        ("connect", net),
+        ("recv", net),
+        ("recvmsg", fs.union(net)),
+        ("sysctl", fs.union(net)),
+        ("sysctlbyname", fs.union(net)),
+        ("pthread_sigmask", EffectSet::HOST_ALL),
+        ("sigprocmask", EffectSet::HOST_ALL),
+        ("read", fs.union(net)),
+        ("write", fs.union(net)),
+        ("ioctl", fs.union(net)),
+        ("poll", fs.union(net)),
+        ("close", fs.union(net)),
+        ("getrandom", block),
+        ("dlopen", EffectSet::HOST_ALL),
+        ("exit", EffectSet::HOST_ALL),
+    ] {
+        let row = foreign_effect_row(name).expect("known host call");
+        assert!(row.contains(required), "{name} underreports {required:?}");
+    }
+    for name in ["__wfi", "__wfe"] {
+        assert_eq!(core_arch_intrinsic_effect_row(name), Some(block));
+    }
+    let unseen = judged(0x70);
+    for (i, &(_, bit)) in EffectSet::WORDS.iter().enumerate() {
+        if bit != EffectSet::DEVICE && bit != EffectSet::CONVERGENT {
+            assert!(unseen.row.contains(bit));
+            assert_eq!(unseen.witness[i].map(|w| w.cause), Some(Cause::Unseen(Unseen::Foreign)));
+        }
+    }
+}
+
+#[test]
+fn pure_signature_rejects_open_or_intersected_effects_in_either_order() {
+    use crate::{ItemRow, MarkError, MarksReader};
+
+    for pure_first in [true, false] {
+        for open in [true, false] {
+            let mut reader = MarksReader::new();
+            if pure_first {
+                reader.read_sig_pure();
+            }
+            if open {
+                reader.read_sig_effect_row(EffectSet::PURE, true);
+            } else {
+                reader.read_sig_effect_row(EffectSet::NET, false);
+                reader.read_sig_effect_row(EffectSet::FS, false);
+            }
+            if !pure_first {
+                reader.read_sig_pure();
+            }
+            assert_eq!(reader.finish(), ItemRow::Malformed(MarkError::PureWithEffects));
+        }
+    }
+}
+
+#[cfg(feature = "cap")]
+#[test]
+fn pure_and_nested_policy_limits_never_widen() {
+    use blaze_cap::{CapabilityPolicy, ResourceLimits};
+    use crate::EffectCapBridge;
+
+    let heap = blaze_own::testing::heap();
+    blaze_own::with_brand(|brand| {
+        let alloc = blaze_own::BrandedAlloc::new(heap.alloc(), brand);
+        let pure = ResourceLimits::pure_dependency();
+        for limits in [
+            ResourceLimits { max_memory_bytes: 0, max_fuel: 0, max_open_fds: 0 },
+            ResourceLimits { max_memory_bytes: 1, max_fuel: u64::MAX, max_open_fds: 1 },
+            ResourceLimits { max_memory_bytes: u64::MAX, max_fuel: 1, max_open_fds: 0 },
+            pure,
+            ResourceLimits::unlimited(),
+        ] {
+            let mut parent = CapabilityPolicy::remote_run_default();
+            parent.limits = limits;
+            let Ok(child) = EffectCapBridge::attenuate_policy(EffectSet::PURE, &parent, &alloc) else {
+                panic!("attenuating pure policy");
+            };
+            assert_eq!(child.limits.max_memory_bytes, limits.max_memory_bytes.min(pure.max_memory_bytes));
+            assert_eq!(child.limits.max_fuel, limits.max_fuel.min(pure.max_fuel));
+            assert_eq!(child.limits.max_open_fds, 0);
+            for row in [EffectSet::PURE, EffectSet::HOST_ALL] {
+                let Ok(nested) = EffectCapBridge::attenuate_policy(row, &child, &alloc) else {
+                    panic!("attenuating nested policy");
+                };
+                assert!(nested.limits == child.limits);
+                assert!(!nested.allow_stdio && !nested.allow_monotonic_clock);
+                nested.free(&alloc);
+            }
+            child.free(&alloc);
+            parent.free(&alloc);
+        }
+    });
+}
+
+/// A ring of calls with one primitive at body zero. Each call rotates the
+/// parameters so a wide self-call gains one new via per propagation step.
+struct Ring {
+    bodies: u32,
+    width: u32,
+    subs_end: u32,
+    asks: u32,
+}
+
+impl Source for Ring {
+    type Inst = u32;
+    type Need = u32;
+    type Error = Infallible;
+
+    fn ask(
+        &mut self,
+        inst: u32,
+    ) -> Result<Answer<Known<u32>, u32>, Infallible> using alloc: Alloc<'_> {
+        use blaze_own::cap::Vec;
+        use crate::{Call, Mode, Root, Scan, Sub, Via, Witness};
+
+        self.asks += 1;
+        let at = Span { lo: 0, hi: 1 };
+        let mut via = Vec::new();
+        if inst == 0 {
+            let witness = Witness { at, cause: Cause::Op(Op::SharedToMut) };
+            via.push(Via { param: 0, mode: Mode::Shared, witness });
+        }
+        let mut subs = Vec::new();
+        let mut hops = Vec::new();
+        for arg in (0..self.width).rev() {
+            hops.push(Some(Mode::Shared));
+            let root = Root::Param((arg + 1) % self.width);
+            subs.push(Sub { arg, root, floor: Mode::Excl });
+        }
+        assert!(inst < self.bodies);
+        let target = if inst == 0 { self.bodies - 1 } else { inst - 1 };
+        let call = Call { at, target, allocator: false, subs_start: 0, subs_end: self.subs_end };
+        Ok(Answer::Have(Known::Scan(Scan {
+            row: EffectSet::PURE,
+            witness: [None; crate::EFFECT_BITS],
+            via,
+            hops,
+            calls: Vec::from_slice(&[call]),
+            subs,
+            bound_args: Vec::new(),
+            trusted: EffectSet::PURE,
+        })))
+    }
+}
+
+#[test]
+fn recursive_summaries_propagate_across_long_cycles_and_wide_substitutions() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        for (bodies, width) in [(2048, 1), (1, 2048)] {
+            let mut source = Ring { bodies, width, subs_end: width, asks: 0 };
+            let mut solver = guard(Solver::new(), alloc);
+            assert!(matches!(solver.solve(0, &mut source), Ok(Answer::Have(()))));
+            assert_eq!(source.asks, bodies);
+            for i in 0..bodies {
+                let summary = solver.summary(i).expect("settled ring member");
+                assert_eq!(summary.via.len(), usize::try_from(width).expect("ring width"));
+                assert!(judge(summary).row.contains(EffectSet::STATE.union(EffectSet::DIVERGE)));
+            }
+            if bodies > 1 {
+                let start = bodies - 1;
+                let first = judge(solver.summary(start).expect("ring start")).witness[STATE].expect("state");
+                let steps = guard(chain(start, first, STATE, |i| solver.summary(i)), alloc);
+                assert!(steps.iter().map(|s| s.body).eq((0..bodies).rev()));
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_substitution_range_charges_unconditional_state() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut source = Ring { bodies: 1, width: 1, subs_end: 2, asks: 0 };
+        let mut solver = guard(Solver::new(), alloc);
+        assert!(matches!(solver.solve(0, &mut source), Ok(Answer::Have(()))));
+        // Judging the shared parameter alone would hide a missing global charge.
+        assert!(solver.summary(0).expect("settled ring").row.contains(EffectSet::STATE));
+    }
+}
+
+#[test]
+fn dense_call_substitutions_exhaust_the_scan_budget() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        // 1024 roots at each of 1024 calls exceed 128 visits per AIR row.
+        let body = guard(fixture(0x86), alloc);
+        let verified = body.verify().expect("dense call fixture");
+        let facts = Facts { body: verified.view(), width: None };
+        match scan(verified, &facts) {
+            Err(error) => assert_eq!(error, ScanError::TooManySubs),
+            Ok(Answer::Need(_)) => panic!("unexpected pending fixture"),
+            Ok(Answer::Have(result)) => {
+                let _result = guard(result, alloc);
+                panic!("dense scan returned a partial summary");
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_bound_arguments_share_one_judgment_and_keep_each_violation() {
+    use core::cell::Cell;
+    use crate::BoundArg;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let solver = guard(solved(&WORLD, &[0x11]), alloc);
+        let lookups = Cell::new(0usize);
+        let mut args = guard(blaze_own::cap::Vec::new(), alloc);
+        for arg in (0..SUB_ROOTS).rev() {
+            args.push(BoundArg {
+                at: Span { lo: arg, hi: arg + 1 },
+                arg,
+                bound: EffectSet::PURE_BOUND,
+                value: Target::Body(0x11),
+            });
+        }
+        let failures = check_bound_args(&args, |inst| {
+            lookups.set(lookups.get() + 1);
+            solver.summary(inst)
+        }).expect("settled callable");
+        let failures = guard(failures, alloc);
+        assert_eq!(lookups.get(), 1);
+        assert!(failures.iter().map(|failure| failure.arg.arg).eq(0..SUB_ROOTS));
+    }
+}
+
+#[test]
+fn indirect_closure_calls_substitute_the_captured_shared_cell() {
+    assert_chain(0x82, STATE, &[0x82, 0x30, 0x10]);
+}
+
+#[test]
+fn unsupported_integer_widths_keep_both_switch_arms() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        for inst in [0x83, 0x87] {
+            let body = guard(fixture(inst), alloc);
+            for width in [0, 32, 128, 129] {
+                let verified = body.verify().expect("integer comparison");
+                let facts = Facts { body: verified.view(), width: Some(width) };
+                let Answer::Have(result) = scan(verified, &facts).expect("scan comparison") else {
+                    panic!("unexpected pending comparison");
+                };
+                let result = guard(result, alloc);
+                assert_eq!(result.row.contains(EffectSet::ALLOC), width == 0 || width > 128);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_broad_callable_bound_cannot_authorize_device_io() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let arg = crate::BoundArg::<u32> {
+            at: Span { lo: 0, hi: 1 },
+            arg: 0,
+            bound: EffectSet::ALL_HOST_AND_DEVICE,
+            value: Target::Row {
+                row: EffectSet::DEVICE.union(EffectSet::NET),
+                from: RowFrom::FnPtrType,
+            },
+        };
+        let bad = guard(check_bound_args(&[arg], |_| None).expect("explicit row"), alloc);
+        assert_eq!(bad.len(), 1);
+        assert_eq!(bad[0].extra, EffectSet::NET);
+    }
 }

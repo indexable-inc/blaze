@@ -100,7 +100,7 @@ pub enum StaticKind {
 }
 
 /// What a call calls, as far as effects go.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Target<I> {
     /// A body whose summary is asked: a fn item or a method resolved at the instance's
     /// arguments, a closure's body, drop glue.
@@ -117,7 +117,7 @@ pub enum Target<I> {
 }
 
 /// Where a [`Target::Row`] came from, for the refusal's words.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum RowFrom {
     Foreign,
     Intrinsic,
@@ -128,7 +128,7 @@ pub enum RowFrom {
 }
 
 /// Why a call is unseen.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Unseen {
     /// A foreign function the foreign table does not know.
     Foreign,
@@ -490,14 +490,14 @@ pub fn intrinsic_effect_row(name: &str) -> Option<EffectSet> {
 /// Effect row of a known foreign (`extern "C"` / `"system"`) libc, POSIX, Linux, or Darwin
 /// symbol by its declared name.
 ///
-/// Every entry is conservative and honest:
-/// - `EffectSet::PURE`: pure memory/string primitives matching [`intrinsic_effect_row`].
-/// - `EffectSet::STATE`: non-blocking, non-allocating, non-panicking OS queries and syscalls.
-/// - `EffectSet::STATE | EffectSet::BLOCK`: blocking, non-allocating, non-panicking syscalls.
-/// - `EffectSet::STATE | EffectSet::ALLOC`: heap-allocating C/POSIX/Mach library calls.
-/// - `EffectSet::STATE | EffectSet::DIVERGE` (+ `PANIC` for `abort`): non-returning exit/exec calls.
-/// - `None`: unknown or callback/arbitrary-effect symbols (treated as [`Unseen::Foreign`], rule 3).
+/// Known host contracts include capability use independently of blocking and allocation.
+/// Unknown symbols return `None` so the driver retains [`Unseen::Foreign`] and charges
+/// [`EffectSet::HOST_ALL`]. A known symbol that can invoke arbitrary code gets that same row.
 pub fn foreign_effect_row(name: &str) -> Option<EffectSet> {
+    let blocking = EffectSet::STATE.union(EffectSet::BLOCK);
+    let fs = blocking.union(EffectSet::FS);
+    let net = blocking.union(EffectSet::NET);
+    let io = fs.union(net);
     match name {
         // Pure C memory and string primitives (no allocation, blocking, panic, or global state).
         "memcmp"
@@ -509,29 +509,21 @@ pub fn foreign_effect_row(name: &str) -> Option<EffectSet> {
         | "memmove"
         | "memset" => Some(EffectSet::PURE),
 
-        // Non-blocking, non-allocating, non-panicking POSIX / Linux / Darwin OS queries & syscalls.
-        // Thread metadata, TLS, signal masks, and non-blocking synchronization primitives.
+        // Thread, process and clock queries and nonblocking synchronization.
         "pthread_self"
         | "pthread_threadid_np"
         | "pthread_mach_thread_np"
         | "pthread_from_mach_thread_np"
         | "pthread_get_stackaddr_np"
         | "pthread_get_stacksize_np"
-        | "pthread_getattr_np"
         | "pthread_attr_init"
         | "pthread_attr_destroy"
         | "pthread_attr_getstack"
         | "pthread_attr_getstacksize"
-        | "pthread_getname_np"
-        | "pthread_setname_np"
         | "pthread_get_qos_class_np"
         | "pthread_set_qos_class_self_np"
         | "pthread_getspecific"
-        | "pthread_setspecific"
-        | "pthread_key_create"
         | "pthread_key_delete"
-        | "pthread_sigmask"
-        | "pthread_kill"
         | "pthread_mutex_trylock"
         | "pthread_mutex_unlock"
         | "pthread_cond_signal"
@@ -540,13 +532,10 @@ pub fn foreign_effect_row(name: &str) -> Option<EffectSet> {
         | "os_unfair_lock_unlock"
         | "__ulock_wake"
         | "sched_yield"
-        // Clocks, Mach timebase, and Mach port/task/thread/host inspection.
         | "clock_gettime"
         | "clock_getres"
         | "gettimeofday"
         | "time"
-        | "gmtime_r"
-        | "localtime_r"
         | "mach_absolute_time"
         | "mach_continuous_time"
         | "mach_timebase_info"
@@ -559,13 +548,9 @@ pub fn foreign_effect_row(name: &str) -> Option<EffectSet> {
         | "host_statistics64"
         | "task_info"
         | "thread_info"
-        | "thread_suspend"
         | "thread_resume"
         | "thread_get_state"
         | "vm_deallocate"
-        | "vm_read_overwrite"
-        | "mach_vm_read_overwrite"
-        // Process, identity, errno, sysctl, rusage, and environment reads.
         | "getpid"
         | "getppid"
         | "gettid"
@@ -578,31 +563,19 @@ pub fn foreign_effect_row(name: &str) -> Option<EffectSet> {
         | "getsid"
         | "setpgid"
         | "setsid"
-        | "getpeereid"
         | "__error"
         | "__errno_location"
-        | "sysconf"
         | "getpagesize"
-        | "sysctl"
-        | "sysctlbyname"
-        | "sysctlnametomib"
         | "getrusage"
         | "getrlimit"
-        | "getloadavg"
         | "getpriority"
         | "setpriority"
         | "memorystatus_control"
         | "proc_pidinfo"
-        | "proc_pidfdinfo"
         | "proc_pid_rusage"
-        | "proc_pidpath"
         | "proc_listallpids"
         | "uname"
-        | "isatty"
-        | "umask"
         | "getenv"
-        | "unsetenv"
-        // Signals.
         | "sigaction"
         | "signal"
         | "sigemptyset"
@@ -611,36 +584,62 @@ pub fn foreign_effect_row(name: &str) -> Option<EffectSet> {
         | "sigdelset"
         | "sigismember"
         | "sigaltstack"
-        | "sigprocmask"
-        | "kill"
-        | "killpg"
-        | "raise"
-        // Memory mapping, non-blocking fd/fs/socket setup, and entropy.
-        | "mmap"
-        | "munmap"
         | "mprotect"
-        | "madvise"
-        | "fcntl"
-        | "ioctl"
-        | "dup"
-        | "dup2"
         | "pipe"
         | "pipe2"
         | "kqueue"
         | "epoll_create1"
-        | "epoll_ctl"
         | "eventfd"
+        | "_dyld_image_count"
+        | "_dyld_get_image_name"
+        | "_dyld_get_image_vmaddr_slide"
+        | "_dyld_get_image_header"
+        | "posix_spawnattr_setflags"
+        | "posix_spawnattr_setsigdefault"
+        | "posix_spawnattr_setsigmask" => Some(EffectSet::STATE),
+
+        // Waits, including entropy acquisition before the random pool is ready.
+        "thread_suspend"
+        | "getrandom"
+        | "nanosleep"
+        | "clock_nanosleep"
+        | "usleep"
+        | "sleep"
+        | "pause"
+        | "waitpid"
+        | "wait4"
+        | "waitid"
+        | "pthread_join"
+        | "pthread_mutex_lock"
+        | "pthread_cond_wait"
+        | "pthread_cond_timedwait"
+        | "pthread_rwlock_rdlock"
+        | "pthread_rwlock_wrlock"
+        | "os_unfair_lock_lock"
+        | "os_unfair_lock_lock_with_options"
+        | "sem_wait"
+        | "futex"
+        | "__ulock_wait"
+        | "__ulock_wait2" => Some(blocking),
+
+        // File metadata and path operations can wait for storage just like reads.
+        "pthread_getname_np"
+        | "pthread_setname_np"
+        | "vm_read_overwrite"
+        | "mach_vm_read_overwrite"
+        | "proc_pidpath"
+        | "umask"
+        | "mmap"
+        | "munmap"
+        | "madvise"
         | "stat"
         | "lstat"
-        | "fstat"
         | "fstatat"
-        | "fstatfs"
         | "statfs"
         | "access"
         | "faccessat"
         | "readlink"
         | "readlinkat"
-        | "getcwd"
         | "chdir"
         | "fchdir"
         | "mkdir"
@@ -672,58 +671,57 @@ pub fn foreign_effect_row(name: &str) -> Option<EffectSet> {
         | "removexattr"
         | "utimensat"
         | "futimens"
+        | "pread"
+        | "pwrite"
+        | "preadv"
+        | "pwritev"
+        | "open"
+        | "openat"
+        | "fsync"
+        | "fdatasync"
+        | "msync"
+        | "sync"
+        | "flock" => Some(fs),
+
+        // Socket setup and options also exercise network authority.
+        "getpeereid"
         | "socket"
         | "socketpair"
-        | "bind"
         | "listen"
         | "setsockopt"
         | "getsockopt"
         | "getsockname"
         | "getpeername"
         | "shutdown"
-        | "getrandom"
-        | "getentropy"
-        | "arc4random_buf"
-        // Read-only dynamic linker / dyld metadata queries.
-        | "dladdr"
-        | "dlsym"
-        | "dlerror"
-        | "_dyld_image_count"
-        | "_dyld_get_image_name"
-        | "_dyld_get_image_vmaddr_slide"
-        | "_dyld_get_image_header"
-        // Non-allocating posix_spawnattr mutators (init/destroy may allocate on Darwin).
-        | "posix_spawnattr_setflags"
-        | "posix_spawnattr_setsigdefault"
-        | "posix_spawnattr_setsigmask" => Some(EffectSet::STATE),
-
-        // Genuinely blocking, non-allocating, non-panicking OS syscalls and lock waits.
-        "read"
-        | "write"
-        | "pread"
-        | "pwrite"
-        | "readv"
-        | "writev"
-        | "preadv"
-        | "pwritev"
-        | "open"
-        | "openat"
-        | "close"
-        | "fsync"
-        | "fdatasync"
-        | "msync"
-        | "sync"
-        | "fflush"
-        | "fcopyfile"
         | "accept"
         | "accept4"
-        | "connect"
         | "send"
+        | "recv"
+        | "recvfrom" => Some(net),
+
+        // An fd may be a file or a socket. Unix-domain destinations can use paths.
+        "sysctl"
+        | "sysctlbyname"
+        | "sysctlnametomib"
+        | "proc_pidfdinfo"
+        | "isatty"
+        | "fcntl"
+        | "ioctl"
+        | "dup"
+        | "dup2"
+        | "epoll_ctl"
+        | "fstat"
+        | "fstatfs"
+        | "bind"
+        | "read"
+        | "write"
+        | "readv"
+        | "writev"
+        | "close"
+        | "connect"
         | "sendto"
         | "sendmsg"
-        | "recv"
-        | "recvfrom"
-        | "recvmsg"
+        | "recvmsg" // SCM_RIGHTS can import file descriptors.
         | "poll"
         | "ppoll"
         | "select"
@@ -733,56 +731,62 @@ pub fn foreign_effect_row(name: &str) -> Option<EffectSet> {
         | "kevent_id"
         | "kevent_qos"
         | "epoll_wait"
-        | "epoll_pwait"
-        | "nanosleep"
-        | "clock_nanosleep"
-        | "usleep"
-        | "sleep"
-        | "pause"
-        | "waitpid"
-        | "wait4"
-        | "waitid"
-        | "flock"
-        | "pthread_join"
-        | "pthread_mutex_lock"
-        | "pthread_cond_wait"
-        | "pthread_cond_timedwait"
-        | "pthread_rwlock_rdlock"
-        | "pthread_rwlock_wrlock"
-        | "os_unfair_lock_lock"
-        | "os_unfair_lock_lock_with_options"
-        | "sem_wait"
-        | "futex"
-        | "__ulock_wait"
-        | "__ulock_wait2"
-        | "posix_spawn"
-        | "fork"
-        | "vfork" => Some(EffectSet::STATE.union(EffectSet::BLOCK)),
+        | "epoll_pwait" => Some(io),
 
-        // Process-terminating or image-replacing syscalls (do not return on success).
-        "_exit" | "exit" | "execv" | "execve" => Some(EffectSet::STATE.union(EffectSet::DIVERGE)),
-
-        // Unconditional process abort.
-        "abort" => Some(EffectSet::PANIC.union(EffectSet::STATE).union(EffectSet::DIVERGE)),
-
-        // Heap/VM-allocating C/POSIX/Mach library calls.
-        "malloc"
+        // Library calls that may allocate or take an internal lock.
+        "pthread_setspecific"
+        | "pthread_key_create"
+        | "unsetenv"
+        | "malloc"
         | "calloc"
         | "realloc"
         | "free"
         | "setenv"
-        | "realpath"
-        | "dlopen"
-        | "dlclose"
         | "host_processor_info"
         | "posix_spawnattr_init"
         | "posix_spawnattr_destroy"
         | "posix_spawn_file_actions_init"
         | "posix_spawn_file_actions_destroy"
         | "posix_spawn_file_actions_adddup2"
-        | "sandbox_free_error"
+        | "sandbox_free_error" => Some(blocking.union(EffectSet::ALLOC)),
+
+        // Library calls that may consult procfs, zoneinfo, or other host files.
+        "pthread_getattr_np"
+        | "gmtime_r"
+        | "localtime_r"
+        | "sysconf"
+        | "getloadavg"
+        | "getcwd"
+        | "getentropy"
+        | "arc4random_buf"
+        | "dladdr"
+        | "dlerror"
+        | "realpath" => Some(fs.union(EffectSet::ALLOC)),
+
+        // Process and image changes may run file actions and close inherited fds.
+        "posix_spawn"
+        | "vfork"
+        | "_exit"
+        | "execv"
+        | "execve" => Some(io.union(EffectSet::DIVERGE).union(EffectSet::ALLOC)),
+
+        // Signals, loader hooks, stream callbacks, atfork/exit handlers and NSS can run user code.
+        "pthread_sigmask"
+        | "sigprocmask"
+        | "pthread_kill"
+        | "kill"
+        | "killpg"
+        | "raise"
+        | "dlsym"
+        | "fflush"
+        | "fcopyfile"
+        | "fork"
+        | "exit"
+        | "abort"
+        | "dlopen"
+        | "dlclose"
         | "getpwuid"
-        | "getpwuid_r" => Some(EffectSet::STATE.union(EffectSet::ALLOC)),
+        | "getpwuid_r" => Some(EffectSet::HOST_ALL),
 
         _ => None,
     }
@@ -815,10 +819,11 @@ pub fn core_arch_intrinsic_effect_row(name: &str) -> Option<EffectSet> {
         }
         // CPU memory barriers, pause, and yield hints touch architectural ordering state but never
         // allocate, panic, or block.
-        "__isb" | "__dsb" | "__dmb" | "__yield" | "__wfe" | "__wfi" | "__sev" | "__sevl"
+        "__isb" | "__dsb" | "__dmb" | "__yield" | "__sev" | "__sevl"
         | "__nop" | "_mm_pause" | "_mm_lfence" | "_mm_sfence" | "_mm_mfence" => {
             Some(EffectSet::STATE)
         }
+        "__wfe" | "__wfi" => Some(EffectSet::STATE.union(EffectSet::BLOCK)),
         _ => None,
     }
 }
