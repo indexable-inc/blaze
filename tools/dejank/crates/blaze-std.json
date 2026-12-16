@@ -2,7 +2,7 @@
   "crate": "blaze-std",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3893,
+  "last_pr": 4004,
   "fixed": [
     {
       "pr": 3877,
@@ -66,13 +66,23 @@
         "crates/blaze-std/src/tests/syncs.rs",
         "crates/blaze-std/src/uuid.rs"
       ]
+    },
+    {
+      "pr": 4004,
+      "lane": "H133",
+      "severity": "P0",
+      "summary": "Harden bstd::gpu unified-slice lifetime bounds, drop-before-release ordering, Pod typed views, and scoped/RAII borrow guards",
+      "mechanism": "Bound UnifiedBytes::as_bytes to &self, privatized UnifiedBytesMut::into_bytes_mut, added Pod-enforcing try_as_slice/try_as_slice_mut, cleared Option<&[T]>/Option<&mut [T]> references before release on Drop and error/unwind paths in UnifiedSlice/UnifiedSliceMut/UnifiedBytesGuard/UnifiedBytesMutGuard, and added scoped GpuBackend::with_unified_bytes* and GpuBuf::with_unified_slice* callbacks (preserving trait compatibility for MetalGpuBackend until H118 migrates off ID-based release_unified_slice*).",
+      "files": [
+        "crates/blaze-std/src/gpu.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-3 cross-crate tuple audit (H74) closed all in-scope P0/P1 findings across blaze-std. Out-of-scope cross-crate note for blaze-own / blaze-typeck lane: crates/blaze-own/src/cap.rs safe explicit teardown (drop_with_fn / Box::drop_with_inner) accepts an arbitrary caller-supplied allocator without provenance binding when bypassing using/region syntax."
+    "notes": "Wave-3 cross-crate tuple audit (H74) and final runtime handoff closure (H133) closed all in-scope P0/P1 findings across blaze-std. Cross-crate handoff note: legacy GpuBackend::release_unified_slice* hooks remain only for MetalGpuBackend source compatibility until H118 migrates crates/blaze-silicon/src/gpu_backend.rs to GpuBackend::with_unified_bytes* and deletes ID-based release; blaze-own/cap.rs allocator provenance remains with H112."
   },
   "conclusions": [
     "ct_eq_u64 and ct_mask_from_bool were audited and verified constant-time/sound (do not re-investigate).",
@@ -81,6 +91,7 @@
     "Queue::try_pop uses typed Take::Pending to prevent unbounded spin, and rt/flight/sharded_flight/io/net cancellation and socket-leak races are fixed (#3893).",
     "alloc_stacks.rs binds ScratchMark::scratch() to mark depth and requires &mut [MaybeUninit<u8>] via from_uninit, closing both P0 soundness holes (H74).",
     "Materialized staging flushes, txn commits, and File::set_len use existing-only SyncExisting/TruncateExisting, and linked process waits distinguish transient interrupt wakes from deadline expiry (H74).",
-    "bstd::Heap layout forwarding, sync::Swap AllocatorClone + pin-bounded borrows + outside-lock retirement, VirtualStackAlloc commit-before-advance, Shared ownership Eq/Hash delegation, and eval/uuid/cache/replay_trace domain framing were verified clean (H74)."
+    "bstd::Heap layout forwarding, sync::Swap AllocatorClone + pin-bounded borrows + outside-lock retirement, VirtualStackAlloc commit-before-advance, Shared ownership Eq/Hash delegation, and eval/uuid/cache/replay_trace domain framing were verified clean (H74).",
+    "bstd::gpu unified views bind slice lifetimes to guards/callbacks, enforce Pod on all raw-byte typed casts, end active references before releasing borrows on drop/error/unwind, and provide scoped GpuBackend::with_unified_bytes* / GpuBuf::with_unified_slice* for H118 migration (H133)."
   ]
 }
