@@ -2368,6 +2368,32 @@ fn prewarm_pgo_frontier_and_prefetch_scale_past_16_with_spec_limit() {
         assert_eq!(callees.len(), FAN_COUNT, "hot PGO-weighted spec_limit=24 must prefetch all 24 callees (past old cap of 16)");
         assert_eq!(lazy.in_flight_len(), FAN_COUNT);
         lazy.withdraw_all_in_flight().expect("withdraw");
+
+        // Only half a deeper hop fits before cumulative credit runs out.
+        // Return its rows to Waiting so restarting from edge zero would duplicate them.
+        let mut wave = crate::code_pool::ReachableWave::for_run(false, alloc).expect("cold wave");
+        wave.ready(root_sym.0, 1);
+        let cold = crate::code_pool::ReachableRoots(None);
+        let half = COLD_PREFETCH_FANOUT / 2;
+        let limit = FAN_COUNT + half;
+        callees.clear();
+        for pass in 0..2 {
+            let (parent, depth) = wave.next_parent(limit).expect("remaining edges");
+            assert_eq!((parent, depth), (root_sym.0, 2));
+            lazy.prefetch_wave(parent, depth, &cold, limit, shared, None, &mut wave, &mut callees, &mut cached_ready);
+            assert_eq!(callees.len(), (pass + 1) * half);
+            assert_eq!(lazy.tally().wave_resumed_jobs, pass * half);
+            lazy.withdraw_all_in_flight().expect("release wave permits");
+            if pass == 0 {
+                assert!(!lazy.can_prefetch_wave(limit));
+                for _ in 0..half {
+                    lazy.note_executed_speculative();
+                }
+            }
+        }
+        assert_eq!(wave.next_parent(limit), None, "resume must preserve deeper-hop fanout");
+        let unique: BTreeSet<_> = callees.iter().map(|(job, _)| job.symbol).collect();
+        assert_eq!(unique.len(), COLD_PREFETCH_FANOUT);
     }
 
     // 2. Now `FAN_ROOT` is cached in `store`: test `prewarm_pgo_frontier` with `prior_symbols = None`

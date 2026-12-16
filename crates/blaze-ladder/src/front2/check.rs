@@ -42,6 +42,15 @@ pub const MOST_PROGRESS_ROUNDS: u32 = 2048;
 /// new distinct holes so a stuck fill loop cannot burn to `MOST_PROGRESS_ROUNDS`.
 const MOST_STALLED_ROUNDS: u32 = 64;
 
+/// Only the requested owner's check rounds count. Nested owners may use the
+/// same store while a fill is being made between rounds.
+pub(super) struct RoundWatch {
+    pub owner: ItemKey,
+    pub clock: blaze_core::wait::Monotonic,
+    pub rounds: u32,
+    pub elapsed: core::time::Duration,
+}
+
 /// Where a body is written: what its paths are resolved against.
 pub struct BodyScope<'s> {
     /// The body's checker key (its blocks' local items are its).
@@ -847,6 +856,8 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
         // `Frame::scope` (when not retaining a `'static` test trace) so multi-round bodies and
         // transitive `opaque_auto` defining-body checks reclaim 100% of per-round solver memory
         // immediately after each round instead of accumulating it in `BODY_SCRATCH`.
+        use blaze_core::wait::Clock as _;
+        let start = r.store.round_watch.as_ref().filter(|w| w.owner == owner).map(|w| w.clock.now());
         let step = if trace_ask.is_some() {
             run_one_round(
                 r,
@@ -893,6 +904,10 @@ pub(crate) fn check_rounds_as<'n, S: NamesSource<'n>>(
             r.store.round_scratch = slot;
             result.map_err(|error| CheckFail::Frame { owner, error })??
         };
+        if let (Some(from), Some(watch)) = (start, r.store.round_watch.as_mut()) {
+            watch.rounds += 1;
+            watch.elapsed += watch.clock.now().saturating_sub(from);
+        }
         let (needs, mut fills) = match step {
             RoundStep::CheckErr(error) => {
                 handle_check_error(r, body, owner, error, &mut leaks, asked.as_deref_mut(), alloc)?;
@@ -3193,6 +3208,11 @@ fn make_once<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,fill: Fill) -> R
             let (names, index, order) = (r.names, r.index, r.order);
             let alloc = r.store.work_alloc();
             let b = &*r.buckets.get_or_insert_with(|| Buckets::for_source_in(names, index, alloc));
+            // Multiple probes can queue the same hole before this round's fills run.
+            // Consult the live answer so retries after provisional invalidation still run.
+            if b.impls_seen(trait_, shape, seen).is_some() {
+                return Ok(());
+            }
             let mut heads = Lowering { names, keys: &mut *r.keys, store: &mut *r.store };
             match trait_question(names, &mut heads, b, trait_, shape, seen, order)? {
                 Made::Made => Ok(()),
@@ -3203,6 +3223,9 @@ fn make_once<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,fill: Fill) -> R
             let (names, index, order) = (r.names, r.index, r.order);
             let alloc = r.store.work_alloc();
             let b = &*r.buckets.get_or_insert_with(|| Buckets::for_source_in(names, index, alloc));
+            if b.inherent(shape, name).is_some() {
+                return Ok(());
+            }
             let mut heads = Lowering { names, keys: &mut *r.keys, store: &mut *r.store };
             match inherent_question(names, &mut heads, b, shape, name, order)? {
                 Made::Made => Ok(()),

@@ -148,9 +148,15 @@ pub struct CheckTimings {
     pub type_record_ns: u64,
     /// Absent when no body reached the type phase.
     pub type_record_source: Option<TypeRecordSource>,
+    /// Owner inference rounds within Check, excluding fills between rounds.
+    pub rounds: u32,
+    pub rounds_ns: u64,
     /// Owner and dependency heads, constants, statics, object and coroutine
     /// facts, and the lowering retained for future instances of this owner.
     pub table_facts_ns: u64,
+    /// Subsets of table_facts_ns spent locating and evaluating data dependencies.
+    pub fact_consts_ns: u64,
+    pub fact_statics_ns: u64,
 }
 
 /// What the back half asks of a front end. Functions are told apart by a dense index in

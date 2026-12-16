@@ -3619,6 +3619,7 @@ pub struct Store<'n> {
     pub type_misses: Rows<ItemKey, blaze_own::Vec<HeadMiss, Alloc<'static>>>,
     /// The body task's meter (front2 tables/cost.rs), when one measures: a measurement only.
     pub cost: Option<&'n super::tables::cost::Cost<'n>>,
+    pub(super) round_watch: Option<super::check::RoundWatch>,
     /// The request's table of trait goals shared by every body (front2 tables/goals.rs,
     /// blaze-solve share.rs), when the body task shares them; `None` solves every goal here.
     pub goals: Option<&'n dyn blaze_solve::share::GoalShare>,
@@ -4349,6 +4350,7 @@ impl<'n> Store<'n> {
             closures: super::foreign_closures::ClosureRows::new_in(alloc),
             type_misses: Rows::new_in(alloc),
             cost: None,
+            round_watch: None,
             goals: None,
             goal_hits: blaze_own::Vec::new_in(alloc),
             trace: None,
@@ -4398,7 +4400,7 @@ impl<'n> Store<'n> {
             trait_defs, fn_gaps, gat_const_params, member_frames, const_waits,
             ctors, statics, opaques, rpitit_traits, rpitit_defaults, rpitit_impls, hidden,
             locals, anon_marks, lives, sources, prepared, reads, closures, type_misses,
-            cost, goals, goal_hits, trace, traced, more_needs,
+            cost, round_watch, goals, goal_hits, trace, traced, more_needs,
             inferred_outputs, inferring_output_stack, inferred_output_wanted, inferred_output_cycle,
             inline_for_probe, inline_for_ran, needs, seeds, seed_error, lowered, imported,
             asks, asked, gate, stretch_facts, stretch_facts_crate, seed_on_ensure,
@@ -4464,6 +4466,7 @@ impl<'n> Store<'n> {
         closures.clear();
         type_misses.clear();
         *cost = None;
+        *round_watch = None;
         *goals = None;
         goal_hits.clear();
         *trace = None;
@@ -4522,6 +4525,7 @@ impl<'n> Store<'n> {
         self.reads = super::body_reads::Digests::new_in(work);
         self.closures = super::foreign_closures::ClosureRows::new_in(work);
         self.cost = None;
+        self.round_watch = None;
         self.goals = None;
         self.goal_hits = blaze_own::Vec::new_in(work);
         self.trace = None;

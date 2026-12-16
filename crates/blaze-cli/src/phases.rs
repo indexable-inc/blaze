@@ -493,7 +493,11 @@ fn run_cache_stats(tally: &crate::run_parent::RunTally) -> impl fmt::Display + '
             tally.boot_first_omission.map_or("none", |reason| reason.as_str()),
             tally.boot_publish.as_str(),
             tally.codes.quotient_hits,
-        )
+        )?;
+        if tally.codes.wave_resumed_jobs != 0 {
+            write!(f, " wave_resumed_jobs={}", tally.codes.wave_resumed_jobs)?;
+        }
+        Ok(())
     })
 }
 
@@ -983,11 +987,12 @@ mod tests {
         tally.opt_rejected_dependency = 5;
         tally.opt_malformed = 6;
         tally.codes.quotient_hits = 0;
+        tally.codes.wave_resumed_jobs = 8;
         assert_eq!(
             std::format!("{}", super::run_cache_stats(tally)),
             "opt_hits=3 opt_promoted=3 opt_preloaded=2 opt_cas_replayed=1 opt_compiled=2 \
              opt_rejected_target=4 opt_rejected_dependency=5 opt_malformed=6 \
-             boot_image_hit=false boot_image=rebuilt boot_miss=missing_manifest boot_omitted=0 boot_first_omission=none boot_publish=published quotient_hits=0",
+             boot_image_hit=false boot_image=rebuilt boot_miss=missing_manifest boot_omitted=0 boot_first_omission=none boot_publish=published quotient_hits=0 wave_resumed_jobs=8",
         );
     }
 

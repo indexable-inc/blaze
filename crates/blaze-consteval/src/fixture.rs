@@ -21,7 +21,7 @@ use blaze_typeck::{
     Needs, PNode, PTy, PortableTys, UintTy, Variant, check, ExprId, PatId, Range,
 };
 
-use crate::machine::{Answer, Codes, Need, NeedKind, Settle, value_of};
+use crate::machine::{Answer, Codes, Need, NeedKind, Settle};
 use crate::record::{ConstRecord, RecordKey};
 use crate::{ConstError, ConstWorld, FnKind, FnTraitMethod, IntRepr, Intrinsic, LayoutFacts, Layouts, Limits, ReprAttrs, Typed, ValidRange};
 use blaze_build::instance_key;
@@ -352,6 +352,8 @@ pub struct World {
     texts: Vec<(ItemKey, String)>,
     bodies: Vec<Body>,
     store: Vec<ConstRecord<Alloc<'static>>>,
+    #[cfg(test)]
+    pub(crate) record_lookups: core::cell::Cell<usize>,
     /// Attached ZIR converted to the checker form, with owned text and literal spellings.
     lowered: Vec<(ItemKey, Result<PendingBody, Skip>)>,
     anon: u32,
@@ -442,6 +444,8 @@ impl World {
             texts: Vec::new_in(heap()),
             bodies: Vec::new_in(heap()),
             store: Vec::new_in(heap()),
+            #[cfg(test)]
+            record_lookups: core::cell::Cell::new(0),
             lowered: Vec::new_in(heap()),
             anon: 0,
             drop_impls: Vec::new_in(heap()),
@@ -1064,8 +1068,8 @@ impl World {
         let args = ground.intern_list(&values).expect("the arguments in the ground table");
         let mut settle = Settle::new(Need { kind: NeedKind::Value, item, args }, 64, alloc);
         let mut last = None;
-        while let Some(n) = settle.next() {
-            let answer = value_of(&*self, &mut layout, &mut codes, n.item, n.args, &mut ground, self.limits, alloc);
+        while settle.next().is_some() {
+            let answer = settle.evaluate(&*self, &mut layout, &mut codes, &mut ground, self.limits);
             let step = match answer {
                 Ok(Answer::Done(rec)) => {
                     let key = rec.key;
@@ -1270,6 +1274,8 @@ impl ConstWorld for World {
     }
 
     fn record(&self, key: RecordKey) -> Fetch<&ConstRecord<Alloc<'_>>> {
+        #[cfg(test)]
+        self.record_lookups.set(self.record_lookups.get() + 1);
         self.store.iter().find(|r| r.key == key).ok_or(Missing)
     }
 

@@ -25,6 +25,19 @@ cannot identify a later build stall. In the `--stats` top-function tables, `regu
 counts successful ordinary builds. The totals cover checked-body lowering (`air`),
 verification and address-use scanning (`address_scan`), and direct selection or LIR
 materialization (`stage_b`). JIT `serve` sums per-demand latencies, which can overlap.
+On the `run jit` line, `wave_resumed_jobs` counts speculative jobs begun after a
+partially scanned parent regained credit. Zero is omitted. Cached and skipped
+edges do not count. Compare with `need_rpcs`, `serve` and wall time to assess impact.
+
+Check the sample's `Process` and `Path` before attributing a stall. When running under
+`/usr/bin/time`, sample the Blaze compiler process directly. The wrapper only waits.
+In `lower_top`, `fact_consts` and `fact_statics` are inside `table_facts`. The separate
+`consts` timer measures constant pulls during make. `vtables` and `seal_reads` are inside
+`resolve_refs`. `ref_retries` counts resolution retries and `ref_fills` measures the work
+between attempts, including any nested owner checks. Avoid adding overlapping times.
+For a `type_record` peak from `Check`, `peak_rounds` and `round_time` report the
+slowest owner's inference rounds and their total duration. The difference from
+that owner's peak includes fills between rounds and work outside inference.
 
 ## slow-is-p0-traced (rule 16)
 

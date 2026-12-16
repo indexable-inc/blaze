@@ -92,33 +92,66 @@ pub fn static_values<'c, 'n, S: NamesSource<'n>>(
     })))
 }
 
+/// Eager and lazy programs must walk the same relocations, even on a cache hit.
+/// The stack fixes visit order. Membership never shifts a sorted prefix.
+pub(crate) struct StaticWorklist {
+    todo: Vec<ItemKey, Alloc<'static>>,
+    done: blaze_hash::HashSet<ItemKey, Alloc<'static>>,
+}
+
+impl StaticWorklist {
+    pub(crate) fn new(keys: impl IntoIterator<Item = ItemKey>, lists: Alloc<'static>) -> Self {
+        let mut todo = Vec::new_in(lists);
+        todo.extend(keys);
+        todo.sort_unstable_by(|a, b| b.cmp(a));
+        todo.dedup();
+        Self { todo, done: blaze_hash::HashSet::new_in(lists) }
+    }
+
+    pub(crate) fn next_key(&mut self) -> Result<Option<ItemKey>, (ItemKey, Box<str>)> {
+        while let Some(k) = self.todo.pop() {
+            if !self.done.insert(k) {
+                continue;
+            }
+            if self.done.len() > MOST_STATICS {
+                return Err((k, format!("more than {MOST_STATICS} statics reached (the work list's bound)").into_boxed_str()));
+            }
+            return Ok(Some(k));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn follow(&mut self, record: &DataRecord<Global>) {
+        for a in &record.allocs {
+            for reloc in &a.relocs {
+                if let DataTarget::Static(s) = reloc.target && !self.done.contains(&s) {
+                    self.todo.push(s);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn static_values_by_key<'n, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     keys: impl IntoIterator<Item = ItemKey>,
 ) -> (Statics, Vec<(ItemKey, Box<str>), Alloc<'static>>) {
     // Head creation may reset per-body scratch while walking relocations.
     let lists = r.store.tys.alloc();
-    let mut todo = Vec::new_in(lists);
-    todo.extend(keys);
-    // Popped from the end: sorted descending, so the smallest key is evaluated first.
-    todo.sort_unstable_by(|a, b| b.cmp(a));
-    todo.dedup();
-    let mut done: Vec<ItemKey, Alloc<'static>> = Vec::new_in(lists);
+    let mut work = StaticWorklist::new(keys, lists);
     let mut values: Vec<(ItemKey, DataRecord<Global>), Global> = Vec::new_in(Global);
     let mut kinds: Vec<(ItemKey, StaticItem), Global> = Vec::new_in(Global);
     let mut refused: Vec<(ItemKey, Box<str>), Alloc<'static>> = Vec::new_in(lists);
     let mut foreign: Vec<(ItemKey, Box<str>), Global> = Vec::new_in(Global);
-    while let Some(k) = todo.pop() {
-        let Err(at) = done.binary_search(&k) else { continue };
-        done.insert(at, k);
-        if done.len() > MOST_STATICS {
-            refused.push((
-                k,
-                format!("more than {MOST_STATICS} statics reached (the work list's bound)")
-                    .into_boxed_str(),
-            ));
-            break;
-        }
+    loop {
+        let k = match work.next_key() {
+            Ok(Some(k)) => k,
+            Ok(None) => break,
+            Err(error) => {
+                refused.push(error);
+                break;
+            }
+        };
         let mut out = blaze_own::String::new_in(lists);
         match foreign_static_of(r, k, &mut out) {
             Ok(Some(kind)) => {
@@ -134,15 +167,7 @@ pub(crate) fn static_values_by_key<'n, S: NamesSource<'n>>(
         }
         match one_static(r, k) {
             Ok((record, kind)) => {
-                for a in record.allocs.iter() {
-                    for reloc in a.relocs.iter() {
-                        if let DataTarget::Static(s) = reloc.target
-                            && done.binary_search(&s).is_err()
-                        {
-                            todo.push(s);
-                        }
-                    }
-                }
+                work.follow(&record);
                 values.push((k, record));
                 kinds.push((k, kind));
             }

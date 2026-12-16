@@ -1751,6 +1751,8 @@ pub(crate) struct Tally {
     pub made: usize,
     pub unkeyed: usize,
     pub need_rpcs: u64,
+    /// Speculative jobs begun from a saved callee cursor after credit returned.
+    pub wave_resumed_jobs: usize,
     pub quotient_hits: u64,
     pub make_ns: u64,
     pub verify_ns: u64,
@@ -2273,6 +2275,14 @@ fn begin_walk_for_pool<'w, 'a, F: Front>(
         )?;
         Ok((begun, crate::code_pool::WorkerVerify::CacheMiss))
     }
+}
+
+/// A paused wave keeps its original PGO ordering and deeper-hop fanout.
+/// Walk rows are stable, but their current state is checked on each visit.
+pub(crate) struct WaveTail<'a> {
+    callees: CapScratch<'a, (usize, [u8; 32], ItemKey, u64)>,
+    cursor: usize,
+    cold_begun: usize,
 }
 
 enum PrefetchPolicy<'a, 'run> {
@@ -2947,8 +2957,18 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             }
             let cur_row = expand_queue[eq_idx];
             eq_idx += 1;
+            let tail = match &mut policy {
+                PrefetchPolicy::Wave { parent, frontier, .. } => frontier.take_tail(*parent, parent_depth),
+                PrefetchPolicy::Profile(_) => None,
+            };
+            let resumed = tail.is_some();
+            let mut cursor = 0;
             callees.clear();
-            if let Some(started) = self.started.as_ref() {
+            if let Some(tail) = tail {
+                callees = tail.callees;
+                cursor = tail.cursor;
+                cold_begun = tail.cold_begun;
+            } else if let Some(started) = self.started.as_ref() {
                 for &callee in started.walk.declared(cur_row) {
                     let Ok(idx) = usize::try_from(callee) else { continue };
                     if started.walk.kind(idx) == RowKind::Instance && (wave || started.walk.how(idx) == How::Waiting) {
@@ -2963,17 +2983,20 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                         }
                     }
                 }
+                callees.sort_by(|a, b| b.3.cmp(&a.3));
             }
-            if callees.is_empty() {
-                continue;
-            }
-            callees.sort_by(|a, b| b.3.cmp(&a.3));
-            for &(callee, sym, tabled, weight) in callees.as_slice() {
+            for edge in cursor..callees.len() {
+                let (callee, sym, tabled, weight) = callees[edge];
                 let unweighted = weight < hot_threshold;
+                if unweighted && (!wave || parent_depth > 0) && cold_begun >= cold_fanout {
+                    break;
+                }
                 let cap = if unweighted && !wave { cold_limit } else { spec_limit };
-                if out_callees.len() >= spec_limit || !self.can_prefetch(spec_limit, cap)
-                    || (unweighted && (!wave || parent_depth > 0) && cold_begun >= cold_fanout)
-                {
+                if out_callees.len() >= spec_limit || !self.can_prefetch(spec_limit, cap) {
+                    if let PrefetchPolicy::Wave { parent, frontier, .. } = &mut policy {
+                        frontier.pause(*parent, parent_depth, WaveTail { callees, cursor: edge, cold_begun });
+                        return;
+                    }
                     break;
                 }
                 match &mut policy {
@@ -2997,6 +3020,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                 }
                 match self.try_begin_speculative(callee, next_depth, spec_limit, cap, shared) {
                     SpeculativeBegin::Begun(job) => {
+                        self.tally.wave_resumed_jobs += usize::from(resumed);
                         cold_begun += usize::from(unweighted);
                         with alloc = out_callees.get().1 { out_callees.push((job, weight)) };
                     }
