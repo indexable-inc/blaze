@@ -12,7 +12,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_zir::{Edition, RangeU32, SyntaxKind, ZirView, word_kind};
 
-use crate::rules::prefer_bstd_battery::{HeapImports, cap_exports, parse_collection_bit};
+use crate::rules::prefer_bstd_battery::{ScopeImports, cap_exports, parse_collection_bit};
 use crate::sequences::{
     ArgOf, BANG, BAR, BRACE, CLOSE, Cut, DOT, DOTDOT, Guard, LT, NE, NO_WORD, OPEN, OTHER,
     SAW_AMP, SAW_ATTR_SPECIAL, SAW_BUCKET_VEC, SAW_CAPABILITY, SAW_CELL, SAW_COLLECT,
@@ -212,6 +212,7 @@ struct Frame {
     /// restored on leaving a module/function/impl/trait block.
     saved_battery_bound: u128,
     saved_cap_types: u16,
+    saved_digest_context: bool,
     /// True when this `{` opened a `where const { ... }` or `using { ... }` group inside a `fn` signature (so its
     /// matching `}` decrements `Sig::depth` rather than ending a function body).
     in_sig: bool,
@@ -1505,7 +1506,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
         wave1: &mut crate::wave1::Stream<'_, '_>,
     ) using alloc: Alloc<'_> {
         let n = self.toks.len();
-        self.enter_heap_scope(0, n, false);
+        self.enter_import_scope(0, n, false);
         let run_seqs = (self.saw & SAW_SEQ) != 0
             && (self.rules.runs_any(SEQUENCE_RULES_MASK) || (WAVE1 && wave1.runs_sequences()));
         let run_attr = (self.saw & SAW_ATTR_SPECIAL) != 0;
@@ -1663,6 +1664,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 K::P(b'}') => {
                     if let Some(frame) = self.frames.pop() {
                         self.cap_types = frame.saved_cap_types;
+                        self.scope.has_digest_context = frame.saved_digest_context;
                         if frame.in_sig {
                             if let Some(sig) = &mut self.sig {
                                 sig.depth = sig.depth.saturating_sub(1);
@@ -1879,6 +1881,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                         open_tok: open_tok as u32,
                         saved_battery_bound: self.battery_bound,
                         saved_cap_types: self.cap_types,
+                        saved_digest_context: self.scope.has_digest_context,
                         in_sig: true,
                     });
                     return;
@@ -1902,12 +1905,13 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             open_tok: open_tok as u32,
             saved_battery_bound: self.battery_bound,
             saved_cap_types: self.cap_types,
+            saved_digest_context: self.scope.has_digest_context,
             in_sig: false,
         });
         // Split modules have already resolved direct use items in their keyed scope.
         let module = block == Block::Module && !self.has_holes;
         let end = self.closing(open_tok).unwrap_or(self.toks.len());
-        self.enter_heap_scope(open_tok + 1, end, module);
+        self.enter_import_scope(open_tok + 1, end, module);
     }
 
     /// A child item: its scope, from where it is in this item's text.
@@ -2044,6 +2048,7 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
             unsafe_proven: self.scope.unsafe_proven || self.in_proof_region(t.start),
             battery_bound: self.battery_bound,
             cap_types: self.cap_types,
+            has_digest_context: self.scope.has_digest_context,
             context,
         };
         self.children.push(scope);
@@ -5301,15 +5306,20 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
 
     /// Local imports are in scope even before their declaration. Skip nested groups by
     /// delimiter index so each token belongs to a single scope, regardless of nesting.
-    fn enter_heap_scope(&mut self, mut i: usize, end: usize, module: bool) {
+    fn enter_import_scope(&mut self, mut i: usize, end: usize, module: bool) {
+        // Whole files see direct imports here, including ones after a function.
+        // Outlined imports become holes and arrive through ModuleBindings instead.
+        let read_digest = matches!(self.innermost(), Block::File | Block::Module)
+            && (module || !self.scope.has_digest_context)
+            && (self.has_holes || self.rules.runs(Rule::LossyIoInDigest));
         // An inline module without imports still resets the parent's bindings.
-        if self.saw & SAW_USE == 0 {
+        if self.saw & SAW_USE == 0 && !read_digest {
             if module {
                 self.cap_types = 0;
             }
             return;
         }
-        let mut imports = HeapImports::default();
+        let mut imports = ScopeImports::default();
         while i < end {
             let t = self.toks[i];
             if t.k == K::P(b'#') && self.tok(i + 1).is_some_and(|open| open.k == K::P(b'[')) {
@@ -5327,10 +5337,17 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 && !self.tok(i + 1).is_some_and(|next| next.k == K::P(b'<'))
             {
                 imports.read_use(&self.text[t.end as usize..]);
+            } else if read_digest && t.word() == W_EXTERN && !t.in_attr()
+                && self.tok(i + 1).is_some_and(|next| next.word() == W_CRATE)
+            {
+                imports.read_extern(&self.text[t.end as usize..]);
             }
             i = self.closing(i).unwrap_or(i) + 1;
         }
         self.cap_types = imports.resolve(self.cap_types, module);
+        if read_digest {
+            self.scope.has_digest_context = imports.digest_context(self.scope.has_digest_context, module);
+        }
     }
 
     fn capability_constructor(&self, first: usize) -> bool {
@@ -7208,22 +7225,6 @@ fn contains_ignore_case(text: &str, needle: &str) -> bool {
 #[inline]
 fn is_word_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
-}
-
-/// The ratchet's `cfg_test` (`inner`: `inner_cfg_test`) at the start of `rest`: the attribute's
-/// length.
-pub(crate) fn cfg_test_end(rest: &str, inner: bool) -> Option<usize> {
-    let open = if inner { "#![cfg(" } else { "#[cfg(" };
-    let r = rest.strip_prefix(open)?;
-    if r.starts_with("test)]") {
-        return Some(open.len() + "test)]".len());
-    }
-    let inside = r.strip_prefix("all(test")?;
-    if inside.bytes().next().is_some_and(is_word_byte) {
-        return None;
-    }
-    let close = inside.find(']')?;
-    (close > 0 && inside.as_bytes()[close - 1] == b')').then(|| open.len() + "all(test".len() + close + 1)
 }
 
 /// allocs.rs's `allowed`: `#!?\[[^\]]*\b(?:allow|expect)\([^\]]*\bblaze::implicit_allocator\b`

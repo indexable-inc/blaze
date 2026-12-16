@@ -853,6 +853,97 @@ fn wildcard_enum_match_is_controlled_by_typed_lint_levels() {
 }
 
 #[test]
+fn edition_module_rules_follow_step_and_file_levels() {
+    for (rule, template, id, name, lint_name) in [
+        (Rule::FailOpenBudgetBreak, Template::FailOpenBudgetBreak, 118, "fail-open-budget-break", "fail_open_budget_break"),
+        (Rule::BoolStateAcrossTry, Template::BoolStateAcrossTry, 119, "bool-state-across-try", "bool_state_across_try"),
+        (Rule::LossyIoInDigest, Template::LossyIoInDigest, 120, "lossy-io-in-digest", "lossy_io_in_digest"),
+        (Rule::NestedLinearScan, Template::NestedLinearScan, 121, "nested-linear-scan", "nested_linear_scan"),
+    ] {
+        assert_eq!(rule.id(), id);
+        assert_eq!(template as u16, crate::TEMPLATE_BASE + id);
+        assert_eq!(template.rule(), rule);
+        assert_eq!(template.kind(), name);
+        assert_eq!(rule.name(), name);
+        assert_eq!(rule.lint(), Some(lint_name));
+        assert_eq!(Rule::from_name(name), Some(rule));
+        assert_eq!(Rule::from_lint(lint_name), Some(rule));
+        assert_eq!(rule.version(), 1);
+        assert_eq!(rule.exempt(), TestBits::ANY);
+        assert!(!rule.typed());
+        for (step, level) in [
+            (Step::Rust, Level::Off),
+            (Step::Suggest, Level::Off),
+            (Step::Edition, Level::Error),
+            (Step::Strict, Level::Error),
+        ] {
+            assert_eq!(step.rules().runs(rule), level == Level::Error, "{name}");
+            assert_eq!(step.levels().of(rule), level, "{name}");
+        }
+        let root = fixture_text(format_args!("#![deny(blaze::{lint_name})]\n"));
+        let marks = RootMarks::read(&root);
+        assert!(marks.denies(rule));
+        assert!(marks.rules(Step::Rust.rules()).runs(rule));
+        assert_eq!(marks.levels(Step::Rust.levels()).of(rule), Level::Error);
+    }
+    assert!(crate::pgo::is_perf_rule(Rule::NestedLinearScan));
+}
+
+#[test]
+fn edition_module_diagnostics_pin_ranges_kinds_and_advice() {
+    let alloc = blaze_own::testing::heap().alloc();
+    for (template, text, control, kind, range, hint) in [
+        (
+            Template::FailOpenBudgetBreak,
+            "fn f() -> Result<bool, E> { loop { if steps >= MAX_STEPS { break; } } Ok(false) }",
+            "fn f() -> Result<bool, E> { loop { if steps >= MAX_STEPS { return Err(Limit); } } Ok(false) }",
+            "fail-open-break", "break", "explicit `Err(..)` limit error",
+        ),
+        (
+            Template::BoolStateAcrossTry,
+            "impl Db { fn f(&mut self) { self.in_tx = true; self.flush()?; self.in_tx = false; } }",
+            "impl Db { fn f(&mut self) { self.in_tx = true; let r = self.flush(); self.in_tx = false; r?; } }",
+            "bool-across-try", "self.in_tx = true", "RAII rollback",
+        ),
+        (
+            Template::LossyIoInDigest,
+            "fn listing_digest() { for e in fs::read_dir(p)?.flatten() { visit(e); } }",
+            "fn listing_digest() { for e in fs::read_dir(p)? { visit(e?); } }",
+            "read-dir-flatten", "flatten", "directory entry errors",
+        ),
+        (
+            Template::NestedLinearScan,
+            "fn f() { for x in items { Vec::contains(&xs, &x); } }",
+            "fn f() { for x in 0..8 { Vec::contains(&xs, &x); } }",
+            "ufcs-linear-scan", "Vec::contains(&xs, &x)", "linear scan inside a loop",
+        ),
+    ] {
+        let rules = RuleSet::only(&[template.rule()]);
+        let mut out = Findings::new_in(alloc);
+        let unit = Unit { text, holes: &[], scope: FILE };
+        let mut scratch = crate::Scratch::new_in(alloc);
+        let variants = Variants::new_in(alloc);
+        let run = crate::lint_in_scratch(&rules, &unit, &variants, 0, &mut scratch, &mut out)
+            .expect("lint edition fixture");
+        assert_eq!(run.walk_visits, run.tokens as usize);
+        assert_eq!(out.list.len(), 1, "{text}");
+        let finding = &out.list[0];
+        assert_eq!(finding.template, template);
+        assert_eq!(crate::kind_of(template, out.args_of(finding)), Some(kind));
+        assert_eq!(finding.range.of(text), range);
+        let rendered = message(&rules, text, &out, finding);
+        assert!(rendered.contains(hint), "{rendered}");
+        with alloc = alloc {
+            assert_partitioned_findings(text, template, &[(template, finding.range.start, finding.range.end)]);
+        }
+        assert!(found(&rules, control, FILE).is_empty(), "{control}");
+        for test in [TestBits::CFG, TestBits::ATTR] {
+            assert!(found(&rules, text, Scope::file(test, false, false)).is_empty(), "{text}");
+        }
+    }
+}
+
+#[test]
 fn strict_module_rules_are_registered_with_deny_defaults() {
     for (rule, template, id, name, lint) in [
         (Rule::SwallowedErrorCause, Template::SwallowedErrorCause, 100, "swallowed-error-cause", "swallowed_error_cause"),
@@ -2023,7 +2114,12 @@ fn zir_tokens_match_text_lint_around_item_holes() {
         "        let kept = parse(n).map_err(|_e| format!(\"{_e}\"));\n",
         "        let value = match store.read(n) { Err(_) => None, Ok(x) => x };\n",
         "        match tag { ZirTag::Bind if n != 0 => digest(0..=n, value), _ => todo /* trivia */ !() }\n",
-        "    }\n    // alloc: after the child\n}\n",
+        "    }\n",
+        "    fn search() -> Result<(), E> { loop { if fuel == 0 { break; } } Ok(()) }\n",
+        "    impl Db { fn commit(&mut self) -> Result<(), E> { self.busy = true; self.flush()?; self.busy = false; Ok(()) } }\n",
+        "    fn scan() { for e in fs::read_dir(p)?.flatten() { Vec::contains(&seen, &e); } }\n",
+        "    use blake3::Hasher;\n",
+        "    // alloc: after the child\n}\n",
     );
     let alloc = blaze_own::testing::heap().alloc();
     let zir = parsed_zir(text, alloc);
@@ -2033,6 +2129,7 @@ fn zir_tokens_match_text_lint_around_item_holes() {
         Rule::Allocs, Rule::LeftUndone, Rule::IncompleteKeyHashDestructure, Rule::SilentStoreErrorDrop,
         Rule::LossyMapErr, Rule::SwallowedErrorCause,
         Rule::EagerOkOrConstruct, Rule::LargeResultErr,
+        Rule::FailOpenBudgetBreak, Rule::BoolStateAcrossTry, Rule::LossyIoInDigest, Rule::NestedLinearScan,
     ]);
     let mut scratch = Vec::new();
     let mut expected = Findings::new_in(alloc);
@@ -2048,6 +2145,7 @@ fn zir_tokens_match_text_lint_around_item_holes() {
         Template::IncompleteKeyHashDestructure, Template::SilentStoreErrorDrop,
         Template::LossyMapErr, Template::SwallowedErrorCause,
         Template::EagerOkOrConstruct, Template::LargeResultErr,
+        Template::FailOpenBudgetBreak, Template::BoolStateAcrossTry, Template::LossyIoInDigest, Template::NestedLinearScan,
     ] {
         assert_eq!(expected.list.iter().filter(|finding| finding.template == template).count(), 1, "{template:?}");
     }
@@ -2056,21 +2154,30 @@ fn zir_tokens_match_text_lint_around_item_holes() {
 
 /// The file linted item by item, as a driver does: the root with its items as holes, then each
 /// item in its parent's scope for it, its own children as holes. Ranges made absolute.
-fn split(text: &str, scope: Scope) -> Vec<Abs> using alloc: Alloc<'_> {
+fn split(text: &str, scope: Scope, prelexed: bool) -> Vec<Abs> using alloc: Alloc<'_> {
     let zir = parsed_zir(text, alloc);
     let units = Units::plan_zir(zir.view(), alloc).expect("plan ZIR fixture");
     let mut scopes = Vec::new();
     let mut runs = Vec::with_capacity(units.list.len());
-    let mut got = Vec::new();
     let mut out = Findings::new_in(alloc);
-    units.lint_all_zir(&RuleSet::ALL, zir.view(), scope, alloc, &mut out, &mut scopes, |done| {
+    let record = |done: crate::UnitLinted| {
         runs.push((units.list[done.unit].base, done.findings));
-    }).expect("lint ZIR fixture");
+    };
+    let result = if prelexed {
+        units.lint_all_zir(&RuleSet::ALL, zir.view(), scope, alloc, &mut out, &mut scopes, record)
+    } else {
+        units.lint_all(&RuleSet::ALL, text, scope, alloc, &mut out, &mut scopes, record)
+    };
+    scopes.free();
+    if let Err(error) = result {
+        runs.free();
+        panic!("lint item fixture: {error:?}");
+    }
+    let mut got = Vec::new();
     for (base, run) in runs.iter() {
         got.extend_from_iter(out.list[run.range()].iter().map(|f| (f.template, base + f.range.start, base + f.range.end)));
     }
     runs.free();
-    scopes.free();
     got
 }
 
@@ -2273,7 +2380,7 @@ fn check_file(text: &str, scope: Scope, plant: Plant) -> Result<(), Broke> using
         list
     };
     let all = LinearGuard::new(shift(whole(text, scope)), move |rows| rows.drop_with(alloc));
-    let parts = LinearGuard::new(shift(split(text, scope)), move |rows| rows.drop_with(alloc));
+    let parts = LinearGuard::new(shift(split(text, scope, true)), move |rows| rows.drop_with(alloc));
     let cut = LinearGuard::new(boundaries(text), move |cut| with alloc = alloc { cut.free() });
     for (template, start, end) in all.iter() {
         if !cut.contains(start) || !cut.contains(end) {
@@ -2454,7 +2561,13 @@ fn split_own(text: &str, scope: Scope, plant: OwnPlant) -> Result<Vec<Abs>, Brok
         let own = units.own(at, text, alloc).map_err(|e| blaze_sim::broke!(harness: format_args!("unit {at}'s own text was refused: {e:?}")))?;
         out.clear();
         let geometry = crate::Geometry { base: plan.base, len: plan.end - plan.base, holes };
-        let linted = crate::lint_own_in(&RuleSet::ALL, &own, scopes[at], geometry, Some(variants.view()), alloc, &mut out)
+        // Import items are holes. Supply their bindings before walking this unit, as in lint_all_zir.
+        let mut here = scopes[at];
+        let view = zir.view();
+        if here.test == TestBits::NONE && (at == 0 || view.item_kind.get(at - 1) == Some(&(blaze_zir::ItemKind::Mod as u8))) {
+            here = here.with_module_bindings(crate::module_bindings_zir(view, at), at != 0);
+        }
+        let linted = crate::lint_own_in(&RuleSet::ALL, &own, here, geometry, Some(variants.view()), alloc, &mut out)
             .map_err(|e| blaze_sim::broke!(harness: format_args!("lint refused unit {at}'s own text: {e:?}")))?;
         for (child, given) in units.children_of(at).iter().zip(linted.children.iter()) {
             scopes[*child as usize] = *given;
@@ -2470,6 +2583,64 @@ fn split_own(text: &str, scope: Scope, plant: OwnPlant) -> Result<Vec<Abs>, Brok
     }
     got.sort();
     Ok(LinearGuard::dismiss(got))
+}
+
+/// Check just this rule because whole-file import diagnostics need not be item-local.
+fn assert_partitioned_findings(text: &str, template: Template, expected: &[Abs]) using alloc: Alloc<'_> {
+    let check = |mode: &str, rows: Vec<Abs>| {
+        let matches = rows.iter().filter(|row| row.0 == template).eq(expected.iter());
+        rows.free();
+        assert!(matches, "{mode} expected {expected:?} in {text}");
+    };
+    check("whole", whole(text, FILE));
+    check("text items", split(text, FILE, false));
+    check("ZIR items", split(text, FILE, true));
+    check("own", split_own(text, FILE, OwnPlant::None).expect("lint own fixture"));
+}
+
+#[test]
+fn local_scan_helper_and_ufcs_survive_item_holes() {
+    let text = "fn f() { let lookup = |k| xs.iter().position(|x| x == k); for x in items { lookup(x); Vec::contains(&xs, &x); } }";
+    let template = Template::NestedLinearScan;
+    let expected = ["lookup(x)", "Vec::contains(&xs, &x)"].map(|call| {
+        let start = text.find(call).unwrap() as u32;
+        (template, start, start + call.len() as u32)
+    });
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        assert_partitioned_findings(text, template, &expected);
+    }
+}
+
+#[test]
+fn digest_context_is_local_and_survives_item_holes() {
+    let mut digest = FILE;
+    assert!(!digest.has_digest_context);
+    digest.has_digest_context = true;
+    assert_eq!(digest.key().base_bits() ^ FILE.key().base_bits(), 1u128 << 100);
+    let alloc = blaze_own::testing::heap().alloc();
+    for (text, expected) in [
+        ("use blake3::Hasher; fn scan() { read_dir(p)?.flatten(); }", true),
+        ("fn scan() { read_dir(p)?.flatten(); } use blake3::Hasher;", true),
+        ("fn scan() { read_dir(p)?.flatten(); } extern crate blaze_blake3;", true),
+        ("#[cfg(all(unix, test))] extern crate blake3; fn scan() { read_dir(p)?.flatten(); }", false),
+        ("use blake3::Hasher; mod other { fn scan() { read_dir(p)?.flatten(); } }", false),
+        ("use blake3::Hasher; mod other { use super::*; fn scan() { read_dir(p)?.flatten(); } }", true),
+        ("fn a() { Hasher::new(); } fn b() { read_dir(p)?.flatten(); }", false),
+        ("fn scan() { read_dir(p)?.flatten(); } fn a() { use blake3::Hasher; }", false),
+        ("fn listing_digest() { read_dir(p)?.flatten(); }", true),
+        (
+            "mod a { fn scan() { read_dir(p)?.flatten(); } use keys::ContentId; }
+             mod b { fn scan() { read_dir(q)?.flatten(); } }",
+            true,
+        ),
+    ] {
+        with alloc = alloc {
+            let start = text.find("flatten").unwrap() as u32;
+            let hit = (Template::LossyIoInDigest, start, start + 7);
+            assert_partitioned_findings(text, hit.0, expected.then_some(hit).as_slice());
+        }
+    }
 }
 
 /// An impl whose own text has a finding AFTER a child: the `// alloc:` hatch (allocs' `comment`,

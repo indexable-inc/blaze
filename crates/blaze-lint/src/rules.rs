@@ -17,8 +17,11 @@
 //!    `SuspendInSansIo = 59`), and in `enum Template` the same id plus [`TEMPLATE_BASE`]
 //!    (`MyRule = 1060,`). Lanes that add rules at once take ids in the order they commit.
 //! 3. Here: `mod <name>;` and `&<name>::RULE,` at the end of [`MODULES`] (rows in id order).
-//! 4. blaze-lint-defs `lints.rs`: the tool lint `blaze::<lint>` (so `#![deny(blaze::<lint>)]`
-//!    names a known lint), with its count in that crate's tests.
+//! 4. For a streaming rule, add its template to [`STREAM_TEMPLATES`] and dispatch it in
+//!    [`Stream::token`]. The template list enables the walk and allocates the finding buckets.
+//! 5. Select the steps and default levels in `lib.rs`. Register the tool lint
+//!    `blaze::<lint>` in blaze-lint-defs `lints.rs`, its group in `names.rs`, and update
+//!    the registration tests and count.
 //!
 //! A per-file mark a rule reads (`#![blaze::host_glue]`) is one row of [`FILE_MARKS`]: the
 //! file's own top is read by `RootMarks` (a crate root's file mark marks only the root file:
@@ -40,6 +43,7 @@ mod blaze_edition_forget;
 mod blaze_edition_macro_rules;
 mod blaze_edition_manual_future;
 mod blaze_edition_proc_macro;
+pub(crate) mod bool_state_across_try;
 pub(crate) mod duplicate_container;
 pub(crate) mod branch_divergent_inner_loop;
 pub(crate) mod capability_shadowed;
@@ -50,6 +54,7 @@ pub(crate) mod compile_in_loop;
 pub(crate) mod core_assert_eq;
 pub(crate) mod discarded_error;
 pub(crate) mod dyn_dispatch_in_hot_loop;
+pub(crate) mod fail_open_budget_break;
 pub(crate) mod fmt_idiom;
 pub(crate) mod freestanding_bound;
 pub(crate) mod func_scan;
@@ -57,6 +62,7 @@ pub(crate) mod host_target_fact;
 pub(crate) mod impure_combinator_capture;
 pub(crate) mod incomplete_key_hash_destructure;
 pub(crate) mod indexed_slice_loop;
+pub(crate) mod lossy_io_in_digest;
 pub(crate) mod lossy_map_err;
 pub(crate) mod manual_any_all_find;
 pub(crate) mod manual_cap_threading;
@@ -65,6 +71,7 @@ pub(crate) mod manual_map_filter_push;
 pub(crate) mod manual_option_result_combinator;
 pub(crate) mod manual_state_machine;
 pub(crate) mod manual_wire_codec;
+pub(crate) mod nested_linear_scan;
 pub(crate) mod no_expect_many_args;
 pub(crate) mod non_linear_transfer;
 pub(crate) mod parallel_buckets;
@@ -147,6 +154,10 @@ pub(crate) const MODULES: &[&Module] = &[
     &silent_store_error_drop::RULE,
     &incomplete_key_hash_destructure::RULE,
     &lossy_map_err::RULE,
+    &fail_open_budget_break::RULE,
+    &bool_state_across_try::RULE,
+    &lossy_io_in_digest::RULE,
+    &nested_linear_scan::RULE,
 ];
 
 /// Precomputed bitmask of every module rule in [`RuleSet::enabled`].
@@ -565,7 +576,7 @@ pub(crate) fn path_end(view: &View<'_, '_>, mut at: usize) -> Option<(usize, usi
     }
 }
 
-const STREAM_TEMPLATES: [Template; 23] = [
+const STREAM_TEMPLATES: [Template; 27] = [
     Template::QueryOption,
     Template::RawKeyBytes,
     Template::FreestandingBound,
@@ -589,6 +600,10 @@ const STREAM_TEMPLATES: [Template; 23] = [
     Template::PreferExpectOverAllow,
     Template::DuplicateContainer,
     Template::ChainedStrMatch,
+    Template::FailOpenBudgetBreak,
+    Template::BoolStateAcrossTry,
+    Template::LossyIoInDigest,
+    Template::NestedLinearScan,
 ];
 
 const STREAM_MASK: u128 = {
@@ -646,6 +661,8 @@ pub(crate) struct Stream<'u> {
     verification: verified_by_construction::Stream,
     capabilities: manual_cap_threading::Stream,
     functional: func_scan::Stream<'u>,
+    scans: Option<nested_linear_scan::Stream<'u>>,
+    macro_skip_until: usize,
     state_skip_until: usize,
     attr_skip_until: usize,
 }
@@ -670,6 +687,8 @@ impl<'u> Stream<'u> {
             verification: verified_by_construction::Stream::new(),
             capabilities: manual_cap_threading::Stream::new(),
             functional: func_scan::Stream::new(),
+            scans: None,
+            macro_skip_until: 0,
             state_skip_until: 0,
             attr_skip_until: 0,
         }
@@ -693,6 +712,25 @@ impl<'u> Stream<'u> {
         }
         if tok.k == K::Ident && word == W_FN && rules.runs(Rule::AssertInsteadOfRefinement) {
             assert_instead_of_refinement::check_at(view, &mut self.findings.sink(Template::AssertInsteadOfRefinement, alloc), i);
+        }
+        if i >= self.macro_skip_until && let Some(end) = macro_input_end(view, i) {
+            self.macro_skip_until = end + 1;
+        }
+        if i >= self.macro_skip_until && tok.k == K::Ident && word == W_FN
+            && !tok.in_attr() && !tok.after_dot() && !tok.after_colons()
+        {
+            if rules.runs(Rule::FailOpenBudgetBreak) {
+                fail_open_budget_break::check_fn(view, &mut self.findings.sink(Template::FailOpenBudgetBreak, alloc), i);
+            }
+            if rules.runs(Rule::BoolStateAcrossTry) {
+                bool_state_across_try::check_fn(view, &mut self.findings.sink(Template::BoolStateAcrossTry, alloc), i);
+            }
+            if rules.runs(Rule::LossyIoInDigest) {
+                lossy_io_in_digest::check_fn(view, &mut self.findings.sink(Template::LossyIoInDigest, alloc), i);
+            }
+        }
+        if i >= self.macro_skip_until && rules.runs(Rule::NestedLinearScan) {
+            self.scans.get_or_insert_with(nested_linear_scan::Stream::new).token(view, i);
         }
         if rules.runs(Rule::RawThreadMath) {
             self.thread_math.token(view, &mut self.findings.sink(Template::RawThreadMath, alloc), i);
@@ -735,7 +773,7 @@ impl<'u> Stream<'u> {
         }
     }
 
-    pub(crate) fn finish(self, cands: &mut Vec<Cand>) using alloc: Alloc<'_> {
+    pub(crate) fn finish(mut self, cands: &mut Vec<Cand>) using alloc: Alloc<'_> {
         self.float_accum.finish(alloc);
         self.thread_math.finish(alloc);
         self.branches.finish(alloc);
@@ -743,6 +781,9 @@ impl<'u> Stream<'u> {
         self.aos.finish(alloc);
         self.verification.finish(alloc);
         self.capabilities.finish(alloc);
+        if let Some(scans) = self.scans {
+            scans.finish(&mut self.findings.sink(Template::NestedLinearScan, alloc));
+        }
         self.findings.finish(cands);
     }
 }
@@ -884,6 +925,62 @@ pub(crate) fn find_loop_body_open(view: &View<'_, '_>, start: usize) -> Option<u
         j += 1;
     }
     None
+}
+
+/// Macro input may quote arbitrary tokens. Return its inclusive end at the bang,
+/// distinguishing a macro path from a keyword followed by unary negation.
+pub(crate) fn macro_input_end(v: &View<'_, '_>, bang: usize) -> Option<usize> {
+    if !v.punct(bang, b'!') || bang == 0 || v.path_ident(bang - 1).is_none()
+        || matches!(v.ident(bang - 1), Some("if" | "while" | "return" | "break" | "match" | "in" | "yield"))
+    {
+        return None;
+    }
+    v.closing(bang + 1 + usize::from(v.is_ident(bang - 1, "macro_rules")))
+}
+
+/// Inclusive end of a closure starting at its first pipe, before the exclusive
+/// `limit`. Its control flow belongs to a different invocation. Only accept pipes
+/// in expression position so a logical or does not hide the following operand.
+pub(crate) fn closure_end(v: &View<'_, '_>, i: usize, limit: usize) -> Option<usize> {
+    if !v.punct(i, b'|') || i >= limit {
+        return None;
+    }
+    if i > 0
+        && !matches!(v.kind(i - 1), Some(K::P(b'(' | b'[' | b'{' | b',' | b';' | b'=' | b':' | b'&')))
+        && !(i >= 2 && v.punct(i - 2, b'&') && v.is_ident(i - 1, "mut"))
+        && !matches!(v.ident(i - 1), Some("move" | "async" | "return" | "break"))
+        && !(i >= 2 && v.pair(i - 2, b'=', b'>'))
+    {
+        return None;
+    }
+    let mut j = i + 1;
+    // Skip destructuring patterns and parameter types up to the second pipe.
+    while j < limit && !v.punct(j, b'|') {
+        if matches!(v.kind(j), Some(K::P(b';' | b')' | b']' | b'}'))) {
+            return None;
+        }
+        j = v.closing(j).unwrap_or(j) + 1;
+    }
+    if j >= limit {
+        return None;
+    }
+    j += 1;
+    if v.pair(j, b'-', b'>') {
+        j = find_loop_body_open(v, j + 2)?;
+    }
+    if v.punct(j, b'{') {
+        return v.closing(j).filter(|&end| end < limit);
+    }
+    // An expression closure ends at the first outer separator or closing delimiter.
+    let start = j;
+    while j < limit && !matches!(v.kind(j), Some(K::P(b',' | b';' | b')' | b']' | b'}'))) {
+        if v.colons(j) && v.punct(j + 2, b'<') {
+            j = scope_track::matching_angle_close(v, j + 2)? + 1;
+        } else {
+            j = v.closing(j).unwrap_or(j) + 1;
+        }
+    }
+    (start < j && j <= limit).then_some(j - 1)
 }
 
 /// If token `i` starts a nested item (`fn <name>`, `impl`, `trait`, `mod`), returns the closing
