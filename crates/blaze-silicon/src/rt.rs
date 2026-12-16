@@ -7,8 +7,10 @@
 use crate::error::{ErrorMsg, SiliconError};
 use crate::metal::{MetalBuffer, MetalDevice};
 #[cfg(target_os = "macos")]
+use crate::metal::SyncLeases;
+#[cfg(target_os = "macos")]
 use crate::objc::{
-    AutoreleasePool, Id, array_add_object, cls, error_description, msg0, msg1, msg2, msg3, msg4,
+    AutoreleasePool, Encoder, Id, array_add_object, cls, error_description, msg0, msg1, msg2, msg3, msg4,
     ns_array_of_one, ns_mutable_array, release, sel,
 };
 
@@ -150,6 +152,14 @@ pub struct MetalAccelStruct {
     scratch_bytes: usize,
 }
 
+/// Keeps the exact inputs of the pre-lease CPU index check together for encoding.
+#[cfg(target_os = "macos")]
+pub(crate) struct ValidatedInstances<'a> {
+    blases: &'a [&'a MetalAccelStruct],
+    instance_buf: &'a MetalBuffer,
+    instance_count: usize,
+}
+
 // SAFETY: The handle owns a retained Metal acceleration structure. Moving the handle transfers
 // that ownership, and Metal permits releasing the object on the receiving thread.
 #[cfg(target_os = "macos")]
@@ -247,6 +257,36 @@ impl MetalDevice {
         )))
     }
 
+    #[cfg(target_os = "macos")]
+    fn prepare_triangle_blas<'a>(
+        &self,
+        leases: &mut SyncLeases<'a>,
+        vertex_buf: &'a MetalBuffer,
+        vertex_stride: usize,
+        index_buf: &'a MetalBuffer,
+        triangle_count: usize,
+    ) -> Result<Id, SiliconError> {
+        if !self.supports_raytracing() {
+            return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
+                "Metal GPU reports supportsRaytracing == false",
+            )));
+        }
+        validate_triangles(
+            vertex_buf.len_bytes(),
+            vertex_stride,
+            index_buf.try_borrow_slice::<u8>()?.as_ref(),
+            triangle_count,
+        )?;
+        leases.bind(vertex_buf)?;
+        leases.bind(index_buf)?;
+        Self::make_triangle_blas_descriptor(
+            vertex_buf.raw_buffer(),
+            vertex_stride,
+            index_buf.raw_buffer(),
+            triangle_count,
+        )
+    }
+
     /// Builds a hardware bottom-level acceleration structure (BLAS) from an indexed triangle mesh
     /// (`float3` positions at `vertex_stride` bytes, `u32` triangle indices).
     #[cfg(target_os = "macos")]
@@ -257,21 +297,10 @@ impl MetalDevice {
         index_buf: &MetalBuffer,
         triangle_count: usize,
     ) -> Result<MetalAccelStruct, SiliconError> {
-        if !self.supports_raytracing() {
-            return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
-                "Metal GPU reports supportsRaytracing == false",
-            )));
-        }
-        validate_triangles(
-            vertex_buf.len_bytes(), vertex_stride, index_buf.as_slice::<u8>(), triangle_count,
-        )?;
-
         let _pool = AutoreleasePool::new();
-        let desc = Self::make_triangle_blas_descriptor(
-            vertex_buf.raw_buffer(),
-            vertex_stride,
-            index_buf.raw_buffer(),
-            triangle_count,
+        let mut leases = SyncLeases::new();
+        let desc = self.prepare_triangle_blas(
+            &mut leases, vertex_buf, vertex_stride, index_buf, triangle_count,
         )?;
         self.build_accel_from_descriptor(desc)
     }
@@ -302,35 +331,21 @@ impl MetalDevice {
         index_buf: &MetalBuffer,
         triangle_count: usize,
     ) -> Result<(MetalAccelStruct, usize), SiliconError> {
-        if !self.supports_raytracing() {
-            return Err(SiliconError::UnsupportedPlatform(ErrorMsg::from_str_trunc(
-                "Metal GPU reports supportsRaytracing == false",
-            )));
-        }
-        validate_triangles(
-            vertex_buf.len_bytes(), vertex_stride, index_buf.as_slice::<u8>(), triangle_count,
-        )?;
-
         let _pool = AutoreleasePool::new();
-        let desc = Self::make_triangle_blas_descriptor(
-            vertex_buf.raw_buffer(),
-            vertex_stride,
-            index_buf.raw_buffer(),
-            triangle_count,
+        let mut inputs = SyncLeases::new();
+        let desc = self.prepare_triangle_blas(
+            &mut inputs, vertex_buf, vertex_stride, index_buf, triangle_count,
         )?;
         // SAFETY: `desc` is a valid autoreleased `MTLPrimitiveAccelerationStructureDescriptor*`;
         // `MTLAccelerationStructureUsageNone` (`0`) requests full-quality static BVH construction
         // eligible for hardware compaction.
         unsafe { msg1::<usize, ()>(desc, sel(c"setUsage:"), MTL_ACCEL_USAGE_NONE) };
 
-        // SAFETY: `-accelerationStructureSizesWithDescriptor:` returns `MTLAccelerationStructureSizes`.
-        let sizes: MtlAccelSizes = unsafe {
-            msg1(self.raw_device(), sel(c"accelerationStructureSizesWithDescriptor:"), desc)
-        };
-        let uncompacted_size = sizes.acceleration_structure_size;
-        if uncompacted_size == 0 {
-            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
-                "BLAS accelerationStructureSizesWithDescriptor returned size 0",
+        let (uncompacted_size, scratch_len) = self.blas_sizes(desc)?;
+        // The three-argument compacted-size query has only a 32-bit output.
+        if uncompacted_size > u32::MAX as usize {
+            return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
+                "BLAS exceeds the 32-bit compacted-size query range",
             )));
         }
 
@@ -343,7 +358,6 @@ impl MetalDevice {
                 "newAccelerationStructureWithSize(uncompacted BLAS) returned nil",
             )));
         }
-        let scratch_len = sizes.build_scratch_buffer_size.max(64);
         let uncompacted = MetalAccelStruct {
             raw: uncompacted_raw,
             size_bytes: uncompacted_size,
@@ -351,6 +365,9 @@ impl MetalDevice {
         };
         let scratch = self.new_buffer_shared(scratch_len)?;
         let size_buf = self.new_buffer_shared(core::mem::size_of::<u32>())?;
+        let mut outputs = SyncLeases::new();
+        outputs.bind(&scratch)?;
+        outputs.bind(&size_buf)?;
 
         // Pass 1: Build uncompacted BLAS + query compacted byte size into `size_buf` (`u32`).
         // SAFETY: `self.raw_queue()` is a live `id<MTLCommandQueue>`.
@@ -367,6 +384,7 @@ impl MetalDevice {
                 "accelerationStructureCommandEncoder returned nil during compacted BLAS build",
             )));
         }
+        let encoding = Encoder(enc1);
         // SAFETY: `uncompacted.raw`, `desc`, and `scratch` are valid live Metal objects sized for this BLAS.
         unsafe {
             msg4::<Id, Id, Id, usize, ()>(
@@ -389,12 +407,14 @@ impl MetalDevice {
                 0,
             );
         }
-        // SAFETY: Finalize encoding on `enc1`.
-        unsafe { msg0::<()>(enc1, sel(c"endEncoding")) };
-        // SAFETY: Submit `cmd1`.
+        drop(encoding);
+        // SAFETY: The only encoder on this uncommitted command has ended. Input
+        // and output leases remain live through the immediately following wait.
         unsafe { msg0::<()>(cmd1, sel(c"commit")) };
-        // SAFETY: Wait for build + compacted size writeback before reading `size_buf`.
+        // SAFETY: The enclosing pool keeps the committed command live through writeback.
         unsafe { msg0::<()>(cmd1, sel(c"waitUntilCompleted")) };
+        drop(outputs);
+        drop(inputs);
         // SAFETY: `-status` returns `MTLCommandBufferStatus`.
         let status1: usize = unsafe { msg0(cmd1, sel(c"status")) };
         if status1 != MTL_COMMAND_BUFFER_STATUS_COMPLETED {
@@ -405,7 +425,7 @@ impl MetalDevice {
             return Err(SiliconError::MetalExecutionFailed(msg));
         }
 
-        let compacted_size = size_buf.as_slice::<u32>()[0] as usize;
+        let compacted_size = size_buf.try_borrow_slice::<u32>()?[0] as usize;
         if compacted_size == 0 {
             return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
                 "writeCompactedAccelerationStructureSize wrote 0 bytes",
@@ -442,6 +462,7 @@ impl MetalDevice {
                 "accelerationStructureCommandEncoder returned nil during BLAS compaction copy",
             )));
         }
+        let encoding = Encoder(enc2);
         // SAFETY: `uncompacted.raw` and `compacted.raw` are disjoint live acceleration structures
         // where `compacted` is sized to the exact `compacted_size` reported by Pass 1.
         unsafe {
@@ -452,11 +473,11 @@ impl MetalDevice {
                 compacted.raw,
             );
         }
-        // SAFETY: Finalize encoding on `enc2`.
-        unsafe { msg0::<()>(enc2, sel(c"endEncoding")) };
-        // SAFETY: Submit `cmd2`.
+        drop(encoding);
+        // SAFETY: The only encoder on this uncommitted command has ended. Both
+        // acceleration structures remain live until the copy completes.
         unsafe { msg0::<()>(cmd2, sel(c"commit")) };
-        // SAFETY: Wait for GPU compaction copy to finish before dropping `uncompacted`.
+        // SAFETY: The enclosing pool keeps this committed command live through the wait.
         unsafe { msg0::<()>(cmd2, sel(c"waitUntilCompleted")) };
         // SAFETY: `-status` returns `MTLCommandBufferStatus`.
         let status2: usize = unsafe { msg0(cmd2, sel(c"status")) };
@@ -563,7 +584,10 @@ impl MetalDevice {
             )));
         }
         let _pool = AutoreleasePool::new();
-        let desc = self.make_tlas_descriptor(blases, instance_buf, instance_count)?;
+        let instances = self.validate_tlas_instances(blases, instance_buf, instance_count)?;
+        let mut leases = SyncLeases::new();
+        leases.bind(instance_buf)?;
+        let desc = self.make_tlas_descriptor(instances)?;
 
         // SAFETY: `-accelerationStructureSizesWithDescriptor:` returns `MTLAccelerationStructureSizes`.
         let sizes: MtlAccelSizes = unsafe {
@@ -615,22 +639,34 @@ impl MetalDevice {
 
     /// Rebuilds an existing TLAS in-place into `cmd_buf` (non-blocking, used right before the
     /// hardware RT compute pass on the same command buffer for 120 Hz zero-bubble animation).
+    ///
+    /// # Safety
+    /// `cmd_buf` must be a live uncommitted command buffer on this device with no active encoder.
+    /// The caller must hold GPU leases on the validated instance and scratch buffers through
+    /// command completion, or discard the command without committing it.
     #[cfg(target_os = "macos")]
-    pub(crate) fn encode_tlas_rebuild_on_cmd_buf(
+    pub(crate) unsafe fn encode_tlas_rebuild_on_cmd_buf(
         &self,
         cmd_buf: Id,
         tlas: &MetalAccelStruct,
-        blases: &[&MetalAccelStruct],
-        instance_buf: &MetalBuffer,
-        instance_count: usize,
+        instances: ValidatedInstances<'_>,
         scratch: &MetalBuffer,
     ) -> Result<(), SiliconError> {
-        if core::ptr::eq(instance_buf, scratch) || blases.iter().any(|blas| core::ptr::eq(*blas, tlas)) {
+        if cmd_buf.is_null() {
+            return Err(SiliconError::MetalExecutionFailed(ErrorMsg::from_str_trunc(
+                "TLAS rebuild requires a live command buffer",
+            )));
+        }
+        instances.instance_buf.check_gpu_bind()?;
+        scratch.check_gpu_bind()?;
+        if core::ptr::eq(instances.instance_buf, scratch)
+            || instances.blases.iter().any(|blas| core::ptr::eq(*blas, tlas))
+        {
             return Err(SiliconError::InvalidArgument(ErrorMsg::from_str_trunc(
                 "TLAS rebuild cannot use its destination or scratch storage as input",
             )));
         }
-        let desc = self.make_tlas_descriptor(blases, instance_buf, instance_count)?;
+        let desc = self.make_tlas_descriptor(instances)?;
         // The rebuild may describe more instances than the original allocation.
         // SAFETY: `desc` is the live Metal instance descriptor for this build.
         let sizes: MtlAccelSizes = unsafe {
@@ -648,6 +684,7 @@ impl MetalDevice {
                 "accelerationStructureCommandEncoder returned nil",
             )));
         }
+        let _encoding = Encoder(enc);
         // SAFETY: `tlas.raw`, `desc`, and `scratch` are valid live Metal objects sized for this TLAS.
         unsafe {
             msg4::<Id, Id, Id, usize, ()>(
@@ -659,20 +696,18 @@ impl MetalDevice {
                 0,
             );
         }
-        // SAFETY: `enc` is live and has finished encoding the TLAS build.
-        unsafe { msg0::<()>(enc, sel(c"endEncoding")) };
         Ok(())
     }
 
     #[cfg(target_os = "macos")]
-    fn make_tlas_descriptor(
+    pub(crate) fn validate_tlas_instances<'a>(
         &self,
-        blases: &[&MetalAccelStruct],
-        instance_buf: &MetalBuffer,
+        blases: &'a [&'a MetalAccelStruct],
+        instance_buf: &'a MetalBuffer,
         instance_count: usize,
-    ) -> Result<Id, SiliconError> {
+    ) -> Result<ValidatedInstances<'a>, SiliconError> {
         if !valid_indices(
-            instance_buf.as_slice::<u8>(),
+            instance_buf.try_borrow_slice::<u8>()?.as_ref(),
             instance_count,
             core::mem::size_of::<MtlInstanceDescriptor>(),
             blases.len(),
@@ -681,6 +716,12 @@ impl MetalDevice {
                 "TLAS requires nonempty, complete instances with in-bounds BLAS indices",
             )));
         }
+        Ok(ValidatedInstances { blases, instance_buf, instance_count })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn make_tlas_descriptor(&self, instances: ValidatedInstances<'_>) -> Result<Id, SiliconError> {
+        let ValidatedInstances { blases, instance_buf, instance_count } = instances;
         let inst_cls = cls(c"MTLInstanceAccelerationStructureDescriptor");
         if inst_cls.is_null() {
             return Err(SiliconError::MetalUnavailable(ErrorMsg::from_str_trunc(
@@ -764,6 +805,8 @@ impl MetalDevice {
         desc: Id,
         scratch: &MetalBuffer,
     ) -> Result<(), SiliconError> {
+        let mut leases = SyncLeases::new();
+        leases.bind(scratch)?;
         // SAFETY: `self.raw_queue()` is a live `id<MTLCommandQueue>`.
         let cmd_buf: Id = unsafe { msg0(self.raw_queue(), sel(c"commandBuffer")) };
         if cmd_buf.is_null() {
@@ -778,6 +821,7 @@ impl MetalDevice {
                 "accelerationStructureCommandEncoder returned nil",
             )));
         }
+        let encoding = Encoder(enc);
         // SAFETY: Encoding hardware BVH build on valid acceleration structure and scratch buffer.
         unsafe {
             msg4::<Id, Id, Id, usize, ()>(
@@ -789,17 +833,17 @@ impl MetalDevice {
                 0,
             );
         }
-        // SAFETY: `enc` is live and has finished encoding the acceleration structure build.
-        unsafe { msg0::<()>(enc, sel(c"endEncoding")) };
+        drop(encoding);
         // SAFETY: The encoder has ended and `cmd_buf` is live and ready to submit.
         unsafe { msg0::<()>(cmd_buf, sel(c"commit")) };
         // SAFETY: `cmd_buf` is live and has been committed.
         unsafe { msg0::<()>(cmd_buf, sel(c"waitUntilCompleted")) };
         // SAFETY: `-status` returns `MTLCommandBufferStatus` (`4` == Completed).
         let status: usize = unsafe { msg0(cmd_buf, sel(c"status")) };
-        if status != 4 {
+        if status != MTL_COMMAND_BUFFER_STATUS_COMPLETED {
             // SAFETY: `-error` returns an autoreleased `NSError*` or nil.
             let err_obj: Id = unsafe { msg0(cmd_buf, sel(c"error")) };
+            // SAFETY: `err_obj` is nil or the completed command's live NSError in this pool.
             let msg = unsafe { error_description(err_obj, "Metal accel build failed") };
             return Err(SiliconError::MetalExecutionFailed(msg));
         }

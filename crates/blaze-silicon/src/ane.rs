@@ -14,7 +14,7 @@ use crate::error::{ErrorMsg, SiliconError};
 use crate::fp16;
 #[cfg(target_os = "macos")]
 use crate::objc::{
-    self, AutoreleasePool, EEXIST, EINTR, IOSurfaceRef, Id, RTLD_NOW_GLOBAL, array_add_object, cls,
+    self, AutoreleasePool, EEXIST, EINTR, IOSurfaceRef, Id, array_add_object, cls,
     copy_ns_string, dict_set_object, error_description, last_errno, msg0, msg1, msg2, msg3, msg4,
     msg7, ns_data_from_bytes, ns_empty_dict, ns_mutable_array, ns_mutable_dict, ns_number_i32,
     ns_number_usize, ns_string_from_str, posix_open_create_trunc, release, retain, sel,
@@ -132,8 +132,8 @@ fn require_objects(
 
 #[cfg(target_os = "macos")]
 fn ensure_ane_framework() -> Result<(), SiliconError> {
-    // SAFETY: `ANE_FRAMEWORK_PATH` is a valid NUL-terminated static path; `dlopen` is idempotent.
-    let handle = unsafe { objc::dlopen(ANE_FRAMEWORK_PATH.as_ptr(), RTLD_NOW_GLOBAL) };
+    static ANE: objc::Framework = objc::Framework::new(ANE_FRAMEWORK_PATH);
+    let handle = ANE.load();
     if handle.is_null() {
         let mut msg = ErrorMsg::from_str_trunc("failed to dlopen AppleNeuralEngine.framework: ");
         // SAFETY: `dlerror` returns a thread-local NUL-terminated error string or null.
@@ -154,8 +154,8 @@ impl AneDeviceInfo {
     /// Loads `AppleNeuralEngine.framework` and queries `_ANEDeviceInfo`.
     #[cfg(target_os = "macos")]
     pub fn query() -> Result<Self, SiliconError> {
-        ensure_ane_framework()?;
         let _pool = AutoreleasePool::new();
+        ensure_ane_framework()?;
         let info_cls = cls(c"_ANEDeviceInfo");
         if info_cls.is_null() {
             return Err(SiliconError::AneUnavailable(ErrorMsg::from_str_trunc(
@@ -267,15 +267,15 @@ impl IoSurfaceBuf {
 
         // SAFETY: `props` is a valid `NSMutableDictionary` and keys/values are valid Foundation objects.
         unsafe { dict_set_object(props, k_width, v_bytes) };
-        // SAFETY: `props` is a valid `NSMutableDictionary`.
+        // SAFETY: the live mutable dictionary receives a checked NSString and NSNumber.
         unsafe { dict_set_object(props, k_height, v_one) };
-        // SAFETY: `props` is a valid `NSMutableDictionary`.
+        // SAFETY: the live mutable dictionary receives a checked NSString and NSNumber.
         unsafe { dict_set_object(props, k_bpe, v_one) };
-        // SAFETY: `props` is a valid `NSMutableDictionary`.
+        // SAFETY: the live mutable dictionary receives a checked NSString and NSNumber.
         unsafe { dict_set_object(props, k_bpr, v_bytes) };
-        // SAFETY: `props` is a valid `NSMutableDictionary`.
+        // SAFETY: the live mutable dictionary receives a checked NSString and NSNumber.
         unsafe { dict_set_object(props, k_alloc, v_bytes) };
-        // SAFETY: `props` is a valid `NSMutableDictionary`.
+        // SAFETY: the live mutable dictionary receives a checked NSString and NSNumber.
         unsafe { dict_set_object(props, k_fmt, v_zero) };
 
         // SAFETY: `props` is a toll-free bridged `CFDictionaryRef`; `IOSurfaceCreate` returns an
@@ -297,7 +297,62 @@ impl IoSurfaceBuf {
             ))));
         }
 
-        Ok(Self { surface, alloc_bytes: actual_alloc, logical_elems })
+        let buf = Self { surface, alloc_bytes: actual_alloc, logical_elems };
+        buf.with_mapping(0, |base| {
+            // SAFETY: the fresh surface is exclusively owned and locked for writing.
+            // Its checked allocation covers the requested bytes, including row padding.
+            unsafe { base.write_bytes(0, alloc_bytes) };
+        })?;
+        Ok(buf)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn with_mapping(&self, options: u32, access: impl FnOnce(*mut u8)) -> Result<(), SiliconError> {
+        struct SurfaceLock<'a> {
+            buf: &'a IoSurfaceBuf,
+            options: u32,
+        }
+
+        impl SurfaceLock<'_> {
+            fn unlock(&self) -> i32 {
+                // SAFETY: the borrow keeps the locked surface live, options match the
+                // lock, and the consuming normal path suppresses the unwind cleanup.
+                unsafe { objc::IOSurfaceUnlock(self.buf.surface, self.options, core::ptr::null_mut()) }
+            }
+        }
+
+        impl Drop for SurfaceLock<'_> {
+            fn drop(&mut self) {
+                // Only reached on unwind, where there is no caller to report an error to.
+                let _ = self.unlock();
+            }
+        }
+
+        // SAFETY: self owns a live surface and callers use either write or read-only mode.
+        let rc = unsafe { objc::IOSurfaceLock(self.surface, options, core::ptr::null_mut()) };
+        if rc != 0 {
+            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
+                "IOSurfaceLock(options={options}) failed with kern_return_t={rc}"
+            ))));
+        }
+        let lock = SurfaceLock { buf: self, options };
+        // SAFETY: the surface is locked for the entire callback. Check for nil before access.
+        let base = unsafe { objc::IOSurfaceGetBaseAddress(self.surface) };
+        if !base.is_null() {
+            access(base.cast::<u8>());
+        }
+        let rc = core::mem::ManuallyDrop::new(lock).unlock();
+        if rc != 0 {
+            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
+                "IOSurfaceUnlock(options={options}) failed with kern_return_t={rc}"
+            ))));
+        }
+        if base.is_null() {
+            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_str_trunc(
+                "IOSurfaceGetBaseAddress returned null while locked",
+            )));
+        }
+        Ok(())
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -334,39 +389,14 @@ impl IoSurfaceBuf {
             ))));
         }
 
-        // SAFETY: `self.surface` is a valid `IOSurfaceRef`; option `0` locks for CPU write.
-        let lock_rc = unsafe { objc::IOSurfaceLock(self.surface, 0, core::ptr::null_mut()) };
-        if lock_rc != 0 {
-            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
-                "IOSurfaceLock(write) failed with kern_return_t={lock_rc}"
-            ))));
-        }
-
-        // SAFETY: `self.surface` is locked; `IOSurfaceGetBaseAddress` returns its mapped CPU base.
-        let base = unsafe { objc::IOSurfaceGetBaseAddress(self.surface) };
-        if base.is_null() {
-            // SAFETY: Balance the earlier `IOSurfaceLock(..., 0, null)`.
-            let _ = unsafe { objc::IOSurfaceUnlock(self.surface, 0, core::ptr::null_mut()) };
-            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_str_trunc(
-                "IOSurfaceGetBaseAddress returned null while locked for write",
-            )));
-        }
-
-        // SAFETY: `base` is non-null, locked for exclusive CPU write via `&mut self`, and valid
-        // for `byte_len` bytes within the logical FP16 length and slice size limit.
-        let dst = unsafe { core::slice::from_raw_parts_mut(base.cast::<u8>(), byte_len) };
-        for (chunk, &val) in dst.chunks_exact_mut(2).zip(data.iter()) {
-            chunk.copy_from_slice(&fp16::f32_to_f16(val).to_le_bytes());
-        }
-
-        // SAFETY: Balance the earlier `IOSurfaceLock(..., 0, null)`.
-        let unlock_rc = unsafe { objc::IOSurfaceUnlock(self.surface, 0, core::ptr::null_mut()) };
-        if unlock_rc != 0 {
-            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
-                "IOSurfaceUnlock(write) failed with kern_return_t={unlock_rc}"
-            ))));
-        }
-        Ok(())
+        self.with_mapping(0, |base| {
+            // SAFETY: &mut self excludes other access. The initialized non-null mapping
+            // stays write-locked, and byte_len is bounded by the validated logical size.
+            let dst = unsafe { core::slice::from_raw_parts_mut(base, byte_len) };
+            for (chunk, &val) in dst.chunks_exact_mut(2).zip(data.iter()) {
+                chunk.copy_from_slice(&fp16::f32_to_f16(val).to_le_bytes());
+            }
+        })
     }
 
     /// Refuses cleanly on non-macOS hosts.
@@ -392,50 +422,15 @@ impl IoSurfaceBuf {
             ))));
         }
 
-        // SAFETY: `self.surface` is a valid `IOSurfaceRef`; option `1` locks read-only.
-        let lock_rc = unsafe {
-            objc::IOSurfaceLock(self.surface, K_IOSURFACE_LOCK_READ_ONLY, core::ptr::null_mut())
-        };
-        if lock_rc != 0 {
-            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
-                "IOSurfaceLock(read) failed with kern_return_t={lock_rc}"
-            ))));
-        }
-
-        // SAFETY: `self.surface` is locked read-only; returns mapped CPU base address.
-        let base = unsafe { objc::IOSurfaceGetBaseAddress(self.surface) };
-        if base.is_null() {
-            // SAFETY: Balance the earlier read-only `IOSurfaceLock`.
-            let _ = unsafe {
-                objc::IOSurfaceUnlock(
-                    self.surface,
-                    K_IOSURFACE_LOCK_READ_ONLY,
-                    core::ptr::null_mut(),
-                )
-            };
-            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_str_trunc(
-                "IOSurfaceGetBaseAddress returned null while locked for read",
-            )));
-        }
-
-        // SAFETY: `base` is non-null, locked read-only, and valid for `byte_len` bytes within the
-        // logical FP16 length and slice size limit.
-        let src = unsafe { core::slice::from_raw_parts(base.cast::<u8>(), byte_len) };
-        for (chunk, dst) in src.chunks_exact(2).zip(out.iter_mut()) {
-            let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-            *dst = fp16::f16_to_f32(bits);
-        }
-
-        // SAFETY: Balance the earlier read-only `IOSurfaceLock`.
-        let unlock_rc = unsafe {
-            objc::IOSurfaceUnlock(self.surface, K_IOSURFACE_LOCK_READ_ONLY, core::ptr::null_mut())
-        };
-        if unlock_rc != 0 {
-            return Err(SiliconError::IoSurfaceFailed(ErrorMsg::from_fmt(format_args!(
-                "IOSurfaceUnlock(read) failed with kern_return_t={unlock_rc}"
-            ))));
-        }
-        Ok(())
+        self.with_mapping(K_IOSURFACE_LOCK_READ_ONLY, |base| {
+            // SAFETY: the initialized non-null mapping stays read-locked throughout
+            // the borrow, and byte_len is bounded by the validated logical size.
+            let src = unsafe { core::slice::from_raw_parts(base, byte_len) };
+            for (chunk, dst) in src.chunks_exact(2).zip(out.iter_mut()) {
+                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                *dst = fp16::f16_to_f32(bits);
+            }
+        })
     }
 
     /// Refuses cleanly on non-macOS hosts.
@@ -667,9 +662,9 @@ impl AneProgram {
             )?;
             // SAFETY: `entry` and `outer` are valid `NSMutableDictionary` objects with Foundation keys/values.
             unsafe { dict_set_object(entry, k_offset, v_zero) };
-            // SAFETY: `entry` is a valid `NSMutableDictionary`.
+            // SAFETY: the live mutable dictionary receives a checked NSString key and NSData.
             unsafe { dict_set_object(entry, k_data, blob_data) };
-            // SAFETY: `outer` is a valid `NSMutableDictionary`.
+            // SAFETY: both dictionaries and the NSString path key are live and non-null.
             unsafe { dict_set_object(outer, k_path, entry) };
             outer
         } else {
@@ -711,7 +706,7 @@ impl AneProgram {
         // SAFETY: `model` responds to `-hexStringIdentifier` returning an `NSString*`.
         let hex_ns: Id = unsafe { msg0(model, sel(c"hexStringIdentifier")) };
         require_objects(&[hex_ns], SiliconError::AneCompileFailed, "nil ANE model identifier")?;
-        // SAFETY: `hex_ns` is null or a valid `NSString*`.
+        // SAFETY: `hex_ns` is a checked NSString within the active pool.
         unsafe { copy_ns_string(hex_ns, &mut hex_id) };
         // SAFETY: NSString length counts UTF-16 units, one per ASCII hex digit.
         let hex_len: usize = unsafe { msg0(hex_ns, sel(c"length")) };
@@ -863,7 +858,8 @@ impl AneProgram {
 
         let proc_idx = ns_number_i32(0);
         require_objects(&[proc_idx], SiliconError::AneEvalFailed, "nil ANE procedure index")?;
-        // SAFETY: `_ANERequest` responds to the 7-argument factory selector with exact arm64 ABI.
+        // SAFETY: the checked class factory takes four live NSArray objects, two optional
+        // object pointers (nil), and an NSNumber procedure index. It returns a +0 request.
         let req: Id = unsafe {
             msg7(
                 req_cls,
@@ -887,7 +883,8 @@ impl AneProgram {
         require_objects(&[empty_opts], SiliconError::AneEvalFailed, "nil ANE evaluate options")?;
         let mut err_obj: Id = core::ptr::null_mut();
         let start_ns = objc::monotonic_ns();
-        // SAFETY: `self.model` is loaded; `-evaluateWithQoS:options:request:error:` executes on ANE.
+        // SAFETY: the loaded model takes a u32 QoS, live options and request, and writable
+        // NSError**. The caller holds the surfaces through the synchronous BOOL return.
         let eval_ok: u8 = unsafe {
             msg4(
                 self.model,

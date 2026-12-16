@@ -72,7 +72,6 @@ struct BufferSlot {
     id: GpuBufId,
     len: usize,
     buffer: SharedMetalBuf,
-    in_flight_refs: u32,
 }
 
 struct AccelSlot {
@@ -83,7 +82,6 @@ struct AccelSlot {
 enum SubmissionWork {
     Command {
         cmd: MetalInFlightCmd,
-        refs: FixedVec<usize, MAX_SAFE_BINDINGS>,
         fuel: u64,
         bytes: u64,
     },
@@ -190,7 +188,7 @@ impl MetalGpuBackend {
         let has_unified_memory = device.info().has_unified_memory;
         // Zero marks exhaustion so a backend prefix is never reissued.
         let backend_id = NEXT_BACKEND_ID
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| {
                 (id != 0).then(|| id.wrapping_add(1))
             })
             .map_err(|_| invalid("Metal backend identifiers exhausted"))?;
@@ -366,7 +364,6 @@ impl GpuBackend for MetalGpuBackend {
                     id,
                     len,
                     buffer: SharedMetalBuf::new(buffer),
-                    in_flight_refs: 0,
                 });
                 state.vram_bytes = vram_bytes;
                 state.live_buffers += 1;
@@ -386,7 +383,7 @@ impl GpuBackend for MetalGpuBackend {
         if slot.buffer.is_host_borrowed() {
             return Err(GpuError::BufferHostBorrowed { buf_id: id });
         }
-        if slot.in_flight_refs != 0 {
+        if slot.buffer.inner().is_gpu_in_flight() {
             return Err(state.unavailable_buffer(id));
         }
         let len = slot.len;
@@ -406,7 +403,7 @@ impl GpuBackend for MetalGpuBackend {
         if slot.buffer.is_host_borrowed() {
             return Err(GpuError::BufferHostBorrowed { buf_id: id });
         }
-        if slot.in_flight_refs != 0 {
+        if slot.buffer.inner().is_gpu_in_flight() {
             return Err(state.unavailable_buffer(id));
         }
         check_length(slot.len, bytes.len())?;
@@ -423,11 +420,15 @@ impl GpuBackend for MetalGpuBackend {
         if slot.buffer.is_host_mut_borrowed() {
             return Err(GpuError::BufferHostBorrowed { buf_id: id });
         }
-        if slot.in_flight_refs != 0 {
+        if slot.buffer.inner().is_gpu_in_flight() {
             return Err(state.unavailable_buffer(id));
         }
         check_length(slot.len, dst.len())?;
-        dst.copy_from_slice(slot.buffer.inner().as_slice::<u8>());
+        // The copy completes under the backend lock. No host view escapes to
+        // require an exclusive reclaim before this buffer's next submission.
+        let bytes = slot.buffer.inner().try_borrow_slice::<u8>()
+            .map_err(|_| GpuError::BufferHostBorrowed { buf_id: id })?;
+        dst.copy_from_slice(&bytes);
         Ok(())
     }
 
@@ -454,7 +455,7 @@ impl GpuBackend for MetalGpuBackend {
         if geometry.buffer.is_host_borrowed() {
             return Err(GpuError::BufferHostBorrowed { buf_id: geometry_id });
         }
-        if geometry.in_flight_refs != 0 {
+        if geometry.buffer.inner().is_gpu_in_flight() {
             return Err(state.unavailable_buffer(geometry_id));
         }
         let (bvh_bytes, scratch_bytes) = self.device.triangle_blas_sizes(primitive_count)
@@ -541,7 +542,7 @@ impl GpuBackend for MetalGpuBackend {
         let Some(slot) = &mut state.buffers[index] else {
             return Err(GpuError::UnknownBuffer { buf_id: id });
         };
-        if slot.in_flight_refs != 0 {
+        if slot.buffer.inner().is_gpu_in_flight() {
             return Err(state.unavailable_buffer(id));
         }
         let expected = usize::try_from(byte_len)
@@ -563,7 +564,7 @@ impl GpuBackend for MetalGpuBackend {
         let Some(slot) = &mut state.buffers[index] else {
             return Err(GpuError::UnknownBuffer { buf_id: id });
         };
-        if slot.in_flight_refs != 0 {
+        if slot.buffer.inner().is_gpu_in_flight() {
             return Err(state.unavailable_buffer(id));
         }
         let expected = usize::try_from(byte_len)
@@ -682,12 +683,8 @@ impl MetalGpuBackend {
             drop(bindings);
             match submitted {
                 Ok(cmd) => {
-                    for &buffer in refs.as_slice() {
-                        state.buffers[buffer].as_mut()
-                            .expect("validated Metal buffer slot").in_flight_refs += 1;
-                    }
                     state.in_flight_dma += 1;
-                    SubmissionWork::Command { cmd, refs, fuel, bytes }
+                    SubmissionWork::Command { cmd, fuel, bytes }
                 }
                 Err(error) => SubmissionWork::Rejected(error),
             }
@@ -707,12 +704,8 @@ impl MetalGpuBackend {
         }).ok_or(GpuError::UnknownSubmission { sub_id: id })?;
         let entry = state.submissions[index].take().expect("live Metal submission");
         let (status, timing, error, gpu_fuel_used, vram_bytes_ms) = match entry.work {
-            SubmissionWork::Command { cmd, refs, fuel, bytes } => {
+            SubmissionWork::Command { cmd, fuel, bytes } => {
                 let result = cmd.wait_and_finish();
-                for &buffer in refs.as_slice() {
-                    state.buffers[buffer].as_mut()
-                        .expect("in-flight Metal buffer slot").in_flight_refs -= 1;
-                }
                 state.in_flight_dma -= 1;
                 match result {
                     Ok(timing) => {

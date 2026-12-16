@@ -35,6 +35,154 @@ use crate::probe_live::LiveMetalProbeReport;
 #[cfg(target_os = "macos")]
 use crate::window::RtComputePass;
 
+use crate::metal::{AsyncLeases, MetalBuffer, SyncLeases};
+
+fn exercise_buffer_exclusion(mut buffer: MetalBuffer, other: MetalBuffer) {
+    let read = buffer.as_slice::<u32>();
+    assert!(buffer.has_active_host_borrow());
+    assert!(SyncLeases::new().bind(&buffer).is_err());
+    assert!(AsyncLeases::new().bind(&buffer).is_err());
+    assert!(buffer.try_borrow_mut_slice::<u32>().is_err());
+    assert_eq!(read, &[0, 0]);
+    buffer.reclaim_for_gpu();
+    buffer.check_gpu_bind().unwrap();
+    let _ = buffer.as_slice::<u32>();
+    buffer.as_mut_slice::<u32>()[0] = 7;
+    buffer.check_gpu_bind().unwrap();
+
+    let first = buffer.borrow_slice::<u32>();
+    let second = buffer.borrow_slice::<u32>();
+    assert_eq!(first, &[7, 0]);
+    assert_eq!(first, [7, 0]);
+    let expected: &[u32] = &[7, 0];
+    assert_eq!(second, expected);
+    drop(first);
+    assert!(buffer.check_gpu_bind().is_err());
+    assert!(buffer.try_borrow_mut_slice::<u32>().is_err());
+    drop(second);
+    let mut writer = buffer.borrow_mut_slice::<u32>();
+    writer[1..].copy_from_slice(&[9]);
+    assert_eq!(writer, [7, 9]);
+    assert_eq!(&writer[..1], &[7]);
+    assert!(buffer.try_borrow_slice::<u32>().is_err());
+    assert!(buffer.try_borrow_mut_slice::<u32>().is_err());
+    assert!(buffer.check_gpu_bind().is_err());
+    drop(writer);
+
+    let mut sync = SyncLeases::new();
+    sync.bind(&buffer).unwrap();
+    sync.bind(&buffer).unwrap();
+    assert!(buffer.try_borrow_slice::<u32>().is_err());
+    drop(sync);
+    assert!(!buffer.is_gpu_in_flight());
+
+    fn encode(a: &MetalBuffer, b: &MetalBuffer) -> Result<AsyncLeases, SiliconError> {
+        let mut pending = AsyncLeases::new();
+        pending.bind(a)?;
+        pending.bind(a)?;
+        pending.bind(b)?;
+        Ok(pending)
+    }
+    let blocked = other.borrow_slice::<u32>();
+    assert!(encode(&buffer, &other).is_err());
+    assert!(!buffer.is_gpu_in_flight());
+    drop(blocked);
+    let command = encode(&buffer, &other).unwrap();
+    let mut overlapping = AsyncLeases::new();
+    overlapping.bind(&buffer).unwrap();
+    assert!(buffer.is_gpu_in_flight());
+    assert!(buffer.try_borrow_slice::<u32>().is_err());
+    assert!(buffer.try_borrow_mut_slice::<u32>().is_err());
+    drop(command);
+    assert!(!other.is_gpu_in_flight());
+    assert!(buffer.is_gpu_in_flight());
+    drop(overlapping);
+    assert_eq!(buffer.borrow_slice::<u32>(), &[7, 9]);
+    let pending = encode(&buffer, &other).unwrap();
+    drop(buffer);
+    assert!(other.is_gpu_in_flight());
+    drop(pending);
+    assert!(!other.is_gpu_in_flight());
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn portable_shared_mapping_exclusion() {
+    exercise_buffer_exclusion(MetalBuffer::test_buffer(), MetalBuffer::test_buffer());
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+#[should_panic(expected = "in flight on the GPU")]
+fn async_command_refuses_unscoped_read() {
+    let buffer = MetalBuffer::test_buffer();
+    let mut command = AsyncLeases::new();
+    command.bind(&buffer).unwrap();
+    let _ = buffer.as_slice::<u32>();
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+#[should_panic(expected = "in flight on the GPU")]
+fn async_command_refuses_unscoped_write() {
+    let mut buffer = MetalBuffer::test_buffer();
+    let mut command = AsyncLeases::new();
+    command.bind(&buffer).unwrap();
+    buffer.as_mut_slice::<u32>()[0] = 1;
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn command_capacity_fails_without_partial_registration() {
+    let buffers: [MetalBuffer; crate::metal::COMMAND_BUFFERS + 1] =
+        core::array::from_fn(|_| MetalBuffer::test_buffer());
+    let mut pending = AsyncLeases::new();
+    for buffer in &buffers[..crate::metal::COMMAND_BUFFERS] {
+        pending.bind(buffer).unwrap();
+    }
+    pending.bind(&buffers[0]).unwrap();
+    let extra = &buffers[crate::metal::COMMAND_BUFFERS];
+    assert!(matches!(pending.bind(extra), Err(SiliconError::MetalBufferFailed(_))));
+    assert!(!extra.is_gpu_in_flight());
+    drop(pending);
+    assert!(buffers.iter().all(|buffer| !buffer.is_gpu_in_flight()));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn live_shared_mapping_exclusion() {
+    let Ok(metal) = MetalDevice::system_default() else { return };
+    exercise_buffer_exclusion(metal.new_buffer_shared(8).unwrap(), metal.new_buffer_shared(8).unwrap());
+    let ring = ReadbackRing::<u32, 4>::new(&metal, 2).unwrap();
+    let kernel = metal.compile_msl(
+        "#include <metal_stdlib>\nusing namespace metal;\n\
+         kernel void store_value(device uint *out [[buffer(0)]]) { out[0] = 42u; }",
+        "store_value",
+    ).unwrap();
+    let bindings = [crate::MetalSlotBinding { slot: 0, buffer: ring.write_buf(0) }];
+    let submit = || metal.submit_indexed(&kernel, &bindings, None, [1; 3], [1; 3]);
+    let command = submit().unwrap();
+    assert!(ring.read_completed(3, 3).is_none());
+    command.wait_until_completed();
+    assert_eq!(ring.read_completed(3, 3).unwrap()[0], 42);
+    let next = submit().unwrap();
+    command.wait_and_finish_optional_timing().unwrap();
+    assert!(ring.read_completed(3, 3).is_none());
+    drop(next);
+    assert!(!ring.write_buf(0).is_gpu_in_flight());
+    let writer = ring.write_buf_typed(0).borrow_mut_slice();
+    assert!(ring.read_completed(3, 3).is_none());
+    drop(writer);
+    let read = ring.read_completed(3, 3).unwrap();
+    assert!(matches!(submit(), Err(SiliconError::MetalBufferFailed(_))));
+    assert!(matches!(
+        metal.dispatch_buffers(&kernel, &[ring.write_buf(4)], [1; 3], [1; 3]),
+        Err(SiliconError::MetalBufferFailed(_))
+    ));
+    drop(read);
+    ring.write_buf(4).check_gpu_bind().unwrap();
+}
+
 #[test]
 fn fp16_exact_normals_and_zeros() {
     let cases: &[(f32, u16)] = &[
@@ -818,6 +966,13 @@ kernel void sum_tex_pair_to_u32(
         assert!(matches!(overflow, Err(SiliconError::InvalidArgument(_))));
         assert_eq!(graph.len(), 2);
 
+        let reader = readback.read_latest_sync(0);
+        assert!(matches!(
+            graph.execute_headless(&metal, &[], None),
+            Err(SiliconError::MetalBufferFailed(_))
+        ));
+        drop(reader);
+
         // Execute both passes in one Metal command buffer headless and verify exact GPU readback.
         let gpu_ns = graph
             .execute_headless(&metal, &[], None)
@@ -1257,6 +1412,14 @@ kernel void pass3_wave_bias(
         zero_wave_runner.execute(&cmd, &scope, &pipelines, &resident),
         Err(SiliconError::InvalidArgument(_))
     ));
+
+    let bytes = scope.written_bytes();
+    assert!(matches!(
+        metal.execute_unified_cmds(&cmd, &scope, &pipelines, &resident),
+        Err(SiliconError::MetalBufferFailed(_))
+    ));
+    assert_eq!(bytes.len(), 96);
+    scope.reclaim_for_gpu();
 
     // Execute the full UnifiedCmdBuf in ONE Apple Silicon Metal command buffer!
     let stats = metal
