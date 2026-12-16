@@ -591,6 +591,8 @@ pub struct MadeModule<'a> {
 #[derive(Debug)]
 pub struct ExpansionText<'a> {
     contents: DigestedText<'a>,
+    // Physical file of bodies copied into a statement-position include.
+    copied_file: Option<u32>,
     pub outline: Outline<'a>,
     pub origins: Result<&'a [u8], crate::expansion_origins::OriginsError>,
     /// `origins`' column, opened and verified ONCE when the text is made
@@ -608,7 +610,7 @@ impl<'a> ExpansionText<'a> {
     pub fn new(text: &'a str, outline: Outline<'a>, origins: Result<&'a [u8], crate::expansion_origins::OriginsError>) -> ExpansionText<'a> {
         let column = crate::crate_roots::column_in(&origins);
         let contents = DigestedText { text, id: crate::expansions::expansion_id(text) };
-        ExpansionText { contents, outline, origins, column }
+        ExpansionText { contents, copied_file: None, outline, origins, column }
     }
 }
 
@@ -1764,15 +1766,6 @@ pub fn file_id(text: &str) -> ContentId {
     ContentId::of("blaze-scope source file 1", text.as_bytes())
 }
 
-/// `path` past the directory `from` (`path` itself when it is not under it).
-fn shown<'a>(path: &'a str, from: &str) -> &'a str {
-    let from = from.trim_end_matches('/');
-    match path.strip_prefix(from) {
-        Some(rest) if !from.is_empty() && rest.starts_with('/') => &rest[1..],
-        _ => path,
-    }
-}
-
 /// `text` kept as long as `alloc`.
 fn keep<'a>(text: &str, alloc: Bump<'a>) -> &'a str {
     alloc.alloc_str(text)
@@ -1782,8 +1775,10 @@ fn keep<'a>(text: &str, alloc: Bump<'a>) -> &'a str {
 fn file_of<'a>(path: &'a str, text: &'a str, outlined: Outline<'a>, from: &str, alloc: Bump<'a>) -> &'a mut SourceFile<'a> {
     let package = crate::package_path::PackagePath::of(path, from, alloc);
     let contents = DigestedText { text, id: file_id(text) };
+    // With no package prefix the reader's spelling is already the diagnostic path.
+    let shown = if from.trim_end_matches('/').is_empty() { path } else { package.as_str() };
     alloc.alloc_val(SourceFile {
-        path, package, shown: shown(path, from), contents, outline: outlined,
+        path, package, shown, contents, outline: outlined,
         #[cfg(feature = "records")]
         record_paths: None,
     })
@@ -2270,7 +2265,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
                 alloc,
                 bump,
             );
-            add_lowered(&run, call, At::Expansion(call), out);
+            add_lowered(&run, call, At::Expansion(call), None, out);
             run.expansions.insert(shard_of_item_key(call), call, Expansion::empty_with(Some(made)));
         }
     }
@@ -2383,19 +2378,17 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         let in_body = names.made.get(&site.module).is_some_and(|it| it.in_body);
         Host {
             cfg: &names.cfg,
-            file: shown(file.path, input.shown_from),
-            shown_file: core::cell::OnceCell::new(),
-            path: site.written,
+            file: ExpansionFile::new(file, site.loc.offset),
             package: input.shown_from,
+            included: None,
             krate: index,
-            text: file.text,
-            call_at: site.loc.offset,
+            shown: core::cell::OnceCell::new(),
             call_name: site.attr,
             call_shape: CallShape::FnLike,
             module_path: names.path_of(site.module),
             in_body,
             sources,
-            alloc,
+            bump,
         }
     };
     #[cfg(feature = "build-script")]
@@ -2696,7 +2689,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         let seen = |_: ItemKey, _: &str| {};
         let scratch = |_: &mut dyn FnMut(Arena<'_>)| crate::task::Scratch::Kept;
         let cx = FillCx { base: &base, run: &run, facts: Facts { base: &base, run: &run }, mark: &mark, part: &part, seen: &seen, scratch: &scratch };
-        make_blocks(&base, &run, core::slice::from_ref(&body.src), body.writer.and_then(|writer| writer.made.call_part()), alloc, None, None::<(&crate::task::Serial, _)>);
+        make_blocks(&base, &run, core::slice::from_ref(&body.src), BlockSource::of(body.writer), alloc, None, None::<(&crate::task::Serial, _)>);
         let mut outermost: GuardedVec<'a, ItemKey> = GuardedVec::new_in(alloc);
         run.block_places.for_each_entry(|&k, &p| {
             if p == body.src.place {
@@ -3043,6 +3036,14 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         None => (None, None),
     };
 
+    // A record can map the include expansion and its file at different addresses.
+    // Verify only this body's range, keeping the expansion slice for its marks.
+    let copied_file = expansion.and_then(|_| {
+        let file = host.file_at(row.loc_file)?;
+        let start = u32_to_usize(row.loc_offset);
+        let end = start.checked_add(body_text.len())?;
+        (file.text.get(start..end) == Some(body_text)).then_some(row.loc_file)
+    });
     let body_src = crate::task::BodySrc {
         key: row.key,
         module: row.module,
@@ -3193,7 +3194,8 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         let seen = |_: ItemKey, _: &str| {};
         let scratch = |_: &mut dyn FnMut(Arena<'_>)| crate::task::Scratch::Kept;
         let cx = FillCx { base: &base, run: &run, facts: Facts { base: &base, run: &run }, mark: &mark, part: &part, seen: &seen, scratch: &scratch };
-        make_blocks(&base, &run, core::slice::from_ref(&body_src), call_part, alloc, None, None::<(&crate::task::Serial, _)>);
+        let writer = BlockSource { call_part, copied_file };
+        make_blocks(&base, &run, core::slice::from_ref(&body_src), writer, alloc, None, None::<(&crate::task::Serial, _)>);
         let mut outermost: GuardedVec<'a, ItemKey> = GuardedVec::new_in(alloc);
         run.block_places.for_each_entry(|&k, &p| {
             if p == body_src.place {
@@ -3991,12 +3993,12 @@ fn root_binds_type(root: &DeclsBuilder<&str>, name: &str) -> bool {
         || root.uses.iter().any(|u| match &u.leaf {
             blaze_surface::UseForm::Named { rename: Rename::Same, .. } => u.path.segments.last().is_some_and(|last| *last == name),
             blaze_surface::UseForm::Named { rename: Rename::To(to), .. } => *to == name,
-            _ => false,
+            blaze_surface::UseForm::Named { rename: Rename::Underscore, .. } | blaze_surface::UseForm::Glob => false,
         })
         || root.extern_crates.iter().any(|ec| match (&ec.rename, &ec.target) {
             (Rename::To(to), _) => *to == name,
             (Rename::Same, ExternTarget::Dep(dep)) => *dep == name,
-            _ => false,
+            (Rename::Same, ExternTarget::SelfCrate) | (Rename::Underscore, _) => false,
         })
 }
 
@@ -4148,10 +4150,13 @@ fn blocks_of<'a, S: SourceTexts<'a>, P: Par>(
 ) {
     run.record_sites(bodies);
     match base.blocks {
-        BlocksAt::Crate | BlocksAt::Body => make_blocks(base, run, bodies, writer.and_then(|writer| writer.made.call_part()), scratch, deferred_tokens, parallel),
+        BlocksAt::Crate | BlocksAt::Body => make_blocks(base, run, bodies, BlockSource::of(writer), scratch, deferred_tokens, parallel),
         BlocksAt::Held => {
             let hold = |mut b: crate::task::BodySrc<'a>| {
-                if b.tokens.is_none() {
+                // A macro can emit an out-of-line module. Its file bodies share
+                // this batch, but have no slice in the macro's output.
+                let writer = writer.filter(|w| crate::expansion_origins::offset_in(w.made.text, b.text).is_some());
+                if writer.is_some() && b.tokens.is_none() {
                     b.tokens = deferred_tokens.map(render_tokens);
                 }
                 run.held.push(shard_of_item_key(b.key), (b, writer));
@@ -4353,6 +4358,14 @@ impl<'a, T> ShardedLog<'a, T> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FileUse {
+    // Items are keyed by the expansion call, so callers may share a file id.
+    Include,
+    // Items are keyed by (file id, item index). Share the outline only.
+    Module,
+}
+
 /// Concurrent file table for [`Run`]: all walked/base files are read completely lock-free; only
 /// rare macro-discovered `mod x;` files touch the sharded path index and append-only file list.
 struct RunFiles<'a> {
@@ -4410,24 +4423,38 @@ impl<'a> RunFiles<'a> {
         self.added_index.get_copied(shard_of_str(path), path)
     }
 
-    /// Looks up `path`, or runs `load()` outside all locks and publishes the newly loaded file.
-    fn get_or_add(&self, path: &str, load: impl FnOnce() -> Option<&'a SourceFile<'a>>) -> Option<(u32, &'a SourceFile<'a>)> {
-        if let Some(at) = self.find(path) {
-            return self.get(u32_to_usize(at)).map(|file| (at, file));
-        }
-        let file = load()?;
+    /// Load outside the lock, then recheck the index before publishing.
+    fn get_or_add(&self, path: &str, usage: FileUse, load: impl FnOnce() -> Option<&'a SourceFile<'a>>) -> Option<(u32, &'a SourceFile<'a>)> {
+        let known = self.find(path);
+        let mut file = match known {
+            Some(at) => {
+                let file = self.get(u32_to_usize(at))?;
+                if matches!(usage, FileUse::Include) {
+                    return Some((at, file));
+                }
+                file
+            }
+            None => load()?,
+        };
         let initial_len = self.initial_len();
         let shard = shard_of_str(file.path);
         let mut added = self.added_files.0.write();
-        if let Some(at) = self.added_index.get_copied(shard, file.path) {
-            let own = u32_to_usize(at).checked_sub(initial_len)?;
-            return added.get(own).copied().map(|found| (at, found));
-        }
-        let Ok(at) = u32::try_from(initial_len + added.len()) else {
-            return None;
+        let publish = if known.is_some() {
+            false
+        } else if let Some(at) = self.added_index.get_copied(shard, file.path) {
+            file = *added.get(u32_to_usize(at).checked_sub(initial_len)?)?;
+            if matches!(usage, FileUse::Include) {
+                return Some((at, file));
+            }
+            false
+        } else {
+            true
         };
+        let Ok(at) = u32::try_from(initial_len + added.len()) else { return None };
         added.push(file);
-        self.added_index.insert(shard, file.path, at);
+        if publish {
+            self.added_index.insert(shard, file.path, at);
+        }
         Some((at, file))
     }
 
@@ -4450,7 +4477,8 @@ impl<'a> RunFiles<'a> {
 struct RunTables<'a> {
     rest: CachePadded<Lock<Tables<'a>>>,
     macros: ShardedReadMap<'a, ItemKey, MacroSrc<'a>>,
-    calls: ShardedReadMap<'a, ItemKey, CallSrc<'a>>,
+    // Keep the search override beside each live call without changing the public CallSrc.
+    calls: ShardedReadMap<'a, ItemKey, (CallSrc<'a>, Option<&'a str>)>,
     enums: ShardedReadMap<'a, ItemKey, GuardedVec<'a, Variant<&'a str>>>,
 }
 
@@ -4488,7 +4516,11 @@ impl<'a> RunTables<'a> {
 
     #[inline]
     fn get_call(&self, call: ItemKey) -> Option<CallSrc<'a>> {
-        self.calls.get_copied(shard_of_item_key(call), &call)
+        self.calls.get_with(shard_of_item_key(call), &call, |entry| entry.0)
+    }
+
+    fn included_dir(&self, call: ItemKey) -> Option<&'a str> {
+        self.calls.get_with(shard_of_item_key(call), &call, |entry| entry.1).flatten()
     }
 
     #[inline]
@@ -4513,7 +4545,7 @@ impl<'a> RunTables<'a> {
         }
     }
 
-    fn add<'s>(&self, owner: ItemKey, at: At, part: Lowered<'a, 'a, 's>) -> GuardedVec<'s, LowerNote<'a>> {
+    fn add<'s>(&self, owner: ItemKey, at: At, dir: Option<&'a str>, part: Lowered<'a, 'a, 's>) -> GuardedVec<'s, LowerNote<'a>> {
         let Lowered { macros, calls, enums, impls, langs, use_locs, texts, members, ctors, notes, values, proc_harness, .. } = part;
         for (k, v) in macros {
             self.macros.insert(shard_of_item_key(k), k, v);
@@ -4524,7 +4556,7 @@ impl<'a> RunTables<'a> {
             if let Some(place) = src.place.as_mut() {
                 place.text = Some(at);
             }
-            self.calls.insert(shard_of_item_key(call), call, src);
+            self.calls.insert(shard_of_item_key(call), call, (src, dir));
         }
         for (k, v) in enums {
             self.enums.insert(shard_of_item_key(k), k, v);
@@ -4574,7 +4606,8 @@ impl<'a> RunTables<'a> {
             out.enums = base_tables.enums;
         }
         self.macros.drain_into(&mut out.macros);
-        self.calls.drain_into(&mut out.calls);
+        out.calls.reserve(self.calls.len());
+        self.calls.for_each_entry(|&key, &(src, _)| { out.calls.insert(key, src); });
         self.enums.drain_into(&mut out.enums);
         out
     }
@@ -4919,8 +4952,7 @@ struct ParCallInput<'r, 'a> {
     def_krate: CrateItemKey,
     def_edition: Edition,
     runner: Option<CrateItemKey>,
-    file_path: &'a str,
-    file_text: &'a str,
+    file: ExpansionFile<'a>,
     module_path: Option<&'r str>,
     in_block: bool,
 }
@@ -4961,20 +4993,51 @@ enum ParCallResult<'a> {
     },
 }
 
+/// Snapshot only the strings and offset. A worker never borrows the file's allocator.
+#[derive(Clone, Copy)]
+struct ExpansionFile<'a> {
+    path: &'a str,
+    shown: &'a str,
+    text: &'a str,
+    at: u32,
+}
+
+impl<'a> ExpansionFile<'a> {
+    fn new(file: &SourceFile<'a>, at: u32) -> Self {
+        Self { path: file.path, shown: file.shown, text: file.text, at }
+    }
+
+    fn place<'h>(
+        self,
+        what: PlaceOf,
+        module: Option<&'h str>,
+        env: Option<&crate::crate_env::CrateEnv<'_>>,
+        cache: &'h core::cell::OnceCell<Option<GuardedString<'a>>>,
+        bump: Bump<'a>,
+    ) -> Result<HostPlace<'h>, HostError> {
+        let refused = HostError { ask: HostAsk::Place, why: HostWhy::Refused };
+        match what {
+            PlaceOf::File => cache.get_or_init(|| env?.shown_file(self.shown, bump.alloc()))
+                .as_ref().map(|text| HostPlace::Text(text.as_str())).ok_or(refused),
+            PlaceOf::ModulePath => module.map(HostPlace::Text).ok_or(refused),
+            PlaceOf::Line | PlaceOf::Column => what.counted(self.text, u32_to_usize(self.at))
+                .map(HostPlace::Number).ok_or(HostError { ask: HostAsk::Place, why: HostWhy::Unreadable }),
+        }
+    }
+}
+
 /// Thread-safe read-only expansion host used during Phase 2 of wave-batched parallel macro
 /// expansion. Any file-reading `include*!` or unsupported/failing proc-macro sets `needs_serial`
 /// so Phase 3 re-runs that single call sequentially on the main thread with the full [`Host`].
 struct ParHost<'r, 's, 'a, S> {
     cfg: &'r Cfg<'a, 'a>,
     crate_env: Option<&'r crate::crate_env::CrateEnv<'a>>,
-    file: &'a str,
-    shown_file: core::cell::OnceCell<Option<GuardedString<'a>>>,
+    file: ExpansionFile<'a>,
     krate: usize,
-    text: &'a str,
-    call_at: u32,
+    shown: core::cell::OnceCell<Option<GuardedString<'a>>>,
     module_path: Option<&'r str>,
     sources: &'r S,
-    alloc: Alloc<'a>,
+    bump: Bump<'a>,
     needs_serial: &'s core::cell::Cell<bool>,
 }
 
@@ -5002,7 +5065,7 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for ParHost<'_, '_, 'a, S> {
             &mut |_, _, _, _| {},
             Option::<&mut GuardedVec<'_, Option<u32>>>::None,
             None,
-            self.alloc,
+            self.bump.alloc(),
         )
         .map_err(|_| HostError { ask: HostAsk::Cfg, why: HostWhy::Refused })?;
         Ok(self.cfg.eval(&text).unwrap_or(false))
@@ -5018,27 +5081,7 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for ParHost<'_, '_, 'a, S> {
     }
 
     fn place(&self, what: PlaceOf) -> Result<HostPlace<'_>, HostError> {
-        let refused = HostError { ask: HostAsk::Place, why: HostWhy::Refused };
-        match what {
-            PlaceOf::File => {
-                let shown = self.shown_file.get_or_init(|| {
-                    self.crate_env.and_then(|env| env.shown_file(self.file, self.alloc))
-                });
-                shown.as_ref().map(|text| HostPlace::Text(text.as_str())).ok_or(refused)
-            }
-            PlaceOf::ModulePath => self.module_path.map(HostPlace::Text).ok_or(refused),
-            PlaceOf::Line | PlaceOf::Column => {
-                let unreadable = HostError { ask: HostAsk::Place, why: HostWhy::Unreadable };
-                let at = usize::try_from(self.call_at).map_err(|_| unreadable)?;
-                let before = self.text.get(..at).ok_or(unreadable)?;
-                let line_start = before.rfind('\n').map_or(0, |pos| pos + 1);
-                let number = match what {
-                    PlaceOf::Line => before.bytes().filter(|b| *b == b'\n').count() + 1,
-                    _ => before.get(line_start..).ok_or(unreadable)?.chars().count() + 1,
-                };
-                Ok(HostPlace::Number(u32::try_from(number).map_err(|_| unreadable)?))
-            }
-        }
+        self.file.place(what, self.module_path, self.crate_env, &self.shown, self.bump)
     }
 
     fn run_proc_macro<'b>(&self, def: &MacroDefinition<'_>, call: ProcCall<'_>, alloc: Alloc<'b>) -> Result<Produced<'b>, HostError> {
@@ -5072,7 +5115,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
         let parallel = opts.body_workers(par);
         let par_bump = match opts.parallel_bump {
             Some(pb) if opts.par_workers > 1 && requests.len() >= 2 => pb,
-            _ => {
+            Some(_) | None => {
                 for &(call, def) in requests {
                     self.expand_call(call, def, parallel);
                 }
@@ -5197,8 +5240,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                     def_krate,
                     def_edition,
                     runner,
-                    file_path: file.path,
-                    file_text: file.text,
+                    file: ExpansionFile::new(file, src.loc.offset),
                     module_path,
                     in_block,
                 }));
@@ -5215,7 +5257,6 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                 index: self.base.index,
                 key: self.base.key,
                 edition: self.base.edition,
-                shown_from: self.base.shown_from,
                 #[cfg(feature = "build-script")]
                 script: self.base.script,
                 cfg: self.base.cfg,
@@ -5319,14 +5360,17 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                     }
                     let before_macros = self.run.tables.macros_len();
                     let made_text = made.text;
+                    let dir = self.run.tables.included_dir(call);
+                    for body in bodies.iter_mut() { body.included_dir = dir; }
                     if !mods.is_empty() {
                         let place = Made {
                             text: made_text,
                             outline: &made.outline,
                             at: Where::Expansion(src.loc),
                             place: At::Expansion(call),
-                            dir: None,
+                            dir,
                             written: src.written,
+                            copies: None,
                             marks: column.map(|col| crate::crate_roots::TextMarks { text: made_text, column: col }),
                             tokens: FragmentTokens::from_option(tokens),
                             synthetic_blocks: &synthetic_blocks,
@@ -5341,7 +5385,7 @@ impl<'r, 'a, 'rp, 'p: 'a, S: SourceTexts<'a>> FillCx<'r, 'a, 'rp, 'p, S> {
                             work(Arena::of(self.base.bump));
                         }
                     }
-                    add_lowered(self.run, call, At::Expansion(call), out);
+                    add_lowered(self.run, call, At::Expansion(call), dir, out);
                     if let Some(tok) = tokens.filter(|_| !bodies.is_empty()) {
                         let writer = Some(HeldBodyWriter { call, made });
                         let deferred = || tok;
@@ -5423,7 +5467,13 @@ fn skip_block_builtin(name: &str, input: &str) -> bool {
         Some(BuiltinFn::FormatArgs | BuiltinFn::FormatArgsNl | BuiltinFn::ConstFormatArgs) => {
             return !blaze_zir::nested::may_declare_format_args(input);
         }
-        _ => false,
+        Some(
+            BuiltinFn::Concat | BuiltinFn::ConcatBytes | BuiltinFn::Stringify | BuiltinFn::Cfg
+            | BuiltinFn::Env | BuiltinFn::OptionEnv | BuiltinFn::IncludeStr | BuiltinFn::IncludeBytes
+            | BuiltinFn::Line | BuiltinFn::Column | BuiltinFn::File | BuiltinFn::ModulePath
+            | BuiltinFn::CompileError | BuiltinFn::Asm | BuiltinFn::NakedAsm | BuiltinFn::CfgSelect
+            | BuiltinFn::TraceMacros | BuiltinFn::LogSyntax | BuiltinFn::PatternType
+        ) | None => false,
     };
     !may_declare && !blaze_zir::nested::may_declare(input)
 }
@@ -5434,7 +5484,6 @@ struct ParExpansionCx<'r, 'a, S> {
     index: usize,
     key: CrateItemKey,
     edition: Edition,
-    shown_from: &'a str,
     #[cfg(feature = "build-script")]
     script: Option<OutputsRef<'a>>,
     cfg: &'r Cfg<'a, 'a>,
@@ -5625,14 +5674,12 @@ fn expand_one_par<'a, S: SourceTexts<'a>>(
     let par_host = || ParHost {
         cfg: base.cfg,
         crate_env,
-        file: shown(in_call.file_path, base.shown_from),
-        shown_file: core::cell::OnceCell::new(),
+        file: in_call.file,
         krate: base.index,
-        text: in_call.file_text,
-        call_at: src.loc.offset,
+        shown: core::cell::OnceCell::new(),
         module_path: in_call.module_path,
         sources: base.sources,
-        alloc: par_alloc,
+        bump: par_bump,
         needs_serial: &needs_serial,
     };
     let mut found = None;
@@ -5769,7 +5816,7 @@ fn expand_one_par<'a, S: SourceTexts<'a>>(
                 }
                 placed.push((start, end, token));
             }
-            _ => too_large = true,
+            (Err(_), _, _, _) | (_, Err(_), _, _) | (_, _, Err(_), _) | (_, _, _, Err(_)) => too_large = true,
         },
         Some(&mut words),
         Some(&mut token_rec),
@@ -5858,7 +5905,7 @@ fn expand_one_par<'a, S: SourceTexts<'a>>(
             (Some(_), Err(lost)) if roots_written > 0 => {
                 return fail_with(ExpandNote::RootsLost { macro_name: mac.name, lost }, &mut notes, &mut last, eager_checked_cell.into_inner());
             }
-            _ => None,
+            (None, _) | (Some(_), Err(_)) => None,
         };
         if let Some(error) = again.outline.errors().first() {
             let not_items = ExpandNote::NotItems { macro_name: mac.name, message: again.outline.message(error) };
@@ -5969,29 +6016,16 @@ fn expand_one_par<'a, S: SourceTexts<'a>>(
 // ---------------------------------------------------------------------------------------------
 // Expansion.
 
-/// The outside of an expansion: the crate's cfg, no environment, no files; proc macros run by
-/// the sources' runner ([`SourceTexts::run_proc_macro`]).
+/// The outside of an expansion: the crate's cfg, environment, source reads and proc macros.
 struct Host<'r, 'a, S> {
     cfg: &'r Cfg<'a, 'a>,
-    /// The calling file's package-relative path (`src/lib.rs`).
-    file: &'a str,
-    /// What `file!()` answers, made from `file` on the first ask ([`CrateEnv::shown_file`],
-    /// D96 (4)); `None` inside: the crate's environment does not name its package, refused.
-    ///
-    /// [`CrateEnv::shown_file`]: crate::crate_env::CrateEnv::shown_file
-    shown_file: core::cell::OnceCell<Option<GuardedString<'a>>>,
-    /// The calling file's path (absolute): where `include!`'s path starts.
-    path: &'a str,
-    /// The package's folder: the one folder an `include!` may read in (no build script output
-    /// is held here: `OUT_DIR` is no environment this host gives).
-    package: &'a str,
+    file: ExpansionFile<'a>,
+    /// Capture the exact token source, never an eager string or a virtual script output.
+    included: Option<&'r core::cell::Cell<Option<crate::included::TokenSource<'a>>>>,
     /// The calling crate's index.
     krate: usize,
-    /// The calling file's text and the byte offset of the call's path in it (the topmost
-    /// call's: a call inside an expansion is placed at the call that made it): where
-    /// `line!()` and `column!()` in eager input are counted.
-    text: &'a str,
-    call_at: u32,
+    package: &'a str,
+    shown: core::cell::OnceCell<Option<GuardedString<'a>>>,
     /// The called macro's path as written at the call (`macros::sol`, `Abi`) and the call's
     /// shape: what a D111 finding of a proc macro's read names
     /// ([`LeftPackage::call`](crate::include_place::LeftPackage::call)).
@@ -6005,7 +6039,7 @@ struct Host<'r, 'a, S> {
     /// as DATA ([`ExpandCx::include`] below).
     in_body: bool,
     sources: &'r S,
-    alloc: Alloc<'a>,
+    bump: Bump<'a>,
 }
 
 const REFUSED: HostError = HostError { ask: HostAsk::ProcMacro, why: HostWhy::Refused };
@@ -6033,7 +6067,7 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
     fn cfg(&self, predicate: &TokenStream<'_>) -> Result<bool, HostError> {
         // No `here` and no mark: a predicate writes no definition's `$crate`; a refusal would
         // still be one, never read as false.
-        let text = render_with(predicate, None, |_| None, &mut |_, _, _, _| {}, Option::<&mut GuardedVec<'_, Option<u32>>>::None, None, self.alloc)
+        let text = render_with(predicate, None, |_| None, &mut |_, _, _, _| {}, Option::<&mut GuardedVec<'_, Option<u32>>>::None, None, self.bump.alloc())
             .map_err(|_| HostError { ask: HostAsk::Cfg, why: HostWhy::Refused })?;
         Ok(self.cfg.eval(&text).unwrap_or(false))
     }
@@ -6044,10 +6078,8 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
 
     /// The Reference ("Macros", built-in `include!`; core's `include_str!`): "The file is
     /// located relative to the current file (similarly to how modules are found)": the calling
-    /// file's folder joined with the written path (`blaze_expand::include_target`), read from
-    /// the crate's texts. These texts hold the package alone, so the bound here is the package
-    /// (`SourceOrigin::Package`); a member's item-position read under its source root (D60)
-    /// needs the root from `SourceTexts`, not given yet.
+    /// file's folder joined with the written path. [`crate::include_place::include_place`]
+    /// applies the crate's package, repository or workspace rules at every nesting level.
     ///
     /// The kind and the place decide the read: an item-position `include!`'s file outside any
     /// body is a module file ([`SourceTexts::read`]: its items join the crate, its surface is
@@ -6060,27 +6092,32 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
     /// declares is a property of the file's whole text, no module surface; the calling file's
     /// outline lists it as a data part as it lists `include_str!`'s (blaze-cli
     /// data_include.rs), and the body's lowering reads it so too (blaze-ladder body_host.rs).
-    /// A path leaving the package is `Outside` for every kind, refused by the expansion by name.
+    /// Successful reads outside the package are reported at the calling file.
     fn include(&self, written: &str, how: IncludeAs) -> Result<Included<'_>, HostError> {
         // The one place the path is made: the modules the file writes are found from it too.
         let seen = self.sources.crate_env(self.krate).map(|env| env.seen());
-        // D111: a member reads under the workspace root, a dependency under its package;
-        // outside that, `Outside`, refused by the expansion by its path and the rule.
-        let Some(place) = crate::include_place::include_place(self.package, seen, self.path, written, self.alloc) else {
+        let Some(place) = crate::include_place::include_place(self.package, seen, self.file.path, written, self.bump.alloc()) else {
             return Ok(Included::Outside);
         };
         let path = place.path;
         let found = match how {
             IncludeAs::Tokens if !self.in_body => self.sources.read(self.krate, &path).map(str::as_bytes),
-            IncludeAs::Tokens | IncludeAs::Str | IncludeAs::Bytes => self.sources.read_data(self.krate, self.path, &path),
+            IncludeAs::Tokens | IncludeAs::Str | IncludeAs::Bytes => self.sources.read_data(self.krate, self.file.path, &path),
         };
+        if let (IncludeAs::Tokens, Some(bytes), Some(slot)) = (how, found, self.included) {
+            slot.set(Some(crate::included::TokenSource {
+                written: keep(written, self.bump),
+                path: keep(&path, self.bump),
+                bytes,
+            }));
+        }
         if place.outside_package && found.is_some() {
             let call = match how {
                 IncludeAs::Tokens => "include",
                 IncludeAs::Str => "include_str",
                 IncludeAs::Bytes => "include_bytes",
             };
-            self.sources.left_package(self.krate, crate::include_place::LeftPackage { from: self.path, at: self.call_at, call, shape: CallShape::FnLike, path: &path });
+            self.sources.left_package(self.krate, crate::include_place::LeftPackage { from: self.file.path, at: self.file.at, call, shape: CallShape::FnLike, path: &path });
         }
         Ok(found.map_or(Included::Missing, Included::Bytes))
     }
@@ -6096,26 +6133,7 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
     /// expansion, asked again before a kept one is reused (`Reads::hold`): the record holds
     /// no position, only what the call read. A refusal is the call's error, named.
     fn place(&self, what: PlaceOf) -> Result<HostPlace<'_>, HostError> {
-        let refused = HostError { ask: HostAsk::Place, why: HostWhy::Refused };
-        match what {
-            PlaceOf::File => {
-                let shown = self.shown_file.get_or_init(|| {
-                    self.sources.crate_env(self.krate).and_then(|env| env.shown_file(self.file, self.alloc))
-                });
-                shown.as_ref().map(|text| HostPlace::Text(text.as_str())).ok_or(refused)
-            }
-            PlaceOf::ModulePath => self.module_path.map(HostPlace::Text).ok_or(refused),
-            PlaceOf::Line | PlaceOf::Column => {
-                let unreadable = HostError { ask: HostAsk::Place, why: HostWhy::Unreadable };
-                let before = self.text.get(..self.call_at as usize).ok_or(unreadable)?;
-                let line_start = before.rfind('\n').map_or(0, |at| at + 1);
-                let number = match what {
-                    PlaceOf::Line => before.bytes().filter(|b| *b == b'\n').count() + 1,
-                    _ => before[line_start..].chars().count() + 1,
-                };
-                Ok(HostPlace::Number(u32::try_from(number).map_err(|_| unreadable)?))
-            }
-        }
+        self.file.place(what, self.module_path, self.sources.crate_env(self.krate), &self.shown, self.bump)
     }
 
     /// The sources' runner, then decision D111 for a member's macro: each file its run read
@@ -6134,8 +6152,8 @@ impl<'a, S: SourceTexts<'a>> ExpandCx for Host<'_, 'a, S> {
     fn run_proc_macro<'b>(&self, def: &MacroDefinition<'_>, call: ProcCall<'_>, alloc: Alloc<'b>) -> Result<Produced<'b>, HostError> {
         let produced = self.sources.run_proc_macro(self.krate, def, call, alloc)?;
         // D111 through the one filing every host uses (left_reads.rs; the body host's too).
-        let at = crate::left_reads::CallAt { from: self.path, at: self.call_at, call: self.call_name, shape: self.call_shape };
-        crate::left_reads::file_left_reads(self.sources, self.krate, at, &produced.reads, 0..produced.reads.list().len(), self.alloc);
+        let at = crate::left_reads::CallAt { from: self.file.path, at: self.file.at, call: self.call_name, shape: self.call_shape };
+        crate::left_reads::file_left_reads(self.sources, self.krate, at, &produced.reads, 0..produced.reads.list().len(), self.bump.alloc());
         Ok(produced)
     }
 }
@@ -6220,7 +6238,7 @@ fn is_clean_int_lit(s: &str) -> bool {
                     }
                 }
             }
-            _ => {}
+            Some(_) | None => {}
         }
     } else {
         while let Some(&b) = bytes.get(i) {
@@ -6356,7 +6374,7 @@ fn is_clean_escaped_str(body: &str, flavor: StrFlavor) -> bool {
                     }
                     i += 4;
                 }
-                _ => return false,
+                Some(_) | None => return false,
             },
             _ => i += 1,
         }
@@ -6469,7 +6487,7 @@ impl<'a> TokenRecorder<'a> {
     fn offsets(&mut self, start: usize, end: usize) -> Option<(u32, u32)> {
         match (u32::try_from(start), u32::try_from(end)) {
             (Ok(s), Ok(e)) => Some((s, e)),
-            _ => {
+            (Err(_), _) | (_, Err(_)) => {
                 self.needs_lex = true;
                 None
             }
@@ -6598,7 +6616,8 @@ impl<'a> TokenRecorder<'a> {
                 (Some(LastToken::Punct('#', _)), '#') => true,
                 (Some(LastToken::NumLit), '.') => true,
                 (_, '#' | '_') if self.last_glues_ident_start() => true,
-                _ => false,
+                (Some(LastToken::Ident | LastToken::Lifetime | LastToken::NumLit | LastToken::QuotedLit
+                    | LastToken::Punct(..) | LastToken::Delim) | None, _) => false,
             };
             if hazard {
                 self.needs_lex = true;
@@ -6994,7 +7013,8 @@ pub(crate) fn render_with<'a, W: Extend<Option<u32>>>(
             (1, TokenKind::Punct { char: '!', .. }) => 2,
             (2, TokenKind::Ident { .. }) => 3,
             (4, TokenKind::Ident { .. }) => 5,
-            _ => 0,
+            (_, TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Literal { .. }
+                | TokenKind::Open(_) | TokenKind::Close(_)) => 0,
         };
         match token.kind {
             TokenKind::Open(delim @ (Delim::Paren | Delim::Brace | Delim::Bracket)) => {
@@ -7021,7 +7041,8 @@ pub(crate) fn render_with<'a, W: Extend<Option<u32>>>(
                     }
                 }
             }
-            _ => {}
+            TokenKind::Open(Delim::Invisible) | TokenKind::Close(Delim::Invisible)
+            | TokenKind::Ident { .. } | TokenKind::Punct { .. } | TokenKind::Literal { .. } => {}
         }
         // A `$crate` is one word written as `crate`, two as `$crate` (`$`, `crate`).
         let crate_words = if in_def.is_some() { 2 } else { 1 };
@@ -7179,12 +7200,12 @@ fn expand_decls<'a, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     // End the call's scratch loan before workers acquire their own scratch.
     let mut pending = None;
     let out = crate::task::Scratch::run(scratch, Arena::of(base.bump), |arena| {
-        let mut discover = |bodies: &[crate::task::BodySrc<'a>], writer: HeldBodyWriter<'a>, tokens: Option<&dyn Fn() -> crate::nested_input::ExpansionTokens<'a>>| {
+        let mut discover = |bodies: &[crate::task::BodySrc<'a>], writer: Option<HeldBodyWriter<'a>>, tokens: Option<&dyn Fn() -> crate::nested_input::ExpansionTokens<'a>>| {
             if bodies.is_empty() {
                 return;
             }
             if parallel.is_none() || (base.blocks == BlocksAt::Held && bodies.len() < 8) {
-                blocks_of(base, run, bodies, Some(writer), arena.alloc(), tokens, None::<(&crate::task::Serial, Bump<'a>)>);
+                blocks_of(base, run, bodies, writer, arena.alloc(), tokens, None::<(&crate::task::Serial, Bump<'a>)>);
                 return;
             }
             // The deferred renderer belongs to the call. Only seal it when a
@@ -7196,9 +7217,9 @@ fn expand_decls<'a, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     });
     if let Some((bodies, writer, kept)) = pending {
         if let Some(tokens) = kept {
-            blocks_of(base, run, &bodies, Some(writer), base.alloc, Some(&|| tokens), parallel);
+            blocks_of(base, run, &bodies, writer, base.alloc, Some(&|| tokens), parallel);
         } else {
-            blocks_of(base, run, &bodies, Some(writer), base.alloc, None, parallel);
+            blocks_of(base, run, &bodies, writer, base.alloc, None, parallel);
         }
     }
     out
@@ -7206,7 +7227,7 @@ fn expand_decls<'a, 'p: 'a, S: SourceTexts<'a>, P: Par>(
 
 type DiscoverBodies<'r, 'a> = &'r mut dyn FnMut(
     &[crate::task::BodySrc<'a>],
-    HeldBodyWriter<'a>,
+    Option<HeldBodyWriter<'a>>,
     Option<&dyn Fn() -> crate::nested_input::ExpansionTokens<'a>>,
 );
 
@@ -7303,8 +7324,9 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     let declarative = matches!(mac.body, MacroBody::Rules(_) | MacroBody::Macro2 { .. });
     seen(def_key, src.input);
     let file = run.files.get(u32_to_usize(src.loc.file))?;
-    // The file the call is written in ([`CallSrc::written`]): where its `include!` reads from.
-    let calling: &'a str = src.written;
+    // Path and byte offset always come from the same physical call site.
+    let calling = file.path;
+    let included = core::cell::Cell::new(None::<crate::included::TokenSource<'a>>);
     // The calling module's path, for `module_path!()`: a walked module's, or one a macro made.
     let made_info = run.made.get_with(shard_of_item_key(src.module), &src.module, |it| {
         (it.path, it.in_body)
@@ -7318,20 +7340,18 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     let in_body = made_info.is_some_and(|(_, in_body)| in_body);
     let host = || Host {
         cfg: base.cfg,
-        file: shown(file.path, base.shown_from),
-        shown_file: core::cell::OnceCell::new(),
-        path: calling,
+        file: ExpansionFile::new(file, src.loc.offset),
         package: base.shown_from,
+        included: matches!(mac.body, MacroBody::BuiltinFn("include")).then_some(&included),
         krate: base.index,
-        text: file.text,
-        call_at: src.loc.offset,
+        shown: core::cell::OnceCell::new(),
         call_name: src.name,
         call_shape: src.kind,
         module_path,
         in_body,
         sources: base.sources,
         // A host's answers (`file!()`'s text, a D111 finding) are kept with the crate.
-        alloc: home,
+        bump: home_bump,
     };
     let cfg_atom = |name: &str, value: Option<&str>| base.cfg.atoms().binary_search(&(name, value)).is_ok();
     // The crate's kept expansions ([`crate::expansions`]) are keyed by the ONE key of an
@@ -7609,9 +7629,10 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         // (the crate, and the module key asked or the load's error), or why its run stopped
         // (the path its sandbox refused, as the macro named it).
         Err(why) => {
-            let module = match why {
-                ExpandNote::Expand { error: ExpandError::Host(HostError { ask: HostAsk::ProcMacro, .. }), .. } => base.sources.proc_macro_unusable(base.index, def.def()),
-                _ => None,
+            let module = if let ExpandNote::Expand { error: ExpandError::Host(HostError { ask: HostAsk::ProcMacro, .. }), .. } = why {
+                base.sources.proc_macro_unusable(base.index, def.def())
+            } else {
+                None
             };
             match module {
                 Some(why) => note(ExpandNote::ProcModule { macro_name: mac.name, why }),
@@ -7700,7 +7721,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
                 }
                 placed.push((start, end, token));
             }
-            _ => too_large = true,
+            (Err(_), _, _, _) | (_, Err(_), _, _) | (_, _, Err(_), _) | (_, _, _, Err(_)) => too_large = true,
         },
         Some(&mut words),
         Some(&mut token_rec),
@@ -7738,10 +7759,36 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
             return None;
         }
     };
+    // The renderer normalizes whitespace. File offsets must index the original bytes.
+    // A real include has a separate file outline. Script outputs never hit Host::include.
+    let included = match included.get().filter(|source| source.supplied(&expansion.reads)) {
+        Some(source) => {
+            let unreadable = || note(ExpandNote::Expand {
+                macro_name: mac.name,
+                error: ExpandError::Host(HostError { ask: HostAsk::Include, why: HostWhy::Unreadable }),
+            });
+            let Ok(raw) = core::str::from_utf8(source.bytes) else {
+                unreadable();
+                return None;
+            };
+            let Some((index, file)) = register_file(base, run, source.path, FileUse::Include, || Some(raw)) else {
+                unreadable();
+                return None;
+            };
+            Some((index, file))
+        }
+        None => None,
+    };
+    // included_tokens inherits the call's non-transparent context even without
+    // a foreign root or local_inner_macros. Losing that column must also fail.
+    let needs_column = roots_written > 0 || (included.is_some() && expansion.tokens.contexts().iter().any(|node| {
+        node.mark.transparency != blaze_expand::Transparency::Transparent
+    }));
     let mut pre_block_items: Option<(GuardedString<'_>, GuardedVec<'_, crate::crate_roots::Copied>, GuardedVec<'_, u32>)> = None;
     if in_block && projected.has_surface_errors() {
         part(ExpandPart::Lower, mac.name, rendered.len());
-        match crate::expanded_blocks::statements_as_items(rendered.as_str(), call, alloc) {
+        let statements = included.map_or(rendered.as_str(), |(_, file)| file.text);
+        match crate::expanded_blocks::statements_as_items(statements, call, alloc) {
             Ok(None) => return Some((guard(DeclsBuilder::new(), home), None)),
             Ok(Some((items, copies, synthetic_blocks))) => {
                 pre_block_items = Some((items, copies, synthetic_blocks));
@@ -7760,12 +7807,60 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         CallShape::FnLike => blaze_expand::origin_column::InputShape::Inside,
         CallShape::Attr | CallShape::Derive => blaze_expand::origin_column::InputShape::Whole,
     };
+    // Each include owns an expansion even when several calls share one file.
+    // Its outline, input spans and origins must index the same physical bytes.
+    // Match the lexer and BOM handling of blaze-expand's included_tokens.
+    if let Some((_, source)) = included {
+        let raw = source.text.strip_prefix('\u{feff}').unwrap_or(source.text);
+        let prefix = u32::try_from(source.text.len() - raw.len()).expect("UTF-8 BOM length");
+        let spans = match blaze_expand::origin_column::input_places(raw, blaze_expand::origin_column::InputShape::Whole, call_of.site.edition, alloc) {
+            Ok(spans) => spans,
+            Err(error) => {
+                note(ExpandNote::Lex { macro_name: mac.name, what: Lexed::Input, error });
+                return None;
+            }
+        };
+        if spans.len() != expansion.tokens.len() {
+            let error = crate::expansion_origins::OriginsError::Places {
+                call, tokens: u32::try_from(expansion.tokens.len()).unwrap_or(u32::MAX),
+                places: u32::try_from(spans.len()).unwrap_or(u32::MAX),
+            };
+            note(ExpandNote::RootsLost { macro_name: mac.name, lost: crate::crate_roots::RootsLost::NoOrigins { error } });
+            return None;
+        }
+        let mut unique = 0usize;
+        let mut root = 0usize;
+        for i in 0..placed.len() {
+            let token = placed[i].2;
+            // The renderer places a paired `$crate` once, at the dollar. Its root
+            // must cover the keyword as well, including any intervening trivia.
+            let first = u32_to_usize(token);
+            let last = first + expansion.tokens.dollar_crate_len(first).unwrap_or(1) - 1;
+            let (lo, hi) = (spans[first].0, spans[last].1);
+            let (Some(lo), Some(hi)) = (prefix.checked_add(lo), prefix.checked_add(hi)) else {
+                note(ExpandNote::NestedInput { macro_name: mac.name, error: crate::nested_input::NestedInputError::TooLarge });
+                return None;
+            };
+            // A lifetime or doc comment may give several tokens one span.
+            if unique == 0 || (placed[unique - 1].0, placed[unique - 1].1) != (lo, hi) {
+                placed[unique] = (lo, hi, token);
+                unique += 1;
+            }
+            if let Some((index, _)) = roots.get_mut(root) {
+                if u32_to_usize(*index) == i {
+                    *index = u32::try_from(unique - 1).expect("a placed token index");
+                    root += 1;
+                }
+            }
+        }
+        placed.truncate(unique);
+    }
     let origin_column = crate::expansion_origins::column_of(
         call, &placed, &roots, &slab.0.file.origin_map, input_index, (&expansion.tokens, own_key.0), alloc,
     );
     drop(slab);
-    let (rendered_text, text, made, column, moved_copies, synthetic_blocks): (
-        &'a str,
+    let rendered_text = included.map_or_else(|| keep(rendered.as_str(), home_bump), |(_, source)| source.text);
+    let (text, made, column, moved_copies, synthetic_blocks): (
         &'a str,
         &'a ExpansionText<'a>,
         Option<blaze_expand::origin_column::OriginsRef<'a>>,
@@ -7773,14 +7868,13 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
         GuardedVec<'_, u32>,
     ) =
         if let Some((items_str, copies, synthetic_blocks)) = pre_block_items {
-            let rendered_text: &'a str = keep(rendered.as_str(), home_bump);
             let items: &'a str = keep(items_str.as_str(), home_bump);
             let raw_origins = origin_column
                 .and_then(|column| crate::expansion_origins::write_bytes(call, src.place, shape, src.name, src.implicit, &column, alloc));
             let raw_origins_ref: Result<&[u8], crate::expansion_origins::OriginsError> = raw_origins.as_deref().map_err(|&e| e);
             let raw_col = match crate::crate_roots::column_in(&raw_origins_ref) {
                 Ok(col) => Some(col),
-                Err(lost) if roots_written > 0 => {
+                Err(lost) if needs_column => {
                     note(ExpandNote::RootsLost { macro_name: mac.name, lost });
                     return None;
                 }
@@ -7790,7 +7884,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
                 Some(column) => match crate::crate_roots::remap(column, &copies, alloc) {
                     Ok(moved) => crate::expansion_origins::write_bytes(call, src.place, shape, src.name, src.implicit, &moved, alloc)
                         .map(|bytes| &*home_bump.alloc_slice_copy(&bytes)),
-                    Err(error) if roots_written > 0 => {
+                    Err(error) if needs_column => {
                         note(ExpandNote::RootsLost { macro_name: mac.name, lost: crate::crate_roots::RootsLost::Column { error } });
                         return None;
                     }
@@ -7798,32 +7892,32 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
                 },
                 None => Err(crate::expansion_origins::OriginsError::Rewritten { what: "a call's statements read as items" }),
             };
-            let again: &'a ExpansionText<'a> = home_bump.alloc_val(ExpansionText::new(items, outline(items, edition, home), origins));
+            let mut rewritten = ExpansionText::new(items, outline(items, edition, home), origins);
+            rewritten.copied_file = included.map(|(file, _)| file);
+            let again: &'a ExpansionText<'a> = home_bump.alloc_val(rewritten);
             let column = match (raw_col, again.column) {
                 (Some(_), Ok(moved)) => Some(moved),
-                (Some(_), Err(lost)) if roots_written > 0 => {
+                (Some(_), Err(lost)) if needs_column => {
                     note(ExpandNote::RootsLost { macro_name: mac.name, lost });
                     return None;
                 }
-                _ => None,
+                (None, _) | (Some(_), Err(_)) => None,
             };
             if let Some(error) = again.outline.errors().first() {
                 note(ExpandNote::NotItems { macro_name: mac.name, message: again.outline.message(error) });
                 return Some((guard(DeclsBuilder::new(), home), None));
             }
-            (rendered_text, items, again, column, Some(copies), synthetic_blocks)
+            (items, again, column, Some(copies), synthetic_blocks)
         } else {
-            // Rendered in the call's work (the text grows as it is written), kept at its exact size.
-            let rendered_text: &'a str = keep(rendered.as_str(), home_bump);
             let origins: Result<&'a [u8], crate::expansion_origins::OriginsError> = origin_column
                 .and_then(|column| crate::expansion_origins::write_bytes(call, src.place, shape, src.name, src.implicit, &column, alloc))
                 .map(|bytes| &*home_bump.alloc_slice_copy(&bytes));
-            let rendered_outline = projected.copy_surface_outline(home);
+            let rendered_outline = included.map_or_else(|| projected.copy_surface_outline(home), |(_, source)| source.outline.copy_in(home));
             let made: &'a ExpansionText<'a> = home_bump.alloc_val(ExpansionText::new(rendered_text, rendered_outline, origins));
             part(ExpandPart::Lower, mac.name, rendered_text.len());
             let column = match made.column {
                 Ok(column) => Some(column),
-                Err(lost) if roots_written > 0 => {
+                Err(lost) if needs_column => {
                     note(ExpandNote::RootsLost { macro_name: mac.name, lost });
                     return None;
                 }
@@ -7832,19 +7926,8 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
             if let Some(error) = made.outline.errors().first() {
                 note(ExpandNote::NotItems { macro_name: mac.name, message: made.outline.message(error) });
             }
-            (rendered_text, rendered_text, made, column, None, GuardedVec::new_in(alloc))
+            (rendered_text, made, column, None, GuardedVec::new_in(alloc))
         };
-    // An `include!`'s file is the current file of what it writes ([`crate::included`]): the
-    // calls in it read from it, and a `mod x;` at its top is found from its folder. A file
-    // outside the package (a build script's output) has no such path: the calling file stays.
-    let included: Option<&'a str> = match mac.body {
-        MacroBody::BuiltinFn("include") => {
-            let seen = base.sources.crate_env(base.index).map(|env| env.seen());
-            crate::included::included_read(base.shown_from, seen, calling, &expansion.reads, alloc).map(|path| keep(&path, home_bump))
-        }
-        _ => None,
-    };
-    let written = included.unwrap_or(calling);
     // Materialize `ExpansionTokens` into `home_bump` AT MOST ONCE, ONLY when a consumer needs it.
     let cached_tokens: core::cell::OnceCell<crate::nested_input::ExpansionTokens<'a>> = core::cell::OnceCell::new();
     let get_tokens = || -> crate::nested_input::ExpansionTokens<'a> {
@@ -7861,64 +7944,62 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
             }
         })
     };
+    let (at, dir, written, copies) = match included {
+        Some((file, source)) => {
+            let at = match moved_copies.as_deref() {
+                None => Where::File(file),
+                Some(_) => Where::Expansion(Loc { file, offset: 0 }),
+            };
+            (at, Some(containing_dir(source.path)), source.path, moved_copies.as_deref().map(|ranges| (0, ranges)))
+        }
+        None => (Where::Expansion(src.loc), run.tables.included_dir(call), calling, None),
+    };
+    let place = Made {
+        text, outline: &made.outline, at, place: At::Expansion(call), dir, written, copies,
+        marks: column.map(|column| crate::crate_roots::TextMarks { text, column }),
+        tokens: FragmentTokens::LazyDeferBody(&get_tokens), synthetic_blocks: &synthetic_blocks,
+    };
     let fragment = Fragment {
-        synthetic_blocks: &synthetic_blocks,
-        tokens: FragmentTokens::LazyDeferBody(&get_tokens),
+        synthetic_blocks: place.synthetic_blocks,
+        tokens: place.tokens,
         module: src.module,
         owner: call,
-        text,
-        outline: &made.outline,
+        text: place.text,
+        outline: place.outline,
         items: None,
-        at: Where::Expansion(src.loc),
+        at: place.at,
         depth: src.depth.saturating_add(1),
-        made: false,
+        made: included.is_some(),
         members_of: src.owner,
-        written,
+        written: place.written,
         kept: None,
-        marks: column.map(|column| crate::crate_roots::TextMarks { text, column }),
+        marks: place.marks,
     };
-    // The lowering is kept (the call's declarations and modules): output in `home`, scratch in
-    // resettable `call_scratch` (`alloc`).
-    let mut out = lower_in(LowerCx { krate: base.key, tools: &base.root.tools, edition: base.edition, cfg: base.cfg, walked: base.tree, procs: base.expansion_procs(), entry: false, harness: base.proc_macro && src.module == base.tree.modules[0].key, order: base.sources.attr_order() }, fragment, alloc, home_bump);
+    let mut out = crate::task::lower_with_copies(
+        LowerCx {
+            krate: base.key, tools: &base.root.tools, edition: base.edition, cfg: base.cfg, walked: base.tree,
+            procs: base.expansion_procs(), entry: false, harness: base.proc_macro && src.module == base.tree.modules[0].key,
+            order: base.sources.attr_order(),
+        },
+        fragment, place.copies, alloc, alloc, home_bump,
+    );
     // Entered only by a call that makes modules: one that makes none stays in `Lower` for the
     // few moves below (what the part costs is what `make_modules` does: a module's file read,
     // outlined and lowered).
     let mods = core::mem::replace(&mut out.mods_made, GuardedVec::new_in(home));
     let mut bodies = core::mem::replace(&mut out.bodies, GuardedVec::new_in(home));
-    // An `include!`'s file is the current file of what it writes ([`crate::included`]): a
-    // `mod x;` at its top or inside a body at its top is found from the INCLUDED file's folder,
-    // not the calling module's. Bodies lowered inside modules that `make_modules` creates below
-    // already inherit that folder from their own made module's `dir`/`path_dir`.
-    let included_dir: Option<&'a str> = if !mods.is_empty() || !bodies.is_empty() {
-        included.map(containing_dir)
-    } else {
-        None
-    };
-    if included_dir.is_some() {
-        for body in bodies.iter_mut() {
-            body.included_dir = included_dir;
-        }
+    for body in bodies.iter_mut() {
+        body.included_dir = place.dir;
     }
     if !mods.is_empty() {
         part(ExpandPart::Modules, mac.name, mods.len());
-        let place = Made {
-            text,
-            outline: &made.outline,
-            at: Where::Expansion(src.loc),
-            place: At::Expansion(call),
-            dir: included_dir,
-            written,
-            marks: column.map(|column| crate::crate_roots::TextMarks { text, column }),
-            tokens: FragmentTokens::LazyDeferBody(&get_tokens),
-            synthetic_blocks: &synthetic_blocks,
-        };
         make_modules(base, run, src.module, &mods, place, src.depth.saturating_add(1), &mut bodies, alloc);
     }
     let decls = core::mem::replace(&mut out.decls, guard(DeclsBuilder::new(), home));
     part(ExpandPart::Tables, mac.name, 0);
-    add_lowered(run, call, At::Expansion(call), out);
+    add_lowered(run, call, place.place, place.dir, out);
     part(ExpandPart::Blocks, mac.name, bodies.len());
-    discover(&bodies, HeldBodyWriter { call, made }, Some(&get_tokens));
+    discover(&bodies, Some(HeldBodyWriter { call, made }), Some(&get_tokens));
     Some((decls, Some(made)))
 }
 
@@ -7995,7 +8076,7 @@ fn keep_item<'a, S: SourceTexts<'a>>(
                     .and_then(|parent| parent.column.ok().map(|column| crate::crate_roots::TextMarks { text: parent.text, column }))
             })
             .flatten(),
-        _ => None,
+        (KeepAs::Item, Some(At::File(_)) | None) | (KeepAs::Harness, _) => None,
     };
     let origins = match keep {
         KeepAs::Item => crate::expansion_origins::kept(call, src.place, text, src.name, base.edition, parent_marks, bump),
@@ -8048,8 +8129,10 @@ fn keep_item<'a, S: SourceTexts<'a>>(
     // A struct, an enum or a union makes no module; moved as `expand_decls` moves them so a
     // change there stays one shape.
     let mods = core::mem::replace(&mut out.mods_made, GuardedVec::new_in(alloc));
-    let place = Made { text, outline: &made.outline, at: Where::Expansion(src.loc), place: At::Expansion(call), dir: None, written: src.written, marks, tokens: FragmentTokens::from_option(kept_tokens), synthetic_blocks: &[] };
+    let dir = run.tables.included_dir(call);
+    let place = Made { copies: None, text, outline: &made.outline, at: Where::Expansion(src.loc), place: At::Expansion(call), dir, written: src.written, marks, tokens: FragmentTokens::from_option(kept_tokens), synthetic_blocks: &[] };
     let mut bodies = core::mem::replace(&mut out.bodies, GuardedVec::new_in(alloc));
+    for body in bodies.iter_mut() { body.included_dir = dir; }
     make_modules(base, run, src.module, &mods, place, src.depth.saturating_add(1), &mut bodies, alloc);
     let decls = core::mem::replace(&mut out.decls, guard(DeclsBuilder::new(), alloc));
     // The harness declares no name: rustc writes `_DECLS` def-site, so no path of the crate
@@ -8060,9 +8143,9 @@ fn keep_item<'a, S: SourceTexts<'a>>(
         KeepAs::Harness => guard(DeclsBuilder::new(), alloc),
     };
     part(ExpandPart::Tables, name, 0);
-    add_lowered(run, call, At::Expansion(call), out);
+    add_lowered(run, call, At::Expansion(call), dir, out);
     part(ExpandPart::Blocks, name, bodies.len());
-    discover(&bodies, HeldBodyWriter { call, made }, None);
+    discover(&bodies, Some(HeldBodyWriter { call, made }), None);
     Some((decls, Some(made)))
 }
 
@@ -8096,7 +8179,6 @@ fn prepare_block<'a, 'o>(
     cx: LowerCx<'_, 'a, Tree<'a, 'a>>,
     (body, block_depth): (&crate::task::BodySrc<'a>, u32),
     call_part: Option<&'a [u8]>,
-    with_tokens: bool,
     output: Alloc<'o>,
     scratch: Alloc<'_>,
     bump: Bump<'a>,
@@ -8117,7 +8199,7 @@ fn prepare_block<'a, 'o>(
     if block_depth >= MAX_BLOCK_DEPTH {
         return Some(Err(NamesNote::Made { name: crate::blocks::BLOCK_MODULE, at: body.loc, note: MadeNote::TooMany }));
     }
-    let mut copies: GuardedVec<'_, crate::crate_roots::Copied> = GuardedVec::new_in(scratch);
+    let mut copies: GuardedVec<'_, crate::crate_roots::Copied> = GuardedVec::new_in(output);
     let mut synthetic_blocks: GuardedVec<'_, u32> = GuardedVec::new_in(output);
     let rendered = crate::blocks::module_text_with_blocks(body.text, &nested, &mut |c| copies.push(c), &mut synthetic_blocks, scratch);
     let text: &'a str = bump.alloc_str(&rendered);
@@ -8168,8 +8250,21 @@ fn prepare_block<'a, 'o>(
         tokens: FragmentTokens::None,
     };
     let out = crate::task::lower_in_out(cx, fragment, output, scratch, bump);
-    let copies = if with_tokens { GuardedVec::from_slice_in(&copies, output) } else { GuardedVec::new_in(output) };
     Some(Ok(PreparedBlock { call, made, marks, copies, synthetic_blocks, out }))
+}
+
+struct BlockSource<'a> {
+    call_part: Option<&'a [u8]>,
+    copied_file: Option<u32>,
+}
+
+impl<'a> BlockSource<'a> {
+    fn of(writer: Option<HeldBodyWriter<'a>>) -> Self {
+        Self {
+            call_part: writer.and_then(|w| w.made.call_part()),
+            copied_file: writer.and_then(|w| w.made.copied_file),
+        }
+    }
 }
 
 /// Makes the modules of the blocks of `bodies` that hold an `impl` ([`crate::blocks`]): each
@@ -8183,44 +8278,43 @@ fn make_blocks<'a, S: SourceTexts<'a>, P: Par>(
     base: &Base<'_, 'a, S>,
     run: &Run<'a, '_, '_>,
     bodies: &[crate::task::BodySrc<'a>],
-    call_part: Option<&'a [u8]>,
+    source: BlockSource<'a>,
     scratch: Alloc<'_>,
     deferred_tokens: Option<&dyn Fn() -> crate::nested_input::ExpansionTokens<'a>>,
     parallel: Option<(&P, Bump<'a>)>,
 ) {
+    let BlockSource { call_part, copied_file } = source;
     let alloc = base.alloc;
     let bump = base.bump;
-    let mut work: GuardedVec<'_, (crate::task::BodySrc<'a>, u32)> = GuardedVec::with_capacity_in(bodies.len(), scratch);
-    work.extend(bodies.iter().map(|&b| (b, 0u32)));
+    let mut work: GuardedVec<'_, (crate::task::BodySrc<'a>, u32, Option<u32>)> = GuardedVec::with_capacity_in(bodies.len(), scratch);
+    work.extend(bodies.iter().map(|&b| (b, 0u32, copied_file)));
     // The prepared prefix mirrors the bottom of the original LIFO stack. New
     // children go above it and must all commit before the next prepared sibling.
     type Part<'a> = Option<blaze_own::FrameBox<'a, Result<PreparedBlock<'a, 'a>, NamesNote<'a>>>>;
     let mut ready: GuardedVec<'_, Part<'a>> = GuardedVec::new_in(scratch);
-    let mut inputs: GuardedVec<'_, (crate::task::BodySrc<'a>, u32, bool)> = GuardedVec::new_in(scratch);
+    let mut inputs: GuardedVec<'_, (crate::task::BodySrc<'a>, u32)> = GuardedVec::new_in(scratch);
     let (krate, edition, tools, cfg, walked, procs) = (base.key, base.edition, base.root.tools.as_slice(), base.cfg, base.tree, base.expansion_procs());
     let order = base.sources.attr_order();
     let context = || LowerCx { krate, tools, edition, cfg, walked, procs, entry: false, harness: false, order };
-    let deferred = deferred_tokens.is_some();
     while !work.is_empty() {
         if let Some((par, shared)) = parallel.filter(|_| work.len() - ready.len() >= 4) {
             // The token streams may refer to the serial allocator. Strip them
             // before dispatch and retain the original body for lazy token moves.
             inputs.clear();
-            inputs.extend(work[ready.len()..].iter().map(|&(mut body, depth)| {
-                let with_tokens = deferred || body.tokens.is_some();
+            inputs.extend(work[ready.len()..].iter().map(|&(mut body, depth, _)| {
                 body.tokens = None;
-                (body, depth, with_tokens)
+                (body, depth)
             }));
             let wave = inputs.as_slice();
             par.map(wave.len(), |i| {
-                let (body, depth, with_tokens) = &wave[i];
+                let (body, depth) = &wave[i];
                 crate::task::Scratch::run(&|work| par.call_scratch(work), Arena::of(shared), |arena| {
-                    prepare_block(context(), (body, *depth), call_part, *with_tokens, shared.alloc(), arena.alloc(), shared)
+                    prepare_block(context(), (body, *depth), call_part, shared.alloc(), arena.alloc(), shared)
                         .map(|result| blaze_own::FrameBox::new_in(&Arena::of(shared), result))
                 })
             }, &mut ready);
         }
-        let (body, block_depth) = work.pop().expect("nonempty DFS stack");
+        let (body, block_depth, copied_file) = work.pop().expect("nonempty DFS stack");
         let mut prepared = if work.len() < ready.len() {
             let Some(slot) = ready.pop().expect("prepared DFS prefix") else { continue };
             Some(blaze_own::FrameBox::into_inner(slot))
@@ -8232,7 +8326,7 @@ fn make_blocks<'a, S: SourceTexts<'a>, P: Par>(
         let mut commit = |scratch: Alloc<'_>| {
             let result = match prepared.take() {
                 Some(result) => Some(result),
-                None => prepare_block(context(), (&body, block_depth), call_part, deferred || body.tokens.is_some(), scratch, scratch, bump),
+                None => prepare_block(context(), (&body, block_depth), call_part, scratch, scratch, bump),
             };
             let PreparedBlock { call, made, marks, copies, synthetic_blocks, mut out } = match result {
                 None => return,
@@ -8243,6 +8337,14 @@ fn make_blocks<'a, S: SourceTexts<'a>, P: Par>(
                 Some(Ok(block)) => block,
             };
             let text = made.text;
+            // Keep token copies body-relative. Only locations use file coordinates.
+            // An external module in this batch starts a different file.
+            let file_start = if copied_file == Some(body.loc.file) {
+                Some(body.loc.offset)
+            } else {
+                run.files.get(u32_to_usize(body.loc.file))
+                    .and_then(|file| crate::expansion_origins::offset_in(file.text, body.text))
+            };
             // A body a macro wrote: the tokens that placed its text move with the same slices, so a
             // call in the block's module takes its input as the expansion's tokens (bitflags'
             // `fn all() { .. $crate::__bitflags_expr_safe_attrs!(..) .. }`, written through
@@ -8265,7 +8367,7 @@ fn make_blocks<'a, S: SourceTexts<'a>, P: Par>(
                 FragmentTokens::None
             };
             let mods = out.mods_made.as_slice();
-            let place = Made { text, outline: &made.outline, at: Where::Expansion(body.loc), place: At::Expansion(call), dir: body.included_dir, written: body.written, marks, tokens: frag_tokens, synthetic_blocks: &synthetic_blocks };
+            let place = Made { copies: file_start.map(|start| (start, copies.as_slice())), text, outline: &made.outline, at: Where::Expansion(body.loc), place: At::Expansion(call), dir: body.included_dir, written: body.written, marks, tokens: frag_tokens, synthetic_blocks: &synthetic_blocks };
             for m in mods.iter() {
                 run.block_places.insert(shard_of_item_key(m.key), m.key, body.place);
             }
@@ -8273,10 +8375,10 @@ fn make_blocks<'a, S: SourceTexts<'a>, P: Par>(
             make_modules(base, run, body.module, mods, place, body.depth, &mut child_bodies, scratch);
             run.record_sites(&child_bodies);
             let next_block_depth = block_depth.saturating_add(1);
-            work.extend(child_bodies.iter().copied().map(|b| (b, next_block_depth)));
+            work.extend(child_bodies.iter().copied().map(|b| (b, next_block_depth, file_start.map(|_| body.loc.file))));
             // The outermost block's `mod` declaration: dropped, so the body's module binds nothing.
             out.decls = guard(DeclsBuilder::new(), alloc);
-            add_lowered(run, call, At::Expansion(call), out);
+            add_lowered(run, call, At::Expansion(call), body.included_dir, out);
             run.expansions.insert(shard_of_item_key(call), call, Expansion::empty_with(Some(made)));
         };
         if let Some((par, _)) = parallel {
@@ -8447,7 +8549,7 @@ fn eager_path_text<'a>(stream: &TokenStream<'_>, start: u32, end: u32) -> Guarde
     for at in start..end {
         match stream.tokens()[at as usize].kind {
             TokenKind::Ident { .. } => out.push_str(stream.text_at(at as usize)),
-            _ => out.push(':'),
+            TokenKind::Punct { .. } | TokenKind::Literal { .. } | TokenKind::Open(_) | TokenKind::Close(_) => out.push(':'),
         }
     }
     out
@@ -8545,7 +8647,7 @@ fn same_spelling(a: &str, b: &str) -> bool {
 }
 
 /// A fragment's tables added to the run's.
-fn add_lowered<'a, 's>(run: &Run<'a, '_, '_>, owner: ItemKey, at: At, out: Lowered<'a, 'a, 's>) {
+fn add_lowered<'a, 's>(run: &Run<'a, '_, '_>, owner: ItemKey, at: At, dir: Option<&'a str>, out: Lowered<'a, 'a, 's>) {
     if !out.macros.is_empty() && run.shadowed_init.0.load(Ordering::Acquire) {
         let mut shadowed = run.shadowed_macros.0.write();
         if shadowed.initialized {
@@ -8556,7 +8658,7 @@ fn add_lowered<'a, 's>(run: &Run<'a, '_, '_>, owner: ItemKey, at: At, out: Lower
             }
         }
     }
-    let notes = run.tables.add(owner, at, out);
+    let notes = run.tables.add(owner, at, dir, out);
     run.extend_notes(notes.into_iter().map(NamesNote::Lower));
 }
 
@@ -8570,10 +8672,12 @@ struct Made<'c, 'a> {
     place: At,
     /// The folder of the file an `include!` read this fragment from ([`crate::included`]):
     /// where a `mod x;` written at the fragment's top is found and what its `#[path]` is
-    /// relative to, in place of the calling module's folder. `None` for any other fragment.
+    /// relative to. Calls inherit it until a nested include or module establishes its own.
     dir: Option<&'a str>,
     /// [`Fragment::written`] of this text: what an inline module made from it is written in.
     written: &'a str,
+    /// Physical base and body-relative ranges, sorted by output offset.
+    copies: Option<(u32, &'c [crate::crate_roots::Copied])>,
     /// [`Fragment::marks`] of this text.
     marks: Option<crate::crate_roots::TextMarks<'a>>,
     /// [`Fragment::tokens`] of this text (kept lazy until an inline module lowers a nested call).
@@ -8613,9 +8717,14 @@ fn place_of<'r, 'a: 'r, S>(
 
 /// The file at `path`, read and outlined the first time a module names it.
 fn file_at<'a, S: SourceTexts<'a>>(base: &Base<'_, 'a, S>, run: &Run<'a, '_, '_>, path: &str) -> Option<(u32, &'a SourceFile<'a>)> {
-    run.files.get_or_add(path, || {
+    register_file(base, run, path, FileUse::Module, || base.sources.read(base.index, path))
+}
+
+/// Module discovery and token includes publish into the same append-only file table.
+fn register_file<'a, S>(base: &Base<'_, 'a, S>, run: &Run<'a, '_, '_>, path: &str, usage: FileUse, read: impl FnOnce() -> Option<&'a str>) -> Option<(u32, &'a SourceFile<'a>)> {
+    run.files.get_or_add(path, usage, || {
+        let text = read()?;
         let path = keep(path, base.bump);
-        let text = base.sources.read(base.index, path)?;
         let file_defaults = edition::default_extensions_for_path(path, base.defaults);
         Some(file_of(
             path,
@@ -8744,7 +8853,7 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
                 note(MadeNote::CfgOff);
                 continue;
             }
-            (Made { text: file.text, outline: &file.outline, at: Where::File(at), place: At::File(at), dir: None, written: file.path, marks: None, tokens: FragmentTokens::None, synthetic_blocks: &[] }, None, mdir, mpdir)
+            (Made { copies: None, text: file.text, outline: &file.outline, at: Where::File(at), place: At::File(at), dir: None, written: file.path, marks: None, tokens: FragmentTokens::None, synthetic_blocks: &[] }, None, mdir, mpdir)
         };
         let fragment = Fragment {
             synthetic_blocks: fragment_of.synthetic_blocks,
@@ -8762,7 +8871,13 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
             marks: fragment_of.marks,
             tokens: fragment_of.tokens,
         };
-        let mut out = lower_in(LowerCx { krate: base.key, tools: &base.root.tools, edition: base.edition, cfg: base.cfg, walked: base.tree, procs: base.expansion_procs(), entry: false, harness: false, order: base.sources.attr_order() }, fragment, scratch, bump);
+        let mut out = crate::task::lower_with_copies(
+            LowerCx {
+                krate: base.key, tools: &base.root.tools, edition: base.edition, cfg: base.cfg, walked: base.tree,
+                procs: base.expansion_procs(), entry: false, harness: false, order: base.sources.attr_order(),
+            },
+            fragment, fragment_of.copies, scratch, scratch, bump,
+        );
         bodies.extend(out.bodies.iter().copied());
         let mut path = GuardedString::with_capacity_in(parent_path.len() + 2 + m.name.len(), scratch);
         path.push_str(parent_path);
@@ -8785,7 +8900,7 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
         for inner in out.mods_made.iter() {
             work.push((m.key, *inner, fragment_of));
         }
-        add_lowered(run, m.key, fragment_of.place, out);
+        add_lowered(run, m.key, fragment_of.place, None, out);
     }
 }
 
@@ -8943,6 +9058,40 @@ impl<'a, F: Fn(usize) -> T, T> ParMapWork<'a, F, T> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn file_place_tracks_the_included_file_across_git_packages() {
+    use crate::crate_env::{BinNames, CrateEnv, EnvFacts};
+    use blaze_expand::seen::SeenRoot;
+
+    let frame = crate::tests::SyncFrame::new();
+    let bump = frame.bump();
+    let package = "/7/crates/pkg/";
+    let facts = EnvFacts {
+        crate_name: "pkg",
+        package: Some(("pkg", "1.0.0")),
+        bin: None,
+        seen: SeenRoot::git("crates/pkg").unwrap(),
+        read_folder: package,
+        build_script: false,
+        #[cfg(feature = "build-script")]
+        script: None,
+        test_or_bench: false,
+        bin_exes: BinNames::NONE,
+        meta: None,
+    };
+    let env = CrateEnv::of(facts, bump.alloc()).unwrap();
+    for (path, expected) in [
+        ("/7/crates/pkg/src/sub/a.rs", "pkg-1.0.0/src/sub/a.rs"),
+        ("/7/crates/other/deep/d.rs", "pkg-1.0.0/../other/deep/d.rs"),
+    ] {
+        let source = file_of(path, "", outline("", Edition::E2021, bump.alloc()), package, bump);
+        let file = ExpansionFile::new(source, 0);
+        let cache = core::cell::OnceCell::new();
+        assert_eq!(file.place(PlaceOf::File, None, Some(&env), &cache, bump), Ok(HostPlace::Text(expected)));
     }
 }
 

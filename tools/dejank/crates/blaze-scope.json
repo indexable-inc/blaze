@@ -2,7 +2,7 @@
   "crate": "blaze-scope",
   "status": "dirty",
   "wave": 3,
-  "last_pr": 3928,
+  "last_pr": 4006,
   "fixed": [
     {
       "pr": 3876,
@@ -88,6 +88,25 @@
         "crates/blaze-scope/src/surface.rs",
         "crates/blaze-scope/src/units.rs"
       ]
+    },
+    {
+      "pr": 4006,
+      "lane": "H96",
+      "severity": "P1",
+      "summary": "Close remaining blaze-scope internal P1s (surface::BodyAt placement APIs, nested include!/include_str!/include_bytes! relative path & coordinate fidelity) and isolate blaze-lib-features cut line",
+      "mechanism": "Added additive BodyPlacement/PlacedBodyAt/BodyNames::owner_cut/surface_key_placed/file_surface_placed in surface.rs while preserving BodyAt compatibility; fixed include_place component-boundary and Git-sibling relative paths, unified ExpansionFile/physical-offset/hygiene/inherited-include-dir tracking across serial, parallel, attribute, macro-expanded, nested-local-fn, and repeated-include paths in resolve.rs and task/lower.rs; abstracted lib_features.rs over borrowed FeatureSources/FeatureCfg with a thin scope_adapter boundary, normalized cooked/raw path literal decoding, and enforced include! delimiter matching.",
+      "files": [
+        "crates/blaze-scope/src/include_place.rs",
+        "crates/blaze-scope/src/included.rs",
+        "crates/blaze-scope/src/lib_features.rs",
+        "crates/blaze-scope/src/lib_features/tests.rs",
+        "crates/blaze-scope/src/resolve.rs",
+        "crates/blaze-scope/src/surface.rs",
+        "crates/blaze-scope/src/task/lower.rs",
+        "crates/blaze-scope/src/task/mod.rs",
+        "crates/blaze-scope/src/tests/include_data.rs",
+        "crates/blaze-scope/src/tests/include_roots.rs"
+      ]
     }
   ],
   "open": [
@@ -100,16 +119,17 @@
         "crates/blaze-scope/src/resolve.rs",
         "crates/blaze-scope/src/names.rs"
       ],
-      "blocked_by": "H33"
+      "blocked_by": "H70"
     },
     {
       "severity": "P1",
-      "summary": "Carry associated-item owner identity or precomputed textual cut in surface::BodyAt so impl/trait member surface macro lookups avoid conservative MacroEffect::ANY fallback",
+      "summary": "Wire blaze-ladder SurfaceNames::owner_cut + file_surface_placed/surface_key_placed and retain included-file boundaries in blaze-ladder/blaze-bootstrap body lowering",
       "files": [
-        "crates/blaze-scope/src/surface.rs",
-        "crates/blaze-ladder/src/front2/surface_names.rs"
+        "crates/blaze-ladder/src/front2/surface_names.rs",
+        "crates/blaze-ladder/src/front2/body_host.rs",
+        "crates/blaze-bootstrap/src/scope.rs"
       ],
-      "blocked_by": null
+      "blocked_by": "H82"
     },
     {
       "severity": "P2",
@@ -122,13 +142,16 @@
     }
   ],
   "placement": {
-    "optimal": true,
-    "split_candidates": [],
-    "notes": "Wave-2 (#3888) and Wave-3 (#3928) internal P0/P1s are closed; only external caller migrations (blaze-bootstrap/blaze-cli traits_exported_for + deleting temporary traits_exported wrapper, surface BodyAt associated-item owner cut, and blaze-world PackageBins migration) remain."
+    "optimal": false,
+    "split_candidates": [
+      "blaze-lib-features (architecture.json Split #5, crates/blaze-scope/src/lib_features.rs: core scanner decoupled behind FeatureSources/FeatureCfg + thin scope_adapter, ready for sub-crate extraction once Cargo.toml is free)"
+    ],
+    "notes": "All internal blaze-scope P0/P1s are closed through #4006 (H96). Only external caller migrations (traits_exported deletion blocked on H70, blaze-ladder placed surface/body-host wiring blocked on H82, blaze-world PackageBins migration) and the queued blaze-lib-features sub-crate extraction (Split #5, cut line isolated and ready) remain."
   },
   "conclusions": [
     "Unit key collisions, trait glob visibility, and record/scanner P0s were closed in H9 (#3876).",
     "HeldBody::cut, ModuleOrigin, #[link] parsing, and caller-aware traits_exported_for landed in H27 (#3888).",
-    "DepLookup failure preservation, TraitEntry shadowed-glob elimination, strict pub(in) alias rejection, complex impl/fn-ptr public_api traversal, cfg-aware Wasm imports, and scaling/directory hardening landed in H55 (#3928)."
+    "DepLookup failure preservation, TraitEntry shadowed-glob elimination, strict pub(in) alias rejection, complex impl/fn-ptr public_api traversal, cfg-aware Wasm imports, and scaling/directory hardening landed in H55 (#3928).",
+    "Additive surface::BodyAt placement APIs, nested include!/include_str!/include_bytes! path/coordinate/hygiene fidelity, and blaze-lib-features cut-line isolation landed in H96 (#4006); blaze-scope has zero remaining internal P0/P1s."
   ]
 }

@@ -489,7 +489,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
                         self.has_pair(prefix, name, value)
                     }
                 }
-                _ => self.has_name(prefix, name),
+                Some(CTok::Close | CTok::Comma | CTok::Ident(_) | CTok::Str { .. }) | None => self.has_name(prefix, name),
             };
             // A predicate is read: fold it into the lists it ends.
             loop {
@@ -511,7 +511,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
                         lex.next();
                     }
                     Some(CTok::Close) => {}
-                    _ => return CfgEval::Unread,
+                    Some(CTok::Open | CTok::Eq | CTok::Ident(_) | CTok::Str { .. }) | None => return CfgEval::Unread,
                 }
                 depth -= 1;
                 let Some(v) = finish(frames[depth]) else { return CfgEval::Unread };
@@ -690,7 +690,7 @@ impl<'s, 'a> Cfg<'s, 'a> {
                     match (attrs.recursion_limit, parsed) {
                         (None, res) => attrs.recursion_limit = Some(res),
                         (Some(Ok(_)), Err(err)) => attrs.recursion_limit = Some(Err(err)),
-                        _ => {}
+                        (Some(Err(_)), _) | (Some(Ok(_)), Ok(_)) => {}
                     }
                 }
                 "feature" => {
@@ -1017,7 +1017,7 @@ pub fn skip_attr_token_or_comment(bytes: &[u8], at: usize) -> Option<usize> {
                 return Some(i);
             }
             Some(&b'*') => return Some(skip_block_comment(bytes, at).unwrap_or(bytes.len())),
-            _ => return None,
+            Some(_) | None => return None,
         }
     }
     if let Some((body_start, hashes)) = raw_str_open(bytes, at) {
@@ -2468,8 +2468,7 @@ pub struct CallSrc<'t> {
     pub input: &'t str,
     pub kind: CallShape,
     pub loc: Loc,
-    /// The file (absolute, the reader's path space) the call's text is written in: its `Loc`'s
-    /// file, or the file an `include!` read on the way ([`Fragment::written`]). Where an
+    /// The absolute path of the call's `Loc` file ([`Fragment::written`]). Where an
     /// `include!` call reads from (core `macros/mod.rs`: "relative to the current file").
     pub written: &'t str,
     pub depth: u32,
@@ -2746,7 +2745,10 @@ impl<'t> BodySrc<'t> {
                     return None;
                 }
             }
-            _ => return None,
+            ItemDetail::Mod { .. } | ItemDetail::Use { .. } | ItemDetail::ExternCrate { .. }
+            | ItemDetail::ExternBlock { .. } | ItemDetail::MacroRules { .. } | ItemDetail::MacroDef
+            | ItemDetail::MacroCall { .. } | ItemDetail::Variant { .. } | ItemDetail::Field { .. }
+            | ItemDetail::Error | ItemDetail::Unhandled { .. } => return None,
         };
         Some(BodySrc {
             key,
@@ -3081,6 +3083,18 @@ pub fn lower_in<'p: 't, 't, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<'_, 'p, 
 /// Like [`lower_in`], with distinct allocators for the returned transient [`Lowered`] vectors
 /// (`out_alloc`) and per-call temporaries (`scratch`).
 pub fn lower_in_out<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<'_, 'p, W>, fragment: Fragment<'_, 't>, out_alloc: Alloc<'o>, scratch: Alloc<'s>, bump: Bump<'a>) -> Lowered<'t, 'a, 'o> {
+    lower_with_copies(cx, fragment, None, out_alloc, scratch, bump)
+}
+
+/// A rewritten block retains file positions for the source slices copied into it.
+pub(crate) fn lower_with_copies<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(
+    cx: LowerCx<'_, 'p, W>,
+    fragment: Fragment<'_, 't>,
+    copies: Option<(u32, &[crate::crate_roots::Copied])>,
+    out_alloc: Alloc<'o>,
+    scratch: Alloc<'s>,
+    bump: Bump<'a>,
+) -> Lowered<'t, 'a, 'o> {
     let alloc = bump.alloc();
     let entry = cx.entry
         && fragment.items.is_none()
@@ -3107,6 +3121,7 @@ pub fn lower_in_out<'p: 't, 't, 'o, 's, 'a: 't, W: Walked + ?Sized>(cx: LowerCx<
         text: fragment.text,
         outline: fragment.outline,
         at: fragment.at,
+        copies,
         written: fragment.written,
         depth: fragment.depth,
         made: fragment.made,
@@ -3226,6 +3241,8 @@ struct Lower<'c, 'o, 's, 't, 'a, W: ?Sized> {
     text: &'t str,
     outline: &'c Outline<'c>,
     at: Where,
+    /// Physical base and relative ranges in this fragment, sorted by destination.
+    copies: Option<(u32, &'c [crate::crate_roots::Copied])>,
     /// [`Fragment::written`].
     written: &'t str,
     depth: u32,
@@ -3269,11 +3286,45 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         }
     }
 
+    fn copied_offset(&self, offset: u32, len: u32) -> Option<u32> {
+        let (base, copies) = self.copies?;
+        let end = copies.partition_point(|copy| copy.to <= offset);
+        let copy = copies[..end].last()?;
+        let within = offset - copy.to;
+        if len > copy.len.checked_sub(within)? {
+            return None;
+        }
+        base.checked_add(copy.from)?.checked_add(within)
+    }
+
     fn loc(&self, offset: u32) -> Loc {
         match self.at {
             Where::File(file) => Loc { file, offset },
-            Where::Expansion(loc) => loc,
+            Where::Expansion(loc) => match self.copied_offset(offset, 1) {
+                Some(offset) => Loc { file: loc.file, offset },
+                // Generated wrappers and ordinary macro output stand at their invocation.
+                None => loc,
+            },
         }
+    }
+
+    fn body(&mut self, item: &Item, key: ItemKey, whole: &'t str, impl_header: Option<&'t str>) {
+        let Some(mut body) = BodySrc::of(
+            item.detail, item.text(self.text, item.signature), impl_header, key, self.module, whole,
+            self.loc(item.range.start), self.written, self.depth, (self.owner, self.pos), self.marks, self.tokens,
+        ) else { return };
+        if self.copies.is_some() {
+            // Keep the slice indexed by the writer's marks and tokens. Carry its
+            // physical start separately, including for a trimmed impl header.
+            let start = crate::expansion_origins::offset_in(self.text, body.text).expect("body in fragment");
+            let len = u32::try_from(body.text.len()).expect("body in outline");
+            let Some(from) = self.copied_offset(start, len) else {
+                self.note(LowerNoteKind::ItemNotRead, start, "local body crosses a block copy boundary");
+                return;
+            };
+            body.loc.offset = from;
+        }
+        self.out.bodies.push(body);
     }
 
     fn note(&mut self, kind: LowerNoteKind<'t>, offset: u32, what: &'t str) {
@@ -3530,7 +3581,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
         // name stands after; none in a keep call's fragment under the planted order.
         let run = match (self.kept, self.order) {
             (Some(_), AttrOrder::DerivesAtOnce) => attrs.derives.len(),
-            _ => helper_checks::ran_before(&attrs, answered),
+            (None, AttrOrder::DerivesAtOnce) | (_, AttrOrder::Written) => helper_checks::ran_before(&attrs, answered),
         };
         self.derive_calls(idx, item, at, &attrs.derives[run..], whole);
         self.helper_checks(idx, item, &attrs, run);
@@ -3556,9 +3607,7 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             self.out.langs.push(LangSrc { name: "blaze_provide", key, loc });
         }
         let impl_header = matches!(item.detail, ItemDetail::Impl).then(|| self.impl_header(item));
-        if let Some(body) = BodySrc::of(item.detail, item.text(text, item.signature), impl_header, key, self.module, whole, self.loc(at), self.written, self.depth, (self.owner, self.pos), self.marks, self.tokens) {
-            self.out.bodies.push(body);
-        }
+        self.body(item, key, whole, impl_header);
         match item.detail {
             ItemDetail::Fn { .. } | ItemDetail::Const { .. } | ItemDetail::Static { .. } => {
                 if let Some(name) = name.filter(|it| *it != "_") {
@@ -3938,14 +3987,12 @@ impl<'o, 's, 't, 'a: 't, W: Walked + ?Sized> Lower<'_, 'o, 's, 't, 'a, W> {
             let is_call = matches!(item.detail, ItemDetail::MacroCall { .. });
             let key_owner = match written_by {
                 Some(call) if is_call => call,
-                _ => parent_key,
+                Some(_) | None => parent_key,
             };
             let key = self.key(key_owner, "assoc", name.unwrap_or(""));
             members.push(Member { key, name, item: idx, detail: item.detail, text: whole, written_by });
             self.attr_checks(idx, item.range.start, &attrs.checks);
-            if let Some(body) = BodySrc::of(item.detail, item.text(text, item.signature), None, key, self.module, whole, self.loc(item.range.start), self.written, self.depth, (self.owner, self.pos), self.marks, self.tokens) {
-                self.out.bodies.push(body);
-            }
+            self.body(item, key, whole, None);
             if is_call {
                 self.fn_like_call(idx, item, key, Some(parent_key));
             }
@@ -3989,7 +4036,7 @@ pub fn rules_shapes(body: &str, edition: Edition, alloc: Alloc<'_>) -> MacroShap
     let tokens = stream.tokens();
     let ident = |at: usize| match tokens.get(at) {
         Some(t) if matches!(t.kind, TokenKind::Ident { .. }) => Some(stream.text_of(t)),
-        _ => None,
+        Some(_) | None => None,
     };
     let mut shapes: Option<MacroShapes> = None;
     let mut at = 0;
@@ -3999,7 +4046,7 @@ pub fn rules_shapes(body: &str, edition: Edition, alloc: Alloc<'_>) -> MacroShap
         let shape = match ident(head) {
             Some("attr") if opens => CallShape::Attr,
             Some("derive") if opens => CallShape::Derive,
-            _ => CallShape::FnLike,
+            Some(_) | None => CallShape::FnLike,
         };
         shapes = Some(shapes.map_or(MacroShapes::of(shape), |s| s.with(shape)));
         while at < tokens.len() {
@@ -4009,7 +4056,7 @@ pub fn rules_shapes(body: &str, edition: Edition, alloc: Alloc<'_>) -> MacroShap
                     at += 1;
                     break;
                 }
-                _ => at += 1,
+                TokenKind::Punct { .. } | TokenKind::Ident { .. } | TokenKind::Literal { .. } | TokenKind::Close(_) => at += 1,
             }
         }
     }
