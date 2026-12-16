@@ -248,21 +248,23 @@ fn materialize_air_stage_b<A: Allocator + Copy>(
     let body = cx.body;
     let opts = cx.stage_opts();
     let result = if let Some((plan, boundary)) = cx.split_boundary()? {
-        abi_split_result::lower(body, plan, boundary, scratch, |overlay, transport, alias| {
-            cx.transport = Some(transport);
-            if let Some((reply, dest)) = alias {
-                // The existing CallPoly sets these flags only on success.
-                // Reconstruction cannot unwind or run user code.
-                let affected = cx.drops.flags().affected;
-                if let Some(&range) = affected.get(dest.index()) {
-                    cx.split_flags.extend_from_slice(affected);
-                    cx.split_flags.resize(reply.index(), blaze_typeck::typed_body::Range::EMPTY);
-                    cx.split_flags.push(range);
+        abi_split_result::lower::<Result<VerifiedStageB<A>, StageBError>, A>(
+            body, plan, boundary, scratch, |overlay, transport, alias| {
+                cx.transport = Some(transport);
+                if let Some((reply, dest)) = alias {
+                    // The existing CallPoly sets these flags only on success.
+                    // Reconstruction cannot unwind or run user code.
+                    let affected = cx.drops.flags().affected;
+                    if let Some(&range) = affected.get(dest.index()) {
+                        cx.split_flags.extend_from_slice(affected);
+                        cx.split_flags.resize(reply.index(), blaze_typeck::typed_body::Range::EMPTY);
+                        cx.split_flags.push(range);
+                    }
                 }
-            }
-            let hints = LoweringHints { root_places: None, ..cx.hints };
-            Ok(lower_lowering_to_b_with_allocator(overlay, hints, &mut cx, opts, alloc, scratch))
-        })?
+                let hints = LoweringHints { root_places: None, ..cx.hints };
+                Ok::<_, BuildError>(lower_lowering_to_b_with_allocator(overlay, hints, &mut cx, opts, alloc, scratch))
+            },
+        )?
     } else {
         lower_lowering_to_b_with_allocator(body, cx.hints, &mut cx, opts, alloc, scratch)
     };

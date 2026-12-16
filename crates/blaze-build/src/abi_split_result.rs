@@ -553,12 +553,13 @@ impl<P: Allocator> Transport<P> {
                 b.ret(&[tag]);
                 return Ok(IntrinsicResult::Diverges);
             };
-            let word = match request.inputs {
-                [] | [(_, IntrinsicValue::None)] => {
+            let input = request.inputs.first().map_or(IntrinsicValue::None, |pair| pair.1);
+            let word = match input {
+                IntrinsicValue::None => {
                     if lane.ty == Ty::PTR { b.null() } else { b.iconst(Ty::I64, 0) }
                 }
-                [(_, IntrinsicValue::Scalar(value))] => {
-                    let mut word = *value;
+                IntrinsicValue::Scalar(value) => {
+                    let mut word = value;
                     let ty = b.ty(word);
                     if ty.is_float() {
                         let int = Ty::int(ty.bits(64)).ok_or_else(bad)?;
@@ -569,16 +570,15 @@ impl<P: Allocator> Transport<P> {
                     }
                     word
                 }
-                [(_, IntrinsicValue::At(addr))] => {
+                IntrinsicValue::At(addr) => {
                     let mut word = if lane.ty == Ty::PTR { b.null() } else { b.iconst(Ty::I64, 0) };
                     for (_, offset, ty, shift) in arm.chunks(self.plan.returns()) {
                         let at = offset - arm.payload.offset as i32;
-                        let part = b.load(ty, Flags::NONE, *addr, at, MemAttrs::default());
+                        let part = b.load(ty, Flags::NONE, addr, at, MemAttrs::default());
                         word = merge_chunk(b, word, part, ty, shift);
                     }
                     word
                 }
-                [_, _, ..] => return Err(bad()),
             };
             b.ret(&[tag, word]);
             return Ok(IntrinsicResult::Diverges);

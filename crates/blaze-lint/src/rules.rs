@@ -545,7 +545,7 @@ fn implemented_trait(view: &View<'_, '_>, start: usize) -> Option<usize> {
 }
 
 /// Returns the last segment and first token past an identifier path, including generic arguments.
-fn path_end(view: &View<'_, '_>, mut at: usize) -> Option<(usize, usize)> {
+pub(crate) fn path_end(view: &View<'_, '_>, mut at: usize) -> Option<(usize, usize)> {
     if view.colons(at) {
         at += 2;
     }

@@ -484,7 +484,8 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
         // Scan `body` for strided loads `table[i * stride]` and gather loads `data[table[i] * scale]`.
         let mut strided: Vec<StridedLoad, A> = Vec::new_in(alloc);
         let mut gathers: Vec<GatherLoad, A> = Vec::new_in(alloc);
-        let mut gather_keys = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
+        let mut gather_keys: Set<(usize, u32, ExtKind, IndexScale, i32), FixedState, A> =
+            Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
 
         let is_invariant_base = |base: u32| -> bool {
             let bb = at_u32(&inst_block, to_idx(base));

@@ -1890,7 +1890,8 @@ fn detect_amac_nest<A: Allocator + Copy>(
 
         // Count per-lane live registers inside the inner loop to enforce `opts.max_state_regs`:
         // `uniform_params + K * (non_uniform_params + extra_latched + per_query_live_in_inner)`.
-        let mut per_query_live = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
+        let mut per_query_live: Set<u32, FixedState, A> =
+            Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
         let mut note_live = |v: u32| {
             let vb = at_u32(&inst_block, to_idx(v));
             if (vb == outer_body && !at_bool(&is_ob_inv_val, to_idx(v))) || v == iv_inst {

@@ -279,10 +279,11 @@ impl<'a, T> Scratch<'a, T> {
     }
 
     fn dedup_by(&mut self, mut same: impl FnMut(&T, &T) -> bool) {
+        let values = self.as_mut_slice();
         let mut kept = 0;
-        for i in 0..self.len() {
-            if kept == 0 || !same(&self[i], &self[kept - 1]) {
-                self.as_mut_slice().swap(kept, i);
+        for i in 0..values.len() {
+            if kept == 0 || !same(&values[i], &values[kept - 1]) {
+                values.swap(kept, i);
                 kept += 1;
             }
         }
@@ -299,7 +300,7 @@ impl<T, I: core::slice::SliceIndex<[T]>> core::ops::Index<I> for Scratch<'_, T> 
 }
 
 impl<T, I: core::slice::SliceIndex<[T]>> core::ops::IndexMut<I> for Scratch<'_, T> {
-    fn index_mut(&mut self, index: I) -> &mut Self::Output {
+    fn index_mut(&mut self, index: I) -> &mut I::Output {
         &mut self.as_mut_slice()[index]
     }
 }

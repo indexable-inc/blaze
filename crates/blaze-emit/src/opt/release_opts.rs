@@ -42,7 +42,7 @@ fn frame_escape_blocks<'a>(view: &View<'_>, alloc: Alloc<'a>) -> Vec<bool, Alloc
     // loop-carried block arguments or a definition laid out after its uses.
     let mut taint = Vec::from_elem_in(false, view.len(), alloc);
     let mut head = Vec::from_elem_in(usize::MAX, view.len(), alloc);
-    let mut edges = Vec::new_in(alloc);
+    let mut edges: Vec<(usize, usize), Alloc<'a>> = Vec::new_in(alloc);
     let mut link = |from: usize, to: usize| {
         edges.push((to, head[from]));
         head[from] = edges.len() - 1;

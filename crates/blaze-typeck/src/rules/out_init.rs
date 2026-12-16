@@ -1064,7 +1064,7 @@ fn collect_out_params_in_subtree(
 ) {
     let mut stack: Vec<ExprId, Alloc<'_>> = Vec::with_capacity_in(16, alloc);
     stack.push(root);
-    let mut captured = blaze_hash::HashSet::new_in(alloc);
+    let mut captured: blaze_hash::HashSet<OutParamId, Alloc<'_>> = blaze_hash::HashSet::new_in(alloc);
     let mut steps = 0usize;
     while let Some(e) = stack.pop() {
         steps += 1;
