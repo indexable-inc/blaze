@@ -212,10 +212,13 @@ struct MbPat {
     MbStr struct_const_name; /* Compare primitive fields against the emitted constant. */
     uint64_t int_val;
     uint64_t int_val_hi;
+    MbStr range_start_suffix;
+    MbStr range_end_suffix;
     uint64_t range_end_val; /* MB_PAT_RANGE upper bound */
     uint64_t range_end_val_hi;
     bool range_end_neg;     /* MB_PAT_RANGE negative upper bound */
-    bool range_end_path;    /* path_segs denotes the upper, not lower, bound */
+    MbStr *range_end_segs;  /* Independent of the lower bound in path_segs. */
+    size_t range_end_seg_count;
     bool range_inclusive;   /* MB_PAT_RANGE: `..=` vs `..` */
     bool range_is_char;     /* MB_PAT_RANGE: char bounds */
     bool range_no_start;    /* MB_PAT_RANGE: `..=hi` / `..hi` */
@@ -242,6 +245,8 @@ struct MbPat {
     struct MbDropWith *resolved_drop_with;
     MbType *resolved_pat_ty;
     MbStr resolved_c_name;
+    MbStr resolved_range_start;
+    MbStr resolved_range_end;
 };
 
 /* A nested pattern can itself contain `..` without being the rest element. */
@@ -1214,8 +1219,8 @@ struct MbItem {
     size_t field_count;
     bool is_tuple_struct;
     uint32_t repr_align; /* Minimum alignment requested by repr(align(N)), zero if absent. */
-    uint8_t repr_tag_bytes; /* Zero for enums without an explicit integer repr. */
-    bool repr_tag_signed;
+    bool repr_c; /* Independent of the tag width in repr(C, integer). */
+    MbPrimKind repr_tag_prim; /* Integer or C repr, MB_PRIM_NONE for default layout. */
     bool is_unit_struct;
     bool is_phantom_data; /* Built-in marker has size zero even in aggregate layouts. */
     bool borrows_captures; /* Non-move closure fields do not own the captured storage. */
@@ -1283,8 +1288,24 @@ struct MbItem {
     size_t use_entry_count;
 };
 
+/* Only primitive-only repr places the tag inside each variant struct. */
+static inline bool mb_enum_tag_in_variant(const MbItem *en) {
+    return !en->repr_c && en->repr_tag_prim != MB_PRIM_NONE;
+}
+
+/* For default layout the C backend stores dense variant indices. */
+static inline MbPrimKind mb_enum_tag_prim(const MbItem *en) {
+    return en->repr_tag_prim == MB_PRIM_NONE ? MB_PRIM_U32 : en->repr_tag_prim;
+}
+
+static inline MbPrimKind mb_enum_discriminant_prim(const MbItem *en) {
+    return en->repr_tag_prim == MB_PRIM_NONE ? MB_PRIM_ISIZE : en->repr_tag_prim;
+}
+
 static inline bool mb_enum_unsigned_repr(const MbItem *en) {
-    return en->repr_tag_bytes != 0u && !en->repr_tag_signed;
+    MbPrimKind p = en->repr_tag_prim;
+    return p == MB_PRIM_U8 || p == MB_PRIM_U16 || p == MB_PRIM_U32 ||
+           p == MB_PRIM_U64 || p == MB_PRIM_USIZE;
 }
 
 static inline int64_t mb_i64_from_bits(uint64_t bits) {

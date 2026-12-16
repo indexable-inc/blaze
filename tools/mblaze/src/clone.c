@@ -376,6 +376,7 @@ MbPat *mb_clone_pat_subst(MbArena *arena, const MbPat *pat, const MbSubst *s) {
         return NULL;
     }
     out = (MbPat *)mb_arena_alloc(arena, sizeof(MbPat), 8u);
+    /* The syntax prefix includes both range literal suffixes. */
     memcpy(out, pat, offsetof(MbPat, resolved_enum_idx));
     out->resolved_enum_idx = -1;
     out->resolved_variant_idx = -1;
@@ -392,6 +393,9 @@ MbPat *mb_clone_pat_subst(MbArena *arena, const MbPat *pat, const MbSubst *s) {
     }
     if (pat->path_seg_count > 0u) {
         out->path_segs = clone_segs_subst(arena, pat->path_segs, pat->path_seg_count, s);
+    }
+    if (pat->range_end_seg_count > 0u) {
+        out->range_end_segs = clone_segs_subst(arena, pat->range_end_segs, pat->range_end_seg_count, s);
     }
     if (pat->tuple_bind_count > 0u) {
         out->tuple_binds = (MbStr *)mb_arena_alloc_array(arena, pat->tuple_bind_count, sizeof(MbStr), 8u);

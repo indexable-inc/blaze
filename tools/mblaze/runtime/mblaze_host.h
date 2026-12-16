@@ -1,9 +1,10 @@
 #ifndef MBLAZE_HOST_H
 #define MBLAZE_HOST_H
 
-/* Included after the generated prelude's types and enum constructors. The OS
- * shim owns its aligned strings. Never pass those buffers to Vec or String,
- * whose storage is managed by malloc/realloc. */
+/* Included after the generated prelude's types and enum constructors. Owned
+ * strings and file buffers use malloc/realloc so generated code can grow and
+ * free them. Borrowed paths and iterator backing arrays use host storage. */
+#include "mblaze_sys_state.h"
 #include "mblaze_std_shim.h"
 
 typedef __mb_host__path__Path MbHostPath;
@@ -33,11 +34,15 @@ static inline void mb_host_release(void) {
 static inline void *mb_host_storage(size_t count, size_t size) {
     MbHostBlock *block;
     if (count == 0u) { return NULL; }
+    if (size == 0u || count > (size_t)PTRDIFF_MAX / size) {
+        mblaze_panic("host storage size overflow");
+    }
     if (mb_host_blocks == NULL && atexit(mb_host_release) != 0) {
         mblaze_panic("cannot register host storage cleanup");
     }
     block = (MbHostBlock *)malloc(sizeof(*block));
     if (block == NULL || (block->data = calloc(count, size)) == NULL) {
+        free(block);
         mblaze_panic("host storage allocation failed");
     }
     block->next = mb_host_blocks;
@@ -55,7 +60,8 @@ static inline MbStrSlice mb_host_copy(const char *text, size_t len) {
 
 static inline char *mb_host_cstr(MbStrSlice text) {
     char *out;
-    if (text.len == SIZE_MAX || (text.len != 0u && memchr(text.ptr, 0, text.len) != NULL)) {
+    if (text.len >= (size_t)PTRDIFF_MAX ||
+        (text.len != 0u && (text.ptr == NULL || memchr(text.ptr, 0, text.len) != NULL))) {
         return NULL;
     }
     out = (char *)malloc(text.len + 1u);
@@ -77,12 +83,18 @@ static inline uint32_t mb_host_write_stream(bool err, MbSliceConst_u8 bytes) {
 
 static inline CopiedIter__MbString mb_host_args(void) {
     size_t n = mb_std_arg_count();
+    for (size_t i = 0u; i < n; ++i) {
+        const char *arg = mb_std_arg_get(i);
+        if (arg == NULL) { mblaze_panic("missing host argument"); }
+        if (!mb_utf8_is_valid((const uint8_t *)arg, strlen(arg))) { mblaze_panic("non-UTF-8 argument"); }
+    }
     MbString *values = (MbString *)mb_host_storage(n, sizeof(*values));
     for (size_t i = 0u; i < n; ++i) {
         const char *arg = mb_std_arg_get(i);
-        size_t len = strlen(arg);
-        if (!mb_utf8_is_valid((const uint8_t *)arg, len)) { mblaze_panic("non-UTF-8 argument"); }
-        values[i] = MbString__from_str((MbStrSlice){arg, len});
+        if (arg == NULL || !mb_string_from_utf8((const uint8_t *)arg, strlen(arg), &values[i])) {
+            while (i != 0u) { mb_string_free(&values[--i]); }
+            mblaze_panic("host argument allocation failed");
+        }
     }
     return (CopiedIter__MbString){values, n};
 }
@@ -122,9 +134,17 @@ static inline const MbHostPath *mb_host_path(MbStrSlice text) {
     return path;
 }
 
+#if MBLAZE_OS_WINDOWS
+static inline bool mb_host_drive(MbStrSlice path) {
+    return path.len >= 2u && path.ptr[1] == ':' &&
+        ((path.ptr[0] >= 'a' && path.ptr[0] <= 'z') ||
+         (path.ptr[0] >= 'A' && path.ptr[0] <= 'Z'));
+}
+#endif
+
 static inline bool mb_host_absolute(MbStrSlice path) {
 #if MBLAZE_OS_WINDOWS
-    return (path.len >= 3u && path.ptr[1] == ':' && mb_std_path_is_sep(path.ptr[2])) ||
+    return (path.len >= 3u && mb_host_drive(path) && mb_std_path_is_sep(path.ptr[2])) ||
         (path.len >= 2u && mb_std_path_is_sep(path.ptr[0]) && mb_std_path_is_sep(path.ptr[1]));
 #else
     return path.len != 0u && path.ptr[0] == '/';
@@ -133,9 +153,37 @@ static inline bool mb_host_absolute(MbStrSlice path) {
 
 static inline MbStrSlice mb_host_join(MbStrSlice base, MbStrSlice part) {
     if (base.len == 0u || mb_host_absolute(part)) { return mb_host_copy(part.ptr, part.len); }
-    bool sep = base.ptr[base.len - 1u] != '/';
 #if MBLAZE_OS_WINDOWS
-    sep = !mb_std_path_is_sep(base.ptr[base.len - 1u]);
+    bool sep;
+    if (mb_host_drive(part)) { return mb_host_copy(part.ptr, part.len); }
+    if (part.len > 0u && mb_std_path_is_sep(part.ptr[0])) {
+        /* A rooted component keeps the drive or UNC share, dropping the rest. */
+        if (mb_host_drive(base)) {
+            base.len = 2u;
+        } else if (mb_host_absolute(base)) {
+            size_t i = 2u;
+            /* Extended UNC paths start the server name after \\?\UNC\. */
+            if (base.len >= 8u && base.ptr[2] == '?' && mb_std_path_is_sep(base.ptr[3]) &&
+                (base.ptr[4] == 'U' || base.ptr[4] == 'u') &&
+                (base.ptr[5] == 'N' || base.ptr[5] == 'n') &&
+                (base.ptr[6] == 'C' || base.ptr[6] == 'c') &&
+                mb_std_path_is_sep(base.ptr[7])) {
+                i = 8u;
+            }
+            while (i < base.len && !mb_std_path_is_sep(base.ptr[i])) { ++i; }
+            if (i < base.len) { ++i; }
+            while (i < base.len && !mb_std_path_is_sep(base.ptr[i])) { ++i; }
+            base.len = i;
+        } else {
+            return mb_host_copy(part.ptr, part.len);
+        }
+        sep = false;
+    } else {
+        sep = !mb_std_path_is_sep(base.ptr[base.len - 1u]) &&
+            !(base.len == 2u && mb_host_drive(base));
+    }
+#else
+    bool sep = base.ptr[base.len - 1u] != '/';
 #endif
     if (base.len > SIZE_MAX - 2u || part.len > SIZE_MAX - 2u - base.len) {
         mblaze_panic("host path length overflow");
@@ -143,8 +191,16 @@ static inline MbStrSlice mb_host_join(MbStrSlice base, MbStrSlice part) {
     size_t len = base.len + (sep ? 1u : 0u) + part.len;
     char *text = (char *)mb_host_storage(len + 1u, 1u);
     memcpy(text, base.ptr, base.len);
-    if (sep) { text[base.len] = '/'; }
+    if (sep) { text[base.len] = MBLAZE_OS_WINDOWS ? '\\' : '/'; }
     if (part.len != 0u) { memcpy(text + len - part.len, part.ptr, part.len); }
+#if MBLAZE_OS_WINDOWS
+    /* Win32 skips slash conversion for verbatim paths. */
+    if (base.len >= 4u && memcmp(base.ptr, "\\\\?\\", 4u) == 0) {
+        for (size_t i = len - part.len; i < len; ++i) {
+            if (text[i] == '/') { text[i] = '\\'; }
+        }
+    }
+#endif
     return (MbStrSlice){text, len};
 }
 
@@ -153,7 +209,10 @@ static inline Option__ref___mb_host__path__Path mb_host_parent(MbStrSlice path) 
     MbString parent = mb_string_new();
     bool ok = s != NULL && mb_std_path_parent(s, &parent);
     free(s);
-    if (!ok) { return Option__ref___mb_host__path__Path__make_None(); }
+    if (!ok) {
+        mb_string_free(&parent);
+        return Option__ref___mb_host__path__Path__make_None();
+    }
     MbStrSlice text = mb_host_copy(parent.ptr, parent.len);
     mb_string_free(&parent);
     return Option__ref___mb_host__path__Path__make_Some(mb_host_path(text));
@@ -201,7 +260,11 @@ static inline uint32_t mb_host_permissions(MbStrSlice path, uint32_t mode) {
 #if MBLAZE_OS_POSIX
     char *name = mb_host_cstr(path);
     if (name == NULL) { return MB_OS_ERR_INVALID; }
-    MbOsErr err = chmod(name, (mode_t)mode) == 0 ? MB_OS_OK : mb_os_errno_to_err(errno);
+    int rc;
+    do {
+        rc = chmod(name, (mode_t)(mode & 07777u));
+    } while (rc < 0 && errno == EINTR);
+    MbOsErr err = rc == 0 ? MB_OS_OK : mb_os_errno_to_err(errno);
     free(name);
     return (uint32_t)err;
 #else

@@ -11,19 +11,18 @@
  * zero libSystem/libc symbol collisions (all exported symbols are mb_sys_*).
  */
 
-#if !defined(_WIN32)
-#ifndef _POSIX_C_SOURCE
-#define _POSIX_C_SOURCE 200809L
+#if defined(_WIN32)
+/* WaitOnAddress and WakeByAddress* require Windows 8 or later. */
+#if !defined(_WIN32_WINNT) || _WIN32_WINNT < 0x0602
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0602
 #endif
-#if defined(__linux__) && !defined(_GNU_SOURCE)
+#elif defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE 1
-#endif
-#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
-#define _DARWIN_C_SOURCE 1
-#endif
 #endif
 
 #include "mblaze_sys_bridge.h"
+#include "mblaze_atomics.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -45,6 +44,7 @@
 #include <io.h>
 #include <psapi.h>
 #include <sys/stat.h>
+#include "mblaze_os_shim.h"
 #if defined(_MSC_VER)
 #pragma comment(lib, "Synchronization.lib")
 #pragma comment(lib, "Bcrypt.lib")
@@ -134,6 +134,10 @@ static MbSysErr mb_sys_errno_to_err(int e) {
         case ETIMEDOUT:  return MB_SYS_ERR_TIMED_OUT;
         case EINTR:      return MB_SYS_ERR_INTERRUPTED;
         case EBADF:      return MB_SYS_ERR_BAD_FD;
+#if defined(EOVERFLOW) && EOVERFLOW != ERANGE
+        case EOVERFLOW:
+#endif
+        case ENAMETOOLONG:
         case ERANGE:     return MB_SYS_ERR_RANGE;
         case ENOTEMPTY:  return MB_SYS_ERR_NOT_EMPTY;
         case EXDEV:      return MB_SYS_ERR_CROSS_DEV;
@@ -148,7 +152,10 @@ static MbSysErr mb_sys_winerr_to_err(DWORD e) {
     switch (e) {
         case ERROR_SUCCESS:             return MB_SYS_OK;
         case ERROR_INVALID_PARAMETER:
+        case ERROR_INVALID_ADDRESS:
         case ERROR_INVALID_NAME:        return MB_SYS_ERR_INVALID;
+        case ERROR_NOT_SUPPORTED:
+        case ERROR_CALL_NOT_IMPLEMENTED: return MB_SYS_ERR_UNSUPPORTED;
         case ERROR_FILE_NOT_FOUND:
         case ERROR_PATH_NOT_FOUND:      return MB_SYS_ERR_NOT_FOUND;
         case ERROR_ACCESS_DENIED:
@@ -156,6 +163,7 @@ static MbSysErr mb_sys_winerr_to_err(DWORD e) {
         case ERROR_ALREADY_EXISTS:
         case ERROR_FILE_EXISTS:         return MB_SYS_ERR_ALREADY_EXISTS;
         case ERROR_DIRECTORY:           return MB_SYS_ERR_NOT_DIR;
+        case ERROR_COMMITMENT_LIMIT:
         case ERROR_NOT_ENOUGH_MEMORY:
         case ERROR_OUTOFMEMORY:         return MB_SYS_ERR_NO_MEM;
         case ERROR_INVALID_HANDLE:      return MB_SYS_ERR_BAD_FD;
@@ -166,6 +174,7 @@ static MbSysErr mb_sys_winerr_to_err(DWORD e) {
         case ERROR_DISK_FULL:
         case ERROR_HANDLE_DISK_FULL:    return MB_SYS_ERR_NO_SPACE;
         case ERROR_ARITHMETIC_OVERFLOW:
+        case ERROR_FILENAME_EXCED_RANGE:
         case ERROR_INSUFFICIENT_BUFFER: return MB_SYS_ERR_RANGE;
         default:                        return MB_SYS_ERR_IO;
     }
@@ -204,24 +213,18 @@ static bool mb_sys_is_pow2_size(size_t n) {
     return n != 0u && (n & (n - 1u)) == 0u;
 }
 
-static size_t mb_sys_load_size_relaxed(const size_t *p) {
-#if !defined(MBLAZE_SINGLE_THREAD_ATOMICS) && \
-    (defined(__GNUC__) || defined(__clang__)) && \
-    defined(__ATOMIC_RELAXED)
-    return __atomic_load_n(p, __ATOMIC_RELAXED);
-#else
-    return *p;
-#endif
+/* Protect the seed and enabled flag as one value without changing the
+ * sharded state layout. Never hold the lock across OS calls or buffer I/O. */
+static MbAtomicBool mb_sys_state_busy;
+
+static void mb_sys_lock_state(void) {
+    while (mb_atomic_bool_swap(&mb_sys_state_busy, true, MB_ORD_ACQUIRE)) {
+        mb_sys_cpu_pause();
+    }
 }
 
-static void mb_sys_store_size_relaxed(size_t *p, size_t v) {
-#if !defined(MBLAZE_SINGLE_THREAD_ATOMICS) && \
-    (defined(__GNUC__) || defined(__clang__)) && \
-    defined(__ATOMIC_RELAXED)
-    __atomic_store_n(p, v, __ATOMIC_RELAXED);
-#else
-    *p = v;
-#endif
+static void mb_sys_unlock_state(void) {
+    mb_atomic_bool_store(&mb_sys_state_busy, false, MB_ORD_RELEASE);
 }
 
 #ifndef MBLAZE_SHARDED
@@ -229,7 +232,8 @@ static MbSysRuntimeState mb_sys_state;
 #endif
 
 size_t mb_sys_page_size(void) {
-    size_t detected = mb_sys_load_size_relaxed(&mb_sys_state.cached_page);
+    MbAtomicUsize *cached = mb_atomic_usize_from_ptr(&mb_sys_state.cached_page);
+    size_t detected = mb_atomic_usize_load(cached, MB_ORD_RELAXED);
 
     if (detected != 0u) {
         return detected;
@@ -255,7 +259,7 @@ size_t mb_sys_page_size(void) {
     if (!mb_sys_is_pow2_size(detected)) {
         detected = 4096u;
     }
-    mb_sys_store_size_relaxed(&mb_sys_state.cached_page, detected);
+    mb_atomic_usize_store(cached, detected, MB_ORD_RELAXED);
     return detected;
 }
 
@@ -276,6 +280,13 @@ void *mb_sys_vm_reserve(size_t bytes, MbSysErr *err_out) {
         addr = mmap(NULL, bytes, PROT_NONE, flags, -1, (off_t)0);
         if (addr == MAP_FAILED) {
             mb_sys_set_err(err_out, mb_sys_errno_to_err(errno));
+            return NULL;
+        }
+        if (addr == NULL) {
+            /* The ABI reserves NULL for failure even if page zero is mappable. */
+            (void)munmap(addr, bytes);
+            errno = ENOMEM;
+            mb_sys_set_err(err_out, MB_SYS_ERR_NO_MEM);
             return NULL;
         }
         mb_sys_set_err(err_out, MB_SYS_OK);
@@ -303,11 +314,23 @@ void *mb_sys_vm_reserve(size_t bytes, MbSysErr *err_out) {
 #endif
 }
 
-bool mb_sys_vm_commit(void *ptr, size_t bytes, MbSysErr *err_out) {
-    if (ptr == NULL || bytes == 0u) {
+/* Win32 rounds addresses down. Reject the same unaligned and wrapping
+ * ranges as POSIX before changing access to an unintended page. */
+static bool mb_sys_vm_range(const void *ptr, size_t bytes, MbSysErr *err_out) {
+    uintptr_t start = (uintptr_t)ptr;
+    if (ptr == NULL || bytes == 0u || start % mb_sys_page_size() != 0u) {
         mb_sys_set_err(err_out, MB_SYS_ERR_INVALID);
         return false;
     }
+    if (bytes > UINTPTR_MAX - start) {
+        mb_sys_set_err(err_out, MB_SYS_ERR_RANGE);
+        return false;
+    }
+    return true;
+}
+
+bool mb_sys_vm_commit(void *ptr, size_t bytes, MbSysErr *err_out) {
+    if (!mb_sys_vm_range(ptr, bytes, err_out)) { return false; }
 #if MB_SYS_OS_POSIX
     errno = 0;
     if (mprotect(ptr, bytes, PROT_READ | PROT_WRITE) != 0) {
@@ -335,10 +358,7 @@ bool mb_sys_vm_commit(void *ptr, size_t bytes, MbSysErr *err_out) {
 }
 
 bool mb_sys_vm_decommit(void *ptr, size_t bytes, MbSysErr *err_out) {
-    if (ptr == NULL || bytes == 0u) {
-        mb_sys_set_err(err_out, MB_SYS_ERR_INVALID);
-        return false;
-    }
+    if (!mb_sys_vm_range(ptr, bytes, err_out)) { return false; }
 #if MB_SYS_OS_POSIX
 #if defined(__linux__) && defined(MADV_DONTNEED)
     /* Drop backing physical pages (reads zeros on next commit) and unprotect. */
@@ -393,10 +413,7 @@ bool mb_sys_vm_decommit(void *ptr, size_t bytes, MbSysErr *err_out) {
 }
 
 bool mb_sys_vm_protect_none(void *ptr, size_t bytes, MbSysErr *err_out) {
-    if (ptr == NULL || bytes == 0u) {
-        mb_sys_set_err(err_out, MB_SYS_ERR_INVALID);
-        return false;
-    }
+    if (!mb_sys_vm_range(ptr, bytes, err_out)) { return false; }
 #if MB_SYS_OS_POSIX
     errno = 0;
     if (mprotect(ptr, bytes, PROT_NONE) != 0) {
@@ -424,10 +441,7 @@ bool mb_sys_vm_protect_none(void *ptr, size_t bytes, MbSysErr *err_out) {
 }
 
 bool mb_sys_vm_protect_rw(void *ptr, size_t bytes, MbSysErr *err_out) {
-    if (ptr == NULL || bytes == 0u) {
-        mb_sys_set_err(err_out, MB_SYS_ERR_INVALID);
-        return false;
-    }
+    if (!mb_sys_vm_range(ptr, bytes, err_out)) { return false; }
 #if MB_SYS_OS_POSIX
     errno = 0;
     if (mprotect(ptr, bytes, PROT_READ | PROT_WRITE) != 0) {
@@ -455,10 +469,7 @@ bool mb_sys_vm_protect_rw(void *ptr, size_t bytes, MbSysErr *err_out) {
 }
 
 bool mb_sys_vm_release(void *ptr, size_t bytes, MbSysErr *err_out) {
-    if (ptr == NULL || bytes == 0u) {
-        mb_sys_set_err(err_out, MB_SYS_ERR_INVALID);
-        return false;
-    }
+    if (!mb_sys_vm_range(ptr, bytes, err_out)) { return false; }
 #if MB_SYS_OS_POSIX
     errno = 0;
     if (munmap(ptr, bytes) != 0) {
@@ -488,15 +499,7 @@ bool mb_sys_vm_release(void *ptr, size_t bytes, MbSysErr *err_out) {
  * ------------------------------------------------------------------------- */
 
 static uint32_t mb_sys_load_u32_acq(uint32_t *addr) {
-#if !defined(MBLAZE_SINGLE_THREAD_ATOMICS) && \
-    (defined(__GNUC__) || defined(__clang__)) && \
-    defined(__ATOMIC_ACQUIRE)
-    return __atomic_load_n(addr, __ATOMIC_ACQUIRE);
-#elif !defined(MBLAZE_SINGLE_THREAD_ATOMICS) && MB_SYS_OS_WINDOWS
-    return (uint32_t)InterlockedCompareExchange((volatile LONG *)addr, (LONG)0, (LONG)0);
-#else
-    return *addr;
-#endif
+    return mb_atomic_u32_load(mb_atomic_u32_from_ptr(addr), MB_ORD_ACQUIRE);
 }
 
 static bool mb_sys_addr_aligned_u32(const uint32_t *addr) {
@@ -549,64 +552,59 @@ MbSysWaitResult mb_sys_wait_u32(uint32_t *addr, uint32_t expected, uint64_t time
     mb_sys_cpu_pause();
     return MB_SYS_WAIT_TIMED_OUT;
 #elif MB_SYS_HAVE_DARWIN_SYNC_WAIT
-    if (timeout_ns == MB_SYS_WAIT_INFINITE) {
+    {
+        const bool timed = timeout_ns != MB_SYS_WAIT_INFINITE;
+        const uint64_t start_ns = timed ? mb_sys_mono_ns() : UINT64_C(0);
+        const uint64_t deadline_ns = (timeout_ns > UINT64_MAX - start_ns)
+            ? UINT64_MAX : start_ns + timeout_ns;
         for (;;) {
             int rc;
-            errno = 0;
-            rc = os_sync_wait_on_address(
-                (void *)addr,
-                (uint64_t)expected,
-                sizeof(uint32_t),
-                OS_SYNC_WAIT_ON_ADDRESS_NONE
-            );
-            if (rc >= 0) {
+            int error;
+            if (timed) {
+                uint64_t now_ns = mb_sys_mono_ns();
+                if (now_ns >= deadline_ns) {
+                    return (mb_sys_load_u32_acq(addr) != expected)
+                        ? MB_SYS_WAIT_WOKEN : MB_SYS_WAIT_TIMED_OUT;
+                }
+                errno = 0;
+                rc = os_sync_wait_on_address_with_timeout(
+                    (void *)addr, (uint64_t)expected, sizeof(uint32_t),
+                    OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME,
+                    deadline_ns - now_ns
+                );
+            } else {
+                errno = 0;
+                rc = os_sync_wait_on_address(
+                    (void *)addr, (uint64_t)expected, sizeof(uint32_t),
+                    OS_SYNC_WAIT_ON_ADDRESS_NONE
+                );
+            }
+            if (rc >= 0) { return MB_SYS_WAIT_WOKEN; }
+            error = errno;
+            if (error == ETIMEDOUT) { return MB_SYS_WAIT_TIMED_OUT; }
+            if (error != EINTR && error != EFAULT && error != ENOMEM) {
+                return MB_SYS_WAIT_INVALID;
+            }
+            if (mb_sys_load_u32_acq(addr) != expected) {
                 return MB_SYS_WAIT_WOKEN;
             }
-            if (errno == EINTR || errno == ENOMEM || errno == EFAULT) {
+            if (error == ENOMEM) {
+                /* Give the kernel up to 1 ms without extending a finite wait. */
+                struct timespec delay = { 0, 1000000L };
+                if (timed) {
+                    uint64_t now_ns = mb_sys_mono_ns();
+                    if (now_ns >= deadline_ns) { return MB_SYS_WAIT_TIMED_OUT; }
+                    if (deadline_ns - now_ns < (uint64_t)delay.tv_nsec) {
+                        delay.tv_nsec = (long)(deadline_ns - now_ns);
+                    }
+                }
+                if (nanosleep(&delay, NULL) != 0 && errno != EINTR) {
+                    return MB_SYS_WAIT_INVALID;
+                }
                 if (mb_sys_load_u32_acq(addr) != expected) {
                     return MB_SYS_WAIT_WOKEN;
                 }
-                continue;
             }
-            return MB_SYS_WAIT_INVALID;
-        }
-    } else {
-        uint64_t start_ns = mb_sys_mono_ns();
-        uint64_t deadline_ns = (timeout_ns > UINT64_MAX - start_ns)
-            ? UINT64_MAX
-            : (start_ns + timeout_ns);
-        for (;;) {
-            uint64_t now_ns = mb_sys_mono_ns();
-            uint64_t rem_ns;
-            int rc;
-            if (now_ns >= deadline_ns) {
-                return (mb_sys_load_u32_acq(addr) != expected)
-                    ? MB_SYS_WAIT_WOKEN
-                    : MB_SYS_WAIT_TIMED_OUT;
-            }
-            rem_ns = deadline_ns - now_ns;
-            errno = 0;
-            rc = os_sync_wait_on_address_with_timeout(
-                (void *)addr,
-                (uint64_t)expected,
-                sizeof(uint32_t),
-                OS_SYNC_WAIT_ON_ADDRESS_NONE,
-                OS_CLOCK_MACH_ABSOLUTE_TIME,
-                rem_ns
-            );
-            if (rc >= 0) {
-                return MB_SYS_WAIT_WOKEN;
-            }
-            if (errno == ETIMEDOUT) {
-                return MB_SYS_WAIT_TIMED_OUT;
-            }
-            if (errno == EINTR || errno == ENOMEM || errno == EFAULT) {
-                if (mb_sys_load_u32_acq(addr) != expected) {
-                    return MB_SYS_WAIT_WOKEN;
-                }
-                continue;
-            }
-            return MB_SYS_WAIT_INVALID;
         }
     }
 #elif MB_SYS_HAVE_LINUX_FUTEX
@@ -637,7 +635,7 @@ MbSysWaitResult mb_sys_wait_u32(uint32_t *addr, uint32_t expected, uint64_t time
         for (;;) {
             uint64_t now_ns = mb_sys_mono_ns();
             uint64_t rem_ns;
-            struct timespec ts;
+            MbSysFutexTime ts;
             long rc;
             if (now_ns >= deadline_ns) {
                 return (mb_sys_load_u32_acq(addr) != expected)
@@ -647,8 +645,8 @@ MbSysWaitResult mb_sys_wait_u32(uint32_t *addr, uint32_t expected, uint64_t time
             rem_ns = deadline_ns - now_ns;
             {
                 uint64_t secs = rem_ns / MB_SYS_NS_PER_SEC;
-                ts.tv_sec = (secs > (uint64_t)INT_MAX) ? (time_t)INT_MAX : (time_t)secs;
-                ts.tv_nsec = (long)(rem_ns % MB_SYS_NS_PER_SEC);
+                ts.seconds = (secs > (uint64_t)INT_MAX) ? (MbSysFutexSec)INT_MAX : (MbSysFutexSec)secs;
+                ts.nanoseconds = (MbSysFutexSec)(rem_ns % MB_SYS_NS_PER_SEC);
             }
             errno = 0;
             rc = syscall(SYS_futex, addr, FUTEX_WAIT_PRIVATE, expected, &ts, NULL, 0);
@@ -659,6 +657,9 @@ MbSysWaitResult mb_sys_wait_u32(uint32_t *addr, uint32_t expected, uint64_t time
                 return MB_SYS_WAIT_MISMATCH;
             }
             if (errno == ETIMEDOUT) {
+                if (rem_ns / MB_SYS_NS_PER_SEC > (uint64_t)INT_MAX) {
+                    continue;
+                }
                 return MB_SYS_WAIT_TIMED_OUT;
             }
             if (errno == EINTR) {
@@ -776,12 +777,18 @@ void mb_sys_wake_all_u32(uint32_t *addr) {
 
 #if MB_SYS_OS_POSIX
 static uint64_t mb_sys_sec_nsec_to_u64(int64_t sec_i, int64_t nsec_i) {
-    uint64_t sec = (sec_i > INT64_C(0)) ? (uint64_t)sec_i : UINT64_C(0);
     uint64_t nsec = (nsec_i > INT64_C(0)) ? (uint64_t)nsec_i : UINT64_C(0);
-    if (sec > (UINT64_MAX - nsec) / MB_SYS_NS_PER_SEC) {
-        return UINT64_MAX;
+    if (sec_i < 0) {
+        return UINT64_C(0);
     }
-    return sec * MB_SYS_NS_PER_SEC + nsec;
+    return mb_os_ns((uint64_t)sec_i, nsec);
+}
+
+static MbSysFileKind mb_sys_file_kind(mode_t mode) {
+    if (S_ISREG(mode)) { return MB_SYS_FILE_REGULAR; }
+    if (S_ISDIR(mode)) { return MB_SYS_FILE_DIR; }
+    if (S_ISLNK(mode)) { return MB_SYS_FILE_SYMLINK; }
+    return MB_SYS_FILE_OTHER;
 }
 
 static void mb_sys_fill_stat_posix(const struct stat *st, MbSysStat *out) {
@@ -789,15 +796,7 @@ static void mb_sys_fill_stat_posix(const struct stat *st, MbSysStat *out) {
     out->ino = (uint64_t)st->st_ino;
     out->dev = (uint64_t)st->st_dev;
     out->mode = (uint32_t)(st->st_mode & (mode_t)07777u);
-    if (S_ISREG(st->st_mode)) {
-        out->kind = MB_SYS_FILE_REGULAR;
-    } else if (S_ISDIR(st->st_mode)) {
-        out->kind = MB_SYS_FILE_DIR;
-    } else if (S_ISLNK(st->st_mode)) {
-        out->kind = MB_SYS_FILE_SYMLINK;
-    } else {
-        out->kind = MB_SYS_FILE_OTHER;
-    }
+    out->kind = mb_sys_file_kind(st->st_mode);
 #if defined(__APPLE__)
     out->mtime_ns = mb_sys_sec_nsec_to_u64((int64_t)st->st_mtimespec.tv_sec,
                                            (int64_t)st->st_mtimespec.tv_nsec);
@@ -809,31 +808,37 @@ static void mb_sys_fill_stat_posix(const struct stat *st, MbSysStat *out) {
 #endif
 
 #if MB_SYS_OS_WINDOWS
-static uint64_t mb_sys_filetime_to_unix_ns(FILETIME ft) {
-    uint64_t ticks = (((uint64_t)ft.dwHighDateTime) << 32u) | (uint64_t)ft.dwLowDateTime;
-    const uint64_t epoch_diff = UINT64_C(116444736000000000);
-    uint64_t delta;
-    if (ticks <= epoch_diff) {
-        return UINT64_C(0);
+static bool mb_sys_reparse_is_link(DWORD tag) {
+    return tag == IO_REPARSE_TAG_SYMLINK || tag == IO_REPARSE_TAG_MOUNT_POINT;
+}
+
+static bool mb_sys_query_info(HANDLE h, BY_HANDLE_FILE_INFORMATION *info) {
+    if (!GetFileInformationByHandle(h, info)) {
+        return false;
     }
-    delta = ticks - epoch_diff;
-    if (delta > UINT64_MAX / UINT64_C(100)) {
-        return UINT64_MAX;
+    if ((info->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
+        FILE_ATTRIBUTE_TAG_INFO tag;
+        if (!GetFileInformationByHandleEx(h, FileAttributeTagInfo, &tag, (DWORD)sizeof(tag))) {
+            return false;
+        }
+        if (!mb_sys_reparse_is_link(tag.ReparseTag)) {
+            info->dwFileAttributes &= ~(DWORD)FILE_ATTRIBUTE_REPARSE_POINT;
+        }
     }
-    return delta * UINT64_C(100);
+    return true;
 }
 
 static void mb_sys_fill_stat_win(const BY_HANDLE_FILE_INFORMATION *info, MbSysStat *out) {
     out->size = (((uint64_t)info->nFileSizeHigh) << 32u) | (uint64_t)info->nFileSizeLow;
-    out->mtime_ns = mb_sys_filetime_to_unix_ns(info->ftLastWriteTime);
+    out->mtime_ns = mb_os_filetime_to_unix_ns(info->ftLastWriteTime);
     out->ino = (((uint64_t)info->nFileIndexHigh) << 32u) | (uint64_t)info->nFileIndexLow;
     out->dev = (uint64_t)info->dwVolumeSerialNumber;
-    if ((info->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != (DWORD)0u) {
-        out->kind = MB_SYS_FILE_DIR;
-        out->mode = (uint32_t)0755u;
-    } else if ((info->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != (DWORD)0u) {
+    if ((info->dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != (DWORD)0u) {
         out->kind = MB_SYS_FILE_SYMLINK;
         out->mode = (uint32_t)0777u;
+    } else if ((info->dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != (DWORD)0u) {
+        out->kind = MB_SYS_FILE_DIR;
+        out->mode = (uint32_t)0755u;
     } else {
         out->kind = MB_SYS_FILE_REGULAR;
         out->mode = ((info->dwFileAttributes & FILE_ATTRIBUTE_READONLY) != (DWORD)0u)
@@ -850,7 +855,9 @@ int32_t mb_sys_open(const char *path, uint32_t flags, uint32_t mode, MbSysErr *e
         MB_SYS_O_EXCL | MB_SYS_O_CLOEXEC;
     uint32_t access = flags & MB_SYS_O_RDWR;
 
-    if (path == NULL || path[0] == '\0' || (flags & ~known_mask) != 0u || access == 0u) {
+    if (path == NULL || path[0] == '\0' || (flags & ~known_mask) != 0u || access == 0u ||
+        (access == MB_SYS_O_RDONLY && (flags & MB_SYS_O_TRUNC) != 0u) ||
+        ((flags & MB_SYS_O_EXCL) != 0u && (flags & MB_SYS_O_CREAT) == 0u)) {
         mb_sys_set_err(err_out, MB_SYS_ERR_INVALID);
         return -1;
     }
@@ -883,9 +890,22 @@ int32_t mb_sys_open(const char *path, uint32_t flags, uint32_t mode, MbSysErr *e
         }
 #if !defined(O_CLOEXEC)
         if ((flags & MB_SYS_O_CLOEXEC) != 0u) {
-            int cur_fd_flags = fcntl(fd, F_GETFD);
+            int cur_fd_flags;
+            int rc = -1;
+            do {
+                cur_fd_flags = fcntl(fd, F_GETFD);
+            } while (cur_fd_flags < 0 && errno == EINTR);
             if (cur_fd_flags >= 0) {
-                (void)fcntl(fd, F_SETFD, cur_fd_flags | FD_CLOEXEC);
+                do {
+                    rc = fcntl(fd, F_SETFD, cur_fd_flags | FD_CLOEXEC);
+                } while (rc < 0 && errno == EINTR);
+            }
+            if (rc < 0) {
+                int saved = errno;
+                (void)close(fd);
+                errno = saved;
+                mb_sys_set_err(err_out, mb_sys_errno_to_err(saved));
+                return -1;
             }
         }
 #endif
@@ -896,6 +916,8 @@ int32_t mb_sys_open(const char *path, uint32_t flags, uint32_t mode, MbSysErr *e
     {
         DWORD desired_access = 0u;
         DWORD creation = OPEN_EXISTING;
+        bool truncate_append = (flags & (MB_SYS_O_TRUNC | MB_SYS_O_APPEND)) ==
+                               (MB_SYS_O_TRUNC | MB_SYS_O_APPEND);
         int crt_flags = _O_BINARY;
         HANDLE h;
         int fd;
@@ -933,7 +955,7 @@ int32_t mb_sys_open(const char *path, uint32_t flags, uint32_t mode, MbSysErr *e
 
         h = CreateFileA(
             path,
-            desired_access,
+            truncate_append ? desired_access | GENERIC_WRITE : desired_access,
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             NULL,
             creation,
@@ -944,10 +966,25 @@ int32_t mb_sys_open(const char *path, uint32_t flags, uint32_t mode, MbSysErr *e
             mb_sys_set_err(err_out, mb_sys_winerr_to_err(GetLastError()));
             return -1;
         }
+        if (truncate_append) {
+            /* Truncation requires GENERIC_WRITE. Drop FILE_WRITE_DATA before
+             * exposing the descriptor so subsequent appends remain atomic.
+             * DUPLICATE_CLOSE_SOURCE closes h even if duplication fails. */
+            HANDLE append_handle;
+            HANDLE process = GetCurrentProcess();
+            if (!DuplicateHandle(process, h, process, &append_handle, desired_access | SYNCHRONIZE,
+                                 FALSE, DUPLICATE_CLOSE_SOURCE)) {
+                mb_sys_set_err(err_out, mb_sys_winerr_to_err(GetLastError()));
+                return -1;
+            }
+            h = append_handle;
+        }
         fd = _open_osfhandle((intptr_t)h, crt_flags);
         if (fd < 0) {
+            int saved = errno;
             (void)CloseHandle(h);
-            mb_sys_set_err(err_out, MB_SYS_ERR_IO);
+            errno = saved;
+            mb_sys_set_err(err_out, saved != 0 ? mb_sys_errno_to_err(saved) : MB_SYS_ERR_IO);
             return -1;
         }
         mb_sys_set_err(err_out, MB_SYS_OK);
@@ -966,6 +1003,7 @@ bool mb_sys_close(int32_t fd, MbSysErr *err_out) {
         return false;
     }
 #if MB_SYS_OS_POSIX
+    /* An interrupted close may already have released the descriptor. */
     errno = 0;
     if (close((int)fd) != 0) {
         mb_sys_set_err(err_out, mb_sys_errno_to_err(errno));
@@ -975,7 +1013,7 @@ bool mb_sys_close(int32_t fd, MbSysErr *err_out) {
     return true;
 #elif MB_SYS_OS_WINDOWS
     errno = 0;
-    if (_close((int)fd) != 0) {
+    if (mb_os_fd_close((int)fd) != 0) {
         mb_sys_set_err(err_out, mb_sys_errno_to_err(errno));
         return false;
     }
@@ -986,6 +1024,21 @@ bool mb_sys_close(int32_t fd, MbSysErr *err_out) {
     return false;
 #endif
 }
+
+#if MB_SYS_OS_WINDOWS
+static bool mb_sys_transfer_at(int fd, void *dst, const void *src, size_t len,
+                               uint64_t offset, size_t *count, MbSysErr *err_out) {
+    DWORD e = mb_os_transfer_at(fd, dst, src, len, offset, count);
+    if (e != ERROR_SUCCESS) {
+        SetLastError(e);
+        mb_sys_set_err(err_out, e == ERROR_NOT_SUPPORTED ? MB_SYS_ERR_UNSUPPORTED
+                                                        : mb_sys_winerr_to_err(e));
+        return false;
+    }
+    mb_sys_set_err(err_out, MB_SYS_OK);
+    return true;
+}
+#endif
 
 bool mb_sys_read(int32_t fd, void *buf, size_t len, size_t *nread_out, MbSysErr *err_out) {
     if (nread_out != NULL) {
@@ -1024,9 +1077,7 @@ bool mb_sys_read(int32_t fd, void *buf, size_t len, size_t *nread_out, MbSysErr 
 #elif MB_SYS_OS_WINDOWS
     {
         unsigned int req = (len > (size_t)INT_MAX) ? (unsigned int)INT_MAX : (unsigned int)len;
-        int n;
-        errno = 0;
-        n = _read((int)fd, buf, req);
+        int n = mb_os_fd_transfer((int)fd, buf, NULL, req);
         if (n < 0) {
             mb_sys_set_err(err_out, mb_sys_errno_to_err(errno));
             return false;
@@ -1080,9 +1131,7 @@ bool mb_sys_write(int32_t fd, const void *buf, size_t len, size_t *nwritten_out,
 #elif MB_SYS_OS_WINDOWS
     {
         unsigned int req = (len > (size_t)INT_MAX) ? (unsigned int)INT_MAX : (unsigned int)len;
-        int n;
-        errno = 0;
-        n = _write((int)fd, buf, req);
+        int n = mb_os_fd_transfer((int)fd, NULL, buf, req);
         if (n < 0) {
             mb_sys_set_err(err_out, mb_sys_errno_to_err(errno));
             return false;
@@ -1099,6 +1148,15 @@ bool mb_sys_write(int32_t fd, const void *buf, size_t len, size_t *nwritten_out,
 #endif
 }
 
+static bool mb_sys_offset_fits(uint64_t offset) {
+#if MB_SYS_OS_POSIX
+    if (sizeof(off_t) < sizeof(int64_t)) {
+        return offset <= (uint64_t)INT32_MAX;
+    }
+#endif
+    return offset <= (uint64_t)INT64_MAX;
+}
+
 bool mb_sys_pread(
     int32_t fd, void *buf, size_t len, uint64_t offset, size_t *nread_out, MbSysErr *err_out) {
     if (nread_out != NULL) {
@@ -1108,7 +1166,7 @@ bool mb_sys_pread(
         mb_sys_set_err(err_out, MB_SYS_ERR_BAD_FD);
         return false;
     }
-    if (offset > (uint64_t)INT64_MAX) {
+    if (!mb_sys_offset_fits(offset)) {
         mb_sys_set_err(err_out, MB_SYS_ERR_RANGE);
         return false;
     }
@@ -1139,37 +1197,7 @@ bool mb_sys_pread(
         return true;
     }
 #elif MB_SYS_OS_WINDOWS
-    {
-        intptr_t osf = _get_osfhandle((int)fd);
-        OVERLAPPED ov;
-        DWORD chunk;
-        DWORD got = 0u;
-        if (osf == (intptr_t)-1) {
-            mb_sys_set_err(err_out, MB_SYS_ERR_BAD_FD);
-            return false;
-        }
-        memset(&ov, 0, sizeof(ov));
-        ov.Offset = (DWORD)(offset & UINT64_C(0xFFFFFFFF));
-        ov.OffsetHigh = (DWORD)(offset >> 32u);
-        chunk = (len > (size_t)UINT32_MAX) ? (DWORD)UINT32_MAX : (DWORD)len;
-        if (!ReadFile((HANDLE)osf, buf, chunk, &got, &ov)) {
-            DWORD e = GetLastError();
-            if (e == ERROR_HANDLE_EOF) {
-                if (nread_out != NULL) {
-                    *nread_out = 0u;
-                }
-                mb_sys_set_err(err_out, MB_SYS_OK);
-                return true;
-            }
-            mb_sys_set_err(err_out, mb_sys_winerr_to_err(e));
-            return false;
-        }
-        if (nread_out != NULL) {
-            *nread_out = (size_t)got;
-        }
-        mb_sys_set_err(err_out, MB_SYS_OK);
-        return true;
-    }
+    return mb_sys_transfer_at((int)fd, buf, NULL, len, offset, nread_out, err_out);
 #else
     mb_sys_set_err(err_out, MB_SYS_ERR_UNSUPPORTED);
     return false;
@@ -1185,7 +1213,7 @@ bool mb_sys_pwrite(
         mb_sys_set_err(err_out, MB_SYS_ERR_BAD_FD);
         return false;
     }
-    if (offset > (uint64_t)INT64_MAX) {
+    if (!mb_sys_offset_fits(offset)) {
         mb_sys_set_err(err_out, MB_SYS_ERR_RANGE);
         return false;
     }
@@ -1216,29 +1244,7 @@ bool mb_sys_pwrite(
         return true;
     }
 #elif MB_SYS_OS_WINDOWS
-    {
-        intptr_t osf = _get_osfhandle((int)fd);
-        OVERLAPPED ov;
-        DWORD chunk;
-        DWORD wrote = 0u;
-        if (osf == (intptr_t)-1) {
-            mb_sys_set_err(err_out, MB_SYS_ERR_BAD_FD);
-            return false;
-        }
-        memset(&ov, 0, sizeof(ov));
-        ov.Offset = (DWORD)(offset & UINT64_C(0xFFFFFFFF));
-        ov.OffsetHigh = (DWORD)(offset >> 32u);
-        chunk = (len > (size_t)UINT32_MAX) ? (DWORD)UINT32_MAX : (DWORD)len;
-        if (!WriteFile((HANDLE)osf, buf, chunk, &wrote, &ov)) {
-            mb_sys_set_err(err_out, mb_sys_winerr_to_err(GetLastError()));
-            return false;
-        }
-        if (nwritten_out != NULL) {
-            *nwritten_out = (size_t)wrote;
-        }
-        mb_sys_set_err(err_out, MB_SYS_OK);
-        return true;
-    }
+    return mb_sys_transfer_at((int)fd, NULL, buf, len, offset, nwritten_out, err_out);
 #else
     mb_sys_set_err(err_out, MB_SYS_ERR_UNSUPPORTED);
     return false;
@@ -1260,8 +1266,11 @@ bool mb_sys_fstat(int32_t fd, MbSysStat *out, MbSysErr *err_out) {
 #if MB_SYS_OS_POSIX
     {
         struct stat st;
-        errno = 0;
-        if (fstat((int)fd, &st) != 0) {
+        int rc;
+        do {
+            rc = fstat((int)fd, &st);
+        } while (rc != 0 && errno == EINTR);
+        if (rc != 0) {
             mb_sys_set_err(err_out, mb_sys_errno_to_err(errno));
             return false;
         }
@@ -1271,13 +1280,13 @@ bool mb_sys_fstat(int32_t fd, MbSysStat *out, MbSysErr *err_out) {
     }
 #elif MB_SYS_OS_WINDOWS
     {
-        intptr_t osf = _get_osfhandle((int)fd);
+        intptr_t osf = mb_os_fd_handle((int)fd);
         BY_HANDLE_FILE_INFORMATION info;
         if (osf == (intptr_t)-1) {
             mb_sys_set_err(err_out, MB_SYS_ERR_BAD_FD);
             return false;
         }
-        if (!GetFileInformationByHandle((HANDLE)osf, &info)) {
+        if (!mb_sys_query_info((HANDLE)osf, &info)) {
             mb_sys_set_err(err_out, mb_sys_winerr_to_err(GetLastError()));
             return false;
         }
@@ -1302,8 +1311,11 @@ bool mb_sys_stat(const char *path, MbSysStat *out, MbSysErr *err_out) {
 #if MB_SYS_OS_POSIX
     {
         struct stat st;
-        errno = 0;
-        if (stat(path, &st) != 0) {
+        int rc;
+        do {
+            rc = stat(path, &st);
+        } while (rc != 0 && errno == EINTR);
+        if (rc != 0) {
             mb_sys_set_err(err_out, mb_sys_errno_to_err(errno));
             return false;
         }
@@ -1327,13 +1339,17 @@ bool mb_sys_stat(const char *path, MbSysStat *out, MbSysErr *err_out) {
             mb_sys_set_err(err_out, mb_sys_winerr_to_err(GetLastError()));
             return false;
         }
-        if (!GetFileInformationByHandle(h, &info)) {
+        if (!mb_sys_query_info(h, &info)) {
             DWORD e = GetLastError();
             (void)CloseHandle(h);
+            SetLastError(e);
             mb_sys_set_err(err_out, mb_sys_winerr_to_err(e));
             return false;
         }
-        (void)CloseHandle(h);
+        if (!CloseHandle(h)) {
+            mb_sys_set_err(err_out, mb_sys_winerr_to_err(GetLastError()));
+            return false;
+        }
         mb_sys_fill_stat_win(&info, out);
         mb_sys_set_err(err_out, MB_SYS_OK);
         return true;
@@ -1365,7 +1381,7 @@ bool mb_sys_fsync(int32_t fd, MbSysErr *err_out) {
     }
 #elif MB_SYS_OS_WINDOWS
     {
-        intptr_t osf = _get_osfhandle((int)fd);
+        intptr_t osf = mb_os_fd_handle((int)fd);
         if (osf == (intptr_t)-1) {
             mb_sys_set_err(err_out, MB_SYS_ERR_BAD_FD);
             return false;
@@ -1531,13 +1547,16 @@ static bool mb_sys_dir_list_push(MbSysDirList *list, const char *name, MbSysFile
     char *copy;
 
     if (list->len == list->cap) {
-        size_t new_cap = (list->cap == 0u) ? 16u : (list->cap * 2u);
+        size_t new_cap;
         MbSysDirEntry *grown;
-        if (list->cap > SIZE_MAX / 2u || new_cap > SIZE_MAX / sizeof(MbSysDirEntry)) {
+        if (list->cap > SIZE_MAX / sizeof(MbSysDirEntry) / 2u) {
+            errno = ERANGE;
             return false;
         }
+        new_cap = (list->cap == 0u) ? 16u : (list->cap * 2u);
         grown = (MbSysDirEntry *)realloc(list->entries, new_cap * sizeof(MbSysDirEntry));
         if (grown == NULL) {
+            errno = ENOMEM;
             return false;
         }
         list->entries = grown;
@@ -1545,8 +1564,13 @@ static bool mb_sys_dir_list_push(MbSysDirList *list, const char *name, MbSysFile
     }
 
     name_len = strlen(name);
+    if (name_len == SIZE_MAX) {
+        errno = ERANGE;
+        return false;
+    }
     copy = (char *)malloc(name_len + 1u);
     if (copy == NULL) {
+        errno = ENOMEM;
         return false;
     }
     memcpy(copy, name, name_len + 1u);
@@ -1595,13 +1619,10 @@ bool mb_sys_readdir_sorted(const char *path, MbSysDirList *out, MbSysErr *err_ou
 #if MB_SYS_OS_POSIX
     {
         DIR *dir_handle;
-        size_t base_len = strlen(path);
-        bool needs_sep = (base_len > 0u && path[base_len - 1u] != '/');
-        char *scratch = NULL;
-        size_t scratch_cap = 0u;
-
-        errno = 0;
-        dir_handle = opendir(path);
+        int saved = 0;
+        do {
+            dir_handle = opendir(path);
+        } while (dir_handle == NULL && errno == EINTR);
         if (dir_handle == NULL) {
             mb_sys_set_err(err_out, mb_sys_errno_to_err(errno));
             return false;
@@ -1609,82 +1630,43 @@ bool mb_sys_readdir_sorted(const char *path, MbSysDirList *out, MbSysErr *err_ou
 
         for (;;) {
             struct dirent *de;
-            size_t name_len;
-            size_t needed;
             struct stat st;
-            MbSysFileKind kind = MB_SYS_FILE_UNKNOWN;
+            int rc;
 
-            errno = 0;
-            de = readdir(dir_handle);
+            do {
+                errno = 0;
+                de = readdir(dir_handle);
+            } while (de == NULL && errno == EINTR);
             if (de == NULL) {
-                if (errno != 0) {
-                    int saved = errno;
-                    free(scratch);
-                    (void)closedir(dir_handle);
-                    mb_sys_dir_list_free(&list);
-                    mb_sys_set_err(err_out, mb_sys_errno_to_err(saved));
-                    return false;
-                }
+                saved = errno;
                 break;
             }
             if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) {
                 continue;
             }
 
-            name_len = strlen(de->d_name);
-            if (name_len > SIZE_MAX - base_len - 2u) {
-                free(scratch);
-                (void)closedir(dir_handle);
-                mb_sys_dir_list_free(&list);
-                mb_sys_set_err(err_out, MB_SYS_ERR_RANGE);
-                return false;
-            }
-            needed = base_len + (needs_sep ? 1u : 0u) + name_len + 1u;
-            if (needed > scratch_cap) {
-                size_t next_cap = needed < 256u ? 256u : needed;
-                char *grown = (char *)realloc(scratch, next_cap);
-                if (grown == NULL) {
-                    free(scratch);
-                    (void)closedir(dir_handle);
-                    mb_sys_dir_list_free(&list);
-                    mb_sys_set_err(err_out, MB_SYS_ERR_NO_MEM);
-                    return false;
-                }
-                scratch = grown;
-                scratch_cap = next_cap;
-            }
-
-            memcpy(scratch, path, base_len);
-            if (needs_sep) {
-                scratch[base_len] = '/';
-                memcpy(scratch + base_len + 1u, de->d_name, name_len + 1u);
-            } else {
-                memcpy(scratch + base_len, de->d_name, name_len + 1u);
-            }
-
-            if (lstat(scratch, &st) == 0) {
-                if (S_ISREG(st.st_mode)) {
-                    kind = MB_SYS_FILE_REGULAR;
-                } else if (S_ISDIR(st.st_mode)) {
-                    kind = MB_SYS_FILE_DIR;
-                } else if (S_ISLNK(st.st_mode)) {
-                    kind = MB_SYS_FILE_SYMLINK;
-                } else {
-                    kind = MB_SYS_FILE_OTHER;
-                }
-            }
-
-            if (!mb_sys_dir_list_push(&list, de->d_name, kind)) {
-                free(scratch);
-                (void)closedir(dir_handle);
-                mb_sys_dir_list_free(&list);
-                mb_sys_set_err(err_out, MB_SYS_ERR_NO_MEM);
-                return false;
+            /* Stay relative to the opened directory, even if it was renamed. */
+            do {
+                rc = fstatat(dirfd(dir_handle), de->d_name, &st, AT_SYMLINK_NOFOLLOW);
+            } while (rc != 0 && errno == EINTR);
+            if (rc != 0 && errno == ENOENT) continue;
+            /* Read permission can expose names without search permission. */
+            if (!mb_sys_dir_list_push(&list, de->d_name,
+                                      rc == 0 ? mb_sys_file_kind(st.st_mode) : MB_SYS_FILE_UNKNOWN)) {
+                saved = errno;
+                break;
             }
         }
 
-        free(scratch);
-        (void)closedir(dir_handle);
+        if (closedir(dir_handle) != 0 && saved == 0) {
+            saved = errno;
+        }
+        if (saved != 0) {
+            mb_sys_dir_list_free(&list);
+            errno = saved;
+            mb_sys_set_err(err_out, mb_sys_errno_to_err(saved));
+            return false;
+        }
     }
 #elif MB_SYS_OS_WINDOWS
     {
@@ -1695,6 +1677,10 @@ bool mb_sys_readdir_sorted(const char *path, MbSysDirList *out, MbSysErr *err_ou
         HANDLE h;
         DWORD e;
 
+        /* "C:*" lists the drive-relative cwd, "C:\\*" lists the root. */
+        if (base_len == 2u && path[1] == ':') {
+            needs_sep = false;
+        }
         if (base_len > SIZE_MAX - 3u) {
             mb_sys_set_err(err_out, MB_SYS_ERR_RANGE);
             return false;
@@ -1720,10 +1706,20 @@ bool mb_sys_readdir_sorted(const char *path, MbSysDirList *out, MbSysErr *err_ou
         free(pattern);
         if (h == INVALID_HANDLE_VALUE) {
             if (e == ERROR_FILE_NOT_FOUND) {
+                DWORD attributes = GetFileAttributesA(path);
+                if (attributes == INVALID_FILE_ATTRIBUTES) {
+                    mb_sys_set_err(err_out, mb_sys_winerr_to_err(GetLastError()));
+                    return false;
+                }
+                if ((attributes & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
+                    mb_sys_set_err(err_out, MB_SYS_ERR_NOT_DIR);
+                    return false;
+                }
                 *out = list;
                 mb_sys_set_err(err_out, MB_SYS_OK);
                 return true;
             }
+            SetLastError(e);
             mb_sys_set_err(err_out, mb_sys_winerr_to_err(e));
             return false;
         }
@@ -1732,24 +1728,28 @@ bool mb_sys_readdir_sorted(const char *path, MbSysDirList *out, MbSysErr *err_ou
             if (strcmp(fd.cFileName, ".") != 0 && strcmp(fd.cFileName, "..") != 0) {
                 MbSysFileKind kind = MB_SYS_FILE_REGULAR;
                 if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != (DWORD)0u &&
-                    (fd.dwReserved0 == IO_REPARSE_TAG_SYMLINK ||
-                     fd.dwReserved0 == IO_REPARSE_TAG_MOUNT_POINT)) {
+                    mb_sys_reparse_is_link(fd.dwReserved0)) {
                     kind = MB_SYS_FILE_SYMLINK;
                 } else if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != (DWORD)0u) {
                     kind = MB_SYS_FILE_DIR;
                 }
                 if (!mb_sys_dir_list_push(&list, fd.cFileName, kind)) {
+                    int saved = errno;
                     (void)FindClose(h);
                     mb_sys_dir_list_free(&list);
-                    mb_sys_set_err(err_out, MB_SYS_ERR_NO_MEM);
+                    errno = saved;
+                    mb_sys_set_err(err_out, mb_sys_errno_to_err(saved));
                     return false;
                 }
             }
         } while (FindNextFileA(h, &fd) != 0);
         e = GetLastError();
-        (void)FindClose(h);
+        if (!FindClose(h) && e == ERROR_NO_MORE_FILES) {
+            e = GetLastError();
+        }
         if (e != ERROR_NO_MORE_FILES) {
             mb_sys_dir_list_free(&list);
+            SetLastError(e);
             mb_sys_set_err(err_out, mb_sys_winerr_to_err(e));
             return false;
         }
@@ -1787,21 +1787,14 @@ uint64_t mb_sys_mono_ns(void) {
             QueryPerformanceFrequency(&freq) &&
             counter.QuadPart >= 0 &&
             freq.QuadPart > 0) {
-            uint64_t c = (uint64_t)counter.QuadPart;
-            uint64_t f = (uint64_t)freq.QuadPart;
-            uint64_t sec = c / f;
-            uint64_t rem = c % f;
-            uint64_t rem_ns = (rem <= UINT64_MAX / MB_SYS_NS_PER_SEC)
-                ? ((rem * MB_SYS_NS_PER_SEC) / f)
-                : ((rem / f) * MB_SYS_NS_PER_SEC);
-            return sec * MB_SYS_NS_PER_SEC + rem_ns;
+            return mb_os_ticks_ns((uint64_t)counter.QuadPart, (uint64_t)freq.QuadPart);
         }
     }
 #endif
     {
         clock_t c = clock();
-        if (c > (clock_t)0) {
-            return ((uint64_t)c * MB_SYS_NS_PER_SEC) / (uint64_t)CLOCKS_PER_SEC;
+        if (c != (clock_t)-1 && c > (clock_t)0) {
+            return mb_os_ticks_ns((uint64_t)c, (uint64_t)CLOCKS_PER_SEC);
         }
         return UINT64_C(0);
     }
@@ -1819,13 +1812,13 @@ uint64_t mb_sys_wall_ns(void) {
     {
         FILETIME ft;
         GetSystemTimeAsFileTime(&ft);
-        return mb_sys_filetime_to_unix_ns(ft);
+        return mb_os_filetime_to_unix_ns(ft);
     }
 #endif
     {
         time_t t = time(NULL);
-        if (t > (time_t)0) {
-            return (uint64_t)t * MB_SYS_NS_PER_SEC;
+        if (t != (time_t)-1 && t > (time_t)0) {
+            return mb_os_ns((uint64_t)t, UINT64_C(0));
         }
         return UINT64_C(0);
     }
@@ -1840,23 +1833,22 @@ bool mb_sys_sleep_ns(uint64_t ns, MbSysErr *err_out) {
     {
         struct timespec req;
         struct timespec rem;
-        uint64_t secs = ns / MB_SYS_NS_PER_SEC;
-        uint64_t nsecs = ns % MB_SYS_NS_PER_SEC;
-        req.tv_sec = (secs > (uint64_t)INT_MAX) ? (time_t)INT_MAX : (time_t)secs;
-        req.tv_nsec = (long)nsecs;
-        for (;;) {
-            errno = 0;
-            if (nanosleep(&req, &rem) == 0) {
-                mb_sys_set_err(err_out, MB_SYS_OK);
-                return true;
-            }
-            if (errno == EINTR) {
+        const uint64_t limit = (uint64_t)INT_MAX * MB_SYS_NS_PER_SEC;
+        while (ns != UINT64_C(0)) {
+            uint64_t step = ns > limit ? limit : ns;
+            req.tv_sec = (time_t)(step / MB_SYS_NS_PER_SEC);
+            req.tv_nsec = (long)(step % MB_SYS_NS_PER_SEC);
+            while (nanosleep(&req, &rem) != 0) {
+                if (errno != EINTR) {
+                    mb_sys_set_err(err_out, mb_sys_errno_to_err(errno));
+                    return false;
+                }
                 req = rem;
-                continue;
             }
-            mb_sys_set_err(err_out, mb_sys_errno_to_err(errno));
-            return false;
+            ns -= step;
         }
+        mb_sys_set_err(err_out, MB_SYS_OK);
+        return true;
     }
 #elif MB_SYS_OS_WINDOWS
     {
@@ -1880,17 +1872,25 @@ bool mb_sys_sleep_ns(uint64_t ns, MbSysErr *err_out) {
 
 /* Deterministic SplitMix64 entropy override for reproducible bootstrap builds. */
 void mb_sys_entropy_set_deterministic(bool enabled, uint64_t seed) {
+    mb_sys_lock_state();
     mb_sys_state.entropy_deterministic = enabled;
     mb_sys_state.entropy_state = seed;
+    mb_sys_unlock_state();
 }
 
 bool mb_sys_entropy_is_deterministic(void) {
-    return mb_sys_state.entropy_deterministic;
+    bool enabled;
+    mb_sys_lock_state();
+    enabled = mb_sys_state.entropy_deterministic;
+    mb_sys_unlock_state();
+    return enabled;
 }
+
+#define MB_SYS_SPLITMIX_STEP UINT64_C(0x9E3779B97F4A7C15)
 
 static uint64_t mb_sys_splitmix64_next(uint64_t *state) {
     uint64_t z;
-    *state += UINT64_C(0x9E3779B97F4A7C15);
+    *state += MB_SYS_SPLITMIX_STEP;
     z = *state;
     z = (z ^ (z >> 30u)) * UINT64_C(0xBF58476D1CE4E5B9);
     z = (z ^ (z >> 27u)) * UINT64_C(0x94D049BB133111EB);
@@ -1899,37 +1899,24 @@ static uint64_t mb_sys_splitmix64_next(uint64_t *state) {
 
 #if MB_SYS_OS_POSIX && !defined(__APPLE__)
 static bool mb_sys_fill_urandom(uint8_t *dst, size_t len, MbSysErr *err_out) {
-    int oflags = O_RDONLY;
-    int fd;
+    int32_t fd = mb_sys_open("/dev/urandom", MB_SYS_O_RDONLY | MB_SYS_O_CLOEXEC, 0u, err_out);
     size_t done = 0u;
-#if defined(O_CLOEXEC)
-    oflags |= O_CLOEXEC;
-#endif
-    do {
-        errno = 0;
-        fd = open("/dev/urandom", oflags);
-    } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
-        mb_sys_set_err(err_out, mb_sys_errno_to_err(errno));
         return false;
     }
     while (done < len) {
-        ssize_t n;
-        do {
-            errno = 0;
-            n = read(fd, dst + done, len - done);
-        } while (n < 0 && errno == EINTR);
-        if (n <= 0) {
-            int saved = (n < 0) ? errno : EIO;
-            (void)close(fd);
-            mb_sys_set_err(err_out, mb_sys_errno_to_err(saved));
+        size_t n;
+        bool read_ok = mb_sys_read(fd, dst + done, len - done, &n, err_out);
+        if (!read_ok || n == 0u) {
+            int saved = read_ok ? EIO : errno;
+            (void)mb_sys_close(fd, NULL);
+            if (read_ok) { mb_sys_set_err(err_out, MB_SYS_ERR_IO); }
+            errno = saved;
             return false;
         }
-        done += (size_t)n;
+        done += n;
     }
-    (void)close(fd);
-    mb_sys_set_err(err_out, MB_SYS_OK);
-    return true;
+    return mb_sys_close(fd, err_out);
 }
 #endif
 
@@ -1945,10 +1932,16 @@ bool mb_sys_getentropy(void *buf, size_t len, MbSysErr *err_out) {
         return false;
     }
 
+    mb_sys_lock_state();
     if (mb_sys_state.entropy_deterministic) {
+        /* Reserve whole words, including the discarded tail of the last one. */
+        uint64_t state = mb_sys_state.entropy_state;
+        uint64_t words = (uint64_t)((len - 1u) / 8u) + UINT64_C(1);
         size_t offset = 0u;
+        mb_sys_state.entropy_state += words * MB_SYS_SPLITMIX_STEP;
+        mb_sys_unlock_state();
         while (offset < len) {
-            uint64_t word = mb_sys_splitmix64_next(&mb_sys_state.entropy_state);
+            uint64_t word = mb_sys_splitmix64_next(&state);
             size_t j;
             for (j = 0u; j < 8u && offset < len; ++j, ++offset) {
                 dst[offset] = (uint8_t)((word >> (j * 8u)) & UINT64_C(0xFF));
@@ -1957,14 +1950,18 @@ bool mb_sys_getentropy(void *buf, size_t len, MbSysErr *err_out) {
         mb_sys_set_err(err_out, MB_SYS_OK);
         return true;
     }
+    mb_sys_unlock_state();
 
 #if defined(__APPLE__)
     {
         size_t offset = 0u;
         while (offset < len) {
             size_t chunk = (len - offset > 256u) ? 256u : (len - offset);
-            errno = 0;
-            if (getentropy(dst + offset, chunk) != 0) {
+            int rc;
+            do {
+                rc = getentropy(dst + offset, chunk);
+            } while (rc != 0 && errno == EINTR);
+            if (rc != 0) {
                 mb_sys_set_err(err_out, mb_sys_errno_to_err(errno));
                 return false;
             }
@@ -2005,8 +2002,8 @@ bool mb_sys_getentropy(void *buf, size_t len, MbSysErr *err_out) {
     {
         size_t offset = 0u;
         while (offset < len) {
-            ULONG chunk = (len - offset > (size_t)ULONG_MAX)
-                ? ULONG_MAX
+            ULONG chunk = (len - offset > (size_t)INT_MAX)
+                ? (ULONG)INT_MAX
                 : (ULONG)(len - offset);
             NTSTATUS st = BCryptGenRandom(
                 NULL,
@@ -2086,35 +2083,33 @@ uint64_t mb_sys_rss_bytes(void) {
     }
 #elif defined(__linux__)
     {
-        int oflags = O_RDONLY;
-        int fd;
+        int32_t fd = mb_sys_open("/proc/self/statm", MB_SYS_O_RDONLY | MB_SYS_O_CLOEXEC, 0u, NULL);
         struct rusage ru;
-#if defined(O_CLOEXEC)
-        oflags |= O_CLOEXEC;
-#endif
-        fd = open("/proc/self/statm", oflags);
         if (fd >= 0) {
             char buf[128];
-            ssize_t n = read(fd, buf, sizeof(buf) - 1u);
-            (void)close(fd);
-            if (n > 0) {
+            size_t total_len;
+            bool read_ok = mb_sys_read(fd, buf, sizeof(buf), &total_len, NULL);
+            int saved = errno;
+            (void)mb_sys_close(fd, NULL);
+            if (!read_ok) { errno = saved; }
+            if (read_ok && total_len != 0u) {
                 size_t i = 0u;
-                size_t total_len = (size_t)n;
                 uint64_t pages = UINT64_C(0);
                 bool parsed = false;
-                buf[total_len] = '\0';
                 /* Skip first field (VmSize), parse second field (VmRSS in pages). */
                 while (i < total_len && buf[i] != ' ' && buf[i] != '\t') { ++i; }
                 while (i < total_len && (buf[i] == ' ' || buf[i] == '\t')) { ++i; }
                 while (i < total_len && buf[i] >= '0' && buf[i] <= '9') {
                     uint64_t digit = (uint64_t)(buf[i] - '0');
-                    if (pages <= (UINT64_MAX - digit) / UINT64_C(10)) {
-                        pages = pages * UINT64_C(10) + digit;
-                        parsed = true;
+                    if (pages > (UINT64_MAX - digit) / UINT64_C(10)) {
+                        parsed = false;
+                        break;
                     }
+                    pages = pages * UINT64_C(10) + digit;
+                    parsed = true;
                     ++i;
                 }
-                if (parsed) {
+                if (parsed && i < total_len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\n')) {
                     uint64_t ps = (uint64_t)mb_sys_page_size();
                     if (pages <= UINT64_MAX / ps) {
                         return pages * ps;
@@ -2124,7 +2119,8 @@ uint64_t mb_sys_rss_bytes(void) {
         }
         if (getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0L) {
             /* Linux reports ru_maxrss in KiB. */
-            return (uint64_t)ru.ru_maxrss * UINT64_C(1024);
+            uint64_t kib = (uint64_t)ru.ru_maxrss;
+            return kib > UINT64_MAX / UINT64_C(1024) ? UINT64_MAX : kib * UINT64_C(1024);
         }
         return UINT64_C(0);
     }
@@ -2132,7 +2128,8 @@ uint64_t mb_sys_rss_bytes(void) {
     {
         struct rusage ru;
         if (getrusage(RUSAGE_SELF, &ru) == 0 && ru.ru_maxrss > 0L) {
-            return (uint64_t)ru.ru_maxrss * UINT64_C(1024);
+            uint64_t kib = (uint64_t)ru.ru_maxrss;
+            return kib > UINT64_MAX / UINT64_C(1024) ? UINT64_MAX : kib * UINT64_C(1024);
         }
         return UINT64_C(0);
     }

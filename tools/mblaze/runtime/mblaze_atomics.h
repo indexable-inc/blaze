@@ -2,14 +2,12 @@
 #define MBLAZE_ATOMICS_H
 
 /*
- * mblaze_atomics.h — Pure ISO C99 atomic types & operations for mblaze Stage-0/Stage-1.
+ * mblaze_atomics.h — Scalar atomics with the Stage-0 public C layout.
  *
- * Dual-mode C99 implementation (zero C11 <stdatomic.h> dependency):
- *   - Hardware mode (MBLAZE_ATOMICS_HW == 1): uses GCC/Clang __atomic_* builtins when
- *     MBLAZE_SINGLE_THREAD_ATOMICS is NOT defined and __STDC_NO_ATOMICS__ is NOT defined.
- *   - Single-threaded deterministic ISO C99 mode (MBLAZE_ATOMICS_HW == 0): active when
- *     MBLAZE_SINGLE_THREAD_ATOMICS or __STDC_NO_ATOMICS__ is defined, or on non-GNU/Clang
- *     ISO C99 compilers (TinyCC, CompCert, MSVC).
+ * Prefer native GCC/Clang operations. MSVC serializes through a shared
+ * lock. Portable C11 uses atomic fields directly and requires compatible
+ * scalar representations for the raw pointer API.
+ * MBLAZE_SINGLE_THREAD_ATOMICS selects deterministic plain C99 operations.
  *
  * Covers all 12 core::sync::atomic types:
  *   MbAtomicBool, MbAtomicU8, MbAtomicU16, MbAtomicU32, MbAtomicU64,
@@ -20,19 +18,39 @@
  * Co-includable standalone OR after mblaze_rt.h / mblaze_core.h with zero duplicate symbols.
  */
 
+#include "mblaze_sys_state.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
-#if !defined(MBLAZE_SINGLE_THREAD_ATOMICS) && \
-    !defined(__STDC_NO_ATOMICS__) && \
-    (defined(__GNUC__) || defined(__clang__)) && \
-    defined(__ATOMIC_SEQ_CST)
+#if !defined(MBLAZE_SINGLE_THREAD_ATOMICS) && defined(__ATOMIC_SEQ_CST) && \
+    (defined(__GNUC__) || defined(__clang__))
+#define MBLAZE_ATOMICS_GNU 1
+#define MBLAZE_ATOMICS_HW 1
+#elif !defined(MBLAZE_SINGLE_THREAD_ATOMICS) && defined(_MSC_VER)
+#define MBLAZE_ATOMICS_HW 1
+/* Coalesced across all translation units of the executable. */
+__declspec(selectany) volatile long mb_atomic_msvc_lock = 0;
+static inline void mb_atom_lock(void) {
+    while (_InterlockedExchange(&mb_atomic_msvc_lock, 1L) != 0L) { }
+}
+static inline void mb_atom_unlock(void) {
+    (void)_InterlockedExchange(&mb_atomic_msvc_lock, 0L);
+}
+#elif !defined(MBLAZE_SINGLE_THREAD_ATOMICS) && !defined(__STDC_NO_ATOMICS__) && \
+      defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#include <stdatomic.h>
+#define MBLAZE_ATOMICS_C11 1
 #define MBLAZE_ATOMICS_HW 1
 #else
 #define MBLAZE_ATOMICS_HW 0
+static inline void mb_atom_lock(void) { }
+static inline void mb_atom_unlock(void) { }
 #endif
 
 #ifndef MB_DEF_ORDERING
@@ -76,6 +94,8 @@ static inline uint16_t mb_atom_i16_to_u16(int16_t value) {
     memcpy(&bits, &value, sizeof(bits));
     return bits;
 }
+
+typedef char MbAtomicWordSizeCheck[sizeof(ptrdiff_t) == sizeof(size_t) ? 1 : -1];
 
 static inline ptrdiff_t mb_atom_usize_to_isize(size_t bits) {
     ptrdiff_t value;
@@ -140,7 +160,7 @@ static inline void mb_atom_check_store(MbOrdering ord) {
     }
 }
 
-#if MBLAZE_ATOMICS_HW
+#if defined(MBLAZE_ATOMICS_GNU)
 static inline int mb_atom_mo_rmw(MbOrdering ord) {
     static const int orders[] = {
         __ATOMIC_RELAXED, __ATOMIC_ACQUIRE, __ATOMIC_RELEASE, __ATOMIC_ACQ_REL, __ATOMIC_SEQ_CST
@@ -159,14 +179,6 @@ static inline int mb_atom_mo_store(MbOrdering ord) {
     return mb_atom_mo_rmw(ord);
 }
 
-/* Only internal RMW retry loops derive a failure order from success.
- * A failed attempt does not perform a store and cannot release. */
-static inline int mb_atom_mo_retry(int success) {
-    if (success == __ATOMIC_RELEASE) { return __ATOMIC_RELAXED; }
-    if (success == __ATOMIC_ACQ_REL) { return __ATOMIC_ACQUIRE; }
-    return success;
-}
-
 /* The C builtins require failure ordering no stronger than success.
  * Rust permits stronger failure loads, so strengthen success as needed. */
 static inline int mb_atom_mo_cas_success(MbOrdering success, MbOrdering failure) {
@@ -179,28 +191,39 @@ static inline int mb_atom_mo_cas_success(MbOrdering success, MbOrdering failure)
     }
     return s;
 }
-#endif /* MBLAZE_ATOMICS_HW */
+#endif /* MBLAZE_ATOMICS_GNU */
 
 /* -------------------------------------------------------------------------
  * Atomic struct types & CAS Result<T, T> types
  * ------------------------------------------------------------------------- */
 
+#if defined(MBLAZE_ATOMICS_C11)
+#define MB_ATOM_STORAGE(T) _Atomic(T)
+#define MB_ATOM_INIT(p, v) atomic_init(p, v)
+#define MB_ATOM_CHECK_SIZE(T) \
+    _Static_assert(sizeof(_Atomic(T)) == sizeof(T), "atomic storage must fit its scalar");
+#else
+#define MB_ATOM_STORAGE(T) T
+#define MB_ATOM_INIT(p, v) (*(p) = (v))
+#define MB_ATOM_CHECK_SIZE(T)
+#endif
+
 #ifndef MB_DEF_ATOMIC_CORE_TYPES
 #define MB_DEF_ATOMIC_CORE_TYPES
-typedef struct MbAtomicBool { bool val; } MbAtomicBool;
-typedef struct MbAtomicU8 { uint8_t val; } MbAtomicU8;
-typedef struct MbAtomicU32 { uint32_t val; } MbAtomicU32;
-typedef struct MbAtomicU64 { uint64_t val; } MbAtomicU64;
-typedef struct MbAtomicUsize { size_t val; } MbAtomicUsize;
-typedef struct MbAtomicIsize { ptrdiff_t val; } MbAtomicIsize;
+typedef struct MbAtomicBool { MB_ATOM_STORAGE(bool) val; } MbAtomicBool;
+typedef struct MbAtomicU8 { MB_ATOM_STORAGE(uint8_t) val; } MbAtomicU8;
+typedef struct MbAtomicU32 { MB_ATOM_STORAGE(uint32_t) val; } MbAtomicU32;
+typedef struct MbAtomicU64 { MB_ATOM_STORAGE(uint64_t) val; } MbAtomicU64;
+typedef struct MbAtomicUsize { MB_ATOM_STORAGE(size_t) val; } MbAtomicUsize;
+typedef struct MbAtomicIsize { MB_ATOM_STORAGE(ptrdiff_t) val; } MbAtomicIsize;
 #endif /* MB_DEF_ATOMIC_CORE_TYPES */
 
-typedef struct MbAtomicU16 { uint16_t val; } MbAtomicU16;
-typedef struct MbAtomicI8 { int8_t val; } MbAtomicI8;
-typedef struct MbAtomicI16 { int16_t val; } MbAtomicI16;
-typedef struct MbAtomicI32 { int32_t val; } MbAtomicI32;
-typedef struct MbAtomicI64 { int64_t val; } MbAtomicI64;
-typedef struct MbAtomicPtr { void *val; } MbAtomicPtr;
+typedef struct MbAtomicU16 { MB_ATOM_STORAGE(uint16_t) val; } MbAtomicU16;
+typedef struct MbAtomicI8 { MB_ATOM_STORAGE(int8_t) val; } MbAtomicI8;
+typedef struct MbAtomicI16 { MB_ATOM_STORAGE(int16_t) val; } MbAtomicI16;
+typedef struct MbAtomicI32 { MB_ATOM_STORAGE(int32_t) val; } MbAtomicI32;
+typedef struct MbAtomicI64 { MB_ATOM_STORAGE(int64_t) val; } MbAtomicI64;
+typedef struct MbAtomicPtr { MB_ATOM_STORAGE(void *) val; } MbAtomicPtr;
 
 typedef struct MbAtomicCasBool { bool ok; bool value; } MbAtomicCasBool;
 typedef struct MbAtomicCasU8 { bool ok; uint8_t value; } MbAtomicCasU8;
@@ -220,265 +243,122 @@ typedef struct MbAtomicCasPtr { bool ok; void *value; } MbAtomicCasPtr;
  * ------------------------------------------------------------------------- */
 
 static inline void mb_atomic_fence(MbOrdering ord) {
-    if (ord == MB_ORD_RELAXED) { mb_atom_invalid_order("atomic fence cannot be relaxed"); }
-#if MBLAZE_ATOMICS_HW
-    __atomic_thread_fence(mb_atom_mo_rmw(ord));
-#else
-    volatile uint32_t barrier = 0u;
     mb_atom_check_rmw(ord);
-    (void)barrier;
+    if (ord == MB_ORD_RELAXED) { mb_atom_invalid_order("atomic fence cannot be relaxed"); }
+#if defined(MBLAZE_ATOMICS_GNU)
+    __atomic_thread_fence(mb_atom_mo_rmw(ord));
+#elif defined(MBLAZE_ATOMICS_C11)
+    atomic_thread_fence(memory_order_seq_cst);
+#else
+    mb_atom_lock();
+    mb_atom_unlock();
 #endif
 }
 
 static inline void mb_atomic_compiler_fence(MbOrdering ord) {
-    if (ord == MB_ORD_RELAXED) { mb_atom_invalid_order("compiler fence cannot be relaxed"); }
-#if MBLAZE_ATOMICS_HW
-    __atomic_signal_fence(mb_atom_mo_rmw(ord));
-#else
-    volatile uint32_t barrier = 0u;
     mb_atom_check_rmw(ord);
-    (void)barrier;
+    if (ord == MB_ORD_RELAXED) { mb_atom_invalid_order("compiler fence cannot be relaxed"); }
+#if defined(MBLAZE_ATOMICS_GNU)
+    __atomic_signal_fence(mb_atom_mo_rmw(ord));
+#elif defined(MBLAZE_ATOMICS_C11)
+    atomic_signal_fence(memory_order_seq_cst);
+#elif defined(_MSC_VER)
+    _ReadWriteBarrier();
+#elif defined(__ATOMIC_SEQ_CST) && (defined(__GNUC__) || defined(__clang__))
+    __atomic_signal_fence(__ATOMIC_SEQ_CST);
 #endif
 }
 
 static inline void MbAtomic__fence(MbOrdering ord) { mb_atomic_fence(ord); }
 static inline void MbAtomic__compiler_fence(MbOrdering ord) { mb_atomic_compiler_fence(ord); }
 
-/* -------------------------------------------------------------------------
- * MbAtomicBool
- * ------------------------------------------------------------------------- */
-
-static inline MbAtomicBool mb_atomic_bool_new(bool v) {
-    MbAtomicBool a;
-    a.val = v;
-    return a;
-}
-
-static inline bool mb_atomic_bool_into_inner(MbAtomicBool a) { return a.val; }
-static inline bool *mb_atomic_bool_get_mut(MbAtomicBool *a) { return &a->val; }
-
-static inline bool mb_atomic_bool_load(const MbAtomicBool *a, MbOrdering ord) {
-#if MBLAZE_ATOMICS_HW
-    return __atomic_load_n(&a->val, mb_atom_mo_load(ord));
+/* The scalar is always the first member. Convert to its type before access:
+ * from_ptr may supply a scalar object with no containing wrapper. */
+#if defined(MBLAZE_ATOMICS_GNU)
+#define MB_ATOM_LOAD(T, p, ord) return __atomic_load_n(p, mb_atom_mo_load(ord))
+#define MB_ATOM_STORE(p, v, ord) __atomic_store_n(p, v, mb_atom_mo_store(ord))
+#define MB_ATOM_SWAP(T, p, v, ord) return __atomic_exchange_n(p, v, mb_atom_mo_rmw(ord))
+#define MB_ATOM_CAS(p, r, desired, weak, success, failure) \
+    (r).ok = __atomic_compare_exchange_n(p, &(r).value, desired, weak, \
+        mb_atom_mo_cas_success(success, failure), mb_atom_mo_load(failure))
+#elif defined(MBLAZE_ATOMICS_C11)
+/* As with the old lock, strengthen all valid orders to sequential consistency.
+ * A strong CAS also satisfies the weak contract. */
+#define MB_ATOM_LOAD(T, p, ord) \
+    mb_atom_check_load(ord); return atomic_load_explicit(p, memory_order_seq_cst)
+#define MB_ATOM_STORE(p, v, ord) \
+    mb_atom_check_store(ord); atomic_store_explicit(p, v, memory_order_seq_cst)
+#define MB_ATOM_SWAP(T, p, v, ord) \
+    mb_atom_check_rmw(ord); return atomic_exchange_explicit(p, v, memory_order_seq_cst)
+#define MB_ATOM_CAS(p, r, desired, weak, success, failure) \
+    mb_atom_check_rmw(success); mb_atom_check_load(failure); \
+    (r).ok = atomic_compare_exchange_strong_explicit(p, &(r).value, desired, \
+        memory_order_seq_cst, memory_order_seq_cst)
 #else
-    mb_atom_check_load(ord);
-    return a->val;
+/* Validate before taking the lock, including when a panic can longjmp.
+ * A strong CAS is also a valid implementation of the weak operation. */
+#define MB_ATOM_LOAD(T, p, ord) \
+    mb_atom_check_load(ord); mb_atom_lock(); T old = *(p); mb_atom_unlock(); return old
+#define MB_ATOM_STORE(p, v, ord) \
+    mb_atom_check_store(ord); mb_atom_lock(); *(p) = (v); mb_atom_unlock()
+#define MB_ATOM_SWAP(T, p, v, ord) \
+    mb_atom_check_rmw(ord); mb_atom_lock(); T old = *(p); *(p) = (v); mb_atom_unlock(); return old
+#define MB_ATOM_CAS(p, r, desired, weak, success, failure) \
+    mb_atom_check_rmw(success); mb_atom_check_load(failure); mb_atom_lock(); \
+    (r).ok = *(p) == (r).value; \
+    if ((r).ok) { *(p) = (desired); } else { (r).value = *(p); } \
+    mb_atom_unlock()
 #endif
-}
 
-static inline void mb_atomic_bool_store(MbAtomicBool *a, bool v, MbOrdering ord) {
-#if MBLAZE_ATOMICS_HW
-    __atomic_store_n(&a->val, v, mb_atom_mo_store(ord));
-#else
-    mb_atom_check_store(ord);
-    a->val = v;
-#endif
-}
-
-static inline bool mb_atomic_bool_swap(MbAtomicBool *a, bool v, MbOrdering ord) {
-#if MBLAZE_ATOMICS_HW
-    return __atomic_exchange_n(&a->val, v, mb_atom_mo_rmw(ord));
-#else
-    mb_atom_check_rmw(ord);
-    bool old = a->val;
-    a->val = v;
-    return old;
-#endif
-}
-
-static inline MbAtomicCasBool mb_atomic_bool_compare_exchange(
-    MbAtomicBool *a, bool current, bool desired, MbOrdering success, MbOrdering failure) {
-    MbAtomicCasBool r;
-#if MBLAZE_ATOMICS_HW
-    bool expected = current;
-    r.ok = __atomic_compare_exchange_n(
-        &a->val, &expected, desired, false,
-        mb_atom_mo_cas_success(success, failure), mb_atom_mo_load(failure));
-    r.value = expected;
-#else
-    mb_atom_check_rmw(success); mb_atom_check_load(failure);
-    if (a->val == current) {
-        a->val = desired;
-        r.ok = true;
-        r.value = current;
-    } else {
-        r.ok = false;
-        r.value = a->val;
+#define MB_DEF_ATOM_BASE(Name, T, Cas, fn) \
+    MB_ATOM_CHECK_SIZE(T) \
+    static inline Name fn##_new(T v) { Name a; MB_ATOM_INIT(&a.val, v); return a; } \
+    static inline T fn##_into_inner(Name a) { return a.val; } \
+    static inline T *fn##_get_mut(Name *a) { return (T *)(void *)a; } \
+    static inline T fn##_load(const Name *a, MbOrdering ord) { \
+        MB_ATOM_LOAD(T, (MB_ATOM_STORAGE(T) const *)(const void *)a, ord); \
+    } \
+    static inline void fn##_store(Name *a, T v, MbOrdering ord) { \
+        MB_ATOM_STORE((MB_ATOM_STORAGE(T) *)(void *)a, v, ord); \
+    } \
+    static inline T fn##_swap(Name *a, T v, MbOrdering ord) { \
+        MB_ATOM_SWAP(T, (MB_ATOM_STORAGE(T) *)(void *)a, v, ord); \
+    } \
+    static inline Cas fn##_compare_exchange( \
+        Name *a, T current, T desired, MbOrdering success, MbOrdering failure) { \
+        Cas r; r.value = current; \
+        MB_ATOM_CAS((MB_ATOM_STORAGE(T) *)(void *)a, r, desired, false, success, failure); \
+        return r; \
+    } \
+    static inline Cas fn##_compare_exchange_weak( \
+        Name *a, T current, T desired, MbOrdering success, MbOrdering failure) { \
+        Cas r; r.value = current; \
+        MB_ATOM_CAS((MB_ATOM_STORAGE(T) *)(void *)a, r, desired, true, success, failure); \
+        return r; \
     }
-#endif
-    return r;
-}
 
-static inline MbAtomicCasBool mb_atomic_bool_compare_exchange_weak(
-    MbAtomicBool *a, bool current, bool desired, MbOrdering success, MbOrdering failure) {
-    MbAtomicCasBool r;
-#if MBLAZE_ATOMICS_HW
-    bool expected = current;
-    r.ok = __atomic_compare_exchange_n(
-        &a->val, &expected, desired, true,
-        mb_atom_mo_cas_success(success, failure), mb_atom_mo_load(failure));
-    r.value = expected;
-#else
-    r = mb_atomic_bool_compare_exchange(a, current, desired, success, failure);
-#endif
-    return r;
-}
-
-static inline bool mb_atomic_bool_fetch_and(MbAtomicBool *a, bool v, MbOrdering ord) {
-#if MBLAZE_ATOMICS_HW
-    int mo = mb_atom_mo_rmw(ord);
-    int fmo = mb_atom_mo_retry(mo);
-    bool cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED);
-    for (;;) {
-        bool next = cur && v;
-        if (__atomic_compare_exchange_n(&a->val, &cur, next, true, mo, fmo)) {
-            return cur;
-        }
+/* Only the successful RMW needs ordering. Even an unchanged min/max
+ * must perform an RMW to participate in a release sequence. */
+#define MB_DEF_ATOM_FETCH(Name, T, Cas, fn, op, expr) \
+    static inline T fn##_fetch_##op(Name *a, T v, MbOrdering ord) { \
+        T old; \
+        mb_atom_check_rmw(ord); \
+        old = fn##_load(a, MB_ORD_RELAXED); \
+        for (;;) { \
+            T next = (expr); \
+            Cas r = fn##_compare_exchange_weak(a, old, next, ord, MB_ORD_RELAXED); \
+            if (r.ok) { return old; } \
+            old = r.value; \
+        } \
     }
-#else
-    mb_atom_check_rmw(ord);
-    bool old = a->val;
-    a->val = old && v;
-    return old;
-#endif
-}
 
-static inline bool mb_atomic_bool_fetch_or(MbAtomicBool *a, bool v, MbOrdering ord) {
-#if MBLAZE_ATOMICS_HW
-    int mo = mb_atom_mo_rmw(ord);
-    int fmo = mb_atom_mo_retry(mo);
-    bool cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED);
-    for (;;) {
-        bool next = cur || v;
-        if (__atomic_compare_exchange_n(&a->val, &cur, next, true, mo, fmo)) {
-            return cur;
-        }
-    }
-#else
-    mb_atom_check_rmw(ord);
-    bool old = a->val;
-    a->val = old || v;
-    return old;
-#endif
-}
+MB_DEF_ATOM_BASE(MbAtomicBool, bool, MbAtomicCasBool, mb_atomic_bool)
+MB_DEF_ATOM_FETCH(MbAtomicBool, bool, MbAtomicCasBool, mb_atomic_bool, and, old && v)
+MB_DEF_ATOM_FETCH(MbAtomicBool, bool, MbAtomicCasBool, mb_atomic_bool, or, old || v)
+MB_DEF_ATOM_FETCH(MbAtomicBool, bool, MbAtomicCasBool, mb_atomic_bool, xor, old != v)
+MB_DEF_ATOM_FETCH(MbAtomicBool, bool, MbAtomicCasBool, mb_atomic_bool, nand, !(old && v))
 
-static inline bool mb_atomic_bool_fetch_xor(MbAtomicBool *a, bool v, MbOrdering ord) {
-#if MBLAZE_ATOMICS_HW
-    int mo = mb_atom_mo_rmw(ord);
-    int fmo = mb_atom_mo_retry(mo);
-    bool cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED);
-    for (;;) {
-        bool next = (cur != v);
-        if (__atomic_compare_exchange_n(&a->val, &cur, next, true, mo, fmo)) {
-            return cur;
-        }
-    }
-#else
-    mb_atom_check_rmw(ord);
-    bool old = a->val;
-    a->val = (old != v);
-    return old;
-#endif
-}
-
-static inline bool mb_atomic_bool_fetch_nand(MbAtomicBool *a, bool v, MbOrdering ord) {
-#if MBLAZE_ATOMICS_HW
-    int mo = mb_atom_mo_rmw(ord);
-    int fmo = mb_atom_mo_retry(mo);
-    bool cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED);
-    for (;;) {
-        bool next = !(cur && v);
-        if (__atomic_compare_exchange_n(&a->val, &cur, next, true, mo, fmo)) {
-            return cur;
-        }
-    }
-#else
-    mb_atom_check_rmw(ord);
-    bool old = a->val;
-    a->val = !(old && v);
-    return old;
-#endif
-}
-
-/* -------------------------------------------------------------------------
- * MbAtomicPtr
- * ------------------------------------------------------------------------- */
-
-static inline MbAtomicPtr mb_atomic_ptr_new(void *p) {
-    MbAtomicPtr a;
-    a.val = p;
-    return a;
-}
-
-static inline void *mb_atomic_ptr_into_inner(MbAtomicPtr a) { return a.val; }
-static inline void **mb_atomic_ptr_get_mut(MbAtomicPtr *a) { return &a->val; }
-
-static inline void *mb_atomic_ptr_load(const MbAtomicPtr *a, MbOrdering ord) {
-#if MBLAZE_ATOMICS_HW
-    return __atomic_load_n(&a->val, mb_atom_mo_load(ord));
-#else
-    mb_atom_check_load(ord);
-    return a->val;
-#endif
-}
-
-static inline void mb_atomic_ptr_store(MbAtomicPtr *a, void *p, MbOrdering ord) {
-#if MBLAZE_ATOMICS_HW
-    __atomic_store_n(&a->val, p, mb_atom_mo_store(ord));
-#else
-    mb_atom_check_store(ord);
-    a->val = p;
-#endif
-}
-
-static inline void *mb_atomic_ptr_swap(MbAtomicPtr *a, void *p, MbOrdering ord) {
-#if MBLAZE_ATOMICS_HW
-    return __atomic_exchange_n(&a->val, p, mb_atom_mo_rmw(ord));
-#else
-    mb_atom_check_rmw(ord);
-    void *old = a->val;
-    a->val = p;
-    return old;
-#endif
-}
-
-static inline MbAtomicCasPtr mb_atomic_ptr_compare_exchange(
-    MbAtomicPtr *a, void *current, void *desired, MbOrdering success, MbOrdering failure) {
-    MbAtomicCasPtr r;
-#if MBLAZE_ATOMICS_HW
-    void *expected = current;
-    r.ok = __atomic_compare_exchange_n(
-        &a->val, &expected, desired, false,
-        mb_atom_mo_cas_success(success, failure), mb_atom_mo_load(failure));
-    r.value = expected;
-#else
-    mb_atom_check_rmw(success); mb_atom_check_load(failure);
-    if (a->val == current) {
-        a->val = desired;
-        r.ok = true;
-        r.value = current;
-    } else {
-        r.ok = false;
-        r.value = a->val;
-    }
-#endif
-    return r;
-}
-
-static inline MbAtomicCasPtr mb_atomic_ptr_compare_exchange_weak(
-    MbAtomicPtr *a, void *current, void *desired, MbOrdering success, MbOrdering failure) {
-    MbAtomicCasPtr r;
-#if MBLAZE_ATOMICS_HW
-    void *expected = current;
-    r.ok = __atomic_compare_exchange_n(
-        &a->val, &expected, desired, true,
-        mb_atom_mo_cas_success(success, failure), mb_atom_mo_load(failure));
-    r.value = expected;
-#else
-    r = mb_atomic_ptr_compare_exchange(a, current, desired, success, failure);
-#endif
-    return r;
-}
+MB_DEF_ATOM_BASE(MbAtomicPtr, void *, MbAtomicCasPtr, mb_atomic_ptr)
 
 /* Integer address arithmetic wraps independently of C object bounds. */
 static inline void *mb_atomic_ptr_fetch_byte_add(MbAtomicPtr *a, size_t bytes, MbOrdering ord) {
@@ -498,322 +378,73 @@ static inline void *mb_atomic_ptr_fetch_byte_sub(MbAtomicPtr *a, size_t bytes, M
     return mb_atomic_ptr_fetch_byte_add(a, (size_t)0 - bytes, ord);
 }
 
-/* -------------------------------------------------------------------------
- * Macro generator for unsigned integer atomics (U8, U16, U32, U64, Usize)
- * ------------------------------------------------------------------------- */
-
-#if MBLAZE_ATOMICS_HW
-#define MB_DEF_ATOMIC_UINT_OPS(TName, CType, CasType, pfx) \
-    static inline TName mb_atomic_##pfx##_new(CType v) { TName a; a.val = v; return a; } \
-    static inline CType mb_atomic_##pfx##_into_inner(TName a) { return a.val; } \
-    static inline CType *mb_atomic_##pfx##_get_mut(TName *a) { return &a->val; } \
-    static inline CType mb_atomic_##pfx##_load(const TName *a, MbOrdering ord) { \
-        return __atomic_load_n(&a->val, mb_atom_mo_load(ord)); \
-    } \
-    static inline void mb_atomic_##pfx##_store(TName *a, CType v, MbOrdering ord) { \
-        __atomic_store_n(&a->val, v, mb_atom_mo_store(ord)); \
-    } \
-    static inline CType mb_atomic_##pfx##_swap(TName *a, CType v, MbOrdering ord) { \
-        return __atomic_exchange_n(&a->val, v, mb_atom_mo_rmw(ord)); \
-    } \
-    static inline CasType mb_atomic_##pfx##_compare_exchange( \
-        TName *a, CType current, CType desired, MbOrdering success, MbOrdering failure) { \
-        CasType r; \
-        CType expected = current; \
-        r.ok = __atomic_compare_exchange_n( \
-            &a->val, &expected, desired, false, \
-            mb_atom_mo_cas_success(success, failure), mb_atom_mo_load(failure)); \
-        r.value = expected; \
-        return r; \
-    } \
-    static inline CasType mb_atomic_##pfx##_compare_exchange_weak( \
-        TName *a, CType current, CType desired, MbOrdering success, MbOrdering failure) { \
-        CasType r; \
-        CType expected = current; \
-        r.ok = __atomic_compare_exchange_n( \
-            &a->val, &expected, desired, true, \
-            mb_atom_mo_cas_success(success, failure), mb_atom_mo_load(failure)); \
-        r.value = expected; \
-        return r; \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_add(TName *a, CType v, MbOrdering ord) { \
-        return __atomic_fetch_add(&a->val, v, mb_atom_mo_rmw(ord)); \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_sub(TName *a, CType v, MbOrdering ord) { \
-        return __atomic_fetch_sub(&a->val, v, mb_atom_mo_rmw(ord)); \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_and(TName *a, CType v, MbOrdering ord) { \
-        return __atomic_fetch_and(&a->val, v, mb_atom_mo_rmw(ord)); \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_or(TName *a, CType v, MbOrdering ord) { \
-        return __atomic_fetch_or(&a->val, v, mb_atom_mo_rmw(ord)); \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_xor(TName *a, CType v, MbOrdering ord) { \
-        return __atomic_fetch_xor(&a->val, v, mb_atom_mo_rmw(ord)); \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_nand(TName *a, CType v, MbOrdering ord) { \
-        return __atomic_fetch_nand(&a->val, v, mb_atom_mo_rmw(ord)); \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_min(TName *a, CType v, MbOrdering ord) { \
-        int mo = mb_atom_mo_rmw(ord); \
-        int fmo = mb_atom_mo_retry(mo); \
-        CType cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED); \
-        for (;;) { \
-            CType next = (v < cur) ? v : cur; \
-            if (__atomic_compare_exchange_n(&a->val, &cur, next, true, mo, fmo)) { \
-                return cur; \
-            } \
-        } \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_max(TName *a, CType v, MbOrdering ord) { \
-        int mo = mb_atom_mo_rmw(ord); \
-        int fmo = mb_atom_mo_retry(mo); \
-        CType cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED); \
-        for (;;) { \
-            CType next = (v > cur) ? v : cur; \
-            if (__atomic_compare_exchange_n(&a->val, &cur, next, true, mo, fmo)) { \
-                return cur; \
-            } \
-        } \
+/* Native integer fetches on the fast path. Signed arithmetic always
+ * performs the calculation in the unsigned domain, including small types
+ * subject to integer promotions. */
+#if defined(MBLAZE_ATOMICS_GNU)
+#define MB_DEF_ATOM_NATIVE(Name, T, fn, op) \
+    static inline T fn##_##op(Name *a, T v, MbOrdering ord) { \
+        return __atomic_##op((T *)(void *)a, v, mb_atom_mo_rmw(ord)); \
     }
+#define MB_DEF_ATOM_BITS(Name, T, Cas, fn) \
+    MB_DEF_ATOM_NATIVE(Name, T, fn, fetch_and) \
+    MB_DEF_ATOM_NATIVE(Name, T, fn, fetch_or) \
+    MB_DEF_ATOM_NATIVE(Name, T, fn, fetch_xor) \
+    MB_DEF_ATOM_NATIVE(Name, T, fn, fetch_nand)
+#define MB_DEF_ATOM_UNSIGNED_MATH(Name, T, Cas, fn) \
+    MB_DEF_ATOM_NATIVE(Name, T, fn, fetch_add) \
+    MB_DEF_ATOM_NATIVE(Name, T, fn, fetch_sub)
 #else
-#define MB_DEF_ATOMIC_UINT_OPS(TName, CType, CasType, pfx) \
-    static inline TName mb_atomic_##pfx##_new(CType v) { TName a; a.val = v; return a; } \
-    static inline CType mb_atomic_##pfx##_into_inner(TName a) { return a.val; } \
-    static inline CType *mb_atomic_##pfx##_get_mut(TName *a) { return &a->val; } \
-    static inline CType mb_atomic_##pfx##_load(const TName *a, MbOrdering ord) { \
-        mb_atom_check_load(ord); return a->val; \
-    } \
-    static inline void mb_atomic_##pfx##_store(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_store(ord); a->val = v; \
-    } \
-    static inline CType mb_atomic_##pfx##_swap(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_rmw(ord); CType old = a->val; a->val = v; return old; \
-    } \
-    static inline CasType mb_atomic_##pfx##_compare_exchange( \
-        TName *a, CType current, CType desired, MbOrdering success, MbOrdering failure) { \
-        CasType r; \
-        mb_atom_check_rmw(success); mb_atom_check_load(failure); \
-        if (a->val == current) { \
-            a->val = desired; r.ok = true; r.value = current; \
-        } else { \
-            r.ok = false; r.value = a->val; \
-        } \
-        return r; \
-    } \
-    static inline CasType mb_atomic_##pfx##_compare_exchange_weak( \
-        TName *a, CType current, CType desired, MbOrdering success, MbOrdering failure) { \
-        return mb_atomic_##pfx##_compare_exchange(a, current, desired, success, failure); \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_add(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_rmw(ord); CType old = a->val; a->val = (CType)(old + v); return old; \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_sub(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_rmw(ord); CType old = a->val; a->val = (CType)(old - v); return old; \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_and(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_rmw(ord); CType old = a->val; a->val = (CType)(old & v); return old; \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_or(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_rmw(ord); CType old = a->val; a->val = (CType)(old | v); return old; \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_xor(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_rmw(ord); CType old = a->val; a->val = (CType)(old ^ v); return old; \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_nand(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_rmw(ord); CType old = a->val; a->val = (CType)~((uintmax_t)old & (uintmax_t)v); return old; \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_min(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_rmw(ord); CType old = a->val; if (v < old) { a->val = v; } return old; \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_max(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_rmw(ord); CType old = a->val; if (v > old) { a->val = v; } return old; \
-    }
-#endif /* MBLAZE_ATOMICS_HW */
+#define MB_DEF_ATOM_BITS(Name, T, Cas, fn) \
+    MB_DEF_ATOM_FETCH(Name, T, Cas, fn, and, (T)(old & v)) \
+    MB_DEF_ATOM_FETCH(Name, T, Cas, fn, or, (T)(old | v)) \
+    MB_DEF_ATOM_FETCH(Name, T, Cas, fn, xor, (T)(old ^ v)) \
+    MB_DEF_ATOM_FETCH(Name, T, Cas, fn, nand, (T)~(old & v))
+#define MB_DEF_ATOM_UNSIGNED_MATH(Name, T, Cas, fn) \
+    MB_DEF_ATOM_FETCH(Name, T, Cas, fn, add, (T)((uintmax_t)old + (uintmax_t)v)) \
+    MB_DEF_ATOM_FETCH(Name, T, Cas, fn, sub, (T)((uintmax_t)old - (uintmax_t)v))
+#endif
 
-MB_DEF_ATOMIC_UINT_OPS(MbAtomicU8, uint8_t, MbAtomicCasU8, u8)
-MB_DEF_ATOMIC_UINT_OPS(MbAtomicU16, uint16_t, MbAtomicCasU16, u16)
-MB_DEF_ATOMIC_UINT_OPS(MbAtomicU32, uint32_t, MbAtomicCasU32, u32)
-MB_DEF_ATOMIC_UINT_OPS(MbAtomicU64, uint64_t, MbAtomicCasU64, u64)
-MB_DEF_ATOMIC_UINT_OPS(MbAtomicUsize, size_t, MbAtomicCasUsize, usize)
+#define MB_DEF_ATOM_INT(Name, T, Cas, fn) \
+    MB_DEF_ATOM_BASE(Name, T, Cas, fn) \
+    MB_DEF_ATOM_BITS(Name, T, Cas, fn) \
+    MB_DEF_ATOM_FETCH(Name, T, Cas, fn, min, (T)(v < old ? v : old)) \
+    MB_DEF_ATOM_FETCH(Name, T, Cas, fn, max, (T)(v > old ? v : old))
 
-#undef MB_DEF_ATOMIC_UINT_OPS
+#define MB_DEF_ATOM_UINT(Name, T, Cas, fn) \
+    MB_DEF_ATOM_INT(Name, T, Cas, fn) \
+    MB_DEF_ATOM_UNSIGNED_MATH(Name, T, Cas, fn)
+#define MB_DEF_ATOM_SINT(Name, T, U, Cas, fn, to_u, to_s) \
+    MB_DEF_ATOM_INT(Name, T, Cas, fn) \
+    MB_DEF_ATOM_FETCH(Name, T, Cas, fn, add, to_s((U)((uintmax_t)to_u(old) + (uintmax_t)to_u(v)))) \
+    MB_DEF_ATOM_FETCH(Name, T, Cas, fn, sub, to_s((U)((uintmax_t)to_u(old) - (uintmax_t)to_u(v))))
 
-/* -------------------------------------------------------------------------
- * Signed integer atomics (I8, I16, I32, I64, Isize) — two's-complement
- * wrapping fetch_add / fetch_sub with ZERO signed integer overflow UB
- * ------------------------------------------------------------------------- */
+MB_DEF_ATOM_UINT(MbAtomicU8, uint8_t, MbAtomicCasU8, mb_atomic_u8)
+MB_DEF_ATOM_UINT(MbAtomicU16, uint16_t, MbAtomicCasU16, mb_atomic_u16)
+MB_DEF_ATOM_UINT(MbAtomicU32, uint32_t, MbAtomicCasU32, mb_atomic_u32)
+MB_DEF_ATOM_UINT(MbAtomicU64, uint64_t, MbAtomicCasU64, mb_atomic_u64)
+MB_DEF_ATOM_UINT(MbAtomicUsize, size_t, MbAtomicCasUsize, mb_atomic_usize)
+MB_DEF_ATOM_SINT(MbAtomicI8, int8_t, uint8_t, MbAtomicCasI8, mb_atomic_i8, mb_atom_i8_to_u8, mb_atom_u8_to_i8)
+MB_DEF_ATOM_SINT(MbAtomicI16, int16_t, uint16_t, MbAtomicCasI16, mb_atomic_i16, mb_atom_i16_to_u16, mb_atom_u16_to_i16)
+MB_DEF_ATOM_SINT(MbAtomicI32, int32_t, uint32_t, MbAtomicCasI32, mb_atomic_i32, mb_atom_i32_to_u32, mb_atom_u32_to_i32)
+MB_DEF_ATOM_SINT(MbAtomicI64, int64_t, uint64_t, MbAtomicCasI64, mb_atomic_i64, mb_atom_i64_to_u64, mb_atom_u64_to_i64)
+MB_DEF_ATOM_SINT(MbAtomicIsize, ptrdiff_t, size_t, MbAtomicCasIsize, mb_atomic_isize, mb_atom_isize_to_usize, mb_atom_usize_to_isize)
 
-#if MBLAZE_ATOMICS_HW
-#define MB_DEF_ATOMIC_SINT_OPS(TName, CType, UType, CasType, pfx, to_u, to_s) \
-    static inline TName mb_atomic_##pfx##_new(CType v) { TName a; a.val = v; return a; } \
-    static inline CType mb_atomic_##pfx##_into_inner(TName a) { return a.val; } \
-    static inline CType *mb_atomic_##pfx##_get_mut(TName *a) { return &a->val; } \
-    static inline CType mb_atomic_##pfx##_load(const TName *a, MbOrdering ord) { \
-        return __atomic_load_n(&a->val, mb_atom_mo_load(ord)); \
-    } \
-    static inline void mb_atomic_##pfx##_store(TName *a, CType v, MbOrdering ord) { \
-        __atomic_store_n(&a->val, v, mb_atom_mo_store(ord)); \
-    } \
-    static inline CType mb_atomic_##pfx##_swap(TName *a, CType v, MbOrdering ord) { \
-        return __atomic_exchange_n(&a->val, v, mb_atom_mo_rmw(ord)); \
-    } \
-    static inline CasType mb_atomic_##pfx##_compare_exchange( \
-        TName *a, CType current, CType desired, MbOrdering success, MbOrdering failure) { \
-        CasType r; \
-        CType expected = current; \
-        r.ok = __atomic_compare_exchange_n( \
-            &a->val, &expected, desired, false, \
-            mb_atom_mo_cas_success(success, failure), mb_atom_mo_load(failure)); \
-        r.value = expected; \
-        return r; \
-    } \
-    static inline CasType mb_atomic_##pfx##_compare_exchange_weak( \
-        TName *a, CType current, CType desired, MbOrdering success, MbOrdering failure) { \
-        CasType r; \
-        CType expected = current; \
-        r.ok = __atomic_compare_exchange_n( \
-            &a->val, &expected, desired, true, \
-            mb_atom_mo_cas_success(success, failure), mb_atom_mo_load(failure)); \
-        r.value = expected; \
-        return r; \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_add(TName *a, CType v, MbOrdering ord) { \
-        int mo = mb_atom_mo_rmw(ord); \
-        int fmo = mb_atom_mo_retry(mo); \
-        CType cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED); \
-        for (;;) { \
-            CType next = to_s((UType)(to_u(cur) + to_u(v))); \
-            if (__atomic_compare_exchange_n(&a->val, &cur, next, true, mo, fmo)) { \
-                return cur; \
-            } \
-        } \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_sub(TName *a, CType v, MbOrdering ord) { \
-        int mo = mb_atom_mo_rmw(ord); \
-        int fmo = mb_atom_mo_retry(mo); \
-        CType cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED); \
-        for (;;) { \
-            CType next = to_s((UType)(to_u(cur) - to_u(v))); \
-            if (__atomic_compare_exchange_n(&a->val, &cur, next, true, mo, fmo)) { \
-                return cur; \
-            } \
-        } \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_and(TName *a, CType v, MbOrdering ord) { \
-        return __atomic_fetch_and(&a->val, v, mb_atom_mo_rmw(ord)); \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_or(TName *a, CType v, MbOrdering ord) { \
-        return __atomic_fetch_or(&a->val, v, mb_atom_mo_rmw(ord)); \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_xor(TName *a, CType v, MbOrdering ord) { \
-        return __atomic_fetch_xor(&a->val, v, mb_atom_mo_rmw(ord)); \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_nand(TName *a, CType v, MbOrdering ord) { \
-        return __atomic_fetch_nand(&a->val, v, mb_atom_mo_rmw(ord)); \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_min(TName *a, CType v, MbOrdering ord) { \
-        int mo = mb_atom_mo_rmw(ord); \
-        int fmo = mb_atom_mo_retry(mo); \
-        CType cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED); \
-        for (;;) { \
-            CType next = (v < cur) ? v : cur; \
-            if (__atomic_compare_exchange_n(&a->val, &cur, next, true, mo, fmo)) { \
-                return cur; \
-            } \
-        } \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_max(TName *a, CType v, MbOrdering ord) { \
-        int mo = mb_atom_mo_rmw(ord); \
-        int fmo = mb_atom_mo_retry(mo); \
-        CType cur = __atomic_load_n(&a->val, __ATOMIC_RELAXED); \
-        for (;;) { \
-            CType next = (v > cur) ? v : cur; \
-            if (__atomic_compare_exchange_n(&a->val, &cur, next, true, mo, fmo)) { \
-                return cur; \
-            } \
-        } \
-    }
-#else
-#define MB_DEF_ATOMIC_SINT_OPS(TName, CType, UType, CasType, pfx, to_u, to_s) \
-    static inline TName mb_atomic_##pfx##_new(CType v) { TName a; a.val = v; return a; } \
-    static inline CType mb_atomic_##pfx##_into_inner(TName a) { return a.val; } \
-    static inline CType *mb_atomic_##pfx##_get_mut(TName *a) { return &a->val; } \
-    static inline CType mb_atomic_##pfx##_load(const TName *a, MbOrdering ord) { \
-        mb_atom_check_load(ord); return a->val; \
-    } \
-    static inline void mb_atomic_##pfx##_store(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_store(ord); a->val = v; \
-    } \
-    static inline CType mb_atomic_##pfx##_swap(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_rmw(ord); CType old = a->val; a->val = v; return old; \
-    } \
-    static inline CasType mb_atomic_##pfx##_compare_exchange( \
-        TName *a, CType current, CType desired, MbOrdering success, MbOrdering failure) { \
-        CasType r; \
-        mb_atom_check_rmw(success); mb_atom_check_load(failure); \
-        if (a->val == current) { \
-            a->val = desired; r.ok = true; r.value = current; \
-        } else { \
-            r.ok = false; r.value = a->val; \
-        } \
-        return r; \
-    } \
-    static inline CasType mb_atomic_##pfx##_compare_exchange_weak( \
-        TName *a, CType current, CType desired, MbOrdering success, MbOrdering failure) { \
-        return mb_atomic_##pfx##_compare_exchange(a, current, desired, success, failure); \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_add(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_rmw(ord); \
-        CType old = a->val; \
-        a->val = to_s((UType)(to_u(old) + to_u(v))); \
-        return old; \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_sub(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_rmw(ord); \
-        CType old = a->val; \
-        a->val = to_s((UType)(to_u(old) - to_u(v))); \
-        return old; \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_and(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_rmw(ord); \
-        CType old = a->val; \
-        a->val = to_s((UType)(to_u(old) & to_u(v))); \
-        return old; \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_or(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_rmw(ord); \
-        CType old = a->val; \
-        a->val = to_s((UType)(to_u(old) | to_u(v))); \
-        return old; \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_xor(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_rmw(ord); \
-        CType old = a->val; \
-        a->val = to_s((UType)(to_u(old) ^ to_u(v))); \
-        return old; \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_nand(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_rmw(ord); \
-        CType old = a->val; \
-        a->val = to_s((UType)~((uintmax_t)to_u(old) & (uintmax_t)to_u(v))); \
-        return old; \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_min(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_rmw(ord); CType old = a->val; if (v < old) { a->val = v; } return old; \
-    } \
-    static inline CType mb_atomic_##pfx##_fetch_max(TName *a, CType v, MbOrdering ord) { \
-        mb_atom_check_rmw(ord); CType old = a->val; if (v > old) { a->val = v; } return old; \
-    }
-#endif /* MBLAZE_ATOMICS_HW */
-
-MB_DEF_ATOMIC_SINT_OPS(MbAtomicI32, int32_t, uint32_t, MbAtomicCasI32, i32, mb_atom_i32_to_u32, mb_atom_u32_to_i32)
-MB_DEF_ATOMIC_SINT_OPS(MbAtomicI64, int64_t, uint64_t, MbAtomicCasI64, i64, mb_atom_i64_to_u64, mb_atom_u64_to_i64)
-
-MB_DEF_ATOMIC_SINT_OPS(MbAtomicI8, int8_t, uint8_t, MbAtomicCasI8, i8, mb_atom_i8_to_u8, mb_atom_u8_to_i8)
-MB_DEF_ATOMIC_SINT_OPS(MbAtomicI16, int16_t, uint16_t, MbAtomicCasI16, i16, mb_atom_i16_to_u16, mb_atom_u16_to_i16)
-MB_DEF_ATOMIC_SINT_OPS(MbAtomicIsize, ptrdiff_t, size_t, MbAtomicCasIsize, isize, mb_atom_isize_to_usize, mb_atom_usize_to_isize)
-#undef MB_DEF_ATOMIC_SINT_OPS
+#undef MB_DEF_ATOM_SINT
+#undef MB_DEF_ATOM_UINT
+#undef MB_DEF_ATOM_INT
+#undef MB_DEF_ATOM_UNSIGNED_MATH
+#undef MB_DEF_ATOM_BITS
+#undef MB_DEF_ATOM_NATIVE
+#undef MB_DEF_ATOM_FETCH
+#undef MB_DEF_ATOM_BASE
+#undef MB_ATOM_CAS
+#undef MB_ATOM_SWAP
+#undef MB_ATOM_STORE
+#undef MB_ATOM_LOAD
+#undef MB_ATOM_INIT
+#undef MB_ATOM_CHECK_SIZE
+#undef MB_ATOM_STORAGE
 
 /* -------------------------------------------------------------------------
  * Rust-style MbAtomic<Ty>__<method> API wrappers
@@ -826,10 +457,14 @@ MB_DEF_ATOMIC_SINT_OPS(MbAtomicIsize, ptrdiff_t, size_t, MbAtomicCasIsize, isize
  * access through the raw pointer with any atomic access. */
 #define MB_DEF_ATOMIC_PTR_METHODS(TName, CType, pfx) \
     static inline CType *mb_atomic_##pfx##_as_ptr(const TName *a) { \
-        return (CType *)(uintptr_t)&a->val; \
+        return (CType *)(uintptr_t)a; \
     } \
     static inline TName *mb_atomic_##pfx##_from_ptr(CType *p) { \
-        return (TName *)p; \
+        struct Alignment { char prefix; TName value; }; \
+        if ((uintptr_t)p % offsetof(struct Alignment, value) != 0u) { \
+            mb_atom_invalid_order("misaligned atomic pointer"); \
+        } \
+        return (TName *)(void *)p; \
     } \
     static inline CType *TName##__as_ptr(const TName *a) { \
         return mb_atomic_##pfx##_as_ptr(a); \
@@ -959,6 +594,25 @@ static inline void *MbAtomicPtr__fetch_byte_sub(MbAtomicPtr *a, size_t bytes, Mb
 
 #ifndef MB_DEF_ATOMIC_CORE_METHODS
 #define MB_DEF_ATOMIC_CORE_METHODS
+#ifdef MB_ATOMIC_CORE_LEGACY_METHODS
+#define MB_DEF_LEGACY_COMMON(Name, T, fn) \
+    static inline Name Name##__new(T v) { return fn##_new(v); } \
+    static inline T Name##__load(const Name *a) { return fn##_load(a, MB_ORD_RELAXED); } \
+    static inline void Name##__store(const Name *a, T v) { fn##_store((Name *)(uintptr_t)a, v, MB_ORD_RELAXED); } \
+    static inline T Name##__swap(const Name *a, T v) { return fn##_swap((Name *)(uintptr_t)a, v, MB_ORD_RELAXED); }
+#define MB_DEF_LEGACY_INT(Name, T, fn) \
+    MB_DEF_LEGACY_COMMON(Name, T, fn) \
+    static inline T Name##__fetch_add(const Name *a, T v) { return fn##_fetch_add((Name *)(uintptr_t)a, v, MB_ORD_RELAXED); } \
+    static inline T Name##__fetch_sub(const Name *a, T v) { return fn##_fetch_sub((Name *)(uintptr_t)a, v, MB_ORD_RELAXED); }
+MB_DEF_LEGACY_COMMON(MbAtomicBool, bool, mb_atomic_bool)
+MB_DEF_LEGACY_INT(MbAtomicU8, uint8_t, mb_atomic_u8)
+MB_DEF_LEGACY_INT(MbAtomicU32, uint32_t, mb_atomic_u32)
+MB_DEF_LEGACY_INT(MbAtomicU64, uint64_t, mb_atomic_u64)
+MB_DEF_LEGACY_INT(MbAtomicUsize, size_t, mb_atomic_usize)
+MB_DEF_LEGACY_INT(MbAtomicIsize, ptrdiff_t, mb_atomic_isize)
+#undef MB_DEF_LEGACY_COMMON
+#undef MB_DEF_LEGACY_INT
+#else
 static inline MbAtomicBool MbAtomicBool__new(bool v) { return mb_atomic_bool_new(v); }
 static inline bool MbAtomicBool__load(const MbAtomicBool *a, MbOrdering ord) { return mb_atomic_bool_load(a, ord); }
 static inline void MbAtomicBool__store(MbAtomicBool *a, bool v, MbOrdering ord) { mb_atomic_bool_store(a, v, ord); }
@@ -969,6 +623,7 @@ MB_DEF_ATOMIC_INT_METHODS_BASE(MbAtomicU32, uint32_t, u32)
 MB_DEF_ATOMIC_INT_METHODS_BASE(MbAtomicU64, uint64_t, u64)
 MB_DEF_ATOMIC_INT_METHODS_BASE(MbAtomicUsize, size_t, usize)
 MB_DEF_ATOMIC_INT_METHODS_BASE(MbAtomicIsize, ptrdiff_t, isize)
+#endif /* MB_ATOMIC_CORE_LEGACY_METHODS */
 #endif /* MB_DEF_ATOMIC_CORE_METHODS */
 
 #undef MB_DEF_ATOMIC_INT_METHODS_EXT
@@ -1010,13 +665,15 @@ MB_DEF_ATOMIC_RELAXED_INT(MbAtomicIsize, ptrdiff_t, isize)
 #undef MB_DEF_ATOMIC_RELAXED_INT
 #endif
 
-/* C99 requires an argument for the variadic tail even in the short form. */
+/* Keep a nonempty variadic tail for C99. Rescan the tuple so traditional
+ * MSVC splits forwarded __VA_ARGS__ into the individual operands. */
 #define MB_ATOMIC_SELECT_LOAD(a, b, fn, ...) fn
 #define MB_ATOMIC_SELECT_UPDATE(a, b, c, fn, ...) fn
+#define MB_ATOMIC_SELECT(selector, tuple) selector tuple
 #define MB_ATOMIC_LOAD_CALL(TName, pfx, ...) \
-    MB_ATOMIC_SELECT_LOAD(__VA_ARGS__, mb_atomic_##pfx##_load, MB_ATOMIC_ORDERLESS(TName, load), 0)(__VA_ARGS__)
+    MB_ATOMIC_SELECT(MB_ATOMIC_SELECT_LOAD, (__VA_ARGS__, mb_atomic_##pfx##_load, MB_ATOMIC_ORDERLESS(TName, load), 0))(__VA_ARGS__)
 #define MB_ATOMIC_UPDATE_CALL(TName, pfx, method, ...) \
-    MB_ATOMIC_SELECT_UPDATE(__VA_ARGS__, mb_atomic_##pfx##_##method, MB_ATOMIC_ORDERLESS(TName, method), 0)(__VA_ARGS__)
+    MB_ATOMIC_SELECT(MB_ATOMIC_SELECT_UPDATE, (__VA_ARGS__, mb_atomic_##pfx##_##method, MB_ATOMIC_ORDERLESS(TName, method), 0))(__VA_ARGS__)
 
 #define MbAtomicBool__load(...) MB_ATOMIC_LOAD_CALL(MbAtomicBool, bool, __VA_ARGS__)
 #define MbAtomicBool__store(...) MB_ATOMIC_UPDATE_CALL(MbAtomicBool, bool, store, __VA_ARGS__)

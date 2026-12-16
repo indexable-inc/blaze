@@ -1,16 +1,10 @@
 #ifndef MBLAZE_RT_H
 #define MBLAZE_RT_H
 
-#include <limits.h>
-#include <stdbool.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
+#include "mblaze_sys_state.h"
 #include "mblaze_core.h"
 #include "mblaze_simd.h"
+#include <float.h>
 
 /* Empty extracts have no backing allocation. All nonempty results must
  * fit a pointer difference before computing their byte size. */
@@ -33,10 +27,11 @@ static inline bool mb_c99_vec_reserve(void **storage, size_t *cap, size_t len,
     size_t limit;
     size_t needed;
     void *grown;
-    if (stride == 0u || len > *cap) { return false; }
+    if (storage == NULL || cap == NULL || stride == 0u || len > *cap) { return false; }
     limit = (size_t)PTRDIFF_MAX / stride;
+    if (*cap > limit || (*cap != 0u && *storage == NULL)) { return false; }
     if (additional <= *cap - len) { return true; }
-    if (len > limit || additional > limit - len) { return false; }
+    if (additional > limit - len) { return false; }
     needed = len + additional;
     if (!exact && *cap <= limit / 2u && needed < *cap * 2u) {
         needed = *cap * 2u;
@@ -54,7 +49,8 @@ static inline bool mb_c99_vec_reserve(void **storage, size_t *cap, size_t len,
 
 static inline void mb_trap_msg(const char *kind, const char *file, uint32_t line) {
     (void)fprintf(stderr, "mblaze runtime trap (%s) at %s:%lu\n",
-                  kind, file, (unsigned long)line);
+                  kind != NULL ? kind : "unknown", file != NULL ? file : "<unknown>",
+                  (unsigned long)line);
     abort();
 }
 
@@ -63,7 +59,7 @@ static inline void mb_bounds_fail(size_t idx, size_t len, const char *file, uint
                   "mblaze runtime trap (index out of bounds: index %llu >= len %llu) at %s:%lu\n",
                   (unsigned long long)idx,
                   (unsigned long long)len,
-                  file,
+                  file != NULL ? file : "<unknown>",
                   (unsigned long)line);
     abort();
 }
@@ -134,10 +130,12 @@ static inline void mb_fmt_pad(MbString *text, size_t width, bool left, bool zero
     }
     if (chars >= width) { return; }
     size_t padding = width - chars;
-    if (padding > SIZE_MAX - text->len) { mblaze_panic("format width overflow"); }
+    if (text->len >= (size_t)PTRDIFF_MAX || padding >= (size_t)PTRDIFF_MAX - text->len) {
+        mblaze_panic("format width overflow");
+    }
     size_t len = text->len + padding;
     if (len > text->cap) {
-        char *bytes = (char *)realloc(text->ptr, len);
+        char *bytes = (char *)realloc(text->ptr, len + 1u);
         if (bytes == NULL) { mblaze_panic("format padding allocation failed"); }
         text->ptr = bytes;
         text->cap = len;
@@ -147,6 +145,7 @@ static inline void mb_fmt_pad(MbString *text, size_t width, bool left, bool zero
     if (zero && text->len >= 2u && text->ptr[0] == '0' && text->ptr[1] == 'x') { offset = 2u; }
     memmove(text->ptr + offset + padding, text->ptr + offset, text->len - offset);
     memset(text->ptr + offset, zero ? '0' : ' ', padding);
+    text->ptr[len] = '\0';
     text->len = len;
 }
 
@@ -157,13 +156,18 @@ static inline void mb_fmt_hex_prefix(MbString *text) {
 }
 
 static inline MbString mb_fmt_precision(double value, unsigned precision) {
+    /* snprintf's count must fit int, including sign, integer digits and point. */
+    if (precision > (unsigned)(INT_MAX - DBL_MAX_10_EXP - 3)) {
+        mblaze_panic("float precision overflow");
+    }
     int n = snprintf(NULL, 0u, "%.*f", (int)precision, value);
     if (n < 0) { mblaze_panic("formatting float failed"); }
     char *buf = (char *)malloc((size_t)n + 1u);
     if (buf == NULL || snprintf(buf, (size_t)n + 1u, "%.*f", (int)precision, value) != n) {
+        free(buf);
         mblaze_panic("formatting float failed");
     }
-    return (MbString){buf, (size_t)n, (size_t)n + 1u};
+    return (MbString){buf, (size_t)n, (size_t)n};
 }
 
 static inline bool mb_fmt_args_is_literal(MbFmtArguments args) {
@@ -226,6 +230,7 @@ static inline MbString mb_fmt_debug_quoted(MbStrSlice src, uint32_t quote) {
         size_t k;
         MbEscapeDebug escaped;
         if (!mb_utf8_decode_next((const uint8_t *)src.ptr + i, src.len - i, &cp, &n)) {
+            free(out.ptr);
             mblaze_panic("invalid UTF-8 in Debug");
         }
         i += n;
@@ -284,6 +289,7 @@ static inline MbStrPatternIter mb_str_char_pattern_iter(MbStrSlice text, size_t 
 }
 
 static inline MbStrSlice mb_str_slice_substr(MbStrSlice str, size_t lo, size_t hi) {
+    if (lo > hi || hi > str.len) { mblaze_panic("substring out of bounds"); }
     return (MbStrSlice){lo != 0u ? str.ptr + lo : str.ptr, hi - lo};
 }
 
@@ -302,7 +308,8 @@ static inline bool mb_str_slice_get(MbStrSlice str, size_t lo, size_t hi, bool i
 
 static inline size_t mb_str_advance_char(MbStrSlice text, size_t start, uint32_t *ch) {
     size_t advance;
-    if (!mb_utf8_decode_next((const uint8_t *)text.ptr + start, text.len - start, ch, &advance)) {
+    if (start >= text.len || text.ptr == NULL ||
+        !mb_utf8_decode_next((const uint8_t *)text.ptr + start, text.len - start, ch, &advance)) {
         mblaze_panic("invalid UTF-8 in str");
     }
     return start + advance;
@@ -403,36 +410,12 @@ static inline MbOrdering mb_bytes_cmp(const uint8_t *ap, size_t al, const uint8_
 }
 
 static inline MbStrSlice mb_char_encode_utf8_str(uint32_t ch, uint8_t *dst, size_t cap) {
-    size_t len = 0u;
-    if (ch <= 0x7Fu) {
-        if (cap < 1u) { mb_bounds_fail(1u, cap, "char::encode_utf8", 0u); }
-        dst[0] = (uint8_t)ch;
-        len = 1u;
-    } else if (ch <= 0x7FFu) {
-        if (cap < 2u) { mb_bounds_fail(2u, cap, "char::encode_utf8", 0u); }
-        dst[0] = (uint8_t)(0xC0u | (ch >> 6u));
-        dst[1] = (uint8_t)(0x80u | (ch & 0x3Fu));
-        len = 2u;
-    } else if (ch <= 0xFFFFu) {
-        if (cap < 3u) { mb_bounds_fail(3u, cap, "char::encode_utf8", 0u); }
-        dst[0] = (uint8_t)(0xE0u | (ch >> 12u));
-        dst[1] = (uint8_t)(0x80u | ((ch >> 6u) & 0x3Fu));
-        dst[2] = (uint8_t)(0x80u | (ch & 0x3Fu));
-        len = 3u;
-    } else {
-        if (cap < 4u) { mb_bounds_fail(4u, cap, "char::encode_utf8", 0u); }
-        dst[0] = (uint8_t)(0xF0u | (ch >> 18u));
-        dst[1] = (uint8_t)(0x80u | ((ch >> 12u) & 0x3Fu));
-        dst[2] = (uint8_t)(0x80u | ((ch >> 6u) & 0x3Fu));
-        dst[3] = (uint8_t)(0x80u | (ch & 0x3Fu));
-        len = 4u;
-    }
-    {
-        MbStrSlice s;
-        s.ptr = (const char *)dst;
-        s.len = len;
-        return s;
-    }
+    uint8_t bytes[4];
+    size_t len = mb_char_encode_utf8(ch, bytes);
+    if (len == 0u) { mblaze_panic("char::encode_utf8: invalid scalar"); }
+    if (cap < len) { mb_bounds_fail(len - 1u, cap, "char::encode_utf8", 0u); }
+    memcpy(dst, bytes, len);
+    return (MbStrSlice){(const char *)dst, len};
 }
 
 typedef struct MbSlice_bool { bool *ptr; size_t len; } MbSlice_bool;
@@ -521,66 +504,19 @@ typedef struct MbUtf8Chunk {
 } MbUtf8Chunk;
 
 static inline bool mb_utf8_chunks_next(MbUtf8Chunks *it, MbUtf8Chunk *out) {
-    size_t i = 0u;
-    if (it == NULL || out == NULL || it->len == 0u) {
-        return false;
-    }
-    while (i < it->len) {
-        uint8_t b0 = it->ptr[i];
-        if (b0 < 0x80u) {
-            i += 1u;
-        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
-            if (i + 1u < it->len && (it->ptr[i + 1u] & 0xC0u) == 0x80u) { i += 2u; }
-            else { break; }
-        } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
-            if (i + 2u < it->len &&
-                (it->ptr[i + 1u] & 0xC0u) == 0x80u && (it->ptr[i + 2u] & 0xC0u) == 0x80u &&
-                !(b0 == 0xE0u && it->ptr[i + 1u] < 0xA0u) &&
-                !(b0 == 0xEDu && it->ptr[i + 1u] >= 0xA0u)) {
-                i += 3u;
-            } else { break; }
-        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
-            if (i + 3u < it->len &&
-                (it->ptr[i + 1u] & 0xC0u) == 0x80u && (it->ptr[i + 2u] & 0xC0u) == 0x80u &&
-                (it->ptr[i + 3u] & 0xC0u) == 0x80u &&
-                !(b0 == 0xF0u && it->ptr[i + 1u] < 0x90u) &&
-                !(b0 == 0xF4u && it->ptr[i + 1u] >= 0x90u)) {
-                i += 4u;
-            } else { break; }
-        } else {
-            break;
-        }
+    size_t valid;
+    size_t invalid;
+    if (it == NULL || out == NULL || it->len == 0u) { return false; }
+    if (it->ptr == NULL) { mblaze_panic("null UTF-8 chunk"); }
+    if (!mb_utf8_validate_ex(it->ptr, it->len, &valid, &invalid) && invalid == 0u) {
+        invalid = it->len - valid; /* Truncated final sequence. */
     }
     out->valid.ptr = (const char *)it->ptr;
-    out->valid.len = i;
-    if (i < it->len) {
-        size_t inv = 1u;
-        uint8_t b0 = it->ptr[i];
-        if (b0 >= 0xE0u && b0 <= 0xEFu && i + 1u < it->len &&
-            (it->ptr[i + 1u] & 0xC0u) == 0x80u &&
-            !(b0 == 0xE0u && it->ptr[i + 1u] < 0xA0u) &&
-            !(b0 == 0xEDu && it->ptr[i + 1u] >= 0xA0u)) {
-            inv = 2u;
-        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
-            if (i + 1u < it->len && (it->ptr[i + 1u] & 0xC0u) == 0x80u &&
-                !(b0 == 0xF0u && it->ptr[i + 1u] < 0x90u) &&
-                !(b0 == 0xF4u && it->ptr[i + 1u] >= 0x90u)) {
-                inv = 2u;
-                if (i + 2u < it->len && (it->ptr[i + 2u] & 0xC0u) == 0x80u) {
-                    inv = 3u;
-                }
-            }
-        }
-        out->invalid.ptr = it->ptr + i;
-        out->invalid.len = inv;
-        it->ptr += i + inv;
-        it->len -= i + inv;
-    } else {
-        out->invalid.ptr = it->ptr + i;
-        out->invalid.len = 0u;
-        it->ptr += i;
-        it->len = 0u;
-    }
+    out->valid.len = valid;
+    out->invalid.ptr = it->ptr + valid;
+    out->invalid.len = invalid;
+    it->ptr += valid + invalid;
+    it->len -= valid + invalid;
     return true;
 }
 
@@ -628,7 +564,7 @@ static inline int64_t mb_div_i64(int64_t a, int64_t b, const char *file, uint32_
 static inline int64_t mb_rem_signed(int64_t a, int64_t b, int64_t min_value,
                                     const char *file, uint32_t line) {
     if (b == 0) { mb_divzero_fail(file, line); }
-    if (a == min_value && b == -1) { mb_overflow_fail(file, line); }
+    if ((a == min_value || a == INT64_MIN) && b == -1) { mb_overflow_fail(file, line); }
     return a % b;
 }
 
@@ -648,19 +584,22 @@ static inline uint64_t mb_shift_operand_u128(MbU128 count) {
 }
 
 static inline uint32_t mb_shift_count(uint64_t count, size_t width, const char *file, uint32_t line) {
-    if (count >= width) { mb_overflow_fail(file, line); }
+    if (count >= width || count > UINT32_MAX) { mb_overflow_fail(file, line); }
     return (uint32_t)count;
 }
 
 static inline int64_t mb_shl_i64(int64_t a, uint64_t sh, const char *file, uint32_t line) {
     uint64_t ua = (uint64_t)a;
     if (sh >= 64u) { mb_overflow_fail(file, line); }
-    return (int64_t)(ua << (unsigned int)sh);
+    ua <<= (unsigned int)sh;
+    memcpy(&a, &ua, sizeof(a));
+    return a;
 }
 
 /* Count already checked or masked. Complement around an unsigned shift
  * for sign fill, keeping the conversion back to int64_t in range. */
 static inline int64_t mb_asr_i64(int64_t a, uint32_t sh) {
+    sh &= 63u;
     if (a < 0) { return -1 - (int64_t)((~(uint64_t)a) >> sh); }
     return (int64_t)((uint64_t)a >> sh);
 }
@@ -786,7 +725,7 @@ static inline MbBumpAlloc MbBumpAlloc__new(void) {
 }
 
 static inline void *mb_bump_alloc_raw(MbBumpAlloc *self, size_t count, size_t elem_size, size_t align) {
-    size_t mask;
+    size_t padding;
     size_t aligned;
     size_t total;
     void *ptr;
@@ -800,14 +739,14 @@ static inline void *mb_bump_alloc_raw(MbBumpAlloc *self, size_t count, size_t el
         mb_trap_msg("allocation size overflow", __FILE__, (uint32_t)__LINE__);
     }
     total = count * elem_size;
-    mask = align - 1u;
-    if (self->used > SIZE_MAX - mask) {
+    if (self->used > self->cap) {
         mb_trap_msg("bump offset overflow", __FILE__, (uint32_t)__LINE__);
     }
-    aligned = (self->used + mask) & ~mask;
-    if (total > self->cap || aligned > self->cap - total) {
+    padding = mb_align_offset(self->base + self->used, align);
+    if (padding > self->cap - self->used || total > self->cap - self->used - padding) {
         mb_trap_msg("MbBumpAlloc out of capacity", __FILE__, (uint32_t)__LINE__);
     }
+    aligned = self->used + padding;
     ptr = (void *)(self->base + aligned);
     if (total > 0u) {
         memset(ptr, 0, total);

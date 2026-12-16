@@ -1,4 +1,8 @@
 #ifndef _WIN32
+/* Darwin hides O_NOFOLLOW in its strict POSIX feature set. */
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 #if !defined(_POSIX_C_SOURCE) || _POSIX_C_SOURCE < 200809L
 #undef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
@@ -19,6 +23,8 @@
 #endif
 #include <windows.h>
 #include <direct.h>
+#include <io.h>
+#include <fcntl.h>
 #else
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -289,139 +295,245 @@ static bool mb_is_root_dir(const char *dir) {
         dir[3] == '\0') {
         return true;
     }
-    if (mb_is_path_sep(dir[0]) &&
-        mb_is_path_sep(dir[1]) &&
-        dir[2] == '\0') {
-        return true;
+    /* Normalized UNC paths stop at //server/share. */
+    if (dir[0] == '/' && dir[1] == '/') {
+        const char *share = strchr(dir + 2, '/');
+        return !share || !strchr(share + 1, '/');
     }
 #endif
     return false;
 }
 
-static bool mb_path_is_file(const char *path) {
-    if (!path || path[0] == '\0') {
-        return false;
+typedef enum MbPathKind {
+    MB_PATH_ERROR, MB_PATH_MISSING, MB_PATH_FILE, MB_PATH_DIR, MB_PATH_LINK
+} MbPathKind;
+
+/* A probe may legitimately miss an optional module. Never turn other
+ * filesystem failures into a missing package, feature or workspace. */
+static MbPathKind mb_path_kind(const char *path, MbWsError *err) {
+    if (!path || !*path) {
+        mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, path, 0u, "empty path");
+        return MB_PATH_ERROR;
     }
+    /* GetFileAttributesA cannot probe a bare UNC share. This applies both
+     * to workspace discovery and to the prefixes of nested candidates. */
+    if (mb_is_root_dir(path)) { return MB_PATH_DIR; }
 #ifdef _WIN32
     {
         DWORD attrs = GetFileAttributesA(path);
-        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0u;
+        if (attrs == INVALID_FILE_ATTRIBUTES) {
+            DWORD code = GetLastError();
+            if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) {
+                return MB_PATH_MISSING;
+            }
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot inspect '%s': win32 error %lu",
+                          path, (unsigned long)code);
+            return MB_PATH_ERROR;
+        }
+        if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) { return MB_PATH_LINK; }
+        if (!(attrs & FILE_ATTRIBUTE_DEVICE)) {
+            return (attrs & FILE_ATTRIBUTE_DIRECTORY) ? MB_PATH_DIR : MB_PATH_FILE;
+        }
     }
 #else
     {
         struct stat st;
-        if (stat(path, &st) != 0) {
-            return false;
+        if (lstat(path, &st) != 0) {
+            if (errno == ENOENT) { return MB_PATH_MISSING; }
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot inspect '%s': %s", path, strerror(errno));
+            return MB_PATH_ERROR;
         }
-        return S_ISREG(st.st_mode) != 0;
+        if (S_ISLNK(st.st_mode)) { return MB_PATH_LINK; }
+        if (S_ISREG(st.st_mode)) { return MB_PATH_FILE; }
+        if (S_ISDIR(st.st_mode)) { return MB_PATH_DIR; }
     }
 #endif
+    mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "unsupported special file '%s'", path);
+    return MB_PATH_ERROR;
 }
 
-static bool mb_path_is_dir(const char *path) {
-    if (!path || path[0] == '\0') {
+/* Expand only Darwin's three root aliases. All other links stay visible. */
+static bool mb_copy_workspace_path(const char *path, char *out, size_t cap, MbWsError *err) {
+    const char *prefix = "";
+    const char *tail = path;
+#ifdef __APPLE__
+    if (path[0] == '/') {
+        const char *p = path;
+        for (;;) {
+            while (*p == '/') { ++p; }
+            if (p[0] == '.' && (p[1] == '/' || p[1] == '\0')) {
+                p += 1;
+                continue;
+            }
+            break;
+        }
+        if ((strncmp(p, "tmp", 3u) == 0 || strncmp(p, "etc", 3u) == 0 ||
+             strncmp(p, "var", 3u) == 0) && (p[3] == '/' || p[3] == '\0')) {
+            prefix = "/private/";
+            tail = p;
+        }
+    }
+#endif
+    int n = snprintf(out, cap, "%s%s", prefix, tail);
+    if (n < 0 || (size_t)n >= cap) {
+        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "candidate path too long");
         return false;
     }
+    return true;
+}
+
+/* Inspect each parent as a leaf. Keep ".." in the spelling so a link
+ * immediately before it cannot disappear during lexical normalization. */
+static MbPathKind mb_parent_kind(const char *base, const char *path, MbWsError *err) {
+    char prefix[4096];
+    size_t i = 0u;
+    if (!mb_copy_workspace_path(path, prefix, sizeof(prefix), err)) { return MB_PATH_ERROR; }
+#ifdef _WIN32
+    /* mb_is_root_dir recognizes UNC prefixes with normalized separators. */
+    for (i = 0u; prefix[i]; ++i) {
+        if (prefix[i] == '\\') { prefix[i] = '/'; }
+    }
+    i = 0u;
+#endif
+    while (base[i] && base[i] == prefix[i]) { ++i; }
+    for (; prefix[i]; ++i) {
+        MbPathKind kind;
+        if (prefix[i] != '/' || i == 0u || prefix[i - 1u] == '/') { continue; }
+#ifdef _WIN32
+        if (i == 2u && mb_has_drive_prefix(prefix)) { continue; }
+#endif
+        prefix[i] = '\0';
+        kind = mb_path_kind(prefix, err);
+        prefix[i] = '/';
+        if (kind != MB_PATH_DIR) { return kind; }
+    }
+    return MB_PATH_DIR;
+}
+
+static MbPathKind mb_required_kind(const char *path, MbWsError *err) {
+    MbPathKind kind = mb_path_kind(path, err);
+    if (kind == MB_PATH_LINK) {
+        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot use symlink or reparse point '%s' as workspace input or output", path);
+        return MB_PATH_ERROR;
+    }
+    return kind;
+}
+
+static bool mb_validate_file_path(const char *path, bool reading, MbWsError *err) {
+    MbPathKind kind;
+    if (!path || !*path) {
+        mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, path, 0u, "empty file path");
+        return false;
+    }
+    kind = mb_parent_kind("", path, err);
+    if (kind == MB_PATH_ERROR) { return false; }
+    if (kind != MB_PATH_DIR) {
+        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u,
+                      kind == MB_PATH_LINK ? "symlink or reparse point in parent of '%s'"
+                                           : "missing or invalid parent directory for '%s'", path);
+        return false;
+    }
+    kind = mb_required_kind(path, err);
+    if (kind == MB_PATH_ERROR) { return false; }
+    if (kind == MB_PATH_DIR || (reading && kind == MB_PATH_MISSING)) {
+        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "expected regular file at '%s'", path);
+        return false;
+    }
+    return true;
+}
+
+/* Manifests and interfaces need actual bytes. Validate and stream the
+ * same open object, even if the name is replaced after the initial probe. */
+static FILE *mb_open_regular(const char *path, size_t *read_size, MbWsError *err) {
+    FILE *fp;
+    int fd;
+    if (!mb_validate_file_path(path, read_size != NULL, err)) { return NULL; }
 #ifdef _WIN32
     {
-        DWORD attrs = GetFileAttributesA(path);
-        return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0u;
+        HANDLE h = CreateFileA(path, read_size ? GENERIC_READ : GENERIC_WRITE,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                               read_size ? OPEN_EXISTING : OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        BY_HANDLE_FILE_INFORMATION info;
+        if (h == INVALID_HANDLE_VALUE) {
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot open '%s': win32 error %lu",
+                          path, (unsigned long)GetLastError());
+            return NULL;
+        }
+        if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &info) ||
+            (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE))) {
+            CloseHandle(h);
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot verify regular file '%s'", path);
+            return NULL;
+        }
+        if (read_size) {
+            uint64_t sz = ((uint64_t)info.nFileSizeHigh << 32u) | info.nFileSizeLow;
+            if (sz > (uint64_t)(SIZE_MAX - 1u)) {
+                CloseHandle(h);
+                mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "file too large: '%s'", path);
+                return NULL;
+            }
+            *read_size = (size_t)sz;
+        } else if (!SetEndOfFile(h)) {
+            DWORD code = GetLastError();
+            CloseHandle(h);
+            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot truncate '%s': win32 error %lu",
+                          path, (unsigned long)code);
+            return NULL;
+        }
+        fd = _open_osfhandle((intptr_t)h, _O_BINARY | (read_size ? _O_RDONLY : _O_WRONLY));
+        if (fd < 0) {
+            CloseHandle(h);
+        }
+        fp = fd < 0 ? NULL : _fdopen(fd, read_size ? "rb" : "wb");
+        if (!fp && fd >= 0) { _close(fd); }
     }
 #else
     {
         struct stat st;
-        if (stat(path, &st) != 0) {
-            return false;
+        int flags = read_size ? O_RDONLY : (O_WRONLY | O_CREAT);
+        fd = open(path, flags | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0666);
+        if (fd >= 0) {
+            if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+                close(fd);
+                mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot verify regular file '%s'", path);
+                return NULL;
+            }
+            if (read_size) {
+                if (st.st_size < 0 || (uintmax_t)st.st_size > (uintmax_t)(SIZE_MAX - 1u)) {
+                    close(fd);
+                    mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "file too large: '%s'", path);
+                    return NULL;
+                }
+                *read_size = (size_t)st.st_size;
+            } else if (ftruncate(fd, 0) != 0) {
+                mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot truncate '%s': %s", path, strerror(errno));
+                close(fd);
+                return NULL;
+            }
         }
-        return S_ISDIR(st.st_mode) != 0;
+        fp = fd < 0 ? NULL : fdopen(fd, read_size ? "rb" : "wb");
+        if (!fp && fd >= 0) { close(fd); }
     }
 #endif
+    if (!fp) {
+        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot open '%s': %s", path, strerror(errno));
+    }
+    return fp;
 }
 
 static bool mb_read_entire_file(const char *path, char **out_buf, size_t *out_len, MbWsError *err) {
     FILE *fp;
-    size_t sz;
+    size_t sz = 0u;
     char *buf;
     size_t nread;
+    bool complete;
 
     *out_buf = NULL;
     if (out_len) {
         *out_len = 0u;
     }
-#ifdef _WIN32
-    {
-        HANDLE h = CreateFileA(
-            path,
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            NULL,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            NULL
-        );
-        BY_HANDLE_FILE_INFORMATION info;
-        uint64_t fsz;
-        if (h == INVALID_HANDLE_VALUE) {
-            mb_ws_set_err(
-                err,
-                MB_WS_ERR_IO,
-                path,
-                0u,
-                "cannot open '%s': win32 error %lu",
-                path,
-                (unsigned long)GetLastError()
-            );
-            return false;
-        }
-        if (!GetFileInformationByHandle(h, &info)) {
-            DWORD win_err = GetLastError();
-            CloseHandle(h);
-            mb_ws_set_err(
-                err,
-                MB_WS_ERR_IO,
-                path,
-                0u,
-                "cannot stat '%s': win32 error %lu",
-                path,
-                (unsigned long)win_err
-            );
-            return false;
-        }
-        CloseHandle(h);
-        if ((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "'%s' is not a regular file", path);
-            return false;
-        }
-        fsz = (((uint64_t)info.nFileSizeHigh) << 32u) | (uint64_t)info.nFileSizeLow;
-        if (fsz > (uint64_t)(SIZE_MAX - 1u)) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "file too large: '%s'", path);
-            return false;
-        }
-        sz = (size_t)fsz;
-    }
-#else
-    {
-        struct stat st;
-        if (stat(path, &st) != 0) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot stat '%s': %s", path, strerror(errno));
-            return false;
-        }
-        if (!S_ISREG(st.st_mode)) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "'%s' is not a regular file", path);
-            return false;
-        }
-        if (st.st_size < 0 || (uintmax_t)st.st_size > (uintmax_t)(SIZE_MAX - 1u)) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "file too large: '%s'", path);
-            return false;
-        }
-        sz = (size_t)st.st_size;
-    }
-#endif
-    fp = fopen(path, "rb");
-    if (!fp) {
-        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot open '%s': %s", path, strerror(errno));
-        return false;
-    }
+    fp = mb_open_regular(path, &sz, err);
+    if (!fp) { return false; }
     buf = (char *)malloc(sz + 1u);
     if (!buf) {
         fclose(fp);
@@ -429,14 +541,13 @@ static bool mb_read_entire_file(const char *path, char **out_buf, size_t *out_le
         return false;
     }
     nread = sz > 0u ? fread(buf, 1u, sz, fp) : 0u;
-    if (nread != sz || ferror(fp)) {
+    complete = nread == sz && fgetc(fp) == EOF && !ferror(fp);
+    if (fclose(fp) != 0 || !complete) {
         free(buf);
-        fclose(fp);
-        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "short read on '%s'", path);
+        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "incomplete or changing file '%s'", path);
         return false;
     }
     buf[sz] = '\0';
-    fclose(fp);
     *out_buf = buf;
     if (out_len) {
         *out_len = sz;
@@ -446,17 +557,17 @@ static bool mb_read_entire_file(const char *path, char **out_buf, size_t *out_le
 
 static bool mb_normalize_path(const char *path, char *out, size_t out_cap, MbWsError *err) {
     char combined[4096];
-    const char *segs[512];
-    size_t seg_lens[512];
+    char normalized[4096];
+    size_t seg_offsets[512];
     size_t seg_count = 0u;
+    size_t min_seg_depth = 0u;
+    size_t non_dir_depth = 0u;
     bool is_abs = false;
     const char *p;
     size_t pos;
-    size_t i;
 #ifdef _WIN32
     char drive_letter = '\0';
     bool is_unc = false;
-    size_t min_seg_depth = 0u;
 #endif
 
     if (!path || path[0] == '\0' || !out || out_cap == 0u) {
@@ -465,19 +576,16 @@ static bool mb_normalize_path(const char *path, char *out, size_t out_cap, MbWsE
     }
 
     if (mb_is_abs_path(path)) {
-        if (strlen(path) >= sizeof(combined)) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "path too long");
-            return false;
-        }
-        (void)snprintf(combined, sizeof(combined), "%s", path);
+        if (!mb_copy_workspace_path(path, combined, sizeof(combined), err)) { return false; }
     } else {
         char cwd[2048];
         int n;
 #ifdef _WIN32
         if (mb_has_drive_prefix(path)) {
-            /* Let Win32 resolve drive-relative paths like "D:src" against that drive's CWD. */
-            DWORD full_len = GetFullPathNameA(path, (DWORD)sizeof(combined), combined, NULL);
-            if (full_len == 0u || (size_t)full_len >= sizeof(combined)) {
+            /* Resolve only the drive CWD. Win32 would collapse link/.. in the suffix. */
+            char drive_cwd[] = { path[0], ':', '.', '\0' };
+            DWORD full_len = GetFullPathNameA(drive_cwd, (DWORD)sizeof(cwd), cwd, NULL);
+            if (full_len == 0u || (size_t)full_len >= sizeof(cwd)) {
                 mb_ws_set_err(
                     err,
                     MB_WS_ERR_IO,
@@ -489,7 +597,7 @@ static bool mb_normalize_path(const char *path, char *out, size_t out_cap, MbWsE
                 );
                 return false;
             }
-            n = (int)full_len;
+            n = snprintf(combined, sizeof(combined), "%s/%s", cwd, path + 2);
         } else {
             if (!_getcwd(cwd, (int)sizeof(cwd))) {
                 mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "_getcwd failed: %s", strerror(errno));
@@ -532,6 +640,17 @@ static bool mb_normalize_path(const char *path, char *out, size_t out_cap, MbWsE
     is_abs = (combined[0] == '/');
 #endif
 
+    pos = 0u;
+#ifdef _WIN32
+    if (drive_letter != '\0') {
+        normalized[pos++] = drive_letter;
+        normalized[pos++] = ':';
+    } else if (is_unc) {
+        normalized[pos++] = '/';
+    }
+#endif
+    if (is_abs) { normalized[pos++] = '/'; }
+
     while (*p != '\0') {
         const char *start;
         size_t len;
@@ -550,85 +669,48 @@ static bool mb_normalize_path(const char *path, char *out, size_t out_cap, MbWsE
             continue;
         }
         if (len == 2u && start[0] == '.' && start[1] == '.') {
-#ifdef _WIN32
             if (seg_count > min_seg_depth) {
-                --seg_count;
+                pos = seg_offsets[--seg_count];
+                if (seg_count < non_dir_depth) { non_dir_depth = 0u; }
             }
-#else
-            if (seg_count > 0u) {
-                --seg_count;
-            }
-#endif
             continue;
         }
-        if (seg_count >= sizeof(segs) / sizeof(segs[0])) {
+        if (seg_count >= sizeof(seg_offsets) / sizeof(seg_offsets[0])) {
             mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "path nesting too deep");
             return false;
         }
-        segs[seg_count] = start;
-        seg_lens[seg_count] = len;
+        /* Each segment and separator consumes at most its spelling in combined. */
+        seg_offsets[seg_count] = pos;
+        if (seg_count > 0u) { normalized[pos++] = '/'; }
         ++seg_count;
+        memcpy(normalized + pos, start, len);
+        pos += len;
+        normalized[pos] = '\0';
+        /* Inspect parents before ".." can erase them. A missing path or
+         * regular file has no children to inspect until we pop it. */
+        if (*p != '\0' && seg_count > min_seg_depth && non_dir_depth == 0u) {
+            MbPathKind kind = mb_required_kind(normalized, err);
+            if (kind == MB_PATH_ERROR) { return false; }
+            if (kind == MB_PATH_MISSING || kind == MB_PATH_FILE) { non_dir_depth = seg_count; }
+        }
     }
-
-    pos = 0u;
-#ifdef _WIN32
-    if (drive_letter != '\0') {
-        if (pos + (is_abs ? 3u : 2u) >= out_cap) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
-            return false;
-        }
-        out[pos++] = drive_letter;
-        out[pos++] = ':';
-        if (is_abs) {
-            out[pos++] = '/';
-        }
-    } else if (is_unc) {
-        if (pos + 2u >= out_cap) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
-            return false;
-        }
-        out[pos++] = '/';
-        out[pos++] = '/';
-    } else if (is_abs) {
-        if (pos + 1u >= out_cap) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
-            return false;
-        }
-        out[pos++] = '/';
+    if (pos == 0u) { normalized[pos++] = '.'; }
+    if (pos >= out_cap) {
+        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
+        return false;
     }
-#else
-    if (is_abs) {
-        if (pos + 1u >= out_cap) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
-            return false;
-        }
-        out[pos++] = '/';
-    }
-#endif
-    for (i = 0u; i < seg_count; ++i) {
-        if (i > 0u) {
-            if (pos + 1u >= out_cap) {
-                mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
-                return false;
-            }
-            out[pos++] = '/';
-        }
-        if (pos + seg_lens[i] >= out_cap) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
-            return false;
-        }
-        memcpy(out + pos, segs[i], seg_lens[i]);
-        pos += seg_lens[i];
-    }
-    if (pos == 0u) {
-        if (out_cap < 2u) {
-            mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "output path buffer too small");
-            return false;
-        }
-        out[pos++] = '.';
-    }
+    memcpy(out, normalized, pos);
     out[pos] = '\0';
     return true;
+}
+
+/* lstat only inspects the final component. Check each new component
+ * below the known common directory before probing a nested module or dep. */
+static MbPathKind mb_candidate_kind(const char *base, const char *path, MbWsError *err) {
+    MbPathKind kind = mb_parent_kind(base, path, err);
+    if (kind == MB_PATH_FILE) { return MB_PATH_MISSING; }
+    if (kind != MB_PATH_DIR) { return kind; }
+    return mb_path_kind(path, err);
 }
 
 static bool mb_join_and_normalize(
@@ -643,20 +725,24 @@ static bool mb_join_and_normalize(
     if (!rel || rel[0] == '\0') {
         return mb_normalize_path(base_dir, out, out_cap, err);
     }
-    if (mb_is_abs_path(rel)) {
-        return mb_normalize_path(rel, out, out_cap, err);
-    }
+    bool absolute = mb_is_abs_path(rel);
 #ifdef _WIN32
-    if (mb_has_drive_prefix(rel)) {
-        return mb_normalize_path(rel, out, out_cap, err);
-    }
+    absolute = absolute || mb_has_drive_prefix(rel);
 #endif
-    n = snprintf(joined, sizeof(joined), "%s/%s", base_dir, rel);
-    if (n < 0 || (size_t)n >= sizeof(joined)) {
-        mb_ws_set_err(err, MB_WS_ERR_IO, rel, 0u, "joined path too long");
+    if (!absolute) {
+        n = snprintf(joined, sizeof(joined), "%s/%s", base_dir, rel);
+        if (n < 0 || (size_t)n >= sizeof(joined)) {
+            mb_ws_set_err(err, MB_WS_ERR_IO, rel, 0u, "joined path too long");
+            return false;
+        }
+    }
+    if (!mb_normalize_path(absolute ? rel : joined, out, out_cap, err)) { return false; }
+    MbPathKind kind = mb_candidate_kind(base_dir, out, err);
+    if (kind == MB_PATH_LINK) {
+        mb_ws_set_err(err, MB_WS_ERR_IO, out, 0u, "symlink or reparse point in workspace path '%s'", out);
         return false;
     }
-    return mb_normalize_path(joined, out, out_cap, err);
+    return kind != MB_PATH_ERROR;
 }
 
 static const char *mb_last_path_sep(const char *path) {
@@ -1155,6 +1241,7 @@ bool mb_cfg_eval(const char *expr, const MbTargetCfg *cfg, bool *out_result, MbW
  * ========================================================================= */
 
 static bool mb_pick_bl_or_rs(
+    const char *base,
     const char *bl_path,
     const char *rs_path,
     char *out_path,
@@ -1162,8 +1249,20 @@ static bool mb_pick_bl_or_rs(
     bool *out_found,
     MbWsError *err
 ) {
-    bool has_bl = mb_path_is_file(bl_path);
-    bool has_rs = mb_path_is_file(rs_path);
+    MbPathKind bl = mb_candidate_kind(base, bl_path, err);
+    if (bl == MB_PATH_ERROR) { return false; }
+    MbPathKind rs = mb_candidate_kind(base, rs_path, err);
+    if (rs == MB_PATH_ERROR) { return false; }
+    /* Bootstrap hashes link spelling and resolved regular-file bytes.
+     * Module discovery still excludes links, including linked parents. */
+    if (bl == MB_PATH_LINK) {
+        (void)fprintf(stderr, "warning[workspace]: not following symlink or reparse point in '%s'\n", bl_path);
+    }
+    if (rs == MB_PATH_LINK) {
+        (void)fprintf(stderr, "warning[workspace]: not following symlink or reparse point in '%s'\n", rs_path);
+    }
+    bool has_bl = bl == MB_PATH_FILE;
+    bool has_rs = rs == MB_PATH_FILE;
 
     if (has_bl && has_rs) {
         mb_ws_set_err(
@@ -1227,7 +1326,7 @@ bool mb_ws_discover_crate_root(
         return false;
     }
 
-    if (!mb_pick_bl_or_rs(bl_path, rs_path, out_path, out_cap, &found, err)) {
+    if (!mb_pick_bl_or_rs(norm_dir, bl_path, rs_path, out_path, out_cap, &found, err)) {
         return false;
     }
     if (!found) {
@@ -1285,7 +1384,9 @@ bool mb_ws_resolve_mod_path(
         return false;
     }
 
-    if (mb_path_is_dir(norm_parent)) {
+    MbPathKind parent_kind = mb_required_kind(norm_parent, err);
+    if (parent_kind == MB_PATH_ERROR) { return false; }
+    if (parent_kind == MB_PATH_DIR) {
         (void)snprintf(parent_dir, sizeof(parent_dir), "%s", norm_parent);
     } else {
         mb_dirname_copy(norm_parent, parent_dir, sizeof(parent_dir));
@@ -1297,7 +1398,9 @@ bool mb_ws_resolve_mod_path(
         if (!mb_join_and_normalize(parent_dir, explicit_path_attr, candidate, sizeof(candidate), err)) {
             return false;
         }
-        if (!mb_path_is_file(candidate)) {
+        MbPathKind kind = mb_required_kind(candidate, err);
+        if (kind == MB_PATH_ERROR) { return false; }
+        if (kind != MB_PATH_FILE) {
             mb_ws_set_err(
                 err,
                 MB_WS_ERR_NOT_FOUND,
@@ -1319,7 +1422,7 @@ bool mb_ws_resolve_mod_path(
     }
 
     /* Determine search directory based on whether parent is a root/mod file or a leaf module file. */
-    if (mb_path_is_dir(norm_parent)) {
+    if (parent_kind == MB_PATH_DIR) {
         (void)snprintf(search_dir, sizeof(search_dir), "%s", norm_parent);
     } else {
         const char *base = mb_basename_ptr(norm_parent);
@@ -1343,18 +1446,18 @@ bool mb_ws_resolve_mod_path(
         }
     }
 
-    if (snprintf(flat_bl, sizeof(flat_bl), "%s/%s.bl", search_dir, mod_name) >= (int)sizeof(flat_bl) ||
-        snprintf(flat_rs, sizeof(flat_rs), "%s/%s.rs", search_dir, mod_name) >= (int)sizeof(flat_rs) ||
-        snprintf(dir_bl, sizeof(dir_bl), "%s/%s/mod.bl", search_dir, mod_name) >= (int)sizeof(dir_bl) ||
-        snprintf(dir_rs, sizeof(dir_rs), "%s/%s/mod.rs", search_dir, mod_name) >= (int)sizeof(dir_rs)) {
+    if ((n = snprintf(flat_bl, sizeof(flat_bl), "%s/%s.bl", search_dir, mod_name)) < 0 || (size_t)n >= sizeof(flat_bl) ||
+        (n = snprintf(flat_rs, sizeof(flat_rs), "%s/%s.rs", search_dir, mod_name)) < 0 || (size_t)n >= sizeof(flat_rs) ||
+        (n = snprintf(dir_bl, sizeof(dir_bl), "%s/%s/mod.bl", search_dir, mod_name)) < 0 || (size_t)n >= sizeof(dir_bl) ||
+        (n = snprintf(dir_rs, sizeof(dir_rs), "%s/%s/mod.rs", search_dir, mod_name)) < 0 || (size_t)n >= sizeof(dir_rs)) {
         mb_ws_set_err(err, MB_WS_ERR_IO, search_dir, 0u, "candidate module path too long");
         return false;
     }
 
-    if (!mb_pick_bl_or_rs(flat_bl, flat_rs, flat_pick, sizeof(flat_pick), &has_flat, err)) {
+    if (!mb_pick_bl_or_rs(parent_dir, flat_bl, flat_rs, flat_pick, sizeof(flat_pick), &has_flat, err)) {
         return false;
     }
-    if (!mb_pick_bl_or_rs(dir_bl, dir_rs, dir_pick, sizeof(dir_pick), &has_dir, err)) {
+    if (!mb_pick_bl_or_rs(parent_dir, dir_bl, dir_rs, dir_pick, sizeof(dir_pick), &has_dir, err)) {
         return false;
     }
 
@@ -2499,7 +2602,9 @@ bool mb_ws_find_workspace_root(
     if (!mb_normalize_path(start_dir, cur_dir, sizeof(cur_dir), err)) {
         return false;
     }
-    if (mb_path_is_file(cur_dir)) {
+    MbPathKind start_kind = mb_required_kind(cur_dir, err);
+    if (start_kind == MB_PATH_ERROR) { return false; }
+    if (start_kind == MB_PATH_FILE) {
         char parent[4096];
         mb_dirname_copy(cur_dir, parent, sizeof(parent));
         (void)snprintf(cur_dir, sizeof(cur_dir), "%s", parent);
@@ -2507,8 +2612,16 @@ bool mb_ws_find_workspace_root(
 
     for (;;) {
         char cand[4096];
-        int n = snprintf(cand, sizeof(cand), "%s/Cargo.toml", cur_dir);
-        if (n > 0 && (size_t)n < sizeof(cand) && mb_path_is_file(cand)) {
+        const char *sep = cur_dir[strlen(cur_dir) - 1u] == '/' ? "" : "/";
+        int n = snprintf(cand, sizeof(cand), "%s%sCargo.toml", cur_dir, sep);
+        MbPathKind kind;
+        if (n <= 0 || (size_t)n >= sizeof(cand)) {
+            mb_ws_set_err(err, MB_WS_ERR_IO, cur_dir, 0u, "workspace manifest path too long");
+            return false;
+        }
+        kind = mb_required_kind(cand, err);
+        if (kind == MB_PATH_ERROR) { return false; }
+        if (kind == MB_PATH_FILE) {
             char *src = NULL;
             size_t len = 0u;
             bool has_ws = false;
@@ -2574,7 +2687,9 @@ static bool mb_manifest_path(const char *input, char *path, size_t cap, MbWsErro
     if (!mb_normalize_path(input, path, cap, err)) {
         return false;
     }
-    if (mb_path_is_dir(path)) {
+    MbPathKind kind = mb_required_kind(path, err);
+    if (kind == MB_PATH_ERROR) { return false; }
+    if (kind == MB_PATH_DIR) {
         size_t len = strlen(path);
         const char *suffix = path[len - 1u] == '/' ? "Cargo.toml" : "/Cargo.toml";
         size_t n = strlen(suffix);
@@ -2667,7 +2782,7 @@ static bool mb_load_manifest(
                 return false;
             }
             m.has_lib = true;
-        } else if (disc_err.code == MB_WS_ERR_AMBIGUOUS_EXT) {
+        } else if (disc_err.code != MB_WS_ERR_NOT_FOUND) {
             if (err) {
                 *err = disc_err;
             }
@@ -2703,9 +2818,14 @@ static bool mb_load_manifest(
         } else if (m.bins[i].name != NULL) {
             char bl1[4096], rs1[4096], pick[4096];
             bool found = false;
-            (void)snprintf(bl1, sizeof(bl1), "%s/src/bin/%s.bl", m.crate_dir, m.bins[i].name);
-            (void)snprintf(rs1, sizeof(rs1), "%s/src/bin/%s.rs", m.crate_dir, m.bins[i].name);
-            if (!mb_pick_bl_or_rs(bl1, rs1, pick, sizeof(pick), &found, err)) {
+            int nbl = snprintf(bl1, sizeof(bl1), "%s/src/bin/%s.bl", m.crate_dir, m.bins[i].name);
+            int nrs = snprintf(rs1, sizeof(rs1), "%s/src/bin/%s.rs", m.crate_dir, m.bins[i].name);
+            if (nbl < 0 || (size_t)nbl >= sizeof(bl1) || nrs < 0 || (size_t)nrs >= sizeof(rs1)) {
+                mb_ws_set_err(err, MB_WS_ERR_IO, manifest_path, 0u, "binary source path too long");
+                mb_ws_crate_free(&m);
+                return false;
+            }
+            if (!mb_pick_bl_or_rs(m.crate_dir, bl1, rs1, pick, sizeof(pick), &found, err)) {
                 mb_ws_crate_free(&m);
                 return false;
             }
@@ -2743,7 +2863,7 @@ static bool mb_load_manifest(
             }
             m.bins = next;
             m.bin_count = 1u;
-        } else if (disc_err.code == MB_WS_ERR_AMBIGUOUS_EXT) {
+        } else if (disc_err.code != MB_WS_ERR_NOT_FOUND) {
             if (err) {
                 *err = disc_err;
             }
@@ -4261,15 +4381,14 @@ bool mb_mbi_write_file(const MbCrateIface *iface, const char *path, MbWsError *e
     if (!mb_mbi_serialize(iface, &buf, &len, err)) {
         return false;
     }
-    fp = fopen(path, "wb");
+    fp = mb_open_regular(path, NULL, err);
     if (!fp) {
         free(buf);
-        mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "cannot open '%s' for writing: %s", path, strerror(errno));
         return false;
     }
     nw = len > 0u ? fwrite(buf, 1u, len, fp) : 0u;
     free(buf);
-    if (nw != len || fclose(fp) != 0) {
+    if (fclose(fp) != 0 || nw != len) {
         mb_ws_set_err(err, MB_WS_ERR_IO, path, 0u, "failed writing '%s'", path);
         return false;
     }
@@ -4597,6 +4716,13 @@ bool mb_ws_compile_objects_parallel(
                 mb_ws_set_err(err, MB_WS_ERR_INVALID_ARG, NULL, 0u, "unit %zu has empty c_path or o_path", u);
                 return false;
             }
+            if (!mb_validate_file_path(units[u].o_path, false, err)) {
+                res.exit_status = 1;
+                res.failed_index = u;
+                (void)snprintf(res.failed_path, sizeof(res.failed_path), "%s", units[u].o_path);
+                if (out_result) { *out_result = res; }
+                return false;
+            }
         }
     }
     if (max_jobs > unit_count) {
@@ -4896,8 +5022,11 @@ bool mb_ws_compile_objects_parallel(
             target_exe = exe_buf;
         }
 
-        if (!argv) {
-            mb_ws_set_err(err, MB_WS_ERR_OOM, target_exe, 0u, "out of memory building link argv");
+        if (!argv || !mb_validate_file_path(target_exe, false, err)) {
+            if (!argv) {
+                mb_ws_set_err(err, MB_WS_ERR_OOM, target_exe, 0u, "out of memory building link argv");
+            }
+            free(argv);
             res.ok = false;
             res.exit_status = 1;
             res.failed_in_link = true;
@@ -5001,8 +5130,11 @@ bool mb_ws_compile_objects_parallel(
         pid_t done;
         int code;
 
-        if (!argv) {
-            mb_ws_set_err(err, MB_WS_ERR_OOM, out_exe, 0u, "out of memory building link argv");
+        if (!argv || !mb_validate_file_path(out_exe, false, err)) {
+            if (!argv) {
+                mb_ws_set_err(err, MB_WS_ERR_OOM, out_exe, 0u, "out of memory building link argv");
+            }
+            free(argv);
             res.ok = false;
             res.exit_status = 1;
             res.failed_in_link = true;

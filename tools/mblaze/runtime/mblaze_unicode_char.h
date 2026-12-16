@@ -1,6 +1,7 @@
 #ifndef MBLAZE_UNICODE_CHAR_H
 #define MBLAZE_UNICODE_CHAR_H
 
+#include "mblaze_sys_state.h"
 #include <stddef.h>
 #include <stdint.h>
 
