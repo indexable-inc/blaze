@@ -2,7 +2,7 @@
   "crate": "scripts",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3908,
+  "last_pr": 3949,
   "fixed": [
     {
       "pr": 3908,
@@ -81,17 +81,46 @@
         "scripts/src/bin/unicode_tables.rs",
         "scripts/src/bin/untyped.rs"
       ]
+    },
+    {
+      "pr": 3949,
+      "lane": "H77",
+      "severity": "P1",
+      "summary": "Extract shared checkout, base-ledger, and source-walk helpers; harden atomic/lock/walk primitives; enforce pinned workflow refs, 16-column KPI schema, and deduplicated multicall dispatch across scripts",
+      "mechanism": "Added shared scripts/src/bin/thirdparty/{checkout,base_list,sources}.rs helpers and hardened atomic/lock/walk (unwind cleanup, lock-target validation, symlink-safe traversal); pinned Git comparisons, strict path/CRLF handling, and failure propagation across land/smoke/gate/changed; deduplicated blaze_scripts.rs dispatch and JSON escaping; enforced the 16-column KPI schema and isolated retained workspaces in perfladder; hardened corpus/smith/superopt lookup, shrink cleanup, and multi-file repro discovery (net -226 LOC across 52 files).",
+      "files": [
+        "scripts/src/bin/blaze_scripts.rs",
+        "scripts/src/bin/changed.rs",
+        "scripts/src/bin/corpus.rs",
+        "scripts/src/bin/corpus/driver.rs",
+        "scripts/src/bin/docs.rs",
+        "scripts/src/bin/gate.rs",
+        "scripts/src/bin/land.rs",
+        "scripts/src/bin/perfladder.rs",
+        "scripts/src/bin/perfladder/profile.rs",
+        "scripts/src/bin/perfladder/stressors.rs",
+        "scripts/src/bin/smith.rs",
+        "scripts/src/bin/smoke.rs",
+        "scripts/src/bin/superopt.rs",
+        "scripts/src/bin/thirdparty/atomic.rs",
+        "scripts/src/bin/thirdparty/base_list.rs",
+        "scripts/src/bin/thirdparty/checkout.rs",
+        "scripts/src/bin/thirdparty/lock.rs",
+        "scripts/src/bin/thirdparty/sources.rs",
+        "scripts/src/bin/thirdparty/walk.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Unified workspace scripts crate with multicall blaze-scripts entry point; Wave-2 deep de-jank complete in H54 (#3908)."
+    "notes": "Unified workspace scripts crate with multicall blaze-scripts entry point; Wave-2 deep de-jank complete in H54 (#3908) and cross-script seam consolidation complete in H77 (#3949)."
   },
   "conclusions": [
-    "All audited P0/P1 script security, proof, numerical, locking, atomic-write, and gate-verification bugs were fixed by construction in H54 (#3908).",
-    "Shared atomic-write, directory-lock, and checked filesystem walk helpers eliminate duplicated non-atomic file mutations across scripts.",
+    "All audited P0/P1 script security, proof, numerical, locking, atomic-write, gate-verification, and cross-script seam bugs were fixed by construction in H54 (#3908) and H77 (#3949; source-only review pending runtime execution).",
+    "Shared atomic-write, directory-lock, checked walk, checkout resolution, base-ledger, and source-collection helpers under scripts/src/bin/thirdparty/ eliminate duplicated file/Git scaffolding across scripts.",
+    "Follow-up: scripts/Cargo.toml comments claim 20 bundled scripts while CI invokes 16 plus standalone changed; tools/orc/kpis.tab is absent in-tree so KPI schema checks were verified against the REPL reader and fixtures.",
     "Cross-crate follow-up (blaze-script): crates/blaze-script/src/{lib,child}.rs still conflate missing files with read errors, perform unchecked deadline addition, have a Stage-0-incompatible let-chain, and can leave subprocess descendants alive on timeout.",
     "Cross-crate follow-up (blaze-core): crates/blaze-core/src/temp.rs removes predictable pre-existing temporary paths."
   ]

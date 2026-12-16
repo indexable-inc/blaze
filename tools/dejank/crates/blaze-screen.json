@@ -1,8 +1,8 @@
 {
   "crate": "blaze-screen",
   "status": "clean",
-  "wave": 1,
-  "last_pr": 3894,
+  "wave": 2,
+  "last_pr": 3949,
   "fixed": [
     {
       "pr": 3894,
@@ -45,35 +45,36 @@
         "crates/blaze-screen/src/test_tui.rs",
         "crates/blaze-screen/src/top_view.rs"
       ]
-    }
-  ],
-  "open": [
-    {
-      "severity": "P2",
-      "summary": "Fragmented child PTY output can interleave with dock redraws and generic sparkline capacities above 255 exceed internal counters",
-      "files": [
-        "crates/blaze-screen/src/split_pane.rs",
-        "crates/blaze-screen/src/core_meter.rs"
-      ],
-      "blocked_by": null
     },
     {
+      "pr": 3949,
+      "lane": "H77",
       "severity": "P2",
-      "summary": "Long test names can prevent executing-slot removal and full-width top-view rows can clip rightmost border during EL clearing",
+      "summary": "Unify OSC 9;4 progress and terminal detection with blaze-report, defer split-pane redraws across fragmented PTY sequences, widen sparkline counters, fix long test-name slot removal, and prevent top-view border clipping",
+      "mechanism": "Re-exported blaze_report::terminal::{Progress as OscProgress, write_osc_progress} and shared terminal/tmux/GNU-screen detection; added UTF-8/CSI/DCS/OSC fragment state tracking in split_pane.rs to defer dock redraws safely and widened sparkline counters; fixed long-name executing-slot removal and elapsed timing in test_tui.rs; cleared rows before painting right borders in top_view.rs; consolidated DEC-2026 sync framing and progress arithmetic.",
       "files": [
+        "crates/blaze-screen/src/caps.rs",
+        "crates/blaze-screen/src/core_meter.rs",
+        "crates/blaze-screen/src/dashboard.rs",
+        "crates/blaze-screen/src/encode.rs",
+        "crates/blaze-screen/src/osc_progress.rs",
+        "crates/blaze-screen/src/run_line.rs",
+        "crates/blaze-screen/src/split_pane.rs",
         "crates/blaze-screen/src/test_tui.rs",
+        "crates/blaze-screen/src/theme.rs",
         "crates/blaze-screen/src/top_view.rs"
-      ],
-      "blocked_by": null
+      ]
     }
   ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Cohesive sans-IO terminal rendering crate; shared display-width and clipping primitives belong in encode.rs."
+    "notes": "Cohesive sans-IO terminal rendering crate; shared display-width/clipping primitives live in encode.rs and shared OSC/terminal detection is unified with blaze-report."
   },
   "conclusions": [
-    "Preserves #![no_std], #![forbid(unsafe_code)], public APIs, and Stage-0 mblaze compatibility with zero let-chains or finite-enum wildcards (#3894).",
-    "No unbounded history growth or quadratic redraw cliffs found in static audit (#3894)."
+    "Preserves #![no_std], #![forbid(unsafe_code)], public APIs, and Stage-0 mblaze compatibility with zero let-chains or finite-enum wildcards (#3894, #3949).",
+    "All four Wave-1 P2 findings (split-pane fragmented PTY interleaving, sparkline counter width in split_pane.rs, long test-name slot removal, and top-view right-border clipping) were resolved in H77 (#3949; source-only review pending runtime execution).",
+    "No unbounded history growth or quadratic redraw cliffs found in static audit (#3894, #3949)."
   ]
 }
