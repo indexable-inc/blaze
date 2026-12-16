@@ -19,6 +19,7 @@
 //! layout.
 
 use std::alloc::Global;
+use std::borrow::Cow;
 use std::boxed::Box;
 use std::format;
 use std::string::String;
@@ -530,29 +531,42 @@ fn adt_row<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>,item: ItemKey, adt
     }
 }
 
-/// A body's literals' texts, owned; lent as [`Lits`].
-struct LitTable {
-    text: String,
+/// Ordinary literals index the owner's retained source. Only rewritten or
+/// macro-expanded bodies need a separate buffer after the ZIR is dropped.
+struct LitTable<'n> {
+    text: Cow<'n, str>,
     exprs: (Vec<ExprId, Alloc<'static>>, Vec<Range, Alloc<'static>>),
     pats: (Vec<PatId, Alloc<'static>>, Vec<Range, Alloc<'static>>),
 }
 
-impl LitTable {
+impl<'n> LitTable<'n> {
     /// Every literal of `body`, read where it was written (`ZirBodyView::text_at`), never at its site.
     /// `alloc`: kept with the checked body in [`Consts`] past the body's check, so the store's
     /// own allocator (`store.tys.alloc()`), never the per-body scratch.
-    fn of(view: &ZirBodyView<'_>, body: &TypeckBody, item: ItemKey, alloc: Alloc<'static>) -> Result<LitTable, ConstFail> {
-        let mut t = LitTable { text: String::new(), exprs: (Vec::new_in(alloc), Vec::new_in(alloc)), pats: (Vec::new_in(alloc), Vec::new_in(alloc)) };
-        let put = |text: &mut String, s: &str| {
-            let start = text.len() as u32;
+    fn of(view: &ZirBodyView<'_>, body: &TypeckBody, item: ItemKey, source: &'n str, alloc: Alloc<'static>) -> Result<Self, ConstFail> {
+        let text = if view.expansion_keys.is_empty() && core::ptr::eq(view.item(), source) {
+            Cow::Borrowed(source)
+        } else {
+            Cow::Owned(String::new())
+        };
+        let mut t = LitTable { text, exprs: (Vec::new_in(alloc), Vec::new_in(alloc)), pats: (Vec::new_in(alloc), Vec::new_in(alloc)) };
+        let put = |text: &mut Cow<'n, str>, range: blaze_zir::body::BodyRange| -> Result<Range, ConstFail> {
+            let s = view.text_at(range).map_err(|_| ConstFail::Literal { item })?;
+            if let Cow::Borrowed(_) = text && let Some(raw) = view.item_relative(range) {
+                return Ok(Range { start: raw.start, end: raw.end });
+            }
+            // If a synthetic expansion has no expansion key, preserve all
+            // preceding source offsets by materializing the borrowed text.
+            let text = text.to_mut();
+            let start = u32::try_from(text.len()).map_err(|_| ConstFail::Literal { item })?;
             text.push_str(s);
-            Range { start, end: text.len() as u32 }
+            let end = u32::try_from(text.len()).map_err(|_| ConstFail::Literal { item })?;
+            Ok(Range { start, end })
         };
         for (i, e) in body.exprs.iter().enumerate() {
             if let tc::Expr::Lit(_) = e {
                 let id = ExprId(i as u32);
-                let s = view.expr_range(id).ok().and_then(|r| view.text_at(r).ok()).ok_or(ConstFail::Literal { item })?;
-                let r = put(&mut t.text, s);
+                let r = put(&mut t.text, view.expr_range(id).map_err(|_| ConstFail::Literal { item })?)?;
                 t.exprs.0.push(id);
                 t.exprs.1.push(r);
             }
@@ -560,8 +574,7 @@ impl LitTable {
         for (i, p) in body.pats.iter().enumerate() {
             if let tc::Pat::Lit(_) | tc::Pat::NegLit(_) = p {
                 let id = PatId(i as u32);
-                let s = view.pat_range(id).ok().and_then(|r| view.text_at(r).ok()).ok_or(ConstFail::Literal { item })?;
-                let r = put(&mut t.text, s);
+                let r = put(&mut t.text, view.pat_range(id).map_err(|_| ConstFail::Literal { item })?)?;
                 t.pats.0.push(id);
                 t.pats.1.push(r);
             }
@@ -574,18 +587,75 @@ impl LitTable {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn literal_ranges_borrow_only_the_lowered_source() {
+    use super::tables::head_tests::{a, world_of};
+
+    let (names, sized, frame) = world_of("#![no_std]\npub const PAIR: (char, char) = ('λ', 'Ω');");
+    let mut pair = None;
+    assert!(NamesSource::each_item(names, 0, &mut |key, _| {
+        if NamesSource::name_of(names, key) == Some("PAIR") {
+            pair = Some(key);
+        }
+    }));
+    let prepared = Prepares::new_in(frame.alloc(blaze_own::Erased::new(frame)).bump());
+    let mut keys = Keys::new_in(a());
+    let mut store = Store::new(sized, frame, a());
+    let body = lower_fn(names, prepared, &mut keys, &mut store, pair.expect("fixture constant")).expect("lower PAIR");
+    let view = body.lowered.view();
+    let direct = LitTable::of(&view, &body.typeck, body.owner, view.item(), a()).expect("source literals");
+    let rewritten = LitTable::of(&view, &body.typeck, body.owner, "different source", a()).expect("rewritten literals");
+    assert!(matches!(&direct.text, Cow::Borrowed(_)));
+    assert!(matches!(&rewritten.text, Cow::Owned(_)));
+    assert_eq!(direct.exprs.0.len(), 2);
+    for &id in &direct.exprs.0 {
+        let expected = view.text_at(view.expr_range(id).unwrap()).unwrap();
+        assert_eq!(direct.lend().expr(id), Some(expected));
+        assert_eq!(rewritten.lend().expr(id), Some(expected));
+    }
+}
+
 /// One checked owner body the evaluator reads: its types in its own table (`tys`). Shared across
 /// the owner itself (as a `const`, `static`, `const fn`, or opaque definer) and every
 /// `const { .. }` block or promoted borrow inside it ([`BodyRootEntry`]).
 struct ConstBody<'n> {
-    key: ItemKey,
     inputs: Option<super::heads::ConstInputs>,
     text: &'n str,
     hash: ContentId,
     typeck: blaze_typeck::zir::Guarded<'static, TypeckBody>,
     tys: tc::OwnTys<'static>,
     checked: Checked<'static>,
-    lits: LitTable,
+    lits: LitTable<'n>,
+}
+
+#[cfg(test)]
+#[test]
+fn const_vtable_rebases_leaf_and_trait_arguments() {
+    use blaze_build::vtable::{VtableKey, VtableRef};
+
+    let alloc = Alloc::global();
+    let mut unit = PortableTys::new_in(alloc);
+    let leaf = tc::PNode::Adt(ItemKey(13), List::EMPTY);
+    let concrete = unit.intern(leaf).unwrap();
+    let arg = unit.intern(tc::PNode::Bool).unwrap();
+    let args = unit.intern_list(&[arg]).unwrap();
+    let key = VtableKey(ContentId([1; 32]));
+    let table = VtableRef { concrete, principal: ItemKey(17), args, slot_mask: Some(5) };
+    let mut consts = Consts::new_in(alloc);
+    assert!(consts.ensure_index(alloc).vtable_by_key.insert(key, table).is_none());
+    consts.unit = Some((unit, Layouts::new_in(alloc), Codes::new_in(alloc)));
+
+    let mut ground = PortableTys::new_in(alloc);
+    // Shift both columns so reusing either source index fails this check.
+    let filler = ground.intern(tc::PNode::Char).unwrap();
+    let filler_args = ground.intern_list(&[filler]).unwrap();
+    assert_eq!(filler_args, table.args);
+    let copied = consts.vtable_ref(key, &mut ground, alloc).unwrap();
+    let concrete = ground.intern(leaf).unwrap();
+    let arg = ground.intern(tc::PNode::Bool).unwrap();
+    let args = ground.intern_list(&[arg]).unwrap();
+    assert_eq!(copied, VtableRef { concrete, args, ..table });
 }
 
 /// Where in its owner's body a constant read from inside a body starts (front2/const_at.rs).
@@ -624,7 +694,7 @@ struct BodyRootEntry {
 struct PrecheckedLits<'n> {
     text: &'n str,
     hash: ContentId,
-    lits: LitTable,
+    lits: LitTable<'n>,
 }
 
 /// O(1) lookup indices for [`Consts`], allocated lazily in the store's work allocator.
@@ -1449,8 +1519,16 @@ impl<'n> Consts<'n> {
         let vtable = self.index.as_ref()?.vtable_by_key.get(&key).copied()?;
         let (unit, _, _) = self.unit.as_ref()?;
         let from = unit.view();
-        let concrete_list = super::const_at::copy_ground(from, &[vtable.concrete], ground, scratch).ok()?;
-        let concrete = *ground.view().list(concrete_list).ok()?.first()?;
+        // A table of &dyn Trait often has a distinct non-generic ADT per
+        // entry. Such a node has no table-local children to walk or remap.
+        let concrete = if let tc::PNode::Adt(item, params) = from.node(vtable.concrete).ok()?
+            && params == List::EMPTY
+        {
+            ground.intern(tc::PNode::Adt(item, List::EMPTY)).ok()?
+        } else {
+            let list = super::const_at::copy_ground(from, &[vtable.concrete], ground, scratch).ok()?;
+            *ground.view().list(list).ok()?.first()?
+        };
         let args = from.list(vtable.args).ok()?;
         let args = super::const_at::copy_ground(from, args, ground, scratch).ok()?;
         Some(blaze_build::vtable::VtableRef { concrete, principal: vtable.principal, args, slot_mask: vtable.slot_mask })
@@ -1651,7 +1729,7 @@ impl<'n> Consts<'n> {
     /// The evaluated primitive type (`bool`, `char`, signed or unsigned integer) of the checked
     /// constant body `item`, when known.
     pub fn body_prim_ty(&self, item: ItemKey) -> Option<tc::PNode> {
-        let body = self.bodies.iter().find(|b| b.key == item)?;
+        let body = self.bodies.get(*self.index.as_ref()?.body_by_key.get(&item)?)?;
         let root = body.typeck.root;
         let ty = *body.checked.expr_ty.get(usize::try_from(root.0).ok()?)?;
         let node = *body.checked.types.view().get(ty)?;
@@ -1711,11 +1789,15 @@ impl<'n> Consts<'n> {
     /// `self.records`), or the refusal.
     fn value_key<S: NamesSource<'n>>(&mut self, r: &mut Records<'_, 'n, S>, prepared: &Prepares<'n>, item: ItemKey, root: Root, build: Option<EvalBuild<'_>>, prechecked: Option<PrecheckedBody<'_, '_, 'n>>) -> Result<RecordKey, ConstFail> {
         let alloc = r.store.work_alloc();
-        // Fast path for a `const { .. }` block or promoted borrow already evaluated at these
-        // exact ground arguments: its `ItemKey` is never a trait constant, so `select_args` is
-        // the identity and its cached record key is returned in O(1).
-        if let Root::Body { args: list, .. } = root {
-            let instance = blaze_build::Instance { item, args: list };
+        // Plain values and synthetic body roots need no trait selection.
+        // Replay proof reads before touching target cfg or moving the unit.
+        let direct = match root {
+            Root::Plain => Some(List::EMPTY),
+            Root::Body { args, .. } => Some(args),
+            Root::SelfTy(_) | Root::Args(_) => None,
+        };
+        if let Some(args) = direct {
+            let instance = blaze_build::Instance { item, args };
             if let Some(done) = self.record_by_instance(instance) {
                 r.store.maps.read_inputs(done.inputs.as_ref());
                 return Ok(done.record.key);
@@ -1760,7 +1842,7 @@ impl<'n> Consts<'n> {
         // A root ask does not go through ConstWorld::record as a nested value
         // read does. The same evaluator and ground table serve both.
         let instance = blaze_build::Instance { item, args: root_args };
-        if let Some(done) = self.record_by_instance(instance) {
+        if direct.is_none() && let Some(done) = self.record_by_instance(instance) {
             r.store.maps.read_inputs(done.inputs.as_ref());
             let key = done.record.key;
             self.unit = Some((ground, layout_64, codes));
@@ -1790,7 +1872,10 @@ impl<'n> Consts<'n> {
                 out = Err(ConstFail::TraitConstNoSelf { item, constant: n.item });
                 break;
             }
-            if !self.has_body(n.item, active_pre) && (n.kind == NeedKind::Body || n.item == item) {
+            // Machine::code needs the checked body for every fresh value.
+            // Supply it here for dependencies as well as the root, avoiding
+            // a guaranteed failed evaluation and extra Body need per child.
+            if !self.has_body(n.item, active_pre) {
                 let target = self.body_root_owner(n.item).unwrap_or(n.item);
                 if let Err(cause) = self.check_one(r, prepared, target) {
                     // Leave pending needs visible to the work list. Annotate a
@@ -1959,7 +2044,7 @@ impl<'n> Consts<'n> {
             self.layout_32 = Some(l32);
         }
         out?;
-        last.ok_or(ConstFail::Eval(format!("constant {item:?}: the evaluation settled with no record").into_boxed_str()))
+        last.ok_or_else(|| ConstFail::Eval(format!("constant {item:?}: the evaluation settled with no record").into_boxed_str()))
     }
 
     /// Ensures `owner`'s checked body is available (reusing `prechecked` if its owner matches and
@@ -1981,9 +2066,9 @@ impl<'n> Consts<'n> {
             let has_lits = self.index.as_ref().is_some_and(|ix| ix.prechecked_lits.contains_key(&owner));
             if !has_lits {
                 let view = pre.body.lowered.view();
-                let lits = LitTable::of(&view, &pre.body.typeck, owner, r.store.tys.alloc())?;
                 let text = pre.body.expanded_text.or_else(|| owner_text(r, owner))
                     .ok_or(ConstFail::Body { item: owner, error: BodyError::NoHead(owner) })?;
+                let lits = LitTable::of(&view, &pre.body.typeck, owner, text, r.store.tys.alloc())?;
                 let hash = hash_text(text);
                 if build.is_none() && !pre.checked.closures.is_empty() {
                     let generics = r.store.fns.get(&owner).map_or(0, |h| h.parent + h.own);
@@ -2052,7 +2137,7 @@ impl<'n> Consts<'n> {
             super::inline_for::expand_concrete_body(r, prepared, &mut lowered)
                 .map_err(|error| ConstFail::Check { item, error })?;
         }
-        let (checked, lits) = {
+        let (checked, lits, text) = {
             let view = lowered.lowered.view();
             let spell = Spelling::of(&view).map_err(|why| ConstFail::Spelling { item, why })?;
             let scope = lowered.scope(&spell);
@@ -2073,10 +2158,10 @@ impl<'n> Consts<'n> {
                     return Err(ConstFail::Eval("a constant expression over a generic parameter".into()));
                 }
             }
-            let lits = LitTable::of(&view, &lowered.typeck, item, r.store.tys.alloc())?;
-            (checked, lits)
+            let text = owner_text(r, item).ok_or(ConstFail::Body { item, error: BodyError::NoHead(item) })?;
+            let lits = LitTable::of(&view, &lowered.typeck, item, text, r.store.tys.alloc())?;
+            (checked, lits, text)
         };
-        let text = owner_text(r, item).ok_or(ConstFail::Body { item, error: BodyError::NoHead(item) })?;
         // Its closures' facts, by the build's one rule (`run::ClosureTable::add`): a closure
         // written in a constant's body is laid out from the body that holds it, as a fn's is.
         // Its owner's parameters: the head's (a free constant has none and no row).
@@ -2087,7 +2172,7 @@ impl<'n> Consts<'n> {
             let view = lowered.typeck.view(tys);
             self.closures.get_or_insert_with(|| crate::run::ClosureTable::new(alloc)).add(&view, &checked, generics, alloc);
         }
-        Ok(ConstBody { key: item, inputs: None, text, hash: hash_text(text), typeck: lowered.typeck, tys: lowered.tys, checked, lits })
+        Ok(ConstBody { inputs: None, text, hash: hash_text(text), typeck: lowered.typeck, tys: lowered.tys, checked, lits })
     }
 }
 

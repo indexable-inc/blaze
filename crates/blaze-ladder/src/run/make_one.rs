@@ -1581,6 +1581,7 @@ struct CachedAdtParamUse {
 struct RefIndex {
     names: Covariant<'static, CapMap<(ItemKey, List), (blaze_code::record::Symbol, usize, usize)>>,
     bytes: Covariant<'static, CapVec<u8>>,
+    vtables: Covariant<'static, CapMap<VtableRef, blaze_code::record::Symbol>>,
 }
 
 /// Memoization cache for pure ground-type front-end queries over `Work::ground`.
@@ -1610,12 +1611,27 @@ impl QueryCache {
             refs: RefIndex {
                 names: Covariant::new(CapMap::new(), alloc),
                 bytes: Covariant::new(CapVec::new(), alloc),
+                vtables: Covariant::new(CapMap::new(), alloc),
             },
             track_caller: Covariant::new(CapMap::new(), alloc),
             poly_body_text: Covariant::new(CapMap::new(), alloc),
             poly_walk_plan: Covariant::new(CapMap::new(), alloc),
             adt_param_use: Covariant::new(CapMap::new(), alloc),
         }
+    }
+
+    /// A supertable relocation, its datum and the caller directory all name
+    /// the same ground forest. Keep only the symbol across attempts. Layout,
+    /// method selection and their reads still belong to the current attempt.
+    fn table_symbol(
+        &mut self, table: VtableRef, ground: PTys<'_>, scratch: Alloc<'_>,
+    ) -> Result<blaze_code::record::Symbol, crate::symbols::SymbolError> {
+        if let Some(&symbol) = self.refs.vtables.get().0.get(&table) {
+            return Ok(symbol);
+        }
+        let symbol = vtable_symbol(table, ground, scratch)?;
+        with alloc = self.alloc { let _prior = self.refs.vtables.insert(table, symbol); }
+        Ok(symbol)
     }
 
     fn remember_drop_impl(&mut self, adt: ItemKey, found: Option<ItemKey>) {
@@ -1664,6 +1680,15 @@ enum FailedEnsure {
     Reported(Covariant<'static, CapString>, crate::scope::Scope),
 }
 
+/// Results that remain valid across instances of the same checked body.
+#[derive(Clone, Copy, Default)]
+struct BodyScans {
+    /// Only complete, opaque-free walks with no external owners are stable.
+    owners_complete: bool,
+    /// Both the generic and plain constant scans succeeded with no sites.
+    no_const_sites: bool,
+}
+
 /// Cross-instance state of a [`MakerState`], kept disjoint from [`MakerState::fn_frame`] so
 /// per-function scratch borrowed from `fn_frame` never conflicts with `&mut MakerCore` methods
 /// (`ensure`, `pull_constants`, etc.) while the borrow checker statically guarantees nothing
@@ -1675,6 +1700,7 @@ struct MakerCore {
     failed: Covariant<'static, CapMap<ItemKey, FailedEnsure>>,
     /// Fn `i`'s checked body, `None` until asked (or with none): what [`Bodies`] reads.
     checked: Covariant<'static, CapVec<Option<Checked<'static>>>>,
+    body_scans: Covariant<'static, CapVec<BodyScans>>,
     tables: Option<Tables>,
     work: Work,
 }
@@ -1716,14 +1742,27 @@ enum RefGapKey {
     Poly(ItemKey),
 }
 
+/// The missing row can differ from the shim instance shown on failure. Keep
+/// the first instance in the append-only ground table. Only an unrecoverable
+/// gap needs to look up paths and print the caller and callee type trees.
+struct MissingHead {
+    key: ItemKey,
+    callee: Instance,
+    gap: crate::callee_shown::CalleeGap,
+}
+
+impl MissingHead {
+    fn refusal<P: FrontEnd>(&self, program: &P, i: usize, at: List, ground: PTys<'_>) -> RunError {
+        callee_refusal(program, program.function(i).named(), at, self.callee, self.gap, ground)
+    }
+}
+
 /// Missing facts collected in a single Phase 2 sweep across all `built.refs` and `built.vtables`.
 struct RefGaps<'f> {
     seen: Covariant<'f, CapSet<RefGapKey>>,
     first_ask: Option<RunError>,
     missing_objects: Covariant<'f, CapVec<(ItemKey, RunError)>>,
-    // The missing row can differ from the shim instance shown on failure.
-    // Capture names before recovery can change the available body-local heads.
-    untabled: Covariant<'f, CapVec<(ItemKey, RunError)>>,
+    untabled: Covariant<'f, CapVec<MissingHead>>,
     /// Unchecked opaque/closure/coroutine owners discovered while resolving Phase 2 refs/vtables.
     unchecked_owners: Covariant<'f, CapVec<(Option<ItemKey>, ItemKey, RunError)>>,
     /// Generic callees needing a propagated polymorphization summary (`compute_poly_summary`).
@@ -1731,10 +1770,10 @@ struct RefGaps<'f> {
 }
 
 impl<'f> RefGaps<'f> {
-    fn record_untabled(&mut self, key: ItemKey, refusal: impl FnOnce() -> RunError) {
+    fn record_untabled(&mut self, key: ItemKey, callee: Instance, gap: crate::callee_shown::CalleeGap) {
         with alloc = self.untabled.get().1 {
             if self.seen.insert(RefGapKey::Untabled(key)) {
-                self.untabled.push((key, refusal()));
+                self.untabled.push(MissingHead { key, callee, gap });
             }
         }
     }
@@ -1874,6 +1913,7 @@ impl MakerState {
             asked: Covariant::new(CapMap::new(), alloc),
             failed: Covariant::new(CapMap::new(), alloc),
             checked: Covariant::new(CapVec::new(), alloc),
+            body_scans: Covariant::new(CapVec::new(), alloc),
             tables: Some(tables),
             work,
         };
@@ -2044,23 +2084,46 @@ impl MakerCore {
         mut check: impl FnMut(&mut Self, &mut P, ItemKey) -> Result<Option<usize>, E>,
         on_limit: impl FnOnce(&mut Self, ItemKey, RunError) -> E,
     ) -> Result<(), E> {
-        let mut todo = guard(CapVec::new(), scratch);
-        with alloc = scratch {
-            self.owners_named(&*program, key, &mut todo.0);
+        let Some(&Some(i)) = self.asked.get().0.get(&key) else { return Ok(()) };
+        if self.body_scans.as_slice().get(i).is_some_and(|scan| scan.owners_complete) {
+            return Ok(());
         }
+        let mut todo = guard(CapVec::new(), scratch);
+        let complete = with alloc = scratch {
+            self.owners_named(&*program, key, i, &mut todo.0)
+        };
+        if todo.0.is_empty() {
+            if complete {
+                self.body_scans.as_mut_slice()[i].owners_complete = true;
+            }
+            return Ok(());
+        }
+        // A speculative walk A -> B -> C can leave B checked when C refuses.
+        // Break cycles locally. A checked row need not have a complete walk,
+        // and replacing B must not leave a cached transitive answer on A.
+        let mut seen = guard(CapSet::new(), scratch);
         let mut steps = 0;
         while let Some(owner) = todo.0.pop() {
-            if self.asked.contains_key(&owner) {
+            if owner == key || !(with alloc = scratch { seen.0.insert(owner) }) {
                 continue;
             }
-            steps += 1;
-            if steps > MOST_OWNERS {
-                let err = RunError::OneBody { key, why: "more closure owners named than the most one ensure follows" };
-                return Err(on_limit(self, owner, err));
-            }
-            check(self, program, owner)?;
-            with alloc = scratch {
-                self.owners_named(&*program, owner, &mut todo.0);
+            let row = match self.asked.get().0.get(&owner).copied() {
+                Some(row) => row,
+                None => {
+                    steps += 1;
+                    if steps > MOST_OWNERS {
+                        let err = RunError::OneBody { key, why: "more closure owners named than the most one ensure follows" };
+                        return Err(on_limit(self, owner, err));
+                    }
+                    check(self, program, owner)?
+                }
+            };
+            if let Some(row) = row
+                && !self.body_scans.as_slice().get(row).is_some_and(|scan| scan.owners_complete)
+            {
+                with alloc = scratch {
+                    self.owners_named(&*program, owner, row, &mut todo.0);
+                }
             }
         }
         Ok(())
@@ -2070,29 +2133,38 @@ impl MakerCore {
     /// `todo` (in deterministic rooted walk order): a closure's owner (its facts are in its
     /// body), and an `impl Trait` type's defining fn (the seam's `opaque_of`: its hidden type is
     /// in that fn's check, front2/coroutines.rs `opaque_hidden`), an `async fn`'s future among
-    /// them.
-    fn owners_named<P: FrontEnd>(&self, program: &P, key: ItemKey, todo: &mut CapVec<ItemKey>) using alloc: Alloc<'_> {
-        let Some(&Some(i)) = self.asked.get().0.get(&key) else { return };
-        let Some(Some(done)) = self.checked.as_slice().get(i) else { return };
+    /// them. A lazy front may acquire an opaque definer later, so only a complete
+    /// walk without opaque nodes is stable across instances.
+    fn owners_named<P: FrontEnd>(&self, program: &P, key: ItemKey, i: usize, todo: &mut CapVec<ItemKey>) -> bool using alloc: Alloc<'_> {
+        let Some(Some(done)) = self.checked.as_slice().get(i) else { return false };
         let mut roots = guard(CapVec::new(), alloc);
         let mut lists = guard(CapVec::new(), alloc);
         collect_checked_ty_roots(done, &mut roots.0, &mut lists.0);
-        walk_ty_roots(done.types.view(), roots.0.as_slice(), lists.0.as_slice(), alloc, |n| {
+        let mut has_opaque = false;
+        let complete = walk_ty_roots(done.types.view(), roots.0.as_slice(), lists.0.as_slice(), alloc, |n| {
             let owner = match n {
-                blaze_typeck::PNode::Closure { owner, .. } | blaze_typeck::PNode::Coroutine { owner, .. } => owner,
+                PNode::Closure { owner, .. } | PNode::Coroutine { owner, .. } => owner,
                 // The fn that defines it (an alias's is its `#[define_opaque]` fn); an alias
                 // whose definer is not found is left to the build, which refuses it by name
                 // (front2/coroutines.rs `opaque_hidden`).
-                blaze_typeck::PNode::Opaque(opaque, _) => match program.opaque_definer(opaque) {
-                    Some(Ok(owner)) => owner,
-                    Some(Err(_)) | None => return,
-                },
-                _ => return,
+                PNode::Opaque(opaque, _) => {
+                    has_opaque = true;
+                    let Some(Ok(owner)) = program.opaque_definer(opaque) else { return };
+                    owner
+                }
+                PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+                | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_)
+                | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(_)
+                | PNode::Pat(..) | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Future(..)
+                | PNode::Param(_) | PNode::Alias { .. } | PNode::Infer | PNode::Error | PNode::ConstValue { .. }
+                | PNode::ConstParam(_) | PNode::Dynamic(_) | PNode::ExTrait(..) | PNode::ExProj { .. }
+                | PNode::ExAuto(_) | PNode::Foreign(_) => return,
             };
             if owner != key {
                 with alloc = alloc { todo.push(owner); }
             }
         });
+        complete && !has_opaque
     }
 
     /// Speculative [`Self::ensure`] used where a refusal must not immediately fail the root
@@ -2236,7 +2308,10 @@ impl MakerCore {
             while self.checked.len() < program.fn_count().max(i + 1) {
                 self.checked.push(None);
             }
+            self.body_scans.resize(self.checked.len(), BodyScans::default());
         }
+        // A newly registered body, including an inline-for specialization, starts unscanned.
+        self.body_scans.as_mut_slice()[i] = BodyScans::default();
         let mut refresh = !done.closures.is_empty();
         if !refresh && let Some((body, _)) = program.function(i).body {
             let view = body.view(program.body_types(i));
@@ -2281,9 +2356,7 @@ impl MakerCore {
         checks: &mut CheckCount,
         scratch: Alloc<'_>,
     ) -> Result<(), RunError> {
-        if !self.asked.contains_key(&spec_key) {
-            with alloc = self.work.alloc { self.asked.insert(spec_key, Some(spec_i)); }
-        }
+        with alloc = self.work.alloc { let _prior = self.asked.insert(spec_key, Some(spec_i)); }
         self.register_checked_row(&*program, spec_key, spec_i, done, checks)?;
         self.ensure_owners(program, typing, spec_key, checks, scratch)
     }
@@ -3147,15 +3220,16 @@ fn run_resolve_and_emit_phase2<'a, 'f, P: FrontEnd, T: Typing<P>, A: core::alloc
                     }
                 }
                 gaps.untabled.reverse();
-                while let Some((key, refusal)) = gaps.untabled.pop() {
+                while let Some(missing) = gaps.untabled.pop() {
+                    let key = missing.key;
                     *owners += 1;
                     if *owners > MOST_HELD_COROUTINES || !(with alloc = fn_alloc { tried_table.0.insert(key) }) {
-                        return Err(refusal);
+                        return Err(missing.refusal(program, build_i, build_instance.args, core.work.ground.view()));
                     }
                     if program.head_row(key)?.is_some() {
                         made_any = true;
                     } else if core.asked.contains_key(&key) {
-                        return Err(refusal);
+                        return Err(missing.refusal(program, build_i, build_instance.args, core.work.ground.view()));
                     } else {
                         core.ensure(program, typing, key, checks, fn_alloc)?;
                         made_any = true;
@@ -3481,7 +3555,7 @@ enum PullStep {
 /// `build_one` builds them, so they pull the owner's needs there.
 #[inline(never)]
 fn pull_constants<P: FrontEnd>(program: &mut P, core: &mut MakerCore, i: usize, instance: Instance, fn_alloc: Alloc<'_>) -> Result<PullStep, RunError> {
-    let MakerCore { checked, tables, work, .. } = &mut *core;
+    let MakerCore { checked, body_scans, tables, work, .. } = &mut *core;
     work.needs.clear();
     let function = program.function(i);
     // A shim reader's `Err` (the instance's arguments past the ground table) is this step's
@@ -3505,7 +3579,6 @@ fn pull_constants<P: FrontEnd>(program: &mut P, core: &mut MakerCore, i: usize, 
     };
     let malformed = |_| RunError::Build { function: function.named(), error: BuildError::Malformed { what: "an instance's arguments past the ground table" }, range: None };
     let unchecked_coro = Tables::with_bodies(tables, &checked[..], work, fn_alloc, |bodies, work| -> Result<_, RunError> {
-        let view = body.view(program.body_types(i));
         let facts = CachedFront { front: FrontAdts(&*program, i, &[], &work.langs, bodies), cache: &work.query_cache };
         // Match build_one's arguments. Shims without a body have no constant needs.
         let at = if instance.item == function.key {
@@ -3530,12 +3603,21 @@ fn pull_constants<P: FrontEnd>(program: &mut P, core: &mut MakerCore, i: usize, 
             };
             of.owner_args
         };
-        let args = with alloc = fn_alloc {
-            Covariant::new(CapVec::from_slice(work.ground.view().list(at).map_err(malformed)?), fn_alloc)
-        };
+        let args = work.ground.view().list(at).map_err(malformed)?;
+        if body_scans.as_slice()[i].no_const_sites {
+            return Ok(None);
+        }
+        let view = body.view(program.body_types(i));
+        let args = with alloc = fn_alloc { Covariant::new(CapVec::from_slice(args), fn_alloc) };
         crate::front2::const_at::needs_of(&view, done, &args, &mut work.ground, &facts, fn_alloc, &mut work.needs)
             .and_then(|()| crate::front2::const_at::plain_needs_of(done, &mut work.needs))
             .map_err(|error| RunError::Build { function: function.named(), error, range: None })?;
+        // Every site pushes a need even when its grounded argument list is empty.
+        // Only a successful empty scan proves absence for all instances of this body.
+        if work.needs.is_empty() {
+            body_scans.as_mut_slice()[i].no_const_sites = true;
+            return Ok(None);
+        }
 
         // Lay out coroutines held by value first so constant evaluation sees the same StateShape
         // as the build. Their shapes stay in bodies.coroutines.states until lay_and_build_one.
@@ -3564,7 +3646,6 @@ fn pull_constants<P: FrontEnd>(program: &mut P, core: &mut MakerCore, i: usize, 
     if work.needs.is_empty() {
         return Ok(PullStep::Done);
     }
-    let named = function.named();
     let table = tables.as_mut().ok_or_else(|| tables_gone(instance.item))?;
     let pull_res = crate::front2::const_at::pull(
         &mut *program,
@@ -3576,7 +3657,7 @@ fn pull_constants<P: FrontEnd>(program: &mut P, core: &mut MakerCore, i: usize, 
     if let Err(refusal) = pull_res {
         let item = refusal.need.item();
         let path = program.item_named(item);
-        return Err(RunError::ConstAt { function: named, refusal, path });
+        return Err(RunError::ConstAt { function: program.function(i).named(), refusal, path });
     }
     Ok(PullStep::Done)
 }
@@ -5310,9 +5391,7 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
         ) {
             Ok(Named1::Instance(symbol)) => with alloc = fn_alloc { funcs.push(Callee::Symbol(symbol)) },
             Ok(Named1::C(c_name)) => with alloc = fn_alloc { funcs.push(Callee::C(c_name)) },
-            Ok(Named1::Untabled(key, callee)) => gaps.record_untabled(key, || callee_refusal(
-                program, name(), instance.args, callee, crate::callee_shown::CalleeGap::NotTabled, work.ground.view(),
-            )),
+            Ok(Named1::Untabled(key, callee)) => gaps.record_untabled(key, callee, crate::callee_shown::CalleeGap::NotTabled),
             Ok(Named1::NeedPoly(key)) => {
                 with alloc = fn_alloc {
                     if gaps.seen.insert(RefGapKey::Poly(key)) {
@@ -5372,7 +5451,8 @@ fn resolve_and_emit_phase<'a, 'f, P: FrontEnd, A: core::alloc::Allocator + Copy>
     let sym = |e| RunError::CodeRecord { function: name(), error: CodeRecordError::Symbol(e) };
     let mut vtables = with alloc = fn_alloc { Covariant::new(CapVec::with_capacity(built.vtables.len()), fn_alloc) };
     for &table in built.vtables.iter() {
-        with alloc = fn_alloc { vtables.push(vtable_symbol(table, work.ground.view(), fn_alloc).map_err(sym)?) };
+        let symbol = work.query_cache.borrow_mut().table_symbol(table, work.ground.view(), fn_alloc).map_err(sym)?;
+        with alloc = fn_alloc { vtables.push(symbol) };
     }
     let mut c_statics = Covariant::new(CapVec::new(), fn_alloc);
     for &s in built.statics.iter() {
@@ -5584,6 +5664,9 @@ struct Reach<'a> {
     text: Covariant<'a, CapVec<u8>>,
     tables: Covariant<'a, blaze_hash::cap::OrderMap<VtableRef, ()>>,
     shapes: Covariant<'a, CapMap<ItemKey, Shape<'a>>>,
+    // Supertraits, witness masks and canonical drop glue can repeat a word
+    // across distinct tables. Its declaration and reads live in this attempt.
+    words: Covariant<'a, CapMap<(Instance, bool), blaze_code::record::Symbol>>,
     carried_symbols: Covariant<'a, CapSet<[u8; 32]>>,
     scratch: EntryBuffer<'a>,
 }
@@ -5596,6 +5679,7 @@ impl<'a> Reach<'a> {
             text: Covariant::new(CapVec::new(), alloc),
             tables: Covariant::new(blaze_hash::cap::OrderMap::new(), alloc),
             shapes: Covariant::new(CapMap::new(), alloc),
+            words: Covariant::new(CapMap::new(), alloc),
             carried_symbols: Covariant::new(CapSet::new(), alloc),
             scratch: EntryBuffer::new(CapVec::new(), alloc),
         }
@@ -8748,7 +8832,7 @@ fn vtable_rows<'f, P: FrontEnd>(
                     with alloc = alloc {
                         todo.0.push(sup);
                     }
-                    let symbol = vtable_symbol(sup, ground.view(), alloc).map_err(sym)?;
+                    let symbol = asking.front.cache.borrow_mut().table_symbol(sup, ground.view(), alloc).map_err(sym)?;
                     let target = datum.target(blaze_code::record::Target { space: blaze_code::record::Space::Vtable, symbol });
                     with alloc = alloc { datum.words.push(blaze_code::record::Word { at: off, target, addend: 0 }); }
                     continue;
@@ -8758,8 +8842,21 @@ fn vtable_rows<'f, P: FrontEnd>(
                 let target = datum.target(blaze_code::record::Target { space: blaze_code::record::Space::Func, symbol });
                 with alloc = alloc { datum.words.push(blaze_code::record::Word { at: off, target, addend: 0 }); }
             };
+            let original = (f, by_value_shim);
+            if let Some(&symbol) = reach.words.get().0.get(&original) {
+                word(symbol);
+                continue;
+            }
+            // Only successful declarations can be shared. A missing head
+            // must still mark every table naming it as incomplete.
+            let mut declare_word = |reach: &mut Reach<'_>, row: ItemKey, inst: Instance, ground: &PortableTys<'static>| {
+                let symbol = reach.declare(asking.front.cache, row, inst, ground).map_err(|e| named(e, inst, ground))?;
+                with alloc = reach.words.get().1 { let _prior = reach.words.insert(original, symbol); }
+                word(symbol);
+                Ok::<(), RunError>(())
+            };
             if f.item == blaze_build::vtable::VWT_ENUM_TAG_ITEM {
-                word(reach.declare(asking.front.cache, f.item, f, ground).map_err(|e| named(e, f, &*ground))?);
+                declare_word(reach, f.item, f, ground)?;
                 continue;
             }
             // As a call's callee (`name_ref` above): a fn item of a trait's method resolved
@@ -8776,15 +8873,13 @@ fn vtable_rows<'f, P: FrontEnd>(
                     true => blaze_build::vtable_shim_instance(f, ground).map_err(|e| fail(VtableFail::Build(e)))?,
                     false => f,
                 };
-                word(reach.declare(asking.front.cache, program.function(c).key, inst, ground).map_err(|e| named(e, inst, &*ground))?);
+                declare_word(reach, program.function(c).key, inst, ground)?;
                 continue;
             }
             // A `dyn Fn*` made from a fn item (or a closure) whose item no row tables yet: as
             // `name_ref`'s, checked and the instance made again (fn_shim.rs `untabled_owner`).
             if let Some(owner) = crate::fn_shim::untabled_owner(program, adts, f, ground).map_err(shim_refused)? {
-                gaps.record_untabled(owner.item, || callee_refusal(
-                    program, name(), at, owner, crate::callee_shown::CalleeGap::VtableWord, ground.view(),
-                ));
+                gaps.record_untabled(owner.item, owner, crate::callee_shown::CalleeGap::VtableWord);
                 whole = false;
                 continue;
             }
@@ -8797,9 +8892,7 @@ fn vtable_rows<'f, P: FrontEnd>(
             };
             let target = Instance { item, args };
             let Some(c) = program.fn_index(item) else {
-                gaps.record_untabled(item, || callee_refusal(
-                    program, name(), at, target, crate::callee_shown::CalleeGap::VtableWord, ground.view(),
-                ));
+                gaps.record_untabled(item, target, crate::callee_shown::CalleeGap::VtableWord);
                 whole = false;
                 continue;
             };
@@ -8813,13 +8906,13 @@ fn vtable_rows<'f, P: FrontEnd>(
                 true => blaze_build::vtable_shim_instance(target, ground).map_err(|e| fail(VtableFail::Build(e)))?,
                 false => target,
             };
-            word(reach.declare(asking.front.cache, program.function(c).key, inst, ground).map_err(|e| named(e, inst, &*ground))?);
+            declare_word(reach, program.function(c).key, inst, ground)?;
         }
         if whole {
-            let symbol = vtable_symbol(t, ground.view(), alloc).map_err(sym)?;
+            let symbol = asking.front.cache.borrow_mut().table_symbol(t, ground.view(), alloc).map_err(sym)?;
             let sealed = datum.seal().map_err(|why| RunError::CodeRecord { function: name(), error: CodeRecordError::VtableDatum(why) })?;
-            let fresh = with alloc = alloc { reach.carried_symbols.insert(symbol.0) };
-            if fresh {
+            // Still check the datum for errors, but no failed attempt emits bytes.
+            if gaps.is_empty() && (with alloc = alloc { reach.carried_symbols.insert(symbol.0) }) {
                 let mut bytes = EncodedRecord::new_in(alloc);
                 sealed.encode(&mut bytes);
                 with alloc = alloc { data.push((symbol, bytes)) };
@@ -9676,7 +9769,7 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
         let vtable_syms = with alloc = fn_alloc {
             let mut symbols = Covariant::new(CapVec::with_capacity(resolved.len()), fn_alloc);
             for &(key, vtable) in resolved.iter() {
-                let sym = vtable_symbol(vtable, core.work.ground.view(), fn_alloc)
+                let sym = core.work.query_cache.borrow_mut().table_symbol(vtable, core.work.ground.view(), fn_alloc)
                     .map_err(|error| RunError::StaticRecord { static_: program.static_shown(item), error: crate::code_records::statics::StaticRecordError::VtableName { alloc: 0, at: 0, error } })?;
                 symbols.push((key, sym));
             }
@@ -9765,10 +9858,11 @@ impl<'n, G: Grant, T: Typing<RecordsProgram<'n>>> Maker<'n, G, T> {
                     Err(e) => return Err(e),
                     Ok(()) if !gaps.untabled.is_empty() => {
                         gaps.untabled.reverse();
-                        while let Some((key, refusal)) = gaps.untabled.pop() {
+                        while let Some(missing) = gaps.untabled.pop() {
+                            let key = missing.key;
                             owners += 1;
                             if owners > MOST_HELD_COROUTINES || core.asked.contains_key(&key) {
-                                return Err(refusal);
+                                return Err(missing.refusal(program, 0, List::EMPTY, core.work.ground.view()));
                             }
                             core.ensure(program, &mut self.typing, key, &mut self.checks, fn_alloc)?;
                         }
@@ -10437,6 +10531,71 @@ fn main() -> i32 { 0 }
 
         let half = make_binary(Ty::F16, Op::Fadd);
         assert!(func_needs_soft_float(&half.view()), "f16 arithmetic must trigger lazy compiler_builtins lookup");
+    }
+
+    #[test]
+    fn completed_scans_are_scoped_to_the_registered_body() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let files = [SourceFile {
+            path: "src/main.rs",
+            text: "#![feature(no_core, lang_items)]\n#![no_core]\n#[lang = \"sized\"] trait Sized {}\n#[lang = \"copy\"] trait Copy {}\nfn middle() -> i32 { 1 }\nfn main() -> i32 { 0 }",
+        }];
+        let tc = Toolchain::none(alloc);
+        let new = NewFront { package: "ladder", edition: "2024", shelf: None, overflow: OverflowChecks::Off };
+        let texts = crate::program_texts::ProgramTexts::new(&files, "src/main.rs", new, &tc, blaze_build::Panic::Unwind)
+            .unwrap_or_else(|e| panic!("texts: {e}"));
+        let user = texts.user();
+        let inputs = Inputs::new(&user, &tc).unwrap_or_else(|e| panic!("inputs: {e}"));
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, blaze_own::testing::bump()).unwrap_or_else(|e| panic!("resolve: {e}"));
+        let main = test_item_key(&names, alloc, "main", Namespace::Values);
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let mut program = LazyProgram::new(&names, &frame, &files, Some(main), alloc).expect("program");
+        let mut state = test_maker(&program, main, blaze_build::Panic::Unwind, alloc).expect("state");
+        let mut checks = CheckCount::default();
+        let mut typing = CountingTyping { check_one_calls: 0 };
+        let row = state.core.try_ensure(&mut program, &mut typing, main, &mut checks, alloc)
+            .expect("speculative ensure").expect("main row");
+        assert!(state.core.body_scans.as_slice()[row].owners_complete);
+        let instance = blaze_build::Instance { item: main, args: List::EMPTY };
+        for _ in 0..2 {
+            assert!(matches!(super::pull_constants(&mut program, &mut state.core, row, instance, alloc), Ok(super::PullStep::Done)));
+            assert!(state.core.body_scans.as_slice()[row].no_const_sites);
+        }
+        let malformed = blaze_build::Instance { args: List { start: u32::MAX, len: 1 }, ..instance };
+        assert!(matches!(
+            super::pull_constants(&mut program, &mut state.core, row, malformed, alloc),
+            Err(RunError::Build { error: BuildError::Malformed { .. }, .. })
+        ));
+        assert_eq!(state.ensure(&mut program, &mut typing, main, &mut checks).expect("reuse"), Some(row));
+        let body = state.core.checked.as_mut_slice()[row].take().expect("checked main");
+        state.core.register_checked_row(&program, main, row, body, &mut checks).expect("replace body");
+        assert!(!state.core.body_scans.as_slice()[row].owners_complete);
+        assert!(!state.core.body_scans.as_slice()[row].no_const_sites);
+        assert_eq!(state.ensure(&mut program, &mut typing, main, &mut checks).expect("fresh walk"), Some(row));
+        assert!(state.core.body_scans.as_slice()[row].owners_complete);
+        assert_eq!(typing.check_one_calls, 1);
+
+        // Simulate a speculative walk that checked the intermediate owner
+        // before the innermost owner refused. Neither walk may skip that edge.
+        let middle = test_item_key(&names, alloc, "middle", Namespace::Values);
+        let mid = state.core.ensure_one(&mut program, &mut typing, middle, &mut checks)
+            .expect("check middle").expect("middle row");
+        let missing = ItemKey(7);
+        for (key, index, owner) in [(main, row, middle), (middle, mid, missing)] {
+            let mut body = state.core.checked.as_mut_slice()[index].take().expect("checked body");
+            body.inferred_output = Some(body.types.intern(PNode::Closure { owner, ordinal: 0, args: List::EMPTY }).expect("closure"));
+            state.core.register_checked_row(&program, key, index, body, &mut checks).expect("replace owner");
+        }
+        with alloc = alloc {
+            let refusal = RunError::OneBody { key: missing, why: "nested owner" };
+            assert!(state.core.failed.insert(missing, super::FailedEnsure::Pending(refusal)).is_none());
+        }
+        assert!(state.core.try_ensure(&mut program, &mut typing, main, &mut checks, alloc).is_err());
+        assert!(!state.core.body_scans.as_slice()[row].owners_complete);
+        assert!(matches!(state.ensure(&mut program, &mut typing, main, &mut checks),
+            Err(RunError::OneBody { key, .. }) if key == missing));
+        assert_eq!(typing.check_one_calls, 2);
     }
 
     #[test]
@@ -11991,12 +12150,47 @@ pub extern "C" fn main() -> i32 {
     }
 
     #[test]
+    fn table_symbols_share_only_successful_identical_ground_forests() {
+        use blaze_build::vtable::VtableRef;
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut ground = PortableTys::new_in(alloc);
+        let mut cache = super::QueryCache::new_in(alloc);
+        let table = VtableRef { concrete: PTy(0), principal: ItemKey(13), args: List::EMPTY, slot_mask: None };
+        assert!(cache.table_symbol(table, ground.view(), alloc).is_err());
+        assert!(cache.refs.vtables.is_empty());
+        let concrete = ground.intern(PNode::Bool).expect("bool");
+        let other = ground.intern(PNode::Char).expect("char");
+        let args = ground.intern_list(&[other]).expect("args");
+        let table = VtableRef { concrete, ..table };
+        for want in [
+            table,
+            VtableRef { concrete: other, ..table },
+            VtableRef { principal: ItemKey(14), ..table },
+            VtableRef { args, ..table },
+            VtableRef { slot_mask: Some(1), ..table },
+        ] {
+            let expected = crate::symbols::vtable_symbol(want, ground.view(), alloc).expect("symbol");
+            for _ in 0..2 {
+                assert_eq!(cache.table_symbol(want, ground.view(), alloc).expect("cache"), expected);
+            }
+        }
+        assert_eq!(cache.refs.vtables.len(), 5);
+    }
+
+    #[test]
     fn missing_methods_keep_the_first_instance_per_row() {
+        use crate::callee_shown::CalleeGap;
+
         let mut gaps = super::RefGaps::new_in(blaze_own::testing::heap().alloc());
         let row = ItemKey(5);
-        gaps.record_untabled(row, || RunError::OneBody { key: ItemKey(6), why: "shim" });
-        gaps.record_untabled(row, || panic!("duplicate missing row formatted twice"));
-        assert!(matches!(gaps.untabled.pop(), Some((ItemKey(5), RunError::OneBody { key: ItemKey(6), why: "shim" }))));
+        let first = super::Instance { item: ItemKey(6), args: List { start: 1, len: 2 } };
+        gaps.record_untabled(row, first, CalleeGap::VtableWord);
+        gaps.record_untabled(row, super::Instance { item: row, args: List::EMPTY }, CalleeGap::NotTabled);
+        let missing = gaps.untabled.pop().expect("missing row");
+        assert_eq!(missing.key, row);
+        assert_eq!(missing.callee, first);
+        assert_eq!(missing.gap, CalleeGap::VtableWord);
         assert!(gaps.untabled.is_empty());
     }
 

@@ -44,6 +44,7 @@ pub struct StageSpec {
 }
 
 const SCRIPT_FILES: &[&str] = &[
+    "crates/blaze-cli/src/build_id_graph.rs",
     "crates/blaze-cli/src/engine_scripts.rs",
     "crates/blaze-cli/src/engine_script_reads.rs",
     "crates/blaze-cli/src/scripts.rs",
@@ -191,6 +192,7 @@ pub const SPECS: &[StageSpec] = &[
         root_crates: &["blaze-ladder", "blaze-build", "blaze-lir", "blaze-emit", "blaze-tier", "blaze-code", "blaze-drive"],
         cli_driver_files: &[
             "crates/blaze-cli/src/build/mod.rs",
+            "crates/blaze-cli/src/build/jit.rs",
             "crates/blaze-cli/src/build/lto.rs",
             "crates/blaze-cli/src/build/walk.rs",
             "crates/blaze-cli/src/build/walk_cache.rs",
@@ -268,7 +270,7 @@ pub const SPECS: &[StageSpec] = &[
     },
 ];
 
-/// Only normal workspace dependencies participate, including target-specific ones.
+/// Follow normal and build dependencies on all targets, including optional local packages.
 pub struct WorkspaceGraph {
     pub deps: BTreeMap<String, BTreeSet<String>>,
     pub dirs: BTreeMap<String, PathBuf>,
@@ -330,10 +332,9 @@ fn bare(token: &str) -> &str {
 #[derive(Default)]
 struct Manifest<'a> {
     name: Option<&'a str>,
-    members: Vec<&'a str>,
-    exclude: Vec<&'a str>,
     // Target-specific declarations may reuse an alias for different packages.
     packages: BTreeMap<(usize, &'a str), &'a str>,
+    paths: BTreeMap<(usize, &'a str), &'a str>,
 }
 
 fn manifest<'a>(mut input: &'a str, inherited: &BTreeMap<&'a str, &'a str>) -> Option<Manifest<'a>> {
@@ -362,18 +363,11 @@ fn manifest<'a>(mut input: &'a str, inherited: &BTreeMap<&'a str, &'a str>) -> O
                 result.name = Some(bare(*value.first()?));
                 continue;
             }
-            ["workspace"] if key == "members" || key == "exclude" => {
-                let paths = if key == "members" { &mut result.members } else { &mut result.exclude };
-                for &token in value {
-                    if !matches!(token, "[" | "]" | ",") {
-                        paths.push(bare(token));
-                    }
-                }
-                continue;
-            }
-            ["dependencies"] | ["target", ".", _, ".", "dependencies"]
+            ["dependencies" | "build-dependencies"]
+            | ["target", ".", _, ".", "dependencies" | "build-dependencies"]
             | ["workspace", ".", "dependencies"] => (key, &line[1..]),
-            ["dependencies", ".", name] | ["target", ".", _, ".", "dependencies", ".", name]
+            ["dependencies" | "build-dependencies", ".", name]
+            | ["target", ".", _, ".", "dependencies" | "build-dependencies", ".", name]
             | ["workspace", ".", "dependencies", ".", name] => (*name, line.as_slice()),
             _ => continue,
         };
@@ -383,6 +377,8 @@ fn manifest<'a>(mut input: &'a str, inherited: &BTreeMap<&'a str, &'a str>) -> O
             if field[1] == "=" {
                 if bare(field[0]) == "package" {
                     explicit_package = Some(bare(field[2]));
+                } else if bare(field[0]) == "path" {
+                    result.paths.insert((table, alias), bare(field[2]));
                 } else if bare(field[0]) == "workspace" && field[2] == "true" {
                     from_workspace = true;
                 }
@@ -398,51 +394,33 @@ fn manifest<'a>(mut input: &'a str, inherited: &BTreeMap<&'a str, &'a str>) -> O
     Some(result)
 }
 
-fn member_dirs(root: &Path, patterns: &[&str]) -> Result<BTreeSet<PathBuf>, StageGraphError> {
-    let mut dirs = BTreeSet::new();
-    for &pattern in patterns {
-        let path = Path::new(pattern);
-        if pattern.contains('*') {
-            let invalid = || StageGraphError::Manifest(root.join("Cargo.toml"));
-            let parent = path.parent().ok_or_else(invalid)?;
-            let glob = path.file_name().and_then(|s| s.to_str()).ok_or_else(invalid)?;
-            let (prefix, suffix) = glob.split_once('*').ok_or_else(invalid)?;
-            if suffix.contains('*') {
-                return Err(invalid());
-            }
-            for entry in fs::read_dir(root.join(parent))? {
-                let entry = entry?;
-                if !entry.file_type()?.is_dir() {
-                    continue;
-                }
-                let name = entry.file_name();
-                let text = name.to_str().ok_or_else(invalid)?;
-                let dir = parent.join(text);
-                if text.starts_with(prefix) && text.ends_with(suffix)
-                    && root.join(&dir).join("Cargo.toml").try_exists()?
-                {
-                    dirs.insert(dir);
-                }
-            }
-        } else {
-            dirs.insert(PathBuf::from(path));
-        }
-    }
-    Ok(dirs)
-}
-
 impl WorkspaceGraph {
     pub fn load(root: &Path) -> Result<Self, StageGraphError> {
         let path = root.join("Cargo.toml");
         let text = fs::read_to_string(&path)?;
         let workspace = manifest(&text, &BTreeMap::new()).ok_or(StageGraphError::Manifest(path))?;
+        // A path dependency contributes even if it is excluded from membership
+        // or outside the members glob. Never enumerate unrelated members.
+        let mut indexed = BTreeMap::new();
+        for (key, &local) in &workspace.paths {
+            let name = workspace.packages[key];
+            let dir = Path::new(local);
+            if dir.components().any(|part| !matches!(part, std::path::Component::Normal(_) | std::path::Component::CurDir))
+                || indexed.insert(name, dir).is_some_and(|other| other != dir)
+            {
+                return Err(StageGraphError::Manifest(root.join("Cargo.toml")));
+            }
+        }
         let inherited = workspace.packages.into_iter().map(|((_, key), value)| (key, value)).collect();
-        let members = member_dirs(root, &workspace.members)?;
-        let excluded = member_dirs(root, &workspace.exclude)?;
+        let mut pending = BTreeSet::new();
+        for name in SPECS.iter().flat_map(|spec| spec.root_crates.iter().copied()) {
+            let dir = indexed.get(name).ok_or_else(|| StageGraphError::MissingCrate(name.into()))?;
+            pending.insert((String::from(name), PathBuf::from(*dir)));
+        }
         let mut dirs: BTreeMap<String, PathBuf> = BTreeMap::new();
         let mut deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for dir in members {
-            if excluded.contains(&dir) {
+        while let Some((expected, dir)) = pending.pop_first() {
+            if dirs.get(&expected) == Some(&dir) {
                 continue;
             }
             let path = root.join(&dir).join("Cargo.toml");
@@ -450,13 +428,33 @@ impl WorkspaceGraph {
             let invalid = || StageGraphError::Manifest(root.join(&dir).join("Cargo.toml"));
             let member = manifest(&text, &inherited).ok_or_else(invalid)?;
             let name = member.name.ok_or_else(invalid)?;
-            if deps.insert(name.into(), member.packages.into_values().map(Into::into).collect()).is_some() {
+            if name != expected.as_str() || dirs.contains_key(name) {
                 return Err(invalid());
             }
+            let mut edges = BTreeSet::new();
+            for (key, dependency) in member.packages {
+                let next = if let Some(local) = member.paths.get(&key) {
+                    let mut path = dir.to_path_buf();
+                    for part in Path::new(local).components() {
+                        match part {
+                            std::path::Component::Normal(segment) => path.push(segment),
+                            std::path::Component::CurDir => {}
+                            std::path::Component::ParentDir if path.pop() => {}
+                            std::path::Component::ParentDir | std::path::Component::RootDir
+                            | std::path::Component::Prefix(_) => return Err(invalid()),
+                        }
+                    }
+                    path
+                } else if let Some(path) = indexed.get(dependency) {
+                    PathBuf::from(*path)
+                } else {
+                    continue;
+                };
+                edges.insert(String::from(dependency));
+                pending.insert((String::from(dependency), next));
+            }
+            deps.insert(name.into(), edges);
             dirs.insert(name.into(), dir);
-        }
-        for edges in deps.values_mut() {
-            edges.retain(|name| dirs.contains_key(name));
         }
         Ok(Self { dirs, deps })
     }
@@ -486,14 +484,43 @@ fn manifest_edges_resolve_inheritance_and_target_aliases() {
         [target.'cfg(unix)'.dev-dependencies]
         ignored = "1"
         [build-dependencies]
-        ignored = "1"
+        build = { path = "../build" }
+        [target.'cfg(unix)'.build-dependencies.common]
+        package = "tools"
+        [target.'cfg(windows)'.build-dependencies]
+        gen = { package = "generator", path = "../gen" }
     "#;
     let parsed = manifest(source, &inherited);
     assert_eq!(parsed.as_ref().and_then(|m| m.name), Some("sample"));
     assert_eq!(
-        parsed.map(|m| m.packages.into_values().collect::<BTreeSet<_>>()),
-        Some(BTreeSet::from(["actual", "common", "local", "renamed", "real", "target-only", "unix"])),
+        parsed.as_ref().map(|m| m.paths.iter().map(|(key, &path)| (m.packages[key], path)).collect::<BTreeSet<_>>()),
+        Some(BTreeSet::from([
+            ("build", "../build"), ("generator", "../gen"), ("local", "../local"),
+            ("renamed", "../renamed"), ("unix", "../unix"),
+        ])),
     );
+    assert_eq!(
+        parsed.map(|m| m.packages.into_values().collect::<BTreeSet<_>>()),
+        Some(BTreeSet::from([
+            "actual", "build", "common", "generator", "local", "renamed", "real", "target-only", "tools", "unix",
+        ])),
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn stage_manifests_are_confined_to_the_watched_closures() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let graph = WorkspaceGraph::load(&root).unwrap();
+    let mut reachable = BTreeSet::new();
+    for spec in SPECS {
+        reachable.extend(graph.closure(spec).unwrap());
+        assert!(!spec.cli_driver_files.contains(&"crates/blaze-cli/src/main.rs"));
+    }
+    assert_eq!(graph.dirs.keys().map(String::as_str).collect::<BTreeSet<_>>(), reachable);
+    assert!(!graph.dirs.contains_key("blaze-cli"));
+    assert!(!graph.dirs.contains_key("blaze-cad"));
+    assert!(SCRIPT_FILES.contains(&"crates/blaze-cli/src/build_id_graph.rs"));
 }
 
 impl WorkspaceGraph {
@@ -514,6 +541,7 @@ type Digest = [u8; 32];
 
 #[derive(Default)]
 pub struct Inputs<'a> {
+    manifests: Digest,
     pub crates: BTreeMap<&'a str, Digest>,
     pub drivers: BTreeMap<&'static str, Digest>,
 }
@@ -529,7 +557,7 @@ pub fn digest_for_spec_with_crate_digests(
     inputs: &Inputs<'_>,
 ) -> Result<Digest, StageGraphError> {
     let mut hash = StageHasher::new();
-    hash.part(spec.domain_tag.as_bytes()).part(spec.name.as_bytes());
+    hash.part(spec.domain_tag.as_bytes()).part(spec.name.as_bytes()).part(&inputs.manifests);
     for &name in closure {
         let digest = inputs.crates.get(name).ok_or_else(|| StageGraphError::MissingCrate(name.into()))?;
         hash.part(b"crate").part(name.as_bytes()).part(digest);
@@ -545,7 +573,12 @@ fn source(root: &Path, path: &Path) -> Result<Vec<u8>, StageGraphError> {
     fs::read(root.join(path)).map_err(|e| StageGraphError::Source(root.join(path), e))
 }
 
-fn crate_digest(root: &Path, name: &str, dir: &Path) -> Result<Digest, StageGraphError> {
+fn crate_digest(
+    root: &Path,
+    name: &str,
+    dir: &Path,
+    watches: &mut BTreeSet<PathBuf>,
+) -> Result<Digest, StageGraphError> {
     let mut hash = StageHasher::new();
     hash.part(b"blaze-cli crate sources").part(name.as_bytes());
     hash.part(&source(root, &dir.join("Cargo.toml"))?);
@@ -554,8 +587,35 @@ fn crate_digest(root: &Path, name: &str, dir: &Path) -> Result<Digest, StageGrap
     if root.join(&build).try_exists()? {
         files.insert(build);
     }
+    // Watch the directory so additions, including a new build.rs, invalidate.
+    watches.insert(dir.to_path_buf());
     let mut pending = Vec::default();
     pending.push(dir.join("src"));
+    // Embedded inputs outside src must participate in the same stage as
+    // their reader. The bridge is embedded by blaze-proc-macro's protocol.rs.
+    match name {
+        "blaze-fetch" => {
+            files.insert(dir.join("corrections.json"));
+        }
+        "blaze-toolchain" => {
+            files.insert(dir.join("PINNED"));
+        }
+        "blaze-pins" => {
+            for file in [
+                "pins/toolchain", "pins/rust.txt", "pins/llvm.json", "pins/clang.json",
+                "pins/answers/clang.json", "pins/base-tools.json", "pins/answers/rustc.json",
+            ] {
+                files.insert(PathBuf::from(file));
+                watches.insert(PathBuf::from(file));
+            }
+        }
+        "blaze-proc-macro" => {
+            let bridge = PathBuf::from("library/proc_macro/src/bridge");
+            watches.insert(bridge.clone());
+            pending.push(bridge);
+        }
+        _ => {}
+    }
     while let Some(folder) = pending.pop() {
         for entry in fs::read_dir(root.join(&folder))? {
             let entry = entry?;
@@ -563,9 +623,10 @@ fn crate_digest(root: &Path, name: &str, dir: &Path) -> Result<Digest, StageGrap
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 pending.push(path);
-            } else if kind.is_symlink() {
+            } else if !kind.is_file() {
                 return Err(StageGraphError::InvalidPath(path));
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
+            } else {
+                // Includes data such as the optimizer's .blzrules tables.
                 files.insert(path);
             }
         }
@@ -579,17 +640,21 @@ fn crate_digest(root: &Path, name: &str, dir: &Path) -> Result<Digest, StageGrap
 
 pub fn compute_all_stage_digests(root: &Path) -> Result<StageOutputs, StageGraphError> {
     let graph = WorkspaceGraph::load(root)?;
-    let mut inputs = Inputs::default();
-    let mut watches = BTreeSet::from([PathBuf::from("Cargo.toml")]);
+    // Workspace inheritance and CLI dependency features affect compiled code
+    // even when every member manifest and source stays byte-identical.
+    let mut watches = BTreeSet::from([PathBuf::from("Cargo.toml"), PathBuf::from("crates/blaze-cli/Cargo.toml")]);
+    let mut manifests = StageHasher::new();
+    for path in &watches {
+        manifests.part(&source(root, path)?);
+    }
+    let mut inputs = Inputs { manifests: manifests.finalize(), ..Inputs::default() };
     let mut digests = Vec::default();
     for spec in SPECS {
         let closure = graph.closure(spec)?;
         for &name in &closure {
             if !inputs.crates.contains_key(name) {
                 let dir = &graph.dirs[name];
-                // Watch directories so additions, including a new build.rs, also invalidate.
-                watches.insert(dir.to_path_buf());
-                inputs.crates.insert(name, crate_digest(root, name, dir)?);
+                inputs.crates.insert(name, crate_digest(root, name, dir, &mut watches)?);
             }
         }
         for &file in spec.cli_driver_files {

@@ -69,10 +69,6 @@ impl bstd::error::Why for Ignore {
     }
 }
 
-/// Program shape used by JIT build for lease renewal. A run additionally binds
-/// its checked answer and builder in `ListName::for_launch`.
-pub(crate) const RUN_SHAPE: &str = "blaze run: the start list of a program 1";
-
 /// The start's profile beside the check's (print.rs `PROFILE`, which the check wrote): the
 /// command's phases with the run's lines (`run  start list: placed ..`, phases.rs), written after
 /// the start whether it ended well or not, so why a start did what it did is read (rule 17).
@@ -866,6 +862,20 @@ fn checking_target<'f>(
 /// scoped starts reusing the same whole-workspace stored answer root never collide on one table.
 const SCOPED_IDS_CERT_DOMAIN: &str = "blaze-cli run ids scoped cert 1";
 
+/// Candidate for direct mmap. If the probe misses, use the manifest actually
+/// mounted by `body_ids_with_root` as a concurrent build may publish one.
+fn launch_ids_table(standing: &Standing<'_, '_>) -> Result<blaze_cas::Key, CliError> {
+    let table = |cert| blaze_cas::Key(crate::run_ids::table_key(cert, standing.toolchain, &standing.tools).0);
+    if !matches!(standing.scope, crate::engine_check::CheckScope::Whole) && !standing.defer_target_bodies {
+        let whole = table(Key(standing.root));
+        let cache = |why| CliError::Start(StartError::Cache { what: "reading the body IDs table", why });
+        if standing.lent.tag_of(&whole).map_err(cache)?.is_some() {
+            return Ok(whole);
+        }
+    }
+    Ok(table(body_ids_cert(standing.root, standing.scope)))
+}
+
 /// The certificate key for `RunIds` of `standing`: equal to `Key(root)` for whole-workspace runs,
 /// and folded with `scope` for scoped runs so each scope owns a disjoint `RunIds` record.
 pub(crate) fn body_ids_cert(root: ContentId, scope: crate::engine_check::CheckScope<'_>) -> Key {
@@ -1628,7 +1638,7 @@ pub(crate) fn body_ids<'a, 'r: 'a, 'm: 'a>(
     snapshot: Option<&'a crate::store::StoreSnapshot>,
     bump: blaze_own::Bump<'a>,
 ) -> Result<ReadableRunIds<'a>, CliError> {
-    let (ids, _) = body_ids_with_root(cx, standing, list, asked, snapshot, bump)?;
+    let (ids, _, _) = body_ids_with_root(cx, standing, list, asked, snapshot, bump)?;
     Ok(ids)
 }
 
@@ -1673,14 +1683,16 @@ impl<'n> crate::run_ids::CrateTable<'n> for LazyDepCrateTable<'_, 'n> {
 
 /// Like [`body_ids`], also returning the decoded current engine [`blaze_engine::pages::Root`]
 /// when decoded, so `run_tests_status` can reuse it without decoding `standing.root` again.
-fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
+/// The final key identifies the manifest actually mounted or written. A second
+/// lookup could select a whole-workspace table published after a scoped hit.
+pub(crate) fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
     cx: &Cx,
     standing: &mut Standing<'r, 'm>,
     list: &blaze_world::crate_list::CrateList<'_>,
     asked: &'a crate::run_ids::Asked,
     snapshot: Option<&'a crate::store::StoreSnapshot>,
     bump: blaze_own::Bump<'a>,
-) -> Result<(ReadableRunIds<'a>, Option<blaze_engine::pages::Root<'static>>), CliError> {
+) -> Result<(ReadableRunIds<'a>, Option<blaze_engine::pages::Root<'static>>, blaze_cas::Key), CliError> {
     let alloc = bump.alloc();
     let frame = standing.frame;
     let refused = |error: RunIdsError<'_>| {
@@ -1736,7 +1748,7 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
             let whole_last_ptr = body_ids_last_ptr(checkout_id, crate::engine_check::CheckScope::Whole, toolchain, &tools);
             let whole_ws_ptr = ws_anchor.map(|ws| body_ids_workspace_ptr(ws, crate::engine_check::CheckScope::Whole, toolchain, &tools));
             save_anchors(lent, &whole_last_ptr, whole_ws_ptr.as_ref(), standing.root, whole_table_key)?;
-            return Ok((reading(ids)?, None));
+            return Ok((reading(ids)?, None, blaze_cas::Key(whole_table_key.0)));
         }
     }
     let existing = match snapshot {
@@ -1745,7 +1757,7 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
     };
     if let Some(ids) = existing {
         save_anchors(lent, &last_ptr, ws_ptr.as_ref(), standing.root, table_cas_key)?;
-        return Ok((reading(ids)?, None));
+        return Ok((reading(ids)?, None, blaze_cas::Key(table_cas_key.0)));
     }
     // Each active member unit's root and view: the walk asks each unit's row of a body at its view (D191).
     let scoped = crate::engine_check::ScopedUnits::of(standing.scope, list, standing.heap.alloc());
@@ -1813,7 +1825,7 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
                 drop(answer);
                 ids.put(cx, &mut *standing.store, cert, &tools, alloc).map_err(refused)?;
                 save_anchors(lent, &last_ptr, ws_ptr.as_ref(), standing.root, table_cas_key)?;
-                return Ok((reading(ids)?, cached_curr_root));
+                return Ok((reading(ids)?, cached_curr_root, blaze_cas::Key(table_cas_key.0)));
             }
         }
     }
@@ -1834,7 +1846,7 @@ fn body_ids_with_root<'a, 'r: 'a, 'm: 'a>(
     drop(answer);
     ids.put(cx, &mut *standing.store, cert, &tools, alloc).map_err(refused)?;
     save_anchors(lent, &last_ptr, ws_ptr.as_ref(), standing.root, table_cas_key)?;
-    Ok((reading(ids)?, cached_curr_root))
+    Ok((reading(ids)?, cached_curr_root, blaze_cas::Key(table_cas_key.0)))
 }
 
 /// Load the RunIds belonging to the suite's prior checked root, independently of the mutable
@@ -2794,21 +2806,12 @@ fn run_program_with(
     let builder = crate::run_parent::builder_for(picked.edition, overflow, panic, producer, isa).map_err(parent)?;
     // The start list (start_list.rs): under the answer's root, named by the program; its
     // tables are the root's body ids and the program's image, so both stay rooted beside it.
-    // Match body_ids_with_root's preference and root the manifest whose shards we mount.
     let cache = |why| CliError::Start(StartError::Cache { what: "reading the body IDs table", why });
-    let mut cert = body_ids_cert(standing.root, standing.scope);
-    if !matches!(standing.scope, crate::engine_check::CheckScope::Whole) && !standing.defer_target_bodies {
-        let whole = Key(standing.root);
-        let table = crate::run_ids::table_key(whole, standing.toolchain, &standing.tools);
-        if standing.lent.tag_of(&blaze_cas::Key(table.0)).map_err(cache)?.is_some() {
-            cert = whole;
-        }
-    }
     let certificate = crate::start_list::Certificate::of_answer(&standing);
-    let today = crate::start_list::Today {
+    let mut today = crate::start_list::Today {
         certificate,
         name: crate::start_list::ListName::for_launch(picked.root, &certificate, &builder),
-        tables: [blaze_cas::Key(crate::run_ids::table_key(cert, standing.toolchain, &standing.tools).0), blaze_cas::Key(native.key.0)],
+        tables: [launch_ids_table(&standing)?, blaze_cas::Key(native.key.0)],
     };
     if overrides.pgo_key.is_none() {
         overrides.pgo_key = Some(crate::pgo_store::pgo_ptr_key(pgo_shape));
@@ -2888,7 +2891,8 @@ fn run_program_with(
         } else {
             watch.see(blaze_screen::Step::Began(blaze_screen::Stage::BodyIds));
             let began = phases.now();
-            let ids = body_ids(cx, &mut standing, list, &asked, ids_snap.as_deref(), bump)?;
+            let (ids, _, table) = body_ids_with_root(cx, &mut standing, list, &asked, ids_snap.as_deref(), bump)?;
+            today.tables[0] = table;
             let ids_ns = phases.since(began);
             phases.mark_cx(cx, "body_ids", frame);
             let ids_line = ids.line(&asked, ids_ns);
@@ -3551,7 +3555,7 @@ pub(crate) fn run_tests_status(
         let ids_erased = blaze_own::Erased::new(frame);
         let ids_bump = ids_erased.bump();
         let began = phases.now();
-        let (ids, decoded_curr_root) = body_ids_with_root(cx, &mut standing, list, &asked, ids_snap.as_deref(), ids_bump)?;
+        let (ids, decoded_curr_root, _) = body_ids_with_root(cx, &mut standing, list, &asked, ids_snap.as_deref(), ids_bump)?;
         let ids_ns = phases.since(began);
         phases.mark_cx(cx, "body_ids", frame);
         let panic = blaze_ladder::panic_strategy::of_profile(blaze_world::panic::TEST_PROFILE);
