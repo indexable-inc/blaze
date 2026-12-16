@@ -1,8 +1,8 @@
 {
   "crate": "blaze-ladder",
-  "status": "dirty",
-  "wave": 3,
-  "last_pr": 3928,
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 4000,
   "fixed": [
     {
       "pr": 3874,
@@ -90,19 +90,52 @@
         "crates/blaze-ladder/src/front2/surface_names.rs",
         "crates/blaze-ladder/src/front2/tables/view.rs"
       ]
+    },
+    {
+      "pr": 3967,
+      "lane": "H82",
+      "severity": "P1",
+      "summary": "Per-variant #[non_exhaustive], O(1) field visibility, #[repr] alignment/wire sync, d106 fallback test, and BrandedAlloc::scope migration",
+      "mechanism": "Synced per-variant #[non_exhaustive] and #[repr] alignment/wire metadata through head_record/heads/front_words/world_items, switched field visibility lookup to O(1), added d106 intrinsic fallback test coverage, and migrated toolchain_image to BrandedAlloc::scope.",
+      "files": [
+        "crates/blaze-ladder/src/front2/head_record.rs",
+        "crates/blaze-ladder/src/front2/heads.rs",
+        "crates/blaze-ladder/src/front2/tables/head_tests.rs",
+        "crates/blaze-ladder/src/front2/world_items.rs",
+        "crates/blaze-ladder/src/front_words.rs",
+        "crates/blaze-ladder/src/toolchain_image.rs",
+        "crates/blaze-ladder/tests/jit_run/d106_intrinsic_fallback.rs"
+      ]
+    },
+    {
+      "pr": 4000,
+      "lane": "H130",
+      "severity": "P1",
+      "summary": "Close all 4 cross-crate follow-ups (i128 ABI GPR count, ScopedBy::with_owner threading, canonical VtableSlotOffset/VtableMethodOffset, ConstRecord::init_masks validation) and audit unsafe // SAFETY: comments",
+      "mechanism": "Delegated export_lto_all::has_wide_abi_args to blaze_emit::opt::abi::count_sig_arg_classes so i128/u128 count as 2 GPRs; threaded enclosing library owner keys via ScopedBy::with_owner across front2 body/type_expand while preserving block-local macro shadowing via Locals::anon_macro_context; replaced hardcoded 24/8 vtable offset checks in export_lto_all and place with canonical blaze_lir::VtableSlotOffset/VtableMethodOffset and find_vtable_load_slot; validated ConstRecord::init_masks in front2/consts::int_of so uninitialized bytes fail closed; audited unsafe blocks for grounded // SAFETY: comments and gated POSIX TLS key test.",
+      "files": [
+        "crates/blaze-ladder/src/front2/body.rs",
+        "crates/blaze-ladder/src/front2/consts.rs",
+        "crates/blaze-ladder/src/front2/dyn_ty.rs",
+        "crates/blaze-ladder/src/front2/heads.rs",
+        "crates/blaze-ladder/src/front2/index.rs",
+        "crates/blaze-ladder/src/front2/item_shown.rs",
+        "crates/blaze-ladder/src/front2/locals.rs",
+        "crates/blaze-ladder/src/front2/pattern_ty.rs",
+        "crates/blaze-ladder/src/front2/scoped.rs",
+        "crates/blaze-ladder/src/front2/tables/head.rs",
+        "crates/blaze-ladder/src/front2/type_expand.rs",
+        "crates/blaze-ladder/src/front2/types.rs",
+        "crates/blaze-ladder/src/place.rs",
+        "crates/blaze-ladder/src/run/export_lto_all.rs",
+        "crates/blaze-ladder/src/run/make_one.rs",
+        "crates/blaze-ladder/src/tls_index.rs",
+        "crates/blaze-ladder/src/tls_index/tests.rs",
+        "crates/blaze-ladder/src/trap.rs"
+      ]
     }
   ],
   "open": [
-    {
-      "severity": "P1",
-      "summary": "Thread enclosing owner key via ScopedBy::with_owner in front2/body.rs (anonymous consts) and front2/type_expand.rs (signature/member type macros) so textual macro cuts apply uniformly",
-      "files": [
-        "crates/blaze-ladder/src/front2/body.rs",
-        "crates/blaze-ladder/src/front2/type_expand.rs",
-        "crates/blaze-ladder/src/front2/scoped.rs"
-      ],
-      "blocked_by": null
-    },
     {
       "severity": "P2",
       "summary": "Remove deprecated NamesSource::traits_exported method and update stub test impls (ModuleOnlySource, CfgOnlySource, DecodeLangSource) once blaze-bootstrap finishes migrating to traits_exported_for",
@@ -113,17 +146,29 @@
         "crates/blaze-ladder/src/front2/tables/task.rs"
       ],
       "blocked_by": "H33"
+    },
+    {
+      "severity": "P2",
+      "summary": "Tighten pre-existing unsafe API boundaries identified during H130 unsafe audit: make tls_index::create_key unsafe (or take typed placement proof) instead of raw u64 addresses, and tie front2/locals.rs arena slice lifetimes to the arena borrow",
+      "files": [
+        "crates/blaze-ladder/src/tls_index.rs",
+        "crates/blaze-ladder/src/front2/locals.rs"
+      ],
+      "blocked_by": null
     }
   ],
   "placement": {
     "optimal": true,
-    "split_candidates": [],
-    "notes": "Wave-2 front2 (H23 #3886), non-front2 (H24 #3889), H56 (#3917), and H55 (#3928) blaze-scope caller wiring have landed; only ScopedBy::with_owner threading for anon-consts/signatures and cleanup of the deprecated NamesSource::traits_exported stub method remain."
+    "split_candidates": [
+      "crates/blaze-ladder/src/toolchain_image.rs (self-contained #![blaze::sans_io] #![forbid(unsafe_code)] BZTI01 pre-compiled toolchain image codec candidate for a dedicated blaze-toolchain-image sub-crate)"
+    ],
+    "notes": "Wave-4 cross-crate follow-ups (#3967 H82, #4000 H130) are closed with zero P0/P1 items remaining. toolchain_image.rs is a clean standalone BZTI01 sans-IO codec candidate for future sub-crate extraction."
   },
   "conclusions": [
     "body_ids::record_key and code_records::code_key share KEY_DOMAIN v4 hash_builder_with_producer (#3874).",
     "Union DropNodeClass, StaticSubstEnv UnsafeCell detection, inline_for v2 key, and effects_driver fail-closed behavior are verified (#3874).",
-    "Wave-2 front2 (#3886), non-front2 (#3889), and H56 (#3917) soundness/LTO/comptime/ModuleOrigin fixes landed.",
-    "front2 now calls caller-aware traits_exported_for, HeldBody::cut body_macro_path, explicit ModuleOrigin::AnonBlock, and cfg-aware Wasm import attrs (#3928)."
+    "Wave-2 front2 (#3886), non-front2 (#3889), H56 (#3917), and H82 (#3967) soundness/LTO/comptime/repr/BrandedAlloc fixes landed.",
+    "front2 calls caller-aware traits_exported_for, HeldBody::cut body_macro_path, explicit ModuleOrigin::AnonBlock, cfg-aware Wasm import attrs (#3928), and threads ScopedBy::with_owner with block-local macro preservation for anonymous constants and signature/member type macros (#4000).",
+    "export_lto_all::has_wide_abi_args shares blaze_emit::opt::abi::count_sig_arg_classes (i128/u128 = 2 GPRs), vtable slot indexing/placement uses canonical blaze_lir::VtableSlotOffset/VtableMethodOffset, and front2/consts::int_of validates ConstRecord::init_masks (#4000)."
   ]
 }
