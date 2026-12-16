@@ -471,11 +471,20 @@ fn direct_next_param(walk: &mut AbiWalk, param: &blaze_lir::func::ParamRec) -> O
     Some(loc)
 }
 
+// The caller owns the copy. The callee receives its address in the ordinary pointer ABI.
+fn check_byval(param: &blaze_lir::func::ParamRec, tables: &LirTablesView<'_>) -> Result<(), &'static str> {
+    let facts = param.facts.checked_sub(1).and_then(|row| tables.param_facts.get(row as usize));
+    if Ty(param.ty) != Ty::PTR || facts.is_none_or(|facts| facts.align > 4) {
+        return Err("byval requires a pointer and alignment up to 16 bytes");
+    }
+    Ok(())
+}
+
 /// Entry ABI checks and the return register masks used by the selector.
 pub fn direct_entry_admission(
-    attrs: u32, sig: Sig<'_>,
+    sig: Sig<'_>, tables: &LirTablesView<'_>, internal_fast: bool,
 ) -> Result<(u32, u32), (Op, &'static str)> {
-    if attrs & FnAttrs::NAKED != 0 {
+    if tables.head.attrs & FnAttrs::NAKED != 0 {
         return Err((Op::Param, "naked function"));
     }
     if sig.conv != Conv::C as u8 || sig.bits & SigRec::VARIADIC != 0 {
@@ -484,7 +493,12 @@ pub fn direct_entry_admission(
     for param in sig.params {
         match ParamKind::from_byte(param.kind) {
             Some(ParamKind::Value | ParamKind::Sret) => {}
-            Some(ParamKind::Byval) => return Err((Op::Param, "byval entry parameter")),
+            Some(ParamKind::Byval) => {
+                if internal_fast {
+                    return Err((Op::Param, "InternalFast with byval parameter"));
+                }
+                check_byval(param, tables).map_err(|why| (Op::Param, why))?;
+            }
             None => return Err((Op::Param, "invalid entry parameter kind")),
         }
         let ty = Ty(param.ty);
@@ -547,10 +561,7 @@ pub fn direct_call_admission(
                 if tail {
                     return Err("byval tail call argument");
                 }
-                let facts = param.facts.checked_sub(1).and_then(|row| tables.param_facts.get(row as usize));
-                if ty != Ty::PTR || facts.is_none_or(|facts| facts.align > 4) {
-                    return Err("byval requires a pointer and alignment up to 16 bytes");
-                }
+                check_byval(param, tables)?;
             }
             None => return Err("invalid call parameter kind"),
         }
@@ -2519,7 +2530,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
         if self.is_entry_block {
             self.entry_sig_id = SigId(tables.head.sig);
             let (ret_gpr_mask, ret_fp_mask) = match direct_entry_admission(
-                tables.head.attrs, tables.sig(self.entry_sig_id),
+                tables.sig(self.entry_sig_id), tables, self.opts.internal_fast,
             ) {
                 Ok(masks) => masks,
                 Err((op, what)) => {
@@ -4491,22 +4502,25 @@ mod tests {
             ty: Ty::PTR.0, kind: ParamKind::Byval as u8, facts: 1, ..ParamRec::default()
         }];
         let entry = Sig { conv: Conv::C as u8, bits: 0, params: &[], rets: &returns };
-        assert_eq!(direct_entry_admission(0, entry), Ok((0b111, 0)));
+        let mut tables = LirTables::new_in(Head::default(), heap().alloc());
+        assert_eq!(direct_entry_admission(entry, &tables.view(), false), Ok((0b111, 0)));
         let excess_returns = [returns[1]; 5];
         assert_eq!(
-            direct_entry_admission(0, Sig { rets: &excess_returns, ..entry }),
+            direct_entry_admission(Sig { rets: &excess_returns, ..entry }, &tables.view(), false),
             Err((Op::Return, "too many GPR return lanes")),
         );
-        assert_eq!(
-            direct_entry_admission(0, Sig { params: &byval, ..entry }),
-            Err((Op::Param, "byval entry parameter")),
-        );
-
-        let mut tables = LirTables::new_in(Head::default(), heap().alloc());
-        tables.param_facts.push(ParamFactsRec { align: 4, size: 40, ..ParamFactsRec::default() });
         let call = Sig { params: &byval, rets: &[], ..entry };
+        assert!(direct_entry_admission(call, &tables.view(), false).is_err());
+        tables.param_facts.push(ParamFactsRec { align: 4, size: 40, ..ParamFactsRec::default() });
+        assert_eq!(direct_entry_admission(call, &tables.view(), false), Ok((0, 0)));
+        assert!(direct_entry_admission(call, &tables.view(), true).is_err());
+        let invalid = [ParamRec { ty: Ty::I64.0, ..byval[0] }];
+        assert!(direct_entry_admission(Sig { params: &invalid, ..call }, &tables.view(), false).is_err());
         assert_eq!(direct_call_admission(call, false, &tables.view(), None), Ok(()));
         assert_eq!(direct_call_admission(call, true, &tables.view(), None), Err("byval tail call argument"));
+        tables.param_facts[0].align = 5;
+        assert!(direct_entry_admission(call, &tables.view(), false).is_err());
+        assert!(direct_call_admission(call, false, &tables.view(), None).is_err());
         assert_eq!(
             direct_call_admission(entry, false, &tables.view(), None),
             Err("i128 in a multi-return call"),

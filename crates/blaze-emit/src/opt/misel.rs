@@ -13367,6 +13367,7 @@ pub(super) fn bind_call_clobbers<'a>(
 
 pub(super) struct FrameOut {
     pub(super) unwind_frame: Option<blaze_code::unwind::Frame>,
+    /// Maximum static SP drop, including the FP/LR record and alignment padding.
     pub(super) frame_bytes: u32,
     pub(super) final_clobbers: CallClobbers,
 }
@@ -13731,8 +13732,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
     let saved_base = spill_base_off
         .checked_add(mra_out.spill_bytes)
         .ok_or(TierError::TooLarge { tier: TIER, what: "stack frame" })?;
-    // The reported frame includes individual saves, even when the actual
-    // unwind layout below saves a full pair for a single live register.
+    // Leaf saves are individual. Canonical unwind frames use whole pairs below.
     let mut save_entries: Vec<SaveEntry, Alloc<'a>> = Vec::with_capacity_in(32, alloc);
     let fp_lr_bits = (1u32 << 29) | (1u32 << 30);
     let cursor = if has_calls {
@@ -13934,7 +13934,7 @@ pub(super) fn insert_prologue_epilogue<'a>(
     framed.rebuild_cfg(alloc);
     *func = framed;
 
-    Ok(FrameOut { unwind_frame, frame_bytes: frame_size, final_clobbers })
+    Ok(FrameOut { unwind_frame, frame_bytes: total_drop, final_clobbers })
 }
 
 // -----------------------------------------------------------------------------
@@ -14613,8 +14613,8 @@ pub(super) fn build_emitted<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Emitted<'a>, TierError> {
     let mut out = Emitted::new_in(alloc);
-    let _ = frame_bytes;
-    out.frame = unwind_frame.and_then(|f| f.word().ok()).unwrap_or(0);
+    // The record stores bytes below FP separately from the compact unwind descriptor.
+    out.frame = if unwind_frame.is_some() { frame_bytes - 16 } else { frame_bytes };
     out.unwind_frame = unwind_frame;
     blaze_own::swap_linear(&mut out.targets, &mut *targets.targets);
     blaze_own::swap_linear(&mut out.names, &mut *targets.names);
@@ -14980,7 +14980,7 @@ mod tests {
 
         assert!(!emitted.code.is_empty(), "emitted code must be non-empty");
         assert!(
-            blaze_code::unwind::Frame::of_word(emitted.frame).is_ok(),
+            emitted.unwind_frame.map(blaze_code::unwind::Frame::word).transpose().is_ok(),
             "emitted frame word must be a valid blaze_code::unwind::Frame"
         );
         assert!(stats.mra.vregs_allocated > 0, "mra must allocate vregs");
@@ -15061,7 +15061,7 @@ mod tests {
 
         assert!(stats.mra.spill_slots_used > 0, "36 live GPRs must exercise stack spills");
         assert!(
-            blaze_code::unwind::Frame::of_word(emitted.frame).is_ok(),
+            emitted.unwind_frame.map(blaze_code::unwind::Frame::word).transpose().is_ok(),
             "spilled function must emit a valid blaze_code::unwind::Frame word"
         );
 
@@ -17965,8 +17965,8 @@ mod tests {
                 .expect("misel must emit invoke+cleanup+resume cleanly");
 
         assert!(!emitted.code.is_empty());
-        assert_ne!(emitted.frame, 0, "unwinding function must emit canonical frame word");
-        assert!(emitted.unwind_frame.is_some(), "unwinding function must populate unwind_frame");
+        let frame = emitted.unwind_frame.expect("unwinding function must populate unwind_frame");
+        assert_ne!(frame.word().expect("valid canonical unwind frame"), 0);
         // 3 rows: `invoke` (`Cleanup`), `post_ref` (`Continue`), `_Unwind_Resume` (`Continue`);
         // `drop_ref` inside `BlockKind::Cleanup` intentionally gets NO unwind row.
         assert_eq!(emitted.unwind.len(), 3, "expected 3 unwind rows, got {:?}", emitted.unwind);
