@@ -1,0 +1,28 @@
+{
+  "crate": "blaze-lazy-demand",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3871,
+  "fixed": [
+    {
+      "pr": 3871,
+      "lane": "H7C",
+      "severity": "P1",
+      "summary": "Extract blaze-lazy-demand out of blaze-cli as a clean #![no_std] #![blaze::sans_io] core crate",
+      "mechanism": "Separated lazy demand scheduling state machine from CLI I/O into standalone no_std sans-IO crate.",
+      "files": [
+        "crates/blaze-lazy-demand/Cargo.toml",
+        "crates/blaze-lazy-demand/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Extracted cleanly from blaze-cli as #![no_std] #![blaze::sans_io] in #3871."
+  },
+  "conclusions": [
+    "Pure #![no_std] #![blaze::sans_io] demand state machine with zero open P0/P1 issues and optimal crate boundary (#3871)."
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "crate": "parser",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3869,
+  "fixed": [
+    {
+      "pr": 3869,
+      "lane": "H2",
+      "severity": "P0",
+      "summary": "Fix generic_params, lexed_str, parser, and token_key P0 bugs across ZIR/parser/lex seam",
+      "mechanism": "Hardened generic parameter parsing, lexed_str boundaries, parser error recovery, and token_key hashing.",
+      "files": [
+        "crates/parser/src/grammar/generic_params.rs",
+        "crates/parser/src/lexed_str.rs",
+        "crates/parser/src/parser.rs",
+        "crates/parser/src/tests.rs",
+        "crates/parser/src/tests/lang_2040.rs",
+        "crates/parser/src/token_key.rs",
+        "crates/parser/src/token_key_tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P1",
+      "summary": "Wave-2 parser/lex/edition de-jank audit (H32)",
+      "files": [
+        "crates/parser/src/"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Wave-2 audit active in H32."
+  },
+  "conclusions": [
+    "Wave-1 parser/token_key/lexed_str seam bugs were resolved in H2 (#3869)."
+  ]
+}

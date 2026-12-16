@@ -1,0 +1,27 @@
+{
+  "crate": "blaze-fmt",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3881,
+  "fixed": [
+    {
+      "pr": 3881,
+      "lane": "H18",
+      "severity": "P1",
+      "summary": "Replace O(M^2) workspace member discovery/dedup with expected O(M) indexing and fix -- positional handling",
+      "mechanism": "Indexed workspace members with hash dedup preserving deterministic order and honored -- positional file separator.",
+      "files": [
+        "crates/blaze-fmt/src/command.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "H18 landed cleanly; pending final clean sign-off."
+  },
+  "conclusions": [
+    "Workspace member discovery/dedup in command.rs is expected O(M) and order-preserving (#3881)."
+  ]
+}

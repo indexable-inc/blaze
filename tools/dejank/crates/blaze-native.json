@@ -1,0 +1,62 @@
+{
+  "crate": "blaze-native",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3873,
+  "fixed": [
+    {
+      "pr": 3873,
+      "lane": "H10",
+      "severity": "P0",
+      "summary": "Fix 5 native linker/unwind bugs including branch/unwind bounds enforcement and O(N^2) COMDAT scans",
+      "mechanism": "Enforced branch and unwind range bounds in layout.rs/unwind.rs and eliminated quadratic COMDAT scans in resolve.rs.",
+      "files": [
+        "crates/blaze-native/src/layout.rs",
+        "crates/blaze-native/src/resolve.rs",
+        "crates/blaze-native/src/unwind.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P0",
+      "summary": "Fix layout arithmetic overflow in blaze-native (H21)",
+      "files": [
+        "crates/blaze-native/src/layout.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P1",
+      "summary": "Eliminate quadratic section-group placement in blaze-native (H21)",
+      "files": [
+        "crates/blaze-native/src/layout.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P1",
+      "summary": "Eliminate quadratic CIE deduplication in unwind emission (H21)",
+      "files": [
+        "crates/blaze-native/src/unwind.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P0",
+      "summary": "Replace wildcard RelocKind width match with exhaustive relocation width table (H21)",
+      "files": [
+        "crates/blaze-native/src/"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Wave-2 open items tracked in H21."
+  },
+  "conclusions": [
+    "Branch/unwind bounds and quadratic COMDAT scans were fixed in H10 (#3873)."
+  ]
+}

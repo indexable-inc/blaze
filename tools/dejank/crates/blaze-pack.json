@@ -1,0 +1,28 @@
+{
+  "crate": "blaze-pack",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3881,
+  "fixed": [
+    {
+      "pr": 3881,
+      "lane": "H18",
+      "severity": "P1",
+      "summary": "Replace O(d^2) path prefix folding with linear folding, deterministic component sorting, and hardened link/record validation",
+      "mechanism": "Folded path prefixes linearly per entry with deterministic ordering and strict containment/record checks.",
+      "files": [
+        "crates/blaze-pack/src/pack.rs",
+        "crates/blaze-pack/src/tree.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "H18 landed cleanly; pending final clean sign-off."
+  },
+  "conclusions": [
+    "Path prefix folding in blaze-pack is linear in depth with deterministic sorting (#3881)."
+  ]
+}

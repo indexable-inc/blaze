@@ -1,0 +1,27 @@
+{
+  "crate": "blaze-tool-prove",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3870,
+  "fixed": [
+    {
+      "pr": 3870,
+      "lane": "H7A",
+      "severity": "P0",
+      "summary": "Enforce full k-induction base certificate sealing in prove_command",
+      "mechanism": "Wired full 0..k base certificate verification into prove_command.rs.",
+      "files": [
+        "crates/blaze-tool-prove/src/prove_command.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Pending Wave-2 formal/tool audit."
+  },
+  "conclusions": [
+    "prove_command verifies all k-induction base certificates 0..k (#3870)."
+  ]
+}

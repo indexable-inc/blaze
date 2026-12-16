@@ -1,0 +1,27 @@
+{
+  "crate": "blaze-codemod",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3881,
+  "fixed": [
+    {
+      "pr": 3881,
+      "lane": "H18",
+      "severity": "P1",
+      "summary": "Replace O(K*L) repeated line-splice edits with single-pass O(L + K log K) sorted non-overlapping span splicing",
+      "mechanism": "Sorted and validated non-overlapping byte spans before a single output assembly pass, returning explicit errors on invalid/overlapping spans and using exhaustive token/literal matches.",
+      "files": [
+        "crates/blaze-codemod/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "H18 landed cleanly; pending final clean sign-off."
+  },
+  "conclusions": [
+    "Span edit application is single-pass O(L + K log K) with explicit overlap errors (#3881)."
+  ]
+}

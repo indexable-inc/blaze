@@ -1,0 +1,31 @@
+{
+  "crate": "blaze-tar",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3881,
+  "fixed": [
+    {
+      "pr": 3881,
+      "lane": "H18",
+      "severity": "P0",
+      "summary": "Replace O(N^2) tar-slip/symlink scan with O(N log N) component index, terminal refusals, overflow-safe counters, and writer safety",
+      "mechanism": "Indexed path components in O(N log N) while enforcing strict tar-slip, symlink-prefix, hardlink, and duplicate-path rejection; made refusals terminal and hardened partial-header writes.",
+      "files": [
+        "crates/blaze-tar/src/error.rs",
+        "crates/blaze-tar/src/path.rs",
+        "crates/blaze-tar/src/read.rs",
+        "crates/blaze-tar/src/tests.rs",
+        "crates/blaze-tar/src/write.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "H18 landed cleanly; pending final clean sign-off."
+  },
+  "conclusions": [
+    "Tar extraction path/symlink/hardlink validation is O(N log N) with terminal refusals and overflow-safe counters (#3881)."
+  ]
+}

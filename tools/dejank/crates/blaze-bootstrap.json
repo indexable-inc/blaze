@@ -1,0 +1,37 @@
+{
+  "crate": "blaze-bootstrap",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3871,
+  "fixed": [
+    {
+      "pr": 3871,
+      "lane": "H7C",
+      "severity": "P0",
+      "summary": "Preserve full PackageEdition and version-aware LockSource::Path in bootstrap graph resolution",
+      "mechanism": "Tracked full PackageEdition and version-aware LockSource::Path identity in graph.rs and main.rs.",
+      "files": [
+        "crates/blaze-bootstrap/src/graph.rs",
+        "crates/blaze-bootstrap/src/main.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P1",
+      "summary": "Wave-2 bootstrap de-jank audit (H33)",
+      "files": [
+        "crates/blaze-bootstrap/src/"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Wave-2 audit active in H33."
+  },
+  "conclusions": [
+    "Bootstrap graph preserves full PackageEdition and version-aware LockSource::Path (#3871)."
+  ]
+}

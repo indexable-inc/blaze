@@ -1,0 +1,31 @@
+{
+  "crate": "blaze-surface",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": null,
+  "fixed": [],
+  "open": [
+    {
+      "severity": "P0",
+      "summary": "Ensure through.rs visibility calculation is order-independent (H45)",
+      "files": [
+        "crates/blaze-surface/src/through.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P1",
+      "summary": "Eliminate O(N^2) BFS cliff in through_scratch.rs (H45)",
+      "files": [
+        "crates/blaze-surface/src/through_scratch.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Both open items active in H45."
+  },
+  "conclusions": []
+}

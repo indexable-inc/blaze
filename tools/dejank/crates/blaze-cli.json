@@ -1,0 +1,46 @@
+{
+  "crate": "blaze-cli",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3871,
+  "fixed": [
+    {
+      "pr": 3871,
+      "lane": "H7C",
+      "severity": "P0",
+      "summary": "Fix Today::out error propagation, blaze live PendingEdit/HotPatchAck protocol, and extract blaze-lazy-demand",
+      "mechanism": "Propagated Today::out errors instead of swallowing them, tightened PendingEdit/HotPatchAck state handling in hot_reload.rs, and moved demand core into blaze-lazy-demand.",
+      "files": [
+        "crates/blaze-cli/Cargo.toml",
+        "crates/blaze-cli/src/build_id_graph.rs",
+        "crates/blaze-cli/src/engine_body_record.rs",
+        "crates/blaze-cli/src/engine_check.rs",
+        "crates/blaze-cli/src/engine_check/demand.rs",
+        "crates/blaze-cli/src/engine_run_answer.rs",
+        "crates/blaze-cli/src/engine_start.rs",
+        "crates/blaze-cli/src/hot_reload.rs",
+        "crates/blaze-cli/src/main.rs",
+        "crates/blaze-cli/src/own_process.rs",
+        "crates/blaze-cli/src/producers.rs",
+        "crates/blaze-cli/src/program.rs",
+        "crates/blaze-cli/src/run_bytes.rs",
+        "crates/blaze-cli/src/run_ids.rs",
+        "crates/blaze-cli/src/run_ids_tests.rs",
+        "crates/blaze-cli/src/run_parent.rs",
+        "crates/blaze-cli/src/test_cache.rs",
+        "crates/blaze-cli/src/test_drive.rs",
+        "crates/blaze-cli/src/tests/engine_run_answer_tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "blaze-lazy-demand has been extracted out of blaze-cli (#3871); awaiting Wave-2 audit for any further split candidates or P0/P1s."
+  },
+  "conclusions": [
+    "Today::out propagates failures explicitly and blaze live tracks PendingEdit/HotPatchAck (#3871).",
+    "Demand scheduling core now lives in blaze-lazy-demand (#3871)."
+  ]
+}

@@ -1,0 +1,41 @@
+{
+  "crate": "blaze-zir",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3869,
+  "fixed": [
+    {
+      "pr": 3869,
+      "lane": "H2",
+      "severity": "P0",
+      "summary": "Fix ZIR body, comptime_item_for, fingerprint, header, and syntax lowering seam P0 bugs (part of 9 P0s across zir/parser/lex)",
+      "mechanism": "Closed lowering, fingerprinting, and header/syntax invariants across ZIR seam files.",
+      "files": [
+        "crates/blaze-zir/src/body.rs",
+        "crates/blaze-zir/src/comptime_item_for.rs",
+        "crates/blaze-zir/src/fingerprint.rs",
+        "crates/blaze-zir/src/header.rs",
+        "crates/blaze-zir/src/syntax.rs",
+        "crates/blaze-zir/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P1",
+      "summary": "Wave-2 ZIR de-jank audit (H31)",
+      "files": [
+        "crates/blaze-zir/src/"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Wave-2 audit active in H31."
+  },
+  "conclusions": [
+    "H2 closed the Wave-1 ZIR/parser/lex seam P0s across body, comptime_item_for, fingerprint, header, and syntax (#3869)."
+  ]
+}

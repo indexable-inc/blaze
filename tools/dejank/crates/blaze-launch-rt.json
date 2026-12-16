@@ -1,0 +1,45 @@
+{
+  "crate": "blaze-launch-rt",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3880,
+  "fixed": [
+    {
+      "pr": 3867,
+      "lane": "H11",
+      "severity": "P0",
+      "summary": "Fix exec layout overflow, gate retirement race, Linux AArch64 FP OSR, and SHM ring extent checks",
+      "mechanism": "Added checked exec layout arithmetic, synchronized gate retirement in poll.rs, preserved AArch64 FP state in signals.rs, and validated SHM JIT ring extents.",
+      "files": [
+        "crates/blaze-launch-rt/src/exec.rs",
+        "crates/blaze-launch-rt/src/poll.rs",
+        "crates/blaze-launch-rt/src/shm_jit_ring.rs",
+        "crates/blaze-launch-rt/src/signals.rs"
+      ]
+    },
+    {
+      "pr": 3880,
+      "lane": "H15",
+      "severity": "P1",
+      "summary": "Fix hot-patch sig_hash gate, atomic hot-patch batching, disarm_poll_page, stat_fd mmap bounds, and Dekker Linux timer shutdown",
+      "mechanism": "Enforced sig_hash + atomic batching in run_mode.rs, disarmed OSR poll pages safely in signals.rs, validated stat_fd mmap sizes in bundle_mmap.rs, and used Dekker synchronization for Linux sampling timer teardown in sample/linux.rs.",
+      "files": [
+        "crates/blaze-launch-rt/src/bundle_mmap.rs",
+        "crates/blaze-launch-rt/src/run_mode.rs",
+        "crates/blaze-launch-rt/src/run_mode/in_process.rs",
+        "crates/blaze-launch-rt/src/sample/linux.rs",
+        "crates/blaze-launch-rt/src/signals.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Two waves landed (#3867, #3880); awaiting final clean sign-off."
+  },
+  "conclusions": [
+    "Exec layout overflow, gate retirement race, Linux AArch64 FP OSR, and SHM ring extent checks are fixed (#3867).",
+    "Hot-patch sig_hash + atomic batching, disarm_poll_page, stat_fd mmap bounds, and Dekker Linux timer shutdown are fixed (#3880)."
+  ]
+}

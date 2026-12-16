@@ -1,0 +1,28 @@
+{
+  "crate": "blaze-launch",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3867,
+  "fixed": [
+    {
+      "pr": 3867,
+      "lane": "H11",
+      "severity": "P0",
+      "summary": "Harden launch handshake and extent validation alongside launch-rt/run OSR fixes",
+      "mechanism": "Hardened launch setup and verified extent/handshake checks in launch.rs with regression tests.",
+      "files": [
+        "crates/blaze-launch/src/launch.rs",
+        "crates/blaze-launch/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Pending Wave-2 launcher/factshim audit (H39)."
+  },
+  "conclusions": [
+    "Wave-1 launch handshake and extent checks were hardened in H11 (#3867)."
+  ]
+}

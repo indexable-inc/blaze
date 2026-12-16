@@ -1,0 +1,45 @@
+{
+  "crate": "syntax",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3881,
+  "fixed": [
+    {
+      "pr": 3866,
+      "lane": "H1",
+      "severity": "P0",
+      "summary": "Fix LiteralKind FString/RegexString handling and literal validation edge cases",
+      "mechanism": "Handled FString and RegexString variants explicitly across ast/expr_ext, view/expr_ext, and syntax validation.",
+      "files": [
+        "crates/syntax/src/ast/expr_ext.rs",
+        "crates/syntax/src/validation.rs",
+        "crates/syntax/src/view/expr_ext.rs",
+        "crates/syntax/src/view/tests.rs"
+      ]
+    },
+    {
+      "pr": 3881,
+      "lane": "H18",
+      "severity": "P1",
+      "summary": "Fix incremental reparse stale edit hints, checked offsets, token-gluing/shebang checks, O(log N) covering(), image validation, and AST/view trait parity",
+      "mechanism": "Cleared stale reparse hints, enforced checked offset arithmetic and UTF-8/alignment/bounds checks on embedded images, and switched covering() to binary search.",
+      "files": [
+        "crates/syntax/src/ast/traits.rs",
+        "crates/syntax/src/image.rs",
+        "crates/syntax/src/lib.rs",
+        "crates/syntax/src/parsing/reparsing.rs",
+        "crates/syntax/src/view/traits.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Two waves landed (#3866, #3881); awaiting final clean sign-off check."
+  },
+  "conclusions": [
+    "LiteralKind::FString and RegexString are exhaustively handled in AST/view literal helpers and validation (#3866).",
+    "Embedded syntax images validate bounds, alignment, and UTF-8; covering() is O(log N) binary search (#3881)."
+  ]
+}

@@ -1,0 +1,27 @@
+{
+  "crate": "blaze-tier",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3880,
+  "fixed": [
+    {
+      "pr": 3880,
+      "lane": "H15",
+      "severity": "P1",
+      "summary": "Enforce exhaustive (Arch, RelocKind) relocation table in record/form.rs",
+      "mechanism": "Replaced permissive/partial relocation matching with an exhaustive (Arch, RelocKind) dispatch table so unsupported combinations fail explicitly.",
+      "files": [
+        "crates/blaze-tier/src/record/form.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "H15 landed cleanly; awaiting final clean sign-off."
+  },
+  "conclusions": [
+    "record/form.rs validates every (Arch, RelocKind) pair exhaustively (#3880)."
+  ]
+}

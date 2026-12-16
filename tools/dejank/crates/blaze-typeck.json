@@ -1,0 +1,54 @@
+{
+  "crate": "blaze-typeck",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3875,
+  "fixed": [
+    {
+      "pr": 3875,
+      "lane": "H4",
+      "severity": "P0",
+      "summary": "Fix specialization, try_impl regions, TraitRow digest, collect_type_regions, and soa_field_layout P0 bugs",
+      "mechanism": "Fixed specialization ordering, region collection in try_impl/collect_type_regions, complete TraitRow digest hashing, and SoA field layout bounds checking.",
+      "files": [
+        "crates/blaze-typeck/src/infer/facts.rs",
+        "crates/blaze-typeck/src/infer/terms.rs",
+        "crates/blaze-typeck/src/instance.rs",
+        "crates/blaze-typeck/src/rules/soa_bounds.rs",
+        "crates/blaze-typeck/src/specialize.rs",
+        "crates/blaze-typeck/src/suite/instance_regions.rs",
+        "crates/blaze-typeck/src/suite/mod.rs",
+        "crates/blaze-typeck/src/zir.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P1",
+      "summary": "Wave-2 blaze-typeck de-jank audit (H25B)",
+      "files": [
+        "crates/blaze-typeck/src/"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P1",
+      "summary": "Extract blaze-air (2,744 LOC) and blaze-regex-dfa (2,459 LOC) out of blaze-typeck",
+      "files": [
+        "crates/blaze-typeck/src/"
+      ],
+      "blocked_by": "H14"
+    }
+  ],
+  "placement": {
+    "optimal": false,
+    "split_candidates": [
+      "blaze-air",
+      "blaze-regex-dfa"
+    ],
+    "notes": "blaze-air (2,744 LOC) and blaze-regex-dfa (2,459 LOC) are queued for extraction once H13 (#3879, merged) and H14 merge; extracting blaze-air also severs blaze-effects -> blaze-typeck dependency."
+  },
+  "conclusions": [
+    "Specialization, try_impl regions, TraitRow digest, collect_type_regions, and soa_field_layout P0s were closed in H4 (#3875)."
+  ]
+}

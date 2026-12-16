@@ -1,0 +1,47 @@
+{
+  "crate": "blaze-flow",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3879,
+  "fixed": [
+    {
+      "pr": 3879,
+      "lane": "H13",
+      "severity": "P0",
+      "summary": "Make OutTargets O(V+E), enforce &out entry invariant, and use forward worklist for cert checking",
+      "mechanism": "Replaced quadratic OutTargets traversal with O(V+E) pass in moves.rs, enforced &out entry invariants in flow.rs, and switched cert.rs to a forward worklist.",
+      "files": [
+        "crates/blaze-flow/src/cert.rs",
+        "crates/blaze-flow/src/flow.rs",
+        "crates/blaze-flow/src/moves.rs",
+        "crates/blaze-flow/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P0",
+      "summary": "Fix ViewLoanSet loan_id branch aliasing soundness hole (H45)",
+      "files": [
+        "crates/blaze-flow/src/"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P0",
+      "summary": "Enforce cert &out initialization check on Return terminators (H45)",
+      "files": [
+        "crates/blaze-flow/src/cert.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Wave-2 soundness fixes active in H45."
+  },
+  "conclusions": [
+    "OutTargets is O(V+E), &out entry invariant is enforced, and cert uses a forward worklist (#3879)."
+  ]
+}

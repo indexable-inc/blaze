@@ -1,0 +1,36 @@
+{
+  "crate": "blaze-export",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3873,
+  "fixed": [
+    {
+      "pr": 3873,
+      "lane": "H10",
+      "severity": "P1",
+      "summary": "Replace O(N^2) native word scan with O(1) native word map in native_merge",
+      "mechanism": "Indexed merged native symbols/words in a hash map in native_merge.rs.",
+      "files": [
+        "crates/blaze-export/src/native_merge.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P1",
+      "summary": "Wave-2 blaze-export de-jank audit (H21)",
+      "files": [
+        "crates/blaze-export/src/"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Wave-2 audit active in H21 alongside blaze-native."
+  },
+  "conclusions": [
+    "native_merge uses an O(1) word map instead of linear scanning (#3873)."
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "crate": "blaze-lir",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3868,
+  "fixed": [
+    {
+      "pr": 3865,
+      "lane": "H7B",
+      "severity": "P0",
+      "summary": "Preserve volatile semantics in LIR memop flags so bulk libc lowering cannot discard volatility",
+      "mechanism": "Represented volatile flag explicitly in blaze-lir flags checked before bulk lowering.",
+      "files": [
+        "crates/blaze-lir/src/flags.rs"
+      ]
+    },
+    {
+      "pr": 3868,
+      "lane": "H5",
+      "severity": "P1",
+      "summary": "Eliminate O(N^2)/O(N^3) cliffs in CFG, PRE, and simplify/prop passes",
+      "mechanism": "Replaced repeated linear scans and quadratic worklists in cfg.rs, pre.rs, and simplify/prop.rs with indexed linear passes.",
+      "files": [
+        "crates/blaze-lir/src/cfg.rs",
+        "crates/blaze-lir/src/pre.rs",
+        "crates/blaze-lir/src/simplify/prop.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Core LIR representation and optimization passes belong together; pending Wave-2 clean audit."
+  },
+  "conclusions": [
+    "Volatile memop flags are preserved through LIR lowering (#3865).",
+    "CFG, PRE, and simplify/prop quadratic cliffs were eliminated in H5 (#3868)."
+  ]
+}

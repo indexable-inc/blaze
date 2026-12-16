@@ -1,0 +1,44 @@
+{
+  "crate": "blaze-sys",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3877,
+  "fixed": [
+    {
+      "pr": 3877,
+      "lane": "H12",
+      "severity": "P1",
+      "summary": "Add O(N) fast path to validate_write_ranges for sorted non-overlapping slices",
+      "mechanism": "Checked sorted non-overlapping ranges in a single O(N) pass before falling back to unsorted validation.",
+      "files": [
+        "crates/blaze-sys/src/bulk_io/mod.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P0",
+      "summary": "Fix sampler timer slot rollback on error path (H28)",
+      "files": [
+        "crates/blaze-sys/src/"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P1",
+      "summary": "Fix probe_uverbs_present getdents64 loop termination/bounds (H28)",
+      "files": [
+        "crates/blaze-sys/src/"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Wave-2 syscall wrapper fixes active in H28."
+  },
+  "conclusions": [
+    "validate_write_ranges runs in O(N) on sorted non-overlapping slices (#3877)."
+  ]
+}
