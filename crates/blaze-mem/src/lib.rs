@@ -136,8 +136,16 @@ pub fn page_size() -> usize {
 /// Discards whole host pages inside `slice` back to the OS so subsequent reads fault in fresh
 /// zero pages (leaving untouched pages unallocated), and zeroes any unaligned head/tail bytes.
 /// Returns the raw OS errno on failure.
-pub fn decommit_zeroed(slice: &mut [u8]) -> Result<(), i32> {
-    os::decommit_zeroed(slice)
+///
+/// # Safety
+///
+/// Every whole host page contained in `slice` must belong to a private anonymous
+/// `PROT_READ | PROT_WRITE` mapping exclusively owned by the caller. Never pass stack,
+/// static, file-backed or shared pages, or allocator-managed pages whose discard or
+/// `MAP_FIXED` replacement would violate Rust or allocator invariants.
+pub unsafe fn decommit_zeroed(slice: &mut [u8]) -> Result<(), i32> {
+    // SAFETY: the caller guarantees the mapping and ownership required by the OS operation.
+    unsafe { os::decommit_zeroed(slice) }
 }
 
 #[cfg(test)]

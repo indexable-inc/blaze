@@ -1152,12 +1152,13 @@ impl Kept {
             let from = self.class(old).map_err(|_| core::alloc::AllocError)?;
             let to = self.class(new).map_err(|_| core::alloc::AllocError)?;
             if core::ptr::eq(from, to) {
-                if fill == Fill::Zeroed && new.size() > old.size() {
-                    // SAFETY: `[old.size(), new.size())` is in the block (its class holds
-                    // `new`), which the caller owns.
-                    unsafe { ptr.add(old.size()).write_bytes(0, new.size() - old.size()) };
+                let size = from.size();
+                if fill == Fill::Zeroed && size > old.size() {
+                    // SAFETY: the caller exclusively owns the entire class block, including
+                    // the spare capacity beyond the requested new size.
+                    unsafe { ptr.add(old.size()).write_bytes(0, size - old.size()) };
                 }
-                return Ok(NonNull::slice_from_raw_parts(ptr, from.size()));
+                return Ok(NonNull::slice_from_raw_parts(ptr, size));
             }
         }
         let made = self.made(new, fill)?;
@@ -1179,6 +1180,34 @@ impl Kept {
 
 #[cfg(all(test, not(blaze_check)))]
 mod tests;
+
+#[cfg(all(test, not(blaze_check)))]
+#[test]
+fn kept_grow_zeroed_clears_the_entire_class_tail() {
+    use core::alloc::{Allocator, Layout};
+
+    let kept = Kept(Tag::Other);
+    let old = Layout::from_size_align(17, 8).unwrap();
+    for size in [31, old.size()] {
+        let new = Layout::from_size_align(size, old.align()).unwrap();
+        let block = kept.allocate(old).unwrap();
+        let ptr = block.cast::<u8>();
+        let addr = ptr.addr();
+        // SAFETY: we own the full block, and both requests fit the smallest class.
+        let grown = unsafe {
+            ptr.write_bytes(0xaa, block.len());
+            kept.grow_zeroed(ptr, old, new).unwrap()
+        };
+        assert_eq!(grown.cast::<u8>().addr(), addr);
+        assert!(grown.len() > new.size());
+        // SAFETY: the prefix was initialized above and grow_zeroed initializes the rest.
+        let bytes = unsafe { grown.as_ref() };
+        assert!(bytes[..old.size()].iter().all(|&byte| byte == 0xaa));
+        assert!(bytes[old.size()..].iter().all(|&byte| byte == 0));
+        // SAFETY: the grown block is live for `new` and no longer borrowed.
+        unsafe { kept.deallocate(grown.cast(), new) };
+    }
+}
 
 #[cfg(all(test, not(blaze_check)))]
 mod vm_perf_tests {

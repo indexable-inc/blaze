@@ -1,7 +1,7 @@
 use blaze_own::testing::TestHeap;
 use blaze_sim::Config;
 
-use super::{Fuse8, FuseError, HEADER};
+use super::{Fuse8, FuseError, HEADER, checked_slot_counts};
 use crate::rng::SplitMix64;
 
 fn random(seed: u64, n: usize) -> Vec<u64> {
@@ -77,5 +77,30 @@ fn decode_refuses_what_a_build_does_not_make() {
     refused(&none, "no segments");
     let mut huge = good;
     huge[8..16].copy_from_slice(&[0, 0, 4, 0, 0, 0, 0, 1]);
-    refused(&huge, "more than 2^32");
+    refused(&huge, "at least 2^32");
+}
+
+#[test]
+fn decode_rejects_overflow_in_trailing_segments_before_checking_payload() {
+    for (length, segments) in [(4u32, (1u32 << 30) - 1), (1u32 << 18, (1u32 << 14) - 1)] {
+        assert!(segments.checked_mul(length).is_some());
+        let mut header = [0u8; HEADER];
+        header[8..12].copy_from_slice(&length.to_le_bytes());
+        header[12..].copy_from_slice(&segments.to_le_bytes());
+        assert_eq!(Fuse8::decode_in(&header, TestHeap).unwrap_err(), FuseError::SegmentCount);
+    }
+}
+
+#[test]
+fn slot_counts_include_both_trailing_segments() {
+    assert_eq!(checked_slot_counts(0, 4), None);
+    assert_eq!(checked_slot_counts(1, 1 << 31), None);
+    for length in [1u32, 4, 1 << 18] {
+        let largest = u32::MAX / length - 2;
+        assert_eq!(
+            checked_slot_counts(largest, length),
+            Some((largest * length, (largest + 2) * length)),
+        );
+        assert_eq!(checked_slot_counts(largest + 1, length), None);
+    }
 }

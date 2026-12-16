@@ -588,14 +588,13 @@ impl Frame {
     #[inline]
     pub fn try_alloc_layout(&self, layout: Layout) -> Result<NonNull<u8>, MemError> {
         let cursor = self.cursor.get();
-        if let Some(at) = checked_align_up(cursor.addr(), layout.align())
-            && let Some(end) = at.checked_add(layout.size())
-            && end <= self.end.get()
-        {
-            self.cursor.set(cursor.with_addr(end));
-            // SAFETY: `at` is in `[cursor, end]`, within the current block's committed bytes,
-            // or `EMPTY` (not null) for a zero-sized value in a frame with no block.
-            return Ok(unsafe { NonNull::new_unchecked(cursor.with_addr(at)) });
+        if let Some(at) = checked_align_up(cursor.addr(), layout.align()) {
+            if let Some(end) = at.checked_add(layout.size()).filter(|&end| end <= self.end.get()) {
+                self.cursor.set(cursor.with_addr(end));
+                // SAFETY: `at` is in `[cursor, end]`, within the current block's committed bytes,
+                // or `EMPTY` (not null) for a zero-sized value in a frame with no block.
+                return Ok(unsafe { NonNull::new_unchecked(cursor.with_addr(at)) });
+            }
         }
         self.alloc_cold(layout)
     }
@@ -657,12 +656,12 @@ impl Frame {
         let want_span = size > SPAN_AT || !chunk_fits(layout);
         let current = self.current.get();
         if !current.is_null() {
-            if header(current).span.is_some()
-                && let Some(at) = checked_align_up(self.cursor.get().addr(), align)
-                && let Some(end) = at.checked_add(size)
-                && end <= header(current).end
-            {
-                return self.commit_span(current, end);
+            if header(current).span.is_some() {
+                let end = checked_align_up(self.cursor.get().addr(), align)
+                    .and_then(|at| at.checked_add(size));
+                if let Some(end) = end.filter(|&end| end <= header(current).end) {
+                    return self.commit_span(current, end);
+                }
             }
             if want_span {
                 // O(1) bypass when no spare spans sit ahead of `current`, preventing quadratic
@@ -1376,12 +1375,12 @@ unsafe impl Allocator for Frame {
         old: Layout,
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        if self.is_top(ptr, old.size())
-            && ptr.as_ptr().align_offset(new.align()) == 0
-            && let Some(end) = ptr.addr().get().checked_add(new.size())
-            && self.grow_top(end).map_err(|_| AllocError)?
-        {
-            return Ok(NonNull::slice_from_raw_parts(ptr, new.size()));
+        if self.is_top(ptr, old.size()) && ptr.as_ptr().align_offset(new.align()) == 0 {
+            if let Some(end) = ptr.addr().get().checked_add(new.size()) {
+                if self.grow_top(end).map_err(|_| AllocError)? {
+                    return Ok(NonNull::slice_from_raw_parts(ptr, new.size()));
+                }
+            }
         }
         let to = self.try_alloc_layout(new).map_err(|_| AllocError)?;
         if old.size() != 0 {
@@ -1758,11 +1757,11 @@ fn pool_or_drop_span(span: *mut Block) {
     if try_acquire_warm_span() {
         // Discard past `SPAN_WARM` outside the pool lock without `MAP_FIXED` so threads never
         // serialize on syscalls or `mmap_lock`.
-        if let Some(region) = header_mut(span).span.as_deref_mut()
-            && region.committed() > SPAN_WARM
-        {
-            // A refused discard leaves the pages committed: memory held, nothing broken.
-            _ = region.discard_after(SPAN_WARM);
+        if let Some(region) = header_mut(span).span.as_deref_mut() {
+            if region.committed() > SPAN_WARM {
+                // A refused discard leaves the pages committed: memory held, nothing broken.
+                _ = region.discard_after(SPAN_WARM);
+            }
         }
         let committed = header(span).span.as_deref().map_or(0, Region::committed);
         {
@@ -2518,11 +2517,17 @@ pub fn take_current() -> Option<NonZeroUsize> {
 
 /// Puts back what [`take_current`] took, on a thread in no task.
 ///
+/// # Safety
+///
+/// `taken` must be the live frame pointer returned by [`take_current`] for the resuming
+/// task and must not have been put back since then. The task's stack frame must remain
+/// alive while installed, and the task must not be active on another thread.
+///
 /// # Panics
 ///
 /// Where the thread is in a task: another job's frame would be lost.
 #[inline(never)]
-pub fn put_current(taken: NonZeroUsize) {
+pub unsafe fn put_current(taken: NonZeroUsize) {
     let frame: *const Frame = ptr::with_exposed_provenance(taken.get());
     check_carried(frame, "switched in");
     STACK.with(|stack| {
@@ -2845,22 +2850,24 @@ mod tests {
     }
 
     #[test]
-    fn a_dropped_frame_carried_across_a_switch_fails_at_the_switch() {
-        let mut slot = MaybeUninit::new(Frame::empty(FRAME_RESERVE, Tag::Other, 9, true));
-        let stale: *const Frame = slot.as_ptr();
-        // SAFETY: as in the test of a task inside a dropped frame.
-        unsafe { slot.assume_init_drop() };
-        let taken = NonZeroUsize::new(stale.expose_provenance()).expect("a frame's address");
-        let got = panic::catch_unwind(|| put_current(taken));
-        let payload = got.expect_err("a dropped frame put back on a thread panics");
-        let text =
-            payload.downcast_ref::<String>().cloned().expect("the panic's text is formatted");
-        assert!(
-            text.contains(&format!("a job switched in carrying the frame at {stale:p}")),
-            "{text}"
-        );
-        assert!(text.contains("it is dropped; the frame's address is "), "{text}");
-        assert!(!in_task(), "the refused frame is not made current");
+    fn a_dropped_frame_seal_carried_across_a_switch_fails_at_the_switch() {
+        task(Tag::Other, |frame| {
+            let taken = take_current().expect("a task's frame is taken");
+            // Simulate the seal written by Drop while keeping the frame alive.
+            let seal = frame.seal.replace(UNSEALED);
+            // SAFETY: this task just took its own live frame and resumes here only once.
+            let got = panic::catch_unwind(|| unsafe { put_current(taken) });
+            frame.seal.set(seal);
+            let payload = got.expect_err("a dropped frame seal must be rejected");
+            let text =
+                payload.downcast_ref::<String>().cloned().expect("the panic's text is formatted");
+            assert!(
+                text.contains(&format!("a job switched in carrying the frame at {frame:p}")),
+                "{text}"
+            );
+            assert!(text.contains("it is dropped; the frame's address is "), "{text}");
+            assert!(!in_task(), "the refused frame is not made current");
+        });
     }
 
     #[test]
@@ -2869,7 +2876,8 @@ mod tests {
             let at: *const Frame = frame;
             let taken = take_current().expect("a task's frame is taken");
             assert!(!in_task());
-            put_current(taken);
+            // SAFETY: this task just took its own live frame and resumes here only once.
+            unsafe { put_current(taken) };
             assert_eq!(STACK.with(|stack| stack.current.get()), at);
         });
     }
