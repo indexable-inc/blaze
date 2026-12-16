@@ -9,7 +9,7 @@
 //! # Refinement Partial Order (`actual.refines(allowed)`)
 //!
 //! A contract `actual` *refines* (is at least as strict/accurate as) `allowed` — written
-//! `actual ⊑ allowed` — iff all four component-wise inequalities hold:
+//! `actual ⊑ allowed` — iff both ULP budgets are supported and all four inequalities hold:
 //!
 //! 1. **Accumulator precision** (`actual.accum >= allowed.accum` under `Native < F32 < F64`):
 //!    widening the accumulator to equal or higher precision is a refinement; narrowing it is not.
@@ -364,7 +364,7 @@ impl NumericContract {
     /// as strict and accurate as `allowed`, so a callee/body obeying `self` can safely execute
     /// where `allowed` is permitted.
     ///
-    /// Holds iff:
+    /// For two supported ULP budgets, holds iff:
     /// 1. `self.accum >= allowed.accum` (`Native < F32 < F64`),
     /// 2. `self.flags.relaxations() ⊆ allowed.flags.relaxations()`,
     /// 3. `allowed.flags.is_deterministic() => self.flags.is_deterministic()`, and
@@ -379,6 +379,7 @@ impl NumericContract {
     /// ULP budget).
     #[inline]
     pub const fn meet(self, other: NumericContract) -> NumericContract {
+        assert!(self.is_valid_ulp() && other.is_valid_ulp(), "invalid numeric ULP budget");
         let relax = self.flags.relaxations().intersection(other.flags.relaxations());
         let det = if self.flags.is_deterministic() || other.flags.is_deterministic() {
             NumericFlags::DETERMINISTIC
@@ -402,6 +403,7 @@ impl NumericContract {
     /// larger ULP budget).
     #[inline]
     pub const fn join(self, other: NumericContract) -> NumericContract {
+        assert!(self.is_valid_ulp() && other.is_valid_ulp(), "invalid numeric ULP budget");
         let relax = self.flags.relaxations().union(other.flags.relaxations());
         let det = if self.flags.is_deterministic() && other.flags.is_deterministic() {
             NumericFlags::DETERMINISTIC
@@ -425,7 +427,9 @@ impl NumericContract {
     /// and must not be pinned to a fixed order by `DETERMINISTIC`.
     #[inline]
     pub const fn allows_online_reduction(self) -> bool {
-        self.flags.contains(NumericFlags::REASSOCIATE) && !self.flags.is_deterministic()
+        self.is_valid_ulp()
+            && self.flags.contains(NumericFlags::REASSOCIATE)
+            && !self.flags.is_deterministic()
     }
 
     /// Returns `true` iff this contract permits lowering matmul/dot-product tiles onto hardware
@@ -433,7 +437,8 @@ impl NumericContract {
     /// `REASSOCIATE` with an explicit widened accumulator (`accum != AccumTy::Native`).
     #[inline]
     pub const fn allows_tensor_core(self) -> bool {
-        self.flags.contains(NumericFlags::CONTRACT_FMA)
+        self.is_valid_ulp()
+            && self.flags.contains(NumericFlags::CONTRACT_FMA)
             && self.flags.contains(NumericFlags::REASSOCIATE)
             && !matches!(self.accum, AccumTy::Native)
     }
@@ -451,6 +456,7 @@ impl NumericContract {
     /// Bit 7 is always `0` (`DETERMINISTIC` is a semantic obligation, never an LIR fast-math bit).
     #[inline]
     pub const fn lir_fast_math_bits(self) -> u8 {
+        assert!(self.is_valid_ulp(), "invalid numeric ULP budget");
         let mut bits = 0u8;
         if self.flags.contains(NumericFlags::NO_NAN) {
             bits |= 1 << 0;
@@ -554,6 +560,14 @@ pub const fn check_numeric_refinement(
     actual: NumericContract,
     allowed: NumericContract,
 ) -> Result<NumericProof, NumericContractError> {
+    // Bound the permission first. The comparison below then bounds the actual
+    // budget transitively, even when both public structs were built by hand.
+    if !allowed.is_valid_ulp() {
+        return Err(NumericContractError::UlpBudgetExceeded {
+            actual_ulp: allowed.fast_exp_ulp,
+            allowed_ulp: NumericContract::MAX_FAST_EXP_ULP,
+        });
+    }
     if actual.accum.rank() < allowed.accum.rank() {
         return Err(NumericContractError::AccumPrecisionTooLow {
             actual: actual.accum,
@@ -594,6 +608,44 @@ mod tests {
         let mut out = FixedString::new();
         write!(&mut out, "{v}").expect("fits in FixedString<256>");
         out
+    }
+
+    #[test]
+    fn unsupported_budget_cannot_authorize_lowering_or_refinement() {
+        let limit = NumericContract {
+            fast_exp_ulp: NumericContract::MAX_FAST_EXP_ULP,
+            ..NumericContract::TENSOR_CORE_F32
+        };
+        assert!(limit.refines(limit));
+        for budget in [9, u8::MAX] {
+            let bad = NumericContract { fast_exp_ulp: budget, ..limit };
+            assert!(!bad.refines(bad));
+            assert!(!limit.refines(bad));
+            assert!(!bad.refines(limit));
+            assert!(!bad.allows_tensor_core());
+            assert!(!bad.allows_online_reduction());
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid numeric ULP budget")]
+    fn meet_cannot_hide_invalid_budget() {
+        let bad = NumericContract { fast_exp_ulp: 9, ..NumericContract::STRICT };
+        bad.meet(NumericContract::STRICT);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid numeric ULP budget")]
+    fn join_rejects_invalid_budget() {
+        let bad = NumericContract { fast_exp_ulp: 9, ..NumericContract::STRICT };
+        NumericContract::STRICT.join(bad);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid numeric ULP budget")]
+    fn invalid_budget_cannot_emit_fast_math_bits() {
+        let bad = NumericContract { fast_exp_ulp: 9, ..NumericContract::TENSOR_CORE_F32 };
+        bad.lir_fast_math_bits();
     }
 
     #[test]

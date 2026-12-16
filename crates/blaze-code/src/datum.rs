@@ -76,7 +76,7 @@ impl Place {
 /// Why a datum was not sealed or does not read: the first broken rule, naming what it is about.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DatumError {
-    /// The bytes do not start with [`DATUM_MAGIC`].
+    /// The format signature is wrong or reserved framing bytes are nonzero.
     Magic,
     /// The head's counts need `need` bytes; there are `have`.
     Length { need: usize, have: usize },
@@ -119,7 +119,7 @@ impl fmt::Display for DatumError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let form = "a static's data record (blaze-code datum.rs; run.md, \"Statics in the run\")";
         match *self {
-            DatumError::Magic => write!(f, "the bytes are not {form}: no `bzdata02` head"),
+            DatumError::Magic => write!(f, "the bytes are not {form}: invalid `bzdata02` magic or reserved padding"),
             DatumError::Length { need, have } => write!(f, "{form}'s head counts {need} bytes; it has {have}"),
             DatumError::PlaceByte { byte } => write!(f, "{form} has the unknown place {byte}"),
             DatumError::Align { align } => write!(f, "{form} asks an alignment of 2^{align}, past a page (2^{MOST_ALIGN})"),
@@ -205,7 +205,7 @@ impl<'a> Datum<'a> {
     /// [`Datum::outside`], which keeps its text; one added here is refused at the seal
     /// ([`DatumError::NoName`]).
     pub fn target(&mut self, target: Target) -> u32 {
-        let index = section_count(self.targets.len());
+        let index = target_index(self.targets.len());
         with alloc = self.names.alloc { self.targets.push(target); }
         index
     }
@@ -262,12 +262,15 @@ impl<'a> Datum<'a> {
             Place::ReadOnly | Place::Writable => u64::try_from(bytes.len()).expect("datum length fits u64"),
         };
         let len = u32::try_from(len).map_err(|_| DatumError::TooLarge { what: "length" })?;
+        // Public vectors may have been populated directly, bypassing target().
+        u32::try_from(targets.len()).map_err(|_| DatumError::TooLarge { what: "target count" })?;
+        u32::try_from(words.len()).map_err(|_| DatumError::TooLarge { what: "word count" })?;
         for t in targets.iter() {
             allowed(*t)?;
         }
         let mut order = LinearGuard::new(Vec::<u32>::with_capacity(targets.len()), |v| v.drop_with(alloc));
         for i in 0..targets.len() {
-            order.push(section_count(i));
+            order.push(target_index(i));
         }
         order.sort_unstable_by(|&a, &b| targets[datum_index(a)].cmp(&targets[datum_index(b)]));
         let mut renumber = LinearGuard::new(Vec::from_elem(0u32, targets.len()), |v| v.drop_with(alloc));
@@ -278,7 +281,7 @@ impl<'a> Datum<'a> {
             if sorted.last() != Some(&t) {
                 sorted.push(t);
             }
-            renumber[old] = section_count(sorted.len() - 1);
+            renumber[old] = target_index(sorted.len() - 1);
         }
         for word in words.iter_mut() {
             if word.target == OWN_DATUM {
@@ -305,8 +308,12 @@ impl<'a> Datum<'a> {
                 .and_then(|bytes| bytes.checked_sub(datum_index(name_len)))
                 .ok_or(DatumError::TooLarge { what: "C names section" })?;
             let start = datum_index(start);
+            let text = &names.text[start..start + datum_index(name_len)];
+            if text.contains(&0) {
+                return Err(DatumError::Names { why: "a C name contains NUL" });
+            }
             let at = section_count(kept.text.len());
-            kept.text.extend_from_slice(&names.text[start..start + datum_index(name_len)]);
+            kept.text.extend_from_slice(text);
             kept.rows.push((at, name_len));
         }
         if matches!(place, Place::Zeroed { .. }) && !kept.rows.is_empty() {
@@ -332,8 +339,13 @@ fn names_len(rows: usize, text: usize) -> usize {
 }
 
 fn section_count(value: usize) -> u32 {
-    let bytes = value.to_le_bytes();
-    u32::from_le_bytes(core::array::from_fn(|i| bytes.get(i).copied().unwrap_or(0)))
+    u32::try_from(value).expect("datum section count fits u32")
+}
+
+fn target_index(value: usize) -> u32 {
+    let index = section_count(value);
+    assert!(index != OWN_DATUM, "datum target index reserved for OWN_DATUM");
+    index
 }
 
 fn datum_index(value: u32) -> usize {
@@ -460,7 +472,7 @@ impl<'b> DatumView<'b> {
         if bytes.len() < HEAD {
             return Err(DatumError::Length { need: HEAD, have: bytes.len() });
         }
-        if bytes[..8] != DATUM_MAGIC {
+        if bytes[..8] != DATUM_MAGIC || bytes[10..16] != [0; 6] {
             return Err(DatumError::Magic);
         }
         let align = bytes[9];
@@ -486,15 +498,21 @@ impl<'b> DatumView<'b> {
             return Err(DatumError::ZeroedHolds);
         }
         let len = u32::try_from(len).map_err(|_| DatumError::TooLarge { what: "length" })?;
-        let padded = (count_bytes + 7) & !7;
-        let names_at = HEAD + padded + count_targets * TARGET_ROW + count_words * WORD_ROW;
-        let need = names_at + ((count_names + 7) & !7);
+        let overflow = DatumError::TooLarge { what: "encoded datum" };
+        let padded = count_bytes.checked_add(7).ok_or(overflow)? & !7;
+        let targets_at = HEAD.checked_add(padded).ok_or(overflow)?;
+        let words_at = targets_at.checked_add(count_targets.checked_mul(TARGET_ROW).ok_or(overflow)?).ok_or(overflow)?;
+        let names_at = words_at.checked_add(count_words.checked_mul(WORD_ROW).ok_or(overflow)?).ok_or(overflow)?;
+        let need = names_at.checked_add(count_names.checked_add(7).ok_or(overflow)? & !7).ok_or(overflow)?;
         if need != bytes.len() {
             return Err(DatumError::Length { need, have: bytes.len() });
         }
         let data = &bytes[HEAD..HEAD + count_bytes];
-        let targets = &bytes[HEAD + padded..HEAD + padded + count_targets * TARGET_ROW];
-        let words = &bytes[HEAD + padded + count_targets * TARGET_ROW..names_at];
+        if bytes[HEAD + count_bytes..targets_at].iter().any(|&byte| byte != 0) {
+            return Err(DatumError::Magic);
+        }
+        let targets = &bytes[targets_at..words_at];
+        let words = &bytes[words_at..names_at];
         let names = &bytes[names_at..names_at + count_names];
         if bytes[names_at + count_names..].iter().any(|&byte| byte != 0) {
             return Err(DatumError::Names { why: "its padding is not zero" });
@@ -503,6 +521,9 @@ impl<'b> DatumView<'b> {
         let mut first_outside = count_targets;
         let mut first_weak = count_targets;
         for row in 0..count_targets {
+            if targets[row * TARGET_ROW + 1..row * TARGET_ROW + 8] != [0; 7] {
+                return Err(DatumError::Magic);
+            }
             let byte = targets[row * TARGET_ROW];
             let Some(space) = Space::from_byte(byte) else {
                 return Err(DatumError::SpaceByte { row: u32::try_from(row).expect("encoded datum target row fits u32"), byte });
@@ -534,14 +555,18 @@ impl<'b> DatumView<'b> {
         for k in 0..outside {
             let start = datum_index(get32(name_rows, k * NAME_ROW));
             let name_len = datum_index(get32(name_rows, k * NAME_ROW + 4));
-            if start != next || start + name_len > name_text.len() {
+            if start != next || name_len > name_text.len() - next {
                 return Err(DatumError::Names { why: "its rows are not end to end over its texts" });
             }
             next = start + name_len;
             let symbol = symbol_at(targets, (first_outside + k) * TARGET_ROW + 8);
-            match core::str::from_utf8(&name_text[start..next]) {
-                Ok(name) if Symbol::of_name(name) == symbol => {}
-                _ => return Err(DatumError::NameWrong { symbol }),
+            let text = &name_text[start..next];
+            if text.contains(&0) {
+                return Err(DatumError::Names { why: "a C name contains NUL" });
+            }
+            let name = core::str::from_utf8(text).map_err(|_| DatumError::NameWrong { symbol })?;
+            if Symbol::of_name(name) != symbol {
+                return Err(DatumError::NameWrong { symbol });
             }
         }
         if next != name_text.len() {
@@ -557,7 +582,7 @@ impl<'b> DatumView<'b> {
     /// does not name it.
     pub fn name(&self, symbol: Symbol) -> Option<&'b str> {
         let rows = self.name_rows.len() / NAME_ROW;
-        let split = self.first_weak.saturating_sub(self.first_outside);
+        let split = self.first_weak - self.first_outside;
         for (mut lo, mut hi) in [(0usize, split), (split, rows)] {
             while lo < hi {
                 let mid = (lo + hi) / 2;
@@ -567,7 +592,7 @@ impl<'b> DatumView<'b> {
                     core::cmp::Ordering::Equal => {
                         let start = datum_index(get32(self.name_rows, mid * NAME_ROW));
                         let len = datum_index(get32(self.name_rows, mid * NAME_ROW + 4));
-                        return core::str::from_utf8(self.name_text.get(start..start + len)?).ok();
+                        return Some(core::str::from_utf8(&self.name_text[start..start + len]).expect("validated datum name"));
                     }
                 }
             }
@@ -611,6 +636,7 @@ impl<'b> DatumView<'b> {
     }
 
     pub fn target(&self, i: usize) -> Target {
+        assert!(i < self.targets(), "datum target index out of range");
         let row = i * TARGET_ROW;
         let Some(space) = Space::from_byte(self.targets[row]) else {
             unreachable!("DatumView::read checked every target's space byte");
@@ -623,6 +649,7 @@ impl<'b> DatumView<'b> {
     }
 
     pub fn word(&self, i: usize) -> Word {
+        assert!(i < self.words(), "datum word index out of range");
         let row = i * WORD_ROW;
         Word { at: get32(self.words, row), target: get32(self.words, row + 4), addend: get64(self.words, row + 8).cast_signed() }
     }
@@ -670,6 +697,12 @@ pub fn fill(datum: &DatumView<'_>, symbol: Symbol, at: u64, words: &mut dyn Word
     if at % datum.align() != 0 {
         return Err(FillError::Misaligned { symbol, at, align: datum.align() });
     }
+    if !datum.is_empty() && at.checked_add(datum.len() - 1).is_none() {
+        return Err(FillError::Word {
+            symbol,
+            why: ImageError::OutOfReach { symbol, at, what: "datum extent" },
+        });
+    }
     out.copy_from_slice(datum.bytes());
     for w in 0..datum.words() {
         let word = datum.word(w);
@@ -677,9 +710,30 @@ pub fn fill(datum: &DatumView<'_>, symbol: Symbol, at: u64, words: &mut dyn Word
             OWN_DATUM => at,
             index => words.value(datum.target(datum_index(index))).map_err(|why| FillError::Word { symbol, why })?,
         };
-        let value = base.wrapping_add(word.addend.cast_unsigned());
+        let value = base.checked_add_signed(word.addend).ok_or(FillError::Word {
+            symbol,
+            why: ImageError::OutOfReach { symbol, at: u64::from(word.at), what: "datum address plus addend" },
+        })?;
         let off = datum_index(word.at);
         out[off..off + 8].copy_from_slice(&value.to_le_bytes());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod count_tests {
+    use super::*;
+
+    #[test]
+    #[should_panic(expected = "reserved for OWN_DATUM")]
+    fn target_index_cannot_alias_self() {
+        target_index(datum_index(OWN_DATUM));
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    #[should_panic(expected = "datum section count fits u32")]
+    fn section_count_cannot_truncate() {
+        section_count(datum_index(u32::MAX) + 1);
+    }
 }

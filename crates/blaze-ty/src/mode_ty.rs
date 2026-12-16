@@ -485,17 +485,9 @@ impl FieldModality {
         value_mode: Mode,
         value_kind: ModalKind,
     ) -> bool {
-        let crossed = value_kind.cross(value_mode);
-        match self {
-            Self::Inherit => crossed.submode(struct_mode),
-            Self::GlobalEscape => {
-                matches!(crossed.locality, Locality::Global)
-                    && crossed.submode(struct_mode.with_locality(Locality::Global))
-            }
-            Self::ContendedAtomic => {
-                crossed.submode(struct_mode.with_contention(Contention::Contended))
-            }
-        }
+        // Initialization must justify every guarantee made by projection. Atomic access
+        // synchronizes the slot, but cannot revoke existing aliases to its contents.
+        value_kind.cross(value_mode).submode(self.project(struct_mode))
     }
 
     /// Canonical label for diagnostics.
@@ -543,17 +535,9 @@ impl ModalKind {
 
     /// Opaque integer-backed or nominal handle (`Fd(u32)`, `SlotId`, `#[blaze::handle]`,
     /// `#[blaze::capability]`, references `&'r T`): explicitly **blocks** `Locality`,
-    /// `Portability`, and `Contention` crossing so handles cannot escape `region tmp` or cross
-    /// `actors.spawn`.
-    pub const OPAQUE_HANDLE: Self = Self {
-        bound: Mode {
-            locality: Locality::Local,
-            aliasing: Aliasing::Aliased,
-            linearity: Linearity::Many,
-            portability: Portability::NonPortable,
-            contention: Contention::Contended,
-        },
-    };
+    /// `Portability`, `Linearity`, and `Contention` crossing. Opaque storage alone gives no
+    /// proof that an explicitly single-use handle is duplicable.
+    pub const OPAQUE_HANDLE: Self = Self::NON_CROSSING;
 
     /// Linear / immovable resource (`#[blaze::linear]`, `#[blaze::immovable]`): blocks crossing on
     /// **all five axes** (`Locality`, `Aliasing`, `Linearity`, `Portability`, `Contention`).
@@ -686,6 +670,8 @@ pub enum ModeCrossBlockReason {
     /// Value is `Contention::Contended` and its [`ModalKind`] does not cross `Contention`
     /// (cannot cross `actors.spawn` without synchronization).
     ContendedDoesNotCross = 2,
+    /// Unsynchronized access cannot remain exclusive when another actor retains aliases.
+    AliasedUncontended = 3,
 }
 
 impl fmt::Display for ModeCrossBlockReason {
@@ -699,6 +685,9 @@ impl fmt::Display for ModeCrossBlockReason {
             }
             Self::ContendedDoesNotCross => {
                 f.write_str("contended value cannot cross `actors.spawn` (modal kind blocks contention crossing)")
+            }
+            Self::AliasedUncontended => {
+                f.write_str("aliased value cannot retain unsynchronized write access across actors")
             }
         }
     }
@@ -799,7 +788,8 @@ pub const fn can_escape_region(mode: Mode, kind: ModalKind) -> ModeCrossVerdict 
 /// Crossing `actors.spawn` requires the post-crossing mode to be:
 /// 1. [`Locality::Global`] (cannot reference caller's lexical `region tmp`),
 /// 2. [`Portability::Portable`] (cannot capture non-portable handles or thread-local state), and
-/// 3. not [`Contention::Contended`] (uncontended or immutable-shared only).
+/// 3. immutable-shared, uniquely transferred, or safe to access without synchronization
+///    by virtue of its kind (e.g. a copied scalar).
 #[inline]
 pub const fn can_cross_actor_spawn(mode: Mode, kind: ModalKind) -> ModeCrossVerdict {
     let crossed = kind.cross(mode);
@@ -825,9 +815,22 @@ pub const fn can_cross_actor_spawn(mode: Mode, kind: ModalKind) -> ModeCrossVerd
         };
     }
 
+    if matches!(crossed.contention, Contention::Uncontended)
+        && matches!(crossed.aliasing, Aliasing::Aliased)
+        && !kind.crosses_contention()
+    {
+        return ModeCrossVerdict::Rejected {
+            mode,
+            kind,
+            reason: ModeCrossBlockReason::AliasedUncontended,
+        };
+    }
+
     let already_ok = matches!(mode.locality, Locality::Global)
         && matches!(mode.portability, Portability::Portable)
-        && !matches!(mode.contention, Contention::Contended);
+        && (matches!(mode.contention, Contention::Shared)
+            || (matches!(mode.contention, Contention::Uncontended)
+                && (matches!(mode.aliasing, Aliasing::Unique) || kind.crosses_contention())));
     if already_ok {
         ModeCrossVerdict::AlreadyPermitted { effective: crossed }
     } else {
@@ -850,6 +853,47 @@ pub const fn can_project_field_escape_region(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_slot_cannot_launder_contention_of_a_handle() {
+        let atomic = FieldModality::ContendedAtomic;
+        let parent = Mode::GLOBAL_VALUE.with_contention(Contention::Contended);
+        for contention in [Contention::Shared, Contention::Contended] {
+            let value = Mode::GLOBAL_VALUE.with_contention(contention);
+            assert!(!atomic.check_init(parent, value, ModalKind::OPAQUE_HANDLE));
+            assert!(atomic.check_init(parent, value, ModalKind::POD_SCALAR));
+        }
+        assert!(atomic.check_init(parent, Mode::GLOBAL_VALUE, ModalKind::OPAQUE_HANDLE));
+    }
+
+    #[test]
+    fn opaque_handle_keeps_single_use_across_region_exit_and_field_init() {
+        let once = Mode::GLOBAL_VALUE.with_linearity(Linearity::Once);
+        let kind = ModalKind::OPAQUE_HANDLE;
+        assert_eq!(can_escape_region(once, kind).effective_mode(), Some(once));
+        assert!(!FieldModality::Inherit.check_init(Mode::GLOBAL_VALUE, once, kind));
+        assert!(FieldModality::Inherit.check_init(once, once, kind));
+    }
+
+    #[test]
+    fn actor_transfer_preserves_exclusive_access() {
+        let kind = ModalKind::OPAQUE_HANDLE;
+        let aliased = Mode::GLOBAL_VALUE;
+        assert_eq!(
+            can_cross_actor_spawn(aliased, kind).rejection_reason(),
+            Some(ModeCrossBlockReason::AliasedUncontended)
+        );
+        let unique = aliased.with_aliasing(Aliasing::Unique);
+        let grants_uniqueness = ModalKind::from_bound(Mode::TOP.with_aliasing(Aliasing::Unique));
+        assert_eq!(
+            can_cross_actor_spawn(aliased, grants_uniqueness),
+            ModeCrossVerdict::Crossed { from: aliased, to: unique }
+        );
+        let shared = aliased.with_contention(Contention::Shared);
+        assert!(can_cross_actor_spawn(unique, kind).is_allowed());
+        assert!(can_cross_actor_spawn(shared, kind).is_allowed());
+        assert!(can_cross_actor_spawn(aliased, ModalKind::POD_SCALAR).is_allowed());
+    }
 
     #[test]
     fn mode_lattice_submode_join_and_meet_laws() {

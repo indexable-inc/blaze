@@ -30,6 +30,8 @@ pub enum FoldError {
     ParamClass { param: Node },
     /// Shifting out a bound variable bound inside the shift.
     ShiftUnderflow { node: Node },
+    /// Moving an escaping bound variable beyond the representable binder indices.
+    ShiftOverflow { node: Node },
 }
 
 impl fmt::Display for TypeError {
@@ -67,6 +69,9 @@ impl fmt::Display for FoldError {
             }
             FoldError::ShiftUnderflow { node } => {
                 write!(f, "bound variable {:#x} cannot be shifted out of its binder", node.bits())
+            }
+            FoldError::ShiftOverflow { node } => {
+                write!(f, "bound variable index overflow while shifting node {:#x}", node.bits())
             }
         }
     }

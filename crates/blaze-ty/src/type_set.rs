@@ -24,7 +24,6 @@ use blaze_own::{Alloc, Vec};
 use crate::guarded::GuardedVec;
 
 use crate::cx::TyCx;
-use crate::flags::Flags;
 use crate::fold::{AllInvariant, Hook, Step};
 use crate::ids::{Node, Region, TAG_REGION, Ty};
 use crate::infer::Vars;
@@ -56,8 +55,10 @@ pub enum TypeSetError {
     MissingMember { key: Ty },
     /// Closed set unification failed because an unexpected extra member `key` was present.
     UnexpectedMember { key: Ty },
-    /// Cannot unify two sets that both have unresolved open row tails without a fresh join row.
+    /// Both operands have unresolved tails.
     BothOpen { lhs: RowVar, rhs: RowVar },
+    /// The supplied concrete set still has an unresolved tail.
+    OpenConcrete { row: RowVar },
     /// Disjoint borrow query named a member not in the set.
     UnknownMember { key: Ty },
 }
@@ -68,21 +69,15 @@ struct EraseRegions;
 impl Hook for EraseRegions {
     type Error = Infallible;
 
-    #[inline(always)]
-    fn skip(&self, f: Flags, _: u32) -> bool {
-        !f.has(Flags::FREE_REGIONS | Flags::RE_INFER | Flags::PARAM | Flags::PLACEHOLDER | Flags::CANONICAL)
-            && f.outer_binder() == 0
-    }
-
     #[inline]
-    fn pre(&mut self, tys: &mut Tys<'_>, _vars: &mut Vars<'_>, n: Node, _: u32, _: u8) -> Result<Step, Infallible> {
+    fn pre(&mut self, _tys: &mut Tys<'_>, _vars: &mut Vars<'_>, n: Node, _: u32, _: u8) -> Result<Step, Infallible> {
         if n.tag() == TAG_REGION {
             if n == Region::ERASED.node() {
                 return Ok(Step::Keep);
             }
             return Ok(Step::Replace(Region::ERASED.node()));
         }
-        if self.skip(tys.node_flags(n), 0) {
+        if n.as_ty().is_some_and(|ty| ty.index() < Ty::PRESET) {
             return Ok(Step::Keep);
         }
         Ok(Step::Descend)
@@ -91,20 +86,18 @@ impl Hook for EraseRegions {
 
 /// Returns `ty` with all lifetimes replaced by [`Region::ERASED`].
 ///
-/// Reuses `cx.eng` (and short-circuits in O(1) via `Flags` when `ty` contains no regions) so
+/// Reuses `cx.eng` (and short-circuits in O(1) for primitive types) so
 /// callers never leak a fresh 64 KiB fold cache into `scratch` per call.
 pub fn erase_regions<'a>(cx: &mut TyCx<'_>, ty: Ty, scratch: Alloc<'a>) -> Ty {
     let _ = scratch;
-    let flags = cx.tys.node_flags(ty.node());
-    if !flags.has(Flags::FREE_REGIONS | Flags::RE_INFER | Flags::PARAM | Flags::PLACEHOLDER | Flags::CANONICAL)
-        && flags.outer_binder() == 0
-    {
+    // A closed binder can hide bound regions from both FREE_REGIONS and outer_binder.
+    if ty.index() < Ty::PRESET {
         return ty;
     }
     let mut vo = AllInvariant;
     let mut hook = EraseRegions;
     let Ok(node) = cx.eng.run(&mut cx.tys, &mut cx.vars, &mut vo, &mut hook, ty.node(), 0);
-    node.as_ty().unwrap_or(ty)
+    node.as_ty().expect("region erasure must preserve the root type node")
 }
 
 /// Canonical, order-independent type set with optional open row tail `..R` and `Lacks<T>` bounds.
@@ -166,12 +159,14 @@ impl<'a> TypeSet<'a> {
             }
         }
 
-        let mut lacks = GuardedVec::with_capacity_in(lacks_raw.len(), alloc);
-        for &ty in lacks_raw {
-            lacks.push(erase_regions(cx, ty, alloc));
+        let mut lacks = GuardedVec::with_capacity_in(if tail.is_some() { lacks_raw.len() } else { 0 }, alloc);
+        if tail.is_some() {
+            for &ty in lacks_raw {
+                lacks.push(erase_regions(cx, ty, alloc));
+            }
+            lacks.sort_unstable();
+            lacks.dedup();
         }
-        lacks.sort_unstable();
-        lacks.dedup();
 
         Ok(Self { members, tail, lacks })
     }
@@ -293,22 +288,23 @@ impl<'a> TypeSet<'a> {
         members.extend_from_slice(&other.members[j..]);
 
         let tail = self.tail.or(other.tail);
-        let mut lacks = GuardedVec::with_capacity_in(self.lacks.len() + other.lacks.len(), alloc);
-        lacks.extend_from_slice(&self.lacks);
-        lacks.extend_from_slice(&other.lacks);
-        lacks.sort_unstable();
-        lacks.dedup();
+        // Bounds belong exclusively to the surviving tail.
+        let (bounds, added) = if self.tail.is_some() {
+            (self.lacks_bounds(), other.members())
+        } else {
+            (other.lacks_bounds(), self.members())
+        };
+        let mut lacks = GuardedVec::with_capacity_in(bounds.len(), alloc);
+        lacks.extend_from_slice(bounds);
 
         // If one side was open, every explicit member from the other side must be proven lacked.
-        if let Some(row) = self.tail {
-            for m in other.members.iter() {
-                if self.lacks.binary_search(&m.key).is_err() {
-                    return Err(TypeSetError::MissingLacksBound { row, member: m.key });
+        if let Some(row) = tail {
+            let mut next = 0;
+            for m in added {
+                while next < bounds.len() && bounds[next] < m.key {
+                    next += 1;
                 }
-            }
-        } else if let Some(row) = other.tail {
-            for m in self.members.iter() {
-                if other.lacks.binary_search(&m.key).is_err() {
+                if bounds.get(next) != Some(&m.key) {
                     return Err(TypeSetError::MissingLacksBound { row, member: m.key });
                 }
             }
@@ -334,8 +330,11 @@ impl<'a> TypeSet<'a> {
     /// against a concrete closed type set `concrete` (e.g. `{Cargo, MaxSpeed, Health, Armor}`),
     /// returning the residual set bound to `..R` (`{Cargo, MaxSpeed}`).
     pub fn unify_open_row(&self, concrete: &TypeSet<'_>, alloc: Alloc<'a>) -> Result<Self, TypeSetError> {
-        if let (Some(lhs), Some(rhs)) = (self.tail, concrete.tail) {
-            return Err(TypeSetError::BothOpen { lhs, rhs });
+        if let Some(rhs) = concrete.tail {
+            return Err(match self.tail {
+                Some(lhs) => TypeSetError::BothOpen { lhs, rhs },
+                None => TypeSetError::OpenConcrete { row: rhs },
+            });
         }
 
         let mut residual = GuardedVec::with_capacity_in(
@@ -347,6 +346,10 @@ impl<'a> TypeSet<'a> {
             let p = self.members[i];
             let c = concrete.members[j];
             if p.key == c.key {
+                // Erased keys identify slots, but cannot prove lifetime equality.
+                if p.ty != c.ty {
+                    return Err(TypeSetError::MissingMember { key: p.key });
+                }
                 i += 1;
                 j += 1;
             } else if p.key < c.key {
@@ -373,8 +376,12 @@ impl<'a> TypeSet<'a> {
         }
 
         if let Some(row) = self.tail {
+            let mut next = 0;
             for &forbidden in self.lacks.iter() {
-                if residual.binary_search_by_key(&forbidden, |m| m.key).is_ok() {
+                while next < residual.len() && residual[next].key < forbidden {
+                    next += 1;
+                }
+                if next < residual.len() && residual[next].key == forbidden {
                     return Err(TypeSetError::LacksViolated { row, member: forbidden });
                 }
             }
@@ -388,15 +395,19 @@ impl<'a> TypeSet<'a> {
     }
 
     /// Computes a deterministic, order-independent, alignment-descending physical struct layout
-    /// from `(member_key, member_ty, size, align)` triples.
+    /// from `(member_key, member_ty, size, align)` tuples.
+    /// Panics on duplicate keys, invalid alignment or a layout exceeding u32.
     pub fn canonical_layout(
         fields: &[(Ty, Ty, u32, u32)],
         alloc: Alloc<'a>,
     ) -> (Vec<FieldLayout, Alloc<'a>>, SetLayout) {
         let mut order = GuardedVec::with_capacity_in(fields.len(), alloc);
         for &(key, ty, size, align) in fields {
-            order.push((key, ty, size, align.max(1)));
+            assert!(align.is_power_of_two(), "invalid type-set field alignment");
+            order.push((key, ty, size, align));
         }
+        order.sort_unstable_by_key(|field| field.0);
+        assert!(order.windows(2).all(|pair| pair[0].0 != pair[1].0), "duplicate type-set layout key");
         // Sort by descending alignment, breaking ties by canonical key so layout is 100%
         // independent of member declaration order.
         order.sort_unstable_by(|a, b| b.3.cmp(&a.3).then_with(|| a.0.cmp(&b.0)));
@@ -406,17 +417,11 @@ impl<'a> TypeSet<'a> {
         let mut max_align = 1u32;
         for (key, ty, size, align) in order.iter().copied() {
             max_align = max_align.max(align);
-            let rem = offset % align;
-            if rem != 0 {
-                offset = offset.saturating_add(align - rem);
-            }
+            offset = offset.checked_next_multiple_of(align).expect("type-set field offset overflow");
             out.push(FieldLayout { key, ty, offset, size, align });
-            offset = offset.saturating_add(size);
+            offset = offset.checked_add(size).expect("type-set field end overflow");
         }
-        let rem = offset % max_align;
-        if rem != 0 {
-            offset = offset.saturating_add(max_align - rem);
-        }
+        offset = offset.checked_next_multiple_of(max_align).expect("type-set tail padding overflow");
         (out, SetLayout { size: offset, align: max_align })
     }
 }
@@ -425,6 +430,84 @@ impl<'a> TypeSet<'a> {
 mod tests {
     use super::*;
     use crate::ids::{Def, IntTy, List, Mutability, Region, UintTy};
+
+    #[test]
+    fn closed_binders_do_not_hide_region_keys() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = TyCx::new_in(alloc);
+        let bound = cx.tys.re_bound(0, 0);
+        let input = cx.tys.reference(bound, Ty::UNIT, Mutability::Not);
+        let erased = cx.tys.reference(Region::ERASED, Ty::UNIT, Mutability::Not);
+        let sig = cx.tys.mk_ty_list(&[input, Ty::UNIT]);
+        let erased_sig = cx.tys.mk_ty_list(&[erased, Ty::UNIT]);
+        let header = crate::tys::FnHeader::new(0, false, false, 1);
+        let ptr = cx.tys.fn_ptr(sig, header);
+        let expected = cx.tys.fn_ptr(erased_sig, header);
+        assert_eq!(erase_regions(&mut cx, ptr, alloc), expected);
+    }
+
+    #[test]
+    fn row_unification_requires_full_types_and_closed_input() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = TyCx::new_in(alloc);
+        let param = cx.tys.re_early_param(0);
+        let short = cx.tys.reference(param, Ty::UNIT, Mutability::Not);
+        let long = cx.tys.reference(Region::STATIC, Ty::UNIT, Mutability::Not);
+        let pattern = TypeSet::from_members(&mut cx, &[long], None, &[], alloc).unwrap();
+        let concrete = TypeSet::from_members(&mut cx, &[short], None, &[], alloc).unwrap();
+        assert!(matches!(pattern.unify_open_row(&concrete, alloc), Err(TypeSetError::MissingMember { .. })));
+        let open = TypeSet::from_members(&mut cx, &[long], Some(RowVar(1)), &[], alloc).unwrap();
+        assert!(matches!(pattern.unify_open_row(&open, alloc), Err(TypeSetError::OpenConcrete { row: RowVar(1) })));
+        assert!(matches!(open.unify_open_row(&open, alloc), Err(TypeSetError::BothOpen { .. })));
+    }
+
+    #[test]
+    fn closed_set_cannot_prove_constraints_on_unrelated_tail() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut cx = TyCx::new_in(alloc);
+        let closed = TypeSet::from_members(&mut cx, &[], None, &[Ty::UNIT], alloc).unwrap();
+        let open = TypeSet::from_members(&mut cx, &[], Some(RowVar(1)), &[], alloc).unwrap();
+        for joined in [closed.union_disjoint(&open, alloc), open.union_disjoint(&closed, alloc)] {
+            assert!(!joined.unwrap().is_proven_lacking(Ty::UNIT));
+        }
+        let bounded = TypeSet::from_members(&mut cx, &[], Some(RowVar(1)), &[Ty::BOOL, Ty::UNIT], alloc).unwrap();
+        let field = TypeSet::from_members(&mut cx, &[Ty::UNIT], None, &[], alloc).unwrap();
+        assert!(field.union_disjoint(&bounded, alloc).is_ok());
+        assert!(matches!(open.union_disjoint(&field, alloc), Err(TypeSetError::MissingLacksBound { .. })));
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid type-set field alignment")]
+    fn rejects_zero_alignment() {
+        let _ = TypeSet::canonical_layout(&[(Ty::UNIT, Ty::UNIT, 0, 0)], blaze_own::testing::heap().alloc());
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid type-set field alignment")]
+    fn rejects_non_power_of_two_alignment() {
+        let _ = TypeSet::canonical_layout(&[(Ty::UNIT, Ty::UNIT, 0, 3)], blaze_own::testing::heap().alloc());
+    }
+
+    #[test]
+    #[should_panic(expected = "duplicate type-set layout key")]
+    fn rejects_duplicate_layout_keys_across_alignments() {
+        let fields = [(Ty::UNIT, Ty::UNIT, 0, 1), (Ty::UNIT, Ty::UNIT, 0, 4)];
+        let _ = TypeSet::canonical_layout(&fields, blaze_own::testing::heap().alloc());
+    }
+
+    #[test]
+    #[should_panic(expected = "type-set field end overflow")]
+    fn rejects_field_end_overflow() {
+        let fields = [(Ty::BOOL, Ty::BOOL, 1, 1), (Ty::UNIT, Ty::UNIT, u32::MAX, 1)];
+        let _ = TypeSet::canonical_layout(&fields, blaze_own::testing::heap().alloc());
+    }
+
+    #[test]
+    #[should_panic(expected = "type-set tail padding overflow")]
+    fn rejects_tail_padding_overflow() {
+        let fields = [(Ty::BOOL, Ty::BOOL, 2, 2), (Ty::UNIT, Ty::UNIT, u32::MAX - 2, 1)];
+        let _ = TypeSet::canonical_layout(&fields, blaze_own::testing::heap().alloc());
+    }
 
     #[test]
     fn canonical_order_lifetime_erasure_row_unification_and_lacks() {

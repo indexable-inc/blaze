@@ -30,7 +30,7 @@
 use core::alloc::{AllocError, Allocator, Layout};
 use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use blaze_comptime::wire::split_frame;
 use blaze_comptime::{Nanos, WireLimits};
@@ -538,17 +538,17 @@ mod raw_os {
 
     pub(super) fn poll_in(fd: c_int, timeout_ns: u64) -> Result<c_int, c_int> {
         let mut pfd = RawPollFd { fd, events: POLLIN, revents: 0 };
-        let ts = RawTimespec {
+        let mut ts = RawTimespec {
             sec: (timeout_ns / 1_000_000_000) as i64,
             nsec: (timeout_ns % 1_000_000_000) as i64,
         };
-        // SAFETY: `pfd` is a valid 1-element `pollfd` and `ts` is a valid `timespec`; null sigmask.
+        // SAFETY: `pfd` is a valid 1-element `pollfd` and raw ppoll writes the remaining time to `ts`.
         let ret = unsafe {
             syscall5(
                 SYS_PPOLL,
                 (&mut pfd as *mut RawPollFd) as usize,
                 1,
-                (&ts as *const RawTimespec) as usize,
+                (&mut ts as *mut RawTimespec) as usize,
                 0,
                 8,
             )
@@ -719,7 +719,7 @@ impl Transport for Pipe {
 
     fn receive(&mut self, into: &mut Vec<u8>) -> Result<(), TransportError> using alloc: Alloc<'_> {
         into.clear();
-        let deadline = raw_os::mono_ns().map_err(|errno| TransportError::Io { errno })? + ANSWER_WITHIN_NS;
+        let deadline = raw_os::mono_ns().map_err(|errno| TransportError::Io { errno })?.saturating_add(ANSWER_WITHIN_NS);
         loop {
             match split_frame(&self.pending.bytes[self.pending.start..], WireLimits::SHIPPED) {
                 Err(_) => return Err(TransportError::Frame),
@@ -775,8 +775,8 @@ impl Transport for Pipe {
 /// (`req_ptr[..req_len]`). The host handles the request, writes a length-prefixed answer frame
 /// into a host-owned buffer, stores its pointer and length in `*reply_ptr_out` and
 /// `*reply_len_out`, and returns `0` on success (or `< 0` for closed / `> 0` for an OS errno).
-/// The reply buffer only needs to stay valid until this callback returns: the transport copies it
-/// immediately. For terminal `Exit` frames with no reply, the host sets `*reply_len_out = 0` and
+/// The initialized reply must remain readable and immutable in one allocation after return,
+/// until the next callback or hook removal. For terminal frames the host sets `*reply_len_out = 0` and
 /// returns `0`.
 pub type InprocFrameFn = unsafe extern "C" fn(
     ctx: *mut u8,
@@ -786,33 +786,47 @@ pub type InprocFrameFn = unsafe extern "C" fn(
     reply_len_out: *mut usize,
 ) -> c_int;
 
-struct InprocHook {
-    cb: AtomicPtr<c_void>,
-    ctx: AtomicPtr<u8>,
-    installed: AtomicBool,
-    ended: AtomicBool,
-}
-
-static INPROC_HOOK: InprocHook = InprocHook {
-    cb: AtomicPtr::new(core::ptr::null_mut()),
-    ctx: AtomicPtr::new(core::ptr::null_mut()),
-    installed: AtomicBool::new(false),
-    ended: AtomicBool::new(false),
-};
+static INPROC_ENDED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct InprocTransport {
+    // Owned by the guarded layer. A rejected nested install cannot retarget a live callback.
+    hook: Option<(InprocFrameFn, *mut u8)>,
     pending: Pending,
+}
+
+impl InprocTransport {
+    pub(crate) fn clear(&mut self) {
+        self.hook = None;
+    }
+
+    /// # Safety
+    /// Non-null, nonempty in-range replies must satisfy the lifetime contract of `InprocFrameFn`.
+    unsafe fn accept_reply(&mut self, ptr: *const u8, len: usize) -> Result<(), TransportError> {
+        if !self.pending.bytes.is_empty() {
+            return Err(TransportError::Frame);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        if len > WireLimits::SHIPPED.most_frame as usize + 4 || !child::valid_range(ptr, len) {
+            return Err(TransportError::Frame);
+        }
+        // SAFETY: the frame cap fits isize and the callback keeps this allocation live.
+        let reply = unsafe { core::slice::from_raw_parts(ptr, len) };
+        // A callback answers exactly one request. Never carry trailing bytes into another call.
+        match split_frame(reply, WireLimits::SHIPPED) {
+            Ok(Some((_, took))) if took == len => {
+                with alloc = layer_alloc() { self.pending.append(reply); }
+                Ok(())
+            }
+            Ok(Some(_)) | Ok(None) | Err(_) => Err(TransportError::Frame),
+        }
+    }
 }
 
 impl Transport for InprocTransport {
     fn send(&mut self, frame: &[u8]) -> Result<(), TransportError> {
-        let cb_ptr = INPROC_HOOK.cb.load(Ordering::Acquire);
-        let ctx = INPROC_HOOK.ctx.load(Ordering::Acquire);
-        if cb_ptr.is_null() {
-            return Err(TransportError::Closed);
-        }
-        // SAFETY: `INPROC_HOOK.cb` is only ever populated from an `InprocFrameFn` function pointer.
-        let cb: InprocFrameFn = unsafe { core::mem::transmute(cb_ptr) };
+        let (cb, ctx) = self.hook.ok_or(TransportError::Closed)?;
         let mut reply_ptr: *const u8 = core::ptr::null();
         let mut reply_len: usize = 0;
         // SAFETY: caller of `install_inproc_callback` guarantees `cb` and `ctx` remain valid for
@@ -824,15 +838,8 @@ impl Transport for InprocTransport {
         if rc > 0 {
             return Err(TransportError::Io { errno: rc });
         }
-        if reply_len > 0 {
-            if reply_ptr.is_null() {
-                return Err(TransportError::Frame);
-            }
-            // SAFETY: `cb` returned `0` and promised `reply_ptr[..reply_len]` is readable until return.
-            let reply = unsafe { core::slice::from_raw_parts(reply_ptr, reply_len) };
-            with alloc = layer_alloc() { self.pending.append(reply); }
-        }
-        Ok(())
+        // SAFETY: the installed callback guarantees a live host reply after returning success.
+        unsafe { self.accept_reply(reply_ptr, reply_len) }
     }
 
     fn receive(&mut self, into: &mut Vec<u8>) -> Result<(), TransportError> using alloc: Alloc<'_> {
@@ -860,14 +867,13 @@ impl Transport for InprocTransport {
     }
 
     fn end(&mut self, code: i32) -> ! {
-        INPROC_HOOK.ended.store(true, Ordering::Release);
-        // In-process proc macro or build script: panic so the host's `catch_unwind` turns exit
-        // into a job result (Rule 20) instead of killing the host `blaze` process.
+        INPROC_ENDED.store(true, Ordering::Release);
+        // A panic through a non-unwinding C entry point aborts the process.
         panic!("blaze-comptime-sys: in-process compile-time child exited with status {code}")
     }
 
     fn fault(&mut self, fault: ChildFault) -> ! {
-        INPROC_HOOK.ended.store(true, Ordering::Release);
+        INPROC_ENDED.store(true, Ordering::Release);
         panic!("blaze-comptime-sys: in-process compile-time child faulted: {fault:?}")
     }
 }
@@ -913,41 +919,24 @@ pub unsafe extern "C" fn __blaze_comptime_early_init() {
 /// Installs (or retargets) the in-process frame callback hook for `VerifiedSafe` proc-macro
 /// and build-script shared libraries loaded directly into Blaze.
 ///
-/// On the first call, installs [`crate::child`] backed by [`InprocTransport`] and performs the
-/// initial `Hello`/`Cwd`/`Args` handshake through `cb`. On subsequent calls in the same loaded
-/// dylib (while the child layer has not ended or faulted), atomically updates the active
-/// `(cb, ctx)` pair so consecutive invocations can route to distinct host contexts without
-/// leaking transport state. Returns `Err(InstallError::Twice)` if the layer was already
-/// installed in out-of-process [`Pipe`] mode or if a prior in-process run ended/faulted.
+/// Each invocation starts a new child session including the `Hello`/`Cwd`/`Args` handshake.
+/// Prior arguments, descriptors, environment and pending replies belong to the prior host.
+/// Returns `Err(InstallError::Twice)` if the layer was already installed in out-of-process [`Pipe`] mode or if a prior in-process run ended/faulted.
 ///
 /// # Safety
 ///
 /// `cb` and `ctx` must remain valid for every `blaze-comptime` frame emitted while this hook is
 /// active, and calls must be serialized on one thread per [`crate::child`]'s single-thread
-/// contract.
+/// contract. No pointers from a previous invocation may be retained across installation.
+/// The callback must uphold the reply lifetime documented on [`InprocFrameFn`].
 pub unsafe fn install_inproc_callback(cb: InprocFrameFn, ctx: *mut u8) -> Result<(), InstallError> {
-    if INPROC_HOOK.ended.load(Ordering::Acquire) {
+    if INPROC_ENDED.load(Ordering::Acquire) {
         return Err(InstallError::Twice);
     }
-    INPROC_HOOK.ctx.store(ctx, Ordering::Release);
-    INPROC_HOOK.cb.store(cb as *const () as *mut c_void, Ordering::Release);
-    if INPROC_HOOK.installed.load(Ordering::Acquire) {
-        return Ok(());
-    }
     let alloc = layer_alloc();
-    let transport = TransportSlot::Inproc(InprocTransport { pending: Pending::new() });
+    let transport = TransportSlot::Inproc(InprocTransport { hook: Some((cb, ctx)), pending: Pending::new() });
     let limits = Limits { page: raw_os::page_size(), .. };
-    match child::install_layer(HOST_OS, limits, alloc, transport, raw_os::host_real()) {
-        Ok(()) => {
-            INPROC_HOOK.installed.store(true, Ordering::Release);
-            Ok(())
-        }
-        Err(err) => {
-            INPROC_HOOK.cb.store(core::ptr::null_mut(), Ordering::Release);
-            INPROC_HOOK.ctx.store(core::ptr::null_mut(), Ordering::Release);
-            Err(err)
-        }
-    }
+    child::install_layer(HOST_OS, limits, alloc, transport, raw_os::host_real())
 }
 
 /// C-ABI entry point for [`install_inproc_callback`], returning `0` on success and `-1` on error.
@@ -972,8 +961,10 @@ pub unsafe extern "C" fn __blaze_comptime_install_inproc(cb: InprocFrameFn, ctx:
 /// Must be called on the same serialized thread after the in-process invocation has returned or
 /// been caught by `catch_unwind`.
 pub unsafe fn clear_inproc_callback() {
-    INPROC_HOOK.cb.store(core::ptr::null_mut(), Ordering::Release);
-    INPROC_HOOK.ctx.store(core::ptr::null_mut(), Ordering::Release);
+    match child::clear_inproc() {
+        Ok(()) | Err(ChildFault::NotInstalled) => {}
+        Err(fault) => panic!("blaze-comptime-sys: cannot clear in-process callback ({fault:?})"),
+    }
 }
 
 /// C-ABI entry point for [`clear_inproc_callback`].
@@ -997,11 +988,12 @@ fn resolve(name: &'static str) -> usize {
     }
 }
 
+// Keep the test runner's libc symbols intact. It has no installed child layer.
 macro_rules! export_direct {
     ($($(#[$attr:meta])* $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;)*) => {
         $(
             $(#[$attr])*
-            #[unsafe(no_mangle)]
+            #[cfg_attr(not(test), unsafe(no_mangle))]
             pub unsafe extern "C" fn $name($($arg: $ty),*) $(-> $ret)? {
                 let addr = resolve(stringify!($name));
                 // SAFETY: `child::function` returns the address of `child.rs`'s `extern "C"`
@@ -1009,81 +1001,6 @@ macro_rules! export_direct {
                 let target: unsafe extern "C" fn($($ty),*) $(-> $ret)? = unsafe { core::mem::transmute(addr) };
                 // SAFETY: caller upholds the POSIX C-ABI contract for this symbol.
                 unsafe { target($($arg),*) }
-            }
-        )*
-    };
-}
-
-macro_rules! export_refused {
-    ($($name:ident($($arg:ident: $ty:ty),* $(,)?);)*) => {
-        $(
-            #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn $name($($arg: $ty),*) -> c_int {
-                let addr = resolve(stringify!($name));
-                // SAFETY: every `refused!` entry in `child.rs` has signature `unsafe extern "C" fn() -> c_int`.
-                let target: unsafe extern "C" fn() -> c_int = unsafe { core::mem::transmute(addr) };
-                // SAFETY: `child.rs`'s refusal shim records `Call::Denied` and sets `errno`.
-                unsafe { target() }
-            }
-        )*
-    };
-}
-
-macro_rules! export_sock_fd {
-    ($($name:ident($fd:ident: c_int $(, $arg:ident: $ty:ty)* $(,)?);)*) => {
-        $(
-            #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn $name($fd: c_int $(, $arg: $ty)*) -> c_int {
-                let addr = resolve(stringify!($name));
-                // SAFETY: `child::sock_fd` has signature `unsafe extern "C" fn(c_int) -> c_int`.
-                let target: unsafe extern "C" fn(c_int) -> c_int = unsafe { core::mem::transmute(addr) };
-                // SAFETY: `child::sock_fd` checks `fd` in the layer and returns `-1` with `ENOTSOCK`/`EBADF`.
-                unsafe { target($fd) }
-            }
-        )*
-    };
-}
-
-macro_rules! export_sock_fd_l {
-    ($($name:ident($fd:ident: c_int $(, $arg:ident: $ty:ty)* $(,)?);)*) => {
-        $(
-            #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn $name($fd: c_int $(, $arg: $ty)*) -> isize {
-                let addr = resolve(stringify!($name));
-                // SAFETY: `child::sock_fd_l` has signature `unsafe extern "C" fn(c_int) -> isize`.
-                let target: unsafe extern "C" fn(c_int) -> isize = unsafe { core::mem::transmute(addr) };
-                // SAFETY: `child::sock_fd_l` checks `fd` in the layer and returns `-1` with `ENOTSOCK`/`EBADF`.
-                unsafe { target($fd) }
-            }
-        )*
-    };
-}
-
-macro_rules! export_zero1 {
-    ($($name:ident($a:ident: $ty:ty);)*) => {
-        $(
-            #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn $name($a: $ty) -> c_int {
-                let addr = resolve(stringify!($name));
-                // SAFETY: `child::zero1` has signature `unsafe extern "C" fn(usize) -> c_int`.
-                let target: unsafe extern "C" fn(usize) -> c_int = unsafe { core::mem::transmute(addr) };
-                // SAFETY: `child::zero1` ignores its argument and returns `0`.
-                unsafe { target($a as usize) }
-            }
-        )*
-    };
-}
-
-macro_rules! export_zero2 {
-    ($($name:ident($a:ident: $ta:ty, $b:ident: $tb:ty);)*) => {
-        $(
-            #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn $name($a: $ta, $b: $tb) -> c_int {
-                let addr = resolve(stringify!($name));
-                // SAFETY: `child::zero2` has signature `unsafe extern "C" fn(usize, usize) -> c_int`.
-                let target: unsafe extern "C" fn(usize, usize) -> c_int = unsafe { core::mem::transmute(addr) };
-                // SAFETY: `child::zero2` ignores its arguments and returns `0`.
-                unsafe { target($a as usize, $b as usize) }
             }
         )*
     };
@@ -1124,13 +1041,10 @@ export_direct! {
     killpg(pgrp: c_int, signal: c_int) -> c_int;
     lseek(fd: c_int, by: i64, whence: c_int) -> i64;
     lstat(path: *const c_char, st: *mut c_void) -> c_int;
-    mkdir(path: *const c_char, mode: c_uint) -> c_int;
-    mkdirat(at: c_int, path: *const c_char, mode: c_uint) -> c_int;
     mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, off: i64) -> *mut c_void;
     mprotect(addr: *mut c_void, len: usize, prot: c_int) -> c_int;
     nanosleep(req: *const c_void, rem: *mut c_void) -> c_int;
     opendir(path: *const c_char) -> *mut c_void;
-    poll(fds: *mut c_void, count: u32, timeout: c_int) -> c_int;
     posix_spawn(
         pid: *mut c_int,
         program: *const c_char,
@@ -1181,84 +1095,134 @@ export_direct! {
     writev(fd: c_int, iov: *const c_void, count: c_int) -> isize;
 }
 
-export_refused! {
-    chmod(_path: *const c_char, _mode: c_uint);
-    chown(_path: *const c_char, _uid: c_uint, _gid: c_uint);
-    chroot(_path: *const c_char);
-    execve(_path: *const c_char, _argv: *const *const c_char, _envp: *const *const c_char);
-    execvp(_file: *const c_char, _argv: *const *const c_char);
-    fchmod(_fd: c_int, _mode: c_uint);
-    fchmodat(_dirfd: c_int, _path: *const c_char, _mode: c_uint, _flags: c_int);
-    fchown(_fd: c_int, _uid: c_uint, _gid: c_uint);
-    fork();
-    lchown(_path: *const c_char, _uid: c_uint, _gid: c_uint);
-    linkat(_olddirfd: c_int, _oldpath: *const c_char, _newdirfd: c_int, _newpath: *const c_char, _flags: c_int);
-    mkfifo(_path: *const c_char, _mode: c_uint);
-    setgid(_gid: c_uint);
-    setgroups(_size: c_int, _list: *const c_uint);
-    setpgid(_pid: c_int, _pgid: c_int);
-    setsid();
-    setuid(_uid: c_uint);
-    symlink(_target: *const c_char, _linkpath: *const c_char);
+mod native_widths {
+    use super::{c_int, c_uint, c_void, child::Nfds, resolve};
+
+    #[cfg(target_os = "linux")]
+    export_direct! {
+        setgroups(_size: usize, _list: *const c_uint) -> c_int;
+    }
+    #[cfg(target_os = "macos")]
+    export_direct! {
+        setgroups(_size: c_int, _list: *const c_uint) -> c_int;
+    }
+
+    export_direct! {
+        posix_spawnattr_setflags(attr: *mut c_void, flags: i16) -> c_int;
+        poll(fds: *mut c_void, count: Nfds, timeout: c_int) -> c_int;
+    }
 }
 
-export_sock_fd! {
-    accept(fd: c_int, _addr: *mut c_void, _addrlen: *mut c_uint);
-    bind(fd: c_int, _addr: *const c_void, _len: c_uint);
-    connect(fd: c_int, _addr: *const c_void, _len: c_uint);
-    getpeername(fd: c_int, _addr: *mut c_void, _len: *mut c_uint);
-    getsockname(fd: c_int, _addr: *mut c_void, _len: *mut c_uint);
-    getsockopt(fd: c_int, _level: c_int, _optname: c_int, _optval: *mut c_void, _optlen: *mut c_uint);
-    listen(fd: c_int, _backlog: c_int);
-    setsockopt(fd: c_int, _level: c_int, _optname: c_int, _optval: *const c_void, _optlen: c_uint);
-    shutdown(fd: c_int, _how: c_int);
+pub unsafe extern "C" fn setgroups(size: c_int, list: *const c_uint) -> c_int {
+    // SAFETY: the refusal target never reads the list.
+    unsafe { native_widths::setgroups(size as _, list) }
 }
 
-export_sock_fd_l! {
-    recv(fd: c_int, _buf: *mut c_void, _len: usize, _flags: c_int);
-    recvfrom(fd: c_int, _buf: *mut c_void, _len: usize, _flags: c_int, _addr: *mut c_void, _addrlen: *mut c_uint);
-    send(fd: c_int, _buf: *const c_void, _len: usize, _flags: c_int);
-    sendto(fd: c_int, _buf: *const c_void, _len: usize, _flags: c_int, _addr: *const c_void, _addrlen: c_uint);
+pub unsafe extern "C" fn posix_spawnattr_setflags(attr: *mut c_void, flags: c_int) -> c_int {
+    // SAFETY: caller supplies the attribute pointer, flags are passed as POSIX short.
+    unsafe { native_widths::posix_spawnattr_setflags(attr, flags as i16) }
 }
 
-export_zero1! {
-    dlclose(handle: *mut c_void);
-    posix_spawnattr_destroy(attr: *mut c_void);
-    posix_spawnattr_init(attr: *mut c_void);
+// Linux nfds_t is unsigned long. Preserve the existing u32 Rust API.
+pub unsafe extern "C" fn poll(fds: *mut c_void, count: u32, timeout: c_int) -> c_int {
+    // SAFETY: same caller-provided array, widened count without truncation.
+    unsafe { native_widths::poll(fds, count as child::Nfds, timeout) }
 }
 
-export_zero2! {
-    posix_spawnattr_setflags(attr: *mut c_void, flags: c_int);
-    posix_spawnattr_setpgroup(attr: *mut c_void, pgroup: c_int);
-    posix_spawnattr_setsigdefault(attr: *mut c_void, sigdefault: *const c_void);
+// Preserve the Rust-facing c_uint API while exporting Darwin's 16-bit mode_t.
+mod native_mode {
+    use super::{c_char, c_int, child::Mode, resolve};
+
+    export_direct! {
+        mkdir(path: *const c_char, mode: Mode) -> c_int;
+        mkdirat(at: c_int, path: *const c_char, mode: Mode) -> c_int;
+        chmod(_path: *const c_char, _mode: Mode) -> c_int;
+        fchmod(_fd: c_int, _mode: Mode) -> c_int;
+        fchmodat(_dirfd: c_int, _path: *const c_char, _mode: Mode, _flags: c_int) -> c_int;
+        mkfifo(_path: *const c_char, _mode: Mode) -> c_int;
+    }
 }
 
-#[unsafe(no_mangle)]
+macro_rules! mode_api {
+    ($($name:ident($($arg:ident: $ty:ty),* $(,)? ; mode $(, $flags:ident)?);)*) => {
+        $(
+            pub unsafe extern "C" fn $name($($arg: $ty,)* mode: c_uint $(, $flags: c_int)?) -> c_int {
+                // SAFETY: the caller supplies the native arguments with mode_t widened to c_uint.
+                unsafe { native_mode::$name($($arg,)* mode as child::Mode $(, $flags)?) }
+            }
+        )*
+    };
+}
+
+mode_api! {
+    mkdir(path: *const c_char; mode);
+    mkdirat(at: c_int, path: *const c_char; mode);
+    chmod(path: *const c_char; mode);
+    fchmod(fd: c_int; mode);
+    fchmodat(dirfd: c_int, path: *const c_char; mode, flags);
+    mkfifo(path: *const c_char; mode);
+}
+
+export_direct! {
+    chown(_path: *const c_char, _uid: c_uint, _gid: c_uint) -> c_int;
+    chroot(_path: *const c_char) -> c_int;
+    execve(_path: *const c_char, _argv: *const *const c_char, _envp: *const *const c_char) -> c_int;
+    execvp(_file: *const c_char, _argv: *const *const c_char) -> c_int;
+    fchown(_fd: c_int, _uid: c_uint, _gid: c_uint) -> c_int;
+    fork() -> c_int;
+    lchown(_path: *const c_char, _uid: c_uint, _gid: c_uint) -> c_int;
+    linkat(_olddirfd: c_int, _oldpath: *const c_char, _newdirfd: c_int, _newpath: *const c_char, _flags: c_int) -> c_int;
+    setgid(_gid: c_uint) -> c_int;
+    setpgid(_pid: c_int, _pgid: c_int) -> c_int;
+    setsid() -> c_int;
+    setuid(_uid: c_uint) -> c_int;
+    symlink(_target: *const c_char, _linkpath: *const c_char) -> c_int;
+    accept(fd: c_int, _addr: *mut c_void, _addrlen: *mut c_uint) -> c_int;
+    bind(fd: c_int, _addr: *const c_void, _len: c_uint) -> c_int;
+    connect(fd: c_int, _addr: *const c_void, _len: c_uint) -> c_int;
+    getpeername(fd: c_int, _addr: *mut c_void, _len: *mut c_uint) -> c_int;
+    getsockname(fd: c_int, _addr: *mut c_void, _len: *mut c_uint) -> c_int;
+    getsockopt(fd: c_int, _level: c_int, _optname: c_int, _optval: *mut c_void, _optlen: *mut c_uint) -> c_int;
+    listen(fd: c_int, _backlog: c_int) -> c_int;
+    setsockopt(fd: c_int, _level: c_int, _optname: c_int, _optval: *const c_void, _optlen: c_uint) -> c_int;
+    shutdown(fd: c_int, _how: c_int) -> c_int;
+    recv(fd: c_int, _buf: *mut c_void, _len: usize, _flags: c_int) -> isize;
+    recvfrom(fd: c_int, _buf: *mut c_void, _len: usize, _flags: c_int, _addr: *mut c_void, _addrlen: *mut c_uint) -> isize;
+    send(fd: c_int, _buf: *const c_void, _len: usize, _flags: c_int) -> isize;
+    sendto(fd: c_int, _buf: *const c_void, _len: usize, _flags: c_int, _addr: *const c_void, _addrlen: c_uint) -> isize;
+    dlclose(handle: *mut c_void) -> c_int;
+    posix_spawnattr_destroy(attr: *mut c_void) -> c_int;
+    posix_spawnattr_init(attr: *mut c_void) -> c_int;
+    posix_spawnattr_setpgroup(attr: *mut c_void, pgroup: c_int) -> c_int;
+    posix_spawnattr_setsigdefault(attr: *mut c_void, sigdefault: *const c_void) -> c_int;
+}
+
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn open(path: *const c_char, flags: c_int, _args: ...) -> c_int {
     let addr = resolve("open");
-    // SAFETY: `child::c_open` has signature `unsafe extern "C" fn(*const c_char, c_int) -> c_int`.
-    let target: unsafe extern "C" fn(*const c_char, c_int) -> c_int = unsafe { core::mem::transmute(addr) };
+    // SAFETY: `child::c_open` has signature `unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int`.
+    let target: unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int = unsafe { core::mem::transmute(addr) };
     // SAFETY: caller upholds POSIX `open`; optional variadic `mode` is intentionally unused by the layer.
     unsafe { target(path, flags) }
 }
 
-#[unsafe(no_mangle)]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn openat(at: c_int, path: *const c_char, flags: c_int, _args: ...) -> c_int {
     let addr = resolve("openat");
-    // SAFETY: `child::openat` has signature `unsafe extern "C" fn(c_int, *const c_char, c_int) -> c_int`.
-    let target: unsafe extern "C" fn(c_int, *const c_char, c_int) -> c_int = unsafe { core::mem::transmute(addr) };
+    // SAFETY: `child::openat` has signature `unsafe extern "C" fn(c_int, *const c_char, c_int, ...) -> c_int`.
+    let target: unsafe extern "C" fn(c_int, *const c_char, c_int, ...) -> c_int = unsafe { core::mem::transmute(addr) };
     // SAFETY: caller upholds POSIX `openat`; optional variadic `mode` is intentionally unused by the layer.
     unsafe { target(at, path, flags) }
 }
 
-#[unsafe(no_mangle)]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, mut args: ...) -> c_int {
     let addr = resolve("fcntl");
     // SAFETY: `child::fcntl` has variadic signature `unsafe extern "C" fn(c_int, c_int, ...) -> c_int`.
     let target: unsafe extern "C" fn(c_int, c_int, ...) -> c_int = unsafe { core::mem::transmute(addr) };
     let k = consts(HOST_OS);
-    if cmd == 0 || cmd == k.f_dupfd_cloexec {
-        // SAFETY: `F_DUPFD` and `F_DUPFD_CLOEXEC` take a `c_int` third argument per POSIX `fcntl`.
+    if cmd == 0 || cmd == 4 || cmd == k.f_dupfd_cloexec {
+        // SAFETY: `F_DUPFD`, `F_SETFL` and `F_DUPFD_CLOEXEC` take a `c_int` third argument per POSIX `fcntl`.
         let min_fd = unsafe { args.next_arg::<c_int>() };
         // SAFETY: forwards `(fd, cmd, min_fd)` using the C variadic convention expected by `child::fcntl`.
         unsafe { target(fd, cmd, min_fd) }
@@ -1273,49 +1237,20 @@ pub unsafe extern "C" fn fcntl(fd: c_int, cmd: c_int, mut args: ...) -> c_int {
     }
 }
 
-#[unsafe(no_mangle)]
+#[cfg_attr(not(test), unsafe(no_mangle))]
 pub unsafe extern "C" fn ioctl(fd: c_int, request: u64, _args: ...) -> c_int {
     let addr = resolve("ioctl");
-    // SAFETY: `child::ioctl` has signature `unsafe extern "C" fn(c_int, u64) -> c_int`.
-    let target: unsafe extern "C" fn(c_int, u64) -> c_int = unsafe { core::mem::transmute(addr) };
+    // SAFETY: `child::ioctl` has signature `unsafe extern "C" fn(c_int, u64, ...) -> c_int`.
+    let target: unsafe extern "C" fn(c_int, u64, ...) -> c_int = unsafe { core::mem::transmute(addr) };
     // SAFETY: `child::ioctl` only inspects `(fd, request)`.
     unsafe { target(fd, request) }
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn freeaddrinfo(res: *mut c_void) {
-    let addr = resolve("freeaddrinfo");
-    // SAFETY: `child::void1` has signature `unsafe extern "C" fn(usize)`.
-    let target: unsafe extern "C" fn(usize) = unsafe { core::mem::transmute(addr) };
-    // SAFETY: `child::void1` is a no-op because `getaddrinfo` never allocates an address list.
-    unsafe { target(res as usize) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pthread_detach(thread: usize) -> c_int {
-    let addr = resolve("pthread_detach");
-    // SAFETY: `child::esrch1` has signature `unsafe extern "C" fn(usize, usize) -> c_int`.
-    let target: unsafe extern "C" fn(usize, usize) -> c_int = unsafe { core::mem::transmute(addr) };
-    // SAFETY: `child::esrch1` returns `ESRCH` for any thread handle.
-    unsafe { target(thread, 0) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pthread_join(thread: usize, retval: *mut *mut c_void) -> c_int {
-    let addr = resolve("pthread_join");
-    // SAFETY: `child::esrch1` has signature `unsafe extern "C" fn(usize, usize) -> c_int`.
-    let target: unsafe extern "C" fn(usize, usize) -> c_int = unsafe { core::mem::transmute(addr) };
-    // SAFETY: `child::esrch1` returns `ESRCH` for any thread handle.
-    unsafe { target(thread, retval as usize) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn socketpair(domain: c_int, kind: c_int, protocol: c_int, _sv: *mut c_int) -> c_int {
-    let addr = resolve("socketpair");
-    // SAFETY: `child::c_socket` has signature `unsafe extern "C" fn(c_int, c_int, c_int) -> c_int`.
-    let target: unsafe extern "C" fn(c_int, c_int, c_int) -> c_int = unsafe { core::mem::transmute(addr) };
-    // SAFETY: `child::c_socket` refuses socket creation with `EPERM` and records a `Call::Socket`.
-    unsafe { target(domain, kind, protocol) }
+export_direct! {
+    freeaddrinfo(res: *mut c_void);
+    pthread_detach(thread: usize) -> c_int;
+    pthread_join(thread: usize, retval: *mut *mut c_void) -> c_int;
+    socketpair(domain: c_int, kind: c_int, protocol: c_int, sv: *mut c_int) -> c_int;
 }
 
 // ---- On::Mac exported C-ABI shims (30 symbols) ---------------------------------------------
@@ -1353,38 +1288,37 @@ pub mod macos_exports {
         pthread_threadid_np(thread: usize, id: *mut u64) -> c_int;
         renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
         sysctlbyname(name: *const c_char, oldp: *mut c_void, oldlenp: *mut usize, newp: *mut c_void, newlen: usize) -> c_int;
+        fsetattrlist(_fd: c_int, _attrlist: *mut c_void, _attrbuf: *mut c_void, _bufsize: usize, _options: c_uint) -> c_int;
+        pause() -> c_int;
+        setattrlist(_path: *const c_char, _attrlist: *mut c_void, _attrbuf: *mut c_void, _bufsize: usize, _options: c_uint) -> c_int;
+        getpeereid(fd: c_int, _euid: *mut c_uint, _egid: *mut c_uint) -> c_int;
+        copyfile_state_free(state: *mut c_void) -> c_int;
     }
 
-    export_refused! {
-        fsetattrlist(_fd: c_int, _attrlist: *mut c_void, _attrbuf: *mut c_void, _bufsize: usize, _options: c_uint);
-        pause();
-        setattrlist(_path: *const c_char, _attrlist: *mut c_void, _attrbuf: *mut c_void, _bufsize: usize, _options: c_uint);
+    mod native_sysdir {
+        use super::{c_char, c_uint, resolve};
+
+        export_direct! {
+            sysdir_get_next_search_path_enumeration(state: c_uint, path: *mut c_char) -> c_uint;
+            sysdir_start_search_path_enumeration(dir: c_uint, domain: c_uint) -> c_uint;
+        }
     }
 
-    export_sock_fd! {
-        getpeereid(fd: c_int, _euid: *mut c_uint, _egid: *mut c_uint);
+    pub unsafe extern "C" fn sysdir_get_next_search_path_enumeration(state: u32, path: *mut c_char) -> c_int {
+        // SAFETY: forward the caller's writable path and preserve the unsigned state bits.
+        unsafe { native_sysdir::sysdir_get_next_search_path_enumeration(state, path) as c_int }
     }
 
-    export_zero1! {
-        copyfile_state_free(state: *mut c_void);
+    pub unsafe extern "C" fn sysdir_start_search_path_enumeration(dir: c_int, domain: c_int) -> c_int {
+        // SAFETY: preserve all bits of the two unsigned SDK enums.
+        unsafe { native_sysdir::sysdir_start_search_path_enumeration(dir as c_uint, domain as c_uint) as c_int }
     }
 
-    export_zero2! {
-        sysdir_get_next_search_path_enumeration(state: u32, path: *mut c_char);
-        sysdir_start_search_path_enumeration(dir: c_int, domain: c_int);
+    export_direct! {
+        _dyld_image_count() -> u32;
     }
 
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn _dyld_image_count() -> u32 {
-        let addr = resolve("_dyld_image_count");
-        // SAFETY: `child::zero0` has signature `unsafe extern "C" fn() -> c_int`.
-        let target: unsafe extern "C" fn() -> c_int = unsafe { core::mem::transmute(addr) };
-        // SAFETY: `child::zero0` returns `0` (no dyld images exposed to compile-time code).
-        let count = unsafe { target() };
-        count as u32
-    }
-
-    #[unsafe(export_name = "realpath$DARWIN_EXTSN")]
+    #[cfg_attr(not(test), unsafe(export_name = "realpath$DARWIN_EXTSN"))]
     pub unsafe extern "C" fn c_realpath_darwin_extsn(path: *const c_char, resolved: *mut c_char) -> *mut c_char {
         let addr = resolve("realpath$DARWIN_EXTSN");
         // SAFETY: `child::c_realpath` has signature `unsafe extern "C" fn(*const c_char, *mut c_char) -> *mut c_char`.
@@ -1398,7 +1332,7 @@ pub mod macos_exports {
 
 #[cfg(target_os = "linux")]
 pub mod linux_exports {
-    use core::ffi::{c_char, c_int, c_long, c_uint, c_void};
+    use core::ffi::{c_char, c_int, c_uint, c_void};
 
     use super::resolve;
 
@@ -1430,97 +1364,81 @@ pub mod linux_exports {
         stat64(path: *const c_char, st: *mut c_void) -> c_int;
         statx(dirfd: c_int, path: *const c_char, flags: c_int, mask: c_uint, buf: *mut c_void) -> c_int;
         waitid(idtype: c_int, id: c_uint, infop: *mut c_void, options: c_int) -> c_int;
+        futimens(_fd: c_int, _times: *const c_void) -> c_int;
+        link(_oldpath: *const c_char, _newpath: *const c_char) -> c_int;
+        utimensat(_dirfd: c_int, _path: *const c_char, _times: *const c_void, _flags: c_int) -> c_int;
+        accept4(fd: c_int, _addr: *mut c_void, _addrlen: *mut c_uint, _flags: c_int) -> c_int;
+        recvmsg(fd: c_int, _msg: *mut c_void, _flags: c_int) -> isize;
+        sendmsg(fd: c_int, _msg: *const c_void, _flags: c_int) -> isize;
+        dl_iterate_phdr(cb: *const c_void, data: *mut c_void) -> c_int;
+        getpgid(pid: c_int) -> c_int;
     }
 
-    export_refused! {
-        futimens(_fd: c_int, _times: *const c_void);
-        link(_oldpath: *const c_char, _newpath: *const c_char);
-        utimensat(_dirfd: c_int, _path: *const c_char, _times: *const c_void, _flags: c_int);
-    }
-
-    export_sock_fd! {
-        accept4(fd: c_int, _addr: *mut c_void, _addrlen: *mut c_uint, _flags: c_int);
-    }
-
-    export_sock_fd_l! {
-        recvmsg(fd: c_int, _msg: *mut c_void, _flags: c_int);
-        sendmsg(fd: c_int, _msg: *const c_void, _flags: c_int);
-    }
-
-    export_zero2! {
-        dl_iterate_phdr(cb: *const c_void, data: *mut c_void);
-    }
-
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn getpgid(_pid: c_int) -> c_int {
-        let addr = resolve("getpgid");
-        // SAFETY: `child::pid0` has signature `unsafe extern "C" fn() -> c_int`.
-        let target: unsafe extern "C" fn() -> c_int = unsafe { core::mem::transmute(addr) };
-        // SAFETY: `child::pid0` returns the fixed synthetic process id `2`.
-        unsafe { target() }
-    }
-
-    #[unsafe(no_mangle)]
+    #[cfg_attr(not(test), unsafe(no_mangle))]
     pub unsafe extern "C" fn open64(path: *const c_char, flags: c_int, _args: ...) -> c_int {
         let addr = resolve("open64");
-        // SAFETY: `child::c_open` has signature `unsafe extern "C" fn(*const c_char, c_int) -> c_int`.
-        let target: unsafe extern "C" fn(*const c_char, c_int) -> c_int = unsafe { core::mem::transmute(addr) };
+        // SAFETY: `child::c_open` has signature `unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int`.
+        let target: unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int = unsafe { core::mem::transmute(addr) };
         // SAFETY: caller upholds Linux `open64`; optional variadic `mode` is unused by the layer.
         unsafe { target(path, flags) }
     }
 
-    #[unsafe(no_mangle)]
+    #[cfg_attr(not(test), unsafe(no_mangle))]
     pub unsafe extern "C" fn openat64(at: c_int, path: *const c_char, flags: c_int, _args: ...) -> c_int {
         let addr = resolve("openat64");
-        // SAFETY: `child::openat` has signature `unsafe extern "C" fn(c_int, *const c_char, c_int) -> c_int`.
-        let target: unsafe extern "C" fn(c_int, *const c_char, c_int) -> c_int = unsafe { core::mem::transmute(addr) };
+        // SAFETY: `child::openat` has signature `unsafe extern "C" fn(c_int, *const c_char, c_int, ...) -> c_int`.
+        let target: unsafe extern "C" fn(c_int, *const c_char, c_int, ...) -> c_int = unsafe { core::mem::transmute(addr) };
         // SAFETY: caller upholds Linux `openat64`; optional variadic `mode` is unused by the layer.
         unsafe { target(at, path, flags) }
     }
 
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn prctl(option: c_int, _args: ...) -> c_int {
-        let addr = resolve("prctl");
-        // SAFETY: `child::prctl` has signature `unsafe extern "C" fn(c_int, u64, u64, u64, u64) -> c_int`.
-        let target: unsafe extern "C" fn(c_int, u64, u64, u64, u64) -> c_int = unsafe { core::mem::transmute(addr) };
-        // SAFETY: `child::prctl` only inspects `option` (`PR_SET_NAME == 15` succeeds, others `EINVAL`).
-        unsafe { target(option, 0, 0, 0, 0) }
-    }
-
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn syscall(number: c_long, mut args: ...) -> c_long {
-        let (a1, a2, a3, a4) = match number {
-            // SYS_futex on Linux aarch64: `(uaddr, futex_op, val, timeout)`.
-            98 => {
-                // SAFETY: caller passed `uaddr` as first variadic arg of `SYS_futex`.
-                let a1 = unsafe { args.next_arg::<u64>() };
-                // SAFETY: caller passed `futex_op` as second variadic arg of `SYS_futex`.
-                let a2 = unsafe { args.next_arg::<u64>() };
-                // SAFETY: caller passed `val` as third variadic arg of `SYS_futex`.
-                let a3 = unsafe { args.next_arg::<u64>() };
-                // SAFETY: caller passed `timeout` (pointer or 0) as fourth variadic arg of `SYS_futex`.
-                let a4 = unsafe { args.next_arg::<u64>() };
-                (a1, a2, a3, a4)
-            }
-            // SYS_getrandom on Linux aarch64: `(buf, buflen, flags)`.
-            278 => {
-                // SAFETY: caller passed `buf` as first variadic arg of `SYS_getrandom`.
-                let a1 = unsafe { args.next_arg::<u64>() };
-                // SAFETY: caller passed `buflen` as second variadic arg of `SYS_getrandom`.
-                let a2 = unsafe { args.next_arg::<u64>() };
-                (a1, a2, 0, 0)
-            }
-            _ => (0, 0, 0, 0),
-        };
-        let addr = resolve("syscall");
-        // SAFETY: `child::syscall` has signature `unsafe extern "C" fn(c_long, u64, u64, u64, u64, u64) -> c_long`.
-        let target: unsafe extern "C" fn(c_long, u64, u64, u64, u64, u64) -> c_long = unsafe { core::mem::transmute(addr) };
-        // SAFETY: forwards the extracted Linux syscall arguments to `child::syscall`.
-        unsafe { target(number, a1, a2, a3, a4, 0) }
-    }
+    pub use crate::child::linux_calls::{prctl, syscall};
 }
 
 #[cfg(target_os = "macos")]
 const _: () = assert!(EXPORTED_C_NAMES.len() == 148);
 #[cfg(target_os = "linux")]
 const _: () = assert!(EXPORTED_C_NAMES.len() == 157);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_exports_keep_platform_widths_and_variadic_types() {
+        #[cfg(target_os = "macos")]
+        {
+            let _: unsafe extern "C" fn(*const c_char, u16) -> c_int = native_mode::mkdir;
+            let _: unsafe extern "C" fn(*mut c_void, u32, c_int) -> c_int = native_widths::poll;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _: unsafe extern "C" fn(*const c_char, c_uint) -> c_int = native_mode::mkdir;
+            let _: unsafe extern "C" fn(*mut c_void, usize, c_int) -> c_int = native_widths::poll;
+            let _: unsafe extern "C" fn(c_long, ...) -> c_long = linux_exports::syscall;
+            let _: unsafe extern "C" fn(c_int, ...) -> c_int = linux_exports::prctl;
+        }
+        let _: unsafe extern "C" fn(*mut c_void, i16) -> c_int = native_widths::posix_spawnattr_setflags;
+        let _: unsafe extern "C" fn(*const c_char, c_int, ...) -> c_int = open;
+        let _: unsafe extern "C" fn(c_int, *const c_char, c_int, ...) -> c_int = openat;
+        let _: unsafe extern "C" fn(c_int, u64, ...) -> c_int = ioctl;
+    }
+
+    #[test]
+    fn synchronous_reply_boundaries_are_checked_before_copying() {
+        let mut transport = InprocTransport { hook: None, pending: Pending::new() };
+        let bytes = [0, 0, 0, 1, 7, 0];
+        let p = bytes.as_ptr();
+        // SAFETY: all in-range inputs are live slices of bytes. Invalid ranges are rejected before access.
+        unsafe {
+            assert_eq!(transport.accept_reply(core::ptr::null(), 0), Ok(()));
+            assert_eq!(transport.accept_reply(core::ptr::null(), 1), Err(TransportError::Frame));
+            assert_eq!(transport.accept_reply(p, usize::MAX), Err(TransportError::Frame));
+            assert_eq!(transport.accept_reply(p, 4), Err(TransportError::Frame));
+            assert_eq!(transport.accept_reply(p, 6), Err(TransportError::Frame));
+            assert_eq!(transport.accept_reply(p, 5), Ok(()));
+            assert_eq!(transport.accept_reply(p, 5), Err(TransportError::Frame));
+        }
+        assert_eq!(&transport.pending.bytes[..], &bytes[..5]);
+    }
+}

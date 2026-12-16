@@ -116,7 +116,7 @@ fn model_resolve(path: &str, is_macro: bool) -> Res {
         Some(&"tree") => 0,
         Some(&"pkg") => 1,
         Some(&"out") if !is_macro => 2,
-        _ => return Res::Unmounted,
+        None | Some(_) => return Res::Unmounted,
     };
     Res::At(root, segments[1..].join("/"))
 }
@@ -158,7 +158,7 @@ fn seen_fs(root: u16, rel: &str) -> Fs {
                 })
                 .collect(),
         ),
-        _ => Fs::Absent,
+        Fs::File(_) | Fs::Dir(_) | Fs::Absent => Fs::Absent,
     }
 }
 
@@ -656,21 +656,22 @@ fn expect_finding(g: G, is_macro: bool) -> Option<(StdVec<u8>, Grant)> {
         G::WriteFile(path) | G::CreateDir(path) | G::Remove(path) => match model_resolve(path, is_macro) {
             Res::Escape => named(path, Grant::Unaddressable),
             Res::At(2, _) => None,
-            _ => named(path, Grant::Write),
+            Res::Unmounted | Res::At(..) => named(path, Grant::Write),
         },
         G::Rename(from, to) => match model_resolve(from, is_macro) {
             Res::Escape => named(from, Grant::Unaddressable),
             Res::At(2, _) => match model_resolve(to, is_macro) {
                 Res::Escape => named(to, Grant::Unaddressable),
                 Res::At(2, _) => None,
-                _ => named(to, Grant::Write),
+                Res::Unmounted | Res::At(..) => named(to, Grant::Write),
             },
-            _ => named(from, Grant::Write),
+            Res::Unmounted | Res::At(..) => named(from, Grant::Write),
         },
         G::Thread => named("pthread_create", Grant::Thread),
         G::Socket => named("socket", Grant::Network),
         G::Spawn if is_macro => named("cc", Grant::Spawn),
-        _ => None,
+        G::Env(_) | G::TrackEnv(_) | G::EnvAll | G::Args | G::Cwd | G::Clock(_) | G::Random(_)
+        | G::Write(_) | G::Sleep | G::Spawn | G::Bridge => None,
     }
 }
 
@@ -717,7 +718,9 @@ fn comptime_case(tape: &Tape, plant: impl Planted<HostPlant>) -> Result<(), Brok
             G::Env(name) => Some(Ans::Value(env_value(name, is_macro))),
             G::Cwd => Some(Ans::Value(Some(b"/pkg".to_vec()))),
             G::Args => Some(Ans::Words(if is_macro { StdVec::new() } else { b"build-script-build\0".to_vec() })),
-            _ => None,
+            G::EnvAll | G::Clock(_) | G::Random(_) | G::Write(_) | G::WriteFile(_) | G::CreateDir(_)
+            | G::Remove(_) | G::Rename(..) | G::Sleep | G::Thread | G::Socket | G::Spawn | G::Bridge
+            | G::TrackPath(_) | G::TrackEnv(_) => None,
         };
         if let Some(expected) = expected.filter(|want| answer != want) {
             let (got, expected) = (format!("{answer:?}"), format!("{expected:?}"));
@@ -737,7 +740,9 @@ fn comptime_case(tape: &Tape, plant: impl Planted<HostPlant>) -> Result<(), Brok
             (G::Look(..), Ans::Listing(_)) => tape.reach(Reached::Listed),
             (G::WriteFile(_), Ans::Done) => tape.reach(Reached::Wrote),
             (G::Spawn, Ans::Spawned(..)) => tape.reach(Reached::Spawned),
-            _ => {}
+            (G::Look(..) | G::Env(_) | G::EnvAll | G::Args | G::Cwd | G::Clock(_) | G::Random(_)
+            | G::Write(_) | G::WriteFile(_) | G::CreateDir(_) | G::Remove(_) | G::Rename(..) | G::Sleep
+            | G::Thread | G::Socket | G::Spawn | G::Bridge | G::TrackPath(_) | G::TrackEnv(_), _) => {}
         }
         if let G::Look(path, _) | G::TrackPath(path) = g {
             if let Res::At(root @ (0 | 1), rel) = model_resolve(path, is_macro) {
@@ -772,7 +777,7 @@ fn comptime_case(tape: &Tape, plant: impl Planted<HostPlant>) -> Result<(), Brok
         EndSeen::Finished => tape.reach(Reached::Finished),
         EndSeen::Fuel => tape.reach(Reached::Fuel),
         EndSeen::Deadline => tape.reach(Reached::Deadline),
-        _ => tape.reach(Reached::Crashed),
+        EndSeen::Wire | EndSeen::Gone | EndSeen::Other(_) => tape.reach(Reached::Crashed),
     }
 
     // The read list: exactly what was answered.
@@ -1075,4 +1080,166 @@ fn stderr_cap_and_facts_findings_caps_and_sorted_output_root() {
     assert_eq!(done.facts.len(), 1, "repeated Env(X) deduplicated to 1 fact");
     let paths: StdVec<&[u8]> = done.files.iter().map(|f| f.path.as_slice()).collect();
     assert_eq!(paths, vec![&b"a-1"[..], &b"a.txt"[..], &b"a0"[..], &b"z"[..]]);
+}
+
+#[test]
+fn saturated_deadline_stops_at_the_advertised_tick() {
+    let grants = Grants::proc_macro(ProcMacroOpts {
+        key: CallKey([0; 32]), name: b"m", input: b"", attr: None, roots: Roots::new(&[]).unwrap(),
+        mounts: Mounts::NONE, env: &[], ..
+    }).unwrap();
+    let mut host = Host::new(HostOpts { grants, alloc: heap(), .. });
+    host.step(Nanos(u64::MAX - 1), Event::Tick).unwrap();
+    assert_eq!(host.next_deadline(), Some(Nanos(u64::MAX)));
+    host.step(Nanos(u64::MAX), Event::Tick).unwrap();
+    assert!(matches!(host.finish(), Err(Ended::Deadline { after_ns: 1 })));
+}
+
+#[test]
+fn rejected_bulk_answers_leave_the_seed_stream_untouched() {
+    let roots = Roots::new(&[Root { name: "out", kind: RootKind::Output }]).unwrap();
+    let grants = Grants::build_script(BuildScriptOpts {
+        key: CallKey([3; 32]), roots, mounts: Mounts::NONE, env: &[], ..
+    }).unwrap();
+    let wire = crate::WireLimits { most_frame: 8, most_words: 2, ..crate::WireLimits::SHIPPED };
+    let mut host = Host::new(HostOpts { grants, wire, alloc: heap() });
+    let mut guest = Guest::new(GuestOpts { wire, alloc: heap() });
+    exchange(&mut host, &mut guest, Nanos(0), &Call::Hello { protocol: crate::PROTOCOL }).unwrap();
+    for call in [Call::Args, Call::Random { len: 6 }] {
+        assert_eq!(exchange(&mut host, &mut guest, Nanos(1), &call).unwrap(), Some(Ans::Error(SysError::TooLarge)));
+    }
+    let mut expected = vec![0; 5];
+    blaze_blake3::Hasher::new_keyed(&grants.seed.0).finalize_xof().fill(&mut expected);
+    assert_eq!(exchange(&mut host, &mut guest, Nanos(2), &Call::Random { len: 5 }).unwrap(), Some(Ans::Random(expected)));
+}
+
+#[test]
+fn unrepresentable_file_and_overlong_subtree_leave_output_intact() {
+    let roots = Roots::new(&[Root { name: "out", kind: RootKind::Output }]).unwrap();
+    let mounts = Mounts::new(&[Mount { spelling: b"/out", root: RootId(0) }], None, &roots).unwrap();
+    let grants = Grants::build_script(BuildScriptOpts {
+        key: CallKey([1; 32]), roots, mounts, env: &[],
+        limits: blaze_roots::Limits { most_path: 3, ..blaze_roots::Limits::SHIPPED },
+        output: crate::OutputCaps { most_file_bytes: u64::MAX, ..crate::OutputCaps::SCRIPT }, ..
+    }).unwrap();
+    let mut host = Host::new(HostOpts { grants, alloc: heap(), .. });
+    let mut guest = Guest::new(GuestOpts { alloc: heap(), .. });
+    exchange(&mut host, &mut guest, Nanos(0), &Call::Hello { protocol: crate::PROTOCOL }).unwrap();
+    assert_eq!(exchange(&mut host, &mut guest, Nanos(1), &Call::SetLen { path: b"/out/b", len: u64::MAX }).unwrap(),
+        Some(Ans::Error(SysError::NoSpace)));
+    for call in [Call::CreateDir { path: b"/out/a" }, Call::CreateDir { path: b"/out/aa" },
+        Call::WriteFile { path: b"/out/a/c", at: 0, bytes: b"x" }] {
+        assert_eq!(exchange(&mut host, &mut guest, Nanos(2), &call).unwrap(), Some(Ans::Done));
+    }
+    assert_eq!(exchange(&mut host, &mut guest, Nanos(3), &Call::Rename { from: b"/out/a", to: b"/out/aa" }).unwrap(),
+        Some(Ans::Error(SysError::TooLarge)));
+    exchange(&mut host, &mut guest, Nanos(4), &Call::Exit { code: 0 }).unwrap();
+    let done = host.finish().unwrap();
+    let paths: StdVec<&[u8]> = done.files.iter().map(|file| file.path.as_slice()).collect();
+    assert_eq!(paths, vec![&b"a"[..], &b"a/c"[..], &b"aa"[..]]);
+}
+
+#[test]
+fn rename_moves_only_the_subtree_across_longer_and_shorter_prefixes() {
+    let roots = Roots::new(&[Root { name: "out", kind: RootKind::Output }]).unwrap();
+    let mounts = Mounts::new(&[Mount { spelling: b"/out", root: RootId(0) }], None, &roots).unwrap();
+    let grants = Grants::build_script(BuildScriptOpts { key: CallKey([1; 32]), roots, mounts, env: &[], .. }).unwrap();
+    let mut host = Host::new(HostOpts { grants, alloc: heap(), .. });
+    let mut guest = Guest::new(GuestOpts { alloc: heap(), .. });
+    exchange(&mut host, &mut guest, Nanos(0), &Call::Hello { protocol: crate::PROTOCOL }).unwrap();
+    for call in [
+        Call::CreateDir { path: b"/out/a" },
+        Call::CreateDir { path: b"/out/aa" },
+        Call::CreateDir { path: b"/out/longer" },
+        Call::WriteFile { path: b"/out/a/child", at: 0, bytes: b"x" },
+        Call::Rename { from: b"/out/a", to: b"/out/longer" },
+        Call::Rename { from: b"/out/longer", to: b"/out/b" },
+    ] {
+        assert_eq!(exchange(&mut host, &mut guest, Nanos(1), &call).unwrap(), Some(Ans::Done));
+    }
+    exchange(&mut host, &mut guest, Nanos(2), &Call::Exit { code: 0 }).unwrap();
+    let done = host.finish().unwrap();
+    let paths: StdVec<&[u8]> = done.files.iter().map(|file| file.path.as_slice()).collect();
+    assert_eq!(paths, vec![&b"aa"[..], &b"b"[..], &b"b/child"[..]]);
+    assert_eq!(done.files[2].data.as_slice(), b"x");
+}
+
+#[test]
+fn argument_with_embedded_nul_cannot_become_two_arguments() {
+    let roots = Roots::new(&[Root { name: "out", kind: RootKind::Output }]).unwrap();
+    let grants = Grants::build_script(BuildScriptOpts {
+        key: CallKey([3; 32]), roots, mounts: Mounts::NONE, env: &[], args: &[b"x\0y"], ..
+    }).unwrap();
+    let mut host = Host::new(HostOpts { grants, alloc: heap(), .. });
+    let mut guest = Guest::new(GuestOpts { alloc: heap(), .. });
+    exchange(&mut host, &mut guest, Nanos(0), &Call::Hello { protocol: crate::PROTOCOL }).unwrap();
+    assert_eq!(exchange(&mut host, &mut guest, Nanos(1), &Call::Args).unwrap(), Some(Ans::Error(SysError::Invalid)));
+}
+
+#[test]
+fn oversized_clock_answer_is_a_wire_crash() {
+    let mut grants = Grants::proc_macro(ProcMacroOpts {
+        key: CallKey([0; 32]), name: b"m", input: b"", attr: None, roots: Roots::new(&[]).unwrap(),
+        mounts: Mounts::NONE, env: &[], ..
+    }).unwrap();
+    grants.clock.wall_ns = u64::MAX;
+    let wire = crate::WireLimits { most_frame: 3, ..crate::WireLimits::SHIPPED };
+    let mut host = Host::new(HostOpts { grants, wire, alloc: heap() });
+    let mut guest = Guest::new(GuestOpts { wire, alloc: heap() });
+    exchange(&mut host, &mut guest, Nanos(0), &Call::Hello { protocol: crate::PROTOCOL }).unwrap();
+    assert_eq!(exchange(&mut host, &mut guest, Nanos(1), &Call::Clock { which: ClockKind::Wall }).unwrap(), None);
+    assert!(matches!(host.finish(), Err(Ended::Crashed(crate::Crash::Wire(crate::WireError::Frame { .. })))));
+}
+
+#[test]
+fn stdout_cap_is_cumulative_and_failure_discards_output() {
+    let roots = Roots::new(&[Root { name: "out", kind: RootKind::Output }]).unwrap();
+    let grants = Grants::build_script(BuildScriptOpts {
+        key: CallKey([0; 32]), roots, mounts: Mounts::NONE, env: &[],
+        output: crate::OutputCaps { most_out: 2, ..crate::OutputCaps::SCRIPT }, ..
+    }).unwrap();
+    let mut host = Host::new(HostOpts { grants, alloc: heap(), .. });
+    let mut guest = Guest::new(GuestOpts { alloc: heap(), .. });
+    exchange(&mut host, &mut guest, Nanos(0), &Call::Hello { protocol: crate::PROTOCOL }).unwrap();
+    let call = Call::Write { stream: Stream::Out, bytes: b"ab" };
+    assert_eq!(exchange(&mut host, &mut guest, Nanos(1), &call).unwrap(), Some(Ans::Done));
+    assert_eq!(exchange(&mut host, &mut guest, Nanos(2), &call).unwrap(), None);
+    assert!(matches!(host.finish(), Err(Ended::Crashed(crate::Crash::Output { most: 2 }))));
+}
+
+#[test]
+fn oversized_word_replies_still_record_every_input() {
+    let roots = Roots::new(&[
+        Root { name: "tree", kind: RootKind::Tree { tree: Digest([3; 32]) } },
+        Root { name: "out", kind: RootKind::Output },
+    ]).unwrap();
+    let mounts = Mounts::new(&[
+        Mount { spelling: b"/tree", root: RootId(0) },
+        Mount { spelling: b"/out", root: RootId(1) },
+    ], None, &roots).unwrap();
+    let env = [
+        EnvGrant { name: b"A", value: EnvValue::Set(b"123456") },
+        EnvGrant { name: b"B", value: EnvValue::Set(b"2") },
+    ];
+    let grants = Grants::build_script(BuildScriptOpts {
+        key: CallKey([7; 32]), roots, mounts, env: &env, ..
+    }).unwrap();
+    let wire = crate::WireLimits { most_words: 6, ..crate::WireLimits::SHIPPED };
+    let mut host = Host::new(HostOpts { grants, wire, alloc: heap() });
+    let mut guest = Guest::new(GuestOpts { wire, alloc: heap() });
+    exchange(&mut host, &mut guest, Nanos(0), &Call::Hello { protocol: crate::PROTOCOL }).unwrap();
+    for path in [&b"/out/abcdef"[..], &b"/out/abcdef/ghijkl"[..]] {
+        assert_eq!(exchange(&mut host, &mut guest, Nanos(1), &Call::CreateDir { path }).unwrap(), Some(Ans::Done));
+    }
+    for call in [
+        Call::EnvAll, Call::Args, Call::Look { path: b"/tree", want: Want::List },
+        Call::Look { path: b"/out", want: Want::List }, Call::Look { path: b"/out/abcdef", want: Want::List },
+    ] {
+        assert_eq!(exchange(&mut host, &mut guest, Nanos(2), &call).unwrap(), Some(Ans::Error(SysError::TooLarge)));
+    }
+    exchange(&mut host, &mut guest, Nanos(3), &Call::Exit { code: 0 }).unwrap();
+    let done = host.finish().unwrap();
+    assert_eq!(done.facts.len(), 2);
+    let digest = listing_digest(["a.txt", "dir"]).unwrap();
+    assert_eq!(done.reads.entries().next().unwrap().seen, Seen::Listing { digest });
 }

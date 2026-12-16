@@ -60,14 +60,27 @@ impl From<blaze_cbor::Error> for WireError {
 pub fn split_frame(buf: &[u8], limits: WireLimits) -> Result<Option<(&[u8], usize)>, WireError> {
     let Some(head) = buf.first_chunk::<4>() else { return Ok(None) };
     let len = u32::from_be_bytes(*head);
-    if len > limits.most_frame {
-        return Err(WireError::Frame { len: u64::from(len), most: limits.most_frame });
-    }
-    let end = 4 + wide(len);
+    let end = frame_size(u64::from(len), 0, limits)?;
     match buf.get(4..end) {
         Some(body) => Ok(Some((body, end))),
         None => Ok(None),
     }
+}
+
+// The prefix and the existing output must fit in the same addressable slice.
+fn frame_size(len: u64, start: usize, limits: WireLimits) -> Result<usize, WireError> {
+    let room = ((usize::MAX >> 1) - 4).checked_sub(start).ok_or(WireError::Frame { len, most: 0 })?;
+    let most = limits.most_frame.min(u32::try_from(room).unwrap_or(u32::MAX));
+    if len > u64::from(most) {
+        return Err(WireError::Frame { len, most });
+    }
+    usize::try_from(len + 4).map_err(|_| WireError::Frame { len, most })
+}
+
+// Random, Words and Listing each encode a single byte string after the tag.
+pub(crate) fn byte_reply_fits(len: u32, limits: WireLimits) -> bool {
+    let n = u64::from(len);
+    frame_size(2 + len64(cbor_uint_len(n)) + n, 0, limits).is_ok()
 }
 
 fn wide(n: u32) -> usize {
@@ -88,17 +101,21 @@ fn bits_int(n: u64) -> Result<i32, WireError> {
 }
 
 /// Opens a frame: its length is patched by [`close`].
-fn open(out: &mut Vec<u8>) -> usize using alloc: Alloc<'_> {
+fn open(out: &mut Vec<u8>, body: usize, limits: WireLimits) -> Result<usize, WireError> using alloc: Alloc<'_> {
     let start = out.len();
+    out.reserve(frame_size(len64(body), start, limits)?);
     out.extend_from_slice(&[0; 4]);
-    start
+    Ok(start)
 }
 
 fn close(out: &mut Vec<u8>, start: usize, limits: WireLimits) -> Result<(), WireError> {
     let len = out.len() - start - 4;
-    let Some(len32) = u32::try_from(len).ok().filter(|len| *len <= limits.most_frame) else {
-        out.truncate(start);
-        return Err(WireError::Frame { len: len64(len), most: limits.most_frame });
+    let len32 = match u32::try_from(len) {
+        Ok(n) if n <= limits.most_frame => n,
+        Ok(_) | Err(_) => {
+            out.truncate(start);
+            return Err(WireError::Frame { len: len64(len), most: limits.most_frame });
+        }
     };
     out[start..start + 4].copy_from_slice(&len32.to_be_bytes());
     Ok(())
@@ -132,68 +149,92 @@ fn cbor_bytes_len(bytes: &[u8]) -> usize {
     cbor_uint_len(len64(bytes.len())).saturating_add(bytes.len())
 }
 
-fn cbor_maybe_len(bytes: Option<&[u8]>) -> usize {
+fn capped(n: u64, most: u32, why: &'static str) -> Result<(), WireError> {
+    if n > u64::from(most) {
+        return Err(WireError::Cbor(blaze_cbor::Error { at: 0, why }));
+    }
+    Ok(())
+}
+
+fn name_len(bytes: &[u8], limits: WireLimits) -> Result<usize, WireError> {
+    capped(len64(bytes.len()), limits.most_name, "a path or name")?;
+    Ok(cbor_bytes_len(bytes))
+}
+
+fn words_len(words: Words<'_>, limits: WireLimits) -> Result<usize, WireError> {
+    let bytes = words.as_bytes();
+    capped(len64(bytes.len()), limits.most_words, "a word list")?;
+    Words::new(bytes).ok_or(WireError::Words)?;
+    Ok(cbor_bytes_len(bytes))
+}
+
+fn cbor_maybe_len(bytes: Option<&[u8]>, limits: WireLimits) -> Result<usize, WireError> {
     match bytes {
-        None => 1,
-        Some(bytes) => 1usize.saturating_add(cbor_bytes_len(bytes)),
+        None => Ok(1),
+        Some(bytes) => {
+            capped(len64(bytes.len()), limits.most_words, "a variable's value")?;
+            Ok(1usize.saturating_add(cbor_bytes_len(bytes)))
+        }
     }
 }
 
-fn call_body_len(call: &Call<'_>) -> usize {
+fn call_body_len(call: &Call<'_>, limits: WireLimits) -> Result<usize, WireError> {
     // Array header (1 byte for 1..=5 elements) + tag (1 byte for 0..=23).
     const HEAD: usize = 2;
-    match *call {
+    Ok(match *call {
         Call::Hello { protocol } => HEAD + cbor_uint_len(u64::from(protocol)),
-        Call::Look { path, .. } => HEAD.saturating_add(cbor_bytes_len(path)).saturating_add(1),
+        Call::Look { path, .. } => HEAD.saturating_add(name_len(path, limits)?).saturating_add(1),
         Call::Env { name } | Call::CreateDir { path: name } | Call::Remove { path: name } | Call::TrackPath { path: name } | Call::Denied { name } => {
-            HEAD.saturating_add(cbor_bytes_len(name))
+            HEAD.saturating_add(name_len(name, limits)?)
         }
         Call::EnvAll | Call::Args | Call::Cwd | Call::Thread | Call::Socket => HEAD,
         Call::Clock { .. } => HEAD + 1,
-        Call::Random { len } => HEAD + cbor_uint_len(u64::from(len)),
+        Call::Random { len } => {
+            capped(u64::from(len), limits.most_random, "random length")?;
+            HEAD + cbor_uint_len(u64::from(len))
+        }
         Call::Write { bytes, .. } => HEAD.saturating_add(1).saturating_add(cbor_bytes_len(bytes)),
-        Call::WriteFile { path, at, bytes } => HEAD.saturating_add(cbor_bytes_len(path)).saturating_add(cbor_uint_len(at)).saturating_add(cbor_bytes_len(bytes)),
-        Call::SetLen { path, len } => HEAD.saturating_add(cbor_bytes_len(path)).saturating_add(cbor_uint_len(len)),
-        Call::Rename { from, to } => HEAD.saturating_add(cbor_bytes_len(from)).saturating_add(cbor_bytes_len(to)),
+        Call::WriteFile { path, at, bytes } => HEAD.saturating_add(name_len(path, limits)?).saturating_add(cbor_uint_len(at)).saturating_add(cbor_bytes_len(bytes)),
+        Call::SetLen { path, len } => HEAD.saturating_add(name_len(path, limits)?).saturating_add(cbor_uint_len(len)),
+        Call::Rename { from, to } => HEAD.saturating_add(name_len(from, limits)?).saturating_add(name_len(to, limits)?),
         Call::Sleep { ns } => HEAD + cbor_uint_len(ns),
         Call::Spawn { program, args, env, cwd } => HEAD
-            .saturating_add(cbor_bytes_len(program))
-            .saturating_add(cbor_bytes_len(args.as_bytes()))
-            .saturating_add(cbor_bytes_len(env.as_bytes()))
-            .saturating_add(cbor_bytes_len(cwd)),
+            .saturating_add(name_len(program, limits)?)
+            .saturating_add(words_len(args, limits)?)
+            .saturating_add(words_len(env, limits)?)
+            .saturating_add(name_len(cwd, limits)?),
         Call::Bridge { method, args } => HEAD.saturating_add(cbor_uint_len(u64::from(method))).saturating_add(cbor_bytes_len(args)),
-        Call::TrackEnv { name, value } => HEAD.saturating_add(cbor_bytes_len(name)).saturating_add(cbor_maybe_len(value)),
+        Call::TrackEnv { name, value } => HEAD.saturating_add(name_len(name, limits)?).saturating_add(cbor_maybe_len(value, limits)?),
         Call::Return { output } => HEAD.saturating_add(cbor_bytes_len(output)),
         Call::Exit { code } => HEAD + cbor_uint_len(int_bits(code)),
-    }
+    })
 }
 
-fn answer_body_len(answer: &Answer<'_>) -> usize {
+fn answer_body_len(answer: &Answer<'_>, limits: WireLimits) -> Result<usize, WireError> {
     // Array header (1 byte for 1..=4 elements) + tag (1 byte for 0..=11).
     const HEAD: usize = 2;
-    match *answer {
+    Ok(match *answer {
         Answer::Hello { protocol } => HEAD + cbor_uint_len(u64::from(protocol)),
-        Answer::File { bytes } | Answer::Random { bytes } | Answer::Bridge { reply: bytes } => HEAD.saturating_add(cbor_bytes_len(bytes)),
+        Answer::File { bytes } | Answer::Bridge { reply: bytes } => HEAD.saturating_add(cbor_bytes_len(bytes)),
+        Answer::Random { bytes } => {
+            capped(len64(bytes.len()), limits.most_random, "random bytes")?;
+            HEAD.saturating_add(cbor_bytes_len(bytes))
+        }
         Answer::Stat { len, .. } => HEAD + 1 + cbor_uint_len(len),
-        Answer::Listing { names } | Answer::Words { words: names } => HEAD.saturating_add(cbor_bytes_len(names.as_bytes())),
-        Answer::Value { value } => HEAD.saturating_add(cbor_maybe_len(value)),
+        Answer::Listing { names } | Answer::Words { words: names } => HEAD.saturating_add(words_len(names, limits)?),
+        Answer::Value { value } => HEAD.saturating_add(cbor_maybe_len(value, limits)?),
         Answer::Clock { ns } => HEAD + cbor_uint_len(ns),
         Answer::Done => HEAD,
         Answer::Spawned { status, stdout, stderr } => {
             HEAD.saturating_add(cbor_uint_len(int_bits(status))).saturating_add(cbor_bytes_len(stdout)).saturating_add(cbor_bytes_len(stderr))
         }
         Answer::Error(_) => HEAD + 1,
-    }
+    })
 }
 
 /// `call` as one frame at the end of `out`; on an error `out` is as it was.
 pub fn write_call(call: &Call<'_>, out: &mut Vec<u8>, limits: WireLimits) -> Result<(), WireError> using alloc: Alloc<'_> {
-    let body_len = call_body_len(call);
-    if len64(body_len) > u64::from(limits.most_frame) {
-        return Err(WireError::Frame { len: len64(body_len), most: limits.most_frame });
-    }
-    out.reserve(body_len.saturating_add(4));
-    let start = open(out);
+    let start = open(out, call_body_len(call, limits)?, limits)?;
     match *call {
         Call::Hello { protocol } => {
             head(out, 0, 1);
@@ -309,16 +350,14 @@ struct Fields<'f> {
 }
 
 impl<'f> Fields<'f> {
-    fn open(body: &'f [u8], most_tag: u64, limits: WireLimits) -> Result<Fields<'f>, WireError> {
+    fn open(body: &'f [u8], limits: WireLimits) -> Result<Fields<'f>, WireError> {
+        frame_size(len64(body.len()), 0, limits)?;
         let mut r = Reader::new(body);
         let len = r.array(8, "frame fields")?;
         if len == 0 {
             return Err(WireError::Fields { tag: 0, len });
         }
         let tag = r.uint()?;
-        if tag > most_tag {
-            return Err(WireError::Tag { tag });
-        }
         Ok(Fields { r, tag, len: len - 1, limits })
     }
 
@@ -346,6 +385,11 @@ impl<'f> Fields<'f> {
         Ok(self.r.uint_most(most, what)?)
     }
 
+    fn narrow<T: TryFrom<u64>>(&mut self, most: u64, why: &'static str) -> Result<T, WireError> {
+        let at = self.r.at();
+        T::try_from(self.uint(most, why)?).map_err(|_| WireError::Cbor(blaze_cbor::Error { at, why }))
+    }
+
     fn maybe(&mut self) -> Result<Option<&'f [u8]>, WireError> {
         match self.r.array(1, "an optional value")? {
             0 => Ok(None),
@@ -361,11 +405,11 @@ impl<'f> Fields<'f> {
 
 /// One frame's body read as a call.
 pub fn read_call(body: &[u8], limits: WireLimits) -> Result<Call<'_>, WireError> {
-    let mut f = Fields::open(body, 23, limits)?;
+    let mut f = Fields::open(body, limits)?;
     let call = match f.tag {
         0 => {
             f.expect(1)?;
-            Call::Hello { protocol: u32::try_from(f.uint(u64::from(u32::MAX), "protocol")?).unwrap_or(u32::MAX) }
+            Call::Hello { protocol: f.narrow(u64::from(u32::MAX), "protocol")? }
         }
         1 => {
             f.expect(2)?;
@@ -400,7 +444,7 @@ pub fn read_call(body: &[u8], limits: WireLimits) -> Result<Call<'_>, WireError>
         7 => {
             f.expect(1)?;
             let most = u64::from(f.limits.most_random);
-            Call::Random { len: u32::try_from(f.uint(most, "random length")?).unwrap_or(u32::MAX) }
+            Call::Random { len: f.narrow(most, "random length")? }
         }
         8 => {
             f.expect(2)?;
@@ -456,7 +500,7 @@ pub fn read_call(body: &[u8], limits: WireLimits) -> Result<Call<'_>, WireError>
         }
         18 => {
             f.expect(2)?;
-            let method = u8::try_from(f.uint(255, "bridge method")?).unwrap_or(u8::MAX);
+            let method = f.narrow(255, "bridge method")?;
             Call::Bridge { method, args: f.data()? }
         }
         19 => {
@@ -476,10 +520,11 @@ pub fn read_call(body: &[u8], limits: WireLimits) -> Result<Call<'_>, WireError>
             f.expect(1)?;
             Call::Exit { code: bits_int(f.uint(u64::from(u32::MAX), "exit code")?)? }
         }
-        _ => {
+        23 => {
             f.expect(1)?;
             Call::Denied { name: f.name()? }
         }
+        tag => return Err(WireError::Tag { tag }),
     };
     f.end(call)
 }
@@ -514,12 +559,7 @@ const SYS_ERRORS: [SysError; 10] = [
 
 /// `answer` as one frame at the end of `out`; on an error `out` is as it was.
 pub fn write_answer(answer: &Answer<'_>, out: &mut Vec<u8>, limits: WireLimits) -> Result<(), WireError> using alloc: Alloc<'_> {
-    let body_len = answer_body_len(answer);
-    if len64(body_len) > u64::from(limits.most_frame) {
-        return Err(WireError::Frame { len: len64(body_len), most: limits.most_frame });
-    }
-    out.reserve(body_len.saturating_add(4));
-    let start = open(out);
+    let start = open(out, answer_body_len(answer, limits)?, limits)?;
     match *answer {
         Answer::Hello { protocol } => {
             head(out, 0, 1);
@@ -578,11 +618,11 @@ pub fn write_answer(answer: &Answer<'_>, out: &mut Vec<u8>, limits: WireLimits) 
 
 /// One frame's body read as an answer.
 pub fn read_answer(body: &[u8], limits: WireLimits) -> Result<Answer<'_>, WireError> {
-    let mut f = Fields::open(body, 11, limits)?;
+    let mut f = Fields::open(body, limits)?;
     let answer = match f.tag {
         0 => {
             f.expect(1)?;
-            Answer::Hello { protocol: u32::try_from(f.uint(u64::from(u32::MAX), "protocol")?).unwrap_or(u32::MAX) }
+            Answer::Hello { protocol: f.narrow(u64::from(u32::MAX), "protocol")? }
         }
         1 => {
             f.expect(1)?;
@@ -627,11 +667,75 @@ pub fn read_answer(body: &[u8], limits: WireLimits) -> Result<Answer<'_>, WireEr
             f.expect(1)?;
             Answer::Bridge { reply: f.data()? }
         }
-        _ => {
+        11 => {
             f.expect(1)?;
-            let at = f.uint(len64(SYS_ERRORS.len() - 1), "error")?;
-            Answer::Error(SYS_ERRORS[usize::try_from(at).unwrap_or(0)])
+            let at: usize = f.narrow(len64(SYS_ERRORS.len() - 1), "error")?;
+            Answer::Error(SYS_ERRORS[at])
         }
+        tag => return Err(WireError::Tag { tag }),
     };
     f.end(answer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_own::{DropWith, LinearGuard};
+
+    #[test]
+    fn direct_reads_cap_the_whole_body_and_reject_malformed_cbor() {
+        let limits = WireLimits { most_frame: 2, ..WireLimits::SHIPPED };
+        let hello = &[0x82, 0, 1];
+        assert!(matches!(read_call(hello, limits), Err(WireError::Frame { .. })));
+        assert!(matches!(read_answer(hello, limits), Err(WireError::Frame { .. })));
+        for body in [
+            &[0x82, 0][..], &[0x82, 0, 1, 0], &[0x82, 0, 0x40],
+            &[0x82, 0x18, 0, 1], &[0x82, 0x18, 24, 0],
+        ] {
+            assert!(read_call(body, WireLimits::SHIPPED).is_err());
+            assert!(read_answer(body, WireLimits::SHIPPED).is_err());
+        }
+    }
+
+    #[test]
+    fn frame_must_fit_prefix_and_previous_output() {
+        let limits = WireLimits { most_frame: u32::MAX, ..WireLimits::SHIPPED };
+        let start = (usize::MAX >> 1) - 6;
+        assert_eq!(frame_size(2, start, limits), Ok(6));
+        assert!(frame_size(3, start, limits).is_err());
+        let split = split_frame(&u32::MAX.to_be_bytes(), limits).map(|pair| pair.is_none());
+        if usize::BITS <= 32 {
+            assert!(matches!(split, Err(WireError::Frame { .. })));
+        } else {
+            assert_eq!(split, Ok(true));
+        }
+        let small = WireLimits { most_frame: 27, ..limits };
+        assert!(byte_reply_fits(23, small));
+        assert!(!byte_reply_fits(24, small));
+    }
+
+    #[test]
+    fn writers_enforce_field_caps_before_appending() {
+        let limits = WireLimits { most_name: 1, most_words: 1, most_random: 1, ..WireLimits::SHIPPED };
+        let heap = blaze_own::testing::heap().alloc();
+        let mut out = LinearGuard::new(Vec::new(), |bytes| bytes.drop_with(heap));
+        with alloc = heap {
+            write_call(&Call::Args, &mut out, limits).unwrap();
+            for call in [
+                Call::Rename { from: b"a", to: b"bb" },
+                Call::TrackEnv { name: b"v", value: Some(b"xx") },
+                Call::Random { len: 2 },
+            ] {
+                assert!(matches!(write_call(&call, &mut out, limits), Err(WireError::Cbor(_))));
+            }
+            for answer in [
+                Answer::Random { bytes: b"xx" },
+                Answer::Value { value: Some(b"xx") },
+                Answer::Words { words: Words::new(b"a\0").unwrap() },
+            ] {
+                assert!(matches!(write_answer(&answer, &mut out, limits), Err(WireError::Cbor(_))));
+            }
+        }
+        assert_eq!(&out[..], &[0, 0, 0, 2, 0x81, 4]);
+    }
 }

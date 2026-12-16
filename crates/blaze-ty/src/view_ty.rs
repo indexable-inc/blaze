@@ -76,7 +76,7 @@ impl FieldPerm {
     pub const fn join(self, other: Self) -> Self {
         match (self, other) {
             (Self::Shared, Self::Shared) => Self::Shared,
-            _ => Self::Unique,
+            (Self::Unique, Self::Shared | Self::Unique) | (Self::Shared, Self::Unique) => Self::Unique,
         }
     }
 
@@ -85,7 +85,7 @@ impl FieldPerm {
     pub const fn meet(self, other: Self) -> Self {
         match (self, other) {
             (Self::Unique, Self::Unique) => Self::Unique,
-            _ => Self::Shared,
+            (Self::Shared, Self::Shared | Self::Unique) | (Self::Unique, Self::Shared) => Self::Shared,
         }
     }
 
@@ -148,6 +148,10 @@ pub struct ViewConflict {
 /// Typed view-checking error for subview narrowing, field access, or `pub` signature verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewError {
+    /// A public method omitted its required receiver contract.
+    MissingPublicView,
+    /// A same-receiver call refers outside the supplied method table.
+    UnknownCallee { callee: usize },
     /// Attempted to access or require a field not present in the available view.
     FieldOutsideView { field: FieldId, required: FieldPerm },
     /// Attempted to uniquely borrow / mutate a field that is only `Shared` in the available view.
@@ -170,6 +174,17 @@ pub struct ViewAbi {
 }
 
 impl<'a> ViewSpec<'a> {
+    // Public Fields payloads are mutable. A merge walk over unsorted entries can
+    // skip a unique borrow and incorrectly establish disjointness.
+    fn assert_canonical(&self) {
+        if let Self::Fields(fs) = self {
+            assert!(
+                !fs.is_empty() && fs.as_slice().windows(2).all(|w| w[0].field < w[1].field),
+                "noncanonical view fields"
+            );
+        }
+    }
+
     /// Construct a canonical [`ViewSpec`] from an arbitrary slice of field entries.
     ///
     /// Order-independent and deduplicating: duplicate fields merge via [`FieldPerm::join`]
@@ -248,11 +263,10 @@ impl<'a> ViewSpec<'a> {
         match self {
             Self::Empty => None,
             Self::Whole(p) => Some(*p),
-            Self::Fields(fs) => fs
-                .as_slice()
-                .binary_search_by_key(&field, |e| e.field)
-                .ok()
-                .map(|i| fs[i].perm),
+            Self::Fields(fs) => match fs.as_slice().binary_search_by_key(&field, |e| e.field) {
+                Ok(i) => Some(fs[i].perm),
+                Err(_) => None,
+            },
         }
     }
 
@@ -275,6 +289,8 @@ impl<'a> ViewSpec<'a> {
 
     /// Least upper bound (`self ∪ other`): union of fields, joining permissions on overlap.
     pub fn union(&self, other: &ViewSpec<'_>, alloc: Alloc<'a>) -> Self {
+        self.assert_canonical();
+        other.assert_canonical();
         match (self, other) {
             (ViewSpec::Empty, x) => x.clone_in(alloc),
             (x, ViewSpec::Empty) => x.clone_in(alloc),
@@ -335,6 +351,8 @@ impl<'a> ViewSpec<'a> {
 
     /// Greatest lower bound (`self ∩ other`): fields present in both with `meet` of permissions.
     pub fn intersect(&self, other: &ViewSpec<'_>, alloc: Alloc<'a>) -> Self {
+        self.assert_canonical();
+        other.assert_canonical();
         match (self, other) {
             (ViewSpec::Empty, _) | (_, ViewSpec::Empty) => ViewSpec::Empty,
             (ViewSpec::Whole(a), ViewSpec::Whole(b)) => ViewSpec::Whole(a.meet(*b)),
@@ -387,6 +405,8 @@ impl<'a> ViewSpec<'a> {
         total_fields: u32,
         alloc: Alloc<'a>,
     ) -> Self {
+        self.assert_canonical();
+        taken.assert_canonical();
         let mut out = GuardedVec::new_in(alloc);
         match self {
             Self::Empty => return Self::Empty,
@@ -422,6 +442,8 @@ impl<'a> ViewSpec<'a> {
     /// `narrow.subview_of(wide)` holds iff every field required by `narrow` is available in `wide`
     /// with permission `>=` what `narrow` demands.
     pub fn subview_of(&self, wider: &ViewSpec<'_>) -> Result<(), ViewError> {
+        self.assert_canonical();
+        wider.assert_canonical();
         match (self, wider) {
             (ViewSpec::Empty, _) => Ok(()),
             (ViewSpec::Whole(need), ViewSpec::Whole(have)) => {
@@ -471,6 +493,8 @@ impl<'a> ViewSpec<'a> {
     /// Returns `None` if compatible (disjoint on all unique fields, shared overlaps permitted),
     /// or `Some(ViewConflict)` naming the exact conflicting field.
     pub fn conflicts_with(&self, other: &ViewSpec<'_>) -> Option<ViewConflict> {
+        self.assert_canonical();
+        other.assert_canonical();
         match (self, other) {
             (ViewSpec::Empty, _) | (_, ViewSpec::Empty) => None,
             (ViewSpec::Whole(a), ViewSpec::Whole(b)) => {
@@ -618,7 +642,15 @@ pub fn infer_and_check_methods<'a>(
     let mut current: GuardedVec<'a, ViewSpec<'a>> = GuardedVec::with_capacity_in(n, alloc);
     let mut body_base: GuardedVec<'a, ViewSpec<'a>> = GuardedVec::with_capacity_in(n, alloc);
 
-    for m in methods {
+    for (i, m) in methods.iter().enumerate() {
+        if m.vis == MethodVis::Public && m.declared.is_none() {
+            return Err((i, ViewError::MissingPublicView));
+        }
+        for &callee in m.self_callees {
+            if callee >= n {
+                return Err((i, ViewError::UnknownCallee { callee }));
+            }
+        }
         let mut base = ViewSpec::from_entries(m.direct_accesses, alloc);
         if let Some(wp) = m.whole_escape {
             base = base.union(&ViewSpec::Whole(wp), alloc);
@@ -635,15 +667,12 @@ pub fn infer_and_check_methods<'a>(
         for i in 0..n {
             let mut next = body_base[i].clone_in(alloc);
             for &callee in methods[i].self_callees {
-                if callee < n {
-                    // For a `pub` callee with a declared view, callers depend on its declared view
-                    // (so changing a `pub` body without changing its signature doesn't silently leak).
-                    let callee_view = match (&methods[callee].vis, &methods[callee].declared) {
-                        (MethodVis::Public, Some(decl)) => decl,
-                        _ => &current[callee],
-                    };
-                    next = next.union(callee_view, alloc);
-                }
+                // An annotated private method also exposes its declared view to callers.
+                let callee_view = match &methods[callee].declared {
+                    Some(decl) => decl,
+                    None => &current[callee],
+                };
+                next = next.union(callee_view, alloc);
             }
             if next != current[i] {
                 current[i] = next;
@@ -676,7 +705,8 @@ pub fn infer_and_check_methods<'a>(
                             required: FieldPerm::Unique,
                         }
                     }
-                    other => other,
+                    ViewError::MissingPublicView | ViewError::UnknownCallee { .. }
+                    | ViewError::BodyExceedsDeclaredView { .. } => err,
                 };
                 return Err((i, mapped));
             }
@@ -906,9 +936,8 @@ impl FieldView {
         mut_overrides: FieldSet,
     ) -> Self {
         let base = FieldSet::all_of(n_fields).difference(excluded);
-        let readable = base.union(mut_overrides);
-        let writable = if outer_mut { readable } else { mut_overrides };
-        Self { readable, writable }
+        let writable = if outer_mut { base } else { base.intersect(mut_overrides) };
+        Self { readable: base, writable }
     }
 
     /// Fields that are borrowed ONLY as shared (`readable \ writable`).
@@ -944,14 +973,19 @@ impl FieldView {
     /// required by `want` is writable in `self`.
     #[inline]
     pub const fn can_narrow_to(&self, want: &Self) -> bool {
-        want.readable.is_subset_of(&self.readable) && want.writable.is_subset_of(&self.writable)
+        self.writable.is_subset_of(&self.readable)
+            && want.writable.is_subset_of(&want.readable)
+            && want.readable.is_subset_of(&self.readable)
+            && want.writable.is_subset_of(&self.writable)
     }
 
     /// Exact set of fields where simultaneous views `self` and `other` on the same place conflict
     /// under XOR mutability (`Empty` iff the two views can coexist).
     #[inline]
     pub const fn conflict_fields(&self, other: &Self) -> FieldSet {
-        self.writable.intersect(other.readable).union(other.writable.intersect(self.readable))
+        // Public struct literals can omit readable bits. Two writers still alias.
+        self.writable.intersect(other.readable.union(other.writable))
+            .union(other.writable.intersect(self.readable))
     }
 
     /// True iff `self` and `other` conflict on at least one field.
@@ -1167,6 +1201,63 @@ mod tests {
 
     fn alloc() -> Alloc<'static> {
         heap().alloc()
+    }
+
+    #[test]
+    #[should_panic(expected = "noncanonical view fields")]
+    fn reordered_entries_cannot_hide_a_unique_borrow() {
+        let mut view = ViewSpec::from_entries(&[ViewEntry::unique(0), ViewEntry::shared(1)], alloc());
+        if let ViewSpec::Fields(entries) = &mut view {
+            entries.swap(0, 1);
+        }
+        let read = ViewSpec::from_entries(&[ViewEntry::shared(0)], alloc());
+        assert!(view.conflicts_with(&read).is_some());
+    }
+
+    #[test]
+    fn incomplete_method_tables_cannot_infer_empty_borrows() {
+        let mut method = MethodSummary {
+            vis: MethodVis::Public, declared: None, direct_accesses: &[],
+            whole_escape: None, self_callees: &[],
+        };
+        assert_eq!(infer_and_check_methods(core::slice::from_ref(&method), alloc()).err(),
+                   Some((0, ViewError::MissingPublicView)));
+        method.vis = MethodVis::Private;
+        method.self_callees = &[1];
+        assert_eq!(infer_and_check_methods(&[method], alloc()).err(),
+                   Some((0, ViewError::UnknownCallee { callee: 1 })));
+    }
+
+    #[test]
+    fn caller_must_cover_declared_private_borrows() {
+        let methods = [
+            MethodSummary {
+                vis: MethodVis::Public, declared: Some(ViewSpec::Empty), direct_accesses: &[],
+                whole_escape: None, self_callees: &[1],
+            },
+            MethodSummary {
+                vis: MethodVis::Private, declared: Some(ViewSpec::Whole(FieldPerm::Unique)),
+                direct_accesses: &[], whole_escape: None, self_callees: &[],
+            },
+        ];
+        assert_eq!(infer_and_check_methods(&methods, alloc()).err(),
+                   Some((0, ViewError::BodyExceedsDeclaredView {
+                       field: None, required: FieldPerm::Unique,
+                   })));
+    }
+
+    #[test]
+    fn overrides_cannot_grant_excluded_or_nonexistent_fields() {
+        let view = FieldView::from_complement(2, FieldSet::singleton(1), false, FieldSet::ALL);
+        assert_eq!(view, FieldView::unique(FieldSet::singleton(0)));
+    }
+
+    #[test]
+    fn missing_read_bits_do_not_hide_two_writers() {
+        let bad = FieldView { readable: FieldSet::EMPTY, writable: FieldSet::singleton(0) };
+        assert!(bad.conflicts_with(&bad));
+        assert!(!FieldView::WHOLE_MUT.can_narrow_to(&bad));
+        assert!(!bad.can_narrow_to(&bad));
     }
 
     #[test]

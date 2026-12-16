@@ -132,7 +132,17 @@ impl WordsRef<'_> {
 }
 
 impl PartialEq for WordsRef<'_> {
-    fn eq(&self, other: &Self) -> bool { self.compare(*other) == Ordering::Equal }
+    fn eq(&self, other: &Self) -> bool {
+        // Le is publicly constructible. A partial final word must never
+        // disappear from the identity of a MonoKeyRef or PoolTyRef.
+        match (*self, *other) {
+            (Self::Native(a), Self::Native(b)) => a == b,
+            (Self::Le(a), Self::Le(b)) => a == b,
+            (Self::Le(bytes), Self::Native(_)) | (Self::Native(_), Self::Le(bytes)) => {
+                bytes.len() % 4 == 0 && self.compare(*other) == Ordering::Equal
+            }
+        }
+    }
 }
 impl Eq for WordsRef<'_> {}
 
@@ -1041,6 +1051,26 @@ mod tests {
     use super::*;
     use crate::{FloatTy, IntTy, UintTy};
     use blaze_own::testing::heap;
+
+    #[test]
+    fn mono_key_equality_never_drops_a_partial_word() {
+        let key = MonoKeyRef {
+            item: ItemKey(ContentId([5; 32])),
+            ty_list: PoolTyListId::from_raw(0),
+            const_list: ConstListId::from_raw(1),
+            arg_order_bits: WordsRef::Native(&[1]),
+        };
+        let wire = [1, 0, 0, 0, 2, 3, 4];
+        let exact = MonoKeyRef { arg_order_bits: WordsRef::Le(&wire[..4]), ..key };
+        assert_eq!(key, exact);
+        for end in 5..=7 {
+            let partial = MonoKeyRef { arg_order_bits: WordsRef::Le(&wire[..end]), ..key };
+            assert_ne!(key, partial);
+            assert_ne!(partial, exact);
+            assert_eq!(partial, partial);
+        }
+        assert_ne!(WordsRef::Le(&wire[..1]), WordsRef::Native(&[]));
+    }
 
     #[test]
     fn local_handles_and_portable_nodes_have_distinct_identities() {

@@ -100,12 +100,9 @@ impl Model {
     /// Structural equality of two model terms (variables by number).
     fn eq(&self, a: usize, b: usize) -> bool {
         match (&self.nodes[a], &self.nodes[b]) {
+            (M::Adt(d, _), M::Adt(e, _)) if d != e => false,
             (M::Tuple(x), M::Tuple(y)) | (M::Adt(_, x), M::Adt(_, y)) => {
-                let same_head = match (&self.nodes[a], &self.nodes[b]) {
-                    (M::Adt(d, _), M::Adt(e, _)) => d == e,
-                    _ => true,
-                };
-                same_head && x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| self.eq(*p, *q))
+                x.len() == y.len() && x.iter().zip(y.iter()).all(|(p, q)| self.eq(*p, *q))
             }
             (M::Ref(x), M::Ref(y)) | (M::Slice(x), M::Slice(y)) => self.eq(*x, *y),
             (x, y) => x == y,
@@ -125,7 +122,7 @@ fn build(tys: &mut Tys<'_>, m: &Model, at: usize, vars: &[Ty], params: Option<&[
         M::I32 => Ty::int(IntTy::I32),
         M::U8 => Ty::uint(UintTy::U8),
         M::Param(i) => match params {
-            Some(p) => p[usize::try_from(*i).unwrap_or(0)],
+            Some(p) => p[usize::try_from(*i).expect("model parameter fits usize")],
             None => tys.param(*i),
         },
         M::Var(v) => vars[*v],
@@ -234,7 +231,7 @@ fn occurs(m: &Model, v: usize, t: usize, sub: &[Option<usize>]) -> bool {
             M::Var(w) if *w == v => return true,
             M::Tuple(k) | M::Adt(_, k) => work.extend_from_slice(k),
             M::Ref(k) | M::Slice(k) => work.push(*k),
-            _ => {}
+            M::Bool | M::I32 | M::U8 | M::Param(_) | M::Var(_) => {}
         }
     }
     false
@@ -379,7 +376,7 @@ fn reaches(m: &Model, from: usize, to: usize) -> bool {
         match &m.nodes[x] {
             M::Tuple(k) | M::Adt(_, k) => work.extend_from_slice(k),
             M::Ref(k) | M::Slice(k) => work.push(*k),
-            _ => {}
+            M::Bool | M::I32 | M::U8 | M::Param(_) | M::Var(_) => {}
         }
     }
     false
@@ -538,7 +535,7 @@ fn node_at_round_trips_every_node_and_refuses_the_rest() {
         ];
         for (tag, rows) in classes {
             for i in 0..rows {
-                let bits = (u32::try_from(i).unwrap_or(u32::MAX) << 2) | tag;
+                let bits = (u32::try_from(i).expect("arena row fits u32") << 2) | tag;
                 let got = cx.tys.node_at(bits);
                 oracle(got.map(Node::bits) == Some(bits), || format!("node_at({bits:#x}) of row {i} gave {got:?}"))?;
                 let Some(node) = got else { continue };
@@ -551,7 +548,7 @@ fn node_at_round_trips_every_node_and_refuses_the_rest() {
                     oracle(l.node() == node, || format!("{node:?} as a list is {l:?}"))?;
                 }
             }
-            let past = (u32::try_from(rows).unwrap_or(u32::MAX) << 2) | tag;
+            let past = (u32::try_from(rows).expect("arena length fits u32") << 2) | tag;
             oracle(cx.tys.node_at(past).is_none(), || format!("node_at({past:#x}) past {rows} rows of class {tag}"))?;
         }
         oracle(Ty::BOOL.node().as_region().is_none() && Region::STATIC.node().as_ty().is_none(), || {
@@ -618,7 +615,7 @@ fn every_var(cx: &TyCx<'_>) -> GuardedVec<'static, (crate::VarId, Node)> {
         (VarKind::Const, crate::ids::TAG_CONST, ct::VAR),
     ] {
         for i in 0..cx.vars.var_count(kind) {
-            let index = u32::try_from(i).unwrap_or(u32::MAX);
+            let index = u32::try_from(i).expect("variable index fits u32");
             let row = cx.var_row(tag, k, index);
             out.push((crate::VarId { kind, index }, Node((row << 2) | tag)));
         }
@@ -752,7 +749,7 @@ fn var_node_names_each_variable_and_nothing_past_the_count() {
         assert_eq!(cx.var_node(v), Some(n), "{v:?}");
     }
     for kind in [VarKind::Ty, VarKind::Int, VarKind::Float, VarKind::Const, VarKind::Region] {
-        let past = cx.vars.var_count(kind) as u32;
+        let past = u32::try_from(cx.vars.var_count(kind)).expect("variable count fits u32");
         assert_eq!(cx.var_node(VarId { kind, index: past }), None, "{kind:?}");
     }
 }
@@ -860,7 +857,7 @@ fn effect_poly_zip_with_multi_var_union_and_specialization() {
 
     // Exceeding `MAX_ROW_VARS` fails with `TooManyEffectVars`.
     let mut row = EffectRowSet::PURE;
-    for i in 0..u32::try_from(MAX_ROW_VARS).unwrap_or(4) {
+    for i in 0..u32::try_from(MAX_ROW_VARS).expect("effect row capacity fits u32") {
         row = row.union(EffectRowSet::poly(EffectSet::PURE, EffectVar(i))).expect("within MAX_ROW_VARS");
     }
     assert_eq!(row.var_count(), MAX_ROW_VARS);

@@ -430,13 +430,7 @@ pub struct Tys<'a> {
 
 #[inline(always)]
 fn item_hash(k: &ItemKey) -> u64 {
-    // Bytes 0..8 are the crate's prefix, shared by every item of a crate: hash 8..24.
-    let b = &k.0.0;
-    let mut lo = [0u8; 8];
-    lo.copy_from_slice(&b[8..16]);
-    let mut hi = [0u8; 8];
-    hi.copy_from_slice(&b[16..24]);
-    hash::fold_mul(u64::from_le_bytes(lo) ^ 0x9e37_79b9_7f4a_7c15, u64::from_le_bytes(hi) | 1)
+    hash::words(k.0.0.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
 }
 
 impl<'a> Tys<'a> {
@@ -510,6 +504,9 @@ impl<'a> Tys<'a> {
         match self.ty.find(kind, a, b) {
             Probe::Found(id) => Ty(id),
             Probe::Vacant(v) => {
+                if kind == ty::SUB_BYTE_INT {
+                    assert!(crate::quant_ty::SubByteInt::of_code(a).is_some(), "blaze-ty: invalid integer payload");
+                }
                 let f = self.row_flags(kind::ty_d(kind), kind == ty::BOUND, a, b);
                 let id = self.ty.push(v, kind, a, b, f);
                 self.markers.push(0);
@@ -679,6 +676,7 @@ impl<'a> Tys<'a> {
             Probe::Found(id) => TyListId(id),
             Probe::Vacant(slot) => {
                 let Some(id) = row(lists.len()) else { full("type slices") };
+                assert!(tys.iter().all(|ty| ix(ty.index()) < self.ty.len()), "blaze-ty: invalid type slice member");
                 let alloc = self.alloc;
                 with alloc = alloc { lists.push_slice(tys); }
                 self.slice_index.fill(slot, id, |i| hash(lists.row(ix(i))));
@@ -1344,6 +1342,33 @@ impl<'a> Tys<'a> {
     pub fn pred_ambiguous(&mut self) -> Pred {
         self.pred(ty::P_AMBIGUOUS, 0, 0)
     }
+}
+
+#[cfg(test)]
+#[test]
+#[should_panic(expected = "invalid integer payload")]
+fn raw_integer_rows_must_have_a_nonstandard_width() {
+    let mut tys = Tys::new_in(blaze_own::testing::heap().alloc());
+    tys.intern_ty(ty::SUB_BYTE_INT, 8, 0);
+}
+
+#[cfg(test)]
+#[test]
+fn item_hash_uses_the_crate_prefix_and_suffix() {
+    let base = item_hash(&ItemKey(blaze_id::ContentId([0; 32])));
+    for i in 0..32 {
+        let mut bytes = [0; 32];
+        bytes[i] = 1;
+        assert_ne!(item_hash(&ItemKey(blaze_id::ContentId(bytes))), base);
+    }
+}
+
+#[cfg(test)]
+#[test]
+#[should_panic(expected = "invalid type slice member")]
+fn homogeneous_slices_reject_missing_rows() {
+    let mut tys = Tys::new_in(blaze_own::testing::heap().alloc());
+    tys.intern_ty_slice(&[Ty(Ty::PRESET)]);
 }
 
 #[cfg(test)]

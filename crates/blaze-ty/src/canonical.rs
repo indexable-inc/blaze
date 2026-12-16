@@ -13,7 +13,7 @@ use crate::{PropConflict, Tys};
 
 /// One dense column over the four Node classes, packed without holes between classes.
 pub(crate) struct Depths<'a> {
-    base: [usize; 4],
+    base: [usize; 5],
     values: GuardedVec<'a, u32>,
 }
 
@@ -24,16 +24,30 @@ impl<'a> Depths<'a> {
         let l = c + src.ct.len();
         let mut values = GuardedVec::new_in(alloc);
         values.resize(l + src.list_start.len(), 0);
-        Self { base: [0, r, c, l], values }
+        Self { base: [0, r, c, l, values.len()], values }
     }
 
     pub(crate) fn get(&self, n: Node) -> u32 {
-        self.values[self.base[ix(n.tag())] + ix(n.index())]
+        let tag = ix(n.tag());
+        self.values[self.base[tag]..self.base[tag + 1]][ix(n.index())]
     }
 
     fn set(&mut self, n: Node, value: u32) {
-        self.values[self.base[ix(n.tag())] + ix(n.index())] = value;
+        let tag = ix(n.tag());
+        self.values[self.base[tag]..self.base[tag + 1]][ix(n.index())] = value;
     }
+}
+
+#[cfg(test)]
+#[test]
+#[should_panic(expected = "index out of bounds")]
+fn remap_cannot_read_the_first_region_as_a_type() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let src = Tys::new_in(alloc);
+    let mut target = Tys::new_in(alloc);
+    let map = src.merge_into(&mut target).expect("empty arenas agree");
+    let first_extra_type = target.param(0);
+    map.ty(first_extra_type);
 }
 
 /// Worker handles translated to the destination arena of [`Tys::merge_into`].

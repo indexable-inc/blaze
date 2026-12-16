@@ -76,12 +76,19 @@ impl ArgFact {
     /// True if this fact carries actionable static specialization knowledge.
     #[inline]
     pub const fn is_known(self) -> bool {
-        !matches!(self, Self::Unknown)
+        match self {
+            Self::Unknown => false,
+            Self::Range(r) => r.is_valid(),
+            Self::ConstInt(_) | Self::ConstBool(_) | Self::Capability(_) => true,
+        }
     }
 
     /// Sound lattice join `self ⊔ other` over specialization facts.
     #[inline]
     pub const fn join(self, other: Self) -> Self {
+        if !self.is_known() || !other.is_known() {
+            return Self::Unknown;
+        }
         match (self, other) {
             (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
             (Self::ConstInt(a), Self::ConstInt(b)) => {
@@ -231,6 +238,7 @@ pub struct FuncSpecDecl<'a> {
     /// Baseline machine-code size of the unspecialized function in bytes.
     pub base_code_bytes: u32,
     pub param_count: u8,
+    /// Byte savings must describe disjoint regions of the original body.
     pub guards: &'a [GuardSpec],
 }
 
@@ -269,7 +277,7 @@ impl CallSite {
             args[i] = arg_slice[i];
             i += 1;
         }
-        let arg_count = u8::try_from(arg_slice.len()).unwrap_or(0);
+        let arg_count = u8::try_from(arg_slice.len()).expect("at most MAX_SPEC_PARAMS arguments");
         Ok(Self { site_id, caller_func_id, callee_func_id, boundary, weight, args, arg_count })
     }
 }
@@ -439,7 +447,9 @@ struct PendingWork {
     weight: u64,
     facts: [ArgFact; MAX_SPEC_PARAMS],
     arg_count: u8,
-    score: u128,
+    weighted_benefit: u128,
+    clone_bytes: u32,
+    eval: GuardEval,
 }
 
 impl PendingWork {
@@ -451,14 +461,17 @@ impl PendingWork {
         weight: 0,
         facts: [ArgFact::Unknown; MAX_SPEC_PARAMS],
         arg_count: 0,
-        score: 0,
+        weighted_benefit: 0,
+        clone_bytes: 0,
+        eval: GuardEval::EMPTY,
     };
 }
 
-const MAX_WORKLIST: usize = MAX_CALL_SITES * 2;
-
-/// Runs the whole-program constant, range, and capability specialization worklist under a strict
-/// code-size growth budget (`config.max_code_growth_bps`).
+/// Runs specialization under a strict code-size growth budget.
+///
+/// Supply a closed call graph. Model every possible external, exported or indirect
+/// entry with an ENTRY_CALLER_ID site and Unknown arguments where unspecified.
+/// Even zero-weight calls constrain facts. Original functions remain available.
 pub fn specialize_whole_program(
     funcs: &[FuncSpecDecl<'_>],
     call_sites: &[CallSite],
@@ -477,9 +490,20 @@ pub fn specialize_whole_program(
 
     // 1. Validate functions, guards, and compute total baseline code bytes.
     let mut total_base_bytes = 0u32;
-    let mut fi = 0usize;
-    while fi < fn_count {
+    let mut func_order = [0usize; MAX_SPEC_FUNCS];
+    let order = &mut func_order[..fn_count];
+    for (idx, slot) in order.iter_mut().enumerate() {
+        *slot = idx;
+    }
+    order.sort_unstable_by_key(|&idx| funcs[idx].func_id);
+    let mut previous = ENTRY_CALLER_ID;
+    for &fi in order.iter() {
         let f = funcs[fi];
+        // The synthetic entry already owns this ID.
+        if f.func_id == ENTRY_CALLER_ID || f.func_id == previous {
+            return Err(SpecializeError::DuplicateFuncId { func_id: f.func_id });
+        }
+        previous = f.func_id;
         if usize::from(f.param_count) > MAX_SPEC_PARAMS {
             return Err(SpecializeError::TooManyParams {
                 func_id: f.func_id,
@@ -487,36 +511,38 @@ pub fn specialize_whole_program(
                 max: MAX_SPEC_PARAMS,
             });
         }
-        let mut prev = 0usize;
-        while prev < fi {
-            if funcs[prev].func_id == f.func_id {
-                return Err(SpecializeError::DuplicateFuncId { func_id: f.func_id });
-            }
-            prev += 1;
-        }
         for guard in f.guards {
             validate_guard(f.func_id, f.param_count, guard)?;
         }
+        // The public byte counters are u32. Capping the baseline can only
+        // tighten the budget. Never saturate the cost charged against it.
         total_base_bytes = total_base_bytes.saturating_add(f.base_code_bytes);
-        fi += 1;
     }
 
-    // 2. Validate call sites and identify root functions (functions with no incoming call edges).
+    // 2. Resolve edges once. Site IDs are unique so each can bind at most once.
+    let resolve = |func_id| {
+        order.binary_search_by_key(&func_id, |&idx| funcs[idx].func_id)
+            .map(|pos| order[pos])
+            .map_err(|_| SpecializeError::UnknownFuncId { func_id })
+    };
+    let mut site_ids = [0u32; MAX_CALL_SITES];
+    let ids = &mut site_ids[..call_sites.len()];
+    for (id, site) in ids.iter_mut().zip(call_sites) {
+        *id = site.site_id;
+    }
+    ids.sort_unstable();
+    for pair in ids.windows(2) {
+        if pair[0] == pair[1] {
+            return Err(SpecializeError::DuplicateSiteId { site_id: pair[0] });
+        }
+    }
+    let mut callers = [None; MAX_CALL_SITES];
+    let mut callees = [0usize; MAX_CALL_SITES];
     let mut has_incoming = [false; MAX_SPEC_FUNCS];
     let mut has_outgoing = [false; MAX_SPEC_FUNCS];
-
-    let mut si = 0usize;
-    while si < call_sites.len() {
-        let site = &call_sites[si];
-        let mut prev = 0usize;
-        while prev < si {
-            if call_sites[prev].site_id == site.site_id {
-                return Err(SpecializeError::DuplicateSiteId { site_id: site.site_id });
-            }
-            prev += 1;
-        }
-        let callee_idx = find_spec_func_index(funcs, site.callee_func_id)
-            .ok_or(SpecializeError::UnknownFuncId { func_id: site.callee_func_id })?;
+    for (si, site) in call_sites.iter().enumerate() {
+        let callee_idx = resolve(site.callee_func_id)?;
+        callees[si] = callee_idx;
         if site.arg_count != funcs[callee_idx].param_count {
             return Err(SpecializeError::ArgCountMismatch {
                 site_id: site.site_id,
@@ -527,8 +553,8 @@ pub fn specialize_whole_program(
         let caller_param_count = if site.caller_func_id == ENTRY_CALLER_ID {
             0u8
         } else {
-            let caller_idx = find_spec_func_index(funcs, site.caller_func_id)
-                .ok_or(SpecializeError::UnknownFuncId { func_id: site.caller_func_id })?;
+            let caller_idx = resolve(site.caller_func_id)?;
+            callers[si] = Some(caller_idx);
             has_outgoing[caller_idx] = true;
             funcs[caller_idx].param_count
         };
@@ -539,51 +565,78 @@ pub fn specialize_whole_program(
             validate_arg_expr(site.caller_func_id, caller_param_count, site.args[ai])?;
             ai += 1;
         }
-        si += 1;
     }
 
     let max_allowed_added_bytes = compute_budget_bytes(total_base_bytes, config.max_code_growth_bps);
 
-    // 3. Seed priority worklist from entry call sites and root-caller sites.
-    let mut worklist = [PendingWork::EMPTY; MAX_WORKLIST];
-    let mut work_len = 0usize;
-    let unknown_caller_facts = [ArgFact::Unknown; MAX_SPEC_PARAMS];
-
-    for site in call_sites {
-        if site.weight < config.min_call_weight {
-            continue;
+    // 3. A SiteBinding has no caller-clone key. Its facts must hold for every
+    // invocation of that site. Start from top and synchronously refine using
+    // ALL incoming edges, independent of weights or which clones can fit.
+    // Every round is an overapproximation, even if a cycle hits the hop limit.
+    let unknown = [ArgFact::Unknown; MAX_SPEC_PARAMS];
+    let mut inputs = [unknown; MAX_SPEC_FUNCS];
+    let mut depth = [u8::MAX; MAX_SPEC_FUNCS];
+    for fi in 0..fn_count {
+        if !has_incoming[fi] {
+            depth[fi] = 0;
         }
-        let is_seed = if site.caller_func_id == ENTRY_CALLER_ID {
-            true
-        } else {
-            match find_spec_func_index(funcs, site.caller_func_id) {
-                Some(cidx) => !has_incoming[cidx],
-                None => false,
-            }
-        };
-        if !is_seed {
-            continue;
-        }
-        let callee_idx = match find_spec_func_index(funcs, site.callee_func_id) {
-            Some(idx) => idx,
-            None => continue,
-        };
-        let evaluated = eval_call_args(site, &unknown_caller_facts);
-        if !has_any_known_fact(&evaluated, site.arg_count) {
-            continue;
-        }
-        push_work_item(
-            &mut worklist,
-            &mut work_len,
-            funcs,
-            &has_outgoing,
-            site,
-            callee_idx,
-            1,
-            site.weight,
-            &evaluated,
-        );
     }
+    for _round in 1..MAX_PROPAGATION_HOPS {
+        let mut next = [unknown; MAX_SPEC_FUNCS];
+        let mut next_depth = depth;
+        let mut seen = [false; MAX_SPEC_FUNCS];
+        for (si, site) in call_sites.iter().enumerate() {
+            let target = callees[si];
+            let (facts, distance) = match callers[si] {
+                Some(idx) => (&inputs[idx], depth[idx]),
+                None => (&unknown, 0),
+            };
+            next_depth[target] = next_depth[target].min(distance.saturating_add(1));
+            let args = eval_call_args(site, facts);
+            if seen[target] {
+                for ai in 0..usize::from(site.arg_count) {
+                    next[target][ai] = next[target][ai].join(args[ai]);
+                }
+            } else {
+                next[target] = args;
+                seen[target] = true;
+            }
+        }
+        if next == inputs && next_depth == depth {
+            break;
+        }
+        inputs = next;
+        depth = next_depth;
+    }
+
+    let mut worklist = [PendingWork::EMPTY; MAX_CALL_SITES];
+    let mut work_len = 0usize;
+    for (si, site) in call_sites.iter().enumerate() {
+        let (facts, distance) = match callers[si] {
+            Some(idx) => (&inputs[idx], depth[idx]),
+            None => (&unknown, 0),
+        };
+        if distance < MAX_PROPAGATION_HOPS && site.weight >= config.min_call_weight {
+            let evaluated = eval_call_args(site, facts);
+            if has_any_known_fact(&evaluated, site.arg_count) {
+                worklist[work_len] = score_work_item(
+                    funcs[callees[si]], has_outgoing[callees[si]], site,
+                    callees[si], distance + 1, evaluated,
+                );
+                work_len += 1;
+            }
+        }
+    }
+    let pending = &mut worklist[..work_len];
+    pending.sort_unstable_by(|a, b| {
+        // Compare exact benefit per byte. Weight × benefit × size fits 64 + 32 + 32 bits.
+        let left = a.weighted_benefit * u128::from(b.clone_bytes.max(1));
+        let right = b.weighted_benefit * u128::from(a.clone_bytes.max(1));
+        right.cmp(&left)
+            .then_with(|| b.weight.cmp(&a.weight))
+            .then_with(|| a.hop_depth.cmp(&b.hop_depth))
+            .then_with(|| a.site_id.cmp(&b.site_id))
+    });
 
     // 4. Process worklist in strict descending priority order while enforcing code-size budget.
     let mut clones = [SpecializedClone::EMPTY; MAX_CLONES];
@@ -599,10 +652,9 @@ pub fn specialize_whole_program(
     let mut total_weighted_cycles_saved = 0u64;
     let mut budget_rejected_count = 0u32;
 
-    while work_len > 0 {
-        let item = pop_highest_priority(&mut worklist, &mut work_len);
+    for item in pending.iter() {
         let callee = funcs[item.callee_idx];
-        let eval = evaluate_guards(callee.guards, &item.facts);
+        let eval = item.eval;
 
         // Skip leaf functions that gain neither guard elimination nor downstream propagation.
         if eval.checks_eliminated == 0
@@ -620,30 +672,27 @@ pub fn specialize_whole_program(
             item.arg_count,
         );
 
-        let active_clone_id = match existing_idx {
+        match existing_idx {
             Some(idx) => {
                 clones[idx].call_weight = clones[idx].call_weight.saturating_add(item.weight);
                 total_weighted_cycles_saved = total_weighted_cycles_saved.saturating_add(
                     item.weight.saturating_mul(u64::from(clones[idx].cycles_saved_per_call)),
                 );
-                record_binding(&mut bindings, &mut binding_count, item.site_id, clones[idx].clone_id);
-                // Already propagated when first created; no duplicate downstream enqueue needed.
-                continue;
+                bindings[binding_count] = SiteBinding { site_id: item.site_id, clone_id: clones[idx].clone_id };
+                binding_count += 1;
             }
             None => {
-                let clone_bytes =
-                    compute_clone_code_bytes(callee.base_code_bytes, eval.dead_branch_bytes_saved);
+                let clone_bytes = item.clone_bytes;
                 let over_per_func = clones_per_func[item.callee_idx] >= config.max_clones_per_func;
                 let over_capacity = clone_count >= MAX_CLONES;
-                let over_budget =
-                    total_added_bytes.saturating_add(clone_bytes) > max_allowed_added_bytes;
+                let over_budget = clone_bytes > max_allowed_added_bytes - total_added_bytes;
 
                 if over_per_func || over_capacity || over_budget {
                     budget_rejected_count = budget_rejected_count.saturating_add(1);
                     continue;
                 }
 
-                let clone_id = u32::try_from(clone_count + 1).unwrap_or(u32::MAX);
+                let clone_id = u32::try_from(clone_count + 1).expect("bounded by MAX_CLONES");
                 clones[clone_count] = SpecializedClone {
                     clone_id,
                     orig_func_id: callee.func_id,
@@ -661,7 +710,7 @@ pub fn specialize_whole_program(
                 clone_count += 1;
                 clones_per_func[item.callee_idx] =
                     clones_per_func[item.callee_idx].saturating_add(1);
-                total_added_bytes = total_added_bytes.saturating_add(clone_bytes);
+                total_added_bytes += clone_bytes;
                 total_checks_eliminated =
                     total_checks_eliminated.saturating_add(eval.checks_eliminated);
                 total_dead_branches_deleted =
@@ -671,40 +720,8 @@ pub fn specialize_whole_program(
                 total_weighted_cycles_saved = total_weighted_cycles_saved.saturating_add(
                     item.weight.saturating_mul(u64::from(eval.cycles_saved_per_call)),
                 );
-                record_binding(&mut bindings, &mut binding_count, item.site_id, clone_id);
-                clone_id
-            }
-        };
-
-        // Propagate newly proven facts to all outgoing call sites from this specialized clone!
-        if item.hop_depth < MAX_PROPAGATION_HOPS && active_clone_id > 0 {
-            let next_hop = item.hop_depth.saturating_add(1);
-            for next_site in call_sites {
-                if next_site.caller_func_id != callee.func_id {
-                    continue;
-                }
-                if next_site.weight < config.min_call_weight {
-                    continue;
-                }
-                let next_callee_idx = match find_spec_func_index(funcs, next_site.callee_func_id) {
-                    Some(idx) => idx,
-                    None => continue,
-                };
-                let next_facts = eval_call_args(next_site, &item.facts);
-                if !has_any_known_fact(&next_facts, next_site.arg_count) {
-                    continue;
-                }
-                push_work_item(
-                    &mut worklist,
-                    &mut work_len,
-                    funcs,
-                    &has_outgoing,
-                    next_site,
-                    next_callee_idx,
-                    next_hop,
-                    next_site.weight,
-                    &next_facts,
-                );
+                bindings[binding_count] = SiteBinding { site_id: item.site_id, clone_id };
+                binding_count += 1;
             }
         }
     }
@@ -712,10 +729,7 @@ pub fn specialize_whole_program(
     let code_growth_bps = if total_base_bytes == 0 {
         0
     } else {
-        let bps = u64::from(total_added_bytes)
-            .saturating_mul(10_000)
-            .checked_div(u64::from(total_base_bytes))
-            .unwrap_or(0);
+        let bps = u64::from(total_added_bytes) * 10_000 / u64::from(total_base_bytes);
         u32::try_from(bps).unwrap_or(u32::MAX)
     };
 
@@ -811,17 +825,6 @@ fn validate_arg_expr(
     Ok(())
 }
 
-fn find_spec_func_index(funcs: &[FuncSpecDecl<'_>], func_id: u32) -> Option<usize> {
-    let mut i = 0usize;
-    while i < funcs.len() {
-        if funcs[i].func_id == func_id {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
-}
-
 fn compute_budget_bytes(total_base_bytes: u32, max_code_growth_bps: u32) -> u32 {
     let scaled = u64::from(total_base_bytes)
         .saturating_mul(u64::from(max_code_growth_bps))
@@ -873,12 +876,12 @@ fn eval_call_args(
                         } else {
                             match r.intersect(clamp) {
                                 Some(tight) => ArgFact::Range(tight),
-                                None => ArgFact::Range(clamp),
+                                None => ArgFact::Unknown,
                             }
                         }
                     }
                     ArgFact::Unknown | ArgFact::ConstBool(_) | ArgFact::Capability(_) => {
-                        ArgFact::Range(clamp)
+                        ArgFact::Unknown
                     }
                 }
             }
@@ -899,6 +902,7 @@ fn has_any_known_fact(facts: &[ArgFact; MAX_SPEC_PARAMS], arg_count: u8) -> bool
     false
 }
 
+#[derive(Clone, Copy)]
 struct GuardEval {
     checks_eliminated: u32,
     dead_branches_deleted: u32,
@@ -906,79 +910,68 @@ struct GuardEval {
     cycles_saved_per_call: u32,
 }
 
-fn evaluate_guards(guards: &[GuardSpec], facts: &[ArgFact; MAX_SPEC_PARAMS]) -> GuardEval {
-    let mut checks_eliminated = 0u32;
-    let mut dead_branches_deleted = 0u32;
-    let mut dead_branch_bytes_saved = 0u32;
-    let mut cycles_saved_per_call = 0u32;
+impl GuardEval {
+    const EMPTY: Self = Self {
+        checks_eliminated: 0,
+        dead_branches_deleted: 0,
+        dead_branch_bytes_saved: 0,
+        cycles_saved_per_call: 0,
+    };
+}
 
-    for guard in guards {
-        match guard.kind {
+fn evaluate_guards(callee: FuncSpecDecl<'_>, facts: &[ArgFact; MAX_SPEC_PARAMS]) -> GuardEval {
+    let mut eval = GuardEval::EMPTY;
+    let mut saved = 0u64;
+    for guard in callee.guards {
+        let proven = match guard.kind {
             GuardKind::BoundsCheck { param_idx, required } => {
-                let proven = match facts[usize::from(param_idx)] {
+                match facts[usize::from(param_idx)] {
                     ArgFact::ConstInt(v) => required.contains(v),
                     ArgFact::Range(r) => r.is_subset_of(required),
                     ArgFact::Unknown | ArgFact::ConstBool(_) | ArgFact::Capability(_) => false,
-                };
-                if proven {
-                    checks_eliminated = checks_eliminated.saturating_add(1);
-                    dead_branch_bytes_saved =
-                        dead_branch_bytes_saved.saturating_add(guard.dead_branch_bytes);
-                    cycles_saved_per_call =
-                        cycles_saved_per_call.saturating_add(guard.cycles_saved_per_call);
                 }
             }
-            GuardKind::CapabilityBranch { param_idx, witness: _ } => {
-                let proven = matches!(facts[usize::from(param_idx)], ArgFact::Capability(_));
-                if proven {
-                    dead_branches_deleted = dead_branches_deleted.saturating_add(1);
-                    dead_branch_bytes_saved =
-                        dead_branch_bytes_saved.saturating_add(guard.dead_branch_bytes);
-                    cycles_saved_per_call =
-                        cycles_saved_per_call.saturating_add(guard.cycles_saved_per_call);
-                }
+            GuardKind::CapabilityBranch { param_idx, witness } => {
+                facts[usize::from(param_idx)] == ArgFact::Capability(witness)
             }
             GuardKind::ConstBranch { param_idx, expected } => {
-                let proven = match facts[usize::from(param_idx)] {
+                match facts[usize::from(param_idx)] {
                     ArgFact::ConstInt(_) => true,
-                    ArgFact::Range(r) => !r.contains(expected),
+                    ArgFact::Range(r) => r.min == r.max || !r.contains(expected),
                     ArgFact::Unknown | ArgFact::ConstBool(_) | ArgFact::Capability(_) => false,
-                };
-                if proven {
-                    dead_branches_deleted = dead_branches_deleted.saturating_add(1);
-                    dead_branch_bytes_saved =
-                        dead_branch_bytes_saved.saturating_add(guard.dead_branch_bytes);
-                    cycles_saved_per_call =
-                        cycles_saved_per_call.saturating_add(guard.cycles_saved_per_call);
                 }
             }
+        };
+        if proven {
+            let count = match guard.kind {
+                GuardKind::BoundsCheck { .. } => &mut eval.checks_eliminated,
+                GuardKind::CapabilityBranch { .. } | GuardKind::ConstBranch { .. } => {
+                    &mut eval.dead_branches_deleted
+                }
+            };
+            *count = count.saturating_add(1);
+            saved = saved.saturating_add(u64::from(guard.dead_branch_bytes));
+            eval.cycles_saved_per_call =
+                eval.cycles_saved_per_call.saturating_add(guard.cycles_saved_per_call);
         }
     }
-
-    GuardEval {
-        checks_eliminated,
-        dead_branches_deleted,
-        dead_branch_bytes_saved,
-        cycles_saved_per_call,
+    // Inconsistent size estimates cannot justify any budget discount.
+    if saved <= u64::from(callee.base_code_bytes) {
+        eval.dead_branch_bytes_saved = u32::try_from(saved).expect("bounded by base_code_bytes");
     }
+    eval
 }
 
-fn push_work_item(
-    worklist: &mut [PendingWork; MAX_WORKLIST],
-    work_len: &mut usize,
-    funcs: &[FuncSpecDecl<'_>],
-    has_outgoing: &[bool; MAX_SPEC_FUNCS],
+fn score_work_item(
+    callee: FuncSpecDecl<'_>,
+    has_outgoing: bool,
     site: &CallSite,
     callee_idx: usize,
     hop_depth: u8,
-    weight: u64,
-    facts: &[ArgFact; MAX_SPEC_PARAMS],
-) {
-    if *work_len >= MAX_WORKLIST {
-        return;
-    }
-    let callee = funcs[callee_idx];
-    let eval = evaluate_guards(callee.guards, facts);
+    facts: [ArgFact; MAX_SPEC_PARAMS],
+) -> PendingWork {
+    let weight = site.weight;
+    let eval = evaluate_guards(callee, &facts);
     let mut known_cnt = 0u32;
     let mut i = 0usize;
     while i < usize::from(site.arg_count) {
@@ -987,7 +980,7 @@ fn push_work_item(
         }
         i += 1;
     }
-    let forward_bonus = if has_outgoing[callee_idx] { 25u32 } else { 0u32 };
+    let forward_bonus = if has_outgoing { 25u32 } else { 0u32 };
     let benefit = eval
         .checks_eliminated
         .saturating_add(eval.dead_branches_deleted)
@@ -996,54 +989,20 @@ fn push_work_item(
         .saturating_add(known_cnt.saturating_mul(10))
         .saturating_add(forward_bonus)
         .max(1);
-    let clone_bytes =
-        compute_clone_code_bytes(callee.base_code_bytes, eval.dead_branch_bytes_saved).max(1);
-    let score = u128::from(weight)
-        .saturating_mul(u128::from(benefit))
-        .saturating_mul(1_000)
-        / u128::from(clone_bytes);
+    let clone_bytes = compute_clone_code_bytes(callee.base_code_bytes, eval.dead_branch_bytes_saved);
 
-    worklist[*work_len] = PendingWork {
+    PendingWork {
         site_id: site.site_id,
         callee_idx,
         boundary: site.boundary,
         hop_depth,
         weight,
-        facts: *facts,
+        facts,
         arg_count: site.arg_count,
-        score,
-    };
-    *work_len += 1;
-}
-
-fn pop_highest_priority(
-    worklist: &mut [PendingWork; MAX_WORKLIST],
-    work_len: &mut usize,
-) -> PendingWork {
-    let mut best_idx = 0usize;
-    let mut i = 1usize;
-    while i < *work_len {
-        let cand = worklist[i];
-        let best = worklist[best_idx];
-        let better = cand.score > best.score
-            || (cand.score == best.score && cand.weight > best.weight)
-            || (cand.score == best.score
-                && cand.weight == best.weight
-                && cand.hop_depth < best.hop_depth)
-            || (cand.score == best.score
-                && cand.weight == best.weight
-                && cand.hop_depth == best.hop_depth
-                && cand.site_id < best.site_id);
-        if better {
-            best_idx = i;
-        }
-        i += 1;
+        weighted_benefit: u128::from(weight) * u128::from(benefit),
+        clone_bytes,
+        eval,
     }
-    let chosen = worklist[best_idx];
-    let last = *work_len - 1;
-    worklist[best_idx] = worklist[last];
-    *work_len = last;
-    chosen
 }
 
 fn find_matching_clone(
@@ -1072,25 +1031,6 @@ fn find_matching_clone(
         i += 1;
     }
     None
-}
-
-fn record_binding(
-    bindings: &mut [SiteBinding; MAX_CALL_SITES],
-    binding_count: &mut usize,
-    site_id: u32,
-    clone_id: u32,
-) {
-    let mut i = 0usize;
-    while i < *binding_count {
-        if bindings[i].site_id == site_id && bindings[i].clone_id == clone_id {
-            return;
-        }
-        i += 1;
-    }
-    if *binding_count < MAX_CALL_SITES {
-        bindings[*binding_count] = SiteBinding { site_id, clone_id };
-        *binding_count += 1;
-    }
 }
 
 // ============================================================================
@@ -1132,14 +1072,14 @@ impl<const N: usize> ReportBuf<N> {
     /// Valid UTF-8 view of the formatted report (truncation always stops on a UTF-8 boundary).
     #[inline]
     pub fn as_str(&self) -> &str {
-        match core::str::from_utf8(&self.bytes[..self.len]) {
-            Ok(s) => s,
-            Err(_) => "",
-        }
+        core::str::from_utf8(&self.bytes[..self.len]).expect("only complete UTF-8 characters")
     }
 
     #[inline]
     fn push_byte(&mut self, b: u8) {
+        if self.truncated {
+            return;
+        }
         if self.len < N {
             self.bytes[self.len] = b;
             self.len += 1;
@@ -1149,6 +1089,9 @@ impl<const N: usize> ReportBuf<N> {
     }
 
     fn push_str(&mut self, s: &str) {
+        if self.truncated {
+            return;
+        }
         let raw = s.as_bytes();
         if self.len.saturating_add(raw.len()) <= N {
             for &b in raw {
@@ -1180,7 +1123,7 @@ impl<const N: usize> ReportBuf<N> {
         let mut idx = 0usize;
         while n > 0 && idx < tmp.len() {
             let digit = n % 10;
-            tmp[idx] = b'0' + u8::try_from(digit).unwrap_or(0);
+            tmp[idx] = b'0' + u8::try_from(digit).expect("decimal digit");
             n /= 10;
             idx += 1;
         }
@@ -1208,7 +1151,14 @@ impl<const N: usize> ReportBuf<N> {
                 '\n' => self.push_str("\\n"),
                 '\r' => self.push_str("\\r"),
                 '\t' => self.push_str("\\t"),
-                _ => self.push_str(ch.encode_utf8(&mut char_buf)),
+                control if control < ' ' => {
+                    let hex = b"0123456789abcdef";
+                    let value = usize::from(u8::try_from(control).expect("ASCII control"));
+                    self.push_str("\\u00");
+                    self.push_byte(hex[value >> 4]);
+                    self.push_byte(hex[value & 15]);
+                }
+                other => self.push_str(other.encode_utf8(&mut char_buf)),
             }
         }
         self.push_byte(b'"');
@@ -1403,4 +1353,135 @@ fn lookup_spec_func_name<'a>(funcs: &[FuncSpecDecl<'a>], func_id: u32) -> Option
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const POLICY: SpecializeConfig = SpecializeConfig {
+        max_code_growth_bps: 30_000,
+        max_clones_per_func: 4,
+        min_call_weight: 1,
+    };
+
+    const BRANCH: GuardSpec = GuardSpec {
+        kind: GuardKind::ConstBranch { param_idx: 0, expected: 9 },
+        dead_branch_bytes: 0,
+        cycles_saved_per_call: 1,
+    };
+
+    fn function(func_id: u32, guards: &[GuardSpec]) -> FuncSpecDecl<'_> {
+        FuncSpecDecl {
+            func_id, name: "f", module_path: "m", base_code_bytes: 100, param_count: 1, guards,
+        }
+    }
+
+    fn site(id: u32, caller: u32, callee: u32, arg: CallArgExpr) -> CallSite {
+        CallSite::new(id, caller, callee, CallBoundary::SameModule, 1, &[arg]).expect("one arg")
+    }
+
+    #[test]
+    fn joined_site_has_one_binding_and_includes_cold_and_recursive_inputs() {
+        let funcs = [function(1, &[]), function(2, &[BRANCH])];
+        let a = site(1, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(ArgFact::ConstInt(1)));
+        let b = site(2, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(ArgFact::ConstInt(3)));
+        let out = site(3, 1, 2, CallArgExpr::ForwardParam(0));
+        let plan = specialize_whole_program(&funcs, &[a, b, out], &POLICY).expect("diamond");
+        assert_eq!(plan.binding_count, 3);
+        assert_eq!(
+            plan.clone_for_site(3).expect("joined clone").facts_slice(),
+            &[ArgFact::Range(ValidRange { min: 1, max: 3 })],
+        );
+        assert_eq!(Ok(plan), specialize_whole_program(&funcs, &[out, b, a], &POLICY));
+        let cold = CallSite { weight: 0, ..site(2, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(ArgFact::Unknown)) };
+        let cycle = site(2, 1, 1, CallArgExpr::ForwardParamAdd { param_idx: 0, delta: 1 });
+        for input in [cold, cycle] {
+            let result = specialize_whole_program(&funcs, &[a, input, out], &POLICY).expect("graph");
+            assert!(result.clone_for_site(3).is_none());
+            assert!(result.clone_for_site(2).is_none());
+        }
+    }
+
+    #[test]
+    fn entry_identity_and_capability_must_match_exactly() {
+        let entry = function(ENTRY_CALLER_ID, &[]);
+        assert_eq!(
+            specialize_whole_program(&[entry], &[], &POLICY),
+            Err(SpecializeError::DuplicateFuncId { func_id: ENTRY_CALLER_ID }),
+        );
+        let guards = [GuardSpec {
+            kind: GuardKind::CapabilityBranch {
+                param_idx: 0, witness: CapabilityWitness::StaticToken(1),
+            },
+            ..BRANCH
+        }];
+        let arg = ArgFact::Capability(CapabilityWitness::StaticToken(2));
+        let call = site(1, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(arg));
+        let plan = specialize_whole_program(&[function(1, &guards)], &[call], &POLICY).expect("token");
+        assert_eq!(plan.clone_count, 0);
+    }
+
+    #[test]
+    fn invalid_join_noninteger_clamp_and_overflow_cannot_create_proofs() {
+        let invalid = ArgFact::Range(ValidRange { min: 1, max: -1 });
+        assert_eq!(invalid.join(ArgFact::ConstInt(0)), ArgFact::Unknown);
+        let clamp = ValidRange { min: 0, max: 5 };
+        let call = site(1, 1, 2, CallArgExpr::ForwardParamClamp { param_idx: 0, clamp });
+        for fact in [ArgFact::Unknown, ArgFact::ConstBool(true), ArgFact::Capability(CapabilityWitness::BumpAlloc)] {
+            assert_eq!(eval_call_args(&call, &[fact; MAX_SPEC_PARAMS])[0], ArgFact::Unknown);
+        }
+        let add = site(2, 1, 2, CallArgExpr::ForwardParamAdd { param_idx: 0, delta: 1 });
+        let range = ArgFact::Range(ValidRange { min: 0, max: i64::MAX });
+        for fact in [range, ArgFact::ConstInt(i64::MAX)] {
+            assert_eq!(eval_call_args(&add, &[fact; MAX_SPEC_PARAMS])[0], ArgFact::Unknown);
+        }
+    }
+
+    #[test]
+    fn saturated_limit_and_impossible_guard_savings_do_not_admit_extra_clones() {
+        let a = site(1, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(ArgFact::ConstInt(1)));
+        let b = site(2, ENTRY_CALLER_ID, 1, CallArgExpr::Literal(ArgFact::ConstInt(2)));
+        let huge = FuncSpecDecl { base_code_bytes: u32::MAX, ..function(1, &[BRANCH]) };
+        let result = specialize_whole_program(&[huge], &[b, a], &POLICY).expect("full budget");
+        assert_eq!(result.total_added_bytes, u32::MAX);
+        assert_eq!(result.budget_rejected_count, 1);
+        assert!(result.clone_for_site(1).is_some());
+        let guards = [GuardSpec { dead_branch_bytes: u32::MAX, ..BRANCH }; 2];
+        let funcs = [function(1, &guards)];
+        let tight = SpecializeConfig { max_code_growth_bps: 5_000, ..POLICY };
+        let plan = specialize_whole_program(&funcs, &[a], &tight).expect("bad estimates");
+        assert_eq!(plan.clone_count, 0);
+    }
+
+    #[test]
+    fn priority_distinguishes_large_clones_with_small_benefits() {
+        let funcs = [
+            FuncSpecDecl { base_code_bytes: 300_000, ..function(1, &[BRANCH]) },
+            FuncSpecDecl { base_code_bytes: 200_000, ..function(2, &[BRANCH]) },
+        ];
+        let arg = CallArgExpr::Literal(ArgFact::ConstInt(9));
+        let sites = [site(1, ENTRY_CALLER_ID, 1, arg), site(2, ENTRY_CALLER_ID, 2, arg)];
+        let policy = SpecializeConfig { max_code_growth_bps: 6_000, ..POLICY };
+        let plan = specialize_whole_program(&funcs, &sites, &policy).expect("one clone");
+        assert!(plan.clone_for_site(2).is_some());
+        assert!(plan.clone_for_site(1).is_none());
+    }
+
+    #[test]
+    fn report_quotes_ascii_controls() {
+        let mut out = ReportBuf::<32>::new();
+        out.push_tab_text("a\0\u{1f}b");
+        assert_eq!(out.as_str(), "\"a\\u0000\\u001fb\"");
+    }
+
+    #[test]
+    fn truncated_report_stays_a_utf8_prefix() {
+        let mut out = ReportBuf::<2>::new();
+        out.push_str("aé");
+        out.push_byte(b'b');
+        out.push_str("c");
+        assert!(out.is_truncated());
+        assert_eq!(out.as_str(), "a");
+    }
 }

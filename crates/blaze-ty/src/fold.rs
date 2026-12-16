@@ -1,25 +1,12 @@
 //! Folds as linear passes: an explicit stack, no recursion, and a memo by (node, binder depth,
-//! context) so a node shared in a term is walked again only if the memo, a cache that stays
-//! in L1 ([`Cache`]), lost it
-//! (rustc_type_ir/src/fold.rs, `TypeFolder` and `super_fold_with`; rustc recurses and guards
-//! the stack with `ensure_sufficient_stack`, which grows it).
+//! context). A completed key stays in the memo until the walk ends, including when
+//! intervening siblings would evict it from a bounded cache.
 //!
 //! One engine serves every fold. A [`Hook`] sees each node before its children (`pre`) and
 //! answers: keep it, replace it, fold another node in its place, shift a replacement in by the
 //! binders it lands under, or descend. Descending rebuilds the node from its children's results
-//! and interns it only when one changed, so a pass over a term it does not change allocates
-//! nothing. Every walk is skipped where the flags say the hook cannot apply.
-//!
-//! Cost (examples/cost.rs, this Mac, 2026-11-15, alternated with the version before under the
-//! same load). Over a million list elements all changed: 36.5 ns an element, from 89; the
-//! memo in L1 and the batched intern of a list's elements are both needed (81 with only the
-//! first, 104 with only the second, 42 without the batch's prefetch). The floor is about one
-//! independent cold hit a node (16 ns measured for lookups that do not wait on each other)
-//! plus the walk's frames, about 20 ns: ratio about 1.8. A deep chain where every node
-//! changes: 34 ns a node (30 to 33 before; neither the memo nor the deferral is the 2 ns, both
-//! tested apart, and the cause is not found); each node's intern waits on its child's, so the
-//! floor is a dependent hit (10 ns hot) plus the frames, about 15: ratio about 2.3. An
-//! untouched subtree is one load of its flags (3.6 ns a field over a wide tuple).
+//! and interns it only when one changed. Every walk is skipped where the flags say the hook
+//! cannot apply.
 //!
 //! The engine also tracks what generalization needs: the variance of each position
 //! (rustc_type_ir/src/relate.rs, `structurally_relate_tys`) and whether the node is under an
@@ -36,7 +23,7 @@ use crate::flags::Flags;
 use crate::ids::{Arg, Const, Def, List, Node, TAG_CONST, TAG_LIST, TAG_REGION, TAG_TY, Ty, Universe, Variance, ix};
 use crate::infer::{Table, Vars};
 use crate::kind::{self, Role, ct, re, ty};
-use crate::memo::{Cache, Memo};
+use crate::memo::Memo;
 use crate::tys::{Tys, Want};
 
 /// The variances of an item's parameters (rustc's `variances_of`), asked only when a relation
@@ -150,6 +137,10 @@ pub(crate) enum Step {
 
 pub(crate) trait Hook {
     type Error;
+    /// Only hooks returning `Step::ShiftIn` can encounter an error landing an argument.
+    fn landing_error(error: FoldError) -> Self::Error {
+        unreachable!("blaze-ty: hook requested an unsupported argument shift: {error}")
+    }
     /// Whether a node of these flags at `depth` is kept as it is: tested before the memo and
     /// before `pre`, so an untouched subtree costs one load of its flags.
     #[inline(always)]
@@ -182,12 +173,9 @@ struct Frame {
 #[derive(Clone, Copy)]
 struct Pend {
     at: u32,
-    /// [`NO_MEMO`] for none.
+    alias: bool,
     memo: u64,
 }
-
-/// No memo key is all ones: a key's context is three bits at bit 56.
-const NO_MEMO: u64 = u64::MAX;
 
 /// One engine's stacks and memo.
 ///
@@ -200,7 +188,9 @@ const NO_MEMO: u64 = u64::MAX;
 pub(crate) struct Stacks<'a> {
     stack: GuardedVec<'a, Frame>,
     out: GuardedVec<'a, Node>,
-    memo: Cache<'a>,
+    // Inside and outside aliases have independent answers. Splitting off this bit
+    // leaves enough space in each key for the full binder depth.
+    memo: [Memo<'a>; 2],
     want: GuardedVec<'a, Want>,
     pend: GuardedVec<'a, Pend>,
 }
@@ -210,7 +200,7 @@ impl<'a> Stacks<'a> {
         Stacks {
             stack: GuardedVec::new_in(alloc),
             out: GuardedVec::new_in(alloc),
-            memo: Cache::new_in(alloc),
+            memo: [Memo::new_in(alloc), Memo::new_in(alloc)],
             want: GuardedVec::new_in(alloc),
             pend: GuardedVec::new_in(alloc),
         }
@@ -236,9 +226,7 @@ impl<'a> Stacks<'a> {
         tys.intern_many(&want[from..], |i, node| {
             let p = pend[from + i];
             out[ix(p.at)] = node;
-            if p.memo != NO_MEMO {
-                memo.insert(p.memo, node.bits());
-            }
+            memo[usize::from(p.alias)].insert(p.memo, node.bits());
         });
         want.truncate(from);
         pend.truncate(from);
@@ -271,11 +259,11 @@ impl<'a> Engine<'a> {
 }
 
 #[inline(always)]
-fn memo_key(n: Node, depth: u32, ctx: u8) -> Option<u64> {
-    if depth >= 1 << 24 {
-        return None;
-    }
-    Some(u64::from(n.bits()) | u64::from(depth) << 32 | u64::from(ctx) << 56)
+fn memo_key(n: Node, depth: u32, ctx: u8) -> u64 {
+    // Each binder on an acyclic path occupies a distinct type row. The 30-bit
+    // row space thus bounds depth, leaving the top two bits for variance.
+    assert!(depth <= crate::ids::MOST_ROWS, "blaze-ty: binder depth exceeds type row space");
+    u64::from(n.bits()) | u64::from(depth) << 32 | u64::from(ctx & 3) << 62
 }
 
 #[expect(clippy::too_many_arguments, reason = "the engine's one entry: its stacks, the arena and the hook's inputs")]
@@ -291,21 +279,23 @@ fn run_on<H: Hook>(
 ) -> Result<Node, H::Error> {
     st.stack.clear();
     st.out.clear();
-    st.memo.clear();
+    for memo in &mut st.memo {
+        memo.clear();
+    }
     st.want.clear();
     st.pend.clear();
     st.stack.push(Frame { node: root, depth: 0, def: 0, base: 0, ctx, op: ENTER, rule: RULE_SAME, in_list: false });
     while let Some(f) = st.stack.pop() {
+        let alias = f.ctx & IN_ALIAS != 0;
+        let bank = usize::from(alias);
         match f.op {
             ENTER => {
                 if h.skip(tys.node_flags(f.node), f.depth) {
                     st.out.push(f.node);
                     continue;
                 }
-                let key = if f.rule == RULE_SAME { memo_key(f.node, f.depth, f.ctx) } else { None };
-                if let Some(k) = key
-                    && let Some(r) = st.memo.get(k)
-                {
+                let key = (f.rule == RULE_SAME).then(|| memo_key(f.node, f.depth, f.ctx));
+                if let Some(r) = key.and_then(|k| st.memo[bank].get(k)) {
                     st.out.push(Node(r));
                     continue;
                 }
@@ -313,17 +303,18 @@ fn run_on<H: Hook>(
                     Step::Keep => st.out.push(f.node),
                     Step::Replace(n) => {
                         if let Some(k) = key {
-                            st.memo.insert(k, n.bits());
+                            st.memo[bank].insert(k, n.bits());
                         }
                         st.out.push(n);
                     }
                     Step::ShiftIn(n, by) => {
-                        let r = match spare.as_deref_mut() {
-                            Some(sp) => shift_on(sp, tys, vars, n, by),
-                            None => shift_on(&mut Stacks::new_in(tys.allocator()), tys, vars, n, by),
-                        };
+                        // Shift itself never requests another landing.
+                        let sp = spare.as_deref_mut().expect("blaze-ty: nested argument shift");
+                        let mut shift = Shift { by, out: false };
+                        let r = run_on(sp, None, tys, vars, &mut AllInvariant, &mut shift, n, ctx_of(Variance::Invariant))
+                            .map_err(H::landing_error)?;
                         if let Some(k) = key {
-                            st.memo.insert(k, r.bits());
+                            st.memo[bank].insert(k, r.bits());
                         }
                         st.out.push(r);
                     }
@@ -337,7 +328,7 @@ fn run_on<H: Hook>(
             EXIT => {
                 let base = ix(f.base);
                 let n = f.node;
-                let key = if f.rule == RULE_SAME { memo_key(n, f.depth, f.ctx) } else { None };
+                let key = memo_key(n, f.depth, f.ctx);
                 let result = if n.tag() == TAG_LIST {
                     // Only a list's children wait to be interned.
                     st.resolve_from(tys, f.base);
@@ -369,39 +360,40 @@ fn run_on<H: Hook>(
                     let nb = if d.b == Role::Child { st.out[i].bits() } else { b };
                     if na == a && nb == b {
                         n
-                    } else if !f.in_list {
+                    } else if !f.in_list || position(n.tag(), k, false).1 != RULE_SAME {
+                        // Signatures and item argument lists depend on the parent's
+                        // variance rule, so the list has no independent memo entry.
+                        // Publish the parent before walking another copy of it.
                         tys.intern_node(n.tag(), k, na, nb)
                     } else {
                         // Interned at the list's exit, with its siblings; `n` holds the place.
                         st.out.truncate(base);
                         st.out.push(n);
                         st.want.push(Want { tag: n.tag(), kind: k, a: na, b: nb });
-                        st.pend.push(Pend { at: f.base, memo: key.unwrap_or(NO_MEMO) });
+                        // A list element is always entered with RULE_SAME.
+                        debug_assert_eq!(f.rule, RULE_SAME);
+                        st.pend.push(Pend { at: f.base, alias, memo: key });
                         continue;
                     }
                 };
                 st.out.truncate(base);
                 st.out.push(result);
-                if let Some(k) = key {
-                    st.memo.insert(k, result.bits());
+                if f.rule == RULE_SAME {
+                    st.memo[bank].insert(key, result.bits());
                 }
             }
-            _ => {
+            ALIAS => {
                 // The result of the node folded in `f.node`'s place is `f.node`'s.
-                if let Some(last) = st.out.len().checked_sub(1).and_then(crate::ids::row) {
-                    st.resolve_from(tys, last);
-                }
-                if let (Some(k), Some(r)) = (memo_key(f.node, f.depth, f.ctx), st.out.last()) {
-                    st.memo.insert(k, r.bits());
-                }
+                let last = st.out.len().checked_sub(1).and_then(crate::ids::row)
+                    .expect("blaze-ty: missing or unrepresentable alias result");
+                st.resolve_from(tys, last);
+                st.memo[bank].insert(memo_key(f.node, f.depth, f.ctx), st.out[ix(last)].bits());
             }
+            _ => unreachable!("blaze-ty: unknown fold frame"),
         }
     }
     st.resolve_from(tys, 0);
-    match st.out.pop() {
-        Some(r) => Ok(r),
-        None => Ok(root),
-    }
+    Ok(st.out.pop().expect("blaze-ty: fold produced no result"))
 }
 
 /// Pushes `f`'s exit and its children's entries, last child first.
@@ -500,47 +492,18 @@ impl Hook for Shift {
             At::Descend => Ok(Step::Descend),
             At::Bound(k, d, var) => {
                 let nd = if self.out {
-                    match d.checked_sub(self.by) {
+                    // A result below depth would capture the variable inside a
+                    // binder belonging to the folded term.
+                    match d.checked_sub(self.by).filter(|&index| index >= depth) {
                         Some(x) => x,
                         None => return Err(FoldError::ShiftUnderflow { node: n }),
                     }
                 } else {
-                    d.saturating_add(self.by)
+                    d.checked_add(self.by).ok_or(FoldError::ShiftOverflow { node: n })?
                 };
                 Ok(Step::Replace(tys.intern_node(n.tag(), k, nd, var)))
             }
         }
-    }
-}
-
-/// Shifting in, which cannot fail.
-pub(crate) struct ShiftIn(pub(crate) u32);
-
-impl Hook for ShiftIn {
-    type Error = Infallible;
-
-    #[inline(always)]
-    fn skip(&self, f: Flags, depth: u32) -> bool {
-        !f.escapes(depth)
-    }
-
-    #[inline]
-    fn pre(&mut self, tys: &mut Tys<'_>, _: &mut Vars<'_>, n: Node, depth: u32, _: u8) -> Result<Step, Infallible> {
-        Ok(match bound_at(tys, n, depth) {
-            At::Keep => Step::Keep,
-            At::Descend => Step::Descend,
-            At::Bound(k, d, var) => Step::Replace(tys.intern_node(n.tag(), k, d.saturating_add(self.0), var)),
-        })
-    }
-}
-
-fn shift_on(st: &mut Stacks<'_>, tys: &mut Tys<'_>, vars: &mut Vars<'_>, n: Node, by: u32) -> Node {
-    if by == 0 || !tys.node_flags(n).escapes(0) {
-        return n;
-    }
-    match run_on(st, None, tys, vars, &mut AllInvariant, &mut ShiftIn(by), n, ctx_of(Variance::Invariant)) {
-        Ok(r) => r,
-        Err(never) => match never {},
     }
 }
 
@@ -557,6 +520,8 @@ pub(crate) struct Subst {
 
 impl Hook for Subst {
     type Error = FoldError;
+
+    fn landing_error(error: FoldError) -> FoldError { error }
 
     #[inline(always)]
     fn skip(&self, f: Flags, _: u32) -> bool {
@@ -611,6 +576,8 @@ pub(crate) struct ReplaceBound<'m, 'a> {
 
 impl Hook for ReplaceBound<'_, '_> {
     type Error = FoldError;
+
+    fn landing_error(error: FoldError) -> FoldError { error }
 
     #[inline(always)]
     fn skip(&self, f: Flags, depth: u32) -> bool {
@@ -736,5 +703,93 @@ pub(crate) fn var_node(tys: &mut Tys<'_>, t: Table, v: u32) -> Node {
         Table::Int => tys.int_var(v).node(),
         Table::Float => tys.float_var(v).node(),
         Table::Const => tys.const_var(v).node(),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn shift_out_cannot_capture_a_variable_under_a_signature() {
+    let mut cx = crate::TyCx::new_in(blaze_own::testing::heap().alloc());
+    let local = cx.tys.bound(0, 0);
+    let outer = cx.tys.bound(1, 0);
+    let sig = cx.tys.mk_ty_list(&[local, outer]);
+    let ptr = cx.tys.fn_ptr(sig, crate::FnHeader::new(0, false, false, 1));
+    assert_eq!(cx.shift_out(ptr.node(), 1), Err(FoldError::ShiftUnderflow { node: outer.node() }));
+    let shifted = cx.shift_in(ptr.node(), 1);
+    assert_eq!(cx.shift_out(shifted, 1), Ok(ptr.node()));
+}
+
+#[cfg(test)]
+#[test]
+#[should_panic(expected = "bound variable index overflow")]
+fn shift_in_cannot_merge_distinct_debruijn_indices() {
+    let mut cx = crate::TyCx::new_in(blaze_own::testing::heap().alloc());
+    let outer = cx.tys.bound(u32::MAX, 0);
+    cx.shift_in(outer.node(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn landing_an_argument_reports_overflow_and_leaves_the_engine_reusable() {
+    let mut cx = crate::TyCx::new_in(blaze_own::testing::heap().alloc());
+    let param = cx.tys.param(0);
+    let outer = cx.tys.bound(1, 0);
+    let sig = cx.tys.mk_ty_list(&[param, outer]);
+    let ptr = cx.tys.fn_ptr(sig, crate::FnHeader::RUST);
+    let max = cx.tys.bound(u32::MAX, 0);
+    let args = cx.tys.mk_ty_list(&[max]);
+    let overflow = FoldError::ShiftOverflow { node: max.node() };
+    assert_eq!(cx.subst(ptr.node(), args), Err(overflow));
+    assert_eq!(cx.instantiate(ptr.node(), BoundTo::Args(args)), Err(overflow));
+    let almost = cx.tys.bound(u32::MAX - 1, 0);
+    let args = cx.tys.mk_ty_list(&[almost]);
+    let expected = cx.tys.mk_ty_list(&[max, outer]);
+    let expected = cx.tys.fn_ptr(expected, crate::FnHeader::RUST);
+    assert_eq!(cx.subst_ty(ptr, args), Ok(expected));
+}
+
+#[cfg(test)]
+#[test]
+fn shared_signatures_publish_substitutions_before_revisiting_siblings() {
+    let mut cx = crate::TyCx::new_in(blaze_own::testing::heap().alloc());
+    let mut generic = cx.tys.param(0);
+    let mut concrete = Ty::BOOL;
+    for _ in 0..64 {
+        let sig = cx.tys.mk_ty_list(&[generic, generic, Ty::UNIT]);
+        generic = cx.tys.fn_ptr(sig, crate::FnHeader::RUST);
+        let sig = cx.tys.mk_ty_list(&[concrete, concrete, Ty::UNIT]);
+        concrete = cx.tys.fn_ptr(sig, crate::FnHeader::RUST);
+    }
+    let args = cx.tys.mk_ty_list(&[Ty::BOOL]);
+    assert_eq!(cx.subst_ty(generic, args), Ok(concrete));
+}
+
+#[cfg(test)]
+#[test]
+fn wide_fold_keeps_all_completed_keys_until_clear() {
+    let mut stacks = Stacks::new_in(blaze_own::testing::heap().alloc());
+    let memo = &mut stacks.memo[0];
+    let node = Ty::BOOL.node();
+    for depth in [0, 1 << 24, 1 << 29, crate::ids::MOST_ROWS] {
+        for variance in 0..4 {
+            memo.insert(memo_key(node, depth, variance), depth + u32::from(variance));
+        }
+    }
+    for depth in [0, 1 << 24, 1 << 29, crate::ids::MOST_ROWS] {
+        for variance in 0..4 {
+            assert_eq!(memo.get(memo_key(node, depth, variance)), Some(depth + u32::from(variance)));
+        }
+    }
+    memo.clear();
+    // More distinct siblings than the former direct-mapped cache could retain.
+    for i in 0..8192u32 {
+        memo.insert(u64::from(i), i);
+    }
+    for i in 0..8192u32 {
+        assert_eq!(memo.get(u64::from(i)), Some(i));
+    }
+    memo.clear();
+    for i in 0..8192u32 {
+        assert_eq!(memo.get(u64::from(i)), None);
     }
 }

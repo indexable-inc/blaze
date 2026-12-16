@@ -60,11 +60,11 @@ impl Ty {
     }
 
     pub const fn arg(self) -> Arg {
-        Arg(self.0 << 2 | TAG_TY)
+        Arg(self.node().bits())
     }
 
     pub const fn node(self) -> Node {
-        Node(self.0 << 2 | TAG_TY)
+        Node::pack(self.0, TAG_TY)
     }
 }
 
@@ -79,7 +79,7 @@ impl Pred {
     }
 
     pub const fn node(self) -> Node {
-        Node(self.0 << 2 | TAG_TY)
+        Node::pack(self.0, TAG_TY)
     }
 }
 
@@ -99,11 +99,11 @@ impl Region {
     }
 
     pub const fn arg(self) -> Arg {
-        Arg(self.0 << 2 | TAG_REGION)
+        Arg(self.node().bits())
     }
 
     pub const fn node(self) -> Node {
-        Node(self.0 << 2 | TAG_REGION)
+        Node::pack(self.0, TAG_REGION)
     }
 }
 
@@ -121,11 +121,11 @@ impl Const {
     }
 
     pub const fn arg(self) -> Arg {
-        Arg(self.0 << 2 | TAG_CONST)
+        Arg(self.node().bits())
     }
 
     pub const fn node(self) -> Node {
-        Node(self.0 << 2 | TAG_CONST)
+        Node::pack(self.0, TAG_CONST)
     }
 }
 
@@ -143,7 +143,7 @@ impl List {
     }
 
     pub const fn node(self) -> Node {
-        Node(self.0 << 2 | TAG_LIST)
+        Node::pack(self.0, TAG_LIST)
     }
 }
 
@@ -165,7 +165,8 @@ impl Arg {
         match self.0 & 3 {
             TAG_TY => ArgKind::Ty(Ty(self.0 >> 2)),
             TAG_REGION => ArgKind::Region(Region(self.0 >> 2)),
-            _ => ArgKind::Const(Const(self.0 >> 2)),
+            TAG_CONST => ArgKind::Const(Const(self.0 >> 2)),
+            _ => panic!("blaze-ty: a list cannot be a generic argument"),
         }
     }
 
@@ -197,6 +198,11 @@ impl Arg {
 pub struct Node(pub(crate) u32);
 
 impl Node {
+    const fn pack(index: u32, tag: u32) -> Node {
+        assert!(index <= MOST_ROWS, "blaze-ty: row exceeds 30-bit node index");
+        Node(index << 2 | tag)
+    }
+
     pub const fn tag(self) -> u32 {
         self.0 & 3
     }
@@ -381,7 +387,7 @@ pub(crate) fn ix(i: u32) -> usize {
 pub(crate) fn row(len: usize) -> Option<u32> {
     match blaze_int::len32(len) {
         Ok(n) if n <= MOST_ROWS => Some(n),
-        _ => None,
+        Ok(_) | Err(_) => None,
     }
 }
 
@@ -414,3 +420,27 @@ impl TyListId {
 }
 
 pub(crate) const PRESETS: [u32; 4] = [Ty::PRESET, Region::PRESET, Const::PRESET, 1];
+
+#[cfg(test)]
+#[test]
+fn largest_node_index_preserves_every_tag() {
+    for node in [Ty(MOST_ROWS).node(), Region(MOST_ROWS).node(), Const(MOST_ROWS).node(), List(MOST_ROWS).node()] {
+        assert_eq!(node.index(), MOST_ROWS);
+    }
+    assert_eq!(List(MOST_ROWS).node().bits(), u32::MAX);
+    assert_eq!(Ty(MOST_ROWS).arg().ty(), Some(Ty(MOST_ROWS)));
+}
+
+#[cfg(test)]
+#[test]
+#[should_panic(expected = "row exceeds 30-bit node index")]
+fn raw_context_handle_cannot_alias_bool() {
+    crate::context_ty::ty_from_raw(MOST_ROWS + 1).arg();
+}
+
+#[cfg(test)]
+#[test]
+#[should_panic(expected = "a list cannot be a generic argument")]
+fn list_word_cannot_decode_as_const() {
+    Arg(List::EMPTY.node().bits()).kind();
+}

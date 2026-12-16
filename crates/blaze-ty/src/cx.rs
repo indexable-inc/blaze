@@ -10,7 +10,7 @@ use blaze_own::{Alloc, Vec};
 use crate::guarded::GuardedVec;
 
 use crate::error::FoldError;
-use crate::fold::{AllInvariant, BoundTo, Engine, ReplaceBound, Resolve, Shift, ShiftIn, Subst, ctx_of};
+use crate::fold::{AllInvariant, BoundTo, Engine, ReplaceBound, Resolve, Shift, Subst, ctx_of};
 use crate::ids::{Const, List, Node, Pred, Region, Ty, Universe, Variance};
 use crate::infer::{Table, VarSnapshot, Vars};
 use crate::kind::{ct, ty};
@@ -28,9 +28,48 @@ pub struct Outlives {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Snapshot {
     vars: VarSnapshot,
-    outlives: u32,
-    goals: u32,
+    outlives: OutputMark,
+    goals: OutputMark,
     tainted: bool,
+}
+
+/// A drain hides the prefix a snapshot can restore. Unprotected rows can
+/// still be discarded immediately, even inside a long-running solver probe.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+struct OutputCursor {
+    start: usize,
+    protected: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct OutputMark {
+    cursor: OutputCursor,
+    end: usize,
+}
+
+impl OutputCursor {
+    fn mark(&mut self, end: usize) -> OutputMark {
+        let mark = OutputMark { cursor: *self, end };
+        self.protected = end;
+        mark
+    }
+
+    fn clear<T>(&mut self, rows: &mut GuardedVec<'_, T>) {
+        rows.truncate(self.protected);
+        self.start = self.protected;
+    }
+
+    fn commit<T: Copy>(&mut self, rows: &mut GuardedVec<'_, T>, mark: OutputMark) {
+        self.protected = mark.cursor.protected;
+        let visible = rows.len() - self.start;
+        // Charge compaction to discarded rows. Nested commits need not move
+        // the same long suffix repeatedly as each protected prefix shrinks.
+        if self.start > self.protected && self.start - self.protected >= visible {
+            rows.copy_within(self.start.., self.protected);
+            rows.truncate(self.protected + visible);
+            self.start = self.protected;
+        }
+    }
 }
 
 /// One frame of relate's stack.
@@ -49,6 +88,8 @@ pub struct TyCx<'a> {
     pub vars: Vars<'a>,
     pub(crate) outlives: GuardedVec<'a, Outlives>,
     pub(crate) goals: GuardedVec<'a, Pred>,
+    outlives_cursor: OutputCursor,
+    goals_cursor: OutputCursor,
     pub(crate) eng: Engine<'a>,
     pub(crate) made: Memo<'a>,
     pub(crate) rel: GuardedVec<'a, RelFrame>,
@@ -70,6 +111,8 @@ impl<'a> TyCx<'a> {
             vars: Vars::new_in(alloc),
             outlives: GuardedVec::new_in(alloc),
             goals: GuardedVec::new_in(alloc),
+            outlives_cursor: OutputCursor::default(),
+            goals_cursor: OutputCursor::default(),
             eng: Engine::new_in(alloc),
             made: Memo::new_in(alloc),
             rel: GuardedVec::new_in(alloc),
@@ -155,7 +198,8 @@ impl<'a> TyCx<'a> {
                     return match table {
                         Table::Ty => self.tys.ty_var(r),
                         Table::Int => self.tys.int_var(r),
-                        _ => self.tys.float_var(r),
+                        Table::Float => self.tys.float_var(r),
+                        Table::Const => unreachable!("const variable in type resolution"),
                     };
                 }
             }
@@ -253,15 +297,21 @@ impl<'a> TyCx<'a> {
         }
     }
 
-    /// The universe of a type, int, float or const variable's class, or of a region variable.
+    /// The universe of a live variable. Rollback can remove a variable while
+    /// its interned node remains in the arena.
     pub fn universe_of(&self, n: Node) -> Option<Universe> {
-        let (k, v, _) = self.tys.raw(n);
-        match n.tag() {
-            crate::ids::TAG_TY if k == ty::TY_VAR => Some(self.vars.universe_of(Table::Ty, v)),
-            crate::ids::TAG_REGION if k == crate::kind::re::VAR => Some(self.vars.region_universe(v)),
-            crate::ids::TAG_CONST if k == ct::VAR => Some(self.vars.universe_of(Table::Const, v)),
-            _ => None,
-        }
+        let (k, v, _) = self.tys.raw(self.tys.node_at(n.bits())?);
+        let table = match (n.tag(), k) {
+            (crate::ids::TAG_TY, ty::TY_VAR) => Table::Ty,
+            (crate::ids::TAG_TY, ty::INT_VAR) => Table::Int,
+            (crate::ids::TAG_TY, ty::FLOAT_VAR) => Table::Float,
+            (crate::ids::TAG_CONST, ct::VAR) => Table::Const,
+            (crate::ids::TAG_REGION, crate::kind::re::VAR) => {
+                return (crate::ids::ix(v) < self.vars.region_var_count()).then(|| self.vars.region_universe(v));
+            }
+            _ => return None,
+        };
+        (crate::ids::ix(v) < self.vars.count(table)).then(|| self.vars.universe_of(table, v))
     }
 
     // ---- passes --------------------------------------------------------------------------
@@ -299,15 +349,14 @@ impl<'a> TyCx<'a> {
     }
 
     /// `n` with its escaping bound variables shifted in by `by` binders (`shift_vars`).
+    /// Panics if a shifted bound variable index exceeds `u32::MAX`.
     pub fn shift_in(&mut self, n: Node, by: u32) -> Node {
         if by == 0 || !self.tys.node_flags(n).escapes(0) {
             return n;
         }
-        let r = self.eng.run(&mut self.tys, &mut self.vars, &mut AllInvariant, &mut ShiftIn(by), n, ctx_of(Variance::Invariant));
-        match r {
-            Ok(x) => x,
-            Err(never) => match never {},
-        }
+        let mut h = Shift { by, out: false };
+        self.eng.run(&mut self.tys, &mut self.vars, &mut AllInvariant, &mut h, n, ctx_of(Variance::Invariant))
+            .expect("blaze-ty: bound variable index overflow")
     }
 
     /// `n` with its escaping bound variables shifted out by `by` binders.
@@ -340,48 +389,48 @@ impl<'a> TyCx<'a> {
     // ---- snapshots and outputs -----------------------------------------------------------
 
     pub fn snapshot(&mut self) -> Snapshot {
-        let len32 = |n: usize| match crate::ids::row(n) {
-            Some(x) => x,
-            None => panic!("blaze-ty: a task's goal or constraint buffer is full (rule 18)"),
-        };
         Snapshot {
             vars: self.vars.snapshot(),
-            outlives: len32(self.outlives.len()),
-            goals: len32(self.goals.len()),
+            outlives: self.outlives_cursor.mark(self.outlives.len()),
+            goals: self.goals_cursor.mark(self.goals.len()),
             tainted: self.tainted,
         }
     }
 
     pub fn rollback_to(&mut self, s: Snapshot) {
         self.vars.rollback_to(s.vars);
-        self.outlives.truncate(crate::ids::ix(s.outlives));
-        self.goals.truncate(crate::ids::ix(s.goals));
+        self.outlives.truncate(s.outlives.end);
+        self.outlives_cursor = s.outlives.cursor;
+        self.goals.truncate(s.goals.end);
+        self.goals_cursor = s.goals.cursor;
         self.tainted = s.tainted;
     }
 
     pub fn commit(&mut self, s: Snapshot) {
         self.vars.commit(s.vars);
+        self.outlives_cursor.commit(&mut self.outlives, s.outlives);
+        self.goals_cursor.commit(&mut self.goals, s.goals);
     }
 
     /// The region constraints relating has emitted.
     pub fn outlives(&self) -> &[Outlives] {
-        &self.outlives
+        &self.outlives[self.outlives_cursor.start..]
     }
 
     pub fn clear_outlives(&mut self) {
-        self.outlives.clear();
+        self.outlives_cursor.clear(&mut self.outlives);
     }
 
     /// The goals relating has emitted and not yet taken (projection goals of aliases,
     /// subtyping of two variables).
     pub fn goals(&self) -> &[Pred] {
-        &self.goals
+        &self.goals[self.goals_cursor.start..]
     }
 
     /// Takes the emitted goals into `out`.
     pub fn take_goals(&mut self, out: &mut Vec<Pred, Alloc<'_>>) {
-        out.extend_from_slice(&self.goals);
-        self.goals.clear();
+        out.extend_from_slice(self.goals());
+        self.goals_cursor.clear(&mut self.goals);
     }
 
     /// Whether an error type, region or const was related.
@@ -392,5 +441,69 @@ impl<'a> TyCx<'a> {
     /// Bytes held by the context's columns.
     pub fn bytes(&self) -> usize {
         self.tys.bytes() + self.vars.bytes()
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn nested_drains_preserve_the_outputs_of_each_open_snapshot() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut cx = TyCx::new_in(alloc);
+    let mut taken = Vec::new_in(alloc);
+    let a = cx.next_region_var();
+    let b = cx.next_region_var();
+    let first = Outlives { longer: a, shorter: b };
+    let second = Outlives { longer: b, shorter: a };
+    let p = cx.tys.pred_region_outlives(a, b);
+    let q = cx.tys.pred_region_outlives(b, a);
+    cx.goals.push(p);
+    cx.outlives.push(first);
+    let outer = cx.snapshot();
+    cx.take_goals(&mut taken);
+    cx.clear_outlives();
+    cx.goals.push(q);
+    cx.outlives.push(second);
+    let inner = cx.snapshot();
+    cx.take_goals(&mut taken);
+    cx.clear_outlives();
+    assert_eq!(taken.as_slice(), &[p, q]);
+    assert!(cx.goals().is_empty() && cx.outlives().is_empty());
+    cx.rollback_to(inner);
+    assert_eq!(cx.goals(), &[q]);
+    assert_eq!(cx.outlives(), &[second]);
+    let inner = cx.snapshot();
+    cx.take_goals(&mut taken);
+    cx.clear_outlives();
+    let third = Outlives { longer: Region::STATIC, shorter: a };
+    let r = cx.tys.pred_region_outlives(third.longer, third.shorter);
+    cx.goals.push(r);
+    cx.outlives.push(third);
+    cx.commit(inner);
+    assert_eq!(cx.goals(), &[r]);
+    assert_eq!(cx.outlives(), &[third]);
+    cx.take_goals(&mut taken);
+    cx.clear_outlives();
+    assert!(cx.goals().is_empty() && cx.outlives().is_empty());
+    cx.rollback_to(outer);
+    assert_eq!(cx.goals(), &[p]);
+    assert_eq!(cx.outlives(), &[first]);
+}
+
+#[cfg(test)]
+#[test]
+fn numeric_variables_have_root_universes_even_inside_forall() {
+    let mut cx = TyCx::new_in(blaze_own::testing::heap().alloc());
+    cx.vars.create_next_universe();
+    let before = cx.snapshot();
+    let i = cx.next_int_var();
+    let f = cx.next_float_var();
+    assert_eq!(cx.universe_of(i.node()), Some(Universe::ROOT));
+    assert_eq!(cx.universe_of(f.node()), Some(Universe::ROOT));
+    let t = cx.next_ty_var();
+    let c = cx.next_const_var();
+    let r = cx.next_region_var();
+    cx.rollback_to(before);
+    for n in [i.node(), f.node(), t.node(), c.node(), r.node()] {
+        assert_eq!(cx.universe_of(n), None);
     }
 }

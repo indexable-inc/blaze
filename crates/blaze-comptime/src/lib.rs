@@ -93,4 +93,4 @@ pub use wire::{WireError, WireLimits};
 /// The protocol's version: the guest's `Hello` names it, and the host refuses another. Every
 /// change to call.rs or wire.rs is a new version.
 #[cfg(feature = "protocol")]
-pub const PROTOCOL: u32 = 2;
+pub const PROTOCOL: u32 = 3;
