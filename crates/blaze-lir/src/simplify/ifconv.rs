@@ -251,6 +251,23 @@ fn is_speculable_pure(op: Op, flags: Flags) -> bool {
     )
 }
 
+/// Speculates a pure arm instruction unconditionally into `head`, stripping all promise/hint
+/// flags (`INBOUNDS`, `NSW`, `NUW`, `EXACT`, fast-math, etc.) so execution on an untaken path
+/// cannot introduce UB. `is_speculable_pure` guarantees no meaning flags are set.
+#[inline]
+fn speculate_arm_inst<A: Allocator>(
+    view: &View<'_>,
+    inst: usize,
+    val_map: &[u32],
+    func: &mut Func<A>,
+    fixups: &mut Vec<ValFixup, A>,
+) -> u32 {
+    debug_assert!(is_speculable_pure(view.op(inst), Flags(at_u8(view.flags, inst))));
+    let mapped = copy_remapped_with_fixups(view, inst, val_map, None, func, fixups);
+    set_at(&mut func.flags, to_idx(mapped), Flags::NONE.0);
+    mapped
+}
+
 #[inline]
 fn is_selectable_ty(ty: Ty) -> bool {
     ty != Ty::NONE && (ty.is_ptr() || (ty.is_scalar() && (ty.is_int() || ty.is_float())))
@@ -858,8 +875,7 @@ fn emit_switch_head<A: Allocator + Copy>(
         let a_params = view.params(Block(arm));
         let aterm = ar.end.saturating_sub(1);
         for inst in a_params.end..aterm {
-            let mapped = copy_remapped_with_fixups(view, inst, val_map, None, func, fixups);
-            set_at(&mut func.flags, to_idx(mapped), Flags::NONE.0);
+            let mapped = speculate_arm_inst(view, inst, val_map, func, fixups);
             set_at(val_map, inst, mapped);
         }
     }
@@ -1167,7 +1183,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
                         set_at(&mut val_map, a_params.start + k, mapped);
                     }
                     for inst in a_params.end..aterm {
-                        let mapped = copy_remapped_with_fixups(view, inst, &val_map, None, &mut func, &mut fixups);
+                        let mapped = speculate_arm_inst(view, inst, &val_map, &mut func, &mut fixups);
                         set_at(&mut val_map, inst, mapped);
                     }
                     let jat = to_idx(at_u32(view.data, aterm));
@@ -1205,7 +1221,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
                         set_at(&mut val_map, t_params.start + k, mapped);
                     }
                     for inst in t_params.end..tterm {
-                        let mapped = copy_remapped_with_fixups(view, inst, &val_map, None, &mut func, &mut fixups);
+                        let mapped = speculate_arm_inst(view, inst, &val_map, &mut func, &mut fixups);
                         set_at(&mut val_map, inst, mapped);
                     }
                     let er = view.block(Block(e_arm));
@@ -1220,7 +1236,7 @@ fn apply_if_pattern<A: Allocator + Copy>(
                         set_at(&mut val_map, e_params.start + k, mapped);
                     }
                     for inst in e_params.end..eterm {
-                        let mapped = copy_remapped_with_fixups(view, inst, &val_map, None, &mut func, &mut fixups);
+                        let mapped = speculate_arm_inst(view, inst, &val_map, &mut func, &mut fixups);
                         set_at(&mut val_map, inst, mapped);
                     }
                     let tjat = to_idx(at_u32(view.data, tterm));
@@ -3339,6 +3355,125 @@ mod tests {
                     eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
                 );
             }
+        }
+    }
+
+    #[test]
+    fn if_convert_triangle_strips_inbounds_promise_flag() {
+        // Speculating `ptr_add.inbounds(p, n)` out of `if n < 8` must clear `Flags::INBOUNDS`
+        // so `n = 9` (untaken arm) does not trigger UB.
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I8)]);
+        b.set_signature(sig);
+        let [entry, arm, join] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+
+        b.begin(entry);
+        let n = b.param(Ty::I64);
+        let s = b.slot(8, 3, SlotKind::Named);
+        let p = b.slot_addr(s);
+        let zero64 = b.iconst(Ty::I64, 0);
+        b.store(Flags::NONE, zero64, p, 0, MemAttrs::aligned(3));
+        let eight = b.iconst(Ty::I64, 8);
+        let c = b.icmp(IntCond::Ult, n, eight);
+        b.br(Flags::NONE, c, (arm, &[]), (join, &[p]));
+
+        b.begin(arm);
+        let q = b.ptr_add(Flags::INBOUNDS, p, n);
+        b.jump((join, &[q]));
+
+        b.begin(join);
+        let r = b.param(Ty::PTR);
+        let out_b = b.load(Ty::I8, Flags::NONE, r, 0, MemAttrs::aligned(0));
+        b.ret(&[out_b]);
+        let func = b.finish_checked().unwrap();
+
+        let out = if_convert(func.view(), 8, TestHeap).unwrap();
+        let v = out.func.view();
+        assert!(verify(v).is_ok());
+        assert_eq!(out.stats.branches_converted, 1);
+        for inst in 0..v.len() {
+            if v.op(inst) == Op::PtrAdd {
+                assert_eq!(
+                    Flags(at_u8(v.flags, inst)),
+                    Flags::NONE,
+                    "speculated PtrAdd in triangle arm must not retain INBOUNDS"
+                );
+            }
+        }
+
+        for &nv in &[0u128, 3, 9, 100] {
+            let orig = eval::run_in(func.view(), &[Val::Int(nv)], 10_000, TestHeap).unwrap();
+            let after = eval::run_in(v, &[Val::Int(nv)], 10_000, TestHeap).unwrap();
+            assert_eq!(orig, after, "mismatch at n={nv}");
+            assert!(
+                matches!(after, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(0)]),
+                "expected clean return 0 at n={nv}, got {after:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn if_convert_diamond_strips_nsw_and_nuw_promise_flags() {
+        // Speculating `add.nsw(x, 1)` and `sub.nuw(x, 1)` across diamond arms must strip
+        // overflow promises so boundary inputs (`i32::MAX`, `0`) never trigger UB.
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I1), Param::of(Ty::I32)],
+            &[Param::of(Ty::I32)],
+        );
+        b.set_signature(sig);
+        let [entry, then_b, else_b, join] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+
+        b.begin(entry);
+        let cond = b.param(Ty::I1);
+        let x = b.param(Ty::I32);
+        let one = b.iconst(Ty::I32, 1);
+        b.br(Flags::NONE, cond, (then_b, &[]), (else_b, &[]));
+
+        b.begin(then_b);
+        let inc = b.binary(Op::Add, Flags::NSW, x, one);
+        b.jump((join, &[inc]));
+
+        b.begin(else_b);
+        let dec = b.binary(Op::Sub, Flags::NUW, x, one);
+        b.jump((join, &[dec]));
+
+        b.begin(join);
+        let res = b.param(Ty::I32);
+        b.ret(&[res]);
+        let func = b.finish_checked().unwrap();
+
+        let out = if_convert(func.view(), 8, TestHeap).unwrap();
+        let v = out.func.view();
+        assert!(verify(v).is_ok());
+        assert_eq!(out.stats.branches_converted, 1);
+        for inst in 0..v.len() {
+            if matches!(v.op(inst), Op::Add | Op::Sub) {
+                assert_eq!(
+                    Flags(at_u8(v.flags, inst)),
+                    Flags::NONE,
+                    "speculated diamond arithmetic must not retain NSW/NUW"
+                );
+            }
+        }
+
+        let cases: &[(u128, u128)] = &[
+            (1, 0),
+            (0, u128::from(i32::MAX.cast_unsigned())),
+            (1, 10),
+            (0, 10),
+        ];
+        for &(cv, xv) in cases {
+            let args = [Val::Int(cv), Val::Int(xv)];
+            let orig = eval::run_in(func.view(), &args, 10_000, TestHeap).unwrap();
+            let after = eval::run_in(v, &args, 10_000, TestHeap).unwrap();
+            assert_eq!(orig, after, "mismatch at cond={cv} x={xv}");
+            assert!(
+                matches!(after, Outcome::Returned(_)),
+                "expected clean return at cond={cv} x={xv}, got {after:?}"
+            );
         }
     }
 }

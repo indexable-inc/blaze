@@ -1233,3 +1233,133 @@ fn elides_temp_memcpy_to_memcpy_and_respects_aliasing() {
         assert_eq!(memcpys, 3, "all three memcpys must remain");
     }
 }
+
+#[test]
+fn memssa_pointer_vector_store_clobbers_upper_lane() {
+    // Storing `<2 x ptr>` at offset 0 overwrites [0, 16), clobbering a prior scalar `ptr` store
+    // at offset 8; MemorySSA must NOT forward the stale scalar pointer.
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(
+        Conv::C,
+        Variadic::No,
+        &[Param::of(Ty::PTR), Param::of(Ty::PTR)],
+        &[Param::of(Ty::PTR)],
+    );
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let a = b.param(Ty::PTR);
+    let bv = b.param(Ty::PTR);
+    let s = b.slot(16, 4, SlotKind::Named);
+    let p = b.slot_addr(s);
+    let ptr2_ty = Ty::vector(crate::Scalar::Ptr, 2).unwrap();
+    let vec_b = b.convert(Op::Splat, Flags::NONE, ptr2_ty, bv);
+    b.store(Flags::NONE, a, p, 8, MemAttrs::aligned(3));
+    b.store(Flags::NONE, vec_b, p, 0, MemAttrs::aligned(4));
+    let loaded = b.load(Ty::PTR, Flags::NONE, p, 8, MemAttrs::aligned(3));
+    b.ret(&[loaded]);
+    let func = b.finish_checked().unwrap();
+
+    let out = optimize_memssa(func.view(), TestHeap).unwrap();
+    assert!(verify::verify_in(out.func.view(), TestHeap).is_ok());
+    assert_eq!(
+        out.stats.loads_forwarded, 0,
+        "pointer-vector store at [0,16) must clobber scalar ptr at [8,16)"
+    );
+    let loads = (0..out.func.view().len()).filter(|&i| out.func.view().op(i) == Op::Load).count();
+    assert_eq!(loads, 1, "load at offset 8 must not be replaced by stale pointer `a`");
+}
+
+#[test]
+fn memssa_scalable_vector_store_clobbers_subsequent_load() {
+    // A `<vscale x 4 x i32>` store has runtime-dependent width (e.g. 32B at vscale=2) and must
+    // conservatively clobber an earlier scalar store at offset 16.
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let x = b.param(Ty::I32);
+    let one = b.iconst(Ty::I32, 1);
+    let s = b.slot(64, 4, SlotKind::Named);
+    let p = b.slot_addr(s);
+    let sve_ty = Ty::scalable(crate::Scalar::I32, 4).unwrap();
+    let sv = b.convert(Op::Splat, Flags::NONE, sve_ty, x);
+    b.store(Flags::NONE, one, p, 16, MemAttrs::aligned(2));
+    b.store(Flags::NONE, sv, p, 0, MemAttrs::aligned(4));
+    let loaded = b.load(Ty::I32, Flags::NONE, p, 16, MemAttrs::aligned(2));
+    b.ret(&[loaded]);
+    let func = b.finish_checked().unwrap();
+
+    let out = optimize_memssa(func.view(), TestHeap).unwrap();
+    assert!(verify::verify_in(out.func.view(), TestHeap).is_ok());
+    assert_eq!(
+        out.stats.loads_forwarded, 0,
+        "scalable vector store must conservatively clobber offset 16"
+    );
+    let loads = (0..out.func.view().len()).filter(|&i| out.func.view().op(i) == Op::Load).count();
+    assert_eq!(loads, 1, "load at offset 16 must remain after scalable vector store");
+}
+
+#[test]
+fn memssa_gpu_barrier_blocks_load_forwarding() {
+    // Another workgroup lane can modify `[p + 4]` across `gpu_barrier.acq_rel` (workgroup + global
+    // memory); MemorySSA must NOT forward the pre-barrier load across the barrier.
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let global_ptr = Ty::ptr_in(crate::ty::AddrSpace::Global);
+    let sig = b.sig(Conv::GpuDevice, Variadic::No, &[Param::of(global_ptr)], &[Param::of(Ty::I32)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let p = b.param(global_ptr);
+    let c1 = b.iconst(Ty::I32, 1);
+    let barrier_flags = Flags::NONE.with_ordering(crate::flags::Ordering::AcqRel);
+    let barrier_bits = crate::gpu_barrier::SCOPE_WORKGROUP | crate::gpu_barrier::MEM_GLOBAL;
+    let first = b.load(Ty::I32, Flags::NONE, p, 4, MemAttrs::aligned(2));
+    b.gpu_barrier(barrier_flags, barrier_bits);
+    b.store(Flags::NONE, c1, p, 0, MemAttrs::aligned(2));
+    b.gpu_barrier(barrier_flags, barrier_bits);
+    let second = b.load(Ty::I32, Flags::NONE, p, 4, MemAttrs::aligned(2));
+    let sum = b.binary(Op::Add, Flags::NONE, first, second);
+    b.ret(&[sum]);
+    let func = b.finish_checked().unwrap();
+
+    let out = optimize_memssa(func.view(), TestHeap).unwrap();
+    assert!(verify::verify_in(out.func.view(), TestHeap).is_ok());
+    assert_eq!(
+        out.stats.loads_forwarded, 0,
+        "gpu_barrier must invalidate cached heap loads across workgroup synchronization"
+    );
+    let loads = (0..out.func.view().len()).filter(|&i| out.func.view().op(i) == Op::Load).count();
+    assert_eq!(loads, 2, "both pre- and post-barrier loads must remain");
+}
+
+#[test]
+fn memssa_workgroup_shared_slot_does_not_forward_across_gpu_barrier() {
+    // `SlotKind::WorkgroupShared` is shared across workgroup lanes and must be treated as
+    // escaped rather than lane-private, so `gpu_barrier` invalidates prior shared-memory writes.
+    let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+    let sig = b.sig(Conv::GpuDevice, Variadic::No, &[], &[Param::of(Ty::I32)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let shared = b.slot(16, 2, SlotKind::WorkgroupShared);
+    let p = b.slot_addr_in(shared, crate::ty::AddrSpace::Shared);
+    let c7 = b.iconst(Ty::I32, 7);
+    let barrier_flags = Flags::NONE.with_ordering(crate::flags::Ordering::AcqRel);
+    let barrier_bits = crate::gpu_barrier::SCOPE_WORKGROUP | crate::gpu_barrier::MEM_SHARED;
+    b.store(Flags::NONE, c7, p, 0, MemAttrs::aligned(2));
+    b.gpu_barrier(barrier_flags, barrier_bits);
+    let loaded = b.load(Ty::I32, Flags::NONE, p, 0, MemAttrs::aligned(2));
+    b.ret(&[loaded]);
+    let func = b.finish_checked().unwrap();
+
+    let out = optimize_memssa(func.view(), TestHeap).unwrap();
+    assert!(verify::verify_in(out.func.view(), TestHeap).is_ok());
+    assert_eq!(
+        out.stats.loads_forwarded, 0,
+        "WorkgroupShared slot must not forward stores across gpu_barrier"
+    );
+    let loads = (0..out.func.view().len()).filter(|&i| out.func.view().op(i) == Op::Load).count();
+    assert_eq!(loads, 1, "post-barrier load from WorkgroupShared slot must remain");
+}
