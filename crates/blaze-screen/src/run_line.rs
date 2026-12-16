@@ -1984,6 +1984,27 @@ mod tests {
     }
 
     #[test]
+    fn long_dashboard_hint_is_shown_whole_or_omitted_with_its_separator() {
+        let mut tui = check_status(140, 10);
+        let items = [ActiveItemRef { label: "core", elapsed_ms: 0 }];
+        let groups = [ActiveGroupRef { kind: WorkKind::Blaze, items: &items, extra: 0 }];
+        tui.see(500, Step::Activity(Activity {
+            verb: "checking",
+            progress: None,
+            active: 1,
+            hint: None,
+            groups: &groups,
+        }));
+        let mut block = tui.block(0);
+        block.hint = Some("waiting for external build script to finish compiling dependency \x1b東京");
+        let (wide, _) = shown_block(block, &Terminal::PIPE);
+        assert!(wide[1].as_str().ends_with("dependency 東京"));
+        block.cols = 50;
+        let (narrow, _) = shown_block(block, &Terminal::PIPE);
+        assert!(narrow[1].as_str().ends_with("core"));
+    }
+
+    #[test]
     fn target_header_persists_across_stages_and_fits_every_width() {
         let colour = Terminal { caps: blaze_report::Caps { color: true, links: false, width: Some(100) }, ..Terminal::PIPE };
         let mut tui = RunStatus::new(RunStatusOpts { caps: caps(100), command: Command::Build });

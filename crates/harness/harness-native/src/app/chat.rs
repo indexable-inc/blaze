@@ -4530,7 +4530,7 @@ mod tests {
         let failed = StepWords::of("Couldn't run git -C /x fetch", "git -C /x fetch", true, home);
         assert_eq!((failed.verb.as_str(), failed.what.as_str()), ("Couldn't run", "git -C /x fetch"));
         // The message sent meanwhile waits over the composer, not in the transcript, until Claude takes it.
-        assert_eq!(t.queued.as_slice(), [2]);
+        assert!(t.queued.iter().copied().eq([2]));
         let (fold, cut) = (HashMap::new(), HashMap::new());
         let shown = rows(&t, Shows { fold: &fold, cut: &cut, all: false, fx: memo().cx() });
         assert!(!shown.iter().any(|(_, r)| matches!(r, Row::User(s, ..) if s == "and then land it")));

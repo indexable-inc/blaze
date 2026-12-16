@@ -1,7 +1,7 @@
 //! superopt: 2040 SOTA Closed-Loop Corpus-to-E-Graph Superoptimizer.
 //!
 //! Combines:
-//! 1. `extract`: Souper-style hot-slice harvesting from crates / `~/.blaze/corpus-mirror` + `.blzpgo`,
+//! 1. `extract`: Souper-style hot-slice harvesting from unpacked Rust sources + `.blzpgo`,
 //! 2. `cost`: Pluggable microarch & Stockfish-style quantized `i16` NNUE cost model,
 //! 3. `synth`: Hybrid Ruler observational-equivalence enumeration + STOKE MCMC + UCT-MCTS +
 //!    anti-unification (strictly deterministic via `--fuel` & `--seed`, zero wall-clock cutoffs),
@@ -38,6 +38,8 @@ const DOC: &str = r#"superopt: closed-loop deterministic corpus-to-E-Graph super
                     [--fuel <N>] [--seed <u64>] [--report-out <path>] [--json-out <path>]
     superopt selftest
 
+Use --corpus with unpacked .rs sources (including Smith slices), not a .crate archive mirror.
+Without --corpus, run, report and train-cost use the built-in seed bank.
 All search, SAT, SMT, and Lean limits are strictly deterministic resource budgets (zero wall-clock).
 "#;
 
@@ -50,6 +52,10 @@ use blaze_script::{
     json,
 };
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+#[path = "thirdparty/sources.rs"]
+mod sources;
 #[path = "superopt/admit.rs"]
 mod admit;
 #[path = "superopt/cost.rs"]
@@ -191,8 +197,10 @@ impl Input for Args {
             .ok_or_else(|| InputError(format!("unknown target `{target_str}`")))?;
         let fuel = u64::try_from(f.int("fuel", Some(DEFAULT_FUEL as i64))?)
             .map_err(|_| InputError("fuel must be non-negative".to_owned()))?;
-        let seed = u64::try_from(f.int("seed", Some(42))?)
-            .map_err(|_| InputError("seed must be non-negative".to_owned()))?;
+        let seed = match f.get("seed") {
+            Some(value) => value.as_u64().ok_or_else(|| InputError("seed must be a u64".to_owned()))?,
+            None => DEFAULT_SEED,
+        };
         let sat_conflicts = u64::try_from(f.int("sat_conflicts", Some(DEFAULT_SAT_CONFLICTS as i64))?)
             .map_err(|_| InputError("sat_conflicts must be non-negative".to_owned()))?;
         let sat_props = u64::try_from(f.int("sat_props", Some(DEFAULT_SAT_PROPS as i64))?)
@@ -336,16 +344,10 @@ fn run_closed_loop<C: cost::CostModel>(
         Some(p) => extract::load_pgo_weights(p)?,
         None => BTreeMap::new(),
     };
-    let effective_corpus = match &args.corpus {
-        Some(p) => Some(p.clone()),
-        None if !args.seed_bank => extract::default_corpus_mirror().filter(|p| p.exists()),
-        None => None,
-    };
-    let use_seed_bank = args.seed_bank || effective_corpus.is_none();
     let harvest = extract::harvest_corpus(
-        effective_corpus.as_deref(),
+        args.corpus.as_deref(),
         &pgo_weights,
-        use_seed_bank,
+        args.seed_bank || args.corpus.is_none(),
         args.max_files,
     )?;
 
@@ -425,8 +427,8 @@ fn run_closed_loop<C: cost::CostModel>(
     let mut root = json::map();
     root.put("target", json::text(args.target.as_str()));
     root.put("cost_model", json::text(cost_model.name()));
-    root.put("fuel", json::of(&(args.fuel as i64)));
-    root.put("seed", json::of(&(args.seed as i64)));
+    root.put("fuel", json::of(&args.fuel));
+    root.put("seed", json::of(&args.seed));
     root.put("harvested_unique_slices", json::of(&(harvest.slices.len() as i64)));
     root.put("synthesized_candidates", json::of(&(synthesized_count as i64)));
     root.put("shipped_zero_tcb_rules", json::of(&(admission.merged_rules.len() as i64)));
@@ -530,7 +532,7 @@ fn cmd_train_cost(args: &Args) -> Result<(), String> {
     let mut nnue = cost::TinyNnueCost::new_deterministic(args.seed);
     let report = cost::train_nnue_deterministic(&mut nnue, &samples, args.epochs, args.seed);
     if let Some(out_path) = &args.out {
-        std::fs::write(out_path, nnue.to_bytes())
+        atomic::write(out_path, &nnue.to_bytes())
             .map_err(|e| format!("write NNUE weights {}: {e}", out_path.display()))?;
     }
     let mut obj = json::map();
@@ -561,19 +563,19 @@ fn cmd_run_or_report(args: &Args) -> Result<(), String> {
     };
 
     if args.write_rules && args.command == Command::Run {
-        std::fs::write(&args.rules_path, &out.blzrules_text)
+        atomic::write(&args.rules_path, out.blzrules_text.as_bytes())
             .map_err(|e| format!("write rules {}: {e}", args.rules_path.display()))?;
     }
     if let Some(lean_out) = &args.lean_out {
-        std::fs::write(lean_out, &out.admission.generated_lean_module)
+        atomic::write(lean_out, out.admission.generated_lean_module.as_bytes())
             .map_err(|e| format!("write lean obligations {}: {e}", lean_out.display()))?;
     }
     if let Some(md_out) = &args.report_out {
-        std::fs::write(md_out, &out.markdown_report)
+        atomic::write(md_out, out.markdown_report.as_bytes())
             .map_err(|e| format!("write markdown report {}: {e}", md_out.display()))?;
     }
     if let Some(js_out) = &args.json_out {
-        std::fs::write(js_out, &out.json_report)
+        atomic::write(js_out, out.json_report.as_bytes())
             .map_err(|e| format!("write json report {}: {e}", js_out.display()))?;
     }
 
@@ -714,6 +716,10 @@ fn run_selftest() -> Result<(), String> {
 
 fn main() {
     let raw: Vec<String> = std::env::args().skip(1).collect();
+    if raw.len() == 1 && matches!(raw[0].as_str(), "--help" | "-h") {
+        print!("{DOC}");
+        exit(0);
+    }
     if raw.len() == 1 && raw[0] == "selftest" {
         if let Err(e) = run_selftest() {
             fail(SCRIPT, &e);
@@ -741,6 +747,22 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthesis_never_rounds_up_the_requested_budget() {
+        for fuel in [0, 1, 63, 64, u64::MAX] {
+            let b = synth::SynthBudget::from_total_fuel(fuel, 42);
+            assert_eq!(b.enum_fuel + b.stoke_fuel + b.mcts_fuel, fuel);
+        }
+    }
+
+    #[test]
+    fn json_and_cli_use_the_same_unsigned_seed() {
+        let args = parse_cli_args(&["{}".to_owned()]).expect("defaults");
+        assert_eq!(args.seed, Args::default().seed);
+        let explicit = parse_cli_args(&[format!("{{\"seed\":{}}}", u64::MAX)]).expect("full seed");
+        assert_eq!(explicit.seed, u64::MAX);
+    }
 
     #[test]
     fn selftest_end_to_end() {
@@ -845,7 +867,7 @@ mod tests {
 
     #[test]
     fn shipped_rules_blzrules_all_verify_and_match_lean_leaf() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+        let root = blaze_script::repo_root();
         let rules_path = root.join(DEFAULT_RULES_PATH);
         let lean_path = root.join(DEFAULT_LEAN_PATH);
         let rules = load_existing_rules(&rules_path).expect("load shipped rules.blzrules");

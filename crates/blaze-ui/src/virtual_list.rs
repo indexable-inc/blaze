@@ -13,6 +13,7 @@ use blaze_own::Vec as OwnVec;
 
 use crate::components::{ActionTag, Hidden, TreeRowState};
 use crate::error::UiError;
+use crate::types::f64_to_f32;
 use crate::ui::UiContext;
 
 /// Visible slice computed by [`VirtualList::visible_range`].
@@ -32,7 +33,7 @@ pub struct VirtualList<A: Allocator + Copy + 'static> {
     default_row_h: f32,
     /// Optional per-row heights + 1-indexed Fenwick prefix-sum tree for variable heights.
     heights: OwnVec<f32, A>,
-    fenwick: OwnVec<f32, A>,
+    fenwick: OwnVec<f64, A>,
     /// Current vertical scroll offset in CSS pixels.
     pub scroll_y: f32,
     /// Fixed pool of reusable ECS row entities (`pool.len() ≈ viewport_rows + 4`).
@@ -81,7 +82,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         };
         for i in 0..n {
             let h = list.heights.get(i).copied().unwrap_or(22.0);
-            list.fenwick_add(i + 1, h);
+            list.fenwick_add(i + 1, f64::from(h));
         }
         Ok(list)
     }
@@ -105,7 +106,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
     pub fn set_row_height(&mut self, index: usize, new_height: f32) {
         let clamped = new_height.max(8.0).min(f32::MAX);
         if let Some(slot) = self.heights.get_mut(index) {
-            let delta = clamped - *slot;
+            let delta = f64::from(clamped) - f64::from(*slot);
             if delta.abs() > 1e-4 {
                 *slot = clamped;
                 self.fenwick_add(index + 1, delta);
@@ -117,7 +118,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
     pub fn offset_of(&self, index: usize) -> f32 {
         let clamped = index.min(self.total_items);
         if self.is_variable() {
-            self.fenwick_sum(clamped)
+            f64_to_f32(self.fenwick_sum(clamped))
         } else {
             usize_to_f32(clamped) * self.default_row_h
         }
@@ -133,10 +134,14 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
             let idx = f32_floor_usize(scroll_y / self.default_row_h);
             return idx.min(self.total_items.saturating_sub(1));
         }
-        // Fenwick binary lifting in O(log N)!
+        self.variable_row_at(f64::from(scroll_y))
+    }
+
+    // Use the same precision for both binary lifting and exclusive-end comparison.
+    fn variable_row_at(&self, scroll_y: f64) -> usize {
         let n = self.heights.len();
         let mut idx: usize = 0;
-        let mut acc: f32 = 0.0;
+        let mut acc: f64 = 0.0;
         let mut bit: usize = 1;
         while (bit << 1) <= n {
             bit <<= 1;
@@ -161,23 +166,25 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         if self.total_items == 0 || !(viewport_h > 0.0) {
             return VisibleRange { first_row: 0, count: 0, first_row_y: 0.0, total_height: total_h };
         }
-        let max_scroll = (total_h - viewport_h).max(0.0);
-        let sy = self.scroll_y.max(0.0).min(max_scroll);
-        let first_row = self.row_at_offset(sy);
-        let first_y = self.offset_of(first_row);
         // Adding a row to a large absolute f32 offset can leave it unchanged.
         // Locate the exclusive end directly, even for a usize::MAX-sized list.
-        let count = if self.is_variable() {
-            let end_y = sy + viewport_h;
-            let last = self.row_at_offset(end_y);
-            let end = last + usize::from(self.offset_of(last) < end_y);
-            end.saturating_sub(first_row)
+        let (first_row, count) = if self.is_variable() {
+            let height = f64::from(viewport_h);
+            let max_scroll = (self.fenwick_sum(self.total_items) - height).max(0.0);
+            let sy = f64::from(self.scroll_y.max(0.0)).min(max_scroll);
+            let first = self.variable_row_at(sy);
+            let end_y = sy + height;
+            let last = self.variable_row_at(end_y);
+            let end = last + usize::from(self.fenwick_sum(last) < end_y);
+            (first, end.saturating_sub(first))
         } else {
-            let span = (sy - first_y).max(0.0) + viewport_h;
-            f32_floor_usize(gpu::math::ceil(span / self.default_row_h))
+            let sy = self.scroll_y.max(0.0).min((total_h - viewport_h).max(0.0));
+            let first = self.row_at_offset(sy);
+            let span = (sy - self.offset_of(first)).max(0.0) + viewport_h;
+            (first, f32_floor_usize(gpu::math::ceil(span / self.default_row_h)))
         };
         let with_over = count.max(1).saturating_add(overscan).min(self.total_items - first_row);
-        VisibleRange { first_row, count: with_over, first_row_y: first_y, total_height: total_h }
+        VisibleRange { first_row, count: with_over, first_row_y: self.offset_of(first_row), total_height: total_h }
     }
 
     /// Scroll by `delta_y` clamped cleanly to `[0, total_height - viewport_h]`.
@@ -294,7 +301,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         }
     }
 
-    fn fenwick_add(&mut self, mut i: usize, delta: f32) {
+    fn fenwick_add(&mut self, mut i: usize, delta: f64) {
         let n = self.fenwick.len();
         while i < n {
             if let Some(slot) = self.fenwick.get_mut(i) {
@@ -304,8 +311,8 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         }
     }
 
-    fn fenwick_sum(&self, mut i: usize) -> f32 {
-        let mut s = 0.0f32;
+    fn fenwick_sum(&self, mut i: usize) -> f64 {
+        let mut s = 0.0f64;
         let max_i = self.fenwick.len().saturating_sub(1);
         i = i.min(max_i);
         while i > 0 {
@@ -314,6 +321,18 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         }
         s
     }
+}
+
+#[test]
+fn variable_rows_survive_a_large_prefix_and_shrink() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let big = 268_435_456.0;
+    let mut list = VirtualList::new_variable_in(&[big, 8.0, 8.0, 8.0, 8.0], alloc).expect("list");
+    list.scroll_y = big;
+    let visible = list.visible_range(16.0, 0);
+    assert_eq!((visible.first_row, visible.count), (1, 2));
+    list.set_row_height(0, 8.0);
+    assert_eq!(list.total_height(), 40.0);
 }
 
 #[inline]

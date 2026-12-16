@@ -5,12 +5,11 @@
 //! A picture renders again only when its uniforms change (its pose, its look, its size), so a still Kip costs one quad a
 //! frame and nothing when nothing else draws. The renders go in a command buffer of their own on the frame's queue,
 //! committed just before the frame's, so the frame samples them finished (Metal orders tracked textures on one queue).
-use crate::gpu::PIXEL_FORMAT;
+use crate::gpu::{Buf, Dev, PIXEL_FORMAT, Pso, ShaderError, ShaderWhy, Tex, entry, library, slot_index};
 use crate::pack::Frame;
 use harness_native_kip::MascotQuad;
 use harness_native_kip::model::Vertex;
 use bytemuck::{Pod, Zeroable};
-use crate::gpu::{ShaderError, ShaderWhy, entry, library};
 use harness_native_shaders::mascot as shaders;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -23,18 +22,13 @@ const SAMPLES: usize = 4;
 /// Frames a mascot may go undrawn before its picture is let go.
 const FORGET: u64 = 300;
 
-type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
-type Tex = Retained<ProtocolObject<dyn MTLTexture>>;
-type Buf = Retained<ProtocolObject<dyn MTLBuffer>>;
-type Pso = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
-
 /// `MascotQuad` in `harness-native-shaders::mascot`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-struct QuadParams {
-    rect: [f32; 4],
-    shape: [f32; 4],
-    color: [f32; 4],
+pub(crate) struct QuadParams {
+    pub(crate) rect: [f32; 4],
+    pub(crate) shape: [f32; 4],
+    pub(crate) color: [f32; 4],
 }
 
 struct Picture {
@@ -42,7 +36,7 @@ struct Picture {
     msaa: Tex,
     depth: Tex,
     /// What it holds, once rendered.
-    shown: Option<harness_native_kip::Uniforms>,
+    shown: Option<(u64, harness_native_kip::Uniforms)>,
     seen: u64,
 }
 
@@ -57,10 +51,6 @@ pub struct Mascots {
     meshes: HashMap<u64, (Buf, usize)>,
     pictures: HashMap<u64, Picture>,
     serial: u64,
-}
-
-const fn slot_index(index: u32) -> usize {
-    index as usize
 }
 
 fn bytes<T: Pod>(v: &T) -> (NonNull<core::ffi::c_void>, usize) {
@@ -172,7 +162,8 @@ impl Mascots {
             }
             let Some(p) = self.pictures.get_mut(&q.id) else { continue };
             p.seen = serial;
-            if p.shown == Some(q.uniforms) {
+            let requested = (q.mesh_key, q.uniforms);
+            if p.shown.as_ref() == Some(&requested) {
                 continue;
             }
             let Some((verts, count)) = self.mesh_of(q) else { continue };
@@ -206,7 +197,7 @@ impl Mascots {
                 enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, count);
             }
             enc.endEncoding();
-            p.shown = Some(q.uniforms);
+            p.shown = Some(requested);
         }
         self.pictures.retain(|_, p| serial - p.seen < FORGET);
         if let Some(cb) = cmd {
@@ -218,7 +209,13 @@ impl Mascots {
     pub fn draw(&self, enc: &ProtocolObject<dyn MTLRenderCommandEncoder>, frame: &Frame, quads: &[MascotQuad]) {
         let mut bound = false;
         for q in quads {
-            let Some(p) = self.pictures.get(&q.id).filter(|p| p.shown.is_some()) else { continue };
+            // A failed resize, upload or render can leave the previous picture in this slot.
+            let Some(p) = self.pictures.get(&q.id) else { continue };
+            if p.shown.as_ref() != Some(&(q.mesh_key, q.uniforms))
+                || (p.tex.width(), p.tex.height()) != (q.pixels[0] as usize, q.pixels[1] as usize)
+            {
+                continue;
+            }
             if !bound {
                 enc.setRenderPipelineState(&self.composite);
                 let (ptr, len) = bytes(frame);

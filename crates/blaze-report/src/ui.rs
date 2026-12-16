@@ -14,7 +14,40 @@
 use core::fmt::{self, Write as _};
 
 use crate::palette::{Depth, Ground, Token, sgr};
-use crate::render::Caps;
+use crate::render::{Caps, safe};
+
+/// Wrapping accepts already styled lines. Preserve numeric SGR and complete OSC 8
+/// links only. Plain fields go directly through safe() before they are styled.
+fn decorated(text: &str, links: bool) -> std::borrow::Cow<'_, str> {
+    use crate::frame::text::{chunks, is_sgr, needs_escape};
+    if !text.contains('\x1b') {
+        return safe(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut styled = false;
+    let mut linked = false;
+    for part in chunks(text) {
+        let link = links && part.strip_prefix("\x1b]8;")
+            .and_then(|s| s.strip_suffix("\x1b\\").or_else(|| s.strip_suffix('\x07')))
+            .is_some_and(|s| s.contains(';') && !s.contains(needs_escape));
+        if link {
+            linked = !matches!(part, "\x1b]8;;\x1b\\" | "\x1b]8;;\x07");
+            out.push_str(part);
+        } else if is_sgr(part) {
+            styled = !matches!(part, "\x1b[m" | "\x1b[0m");
+            out.push_str(part);
+        } else {
+            out.push_str(&safe(part));
+        }
+    }
+    if styled {
+        out.push_str("\x1b[0m");
+    }
+    if linked {
+        out.push_str("\x1b]8;;\x1b\\");
+    }
+    std::borrow::Cow::Owned(out)
+}
 
 /// Formats a byte count cleanly with binary IEC units (`B`, `KiB`, `MiB`, `GiB`, `TiB`).
 pub fn fmt_bytes(bytes: u64) -> String {
@@ -117,6 +150,8 @@ fn wrap_in(text: &str, max_cols: usize, first_prefix: &str, hang_prefix: &str) -
     if max_cols == 0 {
         return String::new();
     }
+    let first_prefix = &*decorated(first_prefix, true);
+    let hang_prefix = &*decorated(hang_prefix, true);
     let mut out = String::with_capacity(text.len() + 32);
     let hang_width = columns(hang_prefix);
     let (hang_prefix, rest) = if hang_width >= max_cols {
@@ -150,7 +185,7 @@ fn wrap_in(text: &str, max_cols: usize, first_prefix: &str, hang_prefix: &str) -
     } else {
         text
     };
-    styled_rows(text, first, rest, |line, _| {
+    styled_rows(&decorated(text, true), first, rest, |line, _| {
         if initial {
             out.push_str(first_prefix);
             initial = false;
@@ -184,9 +219,10 @@ impl Theme {
 
     /// Wraps `text` in the ANSI SGR sequence for `token`, or returns plain `text` when `Depth::None`.
     pub fn paint(&self, token: Token, text: &str) -> String {
+        let text = safe(text);
         let code = sgr(token, self.depth, self.ground);
         if code.is_empty() {
-            String::from(text)
+            text.into_owned()
         } else {
             format!("\x1b[{code}m{text}\x1b[0m")
         }
@@ -195,8 +231,8 @@ impl Theme {
     /// Renders a clean compact notice line with semantic badge + word-wrapped body.
     pub fn notice(&self, badge: &str, token: Token, body: &str) -> String {
         let prefix = format!("  {}  ", self.paint(token, badge));
-        let hang = " ".repeat(2 + visible_width(badge) + 2);
-        wrap_words(body, self.width, &prefix, &hang)
+        let hang = " ".repeat(visible_width(&prefix));
+        wrap_words(&safe(body), self.width, &prefix, &hang)
     }
 
     /// Renders a collapsible group of related items (e.g., stale cache stores) as one scannable
@@ -215,7 +251,7 @@ impl Theme {
         out.push('\n');
 
         // A single overlong path must not add its length in spaces to every other row.
-        let max_left = items.iter().map(|(l, _)| visible_width(l))
+        let max_left = items.iter().map(|(l, _)| visible_width(&safe(l)))
             .filter(|&cols| cols <= self.width.saturating_sub(6)).max().unwrap_or(0);
         let gutter = self.paint(Token::Dim, "│");
         for (idx, (left, right)) in items.iter().enumerate() {
@@ -224,7 +260,7 @@ impl Theme {
             } else {
                 gutter.clone()
             };
-            let pad = max_left.saturating_sub(visible_width(left));
+            let pad = max_left.saturating_sub(visible_width(&safe(left)));
             let _ = write!(
                 out,
                 "  {branch} {}{}  {}\n",
@@ -237,7 +273,7 @@ impl Theme {
             let corner = self.paint(Token::Dim, "└");
             let first = format!("  {corner} ");
             let hang = "    ";
-            out.push_str(&wrap_words(hint, self.width, &first, hang));
+            out.push_str(&wrap_words(&safe(hint), self.width, &first, hang));
             out.push('\n');
         }
         out
@@ -283,6 +319,10 @@ impl Theme {
         format!("  {}", parts.join(&sep))
     }
 
+    fn cell<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.depth == Depth::None { safe(text) } else { decorated(text, false) }
+    }
+
     /// Renders an auto-aligned multi-column table (headers + rows), respecting ANSI widths.
     pub fn table(&self, headers: &[&str], rows: &[Vec<String>], right_align: &[bool]) -> String {
         let cols = headers.len();
@@ -291,11 +331,11 @@ impl Theme {
         }
         let mut widths = vec![0usize; cols];
         for (c, h) in headers.iter().enumerate() {
-            widths[c] = visible_width(h).min(self.width);
+            widths[c] = visible_width(&safe(h)).min(self.width);
         }
         for row in rows {
             for (c, cell) in row.iter().take(cols).enumerate() {
-                let width = visible_width(cell);
+                let width = visible_width(&self.cell(cell));
                 // Keep outliers whole without padding every row to their size.
                 if width <= self.width {
                     widths[c] = widths[c].max(width);
@@ -308,7 +348,7 @@ impl Theme {
             if c > 0 {
                 out.push_str("  ");
             }
-            let pad = widths[c].saturating_sub(visible_width(h));
+            let pad = widths[c].saturating_sub(visible_width(&safe(h)));
             if right_align.get(c).copied().unwrap_or(false) {
                 out.push_str(&" ".repeat(pad));
                 out.push_str(&self.paint(Token::Dim, h));
@@ -326,7 +366,7 @@ impl Theme {
                 if c > 0 {
                     out.push_str("  ");
                 }
-                let cell = row.get(c).map(String::as_str).unwrap_or("");
+                let cell = &*self.cell(row.get(c).map(String::as_str).unwrap_or(""));
                 let pad = widths[c].saturating_sub(visible_width(cell));
                 if right_align.get(c).copied().unwrap_or(false) {
                     out.push_str(&" ".repeat(pad));

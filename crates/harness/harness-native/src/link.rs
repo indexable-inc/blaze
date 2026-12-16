@@ -220,25 +220,35 @@ fn text_of<'v>(v: &'v proto::Value, k: &str) -> &'v str {
     v.get(k).and_then(proto::Value::as_str).unwrap_or("")
 }
 
-/// The newest runs (`before`, `q` as `runs` takes them): the record's `runs` list (an empty one when it has none).
-fn runs(limit: usize, before: Option<u64>, q: Option<&str>, a: H) -> std::io::Result<Result<proto::Value, String>> {
-    Ok(record(Request::Runs(RunReq::Runs { session: None, limit: Some(limit), before, q: opt_text(q, a) }), a)?.map(|v| {
-        match v.into_map().and_then(|mut m| m.remove("runs")).filter(|r| r.as_list().is_some()) {
-            Some(list) => list,
-            None => proto::Value::List(proto::List::new_in(a)),
+/// Only an explicit list can establish the end of history. Each row must advance the descending cursor.
+fn runs(limit: usize, before: Option<u64>, q: Option<&str>, a: H) -> Result<Msg, String> {
+    let request = Request::Runs(RunReq::Runs { session: None, limit: Some(limit), before, q: opt_text(q, a) });
+    let reply = record(request, a).map_err(|e| e.to_string())??;
+    let rows = reply.into_map().and_then(|mut m| m.remove("runs"))
+        .ok_or_else(|| "harnessd reply is missing runs".to_owned())?;
+    let list = rows.as_list().ok_or_else(|| "harnessd runs is not a list".to_owned())?;
+    if list.len() > limit {
+        return Err(format!("harnessd returned {} runs for limit {limit}", list.len()));
+    }
+    let mut cursor = before;
+    for (i, row) in list.iter().enumerate() {
+        let n = harness_native_model::run_number(row)
+            .ok_or_else(|| format!("harnessd runs[{i}] has an invalid run id"))?;
+        if cursor.is_some_and(|b| n >= b) {
+            return Err(format!("harnessd runs[{i}] r{n} did not advance the cursor"));
         }
-    }))
+        cursor = Some(n);
+    }
+    let answer = match (before, q) {
+        (Some(_), _) => Answer::RunsPage { full: list.len() == limit },
+        (None, Some(_)) => Answer::RunsFound,
+        (None, None) => Answer::Runs,
+    };
+    rows_msg(answer, rows)
 }
 
-/// `rows` as the model's message for `answer`; a list by construction, so the model's refusal is only said.
-fn rows_msg(answer: Answer, rows: proto::Value) -> Option<Msg> {
-    match Msg::rows(answer, rows) {
-        Ok(m) => Some(m),
-        Err(e) => {
-            eprintln!("harness-native: {}", blaze_text::Shown(&e));
-            None
-        }
-    }
+fn rows_msg(answer: Answer, rows: proto::Value) -> Result<Msg, String> {
+    Msg::rows(answer, rows).map_err(|e| format!("{}", blaze_text::Shown(&e)))
 }
 
 /// The `harness` binary to start the daemon with: `$HARNESS_BIN` (as `config` read it), else the `harness` next to this
@@ -478,17 +488,13 @@ impl Link {
                             for s in sessions.iter() {
                                 rows.push(blaze_data::ToValue::to_value(s, a));
                             }
-                            if let Some(m) = rows_msg(Answer::List, proto::Value::List(rows)) {
-                                tx.send(m);
+                            match rows_msg(Answer::List, proto::Value::List(rows)) {
+                                Ok(m) => tx.send(m),
+                                Err(e) => eprintln!("harness-native: list: {e}"),
                             }
                             // The recent shell runs, beside the sessions they ran in.
                             match runs(RUNS, None, None, a) {
-                                Ok(Ok(r)) => {
-                                    if let Some(m) = rows_msg(Answer::Runs, r) {
-                                        tx.send(m);
-                                    }
-                                }
-                                Ok(Err(e)) => eprintln!("harness-native: runs: {e}"),
+                                Ok(m) => tx.send(m),
                                 Err(e) => eprintln!("harness-native: runs: {e}"),
                             }
                             LinkState::Up
@@ -1039,20 +1045,12 @@ impl Link {
     pub fn runs_page(&self, before: u64) {
         let (a, tx, wake) = (self.alloc, self.tx.clone(), self.wake.clone());
         std::thread::spawn(move || {
-            let runs = match runs(PAGE, Some(before), None, a) {
-                Ok(Ok(r)) => r,
-                Ok(Err(e)) => {
-                    eprintln!("harness-native: runs before r{before}: {e}");
-                    proto::Value::List(proto::List::new_in(a))
-                }
+            match runs(PAGE, Some(before), None, a) {
+                Ok(m) => tx.send(m),
                 Err(e) => {
                     eprintln!("harness-native: runs before r{before}: {e}");
-                    proto::Value::List(proto::List::new_in(a))
+                    tx.send(Msg::RunsPageFailed { before });
                 }
-            };
-            let full = runs.as_list().is_some_and(|l| l.len() >= PAGE);
-            if let Some(m) = rows_msg(Answer::RunsPage { full }, runs) {
-                tx.send(m);
             }
             wake();
         });
@@ -1063,13 +1061,10 @@ impl Link {
     pub fn runs_search(&self, q: &str) {
         let (a, tx, wake, q) = (self.alloc, self.tx.clone(), self.wake.clone(), q.to_owned());
         std::thread::spawn(move || match runs(PAGE, None, Some(&q), a) {
-            Ok(Ok(r)) => {
-                if let Some(m) = rows_msg(Answer::RunsFound, r) {
-                    tx.send(m);
-                }
+            Ok(m) => {
+                tx.send(m);
                 wake();
             }
-            Ok(Err(e)) => eprintln!("harness-native: runs matching {q:?}: {e}"),
             Err(e) => eprintln!("harness-native: runs matching {q:?}: {e}"),
         });
     }

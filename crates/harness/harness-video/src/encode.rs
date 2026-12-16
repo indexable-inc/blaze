@@ -15,7 +15,7 @@
 //! not) and the bounded waits on it (`recv_timeout`), the callback's boxed `Sender`, the pending samples' `VecDeque` and
 //! the soundtrack's `Vec` (harness-native-blaze's `soundtrack` gives a std `Vec`; the encoder takes no allocator yet: the
 //! next step is `EncoderOpts { alloc, .. }` from `main`'s heap). The writer's stall is timed and waited out on `main`'s
-//! `Clock` grant; the old file is removed by `main` through its `Fs` grant before the writer is made.
+//! `Clock` grant. The caller publishes the staged file through its `Fs` grant after the writer finishes.
 use core::ffi::c_void;
 use core::ptr::NonNull;
 use core::time::Duration;
@@ -367,8 +367,6 @@ pub struct Encoder {
     received: u32,
     /// Where the video appended so far ends, seconds.
     video_end: f64,
-    /// Every frame is sent and the encoder completed them all.
-    done: bool,
     /// `main`'s clock: the writer's stalls are timed and waited out on it.
     clock: Clock,
 }
@@ -399,7 +397,7 @@ fn mastering_display() -> [u8; 24] {
 
 impl Encoder {
     /// A hardware HEVC Main 10 session for `w x h` frames at `fps`, writing the host path `path` (nothing may be there:
-    /// the caller removes an old file), with `sound` (interleaved stereo at its rate) as the ALAC track, or no audio
+    /// the caller supplies a fresh staging directory), with `sound` (interleaved stereo at its rate) as the ALAC track, or no audio
     /// track. `clock` times and waits out the writer's stalls.
     pub fn new(
         dev: &Dev,
@@ -519,7 +517,6 @@ impl Encoder {
                     sent: 0,
                     received: 0,
                     video_end: 0.0,
-                    done: false,
                     clock,
                 })
             }
@@ -721,29 +718,29 @@ impl Encoder {
     /// Append what can be: compressed frames as they come, audio up to [`AUDIO_LEAD`] past them (all of it once the
     /// video is done). Apply backpressure at [`IN_FLIGHT`] queued samples even before the final drain. Otherwise
     /// a stalled writer can retain the entire movie while the encoder keeps returning frames.
-    fn pump(&mut self, cx: &Cx, wait: bool) -> Result<(), EncodeError> {
+    fn pump(&mut self, cx: &Cx, final_drain: bool) -> Result<(), EncodeError> {
+        while let Ok(m) = self.rx.try_recv() {
+            self.take(m)?;
+        }
+        if self.video.is_none() {
+            if self.pending.is_empty() {
+                return if final_drain { Err(EncodeError::NoFrames) } else { Ok(()) };
+            }
+            self.start()?;
+        }
         let mut stalled = self.clock.now();
         loop {
-            while let Ok(m) = self.rx.try_recv() {
-                self.take(m)?;
-            }
-            if self.video.is_none() {
-                if self.pending.is_empty() {
-                    if !wait {
-                        return Ok(());
-                    }
-                    return Err(EncodeError::NoFrames);
-                }
-                self.start()?;
-            }
             let mut moved = false;
-            let video = self.video.as_ref().ok_or(EncodeError::NoVideoInput)?;
-            // SAFETY: AVAssetWriterInput's readiness getter and append, with live sample buffers in decode order; the
-            // writer is writing (started above).
-            while !self.pending.is_empty() && unsafe { video.isReadyForMoreMediaData() } {
+            while !self.pending.is_empty() {
+                let video = self.video.as_ref().ok_or(EncodeError::NoVideoInput)?;
+                // SAFETY: the input belongs to the writer started above.
+                if !unsafe { video.isReadyForMoreMediaData() } {
+                    break;
+                }
                 let Some(s) = self.pending.pop_front() else { break };
-                // SAFETY: a live sample buffer.
+                // SAFETY: a live sample buffer in decode order.
                 let pts = unsafe { s.0.presentation_time_stamp() };
+                // SAFETY: the input is ready and the sample is retained through the append.
                 if !unsafe { video.appendSampleBuffer(&s.0) } {
                     // SAFETY: AVAssetWriter's error getter.
                     return Err(EncodeError::VideoAppend(unsafe { self.writer.error() }));
@@ -753,8 +750,16 @@ impl Encoder {
                 self.video_end = self.video_end.max(end);
                 moved = true;
             }
-            let video_done = self.done && self.pending.is_empty();
-            let mut audio_left = false;
+            // Finish each input independently. AVAssetWriter can withhold readiness
+            // on one track while waiting for the other track's next sample.
+            let video_done = final_drain && self.pending.is_empty();
+            if video_done {
+                if let Some(video) = self.video.take() {
+                    // SAFETY: the writer started, all callbacks returned and every sample was appended.
+                    unsafe { video.markAsFinished() };
+                    moved = true;
+                }
+            }
             if let Some(a) = &mut self.audio {
                 let input = a.input.as_ref().ok_or(EncodeError::NoAudioInput)?;
                 let limit = if video_done { f64::INFINITY } else { self.video_end + AUDIO_LEAD };
@@ -771,9 +776,15 @@ impl Encoder {
                     a.at = end;
                     moved = true;
                 }
-                audio_left = a.at < a.frames.len();
+                if a.at == a.frames.len() {
+                    // SAFETY: the writer started and there are no more samples for this input.
+                    unsafe { input.markAsFinished() };
+                    self.audio = None;
+                    moved = true;
+                }
             }
-            if !wait && self.pending.len() < IN_FLIGHT as usize {
+            let audio_left = self.audio.is_some();
+            if !final_drain && self.pending.len() < IN_FLIGHT as usize {
                 return Ok(());
             }
             if video_done && !audio_left {
@@ -802,20 +813,13 @@ impl Encoder {
         if self.received != self.sent {
             return Err(EncodeError::CountMismatch { sent: self.sent, received: self.received });
         }
-        self.done = true;
         self.pump(cx, true)?;
-        let video = self.video.as_ref().ok_or(EncodeError::NoVideoInput)?;
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let handler = RcBlock::new(move || {
             let _ = tx.send(());
         });
-        // SAFETY: every append has returned; markAsFinished on each input, then the documented asynchronous finish, whose
-        // handler (a Send closure over a Sender) may run on any queue.
+        // SAFETY: the final drain finished both inputs. The completion handler owns a Sender and can run on any queue.
         unsafe {
-            video.markAsFinished();
-            if let Some(input) = self.audio.as_ref().and_then(|a| a.input.as_ref()) {
-                input.markAsFinished();
-            }
             self.writer.finishWritingWithCompletionHandler(&handler);
         }
         // A timeout and a handler dropped unrun are the same failure: the writer did not say it finished.
@@ -833,9 +837,13 @@ impl Drop for Encoder {
     fn drop(&mut self) {
         // SAFETY: invalidating stops every callback (it waits for any in progress), so the callback's Sender is freed only
         // after the last use; `tx` came from Box::into_raw and is freed once, here.
+        // Only this owner appends samples, so cancellation cannot race an append.
         unsafe {
             self.session.invalidate();
             drop(Box::from_raw(self.tx));
+            if self.writer.status() == AVAssetWriterStatus::Writing {
+                self.writer.cancelWriting();
+            }
         }
     }
 }

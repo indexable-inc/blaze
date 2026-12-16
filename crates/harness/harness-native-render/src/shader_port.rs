@@ -24,6 +24,7 @@ macro_rules! same_layout {
 #[test]
 fn port_structs_are_packs() {
     same_layout!(pack::Frame, port::Frame, [view, scale, time, dark, live, textfx, tune, slug, place]);
+    same_layout!(crate::kip::QuadParams, harness_native_shaders::mascot::MascotQuad, [rect, shape, color]);
     same_layout!(pack::PanelInst, port::PanelInst, [rect, fill_d, fill_l, edge_d, edge_l, shape, fx, fx2, lens, fx3, clip, clipx]);
     same_layout!(pack::LineInst, port::LineInst, [seg, around, col_d, col_l, shape, clip, clipx]);
     same_layout!(pack::PathInst, port::PathInst, [rect, col_d, col_l, shape, clip, clipx]);

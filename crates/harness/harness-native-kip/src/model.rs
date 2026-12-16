@@ -366,18 +366,24 @@ impl Model {
 }
 
 /// `#rrggbb` as sRGB 0 to 1.
-fn hex_colour(s: &str) -> Option<[f32; 3]> {
-    let h = s.strip_prefix('#')?;
-    if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
+pub fn hex_colour(s: &str) -> Option<[f32; 3]> {
+    match bstd::hex::decode_array::<3>(s.strip_prefix('#')?.as_bytes()) {
+        Ok(rgb) => Some(rgb.map(|b| f32::from(b) / 255.0)),
+        Err(_) => None,
     }
-    let byte = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok().map(|b| f32::from(b) / 255.0);
-    Some([byte(0)?, byte(2)?, byte(4)?])
 }
 
 #[cfg(test)]
 mod tests {
     use super::{Model, VoxelsError, VoxelsWhat};
+
+    #[test]
+    fn hex_colour_requires_six_digits_after_the_hash() {
+        assert_eq!(super::hex_colour("#00aAFf"), Some([0.0, 170.0 / 255.0, 1.0]));
+        for bad in ["00aAFf", "#0af", "#00aaffff", "#+100ff", "#00éff", "#00000g"] {
+            assert_eq!(super::hex_colour(bad), None, "{bad}");
+        }
+    }
 
     fn assert_said(e: VoxelsError<'_>, expected: &str) {
         let mut out = blaze_own::FixedString::<128>::new();

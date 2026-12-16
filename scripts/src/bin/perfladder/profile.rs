@@ -317,32 +317,43 @@ pub(super) struct KpiRow {
     pub(super) ts_epoch_s: u64,
 }
 
-pub(super) fn now_epoch_s() -> u64 {
+pub(super) fn now_epoch_s() -> Result<u64, String> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+        .map(|d| d.as_secs())
+        .map_err(|err| format!("KPI clock before Unix epoch: {err}"))
 }
 
-pub(super) fn append_kpi_tab_text(existing: &str, rows: &[KpiRow]) -> String {
+// blaze_repl::runs::parse_kpis_table derives the extra stratum column at read time.
+const KPI_HEADER: &str = "[[revision_id crate cold_ms warm_ms inc_ms rss_mb binary_bytes fsyncs inlines parallelism brier_score cores cpu_load_milli warm_vs_cold thermal ts_epoch_s];";
+
+pub(super) fn append_kpi_tab_text(existing: &str, rows: &[KpiRow]) -> Result<String, String> {
     if rows.is_empty() {
-        return existing.to_owned();
+        return Ok(existing.to_owned());
     }
     let mut formatted = String::new();
     for r in rows {
+        if ![r.cold_ms, r.warm_ms, r.inc_ms, r.rss_mb, r.parallelism, r.brier_score]
+            .iter().all(|x| x.is_finite())
+            || [r.binary_bytes, r.fsyncs, r.inlines, r.ts_epoch_s]
+                .iter().any(|&x| x > i64::MAX as u64)
+        {
+            return Err(format!("invalid KPI measurement for {}", r.crate_name));
+        }
         drop(write!(
             formatted,
             "\n  [{} {} {:.2} {:.2} {:.2} {:.2} {} {} {} {:.2} {:.4} {} {} {} {} {}]",
             tab_atom(&r.revision_id),
             tab_atom(&r.crate_name),
-            finite_or(r.cold_ms, 0.0),
-            finite_or(r.warm_ms, 0.0),
-            finite_or(r.inc_ms, 0.0),
-            finite_or(r.rss_mb, 0.0),
+            r.cold_ms,
+            r.warm_ms,
+            r.inc_ms,
+            r.rss_mb,
             r.binary_bytes,
             r.fsyncs,
             r.inlines,
-            finite_or(r.parallelism, 0.0),
-            finite_or(r.brier_score, 0.0),
+            r.parallelism,
+            r.brier_score,
             r.cores,
             r.cpu_load_milli,
             tab_atom(&r.warm_vs_cold),
@@ -352,28 +363,54 @@ pub(super) fn append_kpi_tab_text(existing: &str, rows: &[KpiRow]) -> String {
     }
 
     let trimmed = existing.trim_end();
-    if let Some(prefix) = trimmed.strip_suffix("]]") {
-        let mut out = String::with_capacity(prefix.len() + formatted.len() + 4);
-        out.push_str(prefix);
-        out.push(']');
-        out.push_str(&formatted);
-        out.push_str("]\n");
-        out
-    } else if !trimmed.is_empty() && trimmed.contains("[[revision_id") {
-        let mut out = String::with_capacity(trimmed.len() + formatted.len() + 4);
-        out.push_str(trimmed.trim_end_matches(']'));
-        out.push_str(&formatted);
-        out.push_str("]\n");
-        out
+    let mut out = if trimmed.is_empty() {
+        format!("# Committed repo KPI baseline ledger (`tools/orc/kpis.tab`).\n{KPI_HEADER}")
     } else {
-        let mut out = String::from(
-            "# Committed repo KPI baseline ledger (`tools/orc/kpis.tab`).\n\
-             [[revision_id crate cold_ms warm_ms inc_ms rss_mb binary_bytes fsyncs inlines parallelism brier_score cores cpu_load_milli warm_vs_cold thermal ts_epoch_s];",
-        );
-        out.push_str(&formatted);
-        out.push_str("]\n");
-        out
-    }
+        let prefix = trimmed.strip_suffix(']').ok_or("missing closing KPI table bracket")?;
+        let mut table = prefix.trim_start();
+        while table.starts_with('#') {
+            table = table.split_once('\n').ok_or("missing KPI header")?.1.trim_start();
+        }
+        let mut body = table.strip_prefix(KPI_HEADER).ok_or("unexpected KPI column schema")?.trim();
+        while !body.is_empty() {
+            body = body.strip_prefix('[').ok_or("expected KPI row")?.trim_start();
+            for column in 0..16 {
+                if column > 0 {
+                    let next = body.trim_start();
+                    if next.len() == body.len() {
+                        return Err("missing KPI field separator".to_owned());
+                    }
+                    body = next;
+                }
+                if let Some(quoted) = body.strip_prefix('"') {
+                    let mut chars = quoted.chars();
+                    loop {
+                        match chars.next() {
+                            Some('"') => break,
+                            Some('\\') => {
+                                chars.next().ok_or("incomplete KPI escape")?;
+                            }
+                            Some(_) => {}
+                            None => return Err("unterminated KPI string".to_owned()),
+                        }
+                    }
+                    body = chars.as_str();
+                } else {
+                    let end = body.find(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | '"' | ';' | '#'))
+                        .ok_or("incomplete KPI row")?;
+                    if end == 0 {
+                        return Err("missing KPI field".to_owned());
+                    }
+                    body = &body[end..];
+                }
+            }
+            body = body.trim_start().strip_prefix(']').ok_or("expected end of KPI row")?.trim_start();
+        }
+        prefix.trim_end().to_owned()
+    };
+    out.push_str(&formatted);
+    out.push_str("]\n");
+    Ok(out)
 }
 
 pub(super) fn record_kpis_to_file(path: &Path, rows: &[KpiRow]) -> Result<(), String> {
@@ -389,12 +426,8 @@ pub(super) fn record_kpis_to_file(path: &Path, rows: &[KpiRow]) -> Result<(), St
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(err) => return Err(format!("read {}: {err}", path.display())),
     };
-    if !existing.trim().is_empty()
-        && !(existing.contains("[[revision_id") && existing.trim_end().ends_with("]]"))
-    {
-        return Err(format!("refusing to overwrite malformed KPI ledger {}", path.display()));
-    }
-    let next = append_kpi_tab_text(&existing, rows);
+    let next = append_kpi_tab_text(&existing, rows)
+        .map_err(|err| format!("append {}: {err}", path.display()))?;
     super::atomic::write(path, next.as_bytes()).map_err(|err| format!("write {}: {err}", path.display()))
 }
 
@@ -433,6 +466,7 @@ pub(super) fn tab_quoted(raw: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
+            c if c < ' ' => drop(write!(out, "\\u{:04x}", u32::from(c))),
             _ => out.push(ch),
         }
     }

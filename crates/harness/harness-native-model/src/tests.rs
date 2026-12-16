@@ -14,6 +14,15 @@ fn read(text: &str) -> Record {
 }
 
 #[test]
+fn run_cursor_requires_a_canonical_positive_id() {
+    assert!(crate::run_number(&read(RUN)) == Some(12));
+    for row in [r#"{}"#, r#"{"id":12}"#, r#"{"id":"r0"}"#, r#"{"id":"r01"}"#,
+                r#"{"id":"r+1"}"#, r#"{"id":"r18446744073709551616"}"#] {
+        assert!(crate::run_number(&read(row)).is_none(), "{row}");
+    }
+}
+
+#[test]
 fn session_names_from_the_wire_shape() {
     let alloc = blaze_own::testing::heap().alloc();
     assert!(session_name(&read(CHAT), alloc).as_str() == crate::UNTITLED_CHAT, "a chat with nothing asked is untitled");

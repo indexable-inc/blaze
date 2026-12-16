@@ -97,6 +97,80 @@ fn standard_motions_operators_text_objects_undo_and_dot_repeat() {
     let mut v2 = VimMachine::new(VimOpts::default(), alloc);
     feed_str(&mut v2, &mut b2, &BuiltinObjects, "ciwONE\x1bw.");
     assert_eq!(b2.as_str(), "ONE ONE gamma");
+    assert!(v2.undo(&mut b2));
+    assert_eq!(b2.as_str(), "ONE beta gamma");
+}
+
+#[test]
+fn host_only_insert_cannot_replay_just_the_change_deletion() {
+    let alloc = test_alloc();
+    let mut buf = OwnedBuf::from_str_in("one two", alloc);
+    let mut vim = VimMachine::new(VimOpts::default(), alloc);
+    feed_str(&mut vim, &mut buf, &ShellObjects, "ciw");
+    buf.replace_range(0, 0, "猫");
+    vim.set_cursor(buf.text(), "猫".len());
+    feed_str(&mut vim, &mut buf, &ShellObjects, "\x1bw.");
+    assert_eq!(buf.text(), "猫 two");
+}
+
+#[test]
+fn dot_skips_backspace_that_did_nothing_at_buffer_start() {
+    let alloc = test_alloc();
+    let mut buf = OwnedBuf::from_str_in("one two", alloc);
+    let mut vim = VimMachine::new(VimOpts::default(), alloc);
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "ciw");
+    vim.feed(KeyEvent::key(KeyCode::Backspace), &mut buf, &BuiltinObjects);
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "X\x1bw.");
+    assert_eq!(buf.text(), "X X");
+}
+
+#[test]
+fn counted_replace_preserves_short_line_and_undo_history() {
+    let alloc = test_alloc();
+    let mut buf = OwnedBuf::from_str_in("猫\nabc", alloc);
+    let mut vim = VimMachine::new(VimOpts::default(), alloc);
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "2rX");
+    assert_eq!(buf.text(), "猫\nabc");
+    assert!(!vim.undo(&mut buf));
+}
+
+#[test]
+fn modified_keys_and_unicode_case_changes_preserve_motion_target() {
+    let alloc = test_alloc();
+    let mut buf = OwnedBuf::from_str_in("Kabc", alloc);
+    let mut vim = VimMachine::new(VimOpts { max_undo: 0, ..VimOpts::default() }, alloc);
+    let mut alt_x = KeyEvent::char('x');
+    alt_x.mods.alt = true;
+    assert_eq!(vim.feed(alt_x, &mut buf, &BuiltinObjects), crate::Outcome::PassThrough);
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "~v");
+    vim.feed(KeyEvent::ctrl('d'), &mut buf, &BuiltinObjects);
+    assert_eq!(buf.text(), "kabc");
+    assert_eq!(vim.cursor(), 1);
+    assert!(!vim.undo(&mut buf));
+}
+
+#[test]
+fn modified_motion_cancels_delete_and_extreme_paste_is_atomic() {
+    let alloc = test_alloc();
+    let mut buf = OwnedBuf::from_str_in("abc", alloc);
+    let opts = VimOpts { max_count: usize::MAX, ..VimOpts::default() };
+    let mut vim = VimMachine::new(opts, alloc);
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "d");
+    assert_eq!(vim.feed(KeyEvent::ctrl('w'), &mut buf, &BuiltinObjects), crate::Outcome::PassThrough);
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "yy99999999p");
+    assert_eq!(buf.text(), "abc");
+    assert!(!vim.undo(&mut buf));
+}
+
+#[test]
+fn quote_object_past_thirty_two_pairs() {
+    let text = concat!(
+        "'' '' '' '' '' '' '' '' '' '' '' '' '' '' '' '' ",
+        "'' '' '' '' '' '' '' '' '' '' '' '' '' '' '' '' '猫'",
+    );
+    let cursor = text.len() - 1;
+    let (span, _) = BuiltinObjects.resolve(text, cursor, ObjectScope::Inner, '\'', 1).unwrap();
+    assert_eq!(&text[span.start..span.end], "猫");
 }
 
 #[test]
@@ -140,7 +214,7 @@ fn pluggable_shell_and_custom_text_objects() {
             if key != '@' {
                 return None;
             }
-            let at = text[..=cursor.min(text.len().saturating_sub(1))].rfind('@')?;
+            let at = text[..crate::buffer::next_char(text, cursor)].rfind('@')?;
             let mut end = at + 1;
             while end < text.len() && text.as_bytes()[end].is_ascii_alphanumeric() {
                 end += 1;

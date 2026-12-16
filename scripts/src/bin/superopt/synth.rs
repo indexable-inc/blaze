@@ -23,11 +23,10 @@ pub(crate) struct SynthBudget {
 
 impl SynthBudget {
     pub(crate) fn from_total_fuel(total_fuel: u64, seed: u64) -> Self {
-        let f = total_fuel.max(64);
-        let tenth = f / 10;
+        let tenth = total_fuel / 10;
         let enum_fuel = tenth.saturating_mul(6);
         let stoke_fuel = tenth.saturating_mul(2);
-        let mcts_fuel = f.saturating_sub(enum_fuel).saturating_sub(stoke_fuel);
+        let mcts_fuel = total_fuel - enum_fuel - stoke_fuel;
         Self { enum_fuel, stoke_fuel, mcts_fuel, seed }
     }
 }

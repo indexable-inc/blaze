@@ -139,7 +139,7 @@ wrap_browser_process_handler! {
     pub struct HostProcess {
         // Taken once, by the one `OnContextInitialized`. A Mutex because CEF's wrappers are shared across threads;
         // only the UI thread takes it. (A plain comment: the macro's fields take no `#[doc]`.)
-        config: Mutex<Option<host::Config>>,
+        config: blaze_own::Arc<Mutex<Option<host::Config>>, Al>,
     }
 
     impl BrowserProcessHandler {
@@ -175,17 +175,28 @@ impl Show for StartTwice {
 pub fn app(config: host::Config) -> App {
     let alloc = config.alloc;
     let dir = config.dir.clone_in(alloc);
-    HostApp::new(HostProcess::new(Mutex::new(Some(config))), dir, alloc)
+    HostApp::new(HostProcess::new(blaze_own::Arc::new_in(Mutex::new(Some(config)), alloc)), dir, alloc)
 }
 
 // ---------------------------------------------------------------- tasks
 
 wrap_task! {
-    pub struct Drain;
+    pub struct Drain {
+        cmd: blaze_own::Arc<Mutex<Option<host::Cmd>>, Al>,
+    }
 
     impl Task {
         fn execute(&self) {
-            host::drain();
+            let cmd = match self.cmd.lock() {
+                Ok(mut pending) => pending.take(),
+                Err(error) => {
+                    eprintln!("harness-browser: UI command lock poisoned: {error}");
+                    return;
+                }
+            };
+            if let Some(cmd) = cmd {
+                host::drain(cmd);
+            }
         }
     }
 }
@@ -216,8 +227,8 @@ pub fn repaint_task(view: u64) -> Task {
     Repaint::new(view)
 }
 
-pub fn drain_task() -> Task {
-    Drain::new()
+pub fn drain_task(cmd: host::Cmd, alloc: Al) -> Task {
+    Drain::new(blaze_own::Arc::new_in(Mutex::new(Some(cmd)), alloc))
 }
 
 pub fn force_quit_task() -> Task {

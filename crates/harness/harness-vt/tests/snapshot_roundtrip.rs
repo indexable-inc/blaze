@@ -50,6 +50,19 @@ fn snapshot_rebuilds_screen_cursor_and_modes() {
 }
 
 #[test]
+fn viewport_and_selection_keep_spaces_across_soft_wraps() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut t = term(4, 2, 100);
+    t.feed(b"abc d");
+    assert!(matches!(t.text_in(alloc), Ok(s) if s == "abc\nd"));
+    assert!(matches!(t.contents_between_in((0, 1), (1, 1), alloc), Ok(s) if s == "bc d"));
+    t.feed(b"\r\nend");
+    assert!(matches!(t.selection_text(((-1, 1), (1, 2))), Ok(s) if s == "bc d\nend"));
+    t.set_scrollback(1);
+    assert!(matches!(t.contents_between_in((0, 1), (1, 1), alloc), Ok(s) if s == "bc d"));
+}
+
+#[test]
 fn default_cursor_is_not_explicit_and_alt_screen_survives() {
     let alloc = blaze_own::testing::heap().alloc();
     let mut a = term(10, 4, 10);

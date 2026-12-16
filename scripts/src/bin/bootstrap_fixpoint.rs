@@ -410,7 +410,7 @@ fn run_verify(ask: &Verify, alloc: Alloc<'_>) -> Result<(), String> {
         return Err("timeout_secs exceeds the process deadline range".to_owned());
     }
     let home = std::env::var_os("HOME").ok_or("HOME must be set to locate the pinned toolchain")?;
-    let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+    let path = std::env::var_os("PATH").filter(|p| !p.is_empty()).ok_or("PATH must be set for bootstrap tools")?;
     let bootstrap = path_result(&ask.blaze, ask.blaze.canonicalize())?;
     let tree = path_result(&ask.tree, ask.tree.canonicalize())?;
     path_result(&ask.work, fs::create_dir_all(&ask.work))?;

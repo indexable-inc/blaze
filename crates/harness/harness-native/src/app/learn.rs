@@ -209,13 +209,11 @@ impl Learn {
             return;
         }
         let p = path();
-        let tmp = p.with_extension("json.tmp");
         // Insertion order: the keys as the old derive wrote them, so a file diffs against the last one it replaced.
         let options = blaze_json::WriteOptions { keys: blaze_json::KeyOrder::Insertion, ..blaze_json::WriteOptions::PRETTY };
         let done = blaze_json::to_string_of_in(&self.saved, options, self.a)
             .map_err(|e| e.to_string())
-            .and_then(|b| std::fs::write(&tmp, b.as_bytes()).map_err(|e| e.to_string()))
-            .and_then(|()| std::fs::rename(&tmp, &p).map_err(|e| e.to_string()));
+            .and_then(|b| crate::prefs::replace_json(&p, b.as_bytes()).map_err(|e| e.to_string()));
         if let Err(e) = done {
             self.note = format!("saving {}: {e}", p.display());
         }

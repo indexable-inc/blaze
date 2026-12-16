@@ -85,6 +85,8 @@ use blaze_script::{
 
 #[path = "thirdparty/atomic.rs"]
 mod atomic;
+#[path = "thirdparty/lock.rs"]
+mod lock;
 
 const SCRIPT: &str = "sys_imports";
 /// How long one nm may run (rule 69): an rlib of a few megabytes lists in well under a second.
@@ -467,6 +469,14 @@ fn run(it: &Args) -> Result<(Vec<String>, String), ImportsError> {
         left.len()
     );
     let Some(ratchet) = &it.ratchet else { return Ok((linux_problems(&left), summary)) };
+    let _guard = if it.command == Command::Write {
+        let dir = Path::new(ratchet).parent().unwrap_or_else(|| Path::new("."));
+        Some(lock::directory(dir).map_err(|e| ImportsError::NotWritten {
+            path: ratchet.clone(), why: format!("locking {}: {e}", dir.display()),
+        })?)
+    } else {
+        None
+    };
     let text = match std::fs::read_to_string(ratchet) {
         Ok(text) => blaze_script::universal_newlines(text),
         Err(e) if it.command == Command::Write && e.kind() == std::io::ErrorKind::NotFound => String::new(),

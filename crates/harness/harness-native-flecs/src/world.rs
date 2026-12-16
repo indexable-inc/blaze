@@ -283,53 +283,40 @@ impl ComponentView<'_> {
         let core_mut = unsafe { &mut *self.core.as_ptr() };
         let b = core_mut.ecs().builtins();
         let alloc = core_mut.alloc;
-        match F::TRAIT {
-            TraitKind::Exclusive => with alloc = alloc {
-                let _ = core_mut.ecs_mut().add_tag(self.entity, b.exclusive);
-            },
-            TraitKind::Symmetric => with alloc = alloc {
-                let _ = core_mut.ecs_mut().add_tag(self.entity, b.symmetric);
-            },
-            TraitKind::Transitive => with alloc = alloc {
-                let _ = core_mut.ecs_mut().add_tag(self.entity, b.transitive);
-            },
-            TraitKind::Acyclic => with alloc = alloc {
-                let _ = core_mut.ecs_mut().add_tag(self.entity, b.acyclic);
-            },
-            TraitKind::Traversable => with alloc = alloc {
-                let _ = core_mut.ecs_mut().add_tag(self.entity, b.traversable);
-            },
+        let tag = match F::TRAIT {
+            TraitKind::Exclusive => b.exclusive,
+            TraitKind::Symmetric => b.symmetric,
+            TraitKind::Transitive => b.transitive,
+            TraitKind::Acyclic => b.acyclic,
+            TraitKind::Traversable => b.traversable,
+            TraitKind::DontFragment => b.dont_fragment,
             TraitKind::Sparse => {
                 let mark = core_mut.comps[self.comp_idx].mark_sparse;
                 mark(core_mut.ecs_mut(), alloc);
-                with alloc = alloc {
-                    let _ = core_mut.ecs_mut().add_tag(self.entity, b.sparse);
-                }
+                b.sparse
             }
-            TraitKind::DontFragment => with alloc = alloc {
-                let _ = core_mut.ecs_mut().add_tag(self.entity, b.dont_fragment);
-            },
             TraitKind::CanToggle => {
                 let mark = core_mut.comps[self.comp_idx].mark_toggleable;
                 mark(core_mut.ecs_mut(), alloc);
-                with alloc = alloc {
-                    let _ = core_mut.ecs_mut().add_tag(self.entity, b.can_toggle);
-                }
+                b.can_toggle
             }
             TraitKind::Inherit => {
-                core_mut.comps[self.comp_idx].on_instantiate = OnInstantiate::Inherit;
                 let set_inst = core_mut.comps[self.comp_idx].set_on_instantiate;
                 set_inst(core_mut.ecs_mut(), OnInstantiate::Inherit, alloc);
+                core_mut.comps[self.comp_idx].on_instantiate = OnInstantiate::Inherit;
+                return self;
             }
             TraitKind::DontInherit => {
-                core_mut.comps[self.comp_idx].on_instantiate = OnInstantiate::DontInherit;
                 let set_inst = core_mut.comps[self.comp_idx].set_on_instantiate;
                 set_inst(core_mut.ecs_mut(), OnInstantiate::DontInherit, alloc);
+                core_mut.comps[self.comp_idx].on_instantiate = OnInstantiate::DontInherit;
+                return self;
             }
             TraitKind::Copy => {
-                core_mut.comps[self.comp_idx].on_instantiate = OnInstantiate::Copy;
                 let set_inst = core_mut.comps[self.comp_idx].set_on_instantiate;
                 set_inst(core_mut.ecs_mut(), OnInstantiate::Copy, alloc);
+                core_mut.comps[self.comp_idx].on_instantiate = OnInstantiate::Copy;
+                return self;
             }
             TraitKind::Reflexive
             | TraitKind::PairIsTag
@@ -338,7 +325,10 @@ impl ComponentView<'_> {
             | TraitKind::Trait
             | TraitKind::Final
             | TraitKind::Singleton
-            | TraitKind::Inheritable => {}
+            | TraitKind::Inheritable => return self,
+        };
+        with alloc = alloc {
+            core_mut.ecs_mut().add_tag(self.entity, tag).expect("register component trait");
         }
         self
     }
@@ -351,7 +341,10 @@ impl ComponentView<'_> {
         if req != ResolvedId::Null {
             let cid = core_mut.comps[self.comp_idx].cid;
             let trigger = ResolvedId::Component { cid, entity: self.entity };
-            core_mut.with_rules.entry(trigger).or_default().push(req);
+            let required = core_mut.with_rules.entry(trigger).or_default();
+            if !required.contains(&req) {
+                required.push(req);
+            }
         }
         self
     }
@@ -363,7 +356,7 @@ impl ComponentView<'_> {
         if let Some(scope) = parent.into_id(core_mut).as_entity() {
             let alloc = core_mut.alloc;
             with alloc = alloc {
-                let _ = core_mut.ecs_mut().set_one_of(self.entity, scope);
+                core_mut.ecs_mut().set_one_of(self.entity, scope).expect("register OneOf scope");
             }
         }
         self
@@ -379,7 +372,7 @@ impl ComponentView<'_> {
             .expect("child_of_aliased a parent that is not alive");
         assert!(core_mut.is_alive(p), "child_of_aliased a parent that is not alive");
         let name = core_mut.comps[self.comp_idx].name;
-        let _ = core_mut.reparent(self.entity, p);
+        core_mut.reparent(self.entity, p).expect("reparent aliased component");
         core_mut.aliases.insert(name.to_owned(), self.entity);
         self
     }
@@ -399,7 +392,7 @@ impl ComponentView<'_> {
         let core_mut = unsafe { &mut *self.core.as_ptr() };
         let alloc = core_mut.alloc;
         with alloc = alloc {
-            let _ = core_mut.ecs_mut().set_one_of(self.entity, self.entity);
+            core_mut.ecs_mut().set_one_of(self.entity, self.entity).expect("register OneOf self");
         }
         self
     }
@@ -416,7 +409,7 @@ impl ComponentView<'_> {
         let policy = WorldCore::apply_cleanup(action);
         let alloc = core_mut.alloc;
         with alloc = alloc {
-            let _ = core_mut.ecs_mut().set_on_delete_target(self.entity, policy);
+            core_mut.ecs_mut().set_on_delete_target(self.entity, policy).expect("register OnDeleteTarget policy");
         }
         self
     }
@@ -425,12 +418,12 @@ impl ComponentView<'_> {
     pub fn writable(self) -> Self {
         // SAFETY: single-threaded world access.
         let core_mut = unsafe { &mut *self.core.as_ptr() };
-        core_mut.comps[self.comp_idx].host_owned = false;
         let host_tag = core_mut.host_owned_tag;
         let alloc = core_mut.alloc;
         with alloc = alloc {
-            let _ = core_mut.ecs_mut().remove_tag(self.entity, host_tag);
+            core_mut.ecs_mut().remove_tag(self.entity, host_tag).expect("remove HostOwned tag");
         }
+        core_mut.comps[self.comp_idx].host_owned = false;
         self
     }
 

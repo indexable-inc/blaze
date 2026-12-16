@@ -2,7 +2,7 @@
   "crate": "harness",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3908,
+  "last_pr": 3949,
   "fixed": [
     {
       "pr": 3908,
@@ -95,34 +95,53 @@
         "crates/harness/harness/src/messages.rs",
         "crates/harness/harness/src/profiles.rs"
       ]
-    }
-  ],
-  "open": [
-    {
-      "severity": "P2",
-      "summary": "Switch public queued-message backlog storage in harness-chat from Vec front-shift to VecDeque",
-      "files": [
-        "crates/harness/harness-chat/src/lib.rs"
-      ],
-      "blocked_by": "Public field type change requires coordinated update across downstream harness callers."
     },
     {
-      "severity": "P2",
-      "summary": "Add process-wide connection cap on harness-browser socket listener alongside existing per-connection bounds",
+      "pr": 3949,
+      "lane": "H77",
+      "severity": "P1",
+      "summary": "Consolidate cross-subcrate frame/wire/color/VT/UI seams, fix deferred ECS deletion and observer cleanup, cap browser socket connections, and switch harness-chat backlog to VecDeque",
+      "mechanism": "Unified frame validation, log parsing, CBOR encoding, and protocol text helpers across harness-proto and both frame_io drivers; switched harness-chat queued backlog to VecDeque and fixed replay busy/provider state; added a process-wide 32-connection cap and reconnect/watch cleanup in harness-browser/harness-mach; fixed deferred deletion and observer replacement in harness-native-flecs and removed dead hooks in harness-native-ecs; unified sRGB/HDR color math, ABI checks, stale GPU/mascot rendering, MP4 output safety, and shared clipping/grapheme/mouse/hex helpers across native UI/VT/Ghostty/video.",
       "files": [
-        "crates/harness/harness-browser/src/kernel.rs"
-      ],
-      "blocked_by": null
+        "crates/harness/harness-browser/src/handlers.rs",
+        "crates/harness/harness-browser/src/host.rs",
+        "crates/harness/harness-browser/src/kernel.rs",
+        "crates/harness/harness-chat-library/src/source/parser.rs",
+        "crates/harness/harness-chat/src/lib.rs",
+        "crates/harness/harness-ghostty-config/src/config.rs",
+        "crates/harness/harness-mach/src/codec.rs",
+        "crates/harness/harness-native-ecs/src/lib.rs",
+        "crates/harness/harness-native-flecs/src/engine.rs",
+        "crates/harness/harness-native-flecs/src/script.rs",
+        "crates/harness/harness-native-flecs/src/system.rs",
+        "crates/harness/harness-native-flecs/src/world.rs",
+        "crates/harness/harness-native-model/src/lib.rs",
+        "crates/harness/harness-native-render/src/gpu.rs",
+        "crates/harness/harness-native-render/src/shader_port.rs",
+        "crates/harness/harness-native-shaders/src/harness.rs",
+        "crates/harness/harness-native-ui-draw/src/lib.rs",
+        "crates/harness/harness-native-ui-inline/src/lib.rs",
+        "crates/harness/harness-native/src/frame_io.rs",
+        "crates/harness/harness-proto/src/frame.rs",
+        "crates/harness/harness-proto/src/log.rs",
+        "crates/harness/harness-proto/src/wire.rs",
+        "crates/harness/harness-video/src/encode.rs",
+        "crates/harness/harness-vt/src/lib.rs",
+        "crates/harness/harness/src/frame_io.rs",
+        "crates/harness/harness/src/runs.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-2 deep de-jank complete across 74 harness source files in H54 (#3908); subcrate boundaries cleanly separate ECS, UI APIs, renderer, protocol, browser, and daemon."
+    "notes": "Wave-2 deep de-jank complete across 74 harness source files in H54 (#3908) and cross-subcrate seam consolidation across 75 files in H77 (#3949); subcrate boundaries cleanly separate ECS, UI APIs, renderer, protocol, browser, and daemon."
   },
   "conclusions": [
-    "All audited P0/P1 safety, lifetime, FFI, arithmetic, bounded-input, and quadratic-scan issues across crates/harness were fixed by construction in H54 (#3908).",
-    "harness-native-flecs runs over native blaze-ecs rather than C Flecs bindings; component borrow checking, reflection alignment, and migration bounds are now enforced directly.",
+    "All audited P0/P1 safety, lifetime, FFI, arithmetic, bounded-input, and quadratic-scan issues across crates/harness were fixed by construction in H54 (#3908) and cross-subcrate seam/P2 issues (VecDeque backlog, 32-connection browser cap, Flecs deferred cleanup, shared frame/color/VT helpers) were resolved in H77 (#3949; source-only review pending runtime execution).",
+    "harness-native-flecs runs over native blaze-ecs rather than C Flecs bindings; component borrow checking, reflection alignment, migration bounds, and deferred deletion cleanup are enforced directly.",
+    "Follow-up: harness-native-ecs is now an empty workspace package whose full removal requires coordinated apps/Cargo.toml and apps/Cargo.lock cleanup.",
     "Cross-crate follow-up (blaze-cbor): dense valid CBOR arrays can still amplify memory consumption despite input size limits.",
     "Cross-crate follow-up (hyperion-layout): external layout trait relies on implementors supplying accurate layout metadata."
   ]

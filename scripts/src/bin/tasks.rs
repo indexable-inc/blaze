@@ -1920,16 +1920,7 @@ fn save_atomic(
     path: &Path,
     payload: &str,
 ) -> Result<(), dag::DagError> using alloc: Alloc<'_> {
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-    if let Err(err) = std::fs::create_dir_all(parent) {
-        return Err(dag::DagError::of(frame_text_in(|out| {
-            out.str("cannot create directory for ")
-                .str(&path.to_string_lossy())
-                .str(": ")
-                .put_display(&err)
-        })));
-    }
-
+    // run_local already holds the directory lock and has read this exact file.
     atomic::write(path, payload.as_bytes()).map_err(|err| {
         dag::DagError::of(frame_text_in(|out| {
             out.str("cannot write ").str(&path.to_string_lossy()).str(": ").put_display(&err)

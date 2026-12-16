@@ -15,6 +15,7 @@ use core::fmt::{self, Write as _};
 
 use blaze_report::{palette::Token, terminal::Terminal};
 
+use crate::core_meter::mean_pct;
 use crate::live_slot::{LIVE_FLAG_AOT, LIVE_FLAG_JIT, LIVE_FLAG_LIVE_RELOAD, LiveKind, LiveSlot};
 use crate::run_line::LineBuf;
 use crate::split_pane::{MAX_HUD_CORES, SparklineRing, fold_core_samples, hud_block_glyph, io_bps_to_pct};
@@ -170,14 +171,8 @@ impl HostSnapshot {
     /// Populates `core_busy_pct` (folding >64 cores into uniform buckets) and computes
     /// `cpu_total_pct` as the rounded mean across all sampled cores.
     pub fn set_core_busy_pct(&mut self, samples: &[u8]) {
-        fn mean(samples: &[u8]) -> u8 {
-            let sum: u64 = samples.iter().map(|&p| u64::from(p.min(100))).sum();
-            let count = u64::try_from(samples.len().max(1)).expect("sample count fits in u64");
-            u8::try_from(((sum + count / 2) / count).min(100)).expect("percentage fits in u8")
-        }
-
-        self.cpu_total_pct = mean(samples);
-        self.core_count = fold_core_samples(&mut self.core_busy_pct, samples, mean);
+        self.cpu_total_pct = mean_pct(samples);
+        self.core_count = fold_core_samples(&mut self.core_busy_pct, samples, mean_pct);
     }
 
     /// Valid slice of per-core busy percentages.
@@ -534,7 +529,9 @@ impl TopView {
 
         // DEC synchronized update start + cursor home (zero flicker, tmux-safe).
         if terminal.caps.color {
-            out.write_str("\x1b[?2026h\x1b[H")?;
+            // EL includes the cursor cell, which can hold the last border at wrap-pending.
+            // Clear each row at column one before painting it.
+            out.write_str("\x1b[?2026h\x1b[H\x1b[K")?;
         }
 
         let mut row_num = 0usize;
@@ -631,7 +628,6 @@ impl TopView {
         // 6. Keybindings footer row
         if row_num < rows {
             self.render_keybind_footer(cols, terminal, theme, out)?;
-            finish_row(terminal, out, false)?;
         }
 
         if terminal.caps.color {
@@ -686,8 +682,8 @@ impl TopView {
             theme.write_styled(w, terminal, theme.text, Token::Code, false, clock_buf.as_str())
         }, sep.chars().count() + clock_buf.as_str().len())?;
 
-        let mut rate_buf = LineBuf::<16>::new();
-        let _ = write!(rate_buf, "{}ms", self.interval_ms);
+        let mut rate_buf = LineBuf::<22>::new();
+        write!(rate_buf, "{}ms", self.interval_ms)?;
         used += write_clipped(out, cols, used, |w| {
             theme.write_styled(w, terminal, theme.border, Token::Dim, false, sep)?;
             theme.write_styled(w, terminal, theme.muted, Token::Dim, false, rate_buf.as_str())
@@ -767,8 +763,8 @@ impl TopView {
 
         // Load average text (measure first so sparkline uses exact remaining budget)
         let [l1, l5, l15] = self.snapshot.host.load_avg_x100;
-        let mut load_buf = LineBuf::<40>::new();
-        let _ = write!(
+        let mut load_buf = LineBuf::<42>::new();
+        write!(
             load_buf,
             " load {}.{:02} {}.{:02} {}.{:02} ",
             l1 / 100,
@@ -777,7 +773,7 @@ impl TopView {
             l5 % 100,
             l15 / 100,
             l15 % 100
-        );
+        )?;
         let load_w = if inner >= 60 { load_buf.as_str().len() } else { 0 };
 
         // Rolling thermal sparkline
@@ -868,11 +864,7 @@ impl TopView {
             if used >= inner {
                 break;
             }
-            let sum: u64 = chunk.iter().map(|&p| u64::from(p)).sum();
-            let count = u64::try_from(chunk.len()).expect("sample count fits in u64");
-            let pct = u8::try_from(((sum + count / 2) / count.max(1)).min(100))
-                .expect("percentage fits in u8");
-            write_load_glyph(out, terminal, theme, pct, uni)?;
+            write_load_glyph(out, terminal, theme, mean_pct(chunk), uni)?;
             used += 1;
         }
         write_spaces(out, inner.saturating_sub(used))?;
@@ -908,7 +900,8 @@ impl TopView {
             used += bar_cells + 3;
         }
 
-        let mut mem_text = LineBuf::<64>::new();
+        // Four 14-byte sizes plus separators and the swap label.
+        let mut mem_text = LineBuf::<69>::new();
         format_bytes_short(self.snapshot.host.mem_used_bytes, &mut mem_text);
         let _ = mem_text.write_str(" / ");
         format_bytes_short(self.snapshot.host.mem_total_bytes, &mut mem_text);
@@ -1032,7 +1025,7 @@ impl TopView {
             false,
         )?;
 
-        let mut io_s = LineBuf::<24>::new();
+        let mut io_s = LineBuf::<29>::new();
         format_io_pair(row.io_read_bps, row.io_write_bps, &mut io_s);
         let io_heat = io_bps_to_pct(row.io_total_bps());
         cells.cell(
@@ -1048,7 +1041,7 @@ impl TopView {
         format_tasks(row.slot.tasks_done, row.slot.tasks_total, &mut tasks_s);
         cells.cell(layout.tasks_w, tasks_s.as_str(), true, theme.text, Token::Code, false)?;
 
-        let mut up_s = LineBuf::<16>::new();
+        let mut up_s = LineBuf::<17>::new();
         format_uptime_short(row.uptime_ms, &mut up_s);
         cells.cell(layout.uptime_w, up_s.as_str(), true, theme.muted, Token::Dim, false)?;
 
@@ -1080,7 +1073,7 @@ impl TopView {
             return render_bottom_border(cols, uni, terminal, theme, out);
         };
 
-        let mut detail = LineBuf::<256>::new();
+        let mut detail = LineBuf::<{ crate::live_slot::SLOT_WORKSPACE_BYTES + 128 }>::new();
         let _ = write!(detail, " pid={} ppid={} thr={}", row.slot.pid, row.slot.ppid, row.slot.threads);
         if (row.slot.flags & LIVE_FLAG_JIT) != 0 {
             let _ = detail.write_str(" [jit]");
@@ -1098,9 +1091,9 @@ impl TopView {
         let _ = detail.write_str(" W=");
         format_bytes_short(row.slot.write_bytes, &mut detail);
         if !row.slot.workspace_str().is_empty() {
-            let _ = write!(detail, " ws={}", row.slot.workspace_str());
+            write!(detail, " ws={}", row.slot.workspace_str())?;
         }
-        let _ = detail.write_char(' ');
+        detail.write_char(' ')?;
 
         let inner = cols.saturating_sub(2);
         let clip_w = crate::encode::columns(detail.as_str()).min(inner);
@@ -1271,11 +1264,8 @@ const fn footprint_heat_pct(bytes: u64) -> u8 {
 }
 
 fn finish_row(terminal: &Terminal, out: &mut dyn fmt::Write, newline: bool) -> fmt::Result {
-    if terminal.caps.color {
-        out.write_str("\x1b[K")?;
-    }
     if newline {
-        out.write_str("\r\n")?;
+        out.write_str(if terminal.caps.color { "\r\n\x1b[K" } else { "\r\n" })?;
     }
     Ok(())
 }
@@ -1610,6 +1600,9 @@ mod tests {
             assert!(text.contains("\x1b[?2026h"), "missing DEC sync start at {cols}x{rows}");
             assert!(text.contains("\x1b[?2026l"), "missing DEC sync end at {cols}x{rows}");
             assert!(!text.contains("\x1b[2J"), "must never emit full-screen clear");
+            assert!(text.starts_with("\x1b[?2026h\x1b[H\x1b[K"));
+            assert_eq!(text.matches("\x1b[K").count(), usize::from(rows));
+            assert_eq!(text.matches("\r\n\x1b[K").count(), usize::from(rows) - 1);
             // Gruvbox border RGB (124, 111, 100) and accent RGB (125, 174, 163)
             assert!(text.contains("38;2;125;174;163m"), "missing Gruvbox accent at {cols}x{rows}");
             if rows >= 12 {

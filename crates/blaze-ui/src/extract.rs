@@ -36,8 +36,7 @@ pub fn extract_dock_chrome<A: Allocator + Copy + 'static>(
     for &leaf_r in dock.leaves.as_slice() {
         draw.rounded_rect_bordered(leaf_r.rect, theme.radius_md, theme.bg2, theme.line, 1.0)?;
 
-        let clip_id = draw.push_clip(leaf_r.rect, theme.radius_md)?;
-        let _ = clip_id;
+        draw.push_clip(leaf_r.rect, theme.radius_md)?;
 
         // Header bar background + bottom hairline
         draw.fill_rect(leaf_r.header, theme.bg3)?;
@@ -58,8 +57,7 @@ pub fn extract_dock_chrome<A: Allocator + Copy + 'static>(
 
         for (idx, &tab) in tabs.as_slice().iter().enumerate() {
             let name = world.entity_name(tab).unwrap_or("Pane");
-            let chars = u16::try_from(name.chars().count()).map_or(10.0, f32::from);
-            let tw = (chars * 7.2 + 22.0).clamp(58.0, 160.0);
+            let tw = crate::dock::tab_width(name);
             let tr = Rect::new(tx, leaf_r.header.y + 3.0, tw, tab_h);
             let is_active = idx == active_idx;
             let is_hov = tr.contains(pointer_x, pointer_y);
@@ -283,6 +281,9 @@ fn extract_single_entity<A: Allocator + Copy + 'static>(
         .get_inherited::<PaintStyle>(entity)?
         .copied()
         .unwrap_or_else(|| PaintStyle::transparent(theme));
+    if !style.is_finite() {
+        return Err(UiError::InvalidEntity(entity));
+    }
     let kind = world.get::<WidgetKind>(entity)?.copied().unwrap_or(WidgetKind::Container);
     let is_hov = world.has_tag_typed::<Hovered>(entity)?;
     let is_act = world.has_tag_typed::<Active>(entity)?;
@@ -438,7 +439,8 @@ fn extract_single_entity<A: Allocator + Copy + 'static>(
 
             // Formatted numeric readout on right
             num_buf.clear();
-            format_fixed(num_buf, st.value, st.decimals);
+            let precision = usize::from(st.decimals.min(3));
+            write!(num_buf, "{:.*}", precision, st.value)?;
             let _ = draw.text_max_width(
                 track_x0 + track_w + 8.0,
                 ty,
@@ -582,63 +584,4 @@ fn extract_single_entity<A: Allocator + Copy + 'static>(
     draw.pop_clip();
     draw.set_overlay(false);
     Ok(())
-}
-
-fn format_fixed<A: Allocator + Copy>(out: &mut OwnString<A>, val: f32, decimals: u8) {
-    let neg = val < 0.0;
-    let abs_v = if neg { -val } else { val };
-    if neg {
-        let _ = out.try_push('-');
-    }
-    let scale: f32 = match decimals {
-        0 => 1.0,
-        1 => 10.0,
-        2 => 100.0,
-        _ => 1000.0,
-    };
-    let scaled_f = gpu::math::round(abs_v * scale);
-    let scaled = f32_to_u32_sat(scaled_f);
-    let div: u32 = match decimals {
-        0 => 1,
-        1 => 10,
-        2 => 100,
-        _ => 1000,
-    };
-    let whole = scaled / div;
-    let frac = scaled % div;
-    let _ = write!(out, "{whole}");
-    if decimals == 1 {
-        let _ = write!(out, ".{frac:01}");
-    } else if decimals == 2 {
-        let _ = write!(out, ".{frac:02}");
-    } else if decimals >= 3 {
-        let _ = write!(out, ".{frac:03}");
-    }
-}
-
-fn f32_to_u32_sat(v: f32) -> u32 {
-    if !v.is_finite() || v <= 0.0 {
-        return 0;
-    }
-    if v >= 1_000_000_000.0 {
-        return 1_000_000_000;
-    }
-    // Zero `as` cast conversion using exact binary search over 30 bits.
-    let mut lo: u32 = 0;
-    let mut hi: u32 = 1_000_000_000;
-    while lo < hi {
-        let mid = lo + (hi - lo + 1) / 2;
-        if u32_to_f32_exact(mid) <= v {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    lo
-}
-
-fn u32_to_f32_exact(v: u32) -> f32 {
-    let hi = u16::try_from(v >> 16).unwrap_or(0);
-    let lo = u16::try_from(v & 0xFFFF).unwrap_or(0);
-    f32::from(hi) * 65536.0 + f32::from(lo)
 }

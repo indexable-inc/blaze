@@ -35,11 +35,10 @@ pub fn frame(msg: &KernelDown<Al>, id: Option<ClientId>, alloc: Al) -> Vec<u8, A
         blaze_text::text_in(alloc, |out| out.str("DevTools response refused: ").show(&FrameError::TooLong { len: cdp_len }))
     } else {
         let payload = cbor::encode(msg, alloc);
-        let len = payload.len();
-        if len <= frame::MAX_FRAME {
-            return frame::frame(frame::T_CBOR, &payload, alloc);
+        match frame::try_frame(frame::T_CBOR, &payload, alloc) {
+            Ok(bytes) => return bytes,
+            Err(error) => blaze_text::text_in(alloc, |out| out.str("browser response refused: ").show(&error)),
         }
-        blaze_text::text_in(alloc, |out| out.str("browser response refused: ").show(&FrameError::TooLong { len }))
     };
     // Only bounded numeric fields and the diagnostic above reach the replacement frame.
     let refusal = match msg {
@@ -58,6 +57,7 @@ pub fn frame(msg: &KernelDown<Al>, id: Option<ClientId>, alloc: Al) -> Vec<u8, A
 
 /// What the socket refused, naming the path or connection.
 pub enum KernelError {
+    AtCapacity { conn: u64 },
     Live { path: std::path::PathBuf },
     Lock { path: std::path::PathBuf, error: std::io::Error },
     Probe { path: std::path::PathBuf, error: std::io::Error },
@@ -86,6 +86,7 @@ impl Show for KernelError {
             Self::RemoveStale { path, error } => path_text(out.str("removing the stale socket "), path).str(": ").put_display(error),
             Self::Bind { path, error } => path_text(out.str("binding the kernel socket "), path).str(": ").put_display(error),
             Self::Chmod { path, error } => path_text(out.str("chmod 0600 "), path).str(": ").put_display(error),
+            Self::AtCapacity { conn } => out.str("refusing connection ").int(*conn).str(": already serving ").int(MAX_CONNECTIONS).str(" connections"),
             Self::Spawn { what, conn, error } => out.str("connection ").int(*conn).str(": spawning ").str(what).str(": ").put_display(error),
             Self::Clone { conn, error } => out.str("connection ").int(*conn).str(": cloning the socket for its writer: ").put_display(error),
             Self::Read { conn, error } => out.str("reading connection ").int(*conn).str(": ").put_display(error),
@@ -206,11 +207,44 @@ fn accept_loop(listener: &UnixListener, poster: &Poster, alloc: Al) {
 // messages a minimum too, so channel nodes and allocation overhead stay bounded.
 const WRITE_BUDGET: usize = 2 * (frame::HEAD + frame::MAX_FRAME);
 
+// Count before hello: even an idle client takes two threads and can fill a frame buffer.
+const MAX_CONNECTIONS: usize = 32;
+static CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+
+struct ConnectionPermit;
+
+impl ConnectionPermit {
+    fn acquire(conn: u64) -> Result<Self, KernelError> {
+        CONNECTIONS
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MAX_CONNECTIONS).then_some(n + 1))
+            .map(|_| Self)
+            .map_err(|_| KernelError::AtCapacity { conn })
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn connection_limit_recovers_exactly_one_slot_on_drop() {
+    let mut slots: [Option<ConnectionPermit>; MAX_CONNECTIONS] =
+        core::array::from_fn(|i| Some(ConnectionPermit::acquire(i as u64 + 1).unwrap_or_else(|e| panic!("{}", blaze_text::Shown(&e)))));
+    assert!(matches!(ConnectionPermit::acquire(100), Err(KernelError::AtCapacity { conn: 100 })));
+    drop(slots[0].take());
+    let _replacement = ConnectionPermit::acquire(101).unwrap_or_else(|e| panic!("{}", blaze_text::Shown(&e)));
+    assert!(matches!(ConnectionPermit::acquire(102), Err(KernelError::AtCapacity { conn: 102 })));
+}
+
 struct Peer {
     conn: u64,
     socket: UnixStream,
     queued: AtomicUsize,
     closed: AtomicBool,
+    // Remain charged while either worker still owns the socket, including on partial startup.
+    _permit: ConnectionPermit,
 }
 
 impl Peer {
@@ -225,7 +259,6 @@ impl Peer {
     }
 }
 
-#[derive(Clone)]
 pub struct Replies {
     peer: Arc<Peer, Al>,
     tx: Sender<(Vec<u8, Al>, usize)>,
@@ -254,10 +287,11 @@ impl Replies {
 }
 
 fn start(conn: u64, stream: UnixStream, poster: &Poster, alloc: Al) -> Result<(), KernelError> {
+    let permit = ConnectionPermit::acquire(conn)?;
     let (tx, rx) = channel();
     let socket = stream.try_clone().map_err(|error| KernelError::Clone { conn, error })?;
-    let peer = Arc::new_in(Peer { conn, socket, queued: AtomicUsize::new(0), closed: AtomicBool::new(false) }, alloc);
-    let tx = Replies { peer: peer.clone(), tx };
+    let peer = Arc::new_in(Peer { conn, socket, queued: AtomicUsize::new(0), closed: AtomicBool::new(false), _permit: permit }, alloc);
+    let tx = Arc::new_in(Replies { peer: peer.clone(), tx }, alloc);
     std::thread::Builder::new()
         .name(format!("harness-browser.conn-{conn}.write"))
         .spawn(move || {
@@ -345,7 +379,7 @@ fn kind(msg: &KernelUp<Al>) -> &'static str {
     }
 }
 
-fn read_loop(conn: u64, mut frames: Frames, tx: &Replies, poster: &Poster, alloc: Al) {
+fn read_loop(conn: u64, mut frames: Frames, tx: &Arc<Replies, Al>, poster: &Poster, alloc: Al) {
     let refuse = |error: Text| {
         // The writer may have ended (the peer went away): the refusal then has nobody to reach.
         tx.send(frame(&KernelDown::Error { req: None, error }, None, alloc));
@@ -386,7 +420,7 @@ fn read_loop(conn: u64, mut frames: Frames, tx: &Replies, poster: &Poster, alloc
         match frames.next(conn, alloc) {
             Ok(Some(msg)) => {
                 // One outstanding dispatch per reader. Only the queued command owns
-                // this sender, so dropping the host queue also releases the reader.
+                // this sender, so dropping the CEF task also releases the reader.
                 let (done, dispatched) = channel();
                 if !poster.post(Cmd::Kernel { conn, msg, done }) || dispatched.recv().is_err() {
                     break blaze_own::String::from_str_in("the host is stopping", alloc);

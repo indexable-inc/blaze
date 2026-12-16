@@ -227,6 +227,84 @@ fn two_pass_layout_flex_clip_and_input_interaction_work_end_to_end() {
 }
 
 #[test]
+fn pointer_hits_require_visible_area_inside_a_registered_rounded_clip() {
+    let mut ui = UiContext::new_in(test_alloc()).expect("ui");
+    let button = ui.spawn_button(ui.root, "Button", "Go", 10, false).expect("button");
+    ui.render_frame(100.0, 100.0, 1.0, 0.0, None).expect("frame");
+    let bounds = Rect::new(0.0, 0.0, 40.0, 40.0);
+    let rounded = ui.draw.add_clip(0, bounds, 50.0).expect("rounded clip");
+    let empty = ui.draw.add_clip(0, Rect::ZERO, 0.0).expect("empty clip");
+    let edge = ui.draw.add_clip(0, Rect::new(40.0, 0.0, 10.0, 40.0), 0.0).expect("adjacent");
+    let mut cr = ComputedRect { rect: bounds, clip_id: rounded, ..ComputedRect::default() };
+    ui.world.set_copy(button, cr).expect("rounded");
+    ui.handle_input(InputEvent::PointerMove { x: 1.0, y: 1.0 }).expect("corner");
+    assert_eq!(ui.input.hovered, None);
+    ui.handle_input(InputEvent::PointerMove { x: 20.0, y: 1.0 }).expect("inside");
+    assert_eq!(ui.input.hovered, Some(button));
+
+    for (rect, id, x) in [(bounds, edge, 40.0), (bounds, empty, 0.0), (Rect::ZERO, 0, 0.0)] {
+        cr.rect = rect;
+        cr.clip_id = id;
+        ui.world.set_copy(button, cr).expect("no visible area");
+        ui.handle_input(InputEvent::PointerMove { x, y: 0.0 }).expect("edge");
+        assert_eq!(ui.input.hovered, None);
+    }
+    cr.rect = bounds;
+    cr.clip_id = u32::MAX;
+    ui.world.set_copy(button, cr).expect("invalid clip");
+    assert_eq!(
+        ui.handle_input(InputEvent::PointerMove { x: 20.0, y: 20.0 }),
+        Err(crate::UiError::CapacityExceeded)
+    );
+}
+
+#[test]
+fn flex_row_subtext_resizes_its_auto_parent() {
+    let mut ui = UiContext::new_in(test_alloc()).expect("ui");
+    let bar = ui.spawn_toolbar(ui.root, "Bar", 40.0).expect("toolbar");
+    let group = ui.spawn_container(
+        bar, "Group", WidgetKind::Container, LayoutStyle::column(), None,
+    ).expect("group");
+    let row = ui.spawn_property_row(group, "Row", "Key", "1").expect("row");
+    ui.render_frame(500.0, 100.0, 1.0, 0.0, None).expect("initial");
+    let before = ui.world.get::<ComputedRect>(group).expect("get").expect("group").rect.w;
+    ui.set_sub_text(row, "a longer value").expect("update");
+    ui.render_frame(500.0, 100.0, 1.0, 0.0, None).expect("updated");
+    let after = ui.world.get::<ComputedRect>(group).expect("get").expect("group").rect.w;
+    assert!(after > before);
+}
+
+#[test]
+fn focused_input_only_reports_committed_utf8_edits() {
+    let mut ui = UiContext::new_in(test_alloc()).expect("ui");
+    let field = ui.spawn_text_input(ui.root, "Query", "abc", "", 90).expect("input");
+    ui.input.focused = Some(field);
+    for _ in 0..31 {
+        ui.handle_input(InputEvent::TextChar('🦀')).expect("four-byte scalar");
+    }
+    ui.input.events.clear();
+    ui.handle_input(InputEvent::TextChar('é')).expect("would cross byte limit");
+    ui.handle_input(InputEvent::KeyDown {
+        key: Key::Char('a'), shift: false, ctrl_or_meta: true,
+    }).expect("select all shortcut");
+    assert!(ui.input.events.is_empty());
+    ui.handle_input(InputEvent::TextChar('x')).expect("last byte");
+    ui.handle_input(InputEvent::TextChar('y')).expect("full");
+    assert_eq!(ui.input.events.len(), 1);
+    ui.input.events.clear();
+    ui.world.add_tag_typed::<crate::Disabled>(field).expect("disable");
+    ui.handle_input(InputEvent::KeyDown {
+        key: Key::Backspace, shift: false, ctrl_or_meta: false,
+    }).expect("disabled delete");
+    ui.handle_input(InputEvent::TextChar('z')).expect("disabled insertion");
+    assert!(ui.input.events.is_empty());
+    let st = ui.world.get::<TextInputState<blaze_own::Alloc<'static>>>(field)
+        .expect("get").expect("text");
+    assert_eq!(st.cursor, 128);
+    assert!(st.text.as_str().ends_with('x'));
+}
+
+#[test]
 fn ecs_dock_workspace_splits_drags_maximizes_and_prunes_empty_leaves() {
     let alloc = test_alloc();
     let mut ui = UiContext::new_in(alloc).expect("ui");
@@ -243,9 +321,19 @@ fn ecs_dock_workspace_splits_drags_maximizes_and_prunes_empty_leaves() {
     ui.dock.root = Some(split);
 
     let bounds = Rect::new(0.0, 0.0, 1000.0, 600.0);
-    ui.dock.compute_layout(&ui.world, bounds).expect("layout");
+    ui.render_frame(bounds.w, bounds.h, 1.0, 0.0, Some(bounds)).expect("layout");
     assert_eq!(ui.dock.leaves.len(), 2);
     assert_eq!(ui.dock.splitters.len(), 1);
+
+    let header = ui.dock.leaves.first().expect("leaf").header.center();
+    ui.handle_input(InputEvent::DoubleClick { x: header.x, y: header.y }).expect("maximize");
+    ui.render_frame(bounds.w, bounds.h, 1.0, 0.0, Some(bounds)).expect("maximized frame");
+    assert_eq!(ui.dock.leaves.len(), 1);
+    ui.handle_input(InputEvent::KeyDown {
+        key: Key::Escape, shift: false, ctrl_or_meta: false,
+    }).expect("restore");
+    ui.render_frame(bounds.w, bounds.h, 1.0, 0.0, Some(bounds)).expect("restored frame");
+    assert_eq!(ui.dock.leaves.len(), 2);
 
     // Drag Tab1 onto Leaf2's Center -> Leaf1 becomes empty and auto-prunes so Leaf2 is new root!
     assert!(ui.dock.drop_tab(&mut ui.world, t1, l1, l2, DropZone::Center).expect("drop"));
@@ -331,8 +419,8 @@ fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() {
     for i in 0u32..3000u32 {
         name_buf.clear();
         lbl_buf.clear();
-        let _ = write!(name_buf, "Row{i}");
-        let _ = write!(lbl_buf, "Thread #{i:04}");
+        write!(name_buf, "Row{i}").expect("row name");
+        write!(lbl_buf, "Thread #{i:04}").expect("row label");
         let e = ui
             .spawn_tree_row(
                 list,
@@ -351,7 +439,7 @@ fn incremental_3000_rows_sparse_edit_noop_hover_reactive_and_boundary() {
     let unread_sig = unread.signal();
     ui.bind_label(unread_badge, move |cx, out| {
         let n = cx.val(unread_sig);
-        let _ = write!(out, "{n} unread");
+        write!(out, "{n} unread").expect("unread badge");
     })
     .expect("bind");
 
@@ -451,8 +539,8 @@ fn virtual_list_100k_rows_fixed_and_variable_heights() {
     let entities_after_mount = ui.world.live_count();
 
     let bind = |idx: usize, lbl: &mut OwnString<_>, sub: &mut OwnString<_>| {
-        let _ = write!(lbl, "Item #{idx:06}");
-        let _ = write!(sub, "row {idx}");
+        write!(lbl, "Item #{idx:06}").expect("virtual label");
+        write!(sub, "row {idx}").expect("virtual subtext");
     };
     let _ = vlist.sync_visible(&mut ui, 600.0, bind).expect("sync 0");
     ui.render_frame(800.0, 600.0, 2.0, 0.0, None).expect("initial");

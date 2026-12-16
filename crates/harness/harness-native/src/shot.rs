@@ -349,7 +349,7 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
         }
         let floats = floats_in_place(&mut app, &draw);
         if seq.as_ref().is_some_and(|v| t >= v[0] && t <= v[1]) {
-            render(&mut renderer, &draw, &floats, &tex);
+            render(&mut renderer, &draw, &floats, &tex)?;
             let px = renderer.read(&tex);
             write_png(
                 &format!("{path}-{:05}.png", (t * 1000.0).round() as u32),
@@ -361,12 +361,12 @@ pub fn run(path: &str, grants: crate::Grants) -> Result<(), String> {
             eprintln!("harness-native: seq t={t:.3} {} shift={:.2}", app.probe(), app.window_shift());
         }
         if t >= secs {
-            render(&mut renderer, &draw, &floats, &tex);
+            render(&mut renderer, &draw, &floats, &tex)?;
             break;
         }
         // F3's overlay shown: every frame goes to the GPU, so its GPU time is a real one.
         if app.stats_shown() {
-            render(&mut renderer, &draw, &floats, &tex);
+            render(&mut renderer, &draw, &floats, &tex)?;
         }
         std::thread::sleep(Duration::from_millis(16));
     }
@@ -405,11 +405,11 @@ fn floats_in_place(app: &mut App, main: &crate::draw::Draw) -> Vec<crate::draw::
 }
 
 /// The window's draw into `tex`, then each windowed overlay's over it, in one command buffer.
-fn render(renderer: &mut Renderer, draw: &crate::draw::Draw, floats: &[crate::draw::Draw], tex: &crate::gpu::Tex) {
+fn render(renderer: &mut Renderer, draw: &crate::draw::Draw, floats: &[crate::draw::Draw], tex: &crate::gpu::Tex) -> Result<(), String> {
     let mut passes = Vec::with_capacity(1 + floats.len()); // alloc: a pass per picture, a shot's frame
     passes.push(Pass { draw, dest: Dest::Texture(tex.clone()), over: false });
     passes.extend(floats.iter().map(|f| Pass { draw: f, dest: Dest::Texture(tex.clone()), over: true }));
-    renderer.render_passes(&passes);
+    renderer.render_passes(&passes).map_err(|e| e.to_string())
 }
 
 /// The frame's floats (RGBA, rows top first) as a PFM: `PF`, little-endian (scale -1), RGB, rows bottom first. Logs the

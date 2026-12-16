@@ -31,14 +31,14 @@ pub const PIXEL_FORMAT: MTLPixelFormat = MTLPixelFormat::RGBA16Float;
 pub const FRAMES: usize = 3;
 
 /// Convert a compile-time `gpu::Slot` index to Metal's `usize` binding index.
-const fn slot_index(index: u32) -> usize {
+pub(crate) const fn slot_index(index: u32) -> usize {
     index as usize
 }
 
 pub type Dev = Retained<ProtocolObject<dyn MTLDevice>>;
 pub type Tex = Retained<ProtocolObject<dyn MTLTexture>>;
-type Buf = Retained<ProtocolObject<dyn MTLBuffer>>;
-type Pso = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
+pub(crate) type Buf = Retained<ProtocolObject<dyn MTLBuffer>>;
+pub(crate) type Pso = Retained<ProtocolObject<dyn MTLRenderPipelineState>>;
 
 pub enum Dest {
     Drawable(Retained<ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>>),
@@ -139,8 +139,7 @@ impl core::fmt::Display for ShaderError {
     }
 }
 
-/// Why [`Renderer::compiled`] could not make a renderer: a shader (its [`ShaderError`]), a brand mark (icons.rs), or a
-/// Metal object the device did not make.
+/// Renderer setup, frame encoding or Metal execution failed.
 pub enum RendererError {
     Shader(ShaderError),
     Mark(crate::icons::MarkError),
@@ -152,6 +151,9 @@ pub enum RendererError {
     NoAtlas,
     /// The device made no shared buffer for the brand marks' outline `curves` or `bands`.
     NoOutlineBuffer(&'static str),
+    NoCommandBuffer,
+    NoEncoder { pass: usize },
+    Frame { status: MTLCommandBufferStatus, error: Option<Retained<NSError>> },
 }
 
 impl From<ShaderError> for RendererError {
@@ -170,6 +172,15 @@ impl Show for RendererError {
             Self::NoSampler => out.str("Metal made no sampler"),
             Self::NoAtlas => out.str("Metal made no glyph atlas texture"),
             Self::NoOutlineBuffer(which) => out.str("Metal made no buffer for the brand marks' ").str(which),
+            Self::NoCommandBuffer => out.str("Metal made no frame command buffer"),
+            Self::NoEncoder { pass } => out.str("Metal made no render encoder for pass ").int(*pass),
+            Self::Frame { status, error } => {
+                out.str("frame ended in Metal status ").int(status.0);
+                match error {
+                    Some(e) => out.str(": ").str(&e.localizedDescription().to_string()),
+                    None => out.str(" without an error description"),
+                }
+            }
         };
     }
 }
@@ -420,15 +431,22 @@ impl Renderer {
     }
 
     /// Draw one target: [`Self::render_passes`] with one pass.
-    pub fn render(&mut self, draw: &Draw, dest: Dest) {
-        self.render_passes(&[Pass { draw, dest, over: false }]);
+    pub fn render(&mut self, draw: &Draw, dest: Dest) -> Result<(), RendererError> {
+        self.render_passes(&[Pass { draw, dest, over: false }])
     }
 
     /// Draw a frame's targets in order (the window, then each windowed overlay's own window), in one command buffer and
     /// one ring slot, so a frame that shows an overlay waits on the GPU no more than one that does not. Media and Kips are
     /// prepared once, for what every pass shows: preparing them a pass at a time would stop what only another pass shows.
-    pub fn render_passes(&mut self, passes: &[Pass<'_>]) {
+    /// Offscreen frames return after GPU completion. Window frames return after submission.
+    pub fn render_passes(&mut self, passes: &[Pass<'_>]) -> Result<(), RendererError> {
         self.sem.wait(DispatchTime::FOREVER);
+        // Only submitted frames advance the ring and the media completion watermark.
+        // Skipping a slot could let the next frame overwrite an in-flight buffer.
+        let Some(cmd) = self.queue.commandBuffer() else {
+            self.sem.signal();
+            return Err(RendererError::NoCommandBuffer);
+        };
         let ring_slot = self.slot;
         self.slot = (self.slot + 1) % FRAMES;
         // Media steps first (renders sent, frames pulled), then each Surface samples its latest finished picture.
@@ -450,15 +468,7 @@ impl Renderer {
                 self.kips.prepare(&self.queue, &all);
             }
         }
-        let Some(cmd) = self.queue.commandBuffer() else {
-            // Nothing of this frame reaches the GPU: what it marked sampled is free.
-            frames_done.fetch_max(serial, core::sync::atomic::Ordering::Release);
-            self.sem.signal();
-            return;
-        };
-        // Drawables presented once the frame is scheduled, with their layer's transaction; whether any target is a drawable.
-        let mut with_transaction = Vec::new(); // alloc: an overlay window's drawable or two a frame
-        let mut on_screen = false;
+        let mut encoded = Ok(());
         for (pass_no, pass) in passes.iter().enumerate() {
             let draw = pass.draw;
             let base = pass_no * RINGS;
@@ -491,9 +501,9 @@ impl Renderer {
                 .zip(&draw.texels)
                 .map(|(m, px)| self.picture(m.size[0] as usize, m.size[1] as usize, m.texel_bytes(), px))
                 .collect();
-            let (target, drawable) = match &pass.dest {
-                Dest::Drawable(d) => (d.texture(), Some(d.clone())),
-                Dest::Texture(t) => (t.clone(), None),
+            let target = match &pass.dest {
+                Dest::Drawable(d) => d.texture(),
+                Dest::Texture(t) => t.clone(),
             };
             let rp = MTLRenderPassDescriptor::new();
             // SAFETY: attachment 0 always exists.
@@ -516,13 +526,12 @@ impl Renderer {
                     if sg.count == 0 {
                         continue;
                     }
-                    if sg.kind == SegKind::Kip {
-                        let (lo, hi) = (sg.first as usize, (sg.first + sg.count) as usize);
-                        self.kips.draw(&enc, &draw.frame, &draw.kips[lo..hi]);
-                        continue;
-                    }
                     let (pso, vs_frame, vs_insts, fs_frame, buf, stride) = match sg.kind {
-                        SegKind::Kip => continue,
+                        SegKind::Kip => {
+                            let lo = sg.first as usize;
+                            self.kips.draw(&enc, &draw.frame, &draw.kips[lo..lo + sg.count as usize]);
+                            continue;
+                        }
                         SegKind::Panel => (
                             &self.panel,
                             shaders::panel_vs::frame.index,
@@ -698,18 +707,28 @@ impl Renderer {
                     }
                 }
                 enc.endEncoding();
+            } else {
+                // Drain any earlier passes through the usual completion handler. Returning here
+                // would strand the ring slot and leave sampled media pinned.
+                encoded = Err(RendererError::NoEncoder { pass: pass_no });
+                break;
             }
-            // A pass drawn over an earlier one's drawable (a phone's overlays over its view) is presented by that one.
-            if let Some(d) = drawable.filter(|_| !pass.over) {
+        }
+        drop(media);
+        // Present only complete frames. Overlays sharing a drawable present with their base pass.
+        let mut with_transaction = Vec::new();
+        let mut on_screen = false;
+        if encoded.is_ok() {
+            for pass in passes.iter().filter(|pass| !pass.over) {
+                let Dest::Drawable(d) = &pass.dest else { continue };
                 on_screen = true;
                 if d.layer().presentsWithTransaction() {
                     with_transaction.push(d);
                 } else {
-                    cmd.presentDrawable(ProtocolObject::from_ref(&*d));
+                    cmd.presentDrawable(ProtocolObject::from_ref(&**d));
                 }
             }
         }
-        drop(media);
         let (sem, gpu_ms) = (self.sem.clone(), self.gpu_ms.clone());
         let done = RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             // SAFETY: Metal hands the completed command buffer, alive for the handler.
@@ -733,7 +752,12 @@ impl Renderer {
         }
         if !on_screen {
             cmd.waitUntilCompleted();
+            let status = cmd.status();
+            if status != MTLCommandBufferStatus::Completed {
+                return Err(RendererError::Frame { status, error: cmd.error() });
+            }
         }
+        encoded
     }
 
     /// Read an offscreen texture back as tightly packed RGBA8 bytes, extended range clipped to SDR.

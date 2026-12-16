@@ -374,7 +374,7 @@ pub(super) fn write_table(list: &str, root: &Path, over: &[String], text: &str) 
         eprintln!("{}\n{SCRIPT}: {list} is not written: the list only falls", lines.join("\n"));
         std::process::exit(1);
     }
-    if let Err(e) = std::fs::write(root.join(list), text) {
+    if let Err(e) = atomic::write(&root.join(list), text.as_bytes()) {
         fail(SCRIPT, &format!("{list} is not written: {e}"));
     }
 }
@@ -550,13 +550,7 @@ pub(super) fn table_base<T, const N: usize>(
     count: impl FnOnce(&Path) -> Result<RatchetCounts<T>, TreeError>,
 ) -> TableBase<N> {
     let since = ratchet::since(root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    let dir = root.to_string_lossy();
-    let listed = git(root, &["-C", dir.as_ref(), "ls-tree", "--name-only", base, "--", policy.list])
-        .unwrap_or_else(|why| fail(SCRIPT, &format!("{base}: git could not list its tree: {why}")));
-    let rows = (!listed.trim().is_empty()).then(|| {
-        let spec = format!("{base}:{}", policy.list);
-        let text = git(root, &["-C", dir.as_ref(), "show", spec.as_str()])
-            .unwrap_or_else(|why| fail(SCRIPT, &format!("{base}: git could not show {}: {why}", policy.list)));
+    let rows = base_list::read(root, base, policy.list).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())).map(|text| {
         parse_table_rows(policy, &text).unwrap_or_else(|e| fail(SCRIPT, &format!("at the base {base}: {e}")))
     });
     let moves = match rows {

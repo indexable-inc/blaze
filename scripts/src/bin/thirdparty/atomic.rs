@@ -7,6 +7,20 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
+/// Own the temporary name until rename or explicit error cleanup. During
+/// unwinding there is no caller to return a second error to.
+struct Pending<'a>(Option<&'a Path>);
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            if let Err(error) = fs::remove_file(path) {
+                drop(writeln!(io::stderr().lock(), "removing {}: {error}", path.display()));
+            }
+        }
+    }
+}
+
 pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let permissions = match fs::symlink_metadata(path) {
@@ -34,6 +48,7 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     };
+    let mut pending = Pending(Some(&tmp));
     let publish = || -> io::Result<()> {
         file.write_all(bytes)?;
         if let Some(mode) = permissions {
@@ -43,7 +58,10 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
         drop(file);
         fs::rename(&tmp, path)
     };
-    if let Err(e) = publish() {
+    let result = publish();
+    // Never retry removal by name after the path could have been reused.
+    pending.0 = None;
+    if let Err(e) = result {
         if let Err(cleanup) = fs::remove_file(&tmp) {
             return Err(io::Error::new(e.kind(), format!("{e}; removing {}: {cleanup}", tmp.display())));
         }

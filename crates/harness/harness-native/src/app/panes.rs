@@ -48,7 +48,7 @@ pub(super) fn show_kip(node: View<'_>, look: Option<(&str, Option<&str>)>, fade:
     match p.try_cloned::<&KipStand>() {
         Some(s) if e.try_cloned::<&KipStand>() != Some(s) => _ = e.set(s),
         None if e.has(KipStand::id()) => _ = e.remove(KipStand::id()),
-        _ => {}
+        Some(_) | None => {}
     }
     let pose = harness_native_ui_motion_api::Pose { fade: fade.clamp(0.0, 1.0), ..Default::default() };
     if e.try_cloned::<&harness_native_ui_motion_api::Pose>().unwrap_or_default() != pose {
@@ -184,7 +184,7 @@ impl App {
                 Some((_, PaneKind::Archive)) => self.fill_archive_pane(pane),
                 Some((e, PaneKind::Chat)) => self.fill_chat_pane(pane, e),
                 None => self.fill_learn_pane(pane),
-                _ => {}
+                Some((_, PaneKind::Term)) => {}
             }
         }
     }
@@ -230,7 +230,7 @@ impl App {
         };
         match self.run_took(e) {
             Some(t) if s != "pending" && s != "skipped" => format!("{s} \u{00B7} {t}"),
-            _ => s,
+            Some(_) | None => s,
         }
     }
 
@@ -633,24 +633,24 @@ impl App {
         self.pointer.y = y / z;
     }
 
-    /// The viewport cell of terminal `t` under the pointer (row, column), clamped to the grid when `clamp`, else only
-    /// within it.
-    fn pointer_cell(&self, t: u64, clamp: bool) -> Option<(i64, u16)> {
+    /// Keep fractional cells until the VT encoder knows the report format.
+    fn pointer_grid(&self, t: u64, clamp: bool) -> Option<(f32, f32)> {
         let g = self.get::<TermGrid>(t);
         let (x, y) = (self.pointer.x, self.pointer.y);
         if g.w <= 0.0 || (!clamp && !g.holds(x, y, 4.0)) {
             return None;
         }
-        let (cols, rows) = self.input_of(t).size;
         let top = self.get::<TermScroll>(t).top;
-        let col = ((x - g.x) / self.grid.cw).floor().clamp(0.0, f32::from(cols.max(1) - 1)) as u16;
-        let row = ((y - top) / self.grid.ch).floor().clamp(0.0, f32::from(rows.max(1) - 1)) as i64;
-        Some((row, col))
+        Some(((x - g.x) / self.grid.cw, (y - top) / self.grid.ch))
     }
 
-    /// The pointer's cell as a mouse report to `t` addresses it (viewport column and row).
-    fn report_cell(&self, t: u64) -> Option<(u16, u16)> {
-        self.pointer_cell(t, true).map(|(r, c)| (c, r as u16))
+    /// The viewport cell (row, column), clamped to the grid for selection drags.
+    fn pointer_cell(&self, t: u64, clamp: bool) -> Option<(i64, u16)> {
+        let (x, y) = self.pointer_grid(t, clamp)?;
+        let (cols, rows) = self.input_of(t).size;
+        let col = x.floor().clamp(0.0, f32::from(cols.max(1) - 1)) as u16;
+        let row = y.floor().clamp(0.0, f32::from(rows.max(1) - 1)) as i64;
+        Some((row, col))
     }
 
     /// Whether the pointer goes to `t`'s program: it turned a mouse mode on, and Shift is not held to select instead.
@@ -658,17 +658,17 @@ impl App {
         self.input_of(t).modes.mouse != MouseTracking::None && !m.shift && self.palette.is_none()
     }
 
-    fn report_mouse(&mut self, t: u64, b: Button, act: MouseAct, m: KeyMods) {
-        let Some((col, row)) = self.report_cell(t) else { return };
+    fn report_mouse(&mut self, t: u64, b: Button, act: MouseAct, m: KeyMods, count: usize) {
+        let Some(pos) = self.pointer_grid(t, true) else { return };
         let mut tm = self.get::<TermMouse>(t);
-        if act == MouseAct::Motion && tm.reported == Some((col, row)) {
-            return;
-        }
-        tm.reported = Some((col, row));
-        self.put(t, tm);
-        let bytes = term::mouse(b, act, col, row, m, &self.input_of(t).modes);
+        let bytes = term::mouse(b, act, pos, m, &self.input_of(t), &mut tm.reported);
         if !bytes.is_empty() {
-            self.send_to(t, &bytes);
+            self.put(t, tm);
+            if count == 1 {
+                self.send_to(t, &bytes);
+            } else {
+                self.send_to(t, &bytes.repeat(count));
+            }
         }
     }
 
@@ -727,7 +727,7 @@ impl App {
         }
         if let Some(t) = self.term_with(|a, t| a.get::<TermMouse>(t).report.is_some()) {
             if let Some(b) = self.get::<TermMouse>(t).button() {
-                self.report_mouse(t, b, MouseAct::Motion, m);
+                self.report_mouse(t, b, MouseAct::Motion, m, 1);
             }
         } else if let Some(t) = self.term_with(|a, t| a.get::<TermSelection>(t).selecting) {
             if let Some((vr, col)) = self.pointer_cell(t, true) {
@@ -744,12 +744,10 @@ impl App {
                     }),
                 );
             }
-        } else if let Some(t) = self.term_at()
-            && self.input_of(t).modes.mouse == MouseTracking::Any
-            && self.reporting(t, m)
-            && self.pointer_cell(t, false).is_some()
-        {
-            self.report_mouse(t, Button::None, MouseAct::Motion, m);
+        } else if let Some(t) = self.term_at() {
+            if self.input_of(t).modes.mouse == MouseTracking::Any && self.reporting(t, m) {
+                self.report_mouse(t, Button::None, MouseAct::Motion, m, 1);
+            }
         }
         self.poke();
     }
@@ -816,7 +814,7 @@ impl App {
         if self.reporting(t, m) {
             self.set_sel(t, None);
             self.put(t, TermMouse { report: Some(TermMouse::code(b)), reported: None });
-            self.report_mouse(t, b, MouseAct::Press, m);
+            self.report_mouse(t, b, MouseAct::Press, m, 1);
             return;
         }
         if b != Button::Left {
@@ -861,16 +859,16 @@ impl App {
         let code = TermMouse::code(b);
         if let Some(t) = self.term_with(|a, t| a.get::<TermMouse>(t).report == Some(code)) {
             self.put(t, TermMouse { report: None, ..self.get::<TermMouse>(t) });
-            self.report_mouse(t, b, MouseAct::Release, m);
-        } else if b == Button::Left
-            && let Some(t) = self.term_with(|a, t| a.get::<TermSelection>(t).selecting)
-        {
-            let mut ts = self.get::<TermSelection>(t);
-            ts.selecting = false;
-            if ts.unit == Unit::Cell && ts.sel.is_some_and(|(a, b)| a == b) {
-                ts.sel = None;
+            self.report_mouse(t, b, MouseAct::Release, m, 1);
+        } else if b == Button::Left {
+            if let Some(t) = self.term_with(|a, t| a.get::<TermSelection>(t).selecting) {
+                let mut ts = self.get::<TermSelection>(t);
+                ts.selecting = false;
+                if ts.unit == Unit::Cell && ts.sel.is_some_and(|(a, b)| a == b) {
+                    ts.sel = None;
+                }
+                self.put(t, ts);
             }
-            self.put(t, ts);
         }
         self.poke();
     }
@@ -993,21 +991,13 @@ impl App {
             st.wheel -= n;
             self.put(t, st);
             let count = n.abs() as usize;
-            let bytes = if report {
-                let (col, row) = self.report_cell(t).unwrap_or((0, 0));
-                term::mouse(
-                    if n > 0.0 { Button::WheelUp } else { Button::WheelDown },
-                    MouseAct::Press,
-                    col,
-                    row,
-                    m,
-                    &modes,
-                )
-                .repeat(count)
+            if report {
+                let b = if n > 0.0 { Button::WheelUp } else { Button::WheelDown };
+                self.report_mouse(t, b, MouseAct::Press, m, count);
             } else {
-                self.keys.press(if n > 0.0 { term::UP } else { term::DOWN }, &modes).repeat(count)
-            };
-            self.send_to(t, &bytes);
+                let bytes = self.keys.press(if n > 0.0 { term::UP } else { term::DOWN }, &modes).repeat(count);
+                self.send_to(t, &bytes);
+            }
             return;
         }
         let max = input.history as f32;
@@ -1059,12 +1049,12 @@ impl App {
         if self.genui_common_key(k) {
             return super::Outcome::None;
         }
-        if k.action != KeyAction::Release
-            && let Some(c) = crate::keys::Chord::of(k.code, k.unshifted, k.mods)
-        {
-            let out = self.dispatch(&c);
-            if out != super::Outcome::None {
-                return out;
+        if k.action != KeyAction::Release {
+            if let Some(c) = crate::keys::Chord::of(k.code, k.unshifted, k.mods) {
+                let out = self.dispatch(&c);
+                if out != super::Outcome::None {
+                    return out;
+                }
             }
         }
         self.key_unbound(k);

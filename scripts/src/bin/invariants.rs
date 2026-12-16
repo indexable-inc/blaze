@@ -10,7 +10,7 @@
 //! with its words, where the Python raised `CalledProcessError` (a traceback, exit status 1).
 
 /// What the usage error prints: harness/v2/invariants.py's docstring, with this script's commands.
-const DOC: &str = r#"invariants.py: blaze's invariants, refinements and reference models as a list people and tools
+const DOC: &str = r#"invariants: blaze's invariants, refinements and reference models as a list people and tools
 read (docs/plan.md, "Proof by check"). The code is their one home; this script finds them,
 holds each to its proof, and writes the list, docs/plan/invariants.md.
 
@@ -74,14 +74,16 @@ by crate count; `claims` prints all of them as JSON.
 
 #[path = "thirdparty/atomic.rs"]
 mod atomic;
+#[path = "thirdparty/checkout.rs"]
+mod checkout;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use blaze_script::{
-    Value, fail, git,
+    Value, fail,
     input::{self, Fields, Input, InputError},
     json,
     pystr::{lstrip, splitlines, strip},
@@ -89,7 +91,7 @@ use blaze_script::{
     regex::Regex,
 };
 
-const SCRIPT: &str = "invariants.py";
+const SCRIPT: &str = "invariants";
 const LIST: &str = "docs/plan/invariants.md";
 const KINDS: [(&str, &str); 3] =
     [("invariant", "Invariants"), ("refinement", "Refinements"), ("model", "Reference models")];
@@ -629,8 +631,13 @@ fn base_ledger(p: &Patterns, text: &str) -> Option<(BTreeMap<String, String>, BT
         let cells: Vec<&str> = line.split('|').map(strip).collect();
         // `| crate | none | unverified | ...`: the empty cells either side of the bars.
         if cells.len() == RUNGS.len() + 3 && cells[1] != "crate" && !cells[1].starts_with("---") {
-            let count = |at: usize| cells[at].parse::<usize>().unwrap_or(0);
-            open.insert(cells[1].to_owned(), count(2) + count(3));
+            let count = |at: usize| cells[at].parse::<usize>()
+                .unwrap_or_else(|e| fail(SCRIPT, &format!("base {LIST}: invalid count in {line:?}: {e}")));
+            let total = count(2).checked_add(count(3))
+                .unwrap_or_else(|| fail(SCRIPT, &format!("base {LIST}: open count overflow in {line:?}")));
+            if open.insert(cells[1].to_owned(), total).is_some() {
+                fail(SCRIPT, &format!("base {LIST}: duplicate totals for {}", cells[1]));
+            }
         }
     }
     Some((levels, open))
@@ -688,12 +695,8 @@ fn claims_json(found: &Found) -> String {
 }
 
 fn find(p: &Patterns, root: &Path) -> Found {
-    let ran = blaze_script::run(&["git", "ls-files", "-z", "--", "crates/*.rs", "harness/*.rs"], root)
+    let listed = checkout::git(root, &["ls-files", "-z", "--", "crates/*.rs", "harness/*.rs"])
         .unwrap_or_else(|e| fail(SCRIPT, &e));
-    if ran.status != 0 {
-        fail(SCRIPT, &format!("git ls-files exited {}: {}", ran.status, ran.err()));
-    }
-    let listed = String::from_utf8(ran.stdout).unwrap_or_else(|e| fail(SCRIPT, &format!("git ls-files: {e}")));
     let mut listed: Vec<&str> = listed.split_terminator('\0').collect();
     listed.sort_unstable();
     let n = listed.len();
@@ -888,8 +891,8 @@ fn listing(found: &Found) -> String {
 }
 
 fn main_with(p: &Patterns, it: &Args) {
-    let root: PathBuf =
-        std::fs::canonicalize(&it.root).unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", it.root)));
+    let compare = (it.command == "check").then_some(it.base.as_str());
+    let (root, commit) = checkout::resolve(SCRIPT, &it.root, compare);
     let mut found = find(p, &root);
     let (names, contracts) = theorems(&root);
     found.claims.extend(contracts);
@@ -906,12 +909,13 @@ fn main_with(p: &Patterns, it: &Args) {
         return;
     }
     let mut wrong = problems(&found, Some(&root));
-    let shown = format!("{}:{LIST}", it.base);
-    let base = match git(&root, &["show", "--end-of-options", &shown]) {
+    let Some(commit) = commit else { fail(SCRIPT, "missing comparison commit") };
+    let shown = format!("{commit}:./{LIST}");
+    let base = match checkout::git(&root, &["cat-file", "blob", &shown]) {
         Ok(text) => text,
         Err(e) => fail(SCRIPT, &format!("the base ledger {shown} is not readable: {e}")),
     };
-    let held = base_ledger(p, &base);
+    let held = base_ledger(p, &blaze_script::universal_newlines(base));
     if held.is_none() {
         eprintln!("{SCRIPT}: {shown} has no Claims section: this is the first ledger, nothing to hold the claims to");
     }

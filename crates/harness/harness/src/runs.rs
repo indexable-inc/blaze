@@ -24,7 +24,6 @@ use crate::{archive, db, paths};
 use blaze_data::{ToValue, value};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncReadExt;
@@ -40,7 +39,7 @@ struct Live {
 }
 
 struct Store {
-    next: AtomicU64,
+    last: Mutex<Option<u64>>,
     live: Mutex<HashMap<String, Arc<Live>>>,
 }
 
@@ -51,17 +50,53 @@ pub fn any_live() -> bool { !store().live.lock().is_empty() }
 
 fn store() -> &'static Store {
     static S: OnceLock<Store> = OnceLock::new();
-    S.get_or_init(|| {
-        // Ids stay unique across daemon restarts: continue after the highest one on disk.
-        let max = std::fs::read_dir(dir())
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| e.file_name().to_str()?.strip_prefix('r')?.parse::<u64>().ok())
-            .max()
-            .unwrap_or(0);
-        Store { next: AtomicU64::new(max + 1), live: Mutex::new(HashMap::new()) }
-    })
+    S.get_or_init(|| Store { last: Mutex::new(None), live: Mutex::new(HashMap::new()) })
+}
+
+fn visit_run_ids(root: &Path, mut visit: impl FnMut(u64)) -> Result<()> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => bail!("list runs in {}: {e}", root.display()),
+    };
+    for entry in entries {
+        let name = entry.with_context(|| format!("read entry in {}", root.display()))?.file_name();
+        let Some(digits) = name.to_str().and_then(|s| s.strip_prefix('r')) else { continue };
+        if digits.starts_with('0') || digits.starts_with('+') {
+            continue;
+        }
+        if let Ok(n) = digits.parse::<u64>() {
+            visit(n);
+        }
+    }
+    Ok(())
+}
+
+fn create_run_dir(st: &Store) -> Result<(String, PathBuf)> {
+    let root = dir();
+    std::fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
+    let mut last = st.last.lock();
+    let mut n = match *last {
+        Some(n) => n,
+        None => {
+            let mut max = 0u64;
+            visit_run_ids(&root, |id| max = max.max(id))?;
+            max
+        }
+    };
+    loop {
+        n = n.checked_add(1).context("run IDs exhausted")?;
+        let id = format!("r{n}");
+        let d = root.join(&id);
+        match std::fs::create_dir(&d) {
+            Ok(()) => {
+                *last = Some(n);
+                return Ok((id, d));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => bail!("create {}: {e}", d.display()),
+        }
+    }
 }
 
 pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64 }
@@ -71,7 +106,8 @@ fn run_dir(id: &str) -> Result<PathBuf> {
         bail!("bad run id {id:?} (want r<N>)");
     }
     let d = dir().join(id);
-    if !d.join("meta.json").exists() {
+    let path = d.join("meta.json");
+    if !path.try_exists().with_context(|| format!("inspect {}", path.display()))? {
         bail!("no run {id}");
     }
     Ok(d)
@@ -344,10 +380,7 @@ fn start(
     parent: Option<String>, stdin: Option<String>, name: Option<String>, live_stdin: bool, a: H,
 ) -> Result<Value> {
     let st = store();
-    let n = st.next.fetch_add(1, Ordering::Relaxed);
-    let id = format!("r{n}");
-    let d = dir().join(&id);
-    std::fs::create_dir_all(&d)?;
+    let (id, d) = create_run_dir(st)?;
     let cwd = cwd.unwrap_or_else(|| std::env::var("HOME").unwrap_or_else(|_| "/".into()));
     let parts = split(&cmd).unwrap_or_else(|| vec![(Op::Seq, vec![cmd.clone()])]);
     let mut stages = vec![];
@@ -392,6 +425,9 @@ fn start(
         c.env("HARNESS_SESSION", s.to_string());
     }
     c.process_group(0).kill_on_drop(false);
+    // A failed capture setup must not leave an unwatched child in the live registry.
+    let stderr_path = d.join("final.err");
+    let stderr_file = std::fs::File::create(&stderr_path).with_context(|| format!("create {}", stderr_path.display()))?;
     let mut child = c.spawn().with_context(|| format!("spawn {bash}"))?;
     let pid = child.id().unwrap_or(0);
     if let (Some(w), Some(text)) = (stdin_pipe.as_mut(), stdin.as_deref().filter(|_| live_stdin)) {
@@ -412,13 +448,7 @@ fn start(
     let mut err = child.stderr.take().ok_or_else(|| err!("no stderr pipe"))?;
     let id2 = id.clone();
     tokio::spawn(async move {
-        let mut f = match tokio::fs::File::create(d.join("final.err")).await {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("run {id2}: final.err: {e}");
-                return;
-            }
-        };
+        let mut f = tokio::fs::File::from_std(stderr_file);
         let (eof_tx, mut eof_rx) = watch::channel(false);
         tokio::spawn(async move {
             let mut buf = vec![0u8; 64 * 1024];
@@ -443,12 +473,16 @@ fn start(
             Ok(s) => (s.code(), s.signal()),
             Err(_) => (None, None),
         };
-        if let Ok(mut m) = read_meta(&d, a) {
+        let finalized = read_meta(&d, a).and_then(|m| {
+            let mut m = m.context("missing meta.json")?;
             json::set(&mut m, "end_ms", &now_ms(), a);
             json::set(&mut m, "exit_code", &code, a);
             json::set(&mut m, "signal", &sig.map(sig_name), a);
             overlay(&d, &mut m, false, a);
-            let _ = write_meta(&d, &m, a);
+            write_meta(&d, &m, a)
+        });
+        if let Err(e) = finalized {
+            eprintln!("finalize run {id2}: {e:#}");
         }
         store().live.lock().remove(&id2);
         let id3 = id2.clone();
@@ -482,8 +516,14 @@ fn write_meta(d: &Path, m: &Value, a: H) -> Result<()> {
     Ok(())
 }
 
-fn read_meta(d: &Path, a: H) -> Result<Value> {
-    Ok(json::read_bytes(&std::fs::read(d.join("meta.json"))?, a)?)
+fn read_meta(d: &Path, a: H) -> Result<Option<Value>> {
+    let path = d.join("meta.json");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => bail!("read {}: {e}", path.display()),
+    };
+    Ok(Some(json::read_bytes(&bytes, a).with_context(|| format!("decode {}", path.display()))?))
 }
 
 fn mtime_ms(p: &Path) -> Option<u64> {
@@ -557,17 +597,20 @@ pub fn backfill(a: H) {
 }
 
 fn status(id: &str, with_procs: bool, a: H) -> Result<Value> {
-    let d = run_dir(id)?;
-    let mut m = read_meta(&d, a)?;
+    status_at(id, &run_dir(id)?, with_procs, a)?.with_context(|| format!("no run {id}"))
+}
+
+fn status_at(id: &str, d: &Path, with_procs: bool, a: H) -> Result<Option<Value>> {
+    let Some(mut m) = read_meta(d, a)? else { return Ok(None) };
     let live = store().live.lock().get(id).cloned();
-    overlay(&d, &mut m, live.is_some(), a);
-    let final_out: u64 = terminal_files(&m, &d).iter().map(|p| size(p)).sum();
+    overlay(d, &mut m, live.is_some(), a);
+    let final_out: u64 = terminal_files(&m, d).iter().map(|p| size(p)).sum();
     json::set(&mut m, "final_out_bytes", &final_out, a);
     json::set(&mut m, "final_err_bytes", &size(&d.join("final.err")), a);
     if let (Some(l), true) = (live, with_procs) {
         json::set(&mut m, "procs", &descendants(l.pid, a), a);
     }
-    Ok(m)
+    Ok(Some(m))
 }
 
 /// Live processes under `root` (inclusive), from ps.
@@ -599,30 +642,30 @@ fn descendants(root: u32, a: H) -> Vec<Value> {
 /// were posted under, when the index knows one.
 fn list(session: Option<u64>, limit: usize, before: Option<u64>, q: Option<&str>, a: H) -> Result<Value> {
     let q = q.map(str::trim).filter(|q| !q.is_empty()).map(str::to_lowercase);
-    let mut ids: Vec<u64> = std::fs::read_dir(dir())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.strip_prefix('r')?.parse().ok())
-        .filter(|&n: &u64| before.is_none_or(|b| n < b))
-        .collect();
+    let root = dir();
+    let mut out: Vec<Value> = vec![];
+    let mut ids = vec![];
+    visit_run_ids(&root, |n| {
+        if before.is_none_or(|b| n < b) {
+            ids.push(n);
+        }
+    })?;
     ids.sort_unstable_by(|a, b| b.cmp(a));
-    let mut out = vec![];
     let mut owners: BTreeMap<String, Option<u64>> = BTreeMap::new();
     for n in ids {
         if out.len() >= limit {
             break;
         }
         let id = format!("r{n}");
-        let Ok(mut m) = status(&id, false, a) else { continue };
+        // A run may be awaiting its first metadata write or have been removed since the scan.
+        let Some(mut m) = status_at(&id, &root.join(&id), false, a)? else { continue };
         if session.is_some() && J::of(&m).k("session").u64() != session {
             continue;
         }
-        if let Some(q) = &q
-            && id != *q
-            && !J::of(&m).k("cmd").str().is_some_and(|c| c.to_lowercase().contains(q.as_str()))
-        {
-            continue;
+        if let Some(q) = &q {
+            if id != *q && !J::of(&m).k("cmd").str().is_some_and(|c| c.to_lowercase().contains(q.as_str())) {
+                continue;
+            }
         }
         let repl = J::of(&m)
             .k("session")
@@ -724,7 +767,7 @@ pub fn chunk_times(path: &Path) -> Option<Vec<(u64, u64)>> {
 /// stdout and every stage's stderr), as `chunks` of `{err, data}`; `offset` counts bytes of that merged sequence.
 fn read_ordered(id: &str, stage: Option<usize>, offset: u64, max: usize, wait_ms: u64, a: H) -> Result<Value> {
     let d = run_dir(id)?;
-    let m = read_meta(&d, a)?;
+    let m = read_meta(&d, a)?.with_context(|| format!("no run {id}"))?;
     let jm = J::of(&m);
     let n = jm.k("stages").list().len();
     let terminal: Vec<usize> = match stage {
@@ -798,7 +841,7 @@ fn read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max: usize, w
         return read_ordered(id, stage, offset, max, wait_ms, a);
     }
     let d = run_dir(id)?;
-    let m = read_meta(&d, a)?;
+    let m = read_meta(&d, a)?.with_context(|| format!("no run {id}"))?;
     let files = match (stage, stream) {
         (Some(k), "out" | "stdout") => vec![d.join(format!("s{k}.out"))],
         (Some(k), "err" | "stderr") => vec![d.join(format!("s{k}.err"))],

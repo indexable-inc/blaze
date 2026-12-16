@@ -125,6 +125,9 @@ impl History {
     }
 
     fn save(&mut self, limit: usize, text: &str, cursor: usize) using alloc: Alloc<'_> {
+        if limit == 0 {
+            return;
+        }
         if self.len == self.slots.len() && self.len < limit {
             // The ring cannot wrap before reaching the fixed limit.
             self.slots.reserve(1);
@@ -143,10 +146,10 @@ impl History {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum InsertEditGroup {
-    None,
-    Typing,
-    Deleting,
+enum DotReplay {
+    Idle,
+    BeforeEdit,
+    Checkpointed,
 }
 
 /// Pending multi-key Normal/Visual sequence.
@@ -176,9 +179,10 @@ pub struct VimMachine<'a> {
     count_buf: usize,
     pending: Pending,
     last_find: Option<(FindKind, char)>,
-    insert_group: InsertEditGroup,
+    // Expected (cursor, buffer length) after the host applies an Insert key.
+    expected_insert: Option<(usize, usize)>,
     is_recording: bool,
-    replaying_dot: bool,
+    replay: DotReplay,
 }
 
 struct VimStorage<'a> {
@@ -213,19 +217,22 @@ impl<'a> VimMachine<'a> {
             storage: LinearGuard::new(storage, release),
             opts: VimOpts {
                 initial_mode: opts.initial_mode,
-                max_undo: opts.max_undo.max(1),
+                max_undo: opts.max_undo,
                 max_count: opts.max_count.max(1),
             },
             mode: opts.initial_mode,
             cursor: 0,
-            visual_anchor: None,
+            visual_anchor: match opts.initial_mode {
+                Mode::Visual | Mode::VisualLine => Some(0),
+                Mode::Normal | Mode::Insert => None,
+            },
             desired_col: None,
             count_buf: 0,
             pending: Pending::None,
             last_find: None,
-            insert_group: InsertEditGroup::None,
+            expected_insert: None,
             is_recording: false,
-            replaying_dot: false,
+            replay: DotReplay::Idle,
         }
     }
 
@@ -336,55 +343,40 @@ impl<'a> VimMachine<'a> {
 
     /// Switch mode explicitly (e.g. entering Insert on new prompt or Reset).
     pub fn set_mode(&mut self, text: &str, mode: Mode) {
+        self.cancel_recording();
         self.mode = mode;
         self.pending = Pending::None;
         self.count_buf = 0;
-        self.insert_group = InsertEditGroup::None;
         if matches!(mode, Mode::Visual | Mode::VisualLine) {
             self.visual_anchor = Some(clamp_normal_cursor(text, self.cursor));
         } else {
             self.visual_anchor = None;
         }
-        if mode == Mode::Normal {
-            self.cursor = clamp_normal_cursor(text, self.cursor);
-        } else {
-            self.cursor = clamp_boundary(text, self.cursor);
-        }
+        self.set_cursor(text, self.cursor);
     }
 
     /// Reset transient state for a brand new prompt line (clears undo/redo & pending keys).
     pub fn reset_for_new_buffer(&mut self) {
-        self.mode = self.opts.initial_mode;
         self.cursor = 0;
-        self.visual_anchor = None;
-        self.desired_col = None;
-        self.count_buf = 0;
-        self.pending = Pending::None;
+        self.set_mode("", self.opts.initial_mode);
         let alloc = self.storage.alloc;
         self.storage.undo_stack.clear(alloc);
         self.storage.redo_stack.clear(alloc);
-        self.insert_group = InsertEditGroup::None;
-        self.is_recording = false;
-        self.storage.recording_keys.clear();
     }
 
     /// Record an undo snapshot before an external host mutation (paste, drag-drop, completion,
     /// abbreviation expansion, kill-ring) so `u` and `Cmd+Z` undo it seamlessly.
     pub fn checkpoint_undo(&mut self, text: &str) {
-        self.insert_group = InsertEditGroup::None;
         self.push_undo_raw(text);
     }
 
-    /// Coalesced undo checkpoint for single-char typing/backspace in Insert mode.
-    fn checkpoint_insert_op(&mut self, text: &str, group: InsertEditGroup) {
-        if group == InsertEditGroup::None || group != self.insert_group || self.storage.undo_stack.len == 0
-        {
-            self.push_undo_raw(text);
-        }
-        self.insert_group = group;
-    }
-
     fn push_undo_raw(&mut self, text: &str) {
+        // The operator and all replayed insertion keys form one undo step.
+        match self.replay {
+            DotReplay::Idle => {}
+            DotReplay::BeforeEdit => self.replay = DotReplay::Checkpointed,
+            DotReplay::Checkpointed => return,
+        }
         let alloc = self.storage.alloc;
         if self.storage.undo_stack.last().is_some_and(|last| {
             last.cursor == self.cursor && last.text.as_str() == text
@@ -410,15 +402,7 @@ impl<'a> VimMachine<'a> {
         }
         let old_len = buf.text().len();
         buf.replace_range(0, old_len, prev.text.as_str());
-        self.cursor = if self.mode == Mode::Insert {
-            clamp_boundary(buf.text(), prev.cursor)
-        } else {
-            clamp_normal_cursor(buf.text(), prev.cursor)
-        };
-        self.visual_anchor = None;
-        self.pending = Pending::None;
-        self.count_buf = 0;
-        self.insert_group = InsertEditGroup::None;
+        self.restore_cursor(buf.text(), prev.cursor);
         true
     }
 
@@ -434,20 +418,21 @@ impl<'a> VimMachine<'a> {
         }
         let old_len = buf.text().len();
         buf.replace_range(0, old_len, next.text.as_str());
-        self.cursor = if self.mode == Mode::Insert {
-            clamp_boundary(buf.text(), next.cursor)
-        } else {
-            clamp_normal_cursor(buf.text(), next.cursor)
-        };
-        self.visual_anchor = None;
-        self.pending = Pending::None;
-        self.count_buf = 0;
-        self.insert_group = InsertEditGroup::None;
+        self.restore_cursor(buf.text(), next.cursor);
         true
     }
 
+    fn restore_cursor(&mut self, text: &str, cursor: usize) {
+        self.cursor = cursor;
+        let mode = match self.mode {
+            Mode::Insert => Mode::Insert,
+            Mode::Normal | Mode::Visual | Mode::VisualLine => Mode::Normal,
+        };
+        self.set_mode(text, mode);
+    }
+
     fn begin_recording(&mut self, first: KeyEvent) {
-        if self.replaying_dot {
+        if self.replay != DotReplay::Idle {
             return;
         }
         self.storage.recording_keys.clear();
@@ -456,7 +441,7 @@ impl<'a> VimMachine<'a> {
     }
 
     fn push_recorded(&mut self, ev: KeyEvent) {
-        if self.is_recording && !self.replaying_dot {
+        if self.is_recording && self.replay == DotReplay::Idle {
             if self.storage.recording_keys.len() == 512 {
                 // A truncated change can replay a deletion without the replacement.
                 self.cancel_recording();
@@ -468,7 +453,7 @@ impl<'a> VimMachine<'a> {
     }
 
     fn finish_recording(&mut self) {
-        if self.is_recording && !self.replaying_dot && !self.storage.recording_keys.is_empty() {
+        if self.is_recording && self.replay == DotReplay::Idle && !self.storage.recording_keys.is_empty() {
             let storage = &mut *self.storage;
             swap_linear(&mut storage.last_dot, &mut storage.recording_keys);
         }
@@ -477,6 +462,7 @@ impl<'a> VimMachine<'a> {
     }
 
     fn cancel_recording(&mut self) {
+        self.expected_insert = None;
         self.is_recording = false;
         self.storage.recording_keys.clear();
     }
@@ -505,11 +491,39 @@ impl<'a> VimMachine<'a> {
         objects: &O,
     ) -> Outcome {
         self.cursor = clamp_boundary(buf.text(), self.cursor);
-        match self.mode {
-            Mode::Insert => self.feed_insert(key, buf),
+        if self.mode == Mode::Insert {
+            if let Some(expected) = self.expected_insert.take() {
+                // Shell completions and host-only typing can bypass feed(). Replaying
+                // just the recorded deletion would destroy the next selection.
+                if expected != (self.cursor, buf.text().len()) {
+                    self.cancel_recording();
+                    self.storage.last_dot.clear();
+                }
+            }
+            return self.feed_insert(key, buf);
+        }
+        let key = if key.mods.ctrl && !key.mods.alt && key.code == KeyCode::Char('[') {
+            KeyEvent::key(KeyCode::Escape)
+        } else {
+            key
+        };
+        let redo = self.mode == Mode::Normal && self.pending == Pending::None
+            && key.code == KeyCode::Char('r');
+        if key.mods.alt || (key.mods.ctrl && !redo) {
+            self.pending = Pending::None;
+            self.count_buf = 0;
+            self.cancel_recording();
+            return Outcome::PassThrough;
+        }
+        let outcome = match self.mode {
+            Mode::Insert => unreachable!(),
             Mode::Normal => self.feed_normal(key, buf, objects),
             Mode::Visual | Mode::VisualLine => self.feed_visual(key, buf, objects),
+        };
+        if self.mode == Mode::Insert && self.is_recording {
+            self.expected_insert = Some((self.cursor, buf.text().len()));
         }
+        outcome
     }
 
     // =========================================================================
@@ -517,13 +531,12 @@ impl<'a> VimMachine<'a> {
     // =========================================================================
 
     fn feed_insert<B: TextBuffer>(&mut self, key: KeyEvent, buf: &mut B) -> Outcome {
-        if key.code == KeyCode::Escape || (key.mods.ctrl && key.code == KeyCode::Char('[')) {
+        if !key.mods.alt && (key.code == KeyCode::Escape || (key.mods.ctrl && key.code == KeyCode::Char('['))) {
             if self.is_recording {
                 self.push_recorded(key);
                 self.finish_recording();
             }
             self.mode = Mode::Normal;
-            self.insert_group = InsertEditGroup::None;
             // Standard Vim: leaving Insert steps back one char unless at column 0.
             let lb = line_bounds(buf.text(), self.cursor);
             if self.cursor > lb.start {
@@ -534,32 +547,27 @@ impl<'a> VimMachine<'a> {
         }
 
         // During `.` dot-replay, replay typed insert characters directly into `buf`.
-        if self.replaying_dot {
+        if self.replay != DotReplay::Idle {
             match key.code {
                 KeyCode::Char(ch) if !key.mods.ctrl && !key.mods.alt => {
                     let mut tmp = [0u8; 4];
                     let s = ch.encode_utf8(&mut tmp);
-                    self.checkpoint_insert_op(buf.text(), InsertEditGroup::Typing);
+                    self.push_undo_raw(buf.text());
                     buf.replace_range(self.cursor, self.cursor, s);
                     self.cursor += s.len();
                     return Outcome::Handled { mutated: true, yanked: false };
                 }
-                KeyCode::Enter => {
-                    self.checkpoint_insert_op(buf.text(), InsertEditGroup::None);
-                    buf.replace_range(self.cursor, self.cursor, "\n");
-                    self.cursor += 1;
-                    return Outcome::Handled { mutated: true, yanked: false };
-                }
                 KeyCode::Backspace => {
-                    if self.cursor > 0 {
-                        self.checkpoint_insert_op(buf.text(), InsertEditGroup::Deleting);
-                        let p = prev_char(buf.text(), self.cursor);
-                        buf.replace_range(p, self.cursor, "");
-                        self.cursor = p;
+                    if self.cursor == 0 {
+                        return Outcome::Handled { mutated: false, yanked: false };
                     }
+                    self.push_undo_raw(buf.text());
+                    let p = prev_char(buf.text(), self.cursor);
+                    buf.replace_range(p, self.cursor, "");
+                    self.cursor = p;
                     return Outcome::Handled { mutated: true, yanked: false };
                 }
-                KeyCode::Char(_) | KeyCode::Escape | KeyCode::Delete | KeyCode::Left
+                KeyCode::Char(_) | KeyCode::Escape | KeyCode::Enter | KeyCode::Delete | KeyCode::Left
                 | KeyCode::Right | KeyCode::Up | KeyCode::Down | KeyCode::Home
                 | KeyCode::End | KeyCode::Tab => {
                     return Outcome::Handled { mutated: false, yanked: false };
@@ -570,12 +578,29 @@ impl<'a> VimMachine<'a> {
         // Record insert-mode character/backspace edits for `.` dot-repeat while letting
         // the host handle full shell insert ergonomics (abbreviations, history, completion).
         if self.is_recording {
-            match key.code {
-                KeyCode::Char(_) if !key.mods.ctrl && !key.mods.alt => self.push_recorded(key),
-                KeyCode::Backspace => self.push_recorded(key),
+            let len = buf.text().len();
+            self.expected_insert = match key.code {
+                KeyCode::Char(ch) if !key.mods.ctrl && !key.mods.alt => {
+                    Some((self.cursor + ch.len_utf8(), len + ch.len_utf8()))
+                }
+                KeyCode::Backspace if !key.mods.ctrl && !key.mods.alt => {
+                    // A no-op here could delete real text when repeated elsewhere.
+                    if self.cursor == 0 {
+                        self.expected_insert = Some((0, len));
+                        return Outcome::PassThrough;
+                    }
+                    let prev = prev_char(buf.text(), self.cursor);
+                    Some((prev, len - (self.cursor - prev)))
+                }
                 KeyCode::Char(_) | KeyCode::Escape | KeyCode::Enter | KeyCode::Delete
-                | KeyCode::Left | KeyCode::Right | KeyCode::Up | KeyCode::Down
-                | KeyCode::Home | KeyCode::End | KeyCode::Tab => {}
+                | KeyCode::Backspace | KeyCode::Left | KeyCode::Right | KeyCode::Up
+                | KeyCode::Down | KeyCode::Home | KeyCode::End | KeyCode::Tab => None,
+            };
+            if self.expected_insert.is_some() {
+                self.push_recorded(key);
+            } else {
+                self.cancel_recording();
+                self.storage.last_dot.clear();
             }
         }
         Outcome::PassThrough
@@ -615,7 +640,7 @@ impl<'a> VimMachine<'a> {
                     }
                     let bytes = chars_replaced.saturating_mul(ch.len_utf8());
                     let retained = text.len() - (end - self.cursor);
-                    if chars_replaced > 0 && isize::try_from(retained.saturating_add(bytes)).is_ok() {
+                    if chars_replaced == count && isize::try_from(retained.saturating_add(bytes)).is_ok() {
                         self.push_undo_raw(text);
                         let alloc = self.storage.alloc;
                         with alloc = alloc {
@@ -811,9 +836,6 @@ impl<'a> VimMachine<'a> {
 
         // 6. Fresh Normal-mode keystroke.
         if key.mods.ctrl {
-            if key.code != KeyCode::Char('r') {
-                return Outcome::PassThrough;
-            }
             let count = self.take_count().min(self.storage.redo_stack.len);
             for _ in 0..count {
                 self.redo(buf);
@@ -1007,7 +1029,6 @@ impl<'a> VimMachine<'a> {
                 self.count_buf = 0;
                 self.begin_recording(key);
                 self.mode = Mode::Insert;
-                self.insert_group = InsertEditGroup::None;
                 Outcome::Handled { mutated: false, yanked: false }
             }
             'I' => {
@@ -1015,7 +1036,6 @@ impl<'a> VimMachine<'a> {
                 self.begin_recording(key);
                 self.cursor = first_non_blank(buf.text(), self.cursor);
                 self.mode = Mode::Insert;
-                self.insert_group = InsertEditGroup::None;
                 Outcome::Handled { mutated: false, yanked: false }
             }
             'a' => {
@@ -1026,7 +1046,6 @@ impl<'a> VimMachine<'a> {
                     self.cursor = next_char(buf.text(), self.cursor);
                 }
                 self.mode = Mode::Insert;
-                self.insert_group = InsertEditGroup::None;
                 Outcome::Handled { mutated: false, yanked: false }
             }
             'A' => {
@@ -1034,7 +1053,6 @@ impl<'a> VimMachine<'a> {
                 self.begin_recording(key);
                 self.cursor = line_bounds(buf.text(), self.cursor).end;
                 self.mode = Mode::Insert;
-                self.insert_group = InsertEditGroup::None;
                 Outcome::Handled { mutated: false, yanked: false }
             }
             'o' => {
@@ -1045,7 +1063,6 @@ impl<'a> VimMachine<'a> {
                 buf.replace_range(end, end, "\n");
                 self.cursor = end + 1;
                 self.mode = Mode::Insert;
-                self.insert_group = InsertEditGroup::None;
                 Outcome::Handled { mutated: true, yanked: false }
             }
             'O' => {
@@ -1056,7 +1073,6 @@ impl<'a> VimMachine<'a> {
                 buf.replace_range(start, start, "\n");
                 self.cursor = start;
                 self.mode = Mode::Insert;
-                self.insert_group = InsertEditGroup::None;
                 Outcome::Handled { mutated: true, yanked: false }
             }
 
@@ -1135,13 +1151,14 @@ impl<'a> VimMachine<'a> {
                 self.begin_recording_with_count(key);
                 let n = self.take_count();
                 let end = horizontal_end(buf.text(), self.cursor, n, false);
+                let suffix_len = buf.text().len() - end;
                 let out = self.apply_operator(
                     Operator::ToggleCase,
                     Span::new(self.cursor, end),
                     MotionKind::Charwise,
                     buf,
                 );
-                self.cursor = clamp_normal_cursor(buf.text(), end);
+                self.cursor = clamp_normal_cursor(buf.text(), buf.text().len().saturating_sub(suffix_len));
                 out
             }
             'J' => {
@@ -1224,7 +1241,7 @@ impl<'a> VimMachine<'a> {
     }
 
     fn begin_recording_with_count(&mut self, op_key: KeyEvent) {
-        if self.replaying_dot {
+        if self.replay != DotReplay::Idle {
             return;
         }
         self.storage.recording_keys.clear();
@@ -1252,10 +1269,10 @@ impl<'a> VimMachine<'a> {
         buf: &mut B,
         objects: &O,
     ) -> Outcome {
-        if self.replaying_dot || self.storage.last_dot.is_empty() {
+        if self.replay != DotReplay::Idle || self.storage.last_dot.is_empty() {
             return Outcome::Handled { mutated: false, yanked: false };
         }
-        self.replaying_dot = true;
+        self.replay = DotReplay::BeforeEdit;
         let mut any_mut = false;
         let mut any_yank = false;
         for i in 0..self.storage.last_dot.len() {
@@ -1269,7 +1286,7 @@ impl<'a> VimMachine<'a> {
                 break;
             }
         }
-        self.replaying_dot = false;
+        self.replay = DotReplay::Idle;
         Outcome::Handled { mutated: any_mut, yanked: any_yank }
     }
 
@@ -1772,7 +1789,6 @@ impl<'a> VimMachine<'a> {
                 buf.replace_range(chg_s, chg_e, "");
                 self.cursor = clamp_boundary(buf.text(), chg_s);
                 self.mode = Mode::Insert;
-                self.insert_group = InsertEditGroup::None;
                 self.desired_col = None;
                 // Keep recording open until `Esc` leaves Insert mode so `.` repeats the full change!
                 Outcome::Handled { mutated: true, yanked: true }
@@ -1872,7 +1888,12 @@ impl<'a> VimMachine<'a> {
         let single = self.storage.register.text.as_str();
         let separator = reg_kind == MotionKind::Linewise && !single.ends_with('\n');
         let capacity = (single.len() + usize::from(separator)).saturating_mul(count);
-        if isize::try_from(buf.text().len().saturating_add(capacity)).is_err() {
+        // Bound count amplification independently of host-supplied max_count.
+        // A single copy still accepts a large register. Never paste a partial count.
+        const MAX_REPEATED_PASTE_BYTES: usize = 8 * 1024 * 1024;
+        if (count > 1 && capacity > MAX_REPEATED_PASTE_BYTES)
+            || isize::try_from(buf.text().len().saturating_add(capacity)).is_err()
+        {
             self.cancel_recording();
             return Outcome::Handled { mutated: false, yanked: false };
         }

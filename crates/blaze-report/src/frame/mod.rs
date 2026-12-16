@@ -178,11 +178,12 @@ pub fn detect<'v>(var: &dyn Fn(&str) -> Option<&'v str>, terminal: bool, width: 
     let set = |name: &str| var(name).is_some_and(|it| !it.is_empty());
     let term = var("TERM").unwrap_or("");
     let program = var("TERM_PROGRAM").unwrap_or("");
-    let forced = var("CLICOLOR_FORCE").is_some_and(|it| !it.is_empty() && it != "0");
+    let ci = crate::terminal::in_ci(var("CI"), var("TF_BUILD"));
+    let forced = !set("NO_COLOR") && var("CLICOLOR_FORCE").is_some_and(|it| !it.is_empty() && it != "0");
     let frames = match choice {
         Choice::Always => true,
-        Choice::Never => terminal && term != "dumb" && !set("CI"),
-        Choice::Auto => forced || (terminal && term != "dumb" && !set("CI")),
+        Choice::Never => terminal && term != "dumb" && !ci,
+        Choice::Auto => forced || (terminal && term != "dumb" && !ci),
     };
     if !frames {
         return Caps::LINES;

@@ -34,44 +34,7 @@ pub fn diff<'a>(a: &'a str, b: &'a str) -> Vec<Chunk<'a>> {
     }
 
     let mut ops = Vec::new();
-    let prefix = common_prefix_bytes(a, b);
-    if prefix > 0 {
-        push_op(&mut ops, Tag::Equal, 0..prefix, 0..prefix);
-    }
-    let a_rest = &a[prefix..];
-    let b_rest = &b[prefix..];
-    let suffix = common_suffix_bytes(a_rest, b_rest);
-    let a_mid = &a_rest[..a_rest.len() - suffix];
-    let b_mid = &b_rest[..b_rest.len() - suffix];
-
-    if a_mid.is_empty() || b_mid.is_empty() {
-        push_op(&mut ops, Tag::Delete, prefix..prefix + a_mid.len(), prefix..prefix);
-        push_op(
-            &mut ops,
-            Tag::Insert,
-            prefix + a_mid.len()..prefix + a_mid.len(),
-            prefix..prefix + b_mid.len(),
-        );
-    } else if a_mid.len() + b_mid.len() <= CHAR_DIFF_LIMIT {
-        let (a_chars, a_pos) = char_positions(a_mid, prefix);
-        let (b_chars, b_pos) = char_positions(b_mid, prefix);
-        for op in myers(&a_chars, &b_chars) {
-            push_op(
-                &mut ops,
-                op.tag,
-                a_pos[op.old.start]..a_pos[op.old.end],
-                b_pos[op.new.start]..b_pos[op.new.end],
-            );
-        }
-    } else {
-        diff_lines(a_mid, prefix, b_mid, prefix, &mut ops);
-    }
-
-    if suffix > 0 {
-        let a_tail = a.len() - suffix;
-        let b_tail = b.len() - suffix;
-        push_op(&mut ops, Tag::Equal, a_tail..a.len(), b_tail..b.len());
-    }
+    diff_region(a, 0, b, 0, &mut ops);
 
     ops.into_iter()
         .map(|op| match op.tag {
@@ -98,7 +61,7 @@ fn diff_lines(a_mid: &str, a_off: usize, b_mid: &str, b_off: usize, ops: &mut Ve
             let b_start = b_pos[ins.new.start];
             let b_end = b_pos[ins.new.end];
             if (a_end - a_start) + (b_end - b_start) <= CHAR_DIFF_LIMIT {
-                diff_chars(
+                diff_region(
                     &a_mid[a_start - a_off..a_end - a_off],
                     a_start,
                     &b_mid[b_start - b_off..b_end - b_off],
@@ -123,7 +86,7 @@ fn diff_lines(a_mid: &str, a_off: usize, b_mid: &str, b_off: usize, ops: &mut Ve
     }
 }
 
-fn diff_chars(a: &str, a_off: usize, b: &str, b_off: usize, ops: &mut Vec<Op>) {
+fn diff_region(a: &str, a_off: usize, b: &str, b_off: usize, ops: &mut Vec<Op>) {
     let prefix = common_prefix_bytes(a, b);
     if prefix > 0 {
         push_op(ops, Tag::Equal, a_off..a_off + prefix, b_off..b_off + prefix);
@@ -143,6 +106,9 @@ fn diff_chars(a: &str, a_off: usize, b: &str, b_off: usize, ops: &mut Vec<Op>) {
             a_mid_off + a_mid.len()..a_mid_off + a_mid.len(),
             b_mid_off..b_mid_off + b_mid.len(),
         );
+    } else if a_mid.len() + b_mid.len() > CHAR_DIFF_LIMIT {
+        // Line alignment only refines hunks within the limit, so it cannot recurse again.
+        diff_lines(a_mid, a_mid_off, b_mid, b_mid_off, ops);
     } else {
         let (a_chars, a_pos) = char_positions(a_mid, a_mid_off);
         let (b_chars, b_pos) = char_positions(b_mid, b_mid_off);
@@ -241,20 +207,21 @@ struct V {
 
 impl V {
     fn new(max_d: usize) -> Self {
-        Self { offset: max_d as isize, v: vec![0; 2 * max_d + 1] }
+        let offset = isize::try_from(max_d).expect("bounded diff diagonal");
+        Self { offset, v: vec![0; 2 * max_d + 1] }
     }
 }
 
 impl Index<isize> for V {
     type Output = usize;
     fn index(&self, k: isize) -> &usize {
-        &self.v[(k + self.offset) as usize]
+        &self.v[usize::try_from(k + self.offset).expect("negative diff index")]
     }
 }
 
 impl IndexMut<isize> for V {
     fn index_mut(&mut self, k: isize) -> &mut usize {
-        &mut self.v[(k + self.offset) as usize]
+        &mut self.v[usize::try_from(k + self.offset).expect("negative diff index")]
     }
 }
 
@@ -311,7 +278,8 @@ fn middle_snake<T: PartialEq>(
     backward: &mut V,
 ) -> Option<(usize, usize)> {
     let (rows, cols) = (o.len(), n.len());
-    let delta = rows as isize - cols as isize;
+    let delta = isize::try_from(rows).expect("row count exceeds isize")
+        - isize::try_from(cols).expect("column count exceeds isize");
     let odd = delta & 1 == 1;
     forward[1] = 0;
     backward[1] = 0;
@@ -326,7 +294,7 @@ fn middle_snake<T: PartialEq>(
             } else {
                 forward[k - 1] + 1
             };
-            let y = (x as isize - k) as usize;
+            let y = x.checked_add_signed(-k).expect("invalid forward diagonal");
             let start = (x, y);
             if x < rows && y < cols {
                 x += prefix(&old[o.start + x..o.end], &new[n.start + y..n.end]);
@@ -342,7 +310,7 @@ fn middle_snake<T: PartialEq>(
             } else {
                 backward[k - 1] + 1
             };
-            let mut y = (x as isize - k) as usize;
+            let mut y = x.checked_add_signed(-k).expect("invalid backward diagonal");
             if x < rows && y < cols {
                 let run = suffix(&old[o.start..o.end - x], &new[n.start..n.end - y]);
                 x += run;
@@ -362,7 +330,7 @@ fn push_op(ops: &mut Vec<Op>, tag: Tag, old: Range<usize>, new: Range<usize>) {
         return;
     }
     if tag == Tag::Delete && ops.last().is_some_and(|last| last.tag == Tag::Insert) {
-        let Some(insert) = ops.pop() else { return };
+        let insert = ops.pop().expect("insert just observed");
         let old_end = old.end;
         push_op(ops, Tag::Delete, old, insert.new.start..insert.new.start);
         push_op(ops, Tag::Insert, old_end..old_end, insert.new);

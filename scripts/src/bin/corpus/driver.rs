@@ -281,8 +281,13 @@ pub(crate) struct RunMetrics {
 }
 
 pub(crate) fn read_profile(project: &Path) -> ProfileMetrics {
-    let profile = std::fs::read_to_string(project.join(blaze_paths::checkout::PROFILE)).unwrap_or_default();
-    let start = std::fs::read_to_string(project.join(blaze_paths::checkout::START)).unwrap_or_default();
+    let optional = |path: PathBuf| match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => super::fail(SCRIPT, &format!("read {}: {e}", path.display())),
+    };
+    let profile = optional(project.join(blaze_paths::checkout::PROFILE));
+    let start = optional(project.join(blaze_paths::checkout::START));
     ledger::parse_profile_metrics(&format!("{profile}\n{start}"))
 }
 
@@ -617,7 +622,7 @@ pub(crate) fn run_dag_iteration(
                             };
 
                             let Some(&spec) = spec_map_ref.get(&crate_key) else {
-                                continue;
+                                super::fail(SCRIPT, &format!("scheduled unknown crate {crate_key}"));
                             };
                             let slot = slot_counter_ref.fetch_add(1, Ordering::Relaxed);
                             let (res, metrics) = run_one_crate(
@@ -779,6 +784,10 @@ pub(crate) fn run_dag_iteration(
     let mut final_ledger =
         ledger_lock.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
     let stats = sched.stats();
+    if !sched.is_done() || halted.load(Ordering::Relaxed) {
+        let guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        super::fail(SCRIPT, guard.halted_reason.as_deref().unwrap_or("incomplete corpus iteration"));
+    }
 
     let mut repro_paths: BTreeMap<String, String> = BTreeMap::new();
     for entry in final_ledger.entries().values() {
@@ -874,6 +883,8 @@ struct BlazeShrinkOracle<'a> {
     env: &'a [(&'a str, OsString)],
     logs_dir: &'a Path,
     manifest_template: String,
+    entry_file: String,
+    error: Option<String>,
     call_idx: usize,
 }
 
@@ -885,95 +896,59 @@ impl<'a> ShrinkOracle for BlazeShrinkOracle<'a> {
         files: &BTreeMap<String, String>,
         active_deps: &[String],
     ) -> OracleVerdict<FailKind> {
-        self.call_idx += 1;
-        let Ok(tmp) = TempDir::new("blaze-perses-cand-") else {
-            return OracleVerdict {
-                reproduced: false,
-                cluster_id: None,
-                fail_kind: FailKind::None,
-                valid_rust: Some(false),
-                elapsed_ms: 0,
-                fuel_used: 0,
-                peak_rss_kb: 0,
-            };
-        };
-
-        // Write filtered Cargo.toml + candidate source files.
-        let manifest = filter_manifest_deps(&self.manifest_template, active_deps);
-        if std::fs::write(tmp.path().join("Cargo.toml"), manifest).is_err() {
-            return OracleVerdict {
-                reproduced: false,
-                cluster_id: None,
-                fail_kind: FailKind::None,
-                valid_rust: Some(false),
-                elapsed_ms: 0,
-                fuel_used: 0,
-                peak_rss_kb: 0,
-            };
+        if self.error.is_none() {
+            match self.run_candidate(files, active_deps) {
+                Ok(verdict) => return verdict,
+                Err(error) => self.error = Some(error),
+            }
         }
+        OracleVerdict {
+            reproduced: false,
+            cluster_id: None,
+            fail_kind: FailKind::None,
+            valid_rust: None,
+            elapsed_ms: 0,
+            fuel_used: 0,
+            peak_rss_kb: 0,
+        }
+    }
+}
+
+impl BlazeShrinkOracle<'_> {
+    fn run_candidate(
+        &mut self,
+        files: &BTreeMap<String, String>,
+        active_deps: &[String],
+    ) -> Result<OracleVerdict<FailKind>, String> {
+        self.call_idx += 1;
+        let tmp = TempDir::new("blaze-perses-cand-")
+            .map_err(|e| format!("create shrink workspace: {e}"))?;
+        let manifest = filter_manifest_deps(&self.manifest_template, active_deps);
+        std::fs::write(tmp.path().join("Cargo.toml"), manifest)
+            .map_err(|e| format!("write shrink manifest: {e}"))?;
         for (rel, content) in files {
             let full = tmp.path().join(rel);
-            if full.parent().is_some_and(|parent| std::fs::create_dir_all(parent).is_err())
-            {
-                return OracleVerdict {
-                    reproduced: false,
-                    cluster_id: None,
-                    fail_kind: FailKind::None,
-                    valid_rust: Some(false),
-                    elapsed_ms: 0,
-                    fuel_used: 0,
-                    peak_rss_kb: 0,
-                };
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create {}: {e}", parent.display()))?;
             }
-            if std::fs::write(&full, content).is_err() {
-                return OracleVerdict {
-                    reproduced: false,
-                    cluster_id: None,
-                    fail_kind: FailKind::None,
-                    valid_rust: Some(false),
-                    elapsed_ms: 0,
-                    fuel_used: 0,
-                    peak_rss_kb: 0,
-                };
-            }
+            std::fs::write(&full, content)
+                .map_err(|e| format!("write {}: {e}", full.display()))?;
         }
 
-        // Optional reference Rust validity check on standalone single-file candidates.
-        let valid_rust = if self.args.harness.require_valid_rust {
-            if let Some(ref_rustc) = &self.args.harness.ref_rustc {
-                if files.len() == 1 && active_deps.is_empty() {
-                    let entry_path = tmp.path().join("src/lib.rs");
-                    let out_rmeta = tmp.path().join("ref.rmeta");
-                    let entry_str = entry_path.display().to_string();
-                    let out_str = out_rmeta.display().to_string();
-                    let rustc_str = ref_rustc.display().to_string();
-                    let ok = run_within(
-                        &[
-                            &rustc_str,
-                            "--edition",
-                            "2024",
-                            "--crate-type",
-                            "lib",
-                            "--emit=metadata",
-                            "-o",
-                            &out_str,
-                            &entry_str,
-                        ],
-                        tmp.path(),
-                        Duration::from_secs(15),
-                    )
-                    .ok()
-                    .flatten()
-                    .is_some_and(|out| out.status == 0);
-                    Some(ok)
-                } else {
-                    Some(true)
-                }
-            } else {
-                Some(true)
+        let valid_rust = match &self.args.harness.ref_rustc {
+            Some(compiler) if self.args.harness.require_valid_rust && active_deps.is_empty() => {
+                let compiler = compiler.to_str().ok_or_else(|| format!("non-UTF8 reference compiler: {compiler:?}"))?;
+                let out = run_within(
+                    &[compiler, "--edition", "2024", "--crate-type", "lib", "--emit=metadata",
+                      "-o", "ref.rmeta", "--", self.entry_file.as_str()],
+                    tmp.path(),
+                    Duration::from_secs(15),
+                ).map_err(|e| format!("run reference compiler {compiler}: {e}"))?
+                    .ok_or_else(|| format!("reference compiler {compiler} timed out"))?;
+                Some(out.status == 0)
             }
-        } else {
-            None
+            Some(_) | None => None,
         };
 
         let mut argv = vec![
@@ -995,17 +970,7 @@ impl<'a> ShrinkOracle for BlazeShrinkOracle<'a> {
             Duration::from_millis(self.args.harness.budgets.timeout_ms),
         );
         let profile = read_profile(tmp.path());
-        let Ok(outcome) = ended else {
-            return OracleVerdict {
-                reproduced: false,
-                cluster_id: None,
-                fail_kind: FailKind::None,
-                valid_rust,
-                elapsed_ms: 0,
-                fuel_used: 0,
-                peak_rss_kb: 0,
-            };
-        };
+        let outcome = ended.map_err(|e| format!("run shrink candidate: {e}"))?;
         let elapsed_ms = ended_wall_ms(outcome, self.args.timeout_secs);
         let rss_bytes = match outcome {
             Ended::Exited(m) => m.rss_bytes,
@@ -1032,7 +997,7 @@ impl<'a> ShrinkOracle for BlazeShrinkOracle<'a> {
             self.args,
             "perses",
         );
-        OracleVerdict {
+        Ok(OracleVerdict {
             reproduced: entry.fail_kind.is_direct_failure(),
             cluster_id: entry.cluster_id,
             fail_kind: entry.fail_kind,
@@ -1040,7 +1005,7 @@ impl<'a> ShrinkOracle for BlazeShrinkOracle<'a> {
             elapsed_ms: entry.elapsed_ms,
             fuel_used: entry.fuel_used,
             peak_rss_kb: entry.peak_rss_kb,
-        }
+        })
     }
 }
 
@@ -1059,7 +1024,7 @@ fn shrink_cluster_example(
     alloc: blaze_own::Alloc<'_>,
 ) -> Result<PathBuf, String> {
     let shrink_dir = work_root.join(format!("shrink-{}", cluster.cluster_id));
-    let project_dir = prepare_crate_workspace(
+    let inputs = prepare_crate_workspace(
         spec,
         &shrink_dir,
         args.kind,
@@ -1067,10 +1032,14 @@ fn shrink_cluster_example(
         args.offline,
         sparse_index,
         args.harness.mirror_dir(),
-    )?;
-    let manifest_template = std::fs::read_to_string(project_dir.join("Cargo.toml"))
-        .map_err(|e| format!("read Cargo.toml: {e}"))?;
-    let files = collect_rust_files(&project_dir);
+    ).and_then(|project_dir| {
+        let manifest = project_dir.join("Cargo.toml");
+        let template = std::fs::read_to_string(&manifest)
+            .map_err(|e| format!("read {}: {e}", manifest.display()))?;
+        Ok((template, super::sources::read(&project_dir, usize::MAX)?))
+    });
+    cleanup_crate_workspace(&shrink_dir);
+    let (manifest_template, files) = inputs?;
     let entry_file = if files.contains_key("src/lib.rs") {
         "src/lib.rs".to_owned()
     } else if files.contains_key("src/main.rs") {
@@ -1079,15 +1048,21 @@ fn shrink_cluster_example(
         files.keys().next().cloned().ok_or_else(|| "no .rs files found in crate".to_owned())?
     };
     let active_deps = extract_manifest_dep_names(&manifest_template);
-    let mut oracle =
-        BlazeShrinkOracle { args, env: child_env, logs_dir, manifest_template, call_idx: 0 };
+    let mut oracle = BlazeShrinkOracle {
+        args, env: child_env, logs_dir, manifest_template, call_idx: 0,
+        entry_file: entry_file.clone(),
+        error: None,
+    };
     let target = ShrinkTarget::new(
         cluster.cluster_id.clone(),
-        args.harness.require_valid_rust && cluster.fail_kind_tag == "compile_err",
+        args.harness.require_valid_rust && args.harness.ref_rustc.is_some()
+            && cluster.fail_kind_tag == "compile_err",
     );
     let report =
         perses::shrink_crate(&files, &entry_file, &active_deps, &target, &mut oracle, alloc);
-    cleanup_crate_workspace(&shrink_dir);
+    if let Some(error) = oracle.error {
+        return Err(error);
+    }
     if !report.reproduced_originally {
         return Err(format!("could not reproduce cluster {} during shrink setup", cluster.cluster_id));
     }
@@ -1107,48 +1082,6 @@ fn shrink_cluster_example(
         &meta,
         Some(&manifest_for_repro),
     )
-}
-
-fn collect_rust_files(root: &Path) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    collect_rust_files_rec(root, root, 0, &mut out);
-    out
-}
-
-fn collect_rust_files_rec(root: &Path, dir: &Path, depth: usize, out: &mut BTreeMap<String, String>) {
-    if depth >= super::MAX_COPY_DEPTH {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            continue;
-        }
-        let path = entry.path();
-        if ft.is_dir() {
-            let name = entry.file_name();
-            if name == "target" || name == ".blaze" || name == ".git" {
-                continue;
-            }
-            collect_rust_files_rec(root, &path, depth + 1, out);
-        } else if ft.is_file()
-            && path.extension().is_some_and(|ext| ext == "rs")
-        {
-            let Ok(rel) = path.strip_prefix(root) else { continue };
-            let Ok(text) = std::fs::read_to_string(&path) else { continue };
-            let Some(name) = rel.to_str() else { continue };
-            if cfg!(unix) && name.contains('\\') {
-                // Never reinterpret a literal backslash as a path separator.
-                continue;
-            }
-            out.insert(name.replace('\\', "/"), text);
-        }
-    }
 }
 
 fn extract_manifest_dep_names(manifest: &str) -> Vec<String> {

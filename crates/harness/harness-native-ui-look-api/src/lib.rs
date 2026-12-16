@@ -10,8 +10,9 @@ extern crate std;
 use blaze_math::{cosf, sin_cosf, sinf};
 use harness_native_flecs::prelude::*;
 
-/// `x` cubed: the product `powi(3)` is (LLVM's `powi` is the same multiplications).
-fn cube(x: f32) -> f32 {
+/// Cubic easing shared by pulse and timeline curves.
+#[must_use]
+pub fn cube(x: f32) -> f32 {
     x * x * x
 }
 

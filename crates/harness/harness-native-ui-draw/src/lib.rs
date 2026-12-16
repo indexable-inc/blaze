@@ -18,28 +18,6 @@ use harness_native_ui_motion_api::{Drawn, HoverPose, Pose, PoseAxis, Posed, Posi
 use harness_native_ui_node_api::{Clip, ClipFade, Hidden, Hosted, Laid, Layer, Level, Node, Offscreen, Windowed, Z};
 use harness_native_ui_text_api::{BlazeMark, Drawing, Icon, Kip, Lantern, Mark, Picture, PixelBlock, Surface, Text, Vector};
 
-/// A clip rectangle in window points.
-#[derive(Clone, Copy)]
-struct Cut {
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-}
-
-impl Cut {
-    fn of(l: &Laid) -> Self {
-        Self { x: l.x, y: l.y, w: l.w, h: l.h }
-    }
-
-    fn within(self, o: Option<Self>) -> Self {
-        let Some(o) = o else { return self };
-        let (x0, y0) = (self.x.max(o.x), self.y.max(o.y));
-        let (x1, y1) = ((self.x + self.w).min(o.x + o.w), (self.y + self.h).min(o.y + o.h));
-        Self { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) }
-    }
-}
-
 /// Where a root stands in the draw order, the frame being painted, and the window it is drawn in (0 the main one, else
 /// the `Windowed` float's id).
 #[derive(Clone, Copy)]
@@ -90,7 +68,7 @@ impl Affine {
 
 /// How shown a node is (1 without a Motion or a Pose) and what its Reveal and Pose do to it there: its alpha eased from the
 /// Reveal's and faded by the Pose's, and its move and scale about the middle of `r` (its rectangle).
-fn shown(e: EntityView<'_>, r: Cut) -> (f32, Affine) {
+fn shown(e: EntityView<'_>, r: Laid) -> (f32, Affine) {
     let (alpha, affine) = revealed(e, r);
     let (alpha, affine) = match e.try_cloned::<&Pose>() {
         // Its Pose after its Reveal: scaled about its middle, then moved.
@@ -123,17 +101,17 @@ fn posed(e: EntityView<'_>) -> Option<Posed> {
 
 /// The part of `seen` (a node's rectangle as drawn) a `Posed` node unfolded to less than whole keeps: its share along its
 /// axis, from its top or leading edge.
-fn unfolded(e: EntityView<'_>, seen: Cut) -> Option<Cut> {
+fn unfolded(e: EntityView<'_>, seen: Laid) -> Option<Laid> {
     let p = posed(e).filter(|p| p.share < 1.0)?;
     let k = p.share.clamp(0.0, 1.0);
     Some(match p.axis {
-        PoseAxis::Y => Cut { h: seen.h * k, ..seen },
-        PoseAxis::X => Cut { w: seen.w * k, ..seen },
+        PoseAxis::Y => Laid { h: seen.h * k, ..seen },
+        PoseAxis::X => Laid { w: seen.w * k, ..seen },
     })
 }
 
 /// The Reveal half of [`shown`].
-fn revealed(e: EntityView<'_>, r: Cut) -> (f32, Affine) {
+fn revealed(e: EntityView<'_>, r: Laid) -> (f32, Affine) {
     let Some(s) = e.try_cloned::<&Shown>() else { return (1.0, Affine::ID) };
     let k = s.spring.x.clamp(0.0, 1.0);
     let rv = e.try_cloned::<&Reveal>().unwrap_or(Reveal { alpha0: 0.0, dx: 0.0, dy: 0.0, scale0: 1.0 });
@@ -147,7 +125,7 @@ fn revealed(e: EntityView<'_>, r: Cut) -> (f32, Affine) {
 }
 
 fn walk(
-    e: EntityView<'_>, parent_alpha: f32, parent: Affine, (clip, fade): (Option<Cut>, [f32; 2]), scheme: u8, stack: Stack, seq: &mut u32,
+    e: EntityView<'_>, parent_alpha: f32, parent: Affine, (clip, fade): (Option<Laid>, [f32; 2]), scheme: u8, stack: Stack, seq: &mut u32,
 ) {
     if e.has(Hidden::id()) {
         return;
@@ -165,7 +143,7 @@ fn walk(
     let (stack, clip, fade) = if e.has(Windowed::id()) { (Stack { window: *e.id(), ..stack }, None, [0.0; 2]) } else { (stack, clip, fade) };
     // Mid-slide (MatchedGeometry) it is drawn at its Drawn frame and its children move with it.
     let drawn = e.try_cloned::<&Drawn>();
-    let frame = drawn.map_or(Cut::of(&laid), |d| Cut { x: d.x, y: d.y, w: d.w, h: d.h });
+    let frame = drawn.map_or(laid, |d| Laid { x: d.x, y: d.y, w: d.w, h: d.h });
     let (own_alpha, own) = shown(e, frame);
     let alpha = parent_alpha * own_alpha;
     if alpha <= 0.001 {
@@ -196,12 +174,13 @@ fn walk(
         None
     };
     // Unfolding (a slide in or out): it and all in it are cut to the share of it shown so far.
-    let clip = match unfolded(e, Cut { x: vx, y: vy, w: frame.w * mine.s, h: frame.h * mine.s }) {
+    let seen = Laid { x: vx, y: vy, w: frame.w * mine.s, h: frame.h * mine.s };
+    let clip = match unfolded(e, seen) {
         Some(u) => Some(u.within(clip)),
         None => clip,
     };
     if let Some(kind) = kind {
-        let c = clip.unwrap_or(Cut { x: 0.0, y: 0.0, w: 0.0, h: 0.0 });
+        let c = clip.unwrap_or_default();
         let next = Painted {
             frame: stack.frame,
             level: stack.level,
@@ -230,7 +209,6 @@ fn walk(
         *seq += 1;
     }
     // A clipping node cuts its children (not itself) to its rectangle, inside any clip it is already in.
-    let seen = Cut { x: vx, y: vy, w: frame.w * mine.s, h: frame.h * mine.s };
     let inner = if e.has(Clip::id()) { Some(seen.within(clip)) } else { clip };
     // A clipping node starts its own fade: soft at an edge with more of its content scrolled past it (ClipFade), else hard.
     let fade = if e.has(Clip::id()) {

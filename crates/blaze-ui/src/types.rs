@@ -1,5 +1,47 @@
 //! Geometry, color, and theme palette primitives for `blaze-ui`.
 
+use blaze_int::Int;
+
+/// Round a layout or outline coordinate once, at the f32 storage boundary.
+/// Include the hidden bit so a carry naturally promotes a subnormal or increments the exponent.
+#[blaze::pure]
+pub(crate) fn f64_to_f32(value: f64) -> f32 {
+    let bits = value.to_bits();
+    let sign = (bits >> 32).truncate_to::<u32>() & 0x8000_0000;
+    let exp = (bits >> 52).truncate_to::<u32>() & 0x7ff;
+    if value.is_nan() {
+        return f32::NAN;
+    }
+    // 1023 - 150 is half the smallest f32 subnormal. 1023 + 128 overflows.
+    if exp < 873 {
+        return f32::from_bits(sign);
+    }
+    if exp >= 1151 {
+        return f32::from_bits(sign | 0x7f80_0000);
+    }
+    let mantissa = (bits & 0x000f_ffff_ffff_ffff) | (1 << 52);
+    let shift = 29 + 897u32.saturating_sub(exp);
+    let half = 1u64 << (shift - 1);
+    let odd = (mantissa >> shift) & 1;
+    let rounded = (mantissa + (half - 1) + odd) >> shift;
+    let base = exp.saturating_sub(897) << 23;
+    f32::from_bits(sign | (base + rounded.truncate_to::<u32>()))
+}
+
+#[test]
+fn narrow_coordinates_round_to_even_across_exponents() {
+    let half = f64::from(f32::EPSILON) * 0.5;
+    assert_eq!(f64_to_f32(1.0 + half), 1.0);
+    assert_eq!(f64_to_f32(1.0 + 3.0 * half), 1.0 + 2.0 * f32::EPSILON);
+    assert_eq!(f64_to_f32(2.0 - half), 2.0);
+    let least = f64::from(f32::from_bits(1));
+    assert_eq!(f64_to_f32(-least * 0.5).to_bits(), (-0.0f32).to_bits());
+    assert_eq!(f64_to_f32(least).to_bits(), 1);
+    assert_eq!(f64_to_f32(f64::from(f32::MAX)), f32::MAX);
+    assert_eq!(f64_to_f32(f64::MAX), f32::INFINITY);
+    assert!(f64_to_f32(f64::NAN).is_nan());
+}
+
 /// Linear/sRGB floating-point RGBA color (`[r, g, b, a]` in `0.0..=1.0`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rgba(pub [f32; 4]);
@@ -69,6 +111,15 @@ pub struct Rect {
 
 impl Rect {
     pub const ZERO: Self = Self { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+
+    /// A positive extent must still span distinct coordinates after f32 rounding.
+    #[blaze::pure]
+    pub(crate) fn is_valid(self) -> bool {
+        self.x.is_finite() && self.y.is_finite()
+            && self.right().is_finite() && self.bottom().is_finite()
+            && (self.w == 0.0 || self.right() > self.x)
+            && (self.h == 0.0 || self.bottom() > self.y)
+    }
 
     #[inline]
     pub const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {

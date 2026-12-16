@@ -1208,11 +1208,10 @@ async fn guarded(d: Arc<Daemon>, stream: UnixStream) {
 fn report_panic(fd: std::os::fd::OwnedFd, error: &str, a: H) {
     let mut s = std::os::unix::net::UnixStream::from(fd);
     let message = proto::encode(&Down::Error { error: proto::text(error, a) }, a);
-    if message.len() > harness_proto::frame::MAX_FRAME {
+    let Ok(frame) = harness_proto::frame::try_frame(T_CBOR, &message, a) else {
         eprintln!("connection panic report exceeds the frame limit");
         return;
-    }
-    let frame = harness_proto::frame::frame(T_CBOR, &message, a);
+    };
     let sent = s
         .set_nonblocking(false)
         .and_then(|()| s.set_write_timeout(Some(core::time::Duration::from_secs(1))))

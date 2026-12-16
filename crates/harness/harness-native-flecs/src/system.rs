@@ -284,8 +284,7 @@ impl<'a, Q: QueryTuple + 'static> ObserverBuilder<'a, Q> {
             self.events
         };
         let yield_existing = self.yield_existing;
-        let fetched_yield = fetched.clone();
-        let filters_yield = filters.clone();
+        let existing = yield_existing.then(|| core_mut.query_entities(&fetched, &filters));
         let first_event = events[0];
 
         let runner: Box<dyn FnMut(NonNull<WorldCore>, EcsEntity, Event, Option<EcsEntity>)> =
@@ -318,26 +317,74 @@ impl<'a, Q: QueryTuple + 'static> ObserverBuilder<'a, Q> {
             });
 
         core_mut.observers.retain(|o| o.entity != obs_ent);
+        let runner = Rc::new(RefCell::new(runner));
+        let registered = Rc::downgrade(&runner);
         core_mut.observers.push(ObserverEntry {
             entity: obs_ent,
             events,
             trigger_ids,
-            runner: Rc::new(RefCell::new(runner)),
+            runner,
         });
 
-        if yield_existing {
-            let existing = core_mut.query_entities(&fetched_yield, &filters_yield);
+        if let Some(existing) = existing {
             for e in existing {
-                // SAFETY: clone the callback handle before it can mutate the registry.
-                let world = unsafe { self.core.as_ref() };
-                let Some(observer) = world.observers.iter().find(|o| o.entity == obs_ent) else {
+                let Some(runner) = registered.upgrade() else {
                     break;
                 };
-                let runner = Rc::clone(&observer.runner);
                 runner.borrow_mut()(self.core, e, first_event, None);
             }
         }
 
         obs_ent.raw()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DeferScope, Rc};
+    use crate::World;
+
+    #[test]
+    fn replacement_observer_starts_with_the_next_event() {
+        let world = World::init_host();
+        let trigger = world.entity().id();
+        let seen = world.entity().id();
+        let mut replace = true;
+        world.observer_named::<()>("First").with(trigger).on_add().each_entity(move |e, ()| {
+            if replace {
+                replace = false;
+                e.world().observer_named::<()>("Second").with(trigger).on_add().each_entity(move |row, ()| {
+                    row.add(seen);
+                });
+            }
+        });
+        world.observer_named::<()>("Second").with(trigger).on_add().each_entity(|_, ()| {
+            panic!("dispatched to the replaced observer");
+        });
+
+        assert!(!world.entity().add(trigger).has(seen));
+        assert!(world.entity().add(trigger).has(seen));
+    }
+
+    #[test]
+    fn deferred_parent_delete_releases_observer_at_outer_flush() {
+        let world = World::init_host();
+        let parent = world.entity_named("Panel");
+        let capture = Rc::new(());
+        let held = Rc::downgrade(&capture);
+        world.observer_named::<()>("Panel.Watch").with(parent).on_add().each_entity(move |_, ()| {
+            assert_eq!(Rc::strong_count(&capture), 1);
+        });
+        {
+            let _outer = DeferScope::enter(world.world_ref().core);
+            {
+                let _inner = DeferScope::enter(world.world_ref().core);
+                parent.destruct();
+            }
+            assert!(world.try_lookup("Panel.Watch").is_some());
+            assert!(held.upgrade().is_some());
+        }
+        assert!(world.try_lookup("Panel.Watch").is_none());
+        assert!(held.upgrade().is_none());
     }
 }

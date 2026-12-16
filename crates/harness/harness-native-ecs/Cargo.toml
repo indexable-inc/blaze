@@ -1,7 +1,7 @@
 [package]
 name = "harness-native-ecs"
 workspace = "../../../apps"
-description = "Pure-Blaze ECS host log/clock hooks for harness-native over blaze-ecs (replaces legacy C flecs OS API driver)"
+description = "Workspace package retained after the native ECS moved to blaze-ecs"
 license = "Apache-2.0"
 publish = false
 
@@ -10,11 +10,6 @@ authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-
-[dependencies]
-blaze-ecs.workspace = true
-blaze-own.workspace = true
-blaze-text.workspace = true
 
 [lints.rust]
 unsafe_code = "forbid"

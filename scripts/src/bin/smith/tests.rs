@@ -502,3 +502,30 @@ fn smith_full_selftest_suite() {
     let alloc = blaze_own::testing::heap().alloc();
     run_all_selftests(alloc).expect("smith selftest suite passed");
 }
+
+#[test]
+fn source_budget_skips_generated_files_and_rejects_archive_only_mirrors() {
+    let tmp = blaze_script::TempDir::new("smith-inputs-").expect("temporary source tree");
+    let root = tmp.path();
+    std::fs::create_dir(root.join("target")).expect("target");
+    std::fs::write(root.join("target/generated.rs"), "generated").expect("generated");
+    std::fs::write(root.join("mirror.crate"), "archive").expect("mirror");
+    assert!(super::sources::read(root, 1).is_err());
+    std::fs::write(root.join("z.rs"), "last").expect("z.rs");
+    std::fs::write(root.join("a.rs"), "first").expect("a.rs");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(root, root.join("0-loop")).expect("loop");
+    let files = super::sources::read(root, 1).expect("bounded read");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files.get("a.rs").map(String::as_str), Some("first"));
+}
+
+#[test]
+fn canary_export_is_idempotent() {
+    let tmp = blaze_script::TempDir::new("smith-canary-").expect("temporary canary");
+    let path = tmp.path().join("canary.rs");
+    let snippet = "#[test]\nfn unique_canary() {\n}\n";
+    assert!(super::append_canary_to_file(&path, snippet).expect("publish"));
+    assert!(!super::append_canary_to_file(&path, snippet).expect("repeat"));
+    assert_eq!(std::fs::read_to_string(path).expect("read"), format!("\n{snippet}\n"));
+}

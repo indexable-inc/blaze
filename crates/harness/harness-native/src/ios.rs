@@ -251,7 +251,9 @@ impl HarnessView {
             let mut passes = Vec::with_capacity(1 + floats.len()); // alloc: the view's pass and one per open overlay
             passes.push(Pass { draw: &draw, dest: Dest::Drawable(drawable.clone()), over: false });
             passes.extend(floats.iter().map(|f| Pass { draw: f, dest: Dest::Drawable(drawable.clone()), over: true }));
-            st.renderer.render_passes(&passes);
+            if let Err(e) = st.renderer.render_passes(&passes) {
+                eprintln!("harness-native: {e}");
+            }
         });
     }
 }

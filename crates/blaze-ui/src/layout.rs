@@ -19,14 +19,14 @@ use crate::components::{
 use crate::draw::DrawList;
 use crate::error::UiError;
 use crate::style::{Align, Direction, Justify, LayoutStyle, PaintStyle, Sizing};
-use crate::types::{Rect, Vec2};
-use crate::virtual_list::usize_to_f32;
+use crate::types::{Rect, Vec2, f64_to_f32};
 
 /// Flattened, deterministically ordered node in the current frame's layout pass.
 #[derive(Clone, Copy, Debug)]
 pub struct LayoutNode {
     pub entity: Entity,
     pub parent_idx: Option<usize>,
+    /// Start of this node’s contiguous child range in `LayoutEngine::nodes`.
     pub first_child: usize,
     pub child_count: usize,
     pub style: LayoutStyle,
@@ -41,7 +41,7 @@ pub struct LayoutNode {
 /// Reusable scratch buffers for zero-churn per-frame layout computation.
 pub struct LayoutEngine<A: Allocator + Copy> {
     pub nodes: OwnVec<LayoutNode, A>,
-    children_buf: OwnVec<usize, A>,
+    dfs_stack: OwnVec<usize, A>,
     /// Entities in deterministic paint order (base layer first, then overlay layer).
     pub paint_order: OwnVec<Entity, A>,
     /// Preserve the original sibling order for equal ChildOrder values.
@@ -52,12 +52,14 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
     pub fn new_in(alloc: A) -> Self {
         Self {
             nodes: OwnVec::new_in(alloc),
-            children_buf: OwnVec::new_in(alloc),
+            dfs_stack: OwnVec::new_in(alloc),
             paint_order: OwnVec::new_in(alloc),
             order_scratch: OwnVec::new_in(alloc),
         }
     }
+}
 
+impl<A: Allocator + Copy + 'static> LayoutEngine<A> {
     /// Run two-pass layout rooted at `root` inside `viewport`, populating GPU clips in `draw`,
     /// writing [`ComputedRect`] components back into `world`, and returning the number of visited
     /// layout nodes.
@@ -82,7 +84,6 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
         draw: &mut DrawList<A>,
     ) -> Result<u32, UiError> {
         self.nodes.clear();
-        self.children_buf.clear();
         self.paint_order.clear();
 
         if !world.is_alive(root) || world.has_tag_typed::<Hidden>(root)? {
@@ -91,6 +92,9 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
 
         // Phase 0: BFS-style iterative tree flattening using O(1) `world.children_slice`.
         let root_style = get_layout_style(world, root)?;
+        // A local pass may start below the overlay owner, outside this subtree.
+        let inherited_overlay = !draw.full_upload
+            && world.get::<ComputedRect>(root)?.is_some_and(|cr| cr.layer == 1);
         self.nodes
             .try_push(LayoutNode {
                 entity: root,
@@ -103,10 +107,11 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
                 content_rect: bounds.inset(root_style.padding),
                 clip_id: root_clip_id,
                 child_clip_id: root_clip_id,
-                layer: if root_style.overlay { 1 } else { 0 },
+                layer: if root_style.overlay || inherited_overlay { 1 } else { 0 },
             })
             .map_err(|r| UiError::Alloc(r.why))?;
 
+        let live = world.live_count();
         let mut cursor: usize = 0;
         while cursor < self.nodes.len() {
             let (parent_entity, parent_layer) = match self.nodes.get(cursor) {
@@ -132,10 +137,13 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
                 self.order_scratch.as_mut_slice().sort_unstable();
             }
 
-            let first_child = self.children_buf.len();
+            // ChildOf is exclusive. A traversal longer than the live world cannot be a tree.
+            let first_child = self.nodes.len();
             let count = self.order_scratch.len();
+            if count > live.saturating_sub(first_child) {
+                return Err(UiError::InvalidEntity(parent_entity));
+            }
             for &(_, _, ch) in self.order_scratch.as_slice() {
-                let ch_idx = self.nodes.len();
                 let st = get_layout_style(world, ch)?;
                 let layer = if st.overlay || parent_layer > 0 { 1 } else { 0 };
                 self.nodes
@@ -153,7 +161,6 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
                         layer,
                     })
                     .map_err(|r| UiError::Alloc(r.why))?;
-                self.children_buf.try_push(ch_idx).map_err(|r| UiError::Alloc(r.why))?;
             }
             if let Some(p) = self.nodes.get_mut(cursor) {
                 p.first_child = first_child;
@@ -172,44 +179,42 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
             };
 
             let leaf_size = measure_leaf_intrinsic(world, entity, draw)?;
+            if !leaf_size.x.is_finite() || !leaf_size.y.is_finite() {
+                return Err(UiError::InvalidEntity(entity));
+            }
             let mut content_w = leaf_size.x;
             let mut content_h = leaf_size.y;
 
             if child_count > 0 {
-                let mut sum_w: f32 = 0.0;
+                let mut sum_w: f64 = 0.0;
                 let mut max_w: f32 = 0.0;
-                let mut sum_h: f32 = 0.0;
+                let mut sum_h: f64 = 0.0;
                 let mut max_h: f32 = 0.0;
                 let mut flow_count: usize = 0;
 
-                for ci in 0..child_count {
-                    let Some(&c_idx) = self.children_buf.get(first_child + ci) else { continue };
-                    let Some(cn) = self.nodes.get(c_idx) else { continue };
+                let children = self.nodes.as_slice().get(first_child..first_child + child_count)
+                    .ok_or(UiError::InvalidEntity(entity))?;
+                for cn in children {
                     if cn.style.abs_pos.is_some() {
                         continue;
                     }
                     flow_count += 1;
-                    sum_w += cn.intrinsic.x;
+                    sum_w += f64::from(cn.intrinsic.x);
                     max_w = max_w.max(cn.intrinsic.x);
-                    sum_h += cn.intrinsic.y;
+                    sum_h += f64::from(cn.intrinsic.y);
                     max_h = max_h.max(cn.intrinsic.y);
                 }
 
-                let gaps = if flow_count > 1 {
-                    let g_cnt = usize_to_f32(flow_count - 1);
-                    style.gap * g_cnt
-                } else {
-                    0.0
-                };
+                let gaps = f64::from(style.gap) * gap_count(flow_count)?;
 
                 match style.dir {
                     Direction::Row => {
-                        content_w = content_w.max(sum_w + gaps);
+                        content_w = content_w.max(f64_to_f32(sum_w + gaps));
                         content_h = content_h.max(max_h);
                     }
                     Direction::Column => {
                         content_w = content_w.max(max_w);
-                        content_h = content_h.max(sum_h + gaps);
+                        content_h = content_h.max(f64_to_f32(sum_h + gaps));
                     }
                     Direction::Stack => {
                         content_w = content_w.max(max_w);
@@ -243,12 +248,8 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
             };
 
             let content_rect = rect.inset(style.padding);
-            for bounds in [rect, content_rect] {
-                if !bounds.x.is_finite() || !bounds.y.is_finite()
-                    || !bounds.right().is_finite() || !bounds.bottom().is_finite()
-                {
-                    return Err(UiError::InvalidEntity(entity));
-                }
+            if !rect.is_valid() || !content_rect.is_valid() {
+                return Err(UiError::InvalidEntity(entity));
             }
             let child_clip_id = if style.clip {
                 let rad = world
@@ -269,257 +270,23 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
                 n.child_clip_id = child_clip_id;
             }
 
-            if child_count == 0 {
+            if child_count == 0 && !style.scrollable {
                 continue;
             }
-
-            let scroll = world
-                .get::<ScrollOffset>(entity)?
-                .copied()
-                .unwrap_or_default();
-
-            let mut fixed_main: f32 = 0.0;
-            let mut total_flex: f32 = 0.0;
-            let mut flow_count: usize = 0;
-
-            for ci in 0..child_count {
-                let Some(&c_idx) = self.children_buf.get(first_child + ci) else { continue };
-                let Some(cn) = self.nodes.get(c_idx) else { continue };
-                if cn.style.abs_pos.is_some() {
-                    continue;
-                }
-                flow_count += 1;
-                let main_sizing = match style.dir {
-                    Direction::Row => cn.style.width,
-                    Direction::Column => cn.style.height,
-                    Direction::Stack => Sizing::Auto,
-                };
-                match main_sizing {
-                    Sizing::Flex(w) => total_flex += w.max(0.0),
-                    Sizing::Fixed(v) => fixed_main += v,
-                    Sizing::Auto => {
-                        fixed_main += match style.dir {
-                            Direction::Row => cn.intrinsic.x,
-                            Direction::Column => cn.intrinsic.y,
-                            Direction::Stack => 0.0,
-                        };
-                    }
-                }
+            let scroll = world.get::<ScrollOffset>(entity)?.copied().unwrap_or_default();
+            if !scroll.x.is_finite() || !scroll.y.is_finite() {
+                return Err(UiError::InvalidEntity(entity));
             }
-
-            let gaps = if flow_count > 1 {
-                let g_cnt = usize_to_f32(flow_count - 1);
-                style.gap * g_cnt
-            } else {
-                0.0
-            };
-
-            let avail_main = match style.dir {
-                Direction::Row => content_rect.w,
-                Direction::Column => content_rect.h,
-                Direction::Stack => content_rect.h,
-            };
-            let remain_main = (avail_main - fixed_main - gaps).max(0.0);
-
-            // Compute justification offset / extra spacing when no flex absorbs remaining space.
-            let extra_space = if total_flex <= 0.0001 { remain_main } else { 0.0 };
-            let (mut cursor_main, step_gap) = match style.justify {
-                Justify::Start => (0.0, style.gap),
-                Justify::Center => (extra_space * 0.5, style.gap),
-                Justify::End => (extra_space, style.gap),
-                Justify::SpaceBetween => {
-                    if flow_count > 1 {
-                        let denom = usize_to_f32(flow_count - 1);
-                        (0.0, style.gap + extra_space / denom)
-                    } else {
-                        (0.0, style.gap)
-                    }
-                }
-            };
-
-            let mut total_content_w: f32 = 0.0;
-            let mut total_content_h: f32 = 0.0;
-
-            for ci in 0..child_count {
-                let Some(&c_idx) = self.children_buf.get(first_child + ci) else { continue };
-                let (c_style, c_intr) = match self.nodes.get(c_idx) {
-                    Some(cn) => (cn.style, cn.intrinsic),
-                    None => continue,
-                };
-
-                if let Some(abs) = c_style.abs_pos {
-                    let w = match c_style.width {
-                        Sizing::Fixed(v) => v,
-                        Sizing::Flex(_) => content_rect.w,
-                        Sizing::Auto => c_intr.x,
-                    }
-                    .clamp(c_style.min_w, c_style.max_w);
-                    let h = match c_style.height {
-                        Sizing::Fixed(v) => v,
-                        Sizing::Flex(_) => content_rect.h,
-                        Sizing::Auto => c_intr.y,
-                    }
-                    .clamp(c_style.min_h, c_style.max_h);
-                    if let Some(cn) = self.nodes.get_mut(c_idx) {
-                        cn.rect = Rect::new(rect.x + abs.x, rect.y + abs.y, w, h);
-                        cn.clip_id = if c_style.overlay { 0 } else { child_clip_id };
-                    }
-                    continue;
-                }
-
-                let child_rect = match style.dir {
-                    Direction::Row => {
-                        let w = match c_style.width {
-                            Sizing::Fixed(v) => v,
-                            Sizing::Auto => c_intr.x,
-                            Sizing::Flex(weight) => {
-                                if total_flex > 0.0001 {
-                                    remain_main * (weight / total_flex)
-                                } else {
-                                    0.0
-                                }
-                            }
-                        }
-                        .clamp(c_style.min_w, c_style.max_w);
-
-                        let h = match c_style.height {
-                            Sizing::Fixed(v) => v,
-                            Sizing::Flex(_) => content_rect.h,
-                            Sizing::Auto => {
-                                if matches!(style.align, Align::Stretch) {
-                                    content_rect.h
-                                } else {
-                                    c_intr.y
-                                }
-                            }
-                        }
-                        .clamp(c_style.min_h, c_style.max_h);
-
-                        let y_off = match style.align {
-                            Align::Start | Align::Stretch => 0.0,
-                            Align::Center => (content_rect.h - h) * 0.5,
-                            Align::End => content_rect.h - h,
-                        };
-                        let r = Rect::new(
-                            content_rect.x + cursor_main - scroll.x,
-                            content_rect.y + y_off - scroll.y,
-                            w,
-                            h,
-                        );
-                        cursor_main += w + step_gap;
-                        total_content_w = cursor_main;
-                        total_content_h = total_content_h.max(h);
-                        r
-                    }
-                    Direction::Column => {
-                        let h = match c_style.height {
-                            Sizing::Fixed(v) => v,
-                            Sizing::Auto => c_intr.y,
-                            Sizing::Flex(weight) => {
-                                if total_flex > 0.0001 {
-                                    remain_main * (weight / total_flex)
-                                } else {
-                                    0.0
-                                }
-                            }
-                        }
-                        .clamp(c_style.min_h, c_style.max_h);
-
-                        let w = match c_style.width {
-                            Sizing::Fixed(v) => v,
-                            Sizing::Flex(_) => content_rect.w,
-                            Sizing::Auto => {
-                                if matches!(style.align, Align::Stretch) {
-                                    content_rect.w
-                                } else {
-                                    c_intr.x
-                                }
-                            }
-                        }
-                        .clamp(c_style.min_w, c_style.max_w);
-
-                        let x_off = match style.align {
-                            Align::Start | Align::Stretch => 0.0,
-                            Align::Center => (content_rect.w - w) * 0.5,
-                            Align::End => content_rect.w - w,
-                        };
-                        let r = Rect::new(
-                            content_rect.x + x_off - scroll.x,
-                            content_rect.y + cursor_main - scroll.y,
-                            w,
-                            h,
-                        );
-                        cursor_main += h + step_gap;
-                        total_content_w = total_content_w.max(w);
-                        total_content_h = cursor_main;
-                        r
-                    }
-                    Direction::Stack => {
-                        let w = match c_style.width {
-                            Sizing::Fixed(v) => v,
-                            Sizing::Flex(_) => content_rect.w,
-                            Sizing::Auto => {
-                                if matches!(style.align, Align::Stretch) {
-                                    content_rect.w
-                                } else {
-                                    c_intr.x
-                                }
-                            }
-                        }
-                        .clamp(c_style.min_w, c_style.max_w);
-                        let h = match c_style.height {
-                            Sizing::Fixed(v) => v,
-                            Sizing::Flex(_) => content_rect.h,
-                            Sizing::Auto => {
-                                if matches!(style.align, Align::Stretch) {
-                                    content_rect.h
-                                } else {
-                                    c_intr.y
-                                }
-                            }
-                        }
-                        .clamp(c_style.min_h, c_style.max_h);
-                        total_content_w = total_content_w.max(w);
-                        total_content_h = total_content_h.max(h);
-                        let x_off = match style.align {
-                            Align::Start | Align::Stretch => 0.0,
-                            Align::Center => (content_rect.w - w) * 0.5,
-                            Align::End => content_rect.w - w,
-                        };
-                        let y_off = match style.justify {
-                            Justify::Start | Justify::SpaceBetween => 0.0,
-                            Justify::Center => (content_rect.h - h) * 0.5,
-                            Justify::End => content_rect.h - h,
-                        };
-                        Rect::new(content_rect.x + x_off, content_rect.y + y_off, w, h)
-                    }
-                };
-
-                if let Some(cn) = self.nodes.get_mut(c_idx) {
-                    cn.rect = child_rect;
-                    cn.clip_id = if c_style.overlay { 0 } else { child_clip_id };
-                }
-            }
-
+            let children = self.nodes.as_mut_slice().get_mut(first_child..first_child + child_count)
+                .ok_or(UiError::InvalidEntity(entity))?;
+            let updated = place_children(style, rect, content_rect, child_clip_id, children, scroll)?;
             if style.scrollable {
-                if !total_content_w.is_finite() || !total_content_h.is_finite()
-                    || !scroll.x.is_finite() || !scroll.y.is_finite()
-                {
-                    return Err(UiError::InvalidEntity(entity));
-                }
-                let mut updated = scroll;
-                updated.content_w = total_content_w;
-                updated.content_h = total_content_h;
-                let max_y = (updated.content_h - content_rect.h).max(0.0);
-                let max_x = (updated.content_w - content_rect.w).max(0.0);
-                updated.y = updated.y.clamp(0.0, max_y);
-                updated.x = updated.x.clamp(0.0, max_x);
                 world.set_copy(entity, updated)?;
             }
         }
 
         // Phase 3: Build DFS pre-order paint list (base layer then overlay) and write `ComputedRect`.
-        let mut dfs_stack: OwnVec<usize, A> = OwnVec::new_in(world.alloc());
+        let dfs_stack = &mut self.dfs_stack;
         let mut paint_seq: u32 = 0;
 
         for pass_layer in 0u8..=1u8 {
@@ -531,6 +298,11 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
                     self.paint_order
                         .try_push(node.entity)
                         .map_err(|r| UiError::Alloc(r.why))?;
+                    let paint_order = if draw.full_upload {
+                        paint_seq
+                    } else {
+                        world.get::<ComputedRect>(node.entity)?.map_or(paint_seq, |cr| cr.paint_order)
+                    };
                     world.set_copy(
                         node.entity,
                         ComputedRect {
@@ -539,7 +311,7 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
                             clip_id: node.clip_id,
                             child_clip_id: node.child_clip_id,
                             layer: node.layer,
-                            paint_order: paint_seq,
+                            paint_order,
                         },
                     )?;
                     paint_seq = paint_seq.saturating_add(1);
@@ -548,9 +320,7 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
                 let mut rev = node.child_count;
                 while rev > 0 {
                     rev -= 1;
-                    if let Some(&c_idx) = self.children_buf.get(node.first_child + rev) {
-                        dfs_stack.try_push(c_idx).map_err(|r| UiError::Alloc(r.why))?;
-                    }
+                    dfs_stack.try_push(node.first_child + rev).map_err(|r| UiError::Alloc(r.why))?;
                 }
             }
         }
@@ -559,13 +329,195 @@ impl<A: Allocator + Copy> LayoutEngine<A> {
     }
 }
 
+fn gap_count(count: usize) -> Result<f64, UiError> {
+    let gaps = u32::try_from(count.saturating_sub(1)).map_err(|_| UiError::CapacityExceeded)?;
+    Ok(f64::from(gaps))
+}
+
+fn cross_size(sizing: Sizing, intrinsic: f32, available: f32, stretch: bool) -> f32 {
+    match sizing {
+        Sizing::Fixed(v) => v,
+        Sizing::Flex(_) => available,
+        Sizing::Auto => if stretch { available } else { intrinsic },
+    }
+}
+
+fn cross_offset(align: Align, available: f32, size: f32) -> f64 {
+    let extra = f64::from(available) - f64::from(size);
+    match align {
+        Align::Start | Align::Stretch => 0.0,
+        Align::Center => extra * 0.5,
+        Align::End => extra,
+    }
+}
+
+/// Keep the running cursor in f64 until after scroll subtraction. At 2^24 CSS pixels,
+/// accumulating in f32 can put arbitrarily many consecutive one-pixel children at the same x.
+fn place_children(
+    style: LayoutStyle,
+    rect: Rect,
+    content: Rect,
+    clip: u32,
+    children: &mut [LayoutNode],
+    mut scroll: ScrollOffset,
+) -> Result<ScrollOffset, UiError> {
+    let mut fixed = 0.0;
+    let mut flex = 0.0;
+    let mut count = 0;
+    for child in children.iter() {
+        if child.style.abs_pos.is_some() {
+            continue;
+        }
+        count += 1;
+        let (size, measured) = match style.dir {
+            Direction::Row => (child.style.width, child.intrinsic.x),
+            Direction::Column => (child.style.height, child.intrinsic.y),
+            Direction::Stack => continue,
+        };
+        match size {
+            Sizing::Flex(weight) => flex += f64::from(weight),
+            // Intrinsic measurement has already applied the child's min/max to Fixed.
+            Sizing::Fixed(_) | Sizing::Auto => fixed += f64::from(measured),
+        }
+    }
+    let gaps = gap_count(count)?;
+    let available = match style.dir {
+        Direction::Row => content.w,
+        Direction::Column => content.h,
+        Direction::Stack => 0.0,
+    };
+    let free = (f64::from(available) - fixed - f64::from(style.gap) * gaps).max(0.0);
+    let main_size = |sizing: Sizing, intrinsic: f32| match sizing {
+        Sizing::Fixed(_) | Sizing::Auto => intrinsic,
+        Sizing::Flex(weight) => {
+            if flex > 0.0 { f64_to_f32(free * f64::from(weight) / flex) } else { 0.0 }
+        }
+    };
+    let extra = if flex > 0.0 { 0.0 } else { free };
+    let gap = f64::from(style.gap);
+    let (start, step) = match style.justify {
+        Justify::Start => (0.0, gap),
+        Justify::Center => (extra * 0.5, gap),
+        Justify::End => (extra, gap),
+        Justify::SpaceBetween => (0.0, if gaps > 0.0 { gap + extra / gaps } else { gap }),
+    };
+
+    // Resolve extents first so a shrinking list clamps the offset in this very frame.
+    let mut cursor = start;
+    let mut width = 0.0f64;
+    let mut height = 0.0f64;
+    for child in children.iter_mut() {
+        let s = child.style;
+        let abs = s.abs_pos.is_some();
+        let stretch = !abs && style.align == Align::Stretch;
+        let w = if !abs && style.dir == Direction::Row {
+            main_size(s.width, child.intrinsic.x)
+        } else {
+            cross_size(s.width, child.intrinsic.x, content.w, stretch)
+        }.clamp(s.min_w, s.max_w);
+        let h = if !abs && style.dir == Direction::Column {
+            main_size(s.height, child.intrinsic.y)
+        } else {
+            cross_size(s.height, child.intrinsic.y, content.h, stretch)
+        }.clamp(s.min_h, s.max_h);
+        child.clip_id = if s.overlay { 0 } else { clip };
+        if let Some(p) = s.abs_pos {
+            child.rect = Rect::new(rect.x + p.x, rect.y + p.y, w, h);
+            continue;
+        }
+        child.rect = Rect::new(0.0, 0.0, w, h);
+        let w = f64::from(w);
+        let h = f64::from(h);
+        match style.dir {
+            Direction::Row => {
+                width = width.max(cursor + w);
+                height = height.max(h);
+                cursor += w + step;
+            }
+            Direction::Column => {
+                width = width.max(w);
+                height = height.max(cursor + h);
+                cursor += h + step;
+            }
+            Direction::Stack => {
+                width = width.max(w);
+                height = height.max(h);
+            }
+        }
+    }
+    if style.scrollable {
+        scroll.content_w = f64_to_f32(width);
+        scroll.content_h = f64_to_f32(height);
+        if !scroll.content_w.is_finite() || !scroll.content_h.is_finite() {
+            return Err(UiError::CapacityExceeded);
+        }
+        scroll.x = scroll.x.clamp(0.0, f64_to_f32((width - f64::from(content.w)).max(0.0)));
+        scroll.y = scroll.y.clamp(0.0, f64_to_f32((height - f64::from(content.h)).max(0.0)));
+    }
+
+    cursor = start;
+    for child in children {
+        if child.style.abs_pos.is_some() {
+            continue;
+        }
+        let r = &mut child.rect;
+        let (x, y) = match style.dir {
+            Direction::Row => {
+                let x = cursor;
+                cursor += f64::from(r.w) + step;
+                (x, cross_offset(style.align, content.h, r.h))
+            }
+            Direction::Column => {
+                let y = cursor;
+                cursor += f64::from(r.h) + step;
+                (cross_offset(style.align, content.w, r.w), y)
+            }
+            Direction::Stack => {
+                let space = f64::from(content.h) - f64::from(r.h);
+                let y = match style.justify {
+                    Justify::Start | Justify::SpaceBetween => 0.0,
+                    Justify::Center => space * 0.5,
+                    Justify::End => space,
+                };
+                (cross_offset(style.align, content.w, r.w), y)
+            }
+        };
+        r.x = f64_to_f32(f64::from(content.x) + (x - f64::from(scroll.x)));
+        r.y = f64_to_f32(f64::from(content.y) + (y - f64::from(scroll.y)));
+    }
+    Ok(scroll)
+}
+
 /// Returns `true` when `style` establishes a layout containment boundary whose outer box cannot
 /// be affected by descendant intrinsic sizes.
 #[inline]
 pub const fn is_layout_boundary(style: LayoutStyle) -> bool {
-    (matches!(style.width, Sizing::Fixed(_)) && matches!(style.height, Sizing::Fixed(_)))
-        || style.scrollable
-        || style.clip
+    // Clipping or scrolling changes visibility, but an Auto ancestor still reads our intrinsic size.
+    matches!(style.width, Sizing::Fixed(_)) && matches!(style.height, Sizing::Fixed(_))
+}
+
+/// Flex widths are allocated by the parent, but their intrinsic widths still
+/// propagate through other flex containers into an auto-sized ancestor.
+pub(crate) fn text_affects_layout<A: Allocator + Copy + 'static>(
+    world: &World<A>,
+    mut entity: Entity,
+) -> Result<bool, UiError> {
+    let mut remaining = world.live_count();
+    loop {
+        remaining = remaining.checked_sub(1).ok_or(UiError::CapacityExceeded)?;
+        let style = get_layout_style(world, entity)?;
+        match style.width {
+            Sizing::Fixed(_) => return Ok(false),
+            Sizing::Auto => return Ok(true),
+            Sizing::Flex(_) => {
+                if style.abs_pos.is_some() {
+                    return Ok(false);
+                }
+                let Some(parent) = world.parent_of(entity)? else { return Ok(false) };
+                entity = parent;
+            }
+        }
+    }
 }
 
 fn get_layout_style<A: Allocator + Copy + 'static>(
@@ -573,8 +525,7 @@ fn get_layout_style<A: Allocator + Copy + 'static>(
     entity: Entity,
 ) -> Result<LayoutStyle, UiError> {
     let style = world.get_inherited::<LayoutStyle>(entity)?.copied().unwrap_or_default();
-    // Every sizing path uses these bounds in f32::clamp, including absolute children.
-    if !(style.min_w <= style.max_w && style.min_h <= style.max_h) {
+    if !style.is_valid() {
         return Err(UiError::InvalidEntity(entity));
     }
     Ok(style)
@@ -585,6 +536,10 @@ fn measure_leaf_intrinsic<A: Allocator + Copy + 'static>(
     entity: Entity,
     draw: &DrawList<A>,
 ) -> Result<Vec2, UiError> {
+    let paint = world.get_inherited::<PaintStyle>(entity)?;
+    if paint.is_some_and(|p| !p.is_finite()) {
+        return Err(UiError::InvalidEntity(entity));
+    }
     if let Some(intr) = world.get::<IntrinsicSize>(entity)? {
         return Ok(intr.0);
     }
@@ -592,9 +547,7 @@ fn measure_leaf_intrinsic<A: Allocator + Copy + 'static>(
         .get::<WidgetKind>(entity)?
         .copied()
         .unwrap_or(WidgetKind::Container);
-    let font_px = world
-        .get_inherited::<PaintStyle>(entity)?
-        .map_or(12.5, |p| p.text_size);
+    let font_px = paint.map_or(12.5, |p| p.text_size);
     let label_w = world
         .get::<LabelText<A>>(entity)?
         .map_or(0.0, |l| draw.measure_text(l.0.as_str(), font_px));
@@ -625,4 +578,49 @@ fn measure_leaf_intrinsic<A: Allocator + Copy + 'static>(
         WidgetKind::Container | WidgetKind::Panel | WidgetKind::Card | WidgetKind::Toolbar
         | WidgetKind::Canvas | WidgetKind::DockSplit | WidgetKind::DockLeaf => Vec2::ZERO,
     })
+}
+
+#[test]
+fn invalid_inputs_cannot_hide_behind_clamps_or_insets() {
+    let style = LayoutStyle::row();
+    assert!(!style.width(Sizing::Flex(f32::NAN)).is_valid());
+    assert!(!style.height(Sizing::Fixed(f32::INFINITY)).is_valid());
+    assert!(!style.pad(crate::Edges::all(f32::NAN)).is_valid());
+    assert!(!(LayoutStyle { max_w: f32::INFINITY, ..style }).is_valid());
+    assert!(!(PaintStyle { radius: f32::NAN, ..PaintStyle::default() }).is_finite());
+    assert!(!Rect::new(16_777_216.0, 0.0, 1.0, 1.0).is_valid());
+    assert!(!is_layout_boundary(style.scrollable(true)));
+}
+
+#[test]
+fn child_positions_use_the_clamped_scroll_without_losing_small_steps() {
+    let big = 16_777_216.0;
+    let style = LayoutStyle::row().gap(0.0).scrollable(true);
+    let bounds = Rect::new(1.0, 0.0, 2.0, 1.0);
+    let child = LayoutNode {
+        entity: Entity::NULL,
+        parent_idx: None,
+        first_child: 0,
+        child_count: 0,
+        style: LayoutStyle { max_w: big, ..LayoutStyle::default() },
+        intrinsic: Vec2::new(1.0, 1.0),
+        rect: Rect::ZERO,
+        content_rect: Rect::ZERO,
+        clip_id: 0,
+        child_clip_id: 0,
+        layer: 0,
+    };
+    let mut children = [child; 3];
+    children[0].intrinsic.x = big;
+    let scroll = ScrollOffset { x: f32::MAX, ..ScrollOffset::default() };
+    let updated = place_children(style, bounds, bounds, 0, &mut children, scroll).expect("layout");
+    assert_eq!(updated.x, big);
+    assert_eq!(children[1].rect.x, 1.0);
+    assert_eq!(children[2].rect.x, 2.0);
+    let narrow = Rect::new(0.0, 0.0, 1.0, 1.0);
+    let tail = place_children(style, narrow, narrow, 0, &mut children[..2], scroll).expect("tail");
+    assert_eq!(tail.x, big);
+    assert_eq!(children[1].rect.x, 0.0);
+    let empty = place_children(style, bounds, bounds, 0, &mut [], updated).expect("empty");
+    assert_eq!(empty, ScrollOffset::default());
 }

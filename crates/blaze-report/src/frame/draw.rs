@@ -7,6 +7,7 @@ use blaze_own::Alloc;
 use blaze_text::Writes;
 
 use super::lex::{Class, Classes, highlighter};
+use super::text::{PATH_PUNCTUATION, encoded};
 use super::text::{Cell, Diff, Ink, Pen, Plant, Show, Style, Under, push_cells, safe_width};
 use super::{Background, Buffer, Caps, Colour, Finding, FixBox, Fixes, Input, Output, digits, ink, line_col, tint};
 
@@ -938,7 +939,7 @@ fn url(out: &mut dyn Output<'_>, template: &str, path: &str, line: u32, col: u32
     while !rest.is_empty() {
         if let Some(after) = rest.strip_prefix(b"{path}") {
             for &byte in path.as_bytes() {
-                encoded(out, byte, b"/-._~:");
+                encoded(byte, PATH_PUNCTUATION, |c| { out.char(c); });
             }
             rest = after;
         } else if let Some(after) = rest.strip_prefix(b"{line}") {
@@ -948,20 +949,9 @@ fn url(out: &mut dyn Output<'_>, template: &str, path: &str, line: u32, col: u32
             out.int(col);
             rest = after;
         } else {
-            encoded(out, rest[0], b"/-._~:?#[]@!$&'()*+,;=%{}");
+            encoded(rest[0], b"/-._~:?#[]@!$&'()*+,;=%{}", |c| { out.char(c); });
             rest = &rest[1..];
         }
-    }
-}
-
-fn encoded(out: &mut dyn Output<'_>, byte: u8, keep: &[u8]) {
-    if byte.is_ascii_alphanumeric() || keep.contains(&byte) {
-        out.char(char::from(byte));
-    } else {
-        let [high, low] = blaze_hex::byte_upper(byte);
-        out.char('%');
-        out.char(char::from(high));
-        out.char(char::from(low));
     }
 }
 

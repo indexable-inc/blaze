@@ -114,17 +114,21 @@ mod atomic;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use blaze_script::{
     TempDir, fail,
     finding::{self, Finding},
-    git,
     input::{self, Fields, Input, InputError},
     ratchet::{self, CrateScope, FileTests, Hit, Moves, Tests, comment_end, ident_len, quote_end, string_end, word_end},
     read_text,
 };
+
+#[path = "thirdparty/base_list.rs"]
+mod base_list;
+#[path = "thirdparty/checkout.rs"]
+mod checkout;
 
 const SCRIPT: &str = "untyped";
 /// The list, from the root.
@@ -659,19 +663,10 @@ fn parse_rows(text: &str) -> Result<BTreeMap<String, Row>, ListError> {
 /// What `base` says: its rows (none when it has no list, before the ratchet began), and the lines
 /// added since it under crates/.
 fn at_base(root: &Path, base: &str) -> Result<(Option<BTreeMap<String, Row>>, ratchet::Since), BaseError> {
-    let root_arg = root.to_string_lossy();
-    let dir = root_arg.as_ref();
-    let commit = format!("{base}^{{commit}}");
-    git(root, &["-C", dir, "rev-parse", "--verify", "--quiet", commit.as_str()])
-        .map_err(|why| BaseError::Ratchet(ratchet::BaseError::NoCommit { base: base.to_owned(), why }))?;
-    let failed = |what: &'static str| move |why: String| BaseError::Ratchet(ratchet::BaseError::Git { base: base.to_owned(), what, why });
-    let listed = git(root, &["-C", dir, "ls-tree", "--name-only", base, "--", LIST]).map_err(failed("list its tree"))?;
-    let rows = if listed.trim().is_empty() {
-        None
-    } else {
-        let spec = format!("{base}:{LIST}");
-        let text = git(root, &["-C", dir, "show", spec.as_str()]).map_err(failed("show the list"))?;
+    let rows = if let Some(text) = base_list::read(root, base, LIST).map_err(BaseError::Ratchet)? {
         Some(parse_rows(&text).map_err(|error| BaseError::List { base: base.to_owned(), error })?)
+    } else {
+        None
     };
     Ok((rows, ratchet::since(root, base).map_err(BaseError::Ratchet)?))
 }
@@ -766,9 +761,7 @@ fn summary(counts: &BTreeMap<String, Vec<Site>>) -> String {
 }
 
 fn main_with(tests: &Tests, it: &Args) {
-    // `Path(root).resolve()`.
-    let root: PathBuf =
-        std::fs::canonicalize(&it.root).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&it.root));
+    let (root, base) = checkout::resolve(SCRIPT, &it.root, it.base.as_deref());
     if !root.join("crates").is_dir() {
         fail(SCRIPT, &format!("{} has no crates/ directory", root.display()));
     }
@@ -792,7 +785,7 @@ fn main_with(tests: &Tests, it: &Args) {
         fail(SCRIPT, &format!("{LIST} could not be read: every crate is held to its row there (command `write` makes it)"))
     };
     let rows = parse_rows(&listed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    let (base_rows, since, moves) = match &it.base {
+    let (base_rows, since, moves) = match &base {
         Some(base) => {
             let (rows, since) = at_base(&root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
             let moves = match rows {

@@ -19,6 +19,12 @@ use crate::types::Rect;
 pub const DOCK_HEADER_H: f32 = 28.0;
 pub const DOCK_SPLIT_GAP: f32 = 5.0;
 
+/// Painting and hit testing must use the same tab extents. The cap is reached at 20 cells.
+pub(crate) fn tab_width(name: &str) -> f32 {
+    let chars = crate::virtual_list::usize_to_f32(name.chars().take(20).count());
+    (chars * 7.2 + 22.0).clamp(58.0, 160.0)
+}
+
 /// Orientation of a binary dock split.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SplitDir {
@@ -122,7 +128,7 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
             Ok(world.spawn_named(name)?)
         } else {
             let mut uniq = blaze_own::String::new_in(world.alloc());
-            let _ = core::fmt::write(&mut uniq, format_args!("{name}#{ord}"));
+            core::fmt::write(&mut uniq, format_args!("{name}#{ord}"))?;
             Ok(world.spawn_named(uniq.as_str())?)
         }
     }
@@ -418,7 +424,12 @@ impl<A: Allocator + Copy + 'static> DockWorkspace<A> {
         target_leaf: Entity,
         zone: DropZone,
     ) -> Result<bool, UiError> {
-        if !world.is_alive(tab) || !world.is_alive(target_leaf) {
+        if !world.is_alive(tab) || !world.is_alive(source_leaf) || !world.is_alive(target_leaf)
+            || world.get::<DockLeaf>(source_leaf)?.is_none()
+            || world.get::<DockLeaf>(target_leaf)?.is_none()
+            || world.get::<DockTab>(tab)?.is_none()
+            || world.parent_of(tab)? != Some(source_leaf)
+        {
             return Ok(false);
         }
         let src_tabs = self.tabs_of(world, source_leaf)?;

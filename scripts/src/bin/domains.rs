@@ -62,7 +62,7 @@ use blaze_script::{
     universal_newlines,
 };
 
-const SCRIPT: &str = "domains.py";
+const SCRIPT: &str = "domains";
 const TEST_DIRS: [&str; 2] = ["tests", "benches"];
 const TEST_FILES: [&str; 2] = ["tests.rs", "test.rs"];
 
@@ -155,7 +155,7 @@ fn scan(p: &Patterns, root: &Path) -> Found {
     let mut found: BTreeMap<String, Vec<Site>> = BTreeMap::new();
     let mut hashers: BTreeMap<String, (usize, &'static str)> = BTreeMap::new();
     let mut envs: BTreeMap<String, String> = BTreeMap::new();
-    for parts in walk::rust_files(root) {
+    for parts in walk::rust_files(root, |_| false) {
         let in_test_file = test_path(&parts);
         let full = parts.iter().fold(root.to_path_buf(), |path, part| path.join(part));
         let text = universal_newlines(std::fs::read_to_string(&full)

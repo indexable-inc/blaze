@@ -401,8 +401,6 @@ pub fn scene_world() -> Result<World, String> {
 
 /// [`scene_world`], with flecs's REST explorer served when `explorer` says so (`HARNESS_NATIVE_EXPLORER=1`).
 pub(crate) fn scene_world_with(explorer: script::Explorer) -> Result<World, String> {
-    harness_native_ecs::init_os_api();
-    harness_native_flecs::set_message_source(harness_native_ecs::last_error);
     let world = World::init_host();
     harness_native_ui_prims::register(&world);
     harness_native_api::register(&world);
@@ -431,9 +429,6 @@ pub(crate) fn scene_world_with(explorer: script::Explorer) -> Result<World, Stri
     crate::scene::build_tokens(world.world_ref());
     harness_native_ui_prims::scene::build_scenes(&world);
     crate::scene::build_harness(world.world_ref());
-    // The inline components' labels and marks (`<PR repo=.. n={..}/>` shows `#n`), for the typesetter, which reads no
-    // world.
-    harness_native_render::inline::install(world.world_ref());
     Ok(world)
 }
 

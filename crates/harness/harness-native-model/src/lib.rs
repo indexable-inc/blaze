@@ -74,6 +74,18 @@ fn text<'v, A: core::alloc::Allocator>(v: &'v Value<A>, k: &str) -> Option<&'v s
     field(v, k).and_then(Value::as_str)
 }
 
+/// Numeric cursor of a daemon run record, shared by the link and reconciliation.
+pub fn run_number<A: core::alloc::Allocator>(row: &Value<A>) -> Option<u64> {
+    let digits = text(row, "id")?.strip_prefix('r')?;
+    if digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    match digits.parse() {
+        Ok(n) => Some(n),
+        Err(_) => None,
+    }
+}
+
 fn uint<A: core::alloc::Allocator>(v: &Value<A>, k: &str) -> Option<u64> {
     field(v, k).and_then(Value::as_u64)
 }
@@ -290,11 +302,20 @@ impl Linger {
     pub const DEFAULT: Self = Self { ms: 5_000 };
 }
 
-/// Singleton: the older history's paging: a page asked for and not in yet, and whether the daemon has no older runs.
+/// Singleton tracking the contiguous unfiltered history, independent of sparse search hits.
 #[derive(Component, Clone, Copy, Default, PartialEq)]
-pub struct History {
-    pub loading: bool,
-    pub exhausted: bool,
+pub struct History(pub Paging);
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub enum Paging {
+    #[default]
+    AwaitingPoll,
+    /// Follow the moving poll window until the first page is requested.
+    Recent(Option<u64>),
+    Ready(u64),
+    Loading(u64),
+    Retry(u64),
+    Exhausted,
 }
 
 /// When it was made (ms since the epoch): the tree's order among siblings.
@@ -370,6 +391,8 @@ pub const SCROLLBACK: usize = 10_000;
 /// link's heap), copied into the inbox's heap by [`bridge::mail_of`] on arrival.
 pub enum Msg {
     Link(LinkState),
+    /// A page request failed. Keep the cursor available for an explicit retry.
+    RunsPageFailed { before: u64 },
     /// The daemon took the connection but the app cannot speak to it: the link is [`Refused`] for this reason.
     Refused(String),
     /// The attach stream's bytes (the snapshot first).
@@ -460,7 +483,7 @@ impl Msg {
             Msg::Rows { answer: Answer::Runs, .. } => Slot::Runs,
             Msg::Rows { answer: Answer::RunsPage { .. } | Answer::RunsFound, .. }
             | Msg::Link(_) | Msg::Refused(_) | Msg::Data { .. } | Msg::Exit { .. }
-            | Msg::Detached { .. } | Msg::RunData { .. } => Slot::None,
+            | Msg::Detached { .. } | Msg::RunData { .. } | Msg::RunsPageFailed { .. } => Slot::None,
         }
     }
 }
@@ -726,7 +749,7 @@ fn install_with(
                 }
                 Mail::Plain(Msg::Link(_)) => (last_list, last_runs) = (None, None),
                 Mail::Plain(Msg::Refused(_) | Msg::Data { .. } | Msg::Exit { .. } | Msg::Detached { .. }
-                    | Msg::RunData { .. } | Msg::Rows { .. })
+                    | Msg::RunData { .. } | Msg::Rows { .. } | Msg::RunsPageFailed { .. })
                 | Mail::RunsPage { .. } | Mail::RunsFound(_) => {}
             }
             flush(&mut data, &mut idx, inbox);
@@ -876,22 +899,33 @@ fn apply(w: WorldRef<'_>, dev: u64, idx: &mut Index, (terms, run_terms, chats): 
         Mail::Plain(msg) => msg,
         Mail::List(sessions) => return reconcile(w, dev, &mut idx.sessions, &sessions, alloc),
         Mail::Runs(runs) => {
-            // A poll with no runs at all: nothing older exists to page in, so the Archive says it is empty instead of
-            // offering older runs it can never find.
-            if runs.is_empty() && w.try_get::<&History>(|h| !h.exhausted).unwrap_or(true) {
-                w.set(History { loading: false, exhausted: true });
+            // Polls can move the initial cursor but must never overwrite an older page or a pending retry.
+            let paging = w.try_get::<&History>(|h| h.0).unwrap_or_default();
+            if matches!(paging, Paging::AwaitingPoll | Paging::Recent(_)) {
+                let next = Paging::Recent(runs.last().and_then(run_number).filter(|&n| n > 1));
+                if paging != next {
+                    w.set(History(next));
+                }
             }
             return reconcile_runs(w, dev, idx, &runs, false);
         }
         Mail::RunsPage { runs, full } => {
             reconcile_runs(w, dev, idx, &runs, true);
-            w.set(History { loading: false, exhausted: !full });
+            w.set(History(match runs.last().and_then(run_number) {
+                Some(n) if full && n > 1 => Paging::Ready(n),
+                Some(_) | None => Paging::Exhausted,
+            }));
             return;
         }
         Mail::RunsFound(runs) => return reconcile_runs(w, dev, idx, &runs, true),
     };
     let by_id = &mut idx.sessions;
     match msg {
+        Msg::RunsPageFailed { before } => {
+            if w.try_get::<&History>(|h| h.0 == Paging::Loading(before)) == Some(true) {
+                w.set(History(Paging::Retry(before)));
+            }
+        }
         Msg::Link(s) => {
             let tag = match s {
                 LinkState::Up => *w.component_id::<Up>(),
@@ -1074,20 +1108,21 @@ fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[Record], p
     let mut seen: IdSet<u64> = id_set(idx.alloc);
     let mut seen_stages: IdSet<(u64, u32)> = id_set(idx.alloc);
     for r in runs {
-        let Some(n) = text(r, "id").and_then(|s| s.strip_prefix('r')).and_then(|s| s.parse::<u64>().ok()) else { continue };
+        let Some(n) = run_number(r) else { continue };
         seen.insert(n);
         let e = match idx.runs.get(&n).map(|&e| w.entity_from_id(e)).filter(|e| e.is_alive()) {
             Some(e) => e,
             None => {
                 let e = w.entity();
                 e.set(Run { n });
-                if paged {
-                    e.add(Paged::id());
-                }
                 idx.runs.insert(n, *e.id());
                 e
             }
         };
+        // A search hit may already be in the recent window when it becomes a retained result.
+        if paged && !e.has(Paged::id()) {
+            e.add(Paged::id());
+        }
         set_pair(e, kind, proc_);
         set_pair(e, status, tag(text(r, "status").unwrap_or("")));
         set_code(e, int(r, "exit_code"));
@@ -1139,8 +1174,12 @@ fn reconcile_runs(w: WorldRef<'_>, dev: u64, idx: &mut Index, runs: &[Record], p
     if paged {
         return;
     }
+    // Once paging starts, runs rolling off the poll window bridge the gap to the first older page.
+    let paging = w.try_get::<&History>(|h| h.0).unwrap_or_default();
+    let floor = runs.last().and_then(run_number)
+        .filter(|_| !matches!(paging, Paging::AwaitingPoll | Paging::Recent(_)));
     idx.runs.retain(|n, e| {
-        let keep = seen.contains(n) || w.entity_from_id(*e).has(Paged::id());
+        let keep = seen.contains(n) || w.entity_from_id(*e).has(Paged::id()) || floor.is_some_and(|b| *n < b);
         if !keep {
             let e = w.entity_from_id(*e);
             if e.is_alive() {

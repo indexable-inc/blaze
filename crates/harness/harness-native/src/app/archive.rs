@@ -309,7 +309,9 @@ impl App {
                 }
             }
         }
-        let exhausted = w.try_get::<&model::History>(|h| h.exhausted).unwrap_or(false);
+        let exhausted = w.try_get::<&model::History>(|h| {
+            matches!(h.0, model::Paging::Recent(None) | model::Paging::Exhausted)
+        }).unwrap_or(false);
         // "Nothing archived yet" only once every older page is in: before that the foot's "Load older runs" is the truth.
         let note = (out.is_empty() && (exhausted || !items.is_empty()))
             .then_some(if items.is_empty() { "Nothing archived yet" } else { NOTHING_MATCHES });
@@ -362,7 +364,7 @@ impl App {
         let looks = RowLooks::of(w, clear);
         let step = crate::look::width(w, "indent");
         let today = midnight(model::now_ms());
-        let loading = w.try_get::<&model::History>(|h| h.loading).unwrap_or(false);
+        let paging = w.try_get::<&model::History>(|h| h.0).unwrap_or_default();
         let mut foot_seen = false;
         let list_rect = list.entity().try_cloned::<&Laid>();
         // Only the rows in view are entities (recycled as the list scrolls); paging asks the daemon once the foot shows.
@@ -397,10 +399,12 @@ impl App {
                     }
                     ARow::More => {
                         if let Some(p) = row.part("label") {
-                            p.text(if loading {
-                                "Loading older runs\u{2026}"
-                            } else {
-                                "Load older runs"
+                            p.text(match paging {
+                                model::Paging::AwaitingPoll => "Waiting for runs\u{2026}",
+                                model::Paging::Loading(_) => "Loading older runs\u{2026}",
+                                model::Paging::Recent(Some(_)) | model::Paging::Ready(_) => "Load older runs",
+                                model::Paging::Retry(_) => "Could not load older runs. Click to retry",
+                                model::Paging::Recent(None) | model::Paging::Exhausted => "",
                             });
                         }
                         let laid = row.entity().try_cloned::<&Laid>();
@@ -412,7 +416,7 @@ impl App {
                 }
             },
         );
-        if foot_seen && !loading {
+        if foot_seen && matches!(paging, model::Paging::Recent(Some(_)) | model::Paging::Ready(_)) {
             self.request_older();
         }
     }
@@ -545,24 +549,13 @@ impl App {
         format!("{all}  \u{00B7}  {shown} {what}")
     }
 
-    /// Ask the daemon for the page of runs older than the oldest the world holds.
+    /// The footer may retry a failed page. Search hits never move the unfiltered cursor.
     pub(super) fn request_older(&self) {
         let w = self.world.world_ref();
-        if w.try_get::<&model::History>(|h| h.loading || h.exhausted).unwrap_or(true) {
-            return;
-        }
-        let mut oldest: Option<u64> = None;
-        self.world
-            .new_query::<&model::Run>()
-            .each_entity(|_, r| oldest = Some(oldest.map_or(r.n, |o| o.min(r.n))));
-        match oldest {
-            Some(n) if n > 1 => {
-                w.set(model::History { loading: true, exhausted: false });
-                self.link.runs_page(n);
-            }
-            // Nothing older than r1 (or no runs at all yet: the poll brings the newest first).
-            Some(_) => w.set(model::History { loading: false, exhausted: true }),
-            None => {}
+        let paging = w.try_get::<&model::History>(|h| h.0).unwrap_or_default();
+        if let model::Paging::Recent(Some(n)) | model::Paging::Ready(n) | model::Paging::Retry(n) = paging {
+            w.set(model::History(model::Paging::Loading(n)));
+            self.link.runs_page(n);
         }
     }
 

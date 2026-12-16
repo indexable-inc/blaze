@@ -68,17 +68,18 @@ use blaze_script::{
     Value, fail,
     pyjson::dumps,
     pystr::is_word,
-    read_text,
+    universal_newlines,
     regex::{Captures, Regex},
-    run,
 };
 
 #[path = "thirdparty/atomic.rs"]
 mod atomic;
+#[path = "thirdparty/checkout.rs"]
+mod checkout;
+#[path = "thirdparty/lock.rs"]
+mod lock;
 
-/// What the Python called itself in every line it printed; kept so the output stayed the same
-/// bytes through the switch.
-const SAYS: &str = "tools/docs.py";
+const SAYS: &str = "docs";
 const STATUSES: [&str; 4] = ["current", "plan", "record", "superseded"];
 const PHASES: [&str; 3] = ["unstarted", "partial", "unwired"];
 const FRONT_FIELDS: [&str; 8] =
@@ -876,6 +877,14 @@ fn duplicate_rows(path: &str, body: &str) -> Vec<String> {
     errors
 }
 
+fn read_doc(path: &Path) -> String {
+    universal_newlines(std::fs::read_to_string(path).unwrap_or_else(|e| fail(SAYS, &format!("{}: {e}", path.display()))))
+}
+
+fn target_exists(path: &Path) -> bool {
+    path.try_exists().unwrap_or_else(|e| fail(SAYS, &format!("{}: {e}", path.display())))
+}
+
 fn rel(root: &Path, full: &Path) -> String {
     let parts: Vec<String> = full
         .strip_prefix(root)
@@ -912,7 +921,7 @@ fn walk(root: &Path, dir: &Path, p: &Patterns, docs: &mut Vec<Doc>, errors: &mut
             continue;
         }
         let path = rel(root, &full);
-        let Some(text) = read_text(&full) else { fail(SAYS, &format!("{path} is not UTF-8 text")) };
+        let text = read_doc(&full);
         let (front, body, first_line) = parse_front(p, &path, &text, errors);
         docs.push(Doc { path, front, body: strip_fences(p, &body), first_line });
     }
@@ -967,7 +976,7 @@ fn join_normal(base: &Path, path: &str) -> PathBuf {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
                 // `/..` is `/`; a relative path that runs out keeps its `..`.
-                if !out.pop() && !out.has_root() {
+                if out.ends_with("..") || (!out.pop() && !out.has_root()) {
                     out.push("..");
                 }
             }
@@ -993,13 +1002,13 @@ fn check_link(
     let path = unquote(path.split('?').next().unwrap_or(""));
     let doc_dir = Path::new(&doc.path).parent().unwrap_or(Path::new(""));
     let full = if path.is_empty() { root.join(&doc.path) } else { join_normal(&root.join(doc_dir), &path) };
-    if !full.exists() {
+    if !target_exists(&full) {
         errors.push(format!("{}: links to {target}, which does not exist", doc.path));
         return;
     }
     if anchored && !anchor.is_empty() && full.to_string_lossy().ends_with(".md") {
         if !cache.contains_key(&full) {
-            let Some(text) = read_text(&full) else { fail(SAYS, &format!("{} is not UTF-8 text", full.display())) };
+            let text = read_doc(&full);
             cache.insert(full.clone(), anchors(p, &strip_fences(p, &text)));
         }
         if !cache.get(&full).is_some_and(|found| found.contains(&unquote(anchor).to_lowercase())) {
@@ -1015,16 +1024,8 @@ fn check_link(
 /// `git <args>` in the root, its output split at NULs; the script ends when git fails, as
 /// `subprocess.run(check=True)` raised.
 fn git_z(root: &Path, args: &[&str]) -> Vec<String> {
-    let mut argv = vec!["git"];
-    argv.extend_from_slice(args);
-    match run(&argv, root) {
-        Ok(ran) if ran.status == 0 => {
-            String::from_utf8(ran.stdout).unwrap_or_else(|e| fail(SAYS, &format!("git returned non-UTF-8 paths: {e}")))
-                .split('\0').filter(|it| !it.is_empty()).map(str::to_owned).collect()
-        }
-        Ok(ran) => fail(SAYS, &format!("git {} exited {}: {}", args.join(" "), ran.status, ran.err().trim())),
-        Err(e) => fail(SAYS, &e),
-    }
+    checkout::git(root, args).unwrap_or_else(|e| fail(SAYS, &e))
+        .split_terminator('\0').map(str::to_owned).collect()
 }
 
 fn tracked(root: &Path) -> Vec<String> {
@@ -1290,7 +1291,7 @@ fn check(root: &Path, p: &Patterns) -> (Vec<String>, usize) {
                 continue;
             }
             for named in p.docs_named(line) {
-                if !root.join(named).exists() {
+                if !target_exists(&root.join(named)) {
                     errors.push(format!("{path}:{}: names {named}, which does not exist", n + 1));
                 }
             }
@@ -1299,7 +1300,7 @@ fn check(root: &Path, p: &Patterns) -> (Vec<String>, usize) {
     // Any doc, of any status, documents a setting, fenced examples too (`body` has its fences
     // blanked, so each doc is read whole): a plan names the ones it adds.
     let whole: Vec<String> = docs.iter().map(|doc| {
-        std::fs::read_to_string(root.join(&doc.path)).unwrap_or_else(|e| fail(SAYS, &format!("{}: {e}", doc.path)))
+        read_doc(&root.join(&doc.path))
     }).collect();
     let documented: BTreeSet<&str> = whole.iter().flat_map(|text| p.settings(text)).collect();
     errors.extend(undocumented(&read, &documented));
@@ -1313,7 +1314,7 @@ fn check(root: &Path, p: &Patterns) -> (Vec<String>, usize) {
         for target in links(p, &doc.body) {
             check_link(root, p, doc, &target, matches!(status, "current" | "plan"), &mut cache, &mut errors);
         }
-        errors.extend(missing_paths(p, doc, front, &|named: &str| root.join(named).exists()));
+        errors.extend(missing_paths(p, doc, front, &|named: &str| target_exists(&root.join(named))));
         errors.extend(switches_problems(doc, front, &active));
         if status != "current" {
             continue;
@@ -1327,7 +1328,7 @@ fn check(root: &Path, p: &Patterns) -> (Vec<String>, usize) {
             }
         }
     }
-    if errors.is_empty() && read_text(&root.join("docs").join("README.md")).as_deref() != Some(index(&docs).as_str())
+    if errors.is_empty() && read_doc(&root.join("docs").join("README.md")) != index(&docs)
     {
         errors.push("docs/README.md is stale: run `blaze run -q -p scripts --bin docs -- write` and commit it".to_owned());
     }
@@ -1482,6 +1483,7 @@ fn selftest(p: &Patterns) {
     expect(unquote("a%20b%C3%A9%zz") == "a b\u{e9}%zz", "a link's path is unquoted");
     expect(
         join_normal(Path::new("/r/docs/plan"), "../a/./b.md") == Path::new("/r/docs/a/b.md")
+            && join_normal(Path::new("./docs"), "../../../x.md") == Path::new("../../x.md")
             && join_normal(Path::new("/r/docs"), "/abs/x.md") == Path::new("/abs/x.md"),
         "a link is resolved from its doc's directory",
     );
@@ -1753,13 +1755,14 @@ fn selftest(p: &Patterns) {
         found.len() == 1 && found[0].starts_with("d.md: the table headed `workflow | event | what` has two rows whose first cells are ``blaze.yaml` (`gate`)` | `pull request`"),
         "two rows of a table with one key are refused, naming the table and the key",
     );
-    println!("docs.py selftest: ok");
+    println!("{SAYS} selftest: ok");
 }
 
 pub(crate) fn run_cli(args: &[String]) {
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     // The checkout root: current working directory (hermetic builds set virtual CARGO_MANIFEST_DIR=/workspace/scripts).
-    let root = Path::new(".");
+    let (checkout, _) = checkout::resolve(SAYS, ".", None);
+    let root = checkout.as_path();
     let p = Patterns::new();
     let end = |errors: Vec<String>| {
         if !errors.is_empty() {
@@ -1778,6 +1781,11 @@ pub(crate) fn run_cli(args: &[String]) {
         }
         ["selftest"] => selftest(&p),
         ["write"] => {
+            // Serialize the scan and both publications so a stale writer cannot
+            // restore a dropped plan or mix its index with another writer's list.
+            let ratchet = root.join(PLAN_RATCHET);
+            let dir = ratchet.parent().unwrap_or(root);
+            let _guard = lock::directory(dir).unwrap_or_else(|e| fail(SAYS, &format!("locking {}: {e}", dir.display())));
             let (docs, errors) = load(root, &p);
             if !errors.is_empty() {
                 eprintln!("{}", errors.join("\n"));
@@ -1788,7 +1796,7 @@ pub(crate) fn run_cli(args: &[String]) {
             }
             let kept_plans = plan_ratchet_after(&docs, &plan_ratchet_now(root));
             write_file(&root.join("docs").join("README.md"), &index(&docs));
-            write_file(&root.join(PLAN_RATCHET), &kept_plans);
+            write_file(&ratchet, &kept_plans);
         }
         ["check"] => {
             let (errors, count) = check(root, &p);

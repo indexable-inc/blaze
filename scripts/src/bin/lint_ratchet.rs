@@ -40,6 +40,10 @@ const DOC: &str = r#"lint_ratchet: unified per-crate ratchet runner over `crates
 mod atomic;
 #[path = "thirdparty/walk.rs"]
 mod walk;
+#[path = "thirdparty/checkout.rs"]
+mod checkout;
+#[path = "thirdparty/base_list.rs"]
+mod base_list;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -58,7 +62,6 @@ use blaze_own::Alloc;
 use blaze_script::{
     Map, TempDir, Value, fail,
     finding::{self, Finding},
-    git,
     input::{self, Fields, Input, InputError},
     json,
     pyjson::dumps_indent,
@@ -481,7 +484,7 @@ fn every_file(rule: Rule, read_marks: bool, root: &Path, only_bstd: bool, alloc:
     let mut pkg_cache = BTreeMap::new();
     let mut bstd_cache: BTreeMap<String, bool> = BTreeMap::new();
     let mut counts: Counts<String> = BTreeMap::new();
-    for parts in walk::rust_files(root) {
+    for parts in walk::rust_files(root, |_| false) {
         if parts.len() < 2 || !members.holds_file(&parts) {
             continue;
         }
@@ -962,16 +965,14 @@ fn format_magic(bytes: &[u8]) -> String {
 
 fn check_magic_tree(root: &Path, alloc: Alloc<'_>) -> (usize, Vec<String>) {
     let mut found: BTreeMap<Vec<u8>, Vec<(String, usize)>> = BTreeMap::new();
-    for parts in walk::rust_files(root) {
+    for parts in walk::rust_files(root, |_| false) {
         if is_magic_test_path(&parts) {
             continue;
         }
         let rel = parts.join("/");
         let full = parts.iter().fold(root.to_path_buf(), |p, part| p.join(part));
-        let Ok(bytes) = std::fs::read(&full) else {
-            fail(SCRIPT, &format!("{} could not be read", full.display()));
-        };
-        let text = universal_newlines(String::from_utf8_lossy(&bytes).into_owned());
+        let text = blaze_script::read_text_lossy(&full)
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", full.display())));
         let scanned = magic::scan(&text, alloc);
         let mut cursor = LineCursor::new(&text);
         for &hit in scanned.hits.iter() {
@@ -1229,7 +1230,7 @@ fn is_harness_vendor(parts: &[String]) -> bool {
 fn scan_base(root: &Path, tests: &Tests, plan: ScanPlan) -> TreeScan {
     let plan = ScanPlan { want_magic: false, want_rustcsites: false, ..plan };
     let list = SPECS[1].policy.list;
-    if !plan.wants_spec(1) || !root.join(list).exists() {
+    if !plan.wants_spec(1) || !root.join(list).try_exists().unwrap_or_else(|e| fail(SCRIPT, &format!("archived {list}: {e}"))) {
         return scan_tree(root, tests, plan, COMPILER);
     }
     let text = read_text(&root.join(list)).unwrap_or_else(|| fail(SCRIPT, &format!("cannot read archived {list}")));
@@ -1240,7 +1241,7 @@ fn scan_base(root: &Path, tests: &Tests, plan: ScanPlan) -> TreeScan {
 
 fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan, compilers: &[&str]) -> TreeScan {
     let members = Workspaces::load(SCRIPT, root);
-    let all_files = walk::rust_files(root);
+    let all_files = walk::rust_files(root, |_| false);
     let n = all_files.len();
     let is_member: Vec<bool> = all_files.iter().map(|parts| parts.len() < 2 || members.holds_file(parts)).collect();
     let is_bstd: Vec<bool> = if plan.wants_spec(4) {
@@ -1640,16 +1641,12 @@ fn check_spec_counts(
     true
 }
 
+fn base_table(root: &Path, base: &str, list: &str) -> Option<String> {
+    base_list::read(root, base, list).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()))
+}
+
 fn base_rows_only(root: &Path, base: &str, list: &str) -> Option<BTreeMap<String, usize>> {
-    let root_arg = root.to_string_lossy();
-    let dir = root_arg.as_ref();
-    let listed = git(root, &["-C", dir, "ls-tree", "--name-only", base, "--", list])
-        .unwrap_or_else(|why| fail(SCRIPT, &format!("git ls-tree at {base}: {why}")));
-    if listed.trim().is_empty() {
-        return None;
-    }
-    let spec = format!("{base}:{list}");
-    let text = git(root, &["-C", dir, "show", spec.as_str()]).unwrap_or_else(|why| fail(SCRIPT, &format!("git show {spec}: {why}")));
+    let text = base_table(root, base, list)?;
     Some(ratchet::parse_rows(list, &text).unwrap_or_else(|e| fail(SCRIPT, &format!("at base {base}: {e}"))))
 }
 
@@ -1688,17 +1685,8 @@ fn check_fmt_counts(
     let rows = fmt_parse_rows(&listed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     let (base_rows, moves) = match base {
         Some(b) => {
-            let root_arg = root.to_string_lossy();
-            let dir = root_arg.as_ref();
-            let has = git(root, &["-C", dir, "ls-tree", "--name-only", b, "--", FMT_LIST])
-                .unwrap_or_else(|why| fail(SCRIPT, &format!("git ls-tree at {b}: {why}")));
-            let br = if has.trim().is_empty() {
-                None
-            } else {
-                let spec = format!("{b}:{FMT_LIST}");
-                let t = git(root, &["-C", dir, "show", spec.as_str()]).unwrap_or_else(|why| fail(SCRIPT, &format!("git show {spec}: {why}")));
-                Some(fmt_parse_rows(&t).unwrap_or_else(|e| fail(SCRIPT, &format!("at base {b}: {e}"))))
-            };
+            let br = base_table(root, b, FMT_LIST)
+                .map(|text| fmt_parse_rows(&text).unwrap_or_else(|e| fail(SCRIPT, &format!("at base {b}: {e}"))));
             let moves = match (&br, since) {
                 (Some(_), Some(s)) => ratchet::moves_since(root, b, s, &ratchet::by_file(counts, |it| it.column()), |at| {
                     let bs = base_scan.get_or_insert_with(|| scan_base(at, tests, plan));
@@ -1750,9 +1738,7 @@ fn check_magic_found(found: &BTreeMap<Vec<u8>, Vec<(String, usize)>>) -> bool {
 // ---- driver --------------------------------------------------------------------------------
 
 fn main_with(tests: &Tests, it: &Args, alloc: Alloc<'_>) {
-    let Ok(root) = std::fs::canonicalize(&it.root) else {
-        fail(SCRIPT, &format!("{} does not exist", it.root))
-    };
+    let (root, base) = checkout::resolve(SCRIPT, &it.root, it.base.as_deref());
     if !root.join("crates").is_dir() {
         fail(SCRIPT, &format!("{} has no crates/ directory", root.display()));
     }
@@ -1761,22 +1747,13 @@ fn main_with(tests: &Tests, it: &Args, alloc: Alloc<'_>) {
         return;
     }
     let write = it.command == "write";
-    let base = it.base.as_deref();
+    let base = base.as_deref();
     let plan = ScanPlan::for_suite(&it.suite);
     let scan = scan_tree(&root, tests, plan, COMPILER);
 
-    let need_since = !write && base.is_some() && (plan.spec_mask != 0 || plan.want_fmt);
-    let since = if need_since {
-        let b = base.unwrap_or("");
-        let root_arg = root.to_string_lossy();
-        let commit = format!("{b}^{{commit}}");
-        if let Err(why) = git(&root, &["-C", root_arg.as_ref(), "rev-parse", "--verify", "--quiet", commit.as_str()]) {
-            fail(SCRIPT, &format!("base {b} does not resolve: {why}"));
-        }
-        Some(ratchet::since(&root, b).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())))
-    } else {
-        None
-    };
+    let since = base
+        .filter(|_| !write && (plan.spec_mask != 0 || plan.want_fmt))
+        .map(|b| ratchet::since(&root, b).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())));
     let mut base_scan: Option<TreeScan> = None;
 
     let mut failed: Vec<&'static str> = Vec::new();

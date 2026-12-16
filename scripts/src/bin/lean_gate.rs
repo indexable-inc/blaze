@@ -1,25 +1,14 @@
-//! lean_gate: blaze's Lean proofs, held by the gate. The port of the deleted `lean_gate.py`, line
-//! for line: the same one JSON argument, `selftest`, text printed, exit status and bytes written
-//! (docs/plan/design/scripts.md, "Ports and their parity"); it runs the same `lake` commands.
-//! `DOC` below is the Python's docstring, which its usage error prints.
-//!
-//!     blaze run -q -p scripts --bin lean_gate -- '{"command": "sources"}'
-//!     blaze run -q -p scripts --bin lean_gate -- '{"command": "check"}'
-//!     blaze run -q -p scripts --bin lean_gate -- selftest
-//!
-//! The Python is deleted; `docs/plan/proofs.md` names this file as its generator. A refusal from finding `lake` keeps the prefix `mir_semantics.py:`, as
-//! the Python's `lake_of` (imported from mir_semantics.py) printed it.
+//! Lean source, proof and axiom checks for the gate. Generates docs/plan/proofs.md.
 
-/// The deleted lean_gate.py's docstring, as its usage error prints it.
-const DOC: &str = r#"lean_gate.py: blaze's Lean proofs, held by the gate (rule verified-compiler;
+const DOC: &str = r#"lean_gate: blaze's Lean proofs, held by the gate (rule verified-compiler;
 docs/plan/design/formal-verification.md). A proof nothing rebuilds is a claim: this builds both
 Lake packages with the pinned Lean, asks Lean which axioms each named theorem rests on, and holds
 the sources and the list people read to what is checked in.
 
-    uv run --frozen python harness/v2/lean_gate.py '{"command": "check"}'
-    uv run --frozen python harness/v2/lean_gate.py '{"command": "sources"}'
-    uv run --frozen python harness/v2/lean_gate.py '{"command": "write"}'
-    uv run --frozen python harness/v2/lean_gate.py selftest
+    blaze run -q -p scripts --bin lean_gate -- '{"command": "check"}'
+    blaze run -q -p scripts --bin lean_gate -- '{"command": "sources"}'
+    blaze run -q -p scripts --bin lean_gate -- '{"command": "write"}'
+    blaze run -q -p scripts --bin lean_gate -- selftest
 
 The input is one JSON object:
 
@@ -79,7 +68,7 @@ use blaze_script::{
     run, toml, universal_newlines,
 };
 
-const SCRIPT: &str = "lean_gate.py";
+const SCRIPT: &str = "lean_gate";
 const LIST: &str = "lean/theorems.json";
 const PAGE: &str = "docs/plan/proofs.md";
 const MANIFEST: &str = "lean/analysis/lake-manifest.json";
@@ -670,16 +659,19 @@ fn mathlib_cache_present(analysis_dir: &Path) -> bool {
             continue;
         }
         visited += 1;
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if depth == 0 && e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(e) => fail(SCRIPT, &format!("cannot list {}: {e}", dir.display())),
         };
         for entry in entries {
-            let Ok(entry) = entry else { continue };
+            let entry = entry.unwrap_or_else(|e| fail(SCRIPT, &format!("cannot read entry in {}: {e}", dir.display())));
             let path = entry.path();
-            if path.is_file() && path.extension().is_some_and(|e| e == "olean") {
+            let kind = entry.file_type().unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", path.display())));
+            if kind.is_file() && path.extension().is_some_and(|e| e == "olean") {
                 return true;
             }
-            if path.is_dir() && depth < MAX_DEPTH {
+            if kind.is_dir() && depth < MAX_DEPTH {
                 stack.push((path, depth + 1));
             }
         }
@@ -753,13 +745,11 @@ fn table(listed: &Listed, said: &Said) -> String {
     rows.join("\n")
 }
 
-/// mir_semantics.py's `lake_of`: the pinned toolchain's lake, `given` or the one elan keeps for
-/// lean/lean-toolchain's pin. Its refusals carry that script's name, as the Python's did.
+/// Use the explicit absolute path or elan's installation for lean/lean-toolchain.
 fn lake_of(given: &str, root: &Path, home: &Path) -> PathBuf {
-    const OWNER: &str = "mir_semantics.py";
     if !given.is_empty() {
-        if !given.starts_with('/') {
-            fail(OWNER, &format!("`lake` is `{given}`: give the pinned toolchain's lake by an absolute path"));
+        if !Path::new(given).is_absolute() {
+            fail(SCRIPT, &format!("`lake` is `{given}`: give the pinned toolchain's lake by an absolute path"));
         }
         return PathBuf::from(given);
     }
@@ -767,7 +757,7 @@ fn lake_of(given: &str, root: &Path, home: &Path) -> PathBuf {
     let lake = home.join(".elan/toolchains").join(pin.replace('/', "--").replace(':', "---")).join("bin/lake");
     if !lake.is_file() {
         fail(
-            OWNER,
+            SCRIPT,
             &format!(
                 "no `{}` (the toolchain lean/lean-toolchain pins, `{pin}`): install it, or give `lake` by an absolute path",
                 lake.display()

@@ -8,10 +8,8 @@
 //!
 //! The JSON protocol before schema 1 used types 1, 3 and 4; [`check`] refuses them by name.
 //!
-//! Sans-IO: [`frame`] makes a frame's bytes, [`split`] takes the first whole frame off the bytes a driver has read so
-//! far. A driver writes a frame's bytes in one write (so frames from two writers never interleave mid-frame) and keeps
-//! reading into its buffer while [`split`] says `None`; the blocking and async read/write wrappers that lived here
-//! (`read`, `write`, `aio::*`) are each caller's driver now.
+//! [`try_frame`] encodes a complete frame. A stream driver checks a header with [`check`] before reading the
+//! payload. Buffered readers use [`split`] to consume one complete frame at a time.
 #![blaze::sans_io]
 
 use core::alloc::Allocator;
@@ -89,10 +87,19 @@ impl core::error::Error for FrameError {}
 /// As [`head`].
 #[must_use]
 pub fn frame<A: Allocator>(t: u8, payload: &[u8], alloc: A) -> Vec<u8, A> {
+    try_frame(t, payload, alloc).expect("harness-proto: oversized frame")
+}
+
+/// Encode a frame, checking the size before allocating.
+///
+/// # Errors
+/// [`FrameError::TooLong`] for a payload past [`MAX_FRAME`].
+pub fn try_frame<A: Allocator>(t: u8, payload: &[u8], alloc: A) -> Result<Vec<u8, A>, FrameError> {
+    let header = try_head(t, payload.len())?;
     let mut b = Vec::with_capacity_in(HEAD + payload.len(), alloc);
-    b.extend_from_slice(&head(t, payload.len()));
+    b.extend_from_slice(&header);
     b.extend_from_slice(payload);
-    b
+    Ok(b)
 }
 
 /// A frame's header.
@@ -101,12 +108,15 @@ pub fn frame<A: Allocator>(t: u8, payload: &[u8], alloc: A) -> Vec<u8, A> {
 /// For a payload past [`MAX_FRAME`] (a bug in the writer: nothing harness writes is that large).
 #[must_use]
 pub fn head(t: u8, len: usize) -> [u8; HEAD] {
-    assert!(len <= MAX_FRAME, "harness-proto: a frame payload is past the {MAX_FRAME}-byte limit");
-    let mut h = [0u8; HEAD];
-    h[0] = t;
-    // At most MAX_FRAME (asserted above), so it fits in 32 bits.
-    h[1..].copy_from_slice(&(len as u32).to_be_bytes());
-    h
+    try_head(t, len).expect("harness-proto: oversized frame")
+}
+
+fn try_head(t: u8, len: usize) -> Result<[u8; HEAD], FrameError> {
+    if len > MAX_FRAME {
+        return Err(FrameError::TooLong { len });
+    }
+    let [a, b, c, d] = (len as u32).to_be_bytes();
+    Ok([t, a, b, c, d])
 }
 
 /// A header's type and payload length, or why it is refused.

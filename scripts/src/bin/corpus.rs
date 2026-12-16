@@ -27,7 +27,7 @@ Typed JSON fields (rule 42, unknown fields refused) / equivalent CLI flags:
     limit           optional max crate count (default 100 for "top"/"local-cache", all for "harness"/"list")
     list            optional path to crate list file (JSON or `<name> <version>` lines; overrides `<root>/top-N.txt` cache)
     harness_path    path to harness corpus.json (default "harness/corpus.json"; CLI: --harness)
-    local_cache     read-only cargo cache dir (default "/home/ix/.cargo/registry/cache"; CLI: --local-cache)
+    local_cache     read-only registry/cache under CARGO_HOME or $HOME/.cargo (CLI: --local-cache)
     kind            "check" | "test" (default "check"; CLI: --kind; "check" checks lib/bin bodies without #[cfg(test)]/dev-deps)
     mode            "auto" | "wrapper" | "unpack" (default "auto"; CLI: --mode)
     blaze           path to blaze binary (default "blaze"; CLI: --blaze)
@@ -90,6 +90,10 @@ use blaze_script::{
     json, read_text_lossy, run_within, utc_now,
 };
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+#[path = "thirdparty/sources.rs"]
+mod sources;
 #[path = "corpus/ledger.rs"]
 mod ledger;
 #[path = "corpus/mirror.rs"]
@@ -145,7 +149,6 @@ const MAX_FIRST_ERROR_CHARS: usize = 240;
 const MAX_SIGNATURE_CHARS: usize = 140;
 
 const DEFAULT_HARNESS_PATH: &str = "harness/corpus.json";
-const DEFAULT_LOCAL_CACHE: &str = "/home/ix/.cargo/registry/cache";
 
 #[expect(
     blaze::tmp_path,
@@ -330,7 +333,7 @@ impl Default for Args {
             limit: None,
             list: None,
             harness_path: PathBuf::from(DEFAULT_HARNESS_PATH),
-            local_cache: PathBuf::from(DEFAULT_LOCAL_CACHE),
+            local_cache: PathBuf::new(),
             kind: Kind::Check,
             mode: Mode::Auto,
             blaze: "blaze".to_owned(),
@@ -462,7 +465,7 @@ impl Input for Args {
         }
 
         let harness_path = PathBuf::from(f.str("harness_path", Some(DEFAULT_HARNESS_PATH))?);
-        let local_cache = PathBuf::from(f.str("local_cache", Some(DEFAULT_LOCAL_CACHE))?);
+        let local_cache = optional_input_path(f, "local_cache")?.unwrap_or_default();
         let kind_raw = f.one_of("kind", &["check", "test"], Some("check"))?;
         let kind = Kind::parse(&kind_raw)
             .ok_or_else(|| InputError(format!("{} is invalid: {kind_raw}", f.at("kind"))))?;
@@ -718,7 +721,7 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
                 args.harness_path = PathBuf::from(next_val(&mut i, "--harness")?);
             }
             "--local-cache" => {
-                args.local_cache = PathBuf::from(next_val(&mut i, "--local-cache")?);
+                args.local_cache = input_path(next_val(&mut i, "--local-cache")?, "--local-cache")?;
             }
             "--kind" => {
                 let v = next_val(&mut i, "--kind")?;
@@ -1304,13 +1307,23 @@ fn dir_size_bytes(root: &Path) -> u64 {
     let mut total = 0u64;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        // Other workers clean up their own workspaces during the measurement.
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if dir != root && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => fail(SCRIPT, &format!("measure {}: {e}", dir.display())),
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => fail(SCRIPT, &format!("measure entry in {}: {e}", dir.display())),
+            };
             let path = entry.path();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => fail(SCRIPT, &format!("measure {}: {e}", path.display())),
             };
             if meta.file_type().is_symlink() {
                 continue;
@@ -1822,25 +1835,24 @@ fn write_top_cache(cache: &Path, specs: &[CrateSpec]) -> Result<(), String> {
 }
 
 fn publish_cache(cache: &Path, content: &str) -> Result<(), String> {
-    let (stage, mut file) = mirror::StagingFile::create(cache)?;
-    file.write_all(content.as_bytes())
-        .map_err(|e| format!("write cache {}: {e}", cache.display()))?;
-    drop(file);
-    stage.commit(cache)
+    atomic::write(cache, content.as_bytes())
+        .map_err(|e| format!("write cache {}: {e}", cache.display()))
 }
 
 /// Fetches Top-N crates.io packages by downloads using `curl` with polite 1 req/sec pacing,
 /// retry/backoff on HTTP 429/5xx, and cached `<root>/top-N.txt` resume support.
 fn load_top_crates(limit: usize, cache_list: Option<&Path>) -> Result<Vec<CrateSpec>, String> {
-    if let Some(cache) = cache_list.filter(|p| p.is_file()) {
-        let cached = load_list_file(cache, Some(limit))?;
-        if !cached.is_empty() {
-            write_stderr(&format!(
-                "{SCRIPT}: loading cached top-crates list from {} ({} crates)\n",
-                cache.display(),
-                cached.len()
-            ));
-            return Ok(cached);
+    if let Some(cache) = cache_list {
+        if cache.try_exists().map_err(|e| format!("inspect {}: {e}", cache.display()))? {
+            let cached = load_list_file(cache, Some(limit))?;
+            if !cached.is_empty() {
+                write_stderr(&format!(
+                    "{SCRIPT}: loading cached top-crates list from {} ({} crates)\n",
+                    cache.display(),
+                    cached.len()
+                ));
+                return Ok(cached);
+            }
         }
     }
 
@@ -1918,7 +1930,7 @@ fn semver_sort_key(ver: &str) -> (u64, u64, u64, bool, String) {
     (major, minor, patch, pre.is_none(), pre.unwrap_or("").to_owned())
 }
 
-/// Scans `/home/ix/.cargo/registry/cache` read-only for `*.crate` tarballs.
+/// Scans the local registry cache read-only for `*.crate` tarballs.
 fn load_local_cache_crates(
     cache_dir: &Path,
     limit: Option<usize>,
@@ -1974,11 +1986,11 @@ fn load_local_cache_crates(
 /// Loads already-completed crates from a JSONL checkpoint file.
 fn load_checkpoint(path: &Path) -> Result<BTreeMap<(String, String), CrateResult>, String> {
     let mut completed = BTreeMap::new();
-    if !path.exists() {
-        return Ok(completed);
-    }
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read checkpoint {}: {e}", path.display()))?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(completed),
+        Err(e) => return Err(format!("failed to read checkpoint {}: {e}", path.display())),
+    };
     for (idx, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() {
@@ -2863,7 +2875,8 @@ impl SparseIndexCache {
         }
 
         let cache_file = self.dir.join(format!("{lower}.ndjson"));
-        let cached = cache_file.is_file();
+        let cached = cache_file.try_exists()
+            .map_err(|e| format!("inspect {}: {e}", cache_file.display()))?;
         let text = if cached {
             std::fs::read_to_string(&cache_file).map_err(|e| {
                 format!("failed to read sparse index cache {}: {e}", cache_file.display())
@@ -3854,7 +3867,10 @@ fn prepare_crate_workspace(
             Ok(work_dir.to_path_buf())
         }
         Mode::Unpack | Mode::Auto => {
-            let mirrored = mirror_dir.and_then(|dir| mirror::find_tarball(dir, &spec.name, &spec.version));
+            let mirrored = match mirror_dir {
+                Some(dir) => mirror::find_tarball(dir, &spec.name, &spec.version)?,
+                None => None,
+            };
             let tarball_path = match mirrored.as_ref().or(spec.tarball.as_ref()) {
                 Some(cached) => std::path::absolute(cached)
                     .map_err(|e| format!("resolve cached tarball {}: {e}", cached.display()))?,
@@ -3979,7 +3995,8 @@ fn run_corpus_git(
             read_text_lossy(&stdout).map_err(|e| format!("read {}: {e}", stdout.display()))
         }
         Ok(Ended::Exited(m)) => {
-            let detail = read_text_lossy(&stderr).unwrap_or_default();
+            let detail = read_text_lossy(&stderr)
+                .unwrap_or_else(|e| format!("read {}: {e}", stderr.display()));
             Err(format!(
                 "git {} in {} exited {}: {}",
                 args.join(" "),
@@ -4549,10 +4566,17 @@ fn check_sharded_tmpfs_budget(
     let argv = vec![blaze_bin.to_owned(), "gc".to_owned()];
     for (shard_idx, env) in shard_envs.iter().enumerate() {
         let gc_log = logs_dir.join(format!("gc-shard-{shard_idx}"));
-        if let Err(err) = child::run_logged(&argv, &guard.root, env, &gc_log, GC_TIMEOUT) {
-            write_stderr(&format!(
-                "{SCRIPT}: warning: `blaze gc` (shard {shard_idx}) failed: {err}\n"
-            ));
+        match child::run_logged(&argv, &guard.root, env, &gc_log, GC_TIMEOUT) {
+            Ok(Ended::Exited(m)) if m.status == 0 => {}
+            Ok(Ended::Exited(m)) => write_stderr(&format!(
+                "{SCRIPT}: warning: blaze gc (shard {shard_idx}) exited {}\n", m.status
+            )),
+            Ok(Ended::TimedOut { .. }) => write_stderr(&format!(
+                "{SCRIPT}: warning: blaze gc (shard {shard_idx}) timed out\n"
+            )),
+            Err(err) => write_stderr(&format!(
+                "{SCRIPT}: warning: blaze gc (shard {shard_idx}) failed: {err}\n"
+            )),
         }
         for ext in ["out", "err"] {
             let p = gc_log.with_extension(ext);
@@ -5563,7 +5587,13 @@ fn warm_one_shard(
 fn run_corpus(mut args: Args) {
     let run_started = Instant::now();
     args.harness.apply_legacy_timeout(args.timeout_secs);
-    if args.blaze.contains('/') {
+    if let Some(compiler) = &mut args.harness.ref_rustc {
+        if compiler.components().count() > 1 {
+            *compiler = std::path::absolute(&*compiler)
+                .unwrap_or_else(|e| fail(SCRIPT, &format!("resolve {}: {e}", compiler.display())));
+        }
+    }
+    if Path::new(&args.blaze).components().count() > 1 {
         args.blaze = std::path::absolute(&args.blaze)
             .unwrap_or_else(|e| fail(SCRIPT, &format!("resolve {}: {e}", args.blaze)))
             .into_os_string()
@@ -5572,6 +5602,16 @@ fn run_corpus(mut args: Args) {
     }
     if matches!(args.harness.iteration, Some(ledger::IterationMode::ReprosOnly)) {
         args.shared_store = true;
+    }
+    let host = HostEnv::capture().unwrap_or_else(|e| fail(SCRIPT, &e));
+    let offline_cargo_home = std::env::var_os("CARGO_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| host.user_home.join(".cargo"));
+    let offline_cargo_home = std::path::absolute(&offline_cargo_home)
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("resolve {}: {e}", offline_cargo_home.display())));
+    if args.local_cache.as_os_str().is_empty() {
+        args.local_cache = offline_cargo_home.join("registry/cache");
     }
     let args = &args;
     let blaze_version = query_blaze_version(&args.blaze).unwrap_or_else(|e| fail(SCRIPT, &e));
@@ -5582,11 +5622,6 @@ fn run_corpus(mut args: Args) {
     if let Err(e) = check_linux_tmpfs_mount(&root, args.shared_store) {
         fail(SCRIPT, &e);
     }
-
-    let host = match HostEnv::capture() {
-        Ok(h) => h,
-        Err(e) => fail(SCRIPT, &e),
-    };
 
     let cargo_home = root.join("cargo-home");
     let work_root = root.join("work");
@@ -5618,7 +5653,6 @@ fn run_corpus(mut args: Args) {
         prepare_shared_toolchain_source(&args.blaze, &host, &root)
             .unwrap_or_else(|e| fail(SCRIPT, &e))
     });
-    let offline_cargo_home = host.user_home.join(".cargo");
     let cargo_for_child =
         if args.shared_store && args.offline { &offline_cargo_home } else { &cargo_home };
     let child_env = host.child_env_for_store(
@@ -5635,8 +5669,11 @@ fn run_corpus(mut args: Args) {
             &scheduler::DepGraph::new(),
             Some(args.harness.repro_dir.as_path()),
         );
-        driver::run_repro_files(&repro_plan.repro_files, args, &child_env, &logs_dir)
+        let passed = driver::run_repro_files(&repro_plan.repro_files, args, &child_env, &logs_dir)
             .unwrap_or_else(|e| fail(SCRIPT, &e));
+        if passed == 0 || passed != repro_plan.repro_files.len() {
+            fail(SCRIPT, &format!("{passed}/{} repros passed", repro_plan.repro_files.len()));
+        }
         return;
     }
     let baseline = args.baseline.as_deref().map(|path| {
@@ -5656,6 +5693,9 @@ fn run_corpus(mut args: Args) {
         let stats = mirror::sync_mirror(dir, &specs, args.offline, &logs_dir)
             .unwrap_or_else(|e| fail(SCRIPT, &e));
         write_stderr(&format!("{SCRIPT}: mirror {} {stats:?}\n", dir.display()));
+        if stats.failed != 0 {
+            fail(SCRIPT, &format!("{} mirror downloads failed", stats.failed));
+        }
     }
     if args.harness.uses_dag_pipeline(&root) {
         if let Some(source) = &toolchain_source {
@@ -6056,7 +6096,7 @@ fn write_report(path: &Path, text: &str) {
             fail(SCRIPT, &format!("create report directory {}: {e}", parent.display()));
         }
     }
-    if let Err(e) = std::fs::write(path, text) {
+    if let Err(e) = atomic::write(path, text.as_bytes()) {
         fail(SCRIPT, &format!("write report {}: {e}", path.display()));
     }
 }
@@ -6099,15 +6139,41 @@ fn load_suite_specs(
                 {
                     return None;
                 }
-                let path = args.local_cache.join(format!("{name}-{version}.crate"));
-                let tarball = path.is_file().then_some(path);
-                Some(CrateSpec::registry(name.to_owned(), version.to_owned(), tarball))
+                Some(CrateSpec::registry(name.to_owned(), version.to_owned(), None))
             })
             .collect();
         if let Some(mut specs) = exact {
             let mut seen = BTreeSet::new();
             specs.retain(|spec| seen.insert((spec.name.clone(), spec.version.clone())));
             specs.truncate(limit.unwrap_or(usize::MAX));
+            // Cargo nests archives under a registry identifier. Never substitute
+            // an unrelated private registry's package for a crates.io selector.
+            let mut caches = vec![args.local_cache.clone()];
+            match std::fs::read_dir(&args.local_cache) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = entry.map_err(|e| format!("read {}: {e}", args.local_cache.display()))?;
+                        let name = entry.file_name();
+                        let name = name.to_string_lossy();
+                        if (name.starts_with("index.crates.io-") || name == "github.com-1ecc6299db9ec823")
+                            && entry.file_type().map_err(|e| format!("stat {}: {e}", entry.path().display()))?.is_dir()
+                        {
+                            caches.push(entry.path());
+                        }
+                    }
+                    caches.sort();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("read {}: {e}", args.local_cache.display())),
+            }
+            for spec in &mut specs {
+                for dir in &caches {
+                    if let Some(path) = mirror::find_tarball(dir, &spec.name, &spec.version)? {
+                        spec.tarball = Some(path);
+                        break;
+                    }
+                }
+            }
             return Ok(specs);
         }
     }
@@ -6122,11 +6188,7 @@ fn load_suite_specs(
         }
         Source::Top if args.offline => {
             let default_cache = default_top_cache_path(root, limit.unwrap_or(DEFAULT_TOP_LIMIT));
-            let cache = args
-                .list
-                .as_deref()
-                .or_else(|| default_cache.is_file().then_some(default_cache.as_path()))
-                .ok_or("offline top corpus needs a cached list or exact --only selectors")?;
+            let cache = args.list.as_deref().unwrap_or(&default_cache);
             load_list_file(cache, discovery_limit)
         }
         Source::Top => {

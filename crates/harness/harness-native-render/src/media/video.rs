@@ -253,8 +253,7 @@ impl Player {
         }
         if spec.play
             && !self.ended
-            && let Some(end) = self.duration()
-            && self.time() >= end - END_SLACK
+            && self.duration().is_some_and(|end| self.time() >= end - END_SLACK)
         {
             if self.looped {
                 self.seek(ZERO);

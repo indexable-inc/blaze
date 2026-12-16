@@ -323,11 +323,10 @@ pub fn journal_value(edits: &[Kept], a: H) -> Value {
 /// Write the journal whole: beside it, then renamed over it, so a crash leaves the old one or the new.
 fn write_journal(edits: &[Kept], a: H) -> Result<(), String> {
     let path = journal_path();
-    let tmp = path.with_extension("json.tmp");
     // The calls' keys as serde wrote a struct (declaration order), their values' as built here (sorted).
     let options = blaze_json::WriteOptions { keys: blaze_json::KeyOrder::Insertion, ..blaze_json::WriteOptions::PRETTY };
     let text = blaze_json::to_string_in(&journal_value(edits, a), options, a).map_err(|e| format!("the journal: {e}"))?;
-    std::fs::write(&tmp, text.as_str()).and_then(|()| std::fs::rename(&tmp, &path)).map_err(|e| format!("{}: {e}", path.display()))
+    crate::prefs::replace_json(&path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Whether `a` and `b` edit the same thing (one component of one entity, one token), so the later replaces the earlier.

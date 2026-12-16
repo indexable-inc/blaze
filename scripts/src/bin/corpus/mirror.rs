@@ -70,10 +70,19 @@ pub(crate) fn tarball_path(mirror_dir: &Path, name: &str, version: &str) -> Opti
 }
 
 /// Looks up an existing non-empty `.crate` archive in `mirror_dir`.
-pub(crate) fn find_tarball(mirror_dir: &Path, name: &str, version: &str) -> Option<PathBuf> {
-    let candidate = tarball_path(mirror_dir, name, version)?;
-    let meta = std::fs::metadata(&candidate).ok()?;
-    (meta.is_file() && meta.len() > 0).then_some(candidate)
+pub(crate) fn find_tarball(
+    mirror_dir: &Path,
+    name: &str,
+    version: &str,
+) -> Result<Option<PathBuf>, String> {
+    let candidate = tarball_path(mirror_dir, name, version)
+        .ok_or_else(|| format!("invalid mirror package {name:?}@{version:?}"))?;
+    match std::fs::symlink_metadata(&candidate) {
+        Ok(meta) if meta.is_file() && meta.len() > 0 => Ok(Some(candidate)),
+        Ok(_) => Err(format!("expected nonempty regular archive {}", candidate.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("inspect {}: {e}", candidate.display())),
+    }
 }
 
 /// Loads the top-N crate list from `<mirror_dir>/top-<limit>.txt` if cached; otherwise fetches
@@ -84,9 +93,9 @@ pub(crate) fn load_or_fetch_top_list(
     offline: bool,
 ) -> Result<Vec<CrateSpec>, String> {
     let cache_file = mirror_dir.join(format!("top-{limit}.txt"));
-    if cache_file.is_file() {
+    if cache_file.try_exists().map_err(|e| format!("inspect {}: {e}", cache_file.display()))? {
         let mut specs = load_list_file(&cache_file, Some(limit))?;
-        attach_mirrored_tarballs(mirror_dir, &mut specs);
+        attach_mirrored_tarballs(mirror_dir, &mut specs)?;
         return Ok(specs);
     }
     if offline {
@@ -98,16 +107,17 @@ pub(crate) fn load_or_fetch_top_list(
     std::fs::create_dir_all(mirror_dir)
         .map_err(|e| format!("create mirror dir {}: {e}", mirror_dir.display()))?;
     let mut specs = load_top_crates(limit, Some(&cache_file))?;
-    attach_mirrored_tarballs(mirror_dir, &mut specs);
+    attach_mirrored_tarballs(mirror_dir, &mut specs)?;
     Ok(specs)
 }
 
-fn attach_mirrored_tarballs(mirror_dir: &Path, specs: &mut [CrateSpec]) {
+fn attach_mirrored_tarballs(mirror_dir: &Path, specs: &mut [CrateSpec]) -> Result<(), String> {
     for spec in specs {
         if spec.tarball.is_none() {
-            spec.tarball = find_tarball(mirror_dir, &spec.name, &spec.version);
+            spec.tarball = find_tarball(mirror_dir, &spec.name, &spec.version)?;
         }
     }
+    Ok(())
 }
 
 /// Downloads any missing `.crate` tarballs for `specs` into `mirror_dir` (atomic `.part` -> final
@@ -127,7 +137,7 @@ pub(crate) fn sync_mirror(
         if spec.project.is_some() {
             continue;
         }
-        if find_tarball(&abs_mirror, &spec.name, &spec.version).is_some() {
+        if find_tarball(&abs_mirror, &spec.name, &spec.version)?.is_some() {
             stats.cached_hits += 1;
             continue;
         }

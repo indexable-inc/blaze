@@ -247,6 +247,8 @@ impl Drop for DeferScope {
                 crate::checked::record_error(-1, &format!("defer_end failed: {error}"));
             }
         }
+        // Even on error, earlier operations in the batch may have committed.
+        core_end.reap_despawned(None);
     }
 }
 

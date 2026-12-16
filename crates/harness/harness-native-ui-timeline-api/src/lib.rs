@@ -10,11 +10,7 @@
 
 use blaze_math::{expf, powf};
 use harness_native_flecs::prelude::*;
-
-/// `x` cubed: the product `powi(3)` is (LLVM's `powi` is the same multiplications).
-fn cube(x: f32) -> f32 {
-    x * x * x
-}
+use harness_native_ui_look_api::cube;
 
 /// How a cue's progress (0 to 1 in time) maps to its value's (0 to 1 from `from` to `to`).
 #[derive(Layout, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -42,7 +38,7 @@ impl Ease {
         let t = t.clamp(0.0, 1.0);
         match self {
             Self::Linear => t,
-            Self::In => t * t * t,
+            Self::In => cube(t),
             Self::Out => 1.0 - cube(1.0 - t),
             Self::InOut => {
                 if t < 0.5 {

@@ -145,15 +145,13 @@ pub fn builtin() -> Theme {
 #[must_use]
 pub fn parse_rgb(v: &str) -> Option<Rgb> {
     let v = v.trim();
-    let h = v.strip_prefix('#').unwrap_or(v);
-    let n = |s: &str| u8::from_str_radix(s, 16).ok();
-    match h.len() {
-        6 => Some([n(h.get(0..2)?)?, n(h.get(2..4)?)?, n(h.get(4..6)?)?]),
-        3 => {
-            let d = |i: usize| n(h.get(i..=i)?).map(|x| x * 17);
-            Some([d(0)?, d(1)?, d(2)?])
-        }
-        _ => None,
+    let h = v.strip_prefix('#').unwrap_or(v).as_bytes();
+    match h {
+        &[r, g, b] => Some([bstd::hex::nibble(r)? * 17, bstd::hex::nibble(g)? * 17, bstd::hex::nibble(b)? * 17]),
+        bytes => match bstd::hex::decode_array::<3>(bytes) {
+            Ok(rgb) => Some(rgb),
+            Err(_) => None,
+        },
     }
 }
 

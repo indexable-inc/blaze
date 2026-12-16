@@ -140,19 +140,19 @@ fn comp_set_on_instantiate<T: ComponentId>(
     alloc: Alloc<'static>,
 ) {
     with alloc = alloc {
-        let _ = ecs.set_on_instantiate::<T>(policy);
+        ecs.set_on_instantiate::<T>(policy).expect("register OnInstantiate policy");
     }
 }
 
 fn comp_mark_sparse<T: ComponentId>(ecs: &mut blaze_ecs::World<'static>, alloc: Alloc<'static>) {
     with alloc = alloc {
-        let _ = ecs.mark_component_sparse::<T>();
+        ecs.mark_component_sparse::<T>().expect("register sparse component");
     }
 }
 
 fn comp_mark_toggleable<T: ComponentId>(ecs: &mut blaze_ecs::World<'static>, alloc: Alloc<'static>) {
     with alloc = alloc {
-        let _ = ecs.mark_component_toggleable::<T>();
+        ecs.mark_component_toggleable::<T>().expect("register toggleable component");
     }
 }
 
@@ -274,6 +274,7 @@ pub(crate) struct WorldCore {
     pub(crate) systems: Vec<SystemEntry>,
     pub(crate) observers: Vec<ObserverEntry>,
     pub(crate) observer_depth: u32,
+    pending_despawns: HashMap<EcsEntity, EcsEntity>,
     pub(crate) active_borrows: Vec<(TypeId, EcsEntity, bool)>,
 }
 
@@ -320,6 +321,7 @@ impl WorldCore {
             systems: Vec::new(),
             observers: Vec::new(),
             observer_depth: 0,
+            pending_despawns: HashMap::new(),
             active_borrows: Vec::new(),
         };
         let module_tag = core.ensure_named_path("flecs::core::Module");
@@ -406,7 +408,7 @@ impl WorldCore {
                 let child_of = self.ecs().child_of();
                 let alloc = self.alloc;
                 with alloc = alloc {
-                    let _ = self.ecs_mut().add_pair(e, child_of, parent);
+                    self.ecs_mut().add_pair(e, child_of, parent).expect("register named child");
                 }
             }
             self.names.insert(e, seg.to_owned());
@@ -559,7 +561,7 @@ impl WorldCore {
         let entity = self.ensure_named_path(T::NAME);
         let host_tag = self.host_owned_tag;
         with alloc = alloc {
-            let _ = self.ecs_mut().add_tag(entity, host_tag);
+            self.ecs_mut().add_tag(entity, host_tag).expect("register HostOwned component");
         }
         let idx = self.comps.len();
         self.comps.push(CompEntry {
@@ -1253,46 +1255,70 @@ impl WorldCore {
     }
 
     pub(crate) fn despawn(ptr: NonNull<WorldCore>, entity: EcsEntity) {
-        let subtree = {
-            // SAFETY: single-threaded world access.
-            let core = unsafe { ptr.as_ref() };
-            if !core.is_alive(entity) {
-                return;
-            }
-            let mut list = HashSet::new();
-            let mut stack = vec![entity];
-            while let Some(e) = stack.pop() {
-                if list.insert(e) {
-                    stack.extend(core.children_of(e));
-                }
-            }
-            list
-        };
-        // Clean up scoped names, template state, and systems/observers for all deleted entities.
         // SAFETY: single-threaded world access.
         let core_mut = unsafe { &mut *ptr.as_ptr() };
-        let parents: Vec<_> = subtree.iter()
-            .map(|&e| (e, core_mut.parent_of(e).unwrap_or(EcsEntity::NULL)))
-            .collect();
+        if !core_mut.is_alive(entity) {
+            return;
+        }
+        let live = core_mut.ecs().live_count();
+        let parent = core_mut.parent_of(entity).unwrap_or(EcsEntity::NULL);
         let alloc = core_mut.alloc;
         with alloc = alloc {
             if let Err(error) = core_mut.ecs_mut().despawn(entity) {
                 record_error(-1, &format!("despawn failed: {error}"));
-                return;
             }
         }
-        for (e, parent) in parents {
-            if let Some(name) = core_mut.names.remove(&e) {
-                if core_mut.children_by_name.get(&(parent, name.clone())).copied() == Some(e) {
-                    core_mut.children_by_name.remove(&(parent, name));
+        core_mut.pending_despawns.insert(entity, parent);
+        core_mut.reap_despawned(Some(live));
+    }
+
+    // Only the ECS knows the committed cascade, including non-ChildOf relations
+    // such as RibbonFrom. A deferred delete can still be refused at flush.
+    pub(crate) fn reap_despawned(&mut self, live_before_single_delete: Option<usize>) {
+        if self.pending_despawns.is_empty() || self.ecs().is_deferred() {
+            return;
+        }
+        let ecs = self.ecs.as_ref().expect("despawn requires a live world");
+        // A single immediate delete can only reduce the live count. During a
+        // deferred flush, other operations can mask the size of a cascade.
+        let mut removed = 0;
+        let mut removed_template = false;
+        let mut changed_scope = false;
+        for (entity, parent) in self.pending_despawns.drain() {
+            if !ecs.is_alive(entity) {
+                removed += 1;
+                if let Some(name) = self.names.remove(&entity) {
+                    let key = (parent, name);
+                    if self.children_by_name.get(&key) == Some(&entity) {
+                        self.children_by_name.remove(&key);
+                    } else {
+                        changed_scope = true;
+                    }
+                }
+                removed_template |= self.templates.remove(&entity).is_some();
+                for &template in self.templates.keys() {
+                    self.template_instances.remove(&(entity, template));
                 }
             }
-            core_mut.data_pairs.remove(&e);
-            core_mut.templates.remove(&e);
         }
-        core_mut.template_instances.retain(|&(ent, tmpl), _| !subtree.contains(&ent) && !subtree.contains(&tmpl));
-        core_mut.systems.retain(|s| !subtree.contains(&s.entity));
-        core_mut.observers.retain(|o| !subtree.contains(&o.entity));
+        let cascade = live_before_single_delete != Some(ecs.live_count() + removed);
+        if cascade {
+            self.names.retain(|&entity, _| ecs.is_alive(entity));
+            self.templates.retain(|&entity, _| ecs.is_alive(entity));
+        }
+        if cascade || changed_scope {
+            self.children_by_name.retain(|_, entity| ecs.is_alive(*entity));
+        }
+        if cascade || removed_template {
+            self.template_instances.retain(|&(ent, tmpl), _| ecs.is_alive(ent) && ecs.is_alive(tmpl));
+        }
+        self.aliases.retain(|_, entity| ecs.is_alive(*entity));
+        self.data_pairs.retain(|&entity, pairs| {
+            pairs.retain(|&(_, target)| ecs.is_alive(target));
+            ecs.is_alive(entity) && !pairs.is_empty()
+        });
+        self.systems.retain(|s| ecs.is_alive(s.entity));
+        self.observers.retain(|o| ecs.is_alive(o.entity));
     }
 
     pub(crate) fn matches_filter(&self, entity: EcsEntity, term: FilterTerm) -> bool {
@@ -1403,21 +1429,21 @@ impl WorldCore {
         changed_id: ResolvedId,
         pair_target: Option<EcsEntity>,
     ) {
-        let matching_obs: Vec<EcsEntity> = {
+        let matching_obs = {
             // SAFETY: single-threaded world access.
             let core_mut = unsafe { &mut *ptr.as_ptr() };
             if core_mut.observer_depth >= MAX_OBSERVER_DEPTH {
                 return;
             }
             let wc = core_mut.ecs().wildcard();
-            let list: Vec<EcsEntity> = core_mut
+            let list: Vec<_> = core_mut
                 .observers
                 .iter()
                 .filter(|o| {
                     o.events.contains(&event)
                         && o.trigger_ids.iter().any(|&tid| Self::trigger_matches(tid, changed_id, wc))
                 })
-                .map(|o| o.entity)
+                .map(|o| Rc::downgrade(&o.runner))
                 .collect();
             if list.is_empty() {
                 return;
@@ -1433,11 +1459,9 @@ impl WorldCore {
             }
         }
         let _depth = Depth(ptr);
-        for obs_ent in matching_obs {
-            // SAFETY: release the world borrow before invoking the observer.
-            let runner = unsafe { ptr.as_ref() }.observers.iter()
-                .find(|o| o.entity == obs_ent).map(|o| Rc::clone(&o.runner));
-            if let Some(handle) = runner {
+        // Re-registering the same name must not deliver an old event to the new callback.
+        for runner in matching_obs {
+            if let Some(handle) = runner.upgrade() {
                 if let Ok(mut run) = handle.try_borrow_mut() {
                     run(ptr, entity, event, pair_target);
                 }
@@ -1511,7 +1535,12 @@ impl WorldCore {
         apply: TemplateApplyFn,
     ) -> EcsEntity {
         let entity = self.ensure_named_path(path);
-        self.templates.insert(entity, TemplateEntry { props, apply });
+        if let Some(old) = self.templates.insert(entity, TemplateEntry { props, apply }) {
+            // Instance slots are indexed by declaration order.
+            if old.props != props {
+                self.template_instances.retain(|&(_, template), _| template != entity);
+            }
+        }
         entity
     }
 

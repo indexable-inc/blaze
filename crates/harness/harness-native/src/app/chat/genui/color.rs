@@ -14,6 +14,7 @@
 //! [`PANEL_EVERY`] seconds and once more for the last.
 use super::*;
 use control::{arm, handler, inert, labelled};
+pub(super) use harness_native_render::drawing::hex_colour as parse_hex;
 use harness_native_ui_look_api::{Rgba, Scheme};
 use harness_native_ui_motion_api::MatchedGeometry;
 use harness_native_ui_text_api::{Vector, VectorFit};
@@ -62,13 +63,6 @@ struct Panel {
 struct Swatch {
     hex: String,
     fill: Fill,
-}
-
-/// `s` as a colour when it is `#rrggbb` (either case): sRGB, 0 to 1.
-pub(super) fn parse_hex(s: &str) -> Option<[f32; 3]> {
-    let h = s.strip_prefix('#').filter(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()))?;
-    let at = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok().map(|v| f32::from(v) / 255.0);
-    Some([at(0)?, at(2)?, at(4)?])
 }
 
 /// Colour `c` (sRGB, 0 to 1) as `#rrggbb`.

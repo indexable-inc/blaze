@@ -111,6 +111,9 @@ A crate is the nearest directory above the file, under crates/, that holds a Car
 by its path under crates/ (`blaze-own`, `harness/harness-native`).
 "#;
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -120,7 +123,6 @@ use std::{
 use blaze_script::{
     TempDir, fail,
     finding::{self, Finding},
-    git,
     input::{self, Fields, Input, InputError},
     ratchet::{
         self, APPS_MANIFEST, BaseError, Hit, Members, Moves, Since, Tests, Workspaces, added_lines, comment_end, crate_of, ident_len, is_ident, item_end,
@@ -158,6 +160,11 @@ use producers::ProducerUse;
 /// from the tree's tokens (blaze-lex) over the same walk.
 #[path = "ambient/sansio.rs"]
 mod sansio;
+
+#[path = "thirdparty/base_list.rs"]
+mod base_list;
+#[path = "thirdparty/checkout.rs"]
+mod checkout;
 
 const SCRIPT: &str = "ambient";
 
@@ -1222,19 +1229,10 @@ fn parse_rows(text: &str) -> Result<BTreeMap<String, Row>, ListError> {
 type AtBase = (Option<BTreeMap<String, Row>>, Since);
 
 fn at_base(root: &Path, base: &str) -> Result<AtBase, AtBaseError> {
-    let root_arg = root.to_string_lossy();
-    let dir = root_arg.as_ref();
-    let commit = format!("{base}^{{commit}}");
-    git(root, &["-C", dir, "rev-parse", "--verify", "--quiet", commit.as_str()])
-        .map_err(|why| AtBaseError::Base(BaseError::NoCommit { base: base.to_owned(), why }))?;
-    let failed = |what: &'static str| move |why: String| AtBaseError::Base(BaseError::Git { base: base.to_owned(), what, why });
-    let listed = git(root, &["-C", dir, "ls-tree", "--name-only", base, "--", LIST]).map_err(failed("list its tree"))?;
-    let rows = if listed.trim().is_empty() {
-        None
-    } else {
-        let spec = format!("{base}:{LIST}");
-        let text = git(root, &["-C", dir, "show", spec.as_str()]).map_err(failed("show the list"))?;
+    let rows = if let Some(text) = base_list::read(root, base, LIST).map_err(AtBaseError::Base)? {
         Some(parse_rows(&text).map_err(|error| AtBaseError::List { base: base.to_owned(), error })?)
+    } else {
+        None
     };
     Ok((rows, ratchet::since(root, base).map_err(AtBaseError::Base)?))
 }
@@ -1338,15 +1336,13 @@ fn summary(counts: &BTreeMap<String, Vec<Site>>) -> String {
 }
 
 fn main_with(it: &Args) {
-    // `Path(root).resolve()`.
-    let root: PathBuf =
-        std::fs::canonicalize(&it.root).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&it.root));
+    let (root, base) = checkout::resolve(SCRIPT, &it.root, it.base.as_deref());
     if !root.join("crates").is_dir() {
         fail(SCRIPT, &format!("{} has no crates/ directory", root.display()));
     }
     if it.command == "check-all" {
         let walked = walk(&root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-        let base = it.base.as_deref();
+        let base = base.as_deref();
         let mut failed: Vec<&'static str> = Vec::new();
         if !check_std_alloc(&root, base, &walked) {
             failed.push("std and alloc");
@@ -1372,28 +1368,28 @@ fn main_with(it: &Args) {
         return;
     }
     if it.command.starts_with("tests-") {
-        in_tests::main_with(&it.command, it.base.as_deref(), &root);
+        in_tests::main_with(&it.command, base.as_deref(), &root);
         return;
     }
     if it.command.starts_with("heap-") {
-        heap::main_with(&it.command, it.base.as_deref(), &root);
+        heap::main_with(&it.command, base.as_deref(), &root);
         return;
     }
     if it.command.starts_with("reach-") {
-        reach::main_with(&it.command, it.base.as_deref(), &root);
+        reach::main_with(&it.command, base.as_deref(), &root);
         return;
     }
     if it.command.starts_with("producers-") {
-        producers::main_with(&it.command, it.base.as_deref(), &root);
+        producers::main_with(&it.command, base.as_deref(), &root);
         return;
     }
     if it.command.starts_with("sansio-") {
-        sansio::main_with(&it.command, it.base.as_deref(), &root);
+        sansio::main_with(&it.command, base.as_deref(), &root);
         return;
     }
     if it.command == "check" {
         let walked = walk(&root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-        if !check_std_alloc(&root, it.base.as_deref(), &walked) {
+        if !check_std_alloc(&root, base.as_deref(), &walked) {
             std::process::exit(1);
         }
         return;
@@ -1410,9 +1406,7 @@ fn main_with(it: &Args) {
         let listed = read_text(&root.join(LIST)).unwrap_or_default();
         let rows = parse_rows(&listed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
         let written = written_rows(&counts, &rows);
-        if let Err(e) = std::fs::write(root.join(LIST), render_rows(&written.rows, &row_notes(&listed, HEADER))) {
-            fail(SCRIPT, &format!("{LIST} is not written: {e}"));
-        }
+        heap::write_table(LIST, &root, &[], &render_rows(&written.rows, &row_notes(&listed, HEADER)));
         println!("{SCRIPT}: wrote {LIST}: {}", summary(&counts));
         if !written.fresh.is_empty() {
             println!("{SCRIPT}: {} crates had no row and got one at today's count: {}", written.fresh.len(), written.fresh.join(", "));
