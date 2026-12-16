@@ -289,6 +289,9 @@ pub(crate) fn validate_reflected_value<'a, T: ReflectComponent>(
 
 /// Type-erased contiguous SoA column stored inside an archetype [`super::table::Table`].
 pub trait AnyColumn {
+    /// Reserve all parallel storage before an archetype move consumes its source row.
+    fn reserve_row(&mut self) -> Result<(), EcsError> using alloc: Alloc<'_>;
+
     /// Number of stored component values (matches the owning table's entity count).
     fn len(&self) -> usize;
 
@@ -473,6 +476,15 @@ impl<T: 'static> TypedColumn<T> {
         }
     }
 
+    fn reserve_row(&mut self) -> Result<(), EcsError> using alloc: Alloc<'_> {
+        self.data.try_reserve(1)?;
+        self.changed_ticks.try_reserve(1)?;
+        if let Some(bits) = self.enabled.as_mut() {
+            bits.try_reserve(1)?;
+        }
+        Ok(())
+    }
+
     /// Push a new value onto the back of the column with `changed_tick = 0` and enabled = `true`.
     #[inline]
     pub fn push(&mut self, value: T) -> Result<(), EcsError> using alloc: Alloc<'_> {
@@ -544,8 +556,8 @@ impl<T: 'static> TypedColumn<T> {
     fn stamp(&mut self, row: usize, tick: u64) {
         if let Some(slot) = self.changed_ticks.get_mut(row) {
             *slot = tick;
+            self.max_tick = self.max_tick.max(tick);
         }
-        self.max_tick = self.max_tick.max(tick);
     }
 
     /// Number of stored elements.
@@ -613,7 +625,7 @@ impl<T: 'static> TypedColumn<T> {
     pub fn is_enabled(&self, row: usize) -> bool {
         match self.enabled.as_ref() {
             Some(bits) => bits.get(row).unwrap_or(false),
-            None => true,
+            None => row < self.data.len(),
         }
     }
 
@@ -623,16 +635,15 @@ impl<T: 'static> TypedColumn<T> {
         if row >= len {
             return Err(EcsError::RowOutOfBounds { table, row, len });
         }
-        let val = self.data.remove_swap(row);
-        let tick = if row < self.changed_ticks.len() {
-            self.changed_ticks.remove_swap(row)
-        } else {
-            0
-        };
+        if self.changed_ticks.len() != len || self.enabled.as_ref().is_some_and(|b| b.len() != len) {
+            return Err(EcsError::InvalidTable(table));
+        }
         let enabled = match self.enabled.as_mut() {
-            Some(bits) => bitcol_swap_remove(bits, row).unwrap_or(true),
+            Some(bits) => bitcol_swap_remove(bits, row).ok_or(EcsError::InvalidTable(table))?,
             None => true,
         };
+        let val = self.data.remove_swap(row);
+        let tick = self.changed_ticks.remove_swap(row);
         Ok((val, tick, enabled))
     }
 
@@ -711,6 +722,10 @@ impl<'a, T: 'static> AnyColumn for GuardedColumn<'a, T> {
         self.inner.0.enable_toggle_mask()
     }
 
+    fn reserve_row(&mut self) -> Result<(), EcsError> using alloc: Alloc<'_> {
+        self.inner.0.reserve_row()
+    }
+
     fn set_row_enabled(
         &mut self,
         table: TableId,
@@ -754,6 +769,7 @@ impl<'a, T: 'static> AnyColumn for GuardedColumn<'a, T> {
     ) -> Result<(), EcsError>
     using alloc: Alloc<'_> {
         let dst_typed = downcast_typed_mut::<T>(dst, cid)?;
+        dst_typed.reserve_row()?;
         let (value, tick, enabled) = self.inner.0.swap_remove_full(table, row)?;
         dst_typed.push_full(value, tick, enabled)
     }
@@ -1028,6 +1044,14 @@ impl<T: 'static> SparseColumn<T> {
     pub fn get_mut(&mut self, entity: Entity) -> Option<&mut T> {
         let &idx = self.index.get(&entity)?;
         self.data.get_mut(idx)
+    }
+
+    pub(crate) fn get_mut_at_tick(&mut self, entity: Entity, tick: u64) -> Option<&mut T> {
+        let &idx = self.index.get(&entity)?;
+        let value = self.data.get_mut(idx)?;
+        *self.changed_ticks.get_mut(idx)? = tick;
+        self.max_tick = self.max_tick.max(tick);
+        Some(value)
     }
 
     /// Remove `entity`'s value in O(log N) index update + O(1) swap-remove.

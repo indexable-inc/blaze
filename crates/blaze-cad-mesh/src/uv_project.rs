@@ -16,7 +16,7 @@ use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_units::Length;
 
-use crate::geom::{D3, add, cross, dot, length, narrow, scale, sub, tri_normal, unit, wide};
+use crate::geom::{D3, sub, tri_normal, unit, wide};
 use crate::ids::{TriId, VertexId, VertexPair};
 use crate::mesh::{Mesh, MeshVecs, MeshView, ShapeError, built, empty_vecs};
 use crate::plant::UvProjectPlant;
@@ -51,8 +51,8 @@ pub enum UvMode {
         /// Preferred `u` (grain) orientation.
         grain: UvGrainAxis,
     },
-    /// Six-face box charts packed without overlap into `[0, 1]^2` with pixel-accurate chart
-    /// gutters. Ideal for baking per-part normal maps and SDF surface mask maps.
+    /// Six disjoint box charts packed into `[0, 1]^2` with pixel gutters. Surfaces
+    /// projecting onto the same face can still overlap within that chart.
     BoxAtlas {
         /// Target texture resolution in pixels (used to size chart gutters cleanly).
         resolution: u32,
@@ -97,6 +97,7 @@ pub enum ProjectUvError {
     InvalidParameter { arg: &'static str },
     /// [`attach_tangents`] requires a mesh that already carries a `uvs` column.
     MissingUvs,
+    Tangents(crate::uv::UvError),
     /// A triangle had zero area and could not be assigned a projection chart.
     ZeroArea { tri: TriId },
     Alloc(AllocFailure),
@@ -138,7 +139,7 @@ pub fn project_uvs_planted<'a>(
             if resolution < 16 {
                 return Err(ProjectUvError::InvalidParameter { arg: "resolution" });
             }
-            if gutter_px * 8 >= resolution {
+            if gutter_px > (resolution - 1) / 8 {
                 return Err(ProjectUvError::InvalidParameter { arg: "gutter_px" });
             }
         }
@@ -288,7 +289,6 @@ pub fn project_uvs_planted<'a>(
     // elongated CAD parts pack tightly instead of wasting grid cells.
     if let UvMode::BoxAtlas { resolution, gutter_px } = opts.mode {
         let pad = f64::from(gutter_px) / f64::from(resolution);
-        let mut active = [false; 6];
         let mut rot = [false; 6];
         let mut cw = [0.0f64; 6];
         let mut ch = [0.0f64; 6];
@@ -299,7 +299,6 @@ pub fn project_uvs_planted<'a>(
             if chart_min[ci][0].is_finite() {
                 let du = (chart_max[ci][0] - chart_min[ci][0]).max(1e-9);
                 let dv = (chart_max[ci][1] - chart_min[ci][1]).max(1e-9);
-                active[ci] = true;
                 if dv > du {
                     rot[ci] = true;
                     cw[ci] = dv;
@@ -376,7 +375,8 @@ pub fn project_uvs_planted<'a>(
             let ci = usize::from(corner_chart[idx_c]);
             let du = raw_atlas_uv[idx_c][0] - chart_min[ci][0];
             let dv = raw_atlas_uv[idx_c][1] - chart_min[ci][1];
-            let (lu, lv) = if rot[ci] { (dv, du) } else { (du, dv) };
+            // Rotate without reflecting the chart's tangent frame.
+            let (lu, lv) = if rot[ci] { (dv, ch[ci] - du) } else { (du, dv) };
             let u = best_pos[ci][0] + lu * scale;
             let v = best_pos[ci][1] + lv * scale;
             push(&mut corner_uv, [u as f32, v as f32])?;
@@ -403,9 +403,6 @@ pub fn project_uvs_planted<'a>(
             let vi = at(v);
             push(&mut out.positions, positions[vi])?;
             push(&mut out.normals, view.normals()[vi])?;
-            if let Some(t) = view.tangents() {
-                push(&mut out.tangents, t[vi])?;
-            }
             push(&mut out.uvs, corner_uv[at(corner)])?;
             if let Some(col) = view.colours() {
                 push(&mut out.colours, col[vi])?;
@@ -441,6 +438,16 @@ pub fn project_uvs_planted<'a>(
         out.creases.dedup();
     }
 
+    // A tangent is relative to the UV parameterization. Reprojecting an
+    // already-tangented mesh invalidates its old frame even away from seams.
+    let projected = built(out).map_err(ProjectUvError::Built)?;
+    if view.tangents().is_none() {
+        return Ok(projected);
+    }
+    let tangents = crate::uv::compute_tangents(&projected.view(), opts.alloc, s)
+        .map_err(ProjectUvError::Tangents)?;
+    let mut out = projected.into_vecs();
+    out.tangents = tangents;
     built(out).map_err(ProjectUvError::Built)
 }
 
@@ -459,71 +466,18 @@ pub fn attach_tangents_planted<'a>(
     opts: TangentOpts<'a, '_>,
     plant: impl Planted<UvProjectPlant>,
 ) -> Result<Mesh<'a>, ProjectUvError> {
-    let Some(uvs) = view.uvs() else {
+    if view.uvs().is_none() {
         return Err(ProjectUvError::MissingUvs);
-    };
-    let n_verts = view.positions().len();
-    let s = opts.scratch;
-
-    let mut tan_acc: V<'_, D3> = filled(n_verts, [0.0f64; 3], s)?;
-    let mut bitan_acc: V<'_, D3> = filled(n_verts, [0.0f64; 3], s)?;
-
-    for tri in view.triangles() {
-        let i0 = at(tri[0]);
-        let i1 = at(tri[1]);
-        let i2 = at(tri[2]);
-        let p0 = wide(view.positions()[i0]);
-        let p1 = wide(view.positions()[i1]);
-        let p2 = wide(view.positions()[i2]);
-        let e1 = sub(p1, p0);
-        let e2 = sub(p2, p0);
-
-        let uv0 = uvs[i0];
-        let uv1 = uvs[i1];
-        let uv2 = uvs[i2];
-        let du1 = f64::from(uv1[0]) - f64::from(uv0[0]);
-        let dv1 = f64::from(uv1[1]) - f64::from(uv0[1]);
-        let du2 = f64::from(uv2[0]) - f64::from(uv0[0]);
-        let dv2 = f64::from(uv2[1]) - f64::from(uv0[1]);
-
-        let det = du1 * dv2 - du2 * dv1;
-        if det.abs() <= 1e-18 || !det.is_finite() {
-            continue;
-        }
-        // Weight by triangle area (sign(det) keeps magnitude proportional to triangle area * UV scale).
-        let inv = if det > 0.0 { 1.0 } else { -1.0 };
-        let t_dir = scale(sub(scale(e1, dv2), scale(e2, dv1)), inv);
-        let b_dir = scale(sub(scale(e2, du1), scale(e1, du2)), inv);
-
-        for &idx_v in &[i0, i1, i2] {
-            tan_acc[idx_v] = add(tan_acc[idx_v], t_dir);
-            bitan_acc[idx_v] = add(bitan_acc[idx_v], b_dir);
+    }
+    let mut tangents = crate::uv::compute_tangents(view, opts.alloc, opts.scratch)
+        .map_err(ProjectUvError::Tangents)?;
+    if plant.has(UvProjectPlant::FlipHandedness) {
+        for tangent in tangents.iter_mut() {
+            tangent[3] = -tangent[3];
         }
     }
-
     let mut out = crate::mesh::vecs_of(view, opts.alloc)?;
-    out.tangents.clear();
-    out.tangents.try_reserve(n_verts)?;
-
-    for v in 0..n_verts {
-        let n = unit(wide(view.normals()[v])).unwrap_or([0.0, 0.0, 1.0]);
-        let t = tan_acc[v];
-        // Gram-Schmidt orthogonalize `t` against `n`.
-        let t_proj = sub(t, scale(n, dot(n, t)));
-        let (t_unit, w) = if let Some(tu) = unit(t_proj) {
-            let b = bitan_acc[v];
-            let handed = if length(b) > 1e-18 && dot(cross(n, tu), b) < 0.0 { -1.0f32 } else { 1.0f32 };
-            let w = if plant.has(UvProjectPlant::FlipHandedness) { -handed } else { handed };
-            (tu, w)
-        } else {
-            // Deterministic orthonormal fallback when a vertex has degenerate UVs.
-            let helper = if n[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
-            let tu = unit(cross(helper, n)).unwrap_or([1.0, 0.0, 0.0]);
-            (tu, 1.0f32)
-        };
-        let tn = narrow(t_unit);
-        push(&mut out.tangents, [tn[0], tn[1], tn[2], w])?;
-    }
+    out.tangents = tangents;
 
     built(out).map_err(ProjectUvError::Built)
 }

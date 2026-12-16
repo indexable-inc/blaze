@@ -13,7 +13,8 @@
 //! scale's own rounding (relative `2^-24`) times the largest `q`, then the product's and the sum's
 //! roundings (each at most `2^-24` times a value below `extent + M`, together `2^-23 · (extent +
 //! M)`, written as `2^-22` to spare), and the `f64` arithmetic of the encoder. An axis of zero extent stores `q = 0`, `scale = 0`,
-//! and is exact.
+//! and is exact. For subnormal scale rounding, add 65536 times the smallest positive f32
+//! (an absolute allowance for the scale, multiply and add).
 //!
 //! NORMALS, octahedral (Q. Meyer, J. Süßmuth, G. Sußner, M. Stamminger and G. Greiner, "On
 //! floating-point normal vectors", EGSR 2010; Z. H. Cigolle et al., "A survey of efficient
@@ -93,6 +94,10 @@ pub struct QuantOpts<'a> {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum QuantError {
     NonFinite { vertex: VertexId, at: P3 },
+    /// Invalid shared bounds even when there are no positions to check.
+    InvalidBox { within: Aabb },
+    /// The f32 decode would overflow on the grid.
+    DecodeOverflow { axis: usize },
     /// A position outside the box handed in as [`Within::Box`], or a box that is empty or not
     /// finite.
     OutsideBox { vertex: VertexId, at: P3, within: Aabb },
@@ -119,9 +124,14 @@ pub fn quantize_positions_planted<'a>(
     let b = match opts.within {
         Within::OwnBounds => bounds(view),
         Within::Box(given) => {
-            let finite = given.min.iter().chain(given.max.iter()).all(|x| x.is_finite());
+            let valid = (0..3).all(|a| {
+                given.min[a].is_finite() && given.max[a].is_finite() && given.min[a] <= given.max[a]
+            });
+            if !valid && view.positions().is_empty() {
+                return Err(QuantError::InvalidBox { within: given });
+            }
             for (v, &p) in view.positions().iter().enumerate() {
-                if !finite || given.is_empty() || !given.contains(p) {
+                if !valid || !given.contains(p) {
                     return Err(QuantError::OutsideBox { vertex: VertexId(len32(v)), at: p, within: given });
                 }
             }
@@ -136,9 +146,14 @@ pub fn quantize_positions_planted<'a>(
         if extent[a] > 0.0 {
             let step = extent[a] / 65535.0;
             scale[a] = step as f32;
+            // The decoder is monotone on each axis, so the last code bounds every result.
+            if !(b.min[a] + 65535.0 * scale[a]).is_finite() {
+                return Err(QuantError::DecodeOverflow { axis: a });
+            }
             let m = min[a].abs().max(max[a].abs());
             let ulp24 = 1.0 / 16_777_216.0;
             bound[a] = step * 0.5 + 65535.0 * ulp24 * step + 4.0 * ulp24 * (extent[a] + m) + (extent[a] + m) / 1_099_511_627_776.0;
+            bound[a] += 65536.0 * f64::from(f32::from_bits(1));
         }
     }
     let toward_zero = plant.has(QuantPlant::TowardZero);
@@ -195,10 +210,7 @@ fn oct_sphere(p: [f64; 2]) -> P3 {
     let z = 1.0 - x.abs() - y.abs();
     let u = if z >= 0.0 { [x, y, z] } else { [(1.0 - y.abs()) * sign(x), (1.0 - x.abs()) * sign(y), z] };
     // `|u|₁ = 1`, so `|u|` is at least `1/sqrt(3)` and the unit vector exists.
-    match unit(u) {
-        Some(n) => narrow(n),
-        None => [0.0, 0.0, 1.0],
-    }
+    narrow(crate::geom::scale(u, 1.0 / crate::geom::length(u)))
 }
 
 /// `+1` for zero and above, `-1` below (the fold's sign: zero goes up).

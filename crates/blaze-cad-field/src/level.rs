@@ -72,7 +72,8 @@ impl Level {
         match self {
             Level::Outside => Level::Inside,
             Level::Inside => Level::Outside,
-            l => l,
+            Level::Bound => Level::Bound,
+            Level::Exact => Level::Exact,
         }
     }
 

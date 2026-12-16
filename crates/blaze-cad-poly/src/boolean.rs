@@ -4,8 +4,8 @@
 //! 1. Triangulate both input [`PolyMesh`] operands in `f64` preserving [`FaceMeta`].
 //! 2. Build flat deterministic binary AABB-BVHs iteratively (zero recursion).
 //! 3. Broadphase partition into `A_far`/`B_far` (fast path) and `A_hit`/`B_hit` (local plane-clipping).
-//! 4. Exact Generalized Winding Number (Van Oosterom-Strackee solid angle) + coplanar classification.
-//! 5. Deterministic sweep-and-prune vertex welding, degenerate/duplicate/twin flap cleanup, and
+//! 4. BVH signed ray crossings for closed-solid winding + coplanar classification.
+//! 5. Deterministic BVH vertex welding, degenerate/duplicate/twin flap cleanup, and
 //!    BVH-accelerated iterative T-junction edge splitting to guarantee watertight manifold output.
 
 #![blaze::sans_io]
@@ -18,7 +18,7 @@ use blaze_own::{Alloc, AllocFailure};
 use crate::PolyError;
 use crate::mesh::{FaceMeta, FaceTag, OpId, PolyMesh, dsu_find};
 use crate::vec3::{
-    add, cross, dist_sq, dot, u32_len, len_sq, lerp, plus_zero_p3, push_cap, scale, sub, total_cmp_p3, tri_solid_angle,
+    add, cross, dist_sq, dot, is_finite_p3, len, len_sq, lerp, plus_zero_p3, push_cap, scale, sub, total_cmp_p3, u32_len,
     triangulate_face_3d, unit,
 };
 
@@ -80,7 +80,7 @@ impl Bvh {
         }
     }
 
-    /// Iterative BVH AABB overlap query appending matching triangle indices to `out`.
+    /// Appends candidate item indices from leaves intersecting the query box.
     fn query_aabb(
         &self,
         qmin: [f64; 3],
@@ -92,13 +92,13 @@ impl Bvh {
             return Ok(());
         }
         with alloc = alloc {
-            let mut stack: CompactVec<u32> = CompactVec::try_with_capacity(64)?;
-            if let Err(e) = push_cap(&mut stack, 0u32) {
-                stack.free();
-                return Err(e);
-            }
-            while let Some(ni) = stack.pop() {
-                let node = self.nodes[idx(ni)];
+            // Median splits halve a u32 count (rounded up). DFS retains at most
+            // one sibling per level plus the current node, even on an arena.
+            let mut stack = [0u32; 33];
+            let mut depth = 1usize;
+            while depth != 0 {
+                depth -= 1;
+                let node = self.nodes[idx(stack[depth])];
                 if !aabb_overlaps(node.min, node.max, qmin, qmax) {
                     continue;
                 }
@@ -107,22 +107,15 @@ impl Bvh {
                     let end = start + idx(node.count_or_right);
                     let mut k = start;
                     while k < end {
-                        if let Err(e) = push_cap(out, self.indices[k]) {
-                            stack.free();
-                            return Err(e);
-                        }
+                        push_cap(out, self.indices[k])?;
                         k += 1;
                     }
                 } else {
-                    if let Err(e) = push_cap(&mut stack, node.left_or_start)
-                        .and_then(|()| push_cap(&mut stack, node.count_or_right))
-                    {
-                        stack.free();
-                        return Err(e);
-                    }
+                    stack[depth] = node.left_or_start;
+                    stack[depth + 1] = node.count_or_right;
+                    depth += 2;
                 }
             }
-            stack.free();
         }
         Ok(())
     }
@@ -164,9 +157,13 @@ fn expand_aabb(lo: [f64; 3], hi: [f64; 3], eps: f64) -> ([f64; 3], [f64; 3]) {
     ([lo[0] - eps, lo[1] - eps, lo[2] - eps], [hi[0] + eps, hi[1] + eps, hi[2] + eps])
 }
 
-/// Builds a flat deterministic binary AABB-BVH iteratively over `(aabb_min, aabb_max)` pairs.
-fn build_bvh_from_boxes(boxes: &[([f64; 3], [f64; 3])], alloc: Alloc<'_>) -> Result<Bvh, AllocFailure> {
-    let n = boxes.len();
+/// Builds a flat deterministic binary AABB-BVH over precomputed bounds or points.
+fn build_bvh<T>(
+    items: &[T],
+    bounds: impl Fn(&T) -> ([f64; 3], [f64; 3]),
+    alloc: Alloc<'_>,
+) -> Result<Bvh, AllocFailure> {
+    let n = items.len();
     with alloc = alloc {
         let mut indices: CompactVec<u32> = CompactVec::try_with_capacity(n)?;
         let mut i = 0usize;
@@ -177,7 +174,9 @@ fn build_bvh_from_boxes(boxes: &[([f64; 3], [f64; 3])], alloc: Alloc<'_>) -> Res
             }
             i += 1;
         }
-        let mut nodes: CompactVec<BvhNode> = match CompactVec::try_with_capacity(n * 2 + 1) {
+        // A split has at least five items, so each child gets at least two.
+        // With L leaves we have 2L - 1 <= n nodes, including the singleton case.
+        let mut nodes: CompactVec<BvhNode> = match CompactVec::try_with_capacity(n) {
             Ok(v) => v,
             Err(e) => {
                 indices.free();
@@ -226,7 +225,7 @@ fn build_bvh_from_boxes(boxes: &[([f64; 3], [f64; 3])], alloc: Alloc<'_>) -> Res
             let mut bmax = [f64::NEG_INFINITY; 3];
             let mut k = start;
             while k < end {
-                let (lo, hi) = boxes[idx(indices[k])];
+                let (lo, hi) = bounds(&items[idx(indices[k])]);
                 let mut a = 0usize;
                 while a < 3 {
                     if lo[a] < bmin[a] {
@@ -241,6 +240,8 @@ fn build_bvh_from_boxes(boxes: &[([f64; 3], [f64; 3])], alloc: Alloc<'_>) -> Res
             }
 
             if count <= BVH_LEAF_SIZE {
+                // Selection fixes the partition, not its internal order.
+                indices.as_mut_slice()[start..end].sort_unstable();
                 nodes.as_mut_slice()[idx(node_idx)] = BvhNode {
                     min: bmin,
                     max: bmax,
@@ -263,9 +264,9 @@ fn build_bvh_from_boxes(boxes: &[([f64; 3], [f64; 3])], alloc: Alloc<'_>) -> Res
                 2usize
             };
 
-            indices.as_mut_slice()[start..end].sort_unstable_by(|&a, &b| {
-                let (alo, ahi) = boxes[idx(a)];
-                let (blo, bhi) = boxes[idx(b)];
+            indices.as_mut_slice()[start..end].select_nth_unstable_by(count / 2, |&a, &b| {
+                let (alo, ahi) = bounds(&items[idx(a)]);
+                let (blo, bhi) = bounds(&items[idx(b)]);
                 let ca = (alo[axis] + ahi[axis]) * 0.5;
                 let cb = (blo[axis] + bhi[axis]) * 0.5;
                 ca.total_cmp(&cb).then_with(|| a.cmp(&b))
@@ -311,8 +312,19 @@ fn build_bvh_from_boxes(boxes: &[([f64; 3], [f64; 3])], alloc: Alloc<'_>) -> Res
 /// Triangulates a [`PolyMesh`] into `WorkTri` records (preserving metadata).
 fn extract_work_tris(mesh: &PolyMesh, default_tag: FaceTag, alloc: Alloc<'_>) -> Result<CompactVec<WorkTri>, PolyError> {
     let fc = mesh.face_count();
+    // A squared area is fourth order in length. Reserve headroom even for
+    // polygon area vectors accumulated over up to u32::MAX edges before squaring.
+    for &p in mesh.vertices() {
+        if !is_finite_p3(p) {
+            return Err(PolyError::NonFiniteCoordinate);
+        }
+        if abs(p[0]) > 1e70 || abs(p[1]) > 1e70 || abs(p[2]) > 1e70 {
+            return Err(PolyError::InvalidParameter);
+        }
+    }
+    check_solid(mesh, alloc)?;
     with alloc = alloc {
-        let mut out: CompactVec<WorkTri> = CompactVec::try_with_capacity(idx(fc) * 2)?;
+        let mut out: CompactVec<WorkTri> = CompactVec::try_with_capacity(idx(fc))?;
         let mut f_tris: CompactVec<[u32; 3]> = CompactVec::new();
         let mut f = 0u32;
         while f < fc {
@@ -320,7 +332,7 @@ fn extract_work_tris(mesh: &PolyMesh, default_tag: FaceTag, alloc: Alloc<'_>) ->
             if let Err(e) = triangulate_face_3d(mesh.vertices(), mesh.face_vertices(f), &mut f_tris, alloc) {
                 f_tris.free();
                 out.free();
-                return Err(PolyError::Alloc(e));
+                return Err(e);
             }
             let mut meta = mesh.face_meta(f);
             if meta.tag == FaceTag::NONE {
@@ -329,12 +341,13 @@ fn extract_work_tris(mesh: &PolyMesh, default_tag: FaceTag, alloc: Alloc<'_>) ->
             for &t in f_tris.as_slice() {
                 let p = [mesh.vertex(t[0]), mesh.vertex(t[1]), mesh.vertex(t[2])];
                 let nvec = cross(sub(p[1], p[0]), sub(p[2], p[0]));
-                if len_sq(nvec) <= AREA_EPS_SQ {
-                    continue;
-                }
                 let nrm = match unit(nvec) {
-                    Some(n) => n,
-                    None => continue,
+                    Some(n) if len_sq(nvec) > AREA_EPS_SQ => n,
+                    Some(_) | None => {
+                        f_tris.free();
+                        out.free();
+                        return Err(PolyError::DegenerateFace);
+                    }
                 };
                 let (aabb_min, aabb_max) = tri_aabb(p);
                 let wt = WorkTri {
@@ -496,17 +509,22 @@ fn split_tri_against_cutters(
 
         for &ci in candidates {
             let u = other_tris[idx(ci)];
+            // The BVH returns entire leaves. Irrelevant *infinite* supporting
+            // planes can otherwise split the source even for disjoint boxes.
+            let (lo, hi) = expand_aabb(u.aabb_min, u.aabb_max, PLANE_EPS);
+            if !aabb_overlaps(tri.aabb_min, tri.aabb_max, lo, hi) {
+                continue;
+            }
             let cos_n = abs(dot(tri.normal, u.normal));
-            let plane_dist = abs(dot(sub(tri.p[0], u.p[0]), u.normal));
 
-            if cos_n >= COPLANAR_COS && plane_dist <= PLANE_EPS {
+            if cos_n >= COPLANAR_COS && on_plane(tri.p, u) && on_plane(u.p, tri) {
                 // Coplanar overlap: add `u`'s 3 inward edge planes so coplanar faces are split cleanly.
                 let mut k = 0usize;
                 while k < 3 {
                     let a = u.p[k];
                     let b = u.p[(k + 1) % 3];
                     if let Some(en) = unit(cross(u.normal, sub(b, a))) {
-                        if let Err(e) = push_unique_plane(&mut planes, a, en, alloc) {
+                        if let Err(e) = push_unique_plane(&mut planes, tri.p, a, en, alloc) {
                             err_opt = Some(e);
                             break;
                         }
@@ -521,7 +539,7 @@ fn split_tri_against_cutters(
                 let all_pos = d0 > PLANE_EPS && d1 > PLANE_EPS && d2 > PLANE_EPS;
                 let all_neg = d0 < -PLANE_EPS && d1 < -PLANE_EPS && d2 < -PLANE_EPS;
                 if !all_pos && !all_neg {
-                    if let Err(e) = push_unique_plane(&mut planes, u.p[0], u.normal, alloc) {
+                    if let Err(e) = push_unique_plane(&mut planes, tri.p, u.p[0], u.normal, alloc) {
                         err_opt = Some(e);
                     }
                 }
@@ -637,13 +655,25 @@ fn split_tri_against_cutters(
 
 fn push_unique_plane(
     planes: &mut CompactVec<([f64; 3], [f64; 3])>,
+    source: [[f64; 3]; 3],
     origin: [f64; 3],
     normal: [f64; 3],
     alloc: Alloc<'_>,
 ) -> Result<(), AllocFailure> {
+    // Subsequent pieces are convex subsets of the original triangle. A plane
+    // that doesn't separate its vertices cannot split any of those pieces.
+    let distances = source.map(|p| dot(sub(p, origin), normal));
+    if !distances.iter().any(|&d| d < -PLANE_EPS) || !distances.iter().any(|&d| d > PLANE_EPS) {
+        return Ok(());
+    }
     for &(op, on) in planes.as_slice() {
-        let same_dir = abs(dot(on, normal)) >= COPLANAR_COS;
-        if same_dir && abs(dot(sub(origin, op), on)) <= PLANE_EPS {
+        // Signed distance is affine. Agreement on all three vertices bounds
+        // the difference over the whole triangle, even for planes sharing a pivot.
+        let cos = dot(on, normal);
+        let sign = if cos < 0.0 { -1.0 } else { 1.0 };
+        if abs(cos) >= COPLANAR_COS
+            && (0..3).all(|i| abs(dot(sub(source[i], op), on) - sign * distances[i]) <= PLANE_EPS)
+        {
             return Ok(());
         }
     }
@@ -660,32 +690,44 @@ enum TriClass {
     CoplanarOpposite,
 }
 
-/// Checks if point `p` lies on triangle `u` (within `1e-7` plane & barycentric tolerances).
-fn point_on_triangle(p: [f64; 3], u: WorkTri) -> bool {
-    let dist = abs(dot(sub(p, u.p[0]), u.normal));
-    if dist > 1e-7 {
-        return false;
-    }
-    let v0 = sub(u.p[1], u.p[0]);
-    let v1 = sub(u.p[2], u.p[0]);
-    let v2 = sub(p, u.p[0]);
-    let d00 = dot(v0, v0);
-    let d01 = dot(v0, v1);
-    let d11 = dot(v1, v1);
-    let d20 = dot(v2, v0);
-    let d21 = dot(v2, v1);
-    let denom = d00 * d11 - d01 * d01;
-    if abs(denom) <= 1e-20 {
-        return false;
-    }
-    let v = (d11 * d20 - d01 * d21) / denom;
-    let w = (d00 * d21 - d01 * d20) / denom;
-    let u_bary = 1.0 - v - w;
-    u_bary >= -1e-6 && v >= -1e-6 && w >= -1e-6
+fn on_plane(points: [[f64; 3]; 3], u: WorkTri) -> bool {
+    points.iter().all(|&p| abs(dot(sub(p, u.p[0]), u.normal)) <= PLANE_EPS)
 }
 
-/// Classifies triangle `tri_p` (normal `tri_n`) against closed solid `other_tris` using
-/// BVH coplanar check + exact Generalized Winding Number (`sum solid_angle / 4*pi`).
+/// Signed edge distances avoid cancellation in the Gram determinant for thin faces.
+fn point_on_triangle(p: [f64; 3], u: WorkTri) -> bool {
+    for i in 0..3 {
+        let edge = sub(u.p[(i + 1) % 3], u.p[i]);
+        if dot(cross(edge, sub(p, u.p[i])), u.normal) < -PLANE_EPS * len(edge) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Signed intersection of the +X ray with a YZ-projected triangle. Orient the
+/// projection CCW and include just one direction of each shared edge (top-left
+/// rule). Reversing an edge negates the same two products, including at a seam.
+fn crossing(p: [f64; 3], tri: WorkTri) -> i64 {
+    if tri.normal[0] == 0.0 {
+        return 0;
+    }
+    let [a, b, c] = tri.p;
+    let (verts, sign) = if tri.normal[0] > 0.0 { ([a, b, c], 1) } else { ([a, c, b], -1) };
+    let mut weighted_x = 0.0;
+    for i in 0..3 {
+        let u = verts[i];
+        let v = verts[(i + 1) % 3];
+        let weight = (u[1] - p[1]) * (v[2] - p[2]) - (u[2] - p[2]) * (v[1] - p[1]);
+        if weight < 0.0 || (weight == 0.0 && (u[2] > v[2] || (u[2] == v[2] && u[1] >= v[1]))) {
+            return 0;
+        }
+        weighted_x += weight * (verts[(i + 2) % 3][0] - p[0]);
+    }
+    if weighted_x > 0.0 { sign } else { 0 }
+}
+
+/// Classifies triangle `tri_p` against a closed solid via BVH point and ray queries.
 fn classify_triangle(
     tri_p: [[f64; 3]; 3],
     tri_n: [f64; 3],
@@ -718,7 +760,7 @@ fn classify_triangle(
     other_bvh.query_aabb(qmin, qmax, query_buf, alloc)?;
     for &oi in query_buf.as_slice() {
         let u = other_tris[idx(oi)];
-        if abs(dot(tri_n, u.normal)) >= COPLANAR_COS && point_on_triangle(c, u) {
+        if abs(dot(tri_n, u.normal)) >= COPLANAR_COS && on_plane(tri_p, u) && point_on_triangle(c, u) {
             return if dot(tri_n, u.normal) > 0.0 {
                 Ok(TriClass::CoplanarSame)
             } else {
@@ -727,13 +769,15 @@ fn classify_triangle(
         }
     }
 
-    // Exact Generalized Winding Number: `W(c) = (sum solid_angle) / (4*pi)`.
-    let mut omega_sum = 0.0;
-    for u in other_tris {
-        omega_sum += tri_solid_angle(c, u.p[0], u.p[1], u.p[2]);
+    // For a closed oriented surface each exit adds one and each entry
+    // subtracts one. Only triangles intersecting this half-line contribute.
+    query_buf.clear();
+    other_bvh.query_aabb(c, [f64::MAX, c[1], c[2]], query_buf, alloc)?;
+    let mut winding = 0i64;
+    for &oi in query_buf.as_slice() {
+        winding += crossing(c, other_tris[idx(oi)]);
     }
-    let winding = omega_sum / (4.0 * core::f64::consts::PI);
-    if winding > 0.5 {
+    if winding > 0 {
         Ok(TriClass::Inside)
     } else {
         Ok(TriClass::Outside)
@@ -752,7 +796,7 @@ fn canonical_tri(t: [u32; 3]) -> [u32; 3] {
     }
 }
 
-/// Welds vertices within `WELD_EPS` via deterministic X-sorted sweep-and-prune, removes
+/// Welds vertices within `WELD_EPS` via deterministic spatial queries, removes
 /// degenerate/duplicate/opposite-twin triangles, resolves all T-junctions iteratively via BVH,
 /// compacts unused vertices, and builds the final watertight [`PolyMesh`].
 fn assemble_watertight_mesh(
@@ -771,8 +815,9 @@ fn assemble_watertight_mesh(
     }
 
     with alloc = scratch {
-        // 1. Collect all `3 * n_raw` corner positions and weld within `WELD_EPS` by sweep-and-prune.
-        let n_corners = n_raw * 3;
+        // 1. Collect all `3 * n_raw` corner positions and weld within `WELD_EPS`.
+        // CompactVec checks the u32 corner domain before the first ID is assigned.
+        let n_corners = n_raw.checked_mul(3).ok_or(PolyError::InvalidParameter)?;
         let mut corner_pts: CompactVec<[f64; 3]> = CompactVec::try_with_capacity(n_corners)?;
         let mut order: CompactVec<u32> = match CompactVec::try_with_capacity(n_corners) {
             Ok(v) => v,
@@ -811,20 +856,53 @@ fn assemble_watertight_mesh(
         // Deterministic total order by `(x, y, z, corner_id)`.
         order.sort_unstable_by(|&a, &b| total_cmp_p3(corner_pts[idx(a)], corner_pts[idx(b)]).then_with(|| a.cmp(&b)));
 
-        // Sweep-and-prune union-find within `WELD_EPS`.
+        // Collapse identical corners before querying. A single-axis sweep
+        // compares every pair in a planar grid perpendicular to that axis.
+        let mut unique = 0usize;
+        for i in 0..n_corners {
+            let a = order[i];
+            if unique != 0 && corner_pts[idx(a)] == corner_pts[idx(order[unique - 1])] {
+                parent.as_mut_slice()[idx(a)] = order[unique - 1];
+            } else {
+                order.as_mut_slice()[unique] = a;
+                unique += 1;
+            }
+        }
+        order.truncate(unique);
+        let bvh = match build_bvh(
+            order.as_slice(),
+            |&a| {
+                let p = corner_pts[idx(a)];
+                (p, p)
+            },
+            scratch,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                parent.free();
+                order.free();
+                corner_pts.free();
+                return Err(PolyError::Alloc(e));
+            }
+        };
+        let mut neighbors = CompactVec::new();
         let eps_sq = WELD_EPS * WELD_EPS;
-        let mut i = 0usize;
-        while i < n_corners {
+        for i in 0..unique {
             let a = order[i];
             let pa = corner_pts[idx(a)];
-            let mut j = i + 1;
-            while j < n_corners {
-                let b = order[j];
-                let pb = corner_pts[idx(b)];
-                if pb[0] - pa[0] > WELD_EPS {
-                    break;
-                }
-                if dist_sq(pa, pb) <= eps_sq {
+            neighbors.clear();
+            let (lo, hi) = expand_aabb(pa, pa, WELD_EPS);
+            if let Err(e) = bvh.query_aabb(lo, hi, &mut neighbors, scratch) {
+                neighbors.free();
+                bvh.free(scratch);
+                parent.free();
+                order.free();
+                corner_pts.free();
+                return Err(PolyError::Alloc(e));
+            }
+            for &j in neighbors.as_slice() {
+                let b = order[idx(j)];
+                if idx(j) > i && dist_sq(pa, corner_pts[idx(b)]) <= eps_sq {
                     let ra = dsu_find(parent.as_mut_slice(), a);
                     let rb = dsu_find(parent.as_mut_slice(), b);
                     if ra != rb {
@@ -837,10 +915,10 @@ fn assemble_watertight_mesh(
                         }
                     }
                 }
-                j += 1;
             }
-            i += 1;
         }
+        neighbors.free();
+        bvh.free(scratch);
 
         // Assign compact welded vertex IDs in deterministic position order.
         let mut root_to_vid: CompactVec<u32> = match CompactVec::try_with_capacity(n_corners) {
@@ -956,6 +1034,11 @@ fn assemble_watertight_mesh(
             }
             pass += 1;
         }
+        if pass == MAX_TJUNC_PASSES {
+            tris.free();
+            welded_pts.free();
+            return Err(PolyError::NonManifoldEdge);
+        }
 
         // 4. Compact unused vertices and build final `PolyMesh` in `alloc`.
         let nw = welded_pts.len();
@@ -1018,6 +1101,10 @@ fn assemble_watertight_mesh(
         v_remap.free();
         tris.free();
         welded_pts.free();
+        if let Err(e) = check_solid(&out, scratch) {
+            out.free(alloc);
+            return Err(e);
+        }
         Ok(out)
     }
 }
@@ -1125,7 +1212,7 @@ fn resolve_tjunctions_pass(
             }
             i += 1;
         }
-        let bvh = match build_bvh_from_boxes(boxes.as_slice(), scratch) {
+        let bvh = match build_bvh(boxes.as_slice(), |&bounds| bounds, scratch) {
             Ok(b) => b,
             Err(e) => {
                 boxes.free();
@@ -1267,7 +1354,7 @@ fn resolve_tjunctions_pass(
         }
 
         let mut splits = 0usize;
-        let mut next_tris: CompactVec<([u32; 3], FaceMeta)> = match CompactVec::try_with_capacity(nt + 32) {
+        let mut next_tris: CompactVec<([u32; 3], FaceMeta)> = match CompactVec::try_with_capacity(nt) {
             Ok(v) => v,
             Err(e) => {
                 split_score.free();
@@ -1328,6 +1415,26 @@ fn resolve_tjunctions_pass(
     }
 }
 
+/// The signed crossing count requires closed, consistently oriented surfaces.
+/// Empty solids are valid, including disjoint intersections.
+fn check_solid(mesh: &PolyMesh, scratch: Alloc<'_>) -> Result<(), PolyError> {
+    if mesh.face_count() != 0 {
+        let inv = mesh.invariants(scratch)?;
+        if !inv.is_watertight {
+            return Err(PolyError::NonManifoldEdge);
+        }
+        if !inv.is_manifold {
+            return Err(PolyError::NonManifoldVertex);
+        }
+        // A globally reversed shell still pairs every edge, but its ray
+        // crossings sum to -1 inside and would silently classify it as empty.
+        if inv.signed_volume <= 0.0 {
+            return Err(PolyError::InvalidParameter);
+        }
+    }
+    Ok(())
+}
+
 /// Core BVH-localized mesh-arrangement CSG boolean engine.
 pub fn boolean_op(
     a: &PolyMesh,
@@ -1336,6 +1443,8 @@ pub fn boolean_op(
     alloc: Alloc<'_>,
     scratch: Alloc<'_>,
 ) -> Result<PolyMesh, PolyError> {
+    let op = OpId(a.next_op_counter().max(b.next_op_counter()));
+    let next_op = op.0.checked_add(1).ok_or(PolyError::InvalidParameter)?;
     let tris_a = extract_work_tris(a, FaceTag::BOOLEAN_A, scratch)?;
     let tris_b = match extract_work_tris(b, FaceTag::BOOLEAN_B, scratch) {
         Ok(v) => v,
@@ -1348,75 +1457,28 @@ pub fn boolean_op(
     };
 
     // Build flat deterministic AABB-BVHs for A and B.
-    let mut boxes_a: CompactVec<([f64; 3], [f64; 3])> = with alloc = scratch {
-        match CompactVec::try_with_capacity(tris_a.len()) {
-            Ok(v) => v,
-            Err(e) => {
-                tris_b.free();
-                tris_a.free();
-                return Err(PolyError::Alloc(e));
-            }
-        }
-    };
-    let mut boxes_b: CompactVec<([f64; 3], [f64; 3])> = with alloc = scratch {
-        match CompactVec::try_with_capacity(tris_b.len()) {
-            Ok(v) => v,
-            Err(e) => {
-                boxes_a.free();
-                tris_b.free();
-                tris_a.free();
-                return Err(PolyError::Alloc(e));
-            }
-        }
-    };
-
-    with alloc = scratch {
-        let filled = (|| -> Result<(), AllocFailure> {
-            for (tris, boxes) in [(tris_a.as_slice(), &mut boxes_a), (tris_b.as_slice(), &mut boxes_b)] {
-                for t in tris {
-                    push_cap(boxes, expand_aabb(t.aabb_min, t.aabb_max, PLANE_EPS))?;
-                }
-            }
-            Ok(())
-        })();
-        if let Err(e) = filled {
-            boxes_b.free();
-            boxes_a.free();
-            tris_b.free();
-            tris_a.free();
-            return Err(PolyError::Alloc(e));
-        }
-    }
-
-    let bvh_a = match build_bvh_from_boxes(boxes_a.as_slice(), scratch) {
+    let bounds = |t: &WorkTri| expand_aabb(t.aabb_min, t.aabb_max, PLANE_EPS);
+    let bvh_a = match build_bvh(tris_a.as_slice(), bounds, scratch) {
         Ok(v) => v,
         Err(e) => {
             with alloc = scratch {
-                boxes_b.free();
-                boxes_a.free();
                 tris_b.free();
                 tris_a.free();
             }
             return Err(PolyError::Alloc(e));
         }
     };
-    let bvh_b = match build_bvh_from_boxes(boxes_b.as_slice(), scratch) {
+    let bvh_b = match build_bvh(tris_b.as_slice(), bounds, scratch) {
         Ok(v) => v,
         Err(e) => {
             bvh_a.free(scratch);
             with alloc = scratch {
-                boxes_b.free();
-                boxes_a.free();
                 tris_b.free();
                 tris_a.free();
             }
             return Err(PolyError::Alloc(e));
         }
     };
-    with alloc = scratch {
-        boxes_b.free();
-        boxes_a.free();
-    }
 
     // Collect kept raw triangles from A and B.
     let mut kept: CompactVec<([[f64; 3]; 3], FaceMeta)> = CompactVec::new();
@@ -1478,10 +1540,7 @@ pub fn boolean_op(
     }
 
     let next_lin = a.next_lineage_counter().max(b.next_lineage_counter());
-    let next_op = a.next_op_counter().max(b.next_op_counter());
-    let op = OpId(next_op);
-
-    let res = assemble_watertight_mesh(kept.as_slice(), next_lin, next_op.saturating_add(1), op, alloc, scratch);
+    let res = assemble_watertight_mesh(kept.as_slice(), next_lin, next_op, op, alloc, scratch);
     with alloc = scratch {
         kept.free();
     }

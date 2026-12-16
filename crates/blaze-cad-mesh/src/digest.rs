@@ -156,16 +156,9 @@ impl MeshDigest {
         let mut tris: V<'_, [u8; 32]> = blaze_own::Vec::try_with_capacity_in(view.triangles().len(), scratch)?;
         for (t, tri) in view.triangles().iter().enumerate() {
             let h = [vertex_hash[at(tri[0])], vertex_hash[at(tri[1])], vertex_hash[at(tri[2])]];
-            let first = if h[0] <= h[1] && h[0] <= h[2] {
-                0
-            } else if h[1] <= h[2] {
-                1
-            } else {
-                2
-            };
             let mut f = Feed::keyed(&tri_key);
-            for k in 0..3 {
-                f.bytes(&h[(first + k) % 3]);
+            for corner in crate::weld::least_first(h) {
+                f.bytes(&corner);
             }
             f.u32(view.parts()[t].0);
             f.u32(view.roles()[t].0);

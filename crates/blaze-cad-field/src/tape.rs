@@ -180,7 +180,9 @@ impl Op {
             Op::Const | Op::PowConst => 1,
             Op::Row => 4,
             Op::BoxBound => 6,
-            _ => 0,
+            Op::X | Op::Y | Op::Z | Op::Neg | Op::Abs | Op::Sqrt | Op::Square | Op::Sin | Op::Cos
+            | Op::Round | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Min | Op::Max | Op::Atan2
+            | Op::Select | Op::Path2 | Op::Grid3 => 0,
         }
     }
 
@@ -434,6 +436,9 @@ impl<'a> Tape<'a> {
             return Err(DecodeError::Schema);
         }
         let head = r.take(4)?;
+        if head[1..] != [0; 3] {
+            return Err(DecodeError::Schema);
+        }
         let level = match head[0] {
             0 => Level::Bound,
             1 => Level::Outside,
@@ -443,22 +448,30 @@ impl<'a> Tape<'a> {
         };
         let root = r.u32()?;
         let (n, np, nt, nd) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
-        // The instructions are bounded by the limit; the pool, the tables and the data by the
-        // bytes actually present (each entry is at least 8 bytes), so a lying count stops at
-        // `Short` before anything is reserved for it.
+        // All four counts are u32, so even the largest sum fits u64.
         let most = u64::from(limits.most_instrs);
         if u64::from(n) > most {
             return Err(DecodeError::TooLong { most });
         }
-        let room = (bytes.len() as u64) / 8;
-        for c in [n, np, nt, nd] {
-            if u64::from(c) > room {
-                return Err(DecodeError::Short { need: u64::from(c) * 8, have: bytes.len() as u64 });
-            }
+        let need = r.at as u64 + 48 + u64::from(n) * INSTR_BYTES as u64
+            + u64::from(np) * 8 + u64::from(nt) * 76 + u64::from(nd) * 8;
+        let have = bytes.len() as u64;
+        if need > have {
+            return Err(DecodeError::Short { need, have });
+        }
+        if need < have {
+            return Err(DecodeError::Trailing { extra: have - need });
+        }
+        if root >= n {
+            return Err(DecodeError::Root { root, len: u64::from(n) });
         }
         let mut f = [0.0; 6];
         for v in f.iter_mut() {
             *v = f64::from_bits(r.u64()?);
+            // Infinite endpoints represent empty and unbounded solids.
+            if v.is_nan() {
+                return Err(DecodeError::NonFinite { at: r.at as u64 - 8 });
+            }
         }
         let aabb = Aabb3::new(Vec3::new(f[0], f[1], f[2]), Vec3::new(f[3], f[4], f[5]));
         let mut instrs = with alloc = alloc { crate::work_vec::<Instr>(n as usize) };
@@ -488,15 +501,19 @@ impl<'a> Tape<'a> {
             }
             with alloc = alloc { instrs.push(Instr { op, args, extra }) };
         }
-        if root >= n {
-            return Err(DecodeError::Root { root, len: u64::from(n) });
-        }
+        let pool_start = r.at as u64;
         let mut pool = with alloc = alloc { crate::work_vec::<f64>(np as usize) };
         for _ in 0..np {
             let value = f64::from_bits(r.u64()?);
+            if value.is_nan() {
+                return Err(DecodeError::NonFinite { at: r.at as u64 - 8 });
+            }
             with alloc = alloc { pool.push(value) };
         }
         let mut tables = with alloc = alloc { crate::work_vec::<Table>(nt as usize) };
+        // Each table owns its rows. Aliasing could amplify one small input into
+        // quadratic grid summary work and wrap the summary offsets.
+        let mut next_row = 0u32;
         for at in 0..nt {
             let b = r.take(4)?;
             let kind = match b[0] {
@@ -508,40 +525,83 @@ impl<'a> Tape<'a> {
             let mut head = [0.0; 8];
             for v in head.iter_mut() {
                 *v = f64::from_bits(r.u64()?);
+                if !v.is_finite() {
+                    return Err(DecodeError::NonFinite { at: r.at as u64 - 8 });
+                }
             }
-            let fits = u64::from(start) + u64::from(len) <= u64::from(nd);
+            if start != next_row || len > nd - next_row {
+                return Err(DecodeError::Table { at: u64::from(at) });
+            }
+            next_row += len;
             let shaped = match kind {
-                TableKind::Path2 => len as usize % SEG_WIDTH == 0,
+                TableKind::Path2 => {
+                    if len as usize / SEG_WIDTH > limits.most_profile_points as usize {
+                        return Err(DecodeError::TooLong { most: u64::from(limits.most_profile_points) });
+                    }
+                    len != 0 && len as usize % SEG_WIDTH == 0
+                }
                 TableKind::Grid3 => {
+                    if len > limits.most_grid_values {
+                        return Err(DecodeError::TooLong { most: u64::from(limits.most_grid_values) });
+                    }
                     let dims = [head[5], head[6], head[7]];
-                    let whole = dims.iter().all(|d| *d >= 2.0 && *d <= 1e9 && blaze_math::floor(*d) == *d);
-                    whole && dims.iter().map(|d| *d as u64).product::<u64>() == u64::from(len) && head[3] > 0.0
+                    let whole = dims.iter().all(|d| *d >= 2.0 && *d <= f64::from(len) && blaze_math::floor(*d) == *d);
+                    whole && dims.iter().try_fold(1u32, |n, d| n.checked_mul(*d as u32)) == Some(len)
+                        && head[3] > 0.0 && head[4] >= 0.0
+                        && dims.iter().enumerate().all(|(a, d)| crate::graph::grid_axis_valid(head[a], head[3], *d))
                 }
             };
-            if b[1..4] != [0, 0, 0] || !fits || !shaped {
+            if b[1..4] != [0, 0, 0] || !shaped {
                 return Err(DecodeError::Table { at: u64::from(at) });
             }
             with alloc = alloc { tables.push(Table { kind, head, start, len }) };
         }
+        if next_row != nd {
+            return Err(DecodeError::Table { at: u64::from(nt) });
+        }
         for (at, i) in instrs.iter().enumerate() {
-            let want = match i.op {
-                Op::Path2 => Some(TableKind::Path2),
-                Op::Grid3 => Some(TableKind::Grid3),
-                _ => None,
-            };
-            if let Some(k) = want
-                && tables[i.extra as usize].kind != k
-            {
+            if i.op.table() && !matches!((i.op, tables[i.extra as usize].kind),
+                (Op::Path2, TableKind::Path2) | (Op::Grid3, TableKind::Grid3)) {
                 return Err(DecodeError::Table { at: at as u64 });
+            }
+            // Infinite scalar constants encode empty fields and their negations.
+            if i.op != Op::Const {
+                for j in 0..i.op.pool() {
+                    let idx = i.extra as usize + j;
+                    if !pool[idx].is_finite() {
+                        return Err(DecodeError::NonFinite { at: pool_start + idx as u64 * 8 });
+                    }
+                }
+            }
+            if i.op == Op::PowConst && pool[i.extra as usize] <= 0.0 {
+                return Err(DecodeError::Pool { at: at as u64 });
+            }
+            if i.op == Op::Div {
+                let divisor = instrs[i.args[1] as usize];
+                if divisor.op == Op::Const && pool[divisor.extra as usize] == 0.0 {
+                    return Err(DecodeError::Operand { at: at as u64, operand: i.args[1] });
+                }
             }
         }
         let mut data = with alloc = alloc { crate::work_vec::<f64>(nd as usize) };
         for _ in 0..nd {
             let value = f64::from_bits(r.u64()?);
+            if !value.is_finite() {
+                return Err(DecodeError::NonFinite { at: r.at as u64 - 8 });
+            }
             with alloc = alloc { data.push(value) };
         }
-        if r.at != bytes.len() {
-            return Err(DecodeError::Trailing { extra: (bytes.len() - r.at) as u64 });
+        for (at, table) in tables.iter().enumerate() {
+            if table.kind == TableKind::Path2 {
+                // Keep squared distances and cross products representable in
+                // path_field. Quantized endpoints and arc centers fit easily.
+                let rows = &data[table.start as usize..(table.start + table.len) as usize];
+                if rows.chunks_exact(SEG_WIDTH).any(|r| {
+                    r.iter().any(|x| x.abs() > 1e100) || (r[7] != 0.0 && r[6] <= 0.0)
+                }) {
+                    return Err(DecodeError::Table { at: at as u64 });
+                }
+            }
         }
         let parts = Parts {
             instrs: LinearGuard::dismiss(instrs),
@@ -550,10 +610,8 @@ impl<'a> Tape<'a> {
             data: LinearGuard::dismiss(data),
             root,
         };
-        with alloc = alloc { finish(parts, level, aabb, limits, blaze_own::planted::NoPlant) }.map_err(|e| match e {
-            CompileError::TooWide { most } => DecodeError::TooWide { most },
-            _ => DecodeError::TooLong { most },
-        })
+        with alloc = alloc { finish(parts, level, aabb, limits, blaze_own::planted::NoPlant) }
+            .map_err(|most| DecodeError::TooWide { most })
     }
 }
 
@@ -610,7 +668,7 @@ fn finish<'a>(
     aabb: Aabb3,
     limits: Limits,
     plant: impl Planted<CadPlant>,
-) -> Result<Tape<'a>, CompileError> using alloc: Alloc<'a> {
+) -> Result<Tape<'a>, u64> using alloc: Alloc<'a> {
     let parts = LinearGuard::new(parts, move |parts: Parts| parts.drop_with(alloc));
     let root = parts.root;
     let Parts { instrs, tables, data, .. } = &*parts;
@@ -646,7 +704,7 @@ fn finish<'a>(
             Some(r) => r,
             None => {
                 if next >= limits.most_registers.min(65_535) {
-                    return Err(CompileError::TooWide { most: u64::from(limits.most_registers) });
+                    return Err(u64::from(limits.most_registers.min(65_535)));
                 }
                 next += 1;
                 (next - 1) as u16
@@ -670,6 +728,8 @@ fn finish<'a>(
         let gn = [tb.head[5] as usize, tb.head[6] as usize, tb.head[7] as usize];
         let vals = &data[tb.start as usize..(tb.start + tb.len) as usize];
         let b1 = [gn[0].div_ceil(GRID_BLOCK), gn[1].div_ceil(GRID_BLOCK), gn[2].div_ceil(GRID_BLOCK)];
+        // Each dimension is >= 2 and ceil(n/4) <= n/2, so each
+        // summary level uses at most 1/8 of its disjoint u32-sized rows.
         let b1_start = grid_blocks.len() as u32;
         let b1_len = b1[0] * b1[1] * b1[2];
         grid_blocks.reserve(b1_len);
@@ -815,32 +875,41 @@ impl<'a> Emit<'a> {
     }
 
     /// The pool index of `values` (at most six), hash-consed by their bits.
-    pub fn group(&mut self, values: &[f64]) -> u32 {
+    fn group(&mut self, values: &[f64]) -> Result<u32, CompileError> {
         let mut key = [0u64; 7];
         key[0] = values.len() as u64;
         for (k, v) in key[1..].iter_mut().zip(values.iter()) {
             *k = v.to_bits();
         }
         if let Some(i) = self.by_group.get(&key) {
-            return *i;
+            return Ok(*i);
+        }
+        if values.len() > u32::MAX as usize - self.buffers.pool.len() {
+            return Err(CompileError::StorageOverflow);
         }
         let i = self.buffers.pool.len() as u32;
         with alloc = self.buffers.alloc { self.buffers.pool.extend_from_slice(values) };
         self.by_group.insert(key, i);
-        i
+        Ok(i)
     }
 
     /// The table index for the source `key` of `kind`, copied in once.
-    pub fn table(&mut self, kind: TableKind, key: u64, head: [f64; 8], rows: &[f64]) -> u32 {
+    pub fn table(&mut self, kind: TableKind, key: u64, head: [f64; 8], rows: &[f64]) -> Result<u32, CompileError> {
         if let Some(i) = self.by_table.get(&(kind as u8, key)) {
-            return *i;
+            return Ok(*i);
+        }
+        if rows.len() > u32::MAX as usize - self.buffers.data.len() || self.buffers.tables.len() >= u32::MAX as usize {
+            return Err(CompileError::StorageOverflow);
+        }
+        if head.iter().chain(rows.iter()).any(|v| !v.is_finite()) {
+            return Err(CompileError::NonFinite);
         }
         let i = self.buffers.tables.len() as u32;
         let start = self.buffers.data.len() as u32;
         with alloc = self.buffers.alloc { self.buffers.data.extend_from_slice(rows) };
         with alloc = self.buffers.alloc { self.buffers.tables.push(Table { kind, head, start, len: rows.len() as u32 }) };
         self.by_table.insert((kind as u8, key), i);
-        i
+        Ok(i)
     }
 
     fn const_of(&self, v: u32) -> Option<f64> {
@@ -863,7 +932,10 @@ impl<'a> Emit<'a> {
             Op::Min | Op::Max if a == b => return Folded::Alias(a),
             Op::Select if c == d => return Folded::Alias(c),
             Op::Neg if self.buffers.instrs[a as usize].op == Op::Neg => return Folded::Alias(self.buffers.instrs[a as usize].args[0]),
-            _ => {}
+            Op::X | Op::Y | Op::Z | Op::Const | Op::Neg | Op::Abs | Op::Sqrt | Op::Square
+            | Op::Sin | Op::Cos | Op::Round | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Min
+            | Op::Max | Op::Atan2 | Op::PowConst | Op::Select | Op::Row | Op::BoxBound
+            | Op::Path2 | Op::Grid3 => {}
         }
         let pure = matches!(
             op,
@@ -887,10 +959,10 @@ impl<'a> Emit<'a> {
         if !pure {
             return Folded::Keep(i);
         }
-        if op == Op::Select
-            && let (Some(x), Some(y)) = (self.const_of(a), self.const_of(b))
-        {
-            return Folded::Alias(if x < y { c } else { d });
+        if op == Op::Select {
+            if let (Some(x), Some(y)) = (self.const_of(a), self.const_of(b)) {
+                return Folded::Alias(if x < y { c } else { d });
+            }
         }
         let n = op.arity();
         let mut v = [0.0; 4];
@@ -906,6 +978,9 @@ impl<'a> Emit<'a> {
 
     /// Emits `i` (folded, hash-consed) and gives its value's index.
     pub fn push(&mut self, i: Instr) -> Result<u32, CompileError> {
+        if i.op == Op::Div && self.const_of(i.args[1]) == Some(0.0) {
+            return Err(CompileError::NonFinite);
+        }
         let i = match self.fold(i) {
             Folded::Keep(i) => i,
             Folded::Alias(v) => {
@@ -914,7 +989,13 @@ impl<'a> Emit<'a> {
             }
             Folded::Const(x) => {
                 self.orphans = true;
-                let extra = self.group(&[x]);
+                // Propagate the signed infinity of an empty field, but never
+                // manufacture an infinity from finite operands.
+                if x.is_nan() || (!x.is_finite() && !i.args[..i.op.arity()].iter()
+                    .any(|a| self.const_of(*a).is_some_and(|v| v.is_infinite()))) {
+                    return Err(CompileError::NonFinite);
+                }
+                let extra = self.group(&[x])?;
                 Instr { op: Op::Const, args: [0; 4], extra }
             }
         };
@@ -932,7 +1013,10 @@ impl<'a> Emit<'a> {
 
     /// Emits `op` of `args` with `consts` in the pool.
     pub fn pooled(&mut self, op: Op, args: [u32; 4], consts: &[f64]) -> Result<u32, CompileError> {
-        let extra = self.group(consts);
+        if consts.iter().any(|v| v.is_nan() || (op != Op::Const && !v.is_finite())) {
+            return Err(CompileError::NonFinite);
+        }
+        let extra = self.group(consts)?;
         self.push(Instr { op, args, extra })
     }
 
@@ -1020,11 +1104,11 @@ pub(crate) fn emit_from(src: Source<'_>, root: u32, out: &mut Emit<'_>, rewrite:
                 }
                 let extra = if ins.op.pool() > 0 {
                     let e = ins.extra as usize;
-                    out.group(&src.pool[e..e + ins.op.pool()])
+                    out.group(&src.pool[e..e + ins.op.pool()])?
                 } else if ins.op.table() {
                     let t = src.tables[ins.extra as usize];
                     let rows = &src.data[t.start as usize..(t.start + t.len) as usize];
-                    out.table(t.kind, u64::from(ins.extra), t.head, rows)
+                    out.table(t.kind, u64::from(ins.extra), t.head, rows)?
                 } else {
                     0
                 };
@@ -1048,6 +1132,9 @@ pub(crate) fn rebuild<'a>(
     alloc: Alloc<'a>,
     plant: impl Planted<CadPlant>,
 ) -> Result<Tape<'a>, CompileError> {
+    if aabb.lo.to_array().iter().chain(aabb.hi.to_array().iter()).any(|v| v.is_nan()) {
+        return Err(CompileError::NonFinite);
+    }
     let mut first = Emit::new(alloc, &limits);
     let r1 = emit_from(src, root, &mut first, rewrite)?;
     let parts = if first.orphans {
@@ -1058,5 +1145,5 @@ pub(crate) fn rebuild<'a>(
         first.into_parts(r1)
     };
 
-    with alloc = alloc { finish(parts, level, aabb, limits, plant) }
+    with alloc = alloc { finish(parts, level, aabb, limits, plant) }.map_err(|most| CompileError::TooWide { most })
 }

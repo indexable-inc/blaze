@@ -99,24 +99,40 @@ pub struct ProfileWithHoles<'s> {
     pub holes: &'s [Profile<'s>],
 }
 
+// A u32 tooth count plus an i8 correction takes at most 34 bits after doubling.
+// Multiplication by an i64 module and the rounding bias fit comfortably in i128.
+fn gear_radius(teeth: u32, module: Length, quarter_adjustment: i8) -> Length {
+    let quarters = (2 * i128::from(teeth) + i128::from(quarter_adjustment)) * i128::from(module.as_nm());
+    let nm = if quarters < 0 { quarters - 2 } else { quarters + 2 } / 4;
+    Length::nm(nm.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
+}
+
 /// Pitch radius `m * z / 2` of an ISO spur gear.
+/// Rounds to nearest nanometre, ties away from zero, saturating at the length limits.
 pub fn gear_pitch_radius(teeth: u32, module: Length) -> Length {
-    Length::m(0.5 * module.as_m() * f64::from(teeth))
+    gear_radius(teeth, module, 0)
 }
 
 /// Addendum (tip / outer) radius `r_p + m` of an ISO spur gear.
+/// Rounds to nearest nanometre, ties away from zero, saturating at the length limits.
 pub fn gear_outer_radius(teeth: u32, module: Length) -> Length {
-    Length::m((0.5 * f64::from(teeth) + 1.0) * module.as_m())
+    gear_radius(teeth, module, 4)
 }
 
 /// Dedendum (root) radius `r_p - 1.25 * m` of an ISO spur gear.
+/// Rounds to nearest nanometre, ties away from zero, saturating at the length limits.
 pub fn gear_root_radius(teeth: u32, module: Length) -> Length {
-    Length::m((0.5 * f64::from(teeth) - 1.25) * module.as_m())
+    gear_radius(teeth, module, -5)
 }
 
-fn push_polar(pts: &mut Vec<Point2>, r_m: f64, theta: f64) using alloc: Alloc<'_> {
+fn push_polar(pts: &mut Vec<Point2>, r_m: f64, theta: f64, kind: NodeKind, name: Option<&str>) -> Result<(), CadError> using alloc: Alloc<'_> {
     let (s, c) = blaze_math::sin_cos(theta);
-    pts.push([Length::m(r_m * c), Length::m(r_m * s)]);
+    let (x, y) = (r_m * c, r_m * s);
+    if !crate::placement::fits_grid(x * 1e9) || !crate::placement::fits_grid(y * 1e9) {
+        return Err(CadError::argument(kind, name, "radius", Value::Ratio(r_m), "profile points within the nanometre grid"));
+    }
+    pts.push([Length::m(x), Length::m(y)]);
+    Ok(())
 }
 
 /// Evaluate thread radius `R(u)` for normalized phase `u in [0, 1)` along one thread pitch.
@@ -211,10 +227,10 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let max_fillet = (r_base.max(r_root) - r_root).max(0.2 * m_val).min(0.35 * m_val);
         let fillet_r = o.root_fillet.as_m().min(max_fillet);
 
-        // Estimate vertex count per tooth and verify against `Limits::most_profile_points`.
-        let fillet_pts = if fillet_r > 0.0 { 2u64 } else { 0u64 };
-        let per_tooth = 2u64 * (u64::from(o.samples_per_flank) + 1) + 2 + 2 * fillet_pts;
-        let est_total = per_tooth.saturating_mul(u64::from(o.teeth));
+        // One valley plus both flanks and their transitions, at most 135 points per tooth.
+        let transition = if fillet_r > 0.0 { 2u64 } else if r_root < r_base { 1 } else { 0 };
+        let per_tooth = 2 * (u64::from(o.samples_per_flank) + 1 + transition) + 1;
+        let est_total = per_tooth * u64::from(o.teeth);
         if est_total > u64::from(self.limits().most_profile_points) {
             return Err(bad(
                 "teeth",
@@ -223,7 +239,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             ));
         }
 
-        let cap = usize::try_from(est_total).unwrap_or(0);
+        let cap = usize::try_from(est_total).map_err(|_| bad("teeth", Value::Count(est_total), "addressable gear polygon"))?;
         let mut pts = with alloc = self.alloc() { crate::work_vec::<Point2>(cap) };
         let samples = o.samples_per_flank;
         let samples_f = f64::from(samples);
@@ -239,17 +255,17 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
 
             // Root valley midpoint leading into tooth `k`.
             let valley_prev = center_ang - 0.5 * tooth_pitch_angle;
-            with alloc = self.alloc() { push_polar(&mut pts, r_root, valley_prev) };
+            with alloc = self.alloc() { push_polar(&mut pts, r_root, valley_prev, kind, o.name)? };
 
             if fillet_r > 0.0 {
                 let ang_span = (right_start_ang - valley_prev).max(0.0);
                 let fillet_ang = (fillet_r / r_root).min(0.45 * ang_span);
                 let a_mid = right_start_ang - fillet_ang * 0.5;
                 let r_mid = r_root + fillet_r * 0.293;
-                with alloc = self.alloc() { push_polar(&mut pts, r_root, right_start_ang - fillet_ang) };
-                with alloc = self.alloc() { push_polar(&mut pts, r_mid, a_mid) };
+                with alloc = self.alloc() { push_polar(&mut pts, r_root, right_start_ang - fillet_ang, kind, o.name)? };
+                with alloc = self.alloc() { push_polar(&mut pts, r_mid, a_mid, kind, o.name)? };
             } else if r_root < r_base {
-                with alloc = self.alloc() { push_polar(&mut pts, r_root, right_start_ang) };
+                with alloc = self.alloc() { push_polar(&mut pts, r_root, right_start_ang, kind, o.name)? };
             }
 
             // Right flank: root/base -> tip (increasing `t`).
@@ -259,7 +275,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                 let r = r_base * blaze_math::sqrt(1.0 + t * t);
                 let psi = t - blaze_math::atan(t);
                 let ang = center_ang - half_base_angle + psi;
-                with alloc = self.alloc() { push_polar(&mut pts, r, ang) };
+                with alloc = self.alloc() { push_polar(&mut pts, r, ang, kind, o.name)? };
             }
 
             // Left flank: tip -> root/base (decreasing `t`).
@@ -269,7 +285,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                 let r = r_base * blaze_math::sqrt(1.0 + t * t);
                 let psi = t - blaze_math::atan(t);
                 let ang = center_ang + half_base_angle - psi;
-                with alloc = self.alloc() { push_polar(&mut pts, r, ang) };
+                with alloc = self.alloc() { push_polar(&mut pts, r, ang, kind, o.name)? };
             }
 
             if fillet_r > 0.0 {
@@ -278,10 +294,10 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                 let fillet_ang = (fillet_r / r_root).min(0.45 * ang_span);
                 let a_mid = left_start_ang + fillet_ang * 0.5;
                 let r_mid = r_root + fillet_r * 0.293;
-                with alloc = self.alloc() { push_polar(&mut pts, r_mid, a_mid) };
-                with alloc = self.alloc() { push_polar(&mut pts, r_root, left_start_ang + fillet_ang) };
+                with alloc = self.alloc() { push_polar(&mut pts, r_mid, a_mid, kind, o.name)? };
+                with alloc = self.alloc() { push_polar(&mut pts, r_root, left_start_ang + fillet_ang, kind, o.name)? };
             } else if r_root < r_base {
-                with alloc = self.alloc() { push_polar(&mut pts, r_root, left_start_ang) };
+                with alloc = self.alloc() { push_polar(&mut pts, r_root, left_start_ang, kind, o.name)? };
             }
         }
 
@@ -298,7 +314,8 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         )?;
 
         if let Some(bore_r) = o.bore {
-            let bore_h = Length::nm(o.height.as_nm().saturating_add(o.height.as_nm().max(2_000_000)));
+            let bore_h = Length::nm(o.height.as_nm().checked_add(o.height.as_nm().max(2_000_000))
+                .ok_or_else(|| bad("height", Value::Length(o.height), "room for an extended bore cutter"))?);
             let hole = self.cylinder(CylinderOpts {
                 radius: bore_r,
                 height: bore_h,
@@ -340,6 +357,9 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         }
 
         let total_h_m = o.turns * o.pitch.as_m();
+        if !crate::placement::fits_grid(total_h_m * 1e9) {
+            return Err(bad("turns", Value::Ratio(o.turns), "a thread length within the nanometre grid"));
+        }
         let total_h = Length::m(total_h_m);
         if total_h.as_nm() <= 0 {
             return Err(bad("turns", Value::Ratio(o.turns), "turns * pitch at least 1 nm"));
@@ -358,7 +378,15 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let n = o.angular_samples;
         let n_f = f64::from(n);
         let starts_f = f64::from(o.starts);
-        let cap = usize::try_from(n).unwrap_or(64);
+        let cap = usize::try_from(n).map_err(|_| bad("angular_samples", Value::Count(u64::from(n)), "addressable sample count"))?;
+        let lead_m = o.pitch.as_m() * starts_f;
+        let rate = (2.0 * PI) / lead_m;
+        if rate >= Angle::<blaze_units::Plain>::microarcsec(i64::MAX).as_radians() {
+            return Err(bad("pitch", Value::Length(o.pitch), "a lead representable as microarcseconds per metre"));
+        }
+        if !crate::placement::fits_grid(major_m * 1e9) {
+            return Err(bad("major_r", Value::Length(o.major_r), "a sampled radius within the nanometre grid"));
+        }
         let mut pts = with alloc = self.alloc() { crate::work_vec::<Point2>(cap) };
 
         for k in 0..n {
@@ -368,7 +396,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             // `-2π` in `Node::Twist`, so sampling at `frac * starts` makes the crest advance by
             // `+pitch` per turn along `+z`.
             let r = thread_radius_at(frac * starts_f, minor_m, major_m, o.profile);
-            with alloc = self.alloc() { push_polar(&mut pts, r, theta) };
+            with alloc = self.alloc() { push_polar(&mut pts, r, theta, kind, o.name)? };
         }
 
         let prof = self.profile(ProfileOpts {
@@ -378,8 +406,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let extruded = self.extrude(prof, ExtrudeOpts { height: total_h, name: None })?;
 
         // Twist rate: one full revolution (`2π`) per `o.pitch * o.starts` (the lead).
-        let lead_m = o.pitch.as_m() * starts_f;
-        let per_metre = Angle::radians((2.0 * PI) / lead_m);
+        let per_metre = Angle::radians(rate);
         let twisted = self.twist(
             extruded,
             TwistOpts {
@@ -438,7 +465,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
     ) -> Result<Solid<Inside>, CadError> {
         let kind = NodeKind::ProfileWithHoles;
         positive(kind, o.name, "height", o.height)?;
-        let hole_count = u64::try_from(p.holes.len()).unwrap_or(u64::MAX);
+        let hole_count = u64::try_from(p.holes.len()).map_err(|_| CadError::argument(kind, o.name, "holes", Value::Count(u64::MAX), "addressable hole count"))?;
         if hole_count > u64::from(self.limits().most_copies) {
             return Err(CadError::argument(kind, o.name, "holes", Value::Count(hole_count), "at most Limits::most_copies hole loops"));
         }
@@ -457,7 +484,8 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         }
 
         // Extrude every hole cutter strictly past both caps to avoid coplanar z-fighting.
-        let cut_h = Length::nm(o.height.as_nm().saturating_add(o.height.as_nm().max(2_000_000)));
+        let cut_h = Length::nm(o.height.as_nm().checked_add(o.height.as_nm().max(2_000_000))
+            .ok_or_else(|| CadError::argument(kind, o.name, "height", Value::Length(o.height), "room for extended hole cutters"))?);
         let mut hole_solids = with alloc = self.alloc() { crate::work_vec::<Solid<Exact>>(p.holes.len()) };
         for hole_profile in p.holes {
             let hp = self.profile(ProfileOpts { profile: *hole_profile, name: None })?;

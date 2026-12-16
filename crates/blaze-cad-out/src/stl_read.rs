@@ -324,6 +324,11 @@ fn looks_like_ascii_stl(bytes: &[u8]) -> bool {
         false
     };
 
+    // A binary header may contain every ASCII keyword, and zero-valued
+    // floats are valid UTF-8. A NUL cannot appear in an ASCII STL.
+    if matches_binary_len && bytes.contains(&0) {
+        return false;
+    }
     let Ok(text) = core::str::from_utf8(bytes) else {
         return false;
     };

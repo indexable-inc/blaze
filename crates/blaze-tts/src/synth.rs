@@ -794,10 +794,11 @@ impl AudioTrack {
         self.samples.as_slice()
     }
 
-    /// Peak absolute sample amplitude.
+    /// Peak absolute sample amplitude. Non-finite samples count as silence.
     pub fn peak_abs(&self) -> f32 {
         let mut peak = 0.0_f32;
-        for &s in self.samples.as_slice() {
+        for &sample in self.samples.as_slice() {
+            let s = f32_sanitize(sample);
             let a = if s < 0.0 { -s } else { s };
             if a > peak {
                 peak = a;
@@ -806,18 +807,24 @@ impl AudioTrack {
         peak
     }
 
-    /// Root-mean-square (RMS) energy of the audio track.
+    /// Root-mean-square amplitude. Non-finite samples count as silence.
     pub fn rms(&self) -> f32 {
         let sl = self.samples.as_slice();
-        if sl.is_empty() {
+        let peak = self.peak_abs();
+        if peak == 0.0 {
             return 0.0;
         }
-        let inv_n = 1.0 / usize_to_f32(sl.len());
+        // Scale before squaring, then compensate for rounding on long tracks.
         let mut sum_sq = 0.0_f32;
-        for &s in sl {
-            sum_sq += (s * s) * inv_n;
+        let mut correction = 0.0_f32;
+        for &sample in sl {
+            let s = f32_sanitize(sample) / peak;
+            let term = s * s - correction;
+            let next = sum_sq + term;
+            correction = (next - sum_sq) - term;
+            sum_sq = next;
         }
-        sqrtf(if sum_sq > 0.0 { sum_sq } else { 0.0 })
+        peak * sqrtf(f32_clamp(sum_sq / usize_to_f32(sl.len()), 0.0, 1.0))
     }
 
     /// Releases the sample buffer back into `alloc`.
@@ -844,10 +851,15 @@ pub fn synthesize_klatt(
 }
 
 /// Synthesizes an arbitrary slice of `10 ms` [`ProsodyFrame`]s into `24,000 Hz` mono `f32` audio.
+/// Returns [`TtsError::EmptyInput`] for an empty slice. Controls are bounded to the planner's
+/// ranges. Pitches above 500 Hz saturate, and non-finite or unvoiced pitches keep the last F0.
 pub fn synthesize_frames(
     frames: &[ProsodyFrame],
     opts: SynthOpts,
 ) -> Result<AudioTrack, TtsError> using alloc: Alloc<'_> {
+    if frames.is_empty() {
+        return Err(TtsError::EmptyInput);
+    }
     let total_samples = frames
         .len()
         .checked_mul(FRAME_HOP_SAMPLES)
@@ -865,8 +877,8 @@ pub fn synthesize_frames(
     let mut samples = CompactVec::with_capacity(total_samples);
 
     let fs = u32_to_f32(SAMPLE_RATE_HZ);
-    let master_gain = f32_clamp(opts.master_gain, 0.05, 2.5);
-    let drive = f32_clamp(opts.limiter_drive, 0.5, 3.0);
+    let master_gain = f32_clamp(opts.master_gain, 0.1, 2.0);
+    let drive = f32_clamp(opts.limiter_drive, 0.5, 2.5);
     let inv_tanh_drive = 1.0 / tanh_f32(drive);
 
     let mut rng = DeterministicRng::new(opts.noise_seed);
@@ -886,6 +898,9 @@ pub fn synthesize_frames(
     let hop_f32 = usize_to_f32(FRAME_HOP_SAMPLES);
 
     for frame in frames {
+        // Bound both endpoints before interpolation. Even the largest pitch
+        // advances phase by less than one cycle, so a single wrap suffices.
+        let frame = frame.bounded();
         let cur_raw = formant_target(frame.phoneme).at_progress(frame.progress);
         let next_raw = formant_target(frame.next_phoneme);
         let mut target = if frame.coart_blend > 0.0 {
@@ -967,9 +982,10 @@ pub fn synthesize_frames(
                 let out_fric = r_fric.tick(fric_exc) * 0.55;
 
                 let raw = (out_f1 - out_f2 + out_f3 + out_nasal + out_fric) * energy * master_gain;
-                // Deterministic soft limiter guaranteeing |y| <= 0.98 <= 1.0, zero NaN/Inf.
+                // Dividing by tanh(drive) restores unity gain at |raw| = 1
+                // but permits overshoot above that point.
                 let limited = f32_sanitize(0.98 * tanh_f32(raw * drive) * inv_tanh_drive);
-                samples.push(limited);
+                samples.push(f32_clamp(limited, -0.98, 0.98));
             }
         }
 
@@ -985,6 +1001,7 @@ pub fn synthesize_frames(
 }
 
 /// Synthesizes a sustained single vowel/phoneme for acoustic formant verification and calibration.
+/// Uses the same pitch bounds as [`synthesize_frames`].
 pub fn synthesize_sustained_phoneme(
     phoneme: Phoneme,
     f0_hz: f32,

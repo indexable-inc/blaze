@@ -4,6 +4,15 @@
 
 use blaze_math::pow;
 
+use crate::brdf::unit;
+
+/// Reject non-finite samples as missing light. Keep finite HDR in the
+/// framebuffer's f32 range, with headroom for products in f64.
+#[inline]
+pub(crate) fn radiance(v: f64) -> f64 {
+    if v.is_finite() { v.clamp(0.0, f64::from(f32::MAX)) } else { 0.0 }
+}
+
 /// Tone-mapping operator applied to linear HDR radiance before sRGB display encoding.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ToneMap {
@@ -27,7 +36,7 @@ pub fn srgb_to_linear_u8(u: u8) -> f64 {
 /// Deterministic sRGB `[0, 1]` to linear `[0, 1]`.
 #[inline]
 pub fn srgb_to_linear(c: f64) -> f64 {
-    let c = c.clamp(0.0, 1.0);
+    let c = unit(c);
     if c <= 0.04045 {
         c / 12.92
     } else {
@@ -38,7 +47,7 @@ pub fn srgb_to_linear(c: f64) -> f64 {
 /// Deterministic linear `[0, 1]` to sRGB `[0, 1]`.
 #[inline]
 pub fn linear_to_srgb(c: f64) -> f64 {
-    let c = c.clamp(0.0, 1.0);
+    let c = unit(c);
     if c <= 0.0031308 {
         c * 12.92
     } else {
@@ -49,15 +58,15 @@ pub fn linear_to_srgb(c: f64) -> f64 {
 /// Quantize a normalized `[0, 1]` channel to `u8`, rounded to nearest-even.
 #[inline]
 pub fn quantize_u8(v: f64) -> u8 {
-    let scaled = core::f64::math::round_ties_even(v.clamp(0.0, 1.0) * 255.0);
+    let scaled = core::f64::math::round_ties_even(unit(v) * 255.0);
     scaled.clamp(0.0, 255.0) as u8
 }
 
 /// Apply exposure (`rgb * exposure`) and tone mapping, returning display-ready linear `[0, 1]`
 /// (ready for `linear_to_srgb`).
 pub fn apply_tonemap(rgb: [f64; 3], exposure: f64, mode: ToneMap) -> [f64; 3] {
-    let e = exposure.max(0.0);
-    let c = [rgb[0].max(0.0) * e, rgb[1].max(0.0) * e, rgb[2].max(0.0) * e];
+    let e = radiance(exposure);
+    let c = rgb.map(|channel| radiance(channel) * e);
     match mode {
         ToneMap::Linear => [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)],
         ToneMap::Aces => [aces_channel(c[0]), aces_channel(c[1]), aces_channel(c[2])],

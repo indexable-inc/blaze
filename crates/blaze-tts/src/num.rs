@@ -4,7 +4,7 @@
 //! and uses Blaze's deterministic `bstd::math` functions so audio synthesis, vocoder inference, and
 //! WAV quantization are bit-for-bit identical across machines.
 
-use bstd::math::{expf, floorf, roundf, sqrtf};
+use bstd::math::{expf, roundf, sqrtf};
 
 /// Mathematical constant `pi` in `f32`.
 pub const PI_F32: f32 = core::f32::consts::PI;
@@ -97,8 +97,8 @@ pub fn f32_to_u32_floor(x: f32, max_val: u32) -> u32 {
     if !x.is_finite() || x <= 0.0 {
         return 0;
     }
-    let floored = floorf(x);
-    let bits = floored.to_bits();
+    // The right shift below already discards the fractional part.
+    let bits = x.to_bits();
     let exp_raw = (bits >> 23) & 0xFF;
     if exp_raw < 127 {
         return 0;
@@ -111,7 +111,7 @@ pub fn f32_to_u32_floor(x: f32, max_val: u32) -> u32 {
     let val = if shift <= 23 {
         mant >> (23 - shift)
     } else {
-        mant.checked_shl(shift - 23).unwrap_or(u32::MAX)
+        mant << (shift - 23)
     };
     val.min(max_val)
 }
@@ -179,6 +179,13 @@ pub fn tanh_f32(x: f32) -> f32 {
 #[inline]
 pub fn gelu_f32(x: f32) -> f32 {
     let x = f32_sanitize(x);
+    // Beyond these limits tanh_f32 already saturates. Avoid cubing large inputs.
+    if x >= 10.0 {
+        return x;
+    }
+    if x <= -10.0 {
+        return 0.0;
+    }
     let inner = SQRT_2_OVER_PI * (x + 0.044_715 * x * x * x);
     0.5 * x * (1.0 + tanh_f32(inner))
 }

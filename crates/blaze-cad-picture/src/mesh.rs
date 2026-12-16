@@ -174,11 +174,8 @@ impl TextureMap<'_> {
         if self.width == 0 || self.height == 0 {
             return None;
         }
-        let needed = usize::try_from(self.width)
-            .ok()?
-            .checked_mul(usize::try_from(self.height).ok()?)?
-            .checked_mul(4)?;
-        if self.rgba.len() < needed {
+        let pixels = u64::from(self.width) * u64::from(self.height);
+        if pixels > (self.rgba.len() / 4) as u64 {
             return None;
         }
         let uc = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.0 };
@@ -312,6 +309,60 @@ pub struct PbrRenderParams<'m> {
 }
 
 impl<'m> PbrRenderParams<'m> {
+    fn validate(&self, pbr: &PbrOpts, bounds: Aabb3) -> Result<(), PictureError> {
+        // Procedural noise indexes adjacent i64 lattice cells. Ground reaches
+        // 14 diagonals at <33 cells/m, smart material detail <372 cells/m.
+        // Reserve 4096 cells per metre of bounding-coordinate magnitude.
+        if !bounds.is_empty() && (pbr.ground_plane || !self.material_looks.is_empty()) {
+            let limit = (i64::MAX as f64) / 4096.0;
+            if bounds.lo.abs().max(bounds.hi.abs()).to_array().iter().any(|v| *v >= limit) {
+                return Err(PictureError::Unbounded);
+            }
+        }
+        // A hit can spawn both reflection and transmission children.
+        if pbr.reflection_bounces > 8 {
+            return Err(PictureError::BadBounces { bounces: pbr.reflection_bounces });
+        }
+        if ![
+            pbr.exposure, pbr.direct_intensity, pbr.ibl_intensity, pbr.ao_strength, pbr.instance_wear,
+            pbr.bloom_threshold, pbr.bloom_strength, pbr.vignette, pbr.aperture_radius_mm,
+            pbr.focus_distance_m, pbr.atmosphere_haze,
+        ].iter().chain(pbr.ground_colour.iter()).all(|v| v.is_finite()) {
+            return Err(PictureError::Unbounded);
+        }
+        // The PBR sampler multiplies dimensions in usize. Prove the product
+        // fits the backing slice once per texture, outside the ray loop.
+        let check = |tex: &TextureView<'_>| {
+            let pixels = u64::from(tex.width) * u64::from(tex.height);
+            let most = (tex.pixels.len() / 4) as u64;
+            if pixels == 0 {
+                Err(PictureError::Empty { width: tex.width, height: tex.height })
+            } else if pixels > most {
+                Err(PictureError::TooManyPixels { pixels, most })
+            } else {
+                Ok(())
+            }
+        };
+        for tex in self.part_normal_maps.iter().flatten() {
+            check(tex)?;
+        }
+        for look in self.material_looks {
+            let pack = &look.textures;
+            let smart = &look.smart;
+            if ![pack.normal_scale, smart.edge_wear, smart.edge_metallic, smart.edge_roughness,
+                smart.grime, smart.grime_roughness, smart.dust, smart.macro_variation, smart.macro_scale_m,
+                smart.ao_strength].iter().chain(pack.uv_scale.iter()).chain(smart.edge_colour.iter())
+                .chain(smart.grime_colour.iter()).chain(smart.dust_colour.iter()).all(|v| v.is_finite())
+            {
+                return Err(PictureError::Unbounded);
+            }
+            for tex in [&pack.albedo, &pack.normal, &pack.orm].into_iter().flatten() {
+                check(tex)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Extract the read-only, thread-safe PBR parameters from a [`MeshPictureOpts`].
     #[must_use]
     pub const fn from_mesh_opts(o: &MeshPictureOpts<'_, '_, 'm>) -> PbrRenderParams<'m> {
@@ -400,10 +451,12 @@ impl PreparedMeshSceneRef<'_> {
         let cam = Camera::new(&view)?;
         let y0 = y_start.min(view.height);
         let y1 = y_end.min(view.height).max(y0);
-        let expected = ((y1 - y0) as usize) * (view.width as usize);
-        if out_hdr.len() < expected || out_gbuf.len() < expected || out_depth.len() < expected {
-            return Err(PictureError::TooManyPixels { pixels: expected as u64, most: out_hdr.len() as u64 });
+        let pixels = u64::from(y1 - y0) * u64::from(view.width);
+        let most = out_hdr.len().min(out_gbuf.len()).min(out_depth.len()) as u64;
+        if pixels > most {
+            return Err(PictureError::TooManyPixels { pixels, most });
         }
+        params.validate(pbr, self.bvh.scene_bounds)?;
 
         let ctx = ShadeContext::from_colors(&cam, self.bvh.scene_bounds, params.fallback_colour, params.background, true);
         let mut stats = PictureStats::default();
@@ -502,6 +555,11 @@ impl PreparedMeshSceneRef<'_> {
                     }
                 }
 
+                if !sum.iter().all(|v| v.is_finite()) || !depth_sum.is_finite()
+                    || !g_alb.iter().chain(g_nrm.iter()).all(|v| v.is_finite()) || !g_pres.is_finite()
+                {
+                    return Err(PictureError::Unbounded);
+                }
                 out_hdr[out_idx] = [sum[0] * inv_spp, sum[1] * inv_spp, sum[2] * inv_spp];
                 out_depth[out_idx] = best_t;
                 out_gbuf[out_idx] = if hit_g_count > 0 {
@@ -539,6 +597,20 @@ pub fn finish_pbr_frame<'a>(
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
 ) -> Result<Picture<'a>, PictureError> {
+    let most = hdr.len().min(gbuf.len()).min(depth.len()) as u64;
+    let n = crate::frame_pixels(width, height, most)?;
+    if ![pbr.exposure, pbr.bloom_threshold, pbr.bloom_strength, pbr.vignette].iter().all(|v| v.is_finite())
+        || !hdr[..n].iter().flatten().all(|v| v.is_finite())
+        || !depth[..n].iter().all(|d| *d >= 0.0)
+        || !gbuf[..n].iter().all(|g| g.depth >= 0.0 && g.preserve.is_finite()
+            && g.normal.iter().chain(g.albedo.iter()).all(|v| v.is_finite()))
+    {
+        return Err(PictureError::Unbounded);
+    }
+    let hdr = &mut hdr[..n];
+    let gbuf = &gbuf[..n];
+    let mut depth = depth;
+    depth.truncate(n);
     if pbr.denoise {
         denoise_atrous(hdr, gbuf, width, height, DenoiseOpts::DEFAULT, scratch)?;
     }
@@ -579,17 +651,14 @@ pub fn render_mesh_scene_planted<'a>(
         return Err(PictureError::BadSupersample { supersample: o.supersample });
     }
     let cam = Camera::new(&view)?;
-    let n_pixels = u64::from(view.width) * u64::from(view.height);
-    if n_pixels > o.most_pixels {
-        return Err(PictureError::TooManyPixels { pixels: n_pixels, most: o.most_pixels });
-    }
-    let n_usize = usize::try_from(n_pixels).map_err(|_| PictureError::TooManyPixels { pixels: n_pixels, most: o.most_pixels })?;
+    crate::validate_shading(o.mode, o.shading)?;
+    let n_usize = crate::frame_pixels(view.width, view.height, o.most_pixels)?;
 
     let bvh = build_bvh(parts, materials, o.fallback_colour, o.scratch, plant)?;
 
     // Dedicated full-HDR PBR path: routes through `PreparedMeshScene::render_pbr_rows` +
     // `finish_pbr_frame` (G-buffer À-Trous denoising + dual-radius HDR bloom + AgX/ACES)!
-    if is_pbr_fast && let Shading::Pbr(pbr) = o.shading {
+    if let (true, Shading::Pbr(pbr)) = (is_pbr_fast, o.shading) {
         let scene = PreparedMeshScene { bvh };
         let mut hdr_buf: Vec<[f64; 3], Alloc<'_>> = Vec::try_with_capacity_in(n_usize, o.scratch)?;
         let mut gbuf: Vec<GBufferPixel, Alloc<'_>> = Vec::try_with_capacity_in(n_usize, o.scratch)?;
@@ -620,15 +689,18 @@ pub fn render_mesh_scene_planted<'a>(
     let mut stats = PictureStats::default();
     let normal_source = match o.normal_source {
         MeshNormalSource::Shading if plant.has(MeshPicturePlant::FlatOnly) => MeshNormalSource::Geometric,
-        source => source,
+        MeshNormalSource::Shading => MeshNormalSource::Shading,
+        MeshNormalSource::Geometric => MeshNormalSource::Geometric,
     };
     let active_highlights: &[MeshHighlight] = if plant.has(MeshPicturePlant::IgnoreHighlights) { &[] } else { o.highlights };
     let active_maps: &[MaterialMaps<'_>] = if plant.has(MeshPicturePlant::IgnoreTextures) { &[] } else { o.material_maps };
 
     let offsets: &[(f64, f64)] = if o.supersample == 1 { &[(0.5, 0.5)] } else { &RGSS_2X2 };
-    let miss_pbr = match (o.mode, o.shading) {
-        (RenderMode::Shaded, Shading::Pbr(pbr)) if pbr.ground_plane || pbr.env_background => Some(pbr),
-        _ => None,
+    let miss_pbr = if let (RenderMode::Shaded, Shading::Pbr(pbr)) = (o.mode, o.shading) {
+        PbrRenderParams::from_mesh_opts(&o).validate(&pbr, bvh.scene_bounds)?;
+        (pbr.ground_plane || pbr.env_background).then_some(pbr)
+    } else {
+        None
     };
     for y in 0..view.height {
         for x in 0..view.width {
@@ -660,6 +732,9 @@ pub fn render_mesh_scene_planted<'a>(
                 for c in 0..4 {
                     sum[c] += sample[c];
                 }
+            }
+            if !sum.iter().all(|v| v.is_finite()) {
+                return Err(PictureError::Unbounded);
             }
             let rgba = if any_hit || miss_pbr.is_some() {
                 resolve_samples(sum, if o.supersample == 1 { 1.0 } else { 0.25 }, ctx.linear_blend)
@@ -701,10 +776,10 @@ fn cofactors(m: [[f64; 3]; 3]) -> Mat3 {
     ])
 }
 
-fn inverse(xf: &Matrix) -> Matrix {
+fn inverse(xf: &Matrix) -> Result<Matrix, PictureError> {
     let det = xf.det();
-    if !(det.abs() > 1e-18 && det.is_finite()) {
-        return Matrix::IDENTITY;
+    if det == 0.0 || !det.is_finite() {
+        return Err(PictureError::Unbounded);
     }
     let inv_det = 1.0 / det;
     let mut inv = cofactors(xf.linear).transpose();
@@ -714,7 +789,10 @@ fn inverse(xf: &Matrix) -> Matrix {
         }
     }
     let t = inv.apply(Vec3::from_array(xf.translation));
-    Matrix { linear: inv.rows, translation: [-t.x, -t.y, -t.z] }
+    if !t.to_array().iter().all(|v| v.is_finite()) {
+        return Err(PictureError::Unbounded);
+    }
+    Ok(Matrix { linear: inv.rows, translation: [-t.x, -t.y, -t.z] })
 }
 
 #[inline]
@@ -830,7 +908,13 @@ fn build_bvh<'s>(
     fallback_colour: [u8; 3],
     scratch: Alloc<'s>,
     plant: impl Planted<MeshPicturePlant>,
-) -> Result<MeshBvh<'s>, AllocFailure> {
+) -> Result<MeshBvh<'s>, PictureError> {
+    // Parts, triangles and sibling node pairs have u32 handles. A binary
+    // hierarchy with N triangles needs at most 2*N - 1 nodes.
+    if parts.len() > u32::MAX as usize {
+        return Err(AllocFailure::CapacityOverflow { what: "BVH parts", len: 0, additional: parts.len() }.into());
+    }
+    let mut total_tris = 0usize;
     let mut world_xforms: Vec<Matrix, Alloc<'s>> = Vec::try_with_capacity_in(parts.len(), scratch)?;
     let mut inv_xforms: Vec<Matrix, Alloc<'s>> = Vec::try_with_capacity_in(parts.len(), scratch)?;
     for part in parts {
@@ -841,13 +925,18 @@ fn build_bvh<'s>(
         };
         let world = match part.parent {
             Some(p) if (p as usize) < world_xforms.len() => world_xforms[p as usize].compose(local),
-            _ => local,
+            Some(parent) => return Err(PictureError::BadParent { part: world_xforms.len(), parent }),
+            None => local,
         };
         push(&mut world_xforms, world)?;
-        push(&mut inv_xforms, inverse(&world))?;
+        push(&mut inv_xforms, inverse(&world)?)?;
+        let additional = part.mesh.triangle_count() as usize;
+        if additional > (u32::MAX / 2) as usize - total_tris {
+            return Err(AllocFailure::CapacityOverflow { what: "BVH triangles", len: total_tris, additional }.into());
+        }
+        total_tris += additional;
     }
 
-    let total_tris: usize = parts.iter().map(|p| p.mesh.triangle_count() as usize).sum();
     let mut tris: Vec<WorldTri, Alloc<'s>> = Vec::try_with_capacity_in(total_tris, scratch)?;
     let fb_srgb = [
         f64::from(fallback_colour[0]) / 255.0,
@@ -896,7 +985,10 @@ fn build_bvh<'s>(
             let e2 = c - a;
             let cross = e1.cross(e2);
             let twice_area = cross.length();
-            if !(twice_area > 0.0 && twice_area.is_finite()) {
+            if !twice_area.is_finite() {
+                return Err(PictureError::Unbounded);
+            }
+            if twice_area == 0.0 {
                 continue;
             }
             let ng = cross * (1.0 / twice_area);
@@ -938,7 +1030,7 @@ fn build_bvh<'s>(
             let len_ab = e1.length().max(LEAST_STEP);
             let alt_scale = [twice_area / len_bc, twice_area / len_ca, twice_area / len_ab];
 
-            let role_idx = roles.get(ti).map(|r| r.0).unwrap_or(0);
+            let role_idx = roles[ti].0;
             let (
                 albedo_linear,
                 albedo_srgb,
@@ -977,6 +1069,14 @@ fn build_bvh<'s>(
             let lo = a.min(b).min(c);
             let hi = a.max(b).max(c);
             let centroid = (a + b + c) * (1.0 / 3.0);
+            if !centroid.to_array().iter().chain(albedo_linear.iter()).chain(emissive.iter())
+                .chain(sheen_colour.iter()).all(|v| v.is_finite())
+                || ![metallic, roughness, clearcoat, clearcoat_roughness, anisotropy, sheen_roughness, transmission, ior]
+                    .iter().all(|v| v.is_finite())
+                || !uv.iter().flatten().all(|v| v.is_finite())
+            {
+                return Err(PictureError::Unbounded);
+            }
             push(&mut tris, WorldTri {
                 a,
                 e1,
@@ -1028,13 +1128,17 @@ fn build_bvh<'s>(
 
     let mut nodes: Vec<BvhNode, Alloc<'s>> = Vec::try_with_capacity_in(tris.len().saturating_mul(2), scratch)?;
     let root_bounds = range_bounds(&tris);
+    if !(root_bounds.hi - root_bounds.lo).length().is_finite() {
+        return Err(PictureError::Unbounded);
+    }
     push(&mut nodes, BvhNode { bounds: root_bounds, first: 0, count: tris.len() as u32 })?;
 
-    // Iterative top-down binned-SAH split stack (explicit bound, zero recursion).
-    let mut work: Vec<(u32, usize, usize), Alloc<'s>> = Vec::try_with_capacity_in(64, scratch)?;
-    push(&mut work, (0, 0, tris.len()))?;
+    // At most 32 SAH levels, then at most 31 halvings for a u31 count.
+    // DFS needs one deferred sibling per level plus the current node.
+    let mut work: Vec<(u32, usize, usize, u8), Alloc<'s>> = Vec::try_with_capacity_in(64, scratch)?;
+    push(&mut work, (0, 0, tris.len(), 0))?;
 
-    while let Some((node_idx, start, end)) = work.pop() {
+    while let Some((node_idx, start, end, depth)) = work.pop() {
         let count = end - start;
         if count <= LEAF_TRIS {
             continue;
@@ -1054,7 +1158,7 @@ fn build_bvh<'s>(
             2
         };
         let span = extent.to_array()[axis];
-        let mid = if span <= 1e-12 {
+        let mid = if span <= 1e-12 || depth >= 32 {
             start + count / 2
         } else {
             let min_c = c_lo.to_array()[axis];
@@ -1119,8 +1223,8 @@ fn build_bvh<'s>(
         nodes[node_idx as usize].first = left_idx;
         nodes[node_idx as usize].count = 0;
 
-        push(&mut work, (right_idx, mid, end))?;
-        push(&mut work, (left_idx, start, mid))?;
+        push(&mut work, (right_idx, mid, end, depth + 1))?;
+        push(&mut work, (left_idx, start, mid, depth + 1))?;
     }
 
     // Deterministically cluster emissive triangles into up to 12 local area lights for noise-free NEE.
@@ -1187,6 +1291,9 @@ fn build_bvh<'s>(
     for ci in 0..cluster_n {
         let inv_a = 1.0 / clusters_area[ci].max(1e-9);
         let pos = clusters_pos[ci] * inv_a;
+        if !pos.to_array().iter().chain(clusters_pow[ci].iter()).all(|v| v.is_finite()) {
+            return Err(PictureError::Unbounded);
+        }
         let rad = ((clusters_bounds[ci].hi - clusters_bounds[ci].lo).length() * 0.5).max(0.06);
         emissive_lights[ci] = EmissiveLight { pos, power: clusters_pow[ci], radius: rad };
     }
@@ -1287,21 +1394,19 @@ impl MeshBvhRef<'_> {
                 stats.boxes += 2;
                 let hl = slab(&self.nodes[l].bounds, origin, dir).filter(|&(t0, _)| t0 <= best_t);
                 let hr = slab(&self.nodes[r].bounds, origin, dir).filter(|&(t0, _)| t0 <= best_t);
-                if query == RayQuery::Closest && let (Some((tl, _)), Some((tr, _))) = (hl, hr) {
+                if let (RayQuery::Closest, Some((tl, _)), Some((tr, _))) = (query, hl, hr) {
                     // Closest-hit queries push the farther child first, keeping left-first ties.
-                    if sp + 2 <= stack.len() {
-                        let (far, near) = if tl <= tr { (r, l) } else { (l, r) };
-                        stack[sp] = far as u32;
-                        stack[sp + 1] = near as u32;
-                        sp += 2;
-                    }
+                    let (far, near) = if tl <= tr { (r, l) } else { (l, r) };
+                    stack[sp] = far as u32;
+                    stack[sp + 1] = near as u32;
+                    sp += 2;
                 } else {
                     // Shadow rays always push left then right to preserve early-exit statistics.
-                    if hl.is_some() && sp < stack.len() {
+                    if hl.is_some() {
                         stack[sp] = l as u32;
                         sp += 1;
                     }
-                    if hr.is_some() && sp < stack.len() {
+                    if hr.is_some() {
                         stack[sp] = r as u32;
                         sp += 1;
                     }
@@ -1327,7 +1432,7 @@ impl MeshBvhRef<'_> {
 fn intersect_tri(origin: Vec3, dir: Vec3, tri: &WorldTri, max_t: f64) -> Option<(f64, f64, f64)> {
     let pvec = dir.cross(tri.e2);
     let det = tri.e1.dot(pvec);
-    if det.abs() < 1e-15 {
+    if !det.is_finite() || det.abs() < 1e-15 {
         return None;
     }
     let inv_det = 1.0 / det;
@@ -1338,12 +1443,13 @@ fn intersect_tri(origin: Vec3, dir: Vec3, tri: &WorldTri, max_t: f64) -> Option<
     }
     let qvec = tvec.cross(tri.e1);
     let v = dir.dot(qvec) * inv_det;
-    if v < -1e-9 || u + v > 1.0 + 1e-9 {
+    if !v.is_finite() || v < -1e-9 || u + v > 1.0 + 1e-9 {
         return None;
     }
     let t = tri.e2.dot(qvec) * inv_det;
     if t > LEAST_STEP && t < max_t {
-        Some((t, u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)))
+        let u = u.clamp(0.0, 1.0);
+        Some((t, u, v.clamp(0.0, 1.0 - u)))
     } else {
         None
     }
@@ -1424,14 +1530,10 @@ fn shade_mesh_hit(
         metallic: tri.metallic,
         roughness: tri.roughness,
     };
-    if tri.has_uv
-        && let Some(maps) = material_maps.get(tri.role_idx as usize)
-    {
+    if let (true, Some(maps)) = (tri.has_uv, material_maps.get(tri.role_idx as usize)) {
         let uv_u = f64::from(tri.uv[0][0]) * w + f64::from(tri.uv[1][0]) * u + f64::from(tri.uv[2][0]) * v;
         let uv_v = f64::from(tri.uv[0][1]) * w + f64::from(tri.uv[1][1]) * u + f64::from(tri.uv[2][1]) * v;
-        if !tri.has_tint_override
-            && let Some(tex) = maps.base_colour
-        {
+        if let (false, Some(tex)) = (tri.has_tint_override, maps.base_colour) {
             let s_lin = tex.sample_srgb_linear_bilinear(uv_u, uv_v);
             let s_raw = tex.sample_bilinear(uv_u, uv_v);
             for c in 0..3 {
@@ -1444,9 +1546,7 @@ fn shade_mesh_hit(
             surface.roughness = (surface.roughness * mr[1]).clamp(0.04, 1.0);
             surface.metallic = (surface.metallic * mr[2]).clamp(0.0, 1.0);
         }
-        if let Some(tex) = maps.normal
-            && tri.has_tan
-        {
+        if let (true, Some(tex)) = (tri.has_tan, maps.normal) {
             let t_raw = tri.tan[0] * w + tri.tan[1] * u + tri.tan[2] * v;
             if let Some(t_dir) = (t_raw - n * t_raw.dot(n)).normalized() {
                 let b_dir = n.cross(t_dir) * tri.tan_w;
@@ -1484,7 +1584,7 @@ fn shade_mesh_hit(
                     [b, b, b, 1.0]
                 }
             }
-            _ => match o.shading {
+            Wireframe::Off | Wireframe::Overlay { .. } => match o.shading {
                 Shading::Classic => shade_classic(ctx, surface.albedo_srgb, n),
                 Shading::Studio(studio) => shade_mesh_studio(bvh, cam, ctx, &studio, p, dir, n, ng_face, tri, &surface, stats),
                 Shading::Pbr(pbr) => {
@@ -2146,9 +2246,7 @@ fn shade_mesh_pbr_hdr(
 
     // 1. Sample optional CC0 PBR texture pack + optional per-part baked SDF detail normal map.
     let mut combined_tn: Option<[f64; 3]> = None;
-    if let Some(Some(part_nmap)) = o.part_normal_maps.get(tri.part_idx as usize)
-        && tri.has_uv
-    {
+    if let (true, Some(Some(part_nmap))) = (tri.has_uv, o.part_normal_maps.get(tri.part_idx as usize)) {
         let s = sample_bilinear(part_nmap, uv);
         combined_tn = Some(decode_tangent_normal(s, 1.0));
     }
@@ -2208,7 +2306,10 @@ fn shade_mesh_pbr_hdr(
         } else {
             SurfaceMasks::NEUTRAL
         };
-        surf = apply_smart_material(surf, masks, p, n, world_up, &look.smart, pbr.instance_wear);
+        // Keep the sampled lattice position inside the validated bounds
+        // even when a distant ray loses precision in origin + dir * t.
+        let surface_p = tri.a + tri.e1 * u + tri.e2 * v_bary;
+        surf = apply_smart_material(surf, masks, surface_p, n, world_up, &look.smart, pbr.instance_wear);
     } else if let Some(tn) = combined_tn {
         n = perturb_normal(n_base, t_vec, b_vec, tn);
     } else if tri.has_col {

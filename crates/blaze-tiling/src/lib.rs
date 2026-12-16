@@ -1,5 +1,5 @@
 //! Pure `#![no_std]`, zero-unsafe, sans-IO binary-space-partitioning (BSP) tiling window manager
-//! built on `blaze-own` explicit allocators (`Alloc<'a>`, `cap::Vec`, `cap::Box`).
+//! built on `blaze-own` explicit allocators (`Alloc<'a>`, `cap::Vec`).
 //!
 //! Manages workspace tabs (`Cmd+T`, `Cmd+1..9`), arbitrary nested vertical/horizontal splits
 //! (`Cmd+D`, `Cmd+Shift+D`), directional spatial focus (`Cmd+Opt+Arrow`/`HJKL`), pane zoom
@@ -16,7 +16,7 @@
 #![deny(blaze::process_static)]
 #![forbid(unsafe_code)]
 
-use blaze_own::cap::{Box, Vec};
+use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
 
 /// Axis-aligned rectangle in logical screen coordinates.
@@ -36,12 +36,12 @@ impl TileRect {
 
     #[inline]
     pub fn width(self) -> f32 {
-        (self.x1 - self.x0).max(0.0)
+        (self.x1 - self.x0).max(0.0).min(f32::MAX)
     }
 
     #[inline]
     pub fn height(self) -> f32 {
-        (self.y1 - self.y0).max(0.0)
+        (self.y1 - self.y0).max(0.0).min(f32::MAX)
     }
 
     #[inline]
@@ -80,27 +80,37 @@ pub enum FocusDir {
     Down,
 }
 
-/// Binary space partitioning tree node.
+/// A BSP tree with one dense slot per divider. Links never escape this owner.
+/// Parent links allow iterative traversal and constant-stack teardown even when
+/// every new split is nested under the previous one.
 #[blaze::linear]
-pub enum TileNode {
+pub struct TileNode {
+    root: Link,
+    // Avoid walking to the root on every close of a right-leaning chain.
+    rightmost: PaneId,
+    splits: Vec<Split>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Link {
     Leaf(PaneId),
-    Split {
-        id: SplitId,
-        axis: SplitAxis,
-        /// Fraction `[0.15, 0.85]` allocated to `first`.
-        ratio: f32,
-        first: Box<TileNode>,
-        second: Box<TileNode>,
-    },
+    Branch(usize),
+}
+
+#[derive(Clone, Copy)]
+struct Split {
+    parent: Option<usize>,
+    id: SplitId,
+    axis: SplitAxis,
+    ratio: f32,
+    first: Link,
+    second: Link,
 }
 
 impl<'a> DropWith<Alloc<'a>> for TileNode {
     #[blaze::consumes]
     fn drop_with(self, alloc: Alloc<'a>) {
-        if let Self::Split { first, second, .. } = self {
-            first.drop_with_alloc_inner(alloc);
-            second.drop_with_alloc_inner(alloc);
-        }
+        self.splits.drop_with(alloc);
     }
 }
 
@@ -323,7 +333,7 @@ impl<'a> TileManager<'a> {
         let pane_id = PaneId(1);
         let tab = WorkspaceTab {
             id: tab_id,
-            root: TileNode::Leaf(pane_id),
+            root: TileNode::single(pane_id),
             focused: pane_id,
             zoomed: false,
         };
@@ -371,17 +381,19 @@ impl<'a> TileManager<'a> {
     /// Create a new workspace tab (`Cmd+T`) and switch to it.
     pub fn new_tab(&mut self) -> (TabId, PaneId) {
         let tab_id = TabId(self.next_tab);
-        self.next_tab += 1;
+        let next_tab = self.next_tab.checked_add(1).expect("workspace tab IDs exhausted");
         let pane_id = PaneId(self.next_pane);
-        self.next_pane += 1;
+        let next_pane = self.next_pane.checked_add(1).expect("workspace pane IDs exhausted");
         with alloc = self.alloc {
             self.tabs.push(WorkspaceTab {
                 id: tab_id,
-                root: TileNode::Leaf(pane_id),
+                root: TileNode::single(pane_id),
                 focused: pane_id,
                 zoomed: false,
             });
         }
+        self.next_tab = next_tab;
+        self.next_pane = next_pane;
         self.active_tab = self.tabs.len() - 1;
         (tab_id, pane_id)
     }
@@ -415,23 +427,23 @@ impl<'a> TileManager<'a> {
             return None;
         }
         let n = self.tabs.len() as isize;
-        self.active_tab = (self.active_tab as isize + delta).rem_euclid(n) as usize;
+        self.active_tab = (self.active_tab + delta.rem_euclid(n) as usize) % self.tabs.len();
         Some(self.tabs[self.active_tab].focused)
     }
 
     /// Split the currently focused pane along `axis` (`Cmd+D` vertical, `Cmd+Shift+D` horizontal).
     pub fn split_focused(&mut self, axis: SplitAxis) -> PaneId {
         let new_pane = PaneId(self.next_pane);
-        self.next_pane += 1;
+        let next_pane = self.next_pane.checked_add(1).expect("workspace pane IDs exhausted");
         let split_id = SplitId(self.next_split);
-        self.next_split += 1;
+        let next_split = self.next_split.checked_add(1).expect("workspace split IDs exhausted");
         let tab = &mut self.tabs[self.active_tab];
-        tab.zoomed = false;
         let target = tab.focused;
-        let split = with alloc = self.alloc { tab.root.split_leaf(target, new_pane, split_id, axis) };
-        if split {
-            tab.focused = new_pane;
-        }
+        with alloc = self.alloc { tab.root.split_leaf(target, new_pane, split_id, axis); }
+        self.next_pane = next_pane;
+        self.next_split = next_split;
+        tab.zoomed = false;
+        tab.focused = new_pane;
         new_pane
     }
 
@@ -443,37 +455,17 @@ impl<'a> TileManager<'a> {
 
     /// Close a specific pane in the active tab (collapsing its parent split or closing the tab).
     pub fn close_pane(&mut self, target: PaneId) -> CloseOutcome<'a> {
-        let tab_idx = self.active_tab;
-        let leaves = self.active_tab_panes();
-        let Some(pos) = leaves.iter().position(|&p| p == target) else {
+        let tab = &mut self.tabs[self.active_tab];
+        if tab.root.leaf_count() == 1 {
+            if tab.focused != target {
+                return CloseOutcome::NotFound;
+            }
+            let id = tab.id;
+            return self.close_tab(id);
+        }
+        let Some(fallback_focus) = tab.root.remove_leaf(target) else {
             return CloseOutcome::NotFound;
         };
-        if leaves.len() <= 1 {
-            if self.tabs.len() <= 1 {
-                return CloseOutcome::LastPaneInLastTab;
-            }
-            let removed = self.tabs.remove_shift(tab_idx);
-            let closed_tab = removed.id;
-            removed.drop_with(self.alloc);
-            if self.active_tab >= self.tabs.len() {
-                self.active_tab = self.tabs.len() - 1;
-            }
-            let next_focus = self.tabs[self.active_tab].focused;
-            return CloseOutcome::TabClosed {
-                closed_tab,
-                closed_panes: leaves,
-                next_focus,
-            };
-        }
-
-        let fallback_focus = if pos + 1 < leaves.len() {
-            leaves[pos + 1]
-        } else {
-            leaves[pos.saturating_sub(1)]
-        };
-
-        let tab = &mut self.tabs[tab_idx];
-        with alloc = self.alloc { tab.root.remove_leaf(target); }
         if tab.focused == target {
             tab.focused = fallback_focus;
         }
@@ -488,12 +480,12 @@ impl<'a> TileManager<'a> {
 
     /// Close an entire workspace tab by id (e.g. clicking a tab's close button).
     pub fn close_tab(&mut self, id: TabId) -> CloseOutcome<'a> {
-        if self.tabs.len() <= 1 {
-            return CloseOutcome::LastPaneInLastTab;
-        }
         let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
             return CloseOutcome::NotFound;
         };
+        if self.tabs.len() <= 1 {
+            return CloseOutcome::LastPaneInLastTab;
+        }
         let closed_panes = PaneIds::collect(&self.tabs[idx].root, self.alloc);
         let removed = self.tabs.remove_shift(idx);
         let closed_tab = removed.id;
@@ -542,9 +534,9 @@ impl<'a> TileManager<'a> {
         if leaves.len() <= 1 {
             return None;
         }
+        let cur = leaves.iter().position(|&p| p == tab.focused)?;
+        let next = (cur + delta.rem_euclid(leaves.len() as isize) as usize) % leaves.len();
         tab.zoomed = false;
-        let cur = leaves.iter().position(|&p| p == tab.focused).unwrap_or(0) as isize;
-        let next = (cur + delta).rem_euclid(leaves.len() as isize) as usize;
         tab.focused = leaves[next];
         Some(tab.focused)
     }
@@ -558,53 +550,30 @@ impl<'a> TileManager<'a> {
         self.tabs[tab_idx].zoomed = false;
         let layout = self.layout(area, gap);
         let cur = layout.panes.iter().find(|p| p.focused)?;
-        let cx = (cur.rect.x0 + cur.rect.x1) * 0.5;
-        let cy = (cur.rect.y0 + cur.rect.y1) * 0.5;
-
-        let mut best: Option<(PaneId, f32)> = None;
+        let mut best: Option<(PaneId, f64)> = None;
         for cand in &layout.panes {
             if cand.pane == cur.pane {
                 continue;
             }
-            let nx = (cand.rect.x0 + cand.rect.x1) * 0.5;
-            let ny = (cand.rect.y0 + cand.rect.y1) * 0.5;
-            let (primary, overlap, perp) = match dir {
-                FocusDir::Left => {
-                    if cand.rect.x1 > cur.rect.x0 + gap + 2.0 {
-                        continue;
-                    }
-                    let ov =
-                        (cur.rect.y1.min(cand.rect.y1) - cur.rect.y0.max(cand.rect.y0)).max(0.0);
-                    (cur.rect.x0 - cand.rect.x1, ov, (ny - cy).abs())
-                }
-                FocusDir::Right => {
-                    if cand.rect.x0 < cur.rect.x1 - gap - 2.0 {
-                        continue;
-                    }
-                    let ov =
-                        (cur.rect.y1.min(cand.rect.y1) - cur.rect.y0.max(cand.rect.y0)).max(0.0);
-                    (cand.rect.x0 - cur.rect.x1, ov, (ny - cy).abs())
-                }
-                FocusDir::Up => {
-                    if cand.rect.y1 > cur.rect.y0 + gap + 2.0 {
-                        continue;
-                    }
-                    let ov =
-                        (cur.rect.x1.min(cand.rect.x1) - cur.rect.x0.max(cand.rect.x0)).max(0.0);
-                    (cur.rect.y0 - cand.rect.y1, ov, (nx - cx).abs())
-                }
-                FocusDir::Down => {
-                    if cand.rect.y0 < cur.rect.y1 - gap - 2.0 {
-                        continue;
-                    }
-                    let ov =
-                        (cur.rect.x1.min(cand.rect.x1) - cur.rect.x0.max(cand.rect.x0)).max(0.0);
-                    (cand.rect.y0 - cur.rect.y1, ov, (nx - cx).abs())
-                }
+            // Sibling edges never cross. A gap-sized tolerance can admit a
+            // pane in the opposite direction when the viewport is narrow.
+            let a = cur.rect;
+            let b = cand.rect;
+            let (near, far, a0, a1, b0, b1) = match dir {
+                FocusDir::Left => (b.x1, a.x0, a.y0, a.y1, b.y0, b.y1),
+                FocusDir::Right => (a.x1, b.x0, a.y0, a.y1, b.y0, b.y1),
+                FocusDir::Up => (b.y1, a.y0, a.x0, a.x1, b.x0, b.x1),
+                FocusDir::Down => (a.y1, b.y0, a.x0, a.x1, b.x0, b.x1),
             };
+            if near > far {
+                continue;
+            }
+            let primary = f64::from(far) - f64::from(near);
+            let overlap = a1.min(b1) > a0.max(b0);
+            let perp = ((f64::from(a0) + f64::from(a1)) - (f64::from(b0) + f64::from(b1))).abs() * 0.5;
             // Strongly prefer panes sharing an edge (positive perpendicular overlap), then closest distance.
-            let penalty = if overlap > 0.0 { 0.0 } else { 10_000.0 };
-            let score = penalty + primary.max(0.0) * 8.0 + perp;
+            let penalty = if overlap { 0.0 } else { 10_000.0 };
+            let score = penalty + primary * 8.0 + perp;
             if best.is_none_or(|(_, bs)| score < bs) {
                 best = Some((cand.pane, score));
             }
@@ -627,12 +596,18 @@ impl<'a> TileManager<'a> {
 
     /// Set exact ratio of a split divider during live mouse drag.
     pub fn set_split_ratio(&mut self, split: SplitId, ratio: f32) -> bool {
+        if !ratio.is_finite() {
+            return false;
+        }
         let clamped = ratio.clamp(MIN_RATIO, MAX_RATIO);
         self.tabs[self.active_tab].root.set_ratio(split, clamped)
     }
 
     /// Nudge the nearest enclosing split of the focused pane along `dir` (`Cmd+Ctrl+Arrow`).
     pub fn nudge_focused_split(&mut self, dir: FocusDir, delta: f32) -> bool {
+        if !delta.is_finite() {
+            return false;
+        }
         let axis = match dir {
             FocusDir::Left | FocusDir::Right => SplitAxis::Vertical,
             FocusDir::Up | FocusDir::Down => SplitAxis::Horizontal,
@@ -645,13 +620,16 @@ impl<'a> TileManager<'a> {
         let focused = tab.focused;
         tab.root.adjust_enclosing(focused, &|split_axis, ratio, _in_first| {
             (split_axis == axis).then(|| (ratio + signed).clamp(MIN_RATIO, MAX_RATIO))
-        }) == Some(true)
+        })
     }
 
     /// Grow (`delta > 0`) or shrink (`delta < 0`) the focused pane relative to its immediate
     /// enclosing split (`Cmd+` / `Cmd-` on split panes), always expanding/shrinking the focused
     /// pane regardless of whether it sits in the first or second child of the split.
     pub fn resize_focused_pane(&mut self, delta: f32) -> bool {
+        if !delta.is_finite() {
+            return false;
+        }
         let tab = &mut self.tabs[self.active_tab];
         if tab.zoomed || tab.root.leaf_count() <= 1 {
             return false;
@@ -660,8 +638,8 @@ impl<'a> TileManager<'a> {
         tab.root.adjust_enclosing(focused, &|_axis, ratio, in_first| {
             let signed = if in_first { delta } else { -delta };
             let next = (ratio + signed).clamp(MIN_RATIO, MAX_RATIO);
-            ((next - ratio).abs() > 0.0001).then_some(next)
-        }) == Some(true)
+            Some(if (next - ratio).abs() > 0.0001 { next } else { ratio })
+        })
     }
 
     /// Reset all split ratios in the active tab to `0.5` (`Cmd+Shift+=`).
@@ -680,11 +658,15 @@ impl<'a> TileManager<'a> {
     pub fn layout_in<'b>(&self, area: TileRect, gap: f32, alloc: Alloc<'b>) -> TileLayout<'b> {
         let tab = &self.tabs[self.active_tab];
         let pane_count = tab.root.leaf_count();
+        // Preserve the logical 40px minimum. A non-finite origin has no
+        // screen position and anchors at zero; an invalid end uses the minimum.
+        let x0 = if area.x0.is_finite() { area.x0 } else { 0.0 };
+        let y0 = if area.y0.is_finite() { area.y0 } else { 0.0 };
         let safe_area = TileRect::new(
-            area.x0,
-            area.y0,
-            area.x1.max(area.x0 + 40.0),
-            area.y1.max(area.y0 + 40.0),
+            x0,
+            y0,
+            if area.x1.is_finite() { area.x1.max(x0 + 40.0) } else { x0 + 40.0 },
+            if area.y1.is_finite() { area.y1.max(y0 + 40.0) } else { y0 + 40.0 },
         );
         let mut layout = TileLayout::empty(alloc);
         let geometry = &mut layout.storage.0;
@@ -702,7 +684,7 @@ impl<'a> TileManager<'a> {
                 geometry.handles.0.reserve_exact(pane_count.saturating_sub(1));
                 tab.root.layout_into(
                     safe_area,
-                    gap.max(0.0),
+                    if gap.is_finite() { gap.max(0.0) } else { 0.0 },
                     tab.focused,
                     &mut geometry.panes.0,
                     &mut geometry.handles.0,
@@ -714,27 +696,70 @@ impl<'a> TileManager<'a> {
 }
 
 impl TileNode {
+    fn single(pane: PaneId) -> Self {
+        Self { root: Link::Leaf(pane), rightmost: pane, splits: Vec::new() }
+    }
+
     pub fn leaf_count(&self) -> usize {
-        match self {
-            TileNode::Leaf(_) => 1,
-            TileNode::Split { first, second, .. } => first.leaf_count() + second.leaf_count(),
-        }
+        self.splits.len() + 1
+    }
+
+    fn parent_of_leaf(&self, pane: PaneId) -> Option<usize> {
+        // A fresh split always appends the new focused leaf's parent.
+        let leaf = Link::Leaf(pane);
+        self.splits.iter().rposition(|s| s.first == leaf || s.second == leaf)
     }
 
     pub fn contains(&self, pane: PaneId) -> bool {
-        match self {
-            TileNode::Leaf(id) => *id == pane,
-            TileNode::Split { first, second, .. } => first.contains(pane) || second.contains(pane),
+        self.root == Link::Leaf(pane) || self.parent_of_leaf(pane).is_some()
+    }
+
+    /// Ascend until we reach an unvisited right sibling.
+    fn successor(&self, mut child: Link, mut parent: Option<usize>) -> Option<(usize, Link)> {
+        while let Some(index) = parent {
+            let s = self.splits[index];
+            if child == s.first {
+                return Some((index, s.second));
+            }
+            child = Link::Branch(index);
+            parent = s.parent;
         }
+        None
     }
 
     pub fn collect_leaves(&self, out: &mut impl Extend<PaneId>) {
-        match self {
-            TileNode::Leaf(id) => out.extend([*id]),
-            TileNode::Split { first, second, .. } => {
-                first.collect_leaves(out);
-                second.collect_leaves(out);
+        let mut link = self.root;
+        let mut parent = None;
+        loop {
+            match link {
+                Link::Branch(i) => {
+                    parent = Some(i);
+                    link = self.splits[i].first;
+                }
+                Link::Leaf(id) => {
+                    out.extend([id]);
+                    // Skip completed right subtrees, descending left again at
+                    // the first unvisited sibling. Each edge is walked twice.
+                    let Some((i, next)) = self.successor(link, parent) else { return };
+                    parent = Some(i);
+                    link = next;
+                }
             }
+        }
+    }
+
+    fn relink(&mut self, parent: Option<usize>, old: Link, new: Link) {
+        let slot = match parent {
+            None => &mut self.root,
+            Some(i) => {
+                let s = &mut self.splits[i];
+                if s.first == old { &mut s.first } else { &mut s.second }
+            }
+        };
+        debug_assert!(*slot == old);
+        *slot = new;
+        if let Link::Branch(i) = new {
+            self.splits[i].parent = parent;
         }
     }
 
@@ -742,100 +767,100 @@ impl TileNode {
         &mut self,
         target: PaneId,
         new_pane: PaneId,
-        split_id: SplitId,
+        id: SplitId,
         axis: SplitAxis,
-    ) -> bool using alloc: Alloc<'_> {
-        match self {
-            TileNode::Leaf(id) if *id == target => {
-                let old = *id;
-                let first = LinearGuard::new(Box::new(TileNode::Leaf(old)), |b| {
-                    b.drop_with_alloc_inner(alloc);
-                });
-                let second = Box::new(TileNode::Leaf(new_pane));
-                let split = TileNode::Split {
-                    id: split_id,
-                    axis,
-                    ratio: 0.5,
-                    first: LinearGuard::dismiss(first),
-                    second,
-                };
-                replace_linear(self, split).drop_with(alloc);
-                true
-            }
-            TileNode::Leaf(_) => false,
-            TileNode::Split { first, second, .. } => {
-                first.split_leaf(target, new_pane, split_id, axis)
-                    || second.split_leaf(target, new_pane, split_id, axis)
-            }
+    ) using alloc: Alloc<'_> {
+        let parent = self.parent_of_leaf(target);
+        let first = Link::Leaf(target);
+        let index = self.splits.len();
+        self.splits.push(Split {
+            parent,
+            id,
+            axis,
+            ratio: 0.5,
+            first,
+            second: Link::Leaf(new_pane),
+        });
+        self.relink(parent, first, Link::Branch(index));
+        if self.rightmost == target {
+            self.rightmost = new_pane;
         }
     }
 
-    /// Collapse just the matching parent. Ancestor boxes remain in place.
-    fn remove_leaf(&mut self, target: PaneId) -> bool using alloc: Alloc<'_> {
-        let Self::Split { first, second, .. } = self else {
-            return false;
-        };
-        let sibling = if matches!(&**first, Self::Leaf(id) if *id == target) {
-            second
-        } else if matches!(&**second, Self::Leaf(id) if *id == target) {
-            first
+    /// Promote the sibling, then repair the incoming and outgoing links of
+    /// the one split moved by dense removal. No other slot changes position.
+    fn remove_leaf(&mut self, target: PaneId) -> Option<PaneId> {
+        let index = self.parent_of_leaf(target)?;
+        let split = self.splits[index];
+        let leaf = Link::Leaf(target);
+        let sibling = if split.first == leaf { split.second } else { split.first };
+        let forward = self.rightmost != target;
+        let mut adjacent = if forward {
+            let (_, next) = self.successor(leaf, Some(index))?;
+            next
         } else {
-            return first.remove_leaf(target) || second.remove_leaf(target);
+            sibling
         };
-        let survivor = replace_linear(&mut **sibling, Self::Leaf(target));
-        replace_linear(self, survivor).drop_with(alloc);
-        true
-    }
+        let next_focus = loop {
+            match adjacent {
+                Link::Leaf(pane) => break pane,
+                Link::Branch(i) => {
+                    let s = self.splits[i];
+                    adjacent = if forward { s.first } else { s.second };
+                }
+            }
+        };
 
-    fn set_ratio(&mut self, target: SplitId, new_ratio: f32) -> bool {
-        match self {
-            TileNode::Leaf(_) => false,
-            TileNode::Split { id, ratio, first, second, .. } => {
-                if *id == target {
-                    *ratio = new_ratio;
-                    true
-                } else {
-                    first.set_ratio(target, new_ratio) || second.set_ratio(target, new_ratio)
+        self.relink(split.parent, Link::Branch(index), sibling);
+        let _removed = self.splits.remove_swap(index);
+        let old_last = self.splits.len();
+        if index < old_last {
+            let moved = self.splits[index];
+            self.relink(moved.parent, Link::Branch(old_last), Link::Branch(index));
+            for child in [moved.first, moved.second] {
+                if let Link::Branch(i) = child {
+                    self.splits[i].parent = Some(index);
                 }
             }
         }
+        if !forward {
+            self.rightmost = next_focus;
+        }
+        Some(next_focus)
     }
 
-    /// Walk each subtree once. None means absent, Some(false) means the pane was
-    /// found but still needs an enclosing split that accepts the adjustment.
+    fn set_ratio(&mut self, target: SplitId, new_ratio: f32) -> bool {
+        if let Some(split) = self.splits.iter_mut().find(|s| s.id == target) {
+            split.ratio = new_ratio;
+            true
+        } else {
+            false
+        }
+    }
+
     fn adjust_enclosing(
         &mut self,
         focused: PaneId,
         adjust: &impl Fn(SplitAxis, f32, bool) -> Option<f32>,
-    ) -> Option<bool> {
-        match self {
-            Self::Leaf(id) => (*id == focused).then_some(false),
-            Self::Split { axis, ratio, first, second, .. } => {
-                let in_first = match first.adjust_enclosing(focused, adjust) {
-                    Some(true) => return Some(true),
-                    Some(false) => true,
-                    None => {
-                        if second.adjust_enclosing(focused, adjust)? {
-                            return Some(true);
-                        }
-                        false
-                    }
-                };
-                if let Some(next) = adjust(*axis, *ratio, in_first) {
-                    *ratio = next;
-                    Some(true)
-                } else {
-                    Some(false)
-                }
+    ) -> bool {
+        let mut child = Link::Leaf(focused);
+        let mut parent = self.parent_of_leaf(focused);
+        while let Some(i) = parent {
+            let s = &mut self.splits[i];
+            if let Some(next) = adjust(s.axis, s.ratio, s.first == child) {
+                let changed = next != s.ratio;
+                s.ratio = next;
+                return changed;
             }
+            child = Link::Branch(i);
+            parent = s.parent;
         }
+        false
     }
 
     fn equalize(&mut self) {
-        if let TileNode::Split { ratio, first, second, .. } = self {
-            *ratio = 0.5;
-            first.equalize();
-            second.equalize();
+        for split in self.splits.iter_mut() {
+            split.ratio = 0.5;
         }
     }
 
@@ -847,74 +872,74 @@ impl TileNode {
         panes: &mut Vec<PaneLayout>,
         handles: &mut Vec<SplitHandle>,
     ) using alloc: Alloc<'_> {
-        match self {
-            TileNode::Leaf(id) => {
-                panes.push(PaneLayout {
-                    pane: *id,
-                    rect,
-                    focused: *id == focused,
-                });
-            }
-            TileNode::Split { id, axis, ratio, first, second } => {
-                let r = ratio.clamp(MIN_RATIO, MAX_RATIO);
-                let (r1, r2, div_rect, hit_rect) = match axis {
-                    SplitAxis::Vertical => {
-                        let w = (rect.x1 - rect.x0).max(2.0);
-                        let g = gap.min(w * 0.25);
-                        let avail = (w - g).max(2.0);
-                        let w1 = round_f32(avail * r).clamp(1.0, (avail - 1.0).max(1.0));
-                        let split_x0 = rect.x0 + w1;
-                        let split_x1 = (split_x0 + g).min(rect.x1);
-                        let first_r = TileRect::new(rect.x0, rect.y0, split_x0, rect.y1);
-                        let second_r = TileRect::new(split_x1, rect.y0, rect.x1, rect.y1);
-                        let mid = (split_x0 + split_x1) * 0.5;
-                        let div = TileRect::new(split_x0, rect.y0, split_x1, rect.y1);
-                        let hit = TileRect::new(mid - 4.0, rect.y0, mid + 4.0, rect.y1);
-                        (first_r, second_r, div, hit)
+        let mut pending = LinearGuard::new(Vec::<(Link, TileRect)>::new(), |v| v.drop_with(alloc));
+        let mut current = (self.root, rect);
+        loop {
+            let (link, rect) = current;
+            match link {
+                Link::Leaf(pane) => {
+                    panes.push(PaneLayout { pane, rect, focused: pane == focused });
+                    let Some(next) = pending.pop() else { return };
+                    current = next;
+                }
+                Link::Branch(i) => {
+                    let s = self.splits[i];
+                    let mut first = rect;
+                    let mut second = rect;
+                    let mut divider = rect;
+                    let mut hit = rect;
+                    match s.axis {
+                        SplitAxis::Vertical => {
+                            let (a, b, lo, hi) = partition(rect.x0, rect.x1, gap, s.ratio);
+                            first.x1 = a;
+                            second.x0 = b;
+                            divider.x0 = a;
+                            divider.x1 = b;
+                            hit.x0 = lo;
+                            hit.x1 = hi;
+                        }
+                        SplitAxis::Horizontal => {
+                            let (a, b, lo, hi) = partition(rect.y0, rect.y1, gap, s.ratio);
+                            first.y1 = a;
+                            second.y0 = b;
+                            divider.y0 = a;
+                            divider.y1 = b;
+                            hit.y0 = lo;
+                            hit.y1 = hi;
+                        }
                     }
-                    SplitAxis::Horizontal => {
-                        let h = (rect.y1 - rect.y0).max(2.0);
-                        let g = gap.min(h * 0.25);
-                        let avail = (h - g).max(2.0);
-                        let h1 = round_f32(avail * r).clamp(1.0, (avail - 1.0).max(1.0));
-                        let split_y0 = rect.y0 + h1;
-                        let split_y1 = (split_y0 + g).min(rect.y1);
-                        let first_r = TileRect::new(rect.x0, rect.y0, rect.x1, split_y0);
-                        let second_r = TileRect::new(rect.x0, split_y1, rect.x1, rect.y1);
-                        let mid = (split_y0 + split_y1) * 0.5;
-                        let div = TileRect::new(rect.x0, split_y0, rect.x1, split_y1);
-                        let hit = TileRect::new(rect.x0, mid - 4.0, rect.x1, mid + 4.0);
-                        (first_r, second_r, div, hit)
-                    }
-                };
-                handles.push(SplitHandle {
-                    split: *id,
-                    axis: *axis,
-                    rect: div_rect,
-                    hit_rect,
-                    parent_rect: rect,
-                });
-                first.layout_into(r1, gap, focused, panes, handles);
-                second.layout_into(r2, gap, focused, panes, handles);
+                    handles.push(SplitHandle {
+                        split: s.id,
+                        axis: s.axis,
+                        rect: divider,
+                        hit_rect: hit,
+                        parent_rect: rect,
+                    });
+                    pending.push((s.second, second));
+                    current = (s.first, first);
+                }
             }
         }
     }
 }
 
-/// `#![no_std]` IEEE-754 half-away-from-zero rounding (equivalent to `f32::round`).
-#[inline]
-fn round_f32(x: f32) -> f32 {
-    if !x.is_finite() || x.abs() >= 8_388_608.0 {
-        return x;
-    }
-    let ax = x.abs();
-    let i = ax as u32;
-    let rounded = if ax - (i as f32) >= 0.5 {
-        (i + 1) as f32
+/// Widen before subtracting opposite extremes. A subpixel parent cannot
+/// promise a pixel per child, so divide its actual span proportionally.
+fn partition(start: f32, end: f32, gap: f32, ratio: f32) -> (f32, f32, f32, f32) {
+    let span = f64::from(end) - f64::from(start);
+    let gap = f64::from(gap).min(span * 0.25);
+    let available = span - gap;
+    let width = available * f64::from(ratio);
+    let width = if available >= 2.0 && width < 8_388_608.0 {
+        f64::from((width + 0.5) as u32).clamp(1.0, available - 1.0)
     } else {
-        i as f32
+        width
     };
-    if x.is_sign_negative() { -rounded } else { rounded }
+    let a = f64::from(start) + width;
+    let b = a + gap;
+    let mid = (a + b) * 0.5;
+    let bounded = |x: f64| (x as f32).clamp(start, end);
+    (bounded(a), bounded(b), bounded(mid - 4.0), bounded(mid + 4.0))
 }
 
 #[cfg(test)]
@@ -927,6 +952,7 @@ mod tests {
         let erased = blaze_own::Erased::new(&counting);
         {
             let (mut wm, tab, first) = TileManager::new(erased.handle());
+            assert_eq!(wm.close_tab(TabId(99)), CloseOutcome::NotFound);
             assert_eq!(wm.close_pane(PaneId(99)), CloseOutcome::NotFound);
             assert_eq!(wm.close_focused(), CloseOutcome::LastPaneInLastTab);
             let second = wm.split_focused(SplitAxis::Vertical);
@@ -943,6 +969,32 @@ mod tests {
             wm.split_focused(SplitAxis::Horizontal);
         }
         counting.assert_empty();
+    }
+
+    #[test]
+    fn deep_chain_layout_and_promotion_preserve_tree_order() {
+        let (mut wm, _, first) = TileManager::new(blaze_own::testing::heap().alloc());
+        for _ in 0..4096 {
+            wm.split_focused(SplitAxis::Vertical);
+        }
+        let area = TileRect::new(-f32::MAX, f32::NAN, f32::MAX, f32::INFINITY);
+        let layout = wm.layout(area, f32::MAX);
+        assert_eq!(layout.panes.len(), 4097);
+        assert!(layout.panes.windows(2).all(|p| p[0].rect.x1 <= p[1].rect.x0));
+        for pane in &layout.panes {
+            let r = pane.rect;
+            assert!(r.x0.is_finite() && r.x1.is_finite() && r.x0 <= r.x1);
+            assert!(r.y0.is_finite() && r.y1.is_finite() && r.y0 <= r.y1);
+        }
+        assert!(!wm.set_split_ratio(layout.handles[0].split, f32::NAN));
+        assert!(!wm.nudge_focused_split(FocusDir::Up, f32::INFINITY));
+        assert!(!wm.resize_focused_pane(f32::NEG_INFINITY));
+        assert!(matches!(wm.close_pane(first), CloseOutcome::PaneClosed { .. }));
+        assert!(matches!(wm.close_focused(), CloseOutcome::PaneClosed { .. }));
+        let ids = wm.active_tab_panes();
+        assert_eq!(ids.len(), 4095);
+        assert_eq!(ids[0], PaneId(2));
+        assert_eq!(ids[4094], wm.focused_pane());
     }
 
     #[test]
@@ -1056,7 +1108,9 @@ mod tests {
                 assert_eq!(closed_panes.as_slice(), &[p4]);
                 assert_eq!(next_focus, p3);
             }
-            other => panic!("expected TabClosed, got {other:?}"),
+            CloseOutcome::PaneClosed { .. } | CloseOutcome::LastPaneInLastTab | CloseOutcome::NotFound => {
+                panic!("expected TabClosed");
+            }
         }
 
         // Close p3 and p2 -> leaves only p1.

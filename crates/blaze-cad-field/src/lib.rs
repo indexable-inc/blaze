@@ -31,7 +31,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 type Buffers<T> = LinearGuard<T, fn(T)>;
 
 /// Work buffers never own linear elements. The guard covers early exits from field walks.
-fn work_vec<'a, T: Copy>(capacity: usize) -> LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + use<'a, T>>
+fn work_vec<'a, T: Copy + 'a>(capacity: usize) -> LinearGuard<Vec<T>, impl FnOnce(Vec<T>) + 'a>
 using alloc: Alloc<'a> {
     LinearGuard::new(Vec::with_capacity(capacity), move |v: Vec<T>| v.drop_with(alloc))
 }
@@ -57,7 +57,7 @@ mod tests;
 pub use error::{CadError, CompileError, DecodeError, EvalError, InspectError, Name, NodeKind, Value};
 pub use eval::{
     Choice, Choices, Lanes, Points, Scratch, eval_box, eval_box_with, eval_grad, eval_grad_with, eval_grads, eval_grads_with, eval_point,
-    eval_points, eval_points_with, simplify, simplify_with,
+    eval_points, eval_points_with, simplify, simplify_with, try_eval_point, try_eval_grad,
 };
 pub use inspect::{
     Bounds, BoundsOpts, Class, DistanceOpts, DistanceStopOpts, Gap, Hit, RayOpts, bounds, classify, distance_between,

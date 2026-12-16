@@ -64,6 +64,7 @@ pub struct Welded<'a> {
 pub enum WeldError {
     Length { column: Column, len: usize, want: usize },
     TooManyTriangles { triangles: usize, most: u32 },
+    TooManyVertices { vertices: usize, most: u32 },
     NonFinite { tri: TriId, corner: u8, at: P3 },
     Normals(ShadeError),
     Alloc(AllocFailure),
@@ -74,9 +75,10 @@ pub enum WeldError {
 pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, WeldError> {
     let scratch = opts.scratch;
     let t = soup.corners.len();
-    if t > blaze_int::idx(opts.limits.most_triangles) {
-        return Err(WeldError::TooManyTriangles { triangles: t, most: opts.limits.most_triangles });
-    }
+    // Corner ids, including the exclusive end of the permutation, must fit u32.
+    let most = opts.limits.most_triangles.min(u32::MAX / 3);
+    let corners = t.checked_mul(3).filter(|_| t <= at(most))
+        .ok_or(WeldError::TooManyTriangles { triangles: t, most })?;
     if soup.parts.len() != t {
         return Err(WeldError::Length { column: Column::Parts, len: soup.parts.len(), want: t });
     }
@@ -92,9 +94,9 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
         }
     }
     let corner_at = |c: u32| -> P3 { plus_zeros(soup.corners[at(c / 3)][at(c % 3)]) };
-    let mut order = counting(len32(t * 3), scratch)?;
+    let mut order = counting(len32(corners), scratch)?;
     order.sort_unstable_by(|&a, &b| point_order(corner_at(a), corner_at(b)).then(a.cmp(&b)));
-    let mut vertex_of = filled(t * 3, 0u32, scratch)?;
+    let mut vertex_of = filled(corners, 0u32, scratch)?;
     let mut positions: V<'_, P3> = Vec::new_in(scratch);
     for &c in order.iter() {
         let p = corner_at(c);
@@ -147,6 +149,12 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
     let mut out: MeshVecs<'a> = empty_vecs(opts.alloc);
     for (v, slot) in used.iter_mut().enumerate() {
         if *slot == 0 {
+            if out.positions.len() >= at(opts.limits.most_vertices) {
+                return Err(WeldError::TooManyVertices {
+                    vertices: out.positions.len() + 1,
+                    most: opts.limits.most_vertices,
+                });
+            }
             *slot = len32(out.positions.len());
             push(&mut out.positions, positions[v])?;
             push(&mut out.normals, [0.0; 3])?;
@@ -168,12 +176,6 @@ pub fn weld<'a>(soup: Soup<'_>, opts: WeldOpts<'a, '_>) -> Result<Welded<'a>, We
 
 /// The triangle turned to start at its least vertex, keeping its orientation.
 #[inline]
-pub(crate) fn least_first(v: [u32; 3]) -> [u32; 3] {
-    if v[0] < v[1] && v[0] < v[2] {
-        v
-    } else if v[1] < v[2] {
-        [v[1], v[2], v[0]]
-    } else {
-        [v[2], v[0], v[1]]
-    }
+pub(crate) fn least_first<T: Ord + Copy>(v: [T; 3]) -> [T; 3] {
+    v.min([v[1], v[2], v[0]]).min([v[2], v[0], v[1]])
 }

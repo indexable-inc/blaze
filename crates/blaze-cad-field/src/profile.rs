@@ -60,9 +60,10 @@ pub enum Profile<'s> {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum Closed {
     Circle { r: i64 },
-    Rect { hw: i64, hh: i64, round: i64 },
+    /// Store full sides in nm so odd sides retain the half-nm at lowering.
+    Rect { w: i64, h: i64, round: i64 },
     /// Exponent in millionths.
-    Superellipse { hw: i64, hh: i64, e_ppm: i64 },
+    Superellipse { w: i64, h: i64, e_ppm: i64 },
     /// Rows `[start, len)` of the graph's segment table.
     Path { start: u32, len: u32 },
 }
@@ -94,9 +95,12 @@ impl Seg {
         Seg { x0, y0, x1, y1, cx: 0.0, cy: 0.0, r: 0.0, b: 0.0 }
     }
 
-    fn arc(a: [i64; 2], b: [i64; 2], sweep: Angle) -> Seg {
+    fn arc(a: [i64; 2], b: [i64; 2], sweep: Angle) -> Option<Seg> {
         let (x0, y0, x1, y1) = (nm(a[0]), nm(a[1]), nm(b[0]), nm(b[1]));
         let bulge = blaze_math::tan(sweep.as_radians() / 4.0);
+        if !bulge.is_finite() || bulge == 0.0 {
+            return None;
+        }
         let (ex, ey) = (x1 - x0, y1 - y0);
         let c = blaze_math::sqrt(ex * ex + ey * ey);
         // The centre is the chord's midpoint plus the left normal times (c/2) cot(sweep/2),
@@ -104,7 +108,11 @@ impl Seg {
         let k = (1.0 - bulge * bulge) / (2.0 * bulge) * 0.5;
         let (cx, cy) = ((x0 + x1) * 0.5 - ey * k, (y0 + y1) * 0.5 + ex * k);
         let r = c * (1.0 + bulge * bulge) / (4.0 * bulge.abs());
-        Seg { x0, y0, x1, y1, cx, cy, r, b: bulge }
+        if r > 0.0 && r.is_finite() && cx.is_finite() && cy.is_finite() {
+            Some(Seg { x0, y0, x1, y1, cx, cy, r, b: bulge })
+        } else {
+            None
+        }
     }
 }
 
@@ -150,7 +158,21 @@ pub(crate) fn reduce(
         Ok::<_, CadError>((w, h, [-hw, -hh, hw, hh]))
     };
     let too_many = |n: u64| bad("points", Value::Count(n), "at most Limits::most_profile_points");
-    match *p {
+    // Count actual rows, including implicit closing edges. Degenerate chords
+    // may disappear after grid snapping, but a Path2 table must never be empty.
+    let mut rows = 0u32;
+    let mut append = |seg: Seg| {
+        if seg.x0 == seg.x1 && seg.y0 == seg.y1 {
+            return Ok(());
+        }
+        if rows == most_points {
+            return Err(too_many(u64::from(rows) + 1));
+        }
+        push_seg(seg)?;
+        rows += 1;
+        Ok(())
+    };
+    let result: Result<(Reduced, Option<Closed>), CadError> = match *p {
         Profile::Circle { radius } => {
             let r = positive(NodeKind::Profile, name, "radius", radius)?;
             let rf = nm(r);
@@ -163,7 +185,7 @@ pub(crate) fn reduce(
             let (w, h, bounds) = dimensions(width, height)?;
             Ok((
                 Reduced { tag: ProfileTag::Rect, key: [w, h, 0, 0], level: Level::Exact, bounds },
-                Some(Closed::Rect { hw: w / 2, hh: h / 2, round: 0 }),
+                Some(Closed::Rect { w, h, round: 0 }),
             ))
         }
         Profile::RoundedRect { width, height, radius } => {
@@ -174,7 +196,7 @@ pub(crate) fn reduce(
             }
             Ok((
                 Reduced { tag: ProfileTag::RoundedRect, key: [w, h, r, 0], level: Level::Exact, bounds },
-                Some(Closed::Rect { hw: w / 2, hh: h / 2, round: r }),
+                Some(Closed::Rect { w, h, round: r }),
             ))
         }
         Profile::Superellipse { width, height, exponent } => {
@@ -185,7 +207,7 @@ pub(crate) fn reduce(
             let e_ppm = core::f64::math::round(exponent * 1e6) as i64;
             Ok((
                 Reduced { tag: ProfileTag::Superellipse, key: [w, h, e_ppm, 0], level: Level::Bound, bounds },
-                Some(Closed::Superellipse { hw: w / 2, hh: h / 2, e_ppm }),
+                Some(Closed::Superellipse { w, h, e_ppm }),
             ))
         }
         Profile::Polygon { points } => {
@@ -202,7 +224,7 @@ pub(crate) fn reduce(
                 push_key(pa[0]);
                 push_key(pa[1]);
                 grow2(&mut bounds, pa);
-                push_seg(Seg::line(pa, pb))?;
+                append(Seg::line(pa, pb))?;
             }
             let n = points.len() as i64;
             Ok((Reduced { tag: ProfileTag::Polygon, key: [n, 0, 0, 0], level: Level::Exact, bounds }, None))
@@ -228,7 +250,7 @@ pub(crate) fn reduce(
                         push_key(to[0]);
                         push_key(to[1]);
                         grow2(&mut bounds, at);
-                        push_seg(Seg::line(at, to))?;
+                        append(Seg::line(at, to))?;
                         at = to;
                     }
                     Segment::Arc { to, sweep } => {
@@ -245,18 +267,20 @@ pub(crate) fn reduce(
                         push_key(s);
                         push_key(to[0]);
                         push_key(to[1]);
-                        let seg = Seg::arc(at, to, sweep);
+                        let seg = Seg::arc(at, to, sweep).ok_or_else(|| {
+                            bad("sweep", Value::Angle(sweep), "finite arc with distinct representable ends")
+                        })?;
                         grow2(&mut bounds, at);
                         // The arc stays within its circle's box.
                         grow2f(&mut bounds, [seg.cx - seg.r, seg.cy - seg.r]);
                         grow2f(&mut bounds, [seg.cx + seg.r, seg.cy + seg.r]);
-                        push_seg(seg)?;
+                        append(seg)?;
                         at = to;
                     }
                 }
                 if last && at != first {
                     grow2(&mut bounds, at);
-                    push_seg(Seg::line(at, first))?;
+                    append(Seg::line(at, first))?;
                 }
             }
             let n = segments.len() as i64;
@@ -290,20 +314,16 @@ pub(crate) fn reduce(
                 let pt = naca_point(m, pp, t, x, upper);
                 let q = [snap_nm(pt.x * cf), snap_nm(pt.y * cf)];
                 grow2(&mut bounds, q);
-                if let Some(a) = prev
-                    && a != q
-                {
-                    push_seg(Seg::line(a, q))?;
+                if let Some(a) = prev {
+                    append(Seg::line(a, q))?;
                 }
                 if first.is_none() {
                     first = Some(q);
                 }
                 prev = Some(q);
             }
-            if let (Some(a), Some(f)) = (prev, first)
-                && a != f
-            {
-                push_seg(Seg::line(a, f))?;
+            if let (Some(a), Some(f)) = (prev, first) {
+                append(Seg::line(a, f))?;
             }
             let d = i64::from(digits[0]) * 1000 + i64::from(digits[1]) * 100 + i64::from(digits[2]) * 10 + i64::from(digits[3]);
             Ok((Reduced { tag: ProfileTag::Naca4, key: [d, c, i64::from(n), 0], level: Level::Exact, bounds }, None))
@@ -312,7 +332,8 @@ pub(crate) fn reduce(
             if segments.is_empty() {
                 return Err(bad("segments", Value::Count(0), "at least 1"));
             }
-            if steps == 0 || segments.len() as u64 * u64::from(steps) > u64::from(most_points) {
+            let count = u32::try_from(segments.len()).map_err(|_| too_many(segments.len() as u64))?;
+            if steps == 0 || count > most_points / steps {
                 return Err(bad("steps", Value::Count(u64::from(steps)), "1 or more, segments times steps within Limits::most_profile_points"));
             }
             let mut at = [start[0].as_nm(), start[1].as_nm()];
@@ -336,19 +357,24 @@ pub(crate) fn reduce(
                     let q = if k == steps { [s.to[0].as_nm(), s.to[1].as_nm()] } else { [snap_nm(p.x), snap_nm(p.y)] };
                     grow2(&mut bounds, at);
                     if q != at {
-                        push_seg(Seg::line(at, q))?;
+                        append(Seg::line(at, q))?;
                     }
                     at = q;
                 }
             }
             grow2(&mut bounds, at);
             if at != first {
-                push_seg(Seg::line(at, first))?;
+                append(Seg::line(at, first))?;
             }
             let n = segments.len() as i64;
             Ok((Reduced { tag: ProfileTag::Bezier, key: [n, i64::from(steps), 0, 0], level: Level::Exact, bounds }, None))
         }
+    };
+    let reduced = result?;
+    if reduced.1.is_none() && rows == 0 {
+        return Err(bad("points", Value::Count(0), "a nonzero segment after snapping"));
     }
+    Ok(reduced)
 }
 
 const EMPTY2: [f64; 4] = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
@@ -385,6 +411,15 @@ fn naca_point(m: f64, p: f64, t: f64, x: f64, upper: bool) -> Vec2 {
 /// and the unit direction of its gradient. Lines and arcs; the sign is by crossings of the
 /// chords, with each arc's circular segment flipping it.
 pub(crate) fn path_field(rows: &[f64], x: f64, y: f64) -> (f64, f64, f64) {
+    // Path coordinates are bounded by the nm grid and arc radii by the
+    // microarcsecond sweep grid (< 1e23 m). Beyond this threshold their
+    // contribution is below one ulp and squared distances could overflow.
+    let scale = x.abs().max(y.abs());
+    if scale > 1e150 && scale.is_finite() {
+        let (sx, sy) = (x / scale, y / scale);
+        let norm = blaze_math::sqrt(sx * sx + sy * sy);
+        return ((scale * norm).min(f64::MAX), sx / norm, sy / norm);
+    }
     let mut best = f64::INFINITY;
     let (mut dx, mut dy) = (0.0, 0.0);
     let mut inside = false;

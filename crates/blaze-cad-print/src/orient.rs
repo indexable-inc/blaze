@@ -124,14 +124,23 @@ pub fn auto_orient_planted(
     plant: impl Planted<OrientPlant>,
 ) -> Result<OrientResult, PrintError> {
     validate_opts("auto_orient", &view, &opts.dfm)?;
+    let w = opts.weights;
+    let weights = [
+        w.floating_island, w.unsupported_ceiling, w.out_of_volume, w.overhang_area_cm2,
+        w.z_height_mm, w.bed_contact_cm2, w.stability, w.ams_swap,
+    ];
+    if !weights.iter().all(|value| value.is_finite()) {
+        return Err(PrintError::Argument { function: "auto_orient", arg: "weights", accepted: "finite weights" });
+    }
+    let max_cands = idx(opts.dfm.limits.most_orient_candidates);
+    if max_cands == 0 {
+        return Err(PrintError::LimitExceeded { what: "orientation candidates", got: 1, most: 0 });
+    }
 
     with_triangle_adjacency(&view, scratch, |adj| {
-        let max_cands = idx(opts.dfm.limits.most_orient_candidates.max(1));
-
         // Build deterministic candidate up-axes: 6 axis-aligned first (index 0 = +Z identity), then
         // area-weighted principal face normals (putting each major flat face down on the build plate).
         let mut up_axes: Vec<Vec3, Alloc<'_>> = Vec::new_in(scratch);
-        up_axes.try_reserve_exact(max_cands)?;
 
         let axis_defaults = [
             Vec3::new(0.0, 0.0, 1.0),
@@ -142,10 +151,9 @@ pub fn auto_orient_planted(
             Vec3::new(0.0, -1.0, 0.0),
         ];
 
-        if plant.has(OrientPlant::IdentityOnly) {
-            push(&mut up_axes, axis_defaults[0])?;
-        } else {
-            for &ax in &axis_defaults {
+        push(&mut up_axes, axis_defaults[0])?;
+        if !plant.has(OrientPlant::IdentityOnly) {
+            for &ax in &axis_defaults[1..] {
                 if up_axes.len() < max_cands {
                     push(&mut up_axes, ax)?;
                 }
@@ -153,30 +161,20 @@ pub fn auto_orient_planted(
             collect_principal_face_up_axes(&view, opts.principal_normals, max_cands, &mut up_axes, scratch)?;
         }
 
-        let mut orig_eval: Option<CandidateEval> = None;
-        let mut best_eval: Option<CandidateEval> = None;
+        let orig = evaluate_candidate(&view, &adj, Mat3::IDENTITY, &opts, scratch)?;
+        let mut best = orig;
         let mut best_rot = Mat3::IDENTITY;
-        let mut best_up = Vec3::new(0.0, 0.0, 1.0);
+        let mut best_up = axis_defaults[0];
 
-        for (ci, &up) in up_axes.iter().enumerate() {
-            let rot = if ci == 0 { Mat3::IDENTITY } else { rotation_align_to_plus_z(up) };
+        for &up in &up_axes[1..] {
+            let rot = rotation_align_to_plus_z(up);
             let eval = evaluate_candidate(&view, &adj, rot, &opts, scratch)?;
-            if ci == 0 {
-                orig_eval = Some(eval);
-                best_eval = Some(eval);
+            if eval.score + 1e-9 < best.score {
+                best = eval;
                 best_rot = rot;
                 best_up = up;
-            } else if let Some(prev) = best_eval {
-                if eval.score + 1e-9 < prev.score {
-                    best_eval = Some(eval);
-                    best_rot = rot;
-                    best_up = up;
-                }
             }
         }
-
-        let orig = orig_eval.unwrap_or(CandidateEval::ZERO);
-        let best = best_eval.unwrap_or(orig);
 
         Ok(OrientResult {
             best_rotation: best_rot,
@@ -211,19 +209,6 @@ struct CandidateEval {
     filament_swaps: u32,
 }
 
-impl CandidateEval {
-    const ZERO: CandidateEval = CandidateEval {
-        score: 0.0,
-        overhang_area: Area::ZERO,
-        islands: 0,
-        unsupported_ceilings: 0,
-        height: Length::ZERO,
-        bed_contact: Area::ZERO,
-        tip_over_ratio: 0.0,
-        filament_swaps: 0,
-    };
-}
-
 fn evaluate_candidate(
     view: &MeshView<'_>,
     adj: &TriAdjacencyView<'_>,
@@ -233,7 +218,7 @@ fn evaluate_candidate(
 ) -> Result<CandidateEval, PrintError> {
     let dfm = &opts.dfm;
     let w = &opts.weights;
-    with_tri_geom(view, rot, dfm.bed_placement, dfm.printer, scratch, |geom| {
+    with_tri_geom(view, rot, dfm.bed_placement, dfm.printer, false, scratch, |geom| {
         let layer_h_m = effective_layer_height_m(dfm);
         let plate_tol_m = dfm.plate_tolerance.as_m().max(0.0);
 
@@ -280,6 +265,13 @@ fn evaluate_candidate(
             + stability_pen
             + swap_pen
             - contact_cm2 * w.bed_contact_cm2;
+        if !score.is_finite() {
+            return Err(PrintError::Argument {
+                function: "auto_orient",
+                arg: "weights",
+                accepted: "weights yielding a finite objective score for every candidate",
+            });
+        }
 
         Ok(CandidateEval {
             score,

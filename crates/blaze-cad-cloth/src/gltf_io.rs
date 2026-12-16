@@ -95,7 +95,7 @@ impl LoadedPanelMap<'_> {
     /// Look up the [`LoadedPanelEntry`] owning exported triangle `tri_idx`.
     pub fn panel_for_triangle(&self, tri_idx: usize) -> Option<&LoadedPanelEntry<'_>> {
         let pid = *self.tri_panel.get(tri_idx)?;
-        self.panels.iter().find(|p| p.id == pid)
+        self.panels.get(usize::from(pid)).filter(|p| p.id == pid)
     }
 }
 
@@ -111,43 +111,86 @@ fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, GltfIoError> {
 
 #[inline]
 fn read_f32_le(bytes: &[u8], off: usize) -> Result<f32, GltfIoError> {
-    read_u32_le(bytes, off).map(f32::from_bits)
+    let f = f32::from_bits(read_u32_le(bytes, off)?);
+    if f.is_finite() { Ok(f) } else { Err(GltfIoError::UnsupportedAccessor) }
 }
 
-fn val_u64<A: core::alloc::Allocator>(v: &Value<A>) -> Option<u64> {
-    match *v {
-        Value::Int(i) => i.as_u64(),
-        _ => None,
-    }
+fn index<A: core::alloc::Allocator>(v: &Value<A>) -> Result<usize, GltfIoError> {
+    usize::try_from(v.as_u64().ok_or(GltfIoError::UnsupportedAccessor)?)
+        .map_err(|_| GltfIoError::OutOfBounds)
 }
 
-fn val_f64<A: core::alloc::Allocator>(v: &Value<A>) -> Option<f64> {
-    match *v {
-        Value::Float(f) => Some(f),
-        Value::Int(i) => Some(i.as_i128() as f64),
-        _ => None,
-    }
+fn field<A: core::alloc::Allocator>(v: &Value<A>, key: &str) -> Result<usize, GltfIoError> {
+    index(v.get(key).ok_or(GltfIoError::UnsupportedAccessor)?)
 }
 
-fn val_str<A: core::alloc::Allocator>(v: &Value<A>) -> Option<&str> {
-    match v {
-        Value::Text(s) => Some(s.as_str()),
-        _ => None,
+fn transform<A: core::alloc::Allocator, const N: usize>(
+    node: &Value<A>, key: &str, mut values: [f64; N],
+) -> Result<[f64; N], GltfIoError> {
+    if let Some(value) = node.get(key) {
+        let arr = value.as_list().ok_or(GltfIoError::UnsupportedAccessor)?;
+        if arr.len() != N {
+            return Err(GltfIoError::UnsupportedAccessor);
+        }
+        for (dst, src) in values.iter_mut().zip(arr) {
+            *dst = src.as_f64().ok_or(GltfIoError::UnsupportedAccessor)?;
+        }
     }
+    Ok(values)
 }
 
-fn val_map_get<'v, A: core::alloc::Allocator>(v: &'v Value<A>, key: &str) -> Option<&'v Value<A>> {
-    match v {
-        Value::Map(m) => m.get(key),
-        _ => None,
+fn weights(mut values: [f32; 4]) -> Result<[f32; 4], GltfIoError> {
+    let mut sum = 0.0_f64;
+    for w in values {
+        if !w.is_finite() || w < 0.0 {
+            return Err(GltfIoError::UnsupportedAccessor);
+        }
+        sum += f64::from(w);
     }
+    if sum == 0.0 {
+        return Err(GltfIoError::UnsupportedAccessor);
+    }
+    for w in &mut values {
+        *w = (f64::from(*w) / sum) as f32;
+    }
+    Ok(values)
 }
 
-fn val_array<'v, A: core::alloc::Allocator>(v: &'v Value<A>) -> Option<&'v [Value<A>]> {
-    match v {
-        Value::List(items) => Some(items.as_slice()),
-        _ => None,
+// Mark each parent chain once, even when joints are listed in reverse order.
+fn check_forest(parents: &[u32], scratch: Alloc<'_>) -> Result<(), GltfIoError> {
+    let mut marks = Vec::new_in(scratch);
+    for &p in parents {
+        if p != u32::MAX && p as usize >= parents.len() {
+            return Err(GltfIoError::OutOfBounds);
+        }
+        push(&mut marks, usize::MAX)?;
     }
+    for start in 0..parents.len() {
+        let mut node = start;
+        while marks[node] == usize::MAX {
+            marks[node] = start;
+            let p = parents[node];
+            if p == u32::MAX {
+                break;
+            }
+            node = p as usize;
+            if marks[node] == start {
+                return Err(GltfIoError::UnsupportedAccessor);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_joint(joint: &JointDef<'_>) -> Result<(), GltfIoError> {
+    let norm2 = joint.rotation.iter().fold(0.0, |s, &x| s + x * x);
+    if !norm2.is_finite() || (norm2 - 1.0).abs() > 1e-3
+        || joint.translation.iter().chain(joint.scale.iter()).any(|&v| !(v as f32).is_finite())
+        || joint.inverse_bind.iter().any(|v| !v.is_finite())
+    {
+        return Err(GltfIoError::UnsupportedAccessor);
+    }
+    Ok(())
 }
 
 struct AccessorSlice<'a> {
@@ -191,13 +234,13 @@ fn resolve_accessor<'a, A: core::alloc::Allocator>(
     bin: &'a [u8],
     acc_idx: usize,
 ) -> Result<AccessorSlice<'a>, GltfIoError> {
-    let accessors = val_map_get(root, "accessors").and_then(val_array).ok_or(GltfIoError::UnsupportedAccessor)?;
+    let accessors = root.get("accessors").and_then(Value::as_list).ok_or(GltfIoError::UnsupportedAccessor)?;
     let acc = accessors.get(acc_idx).ok_or(GltfIoError::OutOfBounds)?;
-    let bv_idx = val_map_get(acc, "bufferView").and_then(val_u64).ok_or(GltfIoError::UnsupportedAccessor)? as usize;
-    let count = val_map_get(acc, "count").and_then(val_u64).ok_or(GltfIoError::UnsupportedAccessor)? as usize;
-    let component_type = val_map_get(acc, "componentType").and_then(val_u64).ok_or(GltfIoError::UnsupportedAccessor)?;
-    let acc_off = val_map_get(acc, "byteOffset").and_then(val_u64).unwrap_or(0) as usize;
-    let typ = val_map_get(acc, "type").and_then(val_str).ok_or(GltfIoError::UnsupportedAccessor)?;
+    let bv_idx = field(acc, "bufferView")?;
+    let count = field(acc, "count")?;
+    let component_type = acc.get("componentType").and_then(Value::as_u64).ok_or(GltfIoError::UnsupportedAccessor)?;
+    let acc_off = acc.get("byteOffset").map(index).transpose()?.unwrap_or(0);
+    let typ = acc.get("type").and_then(Value::as_str).ok_or(GltfIoError::UnsupportedAccessor)?;
     let components = match typ {
         "SCALAR" => 1,
         "VEC2" => 2,
@@ -213,12 +256,28 @@ fn resolve_accessor<'a, A: core::alloc::Allocator>(
         _ => return Err(GltfIoError::UnsupportedAccessor),
     };
 
-    let bvs = val_map_get(root, "bufferViews").and_then(val_array).ok_or(GltfIoError::UnsupportedAccessor)?;
+    let bvs = root.get("bufferViews").and_then(Value::as_list).ok_or(GltfIoError::UnsupportedAccessor)?;
     let bv = bvs.get(bv_idx).ok_or(GltfIoError::OutOfBounds)?;
-    let bv_off = val_map_get(bv, "byteOffset").and_then(val_u64).unwrap_or(0) as usize;
-    let bv_len = val_map_get(bv, "byteLength").and_then(val_u64).ok_or(GltfIoError::UnsupportedAccessor)? as usize;
-    let stride = val_map_get(bv, "byteStride").and_then(val_u64).unwrap_or((components * comp_bytes) as u64) as usize;
+    let bv_off = bv.get("byteOffset").map(index).transpose()?.unwrap_or(0);
+    let bv_len = field(bv, "byteLength")?;
+    let stride = match bv.get("byteStride") {
+        Some(value) => {
+            let stride = index(value)?;
+            if !(4..=252).contains(&stride) || stride % 4 != 0 {
+                return Err(GltfIoError::UnsupportedAccessor);
+            }
+            stride
+        }
+        None => components * comp_bytes,
+    };
+    if field(bv, "buffer")? != 0 || acc.get("sparse").is_some() {
+        return Err(GltfIoError::UnsupportedAccessor);
+    }
 
+    let buffer = root.get("buffers").and_then(Value::as_list).and_then(|b| b.first())
+        .ok_or(GltfIoError::UnsupportedAccessor)?;
+    let declared = field(buffer, "byteLength")?;
+    let bin = bin.get(..declared).ok_or(GltfIoError::OutOfBounds)?;
     let data = bin.get(bv_off..).and_then(|b| b.get(..bv_len)).and_then(|b| b.get(acc_off..))
         .ok_or(GltfIoError::OutOfBounds)?;
     let element_bytes = components * comp_bytes;
@@ -231,7 +290,7 @@ fn resolve_accessor<'a, A: core::alloc::Allocator>(
 
 fn parse_glb_chunks(glb_bytes: &[u8]) -> Result<(&[u8], &[u8]), GltfIoError> {
     if glb_bytes.len() < 12 || !glb_bytes.starts_with(b"glTF") || read_u32_le(glb_bytes, 4)? != 2
-        || usize::try_from(read_u32_le(glb_bytes, 8)?).ok() != Some(glb_bytes.len()) {
+        || usize::try_from(read_u32_le(glb_bytes, 8)?).map_err(|_| GltfIoError::BadHeader)? != glb_bytes.len() {
         return Err(GltfIoError::BadHeader);
     }
     let mut off = 12usize;
@@ -243,9 +302,14 @@ fn parse_glb_chunks(glb_bytes: &[u8]) -> Result<(&[u8], &[u8]), GltfIoError> {
         let typ = &header[4..];
         off += header.len();
         let chunk = glb_bytes[off..].get(..len).ok_or(GltfIoError::OutOfBounds)?;
+        if len % 4 != 0 || (json_chunk.is_none() && typ != b"JSON") {
+            return Err(GltfIoError::BadHeader);
+        }
         if typ == b"JSON" {
+            if json_chunk.is_some() { return Err(GltfIoError::BadHeader); }
             json_chunk = Some(chunk);
         } else if typ == b"BIN\0" {
+            if bin_chunk.is_some() { return Err(GltfIoError::BadHeader); }
             bin_chunk = Some(chunk);
         }
         off += len;
@@ -255,8 +319,29 @@ fn parse_glb_chunks(glb_bytes: &[u8]) -> Result<(&[u8], &[u8]), GltfIoError> {
     Ok((json_bytes, bin))
 }
 
+type VertexKey = (usize, Option<usize>, Option<usize>);
+
+fn vertex_key<A: core::alloc::Allocator>(prim: &Value<A>) -> Result<VertexKey, GltfIoError> {
+    let attrs = prim.get("attributes").ok_or(GltfIoError::UnsupportedAccessor)?;
+    let joints = attrs.get("JOINTS_0").map(index).transpose()?;
+    let weights = attrs.get("WEIGHTS_0").map(index).transpose()?;
+    if joints.is_some() != weights.is_some() {
+        return Err(GltfIoError::UnsupportedAccessor);
+    }
+    Ok((field(attrs, "POSITION")?, joints, weights))
+}
+
+fn charge_geometry(remaining: &mut u64, count: usize, bytes: usize) -> Result<(), GltfIoError> {
+    let used = (count as u64).checked_mul(bytes as u64).ok_or(GltfIoError::OutOfBounds)?;
+    *remaining = remaining.checked_sub(used).ok_or(GltfIoError::OutOfBounds)?;
+    Ok(())
+}
+
 /// Parse a binary `.glb` file in memory, extracting mesh `mesh_index` (or all meshes if
 /// `mesh_index == None`) along with `skins[0]` skeleton hierarchy & weights if present.
+/// Limit decoded vertex, skin attribute and triangle payloads together to eight times
+/// the BIN chunk size. Even byte indices grow only fourfold without aliasing. Excessive
+/// reuse of overlapping views or index streams returns `OutOfBounds` before expansion.
 pub fn read_glb_skeleton_mesh<'a>(
     glb_bytes: &[u8],
     mesh_index: Option<usize>,
@@ -267,7 +352,7 @@ pub fn read_glb_skeleton_mesh<'a>(
     let json_str = core::str::from_utf8(json_bytes).map_err(|_| GltfIoError::JsonParse)?;
     let root = blaze_json::read_in(json_str.as_bytes(), blaze_json::Limits::SHIPPED, scratch).map_err(|_| GltfIoError::JsonParse)?;
 
-    let meshes = val_map_get(&root, "meshes").and_then(val_array).ok_or(GltfIoError::MissingMesh { index: 0 })?;
+    let meshes = root.get("meshes").and_then(Value::as_list).ok_or(GltfIoError::MissingMesh { index: 0 })?;
 
     let mut positions = Vec::new_in(alloc);
     let mut triangles = Vec::new_in(alloc);
@@ -284,91 +369,111 @@ pub fn read_glb_skeleton_mesh<'a>(
         None => 0..meshes.len(),
     };
 
+    // The GLB chunk length is encoded as u32, so the byte budget fits u64.
+    let mut remaining = (bin.len() as u64) * 8;
+    let mut blocks: Vec<(VertexKey, Option<u32>), Alloc<'_>> = Vec::new_in(scratch);
     for mi in mesh_range {
         let m = &meshes[mi];
-        let prims = val_map_get(m, "primitives").and_then(val_array).ok_or(GltfIoError::MissingMesh { index: mi })?;
+        let prims = m.get("primitives").and_then(Value::as_list).ok_or(GltfIoError::MissingMesh { index: mi })?;
+        // Index full stream identities, keeping first-use vertex and triangle order.
+        // Equal keys always resolve to the same slot, including alternating skins.
+        blocks.clear();
         for prim in prims {
-            let attrs = val_map_get(prim, "attributes").ok_or(GltfIoError::UnsupportedAccessor)?;
-            let pos_idx = val_map_get(attrs, "POSITION").and_then(val_u64).ok_or(GltfIoError::UnsupportedAccessor)? as usize;
+            push(&mut blocks, (vertex_key(prim)?, None))?;
+        }
+        blocks.sort_unstable_by_key(|entry| entry.0);
+        for prim in prims {
+            if prim.get("mode").map(index).transpose()?.unwrap_or(4) != 4 {
+                return Err(GltfIoError::UnsupportedAccessor);
+            }
+            let key = vertex_key(prim)?;
+            let (pos_idx, joints_attribute, weights_attribute) = key;
             let pos_acc = resolve_accessor(&root, bin, pos_idx)?;
             if pos_acc.component_type != 5126 || pos_acc.components != 3 {
                 return Err(GltfIoError::UnsupportedAccessor);
             }
-            let base_vert = u32::try_from(positions.len()).map_err(|_| GltfIoError::OutOfBounds)?;
             let vertex_count = u32::try_from(pos_acc.count).map_err(|_| GltfIoError::OutOfBounds)?;
-            base_vert.checked_add(vertex_count).ok_or(GltfIoError::OutOfBounds)?;
-            for i in 0..pos_acc.count {
-                let o = i * pos_acc.stride;
-                let x = read_f32_le(pos_acc.data, o)? as f64;
-                let y = read_f32_le(pos_acc.data, o + 4)? as f64;
-                let z = read_f32_le(pos_acc.data, o + 8)? as f64;
-                push(&mut positions, Vec3::new(x, y, z))?;
-            }
-
-            let joints_attribute = val_map_get(attrs, "JOINTS_0");
-            let weights_attribute = val_map_get(attrs, "WEIGHTS_0");
-            if joints_attribute.is_some() != weights_attribute.is_some() {
-                return Err(GltfIoError::UnsupportedAccessor);
-            }
-            if let (Some(joints_attribute), Some(weights_attribute)) = (joints_attribute, weights_attribute) {
-                let j_idx = val_u64(joints_attribute).ok_or(GltfIoError::UnsupportedAccessor)?;
-                let w_idx = val_u64(weights_attribute).ok_or(GltfIoError::UnsupportedAccessor)?;
-                let j_acc = resolve_accessor(&root, bin, j_idx as usize)?;
-                let w_acc = resolve_accessor(&root, bin, w_idx as usize)?;
-                if j_acc.components != 4 || w_acc.components != 4
-                    || j_acc.count != pos_acc.count || w_acc.count != pos_acc.count {
-                    return Err(GltfIoError::UnsupportedAccessor);
+            let slot = blocks.partition_point(|entry| entry.0 < key);
+            let block = blocks.get_mut(slot).ok_or(GltfIoError::OutOfBounds)?;
+            let base_vert = if let Some(base) = block.1 {
+                base
+            } else {
+                let mut width = core::mem::size_of::<Vec3>();
+                if joints_attribute.is_some() {
+                    width += core::mem::size_of::<[u16; 4]>() + core::mem::size_of::<[f32; 4]>();
                 }
+                charge_geometry(&mut remaining, pos_acc.count, width)?;
+                let base_vert = u32::try_from(positions.len()).map_err(|_| GltfIoError::OutOfBounds)?;
+                base_vert.checked_add(vertex_count).ok_or(GltfIoError::OutOfBounds)?;
                 for i in 0..pos_acc.count {
-                    let jo = i * j_acc.stride;
-                    let jv = match j_acc.component_type {
-                        5121 => [
-                            j_acc.data[jo] as u16,
-                            j_acc.data[jo + 1] as u16,
-                            j_acc.data[jo + 2] as u16,
-                            j_acc.data[jo + 3] as u16,
-                        ],
-                        5123 => [
-                            read_u16_le(j_acc.data, jo)?,
-                            read_u16_le(j_acc.data, jo + 2)?,
-                            read_u16_le(j_acc.data, jo + 4)?,
-                            read_u16_le(j_acc.data, jo + 6)?,
-                        ],
-                        _ => return Err(GltfIoError::UnsupportedAccessor),
-                    };
-                    let wo = i * w_acc.stride;
-                    let wv = match w_acc.component_type {
-                        5126 => [
-                            read_f32_le(w_acc.data, wo)?,
-                            read_f32_le(w_acc.data, wo + 4)?,
-                            read_f32_le(w_acc.data, wo + 8)?,
-                            read_f32_le(w_acc.data, wo + 12)?,
-                        ],
-                        5121 => [
-                            w_acc.data[wo] as f32 / 255.0,
-                            w_acc.data[wo + 1] as f32 / 255.0,
-                            w_acc.data[wo + 2] as f32 / 255.0,
-                            w_acc.data[wo + 3] as f32 / 255.0,
-                        ],
-                        5123 => [
-                            read_u16_le(w_acc.data, wo)? as f32 / 65535.0,
-                            read_u16_le(w_acc.data, wo + 2)? as f32 / 65535.0,
-                            read_u16_le(w_acc.data, wo + 4)? as f32 / 65535.0,
-                            read_u16_le(w_acc.data, wo + 6)? as f32 / 65535.0,
-                        ],
-                        _ => return Err(GltfIoError::UnsupportedAccessor),
-                    };
-                    push(&mut joints_0, jv)?;
-                    push(&mut weights_0, wv)?;
+                    let o = i * pos_acc.stride;
+                    let x = read_f32_le(pos_acc.data, o)? as f64;
+                    let y = read_f32_le(pos_acc.data, o + 4)? as f64;
+                    let z = read_f32_le(pos_acc.data, o + 8)? as f64;
+                    push(&mut positions, Vec3::new(x, y, z))?;
                 }
-            }
 
-            if let Some(ind_idx) = val_map_get(prim, "indices").and_then(val_u64) {
-                let i_acc = resolve_accessor(&root, bin, ind_idx as usize)?;
-                if i_acc.components != 1 {
+                if let (Some(j_idx), Some(w_idx)) = (joints_attribute, weights_attribute) {
+                    let j_acc = resolve_accessor(&root, bin, j_idx)?;
+                    let w_acc = resolve_accessor(&root, bin, w_idx)?;
+                    if j_acc.components != 4 || w_acc.components != 4
+                        || j_acc.count != pos_acc.count || w_acc.count != pos_acc.count {
+                        return Err(GltfIoError::UnsupportedAccessor);
+                    }
+                    for i in 0..pos_acc.count {
+                        let jo = i * j_acc.stride;
+                        let jv = match j_acc.component_type {
+                            5121 => [
+                                j_acc.data[jo] as u16,
+                                j_acc.data[jo + 1] as u16,
+                                j_acc.data[jo + 2] as u16,
+                                j_acc.data[jo + 3] as u16,
+                            ],
+                            5123 => [
+                                read_u16_le(j_acc.data, jo)?,
+                                read_u16_le(j_acc.data, jo + 2)?,
+                                read_u16_le(j_acc.data, jo + 4)?,
+                                read_u16_le(j_acc.data, jo + 6)?,
+                            ],
+                            _ => return Err(GltfIoError::UnsupportedAccessor),
+                        };
+                        let wo = i * w_acc.stride;
+                        let wv = match w_acc.component_type {
+                            5126 => [
+                                read_f32_le(w_acc.data, wo)?,
+                                read_f32_le(w_acc.data, wo + 4)?,
+                                read_f32_le(w_acc.data, wo + 8)?,
+                                read_f32_le(w_acc.data, wo + 12)?,
+                            ],
+                            5121 => [
+                                w_acc.data[wo] as f32 / 255.0,
+                                w_acc.data[wo + 1] as f32 / 255.0,
+                                w_acc.data[wo + 2] as f32 / 255.0,
+                                w_acc.data[wo + 3] as f32 / 255.0,
+                            ],
+                            5123 => [
+                                read_u16_le(w_acc.data, wo)? as f32 / 65535.0,
+                                read_u16_le(w_acc.data, wo + 2)? as f32 / 65535.0,
+                                read_u16_le(w_acc.data, wo + 4)? as f32 / 65535.0,
+                                read_u16_le(w_acc.data, wo + 6)? as f32 / 65535.0,
+                            ],
+                            _ => return Err(GltfIoError::UnsupportedAccessor),
+                        };
+                        push(&mut joints_0, jv)?;
+                        push(&mut weights_0, weights(wv)?)?;
+                    }
+                }
+                block.1 = Some(base_vert);
+                base_vert
+            };
+
+            if let Some(ind_idx) = prim.get("indices").map(index).transpose()? {
+                let i_acc = resolve_accessor(&root, bin, ind_idx)?;
+                if i_acc.components != 1 || i_acc.count % 3 != 0 {
                     return Err(GltfIoError::UnsupportedAccessor);
                 }
                 let n_tris = i_acc.count / 3;
+                charge_geometry(&mut remaining, n_tris, core::mem::size_of::<[u32; 3]>())?;
                 for t in 0..n_tris {
                     let mut tri = [0u32; 3];
                     for c in 0..3 {
@@ -387,7 +492,11 @@ pub fn read_glb_skeleton_mesh<'a>(
                     push(&mut triangles, tri)?;
                 }
             } else {
+                if pos_acc.count % 3 != 0 {
+                    return Err(GltfIoError::UnsupportedAccessor);
+                }
                 let n_tris = pos_acc.count / 3;
+                charge_geometry(&mut remaining, n_tris, core::mem::size_of::<[u32; 3]>())?;
                 for t in 0..n_tris {
                     push(
                         &mut triangles,
@@ -400,97 +509,93 @@ pub fn read_glb_skeleton_mesh<'a>(
 
     // Parse skeleton `skins[0]` + `nodes` if present.
     let mut joints = Vec::new_in(alloc);
-    if let (Some(skins), Some(nodes)) = (
-        val_map_get(&root, "skins").and_then(val_array),
-        val_map_get(&root, "nodes").and_then(val_array),
-    ) {
-        if let Some(skin0) = skins.first() {
-            if let Some(joint_nodes) = val_map_get(skin0, "joints").and_then(val_array) {
-                // Build node_index -> joint_index map.
-                let mut node_to_joint = Vec::new_in(scratch);
-                for _ in 0..nodes.len() {
-                    push(&mut node_to_joint, u32::MAX)?;
-                }
-                for (ji, jv) in joint_nodes.iter().enumerate() {
-                    if let Some(ni) = val_u64(jv) {
-                        if (ni as usize) < node_to_joint.len() {
-                            node_to_joint[ni as usize] = ji as u32;
-                        }
-                    }
-                }
-                // Build child -> parent map from node.children arrays.
-                let mut node_parent = Vec::new_in(scratch);
-                for _ in 0..nodes.len() {
-                    push(&mut node_parent, u32::MAX)?;
-                }
-                for (ni, node) in nodes.iter().enumerate() {
-                    if let Some(children) = val_map_get(node, "children").and_then(val_array) {
-                        for ch in children {
-                            if let Some(ci) = val_u64(ch) {
-                                if (ci as usize) < node_parent.len() {
-                                    node_parent[ci as usize] = ni as u32;
-                                }
-                            }
-                        }
-                    }
-                }
-                // Parse inverseBindMatrices if present.
-                let ibm_acc = val_map_get(skin0, "inverseBindMatrices")
-                    .and_then(val_u64)
-                    .map(|idx| resolve_accessor(&root, bin, idx as usize))
-                    .transpose()?;
-                if let Some(acc) = &ibm_acc {
-                    if acc.components != 16 || acc.component_type != 5126 || acc.count < joint_nodes.len() {
+    if positions.is_empty() {
+        return Err(GltfIoError::MissingMesh { index: mesh_index.unwrap_or(0) });
+    }
+    if let Some(skins) = root.get("skins") {
+        let skin0 = skins.as_list().and_then(|a| a.first()).ok_or(GltfIoError::UnsupportedAccessor)?;
+        let nodes = root.get("nodes").and_then(Value::as_list).ok_or(GltfIoError::UnsupportedAccessor)?;
+        let joint_nodes = skin0.get("joints").and_then(Value::as_list).ok_or(GltfIoError::UnsupportedAccessor)?;
+        if joint_nodes.is_empty() || joint_nodes.len() > 65536 || nodes.len() >= u32::MAX as usize {
+            return Err(GltfIoError::OutOfBounds);
+        }
+        // Build node_index -> joint_index map.
+        let mut node_to_joint = Vec::new_in(scratch);
+        for _ in 0..nodes.len() {
+            push(&mut node_to_joint, u32::MAX)?;
+        }
+        for (ji, jv) in joint_nodes.iter().enumerate() {
+            let slot = node_to_joint.get_mut(index(jv)?).ok_or(GltfIoError::OutOfBounds)?;
+            if *slot != u32::MAX {
+                return Err(GltfIoError::UnsupportedAccessor);
+            }
+            *slot = ji as u32;
+        }
+        // Build child -> parent map from node.children arrays.
+        let mut node_parent = Vec::new_in(scratch);
+        for _ in 0..nodes.len() {
+            push(&mut node_parent, u32::MAX)?;
+        }
+        for (ni, node) in nodes.iter().enumerate() {
+            if let Some(children) = node.get("children") {
+                for ch in children.as_list().ok_or(GltfIoError::UnsupportedAccessor)? {
+                    let slot = node_parent.get_mut(index(ch)?).ok_or(GltfIoError::OutOfBounds)?;
+                    if *slot != u32::MAX {
                         return Err(GltfIoError::UnsupportedAccessor);
                     }
-                }
-
-                for (ji, jv) in joint_nodes.iter().enumerate() {
-                    let ni = val_u64(jv).ok_or(GltfIoError::UnsupportedAccessor)? as usize;
-                    let node = nodes.get(ni).ok_or(GltfIoError::OutOfBounds)?;
-                    let name_str = val_map_get(node, "name").and_then(val_str).unwrap_or("joint");
-                    let mut name = Vec::new_in(alloc);
-                    for &b in name_str.as_bytes() {
-                        push(&mut name, b)?;
-                    }
-                    let mut translation = [0.0, 0.0, 0.0];
-                    if let Some(arr) = val_map_get(node, "translation").and_then(val_array) {
-                        for k in 0..3.min(arr.len()) {
-                            translation[k] = val_f64(&arr[k]).unwrap_or(0.0);
-                        }
-                    }
-                    let mut rotation = [0.0, 0.0, 0.0, 1.0];
-                    if let Some(arr) = val_map_get(node, "rotation").and_then(val_array) {
-                        for k in 0..4.min(arr.len()) {
-                            rotation[k] = val_f64(&arr[k]).unwrap_or(if k == 3 { 1.0 } else { 0.0 });
-                        }
-                    }
-                    let mut scale = [1.0, 1.0, 1.0];
-                    if let Some(arr) = val_map_get(node, "scale").and_then(val_array) {
-                        for k in 0..3.min(arr.len()) {
-                            scale[k] = val_f64(&arr[k]).unwrap_or(1.0);
-                        }
-                    }
-                    let mut inverse_bind = [
-                        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-                    ];
-                    if let Some(ref acc) = ibm_acc {
-                        if ji < acc.count {
-                            let o = ji * acc.stride;
-                            for k in 0..16 {
-                                inverse_bind[k] = read_f32_le(acc.data, o + k * 4)?;
-                            }
-                        }
-                    }
-                    let pnode = node_parent[ni];
-                    let parent = if pnode != u32::MAX && node_to_joint[pnode as usize] != u32::MAX {
-                        Some(node_to_joint[pnode as usize])
-                    } else {
-                        None
-                    };
-                    push(&mut joints, JointDef { name, parent, translation, rotation, scale, inverse_bind })?;
+                    *slot = ni as u32;
                 }
             }
+        }
+        check_forest(&node_parent, scratch)?;
+        // Parse inverseBindMatrices if present.
+        let ibm_acc = skin0.get("inverseBindMatrices")
+            .map(index).transpose()?
+            .map(|idx| resolve_accessor(&root, bin, idx))
+            .transpose()?;
+        if let Some(acc) = &ibm_acc {
+            if acc.components != 16 || acc.component_type != 5126 || acc.count < joint_nodes.len() {
+                return Err(GltfIoError::UnsupportedAccessor);
+            }
+        }
+
+        for (ji, jv) in joint_nodes.iter().enumerate() {
+            let ni = index(jv)?;
+            let node = nodes.get(ni).ok_or(GltfIoError::OutOfBounds)?;
+            let name_str = match node.get("name") {
+                Some(v) => v.as_str().ok_or(GltfIoError::UnsupportedAccessor)?,
+                None => "joint",
+            };
+            let mut name = Vec::new_in(alloc);
+            for &b in name_str.as_bytes() {
+                push(&mut name, b)?;
+            }
+            if node.as_map().is_none() || node.get("matrix").is_some() {
+                return Err(GltfIoError::UnsupportedAccessor);
+            }
+            let translation = transform(node, "translation", [0.0; 3])?;
+            let rotation = transform(node, "rotation", [0.0, 0.0, 0.0, 1.0])?;
+            let scale = transform(node, "scale", [1.0; 3])?;
+            let mut inverse_bind = [
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ];
+            if let Some(ref acc) = ibm_acc {
+                if ji < acc.count {
+                    let o = ji * acc.stride;
+                    for k in 0..16 {
+                        inverse_bind[k] = read_f32_le(acc.data, o + k * 4)?;
+                    }
+                }
+            }
+            let pnode = node_parent[ni];
+            let parent = if pnode != u32::MAX && node_to_joint[pnode as usize] != u32::MAX {
+                Some(node_to_joint[pnode as usize])
+            } else {
+                None
+            };
+            let joint = JointDef { name, parent, translation, rotation, scale, inverse_bind };
+            check_joint(&joint)?;
+            push(&mut joints, joint)?;
         }
     }
 
@@ -517,30 +622,35 @@ pub fn read_glb_panel_metadata<'a>(
     let mut panels = Vec::new_in(alloc);
     let mut tri_panel = Vec::new_in(alloc);
 
-    let meshes = val_map_get(&root, "meshes").and_then(val_array).ok_or(GltfIoError::MissingMesh { index: 0 })?;
+    let meshes = root.get("meshes").and_then(Value::as_list).ok_or(GltfIoError::MissingMesh { index: 0 })?;
     let mesh0 = meshes.first().ok_or(GltfIoError::MissingMesh { index: 0 })?;
-    let Some(extras) = val_map_get(mesh0, "extras") else {
+    let Some(extras) = mesh0.get("extras") else {
         return Ok(LoadedPanelMap { panels, tri_panel });
     };
-    let Some(bp) = val_map_get(extras, "blaze_panels") else {
+    let Some(bp) = extras.get("blaze_panels") else {
         return Ok(LoadedPanelMap { panels, tri_panel });
     };
 
-    if let Some(panel_list) = val_map_get(bp, "panels").and_then(val_array) {
+    {
+        let panel_list = bp.get("panels").and_then(Value::as_list).ok_or(GltfIoError::UnsupportedAccessor)?;
         for entry in panel_list {
-            let id = val_map_get(entry, "id").and_then(val_u64).ok_or(GltfIoError::UnsupportedAccessor)? as u16;
-            let name_str = val_map_get(entry, "name").and_then(val_str).ok_or(GltfIoError::UnsupportedAccessor)?;
-            let kind_str = val_map_get(entry, "kind").and_then(val_str).ok_or(GltfIoError::UnsupportedAccessor)?;
+            let id = u16::try_from(field(entry, "id")?).map_err(|_| GltfIoError::OutOfBounds)?;
+            let name_str = entry.get("name").and_then(Value::as_str).ok_or(GltfIoError::UnsupportedAccessor)?;
+            if usize::from(id) != panels.len() {
+                return Err(GltfIoError::OutOfBounds);
+            }
+            let kind_str = entry.get("kind").and_then(Value::as_str).ok_or(GltfIoError::UnsupportedAccessor)?;
             let kind = PanelKind::from_str(kind_str).ok_or(GltfIoError::UnsupportedAccessor)?;
-            let layer = val_map_get(entry, "layer").and_then(val_u64).ok_or(GltfIoError::UnsupportedAccessor)? as u8;
-            let fabric_idx = val_map_get(entry, "material").and_then(val_u64).ok_or(GltfIoError::UnsupportedAccessor)? as u16;
+            let layer = u8::try_from(field(entry, "layer")?).map_err(|_| GltfIoError::OutOfBounds)?;
+            let fabric_idx = u16::try_from(field(entry, "material")?).map_err(|_| GltfIoError::OutOfBounds)?;
 
             let mut name = Vec::new_in(alloc);
             for &b in name_str.as_bytes() {
                 push(&mut name, b)?;
             }
-            let host_panel = match val_map_get(entry, "host_panel").and_then(val_str) {
-                Some(hs) => {
+            let host_panel = match entry.get("host_panel") {
+                Some(value) => {
+                    let hs = value.as_str().ok_or(GltfIoError::UnsupportedAccessor)?;
                     let mut hv = Vec::new_in(alloc);
                     for &b in hs.as_bytes() {
                         push(&mut hv, b)?;
@@ -553,14 +663,31 @@ pub fn read_glb_panel_metadata<'a>(
         }
     }
 
-    if let Some(acc_idx) = val_map_get(bp, "tri_panel_accessor").and_then(val_u64) {
-        let acc = resolve_accessor(&root, bin, acc_idx as usize)?;
-        if acc.components != 1 || acc.component_type != 5123 {
+    {
+        let acc_idx = field(bp, "tri_panel_accessor")?;
+        let mut expected = 0usize;
+        let prims = mesh0.get("primitives").and_then(Value::as_list).ok_or(GltfIoError::UnsupportedAccessor)?;
+        for prim in prims {
+            let idx = match prim.get("indices") {
+                Some(v) => index(v)?,
+                None => field(prim.get("attributes").ok_or(GltfIoError::UnsupportedAccessor)?, "POSITION")?,
+            };
+            let count = resolve_accessor(&root, bin, idx)?.count;
+            if count % 3 != 0 || prim.get("mode").map(index).transpose()?.unwrap_or(4) != 4 {
+                return Err(GltfIoError::UnsupportedAccessor);
+            }
+            expected = expected.checked_add(count / 3).ok_or(GltfIoError::OutOfBounds)?;
+        }
+        let acc = resolve_accessor(&root, bin, acc_idx)?;
+        if acc.count != expected || acc.components != 1 || acc.component_type != 5123 {
             return Err(GltfIoError::UnsupportedAccessor);
         }
         for i in 0..acc.count {
             let o = i * acc.stride;
             let pid = read_u16_le(acc.data, o)?;
+            if usize::from(pid) >= panels.len() {
+                return Err(GltfIoError::OutOfBounds);
+            }
             push(&mut tri_panel, pid)?;
         }
     }
@@ -591,12 +718,22 @@ impl BytePut<'_> {
     }
     fn q(&mut self, text: &str) {
         self.s("\"");
-        for b in text.bytes() {
+        for ch in text.chars() {
+            if !ch.is_ascii() {
+                self.s(ch.encode_utf8(&mut [0; 4]));
+                continue;
+            }
+            let b = ch as u8;
             match b {
                 b'"' => self.s("\\\""),
                 b'\\' => self.s("\\\\"),
-                0x20..=0x7E => self.put_byte(b),
-                _ => self.s("_"),
+                0..=31 => {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    self.s("\\u00");
+                    self.put_byte(HEX[usize::from(b >> 4)]);
+                    self.put_byte(HEX[usize::from(b & 15)]);
+                }
+                0x20..=0xff => self.put_byte(b),
             }
         }
         self.s("\"");
@@ -628,7 +765,6 @@ pub struct MorphTarget<'a> {
 /// garment mesh, `POSITION`, `NORMAL`, `TEXCOORD_0`, `COLOR_0` (normalized RGBA8 cloth intelligence),
 /// `JOINTS_0`, `WEIGHTS_0`, optional pose-space morph `targets` (`rifle_aim`, `crouch`), one
 /// primitive per fabric material role, and the complete skeleton hierarchy + `inverseBindMatrices`.
-#[allow(clippy::too_many_arguments)]
 pub fn write_skinned_glb_with_morphs<'a>(
     mesh: &GarmentMesh<'_>,
     fabrics: &[Fabric],
@@ -645,6 +781,38 @@ pub fn write_skinned_glb_with_morphs<'a>(
     let has_rest_pos = mesh.rest_pos_m.len() == n_verts && n_verts > 0;
     let has_panels = !mesh.panels.is_empty() && mesh.tri_panel.len() == mesh.triangles.len();
 
+    if n_verts == 0 || n_verts > u32::MAX as usize || mesh.triangles.is_empty()
+        || mesh.normals.len() != n_verts || mesh.uvs.len() != n_verts
+        || (!mesh.colors.is_empty() && !has_color) || (!mesh.rest_pos_m.is_empty() && !has_rest_pos)
+        || mesh.tri_fabric.len() != mesh.triangles.len()
+        || (!has_panels && (!mesh.panels.is_empty() || !mesh.tri_panel.is_empty()))
+        || mesh.panels.iter().enumerate().any(|(i, p)| usize::from(p.id) != i || usize::from(p.fabric_idx) >= fabrics.len())
+        || mesh.tri_panel.iter().any(|&p| usize::from(p) >= mesh.panels.len())
+        || mesh.triangles.iter().flatten().any(|&v| v as usize >= n_verts)
+        || (!has_skin && (!joints.is_empty() || !skin_joints.is_empty() || !skin_weights.is_empty()))
+        || joints.len() > 65536
+    {
+        return Err(GltfIoError::OutOfBounds);
+    }
+    let mut parents = Vec::new_in(scratch);
+    let mut first_child = Vec::new_in(scratch);
+    let mut sibling = Vec::new_in(scratch);
+    for joint in joints {
+        check_joint(joint)?;
+        if joint.parent == Some(u32::MAX) {
+            return Err(GltfIoError::OutOfBounds);
+        }
+        push(&mut parents, joint.parent.unwrap_or(u32::MAX))?;
+        push(&mut first_child, None)?;
+        push(&mut sibling, None)?;
+    }
+    check_forest(&parents, scratch)?;
+    for (i, joint) in joints.iter().enumerate().rev() {
+        if let Some(p) = joint.parent {
+            sibling[i] = first_child[p as usize];
+            first_child[p as usize] = Some(i);
+        }
+    }
     let mut bin = Vec::new_in(scratch);
     struct BvMeta {
         offset: usize,
@@ -671,15 +839,13 @@ pub fn write_skinned_glb_with_morphs<'a>(
         let f = [p.x as f32, p.y as f32, p.z as f32];
         for k in 0..3 {
             let v = f[k] as f64;
+            if !v.is_finite() { return Err(GltfIoError::UnsupportedAccessor); }
             if v < pmin[k] { pmin[k] = v; }
             if v > pmax[k] { pmax[k] = v; }
             push_bytes(&mut bin, &f[k].to_le_bytes())?;
         }
     }
-    if n_verts == 0 {
-        pmin = [0.0; 3];
-        pmax = [0.0; 3];
-    }
+
     let pos_len = bin.len() - pos_off;
     pad4(&mut bin, 0)?;
     let pos_bv = bvs.len();
@@ -690,8 +856,7 @@ pub fn write_skinned_glb_with_morphs<'a>(
     // 1: NORMAL (f32 VEC3)
     let nrm_off = bin.len();
     for &n in mesh.normals.iter() {
-        let len = n.length();
-        let u = if len > 1e-12 { n * (1.0 / len) } else { Vec3::new(0.0, 0.0, -1.0) };
+        let u = n.normalized().ok_or(GltfIoError::UnsupportedAccessor)?;
         for v in [u.x as f32, u.y as f32, u.z as f32] {
             push_bytes(&mut bin, &v.to_le_bytes())?;
         }
@@ -706,6 +871,9 @@ pub fn write_skinned_glb_with_morphs<'a>(
     // 2: TEXCOORD_0 (f32 VEC2)
     let uv_off = bin.len();
     for &uv in mesh.uvs.iter() {
+        if !(uv.x as f32).is_finite() || !(uv.y as f32).is_finite() {
+            return Err(GltfIoError::UnsupportedAccessor);
+        }
         push_bytes(&mut bin, &(uv.x as f32).to_le_bytes())?;
         push_bytes(&mut bin, &(uv.y as f32).to_le_bytes())?;
     }
@@ -721,6 +889,9 @@ pub fn write_skinned_glb_with_morphs<'a>(
     if has_rest_pos {
         let rp_off = bin.len();
         for &rp in mesh.rest_pos_m.iter() {
+            if !(rp.x as f32).is_finite() || !(rp.y as f32).is_finite() {
+                return Err(GltfIoError::UnsupportedAccessor);
+            }
             push_bytes(&mut bin, &(rp.x as f32).to_le_bytes())?;
             push_bytes(&mut bin, &(rp.y as f32).to_le_bytes())?;
         }
@@ -750,8 +921,8 @@ pub fn write_skinned_glb_with_morphs<'a>(
     // Optional Morph Target POSITION delta accessors (f32 VEC3 with exact min/max per glTF 2.0!)
     let mut morph_accs = Vec::new_in(scratch);
     for mt in morph_targets.iter() {
-        if mt.position_deltas.len() != n_verts || n_verts == 0 {
-            continue;
+        if mt.position_deltas.len() != n_verts {
+            return Err(GltfIoError::OutOfBounds);
         }
         let m_off = bin.len();
         let mut mmin = [f64::INFINITY; 3];
@@ -760,6 +931,7 @@ pub fn write_skinned_glb_with_morphs<'a>(
             let f = [d.x as f32, d.y as f32, d.z as f32];
             for k in 0..3 {
                 let v = f[k] as f64;
+                if !v.is_finite() { return Err(GltfIoError::UnsupportedAccessor); }
                 if v < mmin[k] { mmin[k] = v; }
                 if v > mmax[k] { mmax[k] = v; }
                 push_bytes(&mut bin, &f[k].to_le_bytes())?;
@@ -780,8 +952,12 @@ pub fn write_skinned_glb_with_morphs<'a>(
     let mut ibm_acc = None;
     if has_skin {
         let j_off = bin.len();
-        for &jv in skin_joints.iter() {
-            for idx in jv {
+        for (jv, wv) in skin_joints.iter().zip(skin_weights) {
+            for (&joint, &weight) in jv.iter().zip(wv) {
+                let idx = if weight == 0.0 { 0 } else { joint };
+                if usize::from(idx) >= joints.len() {
+                    return Err(GltfIoError::OutOfBounds);
+                }
                 push_bytes(&mut bin, &idx.to_le_bytes())?;
             }
         }
@@ -794,7 +970,7 @@ pub fn write_skinned_glb_with_morphs<'a>(
 
         let w_off = bin.len();
         for &wv in skin_weights.iter() {
-            for w in wv {
+            for w in weights(wv)? {
                 push_bytes(&mut bin, &w.to_le_bytes())?;
             }
         }
@@ -827,34 +1003,43 @@ pub fn write_skinned_glb_with_morphs<'a>(
     let mut prims = Vec::new_in(scratch);
     let mut active_fabrics = Vec::new_in(scratch);
     let mut emitted_tri_panels = Vec::new_in(scratch);
-    for (fi, _) in fabrics.iter().enumerate() {
+    // Prepend in reverse so each material retains the original triangle order.
+    let mut first_tri = Vec::new_in(scratch);
+    let mut next_tri = Vec::new_in(scratch);
+    for _ in fabrics {
+        push(&mut first_tri, None)?;
+    }
+    for _ in mesh.triangles.iter() {
+        push(&mut next_tri, None)?;
+    }
+    for (ti, &fi) in mesh.tri_fabric.iter().enumerate().rev() {
+        let head = first_tri.get_mut(usize::from(fi)).ok_or(GltfIoError::OutOfBounds)?;
+        next_tri[ti] = *head;
+        *head = Some(ti);
+    }
+    for (fi, &head) in first_tri.iter().enumerate() {
+        let Some(first) = head else { continue };
+        let mut cursor = Some(first);
         let mut count = 0usize;
-        for &tf in mesh.tri_fabric.iter() {
-            if tf as usize == fi {
-                count += 1;
-            }
-        }
-        if count == 0 {
-            continue;
-        }
         let mat_idx = active_fabrics.len();
         push(&mut active_fabrics, fi)?;
         let idx_off = bin.len();
         let use_u32 = n_verts >= 65535;
-        for (ti, &[a, b, c]) in mesh.triangles.iter().enumerate() {
-            if mesh.tri_fabric[ti] as usize == fi {
-                if use_u32 {
-                    push_bytes(&mut bin, &a.to_le_bytes())?;
-                    push_bytes(&mut bin, &b.to_le_bytes())?;
-                    push_bytes(&mut bin, &c.to_le_bytes())?;
-                } else {
-                    push_bytes(&mut bin, &(a as u16).to_le_bytes())?;
-                    push_bytes(&mut bin, &(b as u16).to_le_bytes())?;
-                    push_bytes(&mut bin, &(c as u16).to_le_bytes())?;
-                }
-                if has_panels {
-                    push(&mut emitted_tri_panels, mesh.tri_panel[ti])?;
-                }
+        while let Some(ti) = cursor {
+            let [a, b, c] = mesh.triangles[ti];
+            cursor = next_tri[ti];
+            count += 1;
+            if use_u32 {
+                push_bytes(&mut bin, &a.to_le_bytes())?;
+                push_bytes(&mut bin, &b.to_le_bytes())?;
+                push_bytes(&mut bin, &c.to_le_bytes())?;
+            } else {
+                push_bytes(&mut bin, &(a as u16).to_le_bytes())?;
+                push_bytes(&mut bin, &(b as u16).to_le_bytes())?;
+                push_bytes(&mut bin, &(c as u16).to_le_bytes())?;
+            }
+            if has_panels {
+                push(&mut emitted_tri_panels, mesh.tri_panel[ti])?;
             }
         }
         let idx_len = bin.len() - idx_off;
@@ -867,7 +1052,7 @@ pub fn write_skinned_glb_with_morphs<'a>(
             AccMeta {
                 bv: bv_i,
                 component_type: if use_u32 { 5125 } else { 5123 },
-                count: count * 3,
+                count: count.checked_mul(3).ok_or(GltfIoError::OutOfBounds)?,
                 typ: "SCALAR",
                 normalized: false,
                 min: None,
@@ -927,21 +1112,16 @@ pub fn write_skinned_glb_with_morphs<'a>(
     if has_skin {
         for (ji, jt) in joints.iter().enumerate() {
             j.s(",{\"name\":");
-            let name_s = core::str::from_utf8(&jt.name).unwrap_or("joint");
+            let name_s = core::str::from_utf8(&jt.name).map_err(|_| GltfIoError::JsonParse)?;
             j.q(name_s);
-            let mut has_ch = false;
-            for (ci, child) in joints.iter().enumerate() {
-                if child.parent == Some(ji as u32) {
-                    if !has_ch {
-                        j.s(",\"children\":[");
-                        has_ch = true;
-                    } else {
-                        j.s(",");
-                    }
+            if let Some(first) = first_child[ji] {
+                j.s(",\"children\":[");
+                let mut cursor = Some(first);
+                while let Some(ci) = cursor {
+                    if ci != first { j.s(","); }
                     j.u((ci + 1) as u64);
+                    cursor = sibling[ci];
                 }
-            }
-            if has_ch {
                 j.s("]");
             }
             j.s(",\"translation\":[");
@@ -957,7 +1137,7 @@ pub fn write_skinned_glb_with_morphs<'a>(
 
     if has_skin {
         j.s(",\"skins\":[{\"name\":\"Armature\",\"inverseBindMatrices\":");
-        j.u(ibm_acc.unwrap() as u64);
+        j.u(ibm_acc.ok_or(GltfIoError::UnsupportedAccessor)? as u64);
         j.s(",\"joints\":[");
         for ji in 0..joints.len() {
             if ji > 0 { j.s(","); }
@@ -971,6 +1151,9 @@ pub fn write_skinned_glb_with_morphs<'a>(
     for (mi, &fi) in active_fabrics.iter().enumerate() {
         if mi > 0 { j.s(","); }
         let fab = fabrics[fi];
+        if !fab.base_colour.iter().chain([&fab.roughness, &fab.metallic]).all(|v| (0.0..=1.0).contains(v)) {
+            return Err(GltfIoError::UnsupportedAccessor);
+        }
         j.s("{\"name\":");
         j.q(fab.name);
         j.s(",\"doubleSided\":true,\"pbrMetallicRoughness\":{\"baseColorFactor\":[");
@@ -1114,11 +1297,13 @@ pub fn write_skinned_glb_with_morphs<'a>(
     pad4(&mut j.buf, b' ')?;
     pad4(&mut bin, 0)?;
 
-    let total_len = 12 + 8 + j.buf.len() + 8 + bin.len();
+    let total_len = j.buf.len().checked_add(bin.len()).and_then(|n| n.checked_add(28))
+        .ok_or(GltfIoError::OutOfBounds)?;
+    let total_len = u32::try_from(total_len).map_err(|_| GltfIoError::OutOfBounds)?;
     let mut out = Vec::new_in(alloc);
     push_bytes(&mut out, b"glTF")?;
     push_bytes(&mut out, &2u32.to_le_bytes())?;
-    push_bytes(&mut out, &(total_len as u32).to_le_bytes())?;
+    push_bytes(&mut out, &total_len.to_le_bytes())?;
     push_bytes(&mut out, &(j.buf.len() as u32).to_le_bytes())?;
     push_bytes(&mut out, b"JSON")?;
     push_bytes(&mut out, &j.buf)?;

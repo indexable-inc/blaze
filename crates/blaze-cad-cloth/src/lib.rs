@@ -29,6 +29,19 @@
 
 use blaze_own::{Alloc, AllocFailure, Vec};
 
+/// Failure to allocate working storage or to validate cloth geometry and its inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClothError {
+    Allocation(AllocFailure),
+    Invalid(&'static str),
+}
+
+impl From<AllocFailure> for ClothError {
+    fn from(error: AllocFailure) -> Self {
+        Self::Allocation(error)
+    }
+}
+
 #[inline]
 fn push<T>(v: &mut Vec<T, Alloc<'_>>, x: T) -> Result<(), AllocFailure> {
     v.try_push(x).map_err(|e| e.why)

@@ -538,9 +538,7 @@ fn levels<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     }
     // A blend stays on its side of the sharp boolean (level table: "below the min or above
     // the max"), checked before anything a wrong sign would also break.
-    if let Node::Boolean { op, edge, a: na, b: nb } = *g.node(root)
-        && edge != Edge::Sharp
-    {
+    if let Node::Boolean { op, edge: Edge::Round { .. } | Edge::Chamfer { .. }, a: na, b: nb } = *g.node(root) {
         let (ta, tb) = (tape_of(&g, na, alloc())?, tape_of(&g, nb, alloc())?);
         for p in &pts {
             let f = eval_point(&tape, *p, &mut s);
@@ -738,7 +736,18 @@ fn reference<P: Planted<CadPlant>>(g: &Graph<'_, P>, id: NodeId, p: Vec3) -> Opt
             let relief = a * (k * p.x).sin() * (k * p.y).sin() * (k * p.z).sin();
             (reference(g, inner, p)? + relief) / (1.0 + a * k * 3f64.sqrt())
         }
-        _ => return None,
+        Node::Extrude { .. }
+        | Node::Revolve { .. }
+        | Node::Loft { .. }
+        | Node::GuidedLoft { .. }
+        | Node::Affine { .. }
+        | Node::Repeat { .. }
+        | Node::VariableBoolean { .. }
+        | Node::VariableOffset { .. }
+        | Node::Twist { .. }
+        | Node::Bend { .. }
+        | Node::Taper { .. }
+        | Node::Redistance { .. } => return None,
     })
 }
 

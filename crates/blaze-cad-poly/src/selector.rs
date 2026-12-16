@@ -93,6 +93,7 @@ const COS_45: f64 = 0.707_106_781_186_547_5;
 const Z_EXTREME_EPS: f64 = 1e-7;
 const DEG_TO_RAD: f64 = core::f64::consts::PI / 180.0;
 const MAX_SELECTOR_DEPTH: usize = 256;
+const MAX_SELECTOR_STEPS: usize = MAX_SELECTOR_DEPTH * MAX_SELECTOR_DEPTH;
 
 #[derive(Clone, Copy)]
 enum Binary {
@@ -116,17 +117,23 @@ enum Op<'a, S> {
 /// Both selector algebras evaluate left then right, including errors on either side.
 fn evaluate<'a, S: Copy>(
     root: &'a S,
-    expand: impl Fn(&'a S) -> Result<Expr<'a, S>, PolyError>,
+    remaining: &mut usize,
+    expand: impl Fn(&'a S, &mut usize) -> Result<Expr<'a, S>, PolyError>,
 ) -> Result<bool, PolyError> {
     let mut ops = [Op::ApplyNot; MAX_SELECTOR_DEPTH];
     let mut vals = [false; MAX_SELECTOR_DEPTH];
     ops[0] = Op::Eval(root);
     let mut op_len = 1;
     let mut val_len = 0;
+    // A shared subtree can expand exponentially despite a shallow stack.
     while op_len > 0 {
+        if *remaining == 0 {
+            return Err(PolyError::SelectorDepthExceeded);
+        }
+        *remaining -= 1;
         op_len -= 1;
         match ops[op_len] {
-            Op::Eval(sel) => match expand(sel)? {
+            Op::Eval(sel) => match expand(sel, remaining)? {
                 Expr::Value(value) => {
                     if val_len == MAX_SELECTOR_DEPTH {
                         return Err(PolyError::SelectorDepthExceeded);
@@ -205,20 +212,35 @@ impl FaceZBounds {
     }
 }
 
-fn eval_face_single(mesh: &PolyMesh, f: u32, bounds: FaceZBounds, selector: &FaceSelector<'_>) -> Result<bool, PolyError> {
-    evaluate(selector, |sel| {
+fn eval_face_single(
+    mesh: &PolyMesh,
+    f: u32,
+    bounds: FaceZBounds,
+    selector: &FaceSelector<'_>,
+    remaining: &mut usize,
+) -> Result<bool, PolyError> {
+    evaluate(selector, remaining, |sel, _| {
         let value = match *sel {
             FaceSelector::Top => mesh.face_normal(f).is_some_and(|n| n[2] >= COS_45),
             FaceSelector::Bottom => mesh.face_normal(f).is_some_and(|n| n[2] <= -COS_45),
             FaceSelector::Sides => mesh.face_normal(f).is_some_and(|n| abs(n[2]) < COS_45),
             FaceSelector::Normal { dir, tol_cos } => {
-                mesh.face_normal(f).zip(unit(dir)).is_some_and(|(n, d)| dot(n, d) >= tol_cos)
+                if !(-1.0..=1.0).contains(&tol_cos) {
+                    return Err(PolyError::InvalidParameter);
+                }
+                let d = unit(dir).ok_or(PolyError::InvalidParameter)?;
+                mesh.face_normal(f).is_some_and(|n| dot(n, d) >= tol_cos)
             }
             FaceSelector::Tag(tag) => mesh.face_meta(f).tag == tag,
             FaceSelector::Lineage(lin) => mesh.face_meta(f).lineage == lin,
             FaceSelector::MaxZ => bounds.at_max(mesh.face_centroid(f)[2]),
             FaceSelector::MinZ => bounds.at_min(mesh.face_centroid(f)[2]),
-            FaceSelector::CoordGt { axis, val } => mesh.face_centroid(f)[axis.index()] > val,
+            FaceSelector::CoordGt { axis, val } => {
+                if !val.is_finite() {
+                    return Err(PolyError::InvalidParameter);
+                }
+                mesh.face_centroid(f)[axis.index()] > val
+            }
             FaceSelector::And(a, b) => return Ok(Expr::Binary(Binary::And, a, b)),
             FaceSelector::Or(a, b) => return Ok(Expr::Binary(Binary::Or, a, b)),
             FaceSelector::Not(inner) => return Ok(Expr::Not(inner)),
@@ -237,7 +259,8 @@ fn eval_edge_single(
     let pe = adj.edge(e);
     let edge_dir = unit(sub(mesh.vertex(pe.v1), mesh.vertex(pe.v0)));
     let halves = adj.edge_halves(e);
-    evaluate(selector, |sel| {
+    let mut remaining = MAX_SELECTOR_STEPS;
+    evaluate(selector, &mut remaining, |sel, remaining| {
         let value = match *sel {
             EdgeSelector::Vertical => edge_dir.is_some_and(|d| abs(d[2]) >= COS_45),
             EdgeSelector::Horizontal => edge_dir.is_some_and(|d| abs(d[2]) < 0.25),
@@ -259,6 +282,9 @@ fn eval_edge_single(
                 has_cap && has_other
             }
             EdgeSelector::Sharp { min_angle_deg } => {
+                if !(0.0..=180.0).contains(&min_angle_deg) {
+                    return Err(PolyError::InvalidParameter);
+                }
                 let min_rad = min_angle_deg * DEG_TO_RAD;
                 adj.dihedral_angle_rad(mesh, e).is_some_and(|ang| ang + 1e-9 >= min_rad)
             }
@@ -266,7 +292,7 @@ fn eval_edge_single(
             EdgeSelector::OnFaces(fsel) => {
                 let mut matched = false;
                 for h in halves {
-                    if eval_face_single(mesh, h.face, bounds, &fsel)? {
+                    if eval_face_single(mesh, h.face, bounds, &fsel, remaining)? {
                         matched = true;
                         break;
                     }
@@ -277,10 +303,10 @@ fn eval_edge_single(
                 if halves.len() == 2 {
                     let f0 = halves[0].face;
                     let f1 = halves[1].face;
-                    let a0 = eval_face_single(mesh, f0, bounds, &fa)?;
-                    let b1 = eval_face_single(mesh, f1, bounds, &fb)?;
-                    let a1 = eval_face_single(mesh, f1, bounds, &fa)?;
-                    let b0 = eval_face_single(mesh, f0, bounds, &fb)?;
+                    let a0 = eval_face_single(mesh, f0, bounds, &fa, remaining)?;
+                    let b1 = eval_face_single(mesh, f1, bounds, &fb, remaining)?;
+                    let a1 = eval_face_single(mesh, f1, bounds, &fa, remaining)?;
+                    let b0 = eval_face_single(mesh, f0, bounds, &fb, remaining)?;
                     (a0 && b1) || (a1 && b0)
                 } else {
                     false
@@ -328,7 +354,10 @@ fn collect_faces<T>(
     emit: impl Fn(u32, bool) -> Option<T>,
 ) -> Result<CompactVec<T>, PolyError> {
     let bounds = compute_face_z_bounds(mesh);
-    collect_selection(mesh.face_count(), alloc, |f| eval_face_single(mesh, f, bounds, selector), emit)
+    collect_selection(mesh.face_count(), alloc, |f| {
+        let mut remaining = MAX_SELECTOR_STEPS;
+        eval_face_single(mesh, f, bounds, selector, &mut remaining)
+    }, emit)
 }
 
 fn collect_edges<T>(
@@ -338,6 +367,7 @@ fn collect_edges<T>(
     alloc: Alloc<'_>,
     emit: impl Fn(u32, bool) -> Option<T>,
 ) -> Result<CompactVec<T>, PolyError> {
+    adj.validate_for(mesh)?;
     let bounds = compute_face_z_bounds(mesh);
     collect_selection(adj.edge_count(), alloc, |e| eval_edge_single(mesh, adj, e, bounds, selector), emit)
 }

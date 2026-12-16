@@ -56,18 +56,9 @@ pub fn diff_pictures<'a>(
         });
     }
     let (w, h) = (previous.width, previous.height);
-    if w == 0 || h == 0 {
-        return Err(PictureError::Empty { width: w, height: h });
-    }
-    let total_pixels = u64::from(w) * u64::from(h);
-    if total_pixels > MOST_COMPARE_PIXELS {
-        return Err(PictureError::TooManyPixels { pixels: total_pixels, most: MOST_COMPARE_PIXELS });
-    }
-    let n = usize::try_from(total_pixels)
-        .map_err(|_| PictureError::TooManyPixels { pixels: total_pixels, most: MOST_COMPARE_PIXELS })?;
-    let needed_bytes = n
-        .checked_mul(4)
-        .ok_or(PictureError::TooManyPixels { pixels: total_pixels, most: MOST_COMPARE_PIXELS })?;
+    let n = crate::frame_pixels(w, h, MOST_COMPARE_PIXELS)?;
+    let total_pixels = n as u64;
+    let needed_bytes = n * 4;
     if previous.pixels.len() < needed_bytes || current.pixels.len() < needed_bytes {
         return Err(PictureError::DimensionMismatch { left: (w, h), right: (w, h) });
     }
@@ -170,11 +161,7 @@ pub fn compose_grid<'a>(
         most: MOST_COMPARE_PIXELS,
     })?;
     for p in panels {
-        if p.width == 0 || p.height == 0 {
-            return Err(PictureError::Empty { width: p.width, height: p.height });
-        }
-        let needed = usize::try_from(u64::from(p.width) * u64::from(p.height) * 4)
-            .map_err(|_| PictureError::Empty { width: p.width, height: p.height })?;
+        let needed = crate::frame_pixels(p.width, p.height, MOST_COMPARE_PIXELS)? * 4;
         if p.pixels.len() < needed {
             return Err(PictureError::Empty { width: p.width, height: p.height });
         }
@@ -226,11 +213,14 @@ pub fn compose_grid<'a>(
     }
     let out_w = u32::try_from(total_w).map_err(|_| PictureError::TooManyPixels { pixels: total_pixels, most: MOST_COMPARE_PIXELS })?;
     let out_h = u32::try_from(total_h).map_err(|_| PictureError::TooManyPixels { pixels: total_pixels, most: MOST_COMPARE_PIXELS })?;
-    let n = usize::try_from(total_pixels)
-        .map_err(|_| PictureError::TooManyPixels { pixels: total_pixels, most: MOST_COMPARE_PIXELS })?;
-    let n_bytes = n
-        .checked_mul(4)
-        .ok_or(PictureError::TooManyPixels { pixels: total_pixels, most: MOST_COMPARE_PIXELS })?;
+    let n = crate::frame_pixels(out_w, out_h, MOST_COMPARE_PIXELS)?;
+    let n_bytes = n * 4;
+
+    // Recomputing each column width per cell costs rows² scans for a single column.
+    let mut widths = Vec::try_with_capacity_in(cols_eff as usize, alloc)?;
+    for c in 0..cols_eff {
+        widths.try_push(col_width(c)).map_err(|r| r.why)?;
+    }
 
     let mut pixels: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(n_bytes, alloc)?;
     let mut depth: Vec<f64, Alloc<'a>> = Vec::try_with_capacity_in(n, alloc)?;
@@ -257,7 +247,7 @@ pub fn compose_grid<'a>(
         let rh = row_height(r);
         let mut cell_x = 0u32;
         for c in 0..cols_eff {
-            let cw = col_width(c);
+            let cw = widths[c as usize];
             let idx = (r as usize) * (cols_eff as usize) + (c as usize);
             if let Some(panel) = panels.get(idx) {
                 let pad_x = (cw - panel.width) / 2;

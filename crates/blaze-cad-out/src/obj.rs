@@ -22,7 +22,7 @@ use blaze_cad_mesh::geom::{P3, narrow, plus_zero, plus_zeros, wide};
 use blaze_cad_mesh::ids::{MaterialRole, PartId};
 use blaze_cad_mesh::{MeshLimits, MeshView, Soup, Twins, Verified, WeldError, WeldOpts, Welded, weld};
 use blaze_int::{Int, idx};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, AllocFailure, BTreeMap, Vec};
 use blaze_text::Writes;
 
 use crate::sink::{Bytes, canon};
@@ -317,9 +317,8 @@ pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj
     let mut roles: Vec<MaterialRole, Alloc<'a>> = Vec::new_in(opts.alloc);
 
     // Track distinct group and material slices (borrowed directly from `text`, zero string copies).
-    let mut group_names: Vec<&str, Alloc<'_>> = Vec::new_in(opts.scratch);
-    let mut mat_names: Vec<&str, Alloc<'_>> = Vec::new_in(opts.scratch);
-    let mut face_verts: Vec<FaceCorner, Alloc<'_>> = Vec::new_in(opts.scratch);
+    let mut group_names = BTreeMap::new_in(opts.scratch);
+    let mut mat_names = BTreeMap::new_in(opts.scratch);
 
     let mut current_part = PartId(0);
     let mut current_role = MaterialRole(0);
@@ -411,42 +410,45 @@ pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj
                 current_role = MaterialRole(intern_name(&mut mat_names, name, opts.limits.most_parts, line_no)?);
             }
             "f" => {
-                face_verts.clear();
+                // Reserve the implicit group only if a face actually uses it.
+                if group_names.is_empty() {
+                    current_part = PartId(intern_name(&mut group_names, "", opts.limits.most_parts, line_no)?);
+                }
+                if mat_names.is_empty() {
+                    current_role = MaterialRole(intern_name(&mut mat_names, "", opts.limits.most_parts, line_no)?);
+                }
+                // Stream the fan. Even an oversized face only needs two retained indices.
+                let parse = |tok: &str| parse_face_corner(tok, line_no, positions.len(), uvs.len(), normals.len());
+                let short = |corners| ObjReadError::DegenerateFace { line: line_no, corners };
+                let c0 = parse(tokens.next().ok_or_else(|| short(0))?)?;
+                let mut c1 = parse(tokens.next().ok_or_else(|| short(1))?)?;
+                if tokens.clone().next().is_none() {
+                    return Err(short(2));
+                }
                 for tok in tokens {
-                    let fc = parse_face_corner(tok, line_no, positions.len(), uvs.len(), normals.len())?;
-                    face_verts.try_push(fc).map_err(|r| r.why)?;
-                }
-                if face_verts.len() < 3 {
-                    return Err(ObjReadError::DegenerateFace { line: line_no, corners: face_verts.len() });
-                }
-                let fan_tris = face_verts.len() - 2;
-                let cur_tris = u32::try_from(corners.len()).unwrap_or(u32::MAX);
-                let next_tris = cur_tris.saturating_add(u32::try_from(fan_tris).unwrap_or(u32::MAX));
-                if next_tris > opts.max_triangles {
-                    return Err(ObjReadError::TooManyTriangles {
-                        triangles: next_tris,
-                        most: opts.max_triangles,
-                    });
-                }
-                let c0 = face_verts[0];
-                for i in 1..(face_verts.len() - 1) {
-                    let c1 = face_verts[i];
-                    let c2 = face_verts[i + 1];
+                    if corners.len() >= idx(opts.max_triangles) {
+                        return Err(ObjReadError::TooManyTriangles {
+                            triangles: opts.max_triangles.saturating_add(1),
+                            most: opts.max_triangles,
+                        });
+                    }
+                    let c2 = parse(tok)?;
                     corners
                         .try_push([positions[c0.v], positions[c1.v], positions[c2.v]])
                         .map_err(|r| r.why)?;
                     let tri_n = match (c0.vn, c1.vn, c2.vn) {
                         (Some(a), Some(b), Some(c)) => Some([normals[a], normals[b], normals[c]]),
-                        _ => None,
+                        (None, ..) | (_, None, _) | (.., None) => None,
                     };
                     let tri_uv = match (c0.vt, c1.vt, c2.vt) {
                         (Some(a), Some(b), Some(c)) => Some([uvs[a], uvs[b], uvs[c]]),
-                        _ => None,
+                        (None, ..) | (_, None, _) | (.., None) => None,
                     };
                     corner_normals.try_push(tri_n).map_err(|r| r.why)?;
                     corner_uvs.try_push(tri_uv).map_err(|r| r.why)?;
                     parts.try_push(current_part).map_err(|r| r.why)?;
                     roles.try_push(current_role).map_err(|r| r.why)?;
+                    c1 = c2;
                 }
             }
             // Standard non-geometry directives ignored cleanly.
@@ -463,8 +465,12 @@ pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj
         return Err(ObjReadError::Empty);
     }
 
-    let part_count = u32::try_from(group_names.len().max(1)).unwrap_or(u32::MAX);
-    let role_count = u32::try_from(mat_names.len().max(1)).unwrap_or(u32::MAX);
+    let part_count = u32::try_from(group_names.len()).map_err(|_| ObjReadError::Syntax {
+        line: u32::MAX, expected: "part count in u32",
+    })?;
+    let role_count = u32::try_from(mat_names.len()).map_err(|_| ObjReadError::Syntax {
+        line: u32::MAX, expected: "material count in u32",
+    })?;
 
     Ok(LoadedObj {
         positions,
@@ -559,21 +565,19 @@ fn resolve_obj_index(tok: &str, len: usize, line: u32) -> Result<usize, ObjReadE
 }
 
 fn intern_name<'t>(
-    table: &mut Vec<&'t str, Alloc<'_>>,
+    table: &mut BTreeMap<&'t str, u32, Alloc<'_>>,
     name: &'t str,
     most: u32,
     line: u32,
 ) -> Result<u32, ObjReadError> {
-    for (i, &existing) in table.iter().enumerate() {
-        if existing == name {
-            return u32::try_from(i).map_err(|_| ObjReadError::Syntax { line, expected: "group id in u32" });
-        }
+    if let Some(&id) = table.get(name) {
+        return Ok(id);
     }
     let id = u32::try_from(table.len()).unwrap_or(u32::MAX);
     if id >= most {
         return Err(ObjReadError::Syntax { line, expected: "group count within limits" });
     }
-    table.try_push(name).map_err(|r| r.why)?;
+    let _previous = table.try_insert(name, id).map_err(|r| r.why)?;
     Ok(id)
 }
 
@@ -605,7 +609,7 @@ fn parse_finite_f64(tok: &str, line: u32) -> Result<f64, ObjReadError> {
 
 fn obj_sanitize(text: &str, out: &mut Bytes<'_>) {
     for b in text.bytes() {
-        if (0x21..=0x7E).contains(&b) {
+        if (0x21..=0x7E).contains(&b) && b != b'#' && b != b'\\' {
             out.byte(b);
         } else {
             out.byte(b'_');

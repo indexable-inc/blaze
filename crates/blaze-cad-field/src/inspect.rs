@@ -11,11 +11,24 @@ use blaze_math::{Aabb3, Interval, Vec3, next_down, next_up};
 use blaze_own::{Alloc, cap::Vec};
 
 use crate::error::{CompileError, InspectError};
-use crate::eval::{Scratch, eval_box, eval_grad, eval_point};
+use crate::eval::{Scratch, eval_box, try_eval_grad, try_eval_point};
 use crate::graph::finite;
 use crate::level::Level;
 use crate::placement::Placement;
 use crate::tape::{self, Op, Rw, Source, Tape};
+
+fn check_point(p: Vec3) -> Result<(), InspectError> {
+    for value in p.to_array() {
+        if !value.is_finite() {
+            return Err(InspectError::Argument { arg: "point", value, accepted: "finite coordinates" });
+        }
+    }
+    Ok(())
+}
+
+fn sample(t: &Tape<'_>, p: Vec3, s: &mut Scratch<'_>) -> Result<f64, InspectError> {
+    try_eval_point(t, p, s).map_err(InspectError::Eval)
+}
 
 /// The eight halves-of-halves of `b`.
 fn octants(b: &Aabb3) -> [Aabb3; 8] {
@@ -54,6 +67,10 @@ pub struct BoundsOpts {
 /// when its interval admits a point at or below zero; a cell wholly inside is kept whole.
 pub fn bounds(t: &Tape<'_>, o: BoundsOpts, s: &mut Scratch<'_>) -> Result<Bounds, InspectError> {
     let root = t.aabb();
+    if root.is_empty() {
+        return Ok(Bounds { aabb: root, cell: Vec3::ZERO });
+    }
+    let most_boxes = o.most_boxes.min(t.limits().most_boxes);
     if !finite(&root) {
         return Err(InspectError::Unbounded { what: "the tape's box" });
     }
@@ -63,13 +80,21 @@ pub fn bounds(t: &Tape<'_>, o: BoundsOpts, s: &mut Scratch<'_>) -> Result<Bounds
     with alloc = alloc { layer.push(root) };
     let mut found = Aabb3::EMPTY;
     let mut spent: u64 = 0;
+    let mut cell = root.hi - root.lo;
+    check_point(cell)?;
+    check_point(root.lo * 2.0)?;
+    check_point(root.hi * 2.0)?;
     for _ in 0..o.depth {
+        if layer.is_empty() {
+            break;
+        }
+        cell = cell * 0.5;
         next.clear();
         for b in layer.iter() {
             for c in octants(b) {
                 spent += 1;
-                if spent > u64::from(o.most_boxes) {
-                    return Err(InspectError::Budget { what: "boxes for bounds", most: u64::from(o.most_boxes) });
+                if spent > u64::from(most_boxes) {
+                    return Err(InspectError::Budget { what: "boxes for bounds", most: u64::from(most_boxes) });
                 }
                 let (iv, _) = eval_box(t, &c, s);
                 if iv.hi() < 0.0 {
@@ -84,9 +109,7 @@ pub fn bounds(t: &Tape<'_>, o: BoundsOpts, s: &mut Scratch<'_>) -> Result<Bounds
     for b in layer.iter() {
         found = found.union(b);
     }
-    let f = f64::from(1u32 << o.depth.min(31));
-    let size = root.hi - root.lo;
-    Ok(Bounds { aabb: found, cell: Vec3::new(size.x / f, size.y / f, size.z / f) })
+    Ok(Bounds { aabb: found, cell })
 }
 
 /// Where a point is.
@@ -110,7 +133,12 @@ pub fn classify(t: &Tape<'_>, p: Vec3, within: f64, most_boxes: u32, s: &mut Scr
     if !(within > 0.0 && within.is_finite()) {
         return Err(InspectError::Argument { arg: "within", value: within, accepted: "a finite distance above zero" });
     }
-    let v = eval_point(t, p, s);
+    let most_boxes = most_boxes.min(t.limits().most_boxes);
+    check_point(p)?;
+    if t.aabb().is_empty() {
+        return Ok(Class::Outside);
+    }
+    let v = sample(t, p, s)?;
     let side = if v < 0.0 { Class::Inside } else { Class::Outside };
     if v == 0.0 {
         return Ok(Class::OnSurface { within });
@@ -123,7 +151,10 @@ pub fn classify(t: &Tape<'_>, p: Vec3, within: f64, most_boxes: u32, s: &mut Scr
     }
     let alloc = s.alloc();
     let mut work = with alloc = alloc { crate::work_vec::<Aabb3>(0) };
-    with alloc = alloc { work.push(Aabb3::around(p, Vec3::splat(within))) };
+    let root = Aabb3::around(p, Vec3::splat(within));
+    check_point(root.lo * 2.0)?;
+    check_point(root.hi * 2.0)?;
+    with alloc = alloc { work.push(root) };
     let mut spent: u64 = 0;
     while let Some(b) = work.pop() {
         spent += 1;
@@ -142,7 +173,7 @@ pub fn classify(t: &Tape<'_>, p: Vec3, within: f64, most_boxes: u32, s: &mut Scr
         }
         let c = b.center();
         if (c - p).length() <= within {
-            let w = eval_point(t, c, s);
+            let w = sample(t, c, s)?;
             if (v < 0.0 && w >= 0.0) || (v > 0.0 && w <= 0.0) {
                 return Ok(Class::OnSurface { within });
             }
@@ -252,18 +283,13 @@ pub fn distance_between(a: &Tape<'_>, b: &Tape<'_>, o: DistanceOpts, s: &mut Scr
 /// `Gap::Settled([lb, ub])` immediately once `lb >= stop_above` or `ub < stop_below`, in
 /// addition to the standard `ub - lb <= tolerance` stopping rule.
 pub fn distance_between_stopping(a: &Tape<'_>, b: &Tape<'_>, o: DistanceStopOpts, s: &mut Scratch<'_>) -> Result<Gap, InspectError> {
-    if !(o.tolerance >= 0.0) {
-        return Err(InspectError::Argument { arg: "tolerance", value: o.tolerance, accepted: "at least zero" });
-    }
-    if let Some(lim) = o.stop_below
-        && !(lim >= 0.0)
-    {
-        return Err(InspectError::Argument { arg: "stop_below", value: lim, accepted: "at least zero" });
-    }
-    if let Some(lim) = o.stop_above
-        && !(lim >= 0.0)
-    {
-        return Err(InspectError::Argument { arg: "stop_above", value: lim, accepted: "at least zero" });
+    let most_boxes = o.most_boxes.min(a.limits().most_boxes).min(b.limits().most_boxes);
+    for (arg, limit) in [("tolerance", Some(o.tolerance)), ("stop_below", o.stop_below), ("stop_above", o.stop_above)] {
+        if let Some(value) = limit {
+            if !value.is_finite() || value < 0.0 {
+                return Err(InspectError::Argument { arg, value, accepted: "finite and at least zero" });
+            }
+        }
     }
     let root = a.aabb();
     if root.is_empty() {
@@ -273,7 +299,12 @@ pub fn distance_between_stopping(a: &Tape<'_>, b: &Tape<'_>, o: DistanceStopOpts
         return Err(InspectError::Unbounded { what: "the first solid's box" });
     }
     let b_box = b.aabb();
-    let box_lb = |q: &Aabb3| if b_box.is_empty() { 0.0 } else { q.gap(&b_box) };
+    if b_box.is_empty() {
+        return Ok(Gap::Settled(Interval::hull_of(f64::INFINITY, f64::INFINITY)));
+    }
+    check_point(root.lo * 2.0)?;
+    check_point(root.hi * 2.0)?;
+    let box_lb = |q: &Aabb3| q.gap(&b_box);
     let root_lb = box_lb(&root);
     let measures = b.level().at_least(Level::Outside);
     let alloc = s.alloc();
@@ -283,15 +314,8 @@ pub fn distance_between_stopping(a: &Tape<'_>, b: &Tape<'_>, o: DistanceStopOpts
     let mut any = false;
     let mut spent: u64 = 0;
     while let Some(c) = heap_pop(&mut heap) {
-        let lb = c.lb;
-        if let Some(lim) = o.stop_above
-            && lb >= lim
-        {
-            return Ok(Gap::Settled(Interval::hull_of(lb, ub)));
-        }
-        if let Some(lim) = o.stop_below
-            && ub < lim
-        {
+        let lb = c.lb.min(ub);
+        if o.stop_above.is_some_and(|lim| lb >= lim) || o.stop_below.is_some_and(|lim| ub < lim) {
             return Ok(Gap::Settled(Interval::hull_of(lb, ub)));
         }
         if ub - lb <= o.tolerance {
@@ -300,18 +324,16 @@ pub fn distance_between_stopping(a: &Tape<'_>, b: &Tape<'_>, o: DistanceStopOpts
         if lb >= ub {
             break;
         }
-        spent += 1;
-        if spent > u64::from(o.most_boxes) {
+        if spent >= u64::from(most_boxes) {
             return Ok(Gap::BudgetSpent { so_far: Interval::hull_of(lb, ub), boxes: spent });
         }
+        spent += 1;
         let centre = c.b.center();
-        if eval_point(a, centre, s) <= 0.0 {
+        if sample(a, centre, s)? <= 0.0 {
             any = true;
             if measures {
-                ub = ub.min(eval_point(b, centre, s).max(0.0));
-                if let Some(lim) = o.stop_below
-                    && ub < lim
-                {
+                ub = ub.min(sample(b, centre, s)?.max(0.0));
+                if o.stop_below.is_some_and(|lim| ub < lim) {
                     return Ok(Gap::Settled(Interval::hull_of(lb, ub)));
                 }
                 if ub - lb <= o.tolerance {
@@ -353,7 +375,9 @@ pub fn section<'a>(t: &Tape<'_>, frame: &Placement, alloc: Alloc<'a>) -> Result<
         Op::X => Rw::Row(rows[0]),
         Op::Y => Rw::Row(rows[1]),
         Op::Z => Rw::Row(rows[2]),
-        _ => Rw::Keep,
+        Op::Const | Op::Neg | Op::Abs | Op::Sqrt | Op::Square | Op::Sin | Op::Cos | Op::Round
+        | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Min | Op::Max | Op::Atan2 | Op::PowConst
+        | Op::Select | Op::Row | Op::BoxBound | Op::Path2 | Op::Grid3 => Rw::Keep,
     };
     tape::rebuild(Source::of(t), t.root(), rewrite, Level::Bound, aabb, *t.limits(), alloc, blaze_own::planted::NoPlant)
 }
@@ -390,9 +414,6 @@ fn clip_ray_aabb(origin: Vec3, dir: Vec3, max_t: f64, b: &Aabb3) -> Option<(f64,
         return None;
     }
     let o = origin.to_array();
-    if !o.iter().all(|v| v.is_finite()) {
-        return Some((0.0, max_t));
-    }
     let d = dir.to_array();
     let lo = b.lo.to_array();
     let hi = b.hi.to_array();
@@ -443,59 +464,66 @@ fn clip_ray_aabb(origin: Vec3, dir: Vec3, max_t: f64, b: &Aabb3) -> Option<(f64,
 /// before `t` passed `max_t`. A crossing and recrossing both within one `min_step`, or a tangent
 /// graze that never goes below zero, is not seen.
 pub fn ray(t: &Tape<'_>, o: RayOpts, s: &mut Scratch<'_>) -> Result<Option<Hit>, InspectError> {
+    check_point(o.origin)?;
+    check_point(o.dir)?;
     let Some(d) = o.dir.normalized() else {
         return Err(InspectError::ZeroDirection);
     };
     if !(o.min_step > 0.0 && o.min_step.is_finite()) {
         return Err(InspectError::Argument { arg: "min_step", value: o.min_step, accepted: "a finite step above zero" });
     }
-    if !(o.max_t >= 0.0) {
-        return Err(InspectError::Argument { arg: "max_t", value: o.max_t, accepted: "at least zero" });
+    if !o.max_t.is_finite() || o.max_t < 0.0 {
+        return Err(InspectError::Argument { arg: "max_t", value: o.max_t, accepted: "finite and at least zero" });
     }
     let Some((t_enter, t_exit)) = clip_ray_aabb(o.origin, d, o.max_t, &t.aabb()) else {
         return Ok(None);
     };
     let at = |k: f64| o.origin + d * k;
-    let hit = |k: f64, s: &mut Scratch<'_>| {
-        let (_, g) = eval_grad(t, at(k), s);
-        Hit { t: k, normal: g.normalized() }
+    let hit = |k: f64, s: &mut Scratch<'_>| -> Result<Option<Hit>, InspectError> {
+        let (_, g) = try_eval_grad(t, at(k), s).map_err(InspectError::Eval)?;
+        Ok(Some(Hit { t: k, normal: g.normalized() }))
     };
     let mut k = t_enter;
-    let mut v = eval_point(t, at(k), s);
+    let mut v = sample(t, at(k), s)?;
     if v <= 0.0 {
-        return Ok(Some(hit(k, s)));
+        return hit(k, s);
     }
-    for _ in 0..o.most_steps {
-        let next = k + v.max(o.min_step);
+    let most_steps = o.most_steps.min(t.limits().most_steps);
+    for _ in 0..most_steps {
+        let next = (k + v.max(o.min_step)).max(next_up(k));
         if next > t_exit {
             // The last stretch to `t_exit` itself.
-            if k < t_exit && eval_point(t, at(t_exit), s) <= 0.0 {
-                return Ok(Some(hit(bisect(t, &at, k, t_exit, s), s)));
+            if k < t_exit && sample(t, at(t_exit), s)? <= 0.0 {
+                return hit(bisect(t, &at, k, t_exit, s)?, s);
             }
             return Ok(None);
         }
-        let w = eval_point(t, at(next), s);
+        let w = sample(t, at(next), s)?;
         if w <= 0.0 {
-            return Ok(Some(hit(bisect(t, &at, k, next, s), s)));
+            return hit(bisect(t, &at, k, next, s)?, s);
         }
         k = next;
         v = w;
     }
-    Err(InspectError::Budget { what: "ray steps", most: u64::from(o.most_steps) })
+    // The last permitted step can land exactly on the clipped endpoint.
+    if k == t_exit {
+        return Ok(None);
+    }
+    Err(InspectError::Budget { what: "ray steps", most: u64::from(most_steps) })
 }
 
 /// The bracket `(lo above zero, hi at or below)` narrowed until no float lies between.
-fn bisect(t: &Tape<'_>, at: &impl Fn(f64) -> Vec3, mut lo: f64, mut hi: f64, s: &mut Scratch<'_>) -> f64 {
-    for _ in 0..1100 {
+fn bisect(t: &Tape<'_>, at: &impl Fn(f64) -> Vec3, mut lo: f64, mut hi: f64, s: &mut Scratch<'_>) -> Result<f64, InspectError> {
+    loop {
         let mid = lo + (hi - lo) * 0.5;
         if mid <= lo || mid >= hi || next_up(lo) >= hi || next_down(hi) <= lo {
             break;
         }
-        if eval_point(t, at(mid), s) <= 0.0 {
+        if sample(t, at(mid), s)? <= 0.0 {
             hi = mid;
         } else {
             lo = mid;
         }
     }
-    hi
+    Ok(hi)
 }

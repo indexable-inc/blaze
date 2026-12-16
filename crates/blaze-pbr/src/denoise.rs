@@ -13,6 +13,9 @@
 use blaze_math::{exp, pow};
 use blaze_own::{Alloc, AllocFailure, Vec};
 
+use crate::bloom::frame_len;
+use crate::tonemap::radiance;
+
 /// Per-pixel G-buffer guidance data accompanying a linear HDR radiance buffer.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct GBufferPixel {
@@ -35,6 +38,15 @@ impl GBufferPixel {
         depth: f64::INFINITY,
         preserve: 1.0,
     };
+
+    // Invalid guides are barriers, just like sky. Keep headroom for relative
+    // depth division and for the dot product of two unit normals in f32.
+    fn guides_filter(&self) -> bool {
+        (0.0..=f64::from(f32::MAX)).contains(&self.depth)
+            && self.preserve.is_finite()
+            && self.normal.iter().all(|v| v.abs() <= 2.0)
+            && self.albedo.iter().all(|v| v.is_finite())
+    }
 }
 
 /// Configuration for [`denoise_atrous`].
@@ -74,7 +86,9 @@ fn luma(c: [f64; 3]) -> f64 {
 
 /// Run a deterministic multi-pass Edge-Preserving À-Trous Wavelet Denoiser over linear HDR
 /// radiance `hdr` (`width × height`) guided by `gbuf`, writing the denoised HDR result into
-/// `hdr` in place (using `scratch` for ping-pong buffers).
+/// `hdr` in place (using `scratch` for ping-pong buffers). A frame size mismatch
+/// reports `CapacityOverflow` before any mutation. Invalid guides exclude their
+/// pixels from the wavelet filter, and nonfinite radiance contributes no light.
 pub fn denoise_atrous(
     hdr: &mut [[f64; 3]],
     gbuf: &[GBufferPixel],
@@ -85,14 +99,28 @@ pub fn denoise_atrous(
 ) -> Result<(), AllocFailure> {
     let w = width as usize;
     let h = height as usize;
-    let n = w * h;
-    if opts.passes == 0 || w < 3 || h < 3 || hdr.len() != n || gbuf.len() != n {
+    let n = frame_len(w, h, hdr.len())?;
+    if hdr.len() != n || gbuf.len() != n {
+        return Err(AllocFailure::CapacityOverflow {
+            what: "denoise HDR and G-buffer lengths must both equal width × height",
+            len: n,
+            additional: hdr.len().abs_diff(n).max(gbuf.len().abs_diff(n)),
+        });
+    }
+    if opts.passes == 0 {
+        return Ok(());
+    }
+    if w < 3 || h < 3 {
+        for pixel in hdr.iter_mut() {
+            *pixel = pixel.map(radiance);
+        }
         return Ok(());
     }
 
     let mut tmp: Vec<[f64; 3], Alloc<'_>> = Vec::try_with_capacity_in(n, scratch)?;
-    for &c in hdr.iter() {
-        tmp.try_push(c).map_err(|r| r.why)?;
+    for pixel in hdr.iter_mut() {
+        *pixel = pixel.map(radiance);
+        tmp.try_push(*pixel).map_err(|r| r.why)?;
     }
 
     // Pass 0: Optional conservative 3×3 neighborhood firefly suppressor (only clamps isolated
@@ -108,7 +136,7 @@ pub fn denoise_atrous(
                 core::iter::zip(core::iter::zip(tmp_inner.iter_mut(), gbuf_inner.iter()), row_above.windows(3)),
                 core::iter::zip(row_mid.windows(3), row_below.windows(3)),
             ) {
-                if gp.preserve > 0.75 || !gp.depth.is_finite() {
+                if gp.preserve > 0.75 || !gp.guides_filter() {
                     continue;
                 }
                 if let (&[a0, a1, a2], &[m0, cp, m2], &[b0, b1, b2]) = (above, mid, below) {
@@ -133,8 +161,13 @@ pub fn denoise_atrous(
         hdr.copy_from_slice(&tmp);
     }
 
-    let inv_2sig_a = 1.0 / (2.0 * opts.sigma_albedo.max(1e-3) * opts.sigma_albedo.max(1e-3));
-    let inv_sig_d = 1.0 / opts.sigma_depth.max(1e-4);
+    let max_sigma = f64::from(f32::MAX);
+    let sigma_a = opts.sigma_albedo.max(1e-3).min(max_sigma);
+    let sigma_d = opts.sigma_depth.max(1e-4).min(max_sigma);
+    let sigma_l = opts.sigma_luma.max(1e-4).min(max_sigma);
+    let normal_power = opts.normal_power.max(0.0).min(max_sigma);
+    let inv_2sig_a = 1.0 / (2.0 * sigma_a * sigma_a);
+    let inv_sig_d = 1.0 / sigma_d;
     let max_y = (h - 1) as isize;
     let max_x = (w - 1) as isize;
     let center_w = B3_KERNEL[2] * B3_KERNEL[2];
@@ -145,7 +178,7 @@ pub fn denoise_atrous(
     let n_passes = usize::from(opts.passes).min(STRIDES.len());
     for (pass, &step) in STRIDES[..n_passes].iter().enumerate() {
         // Slightly tighten luminance sensitivity on wider passes so contact shadows stay crisp.
-        let sig_l = opts.sigma_luma * (1.0 - 0.12 * (pass as f64)).max(0.20);
+        let sig_l = sigma_l * (1.0 - 0.12 * (pass as f64)).max(0.20);
         let inv_sig_l = 1.0 / sig_l;
         let hdr_ro: &[[f64; 3]] = &*hdr;
 
@@ -166,7 +199,7 @@ pub fn denoise_atrous(
                 core::iter::zip(core::iter::zip(out_row.iter_mut(), g_row.iter()), hdr_row.iter()).enumerate()
             {
                 // Never blur background sky or mirror/emissive surfaces!
-                if !gp.depth.is_finite() || gp.preserve >= 0.92 {
+                if !gp.guides_filter() || gp.preserve >= 0.92 {
                     *out_px = cp;
                     continue;
                 }
@@ -187,13 +220,13 @@ pub fn denoise_atrous(
                             }
                             let qx = (x as isize + kx * step).clamp(0, max_x) as usize;
                             let gq = gq_row[qx];
-                            if !gq.depth.is_finite() {
+                            if !gq.guides_filter() {
                                 return (acc, w_sum);
                             }
 
                             // 1. Depth edge stopping (relative depth jump across silhouettes & balusters).
                             let rel_d = (gp.depth - gq.depth).abs() / dp;
-                            if rel_d > opts.sigma_depth * 5.0 {
+                            if rel_d > sigma_d * 5.0 {
                                 return (acc, w_sum);
                             }
                             let wd = exp(-rel_d * inv_sig_d);
@@ -204,12 +237,12 @@ pub fn denoise_atrous(
                             if ndot < 0.72 {
                                 return (acc, w_sum);
                             }
-                            let wn = pow(ndot, opts.normal_power);
+                            let wn = pow(ndot, normal_power);
 
                             // 3. Albedo edge stopping (preserves sharp wood grain, mortar, panel seams & rivets!).
-                            let da0 = f64::from(ap[0] - gq.albedo[0]);
-                            let da1 = f64::from(ap[1] - gq.albedo[1]);
-                            let da2 = f64::from(ap[2] - gq.albedo[2]);
+                            let da0 = f64::from(ap[0]) - f64::from(gq.albedo[0]);
+                            let da1 = f64::from(ap[1]) - f64::from(gq.albedo[1]);
+                            let da2 = f64::from(ap[2]) - f64::from(gq.albedo[2]);
                             let da2_sum = da0 * da0 + da1 * da1 + da2 * da2;
                             let wa = exp(-da2_sum * inv_2sig_a);
 

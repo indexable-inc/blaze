@@ -1,13 +1,14 @@
 //! The mesh in columns: one vector per attribute, vertex columns all as long as `positions`
 //! (the optional ones empty when absent), triangle columns all as long as `triangles`. A
 //! [`MeshView`] is the borrowed form every algorithm reads; making one checks the shape (lengths,
-//! indices in range, creases sorted), so no algorithm indexes out of range and none checks again.
+//! finite attributes, indices in range, creases sorted), so algorithms can rely on those invariants.
 //! Whether the surface is closed, manifold and oriented is the verifier's ([`crate::check()`]).
 
 #![blaze::sans_io]
 
 use blaze_own::{Alloc, AllocFailure, Vec};
 
+use crate::check::{CheckOpts, Defect, Proof, check};
 use crate::geom::P3;
 use crate::ids::{VertexPair, MaterialRole, PartId, TriId, VertexId};
 use crate::vecs::{copied, push};
@@ -29,6 +30,8 @@ pub enum Column {
 /// A mesh whose columns do not fit together.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ShapeError {
+    /// NaN or infinity in a vertex attribute.
+    NonFinite { column: Column, vertex: VertexId, component: usize },
     /// More entries than a 32-bit id names (`u32::MAX / 3` triangles, so every corner has one).
     TooMany { column: Column, len: usize, most: usize },
     /// A column whose length is not the one its kind needs (`want`; an optional vertex column
@@ -93,6 +96,10 @@ impl<'a> MeshView<'a> {
         need(Column::Colours, columns.colours.len(), n, true)?;
         need(Column::Parts, columns.parts.len(), t, false)?;
         need(Column::Roles, columns.roles.len(), t, false)?;
+        finite(Column::Positions, columns.positions)?;
+        finite(Column::Normals, columns.normals)?;
+        finite(Column::Tangents, columns.tangents)?;
+        finite(Column::Uvs, columns.uvs)?;
         let vertices = crate::vecs::len32(n);
         for (i, tri) in columns.triangles.iter().enumerate() {
             for (corner, &index) in tri.iter().enumerate() {
@@ -183,25 +190,56 @@ impl<'a> MeshView<'a> {
         crate::vecs::len32(self.columns.triangles.len())
     }
 
-    /// Triangle `t`'s corners.
+    /// Resolve an external triangle id against this mesh.
+    #[inline]
+    pub fn get_tri(&self, t: TriId) -> Option<[VertexId; 3]> {
+        let tri = self.columns.triangles.get(t.index())?;
+        Some([VertexId(tri[0]), VertexId(tri[1]), VertexId(tri[2])])
+    }
+
+    /// Triangle `t`'s corners. Panics for an out-of-range id. Use [`Self::get_tri`]
+    /// for ids not known to come from this mesh.
     #[inline]
     pub fn tri(&self, t: TriId) -> [VertexId; 3] {
-        let tri = self.columns.triangles[t.index()];
-        [VertexId(tri[0]), VertexId(tri[1]), VertexId(tri[2])]
+        self.get_tri(t).expect("triangle id outside mesh")
     }
 
-    /// Triangle `t`'s corner positions.
+    /// Resolve an external triangle id to positions. The view already checked all
+    /// three stored indices at construction.
+    #[inline]
+    pub fn get_corners(&self, t: TriId) -> Option<[P3; 3]> {
+        let [a, b, c] = self.get_tri(t)?;
+        let p = self.columns.positions;
+        Some([p[a.index()], p[b.index()], p[c.index()]])
+    }
+
+    /// Triangle `t`'s corner positions. Panics for an out-of-range id. Use
+    /// [`Self::get_corners`] for untrusted ids.
     #[inline]
     pub fn corners(&self, t: TriId) -> [P3; 3] {
-        let tri = self.columns.triangles[t.index()];
-        let p = self.columns.positions;
-        [p[crate::vecs::at(tri[0])], p[crate::vecs::at(tri[1])], p[crate::vecs::at(tri[2])]]
+        self.get_corners(t).expect("triangle id outside mesh")
     }
 
+    /// Resolve an external vertex id against this mesh.
+    #[inline]
+    pub fn get_position(&self, v: VertexId) -> Option<P3> {
+        self.columns.positions.get(v.index()).copied()
+    }
+
+    /// Panics for an out-of-range id. Use [`Self::get_position`] for untrusted ids.
     #[inline]
     pub fn position(&self, v: VertexId) -> P3 {
-        self.columns.positions[v.index()]
+        self.get_position(v).expect("vertex id outside mesh")
     }
+}
+
+fn finite<const N: usize>(column: Column, rows: &[[f32; N]]) -> Result<(), ShapeError> {
+    for (i, row) in rows.iter().enumerate() {
+        if let Some(component) = row.iter().position(|x| !x.is_finite()) {
+            return Err(ShapeError::NonFinite { column, vertex: VertexId(crate::vecs::len32(i)), component });
+        }
+    }
+    Ok(())
 }
 
 /// A mesh's columns, owned, as [`Mesh::new`] takes them and [`Mesh::into_vecs`] gives them back.
@@ -256,13 +294,25 @@ impl MeshVecs<'_> {
 #[derive(Debug)]
 pub struct Mesh<'m> {
     vecs: MeshVecs<'m>,
+    // A proof must travel with the immutable columns even when callers swap
+    // the public mesh fields of Meshed or Decimated.
+    proof: Option<Proof>,
 }
 
 impl<'m> Mesh<'m> {
     /// The columns as a mesh, or the first way they do not fit together.
     pub fn new(vecs: MeshVecs<'m>) -> Result<Mesh<'m>, ShapeError> {
         MeshView::new(columns_of(&vecs))?;
-        Ok(Mesh { vecs })
+        Ok(Mesh { vecs, proof: None })
+    }
+
+    pub(crate) fn check_and_bind(&mut self, opts: CheckOpts<'_>) -> Result<(), Defect> {
+        self.proof = Some(check(self.view(), opts)?.proof());
+        Ok(())
+    }
+
+    pub(crate) fn bound_proof(&self) -> Option<Proof> {
+        self.proof
     }
 
     #[inline]
@@ -277,7 +327,7 @@ impl<'m> Mesh<'m> {
 
     /// A copy in `alloc`.
     pub fn try_clone_in<'n>(&self, alloc: Alloc<'n>) -> Result<Mesh<'n>, AllocFailure> {
-        Ok(Mesh { vecs: vecs_of(&self.view(), alloc)? })
+        Ok(Mesh { vecs: vecs_of(&self.view(), alloc)?, proof: self.proof })
     }
 }
 

@@ -23,7 +23,7 @@ use blaze_text::{Put, Show, Writes};
 use blaze_units::Length;
 
 use crate::check::{put_mm, put_point};
-use crate::region::{finite_aabb, positive_length};
+use crate::region::{checked_m, checked_point, finite_aabb, positive_length};
 use crate::{ModelError, Part, placed_tape};
 
 /// Axis along which [`align_part`] or [`align_to_part`] shifts a part.
@@ -92,6 +92,11 @@ struct MinEntry {
 }
 
 fn min_heap_push(h: &mut Vec<MinEntry, Alloc<'_>>, entry: MinEntry) -> Result<(), ModelError> {
+    if entry.key.is_nan() {
+        return Err(InspectError::Argument {
+            arg: "branch-and-bound key", value: entry.key, accepted: "an ordered bound",
+        }.into());
+    }
     h.try_push(entry).map_err(|_| ModelError::Alloc { what: "branch-and-bound heap" })?;
     let mut i = h.len().saturating_sub(1);
     while i > 0 {
@@ -176,7 +181,7 @@ fn exact_axis_extent(
         }
         spent += 1;
         if spent > u64::from(most_boxes) {
-            return Ok(if found_any { Some(best) } else { Some(bound_val) });
+            return Err(InspectError::Budget { what: "exact_bounds face", most: u64::from(most_boxes) }.into());
         }
 
         // Probe the centre and the extreme face centre (axis-aligned primitives converge in 1 step).
@@ -233,7 +238,7 @@ pub fn exact_bounds(
         return Err(ModelError::Inspect(InspectError::Unbounded { what: "the tape's box" }));
     }
     let tol_m = tol.as_m();
-    let per_face = (most_boxes / 6).max(64);
+    let per_face = most_boxes / 6;
     let mut lo = [0.0f64; 3];
     let mut hi = [0.0f64; 3];
     for axis in 0..3 {
@@ -243,12 +248,8 @@ pub fn exact_bounds(
         let Some(max_v) = exact_axis_extent(tape, &root, axis, true, tol_m, per_face, sc)? else {
             return Ok(Aabb3::EMPTY);
         };
-        if let Some(slot) = lo.get_mut(axis) {
-            *slot = min_v;
-        }
-        if let Some(slot) = hi.get_mut(axis) {
-            *slot = max_v;
-        }
+        lo[axis] = min_v;
+        hi[axis] = max_v;
     }
     Ok(Aabb3::new(Vec3::from_array(lo), Vec3::from_array(hi)))
 }
@@ -307,14 +308,13 @@ pub fn align_part<K: Ex, P: Planted<CadPlant>>(
 ) -> Result<Part<K>, ModelError> {
     let pb = part_world_bounds(g, &part, scratch)?;
     let cur = anchor_of(&pb, axis, anchor);
-    let delta = Length::m(target.as_m() - cur);
+    let delta = checked_m(target.as_m() - cur)?;
     let next_placement = shift_along(axis, delta).then_after(&part.placement);
     Ok(part.moved_to(next_placement))
 }
 
 /// Translates `part` along `axis` so `part`'s `part_anchor` aligns with `base`'s `base_anchor`
 /// plus `gap`.
-#[allow(clippy::too_many_arguments)]
 pub fn align_to_part<K: Ex, J: Ex, P: Planted<CadPlant>>(
     g: &mut Graph<'_, P>,
     part: Part<K>,
@@ -329,7 +329,7 @@ pub fn align_to_part<K: Ex, J: Ex, P: Planted<CadPlant>>(
     let bb = part_world_bounds(g, base, scratch)?;
     let cur = anchor_of(&pb, axis, part_anchor);
     let dst = anchor_of(&bb, axis, base_anchor) + gap.as_m();
-    let delta = Length::m(dst - cur);
+    let delta = checked_m(dst - cur)?;
     let next_placement = shift_along(axis, delta).then_after(&part.placement);
     Ok(part.moved_to(next_placement))
 }
@@ -459,12 +459,12 @@ fn find_interior_overlap(
         }
         spent += 1;
         if spent > u64::from(most_boxes) {
-            return Ok(None);
+            return Err(InspectError::Budget { what: "contact overlap", most: u64::from(most_boxes) }.into());
         }
         let c = cur.a.center();
         let va = eval_point(ta, c, sc);
         let vb = eval_point(tb, c, sc);
-        if va.max(vb) < -tol_m {
+        if va < -tol_m && vb < -tol_m {
             return Ok(Some(c));
         }
         for q in octants(&cur.a) {
@@ -520,8 +520,7 @@ fn closest_points_between(
         }
         spent += 1;
         if spent > u64::from(most_boxes) {
-            let d = if best_d.is_finite() { best_d } else { cur.key };
-            return Ok((d, best_a, best_b));
+            return Err(InspectError::Budget { what: "contact distance", most: u64::from(most_boxes) }.into());
         }
 
         // Test closest points of the two boxes (exact in 1 step for touching/axis-aligned boxes!)
@@ -558,19 +557,13 @@ fn closest_points_between(
         }
     }
 
-    Ok((if best_d.is_finite() { best_d } else { lb0 }, best_a, best_b))
+    if !best_d.is_finite() {
+        return Err(ModelError::EmptySolid { function: "contact_graph", arg: "parts" });
+    }
+    Ok((best_d, best_a, best_b))
 }
 
-/// Computes the all-pairs 4-state assembly contact graph (`Intersecting`, `Contact`, `NearGap`,
-/// `Disjoint`) with exact minimum distances and closest witness points for every pair `(i, j)`
-/// (`i < j`) in `parts`.
-pub fn contact_graph<'a, P: Planted<CadPlant>>(
-    g: &mut Graph<'_, P>,
-    parts: &[Part],
-    o: ContactOpts,
-    alloc: Alloc<'a>,
-    scratch: Alloc<'_>,
-) -> Result<Vec<ContactPair, Alloc<'a>>, ModelError> {
+pub(crate) fn validate_contact_opts(o: ContactOpts) -> Result<(), ModelError> {
     if o.contact_tol.as_nm() < 0 {
         return Err(ModelError::Argument {
             function: "contact_graph",
@@ -585,10 +578,76 @@ pub fn contact_graph<'a, P: Planted<CadPlant>>(
             accepted: "at least contact_tol",
         });
     }
-    positive_length("contact_graph", "overlap_tol", o.overlap_tol)?;
+    positive_length("contact_graph", "overlap_tol", o.overlap_tol)
+}
 
+pub(crate) fn contact_pair(
+    pi: &Part,
+    pj: &Part,
+    ti: &Tape<'_>,
+    tj: &Tape<'_>,
+    pair: [u32; 2],
+    o: ContactOpts,
+    sc: &mut Scratch<'_>,
+) -> Result<ContactPair, ModelError> {
+    let bi = ti.aabb();
+    let bj = tj.aabb();
+    if bi.is_empty() || bj.is_empty() {
+        return Err(ModelError::EmptySolid { function: "contact_graph", arg: "parts" });
+    }
+    if !finite_aabb(&bi) || !finite_aabb(&bj) {
+        return Err(ModelError::Inspect(InspectError::Unbounded { what: "contact_graph part" }));
+    }
+    let contact_m = o.contact_tol.as_m();
+    let near_m = o.near_gap_tol.as_m();
+    let overlap_m = o.overlap_tol.as_m();
+    let dist_tol_m = (contact_m * 0.25).clamp(1e-6, 1e-4);
+
+    let overlap = bi.intersect(&bj);
+    if let Some(wp) = find_interior_overlap(ti, tj, &overlap, overlap_m, o.most_boxes / 2, sc)? {
+        let w_len = checked_point(wp)?;
+        return Ok(ContactPair {
+            pair,
+            names: [pi.name, pj.name],
+            kind: ContactKind::Intersecting,
+            distance: Length::ZERO,
+            closest_a: w_len,
+            closest_b: w_len,
+        });
+    }
+
+    let (dist_m, pa, pb) = closest_points_between(ti, tj, &bi, &bj, dist_tol_m, o.most_boxes, sc)?;
+    let kind = if dist_m <= contact_m {
+        ContactKind::Contact
+    } else if dist_m <= near_m {
+        ContactKind::NearGap
+    } else {
+        ContactKind::Disjoint
+    };
+    Ok(ContactPair {
+        pair,
+        names: [pi.name, pj.name],
+        kind,
+        distance: checked_m(dist_m)?,
+        closest_a: checked_point(pa)?,
+        closest_b: checked_point(pb)?,
+    })
+}
+
+/// Computes the all-pairs 4-state assembly contact graph (`Intersecting`, `Contact`, `NearGap`,
+/// `Disjoint`) with exact minimum distances and closest witness points for every pair `(i, j)`
+/// (`i < j`) in `parts`.
+pub fn contact_graph<'a, P: Planted<CadPlant>>(
+    g: &mut Graph<'_, P>,
+    parts: &[Part],
+    o: ContactOpts,
+    alloc: Alloc<'a>,
+    scratch: Alloc<'_>,
+) -> Result<Vec<ContactPair, Alloc<'a>>, ModelError> {
+    validate_contact_opts(o)?;
     let n = parts.len();
-    let pair_cap = n.saturating_mul(n.saturating_sub(1)) / 2;
+    let pair_cap = n.checked_mul(n.saturating_sub(1)).ok_or(ModelError::Alloc { what: "contact_graph pairs" })? / 2;
+    u32::try_from(n).map_err(|_| ModelError::TooManyParts { most: u32::MAX })?;
     let mut out: Vec<ContactPair, Alloc<'a>> = Vec::try_with_capacity_in(pair_cap, alloc)
         .map_err(|_| ModelError::Alloc { what: "contact_graph pairs" })?;
     if n < 2 {
@@ -605,59 +664,12 @@ pub fn contact_graph<'a, P: Planted<CadPlant>>(
     }
 
     let mut sc = Scratch::new(scratch);
-    let contact_m = o.contact_tol.as_m();
-    let near_m = o.near_gap_tol.as_m();
-    let overlap_m = o.overlap_tol.as_m();
-    let dist_tol_m = (contact_m * 0.25).clamp(1e-6, 1e-4);
-
-    for i in 0..n {
-        let Some(pi) = parts.get(i) else { continue };
-        let Some(ti) = tapes.get(i) else { continue };
-        let bi = ti.aabb();
-        for j in (i + 1)..n {
-            let Some(pj) = parts.get(j) else { continue };
-            let Some(tj) = tapes.get(j) else { continue };
-            let bj = tj.aabb();
-
-            let i_u32 = u32::try_from(i).unwrap_or(u32::MAX);
-            let j_u32 = u32::try_from(j).unwrap_or(u32::MAX);
-
-            // Check strict interior overlap first when bounding boxes meet.
-            let overlap = bi.intersect(&bj);
-            if !overlap.is_empty()
-                && let Some(wp) = find_interior_overlap(ti, tj, &overlap, overlap_m, o.most_boxes / 2, &mut sc)?
-            {
-                let w_len = [Length::m(wp.x), Length::m(wp.y), Length::m(wp.z)];
-                out.try_push(ContactPair {
-                    pair: [i_u32, j_u32],
-                    names: [pi.name, pj.name],
-                    kind: ContactKind::Intersecting,
-                    distance: Length::ZERO,
-                    closest_a: w_len,
-                    closest_b: w_len,
-                })
-                .map_err(|_| ModelError::Alloc { what: "contact_graph pairs" })?;
-                continue;
-            }
-
-            let (dist_m, pa, pb) = closest_points_between(ti, tj, &bi, &bj, dist_tol_m, o.most_boxes, &mut sc)?;
-            let kind = if dist_m <= contact_m {
-                ContactKind::Contact
-            } else if dist_m <= near_m {
-                ContactKind::NearGap
-            } else {
-                ContactKind::Disjoint
-            };
-            let reported_dist = if dist_m <= 1e-7 { Length::ZERO } else { Length::m(dist_m) };
-            out.try_push(ContactPair {
-                pair: [i_u32, j_u32],
-                names: [pi.name, pj.name],
-                kind,
-                distance: reported_dist,
-                closest_a: [Length::m(pa.x), Length::m(pa.y), Length::m(pa.z)],
-                closest_b: [Length::m(pb.x), Length::m(pb.y), Length::m(pb.z)],
-            })
-            .map_err(|_| ModelError::Alloc { what: "contact_graph pairs" })?;
+    for (i, (pi, ti)) in parts.iter().zip(tapes.iter()).enumerate() {
+        for (j, (pj, tj)) in parts.iter().zip(tapes.iter()).enumerate().skip(i + 1) {
+            let too_many = |_| ModelError::TooManyParts { most: u32::MAX };
+            let pair = [u32::try_from(i).map_err(too_many)?, u32::try_from(j).map_err(too_many)?];
+            let entry = contact_pair(pi, pj, ti, tj, pair, o, &mut sc)?;
+            out.try_push(entry).map_err(|_| ModelError::Alloc { what: "contact_graph pairs" })?;
         }
     }
 
@@ -723,8 +735,10 @@ fn edge_interp(
     v01: f64,
 ) -> (f64, f64) {
     let frac = |a: f64, b: f64| -> f64 {
-        let d = b - a;
-        if d.abs() <= 1e-18 { 0.5 } else { (-a / d).clamp(0.0, 1.0) }
+        // Crossing endpoints have opposite sign. Scale before adding to avoid overflow.
+        let scale = a.abs().max(b.abs());
+        let left = a.abs() / scale;
+        left / (left + b.abs() / scale)
     };
     match edge {
         0 => (x0 + step * frac(v00, v10), y0),
@@ -734,55 +748,42 @@ fn edge_interp(
     }
 }
 
-fn edge_id(edge: u8, ix: u32, iy: u32, nx: u32, ny: u32) -> u32 {
-    let horiz_count = nx.saturating_mul(ny);
+// Both planes fit by the checked 2 * total_samples allocation. The cell
+// origin has a right and a top neighbor, so every offset stays in its plane.
+fn edge_id(edge: u8, at: usize, stride: usize, plane: usize) -> usize {
     match edge {
-        // Horizontal edge at (ix, iy)
-        0 => iy.saturating_mul(nx).saturating_add(ix),
-        // Vertical edge at (ix + 1, iy)
-        1 => horiz_count
-            .saturating_add(iy.saturating_mul(nx))
-            .saturating_add(ix.saturating_add(1)),
-        // Horizontal edge at (ix, iy + 1)
-        2 => iy.saturating_add(1).saturating_mul(nx).saturating_add(ix),
-        // Vertical edge at (ix, iy)
-        _ => horiz_count
-            .saturating_add(iy.saturating_mul(nx))
-            .saturating_add(ix),
+        0 => at,
+        1 => plane + at + 1,
+        2 => at + stride,
+        _ => plane + at,
     }
 }
 
-fn uf_find(parent: &mut [u32], mut x: u32) -> u32 {
-    let mut root = x;
-    for _ in 0..64 {
-        let idx = usize::try_from(root).unwrap_or(0);
-        let p = parent.get(idx).copied().unwrap_or(root);
-        if p == root {
-            break;
-        }
-        root = p;
+pub(crate) fn uf_find(parent: &mut [usize], mut x: usize) -> usize {
+    while x != parent[x] {
+        let next = parent[parent[x]];
+        parent[x] = next;
+        x = next;
     }
-    for _ in 0..64 {
-        let idx = usize::try_from(x).unwrap_or(0);
-        let p = parent.get(idx).copied().unwrap_or(root);
-        if p == root {
-            break;
-        }
-        if let Some(slot) = parent.get_mut(idx) {
-            *slot = root;
-        }
-        x = p;
-    }
-    root
+    x
 }
 
-fn uf_union(parent: &mut [u32], a: u32, b: u32) {
+fn uf_union(parent: &mut [usize], rank: &mut [u8], a: usize, b: usize) {
     let ra = uf_find(parent, a);
     let rb = uf_find(parent, b);
-    if ra != rb {
-        let idx = usize::try_from(rb).unwrap_or(0);
-        if let Some(slot) = parent.get_mut(idx) {
-            *slot = ra;
+    if ra == rb {
+        return;
+    }
+    // Zero marks an unused edge. Each rank increment doubles the minimum
+    // component size, so even a full u32 edge table fits in 33 ranks.
+    rank[ra] = rank[ra].max(1);
+    rank[rb] = rank[rb].max(1);
+    if rank[ra] < rank[rb] {
+        parent[ra] = rb;
+    } else {
+        parent[rb] = ra;
+        if rank[ra] == rank[rb] {
+            rank[ra] += 1;
         }
     }
 }
@@ -815,21 +816,25 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
     let t2 = section(&t3, &plane, scratch).map_err(ModelError::Compile)?;
     let b = t2.aabb();
 
-    let step_nm = u64::try_from(o.step.as_nm()).unwrap_or(1);
+    if b.is_empty() {
+        return Ok(SectionReport::EMPTY);
+    }
+    if !finite_aabb(&b) {
+        return Err(InspectError::Unbounded { what: "section bounds" }.into());
+    }
+    let step_nm = o.step.as_nm().unsigned_abs();
     let margin_m = 2.0 * o.step.as_m();
     let min_x = b.lo.x - margin_m;
     let max_x = b.hi.x + margin_m;
     let min_y = b.lo.y - margin_m;
     let max_y = b.hi.y + margin_m;
 
-    let cells = |span: f64| {
-        let length: Length = Length::m(span.max(0.0));
-        u64::try_from(length.as_nm().max(1)).unwrap_or(1).div_ceil(step_nm).max(1)
+    let cells = |span: f64| -> Result<u64, ModelError> {
+        Ok(checked_m(span)?.as_nm().unsigned_abs().div_ceil(step_nm).max(1))
     };
-    let cells_x = cells(max_x - min_x);
-    let cells_y = cells(max_y - min_y);
-    let total_cells = cells_x.saturating_mul(cells_y);
-    if total_cells > o.most_cells {
+    let cells_x = cells(max_x - min_x)?;
+    let cells_y = cells(max_y - min_y)?;
+    if !cells_x.checked_mul(cells_y).is_some_and(|count| count <= o.most_cells) {
         return Err(ModelError::Argument {
             function: "section_metrics",
             arg: "step",
@@ -852,6 +857,12 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
     let total_samples = nx_us
         .checked_mul(ny_us)
         .ok_or(ModelError::Alloc { what: "section sample grid" })?;
+
+    // Horizontal and vertical IDs each occupy one full grid. Validate before allocating either.
+    let edge_table_len = total_samples
+        .checked_mul(2)
+        .filter(|len| u32::try_from(*len).is_ok())
+        .ok_or(ModelError::Alloc { what: "section edge table" })?;
 
     let step_m = o.step.as_m();
     let origin_x = 0.5 * (min_x + max_x) - 0.5 * f64::from(nx - 1) * step_m;
@@ -889,27 +900,26 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
         values.try_push(0.0).map_err(|_| ModelError::Alloc { what: "section sample grid" })?;
     }
 
-    for iy in 0..ny {
+    for (row_idx, iy) in (0..ny).enumerate() {
         let y = origin_y + f64::from(iy) * step_m;
         ys.fill(y);
-        let row_start = usize::try_from(iy).unwrap_or(0).saturating_mul(nx_us);
-        if let Some(row) = values.get_mut(row_start..row_start + nx_us) {
-            eval_points(eval_tape, Points { x: &xs, y: &ys, z: &zs }, row, Lanes::Eight, &mut sc)?;
+        let row_start = row_idx * nx_us;
+        let row = &mut values[row_start..row_start + nx_us];
+        eval_points(eval_tape, Points { x: &xs, y: &ys, z: &zs }, row, Lanes::Eight, &mut sc)?;
+        if row.iter().any(|v| !v.is_finite()) {
+            return Err(ModelError::Argument {
+                function: "section_metrics", arg: "solid", accepted: "finite section samples",
+            });
         }
     }
 
-    // Union-find over grid edge IDs (`2 * nx * ny`) for exact closed-loop counting.
-    let edge_table_len = total_samples
-        .checked_mul(2)
-        .ok_or(ModelError::Alloc { what: "section edge table" })?;
-    let mut parent: Vec<u32, Alloc<'_>> = Vec::try_with_capacity_in(edge_table_len, scratch)
+    let mut parent: Vec<usize, Alloc<'_>> = Vec::try_with_capacity_in(edge_table_len, scratch)
         .map_err(|_| ModelError::Alloc { what: "section union-find" })?;
-    let mut active: Vec<u8, Alloc<'_>> = Vec::try_with_capacity_in(edge_table_len, scratch)
+    let mut rank: Vec<u8, Alloc<'_>> = Vec::try_with_capacity_in(edge_table_len, scratch)
         .map_err(|_| ModelError::Alloc { what: "section active edges" })?;
     for k in 0..edge_table_len {
-        let ku = u32::try_from(k).unwrap_or(u32::MAX);
-        parent.try_push(ku).map_err(|_| ModelError::Alloc { what: "section union-find" })?;
-        active.try_push(0).map_err(|_| ModelError::Alloc { what: "section active edges" })?;
+        parent.try_push(k).map_err(|_| ModelError::Alloc { what: "section union-find" })?;
+        rank.try_push(0).map_err(|_| ModelError::Alloc { what: "section active edges" })?;
     }
 
     let mut area_m2 = 0.0f64;
@@ -920,16 +930,15 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
     let mut by1 = f64::NEG_INFINITY;
     let mut any_seg = false;
 
-    for iy in 0..(ny - 1) {
-        let row0 = usize::try_from(iy).unwrap_or(0).saturating_mul(nx_us);
-        let row1 = row0.saturating_add(nx_us);
+    for (row_idx, iy) in (0..ny - 1).enumerate() {
+        let row0 = row_idx * nx_us;
+        let row1 = row0 + nx_us;
         let y0 = origin_y + f64::from(iy) * step_m;
-        for ix in 0..(nx - 1) {
-            let ix_us = usize::try_from(ix).unwrap_or(0);
-            let v00 = values.get(row0 + ix_us).copied().unwrap_or(1.0);
-            let v10 = values.get(row0 + ix_us + 1).copied().unwrap_or(1.0);
-            let v11 = values.get(row1 + ix_us + 1).copied().unwrap_or(1.0);
-            let v01 = values.get(row1 + ix_us).copied().unwrap_or(1.0);
+        for (ix_us, ix) in (0..nx - 1).enumerate() {
+            let v00 = values[row0 + ix_us];
+            let v10 = values[row0 + ix_us + 1];
+            let v11 = values[row1 + ix_us + 1];
+            let v01 = values[row1 + ix_us];
 
             let m0: u8 = if v00 <= 0.0 { 1 } else { 0 };
             let m1: u8 = if v10 <= 0.0 { 2 } else { 0 };
@@ -940,7 +949,7 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
                 continue;
             }
 
-            let center_in = 0.25 * (v00 + v10 + v11 + v01) <= 0.0;
+            let center_in = 0.25 * v00 + 0.25 * v10 + 0.25 * v11 + 0.25 * v01 <= 0.0;
             let segs: [(u8, u8); 2] = match mask {
                 1 => [(0, 3), (255, 255)],
                 2 => [(1, 0), (255, 255)],
@@ -980,21 +989,16 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
                 any_seg = true;
 
                 perim_m += blaze_math::hypot(p1.0 - p0.0, p1.1 - p0.1);
-                area_m2 += 0.5 * (p0.0 * p1.1 - p1.0 * p0.1);
+                area_m2 += 0.5 * ((p0.0 - origin_x) * (p1.1 - origin_y) - (p1.0 - origin_x) * (p0.1 - origin_y));
 
                 bx0 = bx0.min(p0.0).min(p1.0);
                 by0 = by0.min(p0.1).min(p1.1);
                 bx1 = bx1.max(p0.0).max(p1.0);
                 by1 = by1.max(p0.1).max(p1.1);
 
-                let id_a = edge_id(ea, ix, iy, nx, ny);
-                let id_b = edge_id(eb, ix, iy, nx, ny);
-                for id in [id_a, id_b] {
-                    if let Some(slot) = active.get_mut(usize::try_from(id).unwrap_or(0)) {
-                        *slot = 1;
-                    }
-                }
-                uf_union(&mut parent, id_a, id_b);
+                let id_a = edge_id(ea, row0 + ix_us, nx_us, total_samples);
+                let id_b = edge_id(eb, row0 + ix_us, nx_us, total_samples);
+                uf_union(&mut parent, &mut rank, id_a, id_b);
             }
         }
     }
@@ -1005,11 +1009,8 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
 
     let mut loop_count = 0u32;
     for k in 0..edge_table_len {
-        if active.get(k).copied().unwrap_or(0) == 1 {
-            let ku = u32::try_from(k).unwrap_or(u32::MAX);
-            if uf_find(&mut parent, ku) == ku {
-                loop_count = loop_count.saturating_add(1);
-            }
+        if rank[k] != 0 && parent[k] == k {
+            loop_count += 1;
         }
     }
 
@@ -1017,6 +1018,6 @@ pub fn section_metrics<K: Ex, P: Planted<CadPlant>>(
         loop_count,
         area_mm2: area_m2.abs() * 1_000_000.0,
         perimeter_mm: perim_m * 1_000.0,
-        bounds_xy: [Length::m(bx0), Length::m(by0), Length::m(bx1), Length::m(by1)],
+        bounds_xy: [checked_m(bx0)?, checked_m(by0)?, checked_m(bx1)?, checked_m(by1)?],
     })
 }

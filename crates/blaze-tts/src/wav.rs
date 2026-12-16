@@ -9,7 +9,7 @@ use blaze_own::{Alloc, DropWith, cap::Vec};
 
 use crate::{
     TtsError,
-    num::{f32_clamp, f32_sanitize, f32_to_i16_pcm, usize_to_u32},
+    num::{f32_clamp, f32_sanitize, f32_to_i16_pcm},
 };
 
 /// Standard canonical RIFF/WAVE header length in bytes.
@@ -99,6 +99,24 @@ impl<'a> DropWith<Alloc<'a>> for WavBuffer {
     }
 }
 
+/// Both directions require a nonzero frame size and a representable byte rate.
+struct FrameLayout {
+    block_align: u16,
+    byte_rate: u32,
+}
+
+impl FrameLayout {
+    fn try_new(pcm: Pcm, format: WavFormat) -> Option<Self> {
+        if pcm.rate == 0 || pcm.channels == 0 || pcm.channels > 8 {
+            return None;
+        }
+        // One to eight channels of two or four bytes each.
+        let block_align = pcm.channels * (format.bits_per_sample() / 8);
+        let byte_rate = pcm.rate.checked_mul(u32::from(block_align))?;
+        Some(Self { block_align, byte_rate })
+    }
+}
+
 /// Parsed RIFF/WAVE header fields for deterministic verification.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct WavHeader {
@@ -158,6 +176,20 @@ impl WavHeader {
                 reason: "bits_per_sample mismatches format tag",
             });
         }
+        let pcm = Pcm { rate, channels };
+        let layout = FrameLayout::try_new(pcm, format).ok_or(TtsError::InvalidWavHeader {
+            reason: "invalid rate, channel count or byte rate overflow",
+        })?;
+        if block_align != layout.block_align || byte_rate != layout.byte_rate {
+            return Err(TtsError::InvalidWavHeader {
+                reason: "block alignment or byte rate mismatches audio format",
+            });
+        }
+        if data_bytes % u32::from(layout.block_align) != 0 {
+            return Err(TtsError::InvalidWavHeader {
+                reason: "data chunk ends in a partial audio frame",
+            });
+        }
         let expected_riff = data_bytes.checked_add(36).ok_or(TtsError::InvalidWavHeader {
             reason: "RIFF chunk size overflow",
         })?;
@@ -166,13 +198,7 @@ impl WavHeader {
                 reason: "RIFF chunk size does not equal 36 + data_bytes",
             });
         }
-        let expected_total = usize::try_from(data_bytes)
-            .ok()
-            .and_then(|d| d.checked_add(WAV_HEADER_BYTES))
-            .ok_or(TtsError::InvalidWavHeader {
-                reason: "WAV total size overflow",
-            })?;
-        if bytes.len() != expected_total {
+        if usize::try_from(data_bytes) != Ok(bytes.len() - WAV_HEADER_BYTES) {
             return Err(TtsError::InvalidWavHeader {
                 reason: "buffer length does not match 44 + data_bytes",
             });
@@ -180,7 +206,7 @@ impl WavHeader {
 
         Ok(Self {
             format,
-            pcm: Pcm { rate, channels },
+            pcm,
             byte_rate,
             block_align,
             bits_per_sample,
@@ -222,9 +248,8 @@ pub fn encode_wav(
 ) -> Result<WavBuffer, TtsError> using alloc: Alloc<'_> {
     let rate = opts.pcm.rate;
     let channels = opts.pcm.channels;
-    if rate == 0 || channels == 0 || channels > 8 {
-        return Err(TtsError::InvalidAudioFormat { rate, channels });
-    }
+    let FrameLayout { block_align, byte_rate } = FrameLayout::try_new(opts.pcm, opts.format)
+        .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
     let ch_usize = usize::from(channels);
     if samples.len() % ch_usize != 0 {
         return Err(TtsError::InvalidAudioFormat { rate, channels });
@@ -235,25 +260,16 @@ pub fn encode_wav(
         .len()
         .checked_mul(bytes_per_sample)
         .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
-    let data_bytes = usize_to_u32(data_bytes_usize)
-        .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
+    let data_bytes = u32::try_from(data_bytes_usize)
+        .map_err(|_| TtsError::InvalidAudioFormat { rate, channels })?;
     let riff_chunk_size = data_bytes
         .checked_add(36)
-        .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
-
-    let bps_u16 = u16::try_from(bytes_per_sample)
-        .map_err(|_| TtsError::InvalidAudioFormat { rate, channels })?;
-    let block_align = channels
-        .checked_mul(bps_u16)
-        .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
-    let byte_rate = rate
-        .checked_mul(u32::from(block_align))
         .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
 
     let total_bytes = WAV_HEADER_BYTES
         .checked_add(data_bytes_usize)
         .ok_or(TtsError::InvalidAudioFormat { rate, channels })?;
-    let mut out = Vec::with_capacity(total_bytes);
+    let mut out = Vec::try_with_capacity(total_bytes).map_err(TtsError::Allocation)?;
 
     // RIFF header (12 bytes)
     out.extend_from_slice(b"RIFF");

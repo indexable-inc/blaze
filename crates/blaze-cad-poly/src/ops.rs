@@ -127,6 +127,14 @@ pub fn extrude_faces(
         f += 1;
     }
 
+    // An open boundary needs both original and extruded endpoints.
+    for edge in 0..adj.edge_count() {
+        if adj.is_boundary(edge) {
+            let pe = adj.edge(edge);
+            v_role.as_mut_slice()[idx(pe.v0)] |= 2;
+            v_role.as_mut_slice()[idx(pe.v1)] |= 2;
+        }
+    }
     let mut out = PolyMesh::new();
     out.set_counters(mesh.next_lineage_counter(), mesh.next_op_counter());
     let op = out.alloc_op();
@@ -431,11 +439,15 @@ pub fn inset_faces(
             let in_next = cross(nrm, e_next);
             let bis = add(in_prev, in_next);
             let denom = dot(bis, in_next);
-            let miter = if abs(denom) > 1e-9 {
-                scale(bis, d_in / denom)
-            } else {
-                scale(in_next, d_in)
-            };
+            if !denom.is_finite() || denom <= 1e-9 {
+                with alloc = scratch {
+                    inset_ring.free();
+                    fmask.free();
+                }
+                out.free(alloc);
+                return Err(PolyError::DegenerateFace);
+            }
+            let miter = scale(bis, d_in / denom);
             let q = add(add(p_cur, miter), depth_vec);
             let qid = match out.add_vertex(q, alloc) {
                 Ok(id) => id,
@@ -461,7 +473,15 @@ pub fn inset_faces(
 
         // Validate that the inset polygon did not invert (area normal must agree with `nrm`).
         let inset_area_vec = polygon_area_vec(out.vertices(), inset_ring.as_slice());
-        if dot(inset_area_vec, nrm) <= 1e-12 {
+        // Offsetting past a square's centre reverses every edge but preserves winding.
+        let area = dot(inset_area_vec, nrm);
+        if !area.is_finite() || area <= 1e-12 || (0..n).any(|k| {
+            let next = (k + 1) % n;
+            let edge = sub(mesh.vertex(fv[next]), mesh.vertex(fv[k]));
+            let inner = sub(out.vertex(inset_ring[next]), out.vertex(inset_ring[k]));
+            let advance = dot(edge, inner);
+            !advance.is_finite() || advance <= 0.0
+        }) {
             with alloc = scratch {
                 inset_ring.free();
                 fmask.free();
@@ -566,12 +586,10 @@ fn face_corner_miter(mesh: &PolyMesh, f: u32, slot: usize, w: f64) -> Option<[f6
     let in_next = cross(nrm, e_out);
     let bis = add(in_prev, in_next);
     let denom = dot(bis, in_next);
-    let offset = if abs(denom) > 1e-9 {
-        scale(bis, w / denom)
-    } else {
-        scale(in_next, w)
-    };
-    Some(add(p_cur, offset))
+    if !denom.is_finite() || denom <= 1e-9 {
+        return None;
+    }
+    Some(add(p_cur, scale(bis, w / denom)))
 }
 
 /// Slides `p_cur` along edge `p_cur -> p_other` so that its perpendicular distance from the
@@ -581,11 +599,15 @@ fn slide_along_edge(p_cur: [f64; 3], p_other: [f64; 3], p_bev: [f64; 3], w: f64)
     let dir_bev = unit(sub(p_bev, p_cur))?;
     let c = dot(dir_slide, dir_bev);
     let sin_sq = 1.0 - c * c;
-    let s = if sin_sq > 1e-12 { sqrt(sin_sq) } else { 1.0 };
-    let slide_dist = w / s;
+    if !sin_sq.is_finite() || sin_sq <= 1e-12 {
+        return None;
+    }
+    let slide_dist = w / sqrt(sin_sq);
     let edge_len = len(sub(p_other, p_cur));
-    let clamped = if slide_dist > edge_len * 0.49 { edge_len * 0.49 } else { slide_dist };
-    Some(add(p_cur, scale(dir_slide, clamped)))
+    if slide_dist >= edge_len {
+        return None;
+    }
+    Some(add(p_cur, scale(dir_slide, slide_dist)))
 }
 
 /// Bevels all manifold edges matching `edge_selector` by offset `width` with `segments`
@@ -619,7 +641,8 @@ pub fn bevel_edges(
     let mut e = 0u32;
     while e < ec {
         if emask[idx(e)] != 0 {
-            if adj.edge_halves(e).len() != 2 {
+            let hs = adj.edge_halves(e);
+            if hs.len() != 2 || hs[0].origin != hs[1].target || hs[0].face == hs[1].face {
                 with alloc = scratch {
                     emask.free();
                 }
@@ -649,6 +672,10 @@ pub fn bevel_edges(
     // All tables share the same lifetime and cleanup on allocation failure.
     let setup = with alloc = scratch {
         (|| -> Result<(), PolyError> {
+            // Each selected edge emits four ribbon corners per segment.
+            if segments > u32::MAX / 4 / selected_edges {
+                return Err(PolyError::InvalidParameter);
+            }
             face_corner_start.try_reserve_exact(idx(fc) + 1)?;
             let mut total_corners = 0u32;
             for f in 0..fc {
@@ -783,10 +810,24 @@ pub fn bevel_edges(
             k += 1;
         }
 
-        // Walk the CW fan: next face `m+1` has `out_edge == current.in_edge`.
-        let mut cur_idx = start_pos;
+        // Require one unique successor per corner and a single closed cycle.
+        // A disconnected fan would leave some endpoint arc offsets at u32::MAX.
+        let start_edge = fan[start_pos].out_edge;
+        fan.as_mut_slice().sort_unstable_by_key(|c| c.out_edge);
+        if emask[idx(start_edge)] == 0 || fan.as_slice().windows(2).any(|w| w[0].out_edge == w[1].out_edge) {
+            failed = Some(PolyError::NonManifoldVertex);
+            break;
+        }
+        let mut target_edge = start_edge;
         let mut steps = 0usize;
         while steps < deg {
+            let cur_idx = match fan.as_slice().binary_search_by_key(&target_edge, |c| c.out_edge) {
+                Ok(i) => i,
+                Err(_) => {
+                    failed = Some(PolyError::NonManifoldVertex);
+                    break;
+                }
+            };
             let cur_c = fan[cur_idx];
             with alloc = scratch {
                 if let Err(e) = push_cap(&mut ordered_fan, cur_c) {
@@ -796,23 +837,16 @@ pub fn bevel_edges(
             if failed.is_some() {
                 break;
             }
-            let target_edge = cur_c.in_edge;
-            let mut next_idx = cur_idx;
-            let mut scan = 0usize;
-            while scan < deg {
-                if scan != cur_idx && fan[scan].out_edge == target_edge {
-                    next_idx = scan;
-                    break;
-                }
-                scan += 1;
-            }
-            cur_idx = next_idx;
+            target_edge = cur_c.in_edge;
             steps += 1;
+            if target_edge == start_edge {
+                break;
+            }
         }
         if failed.is_some() {
             break;
         }
-        if ordered_fan.len() != deg {
+        if target_edge != start_edge || ordered_fan.len() != deg {
             failed = Some(PolyError::NonManifoldVertex);
             break;
         }
@@ -1077,9 +1111,7 @@ pub fn bevel_edges(
                     let p2 = slide_along_edge(pv, mesh.vertex(c_last.next_v), mesh.vertex(c_last.prev_v), w);
                     match (p1, p2) {
                         (Some(a), Some(b)) => Some(lerp(a, b, 0.5)),
-                        (Some(a), None) => Some(a),
-                        (None, Some(b)) => Some(b),
-                        (None, None) => None,
+                        (Some(_), None) | (None, Some(_)) | (None, None) => None,
                     }
                 };
                 match p_slide {
@@ -1378,12 +1410,30 @@ pub fn bevel_edges(
     let mut f = 0u32;
     while f < fc {
         let base = face_corner_start[idx(f)];
-        let n = mesh.face_vertices(f).len();
+        let fv = mesh.face_vertices(f);
+        let n = fv.len();
         ring_buf.clear();
         let mut slot = 0usize;
         while slot < n {
             let cid = idx(base + u32_len(slot));
             let (ex_s, ex_e) = extra_range[cid];
+            // The profile may replace a corner with an arc. Compare the
+            // last point of this arc to the first point of the next one.
+            let next = (slot + 1) % n;
+            let next_id = idx(base + u32_len(next));
+            let (ns, ne) = extra_range[next_id];
+            let a = if ex_e > ex_s { extra_verts[idx(ex_e - 1)] } else { corner_vid[cid] };
+            let b = if ne > ns { extra_verts[idx(ns)] } else { corner_vid[next_id] };
+            if a >= out.vertex_count() || b >= out.vertex_count() {
+                failed = Some(PolyError::NonManifoldVertex);
+                break;
+            }
+            let edge = sub(mesh.vertex(fv[next]), mesh.vertex(fv[slot]));
+            let advance = dot(edge, sub(out.vertex(b), out.vertex(a)));
+            if !advance.is_finite() || advance <= 0.0 {
+                failed = Some(PolyError::InvalidParameter);
+                break;
+            }
             if ex_e > ex_s {
                 let mut k = ex_s;
                 while k < ex_e {
@@ -1431,6 +1481,10 @@ pub fn bevel_edges(
             if emask[idx(e)] != 0 {
                 let a0 = edge_arc_v0[idx(e)];
                 let a1 = edge_arc_v1[idx(e)];
+                if a0 == u32::MAX || a1 == u32::MAX {
+                    failed = Some(PolyError::NonManifoldVertex);
+                    break;
+                }
                 let hs = adj.edge_halves(e);
                 let mat = mesh.face_meta(hs[0].face).mat;
                 let mut sk = 0u32;
@@ -1851,11 +1905,17 @@ fn subsurf_one_level(
                 let v_next = fv[(k + 1) % n];
                 let e_prev = match adj.find_edge(v_prev, v_cur) {
                     Some(id) => vc + id,
-                    None => v_cur,
+                    None => {
+                        build_err = Some(PolyError::DegenerateFace);
+                        break;
+                    }
                 };
                 let e_next = match adj.find_edge(v_cur, v_next) {
                     Some(id) => vc + id,
-                    None => v_cur,
+                    None => {
+                        build_err = Some(PolyError::DegenerateFace);
+                        break;
+                    }
                 };
                 if let Err(err) = out.add_face(&[v_cur, e_next, f_vid, e_prev], meta, alloc) {
                     build_err = Some(err);
@@ -1931,8 +1991,18 @@ pub fn subsurf(
             return Err(PolyError::InvalidParameter);
         }
     }
-    if levels == 0 {
+    if levels == 0 || mesh.face_count() == 0 {
         return mesh.clone_in(alloc);
+    }
+
+    // Each corner produces a quad. Reject impossible requests before
+    // allocating exponentially growing intermediate meshes.
+    let mut corners = 0u32;
+    for f in 0..mesh.face_count() {
+        corners = corners.checked_add(u32_len(mesh.face_vertices(f).len())).ok_or(PolyError::InvalidParameter)?;
+    }
+    for _level in 0..levels {
+        corners = corners.checked_mul(4).ok_or(PolyError::InvalidParameter)?;
     }
 
     let mut cur_creases: CompactVec<EdgeCrease> = with alloc = scratch {
@@ -2053,6 +2123,14 @@ pub fn bisect_mesh(
     while vi < vc {
         let p = mesh.vertex(vi);
         let d = dot(sub(p, plane_origin), n_unit);
+        if !d.is_finite() {
+            with alloc = scratch {
+                dists.free();
+                keep_map.free();
+            }
+            out.free(alloc);
+            return Err(PolyError::NonFiniteCoordinate);
+        }
         let mapped = if d <= EPS {
             // Snap vertices within EPS onto the exact plane.
             let q = if abs(d) <= EPS { sub(p, scale(n_unit, d)) } else { p };
@@ -2080,6 +2158,20 @@ pub fn bisect_mesh(
         }
         vi += 1;
     }
+
+    // Both original edges and triangulation diagonals use the same crossing
+    // rule. Opposite finite distances can overflow when subtracted directly.
+    let cut_vertex = |dst: &mut PolyMesh, a: u32, b: u32| -> Result<u32, PolyError> {
+        let da = abs(dists[idx(a)]);
+        let db = abs(dists[idx(b)]);
+        let longest = if da > db { da } else { db };
+        let wa = db / longest;
+        let wb = da / longest;
+        let sum = wa + wb;
+        let p = add(scale(mesh.vertex(a), wa / sum), scale(mesh.vertex(b), wb / sum));
+        let drift = dot(sub(p, plane_origin), n_unit);
+        dst.add_vertex(sub(p, scale(n_unit, drift)), alloc)
+    };
 
     // Build deterministic edge-cut lookup for straddling edges `(lo, hi) -> cut_vid`.
     let adj = match mesh.build_adjacency(scratch) {
@@ -2112,12 +2204,7 @@ pub fn bisect_mesh(
         let d0 = dists[idx(pe.v0)];
         let d1 = dists[idx(pe.v1)];
         let cut_id = if (d0 < -EPS && d1 > EPS) || (d0 > EPS && d1 < -EPS) {
-            let t = d0 / (d0 - d1);
-            let p_cut = lerp(mesh.vertex(pe.v0), mesh.vertex(pe.v1), t);
-            // Snap onto exact plane to eliminate rounding drift.
-            let err_d = dot(sub(p_cut, plane_origin), n_unit);
-            let p_exact = sub(p_cut, scale(n_unit, err_d));
-            match out.add_vertex(p_exact, alloc) {
+            match cut_vertex(&mut out, pe.v0, pe.v1) {
                 Ok(id) => id,
                 Err(err) => {
                     with alloc = scratch {
@@ -2149,6 +2236,7 @@ pub fn bisect_mesh(
     // Clip every face against the half-space.
     let mut clipped: CompactVec<u32> = CompactVec::new();
     let mut tris_buf: CompactVec<[u32; 3]> = CompactVec::new();
+    let mut diagonal_cuts: CompactVec<((u32, u32), u32)> = CompactVec::new();
     let mut clip_err: Option<PolyError> = None;
 
     let mut f = 0u32;
@@ -2186,9 +2274,10 @@ pub fn bisect_mesh(
         } else if !has_neg && has_pos {
             // Entirely outside: discard.
         } else if !has_neg && !has_pos {
-            // Coplanar with the cut plane: keep only if facing opposite to cut normal (not a duplicate cap).
+            // Keep coplanar faces bounding the retained solid. Their edges
+            // are already paired and will not be capped a second time.
             if let Some(fnrm) = mesh.face_normal(f) {
-                if dot(fnrm, n_unit) < 0.0 {
+                if dot(fnrm, n_unit) > 0.0 {
                     clipped.clear();
                     with alloc = scratch {
                         for &v in fv {
@@ -2224,7 +2313,6 @@ pub fn bisect_mesh(
                     let da = dists[idx(a)];
                     let db = dists[idx(b)];
                     let a_in = da <= EPS;
-                    let b_in = db <= EPS;
 
                     if a_in {
                         let ka = keep_map[idx(a)];
@@ -2244,7 +2332,11 @@ pub fn bisect_mesh(
                             Some(eid) => edge_cut_vid[idx(eid)],
                             None => u32::MAX,
                         };
-                        if cut_v != u32::MAX && (clipped.is_empty() || clipped[clipped.len() - 1] != cut_v) {
+                        if cut_v == u32::MAX {
+                            clip_err = Some(PolyError::DegenerateFace);
+                            break;
+                        }
+                        if clipped.is_empty() || clipped[clipped.len() - 1] != cut_v {
                             with alloc = scratch {
                                 if let Err(e) = push_cap(&mut clipped, cut_v) {
                                     clip_err = Some(PolyError::Alloc(e));
@@ -2255,7 +2347,6 @@ pub fn bisect_mesh(
                             }
                         }
                     }
-                    let _ = b_in;
                     i += 1;
                 }
                 if clipped.len() >= 2 && clipped[0] == clipped[clipped.len() - 1] {
@@ -2270,9 +2361,44 @@ pub fn bisect_mesh(
                 // Concave straddling face: triangulate first so every sub-triangle is convex.
                 tris_buf.clear();
                 if let Err(e) = triangulate_face_3d(mesh.vertices(), fv, &mut tris_buf, scratch) {
-                    clip_err = Some(PolyError::Alloc(e));
+                    clip_err = Some(e);
                 } else {
+                    // Each interior diagonal occurs in both directions. Create
+                    // one cut ID and reuse it on the other triangle to avoid
+                    // introducing a crack on the clipped face.
+                    diagonal_cuts.clear();
                     for &tri in tris_buf.as_slice() {
+                        for i in 0..3 {
+                            let a = tri[i];
+                            let b = tri[(i + 1) % 3];
+                            let da = dists[idx(a)];
+                            let db = dists[idx(b)];
+                            let crosses = (da < -EPS && db > EPS) || (da > EPS && db < -EPS);
+                            if a < b && crosses && adj.find_edge(a, b).is_none() {
+                                let id = match cut_vertex(&mut out, a, b) {
+                                    Ok(id) => id,
+                                    Err(err) => {
+                                        clip_err = Some(err);
+                                        break;
+                                    }
+                                };
+                                with alloc = scratch {
+                                    if let Err(err) = push_cap(&mut diagonal_cuts, ((a, b), id)) {
+                                        clip_err = Some(PolyError::Alloc(err));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if clip_err.is_some() {
+                            break;
+                        }
+                    }
+                    diagonal_cuts.sort_unstable();
+                    for &tri in tris_buf.as_slice() {
+                        if clip_err.is_some() {
+                            break;
+                        }
                         clipped.clear();
                         let mut i = 0usize;
                         while i < 3 {
@@ -2297,20 +2423,21 @@ pub fn bisect_mesh(
                                 let cut_v = match adj.find_edge(a, b) {
                                     Some(eid) => edge_cut_vid[idx(eid)],
                                     None => {
-                                        // Interior diagonal of concave face: interpolate on the fly.
-                                        let t = da / (da - db);
-                                        let p_cut = lerp(mesh.vertex(a), mesh.vertex(b), t);
-                                        let err_d = dot(sub(p_cut, plane_origin), n_unit);
-                                        match out.add_vertex(sub(p_cut, scale(n_unit, err_d)), alloc) {
-                                            Ok(id) => id,
-                                            Err(err) => {
-                                                clip_err = Some(err);
-                                                u32::MAX
+                                        let key = if a < b { (a, b) } else { (b, a) };
+                                        match diagonal_cuts.as_slice().binary_search_by_key(&key, |entry| entry.0) {
+                                            Ok(pos) => diagonal_cuts[pos].1,
+                                            Err(_) => {
+                                                clip_err = Some(PolyError::DegenerateFace);
+                                                break;
                                             }
                                         }
                                     }
                                 };
-                                if cut_v != u32::MAX && (clipped.is_empty() || clipped[clipped.len() - 1] != cut_v) {
+                                if cut_v == u32::MAX {
+                                    clip_err = Some(PolyError::DegenerateFace);
+                                    break;
+                                }
+                                if clipped.is_empty() || clipped[clipped.len() - 1] != cut_v {
                                     with alloc = scratch {
                                         if let Err(e) = push_cap(&mut clipped, cut_v) {
                                             clip_err = Some(PolyError::Alloc(e));
@@ -2340,6 +2467,7 @@ pub fn bisect_mesh(
     }
 
     with alloc = scratch {
+        diagonal_cuts.free();
         tris_buf.free();
         clipped.free();
         edge_cut_vid.free();
@@ -2493,8 +2621,8 @@ fn cap_planar_boundaries(
                     err_opt = Some(PolyError::Alloc(e));
                 }
             }
-        } else {
-            loop_verts.truncate(before_len);
+        } else if err_opt.is_none() {
+            err_opt = Some(PolyError::NonManifoldEdge);
         }
         start_i += 1;
     }
@@ -2565,6 +2693,17 @@ fn cap_planar_boundaries(
             let s = if li == 0 { 0 } else { idx(loop_ends[li - 1]) };
             let e = idx(loop_ends[li]);
             let a = signed_area2(&pts2.as_slice()[s..e]);
+            if !a.is_finite() || a == 0.0 {
+                loop_area.free();
+                pts2.free();
+                loop_verts.free();
+                loop_ends.free();
+                return Err(if a.is_finite() {
+                    PolyError::DegenerateFace
+                } else {
+                    PolyError::NonFiniteCoordinate
+                });
+            }
             if a < 0.0 {
                 has_holes = true;
             }
@@ -2635,6 +2774,14 @@ fn cap_planar_boundaries(
                             }
                         }
                         oi += 1;
+                    }
+                    if best_outer == usize::MAX {
+                        hole_owner.free();
+                        loop_area.free();
+                        pts2.free();
+                        loop_verts.free();
+                        loop_ends.free();
+                        return Err(PolyError::NonManifoldEdge);
                     }
                     best_outer
                 } else {
@@ -2727,7 +2874,7 @@ fn cap_planar_boundaries(
                             &mut cap_tris,
                             scratch,
                         ) {
-                            err_opt = Some(PolyError::Alloc(e));
+                            err_opt = Some(e);
                         } else {
                             let lin = mesh.alloc_lineage();
                             for &t in cap_tris.as_slice() {
@@ -2806,6 +2953,8 @@ pub fn identity_lattice(aabb_min: [f64; 3], aabb_max: [f64; 3]) -> [[[[f64; 3]; 
 /// Applies trilinear 2x2x2 Free-Form Deformation (FFD) over `mesh`'s axis-aligned bounding
 /// box using `control_points_2x2x2[ix][iy][iz]`. Preserves 100% of mesh topology,
 /// watertightness, lineage, tags, and material IDs.
+/// Requires positive Bernstein coefficients of the Jacobian determinant.
+/// This conservative test can reject valid cages with mixed coefficients.
 pub fn deform_lattice(
     mesh: &PolyMesh,
     control_points_2x2x2: &[[[[f64; 3]; 2]; 2]; 2],
@@ -2832,71 +2981,51 @@ pub fn deform_lattice(
         None => return mesh.clone_in(alloc),
     };
 
-    // Check center Jacobian determinant to reject inverted cages that would turn solids inside-out.
-    let ex = sub(
-        scale(
-            add(
-                add(control_points_2x2x2[1][0][0], control_points_2x2x2[1][1][0]),
-                add(control_points_2x2x2[1][0][1], control_points_2x2x2[1][1][1]),
-            ),
-            0.25,
-        ),
-        scale(
-            add(
-                add(control_points_2x2x2[0][0][0], control_points_2x2x2[0][1][0]),
-                add(control_points_2x2x2[0][0][1], control_points_2x2x2[0][1][1]),
-            ),
-            0.25,
-        ),
-    );
-    let ey = sub(
-        scale(
-            add(
-                add(control_points_2x2x2[0][1][0], control_points_2x2x2[1][1][0]),
-                add(control_points_2x2x2[0][1][1], control_points_2x2x2[1][1][1]),
-            ),
-            0.25,
-        ),
-        scale(
-            add(
-                add(control_points_2x2x2[0][0][0], control_points_2x2x2[1][0][0]),
-                add(control_points_2x2x2[0][0][1], control_points_2x2x2[1][0][1]),
-            ),
-            0.25,
-        ),
-    );
-    let ez = sub(
-        scale(
-            add(
-                add(control_points_2x2x2[0][0][1], control_points_2x2x2[1][0][1]),
-                add(control_points_2x2x2[0][1][1], control_points_2x2x2[1][1][1]),
-            ),
-            0.25,
-        ),
-        scale(
-            add(
-                add(control_points_2x2x2[0][0][0], control_points_2x2x2[1][0][0]),
-                add(control_points_2x2x2[0][1][0], control_points_2x2x2[1][1][0]),
-            ),
-            0.25,
-        ),
-    );
-    if dot(ex, cross(ey, ez)) <= 0.0 {
-        return Err(PolyError::InvertedLattice);
+    // Each derivative blends four parallel-axis cage edges bilinearly.
+    // Expand the scalar triple product in the degree (2,2,2) Bernstein
+    // basis. Summing by paired indices omits only positive binomial
+    // divisors, so the signs certify orientation across the whole cage.
+    let cp = control_points_2x2x2;
+    let pairs = [(0usize, 0usize), (0, 1), (1, 0), (1, 1)];
+    let mut sums = [[[0.0f64; 3]; 3]; 3];
+    for (y0, z0) in pairs {
+        let ex = sub(cp[1][y0][z0], cp[0][y0][z0]);
+        for (x0, z1) in pairs {
+            let ey = sub(cp[x0][1][z1], cp[x0][0][z1]);
+            for (x1, y1) in pairs {
+                let ez = sub(cp[x1][y1][1], cp[x1][y1][0]);
+                sums[x0 + x1][y0 + y1][z0 + z1] += dot(ex, cross(ey, ez));
+            }
+        }
+    }
+    for plane in sums {
+        for row in plane {
+            for coefficient in row {
+                if !coefficient.is_finite() {
+                    return Err(PolyError::NonFiniteCoordinate);
+                }
+                if coefficient <= 0.0 {
+                    return Err(PolyError::InvertedLattice);
+                }
+            }
+        }
     }
 
     let dx = aabb_max[0] - aabb_min[0];
     let dy = aabb_max[1] - aabb_min[1];
     let dz = aabb_max[2] - aabb_min[2];
+    if !is_finite_p3([dx, dy, dz]) {
+        return Err(PolyError::NonFiniteCoordinate);
+    }
 
     let mut out = PolyMesh::new();
     out.set_counters(mesh.next_lineage_counter(), mesh.next_op_counter());
     let op = out.alloc_op();
 
     for &p in mesh.vertices() {
-        let u = if dx > EPS { (p[0] - aabb_min[0]) / dx } else { 0.5 };
-        let v = if dy > EPS { (p[1] - aabb_min[1]) / dy } else { 0.5 };
-        let w = if dz > EPS { (p[2] - aabb_min[2]) / dz } else { 0.5 };
+        let u = if dx > 0.0 { (p[0] - aabb_min[0]) / dx } else { 0.5 };
+        let v = if dy > 0.0 { (p[1] - aabb_min[1]) / dy } else { 0.5 };
+        let w = if dz > 0.0 { (p[2] - aabb_min[2]) / dz } else { 0.5 };
         let wx = [1.0 - u, u];
         let wy = [1.0 - v, v];
         let wz = [1.0 - w, w];

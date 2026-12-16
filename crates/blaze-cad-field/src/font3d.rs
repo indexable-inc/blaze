@@ -395,13 +395,13 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                     "ASCII A-Z, a-z, 0-9, space, or punctuation -_.,:/+=#()!?*%'&",
                 ));
             };
-            char_count = char_count.saturating_add(1);
-            stroke_count = stroke_count.saturating_add(strokes.len());
+            char_count = char_count.checked_add(1).ok_or_else(|| bad("text", Value::Count(u64::from(char_count) + 1), "at most u32::MAX glyphs"))?;
+            stroke_count = stroke_count.checked_add(strokes.len()).ok_or_else(|| bad("text", Value::Count(u64::MAX), "addressable stroke count"))?;
         }
         if stroke_count == 0 {
             return Err(bad("text", Value::Count(0), "at least one non-space glyph"));
         }
-        let stroke_u64 = u64::try_from(stroke_count).unwrap_or(u64::MAX);
+        let stroke_u64 = u64::try_from(stroke_count).map_err(|_| bad("text", Value::Count(u64::MAX), "at most u64::MAX strokes"))?;
         if stroke_u64 > u64::from(self.limits().most_copies) {
             return Err(bad(
                 "text",
@@ -431,7 +431,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
 
         for ch in o.text.chars() {
             let Some(strokes) = glyph_strokes(ch) else {
-                continue;
+                return Err(bad("text", Value::Count(u64::from(u32::from(ch))), "a supported glyph"));
             };
             for &(a, b) in strokes {
                 let x0 = cursor_x + f64::from(a[0]) * unit;
@@ -443,6 +443,9 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                 let seg_len = blaze_math::hypot(dx, dy);
                 let mx = 0.5 * (x0 + x1);
                 let my = 0.5 * (y0 + y1);
+                if ![mx, my, seg_len + s_m].iter().all(|x| crate::placement::fits_grid(*x * 1e9)) {
+                    return Err(bad("text", Value::Count(u64::from(char_count)), "glyph coordinates and widths within the nanometre grid"));
+                }
 
                 let piece = if seg_len <= 1e-9 {
                     let cyl = self.cylinder(CylinderOpts {

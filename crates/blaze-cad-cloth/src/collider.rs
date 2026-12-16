@@ -11,21 +11,33 @@
 #![blaze::sans_io]
 
 use blaze_cad_field::{Scratch, Tape, eval_grad, eval_point};
-use blaze_cad_mesh::{TriangleRegion, closest_point_on_triangle};
+use blaze_cad_mesh::TriangleRegion;
 use blaze_math::{Aabb3, Vec3, acos, sqrt};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, Vec};
 
-use crate::push;
+use crate::ipc::{contact_point_valid, triangle_hit};
+use crate::{ClothError, push};
 
 /// Result of querying the unified collision field at a 3D point `p`.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ContactQuery {
-    /// Signed distance (`< 0` inside obstacle, `> 0` outside obstacle).
+    /// Signed distance (`< 0` inside obstacle, `> 0` outside obstacle, `f64::MAX` absent or invalid).
     pub signed_dist: f64,
     /// Closest point on the obstacle surface.
     pub closest: Vec3,
     /// Unit outward normal pointing away from the obstacle interior.
     pub normal: Vec3,
+}
+
+impl ContactQuery {
+    /// A finite sentinel for an empty field or an invalid query.
+    fn absent(p: Vec3) -> Self {
+        Self {
+            signed_dist: f64::MAX,
+            closest: if contact_point_valid(p) { p } else { Vec3::ZERO },
+            normal: Vec3::new(0.0, 1.0, 0.0),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -41,8 +53,9 @@ const LEAF_TRIS: usize = 8;
 
 /// Deterministic BVH triangle collider with exact closest-point + angle-weighted pseudonormal sign.
 pub struct MeshCollider<'a> {
-    pub positions: Vec<Vec3, Alloc<'a>>,
-    pub triangles: Vec<[u32; 3], Alloc<'a>>,
+    // Bounds, leaf order and normals are derived from this snapshot. Rebuild to change geometry.
+    pub(crate) positions: Vec<Vec3, Alloc<'a>>,
+    pub(crate) triangles: Vec<[u32; 3], Alloc<'a>>,
     /// Per-vertex angle-weighted pseudonormals.
     vert_normals: Vec<Vec3, Alloc<'a>>,
     /// Per-triangle face unit normals.
@@ -59,13 +72,32 @@ pub struct MeshCollider<'a> {
 }
 
 impl<'a> MeshCollider<'a> {
+    /// Vertex positions used to build this BVH. Rebuild the collider to change geometry.
+    pub fn positions(&self) -> &[Vec3] {
+        &self.positions
+    }
+
+    /// Face indices into [`Self::positions`], in input order.
+    pub fn triangles(&self) -> &[[u32; 3]] {
+        &self.triangles
+    }
+
     /// Build a deterministic BVH collider from `positions` and `triangles`.
     pub fn build(
         positions: &[Vec3],
         triangles: &[[u32; 3]],
         modesty_enabled: bool,
         alloc: Alloc<'a>,
-    ) -> Result<Self, AllocFailure> {
+    ) -> Result<Self, ClothError> {
+        if triangles.len() > u32::MAX as usize || positions.len() > u32::MAX as usize {
+            return Err(ClothError::Invalid("collider exceeds u32 index space"));
+        }
+        if !positions.iter().copied().all(contact_point_valid) {
+            return Err(ClothError::Invalid("collider position"));
+        }
+        if triangles.iter().any(|tri| tri.iter().any(|&i| i as usize >= positions.len())) {
+            return Err(ClothError::Invalid("collider triangle index"));
+        }
         let mut pos_copy = Vec::new_in(alloc);
         for &p in positions {
             push(&mut pos_copy, p)?;
@@ -185,15 +217,29 @@ impl<'a> MeshCollider<'a> {
         positions: &[Vec3],
         triangles: &[[u32; 3]],
         alloc: Alloc<'a>,
-    ) -> Result<Self, AllocFailure> {
+    ) -> Result<Self, ClothError> {
         let mut col = Self::build(positions, triangles, false, alloc)?;
         col.is_open_sheet = true;
         Ok(col)
     }
 
+    // Guard leaf lookups against accidental crate-internal changes to the snapshot.
+    fn triangle(&self, ti: u32) -> Option<([u32; 3], Vec3, Vec3, Vec3)> {
+        let ids = *self.triangles.get(ti as usize)?;
+        let [i, j, k] = ids;
+        let point = |id: u32| {
+            let p = *self.positions.get(id as usize)?;
+            (contact_point_valid(p) && (id as usize) < self.vert_normals.len()).then_some(p)
+        };
+        Some((ids, point(i)?, point(j)?, point(k)?))
+    }
+
     /// Exact closest point and angle-weighted signed distance to this mesh (plus optional modesty
     /// bridge for outer garments).
     pub fn query(&self, p: Vec3) -> ContactQuery {
+        if !contact_point_valid(p) {
+            return ContactQuery::absent(p);
+        }
         let mut best_d2 = f64::INFINITY;
         let mut best_closest = p;
         let mut best_pseudo = Vec3::new(0.0, 1.0, 0.0);
@@ -215,11 +261,10 @@ impl<'a> MeshCollider<'a> {
                     let s = node.first as usize;
                     let e = s + node.count as usize;
                     for &ti in &self.tri_order[s..e] {
-                        let [ia, ib, ic] = self.triangles[ti as usize];
-                        let a = self.positions[ia as usize];
-                        let b = self.positions[ib as usize];
-                        let c = self.positions[ic as usize];
-                        let hit = closest_point_on_triangle(p, a, b, c);
+                        let Some(([ia, ib, ic], a, b, c)) = self.triangle(ti) else {
+                            return ContactQuery::absent(p);
+                        };
+                        let hit = triangle_hit(p, a, b, c);
                         let cp = hit.point;
                         let diff = p - cp;
                         let d2 = diff.dot(diff);
@@ -265,7 +310,7 @@ impl<'a> MeshCollider<'a> {
             }
         }
 
-        let dist = sqrt(best_d2);
+        let dist = if best_d2.is_finite() { sqrt(best_d2) } else { f64::MAX };
         let diff = p - best_closest;
         let dot = diff.dot(best_pseudo);
         let mut sign = if dot < 0.0 { -1.0 } else { 1.0 };
@@ -308,8 +353,8 @@ impl<'a> MeshCollider<'a> {
 
     /// Find the closest `k` triangles/vertices for skin weight transfer (`k <= 8`).
     pub fn nearest_surface_samples(&self, p: Vec3, out: &mut [(u32, Vec3, [f64; 3], f64)]) -> usize {
-        let cap = out.len();
-        if cap == 0 || self.nodes.is_empty() {
+        let cap = out.len().min(8);
+        if cap == 0 || self.nodes.is_empty() || !contact_point_valid(p) {
             return 0;
         }
         let mut count = 0usize;
@@ -331,15 +376,15 @@ impl<'a> MeshCollider<'a> {
                 let s = node.first as usize;
                 let e = s + node.count as usize;
                 for &ti in &self.tri_order[s..e] {
-                    let [ia, ib, ic] = self.triangles[ti as usize];
-                    let a = self.positions[ia as usize];
-                    let b = self.positions[ib as usize];
-                    let c = self.positions[ic as usize];
-                    let cp = closest_point_on_triangle(p, a, b, c).point;
+                    let Some((_, a, b, c)) = self.triangle(ti) else {
+                        return 0;
+                    };
+                    let hit = triangle_hit(p, a, b, c);
+                    let cp = hit.point;
                     let diff = p - cp;
                     let d2 = diff.dot(diff);
                     if count < cap || d2 < worst_d2 {
-                        let bary = barycentric(cp, a, b, c);
+                        let bary = hit.bary;
                         if count < cap {
                             out[count] = (ti, cp, bary, d2);
                             count += 1;
@@ -407,14 +452,16 @@ pub struct UnifiedCollider<'a, 'm> {
 
 impl<'a, 'm> UnifiedCollider<'a, 'm> {
     pub fn query(&self, p: Vec3, cad_scratch: &mut Scratch<'_>) -> ContactQuery {
-        let mut best = ContactQuery {
-            signed_dist: f64::INFINITY,
-            closest: p,
-            normal: Vec3::new(0.0, 1.0, 0.0),
-        };
+        let mut best = ContactQuery::absent(p);
+        if !contact_point_valid(p) {
+            return best;
+        }
         for (idx, m) in self.meshes.iter().enumerate() {
             let mut q = m.query(p);
             let off = self.mesh_offsets.get(idx).copied().unwrap_or(0.0);
+            if !(off.abs() <= 1e60) {
+                return ContactQuery::absent(p);
+            }
             q.signed_dist -= off;
             q.closest = q.closest + q.normal * off;
             if q.signed_dist < best.signed_dist {
@@ -423,9 +470,13 @@ impl<'a, 'm> UnifiedCollider<'a, 'm> {
         }
         for tape in self.cad_tapes.iter() {
             let d = eval_point(tape, p, cad_scratch);
-            if d < best.signed_dist {
+            if d.abs() <= 1e60 && d < best.signed_dist {
                 let (_, g) = eval_grad(tape, p, cad_scratch);
-                let n = g.normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
+                let n = if contact_point_valid(g) {
+                    g.normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0))
+                } else {
+                    Vec3::new(0.0, 1.0, 0.0)
+                };
                 best = ContactQuery { signed_dist: d, closest: p - n * d, normal: n };
             }
         }
@@ -506,24 +557,4 @@ fn box_dist_sq(b: Aabb3, p: Vec3) -> f64 {
     let dy = if p.y < b.lo.y { b.lo.y - p.y } else if p.y > b.hi.y { p.y - b.hi.y } else { 0.0 };
     let dz = if p.z < b.lo.z { b.lo.z - p.z } else if p.z > b.hi.z { p.z - b.hi.z } else { 0.0 };
     dx * dx + dy * dy + dz * dz
-}
-
-fn barycentric(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> [f64; 3] {
-    let v0 = b - a;
-    let v1 = c - a;
-    let v2 = p - a;
-    let d00 = v0.dot(v0);
-    let d01 = v0.dot(v1);
-    let d11 = v1.dot(v1);
-    let d20 = v2.dot(v0);
-    let d21 = v2.dot(v1);
-    let denom = d00 * d11 - d01 * d01;
-    if denom.abs() <= 1e-18 {
-        return [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0];
-    }
-    let v = ((d11 * d20 - d01 * d21) / denom).clamp(0.0, 1.0);
-    let w = ((d00 * d21 - d01 * d20) / denom).clamp(0.0, 1.0);
-    let u = (1.0 - v - w).clamp(0.0, 1.0);
-    let s = u + v + w;
-    if s > 1e-12 { [u / s, v / s, w / s] } else { [1.0 / 3.0; 3] }
 }

@@ -58,6 +58,9 @@ pub struct UvOpts<'a, 's> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UvError {
     EmptyMesh,
+    MissingUvs,
+    NoNormal { vertex: VertexId },
+    ZeroArea { tri: TriId },
     TooManyVertices { count: usize, most: u32 },
     TooManyTriangles { count: usize, most: u32 },
     BadAtlasSize { size: u32 },
@@ -100,7 +103,10 @@ fn canonical_tangent(n: D3) -> D3 {
     } else {
         [0.0, 0.0, 1.0]
     };
-    unit(cross(ref_axis, n)).unwrap_or([1.0, 0.0, 0.0])
+    // The smallest squared component of a unit normal is at most 1/3,
+    // so the other two contribute at least 2/3 to the squared length.
+    let tangent = cross(ref_axis, n);
+    scale(tangent, 1.0 / length(tangent))
 }
 
 /// Insert `nbr` into a triangle's up-to-3 neighbor list without duplicates.
@@ -201,8 +207,7 @@ pub fn unwrap_uvs_planted<'a>(
             push(&mut tri_unit_n, scale(n_raw, 1.0 / len))?;
             push(&mut tri_area, 0.5 * len)?;
         } else {
-            push(&mut tri_unit_n, [0.0, 0.0, 1.0])?;
-            push(&mut tri_area, 0.0)?;
+            return Err(UvError::ZeroArea { tri: TriId(t) });
         }
     }
 
@@ -282,12 +287,13 @@ pub fn unwrap_uvs_planted<'a>(
                 let n2 = tri_unit_n[at(t2)];
                 if dot(n2, seed_n) >= cos_max && dot(n2, n1) >= cos_max && dot(n2, chart_n_unit) > MIN_CHART_DOT {
                     let next_sum = add(chart_n_sum, scale(n2, tri_area[at(t2)]));
-                    let next_unit = unit(next_sum).unwrap_or(chart_n_unit);
-                    if dot(seed_n, next_unit) > MIN_CHART_DOT && dot(n2, next_unit) > MIN_CHART_DOT {
-                        chart_of[at(t2)] = chart_id;
-                        chart_n_sum = next_sum;
-                        chart_n_unit = next_unit;
-                        push(&mut queue, t2)?;
+                    if let Some(next_unit) = unit(next_sum) {
+                        if dot(seed_n, next_unit) > MIN_CHART_DOT && dot(n2, next_unit) > MIN_CHART_DOT {
+                            chart_of[at(t2)] = chart_id;
+                            chart_n_sum = next_sum;
+                            chart_n_unit = next_unit;
+                            push(&mut queue, t2)?;
+                        }
                     }
                 }
             }
@@ -335,6 +341,11 @@ pub fn unwrap_uvs_planted<'a>(
                 continue;
             }
             let (s_idx, e_idx) = raw_ranges[cid];
+            // A destination's original range excludes its absorbed triangles. Keep
+            // that projection fixed so every member retains its facing guarantee.
+            if at(sz) != e_idx - s_idx {
+                continue;
+            }
             let mut best_dst = NONE;
             let mut best_sz = sz;
             let mut best_dot = -2.0f64;
@@ -351,7 +362,7 @@ pub fn unwrap_uvs_planted<'a>(
                     if at(dst) == cid || raw_size[at(dst)] <= sz {
                         continue;
                     }
-                    if dot(nt, tri_unit_n[at(t2)]) < ABSORB_EDGE_DOT {
+                    if dot(nt, tri_unit_n[at(t2)]) < ABSORB_EDGE_DOT.max(cos_max) {
                         continue;
                     }
                     let dst_n = raw_proj_n[at(dst)];
@@ -359,7 +370,7 @@ pub fn unwrap_uvs_planted<'a>(
                     let mut ok = true;
                     for &tk in &queue[s_idx..e_idx] {
                         let d = dot(tri_unit_n[at(tk)], dst_n);
-                        if d < ABSORB_PROJ_DOT {
+                        if d < ABSORB_PROJ_DOT.max(cos_max) {
                             ok = false;
                             break;
                         }
@@ -405,7 +416,9 @@ pub fn unwrap_uvs_planted<'a>(
         let proj_n = raw_proj_n[cid];
         let u_axis = canonical_tangent(proj_n);
         let raw_v = cross(proj_n, u_axis);
-        let v_axis = unit(raw_v).unwrap_or(raw_v);
+        // The projection normal and canonical tangent are perpendicular
+        // unit vectors, so their cross product has length one up to rounding.
+        let v_axis = scale(raw_v, 1.0 / length(raw_v));
         push(
             &mut charts,
             Chart {
@@ -443,18 +456,9 @@ pub fn unwrap_uvs_planted<'a>(
         }
     }
     for c in charts.iter_mut() {
-        if c.min_u.is_finite() && c.w.is_finite() {
-            c.w = (c.w - c.min_u).max(0.0);
-        } else {
-            c.min_u = 0.0;
-            c.w = 0.0;
-        }
-        if c.min_v.is_finite() && c.h.is_finite() {
-            c.h = (c.h - c.min_v).max(0.0);
-        } else {
-            c.min_v = 0.0;
-            c.h = 0.0;
-        }
+        // Each surviving chart contains its seed and MeshView bounds positions to finite f32.
+        c.w -= c.min_u;
+        c.h -= c.min_v;
     }
 
     // 4. Deterministic shelf atlas packing.
@@ -496,7 +500,9 @@ pub fn unwrap_uvs_planted<'a>(
         if pack_shelves(&charts, &order, s_hi, atlas, gutter, None) {
             s_hi
         } else {
-            let mut lo = 0.0f64;
+            // Half a texel on the longest axis has the same packing as scale zero.
+            // Start there so even a huge atlas cannot exhaust the search at zero.
+            let mut lo = 0.5 / max_dim;
             let mut hi = s_hi;
             for _ in 0..PACK_SEARCH_STEPS {
                 let mid = 0.5 * (lo + hi);
@@ -624,7 +630,8 @@ pub fn unwrap_uvs_planted<'a>(
 
 /// Compute MikkTSpace-compatible orthonormal vertex tangents `[Tx, Ty, Tz, w]` for `view`,
 /// accumulating area-weighted tangent/bitangent frames per vertex and Gram-Schmidt
-/// orthogonalizing each against its vertex normal.
+/// orthogonalizing each against its vertex normal. Singular UV derivatives carry no
+/// direction, so vertices without a usable derivative use a canonical tangent.
 pub fn compute_tangents<'a>(
     view: &MeshView<'_>,
     alloc: Alloc<'a>,
@@ -646,46 +653,44 @@ pub fn compute_tangents_planted<'a>(
         return Err(UvError::EmptyMesh);
     }
 
+    let uvs = view.uvs().ok_or(UvError::MissingUvs)?;
     let n_verts = positions.len();
     let mut tan1: V<'_, D3> = filled(n_verts, [0.0f64; 3], scratch)?;
     let mut tan2: V<'_, D3> = filled(n_verts, [0.0f64; 3], scratch)?;
 
-    if let Some(uvs) = view.uvs() {
-        for tri in tris {
-            let i0 = at(tri[0]);
-            let i1 = at(tri[1]);
-            let i2 = at(tri[2]);
-            let p0 = wide(positions[i0]);
-            let p1 = wide(positions[i1]);
-            let p2 = wide(positions[i2]);
-            let dp1 = sub(p1, p0);
-            let dp2 = sub(p2, p0);
-            let area = 0.5 * length(cross(dp1, dp2));
-            if !(area > 0.0) || !area.is_finite() {
-                continue;
-            }
-            let uv0 = uvs[i0];
-            let uv1 = uvs[i1];
-            let uv2 = uvs[i2];
-            let du1 = f64::from(uv1[0]) - f64::from(uv0[0]);
-            let dv1 = f64::from(uv1[1]) - f64::from(uv0[1]);
-            let du2 = f64::from(uv2[0]) - f64::from(uv0[0]);
-            let dv2 = f64::from(uv2[1]) - f64::from(uv0[1]);
-            let det = du1 * dv2 - du2 * dv1;
-            if det.abs() > 1e-16 && det.is_finite() {
-                let inv_det = 1.0 / det;
-                let t_dir = scale(sub(scale(dp1, dv2), scale(dp2, dv1)), inv_det);
-                let b_dir = scale(sub(scale(dp2, du1), scale(dp1, du2)), inv_det);
-                if t_dir.iter().all(|x| x.is_finite()) && b_dir.iter().all(|x| x.is_finite()) {
-                    let wt = scale(t_dir, area);
-                    let wb = scale(b_dir, area);
-                    tan1[i0] = add(tan1[i0], wt);
-                    tan1[i1] = add(tan1[i1], wt);
-                    tan1[i2] = add(tan1[i2], wt);
-                    tan2[i0] = add(tan2[i0], wb);
-                    tan2[i1] = add(tan2[i1], wb);
-                    tan2[i2] = add(tan2[i2], wb);
-                }
+    for (t, tri) in tris.iter().enumerate() {
+        let i0 = at(tri[0]);
+        let i1 = at(tri[1]);
+        let i2 = at(tri[2]);
+        let p0 = wide(positions[i0]);
+        let p1 = wide(positions[i1]);
+        let p2 = wide(positions[i2]);
+        let dp1 = sub(p1, p0);
+        let dp2 = sub(p2, p0);
+        let area = 0.5 * length(cross(dp1, dp2));
+        if area == 0.0 {
+            return Err(UvError::ZeroArea { tri: TriId(len32(t)) });
+        }
+        let uv0 = uvs[i0];
+        let uv1 = uvs[i1];
+        let uv2 = uvs[i2];
+        let du1 = f64::from(uv1[0]) - f64::from(uv0[0]);
+        let dv1 = f64::from(uv1[1]) - f64::from(uv0[1]);
+        let du2 = f64::from(uv2[0]) - f64::from(uv0[0]);
+        let dv2 = f64::from(uv2[1]) - f64::from(uv0[1]);
+        let det = du1 * dv2 - du2 * dv1;
+        // Finite f32 differences are multiples of 2^-149, hence every nonzero
+        // determinant is at least 2^-298 in magnitude. Its reciprocal, the
+        // weighted derivatives and their u32-bounded sums all fit in f64.
+        if det != 0.0 {
+            let inv_det = 1.0 / det;
+            let t_dir = scale(sub(scale(dp1, dv2), scale(dp2, dv1)), inv_det);
+            let b_dir = scale(sub(scale(dp2, du1), scale(dp1, du2)), inv_det);
+            let wt = scale(t_dir, area);
+            let wb = scale(b_dir, area);
+            for i in [i0, i1, i2] {
+                tan1[i] = add(tan1[i], wt);
+                tan2[i] = add(tan2[i], wb);
             }
         }
     }
@@ -694,7 +699,7 @@ pub fn compute_tangents_planted<'a>(
     let normals = view.normals();
     let mut out: Vec<[f32; 4], Alloc<'a>> = Vec::try_with_capacity_in(n_verts, alloc)?;
     for v in 0..n_verts {
-        let n = unit(wide(normals[v])).unwrap_or([0.0, 0.0, 1.0]);
+        let n = unit(wide(normals[v])).ok_or(UvError::NoNormal { vertex: VertexId(len32(v)) })?;
         let t1 = tan1[v];
         let t2 = tan2[v];
         if skip_ortho {
@@ -705,7 +710,11 @@ pub fn compute_tangents_planted<'a>(
             push(&mut out, [plus_zero(rn[0]), plus_zero(rn[1]), plus_zero(rn[2]), w])?;
             continue;
         }
-        let ortho = sub(t1, scale(n, dot(n, t1)));
+        // Normalize before projection. Area-weighted derivatives can be finite
+        // even when their squared lengths overflow f64.
+        let largest = t1[0].abs().max(t1[1].abs()).max(t1[2].abs());
+        let t = if largest > 0.0 { [t1[0] / largest, t1[1] / largest, t1[2] / largest] } else { t1 };
+        let ortho = cross(cross(n, t), n);
         let t_unit = unit(ortho).unwrap_or_else(|| canonical_tangent(n));
         let w = if dot(cross(n, t_unit), t2) < 0.0 { -1.0f32 } else { 1.0f32 };
         let tn = narrow(t_unit);

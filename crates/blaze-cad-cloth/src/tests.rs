@@ -80,7 +80,7 @@ fn make_test_tube_pattern<'a>(alloc: Alloc<'a>, mismatch_ease: bool) -> PatternS
                 alloc, name, (0, 0, Some(1)), edges,
                 [width * 0.5, 0.30], [8, 10], cylinder(0.075, 0.0, angle),
             ))
-            .ok()
+            .map_err(|e| e.why)
             .unwrap();
     }
 
@@ -117,7 +117,7 @@ fn make_test_tube_pattern<'a>(alloc: Alloc<'a>, mismatch_ease: bool) -> PatternS
             flap_fabric_idx: Some(1),
             box_pleat: true,
         })
-        .ok()
+        .map_err(|e| e.why)
         .unwrap();
     ps
 }
@@ -256,7 +256,7 @@ fn c_ipc_barrier_math_and_vt_repulsion() {
         };
         ps.panels
             .try_push(rect_panel(alloc, name, (0, 0, None), ["b", "r", "t", "l"], [0.05, 0.10], [4, 4], wrap))
-            .ok()
+            .map_err(|e| e.why)
             .unwrap();
     }
     let mut mesh = build_cloth_mesh(&ps, Some(0), alloc).unwrap();
@@ -283,7 +283,7 @@ fn adaptive_remesh_and_internal_seam_and_cad_gear_and_morph_glb() {
             alloc, "flap", (0, 1, None), ["fb", "fr", "ft", "fl"],
             [0.04, 0.05], [4, 2], cylinder(0.082, 0.14, 0.0),
         ))
-        .ok()
+        .map_err(|e| e.why)
         .unwrap();
     ps.internal_seams
         .try_push(InternalSeamSpec {
@@ -300,7 +300,7 @@ fn adaptive_remesh_and_internal_seam_and_cad_gear_and_morph_glb() {
             fold_angle_rad: 0.0,
             topstitch_depth: Length::mm(0.8),
         })
-        .ok()
+        .map_err(|e| e.why)
         .unwrap();
 
     let mut mesh = build_cloth_mesh(&ps, Some(0), alloc).unwrap();
@@ -512,7 +512,7 @@ fn make_rigged_test_mannequin<'a>(radius: f64, y0: f64, y1: f64, alloc: Alloc<'a
                 scale: [1.0, 1.0, 1.0],
                 inverse_bind: ibm,
             })
-            .ok()
+            .map_err(|e| e.why)
             .unwrap();
     }
 
@@ -543,7 +543,7 @@ fn make_layered_front_garment<'a>(alloc: Alloc<'a>) -> (PatternSet<'a>, GarmentM
     ] {
         ps.panels
             .try_push(rect_panel(alloc, name, material, edges, [0.06, 0.28], [8, 8], cylinder(radius, 0.02, 0.0)))
-            .ok()
+            .map_err(|e| e.why)
             .unwrap();
     }
 
@@ -565,7 +565,7 @@ fn make_layered_front_garment<'a>(alloc: Alloc<'a>) -> (PatternSet<'a>, GarmentM
             flap_fabric_idx: None,
             box_pleat: false,
         })
-        .ok()
+        .map_err(|e| e.why)
         .unwrap();
 
     let cloth_inner = build_cloth_mesh(&ps, Some(0), alloc).unwrap();
@@ -673,7 +673,9 @@ fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_p
             assert_eq!(outer_panel, outer_pid);
             assert!(breakthrough.as_mm() > 0.5, "breakthrough={:?}", breakthrough);
         }
-        other => panic!("expected LayerBreakthrough, got {other:?}"),
+        SweepFailureKind::BodyPenetration { .. } | SweepFailureKind::PocketPullAway { .. } => {
+            panic!("expected LayerBreakthrough, got {:?}", hit_bt.kind);
+        }
     }
     // Plant control: IgnoreLayerBreakthrough MUST miss this planted breakthrough!
     let planted_bt = planted(SweepMotion::Sitting, &bt_deltas, PoseSweepPlant::IgnoreLayerBreakthrough);
@@ -699,7 +701,9 @@ fn pose_sweep_flags_first_lining_breakthrough_and_pocket_pull_away_and_catches_p
             assert_eq!(host_panel, outer_pid);
             assert!((gap.as_mm() - rest_gap.as_mm()) > 2.5, "gap={gap:?} rest={rest_gap:?}");
         }
-        other => panic!("expected PocketPullAway, got {other:?}"),
+        SweepFailureKind::BodyPenetration { .. } | SweepFailureKind::LayerBreakthrough { .. } => {
+            panic!("expected PocketPullAway, got {:?}", hit_pk.kind);
+        }
     }
     // Plant control: IgnorePocketPullAway MUST miss this planted pull-away!
     let planted_pk = planted(SweepMotion::Reaching, &pk_deltas, PoseSweepPlant::IgnorePocketPullAway);
@@ -846,7 +850,7 @@ fn fabric_grain_rest_strain_independent_of_texture_uvs_and_knee_gather() {
                 alloc, name, (1, 0, None), ["b", "r", "t", "l"],
                 [half_circ * 0.5, h], [8, 12], cylinder(0.070, 0.0, ang),
             ))
-            .ok()
+            .map_err(|e| e.why)
             .unwrap();
     }
     let cloth = build_cloth_mesh(&ps, Some(1), alloc).unwrap();
@@ -909,7 +913,8 @@ fn fabric_grain_rest_strain_independent_of_texture_uvs_and_knee_gather() {
         [7.5, 7.5],
         37.0 * core::f64::consts::PI / 180.0,
         [1.25, -0.75],
-    );
+    )
+    .unwrap();
     let rep2 = measure_cloth_strain(&garment, Some(&bent_pos), 1.03, 0.95, alloc).unwrap();
     assert_eq!(rep1.triangles.len(), rep2.triangles.len());
     assert_eq!(rep1.taut_count, rep2.taut_count);

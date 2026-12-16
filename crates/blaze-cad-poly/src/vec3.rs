@@ -1,9 +1,10 @@
 //! Deterministic IEEE-754 `f64` 2D/3D geometry helpers, polygon ear-clipping with hole
-//! bridging, and solid-angle math. Zero `as` casts, zero recursion, zero `core::fmt`.
+//! bridging. Zero `as` casts, zero recursion, zero `core::fmt`.
 
 #![blaze::sans_io]
 
 use core::cmp::Ordering;
+use crate::PolyError;
 
 use blaze_int::{Int, idx};
 use blaze_math::{abs, atan2, sqrt};
@@ -85,7 +86,16 @@ pub(crate) fn len_sq(a: [f64; 3]) -> f64 {
 
 #[inline]
 pub(crate) fn len(a: [f64; 3]) -> f64 {
-    sqrt(len_sq(a))
+    let squared = len_sq(a);
+    if squared.is_normal() || !is_finite_p3(a) {
+        return sqrt(squared);
+    }
+    // Area vectors can be finite even when their squared norm overflows.
+    let m = abs(a[0]).max(abs(a[1])).max(abs(a[2]));
+    if m == 0.0 {
+        return 0.0;
+    }
+    m * sqrt(len_sq([a[0] / m, a[1] / m, a[2] / m]))
 }
 
 #[inline]
@@ -104,12 +114,20 @@ pub(crate) fn lerp(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
 
 #[inline]
 pub(crate) fn unit(a: [f64; 3]) -> Option<[f64; 3]> {
-    let l = len(a);
-    if l > 0.0 && l.is_finite() {
-        Some(scale(a, 1.0 / l))
-    } else {
-        None
+    let squared = len_sq(a);
+    if squared.is_normal() {
+        return Some(scale(a, 1.0 / sqrt(squared)));
     }
+    if !is_finite_p3(a) {
+        return None;
+    }
+    let m = abs(a[0]).max(abs(a[1])).max(abs(a[2]));
+    if m == 0.0 {
+        return None;
+    }
+    // Divide directly since the reciprocal of a subnormal may overflow.
+    let scaled = [a[0] / m, a[1] / m, a[2] / m];
+    Some(scale(scaled, 1.0 / len(scaled)))
 }
 
 #[inline]
@@ -123,11 +141,14 @@ pub(crate) fn polygon_area_vec(verts: &[[f64; 3]], face: &[u32]) -> [f64; 3] {
     if n < 3 {
         return [0.0, 0.0, 0.0];
     }
+    // Translate before accumulating products so a distant origin cannot
+    // dominate the differences that determine the face normal.
+    let origin = verts[idx(face[0])];
     let mut sum = [0.0, 0.0, 0.0];
     let mut i = 0usize;
     while i < n {
-        let p = verts[idx(face[i])];
-        let q = verts[idx(face[(i + 1) % n])];
+        let p = sub(verts[idx(face[i])], origin);
+        let q = sub(verts[idx(face[(i + 1) % n])], origin);
         sum[0] += (p[1] - q[1]) * (p[2] + q[2]);
         sum[1] += (p[2] - q[2]) * (p[0] + q[0]);
         sum[2] += (p[0] - q[0]) * (p[1] + q[1]);
@@ -151,17 +172,34 @@ pub(crate) fn polygon_centroid(verts: &[[f64; 3]], face: &[u32]) -> [f64; 3] {
     for &vi in face {
         s = add(s, verts[idx(vi)]);
     }
-    scale(s, 1.0 / f64::from(u32_len(n)))
+    if is_finite_p3(s) {
+        return scale(s, 1.0 / f64::from(u32_len(n)));
+    }
+    // Accumulate in a bounded interval even if the unscaled sum overflows.
+    for axis in 0..3 {
+        let mut magnitude = 0.0_f64;
+        for &vi in face {
+            magnitude = magnitude.max(abs(verts[idx(vi)][axis]));
+        }
+        s[axis] = 0.0;
+        if magnitude > 0.0 {
+            for &vi in face {
+                s[axis] += verts[idx(vi)][axis] / magnitude;
+            }
+            s[axis] = (s[axis] / f64::from(u32_len(n))) * magnitude;
+        }
+    }
+    s
 }
 
 /// Right-handed orthonormal basis `(u, v)` in the plane perpendicular to unit normal `n`,
 /// such that `cross(u, v) == n`.
 pub(crate) fn plane_basis(n: [f64; 3]) -> ([f64; 3], [f64; 3]) {
     let helper = if abs(n[0]) < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-    let u = match unit(cross(helper, n)) {
-        Some(v) => v,
-        None => [1.0, 0.0, 0.0],
-    };
+    // The helper's absolute dot with the unit normal is at most 0.9,
+    // so the squared cross length is at least 1 - 0.9².
+    let axis = cross(helper, n);
+    let u = scale(axis, 1.0 / len(axis));
     let v = cross(n, u);
     (u, v)
 }
@@ -183,7 +221,7 @@ pub(crate) fn signed_area2(pts: &[[f64; 2]]) -> f64 {
     while i < n {
         let a = pts[i];
         let b = pts[(i + 1) % n];
-        sum += a[0] * b[1] - b[0] * a[1];
+        sum += cross2(pts[0], a, b);
         i += 1;
     }
     sum
@@ -210,7 +248,8 @@ pub(crate) fn point_in_poly2(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
         let pj = poly[j];
         let crosses_y = (pi[1] > p[1]) != (pj[1] > p[1]);
         if crosses_y {
-            let x_int = pj[0] + (p[1] - pj[1]) * (pi[0] - pj[0]) / (pi[1] - pj[1]);
+            let t = (p[1] - pj[1]) / (pi[1] - pj[1]);
+            let x_int = pj[0] + t * (pi[0] - pj[0]);
             if p[0] < x_int {
                 inside = !inside;
             }
@@ -221,153 +260,96 @@ pub(crate) fn point_in_poly2(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
     inside
 }
 
-/// Exact solid angle subtended by oriented triangle `(a, b, c)` at query point `p`
-/// (Van Oosterom & Strackee 1983). Divided by `4*pi`, summing over a closed outward
-/// surface yields `1.0` inside and `0.0` outside.
-pub(crate) fn tri_solid_angle(p: [f64; 3], a: [f64; 3], b: [f64; 3], c: [f64; 3]) -> f64 {
-    let ra = sub(a, p);
-    let rb = sub(b, p);
-    let rc = sub(c, p);
-    let la = len(ra);
-    let lb = len(rb);
-    let lc = len(rc);
-    if la == 0.0 || lb == 0.0 || lc == 0.0 {
-        return 0.0;
-    }
-    let num = dot(ra, cross(rb, rc));
-    let den = la * lb * lc + dot(ra, rb) * lc + dot(rb, rc) * la + dot(rc, ra) * lb;
-    2.0 * atan2(num, den)
-}
-
-/// Ear-clipping triangulation of a simple 2D CCW polygon whose vertices have associated 3D
-/// indices `ring_ids` and 2D coordinates `pts2`. Appends `[u32; 3]` triangles into `out`.
-/// Completely iterative, O(n^2) bounded, zero recursion.
-pub(crate) fn ear_clip_2d(
+/// Ear clipping of a CCW ring. Only the two neighbours of a cut change
+/// triangles. Other ears lose at most one blocker, giving O(n²) total work.
+fn ear_clip_2d(
     pts2: &[[f64; 2]],
     ring_ids: &[u32],
     out: &mut CompactVec<[u32; 3]>,
     alloc: Alloc<'_>,
-) -> Result<(), AllocFailure> {
-    let n = ring_ids.len();
-    if n < 3 {
-        return Ok(());
+) -> Result<(), PolyError> {
+    if pts2.len() != ring_ids.len() || ring_ids.len() < 3 {
+        return Err(PolyError::DegenerateFace);
     }
     with alloc = alloc {
-        if n == 3 {
-            if ring_ids[0] != ring_ids[1] && ring_ids[1] != ring_ids[2] && ring_ids[0] != ring_ids[2] {
-                push_cap(out, [ring_ids[0], ring_ids[1], ring_ids[2]])?;
+        let mut active: CompactVec<(usize, Option<usize>)> = CompactVec::try_with_capacity(ring_ids.len())?;
+        let result = (|| -> Result<(), PolyError> {
+            for i in 0..ring_ids.len() {
+                push_cap(&mut active, (i, None))?;
             }
-            return Ok(());
-        }
-
-        let mut active: CompactVec<usize> = CompactVec::try_with_capacity(n)?;
-        let mut i = 0usize;
-        while i < n {
-            if let Err(e) = push_cap(&mut active, i) {
-                active.free();
-                return Err(e);
-            }
-            i += 1;
-        }
-
-        let max_iters = n.saturating_mul(2);
-        let mut iters = 0usize;
-        while active.len() > 3 && iters < max_iters {
-            iters += 1;
-            let m = active.len();
-            let mut best_ear: Option<usize> = None;
-            let mut best_score = -1.0;
-
-            let mut k = 0usize;
-            while k < m {
-                let prev_k = if k == 0 { m - 1 } else { k - 1 };
-                let next_k = if k + 1 == m { 0 } else { k + 1 };
-                let ia = active[prev_k];
-                let ib = active[k];
-                let ic = active[next_k];
-                let a = pts2[ia];
-                let b = pts2[ib];
-                let c = pts2[ic];
-                let area2 = cross2(a, b, c);
-                if area2 > 1e-13 {
-                    let mut has_inside = false;
-                    let mut j = 0usize;
-                    while j < m {
-                        let ij = active[j];
-                        if ij != ia && ij != ib && ij != ic {
-                            let pj = pts2[ij];
-                            let same_a = abs(pj[0] - a[0]) < 1e-12 && abs(pj[1] - a[1]) < 1e-12;
-                            let same_b = abs(pj[0] - b[0]) < 1e-12 && abs(pj[1] - b[1]) < 1e-12;
-                            let same_c = abs(pj[0] - c[0]) < 1e-12 && abs(pj[1] - c[1]) < 1e-12;
-                            if !same_a && !same_b && !same_c && point_in_tri2(pj, a, b, c) {
-                                has_inside = true;
-                                break;
+            let mut removed: Option<usize> = None;
+            while active.len() > 3 {
+                let m = active.len();
+                let mut best = None;
+                let mut best_score = -1.0;
+                for k in 0..m {
+                    let prev = if k == 0 { m - 1 } else { k - 1 };
+                    let ia = active[prev].0;
+                    let ib = active[k].0;
+                    let ic = active[(k + 1) % m].0;
+                    let a = pts2[ia];
+                    let b = pts2[ib];
+                    let c = pts2[ic];
+                    let area = cross2(a, b, c);
+                    if !area.is_finite() {
+                        return Err(PolyError::NonFiniteCoordinate);
+                    }
+                    if area > 0.0 {
+                        // A bridge repeats its endpoints. They are the same
+                        // vertices, whereas distinct collinear points block a cut.
+                        let blocks = |j: usize| {
+                            let id = ring_ids[j];
+                            id != ring_ids[ia] && id != ring_ids[ib] && id != ring_ids[ic]
+                                && cross2(a, b, pts2[j]) >= 0.0
+                                && cross2(b, c, pts2[j]) >= 0.0
+                                && cross2(c, a, pts2[j]) >= 0.0
+                        };
+                        let blockers = match (active[k].1, removed) {
+                            (Some(count), Some(j)) => count.checked_sub(usize::from(blocks(j)))
+                                .ok_or(PolyError::DegenerateFace)?,
+                            (None, None) | (None, Some(_)) | (Some(_), None) => {
+                                active.as_slice().iter().filter(|entry| blocks(entry.0)).count()
+                            }
+                        };
+                        active.as_mut_slice()[k].1 = Some(blockers);
+                        if blockers == 0 {
+                            let squared = |p: [f64; 2], q: [f64; 2]| {
+                                let dx = p[0] - q[0];
+                                let dy = p[1] - q[1];
+                                dx * dx + dy * dy
+                            };
+                            let perimeter = squared(a, b) + squared(b, c) + squared(c, a);
+                            if !perimeter.is_finite() || perimeter == 0.0 {
+                                return Err(PolyError::NonFiniteCoordinate);
+                            }
+                            let score = area / perimeter;
+                            if score > best_score {
+                                best = Some((k, prev, [ring_ids[ia], ring_ids[ib], ring_ids[ic]]));
+                                best_score = score;
                             }
                         }
-                        j += 1;
-                    }
-                    if !has_inside {
-                        let dx1 = b[0] - a[0];
-                        let dy1 = b[1] - a[1];
-                        let dx2 = c[0] - b[0];
-                        let dy2 = c[1] - b[1];
-                        let dx3 = a[0] - c[0];
-                        let dy3 = a[1] - c[1];
-                        let perim_sq = dx1 * dx1 + dy1 * dy1 + dx2 * dx2 + dy2 * dy2 + dx3 * dx3 + dy3 * dy3;
-                        let score = if perim_sq > 0.0 { area2 / perim_sq } else { 0.0 };
-                        if best_ear.is_none() || score > best_score {
-                            best_ear = Some(k);
-                            best_score = score;
-                        }
                     }
                 }
-                k += 1;
+                let (cut, prev, triangle) = best.ok_or(PolyError::DegenerateFace)?;
+                push_cap(out, triangle)?;
+                removed = Some(active[cut].0);
+                active.as_mut_slice()[prev].1 = None;
+                active.as_mut_slice()[(cut + 1) % m].1 = None;
+                let _ = active.remove_shift(cut);
             }
-
-            let cut = match best_ear {
-                Some(idx_ear) => idx_ear,
-                None => {
-                    let mut fallback = 0usize;
-                    let mut best_a = f64::NEG_INFINITY;
-                    let mut idx_scan = 0usize;
-                    while idx_scan < m {
-                        let prev_k = if idx_scan == 0 { m - 1 } else { idx_scan - 1 };
-                        let next_k = if idx_scan + 1 == m { 0 } else { idx_scan + 1 };
-                        let area2 = cross2(pts2[active[prev_k]], pts2[active[idx_scan]], pts2[active[next_k]]);
-                        if area2 > best_a {
-                            best_a = area2;
-                            fallback = idx_scan;
-                        }
-                        idx_scan += 1;
-                    }
-                    fallback
-                }
-            };
-
-            let prev_k = if cut == 0 { m - 1 } else { cut - 1 };
-            let next_k = if cut + 1 == m { 0 } else { cut + 1 };
-            let tri = [ring_ids[active[prev_k]], ring_ids[active[cut]], ring_ids[active[next_k]]];
-            if tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2] {
-                if let Err(e) = push_cap(out, tri) {
-                    active.free();
-                    return Err(e);
-                }
+            let a = active[0].0;
+            let b = active[1].0;
+            let c = active[2].0;
+            let area = cross2(pts2[a], pts2[b], pts2[c]);
+            if !area.is_finite() || area <= 0.0 {
+                return Err(PolyError::DegenerateFace);
             }
-            let _ = active.remove_shift(cut);
-        }
-
-        if active.len() == 3 {
-            let tri = [ring_ids[active[0]], ring_ids[active[1]], ring_ids[active[2]]];
-            if tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2] {
-                if let Err(e) = push_cap(out, tri) {
-                    active.free();
-                    return Err(e);
-                }
-            }
-        }
+            push_cap(out, [ring_ids[a], ring_ids[b], ring_ids[c]])?;
+            Ok(())
+        })();
         active.free();
+        result
     }
-    Ok(())
 }
 
 /// Bridges an outer CCW 2D polygon with zero or more CW 2D hole polygons into a single
@@ -380,13 +362,21 @@ pub(crate) fn triangulate_polygon_with_holes(
     local_to_global: &[u32],
     out: &mut CompactVec<[u32; 3]>,
     alloc: Alloc<'_>,
-) -> Result<(), AllocFailure> {
+) -> Result<(), PolyError> {
+    if outer_local.len() < 3 || holes_local.iter().any(|h| h.len() < 3) {
+        return Err(PolyError::DegenerateFace);
+    }
+    if all_pts2.len() != local_to_global.len()
+        || outer_local.iter().chain(holes_local.iter().flat_map(|h| h.iter())).any(|&i| i >= all_pts2.len())
+    {
+        return Err(PolyError::InvalidVertexIndex);
+    }
     with alloc = alloc {
-        let mut combined: CompactVec<usize> = CompactVec::try_with_capacity(outer_local.len() + holes_local.len() * 8)?;
+        let mut combined: CompactVec<usize> = CompactVec::try_with_capacity(outer_local.len())?;
         for &v in outer_local {
             if let Err(e) = push_cap(&mut combined, v) {
                 combined.free();
-                return Err(e);
+                return Err(PolyError::Alloc(e));
             }
         }
 
@@ -394,29 +384,27 @@ pub(crate) fn triangulate_polygon_with_holes(
             Ok(v) => v,
             Err(e) => {
                 combined.free();
-                return Err(e);
+                return Err(PolyError::Alloc(e));
             }
         };
         let mut hi = 0usize;
         while hi < holes_local.len() {
             let hole = holes_local[hi];
-            if hole.len() >= 3 {
-                let mut max_pos = 0usize;
-                let mut k = 1usize;
-                while k < hole.len() {
-                    let cur = all_pts2[hole[k]];
-                    let best = all_pts2[hole[max_pos]];
-                    let cmp = cur[0].total_cmp(&best[0]).then_with(|| cur[1].total_cmp(&best[1]));
-                    if cmp == Ordering::Greater {
-                        max_pos = k;
-                    }
-                    k += 1;
+            let mut max_pos = 0usize;
+            let mut k = 1usize;
+            while k < hole.len() {
+                let cur = all_pts2[hole[k]];
+                let best = all_pts2[hole[max_pos]];
+                let cmp = cur[0].total_cmp(&best[0]).then_with(|| cur[1].total_cmp(&best[1]));
+                if cmp == Ordering::Greater {
+                    max_pos = k;
                 }
-                if let Err(e) = push_cap(&mut hole_order, (hi, max_pos)) {
-                    hole_order.free();
-                    combined.free();
-                    return Err(e);
-                }
+                k += 1;
+            }
+            if let Err(e) = push_cap(&mut hole_order, (hi, max_pos)) {
+                hole_order.free();
+                combined.free();
+                return Err(PolyError::Alloc(e));
             }
             hi += 1;
         }
@@ -450,7 +438,7 @@ pub(crate) fn triangulate_polygon_with_holes(
                 let b = all_pts2[b_idx];
                 let min_y = if a[1] < b[1] { a[1] } else { b[1] };
                 let max_y = if a[1] > b[1] { a[1] } else { b[1] };
-                if m_pt[1] >= min_y && m_pt[1] <= max_y && abs(b[1] - a[1]) > 1e-14 && a[1] < b[1] {
+                if m_pt[1] >= min_y && m_pt[1] <= max_y && a[1] < b[1] {
                     let t = (m_pt[1] - a[1]) / (b[1] - a[1]);
                     if t >= 0.0 && t <= 1.0 {
                         let x_int = a[0] + t * (b[0] - a[0]);
@@ -464,31 +452,17 @@ pub(crate) fn triangulate_polygon_with_holes(
                 i += 1;
             }
 
-            let mut bridge_pos = if found_hit {
-                let i0 = hit_edge_start;
-                let i1 = (hit_edge_start + 1) % clen;
-                let p0 = all_pts2[combined[i0]];
-                let p1 = all_pts2[combined[i1]];
-                if p0[0] >= p1[0] { i0 } else { i1 }
-            } else {
-                let mut best_pos = 0usize;
-                let mut best_d = f64::INFINITY;
-                let mut scan = 0usize;
-                while scan < clen {
-                    let q = all_pts2[combined[scan]];
-                    let dx = q[0] - m_pt[0];
-                    let dy = q[1] - m_pt[1];
-                    let d = dx * dx + dy * dy;
-                    if d < best_d {
-                        best_d = d;
-                        best_pos = scan;
-                    }
-                    scan += 1;
-                }
-                best_pos
-            };
-
-            if found_hit {
+            if !found_hit {
+                hole_order.free();
+                combined.free();
+                return Err(PolyError::DegenerateFace);
+            }
+            let i0 = hit_edge_start;
+            let i1 = (hit_edge_start + 1) % clen;
+            let p0 = all_pts2[combined[i0]];
+            let p1 = all_pts2[combined[i1]];
+            let mut bridge_pos = if p0[0] >= p1[0] { i0 } else { i1 };
+            {
                 let i_pt = [best_x, m_pt[1]];
                 let p_pt = all_pts2[combined[bridge_pos]];
                 let tri_area = cross2(m_pt, i_pt, p_pt);
@@ -531,7 +505,7 @@ pub(crate) fn triangulate_polygon_with_holes(
                 Err(e) => {
                     hole_order.free();
                     combined.free();
-                    return Err(e);
+                    return Err(PolyError::Alloc(e));
                 }
             };
             let mut k = 0usize;
@@ -540,7 +514,7 @@ pub(crate) fn triangulate_polygon_with_holes(
                     next_combined.free();
                     hole_order.free();
                     combined.free();
-                    return Err(e);
+                    return Err(PolyError::Alloc(e));
                 }
                 k += 1;
             }
@@ -552,7 +526,7 @@ pub(crate) fn triangulate_polygon_with_holes(
                     next_combined.free();
                     hole_order.free();
                     combined.free();
-                    return Err(e);
+                    return Err(PolyError::Alloc(e));
                 }
                 hk += 1;
             }
@@ -560,7 +534,7 @@ pub(crate) fn triangulate_polygon_with_holes(
                 next_combined.free();
                 hole_order.free();
                 combined.free();
-                return Err(e);
+                return Err(PolyError::Alloc(e));
             }
             let mut tail = bridge_pos + 1;
             while tail < clen {
@@ -568,7 +542,7 @@ pub(crate) fn triangulate_polygon_with_holes(
                     next_combined.free();
                     hole_order.free();
                     combined.free();
-                    return Err(e);
+                    return Err(PolyError::Alloc(e));
                 }
                 tail += 1;
             }
@@ -583,7 +557,7 @@ pub(crate) fn triangulate_polygon_with_holes(
             Ok(v) => v,
             Err(e) => {
                 combined.free();
-                return Err(e);
+                return Err(PolyError::Alloc(e));
             }
         };
         let mut ring_global: CompactVec<u32> = match CompactVec::try_with_capacity(m) {
@@ -591,7 +565,7 @@ pub(crate) fn triangulate_polygon_with_holes(
             Err(e) => {
                 ring_pts2.free();
                 combined.free();
-                return Err(e);
+                return Err(PolyError::Alloc(e));
             }
         };
         let mut i = 0usize;
@@ -601,13 +575,13 @@ pub(crate) fn triangulate_polygon_with_holes(
                 ring_pts2.free();
                 ring_global.free();
                 combined.free();
-                return Err(e);
+                return Err(PolyError::Alloc(e));
             }
             if let Err(e) = push_cap(&mut ring_global, local_to_global[loc]) {
                 ring_pts2.free();
                 ring_global.free();
                 combined.free();
-                return Err(e);
+                return Err(PolyError::Alloc(e));
             }
             i += 1;
         }
@@ -626,23 +600,21 @@ pub(crate) fn triangulate_face_3d(
     face: &[u32],
     out: &mut CompactVec<[u32; 3]>,
     alloc: Alloc<'_>,
-) -> Result<(), AllocFailure> {
+) -> Result<(), PolyError> {
     let n = face.len();
     if n < 3 {
-        return Ok(());
+        return Err(PolyError::DegenerateFace);
     }
+    if face.iter().any(|&v| idx(v) >= verts.len()) {
+        return Err(PolyError::InvalidVertexIndex);
+    }
+    let normal = polygon_normal(verts, face).ok_or(PolyError::DegenerateFace)?;
     if n == 3 {
         with alloc = alloc {
-            if face[0] != face[1] && face[1] != face[2] && face[0] != face[2] {
-                push_cap(out, [face[0], face[1], face[2]])?;
-            }
+            push_cap(out, [face[0], face[1], face[2]])?;
         }
         return Ok(());
     }
-    let normal = match polygon_normal(verts, face) {
-        Some(nrm) => nrm,
-        None => return Ok(()),
-    };
     let origin = verts[idx(face[0])];
     let (u, v) = plane_basis(normal);
     with alloc = alloc {
@@ -652,7 +624,7 @@ pub(crate) fn triangulate_face_3d(
             let rel = sub(verts[idx(face[i])], origin);
             if let Err(e) = push_cap(&mut pts2, [dot(rel, u), dot(rel, v)]) {
                 pts2.free();
-                return Err(e);
+                return Err(PolyError::Alloc(e));
             }
             i += 1;
         }

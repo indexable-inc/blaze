@@ -33,6 +33,7 @@ use blaze_cad_mesh::{
     CreaseProfileOpts, FeatureProtect, FeatureRegion, FeatureZone, MeshView, crease_profile, topology,
 };
 use crate::surface::to_v3;
+use crate::region::{checked_m, checked_point};
 use blaze_math::{Aabb3, Vec3};
 use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::{Alloc, Vec};
@@ -243,8 +244,9 @@ impl FeatureTarget {
         let max_norm = self.max_normal_error.unwrap_or_else(|| self.kind.default_max_normal_error(part_norm));
         let min_feat = self.min_feature.unwrap_or_else(|| {
             let minor = self.region.minor_extent_m();
-            let from_region = if minor > 0.0 { Length::m(minor * 0.25) } else { max_err * 6.0 };
-            from_region.min(max_err * 8.0).max(max_err * 2.0)
+            let scaled = |n| Length::nm(max_err.as_nm().saturating_mul(n));
+            let from_region = if minor > 0.0 { Length::nm(core::f64::math::round(minor * 250_000_000.0) as i64) } else { scaled(6) };
+            from_region.min(scaled(8)).max(scaled(2))
         });
         (max_err, max_norm, min_feat)
     }
@@ -605,6 +607,21 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
     alloc: Alloc<'a>,
     plant: impl Planted<FidelityPlant>,
 ) -> Result<FidelityReport<'a>, ModelError> {
+    check_fidelity_mesh(mesh)?;
+    if let Some(r) = reference {
+        check_fidelity_mesh(r)?;
+    }
+    if !(0.0..=1.0).contains(&o.max_bevel_loss)
+        || o.min_bevel_area_m2.is_some_and(|a| !a.is_finite() || a < 0.0)
+        || o.min_reference_bevel_length < Length::ZERO
+        || o.bevel_probe_tolerance.is_some_and(|l| l <= Length::ZERO)
+    {
+        return Err(ModelError::Argument {
+            function: "check_mesh_fidelity",
+            arg: "bevel thresholds",
+            accepted: "loss in [0,1], finite non-negative area and reference length, positive probe tolerance",
+        });
+    }
     if o.hole_tolerance <= Length::ZERO {
         return Err(ModelError::Argument {
             function: "check_mesh_fidelity",
@@ -645,9 +662,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
     };
 
     // Bevel dihedral strip retention when a pre-decimation reference is available.
-    let bevel_retention = if let Some(r) = reference
-        && !plant.has(FidelityPlant::IgnoreNormalDeviation)
-    {
+    let bevel_retention = if let Some(r) = reference.filter(|_| !plant.has(FidelityPlant::IgnoreNormalDeviation)) {
         let ref_prof = crease_profile(r, CreaseProfileOpts { scratch: s, .. })
             .map_err(|_| ModelError::Alloc { what: "reference crease profile" })?;
         if ref_prof.bevel_edge_length >= o.min_reference_bevel_length {
@@ -683,11 +698,12 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
     if !skip_features && !o.features.is_empty() {
         feat_accs.try_reserve(o.features.len()).map_err(|_| ModelError::Alloc { what: "fidelity feature targets" })?;
         for &ft in o.features {
+            crate::asset::validate_feature_target(part.name, &ft)?;
             let (fe, fnm, fmin) = ft.resolved(base_part_tol, o.max_normal_error);
-            if fe <= Length::ZERO {
+            if fe <= Length::ZERO || fmin <= Length::ZERO {
                 return Err(ModelError::Argument {
                     function: "check_mesh_fidelity",
-                    arg: "features.max_error",
+                    arg: "features.max_error or min_feature",
                     accepted: "a length above zero",
                 });
             }
@@ -716,6 +732,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                 .map_err(|_| ModelError::Alloc { what: "fidelity feature targets" })?;
         }
     }
+    let feature_index = crate::check::spatial_index(feat_accs.iter().map(|fa| fa.target.region.aabb()), s)?;
     let mut active_feats: Vec<usize, Alloc<'_>> = Vec::new_in(s);
 
     let mut max_outside = 0.0f64;
@@ -776,7 +793,9 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
         let mut tri_min_edge = min_edge;
         let mut tri_min_cos_norm = cos_max_norm;
         if !feat_accs.is_empty() {
-            for (fi, fa) in feat_accs.iter_mut().enumerate() {
+            let mut radius = 0.0;
+            crate::check::visit_parts(&feature_index, &tri_aabb(a, b, c), &mut radius, &mut |fi, _| {
+                let fa = &mut feat_accs[fi];
                 if fa.target.region.intersects_triangle(a, b, c) {
                     fa.triangles += 1;
                     active_feats.try_push(fi).map_err(|_| ModelError::Alloc { what: "fidelity active features" })?;
@@ -785,16 +804,17 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                     tri_min_edge = tri_min_edge.min(fa.min_edge_m);
                     tri_min_cos_norm = tri_min_cos_norm.max(fa.cos_max_norm);
                 }
-            }
+                Ok(())
+            })?;
         }
 
         // 1) Baseline centroid sample (position + CAD gradient normal vs exported shading normal).
-        let (f_c, g_c) = eval_grad(&tape, centroid, &mut sc);
-        if f_c.is_finite() {
+        let (f_c, g_c) = fidelity_gradient(&tape, centroid, &mut sc)?;
+        {
             if f_c > 0.0 {
                 max_outside = max_outside.max(f_c);
                 if f_c > hole_tol {
-                    bridged_void_samples += 1;
+                    bridged_void_samples = bridged_void_samples.saturating_add(1);
                     if worst_hole.is_none_or(|(_, d)| f_c > d) {
                         worst_hole = Some((centroid, f_c));
                     }
@@ -813,9 +833,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                 }
             }
         }
-        if !skip_normal
-            && let Some(n_cad) = g_c.normalized()
-        {
+        if let Some(n_cad) = g_c.normalized().filter(|_| !skip_normal) {
             let n_mesh = (n0 + n1 + n2).normalized().unwrap_or(tri_n);
             let cos_a = n_mesh.dot(n_cad).clamp(-1.0, 1.0);
             let ang = blaze_math::acos(cos_a);
@@ -824,13 +842,13 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
             if tri_area >= min_tri_area {
                 let needs_confirm = cos_a < tri_min_cos_norm;
                 let confirmed_ang = if needs_confirm {
-                    confirm_normal_mismatch(&tape, &shade_at, a, b, c, centroid, f_c, bevel_probe, ang, &mut sc)
+                    confirm_normal_mismatch(&tape, &shade_at, a, b, c, centroid, f_c, bevel_probe, ang, &mut sc)?
                 } else {
                     ang
                 };
                 max_normal_rad = max_normal_rad.max(confirmed_ang);
                 if confirmed_ang > max_norm_rad {
-                    bevel_violation_samples += 1;
+                    bevel_violation_samples = bevel_violation_samples.saturating_add(1);
                     if worst_bevel.is_none_or(|(_, a0, _)| confirmed_ang > a0) {
                         worst_bevel = Some((centroid, confirmed_ang, f_c.abs()));
                     }
@@ -875,11 +893,11 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
 
         while let Some(([p0, p1, p2], depth)) = stack.pop() {
             if depth > 0 {
-                subdivisions += 1;
-                if subdivisions > o.most_subdivisions {
+                if subdivisions >= o.most_subdivisions {
                     budget_hit = true;
                     break;
                 }
+                subdivisions += 1;
                 let sb = tri_aabb(p0, p1, p2);
                 let mut sub_has_feat = false;
                 let mut sub_pos_bound = if skip_normal { hole_tol } else { hole_tol.min(bevel_probe) };
@@ -902,7 +920,8 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                 }
                 let mid = (p0 + p1 + p2) * (1.0 / 3.0);
                 let f_m = eval_point(&tape, mid, &mut sc);
-                if f_m.is_finite() {
+                checked_m(f_m)?;
+                {
                     let r_sub = tri_radius(p0, p1, p2, mid);
                     if !sub_has_feat && f_m + r_sub <= sub_pos_bound && f_m - r_sub >= -sub_surf_bound {
                         continue;
@@ -910,7 +929,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                     if f_m > 0.0 {
                         max_outside = max_outside.max(f_m);
                         if f_m > hole_tol {
-                            bridged_void_samples += 1;
+                            bridged_void_samples = bridged_void_samples.saturating_add(1);
                             if worst_hole.is_none_or(|(_, d)| f_m > d) {
                                 worst_hole = Some((mid, f_m));
                             }
@@ -931,7 +950,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                         }
                     }
                     if !skip_normal && (f_m > bevel_probe || (in_any_feat && f_m.abs() > sub_pos_bound)) {
-                        let (_, gm) = eval_grad(&tape, mid, &mut sc);
+                        let (_, gm) = fidelity_gradient(&tape, mid, &mut sc)?;
                         if let Some(n_cad) = gm.normalized() {
                             let n_mesh = shade_at(mid);
                             let cos_a = n_mesh.dot(n_cad).clamp(-1.0, 1.0);
@@ -949,11 +968,11 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                                     bevel_probe,
                                     ang,
                                     &mut sc,
-                                );
+                                )?;
                                 if f_m > bevel_probe && sub_area >= min_tri_area {
                                     max_normal_rad = max_normal_rad.max(confirmed_ang);
                                     if confirmed_ang > max_norm_rad {
-                                        bevel_violation_samples += 1;
+                                        bevel_violation_samples = bevel_violation_samples.saturating_add(1);
                                         if worst_bevel.is_none_or(|(_, a0, _)| confirmed_ang > a0) {
                                             worst_bevel = Some((mid, confirmed_ang, f_m));
                                         }
@@ -983,7 +1002,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
             }
             // Longest-edge 2-way bisection: avoids the 4^d explosion on high-aspect-ratio
             // architectural triangles while shrinking every sub-triangle below its target edge.
-            if depth < 18 {
+            {
                 let e01 = (p1 - p0).length();
                 let e12 = (p2 - p1).length();
                 let e20 = (p0 - p2).length();
@@ -996,6 +1015,10 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
                     }
                 }
                 if max_e > local_min_edge {
+                    if depth >= 18 {
+                        budget_hit = true;
+                        break;
+                    }
                     let nd = depth + 1;
                     if e01 >= e12 && e01 >= e20 {
                         let m = (p0 + p1) * 0.5;
@@ -1027,18 +1050,20 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
     let mut first_feature_missed: Option<FidelityFinding> = None;
 
     for fa in feat_accs.iter() {
-        let max_err = Length::m(fa.max_err_m);
+        let max_err = checked_m(fa.max_err_m)?;
         let max_norm = Angle::radians(fa.max_norm_rad);
-        let meas_out = Length::m(fa.max_outside);
-        let meas_in = Length::m(fa.max_inside);
+        let meas_out = checked_m(fa.max_outside)?;
+        let meas_in = checked_m(fa.max_inside)?;
         let meas_norm = Angle::radians(fa.max_normal_rad);
-        let f_verdict = if fa.triangles == 0 {
+        let f_verdict = if budget_hit && fa.worst_pos.is_none() && fa.worst_norm.is_none() {
+            Verdict::Unknown(Unsettled::Budget { boxes: subdivisions })
+        } else if fa.triangles == 0 {
             let c = (fa.target.region.aabb().lo + fa.target.region.aabb().hi) * 0.5;
             let finding = FidelityFinding::FeatureMissed {
                 feature: fa.target.name,
                 kind: fa.target.kind,
-                at: [Length::m(c.x), Length::m(c.y), Length::m(c.z)],
-                measured_error: Length::m(fa.target.region.minor_extent_m()),
+                at: checked_point(c)?,
+                measured_error: checked_m(fa.target.region.minor_extent_m())?,
                 max_error: max_err,
                 normal_error: Angle::ZERO,
                 max_normal_error: max_norm,
@@ -1048,8 +1073,8 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
             let finding = FidelityFinding::FeatureMissed {
                 feature: fa.target.name,
                 kind: fa.target.kind,
-                at: [Length::m(p.x), Length::m(p.y), Length::m(p.z)],
-                measured_error: Length::m(err_m),
+                at: checked_point(p)?,
+                measured_error: checked_m(err_m)?,
                 max_error: max_err,
                 normal_error: meas_norm,
                 max_normal_error: max_norm,
@@ -1059,8 +1084,8 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
             let finding = FidelityFinding::FeatureMissed {
                 feature: fa.target.name,
                 kind: fa.target.kind,
-                at: [Length::m(p.x), Length::m(p.y), Length::m(p.z)],
-                measured_error: Length::m(off_m.max(fa.max_outside.max(fa.max_inside))),
+                at: checked_point(p)?,
+                measured_error: checked_m(off_m.max(fa.max_outside.max(fa.max_inside)))?,
                 max_error: max_err,
                 normal_error: Angle::radians(ang_rad),
                 max_normal_error: max_norm,
@@ -1070,7 +1095,7 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
             Verdict::Pass
         };
         if let Verdict::Found(finding) = f_verdict {
-            features_failed += 1;
+            features_failed = features_failed.saturating_add(1);
             if first_feature_missed.is_none() {
                 first_feature_missed = Some(finding);
             }
@@ -1094,8 +1119,8 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
 
     let mean_normal_rad = if area_sum > 0.0 { normal_area_sum / area_sum } else { 0.0 };
     let metrics = FidelityMetrics {
-        max_outside_error: Length::m(max_outside),
-        max_inside_error: Length::m(max_inside),
+        max_outside_error: checked_m(max_outside)?,
+        max_inside_error: checked_m(max_inside)?,
         max_normal_error: Angle::radians(max_normal_rad),
         mean_normal_error: Angle::radians(mean_normal_rad),
         holes: topo.genus,
@@ -1104,7 +1129,9 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
         bevel_retention,
         bridged_void_samples,
         bevel_violation_samples,
-        features_checked: feat_accs.len() as u32,
+        features_checked: u32::try_from(feat_accs.len()).map_err(|_| ModelError::Argument {
+            function: "check_mesh_fidelity", arg: "features", accepted: "at most u32::MAX entries",
+        })?,
         features_failed,
         subdivisions,
     };
@@ -1118,42 +1145,37 @@ pub fn check_mesh_fidelity_report_planted<'a, K: Ex, P: Planted<CadPlant>>(
     // 6. Budget exhausted -> Unknown (never falsely Pass!)
     let verdict = if let Some(finding) = first_feature_missed {
         Verdict::Found(finding)
-    } else if let (Some(exp_g), Some(act_g)) = (ref_topo.and_then(|r| r.genus), topo.genus)
-        && act_g < exp_g
+    } else if let Some((exp_g, act_g)) = ref_topo.and_then(|r| r.genus).zip(topo.genus).filter(|(exp, act)| act < exp)
     {
         Verdict::Found(FidelityFinding::TopologyHoleLost { expected_holes: exp_g, actual_holes: act_g })
-    } else if let Some(rt) = ref_topo
-        && topo.components != rt.components
-    {
+    } else if let Some(rt) = ref_topo.filter(|r| topo.components != r.components) {
         Verdict::Found(FidelityFinding::ComponentCountChanged { expected: rt.components, actual: topo.components })
     } else if let Some((p, depth)) = worst_hole {
         Verdict::Found(FidelityFinding::LostHole {
-            at: [Length::m(p.x), Length::m(p.y), Length::m(p.z)],
-            void_depth: Length::m(depth),
+            at: checked_point(p)?,
+            void_depth: checked_m(depth)?,
             tolerance: o.hole_tolerance,
         })
     } else if let Some((p, ang, off)) = worst_bevel {
         Verdict::Found(FidelityFinding::LostBevel {
-            at: [Length::m(p.x), Length::m(p.y), Length::m(p.z)],
+            at: checked_point(p)?,
             normal_error: Angle::radians(ang),
             max_normal_error: o.max_normal_error,
-            surface_offset: Length::m(off),
+            surface_offset: checked_m(off)?,
             bevel_retention,
         })
-    } else if let Some(ret) = bevel_retention
-        && ret < (1.0 - o.max_bevel_loss.clamp(0.0, 1.0))
-    {
+    } else if let Some(ret) = bevel_retention.filter(|r| *r < 1.0 - o.max_bevel_loss) {
         Verdict::Found(FidelityFinding::LostBevel {
             at: [Length::ZERO; 3],
             normal_error: Angle::radians(max_normal_rad),
             max_normal_error: o.max_normal_error,
-            surface_offset: Length::m(max_outside.max(max_inside)),
+            surface_offset: checked_m(max_outside.max(max_inside))?,
             bevel_retention: Some(ret),
         })
     } else if let Some((p, depth)) = worst_clip {
         Verdict::Found(FidelityFinding::SurfaceClipped {
-            at: [Length::m(p.x), Length::m(p.y), Length::m(p.z)],
-            depth: Length::m(depth),
+            at: checked_point(p)?,
+            depth: checked_m(depth)?,
             tolerance: o.surface_tolerance,
         })
     } else if budget_hit {
@@ -1190,7 +1212,7 @@ fn record_feature_norm(fa: &mut FeatureAcc, p: Vec3, ang: f64, off: f64) {
 }
 
 #[inline]
-fn tri_aabb(a: Vec3, b: Vec3, c: Vec3) -> Aabb3 {
+pub(crate) fn tri_aabb(a: Vec3, b: Vec3, c: Vec3) -> Aabb3 {
     Aabb3::new(a.min(b).min(c), a.max(b).max(c))
 }
 
@@ -1210,19 +1232,28 @@ fn barycentric(a: Vec3, b: Vec3, c: Vec3, p: Vec3) -> (f64, f64, f64) {
     let v0 = b - a;
     let v1 = c - a;
     let v2 = p - a;
-    let d00 = v0.dot(v0);
-    let d01 = v0.dot(v1);
-    let d11 = v1.dot(v1);
-    let d20 = v2.dot(v0);
-    let d21 = v2.dot(v1);
-    let denom = d00 * d11 - d01 * d01;
-    if !(denom.abs() > 1e-24 && denom.is_finite()) {
-        return (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0);
+    let normal = v0.cross(v1);
+    // Called only for positive-area triangles with finite f32 positions.
+    // Cross products avoid catastrophic cancellation in the Gram determinant.
+    let denom = normal.dot(normal);
+    let v = (v2.cross(v1).dot(normal) / denom).clamp(0.0, 1.0);
+    let w = (v0.cross(v2).dot(normal) / denom).clamp(0.0, 1.0 - v);
+    (1.0 - v - w, v, w)
+}
+
+fn fidelity_gradient(
+    tape: &blaze_cad_field::Tape<'_>,
+    point: Vec3,
+    sc: &mut Scratch<'_>,
+) -> Result<(f64, Vec3), ModelError> {
+    let (value, gradient) = eval_grad(tape, point, sc);
+    checked_m(value)?;
+    if !gradient.dot(gradient).is_finite() {
+        return Err(ModelError::Argument {
+            function: "check_mesh_fidelity", arg: "field", accepted: "gradients of finite magnitude",
+        });
     }
-    let v = ((d11 * d20 - d01 * d21) / denom).clamp(0.0, 1.0);
-    let w = ((d00 * d21 - d01 * d20) / denom).clamp(0.0, 1.0);
-    let u = (1.0 - v - w).clamp(0.0, 1.0);
-    (u, v, w)
+    Ok((value, gradient))
 }
 
 /// Guard against a C0 sharp-crease gradient discontinuity right on a valid 90° frame edge,
@@ -1237,7 +1268,6 @@ fn barycentric(a: Vec3, b: Vec3, c: Vec3, p: Vec3) -> (f64, f64, f64) {
 ///    45° even on an exact sharp 90° box corner). On a genuinely flattened bevel bridging empty air
 ///    (`f_mid > bevel_probe`), this surface-on-crease guard never triggers, and all interior probes
 ///    still see the missing bevel's tilted gradient.
-#[allow(clippy::too_many_arguments)]
 fn confirm_normal_mismatch(
     tape: &blaze_cad_field::Tape<'_>,
     shade_at: &impl Fn(Vec3) -> Vec3,
@@ -1249,7 +1279,7 @@ fn confirm_normal_mismatch(
     bevel_probe: f64,
     mid_ang: f64,
     sc: &mut Scratch<'_>,
-) -> f64 {
+) -> Result<f64, ModelError> {
     let mut best_ang = mid_ang;
     let near_surface = f_mid.is_finite() && f_mid.abs() <= bevel_probe * 0.35;
     let n_mid = shade_at(mid);
@@ -1260,11 +1290,8 @@ fn confirm_normal_mismatch(
         // sharp corners) to move off the 0-thickness C0 crease Voronoi boundary.
         for sign in [-1.0f64, 1.0f64] {
             let q = mid + n_mid * (sign * inset_shift);
-            let (fq, gq) = eval_grad(tape, q, sc);
-            if fq.is_finite()
-                && fq.abs() <= bevel_probe
-                && let Some(n_q) = gq.normalized()
-            {
+            let (fq, gq) = fidelity_gradient(tape, q, sc)?;
+            if let Some(n_q) = gq.normalized().filter(|_| fq.is_finite() && fq.abs() <= bevel_probe) {
                 let ang = blaze_math::acos(n_mid.dot(n_q).clamp(-1.0, 1.0));
                 best_ang = best_ang.min(ang);
             }
@@ -1275,14 +1302,14 @@ fn confirm_normal_mismatch(
         for alpha in [0.5f64, 0.8f64] {
             let q = v * alpha + mid * (1.0 - alpha);
             let n_m = shade_at(q);
-            let (fq, gq) = eval_grad(tape, q, sc);
+            let (fq, gq) = fidelity_gradient(tape, q, sc)?;
             if let Some(n_q) = gq.normalized() {
                 let ang = blaze_math::acos(n_m.dot(n_q).clamp(-1.0, 1.0));
                 best_ang = best_ang.min(ang);
             }
             if near_surface && fq.is_finite() && fq.abs() <= bevel_probe * 0.5 {
                 let q_in = q - n_m * (fq.abs() + 1.5e-4).min(bevel_probe * 0.5);
-                let (_, g_in) = eval_grad(tape, q_in, sc);
+                let (_, g_in) = fidelity_gradient(tape, q_in, sc)?;
                 if let Some(n_q) = g_in.normalized() {
                     let ang = blaze_math::acos(n_m.dot(n_q).clamp(-1.0, 1.0));
                     best_ang = best_ang.min(ang);
@@ -1290,5 +1317,21 @@ fn confirm_normal_mismatch(
             }
         }
     }
-    best_ang
+    Ok(best_ang)
+}
+
+/// MeshView checks column shape and indices but permits empty and zero-area surfaces.
+pub(crate) fn check_fidelity_mesh(mesh: &MeshView<'_>) -> Result<(), ModelError> {
+    let pos = mesh.positions();
+    if mesh.triangles().iter().any(|tri| {
+        let a = to_v3(pos[tri[0] as usize]);
+        let b = to_v3(pos[tri[1] as usize]);
+        let c = to_v3(pos[tri[2] as usize]);
+        (b - a).cross(c - a).length() > 0.0
+    }) {
+        return Ok(());
+    }
+    Err(ModelError::Argument {
+        function: "fidelity", arg: "mesh", accepted: "at least one non-degenerate triangle",
+    })
 }

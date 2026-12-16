@@ -19,7 +19,7 @@ use blaze_own::{Alloc, Vec};
 use blaze_units::Length;
 
 use crate::collider::UnifiedCollider;
-use crate::ipc::{IpcOpts, cell_coord, pack_cell, project_ipc_barriers};
+use crate::ipc::{IpcOpts, cell_coord, project_ipc_barriers};
 use crate::mesh2d::{ClothMesh, Mesh2DError, rebuild_bending_hinges, recompute_normals};
 use crate::pattern::PatternSet;
 use crate::remesh::{RemeshOpts, adaptive_refine_cloth};
@@ -104,40 +104,83 @@ pub struct SeamAlignmentFinding {
 
 /// Deterministic check verifying that every seam in `mesh` is uncrossed in its initial 3D wrapped
 /// placement (i.e. endpoint pairing is closer in its authored direction than reversed).
+/// Both gaps are negative for invalid pair order, indices or unrepresentable gaps.
 pub fn seam_alignment_check(mesh: &ClothMesh<'_>, patterns: &PatternSet<'_>) -> Result<(), SeamAlignmentFinding> {
-    for (si, seam) in patterns.seams.iter().enumerate() {
-        let mut count = 0usize;
-        let mut sum_cur = 0.0f64;
-        // Collect pair range for this seam (pairs are stored contiguously in seam order).
-        let mut first = usize::MAX;
-        let mut last = 0usize;
-        for (pi, pair) in mesh.seam_pairs.iter().enumerate() {
-            if pair.seam_idx as usize == si {
-                if first == usize::MAX {
-                    first = pi;
-                }
-                last = pi + 1;
-                sum_cur += (mesh.init_pos[pair.a as usize] - mesh.init_pos[pair.b as usize]).length();
-                count += 1;
-            }
+    // Builders group pairs by seam, skipping seams outside the selected layer.
+    let mut pairs = &mesh.seam_pairs[..];
+    let mut previous = None;
+    while let Some(first) = pairs.first() {
+        let seam = patterns.seams.get(first.seam_idx as usize);
+        // Negative gaps distinguish malformed data from a reversed seam.
+        let invalid = SeamAlignmentFinding {
+            seam: seam.map_or("invalid seam index", |s| s.name),
+            mean_gap: Length::nm(-1),
+            reversed_mean_gap: Length::nm(-1),
+        };
+        let seam = seam.ok_or(invalid)?;
+        if previous.is_some_and(|prev| prev >= first.seam_idx) {
+            return Err(invalid);
         }
-        if count >= 2 {
-            let mut sum_rev = 0.0f64;
-            for k in 0..count {
-                let pa = mesh.seam_pairs[first + k].a as usize;
-                let pb = mesh.seam_pairs[last - 1 - k].b as usize;
-                sum_rev += (mesh.init_pos[pa] - mesh.init_pos[pb]).length();
-            }
-            let mean_cur = sum_cur / (count as f64);
-            let mean_rev = sum_rev / (count as f64);
-            if mean_rev + 0.015 < mean_cur {
-                return Err(SeamAlignmentFinding {
-                    seam: seam.name,
-                    mean_gap: Length::m(mean_cur),
-                    reversed_mean_gap: Length::m(mean_rev),
-                });
-            }
+        previous = Some(first.seam_idx);
+        let count = pairs.iter().take_while(|p| p.seam_idx == first.seam_idx).count();
+        let (group, rest) = pairs.split_at(count);
+        pairs = rest;
+        let mut sum_cur = 0.0;
+        let mut sum_rev = 0.0;
+        for (pair, rev) in group.iter().zip(group.iter().rev()) {
+            let a = *mesh.init_pos.get(pair.a as usize).ok_or(invalid)?;
+            let b = *mesh.init_pos.get(pair.b as usize).ok_or(invalid)?;
+            let br = *mesh.init_pos.get(rev.b as usize).ok_or(invalid)?;
+            sum_cur += (a - b).length();
+            sum_rev += (a - br).length();
         }
+        let mean_cur = sum_cur / count as f64;
+        let mean_rev = sum_rev / count as f64;
+        if !(mean_cur * 1e9 < 9.223_372_036_854_775e18 && mean_rev * 1e9 < 9.223_372_036_854_775e18) {
+            return Err(invalid);
+        }
+        if mean_rev + 0.015 < mean_cur {
+            return Err(SeamAlignmentFinding {
+                seam: seam.name,
+                mean_gap: Length::m(mean_cur),
+                reversed_mean_gap: Length::m(mean_rev),
+            });
+        }
+    }
+    Ok(())
+}
+
+// Leave headroom for products of gradients, squared norms and inverse masses.
+// Coordinates are in metres and the seam-gap output is in i64 nanometres.
+fn solver_point(p: Vec3) -> bool {
+    p.x.abs() <= 1e9 && p.y.abs() <= 1e9 && p.z.abs() <= 1e9
+}
+
+fn validate_constraints(mesh: &ClothMesh<'_>, patterns: &PatternSet<'_>) -> Result<(), Mesh2DError> {
+    mesh.validate_topology(patterns)?;
+    let n = mesh.pos.len();
+    if n == 0 || mesh.pins.iter().any(|p| p.vertex as usize >= n)
+        || mesh.internal_stitches.iter().any(|s| s.host_vert as usize >= n || s.sub_vert as usize >= n)
+        || mesh.elastics.iter().any(|e| e.a as usize >= n || e.b as usize >= n)
+        || mesh.hinges.iter().any(|h| [h.v0, h.v1, h.v2, h.v3].iter().any(|&v| v as usize >= n))
+    {
+        return Err(Mesh2DError::InvalidTopology);
+    }
+    let physical = |x: f64| (0.0..=1e20).contains(&x);
+    if mesh.pos.iter().chain(mesh.init_pos.iter()).any(|&p| !solver_point(p))
+        || mesh.rest_uv_m.iter().any(|p| !(p.x.abs() <= 1e9 && p.y.abs() <= 1e9))
+        || mesh.inv_mass.iter().any(|&w| w != 0.0 && !(1e-20..=1e20).contains(&w))
+        || mesh.pins.iter().any(|p| !p.stiffness.is_finite() || !solver_point(p.target))
+        || mesh.internal_stitches.iter().any(|s| !(s.normal_offset_m.abs() <= 1e9))
+        || mesh.elastics.iter().any(|e| !physical(e.rest_len))
+        || mesh.hinges.iter().any(|h| !physical(h.stiffness) || !physical(h.rest_angle.abs()))
+        || mesh.tri_dm_inv.iter().any(|d| d.iter().any(|x| !physical(x.abs())))
+        || mesh.tri_rest_area.iter().any(|&a| a <= 0.0 || !physical(a))
+        || patterns.fabrics.iter().any(|f| f.thickness.as_nm() < 0
+            || !physical(f.friction) || !physical(f.bending_stiffness)
+            || !physical(f.weft_stiffness) || !physical(f.warp_stiffness) || !physical(f.shear_stiffness))
+    {
+        return Err(Mesh2DError::InvalidInput { what: "cloth material or constraint" });
     }
     Ok(())
 }
@@ -152,6 +195,18 @@ pub fn simulate_garment<'a>(
     scratch: Alloc<'_>,
     cad_scratch: &mut Scratch<'_>,
 ) -> Result<SimReport, Mesh2DError> {
+    validate_constraints(mesh, patterns)?;
+    let dt = opts.frame_dt / (opts.substeps.max(1) as f64);
+    if !(1e-9..=1e9).contains(&dt) || !(0.0..=1.0).contains(&opts.velocity_damping)
+        || !opts.chebyshev_omega.is_finite() || !(opts.max_tensile_strain >= 1.0 && opts.max_tensile_strain.is_finite())
+        || !(opts.gravity_y.abs() <= 1e9 && opts.sewing_gravity_scale.abs() <= 1e9)
+        || !(opts.settle_vel_eps.is_finite() && opts.settle_vel_eps >= 0.0)
+        || opts.contact_margin.as_nm() < 0 || opts.max_seam_pull.as_nm() < 0
+        || opts.self_collision_radius.as_nm() < 0 || (opts.use_ipc && opts.ipc_d_hat.as_nm() <= 0)
+        || collider.mesh_offsets.iter().any(|off| !(off.abs() <= 1e9))
+    {
+        return Err(Mesh2DError::InvalidInput { what: "cloth solver options" });
+    }
     let n = mesh.pos.len();
     let mut prev_pos = Vec::new_in(scratch);
     let mut vel = Vec::new_in(scratch);
@@ -160,11 +215,10 @@ pub fn simulate_garment<'a>(
         push(&mut vel, Vec3::ZERO)?;
     }
 
-    let dt = opts.frame_dt / (opts.substeps.max(1) as f64);
     let margin_m = opts.contact_margin.as_m();
 
     // Ensure initial wrapped positions start strictly outside the body/boots collider.
-    project_collider_initial(mesh, patterns, collider, margin_m, cad_scratch);
+    project_collider_initial(mesh, patterns, collider, margin_m, cad_scratch)?;
     for i in 0..n {
         prev_pos[i] = mesh.pos[i];
     }
@@ -185,7 +239,7 @@ pub fn simulate_garment<'a>(
                 project_continuum_membrane(mesh, patterns, dt, 0.75, opts.max_tensile_strain);
                 project_dihedral_bending(mesh, dt, 0.50);
             }
-            project_collider(mesh, patterns, collider, &prev_pos, margin_m, true, cad_scratch);
+            project_collider(mesh, patterns, collider, &prev_pos, margin_m, true, cad_scratch)?;
             update_velocities(mesh, &prev_pos, &mut vel, dt, 0.92);
         }
     }
@@ -206,6 +260,7 @@ pub fn simulate_garment<'a>(
     // Topologically weld sewn seams via union-find and rebuild cross-seam bending hinges.
     let welded_pairs = weld_seams_topologically(mesh, &mut vel, scratch)?;
     rebuild_bending_hinges(mesh, patterns)?;
+    validate_constraints(mesh, patterns)?;
 
     // Release sewing-only pins, damp velocities smoothly, and seed subtle deterministic
     // Euler-buckling asymmetry (±0.9 mm) on free vertices so compressed vertical/horizontal fabric
@@ -259,6 +314,7 @@ pub fn simulate_garment<'a>(
                 RemeshOpts { max_splits: opts.remesh_max_splits, .. },
                 scratch,
             )?;
+            validate_constraints(mesh, patterns)?;
             remesh_edges_flipped += rep.edges_flipped;
             remesh_edges_split += rep.edges_split;
             let new_n = mesh.pos.len();
@@ -337,7 +393,7 @@ pub fn simulate_garment<'a>(
                 ipc_vt_contacts = ipc_vt_contacts.saturating_add(stats.vt_contacts);
                 ipc_ee_contacts = ipc_ee_contacts.saturating_add(stats.ee_contacts);
             }
-            project_collider(mesh, patterns, collider, &prev_pos, margin_m, false, cad_scratch);
+            project_collider(mesh, patterns, collider, &prev_pos, margin_m, false, cad_scratch)?;
             update_velocities(mesh, &prev_pos, &mut vel, dt, eff_damp);
         }
 
@@ -359,7 +415,8 @@ pub fn simulate_garment<'a>(
 
     // Sync welded slave vertices to their representative positions and measure clearance.
     sync_welded_positions(mesh);
-    let mut min_clearance = f64::INFINITY;
+    // Empty colliders use the same finite absence sentinel as ContactQuery.
+    let mut min_clearance = f64::MAX;
     for i in 0..n {
         if mesh.weld_rep[i] as usize == i {
             let q = collider.query(mesh.pos[i], cad_scratch);
@@ -375,7 +432,7 @@ pub fn simulate_garment<'a>(
         welded_pairs,
         settle_frames_run,
         final_max_speed,
-        min_clearance_m: if min_clearance.is_finite() { min_clearance } else { 0.0 },
+        min_clearance_m: min_clearance,
         ipc_vt_contacts,
         ipc_ee_contacts,
         remesh_edges_flipped,
@@ -389,13 +446,17 @@ fn project_collider_initial(
     collider: &UnifiedCollider<'_, '_>,
     margin_m: f64,
     cad_scratch: &mut Scratch<'_>,
-) {
+) -> Result<(), Mesh2DError> {
     for i in 0..mesh.pos.len() {
-        let fab = patterns.fabrics.get(mesh.vert_fabric[i] as usize);
-        let thick = fab.map(|f| f.thickness.as_m() * 0.5).unwrap_or(0.001) + margin_m;
+        let fab = &patterns.fabrics[mesh.vert_fabric[i] as usize];
+        let thick = fab.thickness.as_m() * 0.5 + margin_m;
         let q = collider.query(mesh.pos[i], cad_scratch);
         if q.signed_dist < thick {
-            mesh.pos[i] = q.closest + q.normal * thick;
+            let projected = q.closest + q.normal * thick;
+            if !solver_point(projected) {
+                return Err(Mesh2DError::InvalidInput { what: "initial contact" });
+            }
+            mesh.pos[i] = projected;
             mesh.init_pos[i] = mesh.pos[i];
         }
     }
@@ -403,6 +464,7 @@ fn project_collider_initial(
     for pin in mesh.pins.iter_mut() {
         pin.target = mesh.init_pos[pin.vertex as usize];
     }
+    Ok(())
 }
 
 fn integrate_predict(
@@ -541,7 +603,6 @@ fn project_elastics(mesh: &mut ClothMesh<'_>) {
 }
 
 #[inline]
-#[allow(clippy::too_many_arguments)]
 fn apply_bounded_tri_step(
     pa: &mut Vec3,
     pb: &mut Vec3,
@@ -594,10 +655,10 @@ fn project_continuum_membrane(
             continue;
         }
         let [d00, d01, d10, d11] = mesh.tri_dm_inv[ti];
-        let fab = patterns.fabrics.get(mesh.tri_fabric[ti] as usize);
-        let k_weft = fab.map(|f| f.weft_stiffness).unwrap_or(800.0) * stiffness_scale;
-        let k_warp = fab.map(|f| f.warp_stiffness).unwrap_or(900.0) * stiffness_scale;
-        let k_shear = fab.map(|f| f.shear_stiffness).unwrap_or(160.0) * stiffness_scale;
+        let fab = &patterns.fabrics[mesh.tri_fabric[ti] as usize];
+        let k_weft = fab.weft_stiffness * stiffness_scale;
+        let k_warp = fab.warp_stiffness * stiffness_scale;
+        let k_shear = fab.shear_stiffness * stiffness_scale;
 
         let mut pa = mesh.pos[ra];
         let mut pb = mesh.pos[rb];
@@ -741,14 +802,17 @@ fn project_collider(
     margin_m: f64,
     sewing: bool,
     cad_scratch: &mut Scratch<'_>,
-) {
+) -> Result<(), Mesh2DError> {
     for i in 0..mesh.pos.len() {
         if mesh.weld_rep[i] as usize != i || mesh.inv_mass[i] <= 0.0 {
             continue;
         }
-        let fab = patterns.fabrics.get(mesh.vert_fabric[i] as usize);
-        let thick = fab.map(|f| f.thickness.as_m() * 0.5).unwrap_or(0.001) + margin_m;
-        let mu = if sewing { 0.20 } else { fab.map(|f| f.friction).unwrap_or(0.55) };
+        let fab = &patterns.fabrics[mesh.vert_fabric[i] as usize];
+        let thick = fab.thickness.as_m() * 0.5 + margin_m;
+        if !solver_point(mesh.pos[i]) {
+            return Err(Mesh2DError::InvalidInput { what: "cloth displacement" });
+        }
+        let mu = if sewing { 0.20 } else { fab.friction };
         let q = collider.query(mesh.pos[i], cad_scratch);
         if q.signed_dist < thick {
             let pen = thick - q.signed_dist;
@@ -768,16 +832,20 @@ fn project_collider(
             } else {
                 p_proj
             };
+            if !solver_point(p_final) {
+                return Err(Mesh2DError::InvalidInput { what: "collider projection" });
+            }
             mesh.pos[i] = p_final;
         }
     }
+    Ok(())
 }
 
 /// Deterministic spatial-hash cloth self-collision separating non-adjacent vertices within `radius`.
 fn project_self_collision(
     mesh: &mut ClothMesh<'_>,
     radius: f64,
-    cells: &mut Vec<(i64, u32), Alloc<'_>>,
+    cells: &mut Vec<([i64; 3], u32), Alloc<'_>>,
 ) -> Result<(), Mesh2DError> {
     cells.clear();
     let inv_cell = 1.0 / (radius * 1.25).max(1e-4);
@@ -786,31 +854,43 @@ fn project_self_collision(
             continue;
         }
         let p = mesh.pos[i];
+        if !solver_point(p) {
+            return Err(Mesh2DError::InvalidInput { what: "self-contact position" });
+        }
         let cx = cell_coord(p.x, inv_cell);
         let cy = cell_coord(p.y, inv_cell);
         let cz = cell_coord(p.z, inv_cell);
-        let key = pack_cell(cx, cy, cz);
+        let key = [cx, cy, cz];
         push(cells, (key, i as u32))?;
     }
     cells.sort_unstable();
 
     let r2 = radius * radius;
-    let mut start = 0usize;
-    while start < cells.len() {
-        let key = cells[start].0;
-        let mut end = start + 1;
-        while end < cells.len() && cells[end].0 == key {
-            end += 1;
-        }
-        // Check pairs within the same spatial cell (deterministic index order).
-        let cap = (end - start).min(24);
-        for a_i in 0..cap {
-            let va = cells[start + a_i].1 as usize;
-            let wa = mesh.inv_mass[va];
-            let pa_uv = mesh.rest_uv_m[va];
-            let panel_a = mesh.vert_panel[va];
-            for b_i in (a_i + 1)..cap {
-                let vb = cells[start + b_i].1 as usize;
+    // A radius fits in one cell. Visit the forward half of the 27-cell
+    // neighborhood exactly once, using contiguous runs along Z. Reject
+    // collapsed inputs instead of silently truncating dense contact lists.
+    let mut budget = cells.len().saturating_mul(256);
+    for (i, &([x, y, z], a)) in cells.iter().enumerate() {
+        let va = a as usize;
+        let wa = mesh.inv_mass[va];
+        let pa_uv = mesh.rest_uv_m[va];
+        let panel_a = mesh.vert_panel[va];
+        for (dx, dy) in [(0, 0), (0, 1), (1, -1), (1, 0), (1, 1)] {
+            let low = [x + dx, y + dy, z - 1];
+            let high = [x + dx, y + dy, z + 1];
+            let start = if dx == 0 && dy == 0 {
+                i + 1
+            } else {
+                cells.partition_point(|&(key, _)| key < low)
+            };
+            for &(key, b) in &cells[start..] {
+                if key > high {
+                    break;
+                }
+                budget = budget.checked_sub(1).ok_or(Mesh2DError::InvalidInput {
+                    what: "self-contact candidate budget exceeded",
+                })?;
+                let vb = b as usize;
                 let wb = mesh.inv_mass[vb];
                 if wa + wb <= 1e-12 {
                     continue;
@@ -824,17 +904,21 @@ fn project_self_collision(
                 }
                 let diff = mesh.pos[vb] - mesh.pos[va];
                 let d2 = diff.dot(diff);
-                if d2 < r2 && d2 > 1e-12 {
+                if d2 < r2 {
                     let d = sqrt(d2);
                     let push_dist = (radius - d) * 0.45;
-                    let dir = diff * (push_dist / d);
+                    // Coincident vertices lack a unique separation axis.
+                    let dir = if d > 0.0 {
+                        diff * (push_dist / d)
+                    } else {
+                        Vec3::new(push_dist, 0.0, 0.0)
+                    };
                     let wsum = wa + wb;
                     mesh.pos[va] = mesh.pos[va] - dir * (wa / wsum);
                     mesh.pos[vb] = mesh.pos[vb] + dir * (wb / wsum);
                 }
             }
         }
-        start = end;
     }
     Ok(())
 }
@@ -894,31 +978,48 @@ fn weld_seams_topologically(
         let r = find(&mut parent, i as u32) as usize;
         mesh.weld_rep[i] = r as u32;
         if mesh.inv_mass[i] <= 0.0 {
-            pinned[r] = true;
+            // Hard pins dominate all finite masses. Average only pinned
+            // positions when multiple hard constraints share a weld.
+            if !pinned[r] {
+                pinned[r] = true;
+                pos_sum[r] = Vec3::ZERO;
+            }
             pos_sum[r] = pos_sum[r] + mesh.pos[i];
             count[r] += 1;
-        } else {
+        } else if !pinned[r] {
             let m = 1.0 / mesh.inv_mass[i];
             mass_sum[r] += m;
-            pos_sum[r] = pos_sum[r] + mesh.pos[i];
-            vel_sum[r] = vel_sum[r] + vel[i];
-            count[r] += 1;
+            pos_sum[r] = pos_sum[r] + mesh.pos[i] * m;
+            vel_sum[r] = vel_sum[r] + vel[i] * m;
         }
     }
 
     for i in 0..n {
-        if mesh.weld_rep[i] as usize == i && count[i] > 0 {
-            let inv_c = 1.0 / (count[i] as f64);
-            mesh.pos[i] = pos_sum[i] * inv_c;
-            vel[i] = vel_sum[i] * inv_c;
-            mesh.inv_mass[i] = if pinned[i] || mass_sum[i] <= 1e-12 { 0.0 } else { 1.0 / mass_sum[i] };
+        if mesh.weld_rep[i] as usize == i {
+            if pinned[i] {
+                mesh.pos[i] = pos_sum[i] * (1.0 / count[i] as f64);
+                vel[i] = Vec3::ZERO;
+                mesh.inv_mass[i] = 0.0;
+            } else {
+                let inv = 1.0 / mass_sum[i];
+                mesh.pos[i] = pos_sum[i] * inv;
+                vel[i] = vel_sum[i] * inv;
+                mesh.inv_mass[i] = inv;
+            }
         }
     }
     sync_welded_positions(mesh);
     Ok(welded_pairs)
 }
 
+/// Copy representative positions atomically with respect to malformed weld maps.
+/// A malformed map leaves all positions unchanged.
 pub fn sync_welded_positions(mesh: &mut ClothMesh<'_>) {
+    if mesh.weld_rep.len() != mesh.pos.len()
+        || mesh.weld_rep.iter().any(|&r| mesh.weld_rep.get(r as usize) != Some(&r))
+    {
+        return;
+    }
     for i in 0..mesh.pos.len() {
         let r = mesh.weld_rep[i] as usize;
         mesh.pos[i] = mesh.pos[r];

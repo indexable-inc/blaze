@@ -11,6 +11,8 @@ use super::id::{ComponentId, Entity, Id, TableId};
 pub enum EcsError {
     /// Referenced an entity that is null, out of bounds, or has a stale generation.
     DeadEntity(Entity),
+    /// Built-in or internal relation entity required by the world.
+    ReservedEntity(Entity),
     /// Attempted to register a Rust type that was already registered under a component ID.
     ComponentAlreadyRegistered(ComponentId),
     /// Referenced a component ID not registered in this world.
@@ -68,6 +70,7 @@ impl fmt::Display for EcsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::DeadEntity(e) => write!(f, "dead or stale entity {e}"),
+            Self::ReservedEntity(e) => write!(f, "cannot despawn reserved entity {e}"),
             Self::ComponentAlreadyRegistered(cid) => {
                 write!(f, "component type already registered as {cid:?}")
             }

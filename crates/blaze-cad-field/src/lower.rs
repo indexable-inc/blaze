@@ -121,6 +121,9 @@ impl Emit<'_> {
         self.push(Instr { op, args: [0; 4], extra: 0 })
     }
     fn k(&mut self, v: f64) -> R {
+        if !v.is_finite() {
+            return Err(CompileError::NonFinite);
+        }
         self.pooled(Op::Const, [0; 4], &[v])
     }
     fn un(&mut self, op: Op, a: u32) -> R {
@@ -175,9 +178,23 @@ impl Emit<'_> {
     }
     /// `(|u|^e + |v|^e (+ |w|^e))^(1/e)` divided into the unit form; `e >= 1`.
     fn e_norm(&mut self, parts: &[u32], e: f64) -> R {
+        // Factor out the largest magnitude so even a large exponent sees
+        // bases in [0, 1]. At the origin the norm is zero at any unit scale.
+        let zero = self.k(0.0)?;
+        let one = self.k(1.0)?;
+        let mut largest = zero;
+        for p in parts {
+            let a = self.un(Op::Abs, *p)?;
+            largest = self.bin(Op::Max, largest, a)?;
+        }
+        let scale = self.sel(zero, largest, largest, one)?;
         let mut sum = None;
         for p in parts {
             let a = self.un(Op::Abs, *p)?;
+            let a = self.bin(Op::Div, a, scale)?;
+            // Preserve this bound even when interval evaluation loses the
+            // correlation between the numerator and the maximum.
+            let a = self.bin(Op::Min, a, one)?;
             let t = self.pooled(Op::PowConst, [a, 0, 0, 0], &[e])?;
             sum = Some(match sum {
                 None => t,
@@ -185,7 +202,8 @@ impl Emit<'_> {
             });
         }
         let Some(s) = sum else { unreachable!("e_norm of no parts") };
-        self.pooled(Op::PowConst, [s, 0, 0, 0], &[1.0 / e])
+        let norm = self.pooled(Op::PowConst, [s, 0, 0, 0], &[1.0 / e])?;
+        self.bin(Op::Mul, norm, scale)
     }
 }
 
@@ -197,24 +215,26 @@ fn profile2d<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, pid: Prof
             let l = e.len2(u, v)?;
             e.subk(l, m(r))
         }
-        Some(Closed::Rect { hw, hh, round }) => {
+        Some(Closed::Rect { w, h, round }) => {
             let (au, av) = (e.un(Op::Abs, u)?, e.un(Op::Abs, v)?);
-            let dx = e.subk(au, m(hw - round))?;
-            let dy = e.subk(av, m(hh - round))?;
+            // Reduction proves 0 <= 2 * round <= min(w, h).
+            let dx = e.subk(au, m(w - 2 * round) * 0.5)?;
+            let dy = e.subk(av, m(h - 2 * round) * 0.5)?;
             let c = e.corner2(dx, dy)?;
             e.subk(c, m(round))
         }
-        Some(Closed::Superellipse { hw, hh, e_ppm }) => {
+        Some(Closed::Superellipse { w, h, e_ppm }) => {
             let ex = e_ppm as f64 / 1e6;
-            let (su, sv) = (e.divk(u, m(hw))?, e.divk(v, m(hh))?);
+            let (hw, hh) = (m(w) * 0.5, m(h) * 0.5);
+            let (su, sv) = (e.divk(u, hw)?, e.divk(v, hh)?);
             let n = e.e_norm(&[su, sv], ex)?;
             let n1 = e.subk(n, 1.0)?;
             let lip = blaze_math::pow(2.0, 1.0 / ex - 0.5).max(1.0);
-            e.mulk(n1, m(hw.min(hh)) / lip)
+            e.mulk(n1, hw.min(hh) / lip)
         }
         Some(Closed::Path { .. }) | None => {
             let rows = g.seg_rows(&rec);
-            let t = e.table(TableKind::Path2, u64::from(pid.0), [0.0; 8], rows);
+            let t = e.table(TableKind::Path2, u64::from(pid.0), [0.0; 8], rows)?;
             e.push(Instr { op: Op::Path2, args: [u, v, 0, 0], extra: t })
         }
     }
@@ -274,6 +294,9 @@ fn shape(e: &mut Emit<'_>, s: &Shape, l: [u32; 3]) -> R {
             let cay = e.subk(az, h)?;
             let (k2x, k2y) = (rt - rb, 2.0 * h);
             let kk = k2x * k2x + k2y * k2y;
+            if kk == 0.0 {
+                return Err(CompileError::NonFinite);
+            }
             let t = e.row([q, z, z], [-k2x / kk, -k2y / kk, 0.0, (rt * k2x + h * k2y) / kk])?;
             let t = e.clampk(t, 0.0, 1.0)?;
             let tx = e.mulk(t, k2x)?;
@@ -457,7 +480,7 @@ fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: 
     let [x, y, z] = at;
     let node = *g.node(f.id);
     match node {
-        Node::Empty => e.k(f64::INFINITY),
+        Node::Empty => e.pooled(Op::Const, [0; 4], &[f64::INFINITY]),
         Node::Primitive { shape: s, frame } => {
             let l = if frame.is_identity() {
                 at
@@ -527,7 +550,7 @@ fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: 
         Node::Boolean { op, edge, .. } => {
             let (a, b) = match op {
                 Boolean::Difference => (v[0], e.un(Op::Neg, v[1])?),
-                _ => (v[0], v[1]),
+                Boolean::Union | Boolean::Intersect => (v[0], v[1]),
             };
             let union = op == Boolean::Union;
             let sharp = e.bin(if union { Op::Min } else { Op::Max }, a, b)?;
@@ -560,7 +583,7 @@ fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: 
         Node::VariableBoolean { op, chamfer, field, .. } => {
             let (a, b) = match op {
                 Boolean::Difference => (v[0], e.un(Op::Neg, v[1])?),
-                _ => (v[0], v[1]),
+                Boolean::Union | Boolean::Intersect => (v[0], v[1]),
             };
             let union = op == Boolean::Union;
             let sharp = e.bin(if union { Op::Min } else { Op::Max }, a, b)?;
@@ -640,7 +663,7 @@ fn post<P: Planted<CadPlant>>(g: &Graph<'_, P>, e: &mut Emit<'_>, f: &Frame, v: 
                 f64::from(grid.dims[1]),
                 f64::from(grid.dims[2]),
             ];
-            let t = e.table(TableKind::Grid3, u64::from(f.id.0), head, values);
+            let t = e.table(TableKind::Grid3, u64::from(f.id.0), head, values)?;
             e.push(Instr { op: Op::Grid3, args: [x, y, z, 0], extra: t })
         }
     }
@@ -665,8 +688,8 @@ fn lower_spline(e: &mut Emit<'_>, spans: &[SplineSpan], z_reg: u32, z_lo: f64, z
     let mut acc = None;
     for sp in spans {
         let za = m(sp.z0_nm);
-        let zb = m(sp.z1_nm);
-        let h = zb - za;
+        // Match spline_range_on and map the represented upper endpoint to u = 1.
+        let h = m(sp.z1_nm) - za;
         let u = e.subk(zs, za)?;
         let u = e.divk(u, h)?;
         let u = e.clampk(u, 0.0, 1.0)?;

@@ -172,6 +172,17 @@ using alloc: Alloc<'a> {
 // Route Handlers
 // -----------------------------------------------------------------------------
 
+/// Explorer writes identify the version displayed to the user. Bare slot paths retain
+/// the public API's current-occupant semantics for callers that explicitly use slots.
+fn route_entity(world: &World<'_>, key: &str) -> Result<Option<Entity>, core::num::ParseIntError> {
+    let (slot, generation) = match key.split_once(':') {
+        Some((slot, generation)) => (slot, Some(generation.parse::<u32>()?)),
+        None => (key, None),
+    };
+    Ok(world.entity_by_slot(slot.parse::<u32>()?)
+        .filter(|e| generation.is_none_or(|g| e.generation() == g)))
+}
+
 fn handle_entity_subroute<'a>(
     world: &mut World<'a>,
     method: &str,
@@ -183,14 +194,14 @@ using alloc: Alloc<'a> {
     let Some(slot_str) = parts.next() else {
         return json_error(404, "not found");
     };
-    let Ok(slot) = slot_str.parse::<u32>() else {
-        return json_error(400, "invalid entity slot");
+    let entity = match route_entity(world, slot_str) {
+        Ok(Some(e)) => e,
+        Ok(None) => return json_error(404, "entity not found or stale"),
+        Err(_) => return json_error(400, "invalid entity slot or generation"),
     };
+    let slot = entity.slot();
     let Some(seg1) = parts.next() else {
         // `/api/entity/<slot>`
-        let Some(entity) = world.entity_by_slot(slot) else {
-            return json_error(404, "entity not found");
-        };
         if method == "GET" {
             return entity_json_response(world, 200, entity);
         }
@@ -221,10 +232,10 @@ using alloc: Alloc<'a> {
             if method != "PATCH" && method != "PUT" {
                 return json_error(404, "not found");
             }
-            let Some(entity) = world.entity_by_slot(slot) else {
-                return json_error(404, "entity not found");
+            let Some(comp_name) = percent_decode(raw_name)? else {
+                return json_error(400, "invalid percent encoding or UTF-8");
             };
-            let comp_name = guard(percent_decode(raw_name)?, alloc);
+            let comp_name = guard(comp_name, alloc);
             let patch_val = match blaze_json::read_in(body, JsonLimits::SHIPPED, alloc) {
                 Ok(v) => v,
                 Err(_) => return json_error(400, "invalid JSON body"),
@@ -246,10 +257,10 @@ using alloc: Alloc<'a> {
             if parts.next().is_some() || raw_tag.is_empty() {
                 return json_error(404, "not found");
             }
-            let Some(entity) = world.entity_by_slot(slot) else {
-                return json_error(404, "entity not found");
+            let Some(tag_name) = percent_decode(raw_tag)? else {
+                return json_error(400, "invalid percent encoding or UTF-8");
             };
-            let tag_name = guard(percent_decode(raw_tag)?, alloc);
+            let tag_name = guard(tag_name, alloc);
             if tag_name.0.is_empty() {
                 return json_error(400, "tag name cannot be empty");
             }
@@ -271,9 +282,6 @@ using alloc: Alloc<'a> {
         }
         "parent" => {
             if method == "DELETE" && parts.next().is_none() {
-                let Some(entity) = world.entity_by_slot(slot) else {
-                    return json_error(404, "entity not found");
-                };
                 let existing = match world.parent_of(entity) {
                     Ok(p) => p,
                     Err(err) => return ecs_error_response(err),
@@ -293,14 +301,11 @@ using alloc: Alloc<'a> {
                 if parts.next().is_some() {
                     return json_error(404, "not found");
                 }
-                let Ok(parent_slot) = parent_str.parse::<u32>() else {
-                    return json_error(400, "invalid parent slot");
-                };
-                let Some(entity) = world.entity_by_slot(slot) else {
-                    return json_error(404, "entity not found");
-                };
-                let Some(parent) = world.entity_by_slot(parent_slot) else {
-                    return json_error(404, "parent entity not found");
+
+                let parent = match route_entity(world, parent_str) {
+                    Ok(Some(e)) => e,
+                    Ok(None) => return json_error(404, "parent entity not found or stale"),
+                    Err(_) => return json_error(400, "invalid parent slot or generation"),
                 };
                 let rel = world.child_of();
                 return match world.add_pair(entity, rel, parent) {
@@ -360,16 +365,21 @@ using alloc: Alloc<'a> {
 
     let mut parent_opt = None;
     let mut prefab_opt = None;
-    for (key, dst, invalid, overflow, missing) in [
-        ("parent", &mut parent_opt, "field `parent` must be a non-negative integer slot",
+    for (key, gen_key, dst, invalid, overflow, missing) in [
+        ("parent", "parent_gen", &mut parent_opt, "field `parent` must be a non-negative integer slot",
             "parent slot out of range", "parent entity not found"),
-        ("prefab", &mut prefab_opt, "field `prefab` must be a non-negative integer slot",
+        ("prefab", "prefab_gen", &mut prefab_opt, "field `prefab` must be a non-negative integer slot",
             "prefab slot out of range", "prefab entity not found"),
     ] {
         let Some(value) = map.get(key).filter(|v| !v.is_null()) else { continue };
         let Some(slot) = value.as_u64() else { return json_error(400, invalid) };
         let Ok(slot) = u32::try_from(slot) else { return json_error(400, overflow) };
         let Some(entity) = world.entity_by_slot(slot) else { return json_error(400, missing) };
+        if let Some(generation) = map.get(gen_key) {
+            if generation.as_u64() != Some(u64::from(entity.generation())) {
+                return json_error(400, "stale parent or prefab generation");
+            }
+        }
         *dst = Some(entity);
     }
 
@@ -395,7 +405,7 @@ using alloc: Alloc<'a> {
             Some(m) => Some(m),
             None => return json_error(400, "field `components` must be an object"),
         },
-        _ => None,
+        Some(_) | None => None,
     };
 
     if let Some(cm) = comps_map {
@@ -424,7 +434,9 @@ using alloc: Alloc<'a> {
 
     if let Some(name) = name_opt {
         if let Err(err) = world.set_name(entity, name) {
-            let _ = world.despawn(entity);
+            if let Err(cleanup) = world.despawn(entity) {
+                return ecs_error_response(cleanup);
+            }
             return ecs_error_response(err);
         }
     }
@@ -432,14 +444,18 @@ using alloc: Alloc<'a> {
     if let Some(parent_ent) = parent_opt {
         let rel = world.child_of();
         if let Err(err) = world.add_pair(entity, rel, parent_ent) {
-            let _ = world.despawn(entity);
+            if let Err(cleanup) = world.despawn(entity) {
+                return ecs_error_response(cleanup);
+            }
             return ecs_error_response(err);
         }
     }
 
     for &tag_s in tag_names.0.as_slice() {
         if let Err(err) = add_named_tag(world, entity, tag_s) {
-            let _ = world.despawn(entity);
+            if let Err(cleanup) = world.despawn(entity) {
+                return ecs_error_response(cleanup);
+            }
             return ecs_error_response(err);
         }
     }
@@ -447,7 +463,9 @@ using alloc: Alloc<'a> {
     if let Some(cm) = comps_map {
         for (cname, cval) in cm.iter() {
             if let Err(err) = world.set_component_from_value(entity, cname, cval) {
-                let _ = world.despawn(entity);
+                if let Err(cleanup) = world.despawn(entity) {
+                    return ecs_error_response(cleanup);
+                }
                 return reflect_error_response(err);
             }
         }
@@ -486,7 +504,10 @@ using alloc: Alloc<'a> {
     for (required, raw) in [(true, with_raw), (false, without_raw)] {
         let Some(raw) = raw else { continue };
         for tok in raw.split(',') {
-            let decoded = guard(percent_decode(tok)?, alloc);
+            let Some(decoded) = percent_decode(tok)? else {
+                return json_error(400, "invalid percent encoding or UTF-8");
+            };
+            let decoded = guard(decoded, alloc);
             let name = decoded.0.as_str().trim();
             if name.is_empty() {
                 continue;
@@ -557,7 +578,7 @@ using alloc: Alloc<'a> {
 fn parse_http_request(raw: &[u8]) -> Option<(&str, &str, &[u8])> {
     let (header_end, body_start) = find_header_end(raw)?;
     let header_bytes = raw.get(..header_end)?;
-    let header_str = core::str::from_utf8(header_bytes).ok()?;
+    let Ok(header_str) = core::str::from_utf8(header_bytes) else { return None };
 
     let mut lines = header_str.split('\n');
     let req_line = lines.next()?.trim_end_matches('\r');
@@ -575,10 +596,17 @@ fn parse_http_request(raw: &[u8]) -> Option<(&str, &str, &[u8])> {
         if line.is_empty() {
             continue;
         }
-        if let Some((name, val)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("content-length") {
-                content_length = Some(val.trim().parse::<usize>().ok()?);
+        let (name, val) = line.split_once(':')?;
+        if name.trim().eq_ignore_ascii_case("transfer-encoding") {
+            return None;
+        }
+        if name.trim().eq_ignore_ascii_case("content-length") {
+            let digits = val.trim();
+            if content_length.is_some() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
             }
+            let Ok(len) = digits.parse::<usize>() else { return None };
+            content_length = Some(len);
         }
     }
 
@@ -619,7 +647,7 @@ fn status_reason(status: u16) -> &'static str {
     }
 }
 
-fn percent_decode(input: &str) -> Result<CapString, AllocFailure> using alloc: Alloc<'_> {
+fn percent_decode(input: &str) -> Result<Option<CapString>, AllocFailure> using alloc: Alloc<'_> {
     let bytes = input.as_bytes();
     let mut raw = guard(CapVec::<u8>::try_with_capacity(bytes.len())?, alloc);
     let mut i = 0usize;
@@ -634,13 +662,14 @@ fn percent_decode(input: &str) -> Result<CapString, AllocFailure> using alloc: A
                     continue;
                 }
             }
+            return Ok(None);
         }
         raw.0.try_push(b).map_err(|r| r.why)?;
         i = i.saturating_add(1);
     }
     match core::str::from_utf8(raw.0.as_slice()) {
-        Ok(valid) => CapString::try_from_str(valid),
-        Err(_) => CapString::try_from_str(input),
+        Ok(valid) => CapString::try_from_str(valid).map(Some),
+        Err(_) => Ok(None),
     }
 }
 
@@ -738,6 +767,7 @@ using alloc: Alloc<'_> {
         | EcsError::OnDeleteTargetPanic { .. }
         | EcsError::ComponentNotToggleable(_)
         | EcsError::DeferDepthUnderflow
+        | EcsError::ReservedEntity(_)
         | EcsError::InvalidSnapshot { .. } => 400,
     };
     let mut msg = guard(CapString::new(), alloc);
@@ -1971,15 +2001,22 @@ let W = null, H = 0, worldJson = null, statusObj = {}, autoTimer = null;
 // --- WASM C-ABI helpers ---
 function wasmCallBytes(fn, str) {
   const bytes = enc.encode(str);
-  const ptr = W.explorer_alloc(H, bytes.length || 1);
-  if (bytes.length) new Uint8Array(W.memory.buffer, ptr, bytes.length).set(bytes);
-  const res = fn(H, ptr, bytes.length);
-  W.explorer_free(H, ptr, bytes.length || 1);
-  return res;
+  const size = bytes.length || 1;
+  if (size > 0x7fffffff) throw new RangeError("Explorer input too large");
+  const ptr = W.explorer_alloc(H, size) >>> 0;
+  if (!ptr) throw new Error("Explorer input allocation failed");
+  try {
+    new Uint8Array(W.memory.buffer, ptr, bytes.length).set(bytes);
+    return fn(H, ptr, bytes.length);
+  } finally {
+    W.explorer_free(H, ptr, size);
+  }
 }
 function wasmReadOut(len, ptrGetter = W.explorer_out_ptr) {
   if (!len) return "";
-  return dec.decode(new Uint8Array(W.memory.buffer, ptrGetter(H), len));
+  const ptr = ptrGetter(H) >>> 0;
+  if (!ptr) throw new Error("Explorer output unavailable");
+  return dec.decode(new Uint8Array(W.memory.buffer, ptr, len));
 }
 function dispatch(obj) {
   wasmCallBytes(W.explorer_action, JSON.stringify(obj));
@@ -1990,7 +2027,7 @@ async function api(method, path, body) {
   const opts = { method, headers: {} };
   if (body !== undefined) {
     opts.headers["Content-Type"] = "application/json";
-    opts.body = typeof body === "string" ? body : JSON.stringify(body);
+    opts.body = JSON.stringify(body);
   }
   const r = await fetch(path, opts);
   const txt = await r.text();
@@ -2070,6 +2107,7 @@ function fitCamera() {
   if (!stage || !W) return;
   const r = stage.getBoundingClientRect();
   const [cx, cy, sw, sh] = JSON.parse(wasmReadOut(W.explorer_fit_graph(H)) || "[0,0,320,240]");
+  if (![cx, cy, sw, sh, r.width, r.height].every(Number.isFinite) || sw <= 0 || sh <= 0) return;
   gpu.cam.cx = cx;
   gpu.cam.cy = cy;
   gpu.cam.zoom = Math.max(0.25, Math.min(3.2, Math.min((r.width || 640) / sw, (r.height || 420) / sh) * 0.86));
@@ -2165,6 +2203,13 @@ async function mountWebGpu() {
     gpu.lastT = now;
 
     const r = canvas.getBoundingClientRect();
+    if (![r.width, r.height].every(Number.isFinite) || r.width <= 0 || r.height <= 0) {
+      gpu.raf = requestAnimationFrame(frame);
+      return;
+    }
+    if (![gpu.cam.cx, gpu.cam.cy, gpu.cam.zoom].every(v => Number.isFinite(Math.fround(v))) || gpu.cam.zoom <= 0) {
+      gpu.cam = {cx: 0, cy: 0, zoom: 1};
+    }
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     const pw = Math.max(1, Math.round(r.width * dpr));
     const ph = Math.max(1, Math.round(r.height * dpr));
@@ -2177,8 +2222,11 @@ async function mountWebGpu() {
     W.explorer_graph_step(H, dt);
     const nLen = W.explorer_graph_nodes_len(H);
     const eLen = W.explorer_graph_edges_len(H);
-    const nView = new Float32Array(W.memory.buffer, W.explorer_graph_nodes_ptr(H), nLen);
-    const eView = new Float32Array(W.memory.buffer, W.explorer_graph_edges_ptr(H), eLen);
+    const nPtr = W.explorer_graph_nodes_ptr(H) >>> 0;
+    const ePtr = W.explorer_graph_edges_ptr(H) >>> 0;
+    if ((nLen && !nPtr) || (eLen && !ePtr) || nLen % 8 || eLen % 8) throw new Error("Invalid graph buffers");
+    const nView = new Float32Array(W.memory.buffer, nPtr, nLen);
+    const eView = new Float32Array(W.memory.buffer, ePtr, eLen);
 
     let resized = false;
     if (Math.max(32, nView.byteLength) > gpu.nodeCap) {
@@ -2311,12 +2359,19 @@ function bindGlideHover() {
 async function refresh() {
   const r = await api("GET", "/api/world");
   if (!r.ok || !r.text) return;
+  if (!wasmCallBytes(W.explorer_load_world, r.text)) throw new Error("Explorer snapshot rejected");
   worldJson = r.json;
-  wasmCallBytes(W.explorer_load_world, r.text);
   renderAll();
 }
 
+function entityKey(slot) {
+  const entity = worldJson.entities.find(e => e.slot === Number(slot));
+  if (!entity || !Number.isInteger(entity.gen)) throw new Error("Missing snapshot entity");
+  return entity.slot + ":" + entity.gen;
+}
+
 async function commitField(inp) {
+  if (!inp.isConnected) return;
   const slot = statusObj.selected;
   const cname = inp.dataset.comp;
   const ftype = inp.dataset.type || "";
@@ -2330,15 +2385,23 @@ async function commitField(inp) {
     wasmCallBytes(W.explorer_action, JSON.stringify({ op: "patch_local", slot, comp: cname, field: inp.dataset.field, bool: val }));
   } else if (/^(f32|f64)$/.test(ftype)) {
     val = Number(inp.value);
+    if (!inp.value.trim() || !Number.isFinite(val) || (ftype === "f32" && !Number.isFinite(Math.fround(val)))) {
+      if (st) st.textContent = "Expected a finite number";
+      return;
+    }
     wasmCallBytes(W.explorer_action, JSON.stringify({ op: "patch_local", slot, comp: cname, field: inp.dataset.field, num: val }));
   } else if (/^(i|u)(8|16|32|64|size)$/.test(ftype)) {
-    val = Math.trunc(Number(inp.value));
+    val = Number(inp.value);
+    if (!inp.value.trim() || !Number.isSafeInteger(val)) {
+      if (st) st.textContent = "Expected an exactly representable integer";
+      return;
+    }
     wasmCallBytes(W.explorer_action, JSON.stringify({ op: "patch_local", slot, comp: cname, field: inp.dataset.field, num: val }));
   } else {
     val = inp.value;
   }
   const payload = inp.dataset.direct ? val : { [inp.dataset.field]: val };
-  const r = await api("PATCH", `/api/entity/${slot}/component/${encodeURIComponent(cname)}`, payload);
+  const r = await api("PATCH", `/api/entity/${entityKey(slot)}/component/${encodeURIComponent(cname)}`, payload);
   if (r.ok) {
     if (st) { st.className = "comp-status ok"; st.textContent = "saved"; }
     if (well) { well.classList.remove("err"); well.classList.add("saved"); setTimeout(() => well.classList.remove("saved"), 550); }
@@ -2366,9 +2429,10 @@ $("sideRoot").addEventListener("click", async (ev) => {
   if (inst) {
     const pSlot = Number(inst.dataset.inst);
     const p = worldJson && worldJson.entities.find(e => e.slot === pSlot);
-    const name = `${p && p.name ? p.name : "Entity"}_${(worldJson ? worldJson.stats.entities : 0) + 1}`;
-    const r = await api("POST", "/api/entity", { name, prefab: pSlot });
-    if (r.ok && r.json) { await refresh(); dispatch({ op: "select", slot: r.json.slot, openInspector: true }); }
+    if (!p) return;
+    const name = `${p.name || "Entity"}_${(worldJson ? worldJson.stats.entities : 0) + 1}`;
+    const r = await api("POST", "/api/entity", { name, prefab: pSlot, prefab_gen: p.gen });
+    if (r.ok && r.json) { await refresh(); dispatch({ op: "select", slot: r.json.slot, gen: r.json.gen, openInspector: true }); }
     return;
   }
   const tog = t.closest("[data-toggle]");
@@ -2382,7 +2446,11 @@ $("viewRoot").addEventListener("click", async (ev) => {
   const jmp = t.closest("[data-jump]");
   if (jmp) { dispatch({ op: "select", slot: Number(jmp.dataset.jump), openInspector: true }); return; }
   const qrow = t.closest("[data-qslot]");
-  if (qrow) { dispatch({ op: "select", slot: Number(qrow.dataset.qslot), openInspector: true }); return; }
+  if (qrow) {
+    const gen = qrow.dataset.qgen;
+    dispatch({ op: "select", slot: Number(qrow.dataset.qslot), gen: gen === undefined ? undefined : Number(gen), openInspector: true });
+    return;
+  }
   if (t.closest("[data-open-graph]")) { dispatch({ op: "tab", view: "graph" }); return; }
   if (t.closest("[data-open-insp]")) { dispatch({ op: "tab", view: "inspector" }); return; }
   const gmode = t.closest("[data-gmode]");
@@ -2400,8 +2468,8 @@ $("viewRoot").addEventListener("click", async (ev) => {
     return;
   }
   const rmTag = t.closest("[data-rm-tag]");
-  if (rmTag) { await api("DELETE", `/api/entity/${statusObj.selected}/tag/${encodeURIComponent(rmTag.dataset.rmTag)}`); await refresh(); return; }
-  if (t.closest("#btnDeleteEnt")) { await api("DELETE", `/api/entity/${statusObj.selected}`); await refresh(); return; }
+  if (rmTag) { await api("DELETE", `/api/entity/${entityKey(statusObj.selected)}/tag/${encodeURIComponent(rmTag.dataset.rmTag)}`); await refresh(); return; }
+  if (t.closest("#btnDeleteEnt")) { await api("DELETE", `/api/entity/${entityKey(statusObj.selected)}`); await refresh(); return; }
   if (t.closest("#btnAttach")) {
     const cname = $("attachSel").value;
     const meta = worldJson && worldJson.components.find(c => c.name === cname);
@@ -2410,7 +2478,7 @@ $("viewRoot").addEventListener("click", async (ev) => {
       def = {};
       for (const f of meta.schema.fields || []) def[f.name] = f.type === "bool" ? false : 0;
     }
-    const r = await api("PUT", `/api/entity/${statusObj.selected}/component/${encodeURIComponent(cname)}`, def);
+    const r = await api("PUT", `/api/entity/${entityKey(statusObj.selected)}/component/${encodeURIComponent(cname)}`, def);
     if (!r.ok) alert((r.json && r.json.error) || `HTTP ${r.status}`);
     await refresh();
     return;
@@ -2422,7 +2490,7 @@ $("viewRoot").addEventListener("change", async (ev) => {
   const t = ev.target;
   if (t.id === "selParent") {
     const p = t.value;
-    const r = p === "" ? await api("DELETE", `/api/entity/${statusObj.selected}/parent`) : await api("POST", `/api/entity/${statusObj.selected}/parent/${p}`);
+    const r = p === "" ? await api("DELETE", `/api/entity/${entityKey(statusObj.selected)}/parent`) : await api("POST", `/api/entity/${entityKey(statusObj.selected)}/parent/${entityKey(p)}`);
     if (!r.ok) alert((r.json && r.json.error) || `HTTP ${r.status}`);
     await refresh();
     return;
@@ -2435,7 +2503,7 @@ $("viewRoot").addEventListener("keydown", async (ev) => {
   if (ev.key !== "Enter") return;
   if (t.id === "inTag") {
     const v = t.value.trim();
-    if (v) { await api("POST", `/api/entity/${statusObj.selected}/tag/${encodeURIComponent(v)}`); await refresh(); }
+    if (v) { await api("POST", `/api/entity/${entityKey(statusObj.selected)}/tag/${encodeURIComponent(v)}`); await refresh(); }
   } else if (t.id === "qWith" || t.id === "qWithout") {
     runQuery();
   } else if (t.matches("[data-comp]")) {
@@ -2493,8 +2561,8 @@ async function runQuery() {
   const w = ($("qWith") && $("qWith").value.trim()) || "";
   const wo = ($("qWithout") && $("qWithout").value.trim()) || "";
   const qs = [];
-  if (w) qs.push("with=" + encodeURIComponent(w));
-  if (wo) qs.push("without=" + encodeURIComponent(wo));
+  if (w) qs.push("with=" + w.split(",").map(encodeURIComponent).join(","));
+  if (wo) qs.push("without=" + wo.split(",").map(encodeURIComponent).join(","));
   const r = await api("GET", "/api/query" + (qs.length ? "?" + qs.join("&") : ""));
   if (r.ok) dispatch({ op: "query_result", with: w, without: wo, raw: r.text });
 }
@@ -2543,10 +2611,14 @@ $("btnCopyExport").addEventListener("click", () => navigator.clipboard && naviga
 function openSpawnModal() {
   if (!worldJson) return;
   $("spErr").textContent = ""; $("spName").value = ""; $("spTags").value = "";
-  $("spParent").innerHTML = `<option value="">Root</option>` +
-    worldJson.entities.map(e => `<option value="${e.slot}" ${e.slot === statusObj.selected ? "selected" : ""}>${e.name || ("entity_" + e.slot)}</option>`).join("");
-  $("spPrefab").innerHTML = `<option value="">None</option>` +
-    worldJson.prefabs.map(p => `<option value="${p.slot}">${p.name || ("entity_" + p.slot)}</option>`).join("");
+  $("spParent").replaceChildren(new Option("Root", ""));
+  $("spPrefab").replaceChildren(new Option("None", ""));
+  for (const e of worldJson.entities) {
+    const key = e.slot + ":" + e.gen;
+    const label = e.name || ("entity_" + e.slot);
+    $("spParent").add(new Option(label, key, false, e.slot === statusObj.selected));
+    if (e.is_prefab) $("spPrefab").add(new Option(label, key));
+  }
   $("spawnModal").classList.add("open"); $("spName").focus();
 }
 $("btnCloseSpawn").addEventListener("click", () => $("spawnModal").classList.remove("open"));
@@ -2554,14 +2626,19 @@ $("btnCancelSpawn").addEventListener("click", () => $("spawnModal").classList.re
 $("btnConfirmSpawn").addEventListener("click", async () => {
   const payload = {};
   if ($("spName").value.trim()) payload.name = $("spName").value.trim();
-  if ($("spParent").value !== "") payload.parent = Number($("spParent").value);
-  if ($("spPrefab").value !== "") payload.prefab = Number($("spPrefab").value);
+  for (const [id, key] of [["spParent", "parent"], ["spPrefab", "prefab"]]) {
+    if ($(id).value !== "") {
+      const [slot, generation] = $(id).value.split(":").map(Number);
+      payload[key] = slot;
+      payload[key + "_gen"] = generation;
+    }
+  }
   if ($("spTags").value.trim()) payload.tags = $("spTags").value.split(",").map(s => s.trim()).filter(Boolean);
   const r = await api("POST", "/api/entity", payload);
   if (!r.ok) { $("spErr").textContent = (r.json && r.json.error) || `HTTP ${r.status}`; return; }
   $("spawnModal").classList.remove("open");
   await refresh();
-  if (r.json) dispatch({ op: "select", slot: r.json.slot, openInspector: true });
+  if (r.json) dispatch({ op: "select", slot: r.json.slot, gen: r.json.gen, openInspector: true });
 });
 
 // --- Boot WASM relational ECS ---
@@ -2575,6 +2652,7 @@ $("btnConfirmSpawn").addEventListener("click", async () => {
   const { instance } = await WebAssembly.instantiate(bytes, {});
   W = instance.exports;
   H = W.explorer_new();
+  if (!H) throw new Error("Explorer initialization failed");
   wasmCallBytes(W.explorer_action, JSON.stringify({ op: "theme", light: isLightTheme() }));
   await refresh();
 })();

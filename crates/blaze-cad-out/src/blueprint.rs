@@ -108,6 +108,8 @@ pub enum BlueprintError {
     BadCreaseThreshold,
     /// The mesh had zero bounding extent along all axes.
     EmptyBounds,
+    CountOverflow,
+    DegenerateTriangle { triangle: u32 },
     /// Output exceeded `opts.max_bytes`.
     TooLarge { bytes: u64, most: u64 },
     Alloc(AllocFailure),
@@ -142,7 +144,7 @@ pub fn blueprint<'a>(
     let n_verts = positions.len();
     let mut order: Vec<u32, Alloc<'_>> = Vec::try_with_capacity_in(n_verts, s)?;
     for i in 0..n_verts {
-        order.try_push(u32::try_from(i).unwrap_or(u32::MAX)).map_err(|r| r.why)?;
+        order.try_push(u32::try_from(i).map_err(|_| BlueprintError::CountOverflow)?).map_err(|r| r.why)?;
     }
     order.sort_unstable_by(|&a, &b| point_order(positions[idx(a)], positions[idx(b)]).then(a.cmp(&b)));
 
@@ -163,16 +165,18 @@ pub fn blueprint<'a>(
         if is_new {
             spot_pos.try_push(wide(p)).map_err(|r| r.why)?;
         }
-        spot_of[idx(vi)] = u32::try_from(spot_pos.len() - 1).unwrap_or(0);
+        spot_of[idx(vi)] = u32::try_from(spot_pos.len() - 1).map_err(|_| BlueprintError::CountOverflow)?;
     }
 
     // Compute per-triangle unit normals.
     let n_tris = view.triangle_count();
     let mut tri_normals: Vec<D3, Alloc<'_>> = Vec::try_with_capacity_in(idx(n_tris), s)?;
-    let mut half_edges: Vec<HalfEdge, Alloc<'_>> = Vec::try_with_capacity_in(idx(n_tris) * 3, s)?;
+    let edge_count = idx(n_tris).checked_mul(3).ok_or(BlueprintError::CountOverflow)?;
+    let mut half_edges: Vec<HalfEdge, Alloc<'_>> = Vec::try_with_capacity_in(edge_count, s)?;
     for t in 0..n_tris {
         let c = view.corners(TriId(t));
-        let n = unit(tri_normal(wide(c[0]), wide(c[1]), wide(c[2]))).unwrap_or([0.0, 0.0, 1.0]);
+        let n = unit(tri_normal(wide(c[0]), wide(c[1]), wide(c[2])))
+            .ok_or(BlueprintError::DegenerateTriangle { triangle: t })?;
         tri_normals.try_push(n).map_err(|r| r.why)?;
         let tri = view.triangles()[idx(t)];
         let s0 = spot_of[idx(tri[0])];
@@ -501,7 +505,7 @@ impl ProjSeg {
         let by = canon(by);
         match ax.total_cmp(&bx).then_with(|| ay.total_cmp(&by)) {
             Ordering::Greater => ProjSeg { visible, x1: bx, y1: by, x2: ax, y2: ay },
-            _ => ProjSeg { visible, x1: ax, y1: ay, x2: bx, y2: by },
+            Ordering::Less | Ordering::Equal => ProjSeg { visible, x1: ax, y1: ay, x2: bx, y2: by },
         }
     }
 

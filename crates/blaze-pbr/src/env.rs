@@ -5,8 +5,9 @@
 
 use blaze_math::{Vec3, pow, sqrt};
 
-use crate::brdf::{SurfacePbr, fresnel_schlick_roughness, multi_scatter_boost, specular_ao};
+use crate::brdf::{SurfacePbr, fresnel_schlick_roughness, multi_scatter_boost, specular_ao, unit};
 use crate::texture::fbm3;
+use crate::tonemap::radiance;
 
 /// Procedural HDRI environment map presets (Z-up world convention by default; caller supplies
 /// world-up vector so both Y-up and Z-up engines work identically).
@@ -38,7 +39,7 @@ pub struct DominantLight {
 
 /// Return the primary shadow-casting light matching `preset` for a world whose up-axis is `up`.
 pub fn dominant_light(preset: EnvironmentPreset, up: Vec3) -> DominantLight {
-    let (right, forward) = basis_from_up(up);
+    let (right, forward, up) = basis_from_up(up);
     let make_dir = |r: f64, f: f64, u: f64| (right * r + forward * f + up * u).normalized().unwrap_or(up);
     match preset {
         EnvironmentPreset::StudioSoftbox => DominantLight {
@@ -64,9 +65,13 @@ pub fn dominant_light(preset: EnvironmentPreset, up: Vec3) -> DominantLight {
     }
 }
 
-/// Sample the procedural HDRI radiance (linear RGB, unbounded HDR) in unit direction `dir`.
+/// Sample the procedural HDRI radiance in direction `dir`. A missing direction
+/// contributes no light. A missing world-up axis uses the Z-up convention.
 pub fn sample_environment(preset: EnvironmentPreset, dir: Vec3, up: Vec3) -> [f64; 3] {
-    let (right, forward) = basis_from_up(up);
+    let (right, forward, up) = basis_from_up(up);
+    let Some(dir) = dir.normalized() else {
+        return [0.0; 3];
+    };
     let u = dir.dot(up).clamp(-1.0, 1.0);
     let r = dir.dot(right);
     let f = dir.dot(forward);
@@ -279,7 +284,6 @@ pub fn eval_ibl(
 /// 1-bounce hemisphere GI with sky visibility and emissive bounce) replaces the unoccluded
 /// environment diffuse irradiance while keeping roughness-filtered GGX specular, clearcoat,
 /// sheen, and dielectric transmission.
-#[allow(clippy::too_many_arguments)]
 pub fn eval_ibl_with_irradiance(
     preset: EnvironmentPreset,
     surface: &SurfacePbr,
@@ -291,21 +295,23 @@ pub fn eval_ibl_with_irradiance(
     intensity: f64,
     override_irradiance: Option<[f64; 3]>,
 ) -> [f64; 3] {
-    let ndotv = n.dot(v).clamp(1e-4, 1.0);
-    let rough = surface.roughness.clamp(0.04, 1.0);
+    let surface = surface.bounded();
+    let intensity = radiance(intensity);
+    let ndotv = unit(n.dot(v)).max(1e-4);
+    let rough = surface.roughness;
     let f0 = surface.f0();
     let f = fresnel_schlick_roughness(ndotv, f0, rough);
     let ms = multi_scatter_boost(f0, rough, ndotv);
-    let ao = surface.ao.clamp(0.0, 1.0);
+    let ao = surface.ao;
     let spec_ao = specular_ao(ndotv, ao, rough);
 
     // 1. Diffuse irradiance: either caller-supplied GI (already includes sky visibility!) or
     //    deterministic 5-direction environment quadrature modulated by `ao`.
     let (irr, diff_ao) = match override_irradiance {
-        Some(gi) => (gi, 1.0),
+        Some(gi) => (gi.map(radiance), 1.0),
         None => (sample_irradiance(preset, n, t, b, up), ao),
     };
-    let kd_scale = (1.0 - surface.metallic.clamp(0.0, 1.0)) * (1.0 - surface.transmission.clamp(0.0, 1.0));
+    let kd_scale = (1.0 - surface.metallic) * (1.0 - surface.transmission);
     let diff = [
         irr[0] * surface.base_colour[0] * (1.0 - f[0]) * kd_scale * diff_ao,
         irr[1] * surface.base_colour[1] * (1.0 - f[1]) * kd_scale * diff_ao,
@@ -325,7 +331,7 @@ pub fn eval_ibl_with_irradiance(
 
     // 3. Physical dielectric transmission (Snell refraction into environment for glass/canopies).
     let mut trans = [0.0; 3];
-    let tr = surface.transmission.clamp(0.0, 1.0);
+    let tr = surface.transmission;
     if tr > 1e-4 {
         let eta = 1.0 / surface.ior.max(1.0);
         let k = (1.0 - eta * eta * (1.0 - ndotv * ndotv)).max(0.0);
@@ -339,9 +345,9 @@ pub fn eval_ibl_with_irradiance(
     }
 
     // 4. Optional clearcoat reflection lobe.
-    let cc = surface.clearcoat.clamp(0.0, 1.0);
+    let cc = surface.clearcoat;
     let (base_atten, cc_col) = if cc > 1e-4 {
-        let cc_r = surface.clearcoat_roughness.clamp(0.04, 1.0);
+        let cc_r = surface.clearcoat_roughness;
         let fc = fresnel_schlick_roughness(ndotv, [0.04; 3], cc_r)[0] * cc;
         let cc_env = sample_prefiltered_env(preset, r_dir, t, b, cc_r, 0.0, up);
         let (cs, cb) = env_brdf_approx(cc_r, ndotv);
@@ -370,6 +376,7 @@ pub fn eval_ibl_with_irradiance(
         ((diff[1] + spec[1] + trans[1] + sheen[1]) * base_atten + cc_col[1]) * intensity,
         ((diff[2] + spec[2] + trans[2] + sheen[2]) * base_atten + cc_col[2]) * intensity,
     ]
+    .map(radiance)
 }
 
 fn sample_irradiance(preset: EnvironmentPreset, n: Vec3, t: Vec3, b: Vec3, up: Vec3) -> [f64; 3] {
@@ -442,12 +449,12 @@ fn env_brdf_approx(roughness: f64, ndotv: f64) -> (f64, f64) {
 }
 
 #[inline]
-fn basis_from_up(up: Vec3) -> (Vec3, Vec3) {
+fn basis_from_up(up: Vec3) -> (Vec3, Vec3, Vec3) {
     let up = up.normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
     let ref_v = if up.z.abs() > 0.9 { Vec3::new(0.0, 1.0, 0.0) } else { Vec3::new(0.0, 0.0, 1.0) };
     let right = ref_v.cross(up).normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
     let forward = up.cross(right).normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
-    (right, forward)
+    (right, forward, up)
 }
 
 #[inline]

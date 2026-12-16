@@ -9,6 +9,7 @@
 use blaze_math::{Vec3, cos, sin, sqrt};
 use blaze_own::{Alloc, AllocFailure, Vec};
 
+use crate::brdf::unit;
 use crate::texture::{OwnedTexture, TextureView, fbm3, hash2};
 use crate::tonemap::{linear_to_srgb, quantize_u8};
 
@@ -150,12 +151,48 @@ pub fn synthesize_cc0_pack<'a>(
     scratch: Alloc<'_>,
 ) -> Result<SynthesizedPack<'a>, AllocFailure> {
     let res = resolution.max(16) as usize;
-    let n = res * res;
+    let overflow = AllocFailure::CapacityOverflow {
+        what: "CC0 texture row",
+        len: 0,
+        additional: res,
+    };
+    let n = res.checked_mul(res).ok_or(overflow)?;
+    let rgba_bytes = n.checked_mul(4).ok_or(overflow)?;
+    // Material inputs are normalized channels. Bound them once before generating pixels.
+    let mut kind = kind;
+    let rgb = match &mut kind {
+        ProceduralKind::TimberPlanks { base_rgb, .. }
+        | ProceduralKind::SlateShingles { base_rgb, .. }
+        | ProceduralKind::AshlarStone { base_rgb, .. }
+        | ProceduralKind::TreeBark { base_rgb }
+        | ProceduralKind::PineFoliage { base_rgb } => base_rgb,
+        ProceduralKind::MilledWood { base_rgb, roughness }
+        | ProceduralKind::BrushedMetal { base_rgb, roughness }
+        | ProceduralKind::CarbonWeave { base_rgb, roughness }
+        | ProceduralKind::WroughtIron { base_rgb, roughness } => {
+            *roughness = unit(*roughness);
+            base_rgb
+        }
+        ProceduralKind::HullPlating { base_rgb, metallic, roughness, .. } => {
+            *metallic = unit(*metallic);
+            *roughness = unit(*roughness);
+            base_rgb
+        }
+        ProceduralKind::AgedCopper { base_rgb, patina } => {
+            *patina = unit(*patina);
+            base_rgb
+        }
+        ProceduralKind::WeatheredRock { base_rgb, moss } => {
+            *moss = unit(*moss);
+            base_rgb
+        }
+    };
+    *rgb = (*rgb).map(unit);
 
     let mut height: Vec<f64, Alloc<'_>> = Vec::try_with_capacity_in(n, scratch)?;
-    let mut albedo_px: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(n * 4, alloc)?;
-    let mut orm_px: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(n * 4, alloc)?;
-    let mut normal_px: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(n * 4, alloc)?;
+    let mut albedo_px: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(rgba_bytes, alloc)?;
+    let mut orm_px: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(rgba_bytes, alloc)?;
+    let mut normal_px: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(rgba_bytes, alloc)?;
 
     let inv_res = 1.0 / (res as f64);
 
@@ -249,7 +286,7 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let row = core::f64::math::floor(row_f) as i64;
             let rv = row_f - (row as f64);
             let stagger = hash2(row, 11, 0x1234);
-            let col_f = (u + stagger).rem_euclid(1.0);
+            let col_f = core::f64::math::rem_euclid(u + stagger, 1.0);
             let col = core::f64::math::floor(col_f) as i64;
             let cu = col_f - (col as f64);
 
@@ -307,11 +344,11 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let nc = cols.max(2) as f64;
             // Subtle organic hand-riven drip-edge wave so courses read like authentic split Welsh slate!
             let edge_wave = (tile_fbm(u, v, 10.0, 5.0, 3) - 0.5) * 0.065;
-            let rf = (v * nr + edge_wave).rem_euclid(nr);
+            let rf = core::f64::math::rem_euclid(v * nr + edge_wave, nr);
             let row = core::f64::math::floor(rf) as i64;
             let rv = rf - (row as f64);
             let offset = if row.rem_euclid(2) == 0 { 0.0 } else { 0.5 };
-            let cf = (u * nc + offset).rem_euclid(nc);
+            let cf = core::f64::math::rem_euclid(u * nc + offset, nc);
             let col = core::f64::math::floor(cf) as i64;
             let cu = cf - (col as f64);
 
@@ -346,7 +383,7 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let row = core::f64::math::floor(rf) as i64;
             let rv = rf - (row as f64);
             let offset = if row.rem_euclid(2) == 0 { 0.0 } else { 0.47 };
-            let cf = (u * nc + offset).rem_euclid(nc);
+            let cf = core::f64::math::rem_euclid(u * nc + offset, nc);
             let col = core::f64::math::floor(cf) as i64;
             let cu = cf - (col as f64);
 
@@ -389,7 +426,8 @@ fn eval_procedural_sample(kind: ProceduralKind, u: f64, v: f64) -> Sample {
             let rx = (lu - 0.08).abs().min((lu - 0.92).abs());
             let ry = (lv - 0.08).abs().min((lv - 0.92).abs());
             let rdist = sqrt(rx * rx + ry * ry);
-            let rivet = (1.0 - (rdist / 0.024).clamp(0.0, 1.0)).powi(2);
+            let radius = 1.0 - (rdist / 0.024).clamp(0.0, 1.0);
+            let rivet = radius * radius;
 
             let peel = tile_fbm(u, v, 14.0, 14.0, 3);
             let panel_var = 0.90 + 0.20 * hash2(pi_u, pi_v, 0xbeef);

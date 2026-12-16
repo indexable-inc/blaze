@@ -3,14 +3,14 @@
 //!
 //! Each [`Table`] stores all entities sharing an identical sorted canonical archetype (`&[Id]`)
 //! along with parallel dense [`AnyColumn`] storage for each data-bearing component, per-column
-//! Flecs 4.2 `CanToggle` bitmasks, and cached `add_edges` / `remove_edges` for O(1) steady-state
+//! Flecs 4.2 `CanToggle` bitmasks, and cached `add_edges` / `remove_edges` for O(log degree) steady-state
 //! archetype transitions.
 
 use core::borrow::Borrow;
 use core::cmp::Ordering;
 
 use blaze_data::Value;
-use blaze_own::cap::{FlatMap as CapFlatMap, Vec as CapVec};
+use blaze_own::cap::{BTreeMap, Vec as CapVec};
 use blaze_own::{Alloc, Box as OwnBox, DropWith};
 
 use super::column::{
@@ -22,7 +22,7 @@ use super::guarded::{dismiss, guard};
 use super::id::{ComponentId, Entity, Id, TableId, u32_to_usize};
 use super::reflect::ReflectError;
 
-/// Canonical sorted archetype key usable for zero-allocation `&[Id]` lookups in [`CapFlatMap`].
+/// Canonical sorted archetype key usable for zero-allocation `&[Id]` lookups in [`BTreeMap`].
 #[blaze::linear]
 pub(crate) struct ArchetypeKey(pub(crate) CapVec<Id>);
 
@@ -88,8 +88,8 @@ pub struct Table<'a> {
     pub(crate) archetype: CapVec<Id>,
     pub(crate) entities: CapVec<Entity>,
     pub(crate) columns: CapVec<TableColumn<'a>>,
-    pub(crate) add_edges: CapFlatMap<Id, TableId>,
-    pub(crate) remove_edges: CapFlatMap<Id, TableId>,
+    pub(crate) add_edges: BTreeMap<Id, TableId>,
+    pub(crate) remove_edges: BTreeMap<Id, TableId>,
 }
 
 impl<'a> Table<'a> {
@@ -101,6 +101,9 @@ impl<'a> Table<'a> {
     ) -> Result<Self, EcsError>
     using alloc: Alloc<'a> {
         let arch = guard(archetype, alloc);
+        if arch.0.as_slice().windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(EcsError::InvalidTable(id));
+        }
         let mut columns = guard(CapVec::<TableColumn<'a>>::new(), alloc);
         for &entry in arch.0.as_slice() {
             if let Id::Component(cid) = entry {
@@ -119,8 +122,8 @@ impl<'a> Table<'a> {
             archetype: dismiss(arch),
             entities: CapVec::new(),
             columns: dismiss(columns),
-            add_edges: CapFlatMap::new(),
-            remove_edges: CapFlatMap::new(),
+            add_edges: BTreeMap::new(),
+            remove_edges: BTreeMap::new(),
         })
     }
 
@@ -183,13 +186,23 @@ impl<'a> Table<'a> {
     #[inline]
     pub fn matches_id_pattern_with_any(&self, pattern: Id, wildcard: Entity, any: Entity) -> bool {
         match pattern {
-            Id::Pair(pr, pt) if pr == wildcard || pt == wildcard || pr == any || pt == any => {
+            Id::Pair(pr, pt) if pt == wildcard || pt == any => {
+                // Pairs sort after tags and components, then by relation and target.
+                if pr == wildcard || pr == any {
+                    return matches!(self.archetype().last(), Some(Id::Pair(_, _)));
+                }
+                self.archetype().binary_search_by(|entry| match entry {
+                    Id::Component(_) | Id::Tag(_) => Ordering::Less,
+                    Id::Pair(rel, _) => rel.cmp(&pr),
+                }).is_ok()
+            }
+            Id::Pair(pr, _) if pr == wildcard || pr == any => {
                 self.archetype
                     .as_slice()
                     .iter()
                     .any(|&id| id.matches_pattern_with_any(pattern, wildcard, any))
             }
-            exact => self.has_id(exact),
+            Id::Component(_) | Id::Tag(_) | Id::Pair(_, _) => self.has_id(pattern),
         }
     }
 
@@ -214,13 +227,13 @@ impl<'a> Table<'a> {
     /// Check whether `row` has component `cid` enabled (for Flecs 4.2 `CanToggle`).
     #[inline]
     pub fn row_is_enabled(&self, cid: ComponentId, row: usize) -> bool {
-        self.entry(cid).map_or(true, |e| e.col.is_row_enabled(row))
+        row < self.len() && self.entry(cid).is_some_and(|e| e.col.is_row_enabled(row))
     }
 
     /// Check whether all queried components are enabled at this row.
     #[inline]
     pub fn row_is_enabled_for_all(&self, cids: &[ComponentId], row: usize) -> bool {
-        cids.iter().all(|&cid| self.row_is_enabled(cid, row))
+        row < self.len() && cids.iter().all(|&cid| self.row_is_enabled(cid, row))
     }
 
     /// Check whether any queried column has a disabled row.
@@ -236,6 +249,9 @@ impl<'a> Table<'a> {
     /// Count rows in this table where all components in `cids` are enabled.
     #[inline]
     pub fn enabled_row_count(&self, cids: &[ComponentId]) -> usize {
+        if cids.iter().any(|&cid| self.entry(cid).is_none()) {
+            return 0;
+        }
         if !self.has_any_disabled_in(cids) {
             return self.entities.len();
         }
@@ -579,6 +595,18 @@ impl<'a> Table<'a> {
         entry.col.push_from_value(cid, val, alloc)
     }
 
+    /// A decoded destination-only component may already have been staged at the new row.
+    pub(crate) fn reserve_row(&mut self) -> Result<(), EcsError> using alloc: Alloc<'_> {
+        self.entities.try_reserve(1)?;
+        let row = self.len();
+        for entry in self.columns.as_mut_slice() {
+            if entry.col.len() == row {
+                entry.col.reserve_row()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Swap-remove `row` from `self.entities` and drop every column value at `row`.
     /// Returns `Some(moved_entity)` if a trailing entity was swapped into `row`.
     pub(crate) fn swap_remove_drop_row(&mut self, row: usize) -> Result<Option<Entity>, EcsError> {
@@ -603,8 +631,8 @@ impl<'a, C: crate::guarded::ReleaseIn<'a>> DropWith<C> for Table<'a> {
         cx.buffer(columns);
         cx.buffer(entities);
         cx.buffer(archetype);
-        cx.buffer(add_edges.into_vec());
-        cx.buffer(remove_edges.into_vec());
+        cx.tree(add_edges);
+        cx.tree(remove_edges);
     }
 }
 
@@ -622,6 +650,7 @@ using alloc: Alloc<'_> {
         row: src_row,
         len: src_len,
     })?;
+    dst.reserve_row()?;
     let src_tid = src.id;
     let src_cols = src.columns.as_mut_slice();
     let dst_cols = dst.columns.as_mut_slice();

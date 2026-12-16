@@ -156,7 +156,7 @@ use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_units::Length;
 
 use crate::MeshLimits;
-use crate::check::{CheckOpts, Defect, Proof, Verified, check};
+use crate::check::{CheckOpts, Defect, Verified};
 use crate::feature::FeatureZone;
 use crate::geom::{D3, M3, P3, add, dot, length_up, narrow, scale, sub, unit};
 use crate::ids::{MaterialRole, PartId};
@@ -167,7 +167,7 @@ use crate::weld::{Soup, Twins, WeldError, WeldOpts, weld};
 
 /// The version of the rules above, held in every [`RegionKey`]: raised when a rule changes, so a
 /// piece made by older rules is never read as a newer one's.
-pub const CONTOUR_SCHEMA: u32 = 2;
+pub const CONTOUR_SCHEMA: u32 = 3;
 
 /// The quadric's rank cut: an eigendirection of `Σ nᵢ nᵢᵀ` whose eigenvalue is below this share of
 /// the largest is left at the crossings' mean (normals within about 14° are one plane).
@@ -258,7 +258,7 @@ pub enum MeshError {
     Empty,
     /// The solid has no finite box (a half-space not cut off): there is nothing to bound a walk.
     Unbounded,
-    /// The solid's box is beyond ±10^9 m.
+    /// The solid's box is beyond ±10^9 m, a sample is nonfinite or grid arithmetic exceeded its range.
     OutOfRange,
     /// At this extent f32 positions cannot keep vertices an eighth of a leaf apart: a coarser
     /// tolerance, or a model nearer the origin.
@@ -277,7 +277,7 @@ pub enum MeshError {
     Alloc(AllocFailure),
     /// [`solve_redistance`] was given a solid whose node is not a redistance.
     NotRedistance,
-    /// [`solve_redistance`]'s step is not positive or its band is negative.
+    /// [`solve_redistance`] requires a positive step and a positive band.
     BadGrid { step: Length, band: Length },
     Graph(CadError),
     TooManyGridValues { values: u64, most: u64 },
@@ -285,9 +285,9 @@ pub enum MeshError {
 
 /// The mesh, its proof and its stated bounds.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Meshed<'a> {
     pub mesh: Mesh<'a>,
-    proof: Proof,
     /// THE f32 QUANTISATION, stated: positions are f32 metres, each rounded to nearest from the
     /// f64 vertex, so each is within half an f32 step at the model's largest coordinate, at most
     /// this (rounded up to the nanometre).
@@ -307,7 +307,12 @@ pub struct Meshed<'a> {
 impl Meshed<'_> {
     /// The mesh with the verifier's proof (run once on it, rule 74).
     pub fn verified(&self) -> Verified<'_> {
-        Verified::with_proof(self.mesh.view(), self.proof)
+        self.try_verified().expect("Meshed.mesh replaced with an unverified mesh")
+    }
+
+    /// Returns None if the public mesh was replaced with an unverified mesh.
+    pub fn try_verified(&self) -> Option<Verified<'_>> {
+        self.mesh.bound_verification()
     }
 }
 
@@ -325,12 +330,47 @@ struct TreeCell {
     split: bool,
 }
 
-/// A kept piece's triangles and the largest `|f|` at its centres.
-#[derive(Clone, Copy, Debug)]
-struct Span {
-    start: u32,
-    len: u32,
-    far: f64,
+/// Append-only piece data with logarithmic key lookup and insertion. The row limit
+/// also bounds the number of keys, including pieces with no surface triangles.
+struct PieceTable<'c, T, M> {
+    spans: blaze_own::BTreeMap<RegionKey, (core::ops::Range<usize>, M), Alloc<'c>>,
+    rows: V<'c, T>,
+    limit: usize,
+}
+
+impl<'c, T: Copy, M: Copy> PieceTable<'c, T, M> {
+    fn new(alloc: Alloc<'c>, limit: u32) -> Self {
+        Self {
+            spans: blaze_own::BTreeMap::new_in(alloc),
+            rows: Vec::new_in(alloc),
+            limit: blaze_int::idx(limit),
+        }
+    }
+
+    fn get(&self, key: &RegionKey) -> Option<(&[T], M)> {
+        let (range, meta) = self.spans.get(key)?;
+        Some((&self.rows[range.start..range.end], *meta))
+    }
+
+    fn put(&mut self, key: RegionKey, rows: &[T], meta: M) -> Result<bool, AllocFailure> {
+        use blaze_own::btree::Entry;
+        let full = self.spans.len() >= self.limit;
+        let slot = match self.spans.entry(key) {
+            Entry::Occupied(_) => return Ok(true),
+            Entry::Vacant(slot) => slot,
+        };
+        let start = self.rows.len();
+        let Some(end) = start.checked_add(rows.len()) else { return Ok(false) };
+        if full || end > self.limit {
+            return Ok(false);
+        }
+        // Neither allocation failure can leave a dangling span or orphaned rows.
+        // After reservation, appending these Copy values needs no more storage.
+        self.rows.try_reserve(rows.len())?;
+        slot.try_insert((start..end, meta)).map_err(|refused| refused.why)?;
+        self.rows.extend_from_slice(rows);
+        Ok(true)
+    }
 }
 
 /// The session's piece cache: bounded, read in place, sorted by key (no hash order anywhere).
@@ -338,47 +378,35 @@ struct Span {
 /// under its full key. What does not fit under its cap is not kept, and that is counted; it never
 /// changes a result.
 pub struct PieceCache<'c> {
-    keys: V<'c, RegionKey>,
-    spans: V<'c, Span>,
-    tris: V<'c, [P3; 3]>,
-    tree_keys: V<'c, RegionKey>,
-    tree_spans: V<'c, (u32, u32)>,
-    tree_cells: V<'c, TreeCell>,
-    most_triangles: u32,
-    most_cells: u32,
+    triangles: PieceTable<'c, [P3; 3], f64>,
+    trees: PieceTable<'c, TreeCell, ()>,
 }
 
 #[blaze::args]
 #[derive(Clone, Copy, Debug)]
 pub struct PieceCacheOpts<'c> {
     pub alloc: Alloc<'c>,
-    /// The most triangles kept, all pieces together (36 bytes each).
+    /// The most triangles kept (36 bytes each), and the most triangle keys.
     pub most_triangles: u32 = 1 << 24,
-    /// The most tree cells kept, all pieces together (32 bytes each).
+    /// The most tree cells kept (32 bytes each), and the most tree keys.
     pub most_cells: u32 = 1 << 24,
 }
 
 impl<'c> PieceCache<'c> {
     pub fn new(o: PieceCacheOpts<'c>) -> PieceCache<'c> {
         PieceCache {
-            keys: Vec::new_in(o.alloc),
-            spans: Vec::new_in(o.alloc),
-            tris: Vec::new_in(o.alloc),
-            tree_keys: Vec::new_in(o.alloc),
-            tree_spans: Vec::new_in(o.alloc),
-            tree_cells: Vec::new_in(o.alloc),
-            most_triangles: o.most_triangles,
-            most_cells: o.most_cells,
+            triangles: PieceTable::new(o.alloc, o.most_triangles),
+            trees: PieceTable::new(o.alloc, o.most_cells),
         }
     }
 
     /// How many pieces' triangles are kept.
     pub fn len(&self) -> usize {
-        self.keys.len()
+        self.triangles.spans.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.keys.is_empty()
+        self.triangles.spans.is_empty()
     }
 
     /// The triangles of the piece under `key`, if kept.
@@ -387,48 +415,20 @@ impl<'c> PieceCache<'c> {
     }
 
     fn piece(&self, key: &RegionKey) -> Option<(&[[P3; 3]], f64)> {
-        let i = self.keys.binary_search(key).ok()?;
-        let span = self.spans[i];
-        let start = blaze_int::idx(span.start);
-        Some((&self.tris[start..start + blaze_int::idx(span.len)], span.far))
+        self.triangles.get(key)
     }
 
     /// Keeps `tris` under `key`; `false` when there is no room under the cap.
     fn put(&mut self, key: RegionKey, tris: &[[P3; 3]], far: f64) -> Result<bool, AllocFailure> {
-        let Err(at) = self.keys.binary_search(&key) else { return Ok(true) };
-        let (have, add) = (self.tris.len(), tris.len());
-        if have + add > blaze_int::idx(self.most_triangles) {
-            return Ok(false);
-        }
-        self.keys.try_reserve(1)?;
-        self.spans.try_reserve(1)?;
-        extend(&mut self.tris, tris)?;
-        self.keys.insert_shift(at, key);
-        // Both below `most_triangles`, a `u32`.
-        self.spans.insert_shift(at, Span { start: have as u32, len: add as u32, far });
-        Ok(true)
+        self.triangles.put(key, tris, far)
     }
 
     fn tree(&self, key: &RegionKey) -> Option<&[TreeCell]> {
-        let i = self.tree_keys.binary_search(key).ok()?;
-        let (start, len) = self.tree_spans[i];
-        let start = blaze_int::idx(start);
-        Some(&self.tree_cells[start..start + blaze_int::idx(len)])
+        self.trees.get(key).map(|(cells, ())| cells)
     }
 
     fn put_tree(&mut self, key: RegionKey, cells: &[TreeCell]) -> Result<bool, AllocFailure> {
-        let Err(at) = self.tree_keys.binary_search(&key) else { return Ok(true) };
-        let (have, add) = (self.tree_cells.len(), cells.len());
-        if have + add > blaze_int::idx(self.most_cells) {
-            return Ok(false);
-        }
-        self.tree_keys.try_reserve(1)?;
-        self.tree_spans.try_reserve(1)?;
-        extend(&mut self.tree_cells, cells)?;
-        self.tree_keys.insert_shift(at, key);
-        // Both below `most_cells`, a `u32`.
-        self.tree_spans.insert_shift(at, (have as u32, add as u32));
-        Ok(true)
+        self.trees.put(key, cells, ())
     }
 }
 
@@ -468,19 +468,19 @@ pub fn auto_grid(bounds: &Aabb3, tolerance: Length, min_feature: Option<Length>)
 
     // Default feature ceiling: ~1/16 of the part's extent, at least 16× tolerance (so flat faces
     // stay coarse on meter-scale assets) and at most 1/4 of the extent or ~1.07 m (2^30 nm).
-    let max_feature_cap = (extent_nm / 4).clamp(leaf_nm, 1i64 << 30);
+    let max_feature_cap = (extent_nm / 4).min(1i64 << 30).max(leaf_nm);
     let auto_feature_nm = (extent_nm / 16).max(tol_nm.saturating_mul(16)).clamp(leaf_nm, max_feature_cap);
 
     // When `min_feature` is stated, cap `feature` so the cell's 3×3×3 half-step lattice (`feature / 2`)
     // samples at least twice across any feature of width `min_feature`.
     let feature_target = match min_feature {
         Some(mf) if mf.as_nm() > 0 => auto_feature_nm.min(mf.as_nm().max(leaf_nm)),
-        _ => auto_feature_nm,
+        Some(_) | None => auto_feature_nm,
     };
     let feature_shift = floor_log2(feature_target.max(leaf_nm)).max(leaf);
     // Piece is one octave above `feature` (or at least 4 leaves so a piece holds a compact subtree
     // of cells rather than exploding into tens of thousands of tiny pieces on meter-scale assets).
-    let piece_shift = (feature_shift + 1).max(leaf + 2).min(31);
+    let piece_shift = (feature_shift + 1).max(leaf + 2).min(31).max(leaf + 1);
     let feature_shift = feature_shift.min(piece_shift);
 
     GridSizing { piece: Length::nm(1i64 << piece_shift), feature: Length::nm(1i64 << feature_shift) }
@@ -569,6 +569,65 @@ impl Grid {
     }
 }
 
+/// Preorder median BVH. Each zone occurs once. A rejected subtree advances by
+/// exactly its input range length, so a query needs no stack or allocation.
+struct ZoneNode {
+    bounds: Aabb3,
+    count: usize,
+    id: usize,
+}
+
+fn zone_index<'s>(zones: &[FeatureZone], s: Alloc<'s>) -> Result<V<'s, ZoneNode>, AllocFailure> {
+    let mut nodes = Vec::try_with_capacity_in(zones.len(), s)?;
+    let mut ids = Vec::try_with_capacity_in(zones.len(), s)?;
+    for id in 0..zones.len() {
+        push(&mut ids, id)?;
+    }
+    let mut ranges = Vec::new_in(s);
+    if !zones.is_empty() {
+        push(&mut ranges, (0usize, zones.len()))?;
+    }
+    while let Some((lo, hi)) = ranges.pop() {
+        let range = &mut ids[lo..hi];
+        let mut bounds = zones[range[0]].region.aabb();
+        for &id in &range[1..] {
+            bounds = bounds.union(&zones[id].region.aabb());
+        }
+        let d = bounds.hi - bounds.lo;
+        let axis = if d.x >= d.y && d.x >= d.z { 0 } else if d.y >= d.z { 1 } else { 2 };
+        let center = |id: usize| {
+            let b = zones[id].region.aabb();
+            b.lo.to_array()[axis] * 0.5 + b.hi.to_array()[axis] * 0.5
+        };
+        let mid = (hi - lo) / 2;
+        range.select_nth_unstable_by(mid, |&a, &b| center(a).total_cmp(&center(b)).then(a.cmp(&b)));
+        push(&mut nodes, ZoneNode { bounds, count: hi - lo, id: range[mid] })?;
+        let pivot = lo + mid;
+        if pivot + 1 < hi {
+            push(&mut ranges, (pivot + 1, hi))?;
+        }
+        if lo < pivot {
+            push(&mut ranges, (lo, pivot))?;
+        }
+    }
+    Ok(nodes)
+}
+
+fn visit_zones(nodes: &[ZoneNode], zones: &[FeatureZone], query: &Aabb3, mut visit: impl FnMut(usize)) {
+    let mut i = 0;
+    while i < nodes.len() {
+        let node = &nodes[i];
+        if !crate::feature::FeatureRegion::Box(node.bounds).intersects_aabb(query) {
+            i += node.count;
+        } else {
+            if zones[node.id].region.intersects_aabb(query) {
+                visit(node.id);
+            }
+            i += 1;
+        }
+    }
+}
+
 fn contour<'a>(
     t: &Tape<'_>,
     o: MeshOpts<'a, '_, '_>,
@@ -593,6 +652,9 @@ fn contour<'a>(
     let min_zone_leaf = base_leaf.saturating_sub(3).max(3);
     let mut leaf = base_leaf;
     for z in o.zones {
+        if !z.region.is_valid() {
+            return Err(MeshError::OutOfRange);
+        }
         if let Some(me) = z.max_error {
             let znm = me.as_nm();
             if znm < 16 {
@@ -626,6 +688,10 @@ fn contour<'a>(
     }
     let extent = (0..3).map(|k| hi[k] - lo[k]).max().unwrap_or(1).max(1);
     let root = piece.max(ceil_log2(extent));
+    // A 2^63 nm root cannot represent its positive face in signed grid coordinates.
+    if root > 62 {
+        return Err(MeshError::OutOfRange);
+    }
     // f32 must keep vertices an eighth of a leaf apart: the f32 spacing at the largest coordinate
     // is at most `|x| 2^-23`, and a rounding moves a point by half of it.
     let most_abs = (0..3).map(|k| m(lo[k]).abs().max(m(hi[k]).abs())).fold(0.0f64, f64::max);
@@ -667,10 +733,10 @@ fn contour<'a>(
             let c = $c;
             let sh = $sh;
             let tidx: usize = $tidx;
-            stats.boxes += 1;
-            if stats.boxes > o.most_cells {
+            if stats.boxes >= o.most_cells {
                 return Err(MeshError::TooManyCells { most: o.most_cells });
             }
+            stats.boxes += 1;
             let cur = if tidx == 0 { t } else { &tapes[tidx - 1] };
             stats.work += cur.len() as u64;
             let (iv, ch_e) = eval_box(cur, &cell_box(c, sh, 0), &mut sc);
@@ -680,6 +746,9 @@ fn contour<'a>(
                     let piece_tidx = if sites_total == 0 {
                         tidx
                     } else {
+                        if stats.boxes >= o.most_cells {
+                            return Err(MeshError::TooManyCells { most: o.most_cells });
+                        }
                         stats.boxes += 1;
                         stats.work += cur.len() as u64;
                         let (_, ch_g) = eval_box(cur, &cell_box(c, piece, leaf_nm), &mut sc);
@@ -691,9 +760,17 @@ fn contour<'a>(
                             tapes.len()
                         }
                     };
+                    // Each piece may miss both cache inserts. All piece counters are u32.
+                    if kept_pieces.len() >= blaze_int::idx(u32::MAX / 2) {
+                        return Err(MeshError::TooManyCells { most: u64::from(u32::MAX / 2) });
+                    }
                     push(&mut kept_pieces, (c, piece_tidx))?;
                 } else {
                     let next_tidx = if cur.len() >= SIMPLIFY_MIN_OPS && sites_total > 0 && ch_e.decided() * 4 >= sites_total {
+                        if stats.boxes >= o.most_cells {
+                            return Err(MeshError::TooManyCells { most: o.most_cells });
+                        }
+                        stats.boxes += 1;
                         stats.work += cur.len() as u64;
                         let (_, ch_g) = eval_box(cur, &cell_box(c, sh, leaf_nm), &mut sc);
                         if ch_g.decided() * 4 >= sites_total {
@@ -749,16 +826,15 @@ fn contour<'a>(
         };
         let zf = match z.min_feature {
             Some(fnm) if fnm.as_nm() > 0 => floor_log2(fnm.as_nm().max(leaf_nm)).max(zl).min(feature),
-            _ => feature.max(zl),
+            Some(_) | None => feature.max(zl),
         };
         push(&mut zone_shifts, (zf, zl))?;
     }
+    let zone_nodes = zone_index(o.zones, s)?;
+    let mut hits: V<'_, usize> = Vec::try_with_capacity_in(o.zones.len(), s)?;
     let mut piece_digests: V<'_, Digest> = Vec::try_with_capacity_in(cells.len(), s)?;
     let mut piece_has_zone: V<'_, bool> = Vec::try_with_capacity_in(cells.len(), s)?;
-    let mut piece_min_grid: V<'_, (u32, u32)> = Vec::try_with_capacity_in(cells.len(), s)?;
     for (n, &p) in cells.iter().enumerate() {
-        let mut pf = feature;
-        let mut pl = base_leaf;
         let mut touched = false;
         if !o.zones.is_empty() {
             let pbox = cell_box(p, piece, leaf_nm);
@@ -767,14 +843,14 @@ fn contour<'a>(
             if leaf != base_leaf {
                 zh.update(&base_leaf.to_le_bytes());
             }
-            for (zi, z) in o.zones.iter().enumerate() {
-                if !z.region.intersects_aabb(&pbox) {
-                    continue;
-                }
+            // One visit per zone at most. Capacity above covers the full set.
+            hits.clear();
+            visit_zones(&zone_nodes, o.zones, &pbox, |zi| hits.push(zi));
+            hits.sort_unstable();
+            for &zi in hits.iter() {
+                let z = &o.zones[zi];
                 touched = true;
                 let (zf, zl) = zone_shifts[zi];
-                pf = pf.min(zf);
-                pl = pl.min(zl);
                 hash_zone_into(&mut zh, z, zf, zl);
             }
             if touched || leaf != base_leaf {
@@ -786,13 +862,11 @@ fn contour<'a>(
             push(&mut piece_digests, region_digests[n])?;
         }
         push(&mut piece_has_zone, touched)?;
-        push(&mut piece_min_grid, (pf, pl))?;
     }
     let key_without_tol = plant.has(ContourPlant::KeyWithoutTolerance);
     let uniform = plant.has(ContourPlant::NoResidualTest);
     let own = |n: usize| {
         let p = cells[n];
-        let (pf, _) = piece_min_grid[n];
         RegionKey {
             tape: piece_digests[n],
             cell: [p[0] << piece, p[1] << piece, p[2] << piece, (p[0] + 1) << piece, (p[1] + 1) << piece, (p[2] + 1) << piece],
@@ -800,7 +874,9 @@ fn contour<'a>(
             // `RegionKey.leaf_nm` must record `leaf_nm` (never a coarser local settle leaf) so
             // cached pieces from a coarser bisection leaf can never mix with finer neighbours.
             leaf_nm: if key_without_tol { 0 } else { leaf_nm },
-            feature_nm: 1i64 << pf,
+            // Local refinements are in the digest. Their minimum would mask changes
+            // to the baseline used by cells outside the zone in this same piece.
+            feature_nm: 1i64 << feature,
             around: [0u8; 32],
             schema: CONTOUR_SCHEMA,
         }
@@ -814,22 +890,21 @@ fn contour<'a>(
     for (n, &p) in cells.iter().enumerate() {
         let key = own(n);
         let start = tree.len();
-        if let Some(c) = cache.as_deref()
-            && let Some(kept) = c.tree(&key)
-        {
+        if let Some(kept) = cache.as_deref().and_then(|c| c.tree(&key)) {
             extend(&mut tree, kept)?;
             stats.trees_reused += 1;
         } else {
             let tidx = region_tidx[n];
             let rt = if tidx == 0 { t } else { &tapes[tidx - 1] };
             let zones_slice: &[FeatureZone] = if piece_has_zone[n] { o.zones } else { &[] };
-            let shifts_slice: &[(u32, u32)] = if piece_has_zone[n] { &zone_shifts } else { &[] };
+            let nodes: &[ZoneNode] = if piece_has_zone[n] { &zone_nodes } else { &[] };
             piece_tree(
                 rt,
                 p,
                 &base_grid,
                 zones_slice,
-                shifts_slice,
+                nodes,
+                &zone_shifts,
                 uniform,
                 &mut tree,
                 &mut tree_stack,
@@ -837,10 +912,10 @@ fn contour<'a>(
                 &mut stats,
                 o.most_cells,
             )?;
-            if let Some(c) = cache.as_deref_mut()
-                && !c.put_tree(key, &tree[start..])?
-            {
-                stats.not_stored += 1;
+            if let Some(c) = cache.as_deref_mut() {
+                if !c.put_tree(key, &tree[start..])? {
+                    stats.not_stored += 1;
+                }
             }
         }
         push(&mut spans, (start, tree.len()))?;
@@ -856,9 +931,7 @@ fn contour<'a>(
         let (around_digest, nb_indices, nb_count) = around_and_neighbours(&cells, &piece_digests, p);
         let key = RegionKey { around: around_digest, ..own(n) };
         stats.pieces += 1;
-        if let Some(c) = cache.as_deref()
-            && let Some((tris, piece_far)) = c.piece(&key)
-        {
+        if let Some((tris, piece_far)) = cache.as_deref().and_then(|c| c.piece(&key)) {
             extend(&mut soup, tris)?;
             push(&mut keys, (key, false))?;
             far = far.max(piece_far);
@@ -892,10 +965,10 @@ fn contour<'a>(
         far = far.max(piece_far);
         stats.recomputed += 1;
         push(&mut keys, (key, true))?;
-        if let Some(c) = cache.as_deref_mut()
-            && !c.put(key, &soup[start..], piece_far)?
-        {
-            stats.not_stored += 1;
+        if let Some(c) = cache.as_deref_mut() {
+            if !c.put(key, &soup[start..], piece_far)? {
+                stats.not_stored += 1;
+            }
         }
     }
 
@@ -907,12 +980,14 @@ fn contour<'a>(
         WeldOpts { twins: Twins::Keep, limits: o.limits, alloc: o.alloc, scratch: s },
     )
     .map_err(MeshError::Weld)?;
-    let mesh = welded.mesh;
-    let proof = check(mesh.view(), CheckOpts { limits: o.limits, scratch: s }).map_err(MeshError::Verify)?.proof();
+    let mut mesh = welded.mesh;
+    mesh.check_and_bind(CheckOpts { limits: o.limits, scratch: s }).map_err(MeshError::Verify)?;
     stats.triangles = mesh.view().triangle_count();
     let quantum = length_up(most_abs / 16_777_216.0);
-    let vertex_bound = length_up((m(base_leaf_nm) * SQRT_3).max(far)) + quantum + quantum;
-    Ok(Meshed { mesh, proof, quantum, vertex_bound, keys, stats })
+    let bound = length_up((m(base_leaf_nm) * SQRT_3).max(far)).as_nm()
+        .checked_add(quantum.as_nm()).and_then(|x| x.checked_add(quantum.as_nm()))
+        .ok_or(MeshError::OutOfRange)?;
+    Ok(Meshed { mesh, quantum, vertex_bound: Length::nm(bound), keys, stats })
 }
 
 /// Deterministically hash a [`FeatureZone`]'s spatial bounds and resolved dyadic shifts into a
@@ -987,12 +1062,12 @@ fn locate(splits: &[Cell], g: &Grid, q: [i64; 3]) -> Cell {
 /// Piece `p`'s tree, from its cell down (module documentation, "Where the walk stops"), appended
 /// to `out` depth first: each cell `eval_box` keeps, split or stopped. When `zones` is non-empty,
 /// only cells that intersect a zone refine to that zone's tighter `(feature, leaf)`.
-#[allow(clippy::too_many_arguments)]
 fn piece_tree(
     r: &Tape<'_>,
     p: [i64; 3],
     g: &Grid,
     zones: &[FeatureZone],
+    nodes: &[ZoneNode],
     zone_shifts: &[(u32, u32)],
     uniform: bool,
     out: &mut V<'_, TreeCell>,
@@ -1005,10 +1080,10 @@ fn piece_tree(
     stack.clear();
     push(stack, Cell { shift: g.piece, i: p })?;
     while let Some(c) = stack.pop() {
-        stats.boxes += 1;
-        if stats.boxes > most_cells {
+        if stats.boxes >= most_cells {
             return Err(MeshError::TooManyCells { most: most_cells });
         }
+        stats.boxes += 1;
         stats.work += instrs;
         let cbox = cell_box(c.i, c.shift, 0);
         let (iv, _) = eval_box(r, &cbox, sc);
@@ -1017,13 +1092,11 @@ fn piece_tree(
         }
         let mut cell_grid = Grid { leaf: g.leaf, piece: g.piece, feature: g.feature };
         if !zones.is_empty() {
-            for (zi, z) in zones.iter().enumerate() {
-                if z.region.intersects_aabb(&cbox) {
-                    let (zf, zl) = zone_shifts[zi];
-                    cell_grid.feature = cell_grid.feature.min(zf);
-                    cell_grid.leaf = cell_grid.leaf.min(zl);
-                }
-            }
+            visit_zones(nodes, zones, &cbox, |zi| {
+                let (zf, zl) = zone_shifts[zi];
+                cell_grid.feature = cell_grid.feature.min(zf);
+                cell_grid.leaf = cell_grid.leaf.min(zl);
+            });
             cell_grid.feature = cell_grid.feature.max(cell_grid.leaf);
         }
         let split = c.shift > cell_grid.leaf
@@ -1082,7 +1155,7 @@ fn settles(r: &Tape<'_>, c: Cell, g: &Grid, sc: &mut Scratch<'_>, stats: &mut Me
         zs[n] = zs[0];
     }
     let mut v = [0.0f64; 32];
-    eval_points(r, Points { x: &xs, y: &ys, z: &zs }, &mut v, Lanes::Eight, sc).map_err(MeshError::Eval)?;
+    eval_simd(r, &xs, &ys, &zs, &mut v, None, sc)?;
     stats.points += 27;
     stats.work += 27 * instrs;
     let sign = |n: usize| inside(v[n]);
@@ -1188,16 +1261,16 @@ fn settles(r: &Tape<'_>, c: Cell, g: &Grid, sc: &mut Scratch<'_>, stats: &mut Me
     }
     let (blo, bhi) = shrunk(lo, side, leaf_nm);
     let x = place(&pts[..n], &nrm[..n], mean_of(&pts[..n]));
-    let (x, fx) = settle(r, x, blo, bhi, sc, stats);
+    let (x, fx) = settle(r, x, blo, bhi, sc, stats)?;
     let tol = m(leaf_nm);
     if !(fx <= tol) {
         return Ok(false);
     }
     for k in 0..n {
-        if let Some(u) = nrm[k]
-            && !(dot(u, sub(x, pts[k])).abs() <= tol)
-        {
-            return Ok(false);
+        if let Some(u) = nrm[k] {
+            if !(dot(u, sub(x, pts[k])).abs() <= tol) {
+                return Ok(false);
+            }
         }
     }
     Ok(true)
@@ -1227,7 +1300,7 @@ fn eval_simd(
     let rem = n - n8;
     if rem == 1 {
         let p = Vec3::new(xs[n8], ys[n8], zs[n8]);
-        match grads {
+        match grads.as_deref_mut() {
             Some(g) => (vals[n8], g[n8]) = eval_grad(r, p, sc),
             None => vals[n8] = eval_point(r, p, sc),
         }
@@ -1241,7 +1314,7 @@ fn eval_simd(
         let (x, y, z) = (pad(xs), pad(ys), pad(zs));
         let pts = Points { x: &x[..width], y: &y[..width], z: &z[..width] };
         let mut values = [0.0; 8];
-        if let Some(g) = grads {
+        if let Some(g) = grads.as_deref_mut() {
             let mut normals = [Vec3::ZERO; 8];
             eval_grads(r, pts, &mut values[..width], &mut normals[..width], lanes, sc).map_err(MeshError::Eval)?;
             g[n8..n].copy_from_slice(&normals[..rem]);
@@ -1249,6 +1322,14 @@ fn eval_simd(
             eval_points(r, pts, &mut values[..width], lanes, sc).map_err(MeshError::Eval)?;
         }
         vals[n8..n].copy_from_slice(&values[..rem]);
+    }
+    if vals.iter().any(|v| !v.is_finite()) {
+        return Err(MeshError::OutOfRange);
+    }
+    if let Some(g) = grads {
+        if g[..n].iter().any(|p| !p.x.is_finite() || !p.y.is_finite() || !p.z.is_finite()) {
+            return Err(MeshError::OutOfRange);
+        }
     }
     Ok(())
 }
@@ -1304,14 +1385,19 @@ impl CrossingState {
     }
 
     #[inline]
-    fn candidate(&mut self, round: u32) -> D3 {
+    fn candidate(&mut self, round: u32) -> Result<D3, MeshError> {
         let w = self.x1 - self.x0;
         self.cand = if round < 8 {
-            (self.x0 + w * (self.f0 / (self.f0 - self.f1))).max(self.x0 + w / 8.0).min(self.x1 - w / 8.0)
+            (self.x0 + w * crossing_frac(self.f0, self.f1)).max(self.x0 + w / 8.0).min(self.x1 - w / 8.0)
         } else {
             self.x0 + w / 2.0
         };
-        self.at(self.cand)
+        // A large segment can have adjacent f64 offsets farther apart than a
+        // leaf. Sampling either endpoint again would never shrink the bracket.
+        if !(self.x0 < self.cand && self.cand < self.x1) {
+            return Err(MeshError::OutOfRange);
+        }
+        Ok(self.at(self.cand))
     }
 
     #[inline]
@@ -1338,14 +1424,12 @@ impl CrossingState {
 
     #[inline]
     fn finish(&self, leaf: f64) -> D3 {
-        let f = self.f0 / (self.f0 - self.f1);
-        let f = if f.is_nan() { 0.5 } else { f.max(0.0).min(1.0) };
+        let f = crossing_frac(self.f0, self.f1);
         self.at((self.x0 + f * (self.x1 - self.x0)).max(leaf / 8.0).min(self.len - leaf / 8.0))
     }
 }
 
 /// Resolves up to 12 crossings and their unit normals in lockstep SIMD on the stack (for `settles`).
-#[allow(clippy::too_many_arguments)]
 fn resolve_crossings_stack(
     r: &Tape<'_>,
     states: &mut [CrossingState],
@@ -1375,7 +1459,7 @@ fn resolve_crossings_stack(
             if !(w > leaf) {
                 continue;
             }
-            let p = st.candidate(round);
+            let p = st.candidate(round)?;
             xs[na] = p[0];
             ys[na] = p[1];
             zs[na] = p[2];
@@ -1431,7 +1515,6 @@ fn resolve_crossings_stack(
 
 /// Resolves an arbitrary batch of grid segments into crossings and unit normals using 8-wide SIMD
 /// lockstep bisection and a single 8-wide `eval_grads` batch. Bit-equal to scalar `crossing_on` + `eval_grad`.
-#[allow(clippy::too_many_arguments)]
 fn resolve_crossings_batch(
     r: &Tape<'_>,
     leaf_nm: i64,
@@ -1449,7 +1532,7 @@ fn resolve_crossings_batch(
     ps.c_states.clear();
     ps.c_active.clear();
     for (i, sg) in ps.segs.iter().enumerate() {
-        let e = (0..3).find(|&k| sg.p[k] != sg.q[k]).unwrap_or(0);
+        let e = (0..3).find(|&k| sg.p[k] != sg.q[k]).ok_or(MeshError::OutOfRange)?;
         let st = CrossingState::new(sg.p, e, sg.q[e] - sg.p[e], sg.vp, sg.vq);
         if st.x1 - st.x0 > leaf {
             push(&mut ps.c_active, i)?;
@@ -1464,7 +1547,7 @@ fn resolve_crossings_batch(
         ps.out.clear();
         for &i in ps.c_active.iter() {
             let st = &mut ps.c_states[i];
-            let p = st.candidate(round);
+            let p = st.candidate(round)?;
             push(&mut ps.xs, p[0])?;
             push(&mut ps.ys, p[1])?;
             push(&mut ps.zs, p[2])?;
@@ -1605,11 +1688,14 @@ fn place(points: &[D3], normals: &[Option<D3>], mean: D3) -> D3 {
 
 /// `x` clamped into `[lo, hi]`, then moved toward the zero set by at most two Newton steps, each
 /// clamped and kept only when it lowers `|f|`: the vertex and its `|f|`.
-fn settle(r: &Tape<'_>, x: D3, lo: D3, hi: D3, sc: &mut Scratch<'_>, stats: &mut MeshStats) -> (D3, f64) {
+fn settle(r: &Tape<'_>, x: D3, lo: D3, hi: D3, sc: &mut Scratch<'_>, stats: &mut MeshStats) -> Result<(D3, f64), MeshError> {
     let instrs = r.len() as u64;
     let clamp = |p: D3| [0usize, 1, 2].map(|k| p[k].max(lo[k]).min(hi[k]));
     let mut x = clamp(x);
     let (mut v, mut gr) = eval_grad(r, Vec3::new(x[0], x[1], x[2]), sc);
+    if !v.is_finite() || !gr.x.is_finite() || !gr.y.is_finite() || !gr.z.is_finite() {
+        return Err(MeshError::OutOfRange);
+    }
     stats.grads += 1;
     stats.work += instrs;
     for _ in 0..2 {
@@ -1619,6 +1705,9 @@ fn settle(r: &Tape<'_>, x: D3, lo: D3, hi: D3, sc: &mut Scratch<'_>, stats: &mut
         }
         let y = clamp([x[0] - v * gr.x / gg, x[1] - v * gr.y / gg, x[2] - v * gr.z / gg]);
         let (w, g2) = eval_grad(r, Vec3::new(y[0], y[1], y[2]), sc);
+        if !w.is_finite() || !g2.x.is_finite() || !g2.y.is_finite() || !g2.z.is_finite() {
+            return Err(MeshError::OutOfRange);
+        }
         stats.grads += 1;
         stats.work += instrs;
         if !(w.abs() < v.abs()) {
@@ -1626,7 +1715,7 @@ fn settle(r: &Tape<'_>, x: D3, lo: D3, hi: D3, sc: &mut Scratch<'_>, stats: &mut
         }
         (x, v, gr) = (y, w, g2);
     }
-    (x, v.abs())
+    Ok((x, v.abs()))
 }
 
 /// The points of the grid on the segment from `from` along axis `e`, `len` nm long, strictly
@@ -1729,17 +1818,17 @@ struct Link {
 
 /// The facet point of a facet whose one segment joins crossings `u` and `v` (module
 /// documentation), when it has one.
-fn facet_point(r: &Tape<'_>, f: &Facet, u: (D3, Option<D3>), v: (D3, Option<D3>), leaf_nm: i64, sc: &mut Scratch<'_>, stats: &mut MeshStats) -> Option<D3> {
+fn facet_point(r: &Tape<'_>, f: &Facet, u: (D3, Option<D3>), v: (D3, Option<D3>), leaf_nm: i64, sc: &mut Scratch<'_>, stats: &mut MeshStats) -> Result<Option<D3>, MeshError> {
     let (k, a, b) = (f.k, (f.k + 1) % 3, (f.k + 2) % 3);
-    let (nu, nv) = (u.1?, v.1?);
+    let (Some(nu), Some(nv)) = (u.1, v.1) else { return Ok(None) };
     let flat = |n: D3| {
         let l = core::f64::math::sqrt(n[a] * n[a] + n[b] * n[b]);
         if l >= 0.25 { Some([n[a] / l, n[b] / l]) } else { None }
     };
-    let (du, dv) = (flat(nu)?, flat(nv)?);
+    let (Some(du), Some(dv)) = (flat(nu), flat(nv)) else { return Ok(None) };
     let det = du[0] * dv[1] - du[1] * dv[0];
     if !(det.abs() >= 0.5) {
-        return None;
+        return Ok(None);
     }
     let (pu, pv) = ([u.0[a], u.0[b]], [v.0[a], v.0[b]]);
     let (ru, rv) = (du[0] * pu[0] + du[1] * pu[1], dv[0] * pv[0] + dv[1] * pv[1]);
@@ -1751,12 +1840,12 @@ fn facet_point(r: &Tape<'_>, f: &Facet, u: (D3, Option<D3>), v: (D3, Option<D3>)
     let (alo, ahi) = (m(f.lo[a] + e), m(f.lo[a] + side - e));
     let (blo, bhi) = (m(f.lo[b] + e), m(f.lo[b] + side - e));
     if !(x >= alo && x <= ahi && y >= blo && y <= bhi) {
-        return None;
+        return Ok(None);
     }
     let ch = [pv[0] - pu[0], pv[1] - pu[1]];
     let cl = core::f64::math::sqrt(ch[0] * ch[0] + ch[1] * ch[1]);
     if !(cl > 0.0) || !(((x - pu[0]) * ch[1] - (y - pu[1]) * ch[0]).abs() / cl > leaf / 2.0) {
-        return None;
+        return Ok(None);
     }
     let mut p = [0.0f64; 3];
     p[k] = m(f.lo[k]);
@@ -1765,7 +1854,10 @@ fn facet_point(r: &Tape<'_>, f: &Facet, u: (D3, Option<D3>), v: (D3, Option<D3>)
     let fv = eval_point(r, Vec3::new(p[0], p[1], p[2]), sc);
     stats.points += 1;
     stats.work += r.len() as u64;
-    if fv.abs() <= leaf / 2.0 { Some(p) } else { None }
+    if !fv.is_finite() {
+        return Err(MeshError::OutOfRange);
+    }
+    Ok(if fv.abs() <= leaf / 2.0 { Some(p) } else { None })
 }
 
 /// One live cell cycle queued for batched 8-wide SIMD Newton `settle`.
@@ -1855,7 +1947,6 @@ impl<'s> PieceScratch<'s> {
 
 /// The triangles of a piece's stopped `cells` (module documentation, "Contouring") appended to
 /// `soup`; the largest `|f|` at their centres.
-#[allow(clippy::too_many_arguments)]
 fn piece_triangles(
     r: &Tape<'_>,
     cells: &[Cell],
@@ -2005,7 +2096,7 @@ fn piece_triangles(
                 // The two cells sharing the facet ask with the ends swapped: order them by
                 // position, so both compute the same bits.
                 let (u, v) = if ps.cross[en].0 < ps.cross[ex].0 { (ps.cross[en], ps.cross[ex]) } else { (ps.cross[ex], ps.cross[en]) };
-                let mid = if pairs == 1 { facet_point(r, &f, u, v, leaf_nm, sc, stats) } else { None };
+                let mid = if pairs == 1 { facet_point(r, &f, u, v, leaf_nm, sc, stats)? } else { None };
                 push(&mut ps.links, Link { from, to, mid })?;
             }
         }
@@ -2143,20 +2234,20 @@ fn piece_triangles(
 
     // Emit each cycle's fan in canonical cell & cycle order.
     ps.centres.clear();
-    let mut cur_cell = usize::MAX;
     let mut far = 0.0f64;
-    for job in ps.jobs.iter() {
-        if job.cell_idx != cur_cell {
-            ps.centres.clear();
-            cur_cell = job.cell_idx;
-        }
+    for (i, job) in ps.jobs.iter().enumerate() {
         far = far.max(job.v.abs());
         let cx = narrow(job.x);
-        if ps.centres.iter().any(|q| *q == cx) {
-            let c = cells[job.cell_idx];
-            return Err(MeshError::CoincidentCentres { cell: c.i, shift: c.shift });
-        }
         push(&mut ps.centres, cx)?;
+        if i + 1 == ps.jobs.len() || ps.jobs[i + 1].cell_idx != job.cell_idx {
+            // Sort a copy of the centres only, preserving canonical triangle order.
+            ps.centres.sort_unstable_by_key(|p| p.map(|x| if x == 0.0 { 0 } else { x.to_bits() }));
+            if ps.centres.windows(2).any(|w| w[0] == w[1]) {
+                let c = cells[job.cell_idx];
+                return Err(MeshError::CoincidentCentres { cell: c.i, shift: c.shift });
+            }
+            ps.centres.clear();
+        }
         for n in job.p0..job.p1 {
             let next = if n + 1 == job.p1 { job.p0 } else { n + 1 };
             push(soup, [cx, narrow(ps.all_poly[n]), narrow(ps.all_poly[next])])?;
@@ -2174,7 +2265,8 @@ pub struct RedistanceOpts<'s> {
     pub scratch: Alloc<'s>,
     /// The grid's spacing (the mesher's leaf is the natural choice).
     pub step: Length,
-    /// How far from the surface the grid holds distances; beyond it, values are `±band`.
+    /// Positive distance from the surface over which the grid holds distances.
+    /// Beyond it, values are `±band`. Zero would erase every inside/outside sign.
     pub band: Length,
     /// The most grid values.
     pub most_values: u64 = 1 << 24,
@@ -2183,8 +2275,10 @@ pub struct RedistanceOpts<'s> {
 /// Exact crossing fraction along a sign-changing grid edge `(va, vb)`.
 #[inline]
 fn crossing_frac(va: f64, vb: f64) -> f64 {
-    let f = va / (va - vb);
-    if f.is_nan() { 0.5 } else { f.max(0.0).min(1.0) }
+    // Finite opposite signs guarantee a nonzero difference. Halve both endpoints
+    // when their difference exceeds the largest representable finite number.
+    let d = va - vb;
+    if d.is_finite() { va / d } else { (va * 0.5) / (va * 0.5 - vb * 0.5) }
 }
 
 /// Exact 1D squared distance (in grid-step units) to the nearest sub-voxel sign-changing edge
@@ -2293,7 +2387,7 @@ fn edt_1d(f: &[f64], out: &mut [f64], cut_sq: f64, v: &mut [usize], z: &mut [f64
 /// - `FH_Z(min(A, B))` gives exact 3D squared distance to X and Y crossings;
 /// - `FH_Y(FH_X(F_Z))` gives exact 3D squared distance to Z crossings;
 /// - `min` of the two gives the exact 3D squared distance to all edge crossings in 5 linear passes.
-pub(crate) fn exact_subvoxel_edt3(
+fn exact_subvoxel_edt3(
     vals: &[f64],
     nx: usize,
     ny: usize,
@@ -2301,15 +2395,18 @@ pub(crate) fn exact_subvoxel_edt3(
     cut_sq: f64,
     out: &mut [f64],
     s: Alloc<'_>,
-) -> Result<(), AllocFailure> {
-    let n_total = nx * ny * nz;
-    let stride_z = nx * ny;
+) -> Result<(), MeshError> {
+    let stride_z = nx.checked_mul(ny).ok_or(MeshError::OutOfRange)?;
+    let n_total = stride_z.checked_mul(nz).ok_or(MeshError::OutOfRange)?;
+    if n_total == 0 || vals.len() != n_total || out.len() != n_total {
+        return Err(MeshError::OutOfRange);
+    }
     let max_dim = nx.max(ny).max(nz);
     let mut buf2 = filled(n_total, f64::INFINITY, s)?;
     let mut line_in = filled(max_dim, f64::INFINITY, s)?;
     let mut line_out = filled(max_dim, f64::INFINITY, s)?;
     let mut env_v = filled(max_dim, 0usize, s)?;
-    let mut env_z = filled(max_dim + 1, 0.0f64, s)?;
+    let mut env_z = filled(max_dim.checked_add(1).ok_or(MeshError::OutOfRange)?, 0.0f64, s)?;
 
     // 1. X-crossings: 1D scan along X into `out`, then FH along Y in-place on `out`.
     for iz in 0..nz {
@@ -2418,13 +2515,12 @@ pub fn solve_redistance_planted<P: Planted<CadPlant>>(
 ) -> Result<(), MeshError> {
     let s = o.scratch;
     let (step, band) = (o.step.as_nm(), o.band.as_nm());
-    if step < 1 || band < 0 {
+    if step < 1 || band < 1 {
         return Err(MeshError::BadGrid { step: o.step, band: o.band });
     }
     let (_, local) = g.split_placement(r).map_err(MeshError::Graph)?;
-    let inner = match g.node(local.id()) {
-        Node::Redistance { inner } => *inner,
-        _ => return Err(MeshError::NotRedistance),
+    let Node::Redistance { inner } = *g.node(local.id()) else {
+        return Err(MeshError::NotRedistance);
     };
     let t = compile(g, inner, CompileOpts { alloc: s, .. }).map_err(MeshError::Compile)?;
     let b = g.aabb(inner);
@@ -2439,19 +2535,26 @@ pub fn solve_redistance_planted<P: Planted<CadPlant>>(
         if !(l.abs() < 1e18 && h.abs() < 1e18) {
             return Err(MeshError::OutOfRange);
         }
-        let lo = (l as i64 - band).div_euclid(step);
-        let hi = (h as i64 + band).div_euclid(step) + 1;
-        origin[k] = lo * step;
-        let d = (hi - lo + 1).max(2);
+        let lo = (l as i64).checked_sub(band).ok_or(MeshError::OutOfRange)?.div_euclid(step);
+        let hi = (h as i64).checked_add(band).ok_or(MeshError::OutOfRange)?.div_euclid(step)
+            .checked_add(1).ok_or(MeshError::OutOfRange)?;
+        origin[k] = lo.checked_mul(step).ok_or(MeshError::OutOfRange)?;
+        // Prove both operations of origin + step * i for every sample on this axis.
+        let span = hi.checked_sub(lo).ok_or(MeshError::OutOfRange)?;
+        let offset = span.checked_mul(step).ok_or(MeshError::OutOfRange)?;
+        origin[k].checked_add(offset).ok_or(MeshError::OutOfRange)?;
+        let d = span.checked_add(1).ok_or(MeshError::OutOfRange)?;
         dims[k] = u32::try_from(d).map_err(|_| MeshError::TooManyGridValues { values: u64::MAX, most: o.most_values })?;
     }
-    let n = u64::from(dims[0]) * u64::from(dims[1]) * u64::from(dims[2]);
     let most = o.most_values.min(u64::from(g.limits().most_grid_values));
+    let n = u64::from(dims[0]).checked_mul(u64::from(dims[1]))
+        .and_then(|xy| xy.checked_mul(u64::from(dims[2])))
+        .ok_or(MeshError::TooManyGridValues { values: u64::MAX, most })?;
     if n > most {
         return Err(MeshError::TooManyGridValues { values: n, most });
     }
     let (nx, ny, nz) = (blaze_int::idx(dims[0]), blaze_int::idx(dims[1]), blaze_int::idx(dims[2]));
-    let n_total = nx * ny * nz;
+    let n_total = usize::try_from(n).map_err(|_| MeshError::OutOfRange)?;
     let mut sc = Scratch::new(s);
     let mut vals = filled(n_total, 0.0f64, s)?;
 

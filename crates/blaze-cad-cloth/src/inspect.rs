@@ -56,6 +56,8 @@ pub struct PanelClickReport<'a> {
 /// Cast a ray `(origin, dir)` through `garment` (using `posed_positions` when provided, else bind
 /// `garment.positions`), returning all positive-`t` intersections sorted deterministically
 /// front-to-back with visible/underneath layer separation and source CAD pattern piece lookup.
+/// Invalid topology, inconsistent metadata or an invalid direction produce no hits.
+/// An empty fabric catalog leaves fabric names unknown.
 pub fn inspect_garment_ray<'a>(
     garment: &GarmentMesh<'_>,
     posed_positions: Option<&[Vec3]>,
@@ -65,7 +67,15 @@ pub fn inspect_garment_ray<'a>(
     alloc: Alloc<'a>,
 ) -> Result<PanelClickReport<'a>, AllocFailure> {
     let mut hits = Vec::new_in(alloc);
-    let Some(d_hat) = dir.normalized() else {
+    let positions = posed_positions.unwrap_or(&garment.positions);
+    let n = garment.triangles.len();
+    // A partial table or pose must never alias another panel or fabric.
+    let valid = garment.valid_topology() && garment.valid_panel_assignments()
+        && positions.len() == garment.positions.len()
+        && (garment.rest_pos_m.is_empty() || garment.rest_pos_m.len() == positions.len())
+        && garment.tri_layer.len() == n && garment.tri_fabric.len() == n
+        && (fabrics.is_empty() || garment.tri_fabric.iter().all(|&f| (f as usize) < fabrics.len()));
+    let Some(d_hat) = dir.normalized().filter(|_| valid) else {
         return Ok(PanelClickReport {
             hits,
             visible: None,
@@ -76,7 +86,6 @@ pub fn inspect_garment_ray<'a>(
         });
     };
 
-    let positions = posed_positions.unwrap_or(&garment.positions);
     let has_rest = garment.rest_pos_m.len() == positions.len();
 
     // Exact double-sided Möller-Trumbore ray-triangle intersection across all garment triangles.
@@ -88,9 +97,6 @@ pub fn inspect_garment_ray<'a>(
         let a = ia as usize;
         let b = ib as usize;
         let c = ic as usize;
-        if a >= positions.len() || b >= positions.len() || c >= positions.len() {
-            continue;
-        }
         let v0 = positions[a];
         let v1 = positions[b];
         let v2 = positions[c];
@@ -98,22 +104,22 @@ pub fn inspect_garment_ray<'a>(
         let e2 = v2 - v0;
         let pvec = d_hat.cross(e2);
         let det = e1.dot(pvec);
-        if det.abs() <= EPS_DET {
+        if !det.is_finite() || det.abs() <= EPS_DET {
             continue;
         }
         let inv_det = 1.0 / det;
         let tvec = origin - v0;
         let u = tvec.dot(pvec) * inv_det;
-        if u < -EPS_BARY || u > 1.0 + EPS_BARY {
+        if !u.is_finite() || u < -EPS_BARY || u > 1.0 + EPS_BARY {
             continue;
         }
         let qvec = tvec.cross(e1);
         let v = d_hat.dot(qvec) * inv_det;
-        if v < -EPS_BARY || u + v > 1.0 + EPS_BARY {
+        if !v.is_finite() || v < -EPS_BARY || u + v > 1.0 + EPS_BARY {
             continue;
         }
         let t = e2.dot(qvec) * inv_det;
-        if t <= EPS_T {
+        if !t.is_finite() || t <= EPS_T {
             continue;
         }
 
@@ -121,14 +127,10 @@ pub fn inspect_garment_ray<'a>(
         let w2 = v.clamp(0.0, 1.0);
         let w0 = (1.0 - w1 - w2).clamp(0.0, 1.0);
         let wsum = w0 + w1 + w2;
-        let bary = if wsum > 1e-12 {
-            [w0 / wsum, w1 / wsum, w2 / wsum]
-        } else {
-            [1.0 / 3.0; 3]
-        };
+        let bary = [w0 / wsum, w1 / wsum, w2 / wsum];
 
         let position = origin + d_hat * t;
-        let normal = e1.cross(e2).normalized().unwrap_or(Vec3::new(0.0, 0.0, -1.0));
+        let Some(normal) = e1.cross(e2).normalized() else { continue };
         let rest_pos_m = if has_rest {
             garment.rest_pos_m[a] * bary[0]
                 + garment.rest_pos_m[b] * bary[1]
@@ -137,14 +139,17 @@ pub fn inspect_garment_ray<'a>(
             Vec2::new(0.0, 0.0)
         };
 
-        let panel_id = garment.tri_panel.get(ti).copied().unwrap_or(0);
-        let (panel_name, kind, host_panel) = match garment.panels.get(panel_id as usize) {
-            Some(pm) => (pm.name, pm.kind, pm.host_panel),
-            None => ("unknown", PanelKind::PatternPiece, None),
-        };
-        let fabric_idx = garment.tri_fabric.get(ti).copied().unwrap_or(0);
-        let fabric_name = fabrics.get(fabric_idx as usize).map(|f| f.name).unwrap_or("unknown");
-        let layer = garment.tri_layer.get(ti).copied().unwrap_or(0);
+        if !position.x.is_finite() || !position.y.is_finite() || !position.z.is_finite()
+            || !rest_pos_m.x.is_finite() || !rest_pos_m.y.is_finite()
+        {
+            continue;
+        }
+        let panel_id = garment.tri_panel[ti];
+        let panel = &garment.panels[panel_id as usize];
+        let (panel_name, kind, host_panel) = (panel.name, panel.kind, panel.host_panel);
+        let fabric_idx = garment.tri_fabric[ti];
+        let fabric_name = if fabrics.is_empty() { "unknown" } else { fabrics[fabric_idx as usize].name };
+        let layer = garment.tri_layer[ti];
 
         push(
             &mut hits,
@@ -184,14 +189,13 @@ pub fn inspect_garment_ray<'a>(
 
     let visible = hits.first().copied();
     let underneath = hits.get(1).copied();
-    let separation = match (visible, underneath) {
-        (Some(vis), Some(under)) => Some(Length::m(under.depth_m - vis.depth_m)),
-        _ => None,
-    };
-    let layer_inversion = match (visible, underneath) {
-        (Some(vis), Some(under)) => under.layer > vis.layer,
-        _ => false,
-    };
+    // Length stores signed integer nanometres. A separation outside this grid has no value.
+    let layers = visible.zip(underneath);
+    let separation = layers.and_then(|(vis, under)| {
+        let gap = under.depth_m - vis.depth_m;
+        (gap * 1e9 < 9.223_372_036_854_775e18).then(|| Length::m(gap))
+    });
+    let layer_inversion = layers.is_some_and(|(vis, under)| under.layer > vis.layer);
     let source_pattern_piece = visible.map(|vis| vis.host_panel.unwrap_or(vis.panel_name));
 
     Ok(PanelClickReport {

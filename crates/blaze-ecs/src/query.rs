@@ -291,17 +291,19 @@ impl CachedQuery {
         any: Entity,
     ) -> Result<usize, EcsError>
     using alloc: Alloc<'_> {
-        if self.last_table_count >= tables.len() {
-            return Ok(0);
+        if self.last_table_count > tables.len() {
+            self.matched_tables.clear();
+            self.last_table_count = 0;
         }
-        let new_slice = tables.get(self.last_table_count..).unwrap_or(&[]);
+        let new_slice = &tables[self.last_table_count..];
         let scanned = new_slice.len();
         for table in new_slice {
             if self.spec.matches_table(table, prefab_tag, wildcard, any) {
                 self.matched_tables.try_push(table.id()).map_err(|r| EcsError::Alloc(r.why))?;
             }
+            // Commit each inspected table so retries cannot append duplicate matches.
+            self.last_table_count += 1;
         }
-        self.last_table_count = tables.len();
         Ok(scanned)
     }
 

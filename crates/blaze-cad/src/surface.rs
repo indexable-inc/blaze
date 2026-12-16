@@ -26,7 +26,7 @@
 #![blaze::sans_io]
 
 use blaze_cad_field::{
-    Bound, CadPlant, CompileOpts, Detail, Graph, Name, NodeId, Scratch, Solid, Tape, compile, eval_grad, eval_point,
+    Bound, CadPlant, CompileOpts, Detail, Graph, InspectError, Name, NodeId, Scratch, Solid, Tape, compile, eval_grad, eval_point,
 };
 use blaze_cad_mesh::{FeatureProtect, FeatureRegion, MaterialRole, Mesh, MeshVecs, MeshView};
 use blaze_cad_out::{Image, Limits, Material, PngKind, PngOpts, png};
@@ -38,7 +38,7 @@ use blaze_own::{Alloc, Vec};
 use blaze_units::{Angle, Length};
 
 use crate::region::AttachmentFrame;
-use crate::{FeatureKind, FeatureTarget, FeatureTargetOpts, ModelError, STEEL};
+use crate::{FeatureKind, FeatureTarget, FeatureTargetOpts, ModelError};
 
 // ---- Constants (bounded progress, rule 18) -----------------------------------------------
 
@@ -692,7 +692,7 @@ fn parse_svg_number(bytes: &[u8], pos: &mut usize) -> Option<f64> {
     }
 
     let mut mantissa = 0.0f64;
-    let mut digits = 0u32;
+    let mut digits = 0usize;
     while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
         mantissa = mantissa * 10.0 + f64::from(bytes[*pos] - b'0');
         digits += 1;
@@ -733,7 +733,7 @@ fn parse_svg_number(bytes: &[u8], pos: &mut usize) -> Option<f64> {
             }
         }
         let mut e_val = 0i32;
-        let mut e_digits = 0u32;
+        let mut e_digits = 0usize;
         while *pos < bytes.len() && bytes[*pos].is_ascii_digit() {
             if e_val < 10_000 {
                 e_val = e_val * 10 + i32::from(bytes[*pos] - b'0');
@@ -777,6 +777,11 @@ where
     let mut cmd = 0u8;
 
     let mut push_seg = |a: Vec2, b: Vec2, sp: u16, closed: bool| -> Result<(), ModelError> {
+        if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+            return Err(ModelError::Argument {
+                function: "parse_svg_path", arg: "d", accepted: "finite flattened SVG coordinates",
+            });
+        }
         if seg_count >= MAX_SVG_SEGMENTS {
             return Err(ModelError::Argument {
                 function: "parse_svg_path",
@@ -821,7 +826,9 @@ where
             b'M' | b'm' => {
                 cur = point(&mut pos, "x coordinate after M/m", "y coordinate after M/m")?;
                 if has_subpath {
-                    subpath = subpath.saturating_add(1);
+                    subpath = subpath.checked_add(1).ok_or(ModelError::Argument {
+                        function: "parse_svg_path", arg: "d", accepted: "at most 65536 subpaths",
+                    })?;
                 }
                 has_subpath = true;
                 start = cur;
@@ -926,7 +933,7 @@ pub fn parse_svg_path<'a>(d: &str, alloc: Alloc<'a>) -> Result<SvgPath2D<'a>, Mo
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
 
-    let mut closed_subpaths = [0u64; 4]; // bitset for first 256 subpaths; overflow handled inline
+    let mut closed_subpaths = [0u64; 1024]; // one bit per possible u16 subpath
     walk_svg_path(
         d,
         |a, b, subpath, closed| {
@@ -940,15 +947,13 @@ pub fn parse_svg_path<'a>(d: &str, alloc: Alloc<'a>) -> Result<SvgPath2D<'a>, Mo
         },
         |subpath| {
             let idx = usize::from(subpath);
-            if idx < 256 {
-                closed_subpaths[idx / 64] |= 1u64 << (idx % 64);
-            }
+            closed_subpaths[idx / 64] |= 1u64 << (idx % 64);
         },
     )?;
 
     for seg in segments.iter_mut() {
         let idx = usize::from(seg.subpath);
-        if idx < 256 && (closed_subpaths[idx / 64] & (1u64 << (idx % 64))) != 0 {
+        if (closed_subpaths[idx / 64] & (1u64 << (idx % 64))) != 0 {
             seg.closed = true;
         }
     }
@@ -1035,7 +1040,7 @@ fn svg_str_sd(d: &str, p_m: Vec2, scale_m: f64, filled: bool, stroke_m: f64) -> 
 
     let mut min_d2 = f64::INFINITY;
     let mut inside = false;
-    let _ = walk_svg_path(
+    if walk_svg_path(
         d,
         |a, b, _, _| {
             let d2 = dist_sq_segment_2d(q, a, b);
@@ -1051,7 +1056,9 @@ fn svg_str_sd(d: &str, p_m: Vec2, scale_m: f64, filled: bool, stroke_m: f64) -> 
             Ok(())
         },
         |_| {},
-    );
+    ).is_err() {
+        return 1e6;
+    }
 
     let dist_m = blaze_math::sqrt(min_d2) * scale_m;
     if filled {
@@ -1081,7 +1088,7 @@ fn shape_half_extents_m(shape: &DecalShape<'_>, parsed_svg: Option<&SvgPath2D<'_
                 let mut max_x = f64::NEG_INFINITY;
                 let mut max_y = f64::NEG_INFINITY;
                 let mut any = false;
-                let _ = walk_svg_path(
+                let result = walk_svg_path(
                     d,
                     |a, b, _, _| {
                         min_x = min_x.min(a.x).min(b.x);
@@ -1093,7 +1100,7 @@ fn shape_half_extents_m(shape: &DecalShape<'_>, parsed_svg: Option<&SvgPath2D<'_
                     },
                     |_| {},
                 );
-                if any {
+                if result.is_ok() && any {
                     (0.5 * (max_x - min_x) * s + pad, 0.5 * (max_y - min_y) * s + pad)
                 } else {
                     (pad, pad)
@@ -1298,7 +1305,6 @@ pub struct DecalSample {
 
 /// Map 3D point `p` with unit normal `n` onto `(u_m, v_m, normal_dist_m, tangent_u, tangent_v)`
 /// using either orthographic or curvature-compensated / geodesic conformal arc-length projection.
-#[allow(clippy::too_many_arguments)]
 fn project_onto_frame(
     frame: &AttachmentFrame,
     projection: DecalProjection,
@@ -1420,7 +1426,6 @@ fn project_onto_frame(
 
 /// Core decal evaluator parameterized by anti-aliasing filter footprint `aa_width_m` and optional
 /// pre-parsed [`SvgPath2D`].
-#[allow(clippy::too_many_arguments)]
 fn evaluate_decal_inner(
     decal: &Decal<'_>,
     p: Vec3,
@@ -1432,15 +1437,15 @@ fn evaluate_decal_inner(
     sc: Option<&mut Scratch<'_>>,
 ) -> Option<DecalSample> {
     // 1. Material role seam clip.
-    if let Some(req_role) = decal.clip_role
-        && role != req_role
-    {
-        return None;
+    if let Some(req_role) = decal.clip_role {
+        if role != req_role {
+            return None;
+        }
     }
-    if let SeamClip::Role(req_role) = decal.seam_clip
-        && role != req_role
-    {
-        return None;
+    if let SeamClip::Role(req_role) = decal.seam_clip {
+        if role != req_role {
+            return None;
+        }
     }
 
     // 2. Box seam clip (shrunk inward by `clip_margin`).
@@ -1456,15 +1461,15 @@ fn evaluate_decal_inner(
             && p.z >= bx.lo.z + margin_m
             && p.z <= bx.hi.z - margin_m
     };
-    if let Some(bx) = decal.clip_box
-        && !check_box(&bx)
-    {
-        return None;
+    if let Some(bx) = decal.clip_box {
+        if !check_box(&bx) {
+            return None;
+        }
     }
-    if let SeamClip::Box(bx) = decal.seam_clip
-        && !check_box(&bx)
-    {
-        return None;
+    if let SeamClip::Box(bx) = decal.seam_clip {
+        if !check_box(&bx) {
+            return None;
+        }
     }
 
     // 3. Normal-deviation clip (prevents back-face bleed and sharp seam wrapping).
@@ -1481,7 +1486,9 @@ fn evaluate_decal_inner(
     let max_depth_m = decal.max_depth.as_m().max(1e-6);
     let (u, v, n_dist, tangent_u, tangent_v) =
         project_onto_frame(&decal.frame, decal.projection, p, n_unit, max_depth_m, tape, sc);
-    if n_dist > max_depth_m {
+    if ![u, v, n_dist, aa_width_m, tangent_u.x, tangent_u.y, tangent_u.z, tangent_v.x, tangent_v.y, tangent_v.z]
+        .iter().all(|x| x.is_finite()) || n_dist > max_depth_m
+    {
         return None;
     }
 
@@ -1498,7 +1505,7 @@ fn evaluate_decal_inner(
     let sd_m = evaluate_shape_sd_2d(&decal.shape, uv, parsed_svg);
     let half_aa = (0.5 * aa_width_m).max(1e-6);
     let relief_band = decal.material.relief.map_or(0.0, |r| (r.as_m().abs() * 0.75).max(aa_width_m * 1.5));
-    if sd_m > half_aa.max(relief_band) + 1e-6 {
+    if !sd_m.is_finite() || sd_m > half_aa.max(relief_band) + 1e-6 {
         return None;
     }
 
@@ -1515,6 +1522,9 @@ fn evaluate_decal_inner(
         (0.0, 0.0)
     };
 
+    if !coverage.is_finite() {
+        return None;
+    }
     Some(DecalSample { coverage, sd_m, grad_u, grad_v, tangent_u, tangent_v })
 }
 
@@ -1671,7 +1681,9 @@ pub struct MaterialRegion {
 /// Assign per-triangle [`MaterialRole`] values across one continuous shell by evaluating `regions`
 /// in order (later rules override earlier ones), returning a new [`Mesh`] with updated `roles` and
 /// all other columns preserved intact. Apply before `decimate` so material seams survive
-/// simplification.
+/// simplification. At most 256 × (triangle count + rule count) actual predicate
+/// evaluations are allowed across all triangles, including overlapping local regions.
+/// Exhaustion returns `InspectError::Budget` without publishing a partial assignment.
 pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
     g: &Graph<'_, P>,
     mesh: &MeshView<'_>,
@@ -1694,15 +1706,41 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
             MaterialRule::RecessDepth { outer_shell, .. } => {
                 Some(compile(g, outer_shell.id(), CompileOpts { alloc: scratch, detail: Detail::Full, .. })?)
             }
-            _ => None,
+            MaterialRule::Region(_) | MaterialRule::NormalCone { .. }
+            | MaterialRule::CurvatureRim { .. } | MaterialRule::SurfacePatch { .. } => None,
         };
         rule_tapes
             .try_push(compiled)
             .map_err(|_| ModelError::Alloc { what: "material region tapes" })?;
     }
 
+    // Only finite local regions admit spatial pruning. A field value need not be an
+    // exact distance outside a solid, so keep field and directional predicates global.
+    let mut local = Vec::new_in(scratch);
+    let mut global = Vec::new_in(scratch);
+    for (ri, reg) in regions.iter().enumerate() {
+        if let MaterialRule::Region(fr) = reg.rule {
+            let b = fr.aabb();
+            if !b.is_empty() && b.lo.to_array().iter().all(|v| v.is_finite())
+                && b.hi.to_array().iter().all(|v| v.is_finite())
+            {
+                local.try_push((ri, b)).map_err(|_| ModelError::Alloc { what: "local material regions" })?;
+                continue;
+            }
+        }
+        global.try_push(ri).map_err(|_| ModelError::Alloc { what: "global material regions" })?;
+    }
+    let tree = crate::check::spatial_index(local.iter().map(|entry| entry.1), scratch)?;
     let c = mesh.columns();
     let n_tris = c.triangles.len();
+    let most = (n_tris as u64).saturating_add(regions.len() as u64).saturating_mul(256);
+    let mut remaining = most;
+    let mut charge = || -> Result<(), ModelError> {
+        remaining = remaining.checked_sub(1).ok_or(ModelError::Inspect(InspectError::Budget {
+            what: "material region predicate evaluations", most,
+        }))?;
+        Ok(())
+    };
     let mut roles: Vec<MaterialRole, Alloc<'a>> = Vec::new_in(alloc);
     roles
         .try_reserve(n_tris)
@@ -1727,7 +1765,29 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
         });
 
         let mut assigned = base_role;
-        for (ri, reg) in regions.iter().enumerate() {
+        let mut winner: Option<usize> = None;
+        let mut radius = 0.0;
+        crate::check::visit_parts(&tree, &Aabb3::new(centroid, centroid), &mut radius, &mut |index, _| {
+            let ri = local[index].0;
+            if let MaterialRule::Region(fr) = regions[ri].rule {
+                if winner.is_none_or(|previous| ri > previous) {
+                    charge()?;
+                    if fr.contains(centroid) {
+                        winner = Some(ri);
+                        assigned = regions[ri].role;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        // Later rules override earlier ones. Stop at the first matching global rule
+        // or when all remaining rules precede the winning local region.
+        for &ri in global.iter().rev() {
+            if winner.is_some_and(|previous| previous > ri) {
+                break;
+            }
+            charge()?;
+            let reg = &regions[ri];
             let matched = match reg.rule {
                 MaterialRule::Region(fr) => fr.contains(centroid),
                 MaterialRule::SolidMask { margin, .. } => match &rule_tapes[ri] {
@@ -1789,6 +1849,7 @@ pub fn assign_material_regions<'a, P: Planted<CadPlant>>(
             };
             if matched {
                 assigned = reg.role;
+                break;
             }
         }
         roles
@@ -1935,13 +1996,13 @@ fn value_noise_3d_grad(p: Vec3) -> (f64, Vec3) {
     let duz = 30.0 * tz * tz * (tz - 1.0) * (tz - 1.0);
 
     let c000 = hash_lattice_3d(ix, iy, iz);
-    let c100 = hash_lattice_3d(ix + 1, iy, iz);
-    let c010 = hash_lattice_3d(ix, iy + 1, iz);
-    let c110 = hash_lattice_3d(ix + 1, iy + 1, iz);
-    let c001 = hash_lattice_3d(ix, iy, iz + 1);
-    let c101 = hash_lattice_3d(ix + 1, iy, iz + 1);
-    let c011 = hash_lattice_3d(ix, iy + 1, iz + 1);
-    let c111 = hash_lattice_3d(ix + 1, iy + 1, iz + 1);
+    let c100 = hash_lattice_3d(ix.wrapping_add(1), iy, iz);
+    let c010 = hash_lattice_3d(ix, iy.wrapping_add(1), iz);
+    let c110 = hash_lattice_3d(ix.wrapping_add(1), iy.wrapping_add(1), iz);
+    let c001 = hash_lattice_3d(ix, iy, iz.wrapping_add(1));
+    let c101 = hash_lattice_3d(ix.wrapping_add(1), iy, iz.wrapping_add(1));
+    let c011 = hash_lattice_3d(ix, iy.wrapping_add(1), iz.wrapping_add(1));
+    let c111 = hash_lattice_3d(ix.wrapping_add(1), iy.wrapping_add(1), iz.wrapping_add(1));
 
     let k0 = c000;
     let k1 = c100 - c000;
@@ -1971,8 +2032,19 @@ fn fbm2_3d_grad(p: Vec3) -> (f64, Vec3) {
 
 /// Evaluate directional micro-finish and curvature-driven edge wear at 3D point `p` with unit
 /// normal `n` and signed convex curvature `convex_curvature` (`div(n)` in `1/m`).
+/// A non-representable sample contributes no surface modification. The batch baker
+/// reports such a sample as an argument error.
 pub fn evaluate_finish(assignment: &FinishAssignment, p: Vec3, n: Vec3, convex_curvature: f64) -> FinishSample {
-    let n_u = n.normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0));
+    checked_finish(assignment, p, n, convex_curvature).unwrap_or(FinishSample {
+        height_grad_world: Vec3::ZERO, roughness_delta: 0.0, wear_factor: 0.0,
+    })
+}
+
+fn checked_finish(assignment: &FinishAssignment, p: Vec3, n: Vec3, convex_curvature: f64) -> Option<FinishSample> {
+    let n_u = n.normalized()?;
+    if ![p.x, p.y, p.z, convex_curvature].iter().all(|x| x.is_finite()) {
+        return None;
+    }
     let mut height_grad_world = Vec3::ZERO;
     let mut roughness_delta = 0.0f64;
 
@@ -2056,7 +2128,11 @@ pub fn evaluate_finish(assignment: &FinishAssignment, p: Vec3, n: Vec3, convex_c
         0.0
     };
 
-    FinishSample { height_grad_world, roughness_delta, wear_factor }
+    let g = height_grad_world;
+    if ![g.x, g.y, g.z, roughness_delta, wear_factor].iter().all(|x| x.is_finite()) {
+        return None;
+    }
+    Some(FinishSample { height_grad_world, roughness_delta, wear_factor })
 }
 
 // ==========================================================================================
@@ -2167,7 +2243,6 @@ fn filled_u8<'a>(len: usize, alloc: Alloc<'a>, what: &'static str) -> Result<Vec
 
 /// Run `passes` deterministic 8-neighbor dilation iterations over uncovered texels so UV chart
 /// seams never bleed black under bilinear filtering or mipmapping.
-#[allow(clippy::too_many_arguments)]
 fn dilate_gutter(
     size: u32,
     passes: u32,
@@ -2326,23 +2401,27 @@ pub fn bake_surface_maps<'a>(
     parsed_svgs
         .try_reserve(decals.len())
         .map_err(|_| ModelError::Alloc { what: "baked decal SVG paths" })?;
-    let mut decal_aabbs: Vec<Aabb3, Alloc<'_>> = Vec::new_in(s);
-    decal_aabbs
-        .try_reserve(decals.len())
-        .map_err(|_| ModelError::Alloc { what: "baked decal bounds" })?;
     for dec in decals {
         let parsed = match dec.shape {
             DecalShape::SvgPath { d, .. } => Some(parse_svg_path(d, s)?),
-            _ => None,
+            DecalShape::Text { .. } | DecalShape::Stripe { .. } | DecalShape::Chevron { .. }
+            | DecalShape::Ring { .. } | DecalShape::Rect { .. } | DecalShape::Circle { .. } => None,
         };
-        let aabb = decal_world_aabb(dec, parsed.as_ref());
         parsed_svgs
             .try_push(parsed)
             .map_err(|_| ModelError::Alloc { what: "baked decal SVG paths" })?;
-        decal_aabbs
-            .try_push(aabb)
-            .map_err(|_| ModelError::Alloc { what: "baked decal bounds" })?;
     }
+
+    let decal_aabbs = crate::check::spatial_index(
+        decals.iter().zip(parsed_svgs.iter()).map(|(dec, path)| decal_world_aabb(dec, path.as_ref())),
+        s,
+    )?;
+    let mut finish_order = Vec::new_in(s);
+    for (index, finish) in finishes.iter().enumerate() {
+        finish_order.try_push((finish.role.0, index))
+            .map_err(|_| ModelError::Alloc { what: "baked finish index" })?;
+    }
+    finish_order.sort_unstable();
 
     let mut base_rgba = filled_rgba(total_px, [128, 128, 128, 255], o.alloc, "baked base colour")?;
     let mut mr_rgba = filled_rgba(total_px, [255, 128, 0, 255], o.alloc, "baked metallic-roughness")?;
@@ -2410,16 +2489,16 @@ pub fn bake_surface_maps<'a>(
         let w1_tan = f64::from(t1_raw[3]);
         let w2_tan = f64::from(t2_raw[3]);
 
-        let role = roles.get(ti).copied().unwrap_or(MaterialRole(0));
-        let mat = materials.get(role.0 as usize).copied().unwrap_or(STEEL);
+        let role = roles[ti];
+        let mat = materials.get(role.0 as usize).ok_or(ModelError::Argument {
+            function: "bake_surface_maps", arg: "materials", accepted: "a material for every rasterized role",
+        })?;
 
         // Last matching FinishAssignment for this role wins (painter's order).
-        let mut finish_opt: Option<&FinishAssignment> = None;
-        for fa in finishes {
-            if fa.role == role {
-                finish_opt = Some(fa);
-            }
-        }
+        let end = finish_order.partition_point(|&(key, _)| key <= role.0);
+        let finish_opt = finish_order[..end].last()
+            .filter(|entry| entry.0 == role.0)
+            .map(|entry| &finishes[entry.1]);
         let mesh_tri_curv = if finish_opt.is_some_and(|fa| fa.wear.is_some()) && hi_res_tape.is_none() {
             estimate_mesh_tri_curvature(p0, p1, p2, n0, n1, n2)
         } else {
@@ -2430,13 +2509,11 @@ pub fn bake_surface_maps<'a>(
         active_decals.clear();
         if !decals.is_empty() {
             let tri_aabb = Aabb3::new(p0.min(p1).min(p2), p0.max(p1).max(p2));
-            for (di, daabb) in decal_aabbs.iter().enumerate() {
-                if tri_aabb.overlaps(daabb) {
-                    active_decals
-                        .try_push(di)
-                        .map_err(|_| ModelError::Alloc { what: "baked active decals" })?;
-                }
-            }
+            let mut radius = 0.0;
+            crate::check::visit_parts(&decal_aabbs, &tri_aabb, &mut radius, &mut |di, _| {
+                active_decals.try_push(di).map_err(|_| ModelError::Alloc { what: "baked active decals" })
+            })?;
+            active_decals.sort_unstable();
         }
 
         let min_xf = x0.min(x1).min(x2);
@@ -2488,13 +2565,9 @@ pub fn bake_surface_maps<'a>(
                 let mut n_world = n_shade;
 
                 // 1. High-resolution CAD normal baking.
-                if o.bake_cad_normals
-                    && let Some(tape) = hi_res_tape
-                {
+                if let Some(tape) = hi_res_tape.filter(|_| o.bake_cad_normals) {
                     let (_, g_cad) = eval_grad(tape, p, &mut sc);
-                    if let Some(n_cad) = g_cad.normalized()
-                        && n_cad.dot(n_shade) > 0.2
-                    {
+                    if let Some(n_cad) = g_cad.normalized().filter(|n| n.dot(n_shade) > 0.2) {
                         n_world = n_cad;
                     }
                 }
@@ -2510,14 +2583,14 @@ pub fn bake_surface_maps<'a>(
                     } else {
                         0.0
                     };
-                    let fs = evaluate_finish(fa, p, n_world, convex_curv);
+                    let fs = checked_finish(fa, p, n_world, convex_curv).ok_or(ModelError::Argument {
+                        function: "bake_surface_maps", arg: "finishes", accepted: "finite surface finish samples",
+                    })?;
                     let g_t = fs.height_grad_world - n_world * fs.height_grad_world.dot(n_world);
                     n_world = (n_world - g_t).normalized().unwrap_or(n_world);
                     rough = (rough + fs.roughness_delta).clamp(0.04, 1.0);
 
-                    if fs.wear_factor > 0.0
-                        && let Some(wear) = fa.wear
-                    {
+                    if let Some(wear) = fa.wear.filter(|_| fs.wear_factor > 0.0) {
                         let wf = fs.wear_factor.clamp(0.0, 1.0);
                         for c in 0..3 {
                             col[c] = lerp(col[c], wear.substrate_colour[c].clamp(0.0, 1.0), wf);

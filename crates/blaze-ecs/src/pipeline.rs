@@ -1,7 +1,7 @@
 //! Phased Flecs 4.2 system pipeline and deterministic conflict-free parallel batch scheduler
 //! (zero `<A: Allocator>`, 100% `using alloc: Alloc<'_>` + `#[blaze::linear]`).
 
-use blaze_own::cap::Vec as CapVec;
+use blaze_own::cap::{BTreeMap, Vec as CapVec};
 use blaze_own::{Alloc, DropWith};
 
 use super::error::EcsError;
@@ -308,38 +308,54 @@ impl Pipeline {
     using alloc: Alloc<'_> {
         for phase in Phase::ALL {
             assigned.clear();
-            let mut batch_count = 0usize;
+            // Each ID tracks the first batch after its latest writer and
+            // after any access. Readers only wait for writers.
+            let mut barriers = guard(BTreeMap::<Id, (usize, usize)>::new(), alloc);
             for (sys_idx, sys) in self.systems.as_slice().iter().enumerate() {
                 if sys.phase != phase {
                     continue;
                 }
-                let mut earliest_allowed = 0usize;
-                for &(other_idx, other_batch) in assigned.as_slice() {
-                    if let Some(other) = self.systems.as_slice().get(other_idx)
-                        && !sys.access_disjoint(other)
-                        && other_batch + 1 > earliest_allowed
-                    {
-                        earliest_allowed = other_batch + 1;
+                let mut batch = 0usize;
+                for id in sys.reads.as_slice() {
+                    if let Some(&(after_write, _)) = barriers.0.get(id) {
+                        batch = batch.max(after_write);
                     }
                 }
-                if earliest_allowed >= batch_count {
-                    batch_count = earliest_allowed + 1;
+                for id in sys.writes.as_slice() {
+                    if let Some(&(_, after_access)) = barriers.0.get(id) {
+                        batch = batch.max(after_access);
+                    }
                 }
-                assigned.try_push((sys_idx, earliest_allowed)).map_err(|r| EcsError::Alloc(r.why))?;
+                // At most one new batch per registered system.
+                let next = batch + 1;
+                for &id in sys.reads.as_slice() {
+                    if let Some((_, after_access)) = barriers.0.get_mut(&id) {
+                        *after_access = (*after_access).max(next);
+                    } else {
+                        barriers.0.try_insert(id, (0, next)).map_err(|r| EcsError::Alloc(r.why))?;
+                    }
+                }
+                for &id in sys.writes.as_slice() {
+                    barriers.0.try_insert(id, (next, next)).map_err(|r| EcsError::Alloc(r.why))?;
+                }
+                assigned.try_push((batch, sys_idx)).map_err(|r| EcsError::Alloc(r.why))?;
             }
-            if batch_count > 0 {
+            if !assigned.is_empty() {
+                assigned.as_mut_slice().sort_unstable();
                 let batch_start = batches.len();
-                for b_idx in 0..batch_count {
-                    let sys_start = systems.len();
-                    for &(sys_idx, assigned_batch) in assigned.as_slice() {
-                        if assigned_batch == b_idx {
-                            systems.try_push(sys_idx).map_err(|r| EcsError::Alloc(r.why))?;
-                        }
+                let mut current = 0;
+                let mut start = systems.len();
+                for &(batch, sys_idx) in assigned.as_slice() {
+                    if batch != current {
+                        batches.try_push(Batch { start, end: systems.len() })
+                            .map_err(|r| EcsError::Alloc(r.why))?;
+                        current = batch;
+                        start = systems.len();
                     }
-                    batches
-                        .try_push(Batch { start: sys_start, end: systems.len() })
-                        .map_err(|r| EcsError::Alloc(r.why))?;
+                    systems.try_push(sys_idx).map_err(|r| EcsError::Alloc(r.why))?;
                 }
+                batches.try_push(Batch { start, end: systems.len() })
+                    .map_err(|r| EcsError::Alloc(r.why))?;
                 phases
                     .try_push(PhaseSchedule { phase, batch_start, batch_end: batches.len() })
                     .map_err(|r| EcsError::Alloc(r.why))?;

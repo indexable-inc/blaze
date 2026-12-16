@@ -19,10 +19,10 @@ impl<'a> Bytes<'a> {
 
     /// `bytes` at the end, unless an earlier write was refused.
     pub(crate) fn raw(&mut self, bytes: &[u8]) {
-        if self.failed.is_none()
-            && let Err(e) = self.buf.try_extend_from_slice(bytes)
-        {
-            self.failed = Some(e);
+        if self.failed.is_none() {
+            if let Err(e) = self.buf.try_extend_from_slice(bytes) {
+                self.failed = Some(e);
+            }
         }
     }
 

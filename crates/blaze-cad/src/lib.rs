@@ -135,7 +135,7 @@ pub use fidelity::{
 };
 pub use part::{
     DecimatePartOpts, MassProperties, MeshPartOpts, Part, PartBudget, PartOpts, RoundEdgesOpts, TriangleBudget, assemble,
-    decimate_mesh, gyroid, intersect_all, mass_properties, mass_properties_planted, mesh_part, part_tape, placed, placed_tape,
+    checked_mass_properties, decimate_mesh, gyroid, intersect_all, mass_properties, mass_properties_planted, mesh_part, part_tape, placed, placed_tape,
     round_edges, round_edges_planted, union_all,
 };
 pub use region::{
@@ -156,7 +156,7 @@ use blaze_cad_mesh::{CacheError, DecimateError, DecomposeError, HullError, LodEr
 use blaze_cad_out::{GlbError, PngError, StlError, SvgError};
 use blaze_cad_picture::PictureError;
 use blaze_own::planted::{NoPlant, Plants};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, BTreeSet, Vec};
 use blaze_units::Length;
 
 /// What the library refuses, each naming the thing.
@@ -335,12 +335,30 @@ pub struct ModelOpts<'a> {
     pub most_parts: u32 = 1 << 16,
 }
 
+/// Order the stored, possibly truncated names by their exact text, including embedded NULs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NameKey(Name);
+
+impl Ord for NameKey {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.0.as_str().cmp(other.0.as_str())
+    }
+}
+
+impl PartialOrd for NameKey {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// The graph and its named parts. Building solids is the graph's ([`Model::graph`]); the model
 /// keeps which of them are parts, under unique names, and where each sits.
 pub struct Model<'a> {
     graph: Graph<'a, NoPlant>,
     parts: Vec<Part, Alloc<'a>>,
     features: Vec<PartFeature, Alloc<'a>>,
+    names: BTreeSet<NameKey, Alloc<'a>>,
+    feature_names: BTreeSet<(NameKey, NameKey), Alloc<'a>>,
     most_parts: u32,
 }
 
@@ -351,6 +369,8 @@ impl<'a> Model<'a> {
             graph: Graph::new(blaze_cad_field::GraphOpts { alloc: o.alloc, limits: o.limits }),
             parts: Vec::new_in(o.alloc),
             features: Vec::new_in(o.alloc),
+            names: BTreeSet::new_in(o.alloc),
+            feature_names: BTreeSet::new_in(o.alloc),
             most_parts: o.most_parts,
         }
     }
@@ -369,7 +389,7 @@ impl<'a> Model<'a> {
     /// the checks that need it, such as [`min_wall`]).
     pub fn add<K: Ex + Weakens<Bound>>(&mut self, o: PartOpts<'_, K>) -> Result<(PartId, Part<K>), ModelError> {
         let name = Name::new(o.name);
-        if self.parts.iter().any(|p| p.name == name) {
+        if self.names.contains(&NameKey(name)) {
             return Err(ModelError::DuplicateName { name });
         }
         let id = u32::try_from(self.parts.len()).map_err(|_| ModelError::TooManyParts { most: self.most_parts })?;
@@ -377,7 +397,9 @@ impl<'a> Model<'a> {
             return Err(ModelError::TooManyParts { most: self.most_parts });
         }
         let part = Part::new(&mut self.graph, o)?;
-        self.parts.try_push(part.weaken::<Bound>()).map_err(|_| ModelError::Alloc { what: "the model's parts" })?;
+        self.parts.try_reserve(1).map_err(|_| ModelError::Alloc { what: "the model's parts" })?;
+        self.names.try_insert(NameKey(name)).map_err(|_| ModelError::Alloc { what: "the model's part names" })?;
+        self.parts.push(part.weaken::<Bound>());
         Ok((PartId(id), part))
     }
 
@@ -387,7 +409,11 @@ impl<'a> Model<'a> {
     }
 
     fn part_index(&self, id: PartId) -> Result<usize, ModelError> {
-        usize::try_from(id.0).ok().filter(|&at| at < self.parts.len()).ok_or(ModelError::NoPart { id: id.0 })
+        let at = usize::try_from(id.0).map_err(|_| ModelError::NoPart { id: id.0 })?;
+        if at >= self.parts.len() {
+            return Err(ModelError::NoPart { id: id.0 });
+        }
+        Ok(at)
     }
 
     /// One part.
@@ -413,6 +439,7 @@ impl<'a> Model<'a> {
 
     /// Assign a per-part triangle budget or tessellation override to one part.
     pub fn set_budget(&mut self, id: PartId, budget: PartBudget) -> Result<(), ModelError> {
+        budget.validate()?;
         self.update_part(id, |p| p.with_budget(budget))
     }
 
@@ -429,12 +456,14 @@ impl<'a> Model<'a> {
     pub fn mark_feature(&mut self, id: PartId, target: FeatureTarget) -> Result<(), ModelError> {
         let part_name = self.part(id)?.name;
         asset::validate_feature_target(part_name, &target)?;
-        if self.features.iter().any(|pf| pf.part == part_name && pf.target.name == target.name) {
+        self.features.try_reserve(1).map_err(|_| ModelError::Alloc { what: "the model's critical features" })?;
+        if !self.feature_names.try_insert((NameKey(part_name), NameKey(target.name)))
+            .map_err(|_| ModelError::Alloc { what: "the model's feature names" })?
+        {
             return Err(ModelError::DuplicateFeatureName { part: part_name, feature: target.name });
         }
-        self.features
-            .try_push(PartFeature { part: part_name, target })
-            .map_err(|_| ModelError::Alloc { what: "the model's critical features" })
+        self.features.push(PartFeature { part: part_name, target });
+        Ok(())
     }
 
     /// All marked per-feature fidelity targets across the model (pass straight to
@@ -486,14 +515,49 @@ impl<'a> Model<'a> {
     /// (used by [`ModelTx::rollback`] and [`ModelTx::undo`]; the hash-consed [`Graph`] is
     /// append-only so every existing [`Solid`] id remains valid).
     pub fn restore_snapshot(&mut self, parts: &[Part], features: &[PartFeature]) -> Result<(), ModelError> {
-        self.parts.clear();
+        if parts.len() > self.most_parts as usize {
+            return Err(ModelError::TooManyParts { most: self.most_parts });
+        }
+        let alloc = *self.parts.allocator();
+        let mut names = BTreeSet::new_in(alloc);
+        let mut feature_names = BTreeSet::new_in(alloc);
+        for (i, part) in parts.iter().enumerate() {
+            if part.solid.id().index() as usize >= self.graph.len() || part.parent.is_some_and(|p| p.0 as usize >= i) {
+                return Err(ModelError::Argument {
+                    function: "Model::restore_snapshot",
+                    arg: "parts",
+                    accepted: "solid ids in this graph and parents preceding their children",
+                });
+            }
+            part.budget.validate()?;
+            if !names.try_insert(NameKey(part.name)).map_err(|_| ModelError::Alloc { what: "the model's part names" })? {
+                return Err(ModelError::DuplicateName { name: part.name });
+            }
+        }
+        for pf in features {
+            if !names.contains(&NameKey(pf.part)) {
+                return Err(ModelError::UnknownFeaturePart { part: pf.part, feature: pf.target.name });
+            }
+            asset::validate_feature_target(pf.part, &pf.target)?;
+            if !feature_names.try_insert((NameKey(pf.part), NameKey(pf.target.name)))
+                .map_err(|_| ModelError::Alloc { what: "the model's feature names" })?
+            {
+                return Err(ModelError::DuplicateFeatureName { part: pf.part, feature: pf.target.name });
+            }
+        }
+        // Reserve both lists before changing either one. A refused rollback leaves the model intact.
         self.parts
-            .try_extend_from_slice(parts)
+            .try_reserve(parts.len().saturating_sub(self.parts.len()))
             .map_err(|_| ModelError::Alloc { what: "the model's parts" })?;
-        self.features.clear();
         self.features
-            .try_extend_from_slice(features)
+            .try_reserve(features.len().saturating_sub(self.features.len()))
             .map_err(|_| ModelError::Alloc { what: "the model's critical features" })?;
+        self.parts.clear();
+        self.parts.extend_from_slice(parts);
+        self.features.clear();
+        self.features.extend_from_slice(features);
+        self.names = names;
+        self.feature_names = feature_names;
         Ok(())
     }
 }
@@ -545,7 +609,7 @@ pub mod prelude {
         Transmission, TriangleBudget, TrimMode, Up, UvAxis, UvError, UvGrainAxis, UvMapped, UvMode, UvOpts, Verdict, align_part,
         align_to_part, allocate_budgets, assemble, assign_material_regions, attach_tangents, auto_grid, bake_sdf_mask_map,
         bake_sdf_normal_map, bake_sdf_surface, bake_surface_maps, baked_material, build_game_asset, check_camera_fidelity,
-        check_mesh_fidelity, check_mesh_fidelity_report, compare_glb_revisions, compute_tangents, contact_graph, crease_profile,
+        checked_mass_properties, check_mesh_fidelity, check_mesh_fidelity_report, compare_glb_revisions, compute_tangents, contact_graph, crease_profile,
         decal_feature_target, decal_stroke_width, decimate_mesh, derive_panel, draft_angle_check, evaluate_decal,
         evaluate_finish, exact_bounds, export_glb, export_section_svg, export_stl, fill_region_pattern, fits_within,
         flecs_prefab, glb_textured, gyroid, intersect_all, lint_model, lint_model_planted, mass_properties, mesh_part, min_wall,
