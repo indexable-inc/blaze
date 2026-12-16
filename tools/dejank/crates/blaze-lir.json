@@ -2,7 +2,7 @@
   "crate": "blaze-lir",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3961,
+  "last_pr": 3996,
   "fixed": [
     {
       "pr": 3865,
@@ -158,6 +158,36 @@
         "crates/blaze-lir/src/simplify/value_info.rs",
         "crates/blaze-lir/src/simplify/vectorize.rs"
       ]
+    },
+    {
+      "pr": 3996,
+      "lane": "H128",
+      "severity": "P1",
+      "summary": "Confirm crate-wide #![forbid(unsafe_code)], harden eval/interp/wire memory soundness, unify eval/interp/arith semantics, and decouple blaze-portable-pgo cut line",
+      "mechanism": "Verified zero unsafe across blaze-lir (crate-root #![forbid(unsafe_code)]); hardened eval/memory, eval/data, eval/calls, eval, interp, pack_wire, verify, and builder against allocation-ID aliasing, pointer-fragment/wrapping/inbounds/alignment/relocation/tuple-handle/literal-validation defects; unified integer/vector/soft-float semantics across arith, interp, eval/promises, eval/vector, eval/float, and eval/floats; severed circular pgo.rs <-> portable_pgo.rs coupling by moving MatchConfidence/StaleMatchPolicy/StaleMatchStats into pgo.rs, removing pgo.rs reverse re-exports, and replacing private test guards in portable_pgo.rs with blaze_own::LinearGuard.",
+      "files": [
+        "crates/blaze-lir/src/arith.rs",
+        "crates/blaze-lir/src/builder.rs",
+        "crates/blaze-lir/src/eval.rs",
+        "crates/blaze-lir/src/eval/calls.rs",
+        "crates/blaze-lir/src/eval/calls_tests.rs",
+        "crates/blaze-lir/src/eval/data.rs",
+        "crates/blaze-lir/src/eval/data_tests.rs",
+        "crates/blaze-lir/src/eval/float.rs",
+        "crates/blaze-lir/src/eval/float_tests.rs",
+        "crates/blaze-lir/src/eval/floats.rs",
+        "crates/blaze-lir/src/eval/floats_tests.rs",
+        "crates/blaze-lir/src/eval/memory.rs",
+        "crates/blaze-lir/src/eval/memory_tests.rs",
+        "crates/blaze-lir/src/eval/promises.rs",
+        "crates/blaze-lir/src/eval/promises_tests.rs",
+        "crates/blaze-lir/src/eval/vector.rs",
+        "crates/blaze-lir/src/interp.rs",
+        "crates/blaze-lir/src/pack_wire.rs",
+        "crates/blaze-lir/src/pgo.rs",
+        "crates/blaze-lir/src/portable_pgo.rs",
+        "crates/blaze-lir/src/verify.rs"
+      ]
     }
   ],
   "open": [],
@@ -174,7 +204,7 @@
     "Core LIR memory/provenance/definedness/verifier soundness and Op/ScalarKind classifiers landed in H16 (#3896).",
     "The Wave-2 audit (H63, #3946) replaced finite-enum wildcard matches, Stage-0 let-chains and #[allow(...)] attributes and addressed superlinear work and P1 soundness findings in LIR passes.",
     "H113 (#3961) migrated all 9 remaining blaze-lir BrandedAlloc::new files (27 call sites) to BrandedAlloc::scope (0 remaining), added and wired canonical VtableMethodOffset/VtableSlotOffset (architecture.json Tuple #2) across devirt.rs and lto.rs (keeping find_vtable_load_site for blaze-ladder adoption post-H82), verified arith.rs signed MIN % -1/div/shift semantics, and fixed 65..127-bit mulhi intermediate overflow.",
-    "H128 (PR pending, static review only). lib.rs declares #![forbid(unsafe_code)]. Changes cover allocation IDs, pointer fragments, target-width offsets, empty bulk alignment, relocation bounds, interpreter stack lifetimes and load promises. pack_wire shares literal width, vector padding and switch case width checks with verify. Only verify checks duplicate switch cases. PGO decay uses widened products and indirect target counts are scaled to fit BPG1 totals.",
-    "H128 revises integer division, remainder, shifts, rotates, high products and overflow handling. The evaluator adds casts, comparisons, selects and float extrema reductions for fixed numeric vectors that fit in 128 bits. The shared soft-float code covers f16/f32/f64/f128, including NaN and signed-zero handling, fused multiply-add, square root and conversions. Float-to-int reports range validity separately from the saturated result."
+    "H128 (#3996, static review only). lib.rs declares #![forbid(unsafe_code)]. Changes cover allocation IDs, pointer fragments, target-width offsets, empty bulk alignment, relocation bounds, interpreter stack lifetimes and load promises. pack_wire shares literal width, vector padding and switch case width checks with verify. Only verify checks duplicate switch cases. PGO decay uses widened products and indirect target counts are scaled to fit BPG1 totals.",
+    "H128 (#3996) revises integer division, remainder, shifts, rotates, high products and overflow handling. The evaluator adds casts, comparisons, selects and float extrema reductions for fixed numeric vectors that fit in 128 bits. The shared soft-float code covers f16/f32/f64/f128, including NaN and signed-zero handling, fused multiply-add, square root and conversions. Float-to-int reports range validity separately from the saturated result."
   ]
 }
