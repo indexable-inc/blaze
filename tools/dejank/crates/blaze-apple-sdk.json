@@ -1,0 +1,28 @@
+{
+  "crate": "blaze-apple-sdk",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3914,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Reject ambiguous SDK paths and harden JSON/plist identity parsing against malformed, nested, commented, or foreign metadata",
+      "mechanism": "Rejected parent path components, embedded NUL, and multiline SDK paths while preserving valid trailing spaces; replaced ad-hoc scanning with complete bounded-nesting JSON parsing (including empty containers) and structured XML plist dictionary parsing that rejects malformed comments, nested/duplicate keys, and foreign platform identities.",
+      "files": [
+        "crates/blaze-apple-sdk/src/lib.rs",
+        "crates/blaze-apple-sdk/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Live pure-parsing Apple SDK resolver consumed by blaze-cli and blaze-proc-macro."
+  },
+  "conclusions": [
+    "No unsafe operations or direct filesystem I/O occur inside blaze-apple-sdk; symlink resolution and directory pinning remain caller responsibilities (#3914)."
+  ]
+}

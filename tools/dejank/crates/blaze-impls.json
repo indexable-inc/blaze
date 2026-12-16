@@ -1,0 +1,29 @@
+{
+  "crate": "blaze-impls",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3914,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Validate crate-graph closure padding, bucket metadata integrity, and crate ownership for impl and lang-item lookups",
+      "mechanism": "Validated graph closure padding bits and index bounds with explicit Graph error variants (lib.rs, lookup.rs, lang.rs), validated bucket hashes, row counts, nonempty buckets, crate ownership, and reconstructed bucket identity (lookup.rs), enforced defining-crate membership for lang items (lang.rs), and removed Stage-0-incompatible let-chains.",
+      "files": [
+        "crates/blaze-impls/src/lang.rs",
+        "crates/blaze-impls/src/lib.rs",
+        "crates/blaze-impls/src/lookup.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean live impl/lang-item lookup layer over blaze-surface records, consumed by blaze-ladder and blaze-bootstrap."
+  },
+  "conclusions": [
+    "All 3 source files audited and cleared of P0/P1 defects; candidate iteration remains lazy and terminates on errors (#3914)."
+  ]
+}

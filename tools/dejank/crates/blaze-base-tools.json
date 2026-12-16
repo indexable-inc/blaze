@@ -1,0 +1,31 @@
+{
+  "crate": "blaze-base-tools",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3914,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Validate public tool-set rows, harden sandbox path/alias/SDK rules, escape untrusted diagnostic fields, and remove finite-enum wildcards",
+      "mechanism": "Applied name, size, pin-consistency, program-count, and answer validation on tool-set construction (set.rs, pins.rs); rejected noncanonical paths, PATH separators, case aliases, overbroad subtree grants, and invalid SDK exceptions (sandbox.rs); escaped untrusted control characters in diagnostics and made finite-enum matching explicit (machine.rs, pins.rs, sandbox.rs, set.rs).",
+      "files": [
+        "crates/blaze-base-tools/src/machine.rs",
+        "crates/blaze-base-tools/src/pins.rs",
+        "crates/blaze-base-tools/src/sandbox.rs",
+        "crates/blaze-base-tools/src/set.rs",
+        "crates/blaze-base-tools/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean live base-tools/sandbox pin crate consumed by blaze-proc-macro."
+  },
+  "conclusions": [
+    "All 6 source files audited and cleared of P0/P1 row-validation, sandbox-path, diagnostic-escaping, and finite-enum wildcard defects (#3914)."
+  ]
+}

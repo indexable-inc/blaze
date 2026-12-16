@@ -1,0 +1,27 @@
+{
+  "crate": "blaze-dust",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3914,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Enforce traversal budgets on hardlinks/special entries, align dedup cap with budget, mark capped totals, and validate active state and child components",
+      "mechanism": "Tracked every visited entry against traversal budgets, bounded hardlink deduplication by traversal budget instead of stopping silently at 16,384 identities, marked depth/queue/byte-overflow truncations as capped, validated active state and child components before queueing, fixed negative timestamp handling, and removed Stage-0 let-chains and + use<...> captures.",
+      "files": [
+        "crates/blaze-dust/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean live progressive disk-usage traversal engine consumed by blaze-shell."
+  },
+  "conclusions": [
+    "All P0/P1 traversal, budget, hardlink-dedup, and cap-reporting defects fixed by construction; symlinks are never queued for descent (#3914)."
+  ]
+}

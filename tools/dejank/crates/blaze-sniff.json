@@ -1,0 +1,28 @@
+{
+  "crate": "blaze-sniff",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3914,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Prioritize binary evidence over filename hints and disambiguate Rust inner attributes vs shebangs and Go manifests",
+      "mechanism": "Prioritized binary header detection over filename hints with a consistent 512-byte inspection cap, distinguished Rust #![...] inner attributes from #! shebangs, and separated Go manifest and directory labels.",
+      "files": [
+        "crates/blaze-sniff/src/lib.rs",
+        "crates/blaze-sniff/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean shared file-type sniffer consumed by blaze-preview, blaze-shell, and blaze-sh."
+  },
+  "conclusions": [
+    "All 2 source files audited with zero remaining P0/P1 defects; header inspection is bounded and filename matching operates on byte slices without UTF-8 slicing panics (#3914)."
+  ]
+}

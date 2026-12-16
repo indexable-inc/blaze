@@ -1,0 +1,30 @@
+{
+  "crate": "blaze-preview",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3914,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Fix full-width numeric truncation, silent JSONL/CSV record loss, quoted CSV/TSV framing, and UTF-8/line-count truncation reporting",
+      "mechanism": "Preserved full-width integers without zeroing out-of-range values, fell back to source previews for malformed JSONL/object arrays/delimited records instead of dropping them silently, properly parsed quoted CSV/TSV separators/newlines/escaped quotes and flagged partial records, fixed UTF-8 truncation and u32 line-number truncation reporting, and removed let-chains and finite-enum wildcards.",
+      "files": [
+        "crates/blaze-preview/src/highlight.rs",
+        "crates/blaze-preview/src/lib.rs",
+        "crates/blaze-preview/src/markdown.rs",
+        "crates/blaze-preview/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean live file-preview crate consumed by blaze-shell."
+  },
+  "conclusions": [
+    "All 4 source files audited and cleared of P0/P1 defects; Stage-0 let-chains and finite-enum wildcards removed (#3914)."
+  ]
+}

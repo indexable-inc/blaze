@@ -1,0 +1,32 @@
+{
+  "crate": "blaze-term-api",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3914,
+  "fixed": [
+    {
+      "pr": 3914,
+      "lane": "H52",
+      "severity": "P1",
+      "summary": "Harden OSC framing escapes/limits, reject ambiguous protocol fields, validate aggregate snapshot size/revisions, and eliminate quadratic map insertion",
+      "mechanism": "Escaped control and non-ASCII OSC payload units with JSON-compatible escapes and enforced raw inbound byte limits (protocol.rs); rejected duplicate compact keys, conflicting aliases, and contradictory file selectors while preserving opaque file IDs (protocol.rs); checked aggregate encoded snapshot size and revision consistency/exhaustion before mutation (registry.rs); sorted compact fields before insertion and bounded large unsorted JSON objects to eliminate quadratic map insertion (lib.rs, protocol.rs).",
+      "files": [
+        "crates/blaze-term-api/src/lib.rs",
+        "crates/blaze-term-api/src/protocol.rs",
+        "crates/blaze-term-api/src/registry.rs",
+        "crates/blaze-term-api/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [
+      "snapshot codec"
+    ],
+    "notes": "Clean live terminal protocol/registry crate consumed by blaze-shell and tested alongside blaze-vt."
+  },
+  "conclusions": [
+    "All 4 source files audited and cleared of P0/P1 framing, protocol-ambiguity, persistence, and quadratic-cliff defects (#3914)."
+  ]
+}
