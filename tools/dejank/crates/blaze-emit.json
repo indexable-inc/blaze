@@ -1,8 +1,8 @@
 {
   "crate": "blaze-emit",
   "status": "dirty",
-  "wave": 1,
-  "last_pr": 3868,
+  "wave": 2,
+  "last_pr": 3942,
   "fixed": [
     {
       "pr": 3865,
@@ -29,27 +29,126 @@
         "crates/blaze-emit/src/opt/mra_fast.rs",
         "crates/blaze-emit/src/pass/frame.rs"
       ]
-    }
-  ],
-  "open": [
+    },
     {
+      "pr": 3900,
+      "lane": "H14",
       "severity": "P1",
-      "summary": "Wave-2 emit pass, encoder, and regalloc de-jank audit (H30)",
+      "summary": "Extract blaze-bpg2 crate, fix direct_isel return mask, and eliminate emit P1 quadratic cliffs across opt passes",
+      "mechanism": "Moved BPG2 profile wire format into standalone blaze-bpg2, fixed direct_isel return register masks, and linearized quadratic loops across edge_csel, layout, misel, mopt, msched, and x86_64.",
       "files": [
-        "crates/blaze-emit/src/"
-      ],
-      "blocked_by": null
+        "crates/blaze-emit/Cargo.toml",
+        "crates/blaze-emit/src/opt/direct_isel.rs",
+        "crates/blaze-emit/src/opt/edge_csel.rs",
+        "crates/blaze-emit/src/opt/layout.rs",
+        "crates/blaze-emit/src/opt/misel.rs",
+        "crates/blaze-emit/src/opt/mod.rs",
+        "crates/blaze-emit/src/opt/mopt.rs",
+        "crates/blaze-emit/src/opt/msched.rs",
+        "crates/blaze-emit/src/opt/x86_64.rs",
+        "crates/blaze-emit/src/opt/x86_64/asm.rs"
+      ]
+    },
+    {
+      "pr": 3915,
+      "lane": "H67",
+      "severity": "P0",
+      "summary": "Soundness sweep across direct_isel, x86_64, msched, edge_csel, and mopt",
+      "mechanism": "Hardened direct_isel sNaN/ABI/ext lowering, x86_64 vector/intrinsic selection, msched dependency edges, edge_csel selection guards, and mopt rewrite soundness.",
+      "files": [
+        "crates/blaze-emit/src/opt/direct_isel.rs",
+        "crates/blaze-emit/src/opt/edge_csel.rs",
+        "crates/blaze-emit/src/opt/mopt.rs",
+        "crates/blaze-emit/src/opt/msched.rs",
+        "crates/blaze-emit/src/opt/x86_64.rs"
+      ]
+    },
+    {
+      "pr": 3918,
+      "lane": "H30",
+      "severity": "P0",
+      "summary": "Harden pass/, enc*, ABI, regalloc, SME2, record validation, and SFI soundness across 38 emit modules",
+      "mechanism": "Hardened AArch64/x86-64 encoders, pass/* arithmetic/float/atomic/unwind/wide lowering, ABI/soft-FP/shrink-wrap/stack-protect/SME2/SFI invariants, mfunc/mra/mra_fast/facile/layout/pair_accesses soundness, and record verification.",
+      "files": [
+        "crates/blaze-emit/src/aarch64_spectre.rs",
+        "crates/blaze-emit/src/asm.rs",
+        "crates/blaze-emit/src/asm/table.rs",
+        "crates/blaze-emit/src/enc.rs",
+        "crates/blaze-emit/src/enc_tls.rs",
+        "crates/blaze-emit/src/opt/abi.rs",
+        "crates/blaze-emit/src/opt/enc_x64.rs",
+        "crates/blaze-emit/src/opt/facile.rs",
+        "crates/blaze-emit/src/opt/layout.rs",
+        "crates/blaze-emit/src/opt/mfunc.rs",
+        "crates/blaze-emit/src/opt/mra.rs",
+        "crates/blaze-emit/src/opt/mra_chordal.rs",
+        "crates/blaze-emit/src/opt/mra_fast.rs",
+        "crates/blaze-emit/src/opt/pair_accesses.rs",
+        "crates/blaze-emit/src/opt/pgo.rs",
+        "crates/blaze-emit/src/opt/plans.rs",
+        "crates/blaze-emit/src/opt/release_opts.rs",
+        "crates/blaze-emit/src/opt/sfi_meter.rs",
+        "crates/blaze-emit/src/opt/shrink_wrap.rs",
+        "crates/blaze-emit/src/opt/sme2.rs",
+        "crates/blaze-emit/src/opt/soft_fp_abi.rs",
+        "crates/blaze-emit/src/opt/stack_protect.rs",
+        "crates/blaze-emit/src/pass/asm.rs",
+        "crates/blaze-emit/src/pass/atomic.rs",
+        "crates/blaze-emit/src/pass/bulk.rs",
+        "crates/blaze-emit/src/pass/float.rs",
+        "crates/blaze-emit/src/pass/float/math.rs",
+        "crates/blaze-emit/src/pass/float_width.rs",
+        "crates/blaze-emit/src/pass/frame.rs",
+        "crates/blaze-emit/src/pass/int.rs",
+        "crates/blaze-emit/src/pass/reach.rs",
+        "crates/blaze-emit/src/pass/stack.rs",
+        "crates/blaze-emit/src/pass/unwind.rs",
+        "crates/blaze-emit/src/pass/variadic.rs",
+        "crates/blaze-emit/src/pass/wide.rs",
+        "crates/blaze-emit/src/record.rs",
+        "crates/blaze-emit/src/record_check.rs",
+        "crates/blaze-emit/src/verified_isel.rs"
+      ]
+    },
+    {
+      "pr": 3942,
+      "lane": "H84",
+      "severity": "P0",
+      "summary": "Clear final pass.rs, misel.rs, BrandedAlloc::scope, and x86-64 rdtsc/asm purity items",
+      "mechanism": "Replaced quadratic literal/reloc pool and edge-clobber scans in pass.rs with a bounded digital trie and reusable bitset plus checked overflow-safe byval alignment/frame/fixup arithmetic and narrow Freeze padding; quieted sNaNs before scalar/NEON FminNum/FmaxNum in misel.rs/direct_isel.rs, distinguished MRaError::ClobberedSpillBase diagnostics, and fixed variable vector shift masking; migrated all 6 BrandedAlloc::new sites across 5 files to generative BrandedAlloc::scope; tracked x86-64 rdtsc/rdtscp/rdrand/rdseed/syscall, dynamic/nonzero xgetbv, and non-PURE inline asm via unreferenced Space::WeakOutside purity markers.",
+      "files": [
+        "crates/blaze-emit/src/opt/abi.rs",
+        "crates/blaze-emit/src/opt/direct_isel.rs",
+        "crates/blaze-emit/src/opt/enc_x64.rs",
+        "crates/blaze-emit/src/opt/layout.rs",
+        "crates/blaze-emit/src/opt/misel.rs",
+        "crates/blaze-emit/src/opt/mra.rs",
+        "crates/blaze-emit/src/opt/x64_run_tests.rs",
+        "crates/blaze-emit/src/opt/x86_64.rs",
+        "crates/blaze-emit/src/opt/x86_64/asm.rs",
+        "crates/blaze-emit/src/opt/x86_64/asm/assemble.rs",
+        "crates/blaze-emit/src/pass.rs",
+        "crates/blaze-emit/src/pass/probe.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
     "optimal": false,
     "split_candidates": [
-      "blaze-bpg2"
+      "blaze-enc-a64",
+      "blaze-enc-x64",
+      "blaze-abi",
+      "blaze-ra",
+      "blaze-cfg-layout"
     ],
-    "notes": "blaze-bpg2 extraction out of blaze-emit is in flight in lane H14."
+    "notes": "blaze-bpg2 has been extracted (#3900) and all in-crate Wave-2 P0/P1 findings are resolved (#3900, #3915, #3918, #3942); status stays dirty strictly per schema.json until the five listed encoder, ABI, register-allocation, and CFG-layout sub-crates are extracted."
   },
   "conclusions": [
     "AArch64 C-ABI x7/[sp] pair spill and volatile bulk lowering prohibition are enforced by construction (#3865).",
-    "Stack frame sizing is hard-capped at 32 MiB in pass/frame.rs (#3868)."
+    "Stack frame sizing is hard-capped at 32 MiB in pass/frame.rs (#3868).",
+    "blaze-bpg2 is extracted out of blaze-emit (#3900); all Wave-2 soundness and quadratic-cliff findings across pass/, enc*, ABI, regalloc, SME2, SFI, direct_isel, misel, and x86_64 are resolved (#3900, #3915, #3918, #3942).",
+    "Zero BrandedAlloc::new calls remain in blaze-emit; all 6 sites use generative BrandedAlloc::scope (#3942).",
+    "x86-64 rdtsc/rdtscp/rdrand/rdseed/syscall, dynamic/nonzero xgetbv, and non-PURE inline asm emit unreferenced Space::WeakOutside purity markers so test_cache::check_record_purity_with_grant never misclassifies timing/RNG/impure asm reads (#3942)."
   ]
 }
