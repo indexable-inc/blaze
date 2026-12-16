@@ -1437,7 +1437,7 @@ pub fn query_candidates_with_verified<'a>(
                 Some((df, slice)) if df > 0 => {
                     let _ = postings.try_push((df, slice));
                 }
-                _ => {
+                Some(_) | None => {
                     missing = true;
                     break;
                 }
@@ -1867,6 +1867,16 @@ pub struct DirInput<'a> {
     pub dir_mtime_secs: u64,
 }
 
+/// File metadata shared by raw and pre-extracted inputs to [`IndexBuilder`].
+pub struct FileInput<'a> {
+    pub rel_path: &'a str,
+    pub project_bucket: &'a str,
+    pub depth: u16,
+    pub size: u64,
+    pub mtime_secs: u64,
+    pub file_class: FileClass,
+}
+
 /// Internal pending file record referencing a contiguous slice in `builder.trigram_pool`.
 struct PendingFile<'a> {
     rel_path: OwnString<SharedAlloc<'a>>,
@@ -1939,55 +1949,30 @@ impl<'a> IndexBuilder<'a> {
     }
 
     /// Adds a file and extracts trigrams directly from `content` (convenient for tests & single-threaded callers).
-    #[allow(clippy::too_many_arguments)]
     pub fn add_file_with_bytes(
         &mut self,
-        rel_path: &str,
-        project_bucket: &str,
-        depth: u16,
-        size: u64,
-        mtime_secs: u64,
-        file_class: FileClass,
+        file: FileInput<'_>,
         content: Option<&[u8]>,
         extractor: &mut TrigramExtractor,
     ) {
         let tri_start = self.trigram_pool.len();
         let (doc_len_approx, always_scan, content_indexed) = match content {
-            Some(bytes) if !bytes.is_empty() && !file_class.skip_content_scan() && !is_likely_binary(bytes) => {
+            Some(bytes) if !bytes.is_empty() && !file.file_class.skip_content_scan() && !is_likely_binary(bytes) => {
                 let dl = ((bytes.len() / 5).max(1)).min(u32::MAX as usize) as u32;
                 match extractor.extract_into(bytes, &mut self.trigram_pool) {
                     ExtractOutcome::Indexed(_) => (dl, false, true),
                     ExtractOutcome::Overflow => (dl, true, true),
                 }
             }
-            _ => (0, false, false),
+            Some(_) | None => (0, false, false),
         };
-        let tri_len = self.trigram_pool.len() - tri_start;
-        self.push_pending_file(
-            rel_path,
-            project_bucket,
-            depth,
-            size,
-            mtime_secs,
-            file_class,
-            doc_len_approx,
-            always_scan,
-            content_indexed,
-            tri_start,
-            tri_len,
-        );
+        self.push_pending_file(file, doc_len_approx, always_scan, content_indexed, tri_start);
     }
 
     /// Adds a file whose trigrams were already extracted in parallel by a worker thread.
-    #[allow(clippy::too_many_arguments)]
     pub fn add_file_with_trigrams(
         &mut self,
-        rel_path: &str,
-        project_bucket: &str,
-        depth: u16,
-        size: u64,
-        mtime_secs: u64,
-        file_class: FileClass,
+        file: FileInput<'_>,
         doc_len_approx: u32,
         always_scan: bool,
         content_indexed: bool,
@@ -1997,53 +1982,33 @@ impl<'a> IndexBuilder<'a> {
         if !trigrams.is_empty() {
             let _ = self.trigram_pool.try_extend_from_slice(trigrams);
         }
-        let tri_len = self.trigram_pool.len() - tri_start;
-        self.push_pending_file(
-            rel_path,
-            project_bucket,
-            depth,
-            size,
-            mtime_secs,
-            file_class,
-            doc_len_approx,
-            always_scan,
-            content_indexed,
-            tri_start,
-            tri_len,
-        );
+        self.push_pending_file(file, doc_len_approx, always_scan, content_indexed, tri_start);
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn push_pending_file(
         &mut self,
-        rel_path: &str,
-        project_bucket: &str,
-        depth: u16,
-        size: u64,
-        mtime_secs: u64,
-        file_class: FileClass,
+        file: FileInput<'_>,
         doc_len_approx: u32,
         always_scan: bool,
         content_indexed: bool,
         tri_start: usize,
-        tri_len: usize,
     ) {
         let mut rp = OwnString::new_in(self.alloc);
-        let _ = rp.try_push_str(rel_path);
+        let _ = rp.try_push_str(file.rel_path);
         let mut pb = OwnString::new_in(self.alloc);
-        let _ = pb.try_push_str(project_bucket);
+        let _ = pb.try_push_str(file.project_bucket);
         let _ = self.files.try_push(PendingFile {
             rel_path: rp,
             project_bucket: pb,
-            depth,
-            size,
-            mtime_secs,
-            file_class,
+            depth: file.depth,
+            size: file.size,
+            mtime_secs: file.mtime_secs,
+            file_class: file.file_class,
             doc_len_approx,
             always_scan,
             content_indexed,
             tri_start,
-            tri_len,
+            tri_len: self.trigram_pool.len() - tri_start,
         });
     }
 

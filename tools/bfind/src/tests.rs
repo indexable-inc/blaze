@@ -25,7 +25,7 @@ use crate::gpu_search::{
 };
 use crate::ignore::{FileClass, IgnoreStack, classify_file, is_default_noise_dir};
 use crate::index::{
-    CHECKSUM_CHUNK_SIZE, ChangedFileInput, DirInput, ExtractOutcome, INDEX_VERSION, IndexBuilder,
+    CHECKSUM_CHUNK_SIZE, ChangedFileInput, DirInput, ExtractOutcome, FileInput, INDEX_VERSION, IndexBuilder,
     IndexConfig, IndexError, IndexView, KeptFileInput, MAX_TRIGRAMS_PER_FILE,
     REFRESH_LOCK_EMPTY_GRACE_SECS, REFRESH_LOCK_MAX_AGE_SECS, RefreshLockPayload, TrigramExtractor,
     combine_chunk_hashes, compute_index_checksum, format_refresh_lock_payload, hash_root_path,
@@ -452,6 +452,10 @@ fn structured_tab_json_and_cli_parsing() {
     assert!(json.as_str().contains("\"insta-story/story.mjs\""));
 }
 
+fn code_input<'a>(rel_path: &'a str, project_bucket: &'a str, size: u64, mtime_secs: u64) -> FileInput<'a> {
+    FileInput { rel_path, project_bucket, depth: 2, size, mtime_secs, file_class: FileClass::Code }
+}
+
 fn default_test_index_cfg() -> IndexConfig {
     IndexConfig {
         include_hidden: false,
@@ -501,7 +505,7 @@ fn index_roundtrip_determinism_and_always_scan_overflow() {
             }
         }
 
-        let files: [(&str, &str, u16, u64, FileClass, Option<&[u8]>); 4] = [
+        let mut files: [(&str, &str, u16, u64, FileClass, Option<&[u8]>); 4] = [
             (
                 "andrewgazelka/insta-story/story.mjs",
                 "andrewgazelka/insta-story",
@@ -537,15 +541,15 @@ fn index_roundtrip_determinism_and_always_scan_overflow() {
         ];
 
         if reverse {
-            for &(rp, pb, d, mt, fc, body) in files.iter().rev() {
-                let sz = body.map_or(4096, |b| b.len() as u64);
-                builder.add_file_with_bytes(rp, pb, d, sz, mt, fc, body, &mut extractor);
-            }
-        } else {
-            for &(rp, pb, d, mt, fc, body) in files.iter() {
-                let sz = body.map_or(4096, |b| b.len() as u64);
-                builder.add_file_with_bytes(rp, pb, d, sz, mt, fc, body, &mut extractor);
-            }
+            files.reverse();
+        }
+        for &(rel_path, project_bucket, depth, mtime_secs, file_class, body) in files.iter() {
+            let size = body.map_or(4096, |b| b.len() as u64);
+            builder.add_file_with_bytes(
+                FileInput { rel_path, project_bucket, depth, size, mtime_secs, file_class },
+                body,
+                &mut extractor,
+            );
         }
 
         let (bytes, _hdr) = builder.finish_to_bytes().expect("serialize index");
@@ -595,7 +599,11 @@ fn index_rejects_corrupt_truncated_bad_magic_version_and_root_loudly() {
     let mut builder = IndexBuilder::new(root_hash, default_test_index_cfg(), 1_750_000_000, alloc);
     let mut extractor = TrigramExtractor::new();
     builder.add_dir("src", "blaze", 1, true, 100);
-    builder.add_file_with_bytes("src/main.rs", "blaze", 2, 18, 200, FileClass::Code, Some(b"fn main() { ok() }"), &mut extractor);
+    builder.add_file_with_bytes(
+        code_input("src/main.rs", "blaze", 18, 200),
+        Some(b"fn main() { ok() }"),
+        &mut extractor,
+    );
     let (bytes, _) = builder.finish_to_bytes().unwrap();
 
     // 1. Truncated buffer
@@ -680,7 +688,11 @@ fn trigram_candidate_set_is_100_percent_superset_of_brute_force() {
     ];
 
     for &(path, body) in corpus.iter() {
-        builder.add_file_with_bytes(path, "proj", 2, body.len() as u64, 1_750_000_000, FileClass::Code, Some(body), &mut extractor);
+        builder.add_file_with_bytes(
+            code_input(path, "proj", body.len() as u64, 1_750_000_000),
+            Some(body),
+            &mut extractor,
+        );
     }
 
     let (bytes, _) = builder.finish_to_bytes().unwrap();
@@ -739,9 +751,21 @@ fn index_incremental_update_handles_modify_add_delete_byte_identically() {
     // Initial state: 3 files (`keep.rs`, `modify.rs`, `delete.rs`)
     let mut b1 = IndexBuilder::new(root_hash, cfg, 1000, alloc);
     b1.add_dir("src", "demo", 1, true, 1000);
-    b1.add_file_with_bytes("src/delete.rs", "demo", 2, 20, 100, FileClass::Code, Some(b"fn vanished_token() {}"), &mut extractor);
-    b1.add_file_with_bytes("src/keep.rs", "demo", 2, 21, 100, FileClass::Code, Some(b"fn unchanged_alpha() {}"), &mut extractor);
-    b1.add_file_with_bytes("src/modify.rs", "demo", 2, 18, 100, FileClass::Code, Some(b"fn old_version() {}"), &mut extractor);
+    b1.add_file_with_bytes(
+        code_input("src/delete.rs", "demo", 20, 100),
+        Some(b"fn vanished_token() {}"),
+        &mut extractor,
+    );
+    b1.add_file_with_bytes(
+        code_input("src/keep.rs", "demo", 21, 100),
+        Some(b"fn unchanged_alpha() {}"),
+        &mut extractor,
+    );
+    b1.add_file_with_bytes(
+        code_input("src/modify.rs", "demo", 18, 100),
+        Some(b"fn old_version() {}"),
+        &mut extractor,
+    );
     let (bytes1, _) = b1.finish_to_bytes().unwrap();
     let view1 = IndexView::open(bytes1.as_slice(), Some(root_hash)).unwrap();
 
@@ -836,9 +860,21 @@ fn index_incremental_update_handles_modify_add_delete_byte_identically() {
     // 5. Incremental output is BYTE-FOR-BYTE IDENTICAL to a full cold rebuild!
     let mut b_cold = IndexBuilder::new(root_hash, cfg, 2000, alloc);
     b_cold.add_dir("src", "demo", 1, true, 2000);
-    b_cold.add_file_with_bytes("src/keep.rs", "demo", 2, 21, 100, FileClass::Code, Some(b"fn unchanged_alpha() {}"), &mut extractor);
-    b_cold.add_file_with_bytes("src/modify.rs", "demo", 2, mod_body.len() as u64, 2000, FileClass::Code, Some(mod_body), &mut extractor);
-    b_cold.add_file_with_bytes("src/added.rs", "demo", 2, add_body.len() as u64, 2000, FileClass::Code, Some(add_body), &mut extractor);
+    b_cold.add_file_with_bytes(
+        code_input("src/keep.rs", "demo", 21, 100),
+        Some(b"fn unchanged_alpha() {}"),
+        &mut extractor,
+    );
+    b_cold.add_file_with_bytes(
+        code_input("src/modify.rs", "demo", mod_body.len() as u64, 2000),
+        Some(mod_body),
+        &mut extractor,
+    );
+    b_cold.add_file_with_bytes(
+        code_input("src/added.rs", "demo", add_body.len() as u64, 2000),
+        Some(add_body),
+        &mut extractor,
+    );
     let (cold_bytes, _) = b_cold.finish_to_bytes().unwrap();
     assert_eq!(incr_bytes.as_slice(), cold_bytes.as_slice());
 }
@@ -1217,12 +1253,7 @@ fn on_demand_per_chunk_merkle_verification_catches_corrupt_touched_chunk() {
     for i in 0..num_files {
         let p = std::format!("src/f{i:04}.rs");
         builder.add_file_with_trigrams(
-            &p,
-            "demo",
-            2,
-            seed_text.len() as u64,
-            100,
-            FileClass::Code,
+            code_input(&p, "demo", seed_text.len() as u64, 100),
             400,
             false,
             true,
@@ -1230,8 +1261,16 @@ fn on_demand_per_chunk_merkle_verification_catches_corrupt_touched_chunk() {
         );
     }
     // Add two rare unique tokens near opposite ends of the sorted trigram table (`000` vs `zzz`)!
-    builder.add_file_with_bytes("src/rare_lo.rs", "demo", 2, 16, 100, FileClass::Code, Some(b"000rare_lo_token"), &mut extractor);
-    builder.add_file_with_bytes("src/rare_hi.rs", "demo", 2, 16, 100, FileClass::Code, Some(b"zzzrare_hi_token"), &mut extractor);
+    builder.add_file_with_bytes(
+        code_input("src/rare_lo.rs", "demo", 16, 100),
+        Some(b"000rare_lo_token"),
+        &mut extractor,
+    );
+    builder.add_file_with_bytes(
+        code_input("src/rare_hi.rs", "demo", 16, 100),
+        Some(b"zzzrare_hi_token"),
+        &mut extractor,
+    );
 
     let (bytes, _) = builder.finish_to_bytes().unwrap();
     assert!(
@@ -1400,12 +1439,7 @@ fn multi_term_candidate_cap_prioritizes_full_quorum() {
     for i in 0..20 {
         let p = std::format!("src/quorum_{i:02}.rs");
         builder.add_file_with_bytes(
-            &p,
-            "demo",
-            2,
-            40,
-            100,
-            FileClass::Code,
+            code_input(&p, "demo", 40, 100),
             Some(b"post instagram story full match\n"),
             &mut extractor,
         );
@@ -1414,12 +1448,7 @@ fn multi_term_candidate_cap_prioritizes_full_quorum() {
     for i in 0..400 {
         let p = std::format!("src/noise_post_{i:03}.rs");
         builder.add_file_with_bytes(
-            &p,
-            "demo",
-            2,
-            24,
-            100,
-            FileClass::Code,
+            code_input(&p, "demo", 24, 100),
             Some(b"http post handler body\n"),
             &mut extractor,
         );
@@ -2070,12 +2099,14 @@ fn codex_review_regressions_fuzzy_case_filter_author_termless() {
     let mut tris = OwnVec::new_in(alloc);
     let _ = ext.extract_into(b"this file contains mesage typo", &mut tris);
     builder.add_file_with_trigrams(
-        "notes.txt",
-        ".",
-        1,
-        30,
-        900,
-        FileClass::OtherText,
+        FileInput {
+            rel_path: "notes.txt",
+            project_bucket: ".",
+            depth: 1,
+            size: 30,
+            mtime_secs: 900,
+            file_class: FileClass::OtherText,
+        },
         5,
         false,
         true,
@@ -2208,12 +2239,7 @@ fn cross_style_compound_identifier_queries_trigrams_symbols_and_highlights() {
 
     for &(path, body) in corpus.iter() {
         builder.add_file_with_bytes(
-            path,
-            "proj",
-            2,
-            body.len() as u64,
-            1_750_000_000,
-            FileClass::Code,
+            code_input(path, "proj", body.len() as u64, 1_750_000_000),
             Some(body),
             &mut extractor,
         );
@@ -2345,11 +2371,27 @@ fn cross_style_compound_identifier_queries_trigrams_symbols_and_highlights() {
     let mut b_cap = IndexBuilder::new([9u8; 32], default_test_index_cfg(), 1_750_000_000, alloc);
     for i in 0..500u32 {
         let p = std::format!("z/noise_{i:04}.rs");
-        b_cap.add_file_with_bytes(&p, "proj", 2, 16, 1_750_000_000, FileClass::Code, Some(b"let cool = 1;\n"), &mut extractor);
+        b_cap.add_file_with_bytes(
+            code_input(&p, "proj", 16, 1_750_000_000),
+            Some(b"let cool = 1;\n"),
+            &mut extractor,
+        );
     }
-    b_cap.add_file_with_bytes("z/target_camel.rs", "proj", 2, 24, 1_750_000_000, FileClass::Code, Some(b"struct ThisIsCool {}\n"), &mut extractor);
-    b_cap.add_file_with_bytes("z/target_snake.rs", "proj", 2, 24, 1_750_000_000, FileClass::Code, Some(b"fn this_is_cool() {}\n"), &mut extractor);
-    b_cap.add_file_with_bytes("z/target_upper.rs", "proj", 2, 24, 1_750_000_000, FileClass::Code, Some(b"const THIS_IS_COOL: u8 = 1;\n"), &mut extractor);
+    b_cap.add_file_with_bytes(
+        code_input("z/target_camel.rs", "proj", 24, 1_750_000_000),
+        Some(b"struct ThisIsCool {}\n"),
+        &mut extractor,
+    );
+    b_cap.add_file_with_bytes(
+        code_input("z/target_snake.rs", "proj", 24, 1_750_000_000),
+        Some(b"fn this_is_cool() {}\n"),
+        &mut extractor,
+    );
+    b_cap.add_file_with_bytes(
+        code_input("z/target_upper.rs", "proj", 24, 1_750_000_000),
+        Some(b"const THIS_IS_COOL: u8 = 1;\n"),
+        &mut extractor,
+    );
     let (cap_bytes, _) = b_cap.finish_to_bytes().unwrap();
     let cap_view = IndexView::open(cap_bytes.as_slice(), Some([9u8; 32])).unwrap();
     let cq_p = CompiledQuery::from_cli_str("\"this is cool\"", false, &[], alloc).unwrap();

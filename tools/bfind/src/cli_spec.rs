@@ -693,8 +693,10 @@ fn parse_signal_common<'a>(
 }
 
 fn split_flag(arg: &str) -> (&str, Option<&str>) {
-    if arg.starts_with("--") && let Some((flag, value)) = arg.split_once('=') {
-        return (flag, Some(value));
+    if arg.starts_with("--") {
+        if let Some((flag, value)) = arg.split_once('=') {
+            return (flag, Some(value));
+        }
     }
     (arg, None)
 }

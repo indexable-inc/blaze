@@ -10,7 +10,7 @@
 
 #![feature(allocator_api, register_tool)]
 #![register_tool(blaze)]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 use blaze_api::{ARequest, AResponse, Response, ResponseError, decode_response_json, encode_request_json};
 use blaze_data::ToValue;

@@ -30,6 +30,8 @@
 //!   (replace call "{e}?"))
 //! ```
 
+#![forbid(unsafe_code)]
+
 mod corpus;
 mod error;
 mod eval;

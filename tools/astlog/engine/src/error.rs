@@ -167,7 +167,28 @@ impl<S: core::error::Error + 'static> core::error::Error for Error<S> {
             // Transparent: the source error displays as this one, so its own source is next.
             Self::Source { source } => source.source(),
             Self::Regex { source, .. } => Some(source),
-            _ => None,
+            Self::Dsl { .. }
+            | Self::TooDeep { .. }
+            | Self::UnboundHeadVar { .. }
+            | Self::UnboundBuiltinArg { .. }
+            | Self::UnboundSourceArg { .. }
+            | Self::BuiltinArity { .. }
+            | Self::BuiltinNotNode { .. }
+            | Self::BuiltinNotNumber { .. }
+            | Self::CaseNotIdentifier { .. }
+            | Self::UnknownRelation { .. }
+            | Self::ArityMismatch { .. }
+            | Self::ReplaceNotNode { .. }
+            | Self::TemplateVar { .. }
+            | Self::LintSeverity { .. }
+            | Self::LintVar { .. }
+            | Self::LintNoNode { .. }
+            | Self::UnsafeNegation { .. }
+            | Self::UnstratifiableProgram { .. }
+            | Self::TooManyRows { .. }
+            | Self::TooManySourceRows { .. }
+            | Self::TooManyBindings { .. }
+            | Self::Internal { .. } => None,
         }
     }
 }

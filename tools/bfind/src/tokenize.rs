@@ -255,7 +255,7 @@ pub fn find_token_sequence_span_from(
                     Some(prev_sp) if prev_sp.slice(haystack).eq_ignore_ascii_case(q_toks[ti]) => {
                         seq_start = prev_sp.start;
                     }
-                    _ => {
+                    Some(_) | None => {
                         matched = false;
                         break;
                     }
@@ -270,7 +270,7 @@ pub fn find_token_sequence_span_from(
                         Some(next_sp) if next_sp.slice(haystack).eq_ignore_ascii_case(q_tok) => {
                             seq_end = next_sp.end;
                         }
-                        _ => {
+                        Some(_) | None => {
                             matched = false;
                             break;
                         }
@@ -408,7 +408,7 @@ pub fn canonical_stem_into(basename: &str, out: &mut OwnString<SharedAlloc<'_>>)
     let mut iter = TokenIter::new(stem.as_bytes());
     let src = match (iter.next(), iter.next()) {
         (Some(first), Some(_)) if first.len() >= 4 => first.slice(stem.as_bytes()),
-        _ => stem.as_bytes(),
+        (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) | (None, None) => stem.as_bytes(),
     };
     src.iter().for_each(|&b| {
         let _ = out.try_push(fold_ascii(b) as char);

@@ -685,11 +685,17 @@ impl<'a> BridgeAcc<'a> {
                                 added_any = true;
                             }
                         }
-                        other => {
-                            if !matches!(other, QueryExpr::Term { .. }) {
-                                self.requires_strict_eval = true;
-                            }
-                            self.scan_ast(other, field, negated, false);
+                        QueryExpr::Term { .. } => self.scan_ast(item, field, negated, false),
+                        QueryExpr::And(_)
+                        | QueryExpr::Or(_)
+                        | QueryExpr::Not(_)
+                        | QueryExpr::Field { .. }
+                        | QueryExpr::Phrase { .. }
+                        | QueryExpr::Regex { .. }
+                        | QueryExpr::Range(_)
+                        | QueryExpr::SimilarTo { .. } => {
+                            self.requires_strict_eval = true;
+                            self.scan_ast(item, field, negated, false);
                         }
                     }
                 }
@@ -797,9 +803,15 @@ impl<'a> BridgeAcc<'a> {
                             match fk {
                                 FileKind::Dir => self.type_filter = TypeFilter::DirsOnly,
                                 FileKind::File => self.type_filter = TypeFilter::FilesOnly,
-                                other => {
+                                FileKind::Code
+                                | FileKind::Doc
+                                | FileKind::Pdf
+                                | FileKind::Video
+                                | FileKind::Image
+                                | FileKind::Audio
+                                | FileKind::Config => {
                                     self.type_filter = TypeFilter::FilesOnly;
-                                    self.merge_required_kinds(file_kind_bit(other));
+                                    self.merge_required_kinds(file_kind_bit(fk));
                                     self.requires_strict_eval = true;
                                 }
                             }
@@ -811,7 +823,26 @@ impl<'a> BridgeAcc<'a> {
                         // Codec names (e.g. `h264`, `hevc`, `vp9`) are metadata, not file text terms.
                         self.requires_strict_eval = true;
                     }
-                    _ => {
+                    None
+                    | Some(
+                        FieldKind::Name
+                        | FieldKind::Dir
+                        | FieldKind::Path
+                        | FieldKind::Ext
+                        | FieldKind::Lang
+                        | FieldKind::Kind
+                        | FieldKind::Sym
+                        | FieldKind::Fn
+                        | FieldKind::Struct
+                        | FieldKind::Enum
+                        | FieldKind::Trait
+                        | FieldKind::Impl
+                        | FieldKind::Import
+                        | FieldKind::Def
+                        | FieldKind::Title
+                        | FieldKind::Author
+                        | FieldKind::Transcript,
+                    ) => {
                         // Positive term (free text, code symbol name, name, title, transcript, etc.)
                         // goes into `legacy.terms` so trigram lookup & BM25F score & prune at hardware speed!
                         let cid = self.clause_count;
@@ -909,7 +940,12 @@ impl<'a> BridgeAcc<'a> {
                 self.needs_subtitles = true;
             }
             FileKind::Image => self.needs_image_meta = true,
-            _ => {}
+            FileKind::Code
+            | FileKind::Doc
+            | FileKind::Audio
+            | FileKind::Config
+            | FileKind::Dir
+            | FileKind::File => {}
         }
     }
 
@@ -1089,7 +1125,18 @@ fn expr_satisfiable_without_positive_terms(expr: &QueryExpr<'_>) -> bool {
             | FieldKind::Lang
             | FieldKind::Kind
             | FieldKind::Codec => true,
-            _ => expr_satisfiable_without_positive_terms(inner),
+            FieldKind::Name
+            | FieldKind::Sym
+            | FieldKind::Fn
+            | FieldKind::Struct
+            | FieldKind::Enum
+            | FieldKind::Trait
+            | FieldKind::Impl
+            | FieldKind::Import
+            | FieldKind::Def
+            | FieldKind::Title
+            | FieldKind::Author
+            | FieldKind::Transcript => expr_satisfiable_without_positive_terms(inner),
         },
         QueryExpr::Term { .. } | QueryExpr::Phrase { .. } | QueryExpr::Regex { .. } => false,
     }
@@ -1302,7 +1349,22 @@ fn eval_phrase_leaf(
             ctx.pdf.and_then(|p| p.author.as_ref()).is_some_and(|a| check_hay(a.as_bytes()))
                 || ctx.video.and_then(|v| v.artist.as_ref()).is_some_and(|a| check_hay(a.as_bytes()))
         }
-        _ => {
+        None
+        | Some(
+            FieldKind::Dir
+            | FieldKind::Ext
+            | FieldKind::Lang
+            | FieldKind::Kind
+            | FieldKind::Sym
+            | FieldKind::Fn
+            | FieldKind::Struct
+            | FieldKind::Enum
+            | FieldKind::Trait
+            | FieldKind::Impl
+            | FieldKind::Import
+            | FieldKind::Def
+            | FieldKind::Codec,
+        ) => {
             if check_hay(ctx.rel_path.as_bytes()) {
                 return true;
             }
@@ -1339,7 +1401,22 @@ fn eval_regex_leaf(
             ctx.pdf.and_then(|p| p.author.as_ref()).is_some_and(|a| check(a.as_bytes()))
                 || ctx.video.and_then(|v| v.artist.as_ref()).is_some_and(|a| check(a.as_bytes()))
         }
-        _ => {
+        None
+        | Some(
+            FieldKind::Dir
+            | FieldKind::Ext
+            | FieldKind::Lang
+            | FieldKind::Kind
+            | FieldKind::Sym
+            | FieldKind::Fn
+            | FieldKind::Struct
+            | FieldKind::Enum
+            | FieldKind::Trait
+            | FieldKind::Impl
+            | FieldKind::Import
+            | FieldKind::Def
+            | FieldKind::Codec,
+        ) => {
             check(ctx.rel_path.as_bytes())
                 || ctx.content_bytes.is_some_and(check)
                 || ctx.subtitle_text.is_some_and(|s| check(s.as_bytes()))
@@ -1386,7 +1463,16 @@ pub const fn symbol_matches_field(sym_kind: SymbolKind, field: FieldKind) -> boo
         FieldKind::Import => matches!(sym_kind, SymbolKind::Import),
         FieldKind::Def => !matches!(sym_kind, SymbolKind::Import),
         FieldKind::Sym => true,
-        _ => false,
+        FieldKind::Name
+        | FieldKind::Dir
+        | FieldKind::Path
+        | FieldKind::Ext
+        | FieldKind::Lang
+        | FieldKind::Kind
+        | FieldKind::Title
+        | FieldKind::Author
+        | FieldKind::Codec
+        | FieldKind::Transcript => false,
     }
 }
 
@@ -1472,7 +1558,11 @@ fn collect_matching_symbols_from_expr<'s, 'a>(
                 }
             }
         }
-        _ => {}
+        QueryExpr::Term { .. }
+        | QueryExpr::Phrase { .. }
+        | QueryExpr::Regex { .. }
+        | QueryExpr::Range(_)
+        | QueryExpr::SimilarTo { .. } => {}
     }
 }
 
@@ -1802,7 +1892,7 @@ fn regex_here(pat: &[u8], text: &[u8], ci: bool, steps: &mut usize) -> bool {
             }
             regex_here(rest_pat, text, ci, steps)
         }
-        _ => {
+        Some(_) | None => {
             if !text.is_empty() && atom_matches(atom_kind, pat, text[0], ci) {
                 regex_here(after_atom, &text[1..], ci, steps)
             } else {
