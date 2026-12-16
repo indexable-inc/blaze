@@ -433,7 +433,15 @@ impl<'s, 'a> JitSession<'s, 'a> {
                 if name.as_bytes().contains(&0) || Symbol::of_name(name) != symbol {
                     return Err(format!("invalid external symbol {name:?}"));
                 }
-                let mut addr = lookup(name);
+                let mut addr = if name == "blaze_poll_page" {
+                    // Fast-tier loop back-edges emit a direct load from `blaze_poll_page`.
+                    // The bootstrap JIT does not arm OSR mid-loop, so a readable zeroed page
+                    // carved from `self.data` (within `adrp`/`pc32` reach of `self.code`)
+                    // satisfies every safepoint poll with zero faults.
+                    self.data.reserve(4096, 4096)?
+                } else {
+                    lookup(name)
+                };
                 if addr == 0 && cfg!(target_os = "macos") {
                     if let Some(bare) = name.strip_prefix('_') {
                         addr = lookup(bare);
