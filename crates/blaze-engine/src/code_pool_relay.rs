@@ -213,12 +213,11 @@ pub struct Relay<'a, J, E, M = SVec<'a, u8>> {
     orders: SMap<'a, CodeKey, Ordered<J>>,
     /// The key each worker makes, and whether it is an unkeyed ask's own.
     building: SVec<'a, Option<(CodeKey, bool)>>,
-    jobs: VecDeque<(Worker, CodeKey, J), SharedAlloc<'a>>,
+    jobs: VecDeque<(Worker, CodeKey, Ordered<J>), SharedAlloc<'a>>,
     entries: SMap<'a, CodeKey, Entry<E, M>>,
     /// FIFO order of keyed made entries, for evicting idle entries under `most_bytes`.
     kept_order: VecDeque<CodeKey, SharedAlloc<'a>>,
     held: usize,
-    unkeyed: u64,
     actions: SVec<'a, Action>,
     #[cfg(test)]
     plant: Plant,
@@ -236,7 +235,7 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
         let mut building = SVec::with_capacity_in(opts.workers, a);
         building.resize(opts.workers, None);
         let mut relay = Relay {
-            opts, pool, askers, due: SSet::new_in(a), orders: SMap::new_in(a), building, jobs: VecDeque::new_in(a), entries: SMap::new_in(a), kept_order: VecDeque::new_in(a), held: 0, unkeyed: 0,
+            opts, pool, askers, due: SSet::new_in(a), orders: SMap::new_in(a), building, jobs: VecDeque::new_in(a), entries: SMap::new_in(a), kept_order: VecDeque::new_in(a), held: 0,
             actions: SVec::new_in(a),
             #[cfg(test)]
             plant: Plant::None,
@@ -247,13 +246,12 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
         Ok(relay)
     }
 
-    /// The earliest of the asks' deadlines and the pool's, with what it waits on; `None`: no
-    /// ask is open and nothing is being made.
+    /// The earliest wait and its deadline. The pool wins ties, as in `expire`.
     pub fn next_wait(&self) -> Option<(Wait, Time)> {
         let code = self.due.first().and_then(|&(due, child)| self.askers[child].asked.map(|asked| (Wait::Code { child: Child(child), key: asked.key }, Time(due))));
         let pool = self.pool.next_wait().map(|(waiting, until)| (Wait::Pool(waiting), until));
         match (code, pool) {
-            (Some(code), Some(pool)) => Some(if code.1.0 <= pool.1.0 { code } else { pool }),
+            (Some(code), Some(pool)) => Some(if code.1.0 < pool.1.0 { code } else { pool }),
             (code, pool) => code.or(pool),
         }
     }
@@ -288,6 +286,8 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
         };
         #[cfg(test)]
         let key = if self.plant == Plant::MakeTwice { self.fresh() } else { key };
+        // A rejected demand must leave no receipt, deadline or order in the relay.
+        self.pool.check_demand_limit(child, key).map_err(RelayError::Pool)?;
         let due = now.0.saturating_add(self.opts.code_wait);
         self.askers[child.0].asked = Some(Asked { key, started: now.0, due });
         self.due.insert((due, child.0));
@@ -301,7 +301,10 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
 
     /// The next make for a worker, in the pool's order: the driver hands it to that worker.
     pub fn job(&mut self) -> Option<(Worker, CodeKey, J)> {
-        self.jobs.pop_front()
+        // A recycled worker cannot complete its successor until the driver takes the job.
+        let (worker, key, Ordered { order, unkeyed }) = self.jobs.pop_front()?;
+        self.building[worker.0] = Some((key, unkeyed));
+        Some((worker, key, order))
     }
 
     /// `worker` made its key's entry.
@@ -360,11 +363,18 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
 
     /// `child` ended: its open ask is withdrawn, and nothing is answered to it after.
     pub fn exited(&mut self, now: Time, child: Child) -> Result<(), RelayError> {
-        let asker = self.askers.get_mut(child.0).ok_or(RelayError::UnknownChild(child))?;
-        let end = asker.end;
+        let end = self.askers.get(child.0).ok_or(RelayError::UnknownChild(child))?.end;
         if end == End::Exited {
             return Err(RelayError::ExitedChild(child));
         }
+        // Commit withdrawal before dropping a private payload. Its destructor may unwind.
+        let withdraw = end == End::Live;
+        #[cfg(test)]
+        let withdraw = withdraw && self.plant != Plant::PublishExited;
+        if withdraw {
+            self.feed(now, Event::Exited(child))?;
+        }
+        let asker = &mut self.askers[child.0];
         asker.end = End::Exited;
         let untaken = asker.got.take();
         if let Some(asked) = asker.asked.take() {
@@ -372,17 +382,9 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
         }
         // An unkeyed answer it never took is no one else's.
         if let Some(Got::Made(key) | Got::Refused(key)) = untaken {
-            self.release_unkeyed(key);
+            drop(self.take_unkeyed(key));
         }
-        #[cfg(test)]
-        if self.plant == Plant::PublishExited {
-            return Ok(());
-        }
-        match end {
-            End::Live => self.feed(now, Event::Exited(child)),
-            // Withdrawn from the pool when its ask went late.
-            End::Late | End::Exited => Ok(()),
-        }
+        Ok(())
     }
 
     /// Reopens an exited `child` slot for a new child incarnation, so a bounded slot pool
@@ -407,35 +409,35 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
     pub fn answer<R>(&mut self, child: Child, with: impl FnOnce(Reply<'_, E, M::View>) -> R) -> Result<Option<R>, RelayError> {
         let asker = self.askers.get_mut(child.0).ok_or(RelayError::UnknownChild(child))?;
         let Some(got) = asker.got.take() else { return Ok(None) };
-        let (key, answered) = match got {
+        let key = match got {
             Got::Late { key, waited } => return Ok(Some(with(Reply::Late { key, waited }))),
-            Got::Made(key) => {
-                let entry = self.entries.get(&key).ok_or(RelayError::NotMade(key))?;
-                let made = entry.made.as_ref().ok_or(RelayError::NotMade(key))?;
-                (key, with(Reply::Made(made.view())))
-            }
-            Got::Refused(key) => {
-                let entry = self.entries.get(&key).ok_or(RelayError::NotMade(key))?;
-                let why = entry.refusal.as_ref().ok_or(RelayError::NotMade(key))?;
-                (key, with(Reply::Refused(why)))
-            }
+            Got::Made(key) | Got::Refused(key) => key,
         };
-        // An unkeyed entry is its one child's: gone once taken.
-        self.release_unkeyed(key);
-        Ok(Some(answered))
+        // The receipt is consumed. Debit its private entry before view() or with() can
+        // unwind, and keep it alive on the stack for the duration of the borrow.
+        let private = self.take_unkeyed(key);
+        let entry = private.as_ref().or_else(|| self.entries.get(&key)).ok_or(RelayError::NotMade(key))?;
+        let reply = if matches!(got, Got::Made(_)) {
+            Reply::Made(entry.made.as_ref().ok_or(RelayError::NotMade(key))?.view())
+        } else {
+            Reply::Refused(entry.refusal.as_ref().ok_or(RelayError::NotMade(key))?)
+        };
+        Ok(Some(with(reply)))
     }
 
-    fn release_unkeyed(&mut self, key: CodeKey) {
-        if self.entries.get(&key).is_some_and(|entry| entry.unkeyed) {
-            if let Some(entry) = self.entries.remove(&key) {
-                self.held -= entry.charge;
-            }
+    fn take_unkeyed(&mut self, key: CodeKey) -> Option<Entry<E, M>> {
+        if !self.entries.get(&key).is_some_and(|entry| entry.unkeyed) {
+            return None;
         }
+        let entry = self.entries.remove(&key)?;
+        self.held -= entry.charge;
+        Some(entry)
     }
 
-    fn fresh(&mut self) -> CodeKey {
-        self.unkeyed += 1;
-        CodeKey(ContentId::of(UNKEYED, &self.unkeyed.to_le_bytes()))
+    fn fresh(&self) -> CodeKey {
+        // This request-local ordinal advances only on admission and never wraps.
+        let ordinal = u64::try_from(self.pool.demands).expect("32-bit and 64-bit demand counts fit u64");
+        CodeKey(ContentId::of(UNKEYED, &ordinal.to_le_bytes()))
     }
 
     fn owned(&self, worker: Worker) -> Result<(CodeKey, bool), RelayError> {
@@ -458,21 +460,13 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
 
     /// Evicts the oldest idle made entry so `self.held` stays within `self.opts.most_bytes`.
     fn evict_one_kept(&mut self) -> bool {
-        let remaining = self.kept_order.len();
-        for _ in 0..remaining {
-            let Some(evict_key) = self.kept_order.pop_front() else {
-                return false;
-            };
-            let Some(entry) = self.entries.get(&evict_key) else {
-                continue;
-            };
-            if entry.unkeyed || entry.made.is_none() {
-                continue;
-            }
+        // Skipping a pinned entry must not move it behind newer entries once unpinned.
+        for i in 0..self.kept_order.len() {
+            let evict_key = self.kept_order[i];
             if self.pinned(evict_key) || !self.pool.evict_ready(evict_key) {
-                self.kept_order.push_back(evict_key);
                 continue;
             }
+            self.kept_order.remove_shift(i).expect("indexed above with no intervening queue mutation");
             if let Some(removed) = self.entries.remove(&evict_key) {
                 self.held -= removed.charge;
                 return true;
@@ -482,6 +476,12 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
     }
 
     fn expire(&mut self, now: Time) -> Result<(), RelayError> {
+        // Check the request deadline before committing a timeout, cache charge or
+        // worker release that the pool would reject at the same instant. Every live
+        // child keeps next_wait() nonempty, even before its first demand.
+        if now.0 >= self.opts.deadline.0 {
+            self.feed(now, Event::Tick)?;
+        }
         while let Some(&(due, child)) = self.due.first() {
             if due > now.0 {
                 break;
@@ -517,8 +517,7 @@ impl<'a, J, E, M: KeptEntry> Relay<'a, J, E, M> {
                 // The child's walk missed it in the store before it asked: made, never looked up again.
                 Action::Lookup(key) => self.pool.step(now, Event::Looked { key, result: Ok(None) }, actions).map_err(RelayError::Pool)?,
                 Action::Build { worker, key, .. } => {
-                    let Ordered { order, unkeyed } = self.orders.remove(&key).ok_or(RelayError::NoOrder(key))?;
-                    self.building[worker.0] = Some((key, unkeyed));
+                    let order = self.orders.remove(&key).ok_or(RelayError::NoOrder(key))?;
                     self.jobs.push_back((worker, key, order));
                 }
                 Action::AwaitProducer { key, .. } => return Err(RelayError::Producer(key)),

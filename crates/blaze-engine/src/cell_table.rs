@@ -131,6 +131,10 @@ impl<'a, V> CellTable<'a, V> {
             at = self.probe::<false>(&id, tag).expect_err("growing the cell table preserves the missing cell");
         }
         let row = self.len();
+        // Commit the row and slot together. If growing the optional order index
+        // unwinds, its shorter length makes iter rebuild it from the live rows.
+        self.rows.push((id, value));
+        self.slots[at] = Slot { tag, row };
         // A cold answer is filled by the sorted fold. Keep its order as we append, so
         // encoding it needs no second sort. Unordered writes are sorted together at fold.
         if self.order.len() == row {
@@ -140,8 +144,6 @@ impl<'a, V> CellTable<'a, V> {
                 self.order.clear();
             }
         }
-        self.rows.push((id, value));
-        self.slots[at] = Slot { tag, row };
         None
     }
 

@@ -433,6 +433,11 @@ impl<'a> Kept<'a> {
         if self.answer.work().is_some() || self.answer.stored().is_some() {
             return Err(PagesError::Base { serial: self.answer.serial });
         }
+        // Compact inspection may leave padded digest prefixes. Observe the
+        // decoder's sticky refusal before workers can persist them as full IDs.
+        if self.answer.invalid_page.load(core::sync::atomic::Ordering::Acquire) {
+            return Err(PagesError::Total { page: ROOT_PAGE, field: "cell definition digest" });
+        }
         Ok(&self.answer)
     }
 
@@ -2287,9 +2292,9 @@ where
     let (pre_chunk_keys, pre_chunk_puts) = if par_task_chunks {
         (SVec::new_in(alloc), SVec::new_in(alloc))
     } else {
-        tasks.encode_dirty(alloc)
+        tasks.stage_dirty(alloc)
     };
-    encode_after_parts(
+    let out = encode_after_parts(
         kept,
         last,
         bits,
@@ -2311,7 +2316,13 @@ where
             verify_page_jobs(jobs, &built, count, Some(tasks.chunk_count()), alloc)?;
             Ok(built)
         },
-    )
+    )?;
+    // Until the whole encode succeeds, an error or unwind would discard
+    // the chunk puts. Keep those chunks dirty so a retry emits them again.
+    if !par_task_chunks {
+        tasks.commit_chunks(&out.encoded.task_chunks);
+    }
+    Ok(out)
 }
 
 struct SectionParts<'k, 'm, 'a> {

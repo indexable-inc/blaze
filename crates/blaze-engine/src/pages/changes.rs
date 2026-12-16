@@ -3072,6 +3072,7 @@ where
 /// Incremental `BER7` + `BEP7` compact `TaskTable` commit: tombstones retired task names and
 /// interns newly created task names into `tasks`, encodes ONLY dirty `BEXT` chunks, and merges
 /// ONLY dirty compact `BEP7` pages in parallel via `run_pages`.
+/// An error or executor unwind leaves `tasks` unchanged so the caller can retry against `last`.
 pub fn encode_changes_compact<'a, 'g, G, F>(
     kept: &Kept<'_>,
     last: &Root<'_>,
@@ -3152,22 +3153,23 @@ where
     for &name in kept.records.keys() {
         new_names.insert(name);
     }
+    let mut staged = tasks.edit();
     for name in new_names.iter() {
-        let _ = tasks.intern(*name)?;
+        let _ = staged.intern(*name)?;
     }
     let mut sorted_cells: SVec<'a, (TaskId, Cell)> = Vec::with_capacity_in(new_cells.len(), alloc);
     for cid in new_cells.iter() {
-        let of = tasks.id_of(cid.of).ok_or(PagesError::Total {
+        let of = staged.id_of(cid.of).ok_or(PagesError::Total {
             page: content_page_of(cid.of, last.bits), field: "cell owner in task table",
         })?;
-        if tasks.cell_no_of_parts(of, cid.cell).is_none() {
+        if staged.cell_no_of_parts(of, cid.cell).is_none() {
             sorted_cells.push((of, cid.cell));
         }
     }
     sorted_cells.sort_unstable();
     sorted_cells.dedup();
     for (of, cell) in sorted_cells {
-        let _ = tasks.intern_cell_parts(of, cell)?;
+        let _ = staged.intern_cell_parts(of, cell)?;
     }
     for (&name, row) in work.rows.iter() {
         if row.is_none() && !new_names.contains(&name) {
@@ -3177,12 +3179,14 @@ where
                 last.files.contains_key(&old.file) && !work.by_file.contains_key(&old.file)
             });
             if !retained {
-                let _ = tasks.tombstone(name);
+                let _ = staged.tombstone(name);
             }
         }
     }
-    let (chunk_keys, chunk_puts) = tasks.encode_dirty(alloc);
-    let mut encoded = encode_changes_inner(kept, last, Some(tasks), alloc, &mut get_record, run_pages)?;
+    let (chunk_keys, chunk_puts) = staged.stage_dirty(alloc);
+    let mut encoded = encode_changes_inner(kept, last, Some((&staged, chunk_keys)), alloc, &mut get_record, run_pages)?;
+    // Drop callback captures before publishing in case a destructor unwinds.
+    core::mem::drop(get_record);
     // Insert dirty BEXT chunks before the final root record in durable order.
     if !chunk_puts.is_empty() {
         let root_rec = encoded.puts.pop();
@@ -3193,14 +3197,14 @@ where
             encoded.puts.push(r);
         }
     }
-    encoded.task_chunks = chunk_keys;
+    staged.commit(&encoded.task_chunks);
     Ok(encoded)
 }
 
 fn encode_changes_inner<'a, 'g, G, F>(
     kept: &Kept<'_>,
     last: &Root<'_>,
-    tasks: Option<&TaskTable<'_>>,
+    staged: Option<(&TaskTable<'_>, SVec<'a, Key>)>,
     alloc: SharedAlloc<'a>,
     get_record: &mut G,
     run_pages: F,
@@ -3213,7 +3217,7 @@ where
     let source = answer.stored().ok_or(PagesError::Base { serial: answer.serial })?;
     let work = answer.work().ok_or(PagesError::Base { serial: answer.serial })?;
     // A fold may span several requests, but can never precede or equal its base.
-    if answer.serial != work.serial() || work.serial().0 <= last.serial.0 || tasks.is_some() != last.compact {
+    if answer.serial != work.serial() || work.serial().0 <= last.serial.0 || staged.is_some() != last.compact {
         return Err(PagesError::Base { serial: answer.serial });
     }
     let compact = last.compact;
@@ -3242,12 +3246,10 @@ where
     let mut delta = Changed { bits: last.bits, pages: BTreeMap::new_in(alloc), alloc };
     let mut dir = DirOverlay::new_in(last, work.serial(), alloc);
     dir.compact = compact;
-    if let Some(t) = tasks {
-        dir.task_chunks = SVec::with_capacity_in(t.chunk_count(), alloc);
-        for chunk in t.chunks() {
-            dir.task_chunks.push(chunk.key());
-        }
-    }
+    let tasks = staged.map(|(table, keys)| {
+        dir.task_chunks = keys;
+        table
+    });
 
     let mut files = BTreeSet::new_in(alloc);
     files.extend(work.by_file.keys().copied());

@@ -443,11 +443,16 @@ impl<'a> CodePool<'a> {
         }
     }
 
-    fn demand(&mut self, child: Child, thread: Thread, key: CodeKey, affinity: Affinity, out: &mut SVec<'_, Action>) -> Result<(), Error> {
-        self.live(child)?;
+    fn check_demand_limit(&self, child: Child, key: CodeKey) -> Result<(), Error> {
         if self.demands == self.opts.demands {
             return Err(Error::DemandLimit { child, key, limit: self.opts.demands });
         }
+        Ok(())
+    }
+
+    fn demand(&mut self, child: Child, thread: Thread, key: CodeKey, affinity: Affinity, out: &mut SVec<'_, Action>) -> Result<(), Error> {
+        self.live(child)?;
+        self.check_demand_limit(child, key)?;
         self.demands += 1;
         let id = self.find(key).unwrap_or_else(|| self.claim(key, out));
         let state = &mut self.children[child.0];

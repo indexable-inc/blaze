@@ -24,12 +24,12 @@
 //!   sort needs costs no buffer beside it (`core` has no stable sort).
 //!
 //! Every allocation the table makes is counted ([`RunsCost::allocations`]): it is the only maker
-//! of its columns, so the count is exact.
+//! of its columns, so the count is exact up to saturation at `u64::MAX`.
 
 use core::cmp::Ordering;
 use core::mem::size_of;
 
-use blaze_own::{SharedAlloc, Vec};
+use blaze_own::{LinearGuard, SharedAlloc, Vec};
 
 use crate::engine::SVec;
 
@@ -53,7 +53,7 @@ pub struct RunsCost {
     pub allocations: u64,
     /// Runs held now.
     pub runs: u32,
-    /// Seals: sorts of the tail.
+    /// Seals: sorts of the tail, saturating at `u32::MAX`.
     pub seals: u32,
 }
 
@@ -81,7 +81,7 @@ impl<'a, K: Ord + Copy, V: Copy> Runs<'a, K, V> {
         let want = writes.min(TAIL_CAP - self.tail.len());
         let had = self.tail.capacity();
         self.tail.reserve(want);
-        self.allocations += u64::from(self.tail.capacity() != had);
+        self.allocations = self.allocations.saturating_add(u64::from(self.tail.capacity() != had));
     }
 
     /// `key` holds `value` from now on.
@@ -93,7 +93,7 @@ impl<'a, K: Ord + Copy, V: Copy> Runs<'a, K, V> {
         // Below `TAIL_CAP`, which is `u32::MAX`: the cast keeps every bit.
         let place = self.tail.len() as u32;
         self.tail.push((key, place, value));
-        self.allocations += u64::from(self.tail.capacity() != had);
+        self.allocations = self.allocations.saturating_add(u64::from(self.tail.capacity() != had));
     }
 
     /// Whether every write is in a run: a question walks no tail.
@@ -107,38 +107,37 @@ impl<'a, K: Ord + Copy, V: Copy> Runs<'a, K, V> {
         if self.tail.is_empty() {
             return;
         }
-        self.seals += 1;
-        self.tail.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
-        let unique = 1 + self.tail.windows(2).filter(|pair| pair[0].0 != pair[1].0).count();
+        // A comparison or allocation can unwind. Until the run is installed,
+        // get() needs the original write order for its reverse scan.
+        let mut tail = LinearGuard::new(self.tail.as_mut_slice(), |entries: &mut [(K, u32, V)]| {
+            entries.sort_unstable_by_key(|entry| entry.1);
+        });
+        tail.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let unique = 1 + tail.windows(2).filter(|pair| pair[0].0 != pair[1].0).count();
         let mut run: SVec<'a, (K, V)> = Vec::with_capacity_in(unique, self.alloc);
-        self.allocations += 1;
-        for group in self.tail.chunk_by(|a, b| a.0 == b.0) {
+        self.allocations = self.allocations.saturating_add(1);
+        for group in tail.chunk_by(|a, b| a.0 == b.0) {
             // Sorted by place within a key: the last is the newest write.
             let newest = group[group.len() - 1];
             run.push((newest.0, newest.2));
         }
+        // Keep the old runs installed through every fallible merge. Removing
+        // any suffix leaves room for the replacement without another growth.
+        let mut keep = self.runs.len();
+        while keep > 0 && self.runs[keep - 1].len() <= run.len().saturating_mul(2) {
+            run = merged(&self.runs[keep - 1], &run, self.alloc);
+            self.allocations = self.allocations.saturating_add(1);
+            keep -= 1;
+        }
+        let had = self.runs.capacity();
+        self.runs.truncate(keep);
+        self.runs.push(run);
+        self.allocations = self.allocations.saturating_add(u64::from(self.runs.capacity() != had));
+        self.seals = self.seals.saturating_add(1);
+        LinearGuard::dismiss(tail);
         self.tail.clear();
         if self.tail.capacity().saturating_mul(size_of::<(K, u32, V)>()) > TAIL_RETAIN_BYTES {
             self.tail = Vec::new_in(self.alloc);
-        }
-        self.push_run(run);
-    }
-
-    /// Puts `run`, the newest, and merges while the one before it is at most twice as long.
-    fn push_run(&mut self, run: SVec<'a, (K, V)>) {
-        let had = self.runs.capacity();
-        self.runs.push(run);
-        self.allocations += u64::from(self.runs.capacity() != had);
-        while self.runs.len() >= 2 {
-            let n = self.runs.len();
-            if self.runs[n - 2].len() > 2 * self.runs[n - 1].len() {
-                break;
-            }
-            // Two runs are held: the newer pops first.
-            let (Some(newer), Some(older)) = (self.runs.pop(), self.runs.pop()) else { break };
-            let both = merged(&older, &newer, self.alloc);
-            self.allocations += 1;
-            self.runs.push(both);
         }
     }
 

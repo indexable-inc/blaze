@@ -40,7 +40,7 @@ use blaze_id::ContentId;
 use blaze_own::brand::replace_linear;
 use blaze_own::cap::Vec;
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, DropWith, SharedAlloc};
+use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc};
 
 /// Default deterministic PRNG seed for victim selection when none is overridden.
 pub const DEFAULT_SCHED_SEED: u64 = 0x517C_C1B7_2722_0A95;
@@ -240,7 +240,8 @@ pub enum Steal {
 /// 2013, *"Correct and Efficient Work-Stealing for Weak Memory Models"*) for AArch64 correctness.
 ///
 /// - **Owner end (`bottom`):** LIFO [`push`](Self::push) / [`pop`](Self::pop) maximizes L1/L2
-///   cache warmth for producer -> consumer chains.
+///   cache warmth for producer -> consumer chains. Only one owner may call these methods.
+///   Handing off ownership requires a happens-before edge to the next owner.
 /// - **Thief end (`top`):** FIFO [`steal`](Self::steal) claims older / heavier work.
 /// - **Safe speculative loads:** slots are [`AtomicU32`] so a thief's load of `slots[t & mask]`
 ///   before the `SeqCst` CAS on `top` is 100% data-race-free under Rust's memory model even if
@@ -291,7 +292,7 @@ impl ChaseLevDeque {
         usize::try_from(cursor & self.mask_i64).unwrap_or(0)
     }
 
-    /// Owner-only LIFO push onto the `bottom` end. Returns `Err(action)` if the ring is full.
+    /// Owner-only LIFO push. Returns `Err(action)` if full or the next cursor would overflow.
     #[blaze::max_complexity(O(1))]
     pub fn push(&self, action: ActionId) -> Result<(), ActionId> {
         // MEMORY ORDERING (Lê et al. 2013, Fig. 4 / push):
@@ -303,12 +304,14 @@ impl ChaseLevDeque {
         //   `Acquire` load of `bottom` observes `b + 1`.
         let b = self.bottom.value.load(Ordering::Relaxed);
         let t = self.top.value.load(Ordering::Acquire);
-        if b.wrapping_sub(t) >= self.cap_i64 {
+        // Both cursors are nonnegative between owner calls. Never recycle a top value
+        // while a suspended thief might still hold it. A run has at most u32::MAX pushes.
+        if b == i64::MAX || b - t >= self.cap_i64 {
             return Err(action);
         }
         let idx = self.slot_index(b);
         self.slots[idx].store(action.0, Ordering::Relaxed);
-        self.bottom.value.store(b.wrapping_add(1), Ordering::Release);
+        self.bottom.value.store(b + 1, Ordering::Release);
         Ok(())
     }
 
@@ -321,13 +324,17 @@ impl ChaseLevDeque {
         // 2. Mandatory `SeqCst` store-load fence (`dmb ish` on AArch64): prevents ARM64's weak
         //    memory model from hoisting `top.load` above `bottom.store`. Without this barrier,
         //    both owner `pop` and a concurrent thief `steal` can observe the sole remaining item.
-        // 3. On single-element contention (`t == b`), `top.compare_exchange(SeqCst, Relaxed)`
+        // 3. On single-element contention (`t == b`), `top.compare_exchange(SeqCst, Acquire)`
         //    arbitrates the unique winner, and `bottom` is unconditionally restored to `b + 1`
         //    (`== t + 1`) so the deque returns to the canonical empty state `top == bottom`.
-        let b = self.bottom.value.load(Ordering::Relaxed).wrapping_sub(1);
+        // Only an empty pop at zero can reach -1. It restores zero without indexing.
+        let b = self.bottom.value.load(Ordering::Relaxed) - 1;
         self.bottom.value.store(b, Ordering::Release);
         atomic::fence(Ordering::SeqCst);
-        let t = self.top.value.load(Ordering::Relaxed);
+        // An idle scan may see our temporary decrement hide the last item. If a thief
+        // wins, acquire its activation on either loss path (t > b or failed CAS) so
+        // the owner's subsequent deactivation publishes it to the scan's second read.
+        let t = self.top.value.load(Ordering::Acquire);
         if t <= b {
             let idx = self.slot_index(b);
             let val = self.slots[idx].load(Ordering::Relaxed);
@@ -337,18 +344,18 @@ impl ChaseLevDeque {
                     .value
                     .compare_exchange(
                         t,
-                        t.wrapping_add(1),
+                        t + 1,
                         Ordering::SeqCst,
-                        Ordering::Relaxed,
+                        Ordering::Acquire,
                     )
                     .is_ok();
-                self.bottom.value.store(b.wrapping_add(1), Ordering::Release);
+                self.bottom.value.store(b + 1, Ordering::Release);
                 if won { Some(ActionId(val)) } else { None }
             } else {
                 Some(ActionId(val))
             }
         } else {
-            self.bottom.value.store(b.wrapping_add(1), Ordering::Release);
+            self.bottom.value.store(b + 1, Ordering::Release);
             None
         }
     }
@@ -376,7 +383,7 @@ impl ChaseLevDeque {
                 .value
                 .compare_exchange(
                     t,
-                    t.wrapping_add(1),
+                    t + 1,
                     Ordering::SeqCst,
                     Ordering::Relaxed,
                 )
@@ -429,8 +436,9 @@ struct MpmcSlot {
     val: AtomicU32,
 }
 
-/// Lock-free bounded Vyukov MPMC overflow ring (`#![forbid(unsafe_code)]`) sized to hold every
-/// action in the DAG if a local Chase-Lev deque ever hits capacity during an extreme fan-out burst.
+/// Bounded Vyukov MPMC overflow ring. Each DAG action enters at most once, so neither
+/// u64 cursor wraps. A producer paused between reservation and publication blocks FIFO
+/// progress at that slot and remains active until the release store to `seq`.
 struct GlobalInjector {
     head: CachePadded<AtomicU64>,
     tail: CachePadded<AtomicU64>,
@@ -510,7 +518,8 @@ impl GlobalInjector {
                 core::cmp::Ordering::Equal => match self.head.value.compare_exchange_weak(
                     pos,
                     expected,
-                    Ordering::Relaxed,
+                    // An idle scan that sees this claim must also see our activation.
+                    Ordering::Release,
                     Ordering::Relaxed,
                 ) {
                     Ok(_) => {
@@ -1376,10 +1385,9 @@ struct SharedState {
     global: GlobalInjector,
     in_degree: Vec<AtomicU32>,
     remaining: CachePadded<AtomicU32>,
-    /// Packed `(active_epoch: u32 << 32) | active_workers: u32` (with `workers < u32::MAX` so
-    /// low-32 count never carries into the high-32 epoch). Every inactive -> active transition
-    /// adds `(1 << 32) | 1` with `SeqCst`, so an idle observer checking `s1 == s2 && active == 0`
-    /// across `all_queues_approx_empty()` detects any intervening activation within the epoch window.
+    /// Low 32 bits count active workers (strictly fewer than u32::MAX). High 32 bits
+    /// count productive intervals ending. Failed probes are unbounded, but each productive
+    /// interval consumes at least one distinct action, so the epoch cannot wrap.
     active_state: CachePadded<AtomicU64>,
     aborted: AtomicBool,
     planted_once: AtomicBool,
@@ -1395,12 +1403,40 @@ impl DropWith<Alloc<'_>> for SharedState {
 
 // A worker only exits normally after completion or cancellation. If host code unwinds
 // mid-action, peers must stop even though that action can never decrement remaining.
-struct WorkerExit<'a>(&'a SharedState);
+struct WorkerExit<'a> {
+    state: &'a SharedState,
+    active: bool,
+    productive: bool,
+    finished: bool,
+}
+
+impl WorkerExit<'_> {
+    fn activate(&mut self) {
+        self.state.active_state.value.fetch_add(1, Ordering::SeqCst);
+        self.active = true;
+    }
+
+    fn deactivate(&mut self) -> u64 {
+        self.active = false;
+        if self.productive {
+            self.productive = false;
+            // Count is positive. Subtract one and advance the epoch in the same RMW.
+            let delta = (1u64 << 32) - 1;
+            self.state.active_state.value.fetch_add(delta, Ordering::SeqCst).wrapping_add(delta)
+        } else {
+            self.state.active_state.value.fetch_sub(1, Ordering::SeqCst) - 1
+        }
+    }
+}
 
 impl Drop for WorkerExit<'_> {
     fn drop(&mut self) {
-        if self.0.remaining.value.load(Ordering::Acquire) != 0 {
-            self.0.aborted.store(true, Ordering::Release);
+        if !self.finished {
+            // Publish cancellation before a peer can acquire the last active -> idle RMW.
+            self.state.aborted.store(true, Ordering::Release);
+        }
+        if self.active {
+            self.deactivate();
         }
     }
 }
@@ -1459,17 +1495,25 @@ impl ActionScheduler {
             };
         }
 
-        let (state, mut slots) = with alloc = alloc {
+        let (state, slots) = with alloc = alloc {
             init_run_state(graph, cfg)
         }?;
+        // Keep allocator cleanup on the calling thread, across scope and clock unwinds.
+        let run = LinearGuard::new(state, |s: SharedState| s.drop_with(alloc));
+        let mut slots = LinearGuard::new(slots, |v: Vec<WorkerSlot>| v.drop_with_alloc_elems(alloc));
+        let state = &*run;
 
         let p = cfg.workers;
         let max_idle_rounds = cfg.max_idle_rounds.max(1);
         let nodes = graph.nodes();
-        let exec_ctx = ExecCtx { graph, executor, clock, state: &state, plant };
+        let exec_ctx = ExecCtx { graph, executor, clock, state, plant };
 
-        scope.run_workers(slots.as_mut_slice(), |worker_id, slot| {
-            let _exit = WorkerExit(&state);
+        scope.run_workers(slots.as_mut_slice(), |_, slot| {
+            let mut exit = WorkerExit {
+                state, active: false, productive: false, finished: false,
+            };
+            // The exclusive slot, not a host-supplied callback index, owns this bottom.
+            let worker_id = usize::try_from(slot.worker_id).expect("worker id came from usize");
             let worker_alloc = shared.local();
             let mut rng = splitmix64(
                 cfg.seed
@@ -1484,21 +1528,19 @@ impl ActionScheduler {
             // consecutive claimed actions (zero global atomic RMWs per productive action), and
             // while idle only probe O(1) queues read-only without writing `active_state` until
             // work appears.
-            const ACTIVATE_DELTA: u64 = (1u64 << 32) | 1;
             const ACTIVE_COUNT_MASK: u64 = 0xFFFF_FFFF;
-            let mut is_active = true;
-            state.active_state.value.fetch_add(ACTIVATE_DELTA, Ordering::SeqCst);
+            exit.activate();
 
             while !state.aborted.load(Ordering::Acquire)
                 && state.remaining.value.load(Ordering::Acquire) > 0
             {
-                if !is_active {
+                if !exit.active {
                     let s1 = state.active_state.value.load(Ordering::SeqCst);
                     let active_now = s1 & ACTIVE_COUNT_MASK;
                     let saw_work = if active_now == 0 {
-                        !all_queues_approx_empty(&state)
+                        !all_queues_approx_empty(state)
                     } else {
-                        has_work_o1_probe(worker_id, p, &mut probe_cursor, &mut rng, &state)
+                        has_work_o1_probe(worker_id, p, &mut probe_cursor, &mut rng, state)
                     };
                     if !saw_work {
                         let rem = state.remaining.value.load(Ordering::Acquire);
@@ -1506,13 +1548,15 @@ impl ActionScheduler {
                             break;
                         }
                         if active_now == 0 {
-                            // Quiescence check: `s1` observed `active == 0` at epoch E,
-                            // `all_queues_approx_empty` observed all queues empty, and `s2 == s1`
-                            // under `SeqCst` confirms no worker transitioned inactive -> active
-                            // across the empty-queue observation.
+                            // s1 acquires all prior deactivations. If a later claim
+                            // hides work, the scan acquires its release on top, bottom
+                            // or head, ordering activation before s2. That worker must
+                            // still be active, have advanced the epoch, or have aborted.
                             atomic::fence(Ordering::SeqCst);
                             let s2 = state.active_state.value.load(Ordering::SeqCst);
-                            if s2 == s1 && state.remaining.value.load(Ordering::Acquire) > 0 {
+                            if s2 == s1 && !state.aborted.load(Ordering::Acquire)
+                                && state.remaining.value.load(Ordering::Acquire) > 0
+                            {
                                 idle_stall_rounds = idle_stall_rounds.saturating_add(1);
                                 if idle_stall_rounds >= max_idle_rounds {
                                     slot.error = Some(SchedError::Stalled {
@@ -1531,18 +1575,14 @@ impl ActionScheduler {
                         yielder.yield_now();
                         continue;
                     }
-                    // Work appeared: register active (and bump epoch) with `SeqCst` BEFORE
-                    // claiming so no observer can see an unchanged `active == 0` epoch across our
-                    // pop/steal.
-                    state.active_state.value.fetch_add(ACTIVATE_DELTA, Ordering::SeqCst);
-                    is_active = true;
+                    exit.activate();
                 }
 
                 let claimed = claim_next_action(
                     worker_id,
                     p,
                     &mut rng,
-                    &state,
+                    state,
                     nodes,
                     slot,
                 );
@@ -1562,20 +1602,20 @@ impl ActionScheduler {
                             state.aborted.store(true, Ordering::Release);
                             break;
                         }
+                        exit.productive = true;
                     }
                     None => {
-                        // Transition active -> idle once (preserving high-32 epoch bits).
-                        let prev = state.active_state.value.fetch_sub(1, Ordering::SeqCst);
-                        is_active = false;
+                        let s1 = exit.deactivate();
                         let rem = state.remaining.value.load(Ordering::Acquire);
                         if rem == 0 {
                             break;
                         }
-                        let s1 = prev - 1;
-                        if (s1 & ACTIVE_COUNT_MASK) == 0 && all_queues_approx_empty(&state) {
+                        if (s1 & ACTIVE_COUNT_MASK) == 0 && all_queues_approx_empty(state) {
                             atomic::fence(Ordering::SeqCst);
                             let s2 = state.active_state.value.load(Ordering::SeqCst);
-                            if s2 == s1 && state.remaining.value.load(Ordering::Acquire) > 0 {
+                            if s2 == s1 && !state.aborted.load(Ordering::Acquire)
+                                && state.remaining.value.load(Ordering::Acquire) > 0
+                            {
                                 idle_stall_rounds = idle_stall_rounds.saturating_add(1);
                                 if idle_stall_rounds >= max_idle_rounds {
                                     slot.error = Some(SchedError::Stalled {
@@ -1595,14 +1635,12 @@ impl ActionScheduler {
                     }
                 }
             }
-            if is_active {
-                state.active_state.value.fetch_sub(1, Ordering::SeqCst);
-            }
+            exit.finished = true;
         });
 
         let wall_ns = clock.now_ns().saturating_sub(start_ns);
         with alloc = alloc {
-            finish_run(state, slots, wall_ns, p)
+            finish_run(LinearGuard::dismiss(run), LinearGuard::dismiss(slots), wall_ns, p)
         }
     }
 
@@ -1636,23 +1674,19 @@ impl ActionScheduler {
             };
         }
 
-        let (state, mut slots) = with alloc = alloc {
+        let (state, slots) = with alloc = alloc {
             init_run_state(graph, cfg)
         }?;
+        let run = LinearGuard::new(state, |s: SharedState| s.drop_with(alloc));
+        let mut slots = LinearGuard::new(slots, |v: Vec<WorkerSlot>| v.drop_with_alloc_elems(alloc));
+        let state = &*run;
 
         let p = cfg.workers;
         let nodes = graph.nodes();
-        let rngs_res = with alloc = alloc { init_rngs(p, cfg.seed) };
-        let mut rngs = match rngs_res {
-            Ok(v) => v,
-            Err(err) => {
-                state.drop_with(alloc);
-                slots.drop_with_alloc_elems(alloc);
-                return Err(err);
-            }
-        };
+        let rngs = with alloc = alloc { init_rngs(p, cfg.seed) }?;
+        let mut rngs = LinearGuard::new(rngs, |v: Vec<u64>| v.drop_with(alloc));
 
-        let exec_ctx = ExecCtx { graph, executor, clock, state: &state, plant };
+        let exec_ctx = ExecCtx { graph, executor, clock, state, plant };
         let mut consecutive_misses: u64 = 0;
         let stall_limit = cfg.max_idle_rounds.max(u64::try_from(p).unwrap_or(1).saturating_mul(4));
 
@@ -1663,7 +1697,7 @@ impl ActionScheduler {
             let slot = &mut slots.as_mut_slice()[worker_id];
             let rng = &mut rngs.as_mut_slice()[worker_id];
 
-            match claim_next_action(worker_id, p, rng, &state, nodes, slot) {
+            match claim_next_action(worker_id, p, rng, state, nodes, slot) {
                 Some(action) => {
                     consecutive_misses = 0;
                     if let Err(err) = execute_and_wake(
@@ -1697,10 +1731,10 @@ impl ActionScheduler {
             }
         }
 
-        rngs.drop_with(alloc);
+        drop(rngs);
         let wall_ns = clock.now_ns().saturating_sub(start_ns);
         with alloc = alloc {
-            finish_run(state, slots, wall_ns, p)
+            finish_run(LinearGuard::dismiss(run), LinearGuard::dismiss(slots), wall_ns, p)
         }
     }
 }
@@ -2221,13 +2255,14 @@ using alloc: Alloc<'_> {
 
     // A host scope can catch a worker unwind. Never publish its partial result as success.
     let remaining = state.remaining.value.load(Ordering::Acquire);
+    let aborted = state.aborted.load(Ordering::Acquire);
     state.drop_with(alloc);
 
     if let Some(err) = first_error {
         slots.drop_with_alloc_elems(alloc);
         return Err(err);
     }
-    if remaining != 0 {
+    if aborted || remaining != 0 {
         slots.drop_with_alloc_elems(alloc);
         return Err(SchedError::Stalled { remaining, executed: actions_executed });
     }
@@ -2673,7 +2708,22 @@ mod tests {
         let owner_pops = AtomicU64::new(0);
         let thief_steals = AtomicU64::new(0);
 
+        // The scope joins thieves even if spawning or the owner loop unwinds.
+        struct OwnerDone<'a>(&'a AtomicBool);
+        impl Drop for OwnerDone<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
         thread::scope(|s| {
+            let _done = OwnerDone(&owner_done);
+            // Guarantee both paths even if the owner runs uninterrupted.
+            deque.push(ActionId(0)).expect("initial slot");
+            assert_eq!(deque.pop(), Some(ActionId(0)));
+            claims[0].fetch_add(1, Ordering::AcqRel);
+            owner_pops.fetch_add(1, Ordering::Relaxed);
+
             // Spawn 4 thief threads hammering `steal()` concurrently on AArch64.
             for _ in 0..THIEVES {
                 s.spawn(|| {
@@ -2709,11 +2759,11 @@ mod tests {
 
             // Owner pushes small bursts of 1..=3 items and pops aggressively to maximize
             // single-element `t == b` contention against the 4 thieves!
-            let mut next: u32 = 0;
-            while next < TOTAL_ITEMS {
+            let mut next: u32 = 1;
+            while next < TOTAL_ITEMS - 1 {
                 let burst = 1 + (next % 3);
                 for _ in 0..burst {
-                    if next >= TOTAL_ITEMS {
+                    if next >= TOTAL_ITEMS - 1 {
                         break;
                     }
                     let id = ActionId(next);
@@ -2739,7 +2789,8 @@ mod tests {
                 claims[idx].fetch_add(1, Ordering::AcqRel);
                 owner_pops.fetch_add(1, Ordering::Relaxed);
             }
-            owner_done.store(true, Ordering::Release);
+            // Only thieves can claim this item, published before OwnerDone's release.
+            deque.push(ActionId(TOTAL_ITEMS - 1)).expect("drained deque");
         });
 
         for (i, claim) in claims.iter().enumerate() {

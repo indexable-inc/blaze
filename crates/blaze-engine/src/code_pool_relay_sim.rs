@@ -351,6 +351,18 @@ fn one_childs_long_make_never_holds_anothers_answer() {
     }
 }
 
+#[test]
+fn pool_deadline_wins_a_tie_with_the_code_wait() {
+    let deadline = Time(11);
+    let opts = Options { alloc: alloc(), hash_seed: 3, children: 1, workers: 1, asks: 4, deadline, code_wait: 10, most_bytes: 1 << 20 };
+    let mut relay: Relay<'static, Order, Refusal> = Relay::new(Time(0), opts).expect("a relay");
+    relay.ask(Time(1), Child(0), Some(key_of(4)), Affinity(0), one(0, 4, 0)).expect("child 0 asks");
+    let waiting = PoolWait::Build { key: key_of(4), worker: Worker(0) };
+    assert_eq!(relay.next_wait(), Some((Wait::Pool(waiting), deadline)));
+    assert_eq!(relay.tick(deadline), Err(RelayError::Pool(PoolError::Deadline { waiting, deadline })));
+    assert!(!relay.ready(Child(0)));
+}
+
 /// The code wait: an ask whose code does not come by its deadline is answered `Late` naming the
 /// key and how long it waited, its child is withdrawn (the make's later landing answers no one,
 /// and is no error), and the driver's end of it is taken once. Control: one tick before the
