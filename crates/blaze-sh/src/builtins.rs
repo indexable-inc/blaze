@@ -1013,7 +1013,7 @@ pub(crate) fn to_json_string<'a>(
     span: Span,
     alloc: Alloc<'a>,
 ) -> Result<Scoped<'a, String>, ShellError<'a>> {
-    let data = val.to_blaze_data(alloc);
+    let data = val.try_to_blaze_data(span, alloc)?;
     let opts = blaze_json::WriteOptions {
         style: if compact {
             blaze_json::Style::Compact
@@ -1045,7 +1045,7 @@ pub(crate) fn from_json_bytes<'a>(
             alloc,
         )
     })?;
-    Ok(Value::from_blaze_data(&data, alloc))
+    Value::try_from_blaze_data(&data, span, alloc)
 }
 
 pub(crate) fn from_toml_str<'a>(
@@ -1063,7 +1063,7 @@ pub(crate) fn from_toml_str<'a>(
             alloc,
         )
     })?;
-    Ok(Value::from_blaze_data(&data, alloc))
+    Value::try_from_blaze_data(&data, span, alloc)
 }
 
 pub(crate) fn to_toml_string<'a>(
@@ -1071,7 +1071,7 @@ pub(crate) fn to_toml_string<'a>(
     span: Span,
     alloc: Alloc<'a>,
 ) -> Result<Scoped<'a, String>, ShellError<'a>> {
-    let data = val.to_blaze_data(alloc);
+    let data = val.try_to_blaze_data(span, alloc)?;
     let Some(map) = data.into_map() else {
         return Err(ShellError::new(
             ErrorKind::Type,
@@ -1413,21 +1413,20 @@ impl<'a> EvalArgs<'a> {
                 }
             }
         }
-        if let Some((fidx, pi)) = found_idx
-            && pi < self.pos.len()
-        {
-            let (v, _) = self.pos.remove_shift(pi);
-            self.flags[fidx].3 = None;
-            for f in self.flags.iter_mut() {
-                if let Some(ref mut np) = f.3
-                    && *np > pi
-                {
+        let (fidx, pi) = found_idx?;
+        if pi >= self.pos.len() {
+            return None;
+        }
+        let (v, _) = self.pos.remove_shift(pi);
+        self.flags[fidx].3 = None;
+        for f in self.flags.iter_mut() {
+            if let Some(ref mut np) = f.3 {
+                if *np > pi {
                     *np -= 1;
                 }
             }
-            return Some(v);
         }
-        None
+        Some(v)
     }
 
     fn skip_first_pos(&mut self) {
@@ -1690,7 +1689,9 @@ fn dispatch_subcommand<'a>(
     match (family, sub) {
         ("date", "now") => match eval.request(Request::Now, span)? {
             Answer::Now(dt) => Ok(Value::Date(dt)),
-            _ => Err(Control::Error(ShellError::new(
+            Answer::DirEntries(_) | Answer::Stat(_) | Answer::FileBytes(_) | Answer::Ok
+            | Answer::ChangedDir(_) | Answer::FoundPath(_) | Answer::Sys(_) | Answer::Processes(_)
+            | Answer::External(_) | Answer::Rust(_) | Answer::Forked(_) | Answer::Err(_) => Err(Control::Error(ShellError::new(
                 ErrorKind::Io,
                 span,
                 "unexpected host answer for `date now`",
@@ -1838,7 +1839,10 @@ fn builtin_tree<'a>(
                     alloc,
                 ))
             })?,
-            _ => require_int(&val, "depth", span, alloc).map_err(Control::Error)?,
+            Value::Nothing | Value::Bool(_) | Value::Float(_) | Value::Path { .. }
+            | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_)
+            | Value::Binary(_) | Value::Output(_) | Value::List(_) | Value::Record(_)
+            | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => require_int(&val, "depth", span, alloc).map_err(Control::Error)?,
         };
         n.clamp(TREE_MIN_DEPTH, TREE_MAX_DEPTH) as usize
     } else if args.has_flag("depth", "L") {
@@ -2052,6 +2056,32 @@ fn builtin_cd<'a>(
     Ok(Value::Nothing)
 }
 
+fn read_json_lines<'a>(
+    bytes: &[u8],
+    lines: usize,
+    span: Span,
+    alloc: Alloc<'a>,
+) -> Result<Value<'a>, ShellError<'a>> {
+    let text = core::str::from_utf8(bytes).map_err(|err| {
+        ShellError::formatted(ErrorKind::Format, span, format_args!("invalid JSONL: {err}"), alloc)
+    })?;
+    let mut list = PVec::new(alloc);
+    for (i, line) in text.lines().take(lines).enumerate() {
+        if !line.trim().is_empty() {
+            let value = from_json_bytes(line.as_bytes(), span, alloc).map_err(|err| {
+                ShellError::formatted(
+                    err.kind, span, format_args!("JSONL line {}: {}", i + 1, err.message.as_str()), alloc,
+                )
+            })?;
+            list.push(value);
+        }
+    }
+    match Table::try_from_list(&list, alloc) {
+        Some(table) => Ok(Value::Table(table)),
+        None => Ok(Value::List(list)),
+    }
+}
+
 fn builtin_open<'a>(
     eval: &mut Evaluator<'a, '_>,
     args: EvalArgs<'a>,
@@ -2085,24 +2115,7 @@ fn builtin_open<'a>(
                 return from_json_bytes(bytes.as_slice(), span, alloc).map_err(Control::Error);
             }
             "JSONL" => {
-                if let Ok(text) = core::str::from_utf8(bytes.as_slice()) {
-                    let mut list = PVec::new(alloc);
-                    for line in text.lines() {
-                        let t = line.trim();
-                        if t.is_empty() {
-                            continue;
-                        }
-                        if let Ok(val) = from_json_bytes(t.as_bytes(), span, alloc) {
-                            list.push(val);
-                        }
-                    }
-                    if let Some(tbl) = Table::try_from_list(&list, alloc) {
-                        return Ok(Value::Table(tbl));
-                    }
-                    if !list.is_empty() {
-                        return Ok(Value::List(list));
-                    }
-                }
+                return read_json_lines(bytes.as_slice(), usize::MAX, span, alloc).map_err(Control::Error);
             }
             "TOML" | "Cargo manifest" | "Cargo lock" | "uv lock" | "Blaze lock"
             | "Clippy config" | "Rustfmt config" | "Python proj" | "Rust pin" => {
@@ -2150,26 +2163,7 @@ pub fn parse_open_preview<'a>(path: &str, bytes: &[u8], alloc: Alloc<'a>) -> Opt
         "JSON" | "Node manifest" | "TS config" | "Nix lock" => {
             from_json_bytes(bytes, span, alloc).ok()
         }
-        "JSONL" => {
-            let text = core::str::from_utf8(bytes).ok()?;
-            let mut list = PVec::new(alloc);
-            for line in text.lines().take(64) {
-                let t = line.trim();
-                if t.is_empty() {
-                    continue;
-                }
-                if let Ok(val) = from_json_bytes(t.as_bytes(), span, alloc) {
-                    list.push(val);
-                }
-            }
-            if let Some(tbl) = Table::try_from_list(&list, alloc) {
-                Some(Value::Table(tbl))
-            } else if !list.is_empty() {
-                Some(Value::List(list))
-            } else {
-                None
-            }
-        }
+        "JSONL" => read_json_lines(bytes, 64, span, alloc).ok(),
         "TOML" | "Cargo manifest" | "Cargo lock" | "uv lock" | "Blaze lock"
         | "Clippy config" | "Rustfmt config" | "Python proj" | "Rust pin" => {
             let text = core::str::from_utf8(bytes).ok()?;
@@ -2204,13 +2198,16 @@ fn builtin_save<'a>(
     let bytes = match &input {
         Value::Binary(b) => Scoped::new(Vec::from_slice(b.as_ref()), alloc),
         Value::Output(o) => o.stdout_bytes(alloc),
-        _ => {
+        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+        | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+        | Value::Date(_) | Value::Range(_) | Value::List(_) | Value::Record(_)
+        | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => {
             let text = if !raw_mode {
                 match ext.as_ref().map(|e| e.as_str()) {
                     Some("json") => to_json_string(&input, false, span, alloc).map_err(Control::Error)?,
                     Some("toml") => to_toml_string(&input, span, alloc).map_err(Control::Error)?,
                     Some("csv") => to_csv_string(&input, span, alloc).map_err(Control::Error)?,
-                    _ => to_text_string(&input, alloc),
+                    Some(_) | None => to_text_string(&input, alloc),
                 }
             } else {
                 to_text_string(&input, alloc)
@@ -2222,7 +2219,9 @@ fn builtin_save<'a>(
     let ans = eval.request(Request::WriteFile { path, bytes, append }, span)?;
     match ans {
         Answer::Ok => Ok(Value::Nothing),
-        _ => Err(Control::Error(ShellError::new(
+        Answer::DirEntries(_) | Answer::Stat(_) | Answer::FileBytes(_) | Answer::ChangedDir(_)
+        | Answer::FoundPath(_) | Answer::Now(_) | Answer::Sys(_) | Answer::Processes(_)
+        | Answer::External(_) | Answer::Rust(_) | Answer::Forked(_) | Answer::Err(_) => Err(Control::Error(ShellError::new(
             ErrorKind::Io,
             span,
             "unexpected host answer for `save`",
@@ -2340,8 +2339,10 @@ fn builtin_sleep<'a>(
     };
     let duration = match val {
         Value::Duration(d) => *d,
-        Value::Int(secs) => Nanos(secs.saturating_mul(1_000_000_000)),
-        Value::Float(secs) if secs.is_finite() => Nanos(f64_round(secs * 1_000_000_000.0) as i64),
+        Value::Int(secs) => Nanos(secs.checked_mul(1_000_000_000).ok_or_else(|| {
+            Control::Error(ShellError::new(ErrorKind::Overflow, *vspan, "sleep duration overflow", alloc))
+        })?),
+        Value::Float(secs) => Nanos(integer_result(f64_round(secs * 1_000_000_000.0), *vspan, alloc)?),
         Value::String(s) => parse_duration_str(s.as_ref(), alloc).ok_or_else(|| {
             Control::Error(ShellError::new(
                 ErrorKind::Type,
@@ -2854,7 +2855,10 @@ fn builtin_get<'a>(
                 let direct_hit = match &cur {
                     Value::Record(r) => r.contains_key(raw),
                     Value::Table(t) => t.col_index(raw).is_some(),
-                    _ => false,
+                    Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                    | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+                    | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+                    | Value::List(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => false,
                 };
                 if direct_hit || !raw.contains('.') {
                     let member = PathMember::Field { name: name.share(), optional };
@@ -2922,18 +2926,32 @@ fn builtin_get<'a>(
 
 fn compare_values_for_sort<'a>(a: &Value<'a>, b: &Value<'a>, ignore_case: bool, alloc: Alloc<'a>) -> Ordering {
     if ignore_case {
-        if let (Value::String(sa), Value::String(sb)) = (a, b) {
-            let la = str_to_lowercase(sa.as_ref(), alloc);
-            let lb = str_to_lowercase(sb.as_ref(), alloc);
+        if let (Some(sa), Some(sb)) = (a.as_str(), b.as_str()) {
+            let la = str_to_lowercase(sa, alloc);
+            let lb = str_to_lowercase(sb, alloc);
             return la.as_str().cmp(lb.as_str());
         }
     }
-    match (a, b) {
-        (Value::Float(fa), Value::Float(fb)) => fa.total_cmp(fb),
-        (Value::Int(ia), Value::Float(fb)) => (*ia as f64).total_cmp(fb),
-        (Value::Float(fa), Value::Int(ib)) => fa.total_cmp(&(*ib as f64)),
-        _ => a.compare(b).unwrap_or_else(|| a.type_name().cmp(b.type_name())),
+    if let (Value::Float(fa), Value::Float(fb)) = (a, b) {
+        return fa.total_cmp(fb);
     }
+    if let (Value::Int(ia), Value::Float(fb)) = (a, b) {
+        return a.compare(b).unwrap_or(Ordering::Equal).then_with(|| (*ia as f64).total_cmp(fb));
+    }
+    if let (Value::Float(fa), Value::Int(ib)) = (a, b) {
+        return a.compare(b).unwrap_or(Ordering::Equal).then_with(|| fa.total_cmp(&(*ib as f64)));
+    }
+    // Comparable variants must also sort together relative to unrelated types.
+    let class = |v: &Value<'a>| {
+        if matches!(v, Value::Int(_) | Value::Float(_)) {
+            "int"
+        } else if matches!(v, Value::String(_) | Value::Path { .. }) {
+            "string"
+        } else {
+            v.type_name()
+        }
+    };
+    a.compare(b).unwrap_or_else(|| class(a).cmp(class(b)))
 }
 
 fn builtin_sort_by<'a>(
@@ -2987,7 +3005,7 @@ fn builtin_sort_by<'a>(
                     let cname = value_as_col_name(v, *s, alloc).map_err(Control::Error)?;
                     let (raw_col, col_desc) = match cname.as_str().strip_prefix('-') {
                         Some(stripped) if !stripped.is_empty() => (stripped, !reverse),
-                        _ => (cname.as_str(), reverse),
+                        Some(_) | None => (cname.as_str(), reverse),
                     };
                     let Some(ci) = t.col_index(raw_col) else {
                         return Err(Control::Error(ShellError::formatted(
@@ -3169,6 +3187,10 @@ fn take_range_n<'a>(
     Ok(out)
 }
 
+fn collection_limit(n: i64) -> usize {
+    usize::try_from(n.max(0)).unwrap_or(usize::MAX)
+}
+
 fn builtin_first<'a>(
     eval: &mut Evaluator<'a, '_>,
     args: EvalArgs<'a>,
@@ -3177,8 +3199,7 @@ fn builtin_first<'a>(
 ) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     if let Some((v, s)) = args.pos.first() {
         let n = require_int(v, "count", *s, alloc).map_err(Control::Error)?;
-        let n = n.max(0) as usize;
-        return take_n(eval, input, n, span);
+        return take_n(eval, input, collection_limit(n), span);
     }
     match input {
         Value::Table(t) => match t.row_record(0) {
@@ -3282,7 +3303,7 @@ fn builtin_last<'a>(
 ) -> Result<Value<'a>, Control<'a>> {
     let alloc = eval.alloc();
     if let Some((v, s)) = args.pos.first() {
-        let n = require_int(v, "count", *s, alloc).map_err(Control::Error)?.max(0) as usize;
+        let n = collection_limit(require_int(v, "count", *s, alloc).map_err(Control::Error)?);
         return match input {
             Value::Table(t) => {
                 let start = t.nrows().saturating_sub(n);
@@ -3352,7 +3373,8 @@ fn builtin_skip<'a>(
     let Some((v, s)) = args.pos.first() else {
         return Err(arity_err("skip", "expected count", span, alloc));
     };
-    let n = require_int(v, "count", *s, alloc).map_err(Control::Error)?.max(0) as usize;
+    let count = require_int(v, "count", *s, alloc).map_err(Control::Error)?.max(0);
+    let n = collection_limit(count);
     match input {
         Value::Table(t) => {
             let mut out = t.empty_like();
@@ -3371,8 +3393,14 @@ fn builtin_skip<'a>(
             Ok(Value::List(out))
         }
         Value::Range(mut r) => {
-            let offset = (n as i64).saturating_mul(r.step);
-            r.start = r.start.saturating_add(offset);
+            let next = i128::from(r.start) + i128::from(count) * i128::from(r.step);
+            if let Ok(start) = i64::try_from(next) {
+                r.start = start;
+            } else {
+                // Like take_range_n, stop after the last representable element.
+                r.end = Some(r.start);
+                r.inclusive = false;
+            }
             Ok(Value::Range(r))
         }
         other => {
@@ -3394,7 +3422,7 @@ fn builtin_take<'a>(
     let Some((v, s)) = args.pos.first() else {
         return Err(arity_err("take", "expected count", span, alloc));
     };
-    let n = require_int(v, "count", *s, alloc).map_err(Control::Error)?.max(0) as usize;
+    let n = collection_limit(require_int(v, "count", *s, alloc).map_err(Control::Error)?);
     take_n(eval, input, n, span)
 }
 
@@ -3476,19 +3504,19 @@ fn uniq_key<'a>(
     Ok(Some(hash.finish()))
 }
 
-fn builtin_uniq<'a>(
-    eval: &mut Evaluator<'a, '_>,
-    args: EvalArgs<'a>,
-    input: Value<'a>,
-    span: Span,
-) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
-    struct Entry<'a> {
-        value: Value<'a>,
-        count: i64,
-        next: Option<usize>,
-    }
+struct CountedValue<'a> {
+    value: Value<'a>,
+    count: i64,
+    next: Option<usize>,
+}
 
-    let mut seen: Scoped<'a, Vec<Entry<'a>>> = Scoped::new(Vec::new(), alloc);
+fn count_values<'a>(
+    eval: &mut Evaluator<'a, '_>,
+    input: &Value<'a>,
+    span: Span,
+) -> Result<Scoped<'a, Vec<CountedValue<'a>>>, Control<'a>> using alloc: Alloc<'a> {
+    input.check_structure(span, alloc).map_err(Control::Error)?;
+    let mut seen: Scoped<'a, Vec<CountedValue<'a>>> = Scoped::new(Vec::new(), alloc);
     let mut chains: PMap<'a, u64, (usize, usize)> = PMap::new(alloc);
     let mut add = |value: Value<'a>| -> Result<(), Control<'a>> {
         if let Some(key) = uniq_key(eval, &value, span)? {
@@ -3504,15 +3532,15 @@ fn builtin_uniq<'a>(
                     candidate = seen[i].next;
                 }
                 seen[tail].next = Some(index);
-                chains.insert(key, (head, index));
+                let _ = chains.insert(key, (head, index));
             } else {
-                chains.insert(key, (index, index));
+                let _ = chains.insert(key, (index, index));
             }
         }
-        seen.push(Entry { value, count: 1, next: None });
+        seen.push(CountedValue { value, count: 1, next: None });
         Ok(())
     };
-    match &input {
+    match input {
         Value::List(items) => {
             for item in items.iter() {
                 add(item.share())?;
@@ -3527,6 +3555,16 @@ fn builtin_uniq<'a>(
             ErrorKind::Type, span, format_args!("`uniq` expects a list or table, got {}", other.type_name()), alloc,
         ))),
     }
+    Ok(seen)
+}
+
+fn builtin_uniq<'a>(
+    eval: &mut Evaluator<'a, '_>,
+    args: EvalArgs<'a>,
+    input: Value<'a>,
+    span: Span,
+) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
+    let seen = count_values(eval, &input, span)?;
     if args.has_flag("count", "c") {
         let mut table = Table::from_col_names(&["value", "count"], alloc);
         for entry in seen.iter() {
@@ -3549,6 +3587,15 @@ fn builtin_uniq<'a>(
     }
 }
 
+// Direct reads of the previous output bypass expression validation.
+fn previous_output<'a>(eval: &Evaluator<'a, '_>, span: Span) -> Result<Option<Value<'a>>, Control<'a>> {
+    let Some(slot) = eval.state().get_var("_") else {
+        return Ok(None);
+    };
+    slot.value.check_structure(span, eval.alloc()).map_err(Control::Error)?;
+    Ok(Some(slot.value.share()))
+}
+
 fn builtin_length<'a>(
     eval: &Evaluator<'a, '_>,
     input: Value<'a>,
@@ -3556,10 +3603,7 @@ fn builtin_length<'a>(
 ) -> Result<Value<'a>, Control<'a>> {
     let alloc = eval.alloc();
     let input = if matches!(input, Value::Nothing) {
-        eval.state()
-            .get_var("_")
-            .map(|s| s.value.share())
-            .unwrap_or(Value::Nothing)
+        previous_output(eval, span)?.unwrap_or(Value::Nothing)
     } else {
         input
     };
@@ -3592,15 +3636,17 @@ fn builtin_length<'a>(
                     0
                 } else {
                     let span_len = (end as i128) - (r.start as i128) + if r.inclusive { 0 } else { -1 };
-                    (span_len / (r.step as i128) + 1) as i64
+                    span_len / i128::from(r.step) + 1
                 }
             } else if (r.inclusive && r.start < end) || (!r.inclusive && r.start <= end) {
                 0
             } else {
                 let span_len = (r.start as i128) - (end as i128) + if r.inclusive { 0 } else { -1 };
-                (span_len / (-(r.step as i128)) + 1) as i64
+                span_len / -i128::from(r.step) + 1
             };
-            Ok(Value::Int(count))
+            i64::try_from(count).map(Value::Int).map_err(|_| {
+                Control::Error(ShellError::new(ErrorKind::Overflow, span, "range length exceeds i64", alloc))
+            })
         }
         Value::Nothing => Ok(Value::Int(0)),
         other => {
@@ -3745,7 +3791,11 @@ fn builtin_flatten<'a>(
                                 next.push_record(&expanded);
                             }
                         }
-                        _ => next.push_record(&rec),
+                        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                        | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+                        | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+                        | Value::Record(_) | Value::Table(_) | Value::Closure(_) | Value::CellPath(_)
+                        | Value::Error(_) => next.push_record(&rec),
                     }
                 }
                 cur = next;
@@ -4496,11 +4546,11 @@ fn math_unary_scalar<'a>(op: &str, v: &Value<'a>, span: Span, alloc: Alloc<'a>) 
             Control::Error(ShellError::new(ErrorKind::Overflow, span, "duration overflow in `math abs`", alloc))
         }),
         ("round", Value::Int(n)) => Ok(Value::Int(*n)),
-        ("round", Value::Float(f)) => Ok(Value::Int(f64_round(*f) as i64)),
+        ("round", Value::Float(f)) => integer_result(f64_round(*f), span, alloc).map(Value::Int),
         ("floor", Value::Int(n)) => Ok(Value::Int(*n)),
-        ("floor", Value::Float(f)) => Ok(Value::Int(f64_floor(*f) as i64)),
+        ("floor", Value::Float(f)) => integer_result(f64_floor(*f), span, alloc).map(Value::Int),
         ("ceil", Value::Int(n)) => Ok(Value::Int(*n)),
-        ("ceil", Value::Float(f)) => Ok(Value::Int(f64_ceil(*f) as i64)),
+        ("ceil", Value::Float(f)) => integer_result(f64_ceil(*f), span, alloc).map(Value::Int),
         (_, other) => {
             Err(Control::Error(ShellError::formatted(
                 ErrorKind::Type, span,
@@ -4550,34 +4600,29 @@ fn builtin_math<'a>(
                 return Ok(Value::Int(0));
             }
             match items.get(0).unwrap() {
-                Value::Size(_) => {
-                    let mut total = 0i64;
-                    for i in 0..items.len() {
+                first @ (Value::Size(_) | Value::Duration(_)) => {
+                    let mut total = 0i128;
+                    for item in items.iter() {
                         eval.charge(1, span)?;
-                        let Value::Size(Bytes(n)) = items.get(i).unwrap() else {
+                        let ((Value::Size(_), Value::Size(Bytes(n)))
+                            | (Value::Duration(_), Value::Duration(Nanos(n)))) = (first, item) else {
                             return Err(type_err("mixed types in `math sum`", span, alloc));
                         };
-                        total = total.checked_add(*n).ok_or_else(|| {
-                            Control::Error(ShellError::new(ErrorKind::Overflow, span, "overflow in `math sum`", alloc))
-                        })?;
+                        total += i128::from(*n);
                     }
-                    Ok(Value::Size(Bytes(total)))
-                }
-                Value::Duration(_) => {
-                    let mut total = 0i64;
-                    for i in 0..items.len() {
-                        eval.charge(1, span)?;
-                        let Value::Duration(Nanos(n)) = items.get(i).unwrap() else {
-                            return Err(type_err("mixed types in `math sum`", span, alloc));
-                        };
-                        total = total.checked_add(*n).ok_or_else(|| {
-                            Control::Error(ShellError::new(ErrorKind::Overflow, span, "overflow in `math sum`", alloc))
-                        })?;
+                    let total = i64::try_from(total).map_err(|_| {
+                        Control::Error(ShellError::new(ErrorKind::Overflow, span, "overflow in `math sum`", alloc))
+                    })?;
+                    if matches!(first, Value::Size(_)) {
+                        Ok(Value::Size(Bytes(total)))
+                    } else {
+                        Ok(Value::Duration(Nanos(total)))
                     }
-                    Ok(Value::Duration(Nanos(total)))
                 }
                 Value::Int(_) | Value::Float(_) => {
-                    let mut int_sum = 0i64;
+                    // An i128 holds every possible prefix of a usize-sized list
+                    // of i64s, including one followed by a float or cancellation.
+                    let mut int_sum = 0i128;
                     let mut float_sum = 0.0f64;
                     let mut is_float = false;
                     for i in 0..items.len() {
@@ -4586,11 +4631,8 @@ fn builtin_math<'a>(
                             Value::Int(n) => {
                                 if is_float {
                                     float_sum += *n as f64;
-                                } else if let Some(next) = int_sum.checked_add(*n) {
-                                    int_sum = next;
                                 } else {
-                                    is_float = true;
-                                    float_sum = (int_sum as f64) + (*n as f64);
+                                    int_sum += i128::from(*n);
                                 }
                             }
                             Value::Float(f) => {
@@ -4600,12 +4642,24 @@ fn builtin_math<'a>(
                                 }
                                 float_sum += *f;
                             }
-                            _ => return Err(type_err("non-numeric element in `math sum`", span, alloc)),
+                            Value::Nothing | Value::Bool(_) | Value::String(_) | Value::Path { .. }
+                            | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_)
+                            | Value::Binary(_) | Value::Output(_) | Value::List(_) | Value::Record(_)
+                            | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => return Err(type_err("non-numeric element in `math sum`", span, alloc)),
                         }
                     }
-                    Ok(if is_float { Value::Float(float_sum) } else { Value::Int(int_sum) })
+                    if is_float {
+                        Ok(Value::Float(float_sum))
+                    } else {
+                        i64::try_from(int_sum).map(Value::Int).map_err(|_| {
+                            Control::Error(ShellError::new(ErrorKind::Overflow, span, "overflow in `math sum`", alloc))
+                        })
+                    }
                 }
-                _ => Err(type_err("`math sum` expects numbers, sizes, or durations", span, alloc)),
+                Value::Nothing | Value::Bool(_) | Value::String(_) | Value::Path { .. }
+                | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+                | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
+                | Value::CellPath(_) | Value::Error(_) => Err(type_err("`math sum` expects numbers, sizes, or durations", span, alloc)),
             }
         }
         "avg" => {
@@ -4641,7 +4695,10 @@ fn builtin_math<'a>(
                     }
                     Ok(Value::Duration(Nanos((total / i128::from(n)) as i64)))
                 }
-                _ => {
+                Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                | Value::String(_) | Value::Path { .. } | Value::Date(_) | Value::Range(_)
+                | Value::Binary(_) | Value::Output(_) | Value::List(_) | Value::Record(_)
+                | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => {
                     let mut sum = 0.0f64;
                     for i in 0..items.len() {
                         eval.charge(1, span)?;
@@ -4686,6 +4743,17 @@ fn builtin_math<'a>(
                     alloc,
                 )));
             }
+            let first = items.get(0).unwrap();
+            for item in items.iter() {
+                eval.charge(1, span)?;
+                if !matches!((first, item),
+                    (Value::Int(_) | Value::Float(_), Value::Int(_) | Value::Float(_))
+                    | (Value::Size(_), Value::Size(_))
+                    | (Value::Duration(_), Value::Duration(_))
+                ) {
+                    return Err(type_err("`math median` expects numbers, sizes, or durations", span, alloc));
+                }
+            }
             let mut sorted = items.to_avec();
             sorted.sort_unstable_by(|a, b| compare_values_for_sort(a, b, false, alloc));
             let mid = sorted.len() / 2;
@@ -4693,6 +4761,9 @@ fn builtin_math<'a>(
                 Ok(sorted[mid].share())
             } else {
                 match (&sorted[mid - 1], &sorted[mid]) {
+                    (Value::Int(a), Value::Int(b)) => {
+                        Ok(Value::Float((i128::from(*a) + i128::from(*b)) as f64 * 0.5))
+                    }
                     (Value::Size(Bytes(a)), Value::Size(Bytes(b))) => {
                         Ok(Value::Size(Bytes(((i128::from(*a) + i128::from(*b)) / 2) as i64)))
                     }
@@ -4700,8 +4771,12 @@ fn builtin_math<'a>(
                         Ok(Value::Duration(Nanos(((i128::from(*a) + i128::from(*b)) / 2) as i64)))
                     }
                     (a, b) => match (a.as_float(), b.as_float()) {
-                        (Some(fa), Some(fb)) => Ok(Value::Float((fa + fb) * 0.5)),
-                        _ => Err(type_err("non-numeric element in `math median`", span, alloc)),
+                        (Some(fa), Some(fb)) => {
+                            let sum = fa + fb;
+                            let mid = if sum.is_finite() { sum * 0.5 } else { fa * 0.5 + fb * 0.5 };
+                            Ok(Value::Float(mid))
+                        }
+                        (None, None) | (None, Some(_)) | (Some(_), None) => Err(type_err("non-numeric element in `math median`", span, alloc)),
                     },
                 }
             }
@@ -4893,8 +4968,8 @@ fn builtin_str<'a>(
                 let e_idx = match end {
                     None => total as usize,
                     Some(e) => {
-                        let norm = if e < 0 { (total + e).max(0) } else { e };
-                        let excl = if inclusive { norm + 1 } else { norm };
+                        let norm = if e < 0 { total + e } else { e };
+                        let excl = if inclusive { norm.saturating_add(1) } else { norm };
                         excl.clamp(0, total) as usize
                     }
                 };
@@ -4942,7 +5017,10 @@ fn builtin_lines<'a>(
             owned = o.stdout_string(alloc);
             owned.as_str()
         }
-        _ => return Err(type_err("`lines` expects a string or command output", span, alloc)),
+        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+        | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_)
+        | Value::Binary(_) | Value::List(_) | Value::Record(_) | Value::Table(_)
+        | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => return Err(type_err("`lines` expects a string or command output", span, alloc)),
     };
     let mut out = PVec::new(alloc);
     for line in text.lines() {
@@ -4970,7 +5048,10 @@ fn builtin_split_row<'a>(
             owned = o.stdout_string(alloc);
             owned.as_str()
         }
-        _ => return Err(type_err("`split row` expects a string or command output", span, alloc)),
+        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+        | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_)
+        | Value::Binary(_) | Value::List(_) | Value::Record(_) | Value::Table(_)
+        | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => return Err(type_err("`split row` expects a string or command output", span, alloc)),
     };
     let mut out = PVec::new(alloc);
     for part in text.split(sep.as_str()) {
@@ -5211,6 +5292,44 @@ fn parse_int_str(s: &str) -> Option<i64> {
     }
 }
 
+fn checked_integer(n: f64) -> Option<i64> {
+    // The positive boundary rounds up to 2^63 as f64. Keep it exclusive.
+    if n >= i64::MIN as f64 && n < -(i64::MIN as f64) {
+        Some(n as i64)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn integer_result<'a>(n: f64, span: Span, alloc: Alloc<'a>) -> Result<i64, Control<'a>> {
+    checked_integer(n).ok_or_else(|| {
+        Control::Error(ShellError::new(ErrorKind::Overflow, span, "value outside integer range", alloc))
+    })
+}
+
+fn scaled_integer(text: &str, mult: i64) -> Option<i64> {
+    let magnitude = text.strip_prefix('-').or_else(|| text.strip_prefix('+')).unwrap_or(text);
+    let Some((whole, fraction)) = magnitude.split_once('.') else {
+        return text.parse::<i64>().ok()?.checked_mul(mult);
+    };
+    if (whole.is_empty() && fraction.is_empty()) || !whole.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let units = if whole.is_empty() { 0 } else { whole.parse::<i128>().ok()? };
+    // Multiply from the least significant digit, retaining the tenths digit
+    // for ties away from zero. No precision loss near either i64 boundary.
+    let scale = i128::from(mult);
+    let mut tenths = 0i128;
+    for digit in fraction.bytes().rev() {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        tenths = i128::from(digit - b'0') * scale + tenths / 10;
+    }
+    let scaled = units.checked_mul(scale)?.checked_add((tenths + 5) / 10)?;
+    i64::try_from(if text.starts_with('-') { -scaled } else { scaled }).ok()
+}
+
 fn parse_size_str<'a>(s: &str, alloc: Alloc<'a>) -> Option<Bytes> {
     let t = s.trim();
     let split_at = t
@@ -5218,25 +5337,19 @@ fn parse_size_str<'a>(s: &str, alloc: Alloc<'a>) -> Option<Bytes> {
         .unwrap_or(t.len());
     let num_str = t[..split_at].trim();
     let unit = str_to_lowercase(t[split_at..].trim(), alloc);
-    let mult: f64 = match unit.as_str() {
-        "" | "b" => 1.0,
-        "kb" => 1_000.0,
-        "mb" => 1_000_000.0,
-        "gb" => 1_000_000_000.0,
-        "tb" => 1_000_000_000_000.0,
-        "kib" => 1_024.0,
-        "mib" => 1_048_576.0,
-        "gib" => 1_073_741_824.0,
-        "tib" => 1_099_511_627_776.0,
+    let mult: i64 = match unit.as_str() {
+        "" | "b" => 1,
+        "kb" => 1_000,
+        "mb" => 1_000_000,
+        "gb" => 1_000_000_000,
+        "tb" => 1_000_000_000_000,
+        "kib" => 1_024,
+        "mib" => 1_048_576,
+        "gib" => 1_073_741_824,
+        "tib" => 1_099_511_627_776,
         _ => return None,
     };
-    if let Ok(i) = num_str.parse::<i64>() {
-        Some(Bytes((i as i128).saturating_mul(mult as i128) as i64))
-    } else if let Ok(f) = num_str.parse::<f64>() {
-        Some(Bytes(f64_round(f * mult) as i64))
-    } else {
-        None
-    }
+    scaled_integer(num_str, mult).map(Bytes)
 }
 
 fn parse_duration_str<'a>(s: &str, alloc: Alloc<'a>) -> Option<Nanos> {
@@ -5246,24 +5359,18 @@ fn parse_duration_str<'a>(s: &str, alloc: Alloc<'a>) -> Option<Nanos> {
         .unwrap_or(t.len());
     let num_str = t[..split_at].trim();
     let unit = str_to_lowercase(t[split_at..].trim(), alloc);
-    let mult: f64 = match unit.as_str() {
-        "ns" => 1.0,
-        "us" | "µs" => 1_000.0,
-        "ms" => 1_000_000.0,
-        "s" | "sec" | "secs" => 1_000_000_000.0,
-        "m" | "min" | "mins" => 60_000_000_000.0,
-        "h" | "hr" | "hrs" => 3_600_000_000_000.0,
-        "d" | "day" | "days" => 86_400_000_000_000.0,
-        "wk" | "wks" => 604_800_000_000_000.0,
+    let mult: i64 = match unit.as_str() {
+        "ns" => 1,
+        "us" | "µs" => 1_000,
+        "ms" => 1_000_000,
+        "s" | "sec" | "secs" => 1_000_000_000,
+        "m" | "min" | "mins" => 60_000_000_000,
+        "h" | "hr" | "hrs" => 3_600_000_000_000,
+        "d" | "day" | "days" => 86_400_000_000_000,
+        "wk" | "wks" => 604_800_000_000_000,
         _ => return None,
     };
-    if let Ok(i) = num_str.parse::<i64>() {
-        Some(Nanos((i as i128).saturating_mul(mult as i128) as i64))
-    } else if let Ok(f) = num_str.parse::<f64>() {
-        Some(Nanos(f64_round(f * mult) as i64))
-    } else {
-        None
-    }
+    scaled_integer(num_str, mult).map(Nanos)
 }
 
 fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
@@ -5278,45 +5385,79 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 
 fn parse_iso_datetime(s: &str) -> Option<DateTime> {
     let t = s.trim();
-    if t.len() < 10 {
+    // Fixed-width ISO fields are ASCII. Validate before slicing any byte offsets.
+    if t.len() < 10 || !t.is_ascii() {
         return None;
     }
     let b = t.as_bytes();
     if b[4] != b'-' || b[7] != b'-' {
         return None;
     }
-    let year = t[0..4].parse::<i64>().ok()?;
-    let month = t[5..7].parse::<u32>().ok()?;
-    let day = t[8..10].parse::<u32>().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    let digits = |field: &str| {
+        if field.bytes().all(|c| c.is_ascii_digit()) {
+            field.parse::<u32>().ok()
+        } else {
+            None
+        }
+    };
+    let year = i64::from(digits(&t[..4])?);
+    let month = digits(&t[5..7])?;
+    let day = digits(&t[8..10])?;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last_day = match month {
+        2 => if leap { 29 } else { 28 },
+        4 | 6 | 9 | 11 => 30,
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        _ => return None,
+    };
+    if day == 0 || day > last_day {
         return None;
     }
     let mut hour = 0i64;
     let mut minute = 0i64;
     let mut second = 0i64;
     let mut offset_secs = 0i32;
-
-    if t.len() >= 19 && (b[10] == b'T' || b[10] == b' ' || b[10] == b't') {
-        if b[13] != b':' || b[16] != b':' {
+    let mut nanos = 0i64;
+    if t.len() > 10 {
+        if t.len() < 19 || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
             return None;
         }
-        hour = t[11..13].parse::<i64>().ok()?;
-        minute = t[14..16].parse::<i64>().ok()?;
-        second = t[17..19].parse::<i64>().ok()?;
-        let rest = &t[19..];
-        if let Some(tz) = rest.strip_prefix('Z').or_else(|| rest.strip_prefix('z')) {
-            let _ = tz;
-        } else if rest.len() >= 6 && (rest.starts_with('+') || rest.starts_with('-')) {
+        hour = i64::from(digits(&t[11..13])?);
+        minute = i64::from(digits(&t[14..16])?);
+        second = i64::from(digits(&t[17..19])?);
+        if hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+        let mut rest = &t[19..];
+        if let Some(frac) = rest.strip_prefix('.') {
+            let n = frac.bytes().take_while(|c| c.is_ascii_digit()).count();
+            if n == 0 || n > 9 {
+                return None;
+            }
+            nanos = i64::from(digits(&frac[..n])?);
+            for _ in n..9 {
+                nanos *= 10;
+            }
+            rest = &frac[n..];
+        }
+        if !matches!(rest, "" | "Z" | "z") {
+            if rest.len() != 6 || rest.as_bytes()[3] != b':' || !matches!(rest.as_bytes()[0], b'+' | b'-') {
+                return None;
+            }
             let sign = if rest.starts_with('-') { -1 } else { 1 };
-            let oh = rest[1..3].parse::<i32>().ok()?;
-            let om = rest[4..6].parse::<i32>().ok()?;
+            let oh = digits(&rest[1..3])? as i32;
+            let om = digits(&rest[4..6])? as i32;
+            if oh > 23 || om > 59 {
+                return None;
+            }
             offset_secs = sign * (oh * 3600 + om * 60);
         }
     }
     let days = days_from_civil(year, month, day);
     let local_secs = days * 86_400 + hour * 3600 + minute * 60 + second;
     let utc_secs = local_secs - i64::from(offset_secs);
-    Some(DateTime { utc_ns: utc_secs.saturating_mul(1_000_000_000), offset_secs })
+    let total = i128::from(utc_secs) * 1_000_000_000 + i128::from(nanos);
+    Some(DateTime { utc_ns: i64::try_from(total).ok()?, offset_secs })
 }
 
 fn convert_into_scalar<'a>(
@@ -5328,7 +5469,7 @@ fn convert_into_scalar<'a>(
     match sub {
         "int" => match v {
             Value::Int(n) => Ok(Value::Int(*n)),
-            Value::Float(f) => Ok(Value::Int(f64_trunc(*f) as i64)),
+            Value::Float(f) => integer_result(f64_trunc(*f), span, alloc).map(Value::Int),
             Value::Bool(b) => Ok(Value::Int(i64::from(*b))),
             Value::Size(Bytes(n)) => Ok(Value::Int(*n)),
             Value::Duration(Nanos(n)) => Ok(Value::Int(*n)),
@@ -5388,7 +5529,7 @@ fn convert_into_scalar<'a>(
         "size" | "filesize" => match v {
             Value::Size(b) => Ok(Value::Size(*b)),
             Value::Int(n) => Ok(Value::Size(Bytes(*n))),
-            Value::Float(f) => Ok(Value::Size(Bytes(f64_round(*f) as i64))),
+            Value::Float(f) => Ok(Value::Size(Bytes(integer_result(f64_round(*f), span, alloc)?))),
             Value::String(s) => parse_size_str(s.as_ref(), alloc).map(Value::Size).ok_or_else(|| {
                 Control::Error(ShellError::new(
                     ErrorKind::Format,
@@ -5649,17 +5790,14 @@ fn builtin_top<'a>(
     span: Span,
 ) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     let input = if matches!(input, Value::Nothing) {
-        eval.state()
-            .get_var("_")
-            .map(|s| s.value.share())
-            .unwrap_or(Value::Nothing)
+        previous_output(eval, span)?.unwrap_or(Value::Nothing)
     } else {
         input
     };
     let (limit, col_arg): (usize, Option<(&Value<'a>, Span)>) = match args.pos.as_slice() {
         [] => (10, None),
-        [(Value::Int(n), _)] => ((*n).max(0) as usize, None),
-        [(Value::Int(n), _), (col, cspan), ..] => ((*n).max(0) as usize, Some((col, *cspan))),
+        [(Value::Int(n), _)] => (collection_limit(*n), None),
+        [(Value::Int(n), _), (col, cspan), ..] => (collection_limit(*n), Some((col, *cspan))),
         [(col, cspan), ..] => (10, Some((col, *cspan))),
     };
 
@@ -5715,7 +5853,10 @@ fn builtin_top<'a>(
             }
             Ok(Value::List(out))
         }
-        _ => Err(type_err("`top` expects a table or list", span, alloc)),
+        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+        | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+        | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+        | Value::Record(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => Err(type_err("`top` expects a table or list", span, alloc)),
     }
 }
 
@@ -5726,10 +5867,7 @@ fn builtin_freq<'a>(
     span: Span,
 ) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
     let input = if matches!(input, Value::Nothing) {
-        eval.state()
-            .get_var("_")
-            .map(|s| s.value.share())
-            .unwrap_or(Value::Nothing)
+        previous_output(eval, span)?.unwrap_or(Value::Nothing)
     } else {
         input
     };
@@ -5749,27 +5887,24 @@ fn builtin_freq<'a>(
             };
             t.cols.get(ci).unwrap().share()
         }
-        _ => return Err(type_err("`freq` expects a list or table", span, alloc)),
+        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+        | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+        | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+        | Value::Record(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => return Err(type_err("`freq` expects a list or table", span, alloc)),
     };
 
     let total = series.len();
-    let mut positions: PMap<'a, ARc<'a, str>, usize> = PMap::new(alloc);
-    let mut counts: Scoped<'a, Vec<(Value<'a>, ARc<'a, str>, u64)>> = Scoped::new(Vec::new(), alloc);
-    for i in 0..total {
-        eval.charge(1, span)?;
-        let v = series.get(i).unwrap();
-        let mut key = Scoped::new(String::new(), alloc);
-        let _ = v.format_cell(&mut key);
-        if let Some(&pos) = positions.get(key.as_str()) {
-            let entry = &mut counts[pos];
-            entry.2 = entry.2.saturating_add(1);
-        } else {
-            let key = Rc::from_str_in(key.as_str(), alloc);
-            positions.insert(key.share(), counts.len());
-            counts.push((v.share(), key, 1));
-        }
+    let entries = count_values(eval, &Value::List(series), span)?;
+    let mut counts = Scoped::new(Vec::new(), alloc);
+    for (index, entry) in entries.iter().enumerate() {
+        let mut label = Scoped::new(String::new(), alloc);
+        let _ = entry.value.format_cell(&mut label);
+        counts.push((index, label, entry.count));
     }
-    counts.sort_unstable_by(|a, b| b.2.cmp(&a.2).then_with(|| a.1.as_ref().cmp(b.1.as_ref())));
+    // Display text only breaks frequency ties. Distinct values can render identically.
+    counts.sort_unstable_by(|a, b| {
+        b.2.cmp(&a.2).then_with(|| a.1.as_str().cmp(b.1.as_str())).then_with(|| a.0.cmp(&b.0))
+    });
 
     let mut cols = PVec::new(alloc);
     cols.push(Rc::from_str_in("value", alloc));
@@ -5779,9 +5914,9 @@ fn builtin_freq<'a>(
     table.set_col_display("pct", crate::value::ColDisplay::Percent);
     table.initial_sort = Some((1, true));
     let denom = total.max(1) as f64;
-    for (v, _, cnt) in counts.iter() {
+    for (index, _, cnt) in counts.iter() {
         let pct = (*cnt as f64 * 100.0) / denom;
-        let row = [v.share(), Value::Int(*cnt as i64), Value::Float(pct)];
+        let row = [entries[*index].value.share(), Value::Int(*cnt), Value::Float(pct)];
         table.push_row_values(&row);
     }
     Ok(Value::Table(table))
@@ -5802,10 +5937,7 @@ fn builtin_find<'a>(
         needle.is_empty() || str_to_lowercase(hay, alloc).as_str().contains(needle)
     };
     let input = if matches!(input, Value::Nothing) {
-        eval.state()
-            .get_var("_")
-            .map(|s| s.value.share())
-            .unwrap_or(Value::Nothing)
+        previous_output(eval, span)?.unwrap_or(Value::Nothing)
     } else {
         input
     };
@@ -5869,7 +6001,10 @@ fn builtin_find<'a>(
             }
             Ok(Value::List(out))
         }
-        _ => Err(type_err("`find` expects a table, list, record, or string", span, alloc)),
+        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+        | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+        | Value::Range(_) | Value::Binary(_) | Value::Output(_) | Value::Closure(_)
+        | Value::CellPath(_) | Value::Error(_) => Err(type_err("`find` expects a table, list, record, or string", span, alloc)),
     }
 }
 
@@ -5884,8 +6019,8 @@ fn builtin_schema<'a>(
         first.share()
     } else if !matches!(input, Value::Nothing) {
         input
-    } else if let Some(slot) = eval.state().get_var("_") {
-        slot.value.share()
+    } else if let Some(value) = previous_output(eval, span)? {
+        value
     } else {
         return Err(Control::Error(ShellError::new(
             ErrorKind::Undefined,
@@ -5917,19 +6052,20 @@ fn builtin_print<'a>(
     args: EvalArgs<'a>,
     input: Value<'a>,
 ) -> Result<Value<'a>, Control<'a>> using alloc: Alloc<'a> {
-    let no_newline = args.has_flag("no-newline", "n");
-    let mut text = Scoped::new(String::new(), alloc);
-    if args.pos.is_empty() {
-        let _ = input.format_cell(&mut text);
-    } else {
-        for (i, (v, _)) in args.pos.iter().enumerate() {
-            if i > 0 {
-                text.push(' ');
+    eval.emit_stream(|| {
+        let mut text = Scoped::new(String::new(), alloc);
+        if args.pos.is_empty() {
+            input.format_cell(&mut text).expect("writing to a string");
+        } else {
+            for (i, (v, _)) in args.pos.iter().enumerate() {
+                if i > 0 {
+                    with alloc = alloc { text.push(' '); }
+                }
+                v.format_cell(&mut text).expect("writing to a string");
             }
-            let _ = v.format_cell(&mut text);
         }
-    }
-    eval.emit_stream(StreamChunk::Text { text, newline: !no_newline })?;
+        StreamChunk::Text { text, newline: !args.has_flag("no-newline", "n") }
+    })?;
     Ok(Value::Nothing)
 }
 
@@ -6030,7 +6166,9 @@ fn builtin_fork<'a>(
     let ans = eval.request(Request::ForkSession { label }, span)?;
     match ans {
         Answer::Forked(branch) => Ok(Value::string(branch.as_str(), alloc)),
-        _ => Err(Control::Error(ShellError::new(
+        Answer::DirEntries(_) | Answer::Stat(_) | Answer::FileBytes(_) | Answer::Ok
+        | Answer::ChangedDir(_) | Answer::FoundPath(_) | Answer::Now(_) | Answer::Sys(_)
+        | Answer::Processes(_) | Answer::External(_) | Answer::Rust(_) | Answer::Err(_) => Err(Control::Error(ShellError::new(
             ErrorKind::Io,
             span,
             "unexpected host answer for `fork`",

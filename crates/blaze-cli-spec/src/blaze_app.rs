@@ -3888,20 +3888,24 @@ mod tests {
 
     #[test]
     fn run_accepts_live_and_hot_flags_and_other_commands_refuse_them() {
-        let alloc = blaze_own::Alloc::global();
+        let alloc = blaze_own::testing::heap().alloc();
         match parse_in(&BLAZE_APP, &["run", "--live", "--", "--flag"], alloc) {
             Ok(ParseOutcome::Matched(m)) => {
                 assert!(m.flag("live"));
                 assert!(!m.flag("hot"));
                 assert_eq!(m.passthrough(), ["--flag"]);
             }
-            other => panic!("expected matched `run --live`, got {other:?}"),
+            other @ (Ok(ParseOutcome::Help { .. } | ParseOutcome::Version { .. }) | Err(_)) => {
+                panic!("expected matched `run --live`, got {other:?}")
+            }
         }
         match parse_in(&BLAZE_APP, &["run", "--hot"], alloc) {
             Ok(ParseOutcome::Matched(m)) => {
                 assert!(m.flag("hot"));
             }
-            other => panic!("expected matched `run --hot`, got {other:?}"),
+            other @ (Ok(ParseOutcome::Help { .. } | ParseOutcome::Version { .. }) | Err(_)) => {
+                panic!("expected matched `run --hot`, got {other:?}")
+            }
         }
         assert!(parse_in(&BLAZE_APP, &["check", "--live"], alloc).is_err());
         assert!(parse_in(&BLAZE_APP, &["test", "--live"], alloc).is_err());

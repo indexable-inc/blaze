@@ -49,7 +49,7 @@ use crate::runs::{
     analyze_ab_table, detect_changepoints_table, parse_kpis_table, parse_run_last_table,
     parse_run_spans_table, rank_bottlenecks_table,
 };
-use crate::syntax::{Tok, TokKind, tokenize};
+use crate::syntax::{Tok, TokKind, TokenIter, tokenize};
 
 /// Magic header for versioned `.blzrepl` persistent session snapshots.
 pub const SNAPSHOT_MAGIC: &str = "BLZREPL1";
@@ -420,13 +420,17 @@ impl PipelineValue {
             Self::List(items) => items.iter().all(Self::is_persistent),
             Self::Record { fields, .. } => fields.iter().all(|f| f.value.is_persistent()),
             Self::Closure(cl) => cl.captures.iter().all(|c| c.value.is_persistent()),
+            // JSON has no non-finite numbers. Skip the whole binding and count it
+            // in SnapshotSaveStats instead of restoring a fabricated zero.
+            Self::Float(n) => n.is_finite(),
+            Self::Table(table) => table.rows.iter().all(|row| {
+                row.iter().all(|cell| !matches!(cell, CellValue::Float(n) if !n.is_finite()))
+            }),
             Self::Null
             | Self::Bool(_)
             | Self::Int(_)
-            | Self::Float(_)
             | Self::Text(_)
-            | Self::CrateSet(_)
-            | Self::Table(_) => true,
+            | Self::CrateSet(_) => true,
         }
     }
 
@@ -532,6 +536,128 @@ impl<'a> DropWith<Alloc<'a>> for PipelineBinding {
     }
 }
 
+const MAX_PIPELINE_BINDINGS: usize = 1024;
+// Leave room for the snapshot envelope, including a full-width turn and fingerprint.
+const MAX_PIPELINE_BYTES: usize = crate::MAX_SESSION_FRAME_BYTES - 256;
+const MAX_PIPELINE_DEPTH: usize = 24;
+
+fn charge_bytes(remaining: &mut usize, bytes: usize) -> bool {
+    if bytes > *remaining {
+        return false;
+    }
+    *remaining -= bytes;
+    true
+}
+
+// Account for JSON escaping before a persistent binding can make the session
+// too large to reload. Ordinary UTF-8 occupies exactly its original byte length.
+fn charge_text(s: &str, remaining: &mut usize) -> bool {
+    if !charge_bytes(remaining, s.len()) {
+        return false;
+    }
+    for b in s.bytes() {
+        let extra = match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 8 | 12 => 1,
+            0..=31 => 5,
+            _ => 0,
+        };
+        if !charge_bytes(remaining, extra) {
+            return false;
+        }
+    }
+    true
+}
+
+fn charge_strings(items: &[CompactString], remaining: &mut usize) -> bool {
+    items.iter().all(|s| {
+        charge_bytes(remaining, core::mem::size_of::<CompactString>())
+            && charge_text(s.as_str(), remaining)
+    })
+}
+
+// Count owned payloads, including captures and tables, before retaining a new binding.
+// The depth bound also applies across turns, where shallow syntax can wrap an old value.
+fn charge_value(
+    value: &PipelineValue,
+    depth: usize,
+    remaining: &mut usize,
+    catalog: &WorkspaceCatalog,
+) -> bool using alloc: Alloc<'_> {
+    if depth >= MAX_PIPELINE_DEPTH || !charge_bytes(remaining, core::mem::size_of::<PipelineValue>().max(96)) {
+        return false;
+    }
+    match value {
+        PipelineValue::Null | PipelineValue::Bool(_) | PipelineValue::Int(_) | PipelineValue::Float(_) => true,
+        PipelineValue::Text(s) => charge_text(s.as_str(), remaining),
+        PipelineValue::List(items) => items.iter().all(|v| charge_value(v, depth + 1, remaining, catalog)),
+        PipelineValue::Record { type_tag, fields } => {
+            let mut keys = BTreeSet::new();
+            let valid = type_tag.as_ref().is_none_or(|tag| charge_text(tag.as_str(), remaining))
+                && fields.iter().all(|f| {
+                    charge_bytes(remaining, 24) && charge_text(f.key.as_str(), remaining)
+                        && keys.insert(f.key.as_str())
+                        && charge_value(&f.value, depth + 1, remaining, catalog)
+                });
+            keys.free();
+            valid
+        }
+        PipelineValue::CrateSet(cs) => cs.indices().iter().all(|&idx| {
+            catalog.get(idx).is_some_and(|krate| {
+                charge_bytes(remaining, 8) && charge_text(krate.name.as_str(), remaining)
+            })
+        }),
+        PipelineValue::Table(tb) => {
+            // TAB and JSON materialize each column name once per row map.
+            let keys = tb.columns.iter().fold(0usize, |n, col| n.saturating_add(col.len()));
+            let mut names = BTreeSet::new();
+            let valid = charge_bytes(remaining, keys.saturating_mul(tb.rows.len()))
+                && charge_strings(tb.columns.as_slice(), remaining)
+                && tb.columns.iter().all(|col| names.insert(col.as_str()))
+                && charge_strings(tb.plan_steps.as_slice(), remaining)
+                && tb.tty_view.as_ref().is_none_or(|s| charge_text(s.as_str(), remaining))
+                && tb.rows.iter().all(|row| {
+                    row.len() == tb.columns.len()
+                        && charge_bytes(remaining, core::mem::size_of::<CompactVec<CellValue>>())
+                        && charge_bytes(remaining, row.len().saturating_mul(core::mem::size_of::<CellValue>().max(32)))
+                        && row.iter().all(|cell| match cell {
+                            CellValue::Null | CellValue::Bool(_) | CellValue::Int(_) | CellValue::Float(_) => true,
+                            CellValue::Text(s) => charge_text(s.as_str(), remaining),
+                            CellValue::List(items) => charge_strings(items.as_slice(), remaining),
+                        })
+                });
+            names.free();
+            valid
+        }
+        PipelineValue::Closure(cl) => {
+            charge_text(cl.body_src.as_str(), remaining)
+                && charge_strings(cl.params.as_slice(), remaining)
+                && charge_strings(cl.using_caps.as_slice(), remaining)
+                && cl.compiled.as_ref().is_none_or(|c| {
+                    charge_bytes(remaining, 192) && charge_bytes(remaining, c.env_bytes.len().saturating_mul(2))
+                        && charge_strings(c.using_caps.as_slice(), remaining)
+                })
+                && cl.captures.iter().all(|cap| {
+                    charge_bytes(remaining, 24) && charge_text(cap.name.as_str(), remaining)
+                        && charge_value(&cap.value, depth + 1, remaining, catalog)
+                })
+        }
+        PipelineValue::EphemeralHandle { kind, label } => {
+            charge_bytes(remaining, kind.len()) && charge_bytes(remaining, label.len())
+        }
+    }
+}
+
+fn charge_binding(
+    name: &str,
+    value: &PipelineValue,
+    remaining: &mut usize,
+    catalog: &WorkspaceCatalog,
+) -> bool using alloc: Alloc<'_> {
+    charge_bytes(remaining, 24)
+        && charge_text(name, remaining)
+        && charge_value(value, 0, remaining, catalog)
+}
+
 /// Stateful cross-turn bindings for relational REPL pipelines (zero stored allocator).
 #[blaze::linear]
 pub struct PipelineEnv {
@@ -539,6 +665,13 @@ pub struct PipelineEnv {
 }
 
 impl PipelineEnv {
+    fn fits_binding(&self, name: &str, value: &PipelineValue, catalog: &WorkspaceCatalog) -> bool using alloc: Alloc<'_> {
+        let mut remaining = MAX_PIPELINE_BYTES;
+        charge_binding(name, value, &mut remaining, catalog) && self.bindings.iter().all(|b| {
+            b.name.as_str() == name || charge_binding(b.name.as_str(), &b.value, &mut remaining, catalog)
+        })
+    }
+
     pub const fn new() -> Self {
         Self { bindings: CompactVec::new() }
     }
@@ -681,58 +814,40 @@ pub fn is_pipeline_snippet(
     raw: &str,
     env: &PipelineEnv,
 ) -> bool using alloc: Alloc<'_> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || (trimmed.starts_with(':') && !trimmed.starts_with("::")) {
-        return false;
-    }
-    let toks = tokenize(trimmed);
-    if toks.is_empty() {
-        toks.free();
-        return false;
-    }
-    let result = is_pipeline_tokens(toks.as_slice(), env);
-    toks.free();
-    result
-}
-
-fn is_pipeline_tokens(toks: &[Tok<'_>], env: &PipelineEnv) -> bool {
-    let first = toks[0];
-    if first.kind == TokKind::Ident {
-        if matches!(first.text, "crates" | "edges" | "fixpoint" | "reachable_from") {
-            return true;
+    // Detection runs before staging limits. Inspect only the prefix and keep
+    // malformed nested `let` chains off both the stack and the heap.
+    let mut toks = TokenIter::new(raw);
+    let mut rhs = false;
+    while let Some(first) = toks.next() {
+        if rhs && first.kind == TokKind::Punct {
+            return first.text == "|" || (first.text == "." && toks.next().is_some_and(|t| t.text == "{"));
         }
-        if matches!(first.text, "store" | "runs")
-            && toks.get(1).is_some_and(|t| t.kind == TokKind::Punct && t.text == ".")
-        {
-            return true;
-        }
-        if first.text == "let" {
-            // `let <name> = <rhs>` where `<rhs>` starts with a pipeline root, `.{`, `|`, or
-            // `BuildSpec`/`TestSpec`/`CheckSpec` or an existing pipeline variable.
-            if let Some(eq_pos) = toks.iter().position(|t| t.kind == TokKind::Punct && t.text == "=")
-                && eq_pos + 1 < toks.len()
-            {
-                let rhs = &toks[eq_pos + 1..];
-                if rhs[0].kind == TokKind::Punct && rhs[0].text == "." && rhs.get(1).is_some_and(|t| t.text == "{") {
-                    return true;
-                }
-                if rhs[0].kind == TokKind::Punct && rhs[0].text == "|" {
-                    return true;
-                }
-                if rhs[0].kind == TokKind::Ident
-                    && matches!(rhs[0].text, "BuildSpec" | "TestSpec" | "CheckSpec")
-                {
-                    return true;
-                }
-                return is_pipeline_tokens(rhs, env);
-            }
+        if first.kind != TokKind::Ident {
             return false;
         }
-        if env.get(first.text).is_some() {
-            return true;
+        if first.text != "let" {
+            return matches!(first.text, "crates" | "edges" | "fixpoint" | "reachable_from")
+                || (rhs && matches!(first.text, "BuildSpec" | "TestSpec" | "CheckSpec"))
+                || (matches!(first.text, "store" | "runs")
+                    && toks.next().is_some_and(|t| t.kind == TokKind::Punct && t.text == "."))
+                || env.get(first.text).is_some();
         }
+        if !toks.any(|t| t.kind == TokKind::Punct && t.text == "=") {
+            return false;
+        }
+        rhs = true;
     }
     false
+}
+
+fn pipeline_tokens<'s>(
+    src: &'s str,
+) -> Result<CompactVec<Tok<'s>>, PipelineError> using alloc: Alloc<'_> {
+    const MAX_TOKENS: usize = 65_536;
+    if src.len() > MAX_TOKENS && TokenIter::new(src).nth(MAX_TOKENS).is_some() {
+        return Err(PipelineError::new_in("pipeline token limit exceeded"));
+    }
+    Ok(tokenize(src))
 }
 
 // ---------------------------------------------------------------------------
@@ -803,8 +918,11 @@ pub fn eval_pipeline<H: PipelineHost>(
     host: &mut H,
     format: OutputFormat,
 ) -> Result<PipelineOutcome, PipelineError> using alloc: Alloc<'_> {
+    if raw.len() > crate::MAX_SESSION_FRAME_BYTES {
+        return Err(PipelineError::new_in("pipeline source size limit exceeded"));
+    }
     let trimmed = raw.trim().trim_end_matches(';').trim();
-    let toks = tokenize(trimmed);
+    let toks = pipeline_tokens(trimmed)?;
     if toks.is_empty() {
         toks.free();
         return Ok(PipelineOutcome {
@@ -836,6 +954,12 @@ pub fn eval_pipeline<H: PipelineHost>(
         None
     };
 
+    if let Some(name) = bind_name {
+        if env.len() >= MAX_PIPELINE_BINDINGS && env.get(name).is_none() {
+            toks.free();
+            return Err(PipelineError::new_in("pipeline binding count limit exceeded"));
+        }
+    }
     let mut action_log: CompactVec<ActionLogRow> = CompactVec::new();
     let mut all_actions_ok = true;
     let mut actions_dispatched: u32 = 0;
@@ -851,13 +975,15 @@ pub fn eval_pipeline<H: PipelineHost>(
         actions_dispatched: &mut actions_dispatched,
         in_pure_callback: false,
         short_circuit_skip: false,
+        depth: 0,
+        remaining: 64 * 1024 * 1024,
     };
 
     let val_res = eval_expr(&mut parser, &mut ctx);
     ctx.locals.drop_with_alloc_elems(alloc);
 
     let trailing = parser.peek();
-    let bind_owned = bind_name.map(|s| CompactString::from_str(s));
+    let bind_owned = bind_name.filter(|_| all_actions_ok).map(|s| CompactString::from_str(s));
     toks.free();
 
     let val = match val_res {
@@ -877,6 +1003,15 @@ pub fn eval_pipeline<H: PipelineHost>(
         bind_owned.drop_with(alloc);
         action_log.drop_with_alloc_elems(alloc);
         return Err(PipelineError { message: msg });
+    }
+
+    if let Some(name) = bind_name.filter(|_| all_actions_ok) {
+        if !env.fits_binding(name, &val, catalog) {
+            val.free();
+            bind_owned.drop_with(alloc);
+            action_log.drop_with_alloc_elems(alloc);
+            return Err(PipelineError::new_in("pipeline binding size or depth limit exceeded"));
+        }
     }
 
     let rendered = if !action_log.is_empty() {
@@ -1102,6 +1237,8 @@ struct EvalCtx<'a, H: PipelineHost> {
     actions_dispatched: &'a mut u32,
     in_pure_callback: bool,
     short_circuit_skip: bool,
+    depth: usize,
+    remaining: usize,
 }
 
 impl<H: PipelineHost> EvalCtx<'_, H> {
@@ -1123,6 +1260,15 @@ impl<H: PipelineHost> EvalCtx<'_, H> {
         );
     }
 
+    // Captures are immutable across every invocation of one predicate or step.
+    fn push_captures(&mut self, cl: &PersistedClosure) -> usize using alloc: Alloc<'_> {
+        let base = self.locals.len();
+        for cap in cl.captures.iter() {
+            self.push_local(cap.name.as_str(), LocalValue::Pipeline(cap.value.clone_in()));
+        }
+        base
+    }
+
     fn pop_locals(&mut self, target_len: usize) using alloc: Alloc<'_> {
         while self.locals.len() > target_len {
             if let Some(b) = self.locals.pop() {
@@ -1137,7 +1283,20 @@ fn eval_expr<H: PipelineHost>(
     p: &mut Parser<'_, '_>,
     ctx: &mut EvalCtx<'_, H>,
 ) -> Result<PipelineValue, PipelineError> using alloc: Alloc<'_> {
-    eval_or(p, ctx)
+    // Callbacks re-enter through this same context, even for a fresh parser.
+    if ctx.depth >= MAX_PIPELINE_DEPTH {
+        return Err(PipelineError::new_in("pipeline expression depth limit exceeded"));
+    }
+    ctx.depth += 1;
+    let result = eval_or(p, ctx);
+    ctx.depth -= 1;
+    let value = result?;
+    // Charge each child before its parent can retain it in a list, record or argument list.
+    if !charge_value(&value, 0, &mut ctx.remaining, ctx.catalog) {
+        value.free();
+        return Err(PipelineError::new_in("invalid pipeline value or evaluation size or depth limit exceeded"));
+    }
+    Ok(value)
 }
 
 fn eval_or<H: PipelineHost>(
@@ -1244,7 +1403,7 @@ fn eval_cmp<H: PipelineHost>(
             let _ = p.bump();
             t.text
         }
-        _ => return Ok(lhs),
+        Some(_) | None => return Ok(lhs),
     };
     let rhs = match eval_unary(p, ctx) {
         Ok(v) => v,
@@ -1263,32 +1422,42 @@ fn eval_unary<H: PipelineHost>(
     p: &mut Parser<'_, '_>,
     ctx: &mut EvalCtx<'_, H>,
 ) -> Result<PipelineValue, PipelineError> using alloc: Alloc<'_> {
-    if p.eat_punct("!") {
-        let v = eval_unary(p, ctx)?;
-        let b = match as_bool(&v) {
-            Ok(b) => b,
-            Err(e) => {
-                v.free();
-                return Err(e);
+    let start = p.pos;
+    while p.eat_punct("!") || p.eat_punct("-") {}
+    let mut end = p.pos;
+    // The magnitude of i64::MIN is the one decimal integer that only fits
+    // when paired with its innermost minus. Outer negations remain checked.
+    let min_literal = end > start && p.toks[end - 1].text == "-"
+        && p.peek().is_some_and(|tok| {
+            tok.kind == TokKind::Literal
+                && tok.text.bytes().filter(|&b| b != b'_').skip_while(|&b| b == b'0')
+                    .eq("9223372036854775808".bytes())
+        });
+    let mut value = if min_literal {
+        end -= 1;
+        let _ = p.bump();
+        PipelineValue::Int(i64::MIN)
+    } else {
+        eval_postfix(p, ctx)?
+    };
+    for op in p.toks[start..end].iter().rev() {
+        let result = if op.text == "!" {
+            as_bool(&value).map(|b| PipelineValue::Bool(!b))
+        } else {
+            match &value {
+                PipelineValue::Int(n) => n.checked_neg().map(PipelineValue::Int)
+                    .ok_or_else(|| PipelineError::new_in("integer negation overflows i64")),
+                PipelineValue::Float(f) => Ok(PipelineValue::Float(-*f)),
+                PipelineValue::Null | PipelineValue::Bool(_) | PipelineValue::Text(_)
+                | PipelineValue::List(_) | PipelineValue::Record { .. } | PipelineValue::CrateSet(_)
+                | PipelineValue::Table(_) | PipelineValue::Closure(_) | PipelineValue::EphemeralHandle { .. }
+                    => Err(PipelineError::new_in("unary `-` requires Int or Float")),
             }
         };
-        v.free();
-        return Ok(PipelineValue::Bool(!b));
+        value.free();
+        value = result?;
     }
-    if p.eat_punct("-") {
-        let v = eval_unary(p, ctx)?;
-        let out = match &v {
-            PipelineValue::Int(n) => Ok(PipelineValue::Int(n.saturating_neg())),
-            PipelineValue::Float(f) => Ok(PipelineValue::Float(-*f)),
-            PipelineValue::Null | PipelineValue::Bool(_) | PipelineValue::Text(_)
-            | PipelineValue::List(_) | PipelineValue::Record { .. } | PipelineValue::CrateSet(_)
-            | PipelineValue::Table(_) | PipelineValue::Closure(_) | PipelineValue::EphemeralHandle { .. }
-                => Err(PipelineError::new_in("unary `-` requires Int or Float")),
-        };
-        v.free();
-        return out;
-    }
-    eval_postfix(p, ctx)
+    Ok(value)
 }
 
 fn eval_postfix<H: PipelineHost>(
@@ -1297,10 +1466,10 @@ fn eval_postfix<H: PipelineHost>(
 ) -> Result<PipelineValue, PipelineError> using alloc: Alloc<'_> {
     // Special case: field/method access directly on a local CrateIdx or TableRow (`c.is_proc_macro`,
     // `c.name.starts_with("blaze-")`, `a.depends_on(b)`).
-    if let Some(tok) = p.peek()
-        && tok.kind == TokKind::Ident
-        && p.peek_at(1).is_some_and(|n| n.kind == TokKind::Punct && n.text == ".")
-    {
+    if let Some(tok) = p.peek().filter(|t| {
+        t.kind == TokKind::Ident
+            && p.peek_at(1).is_some_and(|n| n.kind == TokKind::Punct && n.text == ".")
+    }) {
         if let Some(local) = ctx.lookup_local(tok.text) {
             match local {
                 LocalValue::CrateIdx(idx) => {
@@ -1429,10 +1598,10 @@ fn eval_primary<H: PipelineHost>(
     if tok.kind == TokKind::Literal {
         let _ = p.bump();
         if tok.text.starts_with('"') {
-            return Ok(PipelineValue::Text(unescape_str_literal(tok.text)));
+            return unescape_str_literal(tok.text).map(PipelineValue::Text);
         }
         let clean = tok.text;
-        if clean.contains('.') {
+        if clean.contains('.') || clean.contains('e') || clean.contains('E') {
             if let Some(f) = parse_f64_literal(clean) {
                 return Ok(PipelineValue::Float(f));
             }
@@ -1553,9 +1722,17 @@ fn eval_primary<H: PipelineHost>(
                 return Ok(PipelineValue::Text(CompactString::from_str(tok.text)));
             }
             other => {
+                let mut remaining = ctx.remaining;
                 if let Some(local) = ctx.lookup_local(other) {
                     match local {
-                        LocalValue::Pipeline(v) => return Ok(v.clone_in()),
+                        LocalValue::Pipeline(v) => {
+                            if !charge_value(v, 0, &mut remaining, ctx.catalog) {
+                                return Err(PipelineError::new_in("pipeline local copy limit exceeded"));
+                            }
+                            let copy = v.clone_in();
+                            ctx.remaining = remaining;
+                            return Ok(copy);
+                        }
                         LocalValue::CrateIdx(idx) => {
                             let name = ctx
                                 .catalog
@@ -1571,6 +1748,9 @@ fn eval_primary<H: PipelineHost>(
                     }
                 }
                 if let Some(v) = ctx.env.get(other) {
+                    if !charge_value(v, 0, &mut ctx.remaining, ctx.catalog) {
+                        return Err(PipelineError::new_in("pipeline binding copy limit exceeded"));
+                    }
                     return Ok(v.clone_in());
                 }
                 let mut msg = CompactString::from_str("unknown identifier `");
@@ -1726,7 +1906,7 @@ fn parse_record_body<H: PipelineHost>(
 
 fn parse_closure_literal<H: PipelineHost>(
     p: &mut Parser<'_, '_>,
-    ctx: &EvalCtx<'_, H>,
+    ctx: &mut EvalCtx<'_, H>,
 ) -> Result<PipelineValue, PipelineError> using alloc: Alloc<'_> {
     p.expect_delim("|")?;
     let mut params = CompactVec::new();
@@ -1749,6 +1929,7 @@ fn parse_closure_literal<H: PipelineHost>(
         params.drop_with_alloc_elems(alloc);
         return Err(PipelineError::new_in("expected closure body after `|...|`"));
     };
+    let start_tok = p.pos;
     let start_byte = first_tok.start;
     let mut end_byte = start_byte;
     let mut depth = 0usize;
@@ -1777,9 +1958,14 @@ fn parse_closure_literal<H: PipelineHost>(
         }
     }
     let body_slice = p.src.get(start_byte..end_byte).unwrap_or("").trim();
-    // Snapshot any persistent env bindings referenced by free variables in `body_slice`.
+    if body_slice.is_empty() {
+        params.drop_with_alloc_elems(alloc);
+        return Err(PipelineError::new_in("expected closure body after `|...|`"));
+    }
+    // Capture by value even for non-persistent bindings. Otherwise rebinding a
+    // non-finite value changes the closure and makes it appear serializable.
     let mut captures = CompactVec::new();
-    let body_toks = tokenize(body_slice);
+    let body_toks = &p.toks[start_tok..p.pos];
     let mut referenced = BTreeSet::new();
     for param in params.iter() {
         referenced.insert(param.as_str());
@@ -1788,21 +1974,25 @@ fn parse_closure_literal<H: PipelineHost>(
     for binding in ctx.env.bindings() {
         let _ = bindings.insert(binding.name.as_str(), &binding.value);
     }
-    for bt in body_toks.iter() {
-        if bt.kind == TokKind::Ident
-            && referenced.insert(bt.text)
-            && let Some(&ev) = bindings.get(bt.text)
-            && ev.is_persistent()
-        {
-            captures.push(CapturedBinding {
-                name: CompactString::from_str(bt.text),
-                value: ev.clone_in(),
-            });
+    for (i, bt) in body_toks.iter().enumerate() {
+        if bt.kind == TokKind::Ident && (i == 0 || body_toks[i - 1].text != ".") && referenced.insert(bt.text) {
+            if let Some(&ev) = bindings.get(bt.text) {
+                if !charge_value(ev, 1, &mut ctx.remaining, ctx.catalog) {
+                    bindings.free();
+                    referenced.free();
+                    params.drop_with_alloc_elems(alloc);
+                    captures.drop_with_alloc_elems(alloc);
+                    return Err(PipelineError::new_in("invalid capture or pipeline capture limit exceeded"));
+                }
+                captures.push(CapturedBinding {
+                    name: CompactString::from_str(bt.text),
+                    value: ev.clone_in(),
+                });
+            }
         }
     }
     bindings.free();
     referenced.free();
-    body_toks.free();
 
     Ok(PipelineValue::Closure(PersistedClosure {
         params,
@@ -1818,6 +2008,12 @@ fn eval_dot_step<H: PipelineHost>(
     p: &mut Parser<'_, '_>,
     ctx: &mut EvalCtx<'_, H>,
 ) -> Result<PipelineValue, PipelineError> using alloc: Alloc<'_> {
+    // Postfix chains stay in one eval_expr frame. Account for intermediate
+    // tables before another transform can copy their rows and plan history.
+    if !charge_value(&recv, 0, &mut ctx.remaining, ctx.catalog) {
+        recv.free();
+        return Err(PipelineError::new_in("pipeline intermediate value limit exceeded"));
+    }
     let _ = p.bump(); // '.'
     let Some(name_tok) = p.bump().filter(|t| t.kind == TokKind::Ident) else {
         recv.free();
@@ -2108,6 +2304,12 @@ fn eval_crate_set_method<H: PipelineHost>(
             };
             match git_ref {
                 Err(e) => Err(e),
+                Ok(_) if ctx.in_pure_callback => Err(PipelineError::new_in(
+                    "`.changed(...)` cannot read workspace changes inside a pure callback",
+                )),
+                Ok(_) if ctx.short_circuit_skip || !*ctx.all_actions_ok => {
+                    Ok(PipelineValue::CrateSet(cs.clone_in()))
+                }
                 Ok(ref_opt) => match ctx.host.changed_files(ref_opt) {
                     Ok(files) => {
                         let mut slices = CompactVec::with_capacity(files.len());
@@ -2296,6 +2498,9 @@ fn eval_store_usage_call<H: PipelineHost>(
     };
     args.drop_with_alloc_elems(alloc);
     let query = query_res?;
+    if ctx.short_circuit_skip || !*ctx.all_actions_ok {
+        return Ok(PipelineValue::Table(TableValue::new(CompactVec::new(), CompactVec::new())));
+    }
     ctx.host
         .store_usage(&query, ctx.format)
         .map(PipelineValue::Table)
@@ -2310,9 +2515,7 @@ fn decode_store_usage_query(
             "`store.usage(...)` expects an options record `.{ depth: 2, by: .Kind, top: 24 }`",
         ));
     };
-    if let Some(tag) = type_tag
-        && tag.as_str() != "StoreUsageQuery"
-    {
+    if type_tag.as_ref().is_some_and(|tag| tag.as_str() != "StoreUsageQuery") {
         return Err(PipelineError::new_in(
             "`store.usage(...)` expects an untagged record `.{ ... }` or `StoreUsageQuery { ... }`",
         ));
@@ -2321,7 +2524,7 @@ fn decode_store_usage_query(
     for f in fields.iter() {
         match f.key.as_str() {
             "depth" => {
-                if let PipelineValue::Int(n) = f.value && (0..=16).contains(&n) {
+                if let PipelineValue::Int(n @ 0..=16) = f.value {
                     query.depth = n as usize;
                 } else {
                     return Err(PipelineError::new_in(
@@ -2330,7 +2533,7 @@ fn decode_store_usage_query(
                 }
             }
             "top" => {
-                if let PipelineValue::Int(n) = f.value && (1..=256).contains(&n) {
+                if let PipelineValue::Int(n @ 1..=256) = f.value {
                     query.top = n as usize;
                 } else {
                     return Err(PipelineError::new_in(
@@ -2373,6 +2576,9 @@ fn eval_runs_method_call<H: PipelineHost>(
     }
     let args = parse_call_args(p, ctx)?;
     let res = match method {
+        "last" | "spans" | "kpis" if ctx.short_circuit_skip || !*ctx.all_actions_ok => {
+            Ok(PipelineValue::Table(TableValue::new(CompactVec::new(), CompactVec::new())))
+        }
         "last" => {
             if !args.is_empty() {
                 Err(PipelineError::new_in("`runs.last()` takes 0 arguments"))
@@ -2439,12 +2645,24 @@ fn eval_runs_method_call<H: PipelineHost>(
             } else {
                 match decode_ab_request(&args[0]) {
                     Err(e) => Err(e),
+                    Ok(req) if ctx.short_circuit_skip || !*ctx.all_actions_ok => {
+                        req.free();
+                        Ok(PipelineValue::Table(TableValue::new(CompactVec::new(), CompactVec::new())))
+                    }
                     Ok(req) => match ctx.host.run_ab(&req) {
                         Ok(obs) => {
-                            let tbl = analyze_ab_table(&req, obs.as_slice());
+                            let result = if obs.len() == req.pairs && obs.iter().enumerate().all(|(i, s)| {
+                                s.pair_index == i
+                                    && s.a_wall_ms.is_finite() && s.a_wall_ms >= 0.0
+                                    && s.b_wall_ms.is_finite() && s.b_wall_ms >= 0.0
+                            }) {
+                                Ok(PipelineValue::Table(analyze_ab_table(&req, obs.as_slice())))
+                            } else {
+                                Err(PipelineError::new_in("invalid or incomplete runs.ab observations"))
+                            };
                             obs.free();
                             req.free();
-                            Ok(PipelineValue::Table(tbl))
+                            result
                         }
                         Err(message) => {
                             req.free();
@@ -2475,9 +2693,7 @@ fn decode_ab_request(
             "`runs.ab(...)` expects an options record `.{ a: \"main\", b: \"HEAD\", cmd: \"...\", pairs: 6 }`",
         ));
     };
-    if let Some(tag) = type_tag
-        && tag.as_str() != "AbRequest"
-    {
+    if type_tag.as_ref().is_some_and(|tag| tag.as_str() != "AbRequest") {
         return Err(PipelineError::new_in(
             "`runs.ab(...)` expects an untagged record `.{ ... }` or `AbRequest { ... }`",
         ));
@@ -2491,43 +2707,39 @@ fn decode_ab_request(
     for f in fields.iter() {
         match f.key.as_str() {
             "a" => {
-                if let PipelineValue::Text(s) = &f.value && !s.is_empty() {
-                    rev_a = Some(s.as_str());
-                } else {
-                    return Err(PipelineError::new_in(
-                        "`runs.ab` `a` must be a non-empty revision string",
-                    ));
+                let invalid = || PipelineError::new_in("`runs.ab` `a` must be a non-empty revision string");
+                let PipelineValue::Text(s) = &f.value else { return Err(invalid()) };
+                if s.is_empty() {
+                    return Err(invalid());
                 }
+                rev_a = Some(s.as_str());
             }
             "b" => {
-                if let PipelineValue::Text(s) = &f.value && !s.is_empty() {
-                    rev_b = Some(s.as_str());
-                } else {
-                    return Err(PipelineError::new_in(
-                        "`runs.ab` `b` must be a non-empty revision string",
-                    ));
+                let invalid = || PipelineError::new_in("`runs.ab` `b` must be a non-empty revision string");
+                let PipelineValue::Text(s) = &f.value else { return Err(invalid()) };
+                if s.is_empty() {
+                    return Err(invalid());
                 }
+                rev_b = Some(s.as_str());
             }
             "cmd" => {
-                if let PipelineValue::Text(s) = &f.value && !s.is_empty() {
-                    cmd = Some(s.as_str());
-                } else {
-                    return Err(PipelineError::new_in(
-                        "`runs.ab` `cmd` must be a non-empty command string",
-                    ));
+                let invalid = || PipelineError::new_in("`runs.ab` `cmd` must be a non-empty command string");
+                let PipelineValue::Text(s) = &f.value else { return Err(invalid()) };
+                if s.is_empty() {
+                    return Err(invalid());
                 }
+                cmd = Some(s.as_str());
             }
             "pairs" => {
-                if let PipelineValue::Int(n) = f.value && n >= 1 && (n as usize) <= MAX_AB_PAIRS {
-                    pairs = n as usize;
-                } else {
-                    return Err(PipelineError::new_in(
-                        "`runs.ab` `pairs` must be an integer in 1..=64",
-                    ));
+                let invalid = || PipelineError::new_in("`runs.ab` `pairs` must be an integer in 1..=64");
+                let PipelineValue::Int(n) = f.value else { return Err(invalid()) };
+                pairs = usize::try_from(n).map_err(|_| invalid())?;
+                if !(1..=MAX_AB_PAIRS).contains(&pairs) {
+                    return Err(invalid());
                 }
             }
             "seed" => {
-                if let PipelineValue::Int(n) = f.value && n >= 0 {
+                if let PipelineValue::Int(n @ 0..) = f.value {
                     seed = n as u64;
                 } else {
                     return Err(PipelineError::new_in(
@@ -2622,14 +2834,12 @@ fn eval_fixpoint_call<H: PipelineHost>(
     }
 
     let catalog = ctx.catalog;
+    let outer = ctx.push_captures(cl);
     let res = fixpoint_crates(
         catalog,
         seed,
         |current| {
             let base = ctx.locals.len();
-            for cap in cl.captures.iter() {
-                ctx.push_local(cap.name.as_str(), LocalValue::Pipeline(cap.value.clone_in()));
-            }
             ctx.push_local(
                 cl.params[0].as_str(),
                 LocalValue::Pipeline(PipelineValue::CrateSet(current.clone_in())),
@@ -2648,7 +2858,7 @@ fn eval_fixpoint_call<H: PipelineHost>(
             }
         },
     );
-
+    ctx.pop_locals(outer);
     args.drop_with_alloc_elems(alloc);
     res.map(PipelineValue::CrateSet)
 }
@@ -2715,14 +2925,12 @@ fn eval_reachable_from_call<H: PipelineHost>(
                     "`reachable_from` edge closure must take 2 parameters (`|a, b| ...`)",
                 ))
             } else {
-                reachable_from_edge(
+                let outer = ctx.push_captures(cl);
+                let result = reachable_from_edge(
                     catalog,
                     &seed,
                     |a, b| {
                         let base = ctx.locals.len();
-                        for cap in cl.captures.iter() {
-                            ctx.push_local(cap.name.as_str(), LocalValue::Pipeline(cap.value.clone_in()));
-                        }
                         ctx.push_local(cl.params[0].as_str(), LocalValue::CrateIdx(a));
                         ctx.push_local(cl.params[1].as_str(), LocalValue::CrateIdx(b));
                         let val = eval_snippet_expr(cl.body_src.as_str(), ctx);
@@ -2732,7 +2940,9 @@ fn eval_reachable_from_call<H: PipelineHost>(
                         v.free();
                         keep
                     },
-                )
+                );
+                ctx.pop_locals(outer);
+                result
             }
         }
         PipelineValue::Null | PipelineValue::Bool(_) | PipelineValue::Int(_) | PipelineValue::Float(_)
@@ -2757,12 +2967,10 @@ fn eval_crate_where<H: PipelineHost>(
     }
     let param = cl.params[0].as_str();
     let body = cl.body_src.as_str();
+    let outer = ctx.push_captures(cl);
     let mut kept = CompactVec::new();
     for &idx in cs.indices() {
         let base = ctx.locals.len();
-        for cap in cl.captures.iter() {
-            ctx.push_local(cap.name.as_str(), LocalValue::Pipeline(cap.value.clone_in()));
-        }
         ctx.push_local(param, LocalValue::CrateIdx(idx));
         let res = eval_snippet_expr(body, ctx);
         ctx.pop_locals(base);
@@ -2770,6 +2978,7 @@ fn eval_crate_where<H: PipelineHost>(
             Ok(v) => v,
             Err(e) => {
                 kept.free();
+                ctx.pop_locals(outer);
                 return Err(e);
             }
         };
@@ -2778,6 +2987,7 @@ fn eval_crate_where<H: PipelineHost>(
             Err(e) => {
                 v.free();
                 kept.free();
+                ctx.pop_locals(outer);
                 return Err(e);
             }
         };
@@ -2786,6 +2996,7 @@ fn eval_crate_where<H: PipelineHost>(
             kept.push(idx);
         }
     }
+    ctx.pop_locals(outer);
     Ok(CrateSet::from_indices_topo(ctx.catalog, kept))
 }
 
@@ -2935,7 +3146,9 @@ fn eval_table_method<H: PipelineHost>(
                         step.free();
                         Ok(PipelineValue::Table(joined))
                     }
-                    None => Err(PipelineError::new_in("`join`: unknown join column name")),
+                    None => Err(PipelineError::new_in(
+                        "`join`: unknown join column name, ambiguous columns, malformed row, or output limit exceeded",
+                    )),
                 }
             } else {
                 Err(PipelineError::new_in(
@@ -3023,6 +3236,7 @@ fn eval_table_where<H: PipelineHost>(
     }
     let param = cl.params[0].as_str();
     let body = cl.body_src.as_str();
+    let outer = ctx.push_captures(cl);
 
     let mut columns = CompactVec::with_capacity(tb.columns.len());
     for c in tb.columns.iter() {
@@ -3040,9 +3254,6 @@ fn eval_table_where<H: PipelineHost>(
             rcells.push(cell.clone_in());
         }
         let base = ctx.locals.len();
-        for cap in cl.captures.iter() {
-            ctx.push_local(cap.name.as_str(), LocalValue::Pipeline(cap.value.clone_in()));
-        }
         ctx.push_local(param, LocalValue::TableRow { columns: rcols, cells: rcells });
         let res = eval_snippet_expr(body, ctx);
         ctx.pop_locals(base);
@@ -3050,6 +3261,7 @@ fn eval_table_where<H: PipelineHost>(
             Ok(v) => v,
             Err(e) => {
                 TableValue::new(columns, rows).free();
+                ctx.pop_locals(outer);
                 return Err(e);
             }
         };
@@ -3058,6 +3270,7 @@ fn eval_table_where<H: PipelineHost>(
             Err(e) => {
                 v.free();
                 TableValue::new(columns, rows).free();
+                ctx.pop_locals(outer);
                 return Err(e);
             }
         };
@@ -3071,6 +3284,7 @@ fn eval_table_where<H: PipelineHost>(
         }
     }
 
+    ctx.pop_locals(outer);
     let mut out = TableValue::new(columns, rows);
     out.copy_plan_from(tb);
     let mut step = CompactString::from_str("Filter(pure: ");
@@ -3085,7 +3299,10 @@ fn eval_snippet_expr<H: PipelineHost>(
     src: &str,
     ctx: &mut EvalCtx<'_, H>,
 ) -> Result<PipelineValue, PipelineError> using alloc: Alloc<'_> {
-    let toks = tokenize(src);
+    if ctx.depth >= MAX_PIPELINE_DEPTH || !charge_bytes(&mut ctx.remaining, src.len()) {
+        return Err(PipelineError::new_in("pipeline callback size or depth limit exceeded"));
+    }
+    let toks = pipeline_tokens(src)?;
     let mut p = Parser::new(src, toks.as_slice());
     let prev_pure = ctx.in_pure_callback;
     ctx.in_pure_callback = true;
@@ -3256,6 +3473,12 @@ fn dispatch_test_batch<H: PipelineHost>(
     Ok(())
 }
 
+fn worker_count(value: &PipelineValue) -> Result<u32, PipelineError> using alloc: Alloc<'_> {
+    let invalid = || PipelineError::new_in("`workers` must be an integer >= 1 within u32 range");
+    let PipelineValue::Int(n @ 1..) = value else { return Err(invalid()) };
+    u32::try_from(*n).map_err(|_| invalid())
+}
+
 fn build_spec_from_value<'a>(
     cs: &CrateSet,
     catalog: &WorkspaceCatalog,
@@ -3263,9 +3486,10 @@ fn build_spec_from_value<'a>(
 ) -> Result<BuildSpec<Alloc<'a>>, PipelineError> using alloc: Alloc<'a> {
     let mut spec = BuildSpec::default_in(alloc);
     for &idx in cs.indices() {
-        if let Some(krate) = catalog.get(idx) {
-            spec.packages.push(DataString::from_str_in(krate.name.as_str(), alloc));
-        }
+        let krate = catalog.get(idx).ok_or_else(|| {
+            PipelineError::new_in("stale CrateSet index outside the current workspace")
+        })?;
+        spec.packages.push(DataString::from_str_in(krate.name.as_str(), alloc));
     }
     let Some(val) = opt_rec else {
         return Ok(spec);
@@ -3275,9 +3499,7 @@ fn build_spec_from_value<'a>(
             "`.build(...)` expects a record `.{ emit: ..., profile: ... }` or `BuildSpec { ... }`",
         ));
     };
-    if let Some(tag) = type_tag
-        && tag.as_str() != "BuildSpec"
-    {
+    if type_tag.as_ref().is_some_and(|tag| tag.as_str() != "BuildSpec") {
         return Err(PipelineError::new_in(
             "`.build(...)` expects an untagged record `.{ ... }` or `BuildSpec { ... }`",
         ));
@@ -3362,11 +3584,7 @@ fn build_spec_from_value<'a>(
                 spec.allow_unsafe = b;
             }
             "workers" => {
-                if let PipelineValue::Int(n) = f.value && n >= 1 && n <= i64::from(u32::MAX) {
-                    spec.workers = Some(n as u32);
-                } else {
-                    return Err(PipelineError::new_in("`workers` must be an integer >= 1"));
-                }
+                spec.workers = Some(worker_count(&f.value)?);
             }
             "stats" => {
                 let PipelineValue::Bool(b) = f.value else {
@@ -3401,9 +3619,7 @@ fn decode_emit_from_pipeline_value(
         }
         PipelineValue::Record { type_tag, fields } => {
             let tag_is_standalone = type_tag.as_ref().is_some_and(|t| t.as_str() == "Standalone");
-            if let Some(tag) = type_tag
-                && !tag_is_standalone
-            {
+            if type_tag.is_some() && !tag_is_standalone {
                 return Err(PipelineError::new_in(
                     "invalid `emit` record tag (expected `Standalone { link: Full | Incremental }`)",
                 ));
@@ -3469,9 +3685,10 @@ fn build_test_spec_from_value<'a>(
 ) -> Result<TestSpec<Alloc<'a>>, PipelineError> using alloc: Alloc<'a> {
     let mut spec = TestSpec::default_in(alloc);
     for &idx in cs.indices() {
-        if let Some(krate) = catalog.get(idx) {
-            spec.packages.push(DataString::from_str_in(krate.name.as_str(), alloc));
-        }
+        let krate = catalog.get(idx).ok_or_else(|| {
+            PipelineError::new_in("stale CrateSet index outside the current workspace")
+        })?;
+        spec.packages.push(DataString::from_str_in(krate.name.as_str(), alloc));
     }
     let Some(val) = opt_rec else {
         return Ok(spec);
@@ -3481,9 +3698,7 @@ fn build_test_spec_from_value<'a>(
             "`.test(...)` expects a record `.{ filter: \"...\", workers: ... }` or `TestSpec { ... }`",
         ));
     };
-    if let Some(tag) = type_tag
-        && tag.as_str() != "TestSpec"
-    {
+    if type_tag.as_ref().is_some_and(|tag| tag.as_str() != "TestSpec") {
         return Err(PipelineError::new_in(
             "`.test(...)` expects an untagged record `.{ ... }` or `TestSpec { ... }`",
         ));
@@ -3500,11 +3715,7 @@ fn build_test_spec_from_value<'a>(
                 };
             }
             "workers" => {
-                if let PipelineValue::Int(n) = f.value && n >= 1 && n <= i64::from(u32::MAX) {
-                    spec.workers = Some(n as u32);
-                } else {
-                    return Err(PipelineError::new_in("`workers` must be an integer >= 1"));
-                }
+                spec.workers = Some(worker_count(&f.value)?);
             }
             "lib" => {
                 let PipelineValue::Bool(b) = f.value else {
@@ -3556,9 +3767,10 @@ fn build_check_spec_from_value<'a>(
 ) -> Result<CheckSpec<Alloc<'a>>, PipelineError> using alloc: Alloc<'a> {
     let mut spec = CheckSpec::default_in(alloc);
     for &idx in cs.indices() {
-        if let Some(krate) = catalog.get(idx) {
-            spec.packages.push(DataString::from_str_in(krate.name.as_str(), alloc));
-        }
+        let krate = catalog.get(idx).ok_or_else(|| {
+            PipelineError::new_in("stale CrateSet index outside the current workspace")
+        })?;
+        spec.packages.push(DataString::from_str_in(krate.name.as_str(), alloc));
     }
     let Some(val) = opt_rec else {
         return Ok(spec);
@@ -3566,9 +3778,7 @@ fn build_check_spec_from_value<'a>(
     let PipelineValue::Record { type_tag, fields } = val else {
         return Err(PipelineError::new_in("`.check(...)` expects a record `.{ ... }`"));
     };
-    if let Some(tag) = type_tag
-        && tag.as_str() != "CheckSpec"
-    {
+    if type_tag.as_ref().is_some_and(|tag| tag.as_str() != "CheckSpec") {
         return Err(PipelineError::new_in(
             "`.check(...)` expects an untagged record `.{ ... }` or `CheckSpec { ... }`",
         ));
@@ -3617,11 +3827,7 @@ fn build_check_spec_from_value<'a>(
                 spec.allow_unsafe = b;
             }
             "workers" => {
-                if let PipelineValue::Int(n) = f.value && n >= 1 && n <= i64::from(u32::MAX) {
-                    spec.workers = Some(n as u32);
-                } else {
-                    return Err(PipelineError::new_in("`workers` must be an integer >= 1"));
-                }
+                spec.workers = Some(worker_count(&f.value)?);
             }
             "stats" => {
                 let PipelineValue::Bool(b) = f.value else {
@@ -3675,6 +3881,7 @@ impl<'a> DropWith<Alloc<'a>> for RestoredSession {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SnapshotSaveStats {
     pub persisted_bindings: usize,
+    /// Whole bindings omitted because they cannot be restored, including stale or oversized values.
     pub skipped_ephemeral: usize,
 }
 
@@ -3706,11 +3913,19 @@ pub fn encode_session_snapshot_json(
     let mut persisted_bindings = 0usize;
     let mut skipped_ephemeral = 0usize;
     let mut binding_list = DataVec::new_in(alloc);
+    let mut remaining = MAX_PIPELINE_BYTES;
     for b in env.bindings() {
-        if !b.value.is_persistent() {
+        // Public PipelineEnv::set also accepts host values. Check depth before
+        // recursive persistence checks and commit the budget only on success.
+        let mut next = remaining;
+        if persisted_bindings >= MAX_PIPELINE_BINDINGS
+            || !charge_binding(b.name.as_str(), &b.value, &mut next, catalog)
+            || !b.value.is_persistent()
+        {
             skipped_ephemeral += 1;
             continue;
         }
+        remaining = next;
         let mut bm = Map::with_capacity_in(2, alloc);
         put_str(&mut bm, "name", b.name.as_str(), &alloc);
         bm.insert(
@@ -3736,6 +3951,9 @@ pub fn decode_session_snapshot_json(
     json: &str,
     catalog: &WorkspaceCatalog,
 ) -> Result<RestoredSession, PipelineError> using alloc: Alloc<'_> {
+    if json.len() > crate::MAX_SESSION_FRAME_BYTES {
+        return Err(PipelineError::new_in("session snapshot exceeds 4 MiB"));
+    }
     let val = read_in(json.as_bytes(), JsonLimits::SHIPPED, alloc).map_err(|_| {
         PipelineError::new_in("corrupt `.blzrepl` snapshot: invalid JSON syntax")
     })?;
@@ -3762,6 +3980,10 @@ pub fn decode_session_snapshot_json(
 
         let b_cursor = f.cursor("bindings")?;
         let items = b_cursor.list()?;
+        if items.len() > MAX_PIPELINE_BINDINGS {
+            return Err(b_cursor.invalid("bindings", &"too many pipeline bindings"));
+        }
+        let mut remaining = MAX_PIPELINE_BYTES;
         let mut env = PipelineEnv::new();
         let mut names = BTreeSet::new();
         for item_val in items.iter() {
@@ -3770,7 +3992,7 @@ pub fn decode_session_snapshot_json(
             let entry_res: Result<(), ShapeError<Alloc<'_>>> = ic.fields(|ef| {
                 let name = ef.cursor("name")?.text()?;
                 let vc = ef.cursor("value")?;
-                let pv = decode_pipeline_value(&vc, catalog)?;
+                let pv = decode_pipeline_value(&vc, catalog, 0)?;
                 if let Some((_, old_pv)) = replace_linear(&mut built_entry, Some((name, pv))) {
                     old_pv.free();
                 }
@@ -3779,6 +4001,12 @@ pub fn decode_session_snapshot_json(
             match entry_res {
                 Ok(()) => {
                     let (name, pv) = built_entry.expect("binding entry populated");
+                    if !charge_binding(name, &pv, &mut remaining, catalog) {
+                        pv.free();
+                        names.free();
+                        env.free();
+                        return Err(ic.invalid("bindings", &"pipeline value size or depth limit exceeded"));
+                    }
                     if !names.insert(name) {
                         pv.free();
                         names.free();
@@ -3855,7 +4083,7 @@ fn encode_pipeline_value<B: Allocator + Clone>(
             put_str(&mut m, "kind", "float", &alloc);
             m.insert(
                 DataString::from_str_in("v", alloc),
-                Value::Float(if n.is_finite() { *n } else { 0.0 }),
+                Value::Float(*n),
             );
         }
         PipelineValue::Text(s) => {
@@ -3891,9 +4119,8 @@ fn encode_pipeline_value<B: Allocator + Clone>(
             put_str(&mut m, "kind", "crate_set", &alloc);
             let mut names = DataVec::with_capacity_in(cs.len(), alloc.clone());
             for &idx in cs.indices() {
-                if let Some(krate) = catalog.get(idx) {
-                    names.push(Value::Text(DataString::from_str_in(krate.name.as_str(), alloc.clone())));
-                }
+                let krate = catalog.get(idx).expect("snapshot admission checked every crate index");
+                names.push(Value::Text(DataString::from_str_in(krate.name.as_str(), alloc.clone())));
             }
             m.insert(DataString::from_str_in("packages", alloc), Value::List(names));
         }
@@ -3968,7 +4195,11 @@ fn encode_pipeline_value<B: Allocator + Clone>(
 fn decode_pipeline_value<'a>(
     c: &Cursor<'_, '_, Alloc<'a>>,
     catalog: &WorkspaceCatalog,
+    depth: usize,
 ) -> Result<PipelineValue, ShapeError<Alloc<'a>>> using alloc: Alloc<'a> {
+    if depth >= MAX_PIPELINE_DEPTH {
+        return Err(c.invalid("bindings", &"pipeline value depth limit exceeded"));
+    }
     let mut built: Option<PipelineValue> = None;
     let res: Result<(), ShapeError<Alloc<'_>>> = c.fields(|f| {
         let val = match f.cursor("kind")?.one_of(&[
@@ -3996,7 +4227,7 @@ fn decode_pipeline_value<'a>(
                 let mut out = CompactVec::with_capacity(items.len());
                 for item in items {
                     let ic = Cursor::root(item, alloc);
-                    match decode_pipeline_value(&ic, catalog) {
+                    match decode_pipeline_value(&ic, catalog, depth + 1) {
                         Ok(v) => out.push(v),
                         Err(e) => {
                             out.drop_with_alloc_elems(alloc);
@@ -4018,7 +4249,7 @@ fn decode_pipeline_value<'a>(
                     let pair = ic.fields(|ff| {
                         let k = ff.cursor("k")?.text()?;
                         let vc = ff.cursor("v")?;
-                        let v = decode_pipeline_value(&vc, catalog)?;
+                        let v = decode_pipeline_value(&vc, catalog, depth + 1)?;
                         if let Some((_, old_v)) = replace_linear(&mut built_pair, Some((k, v))) {
                             old_v.free();
                         }
@@ -4064,12 +4295,24 @@ fn decode_pipeline_value<'a>(
                 }
                 let cs = CrateSet::from_names(catalog, refs.as_slice());
                 refs.free();
+                if cs.len() != pkgs.len() {
+                    cs.free();
+                    return Err(c.invalid("packages", &"unknown or duplicate crate in snapshot"));
+                }
                 PipelineValue::CrateSet(cs)
             }
             7 => {
                 // Validate and borrow all cursors BEFORE allocating linear columns/rows!
                 let cols_v: DataVec<DataString<Alloc<'_>>, Alloc<'_>> = f.take("columns")?;
                 let rows_v = f.cursor("rows")?.list()?;
+                let mut names = BTreeSet::new();
+                for col in cols_v.iter() {
+                    if !names.insert(col.as_str()) {
+                        names.free();
+                        return Err(c.invalid("table.columns", &"duplicate column name"));
+                    }
+                }
+                names.free();
                 let mut columns = CompactVec::with_capacity(cols_v.len());
                 for col in cols_v.iter() {
                     columns.push(CompactString::from_str(col.as_str()));
@@ -4126,7 +4369,7 @@ fn decode_pipeline_value<'a>(
                         let pair = ic.fields(|cf| {
                             let name: DataString<Alloc<'_>> = cf.take("name")?;
                             let vc = cf.cursor("value")?;
-                            let v = decode_pipeline_value(&vc, catalog)?;
+                            let v = decode_pipeline_value(&vc, catalog, depth + 1)?;
                             if let Some((_, old_v)) =
                                 replace_linear(&mut built_cap, Some((name, v)))
                             {
@@ -4351,39 +4594,31 @@ fn cmp_ord_op(ord: core::cmp::Ordering, op: &str) -> bool {
     }
 }
 
-fn parse_f64_literal(s: &str) -> Option<f64> {
-    let mut int_part = 0.0_f64;
-    let mut frac_part = 0.0_f64;
-    let mut frac_div = 1.0_f64;
-    let mut in_frac = false;
-    let mut has_digit = false;
-    for b in s.bytes() {
-        if b == b'_' {
-            continue;
+fn parse_f64_literal(s: &str) -> Option<f64> using alloc: Alloc<'_> {
+    let parsed = if s.contains('_') {
+        let mut clean = CompactString::new();
+        for ch in s.chars() {
+            if ch != '_' {
+                clean.push(ch);
+            }
         }
-        if b == b'.' && !in_frac {
-            in_frac = true;
-            continue;
-        }
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        has_digit = true;
-        let d = f64::from(b - b'0');
-        if in_frac {
-            frac_div *= 10.0;
-            frac_part += d / frac_div;
-        } else {
-            int_part = int_part * 10.0 + d;
-        }
+        let parsed = clean.as_str().parse::<f64>();
+        clean.free();
+        parsed
+    } else {
+        s.parse::<f64>()
+    };
+    match parsed {
+        Ok(value) if value.is_finite() => Some(value),
+        Ok(_) | Err(_) => None,
     }
-    has_digit.then_some(int_part + frac_part)
 }
 
 fn unescape_str_literal(
     lit: &str,
-) -> CompactString using alloc: Alloc<'_> {
-    let inner = lit.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(lit);
+) -> Result<CompactString, PipelineError> using alloc: Alloc<'_> {
+    let inner = lit.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+        .ok_or_else(|| PipelineError::new_in("unterminated string literal"))?;
     let mut out = CompactString::new();
     let mut chars = inner.chars();
     while let Some(c) = chars.next() {
@@ -4398,13 +4633,16 @@ fn unescape_str_literal(
                     out.push('\\');
                     out.push(other);
                 }
-                None => out.push('\\'),
+                None => {
+                    out.free();
+                    return Err(PipelineError::new_in("unterminated string literal"));
+                }
             }
         } else {
             out.push(c);
         }
     }
-    out
+    Ok(out)
 }
 
 fn put_str<B: Allocator + Clone>(map: &mut Map<B>, key: &str, val: &str, alloc: &B) {

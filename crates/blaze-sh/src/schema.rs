@@ -121,10 +121,10 @@ fn infer_schema<'a>(value: &Value<'a>) -> Value<'a> using alloc: Alloc<'a> {
             format_compact_value(scalar, 64, &mut val_preview);
             let _ = write!(Writer(&mut summary, alloc), "{} · {}", kind_str, val_preview.as_str());
             let mut pat = String::new();
-            if let Value::String(s) = scalar
-                && let Some(fmt) = detect_string_format(s.as_ref())
-            {
-                pat.push_str(fmt);
+            if let Value::String(s) = scalar {
+                if let Some(fmt) = detect_string_format(s.as_ref()) {
+                    pat.push_str(fmt);
+                }
             }
             rows.push(FieldRow {
                 path: String::from_str("."),
@@ -598,7 +598,7 @@ fn profile_value_series<'a>(
             Some(prev) if prev == tn => {}
             Some("int") if tn == "float" => primary_ty = Some("float"),
             Some("float") if tn == "int" => {}
-            _ => mixed_types = true,
+            Some(_) => mixed_types = true,
         }
 
         match v {
@@ -677,7 +677,10 @@ fn profile_value_series<'a>(
                     first_list_sample = Some(v);
                 }
             }
-            _ => {}
+            Value::Nothing | Value::Bool(_) | Value::Float(_) | Value::Path { .. }
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::Record(_) | Value::Table(_) | Value::Closure(_) | Value::CellPath(_)
+            | Value::Error(_) => {}
         }
 
         // Track distinct formatted values (for non-list / non-record values)
@@ -755,9 +758,7 @@ fn profile_value_series<'a>(
             pattern.push_str("hex");
         }
     } else if str_count > 0 && fmt_url >= threshold {
-        if let Some(cp) = common_prefix
-            && cp.len() >= 10
-        {
+        if let Some(cp) = common_prefix.filter(|cp| cp.len() >= 10) {
             let short = truncate_prefix_display(cp, 22);
             let _ = write!(Writer(&mut pattern, alloc), "{short}...");
         } else {
@@ -769,10 +770,7 @@ fn profile_value_series<'a>(
         pattern.push_str("email");
     } else if str_count > 0 && fmt_path >= threshold {
         pattern.push_str("path");
-    } else if str_count >= 3
-        && let Some(cp) = common_prefix
-        && cp.len() >= 4
-    {
+    } else if let Some(cp) = common_prefix.filter(|cp| str_count >= 3 && cp.len() >= 4) {
         let short = truncate_prefix_display(cp, 20);
         let _ = write!(Writer(&mut pattern, alloc), "{short}...");
     } else if primary_ty == Some("list") && list_count > 0 {
@@ -854,7 +852,7 @@ fn profile_value_series<'a>(
                     let _ = write!(Writer(&mut sample, alloc), "{} .. {} · avg {:.1}", num_min as i64, num_max as i64, mean);
                 }
             }
-            _ => {
+            Some(_) | None => {
                 if (num_max - num_min).abs() < 1e-9 {
                     let _ = write!(Writer(&mut sample, alloc), "= {:.2}", num_min);
                 } else {
@@ -931,7 +929,7 @@ fn infer_list_elem_type<'a>(items: &PVec<'a, Value<'a>>) -> &'static str {
         match ty {
             None => ty = Some(tn),
             Some(prev) if prev == tn => {}
-            _ => return "any",
+            Some(_) => return "any",
         }
     }
     ty.unwrap_or("any")
@@ -955,7 +953,11 @@ fn format_compact_value<'a>(v: &Value<'a>, max_chars: usize, out: &mut String) u
             }
             out.push(']');
         }
-        _ => {
+        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::Record(_) | Value::Table(_) | Value::Closure(_) | Value::CellPath(_)
+            | Value::Error(_) => {
             let _ = v.format_cell(&mut Writer(out, alloc));
         }
     }

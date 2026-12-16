@@ -225,6 +225,38 @@ fn infer_borrow_borrow_mut_and_move_precisely() {
 }
 
 #[test]
+fn mixed_slot_access_takes_moves_before_splitting_borrows() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let mut session = ReplSession::new(ReplEdition::Rust2024);
+        for src in [
+            "let mut a: Vec<usize> = Vec::new();",
+            "let b: Vec<usize> = Vec::new();",
+            "let c: Vec<usize> = Vec::new();",
+        ] {
+            let staged = stage_ok(&session, src);
+            session.commit(staged).free();
+        }
+        let staged = stage_ok(&session, "a.push(b.len()); drop(c);");
+        assert_eq!(staged.var_uses.len(), 3);
+        assert_eq!(staged.var_uses[0].access, VarAccess::BorrowMut);
+        assert_eq!(staged.var_uses[1].access, VarAccess::Borrow);
+        assert_eq!(staged.var_uses[2].access, VarAccess::Move);
+        let cell = staged.rendered.as_ref().unwrap().cell_rs.as_str();
+        let take = cell.find("state.take::<").expect("move c");
+        let split = cell.find("state.split_mut(").expect("split a and b");
+        assert!(take < split);
+        assert!(cell.contains(".into_mut::<"));
+        assert!(cell.contains(".into_ref::<"));
+        session.rollback(staged);
+        session.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
 fn struct_redefinition_evicts_direct_and_transitive_stale_vars() {
     let counting = Counting::new(TestHeap);
     let erased = Erased::new(&counting);
@@ -506,6 +538,7 @@ fn eval_response_json_round_trip_and_strict_refusal() {
             .map(|reply| reply.free())
             .expect_err("unknown outer field must tear down the nested reply")
             .free();
+        frame.free();
     }
     counting.assert_empty();
 }
@@ -680,6 +713,27 @@ fn split_snippet_units_and_session_main_helpers() {
         let hint_float = infer_rhs_type_hint("1.5 * 2.0", &[]);
         assert_eq!(hint_float.as_str(), "f64");
         hint_float.free();
+
+        for (rhs, expected) in [
+            ("1.25f32", "f32"),
+            ("0xff32", "i64"),
+            ("1e-2", "f64"),
+            ("1.", "f64"),
+            ("1u32 << 2u8", "u32"),
+            ("1 << 2u8", "i64"),
+            ("b\".\"", "_"),
+            ("br\"a\"", "_"),
+        ] {
+            let hint = infer_rhs_type_hint(rhs, &[]);
+            assert_eq!(hint.as_str(), expected);
+            hint.free();
+        }
+
+        let units = split_snippet_units("#[cfg(test)] fn f() {} let x=π; x==東京");
+        assert_eq!(units.len(), 3);
+        assert_eq!(units[1].as_str(), "let x=π;");
+        assert_eq!(units[2].as_str(), "x==東京");
+        units.drop_with_alloc_elems(alloc);
 
         let main_rs = render_session_main_rs(&[1], &[2, 3], "<<TURN>>", "<<VAL>>");
         assert!(main_rs.as_str().contains("mod cell_1;"));
@@ -1888,6 +1942,556 @@ fn pipeline_runs_kpis_bocpd_changepoints_and_ab_bayes_factor() {
         host.free();
         env.free();
         catalog.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn failed_action_keeps_previous_pipeline_binding() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let catalog = sample_workspace();
+        let mut host = RecordingHost::new();
+        let mut env = crate::PipelineEnv::new();
+        env.set("saved", crate::PipelineValue::Int(7));
+        host.fail_build = true;
+        let out = crate::eval_pipeline(
+            r#"let saved = crates.package("blaze-anchor").build()"#,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+        )
+        .unwrap_or_else(|err| unexpected(err.message, "failed build report"));
+        assert!(!out.ok);
+        assert!(out.bound_name.is_none());
+        assert!(matches!(env.get("saved"), Some(crate::PipelineValue::Int(7))));
+        out.free();
+        env.free();
+        host.free();
+        catalog.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn snapshot_never_substitutes_zero_for_nonfinite_values() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let catalog = sample_workspace();
+        let mut env = crate::PipelineEnv::new();
+        env.set("scalar", crate::PipelineValue::Float(f64::NAN));
+        let mut columns = CompactVec::new();
+        columns.push(CompactString::from_str("x"));
+        let mut row = CompactVec::new();
+        row.push(crate::CellValue::Float(f64::INFINITY));
+        let mut rows = CompactVec::new();
+        rows.push(row);
+        env.set("table", crate::PipelineValue::Table(crate::TableValue::new(columns, rows)));
+        let (json, stats) =
+            crate::encode_session_snapshot_json(&env, &catalog, ReplEdition::Rust2024, 1);
+        assert_eq!(stats.persisted_bindings, 0);
+        assert_eq!(stats.skipped_ephemeral, 2);
+        json.free();
+        env.free();
+        catalog.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn snapshot_refuses_ambiguous_tables_and_partial_crate_sets() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let catalog = sample_workspace();
+        for (value, cause) in [
+            (r#"{"kind":"table","columns":["x","x"],"rows":[]}"#, "duplicate column"),
+            (r#"{"kind":"crate_set","packages":["blaze-anchor","missing"]}"#, "unknown or duplicate"),
+            (r#"{"kind":"crate_set","packages":["blaze-anchor","blaze-anchor"]}"#, "unknown or duplicate"),
+        ] {
+            let mut json = CompactString::from_str(
+                r#"{"magic":"BLZREPL1","version":1,"edition":"2024","turn":0,"workspace_fingerprint":"0000000000000000000000000000000000000000000000000000000000000000","bindings":[{"name":"x","value":"#,
+            );
+            json.push_str(value);
+            json.push_str("}]}");
+            let err = crate::decode_session_snapshot_json(json.as_str(), &catalog)
+                .map(|snapshot| snapshot.free())
+                .expect_err("ambiguous snapshot");
+            assert!(err.message.as_str().contains(cause), "{}", err.message.as_str());
+            err.free();
+            json.free();
+        }
+        catalog.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn session_json_entry_points_refuse_oversized_valid_input() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let catalog = sample_workspace();
+        let env = crate::PipelineEnv::new();
+        let (mut json, _) =
+            crate::encode_session_snapshot_json(&env, &catalog, ReplEdition::Rust2024, 1);
+        let padding = [b' '; 1024];
+        let spaces = core::str::from_utf8(&padding).unwrap();
+        while json.len() <= crate::MAX_SESSION_FRAME_BYTES {
+            json.push_str(spaces);
+        }
+        crate::decode_session_snapshot_json(json.as_str(), &catalog)
+            .map(|snapshot| snapshot.free())
+            .expect_err("oversized snapshot")
+            .free();
+        json.truncate(0);
+        json.push_str(r#"{"ok":true,"turn":1,"stdout":"","stderr":"","wall_ms":0}"#);
+        while json.len() <= crate::MAX_SESSION_FRAME_BYTES {
+            json.push_str(spaces);
+        }
+        decode_eval_response_json(json.as_str())
+            .map(|response| response.drop_with(alloc))
+            .expect_err("oversized response");
+        let req = crate::SessionRequest::Eval {
+            code: json,
+            reset: false,
+            edition: None,
+            format: crate::OutputFormat::Tab,
+        };
+        crate::encode_session_request(&req)
+            .map(|s| s.free())
+            .expect_err("oversized code")
+            .free();
+        req.free();
+        env.free();
+        catalog.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn pipeline_detection_walks_nested_let_prefixes_iteratively() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let env = crate::PipelineEnv::new();
+        let mut src = CompactString::new();
+        for _ in 0..8192 {
+            src.push_str("let x = ");
+        }
+        src.push_str("crates");
+        assert!(crate::is_pipeline_snippet(src.as_str(), &env));
+        src.free();
+        env.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn stale_crate_set_never_dispatches_an_empty_package_list() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let catalog = sample_workspace();
+        let empty = crate::WorkspaceCatalog::from_crates(CompactVec::new());
+        let mut env = crate::PipelineEnv::new();
+        let mut host = RecordingHost::new();
+        env.set("old", crate::PipelineValue::CrateSet(crate::CrateSet::all(&catalog)));
+        for src in ["old.check()", "old.build()", "old.test()"] {
+            crate::eval_pipeline(src, &empty, &mut env, &mut host, crate::OutputFormat::Tab)
+                .map(|out| out.free())
+                .expect_err("missing package must stop dispatch")
+                .free();
+        }
+        assert_eq!((host.check_calls, host.build_calls, host.test_calls), (0, 0, 0));
+        env.set("keep", crate::PipelineValue::Int(7));
+        let (json, stats) =
+            crate::encode_session_snapshot_json(&env, &empty, ReplEdition::Rust2024, 1);
+        assert_eq!(stats.skipped_ephemeral, 1);
+        assert_eq!(stats.persisted_bindings, 1);
+        let restored = crate::decode_session_snapshot_json(json.as_str(), &empty)
+            .unwrap_or_else(|err| unexpected(err.message, "snapshot after catalog change"));
+        assert!(restored.env.get("old").is_none());
+        assert!(matches!(restored.env.get("keep"), Some(crate::PipelineValue::Int(7))));
+        restored.free();
+        json.free();
+        host.free();
+        env.free();
+        empty.free();
+        catalog.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn runs_ab_skips_dead_branches_and_refuses_invalid_observations() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let catalog = sample_workspace();
+        let mut host = RecordingHost::new();
+        let mut env = crate::PipelineEnv::new();
+        let skipped = crate::eval_pipeline(
+            r#"false && runs.ab(.{ a: "a", b: "b", cmd: "true", pairs: 1 }).count() > 0"#,
+            &catalog,
+            &mut env,
+            &mut host,
+            crate::OutputFormat::Tab,
+        )
+        .unwrap_or_else(|err| unexpected(err.message, "short circuit"));
+        skipped.free();
+        assert_eq!(host.ab_calls, 0);
+        for pair_index in [1, 0] {
+            host.ab_obs.push(crate::AbPairObs {
+                pair_index,
+                order_ab: true,
+                a_wall_ms: if pair_index == 0 { f64::NAN } else { 1.0 },
+                b_wall_ms: 2.0,
+            });
+            crate::eval_pipeline(
+                r#"runs.ab(.{ a: "a", b: "b", cmd: "true", pairs: 1 })"#,
+                &catalog,
+                &mut env,
+                &mut host,
+                crate::OutputFormat::Tab,
+            )
+            .map(|out| out.free())
+            .expect_err("invalid observation")
+            .free();
+            let _ = host.ab_obs.pop();
+        }
+        assert_eq!(host.ab_calls, 2);
+        host.free();
+        env.free();
+        catalog.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn invalid_metrics_never_become_zero_or_rounded_samples() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        for text in [
+            "[1]",
+            "[[crate cores]; [app 1.5]]",
+            "[[crate cold_ms]; [app invalid]]",
+            "[[crate cold_ms]; [app 9007199254740993]]",
+        ] {
+            let ledger = crate::KpiLedger { repo_tab: Some(CompactString::from_str(text)), local_tab: None };
+            crate::parse_kpis_table(&ledger, None)
+                .map(|table| table.free())
+                .expect_err("invalid KPI ledger")
+                .free();
+            ledger.free();
+        }
+        let ledger = crate::KpiLedger {
+            repo_tab: Some(CompactString::from_str(
+                "[[crate cold_ms warm_ms inc_ms rss_mb]; [app 0.125 0.0625 0.03125 1.75]]",
+            )),
+            local_tab: None,
+        };
+        let samples = crate::parse_kpis_table(&ledger, None)
+            .unwrap_or_else(|err| unexpected(err, "fractional KPI samples"));
+        for (name, expected) in [
+            ("cold_ms", 0.125),
+            ("warm_ms", 0.0625),
+            ("inc_ms", 0.03125),
+            ("rss_mb", 1.75),
+        ] {
+            let col = samples.col_index(name).unwrap();
+            assert!(matches!(&samples.rows[0][col], crate::CellValue::Float(n) if *n == expected));
+        }
+        samples.free();
+        ledger.free();
+        let mut columns = CompactVec::new();
+        columns.push(CompactString::from_str("phase"));
+        columns.push(CompactString::from_str("wall_ms"));
+        let mut row = CompactVec::new();
+        row.push(crate::CellValue::Text(CompactString::from_str("link")));
+        row.push(crate::CellValue::Int(i64::MAX));
+        let mut rows = CompactVec::new();
+        rows.push(row);
+        let table = crate::TableValue::new(columns, rows);
+        crate::rank_bottlenecks_table(&table)
+            .map(|out| out.free())
+            .expect_err("lossy bottleneck metric")
+            .free();
+        crate::detect_changepoints_table(&table, Some("wall_ms"))
+            .map(|out| out.free())
+            .expect_err("lossy change point metric")
+            .free();
+        table.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn rejected_stage_preserves_bindings_and_reset_drops_newest_first() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let mut session = ReplSession::new(ReplEdition::Rust2024);
+        for src in ["let a = 1;", "let b = 2;", "let a = 3;"] {
+            let staged = stage_ok(&session, src);
+            let runtime = staged.rendered.as_ref().unwrap().state_rt_rs.as_str();
+            assert_eq!(runtime.matches("assert_eq!(*ty, core::any::TypeId::of::<T>())").count(), 2);
+            assert!(runtime.contains("assert_eq!(self.slots[pos].2, core::any::TypeId::of::<T>())"));
+            session.commit(staged).free();
+        }
+        let mut oversized = CompactString::new();
+        let block = [b' '; 1024];
+        let text = core::str::from_utf8(&block).unwrap();
+        for _ in 0..64 {
+            oversized.push_str(text);
+        }
+        stage_ok(&session, oversized.as_str()).free();
+        oversized.push('x');
+        stage_err(&session, oversized.as_str()).free();
+        oversized.free();
+        assert_eq!(session.turn(), 3);
+        let slots = session.reset();
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].name.as_str(), "a");
+        assert_eq!(slots[1].name.as_str(), "b");
+        slots.drop_with_alloc_elems(alloc);
+        assert!(session.vars().is_empty());
+        let mut staged = stage_ok(&session, "let a = 1;");
+        staged.next_turn = 4096;
+        session.commit(staged).free();
+        stage_err(&session, "let b = 2;").free();
+        let mut staged = stage_ok(&session, "1 + 1");
+        staged.next_turn = u64::MAX;
+        session.commit(staged).free();
+        stage_err(&session, "1 + 1").free();
+        let reset = stage_ok(&session, ":reset");
+        session.commit(reset).free();
+        assert_eq!(session.turn(), 0);
+        session.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn pipeline_limits_refuse_nested_expressions_and_rebinding_growth() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let catalog = sample_workspace();
+        let mut host = RecordingHost::new();
+        let mut env = crate::PipelineEnv::new();
+        let mut src = CompactString::new();
+        for _ in 0..256 {
+            src.push('(');
+        }
+        src.push_str("true");
+        for _ in 0..256 {
+            src.push(')');
+        }
+        crate::eval_pipeline(src.as_str(), &catalog, &mut env, &mut host, crate::OutputFormat::Tab)
+            .map(|out| out.free())
+            .expect_err("expression depth")
+            .free();
+        src.free();
+        env.set("x", crate::PipelineValue::Int(1));
+        let mut refused = false;
+        for _ in 0..64 {
+            match crate::eval_pipeline("let x = [x]", &catalog, &mut env, &mut host, crate::OutputFormat::Tab) {
+                Ok(out) => out.free(),
+                Err(err) => {
+                    err.free();
+                    refused = true;
+                    break;
+                }
+            }
+        }
+        assert!(refused);
+        assert_eq!(env.len(), 1);
+        env.clear();
+        // One MiB in memory, six MiB once JSON escapes each NUL.
+        let block = [0u8; 1024];
+        let mut text = CompactString::new();
+        for _ in 0..1024 {
+            text.push_str(core::str::from_utf8(&block).unwrap());
+        }
+        env.set("source", crate::PipelineValue::Text(text));
+        crate::eval_pipeline("let copy = source", &catalog, &mut env, &mut host, crate::OutputFormat::Tab)
+            .map(|out| out.free())
+            .expect_err("oversized persistent JSON")
+            .free();
+        assert!(env.get("copy").is_none());
+        env.clear();
+        env.set("min_integer", crate::PipelineValue::Int(i64::MIN));
+        let mut huge = CompactString::new();
+        for _ in 0..400 {
+            huge.push('9');
+        }
+        huge.push_str(".0");
+        for input in ["-min_integer", huge.as_str()] {
+            crate::eval_pipeline(input, &catalog, &mut env, &mut host, crate::OutputFormat::Tab)
+                .map(|out| out.free())
+                .expect_err("numeric overflow")
+                .free();
+        }
+        huge.free();
+        let mut unary = CompactString::new();
+        for _ in 0..8192 {
+            unary.push('!');
+        }
+        unary.push_str("true");
+        let out = crate::eval_pipeline(unary.as_str(), &catalog, &mut env, &mut host, crate::OutputFormat::Tab)
+            .unwrap_or_else(|err| unexpected(err.message, "iterative unary chain"));
+        assert_eq!(out.rendered.as_str(), "true");
+        out.free();
+        for _ in 0..8192 {
+            unary.push_str("!!!!!!!!");
+        }
+        let err = crate::eval_pipeline(unary.as_str(), &catalog, &mut env, &mut host, crate::OutputFormat::Tab)
+            .map(|out| out.free())
+            .expect_err("token budget");
+        assert!(err.message.as_str().contains("token limit"));
+        err.free();
+        unary.free();
+        host.free();
+        env.free();
+        catalog.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn session_frames_reject_prefixes_and_excess_diagnostics() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let frame = br#"{"op":"eval","code":"x"}"#;
+        crate::decode_session_request(frame)
+            .unwrap_or_else(|err| unexpected(err, "complete frame"))
+            .free();
+        for end in 0..frame.len() {
+            crate::decode_session_request(&frame[..end])
+                .map(|req| req.free())
+                .expect_err("incomplete frame")
+                .free();
+        }
+        let mut reply = CompactString::from_str(r#"{"kind":"eval","response":"#);
+        let start = reply.len();
+        reply.push_str(r#"{"ok":false,"turn":1,"stdout":"","stderr":"","wall_ms":1,"diagnostics":["#);
+        for i in 0..=crate::session_wire::MAX_SESSION_DIAGNOSTICS {
+            if i != 0 {
+                reply.push(',');
+            }
+            reply.push_str(r#"{"severity":"error","message":"x"}"#);
+        }
+        reply.push_str("]}");
+        let bare_err = decode_eval_response_json(&reply.as_str()[start..])
+            .map(|response| response.drop_with(alloc))
+            .expect_err("too many bare diagnostics");
+        let reason = blaze_own::format_in!(alloc, "{bare_err}");
+        assert!(reason.as_str().contains("too many session diagnostics"));
+        reply.push('}');
+        let err = crate::decode_session_reply(reply.as_bytes())
+            .map(|r| r.free())
+            .expect_err("too many diagnostics");
+        assert!(err.as_str().contains("too many session diagnostics"));
+        err.free();
+        reply.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn join_refuses_products_that_amplify_duplicated_text() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let mut columns = CompactVec::new();
+        columns.push(CompactString::from_str("id"));
+        columns.push(CompactString::from_str("text"));
+        let block = [b'a'; 1024];
+        let text = core::str::from_utf8(&block).unwrap();
+        let mut rows = CompactVec::new();
+        for _ in 0..256 {
+            let mut row = CompactVec::new();
+            row.push(crate::CellValue::Int(1));
+            row.push(crate::CellValue::Text(CompactString::from_str(text)));
+            rows.push(row);
+        }
+        let table = crate::TableValue::new(columns, rows);
+        assert!(table.equi_join(&table, "id", "id").map(|t| t.free()).is_none());
+        table.free();
+
+        let mut columns = CompactVec::new();
+        columns.push(CompactString::from_str(text));
+        columns.push(CompactString::from_str("id"));
+        let mut rows = CompactVec::new();
+        for i in (0..16).rev() {
+            let mut row = CompactVec::new();
+            row.push(crate::CellValue::Int(i));
+            row.push(crate::CellValue::Int(1));
+            rows.push(row);
+        }
+        let mut wide = crate::TableValue::new(columns, rows);
+        assert!(wide.sort_by_col("id", true));
+        assert!(matches!(wide.rows[0][0], crate::CellValue::Int(0)));
+        let tty = wide.render_tty_table_in();
+        assert!(tty.as_str().contains(text));
+        assert!(tty.len() < 5000);
+        tty.free();
+        wide.free();
+
+        let mut plan = crate::TableValue::new(CompactVec::new(), CompactVec::new());
+        for _ in 0..512 {
+            plan.push_plan_step("Limit(1)");
+        }
+        let explanation = plan.explain_in();
+        assert_eq!(explanation.as_str().matches("Limit(1)").count(), 1024);
+        assert!(explanation.len() < 80 * 1024);
+        explanation.free();
+        plan.free();
+
+        let mut columns = CompactVec::new();
+        columns.push(CompactString::from_str("id"));
+        let mut rows = CompactVec::new();
+        rows.push(CompactVec::new());
+        let ragged = crate::TableValue::new(columns, rows);
+        assert!(ragged.equi_join(&ragged, "id", "id").map(|t| t.free()).is_none());
+        ragged.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn table_numbers_keep_small_fractions_and_nonfinite_values() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    let alloc = erased.handle();
+    with alloc = alloc {
+        let small = crate::CellValue::Float(0.00125);
+        let mut text = CompactString::new();
+        small.format_plain_in(&mut text);
+        assert_eq!(text.as_str(), "0.00125");
+        text.free();
+        small.free();
+        let infinite = crate::CellValue::Float(f64::INFINITY);
+        assert!(matches!(infinite.to_data_value(alloc), blaze_data::Value::Float(n) if n == f64::INFINITY));
+        infinite.free();
     }
     counting.assert_empty();
 }

@@ -104,7 +104,11 @@ impl Block {
         match &self.body {
             BlockBody::Terminal { running: true, .. } | BlockBody::Running { .. } => true,
             BlockBody::SysMon(sm) => sm.running,
-            _ => false,
+            BlockBody::Terminal { running: false, .. }
+            | BlockBody::Value(_)
+            | BlockBody::StreamAndValue { .. }
+            | BlockBody::Error { .. }
+            | BlockBody::RustCell { .. } => false,
         }
     }
 
@@ -487,14 +491,24 @@ impl BlockStore {
     /// and keeping live pinned blocks (running inline terminals / alternate-screen TUIs, live
     /// `top` monitors, and in-flight async commands) intact.
     pub fn clear_active_branch(&mut self) {
-        let pinned: Vec<BlockId> = self
-            .active_branch()
+        let mut retained: std::collections::HashSet<BlockId> = self
             .blocks
             .iter()
-            .copied()
-            .filter(|&id| self.block(id).is_some_and(Block::is_pinned_live))
+            .filter(|block| block.is_pinned_live())
+            .map(|block| block.id)
             .collect();
-        self.active_branch_mut().blocks = pinned;
+        self.active_branch_mut().blocks.retain(|id| retained.contains(id));
+        // Other branches share history, and fork previews still read the parent
+        // block even after both branches have cleared their scrollback.
+        for branch in &self.branches {
+            if branch.id != self.active_branch {
+                retained.extend(branch.blocks.iter().copied());
+            }
+            if let Some(id) = branch.parent_block {
+                retained.insert(id);
+            }
+        }
+        self.blocks.retain(|block| retained.contains(&block.id));
     }
 
     /// Return the `BlockId` of the currently running interactive terminal block on the active branch.
@@ -639,5 +653,37 @@ mod tests {
 
         store.clear_active_branch();
         assert_eq!(store.active_branch().blocks, vec![live_pty, live_job]);
+        assert!(store.block(done_id).is_none());
+        assert!(store.block(exited_pty).is_none());
+        assert_eq!(store.active_blocks().len(), 2);
+    }
+
+    #[test]
+    fn clear_releases_shared_history_only_after_last_use() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let state = EngineState::new("/tmp", &[], alloc);
+        let mut store = BlockStore::new(state.fork());
+        let main = store.active_branch_id();
+        for n in 1_i64..=2 {
+            store.record_block(
+                n.to_string(),
+                PromptInfo::from_cwd("/tmp", "/tmp", 0, 0),
+                state.fork(),
+                state.fork(),
+                0,
+                1,
+                0,
+                BlockBody::Value(Value::Int(n)),
+            );
+        }
+        let shared = store.active_branch().blocks[0];
+        let origin = store.active_branch().blocks[1];
+        store.fork_active_branch(None);
+        store.clear_active_branch();
+        assert!(store.switch_branch(main));
+        assert_eq!(store.active_blocks().len(), 2);
+        store.clear_active_branch();
+        assert!(store.block(shared).is_none());
+        assert!(store.block(origin).is_some());
     }
 }

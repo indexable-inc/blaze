@@ -8,10 +8,10 @@
 //! 1. **`blaze_eval`**: persistent JIT-compiled Rust/bstd REPL session (`blaze-repl`) with live
 //!    in-memory variables across turns and typed `blaze-api` access.
 //! 2. **`blaze_rpc`**: strict typed [`blaze_api::Request`] execution (`check`, `build`, `run`,
-//!    `test`, `why`) decoded directly through [`blaze_api::decode_request_json`].
+//!    `test`, `why`) decoded directly through [`blaze_data::FromValue`].
 //!
 //! Framing is strictly bounded (`MAX_MESSAGE_BYTES = 4 MiB`, Rule 18). All responses are emitted
-//! as single-line deterministic compact JSON with sorted keys ([`WriteOptions::COMPACT`]).
+//! as single-line deterministic compact JSON with sorted keys ([`blaze_json::WriteOptions::COMPACT`]).
 
 #![no_std]
 #![feature(register_tool, custom_inner_attributes)]
@@ -27,10 +27,10 @@ use core::alloc::Allocator;
 use core::fmt;
 use core::mem;
 
-use blaze_api::{DiagnosticSeverity, Request, Response, decode_request_json};
+use blaze_api::{DiagnosticSeverity, Request, Response};
 use blaze_data::{Cursor, Int, Map, ShapeError, ToValue, Value};
 use blaze_json::{
-    Limits as JsonLimits, WriteOptions as JsonWriteOptions, read_in, to_string_in,
+    Limits as JsonLimits, WriteOptions as JsonWriteOptions, read_in, to_string_in, write_into,
 };
 use blaze_own::cap::{CompactString, CompactVec, String};
 use blaze_own::{
@@ -101,7 +101,9 @@ impl PartialEq for RequestId {
             (Self::Int(a), RequestId::Int(b)) => a == b,
             (Self::Text(a), RequestId::Text(b)) => a.as_str() == b.as_str(),
             (Self::Null, RequestId::Null) => true,
-            _ => false,
+            (Self::Int(_), Self::Text(_) | Self::Null)
+            | (Self::Text(_), Self::Int(_) | Self::Null)
+            | (Self::Null, Self::Int(_) | Self::Text(_)) => false,
         }
     }
 }
@@ -230,7 +232,7 @@ impl McpCore {
         self.initialized
     }
 
-    /// Process one newline-delimited JSON-RPC 2.0 frame (trailing `\r`/`\n` stripped).
+    /// Process one newline-delimited JSON-RPC 2.0 frame (optional LF or CRLF).
     pub fn step<'a>(&mut self, line: &[u8]) -> Step<'a> using alloc: Alloc<'a> {
         let frame = strip_line_ending(line);
 
@@ -241,6 +243,10 @@ impl McpCore {
                 frame.len()
             );
             return Step::Reply(encode_null_error_in(ERR_INVALID_REQUEST, msg.as_str()));
+        }
+
+        if frame.contains(&b'\n') || frame.contains(&b'\r') {
+            return Step::Reply(encode_null_error_in(ERR_PARSE, "unexpected line break in frame"));
         }
 
         let limits = JsonLimits { most_bytes: MAX_MESSAGE_BYTES, ..JsonLimits::SHIPPED };
@@ -265,7 +271,7 @@ impl McpCore {
             Some(Value::Int(n)) => Some(RequestId::Int(*n)),
             Some(Value::Text(s)) => Some(RequestId::Text(CompactString::from_str(s.as_str()))),
             Some(Value::Null) => Some(RequestId::Null),
-            Some(_) => {
+            Some(Value::Bool(_) | Value::Float(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_)) => {
                 return Step::Reply(encode_null_error_in(
                     ERR_INVALID_REQUEST,
                     "invalid request: `id` must be an integer, string, or null",
@@ -290,50 +296,44 @@ impl McpCore {
         }
 
         // Validate `"jsonrpc": "2.0"`.
-        match map.get("jsonrpc") {
-            Some(Value::Text(v)) if v.as_str() == "2.0" => {}
-            _ => {
-                let reply = match &id {
-                    Some(req_id) => encode_error_in(
-                        req_id,
-                        ERR_INVALID_REQUEST,
-                        "invalid request: `jsonrpc` must be \"2.0\"",
-                    ),
-                    None => encode_null_error_in(
-                        ERR_INVALID_REQUEST,
-                        "invalid request: `jsonrpc` must be \"2.0\"",
-                    ),
-                };
-                id.drop_with(alloc);
-                return Step::Reply(reply);
-            }
+        if map.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+            let reply = match &id {
+                Some(req_id) => encode_error_in(
+                    req_id,
+                    ERR_INVALID_REQUEST,
+                    "invalid request: `jsonrpc` must be \"2.0\"",
+                ),
+                None => encode_null_error_in(
+                    ERR_INVALID_REQUEST,
+                    "invalid request: `jsonrpc` must be \"2.0\"",
+                ),
+            };
+            id.drop_with(alloc);
+            return Step::Reply(reply);
         }
 
         // Validate `"method": <string>`.
-        let method = match map.get("method") {
-            Some(Value::Text(m)) => m.as_str(),
-            _ => {
-                let reply = match &id {
-                    Some(req_id) => encode_error_in(
-                        req_id,
-                        ERR_INVALID_REQUEST,
-                        "invalid request: missing string `method`",
-                    ),
-                    None => encode_null_error_in(
-                        ERR_INVALID_REQUEST,
-                        "invalid request: missing string `method`",
-                    ),
-                };
-                id.drop_with(alloc);
-                return Step::Reply(reply);
-            }
+        let Some(method) = map.get("method").and_then(Value::as_str) else {
+            let reply = match &id {
+                Some(req_id) => encode_error_in(
+                    req_id,
+                    ERR_INVALID_REQUEST,
+                    "invalid request: missing string `method`",
+                ),
+                None => encode_null_error_in(
+                    ERR_INVALID_REQUEST,
+                    "invalid request: missing string `method`",
+                ),
+            };
+            id.drop_with(alloc);
+            return Step::Reply(reply);
         };
 
         let params = map.get("params");
 
         // Notifications have no `id` and MUST NEVER receive a reply per JSON-RPC 2.0.
         let Some(req_id) = id else {
-            if method == "notifications/initialized" || method == "initialize" {
+            if method == "notifications/initialized" && matches!(params, None | Some(Value::Map(_))) {
                 self.initialized = true;
             }
             return Step::NoReply;
@@ -358,11 +358,6 @@ impl McpCore {
                 req_id.free();
                 Step::Reply(reply)
             }
-            "notifications/initialized" => {
-                self.initialized = true;
-                req_id.free();
-                Step::NoReply
-            }
             "ping" => {
                 if let Some(p) = params {
                     if !matches!(p, Value::Map(_)) {
@@ -383,7 +378,7 @@ impl McpCore {
             "tools/list" => {
                 if let Some(p) = params {
                     if let Value::Map(pm) = p {
-                        for (k, _) in pm.iter() {
+                        for (k, value) in pm.iter() {
                             if k != "cursor" {
                                 let msg = format_in!(
                                     alloc,
@@ -391,6 +386,15 @@ impl McpCore {
                                 );
                                 let reply =
                                     encode_error_in(&req_id, ERR_INVALID_PARAMS, msg.as_str());
+                                req_id.free();
+                                return Step::Reply(reply);
+                            }
+                            if value.as_str().is_none() {
+                                let reply = encode_error_in(
+                                    &req_id,
+                                    ERR_INVALID_PARAMS,
+                                    "invalid params: `tools/list` cursor must be a string",
+                                );
                                 req_id.free();
                                 return Step::Reply(reply);
                             }
@@ -447,17 +451,14 @@ impl McpCore {
             }
         }
 
-        let tool_name = match pm.get("name") {
-            Some(Value::Text(s)) => s.as_str(),
-            _ => {
-                let reply = encode_error_in(
-                    &id,
-                    ERR_INVALID_PARAMS,
-                    "invalid params: `tools/call` requires string field `name`",
-                );
-                id.free();
-                return Step::Reply(reply);
-            }
+        let Some(tool_name) = pm.get("name").and_then(Value::as_str) else {
+            let reply = encode_error_in(
+                &id,
+                ERR_INVALID_PARAMS,
+                "invalid params: `tools/call` requires string field `name`",
+            );
+            id.free();
+            return Step::Reply(reply);
         };
 
         let Some(args_val) = pm.get("arguments") else {
@@ -556,17 +557,7 @@ fn decode_rpc_tool_call<'a>(
         return Step::Reply(reply);
     };
 
-    let req_json = match to_string_in(req_val, JsonWriteOptions::COMPACT, alloc) {
-        Ok(s) => s,
-        Err(err) => {
-            let msg = format_in!(alloc, "invalid `blaze_rpc` request value: {err}");
-            let reply = encode_error_in(&id, ERR_INVALID_PARAMS, msg.as_str());
-            id.free();
-            return Step::Reply(reply);
-        }
-    };
-
-    match decode_request_json(req_json.as_str(), alloc) {
+    match Cursor::root(req_val, alloc).get::<Request<Alloc<'a>>>() {
         Ok(request) => Step::CallRpc { id, request },
         Err(err) => {
             let msg = format_in!(alloc, "invalid `blaze_rpc` request: {err}");
@@ -586,14 +577,7 @@ pub fn encode_result_in<A: Allocator>(
     id: &RequestId,
     result: &Value<A>,
 ) -> String using alloc: Alloc<'_> {
-    let mut env = Map::new_in(alloc);
-    insert_str(&mut env, "jsonrpc", "2.0", &alloc);
-    env.insert(DataString::from_str_in("id", alloc), id.to_value(alloc));
-    env.insert(
-        DataString::from_str_in("result", alloc),
-        clone_value_in(result, alloc),
-    );
-    encode_map_compact(env)
+    encode_result_body(id, result, None)
 }
 
 /// Encode an MCP `tools/call` result envelope containing both human-readable `content` text and
@@ -604,22 +588,38 @@ pub fn encode_tool_result_in<A: Allocator>(
     structured: &Value<A>,
     is_error: bool,
 ) -> String using alloc: Alloc<'_> {
-    let mut item = Map::new_in(alloc);
-    insert_str(&mut item, "type", "text", &alloc);
-    insert_str(&mut item, "text", text, &alloc);
+    encode_result_body(id, structured, Some((text, is_error)))
+}
 
-    let mut content = DataVec::with_capacity_in(1, alloc);
-    content.push(Value::Map(item));
-
-    let mut result = Map::new_in(alloc);
-    result.insert(DataString::from_str_in("content", alloc), Value::List(content));
-    result.insert(DataString::from_str_in("isError", alloc), Value::Bool(is_error));
-    result.insert(
-        DataString::from_str_in("structuredContent", alloc),
-        clone_value_in(structured, alloc),
-    );
-
-    encode_result_in(id, &Value::Map(result))
+// Write borrowed values with blaze-json's iterative walker. Never recursively clone a
+// caller's tree, and discard the entire partial envelope if a leaf has no JSON form.
+fn encode_result_body<A: Allocator>(
+    id: &RequestId,
+    body: &Value<A>,
+    tool: Option<(&str, bool)>,
+) -> String using alloc: Alloc<'_> {
+    let mut out = DataString::from_str_in(r#"{"id":"#, alloc);
+    write_into(&id.to_value(alloc), &mut out, JsonWriteOptions::COMPACT)
+        .expect("request IDs are JSON scalars");
+    out.push_str(r#","jsonrpc":"2.0","result":"#);
+    if let Some((text, is_error)) = tool {
+        out.push_str(r#"{"content":[{"text":"#);
+        let message = Value::Text(DataString::from_str_in(text, alloc));
+        write_into(&message, &mut out, JsonWriteOptions::COMPACT)
+            .expect("text is a JSON scalar");
+        out.push_str(r#","type":"text"}],"isError":"#);
+        out.push_str(if is_error { "true" } else { "false" });
+        out.push_str(r#","structuredContent":"#);
+    }
+    if let Err(err) = write_into(body, &mut out, JsonWriteOptions::COMPACT) {
+        let msg = format_in!(alloc, "cannot encode result: {err}");
+        return encode_error_in(id, ERR_INTERNAL, msg.as_str());
+    }
+    if tool.is_some() {
+        out.push('}');
+    }
+    out.push('}');
+    String::from_str(out.as_str())
 }
 
 /// Encode a JSON-RPC 2.0 error response with `id: null` (linear-safe helper avoiding an
@@ -739,7 +739,7 @@ fn build_blaze_rpc_tool<A: Allocator + Clone>(alloc: A) -> Value<A> {
     insert_str(
         &mut req_prop,
         "description",
-        "Canonical blaze_api::Request JSON object (cmd: check|build|run|test|why), validated directly by blaze_api::decode_request_json.",
+        "Canonical blaze_api::Request JSON object (cmd: check|build|run|test|why), validated with the canonical Request decoder.",
         &alloc,
     );
 
@@ -771,12 +771,10 @@ fn build_blaze_rpc_tool<A: Allocator + Clone>(alloc: A) -> Value<A> {
 // Internal helpers
 // ---------------------------------------------------------------------------
 
-fn strip_line_ending(mut bytes: &[u8]) -> &[u8] {
+fn strip_line_ending(bytes: &[u8]) -> &[u8] {
+    // A capped reader can return a truncated prefix ending in CR. Only LF proves a terminator.
     if let Some(rest) = bytes.strip_suffix(b"\n") {
-        bytes = rest;
-    }
-    if let Some(rest) = bytes.strip_suffix(b"\r") {
-        bytes = rest;
+        return rest.strip_suffix(b"\r").unwrap_or(rest);
     }
     bytes
 }
@@ -793,39 +791,6 @@ fn encode_map_compact(map: Map<Alloc<'_>>) -> String using alloc: Alloc<'_> {
     match to_string_in(&val, JsonWriteOptions::COMPACT, alloc) {
         Ok(text) => String::from_str(text.as_str()),
         Err(_) => unreachable!("JSON-RPC response contains no Value::Bytes or non-finite floats"),
-    }
-}
-
-fn clone_map_in<A: Allocator, B: Allocator + Clone>(map: &Map<A>, alloc: B) -> Map<B> {
-    let mut out = Map::with_capacity_in(map.len(), alloc.clone());
-    for (k, v) in map.iter() {
-        out.insert(DataString::from_str_in(k, alloc.clone()), clone_value_in(v, alloc.clone()));
-    }
-    out
-}
-
-fn clone_value_in<A: Allocator, B: Allocator + Clone>(val: &Value<A>, alloc: B) -> Value<B> {
-    match val {
-        Value::Null => Value::Null,
-        Value::Bool(b) => Value::Bool(*b),
-        Value::Int(n) => Value::Int(*n),
-        Value::Float(f) => Value::Float(*f),
-        Value::Text(s) => Value::Text(DataString::from_str_in(s.as_str(), alloc)),
-        Value::Bytes(bytes) => {
-            let mut out = DataVec::with_capacity_in(bytes.len(), alloc);
-            for &b in bytes.as_slice() {
-                out.push(b);
-            }
-            Value::Bytes(out)
-        }
-        Value::List(items) => {
-            let mut out = DataVec::with_capacity_in(items.len(), alloc.clone());
-            for item in items.iter() {
-                out.push(clone_value_in(item, alloc.clone()));
-            }
-            Value::List(out)
-        }
-        Value::Map(map) => Value::Map(clone_map_in(map, alloc)),
     }
 }
 

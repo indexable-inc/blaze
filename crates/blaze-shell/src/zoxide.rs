@@ -114,9 +114,10 @@ impl FrecencyStore {
         });
         entry.visits = entry.visits.saturating_add(1);
         entry.last_ns = entry.last_ns.max(now_ns);
-        let snap = entry.clone();
         if let Some(file) = &self.store_file {
-            append_jsonl(file, &snap);
+            if let Err(error) = append_jsonl(file, entry) {
+                eprintln!("cannot append directory visit to {}: {error}", file.display());
+            }
         }
     }
 
@@ -181,8 +182,9 @@ impl FrecencyStore {
                     if anc_str.is_empty() || anc_str == "/" {
                         break;
                     }
-                    if let Some(name) = anc.file_name().and_then(|n| n.to_str())
-                        && name.to_ascii_lowercase().contains(last_tok.as_str())
+                    if anc.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|name| name.to_ascii_lowercase().contains(last_tok.as_str()))
                         && anc.is_dir()
                     {
                         ancestors.push(FrecencyEntry {
@@ -436,55 +438,38 @@ pub fn detect_local_hostname() -> String {
 }
 
 fn normalize_dir(path: &str) -> String {
-    let t = path.trim();
-    if t == "/" {
+    let clean = path.trim_end_matches('/');
+    if clean.is_empty() && !path.is_empty() {
         "/".to_owned()
     } else {
-        t.trim_end_matches('/').to_owned()
+        clean.to_owned()
     }
 }
 
-fn append_jsonl(path: &Path, e: &FrecencyEntry) {
-    let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) else {
-        return;
+fn append_jsonl(path: &Path, e: &FrecencyEntry) -> std::io::Result<()> {
+    let quote = |s: &str| {
+        blaze_json::to_string_of_in(s, blaze_json::WriteOptions::COMPACT, Alloc::global())
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))
     };
-    let esc = |s: &str| {
-        s.replace('\\', "\\\\")
-            .replace('"', "\\\"")
-            .replace('\n', "\\n")
-            .replace('\r', "\\r")
-    };
-    let _ = writeln!(
-        f,
-        r#"{{"host":"{}","path":"{}","visits":{},"last_ns":{}}}"#,
-        esc(&e.host),
-        esc(&e.path),
+    let line = format!(
+        "{{\"host\":{},\"path\":{},\"visits\":{},\"last_ns\":{}}}\n",
+        quote(&e.host)?.as_str(),
+        quote(&e.path)?.as_str(),
         e.visits,
         e.last_ns,
     );
+    OpenOptions::new().create(true).append(true).open(path)?.write_all(line.as_bytes())
 }
 
 fn parse_jsonl(line: &str) -> Option<FrecencyEntry> {
     let alloc = Alloc::global();
     let val = blaze_json::read_in(line.as_bytes(), blaze_json::Limits::SHIPPED, alloc).ok()?;
-    let blaze_data::Value::Map(ref map) = val else {
-        return None;
-    };
-    let mut host = String::new();
-    let mut path = String::new();
-    let mut visits = 0u64;
-    let mut last_ns = 0i64;
-    for (k, v) in map.iter() {
-        match (k, v) {
-            ("host", blaze_data::Value::Text(s)) => host = s.as_str().to_owned(),
-            ("path", blaze_data::Value::Text(s)) => path = s.as_str().to_owned(),
-            ("visits", blaze_data::Value::Int(n)) => visits = n.as_i64().unwrap_or(0).max(0) as u64,
-            ("last_ns", blaze_data::Value::Int(n)) => last_ns = n.as_i64().unwrap_or(0),
-            _ => {}
-        }
-    }
+    let host = val.get("host")?.as_str()?.to_owned();
+    let path = val.get("path")?.as_str()?.to_owned();
     if host.is_empty() || path.is_empty() {
         return None;
     }
+    let visits = val.get("visits").and_then(|n| n.as_u64()).unwrap_or(0);
+    let last_ns = val.get("last_ns").and_then(|n| n.as_i64()).unwrap_or(0);
     Some(FrecencyEntry { host, path, visits, last_ns })
 }

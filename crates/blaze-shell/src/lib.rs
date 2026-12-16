@@ -36,6 +36,101 @@ pub mod view;
 pub mod yazi;
 pub mod zoxide;
 
+#[derive(Clone, Copy)]
+enum CaptureLimit {
+    Prefix(usize),
+    Complete(usize),
+}
+
+/// Poll both streams and child exit under one deadline, even when a descendant
+/// keeps an output descriptor open. Only the parent's endpoints are nonblocking.
+fn capture_command(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+    limit: CaptureLimit,
+) -> std::io::Result<std::process::Output> {
+    use std::io::{self, ErrorKind, Read};
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    let (stdout, out_writer) = UnixStream::pair()?;
+    let (stderr, err_writer) = UnixStream::pair()?;
+    stdout.set_nonblocking(true)?;
+    stderr.set_nonblocking(true)?;
+    command.stdout(Stdio::from(OwnedFd::from(out_writer)));
+    command.stderr(Stdio::from(OwnedFd::from(err_writer)));
+    let mut child = command.spawn()?;
+    drop(command); // Release our copies of both writers before waiting for EOF.
+
+    let mut streams = [Some(stdout), Some(stderr)];
+    let mut data = [Vec::new(), Vec::new()];
+    let mut buf = [0u8; 16384];
+    let mut status = None;
+    let result = (|| {
+        loop {
+            if start.elapsed() >= timeout {
+                return Err(io::Error::new(ErrorKind::TimedOut, "child output timed out"));
+            }
+            let mut progress = false;
+            for (stream, bytes) in streams.iter_mut().zip(data.iter_mut()) {
+                let Some(reader) = stream.as_mut() else { continue };
+                match reader.read(&mut buf) {
+                    Ok(0) => *stream = None,
+                    Ok(n) => {
+                        progress = true;
+                        let max = match limit {
+                            CaptureLimit::Complete(max) => {
+                                if n > max - bytes.len() {
+                                    return Err(io::Error::new(
+                                        ErrorKind::InvalidData,
+                                        format!("child output exceeded {max} bytes per stream"),
+                                    ));
+                                }
+                                max
+                            }
+                            CaptureLimit::Prefix(max) => max,
+                        };
+                        bytes.extend_from_slice(&buf[..n.min(max - bytes.len())]);
+                    }
+                    Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if status.is_none() {
+                status = child.try_wait()?;
+            }
+            if let Some(exit) = status {
+                if streams.iter().all(Option::is_none) {
+                    return Ok(exit);
+                }
+            }
+            if !progress {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    })();
+    if result.is_err() && status.is_none() {
+        drop(streams);
+        if let Err(e) = child.kill() {
+            let id = child.id();
+            eprintln!("blaze-shell: failed stopping child {id}: {e}");
+            // A failed kill does not imply exit. Keep the deadline on the caller.
+            let _reaper = std::thread::Builder::new().spawn(move || {
+                if let Err(error) = child.wait() {
+                    eprintln!("blaze-shell: failed reaping child {id}: {error}");
+                }
+            })?;
+        } else {
+            child.wait()?;
+        }
+    }
+    let [stdout, stderr] = data;
+    Ok(std::process::Output { status: result?, stdout, stderr })
+}
+
 /// Stable sorting preserves every owner, even if the comparator panics.
 fn sort_owned_rows<T>(
     #[blaze::consumes] rows: &mut [T],
@@ -68,6 +163,32 @@ mod tests {
     use crate::prompt::{PromptInfo, abbreviate_home, read_git_head};
     use crate::rust_cell::{CELL_JSON_SENTINEL, synthesize_cell_source};
     use crate::view::{CellMetrics, HitAction};
+
+    #[test]
+    fn complete_capture_rejects_overflow_in_either_stream() {
+        for script in ["printf abc", "printf abc >&2"] {
+            let mut command = std::process::Command::new("/bin/sh");
+            command.args(["-c", script]);
+            let error = super::capture_command(
+                command,
+                std::time::Duration::from_secs(2),
+                super::CaptureLimit::Complete(2),
+            ).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        }
+    }
+
+    #[test]
+    fn inherited_output_descriptor_cannot_extend_deadline() {
+        let mut command = std::process::Command::new("/bin/sh");
+        command.args(["-c", "sleep 1 & exit 0"]);
+        let error = super::capture_command(
+            command,
+            std::time::Duration::from_millis(100),
+            super::CaptureLimit::Complete(32),
+        ).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
 
     fn layout_input<'a>(
         store: &'a BlockStore,

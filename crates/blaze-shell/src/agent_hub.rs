@@ -150,6 +150,14 @@ pub enum AgentHubAction {
     },
 }
 
+// A visible row can be replaced while a draft is open, even without keyboard input.
+struct DraftTarget {
+    id: String,
+    host: String,
+    is_remote: bool,
+    cwd: String,
+}
+
 /// Interactive multi-server Agent Fleet Hub state (`agent` command).
 pub struct AgentHub {
     pub local_host: String,
@@ -162,6 +170,7 @@ pub struct AgentHub {
     pub sidebar_ratio: f32,
     pub composing_new: bool,
     pub new_prompt: String,
+    draft_target: Option<DraftTarget>,
     /// When `false` (default), offline/unreachable SSH servers are hidden behind the `Offline: N` pill.
     pub show_offline: bool,
     pub offline_server_count: usize,
@@ -191,6 +200,7 @@ impl AgentHub {
             sidebar_ratio: 0.36,
             composing_new: false,
             new_prompt: String::new(),
+            draft_target: None,
             show_offline: false,
             offline_server_count: 0,
             online_server_count: 0,
@@ -219,6 +229,7 @@ impl AgentHub {
             sidebar_ratio: 0.36,
             composing_new: false,
             new_prompt: String::new(),
+            draft_target: None,
             show_offline: false,
             offline_server_count: 0,
             online_server_count: 0,
@@ -274,6 +285,17 @@ impl AgentHub {
 
     /// Open the inline `n` task prompt composer for the currently selected agent/server.
     pub fn start_compose_new(&mut self) {
+        if self.composing_new {
+            return;
+        }
+        let Some(a) = self.agents.get(self.selected) else { return };
+        self.draft_target = Some(DraftTarget {
+            id: a.id.clone(),
+            host: a.host.clone(),
+            is_remote: a.is_remote,
+            cwd: a.cwd.clone(),
+        });
+        self.status_msg = None;
         self.confirm_kill = None;
         self.composing_new = true;
         self.new_prompt.clear();
@@ -281,6 +303,9 @@ impl AgentHub {
 
     /// Build the [`AgentHubAction::EnterAgent`] payload for the currently selected record, if any.
     pub fn attach_selected_action(&self) -> Option<AgentHubAction> {
+        if self.composing_new {
+            return None;
+        }
         let a = self.agents.get(self.selected)?;
         Some(AgentHubAction::EnterAgent {
             host: a.host.clone(),
@@ -330,8 +355,9 @@ impl AgentHub {
                     "claude".to_owned()
                 };
             }
-            if let Some(pid) = rec.pid
-                && let Some(&ridx) = pid_row_idx.get(&pid)
+            if let Some((pid, ridx)) = rec.pid.and_then(|pid| {
+                pid_row_idx.get(&pid).map(|&idx| (pid, idx))
+            })
             {
                 let row = &self.sysmon.rows()[ridx];
                 rec.cpu_pct = row.cpu_pct;
@@ -653,10 +679,11 @@ impl AgentHub {
 
     /// Enter inline kill confirmation for the currently selected local live agent process.
     pub fn begin_kill_selected(&mut self) {
-        if let Some(ag) = self.agents.get(self.selected)
-            && !ag.is_remote
-            && let Some(pid) = ag.pid
-        {
+        if self.composing_new {
+            return;
+        }
+        if let Some(ag) = self.agents.get(self.selected).filter(|a| !a.is_remote) {
+            let Some(pid) = ag.pid else { return };
             let label = if !ag.kind_label.is_empty() && ag.kind_label != "local" {
                 format!("{} · {}", ag.kind_label, ag.name)
             } else {
@@ -817,32 +844,44 @@ impl AgentHub {
             match key {
                 "Escape" => {
                     self.composing_new = false;
+                    self.draft_target = None;
+                    self.status_msg = None;
                     self.new_prompt.clear();
                 }
                 "Backspace" => {
                     self.new_prompt.pop();
                 }
                 "Enter" => {
+                    let Some(target) = self.draft_target.take() else {
+                        self.status_msg = Some("No task target. Press Esc to cancel.".to_owned());
+                        return AgentHubAction::Continue;
+                    };
+                    if !self.agents.get(self.selected).is_some_and(|a| {
+                        a.id == target.id && a.host == target.host
+                            && a.is_remote == target.is_remote && a.cwd == target.cwd
+                    }) {
+                        self.status_msg = Some(format!(
+                            "Task paused. Reselect {} in {} or press Esc to cancel.",
+                            target.host, target.cwd
+                        ));
+                        self.draft_target = Some(target);
+                        return AgentHubAction::Continue;
+                    }
                     let prompt_txt = core::mem::take(&mut self.new_prompt);
                     self.composing_new = false;
-                    if let Some(a) = self.agents.get(self.selected) {
-                        return AgentHubAction::EnterAgent {
-                            host: a.host.clone(),
-                            is_remote: a.is_remote,
-                            cwd: a.cwd.clone(),
-                            prompt: if prompt_txt.trim().is_empty() {
-                                None
-                            } else {
-                                Some(prompt_txt)
-                            },
-                            pty_session_idx: None,
-                        };
-                    }
+                    self.status_msg = None;
+                    return AgentHubAction::EnterAgent {
+                        host: target.host,
+                        is_remote: target.is_remote,
+                        cwd: target.cwd,
+                        prompt: if prompt_txt.trim().is_empty() { None } else { Some(prompt_txt) },
+                        pty_session_idx: None,
+                    };
                 }
+                "Up" => self.move_selection(-1),
+                "Down" => self.move_selection(1),
                 _ => {
-                    if let Some(c) = ch
-                        && !c.is_control()
-                    {
+                    if let Some(c) = ch.filter(|c| !c.is_control()) {
                         self.new_prompt.push(c);
                     }
                 }
@@ -917,8 +956,53 @@ impl AgentHub {
                 self.begin_kill_selected();
                 AgentHubAction::Continue
             }
-            _ => AgentHubAction::Continue,
+            Some(_) | None => AgentHubAction::Continue,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_draft_tracks_reordering_and_never_moves_to_a_replacement_row() {
+        let remote = AgentRecord {
+            id: "alpha".to_owned(),
+            host: "alpha".to_owned(),
+            is_remote: true,
+            cwd: "/work".to_owned(),
+            reachability: Some(ServerReachability::Online { rtt_ms: 1 }),
+            ..AgentRecord::default()
+        };
+        let mut hub = AgentHub::from_records("local", vec![remote.clone()]);
+        hub.start_compose_new();
+        hub.new_prompt.push_str("review");
+        hub.all_agents.push(AgentRecord {
+            id: "local".to_owned(),
+            host: "local".to_owned(),
+            ..AgentRecord::default()
+        });
+        hub.rebuild_visible();
+        assert_eq!(hub.selected, 1);
+        hub.all_agents[0].reachability = Some(ServerReachability::Offline);
+        hub.rebuild_visible();
+        assert_eq!(hub.handle_key("Enter", None), AgentHubAction::Continue);
+        assert!(hub.composing_new);
+        assert_eq!(hub.new_prompt, "review");
+        assert!(hub.status_msg.is_some());
+
+        hub.all_agents[0] = remote;
+        hub.rebuild_visible();
+        assert_eq!(hub.attach_selected_action(), None);
+        hub.handle_key("Down", None);
+        assert_eq!(hub.handle_key("Enter", None), AgentHubAction::EnterAgent {
+            host: "alpha".to_owned(),
+            is_remote: true,
+            cwd: "/work".to_owned(),
+            prompt: Some("review".to_owned()),
+            pty_session_idx: None,
+        });
     }
 }
 
@@ -1090,9 +1174,10 @@ fn abbreviate_cmd_paths(cmd: &str, home: &str) -> String {
     };
     if s.contains("/private/var/folders/") {
         let parts: Vec<&str> = s.split_whitespace().collect();
-        if let Some(first) = parts.first()
-            && first.starts_with("/private/var/folders/")
-            && let Some(bin) = Path::new(first).file_name().and_then(|n| n.to_str())
+        if let Some(bin) = parts.first()
+            .filter(|first| first.starts_with("/private/var/folders/"))
+            .and_then(|first| Path::new(first).file_name())
+            .and_then(|n| n.to_str())
         {
             let mut rebuilt = bin.to_owned();
             for a in &parts[1..] {
@@ -1106,9 +1191,7 @@ fn abbreviate_cmd_paths(cmd: &str, home: &str) -> String {
 }
 
 fn strip_tailscale_suffix(host: &str) -> &str {
-    if let Some(idx) = host.find(".tail")
-        && host.ends_with(".ts.net")
-    {
+    if let Some(idx) = host.find(".tail").filter(|_| host.ends_with(".ts.net")) {
         return &host[..idx];
     }
     host
@@ -1167,7 +1250,6 @@ fn kind_chip_palette(kind: &str) -> ([f32; 4], [f32; 4], [f32; 4]) {
 
 /// Draw a compact non-interactive rounded chip badge (`claude`, `codex`, `da1`, `12ms`, `offline`).
 /// Returns the chip width in logical pixels.
-#[allow(clippy::too_many_arguments)]
 fn draw_compact_chip(
     scene: &mut Scene,
     x0: f32,
@@ -1264,7 +1346,6 @@ fn wrap_text_lines(text: &str, max_chars: usize) -> Vec<String> {
 // =============================================================================
 
 /// Lay out the unified multi-server `agent` fleet overview in Metal, keeping the top tab bar live!
-#[allow(clippy::too_many_arguments)]
 pub fn layout_agent_hub(
     hub: &mut AgentHub,
     store: &BlockStore,
@@ -1289,7 +1370,6 @@ pub fn layout_agent_hub(
 }
 
 /// Lay out the unified multi-server `agent` fleet overview inside a tiled pane.
-#[allow(clippy::too_many_arguments)]
 pub fn layout_agent_hub_pane(
     hub: &mut AgentHub,
     store: &BlockStore,
@@ -1318,7 +1398,6 @@ enum SidebarEntry {
     OfflineHelper { count: usize },
 }
 
-#[allow(clippy::too_many_arguments)]
 fn layout_agent_hub_inner(
     hub: &mut AgentHub,
     store: &BlockStore,
@@ -1645,9 +1724,7 @@ fn layout_agent_hub_inner(
         let mut lx = rx;
         let icon_s = (m.ch * 0.95).clamp(15.0, 20.0);
         let icon_y = cy + (hdr_row_h - icon_s) * 0.5;
-        if !ag.is_remote
-            && let Some(icon_path) = ag.origin_app_icon_path.as_ref()
-        {
+        if let Some(icon_path) = ag.origin_app_icon_path.as_ref().filter(|_| !ag.is_remote) {
             scene.image(lx, icon_y, icon_s, icon_s, icon_path.clone(), title_clip);
             lx += icon_s + 8.0;
         } else if ag.is_remote {
@@ -1861,7 +1938,8 @@ fn layout_agent_hub_inner(
             let ity = box_y0 + (box_h - m.ch) * 0.5;
             scene.text(rx + 10.0, ity, "❯", SERVER_ICON_SKY, true, false, right_clip);
             let ptxt = if hub.new_prompt.is_empty() {
-                format!("task for {} (Enter to launch, Esc to cancel)…", ag.host)
+                let host = hub.draft_target.as_ref().map_or(ag.host.as_str(), |t| t.host.as_str());
+                format!("task for {host} (Enter to launch, Esc to cancel)…")
             } else {
                 hub.new_prompt.clone()
             };
@@ -1905,7 +1983,6 @@ fn layout_agent_hub_inner(
     scene
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_sidebar_agent_row(
     scene: &mut Scene,
     ag: &AgentRecord,
@@ -2263,7 +2340,6 @@ fn status_pill_spec(ag: &AgentRecord) -> (String, [f32; 4], [f32; 4], [f32; 4], 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_metadata_card(
     scene: &mut Scene,
     ag: &AgentRecord,
@@ -2423,7 +2499,6 @@ fn draw_metadata_card(
     total_h
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_preview_card(
     scene: &mut Scene,
     ag: &AgentRecord,

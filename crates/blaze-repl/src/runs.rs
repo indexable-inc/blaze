@@ -15,7 +15,7 @@ use core::alloc::Allocator;
 use core::cmp::Ordering;
 use core::f64::consts::{LN_2, PI};
 
-use blaze_data::Value;
+use blaze_data::{Int, Value};
 use blaze_own::cap::{BTreeMap, CompactString, CompactVec};
 use blaze_own::{Alloc, DropWith};
 
@@ -257,6 +257,19 @@ pub fn rank_bottlenecks_table(
     let leak_idx = tb.col_index("cold_fast_leak");
     let rec_idx = tb.col_index("max_recoverable_ms");
 
+    for row in tb.rows.iter() {
+        let cells = row.as_slice();
+        let numeric = [Some(wall_idx), cpu_idx, avg_idx, ppar_idx, waste_idx, floor_idx, ratio_idx, rec_idx];
+        if cell_text(cells.get(phase_idx)).is_none()
+            || numeric.into_iter().flatten().any(|i| {
+                !cell_as_f64(cells.get(i)).is_some_and(|v| v >= 0.0 && (Some(i) != ppar_idx || v <= 1.0))
+            })
+            || leak_idx.is_some_and(|i| !matches!(cells.get(i), Some(CellValue::Bool(_))))
+        {
+            return Err(CompactString::from_str("invalid phase, numeric metric or leak flag in bottleneck row"));
+        }
+    }
+
     let cols = [
         "phase",
         "wall_ms",
@@ -279,11 +292,10 @@ pub fn rank_bottlenecks_table(
 
     for r in tb.rows.iter() {
         let phase_name = cell_text(r.as_slice().get(phase_idx)).unwrap_or("unknown");
-        let wall_ms = cell_as_f64(r.as_slice().get(wall_idx)).unwrap_or(0.0).max(0.0);
+        let wall_ms = cell_as_f64(r.as_slice().get(wall_idx)).unwrap_or(0.0);
         let cpu_ms = cpu_idx
             .and_then(|i| cell_as_f64(r.as_slice().get(i)))
-            .unwrap_or(wall_ms)
-            .max(0.0);
+            .unwrap_or(wall_ms);
         let leak = matches!(
             leak_idx.and_then(|i| r.as_slice().get(i)),
             Some(CellValue::Bool(true))
@@ -308,6 +320,10 @@ pub fn rank_bottlenecks_table(
         let max_recoverable_ms = rec_idx
             .and_then(|i| cell_as_f64(r.as_slice().get(i)))
             .unwrap_or(metrics.max_recoverable_ms);
+        if !wasted_core_ms.is_finite() || !floor_ratio.is_finite() {
+            TableValue::new(columns, rows).free();
+            return Err(CompactString::from_str("bottleneck metric overflow"));
+        }
 
         let mut row = CompactVec::with_capacity(cols.len());
         row.push(CellValue::Text(CompactString::from_str(phase_name)));
@@ -543,9 +559,7 @@ fn parse_all_spans(
             if let Some(rest) = line.strip_prefix("build phases") {
                 has_build_phases = true;
                 for key in ["front", "walk", "verify", "lto", "assemble", "link", "io", "launcher"] {
-                    if let Some(ms) = parse_kv_ms(rest, key)
-                        && ms > 0.0
-                    {
+                    if let Some(ms) = parse_kv_ms(rest, key).filter(|ms| *ms > 0.0) {
                         let cpu = lookup_cpu_or_default(&phase_cpu, key, ms, beside_cpu_total);
                         let leak = lto_cold_fast_leak && key == "lto";
                         push_span(&mut spans, key, "build", ms, cpu, leak);
@@ -553,9 +567,7 @@ fn parse_all_spans(
                 }
             } else if let Some(rest) = line.strip_prefix("lto phases") {
                 for key in ["bfs", "pgo", "inline", "prep", "emit"] {
-                    if let Some(ms) = parse_kv_ms(rest, key)
-                        && ms > 0.0
-                    {
+                    if let Some(ms) = parse_kv_ms(rest, key).filter(|ms| *ms > 0.0) {
                         if include_subphases || !has_build_phases {
                             let mut name = CompactString::from_str("lto.");
                             name.push_str(key);
@@ -572,9 +584,7 @@ fn parse_all_spans(
                         "assemble", "eh_room", "order", "fold", "reloc", "fixups", "eh", "write",
                         "uuid", "sign", "io",
                     ] {
-                        if let Some(ms) = parse_kv_ms(rest, key)
-                            && ms > 0.0
-                        {
+                        if let Some(ms) = parse_kv_ms(rest, key).filter(|ms| *ms > 0.0) {
                             let mut name = CompactString::from_str("link.");
                             name.push_str(key);
                             push_span(&mut spans, name.as_str(), "link", ms, ms, false);
@@ -588,9 +598,7 @@ fn parse_all_spans(
                     ("jit_loop_ms", "run.jit_loop"),
                     ("post_boot_image_ms", "run.post_boot_image"),
                 ] {
-                    if let Some(ms) = parse_kv_u64(rest, key).map(|v| v as f64)
-                        && ms > 0.0
-                    {
+                    if let Some(ms) = parse_kv_u64(rest, key).map(|v| v as f64).filter(|ms| *ms > 0.0) {
                         let leak = jit_cold_fast_leak && key == "jit_loop_ms";
                         push_span(&mut spans, label, "run", ms, ms, leak);
                     }
@@ -602,9 +610,7 @@ fn parse_all_spans(
                         ("verify_ms", "jit.verify"),
                         ("serve_ms", "jit.serve"),
                     ] {
-                        if let Some(ms) = parse_kv_u64(rest, key).map(|v| v as f64)
-                            && ms > 0.0
-                        {
+                        if let Some(ms) = parse_kv_u64(rest, key).map(|v| v as f64).filter(|ms| *ms > 0.0) {
                             let leak = jit_cold_fast_leak && key == "make_ms";
                             push_span(&mut spans, label, "jit", ms, ms, leak);
                         }
@@ -630,10 +636,8 @@ fn parse_all_spans(
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if let Some((k, v)) = line.split_once('=')
-                && let Some(ms) = parse_duration_ms(v.trim())
-                && ms > 0.0
-            {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            if let Some(ms) = parse_duration_ms(v.trim()).filter(|ms| *ms > 0.0) {
                 let mut name = CompactString::from_str("start.");
                 name.push_str(k.trim());
                 push_span(&mut spans, name.as_str(), "start", ms, ms, false);
@@ -648,9 +652,8 @@ fn parse_all_spans(
     });
     let mut unique: CompactVec<ParsedSpan> = CompactVec::new();
     while let Some(span) = spans.pop() {
-        if let Some(last) = unique.len().checked_sub(1)
-            && let Some(prev) = unique.get_mut_at(last)
-            && prev.phase.as_str() == span.phase.as_str()
+        if let Some(prev) = unique.as_mut_slice().last_mut()
+            .filter(|prev| prev.phase.as_str() == span.phase.as_str())
         {
             prev.wall_ms = prev.wall_ms.max(span.wall_ms);
             prev.cpu_ms = prev.cpu_ms.max(span.cpu_ms);
@@ -734,10 +737,10 @@ fn parse_meter_cpu_ms(metrics: &str) -> f64 {
     let mut prev: Option<&str> = None;
     for tok in metrics.split_whitespace() {
         let clean = tok.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '·'));
-        if matches!(prev, Some("user" | "sys"))
-            && let Some(ms) = parse_duration_ms(clean)
-        {
-            total += ms;
+        if matches!(prev, Some("user" | "sys")) {
+            if let Some(ms) = parse_duration_ms(clean) {
+                total += ms;
+            }
         }
         prev = Some(clean);
     }
@@ -773,10 +776,10 @@ fn parse_kv_u64(line: &str, key: &str) -> Option<u64> {
 fn find_kv_value<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     for tok in line.split_whitespace() {
         let clean = tok.trim_matches(|c: char| matches!(c, '(' | ')' | ',' | ';'));
-        if let Some((k, v)) = clean.split_once('=')
-            && k == key
-        {
-            return Some(v);
+        if let Some((k, v)) = clean.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
         }
     }
     None
@@ -838,12 +841,45 @@ pub fn parse_kpis_table(
             ));
         };
         for item in entries.iter() {
-            let Value::Map(map) = item else { continue };
-            let crate_name = map_str(map, "crate").unwrap_or("");
-            if let Some(want) = crate_filter
-                && !ident_eq_norm(crate_name, want)
-            {
+            let Value::Map(map) = item else {
+                TableValue::new(columns, rows).free();
+                return Err(CompactString::from_str("KPI ledger row must be a map"));
+            };
+            let crate_name = match map_str(map, "crate") {
+                Some(name) => name,
+                None if map.get("crate").is_none() => "",
+                None => {
+                    TableValue::new(columns, rows).free();
+                    return Err(CompactString::from_str("invalid text KPI field crate"));
+                }
+            };
+            if crate_filter.is_some_and(|want| !ident_eq_norm(crate_name, want)) {
                 continue;
+            }
+            // Missing fields retain the defaults for older ledgers. Invalid fields never do.
+            for key in ["revision_id", "warm_vs_cold", "thermal"] {
+                if map.get(key).is_some() && map_str(map, key).is_none() {
+                    TableValue::new(columns, rows).free();
+                    let mut msg = CompactString::from_str("invalid text KPI field ");
+                    msg.push_str(key);
+                    return Err(msg);
+                }
+            }
+            for key in ["binary_bytes", "fsyncs", "inlines", "cores", "cpu_load_milli", "ts_epoch_s"] {
+                if map.get(key).is_some() && map_i64(map, key).is_none() {
+                    TableValue::new(columns, rows).free();
+                    let mut msg = CompactString::from_str("invalid integer KPI field ");
+                    msg.push_str(key);
+                    return Err(msg);
+                }
+            }
+            for key in ["cold_ms", "warm_ms", "inc_ms", "rss_mb", "parallelism", "brier_score"] {
+                if map.get(key).is_some() && map_f64(map, key).is_none() {
+                    TableValue::new(columns, rows).free();
+                    let mut msg = CompactString::from_str("invalid numeric KPI field ");
+                    msg.push_str(key);
+                    return Err(msg);
+                }
             }
             let rev = map_str(map, "revision_id").unwrap_or("");
             let cold_ms = map_f64(map, "cold_ms").unwrap_or(0.0);
@@ -866,15 +902,16 @@ pub fn parse_kpis_table(
             let mut row = CompactVec::with_capacity(cols.len());
             row.push(CellValue::Text(CompactString::from_str(rev)));
             row.push(CellValue::Text(CompactString::from_str(crate_name)));
-            row.push(CellValue::Float(round2(cold_ms)));
-            row.push(CellValue::Float(round2(warm_ms)));
-            row.push(CellValue::Float(round2(inc_ms)));
-            row.push(CellValue::Float(round2(rss_mb)));
+            // These samples feed changepoint detection, including sub-millisecond changes.
+            row.push(CellValue::Float(cold_ms));
+            row.push(CellValue::Float(warm_ms));
+            row.push(CellValue::Float(inc_ms));
+            row.push(CellValue::Float(rss_mb));
             row.push(CellValue::Int(binary_bytes));
             row.push(CellValue::Int(fsyncs));
             row.push(CellValue::Int(inlines));
-            row.push(CellValue::Float(round2(parallelism)));
-            row.push(CellValue::Float(round3(brier_score)));
+            row.push(CellValue::Float(parallelism));
+            row.push(CellValue::Float(brier_score));
             row.push(CellValue::Int(cores));
             row.push(CellValue::Int(cpu_load_milli));
             row.push(CellValue::Text(CompactString::from_str(warm_vs_cold)));
@@ -943,7 +980,13 @@ pub fn detect_changepoints_table(
     let n = tb.rows.len();
     let mut values = CompactVec::with_capacity(n);
     for r in tb.rows.iter() {
-        values.push(finite_or(cell_as_f64(r.as_slice().get(val_idx)).unwrap_or(0.0), 0.0));
+        let Some(value) = cell_as_f64(r.as_slice().get(val_idx)) else {
+            values.free();
+            return Err(CompactString::from_str(
+                "`.changepoints` requires finite numeric values exactly representable as f64",
+            ));
+        };
+        values.push(value);
     }
 
     let (mu_init, sigma_init) = baseline_scale(values.as_slice());
@@ -1102,7 +1145,7 @@ pub fn detect_changepoints_table(
         row.push(CellValue::Text(CompactString::from_str(rev)));
         row.push(CellValue::Text(CompactString::from_str(krate)));
         row.push(CellValue::Text(CompactString::from_str(metric)));
-        row.push(CellValue::Float(round2(values[i])));
+        row.push(CellValue::Float(values[i]));
         row.push(CellValue::Int(map_lengths[i] as i64));
         row.push(CellValue::Float(round3(p_cps[i])));
         row.push(CellValue::Bool(is_alert));
@@ -1465,7 +1508,7 @@ fn mean_slice(xs: &[f64]) -> f64 {
 #[inline]
 fn round2(v: f64) -> f64 {
     if !v.is_finite() {
-        return 0.0;
+        return v;
     }
     let scaled = v * 100.0;
     if scaled.abs() > 1e15 {
@@ -1482,7 +1525,7 @@ fn round2(v: f64) -> f64 {
 #[inline]
 fn round3(v: f64) -> f64 {
     if !v.is_finite() {
-        return 0.0;
+        return v;
     }
     let scaled = v * 1000.0;
     if scaled.abs() > 1e15 {
@@ -1590,8 +1633,8 @@ fn student_t_log_pdf(x: f64, nu: f64, mu: f64, scale: f64) -> f64 {
 
 fn cell_as_f64(cell: Option<&CellValue>) -> Option<f64> {
     match cell? {
-        CellValue::Int(n) => Some(*n as f64),
-        CellValue::Float(f) => Some(*f),
+        CellValue::Int(n) => Int::from_i64(*n).as_f64_exact(),
+        CellValue::Float(f) => f.is_finite().then_some(*f),
         CellValue::Null | CellValue::Bool(_) | CellValue::Text(_) | CellValue::List(_) => None,
     }
 }
@@ -1632,18 +1675,16 @@ fn map_str<'a, A: Allocator>(map: &'a blaze_data::Map<A>, key: &str) -> Option<&
 }
 
 fn map_f64<A: Allocator>(map: &blaze_data::Map<A>, key: &str) -> Option<f64> {
-    match map.get(key)? {
-        Value::Float(f) => Some(*f),
-        Value::Int(n) => n.as_i64().map(|v| v as f64),
-        Value::Null | Value::Bool(_) | Value::Text(_) | Value::Bytes(_)
-        | Value::List(_) | Value::Map(_) => None,
-    }
+    map.get(key)?.as_f64().filter(|v| v.is_finite())
 }
 
 fn map_i64<A: Allocator>(map: &blaze_data::Map<A>, key: &str) -> Option<i64> {
     match map.get(key)? {
         Value::Int(n) => n.as_i64(),
-        Value::Float(f) => Some(*f as i64),
+        Value::Float(f) => {
+            let n = *f as i64;
+            (Int::from_i64(n).as_f64_exact() == Some(*f)).then_some(n)
+        }
         Value::Null | Value::Bool(_) | Value::Text(_) | Value::Bytes(_)
         | Value::List(_) | Value::Map(_) => None,
     }

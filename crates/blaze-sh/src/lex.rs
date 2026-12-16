@@ -10,7 +10,7 @@ use crate::Scoped;
 use crate::error::{ErrorKind, ShellError};
 use crate::span::Span;
 
-/// Maximum nesting depth for interpolated strings (`"a ("b ($c)")"`) and raw Rust blocks.
+/// Maximum nesting depth for interpolated strings (`"a ("b ($c)")"`).
 pub const MAX_LEX_DEPTH: usize = 64;
 
 /// Maximum number of `#` delimiters on raw hash strings (`r###'...'###`).
@@ -284,7 +284,15 @@ fn is_ident_continue(b: u8) -> bool {
 
 /// Tokenize `src` into a vector of tokens terminated by [`TokKind::Eof`].
 pub fn tokenize<'a>(src: &str, alloc: Alloc<'a>) -> Result<Scoped<'a, Vec<Token<'a>>>, ShellError<'a>> {
-    let mut lex = Lexer::new(src, 0);
+    tokenize_with_limit(src, MAX_TOKENS, alloc)
+}
+
+pub(crate) fn tokenize_with_limit<'a>(
+    src: &str,
+    limit: usize,
+    alloc: Alloc<'a>,
+) -> Result<Scoped<'a, Vec<Token<'a>>>, ShellError<'a>> {
+    let mut lex = Lexer::new(src, limit);
     with alloc = alloc {
         let mut out = lex.lex_until(false)?;
         let end = Span::from_usize(src.len(), src.len());
@@ -298,17 +306,19 @@ struct Lexer<'s> {
     bytes: &'s [u8],
     pos: usize,
     depth: usize,
+    remaining: usize,
     /// True when at the start of a statement (start of input, or immediately after `\n`, `;`, `{`).
     at_stmt_start: bool,
 }
 
 impl<'s> Lexer<'s> {
-    fn new(src: &'s str, depth: usize) -> Self {
+    fn new(src: &'s str, remaining: usize) -> Self {
         Lexer {
             src,
             bytes: src.as_bytes(),
             pos: 0,
-            depth,
+            depth: 0,
+            remaining,
             at_stmt_start: true,
         }
     }
@@ -334,6 +344,18 @@ impl<'s> Lexer<'s> {
         }
     }
 
+    fn charge<'a>(&mut self, alloc: Alloc<'a>) -> Result<(), ShellError<'a>> {
+        self.remaining = self.remaining.checked_sub(1).ok_or_else(|| {
+            ShellError::new(
+                ErrorKind::Budget,
+                Span::from_usize(self.pos, self.pos),
+                "token count limit exceeded",
+                alloc,
+            )
+        })?;
+        Ok(())
+    }
+
     fn lex_until<'a>(&mut self, stop_rparen: bool) -> Result<Scoped<'a, Vec<Token<'a>>>, ShellError<'a>>
     using alloc: Alloc<'a>
     {
@@ -341,15 +363,6 @@ impl<'s> Lexer<'s> {
         let mut paren_depth: usize = 0;
 
         while self.pos < self.bytes.len() {
-            if tokens.len() >= MAX_TOKENS {
-                return Err(ShellError::new(
-                    ErrorKind::Budget,
-                    Span::from_usize(self.pos, self.pos),
-                    "token count limit exceeded",
-                    alloc,
-                ));
-            }
-
             self.skip_hws();
             let Some(b) = self.peek() else {
                 break;
@@ -383,7 +396,12 @@ impl<'s> Lexer<'s> {
                 continue;
             }
 
-            // Newline (`\n` or `\r\n`).
+            // The closing delimiter belongs to the enclosing interpolation.
+            if stop_rparen && b == b')' && paren_depth == 0 {
+                break;
+            }
+            self.charge(alloc)?;
+
             if b == b'\n' || b == b'\r' {
                 let start = self.pos;
                 if b == b'\r' {
@@ -400,11 +418,6 @@ impl<'s> Lexer<'s> {
                 });
                 self.at_stmt_start = true;
                 continue;
-            }
-
-            // Stop at matching `)` when lexing inside a string interpolation `($expr)`.
-            if stop_rparen && b == b')' && paren_depth == 0 {
-                break;
             }
 
             // `:rs ` or `:rs\t` REPL shorthand at statement start.
@@ -430,22 +443,12 @@ impl<'s> Lexer<'s> {
             }
 
             let tok = self.lex_one()?;
-            match tok.kind {
-                TokKind::LParen => {
-                    paren_depth = paren_depth.saturating_add(1);
-                    self.at_stmt_start = false;
-                }
-                TokKind::RParen => {
-                    paren_depth = paren_depth.saturating_sub(1);
-                    self.at_stmt_start = false;
-                }
-                TokKind::Semi | TokKind::LBrace => {
-                    self.at_stmt_start = true;
-                }
-                _ => {
-                    self.at_stmt_start = false;
-                }
+            if matches!(tok.kind, TokKind::LParen) {
+                paren_depth = paren_depth.saturating_add(1);
+            } else if matches!(tok.kind, TokKind::RParen) {
+                paren_depth = paren_depth.saturating_sub(1);
             }
+            self.at_stmt_start = matches!(tok.kind, TokKind::Semi | TokKind::LBrace);
             tokens.push(tok);
         }
 
@@ -480,9 +483,7 @@ impl<'s> Lexer<'s> {
                 return self.lex_double_string(start);
             }
             self.pos += 1;
-            if let Some(next) = self.peek()
-                && is_ident_start(next)
-            {
+            if self.peek().is_some_and(is_ident_start) {
                 let name_start = self.pos;
                 while let Some(c) = self.peek() {
                     if is_ident_continue(c) {
@@ -504,11 +505,10 @@ impl<'s> Lexer<'s> {
         }
 
         // Raw hash string `r#'...'#`
-        if b == b'r'
-            && self.peek_at(1) == Some(b'#')
-            && let Some(tok) = self.try_lex_raw_hash_string(start)?
-        {
-            return Ok(tok);
+        if b == b'r' && self.peek_at(1) == Some(b'#') {
+            if let Some(tok) = self.try_lex_raw_hash_string(start)? {
+                return Ok(tok);
+            }
         }
 
         // Numbers (int, hex, bin, oct, float, size, duration)
@@ -741,6 +741,9 @@ impl<'s> Lexer<'s> {
                     b'0' => buf.push('\0'),
                     b'/' => buf.push('/'),
                     _ => {
+                        while !self.src.is_char_boundary(self.pos) {
+                            self.pos += 1;
+                        }
                         return Err(ShellError::new(
                             ErrorKind::Lex,
                             Span::from_usize(esc_start, self.pos),
@@ -764,15 +767,13 @@ impl<'s> Lexer<'s> {
                 }
                 let interp_start = self.pos;
                 self.pos += 1; // consume `(`
-                let mut sub = Lexer {
-                    src: self.src,
-                    bytes: self.bytes,
-                    pos: self.pos,
-                    depth: self.depth + 1,
-                    at_stmt_start: false,
-                };
-                let inner_tokens = sub.lex_until(true)?;
-                self.pos = sub.pos;
+                // Even an empty interpolation allocates a part. Charge it and
+                // its contents to the same submission as the enclosing string.
+                self.charge(alloc)?;
+                self.depth += 1;
+                self.at_stmt_start = false;
+                let inner_tokens = self.lex_until(true)?;
+                self.depth -= 1;
                 if self.peek() != Some(b')') {
                     return Err(ShellError::new(
                         ErrorKind::Lex,
@@ -807,9 +808,7 @@ impl<'s> Lexer<'s> {
 
     fn lex_number<'a>(&mut self, start: usize) -> Result<Token<'a>, ShellError<'a>> using alloc: Alloc<'a> {
         // Radix prefixes: 0x, 0b (only if followed by binary digits so `0b` = 0 bytes), 0o
-        if self.bytes[self.pos] == b'0'
-            && let Some(prefix) = self.peek_at(1)
-        {
+        if let (b'0', Some(prefix)) = (self.bytes[self.pos], self.peek_at(1)) {
             let radix = match prefix {
                 b'x' | b'X' => Some(16u32),
                 b'b' | b'B'
@@ -919,7 +918,8 @@ impl<'s> Lexer<'s> {
                         UnitKind::Size(m) | UnitKind::Duration(m) => m as f64,
                     };
                     let prod = f * mult;
-                    if !prod.is_finite() || prod < i64::MIN as f64 || prod > i64::MAX as f64 {
+                    // i64::MAX rounds up to 2^63 in f64, an exclusive upper bound.
+                    if !prod.is_finite() || prod < i64::MIN as f64 || prod >= -(i64::MIN as f64) {
                         return Err(ShellError::new(
                             ErrorKind::Overflow,
                             span,
@@ -1144,7 +1144,9 @@ fn scan_rust_braced_block(src: &str, open_pos: usize) -> RustBlockScan {
             let r_pos = if b == b'r' { i } else { i + 1 };
             let mut p = r_pos + 1;
             let mut hashes = 0usize;
-            while p < bytes.len() && bytes[p] == b'#' && hashes <= MAX_RAW_HASHES {
+            // Rust permits longer delimiters than shell raw strings. Stopping
+            // early would expose braces inside the literal to the shell.
+            while p < bytes.len() && bytes[p] == b'#' {
                 hashes += 1;
                 p += 1;
             }
@@ -1219,11 +1221,13 @@ fn scan_rust_braced_block(src: &str, open_pos: usize) -> RustBlockScan {
             } else if i + 1 < bytes.len()
                 && bytes[i + 1] != b'\''
                 && bytes[i + 1] != b'\n'
-                && let Some(ch) = src[i + 1..].chars().next()
-                && bytes.get(i + 1 + ch.len_utf8()) == Some(&b'\'')
             {
-                i = i + 1 + ch.len_utf8() + 1;
-                continue;
+                if let Some(ch) = src[i + 1..].chars().next() {
+                    if bytes.get(i + 1 + ch.len_utf8()) == Some(&b'\'') {
+                        i += ch.len_utf8() + 2;
+                        continue;
+                    }
+                }
             }
             // Otherwise it is a lifetime (`'a`, `'static`, `'_`); just advance past `'`.
             i += 1;
@@ -1264,18 +1268,17 @@ fn scan_rust_braced_block(src: &str, open_pos: usize) -> RustBlockScan {
 /// - unclosed `"..."`, `'...'`, `r#'...'#`, or `rust { ... }`,
 /// - or ends with a trailing `|` or `\` (ignoring trailing spaces/tabs/comments).
 pub fn is_incomplete(src: &str) -> bool {
-    is_incomplete_inner(src, 0, src.len(), 0).is_incomplete
+    matches!(is_incomplete_inner(src, 0, src.len(), 0), IncompleteScan::NeedMore)
 }
 
-struct IncompleteScan {
-    is_incomplete: bool,
-    end_pos: usize,
+enum IncompleteScan {
+    Complete(usize),
+    NeedMore,
+    // More input cannot fix a depth violation. Let the lexer report it.
+    Budget,
 }
 
 fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> IncompleteScan {
-    if depth >= MAX_LEX_DEPTH {
-        return IncompleteScan { is_incomplete: false, end_pos: limit };
-    }
     let bytes = src.as_bytes();
     let mut i = start;
     let mut brace_depth: usize = 0;
@@ -1312,7 +1315,7 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
 
         // Inside nested string interpolation, `)` at depth 0 closes the interpolation.
         if depth > 0 && b == b')' && paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 {
-            return IncompleteScan { is_incomplete: false, end_pos: i };
+            return IncompleteScan::Complete(i);
         }
 
         // Trailing backslash check (line continuation if followed by newline, incomplete if at EOF).
@@ -1371,13 +1374,16 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
                 i += 1;
             }
             if !closed {
-                return IncompleteScan { is_incomplete: true, end_pos: i };
+                return IncompleteScan::NeedMore;
             }
             continue;
         }
 
         // Double-quoted string (`"..."` or `$"..."`)
         if b == b'"' || (b == b'$' && bytes.get(i + 1) == Some(&b'"')) {
+            if depth >= MAX_LEX_DEPTH {
+                return IncompleteScan::Budget;
+            }
             trailing_pipe = false;
             trailing_backslash = false;
             at_stmt_start = false;
@@ -1389,15 +1395,15 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
             while i < limit {
                 if bytes[i] == b'\\' {
                     if i + 1 >= limit {
-                        return IncompleteScan { is_incomplete: true, end_pos: limit };
+                        return IncompleteScan::NeedMore;
                     }
                     i += 2;
                 } else if bytes[i] == b'(' {
-                    let sub = is_incomplete_inner(src, i + 1, limit, depth + 1);
-                    if sub.is_incomplete || sub.end_pos >= limit || bytes[sub.end_pos] != b')' {
-                        return IncompleteScan { is_incomplete: true, end_pos: sub.end_pos };
+                    match is_incomplete_inner(src, i + 1, limit, depth + 1) {
+                        IncompleteScan::Complete(end) => i = end + 1,
+                        IncompleteScan::NeedMore => return IncompleteScan::NeedMore,
+                        IncompleteScan::Budget => return IncompleteScan::Budget,
                     }
-                    i = sub.end_pos + 1;
                 } else if bytes[i] == b'"' {
                     i += 1;
                     closed = true;
@@ -1407,7 +1413,7 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
                 }
             }
             if !closed {
-                return IncompleteScan { is_incomplete: true, end_pos: i };
+                return IncompleteScan::NeedMore;
             }
             continue;
         }
@@ -1441,7 +1447,7 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
                     p += 1;
                 }
                 if !closed {
-                    return IncompleteScan { is_incomplete: true, end_pos: limit };
+                    return IncompleteScan::NeedMore;
                 }
                 continue;
             }
@@ -1475,11 +1481,9 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
                             i = close_end;
                         }
                         RustBlockScan::Unclosed => {
-                            return IncompleteScan { is_incomplete: true, end_pos: limit };
+                            return IncompleteScan::NeedMore;
                         }
-                        RustBlockScan::DepthExceeded(at) => {
-                            return IncompleteScan { is_incomplete: false, end_pos: at };
-                        }
+                        RustBlockScan::DepthExceeded(_) => return IncompleteScan::Budget,
                     }
                 }
             }
@@ -1542,12 +1546,14 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
         i += 1;
     }
 
-    let incomplete = brace_depth > 0
+    // At EOF any nested scan still needs its closing interpolation delimiter.
+    let incomplete = depth > 0
+        || brace_depth > 0
         || bracket_depth > 0
         || paren_depth > 0
         || trailing_pipe
         || trailing_backslash;
-    IncompleteScan { is_incomplete: incomplete, end_pos: i }
+    if incomplete { IncompleteScan::NeedMore } else { IncompleteScan::Complete(i) }
 }
 
 /// Infallible live syntax highlighter for the GUI shell editor.
@@ -1556,6 +1562,10 @@ fn is_incomplete_inner(src: &str, start: usize, limit: usize, depth: usize) -> I
 pub fn highlight<'a>(src: &str, alloc: Alloc<'a>) -> Scoped<'a, Vec<HighlightSpan>> {
     let mut out = Scoped::new(Vec::new(), alloc);
     with alloc = alloc { highlight_range(src, 0, src.len(), 0, &mut out); }
+    // The last segment can emit multiple spans in one iteration.
+    while out.len() > MAX_TOKENS {
+        let _ = out.pop();
+    }
     out
 }
 
@@ -1566,16 +1576,6 @@ fn highlight_range(
     depth: usize,
     out: &mut Vec<HighlightSpan>,
 ) -> usize using alloc: Alloc<'_> {
-    if depth >= MAX_LEX_DEPTH {
-        if start < limit {
-            out.push(HighlightSpan {
-                kind: HighlightKind::Error,
-                span: Span::from_usize(start, limit),
-            });
-        }
-        return limit;
-    }
-
     let bytes = src.as_bytes();
     let mut i = start;
     let mut expect_cmd = true;
@@ -1694,6 +1694,13 @@ fn highlight_range(
 
         // Double-quoted string (`"..."` or `$"..."`) with interpolation highlighting
         if b == b'"' || (b == b'$' && bytes.get(i + 1) == Some(&b'"')) {
+            if depth >= MAX_LEX_DEPTH {
+                out.push(HighlightSpan {
+                    kind: HighlightKind::Error,
+                    span: Span::from_usize(i, limit),
+                });
+                return limit;
+            }
             i = highlight_double_string(src, i, limit, depth, out);
             expect_cmd = false;
             at_stmt_start = false;
@@ -1762,7 +1769,7 @@ fn highlight_range(
                     Some(b'b' | b'B') => {
                         bytes.get(i + 2).is_some_and(|&c| c == b'0' || c == b'1' || c == b'_')
                     }
-                    _ => false,
+                    None | Some(_) => false,
                 };
             if is_radix {
                 let prefix = bytes[i + 1];
@@ -1932,7 +1939,7 @@ fn highlight_range(
                         span: Span::from_usize(id_start, file_end),
                     });
                     i = file_end;
-                    while i < limit
+                    while i < limit && out.len() < MAX_TOKENS
                         && (bytes[i] == b'.'
                             || (bytes[i] == b'?' && bytes.get(i + 1) == Some(&b'.')))
                     {
@@ -2091,7 +2098,9 @@ fn highlight_range(
             }
             b'.' if expect_cmd && bytes.get(i + 1) != Some(&b'/') => {
                 // Leading `.` / `.package.version` implicit-subject cell path!
-                while i < limit && (bytes[i] == b'.' || (bytes[i] == b'?' && bytes.get(i + 1) == Some(&b'.'))) {
+                while i < limit && out.len() < MAX_TOKENS
+                    && (bytes[i] == b'.' || (bytes[i] == b'?' && bytes.get(i + 1) == Some(&b'.')))
+                {
                     let sep_len = if bytes[i] == b'?' { 2 } else { 1 };
                     out.push(HighlightSpan {
                         kind: HighlightKind::Punct,
@@ -2222,11 +2231,15 @@ fn highlight_double_string(
                         span: Span::from_usize(seg_start, i),
                     });
                 }
+                let escape_start = i;
+                i += 2;
+                while !src.is_char_boundary(i) {
+                    i += 1;
+                }
                 out.push(HighlightSpan {
                     kind: HighlightKind::Error,
-                    span: Span::from_usize(i, i + 2),
+                    span: Span::from_usize(escape_start, i),
                 });
-                i += 2;
                 seg_start = i;
                 continue;
             }
@@ -2296,7 +2309,7 @@ fn scan_structured_data_file_end(src: &str, start: usize, first_ident_end: usize
                     let ok = match bytes.get(p) {
                         None => true,
                         Some(b' ' | b'\t' | b'\n' | b'\r' | b'.' | b'?' | b'[' | b'|' | b';' | b')' | b']' | b'}' | b',') => true,
-                        _ => false,
+                        Some(_) => false,
                     };
                     if ok && start < dot_pos {
                         return Some(p);

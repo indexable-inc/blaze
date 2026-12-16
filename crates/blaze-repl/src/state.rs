@@ -424,7 +424,9 @@ impl ReplStateTable {
         slot: StateSlot,
     ) -> Option<EvictedSlot> using alloc: Alloc<'_> {
         if let Some(pos) = self.slots.iter().position(|s| s.name.as_str() == slot.name.as_str()) {
-            let old = replace_linear(&mut self.slots[pos], slot);
+            // Rebinding creates the newest definition, dropped first on reset.
+            let old = self.slots.remove_shift(pos);
+            self.slots.push(slot);
             old.ty_text.free();
             Some(EvictedSlot {
                 name: old.name,

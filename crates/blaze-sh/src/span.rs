@@ -68,7 +68,10 @@ pub struct LineCol {
 
 /// Compute 1-based line/column and enclosing line byte range for `offset` inside `src`.
 pub fn line_col(src: &str, offset: u32) -> LineCol {
-    let target = (offset as usize).min(src.len());
+    let mut target = (offset as usize).min(src.len());
+    while !src.is_char_boundary(target) {
+        target -= 1;
+    }
     let mut line = 1u32;
     let mut line_start = 0usize;
     for (i, b) in src.bytes().enumerate() {
@@ -84,6 +87,6 @@ pub fn line_col(src: &str, offset: u32) -> LineCol {
         .find('\n')
         .map(|rel| line_start + rel)
         .unwrap_or(src.len());
-    let col = src[line_start..target.max(line_start).min(src.len())].chars().count() as u32 + 1;
+    let col = (src[line_start..target].chars().count() as u32).saturating_add(1);
     LineCol { line, col, line_start, line_end }
 }

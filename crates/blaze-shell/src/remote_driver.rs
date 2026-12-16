@@ -18,6 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use blaze_cli_spec::remote::{RemoteProvider, build_endpoint, parse_response};
 use blaze_own::Alloc;
+use blaze_sh::Scoped;
 
 use crate::git_meta_driver::avatar_cache_dir;
 
@@ -104,11 +105,12 @@ impl<T> CachedQuery<T> {
     fn insert_into(self, cache: &mut HashMap<String, Self>, key: String) {
         if cache.len() >= MAX_QUERY_CACHE_ENTRIES && !cache.contains_key(&key) {
             cache.retain(|_, entry| entry.fresh(self.fetched_at).is_some());
-            if cache.len() >= MAX_QUERY_CACHE_ENTRIES
-                && let Some(oldest) = cache.iter().min_by_key(|(_, v)| v.fetched_at)
+            if cache.len() >= MAX_QUERY_CACHE_ENTRIES {
+                if let Some(oldest) = cache.iter().min_by_key(|(_, v)| v.fetched_at)
                     .map(|(k, _)| k.clone())
-            {
-                cache.remove(&oldest);
+                {
+                    cache.remove(&oldest);
+                }
             }
         }
         cache.insert(key, self);
@@ -170,10 +172,10 @@ struct InFlightWorkerGuard {
 
 impl Drop for InFlightWorkerGuard {
     fn drop(&mut self) {
-        if let Some(set) = self.in_flight.get()
-            && let Ok(mut guard) = set.lock()
-        {
-            guard.remove(&self.key);
+        if let Some(set) = self.in_flight.get() {
+            if let Ok(mut guard) = set.lock() {
+                guard.remove(&self.key);
+            }
         }
         self.active_workers.fetch_sub(1, Ordering::AcqRel);
     }
@@ -307,14 +309,13 @@ pub fn query_remote_completions(provider: RemoteProvider, query: &str) -> Remote
 
                 let (candidates, ttl) = match fetch_remote_body(provider.clone(), &url) {
                     Some(body) => {
-                        let parsed = match parse_response(provider.clone(), &body, Alloc::global()) {
-                            Ok(parsed) => parsed,
+                        let alloc = Alloc::global();
+                        let parsed = match parse_response(provider, &body, alloc) {
+                            Ok(parsed) => Scoped::new(parsed, alloc),
                             Err(error) => {
                                 // Kept as the query's failure (shown by the completion menu),
                                 // never as an empty candidate list.
-                                if let Some(cache) = QUERY_CACHE.get()
-                                    && let Ok(mut map) = cache.lock()
-                                {
+                                if let Ok(mut map) = cache.lock() {
                                     map.insert_failed(key_bg, format!("{error} ({url})"), Instant::now());
                                 }
                                 drop(guard);
@@ -323,7 +324,7 @@ pub fn query_remote_completions(provider: RemoteProvider, query: &str) -> Remote
                             }
                         };
                         let mut out = Vec::with_capacity(parsed.len());
-                        for cand in parsed {
+                        for cand in parsed.as_slice() {
                             out.push(CachedCandidate {
                                 label: cand.label.as_str().to_owned(),
                                 insert: cand.insert.as_str().to_owned(),
@@ -355,9 +356,7 @@ pub fn query_remote_completions(provider: RemoteProvider, query: &str) -> Remote
                     })
                     .collect();
 
-                if let Some(cache) = QUERY_CACHE.get()
-                    && let Ok(mut map) = cache.lock()
-                {
+                if let Ok(mut map) = cache.lock() {
                     map.insert(key_bg, candidates, Instant::now(), ttl);
                 }
 
@@ -554,18 +553,18 @@ pub fn lookup_or_fetch_org_avatar(owner_login: &str, avatar_url: Option<&str>) -
 
     let now_instant = Instant::now();
     let mem = ORG_AVATAR_MEM.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = mem.lock()
-        && let Some(state) = guard.get(&sanitized)
-    {
-        match state {
-            OrgAvatarState::Ready { path, checked_at } => {
-                if is_cache_entry_fresh(*checked_at, now_instant, AVATAR_MEM_RECHECK_TTL) {
-                    return Some(path.clone());
+    if let Ok(guard) = mem.lock() {
+        if let Some(state) = guard.get(&sanitized) {
+            match state {
+                OrgAvatarState::Ready { path, checked_at } => {
+                    if is_cache_entry_fresh(*checked_at, now_instant, AVATAR_MEM_RECHECK_TTL) {
+                        return Some(path.clone());
+                    }
                 }
-            }
-            OrgAvatarState::Failed { failed_at } => {
-                if is_cache_entry_fresh(*failed_at, now_instant, AVATAR_FAIL_TTL) {
-                    return None;
+                OrgAvatarState::Failed { failed_at } => {
+                    if is_cache_entry_fresh(*failed_at, now_instant, AVATAR_FAIL_TTL) {
+                        return None;
+                    }
                 }
             }
         }

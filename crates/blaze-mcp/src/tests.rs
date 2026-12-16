@@ -1,7 +1,7 @@
 //! Comprehensive unit tests for `blaze-mcp`:
 //! - zero-stored-allocator layout proofs and leak-checked `Counting` + `DropWith`,
 //! - `initialize`, `notifications/initialized`, `ping`, `tools/list` (exact 2 tools),
-//! - `tools/call` for `blaze_eval` and `blaze_rpc` (zero schema drift via `blaze_api::decode_request_json`),
+//! - `tools/call` for `blaze_eval` and `blaze_rpc` (zero schema drift via `Request::from_value`),
 //! - strict JSON-RPC 2.0 envelope validation & error codes (`-32700`..`-32603`),
 //! - oversized frame refusal (`> MAX_MESSAGE_BYTES`),
 //! - deterministic `encode_tool_result_in` and `encode_error_in`.
@@ -19,8 +19,8 @@ use blaze_own::{
 use blaze_repl::{EvalResponse, ReplEdition};
 
 use crate::{
-    ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE, MAX_MESSAGE_BYTES,
-    McpCore, PROTOCOL_VERSION, RequestId, SERVER_NAME, Step, encode_error_in,
+    ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE, MAX_MESSAGE_BYTES,
+    McpCore, PROTOCOL_VERSION, RequestId, SERVER_NAME, Step, encode_error_in, encode_result_in,
     encode_tool_result_in, format_eval_summary_in, format_rpc_summary_in,
     parse_blaze_diagnostics, resolve_blaze_home_dir,
 };
@@ -139,7 +139,9 @@ fn tools_call_blaze_eval_happy_and_error_paths() {
                 id.free();
                 code.free();
             }
-            other => panic!("expected CallEval, got {other:?}"),
+            Step::NoReply | Step::Reply(_) | Step::CallRpc { .. } => {
+                panic!("expected CallEval, got {step:?}")
+            }
         }
 
         let step = core.step(
@@ -154,7 +156,9 @@ fn tools_call_blaze_eval_happy_and_error_paths() {
                 id.free();
                 code.free();
             }
-            other => panic!("expected CallEval, got {other:?}"),
+            Step::NoReply | Step::Reply(_) | Step::CallRpc { .. } => {
+                panic!("expected CallEval, got {step:?}")
+            }
         }
 
         let step = core.step(
@@ -190,11 +194,14 @@ fn tools_call_blaze_rpc_delegates_strictly_to_blaze_api() {
                         assert_eq!(target, Target::package("blaze-mcp", &counting));
                         assert_eq!(mode, CompileMode::Jit { eager: true });
                     }
-                    other => panic!("expected Build, got {other:?}"),
+                    Request::Check { .. } | Request::Run { .. } | Request::Test { .. }
+                    | Request::Why { .. } => panic!("expected Build, got {request:?}"),
                 }
                 id.free();
             }
-            other => panic!("expected CallRpc, got {other:?}"),
+            Step::NoReply | Step::Reply(_) | Step::CallEval { .. } => {
+                panic!("expected CallRpc, got {step:?}")
+            }
         }
 
         let step = core.step(
@@ -252,6 +259,12 @@ fn invalid_envelopes_unknown_methods_and_oversized_frames() {
             ),
             ERR_INVALID_PARAMS,
             None,
+        );
+
+        assert_error_code(
+            core.step(br#"{"jsonrpc":"2.0","id":"list","method":"tools/list","params":{"cursor":42}}"#),
+            ERR_INVALID_PARAMS,
+            Some("cursor"),
         );
 
         let huge = CompactVec::from_elem(b' ', MAX_MESSAGE_BYTES + 1);
@@ -432,5 +445,91 @@ fn diagnostics_skip_malformed_lines_and_release_owned_fields() {
     };
     assert_eq!(diagnostics.len(), 1);
     diagnostics.drop_with_alloc_elems(erased.handle());
+    counting.assert_empty();
+}
+
+#[test]
+fn only_notifications_can_skip_the_initialized_reply() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let mut core = McpCore::new();
+        let step = core.step(br#"{"jsonrpc":"2.0","method":"initialize"}"#);
+        assert!(matches!(step, Step::NoReply));
+        step.free();
+        let step = core.step(br#"{"jsonrpc":"2.0","method":"notifications/initialized","params":1}"#);
+        assert!(matches!(step, Step::NoReply));
+        step.free();
+        assert_error_code(
+            core.step(br#"{"jsonrpc":"2.0","method":"notifications/initialized","id":"x"}"#),
+            ERR_METHOD_NOT_FOUND,
+            Some("notifications/initialized"),
+        );
+        assert!(!core.is_initialized());
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn frame_limit_requires_a_complete_terminator() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let mut core = McpCore::new();
+        assert_error_code(
+            core.step(b"{\n\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":1}"),
+            ERR_PARSE,
+            None,
+        );
+        let mut frame = CompactVec::from_elem(b' ', MAX_MESSAGE_BYTES);
+        let ping = br#"{"jsonrpc":"2.0","method":"ping","id":1}"#;
+        frame.as_mut_slice()[..ping.len()].copy_from_slice(ping);
+        frame.push(b'\r');
+        assert_error_code(core.step(frame.as_slice()), ERR_INVALID_REQUEST, Some("MAX_MESSAGE_BYTES"));
+        frame.push(b'\n');
+        let step = core.step(frame.as_slice());
+        let Step::Reply(reply) = step else { panic!("expected a ping reply") };
+        assert_eq!(reply.as_str(), r#"{"id":1,"jsonrpc":"2.0","result":{}}"#);
+        reply.free();
+        frame.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn unwritable_result_leaves_return_an_error_with_the_original_id() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let id = RequestId::Text(CompactString::from_str("a\nb"));
+        let bytes = Value::Bytes(DataVec::new_in(&counting));
+        let reply = encode_result_in(&id, &bytes);
+        assert!(reply.as_str().contains(r#""id":"a\nb""#));
+        assert_error_code(Step::Reply(reply), ERR_INTERNAL, Some("bytes"));
+        let invalid: Value<&Counting<TestHeap>> = Value::Float(f64::NAN);
+        let reply = encode_tool_result_in(&id, "text", &invalid, false);
+        assert_error_code(Step::Reply(reply), ERR_INTERNAL, Some("cannot encode result"));
+        id.free();
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn deeply_nested_results_use_the_iterative_json_writer() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let mut body = Value::Null;
+        for _ in 0..4096 {
+            let mut items = DataVec::with_capacity_in(1, &counting);
+            items.push(body);
+            body = Value::List(items);
+        }
+        let id = RequestId::Null;
+        let reply = encode_result_in(&id, &body);
+        assert_eq!(reply.as_str().len(), r#"{"id":null,"jsonrpc":"2.0","result":null}"#.len() + 8192);
+        reply.free();
+        id.free();
+    }
     counting.assert_empty();
 }

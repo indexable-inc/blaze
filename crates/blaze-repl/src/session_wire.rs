@@ -15,18 +15,72 @@ use core::fmt;
 
 use blaze_data::{Cursor, Int, Map, ShapeError, ToValue, Value};
 use blaze_json::{
-    Limits as JsonLimits, WriteOptions as JsonWriteOptions, read_in, to_string_in,
+    Event, FromJsonError, Limits as JsonLimits, Reader, WriteOptions as JsonWriteOptions, read_in,
+    to_string_in,
 };
 use blaze_own::cap::CompactString;
 use blaze_own::{Alloc, DropWith, String as WireString, replace_linear};
 
-use crate::{EvalResponse, OutputFormat, ReplEdition, decode_eval_response_json};
+use crate::{EvalResponse, OutputFormat, ReplEdition, decode_eval_response};
 
 /// Folder beneath `<HOME>/.blaze` holding `.blzrepl` snapshots and private `0600` `.sock` files.
 pub const REPL_SESSION_FOLDER: &str = "repl";
 
 /// Maximum single session IPC frame size (4 MiB, Rule 18).
 pub const MAX_SESSION_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+pub(crate) const MAX_SESSION_DIAGNOSTICS: usize = 16_384;
+
+// Only diagnostics can repeat. Bound container widths before allocating a Value tree,
+// including for unknown fields that the strict cursor would otherwise reject too late.
+pub(crate) fn read_frame<'a>(
+    frame: &[u8],
+    most_depth: usize,
+) -> Result<Value<Alloc<'a>>, FromJsonError<Alloc<'a>>> using alloc: Alloc<'a> {
+    let limits = JsonLimits { most_bytes: MAX_SESSION_FRAME_BYTES, most_depth, ..JsonLimits::SHIPPED };
+    let invalid = |reason: &str| {
+        FromJsonError::Shape(Cursor::root(&Value::Null, alloc).invalid("session frame", &reason))
+    };
+    // The diagnostics list is one level above its objects, both for a bare
+    // EvalResponse (depth 3) and a SessionReply wrapping it (depth 4).
+    let mut reader = Reader::new_in(frame, limits, alloc)?;
+    let mut keys = [0usize; 5];
+    let mut diagnostics = 0;
+    while let Some(item) = reader.next()? {
+        let depth = reader.depth();
+        let fields = keys.get_mut(depth)
+            .ok_or_else(|| invalid("session frame nesting too deep"))?;
+        match item.event {
+            Event::StartMap => {
+                if most_depth >= 3 && depth == most_depth {
+                    diagnostics += 1;
+                    if diagnostics > MAX_SESSION_DIAGNOSTICS {
+                        return Err(invalid("too many session diagnostics"));
+                    }
+                }
+                *fields = 0;
+            }
+            Event::Key(_) => {
+                *fields += 1;
+                if *fields > 7 {
+                    return Err(invalid("too many session fields"));
+                }
+            }
+            Event::StartList => {
+                if most_depth < 3 || depth + 1 != most_depth {
+                    return Err(invalid("unexpected session list"));
+                }
+            }
+            Event::Null | Event::Bool(_) | Event::Int(_) | Event::Float(_) | Event::Text(_) => {
+                if most_depth >= 3 && depth + 1 == most_depth {
+                    return Err(invalid("expected session diagnostic object"));
+                }
+            }
+            Event::EndList | Event::EndMap => {}
+        }
+    }
+    Ok(read_in(frame, limits, alloc)?)
+}
 
 /// Maximum length of a user-provided session name (keeps Unix `sun_path` well below 104 bytes).
 pub const MAX_SESSION_NAME_LEN: usize = 32;
@@ -199,6 +253,9 @@ pub fn encode_session_request(
     let mut map = Map::new_in(alloc);
     match req {
         SessionRequest::Eval { code, reset, edition, format } => {
+            if code.len() > MAX_SESSION_FRAME_BYTES {
+                return Err(CompactString::from_str("session code exceeds MAX_SESSION_FRAME_BYTES"));
+            }
             put_str(&mut map, "op", "eval", &alloc);
             put_str(&mut map, "code", code.as_str(), &alloc);
             map.insert(WireString::from_str_in("reset", alloc), Value::Bool(*reset));
@@ -231,8 +288,9 @@ pub fn decode_session_request(
     if frame.len() > MAX_SESSION_FRAME_BYTES {
         return Err(CompactString::from_str("session frame exceeds MAX_SESSION_FRAME_BYTES"));
     }
-    let val = read_in(frame, JsonLimits { most_bytes: MAX_SESSION_FRAME_BYTES, ..JsonLimits::SHIPPED }, alloc)
-        .map_err(|_| CompactString::from_str("invalid JSON in session request"))?;
+    let val = read_frame(frame, 1).map_err(|err| {
+        CompactString::from_str(blaze_own::format_in!(alloc, "{err}").as_str())
+    })?;
     let cursor = Cursor::root(&val, alloc);
     let mut built: Option<SessionRequest> = None;
     let parsed: Result<(), ShapeError<Alloc<'_>>> = cursor.fields(|f| {
@@ -292,6 +350,31 @@ pub fn encode_session_reply(
     let mut map = Map::new_in(alloc);
     match reply {
         SessionReply::Eval(resp) => {
+            if resp.diagnostics.len() > MAX_SESSION_DIAGNOSTICS {
+                return Err(CompactString::from_str("too many session diagnostics"));
+            }
+            // Raw text is a lower bound. The final size check also counts escapes and keys.
+            let mut left = MAX_SESSION_FRAME_BYTES;
+            let mut charge = |s: &CompactString| {
+                left = left.checked_sub(s.len()).ok_or_else(|| {
+                    CompactString::from_str("session response exceeds MAX_SESSION_FRAME_BYTES")
+                })?;
+                Ok::<(), CompactString>(())
+            };
+            charge(&resp.stdout)?;
+            charge(&resp.stderr)?;
+            if let Some(value) = &resp.value {
+                charge(value)?;
+            }
+            for diag in resp.diagnostics.iter() {
+                charge(&diag.message)?;
+                if let Some(code) = &diag.code {
+                    charge(code)?;
+                }
+                if let Some(file) = &diag.file {
+                    charge(file)?;
+                }
+            }
             put_str(&mut map, "kind", "eval", &alloc);
             map.insert(WireString::from_str_in("response", alloc), resp.to_value(alloc));
         }
@@ -310,6 +393,9 @@ pub fn encode_session_reply(
         }
         SessionReply::Closed => put_str(&mut map, "kind", "closed", &alloc),
         SessionReply::Error(msg) => {
+            if msg.len() > MAX_SESSION_FRAME_BYTES {
+                return Err(CompactString::from_str("session error exceeds MAX_SESSION_FRAME_BYTES"));
+            }
             put_str(&mut map, "kind", "error", &alloc);
             put_str(&mut map, "message", msg.as_str(), &alloc);
         }
@@ -334,19 +420,16 @@ pub fn decode_session_reply(
     if frame.len() > MAX_SESSION_FRAME_BYTES {
         return Err(CompactString::from_str("session reply exceeds MAX_SESSION_FRAME_BYTES"));
     }
-    let val = read_in(frame, JsonLimits { most_bytes: MAX_SESSION_FRAME_BYTES, ..JsonLimits::SHIPPED }, alloc)
-        .map_err(|_| CompactString::from_str("invalid JSON in session reply"))?;
+    let val = read_frame(frame, 4).map_err(|err| {
+        CompactString::from_str(blaze_own::format_in!(alloc, "{err}").as_str())
+    })?;
     let cursor = Cursor::root(&val, alloc);
     let mut built: Option<SessionReply> = None;
     let parsed: Result<(), ShapeError<Alloc<'_>>> = cursor.fields(|f| {
         let reply = match f.cursor("kind")?.one_of(&["eval", "pong", "closed", "error"])? {
             0 => {
                 let rc = f.cursor("response")?;
-                let resp_json = to_string_in(rc.value(), JsonWriteOptions::COMPACT, alloc)
-                    .map_err(|_| rc.invalid("response", &"cannot re-encode response"))?;
-                let resp = decode_eval_response_json(resp_json.as_str())
-                    .map_err(|_| rc.invalid("response", &"invalid EvalResponse payload"))?;
-                SessionReply::Eval(resp)
+                SessionReply::Eval(decode_eval_response(&rc)?)
             }
             1 => SessionReply::Pong {
                 turn: f.take("turn")?,

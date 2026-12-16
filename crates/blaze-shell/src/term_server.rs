@@ -16,7 +16,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -176,11 +176,27 @@ struct GlobalRegistry(TermRegistry<'static>);
 // (thread-safe global allocator), and exclusive access is serialized by the enclosing `Mutex`.
 unsafe impl Send for GlobalRegistry {}
 
+enum UpdateFailure<T> {
+    Rejected(String),
+    Unsaved(T, String),
+}
+
+impl<T> UpdateFailure<T> {
+    fn message(self) -> String {
+        match self {
+            Self::Rejected(reason) | Self::Unsaved(_, reason) => reason,
+        }
+    }
+}
+
+const UNSAVED_JSON: &str =
+    r#"{"ok":false,"code":"persistence","error":"change applied in memory but not saved"}"#;
+
 /// Live terminal API server owning the registry, persistent file store, and Unix-domain socket.
 pub struct TermServer {
     registry: Mutex<GlobalRegistry>,
     revision: AtomicU64,
-    save_seq: AtomicU64,
+    save_seq: Mutex<u64>,
     pid: u32,
     store_path: PathBuf,
     socket_path: PathBuf,
@@ -206,14 +222,22 @@ pub fn start_global(home: &str) -> Arc<TermServer> {
                     .join("registry.json")
             });
         let pid = std::process::id();
-        let uid = current_uid();
-        let sock_dir = std::env::temp_dir();
-        let socket_path = sock_dir.join(format!("blaze-shell-{uid}-{pid}.sock"));
-        let server = TermServer::start(store_path, socket_path);
-        // SAFETY: called once at process boot before spawning PTYs or worker threads.
-        unsafe {
-            std::env::set_var(ENV_TERM_SOCK, &server.socket_path_str);
-            std::env::set_var(ENV_TERM_API, "1");
+        // Avoid PID reuse after a crash and keep the full name below Darwin's sun_path limit.
+        let stamp = std::time::UNIX_EPOCH.elapsed().unwrap_or_else(|e| e.duration()).as_nanos();
+        let socket_path = Path::new("/tmp").join(format!("blaze-{pid}-{stamp:x}.sock"));
+        let server = TermServer::start_with(store_path, socket_path, |path| {
+            // SAFETY: one-time process boot, before the listener or other workers start.
+            unsafe {
+                std::env::set_var(ENV_TERM_SOCK, path);
+                std::env::set_var(ENV_TERM_API, "1");
+            }
+        });
+        if server.stop.load(Ordering::Acquire) {
+            // SAFETY: startup failed before any listener thread was created.
+            unsafe {
+                std::env::remove_var(ENV_TERM_SOCK);
+                std::env::remove_var(ENV_TERM_API);
+            }
         }
         server
     }))
@@ -259,22 +283,13 @@ pub fn lookup_global_host_entity(host: &str) -> Option<EntitySnapshot> {
     GLOBAL_SERVER.get()?.lookup_host_entity(host)
 }
 
-fn current_uid() -> u32 {
-    fs::metadata("/dev/null")
-        .ok()
-        .and_then(|_| std::env::var("UID").ok().and_then(|s| s.parse::<u32>().ok()))
-        .unwrap_or_else(|| {
-            // Stable per-user fallback via home directory owner UID (zero FFI needed).
-            std::env::var("HOME")
-                .ok()
-                .and_then(|h| fs::metadata(h).ok().map(|m| m.uid()))
-                .unwrap_or(0)
-        })
-}
-
 impl TermServer {
     /// Start a live `TermServer` backed by `store_path` and serving requests on `socket_path`.
     pub fn start(store_path: PathBuf, socket_path: PathBuf) -> Arc<Self> {
+        Self::start_with(store_path, socket_path, |_| {})
+    }
+
+    fn start_with(store_path: PathBuf, socket_path: PathBuf, before_spawn: impl FnOnce(&Path)) -> Arc<Self> {
         let alloc = Alloc::global();
         let registry = match fs::read(&store_path) {
             Ok(bytes) if !bytes.is_empty() => match TermRegistry::decode_snapshot(&bytes, alloc) {
@@ -288,7 +303,13 @@ impl TermServer {
                     TermRegistry::new_in(alloc)
                 }
             },
-            _ => TermRegistry::new_in(alloc),
+            Ok(_) => TermRegistry::new_in(alloc),
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("blaze-shell: failed reading {}: {e}", store_path.display());
+                }
+                TermRegistry::new_in(alloc)
+            }
         };
         let init_rev = registry.revision();
         let socket_path_str = socket_path.to_string_lossy().into_owned();
@@ -296,7 +317,7 @@ impl TermServer {
         let server = Arc::new(Self {
             registry: Mutex::new(GlobalRegistry(registry)),
             revision: AtomicU64::new(init_rev),
-            save_seq: AtomicU64::new(0),
+            save_seq: Mutex::new(0),
             pid: std::process::id(),
             store_path,
             socket_path: socket_path.clone(),
@@ -305,21 +326,28 @@ impl TermServer {
             stat_cache: Mutex::new(HashMap::new()),
         });
 
-        let _ = fs::remove_file(&socket_path);
-        if let Some(parent) = socket_path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        match UnixListener::bind(&socket_path) {
+        // Only a successful bind grants ownership of the path for shutdown.
+        let bound = socket_path.parent().map_or(Ok(()), |parent| fs::create_dir_all(parent))
+            .and_then(|()| UnixListener::bind(&socket_path));
+        match bound {
             Ok(listener) => {
                 // Trust rule: restrict socket strictly to the owning user (`0600`).
-                let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600));
-                let _ = listener.set_nonblocking(true);
-                let srv = Arc::clone(&server);
-                let _ = thread::Builder::new()
-                    .name("blaze-term-api-server".to_owned())
-                    .spawn(move || accept_loop(listener, srv, stop));
+                let srv = Arc::downgrade(&server);
+                let started = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))
+                    .and_then(|()| listener.set_nonblocking(true))
+                    .and_then(|()| {
+                        before_spawn(&socket_path);
+                        thread::Builder::new()
+                            .name("blaze-term-api-server".to_owned())
+                            .spawn(move || accept_loop(listener, srv, stop))
+                    });
+                if let Err(e) = started {
+                    eprintln!("blaze-shell: failed to start listener {}: {e}", socket_path.display());
+                    server.shutdown();
+                }
             }
             Err(e) => {
+                server.stop.store(true, Ordering::Release);
                 eprintln!(
                     "blaze-shell: failed to bind terminal API socket {}: {e}",
                     socket_path.display()
@@ -350,16 +378,19 @@ impl TermServer {
         ServerMeta { pid: self.pid, socket_path: &self.socket_path_str }
     }
 
-    // Capture the revision and snapshot under one lock, then perform disk I/O after release.
+    // Serialize writers from mutation through rename. Readers only need the inner registry
+    // lock and can observe the new revision while its snapshot is being written.
     fn update_registry<T>(
         &self,
         apply: impl FnOnce(&mut TermRegistry<'static>) -> Result<(T, bool), String>,
-    ) -> Result<T, String> {
+    ) -> Result<T, UpdateFailure<T>> {
+        let mut seq = self.save_seq.lock()
+            .map_err(|_| UpdateFailure::Rejected("store lock poisoned".to_owned()))?;
         let (value, bytes) = {
-            let mut guard =
-                self.registry.lock().map_err(|_| "registry lock poisoned".to_owned())?;
+            let mut guard = self.registry.lock()
+                .map_err(|_| UpdateFailure::Rejected("registry lock poisoned".to_owned()))?;
             let reg = &mut guard.0;
-            let (value, mutated) = apply(reg)?;
+            let (value, mutated) = apply(reg).map_err(UpdateFailure::Rejected)?;
             let bytes = mutated.then(|| {
                 self.revision.store(reg.revision(), Ordering::Release);
                 let alloc = reg.allocator();
@@ -368,7 +399,13 @@ impl TermServer {
             (value, bytes)
         };
         if let Some(bytes) = bytes {
-            self.persist_atomic(bytes.as_str().as_bytes());
+            *seq = (*seq).wrapping_add(1);
+            if let Err(e) = self.persist_atomic(bytes.as_str().as_bytes(), *seq) {
+                let reason = format!(
+                    "change applied in memory but not saved to {}: {e}", self.store_path.display()
+                );
+                return Err(UpdateFailure::Unsaved(value, reason));
+            }
         }
         Ok(value)
     }
@@ -381,8 +418,15 @@ impl TermServer {
             let resp = LinearGuard::new(resp, |s| s.drop_with(alloc));
             Ok((resp.as_str().to_owned(), mutated))
         })
-        .unwrap_or_else(|_| {
-            r#"{"ok":false,"code":"internal","error":"registry lock poisoned"}"#.to_owned()
+        .unwrap_or_else(|failure| match failure {
+            UpdateFailure::Rejected(reason) => {
+                eprintln!("blaze-shell: {reason}");
+                r#"{"ok":false,"code":"internal","error":"registry unavailable"}"#.to_owned()
+            }
+            UpdateFailure::Unsaved(_, reason) => {
+                eprintln!("blaze-shell: {reason}");
+                UNSAVED_JSON.to_owned()
+            }
         })
     }
 
@@ -396,39 +440,34 @@ impl TermServer {
             let reply = outcome.reply_osc.as_ref().map(|s| s.as_str().to_owned());
             Ok(((outcome.mutated, reply), outcome.mutated))
         })
-        .unwrap_or((false, None))
+        .unwrap_or_else(|failure| match failure {
+            UpdateFailure::Rejected(reason) => {
+                eprintln!("blaze-shell: {reason}");
+                (false, None)
+            }
+            UpdateFailure::Unsaved((mutated, reply), reason) => {
+                eprintln!("blaze-shell: {reason}");
+                (mutated, reply.map(|_| format!("\x1b]7770;{UNSAVED_JSON}\x1b\\")))
+            }
+        })
     }
 
-    fn persist_atomic(&self, bytes: &[u8]) {
-        if let Some(parent) = self.store_path.parent()
-            && let Err(e) = fs::create_dir_all(parent)
-        {
-            eprintln!("blaze-shell: failed to create term-store dir {}: {e}", parent.display());
-            return;
+    fn persist_atomic(&self, bytes: &[u8], seq: u64) -> std::io::Result<()> {
+        if let Some(parent) = self.store_path.parent() {
+            fs::create_dir_all(parent)?;
         }
-        let seq = self.save_seq.fetch_add(1, Ordering::Relaxed);
         let tmp = self.store_path.with_extension(format!("json.tmp.{}.{seq}", self.pid));
-        match fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp) {
-            Ok(mut file) => {
-                if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-                    eprintln!("blaze-shell: failed writing term-store {}: {e}", tmp.display());
-                    let _ = fs::remove_file(&tmp);
-                    return;
-                }
-                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-                if let Err(e) = fs::rename(&tmp, &self.store_path) {
-                    eprintln!(
-                        "blaze-shell: failed renaming term-store {} -> {}: {e}",
-                        tmp.display(),
-                        self.store_path.display()
-                    );
-                    let _ = fs::remove_file(&tmp);
-                }
-            }
-            Err(e) => {
-                eprintln!("blaze-shell: failed opening term-store temp {}: {e}", tmp.display());
+        let mut file = fs::OpenOptions::new().write(true).create(true).truncate(true).open(&tmp)?;
+        let result = file.set_permissions(fs::Permissions::from_mode(0o600))
+            .and_then(|()| file.write_all(bytes))
+            .and_then(|()| file.sync_all())
+            .and_then(|()| fs::rename(&tmp, &self.store_path));
+        if result.is_err() {
+            if let Err(e) = fs::remove_file(&tmp) {
+                eprintln!("blaze-shell: failed removing {}: {e}", tmp.display());
             }
         }
+        result
     }
 
     pub fn symbol_by_name(&self, name: &str) -> Option<SymbolSnapshot> {
@@ -481,11 +520,12 @@ impl TermServer {
 
     fn cached_stat(&self, path: &Path) -> Option<(u64, u64)> {
         let now = Instant::now();
-        if let Ok(cache) = self.stat_cache.lock()
-            && let Some(entry) = cache.get(path)
-            && now.duration_since(entry.checked_at) < Duration::from_millis(1200)
-        {
-            return entry.dev_ino;
+        if let Ok(cache) = self.stat_cache.lock() {
+            if let Some(entry) = cache.get(path) {
+                if now.duration_since(entry.checked_at) < Duration::from_millis(1200) {
+                    return entry.dev_ino;
+                }
+            }
         }
         let dev_ino = stat_file_dev_ino(path);
         if let Ok(mut cache) = self.stat_cache.lock() {
@@ -525,8 +565,8 @@ impl TermServer {
                 break;
             }
             depth += 1;
-            if let Some((dev, ino)) = self.cached_stat(dir)
-                && let Some(hit) = self.lookup_file_entity(dev, ino)
+            if let Some(hit) = self.cached_stat(dir)
+                .and_then(|(dev, ino)| self.lookup_file_entity(dev, ino))
             {
                 return Some(hit);
             }
@@ -551,6 +591,7 @@ impl TermServer {
                 Err(e) => Err(LinearGuard::new(e, |e| e.drop_with(alloc)).to_string()),
             }
         })
+        .map_err(UpdateFailure::message)
     }
 
     pub fn unregister_symbol(&self, name: &str) -> Result<bool, String> {
@@ -558,6 +599,7 @@ impl TermServer {
             let removed = reg.unregister_symbol(name);
             Ok((removed, removed))
         })
+        .map_err(UpdateFailure::message)
     }
 
     pub fn bind_entity(
@@ -571,6 +613,7 @@ impl TermServer {
                 Err(e) => Err(LinearGuard::new(e, |e| e.drop_with(alloc)).to_string()),
             }
         })
+        .map_err(UpdateFailure::message)
     }
 
     pub fn unbind_entity(&self, kind: EntityKind, id: &str) -> Result<bool, String> {
@@ -578,12 +621,18 @@ impl TermServer {
             let removed = reg.unbind_entity(kind, id);
             Ok((removed, removed))
         })
+        .map_err(UpdateFailure::message)
     }
 
     /// Stop the Unix socket accept loop and remove the socket file.
     pub fn shutdown(&self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = fs::remove_file(&self.socket_path);
+        if !self.stop.swap(true, Ordering::SeqCst) {
+            if let Err(e) = fs::remove_file(&self.socket_path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!("blaze-shell: failed removing {}: {e}", self.socket_path.display());
+                }
+            }
+        }
     }
 }
 
@@ -593,14 +642,17 @@ impl Drop for TermServer {
     }
 }
 
-fn accept_loop(listener: UnixListener, server: Arc<TermServer>, stop: Arc<AtomicBool>) {
+fn accept_loop(listener: UnixListener, server: Weak<TermServer>, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _addr)) => {
-                let srv = Arc::clone(&server);
-                let _ = thread::Builder::new()
+                let srv = Weak::clone(&server);
+                if let Err(e) = thread::Builder::new()
                     .name("blaze-term-api-conn".to_owned())
-                    .spawn(move || handle_client(stream, &srv));
+                    .spawn(move || handle_client(stream, &srv))
+                {
+                    eprintln!("blaze-shell: failed to start terminal client: {e}");
+                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(12));
@@ -615,12 +667,16 @@ fn accept_loop(listener: UnixListener, server: Arc<TermServer>, stop: Arc<Atomic
     }
 }
 
-fn handle_client(stream: UnixStream, server: &TermServer) {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let Ok(mut writer) = stream.try_clone() else { return };
-    let mut reader = BufReader::new(stream);
+fn handle_client(stream: UnixStream, server: &Weak<TermServer>) {
+    if let Err(e) = stream.set_nonblocking(false)
+        .and_then(|()| stream.set_read_timeout(Some(Duration::from_secs(2))))
+        .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(2))))
+    {
+        eprintln!("blaze-shell: failed configuring terminal client: {e}");
+        return;
+    }
+    let mut writer = &stream;
+    let mut reader = BufReader::new(&stream);
     let mut line = Vec::new();
     // Cap requests per connection so a runaway client cannot hold a thread forever.
     for _ in 0..256 {
@@ -671,7 +727,11 @@ fn handle_client(stream: UnixStream, server: &TermServer) {
             "{\"ok\":false,\"code\":\"too_large\",\"error\":\"request exceeds 4 MiB limit\"}"
                 .to_owned()
         } else {
-            server.handle_json(&line)
+            let Some(live) = server.upgrade() else { return };
+            if live.stop.load(Ordering::Acquire) {
+                return;
+            }
+            live.handle_json(&line)
         };
         if writer.write_all(reply.as_bytes()).is_err()
             || writer.write_all(b"\n").is_err()
@@ -687,8 +747,9 @@ fn handle_client(stream: UnixStream, server: &TermServer) {
 pub fn send_socket_request(sock_path: &Path, request_json: &str) -> Result<String, String> {
     let mut stream = UnixStream::connect(sock_path)
         .map_err(|e| format!("failed to connect to {}: {e}", sock_path.display()))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    stream.set_read_timeout(Some(Duration::from_secs(3)))
+        .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(3))))
+        .map_err(|e| format!("failed configuring timeouts for {}: {e}", sock_path.display()))?;
     stream
         .write_all(request_json.as_bytes())
         .and_then(|()| stream.write_all(b"\n"))
@@ -723,18 +784,12 @@ fn parse_codepoint_arg(s: &str) -> Result<u32, String> {
 }
 
 fn resolve_cli_path(cwd: &str, raw: &str) -> PathBuf {
-    let expanded = if let Some(rest) = raw.strip_prefix("~/")
-        && let Ok(home) = std::env::var("HOME")
-    {
-        PathBuf::from(home).join(rest)
-    } else if raw == "~"
-        && let Ok(home) = std::env::var("HOME")
-    {
-        PathBuf::from(home)
-    } else {
-        let p = Path::new(raw);
-        if p.is_absolute() { p.to_path_buf() } else { Path::new(cwd).join(p) }
-    };
+    let mut expanded = Path::new(cwd).join(raw);
+    if let Ok(rest) = Path::new(raw).strip_prefix("~") {
+        if let Ok(home) = std::env::var("HOME") {
+            expanded = PathBuf::from(home).join(rest);
+        }
+    }
     fs::canonicalize(&expanded).unwrap_or(expanded)
 }
 
@@ -1311,9 +1366,78 @@ mod tests {
 
     fn temp_root(tag: &str) -> PathBuf {
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("blaze-term-srv-{tag}-{}-{nanos}", std::process::id()));
+        // Keep Unix socket names below Darwin's sun_path limit even with a long TMPDIR.
+        let dir = Path::new("/tmp").join(format!("blaze-term-srv-{tag}-{}-{nanos}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn dropping_a_server_releases_its_socket_exactly_once() {
+        let dir = temp_root("drop");
+        let socket = dir.join("term.sock");
+        let old = TermServer::start(dir.join("old.json"), socket.clone());
+        assert!(socket.exists());
+        let duplicate = TermServer::start(dir.join("duplicate.json"), socket.clone());
+        drop(duplicate);
+        assert!(socket.exists());
+        old.shutdown();
+        let current = TermServer::start(dir.join("new.json"), socket.clone());
+        drop(old);
+        assert!(socket.exists());
+        drop(current);
+        assert!(!socket.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_publication_reports_the_live_mutation() {
+        let dir = temp_root("save");
+        let store = dir.join("store");
+        fs::create_dir(&store).unwrap(); // rename of a file onto a directory must fail
+        let srv = TermServer::start(store, dir.join("term.sock"));
+        let response = srv.handle_json(
+            br#"{"op":"symbol.register","name":"one","kind":"text","text":"1"}"#,
+        );
+        assert_eq!(response, UNSAVED_JSON);
+        assert!(srv.symbol_by_name("one").is_some());
+        let (changed, reply) = srv.handle_osc_7770(
+            br#"{"op":"symbol.register","name":"two","kind":"text","text":"2","reply":true}"#,
+        );
+        assert!(changed);
+        assert_eq!(reply.unwrap(), format!("\x1b]7770;{UNSAVED_JSON}\x1b\\"));
+        assert!(srv.unregister_symbol("one").unwrap_err().contains("not saved"));
+        drop(srv);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn concurrent_writers_publish_the_complete_registry() {
+        let dir = temp_root("writers");
+        let store = dir.join("registry.json");
+        let srv = TermServer::start(store.clone(), dir.join("term.sock"));
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let mut writers = Vec::new();
+        for name in ["one", "two"] {
+            let server = Arc::clone(&srv);
+            let start = Arc::clone(&gate);
+            writers.push(thread::spawn(move || {
+                let request = format!(
+                    r#"{{"op":"symbol.register","name":"{name}","kind":"text","text":"X"}}"#
+                );
+                start.wait();
+                assert!(server.handle_json(request.as_bytes()).contains("\"ok\":true"));
+            }));
+        }
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        drop(srv);
+        let restored = TermServer::start(store, dir.join("term.sock"));
+        assert!(restored.symbol_by_name("one").is_some());
+        assert!(restored.symbol_by_name("two").is_some());
+        drop(restored);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -19,6 +19,52 @@ fn alloc() -> Alloc<'static> {
 }
 
 #[test]
+fn rust_raw_string_delimiters_keep_braces_inside_cell() {
+    let hashes = "#".repeat(66);
+    let src = std::format!("rust {{ r{hashes}\"a\" }}; echo hidden \"{hashes} }}");
+    let tokens = crate::lex::tokenize(&src, alloc()).unwrap();
+    assert_eq!(tokens.len(), 2);
+    assert!(matches!(&tokens[0].kind, crate::lex::TokKind::RustCell(_)));
+    assert_eq!(tokens[0].span.slice(&src), src.as_str());
+}
+
+#[test]
+fn invalid_unicode_escape_has_whole_scalar_spans() {
+    let src = r#""\🦀ok""#;
+    let err = crate::lex::tokenize(src, alloc()).unwrap_err();
+    assert_eq!(err.span, Span::new(1, 6));
+    let spans = highlight(src, alloc());
+    assert_eq!(spans[1].kind, crate::lex::HighlightKind::Error);
+    assert_eq!(spans[1].span, err.span);
+    assert_eq!(spans[2].span.slice(src), "ok\"");
+}
+
+#[test]
+fn interpolation_shares_submission_budget() {
+    use crate::lex::tokenize_with_limit;
+    let src = r#""(1)(2)""#;
+    assert!(tokenize_with_limit(src, 5, alloc()).is_ok());
+    assert_eq!(tokenize_with_limit(src, 4, alloc()).unwrap_err().kind, ErrorKind::Budget);
+    assert_eq!(tokenize_with_limit(r#""()()""#, 2, alloc()).unwrap_err().kind, ErrorKind::Budget);
+}
+
+#[test]
+fn chained_path_highlights_stop_at_token_budget() {
+    let path = ".x".repeat(crate::lex::MAX_TOKENS / 2 + 1);
+    assert_eq!(highlight(&path, alloc()).len(), crate::lex::MAX_TOKENS);
+    let mut file = StdString::from("data.json");
+    file.push_str(&path);
+    assert_eq!(highlight(&file, alloc()).len(), crate::lex::MAX_TOKENS);
+}
+
+#[test]
+fn floating_unit_rejects_two_to_the_63rd() {
+    let err = crate::lex::tokenize("9223372036854775808.0ns", alloc()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Overflow);
+    assert!(crate::lex::tokenize("9223372036854775807ns", alloc()).is_ok());
+}
+
+#[test]
 fn nested_shell_owners_release_on_error_clone_and_cancellation() {
     let counting = blaze_own::testing::Counting::new(alloc());
     let erased = blaze_own::Erased::new(&counting);
@@ -347,6 +393,132 @@ fn base_state() -> EngineState<'static> {
 }
 
 #[test]
+fn diagnostics_round_interior_offsets_to_the_scalar_start() {
+    let pos = crate::line_col("a\nb🦀!", 5);
+    assert_eq!((pos.line, pos.col, pos.line_start, pos.line_end), (2, 2, 2, 8));
+}
+
+#[test]
+fn explicit_returns_stop_defs_and_closures() {
+    let mut host = FakeHost::new();
+    for src in [
+        "def answer [] { 1; return 42; 2 }; answer",
+        "[42] | each {|x| 1; return $x; 2 } | math sum",
+    ] {
+        assert_eq!(host.run(src, base_state()).value, Value::Int(42));
+    }
+}
+
+#[test]
+fn json_lines_never_returns_a_partial_success() {
+    let mut host = FakeHost::new();
+    let bad = b"1\n{\n3\n";
+    host.files.insert("/work/bad.jsonl".into(), bad.to_vec());
+    let out = host.run("open bad.jsonl", base_state());
+    assert!(matches!(out.value, Value::Error(ref e)
+        if e.kind == ErrorKind::Format && e.message.as_str().contains("line 2")));
+    assert!(crate::builtins::parse_open_preview("bad.jsonl", bad, alloc()).is_none());
+    host.files.insert("/work/good.jsonl".into(), b"1\r\n2".to_vec());
+    assert_eq!(host.run("open good.jsonl | length", base_state()).value, Value::Int(2));
+}
+
+#[test]
+fn repeated_streams_share_a_replay_budget() {
+    let mut machine = Machine::new_with_fuel("loop { print 1 }", base_state(), 1024);
+    let mut streams = 0;
+    loop {
+        match machine.step() {
+            Step::Stream(_) => {
+                streams += 1;
+                assert!(streams < 1024);
+            }
+            Step::Need(_) => panic!("print should not request IO"),
+            Step::Done(out) => {
+                assert!(streams > 0);
+                assert!(matches!(out.value, Value::Error(ref e)
+                    if e.kind == ErrorKind::Budget && e.message.as_str().contains("replay")));
+                break;
+            }
+        }
+    }
+}
+
+#[test]
+fn completed_machine_releases_replay_buffers_and_ignores_late_answers() {
+    let counting = blaze_own::testing::Counting::new(alloc());
+    let erased = blaze_own::Erased::new(&counting);
+    let a = erased.handle();
+    for omit_answer in [false, true] {
+        let mut machine = Machine::new("open hello.txt", EngineState::new("/work", &[], a));
+        let before = counting.live_bytes();
+        assert!(matches!(machine.step(), Step::Need(_)));
+        if !omit_answer {
+            let bytes = with alloc = a { Vec::from_slice(b"hello") };
+            machine.answer(Answer::FileBytes(Scoped::new(bytes, a)));
+        }
+        assert!(matches!(machine.step(), Step::Done(_)));
+        machine.answer(Answer::Ok);
+        assert_eq!(counting.live_bytes(), before);
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn caught_failure_restores_exit_tracking_with_the_state() {
+    let mut host = FakeHost::new();
+    let mut state = base_state();
+    state.last_exit = 17;
+    let out = host.run("try { ^upper; 1 / 0 } catch {|e| 42 }", state);
+    assert_eq!(host.spawns.len(), 1);
+    assert_eq!(out.value, Value::Int(42));
+    assert_eq!((out.exit_code, out.state.last_exit), (0, 0));
+}
+
+#[test]
+fn recursive_defaults_consume_the_evaluation_depth_budget() {
+    let mut host = FakeHost::new();
+    let out = host.run("def recurse [x = (recurse)] { $x }; recurse", base_state());
+    assert!(matches!(out.value, Value::Error(ref e) if e.kind == ErrorKind::Budget));
+}
+
+#[test]
+fn copied_payloads_consume_fuel_even_for_short_expressions() {
+    let mut state = base_state();
+    state.set_var("s", Value::string(&"x".repeat(1024), alloc()), false);
+    state.set_var("b", Value::binary(&[0; 1024], alloc()), false);
+    for src in ["$s + $s", "$s ++ $s", "$b ++ $b", "$s * 2", r#""($s)($s)""#, "$env.X = $s"] {
+        let mut machine = Machine::new_with_fuel(src, state.fork(), 12);
+        let Step::Done(out) = machine.step() else { panic!("unexpected effect") };
+        assert!(matches!(out.value, Value::Error(ref e) if e.kind == ErrorKind::Budget));
+        assert_eq!(out.state.get_env("X"), None);
+    }
+}
+
+#[test]
+fn unit_division_and_range_membership_cover_signed_extremes() {
+    let mut host = FakeHost::new();
+    assert_eq!(host.run("(-3ns) // 2", base_state()).value, Value::Duration(Nanos(-2)));
+    let mut state = base_state();
+    state.set_var("divisor", Value::Int(-1), false);
+    state.set_var("factor", Value::Float(1.0), false);
+    state.set_var("unit", Value::Size(Bytes(i64::MAX)), false);
+    assert_eq!(host.run("$unit * $factor", state.fork()).value, Value::Size(Bytes(i64::MAX)));
+    for unit in [Value::Size(Bytes(i64::MIN)), Value::Duration(Nanos(i64::MIN))] {
+        state.set_var("unit", unit, false);
+        state.set_var("factor", Value::Float(-1.0), false);
+        for src in ["$unit / $divisor", "$unit // $divisor", "$unit * $factor", "$unit / $factor"] {
+            let out = host.run(src, state.fork());
+            assert!(matches!(out.value, Value::Error(ref e) if e.kind == ErrorKind::Overflow));
+        }
+    }
+    for (start, step, n) in [(i64::MIN, 1, i64::MAX), (0, i64::MIN, i64::MIN)] {
+        state.set_var("r", Value::Range(crate::RangeVal { start, step, end: None, inclusive: false }), false);
+        state.set_var("n", Value::Int(n), false);
+        assert_eq!(host.run("$n in $r", state.fork()).value, Value::Bool(true));
+    }
+}
+
+#[test]
 fn arithmetic_precedence_and_units() {
     let mut host = FakeHost::new();
     let st = base_state();
@@ -489,6 +661,89 @@ fn closures_control_flow_defs_and_try_catch() {
 
     let r6 = host.run("mut s = 0; for i in 1..=5 { $s += $i }; $s", st.fork());
     assert_eq!(r6.value, Value::Int(15));
+}
+
+#[test]
+fn direct_data_conversion_obeys_the_reader_depth_limit() {
+    let mut data = blaze_data::Value::Null;
+    for _ in 0..=blaze_json::Limits::SHIPPED.most_depth {
+        let mut items = blaze_own::Vec::with_capacity_in(1, alloc());
+        items.push(data);
+        data = blaze_data::Value::List(items);
+    }
+    assert!(matches!(Value::from_blaze_data(&data, alloc()), Value::Error(e) if e.kind == ErrorKind::Budget));
+}
+
+#[test]
+fn outbound_lists_obey_the_reader_depth_limit() {
+    let mut value = Value::Nothing;
+    for _ in 0..blaze_json::Limits::SHIPPED.most_depth {
+        let mut items = crate::PVec::new(alloc());
+        items.push(value);
+        value = Value::List(items);
+    }
+    assert!(value.try_to_blaze_data(Span::ZERO, alloc()).is_ok());
+    let mut items = crate::PVec::new(alloc());
+    items.push(value);
+    let too_deep = Value::List(items);
+    assert!(matches!(too_deep.try_to_blaze_data(Span::ZERO, alloc()),
+        Err(e) if e.kind == ErrorKind::Budget));
+    assert!(matches!(crate::builtins::to_json_string(&too_deep, true, Span::ZERO, alloc()),
+        Err(e) if e.kind == ErrorKind::Budget));
+}
+
+#[test]
+fn repeated_assignments_cannot_build_unbounded_lists() {
+    let mut host = FakeHost::new();
+    let out = host.run("mut x = []; for i in 1..=10000 { $x = [$x] }; $x", base_state());
+    assert!(matches!(out.value, Value::Error(ref e) if e.kind == ErrorKind::Budget));
+}
+
+#[test]
+fn mixed_numbers_compare_without_rounding_large_integers() {
+    use core::cmp::Ordering;
+    let n = Value::Int(i64::MAX);
+    let rounded = Value::Float(i64::MAX as f64);
+    assert_ne!(n, rounded);
+    assert_eq!(n.compare(&rounded), Some(Ordering::Less));
+    assert_eq!(rounded.compare(&n), Some(Ordering::Greater));
+    assert_eq!(Value::Int(0).compare(&Value::Float(-0.5)), Some(Ordering::Greater));
+    assert_eq!(n.compare(&Value::Float(f64::NAN)), None);
+
+    let data = blaze_data::Value::Int(blaze_data::Int::from_u64(u64::MAX));
+    assert!(matches!(Value::from_blaze_data(&data, alloc()), Value::Error(e) if e.kind == ErrorKind::Overflow));
+}
+
+#[test]
+fn automatic_tables_bound_padding_and_preserve_column_order() {
+    let mut rows = crate::PVec::new(alloc());
+    assert!(crate::Table::try_from_list(&rows, alloc()).is_none());
+    for i in 0..17 {
+        let mut row = crate::Record::new(alloc());
+        row.insert_str(&std::format!("k{i}"), Value::Int(i));
+        rows.push(Value::Record(row));
+        if i == 1 {
+            let table = crate::Table::try_from_list(&rows, alloc()).unwrap();
+            assert_eq!(table.cell(0, 1), Some(&Value::Nothing));
+            assert_eq!(table.cell(1, 1), Some(&Value::Int(1)));
+        }
+    }
+    assert!(crate::Table::try_from_list(&rows, alloc()).is_none());
+}
+
+#[test]
+fn output_cell_decodes_utf8_across_reads() {
+    let mut chunks = crate::PVec::new(alloc());
+    for byte in "é".bytes() {
+        chunks.push(crate::OutputChunk {
+            at: Nanos(0),
+            stream: crate::OutputStream::Stdout,
+            bytes: blaze_own::Rc::from_slice_in(&[byte], alloc()),
+        });
+    }
+    let output = crate::CommandOutput { exit_code: 0, duration: Nanos(0), chunks };
+    let value = Value::Output(blaze_own::Rc::new_in(output, alloc()));
+    assert_eq!(value.to_display_string(alloc()).as_str(), "é");
 }
 
 #[test]
@@ -937,6 +1192,38 @@ fn schema_infers_nested_lockfile_types_patterns_and_histograms() {
 }
 
 #[test]
+fn builtin_conversions_reject_invalid_or_unrepresentable_values() {
+    let mut host = FakeHost::new();
+    for src in [
+        "'2024-01-0é' | into datetime",
+        "'2023-02-29' | into datetime",
+        "'2024-01-01T00:00:00Zextra' | into datetime",
+        "'9999-01-01' | into datetime",
+        "'9223372036854775807kb' | into size",
+        "'9223372036854775807s' | into duration",
+        "'NaN' | into float | into int",
+        "'1e30' | into float | math round",
+        "[9223372036854775807 1] | math sum",
+    ] {
+        assert_ne!(host.run(src, base_state()).exit_code, 0, "{src}");
+    }
+    let date = host.run("'1970-01-01T01:00:00.25+01:00' | into datetime", base_state());
+    assert_eq!(date.value, Value::Date(DateTime { utc_ns: 250_000_000, offset_secs: 3600 }));
+}
+
+#[test]
+fn freq_and_sort_preserve_typed_values() {
+    let mut host = FakeHost::new();
+    let result = host.run("[1 '1' 1] | freq", base_state());
+    let Value::Table(table) = result.value else { panic!("expected frequency table") };
+    assert_eq!(table.nrows(), 2);
+    assert_eq!(table.get_by_name(0, "count"), Some(&Value::Int(2)));
+    assert_eq!(table.get_by_name(1, "value").and_then(Value::as_str), Some("1"));
+    let sorted = host.run("[9007199254740993 9007199254740992.0] | sort | first", base_state());
+    assert_eq!(sorted.value, Value::Float(9007199254740992.0));
+}
+
+#[test]
 fn modern_data_shell_syntax_leading_pipe_brackets_projection_files_and_verbs() {
     use blaze_own::Share as _;
     let mut host = FakeHost::new();
@@ -1018,4 +1305,28 @@ fn modern_data_shell_syntax_leading_pipe_brackets_projection_files_and_verbs() {
     let mapped = host.run(r#"Cargo.lock.package | map $"(.name)@(.version)" | .0"#, st.fork());
     assert_eq!(mapped.exit_code, 0, "got {:?}", mapped.value);
     assert_eq!(mapped.value, Value::string("adler2@2.0.1", alloc()));
+}
+
+#[test]
+fn parse_bounds_folded_expression_depth_but_allows_wide_lists() {
+    for suffix in [" + 1", "[]"] {
+        let mut src = StdString::from("1");
+        for _ in 0..crate::parse::MAX_PARSE_DEPTH {
+            src.push_str(suffix);
+        }
+        assert_eq!(crate::parse(&src, alloc()).unwrap_err().kind, ErrorKind::Budget);
+    }
+    let mut wide = StdString::from("[");
+    for _ in 0..crate::parse::MAX_PARSE_DEPTH {
+        wide.push_str("1 + 1, ");
+    }
+    wide.push_str("1]");
+    assert!(crate::parse(&wide, alloc()).is_ok());
+}
+
+#[test]
+fn truncated_negative_match_patterns_report_parse_errors() {
+    for src in ["match 1 { -", "match 1 { 0..-"] {
+        assert_eq!(crate::parse(src, alloc()).unwrap_err().kind, ErrorKind::Parse);
+    }
 }

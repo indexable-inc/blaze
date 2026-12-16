@@ -29,10 +29,7 @@ use core::fmt;
 
 use blaze_api::{Diagnostic, DiagnosticSeverity};
 use blaze_data::{Cursor, FromValue, Map, ShapeError, ToValue, Value};
-use blaze_json::{
-    FromJsonError, Limits as JsonLimits, WriteOptions as JsonWriteOptions, read_in,
-    to_string_in,
-};
+use blaze_json::{FromJsonError, WriteOptions as JsonWriteOptions, to_string_in};
 use blaze_own::cap::{CompactString, CompactVec};
 use blaze_own::{Alloc, BrandedAlloc, DropWith, Erased, String as WireString, Vec as WireVec};
 
@@ -143,6 +140,14 @@ pub enum ReplError {
 }
 
 impl ReplError {
+    // Parsed meta-commands always start with ':'. Keep the public exhaustive
+    // error shape while reserving a distinct diagnostic for refused staging.
+    const SESSION_LIMIT: &'static str = "REPL input or session limit exceeded";
+
+    pub(crate) fn session_limit() -> Self using alloc: Alloc<'_> {
+        Self::UnknownMetaCommand(CompactString::from_str(Self::SESSION_LIMIT))
+    }
+
     #[blaze::consumes]
     pub fn free(self) using alloc: Alloc<'_> {
         match self {
@@ -162,6 +167,9 @@ impl<'a> DropWith<Alloc<'a>> for ReplError {
 impl fmt::Display for ReplError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnknownMetaCommand(cmd) if cmd.as_str() == Self::SESSION_LIMIT => {
+                f.write_str(Self::SESSION_LIMIT)
+            }
             Self::UnknownMetaCommand(cmd) => write!(
                 f,
                 "unknown REPL meta-command `{}` (expected :help, :reset, :items, :bindings, :edition <blaze-2026.11|2024>, :quit)",
@@ -343,8 +351,13 @@ impl<B: Allocator + Clone> ToValue<B> for EvalResponse {
 pub fn decode_eval_response_json<'a>(
     json: &str,
 ) -> Result<EvalResponse, FromJsonError<Alloc<'a>>> using alloc: Alloc<'a> {
-    let val = read_in(json.as_bytes(), JsonLimits::SHIPPED, alloc)?;
-    let cursor = Cursor::root(&val, alloc);
+    let val = session_wire::read_frame(json.as_bytes(), 3)?;
+    Ok(decode_eval_response(&Cursor::root(&val, alloc))?)
+}
+
+fn decode_eval_response<'a>(
+    cursor: &Cursor<'_, '_, Alloc<'a>>,
+) -> Result<EvalResponse, ShapeError<Alloc<'a>>> using alloc: Alloc<'a> {
     // Strict field validation can fail after the callback returns. Only construct
     // linear owners once the cursor has also checked for unknown fields.
     let (ok, turn, value, stdout, stderr, api_diags, wall_ms) = cursor.fields(|f| {

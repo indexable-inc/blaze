@@ -3703,8 +3703,10 @@ pub fn shell_quote_if_needed(s: &str) -> String {
 
 fn token_start_offset(before: &str) -> usize {
     before
-        .rfind(|c: char| c.is_whitespace() || matches!(c, '|' | ';' | '(' | '[' | '{'))
-        .map_or(0, |p| p + 1)
+        .char_indices()
+        .rev()
+        .find(|&(_, c)| c.is_whitespace() || matches!(c, '|' | ';' | '(' | '[' | '{'))
+        .map_or(0, |(p, c)| p + c.len_utf8())
 }
 
 fn expects_column_arg(before_cursor: &str) -> bool {
@@ -4280,14 +4282,16 @@ impl Editor {
     /// Replace `[replace_start..cursor]` with `insert` (appending a trailing space when inserting a
     /// subcommand or flag) when the user clicks an item in the zero-Tab live hint strip.
     pub fn apply_live_hint(&mut self, replace_start: usize, insert: &str) {
-        let start = replace_start.min(self.cursor).min(self.text.len());
-        let end = self.cursor.min(self.text.len());
+        // A click can refer to a hint rendered before the last edit.
+        if self.text.get(replace_start..self.cursor).is_none() {
+            return;
+        }
         let mut replacement = insert.to_owned();
         if !replacement.ends_with(' ') && !replacement.ends_with('=') && !replacement.ends_with('/') {
             replacement.push(' ');
         }
-        self.text.replace_range(start..end, &replacement);
-        self.cursor = start + replacement.len();
+        self.text.replace_range(replace_start..self.cursor, &replacement);
+        self.cursor = replace_start + replacement.len();
         self.selection_anchor = None;
         self.completions.clear();
         self.ghost = None;
@@ -5897,6 +5901,24 @@ fn build_value_preview(val: &Value<'_>, footer_hint: Option<&str>) -> Completion
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn completion_token_follows_the_whole_unicode_separator() {
+        for before in ["echo\u{a0}雪", "echo\u{3000}雪", "echo 雪"] {
+            assert_eq!(&before[token_start_offset(before)..], "雪");
+        }
+    }
+
+    #[test]
+    fn stale_hint_cannot_split_a_new_character() {
+        let mut ed = Editor::new();
+        ed.set_text_initial("git 雪".to_owned());
+        ed.apply_live_hint(5, "status");
+        assert_eq!(ed.text, "git 雪");
+        assert_eq!(ed.cursor, "git 雪".len());
+        ed.apply_live_hint(4, "status");
+        assert_eq!(ed.text, "git status ");
+    }
 
     #[test]
     fn kill_to_line_start_single_line_and_undo() {
