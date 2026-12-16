@@ -24,8 +24,6 @@ fn heap() -> Heap {
 #[cfg(feature = "std")]
 #[test]
 fn std_types_are_read_and_written_strictly() {
-    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
-
     let read = |value: &Value<Heap>| Cursor::root(value, heap()).get::<StdVec<StdString>>();
     let names: StdVec<StdString> = StdVec::from(["a".to_string(), "b".to_string()]);
     let value = names.to_value(heap());
@@ -33,6 +31,12 @@ fn std_types_are_read_and_written_strictly() {
     assert_eq!(read(&value).unwrap(), names);
     let error = read(&value!(in heap(); ["a", 1])).unwrap_err();
     assert_eq!(error.to_string(), "[1]: expected text, found integer");
+}
+
+#[cfg(all(feature = "std", unix))]
+#[test]
+fn unix_paths_round_trip_as_text_or_bytes() {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
 
     let path = PathBuf::from("/tmp/x y");
     let value = path.to_value(heap());
@@ -292,6 +296,54 @@ fn depth_of(v: &Value<Heap>) -> usize {
         most = most.max(walk.depth());
     }
     most
+}
+
+#[test]
+fn map_growth_failure_keeps_the_index_and_take_needs_no_growth() {
+    for refusal in [0, 1] {
+        let alloc = blaze_own::testing::FailAt::never(heap());
+        let mut map = Map::new_in(&alloc);
+        let key = String::from_str_in("key", &alloc);
+        alloc.fail_at(alloc.seen() + refusal);
+        assert!(map.try_insert(key, Value::Null).is_err());
+        assert!(map.is_empty());
+        assert!(map.get("key").is_none());
+        assert!(map.try_insert(String::from_str_in("key", &alloc), Value::Null).unwrap().is_none());
+        let before = alloc.seen();
+        let taken = map.take();
+        assert_eq!(alloc.seen(), before);
+        assert!(map.get("key").is_none());
+        assert_eq!(taken.position("key"), Some(0));
+    }
+}
+
+#[test]
+fn nested_map_clone_preserves_entries_and_sorted_index() {
+    let mut map = Map::new_in(heap());
+    map.insert(text("z"), Value::Null);
+    map.insert(text("m"), Value::Bool(true));
+    map.insert(text("a"), Value::Bool(false));
+    // Reinserting by key would collapse this pair and lose its sorted order.
+    map.insert_planted(text("a"), Value::Null, DataPlant::DuplicateOnHit);
+    let original = Value::List(blaze_own::Vec::from_array_in([Value::Map(map)], heap()));
+    let copy = original.clone();
+    let source = original.at(0).unwrap().as_map().unwrap();
+    let cloned = copy.at(0).unwrap().as_map().unwrap();
+    assert!(cloned.iter().eq(source.iter()));
+    assert!(cloned.sorted().eq(source.sorted()));
+    assert_eq!(cloned.get("m").unwrap().as_bool(), Some(true));
+}
+
+#[test]
+fn deep_values_clone_in_a_small_stack() {
+    small_stack(|| {
+        for n in [4_000, 4_001] {
+            let original = deep(n);
+            let copy = original.clone();
+            assert_eq!(depth_of(&original), n);
+            assert_eq!(depth_of(&copy), n);
+        }
+    });
 }
 
 #[test]

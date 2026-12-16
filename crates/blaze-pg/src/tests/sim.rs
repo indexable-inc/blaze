@@ -595,12 +595,15 @@ impl<'p> Peer<'p> {
             report(out, b'E', "ERROR", "42P01", "relation does not exist");
         } else {
             message(out, b'1', &[]);
-            let mut oids: Vec<u32> = planned.params.iter().map(|param| param.oid()).collect();
-            if let Describe::WrongParam(at) = planned.describe
-                && let Some(oid) = oids.get_mut(at)
-            {
-                *oid = other_oid(*oid);
-            }
+            let oids: Vec<u32> = planned
+                .params
+                .iter()
+                .enumerate()
+                .map(|(at, param)| {
+                    let oid = param.oid();
+                    if planned.describe == Describe::WrongParam(at) { other_oid(oid) } else { oid }
+                })
+                .collect();
             parameter_description(out, &oids);
             match &planned.columns {
                 Some(columns) => {
@@ -620,7 +623,10 @@ impl<'p> Peer<'p> {
                             }
                         }
                         Describe::WrongCount => described.push(("extra".to_string(), codec::INT8)),
-                        _ => {}
+                        Describe::Right
+                        | Describe::WrongParam(_)
+                        | Describe::WrongReturns
+                        | Describe::Error => {}
                     }
                     let described: Vec<(&str, u32)> =
                         described.iter().map(|(n, o)| (n.as_str(), *o)).collect();
@@ -654,7 +660,7 @@ impl<'p> Peer<'p> {
         message(out, b'2', &[]);
         let rows: &[Vec<Owned>] = match execution.answer {
             Answer::ErrorAt(at) => execution.rows.get(..at).unwrap_or(&execution.rows),
-            _ => &execution.rows,
+            Answer::Rows | Answer::CommitFails => &execution.rows,
         };
         for row in rows {
             data_row(out, row);
@@ -921,7 +927,13 @@ impl<'p> Run<'p> {
                     let allowed = match why {
                         Fatal::Deadline { .. } | Fatal::PeerClosed { .. } => true,
                         Fatal::StartupDeadline { .. } => !ready,
-                        _ => false,
+                        Fatal::Protocol(_)
+                        | Fatal::Auth(_)
+                        | Fatal::Server(_)
+                        | Fatal::Nul { .. }
+                        | Fatal::StartupTooLong { .. }
+                        | Fatal::NotDrained { .. }
+                        | Fatal::SentTooMuch { .. } => false,
                     };
                     if !allowed {
                         oracle!("the connection closed with an honest server: {why}");
@@ -1050,7 +1062,7 @@ impl<'p> Run<'p> {
                 Some(ok) if planned.close && (!ok || asked.queries == planned.executions.len()) => {
                     asks.push(Ask::Close(k));
                 }
-                _ => {}
+                None | Some(_) => {}
             }
         }
         asks
@@ -1133,7 +1145,7 @@ impl<'p> Run<'p> {
                 let asked = self.asked[k];
                 let want = match asked.outcome {
                     None => Refused::StatementPreparing { statement },
-                    _ => Refused::StatementFailed { statement },
+                    Some(_) => Refused::StatementFailed { statement },
                 };
                 if asked.outcome.is_none() {
                     self.asked[k].probed_preparing = true;

@@ -59,8 +59,8 @@ pub struct Alphabet {
 }
 
 impl Alphabet {
-    /// The alphabet of `symbols`, in value order. Panics at compile time (the constants below
-    /// are built in a `const`) when a symbol repeats or is `=`.
+    /// The alphabet of `symbols`, in value order. Panics if a symbol is outside ASCII,
+    /// repeats, or is `=`. Constant alphabets are checked at compile time.
     #[expect(
         blaze::as_cast,
         reason = "a `const fn`, where `From` is not callable: a byte widened to an index, and an index below 64 narrowed to the byte of its value"
@@ -70,6 +70,7 @@ impl Alphabet {
         let mut i = 0;
         while i < 64 {
             let symbol = symbols[i];
+            assert!(symbol.is_ascii(), "base64 symbols must be ASCII");
             assert!(symbol != b'=', "`=` is the padding, never a symbol");
             assert!(values[symbol as usize] == NOT_A_SYMBOL, "a base64 symbol repeats");
             values[symbol as usize] = i as u8;

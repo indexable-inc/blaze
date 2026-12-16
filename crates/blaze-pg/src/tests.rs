@@ -1093,6 +1093,37 @@ fn a_close_sends_close_and_sync_and_lets_the_statement_go() {
 }
 
 #[test]
+fn a_failed_query_keeps_its_deadline_until_ready() {
+    let statement = StatementId(1);
+    for ready in [false, true] {
+        let mut connection = prepared(statement);
+        let one = [Bound::Value(ValueRef::Integer(1))];
+        connection.query(QueryId(1), statement, &one, 50).unwrap();
+        sends(&mut connection);
+        let mut stream = Vec::new();
+        report(&mut stream, b'E', "ERROR", "40001", "could not serialize access");
+        connection.received(&stream);
+        assert!(matches!(connection.next_event(), Some(Event::Failed { .. })));
+        assert_eq!(connection.next_deadline(), Some(50));
+        if ready {
+            stream.clear();
+            message(&mut stream, b'Z', b"I");
+            connection.received(&stream);
+            assert_eq!(connection.next_deadline(), None);
+        }
+        connection.advance_clock(50);
+        if !ready {
+            assert!(matches!(
+                connection.next_event(),
+                Some(Event::Close { why: Fatal::Deadline { .. } })
+            ));
+        }
+        assert!(connection.next_event().is_none());
+        assert_eq!(connection.next_deadline(), None);
+    }
+}
+
+#[test]
 fn a_late_round_fails_and_so_does_every_one_behind_it() {
     let statement = StatementId(1);
     let mut connection = prepared(statement);

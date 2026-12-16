@@ -214,6 +214,10 @@ impl Interval {
         let b = self.lo / o.hi;
         let c = self.hi / o.lo;
         let d = self.hi / o.hi;
+        // An indeterminate infinite corner must not disappear in a min/max comparison.
+        if a.is_nan() || b.is_nan() || c.is_nan() || d.is_nan() {
+            return Interval::ENTIRE;
+        }
         widen(min2(min2(a, b), min2(c, d)), max2(max2(a, b), max2(c, d)))
     }
 
@@ -235,11 +239,13 @@ impl Interval {
         Interval { lo: max2(r.lo, 0.0), hi: r.hi }
     }
 
-    /// `sqrt` of the part of `self` at or above zero.
+    /// `sqrt` of the part of `self` at or above zero, or `ENTIRE` if that part is empty.
     pub fn sqrt(self) -> Interval {
+        if self.hi < 0.0 {
+            return Interval::ENTIRE;
+        }
         let lo = max2(self.lo, 0.0);
-        let hi = max2(self.hi, 0.0);
-        let r = widen(fns::sqrt(lo), fns::sqrt(hi));
+        let r = widen(fns::sqrt(lo), fns::sqrt(self.hi));
         Interval { lo: max2(r.lo, 0.0), hi: r.hi }
     }
 
@@ -269,27 +275,51 @@ impl Interval {
         Interval { lo: max2(r.lo, 0.0), hi: r.hi }
     }
 
-    /// `ln` of the part above zero (`-inf` at the low end if it reaches zero).
+    /// `ln` of the part above zero (`-inf` at the low end if it reaches zero), or
+    /// `ENTIRE` if no positive point exists.
     pub fn ln(self) -> Interval {
+        if self.hi <= 0.0 {
+            return Interval::ENTIRE;
+        }
         let lo = if self.lo <= 0.0 { f64::NEG_INFINITY } else { fns::ln(self.lo) };
-        let hi = if self.hi <= 0.0 { f64::NEG_INFINITY } else { fns::ln(self.hi) };
-        widen_by(lo, hi, 2)
+        widen_by(lo, fns::ln(self.hi), 2)
     }
 
-    /// `x^k` for a constant `k > 0` on the part of `self` at or above zero (monotone there),
-    /// widened by [`fns::pow`]'s bound.
+    /// `x^k` for finite `k > 0`, widened by [`fns::pow`]'s bound. Fractional exponents
+    /// use only the nonnegative part. An empty domain or unsupported exponent gives `ENTIRE`.
     pub fn pow_const(self, k: f64) -> Interval {
-        let lo = max2(self.lo, 0.0);
-        let hi = max2(self.hi, 0.0);
+        if !k.is_finite() || k <= 0.0 {
+            return Interval::ENTIRE;
+        }
+        let signed = self.lo < 0.0 && fns::trunc(k) == k;
+        let odd = signed && fns::trunc(k * 0.5) != k * 0.5;
+        let crosses = odd && self.hi > 0.0;
+        let (lo, hi) = if crosses {
+            (-self.lo, self.hi)
+        } else if signed {
+            let mag = self.abs();
+            (mag.lo, mag.hi)
+        } else if self.hi < 0.0 {
+            return Interval::ENTIRE;
+        } else {
+            (max2(self.lo, 0.0), self.hi)
+        };
         let plo = fns::pow(lo, k);
         let phi = fns::pow(hi, k);
         // pow's bound is 1 + |k ln x| ulp: widen by a relative amount that covers it.
         let slack = |x: f64, v: f64| {
             let l = if x > 0.0 { fns::ln(x).abs() } else { 0.0 };
-            v * ((3.0 + k.abs() * l) * f64::EPSILON)
+            // Below the normal range an ulp stays at 2^-1074 even as v tends to zero.
+            v.max(f64::MIN_POSITIVE) * ((3.0 + k * l) * f64::EPSILON)
         };
-        let r = widen(plo - slack(lo, plo), phi + slack(hi, phi));
-        Interval { lo: max2(r.lo, 0.0), hi: r.hi }
+        let upper = phi + slack(hi, phi);
+        if crosses {
+            // Odd powers increase across zero. Widen each magnitude away from zero.
+            return widen(-plo - slack(lo, plo), upper);
+        }
+        let r = widen(plo - slack(lo, plo), upper);
+        let mag = Interval { lo: max2(r.lo, 0.0), hi: r.hi };
+        if odd { mag.neg() } else { mag }
     }
 
     /// `sin` of each point: `[-1, 1]` when the interval is wide or unbounded, else the ends'

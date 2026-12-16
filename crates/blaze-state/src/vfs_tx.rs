@@ -412,11 +412,9 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                 VfsTxPhase::Committed | VfsTxPhase::RolledBack => {
                     Err(StateError::invalid_phase("cannot cancel terminal transaction"))
                 }
-                VfsTxPhase::CommittingSuperblock => {
-                    self.phase = VfsTxPhase::RolledBack;
-                    self.failure_reason = Some(reason);
-                    Ok(None)
-                }
+                VfsTxPhase::CommittingSuperblock => Err(StateError::invalid_phase(
+                    "commit lease already issued, awaiting CommitAndFlipDone",
+                )),
                 VfsTxPhase::Staged
                 | VfsTxPhase::VerifyingCode
                 | VfsTxPhase::ExtractingSchema
@@ -429,6 +427,14 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
             VfsTxEvent::BeginVerify => {
                 if self.phase != VfsTxPhase::Staged {
                     return Err(StateError::invalid_phase("BeginVerify requires Staged phase"));
+                }
+                if self.expected_generation() == u64::MAX
+                    || self.tx_root_b3 == ContentId::default()
+                    || self.base.is_some_and(|parent| !parent.has_real_commit())
+                {
+                    return Ok(Some(self.emit_abort_effect(StateError::invalid_provenance(
+                        "invalid transaction root, invalid parent or exhausted generation",
+                    ))?));
                 }
                 if plant.has(StatePlant::FlipVfsBeforeCheck) {
                     // Planted bug: prematurely emits AtomicCommitAndFlipVfs before blaze check
@@ -511,9 +517,19 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                 }
                 match result {
                     Ok(verified_digest) => {
+                        if verified_digest == ContentId::default() {
+                            return Ok(Some(self.emit_abort_effect(StateError::invariant(
+                                "empty dry-run digest",
+                            ))?));
+                        }
+                        let (Some(target_hash), Some(digest)) =
+                            (self.target_schema_hash, self.plan_digest)
+                        else {
+                            return Ok(Some(self.emit_abort_effect(StateError::invalid_phase(
+                                "missing auto migration target or plan digest",
+                            ))?));
+                        };
                         self.migration_verified = true;
-                        let target_hash = self.target_schema_hash.unwrap_or(self.base_schema.hash);
-                        let digest = self.plan_digest.unwrap_or(verified_digest);
                         Ok(Some(self.emit_commit_effect(target_hash, digest)?))
                     }
                     Err(reason) => Ok(Some(self.emit_abort_effect(reason)?)),
@@ -543,9 +559,18 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                 }
                 match result {
                     Ok(code_digest) => {
+                        if code_digest == ContentId::default() {
+                            return Ok(Some(self.emit_abort_effect(StateError::invariant(
+                                "empty synthesized migration digest",
+                            ))?));
+                        }
+                        let Some(target_hash) = self.target_schema_hash else {
+                            return Ok(Some(self.emit_abort_effect(StateError::invalid_phase(
+                                "missing synthesized migration target",
+                            ))?));
+                        };
                         self.migration_verified = true;
                         self.plan_digest = Some(code_digest);
-                        let target_hash = self.target_schema_hash.unwrap_or(self.base_schema.hash);
                         Ok(Some(self.emit_commit_effect(target_hash, code_digest)?))
                     }
                     Err(reason) => Ok(Some(self.emit_abort_effect(reason)?)),
@@ -570,10 +595,9 @@ impl<A: Allocator + Copy> VfsTxGate<A> {
                             self.failure_reason = Some(err);
                             return Err(err);
                         }
-                        if let Some(parent) = self.base
-                            && (cg.commit_b3 == parent.commit_b3
-                                || cg.commit_oid == parent.commit_oid)
-                        {
+                        if self.base.is_some_and(|parent| {
+                            cg.commit_b3 == parent.commit_b3 || cg.commit_oid == parent.commit_oid
+                        }) {
                             let err = StateError::invalid_provenance(
                                 "transaction commit did not advance commit_b3 and commit_oid",
                             );
@@ -605,6 +629,11 @@ impl<A: Allocator + Copy> DoWorkflow for VfsTxGate<A> {
         answer: Option<VfsTxEvent<A>>,
         _cx: &mut (),
     ) -> DoStep<Self::Req, Self::Out> {
+        // AbortTx transfers the lease to the driver. Its acknowledgement must not
+        // replace the original failure with a second cancellation error.
+        if let (VfsTxPhase::RolledBack, Some(reason)) = (self.phase, self.failure_reason) {
+            return DoStep::Done(Err(reason));
+        }
         let ev = match answer {
             None => VfsTxEvent::BeginVerify,
             Some(a) => a,

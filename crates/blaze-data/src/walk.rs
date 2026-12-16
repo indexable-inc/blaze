@@ -121,7 +121,8 @@ impl<'v, A: Allocator, S: Allocator + Clone> Walk<'v, A, S> {
                 self.stack.push(Frame::Map { map, next: 0, perm });
                 Visit::StartMap(map)
             }
-            leaf => Visit::Leaf(leaf),
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Text(_) | Value::Bytes(_) => Visit::Leaf(value),
         }
     }
 }
@@ -229,10 +230,10 @@ impl<A: Allocator + Clone, S: Allocator> Build<A, S> {
     }
 
     fn due_check(&self, call: &str) {
-        match (self.open.last(), &self.done) {
-            (None, Some(_)) => unreachable!("`Build::{call}` after the top value was whole"),
-            (Some(Open::Map(_, None)), _) => unreachable!("`Build::{call}` in a map before its key"),
-            _ => {}
+        match self.open.last() {
+            None if self.done.is_some() => unreachable!("`Build::{call}` after the top value was whole"),
+            Some(Open::Map(_, None)) => unreachable!("`Build::{call}` in a map before its key"),
+            None | Some(Open::List(_)) | Some(Open::Map(_, Some(_))) => {}
         }
     }
 
@@ -247,7 +248,9 @@ impl<A: Allocator + Clone, S: Allocator> Build<A, S> {
                 *due = Some(key);
                 Ok(())
             }
-            _ => unreachable!("`Build::key` outside a map, or with a key due"),
+            None | Some(Open::List(_)) | Some(Open::Map(_, Some(_))) => {
+                unreachable!("`Build::key` outside a map, or with a key due")
+            }
         }
     }
 
@@ -255,7 +258,9 @@ impl<A: Allocator + Clone, S: Allocator> Build<A, S> {
     pub fn key_last_wins(&mut self, key: String<A>) {
         match self.open.last_mut() {
             Some(Open::Map(_, due @ None)) => *due = Some(key),
-            _ => unreachable!("`Build::key_last_wins` outside a map, or with a key due"),
+            None | Some(Open::List(_)) | Some(Open::Map(_, Some(_))) => {
+                unreachable!("`Build::key_last_wins` outside a map, or with a key due")
+            }
         }
     }
 

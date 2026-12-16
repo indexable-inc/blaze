@@ -228,7 +228,8 @@ impl<A: Allocator + Clone> FromValue<A> for f64 {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<f64, ShapeError<A>> {
         match c.value() {
             Value::Float(f) => Ok(*f),
-            _ => Err(c.expected(Kind::Float)),
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Text(_)
+            | Value::Bytes(_) | Value::List(_) | Value::Map(_) => Err(c.expected(Kind::Float)),
         }
     }
 }

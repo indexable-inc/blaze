@@ -186,12 +186,24 @@ fn emit_ssa_body<A: Allocator + Copy>(
 
     let mut out = OwnString::new_in(g.alloc());
     let _ = write!(out, "pub fn {fn_name}(");
+    // A temporary such as t0 can shadow a later argument read. Rename the whole
+    // argument list together so a replacement cannot collide with another argument.
+    let positional = g.var_names.iter().any(|name| {
+        name.as_str().strip_prefix('t').is_some_and(|suffix| {
+            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+        })
+    });
     for i in 0..g.var_count() {
         if i > 0 {
             out.push_str(", ");
         }
-        let vname = g.var_name(crate::VarId(usize_to_u32(i))).unwrap_or("x");
-        let _ = write!(out, "{vname}: f64");
+        if positional {
+            let _ = write!(out, "v{i}: f64");
+        } else {
+            let var = crate::VarId(usize_to_u32(i));
+            let vname = g.var_name(var).ok_or(AlgebraError::UnknownVar { var, env_len: g.var_count() })?;
+            let _ = write!(out, "{vname}: f64");
+        }
     }
     if as_array {
         let _ = write!(out, ") -> [f64; {}] {{\n", roots.len());
@@ -205,11 +217,22 @@ fn emit_ssa_body<A: Allocator + Copy>(
         match op {
             Op::Const(bits) => {
                 let v = f64::from_bits(bits);
-                let _ = write!(out, "{v:?}_f64");
+                if v.is_finite() {
+                    let _ = write!(out, "{v:?}_f64");
+                } else {
+                    let _ = write!(out, "f64::from_bits({bits}_u64)");
+                }
             }
             Op::Var(vid) => {
-                let vname = g.var_name(vid).unwrap_or("x");
-                out.push_str(vname);
+                let vname = g.var_name(vid).ok_or(AlgebraError::UnknownVar {
+                    var: vid,
+                    env_len: g.var_count(),
+                })?;
+                if positional {
+                    let _ = write!(out, "v{}", vid.0);
+                } else {
+                    out.push_str(vname);
+                }
             }
             Op::Neg(a) => {
                 let _ = write!(out, "-t{}", a.0);

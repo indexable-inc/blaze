@@ -108,7 +108,7 @@ fn placeholder(statement: &Statement<'_>, checked: &Checked<'_, Global>, name: &
         .iter()
         .position(|slot| match slot {
             Slot::Scalar { param } => params[*param as usize].name == name,
-            _ => false,
+            Slot::ListItem { .. } | Slot::Array { .. } => false,
         })
         .unwrap_or_else(|| panic!("no placeholder binds ${name}"));
     at as u32 + 1
@@ -411,6 +411,27 @@ fn bind_refuses_a_nan() {
 }
 
 #[test]
+fn create_does_not_roll_back_an_existing_transaction() {
+    let connection = ok(Connection::open_memory());
+    ok(connection.execute_script("begin; create table pending (id integer);"));
+    assert!(connection.create(&SCHEMA).is_err());
+    ok(connection.execute_script("commit;"));
+    assert_eq!(ok(connection.query_int("select count(*) from pending")), Some(0));
+}
+
+#[test]
+fn failed_rebind_requires_a_fresh_value_before_step() {
+    let connection = created(&SCHEMA);
+    let select = checked(&SCHEMA, SELECT_KINDS);
+    let mut statement = ok(connection.prepare(&select, &[]));
+    ok(statement.bind(1, ValueRef::Integer(1)));
+    assert!(matches!(statement.bind(1, ValueRef::Text("1")), Err(Error::BindType { .. })));
+    assert!(matches!(statement.step(), Err(Error::Unbound { placeholder: 1, .. })));
+    ok(statement.bind(1, ValueRef::Integer(2)));
+    assert!(matches!(ok(statement.step()), Step::Done { changed: 0 }));
+}
+
+#[test]
 fn step_refuses_an_unbound_placeholder() {
     let connection = created(&SCHEMA);
     let select = checked(&SCHEMA, SELECT_KINDS);
@@ -558,11 +579,13 @@ impl TempDb {
     fn cleanup(&self) {
         for suffix in ["", "-wal", "-shm"] {
             let file = format!("{}{suffix}", self.path);
-            if let Err(error) = std::fs::remove_file(&file)
-                && error.kind() != std::io::ErrorKind::NotFound
-                && !std::thread::panicking()
-            {
-                panic!("failed to remove temp sqlite file `{file}`: {error}");
+            match std::fs::remove_file(&file) {
+                Err(error)
+                    if error.kind() != std::io::ErrorKind::NotFound && !std::thread::panicking() =>
+                {
+                    panic!("failed to remove temp sqlite file `{file}`: {error}");
+                }
+                Ok(()) | Err(_) => {}
             }
         }
     }

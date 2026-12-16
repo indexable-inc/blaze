@@ -21,7 +21,7 @@ use crate::root::{
     StateRoot, StateSnapshot, decode_snapshot_envelope, encode_snapshot_envelope,
     render_value_tab_pretty,
 };
-use crate::schema::{PrimTy, StateSchema, format_type_desc_iterative};
+use crate::schema::{PrimTy, StateSchema, StateValueCodec, format_type_desc_iterative};
 
 /// Output of [`migrate_auto`]: canonical V2 [`StateSnapshot`] plus migration telemetry.
 pub struct MigratedSnapshot<A: Allocator> {
@@ -90,6 +90,7 @@ pub fn migrate_auto_planted<A: Allocator + Copy>(
         });
     }
 
+    plan.verify(alloc)?;
     let mut applied_ops = 0usize;
     let mut preserved_unknown_count = 0usize;
 
@@ -111,7 +112,7 @@ pub fn migrate_auto_planted<A: Allocator + Copy>(
         env.committed,
         env.value,
         &env.preserved_unknown,
-        limits.most_bytes,
+        limits,
         alloc,
     )?;
 
@@ -144,7 +145,8 @@ fn apply_auto_op<A: Allocator + Copy>(
                         "source field missing during copy",
                     ));
                 };
-                let _ = map.insert(OwnString::try_from_str_in(dst_name.as_str(), alloc)?, val);
+                map.insert_new(OwnString::try_from_str_in(dst_name.as_str(), alloc)?, val)
+                    .map_err(|_| StateError::migration_failed(dst_name.as_str(), "target occupied"))?;
             }
             *applied_ops += 1;
             Ok(())
@@ -158,32 +160,33 @@ fn apply_auto_op<A: Allocator + Copy>(
                 ));
             };
             if let Some(cast) = widen {
-                apply_widening_cast(&mut val, *cast, to.as_str())?;
+                apply_widening_cast(&mut val, *cast, to.as_str(), alloc)?;
             }
-            let _ = map.insert(OwnString::try_from_str_in(to.as_str(), alloc)?, val);
+            map.insert_new(OwnString::try_from_str_in(to.as_str(), alloc)?, val)
+                .map_err(|_| StateError::migration_failed(to.as_str(), "target occupied"))?;
             *applied_ops += 1;
             Ok(())
         }
         AutoOp::InsertDefault { path, name, value } => {
             let map = navigate_map_mut(root, path.as_str())?;
-            if !map.contains_key(name.as_str()) {
-                let _ = map.insert(
-                    OwnString::try_from_str_in(name.as_str(), alloc)?,
-                    value.copy_in(alloc),
-                );
-            }
+            map.insert_new(
+                OwnString::try_from_str_in(name.as_str(), alloc)?,
+                value.copy_in(alloc),
+            )
+            .map_err(|_| StateError::migration_failed(name.as_str(), "default target occupied"))?;
             *applied_ops += 1;
             Ok(())
         }
         AutoOp::DropField { path, name, preserve_in_unknown } => {
             let map = navigate_map_mut(root, path.as_str())?;
-            if let Some(removed) = map.remove(name.as_str())
-                && *preserve_in_unknown
-                && !plant.has(StatePlant::SkipUnknownPreserve)
-            {
+            let removed = map.remove(name.as_str()).ok_or_else(|| {
+                StateError::migration_failed(name.as_str(), "missing field during drop")
+            })?;
+            if *preserve_in_unknown && !plant.has(StatePlant::SkipUnknownPreserve) {
                 let dst_unknown = ensure_unknown_map_mut(preserved_unknown, path.as_str(), alloc)?;
-                let _ = dst_unknown
-                    .insert(OwnString::try_from_str_in(name.as_str(), alloc)?, removed);
+                dst_unknown
+                    .insert_new(OwnString::try_from_str_in(name.as_str(), alloc)?, removed)
+                    .map_err(|_| StateError::migration_failed(name.as_str(), "archive slot occupied"))?;
                 *preserved_unknown_count += 1;
             }
             *applied_ops += 1;
@@ -194,24 +197,8 @@ fn apply_auto_op<A: Allocator + Copy>(
             *applied_ops += 1;
             Ok(())
         }
-        AutoOp::EnumPreserve { path, variant_ops } => {
-            if !variant_ops.is_empty()
-                && let Ok(enum_val) = navigate_value_mut(root, path.as_str())
-                && let Some(enum_map) = enum_val.as_map_mut()
-                && let Some(fields_val) = enum_map.get_mut("fields")
-            {
-                for child_op in variant_ops.as_slice() {
-                    apply_auto_op(
-                        fields_val,
-                        preserved_unknown,
-                        child_op,
-                        applied_ops,
-                        preserved_unknown_count,
-                        plant,
-                        alloc,
-                    )?;
-                }
-            }
+        AutoOp::EnumPreserve { .. } => {
+            // Additive variants leave the existing representation unchanged.
             *applied_ops += 1;
             Ok(())
         }
@@ -293,13 +280,15 @@ fn widen_at_path<A: Allocator + Copy>(
         if raw.is_empty() {
             continue;
         }
-        if let Some(prefix) = raw.strip_suffix("[*]") {
-            if !prefix.is_empty() {
-                segments.try_push(prefix).map_err(|r| StateError::Alloc(r.why))?;
-            }
+        let mut prefix = raw;
+        while let Some(shorter) = prefix.strip_suffix("[*]") {
+            prefix = shorter;
+        }
+        if !prefix.is_empty() {
+            segments.try_push(prefix).map_err(|r| StateError::Alloc(r.why))?;
+        }
+        for _ in 0..(raw.len() - prefix.len()) / 3 {
             segments.try_push("[*]").map_err(|r| StateError::Alloc(r.why))?;
-        } else {
-            segments.try_push(raw).map_err(|r| StateError::Alloc(r.why))?;
         }
     }
 
@@ -308,10 +297,14 @@ fn widen_at_path<A: Allocator + Copy>(
 
     while let Some((node, idx)) = work.pop() {
         let Some(&seg) = segments.get(idx) else {
-            apply_widening_cast(node, cast, path)?;
+            apply_widening_cast(node, cast, path, alloc)?;
             continue;
         };
-        if seg == "[*]" {
+        if seg == "?" {
+            if !node.is_null() {
+                work.try_push((node, idx + 1)).map_err(|r| StateError::Alloc(r.why))?;
+            }
+        } else if seg == "[*]" {
             let Some(list) = node.as_list_mut() else {
                 return Err(StateError::migration_failed(path, "expected list for [*] widening"));
             };
@@ -338,44 +331,37 @@ fn widen_at_path<A: Allocator + Copy>(
     Ok(())
 }
 
-fn apply_widening_cast<A: Allocator>(
+fn apply_widening_cast<A: Allocator + Copy>(
     val: &mut Value<A>,
     cast: WideningCast,
     path: &str,
+    alloc: A,
 ) -> Result<(), StateError> {
     match cast {
-        WideningCast::IntWiden { to, .. } => validate_int_fits_prim(val, to, path),
-        WideningCast::FloatWiden => match val {
-            Value::Float(_) => Ok(()),
-            Value::Null
-            | Value::Bool(_)
-            | Value::Int(_)
-            | Value::Text(_)
-            | Value::Bytes(_)
-            | Value::List(_)
-            | Value::Map(_) => {
-                Err(StateError::migration_failed(path, "expected float value for f32->f64 widening"))
+        WideningCast::IntWiden { from, to }
+        | WideningCast::WrapOptionIntWiden { from, to } => {
+            validate_int_fits_prim(val, from, path)?;
+            validate_int_fits_prim(val, to, path)?;
+            // The signed 128-bit codec uses LE bytes outside the i64 range, even
+            // for positive values that fit in a CBOR unsigned integer.
+            if to == PrimTy::I128 {
+                let cursor = blaze_data::Cursor::root(val, alloc);
+                let widened = i128::decode_state_value(&cursor)?;
+                *val = widened.encode_state_value(alloc)?;
             }
-        },
-        WideningCast::WrapOption => Ok(()),
-        WideningCast::WrapOptionIntWiden { to, .. } => {
-            if val.is_null() {
-                Ok(())
-            } else {
-                validate_int_fits_prim(val, to, path)
-            }
+            Ok(())
         }
-        WideningCast::WrapOptionFloatWiden => match val {
-            Value::Null | Value::Float(_) => Ok(()),
-            Value::Bool(_)
-            | Value::Int(_)
-            | Value::Text(_)
-            | Value::Bytes(_)
-            | Value::List(_)
-            | Value::Map(_) => {
-                Err(StateError::migration_failed(path, "expected float/null for f32->Option<f64>"))
+        WideningCast::FloatWiden | WideningCast::WrapOptionFloatWiden => {
+            let cursor = blaze_data::Cursor::root(val, alloc);
+            f32::decode_state_value(&cursor)?;
+            Ok(())
+        }
+        WideningCast::WrapOption => {
+            if val.is_null() {
+                return Err(StateError::migration_failed(path, "null cannot represent Some(value)"));
             }
-        },
+            Ok(())
+        }
     }
 }
 
@@ -391,18 +377,17 @@ fn validate_int_fits_prim<A: Allocator>(
         return Err(StateError::migration_failed(path, "expected integer for numeric widening"));
     };
     let fits = match target {
-        PrimTy::U8 => n.as_u64().and_then(|v| u8::try_from(v).ok()).is_some(),
-        PrimTy::U16 => n.as_u64().and_then(|v| u16::try_from(v).ok()).is_some(),
-        PrimTy::U32 => n.as_u64().and_then(|v| u32::try_from(v).ok()).is_some(),
-        PrimTy::U64 => n.as_u64().is_some(),
-        PrimTy::U128 => n.as_u64().is_some(),
-        PrimTy::Usize => n.as_u64().and_then(|v| usize::try_from(v).ok()).is_some(),
-        PrimTy::I8 => n.as_i64().and_then(|v| i8::try_from(v).ok()).is_some(),
-        PrimTy::I16 => n.as_i64().and_then(|v| i16::try_from(v).ok()).is_some(),
-        PrimTy::I32 => n.as_i64().and_then(|v| i32::try_from(v).ok()).is_some(),
+        PrimTy::U8 => n.as_u64().is_some_and(|v| u8::try_from(v).is_ok()),
+        PrimTy::U16 => n.as_u64().is_some_and(|v| u16::try_from(v).is_ok()),
+        PrimTy::U32 => n.as_u64().is_some_and(|v| u32::try_from(v).is_ok()),
+        PrimTy::U64 | PrimTy::U128 => n.as_u64().is_some(),
+        PrimTy::Usize => n.as_u64().is_some_and(|v| usize::try_from(v).is_ok()),
+        PrimTy::I8 => n.as_i64().is_some_and(|v| i8::try_from(v).is_ok()),
+        PrimTy::I16 => n.as_i64().is_some_and(|v| i16::try_from(v).is_ok()),
+        PrimTy::I32 => n.as_i64().is_some_and(|v| i32::try_from(v).is_ok()),
         PrimTy::I64 => n.as_i64().is_some(),
         PrimTy::I128 => true,
-        PrimTy::Isize => n.as_i64().and_then(|v| isize::try_from(v).ok()).is_some(),
+        PrimTy::Isize => n.as_i64().is_some_and(|v| isize::try_from(v).is_ok()),
         PrimTy::Bool
         | PrimTy::Char
         | PrimTy::F32
@@ -626,9 +611,10 @@ fn truncate_sample_value<A: Allocator + Copy>(
         };
         match top {
             SampleFrame::List { src, next, limit, .. } => {
-                if *next < *limit
-                    && let Some(item) = src.get(*next)
-                {
+                if *next < *limit {
+                    let item = src.get(*next).ok_or_else(|| {
+                        StateError::invalid_phase("sample list limit exceeds its length")
+                    })?;
                     *next += 1;
                     pending = Some(item);
                 } else if let Some(SampleFrame::List { out, .. }) = stack.pop() {
@@ -667,7 +653,7 @@ impl<V2: StateSchema + fmt::Debug, A: Allocator> fmt::Debug for VerifiedMigratio
 
 /// Strict verification gate executed on ANY synthesized `V1 -> V2` migration before live swap:
 ///
-/// 1. Executes `migrate_fn` on a cloned snapshot of live `V1` CBOR bytes (never mutates live `V1`).
+/// 1. Executes `migrate_fn` on a validated snapshot of live `V1` CBOR bytes (never mutates live `V1`).
 /// 2. Strictly decodes the output as `V2` (verifying `V2::SCHEMA_HASH` and `V2::from_state_value`).
 /// 3. Runs `V2::check_invariants()`.
 /// 4. Executes a second independent invocation of `migrate_fn` and re-encodes `V2` twice as
@@ -690,11 +676,10 @@ pub fn verify_synthesized_migration_planted<V2: StateSchema, A: Allocator + Copy
     alloc: A,
     plant: impl Planted<StatePlant>,
 ) -> Result<VerifiedMigration<V2, A>, StateError> {
-    // Clone input bytes so the synthesized function can never alias or mutate live V1 bytes.
-    let mut v1_clone = OwnVec::try_with_capacity_in(v1_cbor.len(), alloc)?;
-    v1_clone.try_extend_from_slice(v1_cbor)?;
-
-    let out_run1 = migrate_fn(v1_clone.as_slice(), alloc)?;
+    // Validate the bounded input before invoking user code. Both runs borrow the
+    // same immutable bytes, so a callback cannot mutate the source snapshot.
+    let source = decode_snapshot_envelope(v1_cbor, None, limits, alloc)?;
+    let out_run1 = migrate_fn(v1_cbor, alloc)?;
     if out_run1.len() > limits.most_bytes {
         return Err(StateError::SnapshotTooLarge {
             len: out_run1.len(),
@@ -704,11 +689,19 @@ pub fn verify_synthesized_migration_planted<V2: StateSchema, A: Allocator + Copy
 
     // Strict V2 decode + schema hash verification + V2::check_invariants().
     let root_v2 = StateRoot::<V2, A>::restore_cbor(out_run1.as_slice(), limits, alloc)?;
+    if root_v2.generation() != source.generation || root_v2.committed() != source.committed {
+        return Err(StateError::migration_failed("", "migration changed snapshot provenance"));
+    }
+    for (key, archived) in source.preserved_unknown.iter() {
+        if root_v2.preserved_unknown().get(key) != Some(archived) {
+            return Err(StateError::migration_failed(key, "migration lost archived state"));
+        }
+    }
     let snap1 = root_v2.snapshot_cbor(limits)?;
 
     if !plant.has(StatePlant::SkipCborDeterminismCheck) {
         // Second independent execution must match byte-for-byte.
-        let out_run2 = migrate_fn(v1_clone.as_slice(), alloc)?;
+        let out_run2 = migrate_fn(v1_cbor, alloc)?;
         if out_run1.as_slice() != out_run2.as_slice() {
             return Err(StateError::non_deterministic(
                 "synthesized migration produced different bytes across two runs",

@@ -19,7 +19,7 @@ use crate::{
     FnPatch, FnSigHash, GenEpoch, HotPatchLimits, HotPatchPlant, HotPatchSession, HotReloadRefused,
     HotState, HotStateSlot, LayoutFieldDesc, LayoutFlags, MigrationPlan, NoConverters, PatchAction,
     PrimTy, RawEnumLayout, RawMigrationHooks, RawStructLayout, RawVariantSpec,
-    ReflectedFieldInfo, ReflectedSchemaField, ReloadDelta, ReloadEffect, ReloadEvent, ReloadHost,
+    ReflectedFieldInfo, ReflectedSchemaField, ReloadDelta, ReloadEffect, ReloadError, ReloadEvent, ReloadHost,
     ReloadLimits, ReloadPhase, SchemaDesc, SlotId, StateBytes, StateError, StateId,
     StateLayoutUpdate, StatePlant, StateQuery, StateRoot, StateSchema, TypeDesc, TypeLayoutId,
     ValueDiffKind, VfsTxEffect, VfsTxEvent, VfsTxGate, VfsTxPhase, WideningCast,
@@ -292,6 +292,11 @@ fn state_schema_macro_hash_matches_runtime_and_root_queries_roundtrip() {
     v1_b.score = 999;
     let val_a = root.query(StateQuery::Root).expect("root a");
     let val_b = StateRoot::new(v1_b, 2, alloc).query(StateQuery::Root).expect("root b");
+    assert!(diff_state_values(&val_a, &val_a, 0, alloc).expect("equal").is_empty());
+    assert!(matches!(
+        diff_state_values(&val_a, &val_b, 0, alloc),
+        Err(StateError::DiffLimitExceeded { limit: 0 })
+    ));
     let entries = diff_state_values(&val_a, &val_b, 64, alloc).expect("diff");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].path.as_str(), "/score");
@@ -357,6 +362,23 @@ fn diff_schemas_auto_and_breaking_classification_is_exact() {
     let mut re_emitted = root_v2.query(StateQuery::Root).expect("v2 val").into_map().expect("map");
     merge_unknown_into(&mut re_emitted, root_v2.preserved_unknown(), alloc);
     assert_eq!(re_emitted.get("legacy_tag"), Some(&Value::Int(Int::from_u64(9001))));
+
+    let mut altered = auto.clone();
+    altered.ops.clear();
+    assert!(matches!(
+        migrate_auto(snap_v1.cbor.as_slice(), &altered, CborLimits::SHIPPED, alloc),
+        Err(StateError::DigestMismatch { .. })
+    ));
+
+    // Renaming hp over legacy_tag would replace its value before the drop archives it.
+    let mut targets = OwnVec::new_in(alloc);
+    targets.push(field("legacy_tag", TypeDesc::Prim(PrimTy::U32), None, Some("hp"), alloc));
+    let collision = mk_schema("Player", 2, targets, alloc);
+    assert!(matches!(
+        diff_schemas(&s1, &collision, alloc).expect("rename collision"),
+        MigrationPlan::NeedsSynthesizedMigration { report, .. }
+            if report.breaking.iter().any(|d| matches!(d, BreakingDelta::AmbiguousRenameOrSplit { .. }))
+    ));
 
     // 4. Lossless `uN -> iM` for M > N allowed; `u32 -> i32` and `i32 -> u32` refused!
     let mut f_u16 = OwnVec::new_in(alloc);
@@ -437,6 +459,12 @@ fn diff_schemas_auto_and_breaking_classification_is_exact() {
             if report.breaking.iter().any(|b| matches!(b, BreakingDelta::RemovedEnumVariant { .. }))
     ));
 
+    let renumbered = mk_enum_schema(&["Active", "Idle"], 2);
+    assert!(matches!(
+        diff_schemas(&e_v1, &renumbered, alloc).expect("renumbered tags"),
+        MigrationPlan::NeedsSynthesizedMigration { .. }
+    ));
+
     // 8. `Option<T> -> T` incompatible type refused.
     let mut f_opt = OwnVec::new_in(alloc);
     f_opt.push(field(
@@ -508,7 +536,7 @@ fn prompt_tab_and_synthesized_migration_verification() {
                 None,
                 Value::Map(m),
                 &Map::new_in(a),
-                CborLimits::SHIPPED.most_bytes,
+                CborLimits::SHIPPED,
                 a,
             )?;
             Ok(snap.cbor)
@@ -640,6 +668,22 @@ fn reload_host_enforces_queue_cap_and_quiesce_timeout_rollback() {
     };
     assert_eq!(host.in_flight(), 1);
 
+    // A permit from another host can have the exact same generation and turn ID.
+    let mut foreign = ReloadHost::<u32, _>::new(g1, s1.hash, limits, alloc);
+    let turns = foreign.step(ReloadEvent::AppEvent(11)).expect("foreign turn");
+    let Some(ReloadEffect::RunTurn { permit, .. }) = turns.into_iter().next() else {
+        panic!("missing foreign turn");
+    };
+    let Err(ReloadError::RejectedTurn(permit)) = host.step(ReloadEvent::TurnFinished { permit })
+    else {
+        panic!("expected intact foreign permit");
+    };
+    assert_eq!(host.in_flight(), 1);
+    assert_eq!(foreign.in_flight(), 1);
+    let finished = foreign.step(ReloadEvent::TurnFinished { permit }).expect("finish foreign turn");
+    assert!(finished.is_empty());
+    assert_eq!(foreign.in_flight(), 0);
+
     // Trigger reload + JIT staged -> enters Quiescing.
     let _ = host
         .step(ReloadEvent::VfsFlipped {
@@ -655,10 +699,10 @@ fn reload_host_enforces_queue_cap_and_quiesce_timeout_rollback() {
     // Buffer 2 events (at cap), 3rd event refused with EventQueueFull.
     assert!(host.step(ReloadEvent::AppEvent(20)).expect("q 20").is_empty());
     assert!(host.step(ReloadEvent::AppEvent(30)).expect("q 30").is_empty());
-    assert_eq!(
-        host.step(ReloadEvent::AppEvent(40)).expect_err("queue full"),
-        StateError::EventQueueFull { limit: 2 }
-    );
+    assert!(matches!(
+        host.step(ReloadEvent::AppEvent(40)),
+        Err(ReloadError::State(StateError::EventQueueFull { limit: 2 }))
+    ));
 
     // Monotonic clock tick reaches timeout -> Rollback with StagedJitToken + drains 20 & 30 on V1.
     let rolled = host.step(ReloadEvent::Tick { now_ns: 100 }).expect("timeout tick");
@@ -696,6 +740,42 @@ fn reload_host_enforces_queue_cap_and_quiesce_timeout_rollback() {
     let _ = host.step(ReloadEvent::TurnFinished { permit: p30 }).expect("finish 30");
     assert_eq!(host.in_flight(), 0);
     assert_eq!(host.current(), g1);
+}
+
+#[test]
+fn reload_rejects_unrelated_uncommitted_snapshot() {
+    let h = heap();
+    let alloc = h.alloc();
+    let current = mk_committed(2, 20);
+    let target = mk_committed(3, 21);
+    let schema = SimpleV1::schema_desc(alloc).expect("schema");
+    let mut host = ReloadHost::<u32, _>::new(current, schema.hash, ReloadLimits::SHIPPED, alloc);
+    let _ = host
+        .step(ReloadEvent::VfsFlipped {
+            target,
+            plan: MigrationPlan::Trivial { schema_hash: schema.hash },
+            new_schema: schema,
+            synthesized_code: None,
+        })
+        .expect("vfs flip");
+    let _ = host.step(ReloadEvent::JitStaged { txn_id: 7 }).expect("jit staged");
+    let stale = StateRoot::new(SimpleV1 { counter: 3, legacy: 1 }, 1, alloc)
+        .snapshot_cbor(CborLimits::SHIPPED)
+        .expect("stale snapshot");
+    let effects = host
+        .step(ReloadEvent::MigrationDone { result: Ok(stale) })
+        .expect("migration rollback");
+    assert_eq!(effects.len(), 1);
+    let Some(ReloadEffect::Rollback {
+        token: Some(token),
+        kept,
+        reason: StateError::InvalidCommitProvenance { .. },
+    }) = effects.into_iter().next() else {
+        panic!("expected invalid provenance rollback");
+    };
+    assert_eq!(token.abort(), 7);
+    assert_eq!(kept, current);
+    assert_eq!(host.current(), current);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -760,6 +840,19 @@ fn harness_err(context: &'static str, err: StateError) -> Broken<StateBroken> {
     Broken::Oracle(StateBroken::HarnessError { context, error: Some(err) })
 }
 
+fn reload_harness_err<A: Allocator>(
+    context: &'static str,
+    err: ReloadError<A>,
+) -> Broken<StateBroken> {
+    match err {
+        ReloadError::State(error) => harness_err(context, error),
+        ReloadError::RejectedTurn(permit) => {
+            let _ = permit.finish();
+            harness_err(context, StateError::invalid_phase("issuing host rejected its turn"))
+        }
+    }
+}
+
 fn harness_msg(context: &'static str) -> Broken<StateBroken> {
     Broken::Oracle(StateBroken::HarnessError { context, error: None })
 }
@@ -821,7 +914,11 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
                 BreakingDelta::NarrowingConversion { old_prim: o, new_prim: n, .. }
                     if *o == old_prim && *n == new_prim
             )) => {}
-        _ => return Err(Broken::Oracle(StateBroken::NoLossyAutoMigration)),
+        MigrationPlan::Trivial { .. }
+        | MigrationPlan::AutoMigratable(_)
+        | MigrationPlan::NeedsSynthesizedMigration { .. } => {
+            return Err(Broken::Oracle(StateBroken::NoLossyAutoMigration));
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -833,12 +930,15 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
         .map_err(|e| harness_err("diff v1->v2", e))?
     {
         MigrationPlan::AutoMigratable(p) => p,
-        _ => return Err(harness_msg("expected AutoMigratable for AppStateV1->V2")),
+        MigrationPlan::Trivial { .. } | MigrationPlan::NeedsSynthesizedMigration { .. } => {
+            return Err(harness_msg("expected AutoMigratable for AppStateV1->V2"));
+        }
     };
 
     let mut v1_state = sample_v1();
     v1_state.legacy_tag = legacy_val;
-    let v1_snap = StateRoot::new(v1_state, 1, alloc)
+    let init_gen = mk_committed(2, 40);
+    let v1_snap = StateRoot::new(v1_state, init_gen.generation, alloc)
         .snapshot_cbor(CborLimits::SHIPPED)
         .map_err(|e| harness_err("v1 snap", e))?;
 
@@ -956,7 +1056,6 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
     //    - `AtomicRollbackPreservesV1StateAndCode` (plant: `SkipRollbackOnMigrateErr`)
     //    - `EveryReloadedStateMatchesRealGitCommit` (plant: `SkipCommitProvenance`)
     // ------------------------------------------------------------------------
-    let init_gen = mk_committed(2, 40);
     let mut host = ReloadHost::<u32, _>::new(init_gen, s1.hash, ReloadLimits::SHIPPED, alloc);
 
     // 5a. Stale VFS generation must ALWAYS be refused.
@@ -970,7 +1069,7 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
         },
         plant,
     );
-    if !matches!(stale_res, Err(StateError::StaleGeneration { .. })) {
+    if !matches!(stale_res, Err(ReloadError::State(StateError::StaleGeneration { .. }))) {
         return Err(Broken::Oracle(StateBroken::MonotonicVfsGenerationsOnly));
     }
 
@@ -986,7 +1085,7 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
         submitted_events.push(ev_id);
         let effs = host
             .step_planted(ReloadEvent::AppEvent(ev_id), plant)
-            .map_err(|e| harness_err("app event", e))?;
+            .map_err(|e| reload_harness_err("app event", e))?;
         for eff in effs {
             match eff {
                 ReloadEffect::RunTurn { permit, event } => {
@@ -1010,7 +1109,7 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
             },
             plant,
         )
-        .map_err(|e| harness_err("vfs flip", e))?;
+        .map_err(|e| reload_harness_err("vfs flip", e))?;
     if !matches!(stage_effs.first(), Some(ReloadEffect::StageJit { target, .. }) if *target == target_gen)
     {
         return Err(harness_msg("expected StageJit effect"));
@@ -1019,7 +1118,7 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
     // 5d. JIT staging completes while `in_flight_count >= 1` turns are still in flight.
     let staged_effs = host
         .step_planted(ReloadEvent::JitStaged { txn_id: 500 }, plant)
-        .map_err(|e| harness_err("jit staged", e))?;
+        .map_err(|e| reload_harness_err("jit staged", e))?;
     let mut premature_migrate_on_stage = false;
     for eff in staged_effs {
         if matches!(eff, ReloadEffect::ExecuteMigration { .. }) && !active_permits.is_empty() {
@@ -1038,7 +1137,7 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
         submitted_events.push(ev_id);
         let effs = host
             .step_planted(ReloadEvent::AppEvent(ev_id), plant)
-            .map_err(|e| harness_err("queued app event", e))?;
+            .map_err(|e| reload_harness_err("queued app event", e))?;
         if !effs.is_empty() {
             return Err(Broken::Oracle(StateBroken::NoMigrationWithInFlightTurn));
         }
@@ -1050,7 +1149,7 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
         let remaining = active_permits.len();
         let effs = host
             .step_planted(ReloadEvent::TurnFinished { permit }, plant)
-            .map_err(|e| harness_err("turn finished", e))?;
+            .map_err(|e| reload_harness_err("turn finished", e))?;
         let mut premature_migrate_on_drain = false;
         for eff in effs {
             if matches!(eff, ReloadEffect::ExecuteMigration { .. }) {
@@ -1078,7 +1177,7 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
 
     let done_effs = host
         .step_planted(ReloadEvent::MigrationDone { result: mig_result }, plant)
-        .map_err(|e| harness_err("migration done", e))?;
+        .map_err(|e| reload_harness_err("migration done", e))?;
 
     let mut saw_commit = false;
     let mut saw_rollback = false;
@@ -1137,7 +1236,7 @@ fn run_state_dst(tape: &Tape, plant: StatePlant) -> Result<(), Broken<StateBroke
     while let Some(permit) = active_permits.pop() {
         let _ = host
             .step_planted(ReloadEvent::TurnFinished { permit }, plant)
-            .map_err(|e| harness_err("drain flushed turn", e))?;
+            .map_err(|e| reload_harness_err("drain flushed turn", e))?;
     }
 
     // Verify zero lost events & exact FIFO ordering across reload/rollback!
@@ -1314,6 +1413,8 @@ fn comptime_reflection_bridge_builds_schema_and_raw_layout() {
             RawEnumLayout::try_new("AnimState", 8, 4, 0, 1, &variants).expect("enum layout");
         assert_ne!(enum_layout.layout_id.0, 0);
         enum_layout.free();
+        assert!(RawEnumLayout::try_new("Empty", 8, 4, 0, 3, &[]).is_err());
+        assert!(RawEnumLayout::try_new("Empty", 8, 4, 0, 1, &[]).is_err());
     }
 
     // 5. Malformed layouts refused loudly up front.
@@ -1621,6 +1722,55 @@ fn raw_layout_migration_handles_reorder_padding_converters_and_rollback() {
 }
 
 #[test]
+fn staged_migrations_rollback_across_states_before_any_drop() {
+    let h = heap();
+    let alloc = h.alloc();
+    let mut session = HotPatchSession::new(HotPatchLimits::SHIPPED, alloc);
+    let mut delta = ReloadDelta::new_in(alloc);
+    let ty = TypeLayoutId::const_from_name("Handle");
+    let flags = FieldFlags::HAS_DEFAULT.union(FieldFlags::NEEDS_DROP);
+    let fields = [("a", ty, 8, 8, flags), ("b", ty, 8, 8, flags)];
+    for (index, name) in ["First", "Second"].iter().enumerate() {
+        let state_id = StateId(u32::try_from(index).expect("small index"));
+        let old = pack_raw_layout(
+            name, LayoutFlags::NONE, &[("old", ty, 8, 8, FieldFlags::NEEDS_DROP)], alloc,
+        );
+        session.register_state(state_id, old).expect("register");
+        let new_layout = pack_raw_layout(name, LayoutFlags::NONE, &fields[..=index], alloc);
+        delta.state_updates.push(StateLayoutUpdate { state_id, new_layout });
+    }
+    let mut hooks = TrackingHooks::new(1);
+    hooks.fail_on_init_idx = Some(1);
+    let mut first = [9; 8];
+    let mut second = [9; 8];
+    let mut a = [7; 8];
+    let mut b = [7; 16];
+    let mut buffers: [(StateId, &mut [u8], &mut [u8]); 2] = [
+        (StateId(0), &mut first, &mut a),
+        (StateId(1), &mut second, &mut b),
+    ];
+    let staged = session.prepare_reload(&delta, &NoConverters, alloc).expect("stage");
+    session.acquire_state_borrow(StateId(1)).expect("late borrow");
+    let policy = AlignmentPolicy::UnalignedSlice;
+    assert!(matches!(
+        session.commit_staged_with_migrations(staged, &mut buffers, policy, &mut hooks, alloc),
+        Err(HotReloadRefused::ActiveBorrowConflict { .. })
+    ));
+    assert_eq!(hooks.init_calls, 0);
+    session.release_state_borrow(StateId(1)).expect("release");
+    let staged = session.prepare_reload(&delta, &NoConverters, alloc).expect("restage");
+    assert!(matches!(
+        session.commit_staged_with_migrations(staged, &mut buffers, policy, &mut hooks, alloc),
+        Err(HotReloadRefused::InitHookFailed { .. })
+    ));
+    assert_eq!(hooks.rollback_calls, 2);
+    assert_eq!(hooks.drop_calls, 0);
+    assert_eq!(a, [0; 8]);
+    assert_eq!(b, [0; 16]);
+    assert_eq!(session.current_epoch(), GenEpoch(0));
+}
+
+#[test]
 fn hot_patch_session_transactional_slots_inlining_and_epoch_retirement() {
     let h = heap();
     let alloc = h.alloc();
@@ -1711,7 +1861,18 @@ fn hot_patch_session_transactional_slots_inlining_and_epoch_retirement() {
         new_hash: ContentId([0x20; 32]),
     });
 
-    let batch = session.plan_reload(&good, &NoConverters, alloc).expect("valid reload");
+    let staged = session.prepare_reload(&good, &NoConverters, alloc).expect("prepare");
+    let mut old = [7u8; 8];
+    let mut new = [1u8; 16];
+    let batch = session.commit_staged_with_migrations(
+        staged,
+        &mut [(StateId(0), &mut old, &mut new)],
+        AlignmentPolicy::UnalignedSlice,
+        &mut crate::PodOnlyHooks,
+        alloc,
+    ).expect("valid reload");
+    assert_eq!(&new[..8], &old);
+    assert_eq!(&new[8..], &[0; 8]);
     assert_eq!(batch.telemetry.generation, GenEpoch(1));
     assert_eq!(batch.telemetry.fns_swapped, 2);
     assert_eq!(batch.telemetry.states_migrated, 1);
@@ -1736,6 +1897,12 @@ fn hot_patch_session_transactional_slots_inlining_and_epoch_retirement() {
     assert!(session.reclaim_quiescent_pages(alloc).expect("reclaim").is_empty());
 
     // Once active frame exits, `leaf_page0` cleanly retires!
+    let mut foreign = HotPatchSession::new(HotPatchLimits::SHIPPED, alloc);
+    assert!(foreign.prepare_reload(&ReloadDelta::new_in(alloc), &NoConverters, alloc).is_err());
+    foreign.register_slot(SlotId(1), "leaf_fn", sig_leaf, ContentId([1; 32]), 64, &[])
+        .expect("same slot in a different session");
+    let (_, frame) = foreign.exit_frame(frame).expect_err("foreign frame");
+    assert_eq!(session.page(leaf_page0).expect("pinned page").active_callers, 1);
     session.exit_frame(frame).expect("exit frame");
     let reclaimed = session.reclaim_quiescent_pages(alloc).expect("reclaim 2");
     assert_eq!(reclaimed.len(), 1);
@@ -2208,7 +2375,7 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
     });
     if retired_a0_early {
         while let Some(tok) = held_frames.pop() {
-            let _ = tok.release();
+            session.exit_frame(tok).expect("release pinned frame");
         }
         return Err(Broken::Oracle(HotPatchBroken::NoRetireWhileCallerActive));
     }
@@ -2218,7 +2385,10 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
         let remaining = held_frames.len();
         session
             .exit_frame(tok)
-            .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "exit", error: Some(e) }))?;
+            .map_err(|(e, _token)| Broken::Oracle(HotPatchBroken::HarnessError {
+                context: "exit",
+                error: Some(e),
+            }))?;
         let reclaimed = session
             .reclaim_quiescent_pages_planted(alloc, plant)
             .map_err(|e| Broken::Oracle(HotPatchBroken::HarnessError { context: "reclaim", error: Some(e) }))?;
@@ -2227,7 +2397,7 @@ fn run_hot_patch_dst(tape: &Tape, plant: HotPatchPlant) -> Result<(), Broken<Hot
         });
         if remaining > 0 && retired_now {
             while let Some(rem) = held_frames.pop() {
-                let _ = rem.release();
+                session.exit_frame(rem).expect("release remaining frame");
             }
             return Err(Broken::Oracle(HotPatchBroken::NoRetireWhileCallerActive));
         }

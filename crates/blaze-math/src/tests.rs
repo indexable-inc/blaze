@@ -97,6 +97,57 @@ fn the_exact_functions_equal_cores_intrinsics() {
 }
 
 #[test]
+fn sign_operations_preserve_payloads_and_arithmetic_nan_bits_match() {
+    let xs = [f32::from_bits(0xff80_1234), -0.0, -1.0, 0.0];
+    let lanes = Simd::from_array(xs);
+    let magnitudes = crate::absf_lanes(lanes).to_array().map(f32::to_bits);
+    assert_eq!(magnitudes, xs.map(crate::absf).map(f32::to_bits));
+    assert_eq!(magnitudes[0], 0x7f80_1234);
+    let roots = crate::sqrtf_lanes(lanes).to_array().map(f32::to_bits);
+    assert_eq!(roots, xs.map(crate::sqrtf).map(f32::to_bits));
+    assert_eq!(roots, [0x7fc0_0000, 0x8000_0000, 0x7fc0_0000, 0]);
+    assert_eq!(pow(-0.0_f64, 1.0).to_bits(), (-0.0_f64).to_bits());
+    assert_eq!(pow(f64::MAX, 1.0), f64::MAX);
+}
+
+#[test]
+fn cbrt_quiets_signaling_nans_and_preserves_other_special_values() {
+    let xs = [f64::from_bits(0xfff0_0000_0000_1234), -0.0, f64::INFINITY, f64::NEG_INFINITY];
+    let expected = [0x7ff8_0000_0000_0000, (-0.0_f64).to_bits(), f64::INFINITY.to_bits(), f64::NEG_INFINITY.to_bits()];
+    assert_eq!(xs.map(cbrt).map(f64::to_bits), expected);
+    assert_eq!(cbrt(Simd::from_array(xs)).to_array().map(f64::to_bits), expected);
+
+    let xs = [f32::from_bits(0xff80_1234), -0.0, f32::INFINITY, f32::NEG_INFINITY];
+    let expected: [u32; 4] = [0x7fc0_0000, 0x8000_0000, 0x7f80_0000, 0xff80_0000];
+    assert_eq!(xs.map(crate::cbrtf).map(f32::to_bits), expected);
+    assert_eq!(crate::cbrtf_lanes(Simd::from_array(xs)).to_array().map(f32::to_bits), expected);
+}
+
+#[test]
+fn odd_powers_widen_asymmetric_endpoints_independently() {
+    let cube = Interval::hull_of(-2.0, 3.0).pow_const(3.0);
+    assert!(cube.lo() > -9.0 && cube.lo() <= -8.0);
+    assert!((27.0..28.0).contains(&cube.hi()));
+}
+
+#[test]
+fn extreme_transforms_and_boxes_keep_conservative_bounds() {
+    use crate::{Aabb3, Affine3, Mat3, Vec3};
+
+    let tiny = Mat3::diagonal(Vec3::new(f64::from_bits(1), 1.0, 1.0));
+    assert!(tiny.inverse().is_none());
+    assert!(Affine3::general(Mat3::IDENTITY, Vec3::splat(f64::INFINITY)).is_err());
+    assert_eq!(Affine3::IDENTITY.apply_box(&Aabb3::ALL), Aabb3::ALL);
+    let point = Vec3::new(f64::INFINITY, f64::NEG_INFINITY, 0.0);
+    let singleton = Aabb3::new(point, point);
+    assert_eq!(singleton.octants(), [singleton; 8]);
+    let origin = Aabb3::new(Vec3::ZERO, Vec3::ZERO);
+    let far = Vec3::new(1e200, 0.0, 0.0);
+    let lower = origin.gap(&Aabb3::new(far, far));
+    assert!(lower > 0.0 && lower <= far.x);
+}
+
+#[test]
 fn known_values() {
     assert_eq!(sin(0.0), 0.0);
     assert_eq!(cos(0.0), 1.0);

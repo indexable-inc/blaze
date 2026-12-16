@@ -32,7 +32,7 @@ pub mod schema;
 #[cfg(not(blaze_stage0_rustc))]
 pub mod vfs_tx;
 
-#[cfg(test)]
+#[cfg(all(test, not(blaze_stage0_rustc)))]
 mod tests;
 
 use core::alloc::Allocator;
@@ -73,7 +73,7 @@ pub use patch::{
 pub use plant::{HotPatchPlant, StatePlant};
 #[cfg(not(blaze_stage0_rustc))]
 pub use reload::{
-    FinishedTurn, ReloadBatch, ReloadEffect, ReloadEvent, ReloadHost, ReloadLimits, ReloadPhase,
+    FinishedTurn, ReloadBatch, ReloadEffect, ReloadError, ReloadEvent, ReloadHost, ReloadLimits, ReloadPhase,
     StagedJitToken, TurnPermit,
 };
 #[cfg(not(blaze_stage0_rustc))]
@@ -486,13 +486,16 @@ macro_rules! __state_schema_parse {
                 &self,
                 alloc: A,
             ) -> ::core::result::Result<$crate::__private::Value<A>, $crate::StateError> {
+                <Self as $crate::StateSchema>::check_invariants(self)?;
                 <Self as $crate::StateSchema>::to_state_value(self, alloc)
             }
 
             fn decode_state_value<A: ::core::alloc::Allocator + ::core::marker::Copy>(
                 cursor: &$crate::__private::Cursor<'_, '_, A>,
             ) -> ::core::result::Result<Self, $crate::StateError> {
-                <Self as $crate::StateSchema>::from_state_value(cursor)
+                let nested = <Self as $crate::StateSchema>::from_state_value(cursor)?;
+                <Self as $crate::StateSchema>::check_invariants(&nested)?;
+                ::core::result::Result::Ok(nested)
             }
         }
     };

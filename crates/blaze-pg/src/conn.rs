@@ -446,7 +446,8 @@ struct InFlight {
     round: Round,
     /// The statement it is of.
     key: u64,
-    /// `None` for a close, which nobody awaits.
+    /// Active through ReadyForQuery, even after an early failure event.
+    /// `None` for a close, which nobody awaits, or an answered round.
     deadline: Option<u64>,
     stage: Stage,
     /// From `CommandComplete`, said at `ReadyForQuery`.
@@ -536,7 +537,7 @@ fn changed_of(tag: &[u8]) -> Result<Option<u64>, What> {
     let skip = match words.next() {
         Some(b"INSERT") => 1,
         Some(b"UPDATE" | b"DELETE" | b"SELECT" | b"MERGE" | b"FETCH" | b"MOVE" | b"COPY") => 0,
-        _ => return Ok(None),
+        Some(_) | None => return Ok(None),
     };
     // The count is the last word.
     let (Some(count), None) = (words.nth(skip), words.next()) else {
@@ -671,10 +672,7 @@ impl<A: Allocator + Copy> Connection<A> {
                 }
             }
             Phase::Ready => {
-                let late = self
-                    .rounds
-                    .iter()
-                    .position(|r| !r.ended && r.deadline.is_some_and(|d| d <= now));
+                let late = self.rounds.iter().position(|r| r.deadline.is_some_and(|d| d <= now));
                 let Some(late) = late else { return };
                 let Some(&InFlight { round, deadline: Some(deadline), .. }) = self.rounds.get(late)
                 else {
@@ -735,7 +733,7 @@ impl<A: Allocator + Copy> Connection<A> {
         }
         match self.outbox.get(self.sent..) {
             Some(rest) if !rest.is_empty() => Some(rest),
-            _ => None,
+            Some(_) | None => None,
         }
     }
 
@@ -765,7 +763,7 @@ impl<A: Allocator + Copy> Connection<A> {
     }
 
     /// The earliest deadline: startup's until [`Event::Ready`], then the earliest of the
-    /// prepares and queries not ended. `None` when nothing waits on the clock.
+    /// prepares and queries still awaiting ReadyForQuery. `None` when nothing waits on the clock.
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub fn next_deadline(&self) -> Option<u64> {
@@ -773,9 +771,7 @@ impl<A: Allocator + Copy> Connection<A> {
             Phase::Closed => None,
             Phase::Auth(Auth::Request | Auth::ScramContinue | Auth::ScramFinal(_) | Auth::Ok)
             | Phase::Starting => Some(self.startup_deadline),
-            Phase::Ready => {
-                self.rounds.iter().filter(|r| !r.ended).filter_map(|r| r.deadline).min()
-            }
+            Phase::Ready => self.rounds.iter().filter_map(|r| r.deadline).min(),
         }
     }
 
@@ -801,9 +797,9 @@ impl<A: Allocator + Copy> Connection<A> {
             }
             Kind::Ready | Kind::Notice(..) | Kind::Row { .. } | Kind::Close(..) => None,
         };
-        if let Some(round) = round
-            && let Some(flight) = self.rounds.iter_mut().find(|r| r.round == round && !r.told)
-        {
+        if let Some(flight) = round.and_then(|round| {
+            self.rounds.iter_mut().find(|r| r.round == round && !r.told)
+        }) {
             flight.told = true;
         }
         Some(self.render(pending.kind))
@@ -1642,6 +1638,7 @@ impl<A: Allocator + Copy> Connection<A> {
     /// The server will send nothing more for round `index`, the one it was answering.
     fn answered(&mut self, index: usize) {
         if let Some(flight) = self.rounds.get_mut(index) {
+            flight.deadline = None;
             flight.answered = true;
             self.answering += 1;
         }
@@ -1972,10 +1969,8 @@ fn parameter_description<A: Allocator>(
     let mut mismatch = None;
     for param in 0..count {
         let got = reader.u32("parameter type")?;
-        if let Some(want) = held.params.get(usize::from(param))
-            && want.oid() != got
-            && mismatch.is_none()
-        {
+        let want = held.params.get(usize::from(param));
+        if let Some(want) = want.filter(|want| mismatch.is_none() && want.oid() != got) {
             mismatch = Some(Stored::ParamType { index: param, expected: want.oid(), got });
         }
     }
@@ -2023,11 +2018,11 @@ fn row_description<A: Allocator>(
         if name != held.name(i) {
             let got = Span { at: from + (HEADER_BYTES + at).widen_to::<u64>(), len: name.len() };
             mismatch = Some(Stored::ColumnName { index, got });
-        } else if let Some(&storage) = held.storages.get(i)
-            && codec::scalar_oid(storage) != oid
-        {
-            mismatch =
-                Some(Stored::ColumnType { index, expected: codec::scalar_oid(storage), got: oid });
+        } else {
+            let expected = held.storages.get(i).copied().map(codec::scalar_oid);
+            if let Some(expected) = expected.filter(|expected| *expected != oid) {
+                mismatch = Some(Stored::ColumnType { index, expected, got: oid });
+            }
         }
     }
     reader.end()?;

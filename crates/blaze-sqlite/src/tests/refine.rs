@@ -231,9 +231,10 @@ impl Gen<'_> {
     /// An expression with no operator: a column, a cast parameter, or a literal.
     fn leaf(&mut self, scope: &[ColRef], storage: Storage) -> String {
         let roll = self.below(8);
-        if roll < 4
-            && let Some(column) = self.column_of(scope, storage)
-        {
+        if roll < 4 {
+            let Some(column) = self.column_of(scope, storage) else {
+                return self.literal(storage);
+            };
             return column.text;
         }
         if roll == 4 {

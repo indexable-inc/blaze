@@ -151,10 +151,8 @@ pub fn escape_token_into<W: fmt::Write>(token: &str, out: &mut W) -> fmt::Result
     let mut i = 0usize;
     while let Some(&b) = bytes.get(i) {
         if b == b'~' || b == b'/' {
-            if i > start
-                && let Some(chunk) = token.get(start..i)
-            {
-                out.write_str(chunk)?;
+            if i > start {
+                out.write_str(token.get(start..i).ok_or(fmt::Error)?)?;
             }
             if b == b'~' {
                 out.write_str("~0")?;
@@ -165,10 +163,8 @@ pub fn escape_token_into<W: fmt::Write>(token: &str, out: &mut W) -> fmt::Result
         }
         i += 1;
     }
-    if start < token.len()
-        && let Some(tail) = token.get(start..)
-    {
-        out.write_str(tail)?;
+    if start < token.len() {
+        out.write_str(token.get(start..).ok_or(fmt::Error)?)?;
     }
     Ok(())
 }
@@ -341,7 +337,7 @@ fn set_planted<A: Allocator + Copy>(
     match parent {
         Value::Map(map) => {
             let key = unescape_token_to_string(last_token, alloc, plant_wrong_unescape_order)?;
-            let _ = map.insert(key, value);
+            drop(map.try_insert(key, value)?);
             Ok(())
         }
         Value::List(list) => {
@@ -469,7 +465,7 @@ fn validate_pointer_syntax(pointer: &str) -> Result<(), PointerError> {
                     i += 2;
                     continue;
                 }
-                _ => return Err(PointerError::InvalidEscape { offset: i }),
+                Some(_) | None => return Err(PointerError::InvalidEscape { offset: i }),
             }
         }
         i += 1;
@@ -714,7 +710,7 @@ pub fn merge_patch<A: Allocator + Copy>(
                 | Value::Text(_)
                 | Value::Bytes(_)
                 | Value::List(_) => {
-                    let _ = top.target_map.insert(key, patch_val);
+                    drop(top.target_map.try_insert(key, patch_val)?);
                 }
             }
         } else {
@@ -724,7 +720,7 @@ pub fn merge_patch<A: Allocator + Copy>(
             let finished = Value::Map(done.target_map);
             match (done.parent_key, stack.last_mut()) {
                 (Some(key), Some(parent)) => {
-                    let _ = parent.target_map.insert(key, finished);
+                    drop(parent.target_map.try_insert(key, finished)?);
                 }
                 (None, None) | (Some(_), None) | (None, Some(_)) => {
                     return Ok(finished);
@@ -849,8 +845,14 @@ fn eval_parsed_path<'a, A: Allocator + Copy>(
                         &mut steps_used,
                         limits,
                     )?;
+                    // Every pending node still needs a visit. Check the whole fanout
+                    // before allocating worklist space, even for a selector with no hits.
+                    let remaining = limits.most_steps.saturating_sub(steps_used).saturating_sub(worklist.len());
                     match v {
                         Value::List(items) => {
+                            if items.len() > remaining {
+                                return Err(PointerError::StepLimitExceeded { limit: limits.most_steps });
+                            }
                             let mut idx = items.len();
                             while idx > 0 {
                                 idx -= 1;
@@ -862,6 +864,9 @@ fn eval_parsed_path<'a, A: Allocator + Copy>(
                             }
                         }
                         Value::Map(map) => {
+                            if map.len() > remaining {
+                                return Err(PointerError::StepLimitExceeded { limit: limits.most_steps });
+                            }
                             let mut idx = map.len();
                             while idx > 0 {
                                 idx -= 1;
@@ -924,9 +929,8 @@ fn apply_selector<'a, A: Allocator>(
     match selector {
         Selector::Field { start, end } => match node {
             Value::Map(map) => {
-                if let Some(name) = names.get(start..end)
-                    && let Some(v) = map.get(name)
-                {
+                let name = names.get(start..end).ok_or(PointerError::InvalidPathSyntax { offset: start })?;
+                if let Some(v) = map.get(name) {
                     push_match(out, v, limits.most_matches)?;
                 }
                 Ok(())
@@ -963,9 +967,7 @@ fn apply_selector<'a, A: Allocator>(
         },
         Selector::Index(idx) => match node {
             Value::List(items) => {
-                if let Some(target) = resolve_list_index(items.len(), idx)
-                    && let Some(item) = items.get(target)
-                {
+                if let Some(item) = resolve_list_index(items.len(), idx).and_then(|target| items.get(target)) {
                     push_match(out, item, limits.most_matches)?;
                 }
                 Ok(())
@@ -1042,11 +1044,9 @@ fn apply_slice<'a, A: Allocator>(
         let mut i = lower;
         while i < upper {
             tick_step(steps_used, limits.most_steps)?;
-            if let Ok(u) = usize::try_from(i)
-                && let Some(item) = items.get(u)
-            {
-                push_match(out, item, limits.most_matches)?;
-            }
+            let u = usize::try_from(i).map_err(|_| PointerError::InvalidArrayIndex)?;
+            let item = items.get(u).ok_or(PointerError::IndexOutOfBounds { index: u, len: items.len() })?;
+            push_match(out, item, limits.most_matches)?;
             i += step_i;
         }
     } else {
@@ -1061,11 +1061,9 @@ fn apply_slice<'a, A: Allocator>(
         let mut i = upper;
         while i > lower {
             tick_step(steps_used, limits.most_steps)?;
-            if let Ok(u) = usize::try_from(i)
-                && let Some(item) = items.get(u)
-            {
-                push_match(out, item, limits.most_matches)?;
-            }
+            let u = usize::try_from(i).map_err(|_| PointerError::InvalidArrayIndex)?;
+            let item = items.get(u).ok_or(PointerError::IndexOutOfBounds { index: u, len: items.len() })?;
+            push_match(out, item, limits.most_matches)?;
             i += step_i;
         }
     }
@@ -1359,7 +1357,7 @@ fn parse_index_or_slice(
             *pos += 1;
             Ok(Selector::Slice { start: first, end, step })
         }
-        _ => Err(PointerError::InvalidPathSyntax { offset: *pos }),
+        Some(_) | None => Err(PointerError::InvalidPathSyntax { offset: *pos }),
     }
 }
 
@@ -1367,7 +1365,7 @@ fn parse_index_or_slice(
 mod tests {
     use core::alloc::Allocator;
 
-    use blaze_own::testing::heap;
+    use blaze_own::testing::{FailAt, heap};
     use blaze_own::{String as OwnString, Vec as OwnVec, format_in};
     use blaze_sim::{Broke, Config, Tape};
 
@@ -1414,13 +1412,8 @@ mod tests {
         let doc = Value::Map(root_map);
 
         assert_eq!(get(&doc, ""), Ok(Some(&doc)));
-        if let Ok(Some(v)) = get(&doc, "/foo")
-            && let Some(items) = v.as_list()
-        {
-            assert_eq!(items.len(), 2);
-        } else {
-            panic!("expected /foo to resolve to a 2-element list");
-        }
+        let resolved_list = get(&doc, "/foo").expect("valid pointer").expect("foo exists");
+        assert_eq!(resolved_list.as_list().expect("foo is a list").len(), 2);
         assert_eq!(get(&doc, "/foo/0").ok().flatten().and_then(Value::as_str), Some("bar"));
         assert_eq!(get(&doc, "/foo/1").ok().flatten().and_then(Value::as_str), Some("baz"));
         assert_eq!(get(&doc, "/"), Ok(Some(&int(0))));
@@ -1571,6 +1564,26 @@ mod tests {
             merge_patch(Value::Map(Map::new_in(alloc)), deep_patch, 2, alloc),
             Err(PointerError::MaxDepthExceeded { limit: 2 })
         );
+    }
+
+    #[test]
+    fn descendant_budget_bounds_queued_children() {
+        let allocations = |width: usize| {
+            let counter = FailAt::never(heap().alloc());
+            let mut children = OwnVec::with_capacity_in(width, &counter);
+            for _ in 0..width {
+                children.push(Value::Null);
+            }
+            let doc = Value::List(children);
+            let before = counter.seen();
+            let limits = PathLimits { most_steps: 1, ..PathLimits::SHIPPED };
+            assert!(matches!(
+                query(&doc, "$..missing", limits, &counter),
+                Err(PointerError::StepLimitExceeded { limit: 1 })
+            ));
+            counter.seen() - before
+        };
+        assert_eq!(allocations(1), allocations(1024));
     }
 
     #[test]

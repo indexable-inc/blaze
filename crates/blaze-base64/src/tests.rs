@@ -47,6 +47,14 @@ fn rfc_4648_section_10_vectors() {
 }
 
 #[test]
+#[should_panic(expected = "base64 symbols must be ASCII")]
+fn alphabet_rejects_non_ascii_symbols() {
+    let mut symbols = crate::STANDARD_ALPHABET.symbols;
+    symbols[0] = 0xff;
+    crate::Alphabet::new(&symbols);
+}
+
+#[test]
 fn the_url_safe_alphabet_differs_only_in_its_last_two_symbols() {
     let bytes = [0xFB, 0xFF, 0xBF];
     assert_eq!(enc(STANDARD, &bytes), "+/+/");

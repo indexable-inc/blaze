@@ -22,7 +22,8 @@ crate::bitflags! {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+// The generated assignments must also work without Copy.
+#[derive(PartialEq, Eq, Debug)]
 pub struct Own(u16);
 
 crate::bitflags! {
@@ -115,6 +116,9 @@ fn case<O: Ops>(tape: &Tape) -> Result<(), Broke> {
 #[test]
 fn the_set_operations_are_the_models() {
     blaze_sim::check(Config::cases(512), case::<Set>);
+    let mut flags = Own::all() | Own::from_bits_retain(0x80);
+    flags &= Own::from_bits_retain(0x81);
+    assert_eq!(flags.bits(), 0x81);
 }
 
 #[derive(Clone, Copy, Debug)]

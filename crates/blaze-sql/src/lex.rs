@@ -293,22 +293,21 @@ impl<'s> Lexer<'s> {
         }
         // Every turn takes at least the two bytes of an opener, so the text bounds the loop.
         loop {
-            match (self.byte(at), self.byte(at + 1)) {
-                (Some(b'-'), Some(b'-')) => {
-                    at = self.find(at, b'\n').unwrap_or(self.text.len());
-                }
-                (Some(b'/'), Some(b'*')) => {
-                    let Some(close) = self.text.get(at + PAIR..).and_then(|rest| rest.find("*/"))
-                    else {
-                        let len = self.text.len();
-                        return Err(error(
-                            SyntaxErrorKind::UnterminatedComment(self.slice(at..len)),
-                            at..len,
-                        ));
-                    };
-                    at += PAIR + close + PAIR;
-                }
-                _ => return Ok(at),
+            let opener = (self.byte(at), self.byte(at + 1));
+            if opener == (Some(b'-'), Some(b'-')) {
+                at = self.find(at, b'\n').unwrap_or(self.text.len());
+            } else if opener == (Some(b'/'), Some(b'*')) {
+                let Some(close) = self.text.get(at + PAIR..).and_then(|rest| rest.find("*/"))
+                else {
+                    let len = self.text.len();
+                    return Err(error(
+                        SyntaxErrorKind::UnterminatedComment(self.slice(at..len)),
+                        at..len,
+                    ));
+                };
+                at += PAIR + close + PAIR;
+            } else {
+                return Ok(at);
             }
             at = self.scan(at, is_space);
         }
@@ -342,6 +341,11 @@ impl<'s> Lexer<'s> {
     #[blaze::noalloc]
     #[blaze::nonblocking]
     pub(crate) fn next_token(&mut self) -> Result<Token<'s>, SyntaxError<'s>> {
+        // Reject SQL terminators before a quoted token or comment can hide them.
+        // This checks source text only, never the values of bound parameters.
+        if let Some(at) = (self.at == 0).then(|| self.find(0, 0)).flatten() {
+            return Err(error(SyntaxErrorKind::UnexpectedByte(0), at..at + 1));
+        }
         let start = self.space(self.at)?;
         let query = self.grammar == Grammar::Query;
         let Some(first) = self.byte(start) else {
@@ -417,7 +421,10 @@ impl<'s> Lexer<'s> {
                     .filter(|keyword| !(query && NOT_RESERVED_IN_QUERIES.contains(keyword)));
                 Ok((reserved.map_or(Tok::Ident(word), Tok::Keyword), end))
             }
-            byte => Err(error(SyntaxErrorKind::UnexpectedByte(byte), start..start + 1)),
+            byte => Err(error(
+                SyntaxErrorKind::UnexpectedByte(byte),
+                start..self.text.ceil_char_boundary(start + 1),
+            )),
         }?;
         self.at = end;
         Ok(Token { tok, span: Span::of(start..end) })
@@ -441,7 +448,7 @@ impl<'s> Lexer<'s> {
                     start..end,
                 ))
             }
-            _ => Err(error(SyntaxErrorKind::NamelessParameter, start..start + 1)),
+            Some(_) | None => Err(error(SyntaxErrorKind::NamelessParameter, start..start + 1)),
         }
     }
 

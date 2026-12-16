@@ -176,12 +176,13 @@ pub trait FromValueLossy<A: Allocator + Clone>: Sized {
     fn from_value_lossy(cursor: &Cursor<'_, '_, A>) -> Result<Decoded<Self, A>, ShapeError<A>>;
 }
 
-/// Reads `T` strictly: every unknown key, wrong kind, out-of-range integer, or unknown variant is
-/// refused with a [`ShapeError`] naming the path.
+/// Reads `T` strictly. Struct readers reject unknown keys even in nested calls to
+/// [`Cursor::fields_allowing_extra`] or [`Cursor::fields_lossy`]. A custom [`FromValue`]
+/// reading a raw map directly is responsible for validating its own schema.
 pub fn decode_strict<T: FromValue<A>, A: Allocator + Clone>(
     cursor: &Cursor<'_, '_, A>,
 ) -> Result<T, ShapeError<A>> {
-    T::from_value(cursor)
+    T::from_value(&cursor.strict())
 }
 
 /// Reads `T` lossily: returns a [`Decoded`] that surfaces every unconsumed key (with its exact
@@ -296,7 +297,7 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
     pub fn opt<T: FromValue<A>>(&self, key: &'static str) -> Result<Option<T>, ShapeError<A>> {
         match self.cursor_opt(key)? {
             Some(field) if !field.is_null() => field.get().map(Some),
-            _ => Ok(None),
+            Some(_) | None => Ok(None),
         }
     }
 
@@ -310,7 +311,7 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
     ) -> Result<T, ShapeError<A>> {
         match self.cursor_opt(key)? {
             Some(field) if !field.is_null() => field.get(),
-            _ => {
+            Some(_) | None => {
                 self.record_defaulted(key);
                 Ok(default_fn())
             }
@@ -335,7 +336,7 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
     ) -> Result<Option<T>, ShapeError<A>> {
         let child = match self.cursor_opt(key)? {
             Some(field) if !field.is_null() => Some(T::from_value_lossy(&field)?),
-            _ => None,
+            Some(_) | None => None,
         };
         Ok(child.map(|decoded| self.merge_child(key, decoded)))
     }
@@ -350,7 +351,7 @@ impl<'f, 'v, 'p, A: Allocator + Clone> LossyFields<'f, 'v, 'p, A> {
     ) -> Result<T, ShapeError<A>> {
         let child = match self.cursor_opt(key)? {
             Some(field) if !field.is_null() => Some(T::from_value_lossy(&field)?),
-            _ => None,
+            Some(_) | None => None,
         };
         match child {
             Some(decoded) => Ok(self.merge_child(key, decoded)),
@@ -430,6 +431,7 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     ) -> Result<Decoded<T, A>, E> {
         let fields = LossyFields::new(self)?;
         let value = read(&fields)?;
+        self.check_lossy_fields(fields.map, fields.state.borrow().asked.as_slice())?;
         Ok(fields.finish(value, plant))
     }
 }

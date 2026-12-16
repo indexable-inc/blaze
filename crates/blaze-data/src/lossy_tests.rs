@@ -27,6 +27,36 @@ fn text(s: &str) -> String<Heap> {
     String::from_str_in(s, heap())
 }
 
+#[test]
+fn strict_decode_rejects_nested_fields_skipped_by_permissive_readers() {
+    #[derive(Debug)]
+    struct Permissive;
+
+    impl FromValue<Heap> for Permissive {
+        fn from_value(c: &Cursor<'_, '_, Heap>) -> Result<Self, ShapeError<Heap>> {
+            let rows = c.field("rows")?;
+            let (use_lossy, _extra) = rows.index(0)?.fields_allowing_extra(|f| f.take::<bool>("lossy"))?;
+            if use_lossy {
+                let decoded = rows.index(1)?.fields_lossy(|f| f.req::<bool>("enabled"))?;
+                assert!(decoded.value);
+            }
+            Ok(Self)
+        }
+    }
+
+    for (value, path) in [
+        (value!(in heap(); {"rows": [{"lossy": false, "other": 1}]}), "rows[0]"),
+        (value!(in heap(); {"rows": [{"lossy": true}, {"enabled": true, "other": 1}]}), "rows[1]"),
+    ] {
+        let root = Cursor::root(&value, heap());
+        assert!(root.get::<Permissive>().is_ok());
+        let error = decode_strict::<Permissive, _>(&root).unwrap_err();
+        assert_eq!(error.path.as_str(), path);
+        assert_eq!(error.shape, Shape::UnknownFields { count: 1 });
+        assert!(error.note.as_str().contains("other"));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Evolving schema fixtures: V1 <-> V2 with nested `Theme` structs
 // ---------------------------------------------------------------------------

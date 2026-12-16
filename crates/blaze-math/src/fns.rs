@@ -18,6 +18,8 @@ use crate::real::{Real, SIGN};
 pub(crate) const TOINT: f64 = 6_755_399_441_055_744.0;
 const TOINT_BITS: u64 = 0x4338_0000_0000_0000;
 const ALL: u64 = u64::MAX;
+// Arithmetic NaN signs and payloads may differ across machines and lane widths.
+const QUIET_NAN: f64 = f64::from_bits(0x7ff8_0000_0000_0000);
 
 #[inline]
 fn not<R: Real>(b: R::Bits) -> R::Bits {
@@ -114,13 +116,15 @@ pub fn copysign<R: Real>(x: R, sign: R) -> R {
 /// The exactly rounded square root.
 #[inline]
 pub fn sqrt<R: Real>(x: R) -> R {
-    x.sqrt()
+    let v = x.sqrt();
+    R::select(v.is_nan(), R::splat(QUIET_NAN), v)
 }
 
 /// `x * a + b` rounded once: the fused form, only where a caller asks for it by this name.
 #[inline]
 pub fn mul_add<R: Real>(x: R, a: R, b: R) -> R {
-    x.fma(a, b)
+    let v = x.fma(a, b);
+    R::select(v.is_nan(), R::splat(QUIET_NAN), v)
 }
 
 // ---- sin, cos, tan: the reduction by pi/2, then fdlibm's __sin, __cos --------------------------
@@ -385,7 +389,7 @@ pub fn sin_cos<R: Real>(x: R) -> (R, R) {
     let sin = by_quadrant(n, s, c, -s, -c);
     let cos = by_quadrant(n, c, -s, -c, s);
     let finite = x.abs().lt(R::splat(f64::INFINITY));
-    let nan = x - x;
+    let nan = R::splat(QUIET_NAN);
     (R::select(finite, sin, nan), R::select(finite, cos, nan))
 }
 
@@ -406,7 +410,7 @@ pub fn cos<R: Real>(x: R) -> R {
 #[inline]
 pub fn tan<R: Real>(x: R) -> R {
     let (s, c) = sin_cos(x);
-    s / c
+    R::select(s.is_nan(), s, s / c)
 }
 
 // ---- atan, atan2: fdlibm's s_atan.c, e_atan2.c -------------------------------------------------
@@ -504,7 +508,7 @@ pub fn atan2<R: Real>(y: R, x: R) -> R {
     let r = R::select(ay.eq(zero), y_zero, r);
     // x == 1: atan(y) exactly as fdlibm.
     let r = R::select(x.eq(R::splat(1.0)), atan(y), r);
-    R::select(x.is_nan() | y.is_nan(), x + y, r)
+    R::select(x.is_nan() | y.is_nan(), R::splat(QUIET_NAN), r)
 }
 
 // ---- asin, acos: fdlibm's e_asin.c, e_acos.c ---------------------------------------------------
@@ -558,7 +562,7 @@ pub fn asin<R: Real>(x: R) -> R {
     let v = R::select(a.lt(R::splat(0.5)), near, far);
     let v = R::select(a.eq(R::splat(1.0)), x * R::splat(PIO2_HI), v);
     let out = R::splat(1.0).lt(a) | x.is_nan();
-    R::select(out, (x - x) / (x - x), v)
+    R::select(out, R::splat(QUIET_NAN), v)
 }
 
 /// `acos x` on `[-1, 1]`, the same approximation as [`asin`] by fdlibm's three ranges. Under 1
@@ -582,7 +586,7 @@ pub fn acos<R: Real>(x: R) -> R {
     let v = R::select(x.eq(one), R::splat(0.0), v);
     let v = R::select(x.eq(-one), R::splat(2.0 * PIO2_HI), v);
     let out = one.lt(a) | x.is_nan();
-    R::select(out, (x - x) / (x - x), v)
+    R::select(out, R::splat(QUIET_NAN), v)
 }
 
 // ---- exp, exp2: fdlibm's e_exp.c ---------------------------------------------------------------
@@ -688,7 +692,7 @@ fn log_special<R: Real>(x: R, v: R) -> R {
     let zero = R::splat(0.0);
     let v = R::select(x.eq(zero), R::splat(f64::NEG_INFINITY), v);
     let v = R::select(x.eq(R::splat(f64::INFINITY)), x, v);
-    R::select(x.lt(zero) | x.is_nan(), (x - x) / zero, v)
+    R::select(x.lt(zero) | x.is_nan(), R::splat(QUIET_NAN), v)
 }
 
 /// `ln x`: [`log_parts`], then `k ln2` in two parts added last. Under 1 ulp.
@@ -758,6 +762,9 @@ pub fn pow<R: Real>(x: R, y: R) -> R {
     let e = exp(h);
     let finite = zero.lt(e) & e.lt(inf);
     let core = R::select(finite, e.fma(lo, e), e);
+    // Avoid the log/exp round trip at the overflow and subnormal boundaries.
+    // The sign and exceptional bases are handled below.
+    let core = R::select(y.eq(one), ax, R::select(y.eq(R::splat(2.0)), ax * ax, core));
     // Integer and odd exponents.
     let integral = floor(y).eq(y);
     let half = y * R::splat(0.5);
@@ -774,8 +781,7 @@ pub fn pow<R: Real>(x: R, y: R) -> R {
     let v = R::select(ay.eq(inf), at_yinf, mag);
     // A negative finite base to a non-integer finite power.
     let bad = x.lt(zero) & !integral & ax.lt(inf) & ay.lt(inf);
-    let v = R::select(bad, (x - x) / zero, v);
-    let v = R::select(x.is_nan() | y.is_nan(), x + y, v);
+    let v = R::select(bad | x.is_nan() | y.is_nan(), R::splat(QUIET_NAN), v);
     R::select(y.eq(zero) | x.eq(one), one, v)
 }
 
@@ -820,7 +826,7 @@ pub fn hypot<R: Real>(x: R, y: R) -> R {
     let hc = R::select(h.eq(R::splat(0.0)), h, h + res / (R::splat(2.0) * h));
     let v = hc * unsc;
     let inf = R::splat(f64::INFINITY);
-    let v = R::select(x.is_nan() | y.is_nan(), x + y, v);
+    let v = R::select(x.is_nan() | y.is_nan(), R::splat(QUIET_NAN), v);
     R::select(ax.eq(inf) | ay.eq(inf), inf, v)
 }
 
@@ -830,7 +836,7 @@ const CP: [f64; 5] = [1.875_951_824_271_770_096_43, -1.884_979_795_433_771_698_7
 
 /// `cbrt x`: an exponent-divided-by-three first guess (Kahan's bit trick), a polynomial step to
 /// 23 bits, rounded to 21 bits, then one Newton step in full precision (musl's s_cbrt.c, from
-/// FreeBSD). Under 0.667 ulp. Exact on `+-0`, `+-inf`, NaN.
+/// FreeBSD). Under 0.667 ulp. Preserves signed zeros and infinities, quiets NaNs.
 #[inline]
 pub fn cbrt<R: Real>(x: R) -> R {
     let b = x.to_bits();
@@ -853,6 +859,6 @@ pub fn cbrt<R: Real>(x: R) -> R {
     let w = t + t;
     let r = (r - t) / (w + r);
     let t = t + t * r;
-    let special = x.eq(R::splat(0.0)) | !x.abs().lt(R::splat(f64::INFINITY));
-    R::select(special, x + x, t)
+    let special = x.eq(R::splat(0.0)) | x.abs().eq(R::splat(f64::INFINITY));
+    R::select(x.is_nan(), R::splat(QUIET_NAN), R::select(special, x, t))
 }

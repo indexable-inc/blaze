@@ -83,7 +83,8 @@ mod path {
             match c.value() {
                 Value::Text(text) => Ok(PathBuf::from(text.as_str())),
                 Value::Bytes(bytes) => Ok(PathBuf::from(OsStr::from_bytes(bytes.as_slice()))),
-                _ => Err(c.expected(Kind::Text)),
+                Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                | Value::List(_) | Value::Map(_) => Err(c.expected(Kind::Text)),
             }
         }
     }

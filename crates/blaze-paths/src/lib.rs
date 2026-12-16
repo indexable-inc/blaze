@@ -31,7 +31,7 @@ impl ConstPath {
     /// Constructs a validated single-segment or multi-segment relative [`ConstPath`] at compile time.
     ///
     /// Panics at compile time if `raw` is empty, exceeds [`MAX_LEN`], starts/ends with `/`,
-    /// contains `//`, `\0`, `\` or a `.`/`..` segment.
+    /// contains `//`, `\0`, `\`, a `.`/`..` segment or a drive-prefixed segment.
     pub const fn new(raw: &str) -> Self {
         let bytes = raw.as_bytes();
         assert!(!bytes.is_empty(), "ConstPath cannot be empty");
@@ -132,6 +132,10 @@ const fn validate_relative_bytes(bytes: &[u8]) {
         let b = bytes[i];
         assert!(b != 0, "ConstPath cannot contain NUL");
         assert!(b != b'\\', "ConstPath must use POSIX `/` separators");
+        assert!(
+            !(b == b':' && i == seg_start + 1 && bytes[seg_start].is_ascii_alphabetic()),
+            "ConstPath cannot contain a drive prefix"
+        );
         if b == b'/' {
             let seg_len = i - seg_start;
             assert!(seg_len > 0, "ConstPath cannot contain empty `//` segment");
@@ -387,23 +391,60 @@ pub const FACT_SHIM_BIN: &str = if cfg!(windows) { "blaze-fact-shim.exe" } else 
 /// Canonical Blaze home folder name under `%LOCALAPPDATA%` on Windows (`%LOCALAPPDATA%\blaze`).
 pub const WINDOWS_LOCAL_APP_DATA_DIR: &str = "blaze";
 
-/// Splits a host path into `(parent_dir, file_name)`, recognizing both POSIX `/` and Windows `\`
-/// separators. Returns `None` if `path` contains no separator or ends with one.
+/// Splits a host path at its last separator, excluding that separator even at a root.
+/// The parent of `/blaze` is `""` and the parent of `C:\blaze.exe` is `"C:"`.
+/// Rejects NUL, missing separators, and empty or dotted final components.
+/// UNC paths must name a child of a share. Verbatim paths require a drive or UNC root.
 pub fn split_parent(path: &str) -> Option<(&str, &str)> {
-    let sep = path.rfind(['/', '\\'])?;
-    let parent = &path[..sep];
-    let file = &path[sep + 1..];
-    if file.is_empty() {
+    if path.contains('\0') {
         return None;
     }
+    let sep = if !cfg!(windows) && path.starts_with('/') {
+        path.rfind('/')?
+    } else {
+        let separators = ['/', '\\'];
+        let unc = if let Some(rest) = path.strip_prefix(r"\\?\") {
+            if rest.contains('/') {
+                return None;
+            }
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+                None
+            } else {
+                Some(rest.strip_prefix(r"UNC\")?)
+            }
+        } else {
+            path.strip_prefix(separators).and_then(|rest| rest.strip_prefix(separators))
+        };
+        if let Some(unc) = unc {
+            let (server, rest) = unc.split_once(separators)?;
+            let (share, _) = rest.split_once(separators)?;
+            if matches!(server, "" | "." | ".." | "?") || matches!(share, "" | "." | "..") {
+                return None;
+            }
+        }
+        path.rfind(separators)?
+    };
+    let file = &path[sep + 1..];
+    if matches!(file, "" | "." | "..") {
+        return None;
+    }
+    let parent = &path[..sep];
     Some((parent, file))
 }
 
 /// Strips a leading absolute root prefix from `path`, accepting POSIX `/` and Windows drive roots
 /// (`C:\...` or `C:/...`). Returns `None` if `path` is relative.
 pub fn strip_absolute_prefix(path: &str) -> Option<&str> {
+    if path.contains('\0') {
+        return None;
+    }
     if let Some(rest) = path.strip_prefix('/') {
-        return Some(rest);
+        return Some(if cfg!(windows) {
+            rest.trim_start_matches(['/', '\\'])
+        } else {
+            rest.trim_start_matches('/')
+        });
     }
     let bytes = path.as_bytes();
     if bytes.len() >= 3
@@ -411,17 +452,18 @@ pub fn strip_absolute_prefix(path: &str) -> Option<&str> {
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/')
     {
-        return Some(&path[3..]);
+        return Some(path[3..].trim_start_matches(['/', '\\']));
     }
     None
 }
 
-/// Returns the preferred native path separator for a host (`'\\'` if `path` already uses
-/// backslashes or on Windows when no forward slash is present, otherwise `'/'`).
+/// Returns the separator to use when appending a name. Backslashes in absolute
+/// POSIX paths are literal filename characters on Unix.
 pub fn preferred_sep(path: &str) -> char {
-    if path.contains('\\') {
-        '\\'
-    } else if cfg!(windows) && !path.contains('/') {
+    if !cfg!(windows) && path.starts_with('/') {
+        return '/';
+    }
+    if path.contains('\\') || (cfg!(windows) && !path.contains('/')) {
         '\\'
     } else {
         '/'
@@ -453,13 +495,79 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "ConstPath cannot contain a drive prefix")]
+    fn rejects_absolute_drive() {
+        ConstPath::new("C:/folder");
+    }
+
+    #[test]
+    #[should_panic(expected = "ConstPath cannot contain a drive prefix")]
+    fn rejects_nested_drive_relative_segment() {
+        ROOT_PATH.join("folder/d:leaf");
+    }
+
+    #[test]
+    fn unc_prefix_is_not_a_file() {
+        assert_eq!(split_parent(r"\\server"), None);
+        assert_eq!(split_parent(r"\\server\share"), None);
+        assert_eq!(split_parent(r"\\server\share\leaf"), Some((r"\\server\share", "leaf")));
+        assert_eq!(split_parent(r"\\server/share\leaf"), Some((r"\\server/share", "leaf")));
+        assert_eq!(split_parent(r"\\?\C:\bin\exe"), Some((r"\\?\C:\bin", "exe")));
+        assert_eq!(split_parent(r"\\?\C:\"), None);
+        assert_eq!(split_parent(r"\\?\C:\bin/exe"), None);
+        assert_eq!(split_parent(r"\\?\UNC\server\share"), None);
+        assert_eq!(split_parent(r"\\?\UNC\server\share\exe"), Some((r"\\?\UNC\server\share", "exe")));
+        assert_eq!(split_parent(r"\\?\device\leaf"), None);
+        assert_eq!(split_parent(r"\\.\device\leaf"), None);
+        if cfg!(windows) {
+            assert_eq!(split_parent(r"/\server/share"), None);
+            assert_eq!(split_parent(r"//server\share/leaf"), Some((r"//server\share", "leaf")));
+        } else {
+            assert_eq!(split_parent("//server/share"), Some(("//server", "share")));
+        }
+    }
+
+    #[test]
+    fn root_paths_round_trip_with_one_separator() {
+        extern crate alloc;
+
+        for (path, parent, name) in [
+            ("/blaze", "", "blaze"),
+            ("/é", "", "é"),
+            (r"\leaf", "", "leaf"),
+            ("C:/leaf", "C:", "leaf"),
+            (r"C:\blaze.exe", "C:", "blaze.exe"),
+            (r"\\?\C:\leaf", r"\\?\C:", "leaf"),
+            (r"\\server\share\leaf", r"\\server\share", "leaf"),
+        ] {
+            let (folder, file) = split_parent(path).expect("root-level file");
+            assert_eq!((folder, file), (parent, name));
+            let sep = preferred_sep(path);
+            assert_eq!(alloc::format!("{folder}{sep}{file}"), path);
+        }
+    }
+
+    #[test]
     fn windows_and_posix_path_helpers() {
+        assert_eq!(split_parent("/a/."), None);
+        assert_eq!(split_parent(r"C:\a\.."), None);
+        assert_eq!(split_parent("/a\0/b"), None);
+        if !cfg!(windows) {
+            assert_eq!(split_parent(r"/a/b\c"), Some(("/a", r"b\c")));
+            assert_eq!(preferred_sep(r"/a/b\c"), '/');
+            assert_eq!(strip_absolute_prefix(r"//\leaf"), Some(r"\leaf"));
+        }
         assert_eq!(split_parent("/opt/blaze/bin/blaze"), Some(("/opt/blaze/bin", "blaze")));
         assert_eq!(split_parent(r"C:\Users\alice\.blaze\bin\blaze.exe"), Some((r"C:\Users\alice\.blaze\bin", "blaze.exe")));
         assert_eq!(split_parent("blaze.exe"), None);
         assert_eq!(split_parent(r"C:\Users\alice\"), None);
 
         assert_eq!(strip_absolute_prefix("/Users/alice"), Some("Users/alice"));
+        assert_eq!(strip_absolute_prefix("///é"), Some("é"));
+        assert_eq!(strip_absolute_prefix(r"C:\\/é"), Some("é"));
+        assert_eq!(strip_absolute_prefix("/a\0/b"), None);
+        assert_eq!(strip_absolute_prefix(r"\\server\share"), None);
+        assert_eq!(strip_absolute_prefix(r"\\?\C:\file"), None);
         assert_eq!(strip_absolute_prefix(r"C:\Users\alice"), Some(r"Users\alice"));
         assert_eq!(strip_absolute_prefix("D:/work/repo"), Some("work/repo"));
         assert_eq!(strip_absolute_prefix("relative/path"), None);

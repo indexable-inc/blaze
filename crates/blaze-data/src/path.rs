@@ -150,17 +150,59 @@ impl<A: Allocator> fmt::Debug for ShapeError<A> {
 
 impl<A: Allocator> core::error::Error for ShapeError<A> {}
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FieldPolicy {
+    ReaderChoice,
+    RejectExtra,
+}
+
 /// A value, the path to it, and the allocator errors and read values are made in.
 pub struct Cursor<'v, 'p, A: Allocator + Clone> {
     value: &'v Value<A>,
     at: At<'p>,
     alloc: A,
+    policy: FieldPolicy,
 }
 
 impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     /// The root of `value`.
     pub fn root(value: &'v Value<A>, alloc: A) -> Cursor<'v, 'static, A> {
-        Cursor { value, at: At::ROOT, alloc }
+        Cursor { value, at: At::ROOT, alloc, policy: FieldPolicy::ReaderChoice }
+    }
+
+    fn child<'q>(&self, value: &'v Value<A>, at: At<'q>) -> Cursor<'v, 'q, A> {
+        Cursor { value, at, alloc: self.alloc.clone(), policy: self.policy }
+    }
+
+    pub(crate) fn strict(&self) -> Cursor<'v, 'p, A> {
+        Cursor { value: self.value, at: self.at, alloc: self.alloc.clone(), policy: FieldPolicy::RejectExtra }
+    }
+
+    pub(crate) fn check_lossy_fields(&self, map: &'v Map<A>, asked: &[&'static str]) -> Result<(), ShapeError<A>> {
+        if self.policy == FieldPolicy::RejectExtra {
+            self.extra(map, asked, FieldPolicy::RejectExtra)?;
+        }
+        Ok(())
+    }
+
+    fn extra(
+        &self,
+        map: &'v Map<A>,
+        asked: &[&'v str],
+        policy: FieldPolicy,
+    ) -> Result<Vec<&'v str, A>, ShapeError<A>> {
+        let mut extra = Vec::new_in(self.alloc.clone());
+        for (key, _) in map.iter() {
+            if !asked.contains(&key) {
+                extra.push(key);
+            }
+        }
+        if policy == FieldPolicy::RejectExtra && !extra.is_empty() {
+            let mut error = self.error(Shape::UnknownFields { count: extra.len() });
+            note_unknown(&mut error.note, "field", extra.as_slice(), asked.iter().copied());
+            return Err(error);
+        }
+        Ok(extra)
     }
 
     pub fn value(&self) -> &'v Value<A> {
@@ -199,22 +241,21 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     ) -> Result<T, E> {
         let fields = Fields::new(self)?;
         let out = read(&fields)?;
-        match fields.extra().len() {
-            0 => Ok(out),
-            _ => Err(fields.unknown().into()),
-        }
+        self.extra(fields.map, fields.asked.borrow().as_slice(), FieldPolicy::RejectExtra)?;
+        Ok(out)
     }
 
     /// [`fields`](Self::fields) with the strict check opted out of, visibly: the keys `read`
     /// did not take come back beside the value, in insertion order, for the caller to look at
-    /// or name as discarded.
+    /// or name as discarded. Inside [`crate::decode_strict`] extra keys are always refused.
     pub fn fields_allowing_extra<T, E: From<ShapeError<A>>>(
         &self,
         read: impl FnOnce(&Fields<'_, 'v, 'p, A>) -> Result<T, E>,
     ) -> Result<(T, Extra<'v, A>), E> {
         let fields = Fields::new(self)?;
         let out = read(&fields)?;
-        Ok((out, Extra { keys: fields.extra() }))
+        let keys = self.extra(fields.map, fields.asked.borrow().as_slice(), self.policy)?;
+        Ok((out, Extra { keys }))
     }
 
     /// This text as one of `known`, by its index; other text is refused naming it, the closest
@@ -235,7 +276,9 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
         match self.value {
             Value::Float(f) => Ok(*f),
             Value::Int(n) => n.as_f64_exact().ok_or_else(|| self.error(Shape::OutOfRange { ty: "f64" })),
-            _ => Err(self.expected(Kind::Float)),
+            Value::Null | Value::Bool(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {
+                Err(self.expected(Kind::Float))
+            }
         }
     }
 
@@ -280,22 +323,22 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
         let map = self.map()?;
         let at = self.at.key(key);
         match map.get(key) {
-            Some(value) => Ok(Cursor { value, at, alloc: self.alloc.clone() }),
-            None => Err(Cursor { value: self.value, at, alloc: self.alloc.clone() }.error(Shape::Missing)),
+            Some(value) => Ok(self.child(value, at)),
+            None => Err(self.child(self.value, at).error(Shape::Missing)),
         }
     }
 
     /// The field `key` of this map, if it is there.
     pub fn field_opt<'q>(&'q self, key: &'q str) -> Result<Option<Cursor<'v, 'q, A>>, ShapeError<A>> {
         let map = self.map()?;
-        Ok(map.get(key).map(|value| Cursor { value, at: self.at.key(key), alloc: self.alloc.clone() }))
+        Ok(map.get(key).map(|value| self.child(value, self.at.key(key))))
     }
 
     /// The element `index` of this list.
     pub fn index<'q>(&'q self, index: usize) -> Result<Cursor<'v, 'q, A>, ShapeError<A>> {
         let list = self.list()?;
         match list.get(index) {
-            Some(value) => Ok(Cursor { value, at: self.at.index(index), alloc: self.alloc.clone() }),
+            Some(value) => Ok(self.child(value, self.at.index(index))),
             None => Err(self.error(Shape::NoIndex { len: list.len() })),
         }
     }
@@ -307,7 +350,7 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     ) -> Result<(), E> {
         let list = self.list()?;
         for (i, value) in list.iter().enumerate() {
-            each(Cursor { value, at: self.at.index(i), alloc: self.alloc.clone() })?;
+            each(self.child(value, self.at.index(i)))?;
         }
         Ok(())
     }
@@ -319,7 +362,7 @@ impl<'v, 'p, A: Allocator + Clone> Cursor<'v, 'p, A> {
     ) -> Result<(), E> {
         let map = self.map()?;
         for (key, value) in map.iter() {
-            each(key, Cursor { value, at: self.at.key(key), alloc: self.alloc.clone() })?;
+            each(key, self.child(value, self.at.key(key)))?;
         }
         Ok(())
     }
@@ -387,28 +430,8 @@ impl<'c, 'v, 'p, A: Allocator + Clone> Fields<'c, 'v, 'p, A> {
     pub fn take_opt<T: FromValue<A>>(&self, key: &'static str) -> Result<Option<T>, ShapeError<A>> {
         match self.cursor_opt(key)? {
             Some(field) if !field.is_null() => field.get().map(Some),
-            _ => Ok(None),
+            Some(_) | None => Ok(None),
         }
-    }
-
-    /// The keys not taken, in insertion order.
-    fn extra(&self) -> Vec<&'v str, A> {
-        let asked = self.asked.borrow();
-        let mut extra = Vec::new_in(self.cursor.alloc.clone());
-        for (key, _) in self.map.iter() {
-            if !asked.iter().any(|name| *name == key) {
-                extra.push(key);
-            }
-        }
-        extra
-    }
-
-    fn unknown(&self) -> ShapeError<A> {
-        let extra = self.extra();
-        let mut error = self.cursor.error(Shape::UnknownFields { count: extra.len() });
-        let asked = self.asked.borrow();
-        note_unknown(&mut error.note, "field", extra.as_slice(), asked.iter().copied());
-        error
     }
 }
 
