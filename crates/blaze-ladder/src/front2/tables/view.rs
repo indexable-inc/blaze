@@ -191,6 +191,11 @@ impl<'t, 'n> Tables<'t, 'n> {
 }
 
 impl<'n> NamesSource<'n> for Tables<'_, 'n> {
+    fn code_records(self, krate: usize) -> Option<&'n source::Records<'n>> {
+        self.whole(krate, Section::Items);
+        Some(self.records)
+    }
+
     fn obligation_records(self) -> Option<&'n source::Records<'n>> {
         Some(self.records)
     }

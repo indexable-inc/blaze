@@ -896,6 +896,10 @@ pub struct CrateNames<'a> {
     pub cfg: Cfg<'a, 'a>,
     /// Its root file's own `#![no_std]` and `#![no_core]`.
     pub root_attrs: RootAttrs,
+    /// Original graph edges, before root declarations introduce aliases. The flag
+    /// marks membership in the extern prelude. A partial solve may lack this proof.
+    #[cfg(feature = "records")]
+    pub(crate) code_externs: Option<GuardedVec<'a, (&'a str, CrateItemKey, bool)>>,
     /// Every file read, by index (a [`Loc`]'s and an [`At::File`]'s).
     pub files: GuardedVec<'a, &'a SourceFile<'a>>,
     pub tree: Tree<'a, 'a>,
@@ -1554,9 +1558,10 @@ impl<'a> Files<'a> for FileSet<'a> {
     }
 }
 
-/// The content id of a source file's text: what a `SourceFile::id` is, and what an items
-/// record's file row holds ([`crate::items_record`] checks a text against it on read).
-pub(crate) fn file_id(text: &str) -> ContentId {
+/// The source digest used by `SourceFile::id` and transitive code identity.
+/// The current FileItems snapshot uses a separate domain, so its id cannot
+/// stand in for this digest when reading from records.
+pub fn file_id(text: &str) -> ContentId {
     ContentId::of("blaze-scope source file 1", text.as_bytes())
 }
 
@@ -2137,6 +2142,25 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     let mut sorted_run_notes = with alloc = alloc { run_notes.into_vec() };
     with alloc = alloc { stable_order(sorted_run_notes.as_mut_slice(), |a, b| note_sort_key(a).cmp(&note_sort_key(b))); }
     notes.extend(sorted_run_notes);
+    // Read the graph even for a reused tree. The finished root may contain
+    // macro-written aliases and omits nameable but unimported sysroot crates.
+    #[cfg(feature = "records")]
+    let code_externs = (|| {
+        let unit = graph.get(id);
+        if unit.name != input.name || unit.edition != edition || unit.implicit != input.implicit {
+            return None;
+        }
+        let externs = graph.externs(id, root_attrs);
+        let injected = |name: &str| externs.prelude.binary_search_by(|d| d.name.cmp(name)).is_ok();
+        if externs.dropped.iter().any(|d| d.why == ExternGone::NotInGraph && !injected(d.name)) {
+            return None;
+        }
+        let mut edges = GuardedVec::with_capacity_in(externs.deps.len(), alloc);
+        for dep in externs.deps.iter() {
+            edges.push((dep.name, built.at(dep.krate.index())?.key(), injected(dep.name)));
+        }
+        Some(edges)
+    })();
     let mut names = CrateNames {
         name: input.name,
         key: input.key,
@@ -2145,6 +2169,8 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         proc_key: if input.implicit.proc_macro { sources.proc_macro_key(index) } else { None },
         cfg,
         root_attrs,
+        #[cfg(feature = "records")]
+        code_externs,
         files,
         root: tree.modules[0].key,
         tree,

@@ -192,6 +192,12 @@ pub trait NamesSource<'n>: Copy {
     /// records (the caller then notes [`NamesSource::gap`] naming itself and refuses).
     fn solved(self) -> Option<&'n Names<'n>>;
 
+    /// Complete item inventory for code reflection. A table reader also records
+    /// the section dependency. File contents are asked separately via file_text.
+    fn code_records(self, _krate: usize) -> Option<&'n Records<'n>> {
+        None
+    }
+
     /// The count of signature lowerings made through this source, when the source keeps one.
     fn head_lowerings(self) -> Option<&'n super::heads::HeadLowerings>;
 
@@ -1570,6 +1576,10 @@ pub struct Records<'n> {
     /// Each member's current text borrows this reader's checked file snapshot.
     position_members: RefCell<HashMap<ItemKey, HashMap<ItemKey, MemberOf<'n>, Alloc<'n>>, Alloc<'n>>>,
     position_lines: RefCell<HashMap<(usize, u32), PositionLines<Alloc<'n>>, Alloc<'n>>>,
+    /// Per-(crate, file) source-domain digest (`blaze_scope::resolve::file_id`) memoized by
+    /// borrowed snapshot slice identity so repeated `code_id_of` evaluations over one `Records`
+    /// reader hash each linked source file at most once.
+    code_file_ids: RefCell<HashMap<(usize, u32), (&'n str, blaze_id::ContentId), Alloc<'n>>>,
     /// The allocator the records were opened with, the caller's: a walk's and a digest's
     /// scratch too.
     alloc: Alloc<'n>,
@@ -1866,6 +1876,7 @@ impl<'n> Records<'n> {
             local_starts: RefCell::new(Covariant::new(Map::new(), alloc)),
             position_members: RefCell::new(HashMap::new_in(bump.alloc())),
             position_lines: RefCell::new(HashMap::new_in(bump.alloc())),
+            code_file_ids: RefCell::new(HashMap::new_in(bump.alloc())),
             alloc,
         }
     }
@@ -2086,6 +2097,55 @@ impl<'n> Records<'n> {
     /// counts the opens: one per crate, however many reads.
     pub fn items_record(&'n self, krate: usize) -> Option<&'n ItemsRecord<'n>> {
         self.items_of(krate)
+    }
+
+    pub(super) fn code_alloc(&self) -> Alloc<'n> {
+        self.alloc
+    }
+
+    pub(super) fn code_file_id(&self, krate: usize, file: u32, text: &'n str) -> blaze_id::ContentId {
+        if let Some(&(cached_text, id)) = self.code_file_ids.borrow().get(&(krate, file))
+            && core::ptr::eq(cached_text, text)
+        {
+            return id;
+        }
+        let id = blaze_scope::resolve::file_id(text);
+        self.code_file_ids.borrow_mut().insert((krate, file), (text, id));
+        id
+    }
+
+    pub(super) fn code_macros(&'n self, krate: usize, mut visit: impl FnMut(&MacroSrc<'n>) -> Option<()>) -> Option<()> {
+        let record = self.items_of(krate)?;
+        for i in 0..record.macros() {
+            let row = self.read(krate, record.macro_at(i))??;
+            visit(&self.read(krate, self.items.macro_src(row.key))??)?;
+        }
+        Some(())
+    }
+
+    /// Unlike each_member, a refused row must stop this walk immediately.
+    pub(super) fn code_bodies(
+        &'n self, krate: usize, mut visit: impl FnMut(ItemKey, ItemKey, ItemKey, &'n str) -> Option<()>,
+    ) -> Option<()> {
+        let record = self.items_of(krate)?;
+        let mut owner = 0;
+        for i in 0..record.items() {
+            let row = self.read(krate, record.item_at(i))??;
+            if matches!(row.kind, ItemKind::Module | ItemKind::MacroRules | ItemKind::Macro2) {
+                continue;
+            }
+            visit(row.key, row.module, row.key, self.span_now(krate, row.text?)?)?;
+            if let Some(members) = self.read(krate, record.members_for_item(&mut owner, row.key))? {
+                for member in members.iter() {
+                    let member = self.read(krate, member)?;
+                    if member.written_by.is_some() {
+                        let (_, text) = self.member_now(krate, row.key, &member)?;
+                        visit(row.key, row.module, member.key, text)?;
+                    }
+                }
+            }
+        }
+        Some(())
     }
 
     /// Crate `krate`'s verified `NamesRecord`, opened in O(1) from the loader's proof.
@@ -2315,6 +2375,10 @@ enum Beginning {
 }
 
 impl<'n> NamesSource<'n> for &'n Records<'n> {
+    fn code_records(self, _krate: usize) -> Option<&'n Records<'n>> {
+        Some(self)
+    }
+
     fn obligation_records(self) -> Option<&'n Records<'n>> {
         Some(self)
     }

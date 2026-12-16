@@ -2319,13 +2319,22 @@ fn lower_at<'n, S: NamesSource<'n>>(names: S, prepared: &Prepares<'n>, keys: &mu
     // D111: a body call's proc-macro read outside the member is a finding at the call, filed
     // through the item host's one filing (body_left.rs), whatever the body's own outcome.
     if let Some(sources) = body_sources {
-        let place = super::body_left::body_place(names, krate, item, text.len());
+        let file_read = !expand.call_reads().is_empty() && expand.reads().list().iter().any(|read| {
+            use blaze_expand::{ReadAnswer, ReadKind};
+            (read.kind == ReadKind::ProcMacro && expand.reads().subject(read).starts_with("file:"))
+                || (matches!(read.kind, ReadKind::IncludeBytes | ReadKind::IncludeStr) && matches!(read.answer, ReadAnswer::Digest(_)))
+        });
+        let file = core::cell::LazyCell::new(|| {
+            let package = sources.folder(krate)?;
+            super::body_host::body_file(names, krate, item)?.package.in_package(package, alloc)
+        });
+        let calling = || file.as_deref();
+        let place = if file_read {
+            super::body_left::body_place(names, krate, item, text.len(), calling)
+        } else {
+            None
+        };
         super::body_left::file_body_left_reads(sources, krate, place, expand.call_reads(), expand.reads(), alloc);
-        // Its includes too, placed from the body's file as the body host placed them, the file
-        // asked only at the first include read (body_left.rs `file_body_left_includes`: over
-        // records it reads the crate's items section whole). A body with no file had every
-        // include refused by its host (`HostAsk::Include`): no read.
-        let calling = || sources.folder(krate).and_then(|package| super::body_host::body_file(names, krate, item)?.package.in_package(package, alloc));
         super::body_left::file_body_left_includes(sources, krate, place, calling, expand.call_reads(), expand.reads(), alloc);
     }
     match values.failed {

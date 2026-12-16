@@ -42,7 +42,15 @@ use crate::guarded::{dedup_sorted, guard};
 
 pub use crate::code_records::PanicStrategy;
 
-pub(super) type CodeInputs = blaze_hash::HashMap<usize, (ContentId, DeferredReads<'static>), Alloc<'static>>;
+pub(super) type CodeInputs = blaze_hash::HashMap<usize, UnitInputs, Alloc<'static>>;
+
+/// Keep the edges too. A second reflected function in this evaluation should
+/// not decode the crate's aliases and expansion inventory again.
+pub(super) struct UnitInputs {
+    digest: ContentId,
+    reads: DeferredReads<'static>,
+    deps: blaze_own::Vec<usize, Alloc<'static>>,
+}
 
 /// A type argument may provide an impl outside the defining crate's links.
 /// The crate merely asking for the identity contributes no root.
@@ -57,15 +65,6 @@ pub(super) fn linked_code_id<'n, S: super::source::NamesSource<'n>>(
     inputs: &mut CodeInputs,
     alloc: Alloc<'_>,
 ) -> Option<ContentId> {
-    use blaze_scope::graph::{CrateId, ExternGone};
-
-    // Records expose neither the file count nor every extern edge through
-    // NamesSource. Probing past the last file logs a corrupt-record error.
-    // Inferring the count from item places drops trailing modules with no items.
-    let Some(solved) = names.solved() else {
-        names.gap("code_id_of needs the complete file and extern inventories", Some(owner));
-        return None;
-    };
     let home = names.crate_of(owner)?;
     let mut roots = guard(Vec::new(), alloc);
     with alloc = alloc {
@@ -85,73 +84,20 @@ pub(super) fn linked_code_id<'n, S: super::source::NamesSource<'n>>(
     // Include the entire nameable dependency set, including proc macros and
     // sysroot units accessible via an anonymous or macro-written extern crate.
     let linked = super::linked::Linked::closure(
-        solved.crates().len(),
+        names.crate_count(),
         roots.0.as_slice(),
         alloc,
         |at, link| {
-            let c = solved.crates().get(at).ok_or(())?;
-            let id = CrateId(u32::try_from(at).map_err(|_| ())?);
-            let graph = solved.graph();
-            let unit = graph.crates().get(at).ok_or(())?;
-            if unit.name != c.name || unit.edition != c.edition || unit.implicit != c.implicit {
-                return Err(());
-            }
-            let externs = graph.externs(id, c.root_attrs);
-            for missing in externs.dropped.iter() {
-                if missing.why == ExternGone::NotInGraph
-                    && !externs.prelude.iter().any(|dep| dep.name == missing.name)
-                {
-                    return Err(());
-                }
-            }
-            for dep in externs.deps.iter() {
-                link(dep.krate.index());
-            }
             if !inputs.contains_key(&at) {
-                let mut digest = blaze_consteval::code_id::CrateInputs::new(c.key.0, c.cfg.atoms()).ok_or(())?;
-                let mut deferred = DeferredReads::new(*inputs.allocator());
-                digest.edition(c.edition.byte());
-                digest.environment("crate", c.name);
-                digest.environment("prelude", c.implicit.prelude.module());
-                if let Some(runner) = c.proc_key {
-                    digest.external("proc-macro runner", runner.0);
-                }
-                // An explicit extern can refer to a missing sysroot slot.
-                // Check declarations, including ones that bind no name.
-                let declared = c.decls.values().map(|(_, decls)| decls.as_ref())
-                    .chain(c.made.values().map(|module| module.decls.as_ref()))
-                    .chain(c.expansions.values().filter_map(|expansion| expansion.decls()));
-                for decls in declared {
-                    for import in decls.uses.iter() {
-                        if let blaze_surface::UseForm::Named { rename: blaze_surface::Rename::To(alias), types_only: false } = import.leaf {
-                            // A bare module root (`use crate as tc;`) cannot rename a macro.
-                            if let Some(&name) = import.path.segments.last() {
-                                deferred.alias(name, alias).ok_or(())?;
-                            } else {
-                                use blaze_surface::PathKind;
-                                match import.path.kind {
-                                    PathKind::Plain | PathKind::Abs | PathKind::Super(0) => return Err(()),
-                                    PathKind::Crate | PathKind::SelfMod | PathKind::Super(_) | PathKind::DollarCrate(_) => {}
-                                }
-                            }
-                        }
-                    }
-                    for declaration in decls.extern_crates.iter() {
-                        if let blaze_surface::ExternTarget::Dep(name) = &declaration.target {
-                            externs.deps.binary_search_by(|dep| dep.name.cmp(*name)).map_err(|_| ())?;
-                        }
-                    }
-                }
-                for dep in externs.prelude.iter() {
-                    digest.external(dep.name, solved.crates().get(dep.krate.index()).ok_or(())?.key.0);
-                }
-                digest.environment("externs", "nameable");
-                for dep in externs.deps.iter() {
-                    digest.external(dep.name, solved.crates().get(dep.krate.index()).ok_or(())?.key.0);
-                }
-                let fresh = source_digest(solved, sources, at, digest, &mut deferred, alloc).ok_or(())?;
+                let Some(unit) = source_digest(names, sources, at, *inputs.allocator(), alloc) else {
+                    names.gap("code_id_of could not verify the linked crate's inventory or host reads", names.root_module(at));
+                    return Err(());
+                };
                 inputs.try_reserve(1).map_err(|_| ())?;
-                inputs.insert(at, (fresh, deferred));
+                inputs.insert(at, unit);
+            }
+            for &dep in inputs.get(&at).ok_or(())?.deps.iter() {
+                link(dep);
             }
             Ok(())
         },
@@ -161,57 +107,101 @@ pub(super) fn linked_code_id<'n, S: super::source::NamesSource<'n>>(
     let mut deferred = DeferredReads::new(*inputs.allocator());
     with alloc = alloc {
         for krate in linked.crates() {
-            let (digest, reads) = inputs.get(&krate)?;
-            deferred.merge(reads)?;
-            crates.0.try_push((names.crate_key(krate)?.0, *digest)).ok()?;
+            let unit = inputs.get(&krate)?;
+            deferred.merge(&unit.reads)?;
+            crates.0.try_push((names.crate_key(krate)?.0, unit.digest)).ok()?;
         }
     }
-    deferred.complete()?;
+    if deferred.complete().is_none() {
+        names.gap("code_id_of could not close the linked macros' deferred reads", Some(owner));
+        return None;
+    }
     blaze_consteval::code_id::closure(item, definition, names.crate_key(home)?.0, crates.0.as_mut_slice(), alloc)
 }
 
-/// The module walker owns the inventory, including files with no item
-/// rows. File digests are paired with the immutable bytes by the solver.
-fn source_digest<'n>(
-    solved: &'n blaze_scope::resolve::Names<'n>,
+/// Hash one complete unit. Only the inventory readers differ. Both feed the
+/// same ordered fields, deferred macro graph and active body host queries.
+fn source_digest<'n, S: super::source::NamesSource<'n>>(
+    names: S,
     sources: Option<&'n dyn super::body_host::BodySources>,
     krate: usize,
-    mut inputs: blaze_consteval::code_id::CrateInputs,
-    deferred: &mut DeferredReads<'_>,
+    kept: Alloc<'static>,
     alloc: Alloc<'_>,
-) -> Option<ContentId> {
-    use blaze_scope::resolve::{ExpandNote, MadeNote, NamesNote};
-    let c = solved.crates().get(krate)?;
-    if !c.tree.notes.is_empty() || !c.bodies.is_empty() || c.tree.modules.first()?.key != c.root {
-        return None;
+) -> Option<UnitInputs> {
+    let key = names.crate_key(krate)?;
+    let edition = names.edition_of(krate)?;
+    let mut inputs = blaze_consteval::code_id::CrateInputs::new(key.0, names.cfg_atoms(krate)?)?;
+    let mut deferred = DeferredReads::new(kept);
+    let mut deps = blaze_own::Vec::new_in(kept);
+    #[derive(Clone, Copy)]
+    enum Source<'a> {
+        Solved(&'a blaze_scope::resolve::CrateNames<'a>),
+        Records(&'a super::source::Records<'a>, &'a blaze_scope::items_record::ItemsRecord<'a>),
     }
-    for module in c.tree.modules.iter() {
-        c.files.get(usize::try_from(module.file).ok()?)?;
-        c.decls.get(&module.key)?;
-        c.done.get(&module.key)?;
+    let (source, host_alloc, name, runner, mut inventory) = match names.solved() {
+        Some(solved) => {
+            let c = solved.krate(krate);
+            (Source::Solved(c), solved.alloc(), c.name, c.proc_key, c.code_inventory(alloc)?)
+        }
+        None => {
+            let records = names.code_records(krate)?;
+            let record = records.items_record(krate)?;
+            if record.key() != key {
+                return None;
+            }
+            (
+                Source::Records(records, record), records.code_alloc(), record.name().ok()?,
+                record.proc_key(), record.code_inventory(alloc)?,
+            )
+        }
+    };
+    inputs.edition(edition.byte());
+    inputs.environment("crate", name);
+    inputs.environment("prelude", inventory.prelude);
+    if let Some(runner) = runner {
+        inputs.external("proc-macro runner", runner.0);
     }
-    for module in c.made.values() {
-        c.outline_at(module.at)?;
+    for &(original, alias) in inventory.aliases.iter() {
+        deferred.alias(original, alias)?;
     }
-    for note in c.notes.iter() {
-        match note {
-            NamesNote::Made { note: MadeNote::CfgOff, .. }
-            | NamesNote::ExternDropped { why: blaze_scope::graph::ExternGone::BuiltInto { .. }, .. }
-            | NamesNote::Expand { note: ExpandNote::Diagnostic { .. }, .. } => {}
-            NamesNote::Made { .. } | NamesNote::ExternDropped { .. } | NamesNote::Expand { .. }
-            | NamesNote::DeclsRecord { .. } | NamesNote::Root(_) | NamesNote::Lower(_)
-            | NamesNote::PreludeImportOutsideRoot { .. } => return None,
+    for &(name, dep) in inventory.injected.iter() {
+        inputs.external(name, dep.0);
+    }
+    inputs.environment("externs", "nameable");
+    for &(name, dep) in inventory.deps.iter() {
+        // Item keys start with the crate prefix. Check the full key after
+        // the prefix lookup, since graph indices are local to this run.
+        let index = names.crate_of(blaze_id::ItemKey(dep.0))?;
+        if names.crate_key(index)? != dep {
+            return None;
+        }
+        deps.try_push(index).ok()?;
+        inputs.external(name, dep.0);
+    }
+    match source {
+        Source::Solved(c) => {
+            for file in c.files.iter() {
+                inputs.digested_file(file.package.as_str(), file.id);
+            }
+        }
+        Source::Records(records, record) => {
+            for i in 0..record.files() {
+                let file = u32::try_from(i).ok()?;
+                let path = names.file_paths(krate, file)?.package;
+                // A body-only edit can reuse the items section. FileItems' id
+                // uses a different domain from SourceFile::id; memoize per snapshot slice.
+                let text = names.file_text(krate, file)?;
+                inputs.digested_file(path.as_str(), records.code_file_id(krate, file, text));
+            }
         }
     }
-    for file in c.files.iter() {
-        inputs.digested_file(file.package.as_str(), file.id);
-    }
-    for definition in c.tables.macros.values() {
+    inputs.expansions(&mut inventory.expansions[..], alloc)?;
+    let mut definition_read = |definition: &blaze_scope::task::MacroSrc<'n>| {
         use blaze_scope::task::MacroBody;
         match definition.body {
             MacroBody::Rules(body) | MacroBody::Macro2 { body, .. } => {
-                if !definition.body.accepts_fn_like(c.edition, alloc) {
-                    continue;
+                if !definition.body.accepts_fn_like(edition, alloc) {
+                    return Some(());
                 }
                 let lexed = parser::LexedStr::new(parser::Edition::Edition2024, body);
                 if lexed.errors().next().is_some() {
@@ -223,75 +213,77 @@ fn source_digest<'n>(
             MacroBody::Proc { kind: blaze_surface::ProcKind::Attr | blaze_surface::ProcKind::Derive, .. }
             | MacroBody::BuiltinFn(_) | MacroBody::BuiltinOther(_) | MacroBody::BuiltinDerive { .. } => {}
         }
+        Some(())
+    };
+    match source {
+        Source::Solved(c) => {
+            for definition in c.tables.macros.values() {
+                definition_read(definition)?;
+            }
+        }
+        Source::Records(records, _) => records.code_macros(krate, definition_read)?,
     }
+
+    // Expansion-written members use their container's call site, just like
+    // the enclosing body's macro host.
     let mut rows = guard(Vec::new(), alloc);
-    for (call, expansion) in c.expansions.iter() {
-        if expansion.refusal.is_some() {
-            return None;
+    let mut reads = |owner, module, key: blaze_id::ItemKey, text: &str| -> Option<()> {
+        use blaze_consteval::code_id::MacroInput;
+        use blaze_expand::{ExpandCx, IncludeAs, Included};
+        if !text.contains('!') {
+            return Some(());
         }
-        if let Some(made) = expansion.made {
-            let output = blaze_scope::expansion_origins::code_identity(made)?;
-            with alloc = alloc {
-                rows.0.try_push((call.0, output)).ok()?;
-            }
+        let requests = macro_inputs(text, &mut deferred, alloc)?;
+        if requests.is_empty() {
+            return Some(());
         }
-    }
-    inputs.expansions(rows.0.as_mut_slice(), alloc)?;
-    rows.0.clear();
-    // Inspect active bodies, including expansion-written members. The host
-    // resolves paths relative to the actual call site and handles OUT_DIR.
-    for (item, at) in c.tables.texts.values() {
-        use blaze_surface::ItemKind;
-        let kind = c.outline_at(*at)?.1.items().get(item.item.at())?.detail.kind();
-        if matches!(kind, ItemKind::Module | ItemKind::MacroRules | ItemKind::Macro2) {
-            continue;
-        }
-        let mut reads = |key: blaze_id::ItemKey, text: &str| -> Option<()> {
-            use blaze_consteval::code_id::MacroInput;
-            use blaze_expand::{ExpandCx, IncludeAs, Included};
-            if !text.contains('!') {
-                return Some(());
-            }
-            let requests = macro_inputs(text, deferred, alloc)?;
-            if requests.is_empty() {
-                return Some(());
-            }
-            let host = super::body_host::BodyHost::of(solved, sources, krate, item.key, item.module, solved.alloc());
-            let mut digest = Hasher::new("blaze code identity body host reads 1");
-            for request in requests.iter() {
-                match request {
-                    MacroInput::Env(name) => {
-                        digest.update(b"v").part(name.as_bytes()).opt_part(host.env(name).ok()?);
-                    }
-                    MacroInput::Source(path) | MacroInput::Include(path) => {
-                        let bytes = match host.include(path, IncludeAs::Bytes).ok()? {
-                            Included::Bytes(bytes) | Included::At { bytes, .. } => bytes,
-                            Included::Missing | Included::Outside | Included::MissingAt { .. } => return None,
-                        };
-                        if matches!(request, MacroInput::Source(_)) {
-                            let source = core::str::from_utf8(bytes).ok()?;
-                            if source.contains('!') && !macro_inputs(source, deferred, alloc)?.is_empty() {
-                                return None;
-                            }
+        let host = super::body_host::BodyHost::of(names, sources, krate, owner, module, host_alloc);
+        let mut digest = Hasher::new("blaze code identity body host reads 1");
+        for request in requests.iter() {
+            match request {
+                MacroInput::Env(name) => {
+                    digest.update(b"v").part(name.as_bytes()).opt_part(host.env(name).ok()?);
+                }
+                MacroInput::Source(path) | MacroInput::Include(path) => {
+                    let bytes = match host.include(path, IncludeAs::Bytes).ok()? {
+                        Included::Bytes(bytes) | Included::At { bytes, .. } => bytes,
+                        Included::Missing | Included::Outside | Included::MissingAt { .. } => return None,
+                    };
+                    if matches!(request, MacroInput::Source(_)) {
+                        let source = core::str::from_utf8(bytes).ok()?;
+                        if source.contains('!') && !macro_inputs(source, &mut deferred, alloc)?.is_empty() {
+                            return None;
                         }
-                        digest.update(b"f").part(path.as_bytes()).part(bytes);
+                    }
+                    digest.update(b"f").part(path.as_bytes()).part(bytes);
+                }
+            }
+        }
+        with alloc = alloc {
+            rows.0.try_push((key.0, digest.finish())).ok()?;
+        }
+        Some(())
+    };
+    match source {
+        Source::Solved(c) => {
+            use blaze_surface::ItemKind;
+            for (item, at) in c.tables.texts.values() {
+                let kind = c.outline_at(*at)?.1.items().get(item.item.at())?.detail.kind();
+                if matches!(kind, ItemKind::Module | ItemKind::MacroRules | ItemKind::Macro2) {
+                    continue;
+                }
+                reads(item.key, item.module, item.key, item.text)?;
+                if let Some(members) = c.tables.members.get(&item.key) {
+                    for member in members.iter().filter(|m| m.written_by.is_some()) {
+                        reads(item.key, item.module, member.key, member.text)?;
                     }
                 }
             }
-            with alloc = alloc {
-                rows.0.try_push((key.0, digest.finish())).ok()?;
-            }
-            Some(())
-        };
-        reads(item.key, item.text)?;
-        if let Some(members) = c.tables.members.get(&item.key) {
-            for member in members.iter().filter(|m| m.written_by.is_some()) {
-                reads(member.key, member.text)?;
-            }
         }
+        Source::Records(records, _) => records.code_bodies(krate, reads)?,
     }
     inputs.expansions(rows.0.as_mut_slice(), alloc)?;
-    inputs.finish()
+    Some(UnitInputs { digest: inputs.finish()?, reads: deferred, deps })
 }
 
 fn tokens<'t>(lexed: &'t parser::LexedStr<'t>) -> impl Iterator<Item = &'t str> {
@@ -931,8 +923,6 @@ mod tests {
         use blaze_unit_graph::{Implicit, Prelude, StdIs};
         use crate::front2::consts::item_code_id;
         use crate::front2::keys::{Keys, checker_of};
-        use crate::front2::source::NamesSource;
-        use crate::front2::tables::head_tests::world_of;
 
         const ROOT: &str = "#![no_core]\nfn root() -> u32 { helper() } fn helper() -> u32 { 1 } mod last;";
         struct Files(&'static str);
@@ -987,16 +977,6 @@ mod tests {
         let after = ids("// changed");
         assert_eq!(before.0, after.0);
         assert_ne!(before.1, after.1);
-
-        let (records, sized, _) = world_of("#![no_std]\nfn root() {}");
-        let owner = sized.expect("core Sized");
-        let keys = Keys::new_in(alloc);
-        let mut inputs = blaze_hash::HashMap::new_in(alloc);
-        assert_eq!(super::linked_code_id(
-            records, None, &keys, checker_of(owner), owner, records.text_of(owner).unwrap().text,
-            &[], &mut inputs, alloc,
-        ), None);
-        assert!(!records.errors().is_empty());
     }
 
     #[test]
