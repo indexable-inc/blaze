@@ -487,6 +487,10 @@ struct BlockedDemand<'a> {
 enum TierUpStatus {
     Queued,
     Running(TierUpWorkerId),
+    /// Run ended while `worker` was still compiling; retains its inflight slot until `worker`
+    /// finishes so `max_tier_up_inflight` is preserved and late completion cannot collide with a
+    /// replacement entry, then removes itself completely.
+    Closing(TierUpWorkerId),
     Done,
     Skipped,
 }
@@ -654,7 +658,15 @@ impl<'a> JitScheduler<'a> {
 
     /// Returns `true` if `(run, symbol)` is already queued, running, promoted, or skipped in Tier-1.
     pub fn is_tier_up_known(&self, run: RunId, symbol: Symbol) -> bool {
-        self.tier_up_jobs.contains_key(&JobKey { run, symbol })
+        self.tier_up_jobs
+            .get(&JobKey { run, symbol })
+            .is_some_and(|entry| match entry.status {
+                TierUpStatus::Queued
+                | TierUpStatus::Running(_)
+                | TierUpStatus::Done
+                | TierUpStatus::Skipped => true,
+                TierUpStatus::Closing(_) => false,
+            })
     }
 
     /// Current number of queued + running Tier-1 opt tier-up jobs.
@@ -1322,7 +1334,9 @@ impl<'a> JitScheduler<'a> {
                     }]);
                 }
                 for dep_key in job.dependents.iter().copied() {
-                    if let Some(blk) = self.blocked.remove(&dep_key) {
+                    // A timed-out demand can be replaced while its old dependency still runs.
+                    if self.blocked.get(&dep_key).is_some_and(|blk| blk.waiting_on == Some(completed_key)) {
+                        let blk = self.blocked.remove(&dep_key).expect("checked current dependency");
                         for waiter in blk.waiters.iter().copied() {
                             out.extend([JitEffect::FailDemand {
                                 run: dep_key.run,
@@ -1361,6 +1375,16 @@ impl<'a> JitScheduler<'a> {
                     }
                     if priority > entry.priority {
                         entry.priority = priority;
+                    }
+                }
+                TierUpStatus::Closing(_) => {
+                    if !proactive {
+                        out.extend([JitEffect::EmitTierUpSkip {
+                            run: key.run,
+                            slot,
+                            symbol: key.symbol,
+                            why: TierUpSkipWhy::RunClosed,
+                        }]);
                     }
                 }
                 TierUpStatus::Done | TierUpStatus::Skipped => {
@@ -1481,7 +1505,14 @@ impl<'a> JitScheduler<'a> {
 
         #[cfg(test)]
         let leak_tier_up_plant = self.is_plant(JitPlant::LeakTierUpInflight);
-        if let Some(entry) = self.tier_up_jobs.get_mut(&assigned) {
+        let is_closing = self
+            .tier_up_jobs
+            .get(&assigned)
+            .is_some_and(|entry| matches!(entry.status, TierUpStatus::Closing(_)));
+        if is_closing {
+            self.tier_up_jobs.remove(&assigned);
+            self.tier_up_inflight = self.tier_up_inflight.saturating_sub(1);
+        } else if let Some(entry) = self.tier_up_jobs.get_mut(&assigned) {
             if ok {
                 entry.status = TierUpStatus::Done;
                 self.tier_up_inflight = self.tier_up_inflight.saturating_sub(1);
@@ -1773,32 +1804,47 @@ impl<'a> JitScheduler<'a> {
             self.blocked.remove(&key);
         }
 
-        // Cancel queued tier-up jobs for `run`.
-        let mut keep_tu = 0usize;
+        // Retire queued and terminal (`Done`/`Skipped`) tier-up entries for `run` immediately;
+        // transition still-running worker entries to `Closing` so `tier_up_inflight` stays
+        // accurate until the worker actually completes and removes the entry.
+        self.tier_up_queue.retain(|key| key.run != run);
         keys.clear();
-        for i in 0..self.tier_up_queue.len() {
-            let key = self.tier_up_queue[i];
+        for (&key, entry) in self.tier_up_jobs.iter_mut() {
             if key.run == run {
-                keys.push(key);
-            } else {
-                self.tier_up_queue[keep_tu] = key;
-                keep_tu += 1;
-            }
-        }
-        self.tier_up_queue.truncate(keep_tu);
-        for key in keys.as_slice().iter().copied() {
-            if let Some(entry) = self.tier_up_jobs.get_mut(&key).filter(|entry| entry.status == TierUpStatus::Queued) {
-                entry.status = TierUpStatus::Skipped;
-                self.tier_up_inflight = self.tier_up_inflight.saturating_sub(1);
-                if !entry.proactive {
-                    out.extend([JitEffect::EmitTierUpSkip {
-                        run: key.run,
-                        slot: entry.slot,
-                        symbol: key.symbol,
-                        why: TierUpSkipWhy::RunClosed,
-                    }]);
+                match entry.status {
+                    TierUpStatus::Queued => {
+                        self.tier_up_inflight = self.tier_up_inflight.saturating_sub(1);
+                        if !entry.proactive {
+                            out.extend([JitEffect::EmitTierUpSkip {
+                                run: key.run,
+                                slot: entry.slot,
+                                symbol: key.symbol,
+                                why: TierUpSkipWhy::RunClosed,
+                            }]);
+                        }
+                        keys.push(key);
+                    }
+                    TierUpStatus::Running(worker) => {
+                        entry.status = TierUpStatus::Closing(worker);
+                        if !entry.proactive {
+                            entry.proactive = true;
+                            out.extend([JitEffect::EmitTierUpSkip {
+                                run: key.run,
+                                slot: entry.slot,
+                                symbol: key.symbol,
+                                why: TierUpSkipWhy::RunClosed,
+                            }]);
+                        }
+                    }
+                    TierUpStatus::Done | TierUpStatus::Skipped => {
+                        keys.push(key);
+                    }
+                    TierUpStatus::Closing(_) => {}
                 }
             }
+        }
+        for key in keys.as_slice().iter().copied() {
+            self.tier_up_jobs.remove(&key);
         }
 
         // Clear OSR urgency, deferred requests, and in-flight/ready entries for `run`.
@@ -3202,6 +3248,108 @@ mod tests {
             }
             Ok(())
         });
+    }
+
+    #[test]
+    fn stale_dependency_failure_preserves_reblocked_demand() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut sched = JitScheduler::new(JitConfig::new(1, 0, Nanos(10)), alloc).expect("scheduler");
+        let mut out = GuardedVec::new_in(alloc);
+        let run = RunId(1);
+        let symbol = sym(1);
+        let old = Waiter { run, thread: ThreadId(1), slot: Some(SlotId(1)), asked_at: Nanos(1) };
+        let waiter = Waiter { thread: ThreadId(2), asked_at: Nanos(12), ..old };
+        let block = |dep, w: Waiter| JitEvent::BlockDemandOn {
+            run,
+            symbol,
+            dep,
+            waiter: Some(w),
+            now: w.asked_at,
+        };
+        sched.step(block(sym(2), old), &mut out).expect("block first waiter");
+        out.clear();
+        sched.step(JitEvent::Tick { now: Nanos(11) }, &mut out).expect("expire first waiter");
+        assert_eq!(
+            out.as_slice(),
+            &[JitEffect::FailDemand { run, symbol, waiter: old, why: DemandFailWhy::Overran { bound: Nanos(10) } }]
+        );
+        out.clear();
+        sched.step(block(sym(3), waiter), &mut out).expect("block new waiter");
+        let worker = JitWorkerId(0);
+        let finish = |symbol, ok, now| JitEvent::CompileFinished { worker, run, symbol, ok, now };
+        sched.step(finish(sym(2), false, Nanos(13)), &mut out).expect("stale failure");
+        assert_eq!(
+            out.as_slice(),
+            &[JitEffect::DispatchCompile { worker, run, symbol: sym(3), class: JobClass::Demand }]
+        );
+        out.clear();
+        sched.step(finish(sym(3), true, Nanos(14)), &mut out).expect("current dependency ready");
+        assert_eq!(out.as_slice(), &[JitEffect::ResumeBlockedDemand { run, symbol }]);
+        out.clear();
+        sched.settle_resumed_demand(run, symbol, &mut out);
+        assert_eq!(out.as_slice(), &[JitEffect::WakeWaiter { run, symbol, waiter }]);
+    }
+
+    #[test]
+    fn run_ended_retires_all_tier_up_states_before_late_completion() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut sched = JitScheduler::new(JitConfig::new(1, 1, Nanos(100)), alloc).expect("scheduler");
+        let mut out = GuardedVec::new_in(alloc);
+        let run = RunId(1);
+        let other = RunId(2);
+        let worker = TierUpWorkerId(0);
+        let request = |run, id: u8, proactive| JitEvent::RequestTierUp {
+            run,
+            slot: SlotId(u32::from(id)),
+            symbol: sym(id),
+            priority: 1,
+            proactive,
+            now: Nanos(1),
+        };
+        let finish = |run, id, ok| JitEvent::TierUpFinished { worker, run, symbol: sym(id), ok, now: Nanos(1) };
+        for (id, ok) in [(1, true), (2, false)] {
+            sched.step(request(run, id, false), &mut out).expect("dispatch");
+            sched.step(finish(run, id, ok), &mut out).expect("terminal job");
+        }
+        sched.step(request(run, 3, false), &mut out).expect("running");
+        sched.step(request(run, 4, false), &mut out).expect("queued");
+        sched.step(request(run, 5, true), &mut out).expect("queued proactive");
+        sched.step(request(other, 3, false), &mut out).expect("other run queued");
+        assert_eq!(sched.tier_up_inflight(), 4);
+        for id in 1..=5 {
+            assert!(sched.is_tier_up_known(run, sym(id)));
+        }
+        out.clear();
+        sched.step(JitEvent::RunEnded { run }, &mut out).expect("close run");
+        assert_eq!(out.len(), 2);
+        for id in [3, 4] {
+            assert!(out.contains(&JitEffect::EmitTierUpSkip {
+                run,
+                slot: SlotId(u32::from(id)),
+                symbol: sym(id),
+                why: TierUpSkipWhy::RunClosed,
+            }));
+        }
+        for id in 1..=5 {
+            assert!(!sched.is_tier_up_known(run, sym(id)));
+        }
+        assert!(sched.is_tier_up_known(other, sym(3)));
+        // The still-running worker retains its inflight slot until `TierUpFinished`, while
+        // `Queued`, `Done`, and `Skipped` entries for `run` are removed immediately.
+        assert_eq!(sched.tier_up_inflight(), 2);
+        assert_eq!(sched.tier_up_jobs.len(), 2);
+        assert_eq!(sched.tier_up_queue.as_slice(), &[JobKey { run: other, symbol: sym(3) }]);
+        out.clear();
+        sched.step(finish(run, 3, true), &mut out).expect("late worker");
+        assert_eq!(
+            out.as_slice(),
+            &[JitEffect::DispatchTierUp { worker, run: other, slot: SlotId(3), symbol: sym(3) }]
+        );
+        assert!(!sched.is_tier_up_known(run, sym(3)));
+        assert_eq!(sched.tier_up_jobs.len(), 1);
+        assert_eq!(sched.tier_up_inflight(), 1);
+        sched.step(finish(other, 3, true), &mut out).expect("finish surviving run");
+        assert_eq!(sched.tier_up_inflight(), 0);
     }
 
     #[test]

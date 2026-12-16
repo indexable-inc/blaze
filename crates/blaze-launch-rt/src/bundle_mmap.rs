@@ -46,6 +46,17 @@ impl MmapBundleSlice {
         if payload_len == 0 || page_size == 0 || !page_size.is_power_of_two() {
             return Err(Errno::Inval);
         }
+        // mmap can succeed beyond EOF and fault only when a reader touches the mapping.
+        let st = proc::stat_fd(fd)?;
+        if (st.st_mode & proc::S_IFMT) != proc::S_IFREG {
+            return Err(Errno::Inval);
+        }
+        let file_size = u64::try_from(st.st_size).map_err(|_| Errno::Inval)?;
+        let payload_len_u64 = u64::try_from(payload_len).map_err(|_| Errno::Inval)?;
+        let payload_end = payload_offset.checked_add(payload_len_u64).ok_or(Errno::Inval)?;
+        if payload_end > file_size {
+            return Err(Errno::Inval);
+        }
         let page_u64 = u64::try_from(page_size).map_err(|_| Errno::Inval)?;
         let aligned_off = payload_offset & !(page_u64 - 1);
         let slice_off = usize::try_from(payload_offset - aligned_off).map_err(|_| Errno::Inval)?;
@@ -331,6 +342,7 @@ fn write_boot_marker(
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsRawFd as _;
     use std::os::unix::ffi::OsStrExt as _;
 
     use super::*;
@@ -353,6 +365,34 @@ mod tests {
             payload_len: payload.len() as u64,
             digest_prefix: prefix,
         }
+    }
+
+    #[test]
+    fn mmap_bundle_slice_checks_extent_through_exact_eof() {
+        let dir = blaze_core::temp::TempDir::new("blaze-bundle-extent").expect("temp dir");
+        let path = dir.path().join("bundle");
+        std::fs::write(&path, b"abcd").expect("write bundle");
+        let file = std::fs::File::open(&path).expect("open bundle");
+        let fd = Fd::new(file.as_raw_fd());
+        let page = crate::sys::page().expect("page");
+
+        for (offset, len) in [(1, 4), (5, 1), (u64::MAX, 2)] {
+            assert!(
+                matches!(MmapBundleSlice::map_fd(fd, offset, len, page), Err(Errno::Inval)),
+                "offset={offset}, len={len}"
+            );
+        }
+        let slice = MmapBundleSlice::map_fd(fd, 1, 3, page).expect("extent ends at EOF");
+        assert_eq!(slice.as_bytes(), b"bcd");
+    }
+
+    #[test]
+    fn mmap_bundle_slice_rejects_directory() {
+        let dir = blaze_core::temp::TempDir::new("blaze-bundle-directory").expect("temp dir");
+        let directory = std::fs::File::open(dir.path()).expect("open directory");
+        let fd = Fd::new(directory.as_raw_fd());
+        let page = crate::sys::page().expect("page");
+        assert!(matches!(MmapBundleSlice::map_fd(fd, 0, 1, page), Err(Errno::Inval)));
     }
 
     #[test]

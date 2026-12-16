@@ -804,6 +804,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
             fail_in_process_control(bridge, &shared, &mut waiting.get_mut().0, &mut ready, msg);
             return;
         }
+        mode.drain_cleared_promote_slots(|wire| bridge.promote_ring().clear_pending(wire.0));
 
         let mut next = 0;
         while next < acts.len() {
@@ -817,15 +818,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
                 Act::Place { slot, record } => {
                     mode.place(slot, record, source, &mut memory, Plant::None, &mut acts)
                 }
-                Act::Promote { slot, record } => {
-                    let res = mode.promote(slot, record, source, &mut memory, Plant::None);
-                    if res.is_ok()
-                        && let Some(wire_slot) = mode.slots.wire(slot)
-                    {
-                        bridge.promote_ring().clear_pending(wire_slot.0);
-                    }
-                    res
-                }
+                Act::Promote { slot, record } => mode.promote(slot, record, source, &mut memory, Plant::None),
                 Act::InstallOsr { slot, header, record } => {
                     mode.install_osr(slot, header, record, source, &mut memory)
                 }
@@ -933,6 +926,9 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
                 fail_in_process_control(bridge, &shared, &mut waiting.get_mut().0, &mut ready, msg);
                 return;
             }
+            if matches!(act, Act::Promote { .. } | Act::HotPatch) {
+                mode.drain_cleared_promote_slots(|wire| bridge.promote_ring().clear_pending(wire.0));
+            }
         }
 
         if let NativeExpect::Eager { since, .. } = &expect
@@ -947,6 +943,7 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
             return;
         }
         // Push hot-function promotion requests lock-free into `ShmPromoteRing` (zero socket I/O).
+        mode.drain_cleared_promote_slots(|wire| bridge.promote_ring().clear_pending(wire.0));
         match mode.poll_hot_counters_into_ring(&mut memory, bridge.promote_ring(), |wire_slot, sym| {
             bridge.record_slot_symbol(wire_slot.0, sym.0);
         }) {

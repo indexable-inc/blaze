@@ -14,17 +14,17 @@
 //! stays installed after [`Table::stop`] and does nothing then, so a signal still pending when the
 //! sampling stops is harmless.
 //!
-//! THE TIMERS are deleted by whoever takes them out of their slot first (one swap): the thread at
-//! its [`Table::end`], or [`Table::stop`]. The handler checks that its slot is live and is its own
-//! thread's (by `gettid`) before it pushes, so a signal that arrives as a slot changes hands
-//! writes nowhere.
+//! THE TIMERS stay private until armed. Whoever first takes a published timer out of its slot
+//! deletes it (one swap), during registration, [`Table::end`] or [`Table::stop`]. The handler
+//! checks that its slot is live and is its own thread's (by `gettid`) before it pushes, so a
+//! signal that arrives as a slot changes hands writes nowhere.
 
 use core::alloc::Allocator;
 use core::ffi::{c_int, c_void};
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
-use blaze_sys::Timespec;
+use blaze_sys::{Errno, Timespec};
 use blaze_sys::linux::sample::{TimerId, timer_create_thread_cpu, timer_delete, timer_settime};
 use blaze_sys::posix::signal;
 
@@ -40,6 +40,13 @@ const FREE: u32 = 0;
 const WRITING: u32 = 1;
 const LIVE: u32 = 2;
 
+// Every kernel timer id occupies just the low 32 bits, including negative ids.
+const NO_TIMER: u64 = u64::MAX;
+
+fn encode_timer(timer: TimerId) -> u64 {
+    u64::from(timer.0 as u32)
+}
+
 /// The started table, its type erased; set once by [`Table::start`] from a `&'static Table<A>`,
 /// with the handler `on_tick::<A>` of the same `A`.
 static STARTED: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
@@ -54,9 +61,8 @@ struct Slot<A: Allocator> {
     high: AtomicU64,
     /// Ticks this thread may still take.
     budget: AtomicU64,
-    /// The thread's timer (`timer_t`), valid while `has_timer` is set.
-    timer: AtomicUsize,
-    has_timer: AtomicBool,
+    /// Ownership of one armed timer, or NO_TIMER.
+    timer: AtomicU64,
     /// This thread's entries; its handler is the only producer.
     ring: Ring<A>,
 }
@@ -100,8 +106,7 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
                 low: AtomicU64::new(0),
                 high: AtomicU64::new(0),
                 budget: AtomicU64::new(0),
-                timer: AtomicUsize::new(0),
-                has_timer: AtomicBool::new(false),
+                timer: AtomicU64::new(NO_TIMER),
                 ring: Ring::try_new_in(ring_capacity, alloc.clone())?,
             })
         })?;
@@ -136,6 +141,9 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
     /// Registers the calling thread, the runtime's thread `index`, and starts its CPU timer.
     /// Called by the thread itself at its start, after [`Table::start`].
     pub fn register_current(&self, index: u32) -> Result<Ticket, SampleError> {
+        if self.stopped.load(Ordering::Acquire) {
+            return Ok(Ticket { slot: usize::MAX });
+        }
         if STARTED.load(Ordering::Acquire) != ptr::from_ref(self).cast_mut().cast::<()>() {
             return Err(SampleError::NotStarted);
         }
@@ -154,53 +162,79 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
         slot.index.store(index, Ordering::Relaxed);
         slot.low.store(low as u64, Ordering::Relaxed);
         slot.high.store(high as u64, Ordering::Relaxed);
-        let budget = if self.stopped.load(Ordering::Acquire) { 0 } else { self.plan.ticks() };
-        slot.budget.store(budget, Ordering::Relaxed);
+        slot.budget.store(self.plan.ticks(), Ordering::Relaxed);
         slot.phase.store(LIVE, Ordering::Release);
         match self.arm(at, slot, tid) {
-            Ok(()) => Ok(Ticket { slot: at }),
-            Err(error) => {
-                let deleted = take_and_delete(slot, index);
+            Ok(true) => Ok(Ticket { slot: at }),
+            result @ (Ok(false) | Err(_)) => {
+                slot.budget.store(0, Ordering::Relaxed);
                 slot.phase.store(FREE, Ordering::Release);
-                deleted?;
-                Err(error)
+                result.map(|_| Ticket { slot: usize::MAX })
             }
         }
     }
 
     /// Makes and arms the calling thread's timer for slot `at`.
-    fn arm(&self, at: usize, slot: &Slot<A>, tid: u32) -> Result<(), SampleError> {
+    fn arm(&self, at: usize, slot: &Slot<A>, tid: u32) -> Result<bool, SampleError> {
         let index = slot.index.load(Ordering::Relaxed);
         // The slot's number rides in the signal's value (`si_value`), so the handler finds its slot
         // without a thread-local.
         let timer = timer_create_thread_cpu(self.signal as u32, tid as i32, at)
             .map_err(|error| SampleError::Kernel { call: "timer_create", code: i32::from(error.raw()), thread: index })?;
-        slot.timer.store(timer.0 as usize, Ordering::Relaxed);
-        slot.has_timer.store(true, Ordering::Release);
         let period = Timespec::from_duration(core::time::Duration::from_nanos(self.plan.period_ns));
-        // If stop has already deleted this timer, report timer_settime's EINVAL.
-        timer_settime(timer, period)
-            .map_err(|error| SampleError::Kernel { call: "timer_settime", code: i32::from(error.raw()), thread: index })
+        self.arm_with(slot, timer, |id| timer_settime(id, period), timer_delete)
+    }
+
+    fn arm_with(
+        &self,
+        slot: &Slot<A>,
+        timer: TimerId,
+        settime: impl FnOnce(TimerId) -> Result<(), Errno>,
+        delete: impl FnOnce(TimerId) -> Result<(), Errno>,
+    ) -> Result<bool, SampleError> {
+        let index = slot.index.load(Ordering::Relaxed);
+        // Keep the id private until settime finishes. A concurrent stop cannot
+        // delete the id and let the kernel reuse it under this call.
+        if self.stopped.load(Ordering::Acquire) {
+            delete_with(timer, index, delete)?;
+            return Ok(false);
+        }
+        if let Err(error) = settime(timer) {
+            let _ = delete(timer);
+            return Err(SampleError::Kernel { call: "timer_settime", code: i32::from(error.raw()), thread: index });
+        }
+        // In the SeqCst order either stop's swap sees the publication or this
+        // load sees stop's store. Only the winning swap owns the deletion.
+        slot.timer.store(encode_timer(timer), Ordering::SeqCst);
+        if self.stopped.load(Ordering::SeqCst) {
+            take_and_delete_with(slot, delete)?;
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Ends the calling thread's registration: deletes its timer (unless `stop` did) and frees its
     /// slot. Entries it pushed stay in the slot's ring for the reader. Called by the thread itself.
     pub fn end(&self, ticket: Ticket) -> Result<(), SampleError> {
         let Some(slot) = self.slots.get(ticket.slot) else { return Ok(()) };
-        let index = slot.index.load(Ordering::Relaxed);
-        let deleted = take_and_delete(slot, index);
+        let deleted = take_and_delete_with(slot, timer_delete);
         slot.phase.store(FREE, Ordering::Release);
         deleted
     }
 
     /// Stops all sampling: no handler pushes from now on, every timer still in a slot is deleted.
+    /// A registration still arming a private timer deletes it on publication.
     /// Any thread may call it. Returns the first failure after trying every timer.
     pub fn stop(&self) -> Result<(), SampleError> {
-        self.stopped.store(true, Ordering::Release);
+        self.stop_with(timer_delete)
+    }
+
+    fn stop_with(&self, delete: impl Fn(TimerId) -> Result<(), Errno>) -> Result<(), SampleError> {
+        self.stopped.store(true, Ordering::SeqCst);
         let mut first = Ok(());
         for slot in self.slots.iter() {
             slot.budget.store(0, Ordering::Relaxed);
-            let deleted = take_and_delete(slot, slot.index.load(Ordering::Relaxed));
+            let deleted = take_and_delete_with(slot, &delete);
             if first.is_ok() {
                 first = deleted;
             }
@@ -215,12 +249,24 @@ impl<A: Allocator + Clone + Sync + 'static> Table<A> {
 }
 
 /// Deletes the slot's timer if this call is the one that takes it out of the slot.
-fn take_and_delete<A: Allocator>(slot: &Slot<A>, index: u32) -> Result<(), SampleError> {
-    if !slot.has_timer.swap(false, Ordering::AcqRel) {
+fn take_and_delete_with<A: Allocator>(
+    slot: &Slot<A>,
+    delete: impl FnOnce(TimerId) -> Result<(), Errno>,
+) -> Result<(), SampleError> {
+    let timer = slot.timer.swap(NO_TIMER, Ordering::SeqCst);
+    if timer == NO_TIMER {
         return Ok(());
     }
-    let timer = TimerId(slot.timer.load(Ordering::Relaxed) as i32);
-    timer_delete(timer)
+    let index = slot.index.load(Ordering::Relaxed);
+    delete_with(TimerId(timer as i32), index, delete)
+}
+
+fn delete_with(
+    timer: TimerId,
+    index: u32,
+    delete: impl FnOnce(TimerId) -> Result<(), Errno>,
+) -> Result<(), SampleError> {
+    delete(timer)
         .map_err(|error| SampleError::Kernel { call: "timer_delete", code: i32::from(error.raw()), thread: index })
 }
 
@@ -299,5 +345,94 @@ fn regs_of(context: *const signal::ucontext_t) -> Regs {
         pc: machine.gregs[signal::REG_RIP as usize] as u64,
         lr: 0,
         fp: machine.gregs[signal::REG_RBP as usize] as u64,
+    }
+}
+
+#[cfg(test)]
+mod timer_tests {
+    use core::cell::Cell;
+    use std::alloc::Global;
+
+    use super::*;
+
+    fn table() -> Table<Global> {
+        let plan = Plan { period_ns: 10, deadline_ns: 100, max_samples: 10 };
+        Table::try_new_in(1, 1, CodeRange::default(), plan, signal::SIGPROF, Global).expect("one slot")
+    }
+
+    #[test]
+    fn stop_before_register_never_claims_a_slot() {
+        let table = table();
+        table.stop().expect("stop");
+        let ticket = table.register_current(1).expect("inert registration");
+        assert_eq!(ticket.slot, usize::MAX);
+        let slot = table.slots.get(0).expect("slot");
+        assert_eq!(slot.phase.load(Ordering::Acquire), FREE);
+        assert_eq!(slot.timer.load(Ordering::SeqCst), NO_TIMER);
+        table.end(ticket).expect("inert ticket");
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum StopAt {
+        AfterCreate,
+        AfterSettime,
+        AfterPublish,
+    }
+
+    #[test]
+    fn shutdown_deletes_each_created_timer_once() {
+        use StopAt::{AfterCreate, AfterPublish, AfterSettime};
+
+        for at in [AfterCreate, AfterSettime, AfterPublish] {
+            let table = table();
+            let slot = table.slots.get(0).expect("slot");
+            let timer = TimerId(-1);
+            let active = Cell::new(false);
+            let deleted = Cell::new(false);
+            let delete = |id| {
+                assert_eq!(id, timer);
+                assert!(!deleted.replace(true), "double delete at {at:?}");
+                assert_eq!(active.replace(false), at != AfterCreate);
+                Ok(())
+            };
+            let stop = || table.stop_with(delete).expect("stop");
+            if at == AfterCreate {
+                stop();
+            }
+            let settime = |id| {
+                assert_eq!(id, timer);
+                assert_ne!(at, AfterCreate);
+                assert!(!deleted.get());
+                active.set(true);
+                if at == AfterSettime {
+                    stop();
+                }
+                Ok(())
+            };
+            let armed = table.arm_with(slot, timer, settime, delete).expect("arm");
+            assert_eq!(armed, at == AfterPublish);
+            if at == AfterPublish {
+                assert_eq!(slot.timer.load(Ordering::SeqCst), encode_timer(timer));
+                stop();
+            }
+            assert!(deleted.get());
+            assert!(!active.get());
+            assert_eq!(slot.timer.load(Ordering::SeqCst), NO_TIMER);
+            take_and_delete_with(slot, delete).expect("end after shutdown");
+        }
+    }
+
+    #[test]
+    fn settime_failure_deletes_unpublished_timer() {
+        let table = table();
+        let slot = table.slots.get(0).expect("slot");
+        let deleted = Cell::new(None);
+        let result = table.arm_with(slot, TimerId(0), |_| Err(Errno::Inval), |id| {
+            deleted.set(Some(id));
+            Ok(())
+        });
+        assert!(matches!(result, Err(SampleError::Kernel { call: "timer_settime", .. })));
+        assert_eq!(deleted.get(), Some(TimerId(0)));
+        assert_eq!(slot.timer.load(Ordering::SeqCst), NO_TIMER);
     }
 }

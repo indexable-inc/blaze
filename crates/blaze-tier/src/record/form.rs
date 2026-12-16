@@ -186,8 +186,8 @@ pub enum FormError {
     RelocsUnsorted { at: u32 },
     /// The relocation at `at` overlaps the one before it in its part.
     RelocsOverlap { at: u32 },
-    /// The relocation at `at` is in the part its kind does not complete (`Abs64` in relro, every
-    /// other kind in code).
+    /// The relocation at `at` is invalid for the record's architecture or its part
+    /// (`Abs64` in relro, every other kind in code).
     RelocPart { at: u32, kind: RelocKind },
     /// The relocation at `at` is not on its kind's alignment.
     RelocMisaligned { at: u32, kind: RelocKind },
@@ -320,7 +320,7 @@ impl fmt::Display for FormError {
             }
             FormError::RelocsUnsorted { at } => write!(f, "a code record's relocation at {at} is not after the one before it {rule}"),
             FormError::RelocsOverlap { at } => write!(f, "a code record's relocation at {at} overlaps the one before it {rule}"),
-            FormError::RelocPart { at, kind } => write!(f, "a code record's {kind:?} relocation at {at} is in the wrong part {rule}"),
+            FormError::RelocPart { at, kind } => write!(f, "a code record's {kind:?} relocation at {at} is invalid for its architecture or part {rule}"),
             FormError::RelocMisaligned { at, kind } => write!(f, "a code record's {kind:?} relocation at {at} is misaligned {rule}"),
             FormError::RelocOutside { at, kind } => write!(f, "a code record's {kind:?} relocation at {at} runs past its part {rule}"),
             FormError::RelocScale { at, scale } => write!(f, "a code record's page offset at {at} scales by 2^{scale}, past 16 bytes {rule}"),
@@ -1982,10 +1982,93 @@ impl Rows for RecordView<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Arch {
+    Arm64,
+    X86_64,
+}
+
+const fn reloc_valid_for_arch(arch: Arch, kind: RelocKind) -> bool {
+    use RelocKind::{Abs64, Branch26, GotPage21, GotPageOff12, GotPc32, Page21, PageOff12, Pc32};
+    match (arch, kind) {
+        (Arch::Arm64, Page21 | PageOff12 { .. } | Branch26 | GotPage21 | GotPageOff12 | Abs64) => true,
+        (Arch::Arm64, Pc32 | GotPc32) => false,
+        (Arch::X86_64, Pc32 | GotPc32 | Abs64) => true,
+        (Arch::X86_64, Page21 | PageOff12 { .. } | Branch26 | GotPage21 | GotPageOff12) => false,
+    }
+}
+
+#[cfg(test)]
+mod arch_reloc_tests {
+    use super::{
+        Arch, DIGEST, Emitted, FLAGS_AT, FLAG_X86_64, FormError, Reloc, RelocKind, Space, Symbol, Target,
+        digest, encoded, read, reloc_valid_for_arch, seal,
+    };
+
+    const ARM_ONLY: [RelocKind; 5] = [
+        RelocKind::Page21,
+        RelocKind::PageOff12 { scale: 3 },
+        RelocKind::Branch26,
+        RelocKind::GotPage21,
+        RelocKind::GotPageOff12,
+    ];
+    const X64_ONLY: [RelocKind; 2] = [RelocKind::Pc32, RelocKind::GotPc32];
+
+    #[test]
+    fn relocation_matrix() {
+        for kind in ARM_ONLY {
+            assert!(reloc_valid_for_arch(Arch::Arm64, kind));
+            assert!(!reloc_valid_for_arch(Arch::X86_64, kind));
+        }
+        for kind in X64_ONLY {
+            assert!(!reloc_valid_for_arch(Arch::Arm64, kind));
+            assert!(reloc_valid_for_arch(Arch::X86_64, kind));
+        }
+        assert!(reloc_valid_for_arch(Arch::Arm64, RelocKind::Abs64));
+        assert!(reloc_valid_for_arch(Arch::X86_64, RelocKind::Abs64));
+    }
+
+    fn reject_retagged(kind: RelocKind, addend: i64, flags: u32) {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut e = Emitted::new_in(alloc);
+            e.code.extend_from_slice(&[0; 4]);
+            let symbol = Symbol::of_name("puts");
+            e.targets.push(Target { space: Space::Outside, symbol });
+            e.text.extend_from_slice(b"puts");
+            e.names.push((symbol, 0, 4));
+            e.relocs.push(Reloc { at: 0, in_relro: false, kind, target: 0, addend });
+            let mut bytes = encoded(&seal(e).unwrap(), alloc);
+            let raw = bytes.as_mut_slice();
+            read(raw).expect("the original architecture accepts this relocation");
+            raw[FLAGS_AT..FLAGS_AT + 4].copy_from_slice(&flags.to_le_bytes());
+            let body = raw.len() - DIGEST;
+            let sum = digest(&raw[..body]);
+            raw[body..].copy_from_slice(&sum);
+            assert_eq!(read(raw).err(), Some(FormError::RelocPart { at: 0, kind }));
+        }
+    }
+
+    #[test]
+    fn arm64_records_reject_x86_64_relocations() {
+        for kind in X64_ONLY {
+            reject_retagged(kind, -4, 0);
+        }
+    }
+
+    #[test]
+    fn x86_64_records_reject_arm64_relocations() {
+        for kind in ARM_ONLY {
+            reject_retagged(kind, 0, FLAG_X86_64);
+        }
+    }
+}
+
 /// Every rule of the form (the module's documentation lists them), once, in one place: the seal
 /// runs it on the sorted record, [`read`] on the bytes.
 fn check(r: &impl Rows) -> Result<(), FormError> {
     let is_x64 = r.is_x86_64();
+    let arch = if is_x64 { Arch::X86_64 } else { Arch::Arm64 };
     let code = r.code_len();
     let relro = r.relro_len();
     for i in 1..r.targets() {
@@ -2011,19 +2094,7 @@ fn check(r: &impl Rows) -> Result<(), FormError> {
             return Err(FormError::RelocsUnsorted { at: x.at });
         }
         prev = Some(key);
-        if x.in_relro != (x.kind == RelocKind::Abs64) {
-            return Err(FormError::RelocPart { at: x.at, kind: x.kind });
-        }
-        if is_x64
-            && matches!(
-                x.kind,
-                RelocKind::Page21
-                    | RelocKind::PageOff12 { .. }
-                    | RelocKind::Branch26
-                    | RelocKind::GotPage21
-                    | RelocKind::GotPageOff12
-            )
-        {
+        if x.in_relro != (x.kind == RelocKind::Abs64) || !reloc_valid_for_arch(arch, x.kind) {
             return Err(FormError::RelocPart { at: x.at, kind: x.kind });
         }
         if let RelocKind::PageOff12 { scale } = x.kind {
