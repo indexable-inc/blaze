@@ -23,7 +23,159 @@ use blaze_tier::{
 };
 
 use super::Optimizer;
+use super::direct_isel::direct_op_admission;
+use super::mfunc::FpAluOp;
+use super::plans::{
+    BitcastMove, ConversionAction, ConversionOp, ConversionPlan, ConversionReject, ConversionShape, InputClean,
+};
 use crate::POLL_PAGE;
+
+#[test]
+fn conversion_ops_have_one_scalar_plan_in_both_selectors() {
+    use ConversionAction as A;
+    use ConversionOp as C;
+    let cases = [
+        (Op::Bitcast, C::Bitcast, Ty::I32, Ty::F32, A::Bitcast(BitcastMove::Scalar(FpAluOp::MovFromGpr))),
+        (Op::Sext, C::Sext, Ty::I8, Ty::I64, A::Extend { signed: true, to: 64 }),
+        (Op::Zext, C::Zext, Ty::I16, Ty::I32, A::Extend { signed: false, to: 32 }),
+        (Op::Trunc, C::Trunc, Ty::I128, Ty::I64, A::Truncate { to: 64 }),
+        (Op::SitoFp, C::SitoFp, Ty::I64, Ty::F32, A::Float(FpAluOp::Scvtf { int_wide: true })),
+        (Op::UitoFp, C::UitoFp, Ty::I32, Ty::F64, A::Float(FpAluOp::Ucvtf { int_wide: false })),
+        (Op::FptoSi, C::FptoSi, Ty::F32, Ty::I16, A::FloatToInt { op: FpAluOp::Fcvtzs { int_wide: false }, bits: 16 }),
+        (Op::FptoUi, C::FptoUi, Ty::F64, Ty::I64, A::FloatToInt { op: FpAluOp::Fcvtzu { int_wide: true }, bits: 64 }),
+        (Op::Fpext, C::Fpext, Ty::F32, Ty::F64, A::Float(FpAluOp::CvtS2D)),
+        (Op::Fptrunc, C::Fptrunc, Ty::F64, Ty::F32, A::Float(FpAluOp::CvtD2S)),
+    ];
+    for &op in Op::ALL {
+        let expected = cases.iter().find(|case| case.0 == op).map(|case| case.1);
+        assert_eq!(C::from_op(op), expected, "{op:?}");
+    }
+    for (op, conversion, src, dst, action) in cases {
+        let plan = ConversionPlan::plan(conversion, src, dst).unwrap();
+        assert_eq!(plan.shape, ConversionShape::Scalar);
+        assert_eq!(plan.action, action);
+        assert_eq!(ConversionPlan::for_misel(op, src, dst), Ok(plan));
+        assert_eq!(direct_op_admission(op, dst, 0, &[], |_| src, false), Ok(()));
+    }
+}
+
+#[test]
+fn conversion_input_cleaning_and_i128_helpers() {
+    for (signed, extend, to_fp, from_fp) in [
+        (true, Op::Sext, Op::SitoFp, Op::FptoSi),
+        (false, Op::Zext, Op::UitoFp, Op::FptoUi),
+    ] {
+        for src in [Ty::I1, Ty::I8, Ty::I16, Ty::I32] {
+            let bits = src.bits(64);
+            let expected = if signed { InputClean::Sign { bits, wide: true } } else { InputClean::Zero { bits } };
+            for dst in [Ty::I64, Ty::I128] {
+                assert_eq!(ConversionPlan::for_misel(extend, src, dst).unwrap().clean, expected);
+            }
+            let expected = if bits == 32 {
+                InputClean::None
+            } else if signed {
+                InputClean::Sign { bits, wide: false }
+            } else {
+                InputClean::Zero { bits }
+            };
+            let native = ConversionPlan::for_misel(to_fp, src, Ty::F64).unwrap();
+            assert_eq!(native.clean, expected);
+            let op = if signed { FpAluOp::Scvtf { int_wide: false } } else { FpAluOp::Ucvtf { int_wide: false } };
+            assert_eq!(native.action, ConversionAction::Float(op));
+        }
+        for fp in [Ty::F32, Ty::F64] {
+            let to = ConversionPlan::for_misel(to_fp, Ty::I128, fp).unwrap();
+            let from = ConversionPlan::for_misel(from_fp, fp, Ty::I128).unwrap();
+            assert_eq!(to.action, ConversionAction::I128ToFloat { signed });
+            assert_eq!(from.action, ConversionAction::FloatToI128 { signed });
+            assert_eq!((to.clean, from.clean), (InputClean::None, InputClean::None));
+        }
+    }
+}
+
+#[test]
+fn conversion_vector_shapes_distinguish_neon_and_scalarized_lanes() {
+    use ConversionShape as S;
+    let v = |ty: Ty, lanes| Ty::vector(ty.elem(), lanes).unwrap();
+    let mask = v(Ty::I1, 4);
+    let bytes = v(Ty::I8, 4);
+    let words = v(Ty::I32, 4);
+    let floats = v(Ty::F32, 4);
+    for (op, src, dst, shape, whole_vector) in [
+        (Op::Bitcast, words, floats, S::VectorBits, true),
+        (Op::Sext, mask, words, S::Mask { from: 2, to: 2 }, true),
+        (Op::Zext, mask, bytes, S::Mask { from: 2, to: 0 }, false),
+        (Op::Sext, bytes, words, S::Shuffle { from: 0, to: 2 }, true),
+        (Op::Trunc, words, bytes, S::Shuffle { from: 2, to: 0 }, true),
+        (Op::Trunc, words, mask, S::Lanes, false),
+        (Op::SitoFp, words, floats, S::Lanes, false),
+        (Op::UitoFp, mask, floats, S::Lanes, false),
+        (Op::FptoSi, floats, words, S::Lanes, false),
+        (Op::FptoUi, floats, bytes, S::Lanes, false),
+        (Op::Fpext, v(Ty::F32, 2), v(Ty::F64, 2), S::Lanes, false),
+        (Op::Fptrunc, v(Ty::F64, 2), v(Ty::F32, 2), S::Lanes, false),
+    ] {
+        let plan = ConversionPlan::plan_op(op, src, dst).unwrap();
+        assert_eq!(plan.shape, shape);
+        assert_eq!(direct_op_admission(op, dst, 0, &[], |_| src, false), Ok(()));
+        let expected = if whole_vector { Ok(plan) } else { Err(ConversionReject::Shape) };
+        assert_eq!(ConversionPlan::for_misel(op, src, dst), expected);
+    }
+}
+
+#[test]
+fn conversion_bitcast_transfers_and_single_lane_helpers() {
+    let bytes = Ty::vector(Ty::I8.elem(), 8).unwrap();
+    for (src, dst, transfer) in [
+        (Ty::F64, Ty::I64, BitcastMove::Scalar(FpAluOp::MovToGpr)),
+        (Ty::I64, bytes, BitcastMove::Vector { from_gpr: true, elem_size: 3 }),
+        (bytes, Ty::I64, BitcastMove::Vector { from_gpr: false, elem_size: 3 }),
+        (Ty::I128, Ty::vector(Ty::I64.elem(), 2).unwrap(), BitcastMove::Alias),
+    ] {
+        let plan = ConversionPlan::plan_op(Op::Bitcast, src, dst).unwrap();
+        assert_eq!(plan.action, ConversionAction::Bitcast(transfer));
+        assert_eq!(ConversionPlan::for_misel(Op::Bitcast, src, dst).is_ok(), plan.shape != ConversionShape::Lanes);
+    }
+    let wide = Ty::vector(Ty::I128.elem(), 1).unwrap();
+    let fp = Ty::vector(Ty::F64.elem(), 1).unwrap();
+    for (op, src, dst, action) in [
+        (Op::SitoFp, wide, fp, ConversionAction::I128ToFloat { signed: true }),
+        (Op::FptoUi, fp, wide, ConversionAction::FloatToI128 { signed: false }),
+    ] {
+        let plan = ConversionPlan::plan_op(op, src, dst).unwrap();
+        assert_eq!((plan.shape, plan.action), (ConversionShape::Lanes, action));
+        assert_eq!(ConversionPlan::for_misel(op, src, dst), Err(ConversionReject::Shape));
+    }
+}
+
+#[test]
+fn conversion_rejects_wrong_width_kind_or_shape_before_selection() {
+    use ConversionReject as R;
+    let v4 = Ty::vector(Ty::I32.elem(), 4).unwrap();
+    let v2 = Ty::vector(Ty::F32.elem(), 2).unwrap();
+    assert_eq!(ConversionPlan::plan_op(Op::Add, Ty::I8, Ty::I32), Err(R::NotConversion));
+    for (op, src, dst, why) in [
+        (Op::Bitcast, Ty::I64, Ty::F32, R::Width),
+        (Op::Bitcast, Ty::vector(Ty::I1.elem(), 8).unwrap(), Ty::I8, R::Shape),
+        (Op::Sext, Ty::I64, Ty::I32, R::Width),
+        (Op::Zext, Ty::I32, Ty::I32, R::Width),
+        (Op::Trunc, Ty::I8, Ty::I16, R::Width),
+        (Op::Trunc, Ty::F64, Ty::I16, R::Operand),
+        (Op::SitoFp, v4, v2, R::Shape),
+        (Op::UitoFp, Ty::PTR, Ty::F32, R::Operand),
+        (Op::FptoSi, Ty::F32, Ty::PTR, R::Operand),
+        (Op::FptoUi, v2, Ty::I32, R::Shape),
+        (Op::Fpext, Ty::F64, Ty::F32, R::Operand),
+        (Op::Fptrunc, Ty::F32, Ty::F64, R::Operand),
+    ] {
+        assert_eq!(ConversionPlan::plan_op(op, src, dst), Err(why));
+        assert_eq!(ConversionPlan::for_misel(op, src, dst), Err(why));
+        assert!(direct_op_admission(op, dst, 0, &[], |_| src, false).is_err());
+    }
+    for ty in [Ty::NONE, Ty::F16, Ty::F128, Ty::compound(0).unwrap(), Ty::scalable(Ty::I32.elem(), 4).unwrap()] {
+        assert_eq!(ConversionPlan::plan_op(Op::Bitcast, ty, ty), Err(R::UnsupportedType));
+    }
+}
 
 struct NoNames;
 impl Names for NoNames {
@@ -5596,6 +5748,84 @@ block4 normal:
             }
             #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
             let _ = case;
+        }
+    }
+}
+
+mod argument_tests {
+    use blaze_lir::{Ty, func::{ParamFactsRec, ParamKind, ParamRec}};
+    use blaze_tier::Os;
+
+    use super::super::mfunc::MemSize;
+    use super::super::plans::{AbiLoc, AbiWalk, ArgumentPlan, ArgumentReject, ByvalSpec};
+
+    #[test]
+    fn byval_copy_offsets_use_decoded_alignment_and_pass_pointers() {
+        let p = ParamRec { ty: Ty::PTR.0, kind: ParamKind::Byval as u8, facts: 1, ..ParamRec::default() };
+        for align in 0..=4 {
+            let mut walk = AbiWalk::new(Os::Linux, false);
+            let row = ParamFactsRec { size: 3, align, ..ParamFactsRec::default() };
+            let spec = ByvalSpec { size: 3, align: 1u32 << align };
+            let first = walk.next_param(&p, &[row]).expect("valid byval");
+            assert_eq!(first, ArgumentPlan::Byval { loc: AbiLoc::Gpr(0), spec, offset: 0 });
+            assert_eq!(first.tail_loc(), Err(ArgumentReject::TailByval));
+            let offset = 3u32.next_multiple_of(spec.align);
+            assert_eq!(
+                walk.next_param(&p, &[row]),
+                Ok(ArgumentPlan::Byval { loc: AbiLoc::Gpr(1), spec, offset }),
+            );
+            assert_eq!(walk.byval_bytes, Some(offset + 3));
+        }
+        let mut walk = AbiWalk::new(Os::Linux, false);
+        let huge = ParamFactsRec { size: u32::MAX, ..ParamFactsRec::default() };
+        walk.next_param(&p, &[huge]).expect("representable unpadded size");
+        assert_eq!(walk.check_areas(), Err(ArgumentReject::AreaTooLarge));
+        assert_eq!(walk.next_param(&p, &[huge]), Err(ArgumentReject::CopyOverflow));
+    }
+
+    #[test]
+    fn argument_rejections_leave_the_register_cursor_unchanged() {
+        let p = ParamRec { ty: Ty::PTR.0, kind: ParamKind::Byval as u8, facts: 1, ..ParamRec::default() };
+        let row = ParamFactsRec { size: 8, align: 3, ..ParamFactsRec::default() };
+        let mut walk = AbiWalk::new(Os::MacOs, false);
+        assert_eq!(walk.next_param(&p, &[]), Err(ArgumentReject::MissingFacts));
+        assert_eq!(walk.next_param(&ParamRec { facts: 0, ..p }, &[row]), Err(ArgumentReject::MissingFacts));
+        assert_eq!(walk.next_param(&ParamRec { ty: Ty::I64.0, ..p }, &[row]), Err(ArgumentReject::NonPointerByval));
+        assert_eq!(walk.next_param(&ParamRec { kind: u8::MAX, ..p }, &[row]), Err(ArgumentReject::InvalidKind));
+        for align in [5, 32, u8::MAX] {
+            assert_eq!(walk.next_param(&p, &[ParamFactsRec { align, ..row }]), Err(ArgumentReject::Overaligned));
+        }
+        assert_eq!(AbiWalk::new(Os::MacOs, true).next_param(&p, &[row]), Err(ArgumentReject::FastByval));
+        let sret = ParamRec { kind: ParamKind::Sret as u8, ..p };
+        assert_eq!(walk.next_param(&ParamRec { ty: Ty::I64.0, ..sret }, &[]), Err(ArgumentReject::InvalidSret));
+        assert_eq!(walk.next_param(&sret, &[]), Ok(ArgumentPlan::Sret));
+        assert_eq!(ArgumentPlan::Sret.loc(), AbiLoc::Gpr(8));
+        assert_eq!(walk.next_param(&sret, &[]), Err(ArgumentReject::InvalidSret));
+        assert_eq!(walk.byval_bytes, None);
+        let value = ParamRec { kind: ParamKind::Value as u8, ..p };
+        assert_eq!(ArgumentPlan::check_returns(&[value]), Ok(()));
+        for ret in [p, sret, ParamRec { kind: u8::MAX, ..value }] {
+            assert_eq!(ArgumentPlan::check_returns(&[ret]), Err(ArgumentReject::InvalidReturn));
+        }
+        for r in 0..8 {
+            assert_eq!(walk.next_param(&value, &[]), Ok(ArgumentPlan::Value(AbiLoc::Gpr(r))));
+        }
+        let stack = walk.next_param(&value, &[]).expect("stack parameter");
+        assert_eq!(stack, ArgumentPlan::Value(AbiLoc::Stack { off: 0, size: MemSize::X64 }));
+        assert_eq!(stack.tail_loc(), Err(ArgumentReject::TailStack));
+        assert_eq!(walk.next_param(&p, &[row]).expect("stacked copy").loc(), AbiLoc::Stack { off: 8, size: MemSize::X64 });
+        let fp = ParamRec { ty: Ty::F64.0, ..value };
+        assert_eq!(walk.next_param(&fp, &[]), Ok(ArgumentPlan::Value(AbiLoc::Fp(0))));
+    }
+
+    #[test]
+    fn wide_argument_pairs_follow_the_target_abi() {
+        let narrow = ParamRec { ty: Ty::I64.0, kind: ParamKind::Value as u8, ..ParamRec::default() };
+        let wide = ParamRec { ty: Ty::I128.0, ..narrow };
+        for (os, low) in [(Os::MacOs, 1), (Os::Linux, 2)] {
+            let mut walk = AbiWalk::new(os, false);
+            assert_eq!(walk.next_param(&narrow, &[]), Ok(ArgumentPlan::Value(AbiLoc::Gpr(0))));
+            assert_eq!(walk.next_param(&wide, &[]), Ok(ArgumentPlan::Value(AbiLoc::GprPair(low, low + 1))));
         }
     }
 }

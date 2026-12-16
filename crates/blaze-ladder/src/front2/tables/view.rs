@@ -20,6 +20,7 @@
 
 use blaze_id::{CrateItemKey, ItemKey};
 use blaze_own::Alloc;
+use blaze_scope::items_record::{IncompleteReason, Inventory};
 use blaze_scope::names::{PathError, Resolved, Written};
 use blaze_scope::names_cells::{NameCell, Section};
 use blaze_scope::resolve::{Names, Place};
@@ -191,9 +192,27 @@ impl<'t, 'n> Tables<'t, 'n> {
 }
 
 impl<'n> NamesSource<'n> for Tables<'_, 'n> {
-    fn code_records(self, krate: usize) -> Option<&'n source::Records<'n>> {
+    /// Record the whole inventory and each current file, including files
+    /// without item rows. Their contents can change independently of Items.
+    fn code_unit<'a>(self, krate: usize, alloc: Alloc<'a>) -> Inventory<'a>
+    where
+        'n: 'a,
+    {
         self.whole(krate, Section::Items);
-        Some(self.records)
+        if let (Some(prefix), Some(record)) = (self.prefix(krate), self.records.items_record(krate)) {
+            self.cell(NameCell::Files { krate: prefix });
+            for i in 0..record.files() {
+                let Ok(file) = u32::try_from(i) else {
+                    return Inventory::Unavailable(IncompleteReason::FileIndexOverflow);
+                };
+                self.reads.read(TableRead::File { krate: prefix, file });
+            }
+        }
+        self.records.code_unit(krate, alloc)
+    }
+
+    fn code_host_alloc(self) -> Option<Alloc<'n>> {
+        self.records.code_host_alloc()
     }
 
     fn obligation_records(self) -> Option<&'n source::Records<'n>> {

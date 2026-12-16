@@ -214,7 +214,7 @@ fn linked_code_identity_matches_records_across_held_bodies_and_host_edits() {
 }
 
 fn check_linked_identity(par: &impl Par, lib: &'static str, app_text: &'static str) {
-    use super::code_id::linked_code_id;
+    use super::code_id::{DigestError, linked_code_id};
     use super::keys::{Keys, checker_of};
 
     let identity = |last: &'static str, version: &'static str| {
@@ -255,7 +255,7 @@ fn check_linked_identity(par: &impl Par, lib: &'static str, app_text: &'static s
             &[], &mut blaze_hash::HashMap::new_in(heap), alloc,
         );
         assert!(records.errors().is_empty(), "{:?}", records.errors());
-        assert_eq!(actual.expect("record closure"), expected);
+        assert_eq!(actual, Ok(expected));
         assert_eq!(files.reads.get(), 2);
 
         // Head jobs must also invalidate on an edit with no item row.
@@ -264,7 +264,7 @@ fn check_linked_identity(par: &impl Par, lib: &'static str, app_text: &'static s
         assert_eq!(linked_code_id(
             tables, Some(&sources), &keys, item, root.key, root.text, &[],
             &mut blaze_hash::HashMap::new_in(heap), alloc,
-        ), Some(expected));
+        ), Ok(expected));
         let reads = recorder.finish().expect("complete code identity reads");
         assert!(reads.contains(&super::tables::recorder::TableRead::File { krate: pkg.key.prefix(), file: 1 }));
         assert!(records.errors().is_empty(), "{:?}", records.errors());
@@ -273,10 +273,15 @@ fn check_linked_identity(par: &impl Par, lib: &'static str, app_text: &'static s
         // must identify the item requesting the include, even in a dependency.
         if par.block_scopes() == BlockScopes::Modules {
             let f = solved.krate(0).tables.texts.values().find(|(row, _)| row.name == Some("f")).unwrap().0;
-            assert!(linked_code_id(
+            let refused = Err(DigestError::At("code_id_of host refused include", f.key));
+            assert_eq!(linked_code_id(
+                &solved, None, &keys, item, root.key, root.text, &[],
+                &mut blaze_hash::HashMap::new_in(heap), alloc,
+            ), refused);
+            assert_eq!(linked_code_id(
                 records, None, &keys, item, root.key, root.text, &[],
                 &mut blaze_hash::HashMap::new_in(heap), alloc,
-            ).is_none());
+            ), refused);
             assert!(records.errors().iter().any(|error| matches!(error,
                 super::source::SourceError::Gap { question: "code_id_of host refused include", key: Some(key) }
                     if *key == f.key
@@ -288,11 +293,15 @@ fn check_linked_identity(par: &impl Par, lib: &'static str, app_text: &'static s
         let missing = Kept { original: Original { last: None, ..original }, ..kept };
         let missing_log = &*frame.alloc(Log::new(&["pkg", "app"], alloc));
         let incomplete = &*frame.alloc(Records::new(&crates, &missing, missing_log, &frame, alloc));
-        assert!(linked_code_id(
+        let reason = items_record::IncompleteReason::MissingFileText;
+        assert_eq!(linked_code_id(
             incomplete, Some(&sources), &keys, item, root.key, root.text, &[],
             &mut blaze_hash::HashMap::new_in(heap), alloc,
-        ).is_none());
-        assert!(!incomplete.errors().is_empty());
+        ), Err(DigestError::Incomplete(reason)));
+        assert!(incomplete.errors().iter().any(|error| matches!(error,
+            super::source::SourceError::Gap { question, key: Some(key) }
+                if *question == reason.message() && *key == solved.krate(0).root
+        )));
         expected
     };
     let before = identity("// empty", "1.0.0");

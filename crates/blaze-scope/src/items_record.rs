@@ -447,6 +447,143 @@ pub(crate) mod plant {
     }
 }
 
+/// Why the crate cannot certify all inputs to `code_id_of`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IncompleteReason {
+    UnsupportedSource,
+    MissingExterns,
+    IncompleteSolve,
+    InvalidAlias,
+    RefusedExpansion(ItemKey),
+    MissingExpansionIdentity(ItemKey),
+    MissingOutline(ItemKey),
+    MissingOutlineItem(ItemKey),
+    MissingRecord,
+    WrongCrateKey,
+    UnreadableName,
+    MissingInventory,
+    InvalidInventory,
+    FileIndexOverflow,
+    MissingFilePath,
+    MissingFileText,
+    UnreadableMacro,
+    MissingMacroSource(ItemKey),
+    UnreadableItem,
+    MissingItemSpan(ItemKey),
+    MissingItemText(ItemKey),
+    UnreadableMemberRange(ItemKey),
+    UnreadableMember(ItemKey),
+    MissingMemberText(ItemKey),
+}
+
+impl IncompleteReason {
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::UnsupportedSource => "code_id_of unsupported names source",
+            Self::MissingExterns => "code_id_of missing extern graph",
+            Self::IncompleteSolve => "code_id_of incomplete solved inventory",
+            Self::InvalidAlias => "code_id_of invalid macro alias",
+            Self::RefusedExpansion(_) => "code_id_of refused expansion",
+            Self::MissingExpansionIdentity(_) => "code_id_of missing expansion identity",
+            Self::MissingOutline(_) => "code_id_of missing outline",
+            Self::MissingOutlineItem(_) => "code_id_of missing outline item",
+            Self::MissingRecord => "code_id_of missing items record",
+            Self::WrongCrateKey => "code_id_of items record has the wrong crate key",
+            Self::UnreadableName => "code_id_of unreadable crate name",
+            Self::MissingInventory => "code_id_of missing recorded code inventory",
+            Self::InvalidInventory => "code_id_of invalid recorded code inventory",
+            Self::FileIndexOverflow => "code_id_of file index overflow",
+            Self::MissingFilePath => "code_id_of missing file path",
+            Self::MissingFileText => "code_id_of missing current file text",
+            Self::UnreadableMacro => "code_id_of unreadable macro row",
+            Self::MissingMacroSource(_) => "code_id_of missing macro source",
+            Self::UnreadableItem => "code_id_of unreadable item row",
+            Self::MissingItemSpan(_) => "code_id_of item has no text span",
+            Self::MissingItemText(_) => "code_id_of unavailable item text",
+            Self::UnreadableMemberRange(_) => "code_id_of unreadable member range",
+            Self::UnreadableMember(_) => "code_id_of unreadable member",
+            Self::MissingMemberText(_) => "code_id_of unavailable generated member text",
+        }
+    }
+
+    /// Preserve the failing row even when its source cannot be recovered.
+    pub const fn item(self) -> Option<ItemKey> {
+        match self {
+            Self::RefusedExpansion(key)
+            | Self::MissingExpansionIdentity(key)
+            | Self::MissingOutline(key)
+            | Self::MissingOutlineItem(key)
+            | Self::MissingMacroSource(key)
+            | Self::MissingItemSpan(key)
+            | Self::MissingItemText(key)
+            | Self::UnreadableMemberRange(key)
+            | Self::UnreadableMember(key)
+            | Self::MissingMemberText(key) => Some(key),
+            Self::UnsupportedSource
+            | Self::MissingExterns
+            | Self::IncompleteSolve
+            | Self::InvalidAlias
+            | Self::MissingRecord
+            | Self::WrongCrateKey
+            | Self::UnreadableName
+            | Self::MissingInventory
+            | Self::InvalidInventory
+            | Self::FileIndexOverflow
+            | Self::MissingFilePath
+            | Self::MissingFileText
+            | Self::UnreadableMacro
+            | Self::UnreadableItem => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeFile<'a> {
+    pub package: &'a str,
+    pub id: ContentId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeBody<'a> {
+    pub owner: ItemKey,
+    pub module: ItemKey,
+    pub key: ItemKey,
+    pub text: &'a str,
+}
+
+/// Complete current input to one crate's code digest, from a solve or a record.
+#[derive(Debug)]
+pub struct CodeUnit<'a> {
+    pub name: &'a str,
+    pub runner: Option<CrateItemKey>,
+    pub prelude: &'a str,
+    pub injected: GuardedVec<'a, (&'a str, CrateItemKey)>,
+    pub deps: GuardedVec<'a, (&'a str, CrateItemKey)>,
+    pub aliases: GuardedVec<'a, (&'a str, &'a str)>,
+    pub expansions: GuardedVec<'a, (ContentId, ContentId)>,
+    pub files: GuardedVec<'a, CodeFile<'a>>,
+    pub macros: GuardedVec<'a, (ItemKey, MacroSrc<'a>)>,
+    pub bodies: GuardedVec<'a, CodeBody<'a>>,
+}
+
+#[derive(Debug)]
+pub enum Inventory<'a> {
+    Complete(CodeUnit<'a>),
+    Unavailable(IncompleteReason),
+}
+
+/// Item calls have already expanded. Their outputs have their own rows,
+/// and their arguments are not deferred calls in the containing body.
+pub fn scans_body(kind: ItemKind) -> bool {
+    match kind {
+        ItemKind::Module | ItemKind::MacroRules | ItemKind::Macro2 | ItemKind::MacroCall | ItemKind::Use => false,
+        ItemKind::Function | ItemKind::Struct | ItemKind::Enum | ItemKind::Union | ItemKind::Trait
+        | ItemKind::Impl | ItemKind::Const | ItemKind::Static | ItemKind::TypeAlias | ItemKind::ExternCrate
+        | ItemKind::Variant | ItemKind::Field | ItemKind::TraitAlias | ItemKind::ExternBlock
+        | ItemKind::Error | ItemKind::Unhandled => true,
+    }
+}
+
 /// Facts needed by `code_id_of` that the finished scopes no longer distinguish.
 /// Edges are by stable crate key. Expansions are paired with their call key in
 /// the same order as the expansion rows. File bytes come from the current FileItems snapshot.
@@ -458,10 +595,73 @@ pub struct CodeInventory<'a, 'b> {
     pub expansions: GuardedVec<'b, (ContentId, ContentId)>,
 }
 
+impl<'n, 'a> CodeInventory<'n, 'a> {
+    /// Attach current source data to the reusable part of the inventory.
+    /// Canonically orders `macros` and `bodies` by key so solved and persisted
+    /// units produce identical traversal order and first-error determinism.
+    pub fn into_unit(
+        self,
+        name: &'n str,
+        runner: Option<CrateItemKey>,
+        files: GuardedVec<'a, CodeFile<'a>>,
+        mut macros: GuardedVec<'a, (ItemKey, MacroSrc<'a>)>,
+        mut bodies: GuardedVec<'a, CodeBody<'a>>,
+    ) -> CodeUnit<'a>
+    where
+        'n: 'a,
+    {
+        macros.sort_unstable_by_key(|&(key, _)| key);
+        bodies.sort_unstable_by_key(|body| (body.owner, body.key != body.owner, body.key));
+        let Self { prelude, injected, deps, aliases, expansions } = self;
+        CodeUnit { name, runner, prelude, injected, deps, aliases, expansions, files, macros, bodies }
+    }
+}
+
 impl<'a> CrateNames<'a> {
+    /// Assemble the same input as a reader of the current item and file records.
+    pub fn code_unit<'b>(&'b self, alloc: Alloc<'b>) -> Inventory<'b>
+    where
+        'a: 'b,
+    {
+        let inventory = match self.code_inventory(alloc) {
+            Ok(inventory) => inventory,
+            Err(reason) => return Inventory::Unavailable(reason),
+        };
+        let mut files = GuardedVec::with_capacity_in(self.files.len(), alloc);
+        for file in self.files.iter() {
+            files.push(CodeFile { package: file.package.as_str(), id: file.id });
+        }
+        let mut macros = GuardedVec::with_capacity_in(self.tables.macros.len(), alloc);
+        for (&key, &definition) in self.tables.macros.iter() {
+            macros.push((key, definition));
+        }
+        let mut bodies = GuardedVec::with_capacity_in(self.tables.texts.len(), alloc);
+        for (item, at) in self.tables.texts.values() {
+            let Some((_, outline)) = self.outline_at(*at) else {
+                return Inventory::Unavailable(IncompleteReason::MissingOutline(item.key));
+            };
+            let Some(row) = outline.items().get(item.item.at()) else {
+                return Inventory::Unavailable(IncompleteReason::MissingOutlineItem(item.key));
+            };
+            if !scans_body(row.detail.kind()) {
+                continue;
+            }
+            let owner = item.key;
+            let module = item.module;
+            bodies.push(CodeBody { owner, module, key: owner, text: item.text });
+            if let Some(members) = self.tables.members.get(&owner) {
+                for member in members.iter().filter(|m| m.written_by.is_some()) {
+                    bodies.push(CodeBody { owner, module, key: member.key, text: member.text });
+                }
+            }
+        }
+        Inventory::Complete(inventory.into_unit(self.name, self.proc_key, files, macros, bodies))
+    }
+
     /// An incomplete solve still answers ordinary item queries, but cannot
     /// certify a code identity. Apply this check before discarding the evidence.
-    pub fn code_inventory<'b>(&self, alloc: Alloc<'b>) -> Option<CodeInventory<'a, 'b>> {
+    fn code_inventory<'b>(&self, alloc: Alloc<'b>) -> Result<CodeInventory<'a, 'b>, IncompleteReason> {
+        use IncompleteReason::{IncompleteSolve, MissingExterns};
         use crate::resolve::{ExpandNote, MadeNote, NamesNote};
         use blaze_surface::{ExternTarget, PathKind, Rename, UseForm};
 
@@ -469,17 +669,18 @@ impl<'a> CrateNames<'a> {
         // Their local extern crates can only name self or these same graph edges.
         // Scan local macro aliases in the current body text at digest time, since
         // a body-only edit can reuse this record.
-        let edges = self.code_externs.as_ref()?;
-        if !self.tree.notes.is_empty() || self.tree.modules.first()?.key != self.root {
-            return None;
+        let edges = self.code_externs.as_ref().ok_or(MissingExterns)?;
+        if !self.tree.notes.is_empty() || self.tree.modules.first().map(|m| m.key) != Some(self.root) {
+            return Err(IncompleteSolve);
         }
         for module in self.tree.modules.iter() {
-            self.files.get(usize::try_from(module.file).ok()?)?;
-            self.decls.get(&module.key)?;
-            self.done.get(&module.key)?;
+            let file = usize::try_from(module.file).map_err(|_| IncompleteSolve)?;
+            self.files.get(file).ok_or(IncompleteSolve)?;
+            self.decls.get(&module.key).ok_or(IncompleteSolve)?;
+            self.done.get(&module.key).ok_or(IncompleteSolve)?;
         }
         for module in self.made.values() {
-            self.outline_at(module.at)?;
+            self.outline_at(module.at).ok_or(IncompleteSolve)?;
         }
         for note in self.notes.iter() {
             match note {
@@ -492,7 +693,7 @@ impl<'a> CrateNames<'a> {
                 | NamesNote::Expand { note: ExpandNote::Diagnostic { .. }, .. } => {}
                 NamesNote::Made { .. } | NamesNote::Expand { .. }
                 | NamesNote::DeclsRecord { .. } | NamesNote::Root(_) | NamesNote::Lower(_)
-                | NamesNote::PreludeImportOutsideRoot { .. } => return None,
+                | NamesNote::PreludeImportOutsideRoot { .. } => return Err(IncompleteSolve),
             }
         }
         let mut aliases = GuardedVec::new_in(alloc);
@@ -507,7 +708,7 @@ impl<'a> CrateNames<'a> {
                     } else {
                         // Bare module roots cannot rename a macro.
                         match import.path.kind {
-                            PathKind::Plain | PathKind::Abs | PathKind::Super(0) => return None,
+                            PathKind::Plain | PathKind::Abs | PathKind::Super(0) => return Err(IncompleteReason::InvalidAlias),
                             PathKind::Crate | PathKind::SelfMod | PathKind::Super(_) | PathKind::DollarCrate(_) => {}
                         }
                     }
@@ -515,7 +716,7 @@ impl<'a> CrateNames<'a> {
             }
             for declaration in decls.extern_crates.iter() {
                 if let ExternTarget::Dep(name) = &declaration.target {
-                    edges.binary_search_by(|dep| dep.0.cmp(*name)).ok()?;
+                    edges.binary_search_by(|dep| dep.0.cmp(*name)).map_err(|_| MissingExterns)?;
                 }
             }
         }
@@ -523,10 +724,12 @@ impl<'a> CrateNames<'a> {
         let mut expansions = GuardedVec::new_in(alloc);
         for (call, expansion) in self.expansions.iter() {
             if expansion.refusal.is_some() {
-                return None;
+                return Err(IncompleteReason::RefusedExpansion(*call));
             }
             if let Some(made) = expansion.made {
-                expansions.push((call.0, crate::expansion_origins::code_identity(made)?));
+                let digest = crate::expansion_origins::code_identity(made)
+                    .ok_or(IncompleteReason::MissingExpansionIdentity(*call))?;
+                expansions.push((call.0, digest));
             }
         }
         expansions.sort_unstable();
@@ -538,7 +741,7 @@ impl<'a> CrateNames<'a> {
                 injected.push((name, key));
             }
         }
-        Some(CodeInventory { prelude: self.implicit.prelude.module(), injected, deps, aliases, expansions })
+        Ok(CodeInventory { prelude: self.implicit.prelude.module(), injected, deps, aliases, expansions })
     }
 }
 
@@ -1452,7 +1655,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     }
     strings.plan(names.name)?;
     let inventory = names.code_inventory(alloc);
-    let code_len = if let Some(code) = &inventory {
+    let code_len = if let Ok(code) = &inventory {
         strings.plan(code.prelude)?;
         for &(name, _) in code.deps.iter() {
             strings.plan(name)?;
@@ -2042,7 +2245,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
     out.extend_from_slice(&names.key.0.0);
     out.extend_from_slice(&names.root.0.0);
     out.extend_from_slice(&names.proc_key.map_or([0u8; 32], |k| k.0.0));
-    if let Some(code) = &inventory {
+    if let Ok(code) = &inventory {
         code.encode(&mut out, &mut strings)?;
     }
     for s in sections.iter() {
@@ -3318,16 +3521,21 @@ impl<'a> ItemsRecord<'a> {
         self.counts[T_FILES]
     }
 
-    /// Read exactly the projection certified by [`CrateNames::code_inventory`].
+    /// Read the reusable portion of [`CrateNames::code_unit`].
     /// Check all counts before allocating, even on the header-only open path.
-    pub fn code_inventory<'b>(&self, alloc: Alloc<'b>) -> Option<CodeInventory<'a, 'b>> {
-        let bytes = self.bytes.get(HEADER..self.offsets[T_FILES])?;
-        let edges = usize::try_from(le32_checked(bytes, 8)?).ok()?;
-        let renames = usize::try_from(le32_checked(bytes, 12)?).ok()?;
-        if bytes.len() != inventory_len(edges, renames, self.expansions())? {
-            return None;
+    pub fn code_inventory_checked<'b>(&self, alloc: Alloc<'b>) -> Result<CodeInventory<'a, 'b>, IncompleteReason> {
+        use IncompleteReason::InvalidInventory;
+        let bytes = self.bytes.get(HEADER..self.offsets[T_FILES]).ok_or(InvalidInventory)?;
+        if bytes.is_empty() {
+            return Err(IncompleteReason::MissingInventory);
         }
-        let name_at = |at| self.str_at("code inventory", le32(bytes, at), le32(bytes, at + 4)).ok();
+        let edges = usize::try_from(le32_checked(bytes, 8).ok_or(InvalidInventory)?).map_err(|_| InvalidInventory)?;
+        let renames = usize::try_from(le32_checked(bytes, 12).ok_or(InvalidInventory)?).map_err(|_| InvalidInventory)?;
+        if bytes.len() != inventory_len(edges, renames, self.expansions()).ok_or(InvalidInventory)? {
+            return Err(InvalidInventory);
+        }
+        let name_at = |at| self.str_at("code inventory", le32(bytes, at), le32(bytes, at + 4))
+            .map_err(|_| InvalidInventory);
         let prelude = name_at(0)?;
         let mut deps = GuardedVec::with_capacity_in(edges, alloc);
         let mut injected = GuardedVec::new_in(alloc);
@@ -3337,7 +3545,7 @@ impl<'a> ItemsRecord<'a> {
             let key = CrateItemKey(id_at(bytes, at + 8));
             let flag = le32(bytes, at + 40);
             if flag > 1 || le32(bytes, at + 44) != 0 {
-                return None;
+                return Err(InvalidInventory);
             }
             deps.push((name, key));
             if flag == 1 {
@@ -3346,7 +3554,7 @@ impl<'a> ItemsRecord<'a> {
             at += 48;
         }
         if prelude.is_empty() || deps.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-            return None;
+            return Err(InvalidInventory);
         }
         let mut aliases = GuardedVec::with_capacity_in(renames, alloc);
         for _ in 0..renames {
@@ -3354,21 +3562,21 @@ impl<'a> ItemsRecord<'a> {
             at += 16;
         }
         if !aliases.is_sorted() {
-            return None;
+            return Err(InvalidInventory);
         }
         let mut expansions = GuardedVec::with_capacity_in(self.expansions(), alloc);
         for i in 0..self.expansions() {
-            let row = self.expansion_at(i)?;
+            let row = self.expansion_at(i).ok_or(InvalidInventory)?;
             if row.id.0 == [0; 32] {
-                return None;
+                return Err(InvalidInventory);
             }
             expansions.push((row.call.0, id_at(bytes, at)));
             at += 32;
         }
         if expansions.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-            return None;
+            return Err(InvalidInventory);
         }
-        Some(CodeInventory { prelude, injected, deps, aliases, expansions })
+        Ok(CodeInventory { prelude, injected, deps, aliases, expansions })
     }
 
     /// File `index` of the crate.
@@ -4559,13 +4767,14 @@ extern "system" { pub fn host_call(); }
         let aligned_bytes = aligned(&bytes, bump);
         let mut record = super::ItemsRecord::open(aligned_bytes, g).expect("open items record");
         let expected = solved[0].names.code_inventory(g).expect("complete solve");
-        let inventory = record.code_inventory(g).expect("complete record");
+        let inventory = record.code_inventory_checked(g).expect("complete record");
         assert!(!expected.expansions.is_empty());
         assert_eq!(inventory.expansions, expected.expansions);
         let mut corrupt = bytes.to_vec();
         corrupt[super::HEADER + 8..super::HEADER + 12].copy_from_slice(&u32::MAX.to_le_bytes());
         let bad = super::ItemsRecord::open(aligned(&corrupt, bump), g).expect("ordinary tables intact");
-        assert!(bad.code_inventory(g).is_none(), "invalid edge count must fail before allocation");
+        assert!(matches!(bad.code_inventory_checked(g), Err(super::IncompleteReason::InvalidInventory)),
+            "invalid edge count must fail before allocation");
         assert_eq!(record.files(), 4, "4 files recorded");
         assert!(record.items() >= 8, "items recorded across files and expansion");
         assert!(matches!(record.enclosing_keys().next(), Some(Err(super::ItemsRecordError::Gone { file: Some(_), .. }))));

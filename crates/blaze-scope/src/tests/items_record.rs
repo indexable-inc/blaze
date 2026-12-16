@@ -21,6 +21,7 @@ use super::entry::{Texts, input};
 use crate::crate_scope::{Ready, resolve_by_records};
 use crate::graph::Sysroot;
 use crate::items_record::plant::{PLANT, Plant};
+use crate::items_record::{IncompleteReason, Inventory};
 use crate::held_bodies_record::{HeldBodiesRecord, HeldBodyRow, HeldBodySource, VerifiedHeldBodies, write as write_held_bodies};
 use crate::items_record::{CurrentFile, ItemsRecord, ItemsRecordError, LoadItems, RecordItems, SelfHead, VerifiedItems, encode};
 use crate::names_record::{NamesRecord, Verified as VerifiedNames, encode as encode_names};
@@ -758,14 +759,21 @@ pub fn run() {
     let names = resolve_crates(&[lib, app], Sysroot::default(), &texts, &BodiesPar, bump).expect("resolve");
     let c = names.krate(1);
     assert!(c.bodies.iter().any(|body| body.src.text.contains("use local::make as inner")));
-    let solved = c.code_inventory(alloc).expect("held bodies are complete");
+    let Inventory::Complete(solved) = c.code_unit(alloc) else { panic!("held bodies are complete") };
+    assert!(solved.bodies.iter().any(|body| body.text.contains("use local::make as inner")));
     assert_eq!(solved.deps.as_slice(), &[("core", lib.key)]);
     assert_eq!(solved.injected, solved.deps);
     // Only the module alias belongs to the reusable items section.
     assert_eq!(solved.aliases.as_slice(), &[("make", "outer")]);
     let bytes = encode(c, alloc).expect("encode");
     let record = ItemsRecord::open(aligned(&bytes, bump), alloc).expect("open");
-    let read = record.code_inventory(alloc).expect("record inventory");
+    let read = record.code_inventory_checked(alloc).expect("record inventory");
+    assert_eq!(record.name().expect("crate name"), solved.name);
+    assert_eq!(record.proc_key(), solved.runner);
+    assert_eq!(record.files(), solved.files.len());
+    assert_eq!(record.macros(), solved.macros.len());
+    assert_eq!(record.file_surface(0).expect("file row").expect("root file").path.as_str(), solved.files[0].package);
+    assert_eq!(solved.files[0].id, c.files[0].id);
     assert_eq!(read.prelude, solved.prelude);
     assert_eq!(read.deps, solved.deps);
     assert_eq!(read.injected, solved.injected);
@@ -777,10 +785,10 @@ pub fn run() {
     let texts = Texts(&[&[("/lib/lib.rs", LIB)], &[("/missing/lib.rs", "pub fn run() {}")]]);
     let names = resolve_crates(&[lib, missing], Sysroot::default(), &texts, &BodiesPar, bump).expect("resolve");
     let c = names.krate(1);
-    assert!(c.code_inventory(alloc).is_none());
+    assert!(matches!(c.code_unit(alloc), Inventory::Unavailable(IncompleteReason::MissingExterns)));
     let bytes = encode(c, alloc).expect("ordinary item queries remain available");
     let record = ItemsRecord::open(aligned(&bytes, bump), alloc).expect("open");
-    assert!(record.code_inventory(alloc).is_none());
+    assert!(matches!(record.code_inventory_checked(alloc), Err(IncompleteReason::MissingInventory)));
 }
 
 #[test]
@@ -827,9 +835,16 @@ write_body!();
         let Some(file) = c.files.get(index as usize) else { return Ok(None) };
         CurrentFile::from_outline(index, file.text, &file.outline, bump).map(Some)
     }).expect("open ItemsRecord");
-    let inventory = c.code_inventory(alloc).expect("held file and expansion bodies");
+    let Inventory::Complete(inventory) = c.code_unit(alloc) else { panic!("held file and expansion bodies") };
     assert!(!inventory.expansions.is_empty());
-    assert_eq!(items_rec.code_inventory(alloc).expect("record inventory").expansions, inventory.expansions);
+    assert!(inventory.bodies.iter().any(|body| body.text.contains("from_expansion")));
+    assert!(inventory.macros.iter().any(|(_, definition)| definition.name == "write_body"));
+    assert_eq!(items_rec.macros(), inventory.macros.len());
+    for i in 0..items_rec.macros() {
+        let row = items_rec.macro_at(i).expect("macro row").expect("in bounds");
+        assert!(inventory.macros.iter().any(|(key, definition)| *key == row.key && definition.name == row.name));
+    }
+    assert_eq!(items_rec.code_inventory_checked(alloc).expect("record inventory").expansions, inventory.expansions);
     let hb_bytes = write_held_bodies(c, alloc).expect("write BZHB v2");
     let hb_aligned = aligned(&hb_bytes, bump);
     let hb_rec = HeldBodiesRecord::open(VerifiedHeldBodies::check(hb_aligned).expect("check BZHB v2"));
