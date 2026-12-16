@@ -3,7 +3,7 @@
 //!
 //! Replaces the legacy `u32`-disassembling passes of `mach_a64.rs` with provably sound, typed
 //! passes operating directly over [`super::mfunc::MFunc`] (zero `u32` disassembly):
-//! - Works identically on pre-RA SSA functions (`func.is_ssa == true`, `VReg`s) and post-RA
+//! - Handles pre-RA SSA functions (`func.is_ssa == true`, `VReg`s) and post-RA
 //!   physical functions (`func.is_ssa == false`, `PReg`s).
 //! - Never mutates or deletes instructions carrying [`MInstFlags::PINNED`],
 //!   [`MInstFlags::VOLATILE`], or non-empty `note_idx` chains.
@@ -25,8 +25,8 @@
 //!    elimination & store-to-load forwarding (including post-RA `[SP, #off]` spill slots and `Mov`
 //!    alias tracking) with exact same-base non-overlapping alias checks and conservative
 //!    invalidation on other-base stores, `SP` writes, barriers, calls, `RawWord`s, and volatiles.
-//! 3. [`mopt_pair_ldp_stp_and_post_index`]: intra-MBB `Ldp`/`Stp` pairing within a 12-instruction
-//!    sliding window and zero-offset `Ldr`/`Str`/`Ldp`/`Stp` + `AddImm`/`SubImm` post-index fusion.
+//! 3. Forwarding-aware post-RA `Ldp`/`Stp` pairing across up to 12 intervening
+//!    instructions and zero-offset `Ldr`/`Str`/`Ldp`/`Stp` + `AddImm`/`SubImm` post-index fusion.
 //! 4. [`mopt_branch_opt`]: bounded empty-trampoline branch threading (`<= 16` hops), conditional
 //!    branch inversion over trailing `B` (including across empty/pass-through fallthrough chains),
 //!    fallthrough `B` elision, unreachable empty/trampoline block pruning, post-RA identical
@@ -49,9 +49,6 @@ use super::mra::{visit_op_defs, visit_op_uses};
 
 /// Sliding window bound for Pass 1 intra-MBB peepholes and copy propagation (Rule 18).
 const PEEPHOLE_WINDOW: usize = 24;
-
-/// Sliding window bound for Pass 3 `Ldp`/`Stp` pairing (Rule 18).
-const PAIR_WINDOW: usize = 12;
 
 /// Sliding window bound for Pass 3 post-index writeback fusion (Rule 18).
 const POST_IDX_WINDOW: usize = 64;
@@ -127,12 +124,12 @@ const MAX_BACKEDGE_SPLIT_INSTS: usize = 3;
 // -----------------------------------------------------------------------------
 
 #[inline]
-fn op_at(func: &MFunc<'_>, idx: usize) -> MOp {
+pub(super) fn op_at(func: &MFunc<'_>, idx: usize) -> MOp {
     func.ops.get(idx).copied().unwrap_or(MOp::Nop)
 }
 
 #[inline]
-fn flags_at(func: &MFunc<'_>, idx: usize) -> MInstFlags {
+pub(super) fn flags_at(func: &MFunc<'_>, idx: usize) -> MInstFlags {
     func.flags.get(idx).copied().unwrap_or(MInstFlags::NONE)
 }
 
@@ -166,7 +163,7 @@ fn block_range(func: &MFunc<'_>, blk: MBlock) -> (usize, usize) {
 
 /// Nonempty block at layout position `bi`, with bounds clipped by `block_range`.
 #[inline]
-fn ordered_block_range(func: &MFunc<'_>, bi: usize) -> Option<(MBlock, usize, usize)> {
+pub(super) fn ordered_block_range(func: &MFunc<'_>, bi: usize) -> Option<(MBlock, usize, usize)> {
     let &blk = func.block_order.get(bi)?;
     let (start, end) = block_range(func, blk);
     (start < end).then_some((blk, start, end))
@@ -245,7 +242,14 @@ pub fn optimize_mfunc<'a>(func: &mut MFunc<'a>, alloc: Alloc<'a>) -> MOptStats {
     }
 
     // Pass 3: Intra-MBB `Ldp`/`Stp` pairing and zero-offset post-index writeback fusion.
-    mopt_pair_ldp_stp_and_post_index(func, alloc, &mut stats);
+    // Wait for physical destinations and spill stores. Pair before writeback changes addresses.
+    if !func.is_ssa {
+        super::pair_accesses::pair_accesses(func, &mut stats);
+        if stats.pairs_formed != 0 {
+            compact_nops(func, alloc);
+        }
+    }
+    mopt_fuse_post_index(func, &mut stats);
     compact_nops(func, alloc);
 
     // Pass 4: Trampoline threading, conditional branch inversion, fallthrough `B` elision,
@@ -289,14 +293,14 @@ fn is_volatile_inst(func: &MFunc<'_>, idx: usize) -> bool {
 
 /// True iff instruction `idx` must not be deleted or mutated (`PINNED`, `VOLATILE`, or noted).
 #[inline]
-fn is_protected(func: &MFunc<'_>, idx: usize) -> bool {
+pub(super) fn is_protected(func: &MFunc<'_>, idx: usize) -> bool {
     let fl = flags_at(func, idx);
     fl.contains(MInstFlags::PINNED) || fl.contains(MInstFlags::VOLATILE) || note_at(func, idx) != NO_NOTE
 }
 
 /// Replaces a non-protected instruction at `idx` with a clean removable `MOp::Nop`.
 #[inline]
-fn mark_deleted(func: &mut MFunc<'_>, idx: usize) {
+pub(super) fn mark_deleted(func: &mut MFunc<'_>, idx: usize) {
     if idx < func.ops.len() {
         set(&mut func.ops, idx, MOp::Nop);
         set(&mut func.flags, idx, MInstFlags::NONE);
@@ -354,7 +358,7 @@ const fn raw_mask_hits_reg(gpr_mask: u32, fp_mask: u32, reg: MReg) -> bool {
 }
 
 /// Add implicit clobbers to the allocator's explicit register definitions.
-fn inst_defines_reg(func: &MFunc<'_>, idx: usize, reg: MReg) -> bool {
+pub(super) fn inst_defines_reg(func: &MFunc<'_>, idx: usize, reg: MReg) -> bool {
     if !is_trackable_reg(reg) {
         return false;
     }
@@ -412,7 +416,7 @@ fn addr_uses_reg(addr: AddrMode, reg: MReg) -> bool {
 }
 
 #[inline]
-fn inst_touches_reg(func: &MFunc<'_>, idx: usize, reg: MReg) -> bool {
+pub(super) fn inst_touches_reg(func: &MFunc<'_>, idx: usize, reg: MReg) -> bool {
     inst_defines_reg(func, idx, reg) || inst_uses_reg(func, idx, reg)
 }
 
@@ -3387,7 +3391,7 @@ impl LoadSlot {
 }
 
 #[inline]
-fn byte_ranges_overlap(off_a: i32, bytes_a: u32, off_b: i32, bytes_b: u32) -> bool {
+pub(super) fn byte_ranges_overlap(off_a: i32, bytes_a: u32, off_b: i32, bytes_b: u32) -> bool {
     let a0 = i64::from(off_a);
     let a1 = a0 + i64::from(bytes_a);
     let b0 = i64::from(off_b);
@@ -3608,12 +3612,12 @@ fn mopt_redundant_loads(func: &mut MFunc<'_>, stats: &mut MOptStats) {
 // -----------------------------------------------------------------------------
 
 #[inline]
-const fn is_pairable_size(size: MemSize) -> bool {
+pub(super) const fn is_pairable_size(size: MemSize) -> bool {
     matches!(size, MemSize::W32 | MemSize::X64 | MemSize::S32 | MemSize::D64 | MemSize::Q128)
 }
 
 #[inline]
-fn legal_pair_offset(off: i32, size: MemSize) -> Option<i16> {
+pub(super) fn legal_pair_offset(off: i32, size: MemSize) -> Option<i16> {
     if !is_pairable_size(size) {
         return None;
     }
@@ -3626,192 +3630,6 @@ fn legal_pair_offset(off: i32, size: MemSize) -> Option<i16> {
         return None;
     }
     i16::try_from(off).ok()
-}
-
-/// True if instruction `k` may alias a memory access at `(base, off, bytes)` as a write (or also
-/// as a read when `check_reads` is `true`, used when reordering a store).
-fn inst_may_alias_mem(
-    func: &MFunc<'_>,
-    k: usize,
-    base: MReg,
-    off: i32,
-    bytes: u32,
-    check_reads: bool,
-) -> bool {
-    if is_volatile_inst(func, k) || is_call_or_mem_barrier(func, k) {
-        return true;
-    }
-    let op = op_at(func, k);
-    if matches!(op, MOp::RawWord { .. } | MOp::ParallelCopy { .. }) || is_control_or_call(&op) {
-        return true;
-    }
-    let fl = flags_at(func, k);
-    if fl.contains(MInstFlags::MAY_TRAP) {
-        return true;
-    }
-    if !check_reads && matches!(op, MOp::Ldr { .. } | MOp::Ldp { .. }) {
-        return false;
-    }
-    if let MOp::Str { addr: AddrMode::BaseOff { base: b, off: at_off }, size, .. }
-        | MOp::Ldr { addr: AddrMode::BaseOff { base: b, off: at_off }, size, .. } = op
-    {
-        b != base || byte_ranges_overlap(at_off, size.byte_size(), off, bytes)
-    } else if let MOp::Stp { base: b, off: at_off, size, post_idx: false, pre_idx: false, .. }
-        | MOp::Ldp { base: b, off: at_off, size, post_idx: false, pre_idx: false, .. } = op
-    {
-        b != base
-            || byte_ranges_overlap(i32::from(at_off), size.byte_size().saturating_mul(2), off, bytes)
-    } else {
-        matches!(op, MOp::Str { .. } | MOp::Stp { .. } | MOp::Ldr { .. } | MOp::Ldp { .. })
-            || fl.contains(MInstFlags::MEM_WRITE)
-            || (check_reads && fl.contains(MInstFlags::MEM_READ))
-    }
-}
-
-/// Pass 3: pairs nearby non-aliasing `Ldr`/`Str` ops into `Ldp`/`Stp` (window `<= 12`), then
-/// fuses zero-offset `Ldr`/`Str`/`Ldp`/`Stp` + `AddImm`/`SubImm` into `PostIdx` writeback.
-fn mopt_pair_ldp_stp_and_post_index<'a>(
-    func: &mut MFunc<'a>,
-    alloc: Alloc<'a>,
-    stats: &mut MOptStats,
-) {
-    let pairs_before = stats.pairs_formed;
-    mopt_pair_ldp_stp(func, stats);
-    if stats.pairs_formed > pairs_before {
-        compact_nops(func, alloc);
-    }
-    mopt_fuse_post_index(func, stats);
-}
-
-#[derive(Clone, Copy)]
-struct PairAccess {
-    reg: MReg,
-    base: MReg,
-    off: i32,
-    size: MemSize,
-    store: bool,
-}
-
-impl PairAccess {
-    fn decode(op: MOp) -> Option<Self> {
-        if let MOp::Ldr { dst, addr: AddrMode::BaseOff { base, off }, size, signed: false } = op {
-            Some(Self { reg: dst, base, off, size, store: false })
-        } else if let MOp::Str { src, addr: AddrMode::BaseOff { base, off }, size } = op {
-            Some(Self { reg: src, base, off, size, store: true })
-        } else {
-            None
-        }
-    }
-
-    fn pair(self, other: Self) -> Option<MOp> {
-        if self.store != other.store || self.base != other.base || self.size != other.size
-            || (!self.store && self.reg == other.reg)
-        {
-            return None;
-        }
-        let elem = i32::try_from(self.size.byte_size()).unwrap_or(8);
-        let (low, high) = if self.off.checked_add(elem) == Some(other.off) {
-            (self, other)
-        } else if other.off.checked_add(elem) == Some(self.off) {
-            (other, self)
-        } else {
-            return None;
-        };
-        let off = legal_pair_offset(low.off, self.size)?;
-        let base = self.base;
-        let size = self.size;
-        Some(if self.store {
-            MOp::Stp {
-                src0: low.reg, src1: high.reg, base, off, size, post_idx: false, pre_idx: false,
-            }
-        } else {
-            MOp::Ldp {
-                dst0: low.reg, dst1: high.reg, base, off, size, post_idx: false, pre_idx: false,
-            }
-        })
-    }
-
-    fn can_cross(self, func: &MFunc<'_>, k: usize) -> bool {
-        let conflict = if self.store {
-            inst_defines_reg(func, k, self.reg)
-        } else {
-            inst_touches_reg(func, k, self.reg)
-        };
-        !conflict
-            && !inst_may_alias_mem(func, k, self.base, self.off, self.size.byte_size(), self.store)
-    }
-}
-
-fn mopt_pair_ldp_stp(func: &mut MFunc<'_>, stats: &mut MOptStats) {
-    for bi in 0..func.block_order.len() {
-        let Some((_, start, end)) = ordered_block_range(func, bi) else {
-            continue;
-        };
-        for i in start..end {
-            if is_protected(func, i) || is_volatile_inst(func, i) {
-                continue;
-            }
-            let Some(first) = PairAccess::decode(op_at(func, i)) else {
-                continue;
-            };
-            // Only the first load must preserve the base for the second access.
-            if !is_pairable_size(first.size) || (!first.store && first.reg == first.base) {
-                continue;
-            }
-            let scan_end = end.min(i.saturating_add(PAIR_WINDOW));
-            for j in (i + 1)..scan_end {
-                let op_j = op_at(func, j);
-                if matches!(op_j, MOp::Nop) {
-                    continue;
-                }
-                if !is_protected(func, j) && !is_volatile_inst(func, j)
-                    && let Some(second) = PairAccess::decode(op_j)
-                    && let Some(pair) = first.pair(second)
-                {
-                    let mut can_sink = true;
-                    let mut can_hoist = true;
-                    for k in (i + 1)..j {
-                        if matches!(op_at(func, k), MOp::Nop) {
-                            continue;
-                        }
-                        if inst_defines_reg(func, k, first.base) {
-                            can_sink = false;
-                            can_hoist = false;
-                            break;
-                        }
-                        can_sink &= first.can_cross(func, k);
-                        can_hoist &= second.can_cross(func, k);
-                    }
-                    if can_sink || can_hoist {
-                        // Prefer sinking stores and hoisting loads when both are legal.
-                        let sink = can_sink && (first.store || !can_hoist);
-                        let flags = if first.store {
-                            MInstFlags::MEM_WRITE
-                        } else {
-                            MInstFlags::MEM_READ
-                        };
-                        if sink {
-                            mark_deleted(func, i);
-                        }
-                        let target = if sink { j } else { i };
-                        set(&mut func.ops, target, pair);
-                        set(&mut func.flags, target, flags);
-                        if !sink {
-                            mark_deleted(func, j);
-                        }
-                        stats.pairs_formed = stats.pairs_formed.saturating_add(1);
-                        break;
-                    }
-                }
-                if inst_defines_reg(func, j, first.base)
-                    || is_control_or_call(&op_j)
-                    || is_call_or_mem_barrier(func, j)
-                {
-                    break;
-                }
-            }
-        }
-    }
 }
 
 fn post_index_step(op: MOp, base: MReg) -> Option<i32> {
