@@ -24,8 +24,8 @@ use crate::portable::{PNode, PTy};
 /// One projection of a captured place (`Checked::capture_projs`, kind 0 to 2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureProj {
-    /// `*` of a reference or raw pointer, or of a `Box` (the type before it says which:
-    /// [`EnvField::ty_before`]).
+    /// `*` of a reference (including `&out`), raw pointer or `Box`. The type before
+    /// the projection says which ([`EnvField::ty_before`]).
     Deref,
     /// Field `field` of variant `variant` (0 for a struct, a tuple or a closure).
     Field { variant: u32, field: u32 },
@@ -56,17 +56,29 @@ impl EnvField {
         self.len == 0
     }
 
+    // Validate the entire run, even for a prefix query. Otherwise a truncated
+    // place could still claim a use of its parent in cover.
+    fn in_bounds(&self, ck: &Checked<'_>) -> bool {
+        self.start.checked_add(self.len).is_some_and(|end| end as usize <= ck.capture_projs.len())
+    }
+
     /// Projection `i` of the place and the type it yields.
     pub fn proj(&self, ck: &Checked<'_>, i: u32) -> Option<(CaptureProj, PTy)> {
-        if i >= self.len {
+        if i >= self.len || !self.in_bounds(ck) {
             return None;
         }
-        ck.capture_proj(self.start + i)
+        ck.capture_proj(self.start.checked_add(i)?)
     }
 
     /// The type before projection `i` (the binding's for 0).
     pub fn ty_before(&self, ck: &Checked<'_>, i: u32) -> Option<PTy> {
-        if i == 0 { ck.local_ty.get(self.base.ix()).copied() } else { self.proj(ck, i - 1).map(|p| p.1) }
+        if i > 0 {
+            return self.proj(ck, i - 1).map(|p| p.1);
+        }
+        if !self.in_bounds(ck) {
+            return None;
+        }
+        ck.local_ty.get(self.base.ix()).copied()
     }
 
     /// The captured place's own type (the binding's for a whole one).
@@ -74,13 +86,13 @@ impl EnvField {
         self.ty_before(ck, self.len)
     }
 
-    /// Whether projection `i` is a `Box`'s dereference (a dereference of other than a
-    /// reference or a raw pointer: the analysis keeps no other overloaded one).
+    /// Only `Box` survives capture analysis as an overloaded ADT dereference.
     pub fn derefs_box(&self, ck: &Checked<'_>, i: u32) -> Option<bool> {
         match self.proj(ck, i)?.0 {
             CaptureProj::Deref => {
                 let before = self.ty_before(ck, i)?;
-                Some(!matches!(ck.types.view().node(before).ok()?, PNode::Ref(..) | PNode::Ptr(..)))
+                let Ok(ty) = ck.types.view().node(before) else { return None };
+                Some(matches!(ty, PNode::Adt(..)))
             }
             CaptureProj::Field { .. } | CaptureProj::Index => Some(false),
         }
@@ -127,6 +139,15 @@ pub struct EnvFields<'c, 'a> {
 impl Iterator for EnvFields<'_, '_> {
     type Item = EnvField;
 
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let n = self.places.len() + self.whole.len();
+        (n, Some(n))
+    }
+
+    fn count(self) -> usize {
+        self.len()
+    }
+
     fn next(&mut self) -> Option<EnvField> {
         let ck = self.ck;
         if let Some(i) = self.places.next() {
@@ -144,6 +165,8 @@ impl Iterator for EnvFields<'_, '_> {
         Some(EnvField { base: caps.column::<1>()[i], start: 0, len: 0, how: caps.column::<2>()[i], stored: None })
     }
 }
+
+impl ExactSizeIterator for EnvFields<'_, '_> {}
 
 impl<'a> Checked<'a> {
     /// Closure analysis sorts whole bindings by (owner, binding). Projecting a
@@ -310,16 +333,17 @@ fn field_of(ck: &Checked<'_>, e: ExprId) -> Option<(u32, u32)> {
 fn apply_rows(ck: &Checked<'_>, x: ExprId, n: u32, path: &mut UsePath) -> Result<bool, PathError> {
     let tys = ck.types.view();
     let mut before = *ck.expr_ty.get(x.ix()).ok_or(PathError::Malformed(x))?;
-    for (k, r) in rows_of(ck, x).enumerate() {
-        if k as u32 >= n {
-            break;
-        }
+    let rows = rows_of(ck, x);
+    if n != u32::MAX && n as usize > rows.len() {
+        return Err(PathError::Malformed(x));
+    }
+    for r in rows.take(n as usize) {
         let target = ck.adjusts.column::<2>()[r];
         match ck.adjusts.column::<1>()[r] {
             AdjustKind::Deref { overloaded: None } => {
                 let source = tys.node(before).map_err(|_| PathError::Malformed(x))?;
                 let dest = tys.node(target).map_err(|_| PathError::Malformed(x))?;
-                if matches!(source, PNode::Ref(..) | PNode::Ptr(..)) {
+                if matches!(source, PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..)) {
                     path.push(Step::Deref)?;
                 } else if !matches!((source, dest), (PNode::Array(..), PNode::Slice(_))) {
                     // The slice step of an array keeps the same place, unsized.
@@ -367,7 +391,13 @@ pub fn use_path(body: &BodyView<'_>, ck: &Checked<'_>, e: ExprId, adjusted: u32)
         chain[n] = x;
         n += 1;
         let expr = *body.exprs.get(x.ix()).ok_or(PathError::Malformed(x))?;
+        if x.ix() >= ck.expr_ty.len() {
+            return Err(PathError::Malformed(x));
+        }
         if let Expr::Local(p) = expr {
+            if p.ix() >= body.pats.len() || p.ix() >= ck.local_ty.len() {
+                return Err(PathError::Malformed(x));
+            }
             break p;
         }
         let (Expr::Paren(base) | Expr::Field { base, .. } | Expr::TupleField { base, .. }
@@ -394,6 +424,9 @@ pub fn use_path(body: &BodyView<'_>, ck: &Checked<'_>, e: ExprId, adjusted: u32)
                     path.push(Step::Deref)?;
                 }
             } else if let Expr::Index { index, .. } = expr {
+                if index.ix() >= body.exprs.len() {
+                    return Err(PathError::Malformed(index));
+                }
                 if !index_is_builtin(ck, child, index)? {
                     return Ok(None);
                 }
@@ -442,9 +475,20 @@ fn same(s: Step, p: CaptureProj) -> bool {
 /// Which of `fields` (one environment's, in order) holds the place `path`.
 pub fn cover(ck: &Checked<'_>, fields: &[EnvField], path: &UsePath) -> Cover {
     let steps = path.steps();
+    // Whole bindings are emitted in binding order. Seek directly on repeated
+    // hits, but keep the full walk for first-use place order and caller-built
+    // slices that do not have the producer's ordering guarantee.
+    if fields.first().is_some_and(|f| f.stored.is_none()) {
+        let j = fields.partition_point(|f| f.base < path.root);
+        if let Some(f) = fields.get(j) {
+            if f.base == path.root && f.stored.is_none() && f.is_whole() && f.in_bounds(ck) {
+                return if steps.is_empty() { Cover::Exact(j) } else { Cover::Under { j, taken: 0 } };
+            }
+        }
+    }
     let mut above = false;
     for (j, f) in fields.iter().enumerate() {
-        if f.base != path.root {
+        if f.base != path.root || !f.in_bounds(ck) {
             continue;
         }
         let n = f.len as usize;

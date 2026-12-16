@@ -392,6 +392,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         (TyView::Ref(..), TyView::Ref(..))
                         | (TyView::OutRef(..), TyView::OutRef(..))
                         | (TyView::Dynamic(..), TyView::Dynamic(..))
+                        | (TyView::ExTrait(..), TyView::ExTrait(..))
+                        | (TyView::ExProj { .. }, TyView::ExProj { .. })
                     ) {
                         return Ok(None);
                     }
@@ -871,8 +873,18 @@ fn primitive_mismatch_preserves_row_error_and_nested_rows_bind_children() {
     let right = arena.tys.node_at(rhs.0).unwrap().as_ty().unwrap();
     let lhs = Ty(arena.tys.reference(var, left, blaze_ty::Mutability::Not).node().bits());
     let rhs = Ty(arena.tys.reference(param, right, blaze_ty::Mutability::Not).node().bits());
+    let lifetime = Ty(arena.next_region_var().node().bits());
+    let left_args = m.mk_list(&[lifetime, lhs]).unwrap();
+    let right_args = m.mk_list(&[Ty(param.node().bits()), rhs]).unwrap();
+    let left_pred = m.mk(TyView::ExTrait(ItemKey(7), left_args)).unwrap();
+    let right_pred = m.mk(TyView::ExTrait(ItemKey(7), right_args)).unwrap();
+    let left_rows = m.mk_list(&[left_pred]).unwrap();
+    let right_rows = m.mk_list(&[right_pred]).unwrap();
+    let left_obj = m.mk(TyView::Dynamic(left_rows)).unwrap();
+    let right_obj = m.mk(TyView::Dynamic(right_rows)).unwrap();
     m.required_row_lacks.push((tail, y, cause));
-    assert_eq!(m.unify_at(lhs, rhs, cause), Ok(false));
+    assert_eq!(m.unify_at(left_obj, right_obj, cause), Ok(false));
+    assert!(!m.ty.same_region_header(left_pred, right_pred));
     assert!(!m.ty.same_region_header(lhs, rhs));
     assert_eq!(m.last_row_error, Some((DiagCode::RowLacksViolated, y)));
     assert_eq!(m.unify_at(boolean, byte, cause), Ok(false));
@@ -882,7 +894,8 @@ fn primitive_mismatch_preserves_row_error_and_nested_rows_bind_children() {
     assert_eq!(m.ty.shallow_resolve(tail), tail);
 
     m.required_row_lacks.clear();
-    assert_eq!(m.unify_at(lhs, rhs, cause), Ok(true));
+    assert_eq!(m.unify_at(left_obj, right_obj, cause), Ok(true));
+    assert!(m.ty.same_region_header(left_pred, right_pred));
     assert!(m.ty.same_region_header(lhs, rhs));
     assert_eq!(m.last_row_error, None);
     assert_eq!(m.ty.shallow_resolve(field), boolean);

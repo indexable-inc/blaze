@@ -95,7 +95,7 @@ pub enum OutFlowOp {
     FinishSlice { expr: ExprId, param: OutParamId, expected_len: u32 },
     /// Reads or borrows the value behind `param`; requires `InitState::Init`.
     Read { expr: ExprId, param: OutParamId },
-    /// Moves the value out of `param` (`Init` -> `MovedOut`).
+    /// Moves a single sized value out of `param` (`Init` -> `MovedOut`).
     MoveOut { expr: ExprId, param: OutParamId },
     /// Explicitly drops an initialized or partially initialized `param` back to `Uninit`.
     DropInPlace { expr: ExprId, param: OutParamId },
@@ -306,6 +306,52 @@ fn find_param_index(
     Err(OutInitDiagnostic::UnknownParam { expr, param: target })
 }
 
+// The field layout belongs to the parameter, even across branches or after a full mask
+// normalizes to Init. A read carries only an index, so it constrains later counts too.
+#[derive(Default)]
+struct FieldShape {
+    count: Option<u8>,
+    min_count: u8,
+    piecewise_count: Option<u8>,
+}
+
+impl FieldShape {
+    fn observe(&mut self, field: u8, count: Option<u8>) -> bool {
+        if field >= MAX_TRACKED_FIELDS {
+            return false;
+        }
+        self.min_count = self.min_count.max(field + 1);
+        if let Some(n) = count {
+            if n > MAX_TRACKED_FIELDS || self.count.is_some_and(|old| old != n) {
+                return false;
+            }
+            self.count = Some(n);
+        }
+        self.count.is_none_or(|n| self.min_count <= n)
+    }
+}
+
+impl OutParam {
+    // Unlike field writes, these read/move transitions in blaze-ty only see the state.
+    // Init alone cannot establish that the target has fields or can be moved by value.
+    fn single_access<T>(
+        self,
+        expr: ExprId,
+        access: impl FnOnce() -> Result<T, OutRefError>,
+    ) -> Result<T, OutInitDiagnostic> {
+        let result = match self.ty {
+            OutRefTy::Single(_) => access(),
+            OutRefTy::Slice(_) => Err(OutRefError::ReadBeforeInit),
+        };
+        result.map_err(|error| OutInitDiagnostic::Violation {
+            expr,
+            param: self.id,
+            name: self.name,
+            error,
+        })
+    }
+}
+
 fn validate_block(
     blocks: &[OutFlowBlock<'_>],
     block: OutBlockId,
@@ -352,11 +398,25 @@ fn record_unwind_plans(
     states: &[InitState],
     expr: ExprId,
     out: &mut Vec<UnwindSitePlan, Alloc<'_>>,
-) {
+) -> Result<(), OutInitDiagnostic> {
     for (param, &state) in params.iter().zip(states.iter()) {
+        // Check raw states before for_state normalizes masks or asserts target compatibility.
+        if matches!(
+            (param.ty, state),
+            (OutRefTy::Slice(_), InitState::PartialFields(_) | InitState::MovedOut)
+                | (OutRefTy::Single(_), InitState::PartialSlice { .. })
+        ) {
+            return Err(OutInitDiagnostic::Violation {
+                expr,
+                param: param.id,
+                name: param.name,
+                error: OutRefError::NotInitializedOnExit,
+            });
+        }
         let plan = UnwindDropPlan::for_state(param.ty, state);
         out.push(UnwindSitePlan { expr, param: param.id, plan });
     }
+    Ok(())
 }
 
 /// Verifies definite initialization of all `&out T` and `&out [T]` parameters in `body`.
@@ -383,10 +443,10 @@ pub fn check_out_ref_flow<'a>(
     let _ = validate_block(body.blocks, body.entry)?;
 
     let mut states: Vec<InitState, Alloc<'a>> = Vec::with_capacity_in(param_count, alloc);
-    let mut piecewise_counts: Vec<Option<u8>, Alloc<'a>> = Vec::with_capacity_in(param_count, alloc);
+    let mut fields: Vec<FieldShape, Alloc<'a>> = Vec::with_capacity_in(param_count, alloc);
     for p in body.params {
         states.push(p.ty.entry_state());
-        piecewise_counts.push(None);
+        fields.push(FieldShape::default());
     }
     let mut saved_states: Vec<InitState, Alloc<'a>> =
         Vec::with_capacity_in(param_count.saturating_mul(4), alloc);
@@ -458,27 +518,8 @@ pub fn check_out_ref_flow<'a>(
                         *slot = next;
                         frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
                     }
-                    OutFlowOp::WriteField { expr, param, field, field_count } => {
-                        let ix = find_param_index(body.params, expr, param)?;
-                        let (Some(param_info), Some(slot)) =
-                            (body.params.get(ix), states.get_mut(ix))
-                        else {
-                            return Err(OutInitDiagnostic::UnknownParam { expr, param });
-                        };
-                        let next = transition_write_field(param_info.ty, *slot, field, field_count)
-                            .map_err(|error| OutInitDiagnostic::Violation {
-                                expr,
-                                param,
-                                name: param_info.name,
-                                error,
-                            })?;
-                        *slot = next;
-                        if let Some(pw) = piecewise_counts.get_mut(ix) {
-                            *pw = Some(field_count);
-                        }
-                        frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
-                    }
-                    OutFlowOp::AssignField { expr, param, field, field_count } => {
+                    OutFlowOp::WriteField { expr, param, field, field_count }
+                    | OutFlowOp::AssignField { expr, param, field, field_count } => {
                         let ix = find_param_index(body.params, expr, param)?;
                         let (Some(param_info), Some(slot)) =
                             (body.params.get(ix), states.get_mut(ix))
@@ -486,16 +527,22 @@ pub fn check_out_ref_flow<'a>(
                             return Err(OutInitDiagnostic::UnknownParam { expr, param });
                         };
                         let was_init = matches!(slot.normalize(), InitState::Init);
-                        let next = transition_assign_field(param_info.ty, *slot, field, field_count)
-                            .map_err(|error| OutInitDiagnostic::Violation {
-                                expr,
-                                param,
-                                name: param_info.name,
-                                error,
-                            })?;
+                        let next = if !fields[ix].observe(field, Some(field_count)) {
+                            Err(OutRefError::DoubleInitWithoutDrop)
+                        } else if matches!(op, OutFlowOp::WriteField { .. }) {
+                            transition_write_field(param_info.ty, *slot, field, field_count)
+                        } else {
+                            transition_assign_field(param_info.ty, *slot, field, field_count)
+                        }
+                        .map_err(|error| OutInitDiagnostic::Violation {
+                            expr,
+                            param,
+                            name: param_info.name,
+                            error,
+                        })?;
                         *slot = next;
                         if !was_init {
-                            piecewise_counts[ix] = Some(field_count);
+                            fields[ix].piecewise_count = Some(field_count);
                         }
                         frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
                     }
@@ -506,13 +553,11 @@ pub fn check_out_ref_flow<'a>(
                         else {
                             return Err(OutInitDiagnostic::UnknownParam { expr, param });
                         };
-                        check_read_field(state, field).map_err(|error| {
-                            OutInitDiagnostic::Violation {
-                                expr,
-                                param,
-                                name: param_info.name,
-                                error,
+                        param_info.single_access(expr, || {
+                            if !fields[ix].observe(field, None) {
+                                return Err(OutRefError::ReadBeforeInit);
                             }
+                            check_read_field(state, field)
                         })?;
                         frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
                     }
@@ -523,14 +568,12 @@ pub fn check_out_ref_flow<'a>(
                         else {
                             return Err(OutInitDiagnostic::UnknownParam { expr, param });
                         };
-                        let next = transition_move_out_field(*slot, field, field_count)
-                            .map_err(|error| OutInitDiagnostic::Violation {
-                                expr,
-                                param,
-                                name: param_info.name,
-                                error,
-                            })?;
-                        *slot = next;
+                        *slot = param_info.single_access(expr, || {
+                            if !fields[ix].observe(field, Some(field_count)) {
+                                return Err(OutRefError::ReadBeforeInit);
+                            }
+                            transition_move_out_field(*slot, field, field_count)
+                        })?;
                         frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
                     }
                     OutFlowOp::WriteSlicePrefix { expr, param, count } => {
@@ -589,15 +632,7 @@ pub fn check_out_ref_flow<'a>(
                         else {
                             return Err(OutInitDiagnostic::UnknownParam { expr, param });
                         };
-                        let next = transition_move_out(*slot).map_err(|error| {
-                            OutInitDiagnostic::Violation {
-                                expr,
-                                param,
-                                name: param_info.name,
-                                error,
-                            }
-                        })?;
-                        *slot = next;
+                        *slot = param_info.single_access(expr, || transition_move_out(*slot))?;
                         frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
                     }
                     OutFlowOp::DropInPlace { expr, param } => {
@@ -752,11 +787,11 @@ pub fn check_out_ref_flow<'a>(
                         live = false;
                     }
                     OutFlowOp::UnwindEdge { expr } => {
-                        record_unwind_plans(body.params, states.as_slice(), expr, &mut unwind_plans);
+                        record_unwind_plans(body.params, states.as_slice(), expr, &mut unwind_plans)?;
                         frames.push(FlowFrame::RunBlock { block, pc: pc + 1 });
                     }
                     OutFlowOp::DivergeUnwind { expr } => {
-                        record_unwind_plans(body.params, states.as_slice(), expr, &mut unwind_plans);
+                        record_unwind_plans(body.params, states.as_slice(), expr, &mut unwind_plans)?;
                         live = false;
                     }
                 }
@@ -906,7 +941,7 @@ pub fn check_out_ref_flow<'a>(
     let mut placements: Vec<(OutParamId, PlacementProof), Alloc<'a>> =
         Vec::with_capacity_in(param_count, alloc);
     for (ix, param) in body.params.iter().enumerate() {
-        let proof = match piecewise_counts.get(ix).copied().flatten().and_then(FieldInitMask::all) {
+        let proof = match fields[ix].piecewise_count.and_then(FieldInitMask::all) {
             Some(full_mask) if param.ty.is_single() => {
                 PlacementProof::certify_piecewise(param.ty, full_mask)
             }
@@ -1931,6 +1966,147 @@ mod tests {
                 error: OutRefError::NotInitializedOnExit,
             })
         );
+    }
+
+    #[test]
+    fn initialized_slice_rejects_fields_and_moves_at_the_operation_before_unwind() {
+        let h = heap();
+        let param = OutParamId(3);
+        let name = Name::of("buf");
+        let params = [OutParam { id: param, name, ty: OutRefTy::Slice(Ty::uint(UintTy::U32)) }];
+        let expr = ExprId(2);
+        let read = OutRefError::ReadBeforeInit;
+        let write = OutRefError::DoubleInitWithoutDrop;
+        for (op, error) in [
+            (OutFlowOp::WriteField { expr, param, field: 0, field_count: 2 }, write),
+            (OutFlowOp::AssignField { expr, param, field: 0, field_count: 2 }, write),
+            (OutFlowOp::ReadField { expr, param, field: 0 }, read),
+            // A one-field move used to manufacture MovedOut, two fields a partial mask.
+            (OutFlowOp::MoveOutField { expr, param, field: 0, field_count: 1 }, read),
+            (OutFlowOp::MoveOutField { expr, param, field: 0, field_count: 2 }, read),
+            (OutFlowOp::MoveOut { expr, param }, read),
+        ] {
+            let ops = [
+                OutFlowOp::WriteFull { expr: ExprId(1), param },
+                op,
+                OutFlowOp::UnwindEdge { expr: ExprId(3) },
+                OutFlowOp::DivergeUnwind { expr: ExprId(4) },
+            ];
+            let body = OutFlowBody {
+                params: &params,
+                blocks: &[OutFlowBlock { ops: &ops }],
+                entry: OutBlockId(0),
+                exit_expr: ExprId(5),
+            };
+            assert_eq!(
+                check_out_ref_flow(&body, h.alloc()).err(),
+                Some(OutInitDiagnostic::Violation { expr, param, name, error }),
+            );
+        }
+    }
+
+    #[test]
+    fn normalized_init_preserves_field_bounds_for_reads_and_unwind() {
+        let h = heap();
+        let param = OutParamId(0);
+        let name = Name::of("pair");
+        let params = [OutParam { id: param, name, ty: OutRefTy::Single(Ty::uint(UintTy::U32)) }];
+        let expr = ExprId(3);
+        for op in [
+            OutFlowOp::ReadField { expr, param, field: 2 },
+            // A smaller mask loses a live field. A larger mask drops a nonexistent one.
+            OutFlowOp::MoveOutField { expr, param, field: 0, field_count: 1 },
+            OutFlowOp::MoveOutField { expr, param, field: 0, field_count: 3 },
+        ] {
+            let ops = [
+                OutFlowOp::WriteField { expr: ExprId(1), param, field: 0, field_count: 2 },
+                OutFlowOp::WriteField { expr: ExprId(2), param, field: 1, field_count: 2 },
+                op,
+                OutFlowOp::DivergeUnwind { expr: ExprId(4) },
+            ];
+            let body = OutFlowBody {
+                params: &params,
+                blocks: &[OutFlowBlock { ops: &ops }],
+                entry: OutBlockId(0),
+                exit_expr: ExprId(5),
+            };
+            assert_eq!(
+                check_out_ref_flow(&body, h.alloc()).err(),
+                Some(OutInitDiagnostic::Violation {
+                    expr, param, name, error: OutRefError::ReadBeforeInit,
+                }),
+            );
+        }
+    }
+
+    #[test]
+    fn slice_fill_and_single_moves_keep_their_own_cleanup_plans() {
+        let h = heap();
+        let buf = OutParamId(0);
+        let pair = OutParamId(1);
+        let elem_ty = Ty::uint(UintTy::U32);
+        let params = [
+            OutParam { id: buf, name: Name::of("buf"), ty: OutRefTy::Slice(elem_ty) },
+            OutParam { id: pair, name: Name::of("pair"), ty: OutRefTy::Single(elem_ty) },
+        ];
+        let ops = [
+            OutFlowOp::Assign { expr: ExprId(1), param: buf },
+            OutFlowOp::Read { expr: ExprId(2), param: buf },
+            OutFlowOp::WriteFull { expr: ExprId(3), param: pair },
+            OutFlowOp::MoveOutField { expr: ExprId(4), param: pair, field: 0, field_count: 2 },
+            OutFlowOp::UnwindEdge { expr: ExprId(5) },
+            OutFlowOp::AssignField { expr: ExprId(6), param: pair, field: 0, field_count: 2 },
+            OutFlowOp::MoveOut { expr: ExprId(7), param: pair },
+            OutFlowOp::DropInPlace { expr: ExprId(8), param: buf },
+            OutFlowOp::DivergeUnwind { expr: ExprId(9) },
+        ];
+        let body = OutFlowBody {
+            params: &params,
+            blocks: &[OutFlowBlock { ops: &ops }],
+            entry: OutBlockId(0),
+            exit_expr: ExprId(10),
+        };
+        let proof = check_out_ref_flow(&body, h.alloc()).unwrap();
+        let mask = super::FieldInitMask::empty(2).unwrap().set_field(1).unwrap();
+        assert_eq!(
+            proof.unwind_plans(),
+            &[
+                UnwindSitePlan {
+                    expr: ExprId(5), param: buf, plan: UnwindDropPlan::DropWholeSlice { elem_ty },
+                },
+                UnwindSitePlan {
+                    expr: ExprId(5), param: pair, plan: UnwindDropPlan::DropFields { elem_ty, mask },
+                },
+                UnwindSitePlan { expr: ExprId(9), param: buf, plan: UnwindDropPlan::None },
+                UnwindSitePlan { expr: ExprId(9), param: pair, plan: UnwindDropPlan::None },
+            ],
+        );
+    }
+
+    #[test]
+    fn unwind_rejects_mismatched_states_before_normalization() {
+        use super::{FieldInitMask, InitState};
+
+        let h = heap();
+        let mut plans = blaze_own::Vec::new_in(h.alloc());
+        let elem = Ty::uint(UintTy::U32);
+        let param = OutParamId(0);
+        let name = Name::of("dst");
+        let expr = ExprId(1);
+        for (ty, state) in [
+            (OutRefTy::Slice(elem), InitState::PartialFields(FieldInitMask::all(2).unwrap())),
+            (OutRefTy::Slice(elem), InitState::MovedOut),
+            (OutRefTy::Single(elem), InitState::PartialSlice { initialized_prefix: 0 }),
+        ] {
+            let params = [OutParam { id: param, name, ty }];
+            assert_eq!(
+                super::record_unwind_plans(&params, &[state], expr, &mut plans),
+                Err(OutInitDiagnostic::Violation {
+                    expr, param, name, error: OutRefError::NotInitializedOnExit,
+                }),
+            );
+            assert!(plans.is_empty());
+        }
     }
 
     #[test]

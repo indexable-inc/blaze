@@ -69,7 +69,7 @@ pub enum Rule {
     /// The impl `Cand::d` (normalizes_to.rs `consider_impl_candidate`); stage 1 reads the impl's
     /// fresh arguments from `Cand::b` (a tuple of them).
     Impl,
-    /// The `dyn` self type's projection bound at this index of its list
+    /// The `dyn` self type's projection bound at this index of its list, `Cand::d` its trait
     /// (normalizes_to.rs `probe_and_consider_object_bound_candidate`).
     Object(u32),
     /// The alias is rigid (normalizes_to.rs `instantiate_normalizes_to_as_rigid`, the
@@ -143,6 +143,33 @@ fn projection_signature(a: AssocDef, kind: AliasKind, arity: u32) -> Result<(Def
         return Err(malformed());
     }
     Ok((trait_, a.parent_generics))
+}
+
+/// The type/const arities in facts omit the object's lifetime arguments.
+/// Only a complete lifetime prefix witnessed by the principal can extend
+/// the trait part of a projection. The item's own arity is unchanged.
+pub(crate) fn object_parent_generics<T: Tys, F: Facts>(
+    cx: &Cx<'_, '_, T, F>, a: AssocDef, args: List,
+) -> u32 {
+    let parent = a.parent_generics;
+    let Some(arity) = parent.checked_add(a.own_generics) else { return parent };
+    if parent == 0 || args.len <= arity {
+        return parent;
+    }
+    let TyKind::Dynamic(preds, _) = cx.kind(cx.arg(args, 0)) else { return parent };
+    if preds.len == 0 {
+        return parent;
+    }
+    let TyKind::ExTrait(d, witness) = cx.kind(cx.arg(preds, 0)) else { return parent };
+    let extra = args.len - arity;
+    if a.trait_ != Some(d) || witness.len != parent - 1 + extra
+        || !(0..extra).all(|i| crate::term::is_region(cx.kind(cx.arg(witness, i)))
+            && crate::term::is_region(cx.kind(cx.arg(args, i + 1))))
+        || (extra < witness.len && crate::term::is_region(cx.kind(cx.arg(witness, extra))))
+    {
+        return parent;
+    }
+    parent + extra
 }
 
 /// The variable kind of an alias's value.
@@ -313,6 +340,7 @@ fn assemble_normalizes_to<T: Tys, F: Facts>(
             assoc.own_generics = args.len - assoc.parent_generics;
         }
     }
+    assoc.parent_generics = object_parent_generics(cx, assoc, args);
     let (trait_, tgen) = projection_signature(assoc, kind, args.len)?;
     if stage == 0 {
         let targs = prefix(cx, args, tgen)?;
@@ -375,7 +403,7 @@ fn assemble_normalizes_to<T: Tys, F: Facts>(
         Via::ParamEnv | Via::AliasBound => {
             // An assumption for another Self or GAT argument can fail probing.
             // Only successful env candidates take precedence at merge time.
-            push_object_bounds(cx, self_ty, item, out);
+            push_object_bounds(cx, self_ty, trait_, item, out);
             out.push(cand(Source::Builtin(BuiltinSource::Misc), Rule::Rigid, self_ty));
             if gat_args_unconstrained(cx, args, tgen) {
                 out.push(cand(Source::Builtin(BuiltinSource::Misc), Rule::GatAmbiguous, self_ty));
@@ -415,7 +443,7 @@ fn assemble_normalizes_to<T: Tys, F: Facts>(
                     }
                 }
             }
-            push_object_bounds(cx, self_ty, item, out);
+            push_object_bounds(cx, self_ty, trait_, item, out);
         }
     }
     Ok(AStep::Done)
@@ -431,11 +459,13 @@ fn gat_args_unconstrained<T: Tys, F: Facts>(cx: &Cx<'_, '_, T, F>, args: List, t
 /// The projection bounds of a `dyn` self type for `item` (assembly/mod.rs
 /// `assemble_object_bound_candidates`, the bounds written on the object type; supertrait
 /// elaboration is not done here).
-fn push_object_bounds<T: Tys, F: Facts>(cx: &Cx<'_, '_, T, F>, self_ty: Ty, item: Def, out: &mut Vec<Cand, Alloc<'_>>) {
+fn push_object_bounds<T: Tys, F: Facts>(
+    cx: &Cx<'_, '_, T, F>, self_ty: Ty, trait_: Def, item: Def, out: &mut Vec<Cand, Alloc<'_>>,
+) {
     let TyKind::Dynamic(l, _) = cx.kind(self_ty) else { return };
     for i in 0..l.len {
         if matches!(cx.kind(cx.arg(l, i)), TyKind::ExProj(d, ..) if d == item) {
-            out.push(cand(Source::Builtin(BuiltinSource::Object), Rule::Object(i), self_ty));
+            out.push(Cand { d: trait_, ..cand(Source::Builtin(BuiltinSource::Object), Rule::Object(i), self_ty) });
         }
     }
 }
@@ -884,7 +914,9 @@ fn eq_revealing<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, term: Ty, alias: Ty
                 }
                 break;
             }
-            if !same_head(ka, kb) {
+            if !same_head(ka, kb)
+                || (matches!(ka, TyKind::FnPtr(..)) && cx.tys.fn_binder(a) != cx.tys.fn_binder(b))
+            {
                 return Ok(false);
             }
             // Shared subtrees can occur exponentially often in the unfolding.
@@ -1073,11 +1105,31 @@ fn step_object<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, i: 
     }
     let TyKind::ExProj(_, eargs, et) = cx.kind(cx.arg(l, i)) else { return Ok(Step::No) };
     let Some((_, _, _, gargs)) = alias_parts(cx, alias) else { return Err(malformed()) };
-    if eargs.len.checked_add(1) != Some(gargs.len) {
+    let Some(start) = crate::builtin::object_args_start(&*cx.tys, gargs, eargs, 0) else {
         return Ok(Step::No);
+    };
+    // A query with no explicit lifetime slots refers to this principal's
+    // instantiation. A binding for another lifetime cannot supply its value.
+    if let TyKind::ExTrait(d, principal) = cx.kind(cx.arg(l, 0)) {
+        if d == cand.d {
+            let mut inherited = 0;
+            for j in 0..principal.len {
+                let slot = cx.arg(principal, j);
+                if !crate::term::is_region(cx.kind(slot)) {
+                    break;
+                }
+                inherited += 1;
+                if j >= eargs.len || !cx.eq(slot, cx.arg(eargs, j))? {
+                    return Ok(Step::No);
+                }
+            }
+            if start != 0 && start != inherited {
+                return Ok(Step::No);
+            }
+        }
     }
-    for j in 0..eargs.len {
-        let (x, y) = (cx.arg(gargs, j + 1), cx.arg(eargs, j));
+    for j in start..eargs.len {
+        let (x, y) = (cx.arg(gargs, j - start + 1), cx.arg(eargs, j));
         if !cx.eq(x, y)? {
             return Ok(Step::No);
         }
@@ -1093,7 +1145,9 @@ fn step_object<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, i: 
 fn step_impl<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, stage: u8) -> Result<Step, Stop> {
     let (alias, term) = nt_goal(cx)?;
     let Some((_, _, item, args)) = alias_parts(cx, alias) else { return Err(malformed()) };
-    let (trait_, tgen) = projection_item(cx, item)?;
+    let assoc = cx.assoc(item)?;
+    let Some(trait_) = assoc.trait_ else { return Err(malformed()) };
+    let tgen = object_parent_generics(cx, assoc, args);
     let h = cx.impl_header(cand.d)?.for_trait(trait_)?;
     if stage == 0 {
         // "We have to ignore negative impls when projecting"; a reservation impl is absent

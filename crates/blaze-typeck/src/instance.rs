@@ -318,6 +318,7 @@ impl RegionWalk<'_, '_> {
         node: PNode,
         in_const: bool,
         depth: u32,
+        values: &mut Vec<Ty, Alloc<'_>>,
     ) -> Result<blaze_ty::Region, CheckError> {
         if self.budget == 0 {
             return Err(CheckError::Limit(Limit::RegionWalk { node: self.root, steps: MOST_REGION_STEPS, depth: MAX_DEPTH }));
@@ -340,10 +341,22 @@ impl RegionWalk<'_, '_> {
         if matches!(node, PNode::FnPtr(..) | PNode::Dynamic(_)) {
             self.path.enter(depth);
         }
+        if matches!(node, PNode::ExTrait(..) | PNode::ExProj { .. }) {
+            // Same prefix and binder depth as FactCache::ty_regions_iter.
+            for &slot in slots {
+                let r = self.resolve(cx, slot, depth + 1)?;
+                values.push(Ty(r.node().bits()));
+            }
+            return Ok(blaze_ty::Region::ERASED);
+        }
         if !matches!(node, PNode::Ref(..) | PNode::OutRef(_) | PNode::Dynamic(_)) {
             return Ok(blaze_ty::Region::ERASED);
         }
         let &[r] = slots else { return Err(self.malformed(RegionColumnWhy::Unbalanced)) };
+        self.resolve(cx, r, depth)
+    }
+
+    fn resolve(&mut self, cx: &mut InferCtxIn<'_, '_>, r: Region, depth: u32) -> Result<blaze_ty::Region, CheckError> {
         Ok(match r {
             Region::Static => blaze_ty::Region::STATIC,
             Region::Late { binder: 0, var } if self.binders > 0 && var < self.binders => match self.universe {
@@ -506,6 +519,7 @@ fn import_iter<S: ClosureSource>(
         }
         let d = cur_d + 1;
         let node = types.node(cur_t)?;
+        let val_base = values.len();
         let r = match regions.as_deref_mut() {
             Some(walk) => {
                 // Like regions::kids, skip the entire const subtree of a
@@ -517,7 +531,7 @@ fn import_iter<S: ClosureSource>(
                         in_const.then_some(cur_d)
                     });
                 }
-                walk.visit(cx, cur_t, node, const_depth.is_some(), binder_depth)?
+                walk.visit(cx, cur_t, node, const_depth.is_some(), binder_depth, &mut values)?
             }
             None => blaze_ty::Region::ERASED,
         };
@@ -592,7 +606,7 @@ fn import_iter<S: ClosureSource>(
                     frames.push(Frame {
                         kind: Kind::ExProj { trait_, name },
                         depth: d,
-                        val_base: values.len(),
+                        val_base,
                         list: Some((args, 1)),
                         extra: Some(term),
                     });
@@ -601,7 +615,7 @@ fn import_iter<S: ClosureSource>(
                     frames.push(Frame {
                         kind: Kind::ExProj { trait_, name },
                         depth: d,
-                        val_base: values.len(),
+                        val_base,
                         list: None,
                         extra: None,
                     });
@@ -635,12 +649,14 @@ fn import_iter<S: ClosureSource>(
                 let items = types.list(l)?;
                 if let Some(&first) = items.first() {
                     binder_depth += u32::from(matches!(kind, Kind::FnPtr(_) | Kind::ExTrait(_)));
-                    frames.push(Frame { kind, depth: d, val_base: values.len(), list: Some((l, 1)), extra: None });
+                    frames.push(Frame { kind, depth: d, val_base, list: Some((l, 1)), extra: None });
                     cur_t = first;
                     cur_d = d;
                     continue;
                 }
-                finish(cx, src, kind, &[], d)?
+                let value = finish(cx, src, kind, &values[val_base..], d)?;
+                values.truncate(val_base);
+                value
             }
         };
         let mut val = val;
@@ -1596,6 +1612,61 @@ mod tests {
         assert_ne!(other, header);
         assert!(!cx.unify(header, rigid)?);
         assert!(!cx.unify(other, rigid)?);
+        Ok(())
+    }
+
+    #[test]
+    fn existential_lifetimes_survive_instance_import_and_view_rebuilds() -> Result<(), CheckError> {
+        use crate::ids::Name;
+
+        struct Object;
+        impl Arity for Object {
+            fn adt_lifetimes(&self, _: ItemKey) -> Count { Count::NotKnown }
+            fn trait_lifetimes(&self, _: ItemKey) -> Count { Count::Known(1) }
+            fn opaque_captures(&self, _: ItemKey) -> Count { Count::NotKnown }
+            fn alias_lifetimes(&self, _: ItemKey, _: Name) -> Count { Count::Known(2) }
+        }
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut t = PortableTys::new_in(alloc);
+        let scalar = t.intern(PNode::Bool)?;
+        let trait_ = ItemKey(7);
+        let principal = t.intern(PNode::ExTrait(trait_, List::EMPTY))?;
+        let projection = t.intern(PNode::ExProj { trait_, name: Name(1), args: List::EMPTY, term: scalar })?;
+        let preds = t.intern_list(&[principal, projection])?;
+        let object = t.intern(PNode::Dynamic(preds))?;
+        let mut cx = InferCtx::post_analysis_in(alloc);
+        let mut read = |r, gat| import_with_regions(
+            &mut cx, t.view(), object, &[], &[Region::Static, r, r, gat], &Object, 0, None,
+            &mut BinderPath::new(0, alloc), None,
+        );
+        let local = Region::Late { binder: 0, var: 0 };
+        let a = read(local, Region::Param(0))?;
+        let b = read(Region::Static, Region::Param(0))?;
+        let c = read(local, Region::Param(1))?;
+        assert!(!cx.unify(a, b)?);
+        assert!(!cx.unify(a, c)?);
+        let TyView::Dynamic(rows) = cx.view(a) else { panic!("missing object") };
+        let first = cx.list_get(rows, 0);
+        let second = cx.list_get(rows, 1);
+        let TyView::ExTrait(_, args) = cx.view(first) else { panic!("missing principal") };
+        assert_eq!(cx.list_len(args), 0);
+        let TyView::ExProj { name, args_term, .. } = cx.view(second) else { panic!("missing projection") };
+        assert_eq!(cx.list_len(args_term), 1);
+        assert_eq!(cx.view(cx.list_get(args_term, 0)), TyView::Bool);
+        for row in [first, second] {
+            let view = cx.view(row);
+            assert_eq!(cx.mk(view)?, row);
+        }
+        let ch = cx.mk(TyView::Char)?;
+        let args_term = cx.mk_list(&[ch])?;
+        let rebuilt = cx.rebuild_view(second, TyView::ExProj { trait_, name, args_term })?;
+        assert!(cx.same_region_header(second, rebuilt));
+        let TyView::Dynamic(other) = cx.view(c) else { panic!("missing object") };
+        assert!(!cx.same_region_header(cx.list_get(other, 1), rebuilt));
+        let TyView::ExProj { args_term, .. } = cx.view(rebuilt) else { panic!("missing projection") };
+        assert_eq!(cx.list_get(args_term, 0), ch);
+        assert_eq!(cx.take_malformed(), None);
         Ok(())
     }
 

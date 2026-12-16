@@ -693,7 +693,8 @@ mod predicate_regressions {
         let mut tys = TestTys::new();
         let n = tys.mk(TyKind::ConstParam(0)).expect("N");
         let m = tys.mk(TyKind::ConstParam(1)).expect("M");
-        let placeholder = tys.mk(TyKind::Placeholder(1, 0)).expect("placeholder");
+        let placeholder = tys.mk(TyKind::Placeholder(1, crate::term::CONST_SLOT)).expect("const placeholder");
+        let ordinary = tys.mk(TyKind::Placeholder(1, 0)).expect("type placeholder");
         let size = tys.mk(TyKind::Uint(UintTy::Usize)).expect("usize");
         let boolean = tys.mk(TyKind::Bool).expect("bool");
         let typed = |ct, ty| Clause { pred: Pred::ConstArgHasType { ct, ty }, bound: 0 };
@@ -702,11 +703,14 @@ mod predicate_regressions {
         check(&mut tys, &facts, &[], goal, stall);
         check(&mut tys, &facts, &[typed(m, size)], goal, stall);
         check(&mut tys, &facts, &[], typed(placeholder, size), stall);
+        check(&mut tys, &facts, &[], typed(ordinary, size), Answer::No);
         check(&mut tys, &facts, &[goal], goal, Answer::Yes);
         check(&mut tys, &facts, &[typed(n, boolean)], goal, Answer::No);
         check(&mut tys, &facts, &[goal, typed(n, boolean)], goal, stall);
         let evaluatable = |t| Clause { pred: Pred::ConstEvaluatable(t), bound: 0 };
         check(&mut tys, &facts, &[], evaluatable(boolean), Answer::No);
+        check(&mut tys, &facts, &[], evaluatable(ordinary), Answer::No);
+        check(&mut tys, &facts, &[], evaluatable(placeholder), stall);
         check(&mut tys, &facts, &[], evaluatable(n), Answer::Yes);
     }
 

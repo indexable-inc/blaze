@@ -8,15 +8,20 @@ use std::vec::Vec;
 use blaze_own::{Alloc, Vec as OVec};
 
 use crate::error::{Limit, SolveError};
-use crate::term::{Children, Flags, List, Markers, Rigid, Ty, TyKind, Var, VarKind, children, is_region};
-use crate::tys::{Relate, Tys};
+use crate::term::{Children, Def, Flags, List, Markers, Rigid, Ty, TyKind, Var, VarKind, children, is_const, is_region};
+use crate::tys::{FnBinder, Relate, Tys};
 
 /// The arena.
 pub struct TestTys {
     nodes: Vec<TyKind>,
     flags: Vec<Flags>,
+    // Number of enclosing binders required to close the term. A bound
+    // variable at depth u32::MAX still needs one more binder than its depth.
+    outer: Vec<u64>,
     markers: Vec<Markers>,
-    map: HashMap<TyKind, Ty>,
+    map: HashMap<(TyKind, FnBinder, Option<Def>), Ty>,
+    scopes: Vec<Option<Def>>,
+    binders: Vec<FnBinder>,
     lists: Vec<Ty>,
     list_map: HashMap<Vec<Ty>, List>,
     /// Per variable: its kind and its value (`Ty::NONE` while unbound).
@@ -44,14 +49,49 @@ impl TestTys {
         TestTys {
             nodes: Vec::new(),
             flags: Vec::new(),
+            outer: Vec::new(),
             markers: Vec::new(),
             map: HashMap::new(),
+            binders: Vec::new(),
+            scopes: Vec::new(),
             lists: Vec::new(),
             list_map: HashMap::new(),
             vars: Vec::new(),
             log: Vec::new(),
             work: Vec::new(),
         }
+    }
+
+    fn intern(&mut self, k: TyKind, binder: FnBinder, scope: Option<Def>) -> Result<Ty, SolveError> {
+        if let Some(&t) = self.map.get(&(k, binder, scope)) {
+            return Ok(t);
+        }
+        if self.nodes.len() >= MAX_NODES {
+            return Err(SolveError::Limit(Limit::Arena));
+        }
+        let mut f = Self::own_flags(k);
+        let mut outer = 0u64;
+        self.each_child(k, |c| {
+            f = f.union(self.flags[c.0 as usize]);
+            outer = outer.max(self.outer[c.0 as usize]);
+        });
+        if let TyKind::Bound(d, _) | TyKind::ReBound(d, _) = k {
+            outer = u64::from(d) + 1;
+        } else {
+            outer = outer.saturating_sub(u64::from(crate::fold::child_depth(k, 0)));
+        }
+        if outer == 0 {
+            f.0 &= !Flags::HAS_BOUND;
+        }
+        let t = Ty(self.nodes.len() as u32);
+        self.nodes.push(k);
+        self.flags.push(f);
+        self.outer.push(outer);
+        self.markers.push(Markers::default());
+        self.binders.push(binder);
+        self.scopes.push(scope);
+        self.map.insert((k, binder, scope), t);
+        Ok(t)
     }
 
     fn own_flags(k: TyKind) -> Flags {
@@ -180,7 +220,7 @@ impl TestTys {
             | TyKind::ReStatic | TyKind::ReErased | TyKind::ReParam(_) | TyKind::ReBound(..)
             | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_) | TyKind::ExAuto(_) => k,
         };
-        self.mk(k2)
+        self.intern(k2, self.fn_binder(t), self.scopes[t.0 as usize])
     }
 }
 
@@ -244,20 +284,26 @@ impl Tys for TestTys {
     }
 
     fn mk(&mut self, k: TyKind) -> Result<Ty, SolveError> {
-        if let Some(&t) = self.map.get(&k) {
-            return Ok(t);
-        }
-        if self.nodes.len() >= MAX_NODES {
+        self.intern(k, FnBinder::default(), None)
+    }
+
+    fn region_param(&self, t: Ty, index: u32) -> (Option<Def>, u32) {
+        (self.scopes[t.0 as usize], index)
+    }
+
+    fn mk_region_param(&mut self, scope: Option<Def>, index: u32) -> Result<Ty, SolveError> {
+        self.intern(TyKind::ReParam(index), FnBinder::default(), scope)
+    }
+
+    fn fn_binder(&self, ptr: Ty) -> FnBinder {
+        self.binders[ptr.0 as usize]
+    }
+
+    fn mk_fn_ptr(&mut self, io: List, h: crate::term::FnPtrHeader, binder: FnBinder) -> Result<Ty, SolveError> {
+        if binder.bound_vars > 0x7ff || binder.effects.is_some_and(|bits| bits > 0x3ff) {
             return Err(SolveError::Limit(Limit::Arena));
         }
-        let mut f = Self::own_flags(k);
-        self.each_child(k, |c| f = f.union(self.flags[c.0 as usize]));
-        let t = Ty(self.nodes.len() as u32);
-        self.nodes.push(k);
-        self.flags.push(f);
-        self.markers.push(Markers::default());
-        self.map.insert(k, t);
-        Ok(t)
+        self.intern(TyKind::FnPtr(io, h), binder, None)
     }
 
     fn mk_list(&mut self, items: &[Ty]) -> Result<List, SolveError> {
@@ -324,13 +370,6 @@ impl Tys for TestTys {
             let (kx, ky) = (self.nodes[x.0 as usize], self.nodes[y.0 as usize]);
             // Check sorts before deferring aliases or binding a general type slot.
             // Error remains a recovery term of every sort.
-            let is_const = |k| matches!(
-                k,
-                TyKind::Infer(Var { kind: VarKind::Const, .. })
-                    | TyKind::ConstParam(_)
-                    | TyKind::ConstValue(..)
-                    | TyKind::Alias(_, crate::term::AliasKind::Const, ..)
-            );
             if kx != TyKind::Error && ky != TyKind::Error
                 && (is_region(kx) != is_region(ky) || is_const(kx) != is_const(ky))
             {
@@ -338,10 +377,17 @@ impl Tys for TestTys {
                 return Ok(false);
             }
             if is_region(kx) || is_region(ky) {
-                // Erased and parametric regions impose no equality, even on fresh slots.
-                let rigid = |k| matches!(k, TyKind::RePlaceholder(..) | TyKind::ReStatic);
+                if matches!(kx, TyKind::ReErased | TyKind::Error) || matches!(ky, TyKind::ReErased | TyKind::Error) {
+                    continue;
+                }
+                // Bound regions compare by depth and slot and cannot escape into a free variable.
+                if matches!(kx, TyKind::ReBound(..)) || matches!(ky, TyKind::ReBound(..)) {
+                    fail(self, deferred);
+                    return Ok(false);
+                }
+                let rigid = |k| matches!(k, TyKind::RePlaceholder(..) | TyKind::ReStatic | TyKind::ReParam(_));
                 let slot = |k| matches!(k, TyKind::Infer(Var { kind: VarKind::Region, .. }));
-                if rigid(kx) && rigid(ky) && kx != ky {
+                if rigid(kx) && rigid(ky) {
                     fail(self, deferred);
                     return Ok(false);
                 }
@@ -361,15 +407,17 @@ impl Tys for TestTys {
             if !var && (matches!(kx, TyKind::Error) || matches!(ky, TyKind::Error)) {
                 continue;
             }
-            if how == Relate::Lazy {
-                if matches!(kx, TyKind::Alias(Rigid::No, ..)) {
-                    deferred.push((x, y));
-                    continue;
-                }
-                if matches!(ky, TyKind::Alias(Rigid::No, ..)) {
-                    deferred.push((y, x));
-                    continue;
-                }
+            // A binding or deferred goal leaves the current binder. Its
+            // terms must be closed even when the bound slot is nested.
+            let left_alias = matches!(kx, TyKind::Alias(Rigid::No, ..));
+            let lazy = how == Relate::Lazy && (left_alias || matches!(ky, TyKind::Alias(Rigid::No, ..)));
+            if (var || lazy) && (self.flags(x).has(Flags::HAS_BOUND) || self.flags(y).has(Flags::HAS_BOUND)) {
+                fail(self, deferred);
+                return Ok(false);
+            }
+            if lazy {
+                deferred.push(if left_alias { (x, y) } else { (y, x) });
+                continue;
             }
             match (self.var_of(x), self.var_of(y)) {
                 (Some(v), Some(w)) => {
@@ -400,7 +448,7 @@ impl Tys for TestTys {
                     self.bind(v, other);
                 }
                 (None, None) => {
-                    if !same_head(kx, ky) {
+                    if !same_head(kx, ky) || self.fn_binder(x) != self.fn_binder(y) {
                         fail(self, deferred);
                         return Ok(false);
                     }
@@ -446,6 +494,30 @@ impl Tys for TestTys {
     fn var_count(&self) -> u32 {
         self.vars.len() as u32
     }
+}
+
+#[cfg(test)]
+#[test]
+fn binder_local_terms_cannot_escape_via_bindings_or_deferred_aliases() {
+    use crate::term::{AliasKind, FnPtrHeader, Mutbl};
+    let mut t = TestTys::new();
+    let var = t.fresh(VarKind::Ty).unwrap();
+    let r = t.mk(TyKind::ReBound(0, 0)).unwrap();
+    let ty = t.mk(TyKind::Bool).unwrap();
+    let open = t.mk(TyKind::Ref(r, ty, Mutbl::Not)).unwrap();
+    let mut ptr = |arg| {
+        let io = t.mk_list(&[arg, ty]).unwrap();
+        t.mk_fn_ptr(io, FnPtrHeader::RUST, FnBinder { bound_vars: 1, effects: None }).unwrap()
+    };
+    let left = ptr(var);
+    let right = ptr(open);
+    let mut deferred = OVec::new_in(blaze_own::testing::heap().alloc());
+    assert!(!t.unify(left, right, Relate::Structural, &mut deferred).unwrap());
+    assert_eq!(t.shallow_resolve(var), var);
+    let alias = t.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, Def(1), List::EMPTY)).unwrap();
+    assert!(!t.unify(alias, open, Relate::Lazy, &mut deferred).unwrap());
+    assert!(deferred.is_empty());
+    assert!(t.unify(var, right, Relate::Structural, &mut deferred).unwrap());
 }
 
 #[cfg(test)]

@@ -353,7 +353,7 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
         if n > crate::canon::MAX_VARS {
             return Err(Stop::Error(SolveError::Limit(crate::error::Limit::Arena)));
         }
-        self.scratch.bound_regions.clear();
+        self.scratch.bound_vars.clear();
         let mut buf = SmallTys::new_with_len(n as usize, self.alloc);
         for slot in buf.iter_mut() {
             *slot = self.tys.fresh(VarKind::Ty)?;
@@ -361,10 +361,7 @@ impl<'c, 'a, T: Tys, F: Facts> Cx<'c, 'a, T, F> {
         self.mk_list(&buf)
     }
 
-    /// Fresh arguments for an impl being matched: a const variable for each const parameter
-    /// (one the impl's own terms name as `ConstParam(i)`: `coherence::fresh_for`), a type
-    /// variable for the rest, so a const position can only ever unify with a const
-    /// (`fresh_args_for_item`).
+    /// Fresh impl arguments in substitution order: lifetime prefix, then types and consts.
     pub fn fresh_impl_args(&mut self, h: &ImplHeader<'_>) -> Result<List, Stop> {
         let v = crate::coherence::fresh_for(self.tys, self.scratch, h, self.alloc)?;
         self.mk_list(&v)

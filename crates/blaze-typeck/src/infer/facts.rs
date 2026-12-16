@@ -315,6 +315,8 @@ struct RegionScope<'a> {
     path: BinderPath<'a>,
     clause_vars: u32,
     used_clause: bool,
+    /// One past the highest early lifetime used by the impl so far.
+    params: u32,
 }
 
 /// A record's table being converted: the question it answered (named by errors), its number
@@ -1763,7 +1765,10 @@ impl<'a> FactCache<'a> {
     fn region_term(&mut self, r: Region, depth: u32, scope: &mut RegionScope<'_>) -> Option<STy> {
         let k = match r {
             Region::Static => K::ReStatic,
-            Region::Param(i) => K::ReParam(i),
+            Region::Param(i) => {
+                scope.params = scope.params.max(i.checked_add(1)?);
+                K::ReParam(i)
+            }
             Region::Late { binder: 0, var } if scope.clause_vars != 0 => {
                 if var >= scope.clause_vars {
                     return None;
@@ -1867,6 +1872,14 @@ impl<'a> FactCache<'a> {
                     };
                     pos += own_len;
 
+                    // An existential's own arguments are inside its binder, unlike
+                    // the object lifetime. Keep them first in the solver argument
+                    // list so they are folded and related as ordinary regions.
+                    if matches!(node, PNode::ExTrait(..) | PNode::ExProj { .. }) {
+                        for &r in own_slots {
+                            vals.push(self.region_term(r, depth + 1, scope).ok_or_else(unbalanced)?);
+                        }
+                    }
                     match node {
                         PNode::Ref(m, p) => {
                             // `region_arity` counts one slot of a reference's own.
@@ -1945,7 +1958,8 @@ impl<'a> FactCache<'a> {
                             push_list(&mut work, l, depth)?;
                         }
                         PNode::ExTrait(k, l) => {
-                            work.push(RegWork::Build(RegBuild::ExTrait(SDef(k.0), l.len)));
+                            let len = own.checked_add(l.len).ok_or_else(|| column(RegionColumnWhy::Overflow { node: t }))?;
+                            work.push(RegWork::Build(RegBuild::ExTrait(SDef(k.0), len)));
                             push_list(&mut work, l, depth + 1)?;
                         }
                         PNode::ExProj { trait_, name, args, term } => {
@@ -1953,7 +1967,8 @@ impl<'a> FactCache<'a> {
                             if self.names.insert(d, (trait_, name)).is_none() && self.reuse_mode && is_inner_def(trait_.0) {
                                 self.round_inner_names.push(d);
                             }
-                            work.push(RegWork::Build(RegBuild::ExProj(SDef(d), args.len)));
+                            let len = own.checked_add(args.len).ok_or_else(|| column(RegionColumnWhy::Overflow { node: t }))?;
+                            work.push(RegWork::Build(RegBuild::ExProj(SDef(d), len)));
                             work.push(RegWork::Visit { t: term, depth: depth + 1 });
                             push_list(&mut work, args, depth + 1)?;
                         }
@@ -2074,6 +2089,7 @@ impl<'a> FactCache<'a> {
         cs: &[PClause],
         regions: Option<&dyn HeadRegionRead>,
         c: Conv<'_>,
+        params: &mut u32,
     ) -> Result<Span, Stop> {
         let Some(hr) = regions else {
             self.clauses(cs, c)?;
@@ -2125,6 +2141,7 @@ impl<'a> FactCache<'a> {
                 path: BinderPath::new(1, self.alloc),
                 clause_vars: binders,
                 used_clause: false,
+                params: *params,
             };
             let items = c.t.list(args)?;
             let mut terms = Vec::with_capacity_in(items.len(), self.alloc);
@@ -2148,6 +2165,7 @@ impl<'a> FactCache<'a> {
                 }
             };
             self.preds.push(pred);
+            *params = scope.params;
             self.where_bounds.push(if scope.used_clause { binders } else { 0 });
             any_bound |= scope.used_clause;
         }
@@ -2415,7 +2433,7 @@ impl<'a> FactCache<'a> {
         // The trait's arguments, self first: a list of its own. Preserve `'static` slots from the
         // impl's head regions so `impl From<&'static str> for T` never satisfies `for<'s> From<&'s str>`.
         let columns = crate::regions::HeaderRegions::read(&h)?;
-        let mut scope = RegionScope { path: BinderPath::new(0, self.alloc), clause_vars: 0, used_clause: false };
+        let mut scope = RegionScope { path: BinderPath::new(0, self.alloc), clause_vars: 0, used_clause: false, params: 0 };
         let rest = h.types.list(h.trait_args.list())?;
         self.impl_arg_scratch.clear();
         self.impl_arg_scratch.reserve(rest.len() + 1);
@@ -2445,7 +2463,12 @@ impl<'a> FactCache<'a> {
         let assoc = Span::of(&self.impl_assoc, assoc)?;
         let wcc = self.table(Question::Predicates(k), wc.types);
         let wheres = self.preds.len();
-        let where_bounds = self.clauses_with_regions(wc.clauses, wc.regions, wcc)?;
+        let where_bounds = self.clauses_with_regions(wc.clauses, wc.regions, wcc, &mut scope.params)?;
+        // The solver allocates a region prefix, followed by the type/const
+        // parameters numbered by the portable type table.
+        let generics = h.generics.checked_add(scope.params)
+            .filter(|&n| n <= blaze_solve::canon::MAX_VARS)
+            .ok_or(CheckError::Limit(Limit::Table))?;
         let wheres = Span::of(&self.preds, wheres)?;
         let where_bounds_start = if where_bounds.len == 0 {
             u32::MAX
@@ -2465,7 +2488,7 @@ impl<'a> FactCache<'a> {
         }
         let row_reads = if self.reuse_mode { Span::of(&self.cached_reads, reads_start)? } else { Span::default() };
         let row = ImplRow {
-            generics: h.generics,
+            generics,
             polarity: h.polarity,
             trait_: SDef(trait_.0),
             args,
@@ -3323,9 +3346,9 @@ mod fingerprint_tests {
         struct NoNominals;
         impl Arity for NoNominals {
             fn adt_lifetimes(&self, _: ItemKey) -> Count { Count::NotKnown }
-            fn trait_lifetimes(&self, _: ItemKey) -> Count { Count::Known(0) }
+            fn trait_lifetimes(&self, _: ItemKey) -> Count { Count::Known(1) }
             fn opaque_captures(&self, _: ItemKey) -> Count { Count::NotKnown }
-            fn alias_lifetimes(&self, _: ItemKey, _: Name) -> Count { Count::NotKnown }
+            fn alias_lifetimes(&self, _: ItemKey, _: Name) -> Count { Count::Known(2) }
         }
 
         let alloc = blaze_own::testing::heap().alloc();
@@ -3336,18 +3359,24 @@ mod fingerprint_tests {
         let reference = t.intern(PNode::Ref(Mutbl::Not, scalar))?;
         let args = t.intern_list(&[reference, reference, reference])?;
         let principal = t.intern(PNode::ExTrait(ItemKey(4), args))?;
-        let preds = t.intern_list(&[principal])?;
+        let projection = t.intern(PNode::ExProj {
+            trait_: ItemKey(4), name: Name(2), args: List::EMPTY, term: scalar,
+        })?;
+        let preds = t.intern_list(&[principal, projection])?;
         let object = t.intern(PNode::Dynamic(preds))?;
         let sig = t.intern_list(&[reference, object])?;
         let second = t.intern(PNode::FnPtr(sig, FnPtrHeader::RUST))?;
         let mut facts = FactCache::new_in(alloc);
         let c = facts.table(Question::Predicates(ItemKey(8)), t.view());
-        let mut scope = RegionScope { path: BinderPath::new(1, alloc), clause_vars: 1, used_clause: false };
+        let mut scope = RegionScope { path: BinderPath::new(1, alloc), clause_vars: 1, used_clause: false, params: 0 };
         facts.ty_with_regions(c, first, &[], &NoNominals, &mut scope)?;
         let late = |binder| Region::Late { binder, var: 0 };
-        let slots = [Region::Static, Region::Param(7), late(3), late(2), late(0)];
+        let slots = [
+            Region::Static, Region::Param(7), late(3), late(3), late(2), late(0), late(3), late(0),
+        ];
         let root = facts.ty_with_regions(c, second, &slots, &NoNominals, &mut scope)?;
         assert!(scope.used_clause);
+        assert_eq!(scope.params, 8);
         let node = |t: super::STy| facts.nodes[t.0 as usize];
         let child = |l: SList, i: u32| node(facts.lists[(l.start + i) as usize]);
         let K::FnPtr(io, _) = node(root) else { panic!("missing fn pointer") };
@@ -3356,11 +3385,19 @@ mod fingerprint_tests {
         let K::Dynamic(l, r) = child(io, 1) else { panic!("missing object") };
         assert_eq!(node(r), K::ReParam(7));
         let K::ExTrait(_, args) = child(l, 0) else { panic!("missing principal") };
+        assert_eq!(args.len, 4);
+        assert_eq!(child(args, 0), K::ReBound(0, 0));
         for depth in 0..3 {
-            let K::Ref(r, ..) = child(args, depth) else { panic!("missing argument") };
+            let K::Ref(r, ..) = child(args, depth + 1) else { panic!("missing argument") };
             assert_eq!(node(r), K::ReBound(depth, 0));
         }
+        let K::ExProj(_, args, term) = child(l, 1) else { panic!("missing projection") };
+        assert_eq!(args.len, 2);
+        assert_eq!(child(args, 0), K::ReBound(0, 0));
+        assert_eq!(child(args, 1), K::ReBound(2, 0));
+        assert_eq!(node(term), K::Bool);
         assert_eq!(facts.region_term(late(1), 2, &mut scope), None);
+        assert_eq!(facts.region_term(Region::Param(u32::MAX), 0, &mut scope), None);
         Ok(())
     }
 

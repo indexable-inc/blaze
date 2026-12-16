@@ -201,6 +201,55 @@ fn captured_places_round_trip_and_refuse_by_name() {
 }
 
 #[test]
+fn capture_paths_recognize_out_references_and_reject_stale_rows() {
+    use crate::body::Expr;
+    use crate::columns::{AdjustKind, CaptureKind};
+    use crate::env_fields::{Cover, PathError, Step, cover, use_path};
+    use crate::ids::{ItemKey, PatId};
+    use crate::portable::PNode;
+
+    let (_, mut b, mut c) = prim_case(|b| b.int(None));
+    let e = ExprId(0);
+    let binding = PatId(0);
+    b.exprs[0] = Expr::Local(binding);
+    let target = c.expr_ty[0];
+    let out = c.types.intern(PNode::OutRef(target)).expect("out reference");
+    c.local_ty[0] = out;
+    c.expr_ty[0] = out;
+    c.adjusts.push((e, AdjustKind::Deref { overloaded: None }, target));
+    c.capture_projs.push((0, 0, 0, target));
+    c.capture_places.push((e, binding, 0, 1, CaptureKind::ByValue, target));
+    let body = b.view(ItemKey(0), e);
+    let path = use_path(&body, &c, e, u32::MAX).unwrap().unwrap();
+    assert_eq!(path.steps(), &[Step::Deref]);
+    let field = c.env_fields_by::<crate::Places>(e).next().unwrap();
+    assert_eq!(field.derefs_box(&c, 0), Some(false));
+    assert_eq!(cover(&c, &[field], &path), Cover::Exact(0));
+    assert!(matches!(use_path(&body, &c, e, 2), Err(PathError::Malformed(x)) if x == e));
+
+    let root = use_path(&body, &c, e, 0).unwrap().unwrap();
+    c.captures.push((e, binding, CaptureKind::ByValue));
+    let whole = c.env_fields_by::<crate::WholeBindings>(e).next().unwrap();
+    assert_eq!(cover(&c, &[whole], &root), Cover::Exact(0));
+    assert_eq!(cover(&c, &[whole], &path), Cover::Under { j: 0, taken: 0 });
+    for start in [0, u32::MAX] {
+        let broken = crate::EnvField { start, len: 2, ..field };
+        assert_eq!(broken.proj(&c, 0), None);
+        assert_eq!(broken.place_ty(&c), None);
+        assert_eq!(cover(&c, &[broken], &root), Cover::NotCaptured);
+        assert_eq!(cover(&c, &[broken], &path), Cover::NotCaptured);
+    }
+    // A stale type row for the index cannot replace a missing body expression.
+    let past = ExprId(b.exprs.len() as u32);
+    c.expr_ty.push(target);
+    b.exprs[1] = Expr::Index { base: e, index: past };
+    let indexed = b.view(ItemKey(0), ExprId(1));
+    assert!(matches!(use_path(&indexed, &c, ExprId(1), 0), Err(PathError::Malformed(x)) if x == past));
+    c.local_ty.clear();
+    assert!(matches!(use_path(&indexed, &c, e, 0), Err(PathError::Malformed(x)) if x == e));
+}
+
+#[test]
 fn capture_lookups_are_owner_local_and_decode_refuses_descending_owners() {
     use crate::columns::CaptureKind;
     use crate::ids::PatId;
@@ -218,6 +267,10 @@ fn capture_lookups_are_owner_local_and_decode_refuses_descending_owners() {
     let back = decode(&bytes, alloc).expect("ordered captures");
     assert_eq!(bytes[..], bytes_of(&back)[..]);
     assert!(back.env_fields_by::<crate::WholeBindings>(ExprId(1)).next().is_none());
+    let mut places = back.env_fields_by::<crate::Places>(ExprId(2));
+    assert_eq!(places.len(), 2);
+    assert_eq!(places.next().unwrap().base, PatId(2));
+    assert_eq!(places.count(), 1);
     assert!(back.env_fields_by::<crate::WholeBindings>(ExprId(2)).map(|f| f.base).eq([PatId(1), PatId(2)]));
     assert!(back.env_fields_by::<crate::Places>(ExprId(2)).map(|f| f.base).eq([PatId(2), PatId(1)]));
     assert!(back.moved_whole_beside_places(ExprId(2)).eq([PatId(1), PatId(2)]));

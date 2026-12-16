@@ -326,6 +326,25 @@ fn principal<T: Tys, F: Facts>(cx: &Cx<'_, '_, T, F>, preds: List) -> Option<(De
     Some((d, l))
 }
 
+/// Align a trait or projection query (Self first) with its object witness.
+/// Type-only queries inherit the witness's complete lifetime prefix. An explicit
+/// query must relate every slot, even when only some lifetimes are mentioned.
+pub(crate) fn object_args_start<T: Tys>(tys: &T, query: List, witness: List, start: u32) -> Option<u32> {
+    let count = query.len.checked_sub(1)?;
+    let offset = witness.len.checked_sub(count)?;
+    if offset == start {
+        return Some(start);
+    }
+    let region = |l, i| crate::term::is_region(tys.kind(tys.list_get(l, i)));
+    if offset < start || (1..query.len).any(|i| region(query, i))
+        || !(start..offset).all(|i| region(witness, i))
+        || (offset < witness.len && region(witness, offset))
+    {
+        return None;
+    }
+    Some(offset)
+}
+
 /// `[self_ty, rest..]`.
 fn with_self<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, self_ty: Ty, rest: List) -> Result<List, Stop> {
     let mut v: Vec<Ty, Alloc<'_>> = Vec::with_capacity_in(rest.len as usize + 1, cx.alloc);
@@ -376,12 +395,9 @@ pub fn assemble<T: Tys, F: Facts>(
     )) && g.args.len != 1 {
         return Err(malformed());
     }
-    if matches!(k,
-        TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..)
-        | TyKind::RePlaceholder(..) | TyKind::ConstValue(..) | TyKind::ConstParam(_)
-        | TyKind::Alias(_, AliasKind::Const, ..) | TyKind::Infer(Var { kind: VarKind::Region | VarKind::Const, .. })
-        | TyKind::ExTrait(..) | TyKind::ExProj(..) | TyKind::ExAuto(_)
-    ) {
+    if crate::term::is_region(k) || crate::term::is_const(k)
+        || matches!(k, TyKind::ExTrait(..) | TyKind::ExProj(..) | TyKind::ExAuto(_))
+    {
         return Err(malformed());
     }
     let positive = g.polarity == Polarity::Positive;
@@ -1544,12 +1560,12 @@ fn step_object<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> Resu
     let TyKind::Dynamic(bounds, _) = cx.kind(self_ty) else { return Err(malformed()) };
     let goal_args = tuple_list(cx, cand.b)?;
     let assumption = tuple_list(cx, cand.c)?;
-    if goal_args.len != assumption.len {
+    let Some(start) = object_args_start(&*cx.tys, goal_args, assumption, 1) else {
         return Ok(Step::No);
-    }
+    };
     // The self types are the same term; the rest of the trait refs are equated.
     for i in 1..goal_args.len {
-        if !cx.eq(cx.arg(goal_args, i), cx.arg(assumption, i))? {
+        if !cx.eq(cx.arg(goal_args, i), cx.arg(assumption, start + (i - 1)))? {
             return Ok(Step::No);
         }
     }
@@ -1576,6 +1592,30 @@ fn step_object<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> Resu
     }
     let projs = projection_index(cx, bounds);
     if !projs.is_empty() {
+        // Projection obligations imported from the trait may only mention
+        // Self and type arguments. Check the omitted parent lifetimes against
+        // the same trait witness before using any associated value.
+        for at in td.assoc {
+            if let Some(bindings) = projs.get(&at.def) {
+                for &(args, _) in bindings.iter() {
+                    // A non-GAT binding carries exactly the parent arguments
+                    // without Self. A longer prefix would invent lifetimes
+                    // absent from the trait witness on an implicit query.
+                    if at.own_generics == 0 && args.len.checked_add(1) != Some(assumption.len) {
+                        return Ok(Step::No);
+                    }
+                    for i in 1..assumption.len {
+                        let region = cx.arg(assumption, i);
+                        if !crate::term::is_region(cx.kind(region)) {
+                            break;
+                        }
+                        if i > args.len || !cx.eq(region, cx.arg(args, i - 1))? {
+                            return Ok(Step::No);
+                        }
+                    }
+                }
+            }
+        }
         let mut found: Vec<(Ty, List), Alloc<'_>> = Vec::new_in(cx.alloc);
         let mut ambiguous = false;
         for r in reqs.iter_mut() {
@@ -1588,9 +1628,11 @@ fn step_object<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand) -> Resu
         // `eq_and_get_goals(alias_term, replacement.projection_term)`.
         for &(alias, args) in found.iter() {
             let TyKind::Alias(_, _, _, al) = cx.tys.kind(alias) else { return Err(malformed()) };
-            let pl = with_self(cx, self_ty, args)?;
-            if !cx.eq_lists(al, pl)? {
-                return Err(malformed());
+            let Some(start) = object_args_start(&*cx.tys, al, args, 0) else { return Err(malformed()) };
+            for i in 1..al.len {
+                if !cx.eq(cx.arg(al, i), cx.arg(args, start + (i - 1)))? {
+                    return Ok(Step::No);
+                }
             }
         }
     }
@@ -1645,15 +1687,13 @@ fn replace_projections<T: Tys, F: Facts>(
         let Some(bucket) = projs.get(&d) else { return Ok(None) };
         let mut hit = None;
         for &(pl, term) in bucket.iter() {
-            if pl.len != al.len - 1 {
-                continue;
-            }
+            let Some(start) = object_args_start(tys, al, pl, 0) else { continue };
             // `projection_may_match`, in a probe rolled back after.
             let snap = tys.snapshot();
             let mut deferred: Vec<(Ty, Ty), Alloc<'_>> = Vec::new_in(alloc);
             let mut ok = true;
-            for j in 0..pl.len {
-                let (x1, y1) = (tys.list_get(al, j + 1), tys.list_get(pl, j));
+            for j in 0..al.len - 1 {
+                let (x1, y1) = (tys.list_get(al, j + 1), tys.list_get(pl, start + j));
                 match tys.unify(x1, y1, Relate::Lazy, &mut deferred) {
                     Ok(true) => {}
                     Ok(false) => {
@@ -1852,7 +1892,7 @@ fn portable_params(p: Portable<'_>, roots: &[Ty], out: &mut Vec<bool, Alloc<'_>>
 pub(crate) fn params_reached(
     p: Portable<'_>,
     roots: &[Ty],
-    which: fn(TyKind) -> Option<u32>,
+    mut which: impl FnMut(TyKind) -> Option<u32>,
     out: &mut [bool],
     work: &mut Vec<u32, Alloc<'_>>,
 ) -> Result<(), SolveError> {
@@ -2013,6 +2053,53 @@ goal <?f0 as Pointee>::Metadata == () => yes
     }
 
     #[test]
+    fn object_queries_inherit_only_an_entire_lifetime_prefix() {
+        use crate::assembly::Goal;
+        use crate::eval::{Answer, Solver};
+        use crate::term::TypingMode;
+        use crate::testing::world::{World, def_of};
+
+        let file = parse_file(PRELUDE).expect("prelude");
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut decls = Vec::with_capacity_in(file.decls.len(), alloc);
+        decls.extend(file.decls.iter().map(|(line, decl)| (*line, decl)));
+        let world = World::build(&decls).expect("prelude world");
+        let mut tys = crate::testing::tys::TestTys::new();
+        let mut solver = Solver::new_in(alloc);
+        let mut reads = Vec::new_in(alloc);
+        let env = solver.env(&mut tys, &world, &[], &mut reads).expect("env");
+        let trait_ = def_of("trait", "Iterator");
+        let item = def_of("assoc", "Iterator::Item");
+        let first = tys.mk(TyKind::ReParam(0)).expect("first");
+        let second = tys.mk(TyKind::ReParam(1)).expect("second");
+        let outer = tys.mk(TyKind::ReStatic).expect("outer");
+        let term = tys.mk(TyKind::Char).expect("item type");
+        let slots = tys.mk_list(&[first, second]).expect("lifetimes");
+        let reversed = tys.mk_list(&[second, first]).expect("reversed");
+        let extra = tys.mk_list(&[first, second, outer]).expect("extra lifetime");
+        let principal = tys.mk(TyKind::ExTrait(trait_, slots)).expect("principal");
+        for (bindings, expected) in [(slots, Answer::Yes), (reversed, Answer::No), (extra, Answer::No)] {
+            let projection = tys.mk(TyKind::ExProj(item, bindings, term)).expect("projection");
+            let bounds = tys.mk_list(&[principal, projection]).expect("bounds");
+            let obj = tys.mk(TyKind::Dynamic(bounds, outer)).expect("object");
+            let implicit = tys.mk_list(&[obj]).expect("implicit");
+            let explicit = tys.mk_list(&[obj, first, second]).expect("explicit");
+            let partial = tys.mk_list(&[obj, second]).expect("partial");
+            let wrong = tys.mk_list(&[obj, second, first]).expect("wrong");
+            for (args, answer) in [(implicit, expected), (explicit, expected), (partial, Answer::No), (wrong, Answer::No)] {
+                let pred = Pred::Trait { trait_, args, polarity: Polarity::Positive };
+                let goal = Goal { env, pred, bound: 0 };
+                assert_eq!(solver.evaluate(&mut tys, &world, TypingMode::Analysis, goal, &mut reads).expect("trait"), answer);
+            }
+            for args in [implicit, explicit] {
+                let alias = tys.mk(TyKind::Alias(Rigid::No, AliasKind::Projection, item, args)).expect("alias");
+                let goal = Goal { env, pred: Pred::Projection { alias, term }, bound: 0 };
+                assert_eq!(solver.evaluate(&mut tys, &world, TypingMode::Analysis, goal, &mut reads).expect("projection"), expected);
+            }
+        }
+    }
+
+    #[test]
     fn unary_builtins_reject_extra_arguments_and_non_type_self() {
         use crate::assembly::Goal;
         use crate::eval::Solver;
@@ -2028,7 +2115,12 @@ goal <?f0 as Pointee>::Metadata == () => yes
         let region = tys.mk(TyKind::ReStatic).expect("region");
         let extra = tys.mk_list(&[unit, unit]).expect("extra arg");
         let invalid = tys.mk_list(&[region]).expect("region self");
-        for (name, args) in [("Tuple", extra), ("Sized", extra), ("Copy", extra), ("PointeeSized", invalid)] {
+        let placeholder = tys.mk(TyKind::Placeholder(1, crate::term::CONST_SLOT)).expect("const placeholder");
+        let const_self = tys.mk_list(&[placeholder]).expect("const self");
+        for (name, args) in [
+            ("Tuple", extra), ("Sized", extra), ("Copy", extra),
+            ("PointeeSized", invalid), ("PointeeSized", const_self),
+        ] {
             let mut solver = Solver::new_in(alloc);
             let mut reads = Vec::new_in(alloc);
             let env = solver.env(&mut tys, &world, &[], &mut reads).expect("env");

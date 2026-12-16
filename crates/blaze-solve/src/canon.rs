@@ -68,6 +68,24 @@ const T_RE_BOUND: u32 = 37;
 const T_RE_PLACEHOLDER: u32 = 38;
 const T_OUT_REF: u32 = 39;
 const T_RE_PARAM: u32 = 40;
+const T_RE_LATE: u32 = 41;
+// When the raw index itself occupies the sort bit, use a separate tag.
+const T_WIDE_BOUND: u32 = 42;
+const T_WIDE_PLACEHOLDER: u32 = 43;
+
+// Keep the ABI byte stable. The next eleven bits count declared slots,
+// followed by a declared-row flag and ten effect bits.
+fn fn_word(h: FnPtrHeader, binder: crate::tys::FnBinder) -> u32 {
+    let row = binder.effects.map_or(0, |bits| (1 << 19) | (u32::from(bits) << 20));
+    u32::from(h.bits()) | (u32::from(binder.bound_vars) << 8) | row
+}
+
+fn fn_binder(word: u32) -> crate::tys::FnBinder {
+    crate::tys::FnBinder {
+        bound_vars: ((word >> 8) & 0x7ff) as u16,
+        effects: (word & (1 << 19) != 0).then_some((word >> 20) as u16),
+    }
+}
 
 // Predicate tags.
 const P_TRAIT: u32 = 64;
@@ -118,6 +136,8 @@ pub(crate) fn word_node(words: &[u32]) -> Option<WordNode> {
         T_BOOL | T_CHAR | T_STR | T_NEVER | T_ERROR | T_RE_STATIC | T_RE_ERASED => (Some(0), 0),
         T_INT | T_UINT | T_FLOAT | T_PARAM | T_CONST_PARAM | T_RE_PARAM => (Some(0), 1),
         T_PLACEHOLDER | T_BOUND | T_CANON | T_RE_BOUND | T_RE_PLACEHOLDER => (Some(0), 2),
+        T_RE_LATE => (Some(0), 5),
+        T_WIDE_BOUND | T_WIDE_PLACEHOLDER => (Some(0), 3),
         T_CONST => (Some(0), if *words.get(1)? == ValTy::ENUM_CODE { 9 } else { 5 }),
         T_REF => (Some(2), 1),
         T_PTR => (Some(1), 1),
@@ -128,7 +148,7 @@ pub(crate) fn word_node(words: &[u32]) -> Option<WordNode> {
         T_PAT | T_DYN if arity != 0 => (None, 0),
         T_EX_PROJ if arity != 0 => (None, 4),
         T_ADT | T_FNDEF | T_CLOSURE | T_COROUTINE | T_EX_TRAIT | T_RECORD => (None, 4),
-        T_FNPTR => (None, 1),
+        T_FNPTR if arity != 0 => (None, 1),
         T_ALIAS => (None, 5),
         P_TRAIT | P_HOST | P_HOLDS => (Some(1), 5),
         P_FOR_FIELDS => (Some(2), 4),
@@ -144,7 +164,9 @@ pub(crate) fn word_node(words: &[u32]) -> Option<WordNode> {
         T_UINT => UintTy::of_code(payload[0]).is_some(),
         T_FLOAT => FLOATS.get(payload[0] as usize).is_some(),
         T_REF | T_PTR => payload[0] <= 1,
-        T_FNPTR => u8::try_from(payload[0]).ok().and_then(FnPtrHeader::from_bits).is_some(),
+        T_WIDE_BOUND | T_WIDE_PLACEHOLDER => payload[1] >= crate::term::CONST_SLOT && payload[2] <= 1,
+        T_FNPTR => payload[0] >> 30 == 0 && (payload[0] >> 20 == 0 || payload[0] & (1 << 19) != 0)
+            && FnPtrHeader::from_bits(payload[0] as u8).is_some(),
         T_ALIAS => ALIASES.get((payload[0] >> 1) as usize).is_some(),
         T_CANON => payload[0] <= MAX_VARS && payload[1] <= var_kind_word(VarKind::Const),
         T_CONST => payload[0] == ValTy::ENUM_CODE || ValTy::from_code(payload[0]).is_some(),
@@ -170,7 +192,7 @@ pub(crate) fn word_node(words: &[u32]) -> Option<WordNode> {
         ground: !matches!(
             tag,
             T_PARAM | T_CONST_PARAM | T_PLACEHOLDER | T_BOUND | T_CANON | T_RE_BOUND
-                | T_RE_PLACEHOLDER | T_RE_PARAM | T_RE_ERASED | T_ERROR | T_CLOSURE | T_COROUTINE
+                | T_WIDE_BOUND | T_WIDE_PLACEHOLDER | T_RE_PLACEHOLDER | T_RE_PARAM | T_RE_LATE | T_RE_ERASED | T_ERROR | T_CLOSURE | T_COROUTINE
         ),
         alias: tag == T_ALIAS,
         projection_alias: tag == T_ALIAS && payload[0] == (AliasKind::Projection as u32) << 1,
@@ -280,7 +302,7 @@ impl<'a> Canon<'a> {
                 return Err(SolveError::Limit(Limit::CanonicalSize));
             }
             if after {
-                emit(tys, out, tys.kind(t));
+                emit(tys, out, t);
                 continue;
             }
             let t = tys.shallow_resolve(t);
@@ -301,6 +323,11 @@ impl<'a> Canon<'a> {
                 if let TyKind::Canonical(i) = k {
                     self.work.truncate(base);
                     return Err(SolveError::Malformed(Malformed::Canonical { at: i }));
+                }
+                // Even a nullary function has an output term.
+                if matches!(k, TyKind::FnPtr(io, _) if io.len == 0) {
+                    self.work.truncate(base);
+                    return Err(SolveError::Malformed(Malformed::Canonical { at: out.len() as u32 }));
                 }
                 let c = crate::term::children(k);
                 if let crate::term::Children::List(l) | crate::term::Children::ListThen(l, _) = c {
@@ -418,9 +445,8 @@ impl<'a> Canon<'a> {
 }
 
 /// Writes one level `k` (its children already written).
-fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, k: TyKind) {
-    let _ = tys;
-    match k {
+fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, t: Ty) {
+    match tys.kind(t) {
         TyKind::Bool => out.push(header(T_BOOL, 0)),
         TyKind::Char => out.push(header(T_CHAR, 0)),
         TyKind::Int(i) => {
@@ -475,7 +501,7 @@ fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, k: TyKind) {
         }
         TyKind::FnPtr(l, h) => {
             out.push(header(T_FNPTR, l.len));
-            out.push(u32::from(h.bits()));
+            out.push(fn_word(h, tys.fn_binder(t)));
         }
         TyKind::Closure(d, l) => {
             out.push(header(T_CLOSURE, l.len));
@@ -498,22 +524,33 @@ fn emit<T: Tys>(tys: &T, out: &mut Vec<u32, Alloc<'_>>, k: TyKind) {
             out.push(header(T_PARAM, 0));
             out.push(i);
         }
-        TyKind::Placeholder(u, i) => {
-            out.push(header(T_PLACEHOLDER, 0));
-            out.push(u);
-            out.push(i);
-        }
-        TyKind::Bound(d, i) => {
-            out.push(header(T_BOUND, 0));
-            out.push(d);
-            out.push(i);
+        kind @ (TyKind::Placeholder(level, slot) | TyKind::Bound(level, slot)) => {
+            let bound = matches!(kind, TyKind::Bound(..));
+            let index = tys.slot_index(t, slot);
+            let sort = slot & crate::term::CONST_SLOT;
+            if index < crate::term::CONST_SLOT {
+                out.push(header(if bound { T_BOUND } else { T_PLACEHOLDER }, 0));
+                out.push(level);
+                out.push(index | sort);
+            } else {
+                out.push(header(if bound { T_WIDE_BOUND } else { T_WIDE_PLACEHOLDER }, 0));
+                out.push(level);
+                out.push(index);
+                out.push(u32::from(sort != 0));
+            }
         }
         TyKind::Canonical(_) | TyKind::Infer(_) => unreachable!("handled before scheduling children"),
         TyKind::Error => out.push(header(T_ERROR, 0)),
         TyKind::ReStatic => out.push(header(T_RE_STATIC, 0)),
         TyKind::ReParam(i) => {
-            out.push(header(T_RE_PARAM, 0));
-            out.push(i);
+            let (scope, index) = tys.region_param(t, i);
+            if let Some(d) = scope {
+                out.push(header(T_RE_LATE, 0));
+                push_def(out, d);
+            } else {
+                out.push(header(T_RE_PARAM, 0));
+            }
+            out.push(index);
         }
         TyKind::ReErased => out.push(header(T_RE_ERASED, 0)),
         TyKind::ReBound(d, i) => {
@@ -738,8 +775,24 @@ impl<'a> Decode<'a> {
                     TyKind::Alias(r, a, d, tys.mk_list(&self.kids)?)
                 }
                 T_PARAM => TyKind::Param(w[at + 1]),
-                T_PLACEHOLDER => TyKind::Placeholder(w[at + 1], w[at + 2]),
-                T_BOUND => TyKind::Bound(w[at + 1], w[at + 2]),
+                T_PLACEHOLDER | T_BOUND | T_WIDE_PLACEHOLDER | T_WIDE_BOUND => {
+                    let level = w[at + 1];
+                    let slot = w[at + 2];
+                    let bound = matches!(tag, T_BOUND | T_WIDE_BOUND);
+                    if !bound {
+                        if level as usize > crate::fold::MAX_WALK {
+                            return Err(SolveError::Limit(Limit::Walk));
+                        }
+                        self.max_universe = self.max_universe.max(level);
+                    }
+                    let (index, konst) = if matches!(tag, T_WIDE_BOUND | T_WIDE_PLACEHOLDER) {
+                        (slot, w[at + 3] != 0)
+                    } else {
+                        (slot & !crate::term::CONST_SLOT, slot & crate::term::CONST_SLOT != 0)
+                    };
+                    self.tys.push(tys.mk_slot(bound, level, index, konst)?);
+                    continue;
+                }
                 T_CANON => {
                     let v = self.slot(tys, w[at + 1], word_var_kind(w[at + 2]))?;
                     self.tys.push(v);
@@ -747,7 +800,11 @@ impl<'a> Decode<'a> {
                 }
                 T_ERROR => TyKind::Error,
                 T_RE_STATIC => TyKind::ReStatic,
-                T_RE_PARAM => TyKind::ReParam(w[at + 1]),
+                T_RE_PARAM | T_RE_LATE => {
+                    let scope = (tag == T_RE_LATE).then(|| read_def(w, at + 1));
+                    self.tys.push(tys.mk_region_param(scope, w[i - 1])?);
+                    continue;
+                }
                 T_RE_ERASED => TyKind::ReErased,
                 T_RE_BOUND => TyKind::ReBound(w[at + 1], w[at + 2]),
                 T_RE_PLACEHOLDER => TyKind::RePlaceholder(w[at + 1], w[at + 2]),
@@ -786,7 +843,11 @@ impl<'a> Decode<'a> {
                 }
                 self.max_universe = self.max_universe.max(u);
             }
-            let t = tys.mk(k)?;
+            let t = if let TyKind::FnPtr(io, h) = k {
+                tys.mk_fn_ptr(io, h, fn_binder(w[at + 1]))?
+            } else {
+                tys.mk(k)?
+            };
             self.tys.push(t);
         }
         Ok(None)
@@ -1304,20 +1365,54 @@ mod tests {
     use crate::testing::tys::TestTys;
 
     #[test]
+    fn unused_binders_survive_decode_and_fold() -> Result<(), SolveError> {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut tys = TestTys::new();
+        let mut scratch = crate::fold::Scratch::new_in(alloc);
+        let output = tys.mk(TyKind::Bool)?;
+        let io = tys.mk_list(&[output])?;
+        let plain = tys.mk(TyKind::FnPtr(io, FnPtrHeader::RUST))?;
+        let binder = crate::tys::FnBinder { bound_vars: 2, effects: Some(0) };
+        let ptr = tys.mk_fn_ptr(io, FnPtrHeader::RUST, binder)?;
+        let mut deferred = Vec::new_in(alloc);
+        assert!(!tys.unify(plain, ptr, crate::tys::Relate::Structural, &mut deferred)?);
+        let mut words = Vec::new_in(alloc);
+        Canon::new_in(alloc).term(&tys, &mut words, ptr)?;
+        let mut decoder = Decode::new_in(alloc);
+        assert!(decoder.run(&mut tys, &words)?.is_none());
+        assert_eq!(decoder.take_ty(), Some(ptr));
+        let new = tys.mk(TyKind::Char)?;
+        let folded = crate::fold::fold(&mut tys, &mut scratch, ptr, |_, t| Ok((t == output).then_some(new)))?;
+        assert_ne!(folded, ptr);
+        assert_eq!(tys.fn_binder(folded), binder);
+        assert!(word_node(&[T_FNPTR, 0]).is_none());
+        assert!(word_node(&[header(T_FNPTR, 1), 1 << 20]).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn canonical_region_slots_preserve_aliasing_and_sort() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut tys = TestTys::new();
         let a = tys.fresh(VarKind::Region).expect("region a");
         let b = tys.fresh(VarKind::Region).expect("region b");
         let param = tys.mk(TyKind::ReParam(7)).expect("param");
+        let late = tys.mk_region_param(Some(Def(1)), 7).expect("scoped");
+        let other = tys.mk_region_param(Some(Def(2)), 7).expect("other scope");
+        let mut deferred = Vec::new_in(alloc);
+        for rhs in [param, other] {
+            assert!(!tys.unify(late, rhs, crate::tys::Relate::Structural, &mut deferred).expect("rigid"));
+        }
         let mut c = Canon::new_in(alloc);
         let mut words = Vec::new_in(alloc);
-        for t in [a, b, a, param] {
+        for t in [a, b, a, param, late, other] {
             c.term(&tys, &mut words, t).expect("term");
         }
         assert_eq!(c.orig.as_slice(), &[a, b]);
         let mut d = Decode::new_in(alloc);
         assert!(d.run(&mut tys, &words).expect("decode").is_none());
+        assert_eq!(d.take_ty(), Some(other));
+        assert_eq!(d.take_ty(), Some(late));
         assert_eq!(d.take_ty(), Some(param));
         let last = d.take_ty().expect("repeat");
         assert_ne!(d.take_ty(), Some(last));
