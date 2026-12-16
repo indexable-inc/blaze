@@ -148,6 +148,7 @@ const char *mb_const_err_name(MbConstErrKind err) {
  * ========================================================================= */
 
 void mb_const_env_init(MbConstEnv *env, MbArena *arena, FILE *err_out) {
+    typedef struct { char pad; void *value; } PointerProbe;
     if (env == NULL) {
         return;
     }
@@ -159,8 +160,8 @@ void mb_const_env_init(MbConstEnv *env, MbArena *arena, FILE *err_out) {
     env->max_call_depth = 128u;
     env->cur_call_depth = 0u;
     env->max_array_elems = 65536u;
-    env->ptr_size = 8u;
-    env->ptr_align = 8u;
+    env->ptr_size = sizeof(void *);
+    env->ptr_align = offsetof(PointerProbe, value);
     env->arith_mode = MB_CONST_ARITH_CHECKED;
 }
 
@@ -1583,6 +1584,27 @@ static MbConstItemRec *find_const_rec_scoped(MbConstEnv *env, MbStr name) {
     return find_scoped_const_rec(env, name, true);
 }
 
+/* A standalone evaluator may lack resolver annotations. Preserve every
+ * component in either registration spelling, never just the final pair. */
+static MbStr const_path_probe(MbArena *arena, char buf[CE_JOIN_BUF_SIZE], MbStr head,
+                              const char *separator, const MbExpr *expr) {
+    MbStrBuf path;
+    MbStr result;
+    size_t i;
+    if (expr->path_seg_count == 2u) {
+        return join_probe(arena, buf, head, separator, expr->path_segs[1]);
+    }
+    mb_strbuf_init(&path);
+    mb_strbuf_push_str(&path, head);
+    for (i = 1u; i < expr->path_seg_count; ++i) {
+        mb_strbuf_push_cstr(&path, separator);
+        mb_strbuf_push_str(&path, expr->path_segs[i]);
+    }
+    result = mb_arena_copy_str(arena, mb_strbuf_as_str(&path));
+    mb_strbuf_free(&path);
+    return result;
+}
+
 static MbConstItemRec *find_expr_const_rec(MbConstEnv *env, const MbExpr *expr) {
     MbConstItemRec *rec;
     MbStr head;
@@ -1610,15 +1632,15 @@ static MbConstItemRec *find_expr_const_rec(MbConstEnv *env, const MbExpr *expr) 
     if (expr->path_seg_count == 1u) {
         return find_const_rec_scoped(env, tail);
     }
-    head = expr->path_segs[expr->path_seg_count - 2u];
+    head = expr->path_segs[0];
     if (mb_str_eq_cstr(head, "Self")) {
         if (env->cur_impl_type.len == 0u) {
-            return find_const_rec_scoped(env, tail);
+            return NULL;
         }
         head = env->cur_impl_type;
     }
-    joined = join_probe(env->arena, joined_buf, head, "::", tail);
-    dunder = join_probe(env->arena, dunder_buf, head, "__", tail);
+    joined = const_path_probe(env->arena, joined_buf, head, "::", expr);
+    dunder = const_path_probe(env->arena, dunder_buf, head, "__", expr);
     rec = find_scoped_const_rec(env, dunder, false);
     if (rec == NULL) {
         rec = find_scoped_const_rec(env, joined, false);
@@ -1629,7 +1651,7 @@ static MbConstItemRec *find_expr_const_rec(MbConstEnv *env, const MbExpr *expr) 
     if (rec == NULL) {
         rec = find_const_rec(env, dunder);
     }
-    return rec != NULL ? rec : find_const_rec_scoped(env, tail);
+    return rec;
 }
 
 static void set_const_definition_scope(MbConstEnv *env, const MbConstItemRec *rec) {
@@ -2160,13 +2182,18 @@ static bool align_up_checked(uint64_t val, uint64_t align, uint64_t *out) {
     return true;
 }
 
+/* Stored fields use the placeholders emitted by push_c_decl for unit values
+ * and zero-length dimensions. Standalone size queries keep logical lengths. */
+static bool compute_type_layout(MbConstEnv *env, const MbType *ty, MbTypeLayout *out_layout, bool stored);
+
 static bool compute_struct_layout(
     MbConstEnv *env,
     const MbItem *st,
     MbStr concrete_name,
     MbTypeLayout *out_layout
 ) {
-    uint64_t offset = 0u;
+    /* emit_struct_def_topo supplies an _empty byte except for PhantomData. */
+    uint64_t offset = st->field_count == 0u && !st->is_phantom_data ? 1u : 0u;
     uint64_t max_align = st->repr_align != 0u ? st->repr_align : 1u;
     uint64_t total_size = 0u;
     MbLayoutField *fields = NULL;
@@ -2180,7 +2207,7 @@ static bool compute_struct_layout(
     for (i = 0u; i < st->field_count; i += 1u) {
         MbTypeLayout fl;
         uint64_t aligned_off = 0u;
-        if (!mb_const_layout_of_type(env, st->fields[i].ty, &fl)) {
+        if (!compute_type_layout(env, st->fields[i].ty, &fl, true)) {
             return false;
         }
         if (fl.align == 0u) {
@@ -2218,106 +2245,73 @@ static bool compute_struct_layout(
     return true;
 }
 
+/* Primitive repr prefixes each variant with the tag. Other layouts place
+ * the entire payload union after the tag, aligned for its widest variant. */
 static bool compute_enum_layout(
     MbConstEnv *env,
     const MbItem *en,
     MbStr concrete_name,
-    MbTypeLayout *out_layout
+    MbTypeLayout *out_layout,
+    const MbVariantDecl *variant,
+    size_t index,
+    uint64_t *field_offset
 ) {
+    MbType tag_ty = { .kind = MB_TY_PRIM, .prim = mb_enum_tag_prim(en), .span = en->span };
+    MbTypeLayout tag;
+    const bool prefixed = mb_enum_tag_in_variant(en);
     uint64_t max_payload_size = 0u;
     uint64_t max_payload_align = 1u;
-    bool has_payload = false;
+    uint64_t payload_off;
+    uint64_t relative = UINT64_MAX;
     size_t i;
-    size_t j;
 
+    if (!mb_const_layout_of_type(env, &tag_ty, &tag)) { return false; }
+    if (prefixed) { max_payload_size = tag.size; }
     for (i = 0u; i < en->variant_count; i += 1u) {
         const MbVariantDecl *vd = &en->variants[i];
-        if (vd->kind == MB_VAR_TUPLE && vd->tuple_count > 0u) {
-            uint64_t off = 0u;
-            uint64_t align = 1u;
-            uint64_t sz = 0u;
-            has_payload = true;
-            for (j = 0u; j < vd->tuple_count; j += 1u) {
-                MbTypeLayout tl;
-                if (!mb_const_layout_of_type(env, vd->tuple_tys[j], &tl)) {
-                    return false;
-                }
-                if (tl.align > align) {
-                    align = tl.align;
-                }
-                if (!align_up_checked(off, tl.align, &off) || off > UINT64_MAX - tl.size) {
-                    ce_set_err(env, MB_CERR_OVERFLOW, vd->span, "enum payload size overflow");
-                    return false;
-                }
-                off += tl.size;
-            }
-            if (!align_up_checked(off, align, &sz)) {
-                ce_set_err(env, MB_CERR_OVERFLOW, vd->span, "enum payload align overflow");
+        size_t count = vd->kind == MB_VAR_TUPLE ? vd->tuple_count : vd->field_count;
+        uint64_t off = prefixed ? tag.size : 0u;
+        uint64_t align = prefixed ? tag.align : 1u;
+        size_t j;
+        for (j = 0u; j < count; j += 1u) {
+            const MbType *ty = vd->kind == MB_VAR_TUPLE ? vd->tuple_tys[j] : vd->fields[j].ty;
+            MbTypeLayout fl;
+            if (!compute_type_layout(env, ty, &fl, true)) { return false; }
+            if (fl.align > align) { align = fl.align; }
+            if (!align_up_checked(off, fl.align, &off) || off > UINT64_MAX - fl.size) {
+                ce_set_err(env, MB_CERR_OVERFLOW, vd->span, "enum payload size overflow");
                 return false;
             }
-            if (sz > max_payload_size) {
-                max_payload_size = sz;
-            }
-            if (align > max_payload_align) {
-                max_payload_align = align;
-            }
-        } else if (vd->kind == MB_VAR_STRUCT && vd->field_count > 0u) {
-            uint64_t off = 0u;
-            uint64_t align = 1u;
-            uint64_t sz = 0u;
-            has_payload = true;
-            for (j = 0u; j < vd->field_count; j += 1u) {
-                MbTypeLayout fl;
-                if (!mb_const_layout_of_type(env, vd->fields[j].ty, &fl)) {
-                    return false;
-                }
-                if (fl.align > align) {
-                    align = fl.align;
-                }
-                if (!align_up_checked(off, fl.align, &off) || off > UINT64_MAX - fl.size) {
-                    ce_set_err(env, MB_CERR_OVERFLOW, vd->span, "enum payload size overflow");
-                    return false;
-                }
-                off += fl.size;
-            }
-            if (!align_up_checked(off, align, &sz)) {
-                ce_set_err(env, MB_CERR_OVERFLOW, vd->span, "enum payload align overflow");
-                return false;
-            }
-            if (sz > max_payload_size) {
-                max_payload_size = sz;
-            }
-            if (align > max_payload_align) {
-                max_payload_align = align;
-            }
+            if (vd == variant && j == index) { relative = off; }
+            off += fl.size;
         }
+        if (!align_up_checked(off, align, &off)) {
+            ce_set_err(env, MB_CERR_OVERFLOW, vd->span, "enum payload align overflow");
+            return false;
+        }
+        if (off > max_payload_size) { max_payload_size = off; }
+        if (align > max_payload_align) { max_payload_align = align; }
     }
 
     out_layout->type_name = mb_arena_copy_str(env->arena, concrete_name);
     out_layout->fields = NULL;
     out_layout->field_count = 0u;
-    if (!has_payload) {
-        out_layout->size = en->repr_tag_bytes != 0u ? en->repr_tag_bytes : 4u;
-        out_layout->align = out_layout->size;
-        return true;
+    out_layout->align = max_payload_align > tag.align ? max_payload_align : tag.align;
+    if (en->repr_align > out_layout->align) { out_layout->align = en->repr_align; }
+    if (!align_up_checked(prefixed ? 0u : tag.size, max_payload_align, &payload_off) ||
+        payload_off > UINT64_MAX - max_payload_size ||
+        !align_up_checked(payload_off + max_payload_size, out_layout->align, &out_layout->size)) {
+        ce_set_err(env, MB_CERR_OVERFLOW, en->span, "enum total size overflow");
+        return false;
     }
-    {
-        /* Payload tag width and alignment must change together with emit_c99.c. */
-        uint64_t tag_size = 4u;
-        uint64_t tag_align = 4u;
-        uint64_t total_align = (max_payload_align > tag_align) ? max_payload_align : tag_align;
-        uint64_t payload_off = 0u;
-        uint64_t total_size = 0u;
-        if (!align_up_checked(tag_size, max_payload_align, &payload_off) ||
-            payload_off > UINT64_MAX - max_payload_size ||
-            !align_up_checked(payload_off + max_payload_size, total_align, &total_size)) {
-            ce_set_err(env, MB_CERR_OVERFLOW, en->span, "enum total size overflow");
+    if (field_offset != NULL) {
+        if (relative == UINT64_MAX || relative > max_payload_size) {
+            ce_set_err(env, MB_CERR_INDEX_OUT_OF_BOUNDS, en->span, "invalid enum payload field");
             return false;
         }
-        out_layout->size = total_size;
-        out_layout->align = total_align;
-        return true;
+        *field_offset = payload_off + relative;
     }
+    return true;
 }
 
 bool mb_const_env_register_struct_layout(MbConstEnv *env, const MbItem *struct_item) {
@@ -2353,9 +2347,13 @@ static bool resolve_array_len_ident(MbConstEnv *env, MbStr ident, MbSpan span, u
     return false;
 }
 
-static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbTypeLayout *out_layout);
+static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbTypeLayout *out_layout, bool stored);
 
 bool mb_const_layout_of_type(MbConstEnv *env, const MbType *ty, MbTypeLayout *out_layout) {
+    return compute_type_layout(env, ty, out_layout, false);
+}
+
+static bool compute_type_layout(MbConstEnv *env, const MbType *ty, MbTypeLayout *out_layout, bool stored) {
     bool ok;
     if (env == NULL || ty == NULL || out_layout == NULL) {
         return false;
@@ -2365,14 +2363,15 @@ bool mb_const_layout_of_type(MbConstEnv *env, const MbType *ty, MbTypeLayout *ou
         return false;
     }
     env->layout_depth += 1u;
-    ok = mb_const_layout_of_type_inner(env, ty, out_layout);
+    ok = mb_const_layout_of_type_inner(env, ty, out_layout, stored);
     env->layout_depth -= 1u;
     return ok;
 }
 
-static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbTypeLayout *out_layout) {
-    MbSpan zero_span;
-    memset(&zero_span, 0, sizeof(zero_span));
+static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbTypeLayout *out_layout, bool stored) {
+    /* A 64-bit member can have four-byte alignment on 32-bit C targets. */
+    typedef struct { char pad; uint64_t value; } U64Probe;
+    typedef struct { char pad; double value; } F64Probe;
     memset(out_layout, 0, sizeof(*out_layout));
     switch (ty->kind) {
         case MB_TY_PRIM:
@@ -2380,7 +2379,7 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
                 case MB_PRIM_UNIT:
                 case MB_PRIM_NEVER:
                 case MB_PRIM_NONE:
-                    out_layout->size = 0u;
+                    out_layout->size = stored ? 1u : 0u;
                     out_layout->align = 1u;
                     return true;
                 case MB_PRIM_BOOL:
@@ -2403,15 +2402,18 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
                     return true;
                 case MB_PRIM_U64:
                 case MB_PRIM_I64:
+                    out_layout->size = 8u;
+                    out_layout->align = offsetof(U64Probe, value);
+                    return true;
                 case MB_PRIM_F64:
                     out_layout->size = 8u;
-                    out_layout->align = 8u;
+                    out_layout->align = offsetof(F64Probe, value);
                     return true;
                 case MB_PRIM_U128:
                 case MB_PRIM_I128:
                     /* mblaze_core.h stores two 64-bit limbs, never a native i128. */
                     out_layout->size = 16u;
-                    out_layout->align = 8u;
+                    out_layout->align = offsetof(U64Probe, value);
                     return true;
                 case MB_PRIM_USIZE:
                 case MB_PRIM_ISIZE:
@@ -2432,7 +2434,7 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
                 ce_set_err_named(env, MB_CERR_UNKNOWN_LAYOUT, ty->span, "unbound type parameter: ", ty->name);
                 return false;
             }
-            return mb_const_layout_of_type(env, bound, out_layout);
+            return compute_type_layout(env, bound, out_layout, stored);
         }
         case MB_TY_REF:
         case MB_TY_RAW_PTR:
@@ -2464,7 +2466,8 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
                     return false;
                 }
             }
-            if (!mb_const_layout_of_type(env, ty->inner, &elem_layout)) {
+            if (stored && len == 0u) { len = 1u; }
+            if (!compute_type_layout(env, ty->inner, &elem_layout, stored)) {
                 return false;
             }
             if (elem_layout.size != 0u && len > UINT64_MAX / elem_layout.size) {
@@ -2476,7 +2479,7 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
             return true;
         }
         case MB_TY_TUPLE: {
-            uint64_t offset = 0u;
+            uint64_t offset = stored && ty->type_arg_count == 0u ? 1u : 0u;
             uint64_t max_align = 1u;
             uint64_t total_size = 0u;
             MbLayoutField *fields = NULL;
@@ -2490,7 +2493,7 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
                 MbTypeLayout fl;
                 MbStrBuf nsb;
                 uint64_t aligned_off = 0u;
-                if (!mb_const_layout_of_type(env, ty->type_args[i], &fl)) {
+                if (!compute_type_layout(env, ty->type_args[i], &fl, true)) {
                     return false;
                 }
                 if (fl.align > max_align) {
@@ -2529,7 +2532,7 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
             if (ty->type_arg_count == 0u) {
                 bound = lookup_type_param(env, ty->name);
                 if (bound != NULL) {
-                    return mb_const_layout_of_type(env, bound, out_layout);
+                    return compute_type_layout(env, bound, out_layout, stored);
                 }
             }
             if (ty->type_arg_count > 0u) {
@@ -2559,10 +2562,7 @@ static bool mb_const_layout_of_type_inner(MbConstEnv *env, const MbType *ty, MbT
                     return true;
                 }
                 if (def->kind == MB_ITEM_ENUM) {
-                    if (!compute_enum_layout(env, def, ty->name, out_layout)) {
-                        return false;
-                    }
-                    return true;
+                    return compute_enum_layout(env, def, ty->name, out_layout, NULL, 0u, NULL);
                 }
             }
             ce_set_err_named(env, MB_CERR_UNKNOWN_LAYOUT, ty->span, "unknown layout for type: ", ty->name);
@@ -2596,6 +2596,69 @@ bool mb_const_align_of(MbConstEnv *env, const MbType *ty, uint64_t *out_align) {
     return true;
 }
 
+const MbType *mb_enum_offset_field(
+    const MbItem *en,
+    MbStr variant_name,
+    MbStr field_name,
+    const MbVariantDecl **variant,
+    size_t *index
+) {
+    size_t i;
+    if (field_name.len == 0u) { return NULL; }
+    for (i = 0u; i < en->variant_count; i += 1u) {
+        const MbVariantDecl *vd = &en->variants[i];
+        size_t j;
+        if (!mb_str_eq(vd->name, variant_name)) { continue; }
+        if (vd->kind == MB_VAR_TUPLE) {
+            size_t n = 0u;
+            for (j = 0u; j < field_name.len; j += 1u) {
+                char c = field_name.ptr[j];
+                size_t digit;
+                if (c < '0' || c > '9') { return NULL; }
+                digit = (size_t)(c - '0');
+                if (n > (SIZE_MAX - digit) / 10u) { return NULL; }
+                n = n * 10u + digit;
+            }
+            if (n >= vd->tuple_count) { return NULL; }
+            *variant = vd;
+            *index = n;
+            return vd->tuple_tys[n];
+        }
+        for (j = 0u; j < vd->field_count; j += 1u) {
+            if (mb_str_eq(vd->fields[j].name, field_name)) {
+                *variant = vd;
+                *index = j;
+                return vd->fields[j].ty;
+            }
+        }
+        return NULL;
+    }
+    return NULL;
+}
+
+MbStr mb_offset_path_part(MbStr *path) {
+    MbStr part = { path->ptr, 0u };
+    while (part.len < path->len && path->ptr[part.len] != '.') { part.len += 1u; }
+    if (part.len == path->len) {
+        path->ptr = NULL;
+        path->len = 0u;
+    } else {
+        path->ptr += part.len + 1u;
+        path->len -= part.len + 1u;
+    }
+    return part;
+}
+
+bool mb_offset_field_matches(const MbItem *item, MbStr name, MbStr part) {
+    /* The parser names tuple struct fields _0, _1, ... */
+    if (item != NULL && item->is_tuple_struct && name.len != 0u && name.ptr[0] == '_' &&
+        part.len != 0u && part.ptr[0] >= '0' && part.ptr[0] <= '9') {
+        name.ptr += 1u;
+        name.len -= 1u;
+    }
+    return mb_str_eq(name, part);
+}
+
 bool mb_const_offset_of(
     MbConstEnv *env,
     const MbType *ty,
@@ -2604,29 +2667,50 @@ bool mb_const_offset_of(
 ) {
     uint64_t offset = 0u;
     MbStr path = field_name;
+    if (env == NULL || ty == NULL) { return false; }
     for (;;) {
         MbTypeLayout layout;
-        MbStr part = path;
-        size_t i;
-        if (!mb_const_layout_of_type(env, ty, &layout)) { return false; }
-        part.len = 0u;
-        while (part.len < path.len && path.ptr[part.len] != '.') { part.len++; }
-        for (i = 0u; i < layout.field_count; i += 1u) {
-            if (mb_str_eq(layout.fields[i].name, part)) { break; }
+        MbStr part = mb_offset_path_part(&path);
+        const MbItem *def = ty->kind == MB_TY_NAMED ? find_scoped_type_def(env, ty->name) : NULL;
+        const MbType *next = NULL;
+        uint64_t step = 0u;
+        bool found = false;
+        if (def != NULL && def->kind == MB_ITEM_ENUM) {
+            if (path.ptr != NULL) {
+                const MbVariantDecl *variant = NULL;
+                size_t index = 0u;
+                MbStr name = part;
+                part = mb_offset_path_part(&path);
+                next = mb_enum_offset_field(def, name, part, &variant, &index);
+                found = next != NULL;
+                if (found &&
+                    !compute_enum_layout(env, def, ty->name, &layout, variant, index, &step)) {
+                    return false;
+                }
+            }
+        } else {
+            size_t i;
+            if (!mb_const_layout_of_type(env, ty, &layout)) { return false; }
+            for (i = 0u; i < layout.field_count; i += 1u) {
+                if (mb_offset_field_matches(def, layout.fields[i].name, part)) {
+                    next = layout.fields[i].ty;
+                    step = layout.fields[i].offset;
+                    found = true;
+                    break;
+                }
+            }
         }
-        if (i == layout.field_count || part.len == 0u) {
+        if (!found || part.len == 0u || (path.ptr != NULL && next == NULL)) {
             ce_set_err_named(env, MB_CERR_UNKNOWN_FIELD, ty->span, "unknown field in offset_of: ", field_name);
             return false;
         }
-        if (offset > UINT64_MAX - layout.fields[i].offset) {
+        if (offset > UINT64_MAX - step) {
             ce_set_err(env, MB_CERR_OVERFLOW, ty->span, "nested field offset overflow");
             return false;
         }
-        offset += layout.fields[i].offset;
-        if (part.len == path.len) { break; }
-        ty = layout.fields[i].ty;
-        path.ptr += part.len + 1u;
-        path.len -= part.len + 1u;
+        offset += step;
+        if (path.ptr == NULL) { break; }
+        ty = next;
     }
     if (out_offset != NULL) { *out_offset = offset; }
     return true;
@@ -2760,6 +2844,21 @@ static bool eval_integer_literal(
     return true;
 }
 
+static bool eval_enum_discriminant(MbConstEnv *env, const MbConstVal *src, MbSpan span,
+                                   MbConstVal *out) {
+    const MbItem *en = find_scoped_type_def(env, src->v.en.enum_name);
+    int32_t index = src->v.en.variant_idx;
+    if (en == NULL || en->kind != MB_ITEM_ENUM || index < 0 || (size_t)index >= en->variant_count) {
+        ce_set_err(env, MB_CERR_INVALID_CAST, span, "missing enum declaration for discriminant");
+        return false;
+    }
+    uint64_t bits = en->variants[index].discriminant_value;
+    MbPrimKind prim = mb_enum_discriminant_prim(en);
+    *out = mb_enum_unsigned_repr(en) ? mb_cval_u64(bits, prim)
+                                    : mb_cval_i64(mb_i64_from_bits(bits), prim);
+    return true;
+}
+
 static bool eval_cast_prim(
     MbConstEnv *env,
     const MbConstVal *src,
@@ -2769,18 +2868,8 @@ static bool eval_cast_prim(
 ) {
     /* Rust `as` cast semantics: truncating / zero-extending / sign-extending */
     if (src->kind == MB_CVAL_ENUM) {
-        const MbItem *en = find_scoped_type_def(env, src->v.en.enum_name);
-        int32_t index = src->v.en.variant_idx;
         MbConstVal number;
-        if (en == NULL || en->kind != MB_ITEM_ENUM || index < 0 || (size_t)index >= en->variant_count) {
-            ce_set_err(env, MB_CERR_INVALID_CAST, span, "missing enum declaration for discriminant");
-            return false;
-        }
-        if (mb_enum_unsigned_repr(en)) {
-            number = mb_cval_u64(en->variants[index].discriminant_value, MB_PRIM_U64);
-        } else {
-            number = mb_cval_i64(mb_i64_from_bits(en->variants[index].discriminant_value), MB_PRIM_I64);
-        }
+        if (!eval_enum_discriminant(env, src, span, &number)) { return false; }
         return eval_cast_prim(env, &number, dst, span, out);
     }
     if (dst == MB_PRIM_CHAR) {
@@ -3350,6 +3439,11 @@ static bool eval_prim_assoc_const(
     MbConstVal *out
 ) {
     MbPrimKind pk = MB_PRIM_NONE;
+    if (mb_str_eq_cstr(type_name, "char")) {
+        if (mb_str_eq_cstr(const_name, "MIN")) { *out = mb_cval_char(0u); return true; }
+        if (mb_str_eq_cstr(const_name, "MAX")) { *out = mb_cval_char(0x10ffffu); return true; }
+        return false;
+    }
     if (mb_str_eq_cstr(type_name, "u8"))         { pk = MB_PRIM_U8; }
     else if (mb_str_eq_cstr(type_name, "u16"))   { pk = MB_PRIM_U16; }
     else if (mb_str_eq_cstr(type_name, "u32"))   { pk = MB_PRIM_U32; }
@@ -3454,6 +3548,29 @@ static MbConstVal cval_subseq(
     MbArena *arena, const MbConstVal *val, size_t start, size_t end, bool live
 );
 
+/* Const functions can be evaluated before their pattern paths are resolved.
+ * Read the bound in the current scope without mutating the shared pattern. */
+static bool eval_range_bound(MbConstEnv *env, MbSpan span, MbStr *segs, size_t count,
+                             MbStr resolved, MbU128 *magnitude, bool *negative) {
+    MbExpr path = { .kind = MB_EXPR_PATH, .span = span, .path_segs = segs,
+                    .path_seg_count = count, .resolved_enum_idx = -1, .resolved_variant_idx = -1 };
+    MbConstVal value;
+    MbFlow flow = {0};
+    if (resolved.len != 0u) {
+        if (!eval_const_item_internal(env, resolved, &value)) { return false; }
+    } else if (!eval_expr_flow(env, &path, MB_PRIM_NONE, &value, &flow)) { return false; }
+    if (value.kind == MB_CVAL_CHAR) {
+        *magnitude = mb_u128_from_u64(value.v.ch);
+        *negative = false;
+    } else if (cval_is_int(&value)) {
+        *magnitude = mb_cval_integer_magnitude(&value, negative);
+    } else {
+        ce_set_err(env, MB_CERR_TYPE_MISMATCH, span, "expected integer or char range bound");
+        return false;
+    }
+    return true;
+}
+
 static bool match_pat_rec(
     MbConstEnv *env,
     const MbPat *pat,
@@ -3485,10 +3602,10 @@ static bool match_pat_rec(
             MbU128 mag;
             MbU128 start = mb_u128_make(pat->int_val_hi, pat->int_val);
             bool neg = false;
-            if (pat->kind == MB_PAT_RANGE && pat->range_is_char) {
-                if (val->kind != MB_CVAL_CHAR) {
-                    return false;
-                }
+            bool start_neg = pat->is_neg;
+            bool end_neg = pat->range_end_neg;
+            MbU128 end = mb_u128_make(pat->range_end_val_hi, pat->range_end_val);
+            if (pat->kind == MB_PAT_RANGE && val->kind == MB_CVAL_CHAR) {
                 mag = mb_u128_from_u64(val->v.ch);
             } else {
                 if (!cval_is_int(val)) {
@@ -3499,12 +3616,19 @@ static bool match_pat_rec(
             if (pat->kind == MB_PAT_INT) {
                 return compare_pat_bound(mag, neg, start, pat->is_neg) == 0;
             }
-            if (!pat->range_no_start && compare_pat_bound(mag, neg, start, pat->is_neg) < 0) {
+            if ((pat->path_seg_count != 0u &&
+                 !eval_range_bound(env, pat->span, pat->path_segs, pat->path_seg_count,
+                                   pat->resolved_range_start, &start, &start_neg)) ||
+                (pat->range_end_seg_count != 0u &&
+                 !eval_range_bound(env, pat->span, pat->range_end_segs, pat->range_end_seg_count,
+                                   pat->resolved_range_end, &end, &end_neg))) {
+                return false;
+            }
+            if (!pat->range_no_start && compare_pat_bound(mag, neg, start, start_neg) < 0) {
                 return false;
             }
             if (!pat->range_no_end) {
-                MbU128 end = mb_u128_make(pat->range_end_val_hi, pat->range_end_val);
-                int cmp = compare_pat_bound(mag, neg, end, pat->range_end_neg);
+                int cmp = compare_pat_bound(mag, neg, end, end_neg);
                 return pat->range_inclusive ? cmp <= 0 : cmp < 0;
             }
             return true;
@@ -5127,7 +5251,19 @@ static bool label_matches(MbStr loop_label, MbStr flow_label) {
     return mb_str_eq(loop_label, flow_label);
 }
 
-/* A false match selects another arm. Reject unsupported drops before matching. */
+/* A failed bound evaluation must stop the match before another arm runs. */
+static bool match_in_scope(MbConstEnv *env, const MbPat *pat, const MbConstVal *val,
+                           bool *matched) {
+    bool result = match_pat_rec(env, pat, val, true);
+    if (env->last_err.kind != MB_CERR_NONE) {
+        pop_scope_locals(env, env->scope_depth);
+        env->scope_depth -= 1u;
+        return false;
+    }
+    if (matched != NULL) { *matched = result; }
+    return true;
+}
+
 static bool const_pattern_supported(MbConstEnv *env, const MbPat *pat) {
     if (pat == NULL) { return true; }
     if (pat->resolved_drop_with != NULL) {
@@ -5187,9 +5323,12 @@ static bool eval_stmt_flow(MbConstEnv *env, const MbStmt *st, MbFlow *flow) {
             }
             if (st->pat != NULL) {
                 size_t saved = env->local_count;
+                bool matched;
                 if (!const_pattern_supported(env, st->pat)) { return false; }
-                if (!match_pat_rec(env, st->pat, &init_v, true)) {
+                matched = match_pat_rec(env, st->pat, &init_v, true);
+                if (!matched || env->last_err.kind != MB_CERR_NONE) {
                     env->local_count = saved;
+                    if (env->last_err.kind != MB_CERR_NONE) { return false; }
                     if (st->else_branch != NULL) {
                         MbConstVal ignored;
                         return eval_expr_flow(env, st->else_branch, MB_PRIM_NONE, &ignored, flow);
@@ -5308,7 +5447,6 @@ static MbConstVal reflect_const_id(MbArena *arena, uint64_t id) {
 static bool reflect_field_offset(MbConstEnv *env, const MbReflectType *type,
                                  const MbVariantDecl *variant, size_t index, uint64_t *offset) {
     MbTypeLayout layout;
-    size_t i;
     if (variant == NULL) {
         if (type->ty->kind == MB_TY_TUPLE) {
             if (!mb_const_layout_of_type(env, type->ty, &layout)) { return false; }
@@ -5318,22 +5456,7 @@ static bool reflect_field_offset(MbConstEnv *env, const MbReflectType *type,
         *offset = layout.fields[index].offset;
         return true;
     }
-    if (!compute_enum_layout(env, type->definition, type->ty->name, &layout) ||
-        !align_up_checked(4u, layout.align, offset)) {
-        return false;
-    }
-    for (i = 0u; i <= index; i += 1u) {
-        const MbType *field_ty = variant->kind == MB_VAR_TUPLE
-            ? variant->tuple_tys[i] : variant->fields[i].ty;
-        if (!mb_const_layout_of_type(env, field_ty, &layout)) { return false; }
-        if (!align_up_checked(*offset, layout.align, offset) ||
-            (i < index && *offset > UINT64_MAX - layout.size)) {
-            ce_set_err(env, MB_CERR_OVERFLOW, variant->span, "reflected field offset overflow");
-            return false;
-        }
-        if (i < index) { *offset += layout.size; }
-    }
-    return true;
+    return compute_enum_layout(env, type->definition, type->ty->name, &layout, variant, index, offset);
 }
 
 static uint64_t reflect_hash_uint(uint64_t hash, uint64_t value) {
@@ -5869,7 +5992,7 @@ static bool eval_expr_flow(
                     mb_str_eq(rec->name, expr->resolved_ident_c_name)) {
                     return eval_const_item_internal(env, rec->name, out);
                 }
-                if (eval_prim_assoc_const(env, head, tail, out)) {
+                if (expr->path_seg_count == 2u && eval_prim_assoc_const(env, head, tail, out)) {
                     return true;
                 }
                 if (rec != NULL) {
@@ -6232,6 +6355,25 @@ static bool eval_expr_flow(
             }
             if (expr->rt_method == MB_RT_INT_FROM_STR_RADIX) {
                 return eval_integer_from_str_radix(env, expr, &eval_args[0], &eval_args[1], out);
+            }
+            if (expr->rt_method == MB_RT_INTRINSIC_DISCRIMINANT && expr->arg_count == 1u) {
+                const MbConstVal *arg = &eval_args[0];
+                MbConstVal number = mb_cval_u64(0u, MB_PRIM_U8);
+                if (expr->rt_extra_ty != NULL && expr->rt_extra_ty->is_enum_ty) {
+                    if (arg->kind == MB_CVAL_MUT_REF) { arg = mut_ref_target(env, arg->v.mut_ref); }
+                    if (arg == NULL || arg->kind != MB_CVAL_ENUM) {
+                        ce_set_err(env, MB_CERR_TYPE_MISMATCH, expr->span, "expected enum for discriminant");
+                        return false;
+                    }
+                    if (!eval_enum_discriminant(env, arg, expr->span, &number)) { return false; }
+                }
+                if (expr->resolved_ty->kind == MB_TY_NAMED) {
+                    MbConstField field = { mb_str_from_cstr("_mb_variant"), &number };
+                    *out = mb_cval_struct(env->arena, expr->resolved_ty->name, &field, 1u, false);
+                } else {
+                    *out = number;
+                }
+                return true;
             }
             if (resolved_const_fn(env, expr, &resolved_fn)) {
                 return eval_registered_const_call(env, &resolved_fn, expr, expr->callee,
@@ -6898,7 +7040,7 @@ static bool eval_expr_flow(
                     return true;
                 }
                 env->scope_depth = enter_depth;
-                matched = match_pat_rec(env, expr->let_pat, &scrut, true);
+                if (!match_in_scope(env, expr->let_pat, &scrut, &matched)) { return false; }
                 if (matched && expr->let_guard != NULL) {
                     MbConstVal gv;
                     if (!eval_expr_flow(env, expr->let_guard, MB_PRIM_BOOL, &gv, flow)) {
@@ -6965,8 +7107,10 @@ static bool eval_expr_flow(
                     if (flow->kind != MB_FLOW_NONE) {
                         return true;
                     }
+                    bool matched;
                     env->scope_depth = enter_depth;
-                    if (!match_pat_rec(env, expr->let_pat, &scrut, true)) {
+                    if (!match_in_scope(env, expr->let_pat, &scrut, &matched)) { return false; }
+                    if (!matched) {
                         pop_scope_locals(env, enter_depth);
                         env->scope_depth = enter_depth - 1u;
                         break;
@@ -7072,7 +7216,7 @@ static bool eval_expr_flow(
                     }
                     env->scope_depth = enter_depth;
                     if (expr->for_pat != NULL) {
-                        (void)match_pat_rec(env, expr->for_pat, &item_v, true);
+                        if (!match_in_scope(env, expr->for_pat, &item_v, NULL)) { return false; }
                     } else if (expr->name.len > 0u) {
                         push_local(env, expr->name, item_v, false, true);
                     }
@@ -7121,7 +7265,7 @@ static bool eval_expr_flow(
                     }
                     env->scope_depth = enter_depth;
                     if (expr->for_pat != NULL) {
-                        (void)match_pat_rec(env, expr->for_pat, &elem, true);
+                        if (!match_in_scope(env, expr->for_pat, &elem, NULL)) { return false; }
                     } else if (expr->name.len > 0u) {
                         push_local(env, expr->name, elem, false, true);
                     }
@@ -7163,7 +7307,7 @@ static bool eval_expr_flow(
                 if (!const_pattern_supported(env, arm->pat) ||
                     !const_pattern_supported(env, arm->guard_pat)) { return false; }
                 env->scope_depth = enter_depth;
-                matched = match_pat_rec(env, arm->pat, &scrut, true);
+                if (!match_in_scope(env, arm->pat, &scrut, &matched)) { return false; }
                 if (matched && arm->guard_pat != NULL && arm->guard_scrut != NULL) {
                     MbConstVal gs;
                     if (!eval_expr_flow(env, arm->guard_scrut, MB_PRIM_NONE, &gs, flow)) {
@@ -7176,7 +7320,7 @@ static bool eval_expr_flow(
                         env->scope_depth = enter_depth - 1u;
                         return true;
                     }
-                    matched = match_pat_rec(env, arm->guard_pat, &gs, true);
+                    if (!match_in_scope(env, arm->guard_pat, &gs, &matched)) { return false; }
                 }
                 if (matched && arm->guard != NULL) {
                     MbConstVal gv;

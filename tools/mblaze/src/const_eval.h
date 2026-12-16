@@ -428,6 +428,18 @@ bool mb_const_eval_array_len(MbConstEnv *env, const MbExpr *len_expr, uint64_t *
 bool mb_const_layout_of_type(MbConstEnv *env, const MbType *ty, MbTypeLayout *out_layout);
 bool mb_const_size_of(MbConstEnv *env, const MbType *ty, uint64_t *out_size);
 bool mb_const_align_of(MbConstEnv *env, const MbType *ty, uint64_t *out_align);
+/* Consume one dotted field path segment. A NULL remainder ends the path. */
+MbStr mb_offset_path_part(MbStr *path);
+bool mb_offset_field_matches(const MbItem *item, MbStr name, MbStr part);
+/* Resolve Variant.field for both constant layout and C member selection.
+ * Tuple fields use decimal indices. Returns NULL for an invalid path. */
+const MbType *mb_enum_offset_field(
+    const MbItem *en,
+    MbStr variant_name,
+    MbStr field_name,
+    const MbVariantDecl **variant,
+    size_t *index
+);
 bool mb_const_offset_of(
     MbConstEnv *env,
     const MbType *ty,

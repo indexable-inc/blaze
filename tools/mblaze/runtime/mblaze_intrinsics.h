@@ -14,6 +14,7 @@
  *   - Co-includable standalone OR after mblaze_rt.h / mblaze_core.h with zero duplicate symbols.
  */
 
+#include "mblaze_sys_state.h"
 #include <float.h>
 #include <limits.h>
 #include <stdbool.h>

@@ -359,8 +359,8 @@ static bool skip_inner_attrs(MbParser *p) {
 /* Parse outer attributes `#[...]`, flagging `#[cfg(test)]` and extracting `#[path = "..."]` */
 typedef struct MbItemAttrs {
     uint32_t align;
-    uint8_t tag_bytes;
-    bool tag_signed;
+    MbPrimKind tag_prim;
+    bool repr_c;
     bool linear;
     bool provide;
     bool drop_with;
@@ -369,12 +369,17 @@ typedef struct MbItemAttrs {
 
 static void apply_item_attrs(MbItem *it, const MbItemAttrs *attrs) {
     if (it->kind == MB_ITEM_FN && attrs->consumes) { it->is_consumes = true; }
-    if (it->kind == MB_ITEM_STRUCT) { it->repr_align = attrs->align; }
-    if (it->kind == MB_ITEM_ENUM) {
-        it->repr_tag_bytes = attrs->tag_bytes;
-        it->repr_tag_signed = attrs->tag_signed;
+    if (it->kind == MB_ITEM_STRUCT || it->kind == MB_ITEM_ENUM) {
+        it->repr_align = attrs->align;
+        it->repr_c = attrs->repr_c;
+        it->is_linear = attrs->linear;
     }
-    if (it->kind == MB_ITEM_STRUCT || it->kind == MB_ITEM_ENUM) { it->is_linear = attrs->linear; }
+    if (it->kind == MB_ITEM_ENUM) {
+        /* The Stage-0 C ABI uses a signed 32-bit C enum unless an explicit
+         * integer overrides it, independently of attribute ordering. */
+        it->repr_tag_prim = attrs->repr_c && attrs->tag_prim == MB_PRIM_NONE
+            ? MB_PRIM_I32 : attrs->tag_prim;
+    }
     if (it->kind == MB_ITEM_TRAIT) {
         it->is_provide = attrs->provide;
         it->is_drop_with = attrs->drop_with;
@@ -407,22 +412,25 @@ static bool parse_outer_attrs_ex(MbParser *p, bool *out_cfg_test, MbStr *out_pat
         if (attrs != NULL && mb_str_eq_cstr(p_peek(p, 1u)->text, "repr") &&
             p_peek(p, 2u)->kind == MB_TOK_LPAREN) {
             size_t i;
-            for (i = 3u; p_peek(p, i)->kind == MB_TOK_IDENT; i += 1u) {
+            for (i = 3u; p_peek(p, i)->kind != MB_TOK_RPAREN; i += 2u) {
                 MbStr name = p_peek(p, i)->text;
                 MbPrimKind prim = parse_prim_name(name);
-                uint8_t bytes = 0u;
-                if (prim == MB_PRIM_U8 || prim == MB_PRIM_I8) { bytes = 1u; }
-                else if (prim == MB_PRIM_U16 || prim == MB_PRIM_I16) { bytes = 2u; }
-                else if (prim == MB_PRIM_U32 || prim == MB_PRIM_I32) { bytes = 4u; }
-                else if (prim == MB_PRIM_U64 || prim == MB_PRIM_I64) { bytes = 8u; }
-                else if (prim == MB_PRIM_USIZE || prim == MB_PRIM_ISIZE) { bytes = (uint8_t)sizeof(size_t); }
-                if (bytes != 0u) {
-                    if (attrs->tag_bytes != 0u) {
+                if (p_peek(p, i)->kind != MB_TOK_IDENT) {
+                    p_error(p, p_peek(p, i)->span, "expected representation name in repr");
+                    return false;
+                }
+                if (prim == MB_PRIM_U8 || prim == MB_PRIM_I8 ||
+                    prim == MB_PRIM_U16 || prim == MB_PRIM_I16 ||
+                    prim == MB_PRIM_U32 || prim == MB_PRIM_I32 ||
+                    prim == MB_PRIM_U64 || prim == MB_PRIM_I64 ||
+                    prim == MB_PRIM_USIZE || prim == MB_PRIM_ISIZE) {
+                    if (attrs->tag_prim != MB_PRIM_NONE) {
                         p_error(p, p_peek(p, i)->span, "multiple integer representations in repr");
                         return false;
                     }
-                    attrs->tag_bytes = bytes;
-                    attrs->tag_signed = name.ptr[0] == 'i';
+                    attrs->tag_prim = prim;
+                } else if (mb_str_eq_cstr(name, "C")) {
+                    attrs->repr_c = true;
                 } else if (mb_str_eq_cstr(name, "align")) {
                     const MbToken *n = p_peek(p, i + 2u);
                     if (p_peek(p, i + 1u)->kind != MB_TOK_LPAREN || n->kind != MB_TOK_INT ||
@@ -434,9 +442,24 @@ static bool parse_outer_attrs_ex(MbParser *p, bool *out_cfg_test, MbStr *out_pat
                     }
                     if (n->int_val > attrs->align) { attrs->align = (uint32_t)n->int_val; }
                     i += 3u;
+                } else if (mb_str_eq_cstr(name, "packed") || mb_str_eq_cstr(name, "wire")) {
+                    /* Skip an optional argument without hiding subsequent hints. */
+                    if (p_peek(p, i + 1u)->kind == MB_TOK_LPAREN &&
+                        p_peek(p, i + 3u)->kind == MB_TOK_RPAREN) { i += 3u; }
+                } else if (!mb_str_eq_cstr(name, "Rust") && !mb_str_eq_cstr(name, "transparent") &&
+                           !mb_str_eq_cstr(name, "simd") && !mb_str_eq_cstr(name, "soa") &&
+                           !mb_str_eq_cstr(name, "blaze_record")) {
+                    char msg[MB_DIAG_MSG_CAP];
+                    (void)snprintf(msg, sizeof(msg), "unsupported representation in repr: %.*s",
+                                   (int)(name.len < 64u ? name.len : 64u), name.ptr);
+                    p_error(p, p_peek(p, i)->span, msg);
+                    return false;
                 }
-                if (p_peek(p, i + 1u)->kind != MB_TOK_COMMA) { break; }
-                i += 1u;
+                if (p_peek(p, i + 1u)->kind == MB_TOK_RPAREN) { break; }
+                if (p_peek(p, i + 1u)->kind != MB_TOK_COMMA) {
+                    p_error(p, p_peek(p, i + 1u)->span, "expected ',' or ')' in repr");
+                    return false;
+                }
             }
         }
         if ((out_derive_default != NULL || out_copy != NULL || out_clone != NULL || out_debug != NULL || out_ord != NULL) &&
@@ -1506,10 +1529,45 @@ static MbType *parse_type(MbParser *p) {
 
 static MbPat *parse_pattern(MbParser *p);
 
-static void parse_range_end_literal(MbParser *p, MbPat *pat) {
-    const MbToken *tok = p_advance(p);
-    pat->range_end_val = tok->int_val;
-    pat->range_end_val_hi = tok->int_val_hi;
+static bool starts_range_bound(MbTokKind kind) {
+    return kind == MB_TOK_MINUS || kind == MB_TOK_INT || kind == MB_TOK_CHAR ||
+           kind == MB_TOK_COLONCOLON || is_path_segment_tok(kind);
+}
+
+static bool eat_rest_pattern(MbParser *p) {
+    return p_at(p, MB_TOK_DOTDOT) && !starts_range_bound(p_peek(p, 1u)->kind) &&
+           p_eat(p, MB_TOK_DOTDOT);
+}
+
+static MbPat *parse_pattern_range(MbParser *p, MbPat *pat) {
+    pat->range_inclusive = p_advance(p)->kind == MB_TOK_DOTDOTEQ;
+    if (!pat->range_inclusive && !starts_range_bound(p_cur(p)->kind)) {
+        if (pat->range_no_start) {
+            pat->kind = MB_PAT_WILDCARD;
+        } else {
+            pat->range_no_end = true;
+        }
+    } else if (is_path_segment_tok(p_cur(p)->kind) || p_at(p, MB_TOK_COLONCOLON)) {
+        MbPathRef path;
+        if (!parse_path_ref(p, &path)) { return NULL; }
+        pat->range_end_segs = path.segs;
+        pat->range_end_seg_count = path.seg_count;
+    } else {
+        const MbToken *end;
+        pat->range_end_neg = p_eat(p, MB_TOK_MINUS);
+        if (!pat->range_end_neg && p_at(p, MB_TOK_CHAR) &&
+            (pat->range_no_start || pat->range_is_char || pat->path_seg_count != 0u)) {
+            pat->range_is_char = true;
+        } else if (pat->range_is_char || !p_at(p, MB_TOK_INT)) {
+            p_error_expected(p, "upper bound in range pattern");
+            return NULL;
+        }
+        end = p_advance(p);
+        pat->range_end_val = end->int_val;
+        pat->range_end_val_hi = end->int_val_hi;
+        pat->range_end_suffix = end->int_suffix;
+    }
+    return pat;
 }
 
 static MbPat *parse_single_pattern(MbParser *p) {
@@ -1548,7 +1606,7 @@ static MbPat *parse_single_pattern(MbParser *p) {
         vec_init(&subs, sizeof(MbPat *));
         while (!p_at(p, MB_TOK_RBRACKET) && !p_at(p, MB_TOK_EOF)) {
             MbPat *sub;
-            if (p_eat(p, MB_TOK_DOTDOT)) {
+            if (eat_rest_pattern(p)) {
                 /* Keep the rest position even without a binding. Elements
                  * after it are indexed from the end of the scrutinee. */
                 sub = alloc_pat(p, MB_PAT_WILDCARD, sp);
@@ -1597,7 +1655,7 @@ static MbPat *parse_single_pattern(MbParser *p) {
         vec_init(&subs, sizeof(MbPat *));
         while (!p_at(p, MB_TOK_RPAREN) && !p_at(p, MB_TOK_EOF)) {
             MbPat *sub;
-            if (p_eat(p, MB_TOK_DOTDOT)) {
+            if (eat_rest_pattern(p)) {
                 has_rest = true;
                 (void)p_eat(p, MB_TOK_COMMA);
                 break;
@@ -1632,123 +1690,29 @@ static MbPat *parse_single_pattern(MbParser *p) {
         return pat;
     }
 
-    /* Half-open range-to / full range pattern: `..=32`, `..32`, `..-1`, `..='z'`, `..` */
     if (tok->kind == MB_TOK_DOTDOTEQ || tok->kind == MB_TOK_DOTDOT) {
-        MbSpan sp = tok->span;
-        bool incl = (tok->kind == MB_TOK_DOTDOTEQ);
-        MbPat *pat;
-        (void)p_advance(p);
-        if (!incl && !p_at(p, MB_TOK_MINUS) && !p_at(p, MB_TOK_INT) &&
-            !p_at(p, MB_TOK_CHAR) && !is_path_segment_tok(p_cur(p)->kind) &&
-            p_cur(p)->kind != MB_TOK_COLONCOLON) {
-            return alloc_pat(p, MB_PAT_WILDCARD, sp);
-        }
-        pat = alloc_pat(p, MB_PAT_RANGE, sp);
+        MbPat *pat = alloc_pat(p, MB_PAT_RANGE, tok->span);
         pat->range_no_start = true;
-        pat->range_inclusive = incl;
-        if (p_at(p, MB_TOK_CHAR)) {
-            pat->range_is_char = true;
-            parse_range_end_literal(p, pat);
-        } else if (p_at(p, MB_TOK_MINUS) && p_peek(p, 1u)->kind == MB_TOK_INT) {
-            (void)p_advance(p);
-            pat->range_end_neg = true;
-            parse_range_end_literal(p, pat);
-        } else if (p_at(p, MB_TOK_INT)) {
-            parse_range_end_literal(p, pat);
-        } else if (is_path_segment_tok(p_cur(p)->kind) ||
-                   (p_at(p, MB_TOK_COLONCOLON) && is_path_segment_tok(p_peek(p, 1u)->kind))) {
-            MbPathRef end_path;
-            if (!parse_path_ref(p, &end_path)) {
-                return NULL;
-            }
-            pat->range_end_path = true;
-            pat->path_segs = end_path.segs;
-            pat->path_seg_count = end_path.seg_count;
-        } else {
-            p_error_expected(p, "upper bound in range pattern");
-            return NULL;
-        }
-        return pat;
+        return parse_pattern_range(p, pat);
     }
 
-    if (tok->kind == MB_TOK_MINUS) {
-        MbSpan sp = tok->span;
-        MbPat *pat;
-        (void)p_advance(p);
-        if (!p_at(p, MB_TOK_INT)) {
+    if (tok->kind == MB_TOK_MINUS || tok->kind == MB_TOK_INT || tok->kind == MB_TOK_CHAR) {
+        bool is_char = tok->kind == MB_TOK_CHAR;
+        MbPat *pat = alloc_pat(p, is_char ? MB_PAT_CHAR : MB_PAT_INT, tok->span);
+        pat->is_neg = p_eat(p, MB_TOK_MINUS);
+        if (pat->is_neg && !p_at(p, MB_TOK_INT)) {
             p_error_expected(p, "integer literal after '-' in pattern");
             return NULL;
         }
-        pat = alloc_pat(p, MB_PAT_INT, sp);
-        pat->is_neg = true;
-        pat->int_val = p_cur(p)->int_val;
-        pat->int_val_hi = p_cur(p)->int_val_hi;
-        (void)p_advance(p);
-        if (p_at(p, MB_TOK_DOTDOTEQ) || p_at(p, MB_TOK_DOTDOT)) {
-            bool incl = p_at(p, MB_TOK_DOTDOTEQ);
-            (void)p_advance(p);
-            pat->kind = MB_PAT_RANGE;
-            if (!incl && !p_at(p, MB_TOK_MINUS) && !p_at(p, MB_TOK_INT) &&
-                !is_path_segment_tok(p_cur(p)->kind) && p_cur(p)->kind != MB_TOK_COLONCOLON) {
-                pat->range_no_end = true;
-                pat->range_inclusive = true;
-                pat->range_end_val = UINT64_MAX;
-            } else {
-                bool end_neg = p_eat(p, MB_TOK_MINUS);
-                if (p_at(p, MB_TOK_INT)) {
-                    pat->range_inclusive = incl;
-                    pat->range_end_neg = end_neg;
-                    parse_range_end_literal(p, pat);
-                } else if (!end_neg && (is_path_segment_tok(p_cur(p)->kind) ||
-                                        p_at(p, MB_TOK_COLONCOLON))) {
-                    MbPathRef end_path;
-                    if (!parse_path_ref(p, &end_path)) { return NULL; }
-                    pat->range_inclusive = incl;
-                    pat->range_end_path = true;
-                    pat->path_segs = end_path.segs;
-                    pat->path_seg_count = end_path.seg_count;
-                } else {
-                    p_error_expected(p, "integer upper bound in range pattern");
-                    return NULL;
-                }
-            }
-        }
-        return pat;
-    }
-
-    if (tok->kind == MB_TOK_INT) {
-        MbPat *pat = alloc_pat(p, MB_PAT_INT, tok->span);
+        tok = p_advance(p);
         pat->int_val = tok->int_val;
         pat->int_val_hi = tok->int_val_hi;
-        (void)p_advance(p);
+        if (is_char) { pat->char_val = (uint32_t)tok->int_val; }
         if (p_at(p, MB_TOK_DOTDOTEQ) || p_at(p, MB_TOK_DOTDOT)) {
-            bool incl = p_at(p, MB_TOK_DOTDOTEQ);
-            (void)p_advance(p);
             pat->kind = MB_PAT_RANGE;
-            if (!incl && !p_at(p, MB_TOK_MINUS) && !p_at(p, MB_TOK_INT) &&
-                !is_path_segment_tok(p_cur(p)->kind) && p_cur(p)->kind != MB_TOK_COLONCOLON) {
-                pat->range_no_end = true;
-                pat->range_inclusive = true;
-                pat->range_end_val = UINT64_MAX;
-            } else {
-                bool end_neg = p_eat(p, MB_TOK_MINUS);
-                if (p_at(p, MB_TOK_INT)) {
-                    pat->range_inclusive = incl;
-                    pat->range_end_neg = end_neg;
-                    parse_range_end_literal(p, pat);
-                } else if (!end_neg && (is_path_segment_tok(p_cur(p)->kind) ||
-                                        p_at(p, MB_TOK_COLONCOLON))) {
-                    MbPathRef end_path;
-                    if (!parse_path_ref(p, &end_path)) { return NULL; }
-                    pat->range_inclusive = incl;
-                    pat->range_end_path = true;
-                    pat->path_segs = end_path.segs;
-                    pat->path_seg_count = end_path.seg_count;
-                } else {
-                    p_error_expected(p, "integer upper bound in range pattern");
-                    return NULL;
-                }
-            }
+            pat->range_is_char = is_char;
+            pat->range_start_suffix = tok->int_suffix;
+            return parse_pattern_range(p, pat);
         }
         return pat;
     }
@@ -1757,31 +1721,6 @@ static MbPat *parse_single_pattern(MbParser *p) {
         MbPat *pat = alloc_pat(p, MB_PAT_BOOL, tok->span);
         pat->bool_val = (tok->kind == MB_TOK_KW_TRUE);
         (void)p_advance(p);
-        return pat;
-    }
-
-    if (tok->kind == MB_TOK_CHAR) {
-        MbPat *pat = alloc_pat(p, MB_PAT_CHAR, tok->span);
-        pat->char_val = (uint32_t)tok->int_val;
-        (void)p_advance(p);
-        if (p_at(p, MB_TOK_DOTDOTEQ) || p_at(p, MB_TOK_DOTDOT)) {
-            bool incl = p_at(p, MB_TOK_DOTDOTEQ);
-            (void)p_advance(p);
-            pat->kind = MB_PAT_RANGE;
-            pat->range_is_char = true;
-            pat->int_val = (uint64_t)pat->char_val;
-            if (!incl && !p_at(p, MB_TOK_CHAR)) {
-                pat->range_no_end = true;
-                pat->range_inclusive = true;
-                pat->range_end_val = 0x10FFFFu;
-            } else if (p_at(p, MB_TOK_CHAR)) {
-                pat->range_inclusive = incl;
-                parse_range_end_literal(p, pat);
-            } else {
-                p_error_expected(p, "char upper bound in range pattern");
-                return NULL;
-            }
-        }
         return pat;
     }
 
@@ -1838,7 +1777,7 @@ static MbPat *parse_single_pattern(MbParser *p) {
         if (path.seg_count == 1u && p_eat(p, MB_TOK_AT)) {
             MbPat *sub;
             MbPat *pat;
-            if (p_eat(p, MB_TOK_DOTDOT)) {
+            if (eat_rest_pattern(p)) {
                 /* Subslice rest binding `rest @ ..` inside slice pattern */
                 pat = alloc_pat(p, MB_PAT_IDENT, path.span);
                 pat->name = path.segs[0];
@@ -1851,6 +1790,12 @@ static MbPat *parse_single_pattern(MbParser *p) {
             pat->name = path.segs[0];
             pat->inner = sub;
             return pat;
+        }
+        if (p_at(p, MB_TOK_DOTDOTEQ) || p_at(p, MB_TOK_DOTDOT)) {
+            MbPat *pat = alloc_pat(p, MB_PAT_RANGE, path.span);
+            pat->path_segs = path.segs;
+            pat->path_seg_count = path.seg_count;
+            return parse_pattern_range(p, pat);
         }
         if (path.seg_count >= 2u || p_at(p, MB_TOK_LPAREN) || p_at(p, MB_TOK_LBRACE)) {
             MbPat *pat = alloc_pat(p, MB_PAT_VARIANT, path.span);
@@ -1866,7 +1811,7 @@ static MbPat *parse_single_pattern(MbParser *p) {
                 pat->var_kind = MB_VAR_TUPLE;
                 while (!p_at(p, MB_TOK_RPAREN) && !p_at(p, MB_TOK_EOF)) {
                     MbPat *sub;
-                    if (p_eat(p, MB_TOK_DOTDOT)) {
+                    if (eat_rest_pattern(p)) {
                         pat->has_rest = true;
                         (void)p_eat(p, MB_TOK_COMMA);
                         break;
@@ -1968,34 +1913,6 @@ static MbPat *parse_single_pattern(MbParser *p) {
                     return NULL;
                 }
                 pat->field_pats = (MbFieldPat *)vec_freeze(p->arena, &fpats, 8u, &pat->field_pat_count);
-            }
-            return pat;
-        }
-        /* Const-path range pattern: `MIN..=MAX`, `RESULT..OPTION`, `MIN..` */
-        if (p_at(p, MB_TOK_DOTDOTEQ) || p_at(p, MB_TOK_DOTDOT)) {
-            bool incl = p_at(p, MB_TOK_DOTDOTEQ);
-            MbPat *pat = alloc_pat(p, MB_PAT_RANGE, path.span);
-            pat->path_segs = path.segs;
-            pat->path_seg_count = path.seg_count;
-            (void)p_advance(p);
-            if (!incl && !p_at(p, MB_TOK_MINUS) && !p_at(p, MB_TOK_INT) &&
-                !p_at(p, MB_TOK_CHAR) && !is_path_segment_tok(p_cur(p)->kind) &&
-                p_cur(p)->kind != MB_TOK_COLONCOLON) {
-                pat->range_no_end = true;
-                pat->range_inclusive = true;
-                pat->range_end_val = UINT64_MAX;
-            } else if (p_at(p, MB_TOK_INT)) {
-                pat->range_inclusive = incl;
-                parse_range_end_literal(p, pat);
-            } else if (p_at(p, MB_TOK_MINUS) && p_peek(p, 1u)->kind == MB_TOK_INT) {
-                (void)p_advance(p);
-                pat->range_inclusive = incl;
-                pat->range_end_neg = true;
-                parse_range_end_literal(p, pat);
-            } else if (is_path_segment_tok(p_cur(p)->kind) || p_at(p, MB_TOK_COLONCOLON)) {
-                MbPathRef end_path;
-                if (!parse_path_ref(p, &end_path)) { return NULL; }
-                pat->range_inclusive = incl;
             }
             return pat;
         }
@@ -3980,7 +3897,7 @@ static MbExpr *parse_block(MbParser *p) {
                 return NULL;
             }
             if (!is_comptime && !attrs.linear && !attrs.provide && !attrs.drop_with && !attrs.consumes &&
-                attrs.align == 0u && attrs.tag_bytes == 0u) { continue; }
+                attrs.align == 0u && !attrs.repr_c && attrs.tag_prim == MB_PRIM_NONE) { continue; }
         }
         if (p_at(p, MB_TOK_KW_LET)) {
             MbStmt *st = (MbStmt *)mb_arena_alloc(p->arena, sizeof(MbStmt), 8u);

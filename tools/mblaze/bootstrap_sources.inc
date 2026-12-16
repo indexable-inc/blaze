@@ -29,10 +29,11 @@ static bool select_sources(SourcePackage **packages, const ParallelCompileTask *
         (void)fprintf(stderr, "error[cache]: cannot enumerate source '%s'\n", root);
         return false;
     }
+    if (p->paths.count > SIZE_MAX / sizeof(*p->digests)) { return false; }
     p->digests = calloc(p->paths.count, sizeof(*p->digests));
     if (p->digests == NULL) { return false; }
     for (i = 0u; i < p->paths.count; ++i) {
-        if (!sha256_file(p->paths.files[i], p->digests[i], NULL)) { return false; }
+        if (!source_digest(p->paths.files[i], p->digests[i])) { return false; }
     }
     return true;
 }
@@ -47,12 +48,12 @@ static int source_digest_cmp(const void *a, const void *b) {
 }
 
 static bool hash_selected_sources(Sha256Ctx *hash, const SourcePackage *packages,
-                                  const ParallelCompileTask *task) {
+                                  const ParallelCompileTask *task, const char *generated) {
     const SourcePackage *p;
     SourceDigest *sorted;
     size_t count = 0u, n = 0u, i;
     for (p = packages; p != NULL; p = p->next) {
-        if (p->selected == task) {
+        if (task == NULL || p->selected == task) {
             if (p->paths.count > SIZE_MAX - count) { return false; }
             count += p->paths.count;
         }
@@ -61,14 +62,27 @@ static bool hash_selected_sources(Sha256Ctx *hash, const SourcePackage *packages
     sorted = (SourceDigest *)malloc(count * sizeof(*sorted));
     if (sorted == NULL) { return false; }
     for (p = packages; p != NULL; p = p->next) {
-        if (p->selected != task) { continue; }
+        if (task != NULL && p->selected != task) { continue; }
         for (i = 0u; i < p->paths.count; ++i) {
-            sorted[n].path = p->paths.files[i];
+            const char *path = p->paths.files[i];
+            /* Keep the generated queue exercise independent of --out-dir. */
+            if (generated != NULL && strcmp(path, generated) == 0) {
+                const char *slash = strrchr(path, '/');
+                if (slash != NULL) { path = slash + 1; }
+            }
+            sorted[n].path = path;
             sorted[n++].digest = p->digests[i];
         }
     }
     qsort(sorted, n, sizeof(*sorted), source_digest_cmp);
     for (i = 0u; i < n; ++i) {
+        if (i != 0u && strcmp(sorted[i - 1u].path, sorted[i].path) == 0) {
+            if (memcmp(sorted[i - 1u].digest, sorted[i].digest, 32u) != 0) {
+                free(sorted);
+                return false;
+            }
+            continue;
+        }
         cache_string(hash, sorted[i].path);
         sha256_update(hash, sorted[i].digest, 32u);
     }
@@ -92,39 +106,30 @@ static bool select_explicit_source(SourcePackage **packages, const ParallelCompi
     return select_sources(packages, task, path);
 }
 
-static bool cache_prepare_sources(ParallelCompileTask *tasks, size_t task_count,
-                                  const Stage1Crate *crates, size_t graph_count,
-                                  const char *rt_dir) {
-    char cwd[BOOTSTRAP_PATH_CAP], pal[BOOTSTRAP_PATH_CAP];
+static bool prepare_sources(ParallelCompileTask *tasks, size_t task_count,
+                            const Stage1Crate *crates, size_t graph_count,
+                            const char *rt_dir, SourceReceipt *receipt, bool verify) {
+    static const char default_pal[] = "tools/mblaze/runtime/blaze_sys_c99.rs";
+    char pal[BOOTSTRAP_PATH_CAP];
     SourcePackage *packages = NULL;
     Stage1Crate *standalone = NULL;
-    size_t i, j, prefix;
+    size_t i, j;
     Sha256Ctx common;
     bool ok = false;
+    if (!require_runtime_directory(rt_dir)) { return false; }
     for (i = 0u; i < task_count && !tasks[i].run_mblaze; ++i) {}
-    if (i == task_count) { return true; }
-#ifdef _WIN32
-    if (_getcwd(cwd, (int)sizeof(cwd)) == NULL) { return false; }
-    for (j = 0u; cwd[j] != '\0'; ++j) {
-        if (cwd[j] == '\\') { cwd[j] = '/'; }
-    }
-#else
-    if (getcwd(cwd, sizeof(cwd)) == NULL) { return false; }
-#endif
-    prefix = strlen(cwd);
-    if (prefix != 0u && cwd[prefix - 1u] == '/') { --prefix; }
+    if (i == task_count) { return receipt == NULL; }
     sha256_init(&common);
-    cache_string(&common, "mblaze-c-v2");
+    cache_string(&common, "mblaze-c-v4");
     if (!cache_hash_file(&common, "Cargo.toml") ||
         !cache_hash_file(&common, tasks[i].mblaze_argv[0]) ||
         !path_join2(pal, sizeof(pal), rt_dir, "blaze_sys_c99.rs") ||
         !cache_hash_file(&common, pal)) { return false; }
-    if (strcmp(pal, "tools/mblaze/runtime/blaze_sys_c99.rs") != 0 &&
-        os_is_file("tools/mblaze/runtime/blaze_sys_c99.rs")) {
-        cache_string(&common, "tools/mblaze/runtime/blaze_sys_c99.rs");
-        if (!cache_hash_file(&common, "tools/mblaze/runtime/blaze_sys_c99.rs")) { return false; }
+    if (strcmp(pal, default_pal) != 0 && path_kind(default_pal) != PATH_MISSING) {
+        cache_string(&common, default_pal);
+        if (!cache_hash_file(&common, default_pal)) { return false; }
     }
-    if (os_is_file("Cargo.lock")) {
+    if (path_kind("Cargo.lock") != PATH_MISSING) {
         cache_string(&common, "Cargo.lock");
         if (!cache_hash_file(&common, "Cargo.lock")) { return false; }
     }
@@ -139,11 +144,15 @@ static bool cache_prepare_sources(ParallelCompileTask *tasks, size_t task_count,
         for (j = 0u; argv[j] != NULL; ++j) {
             const char *arg = argv[j];
             cache_string(&hash, arg);
-            if (strcmp(arg, "-o") == 0) { ++j; continue; }
+            if (strcmp(arg, "-o") == 0) {
+                if (argv[++j] == NULL) { goto done; }
+                continue;
+            }
             if (strcmp(arg, "--workspace") == 0 || strcmp(arg, "--workspace-pkg") == 0 ||
                 strcmp(arg, "--extern") == 0 || strcmp(arg, "--crate-name") == 0 ||
                 strcmp(arg, "--max-errors") == 0) {
                 const char *value = argv[++j];
+                if (value == NULL) { goto done; }
                 cache_string(&hash, value);
                 if (strcmp(arg, "--workspace") == 0) { workspace = value; }
                 if (strcmp(arg, "--workspace-pkg") == 0) { pkg = value; }
@@ -172,6 +181,10 @@ static bool cache_prepare_sources(ParallelCompileTask *tasks, size_t task_count,
                 graph = standalone;
             }
             if (count == 0u) { goto done; }
+            /* A binary-only workspace root has no library row. Its manifest
+             * and source files still participate in workspace discovery. */
+            if (workspace != NULL && (pkg == NULL || receipt != NULL) &&
+                !select_sources(&packages, pkg == NULL ? task : NULL, workspace)) { goto done; }
             root = count - 1u;
             if (pkg != NULL || workspace == NULL) {
                 const char *name = pkg != NULL ? pkg : task->label;
@@ -180,28 +193,47 @@ static bool cache_prepare_sources(ParallelCompileTask *tasks, size_t task_count,
             }
             for (j = 0u; j <= root; ++j) {
                 const char *dir;
-                /* A bin-only root has no library row. Its input package is
-                 * selected above, and all library rows are dependencies. */
                 if ((pkg != NULL || workspace == NULL) && !graph[root].closure[j]) { continue; }
                 dir = graph[j].crate_dir;
-                if (strncmp(dir, cwd, prefix) != 0 || dir[prefix] != '/') {
-                    (void)fprintf(stderr, "error[cache]: package outside workspace '%s'\n", dir);
-                    goto done;
-                }
-                dir += prefix + 1u;
                 cache_string(&hash, dir);
                 sha256_update(&hash, graph[j].features, 32u);
                 if (!select_sources(&packages, task, dir)) { goto done; }
             }
         }
         cache_string(&hash, "");
-        if (!hash_selected_sources(&hash, packages, task)) { goto done; }
+        if (!hash_selected_sources(&hash, packages, task, NULL)) { goto done; }
         sha256_final(&hash, digest);
-        sha256_to_hex(digest, task->c_key);
+        if (verify) {
+            char key[65];
+            sha256_to_hex(digest, key);
+            if (strcmp(task->c_key, key) != 0) {
+                (void)fprintf(stderr, "error[sources]: inputs changed for '%s'\n", task->label);
+                goto done;
+            }
+        } else {
+            sha256_to_hex(digest, task->c_key);
+        }
+    }
+    /* The receipt covers the union of every task's discovered packages,
+     * loose inputs and externs, plus the native side of the link. */
+    if (receipt != NULL) {
+        Sha256Ctx hash;
+        sha256_init(&hash);
+        if (!select_sources(&packages, NULL, "Cargo.toml") ||
+            (path_kind("Cargo.lock") != PATH_MISSING && !select_sources(&packages, NULL, "Cargo.lock")) ||
+            !select_sources(&packages, NULL, rt_dir) ||
+            (strcmp(pal, default_pal) != 0 && path_kind(default_pal) != PATH_MISSING &&
+             !select_sources(&packages, NULL, default_pal)) ||
+            !select_sources(&packages, NULL, receipt->driver) ||
+            !hash_selected_sources(&hash, packages, NULL, receipt->generated)) { goto done; }
+        sha256_final(&hash, receipt->digest);
     }
     ok = true;
 done:
-    if (!ok) { (void)fprintf(stderr, "error[cache]: incomplete inputs for '%s'\n", tasks[i].label); }
+    if (!ok) {
+        (void)fprintf(stderr, "error[sources]: cannot verify inputs for '%s'\n",
+                      i < task_count ? tasks[i].label : "receipt");
+    }
     while (packages != NULL) {
         SourcePackage *p = packages;
         packages = p->next;
@@ -212,4 +244,15 @@ done:
     }
     free(standalone);
     return ok;
+}
+
+/* Workers leave generated C in the locked staging directory. Only the
+ * coordinator publishes, after checking the whole dispatch and receipt. */
+static bool publish_generated_c(const char *dir, const ParallelCompileTask *tasks, size_t count) {
+    size_t i;
+    for (i = 0u; i < count; ++i) {
+        if (tasks[i].publish_c &&
+            !cache_publish(dir, "c", tasks[i].c_key, tasks[i].c_path)) { return false; }
+    }
+    return true;
 }
