@@ -98,7 +98,22 @@ struct Summaries<'a> {
     consumes_params: u64,
 }
 
-impl Summaries<'_> {
+impl<'a> Summaries<'a> {
+    fn new(alloc: Alloc<'a>, consumes: bool, linear_params: u64, consumes_params: u64) -> Self {
+        Self {
+            nodes: Covariant::new(Vec::new(), alloc),
+            index: Covariant::new(Vec::new(), alloc),
+            variants: Covariant::new(Vec::new(), alloc),
+            fields: Covariant::new(Vec::new(), alloc),
+            callees: Covariant::new(Vec::new(), alloc),
+            drop_with_impls: Covariant::new(Vec::new(), alloc),
+            drop_with_patterns: Covariant::new(Vec::new(), alloc),
+            consumes,
+            linear_params,
+            consumes_params,
+        }
+    }
+
     fn node(&self, k: tc::ItemKey) -> Option<&Node> {
         let i = self.index.binary_search_by_key(&k, |&(x, _)| x).ok()?;
         self.nodes.as_slice().get(self.index[i].1 as usize)
@@ -134,42 +149,107 @@ struct LinearView<'a, 's> {
     resolution: RefCell<Option<blaze_mem::Frame>>,
 }
 
-impl LinearView<'_, '_> {
-    /// Whether `ty` (in `tys`) holds any linear value according to `self.s`.
-    fn ty_holds_linear(&self, tys: tc::PTys<'_>, ty: tc::PTy, depth: u32) -> bool {
-        if depth > 16 {
-            return false;
+/// Owned edges shared by gathering, field summaries and contextual teardown.
+/// Future output is produced by polling. Only the interior stores values.
+enum Payload<'a> {
+    Adt(tc::ItemKey, &'a [tc::PTy]),
+    Param(u32),
+    Parts(&'a [tc::PTy], Option<tc::PTy>),
+}
+
+fn payload<'a>(tys: tc::PTys<'a>, t: tc::PTy, through: bool) -> Result<Payload<'a>, ()> {
+    let list = |l| tys.list(l).map_err(|_| ());
+    Ok(match tys.node(t).map_err(|_| ())? {
+        N::Adt(k, args) => Payload::Adt(k, list(args)?),
+        N::Param(i) => Payload::Param(i),
+        N::Tuple(l) | N::Record(_, l) | N::Union(l) | N::Opaque(_, l) | N::Dynamic(l)
+        | N::ExTrait(_, l) | N::Closure { args: l, .. } | N::Coroutine { args: l, .. }
+        | N::Alias { args: l, .. } => Payload::Parts(list(l)?, None),
+        N::ExProj { args, term, .. } => Payload::Parts(list(args)?, Some(term)),
+        N::Array(e, _) | N::Slice(e) | N::Pat(e, _) | N::Future(_, _, e) => Payload::Parts(&[], Some(e)),
+        N::Ref(_, e) | N::Ptr(_, e) | N::OutRef(e) => Payload::Parts(&[], through.then_some(e)),
+        N::Bool | N::Char | N::Int(_) | N::Uint(_) | N::Float(_) | N::Str | N::Never
+        | N::FnDef(..) | N::Infer | N::Error | N::ConstValue { .. } | N::ConstParam(_)
+        | N::ExAuto(_) | N::Foreign(_) | N::FnPtr(..) => Payload::Parts(&[], None),
+    })
+}
+
+struct CandidateTier<'a> {
+    bindings: &'a [CandidateBinding],
+    converted: bool,
+}
+
+const MAX_DROP_DEPTH: u32 = 16;
+
+fn held_argument(adt: LinearAdt, index: usize) -> bool {
+    adt.holder || adt.boxed || (index < 64 && adt.holds.args & (1u64 << index) != 0)
+}
+
+/// Replay one use per local at a join, plus a second use if any one path
+/// reads it after moving it. Only the caller knows whether that move is Copy.
+struct AlternativeUse {
+    local: u32,
+    moved_in: Option<usize>,
+    reused: bool,
+}
+
+fn alternatives(
+    count: usize,
+    used: &mut dyn FnMut(u32, bool) -> Result<(), LinearKind>,
+    mut visit: impl FnMut(usize, &mut dyn FnMut(u32, bool) -> Result<(), LinearKind>) -> Option<Result<(), LinearKind>>,
+) -> Option<Result<(), LinearKind>> using alloc: Alloc<'_> {
+    if count == 1 {
+        return visit(0, used);
+    }
+    let mut uses = guard(Vec::<AlternativeUse>::new(), alloc);
+    for branch in 0..count {
+        let result = visit(branch, &mut |local, consumes| {
+            if let Some(entry) = uses.0.iter_mut().find(|entry| entry.local == local) {
+                entry.reused |= entry.moved_in == Some(branch);
+                if consumes {
+                    entry.moved_in = Some(branch);
+                }
+            } else {
+                with alloc = alloc {
+                    uses.0.push(AlternativeUse { local, moved_in: consumes.then_some(branch), reused: false });
+                }
+            }
+            Ok(())
+        })?;
+        if let Err(kind) = result {
+            return Some(Err(kind));
         }
-        match tys.node(ty) {
-            Ok(tc::PNode::Adt(k, args)) => {
-                let Some(n) = self.s.node(k) else {
-                    return false;
-                };
-                if n.adt.mark == Mark::Linear || n.adt.holds.fixed & HOLDS_LINEAR != 0 {
-                    return true;
-                }
-                if n.adt.holds.args != 0 {
-                    let Ok(list) = tys.list(args) else { return false };
-                    for (j, &a) in list.iter().enumerate().take(64) {
-                        if n.adt.holds.args & (1u64 << j) != 0 && self.ty_holds_linear(tys, a, depth + 1) {
-                            return true;
-                        }
-                    }
-                }
-                false
+    }
+    for entry in uses.0.iter() {
+        if let Err(kind) = used(entry.local, entry.moved_in.is_some()) {
+            return Some(Err(kind));
+        }
+        if entry.reused && let Err(kind) = used(entry.local, false) {
+            return Some(Err(kind));
+        }
+    }
+    Some(Ok(()))
+}
+
+impl LinearView<'_, '_> {
+    /// A negative answer skips teardown. Require a complete walk to give it.
+    fn ty_holds_linear(&self, tys: tc::PTys<'_>, ty: tc::PTy, depth: u32) -> bool {
+        if depth > MAX_DROP_DEPTH {
+            return true;
+        }
+        match payload(tys, ty, false) {
+            Ok(Payload::Adt(k, args)) => {
+                let Some(adt) = self.adt(k) else { return true };
+                adt.mark == Mark::Linear || adt.holds.fixed & HOLDS_LINEAR != 0
+                    || (args.len() > 64 && (adt.holder || adt.boxed || adt.holds.args != 0))
+                    || args.iter().enumerate().any(|(j, &arg)| {
+                        held_argument(adt, j) && self.ty_holds_linear(tys, arg, depth + 1)
+                    })
             }
-            Ok(N::Tuple(l) | N::Record(_, l) | N::Union(l)) => {
-                tys.list(l).is_ok_and(|sl| sl.iter().any(|&e| self.ty_holds_linear(tys, e, depth + 1)))
-            }
-            Ok(tc::PNode::Array(e, _) | tc::PNode::Slice(e) | tc::PNode::Pat(e, _)) => {
-                self.ty_holds_linear(tys, e, depth + 1)
-            }
-            Ok(N::Bool | N::Char | N::Int(_) | N::Uint(_) | N::Float(_) | N::Str | N::Never
-                | N::OutRef(_) | N::FnDef(..) | N::Closure { .. } | N::Future(..)
-                | N::Coroutine { .. } | N::Alias { .. } | N::Opaque(..) | N::Infer | N::Error
-                | N::ConstValue { .. } | N::ConstParam(_) | N::Dynamic(_) | N::ExTrait(..)
-                | N::ExProj { .. } | N::ExAuto(_) | N::Foreign(_)
-                | N::FnPtr(..) | N::Ref(..) | N::Ptr(..) | N::Param(_)) | Err(_) => false,
+            Ok(Payload::Parts(args, term)) => args.iter().copied().chain(term)
+                .any(|arg| self.ty_holds_linear(tys, arg, depth + 1)),
+            Ok(Payload::Param(i)) => i >= 64 || self.s.linear_params & (1u64 << i) != 0,
+            Err(()) => true,
         }
     }
 
@@ -179,63 +259,98 @@ impl LinearView<'_, '_> {
         &self,
         work_tys: &mut tc::PortableTys<'a>,
         ty: tc::PTy,
-        candidates: &[&[CandidateBinding]],
+        candidates: &[CandidateTier<'_>],
         scratch: &mut Vec<tc::drop_with::ScopeBinding>,
+        used: &mut dyn FnMut(u32, bool) -> Result<(), LinearKind>,
         depth: u32,
     ) -> Option<Result<(), LinearKind>> using alloc: Alloc<'a> {
-        if depth > 16 {
+        if depth > MAX_DROP_DEPTH {
             return None;
         }
         let lookup = |shape: tc::Shape| self.s.drop_with_for(shape);
         let mut needs = guard(Vec::new(), alloc);
         drop_with::resolve_all_needs(&lookup, self.store_tys, work_tys.view(), ty, &mut needs.0);
         if !needs.0.is_empty() {
-            // Resolve each leaf separately. A composite can need different capabilities
-            // from different frames. A blocked or moved inner binding still shadows.
-            let mut selected = MultiResolveOutcome::Missing;
-            for &tier in candidates {
-                selected = drop_with::select_need_for_candidates(
-                    needs.0.as_slice(), tier, self.store_tys, work_tys.view(), scratch,
-                );
-                if !matches!(selected, MultiResolveOutcome::Missing) {
-                    break;
-                }
-            }
-            let direct = match selected {
-                MultiResolveOutcome::Resolved { .. } => Ok(()),
-                MultiResolveOutcome::Missing => Err(LinearKind::DropWithMissing),
-                MultiResolveOutcome::Ambiguous { .. } => Err(LinearKind::DropWithAmbiguous),
-                MultiResolveOutcome::BlockedByBorrow { .. } => Err(LinearKind::DropWithBlockedByBorrow),
-                MultiResolveOutcome::Uninitialized { .. } => Err(LinearKind::DropWithUninitialized),
-            };
-            if let Err(k) = direct {
-                return Some(Err(k));
-            }
-            // Gate G4 parametric `#[blaze::holds]` / `Box<T>` container check: if the container
-            // carries `#[blaze::holds]` (or `Box`) and holds any linear element type argument `T`,
-            // verify that `T` ALSO satisfies `DropWith<C>` against the live context bindings (so
-            // `Vec<LinearNoDropWith>` is never silently dropped, while `Vec<u32>` stays normal and
-            // `Vec<Buf>` / `Vec<Vec<Buf>>` verify element teardown recursively).
-            if let Ok(tc::PNode::Adt(adt_k, args)) = work_tys.view().node(ty) {
-                let n = self.s.node(adt_k)?;
-                if !n.adt.holder && !n.adt.boxed {
-                    return Some(Ok(()));
-                }
-                let mut elem_args = guard(Vec::new(), alloc);
-                if let Ok(list) = work_tys.view().list(args) {
-                    elem_args.0.extend_from_slice(list);
-                }
-                for &arg in elem_args.0.iter() {
-                    if !self.ty_holds_linear(work_tys.view(), arg, 0) {
-                        continue;
+            // Resolve each leaf separately. A blocked or moved inner binding still shadows.
+            let mut binding = None;
+            for tier in candidates {
+                match drop_with::select_need_for_candidates(
+                    needs.0.as_slice(), tier.bindings, self.store_tys, work_tys.view(), scratch,
+                ) {
+                    MultiResolveOutcome::Resolved { need_idx, local } => {
+                        let by_value = needs.0[need_idx].kind == drop_with::NeedKind::ByValue;
+                        binding = Some((local, by_value && !tier.converted, needs.0[need_idx]));
+                        break;
                     }
-                    match self.resolve_ty_in_work(work_tys, arg, candidates, scratch, depth + 1)? {
-                        Ok(()) => {}
-                        Err(k) => return Some(Err(k)),
+                    MultiResolveOutcome::Missing => {}
+                    MultiResolveOutcome::Ambiguous { .. } => return Some(Err(LinearKind::DropWithAmbiguous)),
+                    MultiResolveOutcome::BlockedByBorrow { .. } => return Some(Err(LinearKind::DropWithBlockedByBorrow)),
+                    MultiResolveOutcome::Uninitialized { .. } => return Some(Err(LinearKind::DropWithUninitialized)),
+                }
+            }
+            let Some((local, consumes, selected)) = binding else { return Some(Err(LinearKind::DropWithMissing)) };
+            // A direct impl may delegate just one arm of Result<T, E>. Prove teardown
+            // for every held argument. These are proofs for one outer call, not
+            // additional calls that each move the same lexical context.
+            if let N::Adt(k, args) = work_tys.view().node(ty).ok()? {
+                let adt = self.adt(k)?;
+                let list = work_tys.view().list(args).ok()?;
+                if list.len() > 64 {
+                    return None;
+                }
+                let mut elems = guard(Vec::new(), alloc);
+                let mut held = 0u64;
+                for (j, &arg) in list.iter().enumerate() {
+                    if held_argument(adt, j) && self.ty_holds_linear(work_tys.view(), arg, 0) {
+                        held |= 1u64 << j;
+                        elems.0.push(arg);
                     }
                 }
+                if held != 0 && !adt.holder && !adt.boxed && adt.mark != Mark::Linear {
+                    let patterns = lookup(tc::Shape::Adt(k));
+                    for pattern in patterns {
+                        let N::Adt(_, params) = self.store_tys.node(pattern.self_ty).ok()? else { return None };
+                        let params = self.store_tys.list(params).ok()?;
+                        let mut covered = true;
+                        for (j, &param) in params.iter().enumerate().take(64) {
+                            if held & (1u64 << j) != 0 && matches!(self.store_tys.node(param).ok()?, N::Param(_))
+                                && !pattern.delegates.contains(&Some(param))
+                            {
+                                covered = false;
+                                break;
+                            }
+                        }
+                        if covered {
+                            continue;
+                        }
+                        // A delegated need identifies the inner context, not its outer
+                        // impl. With multiple impls, isolate just this root and keep
+                        // the full lookup for recursive delegates (including nested Self).
+                        if patterns.len() == 1 {
+                            return None;
+                        }
+                        let root = core::cell::Cell::new(true);
+                        needs.0.clear();
+                        drop_with::resolve_all_needs(
+                            &|shape| if root.replace(false) { core::slice::from_ref(pattern) } else { lookup(shape) },
+                            self.store_tys, work_tys.view(), ty, &mut needs.0,
+                        );
+                        if needs.0.iter().any(|n| n.kind == selected.kind && n.subst == selected.subst
+                            && drop_with::ptys_equal(self.store_tys, n.base_pat, self.store_tys, selected.base_pat, 0))
+                        {
+                            return None;
+                        }
+                    }
+                }
+                for &arg in elems.0.iter() {
+                    if let Err(kind) = self.resolve_ty_in_work(
+                        work_tys, arg, candidates, scratch, &mut |_, _| Ok(()), depth + 1,
+                    )? {
+                        return Some(Err(kind));
+                    }
+                }
             }
-            return Some(Ok(()));
+            return Some(used(local, consumes));
         }
 
         // Non-linear sibling field inside a composite needs no `DropWith` context.
@@ -246,7 +361,20 @@ impl LinearView<'_, '_> {
         // Structural composite auto-`DropWith<C>`: decompose structs, enums, tuples, records, arrays.
         let node = work_tys.view().node(ty).ok()?;
         match node {
-            N::Tuple(l) | N::Record(_, l) | N::Union(l) => {
+            N::Union(l) => {
+                let mut elems = guard(Vec::new(), alloc);
+                elems.0.extend_from_slice(work_tys.view().list(l).ok()?);
+                alternatives(elems.0.len(), used, |i, branch| {
+                    let elem = elems.0[i];
+                    if !self.ty_holds_linear(work_tys.view(), elem, 0) {
+                        return Some(Ok(()));
+                    }
+                    with alloc = alloc {
+                        self.resolve_ty_in_work(work_tys, elem, candidates, scratch, branch, depth + 1)
+                    }
+                })
+            }
+            N::Tuple(l) | N::Record(_, l) => {
                 let mut elems = guard(Vec::new(), alloc);
                 elems.0.extend_from_slice(work_tys.view().list(l).ok()?);
                 let mut saw_linear = false;
@@ -255,23 +383,36 @@ impl LinearView<'_, '_> {
                         continue;
                     }
                     saw_linear = true;
-                    match self.resolve_ty_in_work(work_tys, elem, candidates, scratch, depth + 1)? {
+                    match self.resolve_ty_in_work(work_tys, elem, candidates, scratch, used, depth + 1)? {
                         Ok(()) => {}
                         Err(k) => return Some(Err(k)),
                     }
                 }
                 if saw_linear { Some(Ok(())) } else { None }
             }
-            tc::PNode::Array(elem, _) => {
+            tc::PNode::Array(elem, len) => {
                 if !self.ty_holds_linear(work_tys.view(), elem, 0) {
                     return if depth == 0 { None } else { Some(Ok(())) };
                 }
-                self.resolve_ty_in_work(work_tys, elem, candidates, scratch, depth + 1)
+                // One structural call per element. The second by-value use suffices
+                // to disprove a non-Copy context, regardless of the array length.
+                let count = work_tys.view().value_u64(len);
+                let mut elements = |local, consumes| {
+                    if count != Some(0) {
+                        used(local, consumes)?;
+                        if consumes && count != Some(1) {
+                            used(local, consumes)?;
+                        }
+                    }
+                    Ok(())
+                };
+                self.resolve_ty_in_work(work_tys, elem, candidates, scratch, &mut elements, depth + 1)
             }
             tc::PNode::Adt(adt_k, args) => {
                 let n = self.s.node(adt_k)?;
+                let (v_start, v_count) = n.variants?;
                 if n.inert {
-                    return if depth == 0 { None } else { Some(Ok(())) };
+                    return None;
                 }
                 // A field's destructor cannot discharge an explicit linear mark on
                 // its owner. Only the direct impl path above can do that.
@@ -279,11 +420,14 @@ impl LinearView<'_, '_> {
                     return None;
                 }
                 let mut subst_args = guard(Vec::new(), alloc);
-                subst_args.0.extend_from_slice(work_tys.view().list(args).ok()?);
-                let (v_start, v_count) = n.variants?;
+                let list = work_tys.view().list(args).ok()?;
+                if list.len() > 64 {
+                    return None;
+                }
+                subst_args.0.extend_from_slice(list);
                 let mut saw_linear = false;
-                for v in v_start..v_start + v_count {
-                    let (f_start, f_count) = self.s.variants[v as usize];
+                let result = alternatives(v_count as usize, used, |v, branch| with alloc = alloc {
+                    let (f_start, f_count) = self.s.variants[v_start as usize + v];
                     for f in f_start..f_start + f_count {
                         let (raw_fty, f_holds) = self.s.fields[f as usize];
                         if f_holds.fixed & HOLDS_LINEAR == 0 && f_holds.args == 0 {
@@ -301,13 +445,14 @@ impl LinearView<'_, '_> {
                             continue;
                         }
                         saw_linear = true;
-                        match self.resolve_ty_in_work(work_tys, fty, candidates, scratch, depth + 1)? {
+                        match self.resolve_ty_in_work(work_tys, fty, candidates, scratch, branch, depth + 1)? {
                             Ok(()) => {}
                             Err(k) => return Some(Err(k)),
                         }
                     }
-                }
-                if saw_linear { Some(Ok(())) } else { None }
+                    Some(Ok(()))
+                })?;
+                saw_linear.then_some(result)
             }
             N::Bool | N::Char | N::Int(_) | N::Uint(_) | N::Float(_) | N::Str | N::Never
             | N::OutRef(_) | N::FnDef(..) | N::Closure { .. } | N::Future(..)
@@ -370,6 +515,16 @@ impl LinearFacts for LinearView<'_, '_> {
         self_ty: tc::PTy,
         candidates: &[DropWithCandidate],
     ) -> Option<Result<(), LinearKind>> {
+        self.resolve_drop_with_tracking(tys, self_ty, candidates, &mut |_, _| Ok(()))
+    }
+
+    fn resolve_drop_with_tracking(
+        &self,
+        tys: tc::PTys<'_>,
+        self_ty: tc::PTy,
+        candidates: &[DropWithCandidate],
+        used: &mut dyn FnMut(u32, bool) -> Result<(), LinearKind>,
+    ) -> Option<Result<(), LinearKind>> {
         if self.s.drop_with_impls.is_empty() {
             return None;
         }
@@ -389,11 +544,11 @@ impl LinearFacts for LinearView<'_, '_> {
             let mut rest = work_cands.0.as_slice();
             for tier in DropWithCandidate::tiers(candidates) {
                 let (frame, tail) = rest.split_at(tier.len());
-                tiers.0.push(frame);
+                tiers.0.push(CandidateTier { bindings: frame, converted: tier[0].converted });
                 rest = tail;
             }
             let mut bindings = guard(Vec::new(), alloc);
-            self.resolve_ty_in_work(&mut work_tys, root_ty, tiers.0.as_slice(), &mut bindings.0, 0)
+            self.resolve_ty_in_work(&mut work_tys, root_ty, tiers.0.as_slice(), &mut bindings.0, used, 0)
         }).expect("borrow_linear: could not reserve scratch for DropWith resolution")
     }
 }
@@ -415,81 +570,65 @@ fn adts_in(
         if *steps > MOST_STEPS {
             return Err(());
         }
-        match tys.node(t) {
-            Ok(tc::PNode::Adt(k, args)) => {
+        match payload(tys, t, through)? {
+            Payload::Adt(k, args) => {
                 if !out.contains(&k) {
                     out.push(k);
                 }
-                stack.extend_from_slice(tys.list(args).map_err(|_| ())?);
+                stack.extend_from_slice(args);
             }
-            Ok(N::Tuple(l) | N::Record(_, l) | N::Union(l)) => stack.extend_from_slice(tys.list(l).map_err(|_| ())?),
-            Ok(tc::PNode::Array(e, _) | tc::PNode::Slice(e) | tc::PNode::Pat(e, _)) => stack.push(e),
-            Ok(tc::PNode::Ref(_, e) | tc::PNode::Ptr(_, e)) if through => stack.push(e),
-            Ok(N::Bool | N::Char | N::Int(_) | N::Uint(_) | N::Float(_) | N::Str | N::Never
-                | N::OutRef(_) | N::FnDef(..) | N::Closure { .. } | N::Future(..)
-                | N::Coroutine { .. } | N::Alias { .. } | N::Opaque(..) | N::Infer | N::Error
-                | N::ConstValue { .. } | N::ConstParam(_) | N::Dynamic(_) | N::ExTrait(..)
-                | N::ExProj { .. } | N::ExAuto(_) | N::Foreign(_)
-                | N::FnPtr(..) | N::Ref(..) | N::Ptr(..) | N::Param(_)) => {}
-            Err(_) => return Err(()),
+            Payload::Parts(args, term) => {
+                stack.extend_from_slice(args);
+                if let Some(e) = term {
+                    stack.push(e);
+                }
+            }
+            Payload::Param(_) => {}
         }
     }
     Ok(())
 }
 
 /// What `t` (a field's type, in the store's table) holds, under the summaries so far.
-fn ty_holds(s: &Summaries<'_>, tys: tc::PTys<'_>, t: tc::PTy, depth: u32, unknown: &mut bool) -> Holds {
+fn ty_holds(s: &Summaries<'_>, tys: tc::PTys<'_>, t: tc::PTy, depth: u32) -> Result<Holds, ()> {
     if depth > 64 {
-        *unknown = true;
-        return Holds::default();
+        return Err(());
     }
     let mut h = Holds::default();
-    match tys.node(t) {
-        Ok(tc::PNode::Param(i)) if i < 64 => {
-            h.args = 1u64 << i;
-            h.args_m = 1u64 << i;
+    match payload(tys, t, false)? {
+        Payload::Param(i) => {
+            h.args = 1u64.checked_shl(i).ok_or(())?;
+            h.args_m = h.args;
         }
-        Ok(tc::PNode::Param(_)) => *unknown = true,
-        Ok(tc::PNode::Adt(k, args)) => {
-            // Not reached, or its head not made: no answer, never "holds nothing".
-            let Some(n) = s.node(k).filter(|n| n.variants.is_some()) else {
-                *unknown = true;
-                return h;
-            };
-            let a = n.adt;
-            h.fixed |= match a.mark {
+        Payload::Adt(k, args) => {
+            let a = s.node(k).filter(|n| n.variants.is_some()).ok_or(())?.adt;
+            h.fixed = match a.mark {
                 Mark::None => 0,
                 Mark::Linear => HOLDS_LINEAR,
                 Mark::MustHandle => HOLDS_MUST_HANDLE,
             } | a.holds.fixed;
-            let args = tys.list(args).unwrap_or(&[]);
+            if args.len() > 64 && (a.holds.args | a.holds.args_m) != 0 {
+                return Err(());
+            }
             for (j, &arg) in args.iter().enumerate().take(64) {
                 let bit = 1u64 << j;
                 if (a.holds.args | a.holds.args_m) & bit == 0 {
                     continue;
                 }
-                let mut sub = ty_holds(s, tys, arg, depth + 1, unknown);
+                let mut sub = ty_holds(s, tys, arg, depth + 1)?;
                 if a.holds.args & bit == 0 {
                     sub = sub.without_linear();
                 }
                 h = h.union(if a.holds.args_m & bit != 0 { sub } else { sub.without_must_handle() });
             }
         }
-        Ok(N::Tuple(l) | N::Record(_, l) | N::Union(l)) => {
-            for &e in tys.list(l).unwrap_or(&[]) {
-                h = h.union(ty_holds(s, tys, e, depth + 1, unknown));
+        Payload::Parts(args, term) => {
+            for e in args.iter().copied().chain(term) {
+                h = h.union(ty_holds(s, tys, e, depth + 1)?);
             }
         }
-        Ok(tc::PNode::Array(e, _) | tc::PNode::Slice(e) | tc::PNode::Pat(e, _)) => h = ty_holds(s, tys, e, depth + 1, unknown),
-        Ok(N::Bool | N::Char | N::Int(_) | N::Uint(_) | N::Float(_) | N::Str | N::Never
-            | N::OutRef(_) | N::FnDef(..) | N::Closure { .. } | N::Future(..)
-            | N::Coroutine { .. } | N::Alias { .. } | N::Opaque(..) | N::Infer | N::Error
-            | N::ConstValue { .. } | N::ConstParam(_) | N::Dynamic(_) | N::ExTrait(..)
-            | N::ExProj { .. } | N::ExAuto(_) | N::Foreign(_)
-            | N::FnPtr(..) | N::Ref(..) | N::Ptr(..)) => {}
-        Err(_) => *unknown = true,
     }
-    h
+    Ok(h)
 }
 
 fn holds_digest(h: &mut StableHasher, x: Holds) {
@@ -515,18 +654,7 @@ fn summaries<'n, 'a, S: NamesSource<'n>>(
     let owner_linear_params = owner_head.map_or(0, |f| f.linear_type_params);
     let owner_consumes_params = owner_head.map_or(0, |f| f.consumes_params);
     let mut g = Gather {
-        s: Summaries {
-            nodes: Covariant::new(Vec::new(), alloc),
-            index: Covariant::new(Vec::new(), alloc),
-            variants: Covariant::new(Vec::new(), alloc),
-            fields: Covariant::new(Vec::new(), alloc),
-            callees: Covariant::new(Vec::new(), alloc),
-            drop_with_impls: Covariant::new(Vec::new(), alloc),
-            drop_with_patterns: Covariant::new(Vec::new(), alloc),
-            consumes: owner_consumes,
-            linear_params: owner_linear_params,
-            consumes_params: owner_consumes_params,
-        },
+        s: Summaries::new(alloc, owner_consumes, owner_linear_params, owner_consumes_params),
         keys: Covariant::new(Vec::new(), alloc),
         stack: Covariant::new(Vec::new(), alloc),
         steps: 0,
@@ -856,7 +984,10 @@ impl<'a> Gather<'a> {
                     let (fs, fnn) = s.variants[v as usize];
                     for f in fs..fs + fnn {
                         let t = s.fields[f as usize].0;
-                        let mut h = ty_holds(s, tys, t, 0, &mut here_unknown);
+                        let Ok(mut h) = ty_holds(s, tys, t, 0) else {
+                            here_unknown = true;
+                            break;
+                        };
                         if is_struct {
                             h = h.without_must_handle();
                         }
@@ -1311,5 +1442,245 @@ pub(super) fn check_body<'n, 'a, S: NamesSource<'n>>(
     };
     if verdict.refused.is_none() {
         verdict.refused = refused;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tc::drop_with::{BindingForm, BorrowState};
+
+    const CAP_VEC: tc::ItemKey = tc::ItemKey(1);
+    const TOK: tc::ItemKey = tc::ItemKey(2);
+    const RESULT: tc::ItemKey = tc::ItemKey(3);
+
+    fn result_teardown(direct: bool) {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut store = tc::PortableTys::new_in(alloc);
+        let mut s = Summaries::new(alloc, false, 0, 0);
+        let cap = store.intern(N::Adt(CAP_VEC, tc::List::EMPTY)).unwrap();
+        let tok = store.intern(N::Adt(TOK, tc::List::EMPTY)).unwrap();
+        let ctx = store.intern(N::Adt(tc::ItemKey(4), tc::List::EMPTY)).unwrap();
+        let plain = store.intern(N::Uint(tc::UintTy::U32)).unwrap();
+        let t = store.intern(N::Param(0)).unwrap();
+        let e = store.intern(N::Param(1)).unwrap();
+        let c = store.intern(N::Param(2)).unwrap();
+        let params = store.intern_list(&[t, e]).unwrap();
+        let pattern = store.intern(N::Adt(RESULT, params)).unwrap();
+        let good_args = store.intern_list(&[cap, plain]).unwrap();
+        let good = store.intern(N::Adt(RESULT, good_args)).unwrap();
+        let bad_args = store.intern_list(&[cap, tok]).unwrap();
+        let bad = store.intern(N::Adt(RESULT, bad_args)).unwrap();
+        let both_args = store.intern_list(&[cap, cap]).unwrap();
+        let both = store.intern(N::Adt(RESULT, both_args)).unwrap();
+        let usize_ty = store.intern(N::Uint(tc::UintTy::Usize)).unwrap();
+        let two = store.intern(N::ConstValue { ty: usize_ty, bits: 2 }).unwrap();
+        let pair = store.intern(N::Array(good, two)).unwrap();
+        let mut needs = guard(Vec::new(), alloc);
+        with alloc = alloc {
+            for key in [CAP_VEC, TOK] {
+                let adt = LinearAdt { mark: Mark::Linear, ..unmarked() };
+                let index = s.nodes.len() as u32;
+                s.index.push((key, index));
+                s.nodes.push(Node { key, adt, variants: Some((0, 0)), inert: false });
+            }
+            let mut holds = Holds::default();
+            for param in [t, e] {
+                let field = ty_holds(&s, store.view(), param, 0).unwrap();
+                holds = holds.union(field);
+                s.variants.push((s.fields.len() as u32, 1));
+                s.fields.push((param, field));
+            }
+            let adt = LinearAdt { is_enum: true, variants: 2, holds, ..unmarked() };
+            s.index.push((RESULT, 2));
+            s.nodes.push(Node { key: RESULT, adt, variants: Some((0, 2)), inert: false });
+            s.drop_with_impls.push((tc::Shape::Adt(CAP_VEC), 0, 1));
+            s.drop_with_patterns.push(ImplPattern {
+                generics: 0, self_ty: cap, ctx_ty: ctx, delegates: [None; drop_with::MAX_DELEGATES],
+            });
+            if direct {
+                // impl<T: DropWith<C>, E, C> DropWith<C> for Result<T, E>
+                let mut delegates = [None; drop_with::MAX_DELEGATES];
+                delegates[0] = Some(t);
+                s.drop_with_impls.push((tc::Shape::Adt(RESULT), 1, 1));
+                s.drop_with_patterns.push(ImplPattern {
+                    generics: 3, self_ty: pattern, ctx_ty: c, delegates,
+                });
+            }
+            drop_with::resolve_all_needs(
+                &|shape| s.drop_with_for(shape), store.view(), store.view(), bad, &mut needs.0,
+            );
+        }
+        assert_eq!(!needs.0.is_empty(), direct);
+        let view = LinearView { s: &s, using_params: &[], store_tys: store.view(), resolution: RefCell::new(None) };
+        let candidate = DropWithCandidate {
+            local: 1, depth: 0, converted: false, base_ty: ctx, form: BindingForm::Owned,
+            initialized: true, borrow: BorrowState::Unborrowed,
+        };
+        for converted in [false, true] {
+            let candidates = [DropWithCandidate { converted, ..candidate }];
+            let mut binding = None;
+            let ok = view.resolve_drop_with_tracking(store.view(), good, &candidates, &mut |local, consumes| {
+                assert!(binding.replace((local, consumes)).is_none());
+                Ok(())
+            });
+            assert_eq!(ok, Some(Ok(())));
+            assert_eq!(binding, Some((1, !converted)));
+            assert_eq!(view.resolve_drop_with(store.view(), bad, &candidates), None);
+            // A second independent CapVec proof cannot supply the missing E delegate.
+            assert_eq!(view.resolve_drop_with(store.view(), both, &candidates), (!direct).then_some(Ok(())));
+            let mut moved = false;
+            let twice = view.resolve_drop_with_tracking(store.view(), pair, &candidates, &mut |_, consumes| {
+                if moved {
+                    return Err(LinearKind::DropWithUninitialized);
+                }
+                moved = consumes;
+                Ok(())
+            });
+            assert_eq!(twice, Some(if converted { Ok(()) } else { Err(LinearKind::DropWithUninitialized) }));
+        }
+    }
+
+    #[test]
+    fn borrow_linear_direct_result_impl_delegating_ok_cannot_discard_linear_err() {
+        result_teardown(true);
+    }
+
+    #[test]
+    fn borrow_linear_structural_result_checks_both_variants() {
+        result_teardown(false);
+    }
+
+    #[test]
+    fn borrow_linear_exclusive_variants_share_one_move_but_sibling_fields_cannot() {
+        const EITHER: tc::ItemKey = tc::ItemKey(3);
+        const PAIR: tc::ItemKey = tc::ItemKey(4);
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut store = tc::PortableTys::new_in(alloc);
+        let mut s = Summaries::new(alloc, false, 0, 0);
+        let cap = store.intern(N::Adt(CAP_VEC, tc::List::EMPTY)).unwrap();
+        let tok = store.intern(N::Adt(TOK, tc::List::EMPTY)).unwrap();
+        let ctx = store.intern(N::Adt(tc::ItemKey(5), tc::List::EMPTY)).unwrap();
+        let either = store.intern(N::Adt(EITHER, tc::List::EMPTY)).unwrap();
+        let pair = store.intern(N::Adt(PAIR, tc::List::EMPTY)).unwrap();
+        let arms = store.intern_list(&[cap, tok]).unwrap();
+        let union = store.intern(N::Union(arms)).unwrap();
+        let fields = store.intern_list(&[either, tok]).unwrap();
+        let after = store.intern(N::Tuple(fields)).unwrap();
+        with alloc = alloc {
+            let holds = Holds { fixed: HOLDS_LINEAR, ..Holds::default() };
+            for (key, self_ty) in [(CAP_VEC, cap), (TOK, tok)] {
+                let index = s.nodes.len() as u32;
+                let adt = LinearAdt { mark: Mark::Linear, ..unmarked() };
+                s.index.push((key, index));
+                s.nodes.push(Node { key, adt, variants: Some((0, 0)), inert: false });
+                s.fields.push((self_ty, holds));
+                s.drop_with_impls.push((tc::Shape::Adt(key), index, 1));
+                s.drop_with_patterns.push(ImplPattern {
+                    generics: 0, self_ty, ctx_ty: ctx, delegates: [None; drop_with::MAX_DELEGATES],
+                });
+            }
+            // Either::A(CapVec), Either::B(Tok), Pair::Both(CapVec, Tok).
+            s.variants.extend_from_slice(&[(0, 1), (1, 1), (0, 2)]);
+            for (key, start, variants) in [(EITHER, 0, 2), (PAIR, 2, 1)] {
+                let adt = LinearAdt { is_enum: true, variants, holds, ..unmarked() };
+                s.index.push((key, s.nodes.len() as u32));
+                s.nodes.push(Node { key, adt, variants: Some((start, variants)), inert: false });
+            }
+        }
+        let view = LinearView { s: &s, using_params: &[], store_tys: store.view(), resolution: RefCell::new(None) };
+        let candidates = [DropWithCandidate {
+            local: 1, depth: 0, converted: false, base_ty: ctx, form: BindingForm::Owned,
+            initialized: true, borrow: BorrowState::Unborrowed,
+        }];
+        for ty in [either, union, pair, after] {
+            let mut moved = false;
+            let result = view.resolve_drop_with_tracking(store.view(), ty, &candidates, &mut |local, consumes| {
+                assert_eq!(local, 1);
+                if moved {
+                    return Err(LinearKind::DropWithUninitialized);
+                }
+                moved = consumes;
+                Ok(())
+            });
+            assert!(moved);
+            let expected = if ty == pair || ty == after { Err(LinearKind::DropWithUninitialized) } else { Ok(()) };
+            assert_eq!(result, Some(expected));
+        }
+    }
+
+    #[test]
+    fn borrow_linear_gathering_and_teardown_agree_on_stored_payloads() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut s = Summaries::new(alloc, false, 0, 0);
+        let adt = LinearAdt { mark: Mark::Linear, ..unmarked() };
+        with alloc = alloc {
+            s.index.push((TOK, 0));
+            s.nodes.push(Node { key: TOK, adt, variants: Some((0, 0)), inert: false });
+        }
+        let token = tc::PTy(0);
+        let plain = tc::PTy(1);
+        let args = tc::List { start: 0, len: 1 };
+        let name = tc::Name::of("Item");
+        let nodes = [
+            N::Adt(TOK, tc::List::EMPTY),
+            N::Bool,
+            N::Opaque(RESULT, args),
+            N::Alias { trait_: RESULT, name, args },
+            N::Closure { owner: RESULT, ordinal: 0, args },
+            N::Coroutine { owner: RESULT, ordinal: 0, args },
+            N::Future(tc::ExprId(0), plain, token),
+            N::ExTrait(RESULT, args),
+            N::ExProj { trait_: RESULT, name, args: tc::List::EMPTY, term: token },
+            N::Dynamic(tc::List { start: 1, len: 1 }),
+            N::Future(tc::ExprId(1), token, plain),
+        ];
+        let lists = [token, tc::PTy(8)];
+        let tys = tc::PTys::flat(&nodes, &lists);
+        let view = LinearView { s: &s, using_params: &[], store_tys: tys, resolution: RefCell::new(None) };
+        let mut stack = guard(Vec::new(), alloc);
+        let mut keys = guard(Vec::new(), alloc);
+        for i in 2..=10 {
+            let ty = tc::PTy(i);
+            let stored = i != 10;
+            let mut steps = 0;
+            keys.0.clear();
+            with alloc = alloc {
+                adts_in(tys, ty, false, &mut stack.0, &mut keys.0, &mut steps).unwrap();
+            }
+            assert_eq!(keys.0.contains(&TOK), stored);
+            assert_eq!(ty_holds(&s, tys, ty, 0).unwrap().fixed == HOLDS_LINEAR, stored);
+            assert_eq!(view.ty_holds_linear(tys, ty, 0), stored);
+        }
+    }
+
+    #[test]
+    fn borrow_linear_incomplete_payload_walk_never_proves_a_field_inert() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut s = Summaries::new(alloc, false, 0, 0);
+        let adt = LinearAdt { holder: true, ..unmarked() };
+        with alloc = alloc {
+            s.index.push((CAP_VEC, 0));
+            s.nodes.push(Node { key: CAP_VEC, adt, variants: Some((0, 0)), inert: false });
+        }
+        let nodes = [
+            N::Bool,
+            N::Adt(TOK, tc::List::EMPTY),
+            N::Adt(CAP_VEC, tc::List { start: 0, len: 65 }),
+            N::Tuple(tc::List { start: 65, len: 1 }),
+            N::Adt(CAP_VEC, tc::List { start: 65, len: 1 }),
+        ];
+        let args = [tc::PTy(0); 65];
+        let tys = tc::PTys::flat(&nodes, &args);
+        let view = LinearView { s: &s, using_params: &[], store_tys: tys, resolution: RefCell::new(None) };
+        assert!(!view.ty_holds_linear(tys, tc::PTy(0), 16));
+        assert!(view.ty_holds_linear(tys, tc::PTy(0), 17));
+        for i in 1..=5 {
+            assert!(view.ty_holds_linear(tys, tc::PTy(i), 0), "unknown or oversized type {i}");
+        }
     }
 }

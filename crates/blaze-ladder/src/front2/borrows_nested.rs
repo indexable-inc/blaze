@@ -334,6 +334,9 @@ impl Facts for NestedFacts<'_, '_> {
     fn is_future_trait(&self, trait_: tc::ItemKey) -> bool {
         self.facts.is_future_trait(trait_)
     }
+    fn is_pin_adt(&self, adt: tc::ItemKey) -> bool {
+        self.facts.is_pin_adt(adt)
+    }
     fn is_into_future_trait(&self, trait_: tc::ItemKey) -> bool {
         self.facts.is_into_future_trait(trait_)
     }

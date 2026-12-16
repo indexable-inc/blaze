@@ -573,6 +573,9 @@ impl<F: Facts> Facts for WithRegions<'_, F> {
     fn is_future_trait(&self, trait_: ItemKey) -> bool {
         self.base.is_future_trait(trait_)
     }
+    fn is_pin_adt(&self, adt: ItemKey) -> bool {
+        self.base.is_pin_adt(adt)
+    }
     fn is_into_future_trait(&self, trait_: ItemKey) -> bool {
         self.base.is_into_future_trait(trait_)
     }

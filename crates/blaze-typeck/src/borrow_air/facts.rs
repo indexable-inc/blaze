@@ -281,6 +281,10 @@ pub trait Facts {
         let _ = trait_;
         false
     }
+    /// Whether `adt` is the `core::pin::Pin` lang item, whose pointer can wrap a future.
+    fn is_pin_adt(&self, _adt: ItemKey) -> bool {
+        false
+    }
     /// Whether `trait_` is `core::future::Future`.
     fn is_future_trait(&self, trait_: ItemKey) -> bool {
         let _ = trait_;
