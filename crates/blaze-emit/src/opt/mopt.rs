@@ -2670,13 +2670,7 @@ fn live_before_gprs(op: &MOp, live_in: &[u32], ret_mask: u32, mut live: u32) -> 
         live &= !dst_bit;
         if !matches!(kind, VecAluOp::Zero | VecAluOp::MoviImm { .. }) {
             live |= gpr_bit(rn) | rm.map_or(0, gpr_bit);
-            if matches!(
-                kind,
-                VecAluOp::Bsl | VecAluOp::Bit | VecAluOp::Bif | VecAluOp::Mla
-                    | VecAluOp::Mls | VecAluOp::Fmla | VecAluOp::Fmls
-                    | VecAluOp::InsGpr { .. } | VecAluOp::InsElem0 { .. }
-                    | VecAluOp::Sdot | VecAluOp::Udot
-            ) {
+            if kind.is_rmw() {
                 live |= dst_bit;
             }
         }

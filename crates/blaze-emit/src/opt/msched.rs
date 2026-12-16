@@ -605,20 +605,7 @@ pub(super) fn classify_op(op: MOp, vflag_def: u32, vflag_use: u32, info: &mut Re
             if let Some(m) = rm {
                 info.add_use(m);
             }
-            if matches!(
-                vec_op,
-                VecAluOp::Bsl
-                    | VecAluOp::Bit
-                    | VecAluOp::Bif
-                    | VecAluOp::Mla
-                    | VecAluOp::Mls
-                    | VecAluOp::Fmla
-                    | VecAluOp::Fmls
-                    | VecAluOp::InsGpr { .. }
-                    | VecAluOp::InsElem0 { .. }
-                    | VecAluOp::Sdot
-                    | VecAluOp::Udot
-            ) {
+            if vec_op.is_rmw() {
                 info.add_use(dst);
             }
             info.add_def(dst);
@@ -632,8 +619,7 @@ pub(super) fn classify_op(op: MOp, vflag_def: u32, vflag_use: u32, info: &mut Re
                     | VecAluOp::Fmls
                     | VecAluOp::Sdot
                     | VecAluOp::Udot
-                    | VecAluOp::Umull2d
-                    | VecAluOp::Umull2_2d
+                    | VecAluOp::Mull { .. }
             ) {
                 OpClass::FpExtended
             } else {

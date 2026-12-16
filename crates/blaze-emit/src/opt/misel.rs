@@ -2981,7 +2981,9 @@ pub(crate) fn check_misel_subset(
                             byte_lanes && args.len() == 1
                         }
                         NeonIntrinsic::Dot(_) => {
-                            matches!(vec_kind, Some(SplatKind::Int { elem_size: 2 })) && args.len() == 3
+                            machine.features & Machine::DOTPROD != 0
+                                && matches!(vec_kind, Some(SplatKind::Int { elem_size: 2 }))
+                                && args.len() == 3
                         }
                         NeonIntrinsic::Narrow(_) => {
                             matches!(vec_kind, Some(SplatKind::Int { elem_size: 1 })) && args.len() == 1
@@ -3100,12 +3102,14 @@ pub(crate) fn check_misel_subset(
                 let a = o.value();
                 let b = o.value();
                 let mask = o.mask();
-                let ok = is_vec128(res_ty)
-                    && view.ty(a) == res_ty
-                    && view.ty(b) == res_ty
-                    && matches!(res_ty.lanes(), 2 | 4 | 8 | 16)
+                let src = view.ty(a);
+                let half = is_narrow_int_vec(res_ty) && res_ty.bits(64) == 64 && res_ty.lane() == src.lane();
+                let ok = is_vec128(src)
+                    && view.ty(b) == src
+                    && (src == res_ty || half)
+                    && matches!(src.lanes(), 2 | 4 | 8 | 16)
                     && usize::try_from(res_ty.lanes()).is_ok_and(|n| mask.len() == n)
-                    && mask.iter().all(|&m| m < 2 * res_ty.lanes());
+                    && mask.iter().all(|&m| m < 2 * src.lanes());
                 require(ok, "shuffle on unsupported vector type")?;
             }
             Op::Swizzle => {
@@ -3523,6 +3527,10 @@ impl<'a> RelroData<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum SelPattern {
     None,
+    /// Widening operations use NONE_U32 when no accumulator was folded.
+    Mull { a: u32, b: u32, acc: u32, signed: bool, high: bool },
+    Addlp { src: u32, acc: u32, signed: bool, exclusive: bool },
+    DotOnes { src: u32, acc: u32, signed: bool },
     /// `Add(acc, Mul(a, b))` -> `MOp::Madd`.
     Madd { a: u32, b: u32, acc: u32 },
     /// `Sub(acc, Mul(a, b))` -> `MOp::Msub`.
@@ -6070,7 +6078,8 @@ pub(super) fn emit_vec_mul64_raw(mfunc: &mut MFunc<'_>, dst: VReg, va: MReg, vb:
         let nb = mfunc.alloc_vreg(VRegClass::Vec128);
         push_vec_alu(mfunc, na, VecAluOp::Xtn2s, va, None, 2);
         push_vec_alu(mfunc, nb, VecAluOp::Xtn2s, vb, None, 2);
-        push_vec_alu(mfunc, dst, VecAluOp::Umull2d, MReg::V(na), Some(MReg::V(nb)), 3);
+        let product = VecAluOp::Mull { signed: false, high: false, accumulate: false };
+        push_vec_alu(mfunc, dst, product, MReg::V(na), Some(MReg::V(nb)), 2);
     } else {
         push_vec_alu(mfunc, dst, VecAluOp::Zero, MReg::vec(0), None, 0);
         for lane in 0..2u8 {
@@ -6322,6 +6331,11 @@ pub(super) fn emit_vec_shuffle_raw<'a>(
                 *slot = v;
             }
         }
+    }
+
+    // A narrowing shuffle defines just D. Mirror its lanes for the full-width TBL path.
+    if mask.len() * 2 == lanes {
+        byte_idx.copy_within(..8, 8);
     }
 
     // A contiguous window into a || b (wrapping at 32) is an alias or one EXT.
@@ -8048,6 +8062,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 (AddrMode::BaseOff { base: dst, off: 0 }, AddrMode::BaseOff { base: dst, off: 8 })
             }
             SelPattern::None | SelPattern::Madd { .. } | SelPattern::Msub { .. }
+            | SelPattern::Mull { .. } | SelPattern::Addlp { .. } | SelPattern::DotOnes { .. }
             | SelPattern::Fmadd { .. } | SelPattern::Fmsub { .. } | SelPattern::ShiftedBin { .. }
             | SelPattern::ExtAddSub { .. } | SelPattern::LogicalNot { .. } | SelPattern::Ubfx { .. }
             | SelPattern::Bfxil { .. } | SelPattern::IcmpTstImm { .. } => {
@@ -8680,6 +8695,15 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         }
     }
 
+    fn vec_accumulator(&mut self, inst: usize, ty: Ty, acc: u32) -> VReg {
+        let dst = self.alloc_res_vreg(inst, ty);
+        if acc != NONE_U32 {
+            let initial = self.get_val(Value(acc), false);
+            push_vec_alu(&mut self.mfunc, dst, VecAluOp::Mov, initial, None, 0);
+        }
+        dst
+    }
+
     /// Lowers a single LIR instruction `inst` inside LIR block `lir_b`.
     fn lower_inst(
         &mut self,
@@ -8696,6 +8720,40 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         let flags = self.view.flags(inst);
         let pat = at(self.inst_sel.patterns(), inst, SelPattern::None);
         let mut o = self.view.operands(inst);
+
+        // Copy the accumulator before the destructive update. Its SSA value may stay live.
+        if let SelPattern::Mull { a, b, acc, signed, high } = pat {
+            let rn = self.get_val(Value(a), false);
+            let rm = self.get_val(Value(b), false);
+            let dst = self.vec_accumulator(inst, res_ty, acc);
+            let long = VecAluOp::Mull { signed, high, accumulate: acc != NONE_U32 };
+            let size = int_vec_elem_size(res_ty).expect("widening product") - 1;
+            push_vec_alu(&mut self.mfunc, dst, long, rn, Some(rm), size);
+            return Ok(());
+        }
+        if let SelPattern::Addlp { src, acc, signed, .. } = pat {
+            let rn = self.get_val(Value(src), false);
+            let dst = self.vec_accumulator(inst, res_ty, acc);
+            let pair = VecAluOp::Addlp { signed, accumulate: acc != NONE_U32 };
+            let size = int_vec_elem_size(res_ty).expect("widening pair") - 1;
+            push_vec_alu(&mut self.mfunc, dst, pair, rn, None, size);
+            return Ok(());
+        }
+        if let SelPattern::DotOnes { src, acc, signed } = pat {
+            let rn = self.get_val(Value(src), false);
+            let ones = self.mfunc.alloc_vreg(VRegClass::Vec128);
+            self.push_op(
+                MOp::VecAlu {
+                    op: VecAluOp::MoviImm { imm8: 1 }, dst: MReg::V(ones),
+                    rn: MReg::vec(0), rm: None, elem_size: 0,
+                },
+                MInstFlags::REMATERIALIZABLE,
+            );
+            let dst = self.vec_accumulator(inst, res_ty, acc);
+            let dot = if signed { VecAluOp::Sdot } else { VecAluOp::Udot };
+            push_vec_alu(&mut self.mfunc, dst, dot, rn, Some(MReg::V(ones)), 2);
+            return Ok(());
+        }
 
         // Native 128-bit NEON SIMD ALU.
         if let Some((vec_op, elem_size)) = vec128_alu_op(op, res_ty) {
@@ -8725,7 +8783,8 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             push_vec_alu(&mut self.mfunc, cur, VecAluOp::Cnt16b, rn, None, 0);
             for step in 0..elem_size {
                 let next = self.mfunc.alloc_vreg(VRegClass::Vec128);
-                push_vec_alu(&mut self.mfunc, next, VecAluOp::Uaddlp, MReg::V(cur), None, step);
+                let pair = VecAluOp::Addlp { signed: false, accumulate: false };
+                push_vec_alu(&mut self.mfunc, next, pair, MReg::V(cur), None, step);
                 cur = next;
             }
             self.bind_alias_vreg(inst, MReg::V(cur), res_ty);
@@ -8750,8 +8809,9 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 let lo = self.mfunc.alloc_vreg(VRegClass::Vec128);
                 let hi = self.mfunc.alloc_vreg(VRegClass::Vec128);
                 let dst = self.alloc_res_vreg(inst, res_ty);
-                push_vec_alu(&mut self.mfunc, lo, VecAluOp::Umull2d, va, Some(vb), 3);
-                push_vec_alu(&mut self.mfunc, hi, VecAluOp::Umull2_2d, va, Some(vb), 3);
+                let product = |high| VecAluOp::Mull { signed: false, high, accumulate: false };
+                push_vec_alu(&mut self.mfunc, lo, product(false), va, Some(vb), 2);
+                push_vec_alu(&mut self.mfunc, hi, product(true), va, Some(vb), 2);
                 push_vec_alu(&mut self.mfunc, dst, VecAluOp::Uzp2_4s, MReg::V(lo), Some(MReg::V(hi)), 2);
             }
             Op::Umin | Op::Umax | Op::Smin | Op::Smax if vec64 => {
@@ -9490,13 +9550,20 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 let mask = o.mask();
                 let ar = self.get_val(a, false);
                 let br = self.get_val(b, false);
-                let lanes = usize::try_from(res_ty.lanes()).unwrap_or(1);
+                let lanes = usize::try_from(self.view.ty(a).lanes()).unwrap_or(1);
                 let cache = &mut self.block_vec16_consts;
                 let block = self.cur_blk;
                 let result = emit_vec_shuffle_raw(&mut self.mfunc, ar, br, lanes, mask, |mfunc, bytes| {
                     materialize_vec16_bytes_cached(mfunc, cache, block, bytes)
                 });
-                self.bind_alias_vreg(inst, result, res_ty);
+                if is_narrow_int_vec(res_ty) {
+                    // A D result can take the low half of Q. Scalar FMOV requires
+                    // a scalar source in MFunc, so use the vector-bank move here.
+                    let dst = self.alloc_res_vreg(inst, res_ty);
+                    push_vec_alu(&mut self.mfunc, dst, VecAluOp::Mov, result, None, 0);
+                } else {
+                    self.bind_alias_vreg(inst, result, res_ty);
+                }
             }
 
             Op::Swizzle => {
@@ -11333,6 +11400,122 @@ blaze_own::soa! {
     }
 }
 
+/// Identify the lanes of one 128 -> 64 shuffle, including masks indexing either
+/// copy of the same operand. Count both operands when checking for other users.
+fn shuffle_projection(view: &View<'_>, v: Value, step: u32) -> Option<(Value, u32, u32)> {
+    if view.op(v.index()) != Op::Shuffle {
+        return None;
+    }
+    let mut o = view.operands(v.index());
+    let a = o.value();
+    let b = o.value();
+    let lanes = view.ty(a).lanes();
+    let mask = o.mask();
+    let first = *mask.first()?;
+    let src = if first < lanes { a } else { b };
+    let start = first % lanes;
+    for (i, &lane) in mask.iter().enumerate() {
+        let input = if lane < lanes { a } else { b };
+        if input != src || lane % lanes != start + u32_of(i)? * step {
+            return None;
+        }
+    }
+    Some((src, start, if a == b { 2 } else { 1 }))
+}
+
+/// Match bottom-up so a later add can take over an already selected long
+/// operation. Only elide pure intermediates whose uses we have accounted for.
+fn match_neon_long(
+    view: &View<'_>,
+    inst: usize,
+    blocks: &[u32],
+    uses: &[u32],
+    flags: &mut [SelInstFlags],
+    patterns: &[SelPattern],
+    dotprod: bool,
+) -> Option<SelPattern> {
+    let ty = ty_at(view, inst);
+    if !matches!(int_vec_elem_size(ty), Some(1..=3)) {
+        return None;
+    }
+    let mut o = view.operands(inst);
+    let x = o.value();
+    let y = o.value();
+    let same_block = |v: Value| blocks.get(v.index()) == blocks.get(inst);
+    let single = |v: Value| same_block(v) && uses.get(v.index()) == Some(&1);
+    let mul = view.op(inst) == Op::Mul;
+    if !mul {
+        for (p, other) in [(y, x), (x, y)] {
+            if !single(p) || flag_at(flags, p.index(), SelInstFlags::SKIP, true) {
+                continue;
+            }
+            let inner = at(patterns, p.index(), SelPattern::None);
+            let acc = other.0;
+            if let SelPattern::Mull { a, b, acc: NONE_U32, signed, high } = inner {
+                set_flag(flags, p.index(), SelInstFlags::SKIP);
+                return Some(SelPattern::Mull { a, b, acc, signed, high });
+            }
+            if let SelPattern::Addlp { src, acc: NONE_U32, signed, exclusive } = inner {
+                set_flag(flags, p.index(), SelInstFlags::SKIP);
+                // A sum of two bytes is exact in a halfword for either sign.
+                // With equal extensions the next sum is a dot product by ones.
+                if dotprod && exclusive && ty.lane() == Ty::I32 {
+                    let lower = at(patterns, to_idx(src), SelPattern::None);
+                    if let SelPattern::Addlp { src: bytes, acc: NONE_U32, signed: low_signed, .. } = lower {
+                        if low_signed == signed {
+                            set_flag(flags, to_idx(src), SelInstFlags::SKIP);
+                            return Some(SelPattern::DotOnes { src: bytes, acc, signed });
+                        }
+                    }
+                }
+                return Some(SelPattern::Addlp { src, acc, signed, exclusive: false });
+            }
+        }
+    }
+
+    let ext = view.op(x.index());
+    let square = mul && x == y && same_block(x) && uses.get(x.index()) == Some(&2);
+    if !matches!(ext, Op::Zext | Op::Sext) || view.op(y.index()) != ext || !(square || single(x) && single(y)) {
+        return None;
+    }
+    let signed = ext == Op::Sext;
+    let a = view.operands(x.index()).value();
+    let b = view.operands(y.index()).value();
+    if !is_narrow_int_vec(view.ty(a)) || view.ty(a).bits(64) != 64 || view.ty(b) != view.ty(a) {
+        return None;
+    }
+
+    let acc = NONE_U32;
+    let step = if mul { 1 } else { 2 };
+    let projections = shuffle_projection(view, a, step).zip(shuffle_projection(view, b, step));
+    if let Some(((lhs, i, nu), (rhs, j, nv))) = projections {
+        if single(a) && single(b) {
+            let pat = if mul && i == j && (i == 0 || i == ty.lanes()) {
+                Some(SelPattern::Mull { a: lhs.0, b: rhs.0, acc, signed, high: i != 0 })
+            } else if !mul && lhs == rhs && matches!((i, j), (0, 1) | (1, 0)) {
+                let exclusive = same_block(lhs) && uses.get(lhs.index()) == Some(&(nu + nv));
+                Some(SelPattern::Addlp { src: lhs.0, acc, signed, exclusive })
+            } else {
+                None
+            };
+            if pat.is_some() {
+                for v in [x, y, a, b] {
+                    set_flag(flags, v.index(), SelInstFlags::SKIP);
+                }
+                return pat;
+            }
+        }
+    }
+    // Arbitrary narrow inputs (including D loads and unmatched shuffles)
+    // already occupy the low halves read by the non-2 instruction.
+    if mul {
+        set_flag(flags, x.index(), SelInstFlags::SKIP);
+        set_flag(flags, y.index(), SelInstFlags::SKIP);
+        return Some(SelPattern::Mull { a: a.0, b: b.0, acc, signed, high: false });
+    }
+    None
+}
+
 /// Scans same-block instruction patterns (`Madd`, `Msub`, shifted ALU, `AddExt`/`SubExt`,
 /// `LogicalNot`, `Ubfx`, `BaseOff`/`ScaledIdx`/`SlotAddr` addressing modes, fused `Icmp`/`Fcmp`,
 /// boolean condition wrapper peeling, and hardware-masked shift-amount mask elision).
@@ -11340,6 +11523,7 @@ fn match_patterns<'id>(
     view: &View<'_>,
     inst_sel: &mut InstSelSoa<'_>,
     slot_off: &[u32],
+    dotprod: bool,
     balloc: &blaze_own::BrandedAlloc<'id, Alloc<'_>>,
 ) {
     let n = view.len();
@@ -11684,6 +11868,11 @@ fn match_patterns<'id>(
         let op = view.op(inst);
         let res_ty = ty_at(view, inst);
         if is_q128_ty(res_ty) {
+            if matches!(op, Op::Add | Op::Mul) {
+                if let Some(long) = match_neon_long(view, inst, inst_block, use_count, flags, pattern, dotprod) {
+                    set(pattern, inst, long);
+                }
+            }
             continue;
         }
         let width = int_bits(res_ty);
@@ -12414,7 +12603,7 @@ fn select_mfunc_ssa<'a>(
         }
     }
 
-    match_patterns(view, &mut *inst_sel, &slot_off, &balloc);
+    match_patterns(view, &mut *inst_sel, &slot_off, opts.machine.features & Machine::DOTPROD != 0, &balloc);
 
     // 4. Create `MFunc`, pre-allocate entry `MBlock`s and block-parameter `VReg`s.
     let fn_sig = view.sig(SigId(view.head.sig));
@@ -21194,5 +21383,180 @@ mod tests {
         assert!(stats.fast_path_hit);
         assert_eq!(emitted.loops.len(), 2);
         assert_eq!(emitted.polls.len(), 2);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum LongOp {
+        MulNarrow,
+        Mul { high: bool },
+        Pair,
+        Dot,
+    }
+
+    fn widening_shuffle(
+        b: &mut Builder<Alloc<'static>, Full>,
+        input: blaze_lir::Value,
+        wide: Ty,
+        ext: Op,
+        start: u32,
+        stride: u32,
+    ) -> blaze_lir::Value {
+        let narrow = Ty::vector(b.ty(input).elem(), wide.lanes()).expect("half vector");
+        let mut mask = [0u32; 8];
+        let lanes = usize::try_from(wide.lanes()).unwrap();
+        for i in 0..wide.lanes() {
+            mask[usize::try_from(i).unwrap()] = start + i * stride;
+        }
+        let half = b.shuffle(narrow, input, input, &mask[..lanes]);
+        b.convert(ext, Flags::NONE, wide, half)
+    }
+
+    fn check_neon_long(op: LongOp, size: u32, signed: bool, accumulate: bool) {
+        let alloc = test_alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let src = b.param(Ty::PTR);
+        let dst = b.param(Ty::PTR);
+        let vector = |sz: u32| {
+            let elem = [Scalar::I8, Scalar::I16, Scalar::I32, Scalar::I64][usize::try_from(sz).unwrap()];
+            Ty::vector(elem, 16 >> sz).unwrap()
+        };
+        let ext = if signed { Op::Sext } else { Op::Zext };
+        let wide = vector(size + 1);
+        let narrow_load = matches!(op, LongOp::MulNarrow);
+        let input_ty = if narrow_load {
+            Ty::vector(vector(size).elem(), wide.lanes()).unwrap()
+        } else {
+            vector(size)
+        };
+        // Gaps keep each input in a distinct LDR even with load pairing enabled.
+        let a = b.load(input_ty, Flags::NONE, src, 0, MemAttrs::aligned(4));
+        let pair = |b: &mut Builder<Alloc<'static>, Full>, v, ty| {
+            let even = widening_shuffle(b, v, ty, ext, 0, 2);
+            let odd = widening_shuffle(b, v, ty, ext, 1, 2);
+            b.binary(Op::Add, Flags::NONE, even, odd)
+        };
+        let high = matches!(op, LongOp::Mul { high: true });
+        let result = match op {
+            LongOp::MulNarrow => {
+                let rhs = b.load(input_ty, Flags::NONE, src, 32, MemAttrs::aligned(4));
+                let x = b.convert(ext, Flags::NONE, wide, a);
+                let y = b.convert(ext, Flags::NONE, wide, rhs);
+                b.binary(Op::Mul, Flags::NONE, x, y)
+            }
+            LongOp::Mul { high } => {
+                let rhs = b.load(vector(size), Flags::NONE, src, 32, MemAttrs::aligned(4));
+                let start = if high { wide.lanes() } else { 0 };
+                let x = widening_shuffle(&mut b, a, wide, ext, start, 1);
+                let y = widening_shuffle(&mut b, rhs, wide, ext, start, 1);
+                b.binary(Op::Mul, Flags::NONE, x, y)
+            }
+            LongOp::Pair => pair(&mut b, a, wide),
+            LongOp::Dot => {
+                let halves = pair(&mut b, a, wide);
+                pair(&mut b, halves, vector(2))
+            }
+        };
+        let out_ty = b.ty(result);
+        let sum = if accumulate {
+            let acc = b.load(out_ty, Flags::NONE, src, 64, MemAttrs::aligned(4));
+            b.binary(Op::Add, Flags::NONE, acc, result)
+        } else {
+            result
+        };
+        b.store(Flags::NONE, sum, dst, 0, MemAttrs::aligned(4));
+        b.ret(&[]);
+        let func = b.finish_checked().expect("build widening LIR");
+        let verified = verify(func.view()).expect("verify widening LIR");
+        let mut opts = default_opts();
+        if matches!(op, LongOp::Dot) {
+            let (plain, _, _) = super::emit_mfunc_ssa_a64_with_verify(verified, &NoNames, opts, true, alloc)
+                .expect("pairwise reduction on baseline NEON");
+            for ch in plain.code.chunks_exact(4) {
+                let word = u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                assert_ne!(word & 0xdfe0_fc00, 0x4e80_9400, "dot without DOTPROD");
+            }
+            opts.machine.features |= Machine::DOTPROD;
+        }
+        let (em, _, _) = super::emit_mfunc_ssa_a64_with_verify(verified, &NoNames, opts, true, alloc)
+            .expect("select, allocate and encode widening LIR");
+        // Recover the allocated registers independently from the input loads and output
+        // store. Compare the complete instruction including all operand fields.
+        let words = || em.code.chunks_exact(4).map(|ch| u32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+        let reg = |mask: u32, base: u32| {
+            words().find(|w| w & mask == base).unwrap_or_else(|| panic!("missing {base:08x} for {op:?}")) & 31
+        };
+        let rn = reg(0xffff_fc00, if narrow_load { 0xfd40_0000 } else { 0x3dc0_0000 });
+        let rd = reg(0xffff_fc00, 0x3d80_0000);
+        let base = match op {
+            LongOp::MulNarrow | LongOp::Mul { .. } => {
+                let rm = reg(0xffff_fc00, if narrow_load { 0xfd40_1000 } else { 0x3dc0_0800 });
+                let mul = if accumulate { 0x0e20_8000 } else { 0x0e20_c000 };
+                mul | (u32::from(high) << 30) | (rm << 16)
+            }
+            LongOp::Pair => if accumulate { 0x4e20_6800 } else { 0x4e20_2800 },
+            LongOp::Dot => {
+                let ones = reg(0xffff_ffe0, 0x4f00_e420);
+                0x4e80_9400 | (ones << 16)
+            }
+        };
+        let expected = base | (u32::from(!signed) << 29) | (size << 22) | (rn << 5) | rd;
+        assert_eq!(words().filter(|&w| w == expected).count(), 1, "{op:?} expected {expected:08x}");
+
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            let input = [0xf381_027a_a941_f604_89ab_cdef_0123_4567u128, 0,
+                         0x1234_5678_fedc_ba98_9753_12fd_6498_00fa, 0, u128::MAX - 3];
+            let mut output = 0u128;
+            let exec = blaze_launch_rt::exec::Executable::new(&em.code, 0).expect("NEON exec map");
+            // SAFETY: The verified C leaf reads Q registers at offsets 0, 32, 64
+            // within input and stores one Q register into the aligned output.
+            let run: extern "C" fn(*const u128, *mut u128) = unsafe { exec.as_fn() };
+            run(input.as_ptr(), &mut output);
+            let bits = 8u32 << size;
+            let out_bits = out_ty.lane().bits(64);
+            let out_mask = (1u128 << out_bits) - 1;
+            let lane = |x: u128, i: u32| {
+                let raw = (x >> (i * bits)) & ((1u128 << bits) - 1);
+                let sign = if signed { 1u128 << (bits - 1) } else { 0 };
+                (raw ^ sign).wrapping_sub(sign)
+            };
+            for i in 0..out_ty.lanes() {
+                let x = |j| lane(input[0], j);
+                let value = match op {
+                    LongOp::MulNarrow | LongOp::Mul { .. } => {
+                        let j = if high { i + out_ty.lanes() } else { i };
+                        x(j).wrapping_mul(lane(input[2], j))
+                    }
+                    LongOp::Pair => x(2 * i).wrapping_add(x(2 * i + 1)),
+                    LongOp::Dot => (0..4).fold(0u128, |s, j| s.wrapping_add(x(4 * i + j))),
+                };
+                let bias = if accumulate { input[4] >> (i * out_bits) } else { 0 };
+                assert_eq!((output >> (i * out_bits)) & out_mask, value.wrapping_add(bias) & out_mask);
+            }
+        }
+    }
+
+    #[test]
+    fn misel_neon_long_multiply_and_pairwise_accumulate() {
+        for size in 0..=2 {
+            for signed in [false, true] {
+                for accumulate in [false, true] {
+                    for op in [LongOp::MulNarrow, LongOp::Mul { high: false }, LongOp::Mul { high: true }, LongOp::Pair] {
+                        check_neon_long(op, size, signed, accumulate);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn misel_neon_dot_reduction_requires_dotprod() {
+        for signed in [false, true] {
+            check_neon_long(LongOp::Dot, 0, signed, true);
+        }
     }
 }

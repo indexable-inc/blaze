@@ -1723,14 +1723,26 @@ pub(crate) const fn xtn_2s(rd: Reg, rn: Reg) -> u32 {
     0x0ea1_2800 | (rn << 5) | rd
 }
 
-/// `umull vd.2d, vn.2s, vm.2s` (C7.2.374: unsigned 32x32->64 widening vector multiply, low 2 lanes).
-pub(crate) const fn umull_2d(rd: Reg, rn: Reg, rm: Reg) -> u32 {
-    0x2ea0_c000 | (rm << 16) | (rn << 5) | rd
+/// Arm ARM C7.2, vector `[SU]MULL{2}` / `[SU]MLAL{2}`.
+/// `0 Q U 01110 size 1 Rm 1x0000 Rn Rd`. Q selects the source half,
+/// size is the source lane (B/H/S), and x is clear for accumulate.
+pub(crate) const fn mull_v(
+    size: u32, signed: bool, high: bool, accumulate: bool, rd: Reg, rn: Reg, rm: Reg,
+) -> u32 {
+    0x0e20_8000
+        | ((high as u32) << 30)
+        | ((!signed as u32) << 29)
+        | (size << 22)
+        | (rm << 16)
+        | ((!accumulate as u32) << 14)
+        | (rn << 5)
+        | rd
 }
 
-/// `umull2 vd.2d, vn.4s, vm.4s` (C7.2.374: unsigned 32x32->64 widening vector multiply, high 2 lanes).
-pub(crate) const fn umull2_2d(rd: Reg, rn: Reg, rm: Reg) -> u32 {
-    0x6ea0_c000 | (rm << 16) | (rn << 5) | rd
+/// Arm ARM C7.2, `[SU]ADDLP` / `[SU]ADALP`. Q=1 for 128-bit vectors.
+/// `0 Q U 01110 size 100000 0x1010 Rn Rd`. x is set for accumulate.
+pub(crate) const fn addlp_v(size: u32, signed: bool, accumulate: bool, rd: Reg, rn: Reg) -> u32 {
+    0x4e20_2800 | ((!signed as u32) << 29) | (size << 22) | ((accumulate as u32) << 14) | (rn << 5) | rd
 }
 
 /// `uzp2 vd.4s, vn.4s, vm.4s` (C7.2.380: unzip odd 32-bit lanes = upper 32 bits of 4 64-bit products).
@@ -1793,6 +1805,33 @@ mod tests {
         ldr_post, ldr_q_post, mvn_shifted, orn_shifted, stp_q_post, stp_s_off, stp_w_off, str_post, str_q_post,
         sub_uxtb, sub_uxth, sub_uxtw,
     };
+
+    #[test]
+    fn neon_long_and_dot_words() {
+        // Literal words for V3, V5[, V7], in source B/H/S order.
+        for (signed, high, accumulate, words) in [
+            (true, false, false, [0x0e27_c0a3, 0x0e67_c0a3, 0x0ea7_c0a3]),
+            (true, true, false, [0x4e27_c0a3, 0x4e67_c0a3, 0x4ea7_c0a3]),
+            (false, false, false, [0x2e27_c0a3, 0x2e67_c0a3, 0x2ea7_c0a3]),
+            (false, true, false, [0x6e27_c0a3, 0x6e67_c0a3, 0x6ea7_c0a3]),
+            (true, false, true, [0x0e27_80a3, 0x0e67_80a3, 0x0ea7_80a3]),
+            (true, true, true, [0x4e27_80a3, 0x4e67_80a3, 0x4ea7_80a3]),
+            (false, false, true, [0x2e27_80a3, 0x2e67_80a3, 0x2ea7_80a3]),
+            (false, true, true, [0x6e27_80a3, 0x6e67_80a3, 0x6ea7_80a3]),
+        ] {
+            assert_eq!([0, 1, 2].map(|sz| super::mull_v(sz, signed, high, accumulate, 3, 5, 7)), words);
+        }
+        for (signed, accumulate, words) in [
+            (true, false, [0x4e20_28a3, 0x4e60_28a3, 0x4ea0_28a3]),
+            (false, false, [0x6e20_28a3, 0x6e60_28a3, 0x6ea0_28a3]),
+            (true, true, [0x4e20_68a3, 0x4e60_68a3, 0x4ea0_68a3]),
+            (false, true, [0x6e20_68a3, 0x6e60_68a3, 0x6ea0_68a3]),
+        ] {
+            assert_eq!([0, 1, 2].map(|sz| super::addlp_v(sz, signed, accumulate, 3, 5)), words);
+        }
+        assert_eq!(crate::opt::sme2::sdot_4s(3, 5, 7), 0x4e87_94a3);
+        assert_eq!(crate::opt::sme2::udot_4s(3, 5, 7), 0x6e87_94a3);
+    }
 
     #[test]
     fn add_sub_ext_encodings_match_arm64_isa() {
