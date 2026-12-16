@@ -17,7 +17,9 @@ use bstd::term::{Size, Tty};
 
 use super::protocol::{ClientMsg, DaemonStatus, Frame, OutputStream, ProtocolError, ServerMsg, handshake};
 use super::watch::{Coverage, DirtyWatchSet, OsWatcher};
-use super::{Endpoint, REFUSED, Request, Target, client, invalid, owned, receive, route, secure_socket, send, verify_dir, verify_peer};
+use super::{
+    Endpoint, REFUSED, Request, Route, Target, client, invalid, owned, receive, route, secure_socket, send, verify_dir, verify_peer,
+};
 
 const TIMEOUT: Duration = Duration::from_millis(500);
 
@@ -148,9 +150,9 @@ impl DaemonWarmState {
         })
     }
 
-    fn prepare(&self, endpoint: &Endpoint, cwd: &Path, argv: &[String]) -> io::Result<(PathBuf, Target)> {
+    fn prepare(&self, endpoint: &Endpoint, cwd: &Path, argv: &[String]) -> io::Result<(PathBuf, Route)> {
         let words = argv.get(1..).ok_or_else(|| io::Error::other(Refused))?;
-        let target = route(words)?.ok_or_else(|| io::Error::other(Refused))?;
+        let selected = route(words)?.ok_or_else(|| io::Error::other(Refused))?;
         if argv.iter().any(|arg| arg.contains('\0')) || !cwd.is_absolute()
             || identity(&self.store.metadata()?) != identity(&endpoint.store.symlink_metadata()?)
         {
@@ -160,7 +162,7 @@ impl DaemonWarmState {
         if !cwd.metadata()?.is_dir() {
             return Err(io::Error::other(Refused));
         }
-        Ok((cwd, target))
+        Ok((cwd, selected))
     }
 
     fn status(&self, endpoint: &Endpoint) -> io::Result<DaemonStatus> {
@@ -267,12 +269,12 @@ fn handle(
             let output = Output(Arc::new(Mutex::new(Some(socket.try_clone()?))));
             let result = state.prepare(endpoint, Path::new(&cwd), &argv)
                 .map_err(|_| io::Error::other(Refused))
-                .and_then(|(cwd, target)| {
-                    let coverage = match target {
+                .and_then(|(cwd, selected)| {
+                    let coverage = match &selected.target {
                         Target::Workspace => Some(state.coverage.clone()),
                         Target::Remote => None,
                     };
-                    run(Request { cwd, argv, env_subset, tty_cols, color, coverage }, &output, descriptors)
+                    run(Request { route: selected, cwd, argv, env_subset, tty_cols, color, coverage }, &output, descriptors)
                 });
             output.finish()?;
             match result {

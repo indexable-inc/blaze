@@ -20,7 +20,7 @@ use super::protocol::{
     ProtocolError, ServerMsg,
 };
 use super::{
-    ClientDispatch, DAEMONIZED_MARKER_VALUE, Endpoint, REFUSED, RESIDENT, environment, invalid, owned, receive, route, send,
+    ClientDispatch, DAEMONIZED_MARKER_VALUE, Endpoint, EnvKind, REFUSED, RESIDENT, invalid, owned, receive, route, send,
     verify_dir, verify_peer, verify_socket,
 };
 
@@ -264,7 +264,7 @@ pub(super) fn control(
     )
 }
 
-fn submit(argv: Vec<String>, version: &str) -> io::Result<UnixStream> {
+fn submit(argv: Vec<String>, env_kind: EnvKind, version: &str) -> io::Result<UnixStream> {
     // A missing standard descriptor could otherwise be reused by connect
     // and passed back to the daemon as one of the command's streams.
     for raw in 0..=2 {
@@ -278,7 +278,7 @@ fn submit(argv: Vec<String>, version: &str) -> io::Result<UnixStream> {
     } else {
         None
     };
-    let env_subset = environment(env::vars_os())?.wire;
+    let env_subset = super::env::wire(env_kind, env::vars_os())?;
     let frame = Frame::Client(ClientMsg::RunRequest { cwd, argv, env_subset, tty_cols, color });
     let endpoint = Endpoint::resolve(version, true)?;
     let mut stream = daemon_start(&endpoint, idle_timeout(None)?)?;
@@ -321,15 +321,15 @@ pub(super) fn try_run_via_daemon(args: &Args, version: &str) -> io::Result<Clien
         }
         argv.push(word.to_owned());
     }
-    match route(&argv[1..]) {
-        Ok(Some(_)) => {}
+    let selected = match route(&argv[1..]) {
+        Ok(Some(selected)) => selected,
         Ok(None) => return Ok(ClientDispatch::Direct),
         Err(error) => return local(&error),
-    }
+    };
     if mode.as_deref().is_some_and(|value| !matches!(value.to_str(), Some("1" | "true" | "on"))) {
         return local(&"invalid BLAZE_DAEMON");
     }
-    let mut stream = match submit(argv, version) {
+    let mut stream = match submit(argv, selected.env_kind, version) {
         Ok(stream) => stream,
         Err(error) => return local(&error),
     };

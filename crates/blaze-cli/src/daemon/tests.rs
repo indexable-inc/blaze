@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 
 use blaze_sim::{Broke, Config, Tape};
 
+use super::env::{RequestEnv, wire};
+use super::server::Refused;
+use super::{EnvKind, Route, Target};
 use super::protocol::{
     ClientMsg, DaemonStatus, Frame, Decoder, OutputStream, PROTOCOL_VERSION, ProtocolError,
     RejectReason, ServerMsg, encode_frame, handshake,
@@ -177,7 +180,7 @@ fn handshake_requires_all_three_identities() {
 }
 
 fn route(argv: &[String]) -> Option<super::Target> {
-    super::route(argv).expect("classify command")
+    super::route(argv).expect("classify command").map(|selected| selected.target)
 }
 
 #[test]
@@ -190,8 +193,16 @@ fn default_transport_respects_opt_out_and_guest_arguments() {
     assert!(!enabled(false, Some("1"), Some("1")));
     assert!(!enabled(false, None, Some("off")));
     assert!(enabled(false, Some("0"), None));
-    for command in ["check", "build", "run", "test"] {
-        assert_eq!(route(&[command.into()]), Some(super::Target::Workspace));
+    for (command, env_kind) in [
+        ("check", EnvKind::Compiler), ("build", EnvKind::Compiler),
+        ("run", EnvKind::Guest), ("test", EnvKind::Guest),
+    ] {
+        for (argv, target) in [
+            (vec![command.into()], Target::Workspace),
+            (vec![command.into(), "github:a/b".into()], Target::Remote),
+        ] {
+            assert_eq!(super::route(&argv).expect("route"), Some(Route { target, env_kind }), "{argv:?}");
+        }
         for flag in ["--no-daemon", "--help", "-h", "--version", "-V"] {
             assert!(route(&[command.into(), flag.into()]).is_none());
             assert!(route(&[flag.into(), command.into()]).is_none());
@@ -204,8 +215,6 @@ fn default_transport_respects_opt_out_and_guest_arguments() {
 
 #[test]
 fn remote_routing_uses_the_checkout_positional_and_preserves_grants() {
-    use super::Target;
-
     for spec in ["github:BurntSushi/ripgrep", "github:owner/repo@main", "https://github.com/owner/repo",
         "crate:ripgrep", "crate:ripgrep@14.1.1"] {
         let argv = ["run", "--grant", "fs-read=.", "--bin", "rg", spec, "--grant=net",
@@ -218,9 +227,6 @@ fn remote_routing_uses_the_checkout_positional_and_preserves_grants() {
         assert_eq!(flags.raw_grants, ["fs-read=.", "net"]);
         assert!(!flags.stats);
         assert_eq!(flags.program, ["--no-daemon", "--live", "--stats", "hello.rs"]);
-    }
-    for command in ["run", "build"] {
-        assert_eq!(route(&[command, "github:a/b"].map(String::from)), Some(Target::Remote));
     }
     assert_eq!(route(&["run", "--refresh", "github:a/b"].map(String::from)), Some(Target::Remote));
     assert_eq!(route(&["run", "--view=json", "github:a/b"].map(String::from)), Some(Target::Remote));
@@ -297,76 +303,76 @@ fn control_and_internal_commands_stay_local() {
     }
 }
 
+fn native<const N: usize>(entries: [(&str, &str); N]) -> [(std::ffi::OsString, std::ffi::OsString); N] {
+    entries.map(|(key, value)| (key.into(), value.into()))
+}
+
 #[test]
 fn launcher_is_selected_from_each_request_and_never_inherited() -> std::io::Result<()> {
-    use super::{environment, request_env};
     use crate::engine_start::{LAUNCHER_ENV, requested_launcher};
 
-    let resident = || environment([
-        ("BLAZE_HOME".into(), "/private".into()),
-        (LAUNCHER_ENV.into(), "/resident/launcher".into()),
-    ]);
-    let mut wire = environment([
-        ("BLAZE_HOME".into(), "/private".into()),
-        (LAUNCHER_ENV.into(), "/requested/launcher".into()),
-        ("BLAZE_UI".into(), "plain".into()),
-    ])?.wire;
-    assert!(!wire.iter().any(|(name, _)| name == "BLAZE_HOME"));
-    let env = bstd::env::Env::from_vars(request_env(resident()?, &wire)?);
+    let resident = || native([("BLAZE_HOME", "/private"), (LAUNCHER_ENV, "/resident/launcher")]);
+    let mut subset = wire(EnvKind::Compiler, native([
+        ("BLAZE_HOME", "/private"), (LAUNCHER_ENV, "/requested/launcher"), ("BLAZE_UI", "plain"),
+    ]))?;
+    let verify = |subset: &[(String, String)]| {
+        RequestEnv::verify(EnvKind::Compiler, resident(), subset)
+            .map(|verified| bstd::env::Env::from_vars(verified.into_vars()))
+            .map_err(std::io::Error::other)
+    };
+    assert!(!subset.iter().any(|(name, _)| name == "BLAZE_HOME"));
+    let env = verify(&subset)?;
     assert_eq!(requested_launcher(Some(&env)).expect("launcher"), Some("/requested/launcher"));
     assert!(env.each().any(|pair| pair == ("BLAZE_UI", "plain")));
-    let changed = environment([("BLAZE_HOME".into(), "/other".into())])?;
-    assert!(matches!(request_env(changed, &wire), Err(e) if e.get_ref().is_some_and(|s| s.is::<super::server::Refused>())));
-    wire.insert(0, (LAUNCHER_ENV.into(), "/duplicate".into()));
-    assert!(request_env(resident()?, &wire).is_err());
-    wire.remove(0);
-    wire[0].1 = "/path\0hidden".into();
-    assert!(request_env(resident()?, &wire).is_err());
-    wire[0].1 = "relative".into();
-    let invalid = bstd::env::Env::from_vars(request_env(resident()?, &wire)?);
+    let changed = native([("BLAZE_HOME", "/other")]);
+    assert!(matches!(RequestEnv::verify(EnvKind::Compiler, changed, &subset), Err(Refused)));
+    subset[0].1 = "relative".into();
+    let invalid = verify(&subset)?;
     let error = requested_launcher(Some(&invalid)).expect_err("relative launcher");
     assert!(matches!(&error, crate::CliError::Usage(_)));
     bstd::error::ignored(error, crate::Ignore::AssertedFailure);
-    wire.remove(0);
-    let unset = bstd::env::Env::from_vars(request_env(resident()?, &wire)?);
+    subset.remove(0);
+    let unset = verify(&subset)?;
     assert_eq!(requested_launcher(Some(&unset)).expect("unset"), None);
     Ok(())
 }
 
 #[test]
-fn request_environment_is_private_and_rejects_changed_inputs() -> std::io::Result<()> {
-    use super::{DAEMONIZED_MARKER_VALUE, RESIDENT, environment, request_env};
+fn overlays_are_exclusive_to_the_client_and_validated_in_both_modes() -> std::io::Result<()> {
+    use super::{DAEMONIZED_MARKER_VALUE, RESIDENT};
 
-    let resident = || environment([
-        (RESIDENT.into(), DAEMONIZED_MARKER_VALUE.into()),
-        ("PWD".into(), "/resident".into()),
-        ("GITHUB_TOKEN".into(), "private".into()),
-    ]);
-    let mut wire = environment([
-        ("GITHUB_TOKEN".into(), "private".into()),
-        ("PWD".into(), "/request".into()),
-        ("BLAZE_NO_DAEMON".into(), "0".into()),
-    ])?.wire;
-    assert!(!wire.iter().any(|(key, value)| key == "GITHUB_TOKEN" || value == "private"));
-    let env = bstd::env::Env::from_vars(request_env(resident()?, &wire)?);
-    assert!(env.each().any(|pair| pair == ("PWD", "/request")));
-    assert!(env.each().any(|pair| pair == ("BLAZE_NO_DAEMON", "0")));
-    assert!(env.each().any(|pair| pair == (RESIDENT, DAEMONIZED_MARKER_VALUE)));
-    assert!(!env.each().any(|(_, value)| value == "/resident"));
-    let changed = environment([("GITHUB_TOKEN".into(), "different".into())])?;
-    assert!(request_env(changed, &wire).is_err());
-    wire.insert(0, ("GITHUB_TOKEN".into(), "injected".into()));
-    assert!(request_env(resident()?, &wire).is_err());
-    wire[0] = ("PWD".into(), "/duplicate".into());
-    assert!(request_env(resident()?, &wire).is_err());
+    for kind in [EnvKind::Compiler, EnvKind::Guest] {
+        let resident = || native([
+            (RESIDENT, DAEMONIZED_MARKER_VALUE), ("PWD", "/resident"), ("GITHUB_TOKEN", "private"),
+        ]);
+        let subset = wire(kind, native([
+            ("GITHUB_TOKEN", "private"), ("PWD", "/request"), ("BLAZE_NO_DAEMON", "0"),
+        ]))?;
+        assert!(!subset.iter().any(|(key, value)| key == "GITHUB_TOKEN" || value == "private"));
+        let verified = RequestEnv::verify(kind, resident(), &subset).map_err(std::io::Error::other)?;
+        let env = bstd::env::Env::from_vars(verified.into_vars());
+        assert!(env.each().any(|pair| pair == ("PWD", "/request")));
+        assert!(env.each().any(|pair| pair == ("BLAZE_NO_DAEMON", "0")));
+        assert!(env.each().any(|pair| pair == (RESIDENT, DAEMONIZED_MARKER_VALUE)));
+        assert!(!env.each().any(|(_, value)| value == "/resident"));
+        let changed = native([("GITHUB_TOKEN", "different")]);
+        assert!(matches!(RequestEnv::verify(kind, changed, &subset), Err(Refused)));
+        for (key, value) in [("GITHUB_TOKEN", "injected"), ("PWD", "/duplicate"), ("TERM", "x\0term"), ("TERM\0", "x")] {
+            let mut tampered = subset.clone();
+            tampered.insert(0, (key.into(), value.into()));
+            assert!(matches!(RequestEnv::verify(kind, resident(), &tampered), Err(Refused)));
+        }
+        assert!(wire(kind, native([("PWD", "a"), ("PWD", "b")])).is_err());
+        assert!(wire(kind, native([("TERM", "x\0term")])).is_err());
+        assert!(wire(kind, native([("TERM", &"x".repeat(super::protocol::MAX_STR_LEN + 1))])).is_err());
+    }
     Ok(())
 }
 
 #[test]
 fn semantic_inputs_must_match_the_resident() -> std::io::Result<()> {
-    use super::{environment, request_env};
-
-    let absent = environment([])?;
+    let kind = EnvKind::Compiler;
+    let absent = wire(kind, [])?;
     for name in [
         "BLAZE_HOME", "BLAZE_SYSROOT_AARCH64_APPLE_DARWIN", "PATH", "HOME", "TMPDIR", "USER",
         "CC", "CXX", "AR", "LD", "RANLIB", "CFLAGS", "CXXFLAGS", "LDFLAGS", "SDKROOT",
@@ -379,54 +385,136 @@ fn semantic_inputs_must_match_the_resident() -> std::io::Result<()> {
         "CPLUS_INCLUDE_PATH", "NIX_CFLAGS_COMPILE", "NIX_LDFLAGS", "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
         "__BLAZE_GRANTS", "__BLAZE_PROVIDER", "OUT_DIR", "TARGET", "HOST", "PROFILE", "OPT_LEVEL", "DEBUG",
     ] {
-        let resident = environment([(name.into(), "one".into())])?;
-        let client = environment([(name.into(), "two".into())])?;
-        assert_eq!(client.wire.len(), 1, "{name}");
-        assert_ne!(client.wire, absent.wire, "{name}");
-        assert_ne!(client.wire, resident.wire, "{name}");
-        assert!(request_env(resident, &client.wire).is_err(), "{name}");
+        let resident = native([(name, "one")]);
+        let client = wire(kind, native([(name, "two")]))?;
+        assert_eq!(client.len(), 1, "{name}");
+        assert_ne!(client, absent, "{name}");
+        assert_ne!(client, wire(kind, resident.clone())?, "{name}");
+        assert!(matches!(RequestEnv::verify(kind, resident, &client), Err(Refused)), "{name}");
     }
-    let upper = environment([("HTTP_PROXY".into(), "proxy".into())])?;
-    let lower = environment([("http_proxy".into(), "proxy".into())])?;
-    assert_ne!(upper.wire, lower.wire);
+    let upper = wire(kind, native([("HTTP_PROXY", "proxy")]))?;
+    let lower = wire(kind, native([("http_proxy", "proxy")]))?;
+    assert_ne!(upper, lower);
     Ok(())
 }
 
 #[test]
-fn shells_share_a_digest_without_inheriting_each_others_environment() -> std::io::Result<()> {
-    use super::{environment, request_env};
+fn shells_share_a_compiler_digest_without_inheriting_each_others_environment() -> std::io::Result<()> {
     use std::os::unix::ffi::OsStringExt;
 
-    let resident = environment([
-        ("PATH".into(), "/bin".into()),
-        ("PWD".into(), "/old".into()),
-        ("OLDPWD".into(), "/older".into()),
-        ("TERM".into(), "dumb".into()),
-        ("SHLVL".into(), "1".into()),
-        ("TOKEN".into(), "private".into()),
-        ("LANG".into(), "C".into()),
-    ])?;
-    let mut entries = vec![
-        ("LANG".into(), "C".into()),
-        ("TERM".into(), "xterm".into()),
-        ("PWD".into(), "/new".into()),
-        ("PATH".into(), "/bin".into()),
-        ("CODEX_BYTES".into(), std::ffi::OsString::from_vec(vec![255])),
-    ];
+    let resident = native([
+        ("PATH", "/bin"), ("PWD", "/old"), ("OLDPWD", "/older"), ("TERM", "dumb"),
+        ("SHLVL", "1"), ("TOKEN", "private"), ("LANG", "C"),
+    ]);
+    let mut entries = native([("LANG", "C"), ("TERM", "xterm"), ("PWD", "/new"), ("PATH", "/bin")]).to_vec();
+    entries.push(("CODEX_BYTES".into(), std::ffi::OsString::from_vec(vec![255])));
     for name in [
-        "SHLVL", "TERM_SESSION_ID", "WT_SESSION", "ITERM_SESSION_ID", "Apple_PubSub_Socket_Render",
+        "SHLVL", "TERM_SESSION_ID", "FOO_SHELL_NOISE", "WT_SESSION", "ITERM_SESSION_ID", "Apple_PubSub_Socket_Render",
         "CODEX_THREAD_ID", "RANDOM_SHELL_SETTING", "BLAZE_DAEMON_IDLE_SECS", "BLZD_ENV_DIGEST",
     ] {
         entries.push((name.into(), "2".into()));
     }
-    let client = environment(entries)?;
-    assert_eq!(resident.wire.last(), client.wire.last());
-    assert_eq!(client.wire.len(), 3);
-    let env = bstd::env::Env::from_vars(request_env(resident, &client.wire)?);
-    assert!(env.each().any(|pair| pair == ("TERM", "xterm")));
-    assert!(env.each().any(|pair| pair == ("PWD", "/new")));
-    assert!(env.each().any(|pair| pair == ("PATH", "/bin")));
-    assert!(!env.each().any(|(key, _)| matches!(key, "OLDPWD" | "TOKEN" | "SHLVL" | "CODEX_THREAD_ID")));
+    for command in ["check", "build"] {
+        let kind = super::route(&[command.into()])?.expect("compiler command").env_kind;
+        let client = wire(kind, entries.clone())?;
+        assert_eq!(wire(kind, resident.clone())?.last(), client.last());
+        assert_eq!(client.len(), 3);
+        let verified = RequestEnv::verify(kind, resident.clone(), &client).map_err(std::io::Error::other)?;
+        assert!(matches!(verified, RequestEnv::Compiler(_)));
+        let env = bstd::env::Env::from_vars(verified.into_vars());
+        assert!(env.each().any(|pair| pair == ("TERM", "xterm")));
+        assert!(env.each().any(|pair| pair == ("PWD", "/new")));
+        assert!(env.each().any(|pair| pair == ("PATH", "/bin")));
+        assert!(!env.each().any(|(key, _)| matches!(key, "OLDPWD" | "TOKEN" | "SHLVL" | "CODEX_THREAD_ID" | "BLAZE_DAEMON_IDLE_SECS")));
+    }
+    Ok(())
+}
+
+#[test]
+fn guest_world_matches_the_client_without_sending_application_entries() -> std::io::Result<()> {
+    use super::{DAEMONIZED_MARKER_VALUE, RESIDENT};
+
+    let direct = [
+        ("APP_MODE", "production"), ("APP_SECRET", "super-secret"), ("DATABASE_URL", "postgres://private"),
+        ("SHLVL", "2"), ("BLAZE_DAEMON_IDLE_SECS", "42"), ("PWD", "/new"), ("TERM", "xterm"), ("BLAZE_UI", "plain"),
+    ];
+    let resident = native([
+        ("TERM", "dumb"), ("PWD", "/old"), ("OLDPWD", "/older"), ("BLAZE_UI", "rich"),
+        ("SHLVL", "2"), ("DATABASE_URL", "postgres://private"), ("APP_SECRET", "super-secret"),
+        ("APP_MODE", "production"), (RESIDENT, "stale"), ("BLAZE_DAEMON_IDLE_SECS", "42"),
+    ]);
+    for command in ["run", "test"] {
+        let kind = super::route(&[command.into()])?.expect("guest command").env_kind;
+        let subset = wire(kind, native(direct))?;
+        let (trailer, overlay) = subset.split_last().expect("guest trailer");
+        assert_eq!(trailer.0, "BLZD_GUEST_ENV_DIGEST");
+        assert_eq!(trailer.1.len(), 64);
+        assert!(trailer.1.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(overlay.iter().map(|(k, v)| (k.as_str(), v.as_str())).eq(direct[5..].iter().copied()));
+        let verified = RequestEnv::verify(kind, resident.clone(), &subset).map_err(std::io::Error::other)?;
+        assert!(matches!(verified, RequestEnv::Guest(_)));
+        let env = bstd::env::Env::from_vars(verified.into_vars());
+        let expected = direct.into_iter().chain([(RESIDENT, DAEMONIZED_MARKER_VALUE)]).collect::<BTreeSet<_>>();
+        assert_eq!(env.each().count(), expected.len());
+        assert_eq!(env.each().collect::<BTreeSet<_>>(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn any_guest_input_difference_or_invalid_native_entry_refuses_residency() -> std::io::Result<()> {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let kind = EnvKind::Guest;
+    let app = native([("APP_MODE", "production")]);
+    let subset = wire(kind, app.clone())?;
+    for other in [
+        vec![],
+        native([("APP_MODE", "dev")]).to_vec(),
+        native([("APP_MODE", "production"), ("NEW", "")]).to_vec(),
+    ] {
+        assert!(matches!(RequestEnv::verify(kind, other.clone(), &subset), Err(Refused)));
+        assert!(matches!(RequestEnv::verify(kind, app.clone(), &wire(kind, other)?), Err(Refused)));
+    }
+    let empty = wire(kind, [])?;
+    for invalid in [
+        vec![(OsString::from_vec(vec![255]), "value".into())],
+        vec![("APP_MODE".into(), OsString::from_vec(vec![255]))],
+        native([("APP\0MODE", "production")]).to_vec(),
+        native([("APP_MODE", "prod\0uction")]).to_vec(),
+        native([("APP_MODE", "production"), ("APP_MODE", "production")]).to_vec(),
+        vec![("APP_MODE".into(), "x".repeat(super::protocol::MAX_FRAME_BYTES).into())],
+    ] {
+        assert!(wire(kind, invalid.clone()).is_err());
+        assert!(matches!(RequestEnv::verify(kind, invalid, &empty), Err(Refused)));
+    }
+    Ok(())
+}
+
+#[test]
+fn trailer_and_digest_domain_both_bind_the_environment_kind() -> std::io::Result<()> {
+    for (kind, other) in [(EnvKind::Compiler, EnvKind::Guest), (EnvKind::Guest, EnvKind::Compiler)] {
+        let entries = native([("PATH", "/bin")]);
+        let expected = wire(kind, entries.clone())?;
+        let mut replay = wire(other, entries.clone())?;
+        assert!(matches!(RequestEnv::verify(kind, entries.clone(), &[]), Err(Refused)));
+        assert_ne!(expected[0].0, replay[0].0);
+        assert!(matches!(RequestEnv::verify(kind, entries.clone(), &replay), Err(Refused)));
+        replay[0].0.clone_from(&expected[0].0);
+        assert!(matches!(RequestEnv::verify(kind, entries, &replay), Err(Refused)));
+    }
+    Ok(())
+}
+
+#[test]
+fn wire_entry_limit_does_not_truncate_the_guest_snapshot() -> std::io::Result<()> {
+    let entries = || (0..=super::protocol::MAX_ENV_ENTRIES).map(|i| (format!("APP_{i}").into(), "value".into()));
+    let subset = wire(EnvKind::Guest, entries())?;
+    assert_eq!(subset.len(), 1);
+    let verified = RequestEnv::verify(EnvKind::Guest, entries(), &subset).map_err(std::io::Error::other)?;
+    let env = bstd::env::Env::from_vars(verified.into_vars());
+    assert_eq!(env.each().filter(|(key, _)| key.starts_with("APP_")).count(), super::protocol::MAX_ENV_ENTRIES + 1);
     Ok(())
 }
 
@@ -634,7 +722,8 @@ mod loopback {
 
     #[test]
     fn repeated_remote_runs_keep_the_callers_cwd_without_workspace_watches() -> io::Result<()> {
-        use super::super::{Target, environment, request_env, route};
+        use super::super::{EnvKind, REFUSED, Route, Target, route};
+        use super::{native, wire};
 
         with_socket("remote", |endpoint| {
             let cwd = endpoint.store.join("caller");
@@ -643,14 +732,18 @@ mod loopback {
             let path = cwd.to_str().expect("ASCII test root");
             let argv = ["/bin/blaze", "run", "github:BurntSushi/ripgrep", "--grant", "fs-read=.", "--", "println", "hello.rs"]
                 .map(String::from);
-            assert_eq!(route(&argv[1..])?, Some(Target::Remote));
-            let env_subset = environment([("PWD".into(), path.into())])?.wire;
+            let selected = route(&argv[1..])?.expect("remote run");
+            assert_eq!(selected, Route { target: Target::Remote, env_kind: EnvKind::Guest });
             thread::scope(|scope| {
                 let daemon = scope.spawn(|| server::serve(blaze_core::testing::os(), endpoint, WAIT, |request, _, _| {
                     assert_eq!(request.argv, argv);
                     assert_eq!(request.cwd, cwd);
                     assert!(request.coverage.is_none());
-                    let env = bstd::env::Env::from_vars(request_env(environment([])?, &request.env_subset)?);
+                    let env = bstd::env::Env::from_vars(request.verify_env(native([
+                        ("APP_MODE", "production"), ("DATABASE_URL", "postgres://private"), ("PWD", "/resident"),
+                    ]))?);
+                    assert!(env.each().any(|pair| pair == ("APP_MODE", "production")));
+                    assert!(env.each().any(|pair| pair == ("DATABASE_URL", "postgres://private")));
                     assert!(env.each().any(|pair| pair == ("PWD", path)));
                     let args = bstd::args::Args::from_list(bstd::args::ArgList::given(request.argv));
                     let flags = crate::flags(&args).expect("request flags");
@@ -661,13 +754,21 @@ mod loopback {
                     assert_eq!(fs::read(request.cwd.join(flags.program[1]))?.as_slice(), b"println");
                     Ok(0)
                 }));
-                for _ in 0..2 {
+                for mode in ["production", "debug", "production"] {
+                    let env_subset = wire(selected.env_kind, native([
+                        ("PWD", path), ("DATABASE_URL", "postgres://private"), ("APP_MODE", mode),
+                    ]))?;
                     let mut run = ready(endpoint)?;
                     send(&mut run, &Frame::Client(ClientMsg::RunRequest {
-                        cwd: path.into(), argv: argv.clone().into(), env_subset: env_subset.clone(), tty_cols: None, color: false,
+                        cwd: path.into(), argv: argv.clone().into(), env_subset, tty_cols: None, color: false,
                     }))?;
                     send_stdio(&run)?;
-                    assert_eq!(receive(&mut run, WAIT)?, Frame::Server(ServerMsg::Exit { code: 0 }));
+                    let expected = if mode == "debug" {
+                        ServerMsg::Error { message: REFUSED.into() }
+                    } else {
+                        ServerMsg::Exit { code: 0 }
+                    };
+                    assert_eq!(receive(&mut run, WAIT)?, Frame::Server(expected));
                 }
                 let mut status = client::connect(endpoint)?;
                 send(&mut status, &Frame::Client(ClientMsg::Status))?;
