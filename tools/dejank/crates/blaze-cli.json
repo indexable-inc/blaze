@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cli",
   "status": "dirty",
-  "wave": 2,
-  "last_pr": 3904,
+  "wave": 3,
+  "last_pr": 3931,
   "fixed": [
     {
       "pr": 3871,
@@ -86,6 +86,52 @@
         "crates/blaze-cli/src/test_drive.rs",
         "crates/blaze-cli/src/test_suite_cache.rs"
       ]
+    },
+    {
+      "pr": 3931,
+      "lane": "H72",
+      "severity": "P1",
+      "summary": "Propagate structured ExportRunner Result errors in CliExportRunner/NativeExportRunner, migrate 60 BrandedAlloc::new sites to BrandedAlloc::scope, and harden remaining CLI modules",
+      "mechanism": "Implemented fallible try_for_each_chunk_mut and try_map_splits_mut on CliExportRunner and NativeExportRunner preserving TaskError scope/task/kind and removing join_failed; migrated 60/60 permitted BrandedAlloc::new sites to sound BrandedAlloc::scope; hardened bin_shelf companion digest checks, toolchain pack durability/validation, pgo_store CAS-address verification, fix UTF-8/digest checks, unused_deps/fetch/engine_why/build/walk quadratic lookups, ci/doctor/store_usage/remote_checkout/build error propagation, patch_command guard ordering and output alias protection, single_file workspace identity, and LTO/walk_cache/completeness validation.",
+      "files": [
+        "crates/blaze-cli/src/bin_shelf.rs",
+        "crates/blaze-cli/src/build/assemble.rs",
+        "crates/blaze-cli/src/build/bundle_hot.rs",
+        "crates/blaze-cli/src/build/completeness.rs",
+        "crates/blaze-cli/src/build/link.rs",
+        "crates/blaze-cli/src/build/lto.rs",
+        "crates/blaze-cli/src/build/mod.rs",
+        "crates/blaze-cli/src/build/walk.rs",
+        "crates/blaze-cli/src/build/walk_cache.rs",
+        "crates/blaze-cli/src/cap_sandbox.rs",
+        "crates/blaze-cli/src/ci_command.rs",
+        "crates/blaze-cli/src/clean.rs",
+        "crates/blaze-cli/src/doctor_command.rs",
+        "crates/blaze-cli/src/engine_start.rs",
+        "crates/blaze-cli/src/engine_why.rs",
+        "crates/blaze-cli/src/env_cmd.rs",
+        "crates/blaze-cli/src/fetch.rs",
+        "crates/blaze-cli/src/fix.rs",
+        "crates/blaze-cli/src/grant_spec.rs",
+        "crates/blaze-cli/src/home.rs",
+        "crates/blaze-cli/src/native_module_compile.rs",
+        "crates/blaze-cli/src/own_process.rs",
+        "crates/blaze-cli/src/patch_command.rs",
+        "crates/blaze-cli/src/pgo_store.rs",
+        "crates/blaze-cli/src/prebuilt_run.rs",
+        "crates/blaze-cli/src/prebuilt_run/streaming_tests.rs",
+        "crates/blaze-cli/src/profile_cmd.rs",
+        "crates/blaze-cli/src/profile_cmd/range_tests.rs",
+        "crates/blaze-cli/src/profile_cmd/tests.rs",
+        "crates/blaze-cli/src/remote_checkout.rs",
+        "crates/blaze-cli/src/single_file.rs",
+        "crates/blaze-cli/src/store/auth_tests.rs",
+        "crates/blaze-cli/src/store/remote_cas_client.rs",
+        "crates/blaze-cli/src/store_usage.rs",
+        "crates/blaze-cli/src/toolchain/cut.rs",
+        "crates/blaze-cli/src/toolchain/ensure.rs",
+        "crates/blaze-cli/src/unused_deps.rs"
+      ]
     }
   ],
   "open": [
@@ -96,14 +142,6 @@
         "crates/blaze-cli/src/native_module_compile.rs"
       ],
       "blocked_by": "blaze-proc-macro"
-    },
-    {
-      "severity": "P1",
-      "summary": "Propagate structured ExportRunner Result errors across blaze-export boundary instead of collapsing failures",
-      "files": [
-        "crates/blaze-cli/src/build/mod.rs"
-      ],
-      "blocked_by": "blaze-export"
     },
     {
       "severity": "P1",
@@ -134,12 +172,13 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "blaze-lazy-demand has been extracted out of blaze-cli (#3871); all in-crate Wave-2 P0/P1 findings outside the HC12 scope are resolved (#3891, #3904), leaving 5 cross-crate P1s blocked on companion crates."
+    "notes": "blaze-lazy-demand has been extracted out of blaze-cli (#3871); all in-crate Wave-2/3 P0/P1 findings outside the HC12/H71 scope and the ExportRunner cross-crate P1 are resolved (#3891, #3904, #3931), leaving 4 cross-crate P1s blocked on companion crates."
   },
   "conclusions": [
     "Today::out propagates failures explicitly and blaze live tracks PendingEdit/HotPatchAck (#3871).",
     "Demand scheduling core now lives in blaze-lazy-demand (#3871).",
     "H19 (#3891) fixed 18 P0/P1 test-cache, build-lock, sysroot, GC, store, and demand bugs by construction.",
-    "H58 (#3904) fixed all 8 remaining in-crate Wave-2 P1 findings (sysroot section digests, Darwin .tbd image_key digests, atomic signed stdlib envelopes, singleflight CommandLent refresh handoff, structured compile_fail,E#### checks, daemon cancellation and backpressured output, JIT launcher digest+exec checks, and O(1) child lifecycle + ModuleOrigin)."
+    "H58 (#3904) fixed all 8 remaining in-crate Wave-2 P1 findings (sysroot section digests, Darwin .tbd image_key digests, atomic signed stdlib envelopes, singleflight CommandLent refresh handoff, structured compile_fail,E#### checks, daemon cancellation and backpressured output, JIT launcher digest+exec checks, and O(1) child lifecycle + ModuleOrigin).",
+    "H72 (#3931) closed the ExportRunner cross-crate Result propagation P1, migrated all 60 permitted BrandedAlloc::new sites to BrandedAlloc::scope, and hardened remaining CLI subcommands and build/store helpers."
   ]
 }

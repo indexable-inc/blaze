@@ -1,8 +1,8 @@
 {
   "crate": "blaze-export",
-  "status": "dirty",
-  "wave": 1,
-  "last_pr": 3873,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3931,
   "fixed": [
     {
       "pr": 3873,
@@ -13,24 +13,55 @@
       "files": [
         "crates/blaze-export/src/native_merge.rs"
       ]
-    }
-  ],
-  "open": [
+    },
     {
+      "pr": 3897,
+      "lane": "H21",
       "severity": "P1",
-      "summary": "Wave-2 blaze-export de-jank audit (H21)",
+      "summary": "Eliminate layout overflow, quadratic placement/CIE/sort cliffs, and finite-enum wildcards",
+      "mechanism": "Hardened checked layout arithmetic, replaced quadratic placement/CIE/sort scans, and made finite-enum matches exhaustive across blaze-export.",
       "files": [
-        "crates/blaze-export/src/"
-      ],
-      "blocked_by": null
+        "crates/blaze-export/src/eh_out.rs",
+        "crates/blaze-export/src/export.rs",
+        "crates/blaze-export/src/layout.rs",
+        "crates/blaze-export/src/macho.rs",
+        "crates/blaze-export/src/elf.rs"
+      ]
+    },
+    {
+      "pr": 3931,
+      "lane": "H72",
+      "severity": "P1",
+      "summary": "Propagate structured ExportRunner Result errors across all 38 parallel dispatch sites",
+      "mechanism": "Added no_std Copy RunnerError/RunnerErrorKind and ExportError::Runner, added fallible try_for_each_chunk_mut and try_map_splits_mut on ExportRunner (preserving BootstrapExportRunner compatibility), migrated all 38 parallel dispatch sites to propagate worker failures, cleared partial output / restored file length on failure, and added FailingExportRunner regression tests.",
+      "files": [
+        "crates/blaze-export/src/bundle.rs",
+        "crates/blaze-export/src/eh_out.rs",
+        "crates/blaze-export/src/elf.rs",
+        "crates/blaze-export/src/error.rs",
+        "crates/blaze-export/src/export.rs",
+        "crates/blaze-export/src/icf.rs",
+        "crates/blaze-export/src/inplace_patch.rs",
+        "crates/blaze-export/src/inplace_patch_tests.rs",
+        "crates/blaze-export/src/layout.rs",
+        "crates/blaze-export/src/lib.rs",
+        "crates/blaze-export/src/macho.rs",
+        "crates/blaze-export/src/optimized_tests.rs",
+        "crates/blaze-export/src/par.rs",
+        "crates/blaze-export/src/sign.rs",
+        "crates/blaze-export/src/tests.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-2 audit active in H21 alongside blaze-native."
+    "notes": "Wave-2 audit (#3897) and cross-crate ExportRunner Result propagation (#3931) are complete; zero open P0/P1 findings."
   },
   "conclusions": [
-    "native_merge uses an O(1) word map instead of linear scanning (#3873)."
+    "native_merge uses an O(1) word map instead of linear scanning (#3873).",
+    "H21 (#3897) eliminated layout overflow, quadratic placement/CIE/sort cliffs, and finite-enum wildcards.",
+    "H72 (#3931) propagated structured RunnerError/ExportError::Runner across all 38 parallel dispatch sites while keeping BootstrapExportRunner compatible."
   ]
 }
