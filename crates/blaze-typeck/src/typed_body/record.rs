@@ -1,6 +1,7 @@
 //! Shared LIR metadata and wire validation for persisted Stage B records.
+#![forbid(unsafe_code)]
 
-use core::mem::offset_of;
+use core::mem::{align_of, offset_of, size_of};
 
 use blaze_format::{FormatError, Placed, Record, Rel, Slice, SpanRef, Verified, Writer, WriterIn, field};
 use blaze_lir::func::{
@@ -10,7 +11,84 @@ use blaze_lir::func::{
 };
 use blaze_zir::{ItemMetadata, blaze_flags, repr_flags};
 
-use super::{BZAIR_MAGIC, BZAIR_VERSION, air_lir_columns, record_flags};
+use super::{BZAIR_MAGIC, BZAIR_VERSION, air_lir_columns, record_flags, valid_lir};
+
+/// Replay the writer's placements. With no bytes, preflight the size before
+/// constructing any infallible i32-relative fields. On read, also require
+/// disjoint columns in writer order, zero padding and no unclaimed bytes.
+pub(super) struct Layout<'a> {
+    bytes: Option<&'a [u8]>,
+    end: usize,
+    latest_root: usize,
+}
+
+impl<'a> Layout<'a> {
+    pub(super) fn new(bytes: Option<&'a [u8]>) -> Self {
+        Self { bytes, end: blaze_format::HEADER_LEN, latest_root: usize::MAX }
+    }
+
+    fn pad(&mut self, align: usize) -> Option<()> {
+        let mask = align - 1;
+        let next = self.end.checked_add(mask)? & !mask;
+        if let Some(bytes) = self.bytes {
+            if bytes.get(self.end..next)?.iter().any(|&byte| byte != 0) {
+                return None;
+            }
+        }
+        self.end = next;
+        Some(())
+    }
+
+    pub(super) fn pad_data(&mut self) -> Option<()> {
+        self.pad(blaze_format::ALIGN)
+    }
+
+    fn place<T>(&mut self, count: usize) -> Option<usize> {
+        self.pad(align_of::<T>())?;
+        let start = self.end;
+        self.end = start.checked_add(count.checked_mul(size_of::<T>())?)?;
+        Some(start)
+    }
+
+    // A backward i32 displacement reaches exactly 2^31 bytes from the
+    // field. Bytes after the field, including tail padding, do not count.
+    fn constrain(&mut self, start: usize, field: usize) {
+        let reach = (1usize << 31) - field;
+        self.latest_root = self.latest_root.min(start.saturating_add(reach));
+    }
+
+    pub(super) fn column<T>(&mut self, count: usize, field: usize) -> Option<()> {
+        if count != 0 {
+            if count > u32::MAX as usize { return None; }
+            let start = self.place::<T>(count)?;
+            self.constrain(start, field);
+        }
+        Some(())
+    }
+
+    pub(super) fn slice<T: Record>(&mut self, field: &Verified<Slice<T>>) -> Option<()> {
+        if field.is_empty() {
+            return (field.offset == 0).then_some(());
+        }
+        let at = Verified::at(field).checked_sub(field.offset.unsigned_abs() as usize)?;
+        (field.offset < 0 && self.place::<T>(field.count())? == at).then_some(())
+    }
+
+    pub(super) fn finish<T>(&mut self) -> Option<()> {
+        let root = self.place::<T>(1)?;
+        self.pad_data()?;
+        (root <= self.latest_root && self.end <= isize::MAX as usize).then_some(())
+    }
+
+    pub(super) fn root<T: Record>(&mut self, root: &Verified<T>) -> Option<()> {
+        self.pad(align_of::<T>())?;
+        if self.end != Verified::at(root) {
+            return None;
+        }
+        self.finish::<T>()?;
+        (self.end == self.bytes?.len()).then_some(())
+    }
+}
 
 macro_rules! lir_meta_record {
     ($($name:ident: $ty:ty,)*) => {
@@ -37,6 +115,24 @@ macro_rules! lir_meta_record {
                     head: root.head,
                     $($name: field!(root, LirMetaRecord, $name).items().as_slice(),)*
                 }
+            }
+        }
+
+        impl Layout<'_> {
+            pub(super) fn lir(&mut self, tables: LirTablesView<'_>, field: usize) -> Option<()> {
+                let outer = self.latest_root;
+                self.latest_root = usize::MAX;
+                $(self.column::<$ty>(tables.$name.len(), offset_of!(LirMetaRecord, $name))?;)*
+                let start = self.place::<LirMetaRecord>(1)?;
+                if start > self.latest_root { return None; }
+                self.latest_root = outer;
+                self.constrain(start, field);
+                Some(())
+            }
+
+            pub(super) fn lir_record(&mut self, lir: &Verified<LirMetaRecord>) -> Option<()> {
+                $(self.slice(field!(lir, LirMetaRecord, $name))?;)*
+                (self.place::<LirMetaRecord>(1)? == Verified::at(lir)).then_some(())
             }
         }
     };
@@ -198,11 +294,22 @@ opcodes! {
     NewtypeField,
 }
 
+#[derive(Clone, Copy)]
+enum Arg {
+    Immediate,
+    Value,
+    Place,
+    Param,
+    Target,
+}
+
 impl Op {
-    fn arity(self) -> usize {
+    // The operand schema also determines the extent of each row in extra.
+    fn operands(self) -> &'static [Arg] {
+        use Arg::{Immediate, Value};
         match self {
-            Self::Nop | Self::ArrayEmpty | Self::UnsafeEnter | Self::UnsafeExit => 0,
-            Self::Const => 2,
+            Self::Nop | Self::ArrayEmpty | Self::UnsafeEnter | Self::UnsafeExit => &[],
+            Self::Const => &[Immediate, Immediate],
             Self::Add
             | Self::Sub
             | Self::Mul
@@ -219,37 +326,34 @@ impl Op {
             | Self::BitXor
             | Self::Shl
             | Self::Shr
-            | Self::Store
             | Self::Write
             | Self::RawWrite
             | Self::ArrayAppend
-            | Self::ArrayRepeat
-            | Self::EnumAppend
-            | Self::Payload
-            | Self::Index => 2,
-            Self::Branch | Self::SetIndex | Self::Slice | Self::CallArg => 3,
-            Self::Param
-            | Self::Neg
-            | Self::Not
-            | Self::Load
-            | Self::Address
-            | Self::Read
-            | Self::Jump
-            | Self::Return
-            | Self::Drop
-            | Self::Live
-            | Self::Dead
-            | Self::Take
-            | Self::Len
-            | Self::RawAddress
+            | Self::EnumAppend => &[Value, Value],
+            Self::ArrayRepeat | Self::Payload => &[Value, Immediate],
+            Self::Store | Self::Index => &[Arg::Place, Value],
+            Self::SetIndex | Self::Slice => &[Arg::Place, Value, Value],
+            Self::CallArg => &[Immediate, Immediate, Value],
+            Self::Jump => &[Arg::Target],
+            Self::Branch => &[Value, Arg::Target, Arg::Target],
+            Self::Param => &[Arg::Param],
+            Self::EnumStart => &[Immediate],
+            Self::Load | Self::Address | Self::Drop | Self::Live | Self::Dead
+            | Self::Take | Self::Len | Self::RawAddress => &[Arg::Place],
+            Self::Neg | Self::Not | Self::Read | Self::Return
             | Self::RefToRaw
             | Self::RawRead
-            | Self::EnumStart
             | Self::Discriminant
             | Self::CapabilityValue
             | Self::NewtypePack
-            | Self::NewtypeField => 1,
+            | Self::NewtypeField => &[Value],
         }
+    }
+
+    fn produces_value(self) -> bool {
+        !self.terminator() && !matches!(self,
+            Self::Nop | Self::Store | Self::Write | Self::Drop | Self::Live | Self::Dead
+            | Self::SetIndex | Self::RawWrite | Self::UnsafeEnter | Self::UnsafeExit)
     }
 
     fn terminator(self) -> bool {
@@ -317,6 +421,23 @@ pub struct OpenAirRecord<'a> {
     places: &'a [PlaceRecord],
 }
 
+fn stage_b_layout(bytes: &[u8], root: &Verified<AirRecord>, lir: &Verified<LirMetaRecord>) -> Option<()> {
+    let mut layout = Layout::new(Some(bytes));
+    layout.slice(field!(root, AirRecord, ops))?;
+    layout.slice(field!(root, AirRecord, flags))?;
+    layout.slice(field!(root, AirRecord, tys))?;
+    layout.slice(field!(root, AirRecord, data))?;
+    layout.slice(field!(root, AirRecord, extra))?;
+    layout.slice(field!(root, AirRecord, attrs))?;
+    layout.slice(field!(root, AirRecord, locs))?;
+    layout.slice(field!(root, AirRecord, block_starts))?;
+    layout.slice(field!(root, AirRecord, block_kinds))?;
+    layout.slice(field!(root, AirRecord, places))?;
+    layout.slice(field!(root, AirRecord, params))?;
+    layout.lir_record(lir)?;
+    layout.root(root)
+}
+
 pub(super) fn open_stage_b_record(bytes: &[u8]) -> Result<OpenAirRecord<'_>, AirRecordError> {
     let root = blaze_format::open::<AirRecord>(bytes).map_err(AirRecordError::Format)?;
     let required = record_flags::STAGE_B | record_flags::DROP_ELABORATED;
@@ -333,8 +454,14 @@ pub(super) fn open_stage_b_record(bytes: &[u8]) -> Result<OpenAirRecord<'_>, Air
     {
         return Err(AirRecordError::Invalid("item metadata"));
     }
-    field!(root, AirRecord, lir).target()
+    let lir = field!(root, AirRecord, lir).target()
         .ok_or_else(|| AirRecordError::Invalid("LIR metadata"))?;
+    stage_b_layout(bytes, root, lir).ok_or(AirRecordError::Invalid("layout"))?;
+    let tables = LirMetaRecord::view(lir);
+    // Stage B has no Stage A constant directory for template substitutions.
+    if !valid_lir(tables) || tables.asm_pieces.iter().any(|p| p.kind == super::ASM_CONST_PIECE) {
+        return Err(AirRecordError::Invalid("LIR metadata"));
+    }
     decode_ty(root.return_ty)?;
     let columns = OpenAirRecord {
         ops: field!(root, AirRecord, ops).items().as_slice(),
@@ -349,12 +476,16 @@ pub(super) fn open_stage_b_record(bytes: &[u8]) -> Result<OpenAirRecord<'_>, Air
         params: field!(root, AirRecord, params).items().as_slice(),
         places: field!(root, AirRecord, places).items().as_slice(),
     };
-    columns.check_wire()?;
+    // LIR uses zero for no source location and one-based span indices otherwise.
+    if columns.locs.iter().any(|&loc| loc as usize > tables.spans.len()) {
+        return Err(AirRecordError::Invalid("location"));
+    }
+    columns.check_wire(root.return_ty)?;
     Ok(columns)
 }
 
 impl OpenAirRecord<'_> {
-    fn check_wire(&self) -> Result<(), AirRecordError> {
+    fn check_wire(&self, return_ty: u64) -> Result<(), AirRecordError> {
         let count = self.ops.len();
         if count == 0
             || [self.flags.len(), self.tys.len(), self.data.len(), self.attrs.len(), self.locs.len()]
@@ -367,13 +498,22 @@ impl OpenAirRecord<'_> {
             return Err(AirRecordError::Invalid("column lengths"));
         }
 
+        for &ty in self.params {
+            decode_ty(ty)?;
+        }
+        for place in self.places {
+            place.decode()?;
+        }
+        // Establish the search order before resolving even the first branch.
+        if self.block_starts.windows(2).any(|pair| pair[0] >= pair[1])
+            || !matches!(self.block_starts.last(), Some(&last) if (last as usize) < count)
+        {
+            return Err(AirRecordError::Invalid("block extent"));
+        }
         let mut offset = 0usize;
         for (block, &start) in self.block_starts.iter().enumerate() {
             let start = start as usize;
             let end = self.block_starts.get(block + 1).map_or(count, |&i| i as usize);
-            if start >= end || end > count {
-                return Err(AirRecordError::Invalid("block extent"));
-            }
             for inst in start..end {
                 let byte = self.ops[inst];
                 let op = Op::from_byte(byte).filter(|_| byte < 0x80)
@@ -384,18 +524,36 @@ impl OpenAirRecord<'_> {
                 if offset != self.data[inst] as usize || self.attrs[inst] != 0 || self.flags[inst] != 0 {
                     return Err(AirRecordError::Invalid("instruction operands"));
                 }
-                offset = offset.checked_add(op.arity()).ok_or_else(|| AirRecordError::Invalid("operand extent"))?;
-                decode_ty(self.tys[inst])?;
+                let schema = op.operands();
+                let next = offset.checked_add(schema.len()).ok_or(AirRecordError::Invalid("operand extent"))?;
+                let args = self.extra.get(offset..next).ok_or(AirRecordError::Invalid("operand extent"))?;
+                offset = next;
+                let ty = decode_ty(self.tys[inst])?;
+                if !op.produces_value() && ty != Ty::Unit {
+                    return Err(AirRecordError::Invalid("instruction type"));
+                }
+                for (&kind, &arg) in schema.iter().zip(args) {
+                    let index = arg as usize;
+                    let valid = match kind {
+                        Arg::Immediate => true,
+                        Arg::Place => index < self.places.len(),
+                        Arg::Param => self.params.get(index) == Some(&self.tys[inst]),
+                        Arg::Target => self.block_starts.binary_search(&arg).is_ok(),
+                        // Block order need not be dominance order. Only within
+                        // this block must the defining instruction precede use.
+                        Arg::Value => !(inst..end).contains(&index)
+                            && self.ops.get(index).copied().and_then(Op::from_byte).is_some_and(Op::produces_value)
+                            && (op != Op::Return || self.tys[index] == return_ty)
+                            && (op != Op::Branch || decode_ty(self.tys[index])? == Ty::Bool),
+                    };
+                    if !valid {
+                        return Err(AirRecordError::Invalid("instruction reference"));
+                    }
+                }
             }
         }
         if offset != self.extra.len() {
             return Err(AirRecordError::Invalid("operand extent"));
-        }
-        for &ty in self.params {
-            decode_ty(ty)?;
-        }
-        for place in self.places {
-            place.decode()?;
         }
         Ok(())
     }
@@ -407,6 +565,43 @@ mod tests {
     use super::super::{AirBodyRecordError, AirRecordView, open_air_record};
     use blaze_format::{Header, Own, WriterOpts};
     use blaze_lir::func::LirTables;
+
+    #[test]
+    fn layout_rejects_unrepresentable_lengths_without_allocating() {
+        assert!(Layout::new(None).column::<u64>(usize::MAX, 0).is_none());
+        let mut far = Layout::new(None);
+        far.column::<u8>(1usize << 31, 8).unwrap();
+        assert!(far.finish::<AirRecord>().is_none());
+        #[cfg(target_pointer_width = "64")]
+        {
+            let mut exact = Layout::new(None);
+            exact.column::<u8>((1usize << 31) - 8, 8).unwrap();
+            assert!(exact.finish::<AirRecord>().is_some());
+        }
+    }
+
+    #[test]
+    fn branch_targets_are_instruction_indices_at_block_starts() {
+        let body = OpenAirRecord {
+            ops: &[2, 27, 28], // Param, Branch, Return
+            flags: &[0; 3],
+            data: &[0, 1, 4],
+            extra: &[0, 0, 2, 2, 0],
+            attrs: &[0; 3],
+            locs: &[0; 3],
+            block_starts: &[0, 2],
+            block_kinds: &[0, 0],
+            tys: &[3, 0, 0],
+            params: &[3],
+            places: &[],
+        };
+        assert!(body.check_wire(3).is_ok());
+        for target in [1, 3, u32::MAX] {
+            let args = [0, 0, target, 2, 0];
+            assert!(OpenAirRecord { extra: &args, ..body }.check_wire(3).is_err());
+        }
+        assert!(OpenAirRecord { extra: &[0, 0, 2], ..body }.check_wire(3).is_err());
+    }
 
     #[test]
     fn previous_stage_b_layout_requires_valid_wire_columns() {
@@ -452,20 +647,29 @@ mod tests {
         let mut bytes = out.finish(root);
         assert!(matches!(open_air_record(&bytes), Ok(AirRecordView::StageB(_))));
         for (offset, value, reason) in [
+            (at, 0, "header"),
+            (at + 8, 1, "header"),
             (at + 12, 1, "header"),
+            (at + 12, 0x83, "header"),
             (at + 16, 16, "type"),
             (at + 28, 3, "item metadata"),
+            (at + 44, 1, "header"),
+            (lir, 7, "LIR metadata"),
             (ops.at, 0x80, "opcode"),
             (ops.at + 1, 0, "block terminator"),
             (flags.at, 1, "instruction operands"),
+            (kinds.at + 1, 1, "layout"),
+            (extra.at, 1, "instruction reference"),
+            (extra.at + 4, 1, "instruction reference"),
             (attrs.at, 1, "instruction operands"),
+            (locs.at, 1, "location"),
             (data.at + 4, 2, "instruction operands"),
             (starts.at, 1, "column lengths"),
             (kinds.at, 4, "column lengths"),
             (places.at + 12, 4, "place"),
             (params.at, 16, "type"),
         ] {
-            let byte = offset as usize;
+            let byte = usize::try_from(offset).expect("fixture byte offset");
             let saved = bytes[byte];
             bytes[byte] = value;
             assert!(matches!(
@@ -476,5 +680,12 @@ mod tests {
         }
         bytes[offset_of!(Header, schema)] ^= 1;
         assert!(matches!(open_air_record(&bytes), Err(AirBodyRecordError::Format(FormatError::Schema { .. }))));
+        bytes[offset_of!(Header, schema)] ^= 1;
+        // Even when the outer length is self-consistent, extra blocks are not padding.
+        bytes.extend_from_slice(&[0; blaze_format::ALIGN]);
+        let len = u64::try_from(bytes.len()).unwrap().to_le_bytes();
+        let start = offset_of!(Header, len);
+        bytes[start..start + len.len()].copy_from_slice(&len);
+        assert!(matches!(open_stage_b_record(&bytes), Err(AirRecordError::Invalid("layout"))));
     }
 }
