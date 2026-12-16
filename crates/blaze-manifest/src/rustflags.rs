@@ -29,7 +29,8 @@
 
 use core::fmt;
 
-use blaze_own::{Alloc, String, Vec};
+use blaze_cond::{Atom, ParseError, cfg};
+use blaze_own::{Alloc, Arena, Erased, Inline, String, Vec};
 use blaze_toml::{Document, Kind, Limits};
 
 pub type Text<'a> = String<Alloc<'a>>;
@@ -306,7 +307,7 @@ fn pick<'a>(config: &RustflagsConfig<'_>, env: RustflagsEnv<'_>, triple: &str, t
         for (key, value) in config.tables.iter() {
             let key = key.as_str();
             let Some(predicate) = platform_predicate(key) else { continue };
-            let held = blaze_cond::cfg::holds(predicate, |atom| has(atom.name, atom.value))
+            let held = cfg::holds(predicate, |atom| has(atom.name, atom.value))
                 .map_err(|error| RustflagsError::Predicate { key: String::from_str_in(key, alloc), error })?;
             if held {
                 out.extend(value.list.iter().map(|flag| String::from_str_in(flag, alloc)));
@@ -352,17 +353,41 @@ fn split<'a>(from: FlagsFrom, flags: &[Text<'_>], alloc: Alloc<'a>) -> Result<(V
 }
 
 /// The one `--cfg` parser: a spec `name` or `name = "value"` (rustc's `--cfg`, read by the cfg
-/// grammar), as its name and value.
+/// grammar), as its name and value. Escaped or otherwise transformed values support
+/// up to 16 KiB of decoded bytes, matching [`blaze_cond::cfg::holds`].
 pub fn cfg_spec<'a>(spec: &str, alloc: Alloc<'a>) -> Result<(Text<'a>, Option<Text<'a>>), CfgSpecError> {
-    let atom = blaze_cond::cfg::lone_atom(spec).map_err(CfgSpecError::Parse)?.ok_or(CfgSpecError::NotOneAtom)?;
-    Ok((String::from_str_in(atom.name, alloc), atom.value.map(|value| String::from_str_in(value, alloc))))
+    let copy_atom = |atom: Atom<'_>| {
+        (String::from_str_in(atom.name, alloc), atom.value.map(|value| String::from_str_in(value, alloc)))
+    };
+    match cfg::lone_atom(spec) {
+        Ok(Some(atom)) => Ok(copy_atom(atom)),
+        Ok(None) => Err(CfgSpecError::NotOneAtom),
+        Err(error @ ParseError::NeedsArena { .. }) => {
+            const DECODED_BYTES: usize = 16_384;
+            const BYTES: usize = DECODED_BYTES + core::mem::size_of::<cfg::Op<'static>>() + core::mem::align_of::<cfg::Op<'static>>();
+            let buf = Inline::<BYTES>::new();
+            let erased = Erased::new(&buf);
+            let expr = match cfg::parse_cfg(Arena::of_frame(&erased), spec) {
+                Ok(expr) => expr,
+                Err(ParseError::Alloc(_)) => return Err(CfgSpecError::Parse(error)),
+                Err(other) => return Err(CfgSpecError::Parse(other)),
+            };
+            let [cfg::Op::Atom(atom)] = expr.ops else { return Err(CfgSpecError::NotOneAtom) };
+            // Unused alignment padding must not extend the decoded value budget.
+            if atom.value.is_some_and(|value| value.len() > DECODED_BYTES) {
+                return Err(CfgSpecError::Parse(error));
+            }
+            Ok(copy_atom(*atom))
+        }
+        Err(error) => Err(CfgSpecError::Parse(error)),
+    }
 }
 
 /// Why a `--cfg` spec is refused.
 #[derive(Clone, Copy, Debug)]
 pub enum CfgSpecError {
     /// It does not read by the cfg grammar.
-    Parse(blaze_cond::ParseError),
+    Parse(ParseError),
     /// It reads as a predicate (`all(..)`, `not(..)`, `true`), not one `name` or `name = "v"`.
     NotOneAtom,
 }
@@ -386,7 +411,7 @@ pub enum RustflagsError<'a> {
     /// A `--cfg` with nothing after it.
     DanglingCfg { from: FlagsFrom },
     /// A `target.'cfg(..)'` key whose predicate does not parse.
-    Predicate { key: Text<'a>, error: blaze_cond::ParseError },
+    Predicate { key: Text<'a>, error: ParseError },
     /// A variable cargo merges into the config's values, which blaze does not merge yet.
     NotMerged { var: &'static str },
 }

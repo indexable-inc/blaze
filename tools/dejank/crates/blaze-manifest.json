@@ -1,8 +1,8 @@
 {
   "crate": "blaze-manifest",
   "status": "clean",
-  "wave": 4,
-  "last_pr": 3975,
+  "wave": 5,
+  "last_pr": 4010,
   "fixed": [
     {
       "pr": 3890,
@@ -59,18 +59,30 @@
         "crates/blaze-manifest/src/layout/tests.rs",
         "crates/blaze-manifest/src/lock.rs"
       ]
+    },
+    {
+      "pr": 4010,
+      "lane": "H142",
+      "severity": "P1",
+      "summary": "Decode escaped --cfg string literals via cfg::parse_cfg in rustflags::cfg_spec and enforce crate-wide #![forbid(unsafe_code)]",
+      "mechanism": "Added #![forbid(unsafe_code)] to blaze-manifest/src/lib.rs after confirming zero unsafe code, and updated rustflags::cfg_spec to preserve the zero-alloc lone_atom fast path while decoding escaped string literals via blaze_cond::cfg::parse_cfg with an exact 16 KiB decoded-value budget matching cfg::holds.",
+      "files": [
+        "crates/blaze-manifest/src/lib.rs",
+        "crates/blaze-manifest/src/rustflags.rs",
+        "crates/blaze-manifest/src/rustflags_tests.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean sans-IO Cargo.toml/Cargo.lock/rustflags parser over blaze-own with opt-in `native` feature gate; clean after H17 (#3890), H57 (#3911), H80 (#3940), and H107 (#3975)."
+    "notes": "Clean sans-IO Cargo.toml/Cargo.lock/rustflags parser over blaze-own with opt-in `native` feature gate; clean after H17 (#3890), H57 (#3911), H80 (#3940), H107 (#3975), and H142 (#4010)."
   },
   "conclusions": [
     "Unique Cargo.lock selector unification (#3830) and sorted Lock::by_entry prefix index (#3911) keep lock entry disambiguation O(log N) even across large same-name candidate groups.",
     "Workspace inheritance, glob expansion, lockfile validation, and workspace default-features fixture semantics are hardened and regression-tested (#3890, #3911).",
     "Cross-crate tuple audit with blaze-unit-graph and blaze-audit (#3940, #3975) unified crates.io index identity, lock v4 Git query decoding, 40/64-hex Git OID & URL validation/normalization, and loaded path/local-[patch] package-name and version validation.",
-    "Zero open P0/P1 issues remain after Wave-4 Git OID parity and adversarial diff review (#3975)."
+    "Crate enforces #![forbid(unsafe_code)] and rustflags::cfg_spec decodes escaped --cfg string literals via cfg::parse_cfg with an exact 16 KiB decoded-value budget (#4010)."
   ]
 }

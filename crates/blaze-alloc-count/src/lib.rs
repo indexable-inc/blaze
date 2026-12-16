@@ -38,7 +38,7 @@
 #![register_tool(blaze)]
 #![blaze::trust(
     unsafe,
-    reason = "a `GlobalAlloc` is an `unsafe impl`: `Counting` counts each call and forwards it unchanged to `System`, with the caller's own layout and pointer"
+    reason = "Counting implements GlobalAlloc by forwarding all requests unchanged to System and counting measured allocation requests"
 )]
 
 use core::alloc::{GlobalAlloc, Layout};
@@ -64,7 +64,7 @@ pub struct Used {
 
 #[expect(
     blaze::process_static,
-    reason = "TRACES holds a measurement's traces only while tracing is on, truncated back as each measurement ends"
+    reason = "TRACES retains the last measurement for panic reporting until the next outer measurement"
 )]
 thread_local! {
     static ACTIVE: Cell<Option<Measurement>> = const { Cell::new(None) };
@@ -97,13 +97,17 @@ struct RestoreMeasurement {
 
 impl Drop for RestoreMeasurement {
     fn drop(&mut self) {
-        ACTIVE.with(|active| {
-            if let (Some(outer), Some(inner)) = (&mut self.outer, active.get()) {
-                outer.include(inner.used);
-            }
-            active.set(self.outer);
+        // Restore both locals before releasing the inner site. Even the last
+        // Rc's destructor must run outside the enclosing allocation budget.
+        own(|| {
+            let _ = ACTIVE.try_with(|active| {
+                if let (Some(outer), Some(inner)) = (&mut self.outer, active.get()) {
+                    outer.include(inner.used);
+                }
+                active.set(self.outer);
+            });
+            let _ = SITE.try_with(|site| drop(site.replace(self.site.take())));
         });
-        drop(SITE.with(|site| site.replace(self.site.take())));
     }
 }
 
@@ -161,7 +165,7 @@ fn panic_report() -> Option<String> {
 
 #[cfg(test)]
 fn forced() -> bool {
-    tests::FORCE_TRACE.with(Cell::get)
+    tests::FORCE_TRACE.try_with(Cell::get).unwrap_or(false)
 }
 
 #[cfg(not(test))]
@@ -171,72 +175,87 @@ fn forced() -> bool {
 
 /// Runs `f` with [`OWN`] set, so what it allocates is this crate's and not the measured code's.
 fn own<R>(f: impl FnOnce() -> R) -> R {
-    struct RestoreOwn(bool);
+    struct RestoreOwn(Option<bool>);
     impl Drop for RestoreOwn {
         fn drop(&mut self) {
-            OWN.with(|own| own.set(self.0));
+            if let Some(previous) = self.0 {
+                let _ = OWN.try_with(|own| own.set(previous));
+            }
         }
     }
-    let _restore = RestoreOwn(OWN.with(|own| own.replace(true)));
+    let _restore = RestoreOwn(match OWN.try_with(|own| own.replace(true)) {
+        Ok(previous) => Some(previous),
+        Err(_) => None,
+    });
     f()
 }
 
 #[inline]
 fn record(size: usize) {
-    // `try_with`: a thread being torn down may allocate after its locals are gone.
+    // GlobalAlloc guarantees thread_local! itself does not use the global
+    // allocator. Both initializers are const, with no Drop or user code.
+    // Check OWN first so growing TRACES never reenters its RefCell borrow.
+    // try_with also tolerates allocations during thread teardown.
     if OWN.try_with(Cell::get).unwrap_or(true) {
         return;
     }
     let tracing = ACTIVE.try_with(|active| {
         let Some(mut current) = active.get() else { return false };
-        let bytes = size as u64;
+        let bytes = u64::try_from(size).unwrap_or(u64::MAX);
         current.include(Used { allocations: 1, bytes, largest: bytes });
         active.set(Some(current));
         current.tracing
     });
     if let Ok(true) = tracing {
-        // GlobalAlloc forbids unwinding, including from diagnostic code. Abort
-        // before dropping an unknown panic payload, which could itself panic.
-        let captured = std::panic::catch_unwind(|| {
-            own(|| {
+        // Suppress recording even while setting up the unwind boundary.
+        // OWN is live (checked above) and has no destructor.
+        own(|| {
+            let captured = std::panic::catch_unwind(|| {
                 let trace = SITE.with(|site| site.borrow().clone().expect("active trace site"));
                 TRACES.with(|traces| traces.borrow_mut().push((size, trace)));
             });
+            // GlobalAlloc forbids unwinding. Abort before dropping an unknown
+            // panic payload, which could itself panic.
+            if captured.is_err() {
+                std::process::abort();
+            }
         });
-        if captured.is_err() {
-            std::process::abort();
-        }
     }
 }
 
-// SAFETY: every call forwards to `System` with the same arguments, which upholds
-// `GlobalAlloc`'s contract. Counting uses thread-local cells. Optional tracing
-// suppresses recursive recording and cannot unwind through the allocator.
+// SAFETY: System owns every block. We forward arguments and results unchanged,
+// including null on failure, and never access block contents. We count requests
+// even on failure. Counting uses non-panicking TLS cell operations and saturating
+// arithmetic. Tracing suppresses recursive recording and aborts on unwind.
 unsafe impl GlobalAlloc for Counting {
     #[inline]
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         record(layout.size());
-        // SAFETY: the caller's `layout` obligations pass through unchanged.
+        // SAFETY: the caller provides a valid layout with nonzero size.
         unsafe { System.alloc(layout) }
     }
 
     #[inline]
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         record(layout.size());
-        // SAFETY: as for `alloc`.
+        // SAFETY: the caller provides a valid nonzero layout. System zeroes
+        // the entire requested block on success.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     #[inline]
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        // SAFETY: `ptr` came from this allocator, which is `System`, with `layout`.
+        // SAFETY: the caller supplies a live block from this allocator
+        // (hence System) and the exact layout used to allocate it.
         unsafe { System.dealloc(ptr, layout) }
     }
 
     #[inline]
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         record(new_size);
-        // SAFETY: `ptr` came from `System` with `layout`; the caller upholds `new_size`'s rules.
+        // SAFETY: the caller supplies a live System block and its exact layout.
+        // new_size is positive and rounds up to at most isize::MAX at that
+        // alignment. On null, System leaves the original block with the caller.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -250,38 +269,44 @@ pub fn measure<R>(f: impl FnOnce() -> R) -> (R, Used) {
 
 /// [`measure`], and where this measurement's traces start in [`TRACES`].
 fn measure_traced<R>(f: impl FnOnce() -> R) -> (R, Used, usize) {
-    let tracing = own(|| {
-        *TRACE.get_or_init(|| std::env::var_os("BLAZE_ALLOC_TRACE").is_some_and(|v| v == "1"))
-    }) || forced();
-    let was_on = ACTIVE.with(|active| active.get().is_some());
-    if tracing {
-        install_panic_hook_once(&PANIC_HOOK, install_panic_hook);
-    }
-    let start = own(|| {
-        TRACES.with(|traces| {
+    let setup = own(|| ACTIVE.try_with(|active| {
+        // During thread teardown we can still count without either trace local.
+        let start = TRACES.try_with(|traces| {
             let mut traces = traces.borrow_mut();
             // An outermost measurement drops the traces the last one kept.
-            if !was_on {
+            if active.get().is_none() {
                 traces.clear();
             }
             traces.len()
-        })
-    });
-    let current = Measurement { used: Used::default(), tracing };
-    let site = own(|| tracing.then(|| Rc::new(Backtrace::force_capture())));
-    let _restore = RestoreMeasurement {
-        site: SITE.with(|slot| slot.replace(site)),
-        outer: ACTIVE.with(|active| active.replace(Some(current))),
+        });
+        let enabled = *TRACE.get_or_init(|| {
+            std::env::var_os("BLAZE_ALLOC_TRACE").is_some_and(|v| v == "1")
+        }) || forced();
+        let tracing = enabled && start.is_ok();
+        let site = SITE.try_with(|slot| {
+            let current = tracing.then(|| {
+                install_panic_hook_once(&PANIC_HOOK, install_panic_hook);
+                Rc::new(Backtrace::force_capture())
+            });
+            slot.replace(current)
+        });
+        let current = Measurement { used: Used::default(), tracing: tracing && site.is_ok() };
+        let outer = active.replace(Some(current));
+        (RestoreMeasurement { outer, site: site.unwrap_or(None) }, start.unwrap_or(0))
+    }));
+    let Ok((_restore, start)) = setup else {
+        return (f(), Used::default(), 0);
     };
     let result = f();
-    let used = ACTIVE.with(|active| active.get().expect("measurement still active").used);
+    let used = ACTIVE.try_with(|active| active.get().expect("measurement still active").used)
+        .unwrap_or_default();
     (result, used, start)
 }
 
 /// Where each allocation traced since `start` came from, or how to see it.
 fn traces_since(start: usize) -> String {
     own(|| {
-        TRACES.with(|traces| {
+        TRACES.try_with(|traces| {
             let traces = traces.borrow();
             if traces.len() <= start {
                 return "\n(set BLAZE_ALLOC_TRACE=1 for the measurement site of each allocation)".to_owned();
@@ -289,7 +314,7 @@ fn traces_since(start: usize) -> String {
             let mut out = String::new();
             write_traces(&mut out, &traces[start..]);
             out
-        })
+        }).unwrap_or_default()
     })
 }
 
@@ -307,7 +332,7 @@ pub fn assert_at_most<R>(max: u64, what: &str, f: impl FnOnce() -> R) -> R {
     if used.allocations > max {
         let traces = traces_since(start);
         // The message carries them, so the panic hook does not print them again.
-        own(|| TRACES.with(|t| t.borrow_mut().truncate(start)));
+        let _ = own(|| TRACES.try_with(|t| t.borrow_mut().truncate(start)));
         panic!(
             "{what}: {} allocations ({} bytes), budget {max}{traces}",
             used.allocations, used.bytes
@@ -485,6 +510,52 @@ mod tests {
         assert!(failed.is_err());
         assert!(ACTIVE.with(|active| active.get().is_none()));
         assert!(!OWN.with(Cell::get));
+    }
+
+    #[test]
+    fn traced_unwind_restores_the_outer_site() {
+        FORCE_TRACE.with(|flag| flag.set(true));
+        let ((site, before, _allocation), outer) = measure(|| {
+            let site = SITE.with(|slot| slot.borrow().clone().expect("outer site"));
+            let inner = std::panic::catch_unwind(|| measure(|| panic!("inner")));
+            assert!(inner.is_err());
+            // Panic handling can allocate. Count only the box after the catch.
+            let before = ACTIVE.with(|active| active.get().unwrap().used.allocations);
+            (site, before, core::hint::black_box(Box::new(7u8)))
+        });
+        FORCE_TRACE.with(|flag| flag.set(false));
+        assert_eq!(outer.allocations, before + 1);
+        TRACES.with(|traces| {
+            let traces = traces.borrow();
+            let (size, recorded) = traces.last().expect("traced box");
+            assert_eq!(*size, 1);
+            assert!(Rc::ptr_eq(recorded, &site));
+        });
+    }
+
+    #[test]
+    fn measurement_runs_during_thread_teardown() {
+        use std::sync::{Arc, atomic::{AtomicU64, Ordering}};
+
+        struct OnDrop(Arc<AtomicU64>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                let (_allocation, used) = measure(|| core::hint::black_box(Box::new(1u8)));
+                self.0.store(used.allocations, Ordering::Relaxed);
+            }
+        }
+        thread_local! {
+            static LAST: Cell<Option<OnDrop>> = const { Cell::new(None) };
+        }
+
+        let allocations = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&allocations);
+        std::thread::spawn(move || {
+            // Initialize first so the trace locals are destroyed before OnDrop.
+            LAST.with(|slot| slot.set(Some(OnDrop(count))));
+            measure(|| ());
+        }).join().expect("thread teardown");
+        assert_eq!(allocations.load(Ordering::Relaxed), 1);
     }
 
     #[test]

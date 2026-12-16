@@ -99,6 +99,32 @@ fn config_files_merge_as_cargo_merges_them() {
     assert_eq!(includes.iter().map(|i| (i.path.as_str(), i.optional)).collect::<Vec<_>>(), [("orb.toml", true)]);
 }
 
+#[test]
+fn escaped_cfg_values_are_owned_by_the_unit() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let config = RustflagsConfig::new(alloc);
+    let env = RustflagsEnv { encoded: Some("--cfg\x1fkey=\"a\\\"b\\n\""), ..RustflagsEnv::default() };
+    let chosen = choose(&config, env, TRIPLE, &APPLE, LIB, alloc).expect("escaped --cfg");
+    let [(name, value)] = chosen.cfg.as_slice() else { panic!("expected one cfg atom") };
+    assert_eq!((name.as_str(), value.as_ref().map(|v| v.as_str())), ("key", Some("a\"b\n")));
+    assert!(matches!(cfg_spec(r#"all(key="a\"b")"#, alloc), Err(CfgSpecError::NotOneAtom)));
+}
+
+#[test]
+fn escaped_cfg_values_allow_exactly_16_kib_of_decoded_text() {
+    use blaze_cond::ParseError;
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let prefix = "x".repeat(16_383);
+    let spec = format!(r#"key="{prefix}\n""#);
+    let (_, value) = cfg_spec(&spec, alloc).expect("16 KiB decoded");
+    assert_eq!(value.expect("a value").as_str(), format!("{prefix}\n"));
+    for len in [16_385, 20_000] {
+        let over = format!(r#"key="{}\n""#, "x".repeat(len - 1));
+        assert!(matches!(cfg_spec(&over, alloc), Err(CfgSpecError::Parse(ParseError::NeedsArena { .. }))));
+    }
+}
+
 /// The one `--cfg` parser reads `name` and `name="value"` by the cfg grammar; a predicate, two
 /// names or a lone `--cfg` is refused naming the flags' source.
 #[test]
