@@ -259,11 +259,13 @@ pub fn handle_rpc_call<'a>(
         }
         PROG_MOUNT => {
             if handle_mount3(xid, proc_id, &mut r, out).is_none() {
+                out.clear();
                 write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
             }
         }
         PROG_NFS => {
             if handle_nfs3(xid, proc_id, &mut r, vfs, store, now_sec, out).is_none() {
+                out.clear();
                 write_rpc_reply_header(xid, ACCEPT_GARBAGE_ARGS, out);
             }
         }
@@ -300,7 +302,7 @@ using alloc: Alloc<'_> {
         MNT_PROC_EXPORT => {
             write_rpc_reply_header(xid, ACCEPT_SUCCESS, out);
             put_u32(out, 1); // opt_next = Some
-            put_opaque(out, b"/"); // ex_dir
+            put_opaque(out, b"/")?; // ex_dir
             put_u32(out, 0); // ex_groups = None (world/localhost)
             put_u32(out, 0); // next = None
         }
@@ -425,7 +427,7 @@ fn handle_nfs3<'a>(
                 Ok(()) => {
                     put_u32(out, NFS3_OK);
                     put_post_op_attr(out, vfs.getattr(ino, store).ok());
-                    put_opaque(out, &target);
+                    put_opaque(out, &target)?;
                 }
                 Err(e) => {
                     put_u32(out, vfs_err_to_nfs3(e));
@@ -445,9 +447,9 @@ fn handle_nfs3<'a>(
                 Ok(eof) => {
                     put_u32(out, NFS3_OK);
                     put_post_op_attr(out, vfs.getattr(ino, store).ok());
-                    put_u32(out, data.len() as u32);
+                    put_u32(out, u32::try_from(data.len()).ok()?);
                     put_u32(out, u32::from(eof));
-                    put_opaque(out, &data);
+                    put_opaque(out, &data)?;
                 }
                 Err(e) => {
                     put_u32(out, vfs_err_to_nfs3(e));
@@ -585,8 +587,11 @@ fn handle_nfs3<'a>(
             let max_entries = (budget / (28 + extra)).min(dir_budget / 28).clamp(1, limit);
             match vfs.readdir(dir_ino, cookie, max_entries, store) {
                 Ok((entries, mut eof)) => {
-                    let first = entries.first().map_or(0, |e| 24 + pad4(e.name.len()));
-                    if count < overhead || first > dir_budget || (first != 0 && first + extra > budget) {
+                    let first = match entries.first() {
+                        Some(e) => pad4(e.name.len())?.checked_add(24)?,
+                        None => 0,
+                    };
+                    if count < overhead || first > dir_budget || first > budget.saturating_sub(extra) {
                         put_u32(out, NFS3ERR_TOOSMALL);
                         put_post_op_attr(out, vfs.getattr(dir_ino, store).ok());
                         return Some(());
@@ -595,16 +600,17 @@ fn handle_nfs3<'a>(
                     put_post_op_attr(out, vfs.getattr(dir_ino, store).ok());
                     out.extend_from_slice(&[0u8; 8]); // cookieverf
                     for e in entries.iter() {
-                        let size = 24 + pad4(e.name.len());
-                        if size > dir_budget || size + extra > budget {
+                        let size = pad4(e.name.len())?.checked_add(24)?;
+                        let total = size.checked_add(extra)?;
+                        if size > dir_budget || total > budget {
                             eof = false;
                             break;
                         }
                         dir_budget -= size;
-                        budget -= size + extra;
+                        budget -= total;
                         put_u32(out, 1); // value_follows
                         put_u64(out, e.ino);
-                        put_opaque(out, e.name.as_bytes());
+                        put_opaque(out, e.name.as_bytes())?;
                         put_u64(out, e.cookie);
                         if plus {
                             put_post_op_attr(out, Some(e.attr));
@@ -849,8 +855,8 @@ impl<'b> XdrReader<'b> {
 }
 
 #[inline]
-const fn pad4(len: usize) -> usize {
-    (len + 3) & !3
+fn pad4(len: usize) -> Option<usize> {
+    len.checked_add(3).map(|v| v & !3)
 }
 
 #[inline]
@@ -863,13 +869,14 @@ fn put_u64(out: &mut CapVec<u8>, v: u64) using alloc: Alloc<'_> {
     out.extend_from_slice(&v.to_be_bytes());
 }
 
-fn put_opaque(out: &mut CapVec<u8>, data: &[u8]) using alloc: Alloc<'_> {
-    put_u32(out, data.len() as u32);
+fn put_opaque(out: &mut CapVec<u8>, data: &[u8]) -> Option<()> using alloc: Alloc<'_> {
+    put_u32(out, u32::try_from(data.len()).ok()?);
     out.extend_from_slice(data);
     let pad = (4 - (data.len() & 3)) & 3;
     for _ in 0..pad {
         out.push(0);
     }
+    Some(())
 }
 
 fn put_fh(out: &mut CapVec<u8>, ino: u64) using alloc: Alloc<'_> {

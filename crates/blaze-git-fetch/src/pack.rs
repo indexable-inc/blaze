@@ -325,7 +325,8 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
                     let back = ofs_back(pack, &mut pos).ok_or(refuse(PackWhy::Header))?;
                     let base_at = at.checked_sub(back).filter(|_| back > 0).ok_or(refuse(PackWhy::BaseOffset { back }))?;
                     let found = self.entries.binary_search_by_key(&base_at, |e| e.at);
-                    (Base::Ofs, found.map_err(|_| refuse(PackWhy::BaseOffset { back }))? as u32)
+                    let row = found.map_err(|_| refuse(PackWhy::BaseOffset { back }))?;
+                    (Base::Ofs, u32::try_from(row).map_err(|_| refuse(PackWhy::BaseOffset { back }))?)
                 }
                 7 => {
                     let id = pack.get(pos..pos + 20).ok_or(refuse(PackWhy::Header))?;
@@ -384,12 +385,13 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
         heads.try_push(NO_BASE).map_err(|r| fail(r.why))?;
         self.by_oid.try_reserve(self.entries.len()).map_err(fail)?;
         for (at, entry) in self.entries.iter().enumerate() {
+            let at = u32::try_from(at).map_err(|_| PackError { entry: None, at: 8, why: PackWhy::Header })?;
             if entry.kind.is_some() {
                 self.by_oid.push(heads[0]);
-                heads[0] = at as u32;
+                heads[0] = at;
             } else {
                 self.by_oid.push(NO_BASE);
-                waiting.try_push(at as u32).map_err(|r| fail(r.why))?;
+                waiting.try_push(at).map_err(|r| fail(r.why))?;
             }
         }
         let key = |entry: Entry| match entry.base {
@@ -574,7 +576,8 @@ impl<'p, A: Allocator + Clone, P: Planted<GitFetchPlant>> PlantedIndex<'p, A, P>
 
     /// Every object, in pack order.
     pub fn objects(&self) -> impl Iterator<Item = Found> + '_ {
-        (0..self.entries.len() as u32).map(|at| self.found(at))
+        let count = u32::try_from(self.entries.len()).expect("walk inserts one entry per u32 pack row");
+        (0..count).map(|at| self.found(at))
     }
 
     pub fn len(&self) -> usize {

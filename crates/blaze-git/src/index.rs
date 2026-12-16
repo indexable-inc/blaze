@@ -399,7 +399,7 @@ fn parse_index_body<'i, 'a>(
     let mut previous: Option<(usize, usize, u8)> = None;
 
     let mut conflicted_count: u32 = 0;
-    let mut pending_conflict: Option<(usize, usize, u8)> = None;
+    let mut pending_conflict: Option<ConflictEntry> = None;
 
     let mut at: usize = 12;
     for _ in 0..count {
@@ -476,7 +476,10 @@ fn parse_index_body<'i, 'a>(
             let p_len = nul_offset;
             let entry_len = (at + nul_offset) - start;
             // Git pads v2/v3 entries with 1..=8 NUL bytes to a multiple of 8 bytes.
-            at = start + ((entry_len + 8) & !7);
+            at = entry_len
+                .checked_add(8)
+                .and_then(|len| start.checked_add(len & !7))
+                .ok_or_else(|| err(start, ErrorKind::Malformed))?;
             if at > end || bytes[p_start + p_len..at].iter().any(|&b| b != 0) {
                 return Err(err(start, ErrorKind::Malformed));
             }
@@ -504,33 +507,25 @@ fn parse_index_body<'i, 'a>(
             }
         }
         previous = Some((path_start, path_len, stage));
+        let path_start = u32::try_from(path_start).map_err(|_| err(start, ErrorKind::BudgetExceeded))?;
+        let path_len = u32::try_from(path_len).map_err(|_| err(start, ErrorKind::BudgetExceeded))?;
 
         if stage > 0 {
             if !plant.has(GitStatusPlant::SkipConflictCount) {
                 let stage_bit = 1u8 << stage;
-                let same_as_last = pending_conflict.is_some_and(|(start, len, _)| {
-                    let end = start + len;
-                    let prev: &[u8] = if is_v4 {
-                        &v4_paths[start..end]
-                    } else {
-                        &bytes[start..end]
-                    };
-                    prev == path_slice
+                let same_as_last = pending_conflict.is_some_and(|entry| {
+                    let start = entry.path_start as usize;
+                    &paths[start..start + entry.path_len as usize] == path_slice
                 });
                 if same_as_last {
-                    if let Some((_, _, mask)) = pending_conflict.as_mut() {
-                        *mask |= stage_bit;
+                    if let Some(entry) = pending_conflict.as_mut() {
+                        entry.stage_mask |= stage_bit;
                     }
                 } else {
                     conflicted_count = conflicted_count.saturating_add(1);
-                    if let Some((start, len, mask)) =
-                        pending_conflict.replace((path_start, path_len, stage_bit))
-                    {
-                        conflicts.push(ConflictEntry {
-                            path_start: start as u32,
-                            path_len: len as u32,
-                            stage_mask: mask,
-                        });
+                    let entry = ConflictEntry { path_start, path_len, stage_mask: stage_bit };
+                    if let Some(previous) = pending_conflict.replace(entry) {
+                        conflicts.push(previous);
                     }
                 }
             }
@@ -538,8 +533,8 @@ fn parse_index_body<'i, 'a>(
         }
 
         entries.push(IndexEntry {
-            path_start: path_start as u32,
-            path_len: path_len as u32,
+            path_start,
+            path_len,
             ctime_sec,
             ctime_nsec,
             mtime_sec,
@@ -557,12 +552,8 @@ fn parse_index_body<'i, 'a>(
             intent_to_add,
         });
     }
-    if let Some((start, len, mask)) = pending_conflict {
-        conflicts.push(ConflictEntry {
-            path_start: start as u32,
-            path_len: len as u32,
-            stage_mask: mask,
-        });
+    if let Some(entry) = pending_conflict {
+        conflicts.push(entry);
     }
 
     // Parse extensions (TREE cache-tree; refuse split index `link`).
@@ -616,16 +607,18 @@ fn parse_cache_tree<'a>(
     count: u32,
 ) -> Result<CacheTree<'a>, GitError> using alloc: Alloc<'a> {
     let mut nodes = Scratch::<CacheTreeNode>::new();
+    let count = i32::try_from(count).map_err(|_| err(start, ErrorKind::BudgetExceeded))?;
     // Stack frames: (node_idx, remaining_children, last_child_idx).
     let mut stack: Scratch<'a, (u32, u32, u32)> = Scratch::new();
     let mut pos = start;
 
     while pos < end {
-        if nodes.len() as u32 >= limits.most_cache_tree_nodes {
+        let my_idx = u32::try_from(nodes.len()).map_err(|_| err(pos, ErrorKind::BudgetExceeded))?;
+        if my_idx >= limits.most_cache_tree_nodes {
             return Err(err(
                 pos,
                 ErrorKind::TooManyEntries {
-                    count: nodes.len() as u32 + 1,
+                    count: my_idx.checked_add(1).ok_or_else(|| err(pos, ErrorKind::BudgetExceeded))?,
                     most: limits.most_cache_tree_nodes,
                 },
             ));
@@ -639,8 +632,8 @@ fn parse_cache_tree<'a>(
         } else if stack.is_empty() || !crate::valid_git_component(name) {
             return Err(err(pos, ErrorKind::Malformed));
         }
-        let name_start = pos as u32;
-        let name_len = nul as u32;
+        let name_start = u32::try_from(pos).map_err(|_| err(pos, ErrorKind::BudgetExceeded))?;
+        let name_len = u32::try_from(nul).map_err(|_| err(pos, ErrorKind::BudgetExceeded))?;
         pos += nul + 1;
 
         let nl = memchr(b'\n', &bytes[pos..end]).ok_or_else(|| err(pos, ErrorKind::Malformed))?;
@@ -650,8 +643,8 @@ fn parse_cache_tree<'a>(
             counts_str.split_once(' ').ok_or_else(|| err(pos, ErrorKind::Malformed))?;
         let entry_count: i32 = ec_str.parse().map_err(|_| err(pos, ErrorKind::Malformed))?;
         let subtree_count: u32 = sc_str.parse().map_err(|_| err(pos, ErrorKind::Malformed))?;
-        if entry_count < -1 || entry_count > count as i32
-            || (nodes.is_empty() && entry_count >= 0 && entry_count != count as i32)
+        if entry_count < -1 || entry_count > count
+            || (nodes.is_empty() && entry_count >= 0 && entry_count != count)
         {
             return Err(err(pos, ErrorKind::Malformed));
         }
@@ -668,7 +661,6 @@ fn parse_cache_tree<'a>(
             None
         };
 
-        let my_idx = nodes.len() as u32;
         nodes.push(CacheTreeNode {
             name_start,
             name_len,

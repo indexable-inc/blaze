@@ -250,6 +250,10 @@ impl DirCache {
     }
 }
 
+fn add_status_count(total: &mut u32, batch: usize) {
+    *total = total.saturating_add(u32::try_from(batch).unwrap_or(u32::MAX));
+}
+
 /// Timing breakdown printed when `bgit status --timing` is requested.
 #[derive(Clone, Copy, Default, Debug)]
 pub(crate) struct StatusTiming {
@@ -1118,7 +1122,7 @@ fn run_git_status<'a>(
                 let io0 = Instant::now();
                 let got = match want {
                     Want::ReadFiles(paths) => {
-                        timing.read_files_count += paths.len() as u32;
+                        add_status_count(&mut timing.read_files_count, paths.len());
                         let r = driver.exec_read_files(&paths, alloc)?;
                         timing.read_files_us += io0.elapsed().as_micros() as u64;
                         r
@@ -1129,13 +1133,13 @@ fn run_git_status<'a>(
                         r
                     }
                     Want::ListDirs(dirs) => {
-                        timing.list_dirs_count += dirs.len() as u32;
+                        add_status_count(&mut timing.list_dirs_count, dirs.len());
                         let r = driver.exec_list_dirs(&dirs, alloc)?;
                         timing.list_dirs_us += io0.elapsed().as_micros() as u64;
                         r
                     }
                     Want::StatPaths(paths) => {
-                        timing.stat_paths_count += paths.len() as u32;
+                        add_status_count(&mut timing.stat_paths_count, paths.len());
                         let r = driver.exec_stat_paths(&paths, alloc)?;
                         timing.stat_paths_us += io0.elapsed().as_micros() as u64;
                         r
@@ -1296,7 +1300,7 @@ fn run_bgit_only_status<'a>(
                 listings[comp.tag.0 as usize] = Some(listing);
             }
         })?;
-        timing.list_dirs_count += wave.len() as u32;
+        add_status_count(&mut timing.list_dirs_count, wave.len());
         timing.list_dirs_us += io0.elapsed().as_micros() as u64;
         timing.rounds += 1;
 
@@ -1374,7 +1378,7 @@ fn run_bgit_only_status<'a>(
     let mut to_hash = Scratch::new_in(alloc);
     for (idx, t) in tracked.iter().enumerate() {
         let Some(&(kind, mode)) = disk_files.get(&t.path) else {
-            counts.deleted += 1;
+            counts.deleted = counts.deleted.saturating_add(1);
             if opts.detail == Detail::Full {
                 entries.push_in(StatusEntry {
                     path: Text::from_str_in(&t.path, alloc),
@@ -1388,7 +1392,7 @@ fn run_bgit_only_status<'a>(
         let is_symlink = (t.mode & 0o170000) == 0o120000;
         let want_kind = if is_symlink { CoreKind::Link } else { CoreKind::File };
         if kind != want_kind {
-            counts.typechanged += 1;
+            counts.typechanged = counts.typechanged.saturating_add(1);
             if opts.detail == Detail::Full {
                 entries.push_in(StatusEntry {
                     path: Text::from_str_in(&t.path, alloc),
@@ -1400,7 +1404,7 @@ fn run_bgit_only_status<'a>(
             continue;
         }
         if !is_symlink && ((t.mode & 0o111 != 0) != (mode & 0o111 != 0)) {
-            counts.modified += 1;
+            counts.modified = counts.modified.saturating_add(1);
             if opts.detail == Detail::Full {
                 entries.push_in(StatusEntry {
                     path: Text::from_str_in(&t.path, alloc),
@@ -1452,7 +1456,7 @@ fn run_bgit_only_status<'a>(
     };
 
     for idx in modified_indices {
-        counts.modified += 1;
+        counts.modified = counts.modified.saturating_add(1);
         if opts.detail == Detail::Full {
             entries.push_in(StatusEntry {
                 path: Text::from_str_in(&tracked[idx].path, alloc),
@@ -1464,7 +1468,7 @@ fn run_bgit_only_status<'a>(
     }
 
     for path in untracked_entries {
-        counts.untracked += 1;
+        counts.untracked = counts.untracked.saturating_add(1);
         if opts.detail == Detail::Full {
             entries.push_in(StatusEntry {
                 path: Text::from_str_in(&path, alloc),

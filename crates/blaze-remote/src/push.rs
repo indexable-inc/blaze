@@ -117,7 +117,7 @@ enum Doing {
     ReadKeyList,
     HeadSeg(usize),
     PutSeg(usize),
-    Begin(usize),
+    Begin(usize, u32),
     Part(usize, u32),
     Finish(usize),
     PutStatement(usize),
@@ -338,10 +338,6 @@ impl<'p, 'a> Push<'p, 'a> {
         name::keys(self.namespace, self.key_serial).expect("named in new")
     }
 
-    fn parts_of(&self, i: usize) -> u32 {
-        self.segs[i].bytes.len().div_ceil(self.part) as u32
-    }
-
     /// The runs of a root put now: this push's run, then the runs of the root seen.
     fn runs_over_seen(&self) -> Vec<Run<'a>, Alloc<'a>> {
         let mut runs = Vec::new_in(self.alloc);
@@ -358,7 +354,7 @@ impl<'p, 'a> Push<'p, 'a> {
             Doing::ReadKeyList => Op::Get { name: self.keys_object(), range: None, most: crate::trust::KEY_LIST_MOST },
             Doing::HeadSeg(i) => Op::Head { name: self.seg_object(i) },
             Doing::PutSeg(i) => Op::Put { name: self.seg_object(i), bytes: Vec::from_slice_in(self.segs[i].bytes, alloc), cond: Cond::Absent },
-            Doing::Begin(i) => Op::Begin { name: self.seg_object(i) },
+            Doing::Begin(i, _) => Op::Begin { name: self.seg_object(i) },
             Doing::Part(i, n) => {
                 let bytes = self.segs[i].bytes;
                 let at = (n as usize - 1) * self.part;
@@ -368,8 +364,8 @@ impl<'p, 'a> Push<'p, 'a> {
             Doing::Finish(i) => {
                 let (upload, etags, _) = &self.uploads[&i];
                 let mut parts = Vec::with_capacity_in(etags.len(), alloc);
-                for (n, etag) in etags.iter().enumerate() {
-                    parts.push((n as u32 + 1, etag.clone().expect("every part done before finish")));
+                for (n, etag) in (1..=u32::MAX).zip(etags.iter()) {
+                    parts.push((n, etag.clone().expect("every part done before finish")));
                 }
                 Op::Finish { name: self.seg_object(i), upload: upload.clone(), parts, cond: Cond::Absent }
             }
@@ -445,7 +441,16 @@ impl<'p, 'a> Push<'p, 'a> {
             },
             Doing::HeadSeg(i) => match reply {
                 Reply::Missing => {
-                    self.queue.push_back(if self.segs[i].at.size() > self.multipart_over { Doing::Begin(i) } else { Doing::PutSeg(i) });
+                    let next = if self.segs[i].at.size() > self.multipart_over {
+                        let count = self.segs[i].bytes.len().div_ceil(self.part);
+                        let parts = u32::try_from(count).map_err(|_| {
+                            refused(&self.seg_object(i), None, Why::TooMany { count: count as u64, most: u64::from(u32::MAX) })
+                        })?;
+                        Doing::Begin(i, parts)
+                    } else {
+                        Doing::PutSeg(i)
+                    };
+                    self.queue.push_back(next);
                     Ok(())
                 }
                 Reply::Exists { len } if len == self.segs[i].at.size() => {
@@ -465,9 +470,8 @@ impl<'p, 'a> Push<'p, 'a> {
                 }
                 other => Err(failed(self.seg_object(i), other)),
             },
-            Doing::Begin(i) => match reply {
+            Doing::Begin(i, parts) => match reply {
                 Reply::Begun { upload } => {
-                    let parts = self.parts_of(i);
                     self.uploads.insert(i, (upload, Vec::from_elem_in(None, parts as usize, self.alloc), parts));
                     for n in 1..=parts {
                         self.queue.push_back(Doing::Part(i, n));

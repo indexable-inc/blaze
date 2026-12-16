@@ -58,8 +58,8 @@ impl SlabCodec {
 }
 
 #[inline]
-fn align8(n: usize) -> usize {
-    (n + 7) & !7
+fn align8(n: usize) -> Option<usize> {
+    n.checked_add(7).map(|v| v & !7)
 }
 
 #[inline]
@@ -188,8 +188,8 @@ pub(crate) fn write_record(
     let crc = record_crc(&hdr[..tail + 12], payload);
     hdr[tail + 12..].copy_from_slice(&crc.to_le_bytes());
 
-    let rec_len = hdr.len() + payload.len();
-    let padded = align8(rec_len);
+    let rec_len = hdr.len().checked_add(payload.len()).ok_or(budget)?;
+    let padded = align8(rec_len).ok_or(budget)?;
     let padded_len = u32::try_from(padded).map_err(|_| budget)?;
     if padded > isize::MAX as usize - out.len() {
         return Err(budget);
@@ -487,7 +487,7 @@ impl<'b> RecordHeader<'b> {
         if end > self.bytes.len() {
             return Err(self.error(0, ErrorKind::Malformed));
         }
-        let next = align8(end);
+        let next = align8(end).ok_or_else(|| self.error(0, ErrorKind::Malformed))?;
         if next > self.bytes.len() || self.bytes[end..next].iter().any(|&b| b != 0) {
             return Err(self.error(0, ErrorKind::Malformed));
         }
