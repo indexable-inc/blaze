@@ -12,8 +12,8 @@
 //! a fresh id too, but names no allocation. Its provenance cannot come from `from_exposed`.
 //!
 //! Each byte is its value, whether it is initialized, and the provenance of the pointer whose
-//! byte it is: a stored pointer writes its offset's bytes, each tagged with its slot and its
-//! place in the pointer; a load of a pointer takes them back only whole and in order; an
+//! byte it is: each pointer fragment names the slot, the full offset and its place in the
+//! pointer. A load takes them back only whole and in order. An
 //! integer or float load of a pointer's bytes is refused (the evaluator gives a slot no address,
 //! so it has no integer to give). `memcpy`, `memmove` and `memset` work on these bytes, so a copy
 //! keeps provenance as Rust's typed and untyped copies do.
@@ -46,7 +46,7 @@ use super::{
     promises,
 };
 use crate::{
-    IntCond, Op, Ty, Value, View,
+    Flags, IntCond, Op, Ty, Value, View,
     arith::{compare, mask, sext},
     func::{MemAttrsRec, SlotId},
 };
@@ -57,23 +57,19 @@ impl Val {
     pub const NO_SLOT: u32 = u32::MAX;
 }
 
-/// One byte of memory.
+/// Even two pointers to the same slot cannot have their bytes spliced:
+/// adding the unknown base may carry across the splice.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) struct Byte {
-    pub(super) value: u8,
-    pub(super) init: bool,
-    /// Its place in the pointer `prov` names; 0 for a byte of no pointer.
-    pub(super) index: u8,
-    /// The provenance (slot, datum, function or stack save) of the pointer this byte is part of, or
-    /// `Val::NO_SLOT`.
-    pub(super) prov: u32,
+pub(super) enum Byte {
+    Uninit,
+    Plain(u8),
+    Pointer { slot: u32, offset: i64, index: u8 },
 }
 
-const UNINIT: Byte = Byte { value: 0, init: false, index: 0, prov: Val::NO_SLOT };
-
-/// A byte no pointer wrote.
-pub(super) const fn plain(value: u8) -> Byte {
-    Byte { value, init: true, index: 0, prov: Val::NO_SLOT }
+pub(super) fn put_pointer(bytes: &mut [Byte], slot: u32, offset: i64) {
+    for (index, byte) in bytes.iter_mut().enumerate() {
+        *byte = Byte::Pointer { slot, offset, index: index as u8 };
+    }
 }
 
 /// One allocation of a run: a stack slot of one frame, a datum or a function (eval/data.rs).
@@ -100,7 +96,7 @@ pub(super) struct Memory<A: Allocator> {
     pub(super) next: u32,
     /// Active (save id, frame base) pairs in issue order.
     saved_stacks: Vec<(u32, u32), A>,
-    /// Public `Val::Ptr` arguments may name arbitrary ids. Never issue those as saves.
+    /// Public `Val::Ptr` arguments may name arbitrary ids. Never issue those ids.
     input_slots: Vec<u32, A>,
     /// The data and functions placed.
     pub(super) data: Data<A>,
@@ -118,9 +114,9 @@ impl<A: Allocator + Clone> Memory<A> {
         }
     }
 
-    pub(super) fn reserve_inputs(&mut self, inputs: &[Option<Val>]) {
+    pub(super) fn reserve_inputs(&mut self, inputs: &[Val]) {
         for &input in inputs {
-            if let Some(Val::Ptr { slot, .. }) = input {
+            if let Val::Ptr { slot, .. } = input {
                 if slot != Val::NO_SLOT {
                     self.input_slots.push(slot);
                 }
@@ -129,13 +125,24 @@ impl<A: Allocator + Clone> Memory<A> {
         self.input_slots.sort_unstable();
     }
 
+    /// Frame-local slot numbers must be relative to a single base. Skip any
+    /// interval containing an input id so no argument can alias a fresh allocation.
+    pub(super) fn fresh_ids(&mut self, count: u32) -> Option<u32> {
+        let mut base = self.next;
+        let first = self.input_slots.partition_point(|&id| id < base);
+        for &reserved in &self.input_slots[first..] {
+            if reserved >= base.checked_add(count)? {
+                break;
+            }
+            base = reserved.checked_add(1)?;
+        }
+        self.next = base.checked_add(count)?;
+        Some(base)
+    }
+
     /// Consuming an id puts even an empty callee's base above all caller saves.
     pub(super) fn stack_save(&mut self, base: u32) -> Option<Val> {
-        let mut id = self.next;
-        while self.input_slots.binary_search(&id).is_ok() {
-            id = id.checked_add(1)?;
-        }
-        self.next = id.checked_add(1)?;
+        let id = self.fresh_ids(1)?;
         self.saved_stacks.push((id, base));
         Some(Val::Ptr { slot: id, offset: 0 })
     }
@@ -153,18 +160,26 @@ impl<A: Allocator + Clone> Memory<A> {
     }
 
     /// Opens the slots of a frame of `view`, live and uninitialized: the id of its slot 0, or
-    /// `None` when the run would pass the ids below `Val::NO_SLOT`.
+    /// `None` if provenance ids, target offsets or backing storage run out.
     pub(super) fn open(&mut self, view: View<'_>) -> Option<u32> {
-        let base = self.next;
-        let count = u32::try_from(view.slots.len()).ok()?;
-        let end = base.checked_add(count).filter(|&end| end <= Val::NO_SLOT)?;
+        let Ok(count) = u32::try_from(view.slots.len()) else { return None };
+        let mut total = 0usize;
+        for slot in view.slots.iter() {
+            if view.head.ptr_bits == 32 && slot.size > i32::MAX as u32 {
+                return None;
+            }
+            total = total.checked_add(slot.size as usize)?;
+        }
+        if self.bytes.try_reserve(total).is_err() || self.allocs.try_reserve(view.slots.len()).is_err() {
+            return None;
+        }
+        let base = self.fresh_ids(count)?;
         let mut start = self.bytes.len();
-        for (id, slot) in (base..end).zip(view.slots.iter()) {
+        for (id, slot) in (base..self.next).zip(view.slots.iter()) {
             self.allocs.push(Alloc { id, start, size: slot.size, align: slot.align, live: true, kind: Kind::Stack });
             start += slot.size as usize;
         }
-        self.bytes.resize(start, UNINIT);
-        self.next = end;
+        self.bytes.resize(start, Byte::Uninit);
         Some(base)
     }
 
@@ -172,13 +187,14 @@ impl<A: Allocator + Clone> Memory<A> {
     /// uninitialized, returning its run-wide slot id (automatically closed on frame return or
     /// matching `Op::StackRestore`).
     pub(super) fn dyn_alloc(&mut self, size: u32, align: u8) -> Option<u32> {
-        let id = self.next;
-        let next = id.checked_add(1).filter(|&n| n <= Val::NO_SLOT)?;
         let start = self.bytes.len();
         let end = start.checked_add(size as usize)?;
+        if self.bytes.try_reserve(size as usize).is_err() || self.allocs.try_reserve(1).is_err() {
+            return None;
+        }
+        let id = self.fresh_ids(1)?;
         self.allocs.push(Alloc { id, start, size, align, live: true, kind: Kind::Stack });
-        self.bytes.resize(end, UNINIT);
-        self.next = next;
+        self.bytes.resize(end, Byte::Uninit);
         Some(id)
     }
 
@@ -198,8 +214,10 @@ impl<A: Allocator + Clone> Memory<A> {
         if let Ok(at) = self.allocs.binary_search_by_key(&id, |it| it.id) {
             return Some(self.allocs[at]);
         }
-        let at = self.data.fixed.binary_search_by_key(&id, |it| it.id).ok()?;
-        Some(self.data.fixed[at])
+        match self.data.fixed.binary_search_by_key(&id, |it| it.id) {
+            Ok(at) => Some(self.data.fixed[at]),
+            Err(_) => None,
+        }
     }
 }
 
@@ -220,16 +238,21 @@ impl<A: Allocator + Clone> Run<'_, A> {
     /// `by` bytes, by the slot's size and liveness (`promises::inbounds_step`); or the promise
     /// it breaks. A pointer of no provenance, or into a returned call's slot, takes only a zero
     /// step ("`self` must be derived from a pointer to some allocation").
-    pub(super) fn inbounds(&self, slot: u32, offset: i128, by: i128) -> Result<i128, &'static str> {
-        match self.memory.find(slot) {
+    pub(super) fn inbounds(
+        &self, inst: usize, slot: u32, offset: i128, by: i128,
+    ) -> Result<Result<i128, &'static str>, EvalError> {
+        Ok(match self.memory.find(slot) {
             Some(alloc) if by != 0 && matches!(alloc.kind, Kind::Func { .. }) => {
                 Err("an `inbounds` step of a function pointer")
             }
             Some(alloc) => promises::inbounds_step(offset, by, i128::from(alloc.size), alloc.live),
             None if by == 0 => Ok(offset),
             None if slot == Val::NO_SLOT => Err("an `inbounds` step of a pointer with no provenance"),
+            None if self.memory.input_slots.binary_search(&slot).is_ok() => {
+                return Err(self.refuse(inst, "an `inbounds` step with unknown external bounds"));
+            }
             None => Err("an `inbounds` step of a pointer into a returned call's slot"),
-        }
+        })
     }
 
     /// `slot_live` or `slot_dead` of the running frame's slot `slot`: its bytes uninitialized.
@@ -240,7 +263,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
         let alloc = &mut self.memory.allocs[at];
         alloc.live = live;
         let (start, size) = (alloc.start, alloc.size as usize);
-        self.memory.bytes[start..start + size].fill(UNINIT);
+        self.memory.bytes[start..start + size].fill(Byte::Uninit);
         Ok(())
     }
 
@@ -250,34 +273,63 @@ impl<A: Allocator + Clone> Run<'_, A> {
         let Val::Ptr { slot, offset } = ptr else {
             return Err(self.refuse(inst, "an access through a value that is not a pointer"));
         };
-        let offset = offset.wrapping_add(at);
+        let offset = if self.view.flags(inst).contains(Flags::INBOUNDS) {
+            match self.inbounds(inst, slot, offset, at)? {
+                Ok(result) => result,
+                Err(why) => return Ok(Err(why)),
+            }
+        } else {
+            sext(offset.wrapping_add(at) as u128, self.view.head.ptr_bits)
+        };
+        // Empty bulk operations touch no allocation. Alignment promises still
+        // constrain the address, even when the range is empty.
+        if size == 0 && align == 0 {
+            return Ok(Ok(0..0));
+        }
         if slot == Val::NO_SLOT {
             let address = self.address(offset);
             return Ok(match (address, size) {
-                (0, _) => Err("an access through a null pointer"),
+                (0, 1..) => Err("an access through a null pointer"),
                 (_, 0) if address.trailing_zeros() < u32::from(align) => Err("an access less aligned than it says"),
                 (_, 0) => Ok(0..0),
                 (_, 1..) => Err("an access through a pointer with no provenance"),
             });
         }
         let Some(alloc) = self.memory.find(slot) else {
+            if size == 0 {
+                return Err(self.refuse(inst, "an alignment promise on a pointer of unknown address"));
+            }
+            if self.memory.input_slots.binary_search(&slot).is_ok() {
+                return Err(self.refuse(inst, "an access to external memory absent from the run"));
+            }
             return match (1..self.memory.next).contains(&slot) {
                 true => Ok(Err("an access through a pointer to a returned call's slot")),
                 false => Err(self.refuse(inst, "a pointer to no slot of the run")),
             };
         };
         if let Kind::Func { .. } = alloc.kind {
+            if size == 0 {
+                return Err(self.refuse(inst, "an alignment promise on a function pointer"));
+            }
             return Ok(Err("an access through a function pointer"));
         }
-        if !alloc.live {
-            return Ok(Err("an access to a dead slot"));
-        }
         let size = i128::from(size);
-        if offset < 0 || offset.checked_add(size).is_none_or(|end| end > i128::from(alloc.size)) {
-            return Ok(Err("an access out of its slot"));
+        if size != 0 {
+            if !alloc.live {
+                return Ok(Err("an access to a dead slot"));
+            }
+            if offset < 0 || offset.checked_add(size).is_none_or(|end| end > i128::from(alloc.size)) {
+                return Ok(Err("an access out of its slot"));
+            }
         }
-        if align > alloc.align || (offset as u128).trailing_zeros() < u32::from(align) {
+        if (offset as u128).trailing_zeros() < u32::from(align.min(alloc.align)) {
             return Ok(Err("an access less aligned than it says"));
+        }
+        if align > alloc.align {
+            return Err(self.refuse(inst, "an access requiring more alignment than the known base guarantees"));
+        }
+        if size == 0 {
+            return Ok(Ok(0..0));
         }
         let first = alloc.start + offset as usize;
         Ok(Ok(first..first + size as usize))
@@ -330,33 +382,42 @@ impl<A: Allocator + Clone> Run<'_, A> {
             Err(why) => return Ok(Err(why)),
         };
         let bytes = &self.memory.bytes[span];
-        if !bytes.iter().all(|it| it.init) {
+        if bytes.contains(&Byte::Uninit) {
             return Ok(Err("a load of uninitialized bytes"));
         }
-        let value = bytes.iter().rev().fold(0u128, |it, byte| (it << 8) | u128::from(byte.value));
-        let none = bytes.iter().all(|it| it.prov == Val::NO_SLOT);
-        let loaded = match ty.is_ptr() {
-            true if none => Val::Ptr { slot: Val::NO_SLOT, offset: value as i128 },
-            true => {
-                let prov = bytes[0].prov;
-                let whole = bytes.iter().enumerate().all(|(i, it)| it.prov == prov && usize::from(it.index) == i);
-                if !whole {
-                    return Err(self.refuse(inst, "a pointer loaded from parts of pointers"));
-                }
-                Val::Ptr { slot: prov, offset: sext(value, width) }
-            }
-            false if none => Val::Int(value),
-            false => {
+        let loaded = if let Some(&Byte::Pointer { slot, offset, .. }) = bytes.first() {
+            if !ty.is_ptr() {
                 return Err(self.refuse(inst, "an integer or float load of a pointer's bytes: a slot has no address"));
             }
+            let whole = bytes.iter().enumerate().all(|(i, &byte)| {
+                byte == Byte::Pointer { slot, offset, index: i as u8 }
+            });
+            if !whole {
+                return Err(self.refuse(inst, "a pointer loaded from parts of pointers"));
+            }
+            Val::Ptr { slot, offset: i128::from(offset) }
+        } else {
+            let mut value = 0u128;
+            for &byte in bytes.iter().rev() {
+                let Byte::Plain(byte) = byte else {
+                    let why = if ty.is_ptr() {
+                        "a pointer loaded from parts of pointers"
+                    } else {
+                        "an integer or float load of a pointer's bytes: a slot has no address"
+                    };
+                    return Err(self.refuse(inst, why));
+                };
+                value = (value << 8) | u128::from(byte);
+            }
+            if ty.is_ptr() { Val::Ptr { slot: Val::NO_SLOT, offset: value as i128 } } else { Val::Int(value) }
         };
         if range != 0 {
             let Some(rec) = self.view.range(range) else {
                 return Err(self.refuse(inst, "a load's range that the function's ranges lack"));
             };
-            if !ty.is_int() {
+            let (true, Val::Int(value)) = (ty.is_int(), loaded) else {
                 return Err(self.refuse(inst, "a range on a load not of an integer"));
-            }
+            };
             // `start..=end`, wrapping past the type's maximum when `start > end` (`RangeRec`).
             let span = rec.end.wrapping_sub(rec.start) & mask(width);
             if value.wrapping_sub(rec.start) & mask(width) > span {
@@ -374,6 +435,9 @@ impl<A: Allocator + Clone> Run<'_, A> {
                     Some(alloc) if pointee != 0 && matches!(alloc.kind, Kind::Func { .. }) => {
                         return Err(self.refuse(inst, "a pointee alignment promised of a function pointer"));
                     }
+                    Some(alloc) if bits & MemAttrsRec::NONNULL != 0 && !(0..=i128::from(alloc.size)).contains(&offset) => {
+                        return Err(self.refuse(inst, "a nonnull promise on a pointer outside its allocation"));
+                    }
                     Some(alloc) => (offset as u128, alloc.align),
                     None => return Err(self.refuse(inst, "a pointer's promise on a pointer to a returned call's slot")),
                 }
@@ -381,8 +445,11 @@ impl<A: Allocator + Clone> Run<'_, A> {
             if bits & MemAttrsRec::NONNULL != 0 && slot == Val::NO_SLOT && address == 0 {
                 return Ok(Err("a null pointer loaded where `nonnull` promised none"));
             }
-            if pointee > align || address.trailing_zeros() < u32::from(pointee) {
+            if address.trailing_zeros() < u32::from(pointee.min(align)) {
                 return Ok(Err("a pointer loaded less aligned than `!align` promised"));
+            }
+            if pointee > align {
+                return Err(self.refuse(inst, "a pointee alignment beyond the known base alignment"));
             }
         }
         Ok(Ok(loaded))
@@ -405,18 +472,22 @@ impl<A: Allocator + Clone> Run<'_, A> {
         if self.read_only(ptr) {
             return Ok(Err("a write to read-only data"));
         }
-        let (bits, prov) = match value {
-            Val::Int(bits) => (bits, Val::NO_SLOT),
-            Val::Ptr { slot, offset } => (offset as u128, slot),
+        let bytes = &mut self.memory.bytes[span];
+        let bits = match value {
+            Val::Int(bits) => bits,
+            Val::Ptr { slot: Val::NO_SLOT, offset } => offset as u128,
+            Val::Ptr { slot, offset } => {
+                put_pointer(bytes, slot, offset as i64);
+                return Ok(Ok(()));
+            }
             Val::Uninit => {
-                self.memory.bytes[span].fill(UNINIT);
+                bytes.fill(Byte::Uninit);
                 return Ok(Ok(()));
             }
             Val::Pair(..) | Val::Tuple { .. } => return Err(self.refuse(inst, "a store of a compound value")),
         };
-        for (i, at) in span.enumerate() {
-            let index = if prov == Val::NO_SLOT { 0 } else { i as u8 };
-            self.memory.bytes[at] = Byte { value: (bits >> (8 * i)) as u8, init: true, index, prov };
+        for (i, byte) in bytes.iter_mut().enumerate() {
+            *byte = Byte::Plain((bits >> (8 * i)) as u8);
         }
         Ok(Ok(()))
     }
@@ -439,7 +510,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
         }
         if op == Op::Memset {
             let (byte, _) = self.int(inst, src)?;
-            self.memory.bytes[to].fill(plain(byte as u8));
+            self.memory.bytes[to].fill(Byte::Plain(byte as u8));
             return Ok(Ok(()));
         }
         let src = self.get(inst, src)?;
@@ -472,13 +543,18 @@ impl<A: Allocator + Clone> Run<'_, A> {
             Err(why) => return Ok(Err(why)),
         };
         let (a, b) = (&self.memory.bytes[a], &self.memory.bytes[b]);
-        if !a.iter().chain(b.iter()).all(|it| it.init) {
-            return Ok(Err("a `memcmp` of uninitialized bytes"));
+        let mut order = core::cmp::Ordering::Equal;
+        for (&left, &right) in a.iter().zip(b) {
+            if left == Byte::Uninit || right == Byte::Uninit {
+                return Ok(Err("a `memcmp` of uninitialized bytes"));
+            }
+            let (Byte::Plain(x), Byte::Plain(y)) = (left, right) else {
+                return Err(self.refuse(inst, "a `memcmp` of a pointer's bytes: a slot has no address"));
+            };
+            if order.is_eq() {
+                order = x.cmp(&y);
+            }
         }
-        if !a.iter().chain(b.iter()).all(|it| it.prov == Val::NO_SLOT) {
-            return Err(self.refuse(inst, "a `memcmp` of a pointer's bytes: a slot has no address"));
-        }
-        let order = a.iter().map(|it| it.value).cmp(b.iter().map(|it| it.value));
         Ok(Ok(Val::Int(order as i8 as i32 as u32 as u128)))
     }
 

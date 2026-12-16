@@ -86,7 +86,7 @@ fn row(table: &'static str, row: usize, rule: &'static str) -> VerifyError {
     VerifyError { at: At::Row { table, row: row as u32 }, rule }
 }
 
-fn inst(view: &View<'_>, at: usize, rule: &'static str) -> VerifyError {
+pub(super) fn inst(view: &View<'_>, at: usize, rule: &'static str) -> VerifyError {
     let op = view.ops.get(at).and_then(|&it| Op::from_byte(it)).map_or("?", Op::name);
     VerifyError { at: At::Inst { inst: at as u32, op }, rule }
 }
@@ -1265,6 +1265,89 @@ fn check_memory(
     Ok(())
 }
 
+/// Check literal encodings after the operand walk has established their bounds.
+/// Wire admission needs the same width and padding rules as the type verifier,
+/// but only the latter keeps switch values to check for duplicates.
+pub(super) fn check_literal(
+    view: &View<'_>,
+    mut o: Operands<'_>,
+    op: Op,
+    ty: Ty,
+    mut case: impl FnMut(u128),
+) -> core::result::Result<(), &'static str> {
+    use crate::{arith::{mask, sext, wide_value}, op::ConstKind};
+
+    let need = |ok: bool, rule: &'static str| if ok { Ok(()) } else { Err(rule) };
+    let ptr_bits = view.head.ptr_bits;
+    if op == Op::Switch {
+        let scrutinee = o.value();
+        let s = view.ty(scrutinee);
+        need(s.is_scalar() && s.is_int(), "a switch on a value that is not a scalar integer")?;
+        o.target();
+        let bits = s.bits(ptr_bits);
+        for (words, _) in o.cases(scrutinee) {
+            // Keep the high padding until it has been validated.
+            let value = wide_value(words, 128);
+            need(value <= mask(bits), "a case value with bits past its scrutinee's width")?;
+            case(value);
+        }
+        return Ok(());
+    }
+    match op.constant_kind() {
+        ConstKind::Int => {
+            need(ty.is_scalar() && ty.is_int(), "an integer constant of a type that is not a scalar integer")?;
+            let bits = ty.bits(ptr_bits);
+            need(u128::from(o.imm()) <= mask(bits), "a constant with bits past its width")
+        }
+        ConstKind::WideInt => {
+            need(ty == Ty::I64 || ty == Ty::I128, "a wide constant of a type that is not i64 or i128")?;
+            let bits = ty.bits(ptr_bits);
+            let signed = sext(wide_value(o.constant(), bits), bits);
+            need(i32::try_from(signed).is_err(), "a wide constant that fits `iconst`'s word")
+        }
+        ConstKind::Float => {
+            need(ty == Ty::F16 || ty == Ty::F32, "an `fconst` of a type that is not f16 or f32")?;
+            need(ty == Ty::F32 || o.imm() <= u16::MAX as u32, "an f16 constant with bits past its width")
+        }
+        ConstKind::WideFloat => need(ty == Ty::F64 || ty == Ty::F128, "an `fconst_wide` of a type that is not f64 or f128"),
+        ConstKind::Vector => {
+            need(
+                matches!(ty.form(), Form::Vector) && (ty.is_int() || ty.is_float()),
+                "a vector constant of a type that is not a fixed numeric vector",
+            )?;
+            let used = ty.bits(ptr_bits) % 32;
+            let last = o.constant().last().copied().ok_or("a vector constant without words")?;
+            need(used == 0 || last >> used == 0, "a vector constant with bits past its width")
+        }
+        ConstKind::FuncAddr | ConstKind::DataAddr | ConstKind::TlsAddr => {
+            let rec = view.reference(o.reference());
+            let kind = RefKind::from_word(rec.kind);
+            let ok = if op == Op::FuncAddr {
+                kind == Some(RefKind::Func)
+            } else if op == Op::DataAddr {
+                matches!(kind, Some(RefKind::Static | RefKind::Data | RefKind::Vtable))
+            } else {
+                kind == Some(RefKind::Tls)
+            };
+            need(ok && ty == Ty::PTR, "an address of a reference of another kind")
+        }
+        ConstKind::SlotAddr => {
+            let slot = view.slots[o.slot().index()];
+            if slot.kind == SlotKind::WorkgroupShared as u8 {
+                need(ty == Ty::ptr_in(AddrSpace::Shared), "a `workgroup_shared` slot address must be `ptr(shared)`")
+            } else {
+                need(
+                    ty == Ty::PTR || ty == Ty::ptr_in(AddrSpace::Local),
+                    "a slot address that is not a generic or local pointer",
+                )
+            }
+        }
+        ConstKind::Null => need(ty.is_scalar() && ty.is_ptr(), "a null of a type that is not a pointer"),
+        ConstKind::Uninit => need(!ty.is_none(), "an `uninit` of no type"),
+        ConstKind::None => Ok(()),
+    }
+}
+
 /// Checks the types of an instruction's operands and result.
 fn types<A: Allocator>(
     view: &View<'_>,
@@ -1281,34 +1364,10 @@ fn types<A: Allocator>(
     let ptr_int = Ty::int(ptr_bits).unwrap_or(Ty::I64);
     match op {
         Op::Param => need(!ty.is_none(), "a parameter of no type"),
-        Op::Iconst => {
-            need(ty.is_scalar() && ty.is_int(), "an integer constant of a type that is not a scalar integer")?;
-            let bits = ty.bits(ptr_bits);
-            need(bits >= 32 || (o.imm() as u64) < (1u64 << bits), "a constant with bits past its width")
+        Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst
+        | Op::Null | Op::Uninit | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr => {
+            check_literal(view, o, op, ty, |_| {})
         }
-        Op::IconstWide => {
-            need(ty == Ty::I64 || ty == Ty::I128, "a wide constant of a type that is not i64 or i128")?;
-            let words = o.constant();
-            let value = words.iter().rev().fold(0u128, |all, &w| (all << 32) | w as u128);
-            let shift = 128 - ty.bits(ptr_bits);
-            let signed = ((value << shift) as i128) >> shift;
-            need(i32::try_from(signed).is_err(), "a wide constant that fits `iconst`'s word")
-        }
-        Op::Fconst => {
-            need(ty == Ty::F16 || ty == Ty::F32, "an `fconst` of a type that is not f16 or f32")?;
-            need(ty == Ty::F32 || o.imm() <= u16::MAX as u32, "an f16 constant with bits past its width")
-        }
-        Op::FconstWide => need(ty == Ty::F64 || ty == Ty::F128, "an `fconst_wide` of a type that is not f64 or f128"),
-        Op::Vconst => {
-            need(matches!(ty.form(), Form::Vector) && !ty.is_ptr(), "a vector constant of a type that is not a fixed vector")?;
-            let bits = ty.bits(ptr_bits);
-            let words = o.constant();
-            let spare = (32 * words.len() as u32) - bits;
-            let last = words.last().copied().unwrap_or(0);
-            need(spare == 0 || last >> (32 - spare) == 0, "a vector constant with bits past its width")
-        }
-        Op::Null => need(ty.is_scalar() && ty.is_ptr(), "a null of a type that is not a pointer"),
-        Op::Uninit => need(!ty.is_none(), "an `uninit` of no type"),
         Op::Add | Op::Sub | Op::Mul | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor
         | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat
         | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax => {
@@ -1408,29 +1467,6 @@ fn types<A: Allocator>(
         Op::PtrWithAddr => {
             let (p, a) = (t(o.value()), t(o.value()));
             need(p.is_scalar() && p.is_ptr() && a == ptr_int && ty == p, "a ptr_with_addr not of a pointer and an address")
-        }
-        Op::FuncAddr | Op::DataAddr | Op::TlsAddr => {
-            let rec = view.reference(o.reference());
-            let kind = RefKind::from_word(rec.kind);
-            let ok = if op == Op::FuncAddr {
-                kind == Some(RefKind::Func)
-            } else if op == Op::DataAddr {
-                matches!(kind, Some(RefKind::Static | RefKind::Data | RefKind::Vtable))
-            } else {
-                kind == Some(RefKind::Tls)
-            };
-            need(ok && ty == Ty::PTR, "an address of a reference of another kind")
-        }
-        Op::SlotAddr => {
-            let slot = view.slots[o.slot().index()];
-            if slot.kind == SlotKind::WorkgroupShared as u8 {
-                need(ty == Ty::ptr_in(AddrSpace::Shared), "a `workgroup_shared` slot address must be `ptr(shared)`")
-            } else {
-                need(
-                    ty == Ty::PTR || ty == Ty::ptr_in(AddrSpace::Local),
-                    "a slot address that is not a generic or local pointer",
-                )
-            }
         }
         Op::SlotLive | Op::SlotDead => Ok(()),
         Op::Load => {
@@ -1594,17 +1630,8 @@ fn types<A: Allocator>(
         Op::Jump | Op::Unreachable | Op::Trap => Ok(()),
         Op::Br => need(t(o.value()) == Ty::I1, "a branch on a value that is not i1"),
         Op::Switch => {
-            let scrutinee = o.value();
-            let s = t(scrutinee);
-            need(s.is_scalar() && s.is_int(), "a switch on a value that is not a scalar integer")?;
-            o.target();
-            let bits = s.bits(ptr_bits);
             let mut seen: Vec<u128, &A> = Vec::new_in(alloc);
-            for (words, _) in o.cases(scrutinee) {
-                let value = words.iter().rev().fold(0u128, |all, &w| (all << 32) | w as u128);
-                need(bits >= 128 || value >> bits == 0, "a case value with bits past its scrutinee's width")?;
-                seen.push(value);
-            }
+            check_literal(view, o, op, ty, |value| seen.push(value))?;
             seen.sort_unstable();
             need(seen.windows(2).all(|it| it[0] != it[1]), "two cases of one value")
         }

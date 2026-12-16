@@ -6,7 +6,7 @@
 
 use blaze_own::testing::TestHeap;
 
-use super::{Bodies, BodyId, Outcome, Val, run_calls_in, run_in};
+use super::{Bodies, BodyId, EvalError, Outcome, Val, run_calls_in, run_in};
 use crate::{
     View,
     body::{Datum, DatumId, DatumReloc, Target},
@@ -28,6 +28,14 @@ const T: DatumId = DatumId([5; 32]);
 const M: DatumId = DatumId([6; 32]);
 /// A table of two function pointers, `G1`'s then `G2`'s.
 const V: DatumId = DatumId([7; 32]);
+
+const MALFORMED: DatumId = DatumId([8; 32]);
+const PAST_END: DatumId = DatumId([9; 32]);
+const BAD_RELOCS: [DatumReloc; 3] = [
+    DatumReloc { offset: 0, target: Target::Datum(T), addend: 0 },
+    DatumReloc { offset: 1, target: Target::Datum(T), addend: 0 },
+    DatumReloc { offset: u32::MAX, target: Target::Datum(T), addend: 0 },
+];
 
 const S_RELOCS: [DatumReloc; 1] = [DatumReloc { offset: 0, target: Target::Datum(T), addend: 1 }];
 const V_RELOCS: [DatumReloc; 2] = [
@@ -89,6 +97,8 @@ impl Bodies for Prog {
             T => (b"xyz", 0, &[], false),
             M => (&[1, 0, 0, 0], 2, &[], true),
             V => (&[0; 16], 3, &V_RELOCS, false),
+            MALFORMED => (&[0; 16], 3, &BAD_RELOCS[..2], false),
+            PAST_END => (&[0; 16], 3, &BAD_RELOCS[2..], false),
             _ => return None,
         };
         Some(Datum { bytes, align, relocs, writable })
@@ -232,4 +242,69 @@ fn function_pointers_are_equal_by_function() {
     let prog = Prog::new(vec![(r0, Target::Func(G1)), (r1, Target::Func(G1)), (r2, Target::Func(G2))]);
     let outcome = run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap).expect("the evaluator runs it");
     assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(1), Val::Int(0), Val::Int(1)]));
+}
+
+#[test]
+fn a_provider_cannot_overlap_or_wrap_relocations() {
+    let mut b = start(&[], &[Ty::PTR]);
+    let r = b.reference(RefKind::Static, 0);
+    let p = b.data_addr(r);
+    b.ret(&[p]);
+    let f = b.finish_checked().expect("static reference builds");
+    for (id, what) in [
+        (MALFORMED, "overlapping pointer relocations in a datum"),
+        (PAST_END, "a relocation past its datum's bytes"),
+    ] {
+        let prog = Prog::new(vec![(r, Target::Datum(id))]);
+        let run = run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap);
+        assert_eq!(run.map(|_| ()), Err(EvalError::Unsupported { inst: p.index(), op: crate::Op::DataAddr, what }));
+    }
+}
+
+#[test]
+fn an_offset_function_pointer_cannot_be_assumed_nonnull() {
+    let mut b = start(&[], &[Ty::I1]);
+    let r = b.reference(RefKind::Func, 0);
+    let p = b.func_addr(r);
+    let minus_one = b.iconst(Ty::I64, u128::from(u64::MAX));
+    let q = b.ptr_add(Flags::NONE, p, minus_one);
+    let null = b.null();
+    let test = b.icmp(IntCond::Ne, q, null);
+    b.ret(&[test]);
+    let f = b.finish_checked().expect("pointer comparison builds");
+    let prog = Prog::new(vec![(r, Target::Func(G1))]);
+    assert!(matches!(run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap),
+        Err(EvalError::Unsupported { op: crate::Op::Icmp, .. })));
+}
+
+#[test]
+fn an_indirect_call_requires_matching_pointer_width_and_abi_extension() {
+    let mut b = start(&[], &[Ty::I8]);
+    let sig = signature(&mut b, &[], &[Ty::I8]);
+    let r = b.reference(RefKind::Func, 0);
+    let p = b.func_addr(r);
+    let result = b.call_indirect(Flags::NONE, p, sig, &[]);
+    b.ret(&[result]);
+    let f = b.finish_checked().expect("indirect call builds");
+    for bits in [32, 64] {
+        let mut callee = Builder::<TestHeap, Full>::new_in(bits, TestHeap);
+        let mut ret = Param::of(Ty::I8);
+        if bits == 64 {
+            ret.ext = crate::func::Ext::Sext;
+        }
+        let sig = callee.sig(Conv::C, Variadic::No, &[], &[ret]);
+        callee.set_signature(sig);
+        let entry = callee.create_block(BlockKind::Normal);
+        callee.begin(entry);
+        let byte = callee.iconst(Ty::I8, 255);
+        callee.ret(&[byte]);
+        let mut prog = Prog::new(vec![(r, Target::Func(G1))]);
+        prog.g1 = callee.finish_checked().expect("callee builds");
+        let run = run_calls_in(f.view(), F, &[], FUEL, &prog, TestHeap);
+        if bits == 32 {
+            assert!(matches!(run, Err(EvalError::Unsupported { op: crate::Op::CallIndirect, .. })));
+        } else {
+            assert_eq!(run.expect("runs"), undefined(result, "a call through a function pointer of another signature"));
+        }
+    }
 }

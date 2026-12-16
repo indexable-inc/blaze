@@ -1776,13 +1776,19 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
         for (_, to) in cases {
             self.check_block(to.0);
         }
-        let words = self.ty(scrutinee).const_words();
+        let ty = self.ty(scrutinee);
+        if !ty.is_scalar() || !ty.is_int() {
+            self.fail(BuildError::Operand { op: Op::Switch, rule: "a non-scalar or non-integer scrutinee" });
+            return;
+        }
+        let words = ty.const_words();
+        let mask = crate::arith::mask(ty.bits(self.ptr_bits()));
         self.push(Op::Switch, Flags::NONE, Ty::NONE, 0, |w| {
             w.value(scrutinee);
             w.target(default);
             w.word(cases.len() as u32);
             for &(value, to) in cases {
-                words_of(value, words).for_each(|it| w.word(it));
+                words_of(value & mask, words).for_each(|it| w.word(it));
                 w.target(to);
             }
         });

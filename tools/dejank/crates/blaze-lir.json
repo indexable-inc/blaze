@@ -166,13 +166,15 @@
     "split_candidates": [
       "blaze-portable-pgo"
     ],
-    "notes": "Core LIR representation, verifier, evaluator, legalizer, coroutine splitter, LTO, and optimization passes share tight internal invariants and exhaustive Op/Ty classifiers; Wave-2 clean audit and H113 generative BrandedAlloc::scope + VtableMethodOffset unification complete. architecture.json rank-7 notes portable_pgo.rs as a future standalone blaze-portable-pgo split candidate once CLI callers migrate."
+    "notes": "Core LIR passes share internal invariants and exhaustive Op/Ty classifiers. H128 prepared the rank-7 blaze-portable-pgo split. pgo.rs now defines MatchConfidence, StaleMatchPolicy and StaleMatchStats. portable_pgo.rs re-exports them and its tests use blaze-own guards. Extraction and CLI migration remain pending."
   },
   "conclusions": [
     "Volatile memop flags are preserved through LIR lowering (#3865).",
     "CFG, PRE, and simplify/prop quadratic cliffs were eliminated in H5 (#3868).",
     "Core LIR memory/provenance/definedness/verifier soundness and Op/ScalarKind classifiers landed in H16 (#3896).",
-    "Wave-2 full audit (H63, #3946) eliminated all remaining production finite-enum _ => wildcards (only 36 integer/slice/string defaults remain across the entire crate), all production Stage-0 let-chains and #[allow(...)] attributes, residual superlinear cliffs, and all discovered P1 soundness bugs across all LIR passes; zero open P0/P1 findings remain.",
-    "H113 (#3961) migrated all 9 remaining blaze-lir BrandedAlloc::new files (27 call sites) to BrandedAlloc::scope (0 remaining), added and wired canonical VtableMethodOffset/VtableSlotOffset (architecture.json Tuple #2) across devirt.rs and lto.rs (keeping find_vtable_load_site for blaze-ladder adoption post-H82), verified arith.rs signed MIN % -1/div/shift semantics, and fixed 65..127-bit mulhi intermediate overflow."
+    "The Wave-2 audit (H63, #3946) replaced finite-enum wildcard matches, Stage-0 let-chains and #[allow(...)] attributes and addressed superlinear work and P1 soundness findings in LIR passes.",
+    "H113 (#3961) migrated all 9 remaining blaze-lir BrandedAlloc::new files (27 call sites) to BrandedAlloc::scope (0 remaining), added and wired canonical VtableMethodOffset/VtableSlotOffset (architecture.json Tuple #2) across devirt.rs and lto.rs (keeping find_vtable_load_site for blaze-ladder adoption post-H82), verified arith.rs signed MIN % -1/div/shift semantics, and fixed 65..127-bit mulhi intermediate overflow.",
+    "H128 (PR pending, static review only). lib.rs declares #![forbid(unsafe_code)]. Changes cover allocation IDs, pointer fragments, target-width offsets, empty bulk alignment, relocation bounds, interpreter stack lifetimes and load promises. pack_wire shares literal width, vector padding and switch case width checks with verify. Only verify checks duplicate switch cases. PGO decay uses widened products and indirect target counts are scaled to fit BPG1 totals.",
+    "H128 revises integer division, remainder, shifts, rotates, high products and overflow handling. The evaluator adds casts, comparisons, selects and float extrema reductions for fixed numeric vectors that fit in 128 bits. The shared soft-float code covers f16/f32/f64/f128, including NaN and signed-zero handling, fused multiply-add, square root and conversions. Float-to-int reports range validity separately from the saturated result."
   ]
 }

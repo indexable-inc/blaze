@@ -386,3 +386,129 @@ fn dyn_alloca_use_after_stack_restore_is_ub() {
     let out = run_in(f.view(), &[], FUEL, TestHeap).expect("eval runs");
     assert!(matches!(out, Outcome::Undefined { .. }), "load after stack_restore must be UB, got {out:?}");
 }
+
+#[test]
+fn external_ids_cannot_alias_frame_dynamic_or_data_allocations() {
+    let mut b = start(&[Ty::PTR; 3], &[Ty::PTR; 4]);
+    for _ in 0..3 {
+        let _arg = b.param(Ty::PTR);
+    }
+    let first = b.slot(1, 0, SlotKind::Temp);
+    let second = b.slot(1, 0, SlotKind::Temp);
+    let (x, y) = (b.slot_addr(first), b.slot_addr(second));
+    let one = b.iconst(Ty::I64, 1);
+    let dynamic = b.dyn_alloca(one, one);
+    let datum = b.data(b"a", 0, &[]);
+    let data = b.data_addr(datum);
+    b.ret(&[x, y, dynamic, data]);
+    let f = b.finish_checked().expect("allocation fixture builds");
+    let args = [7, 2, 5].map(|slot| Val::Ptr { slot, offset: 0 });
+    let outcome = run_in(f.view(), &args, FUEL, TestHeap).expect("allocation fixture runs");
+    let Outcome::Returned(values) = outcome else { panic!("expected pointers") };
+    assert_eq!(values.len(), 4);
+    for (index, value) in values.iter().enumerate() {
+        assert!(!args.contains(value) && !values[..index].contains(value));
+    }
+}
+
+#[test]
+fn skipped_external_id_does_not_become_a_returned_slot() {
+    for flags in [Flags::NONE, Flags::INBOUNDS] {
+        let mut b = start(&[Ty::PTR], &[Ty::I8]);
+        let external = b.param(Ty::PTR);
+        // Opening this frame skips the reserved input id and advances past it.
+        let _local = b.slot(1, 0, SlotKind::Temp);
+        let byte = b.load(Ty::I8, flags, external, 1, MemAttrs::aligned(0));
+        b.ret(&[byte]);
+        let f = b.finish_checked().expect("external access builds");
+        let input = Val::Ptr { slot: 1, offset: 0 };
+        assert!(matches!(run_in(f.view(), &[input], FUEL, TestHeap),
+            Err(EvalError::Unsupported { inst, op: Op::Load, .. }) if inst == byte.index()));
+    }
+}
+
+#[test]
+fn partial_copy_cannot_splice_different_offsets_into_one_pointer() {
+    let mut b = start(&[], &[Ty::PTR]);
+    let a = b.slot(8, 3, SlotKind::Temp);
+    let c = b.slot(8, 3, SlotKind::Temp);
+    let (p, q) = (b.slot_addr(a), b.slot_addr(c));
+    let one = b.iconst(Ty::I64, 1);
+    let next = b.ptr_add(Flags::NONE, p, one);
+    b.store(Flags::NONE, p, p, 0, MemAttrs::aligned(3));
+    b.store(Flags::NONE, next, q, 0, MemAttrs::aligned(3));
+    b.bulk(Op::Memcpy, Flags::NONE, p, q, one, MemAttrs::aligned(0));
+    let mixed = b.load(Ty::PTR, Flags::NONE, p, 0, MemAttrs::aligned(3));
+    b.ret(&[mixed]);
+    let f = b.finish_checked().expect("partial copy builds");
+    let what = "a pointer loaded from parts of pointers";
+    assert_eq!(run_in(f.view(), &[], FUEL, TestHeap).map(|_| ()),
+        Err(EvalError::Unsupported { inst: mixed.index(), op: Op::Load, what }));
+}
+
+#[test]
+fn empty_bulk_operations_check_alignment_without_dereferencing() {
+    let mut b = start(&[Ty::PTR], &[Ty::I32]);
+    let p = b.param(Ty::PTR);
+    let null = b.null();
+    let zero = b.iconst(Ty::I64, 0);
+    b.bulk(Op::Memmove, Flags::NONE, null, null, zero, MemAttrs::aligned(0));
+    let cmp = b.memcmp(p, null, zero, MemAttrs::aligned(2));
+    b.ret(&[cmp]);
+    let f = b.finish_checked().expect("empty operations build");
+    let run = |offset| run_in(f.view(), &[Val::Ptr { slot: Val::NO_SLOT, offset }], FUEL, TestHeap).expect("runs");
+    assert_eq!(run(0), Outcome::<TestHeap>::Returned(vals![Val::Int(0)]));
+    assert_eq!(run(1), undefined(cmp, "an access less aligned than it says"));
+}
+
+#[test]
+fn displaced_pointer_does_not_prove_nonnull() {
+    let mut b = start(&[], &[Ty::PTR]);
+    let slot = b.slot(8, 3, SlotKind::Temp);
+    let p = b.slot_addr(slot);
+    let minus_eight = b.iconst(Ty::I64, u128::from(u64::MAX - 7));
+    let displaced = b.ptr_add(Flags::NONE, p, minus_eight);
+    b.store(Flags::NONE, displaced, p, 0, MemAttrs::aligned(3));
+    let attrs = MemAttrs { bits: crate::func::MemAttrsRec::NONNULL, ..MemAttrs::aligned(3) };
+    let loaded = b.load(Ty::PTR, Flags::NONE, p, 0, attrs);
+    b.ret(&[loaded]);
+    let f = b.finish_checked().expect("load builds");
+    assert!(matches!(run_in(f.view(), &[], FUEL, TestHeap),
+        Err(EvalError::Unsupported { op: Op::Load, what: "a nonnull promise on a pointer outside its allocation", .. })));
+}
+
+#[test]
+fn oversized_32_bit_slot_is_refused_before_reserving_storage() {
+    let mut b = Builder::<TestHeap, Full>::new_in(32, TestHeap);
+    let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let _slot = b.slot(1 << 31, 0, SlotKind::Temp);
+    b.ret(&[]);
+    let f = b.finish_checked().expect("large slot builds");
+    assert!(matches!(run_in(f.view(), &[], FUEL, TestHeap), Err(EvalError::Unsupported { .. })));
+}
+
+#[test]
+fn inbounds_memory_offset_cannot_return_from_outside_the_slot() {
+    for (store, load) in [(Flags::NONE, Flags::NONE), (Flags::INBOUNDS, Flags::NONE), (Flags::NONE, Flags::INBOUNDS)] {
+        let mut b = start(&[], &[Ty::I8]);
+        let slot = b.slot(1, 0, SlotKind::Temp);
+        let p = b.slot_addr(slot);
+        let two = b.iconst(Ty::I64, 2);
+        let outside = b.ptr_add(Flags::NONE, p, two);
+        let byte = b.iconst(Ty::I8, 42);
+        b.store(store, byte, outside, -2, MemAttrs::aligned(0));
+        let result = b.load(Ty::I8, load, outside, -2, MemAttrs::aligned(0));
+        b.ret(&[result]);
+        let f = b.finish_checked().expect("offset access builds");
+        let outcome = run_in(f.view(), &[], FUEL, TestHeap).expect("offset access runs");
+        if store == Flags::NONE && load == Flags::NONE {
+            assert_eq!(outcome, Outcome::<TestHeap>::Returned(vals![Val::Int(42)]));
+        } else {
+            let at = if store == Flags::NONE { result } else { Value(result.0 - 1) };
+            assert_eq!(outcome, undefined(at, "an `inbounds` step from a pointer outside its slot"));
+        }
+    }
+}

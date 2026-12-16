@@ -15,7 +15,7 @@
 //! stack slots (eval/memory.rs): `slot_addr`, `ptr_add`, `load` and `store` of any scalar,
 //! `memcpy`, `memmove`, `memset`, `memcmp`, `slot_live` and `slot_dead`; direct calls
 //! (eval/calls.rs), pointers passed and returned; and `jump`, `br`, `switch`, `return`,
-//! `trap` and `unreachable`; of the flags, `ptr_add inbounds`, its promise checked
+//! `trap` and `unreachable`; integer promises, float conversion ranges and `ptr_add inbounds`
 //! (eval/promises.rs); the program's data and functions (eval/data.rs): `data_addr`,
 //! `tls_addr` and `func_addr`, placed once per run, and `call_indirect`. Anything else (a
 //! vector wider than 128 bits, an atomic, an outside function, an instruction with other flags)
@@ -30,7 +30,7 @@ use core::alloc::Allocator;
 pub use crate::arith::Trap;
 use crate::{
     Block, Flags, Op, Value, View,
-    arith::{binary, compare, convert, iconst_value, overflow, sext, unary, wide_value},
+    arith::{compare, convert, iconst_value, overflow, sext, wide_value},
     op::Target,
 };
 
@@ -46,7 +46,6 @@ mod floats;
 pub use floats::agree;
 #[cfg(test)]
 mod floats_tests;
-mod float;
 #[cfg(test)]
 mod float_tests;
 mod vector;
@@ -67,7 +66,7 @@ pub enum Val {
     Int(u128),
     /// A pointer `offset` bytes from the start of stack slot `slot`: a run-wide id, the slot's
     /// index in its frame plus the frame's base (eval/memory.rs), so a pointer means the same
-    /// in every frame (the root frame's base is 1). A stack save has its own id and zero
+    /// in every frame (the root base skips ids reserved by inputs). A stack save has its own id and zero
     /// offset. [`Val::NO_SLOT`] for a pointer of no provenance, whose `offset` is its address.
     Ptr { slot: u32, offset: i128 },
     /// An overflow operation's `{T, i1}`.
@@ -212,7 +211,6 @@ impl<A: Allocator + Clone> Run<'_, A> {
     fn go(&mut self, block: Block, mut fuel: u64) -> Result<Outcome<A>, EvalError> {
         let params = self.view.params(block);
         let mut inst = params.end;
-        self.memory.reserve_inputs(&self.values[params]);
         loop {
             let Some(left) = fuel.checked_sub(1) else { return Ok(Outcome::OutOfFuel) };
             fuel = left;
@@ -234,9 +232,8 @@ impl<A: Allocator + Clone> Run<'_, A> {
         let undefined = |why| Ok(Resume::Done(Outcome::Undefined { inst, why }));
         // A vector of at most 128 bits, or a lane-wise operation on one (eval/vector.rs); every
         // other instruction goes on below.
-        if let Some(value) = self.vector(inst, op)? {
-            self.values[inst] = Some(value);
-            return Ok(Resume::At(inst + 1));
+        if let Some(resume) = self.vector(inst, op)? {
+            return Ok(resume);
         }
         let value = match op {
             Op::Iconst => {
@@ -253,14 +250,18 @@ impl<A: Allocator + Clone> Run<'_, A> {
             | Op::Umin | Op::Umax | Op::Smin | Op::Smax => {
                 let width = self.width(inst)?;
                 let ((a, _), (b, _)) = (self.int(inst, o.value())?, self.int(inst, o.value())?);
-                match binary(op, a, b, width) {
+                match promises::integer(inst, op, self.view.flags(inst), a, Some(b), width) {
                     Ok(it) => Val::Int(it),
-                    Err(trap) => return Ok(Resume::Done(Outcome::Trapped(trap))),
+                    Err(outcome) => return Ok(Resume::Done(outcome)),
                 }
             }
             Op::Neg | Op::Not | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => {
                 let width = self.width(inst)?;
-                Val::Int(unary(op, self.int(inst, o.value())?.0, width))
+                let a = self.int(inst, o.value())?.0;
+                match promises::integer(inst, op, self.view.flags(inst), a, None, width) {
+                    Ok(it) => Val::Int(it),
+                    Err(outcome) => return Ok(Resume::Done(outcome)),
+                }
             }
             Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
             | Op::UmulOverflow | Op::SmulOverflow => {
@@ -317,7 +318,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
             Op::DynAlloca => {
                 let (size, _) = self.int(inst, o.value())?;
                 let (align, _) = self.int(inst, o.value())?;
-                if align == 0 || !align.is_power_of_two() || align > (1u128 << 30) {
+                if !align.is_power_of_two() {
                     return undefined("`dyn_alloca` alignment is not a valid power of two");
                 }
                 let Ok(size_u32) = u32::try_from(size) else {
@@ -327,12 +328,15 @@ impl<A: Allocator + Clone> Run<'_, A> {
                         what: "a `dyn_alloca` larger than u32::MAX bytes",
                     });
                 };
+                if self.view.head.ptr_bits == 32 && size_u32 > i32::MAX as u32 {
+                    return Err(self.refuse(inst, "a dynamic allocation larger than target isize::MAX"));
+                }
                 let align_log2 = align.trailing_zeros() as u8;
                 let Some(slot) = self.memory.dyn_alloc(size_u32, align_log2) else {
                     return Err(EvalError::Unsupported {
                         inst,
                         op,
-                        what: "a `dyn_alloca` past the evaluator's slot id limit",
+                        what: "a `dyn_alloca` past the evaluator's slot or storage capacity",
                     });
                 };
                 Val::Ptr { slot, offset: 0 }
@@ -345,6 +349,9 @@ impl<A: Allocator + Clone> Run<'_, A> {
             }
             Op::StackRestore => {
                 let token = self.get(inst, o.value())?;
+                if token == Val::Uninit {
+                    return Err(self.refuse(inst, "a stack restore with uninitialized bits"));
+                }
                 if let Err(why) = self.memory.stack_restore(self.base, token) {
                     return undefined(why);
                 }
@@ -357,9 +364,21 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 let (by, width) = self.int(inst, o.value())?;
                 let by = sext(by, width);
                 if !self.view.flags(inst).contains(Flags::INBOUNDS) {
-                    Val::Ptr { slot, offset: offset.wrapping_add(by) }
+                    // Plain ptr_add wraps at the target address width. Provenance-free
+                    // pointers store unsigned addresses, slot offsets are signed.
+                    let bits = self.view.head.ptr_bits;
+                    let sum = offset.wrapping_add(by).cast_unsigned();
+                    let offset = if slot == Val::NO_SLOT {
+                        (sum & crate::arith::mask(bits)).cast_signed()
+                    } else {
+                        sext(sum, bits)
+                    };
+                    Val::Ptr { slot, offset }
                 } else {
-                    match self.inbounds(slot, offset, by) {
+                    if sext(by.cast_unsigned(), self.view.head.ptr_bits) != by {
+                        return undefined("an `inbounds` step outside target isize");
+                    }
+                    match self.inbounds(inst, slot, offset, by)? {
                         Ok(offset) => Val::Ptr { slot, offset },
                         Err(why) => return undefined(why),
                     }
@@ -402,7 +421,10 @@ impl<A: Allocator + Clone> Run<'_, A> {
             | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Fneg
             | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround
             | Op::Fma | Op::Fmuladd | Op::Fcmp | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi
-            | Op::UitoFp | Op::SitoFp | Op::Bitcast => self.float(inst, op)?,
+            | Op::UitoFp | Op::SitoFp | Op::Bitcast => match self.float(inst, op)? {
+                Some(value) => value,
+                None => return undefined(promises::FLOAT_RANGE),
+            },
             Op::TargetIntrinsic => match self.target_intrinsic(inst)? {
                 Ok(Some(it)) => it,
                 Ok(None) => return Ok(Resume::At(inst + 1)),
@@ -426,10 +448,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 let (value, _) = self.int(inst, scrutinee)?;
                 let default = o.target();
                 let next = o.cases(scrutinee)
-                    .find(|(words, _)| {
-                        words.iter().rev().fold(0u128, |it, &word| (it << 32) | u128::from(word))
-                            == value
-                    })
+                    .find(|(words, _)| wide_value(words, 128) == value)
                     .map_or(default, |(_, to)| to);
                 return self.enter(inst, next);
             }
@@ -437,7 +456,11 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 let values = o.values();
                 let mut out = Vec::with_capacity_in(values.len(), self.alloc.clone());
                 for value in values.iter() {
-                    out.push(self.get(inst, value)?);
+                    let result = self.get(inst, value)?;
+                    if self.frames.is_empty() && matches!(result, Val::Tuple { .. }) {
+                        return Err(self.refuse(inst, "a tuple handle cannot outlive its run"));
+                    }
+                    out.push(result);
                 }
                 return self.resume(out);
             }
@@ -515,7 +538,7 @@ fn stack_restore_keeps_only_active_saves_of_the_current_frame() {
     let mut memory = Memory::new_in(TestHeap);
     let root = memory.next;
     let guessed = Val::Ptr { slot: root, offset: 0 };
-    memory.reserve_inputs(&[Some(guessed)]);
+    memory.reserve_inputs(&[guessed]);
     let first = memory.stack_save(root).expect("root save");
     assert!(memory.stack_restore(root, guessed).is_err());
     let child = memory.next;
