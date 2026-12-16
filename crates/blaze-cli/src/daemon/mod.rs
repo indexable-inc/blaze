@@ -285,11 +285,11 @@ fn route(argv: &[String]) -> io::Result<Option<Target>> {
 }
 
 // Keep secrets off the wire. Overlay only shell-local presentation, directory,
-// transport and runtime controls read from the request's Env. Store, toolchain,
-// credentials, process settings and unknown inputs must agree with the resident
-// (including values a proc macro or native library may read directly).
+// transport and runtime controls read from the request's Env. Overlay entries
+// take precedence over semantic prefixes, including BLAZE_*.
 const OVERLAY: &[&str] = &[
     "PWD", "OLDPWD", "_", "COLUMNS", "LINES", "TERM", "NO_COLOR", "CLICOLOR_FORCE",
+    "TERM_PROGRAM", "COLORTERM", "COLORFGBG", "DISPLAY", "WAYLAND_DISPLAY", "TF_BUILD",
     "BLAZE_DAEMON", "BLAZE_NO_DAEMON",
     "BLAZE_UI", "BLAZE_THEME", "BLAZE_NO_UPDATE_CHECK", "BLAZE_NO_TELEMETRY",
     crate::engine_start::LAUNCHER_ENV, crate::fast_run::BLAZE_INPROC_ENV,
@@ -301,6 +301,31 @@ const ENV_ID: &str = "BLZD_ENV_DIGEST";
 // independent of how many entries the environment already contains.
 fn overlay_slot(key: &str) -> Option<usize> {
     OVERLAY.iter().position(|&name| name == key)
+}
+
+// Only fixed compiler/runtime inputs may be inherited from the resident.
+// Ignore unrelated shell state on both sides, including in the request Env.
+fn semantic_env(key: &str) -> bool {
+    if key == "BLAZE_DAEMON_IDLE_SECS" {
+        return false;
+    }
+    matches!(key,
+        "PATH" | "HOME" | "TMPDIR" | "TMP" | "TEMP" | "USER" | "TZ" | "LANG" |
+        "CC" | "CXX" | "AR" | "LD" | "RANLIB" | "CFLAGS" | "CXXFLAGS" | "CPPFLAGS" | "LDFLAGS" |
+        "SDKROOT" | "DEVELOPER_DIR" | "TOOLCHAINS" | "MACOSX_DEPLOYMENT_TARGET" | "IPHONEOS_DEPLOYMENT_TARGET" |
+        "NIX_CFLAGS_COMPILE" | "NIX_LDFLAGS" | "LD_LIBRARY_PATH" | "LD_PRELOAD" | "LIBRARY_PATH" |
+        "CPATH" | "C_INCLUDE_PATH" | "CPLUS_INCLUDE_PATH" | "CARGO" | "RUSTC" | "RUSTDOC" |
+        "RUSTFLAGS" | "RUSTDOCFLAGS" | "RUST_BACKTRACE" | "RUST_LIB_BACKTRACE" | "RUST_LOG" |
+        "OUT_DIR" | "TARGET" | "HOST" | "PROFILE" | "OPT_LEVEL" | "DEBUG" |
+        "CI" | "GITHUB_ACTIONS" | "GITHUB_REPOSITORY" | "GITHUB_BASE_REF" |
+        "GITHUB_REF_NAME" | "GITHUB_STEP_SUMMARY" | "GITHUB_TOKEN" | "GH_TOKEN" |
+        "ACTIONS_ID_TOKEN_REQUEST_URL" | "ACTIONS_ID_TOKEN_REQUEST_TOKEN" | "REQUEST_METHOD"
+    ) || ["BLAZE_", "__BLAZE_", "CARGO_", "RUSTC_", "RUSTUP_", "PKG_CONFIG", "OPENSSL_", "XDG_", "SSL_", "LC_", "DYLD_"]
+        .iter().any(|prefix| key.starts_with(*prefix))
+        // blaze_http::proxy distinguishes spellings and checks REQUEST_METHOD
+        // for CGI. Fold case for selection only, hash the original key.
+        || ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"]
+            .iter().any(|name| key.eq_ignore_ascii_case(name))
 }
 
 // Hash and materialize the fixed entries from the same snapshot. A second
@@ -319,16 +344,20 @@ fn environment(entries: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::
         if key == RESIDENT {
             continue;
         }
+        let key = key.into_string().map_err(|_| io::Error::other("non-UTF8 environment key"))?;
+        let slot = overlay_slot(&key);
+        if slot.is_none() && !semantic_env(&key) {
+            continue;
+        }
         left = left.checked_sub(key.len()).and_then(|n| n.checked_sub(value.len()))
             .ok_or_else(|| invalid(ProtocolError::OversizedFrame))?;
-        let key = key.into_string().map_err(|_| io::Error::other("non-UTF8 environment key"))?;
         // Vars::given holds text only. Refuse before submission if it cannot
         // reproduce the native world's byte-valued get_os lookups.
         let value = value.into_string().map_err(|_| io::Error::other("non-UTF8 environment value"))?;
         if key.contains('\0') || value.contains('\0') {
             return Err(io::Error::other("NUL in environment"));
         }
-        if let Some(slot) = overlay_slot(&key) {
+        if let Some(slot) = slot {
             if seen[slot] {
                 return Err(io::Error::other("duplicate environment key"));
             }
@@ -341,7 +370,7 @@ fn environment(entries: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::
             return Err(invalid(ProtocolError::TooManyItems));
         }
     }
-    let mut hash = blaze_blake3::Hasher::new_derive_key("blazed native environment v1");
+    let mut hash = blaze_blake3::Hasher::new_derive_key("blazed semantic environment v2");
     for (key, value) in &fixed {
         hash.update(key.as_bytes()).update(&[0]).update(value.as_bytes()).update(&[0]);
     }

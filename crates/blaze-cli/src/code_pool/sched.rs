@@ -88,11 +88,15 @@ fn report_join(cx: &Cx, what: &'static str, err: &TaskError) {
 /// additional failures that cannot be returned through this single result.
 fn join_workers(tasks: &mut Scratch<'_, Task<'_, ()>>, ending: &Cx) -> Result<(), TaskError> {
     let mut joined = Ok(());
-    while let Some(task) = tasks.pop() {
+    while let Some(task) = tasks.last() {
         // Child panics are TaskErrors. Isolate failures in the join itself
         // too, so one failed wait cannot skip later tasks or unwind Drop.
         let name = task.name();
-        let outcome = match bstd::task::isolate(ending, |cx| task.join(cx)) {
+        // Borrow the queue across isolate. Only its callback owns a linear task.
+        let outcome = match bstd::task::isolate(ending, |cx| {
+            let Some(task) = tasks.pop() else { unreachable!("the last worker was just observed") };
+            task.join(cx)
+        }) {
             Ok(result) => result,
             Err(panic) => Err(TaskError { scope: ending.name(), task: name, why: panic.into_why() }),
         };

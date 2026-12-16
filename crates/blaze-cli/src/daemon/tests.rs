@@ -340,25 +340,93 @@ fn request_environment_is_private_and_rejects_changed_inputs() -> std::io::Resul
     let resident = || environment([
         (RESIDENT.into(), DAEMONIZED_MARKER_VALUE.into()),
         ("PWD".into(), "/resident".into()),
-        ("TOKEN".into(), "private".into()),
+        ("GITHUB_TOKEN".into(), "private".into()),
     ]);
     let mut wire = environment([
-        ("TOKEN".into(), "private".into()),
+        ("GITHUB_TOKEN".into(), "private".into()),
         ("PWD".into(), "/request".into()),
         ("BLAZE_NO_DAEMON".into(), "0".into()),
     ])?.wire;
-    assert!(!wire.iter().any(|(key, value)| key == "TOKEN" || value == "private"));
+    assert!(!wire.iter().any(|(key, value)| key == "GITHUB_TOKEN" || value == "private"));
     let env = bstd::env::Env::from_vars(request_env(resident()?, &wire)?);
     assert!(env.each().any(|pair| pair == ("PWD", "/request")));
     assert!(env.each().any(|pair| pair == ("BLAZE_NO_DAEMON", "0")));
     assert!(env.each().any(|pair| pair == (RESIDENT, DAEMONIZED_MARKER_VALUE)));
     assert!(!env.each().any(|(_, value)| value == "/resident"));
-    let changed = environment([("TOKEN".into(), "different".into())])?;
+    let changed = environment([("GITHUB_TOKEN".into(), "different".into())])?;
     assert!(request_env(changed, &wire).is_err());
-    wire.insert(0, ("TOKEN".into(), "injected".into()));
+    wire.insert(0, ("GITHUB_TOKEN".into(), "injected".into()));
     assert!(request_env(resident()?, &wire).is_err());
     wire[0] = ("PWD".into(), "/duplicate".into());
     assert!(request_env(resident()?, &wire).is_err());
+    Ok(())
+}
+
+#[test]
+fn semantic_inputs_must_match_the_resident() -> std::io::Result<()> {
+    use super::{environment, request_env};
+
+    let absent = environment([])?;
+    for name in [
+        "BLAZE_HOME", "BLAZE_SYSROOT_AARCH64_APPLE_DARWIN", "PATH", "HOME", "TMPDIR", "USER",
+        "CC", "CXX", "AR", "LD", "RANLIB", "CFLAGS", "CXXFLAGS", "LDFLAGS", "SDKROOT",
+        "DEVELOPER_DIR", "TOOLCHAINS", "MACOSX_DEPLOYMENT_TARGET", "IPHONEOS_DEPLOYMENT_TARGET",
+        "RUSTFLAGS", "RUSTDOCFLAGS", "RUSTC_WRAPPER", "CARGO_HOME", "CARGO_TARGET_X_RUSTFLAGS",
+        "PKG_CONFIG", "PKG_CONFIG_PATH", "OPENSSL_DIR", "XDG_CONFIG_HOME", "SSL_CERT_FILE",
+        "HTTP_PROXY", "http_proxy", "Http_Proxy", "HTTPS_PROXY", "https_proxy", "hTTps_Proxy",
+        "NO_PROXY", "no_proxy", "No_ProXY", "all_proxy", "REQUEST_METHOD", "TZ", "LC_ALL", "LANG",
+        "DYLD_INSERT_LIBRARIES", "LD_LIBRARY_PATH", "LIBRARY_PATH", "CPATH", "C_INCLUDE_PATH",
+        "CPLUS_INCLUDE_PATH", "NIX_CFLAGS_COMPILE", "NIX_LDFLAGS", "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+        "__BLAZE_GRANTS", "__BLAZE_PROVIDER", "OUT_DIR", "TARGET", "HOST", "PROFILE", "OPT_LEVEL", "DEBUG",
+    ] {
+        let resident = environment([(name.into(), "one".into())])?;
+        let client = environment([(name.into(), "two".into())])?;
+        assert_eq!(client.wire.len(), 1, "{name}");
+        assert_ne!(client.wire, absent.wire, "{name}");
+        assert_ne!(client.wire, resident.wire, "{name}");
+        assert!(request_env(resident, &client.wire).is_err(), "{name}");
+    }
+    let upper = environment([("HTTP_PROXY".into(), "proxy".into())])?;
+    let lower = environment([("http_proxy".into(), "proxy".into())])?;
+    assert_ne!(upper.wire, lower.wire);
+    Ok(())
+}
+
+#[test]
+fn shells_share_a_digest_without_inheriting_each_others_environment() -> std::io::Result<()> {
+    use super::{environment, request_env};
+    use std::os::unix::ffi::OsStringExt;
+
+    let resident = environment([
+        ("PATH".into(), "/bin".into()),
+        ("PWD".into(), "/old".into()),
+        ("OLDPWD".into(), "/older".into()),
+        ("TERM".into(), "dumb".into()),
+        ("SHLVL".into(), "1".into()),
+        ("TOKEN".into(), "private".into()),
+        ("LANG".into(), "C".into()),
+    ])?;
+    let mut entries = vec![
+        ("LANG".into(), "C".into()),
+        ("TERM".into(), "xterm".into()),
+        ("PWD".into(), "/new".into()),
+        ("PATH".into(), "/bin".into()),
+        ("CODEX_BYTES".into(), std::ffi::OsString::from_vec(vec![255])),
+    ];
+    for name in [
+        "SHLVL", "TERM_SESSION_ID", "WT_SESSION", "ITERM_SESSION_ID", "Apple_PubSub_Socket_Render",
+        "CODEX_THREAD_ID", "RANDOM_SHELL_SETTING", "BLAZE_DAEMON_IDLE_SECS", "BLZD_ENV_DIGEST",
+    ] {
+        entries.push((name.into(), "2".into()));
+    }
+    let client = environment(entries)?;
+    assert_eq!(resident.wire.last(), client.wire.last());
+    assert_eq!(client.wire.len(), 3);
+    let env = bstd::env::Env::from_vars(request_env(resident, &client.wire)?);
+    assert!(env.each().any(|pair| pair == ("TERM", "xterm")));
+    assert!(env.each().any(|pair| pair == ("PWD", "/new")));
+    assert!(env.each().any(|pair| pair == ("PATH", "/bin")));
+    assert!(!env.each().any(|(key, _)| matches!(key, "OLDPWD" | "TOKEN" | "SHLVL" | "CODEX_THREAD_ID")));
     Ok(())
 }
 
