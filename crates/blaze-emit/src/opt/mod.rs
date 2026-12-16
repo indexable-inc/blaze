@@ -48,6 +48,7 @@ pub mod mopt;
 pub mod mra;
 mod mra_chordal;
 pub mod msched;
+mod pair_accesses;
 pub mod pgo;
 mod release_opts;
 #[cfg(feature = "sfi")]
