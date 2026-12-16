@@ -1898,6 +1898,21 @@ pub fn build_records<P: FrontEnd>(program: &mut P, records: &mut crate::code_rec
 /// [`build_records`] over the new front end, the program read as [`build_new`] reads it: the
 /// run path of `blaze run` on front2 (run.md piece 3).
 pub fn build_records_new(files: &[SourceFile<'_>], root: &str, new: NewFront<'_>, records: &mut crate::code_records::RecordRun<'_>, alloc: Alloc<'static>) -> Result<(), RunError> {
+    build_records_for_unit(files, root, new, records, None, |_, _| {}, alloc)
+}
+
+/// Build records under the workspace unit that owns the live program's symbols.
+/// Standalone programs use the package-derived key supplied by [`Inputs::crates`].
+/// For a workspace unit, report definition files of its monomorphic free functions.
+pub fn build_records_for_unit(
+    files: &[SourceFile<'_>],
+    root: &str,
+    new: NewFront<'_>,
+    records: &mut crate::code_records::RecordRun<'_>,
+    unit: Option<blaze_id::CrateItemKey>,
+    mut source: impl FnMut([u8; 32], Result<&str, blaze_build::SiteGap>),
+    alloc: Alloc<'static>,
+) -> Result<(), RunError> {
     let key = records.builder.settings.overflow_checks;
     if new.overflow != key {
         return Err(RunError::OverflowDisagrees { walk: new.overflow, key });
@@ -1911,10 +1926,34 @@ pub fn build_records_new(files: &[SourceFile<'_>], root: &str, new: NewFront<'_>
     let frame = infer_frame()?;
     let erased = blaze_own::Erased::new(&frame);
     let inputs = Inputs::new(&user, &tc).map_err(RunError::Crates)?;
-    let crates = inputs.crates();
+    let mut crates = inputs.crates();
+    if let Some(key) = unit {
+        crates[0].key = key;
+    }
     let names = inputs.resolve(&crates, erased.bump()).map_err(|e| RunError::Names { shown: std::format!("{e}").into_boxed_str() })?;
     let mut program = Front2Program::new(&names, &frame, files, alloc).map_err(RunError::Front2)?;
-    build_records(&mut program, records, alloc)
+    build_records(&mut program, records, alloc)?;
+    if unit.is_some() {
+        for i in 0..program.fn_count() {
+            let function = program.function(i);
+            if function.kind != FnKind::Free || function.body.is_none() || is_generic_fn(&program, i) {
+                continue;
+            }
+            // The checker key of a free function is its library key's first 16 bytes.
+            // Only crate zero is the edited unit. Shelf crates can share its file names.
+            let item = names.key_beginning(function.key.0.to_be_bytes());
+            if item.and_then(|key| names.crate_of(key)) != Some(0) {
+                continue;
+            }
+            let symbol = crate::symbols::fn_symbol(function.key, List::EMPTY, PTys::EMPTY, alloc)
+                .map_err(|why| RunError::CodeRecord {
+                    function: function.named(),
+                    error: crate::code_records::CodeRecordError::Symbol(why),
+                })?;
+            source(symbol.0, program.def_site(function.key).map(|site| site.file));
+        }
+    }
+    Ok(())
 }
 
 /// What [`build_survey`] tried: instances built clean, instances tried, and the generic fns no

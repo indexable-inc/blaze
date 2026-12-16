@@ -49,6 +49,7 @@ pub(crate) enum HotReloadError {
     Syntax { path: PathBuf, line: usize, diagnostic: std::string::String },
     Source { path: PathBuf, why: SourceError },
     WatchCoverage { what: &'static str },
+    PatchInFlight,
     Wire(WireError),
 }
 
@@ -68,6 +69,7 @@ impl fmt::Display for HotReloadError {
             HotReloadError::WatchCoverage { what } => {
                 write!(f, "blaze run --live: {what}; live reload disabled, restart required")
             }
+            HotReloadError::PatchInFlight => f.write_str("hot reload deferred until the child replies"),
             HotReloadError::Wire(err) => write!(f, "blaze run --live: hot-patch wire error: {err}"),
         }
     }
@@ -105,16 +107,40 @@ pub(crate) struct ReloadBatch {
 /// Summary of diffing a recompile's candidates against the live child's slot table.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum DiffOutcome {
-    /// Every candidate matched the child's already-live `RecordId`; nothing sent.
+    /// Every compiled record already matches the live child.
     Unchanged,
+    /// No patch sent. Changed functions remain queued for a later batch.
+    Deferred,
     /// Emitted `Down::Bytes` + `Down::PatchSlot` for `patched` changed function(s) under `txn`.
     Dispatched { txn: Txn, patched: usize },
 }
 
-#[derive(Clone, Debug)]
+/// The observed source tree may be ahead of the child. Keep the entire batch together
+/// until all changed functions can be installed in one transaction.
+#[must_use = "commit an unchanged edit, defer it, or submit it for acknowledgement"]
+#[derive(Debug)]
+pub(crate) struct PendingEdit {
+    pub(crate) changed_fns: Scratch<'static, (PathBuf, Covariant<'static, String>, bool)>,
+    snapshots: std::vec::Vec<(PathBuf, Option<Covariant<'static, Vec<ParsedFnSnapshot>>>)>,
+    paths: BTreeSet<PathBuf>,
+}
+
+impl PendingEdit {
+    /// A short name alone cannot disambiguate two methods in the same file.
+    pub(crate) fn unique_function(&self, path: &Path, name: &str) -> bool {
+        let Ok(index) = self.snapshots.binary_search_by(|(p, _)| p.as_path().cmp(path)) else {
+            return false;
+        };
+        let Some(entries) = &self.snapshots[index].1 else {
+            return false;
+        };
+        entries.iter().filter(|f| f.name.as_str() == name).take(2).count() == 1
+    }
+}
+
 struct PendingTxn {
+    edit: PendingEdit,
     started_ns: u64,
-    names: std::vec::Vec<std::string::String>,
     updates: std::vec::Vec<([u8; 32], Slot, RecordId, FnSigHash, std::string::String)>,
 }
 
@@ -195,6 +221,9 @@ pub(crate) struct LiveReloadSession {
     next_txn: u64,
     generation: u64,
     slot_state: HashMap<[u8; 32], LiveSlotMeta>,
+    /// The child retains complete inline records even when it refuses a slot transaction.
+    /// Re-sending the bytes of a retained record is a fatal wire error.
+    inline_records: BTreeSet<[u8; 32]>,
     pending_txns: HashMap<u64, PendingTxn>,
     source_snapshots: BTreeMap<PathBuf, Covariant<'static, Vec<ParsedFnSnapshot>>>,
     retry_paths: BTreeSet<PathBuf>,
@@ -220,6 +249,7 @@ impl LiveReloadSession {
             next_txn: 1,
             generation: 0,
             slot_state: HashMap::new(),
+            inline_records: BTreeSet::new(),
             pending_txns: HashMap::new(),
             source_snapshots: BTreeMap::new(),
             retry_paths: BTreeSet::new(),
@@ -263,6 +293,9 @@ impl LiveReloadSession {
 
     /// Next monotonic deadline (`now_ns`) when the active debounce window closes, or `None`.
     pub(crate) fn next_deadline_ns(&self) -> Option<u64> {
+        if self.watch_lost || !self.pending_txns.is_empty() {
+            return None;
+        }
         self.debouncer.next_deadline_ns()
     }
 
@@ -315,8 +348,7 @@ impl LiveReloadSession {
                 let alloc = self.heap.alloc();
                 if let Some(text) = read_source(&file)? {
                     self.index_source(&file, Some(text.as_str()))?;
-                    let fns = inspect_source_functions(&file, text.as_str(), alloc)
-                        .unwrap_or_else(|_| Covariant::new(Vec::new(), alloc));
+                    let fns = inspect_source_functions(&file, text.as_str(), alloc)?;
                     self.source_snapshots.insert(file, fns);
                 }
             }
@@ -423,6 +455,11 @@ impl LiveReloadSession {
                 break;
             }
         }
+        // Collect saves while awaiting the child, but leave them in the debouncer.
+        // The in-flight edit exclusively owns the source tree's undrained deltas.
+        if !self.pending_txns.is_empty() {
+            return Ok(None);
+        }
         let mut changed = [ChangedToken::EMPTY; 64];
         let (count, overflowed) = self.debouncer.drain_ready(now_ns, &mut changed);
         if overflowed {
@@ -491,6 +528,16 @@ impl LiveReloadSession {
         Ok(new_sigs.len())
     }
 
+    /// Include ordinary demand records in the child's inline set so a revert can bind
+    /// the original body without sending the same bytes twice.
+    pub(crate) fn note_sent_record(&mut self, record: RecordId) {
+        self.inline_records.insert(record.0);
+    }
+
+    pub(crate) fn has_inline_record(&self, record: RecordId) -> bool {
+        self.inline_records.contains(&record.0)
+    }
+
     /// Registers a live slot explicitly (used by incremental compiler drivers and tests).
     pub(crate) fn register_live_slot(
         &mut self,
@@ -512,7 +559,7 @@ impl LiveReloadSession {
     pub(crate) fn inspect_batch_changes(
         &mut self,
         batch: &ReloadBatch,
-    ) -> Result<Scratch<'static, (PathBuf, Covariant<'static, String>, bool)>, HotReloadError> {
+    ) -> Result<PendingEdit, HotReloadError> {
         if batch.overflowed || self.watch_lost {
             self.watch_lost = true;
             #[cfg(test)]
@@ -522,6 +569,10 @@ impl LiveReloadSession {
             return Err(HotReloadError::WatchCoverage {
                 what: "source watch events were lost",
             });
+        }
+        if !self.pending_txns.is_empty() {
+            self.retry_paths.extend(batch.paths.iter().cloned());
+            return Err(HotReloadError::PatchInFlight);
         }
         let mut changed_fns = with alloc = self.heap.alloc() { Scratch::new() };
         let mut first_error = None;
@@ -543,14 +594,37 @@ impl LiveReloadSession {
             }
             return Err(error);
         }
-        for (path, snapshot) in snapshots {
+        Ok(PendingEdit { changed_fns, snapshots, paths })
+    }
+
+    pub(crate) fn defer_edit(&mut self, edit: PendingEdit) {
+        self.retry_paths.extend(edit.paths);
+    }
+
+    /// A closed pipe cannot deliver the outstanding transaction to the child.
+    pub(crate) fn defer_pending(&mut self) {
+        for (_, pending) in self.pending_txns.drain() {
+            self.retry_paths.extend(pending.edit.paths);
+        }
+    }
+
+    pub(crate) fn commit_unchanged(&mut self, edit: PendingEdit) {
+        if edit.changed_fns.is_empty() {
+            self.commit_snapshots(edit);
+        } else {
+            self.defer_edit(edit);
+        }
+    }
+
+    fn commit_snapshots(&mut self, edit: PendingEdit) {
+        for (path, snapshot) in edit.snapshots {
+            self.retry_paths.remove(&path);
             if let Some(snapshot) = snapshot {
                 self.source_snapshots.insert(path, snapshot);
             } else {
                 self.source_snapshots.remove(&path);
             }
         }
-        self.retry_paths.clear();
         #[cfg(test)]
         {
             let mut items = 0;
@@ -559,7 +633,6 @@ impl LiveReloadSession {
         }
         #[cfg(not(test))]
         self.source_tree.drain_deltas(|_| {});
-        Ok(changed_fns)
     }
 
     fn inspect_changed_path(
@@ -596,7 +669,7 @@ impl LiveReloadSession {
                     // live callers may have already inlined or monomorphized the old body.
                     ItemCutoff::SignatureChanged | ItemCutoff::Added | ItemCutoff::Removed => true,
                 },
-                None => false,
+                None => true,
             };
             with alloc = alloc {
                 changed_fns.push((path.to_path_buf(), cur.name.clone(), signature_changed));
@@ -615,40 +688,38 @@ impl LiveReloadSession {
     /// one transactional `Down::PatchSlot` for ONLY the changed functions.
     pub(crate) fn diff_and_emit_patch(
         &mut self,
+        edit: PendingEdit,
         candidates: &[CompiledCandidate],
         out: &mut WireOut<Alloc<'_>>,
         seq: &mut u64,
         now_ns: u64,
         alloc: Alloc<'_>,
     ) -> Result<DiffOutcome, HotReloadError> {
+        if edit.changed_fns.is_empty() {
+            self.commit_unchanged(edit);
+            return Ok(DiffOutcome::Unchanged);
+        }
+        // The compiler supplies one candidate per changed function in batch order.
+        // A partial patch could acknowledge a file containing an unpatched body.
+        if candidates.len() != edit.changed_fns.len() || edit.changed_fns.iter().any(|f| f.2) {
+            self.defer_edit(edit);
+            return Ok(DiffOutcome::Deferred);
+        }
         let mut binds = with alloc = alloc { Scratch::new() };
-        let mut names = std::vec::Vec::new();
-        let mut updates = std::vec::Vec::new();
+        let mut updates = std::vec::Vec::with_capacity(candidates.len());
+        let mut symbols = BTreeSet::new();
 
         for cand in candidates {
             let Some(live) = self.slot_state.get(&cand.symbol) else {
-                continue;
+                self.defer_edit(edit);
+                return Ok(DiffOutcome::Deferred);
             };
+            if cand.code_bytes.is_empty() || !symbols.insert(cand.symbol) {
+                self.defer_edit(edit);
+                return Ok(DiffOutcome::Deferred);
+            }
             if live.record_id == cand.record_id && live.sig_hash == cand.sig_hash {
                 continue;
-            }
-            // Send inline record bytes in canonical `BYTES_PART_MOST` chunks before `PatchSlot`.
-            let total = cand.code_bytes.len() as u64;
-            let chunk_cap = usize::try_from(BYTES_PART_MOST).unwrap_or(4 << 20);
-            let mut offset = 0usize;
-            while offset < cand.code_bytes.len() {
-                let end = (offset + chunk_cap).min(cand.code_bytes.len());
-                let part = &cand.code_bytes[offset..end];
-                Down::Bytes {
-                    record: cand.record_id,
-                    at: offset as u64,
-                    total,
-                    part,
-                }
-                .encode(*seq, out)
-                .map_err(HotReloadError::Wire)?;
-                *seq = seq.wrapping_add(1);
-                offset = end;
             }
             with alloc = alloc {
                 binds.push(PatchBind {
@@ -662,24 +733,50 @@ impl LiveReloadSession {
             } else {
                 cand.label.clone()
             };
-            names.push(label.clone());
             updates.push((cand.symbol, live.slot, cand.record_id, cand.sig_hash, label));
         }
 
         if binds.is_empty() {
+            self.commit_snapshots(edit);
             return Ok(DiffOutcome::Unchanged);
         }
-
         let txn = Txn(self.next_txn);
-        self.next_txn = self.next_txn.saturating_add(1);
-        let together = binds.len() > 1;
-        Down::PatchSlot { txn, binds: List::of(binds.as_slice()), together }
-            .encode(*seq, out)
-            .map_err(HotReloadError::Wire)?;
-        *seq = seq.wrapping_add(1);
-
         let patched = binds.len();
-        self.pending_txns.insert(txn.0, PendingTxn { started_ns: now_ns, names, updates });
+        let start = out.len();
+        let mut next = *seq;
+        let mut sent = BTreeSet::new();
+        let encoded = (|| -> Result<(), WireError> {
+            for cand in candidates {
+                let live = &self.slot_state[&cand.symbol];
+                if (live.record_id == cand.record_id && live.sig_hash == cand.sig_hash)
+                    || self.has_inline_record(cand.record_id) || !sent.insert(cand.record_id.0)
+                {
+                    continue;
+                }
+                let mut at = 0;
+                for part in cand.code_bytes.chunks(BYTES_PART_MOST as usize) {
+                    Down::Bytes {
+                        record: cand.record_id,
+                        at,
+                        total: cand.code_bytes.len() as u64,
+                        part,
+                    }.encode(next, out)?;
+                    next = next.wrapping_add(1);
+                    at += part.len() as u64;
+                }
+            }
+            Down::PatchSlot { txn, binds: List::of(binds.as_slice()), together: patched > 1 }
+                .encode(next, out)
+        })();
+        if let Err(why) = encoded {
+            out.truncate(start);
+            self.defer_edit(edit);
+            return Err(HotReloadError::Wire(why));
+        }
+        *seq = next.wrapping_add(1);
+        self.inline_records.extend(sent);
+        self.next_txn = self.next_txn.wrapping_add(1);
+        self.pending_txns.insert(txn.0, PendingTxn { edit, started_ns: now_ns, updates });
         Ok(DiffOutcome::Dispatched { txn, patched })
     }
 
@@ -703,20 +800,24 @@ impl LiveReloadSession {
     pub(crate) fn on_child_reply(&mut self, reply: HotPatchUp, now_ns: u64) -> std::string::String {
         match reply {
             HotPatchUp::HotPatchAck { txn, generation, patched, retreated } => {
-                self.generation = generation;
-                let (names_joined, elapsed_ms) = match self.pending_txns.remove(&txn.0) {
-                    Some(info) => {
-                        for (sym, slot, record_id, sig_hash, label) in info.updates {
-                            self.slot_state.insert(
-                                sym,
-                                LiveSlotMeta { slot, record_id, sig_hash, label },
-                            );
-                        }
-                        let dt = Duration::from_nanos(now_ns.saturating_sub(info.started_ns));
-                        (info.names.join(", "), dt.as_millis())
-                    }
-                    None => (std::string::String::from("?"), 0),
+                let Some(info) = self.pending_txns.remove(&txn.0) else {
+                    return std::format!("ignored unexpected hot-reload acknowledgement for transaction {}", txn.0);
                 };
+                if patched as usize != info.updates.len() {
+                    self.defer_edit(info.edit);
+                    return std::format!("hot-reload transaction {} acknowledged {patched} of {} functions", txn.0, info.updates.len());
+                }
+                self.generation = generation;
+                let mut names_joined = std::string::String::new();
+                for (sym, slot, record_id, sig_hash, label) in info.updates {
+                    if !names_joined.is_empty() {
+                        names_joined.push_str(", ");
+                    }
+                    names_joined.push_str(&label);
+                    self.slot_state.insert(sym, LiveSlotMeta { slot, record_id, sig_hash, label });
+                }
+                self.commit_snapshots(info.edit);
+                let elapsed_ms = Duration::from_nanos(now_ns.saturating_sub(info.started_ns)).as_millis();
                 if retreated > 0 {
                     std::format!(
                         "hot-reloaded {patched} fn ({names_joined}) in {elapsed_ms}ms [gen #{generation}, retreated {retreated} inliner(s)]"
@@ -733,6 +834,7 @@ impl LiveReloadSession {
                     .pending_txns
                     .remove(&txn.0)
                     .and_then(|info| {
+                        self.defer_edit(info.edit);
                         info.updates
                             .into_iter()
                             .find(|(_, s, _, _, _)| *s == slot)
@@ -751,6 +853,130 @@ impl LiveReloadSession {
     }
 }
 
+impl LiveReloadSession {
+    /// Compile the exact overlay inspected for this batch. Reading disk again could pair
+    /// a later save's code with the earlier save's signature and acknowledgement.
+    pub(crate) fn compile_candidates(
+        &self,
+        edit: &PendingEdit,
+        needs: &Needs<'_>,
+        picked: &crate::run_package::Program<'_>,
+        builder: blaze_ladder::code_records::Builder,
+        shelf: &str,
+        unit: blaze_id::CrateItemKey,
+        alloc: Alloc<'static>,
+    ) -> Result<std::vec::Vec<CompiledCandidate>, std::string::String> {
+        use blaze_ladder::code_records::{MemoryStore, RecordRun, entry_of, statics::entry_record};
+        use blaze_ladder::refusal::SourceFile;
+        use blaze_ladder::run::{NewFront, build_records_for_unit};
+        use crate::source_tree::Lookup;
+
+        let package_dir = picked.manifest.strip_suffix("Cargo.toml")
+            .ok_or_else(|| format!("invalid package manifest path {}", picked.manifest))?;
+        let root = picked.root.strip_prefix(package_dir)
+            .ok_or_else(|| format!("{} is outside {}", picked.root, picked.manifest))?;
+        let source_dir = self.checkout_dir.join(picked.sources());
+        for (path, name, signature_changed) in edit.changed_fns.iter() {
+            if *signature_changed || !path.starts_with(&source_dir) || !edit.unique_function(path, name.as_str()) {
+                return Err(format!("cannot isolate a body-only edit for {} in {}", name.as_str(), path.display()));
+            }
+        }
+
+        let frame = bstd::mem::Frame::new(bstd::mem::Tag::Other)
+            .map_err(|why| format!("cannot allocate reload source buffer: {why:?}"))?;
+        let mut bytes = bstd::mem::Bytes::new_in(&frame, "live source");
+        let mut texts = std::vec::Vec::new();
+        let unchanged = self.source_snapshots.range(source_dir.clone()..)
+            .take_while(|(path, _)| path.starts_with(&source_dir))
+            .map(|(path, _)| path)
+            .filter(|path| !edit.paths.contains(*path));
+        let current = edit.snapshots.iter()
+            .filter(|(path, snapshot)| path.starts_with(&source_dir) && snapshot.is_some())
+            .map(|(path, _)| path);
+        for path in unchanged.chain(current) {
+            let relative = path.strip_prefix(&self.checkout_dir)
+                .map_err(|why| format!("cannot locate {} in checkout: {why}", path.display()))?;
+            let relative = relative.to_str()
+                .ok_or_else(|| format!("non-UTF-8 source path {}", path.display()))?;
+            #[cfg(windows)]
+            let normalized = relative.replace('\\', "/");
+            #[cfg(windows)]
+            let relative = normalized.as_str();
+            let file = relative.strip_prefix(package_dir)
+                .ok_or_else(|| format!("{relative} is outside {}", picked.manifest))?;
+            match self.source_tree.read_file(relative, &mut bytes)
+                .map_err(|why| format!("cannot read indexed {relative}: {why}"))? {
+                Lookup::Hit(Some(_)) => {
+                    let text = core::str::from_utf8(bytes.as_slice())
+                        .map_err(|why| format!("invalid indexed {relative}: {why}"))?;
+                    texts.push((file.to_owned(), text.to_owned()));
+                }
+                Lookup::Miss | Lookup::Hit(None) => return Err(format!("missing indexed source {relative}")),
+            }
+        }
+        texts.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let files: std::vec::Vec<_> = texts.iter()
+            .map(|(path, text)| SourceFile { path, text }).collect();
+        let front = NewFront {
+            package: picked.package,
+            edition: picked.edition,
+            shelf: Some(shelf),
+            overflow: builder.settings.overflow_checks,
+        };
+        let mut store = MemoryStore::new_in(alloc);
+        let mut records = RecordRun::new_in(&mut store, builder, alloc)
+            .map_err(|why| format!("cannot emit reload records for {root}: {why:?}"))?;
+        let base = self.checkout_dir.join(package_dir);
+        let mut locations = HashMap::new();
+        build_records_for_unit(&files, root, front, &mut records, Some(unit), |symbol, file| {
+            if needs.published_record(&symbol).is_some() {
+                locations.insert(symbol, file.map(|path| base.join(path)));
+            }
+        }, alloc).map_err(|why| format!("cannot recompile {root}: {why}"))?;
+
+        // A row path may omit the module. Join by the exact published symbol and its
+        // source file as well, and refuse multiple instances of a single changed item.
+        let mut wanted: HashMap<&str, HashMap<&Path, Option<&blaze_ladder::code_records::Met>>> = HashMap::new();
+        for (path, name, _) in edit.changed_fns.iter() {
+            wanted.entry(name.as_str()).or_default().insert(path.as_path(), None);
+        }
+        for row in &records.met {
+            if let Some(rows) = row.function.rsplit("::").next().and_then(|name| wanted.get_mut(name))
+                && let Some(location) = locations.get(&row.symbol.0)
+            {
+                let file = location.as_ref()
+                    .map_err(|why| format!("cannot locate compiled {}: {why:?}", row.function))?;
+                if let Some(found) = rows.get_mut(file.as_path())
+                    && found.replace(row).is_some()
+                {
+                    return Err(format!("ambiguous published instances for {} in {}", row.function, file.display()));
+                }
+            }
+        }
+        let mut candidates = std::vec::Vec::with_capacity(edit.changed_fns.len());
+        for (path, name, _) in edit.changed_fns.iter() {
+            let name = name.as_str();
+            let row = wanted.get(name).and_then(|rows| rows.get(path.as_path())).and_then(|row| *row)
+                .ok_or_else(|| format!("no published instance for {name} in {}", path.display()))?;
+            let symbol = row.symbol.0;
+            let live = self.slot_state.get(&symbol)
+                .ok_or_else(|| format!("no registered slot for {name} in {}", path.display()))?;
+            let entry = entry_of(&*records.store, row.key)
+                .map_err(|why| format!("cannot read compiled {name}: {why}"))?
+                .ok_or_else(|| format!("missing compiled record for {name}"))?;
+            let code = entry_record(entry).map_err(|why| format!("invalid compiled {name}: {why}"))?;
+            candidates.push(CompiledCandidate {
+                symbol,
+                record_id: RecordId(blaze_blake3::hash(code)),
+                code_bytes: code.to_vec(),
+                sig_hash: live.sig_hash,
+                label: row.function.to_string(),
+            });
+        }
+        Ok(candidates)
+    }
+}
+
 fn read_source(path: &Path) -> Result<Option<std::string::String>, HotReloadError> {
     match fs::read_to_string(path) {
         Ok(text) => Ok(Some(text)),
@@ -766,6 +992,87 @@ mod tests {
     use blaze_launch::wire::split;
     use blaze_own::testing::heap as test_heap;
     use crate::source_tree::file_contribution;
+
+    fn dispatch_batch(session: &mut LiveReloadSession, edit: PendingEdit) -> (Txn, u64) {
+        let mut candidates = std::vec::Vec::new();
+        for (index, (_, name, signature_changed)) in edit.changed_fns.iter().enumerate() {
+            assert!(!*signature_changed);
+            let symbol = [index as u8; 32];
+            let sig_hash = FnSigHash(symbol);
+            session.register_live_slot(symbol, Slot(index as u32), RecordId([0; 32]), sig_hash, name.as_str());
+            candidates.push(CompiledCandidate {
+                symbol,
+                record_id: RecordId(blaze_blake3::hash(&symbol)),
+                code_bytes: symbol.to_vec(),
+                sig_hash,
+                label: name.as_str().to_owned(),
+            });
+        }
+        let alloc = Alloc::global();
+        let mut out = crate::run_parent::wire_out(alloc);
+        let mut seq = 0;
+        let diff = session.diff_and_emit_patch(edit, &candidates, &mut out, &mut seq, 1, alloc)
+            .expect("encode complete patch");
+        let DiffOutcome::Dispatched { txn, patched } = diff else {
+            panic!("expected a patch");
+        };
+        assert_eq!(patched, candidates.len());
+        (txn, seq)
+    }
+
+    fn acknowledge_batch(session: &mut LiveReloadSession, edit: PendingEdit) {
+        let patched = edit.changed_fns.len() as u32;
+        let (txn, _) = dispatch_batch(session, edit);
+        session.on_child_reply(HotPatchUp::HotPatchAck {
+            txn, generation: 1, patched, retreated: 0,
+        }, 2);
+    }
+
+    #[test]
+    fn refused_edit_commits_snapshots_and_deltas_only_on_retry_ack() {
+        let dir = std::env::temp_dir().join(format!("blaze-cli-hot-ack-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create workspace");
+        let path = dir.join("main.rs");
+        fs::write(&path, "fn tick() -> u32 { 1 }").expect("seed file");
+        let mut session = LiveReloadSession::open(&dir, test_heap()).expect("open workspace");
+        let original = session.source_snapshots[&path].clone();
+        let drained = session.stats_snapshot().delta_items_drained;
+        fs::write(&path, "fn tick() -> u32 { 2 }").expect("edit body");
+        let edit = session.inspect_batch_changes(&ReloadBatch {
+            paths: vec![path.clone()], overflowed: false, started_ns: 1,
+        }).expect("stage edit");
+        assert_eq!(session.source_snapshots[&path], original);
+        assert_eq!(session.stats_snapshot().delta_items_drained, drained);
+        let (txn, frames) = dispatch_batch(&mut session, edit);
+        assert_eq!(frames, 2, "the first patch sends Bytes and PatchSlot");
+        session.on_child_reply(HotPatchUp::HotPatchRefused {
+            txn,
+            slot: Slot(0),
+            reason: HotPatchRefuse::SigMismatch {
+                expected: FnSigHash([1; 32]),
+                got: FnSigHash([0; 32]),
+            },
+        }, 2);
+        assert_eq!(session.source_snapshots[&path], original);
+        assert_eq!(session.slot_state[&[0; 32]].record_id, RecordId([0; 32]));
+        assert_eq!(session.stats_snapshot().delta_items_drained, drained);
+        let retry = ReloadBatch { paths: vec![], overflowed: false, started_ns: 3 };
+        let edit = session.inspect_batch_changes(&retry).expect("stage refused edit again");
+        let (txn, frames) = dispatch_batch(&mut session, edit);
+        assert_eq!(frames, 1, "retry reuses the child's retained bytes");
+        assert_eq!(session.source_snapshots[&path], original);
+        assert_eq!(session.stats_snapshot().delta_items_drained, drained);
+        session.on_child_reply(HotPatchUp::HotPatchAck {
+            txn, generation: 1, patched: 1, retreated: 0,
+        }, 4);
+        assert_ne!(session.source_snapshots[&path], original);
+        assert_ne!(session.slot_state[&[0; 32]].record_id, RecordId([0; 32]));
+        assert_eq!(session.stats_snapshot().delta_items_drained, drained + 1);
+        assert!(session.retry_paths.is_empty());
+        drop(session);
+        fs::remove_dir_all(dir).expect("remove workspace");
+    }
 
     #[test]
     fn function_snapshots_use_rust_syntax_and_scoped_identity() {
@@ -833,7 +1140,10 @@ mod tests {
 
         fs::write(&b, modified).expect("repair b");
         let batch = ReloadBatch { paths: vec![b.clone()], overflowed: false, started_ns: 2 };
-        assert_eq!(session.inspect_batch_changes(&batch).expect("retry both files").len(), 2);
+        let edit = session.inspect_batch_changes(&batch).expect("retry both files");
+        assert_eq!(edit.changed_fns.len(), 2);
+        assert_eq!(session.last_delta_items(), 0);
+        acknowledge_batch(&mut session, edit);
         assert_eq!(session.last_delta_items(), 2);
         assert!(session.retry_paths.is_empty());
         let mut cold = LtHash::zero();
@@ -846,11 +1156,12 @@ mod tests {
         let removed = session.inspect_batch_changes(&ReloadBatch {
             paths: vec![a.clone(), a.clone()], overflowed: false, started_ns: 3,
         }).expect("function removal");
-        assert_eq!(removed.len(), 1);
-        assert_eq!(removed[0].0, a);
-        assert_eq!(removed[0].1.as_str(), "value");
-        assert!(removed[0].2);
-        assert_eq!(session.last_delta_items(), 1);
+        assert_eq!(removed.changed_fns.len(), 1);
+        assert_eq!(removed.changed_fns[0].0, a);
+        assert_eq!(removed.changed_fns[0].1.as_str(), "value");
+        assert!(removed.changed_fns[0].2);
+        session.defer_edit(removed);
+        assert!(session.retry_paths.contains(&a));
         let overflow_err = session.inspect_batch_changes(&ReloadBatch {
             paths: vec![], overflowed: true, started_ns: 4,
         }).expect_err("lost events must stop reload");
@@ -902,7 +1213,9 @@ mod tests {
             let expected = cold();
             let unreported = dir.join(paths.last().expect("unreported file"));
             fs::write(&unreported, "fn value() -> u32 { 3 }\n").expect("unreported edit");
-            assert_eq!(session.inspect_batch_changes(&batch).expect("edit batch").len(), 2);
+            let edit = session.inspect_batch_changes(&batch).expect("edit batch");
+            assert_eq!(edit.changed_fns.len(), 2);
+            acknowledge_batch(&mut session, edit);
             assert_eq!(session.workspace_lthash().to_bytes(), expected);
             let after = session.stats_snapshot();
             let touched = (
@@ -917,7 +1230,9 @@ mod tests {
             for path in &batch.paths {
                 fs::write(path, "fn value() -> u32 { 2 }\n").expect("save identical bytes");
             }
-            assert!(session.inspect_batch_changes(&batch).expect("no-op batch").is_empty());
+            let same = session.inspect_batch_changes(&batch).expect("no-op batch");
+            assert!(same.changed_fns.is_empty());
+            session.commit_unchanged(same);
             assert_eq!(session.last_delta_items(), 0);
             assert_eq!(session.stats_snapshot(), after);
             assert_eq!(session.workspace_lthash().to_bytes(), expected);
@@ -926,9 +1241,11 @@ mod tests {
                 .expect("restore unreported file");
             fs::remove_file(&batch.paths[0]).expect("delete watched file");
             let deleted = session.inspect_batch_changes(&batch).expect("deletion batch");
-            assert_eq!(deleted.len(), 1);
-            assert_eq!((&deleted[0].0, deleted[0].1.as_str(), deleted[0].2), (&batch.paths[0], "value", true));
-            assert_eq!(session.last_delta_items(), 1);
+            assert_eq!(deleted.changed_fns.len(), 1);
+            let (path, name, signature_changed) = &deleted.changed_fns[0];
+            assert_eq!((path, name.as_str(), *signature_changed), (&batch.paths[0], "value", true));
+            session.defer_edit(deleted);
+            assert_eq!(session.stats_snapshot().delta_items_drained, after.delta_items_drained);
             assert_eq!(session.workspace_lthash().to_bytes(), cold());
             drop(session);
             fs::remove_dir_all(&dir).expect("remove watcher workspace");
@@ -946,7 +1263,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&src_dir).expect("mkdir src");
         let main_rs = src_dir.join("main.rs");
-        fs::write(&main_rs, "fn tick() -> i32 { 1 }\n").expect("write v1");
+        fs::write(&main_rs, "fn tick() -> i32 { 1 }\nfn keep() -> i32 { 2 }\n").expect("write v1");
 
         let mut session = LiveReloadSession::open(&dir, test_heap()).expect("open session");
         assert!(session.watched_count() >= 2, "must watch src/ and src/main.rs");
@@ -968,7 +1285,7 @@ mod tests {
         );
 
         // Edit `src/main.rs` on disk and verify watcher + debouncer emit one clean batch.
-        fs::write(&main_rs, "fn tick() -> i32 { 42 }\n").expect("write v2");
+        fs::write(&main_rs, "fn tick() -> i32 { 42 }\nfn keep() -> i32 { 1 + 1 }\n").expect("write v2");
         let mut saw_batch = None;
         for step in 0..10u64 {
             let now_ns = (step + 1) * 20_000_000;
@@ -980,12 +1297,17 @@ mod tests {
         }
         let batch = saw_batch.expect("expected debounced reload batch after saving src/main.rs");
         assert!(batch.paths.contains(&main_rs));
+        let v1 = session.source_snapshots[&main_rs].clone();
+        let before = session.stats_snapshot();
         let changed = session.inspect_batch_changes(&batch).expect("valid rust syntax");
-        assert_eq!(changed.len(), 1);
-        assert_eq!(changed[0].1.as_str(), "tick");
-        assert!(!changed[0].2, "body-only edit must not flag signature change");
+        assert_eq!(changed.changed_fns.len(), 2);
+        assert_eq!(changed.changed_fns[0].1.as_str(), "tick");
+        assert!(!changed.changed_fns[0].2, "body-only edit must not flag signature change");
+        assert_eq!(session.source_snapshots[&main_rs], v1);
+        assert_eq!(session.stats_snapshot().delta_items_drained, before.delta_items_drained);
+        assert!(changed.unique_function(&main_rs, "tick"));
 
-        // Diff candidates: only `app::tick` changed; `app::keep` is unchanged and skipped.
+        // Both bodies changed, but constant folding left keep's record identical.
         let rec_v2_bytes = b"fake-code-record-v2".to_vec();
         let rec_v2 = RecordId(blaze_blake3::hash(&rec_v2_bytes));
         let candidates = [
@@ -1008,10 +1330,27 @@ mod tests {
         let alloc = Alloc::global();
         let mut out = crate::run_parent::wire_out(alloc);
         let mut seq = 10u64;
+        assert_eq!(
+            session.diff_and_emit_patch(changed, &[], &mut out, &mut seq, 0, alloc).expect("no candidate"),
+            DiffOutcome::Deferred,
+        );
+        assert!(out.is_empty());
+        assert!(session.retry_paths.contains(&main_rs));
+        let retry = ReloadBatch { paths: vec![], overflowed: false, started_ns: 0 };
+        let edit = session.inspect_batch_changes(&retry).expect("retry unpatched body");
         let diff = session
-            .diff_and_emit_patch(&candidates, &mut out, &mut seq, 100_000_000, alloc)
+            .diff_and_emit_patch(edit, &candidates, &mut out, &mut seq, 100_000_000, alloc)
             .expect("diff");
         assert_eq!(diff, DiffOutcome::Dispatched { txn: Txn(1), patched: 1 });
+        assert!(!session.has_inline_record(rec_unchanged));
+        session.on_child_reply(
+            HotPatchUp::HotPatchAck { txn: Txn(99), generation: 99, patched: 1, retreated: 0 },
+            101_000_000,
+        );
+        assert_eq!(session.generation(), 0);
+        assert_eq!(session.source_snapshots[&main_rs], v1);
+        assert_eq!(session.slot_state[&sym_tick].record_id, rec_v1);
+        assert_eq!(session.stats_snapshot().delta_items_drained, before.delta_items_drained);
 
         // Verify wire output contains `Down::Bytes` followed by `Down::PatchSlot` for Slot(1) only.
         let mut cursor = 0usize;
@@ -1048,6 +1387,28 @@ mod tests {
         );
         assert_eq!(line, "hot-reloaded 1 fn (app::tick) in 12ms [gen #1]");
         assert_eq!(session.generation(), 1);
+        let v2 = session.source_snapshots[&main_rs].clone();
+        assert_ne!(v1, v2);
+        assert_eq!(session.slot_state[&sym_tick].record_id, rec_v2);
+        assert_eq!(session.slot_state[&sym_unchanged].record_id, rec_unchanged);
+        assert!(session.retry_paths.is_empty());
+        let after = session.stats_snapshot();
+        assert_eq!(after.delta_items_drained, before.delta_items_drained + 2);
+
+        // A source-only change which compiles to the same record needs no acknowledgement.
+        fs::write(&main_rs, "fn tick() -> i32 { 42 }\nfn keep() -> i32 { 2 }\n").expect("fold keep");
+        let edit = session.inspect_batch_changes(&batch).expect("same record");
+        assert_eq!(edit.changed_fns.len(), 1);
+        out.clear();
+        assert_eq!(
+            session.diff_and_emit_patch(edit, &candidates[1..], &mut out, &mut seq, 0, alloc).expect("no-op"),
+            DiffOutcome::Unchanged,
+        );
+        assert!(out.is_empty());
+        assert!(session.pending_txns.is_empty());
+        assert!(session.retry_paths.is_empty());
+        let after = session.stats_snapshot();
+        let v2 = session.source_snapshots[&main_rs].clone();
 
         // Next save breaks syntax -> reported loudly without killing live process, then recovers!
         fs::write(&main_rs, "fn tick() -> i32 { 99\n").expect("write broken");
@@ -1060,12 +1421,15 @@ mod tests {
             .expect_err("broken syntax must report error");
         assert!(std::format!("{err}").contains("live process untouched"), "{err}");
 
-        // Next save changes signature -> refused loudly via `HotPatchRefused`, keeping v2 live!
+        // Even a body-only source change can be refused by the child's ABI check.
+        fs::write(&main_rs, "fn tick() -> i32 { 99 }\nfn keep() -> i32 { 2 }\n").expect("write v3");
+        let edit = session.inspect_batch_changes(&batch).expect("valid v3");
         let bad_sig = FnSigHash([0x99; 32]);
         let rec_v3 = RecordId([0x03; 32]);
         out.clear();
         let diff2 = session
             .diff_and_emit_patch(
+                edit,
                 &[CompiledCandidate {
                     symbol: sym_tick,
                     record_id: rec_v3,
@@ -1093,6 +1457,12 @@ mod tests {
         // Slot state stays at `rec_v2` / `sig_tick` (NOT overwritten by refused `rec_v3`)!
         assert_eq!(session.slot_state[&sym_tick].record_id, rec_v2);
         assert_eq!(session.slot_state[&sym_tick].sig_hash, sig_tick);
+        assert_eq!(session.source_snapshots[&main_rs], v2);
+        assert_eq!(session.stats_snapshot().delta_items_drained, after.delta_items_drained);
+        assert!(session.retry_paths.contains(&main_rs));
+        let edit = session.inspect_batch_changes(&retry).expect("retry refused body");
+        assert_eq!(edit.changed_fns.len(), 1);
+        session.defer_edit(edit);
 
         let _ = fs::remove_dir_all(&dir);
     }

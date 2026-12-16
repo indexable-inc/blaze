@@ -41,6 +41,7 @@ blaze-sys.workspace = true
 blaze-std = { path = "../blaze-std", default-features = false, features = ["requests"] }
 # `outline`: a file's text to its items, the `FileItems` task's work.
 blaze-zir.workspace = true
+blaze-lazy-demand.workspace = true
 # `tokenize`: the literal `include_str!`/`include_bytes!` calls a file's outline lists as data
 # parts (data_include.rs).
 blaze-lex.workspace = true

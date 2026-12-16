@@ -89,8 +89,6 @@
 //! a check the request settled only under a fork's name is not known by it, so it is carried
 //! from the last table or refused [`RunIdsError::NotWalked`], never guessed.
 
-#![allow(dead_code, reason = "lane P wires RunIds into the parent's loop (run.md D124, piece P)")]
-
 use core::fmt;
 use core::num::NonZeroU32;
 
@@ -98,6 +96,7 @@ use blaze_drive::key::ABSENT;
 use blaze_drive::record::{Stored, open};
 use blaze_drive::view::{UnitView, ViewKey, at_view};
 use blaze_drive::{Cell, Key, Kind, Name, Tool, WireError};
+use blaze_engine::last::LastError;
 use blaze_hex::Hex;
 use blaze_id::CrateItemKey;
 use blaze_ids::{ContentId, Hasher};
@@ -287,9 +286,10 @@ pub(crate) struct WorkspaceBody {
 }
 
 /// What a drive name's record is TODAY, as a reader of it sees it (its out): the one question
-/// [`RunIds::new`] asks of the command's standing answer. `None`: the command does not know.
+/// [`RunIds::new`] asks of the command's standing answer. Only a successful lookup can
+/// establish absence. A refused lookup must stop reuse of a previous digest.
 pub(crate) trait Today {
-    fn out(&self, name: Name) -> Option<ContentId>;
+    fn out(&self, name: Name) -> Result<Option<ContentId>, LastError>;
     /// What cell `cell` of `name`'s record holds today ([`blaze_drive::Seen::digest`]), when the
     /// command looked it up in the record `name` stands at now. `None`: not known.
     fn cell(&self, name: Name, cell: Cell) -> Option<ContentId>;
@@ -311,8 +311,11 @@ impl<'t> SortedToday<'t> {
 }
 
 impl Today for SortedToday<'_> {
-    fn out(&self, name: Name) -> Option<ContentId> {
-        self.0.binary_search_by_key(&name, |(n, _)| *n).ok().map(|at| self.0[at].1)
+    fn out(&self, name: Name) -> Result<Option<ContentId>, LastError> {
+        match self.0.binary_search_by_key(&name, |(n, _)| *n) {
+            Ok(at) => Ok(Some(self.0[at].1)),
+            Err(_) => Ok(None),
+        }
     }
     /// A test's list holds no cell.
     fn cell(&self, _name: Name, _cell: Cell) -> Option<ContentId> {
@@ -5345,7 +5348,7 @@ impl<'a> RunIds<'a> {
     pub(crate) fn missing(&self, item: ItemKey) -> Option<Missing> {
         match self.body(item)?.checked {
             Checked::Absent(missing) => Some(missing),
-            _ => None,
+            Checked::Clean | Checked::Typed { .. } | Checked::Errors { .. } | Checked::Incomplete { .. } => None,
         }
     }
 
@@ -5511,7 +5514,12 @@ fn build_crate_rows<'n, 'a, C: CrateTable<'n> + ?Sized>(
             Place::Fetched { .. } if reuse_locked => {
                 let read = match previous.and_then(|prev| prev.crate_by_key(key)) {
                     Some(CrateRow { grain: CrateGrain::Locked(read), .. }) => read,
-                    _ => Read { fact: locked_fact(key), digest: ABSENT.0 },
+                    Some(CrateRow { grain: CrateGrain::Toolchain | CrateGrain::Workspace(_), .. }) | None => {
+                        return Err(RunIdsError::Unplaced {
+                            krate: crates.name(at),
+                            why: "the previous locked digest disappeared during reuse",
+                        });
+                    }
                 };
                 facts.push(read);
                 CrateGrain::Locked(read)
@@ -5524,18 +5532,20 @@ fn build_crate_rows<'n, 'a, C: CrateTable<'n> + ?Sized>(
             }
             Place::Checkout => {
                 let scope = blaze_drive::key::crate_scope_name(&key);
-                let read = match (previous, reuse) {
-                    (Some(prev), Some(oracle)) if oracle.unchanged(scope) => match prev.crate_by_key(key) {
-                        Some(CrateRow { grain: CrateGrain::Workspace(read), .. }) => read,
-                        _ => answer.out(scope).map(|out| Read { fact: fact_of(scope), digest: out.0 }),
-                    },
-                    _ => {
-                        let read = answer.out(scope).map(|out| Read { fact: fact_of(scope), digest: out.0 });
-                        read.or_else(|| match previous?.crate_by_key(key)?.grain {
-                            CrateGrain::Workspace(read) => read,
-                            _ => None,
-                        })
+                let prior = || match previous?.crate_by_key(key)?.grain {
+                    CrateGrain::Workspace(read) => Some(read),
+                    CrateGrain::Toolchain | CrateGrain::Locked(_) => None,
+                };
+                let today = || answer.out(scope)
+                    .map(|out| out.map(|id| Read { fact: fact_of(scope), digest: id.0 }))
+                    .map_err(|why| RunIdsError::EngineAnswer { name: scope, why });
+                let read = if previous.is_some() && reuse.is_some_and(|oracle| oracle.unchanged(scope)) {
+                    match prior() {
+                        Some(read) => read,
+                        None => today()?,
                     }
+                } else {
+                    today()?.or_else(|| prior().flatten())
                 };
                 facts.extend(read);
                 CrateGrain::Workspace(read)
@@ -5647,20 +5657,18 @@ fn locked_digests<'n, 'a, C: CrateTable<'n> + ?Sized>(
                     let scope = blaze_drive::key::crate_scope_name(&crates.key(at));
                     let own_digest = match answer.checkout_dep_digest(scope, alloc)? {
                         Some(digest) => digest,
-                        None => match place {
-                            Place::Checkout => {
-                                return Err(RunIdsError::LockedReadsWorkspace {
-                                    krate: crates.name(requester),
-                                    dep: crates.name(at),
-                                });
-                            }
-                            _ => {
-                                return Err(RunIdsError::Unplaced {
-                                    krate: crates.name(at),
-                                    why: "a non-member checkout crate whose `CrateScope` inputs are not known today",
-                                });
-                            }
-                        },
+                        None if place == Place::Checkout => {
+                            return Err(RunIdsError::LockedReadsWorkspace {
+                                krate: crates.name(requester),
+                                dep: crates.name(at),
+                            });
+                        }
+                        None => {
+                            return Err(RunIdsError::Unplaced {
+                                krate: crates.name(at),
+                                why: "a non-member checkout crate whose `CrateScope` inputs are not known today",
+                            });
+                        }
                     };
                     if let Some(slot) = digests.get_mut(at) {
                         *slot = own_digest;
@@ -5725,7 +5733,8 @@ fn locked_digests<'n, 'a, C: CrateTable<'n> + ?Sized>(
                     }
                     h.finish().0
                 }
-                _ => ABSENT.0,
+                Place::Toolchain => toolchain.0,
+                Place::Unplaced { why } => return Err(RunIdsError::Unplaced { krate: crates.name(at), why }),
             };
             if let Some(slot) = digests.get_mut(at) {
                 *slot = digest;
@@ -5797,7 +5806,7 @@ impl BodyIds for RunIds<'_> {
     fn class(&self, item: ItemKey) -> CodeClass {
         match self.crate_of(item).map(|row| row.grain) {
             Some(CrateGrain::Toolchain) => CodeClass::Toolchain,
-            _ => CodeClass::Program,
+            Some(CrateGrain::Locked(_) | CrateGrain::Workspace(_)) | None => CodeClass::Program,
         }
     }
 }
@@ -5949,9 +5958,9 @@ mod delta_tests {
     }
 
     impl Today for SpyAnswer<'_> {
-        fn out(&self, name: Name) -> Option<ContentId> {
+        fn out(&self, name: Name) -> Result<Option<ContentId>, LastError> {
             self.out_reads.set(self.out_reads.get().saturating_add(1));
-            self.outs.iter().find(|(n, _)| *n == name).map(|(_, out)| *out)
+            Ok(self.outs.iter().find(|(n, _)| *n == name).map(|(_, out)| *out))
         }
         fn cell(&self, _name: Name, _cell: Cell) -> Option<ContentId> {
             None
@@ -6634,8 +6643,8 @@ mod delta_tests {
             digests: &'a [(Name, [u8; 32])],
         }
         impl Today for CoarseAnswer<'_> {
-            fn out(&self, _name: Name) -> Option<ContentId> {
-                None
+            fn out(&self, _name: Name) -> Result<Option<ContentId>, LastError> {
+                Ok(None)
             }
             fn cell(&self, _name: Name, _cell: Cell) -> Option<ContentId> {
                 None

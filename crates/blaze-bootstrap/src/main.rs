@@ -32,13 +32,13 @@ use blaze_bootstrap::error::{BootstrapError, fmt_msg};
 use blaze_bootstrap::front::{CompiledProgram, compile_reachable};
 use blaze_bootstrap::graph::{
     ExtraCrateEnvs, StageEnvTable, WorkspaceFs, bin_name_of, bootstrap_crates, build_ask, compute_cli_stage_envs,
-    format_closure, format_missing_packages, select_target_bin, topo_sort,
+    find_path_lock_id, format_closure, format_missing_packages, select_target_bin, topo_sort,
 };
 use blaze_bootstrap::guarded::Buffer;
 use blaze_bootstrap::scope::{crate_index_of_unit, resolve_workspace, verify_workspace_scopes};
 use blaze_bootstrap::target::TargetSpec;
 use blaze_manifest::layout::{Entry as LayoutEntry, Layout, Need, Pass as LayoutPass, Units};
-use blaze_manifest::lock::{Lock, LockSource};
+use blaze_manifest::lock::Lock;
 use blaze_own::{Alloc, Bump, DropWith, Heap, HeapArena, LinearGuard, cap};
 use blaze_pack::{PackView, SourceId};
 use blaze_scope::GuardedString;
@@ -192,12 +192,9 @@ fn drive<'a>(
     let mut member_ids = vec![false; lock.packages.len()];
 
     for m in ws.members.iter().chain(ws.path_packages.iter()) {
-        let Some(id) = lock
-            .named(m.name.as_str())
-            .find(|id| matches!(lock.package(*id).source, LockSource::Path))
-        else {
-            continue;
-        };
+        let id = find_path_lock_id(
+            lock, m.name.as_str(), m.version.as_ref().map(|v| v.as_str()), alloc,
+        )?;
         if member_ids[id.index()] {
             continue;
         }

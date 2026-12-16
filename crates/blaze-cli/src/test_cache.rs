@@ -5354,8 +5354,8 @@ mod tests {
         }
         struct CleanAns;
         impl Today for CleanAns {
-            fn out(&self, _name: Name) -> Option<ContentId> {
-                Some(ContentId([0x77; 32]))
+            fn out(&self, _name: Name) -> Result<Option<ContentId>, blaze_engine::last::LastError> {
+                Ok(Some(ContentId([0x77; 32])))
             }
             fn cell(&self, _name: Name, _cell: DriveCell) -> Option<ContentId> {
                 None
@@ -5636,7 +5636,9 @@ mod tests {
         }
         struct CleanAns;
         impl Today for CleanAns {
-            fn out(&self, _name: Name) -> Option<ContentId> { Some(ContentId([0x77; 32])) }
+            fn out(&self, _name: Name) -> Result<Option<ContentId>, blaze_engine::last::LastError> {
+                Ok(Some(ContentId([0x77; 32])))
+            }
             fn cell(&self, _name: Name, _cell: DriveCell) -> Option<ContentId> { None }
         }
         impl IdsAnswer for CleanAns {

@@ -1,8 +1,7 @@
 //! Zig-style demand-driven module/item pull and barrierless item-granular streaming pipeline
 //! (Track U66, Rules 14, 21, 23, 100, 102).
 //!
-//! Pure `#![blaze::sans_io]` core (zero IO, zero ambient heap, zero `as` casts, zero `#[allow]`,
-//! zero `_ =>` wildcards on own enums, zero `unwrap`/`panic!` in non-test code):
+//! Pure demand analysis and streaming with caller-provided allocation.
 //!
 //! 1. **[`LazyModuleGraph`] & [`analyze_outlined_modules`]:**
 //!    Starting from the entry root (`main` / selected bin / selected test), computes the minimal
@@ -33,7 +32,15 @@
 //!      as soon as any unit finishes `Names`, its `Heads` wake immediately in the shared LPT pool,
 //!      and as soon as its `Heads` finish, its reachable `Bodies` enter the LPT queue immediately.
 
+#![no_std]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
+#![register_tool(blaze)]
 #![blaze::sans_io]
+#![deny(blaze::sans_io_core)]
+#![deny(blaze::std_use)]
+#![deny(blaze::implicit_allocator)]
+#![deny(blaze::process_static)]
+#![forbid(unsafe_code)]
 
 use core::alloc::Allocator;
 use core::cmp::Ordering;
@@ -50,23 +57,23 @@ use bstd::mem::Frame;
 
 /// Dense crate index inside a [`LazyModuleGraph`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct CrateId(pub(crate) u32);
+pub struct CrateId(pub u32);
 
 /// Dense module/file index inside a [`LazyModuleGraph`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct ModuleId(pub(crate) u32);
+pub struct ModuleId(pub u32);
 
 /// Dense item/chunk index inside a [`LazyModuleGraph`] or [`StreamingCoordinator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct ItemId(pub(crate) u32);
+pub struct ItemId(pub u32);
 
 /// Dense or arbitrary work-unit identifier inside [`StreamingCoordinator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct WorkUnitId(pub(crate) u32);
+pub struct WorkUnitId(pub u32);
 
 /// Demand mode mirrored from `engine_check::CheckDemand` without coupling to checkout lifetimes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DemandMode {
+pub enum DemandMode {
     /// Full workspace check (`blaze check`, `blaze test`, `blaze ci`): pull 100% of modules/heads.
     AllWorkspace,
     /// Executable/entry demand pull (`blaze build`, `blaze run`): pull only transitive frontier.
@@ -75,7 +82,7 @@ pub(crate) enum DemandMode {
 
 /// Directed edge kind between two modules in [`LazyModuleGraph`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum EdgeKind {
+pub enum EdgeKind {
     /// Explicit `use foo::bar` or qualified path reference `foo::bar::baz()`.
     ExplicitUse,
     /// Glob import `use foo::*;` — fails closed on `to` and its transitive submodules/re-exports.
@@ -91,7 +98,7 @@ pub(crate) enum EdgeKind {
 
 /// Conservative fail-closed scope triggered by unresolved globs or macro calls inside a module.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FailClosedScope {
+pub enum FailClosedScope {
     /// Module can be demand-filtered normally.
     None,
     /// Pull all direct and transitive submodules of this module when this module is pulled.
@@ -114,7 +121,7 @@ impl FailClosedScope {
 
 /// Stage of an item/chunk-granular work unit in [`StreamingCoordinator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) enum StreamStage {
+pub enum StreamStage {
     Outline,
     Names,
     Heads,
@@ -123,7 +130,7 @@ pub(crate) enum StreamStage {
 
 impl StreamStage {
     #[inline]
-    pub(crate) const fn index(self) -> usize {
+    pub const fn index(self) -> usize {
         match self {
             StreamStage::Outline => 0,
             StreamStage::Names => 1,
@@ -145,62 +152,62 @@ impl StreamStage {
 
 /// Causal Rule-23 telemetry counters for Zig-style lazy demand pull.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct LazyDemandCounts {
+pub struct LazyDemandCounts {
     /// Number of modules pulled into the active demand frontier.
-    pub(crate) lazy_modules_pulled: u32,
+    pub lazy_modules_pulled: u32,
     /// Number of unreferenced non-entry modules skipped before `Stage::Heads`.
-    pub(crate) lazy_modules_skipped: u32,
+    pub lazy_modules_skipped: u32,
     /// Number of `Stage::Heads` `Kind::Signature` tasks skipped.
-    pub(crate) lazy_heads_skipped: u32,
+    pub lazy_heads_skipped: u32,
     /// Number of glob imports (`use foo::*;`) that triggered fail-closed module pulls.
-    pub(crate) fail_closed_globs: u32,
+    pub fail_closed_globs: u32,
     /// Number of macro calls/scopes that triggered fail-closed module pulls.
-    pub(crate) fail_closed_macros: u32,
+    pub fail_closed_macros: u32,
 }
 
 /// Module metadata row fed into [`LazyModuleGraph::build`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ModuleSpec {
-    pub(crate) crate_id: CrateId,
-    pub(crate) file_name: Name,
-    pub(crate) is_entry_file: bool,
-    pub(crate) has_soundness_root: bool,
-    pub(crate) has_foreign_implicit_impl: bool,
-    pub(crate) fail_closed: FailClosedScope,
-    pub(crate) head_count: u32,
+pub struct ModuleSpec {
+    pub crate_id: CrateId,
+    pub file_name: Name,
+    pub is_entry_file: bool,
+    pub has_soundness_root: bool,
+    pub has_foreign_implicit_impl: bool,
+    pub fail_closed: FailClosedScope,
+    pub head_count: u32,
 }
 
 /// Item metadata row fed into [`LazyModuleGraph::build`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ItemSpec {
-    pub(crate) item_id: ItemId,
-    pub(crate) module_id: ModuleId,
+pub struct ItemSpec {
+    pub item_id: ItemId,
+    pub module_id: ModuleId,
     #[cfg(test)]
-    pub(crate) head_name: Option<Name>,
-    pub(crate) is_entry_root: bool,
-    pub(crate) is_soundness_root: bool,
-    pub(crate) fail_closed_mod: bool,
+    pub head_name: Option<Name>,
+    pub is_entry_root: bool,
+    pub is_soundness_root: bool,
+    pub fail_closed_mod: bool,
 }
 
 /// Directed module edge row fed into [`LazyModuleGraph::build`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ModuleEdge {
-    pub(crate) from: ModuleId,
-    pub(crate) to: ModuleId,
-    pub(crate) kind: EdgeKind,
+pub struct ModuleEdge {
+    pub from: ModuleId,
+    pub to: ModuleId,
+    pub kind: EdgeKind,
 }
 
 /// Directed item dependency edge (`from` references/calls `to`) fed into [`LazyModuleGraph::build`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ItemEdge {
-    pub(crate) from: ItemId,
-    pub(crate) to: ItemId,
+pub struct ItemEdge {
+    pub from: ItemId,
+    pub to: ItemId,
 }
 
 /// Flat CSR representation of the workspace/dependency module + item demand graph.
 ///
 /// All adjacency lists live in flat CSR arrays (zero nested `Vec<Vec<_>>`, Rules 11 & 95).
-pub(crate) struct LazyModuleGraph<A: Allocator> {
+pub struct LazyModuleGraph<A: Allocator> {
     modules: Vec<ModuleSpec, A>,
     items: Vec<ItemSpec, A>,
     /// CSR offsets for forward module edges (`from -> (to, kind)`).
@@ -225,28 +232,28 @@ pub(crate) struct LazyModuleGraph<A: Allocator> {
 }
 
 /// Output of [`LazyModuleGraph::solve`], allocated in the caller's scratch [`Frame`].
-pub(crate) struct DemandPlan<'f> {
+pub struct DemandPlan<'f> {
     /// Indexed by `module_id.0`: `true` iff module is in the pulled demand frontier.
     #[cfg(test)]
-    pub(crate) pulled_modules: Vec<bool, &'f Frame>,
+    pub pulled_modules: Vec<bool, &'f Frame>,
     /// Indexed by `item_id.0`: `true` iff item is reachable from entry + soundness roots.
     #[cfg(test)]
-    pub(crate) pulled_items: Vec<bool, &'f Frame>,
+    pub pulled_items: Vec<bool, &'f Frame>,
     /// Sorted, deduplicated `Name`s of pulled module files.
     #[cfg(test)]
-    pub(crate) pulled_module_files: Vec<Name, &'f Frame>,
+    pub pulled_module_files: Vec<Name, &'f Frame>,
     /// Sorted, deduplicated `Name`s of skipped non-entry module files.
-    pub(crate) skipped_module_files: Vec<Name, &'f Frame>,
+    pub skipped_module_files: Vec<Name, &'f Frame>,
     /// Sorted, deduplicated `Kind::Signature` head `Name`s for pulled items (partition-invariant!).
     #[cfg(test)]
-    pub(crate) pulled_head_names: Vec<Name, &'f Frame>,
+    pub pulled_head_names: Vec<Name, &'f Frame>,
     /// Exact Rule-23 causal counters.
-    pub(crate) counts: LazyDemandCounts,
+    pub counts: LazyDemandCounts,
 }
 
 impl<A: Allocator + Copy> LazyModuleGraph<A> {
     /// Builds a flat CSR [`LazyModuleGraph`] in `O(M + I + E_mod + E_item)`.
-    pub(crate) fn build(
+    pub fn build(
         modules_in: &[ModuleSpec],
         items_in: &[ItemSpec],
         mod_edges_in: &[ModuleEdge],
@@ -417,7 +424,7 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
     }
 
     /// Solves the minimal transitive demand frontier under `demand`.
-    pub(crate) fn solve<'f>(&self, demand: DemandMode, frame: &'f Frame) -> DemandPlan<'f> {
+    pub fn solve<'f>(&self, demand: DemandMode, frame: &'f Frame) -> DemandPlan<'f> {
         let mod_count = self.modules.len();
         let item_count = self.items.len();
 
@@ -728,7 +735,7 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
     /// Computes the exact reverse dependency cone `Cone_G(Δ)` for edited items in
     /// `O(|Cone_G(Δ)|)` time — strictly independent of `|C|` and `|F|`.
     #[cfg(test)]
-    pub(crate) fn incremental_cone<'f>(&self, edited: &[ItemId], frame: &'f Frame) -> Vec<ItemId, &'f Frame> {
+    pub fn incremental_cone<'f>(&self, edited: &[ItemId], frame: &'f Frame) -> Vec<ItemId, &'f Frame> {
         let item_count = self.items.len();
         let mut id_to_slot: Vec<(u32, usize), &'f Frame> = Vec::with_capacity_in(item_count, frame);
         for (slot, item) in self.items.iter().enumerate() {
@@ -773,7 +780,7 @@ impl<A: Allocator + Copy> LazyModuleGraph<A> {
 /// `(name, phase, source, file)` — and therefore its store key — **100% byte-for-byte identical**
 /// (Rule 21).
 #[cfg(test)]
-pub(crate) fn filter_planned_by_demand<'f>(
+pub fn filter_planned_by_demand<'f>(
     plan: &DemandPlan<'_>,
     planned: &[Planned],
     frame: &'f Frame,
@@ -797,21 +804,21 @@ pub(crate) fn filter_planned_by_demand<'f>(
 // ================================================================================================
 
 /// One outlined checkout file handed into [`analyze_outlined_modules`].
-pub(crate) struct OutlinedModuleInput<'a> {
-    pub(crate) file_name: Name,
-    pub(crate) path: &'a str,
-    pub(crate) crate_id: CrateId,
-    pub(crate) crate_name: &'a str,
+pub struct OutlinedModuleInput<'a> {
+    pub file_name: Name,
+    pub path: &'a str,
+    pub crate_id: CrateId,
+    pub crate_name: &'a str,
     /// Additional Rust dependency alias names referencing this crate (e.g. `bstd` for `blaze-std`,
     /// from `CrateList::deps_named`).
-    pub(crate) crate_aliases: &'a [&'a str],
-    pub(crate) is_entry_file: bool,
-    pub(crate) is_crate_root: bool,
-    pub(crate) view: FileItemsView<'a>,
+    pub crate_aliases: &'a [&'a str],
+    pub is_entry_file: bool,
+    pub is_crate_root: bool,
+    pub view: FileItemsView<'a>,
     /// Direct child `FileItems` `Name`s listed by this file's outline (`Locate::File`).
-    pub(crate) child_files: &'a [Name],
+    pub child_files: &'a [Name],
     /// Count of `Kind::Signature` parts emitted by this file's outline.
-    pub(crate) sig_count: u32,
+    pub sig_count: u32,
 }
 
 /// Pure `#![blaze::sans_io]` source-level Zig-style demand pull over outlined checkout files,
@@ -822,7 +829,7 @@ pub(crate) struct OutlinedModuleInput<'a> {
 /// 2. Unpulled files whose `FileItemsView` header reports a non-`Doc`/non-`Cfg` attribute or an
 ///    `ItemKind::Impl` (to verify soundness roots / custom attributes / foreign-type trait impls
 ///    without ever scanning function bodies!).
-pub(crate) fn analyze_outlined_modules<'a, 'f, F>(
+pub fn analyze_outlined_modules<'a, 'f, F>(
     files: &[OutlinedModuleInput<'a>],
     entry_items: &[&str],
     demand: DemandMode,
@@ -1013,10 +1020,7 @@ where
                 }
                 if !has_soundness_root && !has_foreign_implicit_impl && item.kind() == ItemKind::Impl
                 {
-                    let sig = item
-                        .checked_in_file(item.signature)
-                        .and_then(|r| r.get(text))
-                        .unwrap_or("");
+                    let sig = item.checked_in_file(item.signature)?.get(text)?;
                     if impl_header_needs_eager_pull(sig, &local_types, frame) {
                         has_foreign_implicit_impl = true;
                     }
@@ -1637,19 +1641,19 @@ fn pull_glob_targets<'a, 'f>(
 
 /// One schedulable item/chunk-granular work unit in [`StreamingCoordinator`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct WorkUnit {
-    pub(crate) id: WorkUnitId,
-    pub(crate) stage: StreamStage,
-    pub(crate) item_id: ItemId,
+pub struct WorkUnit {
+    pub id: WorkUnitId,
+    pub stage: StreamStage,
+    pub item_id: ItemId,
     /// Predicted work weight (bytes / microseconds) for LPT heaviest-first dispatch.
-    pub(crate) weight: u32,
+    pub weight: u32,
 }
 
 /// Directed producer -> consumer edge (`from` must finish before `to` enters the ready queue).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct WorkEdge {
-    pub(crate) from: WorkUnitId,
-    pub(crate) to: WorkUnitId,
+pub struct WorkEdge {
+    pub from: WorkUnitId,
+    pub to: WorkUnitId,
 }
 
 /// Lifecycle status of a work unit inside [`StreamingCoordinator`].
@@ -1663,25 +1667,25 @@ enum UnitStatus {
 
 /// Error returned by [`StreamingCoordinator::new`] if the dependency graph contains a cycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct CycleError;
+pub struct CycleError;
 
 /// Exact telemetry captured by [`StreamingCoordinator`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct StreamingMetrics {
-    pub(crate) sum_stage_cpu_ns: [u64; 4],
-    pub(crate) stage_first_start_ns: [Option<u64>; 4],
-    pub(crate) stage_last_end_ns: [u64; 4],
-    pub(crate) wall_ns: u64,
+pub struct StreamingMetrics {
+    pub sum_stage_cpu_ns: [u64; 4],
+    pub stage_first_start_ns: [Option<u64>; 4],
+    pub stage_last_end_ns: [u64; 4],
+    pub wall_ns: u64,
     /// Number of times a downstream `Heads` or `Bodies` unit started while an earlier-stage
     /// (`Outline`/`Names`/`Heads`) unit was still `Pending`, `Ready`, or `InFlight`.
-    pub(crate) overlap_events: u32,
+    pub overlap_events: u32,
 }
 
 impl StreamingMetrics {
     /// True cross-stage wall overlap ratio in milli-units:
     /// `sum(stage_wall_span_ns) / total_wall_ns` (`> 1_000` strictly proves stages overlapped in
     /// wall time, independent of single-phase multi-core speedup!).
-    pub(crate) fn stage_overlap_ratio_milli(self) -> u64 {
+    pub fn stage_overlap_ratio_milli(self) -> u64 {
         let mut sum_stage_wall = 0u64;
         for si in 0..4 {
             if let Some(start) = self.stage_first_start_ns[si] {
@@ -1695,7 +1699,7 @@ impl StreamingMetrics {
 
 /// Barrierless, item/chunk-granular Kahn forward-wake + LPT heaviest-first streaming scheduler
 /// (Rule 100: `Max(critical_path)`, never `Sum(phases)`; Partition-Invariance Law).
-pub(crate) struct StreamingCoordinator<A: Allocator> {
+pub struct StreamingCoordinator<A: Allocator> {
     units: Vec<WorkUnit, A>,
     /// Sorted `(WorkUnitId.0, slot_idx)` lookup so arbitrary/permuted `WorkUnitId`s resolve safely.
     id_to_slot: Vec<(u32, u32), A>,
@@ -1714,7 +1718,7 @@ pub(crate) struct StreamingCoordinator<A: Allocator> {
 impl<A: Allocator + Copy> StreamingCoordinator<A> {
     /// Constructs a barrierless [`StreamingCoordinator`] in `O(V log V + E)`, mapping arbitrary
     /// [`WorkUnitId`]s cleanly and computing bottom-up critical-path heights for LPT dispatch.
-    pub(crate) fn new(
+    pub fn new(
         units_in: &[WorkUnit],
         edges_in: &[WorkEdge],
         alloc: A,
@@ -1846,28 +1850,28 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
 
     /// Critical-path span `T_∞(G)` (maximum critical height across all units).
     #[cfg(test)]
-    pub(crate) fn critical_path_span(&self) -> u64 {
+    pub fn critical_path_span(&self) -> u64 {
         self.critical_height.iter().copied().fold(0u64, u64::max)
     }
 
     /// Whether every scheduled work unit has completed.
     #[cfg(test)]
     #[inline]
-    pub(crate) fn is_done(&self) -> bool {
+    pub fn is_done(&self) -> bool {
         self.unfinished_by_stage == [0; 4]
     }
 
     /// Returns the unit metadata for `id`.
     #[cfg(test)]
     #[inline]
-    pub(crate) fn unit(&self, id: WorkUnitId) -> Option<&WorkUnit> {
+    pub fn unit(&self, id: WorkUnitId) -> Option<&WorkUnit> {
         self.slot_of(id).and_then(|slot| self.units.get(slot))
     }
 
     /// Pops the highest-priority ready unit (LPT heaviest-first critical height) and marks it
     /// `InFlight` at `now_ns`, skipping any slot already marked `InFlight`/`Done`.
     #[cfg(test)]
-    pub(crate) fn pop_next(&mut self, now_ns: u64) -> Option<WorkUnitId> {
+    pub fn pop_next(&mut self, now_ns: u64) -> Option<WorkUnitId> {
         while let Some(slot_u32) = self.heap_pop() {
             let slot = usize::try_from(slot_u32).unwrap_or(usize::MAX);
             if slot < self.units.len() && self.statuses[slot] == UnitStatus::Ready {
@@ -1880,7 +1884,7 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
 
     /// Marks an externally dispatched work unit `InFlight` at `now_ns` (used by
     /// [`LiveStreamingSession`] when `engine_check::one_phase` dispatches a batch).
-    pub(crate) fn mark_in_flight(&mut self, id: WorkUnitId, now_ns: u64) {
+    pub fn mark_in_flight(&mut self, id: WorkUnitId, now_ns: u64) {
         let Some(slot) = self.slot_of(id) else { return };
         if matches!(self.statuses[slot], UnitStatus::Pending | UnitStatus::Ready) {
             self.mark_slot_in_flight(slot, now_ns);
@@ -1918,7 +1922,7 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
     /// Marks `id` complete with `cpu_ns` work at wall timestamp `now_ns`, immediately waking all
     /// newly ready downstream consumers (`Names -> Heads`, `Heads -> Bodies`) into the shared LPT
     /// ready heap (zero global phase barrier!).
-    pub(crate) fn complete<B: Allocator>(
+    pub fn complete<B: Allocator>(
         &mut self,
         id: WorkUnitId,
         cpu_ns: u64,
@@ -1960,12 +1964,12 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
     }
 
     /// Snapshot of exact streaming telemetry.
-    pub(crate) fn metrics(&self) -> StreamingMetrics {
+    pub fn metrics(&self) -> StreamingMetrics {
         self.metrics
     }
 
     /// Total CPU time across all four stages (`sum_phase_cpu_ns`).
-    pub(crate) fn sum_phase_cpu_ns(&self) -> u64 {
+    pub fn sum_phase_cpu_ns(&self) -> u64 {
         self.metrics.sum_stage_cpu_ns[0]
             .saturating_add(self.metrics.sum_stage_cpu_ns[1])
             .saturating_add(self.metrics.sum_stage_cpu_ns[2])
@@ -2040,11 +2044,18 @@ impl<A: Allocator + Copy> StreamingCoordinator<A> {
     }
 }
 
+/// A plan must fit the work-unit ID space and form an acyclic graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LivePlanError {
+    TooManyUnits,
+    Cycle(CycleError),
+}
+
 /// Live production streaming coordinator session driven directly by `engine_check::drive` /
 /// `one_phase` (Rule 102: wires [`StreamingCoordinator`] into production with zero bytes added to
 /// `Drive`).
-pub(crate) struct LiveStreamingSession<A: Allocator> {
-    coord: Option<StreamingCoordinator<A>>,
+pub struct LiveStreamingSession<A: Allocator> {
+    coord: StreamingCoordinator<A>,
     /// Sorted `(Name, WorkUnitId)` lookup for active planned `Names`/`Heads`/`Bodies` tasks.
     name_to_unit: Vec<(Name, WorkUnitId), A>,
     woken_scratch: Vec<WorkUnitId, A>,
@@ -2054,7 +2065,7 @@ pub(crate) struct LiveStreamingSession<A: Allocator> {
 
 impl<A: Allocator + Copy> LiveStreamingSession<A> {
     /// Builds a live item-granular [`StreamingCoordinator`] over `planned` tasks in `alloc`.
-    pub(crate) fn from_planned(planned: &[Planned], alloc: A) -> LiveStreamingSession<A> {
+    pub fn from_planned(planned: &[Planned], alloc: A) -> Result<Self, LivePlanError> {
         let mut units: Vec<WorkUnit, A> = Vec::new_in(alloc);
         let mut name_to_unit: Vec<(Name, WorkUnitId), A> = Vec::new_in(alloc);
         let mut file_heads: Vec<(Name, WorkUnitId), A> = Vec::new_in(alloc);
@@ -2068,7 +2079,7 @@ impl<A: Allocator + Copy> LiveStreamingSession<A> {
                 Stage::Bodies => StreamStage::Bodies,
                 Stage::Units | Stage::Scripts | Stage::Lints => continue,
             };
-            let Ok(id_u32) = u32::try_from(units.len()) else { break };
+            let id_u32 = u32::try_from(units.len()).map_err(|_| LivePlanError::TooManyUnits)?;
             let uid = WorkUnitId(id_u32);
             units.push(WorkUnit {
                 id: uid,
@@ -2096,18 +2107,19 @@ impl<A: Allocator + Copy> LiveStreamingSession<A> {
             }
         }
 
-        let coord = StreamingCoordinator::new(units.as_slice(), edges.as_slice(), alloc).ok();
-        LiveStreamingSession {
+        let coord = StreamingCoordinator::new(units.as_slice(), edges.as_slice(), alloc)
+            .map_err(LivePlanError::Cycle)?;
+        Ok(Self {
             coord,
             name_to_unit,
             woken_scratch: Vec::new_in(alloc),
             heads_while_names_pending: 0,
             bodies_while_upstream_pending: 0,
-        }
+        })
     }
 
     /// Records the dispatch of a stage wave (`one_phase` before `run_stage`).
-    pub(crate) fn note_wave_began(
+    pub fn note_wave_began(
         &mut self,
         stage: Stage,
         entered: &[Task],
@@ -2131,25 +2143,20 @@ impl<A: Allocator + Copy> LiveStreamingSession<A> {
             | Stage::Bodies
             | Stage::Lints => {}
         }
-        if let Some(coord) = self.coord.as_mut() {
-            for task in entered.iter() {
-                if let Ok(pos) = self
-                    .name_to_unit
-                    .binary_search_by_key(&task.planned.name, |&(n, _)| n)
-                {
-                    coord.mark_in_flight(self.name_to_unit[pos].1, now_ns);
-                }
+        for task in entered.iter() {
+            if let Ok(pos) = self
+                .name_to_unit
+                .binary_search_by_key(&task.planned.name, |&(n, _)| n)
+            {
+                self.coord.mark_in_flight(self.name_to_unit[pos].1, now_ns);
             }
         }
     }
 
     /// Records the completion of a stage wave (`one_phase` after `run_stage`), waking downstream
     /// `Heads`/`Bodies` units in [`StreamingCoordinator`].
-    pub(crate) fn note_wave_ended(&mut self, entered: &[Task], cpu_ns: u64, now_ns: u64) {
-        let Some(coord) = self.coord.as_mut() else {
-            return;
-        };
-        let count = u64::try_from(entered.len()).unwrap_or(1).max(1);
+    pub fn note_wave_ended(&mut self, entered: &[Task], cpu_ns: u64, now_ns: u64) {
+        let count = u64::try_from(entered.len()).unwrap_or(u64::MAX).max(1);
         let per_task_cpu = cpu_ns / count;
         self.woken_scratch.clear();
         for task in entered.iter() {
@@ -2158,7 +2165,7 @@ impl<A: Allocator + Copy> LiveStreamingSession<A> {
                 .binary_search_by_key(&task.planned.name, |&(n, _)| n)
             {
                 let uid = self.name_to_unit[pos].1;
-                coord.complete(uid, per_task_cpu, now_ns, &mut self.woken_scratch);
+                self.coord.complete(uid, per_task_cpu, now_ns, &mut self.woken_scratch);
             }
         }
     }
@@ -2166,30 +2173,28 @@ impl<A: Allocator + Copy> LiveStreamingSession<A> {
     /// Total overlapped waves (`Heads` while `Names` pending + `Bodies` while `Names`/`Heads`
     /// pending), combined with coordinator-observed item-level cross-stage overlap events.
     #[inline]
-    pub(crate) fn total_overlap_waves(&self) -> u32 {
+    pub fn total_overlap_waves(&self) -> u32 {
         let waves = self
             .heads_while_names_pending
             .saturating_add(self.bodies_while_upstream_pending);
-        let item_overlaps = self.coord.as_ref().map_or(0, |c| c.metrics().overlap_events);
+        let item_overlaps = self.coord.metrics().overlap_events;
         waves.max(u32::from(item_overlaps > 0))
     }
 
     /// Stage-level cross-stage wall overlap ratio in milli-units from [`StreamingCoordinator`].
-    pub(crate) fn stage_overlap_ratio_milli(&self) -> u64 {
-        self.coord
-            .as_ref()
-            .map_or(0, |c| c.metrics().stage_overlap_ratio_milli())
+    pub fn stage_overlap_ratio_milli(&self) -> u64 {
+        self.coord.metrics().stage_overlap_ratio_milli()
     }
 
     /// Total phase CPU nanoseconds recorded across all completed units in [`StreamingCoordinator`].
-    pub(crate) fn recorded_cpu_ns(&self) -> u64 {
-        self.coord.as_ref().map_or(0, StreamingCoordinator::sum_phase_cpu_ns)
+    pub fn recorded_cpu_ns(&self) -> u64 {
+        self.coord.sum_phase_cpu_ns()
     }
 }
 
 /// Fixed-point milli-units of `sum_phase_cpu_ns / wall_ns` (`1_000` == `1.000x`).
 #[inline]
-pub(crate) fn pipeline_overlap_ratio_milli(sum_phase_cpu_ns: u64, wall_ns: u64) -> u64 {
+pub fn pipeline_overlap_ratio_milli(sum_phase_cpu_ns: u64, wall_ns: u64) -> u64 {
     if wall_ns == 0 {
         return 0;
     }
@@ -2200,7 +2205,7 @@ pub(crate) fn pipeline_overlap_ratio_milli(sum_phase_cpu_ns: u64, wall_ns: u64) 
 
 /// Formats the crisp `.blaze/profile.txt` line for Zig-style lazy demand pull and streaming
 /// overlap telemetry.
-pub(crate) fn format_profile_line(
+pub fn format_profile_line(
     counts: LazyDemandCounts,
     ratio_milli: u64,
     stage_overlap_milli: u64,
@@ -2528,7 +2533,7 @@ fn meta_item_requires_eager_pull(item: &[(TokenKind, &str)]) -> bool {
     true
 }
 
-pub(crate) fn attr_requires_eager_pull(attr_text: &str, frame: &Frame) -> bool {
+pub fn attr_requires_eager_pull(attr_text: &str, frame: &Frame) -> bool {
     let tokens = tokenize_non_ws(attr_text, frame);
     let inner = attr_inner_tokens(tokens.as_slice());
     meta_list_requires_eager_pull(inner)

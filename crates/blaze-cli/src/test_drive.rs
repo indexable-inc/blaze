@@ -6598,8 +6598,8 @@ mod zero_spawn_tests {
     }
 
     impl Today for CleanBody {
-        fn out(&self, _name: Name) -> Option<ContentId> {
-            Some(ContentId([0x77; 32]))
+        fn out(&self, _name: Name) -> Result<Option<ContentId>, blaze_engine::last::LastError> {
+            Ok(Some(ContentId([0x77; 32])))
         }
         fn cell(&self, _name: Name, _cell: DriveCell) -> Option<ContentId> {
             None
@@ -8048,7 +8048,9 @@ mod process_per_test_tests {
             }
             struct EmptyAns;
             impl crate::run_ids::Today for EmptyAns {
-                fn out(&self, _: blaze_drive::Name) -> Option<ContentId> { None }
+                fn out(&self, _: blaze_drive::Name) -> Result<Option<ContentId>, blaze_engine::last::LastError> {
+                    Ok(None)
+                }
                 fn cell(&self, _: blaze_drive::Name, _: blaze_drive::Cell) -> Option<ContentId> { None }
             }
             impl crate::run_ids::Answer for EmptyAns {

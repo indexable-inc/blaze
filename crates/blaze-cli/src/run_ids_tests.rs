@@ -402,8 +402,8 @@ fn a_locked_crate_on_a_workspace_crate_is_keyed_and_moves_with_it() {
         entries: [(Name, Option<[u8; 32]>); 2],
     }
     impl Today for ScopeDigests {
-        fn out(&self, _name: Name) -> Option<ContentId> {
-            None
+        fn out(&self, _name: Name) -> Result<Option<ContentId>, LastError> {
+            Ok(None)
         }
         fn cell(&self, _name: Name, _cell: Cell) -> Option<ContentId> {
             None
@@ -528,8 +528,8 @@ fn a_locked_crate_on_a_checkout_dep_is_keyed_and_moves_with_it() {
         digest: Option<[u8; 32]>,
     }
     impl Today for DepAnswer {
-        fn out(&self, _name: Name) -> Option<ContentId> {
-            None
+        fn out(&self, _name: Name) -> Result<Option<ContentId>, LastError> {
+            Ok(None)
         }
         fn cell(&self, _name: Name, _cell: Cell) -> Option<ContentId> {
             None
@@ -786,8 +786,8 @@ struct Covered {
 struct Held(std::vec::Vec<(Name, std::vec::Vec<blaze_drive::Part>, Option<Covered>)>);
 
 impl Today for Held {
-    fn out(&self, _name: Name) -> Option<ContentId> {
-        None
+    fn out(&self, _name: Name) -> Result<Option<ContentId>, LastError> {
+        Ok(None)
     }
     fn cell(&self, _name: Name, _cell: Cell) -> Option<ContentId> {
         None
@@ -841,7 +841,7 @@ fn looked_key(tool: Tool, check: Name, text: ContentId, file: Name, graph: Conte
 struct Looked<'t>(SortedToday<'t>);
 
 impl Today for Looked<'_> {
-    fn out(&self, name: Name) -> Option<ContentId> {
+    fn out(&self, name: Name) -> Result<Option<ContentId>, LastError> {
         self.0.out(name)
     }
     fn cell(&self, name: Name, cell: Cell) -> Option<ContentId> {
@@ -869,7 +869,8 @@ impl Answer for Looked<'_> {
         out.clear();
         let Some((text, file)) = known else { return Ok(None) };
         let (graph, owners) = (Name::unit_graph(), blaze_drive::key::owners_of(file));
-        let (key, checked) = match (self.0.out(graph), self.0.out(owners)) {
+        let lookup = |name| self.0.out(name).map_err(|why| RunIdsError::EngineAnswer { name, why });
+        let (key, checked) = match (lookup(graph)?, lookup(owners)?) {
             (Some(g), Some(o)) => (looked_key(tool, check, text, file, g, o), Checked::Absent(Missing::NoRecord)),
             (None, _) => (ABSENT, Checked::Absent(Missing::NotToday { name: graph })),
             (Some(_), None) => (ABSENT, Checked::Absent(Missing::NotToday { name: owners })),
@@ -1010,7 +1011,7 @@ struct Skipping {
 }
 
 impl Today for Skipping {
-    fn out(&self, name: Name) -> Option<ContentId> {
+    fn out(&self, name: Name) -> Result<Option<ContentId>, LastError> {
         self.held.out(name)
     }
     fn cell(&self, name: Name, cell: Cell) -> Option<ContentId> {
@@ -1268,8 +1269,8 @@ fn member_body(byte: u8, low: u64) -> WorkspaceBody {
 struct Cleanly;
 
 impl Today for Cleanly {
-    fn out(&self, _name: Name) -> Option<ContentId> {
-        None
+    fn out(&self, _name: Name) -> Result<Option<ContentId>, LastError> {
+        Ok(None)
     }
     fn cell(&self, _name: Name, _cell: Cell) -> Option<ContentId> {
         None
@@ -1458,8 +1459,8 @@ struct HeadFacts {
 }
 
 impl Today for HeadFacts {
-    fn out(&self, _name: Name) -> Option<ContentId> {
-        None
+    fn out(&self, _name: Name) -> Result<Option<ContentId>, LastError> {
+        Ok(None)
     }
     fn cell(&self, _name: Name, _cell: Cell) -> Option<ContentId> {
         None
@@ -1797,7 +1798,7 @@ struct BigCrateAnswer {
     lib_rs: Name,
     pkg: Name,
     checks: std::vec::Vec<(Name, ItemKey, ContentId, Checked)>,
-    scope_out: ContentId,
+    scope_out: Result<Option<ContentId>, LastError>,
     body_reads: core::cell::Cell<usize>,
 }
 
@@ -1812,7 +1813,7 @@ impl BigCrateAnswer {
             let key = ContentId::of("big crate key", &(i as u64).to_le_bytes());
             checks.push((chk, it, key, Checked::Clean));
         }
-        Self { pkg, lib_rs, checks, scope_out: ContentId([0xaa; 32]), body_reads: core::cell::Cell::new(0) }
+        Self { pkg, lib_rs, checks, scope_out: Ok(Some(ContentId([0xaa; 32]))), body_reads: core::cell::Cell::new(0) }
     }
 
     fn edges(&self) -> std::vec::Vec<Edge> {
@@ -1845,8 +1846,12 @@ impl BigCrateAnswer {
 }
 
 impl Today for BigCrateAnswer {
-    fn out(&self, name: Name) -> Option<ContentId> {
-        (name == blaze_drive::key::crate_scope_name(&CrateItemKey(ContentId([APP; 32])))).then_some(self.scope_out)
+    fn out(&self, name: Name) -> Result<Option<ContentId>, LastError> {
+        if name == blaze_drive::key::crate_scope_name(&CrateItemKey(ContentId([APP; 32]))) {
+            self.scope_out
+        } else {
+            Ok(None)
+        }
     }
     fn cell(&self, _name: Name, _cell: Cell) -> Option<ContentId> {
         None
@@ -1895,6 +1900,28 @@ impl Answer for BigCrateAnswer {
     fn skipped(&self, _file: Name) -> bool {
         false
     }
+}
+
+#[test]
+fn refused_workspace_out_cannot_reuse_a_previous_digest() {
+    let io = Io::simulated(SimWorld::new(71, Limits::USUAL));
+    let cx = io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("root cx");
+    let crates = table([1; 32]);
+    let tools = tools();
+    let tc = ToolchainId([7; 32]);
+    let scope = blaze_drive::key::crate_scope_name(&CrateItemKey(ContentId([APP; 32])));
+    let mut answer = BigCrateAnswer::new(0);
+    let previous = bstd::test::expect_ok(RunIds::new(
+        &cx, tc, &crates, &tools, &[], &[], &mut answer, None, Most::USUAL, blaze_own::testing::bump(),
+    ));
+    assert_eq!(previous.today_row(&fact_of(scope)).map(|read| read.digest), Some([0xaa; 32]));
+
+    let refusal = LastError::Stage { found: 255 };
+    answer.scope_out = Err(refusal);
+    let result = RunIds::new(
+        &cx, tc, &crates, &tools, &[], &[], &mut answer, Some(&previous), Most::USUAL, blaze_own::testing::bump(),
+    );
+    assert!(matches!(result, Err(RunIdsError::EngineAnswer { name, why }) if name == scope && why == refusal));
 }
 
 /// CRITICAL INVARIANT (Rule 60): a single large workspace crate (512 bodies in ONE crate `APP`)
