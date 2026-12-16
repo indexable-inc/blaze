@@ -1487,10 +1487,64 @@ struct ResolvedCallEntry {
     pure_override: bool,
 }
 
+/// Sysroot identities for the effect walk, computed once per root.
+#[derive(Clone, Copy)]
+struct EffectCrates {
+    core: Option<[u8; 8]>,
+    alloc: Option<[u8; 8]>,
+    std: Option<[u8; 8]>,
+}
+
+impl EffectCrates {
+    fn of<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>) -> Self {
+        if let Some(names) = r.names.solved() {
+            let sysroot = names.graph().sysroot();
+            let prefix = |id: blaze_scope::graph::CrateId| {
+                names.crates().get(id.index()).map(|krate| krate.key.prefix())
+            };
+            return Self {
+                core: sysroot.core.and_then(prefix),
+                alloc: sysroot.alloc.and_then(prefix),
+                std: sysroot.std.and_then(prefix),
+            };
+        }
+        // Records lack graph slots. A program can supply lang items of its own,
+        // so require the indexed lang item at its library definition site.
+        let prefix = |lang: &str, module: &str, name: &str| {
+            let lib = r.index.lang(lang)?;
+            let home = r.names.home_of(lib)?;
+            (r.names.name_of(lib)? == name && r.names.module_path(home)? == module)
+                .then_some(lib.crate_prefix())
+        };
+        Self {
+            core: prefix("unsafe_cell", "core::cell", "UnsafeCell"),
+            alloc: prefix("owned_box", "alloc::boxed", "Box"),
+            std: prefix("termination", "std::process", "Termination"),
+        }
+    }
+
+    fn contains(self, lib: LibKey) -> bool {
+        let prefix = Some(lib.crate_prefix());
+        prefix == self.core || prefix == self.alloc || prefix == self.std
+    }
+
+    fn allocator_shim(self, lib: LibKey, name: &str) -> Option<blaze_effects::EffectSet> {
+        use blaze_effects::EffectSet;
+        if !self.contains(lib) {
+            return None;
+        }
+        match name {
+            "__rust_alloc" | "__rust_alloc_zeroed" | "__rust_realloc" | "__rust_dealloc" => Some(EffectSet::ALLOC),
+            "__rust_alloc_error_handler" => Some(EffectSet::PANIC),
+            "__rust_no_alloc_shim_is_unstable_v2" => Some(EffectSet::PURE),
+            _ => None,
+        }
+    }
+}
+
 struct ProjectEffectProvider<'p, 'r, 'n, S: NamesSource<'n>> {
     r: &'p Records<'r, 'n, S>,
-    core_prefix: Option<[u8; 8]>,
-    alloc_prefix: Option<[u8; 8]>,
+    crates: EffectCrates,
     unsafe_cell: Option<blaze_typeck::ItemKey>,
     owned_box: Option<blaze_typeck::ItemKey>,
     non_null: Option<blaze_typeck::ItemKey>,
@@ -1511,63 +1565,26 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, S> {
         if blaze_build::synthetic_item::is_synthetic_item_key(key) {
             return None;
         }
-        if let Some(lib) = self.r.keys.library_in(self.r.names, key)
-            && let Some(name) = self.r.names.name_of(lib)
-        {
-            match name {
-                "__rust_alloc" | "__rust_alloc_zeroed" | "__rust_realloc" | "__rust_dealloc" => {
-                    return Some(blaze_effects::EffectSet::ALLOC);
-                }
-                "__rust_alloc_error_handler" => return Some(blaze_effects::EffectSet::PANIC),
-                "__rust_no_alloc_shim_is_unstable_v2" => return Some(blaze_effects::EffectSet::PURE),
-                "alloc" | "alloc_zeroed" | "realloc" | "dealloc"
-                    if Some(lib.crate_prefix()) == self.alloc_prefix =>
-                {
-                    let shown = super::item_shown::ItemShown::of(self.r.names, self.r.keys, key);
-                    if matches!(
-                        shown.path(),
-                        Some(
-                            "alloc::alloc::alloc"
-                                | "alloc::alloc::alloc_zeroed"
-                                | "alloc::alloc::realloc"
-                                | "alloc::alloc::dealloc"
-                        )
-                    ) {
-                        return Some(blaze_effects::EffectSet::ALLOC);
-                    }
-                }
-                "handle_alloc_error" if Some(lib.crate_prefix()) == self.alloc_prefix => {
-                    let shown = super::item_shown::ItemShown::of(self.r.names, self.r.keys, key);
-                    if shown.path() == Some("alloc::alloc::handle_alloc_error") {
-                        return Some(blaze_effects::EffectSet::PANIC);
-                    }
-                }
-                _ => {}
-            }
+        // Methods (including erased Alloc handles) use their actual impl contracts.
+        let lib = self.r.keys.library_in(self.r.names, key)?;
+        let name = self.r.names.name_of(lib)?;
+        if !matches!(name, "alloc" | "alloc_zeroed" | "realloc" | "dealloc" | "handle_alloc_error") {
+            return self.crates.allocator_shim(lib, name);
         }
-        // `blaze_own::alloc_ref::Alloc<'_>` is a type-erased `core::alloc::Allocator` handle whose
-        // methods dispatch through raw vtable fn pointers; their contract is `EffectSet::ALLOC`
-        // (same as an opaque `A: Allocator` bound).
-        if let Some(super::keys::Origin::Member { container, kind: MemberKind::Fn, name }) =
-            self.r.keys.origin(key)
-            && matches!(
-                name.as_ref(),
-                "allocate" | "allocate_zeroed" | "deallocate" | "grow" | "grow_zeroed" | "shrink"
-            )
-            && let Some(imp) = self.r.store.impls.get(container)
-            && imp.trait_.is_some_and(|tr| is_allocator_trait(self.r, tr))
-            && let Some(blaze_typeck::PNode::Adt(self_adt, _)) =
-                self.r.store.tys.view().get(imp.self_ty).copied()
-            && super::item_shown::ItemShown::of(self.r.names, self.r.keys, self_adt).path()
-                == Some("blaze_own::alloc_ref::Alloc")
-        {
-            return Some(blaze_effects::EffectSet::ALLOC);
+        if self.crates.alloc != Some(lib.crate_prefix()) {
+            return None;
         }
-        None
+        let shown = super::item_shown::ItemShown::of(self.r.names, self.r.keys, key);
+        match shown.path()? {
+            "alloc::alloc::alloc" | "alloc::alloc::alloc_zeroed" | "alloc::alloc::realloc"
+            | "alloc::alloc::dealloc" => Some(blaze_effects::EffectSet::ALLOC),
+            "alloc::alloc::handle_alloc_error" => Some(blaze_effects::EffectSet::PANIC),
+            _ => None,
+        }
     }
 
     fn is_in_core(&self, lib: LibKey) -> bool {
-        self.core_prefix == Some(lib.crate_prefix())
+        self.crates.core == Some(lib.crate_prefix())
     }
 
     fn is_in_core_item(&self, key: blaze_typeck::ItemKey, lib: LibKey) -> bool {
@@ -1587,7 +1604,7 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, S> {
 
     fn is_in_core_or_alloc(&self, lib: LibKey) -> bool {
         let p = Some(lib.crate_prefix());
-        p == self.core_prefix || p == self.alloc_prefix
+        p == self.crates.core || p == self.crates.alloc
     }
 
     fn is_panic_lang_item(&self, lib: LibKey) -> bool {
@@ -1674,6 +1691,9 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, S> {
     /// (`atomic_load`, `atomic_store`, `atomic_compare_exchange`, etc.), whose only panic arm is
     /// an invalid `Ordering` enum discriminant and whose runtime effect is `EffectSet::STATE`.
     fn is_core_atomic_dispatch(&self, key: blaze_typeck::ItemKey, lib: LibKey) -> bool {
+        if !self.is_in_core(lib) {
+            return false;
+        }
         let Some(name) = super::consts::written_name(self.r.names, lib) else {
             return false;
         };
@@ -1746,45 +1766,48 @@ impl<'n, S: NamesSource<'n>> ProjectEffectProvider<'_, '_, 'n, S> {
             return Ok(Answer::Have(Target::Row { row: EffectSet::STATE, from: RowFrom::Intrinsic }));
         }
         let is_intrinsic = is_intrinsic || (head.qualifiers.typing().0 & blaze_typeck::TypeAttrs::INTRINSIC != 0);
-        if is_intrinsic {
+        if is_intrinsic || !head.has_body {
             match head.effects {
                 ItemRow::Declared(Declared::Bound(row) | Declared::Exact(row))
                 | ItemRow::Trusted { bound: row, .. } => {
+                    let from = if is_intrinsic { RowFrom::Intrinsic } else { RowFrom::Trusted };
+                    return Ok(Answer::Have(Target::Row { row, from }));
+                }
+                ItemRow::Unmarked | ItemRow::Malformed(_) => {}
+            }
+        }
+        if is_intrinsic {
+            // The intrinsic table also lists the no-alloc shim. Preserve the same origin
+            // requirement even when the call was classified as an intrinsic upstream.
+            if self.crates.contains(head.lib) {
+                if let Some(row) = self.item_written_name(key, head.lib).and_then(blaze_effects::intrinsic_effect_row) {
                     return Ok(Answer::Have(Target::Row { row, from: RowFrom::Intrinsic }));
                 }
-                _ => {}
-            }
-            if let Some(row) = self
-                .item_written_name(key, head.lib)
-                .and_then(blaze_effects::intrinsic_effect_row)
-            {
-                return Ok(Answer::Have(Target::Row { row, from: RowFrom::Intrinsic }));
             }
             if !head.has_body {
                 return Ok(Answer::Have(Target::Unseen(Unseen::Foreign)));
             }
         }
         if !head.has_body {
-            return Ok(Answer::Have(match head.effects {
-                ItemRow::Declared(Declared::Bound(row) | Declared::Exact(row))
-                | ItemRow::Trusted { bound: row, .. } => Target::Row { row, from: RowFrom::Trusted },
-                _ if is_allocator => Target::Row { row: EffectSet::ALLOC, from: RowFrom::Bound },
-                _ if is_method => Target::Unseen(Unseen::Generic),
-                _ if (head.header.abi == blaze_typeck::Abi::LlvmIntrinsic || self.is_in_core_item(key, head.lib))
-                    && let Some(row) = self
-                        .item_written_name(key, head.lib)
-                        .and_then(blaze_effects::core_arch_intrinsic_effect_row) =>
-                {
-                    Target::Row { row, from: RowFrom::Intrinsic }
+            use blaze_typeck::Abi;
+            if is_allocator {
+                return Ok(Answer::Have(Target::Row { row: EffectSet::ALLOC, from: RowFrom::Bound }));
+            }
+            if is_method {
+                return Ok(Answer::Have(Target::Unseen(Unseen::Generic)));
+            }
+            let name = self.item_written_name(key, head.lib);
+            if head.header.abi == Abi::LlvmIntrinsic || self.is_in_core_item(key, head.lib) {
+                if let Some(row) = name.and_then(blaze_effects::core_arch_intrinsic_effect_row) {
+                    return Ok(Answer::Have(Target::Row { row, from: RowFrom::Intrinsic }));
                 }
-                _ if let Some(row) = self
-                    .item_written_name(key, head.lib)
-                    .and_then(blaze_effects::foreign_effect_row) =>
-                {
-                    Target::Row { row, from: RowFrom::Foreign }
+            }
+            if matches!(head.header.abi, Abi::C | Abi::CUnwind | Abi::System | Abi::SystemUnwind) {
+                if let Some(row) = name.and_then(blaze_effects::foreign_effect_row) {
+                    return Ok(Answer::Have(Target::Row { row, from: RowFrom::Foreign }));
                 }
-                _ => Target::Unseen(Unseen::Foreign),
-            }));
+            }
+            return Ok(Answer::Have(Target::Unseen(Unseen::Foreign)));
         }
         let inst = EffectInst::item_with_args(key, args);
         if is_allocator {
@@ -2806,11 +2829,13 @@ fn store_ty_shape(tys: blaze_typeck::PTys<'_>, mut ty: blaze_typeck::PTy) -> Opt
     None
 }
 
-fn is_allocator_trait<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, trait_key: blaze_typeck::ItemKey) -> bool {
+fn is_allocator_trait<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, crates: EffectCrates, trait_key: blaze_typeck::ItemKey) -> bool {
     let Some(lib) = r.keys.library_in(r.names, trait_key) else {
         return false;
     };
-    if r.names.name_of(lib) != Some("Allocator") {
+    if crates.core != Some(lib.crate_prefix())
+        || r.names.name_of(lib) != Some("Allocator")
+    {
         return false;
     }
     let shown = super::item_shown::ItemShown::of(r.names, r.keys, trait_key);
@@ -2819,6 +2844,7 @@ fn is_allocator_trait<'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, trait_key:
 
 fn is_pure_try_or_from_residual<'n, S: NamesSource<'n>>(
     r: &Records<'_, 'n, S>,
+    crates: EffectCrates,
     trait_key: blaze_typeck::ItemKey,
     method_name: &str,
     store_args: &[blaze_typeck::PTy],
@@ -2841,6 +2867,14 @@ fn is_pure_try_or_from_residual<'n, S: NamesSource<'n>>(
     let Some(blaze_typeck::PNode::Adt(self_adt, self_list)) = tys.get(self_ty).copied() else {
         return false;
     };
+    let Some(self_lib) = r.keys.library_in(r.names, self_adt) else {
+        return false;
+    };
+    if crates.core != Some(lib.crate_prefix())
+        || self_lib.crate_prefix() != lib.crate_prefix()
+    {
+        return false;
+    }
     let self_path = super::item_shown::ItemShown::of(r.names, r.keys, self_adt);
     match (shown.path(), method_name) {
         (Some("core::ops::try_trait::Try"), "branch") => {
@@ -2895,6 +2929,7 @@ fn effect_trait_member<'a, 'n, S: NamesSource<'n>>(
 ///   `Option::map`, `slice::contains`, and `box_new_uninit` see concrete arguments.
 fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
+    crates: EffectCrates,
     callee: blaze_typeck::ItemKey,
     store_args: &[blaze_typeck::PTy],
     inst_args_cache: &mut Map<Covariant<'a, Vec<blaze_typeck::PTy>>, blaze_typeck::List>,
@@ -2914,7 +2949,7 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
     let mut is_allocator = false;
 
     if let Some((trait_key, method_name)) = trait_origin {
-        if is_pure_try_or_from_residual(r, trait_key, &method_name, store_args) {
+        if is_pure_try_or_from_residual(r, crates, trait_key, &method_name, store_args) {
             return ResolvedCallEntry {
                 item: callee,
                 args: None,
@@ -2923,7 +2958,7 @@ fn resolve_effect_call<'n, 'a, S: NamesSource<'n>>(
                 pure_override: true,
             };
         }
-        is_allocator = is_allocator_trait(r, trait_key);
+        is_allocator = is_allocator_trait(r, crates, trait_key);
         let all_ground = !store_args.is_empty()
             && store_args.iter().all(|&t| is_store_ty_ground(r.store.tys.view(), t, 0));
         if all_ground {
@@ -3124,8 +3159,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
     }
 
     let root_inst = EffectInst::item(body.owner);
-    let core_prefix = r.index.lang("unsafe_cell").map(|lib| lib.crate_prefix());
-    let alloc_prefix = r.index.lang("owned_box").map(|lib| lib.crate_prefix());
+    let crates = EffectCrates::of(r);
     let unsafe_cell = r.index.lang("unsafe_cell").map(checker_of);
     let owned_box = r.index.lang("owned_box").map(checker_of);
     let non_null = r.index.lang("non_null").map(checker_of);
@@ -3177,8 +3211,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
             let body_view = body.typeck.view(body_tys);
             let provider = ProjectEffectProvider {
                 r: &*r,
-                core_prefix,
-                alloc_prefix,
+                crates,
                 unsafe_cell,
                 owned_box,
                 non_null,
@@ -3290,7 +3323,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                         )?;
                         with alloc = scratch { copied.push(ty); }
                     }
-                    Some(resolve_effect_call(r, callee, &copied, &mut inst_args_cache, &mut inst_counts, alloc, scratch))
+                    Some(resolve_effect_call(r, crates, callee, &copied, &mut inst_args_cache, &mut inst_counts, alloc, scratch))
                 }) else {
                     return;
                 };
@@ -3322,7 +3355,7 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
                     if let Ok(slice) = r.store.tys.view().list(args) {
                         with alloc = scratch { copied_args.extend_from_slice(slice); }
                     }
-                    resolve_effect_call(r, callee, &copied_args, &mut inst_args_cache, &mut inst_counts, alloc, scratch)
+                    resolve_effect_call(r, crates, callee, &copied_args, &mut inst_args_cache, &mut inst_counts, alloc, scratch)
                 }) else {
                     return;
                 };
@@ -3493,6 +3526,32 @@ fn run_effect_check_inner<'n, 'a, S: NamesSource<'n>>(
         end: 0,
         notes: Covariant::new(Vec::new(), alloc),
     });
+}
+
+#[cfg(test)]
+#[test]
+fn allocator_shims_require_a_lang_crate() {
+    use blaze_effects::EffectSet;
+    let item = |byte: u8| blaze_id::ItemKey(blaze_id::ContentId([byte; 32]));
+    let crates = EffectCrates {
+        core: Some(item(1).crate_prefix()),
+        alloc: Some(item(2).crate_prefix()),
+        std: Some(item(3).crate_prefix()),
+    };
+    for (name, row) in [
+        ("__rust_no_alloc_shim_is_unstable_v2", EffectSet::PURE),
+        ("__rust_alloc", EffectSet::ALLOC),
+        ("__rust_alloc_zeroed", EffectSet::ALLOC),
+        ("__rust_dealloc", EffectSet::ALLOC),
+        ("__rust_realloc", EffectSet::ALLOC),
+        ("__rust_alloc_error_handler", EffectSet::PANIC),
+    ] {
+        assert_eq!(crates.allocator_shim(item(4), name), None);
+        for lib in [item(1), item(2), item(3)] {
+            assert_eq!(crates.allocator_shim(lib, name), Some(row));
+        }
+    }
+    assert_eq!(crates.allocator_shim(item(2), "__rust_other"), None);
 }
 
 #[cfg(test)]

@@ -23,18 +23,19 @@
 use blaze_own::cap::Vec;
 use blaze_own::Alloc;
 use blaze_typeck as tc;
-use tc::StableHasher;
+use tc::{ContentHash, StableHasher};
 use tc::regions::{Arity, Region};
 
 use crate::guarded::{Covariant, guard};
 
 use super::adt_outlives::{Mode, OutlivesBuf, OutlivesRefusal, Required, Requirements, declared, requirements_of};
 use super::adt_variance::{AdtLang, LaidError, LaidNode, Solving, VarianceOf, VarianceRefusal, constrain_field, lang_variances, lay_out};
+use super::borrow_reads::hash_text;
 use super::borrows_unmade::AdtUnmade;
 
 /// The version of the facts' form and rules: in every domain below, so a change of either
 /// moves every digest.
-pub const ADT_FACTS_VERSION: u32 = 4;
+pub const ADT_FACTS_VERSION: u32 = 5;
 
 /// The `detail` of a `BorrowAdt` read row that says an ADT's head was read by the group
 /// computation (detail 0 is borrow_reads.rs `adt_read`'s).
@@ -136,6 +137,7 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
         h.u32(generics);
         let at = self.fields.len() as u32;
         let refused = (self.rows.len() >= MOST_ADTS).then_some(AdtFactsRefusal::TooMany);
+        h.tag(u8::from(refused.is_some()));
         with alloc = self.alloc {
             self.rows.push(InRow { key, lang, lifetimes, generics, fields: (at, at), input: h, refused, orefused: None });
         }
@@ -147,6 +149,7 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
         h.u32(ADT_FACTS_VERSION);
         h.u128(key);
         h.tag(0xff);
+        hash_refusal(&mut h, why);
         let at = self.fields.len() as u32;
         with alloc = self.alloc {
             self.rows.push(InRow { key, lang: AdtLang::Plain, lifetimes: 0, generics: 0, fields: (at, at), input: h, refused: Some(why), orefused: None });
@@ -154,31 +157,31 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
     }
 
     /// Lays `ty` over `col` for the ADT begun last, its nodes and column hashed into its input
-    /// digest under `tag`: the laid range, or why it could not be laid. `None`: no ADT begun.
-    fn lay<F: Arity + ?Sized>(&mut self, tys: tc::PTys<'_>, arity: &F, ty: tc::PTy, col: Result<&'s [Region], tc::region_facts::RegionsUnread>, tag: u8) -> Option<Result<((u32, u32), &'s [Region]), AdtFactsRefusal>> {
+    /// digest alongside the target region (if a declared bound), even on refusal.
+    fn lay<F: Arity + ?Sized>(&mut self, tys: tc::PTys<'_>, arity: &F, ty: tc::PTy, col: Result<&'s [Region], tc::region_facts::RegionsUnread>, target: Option<Region>) -> Option<Result<((u32, u32), &'s [Region]), AdtFactsRefusal>> {
         let row = self.rows.last_mut()?;
-        let col = match col {
-            Ok(c) => c,
-            Err(u) => return Some(Err(AdtFactsRefusal::Regions(u))),
-        };
-        let lo = self.laid.len();
-        let len = u32::try_from(col.len()).unwrap_or(u32::MAX);
-        let laid = with alloc = self.alloc {
-            lay_out(tys, ty, arity, len, &mut self.laid)
-        };
-        if let Err(e) = laid {
-            self.laid.truncate(lo);
-            return Some(Err(AdtFactsRefusal::Laid(e)));
-        }
         let h = &mut row.input;
-        h.tag(tag);
-        for n in self.laid[lo..].iter() {
-            hash_node(h, n);
+        match target {
+            None => h.tag(0xfe),
+            Some(region) => {
+                h.tag(0xfd);
+                hash_region(h, region);
+            }
         }
-        for &r in col.iter() {
-            hash_region(h, r);
-        }
-        Some(Ok(((lo as u32, self.laid.len() as u32), col)))
+        Some(match col {
+            Err(u) => {
+                h.tag(0);
+                hash_failed_type(h, tys, ty, self.alloc);
+                hash_unread(h, u);
+                Err(AdtFactsRefusal::Regions(u))
+            }
+            Ok(c) => {
+                h.tag(1);
+                let lo = self.laid.len() as u32;
+                let result = lay_hashed(h, tys, ty, arity, c, &mut self.laid, self.alloc);
+                result.map(|()| ((lo, self.laid.len() as u32), c)).map_err(AdtFactsRefusal::Laid)
+            }
+        })
     }
 
     /// Whether the ADT begun last is refused (`outlives`: or its requirements are).
@@ -195,7 +198,7 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
         if self.last_refused(false) {
             return;
         }
-        let Some(laid) = self.lay(tys, arity, ty, col, 0xfe) else { return };
+        let Some(laid) = self.lay(tys, arity, ty, col, None) else { return };
         let fields = &mut self.fields;
         let Some(row) = self.rows.last_mut() else { return };
         match laid {
@@ -216,12 +219,11 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
         if self.last_refused(true) {
             return;
         }
-        let Some(laid) = self.lay(tys, arity, ty, col, 0xfd) else { return };
+        let Some(laid) = self.lay(tys, arity, ty, col, Some(region)) else { return };
         let decls = &mut self.decls;
         let Some(row) = self.rows.last_mut() else { return };
         match laid {
             Ok((laid, col)) => {
-                hash_region(&mut row.input, region);
                 let seq = decls.len() as u32;
                 with alloc = self.alloc {
                     decls.push(Decl { owner: row.key, seq, kind: DeclKind::Type { laid, col, region } });
@@ -233,10 +235,10 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
 
     /// The ADT begun last has no requirements, for `why` (a declared bound not read).
     pub fn outlives_refused(&mut self, why: AdtFactsRefusal) {
-        if let Some(row) = self.rows.last_mut()
-            && row.orefused.is_none()
-        {
+        let Some(row) = self.rows.last_mut() else { return };
+        if row.orefused.is_none() {
             row.input.tag(0xfb);
+            hash_refusal(&mut row.input, why);
             row.orefused = Some(why);
         }
     }
@@ -267,7 +269,21 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
             for (j, f) in row.fields.get(v.fields.range()).unwrap_or(&[]).iter().enumerate() {
                 let col = match reader.field(key, vi as u32, j as u32) {
                     Ok(c) if c.ty() == f.ty => Ok(c.as_slice()),
-                    Ok(_) => Err(tc::region_facts::RegionsUnread { item: key, why: tc::region_facts::UnreadWhy::Refused { what: "a field's region column is laid over another type than the field's" } }),
+                    Ok(c) => {
+                        // Preserve the rejected column before field() records the expected type.
+                        if !self.last_refused(false) {
+                            if let Some(current) = self.rows.last_mut() {
+                                let h = &mut current.input;
+                                h.tag(0xfa);
+                                hash_failed_type(h, tys, c.ty(), self.alloc);
+                                h.u64(c.as_slice().len() as u64);
+                                for &r in c.as_slice() {
+                                    hash_region(h, r);
+                                }
+                            }
+                        }
+                        Err(tc::region_facts::RegionsUnread { item: key, why: tc::region_facts::UnreadWhy::Refused { what: "a field's region column is laid over another type than the field's" } })
+                    }
                     Err(u) => Err(u),
                 };
                 self.field(tys, arity, f.ty, col);
@@ -332,10 +348,10 @@ impl<'s, 'a> AdtFactsInput<'s, 'a> {
             let lo = edges.0.len();
             for f in self.fields.as_slice().get(row.fields.0 as usize..row.fields.1 as usize).unwrap_or(&[]) {
                 for l in self.laid.as_slice().get(f.laid.0 as usize..f.laid.1 as usize).unwrap_or(&[]) {
-                    if let tc::PNode::Adt(k, _) = l.node
-                        && let Ok(at) = self.rows.binary_search_by_key(&k.0, |r| r.key)
-                    {
-                        edges.0.push(at as u32);
+                    if let tc::PNode::Adt(k, _) = l.node {
+                        if let Ok(at) = self.rows.binary_search_by_key(&k.0, |r| r.key) {
+                            edges.0.push(at as u32);
+                        }
                     }
                 }
             }
@@ -846,7 +862,7 @@ impl<'a> ImpliedInput<'a> {
         let at = self.who(who);
         let h = &mut self.whos[at].1;
         h.tag(0xfe);
-        h.u128(u.item.0);
+        hash_unread(h, u);
         if self.refused.is_none() {
             self.refused = Some(ImpliedRefusal::Regions(u));
         }
@@ -877,24 +893,10 @@ impl<'a> ImpliedInput<'a> {
             return;
         }
         let lo = self.laid.len();
-        let len = u32::try_from(col.len()).unwrap_or(u32::MAX);
-        let laid = with alloc = self.alloc {
-            lay_out(tys, ty, arity, len, &mut self.laid)
-        };
-        if let Err(e) = laid {
-            self.laid.truncate(lo);
-            h.tag(0xfd);
+        h.tag(1);
+        if let Err(e) = lay_hashed(h, tys, ty, arity, col, &mut self.laid, self.alloc) {
             self.refused = Some(ImpliedRefusal::Laid(e));
             return;
-        }
-        h.tag(1);
-        h.u32((self.laid.len() - lo) as u32);
-        for n in self.laid[lo..].iter() {
-            hash_node(h, n);
-        }
-        h.u32(col.len() as u32);
-        for &r in col.iter() {
-            hash_region(h, r);
         }
         let c0 = self.cols.len();
         with alloc = self.alloc {
@@ -1007,6 +1009,173 @@ fn tarjan<'a>(edge_at: &[(u32, u32)], edges: &[u32]) -> Groups<'a> using alloc: 
     out
 }
 
+/// Commit both the column and the observed layout before rolling back partial output.
+fn lay_hashed<F: Arity + ?Sized>(
+    h: &mut StableHasher, tys: tc::PTys<'_>, ty: tc::PTy, arity: &F,
+    col: &[Region], laid: &mut Vec<LaidNode>, alloc: Alloc<'_>,
+) -> Result<(), LaidError> {
+    h.u64(col.len() as u64);
+    for &r in col {
+        hash_region(h, r);
+    }
+    let lo = laid.len();
+    let len = u32::try_from(col.len()).unwrap_or(u32::MAX);
+    let result = with alloc = alloc { lay_out(tys, ty, arity, len, laid) };
+    h.u64((laid.len() - lo) as u64);
+    for node in laid[lo..].iter() {
+        hash_node(h, node);
+    }
+    match result {
+        Ok(()) => h.tag(1),
+        Err(e) => {
+            h.tag(0);
+            hash_failed_type(h, tys, ty, alloc);
+            hash_laid_error(h, e);
+            laid.truncate(lo);
+        }
+    }
+    result
+}
+
+/// A failed layout may have emitted no nodes. Walk only this root, numbering shared
+/// nodes by discovery order so unrelated table entries cannot move a digest.
+fn hash_failed_type(h: &mut StableHasher, tys: tc::PTys<'_>, root: tc::PTy, alloc: Alloc<'_>) {
+    let mut stack = blaze_own::Vec::new_in(alloc);
+    let mut seen = blaze_hash::HashMap::new_in(alloc);
+    stack.push(root);
+    while let Some(ty) = stack.pop() {
+        if let Some(&ordinal) = seen.get(&ty.0) {
+            h.tag(0);
+            h.u64(ordinal);
+        } else if let Some(&node) = tys.get(ty) {
+            h.tag(1);
+            let ordinal = seen.len() as u64;
+            seen.insert(ty.0, ordinal);
+            tc::PTys::flat(&[tc::node_shape(node)], &[]).hash_into(h);
+            if matches!(node, tc::PNode::Record(..)) {
+                h.u64(tys.record_defaults_tag(ty));
+            }
+            let start = stack.len();
+            match tys.children_of(node, &mut stack) {
+                Ok(()) => h.tag(1),
+                Err(error) => {
+                    h.tag(0);
+                    hash_table_error(h, error);
+                }
+            }
+            h.u64((stack.len() - start) as u64);
+            stack[start..].reverse();
+        } else {
+            // Only dangling references have no content to name them.
+            h.tag(2);
+            h.u32(ty.0);
+        }
+    }
+}
+
+fn hash_table_error(h: &mut StableHasher, error: tc::CheckError) {
+    // PTys::node and PTys::list report exactly these malformed accesses.
+    if let tc::CheckError::Malformed(tc::Malformed::List { start, len, .. }) = error {
+        h.tag(0);
+        h.u32(start);
+        h.u32(len);
+    } else if let tc::CheckError::Malformed(tc::Malformed::TypeOrder { node, child }) = error {
+        h.tag(1);
+        h.u32(node);
+        h.u32(child);
+    } else {
+        h.tag(2);
+    }
+}
+
+fn hash_laid_error(h: &mut StableHasher, error: LaidError) {
+    use tc::regions::Unknown;
+    match error {
+        LaidError::Table(e) => { h.tag(0); hash_table_error(h, e); }
+        LaidError::Count(n) => match n.what {
+            Unknown::AdtLifetimes(k) => { h.tag(1); h.u128(k.0); }
+            Unknown::OpaqueCaptures(k) => { h.tag(2); h.u128(k.0); }
+            Unknown::AliasLifetimes { trait_, name } => { h.tag(3); h.u128(trait_.0); h.u64(name.0); }
+            Unknown::TraitLifetimes(k) => { h.tag(4); h.u128(k.0); }
+        },
+        LaidError::BodyType { .. } => h.tag(5),
+        LaidError::Column { want, got, .. } => { h.tag(6); h.u32(want); h.u32(got); }
+        LaidError::Bound { .. } => h.tag(7),
+    }
+}
+
+fn hash_unread(h: &mut StableHasher, u: tc::region_facts::RegionsUnread) {
+    use tc::region_facts::UnreadWhy;
+    h.u128(u.item.0);
+    match u.why {
+        UnreadWhy::NoHead => h.tag(0),
+        UnreadWhy::HeadRefused => h.tag(1),
+        UnreadWhy::RecordForm { found } => { h.tag(2); h.u32(found); }
+        UnreadWhy::Refused { what } => { h.tag(3); hash_text(h, what); }
+    }
+}
+
+fn hash_refusal(h: &mut StableHasher, why: AdtFactsRefusal) {
+    use super::borrows_unmade::{HeadClass, WhyClass};
+    match why {
+        AdtFactsRefusal::Unmade(AdtUnmade::NoLibraryKey) => h.tag(0),
+        AdtFactsRefusal::Unmade(AdtUnmade::NoRow) => h.tag(1),
+        AdtFactsRefusal::Unmade(AdtUnmade::Head(class)) => {
+            h.tag(2);
+            match class {
+                HeadClass::NoText => h.tag(0),
+                HeadClass::Cfg => h.tag(1),
+                HeadClass::NotAHead(s) => { h.tag(2); hash_text(h, s); }
+                HeadClass::Cycle => h.tag(3),
+                HeadClass::NeedMade => h.tag(4),
+                HeadClass::KeyClash => h.tag(5),
+                HeadClass::Seed => h.tag(6),
+                HeadClass::Filed(s) => { h.tag(7); hash_text(h, s); }
+                HeadClass::Item { why, at } => {
+                    h.tag(8);
+                    match why {
+                        WhyClass::Need => h.tag(0),
+                        WhyClass::Unsupported(s) => { h.tag(1); hash_text(h, s); }
+                        WhyClass::Program => h.tag(2),
+                        WhyClass::Resolve => h.tag(3),
+                        WhyClass::NoCheckerType => h.tag(4),
+                        WhyClass::AssocNotFound => h.tag(5),
+                        WhyClass::AssocAmbiguous => h.tag(6),
+                        WhyClass::TwoPrincipals => h.tag(7),
+                        WhyClass::TypeMacro => h.tag(8),
+                        WhyClass::PatternType => h.tag(9),
+                        WhyClass::ConstPath => h.tag(10),
+                        WhyClass::NeedConst => h.tag(11),
+                        WhyClass::Regions => h.tag(12),
+                    }
+                    h.tag(u8::from(at.is_some()));
+                    if let Some((lo, hi)) = at { h.u32(lo); h.u32(hi); }
+                }
+            }
+        }
+        AdtFactsRefusal::Regions(u) => { h.tag(3); hash_unread(h, u); }
+        AdtFactsRefusal::Laid(e) => { h.tag(4); hash_laid_error(h, e); }
+        AdtFactsRefusal::Variance(v) => {
+            h.tag(5);
+            match v {
+                VarianceRefusal::ParamPast { index, count } => { h.tag(0); h.u32(index); h.u32(count); }
+                VarianceRefusal::Unsolved { adt, index } => { h.tag(1); h.u128(adt); h.u32(index); }
+                VarianceRefusal::Rounds { rounds } => { h.tag(2); h.u32(rounds); }
+                VarianceRefusal::LangShape { lifetimes, generics } => { h.tag(3); h.u32(lifetimes); h.u32(generics); }
+            }
+        }
+        AdtFactsRefusal::Outlives(o) => {
+            h.tag(6);
+            match o {
+                OutlivesRefusal::ParamPast { adt, index, count } => { h.tag(0); h.u128(adt); h.u32(index); h.u32(count); }
+                OutlivesRefusal::Unsolved { adt } => { h.tag(1); h.u128(adt); }
+                OutlivesRefusal::Rounds { rounds } => { h.tag(2); h.u32(rounds); }
+            }
+        }
+        AdtFactsRefusal::TooMany => h.tag(7),
+    }
+}
+
 /// What the computation reads of one laid node.
 fn hash_node(h: &mut StableHasher, n: &LaidNode) {
     use tc::PNode as N;
@@ -1086,5 +1255,87 @@ fn hash_region(h: &mut StableHasher, r: Region) {
             h.u32(binder);
             h.u32(var);
         }
+    }
+}
+
+#[cfg(test)]
+mod digest_tests {
+    use super::*;
+    use tc::region_facts::{RegionsUnread, UnreadWhy};
+    use tc::regions::Count;
+
+    struct NoNominal;
+
+    impl Arity for NoNominal {
+        fn adt_lifetimes(&self, _: tc::ItemKey) -> Count { Count::NotKnown }
+        fn opaque_captures(&self, _: tc::ItemKey) -> Count { Count::NotKnown }
+        fn alias_lifetimes(&self, _: tc::ItemKey, _: tc::Name) -> Count { Count::NotKnown }
+        fn trait_lifetimes(&self, _: tc::ItemKey) -> Count { Count::NotKnown }
+    }
+
+    fn refused_read(nodes: &[tc::PNode], col: Result<&[Region], RegionsUnread>, bound: Option<Region>) -> u64 {
+        let mut input = AdtFactsInput::new_in(Alloc::global());
+        input.adt(1, AdtLang::Plain, 1, 0);
+        let tys = tc::PTys::flat(nodes, &[]);
+        let ty = tc::PTy((nodes.len() - 1) as u32);
+        match bound {
+            Some(r) => input.declared_type(tys, &NoNominal, ty, col, r),
+            None => input.field(tys, &NoNominal, ty, col),
+        }
+        assert!(input.laid.is_empty());
+        let table = input.solve();
+        let (variance, outlives) = table.refused(1);
+        assert_eq!(variance.is_some(), bound.is_none());
+        assert!(outlives.is_some());
+        let (_, digest) = table.reads().next().unwrap();
+        digest
+    }
+
+    #[test]
+    fn explicit_outlives_refusal_hashes_the_record_version() {
+        let read = |found: u32| {
+            let mut input = AdtFactsInput::new_in(Alloc::global());
+            input.adt(1, AdtLang::Plain, 0, 0);
+            input.outlives_refused(AdtFactsRefusal::Regions(RegionsUnread {
+                item: tc::ItemKey(1),
+                why: UnreadWhy::RecordForm { found },
+            }));
+            let table = input.solve();
+            let (_, digest) = table.reads().next().unwrap();
+            digest
+        };
+        assert_ne!(read(1), read(2));
+    }
+
+    #[test]
+    fn unread_field_and_bound_hash_subject_target_and_reason() {
+        let nodes = [tc::PNode::Bool];
+        let unread = Err(RegionsUnread { item: tc::ItemKey(1), why: UnreadWhy::NoHead });
+        let field = refused_read(&nodes, unread, None);
+        assert_ne!(field, refused_read(&[tc::PNode::Char], unread, None));
+        assert_eq!(field, refused_read(&[tc::PNode::Char, tc::PNode::Bool], unread, None));
+        let refused = Err(RegionsUnread { item: tc::ItemKey(1), why: UnreadWhy::HeadRefused });
+        assert_ne!(field, refused_read(&nodes, refused, None));
+        let bound = refused_read(&nodes, unread, Some(Region::Static));
+        assert_ne!(field, bound);
+        assert_ne!(bound, refused_read(&nodes, unread, Some(Region::Param(0))));
+    }
+
+    #[test]
+    fn failed_layout_hashes_column_and_nested_subject_before_rollback() {
+        let nodes = [tc::PNode::Bool, tc::PNode::Slice(tc::PTy(0))];
+        let other = [tc::PNode::Char, tc::PNode::Slice(tc::PTy(0))];
+        let col = [Region::Static];
+        let field = refused_read(&nodes, Ok(&col), None);
+        assert_ne!(field, refused_read(&other, Ok(&col), None));
+        assert_ne!(field, refused_read(&nodes, Ok(&[Region::Param(0)]), None));
+        let implied = |nodes: &[tc::PNode]| {
+            let mut input = ImpliedInput::new_in(Alloc::global());
+            input.piece(1, tc::PTys::flat(nodes, &[]), &NoNominal, tc::PTy(1), &col);
+            assert!(matches!(input.refused, Some(ImpliedRefusal::Laid(LaidError::Column { .. }))));
+            let (_, digest) = input.reads().next().unwrap();
+            digest
+        };
+        assert_ne!(implied(&nodes), implied(&other));
     }
 }

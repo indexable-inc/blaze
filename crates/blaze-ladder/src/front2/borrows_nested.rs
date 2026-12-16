@@ -1002,146 +1002,179 @@ fn owner_need_of(ext: External) -> Option<Need> {
     }
 }
 
-/// Whether `start` reaches `target` in the directed `known` outlives graph (`a: b` as `a -> b`).
-fn reaches_in(known: &[(Origin, Origin)], start: Origin, target: Origin) -> bool using alloc: Alloc<'_> {
-    if start == target {
-        return true;
-    }
-    let mut visited = guard(Vec::new(), alloc);
-    visited.0.push(start);
-    let mut i = 0usize;
-    while i < visited.0.len() {
-        let cur = visited.0[i];
-        i += 1;
-        for &(a, b) in known {
-            if a == cur {
-                if b == target {
-                    return true;
-                }
-                if !visited.0.contains(&b) {
-                    visited.0.push(b);
-                }
-            }
-        }
-    }
-    false
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BoundDirection {
+    Upper,
+    Lower,
 }
 
-/// Computes the tightest (minimal) owner-side upper bound `U` of late-bound region `late` in
-/// `known` (`U: late`, i.e., `U ->* late`):
-///
-/// - Collects every non-`'static` owner-side origin `U` that reaches `late` in `known` (reverse
-///   BFS from `late` along `(a, b)` edges `b -> a`).
-/// - If none exists, `'static` is the unique non-local upper bound (`∀ 'a. R: 'a ⇔ R: 'static`):
-///   returns `Some(Need::Static)`.
-/// - Otherwise keeps only minimal candidates (no non-equivalent candidate `V` with `U ->* V`,
-///   meaning `V` is strictly smaller than `U`). If every minimal candidate belongs to one
-///   equivalence class (same `Need` or mutually reachable in `known`), returns its `Need`. If
-///   two incomparable minimal upper bounds exist, returns `None` (conservative).
-fn non_local_upper_bound(
+/// Orient the graph away from `late`: reverse `a: b` for upper bounds, follow it for lower
+/// bounds. In either orientation a candidate strictly dominates every candidate downstream
+/// outside its own SCC. Each pass touches each vertex and edge at most once.
+fn non_local_bound(
     externals: &[(Origin, External)],
     known: &[(Origin, Origin)],
     late: Origin,
+    direction: BoundDirection,
 ) -> Option<Need> using alloc: Alloc<'_> {
-    let end = |o: Origin| externals.iter().find(|(x, _)| *x == o).map(|&(_, w)| w);
-    let mut reached = guard(Vec::new(), alloc);
-    reached.0.push(late);
-    let mut i = 0usize;
-    while i < reached.0.len() {
-        let cur = reached.0[i];
-        i += 1;
-        for &(a, b) in known {
-            if b == cur && !reached.0.contains(&a) {
-                reached.0.push(a);
-            }
-        }
+    #[derive(Clone, Copy, Default)]
+    struct Vertex {
+        outgoing: Option<usize>,
+        incoming: Option<usize>,
+        need: Option<Need>,
+        reached: bool,
+        visited: bool,
+        component: Option<usize>,
     }
-    let mut candidates = guard(Vec::new(), alloc);
-    for &orig in reached.0.iter() {
-        if let Some(ext) = end(orig)
-            && let Some(need) = owner_need_of(ext)
-            && need != Need::Static
-        {
-            candidates.0.push((orig, need));
-        }
+    struct Edge {
+        from: usize,
+        to: usize,
+        next_out: Option<usize>,
+        next_in: Option<usize>,
     }
-    if candidates.0.is_empty() {
-        return Some(Need::Static);
-    }
-    let mut minimal = guard(Vec::new(), alloc);
-    for &(u, u_need) in candidates.0.iter() {
-        let dominated = candidates.0.iter().any(|&(v, _)| with alloc = alloc {
-            v != u && reaches_in(known, u, v) && !reaches_in(known, v, u)
+
+    // Intern only edge endpoints and the root. Prepending in reverse preserves the original
+    // edge order even for sparse origin numbers, parallel edges and cycles.
+    let mut ids = guard(blaze_hash::cap::OrderSet::new(), alloc);
+    let mut vertices = guard(Vec::new(), alloc);
+    let mut edges = guard(Vec::new(), alloc);
+    let root = ids.0.insert_full(late).0;
+    vertices.0.push(Vertex::default());
+    for &(a, b) in known.iter().rev() {
+        let (source, target) = match direction {
+            BoundDirection::Upper => (b, a),
+            BoundDirection::Lower => (a, b),
+        };
+        let from = ids.0.insert_full(source).0;
+        let to = ids.0.insert_full(target).0;
+        vertices.0.resize(ids.0.len(), Vertex::default());
+        let index = edges.0.len();
+        edges.0.push(Edge {
+            from,
+            to,
+            next_out: vertices.0[from].outgoing,
+            next_in: vertices.0[to].incoming,
         });
-        if !dominated {
-            minimal.0.push((u, u_need));
+        vertices.0[from].outgoing = Some(index);
+        vertices.0[to].incoming = Some(index);
+    }
+    // The first external for an origin wins, even when it is local.
+    for &(origin, external) in externals.iter().rev() {
+        if let Some(i) = ids.0.get_index_of(&origin) {
+            vertices.0[i].need = owner_need_of(external);
         }
     }
-    let &(first_orig, first_need) = minimal.0.first()?;
-    let unique = minimal.0.iter().all(|&(m_orig, m_need)| with alloc = alloc {
-        m_need == first_need
-            || (reaches_in(known, first_orig, m_orig) && reaches_in(known, m_orig, first_orig))
-    });
-    unique.then_some(first_need)
-}
 
-/// Computes the loosest (maximal) owner-side lower bound `L` of late-bound region `late` in
-/// `known` (`late: L`, i.e., `late ->* L`):
-///
-/// - Collects every owner-side origin `L` reachable from `late` in `known` (forward BFS).
-/// - If none exists, returns `None` (no owner-side proof can establish `late: into`; for an
-///   owner-side `into`, `escapes_closure` reports E0521).
-/// - If `Need::Static` is reachable (`late: 'static`), `'static` is maximal: returns `Some(Need::Static)`.
-/// - Otherwise keeps only maximal candidates (no non-equivalent candidate `V` with `V ->* l`,
-///   meaning `V` is strictly larger than `l`). Returns the unique maximal equivalence class's
-///   `Need`, or `None` if two incomparable maximal lower bounds exist.
-fn non_local_lower_bound(
-    externals: &[(Origin, External)],
-    known: &[(Origin, Origin)],
-    late: Origin,
-) -> Option<Need> using alloc: Alloc<'_> {
-    let end = |o: Origin| externals.iter().find(|(x, _)| *x == o).map(|&(_, w)| w);
-    let mut reached = guard(Vec::new(), alloc);
-    reached.0.push(late);
-    let mut i = 0usize;
-    while i < reached.0.len() {
-        let cur = reached.0[i];
-        i += 1;
-        for &(a, b) in known {
-            if a == cur && !reached.0.contains(&b) {
-                reached.0.push(b);
-            }
-        }
-    }
+    // Keep candidates in BFS order for the final representative choice. Static wins outright
+    // for lower bounds, and is the upper bound only when no non-static owner is reachable.
+    let mut queue = guard(Vec::new(), alloc);
     let mut candidates = guard(Vec::new(), alloc);
-    for &orig in reached.0.iter() {
-        if let Some(ext) = end(orig)
-            && let Some(need) = owner_need_of(ext)
-        {
-            if need == Need::Static {
+    vertices.0[root].reached = true;
+    queue.0.push(root);
+    let mut cursor = 0;
+    while cursor < queue.0.len() {
+        let u = queue.0[cursor];
+        cursor += 1;
+        if let Some(need) = vertices.0[u].need {
+            if need != Need::Static {
+                candidates.0.push((u, need));
+            } else if direction == BoundDirection::Lower {
                 return Some(Need::Static);
             }
-            candidates.0.push((orig, need));
+        }
+        let mut next = vertices.0[u].outgoing;
+        while let Some(i) = next {
+            let edge = &edges.0[i];
+            next = edge.next_out;
+            if !vertices.0[edge.to].reached {
+                vertices.0[edge.to].reached = true;
+                queue.0.push(edge.to);
+            }
         }
     }
     if candidates.0.is_empty() {
-        return None;
+        return (direction == BoundDirection::Upper).then_some(Need::Static);
     }
-    let mut maximal = guard(Vec::new(), alloc);
-    for &(l, l_need) in candidates.0.iter() {
-        let dominated = candidates.0.iter().any(|&(v, _)| with alloc = alloc {
-            v != l && reaches_in(known, v, l) && !reaches_in(known, l, v)
-        });
-        if !dominated {
-            maximal.0.push((l, l_need));
+    if candidates.0.len() == 1 {
+        return Some(candidates.0[0].1);
+    }
+
+    // Iterative Kosaraju, restricted to the rooted subgraph. A frame remembers the next edge
+    // so returning from a child never restarts its parent's adjacency list.
+    let mut frames = guard(Vec::new(), alloc);
+    let mut finished = guard(Vec::new(), alloc);
+    vertices.0[root].visited = true;
+    frames.0.push((root, vertices.0[root].outgoing));
+    while let Some((u, next)) = frames.0.pop() {
+        if let Some(i) = next {
+            let edge = &edges.0[i];
+            frames.0.push((u, edge.next_out));
+            if !vertices.0[edge.to].visited {
+                vertices.0[edge.to].visited = true;
+                frames.0.push((edge.to, vertices.0[edge.to].outgoing));
+            }
+        } else {
+            finished.0.push(u);
         }
     }
-    let &(first_orig, first_need) = maximal.0.first()?;
-    let unique = maximal.0.iter().all(|&(m_orig, m_need)| with alloc = alloc {
-        m_need == first_need
-            || (reaches_in(known, first_orig, m_orig) && reaches_in(known, m_orig, first_orig))
-    });
-    unique.then_some(first_need)
+
+    // The transpose walk visits components in topological order. Every incoming edge from a
+    // different component already knows whether any candidate reaches it, including through
+    // arbitrarily many local regions. Edges inside the component never imply strict domination.
+    struct Component {
+        dominated: bool,
+        has_candidate: bool,
+    }
+    let mut components = guard(Vec::<Component>::new(), alloc);
+    queue.0.clear();
+    while let Some(start) = finished.0.pop() {
+        if vertices.0[start].component.is_none() {
+            let id = components.0.len();
+            let mut component = Component { dominated: false, has_candidate: false };
+            vertices.0[start].component = Some(id);
+            queue.0.push(start);
+            while let Some(u) = queue.0.pop() {
+                if let Some(need) = vertices.0[u].need {
+                    component.has_candidate |= need != Need::Static;
+                }
+                let mut next = vertices.0[u].incoming;
+                while let Some(i) = next {
+                    let edge = &edges.0[i];
+                    next = edge.next_in;
+                    let pred = &mut vertices.0[edge.from];
+                    if pred.reached {
+                        match pred.component {
+                            None => {
+                                pred.component = Some(id);
+                                queue.0.push(edge.from);
+                            }
+                            Some(other) if other != id => {
+                                let prior = &components.0[other];
+                                component.dominated |= prior.dominated || prior.has_candidate;
+                            }
+                            Some(_) => {}
+                        }
+                    }
+                }
+            }
+            components.0.push(component);
+        }
+    }
+
+    let mut first = None;
+    for &(u, need) in candidates.0.iter() {
+        let id = vertices.0[u].component?;
+        if !components.0[id].dominated {
+            if let Some((first_id, first_need)) = first {
+                if first_id != id && first_need != need {
+                    return None;
+                }
+            } else {
+                first = Some((id, need));
+            }
+        }
+    }
+    first.map(|(_, need)| need)
 }
 
 /// Maps a nested flow's unproven outlives constraint `from: into` to an owner-side
@@ -1167,13 +1200,17 @@ pub fn propagate_nested_requirement<'a>(
         return Some(direct);
     }
     let end = |o: Origin| externals.iter().find(|(x, _)| *x == o).map(|&(_, w)| w);
-    let from_need = match end(from)? {
-        External::Late => with alloc = alloc { non_local_lower_bound(externals, known, from)? },
-        ext => owner_need_of(ext)?,
+    let from_ext = end(from)?;
+    let from_need = if let External::Late = from_ext {
+        with alloc = alloc { non_local_bound(externals, known, from, BoundDirection::Lower)? }
+    } else {
+        owner_need_of(from_ext)?
     };
-    let into_need = match end(into)? {
-        External::Late => with alloc = alloc { non_local_upper_bound(externals, known, into)? },
-        ext => owner_need_of(ext)?,
+    let into_ext = end(into)?;
+    let into_need = if let External::Late = into_ext {
+        with alloc = alloc { non_local_bound(externals, known, into, BoundDirection::Upper)? }
+    } else {
+        owner_need_of(into_ext)?
     };
     Some(Requirement { from: from_need, into: into_need })
 }
@@ -1264,6 +1301,61 @@ mod env_tests {
         assert!(!apply_closure_env(&env_caps, ClosureEnvUse::FnOnceOnly, &mut bad, &mut forbid, alloc));
         assert_eq!(bad[5].1, External::Env);
         assert!(forbid.is_empty());
+    }
+
+    #[test]
+    fn bounds_keep_bfs_representative_across_cycles_and_equal_needs() {
+        let late = Origin(0);
+        let a = Origin(1);
+        let b = Origin(2);
+        let same = Origin(3);
+        let local = Origin(u32::MAX - 1);
+        let ext = [
+            (late, External::Late),
+            (a, External::Capture(1)),
+            (b, External::Capture(2)),
+            (same, External::Capture(2)),
+            (local, External::Env),
+            (local, External::Param(3)),
+        ];
+        with alloc = Alloc::global() {
+            let cycle = [(b, late), (a, late), (a, b), (b, a), (b, late)];
+            assert_eq!(non_local_bound(&ext, &cycle, late, BoundDirection::Upper), Some(Need::Capture(2)));
+            assert_eq!(non_local_bound(&ext, &cycle, late, BoundDirection::Lower), None);
+
+            // Same Need in another minimal SCC agrees only with the first representative.
+            let agree = [(b, late), (a, b), (b, a), (same, late)];
+            let disagree = [(a, late), (a, b), (b, a), (same, late)];
+            assert_eq!(non_local_bound(&ext, &agree, late, BoundDirection::Upper), Some(Need::Capture(2)));
+            assert_eq!(non_local_bound(&ext, &disagree, late, BoundDirection::Upper), None);
+
+            // a is found first but strictly dominated through a local vertex. An unrelated
+            // incoming edge in the transpose must not introduce an unreachable candidate.
+            let chain = [(a, late), (b, late), (a, local), (local, b), (b, same)];
+            assert_eq!(non_local_bound(&ext, &chain, late, BoundDirection::Upper), Some(Need::Capture(2)));
+            assert_eq!(non_local_bound(&ext, &[(local, late)], late, BoundDirection::Upper), Some(Need::Static));
+        }
+    }
+
+    #[test]
+    fn bounds_on_long_owner_chain_and_cycle() {
+        let alloc = Alloc::global();
+        let mut ext = guard(Vec::new(), alloc);
+        let mut known = guard(Vec::new(), alloc);
+        with alloc = alloc {
+            ext.0.push((Origin(0), External::Late));
+            for i in 1..=500u32 {
+                ext.0.push((Origin(i), External::Param(i)));
+                known.0.push((Origin(i), Origin(i - 1)));
+            }
+            assert_eq!(non_local_bound(&ext.0, &known.0, Origin(0), BoundDirection::Upper), Some(Need::Param(1)));
+            known.0.push((Origin(0), Origin(500)));
+            assert_eq!(non_local_bound(&ext.0, &known.0, Origin(0), BoundDirection::Upper), Some(Need::Param(1)));
+            assert_eq!(non_local_bound(&ext.0, &known.0, Origin(0), BoundDirection::Lower), Some(Need::Param(500)));
+            ext.0.push((Origin(501), External::Static));
+            known.0.push((Origin(250), Origin(501)));
+            assert_eq!(non_local_bound(&ext.0, &known.0, Origin(0), BoundDirection::Lower), Some(Need::Static));
+        }
     }
 
     #[test]

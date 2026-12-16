@@ -892,6 +892,13 @@ impl AdtParamUse {
 
 /// Read-only facts supplied to the sans-IO polymorphization analyzer (Rule 14, Rule 75).
 pub trait AnalysisFacts {
+    /// True only when resolution proves this expression calls its canonical standard
+    /// library item, including any nested calls or macro arguments. Even `core::mem`
+    /// can be shadowed. Without resolution defer to the checked walk with ItemKeys.
+    fn verified_std_call(&self, _expression: &[(&str, SyntaxKind)]) -> bool {
+        false
+    }
+
     /// Well-known `core::marker::PhantomData` ADT key, if present.
     fn phantom_data(&self) -> Option<ItemKey> {
         None
@@ -2355,7 +2362,8 @@ pub fn evaluate_poly_dedup_planted<'a>(
     Ok(PolyDedupDecision::Deduplicate { item, shape_key: canonical.shape_key, opt_tier, canonical })
 }
 
-const POLY_TEXT_DOMAIN: &str = "blaze-ladder poly-canon body text sig 6";
+// Invalidate callers canonicalized by the old spelling-only intrinsic recognizer.
+const POLY_TEXT_DOMAIN: &str = "blaze-ladder poly-canon body text sig 7";
 
 /// Computes a deterministic, trivia-free, table-index-independent [`ContentId`] digest covering a
 /// generic function's item text (without whitespace or comments), its optional enclosing `impl`
@@ -3013,6 +3021,7 @@ pub fn analyze_witness_free_plan<'a>(
     // 3. Structural recognizers for high-impact pure-layout / pointer-metadata / drop-wrapper /
     //    slice & raw-pointer `impl<T>` helpers.
     if let Some(special) = match_special_witness_free_plan(
+        facts,
         sig,
         is_impl_method,
         parent_params.as_slice(),
@@ -3155,7 +3164,8 @@ fn path_last_ident<'t>(toks: &[(&'t str, parser::SyntaxKind)]) -> Option<&'t str
 }
 
 /// Splits a call expression `<path> ( <args...> )` into `(last_ident, args_slice)`.
-fn match_simple_call<'t>(
+fn match_verified_std_call<'t>(
+    facts: &dyn AnalysisFacts,
     toks: &'t [(&'t str, parser::SyntaxKind)],
 ) -> Option<(&'t str, &'t [(&'t str, parser::SyntaxKind)])> {
     if toks.len() < 3 || toks.last().map(|(t, _)| *t) != Some(")") {
@@ -3165,6 +3175,9 @@ fn match_simple_call<'t>(
     if skip_balanced_delim(toks, open, "(", ")") != Some(toks.len() - 1) {
         return None;
     }
+    if !facts.verified_std_call(toks) {
+        return None;
+    }
     let ident = path_last_ident(toks.get(..open)?)?;
     Some((ident, toks.get(open + 1..toks.len() - 1)?))
 }
@@ -3172,6 +3185,7 @@ fn match_simple_call<'t>(
 /// Strips a leading `#[cfg(...)]? ub_checks::assert_unsafe_precondition!(...);` statement (if
 /// present), verifying that the precondition block mentions no reflection/type-identity tokens.
 fn strip_leading_ub_precondition<'t>(
+    facts: &dyn AnalysisFacts,
     mut toks: &'t [(&'t str, parser::SyntaxKind)],
 ) -> Option<&'t [(&'t str, parser::SyntaxKind)]> {
     // Skip optional `#[cfg(...)]` attribute directly preceding the UB precondition macro.
@@ -3199,6 +3213,9 @@ fn strip_leading_ub_precondition<'t>(
         _ => return None,
     };
     let close = skip_balanced_delim(toks, open, open_ch, close_ch)?;
+    if !facts.verified_std_call(&toks[..=close]) {
+        return None;
+    }
     // Soundness guard: precondition must never inspect TypeId / type_name / variant_count.
     for &(t, _) in toks.get(open + 1..close)? {
         if matches!(t, "TypeId" | "type_id" | "type_name" | "type_name_of_val" | "variant_count") {
@@ -3356,6 +3373,7 @@ fn where_clause_trivial_for_param(where_toks: &[(&str, parser::SyntaxKind)], t_n
 
 #[expect(clippy::too_many_arguments, reason = "pure structural recognizer taking parsed header/body token slices")]
 fn match_special_witness_free_plan<'a>(
+    facts: &dyn AnalysisFacts,
     sig: &blaze_typeck::FnSig<'_>,
     is_impl_method: bool,
     parent_params: &[OwnGenericParam<'_>],
@@ -3375,6 +3393,7 @@ fn match_special_witness_free_plan<'a>(
     let param_count = parent_count + own_count;
     let tys = sig.types;
     let inner = strip_unsafe_and_semi(body);
+    let match_simple_call = |tokens| match_verified_std_call(facts, tokens);
 
     let mk_usage = |flags: &[ParamUse], shared_ok: bool| -> WitnessFreePlan<'a> {
         let u = Covariant::new(with alloc = alloc { CapVec::from_slice(flags) }, alloc);
@@ -3525,7 +3544,7 @@ fn match_special_witness_free_plan<'a>(
         && is_ref_to_slice_param(tys, sig.output, 0)
         && let (WitnessParamPat::Ident(p0), WitnessParamPat::Ident(p1)) = (param_pats[0], param_pats[1])
     {
-        let tail = strip_leading_ub_precondition(inner).unwrap_or(inner);
+        let tail = strip_leading_ub_precondition(facts, inner).unwrap_or(inner);
         let deref_call = if tail.len() >= 3 && tail[0].0 == "&" && tail[1].0 == "*" {
             tail.get(2..).map(|rest| (false, rest))
         } else if tail.len() >= 4 && tail[0].0 == "&" && tail[1].0 == "mut" && tail[2].0 == "*" {
@@ -3602,40 +3621,22 @@ fn match_special_witness_free_plan<'a>(
         && sig.inputs.len() == 1
         && is_param_pty(tys, sig.inputs[0], 0)
         && is_unit_pty(tys, sig.output)
-        && let WitnessParamPat::Ident(p0) = param_pats[0]
-        && inner.len() >= 6
-        && inner[0].0 == "let"
-        && inner[1].0 == "_"
-        && inner[2].0 == "="
-        && let Some(("new", args)) = match_simple_call(&inner[3..])
-        && tokens_are(args, &[p0])
-        && inner[3..].iter().any(|(t, _)| *t == "ManuallyDrop")
     {
-        return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::DROP_GLUE], false)));
+        if let WitnessParamPat::Ident(p0) = param_pats[0] {
+            if tokens_are(inner, &["let", "_", "=", "ManuallyDrop", ":", ":", "new", "(", p0, ")"])
+                && facts.verified_std_call(&inner[3..])
+            {
+                return Ok(Some(mk_usage(&[ParamUse::BY_VALUE | ParamUse::DROP_GLUE], false)));
+            }
+        }
     }
 
     // Case 9: `core::mem::size_of<T>() -> usize`, `align_of<T>() -> usize`, `needs_drop<T: ?Sized>() -> bool`.
-    if own_count == 1
-        && trivial_own
-        && sig.inputs.is_empty()
-        && let Some(t_name) = own_params[0].name
-    {
+    if own_count == 1 && trivial_own && sig.inputs.is_empty() {
+        let Some(t_name) = own_params[0].name else { return Ok(None) };
         if is_usize_pty(tys, sig.output) {
-            // `<T as SizedTypeProperties>::SIZE` or `::ALIGN` (`::` lexes as two `:` tokens).
-            if inner.len() == 8
-                && inner[0].0 == "<"
-                && inner[1].0 == t_name
-                && inner[2].0 == "as"
-                && inner[3].0 == "SizedTypeProperties"
-                && inner[4].0 == ">"
-                && inner[5].0 == ":"
-                && inner[6].0 == ":"
-                && matches!(inner[7].0, "SIZE" | "ALIGN")
-            {
-                return Ok(Some(mk_usage(&[ParamUse::SIZE_ALIGN], false)));
-            }
-            // `intrinsics::size_of::<T>()` or `intrinsics::align_of::<T>()`
-            if is_zero_arg_intrinsic_of_param(inner, &["size_of", "align_of"], t_name) {
+            // Unresolved associated constants such as SizedTypeProperties::SIZE cannot prove layout use.
+            if is_zero_arg_intrinsic_of_param(facts, inner, &["size_of", "align_of"], t_name) {
                 return Ok(Some(mk_usage(&[ParamUse::SIZE_ALIGN], false)));
             }
         }
@@ -3643,14 +3644,13 @@ fn match_special_witness_free_plan<'a>(
             let nd_body = if inner.len() >= 3
                 && inner[0].0 == "const"
                 && inner[1].0 == "{"
-                && inner.last().map(|(t, _)| *t) == Some("}")
-                && let Some(mid) = inner.get(2..inner.len() - 1)
+                && skip_balanced_delim(inner, 1, "{", "}") == Some(inner.len() - 1)
             {
-                mid
+                &inner[2..inner.len() - 1]
             } else {
                 inner
             };
-            if is_zero_arg_intrinsic_of_param(nd_body, &["needs_drop"], t_name) {
+            if is_zero_arg_intrinsic_of_param(facts, nd_body, &["needs_drop"], t_name) {
                 return Ok(Some(mk_usage(&[ParamUse::DROP_GLUE], false)));
             }
         }
@@ -3705,7 +3705,7 @@ fn match_special_witness_free_plan<'a>(
     if own_count == 1
         && trivial_own
     {
-        let tail = strip_leading_ub_precondition(inner).unwrap_or(inner);
+        let tail = strip_leading_ub_precondition(facts, inner).unwrap_or(inner);
         let tail = strip_unsafe_and_semi(tail);
         if sig.inputs.len() == 1
             && is_ptr_to_param(tys, sig.inputs[0], 0)
@@ -3753,6 +3753,7 @@ fn match_special_witness_free_plan<'a>(
 
 /// Checks if `toks` is `<path>::<name>::<<t_name>>()` for one of `allowed_names`.
 fn is_zero_arg_intrinsic_of_param(
+    facts: &dyn AnalysisFacts,
     toks: &[(&str, parser::SyntaxKind)],
     allowed_names: &[&str],
     t_name: &str,
@@ -3767,7 +3768,12 @@ fn is_zero_arg_intrinsic_of_param(
     let Some(ident) = path_last_ident(prefix) else {
         return false;
     };
+    let path = if prefix.first().map(|t| t.0) == Some(":") { &prefix[2..] } else { prefix };
     allowed_names.contains(&ident)
+        && (tokens_are(path, &["core", ":", ":", "mem", ":", ":", ident])
+            || tokens_are(path, &["core", ":", ":", "intrinsics", ":", ":", ident])
+            || tokens_are(path, &["std", ":", ":", "mem", ":", ":", ident]))
+        && facts.verified_std_call(toks)
 }
 
 /// Pure-move `LayoutOnly` witness-free analysis for general unbounded generic functions
@@ -4178,7 +4184,7 @@ fn analyze_witness_free_impl_and_adts<'a>(
         }
     } else if let Some(p_idx) = match_nonnull_transmute_as_ptr(inner, param_pats, param_names.as_slice(), sig, facts) {
         Some(BodyFormMatch::TransmutePtr(p_idx))
-    } else if let Some(p_idx) = match_vec_len_assume_body(inner, param_pats, param_names.as_slice(), sig) {
+    } else if let Some(p_idx) = match_vec_len_assume_body(facts, inner, param_pats, param_names.as_slice(), sig) {
         Some(BodyFormMatch::VecLenAssume { param_idx: p_idx })
     } else if is_pure_field_proj_expr(inner, param_pats, param_names.as_slice())
         || is_pure_ctor_expr(inner, param_pats, param_names.as_slice())
@@ -4565,6 +4571,9 @@ fn match_nonnull_transmute_as_ptr(
     {
         return None;
     }
+    if !facts.verified_std_call(inner) {
+        return None;
+    }
     let callee = &inner[..inner.len() - 3];
     // Either `<path>::transmute` or `<path>::transmute::<Self, *(mut|const) T>`.
     if let Some(turbo) = callee.iter().position(|(t, _)| *t == "<") {
@@ -4597,6 +4606,7 @@ fn match_nonnull_transmute_as_ptr(
 /// Matches `alloc::vec::Vec::len`:
 /// `let <id> = self.<field>; unsafe { <path>::assume(<id> <= <T>::MAX_SLICE_LEN) }; <id>`.
 fn match_vec_len_assume_body(
+    facts: &dyn AnalysisFacts,
     inner: &[(&str, parser::SyntaxKind)],
     param_pats: &[WitnessParamPat<'_>],
     param_names: &[Option<&str>],
@@ -4627,7 +4637,7 @@ fn match_vec_len_assume_body(
     // Middle statement: `unsafe { <path>::assume(var_id <= T::MAX_SLICE_LEN) } ;`
     let mid = inner.get(7..inner.len() - 1)?;
     let mid = strip_unsafe_and_semi(mid);
-    let ("assume", args) = match_simple_call(mid)? else {
+    let ("assume", args) = match_verified_std_call(facts, mid)? else {
         return None;
     };
     if args.len() == 7
@@ -8270,6 +8280,9 @@ mod tests {
         let cases = [
             (Which::PtrMask, ParamUse::OPAQUE_PTR),
             (Which::SizeOf, ParamUse::SIZE_ALIGN),
+            (Which::AlignOf, ParamUse::SIZE_ALIGN),
+            (Which::SizeOfVal, ParamUse::SIZE_ALIGN),
+            (Which::AlignOfVal, ParamUse::SIZE_ALIGN),
             (Which::NeedsDrop, ParamUse::DROP_GLUE | ParamUse::SIZE_ALIGN),
             (Which::TypeId, ParamUse::REFLECTION),
             (Which::TypeName, ParamUse::REFLECTION),
@@ -9546,6 +9559,11 @@ mod tests {
 
         struct PhantomOnlyFacts(ItemKey);
         impl AnalysisFacts for PhantomOnlyFacts {
+            fn verified_std_call(&self, expression: &[(&str, SyntaxKind)]) -> bool {
+                matches!(expression.first().map(|t| t.0),
+                    Some("drop_glue" | "ptr_metadata" | "aggregate_raw_ptr" | "from_raw_parts"
+                        | "ub_checks" | "ptr" | "crate"))
+            }
             fn phantom_data(&self) -> Option<ItemKey> {
                 Some(self.0)
             }
@@ -9800,6 +9818,9 @@ mod tests {
         outer: ItemKey,
     }
     impl AnalysisFacts for ImplTestFacts {
+        fn verified_std_call(&self, expression: &[(&str, SyntaxKind)]) -> bool {
+            matches!(expression.first().map(|t| t.0), Some("mem" | "ptr"))
+        }
         fn phantom_data(&self) -> Option<ItemKey> { Some(self.phantom) }
         fn non_null(&self) -> Option<ItemKey> { Some(self.nonnull) }
         fn manually_drop(&self) -> Option<ItemKey> { Some(self.md) }
@@ -9850,6 +9871,63 @@ mod tests {
             param_regions: &[],
             param_views: &[],
         }
+    }
+
+    #[test]
+    fn layout_intrinsics_require_verified_origin() {
+        struct RejectLookup;
+        impl AnalysisFacts for RejectLookup {
+            fn verified_std_call(&self, expression: &[(&str, SyntaxKind)]) -> bool {
+                panic!("unexpected resolution request for noncanonical path {expression:?}");
+            }
+        }
+        struct ResolvedSizeOf;
+        impl AnalysisFacts for ResolvedSizeOf {
+            fn verified_std_call(&self, expression: &[(&str, SyntaxKind)]) -> bool {
+                tokens_are(expression, &["core", ":", ":", "mem", ":", ":", "size_of", ":", ":", "<", "T", ">", "(", ")"])
+                    || tokens_are(expression, &["core", ":", ":", "intrinsics", ":", ":", "size_of", ":", ":", "<", "T", ">", "(", ")"])
+            }
+        }
+
+        let frame = test_frame();
+        let erased = blaze_own::Erased::new(&frame);
+        let alloc = erased.handle();
+        let mut types = PortableTys::new_in(alloc);
+        let usize_ty = types.intern(PNode::Uint(UintTy::Usize)).unwrap();
+        let bool_ty = types.intern(PNode::Bool).unwrap();
+        let unit = types.intern(PNode::Tuple(List::EMPTY)).unwrap();
+        let param = types.intern(PNode::Param(0)).unwrap();
+        let inputs = [param];
+        let classify = |text: &str, inputs: &[PTy], output: PTy, facts: &dyn AnalysisFacts| {
+            let sig = impl_test_sig(types.view(), 0, 1, false, inputs, output);
+            let plan = analyze_witness_free_plan(
+                &sig, blaze_build::Abi::Rust, false, text, None, facts, alloc, alloc,
+            ).unwrap();
+            let WitnessFreePlan::Usage { usage, .. } = plan else {
+                panic!("unexpected special plan for {text}");
+            };
+            usage[0]
+        };
+        for text in [
+            "fn f<T>() -> usize { size_of::<T>() }",
+            "fn f<T>() -> usize { other::size_of::<T>() }",
+            "fn f<T>() -> usize { other::align_of::<T>() }",
+            "fn f<T>() -> usize { other::core::mem::size_of::<T>() }",
+            "fn f<T>() -> usize { <T as SizedTypeProperties>::SIZE }",
+        ] {
+            assert_eq!(classify(text, &[], usize_ty, &RejectLookup).level(), CanonLevel::Concrete, "{text}");
+        }
+        for text in [
+            "fn f<T>() -> usize { core::mem::size_of::<T>() }",
+            "fn f<T>() -> usize { core::intrinsics::size_of::<T>() }",
+        ] {
+            assert_eq!(classify(text, &[], usize_ty, &NoFacts).level(), CanonLevel::Concrete, "{text}");
+            assert_eq!(classify(text, &[], usize_ty, &ResolvedSizeOf), ParamUse::SIZE_ALIGN, "{text}");
+        }
+        let fake_drop = "fn f<T>() -> bool { other::needs_drop::<T>() }";
+        assert_eq!(classify(fake_drop, &[], bool_ty, &NoFacts).level(), CanonLevel::Concrete);
+        let fake_forget = "fn f<T>(t: T) { let _ = ManuallyDrop::new(t); }";
+        assert_eq!(classify(fake_forget, &inputs, unit, &NoFacts).level(), CanonLevel::Concrete);
     }
 
     #[test]

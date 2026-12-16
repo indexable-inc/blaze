@@ -9,6 +9,7 @@
 //!   (`specialize_generic_inline_fors`), creating a specialized `FnHead` + unrolled `Body` +
 //!   `Checked` and reaching every newly discovered callee.
 
+use blaze_build::layout::{LayoutCx, LayoutFacts, Layouts, Missing, ReprAttrs, Tail, ValidRange};
 use blaze_hash::cap::{Map, Set};
 use blaze_ids::Hasher;
 use blaze_scope::body_macros::Prepares;
@@ -402,10 +403,10 @@ impl NeedMeta {
         r: &Records<'_, 'n, S>,
         tys: PTys<'_>,
         ty: Option<PTy>,
-        args: MetaArgsView<'_, 'a>,
+        args: &mut MetaArgsView<'_, 'a>,
         spelling: Option<&dyn Fn(tc::Name) -> Option<&'s str>>,
         alloc: Alloc<'a>,
-    ) -> (Covariant<'a, String>, u64, u64, &'static str) {
+    ) -> Result<(Covariant<'a, String>, u64, u64, &'static str), &'static str> {
         with alloc = alloc {
             let mut ty_name = Covariant::new(String::new(), alloc);
             if self.ty_name {
@@ -415,19 +416,23 @@ impl NeedMeta {
                     ty_name.push('_');
                 }
             }
-            let (size, align) = ty.filter(|_| self.layout)
-                .map_or((0, 1), |ty| pty_size_align(r, tys, ty, args.layouts));
+            let (size, align) = if self.layout {
+                let layouts = args.layouts.get_or_insert_with(|| FieldLayouts::new(alloc));
+                layouts.size_align(&ReflectionFacts(r.store), tys, ty.ok_or("missing field type")?)?
+            } else {
+                (0, 1)
+            };
             let type_tag = ty.filter(|_| self.type_tag)
                 .map_or("opaque", |ty| pty_type_tag(r, tys, ty, args.tags));
-            (ty_name, size, align, type_tag)
+            Ok((ty_name, size, align, type_tag))
         }
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct MetaArgsView<'s, 'a> {
     names: &'s [Covariant<'a, String>],
-    layouts: &'s [(u64, u64)],
+    layouts: Option<FieldLayouts<'a>>,
     tags: &'s [&'static str],
 }
 
@@ -1390,347 +1395,122 @@ fn pty_type_tag<'n, S: NamesSource<'n>>(
     "opaque"
 }
 
-/// Rounds `offset` up to the next multiple of power-of-two `align`.
-#[inline]
-const fn round_up_align(offset: u64, align: u64) -> u64 {
-    if align <= 1 {
-        return offset;
+/// Supply the same ADT facts as code generation. A missing head or discriminant
+/// must refuse reflection, since guessing a representation changes field sizes.
+struct ReflectionFacts<'s, 'n>(&'s super::heads::Store<'n>);
+
+impl LayoutFacts for ReflectionFacts<'_, '_> {
+    fn adt(&self, key: ItemKey) -> Option<tc::Adt<'_>> {
+        let row = self.0.adts.get(&key)?;
+        Some(tc::Adt {
+            kind: row.kind,
+            generics: row.generics,
+            variants: &row.variants,
+            fields: &row.fields,
+            types: self.0.tys.view(),
+        })
     }
-    let rem = offset % align;
-    if rem == 0 { offset } else { offset.saturating_add(align - rem) }
+
+    fn repr(&self, key: ItemKey) -> Result<ReprAttrs, Missing> {
+        self.0.adts.get(&key).map(|row| row.repr).ok_or(Missing { item: key })
+    }
+
+    fn discriminant(&self, key: ItemKey, variant: u32) -> Result<Option<i128>, Missing> {
+        self.0.adts.get(&key)
+            .and_then(|row| row.discrs.get(blaze_own::blaze_int::idx(variant)))
+            .copied().map(Some).ok_or(Missing { item: key })
+    }
+
+    fn valid_range(&self, key: ItemKey) -> Result<ValidRange, Missing> {
+        self.0.adts.get(&key).map(|row| row.valid).ok_or(Missing { item: key })
+    }
 }
 
-/// Computes deterministic `(size, align)` in bytes for `root` on 64-bit targets (iterative,
-/// bounded by `MAX_TY_WALK`, zero recursion). Respects `#[repr(C)]`, `#[repr(transparent)]`,
-/// `#[repr(packed)]`, `#[repr(align(N))]`, tuples, structural records, arrays, wide pointers, and
-/// substituted generic parameter layouts (`param_layouts`).
-fn pty_size_align<'n, S: NamesSource<'n>>(
-    r: &Records<'_, 'n, S>,
-    tys: PTys<'_>,
-    root: PTy,
-    param_layouts: &[(u64, u64)],
-) -> (u64, u64) using alloc: Alloc<'_> {
-    #[cfg(test)]
-    tests::count(tests::Work::Layout);
-    #[derive(Clone, Copy)]
-    enum AggMode {
-        C { packed_max: Option<u64>, min_align: u64 },
-        Rust { packed_max: Option<u64>, min_align: u64 },
-        Union { packed_max: Option<u64>, min_align: u64 },
-    }
-    enum Frame {
-        Array { count: u64 },
-        Agg {
-            tys_in_store: bool,
-            mode: AggMode,
-            start: usize,
-            end: usize,
-            next: usize,
-            child_depth: u32,
-            results_start: usize,
-        },
-    }
-    let mut stack: Covariant<'_, Vec<Frame>> = Covariant::new(Vec::new(), alloc);
-    let mut pending: Covariant<'_, Vec<PTy>> = Covariant::new(Vec::new(), alloc);
-    let mut results: Covariant<'_, Vec<(u64, u64)>> = Covariant::new(Vec::new(), alloc);
-    let mut cur = (root, false, 0u32);
-    let mut resolved: Option<(u64, u64)> = None;
-    let mut steps = 0usize;
-    let store_tys = r.store.tys.view();
+/// Keep the actual type and const arguments across the head lookup. Substituting
+/// only their sizes would lose array lengths and nested enum payload types.
+struct FieldLayouts<'a> {
+    ground: PortableTys<'a>,
+    args: OwnVec<PTy, Alloc<'a>>,
+    layouts: Layouts<Alloc<'a>>,
+    checked_nodes: usize,
+}
 
-    loop {
-        steps += 1;
-        if steps > MAX_TY_WALK {
-            return (0, 1);
+impl<'a> FieldLayouts<'a> {
+    fn new(alloc: Alloc<'a>) -> Self {
+        Self {
+            ground: PortableTys::new_in(alloc),
+            args: OwnVec::new_in(alloc),
+            layouts: Layouts::new_in(alloc),
+            checked_nodes: 0,
         }
-        if let Some(val) = resolved.take() {
-            let Some(top) = stack.last_mut() else {
-                return val;
-            };
-            match top {
-                Frame::Array { count } => {
-                    let count = *count;
-                    stack.pop();
-                    let (es, ea) = val;
-                    resolved = Some(if es == 0 || count == 0 {
-                        (0, ea.max(1))
-                    } else {
-                        (es.saturating_mul(count), ea.max(1))
-                    });
-                }
-                Frame::Agg { tys_in_store, mode, start, end, next, child_depth, results_start } => {
-                    results.push(val);
-                    if let Some(&child_ty) =
-                        (*next < *end).then(|| pending.as_slice().get(*next)).flatten()
-                    {
-                        *next += 1;
-                        cur = (child_ty, *tys_in_store, *child_depth);
-                    } else {
-                        let mode = *mode;
-                        let base_p = *start;
-                        let base_r = *results_start;
-                        stack.pop();
-                        let slice = results.as_slice().get(base_r..).unwrap_or(&[]);
-                        let out = match mode {
-                            AggMode::C { packed_max, min_align } => {
-                                let mut off = 0u64;
-                                let mut max_a = min_align.max(1);
-                                for &(sz, al) in slice {
-                                    let eff_a = packed_max.map_or(al, |pm| al.min(pm)).max(1);
-                                    if eff_a > max_a {
-                                        max_a = eff_a;
-                                    }
-                                    off = round_up_align(off, eff_a).saturating_add(sz);
-                                }
-                                (round_up_align(off, max_a), max_a)
-                            }
-                            AggMode::Rust { packed_max, min_align } => {
-                                // Match `blaze_build::layout` Rust repr: sort fields descending by
-                                // effective alignment (stable by index) and round total size to max_align.
-                                let mut order: Covariant<'_, Vec<(u64, u64, usize)>> =
-                                    Covariant::new(Vec::with_capacity(slice.len()), alloc);
-                                let mut max_a = min_align.max(1);
-                                for (i, &(sz, al)) in slice.iter().enumerate() {
-                                    let eff_a = packed_max.map_or(al, |pm| al.min(pm)).max(1);
-                                    if eff_a > max_a {
-                                        max_a = eff_a;
-                                    }
-                                    order.push((eff_a, sz, i));
-                                }
-                                order.as_mut_slice().sort_unstable_by(|a, b| {
-                                    b.0.cmp(&a.0).then_with(|| a.2.cmp(&b.2))
-                                });
-                                let mut off = 0u64;
-                                for &(eff_a, sz, _) in order.as_slice() {
-                                    off = round_up_align(off, eff_a).saturating_add(sz);
-                                }
-                                (round_up_align(off, max_a), max_a)
-                            }
-                            AggMode::Union { packed_max, min_align } => {
-                                let mut max_sz = 0u64;
-                                let mut max_a = min_align.max(1);
-                                for &(sz, al) in slice {
-                                    let eff_a = packed_max.map_or(al, |pm| al.min(pm)).max(1);
-                                    if eff_a > max_a {
-                                        max_a = eff_a;
-                                    }
-                                    if sz > max_sz {
-                                        max_sz = sz;
-                                    }
-                                }
-                                (round_up_align(max_sz, max_a), max_a)
-                            }
-                        };
-                        pending.truncate(base_p);
-                        results.truncate(base_r);
-                        resolved = Some(out);
-                    }
-                }
-            }
-            continue;
-        }
+    }
 
-        let (mut ty, in_store, mut depth) = cur;
-        let active_tys = if in_store { store_tys } else { tys };
+    /// Discover nested ADT heads before borrowing the store's field slices.
+    /// The shared layout table retains each completed child for size_align.
+    fn prepare<'n, S: NamesSource<'n>>(
+        &mut self,
+        r: &mut Records<'_, 'n, S>,
+        root: PTy,
+    ) -> Result<(), &'static str> {
+        let scratch = self.ground.alloc();
         loop {
-            if depth >= 16 {
-                resolved = Some((8, 8));
-                break;
+            let facts = ReflectionFacts(r.store);
+            let mut cx = LayoutCx { ground: &mut self.ground, facts: &facts, scratch };
+            let Err(error) = self.layouts.of(root, &mut cx) else {
+                return Ok(());
+            };
+            let blaze_build::layout::Refusal::NoAdt(missing) = error.why else {
+                return Err("aggregate layout requires concrete field types and lengths");
+            };
+            if r.store.adts.contains_key(&missing) {
+                return Err("aggregate layout has incomplete ADT facts");
             }
-            if let Some(PNode::Pat(base, _)) = active_tys.get(ty) {
-                ty = *base;
-                depth += 1;
-                continue;
+            let lib = r.keys.library_in(r.names, missing).ok_or("field definition is unavailable")?;
+            r.store.ensure(r.names, r.keys, Want::Adt(lib))
+                .map_err(|_| "field definition could not be loaded")?;
+            if !r.store.adts.contains_key(&missing) {
+                return Err("field definition did not provide the requested ADT");
             }
-            break;
         }
-        if resolved.is_some() {
-            continue;
-        }
+    }
 
-        match active_tys.get(ty) {
-            Some(PNode::Bool | PNode::Int(tc::IntTy::I8) | PNode::Uint(tc::UintTy::U8)) => {
-                resolved = Some((1, 1));
-            }
-            Some(
-                PNode::Int(tc::IntTy::I16)
-                | PNode::Uint(tc::UintTy::U16)
-                | PNode::Float(tc::FloatTy::F16),
-            ) => resolved = Some((2, 2)),
-            Some(
-                PNode::Int(tc::IntTy::I32)
-                | PNode::Uint(tc::UintTy::U32)
-                | PNode::Float(tc::FloatTy::F32)
-                | PNode::Char,
-            ) => resolved = Some((4, 4)),
-            Some(
-                PNode::Int(tc::IntTy::I64 | tc::IntTy::Isize)
-                | PNode::Uint(tc::UintTy::U64 | tc::UintTy::Usize)
-                | PNode::Float(tc::FloatTy::F64)
-                | PNode::FnPtr(..),
-            ) => resolved = Some((8, 8)),
-            Some(
-                PNode::Int(tc::IntTy::I128)
-                | PNode::Uint(tc::UintTy::U128)
-                | PNode::Float(tc::FloatTy::F128),
-            ) => resolved = Some((16, 16)),
-            Some(PNode::Int(tc::IntTy::Bits(w))) => {
-                let b = u64::from(tc::IntTy::Bits(*w).storage_bytes(64));
-                resolved = Some((b, b));
-            }
-            Some(PNode::Uint(tc::UintTy::Bits(w))) => {
-                let b = u64::from(tc::UintTy::Bits(*w).storage_bytes(64));
-                resolved = Some((b, b));
-            }
-            Some(PNode::Never) => resolved = Some((0, 1)),
-            Some(PNode::Ref(_, inner) | PNode::OutRef(inner) | PNode::Ptr(_, inner)) => {
-                let wide = matches!(
-                    active_tys.get(*inner),
-                    Some(PNode::Str | PNode::Slice(_) | PNode::Dynamic(_))
-                );
-                resolved = Some(if wide { (16, 8) } else { (8, 8) });
-            }
-            Some(PNode::Array(elem, len_ty)) => {
-                let count = match active_tys.get(*len_ty) {
-                    Some(PNode::ConstValue { bits, .. }) => {
-                        match blaze_own::blaze_int::Cast::<u128, u64>::narrow(*bits) {
-                            Ok(n) => n,
-                            Err(blaze_own::blaze_int::Narrowed { .. }) => 0,
-                        }
-                    }
-                    _ => 0,
+    fn size_align(
+        &mut self,
+        facts: &dyn LayoutFacts,
+        tys: PTys<'_>,
+        ty: PTy,
+    ) -> Result<(u64, u64), &'static str> {
+        #[cfg(test)]
+        tests::count(tests::Work::Layout);
+        let root = self.ground.copy_from(tys, ty, Some(&self.args))
+            .map_err(|_| "field type or array length could not be substituted")?;
+        // Layouts::of checks every nested array length via PTys::value_u64
+        // and lays out every enum variant, including its repr-specific padding.
+        let scratch = self.ground.alloc();
+        let mut cx = LayoutCx { ground: &mut self.ground, facts, scratch };
+        let id = self.layouts.of(root, &mut cx)
+            .map_err(|_| "field layout requires a known definition and concrete field types and lengths")?;
+        // The layout engine consumes bits. Also require the declared usize
+        // type, including for arrays introduced while grounding ADT fields.
+        let ground = self.ground.view();
+        for node in ground.nodes().skip(self.checked_nodes) {
+            if let PNode::Array(_, len) = node {
+                let Some(PNode::ConstValue { ty, .. }) = ground.get(*len) else {
+                    return Err("array length is not a concrete constant");
                 };
-                stack.push(Frame::Array { count });
-                cur = (*elem, in_store, depth + 1);
-            }
-            Some(PNode::Tuple(l)) | Some(PNode::Record(_, l)) => {
-                let elems = active_tys.list(*l).unwrap_or(&[]);
-                if elems.is_empty() {
-                    resolved = Some((0, 1));
-                } else {
-                    let start = pending.len();
-                    for &e in elems {
-                        pending.push(e);
-                    }
-                    let end = pending.len();
-                    let results_start = results.len();
-                    if let Some(&first) = pending.as_slice().get(start) {
-                        stack.push(Frame::Agg {
-                            tys_in_store: in_store,
-                            mode: AggMode::Rust { packed_max: None, min_align: 1 },
-                            start,
-                            end,
-                            next: start + 1,
-                            child_depth: depth + 1,
-                            results_start,
-                        });
-                        cur = (first, in_store, depth + 1);
-                    } else {
-                        resolved = Some((0, 1));
-                    }
+                if !matches!(ground.get(*ty), Some(PNode::Uint(tc::UintTy::Usize)))
+                    || ground.value_u64(*len).is_none()
+                {
+                    return Err("array length must be a valid usize");
                 }
             }
-            Some(PNode::Param(i)) => {
-                let val = param_layouts
-                    .get(blaze_own::blaze_int::idx(*i))
-                    .copied()
-                    .unwrap_or((0, 1));
-                resolved = Some(val);
-            }
-            Some(PNode::Adt(k, _)) => {
-                let phantom = super::langs::lang_name(tc::LangItem::PhantomData)
-                    .and_then(|n| r.index.lang(n))
-                    .map(super::keys::checker_of);
-                if phantom == Some(*k) {
-                    resolved = Some((0, 1));
-                    continue;
-                }
-                let Some(adt) = r.store.adts.get(k) else {
-                    resolved = Some((0, 1));
-                    continue;
-                };
-                let packed_max = adt.repr.packed.map(|log2| 1u64 << u32::from(log2));
-                let min_align = adt.repr.align.map_or(1u64, |log2| 1u64 << u32::from(log2));
-                match adt.kind {
-                    tc::AdtKind::Struct | tc::AdtKind::Union => {
-                        let Some(v) = adt.variants.first() else {
-                            resolved = Some((0, min_align));
-                            continue;
-                        };
-                        let fields = adt.fields.get(v.fields.range()).unwrap_or(&[]);
-                        if fields.is_empty() {
-                            resolved = Some((0, min_align));
-                            continue;
-                        }
-                        let start = pending.len();
-                        for f in fields {
-                            pending.push(f.ty);
-                        }
-                        let end = pending.len();
-                        let results_start = results.len();
-                        let mode = if adt.kind == tc::AdtKind::Union {
-                            AggMode::Union { packed_max, min_align }
-                        } else if adt.repr.c || adt.repr.transparent {
-                            AggMode::C { packed_max, min_align }
-                        } else {
-                            AggMode::Rust { packed_max, min_align }
-                        };
-                        if let Some(&first) = pending.as_slice().get(start) {
-                            stack.push(Frame::Agg {
-                                tys_in_store: true,
-                                mode,
-                                start,
-                                end,
-                                next: start + 1,
-                                child_depth: depth + 1,
-                                results_start,
-                            });
-                            cur = (first, true, depth + 1);
-                        } else {
-                            resolved = Some((0, min_align));
-                        }
-                    }
-                    tc::AdtKind::Enum => {
-                        if adt.variants.is_empty() {
-                            resolved = Some((0, min_align));
-                        } else {
-                            let tag_sz = match super::heads::discr_ty(adt.repr) {
-                                tc::DiscrRepr::Int(tc::IntTy::I8)
-                                | tc::DiscrRepr::Uint(tc::UintTy::U8) => 1u64,
-                                tc::DiscrRepr::Int(tc::IntTy::I16)
-                                | tc::DiscrRepr::Uint(tc::UintTy::U16) => 2u64,
-                                tc::DiscrRepr::Int(tc::IntTy::I32)
-                                | tc::DiscrRepr::Uint(tc::UintTy::U32) => 4u64,
-                                tc::DiscrRepr::Int(tc::IntTy::I64 | tc::IntTy::Isize)
-                                | tc::DiscrRepr::Uint(tc::UintTy::U64 | tc::UintTy::Usize) => 8u64,
-                                tc::DiscrRepr::Int(tc::IntTy::I128)
-                                | tc::DiscrRepr::Uint(tc::UintTy::U128) => 16u64,
-                                tc::DiscrRepr::Int(tc::IntTy::Bits(w)) => {
-                                    u64::from(tc::IntTy::Bits(w).storage_bytes(64))
-                                }
-                                tc::DiscrRepr::Uint(tc::UintTy::Bits(w)) => {
-                                    u64::from(tc::UintTy::Bits(w).storage_bytes(64))
-                                }
-                                tc::DiscrRepr::Unread => {
-                                    if adt.variants.len() <= 1 {
-                                        0
-                                    } else if adt.variants.len() <= 256 {
-                                        1
-                                    } else if adt.variants.len() <= 65536 {
-                                        2
-                                    } else {
-                                        4
-                                    }
-                                }
-                            };
-                            let al = tag_sz.max(min_align).max(1);
-                            resolved = Some((round_up_align(tag_sz, al), al));
-                        }
-                    }
-                }
-            }
-            _ => resolved = Some((0, 1)),
         }
+        self.checked_nodes = ground.len();
+        let layout = self.layouts.get(id);
+        if layout.tail != Tail::Sized {
+            return Err("an unsized field has no static layout");
+        }
+        Ok((layout.size, layout.align_bytes()))
     }
 }
 
@@ -1744,7 +1524,7 @@ enum FieldStep<'a> {
         inner: PTy,
         adt_key: tc::ItemKey,
         adt_arg_names: Covariant<'a, Vec<Covariant<'a, String>>>,
-        adt_arg_layouts: Covariant<'a, Vec<(u64, u64)>>,
+        adt_arg_layouts: Option<FieldLayouts<'a>>,
         adt_arg_tags: Covariant<'a, Vec<&'static str>>,
     },
 }
@@ -1757,6 +1537,7 @@ fn extract_fields_step<'n, 'a, S: NamesSource<'n>>(
     ty: PTy,
     body_spell: &Spelling<'_>,
     need: NeedMeta,
+    prepared: Option<FieldLayouts<'a>>,
     alloc: Alloc<'a>,
 ) -> FieldStep<'a> {
     with alloc = alloc {
@@ -1782,7 +1563,13 @@ fn extract_fields_step<'n, 'a, S: NamesSource<'n>>(
                         }
                     },
                 };
-                let elem_tys = tys.list(elem_list).unwrap_or(&[]);
+                let Ok(elem_tys) = tys.list(elem_list) else {
+                    return FieldStep::Done(IterKind::NotIterable("invalid record field types"));
+                };
+                if elem_tys.len() != names.len() {
+                    return FieldStep::Done(IterKind::NotIterable("record field names and types differ in length"));
+                }
+                let mut args = MetaArgsView { layouts: prepared, ..MetaArgsView::default() };
                 let mut fields: Covariant<'a, Vec<FieldSpec<'a>>> = Covariant::new(Vec::with_capacity(names.len()), alloc);
                 for (idx, &nm) in names.iter().enumerate() {
                     let text = match r.store.maps.record_field_name(nm) {
@@ -1798,44 +1585,59 @@ fn extract_fields_step<'n, 'a, S: NamesSource<'n>>(
                     };
                     let name = Covariant::new(String::from_str(text), alloc);
                     let access = Covariant::new(String::from_str(text), alloc);
-                    let (ty_name, size, align, type_tag) = need.describe(
-                        r, tys, elem_tys.get(idx).copied(), MetaArgsView::default(),
+                    let (ty_name, size, align, type_tag) = match need.describe(
+                        r, tys, elem_tys.get(idx).copied(), &mut args,
                         Some(&|name| body_spell.get(name).ok()), alloc,
-                    );
+                    ) {
+                        Ok(meta) => meta,
+                        Err(why) => return FieldStep::Done(IterKind::NotIterable(why)),
+                    };
                     fields.push(FieldSpec { name, access, ty_name, size, align, type_tag });
                 }
                 FieldStep::Done(IterKind::Concrete { shape: AggShape::Record(schema), ref_mutbl, fields })
             }
             PNode::Tuple(elems) => {
-                let count = usize::try_from(elems.len).unwrap_or(0);
-                let elem_tys = tys.list(elems).unwrap_or(&[]);
+                let Ok(elem_tys) = tys.list(elems) else {
+                    return FieldStep::Done(IterKind::NotIterable("invalid tuple field types"));
+                };
+                let count = elem_tys.len();
+                let mut args = MetaArgsView { layouts: prepared, ..MetaArgsView::default() };
                 let mut fields: Covariant<'a, Vec<FieldSpec<'a>>> = Covariant::new(Vec::with_capacity(count), alloc);
                 for idx in 0..count {
                     let mut name = Covariant::new(String::new(), alloc);
                     format_into(&mut name, format_args!("{idx}"));
                     let mut access = Covariant::new(String::new(), alloc);
                     format_into(&mut access, format_args!("{idx}"));
-                    let (ty_name, size, align, type_tag) = need.describe(
-                        r, tys, elem_tys.get(idx).copied(), MetaArgsView::default(),
+                    let (ty_name, size, align, type_tag) = match need.describe(
+                        r, tys, elem_tys.get(idx).copied(), &mut args,
                         Some(&|name| body_spell.get(name).ok()), alloc,
-                    );
+                    ) {
+                        Ok(meta) => meta,
+                        Err(why) => return FieldStep::Done(IterKind::NotIterable(why)),
+                    };
                     fields.push(FieldSpec { name, access, ty_name, size, align, type_tag });
                 }
                 FieldStep::Done(IterKind::Concrete { shape: AggShape::Tuple(count), ref_mutbl, fields })
             }
             PNode::Adt(adt_key, adt_args) => {
                 let mut adt_arg_names = Covariant::new(Vec::new(), alloc);
-                let mut adt_arg_layouts = Covariant::new(Vec::new(), alloc);
+                let mut adt_arg_layouts = need.layout.then(|| FieldLayouts::new(alloc));
                 let mut adt_arg_tags = Covariant::new(Vec::new(), alloc);
                 if need.ty_name || need.layout || need.type_tag {
-                    for &arg_ty in tys.list(adt_args).unwrap_or(&[]) {
+                    let Ok(adt_args) = tys.list(adt_args) else {
+                        return FieldStep::Done(IterKind::NotIterable("invalid generic argument list"));
+                    };
+                    for &arg_ty in adt_args {
                         if need.ty_name {
                             let mut s = Covariant::new(String::new(), alloc);
                             format_pty_name(r, tys, arg_ty, &[], Some(&|name| body_spell.get(name).ok()), &mut s);
                             adt_arg_names.push(s);
                         }
-                        if need.layout {
-                            adt_arg_layouts.push(pty_size_align(r, tys, arg_ty, &[]));
+                        if let Some(layouts) = &mut adt_arg_layouts {
+                            let Ok(arg) = layouts.ground.copy_from(tys, arg_ty, None) else {
+                                return FieldStep::Done(IterKind::NotIterable("invalid field layout argument"));
+                            };
+                            layouts.args.push(arg);
                         }
                         if need.type_tag {
                             adt_arg_tags.push(pty_type_tag(r, tys, arg_ty, &[]));
@@ -1844,7 +1646,15 @@ fn extract_fields_step<'n, 'a, S: NamesSource<'n>>(
                 }
                 FieldStep::Adt { ref_mutbl, inner, adt_key, adt_arg_names, adt_arg_layouts, adt_arg_tags }
             }
-            _ => FieldStep::Done(IterKind::NotIterable(
+            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_)
+            | PNode::Float(_) | PNode::Str | PNode::Never | PNode::Union(_)
+            | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..)
+            | PNode::Slice(_) | PNode::Pat(..) | PNode::FnDef(..) | PNode::FnPtr(..)
+            | PNode::Closure { .. } | PNode::Future(..) | PNode::Coroutine { .. }
+            | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+            | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::Dynamic(_)
+            | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_)
+            | PNode::Foreign(_) => FieldStep::Done(IterKind::NotIterable(
                 "inline for requires a structural record, tuple, struct, or enum (or a reference to one)",
             )),
         }
@@ -1858,7 +1668,7 @@ fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
     ref_mutbl: Option<tc::Mutbl>,
     inner: PTy,
     adt_key: tc::ItemKey,
-    args: MetaArgsView<'_, 'a>,
+    mut args: MetaArgsView<'_, 'a>,
     need: NeedMeta,
     alloc: Alloc<'a>,
 ) -> IterKind<'a> {
@@ -1867,6 +1677,19 @@ fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
             if let Some(lib) = r.keys.library_in(r.names, adt_key) {
                 if r.store.ensure(r.names, r.keys, Want::Adt(lib)).is_err() {
                     return IterKind::NotIterable("struct definition could not be loaded");
+                }
+            }
+        }
+        if let Some(layouts) = &mut args.layouts {
+            if matches!(r.store.adts.get(&adt_key).map(|adt| adt.kind), Some(tc::AdtKind::Struct)) {
+                let Ok(params) = layouts.ground.intern_list(&layouts.args) else {
+                    return IterKind::NotIterable("invalid struct arguments");
+                };
+                let Ok(root) = layouts.ground.intern(PNode::Adt(adt_key, params)) else {
+                    return IterKind::NotIterable("invalid struct type");
+                };
+                if let Err(why) = layouts.prepare(r, root) {
+                    return IterKind::NotIterable(why);
                 }
             }
         }
@@ -1907,8 +1730,10 @@ fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
                     format_into(&mut name, format_args!("{idx}"));
                     let mut access = Covariant::new(String::new(), alloc);
                     format_into(&mut access, format_args!("{idx}"));
-                    let (ty_name, size, align, type_tag) =
-                        need.describe(r, store_tys, Some(f.ty), args, None, alloc);
+                    let (ty_name, size, align, type_tag) = match need.describe(r, store_tys, Some(f.ty), &mut args, None, alloc) {
+                        Ok(meta) => meta,
+                        Err(why) => return IterKind::NotIterable(why),
+                    };
                     fields.push(FieldSpec { name, access, ty_name, size, align, type_tag });
                 }
                 IterKind::Concrete { shape: AggShape::Struct(adt_key), ref_mutbl, fields }
@@ -1935,9 +1760,12 @@ fn extract_adt_fields<'n, 'a, S: NamesSource<'n>>(
                     };
                     let name = Covariant::new(String::from_str(text), alloc);
                     let access = Covariant::new(String::from_str(text), alloc);
-                    let (ty_name, size, align, type_tag) = need.describe(
-                        r, store_tys, Some(f.ty), args, Some(&|name| head_spell.get(name)), alloc,
-                    );
+                    let (ty_name, size, align, type_tag) = match need.describe(
+                        r, store_tys, Some(f.ty), &mut args, Some(&|name| head_spell.get(name)), alloc,
+                    ) {
+                        Ok(meta) => meta,
+                        Err(why) => return IterKind::NotIterable(why),
+                    };
                     fields.push(FieldSpec { name, access, ty_name, size, align, type_tag });
                 }
                 IterKind::Concrete { shape: AggShape::Struct(adt_key), ref_mutbl, fields }
@@ -1956,10 +1784,10 @@ fn extract_fields<'n, 'a, S: NamesSource<'n>>(
     alloc: Alloc<'a>,
 ) -> IterKind<'a> {
     let need = NeedMeta::default();
-    match extract_fields_step(r, tys, ty, body_spell, need, alloc) {
+    match extract_fields_step(r, tys, ty, body_spell, need, None, alloc) {
         FieldStep::Done(res) => res,
         FieldStep::Adt { ref_mutbl, inner, adt_key, adt_arg_names, adt_arg_layouts, adt_arg_tags } => {
-            let args = MetaArgsView { names: &adt_arg_names, layouts: &adt_arg_layouts, tags: &adt_arg_tags };
+            let args = MetaArgsView { names: &adt_arg_names, layouts: adt_arg_layouts, tags: &adt_arg_tags };
             extract_adt_fields(r, spellings, ref_mutbl, inner, adt_key, args, need, alloc)
         }
     }
@@ -3486,13 +3314,32 @@ pub fn expand_concrete_body<'n, S: NamesSource<'n>>(
                             let body_tys = body.tys.view(&r.store.tys).map_err(|error| {
                                 CheckFail::Check { owner: body.owner, error }
                             })?;
-                            let step = extract_fields_step(r, body_tys, ty, &spell, meta.need, alloc);
+                            // Tuple and record elements can refer to unloaded ADTs too.
+                            // Drop the shared type view before filling any missing heads.
+                            let field_layouts = if meta.need.layout
+                                && matches!(body_tys.get(ty), Some(PNode::Tuple(_) | PNode::Record(..)))
+                            {
+                                let at = body.typeck.expr_ranges.get(site.expr.ix()).copied().unwrap_or_default();
+                                let mut layouts = FieldLayouts::new(alloc);
+                                let root = layouts.ground.copy_from(body_tys, ty, None)
+                                    .map_err(|error| CheckFail::Check { owner: body.owner, error })?;
+                                layouts.prepare(r, root).map_err(|why| CheckFail::InlineFor {
+                                    owner: body.owner, at, why,
+                                })?;
+                                Some(layouts)
+                            } else {
+                                None
+                            };
+                            let body_tys = body.tys.view(&r.store.tys).map_err(|error| {
+                                CheckFail::Check { owner: body.owner, error }
+                            })?;
+                            let step = extract_fields_step(r, body_tys, ty, &spell, meta.need, field_layouts, alloc);
                             (meta, step)
                         };
                         let field_res = match field_step {
                             FieldStep::Done(res) => res,
                             FieldStep::Adt { ref_mutbl, inner, adt_key, adt_arg_names, adt_arg_layouts, adt_arg_tags } => {
-                                let args = MetaArgsView { names: &adt_arg_names, layouts: &adt_arg_layouts, tags: &adt_arg_tags };
+                                let args = MetaArgsView { names: &adt_arg_names, layouts: adt_arg_layouts, tags: &adt_arg_tags };
                                 extract_adt_fields(r, &mut spellings, ref_mutbl, inner, adt_key, args, meta.need, alloc)
                             }
                         };
@@ -5138,8 +4985,10 @@ pub extern "C" fn main() -> i32 {
         let cases = [
             ("f.index", [1, 0, 0, 0, 0]),
             ("f.ty_name", [1, 0, 2, 0, 0]),
-            ("f.size", [1, 0, 0, 2, 0]),
-            ("f.align", [1, 0, 0, 2, 0]),
+            // One field query. T is substituted with u32 before layout,
+            // so the argument no longer needs a separate size/align query.
+            ("f.size", [1, 0, 0, 1, 0]),
+            ("f.align", [1, 0, 0, 1, 0]),
             ("f.type_tag", [1, 0, 0, 0, 2]),
         ];
         let alloc = blaze_own::testing::heap().alloc();
@@ -6439,6 +6288,69 @@ pub extern \"C\" fn main() -> i32 {
 ",
         );
         assert!(matches!(got, Ok(112)), "unexpected result: {got:?}");
+    }
+
+    #[test]
+    fn reflection_array_requires_a_concrete_usize_length() {
+        let alloc = Alloc::global();
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("checker frame");
+        let store = super::super::heads::Store::new(None, &frame, alloc);
+        let facts = ReflectionFacts(&store);
+        let mut tys = PortableTys::new_in(alloc);
+        let byte = tys.intern(PNode::Uint(tc::UintTy::U8)).expect("u8");
+        let n = tys.intern(PNode::ConstParam(0)).expect("N");
+        let array = tys.intern(PNode::Array(byte, n)).expect("[u8; N]");
+        let mut fields = FieldLayouts::new(alloc);
+        assert!(fields.size_align(&facts, tys.view(), array).is_err());
+
+        let usize_ty = fields.ground.intern(PNode::Uint(tc::UintTy::Usize)).expect("usize");
+        let zero = fields.ground.intern(PNode::ConstValue { ty: usize_ty, bits: 0 }).expect("0");
+        fields.args.push(zero);
+        assert_eq!(fields.size_align(&facts, tys.view(), array), Ok((0, 1)));
+        let bad = tys.intern(PNode::ConstValue { ty: byte, bits: 3 }).expect("3u8");
+        let wrong = tys.intern(PNode::Array(byte, bad)).expect("[u8; 3u8]");
+        assert!(fields.size_align(&facts, tys.view(), wrong).is_err());
+    }
+
+    #[test]
+    fn reflection_enum_layout_includes_aligned_variant_payloads() {
+        let got = run_zip(r#"
+mod bstd {
+    pub mod reflect {
+        pub struct FieldsOf<T: ?Sized>(*const T);
+        impl<T: ?Sized> Copy for FieldsOf<T> {}
+        pub const fn fields_of<T: ?Sized>() -> FieldsOf<T> {
+            FieldsOf(0usize as *const T)
+        }
+    }
+}
+use bstd::reflect::fields_of;
+
+#[repr(C)]
+enum C { A(u64), B(u8, u32) }
+#[repr(u8)]
+enum Small { A(u8, u32), B }
+#[repr(i16)]
+enum Tag { A, B }
+#[blaze::reflect]
+struct Sizes { c: C, small: Small, tag: Tag }
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main() -> i32 {
+    let mut score: i32 = 0;
+    inline for f in fields_of::<(C, Small)>() {
+        if f.index == 0 && f.size == 16 && f.align == 8 { score = score + 8; }
+        if f.index == 1 && f.size == 8 && f.align == 4 { score = score + 16; }
+    }
+    inline for f in fields_of::<Sizes>() {
+        if f.index == 0 && f.size == 16 && f.align == 8 { score = score + 1; }
+        if f.index == 1 && f.size == 8 && f.align == 4 { score = score + 2; }
+        if f.index == 2 && f.size == 2 && f.align == 2 { score = score + 4; }
+    }
+    score
+}
+"#);
+        assert!(matches!(got, Ok(31)), "unexpected result: {got:?}");
     }
 
     #[test]
