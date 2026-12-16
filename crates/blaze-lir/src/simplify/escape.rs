@@ -166,35 +166,25 @@ pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> E
         let mut changed = false;
         for inst in 0..len {
             let op = view.op(inst);
+            let mut incoming = 0u64;
             match op {
-                Op::PtrAdd | Op::PtrWithAddr => {
-                    let base = to_idx(at_u32(view.extra, to_idx(at_u32(view.data, inst))));
-                    let cur = at_u64(&taint, inst);
-                    let next = cur | at_u64(&taint, base);
-                    if next != cur {
-                        set_at(&mut taint, inst, next);
-                        changed = true;
-                    }
-                }
-                Op::Freeze => {
-                    let v = to_idx(at_u32(view.data, inst));
-                    let cur = at_u64(&taint, inst);
-                    let next = cur | at_u64(&taint, v);
-                    if next != cur {
-                        set_at(&mut taint, inst, next);
-                        changed = true;
-                    }
-                }
-                Op::Select => {
+                Op::PtrAdd | Op::PtrWithAddr | Op::Extract | Op::Swizzle => {
                     let at = to_idx(at_u32(view.data, inst));
-                    let a = to_idx(at_u32(view.extra, at + 1));
-                    let b = to_idx(at_u32(view.extra, at + 2));
-                    let cur = at_u64(&taint, inst);
-                    let next = cur | at_u64(&taint, a) | at_u64(&taint, b);
-                    if next != cur {
-                        set_at(&mut taint, inst, next);
-                        changed = true;
-                    }
+                    incoming = at_u64(&taint, to_idx(at_u32(view.extra, at)));
+                }
+                Op::Freeze | Op::Bitcast | Op::AddrSpaceCast | Op::Splat => {
+                    incoming = at_u64(&taint, to_idx(at_u32(view.data, inst)));
+                }
+                Op::Select | Op::Insert | Op::Shuffle => {
+                    let at = to_idx(at_u32(view.data, inst)) + usize::from(op == Op::Select);
+                    let a = to_idx(at_u32(view.extra, at));
+                    let b = to_idx(at_u32(view.extra, at + 1));
+                    incoming = at_u64(&taint, a) | at_u64(&taint, b);
+                }
+                Op::MaskedLoad | Op::Gather => {
+                    // Inactive lanes keep their passthrough pointers.
+                    let at = to_idx(at_u32(view.data, inst));
+                    incoming = at_u64(&taint, to_idx(at_u32(view.extra, at + 2)));
                 }
                 Op::Jump | Op::Br | Op::Switch => {
                     each(&view, inst, |item| {
@@ -215,7 +205,36 @@ pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> E
                         }
                     });
                 }
-                _ => {}
+                Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
+                | Op::Uninit | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem
+                | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr
+                | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin
+                | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow
+                | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt
+                | Op::Bswap | Op::Bitrev | Op::Icmp | Op::Fcmp | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext
+                | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Fadd | Op::Fsub
+                | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
+                | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
+                | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Assume | Op::PtrAddr | Op::Expose
+                | Op::FromExposed | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive
+                | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp
+                | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::ReduceAdd
+                | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax
+                | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin
+                | Op::ReduceFmax | Op::Bitmask | Op::MaskedStore | Op::Scatter | Op::Call | Op::CallIndirect
+                | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress | Op::ReturnAddress
+                | Op::StackPointer | Op::Return | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke
+                | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend
+                | Op::Cancelled | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard
+                | Op::GpuDeriv | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => {}
+            }
+            if incoming != 0 {
+                let cur = at_u64(&taint, inst);
+                let next = cur | incoming;
+                if next != cur {
+                    set_at(&mut taint, inst, next);
+                    changed = true;
+                }
             }
         }
         if !changed {
@@ -230,7 +249,7 @@ pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> E
         let op = view.op(inst);
         match op {
             // Pure reads/writes *through* a pointer address do not leak the pointer itself.
-            Op::Load | Op::AtomicLoad | Op::MaskedLoad => {}
+            Op::Load | Op::AtomicLoad | Op::MaskedLoad | Op::Gather => {}
             Op::Store | Op::AtomicStore | Op::MaskedStore => {
                 // `extra[at]` is the stored value (escapes!), `extra[at + 1]` is the address.
                 let val = to_idx(at_u32(view.extra, to_idx(at_u32(view.data, inst))));
@@ -248,7 +267,8 @@ pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> E
             }
             Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp => {}
             // Pointer propagation ops handled in Phase 1.
-            Op::PtrAdd | Op::Freeze => {}
+            Op::PtrAdd | Op::Freeze | Op::AddrSpaceCast | Op::Splat | Op::Extract | Op::Insert
+            | Op::Shuffle | Op::Swizzle => {}
             Op::PtrWithAddr => {
                 // `[ptr, addr]`: pointer provenance was propagated; `addr` is an integer.
             }
@@ -350,11 +370,6 @@ pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> E
             | Op::SlotLive
             | Op::SlotDead
             | Op::Fence
-            | Op::Splat
-            | Op::Extract
-            | Op::Insert
-            | Op::Shuffle
-            | Op::Swizzle
             | Op::ReduceAdd
             | Op::ReduceMul
             | Op::ReduceAnd
@@ -369,7 +384,6 @@ pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> E
             | Op::ReduceFmin
             | Op::ReduceFmax
             | Op::Bitmask
-            | Op::Gather
             | Op::Scatter
             | Op::CallIndirect
             | Op::TargetIntrinsic
@@ -387,7 +401,6 @@ pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> E
             | Op::AsmBr
             | Op::Suspend
             | Op::Cancelled
-            | Op::AddrSpaceCast
             | Op::GpuBarrier
             | Op::SubgroupOp
             | Op::GpuBuiltin
@@ -1054,6 +1067,32 @@ mod tests {
         assert_eq!(out_store.stats.allocations_analyzed, 1);
         assert_eq!(out_store.stats.promoted_to_stack, 0);
         assert!(out_store.func.slots.is_empty());
+    }
+
+    #[test]
+    fn masked_load_passthrough_escapes_only_with_the_result() {
+        let ptrs = Ty::vector(crate::Scalar::Ptr, 2).unwrap();
+        let mask_ty = ptrs.with_elem(crate::Scalar::I1);
+        for returned in [false, true] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let args = [Param::of(ptrs), Param::of(Ty::PTR), Param::of(mask_ty)];
+            let results = [Param::of(ptrs)];
+            let sig = b.sig(Conv::C, Variadic::No, &args, if returned { &results } else { &[] });
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let p = b.param(ptrs);
+            let addr = b.param(Ty::PTR);
+            let mask = b.param(mask_ty);
+            let ml = b.masked_load(Op::MaskedLoad, ptrs, addr, mask, p, MemAttrs::default());
+            if returned {
+                b.ret(&[ml]);
+            } else {
+                b.ret(&[]);
+            }
+            let f = b.finish_checked().unwrap();
+            assert_eq!(summarize_escape(f.view(), TestHeap).param_escapes, u64::from(returned));
+        }
     }
 
     #[test]

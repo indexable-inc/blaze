@@ -950,7 +950,7 @@ fn verify_gpu_convergence<A: Allocator>(
     let mut blk_level: Vec<u8, &A> = Vec::with_capacity_in(n_blocks, alloc);
     blk_level.resize(n_blocks, UNIFORM);
 
-    // Seed intrinsic value uniformities from GPU builtins.
+    // Seed intrinsic floors. The fixpoint also joins subgroup results with their operands.
     for at in 0..n_insts {
         if view.op(at) == Op::GpuBuiltin {
             let mut o = view.operands(at);
@@ -958,6 +958,20 @@ fn verify_gpu_convergence<A: Allocator>(
                 Some(k) if k.is_workgroup_uniform() => UNIFORM,
                 Some(k) if k.is_subgroup_uniform() => SUBGROUP,
                 _ => VARYING,
+            };
+        } else if view.op(at) == Op::SubgroupOp {
+            let Some(kind) = SubgroupKind::from_word(view.operands(at).imm()) else {
+                return Err(inst(view, at, "a `subgroup_op` with an unknown kind"));
+            };
+            val_level[at] = match kind {
+                SubgroupKind::Elect | SubgroupKind::PrefixAdd => VARYING,
+                SubgroupKind::Ballot
+                | SubgroupKind::ReduceAdd
+                | SubgroupKind::ReduceMin
+                | SubgroupKind::ReduceMax
+                | SubgroupKind::BroadcastFirst
+                | SubgroupKind::Shuffle
+                | SubgroupKind::ShuffleXor => UNIFORM,
             };
         }
     }
@@ -1288,11 +1302,12 @@ fn types<A: Allocator>(
         Op::Bitcast => {
             let a = t(o.value());
             need(
-                !a.is_ptr() && !ty.is_ptr() && a.is_valid() && !a.is_none() && a.compound_row().is_none()
+                !a.is_ptr() && !ty.is_ptr() && !a.is_handle() && !ty.is_handle()
+                    && a.is_valid() && !a.is_none() && a.compound_row().is_none()
                     && ty.compound_row().is_none() && !matches!(a.form(), Form::Scalable)
                     && !matches!(ty.form(), Form::Scalable)
                     && a.bits(ptr_bits) == ty.bits(ptr_bits),
-                "a bitcast between types of different widths, or of a pointer",
+                "a bitcast between types of different widths, or involving a pointer or opaque handle",
             )
         }
         Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum
@@ -1407,7 +1422,7 @@ fn types<A: Allocator>(
             let (a, b) = (t(o.value()), t(o.value()));
             let mask = o.mask();
             need(
-                a == b && matches!(a.form(), Form::Vector) && matches!(ty.form(), Form::Vector) && ty.elem() == a.elem()
+                a == b && matches!(a.form(), Form::Vector) && matches!(ty.form(), Form::Vector) && ty.lane() == a.lane()
                     && mask.len() == ty.lanes() as usize && mask.iter().all(|&it| it < 2 * a.lanes()),
                 "a shuffle whose lanes are not its operands' or its result's",
             )
@@ -1431,7 +1446,11 @@ fn types<A: Allocator>(
         }
         Op::Bitmask => {
             let v = t(o.value());
-            need(v.is_vector() && v.elem() == Scalar::I1 && ty.is_scalar() && ty.is_int() && ty.bits(ptr_bits) >= v.lanes(), "a bitmask not of an i1 vector to an integer wide enough")
+            need(
+                matches!(v.form(), Form::Vector) && v.elem() == Scalar::I1 && ty.is_scalar()
+                    && ty.is_int() && ty.bits(ptr_bits) >= v.lanes(),
+                "a bitmask not of a fixed i1 vector to an integer wide enough",
+            )
         }
         Op::MaskedLoad | Op::Gather => {
             let (p, m, pass) = (t(o.value()), t(o.value()), t(o.value()));
@@ -1463,22 +1482,30 @@ fn types<A: Allocator>(
                     "a tail call whose callee returns other than the caller",
                 )
             } else {
-                need(ty == returns(view, sig), "a call's result that is not its signature's returns")
+                need(returns(view, sig) == Some(ty), "a call's result that is not its signature's returns")
             }
         }
         Op::TargetIntrinsic => {
             let sig = SigId(view.intrinsics[o.intrinsic().index()].sig);
             arguments(view, sig, o.values())?;
-            need(ty == returns(view, sig), "an intrinsic's result that is not its signature's returns")
+            need(returns(view, sig) == Some(ty), "an intrinsic's result that is not its signature's returns")
         }
         Op::Asm | Op::AsmBr => {
             let asm = o.asm();
-            if op == Op::AsmBr {
+            let labels_len = if op == Op::AsmBr {
                 o.block();
-                o.blocks();
-            }
+                o.blocks().len()
+            } else {
+                0
+            };
             let inputs = o.values();
             let operands = view.asm_operands_of(asm);
+            need(
+                operands.iter().all(|it| {
+                    AsmOperandKind::from_byte(it.kind) != Some(AsmOperandKind::Label) || (it.aux as usize) < labels_len
+                }),
+                "an asm label operand past its `asm_br` labels",
+            )?;
             let kinds = || operands.iter().filter_map(|it| AsmOperandKind::from_byte(it.kind));
             need(inputs.len() == kinds().filter(|it| it.takes()).count(), "inputs that are not its asm block's")?;
             let outputs = kinds().filter(|it| it.gives()).count();
@@ -1662,14 +1689,144 @@ fn arguments(view: &View<'_>, sig: SigId, args: Values<'_>) -> core::result::Res
 
 /// The result type of a call of `sig` in `view`: none, its one return, or the compound of
 /// its returns (which must be in `compounds`).
-fn returns(view: &View<'_>, sig: SigId) -> Ty {
+fn returns(view: &View<'_>, sig: SigId) -> Option<Ty> {
     let rets: &[ParamRec] = view.sig(sig).rets;
     match rets {
-        [] => Ty::NONE,
-        [one] => Ty(one.ty),
+        [] => Some(Ty::NONE),
+        [one] => Some(Ty(one.ty)),
         many => (0..view.compounds.len())
-            .map(|row| Ty::compound(row as u32).unwrap_or(Ty::NONE))
-            .find(|&ty| view.members(ty).iter().copied().eq(many.iter().map(|it| it.ty)))
-            .unwrap_or(Ty(u16::MAX)),
+            .filter_map(|row| Ty::compound(row as u32))
+            .find(|&ty| view.members(ty).iter().copied().eq(many.iter().map(|it| it.ty))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        builder::{AsmOperand, Builder, Full, Param, RegKind, Variadic},
+        flags::IntCond,
+        func::CompoundRec,
+    };
+    use blaze_own::testing::TestHeap;
+
+    fn begin_void(conv: Conv) -> Builder<TestHeap, Full> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(conv, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        b
+    }
+
+    fn rejected_at(b: Builder<TestHeap, Full>, op: Op) -> VerifyError {
+        let f = b.finish_unverified().unwrap();
+        let err = verify_in(f.view(), TestHeap).unwrap_err();
+        assert!(matches!(err.at, At::Inst { op: name, .. } if name == op.name()), "{err}");
+        err
+    }
+
+    #[test]
+    fn elect_and_prefix_add_diverge_even_with_uniform_inputs() {
+        for kind in [SubgroupKind::Elect, SubgroupKind::PrefixAdd] {
+            let mut b = begin_void(Conv::GpuKernel);
+            let guarded = b.create_block(BlockKind::Normal);
+            let exit = b.create_block(BlockKind::Normal);
+            let cond = if kind == SubgroupKind::Elect {
+                b.subgroup_op(Ty::I1, kind, &[])
+            } else {
+                let one = b.iconst(Ty::I32, 1);
+                let prefix = b.subgroup_op(Ty::I32, kind, &[one]);
+                b.icmp(IntCond::Eq, prefix, one)
+            };
+            b.br(Flags::NONE, cond, (guarded, &[]), (exit, &[]));
+            b.begin(guarded);
+            b.gpu_barrier(
+                Flags::NONE.with_ordering(Ordering::AcqRel),
+                gpu_barrier::SCOPE_SUBGROUP | gpu_barrier::MEM_SHARED,
+            );
+            b.jump((exit, &[]));
+            b.begin(exit);
+            b.ret(&[]);
+            let err = rejected_at(b, Op::GpuBarrier);
+            assert_eq!(err.rule, "a convergent GPU operation inside divergent control flow");
+        }
+    }
+
+    #[test]
+    fn missing_return_tuple_cannot_match_last_compound_row() {
+        let mut b = begin_void(Conv::C);
+        let callee = b.reference(RefKind::Func, 0);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32), Param::of(Ty::I32)]);
+        let call = b.call(Flags::NONE, callee, sig, &[]);
+        b.ret(&[]);
+        let mut f = b.finish_checked().unwrap();
+        // Replace the interned tuple with a full table of unrelated, well-formed rows.
+        f.compounds.clear();
+        f.compound_tys.clear();
+        for first in 0..=32767 {
+            f.compounds.push(CompoundRec { first, len: 1 });
+            f.compound_tys.push(Ty::I64.0);
+        }
+        f.tys[call.index()] = Ty::compound(32767).unwrap().0;
+        let err = verify_in(f.view(), TestHeap).unwrap_err();
+        assert_eq!(err.rule, "a call's result that is not its signature's returns");
+    }
+
+    #[test]
+    fn shuffle_preserves_pointer_address_space() {
+        let mut b = begin_void(Conv::C);
+        let ptrs = Ty::vector(Scalar::Ptr, 4).unwrap();
+        let shared = b.uninit(ptrs.with_addr_space(AddrSpace::Shared).unwrap());
+        let global = ptrs.with_addr_space(AddrSpace::Global).unwrap();
+        b.shuffle(global, shared, shared, &[0, 1, 2, 3]);
+        b.ret(&[]);
+        rejected_at(b, Op::Shuffle);
+    }
+
+    #[test]
+    fn bitcast_rejects_opaque_handles_in_both_directions() {
+        for (src, dst) in [(Ty::I64, Ty::TEX2D), (Ty::TEX2D, Ty::I64)] {
+            let mut b = begin_void(Conv::C);
+            let input = b.uninit(src);
+            b.convert(Op::Bitcast, Flags::NONE, dst, input);
+            b.ret(&[]);
+            rejected_at(b, Op::Bitcast);
+        }
+    }
+
+    #[test]
+    fn bitmask_rejects_scalable_vectors() {
+        let mut b = begin_void(Conv::C);
+        let mask = b.uninit(Ty::scalable(Scalar::I1, 4).unwrap());
+        b.convert(Op::Bitmask, Flags::NONE, Ty::I32, mask);
+        b.ret(&[]);
+        rejected_at(b, Op::Bitmask);
+    }
+
+    #[test]
+    fn asm_label_must_index_an_asm_br_target() {
+        for op in [Op::Asm, Op::AsmBr] {
+            let mut b = begin_void(Conv::C);
+            let operand = AsmOperand {
+                kind: AsmOperandKind::Label,
+                reg: "",
+                reg_kind: RegKind::Reg,
+                aux: if op == Op::AsmBr { 1 } else { 0 },
+            };
+            let asm = b.asm_block(&[], &[operand], 0, "");
+            if op == Op::AsmBr {
+                let fallthrough = b.create_block(BlockKind::Normal);
+                let label = b.create_block(BlockKind::Normal);
+                b.asm_br(asm, Ty::NONE, fallthrough, &[label], &[]);
+                b.begin(fallthrough);
+                b.ret(&[]);
+                b.begin(label);
+            } else {
+                b.asm(asm, Ty::NONE, &[]);
+            }
+            b.ret(&[]);
+            assert_eq!(rejected_at(b, op).rule, "an asm label operand past its `asm_br` labels");
+        }
     }
 }

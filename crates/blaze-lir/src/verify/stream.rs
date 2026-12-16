@@ -5,7 +5,7 @@ use core::ops::Range;
 
 use blaze_own::Vec;
 
-use crate::func::{FnAttrs, Head, LirTablesView, NONE};
+use crate::func::{CompoundRec, FnAttrs, Head, LirTablesView, NONE, ParamRec, SigRec};
 
 use super::{
     At, Block, BlockKind, CfgAnalysis, Conv, EdgeKind, Flags, Layout, Op, Operands, Result, SigId,
@@ -43,6 +43,11 @@ pub struct StreamVerifier<A: Allocator + Copy> {
     argument_types: Vec<u16, A>,
     edge_definitions: Vec<(Value, Block), A>,
     cross_block_uses: Vec<CrossBlockUse, A>,
+    checked_sigs: Vec<SigRec, A>,
+    checked_sig_params: Vec<ParamRec, A>,
+    checked_compounds: Vec<CompoundRec, A>,
+    checked_compound_tys: Vec<u16, A>,
+    own_sig: Option<SigRec>,
     head: Option<Head>,
     params_open: bool,
     ended: bool,
@@ -59,6 +64,11 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
             argument_types: Vec::new_in(alloc),
             edge_definitions: Vec::new_in(alloc),
             cross_block_uses: Vec::new_in(alloc),
+            checked_sigs: Vec::new_in(alloc),
+            checked_sig_params: Vec::new_in(alloc),
+            checked_compounds: Vec::new_in(alloc),
+            checked_compound_tys: Vec::new_in(alloc),
+            own_sig: None,
             head: None,
             params_open: false,
             ended: false,
@@ -104,7 +114,50 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         }
     }
 
+    // Instructions are discarded after checking, so later callbacks may only append rows.
+    fn check_table_prefixes(
+        &self,
+        tables: &LirTablesView<'_>,
+    ) -> core::result::Result<(), &'static str> {
+        if !tables.sigs.starts_with(self.checked_sigs.as_slice())
+            || !tables.sig_params.starts_with(self.checked_sig_params.as_slice())
+            || !tables.compounds.starts_with(self.checked_compounds.as_slice())
+            || !tables.compound_tys.starts_with(self.checked_compound_tys.as_slice())
+        {
+            return Err("signature tables changed after entry");
+        }
+        Ok(())
+    }
+
+    fn record_tables_fast(
+        &mut self,
+        tables: &LirTablesView<'_>,
+    ) -> core::result::Result<(), &'static str> {
+        if tables.sigs.len() < self.checked_sigs.len()
+            || tables.sig_params.len() < self.checked_sig_params.len()
+            || tables.compounds.len() < self.checked_compounds.len()
+            || tables.compound_tys.len() < self.checked_compound_tys.len()
+        {
+            return Err("signature tables changed after entry");
+        }
+        if let Some(expected_own) = self.own_sig {
+            if tables.sigs.get(tables.head.sig as usize).copied() != Some(expected_own) {
+                return Err("signature tables changed after entry");
+            }
+        }
+        let sigs = self.checked_sigs.len();
+        let params = self.checked_sig_params.len();
+        let compounds = self.checked_compounds.len();
+        let compound_tys = self.checked_compound_tys.len();
+        self.checked_sigs.extend_from_slice(&tables.sigs[sigs..]);
+        self.checked_sig_params.extend_from_slice(&tables.sig_params[params..]);
+        self.checked_compounds.extend_from_slice(&tables.compounds[compounds..]);
+        self.checked_compound_tys.extend_from_slice(&tables.compound_tys[compound_tys..]);
+        Ok(())
+    }
+
     fn start_block(&mut self, id: Block, tables: &LirTablesView<'_>) -> Result {
+        self.record_tables_fast(tables).map_err(func)?;
         let ordinal = self.layout.len();
         if ordinal != 0 && !self.ended {
             return Err(block(ordinal - 1, "a block whose last instruction is not a terminator"));
@@ -127,21 +180,9 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
             if tables.head.attrs & !FnAttrs::ALL != 0 {
                 return Err(func("function attributes past the known ones"));
             }
-            let sig = tables
-                .sigs
-                .get(tables.head.sig as usize)
-                .ok_or_else(|| func("its own signature past `sigs`"))?;
-            if !within(
-                sig.first,
-                u32::from(sig.params) + u32::from(sig.rets),
-                tables.sig_params.len(),
-            ) {
-                return Err(func("its own signature's parameters past `sig_params`"));
-            }
-            if Conv::from_byte(sig.conv).is_none_or(Conv::is_gpu) {
-                return Err(func("a streaming signature outside native conventions"));
-            }
+            let own = check_native_signature(tables)?;
             self.head = Some(tables.head);
+            self.own_sig = Some(own);
         } else if self.head != Some(tables.head) {
             return Err(func("function metadata changed after entry"));
         }
@@ -221,6 +262,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         if self.head != Some(tables.head) {
             return Err("function metadata changed after entry");
         }
+        self.record_tables_fast(tables)?;
         if matches!(op, Op::Suspend | Op::Cancelled) {
             return Err("an unsplit coroutine operation");
         }
@@ -377,6 +419,8 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         if self.head != Some(tables.head) {
             return Err(func("function metadata changed after entry"));
         }
+        self.check_table_prefixes(tables).map_err(func)?;
+        let _ = check_native_signature(tables)?;
         let view: View<'_> = tables.with_ops(&[], &[], &self.tys, &[], &[], &[], &[], &[], &[]);
         structure_tables(&view)?;
         structure_debug(&view)?;
@@ -428,6 +472,21 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
     }
 }
 
+fn check_native_signature(tables: &LirTablesView<'_>) -> Result<SigRec> {
+    let sig = tables
+        .sigs
+        .get(tables.head.sig as usize)
+        .copied()
+        .ok_or_else(|| func("its own signature past `sigs`"))?;
+    if !within(sig.first, u32::from(sig.params) + u32::from(sig.rets), tables.sig_params.len()) {
+        return Err(func("its own signature's parameters past `sig_params`"));
+    }
+    if Conv::from_byte(sig.conv).is_none_or(Conv::is_gpu) {
+        return Err(func("a streaming signature outside native conventions"));
+    }
+    Ok(sig)
+}
+
 fn require_no_arguments(
     target: &mut BlockFacts,
     point: usize,
@@ -443,9 +502,34 @@ fn require_no_arguments(
 mod tests {
     use alloc::alloc::Global;
 
-    use crate::func::{LirTables, SigRec};
+    use crate::func::LirTables;
 
     use super::*;
+
+    #[test]
+    fn stream_rejects_signature_changes_after_checking_instructions() {
+        for change_conv in [true, false] {
+            let mut tables = LirTables::new_in(Head { ptr_bits: 64, sig: 0, attrs: 0 }, Global);
+            tables.sigs.push(SigRec { conv: Conv::C as u8, params: 1, ..SigRec::default() });
+            tables.sig_params.push(ParamRec { ty: Ty::I32.0, ..ParamRec::default() });
+            let mut verifier = StreamVerifier::new(Global);
+            let entry = verifier.create_block(BlockKind::Normal);
+            let view = tables.view();
+            verifier.begin_block(entry, &view);
+            verifier.push_op(Value(0), Op::Param, Flags::NONE, Ty::I32, 0, &[], 0, 0, &view);
+            verifier.push_op(Value(1), Op::Return, Flags::NONE, Ty::NONE, 0, &[0], 0, 0, &view);
+            assert!(verifier.is_valid());
+            if change_conv {
+                tables.sigs[0].conv = Conv::GpuKernel as u8;
+            } else {
+                tables.sig_params[0].ty = Ty::I64.0;
+            }
+            assert_eq!(
+                verifier.finish(&tables.view()).unwrap_err().rule,
+                "signature tables changed after entry",
+            );
+        }
+    }
 
     fn branch(operand: Value, result_ty: Ty, parameter_ty: Ty, parameter_data: u32) -> Result {
         let mut tables = LirTables::new_in(Head { ptr_bits: 64, sig: 0, attrs: 0 }, Global);
