@@ -1,6 +1,6 @@
 //! [`Table`]: a vector indexed only by its own typed id, with [`TableSet`] (a bit per id) and
 //! [`TableMap`] (a dense side table that grows with the id), and [`Branded`] reads for hot
-//! loops: an index proven in range once, read with no bounds check after.
+//! loops that reuse the same position without calling [`Id::index`] again.
 //!
 //! An id of one table cannot index another: `Table<Local, _, _>` takes a `Local` and nothing
 //! else, where `Vec<T>[usize]` accepts any integer (`refusals/wrong_table_index.txt`).
@@ -19,7 +19,8 @@
 //!
 //! [`Table::checked`] lends the table's entries to a closure as a [`Branded`] view with a fresh
 //! brand `'b`. [`Branded::check`] turns an id into an [`Ix<'b, I>`] after one compare against
-//! the length, and [`Branded::get`] reads through it with no compare. Soundness, in full:
+//! the length. [`Branded::get`] uses ordinary slice indexing at that saved position.
+//! Three properties keep it in range.
 //!
 //! 1. `'b` is a higher-ranked lifetime of the closure, invariant (`fn(&'b ()) -> &'b ()`), so
 //!    it equals no other brand and no lifetime outside the closure: an `Ix<'b, _>` cannot be
@@ -31,14 +32,8 @@
 //!    position independently of the id. A safe `Id` implementation can change its answer.
 //! 3. The view holds `&'t [T]`, a shared borrow of the table's entries for the whole closure, so
 //!    the length cannot change while any `Ix<'b, _>` exists.
-//!
-//! So every `Ix<'b, _>` is below the length of the one slice its `Branded<'b>` reads, and the
-//! read is in bounds.
-//!
-//! # Measured (`examples/table.rs`, release, one Mac run, 2026-11-15)
-//!
-//! ns per branded read at three sizes: 0.24, 0.57, 3.34, against a checked slice index's 0.39,
-//! 0.65, 3.61 and `Table::at`'s 0.47, 0.70, 4.31.
+
+#![forbid(unsafe_code)]
 
 use core::alloc::Allocator;
 use core::{
@@ -234,8 +229,7 @@ impl<I: Id, T, A: Allocator> Table<I, T, A> {
         self.values.as_mut_slice()
     }
 
-    /// Runs `read` with a [`Branded`] view of the entries: ids checked once against the length
-    /// become [`Ix`]s that read with no bounds check (see the module).
+    /// Runs `read` with a [`Branded`] view of the entries. Checked [`Ix`]s belong to this view.
     #[inline]
     pub fn checked<'t, R>(&'t self, read: impl for<'b> FnOnce(Branded<'b, 't, I, T>) -> R) -> R {
         read(Branded { values: self.values.as_slice(), _brand: PhantomData, _id: PhantomData })
@@ -335,14 +329,10 @@ impl<'b, 't, I: Id, T> Branded<'b, 't, I, T> {
         }
     }
 
-    /// The entry `ix` names, with no bounds check.
+    /// The entry at the position captured by [`Self::check`] or [`Self::ids`].
     #[inline(always)]
     pub fn get(self, ix: Ix<'b, I>) -> &'t T {
-        // SAFETY: `ix` carries this view's brand, so it was made by `check` or `ids` of this
-        // view (the brand is fresh per `Table::checked` and invariant), each of which gives
-        // only indices below `values.len()`, and `values` is a shared borrow that cannot
-        // change length while the brand lives (the module's argument, points 1 to 3).
-        unsafe { self.values.get_unchecked(blaze_int::idx(ix.position)) }
+        &self.values[blaze_int::idx(ix.position)]
     }
 
     /// Every id of the view, each already proven in range.

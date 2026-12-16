@@ -53,6 +53,8 @@
 //! (9.39 at 1,000 keys, 322.08 at 63.5M; not profiled), so it was
 //! removed: the tree is the one path.
 
+#![forbid(unsafe_code)]
+
 use core::alloc::Allocator;
 use core::fmt;
 

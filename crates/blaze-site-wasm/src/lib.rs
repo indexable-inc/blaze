@@ -17,7 +17,10 @@
 //!
 //! String calls return 0 on success, -1 for a rejected handle, -2 for a bad span, -3 for
 //! invalid UTF-8, -4 for an invalid index or event code, and -5 for allocation failure.
+//! Tick returns 1 to continue, 0 to stop, -1 for a rejected handle or -5 for allocation failure.
 //! Only consume output on success, before the next query, dispatch, tick or free.
+//! Handles are opaque tokens. A host must serialize calls, never reenter, and write
+//! only to live input buffers between calls. Free invalidates every associated span.
 
 #![no_std]
 #![feature(allocator_api, register_tool, custom_inner_attributes)]
@@ -41,8 +44,9 @@ pub mod state;
 
 use core::alloc::{AllocError, Allocator, Layout};
 use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
-use blaze_own::{Alloc, Box as OwnBox, Erased, String as OwnString};
+use blaze_own::{Alloc, Box as OwnBox, Erased, String as OwnString, Vec as OwnVec};
 
 use crate::state::{EventKind, SearchError, SiteClient};
 
@@ -53,10 +57,20 @@ fn wasm_panic(_info: &core::panic::PanicInfo<'_>) -> ! {
 }
 
 // =============================================================================
-// Freestanding `#![no_std]` Per-Handle Segregated Free-List Allocator (Zero Statics)
+// Freestanding `#![no_std]` Per-Handle Segregated Free-List Allocator
 // =============================================================================
 
-const HEADER_BYTES: usize = 16;
+#[repr(C)]
+struct BlockHeader {
+    base: *mut u8,
+    owner: *mut ArenaState,
+    class: usize,
+    size: usize,
+}
+
+// Four words, hence 16 bytes on wasm32. The block and payload both start
+// on this boundary, including when Layout requests stronger alignment.
+const HEADER_BYTES: usize = core::mem::size_of::<BlockHeader>();
 const NUM_CLASSES: usize = 20;
 const MIN_CLASS_SHIFT: u32 = 4;
 const WASM_PAGE_BYTES: usize = 65_536;
@@ -71,9 +85,17 @@ struct ArenaState {
     free_lists: [*mut FreeNode; NUM_CLASSES],
     bump_ptr: usize,
     bump_end: usize,
+    next_spare: *mut ArenaState,
 }
 
-/// Copy-able handle to a per-instance freestanding WASM linear-memory arena (zero globals).
+// Only non-shared wasm32 memory admits arenas. No imports or callbacks run
+// during a list operation, so no other entry can observe a partial update.
+#[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+static SPARES: core::sync::atomic::AtomicPtr<ArenaState> =
+    core::sync::atomic::AtomicPtr::new(ptr::null_mut());
+
+/// The private raw pointer makes this arena capability neither Send nor Sync.
+/// Copies share the state, and none may escape their owning instance.
 #[derive(Clone, Copy)]
 pub struct WasmAlloc(*mut ArenaState);
 
@@ -95,134 +117,209 @@ fn align_up(addr: usize, align: usize) -> Option<usize> {
     addr.checked_add(mask).map(|v| v & !mask)
 }
 
-fn grow_arena(st: &mut ArenaState, need: usize) -> bool {
+fn grow_pages(pages: usize, required: usize) -> Option<(usize, usize)> {
     #[cfg(target_arch = "wasm32")]
     {
-        let pages = need.div_ceil(WASM_PAGE_BYTES).max(4);
-        let prev = core::arch::wasm32::memory_grow(0, pages);
-        if prev == usize::MAX {
-            return false;
+        let bytes = pages.checked_mul(WASM_PAGE_BYTES)?;
+        // Growth is irreversible. Reject a block ending exactly at 2^32
+        // before consuming the last pages or abandoning the old bump tail.
+        let start = core::arch::wasm32::memory_size::<0>().checked_mul(WASM_PAGE_BYTES)?;
+        if start == 0 || required > bytes {
+            return None;
         }
-        let base = prev.saturating_mul(WASM_PAGE_BYTES);
-        let end = base.saturating_add(pages.saturating_mul(WASM_PAGE_BYTES));
-        st.bump_ptr = base;
-        st.bump_end = end;
-        true
+        start.checked_add(required)?;
+        let prev = core::arch::wasm32::memory_grow::<0>(pages);
+        if prev == usize::MAX || prev == 0 {
+            return None;
+        }
+        let base = prev.checked_mul(WASM_PAGE_BYTES)?;
+        // A successful growth ends at most at 2^32. Exclude the final byte
+        // when the exclusive end is unrepresentable, never wrap it to zero.
+        Some((base, base.saturating_add(bytes)))
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (st, need);
-        false
+        let _ = (pages, required);
+        None
     }
 }
 
 fn new_arena_ptr() -> *mut ArenaState {
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
     {
-        let pages = 8usize;
-        let prev = core::arch::wasm32::memory_grow(0, pages);
-        if prev == usize::MAX {
+        use core::sync::atomic::Ordering;
+        let spare = SPARES.load(Ordering::Relaxed);
+        if !spare.is_null() {
+            // SAFETY: release_arena linked this permanent, initialized state
+            // only after the former instance gave up all access. Unlink it
+            // before returning ownership, preserving its reusable blocks.
+            unsafe {
+                SPARES.store((*spare).next_spare, Ordering::Relaxed);
+                (*spare).next_spare = ptr::null_mut();
+            }
+            return spare;
+        }
+        let Some((base, end)) = grow_pages(8, core::mem::size_of::<ArenaState>()) else {
+            return ptr::null_mut();
+        };
+        let Some(first_free) = base.checked_add(core::mem::size_of::<ArenaState>())
+            .and_then(|addr| align_up(addr, HEADER_BYTES))
+        else {
+            return ptr::null_mut();
+        };
+        if first_free > end || base % core::mem::align_of::<ArenaState>() != 0 {
             return ptr::null_mut();
         }
-        let base = prev.saturating_mul(WASM_PAGE_BYTES);
-        let end = base.saturating_add(pages.saturating_mul(WASM_PAGE_BYTES));
         let st_ptr: *mut ArenaState = ptr::with_exposed_provenance_mut(base);
-        let first_free = match align_up(base.saturating_add(core::mem::size_of::<ArenaState>()), HEADER_BYTES) {
-            Some(v) => v,
-            None => return ptr::null_mut(),
-        };
-        // SAFETY: freshly grown wasm32 linear memory region `[base, end)`.
+        // SAFETY: memory.grow reserved this fresh, nonzero, aligned range.
+        // The entire state fits before first_free and is never handed out
+        // as payload. Growth preserves all existing linear addresses.
         unsafe {
             st_ptr.write(ArenaState {
                 free_lists: [ptr::null_mut(); NUM_CLASSES],
                 bump_ptr: first_free,
                 bump_end: end,
+                next_spare: ptr::null_mut(),
             });
         }
         st_ptr
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
     {
         ptr::null_mut()
     }
 }
 
-// SAFETY: returns properly aligned, uniquely owned blocks from linear memory and recycles them
-// into power-of-two size-class free lists.
+/// # Safety
+/// Return a live arena exactly once, after all users and allocations have
+/// been retired. No copy of its WasmAlloc may subsequently be used.
+// SAFETY: returning the same state twice would form a cycle and let two
+// instances obtain the same blocks. Only the final owner may publish it.
+unsafe fn release_arena(arena: *mut ArenaState) {
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "atomics")))]
+    {
+        use core::sync::atomic::Ordering;
+        // SAFETY: the caller gives up exclusive ownership of this initialized
+        // state. No reentrant call can interleave the link and publication.
+        unsafe { (*arena).next_spare = SPARES.load(Ordering::Relaxed) };
+        SPARES.store(arena, Ordering::Relaxed);
+    }
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "atomics"))))]
+    let _ = arena;
+}
+
+fn block_layout(layout: Layout) -> Option<(usize, usize, usize)> {
+    // A block starts on a HEADER_BYTES boundary. Rounding its header end
+    // up to align therefore costs at most align - HEADER_BYTES in padding.
+    let align = layout.align().max(HEADER_BYTES);
+    let (class, bytes) = size_to_class(layout.size().checked_add(align)?)?;
+    Some((class, bytes, align))
+}
+
+fn payload_address(base: usize, bytes: usize, align: usize, size: usize) -> Option<usize> {
+    if base == 0 || base % HEADER_BYTES != 0 {
+        return None;
+    }
+    let user = align_up(base.checked_add(HEADER_BYTES)?, align)?;
+    if user.checked_add(size)? > base.checked_add(bytes)? {
+        return None;
+    }
+    Some(user)
+}
+
+// SAFETY: each live instance owns disjoint pages. Bump allocation advances
+// monotonically through aligned blocks. Only relinquished blocks reenter
+// the list of their original size class. Copies use the same permanent
+// arena state and each operation completes without callbacks or suspension.
 unsafe impl Allocator for WasmAlloc {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         if self.0.is_null() {
             return Err(AllocError);
         }
-        let size = layout.size().max(1);
-        let align = layout.align().max(HEADER_BYTES);
-        let total = size.checked_add(align).ok_or(AllocError)?;
-        let (cls, block_size) = size_to_class(total).ok_or(AllocError)?;
-
-        // SAFETY: single-threaded wasm32 guest linear memory owned by Handle's arena.
+        let size = layout.size();
+        if size == 0 {
+            let dangling = NonNull::new(ptr::without_provenance_mut::<u8>(layout.align()))
+                .ok_or(AllocError)?;
+            return Ok(NonNull::slice_from_raw_parts(dangling, 0));
+        }
+        let (class, bytes, align) = block_layout(layout).ok_or(AllocError)?;
+        // SAFETY: only the current instance can reach this initialized state.
+        // No other operation runs during this borrow. memory.grow is an
+        // intrinsic and cannot call back into Rust or move linear addresses.
         let st = unsafe { &mut *self.0 };
-        let head_slot = st.free_lists.get_mut(cls).ok_or(AllocError)?;
-        let raw_block: *mut u8 = if !head_slot.is_null() {
-            let node = *head_slot;
-            // SAFETY: node was placed onto free_lists[cls] by deallocate.
-            *head_slot = unsafe { (*node).next };
-            node.cast::<u8>()
+        let head = st.free_lists.get_mut(class).ok_or(AllocError)?;
+        let raw_block: *mut u8 = if !head.is_null() {
+            let node = *head;
+            // SAFETY: deallocate initialized this aligned node in a free
+            // block of the same class, disjoint from st and all live payloads.
+            *head = unsafe { (*node).next };
+            node.cast()
         } else {
-            let aligned_start = align_up(st.bump_ptr, HEADER_BYTES).ok_or(AllocError)?;
-            let next_end = aligned_start.checked_add(block_size).ok_or(AllocError)?;
-            if next_end > st.bump_end {
-                if !grow_arena(st, block_size.saturating_add(HEADER_BYTES)) {
-                    return Err(AllocError);
-                }
-                let start2 = align_up(st.bump_ptr, HEADER_BYTES).ok_or(AllocError)?;
-                let end2 = start2.checked_add(block_size).ok_or(AllocError)?;
-                if end2 > st.bump_end {
-                    return Err(AllocError);
-                }
-                st.bump_ptr = end2;
-                ptr::with_exposed_provenance_mut(start2)
-            } else {
-                st.bump_ptr = next_end;
-                ptr::with_exposed_provenance_mut(aligned_start)
+            if st.bump_end.checked_sub(st.bump_ptr).ok_or(AllocError)? < bytes {
+                // The new range begins on a page boundary. Both the initial
+                // bump pointer and every block size are HEADER_BYTES aligned.
+                let pages = bytes.div_ceil(WASM_PAGE_BYTES).max(4);
+                let (base, end) = grow_pages(pages, bytes).ok_or(AllocError)?;
+                st.bump_ptr = base;
+                st.bump_end = end;
             }
+            let start = st.bump_ptr;
+            let end = start.checked_add(bytes).ok_or(AllocError)?;
+            if end > st.bump_end {
+                return Err(AllocError);
+            }
+            st.bump_ptr = end;
+            ptr::with_exposed_provenance_mut(start)
         };
 
-        // Deallocation recovers the header outside the caller's payload range.
-        // Expose the whole block before handing out the narrower user pointer.
-        let base_addr = raw_block.expose_provenance();
-        let user_addr = align_up(base_addr.checked_add(HEADER_BYTES).ok_or(AllocError)?, align)
-            .ok_or(AllocError)?;
-        let header_ptr = raw_block.with_addr(user_addr - HEADER_BYTES).cast::<usize>();
-        // SAFETY: HEADER_BYTES precede user_addr inside the allocated block.
-        unsafe {
-            header_ptr.write(base_addr);
-            header_ptr.add(1).write(cls);
-        }
-        let user_ptr = raw_block.with_addr(user_addr);
-        let nn = NonNull::new(user_ptr).ok_or(AllocError)?;
+        // A caller can reborrow only the payload. Expose the original block
+        // for recovery of the disjoint header without widening that borrow.
+        let base = raw_block.expose_provenance();
+        let user = payload_address(base, bytes, align, size).ok_or(AllocError)?;
+        let header = raw_block.with_addr(user - HEADER_BYTES).cast::<BlockHeader>();
+        // SAFETY: payload_address puts the complete aligned header inside
+        // the exclusively owned block and strictly before the user bytes.
+        unsafe { header.write(BlockHeader { base: raw_block, owner: self.0, class, size }) };
+        let nn = NonNull::new(raw_block.with_addr(user)).ok_or(AllocError)?;
         Ok(NonNull::slice_from_raw_parts(nn, size))
     }
 
+    // SAFETY: as required by Allocator, ptr must be a live grant from this
+    // arena with a fitting layout. Returning exactly layout.size() makes
+    // the fitting size unique. Header checks cannot establish liveness.
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
         if layout.size() == 0 || self.0.is_null() {
             return;
         }
-        let user_addr = ptr.as_ptr().addr();
-        if user_addr < HEADER_BYTES {
+        let user = ptr.as_ptr().addr();
+        let Some((class, bytes, align)) = block_layout(layout) else { return };
+        if user <= HEADER_BYTES || user % align != 0 {
             return;
         }
-        let header_ptr: *mut usize = ptr::with_exposed_provenance_mut(user_addr - HEADER_BYTES);
-        // SAFETY: written by `allocate` right before `ptr`.
-        let (base_addr, cls) = unsafe { (header_ptr.read(), header_ptr.add(1).read()) };
-        // SAFETY: single-threaded wasm32 guest; raw block is >= 16 bytes aligned for FreeNode.
-        let st = unsafe { &mut *self.0 };
-        let Some(head_slot) = st.free_lists.get_mut(cls) else { return };
-        let node = header_ptr.with_addr(base_addr).cast::<FreeNode>();
-        // SAFETY: block is uniquely owned and >= 16 bytes.
-        unsafe {
-            node.write(FreeNode { next: *head_slot });
+        let header: *mut BlockHeader = ptr::with_exposed_provenance_mut(user - HEADER_BYTES);
+        // SAFETY: the live grant has an initialized, aligned header outside
+        // its payload. allocate exposed the full block before returning it.
+        let info = unsafe { header.read() };
+        if info.owner != self.0
+            || info.class != class
+            || info.size != layout.size()
+            || payload_address(info.base.addr(), bytes, align, info.size) != Some(user)
+        {
+            return;
         }
-        *head_slot = node;
+        // SAFETY: the same single-threaded, callback-free access as allocate.
+        // The permanent state does not overlap any allocated block.
+        let st = unsafe { &mut *self.0 };
+        let Some(head) = st.free_lists.get_mut(class) else { return };
+        let node = info.base.cast::<FreeNode>();
+        // SAFETY: the caller relinquished the entire block. Invalidate its
+        // owner before reusing the first word for the aligned free link.
+        // The original base pointer retains provenance for that word.
+        unsafe {
+            (*header).owner = ptr::null_mut();
+            node.write(FreeNode { next: *head });
+        }
+        *head = node;
     }
 }
 
@@ -232,171 +329,246 @@ unsafe impl Allocator for WasmAlloc {
 
 const HANDLE_MAGIC: u64 = 0x425A_5349_5445_0001;
 
+// Only single-threaded, zero-import wasm32 can acquire an arena. On other targets
+// LIVE remains null. Relaxed loads/stores preserve pointer provenance, but do
+// not provide synchronization for the list or the arenas.
+static LIVE: AtomicPtr<Handle> = AtomicPtr::new(ptr::null_mut());
+static LAST_TOKEN: AtomicU32 = AtomicU32::new(0);
+
+struct HostBuffer {
+    data: NonNull<u8>,
+    layout: Layout,
+    alloc: WasmAlloc,
+}
+
+impl Drop for HostBuffer {
+    fn drop(&mut self) {
+        // SAFETY: this unique record owns one nonzero allocation from alloc.
+        // Removal or teardown ends host access and no input slice can outlive
+        // the borrow of the buffer list. The original pointer and layout match.
+        unsafe { self.alloc.deallocate(self.data, self.layout) };
+    }
+}
+
 struct Handle {
     magic: u64,
+    token: u32,
+    next: AtomicPtr<Handle>,
     wasm_alloc: WasmAlloc,
-    erased: *mut Erased<WasmAlloc>,
     client: SiteClient<'static>,
     output: OwnString<Alloc<'static>>,
+    inputs: OwnVec<HostBuffer, WasmAlloc>,
+    // Keep the allocator at a stable address and drop it last.
+    erased: OwnBox<Erased<WasmAlloc>, WasmAlloc>,
 }
 
-// Range checks cannot establish allocation ownership or liveness. Those remain
-// caller obligations. Compare page counts so a full 4 GiB memory fits in usize.
-fn host_address(raw: u32, len: usize, alignment: usize) -> Option<usize> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        let addr = usize::try_from(raw).ok()?;
-        if addr == 0 || addr % alignment != 0 || isize::try_from(len).is_err() {
-            return None;
-        }
-        let end = addr.checked_add(len)?;
-        if end.div_ceil(WASM_PAGE_BYTES) > core::arch::wasm32::memory_size(0) {
-            return None;
-        }
-        Some(addr)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let _ = (raw, len, alignment);
-        None
+impl Handle {
+    fn dispose(self) {
+        let Self { client, output, inputs, erased, .. } = self;
+        client.free();
+        drop(output);
+        drop(inputs);
+        drop(erased);
     }
 }
 
 /// # Safety
-/// `h` must be a live handle previously returned by [`site_wasm_new`] and not yet passed to
-/// [`site_wasm_free`].
-unsafe fn handle_from_u32(h: u32) -> Option<&'static mut Handle> {
-    let addr = host_address(h, core::mem::size_of::<Handle>(), core::mem::align_of::<Handle>())?;
-    let ptr: *mut Handle = ptr::with_exposed_provenance_mut(addr);
-    // SAFETY: caller guarantees `h` came from `site_wasm_new` and is still live.
-    if unsafe { (*ptr).magic } != HANDLE_MAGIC {
+/// The caller has exclusive access to the module and borrows the list and
+/// selected handle only until the end of this call. No lookup or reentry may
+/// overlap that borrow. Only free may unlink and reclaim the selected node.
+// SAFETY: all links originate from live boxes published by site_wasm_new.
+// Look up opaque tokens without interpreting a host integer as a pointer.
+unsafe fn handle_from_u32<'a>(token: u32) -> Option<(&'a AtomicPtr<Handle>, &'a mut Handle)> {
+    let align = core::mem::align_of::<Handle>();
+    let Ok(addr) = usize::try_from(token) else { return None };
+    if token == 0 || addr % align != 0 {
         return None;
     }
-    // SAFETY: the caller grants exclusive access during this ABI call.
-    Some(unsafe { &mut *ptr })
+    let mut link = &LIVE;
+    loop {
+        let raw = link.load(Ordering::Relaxed);
+        if raw.is_null() || raw.addr() % align != 0 {
+            return None;
+        }
+        // SAFETY: this nonnull link owns a distinct live Handle. Each step
+        // follows a fresh node in an acyclic list, so earlier link borrows
+        // are disjoint from this exclusive borrow. Free unlinks before drop.
+        let h = unsafe { &mut *raw };
+        if h.magic != HANDLE_MAGIC {
+            return None;
+        }
+        if h.token == token {
+            return Some((link, h));
+        }
+        link = &h.next;
+    }
 }
 
-/// # Safety
-/// When `len_u32 > 0`, `ptr_u32` must point to `len_u32` initialized bytes previously allocated by
-/// [`site_wasm_alloc`] in this module's linear memory.
-unsafe fn slice_from_host<'a>(ptr_u32: u32, len_u32: u32) -> Option<&'a [u8]> {
-    let len = usize::try_from(len_u32).ok()?;
-    if len == 0 {
+fn slice_from_host(inputs: &[HostBuffer], ptr_u32: u32, len_u32: u32) -> Option<&[u8]> {
+    if len_u32 == 0 {
         return Some(&[]);
     }
-    let addr = host_address(ptr_u32, len, core::mem::align_of::<u8>())?;
-    let raw: *const u8 = ptr::with_exposed_provenance(addr);
-    // SAFETY: host wrote `len` initialized bytes at an address from `site_wasm_alloc`.
-    Some(unsafe { core::slice::from_raw_parts(raw, len) })
+    let Ok(addr) = usize::try_from(ptr_u32) else { return None };
+    let Ok(len) = usize::try_from(len_u32) else { return None };
+    if addr == 0 || isize::try_from(len).is_err() {
+        return None;
+    }
+    let end = addr.checked_add(len)?;
+    for input in inputs {
+        let base = input.data.as_ptr();
+        let start = base.addr();
+        if start <= addr && end <= start.checked_add(input.layout.size())? {
+            // SAFETY: one live zero-initialized byte allocation covers the
+            // entire nonempty span. Its original pointer supplies provenance.
+            // The list borrow prevents removal, the ABI excludes concurrent
+            // host writes, and no client, handle or output shares this block.
+            return Some(unsafe { core::slice::from_raw_parts(base.add(addr - start), len) });
+        }
+    }
+    None
 }
 
+fn build_handle(wasm_alloc: WasmAlloc, token: u32) -> Option<OwnBox<Handle, WasmAlloc>> {
+    let Ok(erased) = OwnBox::try_new_in(Erased::new(wasm_alloc), wasm_alloc) else { return None };
+    // SAFETY: moving the box never moves its pointee. The private Handle
+    // confines all copies of this extended borrow. Local error paths drop
+    // consumers first, and dispose frees every consumer before the box.
+    let alloc: Alloc<'static> = unsafe { (*OwnBox::as_ptr(&erased)).handle() };
+    let Ok(output) = OwnString::try_with_capacity_in(1024, alloc) else { return None };
+    let Ok(client) = SiteClient::new(alloc) else { return None };
+    let value = Handle {
+        magic: HANDLE_MAGIC,
+        token,
+        next: AtomicPtr::new(LIVE.load(Ordering::Relaxed)),
+        wasm_alloc,
+        client,
+        output,
+        inputs: OwnVec::new_in(wasm_alloc),
+        erased,
+    };
+    match OwnBox::try_new_in(value, wasm_alloc) {
+        Ok(boxed) => Some(boxed),
+        Err(refused) => {
+            refused.value.dispose();
+            None
+        }
+    }
+}
+
+// SAFETY: this module uniquely defines the site_wasm_new C symbol. It can
+// publish handles only on the single-threaded, zero-import wasm32 target.
 #[unsafe(no_mangle)]
 pub extern "C" fn site_wasm_new() -> u32 {
+    let Ok(step) = u32::try_from(core::mem::align_of::<Handle>()) else { return 0 };
+    // Fail closed on exhaustion. Reusing the same arena or box address must
+    // never reactivate a previously issued handle.
+    let Some(token) = LAST_TOKEN.load(Ordering::Relaxed).checked_add(step) else { return 0 };
     let arena = new_arena_ptr();
     if arena.is_null() {
         return 0;
     }
-    let wasm_alloc = WasmAlloc(arena);
-    let erased_box = OwnBox::new_in(Erased::new(wasm_alloc), wasm_alloc);
-    let erased_ptr: *mut Erased<WasmAlloc> = OwnBox::into_raw_with_allocator(erased_box).0;
-    // SAFETY: `erased_ptr` lives in `wasm_alloc` until `site_wasm_free`.
-    let alloc: Alloc<'static> = unsafe { (*erased_ptr).handle() };
-    let Ok(client) = SiteClient::new(alloc) else {
-        // SAFETY: `erased_ptr` was allocated in `wasm_alloc` right above and no handles escaped.
-        drop(unsafe { OwnBox::from_raw_in(erased_ptr, wasm_alloc) });
+    let Some(boxed) = build_handle(WasmAlloc(arena), token) else {
+        // SAFETY: no handle was published and all local owners have dropped.
+        unsafe { release_arena(arena) };
         return 0;
     };
-    let output = OwnString::with_capacity_in(1024, alloc);
-    let handle_box = OwnBox::new_in(
-        Handle { magic: HANDLE_MAGIC, wasm_alloc, erased: erased_ptr, client, output },
-        wasm_alloc,
-    );
-    let raw = OwnBox::into_raw_with_allocator(handle_box).0;
-    u32::try_from(raw.expose_provenance()).unwrap_or(0)
+    LAST_TOKEN.store(token, Ordering::Relaxed);
+    LIVE.store(OwnBox::into_raw_with_allocator(boxed).0, Ordering::Relaxed);
+    token
 }
 
 /// # Safety
-/// `handle` must be `0` or a live handle returned by [`site_wasm_new`] and freed at most once.
+/// Serialize module access and cease all use of the handle's buffers before free.
+// SAFETY: unique C export. Exclusive module access permits unlinking this node.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn site_wasm_free(handle: u32) {
-    if handle == 0 {
-        return;
-    }
-    // SAFETY: the caller guarantees a live handle for nonzero values.
-    let Some(h) = (unsafe { handle_from_u32(handle) }) else { return };
+    // SAFETY: caller excludes concurrent access and reentry during teardown.
+    let Some((link, h)) = (unsafe { handle_from_u32(handle) }) else { return };
     h.magic = 0;
-    let wasm_alloc = h.wasm_alloc;
-    let raw = ptr::from_mut(h);
-    // SAFETY: reclaim `Handle` allocated in `wasm_alloc` and unwrap before dropping fields.
-    let Handle { erased, client, output, .. } =
-        OwnBox::into_inner(unsafe { OwnBox::from_raw_in(raw, wasm_alloc) });
-    client.free();
-    drop(output);
-    // SAFETY: `erased` came from `OwnBox::into_raw_with_allocator` in `site_wasm_new`, and all
-    // collections holding `Alloc<'static>` derived from it have already been freed above.
-    drop(unsafe { OwnBox::from_raw_in(erased, wasm_alloc) });
+    let alloc = h.wasm_alloc;
+    let next = h.next.load(Ordering::Relaxed);
+    let raw = link.load(Ordering::Relaxed);
+    link.store(next, Ordering::Relaxed);
+    // SAFETY: after unlinking, raw is the original pointer from the sole
+    // owning box. Neither the list nor h is used to access this node again.
+    let boxed = unsafe { OwnBox::from_raw_in(raw, alloc) };
+    OwnBox::into_inner(boxed).dispose();
+    // SAFETY: all consumers, the erased allocator, and the handle are gone.
+    unsafe { release_arena(alloc.0) };
 }
 
+/// Returns zero for an empty request or allocation failure.
+///
 /// # Safety
-/// `handle` must be a live handle returned by [`site_wasm_new`].
+/// Serialize module access. Write only within this allocation, between calls,
+/// until dealloc or free. Never write to the module's other memory.
+// SAFETY: unique C export. The returned offset names a dedicated input block.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn site_wasm_alloc(handle: u32, len: u32) -> u32 {
-    // SAFETY: upheld by caller contract.
-    let Some(h) = (unsafe { handle_from_u32(handle) }) else { return 0 };
-    let Ok(size) = usize::try_from(len) else { return 0 };
-    let Ok(layout) = Layout::from_size_align(size.max(1), 8) else { return 0 };
-    match h.wasm_alloc.allocate(layout) {
-        Ok(nn) => u32::try_from(nn.as_ptr().cast::<u8>().expose_provenance()).unwrap_or(0),
-        Err(_) => 0,
+    // SAFETY: caller excludes concurrent access and reentry through publication.
+    let Some((_, h)) = (unsafe { handle_from_u32(handle) }) else { return 0 };
+    if len == 0 {
+        return 0;
     }
+    let Ok(size) = usize::try_from(len) else { return 0 };
+    let Ok(layout) = Layout::from_size_align(size, 8) else { return 0 };
+    let Ok(block) = h.wasm_alloc.allocate_zeroed(layout) else { return 0 };
+    let input = HostBuffer { data: block.cast::<u8>(), layout, alloc: h.wasm_alloc };
+    let Ok(addr) = u32::try_from(input.data.as_ptr().expose_provenance()) else { return 0 };
+    if h.inputs.try_push(input).is_err() {
+        return 0;
+    }
+    addr
 }
 
 /// # Safety
-/// `handle` must be live; `(ptr_u32, len)` must match a single prior [`site_wasm_alloc`] call on `handle`.
+/// Serialize module access. Pass the original pair once and cease using it.
+/// An address can be reissued after deallocation.
+// SAFETY: unique C export. Only an exact live allocation can be removed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn site_wasm_dealloc(handle: u32, ptr_u32: u32, len: u32) {
-    // SAFETY: upheld by caller contract.
-    let Some(h) = (unsafe { handle_from_u32(handle) }) else { return };
+    // SAFETY: caller excludes concurrent access and all uses of this buffer.
+    let Some((_, h)) = (unsafe { handle_from_u32(handle) }) else { return };
     let Ok(size) = usize::try_from(len) else { return };
-    let Ok(layout) = Layout::from_size_align(size.max(1), 8) else { return };
-    let Some(addr) = host_address(ptr_u32, layout.size(), HEADER_BYTES) else { return };
-    if addr <= HEADER_BYTES {
-        return;
-    }
-    if let Some(nn) = NonNull::new(ptr::with_exposed_provenance_mut::<u8>(addr)) {
-        // SAFETY: pointer and size match a prior `site_wasm_alloc` call on `handle`.
-        unsafe { h.wasm_alloc.deallocate(nn, layout) };
+    let Ok(addr) = usize::try_from(ptr_u32) else { return };
+    if let Some(index) = h.inputs.as_slice().iter().position(|input| {
+        input.data.as_ptr().addr() == addr && input.layout.size() == size
+    }) {
+        drop(h.inputs.remove_swap(index));
     }
 }
 
 /// # Safety
-/// `handle` must be a live handle returned by [`site_wasm_new`].
+/// Serialize module access. Read output only between calls, within its reported length.
+// SAFETY: unique C export. No host access overlaps the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn site_wasm_out_ptr(handle: u32) -> u32 {
-    // SAFETY: upheld by caller contract.
-    let Some(h) = (unsafe { handle_from_u32(handle) }) else { return 0 };
+    // SAFETY: the caller grants exclusive, non-reentrant access for this call.
+    let Some((_, h)) = (unsafe { handle_from_u32(handle) }) else { return 0 };
     u32::try_from(h.output.as_ptr().expose_provenance()).unwrap_or(0)
 }
 
 /// # Safety
-/// `handle` must be a live handle returned by [`site_wasm_new`].
+/// Serialize module access. Read output only between calls, within its reported length.
+// SAFETY: unique C export. No host access overlaps the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn site_wasm_out_len(handle: u32) -> u32 {
-    // SAFETY: upheld by caller contract.
-    let Some(h) = (unsafe { handle_from_u32(handle) }) else { return 0 };
+    // SAFETY: the caller grants exclusive, non-reentrant access for this call.
+    let Some((_, h)) = (unsafe { handle_from_u32(handle) }) else { return 0 };
     u32::try_from(h.output.len()).unwrap_or(0)
 }
 
 /// Return -4 for malformed index data or -5 on allocation failure, preserving the live index.
 ///
 /// # Safety
-/// `handle` must be live; when `len > 0`, `(ptr_u32, len)` must be a readable buffer allocated via [`site_wasm_alloc`].
+/// Serialize module access. Finish all host writes before the call and use
+/// only live input bytes from this handle. Output borrows must have ended.
+// SAFETY: unique C export. No host access overlaps the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn site_wasm_load_search(handle: u32, ptr_u32: u32, len: u32) -> i32 {
-    // SAFETY: upheld by caller contract.
-    let Some(h) = (unsafe { handle_from_u32(handle) }) else { return -1 };
-    // SAFETY: upheld by caller contract.
-    let Some(bytes) = (unsafe { slice_from_host(ptr_u32, len) }) else { return -2 };
+    // SAFETY: the caller grants exclusive, non-reentrant access for this call.
+    let Some((_, h)) = (unsafe { handle_from_u32(handle) }) else { return -1 };
+    let Some(bytes) = slice_from_host(h.inputs.as_slice(), ptr_u32, len) else { return -2 };
     let Ok(text) = core::str::from_utf8(bytes) else { return -3 };
     match h.client.load_search_json(text) {
         Ok(()) => 0,
@@ -406,13 +578,14 @@ pub unsafe extern "C" fn site_wasm_load_search(handle: u32, ptr_u32: u32, len: u
 }
 
 /// # Safety
-/// `handle` must be live; when `len > 0`, `(ptr_u32, len)` must be a readable buffer allocated via [`site_wasm_alloc`].
+/// Serialize module access. Finish all host writes before the call and use
+/// only live input bytes from this handle. Output borrows must have ended.
+// SAFETY: unique C export. No host access overlaps the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn site_wasm_query_search(handle: u32, ptr_u32: u32, len: u32) -> i32 {
-    // SAFETY: upheld by caller contract.
-    let Some(h) = (unsafe { handle_from_u32(handle) }) else { return -1 };
-    // SAFETY: upheld by caller contract.
-    let Some(bytes) = (unsafe { slice_from_host(ptr_u32, len) }) else { return -2 };
+    // SAFETY: the caller grants exclusive, non-reentrant access for this call.
+    let Some((_, h)) = (unsafe { handle_from_u32(handle) }) else { return -1 };
+    let Some(bytes) = slice_from_host(h.inputs.as_slice(), ptr_u32, len) else { return -2 };
     let Ok(query) = core::str::from_utf8(bytes) else { return -3 };
     h.output.clear();
     if h.client.query_search_html(query, &mut h.output).is_err() {
@@ -423,13 +596,14 @@ pub unsafe extern "C" fn site_wasm_query_search(handle: u32, ptr_u32: u32, len: 
 }
 
 /// # Safety
-/// `handle` must be live; when `len > 0`, `(ptr_u32, len)` must be a readable buffer allocated via [`site_wasm_alloc`].
+/// Serialize module access. Finish all host writes before the call and use
+/// only live input bytes from this handle. Output borrows must have ended.
+// SAFETY: unique C export. No host access overlaps the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn site_wasm_dispatch(handle: u32, event_code: u32, ptr_u32: u32, len: u32) -> i32 {
-    // SAFETY: upheld by caller contract.
-    let Some(h) = (unsafe { handle_from_u32(handle) }) else { return -1 };
-    // SAFETY: upheld by caller contract.
-    let Some(bytes) = (unsafe { slice_from_host(ptr_u32, len) }) else { return -2 };
+    // SAFETY: the caller grants exclusive, non-reentrant access for this call.
+    let Some((_, h)) = (unsafe { handle_from_u32(handle) }) else { return -1 };
+    let Some(bytes) = slice_from_host(h.inputs.as_slice(), ptr_u32, len) else { return -2 };
     let Ok(arg) = core::str::from_utf8(bytes) else { return -3 };
     let Some(kind) = EventKind::from_code(event_code) else { return -4 };
     h.output.clear();
@@ -441,11 +615,19 @@ pub unsafe extern "C" fn site_wasm_dispatch(handle: u32, event_code: u32, ptr_u3
 }
 
 /// # Safety
-/// `handle` must be a live handle returned by [`site_wasm_new`].
+/// Serialize module access and end all output borrows before this call.
+// SAFETY: unique C export. No host access overlaps the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn site_wasm_tick(handle: u32, now_ms: u32) -> i32 {
-    // SAFETY: upheld by caller contract.
-    let Some(h) = (unsafe { handle_from_u32(handle) }) else { return -1 };
+    // SAFETY: the caller grants exclusive, non-reentrant access for this call.
+    let Some((_, h)) = (unsafe { handle_from_u32(handle) }) else { return -1 };
     h.output.clear();
-    if h.client.tick(now_ms, &mut h.output) { 1 } else { 0 }
+    match h.client.tick(now_ms, &mut h.output) {
+        Ok(true) => 1,
+        Ok(false) => 0,
+        Err(_) => {
+            h.output.clear();
+            -5
+        }
+    }
 }

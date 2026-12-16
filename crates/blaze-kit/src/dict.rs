@@ -21,6 +21,8 @@
 //! hashbrown's layout) and std's SipHash map, each building the codes and values too. Against
 //! blaze-hash's map: not yet measured.
 
+#![forbid(unsafe_code)]
+
 use core::alloc::Allocator;
 use core::{
     any::type_name,

@@ -1,12 +1,11 @@
-//! [`InlineVec<T, N, A>`]: up to `N` values inline, then spilled to the allocator: the honest
-//! replacement for `smallvec`, which the compiler's lists use everywhere (most hold under four
-//! values).
+//! [`InlineVec<T, N, A>`] holds up to `N` values inline before spilling to the heap.
+//! Zero-sized values never spill.
 //!
 //! # Layout and floor
 //!
-//! One word, `capacity`, says which state the vector is in, as smallvec's union form does, with
-//! no tag byte: at most `N`, the values are inline and the word is their count; above `N`, they
-//! are in a heap block of that capacity, and the count is the second word of the heap pair. So
+//! When `T` has nonzero size, the `capacity` field doubles as a tag. Up to `N`, it counts
+//! inline values. Above `N`, it gives the heap block's capacity and the second word of
+//! the heap pair holds the count. So
 //! `size_of::<InlineVec<T, N, A>>()` is `8 + max(N * size_of::<T>(), 16) + size_of::<A>()`
 //! (rounded to `T`'s alignment), the least a spilling vector with an allocator can be. Per
 //! value: `size_of::<T>()`. A push, a read or a pop touches the header's line and the value's,
@@ -17,7 +16,9 @@
 //! [`InlineVec::try_shrink_to_fit`] is called, so a vector that shrinks and grows again does not
 //! copy back and forth.
 //!
-//! Zero-sized `T` is refused at compile time: a list of them is a count.
+//! For zero-sized types, `capacity` always stores the count, even above `N`, and
+//! [`InlineVec::capacity`] returns `usize::MAX`. [`InlineVec::as_ptr`] returns the
+//! union's aligned address even when `N == 0`.
 //!
 //! # Measured (`examples/inline_vec.rs`, release, one Mac run, 2026-11-15)
 //!
@@ -53,16 +54,19 @@ use crate::{
 ///
 /// # Invariant (the owner's)
 ///
-/// When the owner's `capacity <= N`, `inline` is the field in use and its first `capacity`
-/// slots hold values. When `capacity > N`, `heap` is in use: `heap.0` is a block `alloc` gave
+/// Inline, the first `capacity` slots hold values. For a ZST this count alone
+/// records ownership. Otherwise it cannot exceed `N`. Only a non-ZST can spill,
+/// with `capacity > N`. Then `heap.0` is a block `alloc` gave
 /// for `Layout::array::<T>(capacity)`, its first `heap.1` slots hold values, `heap.1 <=
 /// capacity`.
+// Both fields start at offset zero, including a zero-length inline array.
+#[repr(C)]
 union Data<T, const N: usize> {
     inline: ManuallyDrop<[MaybeUninit<T>; N]>,
     heap: (NonNull<T>, usize),
 }
 
-/// Up to `N` values of `T` inline, then in a block of `A` (see the module).
+/// Holds up to `N` values inline before spilling to a block of `A`. Zero-sized values never spill.
 pub struct InlineVec<T, const N: usize, A: Allocator> {
     /// The count, inline; the heap block's capacity, spilled (see [`Data`]).
     capacity: usize,
@@ -99,10 +103,11 @@ fn out_of_bounds(what: &'static str, index: usize, len: usize) -> ! {
 }
 
 impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
-    /// An empty vector, inline; allocates nothing until it holds more than `N`.
+    const INLINE_CAPACITY: usize = if size_of::<T>() == 0 { usize::MAX } else { N };
+
+    /// An empty inline vector. Zero-sized values never allocate, even beyond `N`.
     #[inline]
     pub const fn new_in(alloc: A) -> InlineVec<T, N, A> {
-        const { assert!(size_of::<T>() != 0, "an InlineVec of a zero-sized type: keep a count instead") };
         InlineVec {
             capacity: 0,
             data: Data { inline: ManuallyDrop::new([const { MaybeUninit::uninit() }; N]) },
@@ -110,10 +115,11 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
         }
     }
 
-    /// An empty vector with room for `capacity` values: inline when that is at most `N`.
+    /// An empty vector with room for `capacity` values. Allocates only if `capacity > N`
+    /// and `T` has nonzero size.
     pub fn try_with_capacity_in(capacity: usize, alloc: A) -> Result<InlineVec<T, N, A>, AllocFailure> {
         let mut vec = InlineVec::new_in(alloc);
-        if capacity > N {
+        if capacity > Self::INLINE_CAPACITY {
             vec.try_grow_to(capacity)?;
         }
         Ok(vec)
@@ -140,7 +146,7 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
     /// Whether the values are in a heap block.
     #[inline(always)]
     pub const fn spilled(&self) -> bool {
-        self.capacity > N
+        self.capacity > Self::INLINE_CAPACITY
     }
 
     #[inline]
@@ -158,10 +164,10 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
         self.len() == 0
     }
 
-    /// The values it holds without growing: `N` inline, the block's capacity spilled.
+    /// The values it holds without growing, unlimited up to `usize::MAX` for ZSTs.
     #[inline]
     pub fn capacity(&self) -> usize {
-        if self.spilled() { self.capacity } else { N }
+        if self.spilled() { self.capacity } else { Self::INLINE_CAPACITY }
     }
 
     pub fn allocator(&self) -> &A {
@@ -175,8 +181,7 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
             // SAFETY: spilled, so `heap` is the field in use.
             unsafe { self.data.heap.0.as_ptr() }
         } else {
-            // SAFETY: inline, so `inline` is the field in use.
-            unsafe { self.data.inline.as_ptr().cast::<T>() }
+            ptr::from_ref(&self.data).cast::<T>()
         }
     }
 
@@ -194,16 +199,16 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
             let heap = unsafe { &mut self.data.heap };
             (heap.0.as_ptr(), &mut heap.1)
         } else {
-            // SAFETY: inline, so `inline` is the field in use.
-            let first = unsafe { (*self.data.inline).as_mut_ptr().cast::<T>() };
-            (first, &mut self.capacity)
+            (ptr::from_mut(&mut self.data).cast::<T>(), &mut self.capacity)
         }
     }
 
     #[inline]
     pub fn as_slice(&self) -> &[T] {
-        // SAFETY: the first `len` slots hold values (`Data`'s invariant); the pointer is
-        // aligned and non-null in both states.
+        // SAFETY: Data's initialized prefix is in one live allocation borrowed
+        // for self's lifetime. The array or heap layout bounds the byte length.
+        // Even when empty or zero-sized the union's address is non-null and
+        // aligned for T, and all ZST pointer offsets have zero byte displacement.
         unsafe { slice::from_raw_parts(self.as_ptr(), self.len()) }
     }
 
@@ -215,32 +220,60 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
         unsafe { slice::from_raw_parts_mut(first, len) }
     }
 
+    /// Resize a live spill, preserving the old block on refusal.
+    fn try_resize_block(&mut self, new_cap: usize) -> Result<(), AllocFailure> {
+        assert!(self.spilled() && new_cap > N && new_cap >= self.len());
+        // SAFETY: spilled, so the heap pair describes our unique live block.
+        let (block, len) = unsafe { self.data.heap };
+        let what = type_name::<Self>();
+        let old = Layout::array::<T>(self.capacity).map_err(|_| overflow(what, len, 0))?;
+        let new = Layout::array::<T>(new_cap).map_err(|_| overflow(what, len, new_cap - len))?;
+        // Allocator forbids unwinding. Defensively detach in case a broken
+        // allocator unwinds after releasing the block. This can leak values
+        // or storage on that contract violation. Any bytes are valid for
+        // [MaybeUninit<T>; N], and an empty vector never reads the old pair.
+        let old_cap = core::mem::replace(&mut self.capacity, 0);
+        // SAFETY: old matches the live allocation, both layouts are nonzero
+        // with T's alignment, and the smaller still holds every live value.
+        // The capacity comparison chooses the required size ordering.
+        let resized = unsafe {
+            if new_cap > old_cap {
+                self.alloc.grow(block.cast(), old, new)
+            } else {
+                self.alloc.shrink(block.cast(), old, new)
+            }
+        };
+        match resized {
+            Ok(grant) => {
+                self.data.heap = (grant.cast::<T>(), len);
+                self.capacity = new_cap;
+                Ok(())
+            }
+            Err(_) => {
+                self.capacity = old_cap;
+                Err(refused(what, new))
+            }
+        }
+    }
+
     /// Moves the values to a block of exactly `new_cap` slots, which is above `N` and at least
     /// the length; refused with nothing changed.
     fn try_grow_to(&mut self, new_cap: usize) -> Result<(), AllocFailure> {
-        let len = self.len();
-        let what = type_name::<Self>();
-        debug_assert!(new_cap > N && new_cap >= len && new_cap > self.capacity);
-        let new_layout = Layout::array::<T>(new_cap).map_err(|_| overflow(what, len, new_cap - len))?;
         if self.spilled() {
-            // SAFETY: spilled, so `heap` is the field in use.
-            let (old, len) = unsafe { self.data.heap };
-            let old_layout = Layout::array::<T>(self.capacity).map_err(|_| overflow(what, len, 0))?;
-            // SAFETY: `old` is a live block of `alloc` made with `old_layout` (`Data`'s
-            // invariant), and `new_layout` is larger (`new_cap > capacity`).
-            let block = unsafe { self.alloc.grow(old.cast(), old_layout, new_layout) }
-                .map_err(|_| refused(what, new_layout))?;
-            self.data.heap = (block.cast::<T>(), len);
-        } else {
-            let block = self.alloc.allocate(new_layout).map_err(|_| refused(what, new_layout))?;
-            let to = block.cast::<T>();
-            // SAFETY: inline, so the first `len` inline slots hold values; the block is fresh,
-            // with room for `new_cap >= len` values, so the two do not overlap. The values
-            // move: the inline slots are not read again once `heap` is the field in use.
-            unsafe { ptr::copy_nonoverlapping(self.data.inline.as_ptr().cast::<T>(), to.as_ptr(), len) };
-            let kept = if plant::on(Plant::SpillDropsLast) && len > 0 { len - 1 } else { len };
-            self.data.heap = (to, kept);
+            return self.try_resize_block(new_cap);
         }
+        let len = self.capacity;
+        let what = type_name::<Self>();
+        assert!(new_cap > Self::INLINE_CAPACITY);
+        let new_layout = Layout::array::<T>(new_cap).map_err(|_| overflow(what, len, new_cap - len))?;
+        let kept = if plant::on(Plant::SpillDropsLast) && len > 0 { len - 1 } else { len };
+        let block = self.alloc.allocate(new_layout).map_err(|_| refused(what, new_layout))?;
+        let to = block.cast::<T>();
+        // SAFETY: the first `len <= N` inline slots hold values. The fresh,
+        // disjoint block holds more than N slots. Overwriting the union
+        // immediately after the copy transfers ownership without dropping T.
+        unsafe { ptr::copy_nonoverlapping(self.data.inline.as_ptr().cast::<T>(), to.as_ptr(), len) };
+        self.data.heap = (to, kept);
         self.capacity = new_cap;
         Ok(())
     }
@@ -254,7 +287,7 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
         if needed <= cap {
             return Ok(());
         }
-        self.try_grow_to(needed.max(cap.saturating_mul(2)).max(N + 1).max(4))
+        self.try_grow_to(needed.max(cap.saturating_mul(2)).max(4))
     }
 
     /// Room for `additional` more values; refused with nothing changed.
@@ -280,7 +313,7 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
         if needed <= cap {
             return Ok(());
         }
-        self.try_grow_to(needed.max(N + 1))
+        self.try_grow_to(needed)
     }
 
     /// Gives back the room past the values: back inline when they fit `N`, else a block of
@@ -289,11 +322,12 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
         if !self.spilled() {
             return Ok(());
         }
-        let what = type_name::<Self>();
-        // SAFETY: spilled, so `heap` is the field in use.
-        let (block, len) = unsafe { self.data.heap };
-        let old_layout = Layout::array::<T>(self.capacity).map_err(|_| overflow(what, len, 0))?;
+        let len = self.len();
         if len <= N {
+            // SAFETY: spilled, so heap holds our live allocation.
+            let block = unsafe { self.data.heap.0 };
+            let old_layout = Layout::array::<T>(self.capacity)
+                .map_err(|_| overflow(type_name::<Self>(), len, 0))?;
             self.data.inline = ManuallyDrop::new([const { MaybeUninit::uninit() }; N]);
             // SAFETY: the block's first `len` slots hold values; `inline` (now the field in
             // use) has `N >= len` slots and lives in `self`, not in the block. The values move.
@@ -302,13 +336,7 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
             // SAFETY: `block` was `alloc`'s, made with `old_layout`, and holds no value now.
             unsafe { self.alloc.deallocate(block.cast(), old_layout) };
         } else if len < self.capacity {
-            let new_layout = Layout::array::<T>(len).map_err(|_| overflow(what, len, 0))?;
-            // SAFETY: `block` is a live block made with `old_layout`; `new_layout` is smaller
-            // and still holds the `len` values.
-            let smaller = unsafe { self.alloc.shrink(block.cast(), old_layout, new_layout) }
-                .map_err(|_| refused(what, new_layout))?;
-            self.data.heap = (smaller.cast::<T>(), len);
-            self.capacity = len;
+            return self.try_resize_block(len);
         }
         Ok(())
     }
@@ -320,14 +348,15 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
     /// included, is out of line and cold, so the loop a push sits in carries no growth code.
     #[inline]
     pub fn try_push(&mut self, value: T) -> Result<(), Refused<T>> {
-        if self.capacity < N {
-            // SAFETY: inline (`capacity < N`), so `inline` is the field in use and slot
-            // `capacity`, below `N`, is free.
-            unsafe { (*self.data.inline).as_mut_ptr().cast::<T>().add(self.capacity).write(value) };
+        if self.capacity < Self::INLINE_CAPACITY {
+            let first = ptr::from_mut(&mut self.data).cast::<T>();
+            // SAFETY: free inline slot, or a zero-byte write at the aligned
+            // union address for a ZST. The count has room for one more.
+            unsafe { first.add(self.capacity).write(value) };
             self.capacity += 1;
             return Ok(());
         }
-        if self.capacity > N {
+        if self.spilled() {
             // SAFETY: spilled, so `heap` is the field in use.
             let heap = unsafe { &mut self.data.heap };
             if heap.1 < self.capacity {
@@ -488,9 +517,10 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
         let len = *count;
         *count = 0;
         let mut progress = DropGuard::new((0usize, 0usize), |(read, kept)| {
-            // SAFETY: the kept prefix ends at or before the untouched tail. On a predicate
-            // panic the current value still belongs to the tail, on a drop panic it does not.
             if kept < read && read < len {
+                // SAFETY: the initialized tail moves left over the gap, possibly
+                // overlapping. It includes the current element on predicate
+                // panic and excludes it on drop panic.
                 unsafe { ptr::copy(first.add(read), first.add(kept), len - read) };
             }
             *count = kept + (len - read);
@@ -545,29 +575,24 @@ impl<T, const N: usize, A: Allocator> InlineVec<T, N, A> {
 impl<T, const N: usize, A: Allocator> Drop for InlineVec<T, N, A> {
     #[inline]
     fn drop(&mut self) {
-        // Inline values that need no drop: nothing to do, no call made.
-        if !self.spilled() && !core::mem::needs_drop::<T>() {
+        if !self.spilled() {
+            if core::mem::needs_drop::<T>() {
+                self.clear();
+            }
             return;
         }
-        let len = self.len();
-        let first = self.as_mut_ptr();
-        let _free = if self.spilled() {
-            let layout = match Layout::array::<T>(self.capacity) {
-                Ok(layout) => layout,
-                Err(_) => fail(overflow(type_name::<Self>(), 0, self.capacity)),
-            };
-            Some(FreeBlock {
-                alloc: &self.alloc,
-                // SAFETY: spilled, so `first` is the heap block's pointer, non-null.
-                block: unsafe { NonNull::new_unchecked(first.cast::<u8>()) },
-                layout,
-            })
-        } else {
-            None
+        // SAFETY: spilled, so heap owns a live, non-null allocation.
+        let (block, len) = unsafe { self.data.heap };
+        let layout = match Layout::array::<T>(self.capacity) {
+            Ok(layout) => layout,
+            Err(_) => fail(overflow(type_name::<Self>(), 0, self.capacity)),
         };
-        // SAFETY: the first `len` slots hold values, dropped once here; the block (if any) is
-        // freed after, by `_free`, even when a drop panics.
-        unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(first, len)) };
+        let _free = FreeBlock { alloc: &self.alloc, block: block.cast(), layout };
+        self.capacity = 0;
+        // SAFETY: we detached the heap's initialized prefix. Slice drop
+        // consumes it exactly once before the guard frees the block, even
+        // on unwind. The guard borrows only the disjoint allocator field.
+        unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(block.as_ptr(), len)) };
     }
 }
 

@@ -27,6 +27,8 @@
 //! ns per unify and find against a naive union-find (no rank, no halving): 20.1 against 66.8; 31.0
 //! inside a snapshot that is rolled back.
 
+#![forbid(unsafe_code)]
+
 use core::alloc::Allocator;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use core::{any::type_name, marker::PhantomData};

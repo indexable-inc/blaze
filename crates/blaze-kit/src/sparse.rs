@@ -46,6 +46,8 @@
 //! domain is a plain bit set ([`TableSet`](crate::TableSet), or a
 //! [`ChunkedBitSet`](crate::ChunkedBitSet) when copied and combined).
 
+#![forbid(unsafe_code)]
+
 use core::alloc::Allocator;
 use core::{any::type_name, marker::PhantomData};
 

@@ -289,7 +289,7 @@ fn handle_symbol_get<'a>(
     let cp = opt_codepoint(map, "codepoint")?;
 
     let record = match (name, cp) {
-        (Some(n), _) => reg.symbol_by_name(n).ok_or_else(|| ApiError::NotFound {
+        (Some(n), Some(_) | None) => reg.symbol_by_name(n).ok_or_else(|| ApiError::NotFound {
             kind: "symbol",
             key: String::from_str(n),
         })?,

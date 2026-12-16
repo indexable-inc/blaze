@@ -14,6 +14,7 @@
 //! pushing and then sorting, can leave a sorted one-line array's spaces out of place).
 
 #![feature(allocator_api)]
+#![forbid(unsafe_code)]
 
 use core::fmt;
 use std::alloc::Global;

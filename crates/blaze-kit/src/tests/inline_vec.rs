@@ -1,11 +1,59 @@
 //! `InlineVec` against `Vec`.
 
+#![forbid(unsafe_code)]
+
 use std::{format, vec::Vec as StdVec};
 
 use blaze_sim::{Broke, Config, Tape};
 
 use super::{Failing, Why, counted, ensure, no_leaks, planted, step, under_every_failure};
 use crate::{InlineVec, plant::Plant};
+
+#[test]
+fn zero_inline_slots_keep_aligned_zsts_without_allocating() {
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    static DROPS: AtomicUsize = AtomicUsize::new(0);
+    #[repr(align(128))]
+    struct Marker;
+    impl Drop for Marker {
+        fn drop(&mut self) {
+            DROPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let before = DROPS.load(Ordering::Relaxed);
+    let alloc = counted();
+    let mut v: InlineVec<Marker, 0, _> = InlineVec::with_capacity_in(usize::MAX, &alloc);
+    v.push(Marker);
+    v.insert(0, Marker);
+    let align = core::mem::align_of::<Marker>();
+    assert_eq!(v.as_ptr().addr() % align, 0);
+    assert_eq!(v.as_mut_ptr().addr() % align, 0);
+    assert_eq!(v.capacity(), usize::MAX);
+    assert!(!v.spilled());
+    assert!(v.try_reserve(usize::MAX).is_err());
+    assert!(v.try_reserve_exact(usize::MAX).is_err());
+    assert_eq!(v.as_slice().len(), 2);
+    v.truncate(1);
+    assert_eq!(DROPS.load(Ordering::Relaxed), before + 1);
+    drop(v);
+    assert_eq!(DROPS.load(Ordering::Relaxed), before + 2);
+    assert_eq!(alloc.allocations(), 0);
+}
+
+#[test]
+fn zero_inline_slots_spill_then_release_the_empty_block() {
+    let alloc = counted();
+    let mut v: InlineVec<u32, 0, _> = InlineVec::new_in(&alloc);
+    v.push(42);
+    assert!(v.spilled());
+    assert_eq!(v.pop(), Some(42));
+    assert!(v.try_shrink_to_fit().is_ok());
+    assert!(!v.spilled());
+    assert_eq!(v.capacity(), 0);
+    alloc.assert_empty();
+}
 
 #[cfg(panic = "unwind")]
 #[test]
