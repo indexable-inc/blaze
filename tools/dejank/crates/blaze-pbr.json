@@ -1,8 +1,8 @@
 {
   "crate": "blaze-pbr",
   "status": "clean",
-  "wave": 1,
-  "last_pr": 3916,
+  "wave": 2,
+  "last_pr": 3954,
   "fixed": [
     {
       "pr": 3916,
@@ -17,6 +17,20 @@
         "crates/blaze-pbr/src/denoise.rs",
         "crates/blaze-pbr/src/env.rs",
         "crates/blaze-pbr/src/smart.rs",
+        "crates/blaze-pbr/src/texture.rs",
+        "crates/blaze-pbr/src/tonemap.rs"
+      ]
+    },
+    {
+      "pr": 3954,
+      "lane": "H87",
+      "severity": "P1",
+      "summary": "Fix cross-crate CAD/PBR color-space filtering, AgX inverse matrix, Y-up environment/reflection basis, glTF normal-map orientation, and CC0 sampling defaults",
+      "mechanism": "Fixed transposed AgX inverse coefficients in tonemap, corrected Y-up environment conversion and reflection sampling bases in env, decoded sRGB albedo before bilinear/hex/triplanar filtering and aligned tangent-frame normal sampling/blending precision/overflow guards in texture and lib, aligned procedural normal slopes with glTF UV orientation, and fixed CC0 defaults so procedural sampling is active as intended.",
+      "files": [
+        "crates/blaze-pbr/src/cc0.rs",
+        "crates/blaze-pbr/src/env.rs",
+        "crates/blaze-pbr/src/lib.rs",
         "crates/blaze-pbr/src/texture.rs",
         "crates/blaze-pbr/src/tonemap.rs"
       ]
@@ -41,6 +55,6 @@
   "conclusions": [
     "Bloom and denoising perform bounded linear work in pixel count; texture reads follow validated RGBA bounds (#3916).",
     "Procedural material enums are matched exhaustively and CAD-facing public signatures are preserved (#3916).",
-    "Zero open P0/P1 issues remain after static audit and clean adversarial diff review (#3916)."
+    "Cross-crate CAD/PBR seam audit fixed AgX inverse transpose, Y-up environment/reflection basis, linear-light sRGB texture filtering, hex/triplanar normal frames, and CC0 defaults with zero remaining P0/P1 findings after adversarial diff review (#3954)."
   ]
 }
