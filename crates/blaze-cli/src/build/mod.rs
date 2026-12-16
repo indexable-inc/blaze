@@ -11,7 +11,7 @@
 //!   |     probe RunIds + cached NativeImage + BPG1 PGO
 //!   |     -> JitRootBudget::commit_boot_only (linear 1x keep_program under JIT_BUILD_SHAPE:
 //!   |          ids_table, native_cas, pgo)
-//!   |     -> pin_jit_cert_roots (.answer/.reach*) + O(1) renew_program(RUN_SHAPE) + keep_toolchain
+//!   |     -> pin_jit_cert_roots (.answer/.reach*) + O(1) renew_program(launch descriptor) + keep_toolchain
 //!   |     -> clone/patch blaze-launcher binary + fast Mach-O ad-hoc re-sign
 //!   |
 //!   +-> BuildMode::StandaloneAot (--aot-experimental)

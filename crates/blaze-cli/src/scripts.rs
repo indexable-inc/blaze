@@ -2791,6 +2791,20 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
     // owed, so it runs again next command (`unkept`; engine_scripts.rs `run_phase`); it fails no
     // dependent. Under [`CheckoutReads::Hole`] every read of the checkout is a hole: its outputs
     // serve nothing and it runs again next command.
+    // Native certification sorts dir: before file: and appends probe reads
+    // after those specs. The whole-workspace walk starts with files. Report
+    // just the first observation: traced runs can have a different order,
+    // and this says nothing about whether admission will keep the record.
+    let validation = cx.span(if !is_checkout {
+        "script: validate pinned reads"
+    } else {
+        match ran.reads.first() {
+            Some(read) if read.subject.starts_with("dir:") => "script: first checkout observation is a listing",
+            Some(read) if read.subject.starts_with("file:") => "script: first checkout observation is a file",
+            Some(_) => "script: other first observation on checkout",
+            None => "script: no observations on checkout",
+        }
+    });
     match job.checkout {
         CheckoutReads::Kept { plant, status } => match admit_reads_with_probes(&ran.reads, ran_as, &shared.spawn, c_probes.as_ref().and_then(|answerer| answerer.ready()), checkout_prefix, plant, status, checkout, alloc) {
             Ok(()) => {
@@ -2818,6 +2832,7 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
             }
         }
     }
+    drop(validation);
     // Every producer of the closure, by its out (dep_paths.rs: per producer mounted, its outputs
     // record's id; a fetched tree is under the graph's source, a member tree has checkout reads).
     for producer in job.producers.iter() {
