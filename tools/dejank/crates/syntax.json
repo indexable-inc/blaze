@@ -2,7 +2,7 @@
   "crate": "syntax",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3926,
+  "last_pr": 3963,
   "fixed": [
     {
       "pr": 3866,
@@ -64,6 +64,19 @@
         "crates/syntax/src/view/prec.rs",
         "crates/syntax/src/view/token_ext.rs"
       ]
+    },
+    {
+      "pr": 3963,
+      "lane": "H95",
+      "severity": "P1",
+      "summary": "Harden syntax/syntax-tree/unicode cross-crate seams for contract reparsing, stored image kind/lazy-body/brace validation, and Unicode literal suffixes",
+      "mechanism": "Kept contract function bodies eager during incremental reparsing in parsing/reparsing.rs; validated stored SyntaxKind tag matches, function-body-only lazy placement, and parsed-body braces in image.rs; fixed Unicode numeric suffix lexer boundaries and closing quote delimiter ranges excluding literal suffixes across ast/view token_ext.rs; verified 7-bit extension mask preservation across deferred expansion and image restore.",
+      "files": [
+        "crates/syntax/src/ast/token_ext.rs",
+        "crates/syntax/src/image.rs",
+        "crates/syntax/src/parsing/reparsing.rs",
+        "crates/syntax/src/view/token_ext.rs"
+      ]
     }
   ],
   "open": [],
@@ -75,6 +88,7 @@
   "conclusions": [
     "LiteralKind::FString and RegexString are exhaustively handled in AST/view literal helpers and validation (#3866).",
     "Embedded syntax images validate bounds, alignment, UTF-8, SyntaxKind discriminants, lazy blocks, structural invariants, and checked error-table allocations; covering() is O(log N) (#3881, #3926).",
-    "Incremental reparsing handles frontmatter fences, token jointness, outline bodies, and coalesced edits without quadratic rescanning; AST/view metadata and precedence walks are iterative (#3926)."
+    "Incremental reparsing handles frontmatter fences, token jointness, outline bodies, and coalesced edits without quadratic rescanning; AST/view metadata and precedence walks are iterative (#3926).",
+    "Cross-crate seam audit across syntax, syntax-tree, blaze-tokens, blaze-text, blaze-text-size, blaze-unicode, and blaze-proc-macro verified 7-bit extension masks, checked TextSize/TextRange bounds, eager contract reparsing, stored image tag/lazy-body/brace invariants, and Unicode numeric suffix boundaries (#3963)."
   ]
 }

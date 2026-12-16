@@ -52,18 +52,21 @@ struct Want {
 fn wanted() -> List<Want> {
     let shapes: [(u32, Option<&'static str>); 9] = [
         (ident(), Some("a")),
-        (plain(SyntaxKind::DOT), None),
-        (ident(), Some("r#fn")),
+        (parser::word(SyntaxKind::DOT, SyntaxKind::EOF, parser::Edition::Edition2018), None),
+        (parser::word(SyntaxKind::IDENT, SyntaxKind::EOF, parser::Edition::Edition2024), Some("r#fn")),
         (parser::word(SyntaxKind::LIFETIME_IDENT, SyntaxKind::EOF, ED), Some("'a")),
-        (plain(SyntaxKind::L_PAREN), None),
-        (parser::word(SyntaxKind::INT_NUMBER, SyntaxKind::EOF, ED), Some("1u8")),
+        (parser::word(SyntaxKind::L_PAREN, SyntaxKind::EOF, parser::Edition::Edition2018), None),
+        (parser::word(SyntaxKind::INT_NUMBER, SyntaxKind::EOF, parser::Edition::Edition2024), Some("1u8")),
         (parser::word(SyntaxKind::FLOAT_NUMBER, SyntaxKind::EOF, ED) | parser::JOINT, Some("1.5")),
-        (plain(SyntaxKind::R_PAREN), None),
-        (ident(), Some("a")),
+        (parser::word(SyntaxKind::R_PAREN, SyntaxKind::EOF, parser::Edition::Edition2018), None),
+        (parser::word(SyntaxKind::IDENT, SyntaxKind::IDENT, parser::Edition::Edition2024), Some("a")),
     ];
     (0..75u32)
         .map(|i| {
-            let (word, lexeme) = shapes[usize::try_from(i).unwrap() % shapes.len()];
+            let (mut word, lexeme) = shapes[usize::try_from(i).unwrap() % shapes.len()];
+            if GROUPS.iter().any(|group| group.start == i) {
+                word |= parser::FRAGMENT;
+            }
             Want {
                 word,
                 lexeme,
@@ -82,7 +85,7 @@ fn wanted() -> List<Want> {
 }
 
 const GROUPS: [TokenRange; 3] =
-    [TokenRange::new(2, 10), TokenRange::new(2, 5), TokenRange::new(20, 75)];
+    [TokenRange::new(2, 10), TokenRange::new(2, 4), TokenRange::new(20, 75)];
 
 /// The round trip's record, and its three contexts in [`Want::ctx`] order.
 fn round_trip_record(arena: Arena<'_>) -> (&mut [u8], [Ctx; 3]) {
@@ -251,7 +254,7 @@ fn every_column_round_trips() {
     assert_eq!(view.lexeme_count(), t.lexeme_count(), "a view shares the lexeme table");
     assert_eq!(
         view.groups().collect::<List<_>>(),
-        [TokenRange::new(0, 8), TokenRange::new(0, 3)],
+        [TokenRange::new(0, 8), TokenRange::new(0, 2)],
         "the groups inside the view, as its own ranges"
     );
     assert!(view.parser_tokens().is_none(), "a view ending before its record has no pad");
@@ -273,13 +276,112 @@ fn offset_in<T>(bytes: &[u8], column: &[T], row: usize) -> usize {
     column[row..].as_ptr().addr() - bytes.as_ptr().addr()
 }
 
+#[test]
+fn word_and_context_must_agree_on_edition() {
+    let arena = testing::arena();
+    let mut builder = TokensBuilder::new();
+    let ctx = builder.context(arena, node(
+        Ctx::root(Edition::E2021), MarkOf::This, Transparency::Transparent, Edition::E2015, false,
+    )).unwrap();
+    let mut token = NewToken {
+        word: ident(), lexeme: Some("async"), joined: false, ctx, origin: Origin::Input(0),
+    };
+    assert!(matches!(builder.push(arena, token), Err(crate::BuildError::Word { token: 0, .. })));
+    token.word = parser::word(SyntaxKind::IDENT, SyntaxKind::IDENT, parser::Edition::Edition2015);
+    builder.push(arena, token).unwrap();
+    let bytes = builder.finish(arena).unwrap();
+    assert_eq!(Tokens::open(bytes).unwrap().edition(0), Edition::E2015);
+    let root = open_as::<TokensRoot>(bytes, TOKENS_SCHEMA).unwrap();
+    let at = offset_in(bytes, root.words.follow(bytes).unwrap(), 0);
+    bytes[at..at + 4].copy_from_slice(&ident().to_le_bytes());
+    assert!(matches!(Tokens::open(bytes), Err(OpenError::Invalid { column: Column::Words, row: 0, .. })));
+}
+
+#[test]
+fn invisible_groups_must_balance_visible_pairs() {
+    let arena = testing::arena();
+    let mut empty = TokensBuilder::new();
+    empty.group(arena, TokenRange::new(0, 0)).unwrap();
+    let stream = Tokens::open(empty.finish(arena).unwrap()).unwrap();
+    assert!(stream.is_empty());
+    assert_eq!(stream.groups().collect::<List<_>>(), [TokenRange::new(0, 0)]);
+    // A group cutting across "()()" can have equal depth at both ends.
+    for range in [TokenRange::new(0, 1), TokenRange::new(1, 3), TokenRange::new(1, 4)] {
+        let mut builder = TokensBuilder::new();
+        for i in 0..4 {
+            let kind = if i % 2 == 0 { SyntaxKind::L_PAREN } else { SyntaxKind::R_PAREN };
+            builder.push(arena, NewToken {
+                word: plain(kind) | if i == range.start { parser::FRAGMENT } else { 0 },
+                lexeme: None, joined: false, ctx: Ctx::root(Edition::E2021), origin: Origin::Input(i),
+            }).unwrap();
+        }
+        builder.group(arena, range).unwrap();
+        assert!(matches!(builder.finish(arena), Err(crate::BuildError::Group { row: 0, .. })));
+    }
+    let (bytes, _) = round_trip_record(arena);
+    let root = open_as::<TokensRoot>(bytes, TOKENS_SCHEMA).unwrap();
+    let at = offset_in(bytes, root.groups.follow(bytes).unwrap(), 1) + 4;
+    // Move the end past the opening paren at token 4.
+    bytes[at..at + 4].copy_from_slice(&5u32.to_le_bytes());
+    assert!(matches!(Tokens::open(bytes), Err(OpenError::Invalid { column: Column::Groups, row: 1, .. })));
+}
+
+#[test]
+fn all_extension_masks_survive_both_parser_views() {
+    let arena = testing::arena();
+    let mut source = parser::Input::with_capacity(128);
+    for bits in 0..=127u8 {
+        source.push_ident(SyntaxKind::IDENT, ED);
+        source.mark_extensions(usize::from(bits), parser::Extensions::from_bits(bits).unwrap());
+    }
+    let words = source.into_words();
+    let mut builder = TokensBuilder::new();
+    for &word in &words[..128] {
+        builder.push(arena, NewToken {
+            word, lexeme: Some("é"), joined: false, ctx: Ctx::root(Edition::E2021), origin: Origin::Input(0),
+        }).unwrap();
+    }
+    let tokens = Tokens::open(builder.finish(arena).unwrap()).unwrap();
+    assert_eq!(tokens.words(tokens.all()), &words[..128]);
+    assert_eq!(tokens.parser_tokens().unwrap().marked(), parser::Extensions::ALL_BLAZE);
+    let mut copied = parser::Input::with_capacity(1);
+    for bits in 0..=127u8 {
+        let i = u32::from(bits);
+        copied.clear();
+        tokens.slice(TokenRange::new(i, i + 1)).copy_words_into(&mut copied);
+        assert_eq!(copied.tokens().marked().bits(), bits);
+    }
+}
+
+#[test]
+fn fragment_bits_match_invisible_openers_even_for_empty_groups() {
+    let arena = testing::arena();
+    for marked in [false, true] {
+        let mut builder = TokensBuilder::new();
+        builder.push(arena, NewToken {
+            word: ident() | if marked { parser::FRAGMENT } else { 0 },
+            lexeme: Some("x"), joined: false, ctx: Ctx::root(Edition::E2021), origin: Origin::Input(0),
+        }).unwrap();
+        builder.group(arena, TokenRange::new(0, 0)).unwrap();
+        if marked {
+            let bytes = builder.finish(arena).unwrap();
+            let root = open_as::<TokensRoot>(bytes, TOKENS_SCHEMA).unwrap();
+            let at = offset_in(bytes, root.words.follow(bytes).unwrap(), 0);
+            bytes[at..at + 4].copy_from_slice(&ident().to_le_bytes());
+            assert!(matches!(Tokens::open(bytes), Err(OpenError::Invalid { column: Column::Words, row: 0, .. })));
+        } else {
+            assert!(matches!(builder.finish(arena), Err(crate::BuildError::Word { token: 0, .. })));
+        }
+    }
+}
+
 fn two_idents(arena: Arena<'_>) -> &mut [u8] {
     let mut b = TokensBuilder::new();
     for (text, at) in [("a", 0), ("b", 1)] {
         b.push(
             arena,
             NewToken {
-                word: ident(),
+                word: ident() | if at == 0 { parser::FRAGMENT } else { 0 },
                 lexeme: Some(text),
                 joined: false,
                 ctx: Ctx::root(Edition::E2021),
@@ -333,6 +435,13 @@ fn open_refuses_a_range_past_the_end() {
     bytes[at..at + 4].copy_from_slice(&9u32.to_le_bytes());
     assert_eq!(
         Tokens::open(&bytes).unwrap_err(),
+        OpenError::RangePastEnd { column: Column::Groups, row: 0, end: 9, tokens: 2 }
+    );
+    // Moving the entire group past EOF also leaves a stale fragment bit at token 0.
+    // The malformed range must still be reported at its own row.
+    bytes[at - 4..at].copy_from_slice(&8u32.to_le_bytes());
+    assert_eq!(
+        Tokens::open(bytes).unwrap_err(),
         OpenError::RangePastEnd { column: Column::Groups, row: 0, end: 9, tokens: 2 }
     );
 }

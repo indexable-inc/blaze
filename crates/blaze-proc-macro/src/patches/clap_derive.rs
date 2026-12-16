@@ -6,7 +6,7 @@ use blaze_expand::{Raw, TokenKind, TokenStream};
 
 use crate::comptime_patch::{
     AdtKind, Declined, FieldsShape, ParsedAdt, ParsedField, RawAttr, generic_inner_range,
-    is_ident, is_punct, parse_adt, quote_str, render_tokens, to_snake_case,
+    is_ident, is_pair, is_punct, parse_adt, quote_str, render_tokens, to_snake_case,
     unquote_str,
 };
 
@@ -158,7 +158,7 @@ fn wrapper(stream: &TokenStream<'_>, range: (usize, usize), name: &str) -> Optio
         || !matches!(stream.tokens()[start].kind, TokenKind::Ident { raw: Raw::No, .. })
         || !is_ident(stream, start, name)
         || !(is_punct(stream, start + 1, '<')
-            || is_punct(stream, start + 1, ':') && is_punct(stream, start + 2, ':')
+            || is_pair(stream, start + 1, ':', ':')
                 && is_punct(stream, start + 3, '<'))
     {
         return None;

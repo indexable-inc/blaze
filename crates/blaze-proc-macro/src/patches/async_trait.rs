@@ -5,7 +5,7 @@ use core::fmt::Write as _;
 use blaze_expand::{Delim, Raw, TokenKind, TokenStream};
 
 use crate::comptime_patch::{
-    Declined, find_top_level, is_any_ident, is_ident, is_punct, parse_attrs, parse_visibility,
+    Declined, find_top_level, is_any_ident, is_ident, is_pair, is_punct, parse_attrs, parse_visibility,
     render_tokens,
 };
 
@@ -181,7 +181,7 @@ fn emit_async_method(
     }
     let result = if output == terminator {
         "()".to_owned()
-    } else if is_punct(stream, output, '-') && is_punct(stream, output + 1, '>') && output + 2 < terminator {
+    } else if is_pair(stream, output, '-', '>') && output + 2 < terminator {
         if is_punct(stream, output + 2, '!') {
             return Err(Declined::Shape);
         }

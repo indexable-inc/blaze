@@ -223,7 +223,7 @@ impl FlatTree {
         if part_range.is_some() && head[3] != 0 {
             return Err(wrong("a parsed part cannot have lazy nodes"));
         }
-        let parts_start = record.layout()?;
+        let parts_start = record.layout(bytes)?;
         let elements = head[2] as usize;
         let kept = record.count(Column::KeptHashes);
         if kept > record.count(Column::NodeParents) || kept > elements
@@ -347,7 +347,7 @@ impl Record<'_> {
 
     /// Reproduce the writer's placement before any allocation. Only the space
     /// between the lazy list and the parts table may hold nested records.
-    fn layout(&self) -> Result<usize, ImageError> {
+    fn layout(&self, bytes: &[u8]) -> Result<usize, ImageError> {
         let mut next = self.at + HEAD * 4;
         let mut parts_start = next;
         for (column, width) in [
@@ -373,7 +373,16 @@ impl Record<'_> {
                 return Err(self.wrong("a misplaced or overlapping tree column"));
             }
             // The span is inside a byte slice, whose size is at most isize::MAX.
-            next = (start + count * width).next_multiple_of(8);
+            let end = start + count * width;
+            next = end.next_multiple_of(8);
+            if next > self.at + self.len || bytes[end..next].iter().any(|&b| b != 0) {
+                return Err(self.wrong("invalid tree column padding"));
+            }
+            if matches!(column, Column::Kinds)
+                && bytes[start..end].chunks_exact(width).any(|row| row[6] != 0 || row[7] != 0)
+            {
+                return Err(self.wrong("invalid extended kind padding"));
+            }
         }
         if next != self.at + self.len || self.head[7] != 0
             || self.head[3] > 1 || (self.head[3] == 0 && self.head[4] != 0)
@@ -783,6 +792,28 @@ mod tests {
         assert_eq!(refused(skewed, 4), "a column not aligned for its values");
         let whole = Bytes::from(Arc::<[u8]>::from(out));
         assert_eq!(read(&tree, &whole, 0).map(|it| it.len()), Ok(tree.len()));
+    }
+
+    #[test]
+    fn stored_columns_and_extended_kinds_require_zero_padding() {
+        use crate::{FlatTreeBuilder, SyntaxKind};
+
+        let mut builder = FlatTreeBuilder::new();
+        builder.start_node(SyntaxKind(u16::MAX));
+        builder.finish_node();
+        let tree = builder.finish();
+        let (bytes, start) = stored(&tree, 8);
+        for (column, padding, reason) in [
+            (super::Column::Words, 4, "invalid tree column padding"),
+            (super::Column::Kinds, 6, "invalid extended kind padding"),
+        ] {
+            let entry = start + 4 * (super::FIXED + 2 * column as usize);
+            let offset = super::u32_at(&bytes, entry).unwrap() as usize;
+            let mut damaged = bytes.to_vec();
+            damaged[start + offset + padding] = 1;
+            let damaged = Bytes::from(Arc::<[u8]>::from(damaged));
+            assert_eq!(read(&tree, &damaged, start).unwrap_err().what, reason);
+        }
     }
 
     #[test]

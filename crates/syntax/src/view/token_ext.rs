@@ -21,7 +21,7 @@ use crate::ast::{
     AttrKind,
     token_ext::{
         any_string_methods, byte_string_value, c_string_value, character_contents, comment_contents,
-        decoded_value, from_utf8, marked_comment_contents, split_float, split_integer, string_ranges,
+        decoded_value, from_utf8, marked_comment_contents, split_integer, split_number, string_ranges,
         string_value,
     },
 };
@@ -231,7 +231,7 @@ fn pos_overflow() -> ParseIntError {
 
 impl<'t> ast::FloatNumber<'t> {
     pub fn split_into_parts(self) -> (&'t str, &'t str) {
-        split_float(self.text())
+        split_number(self.text())
     }
 
     pub fn suffix(self) -> Option<&'t str> {

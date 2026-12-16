@@ -26,6 +26,7 @@ pub use bstd;
 // Without `runtime`: a module's identity and key, the module store's lookup, the expansion
 // record's key and lookup.
 pub mod comptime_patch;
+pub mod include_reads;
 pub mod machine;
 pub mod module;
 pub mod package_env;

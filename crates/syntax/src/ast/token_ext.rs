@@ -196,12 +196,14 @@ impl QuoteOffsets {
                 return None;
             }
         }
+        // A literal suffix belongs to the token, but is outside the closing delimiter.
+        let close_end = TextSize::try_from(right + 1 + hashes.len()).ok()?;
         let left = TextSize::try_from(left + 1).ok()?;
         let right = TextSize::try_from(right).ok()?;
         Some(QuoteOffsets {
             quotes: (
                 TextRange::new(TextSize::from(0), left),
-                TextRange::new(right, TextSize::try_from(literal.len()).ok()?),
+                TextRange::new(right, close_end),
             ),
             contents: TextRange::new(left, right),
         })
@@ -401,29 +403,28 @@ impl ast::CString {
 }
 
 pub(crate) fn split_integer(text: &str) -> (&str, &str, &str) {
-    let radix = Radix::from_text(text);
-    let (prefix, digits) = text.split_at(radix.prefix_len());
-    let is_suffix_start: fn(&(usize, char)) -> bool = match radix {
-        Radix::Hexadecimal => |(_, c)| matches!(c, 'g'..='z' | 'G'..='Z'),
-        Radix::Binary | Radix::Octal | Radix::Decimal => |(_, c)| c.is_ascii_alphabetic(),
-    };
-    match digits.char_indices().find(is_suffix_start) {
-        Some((start, _)) => (prefix, &digits[..start], &digits[start..]),
-        None => (prefix, digits, ""),
-    }
+    let (number, suffix) = split_number(text);
+    let (prefix, digits) = number.split_at(Radix::from_text(number).prefix_len());
+    (prefix, digits, suffix)
 }
 
-pub(crate) fn split_float(text: &str) -> (&str, &str) {
-    let mut letters = text.char_indices().filter(|(_, c)| c.is_ascii_alphabetic());
-    // The first letter may introduce the exponent rather than the suffix.
-    let suffix = match letters.next() {
-        Some((_, c)) if c == 'e' || c == 'E' => letters.next(),
-        other => other,
+/// Use the same suffix boundary as macro expansion, including Unicode identifiers
+/// after hex digits or an exponent. A synthetic non-number has no numeric suffix.
+pub(crate) fn split_number(text: &str) -> (&str, &str) {
+    use rustc_lexer::{FrontmatterAllowed, LiteralKind, Token, TokenKind};
+    let Some(Token {
+        kind: TokenKind::Literal {
+            kind: LiteralKind::Int { .. } | LiteralKind::Float { .. },
+            suffix_start,
+        },
+        len,
+    }) = rustc_lexer::tokenize(text, FrontmatterAllowed::No).next() else {
+        return (text, "");
     };
-    match suffix {
-        Some((start, _)) => text.split_at(start),
-        None => (text, ""),
+    if len as usize != text.len() {
+        return (text, "");
     }
+    text.split_at(suffix_start as usize)
 }
 
 impl ast::IntNumber {
@@ -453,7 +454,7 @@ impl ast::IntNumber {
 
 impl ast::FloatNumber {
     pub fn split_into_parts(&self) -> (&str, &str) {
-        split_float(self.text())
+        split_number(self.text())
     }
 
     pub fn suffix(&self) -> Option<&str> {
@@ -629,6 +630,25 @@ mod tests {
 
     fn check_int_value(lit: &str, expected: impl Into<Option<u128>>) {
         assert_eq!(IntNumber { syntax: literal(lit) }.value().ok(), expected.into());
+    }
+
+    #[test]
+    fn unicode_suffix_starts_at_the_lexer_boundary() {
+        let integer = IntNumber { syntax: literal("0xff_λx") };
+        assert_eq!(integer.split_into_parts(), ("0x", "ff_", "λx"));
+        assert_eq!(integer.value(), Ok(255));
+        let float = FloatNumber { syntax: literal("1.25e-2µs") };
+        assert_eq!(float.split_into_parts(), ("1.25e-2", "µs"));
+        check_int_suffix("123東京", "東京");
+    }
+
+    #[test]
+    fn closing_delimiter_excludes_literal_suffix() {
+        for (text, close) in [("\"é\"λ", "\""), ("cr##\"猫\"##λ", "\"##")] {
+            let offsets = super::QuoteOffsets::new(text).unwrap();
+            assert_eq!(&text[offsets.quotes.1], close);
+            assert_eq!(&text[usize::from(offsets.quotes.1.end())..], "λ");
+        }
     }
 
     #[test]

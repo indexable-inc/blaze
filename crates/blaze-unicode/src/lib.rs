@@ -2,8 +2,8 @@
 //! lexer's identifiers, Rust's rule), `Emoji` (the lexer's recovery of an identifier with an
 //! emoji), the general categories `Po` (the formatter's string breaks) and `Nd` (`\d` of
 //! blaze-script's matcher), display width (diagnostics, the screen, the formatter), legacy
-//! grapheme clusters (the formatter's string breaks) and canonical decomposition, NFD (case- and
-//! normalization-insensitive path names in blaze-fetch).
+//! grapheme clusters (the formatter's string breaks), NFD for path names and canonical
+//! composition for proc-macro identifiers.
 //!
 //! The tables are generated data (`src/tables.rs`): sorted lists of disjoint inclusive code point
 //! ranges, read by binary search after an ASCII fast path. The generator is
@@ -24,6 +24,7 @@
 #[cfg(test)]
 extern crate alloc;
 
+mod composition;
 mod grapheme;
 mod nfd;
 mod tables;
@@ -33,7 +34,7 @@ mod width;
 mod tests;
 
 pub use grapheme::{Graphemes, graphemes};
-pub use nfd::{Nfd, combining_class, eq_canonical, nfd, nfd_chars};
+pub use nfd::{Nfd, combining_class, compose_nfd, eq_canonical, nfd, nfd_chars};
 pub use width::{char_width, str_width};
 
 /// The Unicode version of the identifier and emoji tables, the lexer's: rustc's pinned

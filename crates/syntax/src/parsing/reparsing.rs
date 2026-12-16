@@ -3,7 +3,7 @@
 //! The smallest element holding the edit that can be parsed again alone is, and its new tree
 //! is spliced into the old one ([`FlatTree::replace_subtree`]), the first of:
 //!   - the token, when the edit keeps it one token of its kind (an identifier's letter);
-//!   - in an outline, a `fn` body, lazy or not, which is a lazy node again;
+//!   - in an outline, an existing lazy `fn` body that can remain lazy;
 //!   - the nearest `{ ... }` block or list [`Reparser::for_node`] parses;
 //!   - an item at the top level of the file.
 //!
@@ -534,7 +534,9 @@ impl Edit<'_> {
             let cost = u64::from(u32::from(tree.range(at).len())) + self.insert.len() as u64;
             *remaining = (*remaining).checked_sub(cost)?;
             if body {
-                return self.body(at);
+                // An eager body may be inside Parser::in_full (e.g. a contract).
+                // Only its enclosing grammar can decide whether to promote it.
+                return if tree.is_lazy(at) { self.body(at) } else { None };
             }
             if let Some(reparser) = reparser {
                 return self.block(at, reparser, in_full);
@@ -547,9 +549,7 @@ impl Edit<'_> {
         self.kind(at) == BLOCK_EXPR && self.tree.parent(at).is_some_and(|it| self.kind(it) == FN)
     }
 
-    /// A `fn` body of an outline, as a lazy node: one exactly when its tokens let the outline
-    /// leave it unparsed (`braced`), which it did or the full parse of the body would have
-    /// to be checked too.
+    /// An existing lazy body can remain lazy when its new tokens still permit it.
     fn body(&self, at: u32) -> Option<Unit> {
         let range = self.new_range(self.tree.range(at))?;
         let text = &self.new_source[range];
@@ -598,6 +598,16 @@ impl Edit<'_> {
             self.extensions,
             kind,
         )?;
+        // A block parsed in isolation has lost its enclosing Parser::in_full scope.
+        // An old lazy descendant proves this block was in outline mode. Otherwise
+        // let the enclosing item decide before introducing the first lazy body.
+        if !with.lazy_nodes().is_empty() {
+            let nodes = self.tree.lazy_nodes();
+            let first = nodes.partition_point(|&node| node < at);
+            if nodes.get(first).is_none_or(|&node| node >= self.tree.end(at)) {
+                return None;
+            }
+        }
         self.parsed(at, Some(with), errors)
     }
 
@@ -1224,6 +1234,23 @@ enum Foo {
             ";",
             105,
         )
+    }
+
+    #[test]
+    fn reparse_keeps_contract_functions_eager() {
+        let edition = Edition::CURRENT;
+        let parse = |text: &str| SourceFile::parse_outline_with_verification(
+            text, edition, Extensions::ALL_BLAZE, VerificationEnabled::Enabled,
+        );
+        let prefix = "fn f() requires ({ fn g() { let y = ";
+        let before = parse("fn f() requires ({ fn g() { let y = 1; } true }) {}");
+        let range = TextRange::at(TextSize::of(prefix), TextSize::of("1"));
+        let edited = before.reparse(range, ".Some(2)", edition);
+        let fresh = parse("fn f() requires ({ fn g() { let y = .Some(2); } true }) {}");
+        assert_eq!(fresh.tree.as_ref().unwrap().flat().lazy_nodes().len(), 1);
+        assert_eq!(edited.extensions(), Extensions::ALL_BLAZE);
+        assert_eq!(edited.verification(), VerificationEnabled::Enabled);
+        check_same(&edited, &fresh);
     }
 
     #[test]

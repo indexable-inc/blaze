@@ -113,7 +113,8 @@ impl<'a> Tokens<'a> {
     /// lexeme present exactly for the kinds with no fixed text, numbered in first-seen order
     /// and inside the table, each context in the table and each parent before its child, each
     /// origin one [`Origin`] writes, no joined bit past the last token, each group inside the
-    /// tokens and in order. A buffer that fails is refused with the column and entry.
+    /// tokens and nested with the visible delimiters. Each parser edition must match
+    /// its context. A buffer that fails is refused with the column and entry.
     /// Hygiene chains, visible delimiters and invisible groups are each limited
     /// independently to 1024 levels.
     pub fn open(buffer: &'a [u8]) -> Result<Tokens<'a>, OpenError> {
@@ -203,7 +204,12 @@ impl<'a> Tokens<'a> {
         for i in 0..n {
             let row = wide(i);
             let token = u32::try_from(i).expect("below MAX_TOKENS");
-            let kind = check_word(padded[i])
+            let ctx = Ctx::checked(ctxs[i], nodes.len()).ok_or(OpenError::Invalid {
+                column: Column::Contexts,
+                row,
+                what: "a context the record's table does not have",
+            })?;
+            let kind = check_word(padded[i], ctx.edition(nodes))
                 .map_err(|what| OpenError::Invalid { column: Column::Words, row, what })?;
             let index = lexeme_of[i];
             match (needs_lexeme(kind), index) {
@@ -243,13 +249,6 @@ impl<'a> Tokens<'a> {
                     });
                 }
             }
-            if !Ctx::is_in(ctxs[i], nodes.len()) {
-                return Err(OpenError::Invalid {
-                    column: Column::Contexts,
-                    row,
-                    what: "a context the record's table does not have",
-                });
-            }
             if Origin::from_parts(origin_tags[i], origin_values[i]).is_none() {
                 return Err(OpenError::Invalid {
                     column: Column::OriginTags,
@@ -258,9 +257,6 @@ impl<'a> Tokens<'a> {
                 });
             }
         }
-        crate::form::check_delimiters(&padded[..n]).map_err(|(token, what)| OpenError::Invalid {
-            column: Column::Words, row: u64::from(token), what,
-        })?;
         if fresh != lexemes {
             return Err(OpenError::Invalid {
                 column: Column::LexemeEnds,
@@ -308,7 +304,11 @@ impl<'a> Tokens<'a> {
             last = Some(group);
         }
 
-        crate::form::check_groups(groups).map_err(|(row, what)| OpenError::Invalid {
+        // Only a sorted, in-bounds group column can identify the expected fragment bits.
+        crate::form::check_delimiters(&padded[..n], groups).map_err(|(token, what)| OpenError::Invalid {
+            column: Column::Words, row: u64::from(token), what,
+        })?;
+        crate::form::check_groups(&padded[..n], groups).map_err(|(row, what)| OpenError::Invalid {
             column: Column::Groups, row: u64::from(row), what,
         })?;
 
@@ -466,11 +466,7 @@ impl<'a> Tokens<'a> {
 
     /// The edition token `i` is read in: its root's, or its innermost mark's.
     pub fn edition(self, i: usize) -> Edition {
-        let ctx = self.ctx(i);
-        match self.node(ctx) {
-            Some(node) => node.mark.edition,
-            None => ctx.root_edition().expect("a root context is of an edition (checked at open)"),
-        }
+        self.ctx(i).edition(self.nodes)
     }
 
     /// Where token `i` came from.
@@ -504,7 +500,7 @@ impl<'a> Tokens<'a> {
     /// length-prefixed part, one byte for `joined` (0 for the range's last token, whose next
     /// token is not in the range), then its context's chain of marks innermost first (per
     /// mark: 1, the mark of: 0 for this expansion or 1 and its key, transparency byte, edition
-    /// byte, crate key, 0 or 1 and the module key) ended by 0 and the root's edition byte;
+    /// byte, local_inner byte, crate key, 0 or 1 and the module key) ended by 0 and the root's edition byte;
     /// then per invisible group wholly inside the range, outer first, 1 and its start and end
     /// relative to the range as little-endian u32s, ended by 0. Not hashed: lexeme or context
     /// numbers, the range's offset, origins (where a token came from is not what it is).

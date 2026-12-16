@@ -53,6 +53,11 @@ fn every_table_is_sorted_disjoint_and_holds_no_surrogate() {
         assert!(at == 0 || tables::NFD[at - 1].0 < key, "NFD[{at}] is not sorted");
         assert!(len > 0 && usize::from(start) + usize::from(len) <= tables::NFD_CHARS.len(), "NFD[{at}]");
     }
+    for rows in composition::PAIRS.windows(2) {
+        let (a, b, _) = rows[0];
+        let (x, y, _) = rows[1];
+        assert!((a, b) < (x, y), "composition keys must strictly increase: {rows:?}");
+    }
 }
 
 /// Every range's ends are in its set and the code points just outside are not.
@@ -282,6 +287,25 @@ fn nfd_chars_is_the_insertion_sort() {
         nfd(&s, &mut out);
         assert_eq!(out, alloc::format!("a\u{301}{want}"), "{s:?}");
     });
+}
+
+#[test]
+fn composition_obeys_blocking_exclusions_and_hangul() {
+    let normalized = |s: &str| {
+        let mut parts: Vec<_> = nfd_chars(s).collect();
+        compose_nfd(&mut parts).iter().copied().collect::<String>()
+    };
+    for (source, expected) in [
+        ("", ""), ("A\u{30a}\u{301}", "Ǻ"), ("a\u{305}\u{301}", "a\u{305}\u{301}"),
+        ("a\u{301}\u{327}", "á\u{327}"), ("\u{344}", "\u{308}\u{301}"),
+        ("\u{958}", "\u{915}\u{93c}"), ("가", "가"), ("각", "각"), ("각", "각"),
+    ] {
+        assert_eq!(normalized(source), expected);
+    }
+    for &(a, b, c) in composition::PAIRS {
+        let pair = alloc::format!("{}{}", ch(a).unwrap(), ch(b).unwrap());
+        assert_eq!(normalized(&pair), ch(c).unwrap().to_string(), "{pair}");
+    }
 }
 
 #[test]

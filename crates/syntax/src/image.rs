@@ -223,9 +223,20 @@ pub fn read_with_verification(
         for at in 0..flat.len() {
             let raw = flat.kind(at).0;
             if raw <= SyntaxKind::EOF as u16 || raw >= SyntaxKind::__LAST as u16
-                || raw == SyntaxKind::LAZY_BODY as u16
+                || raw == SyntaxKind::LAZY_BODY as u16 || raw == SyntaxKind::UNIQ_KW as u16
             {
                 return Err(wrong("invalid stored Rust syntax kind"));
+            }
+            // ERROR can be a lexer token or a recovery node. Later additions
+            // to the grammar interleave tokens and nodes after WHITESPACE.
+            let kind = SyntaxKind::from(raw);
+            let token = raw <= SyntaxKind::WHITESPACE as u16
+                || kind.fixed_text().is_some() || matches!(kind, F_STRING | REGEX_STRING);
+            if kind != SyntaxKind::ERROR && flat.is_token(at) != token {
+                return Err(wrong("stored Rust kind disagrees with its element tag"));
+            }
+            if at != 0 && kind == SyntaxKind::SOURCE_FILE {
+                return Err(wrong("nested stored source file"));
             }
         }
         for node in 0..flat.len() {
@@ -256,21 +267,28 @@ pub fn read_with_verification(
     check_nodes(&tree)?;
     let mut previous_end = TextSize::new(0);
     for node in tree.lazies() {
-        if !tree.is_lazy(node) || tree.kind(node).0 != SyntaxKind::BLOCK_EXPR as u16 {
-            return Err(wrong("lazy node is not a block"));
+        if !tree.is_lazy(node) || tree.kind(node).0 != SyntaxKind::BLOCK_EXPR as u16
+            || tree.parent(node).is_none_or(|p| tree.kind(p).0 != SyntaxKind::FN as u16)
+        {
+            return Err(wrong("lazy node is not a function body"));
         }
         let range = tree.range(node);
         if range.start() < previous_end {
             return Err(wrong("overlapping lazy blocks"));
         }
         previous_end = range.end();
+        // Reparsing a neighbor reads either delimiter as a single byte,
+        // even when this body's parsed part is already in the image.
+        let body = text.as_str().get(Range::<usize>::from(range))
+            .ok_or(wrong("lazy block outside source character boundaries"))?;
+        if !body.starts_with('{') || !body.ends_with('}') {
+            return Err(wrong("missing lazy block delimiters"));
+        }
         if tree.is_parsed(node) {
             check_nodes(tree.part(node))?;
         } else {
             // Expansion requires exactly one complete block. An arbitrary
             // source slice can otherwise make the reparser stop short.
-            let body = text.as_str().get(Range::<usize>::from(range))
-                .ok_or(wrong("lazy block outside source character boundaries"))?;
             let lexed = parser::LexedStr::new(edition, body);
             if !parsing::braced(&lexed, edition) {
                 return Err(wrong("invalid unparsed block"));
@@ -386,6 +404,89 @@ mod tests {
                 assert_eq!(gated.err().map(|it| it.what), Some(OTHER), "{name}: under uniq");
             }
         });
+    }
+
+    #[test]
+    fn stored_kinds_must_match_their_element_tags() {
+        use crate::{SyntaxKind, SyntaxTreeBuilder, Tree};
+
+        let text = Text::from("x");
+        for (node, token) in [
+            (SyntaxKind::IDENT, SyntaxKind::IDENT),
+            (SyntaxKind::FN, SyntaxKind::BLOCK_EXPR),
+            (SyntaxKind::FN, SyntaxKind::UNIQ_KW),
+            (SyntaxKind::SOURCE_FILE, SyntaxKind::IDENT),
+            (SyntaxKind::ERROR, SyntaxKind::ERROR),
+        ] {
+            let mut builder = SyntaxTreeBuilder::default();
+            builder.start_node(SyntaxKind::SOURCE_FILE);
+            builder.start_node(node);
+            builder.token(token, "x");
+            builder.finish_node();
+            builder.finish_node();
+            let (flat, errors) = builder.finish_raw(
+                Edition::CURRENT, Extensions::NONE, crate::VerificationEnabled::Disabled,
+            );
+            let parse = Parse::new(Tree::new(Arc::new(flat)), errors);
+            let (bytes, at) = stored(&parse);
+            let result = read(&bytes, at, &text, Edition::CURRENT, false, Extensions::NONE);
+            assert_eq!(result.is_ok(), node == SyntaxKind::ERROR, "{node:?} / {token:?}");
+        }
+    }
+
+    #[test]
+    fn only_function_bodies_can_be_lazy_in_stored_files() {
+        use crate::{SyntaxKind, SyntaxTreeBuilder, TextRange, TextSize, Tree, VerificationEnabled};
+
+        let text = Text::from("{}");
+        let len = TextSize::of(text.as_str());
+        let mut builder = SyntaxTreeBuilder::sourced_range(text.clone(), TextRange::up_to(len));
+        builder.start_node(SyntaxKind::SOURCE_FILE);
+        builder.lazy(SyntaxKind::BLOCK_EXPR, len);
+        builder.finish_node();
+        let edition = Edition::CURRENT;
+        let (flat, errors) = builder.finish_raw(edition, Extensions::NONE, VerificationEnabled::Disabled);
+        let parse = Parse::with_outline(
+            Tree::new(Arc::new(flat)), errors, edition, true, Extensions::NONE,
+            VerificationEnabled::Disabled,
+        );
+        for parsed in [false, true] {
+            if parsed {
+                let _ = parse.tree.as_ref().unwrap().flat().part(1);
+            }
+            let (bytes, at) = stored(&parse);
+            let result = read(&bytes, at, &text, edition, true, Extensions::NONE);
+            assert_eq!(result.unwrap_err().what, "lazy node is not a function body");
+        }
+    }
+
+    #[test]
+    fn a_stored_parsed_body_still_requires_braces() {
+        let edition = Edition::CURRENT;
+        let parse = SourceFile::parse_outline(Text::from("fn f() {}"), edition);
+        let tree = parse.tree.as_ref().unwrap().flat();
+        let _ = tree.part(tree.lazy_nodes()[0]);
+        let (bytes, at) = stored(&parse);
+        for source in ["fn f() [}", "fn f() {]"] {
+            let text = Text::from(source);
+            let result = read(&bytes, at, &text, edition, true, Extensions::NONE);
+            assert_eq!(result.unwrap_err().what, "missing lazy block delimiters");
+        }
+    }
+
+    #[test]
+    fn highest_extension_survives_deferred_expansion_and_image_restore() {
+        let edition = Edition::CURRENT;
+        let text = Text::from("fn f() { let x = .Variant; }");
+        let extensions = Extensions::ENUM_LITERALS;
+        let parse = SourceFile::parse_outline_with(text.clone(), edition, extensions);
+        assert_eq!(parse.tree.as_ref().unwrap().flat().lazy_nodes().len(), 1);
+        let (bytes, at) = stored(&parse);
+        assert!(read(&bytes, at, &text, edition, true, Extensions::NONE).is_err());
+        let restored = read(&bytes, at, &text, edition, true, extensions).unwrap();
+        assert!(restored.errors_with_bodies().is_empty());
+        let fresh = SourceFile::parse_shared_with(text, edition, extensions);
+        assert_eq!(elements(&restored.syntax_node()), elements(&fresh.syntax_node()));
     }
 
     #[test]

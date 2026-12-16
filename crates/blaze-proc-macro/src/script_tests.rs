@@ -2,7 +2,6 @@
 
 use std::{
     fs,
-    os::unix::fs::{PermissionsExt as _, symlink},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -99,8 +98,10 @@ fn ask(tree: &Tree, folder: &str, args: &[&str]) -> (Result<(i32, String), git::
     (answered.map(|answer| (answer.code, answer.stdout.as_str().to_owned())), reads)
 }
 
+#[cfg(unix)]
 #[test]
 fn git_view_never_passes_through_a_linked_folder() {
+    use std::os::unix::fs::symlink;
     use blaze_build_script::git::GitFiles;
     let alloc = blaze_own::testing::heap().alloc();
     let outside = folder("git-view-outside");
@@ -342,16 +343,34 @@ fn native_script_runtime_rejects_stale_wasm_stages_and_dedups_and_refuses_open_s
     // 3. `load_path` refuses stale `.wasm` files on disk and accepts native binaries.
     let loaded_from_path = rt.load_path("demo 0.1.0", &first.program).expect("load_path");
     assert_eq!(loaded_from_path.sha256, first.sha256);
+    let module = store.join("build-script/modules/demo");
+    fs::create_dir_all(&module).expect("module directory");
+    let script = module.join("script.bin");
+    fs::write(&script, bin).expect("published script");
+    let mut inputs = crate::include_reads::ReadSet::default();
+    inputs.record(crate::include_reads::Scope::Workspace, "optional.txt", None).expect("workspace miss");
+    inputs.write_sidecar(&module, |_| Ok(store.clone())).expect("publish inputs");
+    let held = rt.load_path("demo 0.1.0", &script).expect("unchanged inputs");
+    fs::write(store.join("optional.txt"), b"new").expect("create workspace input");
+    let request = self::script("demo", tree(0, 0), Vec::new());
+    assert!(matches!(rt.fresh(&held, request, blaze_ids::ContentId::default(), blaze_own::testing::heap().alloc()),
+        Err(e) if matches!(&e.why, ScriptWhy::Load(msg) if msg.contains("optional.txt"))));
+    assert!(matches!(rt.load_path("demo 0.1.0", &script),
+        Err(e) if matches!(&e.why, ScriptWhy::Load(msg) if msg.contains("optional.txt"))));
     let wasm_file = store.join("stale.wasm");
     fs::write(&wasm_file, b"\0asm\x01\0\0\0").expect("write stale wasm");
     assert!(matches!(rt.load_path("stale 0.1.0", &wasm_file), Err(e) if matches!(e.why, ScriptWhy::Load(_))));
 
     // 4. World-writable store directory is refused with `ScriptWhy::OpenStore`.
-    let open_root = store.join("build-script/native");
-    fs::set_permissions(&open_root, fs::Permissions::from_mode(0o777)).expect("chmod 777");
-    let open_err = rt.load("demo 0.1.0", b"other-bin").err().expect("open store must be refused");
-    fs::set_permissions(&open_root, fs::Permissions::from_mode(0o755)).expect("restore 755");
-    assert!(matches!(open_err.why, ScriptWhy::OpenStore { .. }), "{open_err}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let open_root = store.join("build-script/native");
+        fs::set_permissions(&open_root, fs::Permissions::from_mode(0o777)).expect("chmod 777");
+        let open_err = rt.load("demo 0.1.0", b"other-bin").err().expect("open store must be refused");
+        fs::set_permissions(&open_root, fs::Permissions::from_mode(0o755)).expect("restore 755");
+        assert!(matches!(open_err.why, ScriptWhy::OpenStore { .. }), "{open_err}");
+    }
 
     let _ = fs::remove_dir_all(Path::new(&store));
 }

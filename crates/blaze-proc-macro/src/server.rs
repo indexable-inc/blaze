@@ -158,18 +158,38 @@ enum Tok {
     Literal { kind: LitKind, sym: Sym, suffix: Option<Sym>, span: SpanId },
 }
 
-/// Where a span points.
+/// Which token sequence a span points into.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Place {
-    /// Tokens `lo..=hi` of the call's input.
-    Input { lo: u32, hi: u32 },
+enum Source {
+    Input,
     /// Of the attribute's arguments.
-    Attr { lo: u32, hi: u32 },
+    Attr,
     /// The call's path: `call_site` and `mixed_site` (one place, two hygienes), and what
     /// `from_str` and `literal_from_str` make.
     CallSite,
     /// The macro's definition: `def_site`.
     DefSite,
+}
+
+/// Keep the token as well as its edge. After a token and before the next
+/// one are distinct file locations, even when neither covers any text.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Side {
+    Before,
+    After,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Place {
+    source: Source,
+    start: (u32, Side),
+    end: (u32, Side),
+}
+
+impl Place {
+    fn token(source: Source, at: u32) -> Self {
+        Self { source, start: (at, Side::Before), end: (at, Side::After) }
+    }
 }
 
 /// A span: where it points and the origin a token of it gets.
@@ -491,17 +511,17 @@ impl Server {
             requests: 0,
             scratch,
         };
-        let site = |place, t| SpanData { place, hygiene: TokenOrigin::Made(t) };
+        let site = |source, t| SpanData { place: Place::token(source, 0), hygiene: TokenOrigin::Made(t) };
         server.spans.extend([
-            site(Place::DefSite, Transparency::Opaque),
-            site(Place::CallSite, Transparency::Transparent),
-            site(Place::CallSite, Transparency::SemiOpaque),
+            site(Source::DefSite, Transparency::Opaque),
+            site(Source::CallSite, Transparency::Transparent),
+            site(Source::CallSite, Transparency::SemiOpaque),
         ]);
-        let item = server.import(input, |i| SpanData { place: Place::Input { lo: i, hi: i }, hygiene: TokenOrigin::Input(i) })?;
+        let item = server.import(input, |i| SpanData { place: Place::token(Source::Input, i), hygiene: TokenOrigin::Input(i) })?;
         server.input = item.clone();
         let attr_handle = match attr {
             Some(attr) => {
-                let args = server.import(attr, |i| SpanData { place: Place::Attr { lo: i, hi: i }, hygiene: TokenOrigin::AttrArgs(i) })?;
+                let args = server.import(attr, |i| SpanData { place: Place::token(Source::Attr, i), hygiene: TokenOrigin::AttrArgs(i) })?;
                 server.attr = args.clone();
                 Some(server.hold(args)?)
             }
@@ -543,19 +563,20 @@ impl Server {
     /// derive's name, in the file holding the item). `def_site`'s file, a made token's, a
     /// made call's site, or a call whose file the host does not answer is refused by name.
     fn file_of(&self, span: SpanData) -> Result<Sym, ServerError> {
-        match span.place {
-            Place::Input { lo, .. } if self.written_input.0.get(lo as usize) != Some(&true) => {
+        let lo = span.place.start.0 as usize;
+        match span.place.source {
+            Source::Input if self.written_input.0.get(lo) != Some(&true) => {
                 return Err(ServerError::FileOfMadeToken);
             }
-            Place::Attr { lo, .. } if self.written_attr.0.get(lo as usize) != Some(&true) => {
+            Source::Attr if self.written_attr.0.get(lo) != Some(&true) => {
                 return Err(ServerError::FileOfMadeToken);
             }
-            Place::Input { .. } | Place::Attr { .. } => {}
-            Place::CallSite => match self.call_path {
+            Source::Input | Source::Attr => {}
+            Source::CallSite => match self.call_path {
                 CallPath::Written => {}
                 CallPath::Made => return Err(ServerError::FileOfMadeCall),
             },
-            Place::DefSite => return Err(ServerError::FileOfDefSite),
+            Source::DefSite => return Err(ServerError::FileOfDefSite),
         }
         self.file.map_err(|why| ServerError::FileUnknown { why })
     }
@@ -611,11 +632,7 @@ impl Server {
                     let open = self.span(span_of(i))?;
                     let close_span = self.span(span_of(close))?;
                     let mut entire = span_of(i);
-                    entire.place = match entire.place {
-                        Place::Input { lo, .. } => Place::Input { lo, hi: close },
-                        Place::Attr { lo, .. } => Place::Attr { lo, hi: close },
-                        site @ (Place::CallSite | Place::DefSite) => site,
-                    };
+                    entire.place.end = span_of(close).place.end;
                     let entire = self.span(entire)?;
                     Tok::Open { delim, open, close: close_span, entire }
                 }
@@ -804,10 +821,12 @@ impl Server {
             }
             Method::SpanDebug => {
                 let span = self.span_data(method, r.handle().map_err(bad)?)?;
-                let text = match span.place {
-                    Place::Input { lo, hi } => format!("#{} input {lo}..={hi}", origin_byte(span.hygiene)),
-                    Place::Attr { lo, hi } => format!("#{} attribute {lo}..={hi}", origin_byte(span.hygiene)),
-                    Place::CallSite | Place::DefSite => format!("#{} site", origin_byte(span.hygiene)),
+                let place = span.place;
+                let (lo, hi) = (place.start.0, place.end.0);
+                let text = match place.source {
+                    Source::Input => format!("#{} input {lo}..={hi}", origin_byte(span.hygiene)),
+                    Source::Attr => format!("#{} attribute {lo}..={hi}", origin_byte(span.hygiene)),
+                    Source::CallSite | Source::DefSite => format!("#{} site", origin_byte(span.hygiene)),
                 };
                 w.str(&text);
             }
@@ -815,7 +834,21 @@ impl Server {
                 self.span_data(method, r.handle().map_err(bad)?)?;
                 w.some(false);
             }
-            Method::SpanSource | Method::SpanStart | Method::SpanEnd => {
+            Method::SpanStart | Method::SpanEnd => {
+                let handle = r.handle().map_err(bad)?;
+                let mut span = self.span_data(method, handle)?;
+                if span.place.start == span.place.end {
+                    w.handle(handle);
+                } else {
+                    if method == Method::SpanStart {
+                        span.place.end = span.place.start;
+                    } else {
+                        span.place.start = span.place.end;
+                    }
+                    w.handle(self.span(span)?);
+                }
+            }
+            Method::SpanSource => {
                 let handle = r.handle().map_err(bad)?;
                 self.span_data(method, handle)?;
                 w.handle(handle);
@@ -841,29 +874,17 @@ impl Server {
                 let a = r.handle().map_err(bad)?;
                 let b = r.handle().map_err(bad)?;
                 let (da, db) = (self.span_data(method, a)?, self.span_data(method, b)?);
-                let place = match (da.place, db.place) {
-                    (Place::Input { lo, hi }, Place::Input { lo: lo2, hi: hi2 }) => {
-                        Some(Place::Input { lo: lo.min(lo2), hi: hi.max(hi2) })
-                    }
-                    (Place::Attr { lo, hi }, Place::Attr { lo: lo2, hi: hi2 }) => {
-                        Some(Place::Attr { lo: lo.min(lo2), hi: hi.max(hi2) })
-                    }
-                    (Place::CallSite, Place::CallSite) => Some(Place::CallSite),
-                    (Place::DefSite, Place::DefSite) => Some(Place::DefSite),
-                    // The call site and the definition are in two files: rustc's `join` of
-                    // spans of two files is `None`.
-                    (Place::Input { .. }, Place::Attr { .. } | Place::CallSite | Place::DefSite)
-                    | (Place::Attr { .. }, Place::Input { .. } | Place::CallSite | Place::DefSite)
-                    | (Place::CallSite, Place::Input { .. } | Place::Attr { .. } | Place::DefSite)
-                    | (Place::DefSite, Place::Input { .. } | Place::Attr { .. } | Place::CallSite) => None,
-                };
-                match place {
-                    Some(place) => {
-                        let joined = self.span(SpanData { place, hygiene: da.hygiene })?;
-                        w.some(true);
-                        w.handle(joined);
-                    }
-                    None => w.some(false),
+                if da.place.source == db.place.source {
+                    let place = Place {
+                        source: da.place.source,
+                        start: da.place.start.min(db.place.start),
+                        end: da.place.end.max(db.place.end),
+                    };
+                    let joined = self.span(SpanData { place, hygiene: da.hygiene })?;
+                    w.some(true);
+                    w.handle(joined);
+                } else {
+                    w.some(false);
                 }
             }
             Method::SpanSubspan => {
@@ -880,18 +901,18 @@ impl Server {
             }
             Method::SpanSourceText => {
                 let span = self.span_data(method, r.handle().map_err(bad)?)?;
-                let range = match span.place {
-                    Place::Input { lo, hi } => Some((&self.input, lo, hi)),
-                    Place::Attr { lo, hi } => Some((&self.attr, lo, hi)),
-                    Place::CallSite | Place::DefSite => None,
+                let source = match span.place.source {
+                    Source::Input => Some(&self.input),
+                    Source::Attr => Some(&self.attr),
+                    Source::CallSite | Source::DefSite => None,
                 };
-                match range.and_then(|(toks, lo, hi)| toks.get(lo as usize..=hi as usize)) {
-                    Some(toks) => {
-                        let text = self.print(toks);
-                        w.some(true);
-                        w.str(&text);
-                    }
-                    None => w.some(false),
+                if let Some(toks) = source {
+                    let offset = |(token, side): (u32, Side)| token as usize + usize::from(side == Side::After);
+                    let text = self.print(&toks[offset(span.place.start)..offset(span.place.end)]);
+                    w.some(true);
+                    w.str(&text);
+                } else {
+                    w.some(false);
                 }
             }
             Method::SpanSaveSpan => {
@@ -907,9 +928,18 @@ impl Server {
             }
             Method::SymbolNormalizeAndValidateIdent => {
                 let text = r.str().map_err(bad)?;
-                if self.is_ident(text) {
+                let mut chars = text.chars();
+                if chars.next().is_some_and(|c| c == '_' || bstd::unicode::is_xid_start(c))
+                    && chars.all(bstd::unicode::is_xid_continue)
+                {
                     w.ok(true);
-                    w.str(text);
+                    if text.is_ascii() {
+                        w.str(text);
+                    } else {
+                        let mut parts: Vec<char> = bstd::unicode::nfd_chars(text).collect();
+                        let normalized: String = bstd::unicode::compose_nfd(&mut parts).iter().copied().collect();
+                        w.str(&normalized);
+                    }
                 } else {
                     w.ok(false);
                 }
@@ -971,9 +1001,11 @@ impl Server {
                 let text = r.str().map_err(bad)?;
                 let sym = self.sym(text)?;
                 let raw = match r.u8().map_err(bad)? {
-                    0 | 2 => false,
+                    0 => false,
                     1 => true,
-                    other => return Err(bad(Malformed::Tag("the IdentKind tag", other))),
+                    // ForcedKeyword (2) spells k#name. The parser rejects it and
+                    // blaze_expand::Raw cannot represent it as an ordinary name.
+                    other => return Err(bad(Malformed::Tag("IdentKind", other))),
                 };
                 let span = r.handle().map_err(bad)?;
                 self.span_data(method, span)?;
@@ -1073,7 +1105,7 @@ impl Server {
         if stream.tokens().iter().any(|t| matches!(t.kind, TokenKind::Literal { kind: LitKind::Err, .. })) {
             return Ok(None);
         }
-        let site = SpanData { place: Place::CallSite, hygiene: TokenOrigin::Made(Transparency::Transparent) };
+        let site = SpanData { place: Place::token(Source::CallSite, 0), hygiene: TokenOrigin::Made(Transparency::Transparent) };
         self.import(&stream, |_| site).map(Some)
     }
 
@@ -1108,14 +1140,6 @@ impl Server {
             return Ok(None);
         }
         Ok(Some((kind, format!("{minus}{body}"), (!suffix.is_empty()).then(|| suffix.to_owned()))))
-    }
-
-    fn is_ident(&self, text: &str) -> bool {
-        if text == "_" {
-            return true;
-        }
-        let Ok(stream) = lex(text, self.edition, self.scratch) else { return false };
-        matches!(stream.tokens(), [token] if matches!(token.kind, TokenKind::Ident { raw: Raw::No, .. }) && stream.text_of(token) == text)
     }
 
     /// `toks` printed as rustc's `TokenStream::to_string` spaces them: a space between two
@@ -1320,6 +1344,50 @@ mod tests {
     }
 
     #[test]
+    fn bridge_normalizes_new_identifiers_to_nfc() {
+        use crate::protocol::Method;
+        use crate::wire::{Reader, Writer};
+
+        let (mut server, _) = start_server("", ProcKind::FnLike);
+        for (src, expected) in [("cafe\u{301}", "café"), ("각", "각"), ("a\u{305}\u{301}", "a\u{305}\u{301}")] {
+            let mut request = vec![Method::SymbolNormalizeAndValidateIdent as u8];
+            Writer { out: &mut request }.str(src);
+            let mut reply = Vec::new();
+            server.dispatch(&request, &mut reply).unwrap();
+            let mut r = Reader::new(&reply);
+            assert_eq!(r.u8().unwrap(), 0);
+            assert_eq!(r.u8().unwrap(), 0);
+            assert_eq!(r.str().unwrap(), expected);
+            assert!(r.is_empty());
+        }
+        for invalid in ["", "\u{301}e", "a b", "r#é", "x🦀"] {
+            let mut request = vec![Method::SymbolNormalizeAndValidateIdent as u8];
+            Writer { out: &mut request }.str(invalid);
+            let mut reply = Vec::new();
+            server.dispatch(&request, &mut reply).unwrap();
+            assert_eq!(reply, [0, 1]);
+        }
+    }
+
+    #[test]
+    fn bridge_refuses_forced_keywords_instead_of_erasing_the_prefix() {
+        use crate::protocol::Method;
+        use crate::wire::{Malformed, Writer};
+
+        let (mut server, _) = start_server("", ProcKind::FnLike);
+        let mut request = vec![Method::TsFromTokenTree as u8];
+        let mut w = Writer { out: &mut request };
+        w.u8(2);
+        w.str("gen");
+        w.u8(2);
+        w.handle(super::CALL_SITE);
+        assert!(matches!(
+            server.dispatch(&request, &mut Vec::new()),
+            Err(super::ServerError::Malformed { method: Some(Method::TsFromTokenTree), what: Malformed::Tag(_, 2) })
+        ));
+    }
+
+    #[test]
     fn literal_parse_requires_the_whole_spelling() {
         let (mut server, _) = start_server("", ProcKind::FnLike);
         for src in [" 1", "1 ", "1/**/", "- 1", "-/* gap */1", "#!bin\n1"] {
@@ -1387,7 +1455,7 @@ mod tests {
 
     #[test]
     fn import_pairs_every_nested_group_with_its_own_endpoints() {
-        use super::Place;
+        use super::{Place, Side, Source};
 
         let depth = 2000u32;
         let src = format!("{}x{}", "(".repeat(depth as usize), ")".repeat(depth as usize));
@@ -1398,10 +1466,61 @@ mod tests {
             let Tok::Open { open, close, entire, .. } = server.input[lo as usize] else {
                 panic!("missing opener at {lo}");
             };
-            assert_eq!(place(open), Place::Input { lo, hi: lo });
-            assert_eq!(place(close), Place::Input { lo: hi, hi });
-            assert_eq!(place(entire), Place::Input { lo, hi });
+            assert_eq!(place(open), Place::token(Source::Input, lo));
+            assert_eq!(place(close), Place::token(Source::Input, hi));
+            assert_eq!(place(entire), Place { source: Source::Input, start: (lo, Side::Before), end: (hi, Side::After) });
         }
+    }
+
+    #[test]
+    fn span_endpoints_are_empty_and_join_without_losing_hygiene() {
+        use crate::protocol::Method;
+        use crate::wire::{Reader, Writer};
+
+        fn ask(server: &mut Server, method: Method, spans: &[SpanId]) -> Vec<u8> {
+            let mut request = vec![method as u8];
+            for &span in spans {
+                Writer { out: &mut request }.handle(span);
+            }
+            let mut reply = Vec::new();
+            server.dispatch(&request, &mut reply).expect("valid span request");
+            assert_eq!(reply[0], 0);
+            reply
+        }
+        fn handle(server: &mut Server, method: Method, spans: &[SpanId]) -> SpanId {
+            let reply = ask(server, method, spans);
+            let mut r = Reader::new(&reply[1..]);
+            if method == Method::SpanJoin {
+                assert!(r.some().unwrap());
+            }
+            r.handle().unwrap()
+        }
+        fn source_text(server: &mut Server, span: SpanId) -> String {
+            let reply = ask(server, Method::SpanSourceText, &[span]);
+            let mut r = Reader::new(&reply[1..]);
+            assert!(r.some().unwrap());
+            r.str().unwrap().to_owned()
+        }
+
+        let (mut server, _) = start_server("(α)", ProcKind::FnLike);
+        let Tok::Open { open, close, entire, .. } = server.input[0] else { panic!("expected group") };
+        let resolved = handle(&mut server, Method::SpanResolvedAt, &[entire, super::MIXED_SITE]);
+        let start = handle(&mut server, Method::SpanStart, &[resolved]);
+        let end = handle(&mut server, Method::SpanEnd, &[resolved]);
+        for endpoint in [start, end] {
+            assert_eq!(source_text(&mut server, endpoint), "");
+            assert_eq!(handle(&mut server, Method::SpanStart, &[endpoint]), endpoint);
+            assert_eq!(handle(&mut server, Method::SpanEnd, &[endpoint]), endpoint);
+            let reply = ask(&mut server, Method::SpanFile, &[endpoint]);
+            assert_eq!(Reader::new(&reply[1..]).str().unwrap(), "src/lib.rs");
+        }
+        let joined = handle(&mut server, Method::SpanJoin, &[end, start]);
+        assert_eq!(server.spans[joined as usize - 1], server.spans[resolved as usize - 1]);
+        assert_eq!(source_text(&mut server, joined), "(α)");
+        let left = handle(&mut server, Method::SpanEnd, &[open]);
+        let right = handle(&mut server, Method::SpanStart, &[close]);
+        let inner = handle(&mut server, Method::SpanJoin, &[left, right]);
+        assert_eq!(source_text(&mut server, inner), "α");
     }
 
     fn produce_literal(kind: LitKind, text: &str) -> blaze_expand::TokenStream<'static> {
@@ -1475,8 +1594,7 @@ mod tests {
 
         let first = span_file(&input, file, Method::SpanFile, |s| span_of(s, 0));
         assert_eq!(first, (Ok("crates/core/src/lib.rs".to_owned()), true), "the real case: the call's file, recorded");
-        // Any token written in the item answers the same (`span_start` gives back the handle it
-        // is passed, so `span().start().file()` asks this same span).
+        // Any token written in the item answers the same even at an empty endpoint.
         let punct = span_file(&input, file, Method::SpanFile, |s| span_of(s, 1));
         assert_eq!(punct, (Ok("crates/core/src/lib.rs".to_owned()), true));
 
@@ -1499,7 +1617,7 @@ mod tests {
     /// so the same item text in two files is answered, and kept (table.rs `list_holds`), apart.
     /// `mixed_site` is the same place. The twins: a call whose path an expansion made refuses
     /// both, naming why, and records nothing; `def_site` stays refused; a host that answers no
-    /// file refuses `call_site` as it refuses a token's. Removing the `Place::CallSite` arm of
+    /// file refuses `call_site` as it refuses a token's. Removing the `Source::CallSite` arm of
     /// `file_of` (back to refusing every site) fails the first four asserts; answering
     /// `CallPath::Made` as `Written` fails the made-call twin.
     #[test]

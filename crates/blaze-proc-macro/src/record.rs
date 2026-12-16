@@ -864,7 +864,7 @@ pub(crate) fn lit_bytes(kind: LitKind) -> [u8; 2] {
 }
 
 pub(crate) fn lit_of(tag: u8, n: u8) -> Option<LitKind> {
-    Some(match tag {
+    let kind = match tag {
         0 => LitKind::Byte,
         1 => LitKind::Char,
         2 => LitKind::Integer,
@@ -878,7 +878,11 @@ pub(crate) fn lit_of(tag: u8, n: u8) -> Option<LitKind> {
         10 => LitKind::Err,
         11 => LitKind::DocStrRaw(n),
         _ => return None,
-    })
+    };
+    if lit_bytes(kind) != [tag, n] {
+        return None;
+    }
+    Some(kind)
 }
 
 /// A token's kind in eight bytes: tag, then its fields.
@@ -915,14 +919,18 @@ fn token_bytes(kind: TokenKind) -> [u8; 8] {
 
 fn token_of(bytes: [u8; 8]) -> Option<TokenKind> {
     let word = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-    Some(match bytes[0] {
+    let kind = match bytes[0] {
         0 => TokenKind::Ident { raw: if bytes[1] == 1 { Raw::Yes } else { Raw::No }, spacing: spacing_of(bytes[2])? },
         1 => TokenKind::Punct { char: char::from_u32(word)?, spacing: spacing_of(bytes[1])? },
         2 => TokenKind::Literal { kind: lit_of(bytes[2], bytes[3])?, suffix_len: word, spacing: spacing_of(bytes[1])? },
         3 => TokenKind::Open(delim_of(bytes[1])?),
         4 => TokenKind::Close(delim_of(bytes[1])?),
         _ => return None,
-    })
+    };
+    if token_bytes(kind) != bytes {
+        return None;
+    }
+    Some(kind)
 }
 
 /// The tokens of `stream` as the macro sees them: kind, spacing and text, each piece handed to
@@ -951,7 +959,9 @@ fn stream_pieces(stream: &TokenStream<'_>, mut out: impl FnMut(&[u8])) {
 /// (`LitKind::DocStrRaw`) and arrive as cooked `LitKind::Str` literals.
 /// 9: track working directory and environment enumeration and invalidate answers
 /// produced under the earlier bridge semantics.
-pub const HOST_VERSION: u32 = 9;
+/// 10: NFC-normalize bridge identifiers, preserve empty span endpoints and join hygiene,
+/// refuse forced keywords, and require canonical stored token bytes.
+pub const HOST_VERSION: u32 = 10;
 
 /// The base of `call`'s record: computed from text, before the run.
 pub fn base_key(module_wasm_sha256: &str, export: &Exported, edition: Edition, call: &ProcCall<'_>) -> ContentId {

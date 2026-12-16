@@ -33,10 +33,11 @@ pub struct NewToken<'t> {
     /// its `'`, a literal with its quotes, prefix and suffix. `None`, or the kind's own text,
     /// for a kind whose text is fixed (a punctuation, a delimiter, a keyword).
     pub lexeme: Option<&'t str>,
-    /// Whether it is written right against the next token (rustc's `Spacing::Joint` or
-    /// `JointHidden`): the token's own fact, never read off a text.
+    /// Whether the stream records `Spacing::Joint`. A source-only `JointHidden`
+    /// is omitted by blaze-expand, independently of the parser's JOINT flag.
     pub joined: bool,
     /// Its hygiene context: a root, or one [`TokensBuilder::context`] gave.
+    /// Its innermost edition must match the parser word.
     pub ctx: Ctx,
     pub origin: Origin,
 }
@@ -189,11 +190,12 @@ impl<'b> TokensBuilder<'b> {
             // Tokens::open checks the count after this push against the exclusive limit.
             .filter(|&index| index < MAX_TOKENS - 1)
             .ok_or(BuildError::TooLarge { what: "tokens" })?;
-        let kind = check_word(token.word).map_err(|what| BuildError::Word { token: index, what })?;
         // Interning changes first-seen order. A rejected token must leave it intact.
         if !Ctx::is_in(token.ctx.raw(), self.nodes.len()) {
             return Err(BuildError::Context { token: index });
         }
+        let kind = check_word(token.word, token.ctx.edition(&self.nodes))
+            .map_err(|what| BuildError::Word { token: index, what })?;
         let lexeme = match (needs_lexeme(kind), token.lexeme) {
             (true, Some(text)) if !text.is_empty() || kind == parser::SyntaxKind::ERROR => {
                 self.lexeme(arena, text)?
@@ -255,19 +257,19 @@ impl<'b> TokensBuilder<'b> {
 
     /// The record's bytes, in the arena for `'b`: equal tokens, contexts and groups pushed in
     /// the same order give equal bytes (rule 25). Mutable, so a test can break one field.
-    /// Visible delimiters must balance and invisible groups must not cross one another.
+    /// Visible delimiters and invisible groups must nest together.
     /// Each may nest up to 1024 levels independently.
     pub fn finish(mut self, arena: Arena<'b>) -> Result<&'b mut [u8], BuildError> {
         let tokens = self.len();
-        crate::form::check_delimiters(&self.words)
-            .map_err(|(token, what)| BuildError::Word { token, what })?;
         for (row, group) in self.groups.iter().enumerate() {
             if crate::form::at(group.end) > tokens {
                 let row = u32::try_from(row).map_err(|_| BuildError::TooLarge { what: "groups" })?;
                 return Err(BuildError::Group { row, what: "a group past the last token" });
             }
         }
-        crate::form::check_groups(&self.groups)
+        crate::form::check_delimiters(&self.words, &self.groups)
+            .map_err(|(token, what)| BuildError::Word { token, what })?;
+        crate::form::check_groups(&self.words, &self.groups)
             .map_err(|(row, what)| BuildError::Group { row, what })?;
         with alloc = arena.alloc() {
             append_column(&mut self.words, &[parser::Tokens::EOF_WORD; PAD]);
