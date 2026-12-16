@@ -1,20 +1,11 @@
-//! `Clone::clone` at a `Self` whose `Clone` the LANGUAGE gives: a tuple, a closure, a fn item
-//! or a fn pointer (the Reference, "Special types and traits", `Clone`). No impl's text holds
-//! it, so instance resolution (`FrontEnd::resolve`, written impls only) has no answer; the
-//! builder makes it ([`blaze_build::build_builtin_clone`], clone_fn.rs).
+//! Builtin Clone for tuples, records, unions, closures, function items and pointers,
+//! plus automatic public structs after written impl selection fails.
 //!
-//! Tabled (run.rs's instance loop indexes every instance by a tabled fn): at the trait's own
-//! `clone` row, which has no body, so one instance per `Self` serves every caller.
-//!
-//! `Self: Copy` decides what the function does, so it is asked of the checker
-//! (`FrontEnd::holds`, the solver's builtin rule), never re-derived here, and it is part of the
-//! instance's KEY (rule 21: `#[derive(Copy)]` added to a field's type changes the code). It is
-//! asked where the call is met, in the CALLER's world (a bodiless row has none: the old front
-//! panics, the lazy one refuses), and kept per `Self` for the build ([`Clones::note`]): the
-//! answer is the same in every world, since impls are global (coherence). The calls the built
-//! function makes (each field's `clone`) are resolved in that same caller's world
-//! ([`Clones::caller_of`]), for the same reason. A self of any other type is no builtin clone:
-//! it stays the typed refusal it is.
+//! Both walks table the shim at the trait method and use [`CloneShim::plan`] for
+//! lowering and cache identity. The whole-program walk saves the asking caller
+//! alongside its plan for resolving field clones. The lazy record walk can ask
+//! directly in the trait method's world (world_items.rs `ctor_world`) and replays
+//! the selection on cache hits. Coherence makes these ground answers global.
 //!
 //! A closure's `Copy` is asked capture by capture (the Reference: a closure is `Copy` "if it
 //! captures values only by immutable reference or by values that are `Copy`"), each capture's
@@ -26,6 +17,7 @@ use core::cell::RefCell;
 
 use blaze_build::layout::LayoutFacts;
 use blaze_build::{BuildError, Instance};
+use blaze_hash::cap::Map;
 use blaze_own::Alloc;
 use blaze_own::cap::Vec;
 use crate::guarded::{Covariant, guard};
@@ -34,51 +26,47 @@ use blaze_typeck::{ItemKey, LangItem, List, PNode, PTy, PortableTys, ResolveErro
 use crate::fn_shim::past_ground;
 use crate::seam::{FrontEnd, LangRefusal};
 
-/// The record walk's builtin clone of one `Self` ([`language_clone`]): the trait's `clone` (the
-/// row it is tabled at) and what its function does.
+/// Only language-provided shims use this policy. Written impls keep their own bodies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct LanguageClone {
-    /// The lang trait's `clone`.
-    pub clone: ItemKey,
-    /// `true`: `Self`'s bytes copied (a fn item or fn pointer, `Copy` by its type alone).
-    /// `false`: each field through its own `Clone::clone`, in order (a tuple's, a closure's
-    /// captures), clone_fn.rs `clone_fields`.
-    pub bytes: bool,
+enum CopyRule {
+    Always,
+    Solver,
+    Captures { owner: ItemKey, ordinal: u32, args: List },
 }
 
-/// THE RECORD WALK'S BUILTIN CLONE (run/make_one.rs): `called` as `Clone::clone` at a `Self`
-/// whose `Clone` the LANGUAGE gives (the Reference, "Special types and traits", `Clone`:
-/// "function item types, function pointer types, closures that capture no values or only
-/// values that implement `Clone`, tuples of types that implement `Clone`"; core's clone.rs `mod
-/// impls`: no impl item). Tabled at the trait's `clone` row (made from its head: it has no
-/// body), keyed by its name `clone::<Self>` alone, so what the function does is a function of
-/// `Self`'s TYPE alone (rule 21):
-/// - a fn item or fn pointer: `Copy` by its type, its clone is its bytes (rustc_mir_transform
-///   shim.rs: `ty::FnDef(..) | ty::FnPtr(..) => builder.copy_shim()`);
-/// - a tuple or a closure: FIELD-WISE, each field's own `Clone::clone` instance called in order
-///   (shim.rs `tuple_like_shim`), whatever its fields' `Copy`; each field's call is an instance
-///   of its own, selected by its own name. rustc copies the bytes instead when `Self: Copy`
-///   (shim.rs `build_clone_shim`: `_ if is_copy => builder.copy_shim()`): the two differ only
-///   for a field of a `Copy` type whose hand-written `clone` is not `*self` (core's clone.rs: a
-///   `Copy` type's `Clone` "is equivalent to `*self`", a contract clippy's
-///   `expl_impl_clone_on_copy` checks), and keying the copy by `Self: Copy` would need that
-///   answer in the instance's name (run.rs `build_from` does: [`Clones::key_args`]).
-///
-/// `Ok(None)` for any other call; `Err` when its arguments are not in the ground table (an
-/// unreadable instance is malformed, never "not this shim").
-pub(crate) fn language_clone<P: FrontEnd>(program: &P, called: Instance, ground: &PortableTys<'_>) -> Result<Option<LanguageClone>, BuildError> {
-    let Some(clone) = program.lang_trait_fn(LangItem::Clone, "clone") else { return Ok(None) };
-    if called.item != clone {
+impl CopyRule {
+    fn of(node: PNode) -> Option<Self> {
+        match node {
+            PNode::FnDef(..) | PNode::FnPtr(..) => Some(Self::Always),
+            PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Adt(..) => Some(Self::Solver),
+            PNode::Closure { owner, ordinal, args } => Some(Self::Captures { owner, ordinal, args }),
+            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+            | PNode::Str | PNode::Never | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..)
+            | PNode::Array(..) | PNode::Slice(_) | PNode::Pat(..) | PNode::Future(..)
+            | PNode::Coroutine { .. } | PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..)
+            | PNode::Infer | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(_)
+            | PNode::Dynamic(_) | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_)
+            | PNode::Foreign(_) => None,
+        }
+    }
+}
+
+/// Recognize a tabled shim without asking the solver. Before impl selection, leave ADTs
+/// to the resolver so explicit implementations (including clone_from) always win.
+fn recognize(method: Option<ItemKey>, called: Instance, ground: &PortableTys<'_>, include_adt: bool) -> Result<Option<CloneShim>, BuildError> {
+    if method != Some(called.item) {
         return Ok(None);
     }
     let Some(me) = only_arg(called, ground)? else { return Ok(None) };
-    Ok(match ground.view().node(me).map_err(past_ground)? {
-        PNode::FnDef(..) | PNode::FnPtr(..) => Some(LanguageClone { clone, bytes: true }),
-        PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Closure { .. } | PNode::Adt(..) => {
-            Some(LanguageClone { clone, bytes: false })
-        }
-        _ => None,
-    })
+    let node = ground.view().node(me).map_err(past_ground)?;
+    if !include_adt && matches!(node, PNode::Adt(..)) {
+        return Ok(None);
+    }
+    Ok(CloneShim::of(called.item, me, node))
+}
+
+pub(crate) fn language_clone<P: FrontEnd>(program: &P, called: Instance, ground: &PortableTys<'_>) -> Result<Option<CloneShim>, BuildError> {
+    recognize(program.lang_trait_fn(LangItem::Clone, "clone"), called, ground, true)
 }
 
 /// The single argument of `called` (a `Clone` method's `Self`), `Ok(None)` when it has another
@@ -93,17 +81,8 @@ fn only_arg(called: Instance, ground: &PortableTys<'_>) -> Result<Option<PTy>, B
 /// Builtin `Clone::clone` for types that can never have a user-written `impl Clone` (checked
 /// before `FrontEnd::resolve`). `PNode::Adt` is intentionally excluded here so an explicit
 /// `impl Clone for S` always wins via `resolve`; see [`language_clone_adt`].
-pub(crate) fn language_clone_unconditional<P: FrontEnd>(program: &P, called: Instance, ground: &PortableTys<'_>) -> Result<Option<LanguageClone>, BuildError> {
-    let Some(clone) = program.lang_trait_fn(LangItem::Clone, "clone") else { return Ok(None) };
-    if called.item != clone {
-        return Ok(None);
-    }
-    let Some(me) = only_arg(called, ground)? else { return Ok(None) };
-    Ok(match ground.view().node(me).map_err(past_ground)? {
-        PNode::FnDef(..) | PNode::FnPtr(..) => Some(LanguageClone { clone, bytes: true }),
-        PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Closure { .. } => Some(LanguageClone { clone, bytes: false }),
-        _ => None,
-    })
+pub(crate) fn language_clone_unconditional<P: FrontEnd>(program: &P, called: Instance, ground: &PortableTys<'_>) -> Result<Option<CloneShim>, BuildError> {
+    recognize(program.lang_trait_fn(LangItem::Clone, "clone"), called, ground, false)
 }
 
 /// Builtin `Clone::clone` fallback for a Blaze-edition `AUTO_COPY_PUB` struct after
@@ -115,7 +94,7 @@ pub(crate) fn language_clone_adt<P: FrontEnd>(
     called: Instance,
     trait_: ItemKey,
     ground: &mut PortableTys<'_>,
-) -> Result<Option<LanguageClone>, ResolveError> {
+) -> Result<Option<CloneShim>, ResolveError> {
     let Some(clone) = program.lang_trait_fn(LangItem::Clone, "clone") else {
         return Ok(None);
     };
@@ -124,7 +103,7 @@ pub(crate) fn language_clone_adt<P: FrontEnd>(
     }
     let Some(me) = adt_self(called, ground)? else { return Ok(None) };
     if program.holds(caller, trait_, me, ground)? {
-        Ok(Some(LanguageClone { clone, bytes: false }))
+        Ok(CloneShim::of(clone, me, ground.view().node(me).map_err(ResolveError::Check)?))
     } else {
         Ok(None)
     }
@@ -138,17 +117,7 @@ pub(crate) fn language_clone_adt<P: FrontEnd>(
 /// intentionally excluded here so an explicit `impl Clone for S` (which may override
 /// `clone_from`) always wins via `resolve`; see [`language_clone_from_adt`].
 pub(crate) fn language_clone_from_unconditional<P: FrontEnd>(program: &P, called: Instance, ground: &PortableTys<'_>) -> Result<Option<ItemKey>, BuildError> {
-    let Some(clone_from) = program.lang_trait_fn(LangItem::Clone, "clone_from") else { return Ok(None) };
-    if called.item != clone_from {
-        return Ok(None);
-    }
-    let Some(me) = only_arg(called, ground)? else { return Ok(None) };
-    Ok(match ground.view().node(me).map_err(past_ground)? {
-        PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Closure { .. } => {
-            Some(clone_from)
-        }
-        _ => None,
-    })
+    Ok(recognize(program.lang_trait_fn(LangItem::Clone, "clone_from"), called, ground, false)?.map(|shim| shim.clone))
 }
 
 /// `called`'s single argument when it is an ADT (the `AUTO_COPY_PUB` path), `Ok(None)` for
@@ -331,7 +300,146 @@ pub(crate) struct CloneShim {
     /// The trait's `clone`.
     pub clone: ItemKey,
     /// `Self`.
-    pub me: PTy,
+    me: PTy,
+    rule: CopyRule,
+}
+
+/// Compute the code key together with the decision. A closure's ground environment
+/// can change its ABI without changing its name, even if both versions are Copy.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ClonePlan {
+    pub bytes: bool,
+    pub key_args: List,
+}
+
+/// Follow the same by-value edges as layout's parts. Append each identity and
+/// grounded environment once, in field order. Return Self's own capture list
+/// for the solver, which does not yet see closure upvars.
+fn capture_keys(
+    me: PTy,
+    facts: &dyn LayoutFacts,
+    ground: &mut PortableTys<'_>,
+    key: &mut Vec<PTy>,
+) -> Result<Option<List>, BuildError> using alloc: Alloc<'_> {
+    let mut captures = None;
+    let mut todo = guard(Vec::new(), alloc);
+    let mut done = guard(Map::<PTy, bool>::new(), alloc);
+    todo.0.push((me, Some(0usize)));
+    while let Some((ty, depth)) = todo.0.pop() {
+        let Some(depth) = depth else {
+            done.0.insert(ty, true);
+            continue;
+        };
+        match done.0.get(&ty).copied() {
+            Some(true) => continue,
+            Some(false) => return Err(BuildError::Malformed { what: "recursive by-value clone field" }),
+            None => {}
+        }
+        if depth >= 256 {
+            return Err(BuildError::Malformed { what: "clone field nesting exceeds 256 levels" });
+        }
+        done.0.insert(ty, false);
+        todo.0.push((ty, None));
+        let child = Some(depth + 1);
+        let view = ground.view();
+        let node = view.node(ty).map_err(past_ground)?;
+        match node {
+            PNode::Tuple(l) | PNode::Record(_, l) | PNode::Union(l) => {
+                for &field in view.list(l).map_err(past_ground)?.iter().rev() {
+                    todo.0.push((field, child));
+                }
+            }
+            PNode::Array(t, _) | PNode::Slice(t) | PNode::Pat(t, _) => todo.0.push((t, child)),
+            PNode::Adt(item, l) => {
+                let adt = facts.adt(item).ok_or(BuildError::NoAdt { adt: item })?;
+                let args = guard(Vec::from_slice(view.list(l).map_err(past_ground)?), alloc);
+                if usize::try_from(adt.generics) != Ok(args.0.len()) {
+                    return Err(BuildError::Malformed { what: "wrong generic argument count for clone field" });
+                }
+                for field in adt.fields.iter().rev() {
+                    let t = blaze_build::ground(adt.types, field.ty, args.0.as_slice(), ground, alloc, facts)?;
+                    todo.0.push((t, child));
+                }
+            }
+            PNode::Closure { owner, ordinal, args } | PNode::Coroutine { owner, ordinal, args } => {
+                let (types, env) = if matches!(node, PNode::Closure { .. }) {
+                    let c = facts.closure(owner, ordinal).ok_or(BuildError::ClosureOwnerUnchecked { owner, ordinal })?;
+                    (c.types, c.env)
+                } else {
+                    let c = facts.coroutine(owner, ordinal).ok_or(BuildError::CoroutineOwnerUnchecked { owner, ordinal })?;
+                    (c.types, c.env)
+                };
+                let args = guard(Vec::from_slice(view.list(args).map_err(past_ground)?), alloc);
+                let env = blaze_build::ground(types, env, args.0.as_slice(), ground, alloc, facts)?;
+                let PNode::Tuple(fields) = ground.view().node(env).map_err(past_ground)? else {
+                    return Err(BuildError::Malformed { what: "a capture environment that is not a tuple" });
+                };
+                if ty == me {
+                    captures = Some(fields);
+                } else {
+                    key.push(ty);
+                }
+                key.push(env);
+                todo.0.push((env, child));
+            }
+            PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Bool | PNode::Char | PNode::Int(_)
+            | PNode::Uint(_) | PNode::Float(_) | PNode::Str | PNode::Never | PNode::Ref(..)
+            | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Future(..) | PNode::Param(_)
+            | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+            | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::Dynamic(_)
+            | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) => {}
+        }
+    }
+    Ok(captures)
+}
+
+impl CloneShim {
+    fn of(clone: ItemKey, me: PTy, node: PNode) -> Option<Self> {
+        CopyRule::of(node).map(|rule| Self { clone, me, rule })
+    }
+
+    /// Ground closure captures before querying Copy. The solver currently sees empty
+    /// upvars for the closure itself. Both builders use this exact decision.
+    pub(crate) fn plan(
+        self,
+        copy: Option<ItemKey>,
+        facts: &dyn LayoutFacts,
+        ground: &mut PortableTys<'_>,
+        alloc: Alloc<'_>,
+        mut holds: impl FnMut(ItemKey, PTy, &mut PortableTys<'_>) -> Result<bool, ResolveError>,
+    ) -> Result<ClonePlan, NoteError> {
+        let mut key = guard(Vec::new(), alloc);
+        with alloc = alloc { key.0.push(self.me) };
+        let captures = with alloc = alloc { capture_keys(self.me, facts, ground, &mut key.0)? };
+        let bytes = match (self.rule, copy) {
+            (CopyRule::Always, _) => true,
+            (CopyRule::Solver, None) => false,
+            (CopyRule::Solver, Some(copy)) => holds(copy, self.me, ground)?,
+            (CopyRule::Captures { .. }, copy) => {
+                let l = captures.ok_or(BuildError::Malformed { what: "missing clone capture list" })?;
+                let mut all = copy.is_some();
+                if let Some(copy) = copy {
+                    let fields = with alloc = alloc {
+                        guard(Vec::from_slice(ground.view().list(l).map_err(past_ground)?), alloc)
+                    };
+                    for &field in fields.0.as_slice() {
+                        if !holds(copy, field, ground)? {
+                            all = false;
+                            break;
+                        }
+                    }
+                }
+                all
+            }
+        };
+        let full = |_| BuildError::Malformed { what: "the ground table is full" };
+        if let (true, Some(item)) = (bytes, copy) {
+            let mark = ground.intern(PNode::FnDef(item, List::EMPTY)).map_err(full)?;
+            with alloc = alloc { key.0.push(mark) };
+        }
+        let key_args = ground.intern_list(key.0.as_slice()).map_err(full)?;
+        Ok(ClonePlan { bytes, key_args })
+    }
 }
 
 /// The build's builtin clones: `Clone::clone` and `Copy` as the program declares them (`None`:
@@ -340,9 +448,8 @@ pub(crate) struct CloneShim {
 pub(crate) struct Clones {
     clone: Option<ItemKey>,
     copy: Option<ItemKey>,
-    /// Ground `Self`, whether it is `Copy`, and the tabled fn whose world asked it (the one
-    /// the built function's own calls resolve in), in the order met; a handful a build.
-    copies: RefCell<Covariant<'static, Vec<(PTy, bool, usize)>>>,
+    /// Each ground Self's decision and the first caller whose world resolved it.
+    copies: RefCell<Covariant<'static, Map<PTy, (ClonePlan, usize)>>>,
 }
 
 impl Clones {
@@ -352,7 +459,7 @@ impl Clones {
         Ok(Clones {
             clone: program.lang_trait_fn(LangItem::Clone, "clone"),
             copy: program.lang_item(LangItem::Copy)?,
-            copies: RefCell::new(Covariant::new(Vec::new(), alloc)),
+            copies: RefCell::new(Covariant::new(Map::new(), alloc)),
         })
     }
 
@@ -360,36 +467,12 @@ impl Clones {
     /// an instance has already been declared as the trait's `clone`); `Ok(None)` for any other
     /// call; `Err` when its arguments are not in the ground table.
     pub(crate) fn shim_of(&self, called: Instance, ground: &PortableTys<'_>) -> Result<Option<CloneShim>, BuildError> {
-        let Some(clone) = self.clone else { return Ok(None) };
-        if called.item != clone {
-            return Ok(None);
-        }
-        let Some(me) = only_arg(called, ground)? else { return Ok(None) };
-        Ok(match ground.view().node(me).map_err(past_ground)? {
-            PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Closure { .. } | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Adt(..) => {
-                Some(CloneShim { clone, me })
-            }
-            _ => None,
-        })
-    }
-
-    /// Like [`Clones::shim_of`] excluding `PNode::Adt`, checked before `FrontEnd::resolve` so an
-    /// explicit `impl Clone for S` always takes precedence.
-    pub(crate) fn shim_of_non_adt(&self, called: Instance, ground: &PortableTys<'_>) -> Result<Option<CloneShim>, BuildError> {
-        let Some(clone) = self.clone else { return Ok(None) };
-        if called.item != clone {
-            return Ok(None);
-        }
-        let Some(me) = only_arg(called, ground)? else { return Ok(None) };
-        Ok(match ground.view().node(me).map_err(past_ground)? {
-            PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Closure { .. } | PNode::FnDef(..) | PNode::FnPtr(..) => Some(CloneShim { clone, me }),
-            _ => None,
-        })
+        recognize(self.clone, called, ground, true)
     }
 
     /// The tabled index of `called` as a builtin clone: the trait's `clone` row (`None` when the
     /// program tables no such fn: the call stays refused by name). `Self: Copy` is asked first,
-    /// in fn `caller`'s world, and kept ([`Clones::copy_of`]).
+    /// in fn `caller`'s world, and kept ([`Clones::plan_of`]).
     pub(crate) fn owner<P: FrontEnd>(
         &self,
         program: &P,
@@ -417,7 +500,7 @@ impl Clones {
         ground: &mut PortableTys<'_>,
         alloc: Alloc<'_>,
     ) -> Option<Result<usize, NoteError>> {
-        let shim = match self.shim_of_non_adt(called, ground) {
+        let shim = match recognize(self.clone, called, ground, false) {
             Ok(shim) => shim?,
             Err(e) => return Some(Err(NoteError::Build(e))),
         };
@@ -438,21 +521,11 @@ impl Clones {
         ground: &mut PortableTys<'_>,
         alloc: Alloc<'_>,
     ) -> Option<Result<usize, NoteError>> {
-        let clone = self.clone?;
-        if called.item != clone {
-            return None;
-        }
-        let me = match adt_self(called, ground) {
-            Ok(me) => me?,
+        let shim = match language_clone_adt(program, caller, called, trait_, ground) {
+            Ok(shim) => shim?,
             Err(e) => return Some(Err(NoteError::Resolve(e))),
         };
-        match program.holds(caller, trait_, me, ground) {
-            Ok(true) => {}
-            Ok(false) => return None,
-            Err(e) => return Some(Err(NoteError::Resolve(e))),
-        }
-        let c = program.fn_index(clone)?;
-        let shim = CloneShim { clone, me };
+        let c = program.fn_index(shim.clone)?;
         Some(self.note(program, facts, caller, shim, ground, alloc).map(|()| c))
     }
 
@@ -469,68 +542,23 @@ impl Clones {
         ground: &mut PortableTys<'_>,
         alloc: Alloc<'_>,
     ) -> Result<(), NoteError> {
-        if self.copies.borrow().iter().any(|&(t, _, _)| t == shim.me) {
+        if self.copies.borrow().contains_key(&shim.me) {
             return Ok(());
         }
-        let node = ground.view().node(shim.me).map_err(|e| NoteError::Resolve(ResolveError::Check(e)))?;
-        let copy = match (node, self.copy) {
-            (PNode::FnDef(..) | PNode::FnPtr(..), _) => true,
-            (_, None) => false,
-            (PNode::Closure { owner, ordinal, args }, Some(copy)) => {
-                let c = facts.closure(owner, ordinal).ok_or(NoteError::Build(BuildError::ClosureOwnerUnchecked { owner, ordinal }))?;
-                let past = |_| NoteError::Build(BuildError::Malformed { what: "a list past the ground table" });
-                let a = with alloc = alloc {
-                    guard(Vec::from_slice(ground.view().list(args).map_err(past)?), alloc)
-                };
-                let env = blaze_build::ground(c.types, c.env, a.0.as_slice(), ground, alloc, facts).map_err(NoteError::Build)?;
-                let PNode::Tuple(l) = ground.view().node(env).map_err(past)? else {
-                    return Err(NoteError::Build(BuildError::Malformed { what: "a closure's environment that is not a tuple" }));
-                };
-                let fields = with alloc = alloc {
-                    guard(Vec::from_slice(ground.view().list(l).map_err(past)?), alloc)
-                };
-                let mut all = true;
-                for &f in fields.0.as_slice() {
-                    if !program.holds(caller, copy, f, ground).map_err(NoteError::Resolve)? {
-                        all = false;
-                        break;
-                    }
-                }
-                all
-            }
-            (_, Some(copy)) => program.holds(caller, copy, shim.me, ground).map_err(NoteError::Resolve)?,
-        };
+        let plan = shim.plan(self.copy, facts, ground, alloc, |trait_, ty, ground| {
+            program.holds(caller, trait_, ty, ground)
+        })?;
         let mut copies = self.copies.borrow_mut();
         with alloc = copies.get().1 {
-            copies.push((shim.me, copy, caller));
+            copies.insert(shim.me, (plan, caller));
         }
         Ok(())
     }
 
-    /// `shim`'s `Self: Copy` as [`Clones::note`] asked it; `None` when it was not asked.
-    pub(crate) fn copy_of(&self, shim: CloneShim) -> Option<bool> {
-        self.copies.borrow().iter().find(|&&(t, _, _)| t == shim.me).map(|&(_, c, _)| c)
-    }
-
-    /// The tabled fn whose world asked `shim`'s `Self: Copy`: the world the built function's
-    /// own calls resolve in (module doc); `None` when it was not asked.
-    pub(crate) fn caller_of(&self, shim: CloneShim) -> Option<usize> {
-        self.copies.borrow().iter().find(|&&(t, _, _)| t == shim.me).map(|&(_, _, c)| c)
-    }
-
-    /// The list a builtin clone's instance is keyed by: `[Self]`, then for a `Copy` self the
-    /// `Copy` trait's item as a `FnDef` (a key part no type list of `clone` has), so the two
-    /// functions a `Self` can have never share a key.
-    pub(crate) fn key_args(&self, shim: CloneShim, ground: &mut PortableTys<'_>) -> Result<List, BuildError> {
-        let full = |_| BuildError::Malformed { what: "the ground table is full" };
-        let copy = self.copy_of(shim).ok_or(BuildError::Malformed { what: "a builtin `clone` keyed before its `Self: Copy` was asked" })?;
-        match (copy, self.copy) {
-            (true, Some(trait_)) => {
-                let mark = ground.intern(PNode::FnDef(trait_, List::EMPTY)).map_err(full)?;
-                ground.intern_list(&[shim.me, mark]).map_err(full)
-            }
-            _ => ground.intern_list(&[shim.me]).map_err(full),
-        }
+    /// A shim cannot be keyed or built without its recorded decision and caller.
+    pub(crate) fn plan_of(&self, shim: CloneShim) -> Result<(ClonePlan, usize), BuildError> {
+        self.copies.borrow().get().0.get(&shim.me).copied()
+            .ok_or(BuildError::Malformed { what: "a builtin `clone` used before its `Self: Copy` was asked" })
     }
 }
 
@@ -1101,5 +1129,157 @@ pub extern \"C\" fn main() -> i32 {
 ",
         );
         assert!(rust_unaffected.is_err(), "Rust 2024 structs must not get auto Debug");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn clone_plan_keys_the_solver_answer_and_grounded_captures() {
+    use blaze_build::layout::{ClosureFacts, Missing, ReprAttrs, ValidRange};
+    use blaze_typeck::{Adt, AdtKind, FnPtrHeader, RecordSchema, UintTy};
+
+    struct Facts<'a>(ClosureFacts<'a>);
+    impl LayoutFacts for Facts<'_> {
+        fn adt(&self, _: ItemKey) -> Option<Adt<'_>> {
+            Some(Adt { kind: AdtKind::Struct, generics: 1, variants: &[], fields: &[], types: self.0.types })
+        }
+        fn repr(&self, item: ItemKey) -> Result<ReprAttrs, Missing> { Err(Missing { item }) }
+        fn discriminant(&self, item: ItemKey, _: u32) -> Result<Option<i128>, Missing> { Err(Missing { item }) }
+        fn valid_range(&self, item: ItemKey) -> Result<ValidRange, Missing> { Err(Missing { item }) }
+        fn closure(&self, owner: ItemKey, ordinal: u32) -> Option<ClosureFacts<'_>> {
+            (owner == ItemKey(3) && ordinal == 0).then_some(self.0)
+        }
+    }
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut types = PortableTys::new_in(alloc);
+    let param = types.intern(PNode::Param(0)).unwrap();
+    let flag = types.intern(PNode::Bool).unwrap();
+    let fields = types.intern_list(&[flag, param]).unwrap();
+    let env = types.intern(PNode::Tuple(fields)).unwrap();
+    let io = types.intern_list(&[flag]).unwrap();
+    let sig = types.intern(PNode::FnPtr(io, FnPtrHeader::RUST)).unwrap();
+    let empty = types.intern(PNode::Tuple(List::EMPTY)).unwrap();
+    let byte = types.intern(PNode::Uint(UintTy::U8)).unwrap();
+    let wide = types.intern(PNode::Uint(UintTy::U64)).unwrap();
+    let byte_fields = types.intern_list(&[byte]).unwrap();
+    let wide_fields = types.intern_list(&[wide]).unwrap();
+    let byte_env = types.intern(PNode::Tuple(byte_fields)).unwrap();
+    let wide_env = types.intern(PNode::Tuple(wide_fields)).unwrap();
+    let facts = Facts(ClosureFacts { types: types.view(), kind: blaze_build::FnTrait::Fn, sig, env });
+    let mut ground = PortableTys::new_in(alloc);
+    let ch = ground.intern(PNode::Char).unwrap();
+    let args = ground.intern_list(&[ch]).unwrap();
+    let clone = ItemKey(1);
+    let copy = ItemKey(2);
+    let owner = ItemKey(3);
+
+    // Same tuple, closure identity and Copy answer, different capture ABI.
+    let closure = ground.intern(PNode::Closure { owner, ordinal: 0, args }).unwrap();
+    let tuple = PNode::Tuple(ground.intern_list(&[closure]).unwrap());
+    let shim = CloneShim::of(clone, ground.intern(tuple).unwrap(), tuple).unwrap();
+    let [small, large] = [byte_env, wide_env].map(|env| {
+        let changed = Facts(ClosureFacts { env, ..facts.0 });
+        shim.plan(Some(copy), &changed, &mut ground, alloc, |_, _, _| Ok(true)).unwrap()
+    });
+    assert!(small.bytes && large.bytes);
+    assert_ne!(small.key_args, large.key_args);
+
+    for node in [
+        PNode::Tuple(args), PNode::Record(RecordSchema(1), args), PNode::Union(args),
+        PNode::Adt(owner, args), PNode::Closure { owner, ordinal: 0, args },
+        PNode::FnDef(owner, args), PNode::FnPtr(args, FnPtrHeader::RUST),
+    ] {
+        let me = ground.intern(node).unwrap();
+        let called = Instance { item: clone, args: ground.intern_list(&[me]).unwrap() };
+        let shim = recognize(Some(clone), called, &ground, true).unwrap().unwrap();
+        assert_eq!(recognize(Some(clone), called, &ground, false).unwrap().is_none(), matches!(node, PNode::Adt(..)));
+        let always = matches!(node, PNode::FnDef(..) | PNode::FnPtr(..));
+        let no_copy = shim.plan(None, &facts, &mut ground, alloc, |_, _, _| unreachable!()).unwrap();
+        assert_eq!(no_copy.bytes, always);
+        let yes = shim.plan(Some(copy), &facts, &mut ground, alloc, |_, _, _| Ok(true)).unwrap();
+        let mut count = 0;
+        let no = shim.plan(Some(copy), &facts, &mut ground, alloc, |trait_, ty, table| {
+            assert_eq!(trait_, copy);
+            count += 1;
+            if matches!(node, PNode::Closure { .. }) {
+                assert_eq!(table.view().node(ty).unwrap(), if count == 1 { PNode::Bool } else { PNode::Char });
+                return Ok(ty != ch);
+            }
+            assert_eq!(ty, me);
+            Ok(false)
+        }).unwrap();
+        assert_eq!(count, if always { 0 } else if matches!(node, PNode::Closure { .. }) { 2 } else { 1 });
+        assert!(yes.bytes);
+        assert_eq!(no.bytes, always);
+        assert_eq!(yes.key_args == no.key_args, always);
+        if matches!(node, PNode::Closure { .. }) {
+            let uncaptured = Facts(ClosureFacts { env: empty, ..facts.0 });
+            let other = shim.plan(Some(copy), &uncaptured, &mut ground, alloc, |_, _, _| unreachable!()).unwrap();
+            assert!(other.bytes);
+            assert_ne!(other.key_args, yes.key_args);
+        }
+        if !always {
+            let error = shim.plan(Some(copy), &facts, &mut ground, alloc, |_, _, _| Err(ResolveError::NotGround { item: clone }));
+            assert!(matches!(error, Err(NoteError::Resolve(ResolveError::NotGround { item })) if item == clone));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn builtin_clone_copy_rule_for_every_portable_node() {
+    use blaze_typeck::{ExprId, FloatTy, FnPtrHeader, IntTy, Mutbl, Name, RecordSchema, UintTy};
+
+    let owner = ItemKey(5);
+    let args = List { start: 3, len: 2 };
+    let ty = PTy(1);
+    for node in [PNode::FnDef(owner, args), PNode::FnPtr(args, FnPtrHeader::RUST)] {
+        assert_eq!(CopyRule::of(node), Some(CopyRule::Always), "{node:?}");
+    }
+    for node in [
+        PNode::Tuple(args),
+        PNode::Record(RecordSchema(7), args),
+        PNode::Union(args),
+        PNode::Adt(owner, args),
+    ] {
+        assert_eq!(CopyRule::of(node), Some(CopyRule::Solver), "{node:?}");
+    }
+    assert_eq!(
+        CopyRule::of(PNode::Closure { owner, ordinal: 9, args }),
+        Some(CopyRule::Captures { owner, ordinal: 9, args }),
+    );
+
+    // Even a Copy scalar uses normal impl selection, outside the language shim.
+    for node in [
+        PNode::Bool,
+        PNode::Char,
+        PNode::Int(IntTy::I8),
+        PNode::Uint(UintTy::U8),
+        PNode::Float(FloatTy::F32),
+        PNode::Str,
+        PNode::Never,
+        PNode::Ref(Mutbl::Not, ty),
+        PNode::OutRef(ty),
+        PNode::Ptr(Mutbl::Not, ty),
+        PNode::Array(ty, PTy(2)),
+        PNode::Slice(ty),
+        PNode::Pat(ty, args),
+        PNode::Future(ExprId(0), ty, ty),
+        PNode::Coroutine { owner, ordinal: 9, args },
+        PNode::Param(0),
+        PNode::Alias { trait_: owner, name: Name(0), args },
+        PNode::Opaque(owner, args),
+        PNode::Infer,
+        PNode::Error,
+        PNode::ConstValue { ty, bits: 1 },
+        PNode::ConstParam(0),
+        PNode::Dynamic(args),
+        PNode::ExTrait(owner, args),
+        PNode::ExProj { trait_: owner, name: Name(0), args, term: ty },
+        PNode::ExAuto(owner),
+        PNode::Foreign(owner),
+    ] {
+        assert_eq!(CopyRule::of(node), None, "{node:?}");
     }
 }

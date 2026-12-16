@@ -74,7 +74,7 @@ use super::{
     SymIndexMap, built_lir_size_hint, compute_loop_heat, decode_built_lir,
     encode_built_lir, find_body_idx, has_normal_return, hash_blzlir02_bytes_for_dedup,
     hash_built_lir_for_dedup, is_zero_call_leaf, pgo_cumulative_hot_cutoff,
-    push_vtable_datum, put_at, should_expand_non_seed,
+    put_at, should_expand_non_seed,
     should_keep_non_seed, EXPORT_PGO_PROFILE_DOMAIN, HOT_CALLER_HEAT_DIV, HOT_LEAF_THRESHOLD,
     MAX_IMPORT_HOPS, MAX_LOOP_DEPTH_EXP, PGO_DECAY_DEN, PGO_DECAY_NUM, STATIC_STRAIGHT_LINE_WEIGHT,
 };
@@ -3941,15 +3941,47 @@ struct EmitTargets<'a> {
     seen_tf: Guarded<'a, CapSet<Symbol>>,
 }
 
-fn copy_vtable_data(
-    source: &[(Symbol, Vec<u8, SharedAlloc<'static>>)],
-    shared: SharedAlloc<'static>,
-) -> Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>> {
-    let mut data = Vec::with_capacity_in(source.len(), shared);
-    for (vsym, bytes) in source {
-        push_vtable_datum(&mut data, *vsym, bytes.as_slice(), shared);
+// Batch and frontier tables stay alive and immutable throughout one emit. Their
+// addresses are local membership keys only, never part of output order or cache keys.
+fn first_source<T>(seen: &mut Guarded<'_, CapSet<[usize; 2]>>, source: &[T]) -> bool {
+    !source.is_empty() && (with alloc = seen.1 { seen.0.insert([source.as_ptr().addr(), source.len()]) })
+}
+
+type VtableDatum = (Symbol, Vec<u8, SharedAlloc<'static>>);
+
+/// Preserve first occurrence and payload in caller order, then import order.
+struct VtableData<'a> {
+    rows: Vec<VtableDatum, SharedAlloc<'static>>,
+    symbols: Guarded<'a, CapSet<Symbol>>,
+    sources: Guarded<'a, CapSet<[usize; 2]>>,
+}
+
+impl<'a> VtableData<'a> {
+    fn copy(source: &[VtableDatum], shared: SharedAlloc<'static>, scratch: Alloc<'a>) -> Self {
+        let mut data = Self {
+            rows: Vec::with_capacity_in(source.len(), shared),
+            symbols: with alloc = scratch { guard(CapSet::with_capacity(source.len()), alloc) },
+            sources: guard(CapSet::new(), scratch),
+        };
+        data.append(source);
+        data
     }
-    data
+
+    fn append(&mut self, source: &[VtableDatum]) {
+        let shared = *self.rows.allocator();
+        for (symbol, bytes) in source {
+            if (with alloc = self.symbols.1 { self.symbols.0.insert(*symbol) }) {
+                self.rows.push((*symbol, Vec::from_slice_in(bytes.as_slice(), shared)));
+            }
+        }
+    }
+
+    // A vtable ref imports its origin's entire datum table, including dependencies.
+    fn import(&mut self, source: &[VtableDatum]) {
+        if first_source(&mut self.sources, source) {
+            self.append(source);
+        }
+    }
 }
 
 fn c_abi_clobbers(machine: Machine) -> CallClobbers {
@@ -4278,7 +4310,7 @@ fn emit_surviving_deferred_par<R: LtoRunner>(
             let loop_heat = with alloc = fn_alloc { compute_loop_heat(view) };
             let heat = plan.heat(view, Some(loop_heat));
             let (mut item, targets) = CompileSession::emit_lto(
-                plan, heat, Vec::new_in(shared), copy_vtable_data(&ib.vtable_data, shared),
+                plan, heat, Vec::new_in(shared), VtableData::copy(&ib.vtable_data, shared, fn_alloc).rows,
                 verified, resolved, routines, &[], abi_opts, &mut decl_map.0,
                 EmitWalk {
                     tls_getter, tls_desc, symbols: walk_sym_index_ref, declarations: walk_func_decls_slice,
@@ -4353,13 +4385,14 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
     let mut statics = Vec::from_slice_in(&orig.statics, shared);
     let mut c_statics = Vec::from_slice_in(&orig.c_statics, shared);
     let mut vtables = Vec::from_slice_in(&orig.vtables, shared);
-    let mut vtable_data = copy_vtable_data(&orig.vtable_data, shared);
+    let mut data = VtableData::copy(&orig.vtable_data, shared, fn_alloc);
     let mut tls = Vec::from_slice_in(&orig.tls, shared);
 
     let mut decl_map = with alloc = fn_alloc {
         guard(CapMap::<Symbol, (ItemKey, &[u8])>::with_capacity(orig.declared.len().saturating_mul(2).max(8)), alloc)
     };
     add_declarations(&mut decl_map.0, &orig.declared, fn_alloc);
+    let mut declaration_sources = guard(CapSet::new(), fn_alloc);
 
     let mut append_c_str = |s: &str, ref_id: u32| -> Result<(u32, u32), ParLtoErr> {
         let start = u32::try_from(c_text.len()).map_err(|_| ParLtoErr::BadRef {
@@ -4402,7 +4435,9 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                 ref_id: imp.caller_ref.0,
             });
         }
-        add_declarations(&mut decl_map.0, src_decls, fn_alloc);
+        if first_source(&mut declaration_sources, src_decls) {
+            add_declarations(&mut decl_map.0, src_decls, fn_alloc);
+        }
         let src_place = usize::try_from(src_rec.place).map_err(|_| bad_ref("origin ref place"))?;
         match kind {
             RefKind::Func => {
@@ -4441,9 +4476,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                 };
                 let &vsym = symbols.get(src_place).ok_or_else(|| bad_ref("origin vtable symbol"))?;
                 put_at(&mut vtables, place, vsym, orig.symbol.0, "imported vtable place", imp.caller_ref.0)?;
-                for (sym, bytes) in src_vt_data.iter() {
-                    push_vtable_datum(&mut vtable_data, *sym, bytes.as_slice(), shared);
-                }
+                data.import(src_vt_data);
             }
             RefKind::Tls => {
                 let item = match resolved {
@@ -4457,6 +4490,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
         }
     }
 
+    let vtable_data = data.rows;
     let mut resolved = LtoNames::reconstruct(
         orig.symbol, &c_text, &funcs_owned, &c_statics, &statics, &vtables, &tls, fn_alloc,
     )?;
@@ -4789,7 +4823,8 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
         }
         ib_decls.sort_unstable_by(|a, b| (a.0, a.1.as_slice()).cmp(&(b.0, b.1.as_slice())));
         Some(InlineBody::new(
-            view.to_func_in(shared), funcs_owned, statics, c_statics, vtables, copy_vtable_data(&item.vtable_data, shared),
+            view.to_func_in(shared), funcs_owned, statics, c_statics, vtables,
+            VtableData::copy(&item.vtable_data, shared, fn_alloc).rows,
             tls, c_text, ib_decls,
         ))
     } else {
@@ -7581,7 +7616,7 @@ fn build_pre_inline_body(
         Vec::from_slice_in(built.statics.as_slice(), shared),
         Vec::from_slice_in(built.c_statics.as_slice(), shared),
         Vec::from_slice_in(built.vtables.as_slice(), shared),
-        copy_vtable_data(built.vtable_data.as_slice(), shared),
+        VtableData::copy(built.vtable_data.as_slice(), shared, scratch).rows,
         Vec::from_slice_in(built.tls.as_slice(), shared),
         Vec::from_slice_in(built.c_text.as_slice(), shared),
         declared,
@@ -9108,6 +9143,43 @@ mod tests {
     use blaze_tier::Os as TierOs;
     use blaze_lir::lto::{DagReadyHeap, lto_optimize_module_par};
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+    #[test]
+    fn vtable_imports_keep_first_bytes_and_complete_source_order() {
+        let scratch = blaze_own::testing::heap().alloc();
+        let shared = blaze_own::testing::heap().shared();
+        let row = |id: u8, byte: u8| (Symbol([id; 32]), Vec::from_slice_in(&[byte], shared));
+        let caller = [row(9, 1), row(9, 2)];
+        let left = [row(4, 3), row(9, 4), row(2, 5)];
+        let right = [row(2, 6), row(8, 7), row(4, 8)];
+        let mut data = VtableData::copy(&caller, shared, scratch);
+        data.import(&left);
+        data.import(&right);
+        data.import(&left);
+        data.import(&[]);
+        assert_eq!(data.sources.0.len(), 2);
+        assert_eq!(data.rows.len(), 4);
+        for ((symbol, bytes), (id, byte)) in data.rows.iter().zip([(9u8, 1u8), (4, 3), (2, 5), (8, 7)]) {
+            assert_eq!(*symbol, Symbol([id; 32]));
+            assert_eq!(bytes.as_slice(), &[byte]);
+        }
+    }
+
+    #[test]
+    fn vtable_source_lookup_distinguishes_shared_prefixes() {
+        let scratch = blaze_own::testing::heap().alloc();
+        let shared = blaze_own::testing::heap().shared();
+        let source = [
+            (Symbol([1; 32]), Vec::new_in(shared)),
+            (Symbol([2; 32]), Vec::new_in(shared)),
+        ];
+        let mut data = VtableData::copy(&[], shared, scratch);
+        data.import(&source[..1]);
+        data.import(&source);
+        assert_eq!(data.rows.len(), 2);
+        assert!(data.symbols.0.contains(&Symbol([2; 32])));
+        assert!(!data.symbols.0.contains(&Symbol([3; 32])));
+    }
 
     fn arm64_machine() -> Machine {
         Machine {

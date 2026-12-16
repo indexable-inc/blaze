@@ -2207,12 +2207,12 @@ fn build_vtable_in_tables<P: FrontEnd>(
     }
 }
 
-/// The reached instances: slot `n` is `instances[n]`, of fn `tabled[n]`, told apart by `keys[n]`
-/// (`None`: a reference the stub build could not resolve or key, in a slot of its own).
+/// Slots are append-only. Slot `n` is `instances[n]`, of fn `tabled[n]`. Only resolved
+/// instances have keys, so unresolved stubs never alias another slot.
 struct Reached {
     instances: Vec<Instance, Global>,
     tabled: Vec<usize, Global>,
-    keys: Vec<Option<InstanceKey>, Global>,
+    by_key: Covariant<'static, Map<InstanceKey, u32>>,
     /// The stub build's unresolved references ([`Reached::unresolved`]): each one's slot and
     /// refusal, in slot order; the walk takes a slot's refusal when it comes to that slot.
     pre: Vec<(usize, Option<RunError>), Global>,
@@ -2221,19 +2221,27 @@ struct Reached {
 }
 
 impl Reached {
+    fn new(fn_count: usize, alloc: Alloc<'static>) -> Self {
+        Self {
+            instances: Vec::with_capacity_in(fn_count, Global),
+            tabled: Vec::with_capacity_in(fn_count, Global),
+            by_key: Covariant::new(Map::new(), alloc),
+            pre: Vec::new_in(Global),
+            pre_taken: 0,
+        }
+    }
+
     /// `callee`'s slot (of fn `c`, key `key`): the one reached before under that key, else a new
     /// one at the end, built in its turn.
     fn slot(&mut self, callee: Instance, c: usize, key: InstanceKey) -> Result<u32, RunError> {
-        let slot = match self.keys.iter().position(|&known| known == Some(key)) {
-            Some(slot) => slot,
-            None => {
-                self.instances.push(callee);
-                self.tabled.push(c);
-                self.keys.push(Some(key));
-                self.instances.len() - 1
-            }
-        };
-        u32::try_from(slot).map_err(|_| RunError::TooManyInstances)
+        if let Some(&slot) = self.by_key.get().0.get(&key) {
+            return Ok(slot);
+        }
+        let slot = u32::try_from(self.instances.len()).map_err(|_| RunError::TooManyInstances)?;
+        self.instances.push(callee);
+        self.tabled.push(c);
+        with alloc = self.by_key.get().1 { self.by_key.insert(key, slot) };
+        Ok(slot)
     }
 
     /// A slot of its own for `called`, a reference of fn `caller` that has no instance (it did
@@ -2241,11 +2249,11 @@ impl Reached {
     /// and only a call through this reference stops the program.
     fn unresolved(&mut self, called: Instance, caller: usize, refusal: RunError) -> Result<u32, RunError> {
         let slot = self.instances.len();
+        let index = u32::try_from(slot).map_err(|_| RunError::TooManyInstances)?;
         self.instances.push(called);
         self.tabled.push(caller);
-        self.keys.push(None);
         self.pre.push((slot, Some(refusal)));
-        u32::try_from(slot).map_err(|_| RunError::TooManyInstances)
+        Ok(index)
     }
 
     /// The refusal `slot` was made with, once: `Some` only for a slot of [`Reached::unresolved`].
@@ -2257,6 +2265,34 @@ impl Reached {
         self.pre_taken += 1;
         refusal.take()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn reached_indexes_first_slots_across_growth_and_unresolved_stubs() {
+    let mut reached = Reached::new(1, blaze_own::testing::heap().alloc());
+    let instance = |n: u8| Instance { item: ItemKey(u128::from(n)), args: List::EMPTY };
+    let key = |n: u8| InstanceKey(ContentId([n; 32]));
+    for n in 0..128u8 {
+        let slot = 2 * u32::from(n);
+        let called = instance(n);
+        assert_eq!(reached.slot(called, usize::from(n), key(n)).unwrap(), slot);
+        assert_eq!(reached.unresolved(called, 999, RunError::TooManyInstances).unwrap(), slot + 1);
+    }
+    for n in 0..128u8 {
+        let slot = 2 * usize::from(n);
+        let expected = 2 * u32::from(n);
+        assert_eq!(reached.by_key.get().0.get(&key(n)), Some(&expected));
+        assert_eq!(reached.slot(instance(255), 999, key(n)).unwrap(), expected);
+        assert_eq!(reached.instances[slot], instance(n));
+        assert_eq!(reached.tabled[slot], usize::from(n));
+        assert!(reached.refusal_of(slot).is_none());
+        assert!(matches!(reached.refusal_of(slot + 1), Some(RunError::TooManyInstances)));
+        assert!(reached.refusal_of(slot + 1).is_none());
+    }
+    assert_eq!(reached.by_key.len(), 128);
+    assert_eq!(reached.instances.len(), 256);
+    assert_eq!(reached.tabled.len(), 256);
 }
 
 /// Where the walk of [`build_from`] puts a refusal it can go on from ([`filed`]): nowhere (a
@@ -2453,7 +2489,7 @@ fn instance_key_with<P: FrontEnd>(
     let from = checked.get(c).and_then(Option::as_ref).map_or(PTys::EMPTY, |d| d.types.view());
     let args = if let Some(shim) = clones.shim_of(instance, ground).map_err(fail)? {
         // A builtin clone, keyed by `Self` and whether it is `Copy` (clone_shim.rs).
-        clones.key_args(shim, ground).map_err(fail)?
+        clones.plan_of(shim).map_err(fail)?.0.key_args
     } else if instance.item == program.function(c).key {
         instance.args
     } else if let Some(target) = blaze_build::reify_shim_of(instance, ground.view()) {
@@ -2664,8 +2700,6 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         } else {
             Instance { item: self.program.function(main).key, args: List::EMPTY }
         };
-        self.reached.instances.push(root_inst);
-        self.reached.tabled.push(main);
         // The entry's key reads its body's types' facts (a `Drop` impl at each): an answer no
         // check made is made (`FrontEnd::make_asked`) and the key asked again, as an
         // instance's step is (at most `MOST_ROUNDS`).
@@ -2683,7 +2717,7 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
                 made => break made?,
             }
         };
-        self.reached.keys.push(Some(key));
+        self.reached.slot(root_inst, main, key)?;
         Ok(())
     }
 
@@ -2711,9 +2745,7 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
                     continue;
                 }
             };
-            self.reached.instances.push(instance);
-            self.reached.tabled.push(c);
-            self.reached.keys.push(Some(key));
+            self.reached.slot(instance, c, key)?;
         }
         Ok(())
     }
@@ -2728,13 +2760,13 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         let Some(image) = self.image.as_mut() else {
             return Ok(());
         };
-        let program = &*self.program;
         let mut canonical = guard(Map::new(), self.alloc);
         for reloc in &mut image.relocs {
             let ImageTarget::Fn(key) = reloc.target else { continue };
             let reached_key = match canonical.0.get(&key) {
                 Some(&known) => known,
                 None => {
+                    let program = &*self.program;
                     let target = if program.evaluates_at_args() {
                         program.const_fn_instance(key, &mut self.ground, self.alloc)
                     } else {
@@ -2756,8 +2788,28 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
                         with alloc = self.alloc { canonical.0.insert(key, key) };
                         key
                     } else {
-                        let facts = FrontAdts(program, c, &self.consts, &self.langs, &self.checked_bodies);
-                        let normalized = instance_key_with(program, self.checked_bodies.checked, &self.clones, program.code_of(c), c, instance, &mut self.ground, &facts, self.alloc)?;
+                        // A static can reach an already selected clone before any call
+                        // has recorded its plan, just like a cached declaration.
+                        let mut rounds = 0;
+                        let normalized = loop {
+                            let program = &*self.program;
+                            let facts = FrontAdts(program, c, &self.consts, &self.langs, &self.checked_bodies);
+                            let result = match self.clones.owner(program, &facts, c, instance, &mut self.ground, self.alloc) {
+                                Some(Err(error)) => Err(note_refusal(program, &self.ground, program.function(c).named(), instance, error)),
+                                Some(Ok(_)) | None => instance_key_with(
+                                    program, self.checked_bodies.checked, &self.clones, program.code_of(c), c, instance, &mut self.ground, &facts, self.alloc,
+                                ),
+                            };
+                            match result {
+                                Err(e) if asks_again(&e) && rounds < crate::front2::check::MOST_ROUNDS => {
+                                    if !self.program.make_asked(c)? {
+                                        return Err(e);
+                                    }
+                                    rounds += 1;
+                                }
+                                made => break made?,
+                            }
+                        };
                         self.reached.slot(instance, c, normalized)?;
                         with alloc = self.alloc { canonical.0.insert(key, normalized) };
                         normalized
@@ -3290,7 +3342,7 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         from_coroutine: Option<BuiltLir>,
         dispatch: &StepDispatch,
         ctor_row: Option<u32>,
-        clone_row: Option<(crate::clone_shim::CloneShim, Option<bool>)>,
+        clone_row: Option<(ItemKey, crate::clone_shim::ClonePlan, usize)>,
         from_row: Option<crate::clone_shim::LanguageFrom>,
         fn_ptr_row: Option<crate::clone_shim::LanguageFnPtr>,
         done: Option<&Checked<'static>>,
@@ -3331,12 +3383,8 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
                     let report_row = program.fn_index(report_fn).ok_or(BuildError::NoAbi { item: report_fn })?;
                     blaze_build::build_test_report_shim(test_item, &program.sig(i), report_fn, &program.sig(report_row), &mut subst, world, g)
                 })
-            } else if let Some((s, copy)) = clone_row {
-                // A builtin clone: its bytes when `Self: Copy`, else each field's own `clone`.
-                match copy {
-                    Some(copy) => blaze_build::build_builtin_clone(s.clone, copy, &mut subst, world, g),
-                    None => Err(BuildError::Malformed { what: "a builtin `clone` built before its `Self: Copy` was asked" }),
-                }
+            } else if let Some((clone, plan, _)) = clone_row {
+                blaze_build::build_builtin_clone(clone, plan.bytes, &mut subst, world, g)
             } else if let Some(f) = from_row {
                 blaze_build::build_builtin_from(f.from, &mut subst, world, g)
             } else if let Some(fp) = fn_ptr_row {
@@ -3817,7 +3865,7 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         // A build that runs: each fn a static points at gets its slot (a stub's when the walk did
         // not reach it), before the getter's slot.
         let static_fns = match (self.image.as_ref(), self.survey.stubs.as_mut()) {
-            (Some(image), Some(stubs)) => static_fn_slots(image, &self.reached.keys, &self.foreign_static_fns, stubs, &mut self.bodies, self.alloc)?,
+            (Some(image), Some(stubs)) => static_fn_slots(image, &self.reached.by_key, &self.foreign_static_fns, stubs, &mut self.bodies)?,
             _ => global_slots(),
         };
         let (getter, ender) = self.emit_tls_helpers(main)?;
@@ -3910,13 +3958,7 @@ fn build_from<P: FrontEnd>(
             layouts: Layouts::new_in(alloc),
             query_cache: core::cell::RefCell::new(make_one::QueryCache::new_in(alloc)),
             coroutine_stash: Vec::new_in(g),
-            reached: Reached {
-                instances: Vec::with_capacity_in(fn_count, g),
-                tabled: Vec::with_capacity_in(fn_count, g),
-                keys: Vec::with_capacity_in(fn_count, g),
-                pre: Vec::new_in(g),
-                pre_taken: 0,
-            },
+            reached: Reached::new(fn_count, alloc),
             tables: Tables { refs: Vec::new_in(g), images: Vec::new_in(g) },
             builtins,
             bound,
@@ -3981,7 +4023,13 @@ fn build_from<P: FrontEnd>(
                 // step's refusal, never "not this shim".
                 let shim_refused = |error| RunError::Build { function: function.named(), error, range: None };
                 let clone_row = match function.body {
-                    None => state.clones.shim_of(instance, &state.ground).map_err(shim_refused)?.map(|s| (s, state.clones.copy_of(s))),
+                    None => match state.clones.shim_of(instance, &state.ground).map_err(shim_refused)? {
+                        Some(shim) => {
+                            let (plan, caller) = state.clones.plan_of(shim).map_err(shim_refused)?;
+                            Some((shim.clone, plan, caller))
+                        }
+                        None => None,
+                    },
                     Some(_) => None,
                 };
                 let from_row = match function.body {
@@ -4065,7 +4113,7 @@ fn build_from<P: FrontEnd>(
                 targets: Vec::with_capacity_in(built.refs.len(), g),
                 table_of: Vec::with_capacity_in(built.vtables.len(), g),
             };
-            let world_of = clone_row.and_then(|(s, _)| state.clones.caller_of(s)).unwrap_or(i);
+            let world_of = clone_row.map_or(i, |(_, _, caller)| caller);
             let may_ask = state.asked_rounds.0 != state.at || state.asked_rounds.1 < crate::front2::check::MOST_ROUNDS;
             let resolved = match state.resolve_step_callees(i, world_of, instance, &built.refs, may_ask, &mut step_out)? {
                 StepResolve::Done => state.resolve_step_vtables(i, instance.args, &built.vtables, may_ask, &mut step_out)?,
@@ -4116,26 +4164,16 @@ fn build_from<P: FrontEnd>(
 }
 
 /// Each fn instance `image` points at (its `ImageTarget::Fn` words), sorted by key, with its
-/// slot: the slot the walk built it in (`keys` by slot), else a slot of its own at the end of
+/// slot: the slot the walk built it in (`by_key`), else a slot of its own at the end of
 /// `bodies` holding a stub with [`RunError::StaticFn`] (the image names it by key alone, so the
 /// walk cannot build it: it stops the program only if called through the static).
 fn static_fn_slots(
     image: &StaticImage<Global>,
-    keys: &[Option<InstanceKey>],
+    by_key: &Map<InstanceKey, u32>,
     foreign_fns: &[(InstanceKey, Covariant<'_, CapString>)],
     stubs: &mut Stubs,
     bodies: &mut Vec<Body, Global>,
-    tmp: Alloc<'_>,
 ) -> Result<GlobalSlots<(InstanceKey, place::StaticFnPlace)>, RunError> {
-    let mut by_key = guard(with alloc = tmp { CapVec::with_capacity(keys.len()) }, tmp);
-    for (slot, key) in keys.iter().enumerate() {
-        if let Some(key) = key {
-            let slot = u32::try_from(slot).map_err(|_| RunError::TooManyInstances)?;
-            with alloc = tmp { by_key.0.push((*key, slot)) };
-        }
-    }
-    // The first slot of a key, as `Reached::slot` gives it.
-    by_key.0.sort_unstable();
     let mut out: GlobalSlots<(InstanceKey, place::StaticFnPlace)> = global_slots();
     for r in image.relocs.iter() {
         let ImageTarget::Fn(key) = r.target else { continue };
@@ -4143,10 +4181,9 @@ fn static_fn_slots(
         let dest = if let Some((_, sym)) = foreign_fns.binary_search_by_key(&key, |f| f.0).ok().and_then(|fi| foreign_fns.get(fi)) {
             place::StaticFnPlace::Symbol(sym.as_str().into())
         } else {
-            let first = by_key.0.partition_point(|entry| entry.0 < key);
-            let slot = match by_key.0.get(first) {
-                Some(&(found, slot)) if found == key => slot,
-                _ => {
+            let slot = match by_key.get(&key) {
+                Some(&slot) => slot,
+                None => {
                     let slot = bodies.len();
                     // The static whose bytes hold the word: the last whose first byte is at or before it.
                     let static_ = image.statics.iter().filter(|s| s.1 <= r.at).max_by_key(|s| s.1).map(|s| s.0);
