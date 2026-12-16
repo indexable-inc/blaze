@@ -322,10 +322,10 @@ impl ForwardDiffResult {
         for entry in self.tangent_inputs.iter() {
             let p_idx = usize::from(entry.primal_slot);
             let t_idx = usize::from(entry.tangent_slot);
-            if t_idx < total_slots
-                && let Some(&t_slice) = tangent_inputs.get(p_idx)
-            {
-                all_inputs[t_idx] = t_slice;
+            if t_idx < total_slots {
+                if let Some(&t_slice) = tangent_inputs.get(p_idx) {
+                    all_inputs[t_idx] = t_slice;
+                }
             }
         }
         for (aux, buf) in self.aux_inputs.iter().zip(aux_bufs.iter()) {
@@ -461,10 +461,9 @@ impl SymBuilder {
     /// Extracts `(scale_factor, base_node)` if `id` is `ElemOp::Scale(s)` applied to `base_node`,
     /// otherwise `(1.0, id)`.
     fn decompose_scale(&self, id: ComputeNodeId) -> (f32, ComputeNodeId) {
-        if let Some(node) = self.graph.node(id)
-            && let ComputeOp::Map {
-                inputs: [inner, _], arity: 1, kind: ElemOp::Scale(bits), ..
-            } = node.op
+        if let Some(ComputeOp::Map {
+            inputs: [inner, _], arity: 1, kind: ElemOp::Scale(bits), ..
+        }) = self.graph.node(id).map(|node| node.op)
         {
             return (f32::from_bits(bits), inner);
         }

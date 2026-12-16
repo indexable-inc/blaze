@@ -1084,6 +1084,9 @@ fn each_macro_fn_refusal_names_the_ask() {
     let odd = record(&mut b, "odd", body(8, 4, None, &[field(Some(n), int, 16)], &[])).unwrap();
     let alias = b.name("OddAlias").unwrap();
     b.typedef(alias, NsId::GLOBAL, odd, o).unwrap();
+    let array = b.ty(CType::Array { elem: int, len: Some(4), quals: Quals::NONE }).unwrap();
+    let alias = b.name("ArrayAlias").unwrap();
+    b.typedef(alias, NsId::GLOBAL, array, o).unwrap();
     let unit = Some(test_unit());
     let fault = |args: &'static str, unit: Option<UnitKey>| match render_error(&b, args, unit) {
         RenderError::MacroFn { index: 0, fault } => fault,
@@ -1094,6 +1097,7 @@ fn each_macro_fn_refusal_names_the_ask() {
     for args in [
         r#"mod m; header "api.h"; macro_fn PyArray_ISCONTIGUOUS(m: state) -> c_int;"#,
         r#"mod m; header "api.h"; macro_fn PyArray_ISCONTIGUOUS(m: OddAlias) -> c_int;"#,
+        r#"mod m; header "api.h"; macro_fn PyArray_ISCONTIGUOUS(m: ArrayAlias) -> c_int;"#,
     ] {
         assert_eq!(fault(args, unit), MacroFnFault::UnknownType { part: 0 });
     }
@@ -1272,12 +1276,12 @@ fn macro_fn_and_inline_bodies_parse_normalized() {
     assert!(r.inline_bodies);
     let names: StdVec<&str> = r.macro_fns.iter().map(|f| f.name).collect();
     assert_eq!(names, ["A", "B"]);
-    let a = r.params_of(&r.macro_fns[0]);
+    let a = r.params_of(&r.macro_fns[0]).unwrap();
     assert_eq!(a.len(), 2);
     assert_eq!((a[0].name, a[0].ty.name, a[0].ty.depth, a[0].ty.muts), ("p", "c_char", 2, 0b01));
     assert_eq!((a[1].name, a[1].ty.name, a[1].ty.depth), ("n", "npy_intp", 0));
     assert_eq!(r.macro_fns[0].result.map(|t| t.name), Some("c_long"));
-    let b = r.params_of(&r.macro_fns[1]);
+    let b = r.params_of(&r.macro_fns[1]).unwrap();
     assert_eq!((b.len(), b[0].name, r.macro_fns[1].result), (1, "x", None));
     assert!(!request(r#"mod m; header "a.h"; inline_bodies off;"#).inline_bodies);
     let e = parse_error(r#"mod m; header "a.h"; inline_bodies maybe;"#);
@@ -1601,4 +1605,317 @@ fn packed_bitfield_at_byte_one_keeps_its_integer_unit() {
     assert_has(&rust, "pub __bitfield_0: ::core::primitive::u32");
     assert_has(&rust, "((self.__bitfield_0 >> 0) & 0xffffffff)");
     assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn checked_views_reject_invalid_abi_and_scalar_rows() {
+    let mut abi = abi_row(&ABI);
+    abi.pointer_align = 3;
+    let b = DeclsBuilder::new(DeclsOpts { abi, alloc: heap() });
+    let bytes = encoded(&b);
+    assert!(matches!(DeclsView::open(bytes.as_slice()), Err(crate::ViewError::Invalid { table: Table::Abi, .. })));
+
+    for (kind, size, signed) in [(IntKind::UInt, 4, true), (IntKind::Char, 1, false), (IntKind::Int, 3, true)] {
+        let mut b = builder();
+        let ty = b.ty(CType::Int { kind, size, align: size.min(2), signed, quals: Quals::NONE }).unwrap();
+        variable(&mut b, "bad", ty, Linkage::External, VarInit::Absent).unwrap();
+        let bytes = encoded(&b);
+        assert!(matches!(DeclsView::open(bytes.as_slice()), Err(crate::ViewError::Invalid { table: Table::Types, .. })));
+    }
+}
+
+#[test]
+fn gnu_dollar_names_cannot_be_rust_identifiers() {
+    let mut b = builder();
+    let int = Types::new(false).int(&mut b).unwrap();
+    variable(&mut b, "name$ext", int, Linkage::External, VarInit::Absent).unwrap();
+    let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert!(!rust.contains("name$ext"));
+    assert_eq!(named_causes(&b, &findings), [("name$ext", Unexpressed::ReservedName)]);
+}
+
+#[test]
+fn forward_enum_cannot_carry_enumerators() {
+    let mut b = builder();
+    let int = Types::new(false).int(&mut b).unwrap();
+    let o = origin(&mut b, 0).unwrap();
+    let name = b.name("state").unwrap();
+    let e = b.declare_enum(Some(name), NsId::GLOBAL, o).unwrap();
+    let c = EnumConst { name: b.name("READY").unwrap(), value: 0, at: 0, len: 0 };
+    assert!(matches!(b.define_enum(e, int, &[c], false, false), Err(ModelError::BadEnum { .. })));
+    let ptr = ptr(&mut b, int).unwrap();
+    assert!(matches!(b.define_enum(e, ptr, &[c], true, false), Err(ModelError::BadEnum { .. })));
+    let too_large = EnumConst { value: u64::from(u32::MAX), ..c };
+    assert!(matches!(b.define_enum(e, int, &[too_large], true, false), Err(ModelError::BadEnum { .. })));
+    b.define_enum(e, int, &[c], true, false).unwrap();
+    b.enums[0].complete = 0;
+    let bytes = encoded(&b);
+    assert!(matches!(DeclsView::open(bytes.as_slice()), Err(crate::ViewError::Invalid { table: Table::Enums, .. })));
+}
+
+#[test]
+fn bitfield_width_must_fit_both_storage_and_declared_type() {
+    let mut b = builder();
+    let ch = Types::new(false).char(&mut b).unwrap();
+    let name = b.name("value").unwrap();
+    let bits = |width, offset_bits| Field {
+        bitfield: Some(Bitfield { width, unit: 0 }),
+        ..field(Some(name), ch, offset_bits)
+    };
+    for (tag, field) in [("named_zero", bits(0, 0)), ("outside", bits(2, u64::MAX))] {
+        assert!(matches!(record(&mut b, tag, body(4, 4, None, &[field], &[(0, 4)])), Err(ModelError::Bitfield { .. })));
+    }
+    record(&mut b, "wide", body(4, 4, None, &[bits(9, 0)], &[(0, 4)])).unwrap();
+    let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert!(!rust.contains("fn value("));
+    assert_eq!(named_causes(&b, &findings), [("wide", Unexpressed::Bitfield)]);
+}
+
+#[test]
+fn selecting_an_enum_reaches_its_underlying_typedef() {
+    let mut b = builder();
+    let uint = Types::new(false).uint(&mut b).unwrap();
+    let o = origin(&mut b, 0).unwrap();
+    let alias = b.name("word").unwrap();
+    let decl = b.typedef(alias, NsId::GLOBAL, uint, o).unwrap();
+    let ty = b.ty(CType::Typedef { decl, quals: Quals::NONE }).unwrap();
+    let name = b.name("mode").unwrap();
+    let e = b.declare_enum(Some(name), NsId::GLOBAL, o).unwrap();
+    b.define_enum(e, ty, &[], true, false).unwrap();
+    let (rust, findings) = rendered(&b, r#"mod m; header "api.h"; allow "mode";"#);
+    assert_has(&rust, "pub type word = ::core::ffi::c_uint;");
+    assert_has(&rust, "pub struct mode(pub word);");
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn array_limits_use_the_targets_pointer_width_and_call_rules() {
+    let mut abi = abi_row(&ABI);
+    abi.pointer_size = 4;
+    abi.pointer_align = 4;
+    let mut b = DeclsBuilder::new(DeclsOpts { abi, alloc: heap() });
+    let int = Types::new(false).int(&mut b).unwrap();
+    let huge = b.ty(CType::Array { elem: int, len: Some(1 << 29), quals: Quals::NONE }).unwrap();
+    variable(&mut b, "huge", huge, Linkage::External, VarInit::Absent).unwrap();
+    let flex = b.ty(CType::Array { elem: int, len: None, quals: Quals::NONE }).unwrap();
+    let f = func(&mut b, flex, &[]).unwrap();
+    function(&mut b, "invalid", f, &[], 0).unwrap();
+    let n = b.name("data").unwrap();
+    let count = b.name("count").unwrap();
+    let fields = [field(Some(count), int, 0), field(Some(n), flex, 32)];
+    let buf = record(&mut b, "buf", body(4, 4, None, &fields, &[])).unwrap();
+    let f = func(&mut b, buf, &[]).unwrap();
+    function(&mut b, "get_buf", f, &[], 0).unwrap();
+    let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert_has(&rust, "pub data: [::core::ffi::c_int; 0]");
+    assert_eq!(named_causes(&b, &findings), [
+        ("get_buf", Unexpressed::ByValueNotExact),
+        ("huge", Unexpressed::LayoutNotReproduced),
+        ("invalid", Unexpressed::NotAValue),
+    ]);
+}
+
+#[test]
+fn malformed_macro_values_do_not_generate_invalid_reads_or_floats() {
+    let mut b = builder();
+    let int = Types::new(false).int(&mut b).unwrap();
+    let ty = ptr(&mut b, int).unwrap();
+    let array = b.ty(CType::Array { elem: ty, len: Some(1), quals: Quals::NONE }).unwrap();
+    let table = variable(&mut b, "entries", array, Linkage::External, VarInit::Absent).unwrap();
+    let o = origin(&mut b, 0).unwrap();
+    let slot = b.name("past_end").unwrap();
+    b.constant(slot, MacroValue::Slot { table, index: 1, ty, deref: false }, o).unwrap();
+    let float = b.name("wrong_type").unwrap();
+    b.constant(float, MacroValue::Float { value: 1.0, ty: int }, o).unwrap();
+    let (_, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert_eq!(named_causes(&b, &findings), [
+        ("past_end", Unexpressed::MacroNotConstant),
+        ("wrong_type", Unexpressed::MacroNotConstant),
+    ]);
+}
+
+#[test]
+fn a_slot_cast_can_be_the_only_reference_to_an_anonymous_record() {
+    let mut b = builder();
+    let mut t = Types::new(false);
+    let void = t.void(&mut b).unwrap();
+    let entry = ptr(&mut b, void).unwrap();
+    let entries = ptr(&mut b, entry).unwrap();
+    let table = variable(&mut b, "entries", entries, Linkage::External, VarInit::Absent).unwrap();
+    let o = origin(&mut b, 0).unwrap();
+    let anon = b.declare_record(RecordKind::Struct, None, NsId::GLOBAL, o).unwrap();
+    let int = t.int(&mut b).unwrap();
+    let x = b.name("x").unwrap();
+    b.define_record(anon, body(4, 4, None, &[field(Some(x), int, 0)], &[])).unwrap();
+    let row = b.ty(CType::Record { record: anon, quals: Quals::NONE }).unwrap();
+    let ty = ptr(&mut b, row).unwrap();
+    let slot = b.name("first").unwrap();
+    b.constant(slot, MacroValue::Slot { table, index: 0, ty, deref: false }, o).unwrap();
+    let (rust, findings) = rendered(&b, r#"mod m; header "api.h";"#);
+    assert_has(&rust, "pub struct __anon_0 {\n    pub x: ::core::ffi::c_int,");
+    assert_has(&rust, "pub unsafe fn first() -> *mut __anon_0");
+    assert!(findings.is_empty(), "{findings:?}");
+}
+
+#[test]
+fn checked_view_rejects_function_rows_without_a_matching_signature() {
+    let mut b = builder();
+    let int = Types::new(false).int(&mut b).unwrap();
+    let ty = func(&mut b, int, &[int]).unwrap();
+    function(&mut b, "f", ty, &["x"], 0).unwrap();
+    b.fns[0].params_len = 0;
+    let bytes = encoded(&b);
+    assert!(matches!(DeclsView::open(bytes.as_slice()), Err(crate::ViewError::Invalid { table: Table::Fns, .. })));
+}
+
+#[test]
+fn c_data_models_validate_layout_and_integer_families() {
+    use crate::CDataModel;
+    let win = CAbi { long: ABI.int, int128: None, ..ABI };
+    let ilp32 = CAbi { pointer: sc(4, 4), long_double: sc(12, 4), ..win };
+    assert_eq!(ABI.data_model(), Some(CDataModel::Lp64));
+    assert_eq!(ABI.biggest_alignment(), 16);
+    assert_eq!(win.data_model(), Some(CDataModel::Llp64));
+    assert_eq!(ilp32.data_model(), Some(CDataModel::Ilp32));
+    assert_eq!(win.integer(IntKind::ULong), Some(ABI.int));
+    assert_eq!(win.integer(IntKind::Int128), None);
+    assert_eq!(ABI.integer(IntKind::UInt128), ABI.int128);
+    assert_eq!(ABI.integer(IntKind::Char), Some(sc(1, 1)));
+    for invalid in [
+        CAbi { long: sc(8, 3), ..ABI },
+        CAbi { long_double: sc(12, 8), ..ABI },
+        CAbi { int128: Some(sc(8, 8)), ..ABI },
+        CAbi { max_align: 0, ..ABI },
+        CAbi { pointer: sc(0, 0), ..ABI },
+    ] {
+        assert!(!invalid.is_valid());
+        assert_eq!(invalid.data_model(), None);
+    }
+}
+
+#[test]
+fn import_rejects_foreign_scalar_before_record_publication() {
+    let req = request(r#"mod api; header "api.h";"#);
+    for ty in [
+        CType::Int { kind: IntKind::Long, size: 4, align: 4, signed: true, quals: Quals::NONE },
+        CType::Int { kind: IntKind::Char, size: 1, align: 1, signed: false, quals: Quals::NONE },
+        CType::Float { kind: crate::FloatKind::LongDouble, size: 16, align: 16, quals: Quals::NONE },
+        CType::Bool { size: 1, align: 2, quals: Quals::NONE },
+    ] {
+        let front = ModelFrontEnd::new(&[], |b| {
+            b.ty(ty)?;
+            Ok(())
+        }, heap());
+        let mut machine = crate::Import::new(ImportOpts {
+            front, request: &req, target: TARGET, dialect: CDialect::C17,
+            toolchain: ContentId([0; 32]), now: 0, alloc: heap(),
+        }).unwrap();
+        let result = machine.step(1, crate::ImportEvent::Present { text: b"" });
+        assert!(matches!(result, Err(ImportError::Model(ModelError::TargetMismatch { ty: Some(TypeId(0)) }))));
+        assert_eq!(machine.state(), crate::ImportState::Failed);
+        assert!(machine.next_effect().is_none());
+    }
+}
+
+#[test]
+fn malformed_macro_parameters_are_refused_before_slicing_or_shifting() {
+    assert_eq!(parse_error(r#"mod m; header "a.h"; define defined;"#).fault, GrammarFault::Name);
+    let mut req = request(r#"mod m; header "a.h"; macro_fn PyArray_ISCONTIGUOUS(x: c_int);"#);
+    let mut b = builder();
+    macro_fn_model(&mut b).unwrap();
+    let bytes = encoded(&b);
+    let import = ImportKey(ContentId([0; 32]));
+    let valid = RenderKey::of(import, &req, None);
+    req.macro_fns[0].params_start = u32::MAX;
+    assert_ne!(valid, RenderKey::of(import, &req, None));
+    let result = with alloc = heap() { render(bytes.as_slice(), &req, Some(test_unit())) };
+    assert!(matches!(result, Err(RenderError::MacroFn { fault: MacroFnFault::InvalidParameters, .. })));
+    req.macro_fns[0].params_start = 0;
+    req.macro_params[0].ty.depth = 9;
+    let result = with alloc = heap() { render(bytes.as_slice(), &req, Some(test_unit())) };
+    assert!(matches!(result, Err(RenderError::MacroFn { fault: MacroFnFault::UnknownType { part: 0 }, .. })));
+}
+
+#[test]
+fn empty_searches_yield_and_reading_requires_an_effect() {
+    use crate::{CFrontEnd, FrontEffect, FrontError, FrontInput, FrontState, Import, ImportEvent, ImportState, SearchList};
+    struct Empty<'a> {
+        dirs: SearchList<'a>,
+        name: Option<RelPath<'static>>,
+        replies: usize,
+    }
+    impl<'a> CFrontEnd<'a> for Empty<'_> {
+        fn step(&mut self, _: u64, input: FrontInput<'_>) -> Result<(), FrontError> {
+            match input {
+                FrontInput::Begin { .. } => {}
+                FrontInput::Missing => self.replies += 1,
+                FrontInput::Tick | FrontInput::File { .. } => panic!("expected Missing"),
+            }
+            Ok(())
+        }
+
+        fn next_effect(&self) -> Option<FrontEffect<'_>> {
+            Some(FrontEffect::Read { name: self.name?, search: self.dirs.as_search() })
+        }
+
+        fn next_deadline(&self) -> Option<u64> { None }
+
+        fn state(&self) -> FrontState {
+            if self.replies == 2 { FrontState::Done } else { FrontState::Reading }
+        }
+
+        fn finish(self) -> Result<DeclsBuilder<'a>, FrontError> {
+            Ok(DeclsBuilder::new(DeclsOpts { abi: abi_row(&ABI), alloc: heap() }))
+        }
+    }
+    let req = request(r#"mod m; header "a.h";"#);
+    let opts = |name| ImportOpts {
+        front: Empty { dirs: SearchList::new(heap()), name, replies: 0 },
+        request: &req, target: TARGET, dialect: CDialect::C11,
+        toolchain: ContentId([0; 32]), now: 0, alloc: heap(),
+    };
+    assert!(matches!(Import::new(opts(None)), Err(ImportError::Front {
+        fault: FrontFault::OutOfState { state: FrontState::Reading }, ..
+    })));
+    let mut machine = Import::new(opts(Some(RelPath::new("a.h").unwrap()))).unwrap();
+    assert_eq!(machine.state(), ImportState::Waiting);
+    machine.step(1, ImportEvent::Tick).unwrap();
+    assert_eq!(machine.state(), ImportState::Waiting);
+    machine.step(2, ImportEvent::Tick).unwrap();
+    assert_eq!(machine.state(), ImportState::Done);
+    assert_eq!(machine.finish().unwrap().reads.iter().count(), 0);
+}
+
+#[test]
+fn differential_includes_item_relative_field_spans() {
+    let make = |at| {
+        let mut b = builder();
+        let ty = Types::new(false).int(&mut b).unwrap();
+        let x = Field { at, len: 1, ..field(Some(b.name("x").unwrap()), ty, 0) };
+        record(&mut b, "point", body(4, 4, None, &[x], &[])).unwrap();
+        encoded(&b)
+    };
+    let (a, b) = (make(1), make(2));
+    let a = DeclsView::open(a.as_slice()).unwrap();
+    let b = DeclsView::open(b.as_slice()).unwrap();
+    let diff = first_difference(&a, &b, NoPlant).unwrap();
+    assert_eq!(diff.column, Column::Position);
+    assert_eq!(diff.part, Some(Part { index: 0, name: Some("x") }));
+}
+
+#[test]
+fn model_front_answers_must_match_the_pending_search() {
+    use crate::{CFrontEnd, FileNo, FrontInput, FrontState};
+    let req = request(r#"mod m; header "api.h";"#);
+    for (file, path) in [(FileNo(1), "api.h"), (FileNo(0), "other.h")] {
+        let mut model = ModelFrontEnd::new(&[], rocksdb, heap());
+        model.step(0, FrontInput::Begin { request: &req, target: TARGET, dialect: CDialect::C11 }).unwrap();
+        let result = model.step(1, FrontInput::File { file, place: place(Root::Package, path), text: b"" });
+        assert_eq!(result.unwrap_err().fault, FrontFault::UnexpectedFile { file });
+        assert_eq!(model.state(), FrontState::Failed);
+    }
+    let mut model = ModelFrontEnd::new(&INCLUDES, rocksdb, heap());
+    model.step(0, FrontInput::Begin { request: &req, target: TARGET, dialect: CDialect::C11 }).unwrap();
+    model.step(1, FrontInput::File { file: FileNo(0), place: place(Root::Package, "api.h"), text: b"" }).unwrap();
+    assert_eq!(model.step(2, FrontInput::Missing).unwrap_err().file, Some(FileNo(0)));
 }

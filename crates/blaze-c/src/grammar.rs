@@ -279,10 +279,11 @@ impl<'r> Request<'r> {
         }
     }
 
-    /// The parameters of `f`, one of this request's `macro_fns`.
-    pub fn params_of(&self, f: &MacroFn<'r>) -> &[MacroParam<'r>] {
+    /// The parameters of `f`, or None for an out-of-range request assembled by hand.
+    pub fn params_of(&self, f: &MacroFn<'r>) -> Option<&[MacroParam<'r>]> {
         let start = crate::at(f.params_start);
-        &self.macro_params[start..start + crate::at(f.params_len)]
+        let end = f.params_start.checked_add(f.params_len)?;
+        self.macro_params.as_slice().get(start..crate::at(end))
     }
 }
 
@@ -467,7 +468,7 @@ pub fn parse<'r>(toks: &[Tok<'r>], end: u32) -> Result<Request<'r>, GrammarError
             }
             Arg::Define => {
                 let (name, tok) = c.ident(arg)?;
-                if !is_c_identifier(name) {
+                if !is_c_identifier(name) || name == "defined" {
                     return Err(c.error(Some(arg), Some(tok), GrammarFault::Name));
                 }
                 let value = match c.peek() {

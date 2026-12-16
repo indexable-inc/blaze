@@ -23,8 +23,7 @@ impl<const N: usize> StackWriter<N> {
 
     #[inline]
     pub fn as_str(&self) -> &str {
-        // SAFETY: `write_str` only copies valid UTF-8 slices into `self.buf[..self.len]`.
-        unsafe { core::str::from_utf8_unchecked(&self.buf[..self.len]) }
+        core::str::from_utf8(&self.buf[..self.len]).expect("StackWriter appends complete UTF-8 strings")
     }
 
     #[inline]
@@ -53,7 +52,7 @@ impl<const N: usize> Default for StackWriter<N> {
 impl<const N: usize> Write for StackWriter<N> {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         let bytes = s.as_bytes();
-        if self.len + bytes.len() > N {
+        if bytes.len() > N - self.len {
             return Err(fmt::Error);
         }
         self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
@@ -258,6 +257,7 @@ pub enum IrStmt<'a> {
         elem_ty: IrTy,
         len: u32,
     },
+    /// Synchronize the workgroup and make shared and storage writes visible to its lanes.
     WorkgroupBarrier,
     Break,
     Continue,
@@ -653,14 +653,15 @@ fn write_indent(out: &mut dyn Write, depth: usize) -> fmt::Result {
     Ok(())
 }
 
-#[derive(Copy, Clone)]
-enum ShaderLang {
+/// Target language shared by shader and derivative emission.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ShaderLang {
     Msl,
     Wgsl,
 }
 
 impl ShaderLang {
-    fn write_expr(self, out: &mut dyn Write, desc: Option<&EntryDesc>, expr: &IrExpr<'_>) -> fmt::Result {
+    pub(crate) fn write_expr(self, out: &mut dyn Write, desc: Option<&EntryDesc>, expr: &IrExpr<'_>) -> fmt::Result {
         match self {
             Self::Msl => write_msl_expr(out, desc, expr),
             Self::Wgsl => write_wgsl_expr(out, expr),
@@ -668,7 +669,7 @@ impl ShaderLang {
     }
 }
 
-fn write_stmt(
+pub(crate) fn write_stmt(
     lang: ShaderLang,
     out: &mut dyn Write,
     desc: Option<&EntryDesc>,
@@ -767,8 +768,12 @@ fn write_stmt(
             ShaderLang::Wgsl => Ok(()),
         },
         IrStmt::WorkgroupBarrier => match lang {
-            ShaderLang::Msl => writeln!(out, "threadgroup_barrier(mem_flags::mem_threadgroup);"),
-            ShaderLang::Wgsl => writeln!(out, "workgroupBarrier();"),
+            ShaderLang::Msl => writeln!(out, "threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"),
+            ShaderLang::Wgsl => {
+                writeln!(out, "workgroupBarrier();")?;
+                write_indent(out, depth)?;
+                writeln!(out, "storageBarrier();")
+            }
         },
         IrStmt::Break => writeln!(out, "break;"),
         IrStmt::Continue => writeln!(out, "continue;"),
@@ -790,7 +795,7 @@ fn write_stmt(
 }
 
 fn write_f32_lit(out: &mut dyn Write, lang: ShaderLang, v: f32) -> fmt::Result {
-    if !v.is_finite() {
+    if !v.is_finite() || v.to_bits() == 0x8000_0000 {
         let cast = match lang {
             ShaderLang::Msl => msl_builtin_name("asfloat"),
             ShaderLang::Wgsl => wgsl_builtin_name("asfloat"),

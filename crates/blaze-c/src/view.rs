@@ -6,7 +6,7 @@ use blaze_format_core::{FormatError, open_as};
 
 use crate::canon::{DeclsRoot, decls_schema};
 use crate::model::{
-    AbiRow, BaseRow, ConstRow, Conv, DeclKind, EnumRow, FieldRow, FloatKind, FnRow, HeaderRow, IntKind, Linkage,
+    AbiRow, BaseRow, ConstRow, Conv, DeclKind, EnumRow, FieldRow, FloatKind, FnRow, HeaderRow, Linkage,
     MacroRow, MethodKind, NamespaceRow, RecordKind, RecordRow, Relocation, TypeRow, TypedefRow, Unexpressed,
     UnexpressedRow, UnitRow, ValueCategory, VarRow, init, is_c_identifier, tag, value,
 };
@@ -147,6 +147,10 @@ impl<'b> DeclsView<'b> {
 
     fn check(&self) -> Result<(), ViewError> {
         let bad = |table, row: usize, what| ViewError::Invalid { table, row: narrow(row).unwrap_or(NONE), what };
+        let pointer = crate::Scalar { size: self.abi.pointer_size, align: self.abi.pointer_align };
+        if !pointer.is_valid() || self.abi.little_endian > 1 || self.abi.char_signed > 1 {
+            return Err(bad(Table::Abi, 0, "invalid pointer layout, byte order or char sign"));
+        }
         // Names: ends rising, inside the bytes, each a C identifier, sorted and each once.
         let mut start = 0usize;
         let mut last: Option<&[u8]> = None;
@@ -192,9 +196,9 @@ impl<'b> DeclsView<'b> {
             let earlier = |t: u32| at(t) < k;
             let ok = match row.kind {
                 tag::VOID => true,
-                tag::BOOL => row.a != 0 && row.b.is_power_of_two(),
-                tag::INT => row.a != 0 && row.b.is_power_of_two() && IntKind::from_byte(row.extra).is_some(),
-                tag::FLOAT => row.a != 0 && row.b.is_power_of_two() && FloatKind::from_byte(row.extra).is_some(),
+                tag::BOOL => row.scalar().is_some(),
+                tag::INT => row.scalar().is_some() && row.integer_kind(self.abi.char_signed == 1).is_some(),
+                tag::FLOAT => row.scalar().is_some() && FloatKind::from_byte(row.extra).is_some(),
                 tag::POINTER | tag::VA_LIST => earlier(row.a),
                 tag::REFERENCE => earlier(row.a) && ValueCategory::from_byte(row.extra).is_some(),
                 tag::ARRAY => earlier(row.a),
@@ -218,7 +222,7 @@ impl<'b> DeclsView<'b> {
             let fields = range(row.fields_start, row.fields_len, self.fields.len());
             let units = range(row.units_start, row.units_len, self.units.len());
             let bases = range(row.bases_start, row.bases_len, self.bases.len());
-            let (Some(fields), Some(_), Some(bases)) = (fields, units, bases) else {
+            let (Some(fields), Some(units), Some(bases)) = (fields, units, bases) else {
                 return Err(bad(Table::Records, k, "fields, units or bases out of range"));
             };
             if !opt_name(row.name)
@@ -230,10 +234,17 @@ impl<'b> DeclsView<'b> {
             {
                 return Err(bad(Table::Records, k, "a name, namespace, header or byte out of range"));
             }
+            for j in units.clone() {
+                let unit = self.units[j];
+                if u64::from(unit.offset) + u64::from(unit.size) > row.size {
+                    return Err(bad(Table::Units, j, "a storage unit past the record"));
+                }
+            }
             for (j, field) in self.fields[fields.clone()].iter().enumerate() {
                 let unit_ok = match field.bitfield {
                     0 => field.unit == NONE && field.width == 0,
-                    1 => field.unit >= row.units_start && field.unit - row.units_start < row.units_len,
+                    1 => units.contains(&at(field.unit))
+                        && self.units[at(field.unit)].contains(field.offset_bits, field.width, field.name != NONE),
                     _ => false,
                 };
                 if !opt_name(field.name) || !ty(field.ty) || !unit_ok {
@@ -250,11 +261,20 @@ impl<'b> DeclsView<'b> {
             let Some(consts) = range(row.consts_start, row.consts_len, self.consts.len()) else {
                 return Err(bad(Table::Enums, k, "constants out of range"));
             };
-            if !opt_name(row.name) || !ns(row.ns) || !header(row.header) || !(row.underlying == NONE || ty(row.underlying)) {
+            if !opt_name(row.name) || !ns(row.ns) || !header(row.header)
+                || !(row.underlying == NONE || ty(row.underlying))
+                || row.complete > 1 || row.scoped > 1
+                || (row.complete == 1 && row.underlying == NONE)
+                || (row.complete == 0 && row.consts_len != 0)
+            {
                 return Err(bad(Table::Enums, k, "a name, namespace, header or type out of range"));
             }
-            if self.consts[consts].iter().any(|c| !name(c.name)) {
-                return Err(bad(Table::Enums, k, "a constant's name out of range"));
+            if row.underlying != NONE {
+                let base = TypeRow::resolved(self.types, self.typedefs, crate::TypeId(row.underlying))
+                    .map_err(|_| bad(Table::Enums, k, "invalid enum base typedef"))?;
+                if base.kind != tag::INT || self.consts[consts].iter().any(|c| !name(c.name) || !base.fits_enumerator(c.value)) {
+                    return Err(bad(Table::Enums, k, "invalid enum base, constant name or value"));
+                }
             }
         }
         for (k, row) in self.fns.iter().enumerate() {
@@ -263,7 +283,9 @@ impl<'b> DeclsView<'b> {
                 && name(row.name)
                 && name(row.symbol)
                 && ns(row.ns)
-                && ty(row.ty)
+                && self.types.get(at(row.ty)).is_some_and(|t| {
+                    t.kind == tag::UNEXPRESSIBLE || (t.kind == tag::FUNCTION && t.c == row.params_len)
+                })
                 && header(row.header)
                 && (row.owner == NONE || at(row.owner) < self.records.len())
                 && MethodKind::from_byte(row.method).is_some()

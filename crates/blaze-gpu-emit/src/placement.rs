@@ -289,30 +289,28 @@ pub fn choose_placement_3way(
 ) -> Placement3WayDecision {
     let mut host_caps = [HwKernelCap::Sme2Gemm; 4];
     let mut cap_len = 0usize;
-    if cpu.unified_memory
-        && cpu.peak_gflops >= 256
-        && let Some(slot) = host_caps.get_mut(cap_len)
-    {
-        *slot = HwKernelCap::Sme2Gemm;
-        cap_len += 1;
+    if cpu.unified_memory && cpu.peak_gflops >= 256 {
+        if let Some(slot) = host_caps.get_mut(cap_len) {
+            *slot = HwKernelCap::Sme2Gemm;
+            cap_len += 1;
+        }
     }
     if gpu.unified_memory && gpu.peak_gflops >= 10_000 {
         if let Some(slot) = host_caps.get_mut(cap_len) {
             *slot = HwKernelCap::Metal4CoopMatmul;
             cap_len += 1;
         }
-    } else if !gpu.unified_memory
-        && gpu.peak_gflops >= 20_000
-        && let Some(slot) = host_caps.get_mut(cap_len)
-    {
-        *slot = HwKernelCap::PtxTcgen05;
-        cap_len += 1;
+    } else if !gpu.unified_memory && gpu.peak_gflops >= 20_000 {
+        if let Some(slot) = host_caps.get_mut(cap_len) {
+            *slot = HwKernelCap::PtxTcgen05;
+            cap_len += 1;
+        }
     }
-    if npu.peak_fp16_gflops >= 10_000
-        && let Some(slot) = host_caps.get_mut(cap_len)
-    {
-        *slot = HwKernelCap::AneMil;
-        cap_len += 1;
+    if npu.peak_fp16_gflops >= 10_000 {
+        if let Some(slot) = host_caps.get_mut(cap_len) {
+            *slot = HwKernelCap::AneMil;
+            cap_len += 1;
+        }
     }
 
     let caps_slice = host_caps.get(..cap_len).unwrap_or(&[]);
@@ -383,10 +381,10 @@ pub fn choose_placement_3way_with_caps(
             if gpu_est_ns < best.1 {
                 best = (Placement::Gpu, gpu_est_ns);
             }
-            if let Some(npu_ns) = npu_est_ns
-                && npu_ns < best.1
-            {
-                best = (Placement::Npu, npu_ns);
+            if let Some(npu_ns) = npu_est_ns {
+                if npu_ns < best.1 {
+                    best = (Placement::Npu, npu_ns);
+                }
             }
             best.0
         }
@@ -410,10 +408,10 @@ pub fn choose_placement_3way_with_caps(
             if (gpu_energy_nj, gpu_est_ns) < (best.1, best.2) {
                 best = (Placement::Gpu, gpu_energy_nj, gpu_est_ns);
             }
-            if let (Some(npu_nj), Some(npu_ns)) = (npu_energy_nj, npu_est_ns)
-                && (npu_nj, npu_ns) < (best.1, best.2)
-            {
-                best = (Placement::Npu, npu_nj, npu_ns);
+            if let (Some(npu_nj), Some(npu_ns)) = (npu_energy_nj, npu_est_ns) {
+                if (npu_nj, npu_ns) < (best.1, best.2) {
+                    best = (Placement::Npu, npu_nj, npu_ns);
+                }
             }
             best.0
         }

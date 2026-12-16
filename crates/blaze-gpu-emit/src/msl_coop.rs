@@ -306,7 +306,7 @@ fn emit_coop_matmul2d_decl(
     push_u32(out, stage.n);
     out.push_str(", ");
     if stage.k == 0 {
-        out.push_str("mpp::tensor_ops::dynamic_length_v");
+        out.push_str("mpp::tensor_ops::dynamic_length_v<int>");
     } else {
         push_u32(out, stage.k);
     }
@@ -331,6 +331,57 @@ fn emit_coop_matmul2d_decl(
     out.push_str(";\n");
 }
 
+// A lane can hold elements from multiple rows. The row tensor maps each
+// score iterator to the matching reduction result, including partial tiles.
+pub(crate) fn emit_row_softmax(
+    out: &mut String,
+    air_stage: Option<u32>,
+    acc_ty: &str,
+    scale_bits: Option<u32>,
+) using alloc: Alloc<'_> {
+    let stage = air_stage.unwrap_or(0);
+    out.push_str("    {\n        using namespace mpp::tensor_ops;\n        auto& scores = _bz_ct_");
+    push_u32(out, stage);
+    out.push_str(";\n        using Elem = ");
+    out.push_str(acc_ty);
+    out.push_str(";\n        auto rows = _bz_mm_");
+    push_u32(out, stage);
+    out.push_str(".get_row_reduction_destination_cooperative_tensor<");
+    match air_stage {
+        None => out.push_str("decltype(t_a), decltype(t_b)"),
+        Some(0) => out.push_str("decltype(t_lhs), decltype(t_rhs_0)"),
+        Some(idx) => {
+            out.push_str("decltype(_bz_ct_left_");
+            push_u32(out, idx);
+            out.push_str("), decltype(t_rhs_");
+            push_u32(out, idx);
+            out.push(')');
+        }
+    }
+    out.push_str(", Elem>();\n        if (!is_iterator_compatible(scores, rows)) { return; }\n        const float scale = _bz_scale");
+    if let Some(bits) = scale_bits {
+        out.push_str(" * as_type<float>(");
+        push_u32(out, bits);
+        out.push_str("u)");
+    }
+    out.push_str(";
+        for (auto it = scores.begin(); it != scores.end(); ++it) {
+            *it = Elem(float(*it) * scale);
+        }
+        reduce_rows(scores, rows, reduction_operation::max, reduction_operation_identity<Elem>::max_identity);
+        for (auto it = scores.begin(); it != scores.end(); ++it) {
+            auto row = rows.map_iterator(it);
+            *it = Elem(metal::exp(float(*it) - float(*row)));
+        }
+        reduce_rows(scores, rows, reduction_operation::sum, reduction_operation_identity<Elem>::sum_identity);
+        for (auto it = scores.begin(); it != scores.end(); ++it) {
+            auto row = rows.map_iterator(it);
+            *it = Elem(float(*it) / float(*row));
+        }
+    }
+");
+}
+
 fn emit_coop_bridge_in_registers(
     out: &mut String,
     ct_name: &str,
@@ -351,39 +402,7 @@ fn emit_coop_bridge_in_registers(
             out.push_str("(0));\n  }\n");
         }
         MslCoopBridgeOp::ScaleSoftmax { scale_bits } => {
-            out.push_str("  float _bz_local_max = -INFINITY;\n  for (int _bz_i = 0; _bz_i < ");
-            out.push_str(ct_name);
-            out.push_str(".get_capacity(); ++_bz_i) {\n    float _bz_s = float(");
-            out.push_str(ct_name);
-            out.push_str("[_bz_i]) * ");
-            if let Some(bits) = scale_bits {
-                out.push_str("(_bz_scale * as_type<float>(");
-                push_u32(out, bits);
-                out.push_str("u))");
-            } else {
-                out.push_str("_bz_scale");
-            }
-            out.push_str(";\n    ");
-            out.push_str(ct_name);
-            out.push_str("[_bz_i] = ");
-            out.push_str(acc_ty.msl_name());
-            out.push_str("(_bz_s);\n    _bz_local_max = max(_bz_local_max, _bz_s);\n  }\n  float _bz_row_max = simd_max(_bz_local_max);\n  float _bz_local_sum = 0.0f;\n  for (int _bz_i = 0; _bz_i < ");
-            out.push_str(ct_name);
-            out.push_str(".get_capacity(); ++_bz_i) {\n    float _bz_e = exp(float(");
-            out.push_str(ct_name);
-            out.push_str("[_bz_i]) - _bz_row_max);\n    ");
-            out.push_str(ct_name);
-            out.push_str("[_bz_i] = ");
-            out.push_str(acc_ty.msl_name());
-            out.push_str("(_bz_e);\n    _bz_local_sum += _bz_e;\n  }\n  float _bz_inv_sum = 1.0f / simd_sum(_bz_local_sum);\n  for (int _bz_i = 0; _bz_i < ");
-            out.push_str(ct_name);
-            out.push_str(".get_capacity(); ++_bz_i) {\n    ");
-            out.push_str(ct_name);
-            out.push_str("[_bz_i] = ");
-            out.push_str(acc_ty.msl_name());
-            out.push_str("(float(");
-            out.push_str(ct_name);
-            out.push_str("[_bz_i]) * _bz_inv_sum);\n  }\n");
+            emit_row_softmax(out, None, acc_ty.msl_name(), scale_bits);
         }
     }
 }
@@ -414,12 +433,46 @@ pub fn emit_msl41_coop_matmul_chain(
             what: "cooperative matmul requires simdgroups >= 1",
         });
     }
-    if spec.first.m == 0 || spec.first.n == 0 {
+    for stage in core::iter::once(spec.first).chain(spec.chained) {
+        use MslCoopElemTy::{BF16, F16, F32, I8, I32};
+        if stage.m == 0 || stage.n == 0
+            || [stage.m, stage.n, stage.k].into_iter().any(|d| i32::try_from(d).is_err())
+        {
+            return Err(MslCoopError::InvalidSpec {
+                what: "matmul2d dimensions must fit Metal int and M and N must be non-zero",
+            });
+        }
+        // MPPTensorOpsMatMul2d.h admits i32 only for an i8 dot product.
+        let pair = (stage.left_ty, stage.right_ty);
+        let supported = match stage.acc_ty {
+            I8 => false,
+            I32 => pair == (I8, I8),
+            F32 => !matches!(pair, (I32, _) | (_, I32) | (I8, I8)),
+            F16 | BF16 => {
+                !matches!(pair, (I32 | F32, _) | (_, I32 | F32))
+                    && (stage.left_ty == stage.acc_ty || stage.right_ty == stage.acc_ty)
+            }
+        };
+        if !supported {
+            return Err(MslCoopError::InvalidSpec {
+                what: "unsupported matmul2d operand and accumulator types",
+            });
+        }
+    }
+    if matches!(spec.bridge, MslCoopBridgeOp::ScaleSoftmax { .. })
+        && (spec.version != MslVersion::V4_1 || spec.simdgroups != 1
+            || matches!(spec.first.acc_ty, MslCoopElemTy::I8 | MslCoopElemTy::I32))
+    {
         return Err(MslCoopError::InvalidSpec {
-            what: "matmul2d stage M and N tile dimensions must be non-zero",
+            what: "row softmax requires Metal 4.1, one SIMD-group and floating-point scores",
         });
     }
     if let Some(second) = spec.chained {
+        if spec.first.mode == MslCoopMatmulMode::MultiplyAccumulate {
+            return Err(MslCoopError::InvalidSpec {
+                what: "intermediate multiply-accumulate requires an initial accumulator binding",
+            });
+        }
         if !spec.version.supports_direct_coop_chaining() {
             return Err(MslCoopError::InvalidSpec {
                 what: "Metal 4.1 (MslVersion::V4_1) required for direct cooperative_tensor chaining (get_left_input_cooperative_tensor)",
@@ -430,9 +483,9 @@ pub fn emit_msl41_coop_matmul_chain(
                 what: "direct cooperative_tensor chaining requires execution_simdgroup (simdgroups == 1)",
             });
         }
-        if second.m == 0 || second.n == 0 {
+        if second.transpose_left || second.left_ty != spec.first.acc_ty {
             return Err(MslCoopError::InvalidSpec {
-                what: "chained matmul2d stage M and N tile dimensions must be non-zero",
+                what: "cooperative left input requires the producer's element type without transposition",
             });
         }
         if second.m != spec.first.m {
@@ -440,9 +493,9 @@ pub fn emit_msl41_coop_matmul_chain(
                 what: "chained matmul2d M tile must match producer M tile",
             });
         }
-        if second.k != 0 && second.k != spec.first.n {
+        if second.k != spec.first.n || i32::try_from(second.k) == Ok(i32::MAX) {
             return Err(MslCoopError::InvalidSpec {
-                what: "chained matmul2d K tile must match producer N tile (or 0 for dynamic_length_v)",
+                what: "chained matmul2d K tile must be static and match producer N tile",
             });
         }
     }
@@ -499,7 +552,11 @@ pub fn emit_msl41_coop_matmul_chain(
         "  auto _bz_ct_0 = _bz_mm_0.get_destination_cooperative_tensor<decltype(t_a), decltype(t_b), ",
     );
     out.push_str(spec.first.acc_ty.msl_name());
-    out.push_str(">();\n  _bz_mm_0.run(t_a, t_b, _bz_ct_0);\n");
+    out.push_str(">();\n");
+    if spec.first.mode == MslCoopMatmulMode::MultiplyAccumulate {
+        out.push_str("  _bz_ct_0.load(t_out);\n");
+    }
+    out.push_str("  _bz_mm_0.run(t_a, t_b, _bz_ct_0);\n");
 
     // Optional register-resident bridge (e.g. `QK^T -> softmax` or ReLU) with zero threadgroup spills.
     emit_coop_bridge_in_registers(&mut out, "_bz_ct_0", spec.first.acc_ty, spec.bridge);
@@ -526,6 +583,9 @@ pub fn emit_msl41_coop_matmul_chain(
         );
         out.push_str(second.acc_ty.msl_name());
         out.push_str(">();\n");
+        if second.mode == MslCoopMatmulMode::MultiplyAccumulate {
+            out.push_str("    _bz_ct_1.load(t_out);\n");
+        }
         out.push_str("    _bz_mm_1.run(_bz_ct_left_1, t_v, _bz_ct_1);\n");
         out.push_str("    _bz_ct_1.store(t_out);\n");
         out.push_str("  }\n");
@@ -593,11 +653,11 @@ mod tests {
                 "{src}"
             );
             assert!(src.contains("kernel void gemm_f16_f32("), "{src}");
-            assert!(src.contains("mpp::tensor_ops::matmul2d_descriptor(\n    64, 32, mpp::tensor_ops::dynamic_length_v"), "{src}");
+            assert!(src.contains("mpp::tensor_ops::matmul2d_descriptor(\n    64, 32, mpp::tensor_ops::dynamic_length_v<int>"), "{src}");
             assert!(src.contains("mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate"), "{src}");
             assert!(src.contains("mpp::tensor_ops::matmul2d<_bz_desc_0, execution_simdgroups<4>> _bz_mm_0;"), "{src}");
             assert!(src.contains("get_destination_cooperative_tensor<decltype(t_a), decltype(t_b), float>()"), "{src}");
-            assert!(src.contains("_bz_mm_0.run(t_a, t_b, _bz_ct_0);"), "{src}");
+            assert!(src.contains("_bz_ct_0.load(t_out);\n  _bz_mm_0.run(t_a, t_b, _bz_ct_0);"), "{src}");
             assert!(src.contains("max(_bz_ct_0[_bz_i], float(0))"), "{src}");
             assert!(src.contains("_bz_ct_0.store(t_out);"), "{src}");
             assert!(!src.contains("get_left_input_cooperative_tensor"), "{src}");
@@ -611,7 +671,7 @@ mod tests {
     fn emit_msl41_chained_attention_qk_softmax_pv_zero_spills() {
         let qk = MslCoopMatmulStage::new(32, 32, 64, MslCoopElemTy::F16, MslCoopElemTy::F16, MslCoopElemTy::F32)
             .with_transpose(false, true);
-        let pv = MslCoopMatmulStage::new(32, 64, 32, MslCoopElemTy::F16, MslCoopElemTy::F16, MslCoopElemTy::F32)
+        let pv = MslCoopMatmulStage::new(32, 64, 32, MslCoopElemTy::F32, MslCoopElemTy::F16, MslCoopElemTy::F32)
             .with_mode(MslCoopMatmulMode::MultiplyAccumulate);
         let spec = MslCoopMatmulSpec::chained_attention("flash_attn_qk_pv", qk, pv);
 
@@ -630,18 +690,20 @@ mod tests {
             assert!(src.contains("kernel void flash_attn_qk_pv("), "{src}");
             assert!(src.contains("mpp::tensor_ops::matmul2d<_bz_desc_0, execution_simdgroup> _bz_mm_0;"), "{src}");
             assert!(src.contains("mpp::tensor_ops::matmul2d<_bz_desc_1, execution_simdgroup> _bz_mm_1;"), "{src}");
-            assert!(src.contains("simd_max(_bz_local_max)"), "{src}");
-            assert!(src.contains("exp(float(_bz_ct_0[_bz_i]) - _bz_row_max)"), "{src}");
-            assert!(src.contains("simd_sum(_bz_local_sum)"), "{src}");
+            assert!(src.contains("reduce_rows(scores, rows, reduction_operation::max"), "{src}");
+            assert!(src.contains("if (!is_iterator_compatible(scores, rows))"), "{src}");
+            assert!(src.contains("reduce_rows(scores, rows, reduction_operation::sum"), "{src}");
+            assert_eq!(src.matches("rows.map_iterator(it)").count(), 2);
+            assert!(!src.contains("_bz_ct_0.load(t_out)"));
             assert!(
-                src.contains("if (_bz_mm_1.is_compatible_as_left_input<half, half, float>(_bz_ct_0))"),
+                src.contains("if (_bz_mm_1.is_compatible_as_left_input<float, half, float>(_bz_ct_0))"),
                 "{src}"
             );
             assert!(
-                src.contains("auto _bz_ct_left_1 = _bz_mm_1.get_left_input_cooperative_tensor<half, half, float>(_bz_ct_0);"),
+                src.contains("auto _bz_ct_left_1 = _bz_mm_1.get_left_input_cooperative_tensor<float, half, float>(_bz_ct_0);"),
                 "{src}"
             );
-            assert!(src.contains("_bz_mm_1.run(_bz_ct_left_1, t_v, _bz_ct_1);"), "{src}");
+            assert!(src.contains("_bz_ct_1.load(t_out);\n    _bz_mm_1.run(_bz_ct_left_1, t_v, _bz_ct_1);"), "{src}");
             assert!(src.contains("_bz_ct_1.store(t_out);"), "{src}");
             assert!(
                 !src.contains("threadgroup "),
@@ -655,7 +717,7 @@ mod tests {
     #[test]
     fn emit_msl41_coop_matmul_refuses_pre_v41_chaining_and_invalid_specs() {
         let qk = MslCoopMatmulStage::new(32, 32, 64, MslCoopElemTy::F16, MslCoopElemTy::F16, MslCoopElemTy::F32);
-        let pv = MslCoopMatmulStage::new(32, 64, 32, MslCoopElemTy::F16, MslCoopElemTy::F16, MslCoopElemTy::F32);
+        let pv = MslCoopMatmulStage::new(32, 64, 32, MslCoopElemTy::F32, MslCoopElemTy::F16, MslCoopElemTy::F32);
 
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
@@ -684,6 +746,12 @@ mod tests {
 
             // Single matmul2d on Metal 4.0 succeeds.
             let v40_single = MslCoopMatmulSpec::single("gemm_v40", qk).with_version(MslVersion::V4_0);
+            expect_invalid(&v40_single.with_bridge(MslCoopBridgeOp::ScaleSoftmax { scale_bits: None }));
+            expect_invalid(&MslCoopMatmulSpec::chained_attention(
+                "missing_acc",
+                qk.with_mode(MslCoopMatmulMode::MultiplyAccumulate),
+                pv,
+            ));
             let ok = emit_msl41_coop_matmul_chain(&v40_single).expect("single matmul2d allowed on V4_0");
             assert!(ok.as_str().contains("-std=metal4.0"));
             ok.free();
@@ -693,10 +761,17 @@ mod tests {
             expect_invalid(&bad_sg);
 
             // Mismatched chained M or K dimensions must be refused.
-            let bad_m = MslCoopMatmulStage::new(16, 64, 32, MslCoopElemTy::F16, MslCoopElemTy::F16, MslCoopElemTy::F32);
+            for bad in [
+                MslCoopMatmulStage { left_ty: MslCoopElemTy::F16, ..pv },
+                MslCoopMatmulStage { k: 0, ..pv },
+                pv.with_transpose(true, false),
+            ] {
+                expect_invalid(&MslCoopMatmulSpec::chained_attention("bad_handoff", qk, bad));
+            }
+            let bad_m = MslCoopMatmulStage { m: 16, ..pv };
             expect_invalid(&MslCoopMatmulSpec::chained_attention("attn_bad_m", qk, bad_m));
 
-            let bad_k = MslCoopMatmulStage::new(32, 64, 16, MslCoopElemTy::F16, MslCoopElemTy::F16, MslCoopElemTy::F32);
+            let bad_k = MslCoopMatmulStage { k: 16, ..pv };
             expect_invalid(&MslCoopMatmulSpec::chained_attention("attn_bad_k", qk, bad_k));
         }
         counting.assert_empty();

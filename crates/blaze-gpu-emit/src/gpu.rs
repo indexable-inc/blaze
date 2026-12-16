@@ -15,7 +15,9 @@ use blaze_ids::Hasher;
 use blaze_own::cap::{CompactString, CompactVec, Soa};
 use blaze_own::{Alloc, DropWith};
 
-use crate::numeric::{u8_to_usize, u32_to_usize, u64_from_u32, usize_to_u16_sat, usize_to_u32_sat};
+use crate::numeric::{
+    u8_to_usize, u32_to_usize, u64_from_u32, u64_low_u32, usize_to_u16_sat, usize_to_u32_sat,
+};
 
 #[path = "gpu_compute.rs"]
 mod gpu_compute;
@@ -685,28 +687,36 @@ impl BoundaryMode {
     /// Resolves a signed 1D stencil coordinate `idx` into `[0, extent)` according to `self`.
     #[inline]
     pub const fn resolve_index(self, idx: i32, extent: u32) -> usize {
-        let n = extent.cast_signed();
-        if n <= 1 {
+        let magnitude = u64_from_u32(idx.unsigned_abs()).cast_signed();
+        self.resolve_index_wide(if idx < 0 { -magnitude } else { magnitude }, extent)
+    }
+
+    /// Keep both a displaced coordinate and the reflection period in range for any u32 extent.
+    #[inline]
+    pub(crate) const fn resolve_index_wide(self, idx: i64, extent: u32) -> usize {
+        if extent <= 1 {
             return 0;
         }
-        match self {
+        let n = u64_from_u32(extent).cast_signed();
+        let resolved = match self {
             Self::Clamp => {
                 if idx < 0 {
                     0
                 } else if idx >= n {
-                    u32_to_usize((n - 1).cast_unsigned())
+                    n - 1
                 } else {
-                    u32_to_usize(idx.cast_unsigned())
+                    idx
                 }
             }
-            Self::Wrap => u32_to_usize(idx.rem_euclid(n).cast_unsigned()),
+            Self::Wrap => idx.rem_euclid(n),
             Self::Neumann => {
                 let period = 2 * n;
                 let m = idx.rem_euclid(period);
-                let reflected = if m < n { m } else { period - 1 - m };
-                u32_to_usize(reflected.cast_unsigned())
+                if m < n { m } else { period - 1 - m }
             }
-        }
+        };
+        // Every mode yields a coordinate in [0, extent), so narrowing loses no bits.
+        u32_to_usize(u64_low_u32(resolved.cast_unsigned()))
     }
 }
 

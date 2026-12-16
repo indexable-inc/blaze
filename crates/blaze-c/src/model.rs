@@ -92,6 +92,15 @@ pub enum IntKind {
 }
 
 impl IntKind {
+    /// Only plain char takes its sign from the target.
+    pub const fn is_signed(self, char_signed: bool) -> bool {
+        match self {
+            Self::Char => char_signed,
+            Self::SChar | Self::Short | Self::Int | Self::Long | Self::LongLong | Self::Int128 => true,
+            Self::UChar | Self::UShort | Self::UInt | Self::ULong | Self::ULongLong | Self::UInt128 => false,
+        }
+    }
+
     /// Every value, in byte order.
     pub const ALL: &'static [IntKind] = &[
         IntKind::Char,
@@ -935,6 +944,54 @@ blaze_format_core::record! {
     }
 }
 
+impl TypeRow {
+    /// The builder and the mapped record use the same bounded typedef walk.
+    pub(crate) fn resolved(types: &[Self], aliases: &[TypedefRow], mut ty: TypeId) -> Result<Self, ModelError> {
+        for _ in 0..MOST_DEPTH {
+            let row = types.get(at(ty.0)).ok_or(ModelError::Dangling { what: "a type", index: ty.0 })?;
+            if row.kind != tag::TYPEDEF {
+                return Ok(*row);
+            }
+            let alias = aliases.get(at(row.a)).ok_or(ModelError::Dangling { what: "a typedef", index: row.a })?;
+            ty = TypeId(alias.ty);
+        }
+        Err(ModelError::TooDeep { ty })
+    }
+
+    /// Enum constants are stored as zero- or sign-extended 64-bit words.
+    pub(crate) fn fits_enumerator(&self, value: u64) -> bool {
+        if self.kind != tag::INT || self.a == 0 {
+            return false;
+        }
+        if self.a >= 8 {
+            return true;
+        }
+        let shift = 64 - self.a * 8;
+        if self.flags & tag::SIGNED == 0 {
+            value <= u64::MAX >> shift
+        } else {
+            let signed = i64::from_ne_bytes(value.to_ne_bytes());
+            (signed << shift) >> shift == signed
+        }
+    }
+
+    pub(crate) fn integer_kind(&self, char_signed: bool) -> Option<IntKind> {
+        let kind = IntKind::from_byte(self.extra)?;
+        let flags = if kind.is_signed(char_signed) { tag::SIGNED } else { 0 };
+        (self.kind == tag::INT && self.flags == flags).then_some(kind)
+    }
+
+    /// Valid dimensions in the target ABI's representation.
+    pub(crate) fn scalar(&self) -> Option<crate::Scalar> {
+        if !matches!(self.kind, tag::BOOL | tag::INT | tag::FLOAT) {
+            return None;
+        }
+        let (Ok(size), Ok(align)) = (u8::try_from(self.a), u8::try_from(self.b)) else { return None };
+        let scalar = crate::Scalar { size, align };
+        scalar.is_valid().then_some(scalar)
+    }
+}
+
 blaze_format_core::record! {
     /// A header a declaration came from: the digest of its root and relative path
     /// ([`crate::place::path_digest`]), and the root's byte (which says whether it is the
@@ -1010,6 +1067,15 @@ blaze_format_core::record! {
     pub struct UnitRow: 1 {
         pub offset: u32,
         pub size: u32,
+    }
+}
+
+impl UnitRow {
+    /// Check a field without adding its width to an untrusted bit offset.
+    pub(crate) fn contains(&self, offset_bits: u64, width: u32, named: bool) -> bool {
+        let start = u64::from(self.offset) * 8;
+        let end = start + u64::from(self.size) * 8;
+        (!named || width != 0) && offset_bits >= start && offset_bits <= end && u64::from(width) <= end - offset_bits
     }
 }
 
@@ -1282,6 +1348,10 @@ pub enum MacroValue<'l> {
 /// Why a model is not one the builder takes: each names the row and what is wrong (rule 19).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ModelError {
+    /// Noninteger base, out-of-range value or enumerators on a forward declaration.
+    BadEnum { decl: EnumId },
+    /// A scalar or the model's ABI row (`None`) disagrees with the requested target.
+    TargetMismatch { ty: Option<TypeId> },
     /// More `what` than a `u32` numbers.
     TooLarge { what: &'static str },
     /// A type names a type, a declaration, a name or a header the builder has not made.
@@ -1291,8 +1361,7 @@ pub enum ModelError {
     /// Two declarations of one name in one namespace and table (C has one of each; an overload
     /// set's members differ by symbol).
     Duplicate { kind: DeclKind, name: Name },
-    /// A bitfield whose unit is past its record's units, or whose bits leave the unit; a unit
-    /// past its record's size.
+    /// A named zero-width bitfield, bits outside their unit, or a missing or out-of-bounds unit.
     Bitfield { record: RecordId, field: u32 },
     /// A function declaration whose type is not a function type, or whose parameter names are
     /// not one per parameter.
@@ -1598,10 +1667,8 @@ impl<'a> DeclsBuilder<'a> {
             if let Some(bits) = field.bitfield {
                 let bad = ModelError::Bitfield { record, field: count(k, "fields")? };
                 let Some(&(offset, size)) = body.units.get(at(bits.unit)) else { return Err(bad) };
-                let start = u64::from(offset) * 8;
-                let end = start + u64::from(size) * 8;
-                let field_end = field.offset_bits.checked_add(u64::from(bits.width)).ok_or(bad)?;
-                if field.offset_bits < start || field_end > end {
+                let unit = UnitRow { offset, size };
+                if !unit.contains(field.offset_bits, bits.width, field.name.is_some()) {
                     return Err(bad);
                 }
             }
@@ -1703,8 +1770,15 @@ impl<'a> DeclsBuilder<'a> {
             return Err(ModelError::Redefined { what: "an enum", index: decl.0 });
         }
         self.ty_ok(underlying)?;
+        let base = TypeRow::resolved(&self.types, &self.typedefs, underlying)?;
+        if base.kind != tag::INT || (!complete && !consts.is_empty()) {
+            return Err(ModelError::BadEnum { decl });
+        }
         for c in consts {
             self.name_ok(c.name)?;
+            if !base.fits_enumerator(c.value) {
+                return Err(ModelError::BadEnum { decl });
+            }
         }
         let start = count(self.consts.len(), "enum constants")?;
         count(self.consts.len() + consts.len(), "enum constants")?;
@@ -1831,7 +1905,7 @@ impl<'a> DeclsBuilder<'a> {
             MacroValue::Int { bits, ty } => (value::INT, ty, bits, NONE, 0, 0, 0),
             MacroValue::Float { value: v, ty } => {
                 self.ty_ok(ty)?;
-                let bits = match self.types[at(self.resolve(ty)?.0)].a {
+                let bits = match TypeRow::resolved(&self.types, &self.typedefs, ty)?.a {
                     4 => u64::from(to_f32(v).to_bits()),
                     _ => v.to_bits(),
                 };
@@ -1846,8 +1920,8 @@ impl<'a> DeclsBuilder<'a> {
             MacroValue::Slot { table, index, ty, deref } => {
                 self.var_ok(table)?;
                 self.ty_ok(ty)?;
-                let table_ty = self.types[at(self.resolve(TypeId(self.vars[at(table.0)].ty))?.0)];
-                let cast = self.types[at(self.resolve(ty)?.0)];
+                let table_ty = TypeRow::resolved(&self.types, &self.typedefs, TypeId(self.vars[at(table.0)].ty))?;
+                let cast = TypeRow::resolved(&self.types, &self.typedefs, ty)?;
                 if !matches!(table_ty.kind, tag::POINTER | tag::ARRAY) || cast.kind != tag::POINTER {
                     return Err(ModelError::NotASlot { name });
                 }
@@ -1879,18 +1953,6 @@ impl<'a> DeclsBuilder<'a> {
         }
         count(self.macros.len(), "macros")?;
         Ok(())
-    }
-
-    /// `ty` with typedefs looked through (rule 18: at most [`MOST_DEPTH`] of them).
-    fn resolve(&self, mut ty: TypeId) -> Result<TypeId, ModelError> {
-        for _ in 0..MOST_DEPTH {
-            let row = self.types[at(ty.0)];
-            match row.kind {
-                tag::TYPEDEF => ty = TypeId(self.typedefs[at(row.a)].ty),
-                _ => return Ok(ty),
-            }
-        }
-        Err(ModelError::TooDeep { ty })
     }
 
     fn var_ok(&self, var: VarId) -> Result<(), ModelError> {

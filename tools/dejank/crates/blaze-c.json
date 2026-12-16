@@ -1,7 +1,7 @@
 {
   "crate": "blaze-c",
   "status": "clean",
-  "wave": 2,
+  "wave": 3,
   "last_pr": 3953,
   "fixed": [
     {
@@ -37,9 +37,15 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Keep the import model, ABI checks and rendering together. This is the destination for the optional parser in architecture merge 14."
+    "notes": "Keep the C declaration model, ABI, keys, import machine and renderer together. Merge #14 adds only an opt-in front_aro module. See blaze-c-front.json."
   },
   "conclusions": [
-    "H89 source audit — The importer consumes FrontEffect responses from a provider. Header-only users can retain that interface when the provider moves."
+    "H120 Track A. Source review of both src trees, manifests, workspace references and lockfile. Regression cases added. Compilation, execution and smoke verification excluded by the task. H120 fixes are recorded here until a PR number is available for fixed.",
+    "H120 source fix in import.rs, key.rs, lib.rs, model.rs, tests.rs. Bind declarations to the request ABI before publication. Scalar validates nonzero size and power-of-two array stride alignment. CAbi supplies integer layouts, extended integer availability, largest known alignment and the supported preprocessing data models. CTarget provides platform defaults. Import rejects ABI row, integer sign, width, alignment and floating layout mismatches before encoding.",
+    "H120 source fix in canon.rs, differ.rs, model.rs, render.rs, tests.rs, view.rs. Refuse inconsistent layout metadata and invalid generated bindings. Validate record ABI flags, scalar metadata, enum completeness, integer bases through bounded typedef resolution, sign- or zero-extended enumerator values, function arity, storage unit extents and bitfield windows. Bound arrays, record sizes and slot arithmetic by target pointer width. Keep flexible arrays inexact for calls, reject array signatures, invalid floating constants, excess bitfield widths and unspellable Rust names. Follow enum bases through typedefs and walk anonymous records reached by macro casts. Compare relative field positions.",
+    "H120 source fix in front.rs, grammar.rs, import.rs, key.rs, place.rs, render.rs, tests.rs. Make search and request failures explicit. Share SearchDir decoding and Dir membership, reset reusable search storage and validate model replies. Preserve the including file on misses. Reject Reading without a read effect and yield between empty searches. Failed advances are terminal. Reject defined as a macro name. Request::params_of now returns Option, invalid slices have a separate key marker and a typed render error, and excessive pointer depth cannot shift past the mask.",
+    "The importer drives CFrontEnd with FrontInput and answers FrontEffect::Read. The provider supplies layouts. Import validates target facts and the renderer checks representability. No parallel layout engine exists in the parser.",
+    "CAbi is the key material for scalar dimensions. Platform typedef defaults also use the keyed triple. There is no independent wchar_t override in this API.",
+    "Clean describes the reviewed source findings. The H120 edits remain uncompiled and unexecuted."
   ]
 }

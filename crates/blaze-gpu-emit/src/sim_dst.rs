@@ -413,7 +413,10 @@ fn check_mil_abi(graph: &ComputeGraph, workload: Workload, m: u32, k: u32) using
     // 0.5 selects native noncausal attention only for head dimension four.
     let rows = match workload {
         Workload::MatMul => 2 * m + k,
-        Workload::MapReduce => 2 * m + 1,
+        // Reducing axis 1 keeps [m, 1] until reshape to [m]. Only m = 1
+        // has identical padded dimensions and needs no intermediate.
+        Workload::MapReduce if m == 1 => 3,
+        Workload::MapReduce => 3 * m + 1,
         Workload::Softmax { .. } => 2 * m,
         Workload::Attention { causal: false } if k == 4 => 4 * m,
         Workload::Attention { causal: false } => 7 * m,
@@ -650,15 +653,22 @@ fn dst_compute_graph_egraph_ane_abi_and_oracle() {
             emit_compute_wgsl(&graph, None, "dst_graph", &mut Sink(&mut shader, alloc)).unwrap();
             assert!(shader.as_str().contains("dst_graph"));
             shader.clear();
-            emit_compute_ptx(
+            let ptx = emit_compute_ptx(
                 &graph,
                 None,
                 "dst_graph",
                 ComputePtxOpts::BLACKWELL,
                 &mut Sink(&mut shader, alloc),
-            )
-            .unwrap();
-            assert!(shader.as_str().contains("dst_graph"));
+            );
+            if matches!(workload, Workload::Softmax { .. }) {
+                // This graph requests correctly rounded exp. PTX ex2.approx
+                // cannot satisfy that contract.
+                assert!(ptx.is_err());
+                assert!(shader.as_str().is_empty());
+            } else {
+                ptx.unwrap();
+                assert!(shader.as_str().contains("dst_graph"));
+            }
             shader.free();
             let lowered = lower_graph_to_lir(&graph, None, alloc).unwrap();
             blaze_lir::verify_in(lowered.func.view(), alloc).unwrap();

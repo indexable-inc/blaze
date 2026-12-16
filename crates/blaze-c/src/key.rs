@@ -33,6 +33,7 @@ use blaze_own::Alloc;
 use blaze_own::cap::{String, Vec};
 
 use crate::grammar::{MacroType, Request};
+use crate::model::IntKind;
 use crate::place::{Place, PlaceError, RelPath, Root};
 use crate::{at, narrow};
 
@@ -41,6 +42,32 @@ use crate::{at, narrow};
 pub struct Scalar {
     pub size: u8,
     pub align: u8,
+}
+
+impl Scalar {
+    /// Consecutive array elements must each satisfy the scalar alignment.
+    pub const fn is_valid(self) -> bool {
+        self.size != 0 && self.align.is_power_of_two() && self.size % self.align == 0
+    }
+}
+
+/// Integer models supported by the 64-bit preprocessing evaluator.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CDataModel {
+    Ilp32,
+    Lp64,
+    Llp64,
+}
+
+impl CDataModel {
+    /// Signed and unsigned pointer-sized C integer spellings.
+    pub const fn pointer_types(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Ilp32 => ("int", "unsigned int"),
+            Self::Lp64 => ("long", "unsigned long"),
+            Self::Llp64 => ("long long", "unsigned long long"),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -80,6 +107,50 @@ pub struct CAbi {
 }
 
 impl CAbi {
+    fn scalars(&self) -> [Scalar; 9] {
+        [self.pointer, self.bool_, self.short, self.int, self.long, self.long_long,
+            self.float, self.double, self.long_double]
+    }
+
+    /// max_align_t need not cover extended types such as __int128.
+    pub fn biggest_alignment(&self) -> u8 {
+        self.scalars().into_iter().chain(self.int128)
+            .fold(self.max_align, |align, scalar| align.max(scalar.align))
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.max_align.is_power_of_two()
+            && self.scalars().into_iter().all(Scalar::is_valid)
+            && self.int128.is_none_or(|s| s.is_valid() && s.size == 16)
+            && self.short.size >= 2 && self.long.size >= 4 && self.long_long.size >= 8
+            && self.short.size <= self.int.size && self.int.size <= self.long.size
+            && self.long.size <= self.long_long.size
+    }
+
+    /// Refuse unsupported widths before installing fixed-width macros or typing literals.
+    pub fn data_model(&self) -> Option<CDataModel> {
+        if !self.is_valid() || (self.short.size, self.int.size, self.long_long.size) != (2, 4, 8) {
+            return None;
+        }
+        match (self.pointer.size, self.long.size) {
+            (4, 4) => Some(CDataModel::Ilp32),
+            (8, 8) => Some(CDataModel::Lp64),
+            (8, 4) => Some(CDataModel::Llp64),
+            _ => None,
+        }
+    }
+
+    pub const fn integer(&self, kind: IntKind) -> Option<Scalar> {
+        Some(match kind {
+            IntKind::Char | IntKind::SChar | IntKind::UChar => Scalar { size: 1, align: 1 },
+            IntKind::Short | IntKind::UShort => self.short,
+            IntKind::Int | IntKind::UInt => self.int,
+            IntKind::Long | IntKind::ULong => self.long,
+            IntKind::LongLong | IntKind::ULongLong => self.long_long,
+            IntKind::Int128 | IntKind::UInt128 => return self.int128,
+        })
+    }
+
     /// The facts in the order the key hashes them.
     fn bytes(&self) -> [u8; 26] {
         let s = |s: Scalar| [s.size, s.align];
@@ -113,6 +184,31 @@ pub struct CTarget<'t> {
     /// The target triple, as the toolchain names it (`aarch64-apple-darwin`).
     pub triple: &'t str,
     pub abi: CAbi,
+}
+
+impl CTarget<'_> {
+    pub fn is_apple(&self) -> bool {
+        self.triple.split('-').any(|part| part == "apple" || part.starts_with("darwin"))
+    }
+
+    pub fn is_windows(&self) -> bool {
+        self.triple.split('-').any(|part| matches!(part, "windows" | "win32" | "mingw32"))
+    }
+
+    /// Platform defaults in the absence of a short-wchar compiler option.
+    pub fn wchar_kind(&self) -> IntKind {
+        if self.is_windows() {
+            IntKind::UShort
+        } else if (self.triple.starts_with("arm") || self.triple.starts_with("thumb")
+            || self.triple.starts_with("aarch64"))
+            && !self.is_apple()
+            && !self.triple.contains("android") && !self.triple.contains("musl")
+        {
+            IntKind::UInt
+        } else {
+            IntKind::Int
+        }
+    }
 }
 
 /// The C dialect the front end parses in. The import's grammar has no `std` argument yet; the
@@ -349,7 +445,14 @@ fn unit_parts(h: &mut Hasher, request: &Request<'_>) {
     };
     for f in request.macro_fns.iter() {
         h.part(f.name.as_bytes());
-        let params = request.params_of(f);
+        let Some(params) = request.params_of(f) else {
+            // Malformed requests never render. Domain-separate them from every
+            // valid u32 parameter count without changing any valid key.
+            h.part(&u64::MAX.to_le_bytes());
+            h.part(&f.params_start.to_le_bytes());
+            h.part(&f.params_len.to_le_bytes());
+            continue;
+        };
         h.part(&u64::try_from(params.len()).expect("a count fits u64").to_le_bytes());
         for p in params {
             h.part(p.name.as_bytes());

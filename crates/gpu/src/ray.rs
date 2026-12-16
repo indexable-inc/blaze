@@ -179,9 +179,10 @@ pub struct HostTlas<'a> {
     _borrow: PhantomData<(&'a [Triangle], &'a [ProceduralAabb])>,
 }
 
-// SAFETY: `HostTlas` holds only immutable borrows of `Sync` slices.
+// SAFETY: Both pointer/length pairs come from shared slices of Sync geometry
+// kept borrowed by PhantomData for the lifetime of the handle.
 unsafe impl Send for HostTlas<'_> {}
-// SAFETY: `HostTlas` is immutable and read-only.
+// SAFETY: Sharing the handle permits only immutable reads of those same Sync slices.
 unsafe impl Sync for HostTlas<'_> {}
 
 impl Deref for HostTlas<'_> {
@@ -296,13 +297,15 @@ impl Tlas {
 
     #[inline]
     pub(crate) fn triangles(&self) -> &[Triangle] {
-        // SAFETY: `Tlas` can only be created through `HostTlas<'a>` from a valid `&'a [Triangle]`.
+        // SAFETY: from_geometry copied the pointer and length of one initialized,
+        // aligned slice. The borrow of its guard outlives the returned slice.
         unsafe { core::slice::from_raw_parts(self.tris_ptr, self.tris_len) }
     }
 
     #[inline]
     pub(crate) fn procedural_aabbs(&self) -> &[ProceduralAabb] {
-        // SAFETY: `Tlas` can only be created through `HostTlas<'a>` from a valid `&'a [ProceduralAabb]`.
+        // SAFETY: from_geometry copied both fields from one borrowed AABB slice,
+        // retaining its aligned pointer even when empty. The guard keeps it live.
         unsafe { core::slice::from_raw_parts(self.aabbs_ptr, self.aabbs_len) }
     }
 
@@ -532,10 +535,10 @@ impl<'a> RayQuery<'a> {
 
     /// Commits the current [`Candidate::Triangle`] candidate returned by [`Self::proceed`].
     pub fn commit(&mut self) {
-        if let Some(Candidate::Triangle(hit)) = self.pending
-            && hit.t >= self.ray.tmin
-            && hit.t <= self.current_tmax
-        {
+        if let Some(Candidate::Triangle(hit)) = self.pending {
+            if !(hit.t >= self.ray.tmin && hit.t <= self.current_tmax) {
+                return;
+            }
             self.current_tmax = hit.t;
             self.committed = Some(hit);
             if self.flags.contains(RayFlags::TERMINATE_ON_FIRST_HIT) {
@@ -552,10 +555,10 @@ impl<'a> RayQuery<'a> {
             geometry_index,
             primitive_index,
             ..
-        }) = self.pending
-            && t >= self.ray.tmin
-            && t <= self.current_tmax
-        {
+        }) = self.pending {
+            if !(t >= self.ray.tmin && t <= self.current_tmax) {
+                return;
+            }
             self.current_tmax = t;
             self.committed = Some(Hit {
                 t,

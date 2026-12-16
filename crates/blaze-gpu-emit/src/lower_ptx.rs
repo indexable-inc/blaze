@@ -412,7 +412,7 @@ pub fn emit_ptx(
     }
 
     // Scratch registers
-    out.push_str("    .reg .pred %p_tmp;\n");
+    out.push_str("    .reg .pred %p_tmp, %p_nan;\n");
     out.push_str("    .reg .u32 %r_cta, %r_ntid, %r_tid, %r_tmp;\n");
     out.push_str("    .reg .u64 %rd_idx, %rd_off, %rd_addr;\n");
     out.push_str("    .reg .f32 %f_tmp;\n");
@@ -1128,8 +1128,45 @@ fn emit_ptx_monoid_update(
         (MonoidOp::Add, false) => "add.",
         (MonoidOp::Mul, true) => "mul.rn.",
         (MonoidOp::Mul, false) => "mul.lo.",
-        (MonoidOp::Min, _) => "min.",
-        (MonoidOp::Max, _) => "max.",
+        (MonoidOp::Min, false) => "min.",
+        (MonoidOp::Max, false) => "max.",
+        (MonoidOp::Min | MonoidOp::Max, true) => {
+            // Like combine_f32, propagate either NaN and take the right
+            // operand on ties (including -0 and +0 in either order).
+            let ty = ptx_op_ty(scalar)?;
+            let win = if op == MonoidOp::Min { "lt" } else { "gt" };
+            for (cmp, pred) in [("nan", "%p_nan"), (win, "%p_tmp")] {
+                out.push_str("    setp.");
+                out.push_str(cmp);
+                out.push('.');
+                out.push_str(ty);
+                out.push(' ');
+                out.push_str(pred);
+                out.push_str(", ");
+                push_reg(out, module, acc_val);
+                out.push_str(", ");
+                push_fused_current(out, module, nid, current);
+                out.push_str(";\n");
+            }
+            out.push_str("    selp.");
+            out.push_str(ty);
+            out.push(' ');
+            push_reg(out, module, acc_val);
+            out.push_str(", ");
+            push_reg(out, module, acc_val);
+            out.push_str(", ");
+            push_fused_current(out, module, nid, current);
+            out.push_str(", %p_tmp;\n    @%p_nan mov.");
+            out.push_str(ty);
+            out.push(' ');
+            push_reg(out, module, acc_val);
+            out.push_str(if scalar == ScalarTy::F64 {
+                ", 0d7FF8000000000000;\n"
+            } else {
+                ", 0f7FC00000;\n"
+            });
+            return Ok(());
+        }
     };
     out.push_str("    ");
     out.push_str(mn);
@@ -1207,6 +1244,8 @@ fn emit_ptx_simple_node(
             emit_ptx_builtin(module, out, bk, axis, outs[0]);
         }
         NodeKind::Barrier { scope, .. } => {
+            // Both synchronizing forms order prior shared and global accesses
+            // among participants. No device-wide rendezvous is requested.
             out.push_str(
                 match scope {
                     BarrierScope::Workgroup => "    bar.sync 0;\n",
@@ -1261,7 +1300,7 @@ fn emit_ptx_simple_node(
                         emit_mov(module, out, dst, arg)?;
                     }
                 }
-                UnaryOp::Sqrt => {
+                UnaryOp::Sqrt | UnaryOp::Rsqrt => {
                     out.push_str("    sqrt.rn.");
                     out.push_str(ptx_op_ty(dst_s)?);
                     out.push(' ');
@@ -1269,15 +1308,21 @@ fn emit_ptx_simple_node(
                     out.push_str(", ");
                     push_reg(out, module, arg);
                     out.push_str(";\n");
-                }
-                UnaryOp::Rsqrt => {
-                    out.push_str("    rsqrt.approx.");
-                    out.push_str(ptx_op_ty(dst_s)?);
-                    out.push(' ');
-                    push_reg(out, module, dst);
-                    out.push_str(", ");
-                    push_reg(out, module, arg);
-                    out.push_str(";\n");
+                    if op == UnaryOp::Rsqrt {
+                        // Match the LIR's two rounded operations, including
+                        // the sign of zero. rsqrt.approx loses f64 precision.
+                        out.push_str("    div.rn.");
+                        out.push_str(ptx_op_ty(dst_s)?);
+                        out.push(' ');
+                        push_reg(out, module, dst);
+                        out.push_str(if dst_s == ScalarTy::F64 {
+                            ", 0d3FF0000000000000, "
+                        } else {
+                            ", 0f3F800000, "
+                        });
+                        push_reg(out, module, dst);
+                        out.push_str(";\n");
+                    }
                 }
                 UnaryOp::Exp | UnaryOp::Sin | UnaryOp::Cos if src_s != ScalarTy::F32 => {
                     return Err(LowerGpuError::UnsupportedOperation {
@@ -1285,6 +1330,11 @@ fn emit_ptx_simple_node(
                     });
                 }
                 UnaryOp::Exp => {
+                    if policy.fast_exp_ulp == 0 {
+                        return Err(LowerGpuError::UnsupportedOperation {
+                            what: "PTX: correctly rounded exp cannot use ex2.approx",
+                        });
+                    }
                     out.push_str("    mul.rn.f32 %f_tmp, ");
                     push_reg(out, module, arg);
                     out.push_str(", ");
@@ -1392,6 +1442,21 @@ fn emit_ptx_simple_node(
                         out.push_str(", ");
                         push_reg(out, module, arg);
                         out.push_str(";\n");
+                        if src_s.is_float() && !dst_s.is_float() {
+                            // AIR maps NaN to zero. PTX cvt can return an
+                            // integer indefinite value for wide conversions.
+                            out.push_str("    setp.nan.");
+                            out.push_str(ptx_op_ty(src_s)?);
+                            out.push_str(" %p_nan, ");
+                            push_reg(out, module, arg);
+                            out.push_str(", ");
+                            push_reg(out, module, arg);
+                            out.push_str(";\n    @%p_nan mov.");
+                            out.push_str(ptx_mov_ty(dst_s)?);
+                            out.push(' ');
+                            push_reg(out, module, dst);
+                            out.push_str(", 0;\n");
+                        }
                     }
                 }
             }
@@ -1776,7 +1841,9 @@ fn match_fma_operands(
     for (product, addend) in [(lhs, rhs), (rhs, lhs)] {
         if let Some(&ValDef::NodeOutput { node, output: 0 }) = module.val_defs().get(product.index()) {
             if let Some(NodeKind::Binary { op: BinaryOp::Mul, lhs: a, rhs: b }) = module.node_kind(node) {
-                return Some((a, b, addend));
+                if module.node_policies().get(node.index()).is_some_and(|p| p.contract_fma) {
+                    return Some((a, b, addend));
+                }
             }
         }
     }
@@ -2171,9 +2238,14 @@ mod tests {
                 }
                 m.free();
             }
-            for op in [UnaryOp::Exp, UnaryOp::Sin, UnaryOp::Cos] {
+            for (ty, op) in [
+                (AirGpuTy::F32, UnaryOp::Exp),
+                (AirGpuTy::F64, UnaryOp::Exp),
+                (AirGpuTy::F64, UnaryOp::Sin),
+                (AirGpuTy::F64, UnaryOp::Cos),
+            ] {
                 let mut m = AirGpuModule::new();
-                let port = (AirGpuTy::F64, Uniformity::Uniform, EffectMask::PURE);
+                let port = (ty, Uniformity::Uniform, EffectMask::PURE);
                 let root = m.create_region(RegionKind::FuncRoot, &[port]);
                 let arg = m.region_params(root)[0];
                 let node = m.push_node(
@@ -2241,11 +2313,62 @@ mod tests {
     }
 
     #[test]
+    fn precision_boundaries_survive_ptx_lowering() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            for policy in [NumericPolicy::STRICT, NumericPolicy::RELAXED] {
+                let mut m = AirGpuModule::new();
+                let port = (AirGpuTy::F64, Uniformity::Uniform, EffectMask::PURE);
+                let root = m.create_region(RegionKind::FuncRoot, &[port]);
+                let arg = m.region_params(root)[0];
+                let mul = m.push_node(
+                    NodeKind::Binary { op: BinaryOp::Mul, lhs: arg, rhs: arg },
+                    EffectMask::PURE, Uniformity::Uniform, policy, &[port],
+                );
+                let lhs = m.node_outputs(mul)[0];
+                let add = m.push_node(
+                    NodeKind::Binary { op: BinaryOp::Add, lhs, rhs: arg },
+                    EffectMask::PURE, Uniformity::Uniform, NumericPolicy::RELAXED, &[port],
+                );
+                let rsqrt = m.push_node(
+                    NodeKind::Unary { op: UnaryOp::Rsqrt, arg },
+                    EffectMask::PURE, Uniformity::Uniform, NumericPolicy::STRICT, &[port],
+                );
+                let cast = m.push_node(
+                    NodeKind::Unary { op: UnaryOp::Cast(ScalarTy::I64), arg },
+                    EffectMask::PURE, Uniformity::Uniform, NumericPolicy::STRICT,
+                    &[(AirGpuTy::I64, Uniformity::Uniform, EffectMask::PURE)],
+                );
+                m.seal_region(root, &[mul, add, rsqrt, cast], &[]);
+                m.push_func("precision", root, true, [1, 1, 1]);
+                let verified = verify_module(&m).expect("verify precision kernel");
+                let ptx = emit_ptx(&m, &verified, 0, PtxEmitOpts::new()).expect("emit precision");
+                let src = ptx.as_str();
+                assert_eq!(src.contains("fma.rn.f64 %v2"), policy.contract_fma);
+                assert_eq!(src.contains("add.rn.f64 %v2"), !policy.contract_fma);
+                assert!(src.contains("sqrt.rn.f64 %v3, %v0;"));
+                assert!(src.contains("div.rn.f64 %v3, 0d3FF0000000000000, %v3;"));
+                assert!(src.contains("setp.nan.f64 %p_nan, %v0, %v0;"));
+                assert!(src.contains("@%p_nan mov.u64 %v4, 0;"));
+                ptx.free();
+                m.free();
+            }
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
     fn fused_reduce_consumes_the_typed_map_result() {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
         with alloc = erased.handle() {
-            for dst in [ScalarTy::U64, ScalarTy::Bool] {
+            for (dst, op) in [
+                (ScalarTy::U64, MonoidOp::Add),
+                (ScalarTy::Bool, MonoidOp::Add),
+                (ScalarTy::F32, MonoidOp::Min),
+                (ScalarTy::F64, MonoidOp::Max),
+            ] {
                 let mut m = AirGpuModule::new();
                 let ptr = AirGpuTy::Ptr { elem: ScalarTy::U32, space: AddrSpace::Constant };
                 let result = (AirGpuTy::Scalar(dst), Uniformity::Uniform, EffectMask::PURE);
@@ -2270,7 +2393,7 @@ mod tests {
                 let pipeline = m.push_node(
                     NodeKind::FusedPipeline {
                         source_buf, rhs_buf: None, len: 8, elem: ScalarTy::U32, state, stages,
-                        sink: FusedSink::Reduce { op: MonoidOp::Add, init },
+                        sink: FusedSink::Reduce { op, init },
                     },
                     EffectMask::READ_MEM, Uniformity::Uniform, NumericPolicy::STRICT,
                     &[result, (AirGpuTy::State, Uniformity::Uniform, EffectMask::READ_MEM)],
@@ -2284,7 +2407,17 @@ mod tests {
                 } else {
                     let ptx = emitted.expect("emit widened map");
                     assert!(ptx.as_str().contains("ld.global.u32 %f_cur1, [%rd_addr];"));
-                    assert!(ptx.as_str().contains("add.u64 %v5, %v5, %v4;"));
+                    if dst == ScalarTy::F32 {
+                        assert!(ptx.as_str().contains("setp.lt.f32 %p_tmp, %v5, %v4;"));
+                        assert!(ptx.as_str().contains("selp.f32 %v5, %v5, %v4, %p_tmp;"));
+                        assert!(ptx.as_str().contains("@%p_nan mov.f32 %v5, 0f7FC00000;"));
+                    } else if dst == ScalarTy::F64 {
+                        assert!(ptx.as_str().contains("setp.nan.f64 %p_nan, %v5, %v4;"));
+                        assert!(ptx.as_str().contains("setp.gt.f64 %p_tmp, %v5, %v4;"));
+                        assert!(ptx.as_str().contains("@%p_nan mov.f64 %v5, 0d7FF8000000000000;"));
+                    } else {
+                        assert!(ptx.as_str().contains("add.u64 %v5, %v5, %v4;"));
+                    }
                     assert!(!ptx.as_str().contains("mov.u64 %f_cur"));
                     ptx.free();
                 }

@@ -510,6 +510,8 @@ pub fn encode<'b>(model: &DeclsBuilder<'_>, plant: impl Planted<CanonPlant>) -> 
     let mut macro_types = crate::scoped(Vec::<u32>::with_capacity(macro_order.len()));
     for old in macro_order.iter() {
         macro_types.push(c.ty(model.macros[at(*old)].ty, 0)?);
+        // A slot cast can be the first and only reference to an anonymous record.
+        c.drain()?;
     }
 
     // The rows, in their new order, with every reference new.

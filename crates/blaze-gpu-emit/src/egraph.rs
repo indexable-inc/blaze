@@ -5,7 +5,7 @@
 //!   eliminating the intermediate HBM buffer while preserving bit-identical evaluation order.
 //! - **Rule 2 (Online-Softmax FlashAttention Fusion):**
 //!   `MatMul(Softmax([Mask/Scale](MatMul(Q, K^T))), V)` → `FusedFlashAttention(Q, K, V, ...)`
-//!   **ONLY IF** every node in the matched chain satisfies [`NumericPolicy::allows_online_fusion`].
+//!   **ONLY IF** the matched operations share one policy permitting online fusion.
 //!   Otherwise refuses fusion and records `refused_by_numeric_contract += 1`.
 //! - **Rule 3 (Dead Intermediate Elimination):** marks unreachable intermediate nodes dead so
 //!   eliminated $O(N^2)$ attention matrices and map temporaries drop out of HBM traffic.
@@ -290,8 +290,9 @@ fn match_flash_attention(graph: &ComputeGraph, pv_id: ComputeNodeId) -> Attentio
         return AttentionMatch::None;
     }
 
+    // One fused policy controls every stage, including FMA and the softmax exp budget.
     let mut all_allow_online =
-        pv_node.policy.allows_online_fusion() && p_node.policy.allows_online_fusion();
+        pv_node.policy.allows_online_fusion() && p_node.policy == pv_node.policy;
     let mut unfused_chain_hbm =
         graph.node_hbm_bytes(&pv_node).saturating_add(graph.node_hbm_bytes(&p_node));
 
@@ -317,7 +318,7 @@ fn match_flash_attention(graph: &ComputeGraph, pv_id: ComputeNodeId) -> Attentio
                     }
                 }
                 causal = true;
-                all_allow_online &= cur_node.policy.allows_online_fusion();
+                all_allow_online &= cur_node.policy == pv_node.policy;
                 unfused_chain_hbm =
                     unfused_chain_hbm.saturating_add(graph.node_hbm_bytes(&cur_node));
                 cur_id = prev;
@@ -330,7 +331,7 @@ fn match_flash_attention(graph: &ComputeGraph, pv_id: ComputeNodeId) -> Attentio
                 }
                 scale_bits = bits;
                 saw_scale = true;
-                all_allow_online &= cur_node.policy.allows_online_fusion();
+                all_allow_online &= cur_node.policy == pv_node.policy;
                 unfused_chain_hbm =
                     unfused_chain_hbm.saturating_add(graph.node_hbm_bytes(&cur_node));
                 cur_id = prev;
@@ -374,7 +375,7 @@ fn match_flash_attention(graph: &ComputeGraph, pv_id: ComputeNodeId) -> Attentio
         }
     }
 
-    all_allow_online &= qk_node.policy.allows_online_fusion();
+    all_allow_online &= qk_node.policy == pv_node.policy;
     if !all_allow_online {
         return AttentionMatch::RefusedByContract;
     }
@@ -426,14 +427,14 @@ fn match_map_reduce(
         return None;
     };
     let map_node = nodes.get(map_id.index()).copied()?;
-    if map_node.ty != red_node.ty {
+    if map_node.ty != red_node.ty || map_node.policy != red_node.policy {
         return None;
     }
 
     let ComputeOp::Map { inputs: [x_id, y_id], arity, kind: map_op, .. } = map_node.op else {
         return None;
     };
-    let single_source = arity == 1 || (arity == 2 && x_id == y_id);
+    let single_source = arity == map_op.expected_arity() && (arity == 1 || x_id == y_id);
     if !single_source {
         return None;
     }
@@ -464,14 +465,14 @@ fn match_map_stencil(
         return None;
     };
     let map_node = nodes.get(map_id.index()).copied()?;
-    if map_node.ty != st_node.ty {
+    if map_node.ty != st_node.ty || map_node.policy != st_node.policy {
         return None;
     }
 
     let ComputeOp::Map { inputs: [x_id, y_id], arity, kind: map_op, .. } = map_node.op else {
         return None;
     };
-    let single_source = arity == 1 || (arity == 2 && x_id == y_id);
+    let single_source = arity == map_op.expected_arity() && (arity == 1 || x_id == y_id);
     if !single_source {
         return None;
     }
@@ -1507,9 +1508,7 @@ fn build_seeded_lax_inputs_pair(
     for g in [lhs, rhs] {
         for (idx, node) in g.nodes().iter().enumerate() {
             let raw_id = usize_to_u32(idx)?;
-            if !g.is_dead(ComputeNodeId(raw_id))
-                && let ComputeOp::Input { slot, .. } = node.op
-            {
+            if let (false, ComputeOp::Input { slot, .. }) = (g.is_dead(ComputeNodeId(raw_id)), node.op) {
                 max_slots = max_slots.max(usize::from(slot) + 1);
             }
         }
@@ -1521,9 +1520,7 @@ fn build_seeded_lax_inputs_pair(
     for g in [lhs, rhs] {
         for (idx, node) in g.nodes().iter().enumerate() {
             let raw_id = usize_to_u32(idx)?;
-            if !g.is_dead(ComputeNodeId(raw_id))
-                && let ComputeOp::Input { slot, shape, .. } = node.op
-            {
+            if let (false, ComputeOp::Input { slot, shape, .. }) = (g.is_dead(ComputeNodeId(raw_id)), node.op) {
                 let s = usize::from(slot);
                 let len =
                     usize::try_from(shape.elem_count()).map_err(|_| LaxEvalError::InvalidGraph)?;
@@ -1790,7 +1787,7 @@ fn eval_lax_stencil2d(
     let area_p = diam.wrapping_mul(diam) % LAX_FIELD_P;
     let inv_area_p = LaxVal::new(area_p, 1).inv_p().ok_or(LaxEvalError::ZeroDenominator)?;
     let inv_area = LaxVal { p: inv_area_p, q: inv_area_p % LAX_FIELD_Q, is_neg_inf: false };
-    let r = i32::from(radius);
+    let r = i64::from(radius);
     let w_u32 = usize_to_u32(width)?;
     let h_u32 = usize_to_u32(height)?;
     let mut out = LinearGuard::new(
@@ -1799,16 +1796,16 @@ fn eval_lax_stencil2d(
     );
 
     for y in 0..height {
-        let y_i32 = i32::try_from(y).map_err(|_| LaxEvalError::InvalidGraph)?;
+        let y_i64 = i64::from(usize_to_u32(y)?);
         for x in 0..width {
-            let x_i32 = i32::try_from(x).map_err(|_| LaxEvalError::InvalidGraph)?;
+            let x_i64 = i64::from(usize_to_u32(x)?);
             let mut acc = LaxVal::ZERO;
             let mut dy = -r;
             while dy <= r {
-                let sy = boundary.resolve_index(y_i32 + dy, h_u32);
+                let sy = boundary.resolve_index_wide(y_i64 + dy, h_u32);
                 let mut dx = -r;
                 while dx <= r {
-                    let sx = boundary.resolve_index(x_i32 + dx, w_u32);
+                    let sx = boundary.resolve_index_wide(x_i64 + dx, w_u32);
                     let raw = lax_get(src, sy * width + sx)?;
                     let v = match fused_map {
                         Some(op) => apply_lax_elem(op, raw, raw, sy, sx),
@@ -2292,62 +2289,61 @@ pub fn discover_fusion_pattern(
 ) -> Option<FusionPattern> {
     let expr = pool.get(root)?;
 
-    // 1. LoRA standard form: `Add(MatMul(W, X), MatMul(B, MatMul(A, X)))`
-    //    or concatenated form: `MatMul(Concat(W, B), Concat(X, MatMul(A, X)))`.
+    // Both LoRA forms share the inner A @ X product.
+    let lora = |w, b, x, ax| {
+        let AbstractExpr::MatMul { lhs: a, rhs, transpose_rhs: false } = pool.get(ax)? else {
+            return None;
+        };
+        (rhs == x).then_some(FusionPattern::Lora { w, x, a, b })
+    };
     if let AbstractExpr::Add(lhs, rhs) = expr {
         for (m1, m2) in [(lhs, rhs), (rhs, lhs)] {
             if let (
-                Some(AbstractExpr::MatMul { lhs: w, rhs: x1, transpose_rhs: false }),
+                Some(AbstractExpr::MatMul { lhs: w, rhs: x, transpose_rhs: false }),
                 Some(AbstractExpr::MatMul { lhs: b, rhs: ax, transpose_rhs: false }),
-            ) = (pool.get(m1), pool.get(m2))
-                && let Some(AbstractExpr::MatMul { lhs: a, rhs: x2, transpose_rhs: false }) =
-                    pool.get(ax)
-                && x1 == x2
-            {
-                return Some(FusionPattern::Lora { w, x: x1, a, b });
+            ) = (pool.get(m1), pool.get(m2)) {
+                if let Some(pattern) = lora(w, b, x, ax) {
+                    return Some(pattern);
+                }
             }
         }
     }
-    if let AbstractExpr::MatMul { lhs, rhs, transpose_rhs: false } = expr
-        && let (
-            Some(AbstractExpr::Concat { lhs: w, rhs: b, .. }),
-            Some(AbstractExpr::Concat { lhs: x1, rhs: ax, .. }),
-        ) = (pool.get(lhs), pool.get(rhs))
-        && let Some(AbstractExpr::MatMul { lhs: a, rhs: x2, transpose_rhs: false }) = pool.get(ax)
-        && x1 == x2
-    {
-        return Some(FusionPattern::Lora { w, x: x1, a, b });
-    }
-
-    // 2. RMSNorm + MatMul: `MatMul(RmsNorm(X), W)`.
-    if let AbstractExpr::MatMul { lhs, rhs, .. } = expr
-        && let Some(AbstractExpr::RmsNorm(x)) = pool.get(lhs)
-    {
+    let AbstractExpr::MatMul { lhs, rhs, transpose_rhs } = expr else {
+        return None;
+    };
+    let left = pool.get(lhs)?;
+    if let AbstractExpr::RmsNorm(x) = left {
         return Some(FusionPattern::RmsNormMatMul { x, w: rhs });
     }
+    if transpose_rhs {
+        return None;
+    }
+    if let (
+        AbstractExpr::Concat { lhs: w, rhs: b, .. },
+        Some(AbstractExpr::Concat { lhs: x, rhs: ax, .. }),
+    ) = (left, pool.get(rhs)) {
+        return lora(w, b, x, ax);
+    }
 
-    // 3. GatedMLP / SwiGLU: `MatMul(Mul(Silu(MatMul(X, W_gate)), MatMul(X, W_up)), W_down)`.
-    if let AbstractExpr::MatMul { lhs, rhs: w_down, transpose_rhs: false } = expr
-        && let Some(AbstractExpr::Mul(m1, m2)) = pool.get(lhs)
-    {
+    // GatedMLP / SwiGLU: MatMul(Mul(Silu(MatMul(X, W_gate)), MatMul(X, W_up)), W_down).
+    if let AbstractExpr::Mul(m1, m2) = left {
         for (s_side, u_side) in [(m1, m2), (m2, m1)] {
-            if let (
+            let (
                 Some(AbstractExpr::Silu(gate_mm)),
                 Some(AbstractExpr::MatMul { lhs: x_up, rhs: w_up, .. }),
-            ) = (pool.get(s_side), pool.get(u_side))
-                && let Some(AbstractExpr::MatMul { lhs: x_gate, rhs: w_gate, .. }) =
-                    pool.get(gate_mm)
-                && x_gate == x_up
-            {
-                return Some(FusionPattern::GatedMlp { x: x_gate, w_gate, w_up, w_down });
+            ) = (pool.get(s_side), pool.get(u_side)) else {
+                continue;
+            };
+            if let Some(AbstractExpr::MatMul { lhs: x, rhs: w_gate, .. }) = pool.get(gate_mm) {
+                if x == x_up {
+                    return Some(FusionPattern::GatedMlp { x, w_gate, w_up, w_down: rhs });
+                }
             }
         }
     }
 
-    // 4. FlashAttention: `MatMul(Softmax([Mask/Scale](MatMul(Q, K^T))), V)`.
-    if let AbstractExpr::MatMul { lhs, rhs: v, transpose_rhs: false } = expr
-        && let Some(AbstractExpr::Softmax { input: mut cur, .. }) = pool.get(lhs)
-    {
+    // FlashAttention: MatMul(Softmax([Mask/Scale](MatMul(Q, K^T))), V).
+    if let AbstractExpr::Softmax { input: mut cur, .. } = left {
         for _ in 0..2 {
             let Some(AbstractExpr::Scale(inner, _) | AbstractExpr::Mask(inner)) = pool.get(cur)
             else {
@@ -2356,7 +2352,7 @@ pub fn discover_fusion_pattern(
             cur = inner;
         }
         if let Some(AbstractExpr::MatMul { lhs: q, rhs: k, transpose_rhs: true }) = pool.get(cur) {
-            return Some(FusionPattern::FlashAttention { q, k, v });
+            return Some(FusionPattern::FlashAttention { q, k, v: rhs });
         }
     }
 
@@ -2481,8 +2477,7 @@ impl PrefixPruner {
             if id == self.target {
                 return PruneDecision::Keep { matched_subexprs: req_len_u16, min_ops_needed: 0 };
             }
-            if let Some(target_pat) = self.pattern
-                && discover_fusion_pattern(pool, id) == Some(target_pat)
+            if self.pattern.is_some() && discover_fusion_pattern(pool, id) == self.pattern
             {
                 return PruneDecision::Keep { matched_subexprs: req_len_u16, min_ops_needed: 0 };
             }
@@ -2500,10 +2495,8 @@ impl PrefixPruner {
         let mut has_lora_concat = false;
         if let Some(FusionPattern::Lora { w, b, x, .. }) = self.pattern {
             for &id in prefix {
-                if let Some(AbstractExpr::Concat { lhs, rhs, .. }) = pool.get(id)
-                    && ((lhs == w && rhs == b) || lhs == x)
-                {
-                    has_lora_concat = true;
+                if let Some(AbstractExpr::Concat { lhs, rhs, .. }) = pool.get(id) {
+                    has_lora_concat |= (lhs == w && rhs == b) || lhs == x;
                 }
             }
         }

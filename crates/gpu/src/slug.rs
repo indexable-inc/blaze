@@ -110,26 +110,23 @@ pub fn slug_root_code(y1: f32, y2: f32, y3: f32) -> u32 {
 }
 
 /// Guarded quadratic root solver along `y = 0` (`SolveHorizPoly`) in plain Rust.
-#[allow(unused_assignments, reason = "WGSL var requires initializer before conditional assignment")]
 #[gpu::helper]
 pub fn slug_solve_horiz(p12: Vec4, p3: Vec2) -> Vec2 {
     let a: Vec2 = p12.xy() - p12.zw() * 2.0 + p3;
     let b: Vec2 = p12.xy() - p12.zw();
-    let mut t1: f32 = 0.0;
-    let mut t2: f32 = 0.0;
     if abs(a.y) < 0.000015258789 {
         let mut denom_b: f32 = b.y;
         if denom_b == 0.0 {
             denom_b = 1.0;
         }
-        t1 = (p12.y * 0.5) / denom_b;
-        t2 = t1;
-    } else {
-        let d: f32 = sqrt((b.y * b.y - a.y * p12.y).max(0.0));
-        let ra: f32 = 1.0 / a.y;
-        t1 = (b.y - d) * ra;
-        t2 = (b.y + d) * ra;
+        let t: f32 = (p12.y * 0.5) / denom_b;
+        let root: f32 = (a.x * t - b.x * 2.0) * t + p12.x;
+        return vec2(root, root);
     }
+    let d: f32 = sqrt((b.y * b.y - a.y * p12.y).max(0.0));
+    let ra: f32 = 1.0 / a.y;
+    let t1: f32 = (b.y - d) * ra;
+    let t2: f32 = (b.y + d) * ra;
     vec2(
         (a.x * t1 - b.x * 2.0) * t1 + p12.x,
         (a.x * t2 - b.x * 2.0) * t2 + p12.x,
@@ -137,26 +134,23 @@ pub fn slug_solve_horiz(p12: Vec4, p3: Vec2) -> Vec2 {
 }
 
 /// Guarded quadratic root solver along `x = 0` (`SolveVertPoly`) in plain Rust.
-#[allow(unused_assignments, reason = "WGSL var requires initializer before conditional assignment")]
 #[gpu::helper]
 pub fn slug_solve_vert(p12: Vec4, p3: Vec2) -> Vec2 {
     let a: Vec2 = p12.xy() - p12.zw() * 2.0 + p3;
     let b: Vec2 = p12.xy() - p12.zw();
-    let mut t1: f32 = 0.0;
-    let mut t2: f32 = 0.0;
     if abs(a.x) < 0.000015258789 {
         let mut denom_b: f32 = b.x;
         if denom_b == 0.0 {
             denom_b = 1.0;
         }
-        t1 = (p12.x * 0.5) / denom_b;
-        t2 = t1;
-    } else {
-        let d: f32 = sqrt((b.x * b.x - a.x * p12.x).max(0.0));
-        let ra: f32 = 1.0 / a.x;
-        t1 = (b.x - d) * ra;
-        t2 = (b.x + d) * ra;
+        let t: f32 = (p12.x * 0.5) / denom_b;
+        let root: f32 = (a.y * t - b.y * 2.0) * t + p12.y;
+        return vec2(root, root);
     }
+    let d: f32 = sqrt((b.x * b.x - a.x * p12.x).max(0.0));
+    let ra: f32 = 1.0 / a.x;
+    let t1: f32 = (b.x - d) * ra;
+    let t2: f32 = (b.x + d) * ra;
     vec2(
         (a.y * t1 - b.y * 2.0) * t1 + p12.y,
         (a.y * t2 - b.y * 2.0) * t2 + p12.y,

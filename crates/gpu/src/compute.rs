@@ -307,8 +307,9 @@ pub const fn check_launch_entry_covered(
 
 /// Safe disjoint per-thread output view backed by a [`RawOut<T>`].
 ///
-/// Every write is keyed on an unforgeable [`&Thread`], guaranteeing disjoint element ownership
-/// across invocations without requiring `unsafe` at call sites.
+/// Host views are single-threaded because [`RawOut`] contains cells. Device kernels
+/// must use one consistent partition (including dimensions) per output per launch.
+/// 1D operations admit only the first row and 2D operations only the first plane.
 pub struct Out<'a, T: Pod> {
     raw: &'a RawOut<T>,
 }
@@ -336,12 +337,13 @@ impl<'a, T: Pod> Out<'a, T> {
         self.raw.is_empty()
     }
 
-    /// Writes `value` at this thread's 1D index `t.global().x`. Panics if out of bounds.
+    /// Writes at `t.global().x`. Panics outside the first row or the output.
     #[inline]
     pub fn write(&self, t: &Thread, value: T) {
-        let i = t.global().x as usize;
-        // SAFETY: `Thread` is unforgeable and unique per invocation, so index `t.global().x` is
-        // disjoint across all threads in a 1D dispatch; `RawOut::write` enforces bounds.
+        let g = t.global();
+        assert!(g.y == 0 && g.z == 0, "Out::write outside first row");
+        let i = g.x as usize;
+        // SAFETY: Only (i, 0, 0) accesses slot i in the 1D partition. RawOut checks bounds.
         unsafe { self.raw.write(i, value) };
     }
 
@@ -349,20 +351,23 @@ impl<'a, T: Pod> Out<'a, T> {
     /// write occurred (convenient for tail-padded grids from [`Grid::cover`]).
     #[inline]
     pub fn try_write(&self, t: &Thread, value: T) -> bool {
-        let i = t.global().x as usize;
-        if i >= self.raw.len() {
+        let g = t.global();
+        let i = g.x as usize;
+        if g.y != 0 || g.z != 0 || i >= self.raw.len() {
             return false;
         }
-        // SAFETY: `Thread` is unique per invocation and `i < self.raw.len()` was just checked.
+        // SAFETY: Only (i, 0, 0) accesses this in-bounds slot in the 1D partition.
         unsafe { self.raw.write(i, value) };
         true
     }
 
-    /// Reads this thread's own 1D element `t.global().x`.
+    /// Reads this thread's own 1D element. Panics outside the first row or the output.
     #[inline]
     pub fn read(&self, t: &Thread) -> T {
-        let i = t.global().x as usize;
-        // SAFETY: Index `t.global().x` is owned exclusively by this thread; bounds checked inside.
+        let g = t.global();
+        assert!(g.y == 0 && g.z == 0, "Out::read outside first row");
+        let i = g.x as usize;
+        // SAFETY: Only (i, 0, 0) writes slot i in the 1D partition. RawOut checks bounds.
         unsafe { self.raw.read(i) }
     }
 
@@ -371,13 +376,16 @@ impl<'a, T: Pod> Out<'a, T> {
     #[inline]
     pub fn write_2d(&self, t: &Thread, width: u32, height: u32, value: T) -> bool {
         let g = t.global();
+        if g.z != 0 {
+            return false;
+        }
         let Some(idx) = pixel_index(g.x as u64, g.y as u64, width, height) else {
             return false;
         };
         if idx >= self.raw.len() {
             return false;
         }
-        // SAFETY: Each 2D thread `(g.x, g.y)` maps injectively to `g.y * width + g.x`.
+        // SAFETY: z is zero and x < width, so y * width + x is injective at this width.
         unsafe { self.raw.write(idx, value) };
         true
     }
@@ -385,9 +393,12 @@ impl<'a, T: Pod> Out<'a, T> {
     /// Writes `value` at `offset` within this thread's exclusive [`Chunks<N>`] slice.
     #[inline]
     pub fn write_chunk<const N: usize>(&self, t: &Thread, chunks: Chunks<N>, offset: usize, value: T) {
+        let g = t.global();
+        assert!(g.y == 0 && g.z == 0, "Out::write_chunk outside first row");
         assert!(offset < N, "Out::write_chunk offset {offset} out of chunk size {N}");
         let idx = chunks.range_for(t).start + offset;
-        // SAFETY: Distinct threads own disjoint ranges `[id * N .. (id + 1) * N)`.
+        // SAFETY: First-row x values are unique, and checked ranges of N slots
+        // cannot overlap. The offset fits this range and RawOut checks the index.
         unsafe { self.raw.write(idx, value) };
     }
 
@@ -404,13 +415,17 @@ impl<'a, T: Pod> Out<'a, T> {
         height: u32,
         value: T,
     ) -> bool {
+        if t.global().z != 0 {
+            return false;
+        }
         let Some(idx) = tiles.index_for(t, lx, ly, width, height) else {
             return false;
         };
         if idx >= self.raw.len() {
             return false;
         }
-        // SAFETY: Distinct 2D threads own non-overlapping `W × H` tiles.
+        // SAFETY: z is zero. With fixed tile dimensions and row width, index_for
+        // accepts only pixels within this lane's disjoint tile and the image.
         unsafe { self.raw.write(idx, value) };
         true
     }

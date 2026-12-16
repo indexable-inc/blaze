@@ -15,8 +15,8 @@ use blaze_own::{Alloc, DropWith, LinearGuard};
 use blaze_own::cap::Vec;
 
 use crate::numeric::{
-    f32_trunc_integer, f64_to_f32, f64_trunc_integer, u32_to_usize, u64_low_u32, u64_to_f32,
-    u64_to_f64,
+    f32_trunc_integer, f64_to_f32, f64_trunc_integer, roundtrip_float16, u32_to_usize,
+    u64_to_f32, u64_to_f64,
 };
 
 /// Typed error returned by [`eval_f32`] and [`eval_f32_verified`].
@@ -564,7 +564,8 @@ fn eval_flash_attention(p: FlashEval<'_>) -> Vec<f32> using alloc: Alloc<'_> {
 #[inline]
 fn cast_f32(x: f32, target: ScalarTy) -> f32 {
     match target {
-        ScalarTy::F16 | ScalarTy::Bf16 | ScalarTy::Fp8 | ScalarTy::F32 | ScalarTy::F64 => x,
+        ScalarTy::F16 | ScalarTy::Bf16 => roundtrip_float16(x, target),
+        ScalarTy::Fp8 | ScalarTy::F32 | ScalarTy::F64 => x,
         ScalarTy::I8 => roundtrip_int(x, i128::from(i8::MIN), i128::from(i8::MAX)),
         ScalarTy::I16 => roundtrip_int(x, i128::from(i16::MIN), i128::from(i16::MAX)),
         ScalarTy::I32 => roundtrip_int(x, i128::from(i32::MIN), i128::from(i32::MAX)),
@@ -607,10 +608,6 @@ fn i64_to_f64(value: i64) -> f64 {
 
 fn usize_to_u64(value: usize) -> u64 {
     u64::try_from(value).expect("usize fits in u64")
-}
-
-fn usize_to_i32_bits(value: usize) -> i32 {
-    u64_low_u32(usize_to_u64(value)).cast_signed()
 }
 
 /// Pure `#![no_std]` deterministic `exp(x)` for `f32` via `f64` Cody-Waite range reduction and
@@ -839,21 +836,23 @@ fn eval_stencil2d(
     fused_map: Option<(ElemOp, ScalarTy)>,
 ) -> Vec<f32> using alloc: Alloc<'_> {
     let mut out = Vec::from_elem(0.0_f32, width * height);
-    let r = i32::from(radius);
+    let r = i64::from(radius);
     let diam = 2 * usize::from(radius) + 1;
     let inv_area = 1.0_f32 / u64_to_f32(usize_to_u64(diam * diam));
     let width_u32 = u32::try_from(width).expect("width fits in u32");
     let height_u32 = u32::try_from(height).expect("height fits in u32");
 
     for y in 0..height {
+        let row = i64::from(u32::try_from(y).expect("row within height"));
         for x in 0..width {
+            let col = i64::from(u32::try_from(x).expect("column within width"));
             let mut acc = 0.0_f32;
             let mut dy = -r;
             while dy <= r {
-                let sy = boundary.resolve_index(usize_to_i32_bits(y) + dy, height_u32);
+                let sy = boundary.resolve_index_wide(row + dy, height_u32);
                 let mut dx = -r;
                 while dx <= r {
-                    let sx = boundary.resolve_index(usize_to_i32_bits(x) + dx, width_u32);
+                    let sx = boundary.resolve_index_wide(col + dx, width_u32);
                     let raw = input[sy * width + sx];
                     let v = match fused_map {
                         Some((op, ty)) => apply_unary_elem_f32(raw, op, sy, sx, ty),

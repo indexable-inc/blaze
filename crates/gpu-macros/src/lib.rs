@@ -216,7 +216,18 @@ fn parse_visibility(tokens: &[TokenTree], pos: &mut usize) -> Vec<TokenTree> {
     if *pos < tokens.len() && is_ident(&tokens[*pos], "pub") {
         vis.push(tokens[*pos].clone());
         *pos += 1;
-        if matches!(tokens.get(*pos), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis) {
+        // In a tuple struct, `pub (u32)` and `pub (crate::Word)` put the
+        // field type immediately after `pub`. Only consume a visibility.
+        let Some(TokenTree::Group(g)) = tokens.get(*pos) else { return vis };
+        if g.delimiter() != Delimiter::Parenthesis {
+            return vis;
+        }
+        let mut inner = g.stream().into_iter();
+        let Some(first) = inner.next() else { return vis };
+        if is_ident(&first, "in")
+            || (inner.next().is_none()
+                && (is_ident(&first, "crate") || is_ident(&first, "self") || is_ident(&first, "super")))
+        {
             vis.push(tokens[*pos].clone());
             *pos += 1;
         }
@@ -1193,6 +1204,35 @@ fn expand_pod(input: TokenStream) -> Result<TokenStream, Error> {
 
     let mut block = TokenStream::new();
     if !fields.is_empty() {
+        // A default expression containing `<<` can look like an opening
+        // generic to the comma splitter. Require the compiler to confirm
+        // coverage even for a missing ZST, which the size sum cannot see.
+        // let _: fn(Name) = |Name { field: _, ... }| {};
+        push_ident(&mut block, "let", span);
+        push_ident(&mut block, "_", span);
+        push_punct(&mut block, ':', Spacing::Alone, span);
+        push_ident(&mut block, "fn", span);
+        let mut ty = TokenStream::new();
+        ty.extend([TokenTree::Ident(name.clone())]);
+        push_group(&mut block, Delimiter::Parenthesis, ty, span);
+        push_punct(&mut block, '=', Spacing::Alone, span);
+        push_punct(&mut block, '|', Spacing::Alone, span);
+        block.extend([TokenTree::Ident(name.clone())]);
+        let mut pattern = TokenStream::new();
+        for (index, field) in fields.iter().enumerate() {
+            match &field.ident {
+                Some(id) => pattern.extend([TokenTree::Ident(id.clone())]),
+                None => push_lit_usize(&mut pattern, index, span),
+            }
+            push_punct(&mut pattern, ':', Spacing::Alone, span);
+            push_ident(&mut pattern, "_", span);
+            push_punct(&mut pattern, ',', Spacing::Alone, span);
+        }
+        push_group(&mut block, Delimiter::Brace, pattern, span);
+        push_punct(&mut block, '|', Spacing::Alone, span);
+        push_group(&mut block, Delimiter::Brace, TokenStream::new(), span);
+        push_punct(&mut block, ';', Spacing::Alone, span);
+
         push_ident(&mut block, "const", span);
         push_ident(&mut block, "fn", span);
         push_ident(&mut block, "pod", span);
@@ -1269,7 +1309,10 @@ fn expand_pod(input: TokenStream) -> Result<TokenStream, Error> {
     push_group(&mut out, Delimiter::Brace, block, span);
     push_punct(&mut out, ';', Spacing::Alone, span);
 
-    // unsafe impl ::gpu::Pod for #name {}
+    // SAFETY: Only concrete C or transparent structs reach this impl.
+    // The exhaustive pattern and field projections require Pod for every
+    // field, so all bit patterns are valid. Equality with the sum of their
+    // sizes excludes both interior and trailing padding, including for ZSTs.
     push_ident(&mut out, "unsafe", span);
     push_ident(&mut out, "impl", span);
     push_path(&mut out, &["gpu", "Pod"], span);

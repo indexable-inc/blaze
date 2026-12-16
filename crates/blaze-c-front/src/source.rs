@@ -11,12 +11,9 @@
 use core::fmt;
 
 use blaze_c::{HeaderId, NONE, Origin, RelPath, Root};
-use blaze_ids::{ContentId, Hasher};
+use blaze_ids::ContentId;
 use blaze_own::cap::{CompactString, CompactVec};
 use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Refused};
-
-/// Domain tag for raw source content digests.
-const SOURCE_DIGEST_DOMAIN: &str = "blaze-c-front source bytes";
 
 /// Maximum file length accepted into [`SourceMap`] (strictly below [`blaze_c::NONE`]).
 pub const MAX_SOURCE_BYTES: u32 = NONE - 1;
@@ -344,9 +341,8 @@ impl SourceMap {
             .ok_or(SourceError::TooManyFiles)?;
         let header = HeaderId(id_raw);
 
-        let mut hasher = Hasher::new(SOURCE_DIGEST_DOMAIN);
-        hasher.part(raw);
-        let content_digest = hasher.finish();
+        // Match the import read list, before BOM removal and line splicing.
+        let content_digest = blaze_c::model::content_digest(raw);
 
         let path = LinearGuard::new(
             CompactString::try_from_str(path_str)?,

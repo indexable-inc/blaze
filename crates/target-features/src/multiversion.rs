@@ -93,6 +93,8 @@ impl<A: Allocator> Eq for Level<A> {}
 /// Why a function's levels are no plan.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Refusal<'a> {
+    /// The requested feature table disagrees with the target triple.
+    ArchMismatch { triple: &'a str, arch: TargetArch },
     /// Level `at` (from 0) is empty, or names an empty feature (`"avx2,,fma"`).
     Empty { at: usize },
     /// `name`, in level `level`, is no CPU of the target and no target feature of its arch.
@@ -108,6 +110,10 @@ pub enum Refusal<'a> {
 impl fmt::Display for Refusal<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Refusal::ArchMismatch { triple, arch } => write!(
+                f,
+                "target `{triple}` cannot use the {arch:?} feature table for `#[blaze::multiversion]`"
+            ),
             Refusal::Empty { at } => write!(
                 f,
                 "level {at} of `#[blaze::multiversion]` is empty or names an empty feature: a \
@@ -194,6 +200,35 @@ impl<A: Allocator + Clone> Plan<A> {
         levels: &[&'a str],
         alloc: A,
     ) -> Result<Plan<A>, Refusal<'a>> {
+        // Explicit lists bypass CPU lookup, and some CPU models (Wasm mvp) have
+        // no features to resolve. Check the table before either path. A custom
+        // target with an unrecognized prefix can still supply its own arch.
+        let cpus = cpus::of(triple);
+        // A triple's architecture component can differ from cfg(target_arch),
+        // particularly on the feature-only cross targets without CPU records.
+        let prefix = triple.split_once('-').map_or(triple, |(prefix, _)| prefix);
+        let expected = match prefix {
+            "i386" | "i486" | "i586" | "i686" | "x86_64h" => TargetArch::X86,
+            "aarch64_be" | "aarch64_32" | "arm64" | "arm64e" => TargetArch::AArch64,
+            "powerpc64le" | "powerpc64le_elfv2" => TargetArch::PowerPC,
+            "bpfel" | "bpfeb" => TargetArch::Bpf,
+            "mipsel" | "mips64el" | "mipsisa32r6" | "mipsisa32r6el"
+            | "mipsisa64r6" | "mipsisa64r6el" => TargetArch::Mips,
+            "sparcv9" => TargetArch::Sparc,
+            "armeb" => TargetArch::Arm,
+            name if name.strip_prefix("armv")
+                .or_else(|| name.strip_prefix("armebv"))
+                .or_else(|| name.strip_prefix("thumbv"))
+                .is_some_and(|v| v.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                    && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')) => TargetArch::Arm,
+            name if name.strip_prefix("riscv32")
+                .or_else(|| name.strip_prefix("riscv64"))
+                .is_some_and(|isa| isa.bytes().all(|b| b"iemafdcg".contains(&b))) => TargetArch::RiscV,
+            name => TargetArch::from_target_arch(name),
+        };
+        if expected != arch && (expected != TargetArch::Other || cpus.is_some()) {
+            return Err(Refusal::ArchMismatch { triple, arch });
+        }
         let levels = if levels.is_empty() { default_levels(arch) } else { levels };
         if levels.len() > MOST_LEVELS {
             return Err(Refusal::TooMany { levels: levels.len() });
@@ -202,7 +237,7 @@ impl<A: Allocator + Clone> Plan<A> {
         let mut clones: OwnVec<Level<A>, A> = OwnVec::with_capacity_in(levels.len(), alloc.clone());
         let mut names: FixedVec<&'a str, MOST_LEVELS> = FixedVec::new();
         for (at, &name) in levels.iter().enumerate() {
-            let named = level_features(triple, arch, at, name)?;
+            let named = level_features(triple, cpus, arch, at, name)?;
             let features = unit.union(&named).implied_in(arch);
             let added: TargetFeatureSet =
                 features.iter().filter(|it| !unit.contains(*it)).collect();
@@ -276,6 +311,7 @@ fn hash_set(hasher: &mut Hasher, set: &TargetFeatureSet) {
 /// them, or each feature of a comma-separated list, which must be of `arch`'s table.
 fn level_features<'a>(
     triple: &'a str,
+    cpus: Option<&cpus::Cpus>,
     arch: TargetArch,
     at: usize,
     name: &'a str,
@@ -289,7 +325,7 @@ fn level_features<'a>(
             .ok_or(Refusal::Unknown { level: name, name: feature, triple })
     };
     let mut set = TargetFeatureSet::EMPTY;
-    if let Some(cpu) = cpus::of(triple).and_then(|it| it.features(name)) {
+    if let Some(cpu) = cpus.and_then(|it| it.features(name)) {
         for &feature in cpu {
             // rustc's cfg output also records static CRT linkage on targets such as musl.
             // It is fixed for the program and cannot be dispatched on.
@@ -601,7 +637,7 @@ mod tests {
         }
         let wrong_arch =
             Plan::new_in(LINUX, TargetArch::AArch64, &TargetFeatureSet::EMPTY, &["x86-64-v3"], a());
-        assert!(matches!(wrong_arch, Err(Refusal::Unknown { .. })));
+        assert!(matches!(wrong_arch, Err(Refusal::ArchMismatch { .. })));
     }
 
     #[test]

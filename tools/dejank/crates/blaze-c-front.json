@@ -1,7 +1,7 @@
 {
   "crate": "blaze-c-front",
   "status": "dirty",
-  "wave": 2,
+  "wave": 3,
   "last_pr": 3953,
   "fixed": [
     {
@@ -38,16 +38,43 @@
         "crates/blaze-c-front/src/lib.rs",
         "crates/blaze-c/src/lib.rs"
       ],
-      "blocked_by": "Requires workspace manifest and dependency changes outside H89."
+      "blocked_by": "The physical merge needs manifest, lockfile, directory and workspace metadata edits outside H120. No new dependency or independent caller blocks it."
     }
   ],
   "placement": {
     "optimal": false,
     "split_candidates": [],
-    "notes": "Architecture merge 14 identifies no independent client for this FrontEffect provider. Absorb it into blaze-c behind an opt-in module."
+    "notes": "Move all seven files into blaze-c::front_aro behind the nondefault aro feature. The existing front module remains the provider interface."
   },
   "conclusions": [
-    "H89 source audit — AroFrontEnd::step is the provider boundary for blaze-c. Keep header import independent of parser activation.",
-    "AroFrontEnd::step drives preprocessing. Parsing is separate and requires the Done state."
+    "H120 Track A. Source review of both src trees, manifests, workspace references and lockfile. Regression cases added. Compilation, execution and smoke verification excluded by the task. H120 fixes are recorded here until a PR number is available for fixed.",
+    "H120 source fix in ast.rs, lex.rs, parser.rs, pp.rs, tests.rs. Derive preprocessing and literal behavior from the keyed C target. Use CAbi::data_model, integer layouts and CTarget::wchar_kind. Cover ILP32, LP64, LLP64, Windows, Darwin, byte order, pointer-sized typedefs, int128 availability, scalar widths and alignment. Remove the invented macOS version. Distinguish strict C, GNU and C++ predefines. Make feature operators visible to defined and ifdef. Share radix, suffix and width logic, keep #if at intmax width, enforce dialect and character bounds and diagnose unterminated tokens.",
+    "H120 source fix in pp.rs, source.rs, tests.rs. Keep include answers, source identities and terminal state consistent. Use the importer's raw content digest, directory decoding, exact path membership and replace-on-use search buffer. Reject empty requests, wrong FileNo or place and drive prefixes hidden by normalization. Preserve literal angle probe names. The standalone driver completes missing probes and reports required includes instead of returning a partial stream.",
+    "H120 source fix in ast.rs, lex.rs, parser.rs, pp.rs, tests.rs. Protect compact parser and preprocessing state. Retain a pack marker per definition, validate the complete pragma before mutation, reject unavailable __int128 and invalid root or side-table references, and check traversal counts. Guard oversized lexer offsets, interner growth and the reserved macro symbol. Validate request macro names against the model and reject truncated replacement text.",
+    "Only the packaging move remains open in this audit. The parser builds syntax and records pack events. It has no competing struct, union, enum or bitfield layout engine.",
+    "AroFrontEnd::step takes PpInput and returns Result<FrontState, PpError>. Parsing requires Done. This is not a CFrontEnd implementation. There are no FrontRequest or FrontOutput types here.",
+    "The ordinary AST stores 32/64-bit width and sign. It refuses bit-precise literal nodes. Preprocessing supports 16-bit short, 32-bit int and 64-bit long long in the three documented models. Other models return UnsupportedAbi.",
+    "Merge #14 plan only. blaze-c-front moves to blaze-c::front_aro under the opt-in aro feature. No workspace package depends on blaze-c-front. Root Cargo.toml declares the path in workspace.dependencies and discovers crates/* by glob. No external Rust imports of blaze_c_front were found. blaze-manifest/native enables optional dep:blaze-c. Leave that edge and its features unchanged.",
+    "Merge #14 overlap. Core modules are canon, differ, finding, front, grammar, import, key, model, place, render, view. Incoming modules are ast, lex, parser, pp, source. The private tests module stays nested. No public root export collision. The sole same-named public declaration across the trees is model::MOST_DEPTH (u32, declaration type nesting) and ast::MOST_DEPTH (usize, AST walk), both 256. Keep separate module paths. Keep Tok/TokKind for import grammar, RawToken/PpToken/TokenKind for C syntax, Origin for model locations and Span for raw and synthetic token ranges. Use Span::to_origin only after mapping source headers.",
+    "Merge #14 dependency diff. Remove blaze-c-front -> blaze-c. Shared normal dependencies are blaze-hash, blaze-ids, blaze-own. Only blaze-c uses blaze-format-core and blaze-hex. Both use blaze-own/testing and blaze-sim in tests. After removing the self edge the remaining normal dependencies are a strict subset. Dev dependencies and doctest=false match. No new dependencies.",
+    "Merge #14 contract. Keep Request, CTarget, CDialect, FrontInput, FrontState, FrontEffect::Read, SearchList, FrontError and CFrontEnd::finish -> Result<DeclsBuilder<'a>, FrontError> in the core. Aro supplies pending reads through next_front_effect and an AST via parse_preprocessed. A future provider needs a stable next_effect borrow, deadline handling, HeaderId to FileNo and model-header mappings, typed diagnostics and real AST-to-declaration lowering. Successful probes and skipped files consume FileNo without adding sources. Do not fabricate a finish result or require lowering for the move.",
+    "Merge #14 move crates/blaze-c-front/src/lib.rs -> crates/blaze-c/src/front_aro/mod.rs",
+    "Merge #14 move crates/blaze-c-front/src/ast.rs -> crates/blaze-c/src/front_aro/ast.rs",
+    "Merge #14 move crates/blaze-c-front/src/lex.rs -> crates/blaze-c/src/front_aro/lex.rs",
+    "Merge #14 move crates/blaze-c-front/src/parser.rs -> crates/blaze-c/src/front_aro/parser.rs",
+    "Merge #14 move crates/blaze-c-front/src/pp.rs -> crates/blaze-c/src/front_aro/pp.rs",
+    "Merge #14 move crates/blaze-c-front/src/source.rs -> crates/blaze-c/src/front_aro/source.rs",
+    "Merge #14 move crates/blaze-c-front/src/tests.rs -> crates/blaze-c/src/front_aro/tests.rs",
+    "Merge #14 step 1. Capture standalone test names and results before the move. Add aro = [] in crates/blaze-c/Cargo.toml under [features]. Keep model-front-end independent. Add #[cfg(feature = \"aro\")] pub mod front_aro; in crates/blaze-c/src/lib.rs. Do not enable aro by default, through cfg(test) alone, or on workspace dependency edges.",
+    "Merge #14 step 2. Move the seven files together. Keep the incoming pub use lists inside front_aro, including AroFrontEnd and the preprocessing, syntax and source types. Remove duplicate crate-only attributes in mod.rs. Inherit the destination no_std, allocator_api, register_tool, custom_inner_attributes, sans_io, lint and forbid(unsafe_code) settings. Retain module-level sans_io. No new alloc or std imports.",
+    "Merge #14 step 3. First rewrite incoming crate::{ast,lex,parser,pp,source} paths individually to crate::front_aro::<module> and crate::{AroFrontEnd, FrontParseError, ParseError} to super::{AroFrontEnd, FrontParseError, ParseError} in tests. Rewrite incoming blaze_c:: to crate:: including front::SearchDir, model helpers and doc links. Preserve digest domain strings. Keep the existing front.rs and its reexports unchanged.",
+    "Merge #14 step 4. Port workspace edition 2024 source to blaze-2026.11 rules, especially casts, finite enum matches, linear ownership, explicit DropWith and using alloc. Keep Stage-0 syntax. Keep the existing cfg(test) tests child of front_aro and inline lexer tests. Keep original blaze-c tests at the root. Run the aro feature in CI so parser tests stay covered.",
+    "Merge #14 step 5. Remove crates/blaze-c-front/Cargo.toml and the empty package directory. Delete the blaze-c-front workspace dependency from root Cargo.toml. No explicit member line exists. Regenerate Cargo.lock to drop its package entry. Refresh architecture and crate inventories, reconcile tools/ratchets/{casts,discarded-errors,dups,fmt,recursion,stops}.txt, and retire the old crate audit after preserving its history. No compatibility crate or default reexport.",
+    "Merge #14 pending verification 1. Before removal run blaze test -p blaze-c-front and blaze test -p blaze-c. Save test inventories and golden outputs.",
+    "Merge #14 pending verification 2. Run blaze check -p blaze-c --no-default-features and blaze test -p blaze-c. Confirm front_aro is excluded and the existing model tests still run.",
+    "Merge #14 pending verification 3. Run blaze check -p blaze-c --features model-front-end and blaze check -p blaze-manifest --features native. Inspect the resolved graph for no aro activation or new dependencies.",
+    "Merge #14 pending verification 4. Run blaze check -p blaze-c --features aro, blaze test -p blaze-c --features aro and blaze test -p blaze-c --features aro,model-front-end. Compare standalone cases with front_aro::tests and front_aro::lex, including Counting and all three blaze-sim oracles.",
+    "Merge #14 pending verification 5. Compare LP64 Darwin/Linux, LLP64 Windows and big-endian ILP32 predefines, #if versus AST literal typing, pack markers, spans, include search/replay and diagnostics. Require identical canonical bytes, request/read keys, first_difference results and rendered layouts for unchanged core inputs.",
+    "Merge #14 pending verification 6. Inspect manifests, lockfile and source imports for stale package references. Run the Stage-0 workspace library pass, dups check, dups vocab-check, dups jank and exact-tree blaze-smoke 2 before landing."
   ]
 }

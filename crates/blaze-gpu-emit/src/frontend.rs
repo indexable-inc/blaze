@@ -165,10 +165,10 @@ pub fn cost_model_from_profile(name: &'static str, profile: &HardwareProfile) ->
 /// Extracts the primary schedulable matrix/tiling [`ProblemSpec`] from a [`ComputeGraph`].
 pub fn problem_spec_for_graph(graph: &ComputeGraph) -> Option<ProblemSpec> {
     // Prefer the graph's primary output node, then scan backward for the dominant tiled op.
-    if let Some(&out_id) = graph.outputs().first()
-        && let Some(spec) = problem_spec_for_node(graph, out_id)
-    {
-        return Some(spec);
+    if let Some(&out_id) = graph.outputs().first() {
+        if let Some(spec) = problem_spec_for_node(graph, out_id) {
+            return Some(spec);
+        }
     }
     let nodes = graph.nodes();
     for idx in (0..nodes.len()).rev() {
@@ -839,9 +839,7 @@ fn parse_expr<'src>(
 
     // Optional infix scaling or elementwise binary op (`s * 0.35355338`, `a + b`, etc.).
     p.skip_ws();
-    if let Some(op_byte) = p.peek()
-        && matches!(op_byte, b'*' | b'+' | b'-')
-    {
+    if let Some(op_byte @ (b'*' | b'+' | b'-')) = p.peek() {
         // Peek ahead only when not followed by newline starting a new statement.
         p.pos += 1;
         node_id = lower_infix_tensor_op(p, ctx, policy, node_id, op_byte)?;
@@ -1223,9 +1221,7 @@ fn parse_for_body<'src>(
             *p = save;
         }
     } else if let Ok(ident) = p.parse_ident() {
-        if let Some(f) = ctx.lookup_float_const(ident)
-            && p.eat_byte(b'*')
-        {
+        if let Some(f) = ctx.lookup_float_const(ident).filter(|_| p.eat_byte(b'*')) {
             leading_scale = Some(f);
         } else {
             *p = save;
@@ -1236,10 +1232,11 @@ fn parse_for_body<'src>(
 
     // Check for reduction comprehension: `sum|max|min|mul|prod[rvar: rext](...)`.
     let save_red = *p;
-    if let Ok(kw) = p.parse_ident()
-        && let Some(monoid) = parse_monoid_name(kw)
-        && p.eat_byte(b'[')
-    {
+    let reduction = match p.parse_ident() {
+        Ok(kw) => parse_monoid_name(kw).filter(|_| p.eat_byte(b'[')),
+        Err(_) => None,
+    };
+    if let Some(monoid) = reduction {
         let rvar = p.parse_ident()?;
         p.expect_byte(b':', "`:`")?;
         let rext = p.parse_dim(ctx)?;
@@ -1359,16 +1356,16 @@ fn parse_map_body_expr<'src>(
 ) -> Result<ComputeNodeId, FrontendError> using alloc: Alloc<'_> {
     // Unary call inside comprehension: `exp(x[i, j])` or `causal_mask(x[i, j])`.
     let save = *p;
-    if let Ok(fname) = p.parse_ident()
-        && p.eat_byte(b'(')
-    {
-        let inner = parse_map_body_expr(p, ctx, policy, expected_dims, line)?;
-        p.expect_byte(b')', "`)`")?;
-        return match fname {
-            "exp" => Ok(ctx.graph.exp(inner, policy)),
-            "causal_mask" => Ok(ctx.graph.causal_mask(inner, policy)),
-            _ => Err(FrontendError::UnknownIdentifier { line }),
-        };
+    if let Ok(fname) = p.parse_ident() {
+        if p.eat_byte(b'(') {
+            let inner = parse_map_body_expr(p, ctx, policy, expected_dims, line)?;
+            p.expect_byte(b')', "`)`")?;
+            return match fname {
+                "exp" => Ok(ctx.graph.exp(inner, policy)),
+                "causal_mask" => Ok(ctx.graph.causal_mask(inner, policy)),
+                _ => Err(FrontendError::UnknownIdentifier { line }),
+            };
+        }
     }
     *p = save;
 
@@ -1378,9 +1375,7 @@ fn parse_map_body_expr<'src>(
 
     // Optional binary operator (`* scale`, `* y[i, j]`, `+ y[i, j]`, `- y[i, j]`).
     p.skip_ws();
-    if let Some(op_byte) = p.peek()
-        && matches!(op_byte, b'*' | b'+' | b'-')
-    {
+    if let Some(op_byte @ (b'*' | b'+' | b'-')) = p.peek() {
         p.pos += 1;
         if op_byte == b'*' {
             if p.peek_number_start() {
@@ -1389,10 +1384,10 @@ fn parse_map_body_expr<'src>(
             }
             let save_rhs = *p;
             let rhs_ident = p.parse_ident()?;
-            if !p.eat_byte(b'[')
-                && let Some(factor) = ctx.lookup_float_const(rhs_ident)
-            {
-                return Ok(ctx.graph.scale(lhs, factor, policy));
+            if !p.eat_byte(b'[') {
+                if let Some(factor) = ctx.lookup_float_const(rhs_ident) {
+                    return Ok(ctx.graph.scale(lhs, factor, policy));
+                }
             }
             *p = save_rhs;
         }
