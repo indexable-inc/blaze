@@ -136,8 +136,8 @@ const CALLEE_SAVED_FP_MASK: u32 = a64_abi::CALLEE_SAVED_FP_MASK;
 /// Both allocators intersect this union with physical definitions.
 const ALL_CALL_ARG_PHYS_MASK: u64 = a64_abi::ALL_CALL_ARG_PHYS_MASK;
 
-/// Bitmask of AAPCS64 return-value physical regs (`X0..=X7`, `V0..=V7`).
-const RET_VAL_PHYS_MASK: u64 = a64_abi::RET_VAL_PHYS_MASK;
+/// AAPCS64 floating-point return registers (`V0..=V7`).
+const RET_FP_PHYS_MASK: u64 = a64_abi::RET_VAL_PHYS_MASK & (0xffu64 << 32);
 
 /// True iff `op` is a full-width register-preserving self-move (`dst == src`) that can be elided
 /// when unpinned and noteless.
@@ -3041,7 +3041,9 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     // instructions in reverse DFS order, so one compact stack suffices.
     let mut implicit_uses: Vec<u64, Alloc<'a>> =
         Vec::with_capacity_in(call_sites.len() + n_returns, alloc);
-    let ret_allowed_mask = (u64::from(func.ret_live_gprs) & 0xff) | (0xffu64 << 32);
+    // A declared GPR result may pass through from entry without a physical definition.
+    // MFunc has no FP result mask, so only infer FP results from reaching definitions.
+    let ret_gpr_live = u64::from(func.ret_live_gprs) & 0xff;
 
     // Prune liveness to upward-exposed (cross-block) `VReg`s and compute per-block `PReg` use/def
     // masks in one pass. A `VReg` never upward-exposed in any block is strictly block-local and
@@ -3132,7 +3134,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                 reach &= !clob;
                 defs |= clob | (1u64 << 30); // Calls write LR.
             } else if matches!(*op, MOp::Ret) {
-                let returns = reach & RET_VAL_PHYS_MASK & ret_allowed_mask;
+                let returns = ret_gpr_live | (reach & RET_FP_PHYS_MASK);
                 implicit_uses.push(returns);
                 op_pu |= returns;
             }
@@ -3843,11 +3845,14 @@ pub(super) mod tests {
         blaze_own::testing::heap().alloc()
     }
 
+    const VOID_RET_LIVE_GPRS: u32 = DEFAULT_RET_LIVE_GPRS & !0xff;
+
+    // Most fixtures return a single integer in X0.
     fn new_ssa(os: Os) -> MFunc<'static> {
         MFunc::new(MFuncOpts {
             os,
             is_ssa: true,
-            ret_live_gprs: DEFAULT_RET_LIVE_GPRS,
+            ret_live_gprs: VOID_RET_LIVE_GPRS | 1,
             alloc: test_alloc(),
         })
     }
@@ -4070,6 +4075,98 @@ pub(super) mod tests {
             }
         }
         blaze_launch_rt::exec::Executable::new(&bytes, 0).expect("W^X exec mapping must succeed")
+    }
+
+    /// X0 has no explicit operand anywhere. Its only use is the ABI return.
+    pub(in crate::opt) fn check_return_passthrough(
+        mut allocate: impl FnMut(&mut MFunc<'static>, MRaOpts<'static>) -> super::MRaOut,
+    ) {
+        fn emit_store(f: &mut MFunc<'static>, imm: u64) {
+            use crate::opt::mfunc::{AddrMode, MemSize};
+
+            let tmp = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
+            f.push_inst(MOp::MovImm { dst: tmp, imm, wide: true }, MInstFlags::NONE);
+            f.push_inst(
+                MOp::Str {
+                    src: tmp,
+                    addr: AddrMode::BaseOff { base: MReg::gpr(1), off: 0 },
+                    size: MemSize::X64,
+                },
+                MInstFlags::MEM_WRITE,
+            );
+        }
+
+        let alloc = test_alloc();
+        for diamond in [false, true] {
+            let mut f = new_ssa(Os::MacOs);
+            f.ret_live_gprs = 1;
+            let entry = f.new_block(false);
+            f.begin_block(entry);
+            let exit = if diamond {
+                let left = f.new_block(false);
+                let right = f.new_block(false);
+                let join = f.new_block(false);
+                f.push_inst(
+                    MOp::Cbz { rt: MReg::gpr(2), target: right, wide: true },
+                    MInstFlags::TERMINATOR,
+                );
+                f.end_block(entry);
+                for (block, value) in [(left, 17), (right, 29)] {
+                    f.begin_block(block);
+                    emit_store(&mut f, value);
+                    f.push_inst(MOp::B { target: join }, MInstFlags::TERMINATOR);
+                    f.end_block(block);
+                }
+                f.begin_block(join);
+                join
+            } else {
+                emit_store(&mut f, 17);
+                entry
+            };
+            f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
+            f.end_block(exit);
+            f.rebuild_cfg(alloc);
+            // Prefer X0 over the usual X9 so the test exercises its exclusion.
+            let opts = MRaOpts {
+                scratch_gpr_order: Some([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]),
+                verify_ir: true,
+                ..MRaOpts::default()
+            };
+            let out = allocate(&mut f, opts);
+            assert!(!f.is_ssa);
+            assert_eq!(mverify(&f), Ok(()));
+            let mut stores = 0;
+            for op in f.ops.iter() {
+                let (_, defs) = super::explicit_phys_masks(op, &f.copy_pairs);
+                assert_eq!(defs & 1, 0, "incoming X0 overwritten by {op:?}, diamond={diamond}");
+                if matches!(*op, MOp::Str {
+                    addr: super::AddrMode::BaseOff { base: MReg::P(PReg::Gpr(1)), off: 0 }, ..
+                }) {
+                    stores += 1;
+                }
+            }
+            assert_eq!(stores, if diamond { 2 } else { 1 });
+            assert!(!out.clobbers.clobbers_gpr(0));
+
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            {
+                let exec = compile_executable(&f, &out, alloc);
+                // SAFETY: AAPCS64 returns X0, stores one u64 through X1 and branches on X2.
+                // The destination is live and aligned for the entire call.
+                let run: extern "C" fn(u64, *mut u64, u64) -> u64 = unsafe { exec.as_fn() };
+                let incoming = 0x1234_5678_9abc_def0u64;
+                for selector in [0u64, 1] {
+                    let mut stored = 0u64;
+                    assert_eq!(run(incoming, &mut stored, selector), incoming);
+                    assert_eq!(stored, if diamond && selector == 0 { 29 } else { 17 });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn incoming_x0_survives_a_local_store_until_return() {
+        check_return_passthrough(|f, opts| allocate_mfunc(f, opts, test_alloc()).unwrap());
     }
 
     #[test]
@@ -4796,6 +4893,7 @@ pub(super) mod tests {
 
         let alloc = test_alloc();
         let mut f = new_ssa(Os::MacOs);
+        f.ret_live_gprs = VOID_RET_LIVE_GPRS;
         let a = f.new_block(false);
         let b = f.new_block(false);
         let c = f.new_block(false);
@@ -4824,6 +4922,7 @@ pub(super) mod tests {
     fn internal_fast_argument_survives_intervening_virtual_definition() {
         let alloc = test_alloc();
         let mut f = new_ssa(Os::MacOs);
+        f.ret_live_gprs = VOID_RET_LIVE_GPRS;
         let block = f.new_block(false);
         let tmp = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
         f.begin_block(block);
@@ -4849,10 +4948,11 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn explicit_call_result_reaches_implicit_return_in_successor() {
+    fn successor_return_uses_declared_gprs_independently_of_call_defs() {
         let alloc = test_alloc();
-        for defs_gpr in [0, 1] {
+        for (defs_gpr, result) in [(0u32, 0u32), (0, 1), (1, 0), (1, 1)] {
             let mut f = new_ssa(Os::MacOs);
+            f.ret_live_gprs = VOID_RET_LIVE_GPRS | result;
             let entry = f.new_block(false);
             let exit = f.new_block(false);
             let tmp = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
@@ -4884,7 +4984,7 @@ pub(super) mod tests {
             super::allocate_mfunc_with::<false>(&mut f, opts, alloc, |_, meta, _, _, _| {
                 forbidden = Some(meta[0].forbidden_phys.0 & 1);
             }).unwrap();
-            assert_eq!(forbidden, Some(u64::from(defs_gpr)));
+            assert_eq!(forbidden, Some(u64::from(result)), "defs_gpr={defs_gpr}");
         }
     }
 
@@ -4895,6 +4995,7 @@ pub(super) mod tests {
 
         let alloc = test_alloc();
         let mut f = new_ssa(Os::MacOs);
+        f.ret_live_gprs = VOID_RET_LIVE_GPRS;
         let block = f.new_block(false);
         let mut rows = [(u32::MAX, CallClobbers::C_ABI_ARM64); 9];
         rows[0] = (0, CallClobbers::C_ABI_ARM64);
@@ -4925,6 +5026,7 @@ pub(super) mod tests {
 
         let alloc = test_alloc();
         let mut f = new_ssa(Os::MacOs);
+        f.ret_live_gprs = VOID_RET_LIVE_GPRS;
         let block = f.new_block(false);
         f.begin_block(block);
         let mut rows = Vec::new_in(alloc);
@@ -5190,6 +5292,7 @@ pub(super) mod tests {
 
         // 3. FP/NEON 3-register `ParallelCopy` cycle breaks cleanly using `V30`!
         let mut f_fp = new_ssa(Os::MacOs);
+        f_fp.ret_live_gprs = VOID_RET_LIVE_GPRS;
         let fb0 = f_fp.new_block(false);
         f_fp.begin_block(fb0);
         f_fp.push_parallel_copy(
@@ -6364,6 +6467,7 @@ pub(super) mod tests {
         use super::{MRaError, MVerifyError};
 
         let mut f = new_ssa(Os::MacOs);
+        f.ret_live_gprs = VOID_RET_LIVE_GPRS;
         let entry = f.new_block(false);
         let value = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
         f.begin_block(entry);
@@ -6386,6 +6490,7 @@ pub(super) mod tests {
     fn fixed_stxr_status_excludes_a_dying_virtual_input() {
         for fast_mode in [false, true] {
             let mut f = new_ssa(Os::MacOs);
+            f.ret_live_gprs = VOID_RET_LIVE_GPRS;
             let entry = f.new_block(false);
             let src = MReg::V(f.alloc_vreg(VRegClass::Gpr64));
             f.begin_block(entry);
@@ -7434,7 +7539,7 @@ pub(super) mod tests {
         let mut func = MFunc::new(MFuncOpts {
             os: Os::MacOs,
             is_ssa: true,
-            ret_live_gprs: DEFAULT_RET_LIVE_GPRS,
+            ret_live_gprs: VOID_RET_LIVE_GPRS | 1,
             alloc,
         });
 
@@ -7877,6 +7982,7 @@ pub(super) mod tests {
         for double in [false, true] {
             for mode in [0u8, 1u8, 2u8] {
                 let mut f = new_ssa(Os::MacOs);
+                f.ret_live_gprs = VOID_RET_LIVE_GPRS;
                 let block = f.new_block(false);
                 let reg = MReg::vec(8);
                 let scalar = MOp::FpAlu {
@@ -8051,6 +8157,7 @@ pub(super) mod tests {
         let alloc = test_alloc();
         for fast_mode in [false, true] {
             let mut f = new_ssa(Os::MacOs);
+            f.ret_live_gprs = VOID_RET_LIVE_GPRS;
             let block = f.new_block(false);
             f.begin_block(block);
             f.push_parallel_copy(&[(MReg::SP, MReg::XZR), (MReg::XZR, MReg::SP)], MInstFlags::NONE);
@@ -8091,6 +8198,7 @@ pub(super) mod tests {
         for fast_mode in [false, true] {
             for n in [2, 3] {
                 let mut f = new_ssa(Os::MacOs);
+                f.ret_live_gprs = VOID_RET_LIVE_GPRS | 0b111; // Swapped pair and saved X16.
                 let block = f.new_block(false);
                 f.begin_block(block);
                 f.push_parallel_copy(&swap[..n], MInstFlags::NONE);
@@ -8303,7 +8411,7 @@ pub(super) mod tests {
     /// and caller-saved FP registers.
     #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
     pub(in crate::opt) fn junk_callee(alloc: Alloc<'static>) -> blaze_launch_rt::exec::Executable {
-        let mut f = MFunc::new(MFuncOpts { os: Os::MacOs, is_ssa: false, ret_live_gprs: DEFAULT_RET_LIVE_GPRS, alloc });
+        let mut f = MFunc::new(MFuncOpts { os: Os::MacOs, is_ssa: false, ret_live_gprs: VOID_RET_LIVE_GPRS, alloc });
         let b0 = f.new_block(false);
         f.begin_block(b0);
         for r in 0u8..=17 {

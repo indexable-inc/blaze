@@ -48,9 +48,27 @@ use blaze_own::{Alloc, Vec, cap};
 use super::{FRAME_LIMIT, MOST_SLOT_ALIGN, float_width::FloatWidth, wide};
 use crate::EmitError;
 
-/// Maximum `blocks * words` bitset entries allocated during slot conflict analysis (32 MiB cap,
-/// rule 18: bounded memory even on pathological inputs).
+/// Combined limit on the block-entry and slot-conflict tables, in u64 words:
+/// `(blocks + tracked) * tracked.div_ceil(64)` (32 MB).
 const MAX_SLOT_BITSET_WORDS: usize = 4_000_000;
+
+/// Largest prefix that fits both tables. Fewer than two slots cannot share storage.
+#[blaze::pure]
+fn max_tracked_slots(blocks: usize, nonzero_len: usize) -> usize {
+    let mut lo = 0usize;
+    let mut hi = nonzero_len.min(MAX_SLOT_BITSET_WORDS.saturating_sub(blocks));
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        // mid is positive. Divide first so neither row addition nor table size can overflow.
+        let rows = MAX_SLOT_BITSET_WORDS / mid.div_ceil(64);
+        if mid <= rows.saturating_sub(blocks) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    if lo < 2 { 0 } else { lo }
+}
 
 #[inline]
 fn idx(n: u32) -> usize {
@@ -312,10 +330,7 @@ fn heap_pop(heap: &mut cap::Vec<ActiveCell>) -> Option<ActiveCell> {
             break;
         }
         let right = left + 1;
-        let smallest = match (heap.get(left), heap.get(right)) {
-            (Some(l), Some(r)) if r.hi < l.hi => right,
-            _ => left,
-        };
+        let smallest = if right < len && heap[right].hi < heap[left].hi { right } else { left };
         let (Some(cur), Some(sm)) = (heap.get(i).copied(), heap.get(smallest).copied()) else {
             break;
         };
@@ -469,7 +484,7 @@ pub(crate) fn layout_cells<A: Allocator + Copy>(
                         }
                     }
                 }
-                _ => {}
+                Word::Block(_) | Word::Of(..) => {}
             });
         }
     }
@@ -951,14 +966,11 @@ pub(crate) fn pack_slots_from_events<A: Allocator + Copy>(
         (Reverse(size), Reverse(align), s)
     });
 
-    let max_words = (MAX_SLOT_BITSET_WORDS / blocks.max(1)).max(1);
-    let max_tracked = max_words.saturating_mul(64).min(nonzero.len());
-    let tracked = nonzero.get(..max_tracked).unwrap_or(&[]);
-    let untracked = nonzero.get(max_tracked..).unwrap_or(&[]);
-    let tracked_count = tracked.len();
+    let tracked_count = max_tracked_slots(blocks, nonzero.len());
+    let (tracked, untracked) = nonzero.split_at(tracked_count);
     let words = tracked_count.div_ceil(64);
 
-    if tracked_count <= 1 || blocks == 0 {
+    if tracked_count == 0 || blocks == 0 {
         let mut cursor = base_offset;
         for (i, slot) in slots.iter().enumerate() {
             let align = 1u64 << slot.align;
@@ -1369,6 +1381,36 @@ pub(crate) fn sole_switch_defaults<A: Allocator + Copy>(view: View<'_>, alloc: A
 #[cfg(test)]
 mod tests {
     #[test]
+    fn slot_bitset_budget_bounds_both_tables_and_tracks_the_largest_prefix() {
+        use super::{MAX_SLOT_BITSET_WORDS, max_tracked_slots};
+
+        for (blocks, slots) in [
+            (1, 65_536),
+            (1, 1_000_000),
+            (10_000, 10_000),
+            (5_000_000, 100),
+            (16, 256),
+            (1, usize::MAX),
+            (usize::MAX, usize::MAX),
+        ] {
+            let t = max_tracked_slots(blocks, slots);
+            assert!(t <= slots && t != 1);
+            if t > 1 {
+                assert!((blocks + t) * t.div_ceil(64) <= MAX_SLOT_BITSET_WORDS);
+            }
+            if t < slots {
+                let next = (t + 1).max(2);
+                let words = blocks.saturating_add(next).saturating_mul(next.div_ceil(64));
+                assert!(words > MAX_SLOT_BITSET_WORDS);
+            }
+        }
+        assert_eq!(max_tracked_slots(16, 256), 256);
+        assert_eq!(max_tracked_slots(MAX_SLOT_BITSET_WORDS - 2, 100), 2);
+        assert_eq!(max_tracked_slots(MAX_SLOT_BITSET_WORDS - 1, 100), 0);
+        assert_eq!(max_tracked_slots(5_000_000, 100), 0);
+    }
+
+    #[test]
     fn float_compound_requires_a_single_width() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut b = blaze_lir::Builder::<blaze_own::Alloc<'static>, blaze_lir::Full>::new_in(64, alloc);
@@ -1403,6 +1445,63 @@ mod slot_escape_tests {
         func::{BlockKind, Conv, RefKind, SlotKind},
     };
     use blaze_own::Alloc;
+
+    #[test]
+    fn many_disjoint_slots_fit_bounded_scratch_and_respect_live_storage() {
+        use core::{
+            alloc::{AllocError, Allocator, Layout},
+            cell::Cell,
+            ptr::NonNull,
+        };
+
+        // Charge cumulative requests, including vector growth. Fail before requesting
+        // the old 512 MiB conflict matrix from the heap.
+        struct BudgetAlloc(Cell<usize>);
+
+        // SAFETY: Every allocation and deallocation uses the same static test heap.
+        unsafe impl Allocator for BudgetAlloc {
+            fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+                let left = self.0.get().checked_sub(layout.size()).expect("slot layout exceeded budget");
+                self.0.set(left);
+                blaze_own::testing::heap().alloc().allocate(layout)
+            }
+
+            unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+                // SAFETY: Pass the original pointer and layout back to the allocating heap.
+                unsafe { blaze_own::testing::heap().alloc().deallocate(ptr, layout) }
+            }
+        }
+
+        const COUNT: usize = 65_536;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let live = b.slot(8, 3, SlotKind::Named);
+        b.slot_live(live);
+        for _ in 1..COUNT {
+            let temp = b.slot(8, 3, SlotKind::Named);
+            b.slot_live(temp);
+            b.slot_dead(temp);
+        }
+        b.slot_dead(live);
+        b.ret(&[]);
+        let func = b.finish_checked().unwrap();
+        let budget = BudgetAlloc(Cell::new(48 << 20));
+        let layout = pack_slots(func.view(), 0, crate::pass::FRAME_LIMIT, &budget).unwrap();
+        let tracked = super::max_tracked_slots(1, COUNT);
+        assert_eq!(layout.slot_at.len(), COUNT);
+        assert_eq!(layout.slot_at[0], 0);
+        assert!(layout.slot_at[1..tracked].iter().all(|&off| off == 8));
+        let mut end = 16u64;
+        for &off in &layout.slot_at[tracked..] {
+            assert_eq!(u64::from(off), end);
+            end += 8;
+        }
+        assert_eq!(layout.end, end);
+    }
 
     #[test]
     fn selected_slots_reuse_only_with_bounded_provenance_and_nocapture() {
