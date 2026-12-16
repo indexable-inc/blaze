@@ -42,6 +42,27 @@ source = { virtual = "." }
 }
 
 #[test]
+fn lockfile_prefix_does_not_invent_workspace_packages() {
+    let heap = blaze_own::testing::heap().alloc();
+    for first in ["", "[[package]]\nname = \"done\"\nversion = \"1.0.0\"\n"] {
+        let prefix = std::format!("{first}[[package]]\nname = \"remote\"\nsource = \"git+https://");
+        let raw = with alloc = heap {
+            build_preview("Cargo.lock", prefix.as_bytes(), prefix.len() as u64 + 20, PreviewLimits::SHIPPED)
+        };
+        let doc = LinearGuard::new(raw, |doc| doc.drop_with(heap));
+        if first.is_empty() {
+            assert!(matches!(&doc.body, PreviewBody::Code { truncated: true, .. }));
+        } else {
+            let PreviewBody::Table(tbl) = &doc.body else { panic!("expected completed packages") };
+            assert_eq!(tbl.total_rows, 1);
+            assert_eq!(tbl.rows.len(), 1);
+            assert_eq!(tbl.rows[0][0].as_str(), "done");
+            assert!(tbl.subtitle.as_str().contains("partial"));
+        }
+    }
+}
+
+#[test]
 fn previews_markdown_as_rendered_blocks_with_inline_formatting() {
     let md = "# blaze\n\nFast **incremental** compiler with `zero` lag.\n\n- item one\n- item two\n\n```rust\nfn main() { let s = \"hi\"; }\n```\n";
     let doc = preview("README.md", md.as_bytes());
@@ -98,6 +119,51 @@ fn previews_markdown_with_embedded_html_picture_comments_and_gfm_table() {
         b,
         MdBlock::Table(t) if t.headers.len() == 3 && t.rows.len() == 1 && t.alignments.get(2) == Some(&crate::TextAlign::Right)
     )));
+}
+
+#[test]
+fn markdown_table_pipes_follow_backslash_parity() {
+    let text = r"| a\|b | c |
+|---|---|
+| x\\| y\|
+| **名\\\|字** | `a\|b` |";
+    let doc = preview("README.md", text.as_bytes());
+    let PreviewBody::Markdown { blocks, .. } = &doc.body else { panic!("expected markdown") };
+    let Some(MdBlock::Table(table)) = blocks.first() else { panic!("expected table") };
+    assert_eq!(table.headers.len(), 2);
+    assert_eq!(table.headers[0][0].text.as_str(), "a|b");
+    assert_eq!(table.headers[1][0].text.as_str(), "c");
+    assert_eq!(table.rows.len(), 2);
+    assert_eq!(table.rows[0].len(), 2);
+    assert_eq!(table.rows[0][0][0].text.as_str(), "x\\");
+    assert_eq!(table.rows[0][1][0].text.as_str(), "y|");
+    assert_eq!(table.rows[1][0][0].style, MdStyle::Bold);
+    assert_eq!(table.rows[1][0][0].text.as_str(), r"名\|字");
+    assert_eq!(table.rows[1][1][0].style, MdStyle::Code);
+    assert_eq!(table.rows[1][1][0].text.as_str(), "a|b");
+
+    // Unmatched or escaped backticks must not swallow subsequent table delimiters,
+    // and a lone `|` body row produces one empty cell.
+    let edge = "| `a | b |\n|---|---|\n| \\` | ok |\n|";
+    let doc = preview("README.md", edge.as_bytes());
+    let PreviewBody::Markdown { blocks, .. } = &doc.body else { panic!("expected markdown") };
+    let Some(MdBlock::Table(table)) = blocks.first() else { panic!("expected table") };
+    assert_eq!(table.headers.len(), 2);
+    assert_eq!(table.rows.len(), 2);
+    assert_eq!(table.rows[0].len(), 2);
+    assert_eq!(table.rows[1].len(), 1);
+}
+
+#[test]
+fn markdown_requires_one_alignment_per_header_cell() {
+    for separator in ["|---|", "|---|---|---|", "|---|::---|"] {
+        for header in ["| 名 | B |", r"| 名\|字 | B |"] {
+            let text = std::format!("{header}\n{separator}\n| a | b |");
+            let doc = preview("README.md", text.as_bytes());
+            let PreviewBody::Markdown { blocks, .. } = &doc.body else { panic!("expected markdown") };
+            assert!(!blocks.iter().any(|block| matches!(block, MdBlock::Table(_))));
+        }
+    }
 }
 
 #[test]
@@ -183,6 +249,7 @@ fn release_nested_previews_and_rejected_tables() {
     let heap = erased.handle();
     for (name, text) in [
         ("README.md", "text\n| A | B |\n|---|---|\n| [x](y) | **z** |\n\n| bad |\n|---|X|"),
+        ("README.md", "| a\\|b | c |\n|---|---|\n| x\\\\| y\\|"),
         ("README.md", "<a href=\"url\">A &amp; B</a>\n\n```rust\nfn main() {}\n```"),
         ("index.html", "<table><tr><th>A</th></tr><tr><td>body</td></tr></table>"),
         ("data.csv", "one,two\n1,2"),

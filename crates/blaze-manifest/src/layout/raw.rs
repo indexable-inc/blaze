@@ -822,12 +822,20 @@ impl<'s, 'a> Reader<'s, 'a> {
                 return Err(self.expected(target_item, "target", "only valid alongside `artifact = ...`"));
             }
         }
-        if let Some(url) = self.opt_text(dep, "git")? {
+        if let Some(item) = dep.get("git") {
+            let text = item.as_str().ok_or_else(|| self.expected(item, "git", "a string"))?;
+            let url = crate::lock::git_url(text, self.alloc)
+                .ok_or_else(|| self.expected(dep, "git", "a repository URL without a query or fragment"))?;
             let reference = match (self.opt_text(dep, "branch")?, self.opt_text(dep, "tag")?, self.opt_text(dep, "rev")?) {
                 (None, None, None) => GitRef::DefaultBranch,
+                (Some(s), None, None) | (None, Some(s), None) | (None, None, Some(s))
+                    if s.is_empty() || s.as_str().contains(char::is_control) =>
+                {
+                    return Err(self.expected(dep, "git", "a non-empty reference without control characters"));
+                }
                 (Some(branch), None, None) => GitRef::Branch(branch),
                 (None, Some(tag), None) => GitRef::Tag(tag),
-                (None, None, Some(rev)) => GitRef::Rev(rev),
+                (None, None, Some(rev)) => GitRef::Rev(crate::lock::git_rev(rev)),
                 (Some(_), Some(_), _) | (Some(_), None, Some(_)) | (None, Some(_), Some(_)) => return Err(LayoutError::GitReferences { at: raw.span }),
             };
             raw.git = Some((url, reference));

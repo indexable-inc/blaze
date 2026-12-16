@@ -1101,27 +1101,75 @@ fn large_parent_row_selects_registry_versions_and_git_urls() {
 }
 
 #[test]
+fn git_revisions_resolve_both_object_formats_and_refuse_invalid_fragments() {
+    let sha256 = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    let lock_text = |oid: &str| blaze_own::format_in!(a(),
+        "[[package]]\nname='app'\nversion='1.0.0'\ndependencies=['foo']\n\
+         [[package]]\nname='foo'\nversion='1.0.0'\nsource='git+https://host/foo?rev={oid}#{oid}'\n"
+    );
+    let target = mac();
+    let ask = Ask { roots: vec_t![LockId(0)], features: scratch(a()), all_features: false, no_default_features: false, tests: false };
+    for oid in [&sha256[..40], sha256] {
+        let text = lock_text(oid);
+        let lock = Lock::read(text.as_bytes(), a()).expect("full Git object ID");
+        let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
+        let app = |url| {
+            let mut p = pkg("app").member().dep(dep("foo")).facts();
+            p.deps[0].source = DepSource::Git { url };
+            p
+        };
+        for bad in ["https://host/foo#abc", "https:///foo", "https://host/foo?rev="] {
+            assert!(matches!(res.member(LockId(0), app(t(bad))), Err(UnitError::NotLocked { .. })));
+        }
+        let mut url = blaze_own::format_in!(a(), "https://host/foo?rev={oid}");
+        url.as_mut_str()["https://host/foo?rev=".len()..].make_ascii_uppercase();
+        res.member(LockId(0), app(url)).expect("full rev selector");
+        assert!(matches!(res.pass(), Ok(Pass::Need(ids)) if ids.as_slice() == &[LockId(1)]));
+    }
+    for invalid in [
+        "", "abc", &sha256[..39], &sha256[..41], &sha256[..63],
+        "Abcdef0123456789abcdef0123456789abcdef01",
+        "abcdef0123456789abcdef0123456789abcdef0123456789abcdef01234567890",
+        "abcdef0123456789abcdef0123456789abcdef0g",
+        "abcdef0123456789abcdef0123456789abcdef0123456789abcdef012345678g",
+    ] {
+        assert!(Lock::read(lock_text(invalid).as_bytes(), a()).is_err());
+    }
+    // Direct package facts normalize `file:/...` to match canonical `file:///...` lock entries.
+    let file_lock = blaze_own::format_in!(a(),
+        "[[package]]\nname='app'\nversion='1.0.0'\ndependencies=['foo']\n\
+         [[package]]\nname='foo'\nversion='1.0.0'\nsource='git+file:///tmp/repo?branch=main#{sha256}'\n"
+    );
+    let lock = Lock::read(file_lock.as_bytes(), a()).expect("file lock");
+    let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, a());
+    let mut p = pkg("app").member().dep(dep("foo")).facts();
+    p.deps[0].source = DepSource::Git { url: t("file:/tmp/repo?branch=main") };
+    res.member(LockId(0), p).expect("normalized file URL");
+    assert!(matches!(res.pass(), Ok(Pass::Need(ids)) if ids.as_slice() == &[LockId(1)]));
+}
+
+#[test]
 fn normalized_git_ties_do_not_fall_back_to_a_path_or_an_unrelated_parent() {
     let text = r#"
 [[package]]
 name = "app"
 version = "1.0.0"
-dependencies = ["foo 1.0.0 (git+https://host/foo#a)", "foo 1.0.0 (git+https://host/foo.git#b)", "foo 2.0.0"]
+dependencies = ["foo 1.0.0 (git+https://host/foo#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)", "foo 1.0.0 (git+https://host/foo.git#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb)", "foo 2.0.0"]
 [[package]]
 name = "foo"
 version = "1.0.0"
-source = "git+https://host/foo.git#b"
+source = "git+https://host/foo.git#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
 [[package]]
 name = "foo"
 version = "2.0.0"
 [[package]]
 name = "foo"
 version = "1.0.0"
-source = "git+https://host/foo#a"
+source = "git+https://host/foo#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 [[package]]
 name = "foo"
 version = "1.0.0"
-source = "git+https://host/other#c"
+source = "git+https://host/other#cccccccccccccccccccccccccccccccccccccccc"
 "#;
     let lock = Lock::read(text.as_bytes(), a()).expect("lock");
     let target = mac();

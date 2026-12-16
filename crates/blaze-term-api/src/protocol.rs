@@ -304,6 +304,12 @@ fn handle_symbol_get<'a>(
             });
         }
     };
+    if cp.is_some_and(|requested| requested != record.codepoint) {
+        return Err(ApiError::InvalidField {
+            field: "codepoint",
+            reason: String::from_str("codepoint does not match the named symbol"),
+        });
+    }
 
     let mut out = Map::with_capacity_in(2, alloc);
     insert_bool(&mut out, "ok", true);

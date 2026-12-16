@@ -1,0 +1,270 @@
+//! Compiler pass that lowers imperative / blocking / async Rust functions into explicit
+//! `#![blaze::sans_io]` state machines with exact forward-availability + backward-liveness
+//! dataflow analysis, mutability tracking, intra-file return-type inference, and cycle-safe
+//! control-flow lowering (`if`/`else`, `if let`, `match`, `loop`/`while`/`for`, `?`, nested
+//! effect hoisting), plus an implicit-state struct splitter and a custom proc-macro ->
+//! `comptime` / `const` reflection scaffold generator.
+
+mod cfg;
+mod effects;
+mod emit;
+mod ir;
+mod liveness;
+mod lower;
+mod scaffold;
+
+use alloc::{
+    borrow::ToOwned,
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
+use syntax::{AstNode, Edition, SourceFile, ast::{self, HasName}};
+
+use crate::{analyze::LineIndex, catalog::EffectKind};
+use cfg::{emission_plan, open_block_reached};
+use effects::{contains_effect, supported_effects};
+use emit::{emit_bstd_driver, emit_sans_io_machine, emit_sim_test};
+use lower::lower_fn_to_cfg;
+
+pub use ir::{BasicBlock, BlockId, EffectCall, PureStmt, SmCfg, Terminator, UnwrapMode};
+pub use liveness::{LivenessInfo, compute_liveness};
+pub use scaffold::{
+    compile_struct_sm, generate_blaze_c_toml_section, generate_c_interop_scaffold,
+    generate_comptime_scaffold, write_newtypes_scaffold,
+};
+
+// A block index cannot reach usize::MAX in a Vec<BasicBlock>. Keep the public
+// exhaustive refusal enum compatible while distinguishing unsupported lifts.
+const UNSUPPORTED_BLOCK: usize = usize::MAX;
+
+/// Output of compiling one Rust function into an explicit sans-IO state machine.
+#[derive(Debug, Clone)]
+pub struct CompiledStateMachine {
+    pub fn_name: String,
+    pub machine_name: String,
+    pub state_count: usize,
+    pub effect_kinds: BTreeSet<EffectKind>,
+    pub liveness: LivenessInfo,
+    pub sans_io_code: String,
+    pub bstd_driver_code: String,
+    pub sim_test_code: String,
+}
+
+/// Which allocator representation the emitted sans-IO state machine uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SmAllocMode {
+    /// True `bstd`-native explicit allocator: `Machine<'a>` carries `alloc: bstd::mem::Alloc<'a>`,
+    /// strings are `bstd::mem::String<bstd::mem::Alloc<'a>>`, vectors are
+    /// `bstd::vec::Vec<T, bstd::mem::Alloc<'a>>`, and formatting uses `bstd::mem::format_in!`.
+    BstdExplicitAlloc,
+    /// Plain `String` / `Vec<T>` (zero `bstd` dependency; useful for standalone verification or
+    /// incremental pass-1 migration before allocator threading).
+    PlainAlloc,
+}
+
+/// A function the converter will not lift, by name: lifting it would change what it does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmRefusal {
+    pub fn_name: String,
+    pub kind: SmRefusalKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmRefusalKind {
+    /// A path reaches the end of `block` with no value, for a function that returns
+    /// `return_type` (not `()`): the machine would have to invent one (it emitted `Ok(())`).
+    /// Either the converter lost the body's tail (an effectful `if`/`match` tail whose arm values
+    /// it does not carry) or a jump it does not lower (`break` outside a loop).
+    NoReturn { block: usize, return_type: String },
+}
+
+impl SmRefusal {
+    fn unsupported(fn_name: String, return_type: String) -> Self {
+        Self { fn_name, kind: SmRefusalKind::NoReturn { block: UNSUPPORTED_BLOCK, return_type } }
+    }
+
+    pub fn is_unsupported(&self) -> bool {
+        matches!(self.kind, SmRefusalKind::NoReturn { block: UNSUPPORTED_BLOCK, .. })
+    }
+}
+
+impl core::fmt::Display for SmRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.is_unsupported() {
+            return write!(f, "`{}` is not lifted: no faithful state machine for this source", self.fn_name);
+        }
+        match &self.kind {
+            SmRefusalKind::NoReturn { block, return_type } => write!(
+                f,
+                "`{}` is not lifted: a path reaches the end of block {block} with no `{return_type}` to return",
+                self.fn_name
+            ),
+        }
+    }
+}
+
+impl core::error::Error for SmRefusal {}
+
+/// Compile every effectful / async / IO function in `source` (or one named `only_fn`). A
+/// function the converter cannot lift faithfully refuses the file ([`SmRefusal`]).
+pub fn compile_file_functions(source: &str, only_fn: Option<&str>) -> Result<Vec<CompiledStateMachine>, SmRefusal> {
+    compile_file_functions_opts(source, only_fn, None, SmAllocMode::PlainAlloc)
+}
+
+/// Compile functions with explicit prefix disambiguation and allocator mode (`bstd::mem::Alloc<'a>`
+/// or plain `alloc`).
+pub fn compile_file_functions_opts(
+    source: &str,
+    only_fn: Option<&str>,
+    name_prefix: Option<&str>,
+    alloc_mode: SmAllocMode,
+) -> Result<Vec<CompiledStateMachine>, SmRefusal> {
+    let parse = SourceFile::parse(source, Edition::CURRENT);
+    if !parse.errors().is_empty() {
+        return Err(SmRefusal::unsupported(only_fn.unwrap_or("<file>").to_owned(), String::new()));
+    }
+    let lines = LineIndex::new(source);
+    let mut names = BTreeSet::new();
+    let root = parse.tree();
+
+    // Pre-scan every function signature in the file so local return types (`let deps = deps_of(...)`)
+    // are inferred accurately without needing a separate type checker pass!
+    let fn_sigs = collect_file_fn_signatures(&root);
+
+    let mut out = Vec::new();
+    for node in root.syntax().descendants() {
+        if let Some(func) = ast::Fn::cast(node) {
+            let Some(name) = func.name().map(|n| n.text().to_string()) else {
+                continue;
+            };
+            if let Some(target) = only_fn {
+                if name != target {
+                    continue;
+                }
+            }
+            if let Some(compiled) = compile_fn_with_context(&lines, &func, &fn_sigs, name_prefix, alloc_mode)? {
+                if !names.insert(compiled.machine_name.clone()) {
+                    return Err(SmRefusal::unsupported(name, func.ret_type().and_then(|t| t.ty())
+                        .map(|t| t.syntax().text().to_string()).unwrap_or_else(|| "()".to_owned())));
+                }
+                out.push(compiled);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Compile a single [`ast::Fn`] into an explicit sans-IO state machine if it performs any effects.
+/// `Ok(None)` for a function with no effect to lift.
+pub fn compile_fn(source: &str, func: &ast::Fn) -> Result<Option<CompiledStateMachine>, SmRefusal> {
+    let parse = SourceFile::parse(source, Edition::CURRENT);
+    let range = func.syntax().text_range();
+    if !parse.errors().is_empty() ||
+        source.get(usize::from(range.start())..usize::from(range.end())) != Some(func.syntax().text().to_string().as_str())
+    {
+        return Err(SmRefusal::unsupported(func.name().map(|n| n.text().to_string()).unwrap_or_default(), String::new()));
+    }
+    let fn_sigs = collect_file_fn_signatures(&parse.tree());
+    compile_fn_with_context(&LineIndex::new(source), func, &fn_sigs, None, SmAllocMode::PlainAlloc)
+}
+
+fn compile_fn_with_context(
+    source: &LineIndex,
+    func: &ast::Fn,
+    fn_sigs: &BTreeMap<String, String>,
+    name_prefix: Option<&str>,
+    alloc_mode: SmAllocMode,
+) -> Result<Option<CompiledStateMachine>, SmRefusal> {
+    let Some(body) = func.body() else { return Ok(None) };
+    if !contains_effect(body.syntax()) {
+        return Ok(None);
+    }
+
+    // Bound recursive lowering before descending, including malformed or
+    // extremely deep expression trees.
+    if body.syntax().descendants().any(|node| node.ancestors().nth(128).is_some()) {
+        return Err(SmRefusal::unsupported(
+            func.name().map(|n| n.text().to_string()).unwrap_or_default(),
+            func.ret_type().and_then(|t| t.ty()).map(|t| t.syntax().text().to_string()).unwrap_or_else(|| "()".to_owned()),
+        ));
+    }
+    let Some(cfg) = lower_fn_to_cfg(source, func, &body, fn_sigs, name_prefix) else { return Ok(None) };
+    let unsupported_params = func.param_list().is_some_and(|p| {
+        p.self_param().is_some() || p.params().count() != cfg.params.len()
+    });
+    if unsupported_params || !supported_effects(&body, &cfg) {
+        return Err(SmRefusal::unsupported(cfg.fn_name, cfg.return_type));
+    }
+    if let Some(open) = open_block_reached(&cfg) {
+        return Err(SmRefusal {
+            fn_name: cfg.fn_name.clone(),
+            kind: SmRefusalKind::NoReturn { block: open.0, return_type: cfg.return_type.clone() },
+        });
+    }
+
+    let Some(loops) = emission_plan(&cfg) else {
+        return Err(SmRefusal::unsupported(cfg.fn_name, cfg.return_type));
+    };
+    let liveness = compute_liveness(&cfg);
+    if liveness.saved_at_suspend.values().flatten().any(|name| !cfg.local_types.contains_key(name)) {
+        return Err(SmRefusal::unsupported(cfg.fn_name, cfg.return_type));
+    }
+    let mut effect_kinds = BTreeSet::new();
+    for bb in &cfg.blocks {
+        if let Terminator::Suspend { effect, .. } = &bb.term {
+            effect_kinds.insert(effect.kind);
+        }
+    }
+
+    let sans_io_code = emit_sans_io_machine(&cfg, &liveness, &effect_kinds, alloc_mode, &loops);
+    let bstd_driver_code = emit_bstd_driver(&cfg, &effect_kinds, alloc_mode);
+    let sim_test_code = emit_sim_test(&cfg, &effect_kinds, alloc_mode);
+
+    Ok(Some(CompiledStateMachine {
+        fn_name: cfg.fn_name.clone(),
+        machine_name: format!("{}Machine", cfg.pascal_name),
+        state_count: cfg.suspend_count + 2,
+        effect_kinds,
+        liveness,
+        sans_io_code,
+        bstd_driver_code,
+        sim_test_code,
+    }))
+}
+
+fn collect_file_fn_signatures(root: &SourceFile) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for node in root.syntax().descendants() {
+        if let Some(f) = ast::Fn::cast(node) {
+            if let Some(name) = f.name().map(|n| n.text().to_string()) {
+                if let Some(ret) = f.ret_type().and_then(|r| r.ty()) {
+                    let ty = ret.syntax().text().to_string().trim().to_owned();
+                    map.insert(name, ty);
+                }
+            }
+        }
+    }
+    map
+}
+
+pub fn to_pascal_case(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut cap_next = true;
+    for c in s.chars() {
+        if c == '_' || c == '-' || !c.is_ascii_alphanumeric() {
+            cap_next = true;
+        } else if cap_next {
+            out.push(c.to_ascii_uppercase());
+            cap_next = false;
+        } else {
+            out.push(c);
+        }
+    }
+    if out.is_empty() {
+        "Machine".to_owned()
+    } else {
+        out
+    }
+}

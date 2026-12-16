@@ -328,6 +328,52 @@ fn an_excluded_package_is_its_own_workspace() {
 }
 
 #[test]
+fn git_revisions_fold_only_full_object_names() {
+    let read = |url: &str, rev: &str| {
+        let manifest = std::format!("[package]\nname = 'a'\n[dependencies]\nb = {{ git = '{url}', rev = '{rev}' }}\n");
+        Tree { files: &[("Cargo.toml", manifest.as_str()), ("src/lib.rs", "")] }.read("")
+    };
+    let url = "https://host/repo";
+    for (rev, expected) in [
+        ("AB".repeat(20), "ab".repeat(20)),
+        ("AC".repeat(32), "ac".repeat(32)),
+        ("ABC123".to_owned(), "ABC123".to_owned()),
+        ("Release".to_owned(), "Release".to_owned()),
+    ] {
+        let (units, _) = read(url, &rev).unwrap();
+        assert!(matches!(&units.members[0].dependencies[0].source, Source::Git { reference: super::GitRef::Rev(value), .. }
+            if value.as_str() == expected.as_str()));
+    }
+    assert!(read(url, "").is_err());
+}
+
+#[test]
+fn git_dependency_urls_check_hosts_and_normalize_local_paths() {
+    let read = |url: &str| {
+        let manifest = std::format!("[package]\nname = 'a'\n[dependencies]\nb = {{ git = '{url}' }}\n");
+        Tree { files: &[("Cargo.toml", manifest.as_str()), ("src/lib.rs", "")] }.read("")
+    };
+    for bad in [
+        "https://host/repo#fragment", "https://host/repo?tag=latest",
+        "https://%2F/repo", "https://%00/repo", "https://%20/repo",
+        "file:/", "file:///", "file://host", "file://host/", "file:/tmp/%", "file:/tmp/ repo",
+        "https://ho%2Fst/repo", "ssh://git@ho%00st/repo", "file://ho%20st/repo",
+    ] {
+        assert!(read(bad).is_err(), "{bad}");
+    }
+    for (input, expected) in [
+        ("file:/tmp/repo", "file:///tmp/repo"),
+        ("file:///tmp/repo", "file:///tmp/repo"),
+        ("FILE:/tmp/repo", "file:///tmp/repo"),
+        ("file://host/repo", "file://host/repo"),
+        ("ssh://a%40b@host/a%20b", "ssh://a%40b@host/a%20b"),
+    ] {
+        let (units, _) = read(input).unwrap();
+        assert!(matches!(&units.members[0].dependencies[0].source, Source::Git { url, .. } if url.as_str() == expected));
+    }
+}
+
+#[test]
 fn a_path_dependency_out_of_the_anchor_is_outside() {
     let tree = Tree {
         files: &[

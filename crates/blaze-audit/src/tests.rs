@@ -738,10 +738,61 @@ fn a_tree_whose_symlink_escapes_is_refused() {
 }
 
 #[test]
+fn git_pins_distinguish_whole_ids_even_with_the_same_sha1_prefix() {
+    let long = format!("{COMMIT}{}", "ab".repeat(12));
+    let mut pins = pinned_fork(tree_of("fork"));
+    pins.set_git(GitPin { url: FORK.to_owned(), commit: long.clone(), tree: tree_of("other") });
+    for (commit, tree) in [(COMMIT, tree_of("fork")), (long.as_str(), tree_of("other"))] {
+        assert_eq!(require_git(&pins, "forked", FORK, commit), Ok(&tree));
+        let lock = read_lock(&format!("version = 4\n{}", blocks()[4].replace(COMMIT, commit)));
+        let mut trees = Fixed(BTreeMap::from([((FORK.to_owned(), commit.to_owned()), Ok(Some(tree)))]));
+        let (refused, passed) = check(&lock, &[], &pins, &Settings::default(), &mut trees);
+        assert!(refused.is_empty());
+        assert!(matches!(&passed[..], [crate::source::Pinned::Git { verified: true, .. }]));
+    }
+}
+
+#[test]
 fn a_commit_that_is_not_whole_is_no_pin() {
     let pins = pinned_fork(tree_of("fork"));
-    assert!(matches!(require_git(&pins, "forked", FORK, "575ed6b"), Err(PinRefused::NoCommit { .. })));
-    assert_eq!(require_git(&pins, "forked", FORK, COMMIT), Ok(&tree_of("fork")));
+    let tree = tree_of("fork");
+    for commit in [
+        String::new(), "575ed6b".to_owned(), "a".repeat(39), "a".repeat(41), "a".repeat(63), "a".repeat(65),
+        "A".repeat(40), "B".repeat(64), "g".repeat(40), format!("{}#", "a".repeat(63)),
+    ] {
+        assert!(matches!(require_git(&pins, "forked", FORK, &commit), Err(PinRefused::NoCommit { .. })));
+        assert!(matches!(crate::source::verify_git(&tree, &tree, "forked", FORK, &commit), Err(PinRefused::NoCommit { .. })));
+        let mut fetch = Fetch::new(FORK, "main", &pins);
+        fetch.start().unwrap();
+        assert!(matches!(fetch.step(Event::Fetched { commit, tree: tree.clone() }), Err(Refused::NoCommit { .. })));
+    }
+}
+
+#[test]
+fn reporting_a_directly_supplied_bad_pin_does_not_slice_through_a_character() {
+    let mut pins = SourcePins::default();
+    let commit = "12345678901é";
+    pins.set_git(GitPin { url: FORK.to_owned(), commit: commit.to_owned(), tree: tree_of("fork") });
+    assert!(pins.moves(&SourcePins::default())[0].contains(commit));
+    assert!(SourcePins::default().moves(&pins)[0].contains(commit));
+}
+
+#[test]
+fn pin_tables_reject_malformed_repository_urls_and_ids() {
+    let tree = tree_of("fork");
+    for (url, commit) in [
+        ("https://", COMMIT), ("https://host/r#extra", COMMIT), ("https://host/r?rev=main", COMMIT),
+        (FORK, "abc"), (FORK, "gggggggggggggggggggggggggggggggggggggggg"),
+    ] {
+        let text = format!(
+            "[git.'{url}']\n'{commit}' = '{tree}'\n[advisories]\nurl = '{url}'\ncommit = '{commit}'\ntree = '{tree}'\n"
+        );
+        blaze_toml::Document::with_parsed(&text, blaze_toml::Limits::CARGO, Global, |doc| {
+            let mut pins = SourcePins::default();
+            assert!(pins.parse_git(doc.root().get("git").unwrap(), &|why| why).is_err());
+            assert!(pins.parse_advisories(doc.root().get("advisories").unwrap(), &|why| why).is_err());
+        }).unwrap();
+    }
 }
 
 #[test]
@@ -783,8 +834,8 @@ fn the_database_is_read_only_at_its_pin() {
 #[test]
 fn pins_read_back_what_they_render_and_refuse_sha1() {
     let mut pins = pinned_fork(tree_of("fork"));
-    pins.set_git(GitPin { url: FORK.to_owned(), commit: "a".repeat(40), tree: tree_of("older") });
-    pins.advisories = Some(DatabasePin { from: Some(("https://example.com/db".to_owned(), "b".repeat(40))), tree: tree_of("db") });
+    pins.set_git(GitPin { url: FORK.to_owned(), commit: "a".repeat(64), tree: tree_of("older") });
+    pins.advisories = Some(DatabasePin { from: Some(("https://example.com/db".to_owned(), "b".repeat(64))), tree: tree_of("db") });
     let mut text = String::new();
     pins.render(&mut text);
     let mut again = SourcePins::default();
@@ -811,9 +862,21 @@ fn pins_read_back_what_they_render_and_refuse_sha1() {
 // The fetch machine and days.
 
 #[test]
+fn invalid_requests_leave_fetch_at_start_without_an_effect() {
+    let pins = SourcePins::default();
+    for (url, rev) in [("https:///db", "main"), (FORK, ""), (FORK, "ma\nin"), (FORK, "main\u{85}")] {
+        let mut fetch = Fetch::new(url, rev, &pins);
+        let initial = fetch.clone();
+        assert!(matches!(fetch.start(), Err(Refused::Failed { step: "start", .. })));
+        assert_eq!(fetch, initial);
+    }
+}
+
+#[test]
 fn a_fetch_records_the_tree_it_fetched() {
     let mut fetch = Fetch::new("https://example.com/db", "main", &SourcePins::default());
-    assert_eq!(fetch.start(), Effect::Fetch { url: "https://example.com/db".to_owned(), rev: "main".to_owned() });
+    assert_eq!(fetch.start(), Ok(Effect::Fetch { url: "https://example.com/db".to_owned(), rev: "main".to_owned() }));
+    assert!(matches!(fetch.start(), Err(Refused::Failed { step: "start", .. })));
     let fetched = Event::Fetched { commit: "c".repeat(40), tree: tree_of("db") };
     assert_eq!(fetch.step(fetched), Ok(Effect::Place));
     let pin = DatabasePin { from: Some(("https://example.com/db".to_owned(), "c".repeat(40))), tree: tree_of("db") };
@@ -822,11 +885,27 @@ fn a_fetch_records_the_tree_it_fetched() {
 }
 
 #[test]
+fn a_fetch_at_a_whole_revision_requires_that_commit_before_placement() {
+    let pins = SourcePins::default();
+    for width in [40, 64] {
+        let rev = "A".repeat(width);
+        let mut fetch = Fetch::new(FORK, &rev, &pins);
+        fetch.start().unwrap();
+        let wrong = Event::Fetched { commit: "b".repeat(width), tree: tree_of("db") };
+        assert!(matches!(fetch.step(wrong), Err(Refused::Failed { step: "fetch", .. })));
+        let mut fetch = Fetch::new(FORK, &rev, &pins);
+        fetch.start().unwrap();
+        let right = Event::Fetched { commit: "a".repeat(width), tree: tree_of("db") };
+        assert_eq!(fetch.step(right), Ok(Effect::Place));
+    }
+}
+
+#[test]
 fn a_fetch_of_a_pinned_commit_with_another_tree_is_refused() {
     let mut pins = SourcePins::default();
     pins.advisories = Some(DatabasePin { from: Some(("https://example.com/db".to_owned(), "c".repeat(40))), tree: tree_of("db") });
     let mut fetch = Fetch::new("https://example.com/db", "main", &pins);
-    fetch.start();
+    fetch.start().unwrap();
     let said = fetch.step(Event::Fetched { commit: "c".repeat(40), tree: tree_of("other") });
     assert!(matches!(said, Err(Refused::Mismatch { .. })), "{said:?}");
 }

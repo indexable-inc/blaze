@@ -4,7 +4,7 @@
 //!
 //! - **Is every source pinned by a strong digest?** ([`source`]) A registry package by its
 //!   `Cargo.lock` sha256; a git package by the BLAKE3 of its tree ([`tree`]), recorded in
-//!   `blaze.lock` ([`pins`]), never by its commit alone (SHA-1); a path outside the workspace
+//!   `blaze.lock` ([`pins`]), never by its commit alone (SHA-1 or SHA-256); a path outside the workspace
 //!   only when the workspace names it in `allow-unpinned-paths`. Rule [`WEAK_SOURCE_PIN`],
 //!   deny by default. The build's load calls [`source::require_git`] and its git fetcher
 //!   [`source::verify_git`], so an unpinned or altered git tree is refused before it is built,

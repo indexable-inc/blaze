@@ -29,6 +29,7 @@ use core::fmt::Write as _;
 
 use blaze_data::Value;
 use blaze_fetch::Digest;
+use blaze_manifest::lock::is_git_url;
 use blaze_toml::Item;
 
 /// One git source's pin.
@@ -60,7 +61,7 @@ pub struct SourcePins {
 /// Whether `commit` is a whole git object id as `blaze.lock` writes one: SHA-1's 40 or
 /// SHA-256's 64 lower-case hex digits.
 pub fn is_commit(commit: &str) -> bool {
-    blaze_hex::decode_lower_array::<20>(commit.as_bytes()).is_ok() || blaze_hex::decode_lower_array::<32>(commit.as_bytes()).is_ok()
+    blaze_manifest::lock::is_git_commit(commit)
 }
 
 /// A TOML basic string.
@@ -110,7 +111,7 @@ impl SourcePins {
         }
         for commits in value.children() {
             let url = commits.key();
-            if url.is_empty() || url.contains(char::is_whitespace) {
+            if !is_git_url(url) {
                 return Err(bad(format!("has `git.{}`, which is no url{}", quoted(url), place(&commits))));
             }
             if !commits.is_table() {
@@ -144,7 +145,8 @@ impl SourcePins {
             let at = format!("advisories.{key}");
             let text = value.as_str().ok_or_else(|| bad(format!("has `{at}`, which is not a string{}", place(&value))))?;
             match key {
-                "url" => url = Some(text.to_owned()),
+                "url" if is_git_url(text) => url = Some(text.to_owned()),
+                "url" => return Err(bad(format!("has `{at}`, which is no git repository URL{}", place(&value)))),
                 "commit" if is_commit(text) => commit = Some(text.to_owned()),
                 "commit" => return Err(bad(format!("has `{at}` = `{text}`, which is no whole commit id{}", place(&value)))),
                 "tree" => tree = Some(digest_of(text, &at, bad)?),
@@ -197,16 +199,16 @@ impl SourcePins {
         let mut said = Vec::new_in(Global);
         for pin in &self.git {
             match old.git(&pin.url, &pin.commit) {
-                None => said.push(format!("+ git {}#{} {}", pin.url, &pin.commit[..12], pin.tree)),
+                None => said.push(format!("+ git {}#{:.12} {}", pin.url, pin.commit, pin.tree)),
                 Some(was) if was.tree != pin.tree => {
-                    said.push(format!("~ git {}#{} {} → {}", pin.url, &pin.commit[..12], was.tree, pin.tree));
+                    said.push(format!("~ git {}#{:.12} {} → {}", pin.url, pin.commit, was.tree, pin.tree));
                 }
                 Some(_) => {}
             }
         }
         for pin in &old.git {
             if self.git(&pin.url, &pin.commit).is_none() {
-                said.push(format!("- git {}#{}", pin.url, &pin.commit[..12]));
+                said.push(format!("- git {}#{:.12}", pin.url, pin.commit));
             }
         }
         match (&old.advisories, &self.advisories) {

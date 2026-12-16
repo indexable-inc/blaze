@@ -243,7 +243,7 @@ pub fn calibrate_profile_with_threshold(
                 if bw_len >= MAX_SAMPLES_PER_KIND {
                     return Err(ProbeError::TooManySamples { max: MAX_SAMPLES_PER_KIND });
                 }
-                let gb_s = measured_gb_s(m.bytes_moved, m.elapsed_ns);
+                let gb_s = measured_giga_rate(m.bytes_moved, m.elapsed_ns);
                 bw_raw[bw_len] = (working_set_bytes, gb_s);
                 bw_len += 1;
             }
@@ -266,7 +266,7 @@ pub fn calibrate_profile_with_threshold(
                     return Err(ProbeError::InvalidMeasurement { index });
                 }
                 compute_len += 1;
-                let gflops = measured_gflops(m.flops_done, m.elapsed_ns);
+                let gflops = measured_giga_rate(m.flops_done, m.elapsed_ns);
                 if gflops > scalar_peak_gflops {
                     scalar_peak_gflops = gflops;
                 }
@@ -492,7 +492,7 @@ fn detect_bank_count(samples: &mut [(u16, u64)]) -> u16 {
         return 1;
     }
     samples.sort_unstable_by_key(|&(stride, ps)| (stride, ps));
-    let unique_len = dedup_by_first_min_u16(samples);
+    let unique_len = dedup_by_first_min(samples);
     let pts = &samples[..unique_len];
 
     let mut min_ps = u64::MAX;
@@ -547,24 +547,13 @@ fn access_latency_ps(m: &ProbeMeasurement, access_bytes: u64) -> u64 {
     }
 }
 
-fn measured_gb_s(bytes_moved: u64, elapsed_ns: u64) -> u32 {
-    if bytes_moved == 0 || elapsed_ns == 0 {
+// Bytes or FLOPs per nanosecond equal GB/s or GFLOP/s. Round positive rates to at least one.
+fn measured_giga_rate(units: u64, elapsed_ns: u64) -> u32 {
+    if units == 0 || elapsed_ns == 0 {
         return 0;
     }
-    // bytes / ns == GB/s (10^9 B/s) directly; round to nearest integer, min 1.
-    let num = u128::from(bytes_moved).saturating_add(u128::from(elapsed_ns) / 2);
-    let gb_s = (num / u128::from(elapsed_ns)).max(1);
-    if gb_s > u128::from(u32::MAX) { u32::MAX } else { gb_s as u32 }
-}
-
-fn measured_gflops(flops_done: u64, elapsed_ns: u64) -> u32 {
-    if flops_done == 0 || elapsed_ns == 0 {
-        return 0;
-    }
-    // FLOPs / ns == GFLOP/s directly; round to nearest integer, min 1.
-    let num = u128::from(flops_done).saturating_add(u128::from(elapsed_ns) / 2);
-    let gflops = (num / u128::from(elapsed_ns)).max(1);
-    if gflops > u128::from(u32::MAX) { u32::MAX } else { gflops as u32 }
+    let num = u128::from(units) + u128::from(elapsed_ns) / 2;
+    (num / u128::from(elapsed_ns)).clamp(1, u128::from(u32::MAX)) as u32
 }
 
 fn ps_to_ns_u32(ps: u64) -> u32 {
@@ -588,21 +577,7 @@ fn median_ps(slice: &[(u64, u64)]) -> u64 {
     }
 }
 
-fn dedup_by_first_min(sorted: &mut [(u64, u64)]) -> usize {
-    if sorted.is_empty() {
-        return 0;
-    }
-    let mut write = 1usize;
-    for read in 1..sorted.len() {
-        if sorted[read].0 != sorted[write - 1].0 {
-            sorted[write] = sorted[read];
-            write += 1;
-        }
-    }
-    write
-}
-
-fn dedup_by_first_min_u16(sorted: &mut [(u16, u64)]) -> usize {
+fn dedup_by_first_min<K: Copy + Eq>(sorted: &mut [(K, u64)]) -> usize {
     if sorted.is_empty() {
         return 0;
     }

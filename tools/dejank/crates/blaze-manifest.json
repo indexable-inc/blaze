@@ -1,8 +1,8 @@
 {
   "crate": "blaze-manifest",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3940,
+  "wave": 4,
+  "last_pr": 3975,
   "fixed": [
     {
       "pr": 3890,
@@ -47,18 +47,30 @@
         "crates/blaze-manifest/src/layout/tests.rs",
         "crates/blaze-manifest/src/lock.rs"
       ]
+    },
+    {
+      "pr": 3975,
+      "lane": "H107",
+      "severity": "P1",
+      "summary": "Unify 40-hex SHA-1 and 64-hex SHA-256 Git commit OID validation and canonical Git repository URL normalization",
+      "mechanism": "Added shared lock::{is_git_oid, is_git_commit, is_git_url, git_url} validators/normalizers enforcing 40- or 64-hex lowercase locked commits, case-folding full rev OIDs while preserving short/symbolic revisions, canonicalizing file:/... local repository URLs, and rejecting malformed hosts, percent-escapes, bracketed userinfo, and invalid fragment lengths in lock.rs and layout/raw.rs.",
+      "files": [
+        "crates/blaze-manifest/src/layout/raw.rs",
+        "crates/blaze-manifest/src/layout/tests.rs",
+        "crates/blaze-manifest/src/lock.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean sans-IO Cargo.toml/Cargo.lock/rustflags parser over blaze-own with opt-in `native` feature gate; clean after H17 (#3890), H57 (#3911), and cross-crate tuple audit H80 (#3940)."
+    "notes": "Clean sans-IO Cargo.toml/Cargo.lock/rustflags parser over blaze-own with opt-in `native` feature gate; clean after H17 (#3890), H57 (#3911), H80 (#3940), and H107 (#3975)."
   },
   "conclusions": [
     "Unique Cargo.lock selector unification (#3830) and sorted Lock::by_entry prefix index (#3911) keep lock entry disambiguation O(log N) even across large same-name candidate groups.",
     "Workspace inheritance, glob expansion, lockfile validation, and workspace default-features fixture semantics are hardened and regression-tested (#3890, #3911).",
-    "Cross-crate tuple audit with blaze-unit-graph and blaze-audit (#3940) unified crates.io index identity, lock v4 Git query decoding, and loaded path/local-[patch] package-name and version validation; optional-dep aliases, workspace inheritance, and rustflags/target cfg evaluation verified consistent.",
-    "Zero open P0/P1 issues remain after Wave-3 cross-crate tuple audit and adversarial diff review (#3940)."
+    "Cross-crate tuple audit with blaze-unit-graph and blaze-audit (#3940, #3975) unified crates.io index identity, lock v4 Git query decoding, 40/64-hex Git OID & URL validation/normalization, and loaded path/local-[patch] package-name and version validation.",
+    "Zero open P0/P1 issues remain after Wave-4 Git OID parity and adversarial diff review (#3975)."
   ]
 }

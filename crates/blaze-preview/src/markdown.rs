@@ -269,7 +269,9 @@ pub fn parse_markdown_with_scheme(
                 idx = idx.saturating_add(1);
                 first = false;
                 // Void/self-closing single-line tags (`<img ...>`, `<hr>`) or balanced block end immediately.
-                if is_void_block_tag(open_tag) || (depth <= 0 && has_closing_tag(lt, open_tag)) {
+                if is_void_block_tag(open_tag)
+                    || (depth <= 0 && find_closing_tag(lt, open_tag).is_some())
+                {
                     break;
                 }
             }
@@ -308,11 +310,10 @@ pub fn parse_markdown_with_scheme(
         }
 
         // 5. GFM Pipe Table (`| H1 | H2 |` followed by `|---|---:|`)
-        if let Some(aligns) = table_alignments(trimmed, raw_lines.get(idx + 1).copied()) {
-            let header_cells = split_pipe_row(trimmed);
+        if let Some((header_cells, aligns)) = table_header(trimmed, raw_lines.get(idx + 1).copied()) {
             let mut headers = Vec::with_capacity(header_cells.len());
             for cell in header_cells.iter() {
-                headers.push(parse_inline(cell));
+                headers.push(parse_pipe_cell(cell));
             }
             header_cells.free();
             idx = idx.saturating_add(2);
@@ -325,7 +326,7 @@ pub fn parse_markdown_with_scheme(
                 let raw_cells = split_pipe_row(row_line);
                 let mut cells = Vec::with_capacity(raw_cells.len());
                 for cell in raw_cells.iter() {
-                    cells.push(parse_inline(cell));
+                    cells.push(parse_pipe_cell(cell));
                 }
                 raw_cells.free();
                 rows.push(cells);
@@ -465,7 +466,8 @@ pub fn parse_markdown_with_scheme(
                 break;
             }
             // Don't swallow a GFM pipe table starting on the next line.
-            if let Some(alignments) = table_alignments(nxt, raw_lines.get(idx + 1).copied()) {
+            if let Some((header_cells, alignments)) = table_header(nxt, raw_lines.get(idx + 1).copied()) {
+                header_cells.free();
                 alignments.free();
                 break;
             }
@@ -765,31 +767,6 @@ fn tag_balance_delta(line: &str, tag: &str) -> i32 {
     delta
 }
 
-fn has_closing_tag(line: &str, tag: &str) -> bool {
-    let bytes = line.as_bytes();
-    let len = bytes.len();
-    let tlen = tag.len();
-    let mut i = 0usize;
-    while i < len {
-        if bytes.get(i).copied() == Some(b'<')
-            && bytes.get(i.saturating_add(1)).copied() == Some(b'/')
-        {
-            let ns = i.saturating_add(2);
-            let ne = ns.saturating_add(tlen);
-            if line.get(ns..ne).is_some_and(|s| s.eq_ignore_ascii_case(tag))
-                && bytes
-                    .get(ne)
-                    .copied()
-                    .is_some_and(|b| b == b'>' || b.is_ascii_whitespace())
-            {
-                return true;
-            }
-        }
-        i = i.saturating_add(1);
-    }
-    false
-}
-
 fn is_horizontal_rule(trimmed: &str) -> bool {
     trimmed.len() >= 3
         && (trimmed.bytes().all(|b| b == b'-' || b == b' ')
@@ -836,30 +813,53 @@ fn split_pipe_row<'s>(line: &'s str) -> Vec<&'s str> using alloc: Alloc<'_> {
     if let Some(s) = trimmed.strip_prefix('|') {
         trimmed = s;
     }
-    if let Some(s) = trimmed.strip_suffix('|') {
-        trimmed = s;
-    }
     let mut out = Vec::new();
     let mut start = 0usize;
-    let bytes = trimmed.as_bytes();
-    let len = bytes.len();
-    let mut in_code = false;
-    let mut i = 0usize;
-    while i < len {
-        let b = bytes.get(i).copied().unwrap_or(0);
-        if b == b'`' {
-            in_code = !in_code;
-        } else if b == b'|' && !in_code {
-            out.push(trimmed.get(start..i).unwrap_or("").trim());
-            start = i.saturating_add(1);
+    let mut backslashes = 0usize;
+    for (i, b) in trimmed.bytes().enumerate() {
+        if b == b'\\' {
+            backslashes += 1;
+            continue;
         }
-        i = i.saturating_add(1);
+        if b == b'|' && backslashes % 2 == 0 {
+            // Keep one literal backslash per pair at the end of the borrowed cell.
+            out.push(trimmed[start..i - backslashes / 2].trim());
+            start = i + 1;
+        }
+        backslashes = 0;
     }
-    out.push(trimmed.get(start..).unwrap_or("").trim());
+    if start < trimmed.len() {
+        out.push(trimmed[start..].trim());
+    } else if out.is_empty() && line.trim() == "|" {
+        out.push("");
+    }
     out
 }
 
-fn table_alignments(header: &str, separator: Option<&str>) -> Option<Vec<TextAlign>> using alloc: Alloc<'_> {
+fn parse_pipe_cell(cell: &str) -> Vec<MdSpan> using alloc: Alloc<'_> {
+    if !cell.contains("\\|") {
+        return parse_inline(cell);
+    }
+    // Decode interior pipes before parsing styles, including inline code.
+    let mut decoded = String::with_capacity(cell.len());
+    let mut rest = cell;
+    while let Some((before, after)) = rest.split_once('|') {
+        let prefix = before.trim_end_matches('\\');
+        let pairs = (before.len() - prefix.len()) / 2;
+        decoded.push_str(&before[..prefix.len() + pairs]);
+        decoded.push('|');
+        rest = after;
+    }
+    decoded.push_str(rest);
+    let spans = parse_inline(decoded.as_str());
+    decoded.free();
+    spans
+}
+
+fn table_header<'s>(
+    header: &'s str,
+    separator: Option<&str>,
+) -> Option<(Vec<&'s str>, Vec<TextAlign>)> using alloc: Alloc<'_> {
     if !header.contains('|') {
         return None;
     }
@@ -878,7 +878,8 @@ fn table_alignments(header: &str, separator: Option<&str>) -> Option<Vec<TextAli
         }
         let left_colon = c.starts_with(':');
         let right_colon = c.ends_with(':');
-        let inner = c.trim_matches(':');
+        let inner = c.strip_prefix(':').unwrap_or(c);
+        let inner = inner.strip_suffix(':').unwrap_or(inner);
         if inner.is_empty() || !inner.bytes().all(|b| b == b'-') {
             return None;
         }
@@ -889,7 +890,12 @@ fn table_alignments(header: &str, separator: Option<&str>) -> Option<Vec<TextAli
         };
         aligns.push(align);
     }
-    Some(LinearGuard::dismiss(aligns))
+    let headers = split_pipe_row(header);
+    if headers.len() != aligns.len() {
+        headers.free();
+        return None;
+    }
+    Some((headers, LinearGuard::dismiss(aligns)))
 }
 
 fn push_md_span(
@@ -1054,7 +1060,7 @@ fn try_parse_inline_html(
     }
     let style = INLINE_TAGS[slot].1;
     let after_open = rest.get(gt.saturating_add(1)..)?;
-    let Some(close_pos) = find_inline_close(after_open, tag) else {
+    let Some(close_pos) = find_closing_tag(after_open, tag) else {
         missing_close[slot] = true;
         return None;
     };
@@ -1078,7 +1084,7 @@ fn try_parse_inline_html(
     Some((decoded, style, href, total_advance))
 }
 
-fn find_inline_close(s: &str, tag: &str) -> Option<usize> {
+fn find_closing_tag(s: &str, tag: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let len = bytes.len();
     let tlen = tag.len();

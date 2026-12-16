@@ -1,0 +1,291 @@
+//! Allocator lifetimes in struct fields, inherent impls and function return types.
+
+use alloc::{
+    borrow::ToOwned,
+    collections::BTreeSet,
+    format,
+    string::{String, ToString},
+    vec,
+    vec::Vec,
+};
+
+use syntax::{
+    AstNode, Edition, SourceFile, SyntaxKind,
+    ast::{self, HasGenericArgs, HasGenericParams, HasName},
+};
+
+use super::{
+    edits::{SpanEdit, try_apply_span_edits},
+    rules::{follows_comma, is_cfg_test_item, shadowed_names},
+};
+
+/// Named result of [`rewrite_struct_alloc_fields_into`] (`newtypes-and-named-returns`, rule 85).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StructAllocStats {
+    pub structs_changed: usize,
+    pub edits_applied: usize,
+}
+
+/// SOTA 2: Parameterize plain owned-heap structs (`struct Foo { items: Vec<String>, ... }`) with
+/// an explicit allocator lifetime `struct Foo<'a>` and `bstd::mem::Alloc<'a>` field types, and
+/// update matching inherent `impl<'a> Foo<'a>` blocks in the same file.
+///
+/// Skips `#[repr(C)]`, `#[repr(transparent)]`, `Serialize`/`Deserialize`/`Copy` derives, structs
+/// already carrying `'a` or an `Allocator` parameter, and `#[cfg(test)]` items.
+/// Writes the rewritten source into `out` and returns [`StructAllocStats`].
+pub fn rewrite_struct_alloc_fields_into(
+    src: &str,
+    out: &mut impl core::fmt::Write,
+) -> StructAllocStats {
+    let parse = SourceFile::parse(src, Edition::CURRENT);
+    if !parse.errors_with_bodies().is_empty() {
+        let _ = out.write_str(src);
+        return StructAllocStats::default();
+    }
+    let root = parse.tree();
+    let mut edits: Vec<SpanEdit> = Vec::new();
+    let shadowed = shadowed_names(&root);
+    let mut parameterized_structs = BTreeSet::new();
+
+    // 1. Inspect structs and rewrite owned-heap fields + add `'a` lifetime param.
+    for node in root.syntax().descendants() {
+        let Some(st) = ast::Struct::cast(node) else { continue };
+        let st_syn = st.syntax();
+        if st_syn.ancestors().any(|a| is_cfg_test_item(&a)) || is_cfg_test_item(st_syn) {
+            continue;
+        }
+        // Skip structs nested inside function bodies.
+        if st_syn.ancestors().skip(1).any(|a| a.kind() == SyntaxKind::FN) {
+            continue;
+        }
+        let Some(name_tok) = st.name() else { continue };
+        let sname = name_tok.text().to_string();
+
+        let attr_txt: String = st
+            .syntax()
+            .children()
+            .filter(|c| c.kind() == SyntaxKind::ATTR)
+            .map(|c| c.text().to_string())
+            .collect();
+        let attr_txt: String = attr_txt.chars().filter(|c| !c.is_whitespace()).collect();
+        if attr_txt.contains("repr(")
+            || attr_txt.contains("Serialize")
+            || attr_txt.contains("Deserialize")
+            || attr_txt.contains("Copy")
+        {
+            continue;
+        }
+
+        if let Some(gpl) = st.generic_param_list() {
+            let gtxt = gpl.syntax().text().to_string();
+            if gtxt.contains("'a") || gtxt.contains("Allocator") || gtxt.contains("Alloc") {
+                continue;
+            }
+        }
+
+        let Some(ast::FieldList::RecordFieldList(rfl)) = st.field_list() else {
+            continue;
+        };
+
+        let lt = fresh_alloc_lifetime(core::iter::once(st_syn));
+        let mut field_edits: Vec<SpanEdit> = Vec::new();
+        for field in rfl.fields() {
+            if let Some(ty) = field.ty() {
+                let raw = ty.syntax().text().to_string();
+                if let Some(rewritten) = rewrite_owned_type(&raw, &lt, &shadowed) {
+                    let r = ty.syntax().text_range();
+                    field_edits.push(SpanEdit {
+                        start: r.start().into(),
+                        end: r.end().into(),
+                        replacement: rewritten,
+                    });
+                }
+            }
+        }
+        if field_edits.is_empty() {
+            continue;
+        }
+
+        // Insert `'a` into struct's generic param list.
+        if let Some(gpl) = st.generic_param_list() {
+            if let Some(langle) = gpl.l_angle_token() {
+                let pos: usize = langle.text_range().end().into();
+                let has_any = gpl.generic_params().next().is_some();
+                let rep = if has_any { format!("{lt}, ") } else { lt.clone() };
+                edits.push(SpanEdit { start: pos, end: pos, replacement: rep });
+            }
+        } else {
+            let pos: usize = name_tok.syntax().text_range().end().into();
+            edits.push(SpanEdit { start: pos, end: pos, replacement: format!("<{lt}>") });
+        }
+        edits.extend(field_edits);
+        parameterized_structs.insert((st_syn.parent().map(|p| p.text_range().start()), sname));
+    }
+
+    if parameterized_structs.is_empty() {
+        let _ = out.write_str(src);
+        return StructAllocStats::default();
+    }
+
+    // 2. Update matching inherent `impl` blocks in the same file (`impl Foo` -> `impl<'a> Foo<'a>`).
+    for node in root.syntax().descendants() {
+        let Some(imp) = ast::Impl::cast(node) else { continue };
+        if imp.trait_().is_some() || imp.syntax().ancestors().any(|a| is_cfg_test_item(&a)) {
+            continue;
+        }
+        let Some(ast::Type::PathType(self_ty)) = imp.self_ty() else { continue };
+        let Some(path) = self_ty.path() else { continue };
+        let Some(segment) = path.segment() else { continue };
+        if path.qualifier().is_some() || segment.coloncolon_token().is_some() {
+            continue;
+        }
+        let Some(name) = segment.name_ref() else { continue };
+        let scope = imp.syntax().parent().map(|p| p.text_range().start());
+        if !parameterized_structs.contains(&(scope, name.text().to_owned())) {
+            continue;
+        }
+        let lt = fresh_alloc_lifetime(core::iter::once(imp.syntax()));
+        if let Some(gpl) = imp.generic_param_list() {
+            if let Some(langle) = gpl.l_angle_token() {
+                let pos: usize = langle.text_range().end().into();
+                let replacement = if gpl.generic_params().next().is_some() { format!("{lt}, ") } else { lt.clone() };
+                edits.push(SpanEdit { start: pos, end: pos, replacement });
+            }
+        } else if let Some(impl_tok) = imp.impl_token() {
+            let pos: usize = impl_tok.text_range().end().into();
+            edits.push(SpanEdit { start: pos, end: pos, replacement: format!("<{lt}>") });
+        }
+        if let Some(list) = segment.generic_arg_list() {
+            if let Some(open) = list.l_angle_token() {
+                let pos: usize = open.text_range().end().into();
+                edits.push(SpanEdit { start: pos, end: pos, replacement: format!("{lt}, ") });
+            }
+        } else {
+            let pos: usize = name.syntax().text_range().end().into();
+            edits.push(SpanEdit { start: pos, end: pos, replacement: format!("<{lt}>") });
+        }
+    }
+
+    let edits_applied = edits.len();
+    let structs_changed = parameterized_structs.len();
+    let Some(rewritten) = try_apply_span_edits(src, edits) else {
+        let _ = out.write_str(src);
+        return StructAllocStats::default();
+    };
+    if out.write_str(&rewritten).is_err() {
+        return StructAllocStats::default();
+    }
+    StructAllocStats { structs_changed, edits_applied }
+}
+
+pub(super) fn pick_fresh_alloc_lifetime(func: &ast::Fn) -> String {
+    let outer = func.syntax().ancestors().find_map(ast::Impl::cast)
+        .and_then(|imp| imp.generic_param_list());
+    fresh_alloc_lifetime(core::iter::once(func.syntax()).chain(outer.iter().map(|g| g.syntax())))
+}
+
+fn fresh_alloc_lifetime<'a>(scopes: impl Iterator<Item = &'a syntax::SyntaxNode>) -> String {
+    let mut taken = BTreeSet::new();
+    for scope in scopes {
+        for token in scope.descendants_with_tokens().filter_map(|e| e.into_token()) {
+            if token.kind() == SyntaxKind::LIFETIME_IDENT {
+                taken.insert(token.text().to_string());
+            }
+        }
+    }
+    let mut candidate = "'a".to_owned();
+    if taken.contains(&candidate) {
+        candidate = "'alloc".to_owned();
+        let mut index = 0usize;
+        while taken.contains(&candidate) {
+            index += 1;
+            candidate = format!("'alloc{index}");
+        }
+    }
+    candidate
+}
+
+/// Recursively rewrite an owned-heap return type (`String`, `Vec<T>`, `Box<T>`, `Arc<T>`, `Rc<T>`,
+/// `BTreeMap<K, V>`, `BTreeSet<T>`, `HashMap<K, V>`, `HashSet<T>`, nested inside `Result`,
+/// `Option`, tuples, etc.) into explicit-allocator `bstd` types parameterized by `bstd::mem::Alloc<lt>`.
+/// Returns `None` if no heap container was rewritten.
+pub fn rewrite_return_type_with_alloc(ty_text: &str, lt: &str) -> Option<String> {
+    rewrite_owned_type(ty_text, lt, &BTreeSet::new())
+}
+
+pub(super) fn rewrite_owned_type(ty_text: &str, lt: &str, shadowed: &BTreeSet<String>) -> Option<String> {
+    // Parse a single type and walk only its owned type arguments. In particular,
+    // commas inside const expressions, token trees and comments are never separators.
+    const PREFIX: &str = "type Output = ";
+    let source = format!("{PREFIX}{ty_text};");
+    let parse = SourceFile::parse(&source, Edition::CURRENT);
+    if !parse.errors().is_empty() {
+        return None;
+    }
+    let root = parse.tree();
+    let alias = root.syntax().children().find_map(ast::TypeAlias::cast)?;
+    let ty = alias.ty()?;
+    if ty.syntax().text().to_string() != ty_text.trim() {
+        return None;
+    }
+    let mut pending = vec![ty];
+    let mut edits = Vec::new();
+    while let Some(ty) = pending.pop() {
+        if matches!(ty.syntax().kind(), SyntaxKind::TUPLE_TYPE | SyntaxKind::PAREN_TYPE) {
+            pending.extend(ty.syntax().children().filter_map(ast::Type::cast));
+            continue;
+        }
+        let ast::Type::PathType(pt) = ty else { continue };
+        let path = pt.path()?;
+        let segment = path.segment()?;
+        let Some(name) = segment.name_ref() else { continue };
+        let start = usize::from(path.syntax().text_range().start()) - PREFIX.len();
+        let end = usize::from(name.syntax().text_range().end()) - PREFIX.len();
+        let head = ty_text.get(start..end)?;
+        if !head.contains("::") && (shadowed.contains(head) || shadowed.contains("*")) {
+            continue;
+        }
+        let Some(list) = segment.generic_arg_list() else {
+            if matches!(head, "String" | "std::string::String" | "alloc::string::String") {
+                edits.push(SpanEdit {
+                    start,
+                    end,
+                    replacement: format!("bstd::mem::String<bstd::mem::Alloc<{lt}>>"),
+                });
+            }
+            continue;
+        };
+        let mut arity = 0;
+        for arg in list.generic_args() {
+            arity += 1;
+            if let ast::GenericArg::TypeArg(arg) = arg {
+                pending.push(arg.ty()?);
+            }
+        }
+        let (target, hash) = match (head, arity) {
+            ("Vec" | "std::vec::Vec" | "alloc::vec::Vec", 1) => ("bstd::vec::Vec", ""),
+            ("Box" | "std::boxed::Box" | "alloc::boxed::Box", 1) => ("bstd::boxed::Box", ""),
+            ("Arc" | "std::sync::Arc" | "alloc::sync::Arc", 1) => ("bstd::boxed::Arc", ""),
+            ("Rc" | "std::rc::Rc" | "alloc::rc::Rc", 1) => ("bstd::boxed::Rc", ""),
+            ("BTreeMap" | "std::collections::BTreeMap" | "alloc::collections::BTreeMap", 2) => ("bstd::map::BTreeMap", ""),
+            ("BTreeSet" | "std::collections::BTreeSet" | "alloc::collections::BTreeSet", 1) => ("bstd::set::BTreeSet", ""),
+            ("HashMap" | "std::collections::HashMap" | "FxHashMap" | "bstd::map::HashMap", 2) => {
+                ("bstd::map::Map", "bstd::hash::FixedState, ")
+            }
+            ("HashSet" | "std::collections::HashSet" | "FxHashSet" | "bstd::set::HashSet", 1) => {
+                ("bstd::set::Set", "bstd::hash::FixedState, ")
+            }
+            _ => continue,
+        };
+        let close = list.r_angle_token()?;
+        let pos = usize::from(close.text_range().start()) - PREFIX.len();
+        let separator = if follows_comma(&close) { " " } else { ", " };
+        edits.push(SpanEdit { start, end, replacement: target.to_owned() });
+        edits.push(SpanEdit {
+            start: pos,
+            end: pos,
+            replacement: format!("{separator}{hash}bstd::mem::Alloc<{lt}>"),
+        });
+    }
+    if edits.is_empty() { None } else { try_apply_span_edits(ty_text, edits) }
+}
