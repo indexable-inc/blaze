@@ -137,7 +137,7 @@ arguments go is LLVM's lowering of it, since release code and C interoperate thr
 
 ### LLVM
 
-LIR to LLVM IR directly over `vendor/llvm-sys`, in one crate that depends on blaze-lir and
+LIR to LLVM IR through proposed LLVM bindings, in one crate that depends on blaze-lir and
 llvm-sys and never on the front end. One LIR block is one LLVM block, and block parameters are
 phis. `ptr` is `ptr` and `ptr_add` is `getelementptr i8`, so every address has its base. Each
 fact maps by the [table](#rusts-facts-and-where-each-goes): parameter and return attributes,

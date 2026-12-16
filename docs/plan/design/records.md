@@ -94,8 +94,8 @@ built: `blaze::options_struct`, which needs every use of the struct in the works
 
 ## MIR and codegen
 
-In the v2 compiler pipeline (`blaze-typeck`, `blaze-body`, `blaze-build`, `blaze-borrow`,
-`blaze-flow-lower`, `blaze-facts`, `blaze-ladder`), structural records are represented directly
+In the v2 compiler pipeline (`blaze-typeck`, `blaze-zir`, `blaze-build`, `blaze-borrow`,
+`blaze-ladder`), structural records are represented directly
 as first-class `PNode::Record(List)` and `TyView::Record(TyList)` nodes (never erased to
 `PNode::Tuple`), laid out in `blaze-build/src/layout.rs` with canonical sorted-field `repr(Rust)`
 layout. Named records and type-keyed type sets (`blaze-ty::type_set`) also unify under

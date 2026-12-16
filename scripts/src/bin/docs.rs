@@ -132,8 +132,8 @@ impl Patterns {
             path: re(&format!(r"^(?:{})/[\w./@+-]*$", tree.join("|"))),
             plan_path: re(&format!(r"^(?:{})/[\w./@+-]*$", plan_roots.join("|"))),
             doc_named: re(r"docs/[\w./-]+\.md\b"),
-            link: re(r#"!?\[(?:[^\[\]]|\[[^\]]*\])*\]\(\s*<?([^)\s>]+)>?(?:\s+"[^"]*")?\s*\)"#),
-            ref_link: re(r"(?m)^\s{0,3}\[[^\]]+\]:\s*<?(\S+?)>?(?:\s|$)"),
+            link: re(r#"!?\[(?:[^\[\]]|\[[^\]]*\])*\]\(\s*(<[^<>\r\n]+>|[^)\s]+)(?:\s+"[^"]*")?\s*\)"#),
+            ref_link: re(r"(?m)^\s{0,3}\[[^\]]+\]:\s*(<[^<>\r\n]+>|\S+?)(?:\s|$)"),
             html_id: re(r#"<a\s+(?:name|id)="([^"]+)""#),
             fence: re(r"^\s{0,3}(`{3,}|~{3,})"),
             heading: re(r"(?m)^\s{0,3}#{1,6}\s+(.+?)\s*#*\s*$"),
@@ -291,16 +291,35 @@ fn slug(p: &Patterns, heading: &str, seen: &mut BTreeMap<String, usize>) -> Stri
         .filter(|&c| c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') || mark(c))
         .collect();
     let text = text.replace(' ', "-");
-    let n = seen.get(&text).copied().unwrap_or(0);
-    seen.insert(text.clone(), n + 1);
-    if n == 0 { text } else { format!("{text}-{n}") }
+    // Reserve generated suffixes too: "A", "A-1", "A" produce a, a-1, a-2.
+    let mut candidate = text.clone();
+    let mut n = seen.get(&text).copied().unwrap_or(0);
+    while seen.contains_key(&candidate) {
+        n += 1;
+        candidate = format!("{text}-{n}");
+    }
+    seen.insert(text, n);
+    seen.insert(candidate.clone(), 0);
+    candidate
 }
 
-fn anchors(p: &Patterns, body: &str) -> BTreeSet<String> {
+struct Anchors {
+    headings: BTreeSet<String>,
+    html_ids: BTreeSet<String>,
+}
+
+impl Anchors {
+    fn contains(&self, fragment: &str) -> bool {
+        self.html_ids.contains(fragment) || self.headings.contains(&fragment.to_lowercase())
+    }
+}
+
+fn anchors(p: &Patterns, body: &str) -> Anchors {
     let mut seen = BTreeMap::new();
-    let mut out: BTreeSet<String> = p.heading.captures_iter(body).map(|m| slug(p, &m[1], &mut seen)).collect();
-    out.extend(p.html_id.captures_iter(body).map(|m| m[1].to_owned()));
-    out
+    Anchors {
+        headings: p.heading.captures_iter(body).map(|m| slug(p, &m[1], &mut seen)).collect(),
+        html_ids: p.html_id.captures_iter(body).map(|m| m[1].to_owned()).collect(),
+    }
 }
 
 /// Python's `repr` of a str, for the one message that quotes a line.
@@ -392,6 +411,10 @@ fn parse_front(p: &Patterns, path: &str, text: &str, errors: &mut Vec<String>) -
             value.to_owned()
         } else {
             match yaml_scalar(value) {
+                Ok(value) if value.trim().is_empty() => {
+                    errors.push(format!("{path}:{n}: empty value for {key}"));
+                    continue;
+                }
                 Ok(value) => value,
                 Err(why) => {
                     errors.push(format!("{path}:{n}: `{key}` {why}: {}", py_repr(line)));
@@ -940,9 +963,13 @@ fn load(root: &Path, p: &Patterns) -> (Vec<Doc>, Vec<String>) {
 }
 
 fn links(p: &Patterns, body: &str) -> Vec<String> {
-    let mut out: Vec<String> = p.link.captures_iter(body).map(|m| m[1].to_owned()).collect();
-    out.extend(p.ref_link.captures_iter(body).map(|m| m[1].to_owned()));
-    out
+    p.link.captures_iter(body)
+        .chain(p.ref_link.captures_iter(body))
+        .map(|m| {
+            let raw = &m[1];
+            raw.strip_prefix('<').and_then(|s| s.strip_suffix('>')).unwrap_or(raw).to_owned()
+        })
+        .collect()
 }
 
 /// Python's `urllib.parse.unquote`: `%XX` as bytes, read as UTF-8 with what is not replaced.
@@ -992,7 +1019,7 @@ fn check_link(
     doc: &Doc,
     target: &str,
     anchored: bool,
-    cache: &mut BTreeMap<PathBuf, BTreeSet<String>>,
+    cache: &mut BTreeMap<PathBuf, Anchors>,
     errors: &mut Vec<String>,
 ) {
     if p.scheme.is_match(target) || target.starts_with("//") {
@@ -1011,9 +1038,10 @@ fn check_link(
             let text = read_doc(&full);
             cache.insert(full.clone(), anchors(p, &strip_fences(p, &text)));
         }
-        if !cache.get(&full).is_some_and(|found| found.contains(&unquote(anchor).to_lowercase())) {
+        let decoded = unquote(anchor);
+        if !cache.get(&full).is_some_and(|found| found.contains(&decoded)) {
             errors.push(format!(
-                "{}: links to {target}, and {} has no heading #{anchor}",
+                "{}: links to {target}, and {} has no anchor #{anchor}",
                 doc.path,
                 rel(root, &full)
             ));
@@ -1265,8 +1293,12 @@ fn check(root: &Path, p: &Patterns) -> (Vec<String>, usize) {
             continue;
         }
         let markdown = path.ends_with(".md");
-        // Git also tracks binary assets and locally deleted paths.
-        let text = match std::fs::read_to_string(root.join(&path)) {
+        // A tracked symlink can point at a directory (e.g. .claude/skills).
+        let full = root.join(&path);
+        if full.is_symlink() && full.is_dir() {
+            continue;
+        }
+        let text = match std::fs::read_to_string(&full) {
             Ok(text) => blaze_script::universal_newlines(text),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) if e.kind() == std::io::ErrorKind::InvalidData && !markdown && !own_source(&path) => continue,
@@ -1471,14 +1503,32 @@ fn selftest(p: &Patterns) {
             && slug(p, "The gates checks twice", &mut seen) == "the-gates-checks-twice-1",
         "a heading's anchor is GitHub's, and a second of the same text is numbered",
     );
+    let targets = anchors(p, "# One\n\n## Two words ##\n<a id=\"Three\"></a>\n<a name=\"four\"></a>\n");
     expect(
-        anchors(p, "# One\n\n## Two words ##\n<a id=\"three\"></a>\n")
-            == ["one", "three", "two-words"].iter().map(|it| (*it).to_owned()).collect::<BTreeSet<String>>(),
-        "a doc's anchors are its headings' and its `<a id>`s",
+        targets.contains("one") && targets.contains("Two-Words") && targets.contains("two-words"),
+        "heading fragments match regardless of case",
     );
     expect(
-        links(p, "[a](b.md#c) ![i](<d e.png> \"t\") [n [m]](f.md)\n[r]: g.md\n") == ["b.md#c", "f.md", "g.md"],
+        targets.contains("Three") && !targets.contains("three") && targets.contains("four") && !targets.contains("Four"),
+        "HTML anchor IDs and names match exactly",
+    );
+    expect(
+        !anchors(p, "<a id=\"foo\"></a>").contains("Foo"),
+        "a lowercase HTML ID does not accept a mixed-case fragment",
+    );
+    expect(
+        anchors(p, "# A\n# A-1\n# A\n# A-1\n").contains("a-2"),
+        "numbered headings skip occupied anchors",
+    );
+    expect(
+        links(p, "[a](b.md#c) ![i](<d e.png> \"t\") [n [m]](f.md)\n[r]: g.md\n[s]: <h i.md>\n")
+            == ["b.md#c", "d e.png", "f.md", "g.md", "h i.md"],
         "inline, image and reference links are found",
+    );
+    expect(
+        links(p, "[x](missing<file.md) [y](<open.md)\n[r]: other<file.md\n[s]: close.md>\n")
+            == ["missing<file.md", "<open.md", "other<file.md", "close.md>"],
+        "bare link destinations retain unmatched angle brackets",
     );
     expect(unquote("a%20b%C3%A9%zz") == "a b\u{e9}%zz", "a link's path is unquoted");
     expect(
@@ -1594,6 +1644,11 @@ fn selftest(p: &Patterns) {
     let mut errors = Vec::new();
     parse_front(p, "d.md", "---\nstatus: current\nsummary: `x` is y\n---\n", &mut errors);
     expect(errors.len() == 2, "a plain value opening with a YAML indicator is refused");
+    for blank in ["\"\"", "\"  \""] {
+        let mut errors = Vec::new();
+        parse_front(p, "d.md", &format!("---\nstatus: current\nsummary: {blank}\n---\n"), &mut errors);
+        expect(errors.len() == 2 && errors[0].ends_with("empty value for summary"), "a quoted summary needs text");
+    }
     for plain in ["- a list", "? a key", "-", "ends with:"] {
         let mut errors = Vec::new();
         parse_front(p, "d.md", &format!("---\nstatus: current\nsummary: {plain}\n---\n"), &mut errors);

@@ -11,7 +11,7 @@ makes each proof pay everywhere, and the rule that it must.
 
 ## The mechanism
 
-Not built on the new layer: no `facts_of`, `Spend` or `license` exists. (crates/blaze-facts is
+Not built on the new layer: no `facts_of`, `Spend` or `license` exists. (The proposed `blaze-facts` crate in [ladder-split.md](ladder-split.md) covers
 another concept: the back end's questions to the front end, backend-next.md D119.) A proof
 re-derived privately by one consumer, or proved and read by none, is what this ends.
 

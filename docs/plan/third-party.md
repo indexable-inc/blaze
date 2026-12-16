@@ -35,7 +35,7 @@ Sizes are guesses: lines of Rust, not counting generated tables.
 |---|---|---|---|
 | serde | none (2026-11-27) | (de)serialization traits | done: records are blaze-format and CBOR (D180); the derives went with them (blaze-ids' adapter, blaze-protocol's codec, blaze-report's Report family, blaze-screen) |
 | serde_json | script | JSON in and out | write: one JSON reader and writer, about 800 |
-| sonic-rs | none (2026-11-27) | JSON in and out | done: blaze-report writes its JSON with blaze-json (ec6b8a2a32); the workspace entry and `vendor/sonic-rs` are left to remove |
+| sonic-rs | none (2026-11-27) | JSON in and out | done: blaze-report writes its JSON with blaze-json (ec6b8a2a32); the workspace entry and vendored copy are gone |
 | tracing | proc-macro, trace | spans and events | ours: blaze-trace for its users, then spans are bstd's (D178) |
 | crossbeam-deque, corosensei | graph | work stealing, stack switching | delete: blaze-graph's fiber scheduler is not the engine's (D157) |
 | parking_lot | inproc-rt | locks | ours: `blaze_core::lock` |
@@ -92,12 +92,8 @@ cache when one is chosen (off unless chosen), so something has to speak TLS. Opt
 
 Option 3 removes the need for reads of public records; fetching sources still needs TLS.
 
-**zstd** (blaze-parquet, blaze-squeeze; patched to `vendor/zstd-sys`, which
-is C). Options:
-
-1. A decoder only, about 2k lines, since CI writes the compressed records, plus an encoder at
-   one level, about 1.5k lines.
-2. Switch the store to lz4, about 400 lines for both directions, at a worse ratio.
+**zstd**. `crates/blaze-zstd` now provides both the RFC 8878 encoder and decoder in Rust.
+The alternative for the store is lz4 at a worse compression ratio.
 
 Measure first. The page cache is the only cache (rule 51), and uncompressed records mapped in
 place may win on the edit loop.

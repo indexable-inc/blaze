@@ -20,7 +20,7 @@ Line numbers are as of 2026-11-18 01:30 (program.rs is being edited by lane V10:
 | program | made at | by | path |
 |---|---|---|---|
 | old `Front`: **deleted** (deletion 1 below is done, commit a73a9d69f6: seam.rs has no `impl FrontEnd for Front`, front.rs is front_words.rs, the seam's shared words; blaze-real's check example is deleted) | none now | none now: `run::run` and src/tests.rs go through front2 (`build_new`) | none |
-| `Front2Program` (program.rs:292; seam impl program.rs:1555-1988; rows by tabled.rs) | `new` 627, `survey` 639, `survey_from` 653, `survey_within` 670, `make_from` 740, `suite` | run.rs:1601 `build_over` and 1585 `build_new` (`FrontChoice::New`: tests/ladder_front2.rs:73, examples/front2_rungs.rs:288, 372, every `run_with` test); run.rs:1688 `build_stubbed` (`survey`: `run_program`, tests/std_ladder.rs:172, stub_run.rs, trap_run.rs, examples/hello_stops.rs:69, 90); run.rs:1757 `build_records_new` (tests/code_records.rs:128, 432; examples/fast_census.rs:428); program/walk_report.rs:401, 407; blaze-real/examples/tempo_build.rs:380, 383 (`build_survey`: the tempo build census); about thirty front2_* tests | the ladders (x-rungs and std ladder), the build censuses, `run_program` |
+| `Front2Program` (program.rs:292; seam impl program.rs:1555-1988; rows by tabled.rs) | `new` 627, `survey` 639, `survey_from` 653, `survey_within` 670, `make_from` 740, `suite` | run.rs:1601 `build_over` and 1585 `build_new` (`FrontChoice::New`: tests/ladder_front2.rs:73, examples/front2_rungs.rs:288, 372, every `run_with` test); run.rs:1688 `build_stubbed` (`survey`: `run_program`, tests/std_ladder.rs:172, stub_run.rs, trap_run.rs, examples/hello_stops.rs:69, 90); run.rs:1757 `build_records_new` (tests/code_records.rs:128, 432; examples/fast_census.rs:428); program/walk_report.rs:401, 407; 8e7b347210^:crates/blaze-real/examples/tempo_build.rs:380, 383 (`build_survey`: the tempo build census); about thirty front2_* tests | the ladders (x-rungs and std ladder), the build censuses, `run_program` |
 | `LazyProgram` (program/lazy/mod.rs; seam impl lazy/front_end.rs; rows by lazy/fill.rs) | lazy/mod.rs:291 `new`; `from_records` | run/make_one.rs:1018 `Maker::construct` (`RecordsProgram::from_records`), which blaze-cli run_parent.rs:572 `CommandFront::maker` makes (program.rs:147): **`blaze run`**; tests/front2_lazy.rs:170, 224; front2_lazy_data.rs:103, 130, 153; every `walk_records` test (local_statics.rs:200, front2_cast_infer.rs:759, match_layouts_run.rs:418, front2_ctor_fn.rs:417, d106_intrinsic_fallback.rs:226) | `blaze run` |
 
 `blaze check` and `blaze engine-check` use none of the three: the engine (blaze-cli engine_*.rs over
@@ -95,7 +95,7 @@ Only the whole path can:
 - run `build_with` (every body checked first: `check_all`), so `run_with`/`build_over`, the
   x-rung ladder and `FrontChoice::New` need it today;
 - survey: leave a failing fn out and go on (`survey*`, `left_out`, `build_survey`, the tempo build
-  census in blaze-real/examples/tempo_build.rs, walk_report.rs);
+  census in 8e7b347210^:crates/blaze-real/examples/tempo_build.rs, walk_report.rs);
 - make a test unit's suite (`Front2Program::suite`, suite.rs `reach_of` over the census edges);
 - answer `valid_range` (until the lazy program reads the ADT row's bounds);
 - bind `#[rustc_std_internal_symbol]` declarations and build `extern "llvm-intrinsic"` ones (b.1, b.2).

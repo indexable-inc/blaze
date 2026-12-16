@@ -68,7 +68,7 @@ Nothing moves: rows appear and change in place, with no animation.
 
 | piece | place |
 |---|---|
-| the task object, its table rows and the three calls | `harness/src/daemon.rs`, `harness/src/object.rs`, `harness-proto/src/msg.rs` |
+| the task object, its table rows and the three calls | `crates/harness/harness/src/daemon.rs`, `crates/harness/harness/src/object.rs`, `crates/harness/harness-proto/src/msg.rs` |
 | `task` on spawn, inherited from the parent | `Daemon::spawn_full`, `mcp/src/obj.ts` |
 | `Task` entities, `(InTask, task)` on each session, the ordering | `harness-native-model/src/lib.rs` (`rows()`) |
 | the row template, in its own script (Flecs allows 64 reactive inputs per script) | `harness-native/scene/widgets/task_row.flecs` |

@@ -49,11 +49,10 @@ and checking one reads the root's summary.
 Code: the four words are `EffectSet` in `crates/blaze-ty/src/effect_ty.rs`, packed into
 `FnHeader` (`with_effects`, `declared_effects`), with `check_exact_effects` (the exact-list
 rule), `fn_ptr_coerces` (fewer words coerce to more) and `EffectRow` (a list polymorphic in a
-callee's `expect(e)`); built, called only by blaze-ty's tests. The attributes are known to
-`crates/blaze-surface/src/tool_attrs.rs` (`Stage::Effects`) and the fixtures are
-crates/blaze-real/extensions/a_expect.rs, a_nopanic.rs, a_noalloc.rs, a_nonblocking.rs and
-a_effects_gate.rs. No walk checks a body's effects on the item layer yet: the walk below is the
-design.
+callee's `expect(e)`). `crates/blaze-surface/src/tool_attrs.rs` recognizes the attributes.
+The original fixtures (`a_expect.rs`, `a_nopanic.rs`, `a_noalloc.rs`, `a_nonblocking.rs` and
+`a_effects_gate.rs`) are archived at `8e7b347210^:crates/blaze-real/extensions` before the
+2026-12-05 removal. For the current AIR walk in `crates/blaze-effects`, see [effect checking](effect-check.md).
 
 ## What is declared, and where it comes from
 
@@ -167,12 +166,11 @@ a function without an attribute builds byte for byte as before, and so does one 
 ## Purity
 
 `#[blaze::pure]` promises that, given equal arguments, a function returns an equal result and
-changes nothing but what its arguments reach, through every call it can make. It is not a word of
-the `expect` list: it is the empty list plus the conditions below, and it is what a cache of a
-function's results keys on. The deny-by-default lint `blaze::pure` holds it. Not built on the item
-layer: the attribute is known (blaze-surface tool_attrs.rs, `Stage::Effects`) and the fixture is
-crates/blaze-real/extensions/a_pure.rs; no check runs. It is one memoized summary per
-monomorphized instance, bottom-up and closed-world, on the same walk as the effect words.
+changes nothing but what its arguments reach, through every call it can make. Purity requires
+an empty `expect` list plus the conditions below, so a cache can key results on the arguments.
+The original probe was `a_pure.rs` in the same historical fixture
+set. `crates/blaze-effects/src/marks.rs` reads the attribute and `crates/blaze-effects/src/solve.rs`
+computes summaries bottom-up over the call graph.
 
 **The attribute.** On a function, a method, a foreign function or a trait (on a trait, every
 method of every impl is checked as if marked). `(trusted = "why")` is believed, not checked: its

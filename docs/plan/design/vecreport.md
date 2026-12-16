@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "Lint `blaze::vecreport` - report what LLVM's optimized code still does in a loop (a bounds, overflow or panic check that survived, a loop left scalar and why) at the source line, read from the IR after every pass and the loop vectorizer's remarks, hot loops only under a profile; prior art, the design, the guarantee it rests on. Built, not wired: the IR walk in vendor/llvm-sys's C++ wrapper and the lint's id; nothing in Rust calls the walk."
+summary: "Lint `blaze::vecreport` - report what LLVM's optimized code still does in a loop (a bounds, overflow or panic check that survived, a loop left scalar and why) at the source line, read from the IR after every pass and the loop vectorizer's remarks, hot loops only under a profile; prior art, the design, the guarantee it rests on. The prototype LLVM wrapper has since been removed."
 date: 2026-11-02
 ---
 # vecreport: what the optimized code still does
@@ -42,7 +42,7 @@ function's code in the store, so a cached function reports as a compiled one doe
 ## Design
 
 **What is read.** After the optimizing tier's LLVM pipeline (D97), before any sanitizer, the
-wrapper (`vendor/llvm-sys/wrappers/passes.cpp`, `LLVMBlazeReport*`) walks the function:
+former `LLVMBlazeReport*` wrapper walked the function:
 
 - *Kept checks*: `LoopInfo` over the function; for each block of a loop, each successor
   outside the loop whose path (following single successors, fuel 16) ends in `unreachable` (or

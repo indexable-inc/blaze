@@ -109,7 +109,7 @@ touches after a restart, on hello-world and reth.
 Every item, record and segment is named by BLAKE3 of its bytes (`crates/blaze-blake3`, our own;
 `blaze-ids` wraps it). Most items are under 1 KiB, one BLAKE3 chunk, so the tree's lanes never
 engaged on them. On 2026-11-15 the outline of the standard library hashed at 736 MB/s, and the
-digests were 12.59 ms of a 17.78 ms edit to one item of a 10 MB file (blaze-file-items).
+digests were 12.59 ms of a 17.78 ms edit to one item of a 10 MB file (then blaze-file-items, now blaze-zir).
 
 ### The table
 
@@ -187,7 +187,8 @@ Keep BLAKE3 for keys, and batch the digests. The number that decides it: on the 
 lengths, batched BLAKE3 runs at 13.7 M inputs a second against hardware SHA-256's 14.4, a 5%
 gap. SHA-256's best batched row is 1.25x ahead (1 KiB). Its worst is 1.39x behind (64 B). No row
 reaches the 1.5x that would pay for rebuilding every record and losing the modes and the tree.
-blaze-file-items hashes each file's items in one batch (`blaze_blake3::derive_key_many`, crates/blaze-file-items/src/digest.rs).
+`crates/blaze-zir/src/file_items/digest.rs` hashes items in batches. The implementation in
+`crates/blaze-zir/src/split.rs` calls `blaze_blake3::derive_key_many`.
 Revisit if a
 measurement on x86-64 with SHA-NI and AVX-512, or of SHA-256 run four at a time over unequal
 lengths, moves the mixed-length row by more than 1.5x.

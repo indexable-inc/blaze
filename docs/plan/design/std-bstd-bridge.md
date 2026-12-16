@@ -124,7 +124,7 @@ gates noted where heavy optional stacks apply):
 | | `jsonwebtoken` | `bstd::jwt` | `crates/blaze-std/src/jwt.rs` |
 | | `rand` (seeded PRNG) | `bstd::rng` | `blaze-rng` |
 | **Search & text** | `memchr` | `bstd::search` | `blaze-memchr` |
-| | `regex`, `aho-corasick` | `bstd::regex`, `bstd::automaton` | `crates/blaze-std/src/regex`, `crates/blaze-std/src/automaton.rs` |
+| | `regex`, `aho-corasick` | `bstd::regex`, `bstd::automaton` | `crates/blaze-regex/src/lib.rs`, `crates/blaze-std/src/automaton.rs` |
 | | `glob`, `globset` | `bstd::glob` | `blaze-glob`, `crates/blaze-std/src/glob.rs` |
 | | `similar`, `diffy` | `bstd::diff` | `crates/blaze-std/src/diff` |
 | | `unicode-width`, `unicode-segmentation`, `unicode-ident` | `bstd::unicode` | `blaze-unicode` |

@@ -30,9 +30,8 @@ better for three reasons:
    can't see the host's instantiations, so generic kernels need hand-written instantiation lists.
 2. `superset-of-rust` allows an opt-in extension. `#[gpu::kernel]`, `Thread` and `Out<T>` only
    have to work under blaze, and a crate that doesn't use them builds exactly as before.
-3. blaze already links LLVM 23 (`vendor/llvm-sys`). That release has SPIR-V, NVPTX and AMDGPU
-   backends, so the first device backend is "MIR to LLVM IR with GPU address spaces", reusing the
-   native lowering.
+3. The original proposal used LLVM 23’s SPIR-V, NVPTX and AMDGPU backends via MIR to
+   LLVM IR with GPU address spaces. Blaze has since removed its LLVM bindings.
 
 `no-rustc` rules out running rust-gpu or rust-cuda as-is. They're still worth reading for prior
 art: rust-gpu's control-flow structurizer and its `spirv-std` intrinsics, rust-cuda's address

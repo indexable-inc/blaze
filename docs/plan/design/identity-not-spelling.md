@@ -68,7 +68,7 @@ Rules 21 (keys-cover-every-input), 55 (own-the-language) and 75 (nothing-ambient
 | capability_shadowed | raw upper bounds only, 964 (ladder) to 1 (body-drops): the lint's `write` gives the count |
 
 Forty path_by_spelling sites sampled: 5 real identity bugs, 17 language-defined spellings, 3
-diagnostic wording, 15 other. The bugs: `blaze-lower/src/machine.rs:3540` (`format_args_nl`);
+diagnostic wording, 15 other. The bugs: `23cbee8a30^:crates/blaze-lower/src/machine.rs:4200` and `:4273` (`format_args_nl`, now in `crates/blaze-zir/src/body/machine.rs`);
 `blaze-scope/src/resolve.rs:3381` and `:4289`, ladder `body_host.rs:305` (`"std"`);
 `blaze-scope/src/task/lower.rs:1082`, `blaze-expand/src/attr_value.rs:225` (`"core" | "std"`);
 `blaze-expand/src/derive.rs:112`. Most host_target_fact sites are tests or host glue; the

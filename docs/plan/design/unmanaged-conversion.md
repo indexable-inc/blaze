@@ -134,8 +134,8 @@ locals. Three examples:
 
 ## C. The rewriter
 
-The rules are ast-grep rules (`--lang rust`) in `tools/astlog/rules/unmanaged/`, one rule per
-shape:
+The conversion used ast-grep rules (`--lang rust`), one per shape. The rule files were
+removed in commit `6211797f43`. The table records the original passes.
 
 | file | passes |
 |---|---|
@@ -325,8 +325,8 @@ same: 67% / 33%. Where the two differ:
 
 ## E. Risks
 
-1. **Memory: growth in long-lived frames.** Since 51725edf4d a `FrameVec` whose buffer is the
-   arena's newest block grows in place (`try_extend_top`, `crates/blaze-own/src/frame_vec.rs:641`);
+1. **Memory: growth in long-lived frames.** A `FrameVec` (now `FrameVecIdx`) whose buffer is the
+   arena's newest block grows in place (`try_extend_top`, `crates/blaze-own/src/indexed_vec.rs:678`);
    any other growth copies and leaves the old buffer in the arena until the frame resets.
    - Interleaved growth is the bad case: the 11 columns of `TokensBuilder`
      (`crates/blaze-tokens/src/build.rs:79`) take turns being newest, so the record's build peaks
@@ -337,7 +337,7 @@ same: 67% / 33%. Where the two differ:
      a command-level heap into a frame to win a MIXED.
 2. **Drop.**
    - `into_slice` refuses, at compile time, a `T` that needs drop
-     (`crates/blaze-own/src/frame_vec.rs:1661`). 60 `into_bump_slice`/`into_boxed_slice`/`leak`
+     (`crates/blaze-own/src/indexed_vec.rs:1291`). 60 `into_bump_slice`/`into_boxed_slice`/`leak`
      sites are in converting functions, e.g. `crates/blaze-cli/src/build/mod.rs` and
      `crates/blaze-cli/src/engine_native.rs:1013`. Each one with a drop type becomes
      `into_boxed_slice()`, a `FrameBox<[T]>` that runs the destructors.
@@ -345,11 +345,11 @@ same: 67% / 33%. Where the two differ:
      leaked (`Box::into_bump_ref`, e.g. `crates/blaze-cli/src/engine_native.rs:1006`, a
      `StoredFiles`, and `crates/blaze-cli/src/native_module_compile.rs:2750`). Owned boxes become
      `FrameBox`, which drops.
-   - A `FrameVec` does drop its elements (`crates/blaze-own/src/frame_vec.rs:767`).
+   - A `FrameVecIdx` drops its elements (`crates/blaze-own/src/indexed_vec.rs:776`).
 3. **Send/Sync.**
    - `Arena` is `!Send` and `!Sync`: it wraps `Alloc`, whose header is a `NonNull`
-     (`crates/blaze-own/src/alloc_ref.rs:373`). `FrameVec<T>` is `Send`/`Sync` when `T` is
-     (`crates/blaze-own/src/frame_vec.rs:458`). A worker can read a `FrameVec` it was sent but
+     (`crates/blaze-own/src/alloc_ref.rs:355`). `FrameVecIdx` is `Send`/`Sync` when `T` is
+     (`crates/blaze-own/src/indexed_vec.rs:517`). A worker can read a `FrameVecIdx` it was sent but
      cannot grow it.
    - The 541 `SharedAlloc` parameters (the cross-thread arenas, e.g. blaze-mem's `SharedBump`)
      stay, by step 2.
@@ -361,8 +361,8 @@ same: 67% / 33%. Where the two differ:
      the arena). Whole-file buffers in converting functions must be `LargeFrameVec` or stay HEAP:
      `crates/blaze-proc-macro/src/native_script.rs:1079` (`read_all` into `bytes`) and
      `crates/blaze-proc-macro/src/record.rs:531` (probe bytes).
-   - Keys do not move: `Hash for FrameVec` hashes the slice (`crates/blaze-own/src/frame_vec.rs:901`),
-     as `Vec<T, A>` does (`crates/blaze-own/src/vec.rs:1040`).
+   - `FrameVecIdx` and `Vec<T, A>` both hash the slice through `impl_vec_slice_traits!`
+     (`crates/blaze-own/src/macros.rs:99`), so the conversion preserves key hashes.
    - No persist impl writes a container's own length field, and blaze-format's `Put` writes
      `len as u64` (`crates/blaze-format/src/cursor.rs:557`).
    - Record bytes stay in `Writer`'s `Vec<u8, A>`.

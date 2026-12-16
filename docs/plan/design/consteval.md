@@ -13,7 +13,7 @@ date: 2026-11-16
 - inline `const` blocks;
 - the `const fn` calls inside all of these.
 
-The tests are in `src/tests.rs`. Each case is Rust text run through the driver's own pipeline (blaze-lower, `to_typeck`, blaze-typeck's `check`), and each names its rule from the Reference.
+The tests are in `crates/blaze-consteval/src/tests.rs`. Each case is Rust text run through the driver's own pipeline (blaze-zir, `to_typeck`, blaze-typeck's `check`), and each names its rule from the Reference.
 
 ## What is interpreted
 

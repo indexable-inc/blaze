@@ -7,13 +7,9 @@ date: 2026-11-06
 
 [plan.md](plan.md) covers compute kernels (`#[gpu::kernel]`). This plan adds graphics stages:
 `#[gpu::vertex]` and `#[gpu::fragment]` functions in Rust, compiled by blaze. The first user is the
-harness app, whose renderer (`crates/harness/harness-native-render`) draws everything with two
-Slang files (`shaders/harness.slang`, 14 entry points, and `shaders/mascot.slang`, 4) through our
-slangc fork to MSL. The crate has no build script: `scripts shaders` (`scripts/src/bin/shaders.rs`,
-`{"command": "write", "slangc": "<path>"}`) writes the MSL and its binding tables into
-`shaders/gen/`, which is checked in, each file headed by its `.slang`'s SHA-256 (the gate's
-`shaders stale` row needs no slangc), and the host compiles the MSL when it starts. The goal is to
-move every one of them to Rust, one shader at a time, and delete the Slang path.
+harness app. Its renderer (`crates/harness/harness-native-render`) now uses Rust for all 14
+harness and 4 mascot entry points. The [current emitter](#what-is-built) replaced the Slang
+compiler, the shader generation script and the checked-in MSL and binding tables.
 
 It decides one thing plan.md left open, and reverses one plan.md assumption: the device backend for
 Metal, Vulkan and WebGPU goes from MIR to naga's IR, not through LLVM's SPIR-V backend (see
@@ -115,7 +111,7 @@ name or its spelling.
   Slots are assigned by one `const fn`, `gpu::layout`: per entry, per Metal argument table (buffer,
   texture, sampler), in parameter order. That function is the one home of the rule: the device
   backend reads the same `ENTRY` constants by const evaluation and hands their slots to naga's MSL
-  writer, so the shader and the host can't number differently. It replaces `scripts shaders`'s parsing of
+  writer, so the shader and the host can't number differently. The old generation script parsed
   `entryPointParams_*` out of Slang's MSL.
 - **`gpu::entries![...]`** names the crate's entry points in one static at the crate root,
   `GPU_ENTRIES` (each entry's `EntryDesc` and its function), found by its path, not a symbol, so
@@ -244,8 +240,7 @@ device-only build of a shader crate**, the way proc macros are built for wasm.
 - The shader crate (`harness-native-shaders`) is an ordinary library. The host depends on it as
   one, for its types (`MascotFrame`, `MascotQuad`, one definition shared by both sides, as plan.md
   wants) and its binding table, and its tests run its functions on the CPU.
-- The host also depends on it as a **gpu artifact**, in cargo's artifact-dependency syntax with a
-  kind blaze adds:
+- The proposed device build adds a **gpu artifact** dependency using cargo's artifact syntax:
 
   ```toml
   harness-native-shaders = { path = "../harness-native-shaders", artifact = "gpu", lib = true }
@@ -258,7 +253,7 @@ device-only build of a shader crate**, the way proc macros are built for wasm.
   device target, naga's version and options (`keys-cover-every-input`).
 - The host compiles the MSL when it starts, with `newLibraryWithSource:options:error:`, Metal 3.1
   and fast math (`fastMathEnabled`, since `mathMode` is macOS 15's and iOS 18's; what `xcrun metal
-  -std=metal3.1 -ffast-math` did), as it already does for the Slang shaders' checked-in MSL. The
+  -std=metal3.1 -ffast-math` did), as it already does for the MSL from `gpu::emit`. The
   build needs no Xcode and runs no `xcrun`; Metal's own shader cache makes the second start free. A precompiled
   `.metallib` can come later if the measured start cost asks for it (`slow-is-p0-traced`: a span on
   the compile first).
@@ -273,9 +268,11 @@ There is no MIR-to-naga device build. What exists:
   `#[gpu::helper]` and `#[derive(gpu::ShaderStruct)]` to `gpu::emit` IR as the macros expand.
 - `crates/gpu/src/emit.rs` writes that IR as MSL 2.4 (`emit_msl`) and WGSL (`emit_wgsl`,
   `emit_wgsl_pipeline`).
-- blaze-manifest's `dependency.rs` accepts and checks `artifact = "gpu"`. Nothing in `crates/`
-  sets `BLAZE_GPU_MSL_<CRATE>`.
-- The harness still draws with `shaders/harness.slang` and `shaders/mascot.slang`.
+- `crates/harness/harness-native-shaders/src/lib.rs` registers both libraries' entry points.
+  The renderer calls `emit_msl` on `harness::MODULE` in
+  `crates/harness/harness-native-render/src/gpu.rs` and on `mascot::MODULE` in
+  `crates/harness/harness-native-render/src/kip.rs`. Metal compiles the resulting source at
+  startup. The proposed `artifact = "gpu"` and `BLAZE_GPU_MSL_<CRATE>` remain future work.
 
 ## Compute kernels and inline ray query (phase 3b)
 
@@ -364,7 +361,8 @@ What is left after it: `Out<T>` and its partitions, `Shared<T>`, barriers and at
 
 ## Migration and verification
 
-One shader at a time, each on its own switch, with no fallback between them:
+The Rust port is complete. The original plan called for switching one shader at a time.
+The same comparisons apply when switching from `gpu::emit` to a device build.
 
 1. **Port.** The shader goes into `harness-native-shaders`, each Slang function a Rust function of
    the same name in the same order, so a reviewer reads the two side by side. Slang's `static
@@ -375,10 +373,8 @@ One shader at a time, each on its own switch, with no fallback between them:
    ImageIO-measured values the host's hdr.rs already pins), the vertex math against the host's
    expectations. Derivatives and sampling have no CPU meaning until plan.md's CPU backend runs a
    fragment stage in quads; their host bodies panic naming themselves.
-3. **Switch.** `scripts/src/bin/shaders.rs` keeps `SLANG`, the list of Slang shaders it compiles. A shader moves from
-   that list to the Rust side when its device build exists; the host's pass for it then loads the
-   Rust MSL and binds through the generated slots. If the Rust path can't build, the build fails
-   naming the entry and the construct; it never quietly takes the Slang one.
+3. **Switch.** Once the device build supports an entry, the host loads its MSL and binds
+   through the generated slots. A failed build must name the entry and the unsupported construct.
 4. **Shots match.** An offscreen shot (`crates/harness/harness-native/src/shot.rs`) of the same
    scene before and after the switch, as PNG and as PFM (`HARNESS_NATIVE_SHOT_PFM`, the unclipped
    float frame), compared pixel by pixel. Fast math lets the two compilers differ in the last bits,
@@ -388,8 +384,6 @@ One shader at a time, each on its own switch, with no fallback between them:
    (`HARNESS_NATIVE_SHOT_REDUCE_MOTION`) so his pose is the same in both: the shot's clock is the
    wall clock, so a fixed `HARNESS_NATIVE_SHOT_SECS` alone leaves his breath where the frames fell.
    Both shots and the trees are kept with the comparison (`measure-the-exact-tree`).
-5. **Delete.** When the last shader leaves `SLANG`, `scripts shaders`, shaders/gen/, its gate rows
-   and the MSL parser go, and so does the Slang dependency.
 
 ## Phases
 
@@ -400,16 +394,13 @@ One shader at a time, each on its own switch, with no fallback between them:
    structured form under the same branch choices and compares the blocks they visit.
 2. **MIR to naga for the mascot.** The lowering for what mascot.slang uses (scalars, vectors,
    structs, arrays, uniform and storage buffers, a texture and a sampler, `fwidth`, `pow`, `if`),
-   the device build kind and `artifact = "gpu"`, MSL out. Kip's pass loads it; shots match; mascot
-   leaves `SLANG`.
-3. **harness.slang.** Port the 14 entry points (SDFs, the HDR transfer functions, Slug's curve
-   bands, `asuint`, loops, `SampleLevel`, `Load`, `discard`); each pair leaves `SLANG` when its
-   shots match. Then the Slang path is deleted. The port is written
-   (`harness-native-shaders/src/harness.rs`, with CPU tests in `harness_tests.rs`, and
-   harness-native-render's `shader_port.rs` checking its structs against pack.rs, its parameters
-   against the MSL's `BINDINGS` and its curves against hdr.rs); the lowering for loops, slices
+   the device build kind and `artifact = "gpu"`, MSL out. Kip's pass loads it and shots match.
+3. **MIR to naga for the harness.** The 14 entry points live in
+   `crates/harness/harness-native-shaders/src/harness.rs`, with CPU tests in `harness_tests.rs`.
+   `crates/harness/harness-native-render/src/shader_port.rs` checks buffer layouts, entry points,
+   binding slots and transfer curves. The proposed backend still needs lowering for loops, slices
    passed to helpers, `&mut` out parameters, local arrays indexed at run time, integer vectors and
-   the sampling intrinsics is what is left.
+   sampling intrinsics.
 4. **SPIR-V and WGSL out**, and the `gpu` crate's Vulkan driver, so the harness renderer can run
    off macOS.
 5. **One session**: plan.md's collector split, so a host can use a generic shader at a type it
@@ -440,8 +431,8 @@ One shader at a time, each on its own switch, with no fallback between them:
   (`#[spirv(vertex_index)] vid: u32`), a separate crate built by `spirv-builder` from a build
   script. This plan makes built-ins types instead and keeps build scripts out of it.
 - naga (wgpu's shader translator): the IR, validator and back ends this plan uses.
-- Slang: reflection of entry-point parameters into a binding table, which `scripts shaders` approximates
-  today by parsing MSL; here the table is Rust constants.
+- Slang reflected entry-point parameters into a binding table. The old script approximated that
+  reflection by parsing MSL. The Rust macros generate constants directly.
 - WGSL: `@builtin(position)` on a struct field, `@interpolate(flat)` on a field: the varyings
   struct follows it, with the attributes as types.
 - Norman Ramsey, "Beyond Relooper: recursive translation of unstructured control flow to

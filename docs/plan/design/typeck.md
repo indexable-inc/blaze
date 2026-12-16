@@ -262,12 +262,12 @@ allocator), and the reads it makes. The floor for a repeat check with nothing ch
 the record's read list stands and the driver does not run. Its ratio on std's bodies is not
 measured.
 
-## Forms from blaze-lower
+## Forms from ZIR
 
-blaze-lower (crates/blaze-lower) lowers bodies with rustc's desugarings and converts them to this
-crate's `BodyView` in `typeck.rs`'s `to_typeck`; a form `BodyView` has no place for is refused by
-name (`Refused::Form`), and a form the checker does not check yet is `CheckError::Unported`.
-Bodies in blaze-lower's forms are checked in suite/lower_forms.rs.
+`crates/blaze-zir/src/body/desugar.rs` lowers syntax such as `for` and `?`. In
+`crates/blaze-typeck/src/zir.rs`, `to_typeck` converts a `ZirBodyView` into the checker's
+body representation. `crates/blaze-typeck/src/suite/lower_forms.rs` checks the types of
+expressions and bindings in these forms.
 
 ## Trait objects
 
@@ -369,9 +369,9 @@ traits"). What the state stores is the block's WITNESS, region-erased, as rustc'
    `MaybeBorrowedLocals` and `MaybeRequiresStorage`);
 3. each awaitee, held across its own `.await`.
 
-- **W1, the witness lowering relates no region.** blaze-flow-lower's call rule is a type
-  parameter (one_call.rs `CallRule`); its `Erased` instantiation makes each call's statements and
-  relates no region, so no region refusal stops a witness. exact_interior.rs and
+- **W1, the witness lowering relates no region.** The `Erased` implementation of `CallRule`
+  in `crates/blaze-borrow/src/lower/one_call.rs` emits each call's statements without
+  relating regions, so no region refusal stops a witness. exact_interior.rs and
   stalled_goals.rs lower under it; the borrow check keeps its own rule, which must refuse what it
   cannot relate. The one refusal left is a form the lowering does not take (`InlineAsm`,
   `StaticMut`), by name.
@@ -389,4 +389,5 @@ traits"). What the state stores is the block's WITNESS, region-erased, as rustc'
   walk (rules/closure.rs, capture_places.rs), filed with its coroutine row and read by blaze-solve
   builtin.rs `closure_upvars`.
 
-Tests: crates/blaze-ladder/tests/front2_witness_records.rs, flow-lower coroutine_tests.rs.
+The tests are in `crates/blaze-ladder/tests/front2_records_queries/front2_witness_records.rs`
+and `crates/blaze-borrow/src/lower/tests/coroutine_tests.rs`.

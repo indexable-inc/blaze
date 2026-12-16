@@ -63,7 +63,7 @@ planted bug is caught, saying what), `Broke` (an oracle's finding, or the harnes
 
 Hypothesis: a test is a function of a choice sequence, and shrinking that sequence shrinks any
 generated value (its `conjecture` engine, which Hegel wraps). The Hegel fork's `hegel::sim`
-(indexable-inc/hegel, `docs/dst.md`): every simulation choice is a draw and 0 is calm; its
+(indexable-inc/hegel): every simulation choice is a draw and 0 is calm; its
 kernel model with page-cache, device and media layers is the reference for the disk below.
 TigerBeetle's VOPR and FoundationDB: one seed a run, fault classes on per run, a calm epoch at
 the end. Antithesis: `sometimes` assertions, which reach points are. shuttle and PCT

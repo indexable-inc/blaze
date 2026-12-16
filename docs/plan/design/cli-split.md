@@ -3,7 +3,7 @@ status: plan
 summary: "The blaze-cli split: its module dependency picture (one 88-module knot, 15 leaves), the target crates each group joins or becomes, the seams (a typed error per crate, a request value and a per-driver context for the 12-argument signature), the waves with disjoint files, what stays in blaze-cli, and the risks."
 date: 2026-11-27
 phase: partial
-built: [crates/blaze-cli, crates/blaze-run, crates/blaze-screen, crates/blaze-export, crates/blaze-engine/src/kinds.rs]
+built: [crates/blaze-cli, crates/blaze-run, crates/blaze-screen, crates/blaze-export, crates/blaze-engine/src/kinds.rs, crates/blaze-tool-inspect/src/inspect_command.rs, crates/blaze-lazy-demand/src/lib.rs]
 unbuilt: [crates/blaze-peer, crates/blaze-home, crates/blaze-sweep, crates/blaze-wasm64-make, crates/blaze-kinds, crates/blaze-run-parent, crates/blaze-test-drive, crates/blaze-export-drive, crates/blaze-request, crates/blaze-native-c, crates/blaze-rungs, crates/blaze-rungs/rungs]
 switches: [crates/blaze-cli/src/engine_check.rs -> crates/blaze-engine/src/kinds.rs]
 ---
@@ -16,13 +16,14 @@ Marks: **[V]** I read or counted it in the tree (branch dedup-1127, 2026-11-27);
 ## Today
 
 - **Built:** existing destination crates `crates/blaze-run`, `crates/blaze-screen`, `crates/blaze-export`, and `crates/blaze-engine/src/kinds.rs` exist alongside `crates/blaze-cli`.
+- **Built:** Since the November inventory, the inspect command moved to `crates/blaze-tool-inspect/src/inspect_command.rs`. The CLI now uses `LazyModuleGraph` and `LiveStreamingSession` from `crates/blaze-lazy-demand/src/lib.rs` for demand analysis and streaming.
 - **Not built:** the ten new target crates (`crates/blaze-peer`, `crates/blaze-home`, `crates/blaze-sweep`, `crates/blaze-wasm64-make`, `crates/blaze-kinds`, `crates/blaze-run-parent`, `crates/blaze-test-drive`, `crates/blaze-export-drive`, `crates/blaze-request`, `crates/blaze-native-c`) and moving the ladder fixtures into `crates/blaze-rungs/rungs`; the D157 switch off `crates/blaze-cli/src/engine_check.rs` remains open in `tools/switches.txt`.
 
 ## 0. Four findings that shape everything
 
 1. **One knot. [V]** Of the 110 production modules, 88 (116.7k lines) form one strongly connected group. `engine_export` and `engine_start` form a second (6.6k). Only 15 modules (5.7k lines) import no sibling.
 2. **No gate-clean pure move exists today. [V]** `scripts/src/bin/ambient.rs` holds a crate with no row to 0 in every column and refuses a site "moved in from another crate". The blaze-cli row in `sans-io.txt` is std 806, implicit 290, io 124. `stops.txt` (1308) and `std-alloc.txt` (686) state the same new-crate-at-0 rule in their headers. So a file either reaches zero before it moves, or the ratchet scripts learn a transfer.
-3. **D157 is open inside blaze-cli. [V]** `blaze_engine::kinds::TaskKind` exists (`kinds.rs:553`), but only `engine_ready_check.rs`, `engine_ready_edit.rs` and `fetch.rs` name it. The seven-way `fn checking` still lives at `engine_check.rs:3428`. D157 names what it deletes: `checking`, `HeadsOnce`, member rows, listing records, the journal checkpoint, `work::Record`, the page form of the answer. Two rows in `tools/switches.txt` cover the page form (`blaze-engine/src/pages.rs` and `blaze-drive/src/answers.rs`, both to `blaze-answer`), and `engine_answer.rs` has 63 `pages::` uses. `blaze-scope/src/resolve.rs -> cells` (D158) covers `names.rs` and every `CrateScope` user (`engine_bodies` 43, `engine_check` 33, `engine_heads` 30). About 54k lines are the old side of a switch: no crate is planned around them.
+3. **D157 is open inside blaze-cli. [V]** `blaze_engine::kinds::TaskKind` exists (`kinds.rs:553`), but only `engine_ready_check.rs`, `engine_ready_edit.rs` and `fetch.rs` name it. The seven-way `fn checking` still lives at `engine_check.rs:3428`. D157 names what it deletes: `checking`, `HeadsOnce`, member rows, listing records, the journal checkpoint, `work::Record`, the page form of the answer. The `blaze-engine/src/pages.rs` switch to `blaze-answer` remains in `tools/switches.txt`. The drive’s legacy answers module has been deleted. `blaze-scope/src/resolve.rs -> cells` (D158) covers `names.rs` and every `CrateScope` user (`engine_bodies` 43, `engine_check` 33, `engine_heads` 30). About 54k lines are the old side of a switch: no crate is planned around them.
 4. **Callers are spread across the knot. [V]** `CliError` has 1,562 uses in 89 files, and 4,327 items are `pub(crate)`. Every moved module's callers sit in files another lane owns, so path rewrites must be serialised (section 4).
 
 ## 1. Dependency picture
@@ -174,7 +175,7 @@ Each lane reports three lists: modules removed, dependency lines, and `old path 
 | `main.rs` | 350 | `#[bstd::main]` grants, the contexts built once, dispatch over `blaze_cli_spec::blaze_app::BLAZE_APP`, help, version, `explain` |
 | `flags.rs` | 350 | `Flags`, `parse_flags_in`, `choice`; flags to request values |
 | `error.rs` | 450 | `CliError`, the `From` impls, wording, statuses (`INCOMPLETE`, `UNCHECKED_ITEMS`) |
-| `check_command.rs`, `ci_command.rs`, `inspect_command.rs` | 1750 | commands as request builders |
+| `check_command.rs`, `ci_command.rs`, `inspect_command.rs` (since moved to `blaze-tool-inspect`) | 1750 | commands as request builders |
 | `print.rs`, `fix.rs`, `not_checked/`, `engine_why.rs` | 2600 | findings drawn, `--fix`, `why` |
 | `phases.rs` (profile writer), status-line driver | 600 | the two threads become one driver over T3's machine |
 | `bin/blaze-fact-shim.rs`, `build.rs` | as now | |
