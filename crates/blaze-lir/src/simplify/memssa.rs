@@ -244,24 +244,28 @@ fn const_u8(view: &View<'_>, inst: usize) -> Option<u8> {
 
 #[inline]
 fn access_bytes(ty: Ty, ptr_bits: u32) -> Option<i64> {
-    if ty.is_ptr() {
-        Some(i64::from(ptr_bits / 8))
-    } else if ty.is_vector() {
-        let bits = ty.elem().bits(ptr_bits).checked_mul(ty.lanes())?;
-        if bits > 0 && bits % 8 == 0 {
-            Some(i64::from(bits / 8))
-        } else {
-            None
+    match ty.form() {
+        crate::ty::Form::Scalar => {
+            if ty.is_ptr() {
+                Some(i64::from(ptr_bits / 8))
+            } else {
+                let b = ty.bits(ptr_bits);
+                if matches!(b, 8 | 16 | 32 | 64 | 128) {
+                    Some(i64::from(b / 8))
+                } else {
+                    None
+                }
+            }
         }
-    } else if ty.is_scalar() {
-        let b = ty.bits(ptr_bits);
-        if matches!(b, 8 | 16 | 32 | 64 | 128) {
-            Some(i64::from(b / 8))
-        } else {
-            None
+        crate::ty::Form::Vector => {
+            let bits = ty.elem().bits(ptr_bits).checked_mul(ty.lanes())?;
+            if bits > 0 && bits % 8 == 0 {
+                Some(i64::from(bits / 8))
+            } else {
+                None
+            }
         }
-    } else {
-        None
+        crate::ty::Form::Scalable | crate::ty::Form::Compound => None,
     }
 }
 
@@ -507,6 +511,12 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
         let len = view.len();
         let nparams = if view.blocks() > 0 { view.params(Block(0)).len() } else { 0 };
         let mut slot_escape = filled(nslots, SlotEscape::NonEscaping, &alloc);
+        // GPU `WorkgroupShared` slots are shared across workgroup lanes, never lane-private.
+        for (s, rec) in view.slots.iter().enumerate() {
+            if rec.kind == crate::func::SlotKind::WorkgroupShared as u8 {
+                set_at(&mut slot_escape, s, SlotEscape::Escaped);
+            }
+        }
         let mut val_base = filled(len, BaseObj::Unknown, &alloc);
         let mut val_slot = filled(len, NONE, &alloc);
         let mut val_off = filled(len, 0i64, &alloc);
@@ -1881,6 +1891,7 @@ fn scan_loop_modifications<A: Allocator + Copy>(
                 | Op::AtomicRmw
                 | Op::Cmpxchg
                 | Op::Fence
+                | Op::GpuBarrier
                 | Op::MaskedStore
                 | Op::Scatter
                 | Op::Asm
@@ -2801,6 +2812,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                 | Op::AtomicRmw
                 | Op::Cmpxchg
                 | Op::Fence
+                | Op::GpuBarrier
                 | Op::MaskedStore
                 | Op::Scatter
                 | Op::Asm
@@ -3520,6 +3532,7 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                 | Op::AtomicRmw
                 | Op::Cmpxchg
                 | Op::Fence
+                | Op::GpuBarrier
                 | Op::Asm
                 | Op::AsmBr
                 | Op::TargetIntrinsic
@@ -3946,6 +3959,7 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                     | Op::AtomicRmw
                     | Op::Cmpxchg
                     | Op::Fence
+                    | Op::GpuBarrier
                     | Op::Asm
                     | Op::AsmBr
                     | Op::TargetIntrinsic => {
@@ -4342,6 +4356,7 @@ fn blocks_temp_copy_elision(
         | Op::AtomicRmw
         | Op::Cmpxchg
         | Op::Fence
+        | Op::GpuBarrier
         | Op::Asm
         | Op::AsmBr
         | Op::Suspend => true,
@@ -4397,6 +4412,11 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
     // memory-op address operands. Writes to a non-escaping slot cannot alias any pointer that does
     // not derive from that same slot.
     let mut slot_escaped = filled(nslots, false, &alloc);
+    for (s, rec) in view.slots.iter().enumerate() {
+        if rec.kind == crate::func::SlotKind::WorkgroupShared as u8 {
+            set_at(&mut slot_escaped, s, true);
+        }
+    }
     for inst in 0..len {
         match view.op(inst) {
             Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::PtrAdd | Op::Load => {}
@@ -4440,6 +4460,11 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
     }
 
     let mut ineligible = filled(nslots, false, &alloc);
+    for (s, rec) in view.slots.iter().enumerate() {
+        if rec.kind == crate::func::SlotKind::WorkgroupShared as u8 {
+            set_at(&mut ineligible, s, true);
+        }
+    }
     let mut writers = filled(nslots, TempWriterKind::None, &alloc);
     let mut readers: Vec<TempReader, A> = Vec::new_in(alloc);
 
@@ -5135,6 +5160,10 @@ fn collect_slot_fields<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> SlotFi
         };
         if let Some(size) = field_copy_ty_bytes(ty, ptr_bits) {
             accesses.push(SlotAccess { slot, off, size, ty });
+        } else if matches!(ty.form(), crate::ty::Form::Scalable) {
+            if let Some(rec) = view.slots.get(to_idx(slot)) {
+                accesses.push(SlotAccess { slot, off: 0, size: i64::from(rec.size), ty: Ty::NONE });
+            }
         } else {
             let blocker_size = if ty == Ty::I1 { Some(1) } else { access_bytes(ty, ptr_bits) };
             if let Some(size) = blocker_size {

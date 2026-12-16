@@ -380,9 +380,12 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
             if is_int_red || is_fp_red {
                 let bat = to_idx(at(view.data, bi));
                 let (l, r) = (at(view.extra, bat), at(view.extra, bat + 1));
-                let elem_opt = if l == p_inst {
+                // Require strictly one operand to be `p_inst`: a self-dependent recurrence such as
+                // `t = add a, a` or `t = fadd a, a` is NOT an independent-element reduction
+                // (`a_{k+1} = op(a_k, elem_k)`) and must stay on `RedKind::Serial`.
+                let elem_opt = if l == p_inst && r != p_inst {
                     Some(r)
-                } else if r == p_inst {
+                } else if r == p_inst && l != p_inst {
                     Some(l)
                 } else {
                     None
@@ -660,7 +663,9 @@ fn find_unrollable_loop<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Optio
         }
         set_at(&mut avail_in_u_loop, to_idx(iv_inst), true);
         for red in &reductions {
-            set_at(&mut avail_in_u_loop, to_idx(red.param_inst), true);
+            if red.kind == RedKind::Serial {
+                set_at(&mut avail_in_u_loop, to_idx(red.param_inst), true);
+            }
         }
         for ul in &unit_loads {
             set_at(&mut avail_in_u_loop, to_idx(ul.inst), true);
@@ -3619,6 +3624,91 @@ mod tests {
                 }
                 Ok(())
             },
+        );
+    }
+
+    #[test]
+    fn unroll_self_dependent_add_reduction_preserves_doubling() {
+        // `a = 1; for i in 0..4 { a = a + a; } return a;` must return 16, never 2.
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
+        b.set_signature(sig);
+        let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+
+        b.begin(entry);
+        let z = b.iconst(Ty::I32, 0);
+        let one = b.iconst(Ty::I32, 1);
+        let four = b.iconst(Ty::I32, 4);
+        b.jump((header, &[z, one]));
+
+        b.begin(header);
+        let i = b.param(Ty::I32);
+        let a = b.param(Ty::I32);
+        let cond = b.icmp(IntCond::Ult, i, four);
+        b.br(Flags::NONE, cond, (body, &[]), (exit, &[]));
+
+        b.begin(body);
+        let c1 = b.iconst(Ty::I32, 1);
+        let j = b.binary(Op::Add, Flags::NONE, i, c1);
+        let t = b.binary(Op::Add, Flags::NONE, a, a);
+        b.jump((header, &[j, t]));
+
+        b.begin(exit);
+        b.ret(&[a]);
+        let func = b.finish_checked().unwrap();
+
+        let out = unroll_scalar_loops(func.view(), TestHeap).unwrap();
+        assert!(verify(out.func.view()).is_ok());
+
+        let orig = eval::run_in(func.view(), &[], 10_000, TestHeap).unwrap();
+        let after = eval::run_in(out.func.view(), &[], 10_000, TestHeap).unwrap();
+        assert_eq!(orig, after);
+        assert!(
+            matches!(after, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(16)]),
+            "expected 16, got {after:?}"
+        );
+    }
+
+    #[test]
+    fn unroll_self_dependent_fadd_reduction_preserves_doubling() {
+        // `a = 1.0; for i in 0..4 { a = a + a; } return a;` must return 16.0, never 5.0.
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::F64)]);
+        b.set_signature(sig);
+        let [entry, header, body, exit] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+
+        b.begin(entry);
+        let z = b.iconst(Ty::I32, 0);
+        let one_f = b.fconst(Ty::F64, u128::from(1.0f64.to_bits()));
+        let four = b.iconst(Ty::I32, 4);
+        b.jump((header, &[z, one_f]));
+
+        b.begin(header);
+        let i = b.param(Ty::I32);
+        let a = b.param(Ty::F64);
+        let cond = b.icmp(IntCond::Ult, i, four);
+        b.br(Flags::NONE, cond, (body, &[]), (exit, &[]));
+
+        b.begin(body);
+        let c1 = b.iconst(Ty::I32, 1);
+        let j = b.binary(Op::Add, Flags::NONE, i, c1);
+        let t = b.binary(Op::Fadd, Flags::NONE, a, a);
+        b.jump((header, &[j, t]));
+
+        b.begin(exit);
+        b.ret(&[a]);
+        let func = b.finish_checked().unwrap();
+
+        let out = unroll_scalar_loops(func.view(), TestHeap).unwrap();
+        assert!(verify(out.func.view()).is_ok());
+
+        let orig = eval::run_in(func.view(), &[], 10_000, TestHeap).unwrap();
+        let after = eval::run_in(out.func.view(), &[], 10_000, TestHeap).unwrap();
+        let expected_bits = u128::from(16.0f64.to_bits());
+        assert_eq!(orig, after);
+        assert!(
+            matches!(after, Outcome::Returned(ref vals) if vals.as_slice() == [Val::Int(expected_bits)]),
+            "expected 16.0 ({expected_bits:#x}), got {after:?}"
         );
     }
 }
