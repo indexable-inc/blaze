@@ -81,14 +81,16 @@ pub(super) fn parse(file: &[u8], image: &mut BinaryImage) -> Result<(), DiffErro
     if let Some(command) = symbol_command {
         symtab(file, command, image)?;
     }
-    sort_symbols_by(&mut image.symbols, |a, b| a.name.as_str().cmp(b.name.as_str()));
+    sort_symbols_by(&mut image.symbols, |a, b| {
+        (a.name.as_str(), a.kind, a.addr).cmp(&(b.name.as_str(), b.kind, b.addr))
+    });
     let symtab_len = image.symbols.len();
     let base = text.map_or(0, |seg| seg.vaddr);
     if let Some(trie) = exports.filter(|trie| !trie.is_empty()) {
         export_trie(trie, base, symtab_len, image)?;
     }
     if let Some(blob) = fixups.filter(|blob| !blob.is_empty()) {
-        chained_fixups(file, blob, &segments, image)?;
+        chained_fixups(file, blob, &segments, symtab_len, image)?;
     }
     size_symbols(image);
     if let Some(command) = signature {
@@ -117,12 +119,19 @@ fn segment(file: &[u8], command: &[u8], image: &mut BinaryImage) -> Result<Segme
         file_size: get64(header, 48),
         linkedit: header[8..24].starts_with(b"__LINKEDIT\0"),
     };
+    range(file, seg.file_offset, seg.file_size, "Mach-O segment contents")?;
+    let vm_size = get64(header, 32);
+    seg.vaddr.checked_add(vm_size).ok_or(DiffError::Malformed("Mach-O segment extent"))?;
+    if seg.file_size > vm_size {
+        return Err(DiffError::Malformed("Mach-O segment file size exceeds virtual size"));
+    }
     for row in rows.chunks_exact(80) {
         let sectname = fixed_name(&row[..16])?;
         let segname = fixed_name(&row[16..32])?;
         let flags = get32(row, 64);
         let file_offset = u64::from(get32(row, 48));
         let size = get64(row, 40);
+        get64(row, 32).checked_add(size).ok_or(DiffError::Malformed("Mach-O section extent"))?;
         let align = 1u64.checked_shl(get32(row, 52)).ok_or(DiffError::Malformed("Mach-O section alignment"))?;
         let content_blake3 = if matches!(flags & 0xff, 1 | 0xc | 0x12) {
             [0; 32]
@@ -230,7 +239,7 @@ fn size_symbols(image: &mut BinaryImage) using alloc: Alloc<'_> {
             this = Some(key);
         }
         let Some(section) = image.sections.get((symbol.section_index - 1) as usize) else { continue };
-        let end = section.vaddr.saturating_add(section.size);
+        let end = section.vaddr + section.size;
         let limit = next.filter(|&(index, _)| index == symbol.section_index).map_or(end, |(_, addr)| addr.min(end));
         symbol.size = limit.saturating_sub(symbol.addr);
     }
@@ -257,6 +266,7 @@ struct TrieNode<'a> {
 
 fn export_node<'a>(
     trie: &'a [u8], offset: u64, base: u64, name: &[u8], symtab_len: usize, image: &mut BinaryImage,
+    sections: &[(u64, u64, u32)],
 ) -> Result<TrieNode<'a>, DiffError> using alloc: Alloc<'_> {
     let mut bytes = tail(trie, offset, "Mach-O export trie node")?;
     let terminal_size = uleb(&mut bytes)?;
@@ -275,9 +285,8 @@ fn export_node<'a>(
                 base.checked_add(value).ok_or(DiffError::Malformed("Mach-O export address"))?
             }
         };
-        let section_index = image.sections.iter().position(|section| {
-            addr.checked_sub(section.vaddr).is_some_and(|delta| delta < section.size)
-        }).map_or(0, |index| (index + 1) as u32);
+        let end = sections.partition_point(|&(start, _, _)| start <= addr);
+        let section_index = sections[..end].last().filter(|row| addr < row.1).map_or(0, |row| row.2);
         let mut decoded = LinearGuard::new(String::new(), move |s: String| s.drop_with(alloc));
         match core::str::from_utf8(name) {
             Ok(name) => decoded.push_str(name),
@@ -290,8 +299,8 @@ fn export_node<'a>(
                 }
             }
         }
-        if !named_symbols(&image.symbols[..symtab_len], decoded.as_str()).iter()
-            .any(|sym| sym.kind == SymbolKind::Exported && sym.addr == addr)
+        if named_symbols(&image.symbols[..symtab_len], decoded.as_str())
+            .binary_search_by_key(&(SymbolKind::Exported, addr), |sym| (sym.kind, sym.addr)).is_err()
         {
             image.symbols.push(SymbolInfo {
                 name: LinearGuard::dismiss(decoded), addr, size: 0, kind: SymbolKind::Exported, section_index,
@@ -306,11 +315,26 @@ fn export_node<'a>(
 fn export_trie(trie: &[u8], base: u64, symtab_len: usize, image: &mut BinaryImage) -> Result<(), DiffError> using alloc: Alloc<'_> {
     let mut stack = LinearGuard::new(Vec::new(), move |v: Vec<TrieNode<'_>>| v.drop_with(alloc));
     let mut name = LinearGuard::new(Vec::new(), move |v: Vec<u8>| v.drop_with(alloc));
-    stack.push(export_node(trie, 0, base, &[], symtab_len, image)?);
+    let mut sections = LinearGuard::new(Vec::new(), move |v: Vec<(u64, u64, u32)>| v.drop_with(alloc));
+    for (index, section) in image.sections.iter().enumerate() {
+        if section.size != 0 {
+            let ordinal = u32::try_from(index + 1)
+                .map_err(|cause| DiffError::Integer { field: "Mach-O section ordinal", cause })?;
+            sections.push((section.vaddr, section.vaddr + section.size, ordinal));
+        }
+    }
+    sections.as_mut_slice().sort_unstable();
+    if sections.windows(2).any(|pair| pair[0].1 > pair[1].0) {
+        return Err(DiffError::Malformed("overlapping Mach-O export sections"));
+    }
+    let mut active = LinearGuard::new(Vec::from_elem(false, trie.len()), move |v| v.drop_with(alloc));
+    stack.push(export_node(trie, 0, base, &[], symtab_len, image, &sections)?);
+    active[0] = true;
     // An export is a path. Limit node visits even if malformed data branches back into shared nodes.
     let mut budget = trie.len();
     while let Some(node) = stack.last_mut() {
         if node.remaining == 0 {
+            active[node.offset as usize] = false;
             stack.pop();
             continue;
         }
@@ -326,10 +350,13 @@ fn export_trie(trie: &[u8], base: u64, symtab_len: usize, image: &mut BinaryImag
         node.remaining -= 1;
         name.truncate(node.name_len);
         name.extend_from_slice(edge);
-        if stack.iter().any(|node| node.offset == child) {
+        let index = usize::try_from(child).map_err(|cause| DiffError::Integer { field: "Mach-O trie offset", cause })?;
+        let visiting = active.get_mut(index).ok_or(DiffError::Malformed("Mach-O export trie node"))?;
+        if *visiting {
             return Err(DiffError::Malformed("Mach-O export trie cycle"));
         }
-        stack.push(export_node(trie, child, base, &name, symtab_len, image)?);
+        *visiting = true;
+        stack.push(export_node(trie, child, base, &name, symtab_len, image, &sections)?);
     }
     Ok(())
 }
@@ -343,7 +370,7 @@ struct Import<'a> {
 }
 
 fn chained_fixups(
-    file: &[u8], blob: &[u8], segments: &[Segment], image: &mut BinaryImage,
+    file: &[u8], blob: &[u8], segments: &[Segment], symtab_len: usize, image: &mut BinaryImage,
 ) -> Result<(), DiffError> using alloc: Alloc<'_> {
     let header = range(blob, 0, 28, "Mach-O chained fixups header")?;
     if get32(header, 0) != 0 || get32(header, 24) != 0 {
@@ -361,6 +388,7 @@ fn chained_fixups(
     let count = u64::from(get32(header, 16));
     let rows = range(blob, imports_at, count * import_stride, "Mach-O chained imports")?;
     let mut imports = LinearGuard::new(Vec::new(), move |v: Vec<Import<'_>>| v.drop_with(alloc));
+    let mut seen = LinearGuard::new(blaze_hash::cap::Set::<&str>::new(), move |m| m.drop_with(alloc));
     for row in rows.chunks_exact(import_stride as usize) {
         let (offset, addend, lib_ordinal, weak_import) = if import_stride == 16 {
             let bits = get64(row, 0);
@@ -375,7 +403,9 @@ fn chained_fixups(
         };
         let name = zstr(tail(names, offset, "Mach-O chained import name")?)?;
         imports.push(Import { name, addend, lib_ordinal, weak_import });
-        if !image.symbols.iter().any(|sym| sym.kind == SymbolKind::Imported && sym.name.as_str() == name) {
+        if seen.insert(name) && named_symbols(&image.symbols[..symtab_len], name)
+            .binary_search_by_key(&SymbolKind::Imported, |sym| sym.kind).is_err()
+        {
             image.symbols.push(SymbolInfo { name: String::from_str(name), addr: 0, size: 0, kind: SymbolKind::Imported, section_index: 0 });
         }
     }
@@ -384,6 +414,7 @@ fn chained_fixups(
         return Err(DiffError::Malformed("Mach-O chained segment count"));
     }
     let offsets = range(starts, 4, seg_count * 4, "Mach-O chained segment offsets")?;
+    let mut occupied = LinearGuard::new(blaze_hash::cap::Set::<u64>::new(), move |m| m.drop_with(alloc));
     for (row, segment) in offsets.chunks_exact(4).zip(segments) {
         let offset = u64::from(get32(row, 0));
         if offset == 0 {
@@ -406,7 +437,7 @@ fn chained_fixups(
             }
             let page_start = page as u64 * page_size;
             if start & 0x8000 == 0 {
-                walk_chain(file, segment, &imports, page_start, page_size, start, kind, image)?;
+                walk_chain(file, segment, &imports, page_start, page_size, start, kind, &mut occupied, image)?;
             } else {
                 let mut index = u64::from(start & 0x7fff);
                 if index < pages {
@@ -414,7 +445,7 @@ fn chained_fixups(
                 }
                 loop {
                     let entry = get16(range(starts_table, index * 2, 2, "Mach-O chained overflow starts")?, 0);
-                    walk_chain(file, segment, &imports, page_start, page_size, entry & 0x7fff, kind, image)?;
+                    walk_chain(file, segment, &imports, page_start, page_size, entry & 0x7fff, kind, &mut occupied, image)?;
                     if entry & 0x8000 != 0 {
                         break;
                     }
@@ -428,7 +459,7 @@ fn chained_fixups(
 
 fn walk_chain(
     file: &[u8], segment: &Segment, imports: &[Import<'_>], page_start: u64,
-    page_size: u64, start: u16, kind: u16, image: &mut BinaryImage,
+    page_size: u64, start: u16, kind: u16, occupied: &mut blaze_hash::cap::Set<u64>, image: &mut BinaryImage,
 ) -> Result<(), DiffError> using alloc: Alloc<'_> {
     let mut slot = u64::from(start);
     loop {
@@ -438,7 +469,15 @@ fn walk_chain(
         }
         let file_offset = segment.file_offset.checked_add(delta).ok_or(DiffError::Malformed("Mach-O chained file offset"))?;
         let offset = segment.vaddr.checked_add(delta).ok_or(DiffError::Malformed("Mach-O chained address"))?;
+        if !file_offset.is_multiple_of(4) || !offset.is_multiple_of(4) {
+            return Err(DiffError::Malformed("unaligned Mach-O chained pointer"));
+        }
         let word = get64(range(file, file_offset, 8, "Mach-O chained pointer")?, 0);
+        // A pointer occupies two 4-byte strides. Repeated overflow starts
+        // must not re-expand a chain or alias half of an earlier pointer.
+        if !occupied.insert(file_offset) || !occupied.insert(file_offset + 4) {
+            return Err(DiffError::Malformed("overlapping Mach-O chained pointers"));
+        }
         let is_bind = word >> 63 != 0;
         let (name, addend, reloc_kind) = if is_bind {
             let import = imports.get((word & 0xff_ffff) as usize).ok_or(DiffError::Malformed("Mach-O bind ordinal"))?;

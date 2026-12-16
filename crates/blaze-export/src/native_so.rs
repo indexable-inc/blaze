@@ -70,13 +70,14 @@
 //! Determinism (NATIVE.md 3.10): the bytes are a function of the image and the soname: no path
 //! but the sonames, every table in a fixed order, no time, no build id of the machine.
 
+use blaze_hash::cap::Map;
 use blaze_native::Platform;
 use blaze_native::image::{FixTo, Image, Region, TlsReloc};
 use blaze_native::layout::Layout;
 use blaze_own::cap::Vec;
 use blaze_own::{Alloc, DropWith, LinearGuard};
 
-use crate::bytes::{self, end_of, up};
+use crate::bytes;
 use crate::elf::{
     self, DF_1_NOW, DF_BIND_NOW, DF_STATIC_TLS, DT_FLAGS, DT_FLAGS_1, DT_NEEDED, DT_NULL, DT_RELA,
     DT_RELACOUNT, DT_RELAENT, DT_RELASZ, DT_SONAME, DT_STRSZ, DT_STRTAB, DT_SYMENT, DT_SYMTAB,
@@ -159,6 +160,9 @@ struct Rela {
 /// Appends `name` and its NUL to a string table; its offset there.
 fn intern<'a>(table: &mut Vec<u8>, name: &[u8]) -> Result<u32, SoError<'a>> using alloc: Alloc<'_> {
     let at = table.len() as u64;
+    if name.contains(&0) {
+        return Err(shape("embedded NUL in an ELF string", at));
+    }
     let at = u32::try_from(at).map_err(|cause| SoError::Integer {
         what: "a string table's 32-bit offset", len: at, at: None, cause,
     })?;
@@ -206,6 +210,9 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     let rel_abs64 = arch.rel_abs64();
     let rel_tls_tprel = arch.rel_tls_tprel();
     let rel_tlsdesc = arch.rel_tlsdesc();
+    let add = |at: u64, len: u64| at.checked_add(len).ok_or(shape("an ELF range exceeds 64 bits", at));
+    let up = |at: u64, to: u64| at.checked_next_multiple_of(to).ok_or(shape("ELF alignment exceeds 64 bits", at));
+    let alignment = |log2: u8, at: u64| 1u64.checked_shl(u32::from(log2)).ok_or(shape("an invalid section alignment", at));
     let region = |r: Region| image.region(r).ok_or(SoError::Shape { what: "a region the image does not list", at: 0 });
     let text = region(Region::Text)?;
     let unwind = region(Region::UnwindInfo)?;
@@ -223,13 +230,13 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
 
     // The loads' bounds (image.rs: the writable segment starts on a new page; Data on the page
     // after a non-empty Got).
-    let init_end = image.file_start + image.bytes.len() as u64;
-    let text_end = end_of(unwind);
-    if got.at != up(text_end, page) {
+    let init_end = add(image.file_start, image.bytes.len() as u64)?;
+    let text_end = add(unwind.at, unwind.len)?;
+    if got.at != up(text_end, page)? {
         return Err(shape("the Got does not start the page after UnwindInfo", got.at));
     }
-    let got_end = end_of(got);
-    let data_at = if got.len > 0 { up(got_end, page) } else { got.at };
+    let got_end = add(got.at, got.len)?;
+    let data_at = if got.len > 0 { up(got_end, page)? } else { got.at };
     if data.at != data_at {
         return Err(shape("Data does not start the page after the Got", data.at));
     }
@@ -239,14 +246,21 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     // The TLS template: ThreadData then ThreadZero (layout.rs's `tls_start`, the base of every
     // `TlsReloc` offset).
     let tls_at = if tdata.len > 0 { tdata.at } else { tbss.at };
-    let tls_end = if tbss.len > 0 { end_of(tbss) } else { end_of(tdata) };
-    let tls_len = tls_end.saturating_sub(tls_at);
+    if tdata.len > 0 && tbss.len > 0 && add(tdata.at, tdata.len)? > tbss.at {
+        return Err(shape("ThreadZero overlaps or precedes ThreadData", tbss.at));
+    }
+    let tls_end = if tbss.len > 0 { add(tbss.at, tbss.len)? } else { add(tls_at, tdata.len)? };
+    let tls_len = tls_end.checked_sub(tls_at).ok_or(shape("the TLS template ends before its start", tls_at))?;
     if !image.tls.is_empty() && tls_len == 0 {
         return Err(shape("TLS relocations with no TLS template", tls_at));
     }
 
     // The relocations.
     let n_imports = image.imports.len();
+    let first_export = add(n_imports as u64, 1)?;
+    let symoffset = u32::try_from(first_export).map_err(|cause| SoError::Integer {
+        what: "the first exported symbol index in 32 bits", len: first_export, at: None, cause,
+    })?;
     let mut relative = LinearGuard::new(Vec::<Rela>::new(), move |v| v.drop_with(alloc));
     let mut other = LinearGuard::new(Vec::<Rela>::new(), move |v| v.drop_with(alloc));
     let mut launcher_cells = LinearGuard::new(Vec::<u64>::new(), move |v| v.drop_with(alloc));
@@ -256,16 +270,13 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
             return Err(shape("fixups not sorted by address, or two at one address", f.at));
         }
         last = Some(f.at);
-        if !f.at.is_multiple_of(8) || f.at < got.at || f.at + 8 > init_end {
+        if !f.at.is_multiple_of(8) || f.at < got.at || add(f.at, 8)? > init_end {
             return Err(shape("a fixup outside the writable file bytes, or not 8-aligned", f.at));
         }
         match f.to {
             FixTo::Rebase { address, high8 } => {
                 // RELATIVE's addend is the whole pointer, its tag included.
-                let target = address.tagged(high8);
-                let addend = i64::try_from(target).map_err(|cause| SoError::Integer {
-                    what: "a rebase target in a 64-bit signed addend", len: target, at: Some(f.at), cause,
-                })?;
+                let addend = address.tagged(high8).cast_signed();
                 relative.push(Rela { at: f.at, info: rel_relative, addend });
             }
             FixTo::DsoHandle => relative.push(Rela { at: f.at, info: rel_relative, addend: 0 }),
@@ -274,7 +285,7 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
                     return Err(shape("a fixup's import index past the image's imports", f.at));
                 }
                 let kind = if addend == 0 && f.at < got_end { rel_glob_dat } else { rel_abs64 };
-                other.push(Rela { at: f.at, info: ((u64::from(index) + 1) << 32) | kind, addend });
+                other.push(Rela { at: f.at, info: (add(u64::from(index), 1)? << 32) | kind, addend });
             }
             // The launcher's cell (the descriptor's pointer rows): no dynamic relocation.
             FixTo::Word { .. } => launcher_cells.push(f.at),
@@ -289,18 +300,26 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
                 (got_at, offset, rel_tls_tprel, 8)
             }
         };
-        if !at.is_multiple_of(8) || at < got.at || at + len > got_end {
+        if !at.is_multiple_of(8) || at < got.at || add(at, len)? > got_end {
             return Err(shape("a TLS relocation's cell outside the Got, or not 8-aligned", at));
+        }
+        let first = image.fixups.partition_point(|f| f.at < at);
+        if image.fixups.get(first).is_some_and(|f| f.at - at < len) {
+            return Err(shape("a TLS relocation overlaps a pointer cell", at));
         }
         if offset >= tls_len {
             return Err(shape("a TLS relocation's offset past the TLS template", at));
         }
-        other.push(Rela { at, info: kind, addend: offset as i64 });
+        let addend = i64::try_from(offset).map_err(|cause| SoError::Integer {
+            what: "a TLS offset in a 64-bit signed addend", len: offset, at: Some(at), cause,
+        })?;
+        other.push(Rela { at, info: kind, addend });
     }
     other.sort_unstable_by_key(|r| (r.at, r.info));
     for pair in other.windows(2) {
-        if pair[0].at == pair[1].at {
-            return Err(shape("two relocations at one cell", pair[1].at));
+        let width = if pair[0].info == rel_tlsdesc { 16 } else { 8 };
+        if pair[1].at - pair[0].at < width {
+            return Err(shape("overlapping relocation cells", pair[1].at));
         }
     }
 
@@ -309,12 +328,13 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     // `dlsym(handle, ...)` on RTLD_LOCAL guest libraries able to resolve `log2`/`sin`/`fmod` etc.),
     // then each distinct soname in the image's order.
     let mut needed = LinearGuard::new(Vec::<&str>::from_slice(&[elf::LIBC, elf::LIBM]), move |v| v.drop_with(alloc));
+    let mut seen = LinearGuard::new(Map::<&str, ()>::new(), |m| m.free());
     for library in image.libraries.iter() {
         if library.platform() != image.platform {
             return Err(SoError::Library { name: library.library().name });
         }
         let soname = library.install();
-        if !needed.contains(&soname) {
+        if soname != elf::LIBC && soname != elf::LIBM && seen.try_insert(soname, ()).map_err(|e| SoError::Alloc(e.why))?.is_none() {
             needed.push(soname);
         }
     }
@@ -330,14 +350,25 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
             continue;
         }
         let offset = if kind == SHT_NOBITS { init_end } else { p.at };
+        let (start, limit) = if kind == SHT_NOBITS {
+            (init_end, image.end)
+        } else if flags & SHF_WRITE != 0 {
+            (got.at, init_end)
+        } else {
+            (image.file_start, text_end)
+        };
+        if p.at < start || add(p.at, p.len)? > limit {
+            return Err(shape("a section extends past its load", p.at));
+        }
         let name = intern(&mut shstr, name.as_bytes())?;
         sections.push((Some(r), Shdr {
-            name, kind, flags, addr: p.at, offset, size: p.len, align: 1 << p.align_log2, ..Shdr::default()
+            name, kind, flags, addr: p.at, offset, size: p.len, align: alignment(p.align_log2, p.at)?, ..Shdr::default()
         }));
     }
     // The tables' indices: `.rela.dyn`, `.gnu.hash`, `.dynsym`, `.dynstr`, `.dynamic` follow.
-    let dynsym_index = sections.len() as u32 + 2;
-    let dynstr_index = dynsym_index + 1;
+    let section_limit = SoError::TooLarge { what: "the dynamic section indices", len: sections.len() as u64 };
+    let dynsym_index = (sections.len() as u32).checked_add(2).ok_or(section_limit)?;
+    let dynstr_index = dynsym_index.checked_add(1).ok_or(section_limit)?;
 
     // `.dynstr` and `.dynsym`: imports, then exports in bucket order.
     let mut dynstr = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
@@ -361,8 +392,9 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     let n_exports32 = u32::try_from(n_exports).map_err(|cause| SoError::Integer {
         what: "the export count in 32 bits", len: n_exports as u64, at: None, cause,
     })?;
-    let symoffset = u32::try_from(1 + n_imports).map_err(|cause| SoError::Integer {
-        what: "the first exported symbol index in 32 bits", len: (1 + n_imports) as u64, at: None, cause,
+    let last_symbol = add(n_imports as u64, u64::from(n_exports32))?;
+    let last_symbol = u32::try_from(last_symbol).map_err(|cause| SoError::Integer {
+        what: "the last exported symbol index in 32 bits", len: last_symbol, at: None, cause,
     })?;
     let nbuckets = (n_exports32 / 4).max(1);
     let mask_words = n_exports32.div_ceil(8).next_power_of_two();
@@ -375,15 +407,15 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     order.sort_unstable();
     for &(_, k, _) in order.iter() {
         let (name, at) = image.exports[k as usize];
-        let found = sections.iter().position(|(region, s)| region.is_some() && at >= s.addr && at < s.addr + s.size);
-        let found = found.or_else(|| sections.iter().position(|(region, s)| region.is_some() && at == s.addr + s.size));
+        let found = sections.iter().position(|(region, s)| region.is_some() && at.checked_sub(s.addr).is_some_and(|d| d < s.size));
+        let found = found.or_else(|| sections.iter().position(|(region, s)| region.is_some() && at.checked_sub(s.addr) == Some(s.size)));
         let index = found.ok_or(shape("an export outside every region", at))?;
         let shndx = u16::try_from(index).map_err(|cause| SoError::Integer {
             what: "an export in a section past 16-bit st_shndx", len: index as u64, at: Some(at), cause,
         })?;
         let (kind, value) = match sections[index].0 {
             Some(Region::Text) => (STT_FUNC, at),
-            Some(Region::ThreadData | Region::ThreadZero) => (STT_TLS, at - tls_at),
+            Some(Region::ThreadData | Region::ThreadZero) => (STT_TLS, at.checked_sub(tls_at).ok_or(shape("a TLS export before the template", at))?),
             None | Some(
                 Region::Const | Region::EhFrame | Region::UnwindInfo | Region::Got | Region::Data
                 | Region::Words | Region::Inits | Region::ThreadVars | Region::Zero,
@@ -399,13 +431,14 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     let mut buckets = Vec::<u32>::new();
     buckets.resize(nbuckets as usize, 0);
     let mut chains = Vec::<u32>::with_capacity(n_exports);
-    for (i, &(b, _, h)) in order.iter().enumerate() {
+    let mut symbols = order.iter().zip(symoffset..=last_symbol).peekable();
+    while let Some((&(b, _, h), index)) = symbols.next() {
         let word = ((h / 64) % mask_words) as usize;
         bloom[word] |= (1u64 << (h % 64)) | (1u64 << ((h >> BLOOM_SHIFT) % 64));
         if buckets[b as usize] == 0 {
-            buckets[b as usize] = symoffset + i as u32;
+            buckets[b as usize] = index;
         }
-        let last_in_bucket = order.get(i + 1).is_none_or(|n| n.0 != b);
+        let last_in_bucket = symbols.peek().is_none_or(|(n, _)| n.0 != b);
         chains.push((h & !1) | u32::from(last_in_bucket));
     }
     let mut hash = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
@@ -429,7 +462,8 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
 
     // Load 3 (`.rela.dyn`, `.gnu.hash`, `.dynsym`, `.dynstr`) right after the file bytes, at the
     // next free page of address space with its offset's congruence.
-    let n_rela = relative.len() + other.len();
+    let n_rela = add(relative.len() as u64, other.len() as u64)?;
+    let rela_size = n_rela.checked_mul(RELA).ok_or(SoError::TooLarge { what: ".rela.dyn entries", len: n_rela })?;
     let mut meta = LinearGuard::new(Vec::<u8>::new(), move |v| v.drop_with(alloc));
     for r in relative.iter().chain(other.iter()) {
         meta.extend_from_slice(&elf::rela(r.at, r.info, r.addend.cast_unsigned()));
@@ -444,8 +478,11 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     let dynstr_at = meta.len() as u64;
     meta.extend_from_slice(&dynstr);
     let meta_len = meta.len() as u64;
-    let meta_off = up(init_end, 8);
-    let meta_vaddr = up(image.end, page) + meta_off % page;
+    let meta_off = up(init_end, 8)?;
+    let meta_vaddr = add(up(image.end, page)?, meta_off % page)?;
+    let hash_addr = add(meta_vaddr, hash_at)?;
+    let dynstr_addr = add(meta_vaddr, dynstr_at)?;
+    let dynsym_addr = add(meta_vaddr, dynsym_at)?;
 
     // Load 4: `.dynamic`.
     let mut flags = DF_BIND_NOW;
@@ -457,9 +494,9 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
         dynamic(&mut dyn_bytes, DT_NEEDED, u64::from(at));
     }
     dynamic(&mut dyn_bytes, DT_SONAME, u64::from(soname_at));
-    dynamic(&mut dyn_bytes, DT_GNU_HASH, meta_vaddr + hash_at);
-    dynamic(&mut dyn_bytes, DT_STRTAB, meta_vaddr + dynstr_at);
-    dynamic(&mut dyn_bytes, DT_SYMTAB, meta_vaddr + dynsym_at);
+    dynamic(&mut dyn_bytes, DT_GNU_HASH, hash_addr);
+    dynamic(&mut dyn_bytes, DT_STRTAB, dynstr_addr);
+    dynamic(&mut dyn_bytes, DT_SYMTAB, dynsym_addr);
     dynamic(&mut dyn_bytes, DT_STRSZ, dynstr.len() as u64);
     dynamic(&mut dyn_bytes, DT_SYMENT, SYM);
     dynamic(&mut dyn_bytes, DT_RELA, meta_vaddr);
@@ -470,16 +507,17 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     dynamic(&mut dyn_bytes, DT_FLAGS_1, DF_1_NOW);
     dynamic(&mut dyn_bytes, DT_NULL, 0);
     let dyn_len = dyn_bytes.len() as u64;
-    let dyn_off = up(meta_off + meta_len, 8);
-    let dyn_vaddr = up(meta_vaddr + meta_len, page) + dyn_off % page;
+    let dyn_off = up(add(meta_off, meta_len)?, 8)?;
+    let dyn_vaddr = add(up(add(meta_vaddr, meta_len)?, page)?, dyn_off % page)?;
+    add(dyn_vaddr, dyn_len)?;
 
     // The tables' sections, then `.shstrtab` and the section headers after everything loaded.
     let tables: [(&str, u32, u64, u64, u64, u64, u32, u32, u64, u64); 5] = [
         (".rela.dyn", SHT_RELA, SHF_ALLOC, meta_vaddr, meta_off, rela_len, dynsym_index, 0, 8, RELA),
-        (".gnu.hash", SHT_GNU_HASH, SHF_ALLOC, meta_vaddr + hash_at, meta_off + hash_at, hash.len() as u64, dynsym_index, 0, 8, 0),
+        (".gnu.hash", SHT_GNU_HASH, SHF_ALLOC, hash_addr, add(meta_off, hash_at)?, hash.len() as u64, dynsym_index, 0, 8, 0),
         // `sh_info`: the first non-local symbol, after the null one.
-        (".dynsym", SHT_DYNSYM, SHF_ALLOC, meta_vaddr + dynsym_at, meta_off + dynsym_at, dynsym.len() as u64, dynstr_index, 1, 8, SYM),
-        (".dynstr", SHT_STRTAB, SHF_ALLOC, meta_vaddr + dynstr_at, meta_off + dynstr_at, dynstr.len() as u64, 0, 0, 1, 0),
+        (".dynsym", SHT_DYNSYM, SHF_ALLOC, dynsym_addr, add(meta_off, dynsym_at)?, dynsym.len() as u64, dynstr_index, 1, 8, SYM),
+        (".dynstr", SHT_STRTAB, SHF_ALLOC, dynstr_addr, add(meta_off, dynstr_at)?, dynstr.len() as u64, 0, 0, 1, 0),
         (".dynamic", SHT_DYNAMIC, SHF_ALLOC | SHF_WRITE, dyn_vaddr, dyn_off, dyn_len, dynstr_index, 0, 8, DYN),
     ];
     for &(name, kind, flags, addr, offset, size, link, info, align, entsize) in tables.iter() {
@@ -487,16 +525,17 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
         sections.push((None, Shdr { name, kind, flags, addr, offset, size, link, info, align, entsize }));
     }
     // `.dynstr`'s index was named (in `.dynsym`'s and `.dynamic`'s `sh_link`) before it was pushed.
-    if sections.len() as u64 != u64::from(dynstr_index) + 2 {
-        return Err(SoError::Remeasured { what: "the section count before .shstrtab", measured: u64::from(dynstr_index) + 2, written: sections.len() as u64 });
+    let measured = add(u64::from(dynstr_index), 2)?;
+    if sections.len() as u64 != measured {
+        return Err(SoError::Remeasured { what: "the section count before .shstrtab", measured, written: sections.len() as u64 });
     }
     let shstr_index = sections.len();
     let shstr_name = intern(&mut shstr, b".shstrtab")?;
-    let shstr_off = dyn_off + dyn_len;
+    let shstr_off = add(dyn_off, dyn_len)?;
     sections.push((None, Shdr {
         name: shstr_name, kind: SHT_STRTAB, offset: shstr_off, size: shstr.len() as u64, align: 1, ..Shdr::default()
     }));
-    let shoff = up(shstr_off + shstr.len() as u64, 8);
+    let shoff = up(add(shstr_off, shstr.len() as u64)?, 8)?;
     let shnum = u16::try_from(sections.len()).map_err(|cause| SoError::Integer {
         what: "e_shnum's 16 bits", len: sections.len() as u64, at: None, cause,
     })?;
@@ -509,12 +548,14 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     let rx = PF_R | PF_X;
     let rw = PF_R | PF_W;
     elf::phdr(&mut ph, PT_LOAD, rx, 0, 0, text_end, text_end, page);
-    elf::phdr(&mut ph, PT_LOAD, rw, got.at, got.at, init_end - got.at, image.end - got.at, page);
+    let file_len = init_end.checked_sub(got.at).ok_or(shape("the file ends before the Got", got.at))?;
+    let mem_len = image.end.checked_sub(got.at).ok_or(shape("the image ends before the Got", got.at))?;
+    elf::phdr(&mut ph, PT_LOAD, rw, got.at, got.at, file_len, mem_len, page);
     elf::phdr(&mut ph, PT_LOAD, PF_R, meta_off, meta_vaddr, meta_len, meta_len, page);
     elf::phdr(&mut ph, PT_LOAD, rw, dyn_off, dyn_vaddr, dyn_len, dyn_len, page);
     elf::phdr(&mut ph, PT_DYNAMIC, rw, dyn_off, dyn_vaddr, dyn_len, dyn_len, 8);
     if tls_len > 0 {
-        let tls_align = 1u64 << tdata.align_log2.max(tbss.align_log2);
+        let tls_align = alignment(tdata.align_log2.max(tbss.align_log2), tls_at)?;
         elf::phdr(&mut ph, PT_TLS, PF_R, tls_at.min(init_end), tls_at, tdata.len, tls_len, tls_align);
     }
     if unwind.len > 0 {
@@ -522,20 +563,25 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     }
     if got.len > 0 {
         // Up to Data's page, so glibc's rounding down of the end keeps every Got page.
-        elf::phdr(&mut ph, PT_GNU_RELRO, PF_R, got.at, got.at, data_at - got.at, data_at - got.at, 1);
+        let relro_len = data_at.checked_sub(got.at).ok_or(shape("Data starts before the Got", data_at))?;
+        elf::phdr(&mut ph, PT_GNU_RELRO, PF_R, got.at, got.at, relro_len, relro_len, 1);
     }
     elf::phdr(&mut ph, PT_GNU_STACK, rw, 0, 0, 0, 0, 16);
     let phnum = (ph.len() as u64 / PHDR) as u16;
-    let header_end = EHDR + ph.len() as u64;
-    if header_end > text.at {
+    let header_end = add(EHDR, ph.len() as u64)?;
+    if header_end > text.at.min(image.file_start) {
         return Err(SoError::TooLarge { what: "the ELF header and program headers past the image's header room", len: header_end });
     }
 
     // The file.
-    let total = shoff + SHDR * u64::from(shnum);
+    let shsize = SHDR.checked_mul(u64::from(shnum)).ok_or(SoError::TooLarge { what: "section headers", len: u64::from(shnum) })?;
+    let total = add(shoff, shsize)?;
+    let capacity = usize::try_from(total).map_err(|cause| SoError::Integer {
+        what: "the shared object's file size", len: total, at: None, cause,
+    })?;
     out.clear();
-    out.try_reserve(total as usize).map_err(SoError::Alloc)?;
-    let mut header = Vec::with_capacity(SHDR.max(EHDR) as usize);
+    out.try_reserve(capacity).map_err(SoError::Alloc)?;
+    let mut header = LinearGuard::new(Vec::<u8>::with_capacity(SHDR.max(EHDR) as usize), move |v| v.drop_with(alloc));
     header.extend_from_slice(&ELF_IDENT);
     bytes::u16(&mut header, ET_DYN);
     bytes::u16(&mut header, arch.machine());
@@ -559,7 +605,7 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
     for r in relative.iter().chain(other.iter()) {
         bytes::set64(out, r.at as usize, 0);
         if r.info == rel_tlsdesc {
-            bytes::set64(out, r.at as usize + 8, 0);
+            bytes::set64(out, add(r.at, 8)? as usize, 0);
         }
     }
     for &at in launcher_cells.iter() {
@@ -576,12 +622,11 @@ pub fn write<'a>(image: &Image<'a>, soname: &str, out: &mut Vec<u8>) -> Result<(
         s.write(&mut header);
         out.extend_from_slice(&header);
     }
-    header.free();
     if out.len() as u64 != total {
         return Err(SoError::Remeasured { what: "the shared object's bytes", measured: total, written: out.len() as u64 });
     }
-    if n_rela as u64 * RELA != rela_len {
-        return Err(SoError::Remeasured { what: ".rela.dyn", measured: n_rela as u64 * RELA, written: rela_len });
+    if rela_size != rela_len {
+        return Err(SoError::Remeasured { what: ".rela.dyn", measured: rela_size, written: rela_len });
     }
     Ok(())
 }

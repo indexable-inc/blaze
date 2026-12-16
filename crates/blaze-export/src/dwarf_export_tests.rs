@@ -83,7 +83,7 @@ fn records_export_embeds_resolvable_debug_lines_for_each_platform() {
         };
         let extract: fn(&[u8]) -> Result<Option<&[u8]>, check::CheckError> = match platform {
             Platform::MacosArm64 => check::macho_debug_line,
-            _ => check::elf_debug_line,
+            Platform::LinuxArm64 | Platform::LinuxX86_64 | Platform::WindowsX86_64 | Platform::WindowsArm64 => check::elf_debug_line,
         };
         let mut image = guard_bytes(Vec::new());
         let exported = with alloc = alloc { export_records_with_debug_lines(&program, Some(&debug), platform, &mut image) }.unwrap();

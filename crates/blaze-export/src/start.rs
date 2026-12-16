@@ -343,7 +343,7 @@ fn wrapper_a64(symbol: Symbol, entry: Entry, init: Option<Symbol>) -> Result<Opt
             let sites = [(16, func(init)), (36, func(main))];
             made_a64(symbol, &code, &sites, None).map(Some)
         }
-        (Entry::Hosted { start }, _) => Err(ExportError::Hosted { start }),
+        (Entry::Hosted { start }, Some(_) | None) => Err(ExportError::Hosted { start }),
         (Entry::RustMain { main }, None) => {
             let code = [STP_FP_LR, MOV_FP_SP, ADRP_X16, LDR_X16, BLR_X16, MOV_W0_0, LDP_FP_LR, RET];
             made_a64(symbol, &code, &[(8, func(main))], None).map(Some)
@@ -423,7 +423,7 @@ fn wrapper_x64(symbol: Symbol, entry: Entry, init: Option<Symbol>) -> Result<Opt
             ];
             made_x64(symbol, &code, &relocs, None).map(Some)
         }
-        (Entry::Hosted { start }, _) => Err(ExportError::Hosted { start }),
+        (Entry::Hosted { start }, Some(_) | None) => Err(ExportError::Hosted { start }),
         (Entry::RustMain { main }, None) => {
             let code: [u8; 13] = [
                 0x55, // push rbp
@@ -516,7 +516,7 @@ fn wrapper_win64(symbol: Symbol, entry: Entry, init: Option<Symbol>) -> Result<O
             ];
             made_x64(symbol, &code, &relocs, None).map(Some)
         }
-        (Entry::Hosted { start }, _) => Err(ExportError::Hosted { start }),
+        (Entry::Hosted { start }, Some(_) | None) => Err(ExportError::Hosted { start }),
         (Entry::RustMain { main }, None) => {
             let code: [u8; 16] = [
                 0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28
@@ -777,7 +777,7 @@ pub fn start_with_mode(
         None => main_of(entry),
     };
     let entry = match (platform, elf_mode) {
-        (Platform::MacosArm64, _) => c_main,
+        (Platform::MacosArm64, ElfLinkMode::DynamicGlibc | ElfLinkMode::StaticPie) => c_main,
         (Platform::LinuxArm64, ElfLinkMode::DynamicGlibc) => {
             let start_sym = start_symbol("_start");
             let code = [
@@ -825,7 +825,7 @@ pub fn start_with_mode(
             records.push((start_sym, bytes));
             start_sym
         }
-        (Platform::WindowsX86_64, _) => {
+        (Platform::WindowsX86_64, ElfLinkMode::DynamicGlibc | ElfLinkMode::StaticPie) => {
             let start_sym = start_symbol("_start_win64");
             let code: [u8; 23] = [
                 0x48, 0x83, 0xEC, 0x28, // sub rsp, 0x28 (16-byte align + 32-byte Win64 shadow space)
@@ -845,7 +845,7 @@ pub fn start_with_mode(
             records.push((start_sym, bytes));
             start_sym
         }
-        (Platform::WindowsArm64, _) => {
+        (Platform::WindowsArm64, ElfLinkMode::DynamicGlibc | ElfLinkMode::StaticPie) => {
             let start_sym = start_symbol("_start_win_arm64");
             let code = [
                 STP_FP_LR, // 0

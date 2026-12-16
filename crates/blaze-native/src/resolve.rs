@@ -166,7 +166,7 @@ pub const VERBATIM: u8 = 0x01;
 pub fn mangle<'a>(platform: Platform, name: &str, alloc: Alloc<'a>) -> Result<Vec<u8>, ResolveError<'a>> {
     let (prefix, rest): (&[u8], &[u8]) = match name.as_bytes().split_first() {
         Some((&VERBATIM, rest)) => (b"", rest),
-        _ => match platform {
+        Some(_) | None => match platform {
             Platform::MacosArm64 => (b"_", name.as_bytes()),
             Platform::LinuxArm64 | Platform::LinuxX86_64 => (b"", name.as_bytes()),
         },
@@ -573,6 +573,8 @@ impl<'i, 'a> Resolver<'i, 'a> {
         }
         active_stubs.sort_unstable();
         let Plan { names, words, imports, objects, dropped, .. } = self.plan;
+        let mut sections = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
+        let mut indexed = false;
         for (&name, state) in self.names.iter() {
             let resolution = match state.def {
                 Some(Definition { object, symbol, strength: Strength::Common { size, align_log2 }, .. }) => {
@@ -607,14 +609,22 @@ impl<'i, 'a> Resolver<'i, 'a> {
                     let Some(crate::synthetic::Synthetic::Section { segment, section, .. }) = crate::synthetic::of(self.platform, name) else {
                         continue;
                     };
-                    let has_section = objects.iter().enumerate().any(|(o, pulled)| {
-                        let o_u32 = u32::try_from(o).unwrap_or(u32::MAX);
-                        pulled.object.sections.iter().enumerate().any(|(s, sec)| {
-                            let s_u32 = u32::try_from(s).unwrap_or(u32::MAX);
-                            sec.segment == segment && sec.name == section && dropped.binary_search(&(o_u32, s_u32)).is_err()
-                        })
-                    });
-                    if !has_section {
+                    // Build once, only if a boundary root needs it. Both indices were
+                    // bounded when the object and its section headers were read.
+                    if !indexed {
+                        for (o, pulled) in objects.iter().enumerate() {
+                            let o = u32::try_from(o).map_err(|_| ResolveError::Alloc)?;
+                            for (s, sec) in pulled.object.sections.iter().enumerate() {
+                                let s = u32::try_from(s).map_err(|_| ResolveError::Alloc)?;
+                                if dropped.binary_search(&(o, s)).is_err() {
+                                    let key = (sec.segment, sec.name);
+                                    sections.try_get_or_insert_with(&key, |k| (*k, ())).map_err(|_| ResolveError::Alloc)?;
+                                }
+                            }
+                        }
+                        indexed = true;
+                    }
+                    if !sections.contains_key(&(segment, section)) {
                         continue;
                     }
                     Resolution::Linker
@@ -646,6 +656,8 @@ impl<'i, 'a> Resolver<'i, 'a> {
                 }
             }
         }
+        // Words and imports are disjoint subsequences of this 32-bit index space.
+        u32::try_from(names.len()).map_err(|_| ResolveError::Alloc)?;
         names.sort_unstable_by(|a, b| a.0.cmp(b.0));
         words.sort_unstable();
         imports.sort_unstable();

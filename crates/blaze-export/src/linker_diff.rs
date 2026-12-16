@@ -223,7 +223,9 @@ impl DropWith<Alloc<'_>> for DiffItem {
                 left_symbol.drop_with(alloc);
                 right_symbol.drop_with(alloc);
             }
-            _ => {}
+            Self::FormatMismatch | Self::MachineMismatch { .. } | Self::EntryMismatch { .. }
+            | Self::RelocAdded { .. } | Self::RelocRemoved { .. } | Self::UuidOrBuildIdMismatch
+            | Self::CodeSignatureMismatch | Self::FileContentMismatch { .. } => {}
         }
     }
 }
@@ -263,7 +265,7 @@ impl DiffReport {
                     let side = match (left_invalid, right_invalid) {
                         (true, true) => "both files",
                         (true, false) => "the left file",
-                        _ => "the right file",
+                        (false, true) | (false, false) => "the right file",
                     };
                     writeln!(out, "section {} is out of bounds in {side}", section.as_str())
                 }
@@ -305,7 +307,7 @@ pub fn parse_binary(bytes: &[u8], alloc: Alloc<'_>) -> Result<BinaryImage, DiffE
     let format = match bytes.get(..4) {
         Some(b"\xcf\xfa\xed\xfe") => BinaryFormat::MachO64,
         Some(b"\x7fELF") => BinaryFormat::Elf64,
-        _ => return Err(DiffError::UnknownFormat),
+        Some(_) | None => return Err(DiffError::UnknownFormat),
     };
     let mut image = LinearGuard::new(BinaryImage {
         format,
@@ -364,11 +366,16 @@ pub fn diff_images(
         if left.entry != right.entry {
             items.push(DiffItem::EntryMismatch { left: left.entry, right: right.entry });
         }
-        for name in left.dylibs.iter().filter(|name| !right.dylibs.contains(name)) {
-            items.push(DiffItem::DylibRemoved(String::from_str(name.as_str())));
-        }
-        for name in right.dylibs.iter().filter(|name| !left.dylibs.contains(name)) {
-            items.push(DiffItem::DylibAdded(String::from_str(name.as_str())));
+        for (source, other, added) in [(left, right, false), (right, left, true)] {
+            let mut names = blaze_hash::cap::Set::<&str>::with_capacity(other.dylibs.len());
+            for name in other.dylibs.iter() {
+                names.insert(name.as_str());
+            }
+            for name in source.dylibs.iter().filter(|name| !names.contains(&name.as_str())) {
+                let name = String::from_str(name.as_str());
+                items.push(if added { DiffItem::DylibAdded(name) } else { DiffItem::DylibRemoved(name) });
+            }
+            names.free();
         }
         diff_sections(left, left_bytes, right, right_bytes, &mut items);
         diff_symbols(&left.symbols, &right.symbols, &mut items);
@@ -444,7 +451,7 @@ fn compare_by_key<'a, T, K: Copy + Ord, V: Ord>(
                 left_sorted = next_left;
                 Pair::Left(&left[*i])
             }
-            (_, Some(((_, _, j), next_right))) => {
+            (Some(_) | None, Some(((_, _, j), next_right))) => {
                 right_sorted = next_right;
                 Pair::Right(&right[*j])
             }
@@ -454,10 +461,57 @@ fn compare_by_key<'a, T, K: Copy + Ord, V: Ord>(
     }
 }
 
+// Sweep in enclosing_symbol_for_vaddr priority order. A later start shadows
+// earlier symbols until it ends, even when their ranges overlap.
+fn symbol_spans(symbols: &[SymbolInfo]) -> Vec<(u64, u64, usize)> using alloc: Alloc<'_> {
+    let mut starts = Vec::new();
+    for (index, symbol) in symbols.iter().enumerate() {
+        if symbol.kind != SymbolKind::Imported && !symbol.name.is_empty() {
+            starts.push((symbol.addr, symbol.kind == SymbolKind::Exported, index));
+        }
+    }
+    starts.as_mut_slice().sort_unstable();
+    let mut spans = Vec::new();
+    let mut stack = Vec::<(u64, usize)>::new();
+    let mut cursor = 0;
+    for &(start, _, index) in starts.iter() {
+        while let Some(&(last, owner)) = stack.last() {
+            if cursor < start && cursor <= last {
+                let end = last.min(start - 1);
+                spans.push((cursor, end, owner));
+                cursor = end + 1;
+            }
+            if last >= start {
+                break;
+            }
+            stack.pop();
+        }
+        cursor = start;
+        stack.push((start.saturating_add(symbols[index].size.saturating_sub(1)), index));
+    }
+    while let Some((last, owner)) = stack.pop() {
+        if cursor <= last {
+            spans.push((cursor, last, owner));
+            let Some(next) = last.checked_add(1) else { break };
+            cursor = next;
+        }
+    }
+    starts.free();
+    stack.free();
+    spans
+}
+
 fn diff_sections(
     left: &BinaryImage, left_bytes: &[u8], right: &BinaryImage, right_bytes: &[u8],
     items: &mut Vec<DiffItem>,
 ) using alloc: Alloc<'_> {
+    let mut left_spans = None;
+    let mut right_spans = None;
+    fn lookup<'a>(image: &'a BinaryImage, spans: &[(u64, u64, usize)], addr: u64) -> Option<&'a str> {
+        let at = spans.partition_point(|&(_, end, _)| end < addr);
+        let &(start, _, owner) = spans.get(at)?;
+        (start <= addr).then(|| image.symbols[owner].name.as_str())
+    }
     compare_by_key(&left.sections, &right.sections, |section| section.name.as_str(), |_| (), |pair| {
         let (a, b) = match pair {
             Pair::Both(a, b) => (a, b),
@@ -486,8 +540,10 @@ fn diff_sections(
         };
         if a.content_blake3 != b.content_blake3 && a_bytes != b_bytes {
             let offset = first_diff(a_bytes, b_bytes);
-            let left_symbol = || a.vaddr.checked_add(offset as u64).and_then(|addr| left.enclosing_symbol_for_vaddr(addr));
-            let right_symbol = || b.vaddr.checked_add(offset as u64).and_then(|addr| right.enclosing_symbol_for_vaddr(addr));
+            let l = left_spans.get_or_insert_with(|| symbol_spans(&left.symbols));
+            let r = right_spans.get_or_insert_with(|| symbol_spans(&right.symbols));
+            let left_symbol = || a.vaddr.checked_add(offset as u64).and_then(|addr| lookup(left, l, addr));
+            let right_symbol = || b.vaddr.checked_add(offset as u64).and_then(|addr| lookup(right, r, addr));
             let symbol = if offset >= a_bytes.len() {
                 right_symbol().or_else(left_symbol)
             } else {
@@ -502,6 +558,8 @@ fn diff_sections(
             });
         }
     });
+    if let Some(spans) = left_spans { spans.free(); }
+    if let Some(spans) = right_spans { spans.free(); }
 }
 
 fn diff_symbols(left: &[SymbolInfo], right: &[SymbolInfo], items: &mut Vec<DiffItem>) using alloc: Alloc<'_> {
@@ -723,11 +781,12 @@ mod tests {
             let image = LinearGuard::new(parse_binary(&clean, alloc).unwrap(), move |image| image.drop_with(alloc));
             let diff = LinearGuard::new(diff_binaries(&clean, &corrupt, alloc).unwrap(), move |diff| diff.drop_with(alloc));
             assert!(!diff.identical);
-            let mut changes = diff.items.iter().filter_map(|item| match item {
-                DiffItem::RelocChanged { offset, left_kind, right_kind, left_addend, right_addend, .. } => {
+            let mut changes = diff.items.iter().filter_map(|item| {
+                if let DiffItem::RelocChanged { offset, left_kind, right_kind, left_addend, right_addend, .. } = item {
                     Some((*offset, *left_kind, *right_kind, *left_addend, *right_addend))
+                } else {
+                    None
                 }
-                _ => None,
             });
             let (offset, left_kind, right_kind, left_addend, right_addend) = changes.next().unwrap();
             assert!(changes.next().is_none());

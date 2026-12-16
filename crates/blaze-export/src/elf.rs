@@ -393,8 +393,18 @@ pub(crate) fn tls_root_offset_for(arch: ElfArch, natives: Option<&Image<'_>>) ->
                 return Err(MergeError::NoRegion { region: Region::ThreadZero });
             };
             let tls_at = if tdata.len > 0 { tdata.at } else { tbss.at };
-            let tls_end = if tbss.len > 0 { tbss.at + tbss.len } else { tdata.at + tdata.len };
-            let c_memsz = tls_end.saturating_sub(tls_at);
+            let data_end = tls_at.checked_add(tdata.len)
+                .ok_or(MergeError::Shape { what: "ThreadData end overflows", at: tls_at })?;
+            let tls_end = if tbss.len > 0 {
+                if tbss.at < data_end {
+                    return Err(MergeError::Shape { what: "ThreadZero overlaps or precedes ThreadData", at: tbss.at });
+                }
+                tbss.at.checked_add(tbss.len)
+                    .ok_or(MergeError::Shape { what: "ThreadZero end overflows", at: tbss.at })?
+            } else {
+                data_end
+            };
+            let c_memsz = tls_end - tls_at;
             if c_memsz == 0 {
                 (0u64, TLS_ROOT_ALIGN)
             } else {
@@ -406,6 +416,11 @@ pub(crate) fn tls_root_offset_for(arch: ElfArch, natives: Option<&Image<'_>>) ->
             }
         }
     };
+    // The ELF writer limits the complete mapped image to 4 GiB. Bound the
+    // template before rounding it and appending ROOT for either TLS variant.
+    if c_memsz > 1 << 32 {
+        return Err(MergeError::TooLarge { what: "native TLS template", len: c_memsz });
+    }
     Ok(tls_root_offset_for_template(arch, c_memsz, align))
 }
 
@@ -743,9 +758,30 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let _ = native;
     let is_static_pie = matches!(kind, ElfKind::Executable(ElfLinkMode::StaticPie));
     let has_interp = matches!(kind, ElfKind::Executable(ElfLinkMode::DynamicGlibc));
+    let bad_range = ExportError::TooLarge { what: "ELF mapped range", len: laid.end };
+    if laid.end > 1 << 32 || laid.const_at > laid.end || laid.data_at > laid.end
+        || laid.text_at.checked_add(laid.text_len_bytes()).is_none_or(|end| end > laid.end)
+        || usize_to_u64(laid.konst.len()) > laid.end - laid.const_at || usize_to_u64(laid.data.len()) > laid.end - laid.data_at
+        || laid.placed_sections.iter().any(|s| s.at.checked_add(s.len).is_none_or(|end| end > laid.end))
+    {
+        return Err(bad_range);
+    }
+    for (at, len) in [
+        (eh.eh_frame_at, eh.eh_frame.len()), (eh.except_tab_at, eh.except_tab.len()),
+        (eh.unwind_info_at, eh.unwind_info.len()), (eh.eh_frame_hdr_at, eh.eh_frame_hdr.len()),
+    ] {
+        if at.checked_add(usize_to_u64(len)).is_none_or(|end| end > laid.end) {
+            return Err(bad_range);
+        }
+    }
     let exports: &[ElfExport<'_>] = match kind {
         ElfKind::Executable(_) => &[],
-        ElfKind::Dylib { exports, .. } => exports,
+        ElfKind::Dylib { exports, soname } => {
+            if soname.as_bytes().contains(&0) || exports.iter().any(|exp| exp.name.as_bytes().contains(&0)) {
+                return Err(ExportError::InvalidExportName { what: "ELF shared object or export name" });
+            }
+            exports
+        }
     };
     // Program imports defined by the native image — or ELF linker-synthesized symbols such as
     // `__dso_handle` (vaddr 0) and `__start_<sec>`/`__stop_<sec>` (`linkme` distributed slices) —
@@ -827,6 +863,9 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let mut native_data_filesz = 0u64;
     #[cfg(feature = "native")]
     if let Some(m) = native {
+        if m.end > 1 << 32 || m.text_at > m.data_at || m.data_at > m.end || m.file_end > m.end {
+            return Err(ExportError::TooLarge { what: "ELF native load range", len: m.end });
+        }
         native_file = up(file_end, page);
         native_code_len = m.data_at - m.text_at;
         native_data_filesz = m.file_end.saturating_sub(m.data_at);
@@ -880,6 +919,9 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         #[cfg(feature = "native")]
         if let Some(m) = native {
             for lib in m.libraries.iter() {
+                if lib.as_str().as_bytes().contains(&0) {
+                    return Err(ExportError::InvalidExportName { what: "ELF dependency name" });
+                }
                 extra_needed.push(u32_of(dynstr.len(), "DT_STRTAB offset")?);
                 dynstr.extend_from_slice(lib.as_str().as_bytes());
                 dynstr.push(0);
@@ -891,6 +933,9 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                 return Err(ExportError::TooLarge { what: "a program import index", len: u64::from(idx) });
             };
             // `Elf64_Sym`: st_name, st_info, st_other, st_shndx (SHN_UNDEF), st_value, st_size.
+            if import.name.as_bytes().contains(&0) {
+                return Err(ExportError::InvalidExportName { what: "ELF import name" });
+            }
             let info = if import.weak { (STB_WEAK << 4) | STT_NOTYPE } else { GLOBAL_FUNC };
             sym(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?, info, 0, 0);
             dynstr.extend_from_slice(import.name.as_bytes());
@@ -899,6 +944,9 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         #[cfg(feature = "native")]
         if let Some(m) = native {
             for imp in m.imports.iter() {
+                if imp.name.contains(&0) {
+                    return Err(ExportError::InvalidExportName { what: "ELF native import name" });
+                }
                 let bind = if imp.weak { STB_WEAK } else { STB_GLOBAL };
                 sym(&mut meta, u32_of(dynstr.len(), "DT_STRTAB offset")?, (bind << 4) | STT_NOTYPE, 0, 0);
                 dynstr.extend_from_slice(imp.name);
@@ -952,8 +1000,15 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     }
     let rela_at = u64_of(meta.len(), "meta offset")?;
     let got_at = laid.got_at;
-    let got_end = got_at + 8 * u64_of(laid.imports.len(), "program GOT length")?;
+    let got_end = u64_of(laid.imports.len(), "program GOT length")?.checked_mul(8)
+        .and_then(|len| got_at.checked_add(len)).ok_or(bad_range)?;
+    let const_end = laid.const_at + konst_len;
+    if got_at < laid.const_at || got_end > const_end {
+        return Err(bad_range);
+    }
     let prog_fixups = laid.fixups.as_slice();
+    let data_at = laid.data_at;
+    let program_end = laid.end;
     let direct_of_slice = direct_of.as_slice();
     let row_of_slice = row_of.as_slice();
     #[cfg(feature = "native")]
@@ -981,6 +1036,11 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                 let mut bind_c = 0usize;
                 if let Some(slice) = prog_fixups.get(lo..hi) {
                     for f in slice {
+                        let in_const = f.at >= got_at && f.at.checked_add(8).is_some_and(|end| end <= const_end);
+                        let in_data = has_data && f.at >= data_at && f.at.checked_add(8).is_some_and(|end| end <= program_end);
+                        if !in_const && !in_data {
+                            return Err(ExportError::TooLarge { what: "ELF relocation site", len: f.at });
+                        }
                         match f.to {
                             FixTo::Rebase { .. } => rel_c += 1,
                             FixTo::Bind { import } => {
@@ -1080,7 +1140,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         for k in 0..laid.fn_got_count {
             let at = first_rela + k * RELA_BYTES;
             let cell = rel_cells.get(at..at + RELA_BYTES).ok_or(invalid)?;
-            let got = laid.fn_got_at + 8 * usize_to_u64(k);
+            let got = laid.fn_got_at.checked_add(8 * usize_to_u64(k)).ok_or(invalid)?;
             if bytes::get64(cell, 0) != got || bytes::get64(cell, 8) != rel_relative {
                 return Err(ExportError::Remeasured {
                     what: "the local function GOT relocations", measured: usize_to_u64(laid.fn_got_count), written: usize_to_u64(k),
@@ -1176,6 +1236,13 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
         (_, Some(never)) => match never {},
         #[cfg(feature = "native")]
         (has_rust_tls, Some((m, c_tls))) => {
+            if c_tls.vaddr < m.data_at || c_tls.filesz > c_tls.memsz
+                || c_tls.vaddr.checked_add(c_tls.memsz).is_none_or(|end| end > m.end)
+                || (c_tls.filesz != 0 && c_tls.vaddr.checked_add(c_tls.filesz).is_none_or(|end| end > m.file_end))
+                || !c_tls.align.is_power_of_two() || c_tls.align > 1 << 16
+            {
+                return Err(ExportError::Native(MergeError::Shape { what: "invalid native TLS template", at: c_tls.vaddr }));
+            }
             let align = if has_rust_tls { c_tls.align.max(TLS_ROOT_ALIGN) } else { c_tls.align };
             let memsz = if has_rust_tls { up(c_tls.memsz, 8) + TLS_ROOT_MEMSZ } else { c_tls.memsz };
             let filesz = c_tls.filesz;
@@ -1191,7 +1258,7 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
                 let in_meta = u64_of(meta.len(), "meta offset")?;
                 let src_at = usize_of(c_tls.vaddr - m.text_at, "native .tdata offset")?;
                 let src_len = usize_of(filesz, "native .tdata length")?;
-                let Some(tdata_bytes) = m.bytes.get(src_at..src_at + src_len) else {
+                let Some(tdata_bytes) = m.bytes.get(src_at..).and_then(|tail| tail.get(..src_len)) else {
                     return Err(ExportError::Native(MergeError::Shape { what: "native .tdata past image bytes", at: c_tls.vaddr }));
                 };
                 meta.extend_from_slice(tdata_bytes);
@@ -1218,6 +1285,9 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     };
     let mut custom_shname = LinearGuard::new(Vec::<u32>::with_capacity(laid.placed_sections.len()), move |v| v.drop_with(alloc));
     for sec in laid.placed_sections.iter() {
+        if sec.section.as_bytes().contains(&0) {
+            return Err(ExportError::InvalidExportName { what: "ELF section name" });
+        }
         custom_shname.push(u32_of(shstrtab.len(), ".shstrtab offset")?);
         shstrtab.extend_from_slice(sec.section.as_bytes());
         shstrtab.push(0);
@@ -1231,12 +1301,15 @@ fn plan_and_write_image_par<R: ExportRunner, S: EmitSink>(
     let shnum16 = u16::try_from(shnum).map_err(|cause| ExportError::Integer { cause, what: "e_shnum", len: shnum })?;
     let comment_off = meta_off + meta_len;
     let comment_len = u64_of(producer.len().saturating_add(1), ".comment length")?;
-    let debug_line_off = comment_off + comment_len;
+    let file_limit = ExportError::TooLarge { what: "ELF file size", len: u64::MAX };
+    let debug_line_off = comment_off.checked_add(comment_len).ok_or(file_limit)?;
     let debug_line_len = u64_of(debug_line_bytes.len(), ".debug_line length")?;
-    let shstrtab_off = debug_line_off + debug_line_len;
+    let shstrtab_off = debug_line_off.checked_add(debug_line_len).ok_or(file_limit)?;
     let shstrtab_len = u64_of(shstrtab.len(), ".shstrtab length")?;
-    let shoff = up(shstrtab_off + shstrtab_len, 8);
-    let total_file_len = shoff + shnum * SHDR;
+    let shoff = shstrtab_off.checked_add(shstrtab_len)
+        .and_then(|n| n.checked_next_multiple_of(8)).ok_or(file_limit)?;
+    let total_file_len = shoff.checked_add(shnum * SHDR)
+        .filter(|&n| isize::try_from(n).is_ok()).ok_or(file_limit)?;
 
     // Dynamic section entries (written into the reserved head of `laid.konst`).
     let mut dyn_entries = LinearGuard::new(Vec::<(u64, u64)>::with_capacity(18 + extra_needed.len()), move |v| v.drop_with(alloc));
@@ -1560,7 +1633,7 @@ pub(crate) fn patch_text_matches(image: &[u8], text_at: u64, text_len: u64) -> b
     let page = match bytes::rd_u16(image, 18) {
         Some(EM_AARCH64) => PAGE,
         Some(EM_X86_64) => PAGE_X86_64,
-        _ => return false,
+        Some(_) | None => return false,
     };
     let Some(mapped_end) = end.checked_next_multiple_of(page) else { return false };
     let Some(count) = bytes::rd_u16(image, 56) else { return false };

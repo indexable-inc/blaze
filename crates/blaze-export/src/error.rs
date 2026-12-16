@@ -181,7 +181,7 @@ fn inline_name_str(name: &[u8; 64], name_len: u8) -> &str {
             } else {
                 match bytes.get(..valid).map(core::str::from_utf8) {
                     Some(Ok(s)) => s,
-                    _ => "<non-utf8>",
+                    Some(Err(_)) | None => "<non-utf8>",
                 }
             }
         }

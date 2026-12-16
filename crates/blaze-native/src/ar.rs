@@ -89,7 +89,7 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Al
         return Err(ArError::Header { at: 0, why: "an archive of 4 GiB or more (member offsets are 32-bit)" });
     }
     let mut members = LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
-    let mut long_names: Option<&'a [u8]> = None;
+    let mut long_names = None;
     let mut at = GLOBAL_HEADER.len();
     while at < bytes.len() {
         let at32 = offset32(at);
@@ -104,7 +104,7 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Al
         let raw = trim_end(&header[0..16], b' ');
 
         // `at` moves on before the member is looked at, so every branch below may `continue`.
-        at = data_end + (size & 1);
+        at = data_end.checked_add(size & 1).filter(|&end| end <= bytes.len()).ok_or(ArError::Truncated { at: at32 })?;
 
         if SYMBOL_INDEXES.contains(&raw) {
             continue;
@@ -113,7 +113,8 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Al
             if long_names.is_some() {
                 return Err(ArError::Header { at: at32, why: "a second GNU long-name table (`//`)" });
             }
-            long_names = Some(data);
+            let names = crate::object::Names::new(data, b'\n').map_err(|_| ArError::Alloc)?;
+            long_names = Some(LinearGuard::new(names, |v| v.drop_with(alloc)));
             continue;
         }
         let (name, body) = if let Some(len) = raw.strip_prefix(b"#1/") {
@@ -126,10 +127,9 @@ pub fn read<'a>(bytes: &'a [u8]) -> Result<Archive<'a>, ArError> using alloc: Al
         } else if let Some(offset) = raw.strip_prefix(b"/") {
             // GNU long name: `/<offset>` into the `//` table, ended by `\n` (after a `/`).
             let offset = decimal(offset).ok_or(ArError::Header { at: at32, why: "a GNU `/<offset>` name is not a decimal number" })?;
-            let table = long_names.ok_or(ArError::LongName { at: at32 })?;
-            let entry = table.get(offset..).ok_or(ArError::LongName { at: at32 })?;
-            let end = entry.iter().position(|&b| b == b'\n').ok_or(ArError::LongName { at: at32 })?;
-            (strip_slash(&entry[..end]), data)
+            let table = long_names.as_ref().ok_or(ArError::LongName { at: at32 })?;
+            let entry = table.at(offset, at32 as usize).map_err(|_| ArError::LongName { at: at32 })?;
+            (strip_slash(entry), data)
         } else {
             // A short name: BSD's as written, GNU's with its ending `/`.
             (strip_slash(raw), data)

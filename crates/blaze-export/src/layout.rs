@@ -23,7 +23,7 @@
 //! header, ELF's first load), which the loader slides as a whole. The layout's bytes depend on
 //! nothing but its input: no map order, no machine.
 
-use blaze_code::a64::{self, ADRP, B_OR_BL, BLR, BR_X16, LDR64, NOP, add_lo12, adrp, bl, expect, ldr_lo12, read32, write32};
+use blaze_code::a64::{self, ADRP, B_OR_BL, BLR, BR_X16, LDR64, NOP, add_lo12, adrp, expect, ldr_lo12, read32, write32};
 use blaze_code::image::ImageError;
 use blaze_code::place::PlaceError;
 use blaze_code::record::{OWN_CODE, OWN_RELRO, Space, Symbol, Target, Word};
@@ -240,11 +240,7 @@ impl IncrementalLayoutConfig {
     }
 
     fn slot_alignment(self, record: RecordView<'_>) -> u64 {
-        if self.independent_slots() {
-            CODE_ALIGN_BYTES.max(1u64 << record.code_align())
-        } else {
-            CODE_ALIGN_BYTES
-        }
+        CODE_ALIGN_BYTES.max(1u64 << record.code_align())
     }
 
     // The saturating parallel prefix sum rejects oversized capacities before
@@ -539,7 +535,7 @@ pub(crate) fn emit_got_stub(
     let slot = start.and_then(|start| bytes.get_mut(start..start.checked_add(len)?))
         .ok_or(ExportError::TooLarge { what: "GOT stub", len: offset })?;
     if x86 {
-        let disp = x64_disp32(at + 6, got, 0, symbol)?;
+        let disp = x64_disp32(at, got, -6, symbol)?;
         slot[..2].copy_from_slice(&[0xFF, 0x25]);
         write32(slot, 2, disp);
     } else {
@@ -585,23 +581,13 @@ pub(crate) struct PlacedVeneer {
 /// `target_addr` within `±128 MiB` `Branch26` reach of `pc`, choosing the nearest reachable one.
 #[inline]
 fn find_veneer(veneers: &[PlacedVeneer], pc: u64, target_addr: u64) -> Option<u64> {
-    if veneers.is_empty() {
-        return None;
-    }
-    let start = veneers.partition_point(|v| v.target_addr < target_addr);
-    let mut best: Option<(u64, u64)> = None;
-    for v in veneers.get(start..)? {
-        if v.target_addr != target_addr {
-            break;
-        }
-        if branch_in_reach(pc, v.at) {
-            let dist = v.at.abs_diff(pc);
-            if best.is_none_or(|(best_dist, _)| dist < best_dist) {
-                best = Some((dist, v.at));
-            }
-        }
-    }
-    best.map(|(_, at)| at)
+    // All A64 veneers are aligned. Only the two neighbors of pc can win.
+    let i = veneers.partition_point(|v| (v.target_addr, v.at) < (target_addr, pc));
+    let left = i.checked_sub(1).and_then(|j| veneers.get(j));
+    left.into_iter().chain(veneers.get(i))
+        .filter(|v| v.target_addr == target_addr && branch_in_reach(pc, v.at))
+        .min_by_key(|v| v.at.abs_diff(pc))
+        .map(|v| v.at)
 }
 
 /// Finds a synthesized veneer in `veneers` (sorted ascending by `(target_addr, at)`) targeting
@@ -866,11 +852,6 @@ impl<'a, 'r> InitPlan<'a, 'r> {
     pub(crate) fn fixed_slot_bytes(&self) -> u64 {
         (u64::from(self.tls_init_fn.is_some()) + u64::from(self.bootstrap_init_fn.is_some())) * 8
     }
-}
-
-/// Checks that `target` falls within `[0, end]` and turns it into a [`FixTo::Rebase`].
-fn rebase_target(from: Symbol, at: u64, target: i64, end: u64) -> Result<FixTo, ExportError> {
-    rebase_target_i128(from, at, i128::from(target), end)
 }
 
 /// Checks that `target` falls within `[0, end]` (in `i128`, avoiding wrap) and turns it into a
@@ -1143,25 +1124,32 @@ fn lay_out_const_and_data<'r>(
     }
     // The const region: the writer's head, the GOT, optional initializer array, TLS index words,
     // TLS `VarRow` table, relro parts, read-only data and TLS templates.
-    let const_at = up(text_end + tail, page);
+    let const_at = image_end(text_end, tail, page)?;
     // Pre-compute exact `konst` and `data` byte sizes so neither vector reallocates on large binaries.
     let got_len = usize_to_u64(imports_len).saturating_add(usize_to_u64(fn_got_count)).saturating_mul(8);
     if got_len > IMAGE_LIMIT.saturating_sub(const_at) {
         return Err(ExportError::TooLarge { what: "the GOT", len: got_len });
     }
-    let mut est_konst = up(const_at + plan.const_head, 8) - const_at + got_len + total_inits_bytes;
+    // Track absolute const addresses. Data starts on a page boundary, so every
+    // datum alignment validated by check_data also divides the data base.
+    let got_start = image_end(const_at, plan.const_head, 8)?;
+    let inits_start = image_end(got_start, got_len, 1)?;
+    let mut est_konst = image_end(inits_start, total_inits_bytes, 1)?;
+    let append = |cursor, align, len| image_end(image_end(cursor, 0, align)?, len, 1);
     let est_post_tables = est_konst;
     if !tls_targets.is_empty() {
-        est_konst = up(const_at + est_konst, 16) - const_at;
+        est_konst = image_end(est_konst, 0, 16)?;
     }
-    est_konst += tls_count.saturating_mul(8) + tls_targets.len().saturating_mul(TLS_ROW_BYTES) as u64;
+    // TLS_CAP bounds both table sizes.
+    let tls_rows_len = tls_targets.len() * TLS_ROW_BYTES;
+    est_konst = image_end(est_konst, tls_count * 8 + usize_to_u64(tls_rows_len), 1)?;
     for (pos, &i) in order.iter().enumerate() {
         if rep[pos] as usize != pos {
             continue;
         }
         let rlen = members[i as usize].relro().len() as u64;
         if rlen > 0 {
-            est_konst = up(const_at + est_konst, 16) - const_at + rlen;
+            est_konst = append(est_konst, 16u64.max(1u64 << members[i as usize].record.relro_align()), rlen)?;
         }
     }
     let mut est_data = 0u64;
@@ -1183,44 +1171,45 @@ fn lay_out_const_and_data<'r>(
                 continue;
             }
             if est_konst == est_post_tables {
-                est_konst = up(const_at + est_konst, 16) - const_at;
+                est_konst = image_end(est_konst, 0, 16)?;
             }
             let align = data_dedup.map_or(datum.align, |dedup| dedup.effective_align[idx]);
-            est_konst = up(const_at + est_konst, u64::from(align)) - const_at + datum.bytes.len() as u64;
+            est_konst = append(est_konst, u64::from(align), usize_to_u64(datum.bytes.len()))?;
         } else if datum.target.space != Space::Tls && datum.place == DataPlace::Writable {
-            est_data = up(est_data, u64::from(datum.align)) + datum.bytes.len() as u64;
+            est_data = append(est_data, u64::from(datum.align), usize_to_u64(datum.bytes.len()))?;
         }
     }
     if tls_plan.is_some() {
-        est_data = up(est_data, 8) + 64;
+        est_data = append(est_data, 8, usize_to_u64(blaze_code::tls::DESC_BYTES))?;
     }
     for g in custom_groups.iter() {
         let target_est = if g.writable { &mut est_data } else { &mut est_konst };
-        let base = if g.writable { 0 } else { const_at };
-        *target_est = up(base + *target_est, u64::from(g.align)) - base;
+        *target_est = image_end(*target_est, 0, u64::from(g.align))?;
         for &(_, _, _, d) in &custom_entries[g.start..g.end] {
             if let Some(datum) = data.get(d as usize) {
                 let len = match datum.place {
                     DataPlace::Zeroed { len } => len,
                     DataPlace::ReadOnly | DataPlace::Writable => datum.bytes.len() as u64,
                 };
-                *target_est = up(base + *target_est, u64::from(datum.align)) - base + len;
+                *target_est = append(*target_est, u64::from(datum.align), len)?;
             }
         }
     }
+    image_end(image_end(est_konst, 0, page)?, est_data, 16)?;
+    let const_len = est_konst - const_at;
+    let const_capacity = usize::try_from(const_len)
+        .map_err(|cause| ExportError::Integer { cause, what: "const region", len: const_len })?;
     let mut konst = LinearGuard::new(
-        CapVec::with_capacity(usize::try_from(est_konst).unwrap_or(0)),
+        CapVec::try_with_capacity(const_capacity).map_err(|cause| ExportError::Allocation { what: "const region", cause })?,
         move |v| v.drop_with(alloc),
     );
     let const_head = usize::try_from(plan.const_head)
         .map_err(|cause| ExportError::Integer { cause, what: "const region header", len: plan.const_head })?;
     resize_zero(&mut konst, const_head);
-    pad_to(&mut konst, const_at, 8);
-    let got_at = const_at + usize_to_u64(konst.len());
+    pad_to(&mut konst, const_at, 8)?;
     let got_len = usize::try_from(got_len).map_err(|cause| ExportError::Integer { cause, what: "the GOT", len: got_len })?;
     extend_zeros(&mut konst, got_len);
     let mut data_home = LinearGuard::new(CapVec::from_elem(0, data.len()), move |v| v.drop_with(alloc));
-    let inits_start = const_at + u64::try_from(konst.len()).unwrap_or(u64::MAX);
     let fixed_bytes = init_plan.fixed_slot_bytes();
     let tls_init_at = init_plan.tls_init_fn.map(|_| inits_start);
     let bootstrap_init_at = init_plan.bootstrap_init_fn.map(|_| inits_start + (fixed_bytes - 8));
@@ -1251,14 +1240,13 @@ fn lay_out_const_and_data<'r>(
     // when non-empty so Mach-O's `__const` section header (`align = 4`) matches its start address.
     let post_tables = konst.len();
     if !tls_targets.is_empty() {
-        pad_to(&mut konst, const_at, 16);
+        pad_to(&mut konst, const_at, 16)?;
     }
     let tls_indices_at = const_at + u64::try_from(konst.len()).unwrap_or(u64::MAX);
     for k in 0..tls_count {
         konst.extend_from_slice(&k.to_le_bytes());
     }
     let tls_rows_at = const_at + u64::try_from(konst.len()).unwrap_or(u64::MAX);
-    let tls_rows_len = tls_targets.len().saturating_mul(TLS_ROW_BYTES);
     let tls_rows_offset = konst.len();
     extend_zeros(&mut konst, tls_rows_len);
     let mut relro_at = LinearGuard::new(CapVec::from_elem(0, n), move |v| v.drop_with(alloc));
@@ -1272,7 +1260,7 @@ fn lay_out_const_and_data<'r>(
         if relro.is_empty() {
             continue;
         }
-        pad_to(&mut konst, const_at, 16);
+        pad_to(&mut konst, const_at, 16u64.max(1u64 << members[i as usize].record.relro_align()))?;
         relro_at[i as usize] = const_at + konst.len() as u64;
         konst.extend_from_slice(relro);
     }
@@ -1300,10 +1288,10 @@ fn lay_out_const_and_data<'r>(
                 }
             }
             if konst.len() == post_tables {
-                pad_to(&mut konst, const_at, 16);
+                pad_to(&mut konst, const_at, 16)?;
             }
             let align = data_dedup.map_or(datum.align, |dedup| dedup.effective_align[idx]);
-            pad_to(&mut konst, const_at, u64::from(align));
+            pad_to(&mut konst, const_at, u64::from(align))?;
             if let Some(slot) = data_home.get_mut(idx) {
                 *slot = const_at + konst.len() as u64;
             }
@@ -1316,14 +1304,14 @@ fn lay_out_const_and_data<'r>(
         if g.writable {
             continue;
         }
-        pad_to(&mut konst, const_at, u64::from(g.align));
+        pad_to(&mut konst, const_at, u64::from(g.align))?;
         let sec_start = const_at + konst.len() as u64;
         for &(_, _, _, d) in &custom_entries[g.start..g.end] {
             let idx = d as usize;
             let Some(datum) = data.get(idx) else {
                 continue;
             };
-            pad_to(&mut konst, const_at, u64::from(datum.align));
+            pad_to(&mut konst, const_at, u64::from(datum.align))?;
             if let Some(slot) = data_home.get_mut(idx) {
                 *slot = const_at + konst.len() as u64;
             }
@@ -1366,9 +1354,11 @@ fn lay_out_const_and_data<'r>(
         }
     }
     // The data region: writable data, optional TLS `Desc`, then zeroed data with no file bytes.
-    let data_at = up(const_at + konst.len() as u64, page);
+    let data_at = image_end(const_at, usize_to_u64(konst.len()), page)?;
+    let data_capacity = usize::try_from(est_data)
+        .map_err(|cause| ExportError::Integer { cause, what: "data region", len: est_data })?;
     let mut bytes = LinearGuard::new(
-        CapVec::with_capacity(usize::try_from(est_data).unwrap_or(0)),
+        CapVec::try_with_capacity(data_capacity).map_err(|cause| ExportError::Allocation { what: "data region", cause })?,
         move |v| v.drop_with(alloc),
     );
     for &d in by_target.iter() {
@@ -1380,7 +1370,7 @@ fn lay_out_const_and_data<'r>(
             continue;
         };
         if datum.target.space != Space::Tls && datum.place == DataPlace::Writable {
-            pad_to(&mut bytes, data_at, u64::from(datum.align));
+            pad_to(&mut bytes, data_at, u64::from(datum.align))?;
             if let Some(slot) = data_home.get_mut(idx) {
                 *slot = data_at + bytes.len() as u64;
             }
@@ -1389,7 +1379,7 @@ fn lay_out_const_and_data<'r>(
     }
     let tls_desc = match tls_plan {
         Some(t) => {
-            pad_to(&mut bytes, data_at, 8);
+            pad_to(&mut bytes, data_at, 8)?;
             let at = data_at + u64::try_from(bytes.len()).unwrap_or(u64::MAX);
             bytes.extend_from_slice(&tls_descriptor(0, t.initial_root, tls_count, tls_count, 0));
             Some((t.descriptor, at))
@@ -1401,14 +1391,14 @@ fn lay_out_const_and_data<'r>(
         if !g.writable {
             continue;
         }
-        pad_to(&mut bytes, data_at, u64::from(g.align));
+        pad_to(&mut bytes, data_at, u64::from(g.align))?;
         let sec_start = data_at + bytes.len() as u64;
         for &(_, _, _, d) in &custom_entries[g.start..g.end] {
             let idx = d as usize;
             let Some(datum) = data.get(idx) else {
                 continue;
             };
-            pad_to(&mut bytes, data_at, u64::from(datum.align));
+            pad_to(&mut bytes, data_at, u64::from(datum.align))?;
             if let Some(slot) = data_home.get_mut(idx) {
                 *slot = data_at + bytes.len() as u64;
             }
@@ -1431,7 +1421,7 @@ fn lay_out_const_and_data<'r>(
         });
     }
     placed_sections.sort_unstable_by(|a, b| (a.segment, a.section).cmp(&(b.segment, b.section)));
-    let zero_at = up(data_at + bytes.len() as u64, 16);
+    let zero_at = image_end(data_at, usize_to_u64(bytes.len()), 16)?;
     let mut zero_end = zero_at;
     for &d in by_target.iter() {
         let idx = usize::try_from(d).unwrap_or(usize::MAX);
@@ -1443,23 +1433,20 @@ fn lay_out_const_and_data<'r>(
         };
         if datum.target.space != Space::Tls {
             if let DataPlace::Zeroed { len } = datum.place {
-                zero_end = up(zero_end, u64::from(datum.align));
+                zero_end = image_end(zero_end, 0, u64::from(datum.align))?;
                 if let Some(slot) = data_home.get_mut(idx) {
                     *slot = zero_end;
                 }
-                zero_end += len;
+                zero_end = image_end(zero_end, len, 1)?;
             }
         }
     }
-    let end = up(zero_end, page);
-    if end > IMAGE_LIMIT {
-        return Err(ExportError::TooLarge { what: "adrp's 4 GiB and a chained fixup's 36-bit target", len: end });
-    }
+    let end = image_end(zero_end, 0, page)?;
     Ok(ConstAndData {
         const_at,
         konst: LinearGuard::dismiss(konst),
         regular_const_end,
-        got_at,
+        got_at: got_start,
         inits,
         tls_init_at,
         tls_init_fn: init_plan.tls_init_fn,
@@ -1840,8 +1827,8 @@ impl<'r> ConstAndData<'r> {
                 let word = m.word(w);
                 let at = relro_at[i as usize] + u64::from(word.at);
                 let to = match word.target {
-                    OWN_CODE => rebase_target(symbol, at, home[i as usize] as i64 + word.addend, end)?,
-                    OWN_RELRO => rebase_target(symbol, at, relro_at[i as usize] as i64 + word.addend, end)?,
+                    OWN_CODE => rebase_target_i128(symbol, at, i128::from(home[i as usize]) + i128::from(word.addend), end)?,
+                    OWN_RELRO => rebase_target_i128(symbol, at, i128::from(relro_at[i as usize]) + i128::from(word.addend), end)?,
                     index => {
                         let t = m.target(index as usize);
                         match t.space {
@@ -1849,7 +1836,8 @@ impl<'r> ConstAndData<'r> {
                                 let Some(idx) = tls_index_of(t.symbol) else {
                                     return Err(ExportError::OutOfReach { from: symbol, target: t });
                                 };
-                                let value = u64::from(idx).wrapping_add_signed(word.addend);
+                                let value = u64::from(idx).checked_add_signed(word.addend)
+                                    .ok_or(ExportError::WordOutside { from: symbol, at })?;
                                 let Some(rel) = at.checked_sub(const_at).and_then(|o| usize::try_from(o).ok()) else {
                                     return Err(ExportError::WordOutside { from: symbol, at });
                                 };
@@ -1862,10 +1850,10 @@ impl<'r> ConstAndData<'r> {
                             Space::Outside | Space::WeakOutside if word.addend != 0 => return Err(ExportError::OutsideAddend { from: symbol, target: t }),
                             Space::Outside | Space::WeakOutside => match import_of(t.symbol) {
                                 Some(import) => FixTo::Bind { import: import as u32 },
-                                None => unreachable!("every outside target of a placed record was gathered above"),
+                                None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
                             },
                             Space::Func | Space::Static | Space::Vtable => match home_of(t) {
-                                Some(to) => rebase_target(symbol, at, to as i64 + word.addend, end)?,
+                                Some(to) => rebase_target_i128(symbol, at, i128::from(to) + i128::from(word.addend), end)?,
                                 None => return Err(ExportError::OutOfReach { from: symbol, target: t }),
                             },
                         }
@@ -1886,7 +1874,7 @@ impl<'r> ConstAndData<'r> {
                     // `OWN_DATUM` (`target: None`) inside a `Space::Tls` template points to an
                     // immutable `'static` sub-allocation packed in the read-only template tail
                     // (`make_template_entry` already refuses self-pointers into the TLS slot).
-                    None => rebase_target(datum.target.symbol, at, base as i64 + w.addend, end)?,
+                    None => rebase_target_i128(datum.target.symbol, at, i128::from(base) + i128::from(w.addend), end)?,
                     Some(t) => match t.space {
                         Space::Tls => return Err(ExportError::DataTlsTarget { from: datum.target, target: t }),
                         Space::Outside | Space::WeakOutside => {
@@ -1897,7 +1885,7 @@ impl<'r> ConstAndData<'r> {
                             FixTo::Bind { import }
                         }
                         Space::Func | Space::Static | Space::Vtable => match home_of(t) {
-                            Some(to) => rebase_target(datum.target.symbol, at, to as i64 + w.addend, end)?,
+                            Some(to) => rebase_target_i128(datum.target.symbol, at, i128::from(to) + i128::from(w.addend), end)?,
                             None => return Err(ExportError::DataOutOfReach { from: datum.target, target: t }),
                         },
                     },
@@ -1973,20 +1961,31 @@ impl<'r> ConstAndData<'r> {
     }
 }
 
-/// Pads `bytes` with zeros until `region_at + bytes.len()` is a multiple of `align`.
-pub(crate) fn pad_to(bytes: &mut CapVec<u8>, region_at: u64, align: u64) using alloc: Alloc<'_> {
-    let cur = region_at + usize_to_u64(bytes.len());
-    let mut rem = up(cur, align) - cur;
-    while rem >= 65_536 {
-        extend_zeros(bytes, 65_536);
-        rem -= 65_536;
+/// The aligned end of an image range, bounded before reserving its backing bytes.
+fn image_end(at: u64, len: u64, align: u64) -> Result<u64, ExportError> {
+    if !align.is_power_of_two() {
+        return Err(ExportError::TooLarge { what: "a power-of-two image alignment", len: align });
     }
-    let [b0, b1, ..] = rem.to_le_bytes();
-    extend_zeros(bytes, usize::from(u16::from_le_bytes([b0, b1])));
+    let end = at.checked_add(len).and_then(|n| n.checked_next_multiple_of(align))
+        .ok_or(ExportError::TooLarge { what: "an aligned image offset", len: u64::MAX })?;
+    if end > IMAGE_LIMIT {
+        return Err(ExportError::TooLarge { what: "adrp's 4 GiB and a chained fixup's 36-bit target", len: end });
+    }
+    Ok(end)
+}
+
+/// Pads `bytes` with zeros until `region_at + bytes.len()` is a multiple of `align`.
+pub(crate) fn pad_to(bytes: &mut CapVec<u8>, region_at: u64, align: u64) -> Result<(), ExportError> using alloc: Alloc<'_> {
+    let len = image_end(region_at, usize_to_u64(bytes.len()), align)? - region_at;
+    let size = usize::try_from(len).map_err(|cause| ExportError::Integer { cause, what: "padded image region", len })?;
+    bytes.try_resize(size, 0).map_err(|cause| ExportError::Allocation { what: "image region padding", cause })
 }
 
 /// Checks every datum's form and returns their indices sorted by target.
 pub(crate) fn check_data(data: &[Data<'_>], tls_desc: Option<Symbol>, page: u64) -> Result<CapVec<u32>, ExportError> using alloc: Alloc<'_> {
+    u32::try_from(data.len()).map_err(|cause| ExportError::Integer {
+        cause, what: "datum count", len: usize_to_u64(data.len()),
+    })?;
     let mut by_target = LinearGuard::new(CapVec::with_capacity(data.len()), move |v| v.drop_with(alloc));
     for (i, d) in data.iter().enumerate() {
         if !matches!(d.target.space, Space::Static | Space::Vtable | Space::Tls) {
@@ -2006,10 +2005,12 @@ pub(crate) fn check_data(data: &[Data<'_>], tls_desc: Option<Symbol>, page: u64)
         if matches!(d.place, DataPlace::Zeroed { .. }) && (!d.bytes.is_empty() || !d.words.is_empty()) {
             return Err(ExportError::ZeroedWithBytes { target: d.target });
         }
+        let mut prev = None;
         for w in d.words {
-            if w.at % 8 != 0 || w.at as usize + 8 > d.bytes.len() {
+            if w.at % 8 != 0 || u64::from(w.at) + 8 > usize_to_u64(d.bytes.len()) || prev.is_some_and(|at| at >= w.at) {
                 return Err(ExportError::DataWordOutside { target: d.target, at: w.at });
             }
+            prev = Some(w.at);
         }
         by_target.push(i as u32);
     }
@@ -2401,7 +2402,7 @@ pub(crate) fn reloc_kind_tag(kind: RelocKind) -> u64 {
     }
 }
 
-fn pow2_capacity(len: u64, min_slot_cap: u64) -> Option<u64> {
+pub(crate) fn pow2_capacity(len: u64, min_slot_cap: u64) -> Option<u64> {
     len.checked_mul(2)?.max(min_slot_cap).max(CODE_ALIGN_BYTES).checked_next_power_of_two()
 }
 
@@ -2439,6 +2440,9 @@ pub(crate) fn emit_function(
     sites: &RelocationSites<'_>,
 ) -> Result<(), ExportError> {
     let code = r.code();
+    if slice.len() != code.len() || at_home.checked_add(usize_to_u64(code.len())).is_none() {
+        return Err(ExportError::TooLarge { what: "relocation code range", len: usize_to_u64(code.len()) });
+    }
     slice.copy_from_slice(code);
     let word_of = |sym: Symbol| {
         (sites.got)(sym).ok_or(ExportError::OutOfReach {
@@ -2446,7 +2450,7 @@ pub(crate) fn emit_function(
             target: Target { space: Space::Outside, symbol: sym },
         })
     };
-    let address = |reloc: Reloc| -> Result<u64, ExportError> {
+    let target_base = |reloc: Reloc| -> Result<u64, ExportError> {
         let base = match reloc.target {
             OWN_CODE => at_home,
             OWN_RELRO => own_relro,
@@ -2466,7 +2470,12 @@ pub(crate) fn emit_function(
                 }
             }
         };
-        Ok(base.wrapping_add_signed(reloc.addend))
+        Ok(base)
+    };
+    let address = |reloc: Reloc| -> Result<u64, ExportError> {
+        target_base(reloc)?.checked_add_signed(reloc.addend).ok_or(ExportError::Patch(
+            ImageError::OutOfReach { symbol, at: u64::from(reloc.at), what: "relocation address" },
+        ))
     };
 
     for k in 0..r.relocs() {
@@ -2547,7 +2556,7 @@ pub(crate) fn emit_function(
                         let Some(to) = (sites.target)(t) else {
                             return Err(ExportError::OutOfReach { from: symbol, target: t });
                         };
-                        if bl(pc + 8, to, symbol).is_ok() {
+                        if branch_in_reach(pc + 8, to) {
                             write32(slice, x, NOP);
                         } else {
                             write32(slice, x, adrp(inst, pc, to, symbol)?);
@@ -2588,7 +2597,7 @@ pub(crate) fn emit_function(
                         match call {
                             true if t.space == Space::Func => {
                                 expect(slice, x + 4, BLR, symbol, "blr")?;
-                                if let Ok(branch_word) = bl(pc + 4, to, symbol) {
+                                if let Ok(branch_word) = branch(a64::BL.1, pc + 4, to, symbol) {
                                     write32(slice, x, NOP);
                                     write32(slice, x + 4, branch_word);
                                 } else {
@@ -2621,10 +2630,11 @@ pub(crate) fn emit_function(
                         };
                         match x64_disp32(pc, stub, reloc.addend, symbol) {
                             Ok(disp) => disp,
-                            Err(err) => match find_veneer_x64(sites.veneers, pc, reloc.addend, stub) {
+                            Err(err) if reloc.addend == -4 => match find_veneer_x64(sites.veneers, pc, reloc.addend, stub) {
                                 Some(veneer_at) => x64_disp32(pc, veneer_at, reloc.addend, symbol)?,
                                 None => return Err(err),
                             },
+                            Err(err) => return Err(err),
                         }
                     }
                     None | Some(_) => {
@@ -2636,11 +2646,10 @@ pub(crate) fn emit_function(
                         {
                             return Err(ExportError::CallOfData { from: symbol, at: reloc.at });
                         }
-                        let to = address(reloc)?;
-                        match x64_disp32(pc, to, 0, symbol) {
+                        let target_entry = target_base(reloc)?;
+                        match x64_disp32(pc, target_entry, reloc.addend, symbol) {
                             Ok(disp) => disp,
-                            Err(err) if is_branch => {
-                                let target_entry = to.wrapping_add_signed(reloc.addend.wrapping_neg());
+                            Err(err) if is_branch && reloc.addend == -4 => {
                                 match find_veneer_x64(sites.veneers, pc, reloc.addend, target_entry) {
                                     Some(veneer_at) => x64_disp32(pc, veneer_at, reloc.addend, symbol)?,
                                     None => return Err(err),
@@ -2724,6 +2733,13 @@ pub(crate) fn emit_function(
     }
     for p in 0..r.polls() {
         let px = u64::from(r.poll(p).at);
+        // x86 records only prove that the first byte of a poll exists. The
+        // instruction pair below is specific to AArch64.
+        if sites.is_x86_64 || r.is_x86_64() || px + 8 > usize_to_u64(slice.len()) {
+            return Err(ExportError::Patch(ImageError::NotInstruction {
+                symbol, at: px, want: "complete AArch64 poll pair",
+            }));
+        }
         expect(slice, px, ADRP_X16_FORM, symbol, "adrp x16 (a poll's first instruction)")?;
         expect(slice, px + 4, LDR_XZR_X16_FORM, symbol, "ldr xzr, [x16] (a poll's second instruction)")?;
         write32(slice, px, NOP);
@@ -3166,7 +3182,7 @@ fn plan_a64_veneers(
     let mut final_cursor = 0u64;
 
     const MAX_VENEER_PASSES: usize = 16;
-    for _pass in 0..MAX_VENEER_PASSES {
+    for pass in 0..MAX_VENEER_PASSES {
         island_count.fill(0);
         for &(isl, _) in entries.iter() {
             if let Some(slot) = island_count.get_mut(isl) {
@@ -3248,7 +3264,9 @@ fn plan_a64_veneers(
                     let pc = at_home + u64::from(reloc.at);
                     let Some((to, key, target_idx)) = (match named(&r, reloc.target) {
                         None if reloc.target == OWN_CODE => {
-                            let to = at_home.wrapping_add_signed(reloc.addend);
+                            let to = at_home.checked_add_signed(reloc.addend).ok_or(ExportError::Patch(
+                                ImageError::OutOfReach { symbol: m.symbol, at: pc, what: "branch target" },
+                            ))?;
                             Some((
                                 to,
                                 VeneerKey { is_import: false, symbol: rep_sym[to_idx(i)], addend: reloc.addend },
@@ -3257,14 +3275,17 @@ fn plan_a64_veneers(
                         }
                         None => None,
                         Some(t) => match t.space {
-                            Space::Func => indices_view.member_of(t.symbol).map(|target_m| {
-                                let to = home[target_m].wrapping_add_signed(reloc.addend);
-                                (
+                            Space::Func => {
+                                let target_m = indices_view.member_of(t.symbol)
+                                    .ok_or(ExportError::OutOfReach { from: m.symbol, target: t })?;
+                                let to = home[target_m].checked_add_signed(reloc.addend)
+                                    .ok_or(ExportError::OutOfReach { from: m.symbol, target: t })?;
+                                Some((
                                     to,
                                     VeneerKey { is_import: false, symbol: rep_sym[target_m], addend: reloc.addend },
                                     to_u32(target_m),
-                                )
-                            }),
+                                ))
+                            }
                             Space::Outside | Space::WeakOutside => indices_view.import_of(t.symbol).and_then(|imp| {
                                 let stub = stub_at[imp];
                                 (stub != NO_STUB).then(|| {
@@ -3323,6 +3344,10 @@ fn plan_a64_veneers(
         if !added {
             break;
         }
+        // Newly appended entries still have at=0 until the next placement pass.
+        if pass + 1 == MAX_VENEER_PASSES {
+            return Err(ExportError::TooLarge { what: "AArch64 veneer convergence", len: cursor });
+        }
         entries.sort_unstable_by(|a, b| (a.0, a.1.key).cmp(&(b.0, b.1.key)));
         dedup_by(&mut entries, |later, kept| later.0 == kept.0 && later.1.key == kept.1.key);
     }
@@ -3333,7 +3358,9 @@ fn plan_a64_veneers(
         let target_addr = if ev.key.is_import {
             stub_at[to_idx(ev.target_idx)]
         } else {
-            home[to_idx(ev.target_idx)].wrapping_add_signed(ev.key.addend)
+            home[to_idx(ev.target_idx)].checked_add_signed(ev.key.addend).ok_or(ExportError::Patch(
+                ImageError::OutOfReach { symbol: ev.key.symbol, at: ev.at, what: "veneer target" },
+            ))?
         };
         veneers_out.push(PlacedVeneer { at: ev.at, target_addr, symbol: ev.key.symbol });
     }
@@ -3462,9 +3489,12 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         .ok_or(ExportError::TooLarge { what: "text start", len: plan.text_at })?;
     let total_aligned = if stronger_alignment {
         // Only over-aligned records require an address-dependent prefix. This
-        // path has no folded aliases. Keep the gap outside each slot's capacity.
+        // path also skips folded aliases, which inherit their representative's alignment.
         let mut cursor = first_at;
         for (pos, &idx) in order_slice.iter().enumerate() {
+            if to_idx(rep_slice[pos]) != pos {
+                continue;
+            }
             let align = incremental.slot_alignment(members[to_idx(idx)].record);
             cursor = cursor.checked_next_multiple_of(align).unwrap_or(u64::MAX);
             aligned_offsets[pos] = cursor - first_at;
@@ -3585,15 +3615,30 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
         let Some(datum) = data.get(to_idx(d)) else {
             continue;
         };
+        // Data::outside need not be sorted. Preserve first-name wins for duplicate keys.
+        let mut names = LinearGuard::new(CapVec::<(usize, (Symbol, &str))>::new(), move |v| v.drop_with(alloc));
+        if !datum.words.is_empty() && !datum.outside.is_sorted_by_key(|&(sym, _)| sym) {
+            names.try_extend_from_iter(datum.outside.iter().copied().enumerate())
+                .map_err(|cause| ExportError::Allocation { what: "outside names", cause })?;
+            names.sort_unstable_by_key(|&(i, (sym, _))| (sym, i));
+        }
         for w in datum.words {
             if let Some(t) = w.target.filter(|t| t.space.is_outside()) {
-                if let Some(&(_, name)) = datum.outside.iter().find(|&&(sym, _)| sym == t.symbol) {
+                let row = if names.is_empty() {
+                    datum.outside.get(datum.outside.partition_point(|&(sym, _)| sym < t.symbol))
+                } else {
+                    names.get(names.partition_point(|&(_, (sym, _))| sym < t.symbol)).map(|row| &row.1)
+                };
+                if let Some(&(_, name)) = row.filter(|row| row.0 == t.symbol) {
                     imports.push(Import { symbol: t.symbol, name, weak: t.space == Space::WeakOutside });
                 }
             }
         }
     }
     dedup_imports(&mut imports);
+    u32::try_from(imports.len()).map_err(|cause| ExportError::Integer {
+        cause, what: "import count", len: usize_to_u64(imports.len()),
+    })?;
     let indices = LinearGuard::new(FastIndices::build(members, data, &imports), move |v| {
         with alloc = alloc { v.free(); }
     });
@@ -3784,7 +3829,8 @@ pub(crate) fn lay_out_plan_par<'a, 'r, 'id, R: ExportRunner>(
                         let Some(index) = regions.tls_index_of(t.symbol) else {
                             return Err(ExportError::OutOfReach { from: symbol, target: t });
                         };
-                        let value = u64::from(index).wrapping_add_signed(reloc.addend);
+                        let value = u64::from(index).checked_add_signed(reloc.addend)
+                            .ok_or(ExportError::WordOutside { from: symbol, at })?;
                         regions.write_const_word(symbol, at, value)?;
                     }
                     Some(t) if t.space.is_outside() => {
@@ -4670,7 +4716,12 @@ impl<'a> SlotTable<'a> {
             let next_at = unique_ats
                 .get(idx.saturating_add(1))
                 .map_or(text_end, |&(at, _)| at);
-            let slot_cap = next_at.saturating_sub(p.at);
+            // Without the text plan, neither island nor final stub offsets are known.
+            let slot_cap = if laid.veneers != 0 || (next_at == text_end && !laid.imports.is_empty()) {
+                p.len
+            } else {
+                next_at.saturating_sub(p.at)
+            };
 
             with alloc = alloc {
                 rows.0.slots.push(SlotEntry {
@@ -5145,6 +5196,18 @@ impl<'a> SlotTable<'a> {
         if text_end > IMAGE_LIMIT || (has_meta && !platform.is_windows() && text_end > incremental.image_len) {
             return Err(SlotTableCodecError::InvalidRange { what: "text" });
         }
+        if text_end > const_at || const_at > data_at || data_at > zero_at || end > IMAGE_LIMIT
+            || zero_at.checked_add(zero_len).is_none_or(|after| after > end)
+        {
+            return Err(SlotTableCodecError::InvalidRange { what: "image regions" });
+        }
+        let valid_words = |at: u64, count: usize| {
+            count == 0 || (at >= const_at && at % 8 == 0
+                && at.checked_add(8 * usize_to_u64(count)).is_some_and(|after| after <= data_at))
+        };
+        if !valid_words(got_at, got_len) || !valid_words(tls_indices_at, tls_len) {
+            return Err(SlotTableCodecError::InvalidRange { what: "GOT or TLS index words" });
+        }
         if (has_meta && slots_len == 0) || (incremental.incremental_padded && !has_meta) {
             return Err(SlotTableCodecError::InvalidFlags { what: "slot metadata", value: flags });
         }
@@ -5216,7 +5279,8 @@ impl<'a> SlotTable<'a> {
             let valid_slot = |at: u64, cap: u64, start: u64, end: u64| {
                 at >= start && at.checked_add(cap).is_some_and(|after| after <= end)
             };
-            if code_len > slot_cap || (has_meta && slot_cap.max(home_cap) > u64::from(u32::MAX))
+            if (relro_at != 0 && (relro_at < const_at || relro_at >= data_at))
+                || code_len > slot_cap || (has_meta && slot_cap.max(home_cap) > u64::from(u32::MAX))
                 || (at | home_at) % CODE_ALIGN_BYTES != 0
                 || (has_meta && !platform.is_x86_64() && (code_len | slot_cap | home_cap) % 4 != 0)
                 || !valid_slot(home_at, home_cap, text_at, text_end)
@@ -5345,6 +5409,9 @@ impl<'a> SlotTable<'a> {
             }
             prev_target = Some(target);
             let at = r.u64()?;
+            if at < const_at || at > end {
+                return Err(SlotTableCodecError::InvalidRange { what: "data home" });
+            }
             with alloc = alloc { rows.0.data_homes.push(PlacedData { target, at }); }
         }
 
@@ -5590,6 +5657,17 @@ impl<'a> SlotTable<'a> {
 
     pub fn stub_at(&self, symbol: Symbol) -> Option<u64> {
         self.view().stub_at(symbol)
+    }
+
+    pub(crate) fn replace_free_holes(&mut self, holes: impl Iterator<Item = FreeHole>) {
+        let alloc = self.rows.1;
+        let dest = &mut self.rows.0.free_holes;
+        dest.clear();
+        with alloc = alloc {
+            for hole in holes {
+                dest.push(hole);
+            }
+        }
     }
 
     /// Allocates a 16-byte aligned slot from the first fitting hole or the unallocated arena tail.
@@ -6003,6 +6081,10 @@ impl<'a> DeltaPlan<'a> {
     ) -> Result<DeltaPlan<'a>, PatchSkipReason> {
         // 1. Verify exact function set and check whether any function outgrew its baseline slot
         //    BEFORE checking aggregate `text_len` so growth reports `FunctionGrewPastSlot`.
+        if next.veneers != 0 {
+            // Body-only deltas cannot replace island instructions.
+            return Err(PatchSkipReason::RelocLayoutChanged);
+        }
         if next.placed.len() != prev.slots().len() {
             return Err(PatchSkipReason::FunctionSetChanged);
         }
@@ -6297,6 +6379,11 @@ fn relocate_a64_record_in_slot(
     resolve_tls_index: impl Fn(Symbol) -> Option<u64>,
 ) -> Result<[u8; 32], DeltaSlotRelocError> {
     let raw_code = record.code();
+    if record.is_x86_64() || at_home % (1u64 << record.code_align()) != 0
+        || at_home.checked_add(usize_to_u64(raw_code.len())).is_none()
+    {
+        return Err(DeltaSlotRelocError::BadInstructionOrSite);
+    }
     let Some(code_dst) = dst.get_mut(..raw_code.len()) else {
         return Err(DeltaSlotRelocError::BadInstructionOrSite);
     };
@@ -6330,7 +6417,7 @@ fn relocate_a64_record_in_slot(
                 resolve_in_image(t)?
             }
         };
-        Ok(base.wrapping_add_signed(reloc.addend))
+        base.checked_add_signed(reloc.addend).ok_or(DeltaSlotRelocError::BadInstructionOrSite)
     };
 
     for k in 0..record.relocs() {
@@ -6342,7 +6429,7 @@ fn relocate_a64_record_in_slot(
             continue;
         }
         let x = u64::from(reloc.at);
-        let pc = at_home.saturating_add(x);
+        let pc = at_home + x;
         match reloc.kind {
             RelocKind::Branch26 => {
                 let Ok(inst) = expect(dst, x, B_OR_BL, symbol, "b or bl") else {
@@ -6412,7 +6499,7 @@ fn relocate_a64_record_in_slot(
                     }
                     Space::Func if triple => {
                         let to = resolve_in_image(t)?;
-                        if bl(pc.saturating_add(8), to, symbol).is_ok() {
+                        if branch_in_reach(pc + 8, to) {
                             write32(dst, x, NOP);
                         } else {
                             let Ok(enc_adrp) = adrp(inst, pc, to, symbol) else {
@@ -6448,6 +6535,9 @@ fn relocate_a64_record_in_slot(
                         if was_weak && t.space == Space::Outside {
                             return Err(DeltaSlotRelocError::ImportChanged { symbol: t.symbol });
                         }
+                        if word % 8 != 0 {
+                            return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                        }
                         write32(dst, x, ldr_lo12(inst, word));
                     }
                     Space::Tls => {
@@ -6457,6 +6547,9 @@ fn relocate_a64_record_in_slot(
                         let Some(word) = resolve_tls_index(t.symbol) else {
                             return Err(DeltaSlotRelocError::TlsMissing { symbol: t.symbol });
                         };
+                        if word % 8 != 0 {
+                            return Err(DeltaSlotRelocError::BadInstructionOrSite);
+                        }
                         write32(dst, x, ldr_lo12(inst, word));
                     }
                     Space::Func | Space::Static | Space::Vtable => {
@@ -6466,7 +6559,7 @@ fn relocate_a64_record_in_slot(
                                 if expect(dst, x.saturating_add(4), BLR, symbol, "blr").is_err() {
                                     return Err(DeltaSlotRelocError::BadInstructionOrSite);
                                 }
-                                if let Ok(branch_word) = bl(pc.saturating_add(4), to, symbol) {
+                                if let Ok(branch_word) = branch(a64::BL.1, pc + 4, to, symbol) {
                                     write32(dst, x, NOP);
                                     write32(dst, x.saturating_add(4), branch_word);
                                 } else {

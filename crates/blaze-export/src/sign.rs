@@ -58,16 +58,28 @@ pub fn len(identifier: &str, code_limit: u64) -> u64 {
 
 /// Appends the signature of `file` (every byte of it: `file.len()` is the code limit) to it.
 /// `text_len` is `__TEXT`'s file size (it starts at offset 0); `main` marks an executable.
-pub fn sign(file: &mut Vec<u8>, identifier: &str, text_len: u64, main: bool) using alloc: Alloc<'_> {
-    sign_par(file, identifier, text_len, main, &SequentialExportRunner);
+/// Returns false without changing the file if the identifier or either 32-bit
+/// LC_CODE_SIGNATURE field is unrepresentable, or the signed size overflows.
+pub fn sign(file: &mut Vec<u8>, identifier: &str, text_len: u64, main: bool) -> bool using alloc: Alloc<'_> {
+    sign_par(file, identifier, text_len, main, &SequentialExportRunner)
 }
 
 /// Parallel [`sign`]: hashes every 4 KiB code page in `file[..limit]` across `runner` directly
 /// into the pre-allocated `CS_CodeDirectory` hash slots (bit-for-bit identical to [`sign`], Rule 25).
-pub fn sign_par<R: ExportRunner>(file: &mut Vec<u8>, identifier: &str, text_len: u64, main: bool, runner: &R) using alloc: Alloc<'_> {
+pub fn sign_par<R: ExportRunner>(file: &mut Vec<u8>, identifier: &str, text_len: u64, main: bool, runner: &R) -> bool using alloc: Alloc<'_> {
     let limit = file.len();
-    file.resize(limit + len(identifier, limit as u64) as usize, 0);
+    let size = len(identifier, usize_to_u64(limit));
+    if identifier.as_bytes().contains(&0) || u32::try_from(limit).is_err() || u32::try_from(size).is_err() {
+        return false;
+    }
+    let Ok(size) = usize::try_from(size) else { return false };
+    let Some(end) = limit.checked_add(size) else { return false };
+    if isize::try_from(end).is_err() {
+        return false;
+    }
+    file.resize(end, 0);
     write_signature(file, limit, identifier, text_len, main, runner);
+    true
 }
 
 pub(crate) fn write_signature_into<R: ExportRunner>(
@@ -176,7 +188,8 @@ pub(crate) fn executable_hash_offset(blob: &[u8], limit: usize, text_len: u64) -
     let hashes = BLOB_HEADER.checked_add(offset)?;
     let identifier = blob.get(header.len()..hashes)?.strip_suffix(&[0])?;
     let end = hashes.checked_add(limit.div_ceil(PAGE).checked_mul(HASH)?)?;
-    if identifier.contains(&0) || core::str::from_utf8(identifier).is_err()
+    if u32::try_from(limit).is_err() || u32::try_from(end).is_err()
+        || identifier.contains(&0) || core::str::from_utf8(identifier).is_err()
         || end.checked_next_multiple_of(ALIGNMENT)? != blob.len()
         || blob[end..].iter().any(|&byte| byte != 0)
         || header != signature_header(limit, identifier.len(), text_len, true).as_slice()

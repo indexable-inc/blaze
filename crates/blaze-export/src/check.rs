@@ -49,7 +49,7 @@ fn file_index(what: &'static str, at: u64) -> Result<usize, CheckError> {
 fn within(file: &[u8], at: u64, len: u64, what: &'static str) -> Result<(), CheckError> {
     match at.checked_add(len) {
         Some(end) if end <= file.len() as u64 => Ok(()),
-        _ => Err(CheckError::Bounds { what, at }),
+        Some(_) | None => Err(CheckError::Bounds { what, at }),
     }
 }
 
@@ -109,11 +109,11 @@ pub fn elf_debug_line(file: &[u8]) -> Result<Option<&[u8]>, CheckError> {
         let name_offset = get32(header, 0);
         let name = names
             .get(name_offset as usize..)
-            .and_then(|tail| tail.iter().position(|&b| b == 0).map(|len| &tail[..len]))
+            .filter(|tail| !tail.is_empty())
             .ok_or(CheckError::Bounds { what: "a section name in .shstrtab", at: u64::from(name_offset) })?;
         let flags = get64(header, 8);
         // A caller can use this name for an allocated custom section.
-        if name != b".debug_line" || flags & 2 != 0 {
+        if !name.starts_with(b".debug_line\0") || flags & 2 != 0 {
             continue;
         }
         let kind = get32(header, 4);
@@ -265,6 +265,12 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
             return Err(CheckError::Bounds { what: "a load command", at });
         }
         match cmd {
+            0x8000_0028 | 0x1B | 0x2 if size != 24 => {
+                return Err(CheckError::Field { what: "LC_MAIN, LC_UUID or LC_SYMTAB.cmdsize", value: size });
+            }
+            0x8000_0034 | 0x26 if size != 16 => {
+                return Err(CheckError::Field { what: "linkedit_data_command.cmdsize", value: size });
+            }
             0x19 => {
                 if nsegs == MAX_SEGS {
                     return Err(CheckError::Field { what: "the number of segments", value: nsegs as u64 + 1 });
@@ -285,7 +291,9 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
                     file_size: r64(file, at + 48, "filesize")?,
                     prot: r32(file, at + 60, "initprot")?,
                 };
-                if seg.vm != 0 || seg.vm_size != 0x1_0000_0000 {
+                if seg.vm == 0 && seg.vm_size == 0x1_0000_0000 {
+                    field(seg.file_size == 0, "__PAGEZERO's file size", seg.file_size)?;
+                } else {
                     if seg.vm % PAGE != 0 || seg.vm_size % PAGE != 0 {
                         return Err(CheckError::Align { what: "a segment's address or size", at });
                     }
@@ -323,12 +331,8 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
                     }
                     if flags & 0xFF == 0x9 {
                         field(len % 8 == 0, "__mod_init_func's size", len)?;
-                        if seg.name.starts_with(b"__DATA_CONST\0") {
-                            if let Some(s_idx) = usize::try_from(s).ok() {
-                                if file.get(s_idx..s_idx + 15) == Some(b"__mod_init_func".as_slice()) {
-                                    mod_init = Some((offset, len));
-                                }
-                            }
+                        if seg.name.starts_with(b"__DATA_CONST\0") && section.starts_with(b"__mod_init_func\0") {
+                            mod_init = Some((offset, len));
                         }
                     }
                 }
@@ -397,7 +401,9 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
     // The chained fixups: every chain walked, every slot inside a writable segment.
     let Some((fx, fx_len)) = fixups else { return Err(CheckError::Missing { what: "LC_DYLD_CHAINED_FIXUPS" }) };
     in_link((fx, fx_len), "the chained fixups")?;
-    let blob = &file[fx as usize..(fx + fx_len) as usize];
+    let blob = file_bytes(file, fx, fx_len, "the chained fixups")?;
+    field(r32(blob, 0, "fixups_version")? == 0, "fixups_version", fx)?;
+    field(r32(blob, 24, "symbols_format")? == 0, "symbols_format", fx + 24)?;
     let starts_off = u64::from(r32(blob, 4, "starts_offset")?);
     let imports_off = u64::from(r32(blob, 8, "imports_offset")?);
     let symbols_off = u64::from(r32(blob, 12, "symbols_offset")?);
@@ -411,6 +417,8 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
     let imports_end = imports_off + u64::from(imports_count) * import_size;
     field(imports_end <= symbols_off, "the chained imports' end", imports_end)?;
     within(blob, symbols_off, 0, "the chained import names")?;
+    // Every name before the final NUL is terminated, including shared suffixes.
+    let last_nul = blob.iter().rposition(|&b| b == 0);
     for k in 0..u64::from(imports_count) {
         let at = imports_off + import_size * k;
         let (ordinal, name_offset) = if imports_format == 1 {
@@ -424,13 +432,16 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
         let expected = if dylibs > 1 { 0xfffe } else { 1 };
         field(ordinal == expected, "dyld_chained_import.lib_ordinal", ordinal)?;
         let name = symbols_off + name_offset;
-        let Some(end) = blob.get(name as usize..).and_then(|rest| rest.iter().position(|&b| b == 0)) else {
+        let index = file_index("an import's name", name)?;
+        if !last_nul.is_some_and(|end| index <= end) {
             return Err(CheckError::Bounds { what: "an import's name", at: name });
-        };
-        field(end > 0, "an import's name length", end as u64)?;
+        }
+        field(blob[index] != 0, "an import's name length", 0)?;
     }
     let seg_count = r32(blob, starts_off, "seg_count")? as usize;
     field(seg_count == segs.len(), "dyld_chained_starts_in_image.seg_count", seg_count as u64)?;
+    let mut starts_end = starts_off + 4 + 4 * seg_count as u64;
+    field(starts_off >= 28 && starts_end <= imports_off, "chained starts table", starts_off)?;
     let image_end = link.vm + link.vm_size - text.vm;
     let (mut rebases, mut binds) = (0u32, 0u32);
     for (s, seg) in segs.iter().enumerate() {
@@ -442,23 +453,29 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
         if at % 8 != 0 {
             return Err(CheckError::Align { what: "dyld_chained_starts_in_segment", at });
         }
+        let size = u64::from(r32(blob, at, "dyld_chained_starts_in_segment.size")?);
+        field(at >= starts_end && at + size <= imports_off, "chained segment range", at)?;
+        starts_end = at + size;
         field(r16(blob, at + 4, "page_size")? == PAGE as u16, "page_size", u64::from(get16(blob, at as usize + 4)))?;
         field(r16(blob, at + 6, "pointer_format")? == 6, "pointer_format", u64::from(get16(blob, at as usize + 6)))?;
-        field(r64(blob, at + 8, "segment_offset")? == seg.vm - text.vm, "segment_offset", get64(blob, at as usize + 8))?;
+        let segment_offset = r64(blob, at + 8, "segment_offset")?;
+        field(seg.vm.checked_sub(text.vm) == Some(segment_offset), "segment_offset", segment_offset)?;
         field(seg.prot & 2 != 0, "the protection of a segment with fixups", u64::from(seg.prot))?;
         let pages = u64::from(r16(blob, at + 20, "page_count")?);
+        field(size == 22 + 2 * pages, "chained segment page table size", size)?;
         field(pages * PAGE <= seg.vm_size, "page_count", pages)?;
         for p in 0..pages {
             let start = r16(blob, at + 22 + 2 * p, "page_start")?;
             if start == 0xFFFF {
                 continue;
             }
-            let mut slot = seg.vm + p * PAGE + u64::from(start);
+            let mut in_page = u64::from(start);
             loop {
-                let off = seg.file + (slot - seg.vm);
-                if slot % 4 != 0 || off + 8 > seg.file + seg.file_size {
-                    return Err(CheckError::Bounds { what: "a chained fixup's slot", at: off });
+                let relative = p * PAGE + in_page;
+                if in_page % 4 != 0 || in_page + 8 > PAGE || relative + 8 > seg.file_size {
+                    return Err(CheckError::Bounds { what: "a chained fixup's slot", at: relative });
                 }
+                let off = seg.file + relative;
                 let value = r64(file, off, "a chained fixup")?;
                 if value >> 63 == 1 {
                     field(((value & 0xFF_FFFF) as u32) < imports_count, "a bind's ordinal", value & 0xFF_FFFF)?;
@@ -472,9 +489,8 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
                 if next == 0 {
                     break;
                 }
-                let following = slot + 4 * next;
-                field((following - seg.vm) / PAGE == p, "a chain crossing its page", following)?;
-                slot = following;
+                field(next >= 2, "overlapping fixups", next)?;
+                in_page += 4 * next;
             }
         }
     }
@@ -489,14 +505,19 @@ pub fn macho(file: &[u8]) -> Result<MachoFacts, CheckError> {
     let blob = &file[sig as usize..];
     within(blob, 0, sign::BLOB_HEADER as u64, "CS_SuperBlob")?;
     field(get_be32(blob, 0) == sign::SUPER_BLOB, "CS_SuperBlob.magic", u64::from(get_be32(blob, 0)))?;
-    field(u64::from(get_be32(blob, 4)) <= sig_len, "CS_SuperBlob.length", u64::from(get_be32(blob, 4)))?;
-    field(get_be32(blob, 8) >= 1 && get_be32(blob, 12) == 0, "the code directory's slot", u64::from(get_be32(blob, 12)))?;
+    let blob = file_bytes(blob, 0, u64::from(get_be32(blob, 4)), "CS_SuperBlob.length")?;
+    within(blob, 0, sign::BLOB_HEADER as u64, "CS_SuperBlob index")?;
+    let count = u64::from(get_be32(blob, 8));
+    field(count >= 1 && get_be32(blob, 12) == 0, "the code directory's slot", u64::from(get_be32(blob, 12)))?;
     let cd = u64::from(get_be32(blob, 16));
+    field(cd >= 12 + count * 8, "CS_CodeDirectory offset", cd)?;
     within(blob, cd, sign::DIRECTORY_HEADER as u64, "CS_CodeDirectory")?;
-    let d = &blob[cd as usize..];
+    let d = file_bytes(blob, cd, u64::from(get_be32(blob, cd as usize + 4)), "CS_CodeDirectory.length")?;
+    within(d, 0, sign::DIRECTORY_HEADER as u64, "CS_CodeDirectory header")?;
     field(get_be32(d, 0) == sign::CODE_DIRECTORY, "CS_CodeDirectory.magic", u64::from(get_be32(d, 0)))?;
     field(get_be32(d, 8) == sign::VERSION, "CS_CodeDirectory.version", u64::from(get_be32(d, 8)))?;
     let hash_offset = u64::from(get_be32(d, 16));
+    field(hash_offset >= sign::DIRECTORY_HEADER as u64, "CS_CodeDirectory.hashOffset", hash_offset)?;
     let slots = get_be32(d, 28);
     let limit = u64::from(get_be32(d, 32));
     field(limit == sig, "CS_CodeDirectory.codeLimit", limit)?;
@@ -642,6 +663,7 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
                 }
                 field(load.filesz <= load.memsz, "PT_TLS's filesz past its memsz", load.filesz)?;
                 field(load.memsz > 0, "PT_TLS's memsz", load.memsz)?;
+                field(load.vaddr.checked_add(load.memsz).is_some(), "PT_TLS's address range", load.vaddr)?;
                 if load.filesz > 0 {
                     within(file, load.offset, load.filesz, "PT_TLS's bytes")?;
                 }
@@ -723,7 +745,7 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
         let value = get64(file, off + 8);
         match tag {
             0 => break,
-            1 => needed += 1,
+            1 => needed = needed.checked_add(1).ok_or(CheckError::Field { what: "DT_NEEDED count", value: k + 1 })?,
             2 => pltrelsz = Some(value),
             4 => hash = Some(value),
             5 => strtab = Some(value),
@@ -754,7 +776,7 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
             file_of(vaddr, size, true, "DT_INIT_ARRAY")?;
             Some((vaddr, size))
         }
-        _ => return Err(CheckError::Missing { what: "matching DT_INIT_ARRAY / DT_INIT_ARRAYSZ" }),
+        (Some(_), None) | (None, Some(_)) => return Err(CheckError::Missing { what: "matching DT_INIT_ARRAY / DT_INIT_ARRAYSZ" }),
     };
 
     let image_end = loads.iter().map(|l| l.vaddr + l.memsz).max().unwrap_or(0);
@@ -801,6 +823,7 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
             (Some(rela), Some(relasz)) => {
                 field(relaent == Some(24), "DT_RELAENT", relaent.unwrap_or(0))?;
                 field(relasz % 24 == 0, "DT_RELASZ", relasz)?;
+                field(relasz / 24 <= u64::from(u32::MAX), "DT_RELA count", relasz / 24)?;
                 let rela_at = file_of(rela, relasz, false, "DT_RELA")?;
                 for r in 0..relasz / 24 {
                     let at = file_index("DT_RELA", rela_at + 24 * r)?;
@@ -818,7 +841,7 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
                     field(count == u64::from(relative), "DT_RELACOUNT", count)?;
                 }
             }
-            _ => return Err(CheckError::Missing { what: "matching DT_RELA / DT_RELASZ" }),
+            (Some(_), None) | (None, Some(_)) => return Err(CheckError::Missing { what: "matching DT_RELA / DT_RELASZ" }),
         }
         return Ok(ElfFacts {
             machine,
@@ -853,8 +876,15 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
     }
     let hash_at = file_of(hash, 8, false, "DT_HASH")?;
     let hash_idx = file_index("DT_HASH", hash_at)?;
+    let buckets = u64::from(get32(file, hash_idx));
     let nsyms = u64::from(get32(file, hash_idx + 4));
+    field(buckets > 0 && nsyms > 0, "DT_HASH bucket and chain counts", buckets)?;
+    file_of(hash, 8 + 4 * (buckets + nsyms), false, "DT_HASH tables")?;
+    field(syment == Some(24), "DT_SYMENT", syment.unwrap_or(0))?;
+    file_of(symtab.ok_or(CheckError::Missing { what: "DT_SYMTAB" })?, nsyms * 24, false, "DT_SYMTAB")?;
+    field(relaent == Some(24), "DT_RELAENT", relaent.unwrap_or(0))?;
     field(relasz % 24 == 0, "DT_RELASZ", relasz)?;
+    field(relasz / 24 <= u64::from(u32::MAX), "DT_RELA count", relasz / 24)?;
     let rela_at = file_of(rela, relasz, false, "DT_RELA")?;
     let (mut relative, mut binds, mut tls_relocs) = (0u32, 0u32, 0u32);
     let mut saw_non_relative = false;
@@ -903,6 +933,7 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
         (Some(jmp_vaddr), Some(jmp_sz), Some(jmp_kind)) => {
             field(jmp_kind == 7, "DT_PLTREL (DT_RELA)", jmp_kind)?;
             field(jmp_sz.is_multiple_of(24), "DT_PLTRELSZ", jmp_sz)?;
+            field(jmp_sz / 24 <= u64::from(u32::MAX - binds), "PLT and regular bind count", jmp_sz / 24 + u64::from(binds))?;
             let jmp_at = file_of(jmp_vaddr, jmp_sz, false, "DT_JMPREL")?;
             for r in 0..jmp_sz / 24 {
                 let at = file_index("DT_JMPREL", jmp_at + 24 * r)?;
@@ -915,7 +946,10 @@ pub fn elf_with_mode(file: &[u8], mode: ElfLinkMode) -> Result<ElfFacts, CheckEr
                 binds += 1;
             }
         }
-        _ => return Err(CheckError::Missing { what: "matching DT_JMPREL / DT_PLTRELSZ / DT_PLTREL" }),
+        (None, Some(_), None | Some(_))
+        | (Some(_), None, None | Some(_))
+        | (None, None, Some(_))
+        | (Some(_), Some(_), None) => return Err(CheckError::Missing { what: "matching DT_JMPREL / DT_PLTRELSZ / DT_PLTREL" }),
     }
     Ok(ElfFacts { machine, entry, relative, binds, tls_relocs, needed, has_interp, init_array: init_facts, tls: tls_facts })
 }

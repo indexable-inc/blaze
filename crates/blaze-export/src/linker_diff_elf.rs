@@ -89,6 +89,23 @@ pub(super) fn parse(file: &[u8], image: &mut BinaryImage) -> Result<(), DiffErro
     let programs = Table::new(file, phoff, u64::from(get16(header, 54)), phnum, 56, "ELF program headers")?;
     let sections = Table::new(file, shoff, u64::from(get16(header, 58)), shnum, 64, "ELF section headers")?;
     let mut rela_ranges = LinearGuard::new(Vec::new(), move |v: Vec<(u64, u64)>| v.drop_with(alloc));
+    // Within one file-to-VM translation, suffix minima answer whether any
+    // section starting at or after the load start also ends inside the load.
+    let mut spans = LinearGuard::new(Vec::new(), move |v: Vec<(i128, u64, u64)>| v.drop_with(alloc));
+    for section in sections.rows().skip(1) {
+        if get64(section, 8) & SHF_ALLOC != 0 && get32(section, 4) != SHT_NOBITS && get64(section, 32) != 0 {
+            let offset = get64(section, 24);
+            let end = offset.checked_add(get64(section, 32)).ok_or(DiffError::Malformed("ELF section extent"))?;
+            spans.push((i128::from(get64(section, 16)) - i128::from(offset), offset, end));
+        }
+    }
+    spans.as_mut_slice().sort_unstable();
+    for i in (1..spans.len()).rev() {
+        if spans[i - 1].0 == spans[i].0 {
+            let end = spans[i - 1].2.min(spans[i].2);
+            spans[i - 1].2 = end;
+        }
+    }
     let mut load_index = 0u32;
     for row in programs.rows() {
         let offset = get64(row, 8);
@@ -97,16 +114,9 @@ pub(super) fn parse(file: &[u8], image: &mut BinaryImage) -> Result<(), DiffErro
             PT_LOAD => {
                 let bytes = range(file, offset, size, "ELF load bytes")?;
                 let vaddr = get64(row, 16);
-                let covered = sections.rows().skip(1).any(|section| {
-                    if get64(section, 8) & SHF_ALLOC == 0 || get32(section, 4) == SHT_NOBITS {
-                        return false;
-                    }
-                    let section_size = get64(section, 32);
-                    get64(section, 24).checked_sub(offset).is_some_and(|delta| {
-                        section_size != 0 && get64(section, 16).checked_sub(vaddr) == Some(delta)
-                            && size.checked_sub(delta).is_some_and(|remaining| section_size <= remaining)
-                    })
-                });
+                let translation = i128::from(vaddr) - i128::from(offset);
+                let first = spans.partition_point(|&(t, start, _)| (t, start) < (translation, offset));
+                let covered = spans.get(first).is_some_and(|&(t, _, end)| t == translation && end <= offset + size);
                 if !covered {
                     image.sections.push(SectionInfo {
                         name: load_name(load_index),
@@ -159,7 +169,11 @@ pub(super) fn parse(file: &[u8], image: &mut BinaryImage) -> Result<(), DiffErro
             _ => {}
         }
     }
-    for row in programs.rows().filter(|row| get32(row, 0) == PT_DYNAMIC) {
+    let mut dynamic_headers = programs.rows().filter(|row| get32(row, 0) == PT_DYNAMIC);
+    if let Some(row) = dynamic_headers.next() {
+        if dynamic_headers.next().is_some() {
+            return Err(DiffError::Malformed("multiple ELF dynamic segments"));
+        }
         let dyn_bytes = range(file, get64(row, 8), get64(row, 32), "ELF dynamic table")?;
         dynamic(file, programs, sections, dyn_bytes, &mut rela_ranges, image)?;
     }
@@ -256,9 +270,9 @@ fn relocs(
     }
     for (index, row) in bytes.chunks_exact(RELA_SIZE as usize).enumerate() {
         let start = file_offset + index as u64 * RELA_SIZE;
-        if covered.iter().any(|&(first, end)| {
-            start >= first && start + RELA_SIZE <= end && (start - first).is_multiple_of(RELA_SIZE)
-        }) {
+        let residue = start % RELA_SIZE;
+        let prefix = covered.partition_point(|&(first, _)| (first % RELA_SIZE, first) <= (residue, start));
+        if covered[..prefix].last().is_some_and(|&(first, end)| first % RELA_SIZE == residue && start + RELA_SIZE <= end) {
             continue;
         }
         let offset = get64(row, 0);
@@ -396,6 +410,15 @@ fn dynamic(
         }
         let (load, offset) = load_bytes(file, programs, addr)?;
         let bytes = range(load, 0, size, "ELF dynamic relocations")?;
+        // At most two dynamic tables. Prefix maxima handle overlapping
+        // section ranges without a full scan for each relocation.
+        rela_ranges.as_mut_slice().sort_unstable_by_key(|&(first, _)| (first % RELA_SIZE, first));
+        for i in 1..rela_ranges.len() {
+            if rela_ranges[i - 1].0 % RELA_SIZE == rela_ranges[i].0 % RELA_SIZE {
+                let end = rela_ranges[i - 1].1.max(rela_ranges[i].1);
+                rela_ranges[i].1 = end;
+            }
+        }
         relocs(bytes, offset, rela_entry, symbols, strings, rela_ranges, image)?;
         rela_ranges.push((offset, offset + size));
     }

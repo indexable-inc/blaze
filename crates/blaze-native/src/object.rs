@@ -105,7 +105,7 @@ pub enum Bind {
 /// What a relocation refers to: a symbol, or a section's start (Mach-O's non-extern form; an
 /// ELF relocation against an `STT_SECTION` symbol is read as its section, so both formats say
 /// "this section plus the addend" the same way).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum RelocTo {
     Symbol(u32),
     Section(u32),
@@ -113,7 +113,7 @@ pub enum RelocTo {
 
 /// The relocation's computation, named by what it writes (AArch64 ELF ABI's, x86-64 System V
 /// psABI's, and Mach-O `ARM64_RELOC_*`'s forms merged where they write the same field the same way).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum RelocKind {
     Abs64,
     Abs32,
@@ -280,28 +280,73 @@ pub(crate) fn offset(a: usize, b: usize, c: usize, field_at: usize) -> Result<us
     b.checked_mul(c).and_then(|bc| a.checked_add(bc)).ok_or(ReadError::Truncated { at: at32(field_at) })
 }
 
-/// The NUL-ended name at `strx` in a string table; `at` is the field that named it.
-pub(crate) fn name_at(table: &[u8], strx: u32, at: usize) -> Result<&[u8], ReadError> {
-    let rest = table.get(strx as usize..).ok_or(ReadError::Malformed { what: "a name's offset is outside its string table", at: at32(at) })?;
-    let end = rest.iter().position(|&b| b == 0).ok_or(ReadError::Malformed { what: "a name runs past the end of its string table", at: at32(at) })?;
-    Ok(&rest[..end])
+/// Index only long entries. Repeated or suffix references scan at most one cache line
+/// before looking up the next long entry's terminator.
+#[blaze::linear]
+pub(crate) struct Names<'a> {
+    table: &'a [u8],
+    terminator: u8,
+    ends: Vec<usize>,
+}
+
+impl<'a> DropWith<Alloc<'a>> for Names<'_> {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'a>) {
+        self.ends.drop_with(alloc);
+    }
+}
+
+impl<'a> Names<'a> {
+    const SHORT: usize = 64;
+
+    pub(crate) fn new(table: &'a [u8], terminator: u8) -> Result<Self, ReadError> using alloc: Alloc<'_> {
+        let mut ends = blaze_own::LinearGuard::new(Vec::new(), |v| v.drop_with(alloc));
+        let mut start = 0;
+        for (i, &byte) in table.iter().enumerate() {
+            if byte == terminator {
+                if i - start >= Self::SHORT {
+                    push(&mut ends, i)?;
+                }
+                start = i + 1;
+            }
+        }
+        Ok(Self { table, terminator, ends: blaze_own::LinearGuard::dismiss(ends) })
+    }
+
+    pub(crate) fn at(&self, offset: usize, at: usize) -> Result<&'a [u8], ReadError> {
+        let rest = self.table.get(offset..).ok_or(ReadError::Malformed { what: "a name's offset is outside its string table", at: at32(at) })?;
+        if let Some(len) = rest.iter().take(Self::SHORT).position(|&b| b == self.terminator) {
+            return Ok(&rest[..len]);
+        }
+        let i = self.ends.partition_point(|&end| end < offset);
+        let end = *self.ends.get(i).ok_or(ReadError::Malformed { what: "a name runs past the end of its string table", at: at32(at) })?;
+        Ok(&self.table[offset..end])
+    }
 }
 
 pub(crate) fn push<T>(into: &mut Vec<T>, value: T) -> Result<(), ReadError> using alloc: Alloc<'_> {
     into.try_push(value).map_err(|_| ReadError::Alloc)
 }
 
-/// The bytes a relocation of `kind` writes at its offset.
-pub(crate) fn width(kind: RelocKind) -> usize {
+/// Bytes occupied by the field, or the instruction for a TLS call marker.
+pub(crate) fn width(kind: RelocKind, platform: Platform) -> usize {
     match kind {
+        RelocKind::TlsDescCall if platform.is_x86_64() => 2, // call *(%rax)
         RelocKind::Abs64 | RelocKind::Rel64 | RelocKind::Delta64 { .. } => 8,
-        _ => 4,
+        RelocKind::Abs32 | RelocKind::Rel32 | RelocKind::Delta32 { .. }
+        | RelocKind::Branch26 | RelocKind::CondBranch19 | RelocKind::TestBranch14
+        | RelocKind::Page21 | RelocKind::PageOff12 { .. }
+        | RelocKind::GotPage21 | RelocKind::GotPageOff12 | RelocKind::GotRel32
+        | RelocKind::TlvPage21 | RelocKind::TlvPageOff12
+        | RelocKind::TlsDescPage21 | RelocKind::TlsDescLo12 | RelocKind::TlsDescAdd | RelocKind::TlsDescCall
+        | RelocKind::TlsIePage21 | RelocKind::TlsIeLo12 | RelocKind::TlsLeHi12 | RelocKind::TlsLeLo12
+        | RelocKind::Plt32 | RelocKind::GotPcRel32 | RelocKind::TlsIePcRel32 | RelocKind::TlsDescPcRel32 | RelocKind::TlsLe32 => 4,
     }
 }
 
-/// Sorts the relocations by (section, offset), refuses two at one place, and gives each section
+/// Sorts the relocations by (section, offset), refuses overlapping writes, and gives each section
 /// its run. `Malformed`'s `at` here is the place's offset in its section.
-pub(crate) fn finish_relocs(relocs: &mut [Reloc], sections: &mut [Section<'_>]) -> Result<(), ReadError> {
+pub(crate) fn finish_relocs(relocs: &mut [Reloc], sections: &mut [Section<'_>], platform: Platform) -> Result<(), ReadError> {
     if u32::try_from(relocs.len()).is_err() {
         return Err(ReadError::Malformed { what: "more than 2^32 relocations", at: 0 });
     }
@@ -309,6 +354,9 @@ pub(crate) fn finish_relocs(relocs: &mut [Reloc], sections: &mut [Section<'_>]) 
     for pair in relocs.windows(2) {
         if pair[0].section == pair[1].section && pair[0].offset == pair[1].offset {
             return Err(ReadError::Malformed { what: "two relocations at one place of a section", at: pair[1].offset });
+        }
+        if pair[0].section == pair[1].section && ((pair[1].offset - pair[0].offset) as usize) < width(pair[0].kind, platform) {
+            return Err(ReadError::Malformed { what: "overlapping relocation fields", at: pair[1].offset });
         }
     }
     let mut next = 0usize;
@@ -326,11 +374,11 @@ pub(crate) fn finish_relocs(relocs: &mut [Reloc], sections: &mut [Section<'_>]) 
     Ok(())
 }
 
-/// Checks a relocation's place lies inside its section: `offset + width(kind) <= size`.
-pub(crate) fn place_fits(offset: u64, kind: RelocKind, size: u64, at: usize) -> Result<u32, ReadError> {
-    let end = offset.checked_add(width(kind) as u64);
+/// Checks a relocation's place lies inside its section.
+pub(crate) fn place_fits(offset: u64, kind: RelocKind, size: u64, at: usize, platform: Platform) -> Result<u32, ReadError> {
+    let end = offset.checked_add(width(kind, platform) as u64);
     match (u32::try_from(offset), end) {
         (Ok(offset), Some(end)) if end <= size => Ok(offset),
-        _ => Err(ReadError::Malformed { what: "a relocation's place is outside its section", at: at32(at) }),
+        (Ok(_) | Err(_), Some(_) | None) => Err(ReadError::Malformed { what: "a relocation's place is outside its section", at: at32(at) }),
     }
 }

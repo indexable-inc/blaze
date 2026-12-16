@@ -36,7 +36,7 @@ const fn up8(n: u64) -> u64 {
 
 /// A segment's `cmdsize` with `nsects` sections.
 pub(crate) const fn segment_size(nsects: u64) -> u64 {
-    SEGMENT + SECTION * nsects
+    SEGMENT.saturating_add(SECTION.saturating_mul(nsects))
 }
 
 /// `segment_command_64`'s fields but `nsects`, which [`Commands::segment`] counts.
@@ -150,7 +150,7 @@ fn field(what: &'static str, value: u64) -> Result<u32, CommandsError> {
 }
 
 fn name16(out: &mut Vec<u8>, name: &str, what: &'static str) -> Result<(), CommandsError> using alloc: Alloc<'_> {
-    if name.len() > 16 {
+    if name.len() > 16 || name.as_bytes().contains(&0) {
         return Err(CommandsError::Field { what, value: name.len() as u64 });
     }
     bytes::name16(out, name);
@@ -200,7 +200,7 @@ impl<'n> Commands<'n> {
                 Item::Segment { count, .. } => segment_size(count as u64),
                 Item::Other(command) => command.size(),
             })
-            .sum()
+            .fold(0u64, u64::saturating_add)
     }
 
     /// Appends the header and every command to `out`, which is empty (the header starts the
@@ -208,7 +208,7 @@ impl<'n> Commands<'n> {
     /// list with no `LC_UUID`, whose bytes the writer fills.
     pub(crate) fn write(&self, out: &mut Vec<u8>, header: Header, room: u64) -> Result<Written, CommandsError> using alloc: Alloc<'_> {
         let size = self.size();
-        let need = HEADER + size;
+        let need = HEADER.saturating_add(size);
         if need > room {
             return Err(CommandsError::Room { need, room });
         }
@@ -275,6 +275,9 @@ impl<'n> Commands<'n> {
                             }
                         }
                         Command::Dylinker { name } => {
+                            if name.as_bytes().contains(&0) {
+                                return Err(CommandsError::Field { what: "NUL in dylinker name", value: name.len() as u64 });
+                            }
                             bytes::u32(out, macho::LC_LOAD_DYLINKER);
                             bytes::u32(out, field("dylinker_command.cmdsize", cmdsize)?);
                             bytes::u32(out, DYLINKER_NAME_AT as u32);
@@ -301,6 +304,9 @@ impl<'n> Commands<'n> {
                             bytes::u64(out, stack);
                         }
                         Command::Dylib { cmd, name, timestamp, current, compat } => {
+                            if name.as_bytes().contains(&0) {
+                                return Err(CommandsError::Field { what: "NUL in dylib name", value: name.len() as u64 });
+                            }
                             bytes::u32(out, cmd);
                             bytes::u32(out, field("dylib_command.cmdsize", cmdsize)?);
                             bytes::u32(out, DYLIB_NAME_AT as u32);
