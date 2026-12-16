@@ -207,7 +207,7 @@ fn draw(tape: &Tape, f: F, label: &'static str) -> f64 {
             F::Exp => tape.f64_in(-745.0..=709.0, label),
             F::Ln => tape.f64_in(0.0..=1e6, label),
             F::Pow => tape.f64_in(0.0..=10.0, label),
-            _ => tape.f64_in(-100.0..=100.0, label),
+            F::Sin | F::Cos | F::Tan | F::Atan | F::Atan2 | F::Cbrt => tape.f64_in(-100.0..=100.0, label),
         },
         3 => f64::from_bits(tape.below(u64::MAX, label)),
         4 => {

@@ -457,14 +457,8 @@ pub fn read_obj<'a>(bytes: &[u8], opts: ObjReadOpts<'a, '_>) -> Result<LoadedObj
                     corners
                         .try_push([positions[c0.v], positions[c1.v], positions[c2.v]])
                         .map_err(|r| r.why)?;
-                    let tri_n = match (c0.vn, c1.vn, c2.vn) {
-                        (Some(a), Some(b), Some(c)) => Some([normals[a], normals[b], normals[c]]),
-                        (None, ..) | (_, None, _) | (.., None) => None,
-                    };
-                    let tri_uv = match (c0.vt, c1.vt, c2.vt) {
-                        (Some(a), Some(b), Some(c)) => Some([uvs[a], uvs[b], uvs[c]]),
-                        (None, ..) | (_, None, _) | (.., None) => None,
-                    };
+                    let tri_n = c0.vn.zip(c1.vn).zip(c2.vn).map(|((a, b), c)| [normals[a], normals[b], normals[c]]);
+                    let tri_uv = c0.vt.zip(c1.vt).zip(c2.vt).map(|((a, b), c)| [uvs[a], uvs[b], uvs[c]]);
                     corner_normals.try_push(tri_n).map_err(|r| r.why)?;
                     corner_uvs.try_push(tri_uv).map_err(|r| r.why)?;
                     parts.try_push(current_part).map_err(|r| r.why)?;

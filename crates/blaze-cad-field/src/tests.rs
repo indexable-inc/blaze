@@ -342,26 +342,24 @@ fn spec(t: &Draw, lang: Lang) -> Vec<Step> {
 }
 
 fn leaf<P: Planted<CadPlant>>(g: &mut Graph<'_, P>, l: &Leaf) -> Result<Solid<Bound>, crate::CadError> {
-    let s: Solid<Bound> = match l.prim {
-        Prim::Ellipsoid(r) => g.ellipsoid(EllipsoidOpts { radii: r.map(nm), .. })?,
-        p => {
-            let e: Solid<Exact> = match p {
-                Prim::Sphere(r) => g.sphere(SphereOpts { radius: nm(r), .. })?,
-                Prim::Box(s, round) => g.cuboid(BoxOpts { size: s.map(nm), round: nm(round), .. })?,
-                Prim::Cylinder(r, h) => g.cylinder(CylinderOpts { radius: nm(r), height: nm(h), .. })?,
-                Prim::Capsule(r, len) => g.capsule(CapsuleOpts { radius: nm(r), length: nm(len), .. })?,
-                Prim::Cone(a, b, h) => g.cone(ConeOpts { bottom: nm(a), top: nm(b), height: nm(h), .. })?,
-                Prim::Torus(a, b) => g.torus(TorusOpts { major: nm(a), minor: nm(b), .. })?,
-                Prim::Ellipsoid(_) => unreachable!("handled above"),
-            };
-            match l.wrap {
-                Wrap::Plain => e.weaken::<Bound>(),
-                Wrap::Grow(r) => g.grow(e, OffsetOpts { by: nm(r), .. })?.weaken::<Bound>(),
-                Wrap::Erode(r) => g.erode(e, OffsetOpts { by: nm(r), .. })?.weaken::<Bound>(),
-                Wrap::Shell(th) => g.shell(e, ShellOpts { thickness: nm(th), .. })?.weaken::<Bound>(),
-                Wrap::Detail(a, p) => g.detail(e, DetailOpts { amplitude: nm(a), period: nm(p), .. })?,
-            }
-        }
+    let exact = match l.prim {
+        Prim::Ellipsoid(r) => Err(r),
+        Prim::Sphere(r) => Ok(g.sphere(SphereOpts { radius: nm(r), .. })?),
+        Prim::Box(s, round) => Ok(g.cuboid(BoxOpts { size: s.map(nm), round: nm(round), .. })?),
+        Prim::Cylinder(r, h) => Ok(g.cylinder(CylinderOpts { radius: nm(r), height: nm(h), .. })?),
+        Prim::Capsule(r, len) => Ok(g.capsule(CapsuleOpts { radius: nm(r), length: nm(len), .. })?),
+        Prim::Cone(a, b, h) => Ok(g.cone(ConeOpts { bottom: nm(a), top: nm(b), height: nm(h), .. })?),
+        Prim::Torus(a, b) => Ok(g.torus(TorusOpts { major: nm(a), minor: nm(b), .. })?),
+    };
+    let s: Solid<Bound> = match exact {
+        Err(r) => g.ellipsoid(EllipsoidOpts { radii: r.map(nm), .. })?,
+        Ok(e) => match l.wrap {
+            Wrap::Plain => e.weaken::<Bound>(),
+            Wrap::Grow(r) => g.grow(e, OffsetOpts { by: nm(r), .. })?.weaken::<Bound>(),
+            Wrap::Erode(r) => g.erode(e, OffsetOpts { by: nm(r), .. })?.weaken::<Bound>(),
+            Wrap::Shell(th) => g.shell(e, ShellOpts { thickness: nm(th), .. })?.weaken::<Bound>(),
+            Wrap::Detail(a, p) => g.detail(e, DetailOpts { amplitude: nm(a), period: nm(p), .. })?,
+        },
     };
     let s = g.place(s, Placement::rotation(l.axis, Angle::microarcsec(l.turn)))?;
     g.place(s, Placement::shift(nm(l.at[0]), nm(l.at[1]), nm(l.at[2])))
@@ -873,10 +871,12 @@ fn spellings<P: Planted<CadPlant>>(t: &Draw, plant: P) -> R {
     let (la, lb) = (leaf_spec(t, lang), leaf_spec(t, lang));
     let (Ok(a), Ok(b)) = (leaf(&mut g, &la), leaf(&mut g, &lb)) else { t.discard() };
     let same = |x: Result<Solid<Bound>, crate::CadError>, y: Result<Solid<Bound>, crate::CadError>, what| -> R {
-        match (x, y) {
-            (Ok(x), Ok(y)) if x.id() == y.id() => Ok(()),
-            (Ok(_), Ok(_)) => broken(CadBroken::SpellingsDiffer { what }),
-            (Err(e), _) | (_, Err(e)) => Err(harness(e)),
+        let x = x.map_err(harness)?;
+        let y = y.map_err(harness)?;
+        if x.id() == y.id() {
+            Ok(())
+        } else {
+            broken(CadBroken::SpellingsDiffer { what })
         }
     };
     let r = BlendOpts { radius: nm(um(t, 500, 4_000, "blend")), .. };
@@ -1613,7 +1613,7 @@ fn distance_between_aabb_lb_and_early_stops() {
     .unwrap();
     match early_above {
         Gap::Settled(iv) => assert!(iv.lo() >= 0.05, "expected lb >= 0.05, got {:?}", iv),
-        other => panic!("expected early Settled above, got {other:?}"),
+        other @ (Gap::BudgetSpent { .. } | Gap::Empty) => panic!("expected early Settled above, got {other:?}"),
     }
 
     // `stop_below: Some(0.12)` settles early once upper bound < 0.12m (at root centre ub = 0.09m).
@@ -1626,14 +1626,14 @@ fn distance_between_aabb_lb_and_early_stops() {
     .unwrap();
     match early_below {
         Gap::Settled(iv) => assert!(iv.hi() < 0.12 && iv.lo() <= 0.08 + 1e-12, "got {:?}", iv),
-        other => panic!("expected early Settled below, got {other:?}"),
+        other @ (Gap::BudgetSpent { .. } | Gap::Empty) => panic!("expected early Settled below, got {other:?}"),
     }
 
     // Standard `distance_between` settles accurately around 0.08m.
     let exact_gap = distance_between(&t1, &t2, DistanceOpts { tolerance: 1e-4, .. }, &mut sc).unwrap();
     match exact_gap {
         Gap::Settled(iv) => assert!(iv.lo() <= 0.08 + 1e-9 && iv.hi() >= 0.08 - 1e-9 && iv.hi() - iv.lo() <= 1e-4, "got {:?}", iv),
-        other => panic!("expected Settled, got {other:?}"),
+        other @ (Gap::BudgetSpent { .. } | Gap::Empty) => panic!("expected Settled, got {other:?}"),
     }
 
     // Empty solid returns Gap::Empty.

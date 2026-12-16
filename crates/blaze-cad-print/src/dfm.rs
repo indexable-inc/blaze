@@ -82,9 +82,9 @@ impl DfmSeverity {
     #[inline]
     pub const fn combine(self, other: DfmSeverity) -> DfmSeverity {
         match (self, other) {
-            (DfmSeverity::Fail, _) | (_, DfmSeverity::Fail) => DfmSeverity::Fail,
-            (DfmSeverity::Warn, _) | (_, DfmSeverity::Warn) => DfmSeverity::Warn,
-            (DfmSeverity::Pass, DfmSeverity::Pass) => DfmSeverity::Pass,
+            (Self::Fail, Self::Pass | Self::Warn | Self::Fail) | (Self::Pass | Self::Warn, Self::Fail) => Self::Fail,
+            (Self::Warn, Self::Pass | Self::Warn) | (Self::Pass, Self::Warn) => Self::Warn,
+            (Self::Pass, Self::Pass) => Self::Pass,
         }
     }
 }

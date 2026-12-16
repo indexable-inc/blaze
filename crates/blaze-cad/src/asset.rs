@@ -1767,11 +1767,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         let hull_end = ready_hulls.len();
         hull_ranges.try_push((hull_start, hull_end)).map_err(|_| ModelError::Alloc { what: "asset hull ranges" })?;
 
-        let effective_budget = match (part.budget.explicit_cap(), allocated.as_ref().map(|a| a[i])) {
-            (Some(c), _) => Some(c),
-            (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
+        let effective_budget = part.budget.explicit_cap().or(allocated.as_ref().map(|a| a[i]));
         let budget_status = match effective_budget {
             None => BudgetStatus::Unbounded,
             Some(cap) => {

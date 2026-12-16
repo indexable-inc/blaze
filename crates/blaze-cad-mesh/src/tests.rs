@@ -1453,7 +1453,20 @@ fn hull_refuses_flat_input_by_name() {
         let points: StdVec<P3> = (0..count).map(|_| [tape.f32_in(-1.0..=1.0, "x"), tape.f32_in(-1.0..=1.0, "y"), 0.5]).collect();
         match convex_hull(&points, HullOpts { limits: MeshLimits::SHIPPED, alloc: heap(), scratch: heap() }) {
             Err(HullError::Degenerate { .. }) => Ok(()),
-            other => Err(Broken::Oracle(MeshBroken::HullWrong { why: format!("flat input gave {:?}", other.map(|h| h.points.len())) })),
+            Ok(h) => Err(Broken::Oracle(MeshBroken::HullWrong {
+                why: format!("flat input gave {:?}", Ok::<_, HullError>(h.points.len())),
+            })),
+            Err(
+                err @ (HullError::TooFewPoints { .. }
+                | HullError::TooManyPoints { .. }
+                | HullError::NonFinite { .. }
+                | HullError::TooManyVertices { .. }
+                | HullError::TooManyFaces
+                | HullError::Numerical { .. }
+                | HullError::Alloc(_)),
+            ) => Err(Broken::Oracle(MeshBroken::HullWrong {
+                why: format!("flat input gave {:?}", Err::<usize, _>(err)),
+            })),
         }
     });
 }
