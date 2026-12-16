@@ -735,15 +735,21 @@ pub fn reach_all<'n>(r: &mut Records<'_, 'n>, prepared: &Prepares<'n>, starts: V
                 continue;
             }
         };
-        let scope = body.scope(&spell);
-        // Each async block's state recipe is made with the check (coroutine_recipes.rs).
-        let done = expand_res.and_then(|()| check_body(r, &body, &scope)).and_then(|c| {
+        let done = expand_res.and_then(|()| check_body(r, &body, &body.scope(&spell)));
+        let done = done.and_then(|mut c| {
+            if !tc::project_owned(&mut body.typeck, tc::PTys::EMPTY, &mut c, alloc)
+                .map_err(|error| CheckFail::Check { owner: body.owner, error })?
+            {
+                return Ok(None);
+            }
             super::coroutine_recipes::recipes_of(r, &body, &c, &mut census.recipes, alloc)
                 .map_err(|error| CheckFail::Check { owner: body.owner, error })?;
-            Ok(c)
+            Ok(Some(c))
         });
+        let scope = body.scope(&spell);
         let checked = match done {
-            Ok(mut c) => {
+            Ok(None) => None,
+            Ok(Some(mut c)) => {
                 queue_targets(r, &scope, body.owner, &mut c, &mut queue);
                 census.fns.push((k, Reached::Checked));
                 needs.read(r, body.owner, Some(&body), &c, &mut queue, &mut census.fns);

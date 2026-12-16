@@ -12,7 +12,7 @@ mod drops;
 pub(super) fn compare_machine<'a>(
     view: &BodyView<'_>, checked: &blaze_typeck::Checked<'_>, sig: &FnSig<'_>, adts: &dyn Adts, alloc: Alloc<'a>,
 ) -> (blaze_lir::Func<Alloc<'a>>, blaze_lir::coroutine_machine::MachineShape) {
-    use crate::body_lower::{ContractAssumeMode, LowerEntry, lower_checked_direct};
+    use crate::body_lower::{LowerEntry, lower_checked_direct};
     let mut ground = PortableTys::new_in(alloc);
     let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
     reset();
@@ -21,8 +21,9 @@ pub(super) fn compare_machine<'a>(
     let mut owned_ground = PortableTys::new_in(alloc);
     let mut subst = Subst { args: &[], ground: &mut owned_ground, scratch: alloc };
     reset();
-    let air = lower_checked_direct(view, checked, sig, &mut subst, adts, alloc,
-        LowerEntry::Owned { source_entry: true }, ContractAssumeMode::VerifiedOnly, false).unwrap();
+    let exec = crate::exec_body(view, checked, alloc).expect("runtime machine");
+    let air = lower_checked_direct(&exec, sig, &mut subst, adts, alloc,
+        LowerEntry::Owned { source_entry: true }).unwrap();
     let mut air = guard(air, alloc);
     let plan = with alloc = alloc { crate::machine_lower::prepare(&mut air.0, &mut subst, adts, 2, alloc).unwrap() };
     let (air, _) = blaze_own::LinearGuard::dismiss(air);
@@ -95,7 +96,8 @@ pub(super) fn compare_outline(
     assert_direct();
     let mut subst = Subst { args: &[], ground: &mut owned, scratch };
     reset();
-    let air = crate::mono_outline::lower_region(body, checked, sig, target, &mut subst, adts, Global)
+    let exec = crate::exec_body(body, checked, scratch).expect("runtime outline");
+    let air = crate::mono_outline::lower_region(&exec, sig, target, &mut subst, adts, Global)
         .expect("outline with empty substitution");
     let air = guard(air.into_owned(scratch).expect("canonical outline"), scratch);
     assert_eq!(air.0.owner, body.owner);
@@ -153,6 +155,161 @@ fn assert_directories<A: core::alloc::Allocator, L>(
     assert_eq!(&*direct.statics, &*reference.statics);
     assert_eq!(direct.statics.thread_locals(), reference.statics.thread_locals());
     assert_eq!(direct.vtables.as_slice(), reference.vtables.as_slice());
+}
+
+#[test]
+fn verification_only_owners_have_no_executable_body() {
+    use blaze_typeck::FnMode;
+    for mode in [FnMode::Spec, FnMode::Proof] {
+        let mut world = TestWorld::new();
+        world.func(MAIN.0, "logical", &[], UNIT);
+        world.fns.0[0].fn_mode = mode;
+        let mut body = BodyBuf::new();
+        let root = body.block(&[], None);
+        let mut view = body.view(MAIN, root);
+        view.fn_mode = mode;
+        let checked = check_source(&world, &view);
+        with alloc = blaze_own::testing::heap().alloc() {
+            assert!(blaze_typeck::project_exec(&view, &checked).unwrap().is_none());
+        }
+    }
+}
+
+#[test]
+fn stale_checked_calls_cannot_reach_verification_functions() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut world = TestWorld::new();
+    world.func(MAIN.0, "main", &[], UNIT);
+    world.func(2, "callee", &[], UNIT);
+    let mut body = BodyBuf::new();
+    let call = body.call("callee", &[]);
+    let view = body.view(MAIN, call);
+    let checked = check_source(&world, &view);
+    for mode in [blaze_typeck::FnMode::Spec, blaze_typeck::FnMode::Proof] {
+        world.fns.0[1].fn_mode = mode;
+        let adts = TestAdts { world: &world, body: &body };
+        let sig = world.sig(MAIN).expect("caller signature");
+        let mut ground = PortableTys::new_in(alloc);
+        let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+        let result = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, alloc)
+            .map(|air| guard(air, alloc));
+        assert!(matches!(result, Err(crate::BuildError::Malformed {
+            what: "a verification signature reached code generation"
+        })));
+    }
+}
+
+#[test]
+fn erased_tail_is_a_unit_value_with_no_operands() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut world = TestWorld::new();
+    world.func(MAIN.0, "main", &[], UNIT);
+    for is_proof in [false, true] {
+        let mut body = BodyBuf::new();
+        let value = body.e(Expr::Lit(Lit::Bool(true)));
+        let tail = body.block(&[], Some(value));
+        let root = body.block(&[], Some(tail));
+        let mut view = body.view(MAIN, root);
+        let blocks = [tail];
+        if is_proof {
+            view.proof_blocks = &blocks;
+        } else {
+            view.ghost_blocks = &blocks;
+        }
+        let checked = check_source(&world, &view);
+        let exec = with alloc = alloc {
+            blaze_typeck::project_exec(&view, &checked).unwrap().expect("runtime owner")
+        };
+        let runtime = exec.body();
+        assert_eq!(runtime.exprs.len(), 2);
+        let Expr::Block { tail: Some(unit), .. } = runtime.exprs[runtime.root.ix()] else {
+            panic!("the enclosing runtime block lost its tail");
+        };
+        assert!(matches!(runtime.exprs[unit.ix()], Expr::Tuple { elems } if elems.len == 0));
+        let facts = exec.checked();
+        assert_eq!(facts.types.node(facts.expr_ty[unit.ix()]).unwrap(), UNIT);
+    }
+}
+
+#[test]
+fn only_runtime_locals_and_calls_reach_air() {
+    use blaze_typeck::{FnMode, typed_body::StmtKind};
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut world = TestWorld::new();
+    world.func(MAIN.0, "main", &[], I32);
+    let logical_ty = PNode::Uint(UintTy::U16);
+    world.func(2, "snapshot", &[], logical_ty);
+    world.fns.0[1].fn_mode = FnMode::Spec;
+    world.func(3, "lemma", &[], UNIT);
+    world.fns.0[2].fn_mode = FnMode::Proof;
+
+    let mut body = BodyBuf::new();
+    let predicate = body.e(Expr::Lit(Lit::Bool(true)));
+    let saved = body.bind("saved");
+    let init = body.call("snapshot", &[]);
+    let read = body.local(saved);
+    let closure = body.e(Expr::Closure {
+        params: List::EMPTY, param_tys: List::EMPTY, ret: None,
+        body: read, is_async: false, is_move: false,
+    });
+    let ghost_expr = body.block(&[], Some(closure));
+    let lemma = body.call("lemma", &[]);
+    let proof_expr = body.block(&[], Some(lemma));
+    // The runtime binding and literal move to lower IDs. Literal lookup must
+    // still use the source ID in TestAdts.
+    let live = body.bind("live");
+    let value = body.int(42, None);
+    let result = body.local(live);
+    let root = body.block(&[
+        Stmt::Let { pat: saved, ty: None, init: Some(init), else_: None },
+        Stmt::Expr { expr: ghost_expr, semi: true },
+        Stmt::Expr { expr: proof_expr, semi: true },
+        Stmt::Let { pat: live, ty: None, init: Some(value), else_: None },
+    ], Some(result));
+    let mut view = body.view(MAIN, root);
+    let predicates = [predicate];
+    let ghost_blocks = [ghost_expr];
+    let proof_blocks = [proof_expr];
+    view.requires = &predicates;
+    view.ghost_lets = &[StmtId(0)];
+    view.ghost_blocks = &ghost_blocks;
+    view.proof_blocks = &proof_blocks;
+    let checked = check_source(&world, &view);
+    assert_eq!(checked.callees.len(), 2);
+    assert_eq!(checked.closures.len(), 1);
+    assert_eq!(checked.captures.len(), 1);
+    assert!(checked.types.view().nodes().any(|ty| *ty == logical_ty));
+    let exec = with alloc = alloc {
+        blaze_typeck::project_exec(&view, &checked).unwrap().expect("runtime owner")
+    };
+    let runtime = exec.body();
+    let facts = exec.checked();
+    assert!(runtime.requires.is_empty() && runtime.ghost_lets.is_empty());
+    assert!(runtime.ghost_blocks.is_empty() && runtime.proof_blocks.is_empty());
+    assert_eq!(runtime.pats.len(), 1);
+    assert_eq!(runtime.source_pat(PatId(0)), live);
+    assert_eq!(runtime.source_expr(exec.expr(value).unwrap()), value);
+    assert_eq!(exec.expr(init), None);
+    assert_eq!(exec.expr(lemma), None);
+    assert_eq!(facts.local_ty.len(), 1);
+    assert_eq!(facts.expr_ty.len(), runtime.exprs.len());
+    assert!(facts.callees.is_empty() && facts.closures.is_empty());
+    assert!(facts.captures.is_empty() && facts.capture_places.is_empty() && facts.capture_projs.is_empty());
+    assert!(!facts.types.view().nodes().any(|ty| *ty == logical_ty));
+
+    let sig = world.sig(MAIN).unwrap();
+    let adts = TestAdts { world: &world, body: &body };
+    let mut ground = PortableTys::new_in(alloc);
+    let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
+    let air = crate::lower_checked_to_air(&view, &checked, &sig, &mut subst, &adts, Global).unwrap();
+    let erased = blaze_own::Erased::new(Global);
+    let air = guard(air, erased.handle());
+    let columns = air.0.body.verify().unwrap().view();
+    assert!(columns.callees.is_empty());
+    assert!(!columns.statements.iter().any(|stmt| matches!(stmt.kind,
+        StmtKind::Assume(_) | StmtKind::CallPoly { .. } | StmtKind::MakeClosure { .. })));
+    let stage = crate::build_air_stage_b(&air.0, &mut subst, &adts, None, alloc, Global).unwrap();
+    assert_eq!(one(&crate::finish_build(stage, Global), &[]), 42);
 }
 
 #[test]

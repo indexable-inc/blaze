@@ -234,19 +234,23 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let site = self.new_coerce_many(output)?;
         self.ret_sites.push(site);
         self.async_sites.push(self.body.coroutine.is_some() && !async_root);
-        let bool_ = self.common.bool_;
         let ensures = self.body.ensures;
         for &ens in ensures.iter().rev() {
-            self.push_expr(ens, Expectation::HasType(bool_), Then::Coerce { to: bool_, two_phase: false })?;
+            self.push_clause(ens, true)?;
         }
         if let Some(ret_pat) = self.body.ensures_ret {
-            self.push_pat(ret_pat, output, 0)?;
+            let result = self.logical_type(output)?;
+            self.mode = blaze_zir::FnMode::Spec;
+            self.push_pat(ret_pat, result, 0)?;
+            self.mode = self.body.fn_mode;
         }
         let root = self.body.root;
         self.push_expr(root, Expectation::HasType(output), Then::CoerceMany(site))?;
-        let requires = self.body.requires;
-        for &req in requires.iter().rev() {
-            self.push_expr(req, Expectation::HasType(bool_), Then::Coerce { to: bool_, two_phase: false })?;
+        for &measure in self.body.decreases.iter().rev() {
+            self.push_clause(measure, false)?;
+        }
+        for &predicate in self.body.requires.iter().chain(self.body.recommends.iter()).rev() {
+            self.push_clause(predicate, true)?;
         }
         let params = self.body.params;
         for (i, &p) in params.iter().enumerate() {
@@ -267,6 +271,26 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             self.push_pat(p, t, 0)?;
         }
         Ok(output)
+    }
+
+    /// Check after numeric fallback so an unsuffixed literal is an integer measure.
+    pub(crate) fn check_decreases(&mut self) -> Result<(), Stop> {
+        for &e in self.body.decreases {
+            let ty = self.ty.resolve(self.expr_ty[e.ix()])?;
+            let view = self.ty.view(ty);
+            let valid = if let TyView::Tuple(parts) = view {
+                let len = self.ty.list_len(parts);
+                len != 0 && (0..len).all(|i| {
+                    matches!(self.ty.view(self.ty.list_get(parts, i)), TyView::Int(_) | TyView::Uint(_))
+                })
+            } else {
+                matches!(view, TyView::Int(_) | TyView::Uint(_) | TyView::Error)
+            };
+            if !valid {
+                self.diag(DiagCode::InvalidDecreases, At::Expr(e), About::found(ty));
+            }
+        }
+        Ok(())
     }
 
     /// `check_fn`'s end: the return site's type must be the declared output, `!` excepted.

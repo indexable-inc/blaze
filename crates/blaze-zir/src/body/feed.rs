@@ -224,7 +224,8 @@ fn run_events<'s>(
                 if request.fragment == blaze_expand::Fragment::Expr && out.non_local {
                     strip_trailing_expr_semis(&mut out.words.parser, &mut ranges);
                 }
-                let tokens = parser::Tokens::new(&out.words.parser.words, true);
+                let tokens = parser::Tokens::new(&out.words.parser.words, true)
+                    .with_verification(m.verification());
                 let output = request.fragment.entry().parse(tokens);
                 with alloc = scratch {
                     levels.reserve(1);
@@ -506,7 +507,8 @@ impl<'z> ZirFeed<'z, '_> {
                         words
                     };
                     let input = Tokens::new(&words, true)
-                        .with_extensions(self.zir.extensions);
+                        .with_extensions(self.zir.extensions)
+                        .with_verification(m.verification());
                     let output = Reparser::for_node(kind, None, None).expect("a deferred block has a parser").parse(input);
                     self.replay = Some(Replay::Lazy { output, at: 0, tokens: Toks::Zir(tokens) });
                 }
@@ -661,6 +663,9 @@ impl<'z> ZirView<'z> {
             parser::Edition::Edition2024 => super::Edition::E2024,
         };
         let mut m = Machine::new(text, mode, edition, cfg, values, alloc);
+        // The item slice has lost the file's leading attributes. Replay the
+        // same grammar that produced the slab, including in nested expansions.
+        m.out.head[super::view::head::VERIFICATION] = u32::from(self.verification.is_enabled());
         if let Some(origins) = origins {
             let range = self.item_source_range(item).expect("item indexes the ZIR directory");
             m.mark_item_words(super::mark_site::marks_in(origins, range.start, range.end));

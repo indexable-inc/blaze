@@ -437,6 +437,9 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         use crate::run::RunError;
         let body = self.with_inline_for_spellings(|program| program.check_one_key_by(key, typer))
             .map_err(|e| RunError::Front2(Front2Refusal::Lazy(e)))?;
+        if body.is_none() && self.store.fns.get(&key).is_some_and(|h| h.qualifiers.fn_mode() != tc::FnMode::Exec) {
+            return Ok(None);
+        }
         let callees = body.as_ref().map_or(core::slice::from_ref(&key), |(_, _, keys)| keys.as_slice());
         for &callee in callees {
             self.bind_internal(key, callee).map_err(RunError::Front2)?;
@@ -484,19 +487,8 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         }
     }
 
-    fn c_variadic(&self, key: ItemKey) -> Option<u32> {
-        let blaze_build::FnSigMeta { c_variadic, legacy_const_generics: _ } =
-            self.store.fns.get(&key)?.sig_meta();
-        c_variadic
-    }
-
-    fn legacy_const_generics(&self, key: ItemKey) -> &[u32] {
-        let blaze_build::FnSigMeta { c_variadic: _, legacy_const_generics } = self
-            .store
-            .fns
-            .get(&key)
-            .map_or(blaze_build::FnSigMeta::default(), |head| head.sig_meta());
-        legacy_const_generics
+    fn fn_sig_meta(&self, key: ItemKey) -> blaze_build::FnSigMeta<'_> {
+        self.store.fns.get(&key).map_or(blaze_build::FnSigMeta::default(), |head| head.sig_meta())
     }
 
     /// The entry's row once `check_one` made it.
@@ -829,11 +821,14 @@ impl<'n, S: PositionSource<'n>> FrontEnd for LazyProgram<'n, S> {
         self.rows.cols.intrinsics()[*self.rows.by_key.get().0.get(&key)? as usize]
     }
 
-    /// As `Front2Program::code_of`, its text over the source.
+    fn verification_enabled(&self, key: ItemKey) -> Option<parser::VerificationEnabled> {
+        crate::front2::consts::item_verification(self.front.names, key)
+    }
+
     fn code_of(&self, i: usize) -> ContentId {
         let owner = self.rows.cols.keys()[i];
         let text = self.item_text(i);
-        crate::front2::consts::item_code_id(owner, text)
+        crate::front2::consts::item_code_id(self.front.names, owner, text)
     }
 
     fn item_text(&self, i: usize) -> Option<&str> {

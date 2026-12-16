@@ -153,6 +153,8 @@ pub enum Mode {
 
 /// A signature's flags, in the head's `FLAGS` word.
 pub mod sig {
+    use crate::FnMode;
+
     pub const CONST: u32 = 1;
     pub const ASYNC: u32 = 1 << 1;
     pub const UNSAFE: u32 = 1 << 2;
@@ -178,6 +180,21 @@ pub mod sig {
     pub const PURE: u32 = 1 << 15;
     /// Contextual `comptime fn ...` qualifier.
     pub const COMPTIME: u32 = 1 << 16;
+    pub const FN_MODE_SHIFT: u32 = 17;
+    pub const FN_MODE_MASK: u32 = 3 << FN_MODE_SHIFT;
+
+    pub const fn with_fn_mode(flags: u32, mode: FnMode) -> u32 {
+        (flags & !FN_MODE_MASK) | ((mode as u32) << FN_MODE_SHIFT)
+    }
+
+    pub const fn fn_mode(flags: u32) -> FnMode {
+        match (flags & FN_MODE_MASK) >> FN_MODE_SHIFT {
+            0 => FnMode::Exec,
+            1 => FnMode::Proof,
+            2 => FnMode::Spec,
+            _ => panic!("invalid function mode in ZIR signature"),
+        }
+    }
 }
 
 // Frame flags.
@@ -281,6 +298,8 @@ pub(crate) enum V {
     SpecRequires,
     /// `ensures(...)` expression list in `ids`: `id` is start, `node.a` is len.
     SpecEnsures,
+    SpecDecreases,
+    SpecRecommends,
     /// `using {}`: explicitly empty capability clause on a function signature.
     EmptyUsing,
     /// ZirBody effect row (`RowIdx` of `ROW_EFFECT_ROW`).
@@ -653,6 +672,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         };
         out.head[head::EDITION] = u32::from(edition.byte());
         out.head[head::FLAGS] = 0;
+        out.head[head::VERIFICATION] = u32::from(super::verification(text, cfg).is_enabled());
         out.head[head::CFG_OUT] = 0;
         out.head[head::ITEM_LEN] = idx(text.len());
         for word in [head::GENERICS, head::WHERE, head::ATTRS, head::PARAMS, head::FIELDS, head::BOUNDS, head::ITEMS] {
@@ -1410,6 +1430,10 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         }
     }
 
+    pub(crate) fn verification(&self) -> parser::VerificationEnabled {
+        parser::VerificationEnabled::from_bool(self.out.head[head::VERIFICATION] == 1)
+    }
+
     fn on_token(&mut self, kind: SyntaxKind, range: Range) {
         let depth = self.buffers.0.frames.len();
         let mode = self.mode;
@@ -1923,25 +1947,28 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 }
             }
             SPEC_CLAUSE => {
-                let is_requires = self.has_tok(f, REQUIRES_KW);
-                let is_ensures = self.has_tok(f, ENSURES_KW);
-                let is_where = self.has_tok(f, WHERE_KW);
-                if is_where {
+                if self.has_tok(f, WHERE_KW) {
                     let pred_range = self.kid(f, 0, |v| matches!(v, V::Skipped(_))).map_or(r, |v| v.range);
                     self.done(f);
                     let row = self.put_row(RefinementPred { pred: BodyRange::building(pred_range) }.encode(), pred_range);
                     self.push(V::RefinementPred, row.0, pred_range);
                 } else {
-                    let exprs = if self.mode == Mode::Body && (is_requires || is_ensures) {
-                        Some(self.put_ids(f, V::Expr))
+                    let kind = if self.has_tok(f, REQUIRES_KW) {
+                        Some(V::SpecRequires)
+                    } else if self.has_tok(f, ENSURES_KW) {
+                        Some(V::SpecEnsures)
+                    } else if self.has_tok(f, DECREASES_KW) {
+                        Some(V::SpecDecreases)
+                    } else if self.has_tok(f, RECOMMENDS_KW) {
+                        Some(V::SpecRecommends)
                     } else {
                         None
                     };
+                    let clause = kind.filter(|_| self.mode == Mode::Body).map(|k| (k, self.put_ids(f, V::Expr)));
                     self.done(f);
-                    if let Some(l) = exprs.filter(|l| l.len > 0) {
+                    if let Some((kind, l)) = clause {
                         let mut node = Node::of(0);
                         node.a = l.len;
-                        let kind = if is_requires { V::SpecRequires } else { V::SpecEnsures };
                         with alloc = self.scratch { self.vals.0.push(Val { v: kind, id: l.start, node, range: r }) };
                     }
                 }
@@ -2601,13 +2628,15 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 // `super let` (parser grammar/expressions.rs `let_stmt` eats the `super` as a
                 // token of this node): kept as a bit of the row (super_let.rs).
                 let is_super = self.has_tok(f, SUPER_KW);
+                let is_ghost = self.has_tok(f, GHOST_KW);
                 self.done(f);
                 let pat = pat.unwrap_or_else(|| self.put_pat(Pat::Missing, r));
                 let s = self.put_stmt(Stmt::Let { pat, ty, init, else_ });
                 if is_super {
-                    if let Some(row) = self.out.buffers.0.stmts.get_mut(s.0 as usize) {
-                        row.flags |= crate::body::super_let::LET_SUPER;
-                    }
+                    self.out.buffers.0.stmts[s.0 as usize].flags |= crate::body::super_let::LET_SUPER;
+                }
+                if is_ghost {
+                    self.out.buffers.0.stmts[s.0 as usize].flags |= crate::body::super_let::LET_GHOST;
                 }
                 self.activate(f.pending);
                 self.push(V::Stmt, s.0, r);
@@ -4409,6 +4438,8 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
 
     fn block(&mut self, f: &Frame, r: Range) {
         let list = self.first(f, V::StmtList);
+        let is_ghost = self.has_tok(f, GHOST_KW);
+        let is_proof = self.has_tok(f, PROOF_KW);
         self.done(f);
         let Some(list) = list else {
             let e = self.put_expr(Expr::Missing, r);
@@ -4440,7 +4471,11 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             self.push(V::Expr, e.0, r);
             return;
         }
-        let kind = if f.flags & F_UNSAFE != 0 {
+        let kind = if is_ghost {
+            BlockKind::Ghost
+        } else if is_proof {
+            BlockKind::Proof
+        } else if f.flags & F_UNSAFE != 0 {
             BlockKind::Unsafe
         } else if f.flags & F_CONST != 0 {
             BlockKind::Const
@@ -4595,6 +4630,16 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
         names.iter().copied().find(|it| *it == name)
     }
 
+    fn fn_mode(&self, f: &Frame) -> FnMode {
+        if self.has_tok(f, SPEC_KW) {
+            FnMode::Spec
+        } else if self.has_tok(f, PROOF_KW) {
+            FnMode::Proof
+        } else {
+            FnMode::Exec
+        }
+    }
+
     fn signature_root(&mut self, f: &Frame) {
         with alloc = self.scratch { self.signature_root_in(f) }
     }
@@ -4687,6 +4732,9 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
             self.out.head[head::FN_TEXT_PREFIX] = block.start;
         }
         let mut flags = root.flags;
+        if f.kind == FN {
+            flags = sig::with_fn_mode(flags, self.fn_mode(f));
+        }
         if root.abi.is_some() {
             flags |= sig::EXTERN;
         }
@@ -4850,26 +4898,20 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 let body = self.first(f, V::Expr);
                 let ret = self.first(f, V::Ret).map_or(NONE, |v| v.id);
                 let ret_pat = self.first(f, V::RetPat).map_or(NONE, |v| v.id);
-                let mut req_ids = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<u32>| with alloc = alloc { v.free() });
-                let mut ens_ids = LinearGuard::new(cap::Vec::new(), move |v: cap::Vec<u32>| with alloc = alloc { v.free() });
-                for i in f.base as usize..self.vals.0.len() {
-                    let v = self.vals.0[i];
-                    if v.v == V::SpecRequires {
-                        let start = v.id as usize;
-                        let end = start + v.node.a as usize;
-                        if let Some(sl) = self.out.buffers.0.ids.get(start..end) {
-                            req_ids.extend_from_slice(sl);
-                        }
-                    } else if v.v == V::SpecEnsures {
-                        let start = v.id as usize;
-                        let end = start + v.node.a as usize;
-                        if let Some(sl) = self.out.buffers.0.ids.get(start..end) {
-                            ens_ids.extend_from_slice(sl);
-                        }
+                // Each clause occurs once (grammar/verify.rs). Its ids are already contiguous.
+                for (kind, word) in [
+                    (V::SpecRequires, head::REQUIRES),
+                    (V::SpecEnsures, head::ENSURES),
+                    (V::SpecDecreases, head::DECREASES),
+                    (V::SpecRecommends, head::RECOMMENDS),
+                ] {
+                    if let Some(v) = self.first(f, kind) {
+                        self.out.head[word] = v.id;
+                        self.out.head[word + 1] = v.node.a;
                     }
                 }
+                let mut body_flags = sig::with_fn_mode(0, self.fn_mode(f));
                 self.done(f);
-                let mut body_flags = 0u32;
                 if f.flags & F_ASYNC != 0 {
                     body_flags |= sig::ASYNC;
                     self.out.head[head::TY] = ret;
@@ -4880,19 +4922,7 @@ impl<'t, 'c, 'a, 's> Machine<'t, 'c, 'a, 's> {
                 if f.flags & F_COMPTIME != 0 {
                     body_flags |= sig::COMPTIME;
                 }
-                if body_flags != 0 {
-                    self.out.head[head::FLAGS] = body_flags;
-                }
-                if !req_ids.is_empty() {
-                    let l = self.put_ids_of(&req_ids);
-                    self.out.head[head::REQUIRES] = l.start;
-                    self.out.head[head::REQUIRES + 1] = l.len;
-                }
-                if !ens_ids.is_empty() {
-                    let l = self.put_ids_of(&ens_ids);
-                    self.out.head[head::ENSURES] = l.start;
-                    self.out.head[head::ENSURES + 1] = l.len;
-                }
+                self.out.head[head::FLAGS] = body_flags;
                 let ensures_ret = if f.aux != NONE { f.aux } else { ret_pat };
                 self.out.head[head::ENSURES_RET] = ensures_ret;
                 let Some(body) = body else { return };
@@ -4962,4 +4992,74 @@ fn parse_regex_lit_range(text: &str, tok_range: Range) -> Option<(Range, u8)> {
     let start = tok_range.start.checked_add(u32::try_from(open_end).ok()?)?;
     let end = tok_range.start.checked_add(u32::try_from(close_start).ok()?)?;
     Some((Range::new(start, end), hashes))
+}
+
+#[cfg(test)]
+mod verification_tests {
+    use super::{BlockKind, Cfg, CfgAnswer, Edition, Expr, ExprId, FnMode, StmtId, sig};
+    use crate::body::{NoModule, lower_body, lower_signature, super_let::ghost_lets};
+
+    struct Verify;
+
+    impl Cfg for Verify {
+        fn atom(&mut self, _: &str, _: Option<&str>) -> CfgAnswer {
+            CfgAnswer::Yes
+        }
+
+        fn verification_enabled(&self) -> parser::VerificationEnabled {
+            parser::VerificationEnabled::Enabled
+        }
+    }
+
+    #[test]
+    fn modes_agree_between_signature_and_body() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let other = sig::COMPTIME | sig::CONST | sig::PURE | sig::HAS_BODY;
+        for (src, mode, bits) in [
+            ("fn f() {}", FnMode::Exec, 0u32),
+            ("proof fn f() {}", FnMode::Proof, 1 << 17),
+            ("spec fn f() {}", FnMode::Spec, 2 << 17),
+        ] {
+            let flags = sig::with_fn_mode(other | sig::FN_MODE_MASK, mode);
+            assert_eq!(flags, other | bits);
+            assert_eq!(sig::fn_mode(flags), mode);
+            let signature = lower_signature(src, Edition::E2024, &mut Verify, alloc).expect("signature");
+            let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).expect("body");
+            assert_eq!(signature.view().fn_mode(), mode);
+            assert_eq!(body.view().fn_mode(), mode);
+        }
+    }
+
+    #[test]
+    fn clauses_and_erased_syntax_survive_lowering() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let src = "fn f(x: u32) requires true recommends true, false ensures true decreases x, 0 {
+            ghost let y = x;
+            let z = x;
+            ghost { y }
+            proof { }
+        }";
+        let body = lower_body(src, Edition::E2024, &mut Verify, &mut NoModule, alloc).expect("body");
+        let v = body.view();
+        assert!(v.verification().is_enabled());
+        assert!(v.diags.is_empty(), "{:?}", v.diags);
+        assert!(v.unhandled.is_empty(), "{:?}", v.unhandled);
+        assert_eq!(v.requires().expect("requires").len(), 1);
+        assert_eq!(v.ensures().expect("ensures").len(), 1);
+        let recommendations = v.recommends().expect("recommends");
+        let measures = v.decreases().expect("decreases");
+        assert_eq!(recommendations.len(), 2);
+        assert_eq!(measures.len(), 2);
+        assert_ne!(recommendations, measures);
+        for expected in [BlockKind::Ghost, BlockKind::Proof] {
+            assert!((0..v.exprs.len()).any(|i| {
+                matches!(v.expr(ExprId(i as u32)), Ok(Expr::Block { kind, .. }) if kind == expected)
+            }));
+        }
+        with alloc = alloc {
+            let lets = ghost_lets(&v);
+            assert_eq!(&lets[..], &[StmtId(0)]);
+            lets.free();
+        }
+    }
 }

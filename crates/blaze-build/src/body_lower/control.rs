@@ -1270,11 +1270,11 @@ using alloc: Alloc<'a> {
         let bits = match lit {
             Lit::Bool(value) => u128::from(value),
             Lit::Char | Lit::Int(_) => {
-                let value = self.adts.int_pat(owner, pat).ok_or(missing)?;
+                let value = self.adts.int_pat(owner, self.body.source_pat(pat)).ok_or(missing)?;
                 if neg { value.wrapping_neg() } else { value }
             }
             Lit::Float(_) => {
-                let value = self.adts.float_pat(owner, pat).ok_or(missing)?;
+                let value = self.adts.float_pat(owner, self.body.source_pat(pat)).ok_or(missing)?;
                 let sign = match self.node(ty)? {
                     PNode::Float(blaze_typeck::FloatTy::F16) => 15,
                     PNode::Float(blaze_typeck::FloatTy::F32) => 31,
@@ -1340,7 +1340,7 @@ using alloc: Alloc<'a> {
         &mut self, pat: PatId, mut source: PlaceId, lit: Lit, fail: Block, expr: ExprId,
     ) -> Result<(), BuildError> using alloc: Alloc<'a> {
         let adts = self.adts;
-        let bytes = adts.str_pat(self.body.owner, pat).ok_or(BuildError::NoPatValue { pat })?;
+        let bytes = adts.str_pat(self.body.owner, self.body.source_pat(pat)).ok_or(BuildError::NoPatValue { pat })?;
         let ty = self.air.0.places[source.index()].ty;
         let ty = if let Some(inner) = self.pattern_pointee(ty)? {
             let inner = self.air_type(inner)?;

@@ -284,11 +284,23 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
         self.records.has_feature(krate, name)
     }
 
-    fn blaze_extensions(self, krate: usize) -> parser::Extensions {
+    fn blaze_syntax(self, krate: usize) -> (parser::Extensions, parser::VerificationEnabled) {
+        let syntax = self.records.blaze_syntax(krate);
         if let Some(prefix) = self.prefix(krate) {
             self.cell(NameCell::Extensions { krate: prefix });
+            self.root(krate);
+            // An explicit edition and all individual extensions have the same
+            // Extensions cell. Without a manifest edition or a root feature, only
+            // the written attribute distinguishes their verification gates. Track
+            // both sides of that transition without reading the entire Items section.
+            if syntax.0 == parser::Extensions::ALL_BLAZE
+                && self.records.blaze_edition(krate).is_none()
+                && self.records.has_feature(krate, "blaze_verify") != Some(true)
+            {
+                self.reads.read(TableRead::File { krate: prefix, file: 0 });
+            }
         }
-        self.records.blaze_extensions(krate)
+        syntax
     }
 
     fn blaze_edition(self, krate: usize) -> Option<edition::BlazeEdition> {

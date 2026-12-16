@@ -18,7 +18,11 @@ fn subst_has_symbolic_param(tys: PTys<'_>, args: &[PTy]) -> bool {
 }
 
 impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
-    pub(super) fn plan_outlines(&mut self, sig: &FnSig<'_>) -> Result<(), BuildError> {
+    pub(super) fn plan_outlines(
+        &mut self,
+        exec: &blaze_typeck::CheckedExecBody<'_>,
+        sig: &FnSig<'_>,
+    ) -> Result<(), BuildError> {
         if self.subst.args.is_empty()
             || subst_has_symbolic_param(self.subst.ground.view(), self.subst.args)
             || !outline_available(self.body, self.checked, sig)
@@ -43,8 +47,7 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         let count = u32::try_from(self.subst.args.len())
             .map_err(|_| malformed("outline owner generic arguments past u32"))?;
         self.outline_plan = plan_mono_outlines(
-            self.body,
-            self.checked,
+            exec,
             sig,
             &OutlineOpts::for_generic(count),
             self.backing,

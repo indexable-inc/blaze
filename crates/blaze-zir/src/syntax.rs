@@ -1,96 +1,119 @@
 //! Source syntax and stable token-place queries shared by ZIR and its consumers.
 
 use blaze_surface::Edition;
-use parser::{Extensions, SyntaxKind};
+use parser::{Extensions, SyntaxKind, VerificationEnabled};
 
 /// Scans leading inner attributes (`#![blaze::uniq]`, `#![blaze::records]`,
 /// `#![blaze::error_unions]`, `#![blaze::compute]`, `#![blaze::numeric]`,
 /// `#![blaze::schedule]`, and `#![blaze::edition = "2027"]`) at the top of `text` before the
 /// first item, returning the combined [`Extensions`] set with zero allocations.
 pub fn detect_blaze_extensions(text: &str) -> Extensions {
-    let mut rest = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    syntax_settings(text).0
+}
+
+/// Parse-wide verification syntax is independent of token-local extension bits.
+pub fn detect_verification_enabled(text: &str) -> VerificationEnabled {
+    syntax_settings(text).1
+}
+
+/// Read both file-level settings together for callers caching crate syntax.
+pub fn syntax_settings(text: &str) -> (Extensions, VerificationEnabled) {
+    use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
+
+    let mut verification = VerificationEnabled::Disabled;
     let mut ext = Extensions::NONE;
-    loop {
-        // Skip whitespace and comments (`//...`, nested `/*...*/`) using slice prefix stripping
-        // (no manual byte indices or hardcoded token lengths).
-        loop {
-            rest = rest.trim_ascii_start();
-            if let Some(after) = rest.strip_prefix("//") {
-                rest = match after.split_once('\n') {
-                    Some((_, tail)) => tail,
-                    None => "",
-                };
-            } else if let Some(mut after) = rest.strip_prefix("/*") {
-                let mut depth = 1usize;
-                while depth > 0 && !after.is_empty() {
-                    if let Some(tail) = after.strip_prefix("/*") {
-                        depth += 1;
-                        after = tail;
-                    } else if let Some(tail) = after.strip_prefix("*/") {
-                        depth -= 1;
-                        after = tail;
-                    } else {
-                        let step = after.chars().next().map_or(1, char::len_utf8);
-                        after = after.get(step..).unwrap_or("");
-                    }
-                }
-                rest = after;
-            } else {
-                break;
+    let mut source = text.strip_prefix('\u{FEFF}').unwrap_or(text);
+    // The usual item slice starts directly with a declaration.
+    if !matches!(source.trim_start().as_bytes().first(), Some(b'#' | b'/' | b'-')) {
+        return (ext, verification);
+    }
+    // A script's shebang is absent when the first non-trivia token after #! is [.
+    if let Some(tail) = source.strip_prefix("#!") {
+        if !tail.starts_with('[') {
+            let first = tokenize(tail, FrontmatterAllowed::No, Cpu::BASELINE).find(|t| !matches!(
+                t.kind, TokenKind::Whitespace | TokenKind::LineComment { doc_style: None }
+                    | TokenKind::BlockComment { doc_style: None, .. }
+            ));
+            if !first.is_some_and(|t| t.kind == TokenKind::OpenBracket) {
+                source = tail.split_once('\n').map_or("", |(_, rest)| rest);
             }
         }
-        // Only leading `#![...]` inner attributes can enable crate/file extensions.
-        let Some(after) = rest.strip_prefix("#![") else {
-            break;
-        };
+    }
+
+    // Brackets inside strings and commas inside comments do not delimit attributes
+    // or features. Read just the leading tokens, without materializing a token list.
+    let mut offset = 0usize;
+    let mut words = tokenize(source, FrontmatterAllowed::Yes, Cpu::BASELINE).filter_map(|token| {
+        let start = offset;
+        offset += token.len as usize;
+        if matches!(token.kind, TokenKind::Whitespace | TokenKind::Frontmatter { .. }
+            | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. })
+        {
+            None
+        } else {
+            Some(&source[start..offset])
+        }
+    });
+    while words.next() == Some("#") && words.next() == Some("!") && words.next() == Some("[") {
         let mut depth = 1usize;
-        let mut inner_len = None;
-        for (idx, ch) in after.char_indices() {
-            match ch {
-                '[' => depth += 1,
-                ']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        inner_len = Some(idx);
+        let mut attr = words.by_ref().take_while(|word| {
+            if *word == "[" {
+                depth += 1;
+            } else if *word == "]" {
+                depth -= 1;
+            }
+            depth != 0
+        }).fuse();
+        let mut enable = false;
+        let mut extension = Extensions::NONE;
+        if let Some(name) = attr.next() {
+            if name == "feature" && attr.next() == Some("(") {
+                let mut found = false;
+                while let Some(feature) = attr.next() {
+                    if feature == ")" {
+                        enable = found && attr.next().is_none();
+                        break;
+                    }
+                    found |= feature == "blaze_verify";
+                    let sep = attr.next();
+                    if sep != Some(",") {
+                        enable = found && sep == Some(")") && attr.next().is_none();
                         break;
                     }
                 }
-                _ => {}
-            }
-        }
-        let Some(end) = inner_len else {
-            break;
-        };
-        if let Some(inner) = after.get(..end) {
-            let trimmed = inner.trim();
-            if let Some(after_colons) = trimmed.strip_prefix("blaze")
-                .and_then(|rest| rest.trim_start().strip_prefix("::"))
-            {
-                let rest_attr = after_colons.trim();
-                match rest_attr {
-                    "uniq" => ext = ext.with(Extensions::UNIQ),
-                    "records" => ext = ext.with(Extensions::RECORDS),
-                    "error_unions" => ext = ext.with(Extensions::ERROR_UNIONS),
-                    "compute" => ext = ext.with(Extensions::COMPUTE),
-                    "numeric" => ext = ext.with(Extensions::NUMERIC),
-                    "schedule" => ext = ext.with(Extensions::SCHEDULE),
-                    "enum_literals" => ext = ext.with(Extensions::ENUM_LITERALS),
-                    _ => {
-                        if let Some(ed) = rest_attr.strip_prefix("edition")
-                            .and_then(|rest| rest.trim_start().strip_prefix('='))
-                            .and_then(|rhs| rhs.trim().strip_prefix('"'))
-                            .and_then(|s| s.strip_suffix('"'))
-                            .and_then(parser::BlazeEdition::from_version)
-                        {
-                            ext = ext.with(ed.default_extensions());
-                        }
+            } else if name == "blaze" && attr.next() == Some(":") && attr.next() == Some(":") {
+                let setting = attr.next();
+                if setting == Some("edition") && attr.next() == Some("=") {
+                    if let Some(ed) = attr.next()
+                        .and_then(|rhs| rhs.strip_prefix('"'))
+                        .and_then(|s| s.strip_suffix('"'))
+                        .and_then(parser::BlazeEdition::from_version)
+                    {
+                        extension = ed.default_extensions();
+                        enable = true;
                     }
+                } else {
+                    extension = match setting {
+                        Some("uniq") => Extensions::UNIQ,
+                        Some("records") => Extensions::RECORDS,
+                        Some("error_unions") => Extensions::ERROR_UNIONS,
+                        Some("compute") => Extensions::COMPUTE,
+                        Some("numeric") => Extensions::NUMERIC,
+                        Some("schedule") => Extensions::SCHEDULE,
+                        Some("enum_literals") => Extensions::ENUM_LITERALS,
+                        Some(_) | None => Extensions::NONE,
+                    };
                 }
             }
         }
-        rest = after.get(end + ']'.len_utf8()..).unwrap_or("");
+        if attr.count() == 0 && depth == 0 {
+            ext = ext.with(extension);
+            if enable {
+                verification = VerificationEnabled::Enabled;
+            }
+        }
     }
-    ext
+    (ext, verification)
 }
 
 /// Where a range of an item's text is as its tokens count it (`parser::token_key::TokenPlace`):

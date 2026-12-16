@@ -156,10 +156,23 @@ pub enum CfgAnswer {
 pub trait Cfg {
     fn atom(&mut self, name: &str, value: Option<&str>) -> CfgAnswer;
 
+    /// Inherited from the enclosing crate when lowering an item slice.
+    fn verification_enabled(&self) -> parser::VerificationEnabled {
+        parser::VerificationEnabled::Disabled
+    }
+
     /// Whether `#![feature(cfg_version)]` is enabled at the crate root (RFC 2523).
     /// Defaults to `false`, enforcing the unstable feature gate unless the crate opts in.
     fn cfg_version_enabled(&self) -> bool {
         false
+    }
+}
+
+fn verification(text: &str, cfg: &dyn Cfg) -> parser::VerificationEnabled {
+    if cfg.verification_enabled().is_enabled() {
+        parser::VerificationEnabled::Enabled
+    } else {
+        crate::detect_verification_enabled(text)
     }
 }
 
@@ -245,8 +258,8 @@ pub fn lower_signature_in_context_with_scratch<'a, 's, 't>(
     let pe = parser_edition(edition);
     let lexed = parser::LexedStr::new_outline(pe, text);
     let (words, ranges) = with alloc = scratch { input_columns(&lexed, pe) };
-    let output = context.reparser().parse_outline(parser::Tokens::new(&words, true));
     let mut m = machine::Machine::new_with_scratch(text, Mode::Signature, edition, cfg, None, alloc, scratch);
+    let output = context.reparser().parse_outline(parser::Tokens::new(&words, true).with_verification(m.verification()));
     feed::feed_input(&mut m, &output, ranges, end);
     m.finish()
 }
@@ -316,8 +329,8 @@ pub fn lower_signature_in_context_with_extensions_and_scratch<'a, 's, 't>(
     let lexed = parser::LexedStr::new(pe, text);
     let mut input = lexed.to_input(pe);
     input.mark_extensions(0, extensions);
-    let output = context.reparser().parse_outline(input.tokens());
     let mut m = machine::Machine::new_with_scratch(text, Mode::Signature, edition, cfg, None, alloc, scratch);
+    let output = context.reparser().parse_outline(input.tokens().with_verification(m.verification()));
     feed::feed(&mut m, &lexed, &output, 0);
     m.finish()
 }
@@ -563,8 +576,8 @@ fn lower_body_text<'a, 't>(
     if !extensions.is_none() {
         input.mark_extensions(0, extensions);
     }
-    let output = context.reparser().parse(input.tokens());
     let mut m = machine::Machine::new(text, Mode::Body, edition, cfg, Some(values), alloc);
+    let output = context.reparser().parse(input.tokens().with_verification(m.verification()));
     if let Some(marks) = marks {
         m.mark_item(marks);
     }
@@ -632,8 +645,8 @@ pub fn lower_signature_words_in_context_with_scratch<'a, 's, 't>(
     alloc: Alloc<'a>,
     scratch: Alloc<'s>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
-    let output = context.reparser().parse_outline(parser::Tokens::new(words.words, false));
     let mut m = machine::Machine::new_with_scratch(text, Mode::Signature, edition, cfg, None, alloc, scratch);
+    let output = context.reparser().parse_outline(parser::Tokens::new(words.words, false).with_verification(m.verification()));
     feed::feed_words(&mut m, &output, words.ranges, None);
     m.finish()
 }
@@ -676,8 +689,8 @@ fn lower_body_from_words<'a, 't>(
     mut expand: Option<&mut dyn Expand>,
     alloc: Alloc<'a>,
 ) -> Result<ZirBody<'a, 't>, Need<'a>> {
-    let output = context.reparser().parse(parser::Tokens::new(words.words, false));
     let mut m = machine::Machine::new(text, Mode::Body, edition, cfg, Some(values), alloc);
+    let output = context.reparser().parse(parser::Tokens::new(words.words, false).with_verification(m.verification()));
     if let Some(marks) = marks {
         m.mark_item(marks);
     }
@@ -702,8 +715,8 @@ pub fn lower_anon_const<'a, 't>(
     let sub = range.of(text);
     let lexed = parser::LexedStr::new(pe, sub);
     let input = lexed.to_input(pe);
-    let output = parser::TopEntryPoint::Expr.parse(input.tokens());
     let mut m = machine::Machine::new(text, Mode::AnonConst, edition, cfg, Some(values), alloc);
+    let output = parser::TopEntryPoint::Expr.parse(input.tokens().with_verification(m.verification()));
     feed::feed(&mut m, &lexed, &output, range.start);
     m.finish()
 }
@@ -737,8 +750,8 @@ pub fn lower_anon_const_expanding_with_marks<'a, 't>(
     let pe = parser_edition(edition);
     let lexed = parser::LexedStr::new(pe, range.of(text));
     let input = lexed.to_input(pe);
-    let output = parser::TopEntryPoint::Expr.parse(input.tokens());
     let mut m = machine::Machine::new(text, Mode::AnonConst, edition, cfg, Some(values), alloc);
+    let output = parser::TopEntryPoint::Expr.parse(input.tokens().with_verification(m.verification()));
     if let Some(marks) = marks {
         m.mark_item(marks);
     }

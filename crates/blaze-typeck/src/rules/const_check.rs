@@ -76,6 +76,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             if steps > max_steps {
                 return Err(CheckError::Limit(Limit::Steps).into());
             }
+            if self.expr_mode(e) != blaze_zir::FnMode::Exec {
+                // Logical calls are erased even inside a runtime const context.
+                continue;
+            }
             let x = body.expr(e)?;
             let ctx = in_const || matches!(x, Expr::ConstBlock { .. });
             if ctx {

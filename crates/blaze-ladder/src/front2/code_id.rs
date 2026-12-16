@@ -961,7 +961,7 @@ mod tests {
                 blaze_own::Box::leak_static(blaze_own::Box::new_in(solved, alloc));
             let root = names.krate(0).tables.texts.values().find(|(row, _)| row.name == Some("root")).unwrap().0;
             let item = checker_of(root.key);
-            let symbol = item_code_id(item, Some(root.text));
+            let symbol = item_code_id(names, item, Some(root.text));
             let keys = Keys::new_in(alloc);
             let mut inputs = blaze_hash::HashMap::new_in(alloc);
             let mut code = |deps: &[blaze_typeck::ItemKey]| {

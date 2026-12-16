@@ -191,14 +191,15 @@ impl<A: Allocator> MonoOutlinePlan<A> {
 
 /// Lowers the independently callable body of a planned outline through Stage A.
 pub(crate) fn lower_region<A: Allocator + Copy>(
-    body: &BodyView<'_>,
-    checked: &Checked<'_>,
+    exec: &blaze_typeck::CheckedExecBody<'_>,
     sig: &FnSig<'_>,
     target: MonoOutlineTarget,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<crate::body_lower::DirectAirLowering<A>, BuildError> {
+    let body = &exec.body();
+    let checked = exec.checked();
     let malformed = |what| BuildError::Malformed { what };
     if !subst.args.is_empty() {
         return Err(malformed("an outlined helper with generic arguments"));
@@ -214,7 +215,7 @@ pub(crate) fn lower_region<A: Allocator + Copy>(
         .checked_add(sig.own_count)
         .ok_or_else(|| malformed("an outline owner's generic count past u32"))?;
     let plan =
-        plan_mono_outlines(body, checked, sig, &OutlineOpts::for_generic(generic_count), alloc);
+        plan_mono_outlines(exec, sig, &OutlineOpts::for_generic(generic_count), alloc);
     let region = plan
         .regions
         .get(target.region_index as usize)
@@ -242,6 +243,7 @@ pub(crate) fn lower_region<A: Allocator + Copy>(
     let output =
         copy_written(output_types, region.ret_ty, &[], body, &mut signature_types, scratch)?;
     let outline_sig = FnSig {
+        fn_mode: sig.fn_mode,
         parent_count: 0,
         own_count: 0,
         declared_count: 0,
@@ -288,39 +290,33 @@ pub(crate) fn lower_region<A: Allocator + Copy>(
         params: &params,
         root,
         exprs,
-        requires: &[],
-        ensures: &[],
-        ensures_ret: None,
         ..*body
     };
     let entry = crate::mono_outline_instance(target, subst.ground)?;
+    let helper = crate::exec_body(&outline, checked, scratch)?;
     let mut air = crate::body_lower::lower_checked_direct(
-        &outline,
-        checked,
+        &helper,
         &outline_sig,
         subst,
         adts,
         alloc,
         crate::body_lower::LowerEntry::Owned { source_entry: false },
-        crate::ContractAssumeMode::VerifiedOnly,
-        false,
     )?;
     air.entry = Some(entry);
     air.using_caps = target.caps;
     Ok(air)
 }
 
-/// Whether moving source into a helper can preserve the owner's contracts and region drops.
+/// Whether a projected region can preserve the owner's ABI and region drops.
 pub(crate) fn outline_available(
     body: &BodyView<'_>,
     checked: &Checked<'_>,
     sig: &FnSig<'_>,
 ) -> bool {
-    sig.header.abi == FnPtrHeader::RUST.abi
+    sig.fn_mode == blaze_typeck::FnMode::Exec
+        && sig.header.abi == FnPtrHeader::RUST.abi
         && !sig.c_variadic
         && !checked.suspends
-        && body.requires.is_empty()
-        && body.ensures.is_empty()
         && body.region_stmts.is_empty()
         && body.with_stmts.is_empty()
         && checked.local_region_owners.is_empty()
@@ -328,15 +324,16 @@ pub(crate) fn outline_available(
             || matches!(sig.using_params, [param] if param.cap() == UsingCap::CallerLocation))
 }
 
-/// Analyzes `(body, checked, sig)` and plans maximal monomorphic regions to
+/// Analyzes the executable body and plans maximal monomorphic regions to
 /// outline from this generic function. Pure, iterative, zero hardcoded trait names.
 pub fn plan_mono_outlines<A: Allocator + Copy>(
-    body: &BodyView<'_>,
-    checked: &Checked<'_>,
+    exec: &blaze_typeck::CheckedExecBody<'_>,
     sig: &FnSig<'_>,
     opts: &OutlineOpts<'_>,
     alloc: A,
 ) -> MonoOutlinePlan<A> {
+    let body = &exec.body();
+    let checked = exec.checked();
     if opts.generic_param_count == 0
         || !opts.is_rust_abi
         || opts.has_inline_for

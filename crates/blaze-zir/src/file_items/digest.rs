@@ -181,7 +181,10 @@ pub(crate) fn digest<C: Compress, F: Feed>(
     let own = Own { bytes: text.as_bytes(), lexed };
     with alloc = bytes.alloc() {
         sibling_keys::<C>(own, out, bytes, siblings);
-        entry_digests::<C, F>(own, edition, &mut out.items, bytes, held);
+        // Editions use only bits 0..=1. The signature prefixes the item digest,
+        // so a gate change invalidates both without changing sibling identities.
+        let syntax = edition | (u8::from(out.verification.is_enabled()) << 2);
+        entry_digests::<C, F>(own, syntax, &mut out.items, bytes, held);
         // Last: an entry's names digest may take its `hash` or `signature_hash`.
         crate::names_digest::names_digests::<C>(
             text,

@@ -508,9 +508,12 @@ pub(crate) fn outline<C: Compress, F: Feed>(
     edition: Edition,
     bodies: Bodies,
     extensions: parser::Extensions,
+    verification: parser::VerificationEnabled,
     scratch: &mut OutlineScratch<'_>,
 ) {
-    let _ = outline_source_part::<C, F>(text, edition, bodies, extensions, true, scratch);
+    let _ = outline_source_part::<C, F>(
+        text, edition, bodies, extensions, verification, true, scratch,
+    );
 }
 
 /// Read a source fragment with the file grammar. A script prelude recognized
@@ -521,6 +524,7 @@ pub(crate) fn outline_source_part<C: Compress, F: Feed>(
     edition: Edition,
     bodies: Bodies,
     extensions: parser::Extensions,
+    verification: parser::VerificationEnabled,
     file_start: bool,
     scratch: &mut OutlineScratch<'_>,
 ) -> Option<u32> {
@@ -538,6 +542,7 @@ pub(crate) fn outline_source_part<C: Compress, F: Feed>(
     working.columns.fill(&lexed, edition);
     let Columns { words, ranges } = &working.columns;
     out.extensions = extensions;
+    out.verification = verification;
     let input = Lexed { words, ranges };
     sink_rows(text, input, &mut working.rows, out, true, |tokens, rows| {
         ((), parser::source_file_into(tokens, bodies == Bodies::Skipped, rows))
@@ -562,6 +567,7 @@ pub(crate) fn outline_tokens<C: Compress, F: Feed>(
 ) -> Result<(), TokensRefused> {
     scratch.empty();
     let OutlineScratch { out, working } = scratch;
+    out.verification = crate::detect_verification_enabled(text);
     working.columns.mark(text, tokens)?;
     let input = Lexed { words: &working.columns.words, ranges: &tokens.ranges };
     sink_rows(text, input, &mut working.rows, out, true, |tokens, rows| ((), parser::source_file_into(tokens, true, rows)));
@@ -605,6 +611,7 @@ pub(crate) fn project<'s, 'a, C: Compress, F: Feed>(
     scratch.empty();
     let OutlineScratch { out, working } = scratch;
     out.extensions = file.extensions;
+    out.verification = file.verification;
     let fragments = entry != TopEntryPoint::MacroItems;
     let output = sink_rows(text, input, &mut working.rows, out, fragments, |tokens, rows| {
         entry.parse_with_sink(tokens, bodies == Bodies::Skipped, rows)
@@ -625,7 +632,8 @@ fn sink_rows<'a, R>(
     drive: impl for<'t, 'o> FnOnce(Tokens<'t>, Rows<'t, 'o, 'a>) -> (R, Rows<'t, 'o, 'a>),
 ) -> R {
     let Lexed { words, ranges } = input;
-    let tokens = Tokens::new(words, fragments).with_extensions(out.extensions);
+    let tokens = Tokens::new(words, fragments).with_extensions(out.extensions)
+        .with_verification(out.verification);
     assert_eq!(tokens.len(), ranges.len(), "a token has a word and a byte range");
     stacks.clear();
     let rows = Rows { text, words, tokens, ranges, fragments, scan: Scan::new(), scanned: 0, s: stacks, out };
@@ -1249,7 +1257,8 @@ impl Sink for Rows<'_, '_, '_> {
                 body.extend_from_slice(&self.words[from..from + len]);
                 body.extend_from_slice(&[Tokens::EOF_WORD; Tokens::PAD]);
             }
-            let tokens = Tokens::new(body, self.fragments).with_extensions(self.out.extensions);
+            let tokens = Tokens::new(body, self.fragments).with_extensions(self.out.extensions)
+                .with_verification(self.out.verification);
             holds = parser::block_into(tokens, Holds(false)).0;
         }
         if let Some(above) = self.s.frames.last_mut() {

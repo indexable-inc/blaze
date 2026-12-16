@@ -311,6 +311,10 @@ fn explicit_extensions_and_leading_extension_attributes_survive_assembly() {
     assert_eq!(serial.extensions(), extensions);
     for bodies in [Bodies::Skipped, Bodies::Parsed] {
         check_case(extended, Edition::E2024, bodies, extensions, &[0, 1, 2, 7]);
+        check_case(
+            "#![feature(blaze_verify)]\nfn first() {}\nfn last() { ghost { 1 } proof {} }",
+            Edition::E2024, bodies, Extensions::NONE, &[1, 2, 7],
+        );
         // Explicit NONE must match the serial parser even when attributes name extensions.
         check_case(extended, Edition::E2024, bodies, Extensions::NONE, &[1, 7]);
         for extensions in [Extensions::UNIQ, Extensions::RECORDS, Extensions::BLAZE_2027] {

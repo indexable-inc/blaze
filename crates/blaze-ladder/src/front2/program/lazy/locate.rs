@@ -35,7 +35,7 @@ use super::*;
 
 use crate::front2::keys::{Keys, member_key_of};
 use crate::front2::lower_made::{LowerTarget, lower_made};
-use crate::front2::nested_exports::{Reading, Top, Unkeyed, walk_every};
+use crate::front2::nested_exports::{Reading, Top, Unkeyed, walk_every_with_verification};
 use crate::front2::start::Entry2;
 use blaze_surface::{ItemDetail, ItemKind};
 
@@ -658,6 +658,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         if unread > 0 {
             return Err(LazyRefusal::Unanswered { question: "text_of", item: format!("{unread} fns of {} whose bodies hold items", self.crate_shown(krate)).into_boxed_str() });
         }
+        let verification = names.verification_enabled(krate);
         let reading = Reading { edition, atoms, cfg_version: names.has_feature(krate, "cfg_version").unwrap_or(false), alloc };
         // A member iterator can finish after logging a row or text read failure.
         // Do not cache a partial walk as a definitive miss.
@@ -675,7 +676,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             }
             let top = Top { text, name, library: Some((crate_key, lib)) };
             let top_body = member.map(|(container, mk, _)| (container, mk));
-            let walked = walk_every(top, top_body, reading).map_err(|r| LazyRefusal::Head { item: self.refused_shown(checker_of(lib)), why: format!("the items declared in its body did not read: {r}").into_boxed_str() })?;
+            let walked = walk_every_with_verification(top, top_body, reading, verification).map_err(|r| LazyRefusal::Head { item: self.refused_shown(checker_of(lib)), why: format!("the items declared in its body did not read: {r}").into_boxed_str() })?;
             let first: LowerTarget = match member {
                 Some((_, mk, _)) => LowerTarget::Member(mk),
                 None => LowerTarget::Free(lib),

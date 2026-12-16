@@ -73,11 +73,16 @@ impl CoroutineTable {
         let function = program.function(i);
         let Some((body, _)) = function.body else { return 0 };
         let view = body.view(program.body_types(i));
+        if view.fn_mode != blaze_typeck::FnMode::Exec {
+            return 0;
+        }
+        let exec = blaze_typeck::CheckedExecBody::from_published(&view, done)
+            .expect("the front end publishes only projected executable bodies");
         let sig = program.sig(i);
         let generics = sig.parent_count + sig.own_count;
         let mut added = 0;
-        for (ordinal, _) in blaze_build::coroutines_in(&view) {
-            let facts = blaze_build::coroutine_facts(&view, done, ordinal, generics, &mut self.tys, alloc);
+        for (ordinal, _) in blaze_build::coroutines_in(&exec) {
+            let facts = blaze_build::coroutine_facts(&exec, ordinal, generics, &mut self.tys, alloc);
             let key = (function.key, ordinal);
             let at = self.rows.partition_point(|r| (r.0, r.1) < key);
             self.rows.insert_shift(at, (function.key, ordinal, facts));

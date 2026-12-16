@@ -2267,7 +2267,14 @@ fn direct_view<'n, S: NamesSource<'n>>(r: &mut Records<'_, 'n, S>, method: Metho
         // The callee reports its own type diagnostics. No narrowing follows from an ill-typed body.
         return Ok(summary);
     }
-    let inf = tc::infer_private_method_view(&body.typeck.view(r.store.tys.view()), &done, scratch);
+    let source = body.typeck.view(r.store.tys.view());
+    let projected = with alloc = scratch { tc::project_exec(&source, &done) };
+    let Some(exec) = projected.map_err(|error| FactUnread::Table {
+        item: Some(item), what: "a private receiver's executable body", error,
+    })? else {
+        return Ok(summary);
+    };
+    let inf = tc::infer_private_method_view(&exec.body(), exec.checked(), scratch);
     if !inf.escapes_whole {
         summary.direct = inf.direct;
     }
@@ -4410,11 +4417,22 @@ pub(super) fn witness_and_decide<'n, 'a, S: NamesSource<'n>>(
     reads: &mut impl Extend<Read>,
     alloc: Alloc<'a>,
 ) -> Decision<'a> {
-    if done.stalled.is_empty() {
+    if body.typeck.fn_mode != tc::FnMode::Exec || done.stalled.is_empty() || !done.diags.is_empty() {
         return Decision::Nothing;
     }
     let mut slot = r.store.borrow_scratch.take();
     let result = super::check::with_round_scratch(&mut slot, |scratch| {
+        // This path also runs directly from body_reads, before publication.
+        let source = body.typeck.view(tc::PTys::EMPTY);
+        let projected = with alloc = scratch { tc::project_exec(&source, done) };
+        let exec = match projected {
+            Ok(Some(exec)) => exec,
+            Ok(None) => return Decision::Nothing,
+            Err(error) => return Decision::Refused(super::project::Refused::Check(
+                super::check::CheckFail::Check { owner: body.owner, error },
+            )),
+        };
+        let done = exec.checked();
         let mut interiors = AsyncInteriors::new_in(done, scratch);
         let langs = BorrowLangs::of(r.index);
         let facts = gather_facts(r, body.owner, done, langs, scratch);
@@ -4426,12 +4444,12 @@ pub(super) fn witness_and_decide<'n, 'a, S: NamesSource<'n>>(
             if let Ok(tys) = body.tys.view(&r.store.tys) {
                 let reader = r.store.regions.reader(scratch);
                 let lowering = facts.read_by(&reader, r.store.tys.view());
-                let view = body.typeck.view(tys);
+                let view = tc::BodyView { types: tys, ..exec.body() };
                 let requirements = Requirements::new_in(scratch);
                 interiors.witness_all(&view, done, &NestedFacts::with_requirements(lowering, &requirements), scratch);
             }
         }
-        decide_stalled_goals(r, body, done, &interiors, reads, scratch, alloc)
+        decide_stalled_goals(r, body, &exec, &interiors, reads, scratch, alloc)
     });
     r.store.borrow_scratch = slot;
     result.unwrap_or_else(|error| scratch_refusal(body.owner, error))
@@ -4869,7 +4887,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             // interiors (`Proved`) keeps the record a clean check keeps; any other decision files
             // a diagnostic, a gap or a refusal, and the record refuses its stalled rows by name
             // (`NotClean { what: "stalled" }`, counted by tables/task.rs).
-            if done.diags.is_empty() && done.undecided.is_empty() {
+            if lowered.typeck.fn_mode == tc::FnMode::Exec && done.diags.is_empty() && done.undecided.is_empty() {
                 typed = Some(if matches!(decided, Decision::Proved) {
                     blaze_typeck::checked_record::encode_decided(done, alloc)
                 } else {
@@ -4888,6 +4906,11 @@ fn borrow_and_decide<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>, body: &Body<'n>, done: &tc::Checked<'_>, reads: &mut Covariant<'a, Vec<Read>>,
     show: Option<&mut (dyn core::fmt::Write + '_)>, plant: FactsPlant, alloc: Alloc<'a>,
 ) -> (BorrowVerdict<'a>, Decision<'a>) {
+    // Both the fresh and cached check callbacks supply the projected pair
+    // for executable owners. Verification owners have no runtime flow.
+    if body.typeck.fn_mode != tc::FnMode::Exec {
+        return (BorrowVerdict::new_in(alloc), Decision::Nothing);
+    }
     let _cost = super::tables::cost::Cost::enter(r.store.cost, super::tables::cost::Part::Borrows);
     // Only the findings and read certificate outlive this body. The flow, its
     // facts and async witnesses must all die before the next local function.
@@ -4896,7 +4919,13 @@ fn borrow_and_decide<'n, 'a, S: NamesSource<'n>>(
         let mut interiors = AsyncInteriors::new_in(done, scratch);
         let mut rows = Covariant::new(Vec::new(), scratch);
         let checked = with alloc = scratch { borrows_of(r, body, done, &mut rows, &mut interiors, show, plant) };
-        let decision = decide_stalled_goals(r, body, done, &interiors, &mut ExtendScratch(&mut rows, scratch), scratch, alloc);
+        let decision = if done.stalled.is_empty() || !done.diags.is_empty() {
+            Decision::Nothing
+        } else {
+            let exec = tc::CheckedExecBody::from_published(&body.typeck.view(tc::PTys::EMPTY), done)
+                .expect("the borrow checker receives the published executable pair");
+            decide_stalled_goals(r, body, &exec, &interiors, &mut ExtendScratch(&mut rows, scratch), scratch, alloc)
+        };
         let mut verdict = BorrowVerdict::new_in(alloc);
         verdict.refused = checked.refused;
         verdict.within = checked.within;
@@ -8730,6 +8759,51 @@ fn main() {}
             }
         });
     }
+}
+
+#[cfg(test)]
+#[test]
+fn ghost_snapshots_do_not_move_runtime_inputs() {
+    use super::project::BodyRef;
+    use opaque_output_free_regions_tests::with_single_file_world;
+
+    const SOURCE: &str = r#"#![feature(blaze_verify)]
+pub struct Value(pub u32);
+pub fn snapshot(v: Value) -> Value {
+    ghost let saved = v;
+    proof { let seen = saved; }
+    ghost { let also_seen = v; }
+    v
+}
+pub fn moved(v: Value) -> Value {
+    let saved = v;
+    v
+}
+fn main() {}
+"#;
+    with_single_file_world("snapshot", "/snapshot/", "/snapshot/src/main.rs", SOURCE, |names, world, alloc| {
+        let bodies = world.bodies(alloc);
+        let item = |name: &str| {
+            bodies.iter().find_map(|&(body, _)| {
+                let BodyRef::Free(key) = body else { return None };
+                (names.item_text(key).and_then(|item| item.name) == Some(name)).then_some(body)
+            }).unwrap_or_else(|| panic!("missing fixture fn {name}"))
+        };
+        let (types, borrows) = world.check_borrows(item("snapshot"), alloc);
+        assert!(types.is_clean(), "{types:?}");
+        assert!(borrows.is_clean(), "{borrows:?}");
+        let record = types.typed.expect("published snapshot").expect("encoded snapshot");
+        let checked = tc::checked_record::decode(&record, alloc).expect("executable snapshot");
+        assert_eq!(checked.local_ty.len(), 1, "only the input survives");
+        let (types, borrows) = world.check_borrows_from_checked(item("snapshot"), &checked, alloc)
+            .expect("replay the projected record");
+        assert!(types.is_clean(), "{types:?}");
+        assert!(borrows.is_clean(), "{borrows:?}");
+
+        let (types, moved) = world.check_borrows(item("moved"), alloc);
+        assert!(types.is_clean(), "{types:?}");
+        assert!(moved.refused.is_none() && !moved.findings.is_empty(), "{moved:?}");
+    });
 }
 
 #[cfg(test)]

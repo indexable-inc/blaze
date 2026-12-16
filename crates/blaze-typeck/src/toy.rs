@@ -161,6 +161,7 @@ impl World for ToyWorld {
             self_param: false,
             header: crate::ids::FnPtrHeader::RUST,
             c_variadic: false,
+            fn_mode: crate::FnMode::Exec,
             legacy_const_generics: &[],
             using_params: &[],
             explicit_empty_using: false,

@@ -66,6 +66,17 @@ pub mod lazy;
 pub use lazy::{IntoWorldBridge, WorldBridge, WorldImage};
 pub mod walk_report;
 
+/// Publish the lowered nodes and their checked columns together. Keep the source
+/// lowering for diagnostics and literal lookup, keyed by the original IDs.
+pub(super) fn publish_exec(
+    body: &mut Body<'_>,
+    checked: &mut Checked<'static>,
+    alloc: Alloc<'static>,
+) -> Result<bool, CheckFail> {
+    tc::project_owned(&mut body.typeck, PTys::EMPTY, checked, alloc)
+        .map_err(|error| CheckFail::Check { owner: body.owner, error })
+}
+
 /// What the new front end refuses of a program, by name: each a stage it stopped at or a
 /// question of the back half it cannot answer yet.
 #[derive(Debug)]
@@ -953,13 +964,16 @@ impl<'a, 'n> MakeState<'a, 'n> {
             } else {
                 super::inline_for::unroll_concrete_body(records, self.prepared, m)
             };
-            let done = checked_res.and_then(|c| {
+            let done = checked_res.and_then(|mut c| {
+                if !publish_exec(m, &mut c, self.alloc)? {
+                    return Ok(None);
+                }
                 super::coroutine_recipes::recipes_of(records, m, &c, &mut self.recipes, self.alloc)
                     .map_err(|error| CheckFail::Check { owner: m.owner, error })?;
-                Ok(c)
+                Ok(Some(c))
             });
             checked.push(match done {
-                Ok(c) => Some(c),
+                Ok(c) => c,
                 Err(e) => match self.left_out.as_deref_mut() {
                     Some(out) => {
                         let d = format!("{e:?}");
@@ -1053,7 +1067,9 @@ impl<'a, 'n> MakeState<'a, 'n> {
                 Some(c) => First::CheckedBody(m, c),
                 None => First::Unchecked(m),
             };
-            walk_from.push(Start { owner: m.owner, first, scope });
+            if m.typeck.fn_mode == tc::FnMode::Exec {
+                walk_from.push(Start { owner: m.owner, first, scope });
+            }
         }
         let within = match starts {
             Starts::Within { within, .. } => within,
@@ -2111,7 +2127,7 @@ pub struct Unplaced {
 /// which the program keeps them in while it holds the body (the store's `tys.alloc()`).
 fn literals(body: &Body<'_>, path: &str, alloc: Alloc<'static>) -> Result<Literals, Front2Refusal> {
     let view = body.lowered.view();
-    let t = &body.typeck;
+    let t = body.typeck.view(PTys::EMPTY);
     let templates = super::fmt_template::templates(body, alloc).map_err(|u| Front2Refusal::Literal {
         function: path.into(),
         what: "a `format_args!` whose lowering's rows (expression, `FormatArgs`, pieces or their text) the view does not hold",
@@ -2121,7 +2137,7 @@ fn literals(body: &Body<'_>, path: &str, alloc: Alloc<'static>) -> Result<Litera
     let mut out = Literals { templates, ..Literals::new(alloc) };
     for (e, x) in t.exprs.iter().enumerate() {
         let tc::Expr::Lit(lit) = x else { continue };
-        let id = ExprId(e as u32);
+        let id = t.source_expr(ExprId(e as u32));
         let range = t.expr_ranges[e];
         let refuse = |what| Front2Refusal::Literal { function: path.into(), what, range };
         let text = view.expr_range(id).ok().and_then(|r| view.text_at(r).ok()).ok_or_else(|| refuse("a literal whose text the lowering does not hold"))?;
@@ -2152,7 +2168,7 @@ fn literals(body: &Body<'_>, path: &str, alloc: Alloc<'static>) -> Result<Litera
     }
     for (p, x) in t.pats.iter().enumerate() {
         let (tc::Pat::Lit(lit) | tc::Pat::NegLit(lit)) = x else { continue };
-        let id = PatId(p as u32);
+        let id = t.source_pat(PatId(p as u32));
         let range = t.pat_ranges[p];
         let refuse = |what| Front2Refusal::Literal { function: path.into(), what, range };
         let text = view.pat_range(id).ok().and_then(|r| view.text_at(r).ok()).ok_or_else(|| refuse("a literal pattern whose text the lowering does not hold"))?;
@@ -2211,19 +2227,8 @@ impl FrontEnd for Front2Program<'_> {
         }
     }
 
-    fn c_variadic(&self, key: ItemKey) -> Option<u32> {
-        let blaze_build::FnSigMeta { c_variadic, legacy_const_generics: _ } =
-            self.store.fns.get(&key)?.sig_meta();
-        c_variadic
-    }
-
-    fn legacy_const_generics(&self, key: ItemKey) -> &[u32] {
-        let blaze_build::FnSigMeta { c_variadic: _, legacy_const_generics } = self
-            .store
-            .fns
-            .get(&key)
-            .map_or(blaze_build::FnSigMeta::default(), |head| head.sig_meta());
-        legacy_const_generics
+    fn fn_sig_meta(&self, key: ItemKey) -> blaze_build::FnSigMeta<'_> {
+        self.store.fns.get(&key).map_or(blaze_build::FnSigMeta::default(), |head| head.sig_meta())
     }
 
     /// A tabled fn's row holds its ABI; any other fn's is read from its head (head_abi.rs):
@@ -2854,7 +2859,10 @@ impl FrontEnd for Front2Program<'_> {
         Some((adt, variant as u32))
     }
 
-    /// The item's key and text, as the old front's `code_of`.
+    fn verification_enabled(&self, key: ItemKey) -> Option<parser::VerificationEnabled> {
+        crate::front2::consts::item_verification(self.front.names, key)
+    }
+
     fn code_of(&self, i: usize) -> ContentId {
         let owner = self.fns[i].key;
         // The evaluator's identity (consts.rs `item_code_id`): a static's fn pointer keys its
@@ -2866,7 +2874,7 @@ impl FrontEnd for Front2Program<'_> {
             (None, Some(lib)) => self.front.names.item_text(lib).map(|t| t.text),
             (None, None) => self.store.fns.get(&owner).map(|h| h.text),
         };
-        super::consts::item_code_id(owner, text)
+        super::consts::item_code_id(self.front.names, owner, text)
     }
 }
 
@@ -2896,6 +2904,66 @@ mod object_const_tests {
     use crate::front2::stalled_goals::tests::fixture_toolchain;
     use crate::refusal::SourceFile;
     use crate::seam::FrontEnd;
+
+    #[test]
+    fn lazy_check_publishes_only_runtime_calls_and_source_literals() {
+        const SOURCE: &str = r#"#![feature(blaze_verify)]
+spec fn model() -> u32 { 13u32 }
+proof fn lemma() {}
+fn main() {
+    ghost let snapshot = model();
+    proof { lemma(); }
+    let _ = 42u32;
+}
+"#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let toolchain = fixture_toolchain();
+        let files = [("/verify/src/main.rs".to_owned(), SOURCE.to_owned())];
+        let user = UserCrate {
+            name: "verify", dir: "/verify/", root: "/verify/src/main.rs", files: &files,
+            edition: edition::PackageEdition::of_manifest("2024").expect("Rust 2024"),
+            panic: blaze_build::Panic::Unwind,
+        };
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("fixture frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let inputs = Inputs::new(&user, &toolchain).expect("fixture crate");
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, erased.bump()).expect("fixture names");
+        let sources = [SourceFile { path: "src/main.rs", text: SOURCE }];
+        let key = |name: &str| -> blaze_typeck::ItemKey {
+            names.items(0)
+                .find_map(|(item, _, _)| (names.item_text(item).and_then(|t| t.name) == Some(name)).then_some(checker_of(item)))
+                .expect("fixture item")
+        };
+        let mut lazy = LazyProgram::new(&names, &frame, &sources, None, alloc).expect("lazy program");
+        let main = key("main");
+        let (row, checked) = lazy.check_one(main).expect("check main").expect("runtime body");
+        let (body, _) = lazy.function(row).body.expect("published body");
+        let view = body.view(blaze_typeck::PTys::EMPTY);
+        assert!(blaze_typeck::CheckedExecBody::from_published(&view, &checked).is_some());
+        assert!(checked.callees.is_empty());
+        let literal = view.exprs.iter().position(|e| matches!(e, blaze_typeck::Expr::Lit(_)))
+            .expect("runtime literal");
+        let source = view.source_expr(blaze_typeck::ExprId(literal as u32));
+        assert!(source.0 > literal as u32);
+        assert_eq!(lazy.int_lit(main, source), Some(42));
+
+        // A cache hit reconstructs the same runtime nodes from the original syntax.
+        let mut replay = LazyProgram::new(&names, &frame, &sources, None, alloc).expect("replay program");
+        let bytes = blaze_typeck::checked_record::encode(&checked, alloc).expect("encode runtime check");
+        let mut records = super::lazy::typed::Given {
+            key: main,
+            got: Some(Ok(blaze_typeck::checked_record::decode(&bytes, alloc).expect("decode runtime check"))),
+        };
+        let (restored, columns) = replay.check_one_typed(main, &mut records).expect("replay").expect("runtime body");
+        let (rebuilt, _) = replay.function(restored).body.expect("rebuilt body");
+        assert_eq!(rebuilt.source_exprs.as_slice(), view.source_exprs);
+        assert_eq!(columns.expr_ty.as_slice(), checked.expr_ty.as_slice());
+        assert_eq!(replay.int_lit(main, source), Some(42));
+        for name in ["model", "lemma"] {
+            assert!(lazy.check_one(key(name)).expect("check verification body").is_none());
+        }
+    }
 
     /// `object_tables` must evaluate const expressions inside trait member signatures (such as
     /// `BlobStore::get_cells` returning a fixed-size `[u8; BYTES_PER_CELL]` alias) instead of

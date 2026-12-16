@@ -102,9 +102,10 @@ impl<'n> BodySource<'n> for &'n source::Records<'n> {
         if is_bl {
             extensions = extensions.with(blaze_zir::Extensions::ALL_BLAZE);
         }
-        extensions = extensions.with(blaze_zir::detect_blaze_extensions(text));
-        let outline = blaze_zir::file_items::outline_with_extensions(
-            text, edition, blaze_zir::Bodies::Skipped, extensions, alloc,
+        let (written, local) = blaze_zir::syntax_settings(text);
+        let verification = if local.is_enabled() { local } else { self.verification_enabled(0) };
+        let outline = blaze_zir::file_items::outline_with_syntax(
+            text, edition, blaze_zir::Bodies::Skipped, extensions.with(written), verification, alloc,
         );
         each(text, &outline);
         true

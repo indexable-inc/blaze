@@ -428,6 +428,8 @@ impl UsingParam {
 /// A fn item's signature (a method's too), in its own portable table.
 #[derive(Clone, Copy, Debug)]
 pub struct FnSig<'w> {
+    /// Determines which callers may use this item, including through method lookup.
+    pub fn_mode: crate::FnMode,
     /// Generic parameters of the parent (impl or trait, `Self` included), which come first.
     pub parent_count: u32,
     /// The fn's own generic parameters.
@@ -2038,6 +2040,7 @@ impl Tabled for FnSig<'_> {
         h.u32(self.own_count);
         h.u32(self.declared_count);
         h.tag(u8::from(self.self_param));
+        h.tag(self.fn_mode as u8);
         h.tag(self.header.bits() | if self.c_variadic { 0x40 } else { 0 });
         h.u64(self.legacy_const_generics.len() as u64);
         for &i in self.legacy_const_generics {
@@ -3002,6 +3005,7 @@ impl ContentHash for FnSig<'_> {
         h.u32(self.parent_count);
         h.u32(self.own_count);
         h.tag(u8::from(self.self_param));
+        h.tag(self.fn_mode as u8);
         h.tag(self.header.bits() | if self.c_variadic { 0x40 } else { 0 });
         h.u64(self.legacy_const_generics.len() as u64);
         for &i in self.legacy_const_generics {

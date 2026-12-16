@@ -70,6 +70,7 @@ impl<'s> OutlineScratch<'s> {
                 own_flags: ItemFlags::NONE,
                 flags: ItemFlags::NONE,
                 extensions: parser::Extensions::NONE,
+                verification: parser::VerificationEnabled::Disabled,
             },
             working: with alloc = alloc { Working::new() },
         }
@@ -92,6 +93,7 @@ impl<'s> OutlineScratch<'s> {
             own_flags,
             flags,
             extensions,
+            verification,
         } = out;
         *topology = None;
         items.clear();
@@ -105,6 +107,7 @@ impl<'s> OutlineScratch<'s> {
         *own_flags = ItemFlags::NONE;
         *flags = ItemFlags::NONE;
         *extensions = parser::Extensions::NONE;
+        *verification = parser::VerificationEnabled::Disabled;
     }
 
     /// What it holds without growing: the outline's item column and the token columns.

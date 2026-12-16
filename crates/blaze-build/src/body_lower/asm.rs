@@ -240,13 +240,16 @@ impl<'a, A: Allocator + Copy> Lower<'a, '_, '_, '_, '_, '_, '_, A> {
         let (width, signed) = self.int_shape(ty)?
             .ok_or_else(|| self.unsupported(expr, "a non-integer assembly const operand"))?;
         let owner = self.body.owner;
-        let literal = |id| self.adts.int_lit(owner, id).ok_or(BuildError::NoLiteralValue { expr: id });
+        let literal = |id: ExprId| {
+            self.adts.int_lit(owner, self.body.source_expr(id))
+                .ok_or(BuildError::NoLiteralValue { expr: id })
+        };
         let kind = match self.expr(expr)? {
             Expr::Lit(_) => ConstKind::Scalar { bits: literal(expr)? },
             Expr::Unary { op: UnOp::Neg, operand } if matches!(self.expr(operand)?, Expr::Lit(_)) => {
                 ConstKind::Scalar { bits: literal(operand)?.wrapping_neg() }
             }
-            Expr::ConstBlock { .. } => ConstKind::Anon(expr.0),
+            Expr::ConstBlock { .. } => ConstKind::Anon(self.body.source_expr(expr).0),
             Expr::Path(_) => self.const_path_kind(expr)?,
             _ => return Err(self.unsupported(expr, "an assembly const operand without an evaluated constant")),
         };

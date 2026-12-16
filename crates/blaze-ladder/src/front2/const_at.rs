@@ -280,14 +280,16 @@ pub fn needs_of<A: Allocator + Copy>(
         }
         out.push(ConstNeed::Item(key), &grounded)?;
     }
+    // The const evaluator reopens the source lowering, whose IDs include
+    // verification nodes removed from the executable body.
     for (i, x) in view.exprs.iter().enumerate() {
         if matches!(x, Expr::ConstBlock { .. }) {
             let block = ExprId(u32::try_from(i).map_err(|_| malformed("an expression index past a u32"))?);
-            out.push(ConstNeed::Block { owner: view.owner, block }, args)?;
+            out.push(ConstNeed::Block { owner: view.owner, block: view.source_expr(block) }, args)?;
         }
     }
     for &borrow in done.promoted.iter() {
-        out.push(ConstNeed::Promoted { owner: view.owner, borrow }, args)?;
+        out.push(ConstNeed::Promoted { owner: view.owner, borrow: view.source_expr(borrow) }, args)?;
     }
     Ok(())
 }

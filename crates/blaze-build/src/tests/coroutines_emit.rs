@@ -666,18 +666,22 @@ fn run_laid(w: &World, progs: &[Prog<'_>], script: Script, laid: Option<&state_n
     };
     let views: StdVec<_> = progs.iter().map(|p| p.b.view(p.item, p.root)).collect();
     let checked: StdVec<_> = views.iter().map(|view| check(view)).collect();
+    let mut execs: StdVec<blaze_typeck::CheckedExecBody<'_>> = StdVec::with_capacity(views.len());
+    for (view, facts) in views.iter().zip(checked.iter()) {
+        execs.push(crate::exec_body(view, facts, Alloc::global())?);
+    }
     let mut table = PortableTys::new_in(Alloc::global());
     let mut rows = StdVec::new();
-    for ((p, view), c) in progs.iter().zip(views.iter()).zip(checked.iter()) {
+    for (i, p) in progs.iter().enumerate() {
         let s = w.fx.sig_of(p.item).expect("the fn's signature");
         // The root (the fn's own block) first: `opaque_hidden` takes an owner's first row as its
         // fn's future. A body may hold more `async` blocks, nested in the root.
-        let mut blocks: StdVec<(u32, ExprId)> = crate::coroutines_in(view).collect();
+        let mut blocks: StdVec<(u32, ExprId)> = crate::coroutines_in(&execs[i]).collect();
         let root_at = blocks.iter().position(|c| c.1 == p.root).expect("the body's root is its async block");
         let root = blocks.remove(root_at);
         blocks.insert(0, root);
         for &(ordinal, _) in blocks.iter() {
-            let (env, output) = crate::coroutine_facts(view, c, ordinal, s.parent_count + s.own_count, &mut table, Alloc::global())
+            let (env, output) = crate::coroutine_facts(&execs[i], ordinal, s.parent_count + s.own_count, &mut table, Alloc::global())
                 .unwrap_or_else(|e| panic!("coroutine {ordinal}'s facts: {e}"));
             rows.push((p.item, ordinal, env, output));
         }
@@ -712,12 +716,12 @@ fn run_laid(w: &World, progs: &[Prog<'_>], script: Script, laid: Option<&state_n
     let mut bodies: StdVec<(ItemKey, List, Built<Global>)> = StdVec::new();
     let mut driven = None;
     for (i, p) in progs.iter().enumerate() {
-        let ordinal = crate::coroutines_in(&views[i]).find(|c| c.1 == p.root).map(|c| c.0).expect("the body's root is its async block");
+        let ordinal = crate::coroutines_in(&execs[i]).find(|c| c.1 == p.root).map(|c| c.0).expect("the body's root is its async block");
         // Each NESTED block first, by ascending expression id: a fixture body makes an inner
         // block before the block holding it, so a state held by value in another's is laid
         // out and built before it (as `progs` orders awaited fns first). Its poll, resume and
         // drop are placed like a fn's future's: the root polls it by `.await`.
-        let mut nested: StdVec<(u32, ExprId)> = crate::coroutines_in(&views[i]).filter(|c| c.1 != p.root).collect();
+        let mut nested: StdVec<(u32, ExprId)> = crate::coroutines_in(&execs[i]).filter(|c| c.1 != p.root).collect();
         nested.sort_by_key(|c| c.1.0);
         for &(inner, _) in nested.iter() {
             let mut subst = Subst { args: &[], ground: &mut ground, scratch: Alloc::global() };
@@ -737,7 +741,7 @@ fn run_laid(w: &World, progs: &[Prog<'_>], script: Script, laid: Option<&state_n
         super::direct_lir::assert_direct();
         let mut subst = Subst { args: &[], ground: &mut reference_ground, scratch: Alloc::global() };
         let reference = crate::coroutine::build_ready(
-            &views[i], &checked[i], p.root, ordinal, &mut subst, &adts, plan, Global,
+            &execs[i], p.root, ordinal, &mut subst, &adts, plan, Global,
             crate::coroutine::Stage::Owned,
         ).expect("owned coroutine");
         assert_eq!(crate::lowering_counts::snapshot().owned_air_materializations, 1);

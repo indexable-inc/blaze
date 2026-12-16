@@ -309,12 +309,14 @@ impl<'a> Decision<'a> {
 pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
     r: &mut Records<'_, 'n, S>,
     body: &Body<'_>,
-    done: &tc::Checked<'_>,
+    exec: &tc::CheckedExecBody<'_>,
     interiors: &AsyncInteriors<'_>,
     reads: &mut impl Extend<Read>,
     scratch: Alloc<'_>,
     alloc: Alloc<'a>,
 ) -> Decision<'a> {
+    let done = exec.checked();
+    let written = exec.body();
     if done.stalled.is_empty() {
         return Decision::Nothing;
     }
@@ -328,7 +330,7 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
     let Some(out) = &interiors.out else {
         let row = done.stalled[0];
         let at = match done.types.view().node(row.ty) {
-            Ok(tc::PNode::Future(block, _, _)) => match body.typeck.expr_ranges.get(block.ix()) {
+            Ok(tc::PNode::Future(block, _, _)) => match written.expr_ranges.get(block.ix()) {
                 Some(&at) => at,
                 None => return check(tc::CheckError::Malformed(tc::Malformed::Expr(block))),
             },
@@ -357,7 +359,7 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
         let mut slot = r.store.round_scratch.take();
         let round = super::check::with_round_scratch(&mut slot, |round| {
             let tys = body.tys.view(&r.store.tys)?;
-            let view = body.typeck.view(tys);
+            let view = tc::BodyView { types: tys, ..written };
             let world = world_at(r, &scope);
             let got = done.decide_stalled_with_storage_in(&view, out, interiors.exact.as_slice(), &world, round, scratch, |d, block, field| {
                 with alloc = scratch {
@@ -398,7 +400,7 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
                 if let Some(&(_, why)) = interiors.refused.iter().find(|&&(b, _)| b == block) {
                     return check(why);
                 }
-                return match body.typeck.expr_ranges.get(block.ix()) {
+                return match written.expr_ranges.get(block.ix()) {
                     Some(&at) => gap(at),
                     None => check(tc::CheckError::Malformed(tc::Malformed::Expr(block))),
                 };
@@ -430,8 +432,8 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
                             return check(tc::CheckError::Malformed(tc::Malformed::Expr(block)));
                         };
                         let range = match source {
-                            Storage::Binding(p) | Storage::Capture(p) => body.typeck.pat_ranges.get(p.ix()).ok_or(tc::Malformed::Pat(p)),
-                            Storage::Temporary(e) | Storage::Awaitee(e) => body.typeck.expr_ranges.get(e.ix()).ok_or(tc::Malformed::Expr(e)),
+                            Storage::Binding(p) | Storage::Capture(p) => written.pat_ranges.get(p.ix()).ok_or(tc::Malformed::Pat(p)),
+                            Storage::Temporary(e) | Storage::Awaitee(e) => written.expr_ranges.get(e.ix()).ok_or(tc::Malformed::Expr(e)),
                         };
                         match range {
                             Ok(&at) => Some(at),
@@ -444,7 +446,6 @@ pub fn decide_stalled_goals<'n, 'a, S: NamesSource<'n>>(
             Err(tc::StalledError::TableNotExtended { .. }) => return check(tc::CheckError::Unported(STALLED_TABLE)),
         };
         let module = checker_of(body.module);
-        let written = body.typeck.view(tc::PTys::EMPTY);
         // Kept to the crates the body sees: the decision asks in its check world (`world_at`,
         // `Reveal::InBody`: buckets.rs `Seen`).
         let buckets = match r.buckets.as_ref() {
@@ -706,7 +707,8 @@ fn main() {}
                     }
                 }
             }
-            decision = Some(decide_stalled_goals(r, lowered, done, &interiors, &mut ExtendScratch(&mut reads.0, alloc), alloc, alloc));
+            let exec = tc::CheckedExecBody::from_published(&view, done).expect("published fixture");
+            decision = Some(decide_stalled_goals(r, lowered, &exec, &interiors, &mut ExtendScratch(&mut reads.0, alloc), alloc, alloc));
         });
         // The check stalled the block's `Send` on its superset interior: the `Stalls::Gap`
         // entry gave `INTERIOR_GAP` for this body before the witness decided it.

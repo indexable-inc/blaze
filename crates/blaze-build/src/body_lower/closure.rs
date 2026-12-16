@@ -23,7 +23,6 @@ using alloc: Alloc<'a> {
         if is_async {
             return Err(self.unsupported(expr, "an async closure frame in AIR"));
         }
-        self.is_closure = true;
         let entry = self.block(BlockKind::Normal)?;
         self.begin(entry)?;
         let output = self.adjusted_type(body)?;

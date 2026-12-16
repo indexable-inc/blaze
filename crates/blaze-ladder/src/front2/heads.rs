@@ -59,22 +59,24 @@ const LOCAL_NO_BODY: &str = "a fn or static declared in a body with no body, and
 
 /// A crate's cfg as blaze-zir asks it: an atom is on when the crate's set holds it, and
 /// `cfg(version("..."))` is gated on `#![feature(cfg_version)]` at the crate root.
+#[derive(Clone, Copy)]
 pub struct CrateCfg<'c> {
     pub atoms: &'c [(&'c str, Option<&'c str>)],
     pub cfg_version: bool,
+    pub verification: parser::VerificationEnabled,
 }
 
 impl<'c> CrateCfg<'c> {
     pub fn of<'n>(names: impl NamesSource<'n>, krate: usize, atoms: &'c [(&'c str, Option<&'c str>)]) -> CrateCfg<'c> {
-        CrateCfg { atoms, cfg_version: names.has_feature(krate, "cfg_version").unwrap_or(false) }
-    }
-
-    pub fn with_version(atoms: &'c [(&'c str, Option<&'c str>)], cfg_version: bool) -> CrateCfg<'c> {
-        CrateCfg { atoms, cfg_version }
+        CrateCfg {
+            atoms,
+            cfg_version: names.has_feature(krate, "cfg_version").unwrap_or(false),
+            verification: names.verification_enabled(krate),
+        }
     }
 
     pub fn atoms_only(atoms: &'c [(&'c str, Option<&'c str>)]) -> CrateCfg<'c> {
-        CrateCfg { atoms, cfg_version: false }
+        CrateCfg { atoms, cfg_version: false, verification: parser::VerificationEnabled::Disabled }
     }
 
     pub(super) fn for_parser(self) -> ParserCfg<'c> {
@@ -107,6 +109,10 @@ impl blaze_zir::body::Cfg for ParserCfg<'_> {
     fn cfg_version_enabled(&self) -> bool {
         self.cfg.cfg_version
     }
+
+    fn verification_enabled(&self) -> parser::VerificationEnabled {
+        self.cfg.verification
+    }
 }
 
 /// Signature parser invocations over one worker's records. A Bodies stretch reads its own
@@ -133,6 +139,10 @@ impl blaze_zir::body::Cfg for CrateCfg<'_> {
 
     fn cfg_version_enabled(&self) -> bool {
         self.cfg_version
+    }
+
+    fn verification_enabled(&self) -> parser::VerificationEnabled {
+        self.verification
     }
 }
 
@@ -1658,9 +1668,16 @@ impl FnQualifiers {
     /// `static` / `static mut` item head: its body is checked in a constant context
     /// (`TypeAttrs::CONST_BODY`), while it is not a callable `const fn`.
     const STATIC_ITEM: u16 = 1 << 13;
+    const MODE_SHIFT: u32 = 14;
+    const MODE_MASK: u16 = 3 << Self::MODE_SHIFT;
+
+    pub fn fn_mode(self) -> tc::FnMode {
+        sig::fn_mode(u32::from(self.0 >> Self::MODE_SHIFT) << sig::FN_MODE_SHIFT)
+    }
 
     fn of_flags(flags: u32) -> Self {
         let mut bits = u16::from(flags & sig::CONST != 0);
+        bits |= (sig::fn_mode(flags) as u16) << Self::MODE_SHIFT;
         if flags & sig::PURE != 0 {
             bits |= Self::PURE;
         }
@@ -1728,20 +1745,10 @@ impl FnQualifiers {
     }
 
     pub(super) fn from_bits(bits: u16) -> Option<Self> {
-        let allowed = Self::CONST.0
-            | Self::ATTRS as u16
-            | Self::INTERNAL_SYMBOL
-            | Self::RENAMED_INTERNAL
-            | Self::WRITES_LIFETIMES
-            | Self::DEPRECATED_SAFE_2024
-            | Self::CONSUMES
-            | Self::ITEM_QUERY
-            | Self::PURE
-            | Self::CONST_STABLE
-            | Self::DO_NOT_CONST_CHECK
-            | Self::STATIC_ITEM;
+        // All 16 bits are assigned. Mode 3 is reserved and must never reach the decoder.
+        let valid_mode = bits & Self::MODE_MASK != Self::MODE_MASK;
         let valid_rename = bits & Self::RENAMED_INTERNAL == 0 || bits & Self::INTERNAL_SYMBOL != 0;
-        (bits & !allowed == 0 && valid_rename).then_some(Self(bits))
+        (valid_mode && valid_rename).then_some(Self(bits))
     }
 
     pub(super) fn bits(self) -> u16 {
@@ -1971,6 +1978,7 @@ impl FnHead<'_> {
     /// `legacy_const_generics`, or future signature flags.
     pub fn sig_meta(&self) -> blaze_build::FnSigMeta<'_> {
         blaze_build::FnSigMeta {
+            fn_mode: self.qualifiers.fn_mode(),
             c_variadic: self.c_variadic.then_some(self.inputs.len() as u32),
             legacy_const_generics: &self.legacy_const_generics,
         }
@@ -1979,8 +1987,9 @@ impl FnHead<'_> {
     /// Canonical type-checker [`tc::FnSig`] view of this function head, destructuring
     /// [`Self::sig_meta`] exhaustively so no signature flag can be silently dropped.
     pub fn fn_sig<'s>(&'s self, output: PTy, types: tc::PTys<'s>) -> tc::FnSig<'s> {
-        let blaze_build::FnSigMeta { c_variadic, legacy_const_generics } = self.sig_meta();
+        let blaze_build::FnSigMeta { fn_mode, c_variadic, legacy_const_generics } = self.sig_meta();
         tc::FnSig {
+            fn_mode,
             parent_count: self.parent,
             own_count: self.own,
             declared_count: self.declared,
@@ -2038,9 +2047,10 @@ pub struct CtorSig {
 impl CtorSig {
     /// Canonical type-checker [`tc::FnSig`] view of this tuple constructor.
     pub fn fn_sig<'s>(&'s self, types: tc::PTys<'s>) -> tc::FnSig<'s> {
-        let blaze_build::FnSigMeta { c_variadic, legacy_const_generics } =
+        let blaze_build::FnSigMeta { fn_mode, c_variadic, legacy_const_generics } =
             blaze_build::FnSigMeta::default();
         tc::FnSig {
+            fn_mode,
             parent_count: 0,
             own_count: self.generics,
             declared_count: self.generics,
@@ -9584,6 +9594,65 @@ pub fn p(q: fn(&u8) -> &u8) {}
                 other => panic!("expected E0081, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn identical_body_text_changes_identity_with_verification_gate() {
+        use crate::front2::consts::item_code_id;
+        let (plain, _, _) = world_of("fn run() {}");
+        let (feature, _, _) = world_of("#![feature(blaze_verify)] fn run() {}");
+        let (edition, _, _) = world_of("#![blaze::edition = \"2027\"] fn run() {}");
+        let key = checker_of(item(plain, "run"));
+        let text = Some("fn run() {}");
+        let disabled = item_code_id(plain, key, text);
+        let enabled = item_code_id(feature, key, text);
+        assert_ne!(disabled, enabled);
+        assert_eq!(enabled, item_code_id(edition, key, text));
+    }
+
+    #[test]
+    fn verification_modes_reach_signatures_and_round_trip_through_head_records() {
+        use crate::front2::head_record::{self, Head, HeadAt};
+        use blaze_typeck::FnMode;
+
+        let (names, sized, frame) = world_of("#![feature(blaze_verify)]
+            spec fn model() -> bool { true }
+            proof fn lemma() {}
+            fn run() {}");
+        let mut store = Store::new(sized, frame, a());
+        let mut keys = Keys::new_in(a());
+        for (name, mode) in [("model", FnMode::Spec), ("lemma", FnMode::Proof), ("run", FnMode::Exec)] {
+            let (want, key) = free(name)(names);
+            store.ensure(names, &mut keys, want).unwrap_or_else(|e| panic!("ensure {name}: {e:?}"));
+            let head = store.fns.get(&key).expect("function head");
+            assert_eq!(head.fn_sig(head.output, store.tys.view()).fn_mode, mode);
+            let record = head_record::from_store(&store, HeadAt::Fn(key)).expect("function record");
+            let bytes = head_record::encode(record, store.tys.view(), a()).expect("encode head");
+            let opened = head_record::decode(&bytes, Some(head.text), &store.tys, a()).expect("decode head");
+            let Head::Fn { head: back, .. } = &opened else {
+                panic!("expected a function record for {name}");
+            };
+            assert_eq!(back.sig_meta().fn_mode, mode);
+            let facts = head_record::FnRowFacts::from_fn_head(head, false, false);
+            let mut row = facts.to_le_bytes();
+            let restored = head_record::FnRowFacts::from_le_bytes(row).expect("decode fn row");
+            assert_eq!(restored.fn_mode, mode);
+            row[7] = 3;
+            assert!(head_record::FnRowFacts::from_le_bytes(row).is_err());
+        }
+    }
+
+    #[test]
+    fn function_mode_preserves_other_qualifiers() {
+        use super::{FnQualifiers, sig, tc};
+        for mode in [tc::FnMode::Exec, tc::FnMode::Proof, tc::FnMode::Spec] {
+            let flags = sig::with_fn_mode(sig::CONST | sig::PURE, mode);
+            let q = FnQualifiers::of_flags(flags);
+            assert_eq!(q.fn_mode(), mode);
+            assert!(q.is_const() && q.pure());
+            assert_eq!(FnQualifiers::from_bits(q.bits()), Some(q));
+        }
+        assert!(FnQualifiers::from_bits(FnQualifiers::MODE_MASK).is_none());
     }
 
     #[test]

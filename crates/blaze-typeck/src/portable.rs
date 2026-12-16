@@ -1579,7 +1579,7 @@ impl<'a> PortableTys<'a> {
     }
 
     /// Reassembles a node from the children returned by `PTys::children_of`, in that order.
-    fn rebuild(&mut self, node: PNode, children: &[PTy], defaults_tag: u64) -> Result<PTy, CheckError> {
+    pub(crate) fn rebuild(&mut self, node: PNode, children: &[PTy], defaults_tag: u64) -> Result<PTy, CheckError> {
         if let (PNode::Record(s, _), true) = (node, defaults_tag != 0) {
             let l = self.intern_list(children)?;
             return self.intern_record_with_defaults(s, l, defaults_tag);

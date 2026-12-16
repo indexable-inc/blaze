@@ -16,7 +16,7 @@
 extern crate std;
 
 pub mod body;
-pub use body::{ZirBody, ZirBodyView};
+pub use body::{FnMode, ZirBody, ZirBodyView};
 
 pub mod body_paths;
 mod bp_tree;
@@ -78,7 +78,7 @@ pub use outline::{
     SURFACE_DOMAIN, TokensRefused, outline, outline_auto_extensions, outline_fed_by, outline_hashed_by,
     outline_item, outline_tokens, outline_with, outline_with_extensions, written_visibility,
 };
-pub use parser::{Edition, Extensions, SyntaxKind, word_kind};
+pub use parser::{Edition, Extensions, SyntaxKind, VerificationEnabled, word_kind};
 pub use parallel::OutlinePar;
 pub use record::{MAGIC, ZirRecord, ZirRecordError, ZirView};
 /// A mapped file and a file under construction share one column interface.
@@ -90,7 +90,7 @@ pub use split::{
     common_prefix, common_suffix, join, part_digest, part_digests, resplit, speculate,
     split_top_level, split_top_level_par,
 };
-pub use syntax::{detect_blaze_extensions, parser_edition, place_bytes, syntax_kind, token_place};
+pub use syntax::{detect_blaze_extensions, detect_verification_enabled, parser_edition, place_bytes, syntax_kind, syntax_settings, token_place};
 
 /// No instruction, item, hygiene parent or expansion origin.
 pub const NONE: u32 = u32::MAX;
@@ -397,6 +397,7 @@ pub struct ZirFile {
     surface_names: Vec<[u8; 32]>,
     pub edition: Edition,
     pub extensions: Extensions,
+    pub verification: VerificationEnabled,
     pub(crate) source_len: u32,
     rendered_expansion: bool,
 }
@@ -404,7 +405,7 @@ pub struct ZirFile {
 impl ZirFile {
     /// Eagerly lower a source file, including its function bodies.
     pub fn parse(text: &str) -> Result<Self, ParseError> using alloc: Alloc<'_> {
-        lower::parse(text, Edition::CURRENT, Extensions::NONE, false)
+        lower::parse(text, Edition::CURRENT, Extensions::NONE, detect_verification_enabled(text), false)
     }
 
     pub fn token_text(&self, index: usize) -> &str { self.view().token_text(index) }
@@ -439,6 +440,7 @@ impl ZirFile {
         }
         let mut file = LinearGuard::new(Self::empty(self.edition, self.extensions), |f: ZirFile| f.drop_with(alloc));
         file.rendered_expansion = self.rendered_expansion;
+        file.verification = self.verification;
         file.source_len = hi - lo;
         file.strings.extend_from_slice(&self.strings[lo as usize..hi as usize]);
         file.raw_tokens.extend_from_slice(&self.raw_tokens[tokens.as_range()]);
@@ -479,7 +481,7 @@ impl ZirFile {
             hygiene: Vec::new(), token_inputs: Vec::new(), token_contexts: Vec::new(),
             origin_map: Vec::new(), holes: Vec::new(),
             surface_record: None, surface_digest: [0; 32], surface_names: Vec::new(),
-            edition, extensions, source_len: 0, rendered_expansion: false,
+            edition, extensions, verification: VerificationEnabled::Disabled, source_len: 0, rendered_expansion: false,
         }
     }
 }
@@ -510,7 +512,7 @@ impl DropWith<Alloc<'_>> for ZirFile {
 pub fn lower_file(bytes: &[u8], edition: Edition, ext: Extensions) -> Result<ZirFile, ParseError>
 using alloc: Alloc<'_> {
     let text = core::str::from_utf8(bytes).map_err(ParseError::Utf8)?;
-    lower::parse(text, edition, ext, true)
+    lower::parse(text, edition, ext, detect_verification_enabled(text), true)
 }
 
 /// An expansion or deferred body is a side slab, never a splice into the parent.

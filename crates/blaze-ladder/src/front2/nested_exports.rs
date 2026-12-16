@@ -263,7 +263,9 @@ enum Bad {
 }
 
 struct Walker<'a, 'c> {
-    reading: Reading<'a, 'c>,
+    edition: Edition,
+    cfg: CrateCfg<'c>,
+    alloc: Alloc<'a>,
     library: Option<(CrateItemKey, LibKey)>,
     /// [`walk_every`]: every fn, static and const of every block is listed and every body
     /// walked into, not only the texts that can hold an export.
@@ -282,7 +284,7 @@ struct Walker<'a, 'c> {
 
 /// Every export declared inside `top`, by a work list over the texts in it (module comment).
 pub fn walk<'a, 'c>(top: Top<'a>, reading: Reading<'a, 'c>) -> Result<Walk<'a>, NestedRefusal<'a>> {
-    walk_in(top, reading, false, false, None)
+    walk_in(top, reading, blaze_zir::detect_verification_enabled(top.text), false, false, None)
 }
 
 /// Every block-local export (`#[no_mangle]` / `#[export_name]`) declared inside `top`, with
@@ -294,7 +296,7 @@ pub(crate) fn walk_in_body_exports<'a, 'c>(
     top_body: Option<(LibKey, ItemKey)>,
     reading: Reading<'a, 'c>,
 ) -> Result<Walk<'a>, NestedRefusal<'a>> {
-    walk_in(top, reading, false, true, top_body)
+    walk_in(top, reading, blaze_zir::detect_verification_enabled(top.text), false, true, top_body)
 }
 
 /// Every fn, static and const declared inside `top` ([`Walk::locals`], each keyed by the rule
@@ -302,12 +304,22 @@ pub(crate) fn walk_in_body_exports<'a, 'c>(
 /// the same work list into every body. `top_body`: for a member's body, its container's library
 /// key and the member's checker key (the body key's inputs); `None` for a free item's.
 pub fn walk_every<'a, 'c>(top: Top<'a>, top_body: Option<(LibKey, ItemKey)>, reading: Reading<'a, 'c>) -> Result<Walk<'a>, NestedRefusal<'a>> {
-    walk_in(top, reading, true, false, top_body)
+    walk_every_with_verification(top, top_body, reading, blaze_zir::detect_verification_enabled(top.text))
+}
+
+pub(super) fn walk_every_with_verification<'a, 'c>(
+    top: Top<'a>,
+    top_body: Option<(LibKey, ItemKey)>,
+    reading: Reading<'a, 'c>,
+    verification: parser::VerificationEnabled,
+) -> Result<Walk<'a>, NestedRefusal<'a>> {
+    walk_in(top, reading, verification, true, false, top_body)
 }
 
 fn walk_in<'a, 'c>(
     top: Top<'a>,
     reading: Reading<'a, 'c>,
+    verification: parser::VerificationEnabled,
     every: bool,
     export_scan: bool,
     top_body: Option<(LibKey, ItemKey)>,
@@ -318,7 +330,8 @@ fn walk_in<'a, 'c>(
         exports: Covariant::new(CapVec::new(), alloc),
         locals: Covariant::new(CapVec::new(), alloc),
     };
-    let mut w = Walker { reading, library: top.library, every, export_scan, top_body, out };
+    let cfg = CrateCfg { atoms: reading.atoms, cfg_version: reading.cfg_version, verification };
+    let mut w = Walker { edition: reading.edition, cfg, alloc, library: top.library, every, export_scan, top_body, out };
     if !every && !mentions(top.text) {
         return Ok(w.out);
     }
@@ -394,15 +407,21 @@ impl<'a> Walk<'a> {
 }
 
 impl<'a, 'c> Walker<'a, 'c> {
+    fn outline(&self, text: &str) -> blaze_zir::file_items::Outline<'a> {
+        blaze_zir::file_items::outline_with_syntax(
+            text, self.edition, blaze_zir::Bodies::Skipped, parser::Extensions::NONE, self.cfg.verification, self.alloc,
+        )
+    }
+
     fn unbalanced(&self, within: u32) -> NestedRefusal<'a> {
-        match self.out.path(within, "", self.reading.alloc) {
+        match self.out.path(within, "", self.alloc) {
             Ok(p) => NestedRefusal::Unbalanced { path: p },
             Err(e) => e,
         }
     }
 
     fn refuse(&self, within: u32, last: &str, bad: Bad) -> NestedRefusal<'a> {
-        let path = match self.out.path(within, last, self.reading.alloc) {
+        let path = match self.out.path(within, last, self.alloc) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -421,7 +440,7 @@ impl<'a, 'c> Walker<'a, 'c> {
         if !(sig.contains("no_mangle") || sig.contains("export_name") || sig.contains("cfg")) {
             return Ok(Read::On { symbol: None });
         }
-        let low = blaze_zir::body::lower_signature(item_text, self.reading.edition, &mut CrateCfg::with_version(self.reading.atoms, self.reading.cfg_version), self.reading.alloc).map_err(|_| Bad::Cfg)?;
+        let low = blaze_zir::body::lower_signature(item_text, self.edition, &mut { self.cfg }, self.alloc).map_err(|_| Bad::Cfg)?;
         let v = low.view();
         if v.cfg_out() {
             return Ok(Read::Off);
@@ -463,7 +482,7 @@ impl<'a, 'c> Walker<'a, 'c> {
     /// One fn's, const's or static's body: the items of its blocks in row order.
     fn body(&mut self, at: u32) -> Result<(), NestedRefusal<'a>> {
         let b = self.out.bodies[at as usize];
-        let alloc = self.reading.alloc;
+        let alloc = self.alloc;
         let nested = with alloc = alloc { scan(b.text) };
         if nested.end == NestedEnd::Unbalanced {
             return Err(self.unbalanced(at));
@@ -517,7 +536,7 @@ impl<'a, 'c> Walker<'a, 'c> {
                         NestedKind::Static => LocalKind::Static,
                         _ => LocalKind::Const,
                     };
-                    let outline = blaze_zir::file_items::outline(item_text, self.reading.edition, alloc);
+                    let outline = self.outline(item_text);
                     let Some(entry) = outline.items().first() else { return Err(self.refuse(at, "", Bad::Attr("a block item the outline does not read"))) };
                     let name: &'a str = entry.name.and_then(|r| cut(item_text, r)).unwrap_or("_");
                     let symbol = match self.read(item_text, entry) {
@@ -570,7 +589,7 @@ impl<'a, 'c> Walker<'a, 'c> {
                     // `foreign_locals::declared` evaluates the extern block's own outer `#[cfg]` /
                     // `#[cfg_attr]` attributes before inspecting its children, returning an empty
                     // list for cfg-disabled blocks.
-                    let decls = match super::foreign_locals::declared(item_text, self.reading.edition, &mut CrateCfg::with_version(self.reading.atoms, self.reading.cfg_version), alloc) {
+                    let decls = match super::foreign_locals::declared(item_text, self.edition, &mut { self.cfg }, alloc) {
                         Ok((_, decls)) => decls,
                         // Mirror `locals.rs::Locals::keep`: a macro call inside an extern block
                         // in a written block module (e.g. ring's `prefixed_extern!`) expands into
@@ -623,8 +642,8 @@ impl<'a, 'c> Walker<'a, 'c> {
     /// never exports.
     fn items(&mut self, at: u32) -> Result<(), NestedRefusal<'a>> {
         let b = self.out.bodies[at as usize];
-        let alloc = self.reading.alloc;
-        let outline = blaze_zir::file_items::outline(b.text, self.reading.edition, alloc);
+        let alloc = self.alloc;
+        let outline = self.outline(b.text);
         let items = outline.items();
         let mut i = 0usize;
         while i < items.len() {
@@ -707,7 +726,9 @@ fn walk_top<'n, S: NamesSource<'n>>(names: S, key: LibKey, alloc: Alloc<'n>) -> 
     };
     let top = Top { text: it.text, name, library: Some((crate_key, key)) };
     let cfg_version = names.has_feature(0, "cfg_version").unwrap_or(false);
-    let walked = walk(top, Reading { edition, atoms, cfg_version, alloc }).map_err(|r| rule_refusal(name, r))?;
+    let reading = Reading { edition, atoms, cfg_version, alloc };
+    let walked = walk_in(top, reading, names.verification_enabled(0), false, false, None)
+        .map_err(|r| rule_refusal(name, r))?;
     Ok(Some((walked, name)))
 }
 

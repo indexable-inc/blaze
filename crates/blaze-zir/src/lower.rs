@@ -53,15 +53,16 @@ impl<'a> OutlineScratch<'a> {
     }
 }
 
-pub(crate) fn parse(text: &str, edition: Edition, ext: Extensions, outline: bool)
+pub(crate) fn parse(text: &str, edition: Edition, ext: Extensions, verification: parser::VerificationEnabled, outline: bool)
     -> Result<ZirFile, ParseError> using alloc: Alloc<'_>
 {
-    parse_entry_in::<SideBySide, ByTokens>(text, edition, ext, TopEntryPoint::SourceFile,
+    parse_entry_in::<SideBySide, ByTokens>(text, edition, ext, verification, TopEntryPoint::SourceFile,
         outline, outline, &mut OutlineScratch::new_in(alloc))
 }
 
 pub(crate) fn parse_entry_in<C: Compress, F: Feed>(
-    text: &str, edition: Edition, ext: Extensions, entry: TopEntryPoint, outline: bool, recover: bool,
+    text: &str, edition: Edition, ext: Extensions, verification: parser::VerificationEnabled,
+    entry: TopEntryPoint, outline: bool, recover: bool,
     scratch: &mut OutlineScratch<'_>,
 ) -> Result<ZirFile, ParseError> using alloc: Alloc<'_> {
     if text.len() > u32::MAX as usize { return Err(ParseError::TooLarge); }
@@ -73,6 +74,7 @@ pub(crate) fn parse_entry_in<C: Compress, F: Feed>(
         }
     }
     let mut file = LinearGuard::new(ZirFile::empty(edition, ext), move |f: ZirFile| f.drop_with(alloc));
+    file.verification = verification;
     file.source_len = text.len() as u32;
     file.strings.extend_from_slice(text.as_bytes());
     // The string pool begins with the original source. Every token range points into it:
@@ -112,6 +114,11 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
 ) -> Result<ZirFile, ParseError> using alloc: Alloc<'_> {
     let mut owner = LinearGuard::new(file, move |f: ZirFile| f.drop_with(alloc));
     let file = &mut *owner;
+    if !file.verification.is_enabled() && (file.rendered_expansion || entry == TopEntryPoint::MacroItems) {
+        let text = core::str::from_utf8(&file.strings[..file.source_len as usize])
+            .expect("ZIR source spellings are UTF-8");
+        file.verification = crate::detect_verification_enabled(text);
+    }
     let line_starts = &mut file.line_starts;
     line_starts.reserve((file.source_len as usize / 32).max(16));
     line_starts.push(0);
@@ -128,7 +135,8 @@ pub(crate) fn lower_tokens_in<C: Compress, F: Feed>(
         // A direct expansion is one parser stream. A block sliced out of a source
         // or rendered item keeps the fragment boundaries of its enclosing parse.
         let fragments = file.rendered_expansion || file.token_contexts.is_empty();
-        let tokens = Tokens::new(&file.raw_tokens, fragments).with_extensions(file.extensions);
+        let tokens = Tokens::new(&file.raw_tokens, fragments).with_extensions(file.extensions)
+            .with_verification(file.verification);
         let output = if outline { entry.parse_outline(tokens) } else { entry.parse(tokens) };
         (output, None)
     };

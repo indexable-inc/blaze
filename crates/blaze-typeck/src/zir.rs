@@ -571,12 +571,12 @@ pub struct Guarded<'a, T: DropWith<Alloc<'a>>> {
 }
 
 impl<'a, T: DropWith<Alloc<'a>>> Guarded<'a, T> {
-    fn new(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Self {
+    pub(crate) fn new(#[blaze::consumes] value: T, alloc: Alloc<'a>) -> Self {
         Self { value: Some(value), alloc }
     }
 
     // A public mutable reference would let callers swap storage independently of its allocator.
-    fn value_mut(&mut self) -> &mut T {
+    pub(crate) fn value_mut(&mut self) -> &mut T {
         self.value.as_mut().expect("guard holds its value until drop")
     }
 }
@@ -599,12 +599,16 @@ impl<'a, T: DropWith<Alloc<'a>>> core::ops::Deref for Guarded<'a, T> {
 #[blaze::linear]
 pub struct TypeckBody {
     pub owner: ItemKey,
+    pub fn_mode: blaze_zir::FnMode,
     pub edition: tc::Edition,
     pub params: Vec<tc::PatId>,
     pub root: ExprId,
     pub exprs: Vec<tc::Expr>,
+    /// Dense execution ids to original ZIR ids. Empty means identity.
+    pub source_exprs: Vec<ExprId>,
     pub expr_ranges: Vec<tc::Range>,
     pub pats: Vec<tc::Pat>,
+    pub source_pats: Vec<PatId>,
     pub pat_ranges: Vec<tc::Range>,
     pub stmts: Vec<tc::Stmt>,
     pub expr_lists: Vec<ExprId>,
@@ -658,6 +662,10 @@ pub struct TypeckBody {
     pub coroutine: Option<tc::CoroutineKind>,
     /// The `super let` statements, ascending (super_let.rs).
     pub super_lets: Vec<StmtId>,
+    /// Ghost bindings and verification blocks are recorded in ascending node order.
+    pub ghost_lets: Vec<StmtId>,
+    pub ghost_blocks: Vec<ExprId>,
+    pub proof_blocks: Vec<ExprId>,
     /// The `region r = expr;` statements, ascending (super_let.rs).
     pub region_stmts: Vec<StmtId>,
     /// Synthetic `let` statements from `with name = expr { ... }`, ascending (super_let.rs).
@@ -693,6 +701,8 @@ pub struct TypeckBody {
     pub inline_fors: Vec<InlineForSite>,
     /// `requires(...)` precondition expression ids for this function body.
     pub requires: Vec<ExprId>,
+    pub decreases: Vec<ExprId>,
+    pub recommends: Vec<ExprId>,
     /// `ensures(...)` postcondition expression ids for this function body.
     pub ensures: Vec<ExprId>,
     /// Return-value binding pattern for `ensures`, if any.
@@ -728,6 +738,8 @@ impl DropWith<Alloc<'_>> for TypeckBody {
     fn drop_with(self, alloc: Alloc<'_>) {
         self.params.drop_with(alloc);
         self.exprs.drop_with(alloc);
+        self.source_exprs.drop_with(alloc);
+        self.source_pats.drop_with(alloc);
         self.expr_ranges.drop_with(alloc);
         self.pats.drop_with(alloc);
         self.pat_ranges.drop_with(alloc);
@@ -759,6 +771,9 @@ impl DropWith<Alloc<'_>> for TypeckBody {
         self.expr_editions.drop_with(alloc);
         self.pat_editions.drop_with(alloc);
         self.super_lets.drop_with(alloc);
+        self.ghost_lets.drop_with(alloc);
+        self.ghost_blocks.drop_with(alloc);
+        self.proof_blocks.drop_with(alloc);
         self.region_stmts.drop_with(alloc);
         self.with_stmts.drop_with(alloc);
         self.with_blocks.drop_with(alloc);
@@ -772,20 +787,91 @@ impl DropWith<Alloc<'_>> for TypeckBody {
         self.mut_method_bases.drop_with(alloc);
         self.inline_fors.drop_with(alloc);
         self.requires.drop_with(alloc);
+        self.decreases.drop_with(alloc);
+        self.recommends.drop_with(alloc);
         self.ensures.drop_with(alloc);
     }
 }
 
 impl TypeckBody {
+    /// Begin an execution body or a conversion from ZIR with empty side columns.
+    pub(crate) fn empty(owner: ItemKey, edition: tc::Edition, root: ExprId) -> Self {
+        Self {
+            owner,
+            fn_mode: blaze_zir::FnMode::Exec,
+            edition,
+            params: Vec::new(),
+            root,
+            exprs: Vec::new(),
+            source_exprs: Vec::new(),
+            expr_ranges: Vec::new(),
+            pats: Vec::new(),
+            source_pats: Vec::new(),
+            pat_ranges: Vec::new(),
+            stmts: Vec::new(),
+            expr_lists: Vec::new(),
+            pat_lists: Vec::new(),
+            stmt_lists: Vec::new(),
+            arms: Vec::new(),
+            field_inits: Vec::new(),
+            field_pats: Vec::new(),
+            paths: Vec::new(),
+            path_marks: Vec::new(),
+            path_ns: Vec::new(),
+            segments: Vec::new(),
+            segment_ranges: Vec::new(),
+            type_lists: Vec::new(),
+            type_list_ranges: Vec::new(),
+            method_name_ranges: Vec::new(),
+            opt_types: Vec::new(),
+            fmt_uses: Vec::new(),
+            asm_pieces: Vec::new(),
+            asm_operands: Vec::new(),
+            asm_clobbers: Vec::new(),
+            asm_text: String::new(),
+            call_arg_ints: Vec::new(),
+            legacy_args: Vec::new(),
+            unsafe_blocks: Vec::new(),
+            synthetic_matches: Vec::new(),
+            expr_editions: Vec::new(),
+            pat_editions: Vec::new(),
+            coroutine: None,
+            super_lets: Vec::new(),
+            ghost_lets: Vec::new(),
+            ghost_blocks: Vec::new(),
+            proof_blocks: Vec::new(),
+            region_stmts: Vec::new(),
+            with_stmts: Vec::new(),
+            with_blocks: Vec::new(),
+            pat_regions: Vec::new(),
+            expr_regions: Vec::new(),
+            const_gaps: Vec::new(),
+            record_expr_schemas: Vec::new(),
+            closure_param_regions: Vec::new(),
+            loop_marks: Vec::new(),
+            for_indices_loops: Vec::new(),
+            mut_method_bases: Vec::new(),
+            inline_fors: Vec::new(),
+            requires: Vec::new(),
+            decreases: Vec::new(),
+            recommends: Vec::new(),
+            ensures: Vec::new(),
+            ensures_ret: None,
+        }
+    }
+
     /// Keep the converted columns after releasing the conversion arena.
     /// Type indices still refer to the caller's portable type table.
     pub fn copy_in<'a>(&self) -> Guarded<'a, TypeckBody> using alloc: Alloc<'a> {
         Guarded::new(TypeckBody {
             owner: self.owner,
+            fn_mode: self.fn_mode,
             edition: self.edition,
             params: Vec::from_slice(&self.params),
             root: self.root,
             exprs: Vec::from_slice(&self.exprs),
+            source_exprs: Vec::from_slice(&self.source_exprs),
+            source_pats: Vec::from_slice(&self.source_pats),
             expr_ranges: Vec::from_slice(&self.expr_ranges),
             pats: Vec::from_slice(&self.pats),
             pat_ranges: Vec::from_slice(&self.pat_ranges),
@@ -818,6 +904,9 @@ impl TypeckBody {
             pat_editions: Vec::from_slice(&self.pat_editions),
             coroutine: self.coroutine,
             super_lets: Vec::from_slice(&self.super_lets),
+            ghost_lets: Vec::from_slice(&self.ghost_lets),
+            ghost_blocks: Vec::from_slice(&self.ghost_blocks),
+            proof_blocks: Vec::from_slice(&self.proof_blocks),
             region_stmts: Vec::from_slice(&self.region_stmts),
             with_stmts: Vec::from_slice(&self.with_stmts),
             with_blocks: Vec::from_slice(&self.with_blocks),
@@ -831,6 +920,8 @@ impl TypeckBody {
             mut_method_bases: Vec::from_slice(&self.mut_method_bases),
             inline_fors: Vec::from_slice(&self.inline_fors),
             requires: Vec::from_slice(&self.requires),
+            decreases: Vec::from_slice(&self.decreases),
+            recommends: Vec::from_slice(&self.recommends),
             ensures: Vec::from_slice(&self.ensures),
             ensures_ret: self.ensures_ret,
         }, alloc)
@@ -840,11 +931,14 @@ impl TypeckBody {
     pub fn view<'b>(&'b self, types: PTys<'b>) -> tc::BodyView<'b> {
         tc::BodyView {
             owner: self.owner,
+            fn_mode: self.fn_mode,
             edition: self.edition,
             blaze_edition: None,
             params: &self.params,
             root: self.root,
             exprs: &self.exprs,
+            source_exprs: &self.source_exprs,
+            source_pats: &self.source_pats,
             expr_ranges: &self.expr_ranges,
             pats: &self.pats,
             pat_ranges: &self.pat_ranges,
@@ -866,6 +960,9 @@ impl TypeckBody {
             fmt_uses: &self.fmt_uses,
             coroutine: self.coroutine,
             super_lets: &self.super_lets,
+            ghost_lets: &self.ghost_lets,
+            ghost_blocks: &self.ghost_blocks,
+            proof_blocks: &self.proof_blocks,
             asm_pieces: &self.asm_pieces,
             asm_operands: &self.asm_operands,
             asm_clobbers: &self.asm_clobbers,
@@ -882,6 +979,8 @@ impl TypeckBody {
             for_indices_loops: &self.for_indices_loops,
             mut_method_bases: &self.mut_method_bases,
             requires: &self.requires,
+            decreases: &self.decreases,
+            recommends: &self.recommends,
             ensures: &self.ensures,
             ensures_ret: self.ensures_ret,
             region_stmts: &self.region_stmts,
@@ -914,7 +1013,7 @@ const fn range(r: blaze_surface::Range) -> tc::Range {
 /// Adds `id` of edition `ed` to the canonical runs `runs` (`BodyView::expr_editions`): a row
 /// only where the edition differs from the run `id` would otherwise fall in (the last row's,
 /// or `body` before any). Called with ascending ids, so the rows ascend.
-fn push_run<I>(runs: &mut Vec<(I, tc::Edition)>, id: I, ed: tc::Edition, body: tc::Edition) using alloc: Alloc<'_> {
+pub(crate) fn push_run<I>(runs: &mut Vec<(I, tc::Edition)>, id: I, ed: tc::Edition, body: tc::Edition) using alloc: Alloc<'_> {
     let cur = runs.last().map_or(body, |&(_, e)| e);
     if ed != cur {
         runs.push((id, ed));
@@ -1787,15 +1886,16 @@ impl Conv<'_, '_, '_, '_, '_> {
             Expr::Path(p) => tc::Expr::Path(self.path(p, true, PathNs::Value)?),
             Expr::Paren(i) => tc::Expr::Paren(i),
             Expr::Block { stmts, tail, scope, kind } => {
+                let stmts = self.stmts(stmts)?;
                 match kind {
                     // A `try` block is a block its `?`s break to, its tail already `Try::from_output`.
-                    BlockKind::Unsafe => {
-                        self.out.unsafe_blocks.push(e);
-                        tc::Expr::Block { stmts: self.stmts(stmts)?, tail, scope }
-                    }
-                    BlockKind::Plain | BlockKind::Try => tc::Expr::Block { stmts: self.stmts(stmts)?, tail, scope },
-                    BlockKind::Const => tc::Expr::ConstBlock { stmts: self.stmts(stmts)?, tail, scope },
+                    BlockKind::Plain | BlockKind::Try => {}
+                    BlockKind::Unsafe => self.out.unsafe_blocks.push(e),
+                    BlockKind::Ghost => self.out.ghost_blocks.push(e),
+                    BlockKind::Proof => self.out.proof_blocks.push(e),
+                    BlockKind::Const => return Ok(tc::Expr::ConstBlock { stmts, tail, scope }),
                 }
+                tc::Expr::Block { stmts, tail, scope }
             }
             Expr::If { cond, then, else_ } => tc::Expr::If { cond, then, else_ },
             Expr::Let { pat, init } => tc::Expr::Let { pat, init },
@@ -2562,58 +2662,19 @@ pub fn to_typeck<'a>(
         _ => blaze_surface::Edition::E2024,
     };
     let mut out = Guarded::new(TypeckBody {
-        owner,
-        edition: edition(ed),
-        params: Vec::new(),
-        root,
+        fn_mode: view.fn_mode(),
         exprs: Vec::with_capacity(view.exprs.len()),
         expr_ranges: Vec::with_capacity(view.exprs.len()),
         pats: Vec::with_capacity(view.pats.len()),
         pat_ranges: Vec::with_capacity(view.pats.len()),
         stmts: Vec::with_capacity(view.stmts.len()),
-        expr_lists: Vec::new(),
-        pat_lists: Vec::new(),
-        stmt_lists: Vec::new(),
-        arms: Vec::new(),
-        field_inits: Vec::new(),
-        field_pats: Vec::new(),
-        paths: Vec::new(),
-        path_marks: Vec::new(),
-        path_ns: Vec::new(),
-        segments: Vec::new(),
-        segment_ranges: Vec::new(),
-        type_lists: Vec::new(),
-        type_list_ranges: Vec::new(),
-        method_name_ranges: Vec::new(),
-        opt_types: Vec::new(),
-        fmt_uses: Vec::new(),
-        asm_pieces: Vec::new(),
-        asm_operands: Vec::new(),
-        asm_clobbers: Vec::new(),
-        asm_text: String::new(),
-        call_arg_ints: Vec::new(),
-        legacy_args: Vec::new(),
-        unsafe_blocks: Vec::new(),
-        synthetic_matches: Vec::new(),
-        expr_editions: Vec::new(),
-        pat_editions: Vec::new(),
-        coroutine: None,
         super_lets: blaze_zir::body::super_let::super_lets(view),
+        ghost_lets: blaze_zir::body::super_let::ghost_lets(view),
         region_stmts: blaze_zir::body::super_let::region_stmts(view),
         with_stmts: blaze_zir::body::super_let::with_stmts(view),
         with_blocks: blaze_zir::body::super_let::with_blocks(view),
-        pat_regions: Vec::new(),
-        expr_regions: Vec::new(),
-        const_gaps: Vec::new(),
-        record_expr_schemas: Vec::new(),
-        closure_param_regions: Vec::new(),
-        loop_marks: Vec::new(),
-        for_indices_loops: Vec::new(),
-        mut_method_bases: Vec::new(),
-        inline_fors: Vec::new(),
-        requires: Vec::new(),
-        ensures: Vec::new(),
         ensures_ret: view.ensures_ret(),
+        ..TypeckBody::empty(owner, edition(ed), root)
     }, alloc);
     for i in 0..view.exprs.len() {
         out.value_mut().expr_ranges.push(range(view.site(view.expr_range(ExprId(len(i)))?)?));
@@ -2669,6 +2730,12 @@ pub fn to_typeck<'a>(
     }
     for &id in view.ensures()? {
         c.out.ensures.push(ExprId(id));
+    }
+    for &id in view.decreases()? {
+        c.out.decreases.push(ExprId(id));
+    }
+    for &id in view.recommends()? {
+        c.out.recommends.push(ExprId(id));
     }
     // Each expression's edition is its first word's (rustc's `expr.span.edition()`): a word a
     // macro wrote is in its defining crate's edition (the mark's), any other the body's;
@@ -3831,6 +3898,189 @@ mod record_ops_tests {
             self.field_names.iter().find(|(nm, _, _)| *nm == name)
                 .map(|&(_, start, end)| &self.text.as_str()[start..end])
         }
+    }
+
+    /// Use the real parser, body lowerer and inference engine. Only the other items' heads
+    /// come from the fixture, so a dropped qualifier or block marker fails the test.
+    fn check_modes(src: &str, mode: blaze_zir::FnMode) -> tc::Checked<'static> {
+        use blaze_zir::FnMode;
+
+        struct VerifyCfg;
+        impl blaze_zir::body::Cfg for VerifyCfg {
+            fn atom(&mut self, _: &str, _: Option<&str>) -> blaze_zir::body::CfgAnswer {
+                blaze_zir::body::CfgAnswer::Yes
+            }
+
+            fn verification_enabled(&self) -> blaze_zir::VerificationEnabled {
+                blaze_zir::VerificationEnabled::Enabled
+            }
+        }
+
+        let mut fx = tc::fixture::Fx::new();
+        let unit = fx.unit();
+        let boolean = fx.ty(tc::PNode::Bool);
+        // The executable closure control must resolve Copy when it consumes x.
+        let sized = fx.tr("Sized", 1, Default::default(), &[]);
+        fx.lang(tc::LangItem::Sized, sized);
+        let copy = fx.tr("Copy", 1, Default::default(), &[]);
+        fx.lang(tc::LangItem::Copy, copy);
+        fx.imp("impl Copy for bool", 0, boolean, Some((copy, &[])), &[], Default::default());
+        let owner = fx.func("f", 0, &[], unit, Default::default());
+        fx.set_fn_mode(owner, mode);
+        let predicate = fx.func("predicate", 0, &[], boolean, Default::default());
+        fx.set_fn_mode(predicate, FnMode::Spec);
+        let lemma = fx.func("lemma", 0, &[], unit, Default::default());
+        fx.set_fn_mode(lemma, FnMode::Proof);
+        fx.func("runtime", 0, &[], boolean, Default::default());
+        let signature = fx.list(&[boolean]);
+        let pointer = fx.ty(tc::PNode::FnPtr(signature, tc::FnPtrHeader::RUST));
+        fx.func("take_ptr", 0, &[pointer], unit, Default::default());
+        let unit_signature = fx.list(&[unit]);
+        let unit_pointer = fx.ty(tc::PNode::FnPtr(unit_signature, tc::FnPtrHeader::RUST));
+        fx.func("take_unit_ptr", 0, &[unit_pointer], unit, Default::default());
+        let imp = fx.imp("impl bool", 0, boolean, None, &[], Default::default());
+        let method = fx.impl_fn(imp, "logical", true, &[boolean], boolean);
+        fx.set_fn_mode(method, FnMode::Spec);
+        let proof_method = fx.impl_fn(imp, "establish", true, &[boolean], unit);
+        fx.set_fn_mode(proof_method, FnMode::Proof);
+        fx.impl_fn(imp, "observe", true, &[boolean], boolean);
+        fx.finish();
+
+        let alloc = blaze_own::testing::heap().alloc();
+        let lowered = blaze_zir::body::lower_body_with_extensions(
+            src,
+            blaze_surface::Edition::E2024,
+            blaze_zir::Extensions::ALL_BLAZE,
+            &mut VerifyCfg,
+            &mut blaze_zir::body::NoModule,
+            alloc,
+        ).expect("verification body lowers");
+        let view = lowered.view();
+        assert!(view.diags.is_empty(), "{src}: {:?}", view.diags);
+        let mut tys = PortableTys::new_in(alloc);
+        let mut env = RecordTestTypes::new(alloc);
+        let body = with alloc = alloc { to_typeck(&view, owner, &mut tys, &mut env) }
+            .expect("verification body converts");
+        let body = with alloc = alloc { body.copy_in() };
+        assert_eq!(body.fn_mode, mode, "{src}");
+        let mut cx = tc::InferCtx::new_in(alloc);
+        let input = body.view(tys.view());
+        let checked = match tc::check(&input, &fx, &mut cx, &tc::Needs::new_in(alloc), alloc)
+            .expect("type checking completes")
+        {
+            tc::Outcome::Done(checked) => checked,
+            tc::Outcome::Need(need) => panic!("{src}: unexpected need {need:?}"),
+        };
+        {
+            let projection = with alloc = alloc { tc::project_exec(&input, &checked) };
+            match mode {
+                FnMode::Spec | FnMode::Proof => assert!(projection.expect("logical owner").is_none(), "{src}"),
+                FnMode::Exec if checked.diags.is_empty() => {
+                    let exec = projection.expect("project clean body").expect("executable owner");
+                    let runtime = exec.body();
+                    assert!(!runtime.needs_erasure(), "{src}");
+                    assert_eq!(runtime.exprs.len(), exec.checked().expr_ty.len(), "{src}");
+                    assert_eq!(runtime.pats.len(), exec.checked().local_ty.len(), "{src}");
+                    assert_eq!(runtime.source_expr(runtime.root), input.root, "{src}");
+                }
+                FnMode::Exec => assert!(matches!(
+                    projection,
+                    Err(tc::CheckError::Malformed(tc::Malformed::ExecProjection { owner: rejected })) if rejected == owner
+                ), "{src}"),
+            }
+        }
+        checked
+    }
+
+    #[test]
+    fn mode_violations_are_diagnosed_at_the_source_boundary() {
+        use blaze_zir::FnMode::{Exec, Proof, Spec};
+        use crate::DiagCode::{InvalidDecreases, ModeCall, ModeControl, ModeMutation, ModeRead};
+
+        for (mode, src, want) in [
+            (Exec, "fn f() { predicate(); }", ModeCall),
+            (Exec, "fn f() { lemma(); }", ModeCall),
+            (Exec, "fn f() { true.logical(); }", ModeCall),
+            (Exec, "fn f() { true.establish(); }", ModeCall),
+            (Exec, "fn f() { take_ptr(predicate); }", ModeCall),
+            (Exec, "fn f() { take_unit_ptr(lemma); }", ModeCall),
+            (Exec, "fn f() { ghost let (x, y) = (1, 2); let z = y; }", ModeRead),
+            (Exec, "fn f() { ghost let x = runtime(); }", ModeCall),
+            (Spec, "spec fn f() { runtime(); }", ModeCall),
+            (Spec, "spec fn f() { lemma(); }", ModeCall),
+            (Spec, "spec fn f() { true.observe(); }", ModeCall),
+            (Spec, "spec fn f() { true.establish(); }", ModeCall),
+            (Spec, "spec fn f() { let mut x = 1; x = 2; }", ModeMutation),
+            (Spec, "spec fn f() { let mut x = 1; x += 2; }", ModeMutation),
+            (Spec, "spec fn f() { let mut x = 1; let y = &mut x; }", ModeMutation),
+            (Spec, "spec fn f() { proof {} }", ModeControl),
+            (Spec, "spec fn f() requires ({ return; true }) {}", ModeControl),
+            (Proof, "proof fn f() { runtime(); }", ModeCall),
+            (Proof, "proof fn f() { true.observe(); }", ModeCall),
+            (Exec, "fn f() { let mut x = 0; proof { x = 1; } }", ModeMutation),
+            (Exec, "fn f() { let mut x = 0; proof { let r = &mut x; } }", ModeMutation),
+            (Exec, "fn f() { let mut x = 1; let r = &mut x; proof { let p = r; *p = 2; } }", ModeMutation),
+            (Exec, "fn f() { proof { return; } }", ModeControl),
+            (Exec, "fn f() { ghost { return true; } }", ModeControl),
+            (Exec, "fn f() requires runtime() {}", ModeCall),
+            (Exec, "fn f() recommends 1 {}", tc::DiagCode::Mismatch),
+            (Exec, "fn f() ensures runtime() {}", ModeCall),
+            (Exec, "fn f() recommends runtime() {}", ModeCall),
+            (Exec, "fn f() decreases runtime() {}", ModeCall),
+            (Exec, "fn f() decreases true {}", InvalidDecreases),
+            (Exec, "fn f() decreases (1, false) {}", InvalidDecreases),
+        ] {
+            let checked = check_modes(src, mode);
+            assert!(checked.diags.iter().any(|d| d.code == want), "{src}: {:?}", checked.diags);
+        }
+    }
+
+    #[test]
+    fn verification_blocks_restore_exec_and_hide_their_tail_values() {
+        use blaze_zir::FnMode::{Exec, Proof, Spec};
+
+        for (mode, src) in [
+            (Proof, "proof fn f() { predicate(); lemma(); ghost { predicate(); } }"),
+            (Proof, "proof fn f() { true.establish(); true.logical(); }"),
+            (Proof, "proof fn f() { let mut x = 1; x = 2; }"),
+            (Spec, "spec fn f() { predicate(); true.logical(); }"),
+            (Exec, "fn f() { true.observe(); }"),
+            (Exec, "fn f() { ghost let x = predicate(); proof { lemma(); x }; runtime(); ghost { x } }"),
+            (Exec, "fn f() { let x = runtime(); ghost { x }; proof { x } }"),
+            (Exec, "fn f() { let x = 1; ghost let y: u8 = x; let z: u8 = x; }"),
+            (Exec, "fn f() requires predicate() recommends true ensures predicate() decreases (1, 2) {}"),
+        ] {
+            let checked = check_modes(src, mode);
+            assert!(checked.diags.is_empty(), "{src}: {:?}", checked.diags);
+        }
+    }
+
+    #[test]
+    fn a_ghost_annotation_cannot_choose_a_runtime_integer_type() {
+        let checked = check_modes(
+            "fn f() { let x = 1; ghost let y: u8 = x; }",
+            blaze_zir::FnMode::Exec,
+        );
+        assert!(checked.diags.iter().any(|d| d.code == tc::DiagCode::Mismatch), "{:?}", checked.diags);
+        // The first binding is x. Runtime integer fallback must still choose i32.
+        assert_eq!(checked.types.view().node(checked.local_ty[0]), Ok(tc::PNode::Int(IntTy::I32)));
+    }
+
+    #[test]
+    fn verification_reads_do_not_capture_runtime_places() {
+        let checked = check_modes(
+            "fn f() { let x = true; let c = || { ghost { x }; proof { x }; }; }",
+            blaze_zir::FnMode::Exec,
+        );
+        assert!(checked.diags.is_empty(), "{:?}", checked.diags);
+        assert_eq!(checked.closures.len(), 1);
+        assert_eq!(checked.captures.len(), 0);
+        assert_eq!(checked.capture_places.len(), 0);
+        assert_eq!(checked.capture_projs.len(), 0);
+
+        let control = check_modes("fn f() { let x = true; let c = || x; }", blaze_zir::FnMode::Exec);
+        assert!(control.diags.is_empty(), "{:?}", control.diags);
+        assert_eq!(control.captures.len(), 1);
     }
 
     #[test]

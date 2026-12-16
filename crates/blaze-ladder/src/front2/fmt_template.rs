@@ -193,10 +193,14 @@ pub(crate) struct TemplateUnread {
 pub(crate) fn templates(body: &Body<'_>, alloc: Alloc<'static>) -> Result<Vec<(ExprId, Template), Alloc<'static>>, TemplateUnread> {
     let view = body.lowered.view();
     let mut out = Vec::new_in(alloc);
-    for (e, x) in body.typeck.exprs.iter().enumerate() {
+    let typed = body.typeck.view(blaze_typeck::PTys::EMPTY);
+    for (e, x) in typed.exprs.iter().enumerate() {
         let blaze_typeck::Expr::FormatArgs { .. } = x else { continue };
-        let id = ExprId(e as u32);
-        if let Some(t) = template(&view, id, alloc)? {
+        let id = typed.source_expr(ExprId(e as u32));
+        if let Some(t) = template(&view, id, alloc).map_err(|error| TemplateUnread {
+            expr: ExprId(e as u32),
+            what: error.what,
+        })? {
             out.push((id, t));
         }
     }

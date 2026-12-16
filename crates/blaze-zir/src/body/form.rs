@@ -1342,6 +1342,16 @@ impl TypeRef {
 // ---------------------------------------------------------------------------------------------
 // Bodies: expressions
 
+/// Runtime or verification-only function. The discriminants are the signature wire codes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+pub enum FnMode {
+    #[default]
+    Exec = 0,
+    Proof = 1,
+    Spec = 2,
+}
+
 /// The kind of a block that is not a coroutine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockKind {
@@ -1352,6 +1362,10 @@ pub enum BlockKind {
     Const,
     /// `try { }`: `?` inside breaks to it.
     Try,
+    /// `ghost { }`, checked as a specification.
+    Ghost,
+    /// `proof { }`, checked as a proof.
+    Proof,
 }
 
 /// What a `match` was written as: rustc's `hir::MatchSource`.
@@ -1615,6 +1629,8 @@ const fn block_code(k: BlockKind) -> u16 {
         BlockKind::Unsafe => 1,
         BlockKind::Const => 2,
         BlockKind::Try => 3,
+        BlockKind::Ghost => 4,
+        BlockKind::Proof => 5,
     }
 }
 
@@ -1764,6 +1780,8 @@ impl Expr {
                         1 => BlockKind::Unsafe,
                         2 => BlockKind::Const,
                         3 => BlockKind::Try,
+                        4 => BlockKind::Ghost,
+                        5 => BlockKind::Proof,
                         _ => return Err(err),
                     },
                 }

@@ -110,6 +110,12 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         f
     }
 
+    fn fn_sig_meta(&self, key: ItemKey) -> blaze_build::FnSigMeta<'_> {
+        let r = self.inner.fn_sig_meta(key);
+        self.note(format_args!("fn_sig_meta {key:?}"), |o| write!(o, "{r:?}"));
+        r
+    }
+
     fn c_variadic(&self, key: ItemKey) -> Option<u32> {
         let r = self.inner.c_variadic(key);
         self.note(format_args!("c_variadic {key:?}"), |o| write!(o, "{r:?}"));
@@ -648,6 +654,12 @@ impl<'a, P: FrontEnd> FrontEnd for Asked<'a, P> {
         let r = self.inner.ctor_of(key);
         self.note(format_args!("ctor_of {key:?}"), |o| write!(o, "{r:?}"));
         r
+    }
+
+    fn verification_enabled(&self, key: ItemKey) -> Option<parser::VerificationEnabled> {
+        let gate = self.inner.verification_enabled(key);
+        self.note(format_args!("verification_enabled {key:?}"), |o| write!(o, "{gate:?}"));
+        gate
     }
 
     fn code_of(&self, i: usize) -> ContentId {

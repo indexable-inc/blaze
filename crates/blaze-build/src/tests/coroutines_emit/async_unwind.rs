@@ -176,9 +176,10 @@ fn build_under(panic: Panic) -> Result<Made, BuildError> {
     };
     assert!(checked.diags.is_empty(), "diagnostics: {:?}", checked.diags);
     let sig = w.fx.sig_of(a).expect("the fn's signature");
-    let ordinal = crate::coroutines_in(&view).find(|c| c.1 == root).map(|c| c.0).expect("the body's root is its async block");
+    let exec = crate::exec_body(&view, &checked, Alloc::global())?;
+    let ordinal = crate::coroutines_in(&exec).find(|c| c.1 == root).map(|c| c.0).expect("the body's root is its async block");
     let mut table = PortableTys::new_in(Alloc::global());
-    let (env, output) = crate::coroutine_facts(&view, &checked, ordinal, sig.parent_count + sig.own_count, &mut table, Alloc::global())
+    let (env, output) = crate::coroutine_facts(&exec, ordinal, sig.parent_count + sig.own_count, &mut table, Alloc::global())
         .unwrap_or_else(|e| panic!("the coroutine's facts: {e}"));
     let rows = [(a, ordinal, env, output)];
     let states = RefCell::new(StdVec::new());

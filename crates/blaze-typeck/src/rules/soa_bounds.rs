@@ -1968,7 +1968,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 index_local: soa_pat,
                 is_mut,
             };
-            if self.check_soa_split_borrow(soa_pat, acc, None, None)? {
+            if self.mode == blaze_zir::FnMode::Exec && self.check_soa_split_borrow(soa_pat, acc, None, None)? {
                 self.soa_stmt_borrows.push((soa_pat, acc));
             }
         }
@@ -1978,7 +1978,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Hook run after a method call resolves (`rules/method.rs`): invalidates `SoaLenEnv`
     /// length proofs when calling a length-mutating method (`push`/`pop`/`clear`/`truncate`/`retain`).
     pub(crate) fn on_soa_method_call(&mut self, receiver: ExprId, name: Name) -> Result<(), Stop> {
-        if !is_length_mutating_method(name) {
+        if self.mode != blaze_zir::FnMode::Exec || !is_length_mutating_method(name) {
             return Ok(());
         }
         if let Some(root_pat) = self.local_of_expr(receiver)? {
@@ -2145,6 +2145,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Invalidates an index local's refinement on reassignment (`rules/op.rs`).
     pub(crate) fn invalidate_assigned_idx(&mut self, lhs: ExprId) -> Result<(), Stop> {
+        if self.mode != blaze_zir::FnMode::Exec {
+            return Ok(());
+        }
         if let Some(pat) = self.local_of_expr(lhs)? {
             self.soa_len_env.invalidate_idx(pat);
         }
@@ -2332,6 +2335,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         index: ExprId,
         idx_ty: Ty,
     ) -> Result<(), Stop> {
+        if self.mode != blaze_zir::FnMode::Exec {
+            return Ok(());
+        }
         let target_opt = self.container_ref_of_expr(base)?;
         let idx_local = self.index_local_of_expr(index)?;
         let base_ty = self.expr_ty.get(base.ix()).copied().unwrap_or(self.common.err);

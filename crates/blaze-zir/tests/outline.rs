@@ -931,7 +931,12 @@ fn parts_equal_whole(what: &str, text: &str) -> Result<usize, String> {
     let mut scratch = OutlineScratch::new_in(alloc);
     let alone: Vec<Outline<'static>> = parts
         .iter()
-        .map(|part| scratch.outline_item(&text[part.to_usize()], Edition::E2024, alloc))
+        .map(|part| with alloc = alloc {
+            scratch.outline_with_syntax(
+                &text[part.to_usize()], Edition::E2024, Bodies::Skipped,
+                whole.extensions(), whole.verification(),
+            )
+        })
         .collect();
     let put = with alloc = alloc {
         Assembled::new(parts.iter().zip(&alone).map(|(part, it)| (part.start, it))).to_outline()
@@ -1268,7 +1273,8 @@ fn token_shape(text: &str) -> Shape {
     let arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { .. });
     let tokens = token_record_of(text, arena.arena());
     let outline = with alloc = arena.arena().alloc() {
-        blaze_zir::file_items::outline_token_record(tokens).expect("a whole record has an outline")
+        blaze_zir::file_items::outline_token_record(tokens, blaze_zir::detect_verification_enabled(text))
+            .expect("a whole record has an outline")
     };
     let entries = outline.entries();
     let name =
@@ -1320,7 +1326,8 @@ fn token_digests(text: &str) -> Vec<ContentId> {
     let arena = blaze_own::testing::TestArena::new(blaze_own::testing::TestArenaOpts { .. });
     let tokens = token_record_of(text, arena.arena());
     let outline = with alloc = arena.arena().alloc() {
-        blaze_zir::file_items::outline_token_record(tokens).expect("a whole record has an outline")
+        blaze_zir::file_items::outline_token_record(tokens, blaze_zir::detect_verification_enabled(text))
+            .expect("a whole record has an outline")
     };
     outline.entries().iter().map(|entry| entry.digest).collect()
 }

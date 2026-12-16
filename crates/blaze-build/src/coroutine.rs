@@ -53,27 +53,30 @@ use crate::{
     build_do_machine_body, niche_of,
 };
 
-/// The async blocks of `body` with their ORDINALS: a block's position among its owner body's
+/// The executable async blocks with their ordinals, counting only the owner body's remaining
 /// `async` blocks in expression order (closure.rs `closures_in` is its sibling); the
 /// expression id is local to the body. The checker names a hidden coroutine by the
 /// SAME rule (`blaze_typeck::coroutine_id::async_ordinal`, `PNode::Coroutine`); this loop is
 /// kept, and tests/coroutine_id_agree.rs asserts the two agree.
-pub fn coroutines_in<'b>(body: &'b BodyView<'_>) -> impl Iterator<Item = (u32, ExprId)> + 'b {
+pub fn coroutines_in<'b>(
+    exec: &'b blaze_typeck::CheckedExecBody<'_>,
+) -> impl Iterator<Item = (u32, ExprId)> + 'b {
+    let body = exec.body();
     // An `ExprId` is a `u32`, so every index of `exprs` fits one.
     let mut async_n = 0u32;
     let mut closure_n = 0u32;
-    body.exprs.iter().enumerate().filter_map(move |(i, x)| match x {
-        Expr::AsyncBlock { .. } => {
-            let o = async_n;
+    body.exprs.iter().enumerate().filter_map(move |(i, x)| {
+        if matches!(x, Expr::AsyncBlock { .. }) {
+            let ordinal = async_n;
             async_n += 1;
-            Some((o, ExprId(i as u32)))
-        }
-        Expr::Closure { is_async, .. } => {
-            let o = closure_n;
+            Some((ordinal, ExprId(i as u32)))
+        } else if let Expr::Closure { is_async, .. } = x {
+            let ordinal = closure_n;
             closure_n += 1;
-            is_async.then_some((blaze_typeck::coroutine_id::CLOSURE_BASE + o, ExprId(i as u32)))
+            is_async.then_some((blaze_typeck::coroutine_id::CLOSURE_BASE + ordinal, ExprId(i as u32)))
+        } else {
+            None
         }
-        _ => None,
     })
 }
 
@@ -121,8 +124,7 @@ pub(crate) enum Stage {
 }
 
 pub(crate) fn build_ready<A: Allocator + Copy>(
-    body: &BodyView<'_>,
-    checked: &Checked<'_>,
+    exec: &blaze_typeck::CheckedExecBody<'_>,
     expr: ExprId,
     ordinal: u32,
     subst: &mut Subst<'_, '_>,
@@ -131,6 +133,8 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
     alloc: A,
     stage: Stage,
 ) -> Result<BuiltCoroutine<A>, BuildError> {
+    let body = &exec.body();
+    let checked = exec.checked();
     let Some(Expr::AsyncBlock { body: root, .. }) = body.exprs.get(expr.ix()).copied() else {
         return Err(BuildError::Unsupported { expr, what: "an async closure frame in AIR" });
     };
@@ -162,8 +166,7 @@ pub(crate) fn build_ready<A: Allocator + Copy>(
         local_exprs,
         upvar_identities,
     } = lower_ready_coroutine(
-        body,
-        checked,
+        exec,
         expr,
         root,
         output,
@@ -497,16 +500,17 @@ impl StateShape {
 /// closure's captures are in). The Reference, "Async blocks": "Async blocks capture variables
 /// from their environment using the same capture modes as closures."
 pub fn coroutine_facts(
-    body: &BodyView<'_>,
-    checked: &Checked<'_>,
+    exec: &blaze_typeck::CheckedExecBody<'_>,
     ordinal: u32,
     generics: u32,
     out: &mut PortableTys<'_>,
     scratch: Alloc<'_>,
 ) -> Result<(PTy, PTy), BuildError> {
+    let body = &exec.body();
+    let checked = exec.checked();
     let full = |_| BuildError::Malformed { what: "a coroutine's facts table is full" };
     let e =
-        coroutines_in(body).find(|c| c.0 == ordinal).map(|c| c.1).ok_or(BuildError::Malformed {
+        coroutines_in(exec).find(|c| c.0 == ordinal).map(|c| c.1).ok_or(BuildError::Malformed {
             what: "a coroutine ordinal past its owner body's async blocks",
         })?;
     let mut params: Vec<PTy, Alloc<'_>> = Vec::with_capacity_in(generics as usize, scratch);

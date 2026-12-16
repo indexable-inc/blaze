@@ -4605,7 +4605,14 @@ fn specialize_one_imported<'n, S: NamesSource<'n>>(
         at: tc::Range { start: 0, end: 0 },
         why: "lowering specialized generic inline for body failed",
     })?;
-    let spec_checked = unroll_concrete_body(r, prepared, &mut spec_body)?;
+    let mut spec_checked = unroll_concrete_body(r, prepared, &mut spec_body)?;
+    if !super::program::publish_exec(&mut spec_body, &mut spec_checked, alloc)? {
+        return Err(CheckFail::InlineFor {
+            owner: orig_key,
+            at: tc::Range { start: 0, end: 0 },
+            why: "a verification function cannot be specialized for execution",
+        });
+    }
     // Update `spec_head.text` so `FnFacts::text` and `symbols_of` see the expanded text.
     if let Some(exp) = spec_body.expanded_text {
         // Its failure stops the body: a head left with the unexpanded text is another fn's.

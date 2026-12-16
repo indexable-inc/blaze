@@ -18,7 +18,7 @@ use blaze_consteval::{
     Typed, value_of,
 };
 use blaze_ids::ContentId;
-use blaze_typeck::{Checked, Fetch, PTys};
+use blaze_typeck::{Checked, CheckedExecBody, Fetch, PTys};
 use blaze_build::{Abi, Adts, BuildError, Instance, InstanceKey, Intrinsic, StaticItem, Subst};
 /// The profile's overflow setting every build entry here takes (D101), for callers that do not
 /// name blaze-build.
@@ -59,6 +59,25 @@ pub mod special;
 
 /// Coroutine states laid out from types, then each coroutine built into its state (ASYNC.md P8).
 mod lay_states;
+
+/// Rejoin a front-end row with its separately stored check. Publication already
+/// projected both, so a verification row here would be a broken front-end seam.
+fn published_exec<'a, P: FrontEnd>(
+    program: &'a P,
+    i: usize,
+    done: &'a Checked<'static>,
+) -> Result<CheckedExecBody<'a>, RunError> {
+    let function = program.function(i);
+    let (body, _) = function.body.ok_or(RunError::OneBody {
+        key: function.key,
+        why: "a checked row has no published body",
+    })?;
+    CheckedExecBody::from_published(&body.view(program.body_types(i)), done)
+        .ok_or(RunError::OneBody {
+            key: function.key,
+            why: "an unprojected verification body reached code generation",
+        })
+}
 
 /// A function a stage refused: its path, for the words, and where its item is, for the finding.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -577,23 +596,25 @@ impl ClosureTable {
     }
 
     /// `alloc` holds the table's types for the build that keeps it, and each closure's scratch.
-    fn of<P: FrontEnd>(program: &P, checked: &[Option<Checked<'static>>], alloc: Alloc<'static>) -> ClosureTable {
+    fn of<P: FrontEnd>(program: &P, checked: &[Option<Checked<'static>>], alloc: Alloc<'static>) -> Result<ClosureTable, RunError> {
         let mut table = ClosureTable::new(alloc);
         for (i, done) in checked.iter().enumerate() {
             let Some(done) = done else { continue };
             let sig = program.sig(i);
             let generics = sig.parent_count + sig.own_count;
-            let Some((body, _)) = program.function(i).body else { continue };
-            table.add(&body.view(program.body_types(i)), done, generics, alloc);
+            let exec = published_exec(program, i, done)?;
+            table.add(&exec, generics, alloc);
         }
-        table
+        Ok(table)
     }
 
     /// The facts of every closure of `body` (checked as `checked`; `generics` its owner's
     /// parameter count, parents first), under the body's owner. A body whose owner already
     /// has rows (one fn body checked again for each of its const blocks) adds none: one body
     /// is one check, so its facts are the same.
-    pub fn add(&mut self, body: &blaze_typeck::BodyView<'_>, checked: &Checked<'_>, generics: u32, scratch: Alloc<'_>) {
+    pub fn add(&mut self, exec: &CheckedExecBody<'_>, generics: u32, scratch: Alloc<'_>) {
+        let body = &exec.body();
+        let checked = exec.checked();
         let owner = body.owner;
         let count = checked.closures.len() as u32;
         if count == 0 || self.rows.binary_search_by_key(&(owner, 0), |r| (r.0, r.1)).is_ok() {
@@ -1226,10 +1247,7 @@ impl<P: FrontEnd> Adts for FrontAdts<'_, P> {
     }
 
     fn fn_sig_meta(&self, item: ItemKey) -> blaze_build::FnSigMeta<'_> {
-        blaze_build::FnSigMeta {
-            c_variadic: self.0.c_variadic(item),
-            legacy_const_generics: self.0.legacy_const_generics(item),
-        }
+        self.0.fn_sig_meta(item)
     }
 
     fn c_variadic(&self, item: ItemKey) -> Option<u32> {
@@ -3250,8 +3268,6 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
             None => &adts,
         };
         let function = program.function(i);
-        let body = function.body.map(|(body, _)| body);
-        let view = body.map(|body| body.view(program.body_types(i)));
         let mut subst = Subst { args: &self.args, ground: &mut self.ground, scratch: self.alloc };
         let g = Global;
         // `drop_in_place::<T>` is built as `T`'s drop glue, never from its written body.
@@ -3292,7 +3308,10 @@ impl<'a, 'c, P: FrontEnd> BuildState<'a, 'c, P> {
         } else if let Some(variant) = ctor_row {
             // The ctor's own instance (a shim of it was taken above): its fields in, its value out.
             blaze_build::build_ctor_fn(function.key, variant, &program.sig(i), &mut subst, world, g)
-        } else if let (Some(view), Some(done)) = (view.as_ref(), done) {
+        } else if let Some(done) = done {
+            let exec = published_exec(program, i, done)?;
+            let view = &exec.body();
+            let done = exec.checked();
             if let Some(target) = dispatch.mono_outline {
                 blaze_build::build_mono_outline(view, done, &program.sig(i), target, &mut subst, world, g)
             } else if let Some(target) = dispatch.witness_body {
@@ -3812,6 +3831,9 @@ fn build_from<P: FrontEnd>(
         let mut ground = PortableTys::new_in(alloc);
         let mut static_instances = guard(Map::new(), alloc);
         let mut eval_vtables = guard(Map::new(), alloc);
+        // Validate every published pair before constant evaluation or coroutine
+        // discovery can consume the same checked rows.
+        let closures = ClosureTable::of(program_ref, &checked, alloc)?;
         let consts = with alloc = alloc {
             eval_consts(program_ref, &checked, &mut ground, &mut static_instances.0, &mut eval_vtables.0)
         }?;
@@ -3829,7 +3851,7 @@ fn build_from<P: FrontEnd>(
         })?;
         let checked_bodies = Bodies {
             checked: &checked,
-            closures: ClosureTable::of(program_ref, &checked, alloc),
+            closures,
             coroutines: crate::front2::coroutines::Coroutines::of(program_ref, &checked, alloc),
             const_at: crate::front2::const_at::ConstTable::new_in(g),
             overflow,
@@ -4164,8 +4186,7 @@ mod missing_record_retry_tests {
     impl FrontEnd for LazyMissingFront<'_> {
         fn fn_count(&self) -> usize { FrontEnd::fn_count(&self.inner) }
         fn function(&self, i: usize) -> FnFacts<'_> { FrontEnd::function(&self.inner, i) }
-        fn c_variadic(&self, key: ItemKey) -> Option<u32> { FrontEnd::c_variadic(&self.inner, key) }
-        fn legacy_const_generics(&self, key: ItemKey) -> &[u32] { FrontEnd::legacy_const_generics(&self.inner, key) }
+        fn fn_sig_meta(&self, key: ItemKey) -> blaze_build::FnSigMeta<'_> { FrontEnd::fn_sig_meta(&self.inner, key) }
         fn fn_abi(&self, key: ItemKey) -> Option<Abi> { FrontEnd::fn_abi(&self.inner, key) }
         fn entry(&self) -> Option<usize> { FrontEnd::entry(&self.inner) }
         fn types(&self) -> PTys<'_> { FrontEnd::types(&self.inner) }
@@ -4261,6 +4282,9 @@ mod missing_record_retry_tests {
             FrontEnd::discriminant(&self.inner, adt, variant)
         }
         fn ctor_of(&self, key: ItemKey) -> Option<(ItemKey, u32)> { FrontEnd::ctor_of(&self.inner, key) }
+        fn verification_enabled(&self, key: ItemKey) -> Option<parser::VerificationEnabled> {
+            FrontEnd::verification_enabled(&self.inner, key)
+        }
         fn code_of(&self, i: usize) -> ContentId { FrontEnd::code_of(&self.inner, i) }
         // The rest forwarded to the inner program (the seam has no default answer to give: a
         // double answering "none" would be the fallback the defaults were removed for).

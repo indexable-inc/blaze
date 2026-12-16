@@ -71,6 +71,21 @@ const THROUGH_RAW: u8 = 1;
 const DIRECT: u8 = 2;
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
+    /// Proofs may write their own mutable bindings. A reference stored in
+    /// such a binding can still point into runtime memory, so its pointee
+    /// (including through implicit deref) is not covered by this proof.
+    pub(super) fn logical_mutation_allowed(&self, expr: Expr) -> Result<bool, Stop> {
+        let (Expr::Assign { lhs, .. } | Expr::AssignOp { lhs, .. }
+            | Expr::Ref { operand: lhs, .. } | Expr::RawRef { operand: lhs, .. }
+            | Expr::OutRef { operand: lhs }) = expr else {
+            return Ok(false);
+        };
+        let Expr::Local(p) = self.body.expr(self.unparen(lhs)?)? else {
+            return Ok(false);
+        };
+        Ok(self.ghost_binding(p) && matches!(self.body.pat(p)?, Pat::Bind { ann, .. } if ann.mutable))
+    }
+
     /// Upgrades every overloaded dereference a mutable place goes through to `DerefMut` (the
     /// module doc).
     pub(crate) fn mut_places(&mut self) -> Result<(), Stop> {
@@ -90,6 +105,10 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         let mut roots: Vec<ExprId, Alloc<'a>> = Vec::new_in(self.alloc);
         self.mutable_roots(&mut roots)?;
         while let Some(root) = roots.pop() {
+            // A rejected logical write must never upgrade the runtime borrow.
+            if self.expr_mode(root) != blaze_zir::FnMode::Exec {
+                continue;
+            }
             let mut x = root;
             let mut how = DIRECT;
             loop {

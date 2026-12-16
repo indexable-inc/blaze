@@ -97,8 +97,8 @@ fn digest_batch<C: Compress>(
     out.map(ContentId)
 }
 
-/// One top-level part of a file and the digest of its bytes ([`part_digest`]): with the edition,
-/// the key of its outline ([`outline_item`](crate::outline_item)).
+/// A part's byte digest ([`part_digest`]) identifies its text. Outline reuse also requires
+/// the file's edition, extensions and verification gate ([`crate::file_items::outline_with_syntax`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Part {
     pub range: Range,

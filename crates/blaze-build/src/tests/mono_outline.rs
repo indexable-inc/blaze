@@ -275,7 +275,9 @@ fn as_ref_style_generic_outlines_1x_across_three_types_with_exact_drop_order() {
     let checked = check_body(&w, &b, PROCESS_FN, proc_root);
     let proc_sig = w.sig(PROCESS_FN).unwrap();
     let opts = crate::OutlineOpts::for_generic(1);
-    let plan = crate::plan_mono_outlines(&b.view(PROCESS_FN, proc_root), &checked, &proc_sig, &opts, Global);
+    let view = b.view(PROCESS_FN, proc_root);
+    let exec = crate::exec_body(&view, &checked, blaze_own::Alloc::global()).unwrap();
+    let plan = crate::plan_mono_outlines(&exec, &proc_sig, &opts, Global);
     assert_eq!(plan.stats.outlined_regions, 1, "must outline 1 monomorphic suffix");
     assert_eq!(plan.regions[0].live_ins.len(), 2, "live-ins: (base: i32, extracted: i32)");
 
@@ -488,7 +490,9 @@ fn cold_concrete_panic_suffix_outlines_1x_across_three_types() {
     let checked = check_body(&w, &b, COLD_CHECK_FN, root);
     let sig = w.sig(COLD_CHECK_FN).unwrap();
     let opts = crate::OutlineOpts::for_generic(1);
-    let plan = crate::plan_mono_outlines(&b.view(COLD_CHECK_FN, root), &checked, &sig, &opts, Global);
+    let view = b.view(COLD_CHECK_FN, root);
+    let exec = crate::exec_body(&view, &checked, blaze_own::Alloc::global()).unwrap();
+    let plan = crate::plan_mono_outlines(&exec, &sig, &opts, Global);
     assert_eq!(plan.stats.outlined_regions, 1);
     assert_eq!(plan.stats.cold_regions, 1);
     assert!(plan.regions[0].is_cold_suffix);
@@ -551,7 +555,9 @@ fn negative_soundness_rejects_generic_use_type_id_and_mid_region_drop() {
         let root = b.block(&[], Some(xl));
         let checked = check_body(&w, &b, ItemKey(730), root);
         let sig = w.sig(ItemKey(730)).unwrap();
-        let plan = crate::plan_mono_outlines(&b.view(ItemKey(730), root), &checked, &sig, &opts, Global);
+        let view = b.view(ItemKey(730), root);
+        let exec = crate::exec_body(&view, &checked, blaze_own::Alloc::global()).unwrap();
+        let plan = crate::plan_mono_outlines(&exec, &sig, &opts, Global);
         assert_eq!(plan.stats.outlined_regions, 0);
     }
 
@@ -575,7 +581,9 @@ fn negative_soundness_rejects_generic_use_type_id_and_mid_region_drop() {
         let root = b.block(&[s0], Some(sum));
         let checked = check_body(&w, &b, ItemKey(731), root);
         let sig = w.sig(ItemKey(731)).unwrap();
-        let plan = crate::plan_mono_outlines(&b.view(ItemKey(731), root), &checked, &sig, &opts, Global);
+        let view = b.view(ItemKey(731), root);
+        let exec = crate::exec_body(&view, &checked, blaze_own::Alloc::global()).unwrap();
+        let plan = crate::plan_mono_outlines(&exec, &sig, &opts, Global);
         assert_eq!(plan.stats.outlined_regions, 0, "TypeId::of::<T>() must never be outlined");
     }
 
@@ -605,7 +613,9 @@ fn negative_soundness_rejects_generic_use_type_id_and_mid_region_drop() {
         let root = b.block(&[s0, s1], Some(tail));
         let checked = check_body(&w, &b, ItemKey(732), root);
         let sig = w.sig(ItemKey(732)).unwrap();
-        let plan = crate::plan_mono_outlines(&b.view(ItemKey(732), root), &checked, &sig, &opts, Global);
+        let view = b.view(ItemKey(732), root);
+        let exec = crate::exec_body(&view, &checked, blaze_own::Alloc::global()).unwrap();
+        let plan = crate::plan_mono_outlines(&exec, &sig, &opts, Global);
         assert_eq!(plan.stats.outlined_regions, 0, "mid-region drop of generic T must never be outlined");
     }
 }

@@ -112,6 +112,7 @@ fn try_outline_parts<'a>(
     let shared = par.shared_alloc();
     let mut jobs = with alloc = shared.local() { batches(ranges, text.len(), count) };
     let edition = parser_edition(edition);
+    let verification = crate::detect_verification_enabled(text);
     par.for_each_mut(jobs.as_mut_slice(), |job, scratch| {
         let mut scratch = OutlineScratch::new_in(scratch);
         let output = shared.local();
@@ -128,6 +129,7 @@ fn try_outline_parts<'a>(
                 edition,
                 bodies,
                 extensions,
+                verification,
                 first,
                 &mut scratch,
             ) else {

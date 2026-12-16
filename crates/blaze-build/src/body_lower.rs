@@ -162,34 +162,7 @@ impl<A: Allocator> DirectAirLowering<A> {
     }
 }
 
-/// Controls whether `requires`/`ensures` contract clauses lower into optimizer-visible
-/// [`StmtKind::Assume`] statements (Rule 3 / Rule 74: unverified contract predicates must
-/// never silently become UB-inducing optimizer assumptions).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ContractAssumeMode {
-    /// Emit [`StmtKind::Assume`] ONLY when `verified_contracts` is `true` (backed by a
-    /// machine-checked proof certificate from `blaze-verify` / `blaze-cert`).
-    VerifiedOnly,
-    /// Explicitly trusted contract assumptions (e.g., an audited `#[blaze::trust]` boundary):
-    /// always emit [`StmtKind::Assume`] for `body.requires` / `body.ensures`.
-    TrustedExplicit,
-}
-
-impl ContractAssumeMode {
-    /// Returns `true` iff `requires`/`ensures` predicates may lower into [`StmtKind::Assume`].
-    #[inline]
-    pub const fn may_emit_assume(self, verified_contracts: bool) -> bool {
-        match self {
-            ContractAssumeMode::VerifiedOnly => verified_contracts,
-            ContractAssumeMode::TrustedExplicit => true,
-        }
-    }
-}
-
-/// Lower a checked function instance into Stage A AIR in `alloc`.
-///
-/// Defaults to [`ContractAssumeMode::VerifiedOnly`] with `verified_contracts = false` so
-/// unverified `requires`/`ensures` clauses never silently emit UB-inducing [`StmtKind::Assume`].
+/// Lower an executable function into Stage A AIR. Verification clauses stay in typeck.
 pub fn lower_checked_to_air<A: Allocator + Copy>(
     body: &BodyView<'_>,
     checked: &Checked<'_>,
@@ -198,33 +171,10 @@ pub fn lower_checked_to_air<A: Allocator + Copy>(
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<LoweredAir<A>, BuildError> {
-    lower_checked_to_air_with_contracts(
-        body,
-        checked,
-        sig,
-        subst,
-        adts,
-        alloc,
-        ContractAssumeMode::VerifiedOnly,
-        false,
-    )
-}
-
-/// Lower a checked function instance into Stage A AIR with explicit contract-assumption gating.
-pub fn lower_checked_to_air_with_contracts<A: Allocator + Copy>(
-    body: &BodyView<'_>,
-    checked: &Checked<'_>,
-    sig: &FnSig<'_>,
-    subst: &mut Subst<'_, '_>,
-    adts: &dyn Adts,
-    alloc: A,
-    contract_assume_mode: ContractAssumeMode,
-    verified_contracts: bool,
-) -> Result<LoweredAir<A>, BuildError> {
+    let exec = crate::exec_body(body, checked, subst.scratch)?;
     let erased = Erased::new(&alloc);
     lower_checked_direct(
-        body, checked, sig, subst, adts, alloc, LowerEntry::Owned { source_entry: true },
-        contract_assume_mode, verified_contracts,
+        &exec, sig, subst, adts, alloc, LowerEntry::Owned { source_entry: true },
     )?.into_owned(erased.handle())
 }
 
@@ -236,21 +186,16 @@ pub(crate) enum LowerEntry {
 }
 
 pub(crate) fn lower_checked_direct<A: Allocator + Copy>(
-    body: &BodyView<'_>,
-    checked: &Checked<'_>,
+    exec: &blaze_typeck::CheckedExecBody<'_>,
     sig: &FnSig<'_>,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
     alloc: A,
     entry: LowerEntry,
-    contract_assume_mode: ContractAssumeMode,
-    verified_contracts: bool,
 ) -> Result<DirectAirLowering<A>, BuildError> {
-    if !checked.diags.is_empty() {
-        return Err(BuildError::Diagnostics {
-            count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
-        });
-    }
+    let body = &exec.body();
+    let checked = exec.checked();
+    crate::exec_mode(sig.fn_mode)?;
     let generics = sig.parent_count.checked_add(sig.own_count);
     let (source_entry, wrong_args) = match entry {
         LowerEntry::Build => {
@@ -280,11 +225,9 @@ pub(crate) fn lower_checked_direct<A: Allocator + Copy>(
     with alloc = arena
     {
         let mut cx = Lower::new(body, checked, subst, adts, backing, arena);
-        cx.contract_assume_mode = contract_assume_mode;
-        cx.verified_contracts = verified_contracts;
         #[cfg(test)]
         crate::lowering_counts::visit();
-        cx.function(sig)?;
+        cx.function(exec, sig)?;
         cx.finish_direct(source_entry)
     }
 }
@@ -300,23 +243,22 @@ pub fn lower_closure_to_air<A: Allocator + Copy>(
     alloc: A,
 ) -> Result<LoweredAir<A>, BuildError> {
     let erased = Erased::new(&alloc);
-    lower_closure_direct(body, checked, closure, which, subst, adts, alloc)?.into_owned(erased.handle())
+    crate::exec_mode(adts.fn_sig_meta(body.owner).fn_mode)?;
+    let exec = crate::exec_body(body, checked, subst.scratch)?;
+    let closure = exec.expr(closure).ok_or(malformed("a verification closure reached AIR"))?;
+    lower_closure_direct(&exec, closure, which, subst, adts, alloc)?.into_owned(erased.handle())
 }
 
 pub(crate) fn lower_closure_direct<A: Allocator + Copy>(
-    body: &BodyView<'_>,
-    checked: &Checked<'_>,
+    exec: &blaze_typeck::CheckedExecBody<'_>,
     closure: ExprId,
     which: FnTrait,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
     alloc: A,
 ) -> Result<DirectAirLowering<A>, BuildError> {
-    if !checked.diags.is_empty() {
-        return Err(BuildError::Diagnostics {
-            count: u32::try_from(checked.diags.len()).unwrap_or(u32::MAX),
-        });
-    }
+    let body = &exec.body();
+    let checked = exec.checked();
     let erased = Erased::new(&alloc);
     let arena = erased.handle();
     let backing = alloc;
@@ -354,8 +296,7 @@ pub(super) struct CoroLower {
 
 #[expect(clippy::too_many_arguments, reason = "explicit coroutine lowering inputs avoid ambient state")]
 pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
-    body: &BodyView<'_>,
-    checked: &Checked<'_>,
+    exec: &blaze_typeck::CheckedExecBody<'_>,
     expr: ExprId,
     root: ExprId,
     output: PTy,
@@ -365,12 +306,13 @@ pub(crate) fn lower_ready_coroutine<A: Allocator + Copy>(
     adts: &dyn Adts,
     backing: A,
 ) -> Result<ReadyCoroutine<A>, BuildError> {
+    let body = &exec.body();
+    let checked = exec.checked();
     let erased = Erased::new(backing);
     let arena = erased.handle();
     with alloc = arena
     {
         let mut cx = Lower::new(body, checked, subst, adts, backing, arena);
-        cx.is_closure = true;
         cx.track_identities = true;
         let entry = cx.block(BlockKind::Normal)?;
         cx.begin(entry)?;
@@ -685,9 +627,6 @@ struct Lower<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> {
     bindings: Vec<Option<PlaceId>, A>,
     capture_fields: Vec<blaze_typeck::EnvField, A>,
     captures: Vec<closure::CapturePlace, A>,
-    is_closure: bool,
-    contract_assume_mode: ContractAssumeMode,
-    verified_contracts: bool,
     live: Vec<Live, A>,
     // Places borrowed by the current let initializer, including through branch results.
     active_extended: Vec<ExprId, A>,
@@ -795,9 +734,6 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
             bindings,
             capture_fields: Vec::new_in(backing),
             captures: Vec::new_in(backing),
-            is_closure: false,
-            contract_assume_mode: ContractAssumeMode::VerifiedOnly,
-            verified_contracts: false,
             live: Vec::new_in(backing),
             active_extended: Vec::new_in(backing),
             defers: Vec::new_in(backing),
@@ -849,7 +785,11 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
         Ok(Some(block))
     }
 
-    fn function(&mut self, sig: &FnSig<'_>) -> Result<(), BuildError> using alloc: Alloc<'a>
+    fn function(
+        &mut self,
+        exec: &blaze_typeck::CheckedExecBody<'_>,
+        sig: &FnSig<'_>,
+    ) -> Result<(), BuildError> using alloc: Alloc<'a>
     {
         self.using_caps = crate::UsingCapList::from_sig(sig);
         let entry = self.block(BlockKind::Normal)?;
@@ -921,13 +861,7 @@ impl<'a, 'b, 'v, 'c, 'g, 's, 't, A: Allocator + Copy> Lower<'a, 'b, 'v, 'c, 'g, 
                 self.bind_pattern(pat, place)?;
             }
         }
-        if self.contract_assume_mode.may_emit_assume(self.verified_contracts) {
-            for &require in self.body.requires {
-                let value = self.operand(require)?;
-                self.emit(StmtKind::Assume(value), self.span(require))?;
-            }
-        }
-        self.plan_outlines(sig)?;
+        self.plan_outlines(exec, sig)?;
         self.lower_into(self.body.root, ret)?;
         if self.current.is_some() {
             self.return_now(self.span(self.body.root))?;
@@ -1618,15 +1552,6 @@ using alloc: Alloc<'a> {
 
     fn return_now(&mut self, span: Span) -> Result<(), BuildError> using alloc: Alloc<'a>
     {
-        if !self.is_closure && self.contract_assume_mode.may_emit_assume(self.verified_contracts) {
-            if let Some(pat) = self.body.ensures_ret {
-                self.bind(pat, self.ret.ok_or(malformed("missing AIR return place"))?)?;
-            }
-            for &ensure in self.body.ensures {
-                let cond = self.operand(ensure)?;
-                self.emit(StmtKind::Assume(cond), self.span(ensure))?;
-            }
-        }
         self.exit_scope(0, 0, span)?;
         if let Some((dest, ty, ready)) = self.ready {
             let ret = self.ret.ok_or(malformed("missing coroutine return place"))?;
@@ -1649,10 +1574,8 @@ using alloc: Alloc<'a> {
 }
 
 #[cfg(test)]
-mod contract_assume_tests {
-    use super::{
-        ContractAssumeMode, lower_checked_to_air, lower_checked_to_air_with_contracts,
-    };
+mod contract_erasure_tests {
+    use super::lower_checked_to_air;
     use blaze_typeck::typed_body::StmtKind;
     use blaze_own::{DropWith, LinearGuard};
     use blaze_typeck::{
@@ -1698,7 +1621,7 @@ mod contract_assume_tests {
     }
 
     #[test]
-    fn verified_only_suppresses_unverified_contract_assumes_and_emits_when_verified() {
+    fn verification_clauses_never_reach_air() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut world = Fx::new();
         let u32_ty = world.u32();
@@ -1710,13 +1633,19 @@ mod contract_assume_tests {
         let zero = body.int_valued(None, 0);
         let req_x = body.local(x);
         let req_expr = body.bin(BinOp::Gt, req_x, zero);
+        let recommendation = body.bool();
+        let measure = body.local(x);
         let ens_expr = body.bool();
         let ret_expr = body.local(x);
         let root = body.block(&[], Some(ret_expr));
         let reqs = [req_expr];
         let enss = [ens_expr];
+        let recommendations = [recommendation];
+        let measures = [measure];
         let mut view = body.view(owner, root);
         view.requires = &reqs;
+        view.recommends = &recommendations;
+        view.decreases = &measures;
         view.ensures = &enss;
 
         let mut infer = InferCtx::new_in(alloc);
@@ -1728,34 +1657,22 @@ mod contract_assume_tests {
         };
         assert!(checked.diags.is_empty(), "{:?}", checked.diags);
 
+        let projected = with alloc = alloc { blaze_typeck::project_exec(&view, &checked) };
+        let exec = projected.expect("clean projection").expect("runtime function");
+        let runtime = exec.body();
+        assert!(runtime.requires.is_empty() && runtime.ensures.is_empty());
+        assert!(runtime.recommends.is_empty() && runtime.decreases.is_empty());
+        assert_eq!(runtime.exprs.len(), 2);
+        assert_eq!(exec.checked().expr_ty.len(), runtime.exprs.len());
+        for clause in [req_expr, recommendation, measure, ens_expr] {
+            assert_eq!(exec.expr(clause), None);
+        }
+        assert_eq!(exec.verification().body.decreases, &measures);
+        assert_eq!(exec.verification().checked.expr_ty.len(), view.exprs.len());
+
         let facts = ContractFacts { world: &world };
         let sig = world.sig_of(owner).expect("signature");
 
-        let count_assumes = |mode: ContractAssumeMode, verified: bool| -> usize {
-            let mut ground = PortableTys::new_in(alloc);
-            let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
-            let air = lower_checked_to_air_with_contracts(
-                &view,
-                &checked,
-                &sig,
-                &mut subst,
-                &facts,
-                alloc,
-                mode,
-                verified,
-            )
-            .expect("lower AIR");
-            let air = LinearGuard::new(air, |air| air.drop_with(alloc));
-            let verified_air = air.body.verify().expect("valid AIR");
-            verified_air
-                .view()
-                .statements
-                .iter()
-                .filter(|stmt| matches!(stmt.kind, StmtKind::Assume(_)))
-                .count()
-        };
-
-        // Default `lower_checked_to_air` and `VerifiedOnly` with `verified = false` MUST NOT emit `Assume`.
         {
             let mut ground = PortableTys::new_in(alloc);
             let mut subst = Subst { args: &[], ground: &mut ground, scratch: alloc };
@@ -1771,22 +1688,5 @@ mod contract_assume_tests {
                 .count();
             assert_eq!(default_assumes, 0, "default lowering must not emit unverified Assume");
         }
-        assert_eq!(
-            count_assumes(ContractAssumeMode::VerifiedOnly, false),
-            0,
-            "VerifiedOnly with verified_contracts=false must suppress StmtKind::Assume",
-        );
-
-        // Once verified (or explicitly trusted), BOTH `requires` and `ensures` emit `StmtKind::Assume`.
-        assert_eq!(
-            count_assumes(ContractAssumeMode::VerifiedOnly, true),
-            2,
-            "VerifiedOnly with verified_contracts=true must emit requires+ensures Assume",
-        );
-        assert_eq!(
-            count_assumes(ContractAssumeMode::TrustedExplicit, false),
-            2,
-            "TrustedExplicit must emit requires+ensures Assume",
-        );
     }
 }

@@ -152,7 +152,10 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             Err(error) => return Err(LazyRefusal::Lower { function, error }),
         };
         let t_type = clock.map(|c| c.now());
+        let alloc = self.store.tys.alloc();
         let (record, world_id) = match typer {
+            // Verification owners deliberately have no executable cache entry.
+            Typer::Record(_) if made.typeck.fn_mode != tc::FnMode::Exec => return Ok(None),
             Typer::Record(records) => (Some(records.typed(key)), None),
             Typer::Check => match self.world().and_then(|world| world.checked(key, self.store.tys.alloc())) {
                 Some((id, checked)) => (Some(checked), Some(id)),
@@ -173,6 +176,16 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 let expanded = crate::front2::inline_for::expand_concrete_body(&mut self.records(true), prepared, &mut made);
                 expanded.map_err(|error| self.check_refusal(&function, error))?;
             }
+            // The checked record already has dense execution IDs. Reconstruct
+            // just its matching syntax, without compacting those columns twice.
+            if !tc::project_owned_body(&mut made.typeck, alloc) {
+                return Ok(None);
+            }
+            let view = made.typeck.view(tc::PTys::EMPTY);
+            if tc::CheckedExecBody::from_published(&view, &checked).is_none() {
+                let error = tc::CheckError::Malformed(tc::Malformed::ExecProjection { owner: key });
+                return Err(self.check_refusal(&function, CheckFail::Check { owner: key, error }));
+            }
             // The image carries witnesses, but only the local store can answer
             // subsequent closure and coroutine questions about this lowering.
             if !self.store.fns.contains_key(&key) {
@@ -180,8 +193,6 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
             }
             let filed = crate::front2::opaque_auto::file(&mut self.records(true), &made, &checked);
             filed.map_err(|error| self.check_refusal(&function, error))?;
-            let store = &mut self.store;
-            store.closures.file(&made.typeck.view(tc::PTys::EMPTY), &checked, &mut store.tys);
             checked
         } else {
             let checked = if made.typeck.inline_fors.is_empty() {
@@ -207,8 +218,13 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
                 let mut r = self.records(true);
                 crate::front2::inline_for::unroll_concrete_body(&mut r, prepared, &mut made)
             };
-            let checked = checked.map_err(|error| self.check_refusal(&function, error))?;
+            let mut checked = checked.map_err(|error| self.check_refusal(&function, error))?;
             self.counts.checked += 1;
+            if !crate::front2::program::publish_exec(&mut made, &mut checked, alloc)
+                .map_err(|error| self.check_refusal(&function, error))?
+            {
+                return Ok(None);
+            }
             checked
         };
         self.last_check_timings.type_record_ns = elapsed_ns(t_type);
@@ -1794,8 +1810,12 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let mut tys = self.store.tys.fork_in(self.store.tys.alloc()).map_err(|_| LazyRefusal::Table { function: Box::from(function) })?;
         let mut again = |body: &Body<'n>| {
             self.lowerings.lower_again += 1;
-            lower_again(self.front.names, self.prepared, &mut self.front.keys, &mut self.store, body, &mut tys)
-                .map_err(|error| LazyRefusal::Lower { function: Box::from(function), error })
+            let mut lowered = lower_again(self.front.names, self.prepared, &mut self.front.keys, &mut self.store, body, &mut tys)
+                .map_err(|error| LazyRefusal::Lower { function: Box::from(function), error })?;
+            if !tc::project_owned_body(&mut lowered.typeck, tys.alloc()) {
+                return Err(LazyRefusal::Table { function: Box::from(function) });
+            }
+            Ok(lowered)
         };
         // lower_again identifies its input solely by owner, which both lowerings share.
         for live in self.live.iter_mut().flatten() {

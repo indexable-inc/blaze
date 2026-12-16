@@ -74,7 +74,8 @@ use crate::world::{CtorKind, Def, Needs, Prim, Question, ReadList, Shape};
 /// 14: `UsingPassMode::CanonicalDefault { witness_adt, by_ref }` (tags 7..=8) and
 /// `UsingPassMode::Unsize { reborrow }` (tags 9..=10) in `Col::CallUsingArgs` (same 33B width).
 /// 15: `Question::SameCrate` (tag 27) for the scope of `#[non_exhaustive]`.
-pub const CHECKED_RECORD_MAGIC: [u8; 8] = *b"bzchkd15";
+/// 16: executable rows use dense runtime-only node and closure identities.
+pub const CHECKED_RECORD_MAGIC: [u8; 8] = *b"bzchkd16";
 
 /// Alignment of the header end and every column start since `bzchkd13` (zero-padded).
 pub const COL_ALIGN: usize = 8;

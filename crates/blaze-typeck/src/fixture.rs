@@ -32,6 +32,7 @@ mod pats;
 pub mod ranged;
 
 struct FnRow {
+    fn_mode: crate::FnMode,
     key: ItemKey,
     name: Name,
     container: Option<ItemKey>,
@@ -761,6 +762,7 @@ impl Fx {
             let mut clauses = Vec::new();
             self.implied_sized(0, generics, &mut clauses);
             self.fns.push(FnRow {
+                fn_mode: crate::FnMode::Exec,
                 key: vkey,
                 name: Name::of(name),
                 container: None,
@@ -801,7 +803,7 @@ impl Fx {
             if !tys.is_empty() {
                 let mut clauses = Vec::new();
                 self.implied_sized(0, generics, &mut clauses);
-                self.fns.push(FnRow { key: vkey, name: Name::of(vname), container: None, parent: 0, own: generics, anon: 0, self_param: false,
+                self.fns.push(FnRow { fn_mode: crate::FnMode::Exec, key: vkey, name: Name::of(vname), container: None, parent: 0, own: generics, anon: 0, self_param: false,
                 header: FnPtrHeader::RUST,
                 inputs: tys.to_vec(),
                 output: self_ty,
@@ -835,6 +837,7 @@ impl Fx {
                 let mut clauses = Vec::new();
                 self.implied_sized(0, generics, &mut clauses);
                 self.fns.push(FnRow {
+                    fn_mode: crate::FnMode::Exec,
                     key: vkey,
                     name: Name::of(vname),
                     container: None,
@@ -946,13 +949,17 @@ impl Fx {
     pub fn func(&mut self, name: &str, own: u32, inputs: &[PTy], output: PTy, mut clauses: Vec<PClause>) -> ItemKey {
         let key = self.key(name);
         self.implied_sized(0, own, &mut clauses);
-        self.fns.push(FnRow { key, name: Name::of(name), container: None, parent: 0, own, anon: 0, self_param: false,
+        self.fns.push(FnRow { fn_mode: crate::FnMode::Exec, key, name: Name::of(name), container: None, parent: 0, own, anon: 0, self_param: false,
         header: FnPtrHeader::RUST,
         inputs: inputs.to_vec(),
         output,
         clauses, });
         self.paths.push((std::vec![Name::of(name)], Def::Fn(key)));
         key
+    }
+
+    pub fn set_fn_mode(&mut self, key: ItemKey, mode: crate::FnMode) {
+        self.fns.iter_mut().find(|f| f.key == key).expect("unknown fixture fn").fn_mode = mode;
     }
 
     fn implied_sized(&mut self, from: u32, to: u32, clauses: &mut Vec<PClause>) {
@@ -994,7 +1001,7 @@ impl Fx {
         }
         let mut clauses = std::vec![me];
         clauses.extend(own_clauses);
-        self.fns.push(FnRow { key, name: Name::of(name), container: Some(tr), parent: generics, own, anon: 0, self_param,
+        self.fns.push(FnRow { fn_mode: crate::FnMode::Exec, key, name: Name::of(name), container: Some(tr), parent: generics, own, anon: 0, self_param,
         header: FnPtrHeader::RUST,
         inputs: inputs.to_vec(),
         output,
@@ -1116,7 +1123,7 @@ impl Fx {
     }
 
     pub fn sig_of(&self, item: ItemKey) -> Option<FnSig<'_>> {
-        self.fn_row(item).map(|f| FnSig { parent_count: f.parent, own_count: f.own, declared_count: f.own - f.anon, self_param: f.self_param,
+        self.fn_row(item).map(|f| FnSig { fn_mode: f.fn_mode, parent_count: f.parent, own_count: f.own, declared_count: f.own - f.anon, self_param: f.self_param,
         header: f.header,
         c_variadic: false,
         legacy_const_generics: self.legacy_of(item),
@@ -1240,7 +1247,7 @@ impl Fx {
         let row = self.impls.iter().find(|i| i.key == imp).expect("the impl");
         let (parent, mut clauses) = (row.generics, row.clauses.clone());
         clauses.extend(own_clauses);
-        self.fns.push(FnRow { key, name: Name::of(name), container: Some(imp), parent, own, anon: 0, self_param,
+        self.fns.push(FnRow { fn_mode: crate::FnMode::Exec, key, name: Name::of(name), container: Some(imp), parent, own, anon: 0, self_param,
         header: FnPtrHeader::RUST,
         inputs: inputs.to_vec(),
         output,
@@ -1352,7 +1359,7 @@ impl World for Fx {
     }
 
     fn fn_sig(&self, _: Seal, item: ItemKey) -> Fetch<Option<FnSig<'_>>> {
-        Ok(self.fn_row(item).map(|f| FnSig { parent_count: f.parent, own_count: f.own, declared_count: f.own - f.anon, self_param: f.self_param,
+        Ok(self.fn_row(item).map(|f| FnSig { fn_mode: f.fn_mode, parent_count: f.parent, own_count: f.own, declared_count: f.own - f.anon, self_param: f.self_param,
         header: f.header,
         c_variadic: false,
         legacy_const_generics: self.legacy_of(item),
@@ -2251,6 +2258,14 @@ impl Bb {
             fmt_uses: &self.fmt_uses,
             coroutine: self.coroutine,
             super_lets: &[],
+            fn_mode: blaze_zir::FnMode::Exec,
+            source_exprs: &[],
+            source_pats: &[],
+            ghost_lets: &[],
+            ghost_blocks: &[],
+            proof_blocks: &[],
+            decreases: &[],
+            recommends: &[],
             asm_pieces: &[],
             asm_operands: &[],
             asm_clobbers: &[],

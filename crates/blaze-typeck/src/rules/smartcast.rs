@@ -1484,7 +1484,7 @@ fn join_facts<'a, 'b, 's>(
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Marks the start of evaluating an `if` condition or `&&`/`||` LHS (`rules/control.rs`, `rules/op.rs`).
     pub(crate) fn smartcast_begin_cond(&mut self) {
-        if self.body.blaze_edition.is_none() {
+        if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
             return;
         }
         self.smartcast_env.begin_cond();
@@ -1492,7 +1492,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Enters the `then` branch of `if cond { then } [else { else_ }]` (`rules/control.rs`).
     pub(crate) fn smartcast_enter_if_then(&mut self, cond: ExprId) -> Result<(), Stop> {
-        if self.body.blaze_edition.is_none() {
+        if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
             return Ok(());
         }
         let mut arena = CondArena::new_in(self.alloc);
@@ -1503,7 +1503,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Switches from `then` to the complement-narrowed `else` branch (`rules/control.rs`).
     pub(crate) fn smartcast_switch_to_else(&mut self, then_diverges: bool) {
-        if self.body.blaze_edition.is_none() {
+        if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
             return;
         }
         self.smartcast_env.switch_to_else(then_diverges);
@@ -1512,7 +1512,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Completes an `if` with no `else`, propagating complement narrowings when `then` diverged
     /// (`rules/control.rs`).
     pub(crate) fn smartcast_finish_if_no_else(&mut self, then_diverges: bool) {
-        if self.body.blaze_edition.is_none() {
+        if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
             return;
         }
         self.smartcast_env.finish_if_no_else(then_diverges);
@@ -1520,7 +1520,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Completes an `if/else` at the CFG join point (`rules/control.rs`).
     pub(crate) fn smartcast_finish_if_with_else(&mut self, else_diverges: bool) {
-        if self.body.blaze_edition.is_none() {
+        if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
             return;
         }
         self.smartcast_env.finish_if_with_else(else_diverges);
@@ -1528,7 +1528,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Enters a loop body, clearing mutable-local narrowings and saving a loop-exit frame (`rules/control.rs`).
     pub(crate) fn smartcast_enter_loop(&mut self) {
-        if self.body.blaze_edition.is_none() {
+        if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
             return;
         }
         self.smartcast_env.enter_loop();
@@ -1536,7 +1536,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Exits a loop body, restoring pre-loop narrowings minus loop kills when `may_break` (`rules/control.rs`).
     pub(crate) fn smartcast_exit_loop(&mut self, may_break: bool) {
-        if self.body.blaze_edition.is_none() {
+        if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
             return;
         }
         self.smartcast_env.exit_loop(may_break);
@@ -1544,7 +1544,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Enters the RHS of a short-circuit `&&` or `||` (`rules/op.rs`).
     pub(crate) fn smartcast_enter_shortcircuit_rhs(&mut self, op: BinOp, lhs: ExprId) -> Result<(), Stop> {
-        if self.body.blaze_edition.is_none() {
+        if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
             return Ok(());
         }
         let mut arena = CondArena::new_in(self.alloc);
@@ -1555,7 +1555,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Exits the RHS of a short-circuit `&&` or `||` (`rules/op.rs`).
     pub(crate) fn smartcast_exit_shortcircuit_rhs(&mut self) {
-        if self.body.blaze_edition.is_none() {
+        if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
             return;
         }
         self.smartcast_env.exit_shortcircuit_rhs();
@@ -1563,7 +1563,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Saves smartcast scope before a block (`rules/block.rs`).
     pub(crate) fn smartcast_enter_block(&mut self) {
-        if self.body.blaze_edition.is_none() {
+        if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
             return;
         }
         self.smartcast_env.enter_block();
@@ -1571,7 +1571,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Restores/joins smartcast scope on block exit (`rules/block.rs`).
     pub(crate) fn smartcast_exit_block(&mut self, may_break: bool) {
-        if self.body.blaze_edition.is_none() {
+        if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
             return;
         }
         self.smartcast_env.exit_block(may_break);
@@ -1579,7 +1579,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Invalidates narrowings rooted at `lhs` on assignment or compound assignment (`rules/op.rs`).
     pub(crate) fn smartcast_on_assign(&mut self, lhs: ExprId) -> Result<(), Stop> {
-        if self.body.blaze_edition.is_none() {
+        if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
             return Ok(());
         }
         if let Some(root) = self.extract_root_local(lhs)? {
@@ -1591,7 +1591,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
     /// Invalidates narrowings rooted at `operand` on `&mut` / `&raw mut` / `&out` borrow or `&mut self`
     /// method call (`rules/op.rs`, `rules/method.rs`).
     pub(crate) fn smartcast_on_borrow(&mut self, mutbl: Mutbl, operand: ExprId) -> Result<(), Stop> {
-        if self.body.blaze_edition.is_none() || mutbl != Mutbl::Mut {
+        if self.body.blaze_edition.is_none() || mutbl != Mutbl::Mut || self.mode != blaze_zir::FnMode::Exec {
             return Ok(());
         }
         if let Some(root) = self.extract_root_local(operand)? {
@@ -1602,7 +1602,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
 
     /// Invalidates narrowings rooted at `operand` on a by-value move (`rules/method.rs`).
     pub(crate) fn smartcast_on_move(&mut self, operand: ExprId) -> Result<(), Stop> {
-        if self.body.blaze_edition.is_none() {
+        if self.body.blaze_edition.is_none() || self.mode != blaze_zir::FnMode::Exec {
             return Ok(());
         }
         if let Some(root) = self.extract_root_local(operand)? {

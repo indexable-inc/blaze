@@ -14,6 +14,7 @@
 
 use blaze_hash::HashMap;
 use blaze_own::{Alloc, Vec};
+use blaze_zir::FnMode;
 use blaze_ty::effect_ty::{
     CapClassId, CapClassifier, CapClassifierError, RcapSet, ReachCap, rcap_filter_check,
 };
@@ -680,6 +681,30 @@ fn bind_info(body: &crate::body::BodyView<'_>, pat: PatId) -> Option<(Name, bool
 }
 
 impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
+    /// Implicit arguments have no Expr::Local or Expr::Ref node. Check the same
+    /// boundaries here before a capability can become a runtime capture.
+    fn check_capability_mode(
+        &mut self,
+        call: ExprId,
+        cap: ActiveCap,
+        pass: UsingPassMode,
+        mutable: bool,
+    ) -> Result<Option<FnMode>, Stop> {
+        let mode = self.expr_mode(call);
+        if mode == FnMode::Exec && self.ghost_binding(cap.pat) {
+            self.diag(DiagCode::ModeRead, At::Expr(call), About::found_named(cap.ty, cap.name));
+            return Ok(None);
+        }
+        if mode != FnMode::Exec && mutable {
+            self.diag(DiagCode::ModeMutation, At::Expr(call), About::found_named(cap.ty, cap.name));
+            return Ok(None);
+        }
+        if let UsingPassMode::Convert { fn_key, .. } = pass {
+            self.check_item_call(call, fn_key)?;
+        }
+        Ok(Some(mode))
+    }
+
     /// Records a call or method call whose callee has trailing `using` parameters for
     /// lexical capability resolution in [`Self::check_using_and_regions`].
     pub(crate) fn record_pending_using_call(&mut self, call: ExprId, callee: ItemKey, using_tys: TyList) {
@@ -850,6 +875,13 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         // Explicit iterative work stack over the body.
         let mut work: Vec<Action, Alloc<'a>> = Vec::with_capacity_in(64, alloc);
         work.push(Action::EnterExpr(self.body.root));
+        // Clauses also resolve implicit arguments in parameter scope. They are
+        // separate roots, so the body walk alone cannot see these calls.
+        for clauses in [self.body.requires, self.body.recommends, self.body.decreases, self.body.ensures] {
+            for &clause in clauses.iter().rev() {
+                work.push(Action::EnterExpr(clause));
+            }
+        }
         let mut steps: usize = 0;
 
         while let Some(action) = work.pop() {
@@ -1151,7 +1183,8 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                     let (mut tail_rty, mut tail_owner, tail_rcaps, mut tail_tier, tail_expr, is_closure_like) =
                         match self.body.expr(expr)? {
                             Expr::Block { tail: Some(t), .. }
-                            | Expr::ConstBlock { tail: Some(t), .. } => (
+                            | Expr::ConstBlock { tail: Some(t), .. }
+                                if self.body.fn_mode != FnMode::Exec || !self.body.verification_block(expr) => (
                                 expr_region_ty[t.ix()],
                                 expr_owner_region[t.ix()],
                                 expr_rcaps[t.ix()],
@@ -1282,7 +1315,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                             } else {
                                 None
                             };
-                            if !closure_captures.is_empty() {
+                            if self.expr_mode(e) == FnMode::Exec && !closure_captures.is_empty() {
                                 let p_depth = pat_closure_depth[p.ix()] as usize;
                                 if let Some((crty, cown)) = cap_rty_owner {
                                     for (k, frame) in closure_captures.iter_mut().enumerate() {
@@ -2783,10 +2816,21 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
         }
 
         if let Some((cap, pass, unify_ty)) = chosen {
-            if let (Some(req_inner), Some(cand_self)) = (req_inner_opt, unify_ty)
-                && self.is_ty_var(req_inner)
-            {
-                let _ = self.unify(req_inner, cand_self)?;
+            let Some(mode) = self.check_capability_mode(call, cap, pass, req_is_mut)? else {
+                return Ok(());
+            };
+            if let (Some(req_inner), Some(cand_self)) = (req_inner_opt, unify_ty) {
+                if self.is_ty_var(req_inner) {
+                    let candidate = if mode != FnMode::Exec && !self.ghost_binding(cap.pat) {
+                        let saved = core::mem::replace(&mut self.place, Cause::Expr(call));
+                        let snapshot = self.logical_type(cand_self);
+                        self.place = saved;
+                        snapshot?
+                    } else {
+                        cand_self
+                    };
+                    self.demand_eq(At::Expr(call), req_inner, candidate)?;
+                }
             }
             let final_req_ty = self.ty.shallow_resolve(req_ty);
             if resolved_here.get(&cap.pat).is_some_and(|&prev_mut| prev_mut || req_is_mut) {
@@ -2798,7 +2842,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 return Ok(());
             }
             resolved_here.insert(cap.pat, req_is_mut);
-            if !closure_rcaps.is_empty() {
+            if mode == FnMode::Exec && !closure_rcaps.is_empty() {
                 let p_depth = pat_closure_depth.get(cap.pat.ix()).copied().unwrap_or(0) as usize;
                 let cap_class = self.classify_using_cap_class(cap.ty, false)?;
                 for (k, rc_frame) in closure_rcaps.iter_mut().enumerate() {
@@ -3109,6 +3153,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             };
 
+            let Some(mode) = self.check_capability_mode(call, cap, pass, req_is_mut)? else {
+                return Ok(());
+            };
             // G1 outlives check: on a mutating call to a longer-lived non-primitive receiver,
             // reject implicitly binding a local region that dies before the receiver.
             let local_ar = active_regions.local(cap.pat);
@@ -3135,7 +3182,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 continue;
             }
             resolved_here.insert(cap.pat, req_is_mut);
-            if !closure_captures.is_empty() {
+            if mode == FnMode::Exec && !closure_captures.is_empty() {
                 let p_depth = pat_closure_depth.get(cap.pat.ix()).copied().unwrap_or(0) as usize;
                 if let Some(ar) = local_ar {
                     let cap_rty = region_env.analysis.region_ref(ar.id, scalar_rty, None);

@@ -409,6 +409,7 @@ impl<F: FnMut(&[u8])> Message<F> {
 pub fn surface_digest(
     file_names: ContentId,
     extensions: Extensions,
+    verification: parser::VerificationEnabled,
     items: &[Item],
     names: &[ContentId],
 ) -> ContentId {
@@ -417,6 +418,9 @@ pub fn surface_digest(
     hasher.id(&file_names);
     if extensions != Extensions::NONE {
         hasher.part(&[extensions.bits()]);
+    }
+    if verification.is_enabled() {
+        hasher.part(b"blaze_verify");
     }
     let mut at = 0;
     while at < items.len() {

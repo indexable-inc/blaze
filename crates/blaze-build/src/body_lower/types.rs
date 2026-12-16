@@ -208,6 +208,13 @@ using alloc: Alloc<'a> {
         if let Some(i) = self.ref_slots.find_by(&self.refs, hash, |&item| item == key) {
             return Ok(ItemId(ix(i)?));
         }
+        // Ref slots deduplicate by key, so an owner reference can precede a direct
+        // call to the same function. Validate the mode on its first insertion.
+        if matches!(kind, ref_kind::FN | ref_kind::METHOD | ref_kind::INTRINSIC
+            | ref_kind::CLOSURE_OWNER | ref_kind::COROUTINE_OWNER)
+        {
+            crate::exec_mode(self.adts.fn_sig_meta(key).fn_mode)?;
+        }
         let idx = self.refs.len();
         let id = ItemId(ix(idx)?);
         self.refs.push(key);

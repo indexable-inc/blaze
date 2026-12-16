@@ -139,6 +139,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         _ => None,
                     },
                 };
+                if by_ref == Some(Mutbl::Mut) && self.mode != blaze_zir::FnMode::Exec {
+                    self.diag(DiagCode::ModeMutation, at, About::found_named(expected, name));
+                }
                 let local = match by_ref {
                     Some(m) => self.mk(TyView::Ref(m, expected))?,
                     None => expected,
@@ -184,6 +187,9 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                         _ => None,
                     },
                 };
+                if by_ref == Some(Mutbl::Mut) && self.mode != blaze_zir::FnMode::Exec {
+                    self.diag(DiagCode::ModeMutation, at, About::found_named(cur_expected, name));
+                }
                 let resolved = self.try_structurally_resolve(cur_expected)?;
                 if let TyView::Union(members) = self.view(resolved) {
                     let n = self.ty.list_len(members);

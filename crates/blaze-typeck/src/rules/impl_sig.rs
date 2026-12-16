@@ -85,13 +85,16 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             );
             return Ok(());
         }
-        if impl_sig.header != trait_sig.header || impl_sig.c_variadic != trait_sig.c_variadic {
+        if impl_sig.fn_mode != trait_sig.fn_mode
+            || impl_sig.header != trait_sig.header
+            || impl_sig.c_variadic != trait_sig.c_variadic
+        {
             self.diag(
                 DiagCode::MethodSignatureMismatch,
                 root_at,
                 About::Rule {
                     rule: "items.impl.trait",
-                    says: "impl method has incompatible safety, ABI, or variadic signature for trait",
+                    says: "impl method has incompatible mode, safety, ABI, or variadic signature for trait",
                 },
             );
         }
