@@ -79,7 +79,11 @@ pub fn read_opt_file<'a, E>(
                     "invalid UTF-8 in {rel_name}"
                 )))
             })?;
-            Ok(Some(arena.put_str(text)))
+            arena.try_put_str(text).map(Some).map_err(|error| {
+                CliError::UsageText(crate::cli_util::format_usage_text(&format_args!(
+                    "cannot retain {rel_name}: {error}"
+                )))
+            })
         }
         Err(error) if error.kind == FsKind::NotFound => Ok(None),
         Err(error) => Err(CliError::Fs(error)),

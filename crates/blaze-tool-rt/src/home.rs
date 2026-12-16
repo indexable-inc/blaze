@@ -43,28 +43,23 @@ impl<'a> HomeRoot<'a> {
 
     /// Splits this root into `(parent_abs, leaf_folder)` for `Fs::home` / `Fs::private_home`.
     pub fn split_for_fs(self) -> Result<(&'a str, &'a str), bstd::fs::HomeError> {
+        let raw = self.anchor_for_fs();
+        let refused = |why| bstd::fs::HomeError { home: raw.into(), why };
+        let below = blaze_paths::strip_absolute_prefix(raw)
+            .ok_or_else(|| refused(bstd::fs::HomeWhy::NotAbsolute))?;
+        if below.split(['/', '\\']).any(|part| part == "." || part == "..") {
+            return Err(refused(bstd::fs::HomeWhy::Dotted));
+        }
         match self {
             HomeRoot::UserHome(home) => Ok((home, HOME_FOLDER)),
             HomeRoot::BlazeHome(raw) => {
-                let refused = |why| bstd::fs::HomeError { home: raw.into(), why };
-                if blaze_paths::strip_absolute_prefix(raw).is_none() {
-                    return Err(refused(bstd::fs::HomeWhy::NotAbsolute));
-                }
                 let trimmed = raw.trim_end_matches(['/', '\\']);
                 let Some((parent, leaf)) = blaze_paths::split_parent(trimmed) else {
                     return Err(refused(bstd::fs::HomeWhy::Dotted));
                 };
-                if leaf == "." || leaf == ".." {
-                    return Err(refused(bstd::fs::HomeWhy::Dotted));
-                }
-                let parent_root = if parent.is_empty() {
-                    "/"
-                } else if parent.len() == 2
-                    && parent.as_bytes()[0].is_ascii_alphabetic()
-                    && parent.as_bytes()[1] == b':'
-                {
-                    // Preserve Windows drive root separator (`C:\` or `C:/`) for `Fs::home`.
-                    &trimmed[..3]
+                let parent_root = if blaze_paths::strip_absolute_prefix(parent).is_none() {
+                    // Direct child of / or a drive root. Keep the root separator.
+                    raw.strip_suffix(below).ok_or_else(|| refused(bstd::fs::HomeWhy::NotAbsolute))?
                 } else {
                     parent
                 };
@@ -186,5 +181,19 @@ impl<'a> HomeRoot<'a> {
             HomeRoot::UserHome(uh) => Some(uh),
             HomeRoot::BlazeHome(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HomeRoot;
+    use bstd::fs::HomeWhy;
+
+    #[test]
+    fn validate_both_home_sources_before_splitting() {
+        assert_eq!(HomeRoot::UserHome("relative").split_for_fs().unwrap_err().why, HomeWhy::NotAbsolute);
+        assert_eq!(HomeRoot::BlazeHome("/a/../b").split_for_fs().unwrap_err().why, HomeWhy::Dotted);
+        assert_eq!(HomeRoot::BlazeHome("/b").split_for_fs().unwrap(), ("/", "b"));
+        assert_eq!(HomeRoot::BlazeHome(r"C:\b\").split_for_fs().unwrap(), (r"C:\", "b"));
     }
 }

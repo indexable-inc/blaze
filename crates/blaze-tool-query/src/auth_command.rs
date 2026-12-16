@@ -3,6 +3,7 @@ use blaze_tool_rt::auth::{
     AuthError, BLAZE_CODE_DB_URL_VAR, BLAZE_TOKEN_VAR, OrgCodeDbAuth, clear_auth_json, save_auth_json,
 };
 use blaze_tool_rt::cli_util::env_var;
+use blaze_tool_rt::entry::print_help;
 use blaze_tool_rt::home::HomeRoot;
 use bstd::{
     args::Args, cli::ParseOutcome, cx::Cx, entry::Status, env::Env, fs::Fs,
@@ -33,7 +34,12 @@ pub(crate) fn run_login(
             out.line(cx, format_args!("Logged in to {} (org {})", auth.display_url(), auth.display_org()))?;
             Ok(Status::OK)
         }
-        Ok(ParseOutcome::Help { .. } | ParseOutcome::Version { .. }) => Ok(Status::OK),
+        Ok(ParseOutcome::Help { .. }) => print_help(cx, Some("login"), out),
+        Ok(ParseOutcome::Version { name, version }) => {
+            out.line(cx, format_args!("{name} {version}"))?;
+            Ok(Status::OK)
+        }
+        // Parser diagnostics can quote unrecognized arguments, including a misplaced token.
         Err(_) => Err(CliError::Usage("usage: blaze login --org <ORG> [--url <URL>] [--token <TOKEN>]")),
     }
 }
@@ -44,18 +50,22 @@ pub(crate) fn run_logout(
     let erased = blaze_own::Erased::new(cx.frame());
     match blaze_tool_rt::entry::parse::<crate::AuthError>(args, erased.handle()) {
         Ok(ParseOutcome::Matched(_)) => {
-            if let Some(root) = HomeRoot::from_env(env)? {
-                let home = root.open_private(cx, fs).map_err(|error| CliError::Tool(AuthError::Home(error)))?;
-                clear_auth_json(cx, &home).map_err(CliError::Tool)?;
-            }
+            let home = HomeRoot::from_env(env)?.ok_or(CliError::Tool(AuthError::NoHome))?
+                .open_private(cx, fs).map_err(|error| CliError::Tool(AuthError::Home(error)))?;
+            clear_auth_json(cx, &home).map_err(CliError::Tool)?;
             out.line(cx, "Logged out of the Org Code DB")?;
             Ok(Status::OK)
         }
-        Ok(ParseOutcome::Help { .. } | ParseOutcome::Version { .. }) => Ok(Status::OK),
+        Ok(ParseOutcome::Help { .. }) => print_help(cx, Some("logout"), out),
+        Ok(ParseOutcome::Version { name, version }) => {
+            out.line(cx, format_args!("{name} {version}"))?;
+            Ok(Status::OK)
+        }
         Err(_) => Err(CliError::Usage("usage: blaze logout")),
     }
 }
 
+#[cfg(test)]
 #[test]
 fn login_redacts_secrets_and_logout_clears_saved_credentials() {
     use core::time::Duration;
@@ -104,6 +114,11 @@ fn login_redacts_secrets_and_logout_clears_saved_credentials() {
     };
     assert!(resolve().is_some());
     let logout = Args::from_list(bstd::args::ArgList::given(std::vec!["blaze".into(), "logout".into()]));
+    assert!(matches!(
+        run_logout(&sim_cx, &logout, &sim_fs, None, &sim_out),
+        Err(CliError::Tool(AuthError::NoHome))
+    ));
+    assert!(resolve().is_some());
     for _ in 0..2 {
         let result = run_logout(&sim_cx, &logout, &sim_fs, sim_env.as_ref(), &sim_out);
         assert_eq!(result.expect("logout"), Status::OK);

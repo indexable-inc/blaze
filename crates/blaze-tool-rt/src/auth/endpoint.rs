@@ -52,8 +52,8 @@ impl RemoteCasEndpoint {
     /// - Rejects control bytes, whitespace, or oversized URLs.
     /// - Detects `/orgs/<org_id>` for [`CasMode::OrgPrivate`]; otherwise selects [`CasMode::PublicOss`].
     pub fn parse(raw_url: &str) -> Result<RemoteCasEndpoint, RemoteCasClientError> {
-        let trimmed = raw_url.trim().trim_end_matches('/');
-        if trimmed.is_empty() || trimmed.len() > MAX_URL_BYTES {
+        let trimmed = raw_url.trim_end_matches('/');
+        if trimmed.is_empty() || raw_url.len() > MAX_URL_BYTES {
             return Err(RemoteCasClientError::InvalidCacheUrl);
         }
         let scheme_ok = trimmed.starts_with("https://")
@@ -70,9 +70,32 @@ impl RemoteCasEndpoint {
 
         let (_, address) = trimmed.split_once("://").ok_or(RemoteCasClientError::InvalidCacheUrl)?;
         let (authority, path) = address.split_once('/').unwrap_or((address, ""));
-        if authority.is_empty()
-            || !authority.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']'))
-            || path.contains(['?', '#', '\\'])
+        let port = if let Some(rest) = authority.strip_prefix('[') {
+            let (host, suffix) = rest.split_once(']').ok_or(RemoteCasClientError::InvalidCacheUrl)?;
+            if host.parse::<core::net::Ipv6Addr>().is_err() {
+                return Err(RemoteCasClientError::InvalidCacheUrl);
+            }
+            if suffix.is_empty() {
+                None
+            } else {
+                Some(suffix.strip_prefix(':').ok_or(RemoteCasClientError::InvalidCacheUrl)?)
+            }
+        } else {
+            let (host, port) = match authority.split_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (authority, None),
+            };
+            if host.strip_suffix('.').unwrap_or(host).split('.').any(|label| {
+                label.is_empty() || label.len() > 63 || label.starts_with('-') || label.ends_with('-')
+                    || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }) {
+                return Err(RemoteCasClientError::InvalidCacheUrl);
+            }
+            port
+        };
+        if port.is_some_and(|p| !p.bytes().all(|b| b.is_ascii_digit()) || !matches!(p.parse::<u16>(), Ok(1..)))
+            || path.contains(['?', '#', '\\', '%'])
+            || (!path.is_empty() && path.split('/').any(|part| matches!(part, "" | "." | "..")))
         {
             return Err(RemoteCasClientError::InvalidCacheUrl);
         }
@@ -81,12 +104,17 @@ impl RemoteCasEndpoint {
             return Err(RemoteCasClientError::InvalidCacheUrl);
         }
 
-        let mode = if let Some((_, after_orgs)) = trimmed.split_once("/orgs/") {
-            let slug = after_orgs.split('/').next().unwrap_or("");
+        let route = path.strip_prefix("v1/").unwrap_or(path);
+        let mode = if let Some(after_orgs) = route.strip_prefix("orgs/") {
+            let slug = after_orgs.strip_suffix("/v1").unwrap_or(after_orgs);
             match RecordNamespace::org_private(slug) {
                 Ok(RecordNamespace::OrgPrivate { org_id }) => CasMode::OrgPrivate { org_id },
-                _ => return Err(RemoteCasClientError::Cas(RemoteCasError::InvalidOrgId)),
+                Ok(RecordNamespace::PublicOss) | Err(_) => {
+                    return Err(RemoteCasClientError::Cas(RemoteCasError::InvalidOrgId));
+                }
             }
+        } else if path.split('/').any(|part| part == "orgs") {
+            return Err(RemoteCasClientError::InvalidCacheUrl);
         } else {
             CasMode::PublicOss
         };
@@ -157,7 +185,7 @@ impl RemoteCasEndpoint {
         let path = action_url.get(path_start..).unwrap_or("");
         let origin = self.origin_str();
         let mut out = FixedString::<MAX_URL_BYTES>::new();
-        let _ = out.str(origin).str(path);
+        out.str(origin).str(path);
         if out.is_refused() {
             return Err(RemoteCasClientError::Cas(RemoteCasError::FormattedTextOverflow));
         }
@@ -172,7 +200,9 @@ impl RemoteCasEndpoint {
         }
         const PREFIX: &str = "Authorization: Bearer ";
         if self.mode.namespace() != namespace || !url.starts_with("https://")
-            || !auth.is_some_and(|header| header.strip_prefix(PREFIX).is_some_and(|jwt| !jwt.is_empty()))
+            || (url != self.batch_url()?.as_str() && url != self.reconcile_url()?.as_str())
+            || !auth.and_then(|header| header.strip_prefix(PREFIX))
+                .is_some_and(|jwt| super::RedactedToken::parse(jwt).is_ok())
         {
             return Err(RemoteCasClientError::UnauthenticatedBatch);
         }
@@ -189,7 +219,7 @@ impl RemoteCasEndpoint {
         branch: &str,
     ) -> Result<FixedString<MAX_URL_BYTES>, RemoteCasClientError> {
         let valid_seg = |s: &str, allow_slash: bool| -> bool {
-            if s.is_empty() || s.contains("..") || s.starts_with('/') || s.ends_with('/') {
+            if s.contains("..") || s.contains(['?', '#', '%']) || s.split('/').any(|part| matches!(part, "" | ".")) {
                 return false;
             }
             for &b in s.as_bytes() {
@@ -206,7 +236,7 @@ impl RemoteCasEndpoint {
         let mut out = FixedString::<MAX_URL_BYTES>::new();
         match self.mode {
             CasMode::OrgPrivate { org_id } => {
-                let _ = out
+                out
                     .str(origin)
                     .str("/orgs/")
                     .str(org_id.as_str())
@@ -216,7 +246,7 @@ impl RemoteCasEndpoint {
                     .str(branch);
             }
             CasMode::PublicOss => {
-                let _ = out
+                out
                     .str(origin)
                     .str(BRANCH_SEED_PATH_PREFIX)
                     .str(owner)
@@ -310,5 +340,41 @@ impl Show for RemoteCasClientError {
                 out.str("remote CAS client allocation failed");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RemoteCasEndpoint;
+
+    #[test]
+    fn organization_is_a_path_component() {
+        for url in [
+            "https://orgs/acme",
+            "https://example.org/pub/v1",
+        ] {
+            assert!(RemoteCasEndpoint::parse(url).is_ok_and(|ep| ep.mode.org_id_str().is_none()));
+        }
+        for url in [
+            "https://:443/orgs/acme",
+            "https://example.org:65536/orgs/acme",
+            "https://example.org/orgs/acme/orgs/other",
+            "https://example.org/orgs/",
+        ] {
+            assert!(RemoteCasEndpoint::parse(url).is_err());
+        }
+    }
+
+    #[test]
+    fn private_batch_requires_the_configured_route_and_a_valid_header() {
+        let Ok(ep) = RemoteCasEndpoint::parse("https://example.org/v1/orgs/acme/v1") else {
+            panic!("supported org endpoint");
+        };
+        let namespace = ep.mode.namespace();
+        let header = Some("Authorization: Bearer test");
+        let url = "https://example.org/orgs/acme/v1/cas/batch";
+        assert!(matches!(ep.batch_auth(namespace, url, header), Ok(Some(_))));
+        assert!(ep.batch_auth(namespace, url, Some("Authorization: Bearer test\n")).is_err());
+        assert!(ep.batch_auth(namespace, "https://other.org/orgs/acme/v1/cas/batch", header).is_err());
     }
 }

@@ -26,13 +26,9 @@ use bstd::rng::Rng;
 use crate::Phases;
 use crate::guarded::{Guarded, Scratch, guard};
 
-const TURN_MARKER: &str = "__BLAZE_REPL_TURN_START_7F3A9C__";
-const VALUE_MARKER: &str = "__BLAZE_REPL_VALUE_7F3A9C__:";
-
 #[derive(Clone, Copy)]
 enum Ignore {
     CleanupCell,
-    LoadWorkspaceCatalog,
 }
 
 impl bstd::error::Why for Ignore {
@@ -40,9 +36,6 @@ impl bstd::error::Why for Ignore {
         match self {
             Ignore::CleanupCell => {
                 "mcp-cleanup-cell: best-effort removal of an ephemeral REPL cell file during rollback or reset"
-            }
-            Ignore::LoadWorkspaceCatalog => {
-                "mcp-load-workspace-catalog: best-effort workspace catalog scan for MCP pipeline eval; falls back to empty catalog"
             }
         }
     }
@@ -145,7 +138,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
     }
 
     pub fn turn(&self) -> u64 {
-        self.session.turn() + self.pipeline_turns
+        self.session.turn().saturating_add(self.pipeline_turns)
     }
 
     pub fn total_bindings(&self) -> usize {
@@ -196,16 +189,18 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         let base = self.session_rel.0.as_str();
         for tail in ["Cargo.toml", "src/main.rs", "src/defs.rs", "src/state_rt.rs"] {
             let rel = join_rel(base, tail, raw_alloc);
-            if let Ok(path) = Path::new(rel.0.as_str()) {
-                let _ = root.remove_unsynced(cx, &path, Unsynced::No);
-            }
+            remove_rel_file(cx, &root, rel.0.as_str());
         }
         let src_dir = join_rel(base, "src", raw_alloc);
-        if let Ok(path) = Path::new(src_dir.0.as_str()) {
-            let _ = root.remove_dir_unsynced(cx, &path, Unsynced::No);
-        }
-        if let Ok(path) = Path::new(base) {
-            let _ = root.remove_dir_unsynced(cx, &path, Unsynced::No);
+        for rel in [src_dir.0.as_str(), base] {
+            match Path::new(rel) {
+                Ok(path) => {
+                    if let Err(err) = root.remove_dir_unsynced(cx, &path, Unsynced::No) {
+                        bstd::error::ignored(err, Ignore::CleanupCell);
+                    }
+                }
+                Err(err) => bstd::error::ignored(err, Ignore::CleanupCell),
+            }
         }
         self.dir_initialized = false;
     }
@@ -236,13 +231,17 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         fs: &Fs,
     ) -> Result<Dir<ReadWrite>, Guarded<'a, String>> using alloc: Alloc<'a> {
         let root = fs.root();
+        let base = self.session_rel.0.as_str();
+        let session_path = Path::new(base)
+            .map_err(|e| crate::guarded::format_scratch(alloc, format_args!("invalid REPL directory: {e}")))?;
+        if base.starts_with('-') {
+            return Err(guard(String::from_str("REPL directory cannot be a command option"), alloc));
+        }
         if !self.dir_initialized {
-            let src_rel = join_rel(self.session_rel.0.as_str(), "src", alloc);
+            let src_rel = join_rel(base, "src", alloc);
             ensure_dirs(cx, &root, src_rel.0.as_str())?;
             self.dir_initialized = true;
         }
-        let session_path = Path::new(self.session_rel.0.as_str())
-            .map_err(|_| guard(String::from_str("invalid MCP session path"), alloc))?;
         Ok(root.subdir(&session_path))
     }
 
@@ -314,12 +313,15 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         }
 
         if is_pipeline_snippet(code, &self.pipeline_env) {
+            let Some(next_turn) = self.turn().checked_add(1) else {
+                return error_eval_response(self.turn(), "REPL turn counter exhausted", "", "", 0);
+            };
             if self.workspace_catalog.is_none() {
                 let cat = match crate::repl_command::load_workspace_catalog(cx, &fs.root()) {
                     Ok(cat) => cat,
                     Err(err) => {
-                        bstd::error::ignored(err, Ignore::LoadWorkspaceCatalog);
-                        WorkspaceCatalog::empty()
+                        let msg = bstd::mem::format_in!(cx.frame(), "loading REPL workspace: {err}");
+                        return error_eval_response(self.turn(), msg.as_str(), "", "", 0);
                     }
                 };
                 self.set_workspace_catalog(cat);
@@ -327,7 +329,6 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             let Some(catalog) = self.workspace_catalog.as_ref() else {
                 unreachable!("workspace_catalog initialized above");
             };
-            let next_turn = self.turn() + 1;
             let resp = crate::repl_command::eval_pipeline_in_process(
                 cx,
                 code,
@@ -345,7 +346,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
                 heap,
             );
             if resp.ok {
-                self.pipeline_turns += 1;
+                self.pipeline_turns = next_turn - self.session.turn();
             }
             return resp;
         }
@@ -356,6 +357,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             code,
             fs,
             phases,
+            rng.next_u64(),
             |session, _phases| {
                 let out = crate::host::run_sibling_blaze_capture(
                     env,
@@ -374,6 +376,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         code: &str,
         fs: &Fs,
         phases: &mut Phases,
+        nonce: u64,
         run: impl FnOnce(&str, &mut Phases) -> Result<(i32, S, S), S>,
     ) -> EvalResponse using alloc: Alloc<'a> {
         let started = phases.now();
@@ -382,7 +385,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         });
         if units.is_empty() {
             return EvalResponse::ok(
-                self.session.turn(),
+                self.turn(),
                 None,
                 CompactString::new(),
                 CompactString::new(),
@@ -390,18 +393,21 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             );
         }
 
-        if units.len() == 1
-            && units[0].as_str().starts_with(':')
-            && !units[0].as_str().starts_with("::")
-        {
-            return self.eval_meta_command(cx, units[0].as_str(), fs, phases, started);
+        if let [unit] = units.as_slice() {
+            let text = unit.as_str();
+            if text.starts_with(':') && !text.starts_with("::") {
+                return self.eval_meta_command(cx, text, fs, phases, started);
+            }
+        }
+        if u64::try_from(units.len()).map_or(true, |n| self.turn().checked_add(n).is_none()) {
+            return error_eval_response(self.turn(), "REPL turn counter exhausted", "", "", 0);
         }
 
         let session_dir = match self.ensure_workspace(cx, fs) {
             Ok(d) => d,
             Err(msg) => {
                 return error_eval_response(
-                    self.session.turn(),
+                    self.turn(),
                     msg.0.as_str(),
                     "",
                     "",
@@ -424,6 +430,13 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         let mut last_state_rt_rs = None;
 
         for unit in units.iter() {
+            if unit.as_str().starts_with(':') && !unit.as_str().starts_with("::") {
+                cleanup_written_cells(cx, &session_dir, &written_cells);
+                return error_eval_response(
+                    self.turn(), "submit REPL commands separately from Rust cells", "", "",
+                    elapsed_ms(phases, started),
+                );
+            }
             let staged = match candidate.stage(unit.as_str(), RenderOpts::default()) {
                 Ok(s) => s,
                 Err(err) => {
@@ -431,7 +444,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
                     err.free();
                     cleanup_written_cells(cx, &session_dir, &written_cells);
                     return error_eval_response(
-                        self.session.turn(),
+                        self.turn(),
                         msg.as_str(),
                         "",
                         "",
@@ -450,15 +463,28 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             if let Some(ref rc) = staged.rendered {
                 let turn = rc.turn;
                 let cell_rel = format_cell_rel(turn, alloc);
+                // The renderer trims the RHS and puts the closing brace on
+                // that same line. A final line comment would consume it.
+                let source = rc.cell_rs.as_str();
+                let separated = if (is_binding || matches!(&staged.snippet, Snippet::Expr { .. }))
+                    && unit.as_str().contains("//")
+                {
+                    source.rsplit_once(" };\n").map(|(prefix, tail)| {
+                        crate::guarded::format_scratch(alloc, format_args!("{prefix}\n }};\n{tail}"))
+                    })
+                } else {
+                    None
+                };
                 let cell_write = write_file(
-                    cx, &session_dir, cell_rel.0.as_str(), rc.cell_rs.as_str(),
+                    cx, &session_dir, cell_rel.0.as_str(),
+                    separated.as_ref().map_or(source, |text| text.as_str()),
                 );
                 written_cells.push(WrittenCell { path: cell_rel, turn });
                 if let Err(msg) = cell_write {
                     staged.free();
                     cleanup_written_cells(cx, &session_dir, &written_cells);
                     return error_eval_response(
-                        self.session.turn(),
+                        self.turn(),
                         msg.0.as_str(),
                         "",
                         "",
@@ -473,7 +499,8 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
 
             // Cutoffs refer to the original order, before any turn is evicted.
             let cutoff = self.committed_cells.len() + pending.len();
-            if is_stateful && let Some(&turn) = active_turns.as_slice().last() {
+            if let Some(rc) = staged.rendered.as_ref().filter(|_| is_stateful) {
+                let turn = rc.turn;
                 let bound_var = staged.new_binding.as_ref().map(|b| String::from_str(b.name.as_str()));
                 let mut used_vars = Vec::with_capacity(staged.var_uses.len());
                 for u in staged.var_uses.iter() {
@@ -501,81 +528,115 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         {
             let mut stale_before = BTreeMap::new();
             for (name, cutoff) in stale.iter() {
-                let _ = stale_before.insert(name.0.as_str(), *cutoff);
+                let _previous = stale_before.insert(name.0.as_str(), *cutoff);
             }
-            let mut replaced_before = BTreeMap::new();
-            for (i, cell) in pending.iter().enumerate() {
-                if cell.pure_binding && let Some(name) = &cell.bound_var {
-                    let _ = replaced_before.insert(name.as_str(), self.committed_cells.len() + i);
-                }
-            }
-            for (i, cell) in self.committed_cells.iter().chain(pending.iter()).enumerate() {
+            // Prune a shadowed binding only if no retained cell needs its
+            // value first (including the RHS of the replacement itself).
+            let mut shadowed = BTreeMap::new();
+            let mut end = self.committed_cells.len() + pending.len();
+            for cell in self.committed_cells.iter().chain(pending.iter()).rev() {
+                end -= 1;
                 let stale_name = |name: &String| {
-                    stale_before.get(name.as_str()).is_some_and(|&end| i < end)
+                    stale_before.get(name.as_str()).is_some_and(|&cutoff| end < cutoff)
                 };
-                let replaced = cell.pure_binding && cell.bound_var.as_ref().is_some_and(|name| {
-                    replaced_before.get(name.as_str()).is_some_and(|&end| i < end)
-                });
+                // All active units run, even if their results won't persist.
+                // Defer pruning across multi-unit requests until the next turn.
+                let replaced = active_turns.len() == 1
+                    && cell.pure_binding
+                    && cell.bound_var.as_ref().is_some_and(|name| {
+                        shadowed.get(name.as_str()) == Some(&true)
+                    });
                 let keep = !replaced
                     && !cell.bound_var.as_ref().is_some_and(stale_name)
                     && !cell.used_vars.iter().any(stale_name);
                 retained.push(keep);
                 if keep {
                     retained_turns.push(cell.turn);
-                    if i < self.committed_cells.len() {
+                    if end < self.committed_cells.len() {
                         replay_turns.push(cell.turn);
+                    }
+                    if let Some(name) = &cell.bound_var {
+                        let _previous = shadowed.insert(name.as_str(), cell.pure_binding);
+                    }
+                    for used in cell.used_vars.iter() {
+                        let _previous = shadowed.insert(used.as_str(), false);
                     }
                 }
             }
-            replaced_before.free();
+            retained.as_mut_slice().reverse();
+            retained_turns.as_mut_slice().reverse();
+            replay_turns.as_mut_slice().reverse();
+            shadowed.free();
             stale_before.free();
         }
 
-        if let Some(ref toml) = last_cargo_toml
-            && let Err(msg) =
-                write_if_changed(cx, &session_dir, "Cargo.toml", toml.0.as_str(), &mut self.cached_files.cargo_toml)
-        {
-            cleanup_written_cells(cx, &session_dir, &written_cells);
-            return error_eval_response(self.session.turn(), msg.0.as_str(), "", "", elapsed_ms(phases, started));
+        // A changed layout can also invalidate a cell producing a different,
+        // still-live type. Never publish a binding without its replay cell.
+        if !stale.is_empty() {
+            if let Some(var) = candidate.vars().iter().find(|var| {
+                retained_turns.binary_search(&var.defined_turn).is_err()
+            }) {
+                cleanup_written_cells(cx, &session_dir, &written_cells);
+                let msg = bstd::mem::format_in!(
+                    cx.frame(),
+                    "type change would invalidate binding `{}`; reset the session first",
+                    var.name.as_str(),
+                );
+                return error_eval_response(
+                    self.turn(), msg.as_str(), "", "", elapsed_ms(phases, started),
+                );
+            }
         }
-        if let Some(ref rt) = last_state_rt_rs
-            && let Err(msg) =
-                write_if_changed(cx, &session_dir, "src/state_rt.rs", rt.0.as_str(), &mut self.cached_files.state_rt_rs)
-        {
-            cleanup_written_cells(cx, &session_dir, &written_cells);
-            return error_eval_response(self.session.turn(), msg.0.as_str(), "", "", elapsed_ms(phases, started));
-        }
-        let defs_changed = match last_defs_rs {
-            Some(ref defs) => {
-                let changed = self.cached_files.defs_rs.as_str() != defs.0.as_str();
-                if let Err(msg) =
-                    write_if_changed(cx, &session_dir, "src/defs.rs", defs.0.as_str(), &mut self.cached_files.defs_rs)
-                {
+
+        for (path, source, cache) in [
+            ("Cargo.toml", last_cargo_toml.as_ref(), &mut self.cached_files.cargo_toml),
+            ("src/state_rt.rs", last_state_rt_rs.as_ref(), &mut self.cached_files.state_rt_rs),
+            ("src/defs.rs", last_defs_rs.as_ref(), &mut self.cached_files.defs_rs),
+        ] {
+            if let Some(text) = source {
+                if let Err(msg) = write_if_changed(cx, &session_dir, path, text.0.as_str(), cache) {
                     cleanup_written_cells(cx, &session_dir, &written_cells);
                     return error_eval_response(
-                        self.session.turn(),
-                        msg.0.as_str(),
-                        "",
-                        "",
-                        elapsed_ms(phases, started),
+                        self.turn(), msg.0.as_str(), "", "", elapsed_ms(phases, started),
                     );
                 }
-                changed
             }
-            None => false,
-        };
+        }
 
-        let main_rs = render_session_main_rs(
+        let turn_marker = bstd::mem::format_in!(cx.frame(), "__BLAZE_TURN_{nonce:x}__");
+        let value_marker = bstd::mem::format_in!(cx.frame(), "__BLAZE_VALUE_{nonce:x}__");
+        let end_marker = bstd::mem::format_in!(cx.frame(), "__BLAZE_END_{nonce:x}__");
+        let mut main_rs = render_session_main_rs(
             replay_turns.as_slice(),
             active_turns.as_slice(),
-            TURN_MARKER,
-            VALUE_MARKER,
+            turn_marker.as_str(),
+            value_marker.as_str(),
         );
+        // An early process::exit(0) must not commit cells that never finished.
+        // A Drop implementation can print. Drain state before the value
+        // marker so destructor output cannot become part of the result.
+        let Some((body, result)) = main_rs.as_str().strip_suffix("}\n")
+            .and_then(|text| text.rsplit_once("    match res {\n"))
+        else {
+            main_rs.free();
+            cleanup_written_cells(cx, &session_dir, &written_cells);
+            return error_eval_response(
+                self.turn(), "unexpected REPL entry point layout", "", "", elapsed_ms(phases, started),
+            );
+        };
+        let body_len = body.len();
+        let result = guard(String::from_str(result), alloc);
+        main_rs.truncate(body_len);
+        main_rs.push_str("    core::mem::drop(state);\n    match res {\n");
+        main_rs.push_str(result.as_str());
+        main_rs.push_str("    print!(\"");
+        main_rs.push_str(end_marker.as_str());
+        main_rs.push_str("\");\n}\n");
         let main_write = write_file(cx, &session_dir, "src/main.rs", main_rs.as_str());
         main_rs.free();
         if let Err(msg) = main_write {
             cleanup_written_cells(cx, &session_dir, &written_cells);
-            return error_eval_response(self.session.turn(), msg.0.as_str(), "", "", elapsed_ms(phases, started));
+            return error_eval_response(self.turn(), msg.0.as_str(), "", "", elapsed_ms(phases, started));
         }
 
         let run_res = run(self.session_rel.0.as_str(), phases);
@@ -585,11 +646,8 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             Ok(tuple) => tuple,
             Err(msg) => {
                 cleanup_written_cells(cx, &session_dir, &written_cells);
-                if defs_changed {
-                    self.cached_files.defs_rs.clear();
-                }
                 return error_eval_response(
-                    self.session.turn(),
+                    self.turn(),
                     msg.as_ref(),
                     "",
                     "",
@@ -600,10 +658,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
 
         if exit_code != 0 {
             cleanup_written_cells(cx, &session_dir, &written_cells);
-            if defs_changed {
-                self.cached_files.defs_rs.clear();
-            }
-            let (clean_stdout, _) = split_repl_output(run_stdout.as_ref(), TURN_MARKER, VALUE_MARKER);
+            let (clean_stdout, _) = split_repl_output(run_stdout.as_ref(), turn_marker.as_str(), value_marker.as_str());
             let mut diags = parse_blaze_diagnostics(run_stderr.as_ref());
             if diags.is_empty() && !clean_stdout.is_empty() {
                 let extra = parse_blaze_diagnostics(clean_stdout);
@@ -647,9 +702,19 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
             };
         }
 
+        let Some(framed) = run_stdout.as_ref().strip_suffix(end_marker.as_str())
+            .filter(|text| text.contains(turn_marker.as_str()))
+        else {
+            cleanup_written_cells(cx, &session_dir, &written_cells);
+            return error_eval_response(
+                self.turn(), "incomplete REPL turn output; session state rolled back",
+                run_stdout.as_ref(), run_stderr.as_ref(), wall_ms,
+            );
+        };
+
         for written in written_cells.iter() {
             if retained_turns.binary_search(&written.turn).is_err() {
-                let _ = remove_rel_file(cx, &session_dir, written.path.0.as_str());
+                remove_rel_file(cx, &session_dir, written.path.0.as_str());
             }
         }
         let root = fs.root();
@@ -664,7 +729,7 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         append_retained(&mut self.committed_cells, &mut pending, &retained);
 
         let (turn_stdout, value_opt) =
-            split_repl_output(run_stdout.as_ref(), TURN_MARKER, VALUE_MARKER);
+            split_repl_output(framed, turn_marker.as_str(), value_marker.as_str());
         EvalResponse::ok(
             self.turn(),
             value_opt.map(|v| CompactString::from_str(v)),
@@ -682,13 +747,24 @@ impl<'id, 'a> ReplDriver<'id, 'a> {
         phases: &Phases,
         started: Instant,
     ) -> EvalResponse using alloc: Alloc<'a> {
+        // stage computes turn + 1 even for a meta-command.
+        if self.session.turn() == u64::MAX {
+            if cmd_text == ":reset" {
+                self.reset_state(cx, fs);
+                return EvalResponse::ok(
+                    self.turn(), Some(CompactString::from_str("session reset")),
+                    CompactString::new(), CompactString::new(), elapsed_ms(phases, started),
+                );
+            }
+            return error_eval_response(self.turn(), "REPL turn counter exhausted", "", "", 0);
+        }
         let staged = match self.session.stage(cmd_text, RenderOpts::default()) {
             Ok(s) => s,
             Err(err) => {
                 let msg = bstd::mem::format_in!(cx.frame(), "{err}");
                 err.free();
                 return error_eval_response(
-                    self.session.turn(),
+                    self.turn(),
                     msg.as_str(),
                     "",
                     "",
@@ -835,7 +911,16 @@ fn ensure_dirs<'a>(
             .map_err(|_| guard(String::from_str("invalid MCP directory path"), alloc))?;
         match root.make_dir_unsynced(cx, &seg_path, Unsynced::No) {
             Ok(_) => {}
-            Err(e) if e.kind == FsKind::Exists => {}
+            Err(e) if e.kind == FsKind::Exists => {
+                let found = root.look(cx, &seg_path).map_err(|err| {
+                    crate::guarded::format_scratch(alloc, format_args!("inspecting REPL directory: {err}"))
+                })?;
+                if found.look.kind != bstd::fs::EntryKind::Dir {
+                    return Err(crate::guarded::format_scratch(
+                        alloc, format_args!("expected real directory at `{}`", prefix.0.as_str()),
+                    ));
+                }
+            }
             Err(e) => {
                 let msg = bstd::mem::format_in!(cx.frame(), "failed to create MCP dir `{}`: {e}", prefix.0.as_str());
                 return Err(guard(String::from_str(msg.as_str()), alloc));
@@ -876,21 +961,18 @@ fn write_if_changed<'a>(
     Ok(())
 }
 
-fn remove_rel_file(cx: &Cx, dir: &Dir<ReadWrite>, rel: &str) -> bool {
+fn remove_rel_file(cx: &Cx, dir: &Dir<ReadWrite>, rel: &str) {
     let path = match Path::new(rel) {
         Ok(path) => path,
         Err(e) => {
             bstd::error::ignored(e, Ignore::CleanupCell);
-            return false;
+            return;
         }
     };
     match dir.remove_unsynced(cx, &path, Unsynced::No) {
-        Ok(()) => true,
-        Err(e) => {
-            let absent = e.kind == FsKind::NotFound;
-            bstd::error::ignored(e, Ignore::CleanupCell);
-            absent
-        }
+        Ok(()) => {}
+        Err(e) if e.kind == FsKind::NotFound => {}
+        Err(e) => bstd::error::ignored(e, Ignore::CleanupCell),
     }
 }
 
@@ -903,7 +985,7 @@ fn remove_cell_file(
 ) {
     let cell_rel = format_cell_rel(turn, alloc);
     let full_rel = join_rel(session_rel, cell_rel.0.as_str(), alloc);
-    let _ = remove_rel_file(cx, root, full_rel.0.as_str());
+    remove_rel_file(cx, root, full_rel.0.as_str());
 }
 
 fn cleanup_written_cells(
@@ -912,7 +994,7 @@ fn cleanup_written_cells(
     written: &[WrittenCell<'_>],
 ) {
     for cell in written {
-        let _ = remove_rel_file(cx, session_dir, cell.path.0.as_str());
+        remove_rel_file(cx, session_dir, cell.path.0.as_str());
     }
 }
 
@@ -983,6 +1065,7 @@ mod tests {
                 ("let x: u32 = 1;", false, Some("{ 2 }"), 1),
                 ("let x: u32 = 2;", false, Some("{ 2 }"), 1),
                 ("let rejected: u32 = 3;", true, Some("{ 2 }"), 1),
+                ("let incomplete: u32 = 4;", true, Some("{ 2 }"), 1),
                 (":reset", false, None, 0),
             ];
             for (code, reject, expected_defs, expected_cells) in turns {
@@ -993,6 +1076,7 @@ mod tests {
                         code,
                         &fs,
                         &mut phases,
+                        7,
                         |_, _| {
                             ran = true;
                             let mut bytes = bstd::mem::Bytes::new_in(cx.frame(), "live REPL definitions");
@@ -1001,7 +1085,19 @@ mod tests {
                                 .expect("read defs.rs");
                             let defs = core::str::from_utf8(bytes.as_slice()).expect("utf8");
                             assert!(defs.contains(expected_defs.expect("executable turn")));
-                            Ok((if reject { 1 } else { 0 }, "", ""))
+                            let mut main = bstd::mem::Bytes::new_in(cx.frame(), "REPL entry point");
+                            session_dir
+                                .read_all(&cx, &Path::new("src/main.rs").expect("main"), &mut main)
+                                .expect("read main.rs");
+                            let source = core::str::from_utf8(main.as_slice()).expect("utf8");
+                            let (_, after_drop) = source.split_once("core::mem::drop(state);").expect("drop");
+                            let (_, after_value) = after_drop.split_once("__BLAZE_VALUE_7__").expect("value");
+                            assert!(after_value.contains("__BLAZE_END_7__"));
+                            if code.starts_with("let incomplete") {
+                                Ok((0, "__BLAZE_TURN_7__", ""))
+                            } else {
+                                Ok((if reject { 1 } else { 0 }, "__BLAZE_TURN_7____BLAZE_END_7__", ""))
+                            }
                         },
                     )
                 };

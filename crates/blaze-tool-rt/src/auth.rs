@@ -88,6 +88,9 @@ pub struct OrgCodeDbAuth {
 
 impl OrgCodeDbAuth {
     pub fn new(url: &str, org: &str, token: &str) -> Result<Self, AuthError> {
+        if !url.starts_with("https://") {
+            return Err(AuthError::InvalidEndpoint);
+        }
         let endpoint = RemoteCasEndpoint::parse(url).map_err(|_| AuthError::InvalidEndpoint)?;
         let endpoint = if endpoint.mode.org_id_str().is_none() {
             let mut url = FixedString::<MAX_URL_BYTES>::new();
@@ -217,11 +220,12 @@ fn parse_auth_json(bytes: &[u8], frame: &Frame) -> Result<OrgCodeDbAuth, AuthErr
     }
     let (mut version, mut url, mut org, mut token) = (false, None, None, None);
     loop {
-        let key = match next()? {
-            Some(Event::EndMap) => break,
-            Some(Event::Key(key)) => key.to_string_in(frame),
-            _ => return Err(AuthError::InvalidJson),
-        };
+        let event = next()?;
+        if event == Some(Event::EndMap) {
+            break;
+        }
+        let Some(Event::Key(key)) = event else { return Err(AuthError::InvalidJson) };
+        let key = key.to_string_in(frame);
         let value = next()?;
         if key.as_str() == "version" {
             if version || !matches!(value, Some(Event::Int(n)) if n.as_u64() == Some(1)) {
@@ -242,12 +246,10 @@ fn parse_auth_json(bytes: &[u8], frame: &Frame) -> Result<OrgCodeDbAuth, AuthErr
         }
         *field = Some(value.to_string_in(frame));
     }
-    match (version, url, org, token, next()?) {
-        (true, Some(url), Some(org), Some(token), None) => {
-            OrgCodeDbAuth::new(url.as_str(), org.as_str(), token.as_str())
-        }
-        _ => Err(AuthError::InvalidJson),
-    }
+    let (true, Some(url), Some(org), Some(token), None) = (version, url, org, token, next()?) else {
+        return Err(AuthError::InvalidJson);
+    };
+    OrgCodeDbAuth::new(url.as_str(), org.as_str(), token.as_str())
 }
 
 fn auth_path() -> Result<Path, AuthError> {
@@ -319,16 +321,23 @@ pub fn load_auth_json(cx: &Cx, home: &Dir<ReadWrite>, frame: &Frame) -> Result<O
     match stamp.look.kind {
         EntryKind::Gone => return Ok(None),
         EntryKind::File => {}
-        _ => return Err(AuthError::NotAFile),
+        EntryKind::Dir | EntryKind::Link | EntryKind::Other => return Err(AuthError::NotAFile),
+        EntryKind::Unknown => return Err(AuthError::Read),
     }
     let mode = stamp.mode & 0o7777;
-    if AuthModePolicy::for_host() == AuthModePolicy::Posix0600 && stamp.mode != 0 && mode != 0o600 {
+    if AuthModePolicy::for_host() == AuthModePolicy::Posix0600 && mode != 0o600 {
         return Err(AuthError::OpenMode { mode });
     }
+    let len = usize::try_from(stamp.look.len).map_err(|_| AuthError::InvalidJson)?;
+    if len > MAX_AUTH_JSON_BYTES {
+        return Err(AuthError::InvalidJson);
+    }
     let mut bytes = Bytes::new_in(frame, "Code DB credentials");
-    match home.open_read(cx, &path) {
-        Ok(file) => {
-            file.read_at(cx, 0, MAX_AUTH_JSON_BYTES + 1, &mut bytes).map_err(|_| AuthError::Read)?;
+    match home.read_range_confined(cx, &path, 0, MAX_AUTH_JSON_BYTES + 1, &mut bytes) {
+        Ok(read) => {
+            if read != len || home.look(cx, &path).map_err(|_| AuthError::Read)? != stamp {
+                return Err(AuthError::Read);
+            }
             parse_auth_json(bytes.as_slice(), frame).map(Some)
         }
         Err(error) if error.kind == FsKind::NotFound => Ok(None),
@@ -338,8 +347,11 @@ pub fn load_auth_json(cx: &Cx, home: &Dir<ReadWrite>, frame: &Frame) -> Result<O
 
 pub fn clear_auth_json(cx: &Cx, home: &Dir<ReadWrite>) -> Result<bool, AuthError> {
     let path = auth_path()?;
-    if home.look(cx, &path).map_err(|_| AuthError::Read)?.look.kind == EntryKind::Gone {
-        return Ok(false);
+    match home.look(cx, &path).map_err(|_| AuthError::Read)?.look.kind {
+        EntryKind::Gone => return Ok(false),
+        EntryKind::File => {}
+        EntryKind::Dir | EntryKind::Link | EntryKind::Other => return Err(AuthError::NotAFile),
+        EntryKind::Unknown => return Err(AuthError::Read),
     }
     home.remove_synced(cx, &path).map_err(|_| AuthError::Write)?;
     Ok(true)

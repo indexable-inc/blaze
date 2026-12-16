@@ -437,6 +437,20 @@ fn file_and_stdin_inputs_and_option_validation() {
         }
     }
     assert_eq!(transport.calls, calls_before);
+
+    for (flag, value) in [("--fuel", "0"), ("--branch", "/main"), ("--snap-id", "bad")] {
+        let result = command_with_transport_and_stdin(
+            &cx,
+            &args(&["blaze", "query", flag, value]),
+            &fs,
+            env.as_ref(),
+            &out,
+            &mut transport,
+            &mut refusing_stdin,
+        );
+        assert!(matches!(result, Err(CliError::Usage(_))));
+    }
+    assert_eq!(transport.calls, calls_before);
 }
 
 #[test]
@@ -545,6 +559,17 @@ fn http_error_statuses_401_403_422_and_unsafe_responses_map_actionably_without_l
         ResponseWireFormat::Other,
     );
 
+    for headers in [
+        &[("content-type", "text/html"), ("Content-Type", "application/json")][..],
+        &[
+            ("Content-Type", "text/tab-separated-values"),
+            ("X-Blaze-Format", "other"),
+            ("x-blaze-format", "blaze-tab"),
+        ][..],
+    ] {
+        assert_eq!(classify_response_headers(headers), ResponseWireFormat::Other);
+    }
+
     // Unsafe or wrong-format 200 blaze-tab responses are refused.
     transport.status = 200;
     for (wire_format, unsafe_tab) in [
@@ -577,6 +602,9 @@ fn http_error_statuses_401_403_422_and_unsafe_responses_map_actionably_without_l
         (ResponseWireFormat::Json, br#"{"ok":true,"\u0062lz_tok_QUERY_TEST_SECRET":true}"#.as_slice()),
         (ResponseWireFormat::Json, br#"{"ok":true,"ansi":"\u001b[31m"}"#.as_slice()),
         (ResponseWireFormat::Json, br#"{"ok":false,"error":"FuelExhausted"}"#.as_slice()),
+        (ResponseWireFormat::Json, br#"{"ok":true,"ok":"false"}"#.as_slice()),
+        (ResponseWireFormat::Json, br#"{"ok":[],"ok":true}"#.as_slice()),
+        (ResponseWireFormat::Json, br#"{"ok":true,"\u006fk":true}"#.as_slice()),
         (ResponseWireFormat::Json, br#"{"items":[]}"#.as_slice()),
         (ResponseWireFormat::Json, b"not JSON".as_slice()),
         (ResponseWireFormat::BlazeTab, SAMPLE_TAB_RESPONSE),

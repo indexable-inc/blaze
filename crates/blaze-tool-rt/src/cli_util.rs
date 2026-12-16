@@ -5,7 +5,7 @@
 
 use core::fmt;
 
-use blaze_own::fixed::FixedString;
+use blaze_own::fixed::{FixedString, TextHead};
 use blaze_report::frame::Choice;
 
 /// Why reading a named environment variable from an explicit [`bstd::env::Env`] grant failed.
@@ -75,41 +75,30 @@ pub fn choice(word: &str) -> Result<Choice, &'static str> {
 
 /// Formats a usage diagnostic into a bounded inline [`FixedString<160>`] with UTF-8-safe ellipsis.
 pub fn format_usage_text(display: &dyn fmt::Display) -> FixedString<160> {
-    struct Capped {
-        buf: FixedString<160>,
-        truncated: bool,
+    let head = TextHead::<160>::shown(&display);
+    let mut out = FixedString::new();
+    if head.is_cut() {
+        // Earlier writes may already have filled all 160 bytes.
+        let prefix = TextHead::<157>::of(head.kept());
+        out.try_push_str(prefix.kept()).expect("157-byte prefix fits");
+        out.try_push_str("...").expect("reserved ellipsis fits");
+    } else {
+        out.try_push_str(head.kept()).expect("160-byte head fits");
     }
-    impl fmt::Write for Capped {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            if self.truncated {
-                return Ok(());
-            }
-            let room = self.buf.capacity().saturating_sub(self.buf.len());
-            if s.len() <= room {
-                if self.buf.try_push_str(s).is_err() {
-                    self.truncated = true;
-                }
-                return Ok(());
-            }
-            self.truncated = true;
-            if room >= 3 {
-                let mut take = room - 3;
-                while take > 0 && !s.is_char_boundary(take) {
-                    take -= 1;
-                }
-                if let Some(prefix) = s.get(..take)
-                    && self.buf.try_push_str(prefix).is_ok()
-                    && self.buf.try_push_str("...").is_err()
-                {
-                    return Ok(());
-                }
-            }
-            Ok(())
-        }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_usage_text;
+
+    #[test]
+    fn truncation_reserves_the_ellipsis_across_writes() {
+        let prefix = "a".repeat(156);
+        let exact = format_usage_text(&format_args!("{prefix}𐐀"));
+        assert_eq!(exact.len(), 160);
+        assert!(exact.as_str().ends_with('𐐀'));
+        let cut = format_usage_text(&format_args!("{prefix}𐐀{}", 1));
+        assert_eq!(cut.as_str().strip_suffix("..."), Some(prefix.as_str()));
     }
-    let mut out = Capped { buf: FixedString::new(), truncated: false };
-    if fmt::write(&mut out, format_args!("{display}")).is_err() {
-        out.truncated = true;
-    }
-    out.buf
 }

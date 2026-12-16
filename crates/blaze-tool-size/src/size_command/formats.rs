@@ -67,9 +67,12 @@ fn fixed_name(field: &[u8]) -> &[u8] {
     field.split(|&byte| byte == 0).next().unwrap_or(field)
 }
 
-fn string_at(table: &[u8], at: usize) -> Option<&[u8]> {
+// Offsets can repeatedly refer to the same long string or its suffixes.
+// Limit aggregate scans and materialized names, allowing ordinary suffix sharing.
+fn string_at<'b>(table: &'b [u8], at: usize, remaining: &mut usize) -> Option<&'b [u8]> {
     let tail = table.get(at..)?;
-    let len = tail.iter().position(|&byte| byte == 0)?;
+    let len = tail.iter().take(*remaining).position(|&byte| byte == 0)?;
+    *remaining -= len + 1;
     tail.get(..len)
 }
 
@@ -99,10 +102,15 @@ fn rows<'a>(
             .then_with(|| b.size.cmp(&a.size))
     });
     blaze_tool_rt::guarded::dedup_sorted_by_key(&mut symbols, |s| (s.section, s.address, s.name));
+    let Ok(file_bytes) = usize::try_from(total) else { return None };
+    let mut section_bytes = file_bytes.saturating_mul(8);
     let mut report = SizeReport::new(total, format, alloc);
     report.0.symbols.reserve(symbols.len());
     for section_symbols in symbols.chunk_by(|a, b| a.section == b.section) {
         let section = sections.get(section_symbols.first()?.section)?;
+        // Row owns its section name, so bound replication as well as input scans.
+        let copies = section_symbols.len().checked_mul(section.name.as_str().len())?;
+        section_bytes = section_bytes.checked_sub(copies)?;
         let mut aliases = section_symbols.chunk_by(|a, b| a.address == b.address).peekable();
         while let Some(group) = aliases.next() {
             let end = match aliases.peek() {
@@ -142,8 +150,10 @@ fn macho<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using 
     if count > commands.len() / 8 {
         return None;
     }
+    let mut name_bytes = bytes.len().saturating_mul(8);
     let mut sections = Scratch::new();
     let mut symtab = None;
+    let mut image_header = None;
     for _ in 0..count {
         let len = index(le32(commands, 4)?)?;
         if len < 8 || !len.is_multiple_of(8) {
@@ -153,6 +163,16 @@ fn macho<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using 
         commands = remaining;
         match le32(cmd, 0)? {
             LC_SEGMENT_64 => {
+                let base = le64(cmd, 24)?;
+                base.checked_add(le64(cmd, 32)?)?;
+                let file_size = le64(cmd, 48)?;
+                if file_size != 0 {
+                    let offset = le64(cmd, 40)?;
+                    file_span(bytes, offset, file_size)?;
+                    if offset == 0 {
+                        image_header = Some(base);
+                    }
+                }
                 let entries = table(cmd, 72, index(le32(cmd, 64)?)?, 80)?;
                 for entry in entries.chunks_exact(80) {
                     let mut name = display_name(fixed_name(span(entry, 16, 16)?));
@@ -193,10 +213,15 @@ fn macho<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using 
             let section = usize::from(*entry.get(5)?).checked_sub(1)?;
             let owner = sections.get(section)?;
             let address = le64(entry, 8)?;
-            if address.checked_sub(owner.address).is_none_or(|relative| relative > owner.size) {
+            let name = string_at(strings, index(le32(entry, 0)?)?, &mut name_bytes)?;
+            // Linkers attach synthetic image-header symbols to the first section
+            // even though the header precedes its contents.
+            if section == 0 && address < owner.address && Some(address) == image_header {
                 continue;
             }
-            let name = string_at(strings, index(le32(entry, 0)?)?)?;
+            if address.checked_sub(owner.address).is_none_or(|relative| relative > owner.size) {
+                return None;
+            }
             if !name.is_empty() {
                 symbols.push(Symbol { name, section, address, size: None });
             }
@@ -222,11 +247,37 @@ fn elf<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using al
     if le32(header, 20)? != 1 || !(64..=bytes.len()).contains(&header_len) {
         return None;
     }
+    let program_count = le16(header, 56)?;
+    let program_headers = |count: usize| {
+        if count == 0 {
+            return Some(());
+        }
+        let Ok(offset) = usize::try_from(le64(header, 32)?) else { return None };
+        let stride = usize::from(le16(header, 54)?);
+        if offset < header_len || stride < 56 {
+            return None;
+        }
+        for entry in table(bytes, offset, count, stride)?.chunks_exact(stride) {
+            if le32(entry, 0)? != 0 {
+                let size = le64(entry, 32)?;
+                if size != 0 {
+                    file_span(bytes, le64(entry, 8)?, size)?;
+                }
+            }
+        }
+        Some(())
+    };
     let section_at = usize::try_from(le64(header, 40)?).ok()?;
     let stride = usize::from(le16(header, 58)?);
     let count = usize::from(le16(header, 60)?);
     let names_at = le16(header, 62)?;
+    if program_count != u16::MAX {
+        program_headers(usize::from(program_count))?;
+    }
     if section_at == 0 {
+        if program_count == u16::MAX {
+            return None;
+        }
         return (count == 0 && names_at == 0).then(|| SizeReport::new(total, Format::Elf, alloc));
     }
     if section_at < header_len || stride < 64 {
@@ -237,6 +288,13 @@ fn elf<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using al
     let names_at = if names_at == SHN_XINDEX { index(le32(first, 40)?)? } else { usize::from(names_at) };
     if count == 0 || le32(first, 4)? != 0 {
         return None;
+    }
+    if program_count == u16::MAX {
+        let extended_count = index(le32(first, 44)?)?;
+        if extended_count < usize::from(u16::MAX) {
+            return None;
+        }
+        program_headers(extended_count)?;
     }
     let headers = table(bytes, section_at, count, stride)?;
     let section_header = |section: usize| span(headers, section.checked_mul(stride)?, stride);
@@ -249,6 +307,7 @@ fn elf<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using al
         section_data(header)
     };
     let names = if names_at == 0 { None } else { Some(strings(names_at)?) };
+    let mut name_bytes = bytes.len().saturating_mul(8);
     let mut sections = Scratch::new();
     let mut extended = Scratch::new();
     extended.resize(count, None);
@@ -258,7 +317,7 @@ fn elf<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using al
         let address = le64(header, 16)?;
         address.checked_add(size)?;
         let name = match names {
-            Some(names) => string_at(names, index(le32(header, 0)?)?)?,
+            Some(names) => string_at(names, index(le32(header, 0)?)?, &mut name_bytes)?,
             None => b"",
         };
         let mut name = display_name(name);
@@ -282,6 +341,8 @@ fn elf<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using al
         }
         sections.push(Section { name, address, size });
     }
+    // Overlapping ELF symbol tables must not multiply work per file byte.
+    let mut symbol_bytes = bytes.len();
     let relocatable = le16(header, 16)? == ET_REL;
     let mut symbols = Scratch::new();
     for (number, header) in headers.chunks_exact(stride).enumerate().skip(1) {
@@ -289,6 +350,7 @@ fn elf<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using al
             continue;
         }
         let entries = section_data(header)?;
+        symbol_bytes = symbol_bytes.checked_sub(entries.len())?;
         let stride = usize::try_from(le64(header, 56)?).ok()?;
         if stride < 24 || !entries.len().is_multiple_of(stride) {
             return None;
@@ -301,7 +363,12 @@ fn elf<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using al
         for (symbol, entry) in entries.chunks_exact(stride).enumerate() {
             let string_offset = index(le32(entry, 0)?)?;
             let raw_section = le16(entry, 6)?;
-            if string_offset == 0 || raw_section == 0 {
+            let name = if string_offset == 0 {
+                &[][..]
+            } else {
+                string_at(strings, string_offset, &mut name_bytes)?
+            };
+            if raw_section == 0 {
                 continue;
             }
             let section = match raw_section {
@@ -313,7 +380,12 @@ fn elf<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using al
             let value = le64(entry, 8)?;
             let address = if relocatable { owner.address.checked_add(value)? } else { value };
             let size = le64(entry, 16)?;
-            let name = string_at(strings, string_offset)?;
+            address.checked_add(size)?;
+            // Linked TLS addresses are block offsets, not virtual addresses.
+            // In a relocatable object all values are section relative.
+            if size > owner.size || (relocatable && size != 0 && value > owner.size - size) {
+                return None;
+            }
             if !name.is_empty() {
                 symbols.push(Symbol { name, section, address, size: Some(size) });
             }
@@ -354,6 +426,7 @@ fn pe<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using all
         (entries, span(bytes, strings_at, len)?)
     };
     let section_headers = table(bytes, optional_at.checked_add(optional.len())?, usize::from(le16(coff, 2)?), 40)?;
+    let mut name_bytes = bytes.len().saturating_mul(8);
     let mut sections = Scratch::new();
     for (number, entry) in section_headers.chunks_exact(40).enumerate() {
         let short = fixed_name(span(entry, 0, 8)?);
@@ -362,7 +435,7 @@ fn pe<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using all
                 return None;
             }
             let offset = core::str::from_utf8(offset).ok()?.parse::<usize>().ok()?;
-            coff_string(strings, offset)?
+            coff_string(strings, offset, &mut name_bytes)?
         } else {
             short
         };
@@ -398,10 +471,10 @@ fn pe<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using all
         let owner = sections.get(section)?;
         let value = u64::from(le32(entry, 8)?);
         if value > owner.size {
-            continue;
+            return None;
         }
         let name = if le32(entry, 0)? == 0 {
-            coff_string(strings, index(le32(entry, 4)?)?)?
+            coff_string(strings, index(le32(entry, 4)?)?, &mut name_bytes)?
         } else {
             fixed_name(span(entry, 0, 8)?)
         };
@@ -411,8 +484,11 @@ fn pe<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using all
             continue;
         }
         let explicit = if class == 2 && kind & 0x30 == 0x20 && num_aux == 1 {
-            last_aux.and_then(|aux| le32(aux, 4)).map(u64::from)
-                .filter(|&size| size != 0 && size <= owner.size - value)
+            let size = u64::from(le32(last_aux?, 4)?);
+            if size > owner.size - value {
+                return None;
+            }
+            (size != 0).then_some(size)
         } else {
             None
         };
@@ -422,11 +498,11 @@ fn pe<'a>(bytes: &[u8], total: u64) -> Option<Guarded<'a, SizeReport>> using all
     rows(total, format, sections, symbols)
 }
 
-fn coff_string(strings: &[u8], offset: usize) -> Option<&[u8]> {
+fn coff_string<'b>(strings: &'b [u8], offset: usize, remaining: &mut usize) -> Option<&'b [u8]> {
     if offset < 4 {
         return None;
     }
-    string_at(strings, offset)
+    string_at(strings, offset, remaining)
 }
 
 #[cfg(test)]
@@ -450,6 +526,16 @@ mod tests {
 
     fn put64(bytes: &mut [u8], at: usize, value: u64) {
         put(bytes, at, &value.to_le_bytes());
+    }
+
+    #[test]
+    fn repeated_suffix_lookups_charge_each_scan_and_terminator() {
+        let mut remaining = 7;
+        let table = b"abc\0";
+        assert_eq!(string_at(table, 0, &mut remaining), Some(&table[..3]));
+        assert!(string_at(table, 0, &mut remaining).is_none());
+        assert_eq!(string_at(table, 1, &mut remaining), Some(&table[1..3]));
+        assert_eq!(remaining, 0);
     }
 
     #[test]
@@ -505,6 +591,12 @@ mod tests {
         assert_eq!((report.0.symbols[0].name.as_str(), report.0.symbols[0].bytes), ("_a", 9));
         assert_eq!((report.0.symbols[1].name.as_str(), report.0.symbols[1].bytes), ("_b", 15));
         assert!(analyze(&bytes[..bytes.len() - 1], erased.handle()).is_none());
+        put64(&mut bytes, 240, 0x1019);
+        assert!(analyze(&bytes, erased.handle()).is_none());
+        put64(&mut bytes, 240, 0x1009);
+        put64(&mut bytes, 72, u64::MAX);
+        assert!(analyze(&bytes, erased.handle()).is_none());
+        put64(&mut bytes, 72, 208);
         put32(&mut bytes, 36, 0);
         assert!(analyze(&bytes, erased.handle()).is_none());
     }
@@ -559,6 +651,16 @@ mod tests {
         assert_eq!((report.0.symbols[0].name.as_str(), report.0.symbols[0].bytes), ("alpha", 6));
         assert_eq!((report.0.symbols[1].name.as_str(), report.0.symbols[1].bytes), ("beta", 9));
         assert!(analyze(&bytes[..bytes.len() - 1], erased.handle()).is_none());
+        put64(&mut bytes, 488, u64::MAX);
+        put64(&mut bytes, 480, 1);
+        assert!(analyze(&bytes, erased.handle()).is_none());
+        put64(&mut bytes, 488, 6);
+        put64(&mut bytes, 480, 0);
+        put16(&mut bytes, 56, 1);
+        assert!(analyze(&bytes, erased.handle()).is_none());
+        put16(&mut bytes, 56, u16::MAX);
+        assert!(analyze(&bytes, erased.handle()).is_none());
+        put16(&mut bytes, 56, 0);
         put32(&mut bytes, 296, 5);
         assert!(analyze(&bytes, erased.handle()).is_none());
         put32(&mut bytes, 296, 4);
@@ -617,6 +719,9 @@ mod tests {
         assert_eq!((report.0.symbols[0].name.as_str(), report.0.symbols[0].bytes), ("long_symbol", 5));
         assert_eq!((report.0.symbols[1].name.as_str(), report.0.symbols[1].bytes), ("tail", 16));
         assert!(analyze(&bytes[..bytes.len() - 1], erased.handle()).is_none());
+        put32(&mut bytes, 1046, 25);
+        assert!(analyze(&bytes, erased.handle()).is_none());
+        put32(&mut bytes, 1046, 5);
         bytes[1041] = 3;
         assert!(analyze(&bytes, erased.handle()).is_none());
         bytes[1041] = 1;

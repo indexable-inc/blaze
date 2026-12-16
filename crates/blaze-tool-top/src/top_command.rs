@@ -16,11 +16,13 @@
 use blaze_own::{Alloc, Erased, String, Vec};
 use blaze_report::terminal::{self, Color, Config, Terminal};
 use blaze_screen::{
-    DEFAULT_TOP_INTERVAL_MS, ENTER_TOP_ALT, HostSnapshot, LEAVE_TOP_ALT, MAX_TOP_INTERVAL_MS,
-    MAX_TOP_PROCS, MIN_TOP_INTERVAL_MS, Theme, ThemePreset, TopAction, TopProcRow, TopSnapshot,
-    TopSort, TopView, TopViewOpts, parse_key_bytes,
+    DEFAULT_TOP_INTERVAL_MS, HostSnapshot, MAX_TOP_INTERVAL_MS,
+    MAX_TOP_PROCS, MIN_TOP_INTERVAL_MS, Theme, ThemePreset, TopProcRow, TopSnapshot,
+    TopSort, TopView, TopViewOpts,
 };
 use blaze_sys::{CoreTicks, MAX_CORES, ProcTelemetry};
+#[cfg(unix)]
+use blaze_screen::{ENTER_TOP_ALT, LEAVE_TOP_ALT, TopAction, parse_key_bytes};
 #[cfg(unix)]
 use blaze_sys::{Fd, Timespec};
 use bstd::Cx;
@@ -28,12 +30,14 @@ use bstd::args::Args;
 use bstd::cli::ParseOutcome;
 use bstd::data::{Int, Map, Value};
 use bstd::entry::Status;
-use bstd::env::{Env, VarName};
+use bstd::env::Env;
 use bstd::fs::{Dir, Fs, ReadWrite};
 use bstd::mem::Frame;
 use bstd::out::Out;
 
-use blaze_tool_rt::entry::{CliError, check_cancelled};
+use blaze_tool_rt::entry::CliError;
+#[cfg(unix)]
+use blaze_tool_rt::entry::check_cancelled;
 use blaze_tool_rt::monitor::{load_user_theme, open_live_dir};
 
 use crate::live_slot::scan_and_reap_live_slots;
@@ -85,7 +89,6 @@ struct FleetSampler {
     prev_core_count: usize,
     has_prev_cores: bool,
     prev_pids: [Option<PrevPidSample>; MAX_TOP_PROCS],
-    prev_pid_count: usize,
     last_sample_ms: Option<u64>,
 }
 
@@ -96,116 +99,124 @@ impl FleetSampler {
             prev_core_count: 0,
             has_prev_cores: false,
             prev_pids: [None; MAX_TOP_PROCS],
-            prev_pid_count: 0,
             last_sample_ms: None,
         }
-    }
-
-    fn find_prev_pid(&self, pid: u32, start_time_ns: u64) -> Option<ProcTelemetry> {
-        self.prev_pids
-            .iter()
-            .take(self.prev_pid_count)
-            .flatten()
-            .find(|p| p.pid == pid && p.start_time_ns == start_time_ns)
-            .map(|p| p.telemetry)
     }
 
     fn sample(
         &mut self,
         cx: &Cx,
-        live_dir: Option<&Dir<ReadWrite>>,
+        live_dir: &Dir<ReadWrite>,
         frame: &Frame,
-    ) -> TopSnapshot {
+    ) -> Result<TopSnapshot, CliError> {
         let now_ms = blaze_sys::wall_clock_ms();
-        let elapsed_ms = self.last_sample_ms.map_or(0, |prev| now_ms.saturating_sub(prev));
-        self.last_sample_ms = Some(now_ms);
+        if now_ms == 0 {
+            return Err(CliError::Text { what: "blaze top: cannot read wall clock" });
+        }
+        #[cfg(unix)]
+        let tick_ms = {
+            use blaze_sys::posix::io::{ClockId, clock_gettime};
+            let t = clock_gettime(ClockId::Monotonic)
+                .map_err(|_| CliError::Text { what: "blaze top: cannot sample monotonic time" })?;
+            let sec = u64::try_from(t.sec)
+                .map_err(|_| CliError::Text { what: "blaze top: invalid monotonic seconds" })?;
+            let nsec = u64::try_from(t.nsec)
+                .map_err(|_| CliError::Text { what: "blaze top: invalid monotonic nanoseconds" })?;
+            sec.saturating_mul(1000).saturating_add(nsec / 1_000_000)
+        };
+        #[cfg(not(unix))]
+        let tick_ms = now_ms;
+        let elapsed_ms = self.last_sample_ms.map_or(0, |prev| tick_ms.saturating_sub(prev));
+        self.last_sample_ms = Some(tick_ms);
 
         let mut snap = TopSnapshot::empty(now_ms);
-        snap.host = self.sample_host(now_ms);
+        snap.host = self.sample_host(now_ms)?;
 
         let mut next_pids = [None; MAX_TOP_PROCS];
-        let mut next_pid_count = 0usize;
-
-        if let Some(dir) = live_dir {
-            let (slots, _reaped) = scan_and_reap_live_slots(cx, dir, frame);
-            for mut slot in slots.into_iter().take(MAX_TOP_PROCS) {
-                let mut io_read_bps = 0u64;
-                let mut io_write_bps = 0u64;
-
-                if let Some(curr) = i32::try_from(slot.pid).ok()
-                    .and_then(|pid| blaze_sys::sample_proc_telemetry(pid).ok())
-                {
-                    slot.footprint_bytes = curr.phys_footprint_bytes;
-                    slot.rss_bytes = curr.rss_bytes;
-                    slot.read_bytes = curr.disk_read_bytes;
-                    slot.write_bytes = curr.disk_write_bytes;
-                    slot.threads = curr.threads;
-
-                    if let Some(prev) = self.find_prev_pid(slot.pid, slot.start_time_ns).filter(|_| elapsed_ms > 0) {
-                        slot.cpu_pct_x10 = blaze_sys::compute_proc_cpu_x10(prev, curr, elapsed_ms);
-                        let rates = blaze_sys::compute_proc_rates(prev, curr, elapsed_ms);
-                        io_read_bps = rates.io_read_bps;
-                        io_write_bps = rates.io_write_bps;
-                    }
-
-                    if let Some(dst) = next_pids.get_mut(next_pid_count) {
-                        *dst = Some(PrevPidSample {
-                            pid: slot.pid,
-                            start_time_ns: slot.start_time_ns,
-                            telemetry: curr,
-                        });
-                        next_pid_count += 1;
-                    }
-                }
-
-                let uptime_ms = now_ms.saturating_sub(slot.started_ms);
-                snap.push_proc(TopProcRow { slot, io_read_bps, io_write_bps, uptime_ms });
+        let (slots, _reaped) = scan_and_reap_live_slots(cx, live_dir, frame)?;
+        // Both generations are in numeric PID order. Merge once, checking
+        // start time before using a baseline for a potentially recycled PID.
+        let mut previous = self.prev_pids.iter().flatten().peekable();
+        let mut destinations = next_pids.iter_mut();
+        for mut slot in slots {
+            let pid = i32::try_from(slot.pid)
+                .map_err(|_| CliError::Text { what: "blaze top: invalid PID" })?;
+            let sample = blaze_sys::sample_proc_telemetry(pid);
+            if !blaze_sys::process_identity_matches(slot.pid, slot.start_time_ns) {
+                continue; // Exited or reused during the sample.
             }
-        }
+            let curr = sample.map_err(|_| CliError::Text { what: "blaze top: cannot sample live process" })?;
+            slot.footprint_bytes = curr.phys_footprint_bytes;
+            slot.rss_bytes = curr.rss_bytes;
+            slot.read_bytes = curr.disk_read_bytes;
+            slot.write_bytes = curr.disk_write_bytes;
+            slot.threads = curr.threads;
 
+            while previous.next_if(|p| p.pid < slot.pid).is_some() {}
+            let mut io_read_bps = 0;
+            let mut io_write_bps = 0;
+            if let Some(prev) = previous.peek().filter(|p| {
+                elapsed_ms > 0 && p.pid == slot.pid && p.start_time_ns == slot.start_time_ns
+            }) {
+                slot.cpu_pct_x10 = blaze_sys::compute_proc_cpu_x10(prev.telemetry, curr, elapsed_ms);
+                let rates = blaze_sys::compute_proc_rates(prev.telemetry, curr, elapsed_ms);
+                io_read_bps = rates.io_read_bps;
+                io_write_bps = rates.io_write_bps;
+            }
+            let dst = destinations.next()
+                .ok_or(CliError::Text { what: "blaze top: PID sample capacity exceeded" })?;
+            *dst = Some(PrevPidSample {
+                pid: slot.pid,
+                start_time_ns: slot.start_time_ns,
+                telemetry: curr,
+            });
+            let uptime_ms = now_ms.saturating_sub(slot.started_ms);
+            snap.push_proc(TopProcRow { slot, io_read_bps, io_write_bps, uptime_ms });
+        }
         self.prev_pids = next_pids;
-        self.prev_pid_count = next_pid_count;
-        snap
+        Ok(snap)
     }
 
-    fn sample_host(&mut self, now_ms: u64) -> HostSnapshot {
+    fn sample_host(&mut self, now_ms: u64) -> Result<HostSnapshot, CliError> {
         let mut host = HostSnapshot::EMPTY;
         host.clock_hms = blaze_sys::display_clock_hms(now_ms);
 
         let mut curr_cores = [CoreTicks::ZERO; MAX_CORES];
-        if let Some(n) = blaze_sys::sample_per_core_ticks(&mut curr_cores).ok().filter(|&n| n > 0) {
-            if self.has_prev_cores && self.prev_core_count == n {
-                let mut pcts = [0u8; MAX_CORES];
-                let got = blaze_sys::compute_per_core_pct(
-                    &self.prev_cores[..n],
-                    &curr_cores[..n],
-                    &mut pcts,
-                );
-                if got > 0 {
-                    host.set_core_busy_pct(&pcts[..got]);
-                }
-            } else {
-                // First sample: record core count without emitting bogus 0% delta over empty history.
-                let zeros = [0u8; MAX_CORES];
-                host.set_core_busy_pct(&zeros[..n.min(MAX_CORES)]);
+        let n = blaze_sys::sample_per_core_ticks(&mut curr_cores)
+            .map_err(|_| CliError::Text { what: "blaze top: cannot sample CPU ticks" })?;
+        if n == 0 || n > MAX_CORES {
+            return Err(CliError::Text { what: "blaze top: invalid CPU count" });
+        }
+        if self.has_prev_cores && self.prev_core_count == n {
+            let mut pcts = [0u8; MAX_CORES];
+            let got = blaze_sys::compute_per_core_pct(
+                &self.prev_cores[..n],
+                &curr_cores[..n],
+                &mut pcts,
+            );
+            if got > 0 {
+                host.set_core_busy_pct(&pcts[..got]);
             }
-            self.prev_cores[..n].copy_from_slice(&curr_cores[..n]);
-            self.prev_core_count = n;
-            self.has_prev_cores = true;
+        } else {
+            // First sample: record core count without emitting bogus 0% delta over empty history.
+            let zeros = [0u8; MAX_CORES];
+            host.set_core_busy_pct(&zeros[..n.min(MAX_CORES)]);
         }
+        self.prev_cores[..n].copy_from_slice(&curr_cores[..n]);
+        self.prev_core_count = n;
+        self.has_prev_cores = true;
 
-        if let Ok(mem) = blaze_sys::sample_host_mem() {
-            host.mem_total_bytes = mem.total_bytes;
-            host.mem_used_bytes = mem.used_bytes;
-            host.swap_used_bytes = mem.swap_used_bytes;
-            host.swap_total_bytes = mem.swap_total_bytes;
-        }
+        let mem = blaze_sys::sample_host_mem()
+            .map_err(|_| CliError::Text { what: "blaze top: cannot sample host memory" })?;
+        host.mem_total_bytes = mem.total_bytes;
+        host.mem_used_bytes = mem.used_bytes;
+        host.swap_used_bytes = mem.swap_used_bytes;
+        host.swap_total_bytes = mem.swap_total_bytes;
 
-        if let Some(load) = blaze_sys::sample_load_avg_x100() {
-            host.load_avg_x100 = load;
-        }
+        host.load_avg_x100 = blaze_sys::sample_load_avg_x100()
+            .ok_or(CliError::Text { what: "blaze top: cannot sample load average" })?;
 
-        host
+        Ok(host)
     }
 }
 
@@ -220,19 +231,28 @@ pub(crate) fn command(
     let frame = cx.frame();
     let Some(opts) = parse_top_opts(cx, args, out, frame)? else { return Ok(Status::OK) };
 
+    let env_error = core::cell::Cell::new(None);
     let var = |name: &str| -> Option<&str> {
-        let env = env?;
-        let key = VarName::new(name).ok()?;
-        env.get(&key).ok().flatten()
+        match blaze_tool_rt::cli_util::env_var(env, name) {
+            Ok(value) => value,
+            Err(err) => {
+                env_error.set(Some(err));
+                None
+            }
+        }
     };
     let (theme, preset) = load_user_theme(&var, opts.theme_override)
         .map_err(|err| CliError::UsageText(blaze_tool_rt::cli_util::format_usage_text(&err)))?;
 
-    let live_dir = open_live_dir(cx, fs, env);
+    if let Some(err) = env_error.take() {
+        return Err(err.into());
+    }
+    let live_dir = open_live_dir(cx, fs, env)
+        .ok_or(CliError::Text { what: "blaze top: cannot open live directory, check BLAZE_HOME or HOME" })?;
     let mut sampler = FleetSampler::new();
 
     if opts.once || opts.format != TopFormat::Tui {
-        let snap = sampler.sample(cx, live_dir.as_ref(), frame);
+        let snap = sampler.sample(cx, &live_dir, frame)?;
         let text = match opts.format {
             TopFormat::Tab => render_snapshot_tab(&snap, opts.sort, frame)?,
             TopFormat::Json => render_snapshot_json(&snap, opts.sort, frame)?,
@@ -249,8 +269,12 @@ pub(crate) fn command(
                 view.update(snap);
                 let (cols, rows) = query_terminal_size(out);
                 let terminal = detect_terminal(&var, out.is_terminal(), cols);
+                if let Some(err) = env_error.take() {
+                    return Err(err.into());
+                }
                 let mut rendered = String::new_in(frame);
-                let _ = view.render(cols, rows, &terminal, &theme, &mut rendered);
+                view.render(cols, rows, &terminal, &theme, &mut rendered)
+                    .map_err(|_| CliError::Text { what: "blaze top: cannot render terminal frame" })?;
                 rendered.push('\n');
                 rendered
             }
@@ -260,7 +284,12 @@ pub(crate) fn command(
         return Ok(Status::OK);
     }
 
-    run_interactive_tui(cx, env, out, live_dir.as_ref(), &mut sampler, theme, preset, opts)
+    let unicode = blaze_screen::unicode(&var);
+    let terminal = detect_terminal(&var, true, query_terminal_size(out).0);
+    if let Some(err) = env_error.take() {
+        return Err(err.into());
+    }
+    run_interactive_tui(cx, terminal, unicode, out, &live_dir, &mut sampler, theme, preset, opts)
 }
 
 fn parse_top_opts<'a>(
@@ -318,13 +347,21 @@ fn parse_top_opts<'a>(
     Ok(Some(TopCliOpts { once, format, theme_override, interval_ms, sort }))
 }
 
+// TopView pads every row to the viewport. Bound both axes before a
+// synthetic 65535 x 65535 winsize can exhaust the task frame.
+fn viewport(cols: u16, rows: u16) -> (u16, u16) {
+    (cols.clamp(20, 1024), rows.clamp(6, 512))
+}
+
 fn query_terminal_size(out: &Out) -> (u16, u16) {
     #[cfg(unix)]
-    if let Some(ws) = blaze_sys::tty::get_winsize(Fd::new(1)).ok().filter(|ws| ws.cols > 0 && ws.rows > 0) {
-        return (ws.cols, ws.rows);
+    if let Ok(ws) = blaze_sys::tty::get_winsize(Fd::new(1)) {
+        if ws.cols > 0 && ws.rows > 0 {
+            return viewport(ws.cols, ws.rows);
+        }
     }
     if let Some(sz) = out.size() {
-        return (sz.cols.max(20), sz.rows.max(6));
+        return viewport(sz.cols, sz.rows);
     }
     (120, 36)
 }
@@ -334,7 +371,7 @@ fn detect_terminal<'a>(var: impl Fn(&str) -> Option<&'a str>, tty: bool, cols: u
         return Terminal::PIPE;
     }
     let cfg = Config { color: Color::Auto, ..Config::DEFAULT };
-    terminal::detect(&cfg, |k| var(k).map(std::string::String::from), true, Some(cols))
+    terminal::detect(&cfg, |k| var(k).map(Into::into), true, Some(cols))
 }
 
 /// RAII guard restoring alternate screen & cursor visibility on exit or unwind.
@@ -345,9 +382,11 @@ struct AltScreenGuard {
 
 #[cfg(unix)]
 impl AltScreenGuard {
-    fn enter(fd: Fd) -> AltScreenGuard {
-        blaze_tool_rt::monitor::write_all_fd(fd, ENTER_TOP_ALT);
-        AltScreenGuard { fd }
+    fn enter(cx: &Cx, out: &Out, fd: Fd) -> Result<AltScreenGuard, CliError> {
+        let guard = AltScreenGuard { fd };
+        out.write_all(cx, ENTER_TOP_ALT)?;
+        out.flush(cx)?;
+        Ok(guard)
     }
 }
 
@@ -360,9 +399,10 @@ impl Drop for AltScreenGuard {
 
 fn run_interactive_tui(
     cx: &Cx,
-    env: Option<&Env>,
+    terminal: Terminal,
+    unicode: bool,
     out: &Out,
-    live_dir: Option<&Dir<ReadWrite>>,
+    live_dir: &Dir<ReadWrite>,
     sampler: &mut FleetSampler,
     theme: Theme,
     preset: ThemePreset,
@@ -370,7 +410,7 @@ fn run_interactive_tui(
 ) -> Result<Status, CliError> {
     #[cfg(not(unix))]
     {
-        let _ = (cx, env, out, live_dir, sampler, theme, preset, opts);
+        let _ = (cx, terminal, unicode, out, live_dir, sampler, theme, preset, opts);
         return Err(CliError::Usage("interactive `blaze top` TUI requires a Unix TTY; pass `--once --format tab`"));
     }
 
@@ -379,17 +419,12 @@ fn run_interactive_tui(
         use blaze_sys::posix::io::{PollEvents, PollFd, poll, read};
         use blaze_sys::tty::{RawMode, TermiosGuard};
 
-        let var = |name: &str| -> Option<&str> {
-            let env = env?;
-            let key = VarName::new(name).ok()?;
-            env.get(&key).ok().flatten()
-        };
-
+        let mut terminal = terminal;
         let stdin_fd = Fd::new(0);
         let stdout_fd = Fd::new(1);
         let _raw_guard = TermiosGuard::enter_raw(stdin_fd, RawMode::PassThrough)
             .map_err(|_| CliError::Usage("`blaze top` interactive mode requires a TTY on stdin; pass `--once`"))?;
-        let _alt_guard = AltScreenGuard::enter(stdout_fd);
+        let _alt_guard = AltScreenGuard::enter(cx, out, stdout_fd)?;
 
         let mut view = TopView::new(TopViewOpts {
             theme,
@@ -397,7 +432,7 @@ fn run_interactive_tui(
             sort: opts.sort,
             sort_desc: !matches!(opts.sort, TopSort::Pid),
             interval_ms: opts.interval_ms,
-            unicode: blaze_screen::unicode(&var),
+            unicode,
         });
 
         let mut frame_buf = String::with_capacity_in(16 * 1024, cx.frame());
@@ -405,7 +440,7 @@ fn run_interactive_tui(
             .map_err(|_| CliError::Text { what: "blaze top: cannot allocate scratch frame" })?;
 
         // Initial sample + immediate draw
-        let first = sampler.sample(cx, live_dir, &scratch);
+        let first = sampler.sample(cx, live_dir, &scratch)?;
         view.update(first);
         scratch.reset();
 
@@ -413,11 +448,13 @@ fn run_interactive_tui(
             check_cancelled()?;
 
             let (cols, rows) = query_terminal_size(out);
-            let terminal = detect_terminal(&var, true, cols);
+            terminal.caps.width = Some(cols);
             let active_theme = view.theme();
             frame_buf.truncate(0);
-            let _ = view.render(cols, rows, &terminal, &active_theme, &mut frame_buf);
-            blaze_tool_rt::monitor::write_all_fd(stdout_fd, frame_buf.as_bytes());
+            view.render(cols, rows, &terminal, &active_theme, &mut frame_buf)
+                .map_err(|_| CliError::Text { what: "blaze top: cannot render terminal frame" })?;
+            out.write_all(cx, frame_buf.as_bytes())?;
+            out.flush(cx)?;
 
             let timeout_ms = view.interval_ms();
             let ts = Timespec {
@@ -428,33 +465,37 @@ fn run_interactive_tui(
             match poll(&mut fds, Some(ts)) {
                 Ok(n) if n > 0 => {
                     let mut input = [0u8; 32];
-                    if let Ok(read_n) = read(stdin_fd, &mut input) {
-                        let mut slice = input.get(..read_n).unwrap_or(&[]);
-                        while !slice.is_empty() {
-                            if let Some((key, consumed)) = parse_key_bytes(slice) {
-                                if matches!(view.handle_key(key), TopAction::Quit) {
-                                    return Ok(Status::OK);
-                                }
-                                slice = slice.get(consumed..).unwrap_or(&[]);
-                            } else {
-                                slice = slice.get(1..).unwrap_or(&[]);
+                    let read_n = match read(stdin_fd, &mut input) {
+                        Ok(0) => return Err(CliError::Text { what: "blaze top: terminal disconnected" }),
+                        Ok(n) => n,
+                        Err(blaze_sys::Errno::Intr | blaze_sys::Errno::Again) => continue,
+                        Err(_) => return Err(CliError::Text { what: "blaze top: terminal read failed" }),
+                    };
+                    let mut slice = input.get(..read_n)
+                        .ok_or(CliError::Text { what: "blaze top: invalid terminal read length" })?;
+                    while let Some((_, rest)) = slice.split_first() {
+                        if let Some((key, consumed)) = parse_key_bytes(slice) {
+                            if matches!(view.handle_key(key), TopAction::Quit) {
+                                return Ok(Status::OK);
                             }
+                            slice = slice.get(consumed..).filter(|tail| tail.len() < slice.len())
+                                .ok_or(CliError::Text { what: "blaze top: invalid key length" })?;
+                        } else {
+                            slice = rest;
                         }
                     }
                 }
                 Ok(_) => {
-                    let snap = sampler.sample(cx, live_dir, &scratch);
+                    let snap = sampler.sample(cx, live_dir, &scratch)?;
                     view.update(snap);
                     scratch.reset();
                 }
                 Err(blaze_sys::Errno::Intr) => {
                     // Signal (e.g. SIGWINCH or SIGINT) — loop top checks cancellation & redraws!
                 }
-                Err(_) => break,
+                Err(_) => return Err(CliError::Text { what: "blaze top: terminal poll failed" }),
             }
         }
-
-        Ok(Status::OK)
     }
 }
 
@@ -579,6 +620,13 @@ pub(crate) fn render_snapshot_json<'f>(
 mod tests {
     use super::*;
     use blaze_screen::{LIVE_FLAG_JIT, LiveKind, LiveSlot};
+
+    #[test]
+    fn viewport_bounds_extreme_terminal_sizes() {
+        assert_eq!(viewport(0, 0), (20, 6));
+        assert_eq!(viewport(120, 36), (120, 36));
+        assert_eq!(viewport(u16::MAX, u16::MAX), (1024, 512));
+    }
 
     fn fixture_snapshot() -> TopSnapshot {
         let mut snap = TopSnapshot::empty(1_764_800_123_456);
