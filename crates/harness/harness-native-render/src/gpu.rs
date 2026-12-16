@@ -7,7 +7,7 @@
 //! lines in paint order over a clear colour, plus den's outline glyphs (Slug) for the brand marks (icons.rs), whose curves
 //! and bands are one static pair of buffers. den's backdrop blur chain, Apple glass, art cache, live textures, image atlas,
 //! shader elements and 3D scenes are gone; den's mascot, Kip, is back (kip.rs). Per-frame CPU-written buffers are rings of [`FRAMES`]
-//! slots gated by a semaphore; the tiny uniforms go by setBytes.
+//! slots gated by a semaphore per slot; the tiny uniforms go by setBytes.
 pub use crate::draw::*;
 use crate::media::Media;
 use crate::pack::{GlyphInst, ImageInst, LineInst, PanelInst, PathInst, SpriteInst, SurfaceInst};
@@ -58,6 +58,15 @@ pub struct Pass<'a> {
     pub over: bool,
 }
 
+pub(crate) fn texture_2d(format: MTLPixelFormat, w: usize, h: usize) -> Retained<MTLTextureDescriptor> {
+    // SAFETY: positive dimensions and a single level. Callers choose ordinary 2D color or depth formats.
+    unsafe {
+        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+            format, w.max(1), h.max(1), false,
+        )
+    }
+}
+
 struct Ring {
     bufs: Vec<Buf>,
     cap: usize,
@@ -83,7 +92,9 @@ pub struct Renderer {
     /// [`RINGS`] a pass, pass by pass (a frame drawing a windowed overlay has more than one).
     rings: Vec<Option<Ring>>,
     slot: usize,
-    sem: DispatchRetained<DispatchSemaphore>,
+    sem: [DispatchRetained<DispatchSemaphore>; FRAMES],
+    /// Only headers produced together with the uploaded band and curve tables are valid.
+    outlines: Vec<[u32; 4]>,
     /// The last finished command buffer's GPU time (GPUEndTime - GPUStartTime), milliseconds as f32 bits: two reads in
     /// the completion handler the frame already has. F3's overlay (src/app/stats.rs) reads it.
     gpu_ms: std::sync::Arc<core::sync::atomic::AtomicU32>,
@@ -259,34 +270,22 @@ impl Renderer {
         sd.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
         sd.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
         let sampler = dev.newSamplerStateWithDescriptor(&sd).ok_or(RendererError::NoSampler)?;
-        // SAFETY: a plain 2D descriptor of a supported format and a positive size.
-        let ad = unsafe {
-            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                MTLPixelFormat::RGBA8Unorm,
-                ATLAS_SIZE as usize,
-                ATLAS_SIZE as usize,
-                false,
-            )
-        };
+        let ad = texture_2d(MTLPixelFormat::RGBA8Unorm, ATLAS_SIZE as usize, ATLAS_SIZE as usize);
         ad.setUsage(MTLTextureUsage::ShaderRead);
         let atlas = dev.newTextureWithDescriptor(&ad).ok_or(RendererError::NoAtlas)?;
         let marks = crate::icons::Marks::new(scratch, scratch).map_err(RendererError::Mark)?;
         let fixed = |which: &'static str, bytes: &[u8]| -> Result<Buf, RendererError> {
-            let b = dev
-                .newBufferWithLength_options(
-                    bytes.len().max(256),
-                    MTLResourceOptions::StorageModeShared,
-                )
-                .ok_or(RendererError::NoOutlineBuffer(which))?;
-            // SAFETY: the buffer holds at least bytes.len() bytes of CPU-visible memory no GPU work uses yet.
-            unsafe {
-                core::ptr::copy_nonoverlapping(
-                    bytes.as_ptr(),
-                    b.contents().as_ptr().cast::<u8>(),
-                    bytes.len(),
+            if bytes.is_empty() {
+                return dev.newBufferWithLength_options(256, MTLResourceOptions::StorageModeShared)
+                    .ok_or(RendererError::NoOutlineBuffer(which));
+            }
+            // SAFETY: Metal synchronously copies exactly this nonempty Pod byte slice.
+            let b = unsafe {
+                dev.newBufferWithBytes_length_options(
+                    NonNull::new(bytes.as_ptr().cast_mut().cast()).expect("live outline"), bytes.len(), MTLResourceOptions::StorageModeShared,
                 )
             };
-            Ok(b)
+            b.filter(|buf| buf.length() >= bytes.len()).ok_or(RendererError::NoOutlineBuffer(which))
         };
         let curves = fixed("curves", bytemuck::cast_slice(&marks.curves[..]))?;
         let bands = fixed("bands", bytemuck::cast_slice(&marks.bands[..]))?;
@@ -308,7 +307,8 @@ impl Renderer {
             bands,
             rings: Vec::new(), // alloc: the renderer's rings, a pass's eight made once
             slot: 0,
-            sem: DispatchSemaphore::new(FRAMES as isize),
+            sem: core::array::from_fn(|_| DispatchSemaphore::new(1)),
+            outlines: marks.marks.iter().map(|m| m.gdata).collect(),
             gpu_ms: std::sync::Arc::default(),
             media,
         })
@@ -337,6 +337,11 @@ impl Renderer {
             size: MTLSize { width: w as usize, height: h as usize, depth: 1 },
         };
         assert!(x <= ATLAS_SIZE && w <= ATLAS_SIZE - x && y <= ATLAS_SIZE && h <= ATLAS_SIZE - y);
+        // The public atlas handle may have been replaced since construction.
+        assert!(self.atlas.textureType() == MTLTextureType::Type2D && !self.atlas.isFramebufferOnly());
+        assert!(self.atlas.pixelFormat() == MTLPixelFormat::RGBA8Unorm);
+        assert!(matches!(self.atlas.storageMode(), MTLStorageMode::Shared | MTLStorageMode::Managed));
+        assert!(self.atlas.width() >= (x + w) as usize && self.atlas.height() >= (y + h) as usize);
         assert_eq!(bytes.len(), (w * h * 4) as usize);
         if w == 0 || h == 0 {
             return;
@@ -358,15 +363,7 @@ impl Renderer {
         assert!(w != 0 && h != 0 && matches!(bytes, 4 | 8));
         assert_eq!(w.checked_mul(h).and_then(|n| n.checked_mul(bytes)), Some(px.len()), "picture texels");
         let format = if bytes == 8 { MTLPixelFormat::RGBA16Float } else { MTLPixelFormat::RGBA8Unorm };
-        // SAFETY: a plain 2D descriptor of a supported format and a positive size.
-        let d = unsafe {
-            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                format,
-                w.max(1),
-                h.max(1),
-                false,
-            )
-        };
+        let d = texture_2d(format, w, h);
         d.setUsage(MTLTextureUsage::ShaderRead);
         let t = self.dev.newTextureWithDescriptor(&d).expect("picture texture");
         let region = MTLRegion {
@@ -388,15 +385,7 @@ impl Renderer {
 
     /// An offscreen destination (for screenshots), readable by [`Self::read`].
     pub fn offscreen(&self, w: usize, h: usize) -> Tex {
-        // SAFETY: a plain 2D descriptor of a supported format and a positive size.
-        let d = unsafe {
-            MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-                PIXEL_FORMAT,
-                w.max(1),
-                h.max(1),
-                false,
-            )
-        };
+        let d = texture_2d(PIXEL_FORMAT, w, h);
         d.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
         d.setStorageMode(MTLStorageMode::Shared);
         self.dev.newTextureWithDescriptor(&d).expect("target texture")
@@ -419,14 +408,18 @@ impl Renderer {
             self.rings[which] = Some(Ring { bufs, cap });
         }
         let buf = self.rings[which].as_ref().unwrap().bufs[slot].clone();
-        // SAFETY: the buffer holds at least `need` bytes of CPU-visible memory, and the semaphore guarantees the GPU is done with this slot.
-        unsafe {
-            core::ptr::copy_nonoverlapping(
-                bytemuck::cast_slice::<T, u8>(items).as_ptr(),
-                buf.contents().as_ptr().cast::<u8>(),
-                core::mem::size_of_val(items),
-            )
-        };
+        let bytes = bytemuck::cast_slice::<T, u8>(items);
+        assert!(buf.length() >= need && buf.storageMode() == MTLStorageMode::Shared);
+        if !bytes.is_empty() {
+            // SAFETY: MTLBuffer.contents returns void*. Receive it as nullable before making
+            // any non-null assumption. This slot's permit excludes GPU users. The separate
+            // shared allocation covers bytes.len() and u8 has alignment one.
+            unsafe {
+                let dst: *mut c_void = objc2::msg_send![&*buf, contents];
+                let dst = NonNull::new(dst).expect("shared ring mapping");
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst.as_ptr().cast::<u8>(), bytes.len());
+            }
+        }
         buf
     }
 
@@ -440,15 +433,11 @@ impl Renderer {
     /// prepared once, for what every pass shows: preparing them a pass at a time would stop what only another pass shows.
     /// Offscreen frames return after GPU completion. Window frames return after submission.
     pub fn render_passes(&mut self, passes: &[Pass<'_>]) -> Result<(), RendererError> {
-        self.sem.wait(DispatchTime::FOREVER);
-        // Only submitted frames advance the ring and the media completion watermark.
-        // Skipping a slot could let the next frame overwrite an in-flight buffer.
-        let Some(cmd) = self.queue.commandBuffer() else {
-            self.sem.signal();
-            return Err(RendererError::NoCommandBuffer);
-        };
+        // A failed or unwinding submission releases only its own slot. A later frame
+        // cannot reuse another slot even if completion handlers run out of order.
         let ring_slot = self.slot;
-        self.slot = (self.slot + 1) % FRAMES;
+        let permit = self.sem[ring_slot].try_acquire(DispatchTime::FOREVER).expect("ring wait");
+        let cmd = self.queue.commandBuffer().ok_or(RendererError::NoCommandBuffer)?;
         // Media steps first (renders sent, frames pulled), then each Surface samples its latest finished picture.
         let media_rc = self.media.clone();
         let mut media = media_rc.borrow_mut();
@@ -472,6 +461,18 @@ impl Renderer {
         for (pass_no, pass) in passes.iter().enumerate() {
             let draw = pass.draw;
             let base = pass_no * RINGS;
+            for g in &draw.glyphs {
+                assert!(g.kind[3].is_finite());
+                if g.kind[3] > 0.5 {
+                    assert!(self.outlines.contains(&g.gdata), "unknown outline band header");
+                }
+            }
+            for path in &draw.paths {
+                let [first, count, ..] = path.shape;
+                let end = f64::from(first) + f64::from(count);
+                assert!(first >= 0.0 && count >= 0.0 && first.fract() == 0.0 && count.fract() == 0.0);
+                assert!(end <= draw.edges.len() as f64 && end <= f64::from(u32::MAX), "path edge range");
+            }
             let pb = self.ring(base, ring_slot, &draw.panels);
             let gb = self.ring(base + 1, ring_slot, &draw.glyphs);
             let lb = self.ring(base + 2, ring_slot, &draw.lines);
@@ -526,10 +527,11 @@ impl Renderer {
                     if sg.count == 0 {
                         continue;
                     }
-                    let (pso, vs_frame, vs_insts, fs_frame, buf, stride) = match sg.kind {
+                    let end = (sg.first as usize).checked_add(sg.count as usize).expect("segment range");
+                    let (pso, vs_frame, vs_insts, fs_frame, buf, stride, available) = match sg.kind {
                         SegKind::Kip => {
                             let lo = sg.first as usize;
-                            self.kips.draw(&enc, &draw.frame, &draw.kips[lo..lo + sg.count as usize]);
+                            self.kips.draw(&enc, &draw.frame, &draw.kips[lo..end]);
                             continue;
                         }
                         SegKind::Panel => (
@@ -539,6 +541,7 @@ impl Renderer {
                             Some(shaders::panel_fs::frame.index),
                             &pb,
                             core::mem::size_of::<PanelInst>(),
+                            draw.panels.len(),
                         ),
                         SegKind::Glyph => (
                             &self.glyph,
@@ -547,6 +550,7 @@ impl Renderer {
                             Some(shaders::glyph_fs::frame.index),
                             &gb,
                             core::mem::size_of::<GlyphInst>(),
+                            draw.glyphs.len(),
                         ),
                         SegKind::Line => (
                             &self.line,
@@ -555,6 +559,7 @@ impl Renderer {
                             Some(shaders::line_fs::frame.index),
                             &lb,
                             core::mem::size_of::<LineInst>(),
+                            draw.lines.len(),
                         ),
                         SegKind::Path => (
                             &self.path,
@@ -563,6 +568,7 @@ impl Renderer {
                             Some(shaders::path_fs::frame.index),
                             &ab,
                             core::mem::size_of::<PathInst>(),
+                            draw.paths.len(),
                         ),
                         SegKind::Sprite => (
                             &self.sprite,
@@ -571,6 +577,7 @@ impl Renderer {
                             None,
                             &sb,
                             core::mem::size_of::<SpriteInst>(),
+                            draw.sprites.len(),
                         ),
                         SegKind::Image => (
                             &self.image,
@@ -579,6 +586,7 @@ impl Renderer {
                             Some(shaders::image_fs::frame.index),
                             &ib,
                             core::mem::size_of::<ImageInst>(),
+                            texs.len(),
                         ),
                         SegKind::Surface => (
                             &self.surface,
@@ -587,8 +595,13 @@ impl Renderer {
                             Some(shaders::surface_fs::frame.index),
                             &fb_surf,
                             core::mem::size_of::<SurfaceInst>(),
+                            surfaces.len(),
                         ),
                     };
+                    assert!(end <= available, "segment exceeds uploaded instances");
+                    let offset = sg.first as usize * stride;
+                    assert!(offset % 4 == 0 && end <= buf.length() / stride);
+                    assert!(!fb.is_empty() && fb.len() <= 4096);
                     // A Surface with nothing finished to show yet (a shader building or on its first render, a video before
                     // its first frame) draws nothing.
                     let live = match sg.kind {
@@ -617,7 +630,7 @@ impl Renderer {
                         }
                         enc.setVertexBuffer_offset_atIndex(
                             Some(buf),
-                            sg.first as usize * stride,
+                            offset,
                             slot_index(vs_insts),
                         );
                         match sg.kind {
@@ -625,23 +638,23 @@ impl Renderer {
                             SegKind::Kip => {}
                             SegKind::Panel => enc.setFragmentBuffer_offset_atIndex(
                                 Some(buf),
-                                sg.first as usize * stride,
+                                offset,
                                 slot_index(shaders::panel_fs::insts.index),
                             ),
                             SegKind::Line => enc.setFragmentBuffer_offset_atIndex(
                                 Some(buf),
-                                sg.first as usize * stride,
+                                offset,
                                 slot_index(shaders::line_fs::insts.index),
                             ),
                             SegKind::Sprite => enc.setFragmentBuffer_offset_atIndex(
                                 Some(buf),
-                                sg.first as usize * stride,
+                                offset,
                                 slot_index(shaders::sprite_fs::insts.index),
                             ),
                             SegKind::Path => {
                                 enc.setFragmentBuffer_offset_atIndex(
                                     Some(buf),
-                                    sg.first as usize * stride,
+                                    offset,
                                     slot_index(shaders::path_fs::insts.index),
                                 );
                                 enc.setFragmentBuffer_offset_atIndex(
@@ -653,7 +666,7 @@ impl Renderer {
                             SegKind::Image => {
                                 enc.setFragmentBuffer_offset_atIndex(
                                     Some(buf),
-                                    sg.first as usize * stride,
+                                    offset,
                                     slot_index(shaders::image_fs::insts.index),
                                 );
                                 enc.setFragmentTexture_atIndex(
@@ -668,7 +681,7 @@ impl Renderer {
                             SegKind::Surface => {
                                 enc.setFragmentBuffer_offset_atIndex(
                                     Some(buf),
-                                    sg.first as usize * stride,
+                                    offset,
                                     slot_index(shaders::surface_fs::insts.index),
                                 );
                                 enc.setFragmentTexture_atIndex(live, slot_index(shaders::surface_fs::tex.index));
@@ -714,6 +727,7 @@ impl Renderer {
                 break;
             }
         }
+        media.retain_video_frames(&cmd);
         drop(media);
         // Present only complete frames. Overlays sharing a drawable present with their base pass.
         let mut with_transaction = Vec::new();
@@ -729,19 +743,27 @@ impl Renderer {
                 }
             }
         }
-        let (sem, gpu_ms) = (self.sem.clone(), self.gpu_ms.clone());
+        let gpu_ms = self.gpu_ms.clone();
+        let permit = std::sync::Mutex::new(Some(permit));
         let done = RcBlock::new(move |cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-            // SAFETY: Metal hands the completed command buffer, alive for the handler.
-            let cb = unsafe { cb.as_ref() };
-            let ms = ((cb.GPUEndTime() - cb.GPUStartTime()) * 1000.0) as f32;
-            gpu_ms.store(ms.max(0.0).to_bits(), core::sync::atomic::Ordering::Relaxed);
-            // Media may now write over or let go what this frame sampled.
-            frames_done.fetch_max(serial, core::sync::atomic::Ordering::Release);
-            sem.signal();
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                frames_done.fetch_max(serial, core::sync::atomic::Ordering::Release);
+                // Release immediately, even if Metal keeps the block alive after this call.
+                drop(permit.lock().unwrap_or_else(|e| e.into_inner()).take());
+                // SAFETY: Metal lends its completed command buffer for this handler invocation.
+                let cb = unsafe { cb.as_ref() };
+                let ms = ((cb.GPUEndTime() - cb.GPUStartTime()) * 1000.0) as f32;
+                gpu_ms.store(ms.max(0.0).to_bits(), core::sync::atomic::Ordering::Relaxed);
+            }));
+            if let Err(payload) = result {
+                // A panic payload can itself panic on drop at the block ABI boundary.
+                core::mem::forget(payload);
+            }
         });
-        // SAFETY: Metal copies the block.
+        // SAFETY: Metal copies this correctly typed block, which owns its synchronized state.
         unsafe { cmd.addCompletedHandler(RcBlock::as_ptr(&done)) };
         cmd.commit();
+        self.slot = (ring_slot + 1) % FRAMES;
         // A layer that presents with its transaction shows its new picture in the same Core Animation commit as its window's
         // new frame (Apple's CAMetalLayer docs: wait until scheduled, then present the drawable itself).
         if !with_transaction.is_empty() {
@@ -769,7 +791,9 @@ impl Renderer {
     /// white, up to the frame's headroom), premultiplied.
     pub fn read_float(&self, t: &Tex) -> Vec<f32> {
         assert!(t.pixelFormat() == PIXEL_FORMAT && t.storageMode() == MTLStorageMode::Shared);
+        assert!(t.textureType() == MTLTextureType::Type2D && !t.isFramebufferOnly());
         let (w, h) = (t.width(), t.height());
+        assert!(w > 0 && h > 0);
         let len = w.checked_mul(h).and_then(|n| n.checked_mul(4)).expect("RGBA16Float readback size");
         let mut v = vec![0u16; len];
         let region = MTLRegion {

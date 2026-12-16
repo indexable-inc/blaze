@@ -26,8 +26,10 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, ClassBuilder, Sel};
 use objc2::{msg_send, sel};
 
+use crate::callback;
 use crate::host::{self, Al, Cmd, Host};
 
+// SAFETY: framework linkage only, no foreign functions declared here.
 #[link(name = "CoreLocation", kind = "framework")]
 unsafe extern "C" {}
 
@@ -72,6 +74,7 @@ pub struct Locator {
 enum Refusal {
     NoClass { name: &'static str },
     DelegateTaken,
+    NilObject { name: &'static str },
     NotRunning,
     Spawn(std::io::Error),
     ServicesOff,
@@ -88,6 +91,7 @@ impl Show for Refusal {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
             Self::NoClass { name } => out.str("the Objective-C class ").str(name).str(" is not loaded (Core Location is not linked)"),
+            Self::NilObject { name } => out.str("Objective-C +new returned nil for ").str(name),
             Self::DelegateTaken => out.str("the Objective-C class HarnessBrowserLocationDelegate is already registered"),
             Self::NotRunning => out.str("the host is not running"),
             Self::Spawn(e) => out.str("spawning the thread that bounds the wait: ").put_display(e),
@@ -125,11 +129,13 @@ fn existing() -> Option<Retained<AnyObject>> {
     host::with("looking up the locator", |h| h.locator.as_ref().map(|l| l.manager.clone())).flatten()
 }
 
-fn manager() -> Result<Retained<AnyObject>, Refusal> {
-    if let Some(m) = existing() {
-        return Ok(m);
+fn delegate_class() -> Result<&'static AnyClass, Refusal> {
+    // Registration lasts for the process even if either subsequent +new returns nil.
+    // Only reuse our own class, never a class registered by another library.
+    static CLASS: std::sync::OnceLock<&AnyClass> = std::sync::OnceLock::new();
+    if let Some(cls) = CLASS.get() {
+        return Ok(*cls);
     }
-    let cls = AnyClass::get(c"CLLocationManager").ok_or(Refusal::NoClass { name: "CLLocationManager" })?;
     let ns_object = AnyClass::get(c"NSObject").ok_or(Refusal::NoClass { name: "NSObject" })?;
     let mut b = ClassBuilder::new(c"HarnessBrowserLocationDelegate", ns_object).ok_or(Refusal::DelegateTaken)?;
     // SAFETY: each function's signature is its selector's in CLLocationManagerDelegate (void; the manager, then an
@@ -139,10 +145,21 @@ fn manager() -> Result<Retained<AnyObject>, Refusal> {
         b.add_method(sel!(locationManager:didFailWithError:), did_fail as extern "C-unwind" fn(_, _, _, _));
         b.add_method(sel!(locationManagerDidChangeAuthorization:), did_change as extern "C-unwind" fn(_, _, _));
     }
-    let delegate_cls = b.register();
+    Ok(*CLASS.get_or_init(|| b.register()))
+}
+
+fn manager() -> Result<Retained<AnyObject>, Refusal> {
+    if let Some(m) = existing() {
+        return Ok(m);
+    }
+    let cls = AnyClass::get(c"CLLocationManager").ok_or(Refusal::NoClass { name: "CLLocationManager" })?;
+    let delegate_cls = delegate_class()?;
     // SAFETY: +new on NSObject's subclass and on CLLocationManager, on the main thread (where a manager must be made:
     // its delegate is called on the run loop of the thread that made it).
-    let (delegate, manager): (Retained<AnyObject>, Retained<AnyObject>) = unsafe { (msg_send![delegate_cls, new], msg_send![cls, new]) };
+    let (delegate, manager): (Option<Retained<AnyObject>>, Option<Retained<AnyObject>>) =
+        unsafe { (msg_send![delegate_cls, new], msg_send![cls, new]) };
+    let delegate = delegate.ok_or(Refusal::NilObject { name: "HarnessBrowserLocationDelegate" })?;
+    let manager = manager.ok_or(Refusal::NilObject { name: "CLLocationManager" })?;
     // SAFETY: -setDelegate: with a live object the locator keeps; -setDesiredAccuracy: takes a double
     // (kCLLocationAccuracyBest is -1).
     unsafe {
@@ -167,10 +184,13 @@ pub fn request(conn: u64, req: u64) {
         }
     };
     let Some((first, poster)) = host::with("queueing a location request", |h| {
-        let l = h.locator.as_mut().expect("manager() made the locator");
+        let Some(l) = h.locator.as_mut() else {
+            refuse(h, conn, req, &Refusal::NotRunning);
+            return None;
+        };
         l.waiting.push((conn, req));
-        (l.waiting.len() == 1, h.poster())
-    }) else {
+        Some((l.waiting.len() == 1, h.poster()))
+    }).flatten() else {
         return;
     };
     let spawned = std::thread::Builder::new().name("harness-browser.location-wait".into()).spawn(move || {
@@ -214,7 +234,10 @@ fn ask(manager: &AnyObject) {
 /// Everyone waiting, taken from the locator.
 fn take_waiting(h: &mut Host) -> Vec<(u64, u64), Al> {
     let empty = Vec::new_in(h.alloc());
-    h.locator.as_mut().map_or(empty, |l| core::mem::replace(&mut l.waiting, Vec::new_in(h.alloc())))
+    match h.locator.as_mut() {
+        Some(l) => core::mem::replace(&mut l.waiting, empty),
+        None => empty,
+    }
 }
 
 /// Refuse everyone waiting.
@@ -243,59 +266,66 @@ pub fn waited(conn: u64, req: u64) {
 }
 
 extern "C-unwind" fn did_update(_this: &AnyObject, _cmd: Sel, _manager: *mut AnyObject, locations: *mut AnyObject) {
-    if locations.is_null() {
-        return;
-    }
-    // SAFETY: an NSArray of CLLocation, newest last (the delegate's contract); its getters return a struct of two
-    // doubles, doubles, and an NSDate.
-    let fix = unsafe {
-        let last: Option<Retained<AnyObject>> = msg_send![&*locations, lastObject];
-        last.map(|loc| {
-            let at: Coordinate = msg_send![&*loc, coordinate];
-            let accuracy: f64 = msg_send![&*loc, horizontalAccuracy];
-            let altitude: f64 = msg_send![&*loc, altitude];
-            let vertical: f64 = msg_send![&*loc, verticalAccuracy];
-            let when: Retained<AnyObject> = msg_send![&*loc, timestamp];
-            let secs: f64 = msg_send![&*when, timeIntervalSince1970];
-            (at, accuracy, altitude, vertical, secs)
-        })
-    };
-    // A negative accuracy is Core Location's "this value is not valid".
-    let Some((at, accuracy, altitude, vertical, secs)) = fix.filter(|f| f.1 >= 0.0) else {
-        return fail(&Refusal::NoValidFix);
-    };
-    host::with("answering the location requests", |h| {
-        for (conn, req) in take_waiting(h) {
-            h.to_conn(
-                conn,
-                &KernelDown::Location {
-                    req,
-                    latitude: at.latitude,
-                    longitude: at.longitude,
-                    accuracy_m: accuracy,
-                    altitude_m: (vertical > 0.0).then_some(altitude),
-                    at_ms: (secs * 1000.0).max(0.0) as u64,
-                },
-            );
+    callback((), || {
+        if locations.is_null() {
+            return fail(&Refusal::NoValidFix);
         }
+        // SAFETY: an NSArray of CLLocation, newest last (the delegate's contract); its getters return a struct of two
+        // doubles, doubles, and an NSDate.
+        let fix = unsafe {
+            let last: Option<Retained<AnyObject>> = msg_send![&*locations, lastObject];
+            last.and_then(|loc| {
+                let at: Coordinate = msg_send![&*loc, coordinate];
+                let accuracy: f64 = msg_send![&*loc, horizontalAccuracy];
+                let altitude: f64 = msg_send![&*loc, altitude];
+                let vertical: f64 = msg_send![&*loc, verticalAccuracy];
+                let when: Option<Retained<AnyObject>> = msg_send![&*loc, timestamp];
+                let when = when?;
+                let secs: f64 = msg_send![&*when, timeIntervalSince1970];
+                Some((at, accuracy, altitude, vertical, secs))
+            })
+        };
+        // A negative accuracy is Core Location's "this value is not valid".
+        let Some((at, accuracy, altitude, vertical, secs)) = fix.filter(|f| f.1 >= 0.0) else {
+            return fail(&Refusal::NoValidFix);
+        };
+        host::with("answering the location requests", |h| {
+            for (conn, req) in take_waiting(h) {
+                h.to_conn(
+                    conn,
+                    &KernelDown::Location {
+                        req,
+                        latitude: at.latitude,
+                        longitude: at.longitude,
+                        accuracy_m: accuracy,
+                        altitude_m: (vertical > 0.0).then_some(altitude),
+                        at_ms: (secs * 1000.0).max(0.0) as u64,
+                    },
+                );
+            }
+        });
     });
 }
 
 extern "C-unwind" fn did_fail(_this: &AnyObject, _cmd: Sel, _manager: *mut AnyObject, error: *mut AnyObject) {
-    // SAFETY: an NSError (the delegate's contract); -code is an NSInteger.
-    let code: isize = if error.is_null() { -1 } else { unsafe { msg_send![&*error, code] } };
-    fail(&match code {
-        ERR_UNKNOWN => Refusal::Unplaced,
-        ERR_DENIED => Refusal::Denied,
-        n => Refusal::CoreLocation(n),
+    callback((), || {
+        // SAFETY: an NSError (the delegate's contract); -code is an NSInteger.
+        let code: isize = if error.is_null() { -1 } else { unsafe { msg_send![&*error, code] } };
+        fail(&match code {
+            ERR_UNKNOWN => Refusal::Unplaced,
+            ERR_DENIED => Refusal::Denied,
+            n => Refusal::CoreLocation(n),
+        });
     });
 }
 
 extern "C-unwind" fn did_change(_this: &AnyObject, _cmd: Sel, manager: *mut AnyObject) {
-    // Called once when the manager is made, and again when the person answers: only someone waiting makes it ask.
-    let anyone = host::with("checking the location requests", |h| h.locator.as_ref().is_some_and(|l| !l.waiting.is_empty()));
-    if anyone == Some(true) && !manager.is_null() {
-        // SAFETY: the live manager Core Location handed its delegate.
-        ask(unsafe { &*manager });
-    }
+    callback((), || {
+        // Called once when the manager is made, and again when the person answers: only someone waiting makes it ask.
+        let anyone = host::with("checking the location requests", |h| h.locator.as_ref().is_some_and(|l| !l.waiting.is_empty()));
+        if anyone == Some(true) && !manager.is_null() {
+            // SAFETY: the live manager Core Location handed its delegate.
+            ask(unsafe { &*manager });
+        }
+    });
 }

@@ -260,18 +260,18 @@ impl blaze_text::Show for TermError {
 
 /// A terminal: blaze-vt's state machine plus what reading it needs.
 pub struct Term {
-    alloc: Alloc<'static>,
+    alloc: SharedAlloc<'static>,
     term: Terminal<'static>,
     /// Rows back from the live screen the viewport shows (0: live). blaze-vt has no viewport yet (a gap).
     back: usize,
     changes: Changes,
 }
 
-// SAFETY: a `Term` is made only from a `SharedAlloc` (`Term::new`), so every `Alloc` it and its terminal hold names a
-// `Sync` allocator (blaze-own's invariant for `SharedAlloc`), and blaze-vt keeps no thread-bound state (no `Rc`, no
-// thread-local): moving the whole value to another thread moves nothing a thread owns. `&mut self` (or the caller's
-// lock) keeps all use on one thread at a time; `Term` is not `Sync`. Never expose a mutable
-// reference to the terminal: safe code could replace it with one backed by a thread-local allocator.
+// SAFETY: new builds the private Terminal exclusively with alloc.local(), a
+// handle to the same static Sync allocator, including for drop on another
+// thread. Terminal has no other thread-affine state. raw only lends &Terminal,
+// so callers cannot swap in a terminal backed by a thread-local allocator.
+// Output allocators supplied to *_in are never retained in the terminal.
 unsafe impl Send for Term {}
 
 /// `t` as `term`'s default colours; colours a program set by OSC stay.
@@ -308,8 +308,7 @@ impl Term {
         vt.cell_px = Some(blaze_vt::terminal::Pixels { width: CELL_PX.0, height: CELL_PX.1 });
         vt.device = DEVICE;
         vt.xtversion = XTVERSION.as_bytes();
-        let alloc = alloc.local();
-        let mut term = Terminal::new_in(vt, alloc)?;
+        let mut term = Terminal::new_in(vt, alloc.local())?;
         apply_theme(&mut term, opts.theme);
         term.set_color_scheme(Some(scheme(opts.dark)));
         Ok(Term { alloc, term, back: 0, changes: Changes::default() })
@@ -550,7 +549,7 @@ impl Term {
 
     /// [`Term::rows_in`] in the terminal's own allocator.
     pub fn rows(&self) -> Result<(Vec<Row<'static>, Alloc<'static>>, Option<Cursor>), TermError> {
-        self.rows_in(self.alloc)
+        self.rows_in(self.alloc.local())
     }
 
     /// Whether anything changed since the last [`Term::clean`].
@@ -606,7 +605,7 @@ impl Term {
         let top = pages.active_top() as i64;
         let last = pages.rows() as i64 - 1;
         if r1 < -top || r0 > last {
-            return Ok(String::new_in(self.alloc));
+            return Ok(String::new_in(self.alloc.local()));
         }
         let start = if r0 < -top { (0, 0) } else { ((top + r0) as usize, usize::from(c0)) };
         let end = if r1 > last {
@@ -614,7 +613,7 @@ impl Term {
         } else {
             ((top + r1) as usize, usize::from(c1) + 1)
         };
-        self.read_text(start, end, true, self.alloc)
+        self.read_text(start, end, true, self.alloc.local())
     }
 
     /// Read page cells directly. A text query needs neither styles nor hyperlink copies.

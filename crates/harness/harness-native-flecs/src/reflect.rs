@@ -146,9 +146,13 @@ fn write_recipe_schema<P: Put + ?Sized>(recipe: &'static Recipe, out: &mut P) {
 }
 
 /// # Safety
-/// `ptr` must point to a valid, properly aligned value matching `recipe`.
+/// `ptr` must stay shared and live throughout serialization, including sink
+/// calls. A Layout proof must cover this value and all descendants.
 unsafe fn write_recipe_value<P: Put + ?Sized>(recipe: &'static Recipe, ptr: *const u8, out: &mut P) {
-    // SAFETY: caller guarantees `ptr` points to a live value described by `recipe`.
+    // SAFETY: the proof identifies initialized scalar bytes (never padding),
+    // aligned strings and opaque getters, in-bounds field offsets, and array
+    // strides. Getter results borrow from the live parent. Even for ZSTs,
+    // adding zero preserves the parent or getter pointer's provenance.
     unsafe {
         match recipe {
             Recipe::Prim { kind, .. } => match kind {
@@ -314,13 +318,16 @@ impl<P: Put + ?Sized> fmt::Write for FmtPut<'_, P> {
 /// Validate with no destination before applying the entire patch.
 ///
 /// # Safety
-/// A supplied destination must point to a live, mutable, properly aligned value matching `recipe`.
+/// A supplied destination must be exclusively borrowed for the entire call
+/// and covered by a Layout proof matching `recipe`.
 unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
     recipe: &'static Recipe,
     dst: Option<*mut u8>,
     val: &Value<A>,
 ) -> bool {
-    // SAFETY: caller guarantees each supplied destination points to a live mutable value described by `recipe`.
+    // SAFETY: proven fields and array elements lie within the destination.
+    // Only valid scalar values and declared discriminants are written, and
+    // assigning an aligned ScriptString drops the previous owner exactly once.
     unsafe {
         match recipe {
             Recipe::Prim { kind, .. } => match kind {
@@ -513,7 +520,8 @@ unsafe fn write_numeric_member(
     if base.is_null() {
         return Err(MemberError::NoData);
     }
-    // SAFETY: offsets come from `offset_of!` inside the matching struct recipe.
+    // SAFETY: each proven field lies in its parent. The checked sum reaches
+    // the numeric leaf of the exclusive allocation returned by ensure.
     unsafe {
         let ptr = base.add(offset);
         match kind {
@@ -598,13 +606,12 @@ impl WorldRef<'_> {
         }
         let ent = EcsEntity::from_raw(entity);
         let (cid, comp_entity) = {
-            // SAFETY: single-threaded world access.
-            let core_mut = unsafe { &mut *self.core.as_ptr() };
+            let mut core_mut = self.core.borrow_mut();
             let Some(&idx) = core_mut.comps_by_name.get(component) else {
                 return Err(MemberError::NoComponent);
             };
             let size = core_mut.comps[idx].size;
-            if size == 0 || !core_mut.can_borrow(idx, ent, true) {
+            if size == 0 || !core_mut.comps[idx].layout_proven || !core_mut.can_borrow(idx, true) {
                 return Err(MemberError::NoData);
             }
             let recipe = core_mut.comps[idx].recipe;
@@ -613,7 +620,8 @@ impl WorldRef<'_> {
             let comp_entity = core_mut.comps[idx].entity;
             let alloc = core_mut.alloc;
             let ensure = || ensure_fn(core_mut.ecs_mut(), ent, alloc);
-            // SAFETY: the getter and recipe belong to the same component registration.
+            // SAFETY: the proven registration supplies both recipe and getter.
+            // The core guard and component borrow check exclude other access.
             unsafe { write_numeric_member(recipe, ensure, member_path, value)? };
             (cid, comp_entity)
         };
@@ -629,11 +637,9 @@ impl WorldRef<'_> {
 
     /// Write the world's component schema JSON (`{"components":{...},"host":[...]}`) into `out`.
     pub fn schema_json_into<P: Put + ?Sized>(self, out: &mut P, _alloc: Alloc<'_>) {
-        // SAFETY: `self.core` is live for `'a`.
-        let core = unsafe { self.core.as_ref() };
         // A caller-supplied Put can register components and reallocate the
         // registry. Keep only static metadata across calls into the sink.
-        let mut entries: Vec<_> = core.comps.iter()
+        let mut entries: Vec<_> = self.core.borrow().comps.iter()
             .map(|c| (c.name, c.recipe, c.size, c.host_owned))
             .collect();
         entries.sort_unstable_by_key(|entry| entry.0);
@@ -674,17 +680,22 @@ impl WorldRef<'_> {
     /// Whether component `name` is marked host-owned ([`HOST_OWNED`]).
     #[must_use]
     pub fn host_owned_in(self, name: &str, _alloc: Alloc<'_>) -> bool {
-        // SAFETY: `self.core` is live for `'a`.
-        let core = unsafe { self.core.as_ref() };
+        let core = self.core.borrow();
         core.comps_by_name
             .get(name)
             .is_some_and(|&idx| core.comps[idx].host_owned)
     }
 
-    /// Reflection gaps for registered components (empty when every component has a recipe).
+    /// Components whose metadata lacks a proof for reading or patching values.
     #[must_use]
     pub fn reflection_gaps_in<'a>(self, alloc: Alloc<'a>) -> OwnVec<OwnString<Alloc<'a>>, Alloc<'a>> {
-        OwnVec::new_in(alloc)
+        let mut gaps = OwnVec::new_in(alloc);
+        for entry in &self.core.borrow().comps {
+            if entry.size != 0 && !entry.layout_proven {
+                gaps.push(OwnString::from_str_in(entry.name, alloc));
+            }
+        }
+        gaps
     }
 
     /// Evaluate a comma-separated ECS query expression and serialize matching rows as JSON.
@@ -697,8 +708,7 @@ impl WorldRef<'_> {
         if expr.as_bytes().contains(&0) {
             return Err(ReflectError::NulInQuery { expr });
         }
-        // SAFETY: `self.core` is live for `'a`.
-        let core = unsafe { self.core.as_ref() };
+        let core = self.core.borrow();
         let raw_terms = split_query_terms(expr);
         if raw_terms.is_empty() {
             return Err(ReflectError::Query { expr });
@@ -707,12 +717,12 @@ impl WorldRef<'_> {
         let mut filters = Vec::new();
         for term in raw_terms {
             if let Some(neg) = term.strip_prefix('!') {
-                let id = resolve_query_token(core, neg).ok_or(ReflectError::Query { expr })?;
+                let id = resolve_query_token(&core, neg).ok_or(ReflectError::Query { expr })?;
                 filters.push(FilterTerm::Without(id));
             } else if term.starts_with('?') {
                 // Optional term: never filters out rows.
             } else {
-                let id = resolve_query_token(core, term).ok_or(ReflectError::Query { expr })?;
+                let id = resolve_query_token(&core, term).ok_or(ReflectError::Query { expr })?;
                 if matches!(id, ResolvedId::Entity(t) if t == core.ecs().prefab()) {
                     filters.push(FilterTerm::With(id));
                 } else {
@@ -750,8 +760,7 @@ impl WorldRef<'_> {
         path: &'s str,
         alloc: Alloc<'a>,
     ) -> Result<OwnString<Alloc<'a>>, ReflectError<'s>> {
-        // SAFETY: `self.core` is live for `'a`.
-        let core = unsafe { self.core.as_ref() };
+        let core = self.core.borrow();
         let Some(e) = core.lookup_path(path) else {
             return Err(ReflectError::NoEntity { path });
         };
@@ -768,7 +777,7 @@ impl WorldRef<'_> {
         out.str(",\"components\":{");
         let mut first = true;
         for (idx, c) in core.comps.iter().enumerate() {
-            if !core.can_borrow(idx, e, false) {
+            if !core.can_borrow(idx, false) {
                 return Err(ReflectError::Entity { path });
             }
             let ptr = (c.get_inherited_ptr)(core.ecs(), e, core.alloc);
@@ -782,8 +791,11 @@ impl WorldRef<'_> {
             out.json_str(c.name).str(":");
             if c.size == 0 {
                 out.str("{}");
+            } else if !c.layout_proven {
+                return Err(ReflectError::Entity { path });
             } else {
-                // SAFETY: `ptr` points to live component storage matching `c.recipe`.
+                // SAFETY: c's typed getter and proven recipe agree. can_borrow
+                // rules out active writers and the core guard prevents mutation.
                 unsafe { write_recipe_value(c.recipe, ptr, &mut out) };
             }
         }
@@ -813,8 +825,7 @@ impl WorldRef<'_> {
         let parsed = blaze_json::read_in(json.as_bytes(), limits, alloc)
             .map_err(|_| ReflectError::DoesNotFit { component, json })?;
         let (ent, cid, comp_entity, out) = {
-            // SAFETY: single-threaded world access.
-            let core_mut = unsafe { &mut *self.core.as_ptr() };
+            let mut core_mut = self.core.borrow_mut();
             let Some(ent) = core_mut.lookup_path(path) else {
                 return Err(ReflectError::NoEntity { path });
             };
@@ -828,8 +839,11 @@ impl WorldRef<'_> {
             let ensure_fn = core_mut.comps[idx].ensure_mut_ptr;
             let cid = core_mut.comps[idx].cid;
             let comp_entity = core_mut.comps[idx].entity;
+            if !core_mut.comps[idx].layout_proven || !core_mut.can_borrow(idx, true) {
+                return Err(ReflectError::DoesNotFit { component, json });
+            }
             // SAFETY: validation has no destination and cannot write.
-            if !core_mut.can_borrow(idx, ent, true) || !unsafe { patch_recipe_value(recipe, None, &parsed) } {
+            if !unsafe { patch_recipe_value(recipe, None, &parsed) } {
                 return Err(ReflectError::DoesNotFit { component, json });
             }
             let w_alloc = core_mut.alloc;
@@ -837,13 +851,14 @@ impl WorldRef<'_> {
             if ptr.is_null() {
                 return Err(ReflectError::DoesNotFit { component, json });
             }
-            // SAFETY: `ptr` points to live mutable component storage matching `recipe`.
+            // SAFETY: the proven registration supplies both recipe and getter.
+            // can_borrow and the exclusive guard rule out conflicting access.
             let ok = unsafe { patch_recipe_value(recipe, Some(ptr), &parsed) };
             if !ok {
                 return Err(ReflectError::DoesNotFit { component, json });
             }
             let mut out = OwnString::new_in(alloc);
-            // SAFETY: `ptr` still points to the patched value.
+            // SAFETY: the same guard holds the valid patched value in place.
             unsafe { write_recipe_value(recipe, ptr, &mut out) };
             (ent, cid, comp_entity, out)
         };
@@ -861,8 +876,7 @@ impl WorldRef<'_> {
     #[cfg(feature = "json")]
     #[must_use]
     pub fn type_info_json_in<'a>(self, name: &str, alloc: Alloc<'a>) -> Option<OwnString<Alloc<'a>>> {
-        // SAFETY: `self.core` is live for `'a`.
-        let core = unsafe { self.core.as_ref() };
+        let core = self.core.borrow();
         let &idx = core.comps_by_name.get(name)?;
         let c = &core.comps[idx];
         let mut out = OwnString::new_in(alloc);
@@ -878,15 +892,18 @@ impl WorldRef<'_> {
     #[cfg(feature = "json")]
     #[must_use]
     pub fn var_json_in<'s>(self, path: &str, alloc: Alloc<'s>) -> Option<OwnString<Alloc<'s>>> {
-        // SAFETY: `self.core` is live for `'a`.
-        let core = unsafe { self.core.as_ref() };
+        let core = self.core.borrow();
         let entry = core.vars.get(path)?;
+        if !entry.layout_proven {
+            return None;
+        }
         let ptr = (entry.ptr_fn)(entry.value.as_ref());
         if ptr.is_null() {
             return None;
         }
         let mut out = OwnString::new_in(alloc);
-        // SAFETY: `ptr` points to live variable storage matching `entry.recipe`.
+        // SAFETY: the entry's typed downcast and proven recipe agree. The
+        // shared guard keeps the variable in place throughout serialization.
         unsafe { write_recipe_value(entry.recipe, ptr, &mut out) };
         Some(out)
     }
@@ -901,24 +918,28 @@ impl WorldRef<'_> {
             duplicates: blaze_json::Duplicates::LastWins,
             ..blaze_json::Limits::SHIPPED
         };
-        let alloc = unsafe { self.core.as_ref() }.alloc;
+        let alloc = self.core.borrow().alloc;
         let Ok(parsed) = blaze_json::read_in(json.as_bytes(), limits, alloc) else {
             return false;
         };
         let updated = {
-            // SAFETY: single-threaded world access.
-            let core_mut = unsafe { &mut *self.core.as_ptr() };
+            let mut core_mut = self.core.borrow_mut();
             let Some(entry) = core_mut.vars.get_mut(path) else {
                 return false;
             };
-            if !entry.mutable {
+            if !entry.mutable || !entry.layout_proven {
                 return false;
             }
-            let ptr = (entry.ptr_mut_fn)(entry.value.as_mut());
+            // An in-progress typed Clone may still be reading this version.
+            let Some(value) = std::rc::Rc::get_mut(&mut entry.value) else {
+                return false;
+            };
+            let ptr = (entry.ptr_mut_fn)(value);
             if ptr.is_null() {
                 return false;
             }
-            // SAFETY: `ptr` points to live mutable variable storage matching `entry.recipe`.
+            // SAFETY: the successful typed downcast matches the proven
+            // recipe, and the guard holds exclusive access until patched.
             unsafe {
                 patch_recipe_value(entry.recipe, None, &parsed)
                     && patch_recipe_value(entry.recipe, Some(ptr), &parsed)

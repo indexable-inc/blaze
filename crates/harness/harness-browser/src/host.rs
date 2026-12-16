@@ -12,7 +12,7 @@
 //!
 //! Errors are typed ([`HostError`], [`PaintError`]); their text is made once, at the wire (an `Error` message, a CDP
 //! error reply, a close reason), in the host's allocator.
-use core::ffi::{c_int, c_void};
+use core::ffi::c_int;
 use core::cell::RefCell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -29,7 +29,7 @@ use objc2_metal::MTLTexture;
 
 use crate::cdp_ids::{Asker, CdpIds, ClientId, HostAsk, HostRequestError, Incoming, OutgoingError};
 use crate::disk::StdDisk;
-use crate::ring::{Copy as Blit, Frames, Gpu, GpuError, Ring, SLOTS};
+use crate::ring::{Copy as Blit, Frames, Gpu, GpuError, Ring, SLOTS, Tex};
 use crate::slots::{After, LatchError};
 use crate::ui::Origin;
 use crate::{handlers, kernel, manage};
@@ -646,7 +646,7 @@ fn handle(cmd: Cmd) {
         Cmd::OpenPopup { opener, url } => open_popup(opener, url),
         Cmd::AppGone => app_gone(),
         Cmd::LocationWaited { conn, req } => crate::location::waited(conn, req),
-        Cmd::Quit { why } => quit(why),
+        Cmd::Quit { why } => shutdown_step(|| quit(why)),
     }
 }
 
@@ -1019,6 +1019,13 @@ fn app_gone() {
     }
 }
 
+/// A panic while arming or running the final timer leaves no further chance to stop the loop.
+pub fn shutdown_step(step: impl FnOnce()) {
+    if crate::callback(None, || Some(step())).is_none() {
+        quit_message_loop();
+    }
+}
+
 /// Quit: close every view, and stop the loop once they are gone or [`QUIT_GRACE_MS`] passed.
 pub fn quit(why: Text) {
     let browsers = with("quit", |h| {
@@ -1026,17 +1033,22 @@ pub fn quit(why: Text) {
             return None;
         }
         let alloc = h.alloc;
-        h.quitting = Some(why.clone_in(alloc));
         let mut browsers = Vec::new_in(alloc);
         for p in h.pages.values_mut() {
             p.closing.get_or_insert_with(|| blaze_text::text_in(alloc, |out| out.str("the host is stopping: ").str(why.as_str())));
             // CEF references.
             browsers.extend(p.browser.clone());
         }
+        h.quitting = Some(why.clone_in(alloc));
         Some((browsers, h.poster.clone(), alloc))
     })
     .flatten();
     let Some((browsers, poster, alloc)) = browsers else { return };
+    // Either close can reenter the host or panic, even when there are no views.
+    let mut t = handlers::force_quit_task();
+    if post_delayed_task(ThreadId::UI, Some(&mut t), QUIT_GRACE_MS) != 1 {
+        return poster.stop_loop(blaze_text::text_in(alloc, |out| out.str(why.as_str()).str(" (the grace timer could not be posted)")).as_str());
+    }
     manage::close();
     if browsers.is_empty() {
         return poster.stop_loop(why.as_str());
@@ -1045,10 +1057,6 @@ pub fn quit(why: Text) {
         if let Some(h) = b.host() {
             h.close_browser(1);
         }
-    }
-    let mut t = handlers::force_quit_task();
-    if post_delayed_task(ThreadId::UI, Some(&mut t), QUIT_GRACE_MS) != 1 {
-        poster.stop_loop(blaze_text::text_in(alloc, |out| out.str(why.as_str()).str(" (the grace timer could not be posted)")).as_str());
     }
 }
 
@@ -1332,9 +1340,11 @@ pub fn popup_size(view: u64, r: &Rect) {
 
 /// `OnAcceleratedPaint`: copy CEF's surface into the ring (or the popup texture) and tell the app.
 ///
-/// `surface` is CEF's pool's IOSurface, valid only during this call: every blit reading it completes before this
-/// returns (ring.rs's module doc).
-pub fn paint(view: u64, popup: bool, surface: *mut c_void, format: ColorType) {
+/// CEF owns the IOSurface only for this callback. Both blit paths import it on demand and finish synchronously.
+pub fn paint(view: u64, popup: bool, paint: handlers::Paint<'_>) {
+    let info = paint.info();
+    let surface = info.shared_texture_io_surface;
+    let format = info.format;
     let after = with("a paint", |h| {
         let Host { pages, gpu, app, poster, alloc, .. } = h;
         let alloc = *alloc;
@@ -1347,10 +1357,12 @@ pub fn paint(view: u64, popup: bool, surface: *mut c_void, format: ColorType) {
         } else if surface.is_null() {
             Err(PaintError::NoSurface { view })
         } else {
-            // SAFETY: CEF's live IOSurface for this call.
+            // SAFETY: only the CEF handler constructs Paint, and the non-null surface lives until it returns.
             let (w, hh) = unsafe { crate::ring::surface_size(surface) };
             let mut link = Link { app: &mut *app, poster: &*poster, alloc };
-            if popup { paint_popup(gpu, &mut link, view, &mut p.frames, surface, w, hh) } else { paint_view(gpu, &mut link, view, &mut p.frames, surface, w, hh) }
+            // SAFETY: the BGRA surface has the dimensions just queried. Neither blit path stores the imported texture.
+            let import = || unsafe { gpu.wrap(surface, w, hh) };
+            if popup { paint_popup(gpu, &mut link, view, &mut p.frames, import, w, hh) } else { paint_view(gpu, &mut link, view, &mut p.frames, import, w, hh) }
         };
         match r {
             Ok(after) => {
@@ -1404,7 +1416,7 @@ fn send_frame(link: &mut Link<'_>, view: u64, f: &mut Frames, slot: u8) -> Resul
     }
 }
 
-fn paint_view(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, surface: *mut c_void, w: u32, h: u32) -> Result<After, PaintError> {
+fn paint_view(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, import: impl FnOnce() -> Result<Tex, GpuError>, w: u32, h: u32) -> Result<After, PaintError> {
     let gpu_err = |doing: &'static str| move |error: GpuError| PaintError::Gpu { view, doing, error };
     if f.ring.as_ref().is_none_or(|r| (r.w, r.h) != (w, h)) {
         f.ring = None;
@@ -1420,8 +1432,7 @@ fn paint_view(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, surface
     }
     // No slot the app cannot sample: this paint is dropped, and the latch that frees one asks for it again.
     let Some(slot) = f.ring.as_mut().expect("made above").state.claim() else { return Ok(After::Nothing) };
-    // SAFETY: CEF's surface, live for this call; `src` is dropped at the end of this function, after the blit completed.
-    let src = unsafe { gpu.wrap(surface, w, h) }.map_err(gpu_err("paint"))?;
+    let src = import().map_err(gpu_err("paint"))?;
     let ring = f.ring.as_ref().expect("made above");
     let dst = &ring.slots[slot as usize].tex;
     let main = Blit { src: &src, from: (0, 0), size: (w, h), dst, to: (0, 0) };
@@ -1434,14 +1445,13 @@ fn paint_view(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, surface
     send_frame(link, view, f, slot)
 }
 
-fn paint_popup(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, surface: *mut c_void, w: u32, h: u32) -> Result<After, PaintError> {
+fn paint_popup(gpu: &Gpu, link: &mut Link<'_>, view: u64, f: &mut Frames, import: impl FnOnce() -> Result<Tex, GpuError>, w: u32, h: u32) -> Result<After, PaintError> {
     let gpu_err = |doing: &'static str| move |error: GpuError| PaintError::Gpu { view, doing, error };
     if f.popup.tex.as_ref().is_none_or(|t| (t.width() as u32, t.height() as u32) != (w, h)) {
         f.popup.tex = Some(gpu.private(w, h).map_err(gpu_err("popup texture"))?);
     }
     {
-        // SAFETY: CEF's surface, live for this call; `src` is dropped at the end of this block, after the blit completed.
-        let src = unsafe { gpu.wrap(surface, w, h) }.map_err(gpu_err("popup paint"))?;
+        let src = import().map_err(gpu_err("popup paint"))?;
         let dst = f.popup.tex.as_ref().expect("made above");
         gpu.blit(&[Blit { src: &src, from: (0, 0), size: (w, h), dst, to: (0, 0) }]).map_err(gpu_err("popup blit"))?;
     }

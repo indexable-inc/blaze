@@ -42,7 +42,7 @@ pub fn parse(id: &str) -> Option<Target> {
     match rest.split_once('.') {
         Some((r, k)) if r.bytes().all(|b| b.is_ascii_digit()) => Some(Target::Stage(format!("r{r}"), k.parse().ok()?)),
         None if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) => Some(Target::Run(id.to_string())),
-        _ => None,
+        Some(_) | None => None,
     }
 }
 
@@ -80,7 +80,7 @@ fn session_num(v: Option<&Value>, a: H) -> Result<Option<u64>> {
         Some(Value::Float(_)) => None,
         Some(Value::Text(s)) => match parse(s.as_str()) {
             Some(Target::Session(n)) => Some(n),
-            _ => bail!("parent {:?} of an agent must be a session (s7)", s.as_str()),
+            Some(Target::Run(_) | Target::Stage(_, _)) | None => bail!("parent {:?} of an agent must be a session (s7)", s.as_str()),
         },
         Some(other) => bail!("bad parent {}", json::line(other, a)),
     })
@@ -128,7 +128,7 @@ fn spawn_value(d: &Arc<Daemon>, mut v: Value, a: H) -> Result<Value> {
             Some(Value::Text(p)) => match parse(p.as_str()) {
                 Some(Target::Session(n)) => session = Some(n),
                 Some(Target::Run(r)) => parent = Some(r),
-                _ => bail!("parent {:?} must be a session (s7) or a run (r12)", p.as_str()),
+                Some(Target::Stage(_, _)) | None => bail!("parent {:?} must be a session (s7) or a run (r12)", p.as_str()),
             },
             Some(other) => bail!("bad parent {}", json::line(other, a)),
         }
@@ -151,8 +151,8 @@ fn spawn_value(d: &Arc<Daemon>, mut v: Value, a: H) -> Result<Value> {
         }
         // Claude and Codex are chat sessions unless asked for their terminal UI (`mode: "tui"`, or `--tui` in args).
         let choice = crate::daemon::launch_choice(kind, &mut args, model, effort, jv.k("mode").is("tui"))?;
-        let cols = jv.k("cols").u64().map_or(140, |c| c as u16);
-        let rows = jv.k("rows").u64().map_or(45, |r| r as u16);
+        let cols = u16::try_from(jv.k("cols").u64().unwrap_or(140)).context("cols out of range")?;
+        let rows = u16::try_from(jv.k("rows").u64().unwrap_or(45)).context("rows out of range")?;
         let n = d.spawn_full(kind, &args, parent, cwd, jv.k("prompt").str(), name.clone(), &env, cols, rows, choice)?;
         format!("s{n}")
     };
@@ -276,14 +276,17 @@ pub fn rpc(d: &Daemon, id: &str, method: &str, args: &Value, handle: impl Fn(Req
                 Ok(Reply::Ok)
             }
             "resize" => handle(Req::Resize {
-                id: n, cols: ja.k("cols").u64().context("resize needs cols")? as u16, rows: ja.k("rows").u64().context("resize needs rows")? as u16,
+                id: n,
+                cols: u16::try_from(ja.k("cols").u64().context("resize needs cols")?).context("cols out of range")?,
+                rows: u16::try_from(ja.k("rows").u64().context("resize needs rows")?).context("rows out of range")?,
             }),
             "kill" => handle(Req::Kill { id: n }),
             "forget" => handle(Req::Forget { id: n }),
             "rename" => handle(Req::Rename { id: n, title: arg_text("title").context("rename needs args.title (\"\": its name taken away)")? }),
             "signal" => {
                 let pid = d.get(n)?.pid().ok_or_else(|| err!("{id} has no pid"))?;
-                unsafe { libc::kill(pid as i32, sig_num(args.get("sig"))?) };
+                crate::daemon::SignalTarget::Process(pid).send(sig_num(args.get("sig"))?)
+                    .with_context(|| format!("signal {id} (pid {pid})"))?;
                 Ok(Reply::Ok)
             }
             "screen" => handle(Req::Screen { id: n }),

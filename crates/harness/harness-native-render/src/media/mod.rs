@@ -170,7 +170,7 @@ impl Media {
             .flat_map(|s| s.textures.iter())
             .filter_map(|i| match i {
                 Input::Surface(k) => Some(*k),
-                _ => None,
+                Input::Photo(_) | Input::None => None,
             })
             .collect();
         self.videos.prepare(&videos, &sampled, now, done);
@@ -297,6 +297,11 @@ impl Media {
             }
             std::thread::sleep(SETTLE_STEP);
         }
+    }
+
+    /// Keep sampled CoreVideo mappings alive even if a player disappears before GPU completion.
+    pub(crate) fn retain_video_frames(&self, cmd: &objc2::runtime::ProtocolObject<dyn objc2_metal::MTLCommandBuffer>) {
+        self.videos.retain_samples(cmd, self.serial);
     }
 
     /// Where the renderer reports finished frames, and this frame's serial (crate::gpu's completion handler stores it).

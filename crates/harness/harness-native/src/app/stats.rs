@@ -153,20 +153,23 @@ impl Stats {
 }
 
 fn rss_bytes() -> Option<u64> {
+    // SAFETY: Darwin's mach/mach_init.h declares this libSystem global as mach_port_t.
+    unsafe extern "C" {
+        #[link_name = "mach_task_self_"]
+        static mut MACH_TASK_SELF: libc::mach_port_t;
+    }
     let mut info = core::mem::MaybeUninit::<libc::mach_task_basic_info>::zeroed();
     let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
-    // SAFETY: task_info writes at most `count` integers of MACH_TASK_BASIC_INFO into `info`, which is that struct.
-    #[allow(deprecated)]
-    let kr = unsafe {
-        libc::task_info(
-            libc::mach_task_self(),
-            libc::MACH_TASK_BASIC_INFO,
-            info.as_mut_ptr().cast(),
-            &mut count,
-        )
-    };
-    // SAFETY: task_info succeeded, so it filled the struct (zeroed before in any case).
-    (kr == 0).then(|| unsafe { info.assume_init() }.resident_size)
+    // SAFETY: libSystem initializes this process's task port before main. The flavor's
+    // word count fits the aligned output exactly. Read the packed integer by value
+    // only after Mach reports a complete reply. All fields are integers, zeroed first.
+    unsafe {
+        let kr = libc::task_info(MACH_TASK_SELF, libc::MACH_TASK_BASIC_INFO, info.as_mut_ptr().cast(), &mut count);
+        if kr != 0 || count != libc::MACH_TASK_BASIC_INFO_COUNT {
+            return None;
+        }
+        Some(info.assume_init().resident_size)
+    }
 }
 
 fn mb(b: f64) -> String {
@@ -288,9 +291,7 @@ impl App {
             last.1 = s.asked;
         }
         s.asked = false;
-        if let Some((pending, why)) = s.tick.take()
-            && s.real == 0
-        {
+        if let (Some((pending, why)), 0) = (s.tick.take(), s.real) {
             self.pending = pending;
             self.stats.why = why;
         }
@@ -336,9 +337,7 @@ impl App {
                 te.parent().and_then(|p| model::shows(w, *p.id())).map(|e| *e.id()),
             )
         });
-        if let Some((g, Some(e))) = shown
-            && g.cols > 0
-        {
+        if let Some((g, Some(e))) = shown.filter(|(g, _)| g.cols > 0) {
             let (label, key, bytes) = match (self.session_of(e), self.run_of(e)) {
                 (Some(sid), _) => (format!("s{sid}"), sid, self.link.session_bytes(sid)),
                 (None, Some((n, k))) => (
@@ -346,13 +345,13 @@ impl App {
                     n << 8 | u64::from(k.map_or(255, |k| k.min(254) as u8)),
                     self.link.run_bytes(n, k),
                 ),
-                _ => ("-".into(), 0, 0),
+                (None, None) => ("-".into(), 0, 0),
             };
             let bps = match s.prev.pty {
                 Some((k, b, t)) if k == key && now > t => {
                     bytes.saturating_sub(b) as f64 / (now - t).as_secs_f64()
                 }
-                _ => 0.0,
+                Some(_) | None => 0.0,
             };
             pty = Some((key, bytes, now));
             term = (

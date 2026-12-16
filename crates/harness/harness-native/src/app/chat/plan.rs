@@ -61,26 +61,22 @@ pub(super) struct Clock {
 
 impl Clock {
     /// Unix second `secs` in the local time zone.
-    fn local(secs: u64) -> Self {
-        let t = secs as libc::time_t;
-        // SAFETY: localtime_r writes the broken-down time into `tm`, which lives for the call (as archive.rs's).
-        let mut tm: libc::tm = unsafe { core::mem::zeroed() };
-        unsafe { libc::localtime_r(&t, &mut tm) };
-        Self {
-            day: (secs as i64 + i64::from(tm.tm_gmtoff)).div_euclid(86_400),
+    fn local(secs: u64) -> Option<Self> {
+        let tm = crate::app::archive::local_time(secs)?;
+        Some(Self {
+            day: (secs as i64).checked_add(i64::from(tm.tm_gmtoff))?.div_euclid(86_400),
             wday: tm.tm_wday.clamp(0, 6) as usize,
             mon: tm.tm_mon.clamp(0, 11) as usize,
             mday: tm.tm_mday,
             hour: tm.tm_hour,
             min: tm.tm_min,
-        }
+        })
     }
 }
 
 /// Whether unix second `secs` is at night here (from seven in the evening to six in the morning): the music's scale.
 pub(in crate::app) fn night(secs: u64) -> bool {
-    let h = Clock::local(secs).hour;
-    !(6..19).contains(&h)
+    Clock::local(secs).is_some_and(|clock| !(6..19).contains(&clock.hour))
 }
 
 const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -112,14 +108,14 @@ fn reset_words(at: Clock, now: Clock) -> String {
 /// The plan meter's tooltip for `windows` as agent kind `agent`'s maker counts them, at unix second `now` (`local`
 /// reads a unix second on this machine's clock): each window, how much of it is used and when it resets ("5-hour window
 /// 8%, resets at 3:10 pm · Weekly 79%, resets Fri 4 pm"), then whose plan it is.
-fn tip(windows: &[PlanWindow], agent: &str, now: u64, local: impl Fn(u64) -> Clock) -> String {
+fn tip(windows: &[PlanWindow], agent: &str, now: u64, local: impl Fn(u64) -> Option<Clock>) -> String {
     let today = local(now);
     let each: Vec<String> = windows // alloc: a few windows' words, while the plan shows
         .iter()
         .map(|w| {
             let used = if w.limited { "used up".to_owned() } else { format!("{}%", pct(w.used)) };
-            match w.resets_at {
-                Some(at) => format!("{} {used}, resets {}", long_name(&w.name), reset_words(local(at), today)),
+            match w.resets_at.and_then(&local).zip(today) {
+                Some((at, now)) => format!("{} {used}, resets {}", long_name(&w.name), reset_words(at, now)),
                 None => format!("{} {used}", long_name(&w.name)),
             }
         })
@@ -267,11 +263,11 @@ mod tests {
             PlanWindow { resets_at: Some(1), ..window("5h", 0.08, false, false) },
             PlanWindow { resets_at: Some(2), ..window("week", 0.79, true, false) },
         ];
-        let local = |s: u64| match s {
+        let local = |s: u64| Some(match s {
             1 => at(100, 1, 15, 10),
             2 => at(104, 5, 16, 0),
             _ => now,
-        };
+        });
         assert_eq!(
             tip(&ws, "claude", 0, local),
             "5-hour window 8%, resets at 3:10 pm \u{b7} Weekly 79%, resets Fri 4 pm\nYour account's Claude plan, shared by all its chats: not this chat's alone"

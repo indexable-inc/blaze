@@ -8,13 +8,15 @@
 //! unfiltered, on a solid plate with one hairline (the app's rule for what floats). No Metal: the display link is
 //! paused while the window is out of sight, and a timer here steps the picture a dozen times a second.
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
-use objc2::{MainThreadMarker, MainThreadOnly, define_class, msg_send};
+use objc2::{MainThreadMarker, MainThreadOnly, Message, define_class, msg_send};
 use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSEvent, NSPanel, NSResponder, NSView, NSWindow, NSWindowAnimationBehavior,
     NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_core_graphics::{CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace};
+use objc2_core_foundation::{CFData, CFType};
+use objc2_core_graphics::{
+    CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
+};
 use objc2_foundation::{NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer};
 use objc2_quartz_core::{CALayer, CATransaction, kCAFilterNearest};
 
@@ -38,28 +40,44 @@ define_class!(
     #[name = "HarnessMiniView"]
     pub struct MiniView;
 
+    // SAFETY: NSView inherits NSObject's implementation of every protocol method.
     unsafe impl NSObjectProtocol for MiniView {}
 
     impl MiniView {
         /// A press while another app is in front acts at once.
+        // SAFETY: NSView's acceptsFirstMouse: takes a nullable event and returns BOOL.
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
-            true
+            super::callback(|| true)
         }
 
+        // SAFETY: NSResponder's mouseDown: takes an NSEvent and returns void.
         #[unsafe(method(mouseDown:))]
-        fn mouse_down(&self, _event: &NSEvent) {
-            super::untuck();
+        fn mouse_down(&self, _event: Option<&NSEvent>) {
+            super::callback(|| {
+                // Closing the panel can release its content view during this call.
+                let _view = self.retain();
+                super::untuck();
+            });
         }
     }
 );
 
+// The run loop retains a scheduled timer even if panel construction unwinds.
+struct StepTimer(Retained<NSTimer>);
+
+impl Drop for StepTimer {
+    fn drop(&mut self) {
+        self.0.invalidate();
+    }
+}
+
 /// The tucked-away window's item, floating.
 pub struct Mini {
+    _timer: StepTimer,
     panel: Retained<NSPanel>,
     plate: Retained<CALayer>,
     art: Retained<CALayer>,
-    timer: Retained<NSTimer>,
     /// The chat it stands for.
     pub sid: u64,
     /// Where it rests (screen points, AppKit's: from the bottom left).
@@ -73,6 +91,7 @@ pub struct Mini {
 impl Mini {
     /// The item for chat `sid`, shown at the top right of `window`'s screen; `timer` steps it.
     pub fn show(mtm: MainThreadMarker, window: &NSWindow, sid: u64, timer: Retained<NSTimer>, now: f64) -> Self {
+        let timer = StepTimer(timer);
         let side = block::SIDE as f64 * TEXEL + PAD * 2.0;
         let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(side, side));
         let panel = NSPanel::initWithContentRect_styleMask_backing_defer(
@@ -97,7 +116,9 @@ impl Mini {
                 | NSWindowCollectionBehavior::IgnoresCycle
                 | NSWindowCollectionBehavior::FullScreenAuxiliary,
         );
-        let view: Retained<MiniView> = unsafe { msg_send![MiniView::alloc(mtm), initWithFrame: rect] };
+        // SAFETY: MiniView has no ivars and inherits NSView's designated NSRect initializer.
+        let view: Option<Retained<MiniView>> = unsafe { msg_send![MiniView::alloc(mtm), initWithFrame: rect] };
+        let view = view.expect("HarnessMiniView initWithFrame: returned nil");
         view.setWantsLayer(true);
         view.setToolTip(Some(&NSString::from_str("Bring the window back")));
         // The plate: the app's ground, solid, one hairline, the radius of what floats.
@@ -118,7 +139,7 @@ impl Mini {
         let room = window.screen().map_or(rect, |s| s.visibleFrame());
         let home = NSPoint::new(room.origin.x + room.size.width - side - MARGIN, room.origin.y + room.size.height - side - MARGIN);
         panel.setFrameOrigin(home);
-        let mut mini = Self { panel, plate, art, timer, sid, home, since: now, ended: None, drawn: None };
+        let mut mini = Self { panel, plate, art, _timer: timer, sid, home, since: now, ended: None, drawn: None };
         mini.step(now, "think", true);
         mini.panel.orderFrontRegardless();
         mini
@@ -131,7 +152,7 @@ impl Mini {
             (false, None) => self.ended = Some(now),
             // Another turn began while it was away.
             (true, Some(_)) => self.ended = None,
-            _ => {}
+            (false, Some(_)) | (true, None) => {}
         }
         let at = ((now - self.since) * HZ) as u64;
         if self.drawn == Some((at, face)) {
@@ -148,21 +169,28 @@ impl Mini {
         let edge = match (self.ended.is_some(), face) {
             (true, "fail") => (0.94, 0.43, 0.43, 0.9),
             (true, _) => (0.59, 0.75, 0.43, 0.9),
-            _ => (1.0, 1.0, 1.0, 0.14),
+            (false, _) => (1.0, 1.0, 1.0, 0.14),
         };
         // No implicit animation: a layer's change lands at once, as everything in the app does.
+        struct Commit;
+        impl Drop for Commit {
+            fn drop(&mut self) {
+                CATransaction::commit();
+            }
+        }
         CATransaction::begin();
+        let _commit = Commit;
         CATransaction::setDisableActions(true);
         self.plate.setBorderColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(edge.0, edge.1, edge.2, edge.3).CGColor()));
         self.draw(&block::picture(face, (now - self.since) as f32));
-        CATransaction::commit();
     }
 
     /// `texels` (the item's side squared, straight RGBA) as the art layer's image.
     fn draw(&self, texels: &[u8]) {
         let n = block::SIDE;
         // CoreGraphics takes premultiplied alpha.
-        let mut buf: Vec<u8> = texels // alloc: one small picture a step
+        assert_eq!(texels.len(), block::SIDE * block::SIDE * 4);
+        let buf: Vec<u8> = texels // alloc: one small picture a step
             .chunks_exact(4)
             .flat_map(|p| {
                 let a = u16::from(p[3]);
@@ -170,23 +198,30 @@ impl Mini {
             })
             .collect();
         let Some(space) = CGColorSpace::new_device_rgb() else { return };
-        // SAFETY: the buffer is n*n*4 bytes, 4 a pixel, RGBA premultiplied (kCGImageAlphaPremultipliedLast = 1); the
-        // image is made (a copy) before the buffer is dropped.
+        let data = CFData::from_bytes(&buf);
+        let Some(provider) = CGDataProvider::with_cf_data(Some(&data)) else { return };
+        // SAFETY: the provider owns n complete rows of premultiplied RGBA8.
+        // CGImage retains it and a null decode pointer selects the default mapping.
         let image = unsafe {
-            let Some(ctx) = CGBitmapContextCreate(buf.as_mut_ptr().cast(), n, n, 8, n * 4, Some(&space), 1) else { return };
-            CGBitmapContextCreateImage(Some(&ctx))
+            CGImage::new(
+                n, n, 8, 32, n * 4, Some(&space), CGBitmapInfo(CGImageAlphaInfo::PremultipliedLast.0),
+                Some(&provider), core::ptr::null(), false, CGColorRenderingIntent::RenderingIntentDefault,
+            )
         };
         let Some(image) = image else { return };
-        // SAFETY: a CGImage is an object a layer takes as its contents.
-        unsafe {
-            let obj: &AnyObject = &*(objc2_core_foundation::CFRetained::as_ptr(&image).as_ptr().cast::<AnyObject>());
-            self.art.setContents(Some(obj));
-        }
+        let contents: &CFType = &image;
+        // SAFETY: CALayer accepts and retains CGImage contents before our reference drops.
+        unsafe { self.art.setContents(Some(contents.as_ref())) };
     }
 
     /// Gone: its timer stopped, its panel closed.
     pub fn close(self) {
-        self.timer.invalidate();
+        drop(self);
+    }
+}
+
+impl Drop for Mini {
+    fn drop(&mut self) {
         self.panel.orderOut(None);
         self.panel.close();
     }

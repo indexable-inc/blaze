@@ -191,7 +191,7 @@ fn split(cmd: &str) -> Option<Vec<(Op, Vec<String>)>> {
                 i += 1;
                 continue;
             }
-            _ => {}
+            Some(Ctx::Paren | Ctx::Brace) | None => {}
         }
         let word_start = i == 0 || matches!(b[i - 1], b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')');
         match c {
@@ -333,7 +333,6 @@ fn script(parts: &[(Op, Vec<String>)], dir: &Path, exe: &Path) -> String {
 
 /// Start a run as an object (object.rs): optional unique `name`, and with `live_stdin` a pipe the
 /// caller writes through `run_stdin` (else `stdin` text, or /dev/null). Call inside the runtime.
-#[allow(clippy::too_many_arguments)]
 pub fn spawn(
     cmd: String, cwd: Option<String>, env: BTreeMap<String, String>, clear_env: bool, session: Option<u64>,
     parent: Option<String>, stdin: Option<String>, name: Option<String>, live_stdin: bool, a: H,
@@ -366,15 +365,23 @@ fn write_stdin(id: &str, data: Option<&str>, close: bool, a: H) -> Result<Value>
     Ok(value!(in a; { "ok": true, "open": w.is_some() }))
 }
 
+// The group can exit before the daemon removes its live entry.
+fn signal_group(pid: u32, sig: i32) -> std::io::Result<bool> {
+    match crate::daemon::SignalTarget::Group(pid).send(sig) {
+        Ok(()) => Ok(true),
+        Err(e) if e.raw_os_error() == Some(libc::ESRCH) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Send a signal to a live run's process group.
 pub fn signal(id: &str, sig: i32, a: H) -> Result<Value> {
     run_dir(id)?;
     let Some(l) = store().live.lock().get(id).cloned() else { return Ok(value!(in a; { "ok": true, "running": false })) };
-    unsafe { libc::kill(-(l.pid as i32), sig) };
-    Ok(value!(in a; { "ok": true, "running": true }))
+    let running = signal_group(l.pid, sig).with_context(|| format!("signal run {id}"))?;
+    Ok(value!(in a; { "ok": true, "running": running }))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn start(
     cmd: String, cwd: Option<String>, env: BTreeMap<String, String>, clear_env: bool, session: Option<u64>,
     parent: Option<String>, stdin: Option<String>, name: Option<String>, live_stdin: bool, a: H,
@@ -429,7 +436,7 @@ fn start(
     let stderr_path = d.join("final.err");
     let stderr_file = std::fs::File::create(&stderr_path).with_context(|| format!("create {}", stderr_path.display()))?;
     let mut child = c.spawn().with_context(|| format!("spawn {bash}"))?;
-    let pid = child.id().unwrap_or(0);
+    let pid = child.id().context("spawned run has no process ID")?;
     if let (Some(w), Some(text)) = (stdin_pipe.as_mut(), stdin.as_deref().filter(|_| live_stdin)) {
         // After spawn, so text past the pipe buffer drains into the child instead of blocking.
         let _ = std::io::Write::write_all(w, text.as_bytes());
@@ -576,7 +583,7 @@ fn index(id: &str, a: H) {
     match (run_dir(id), status(id, false, a)) {
         (Ok(d), Ok(m)) => db::upsert_run(&m, &d, a),
         (_, Err(e)) => eprintln!("index {id}: {e:#}"),
-        _ => {}
+        (Err(e), Ok(_)) => eprintln!("index {id}: {e:#}"),
     }
 }
 
@@ -695,10 +702,10 @@ fn terminal_files(m: &Value, d: &Path) -> Vec<PathBuf> {
 fn read_concat(files: &[PathBuf], mut offset: u64, max: usize) -> Result<(Vec<u8>, u64)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut data = vec![];
-    let mut total = 0;
+    let mut total = 0u64;
     for f in files {
         let len = size(f);
-        total += len;
+        total = total.checked_add(len).context("run output length overflow")?;
         if data.len() >= max {
             continue;
         }
@@ -709,9 +716,12 @@ fn read_concat(files: &[PathBuf], mut offset: u64, max: usize) -> Result<(Vec<u8
         let mut fh = std::fs::File::open(f)?;
         fh.seek(SeekFrom::Start(offset))?;
         let want = (max - data.len()).min((len - offset) as usize);
-        let mut buf = vec![0u8; want];
-        let n = fh.read(&mut buf)?;
-        data.extend_from_slice(&buf[..n]);
+        let start = data.len();
+        data.try_reserve(want).context("reserve run output buffer")?;
+        // want is bounded by max - start, and read returns at most want.
+        data.resize(start + want, 0);
+        let n = fh.read(&mut data[start..])?;
+        data.truncate(start + n);
         offset = 0;
     }
     Ok((data, total))
@@ -793,7 +803,8 @@ fn read_ordered(id: &str, stage: Option<usize>, offset: u64, max: usize, wait_ms
             }
         }
         segs.sort_unstable_by_key(|s| (s.0, s.1, s.2));
-        let total: u64 = segs.iter().map(|s| u64::from(s.3.len)).sum();
+        let total = segs.iter().try_fold(0u64, |sum, s| sum.checked_add(u64::from(s.3.len)))
+            .context("merged run output length overflow")?;
         let mut out: Vec<(bool, Vec<u8>)> = vec![];
         let (mut pos, mut taken) = (0u64, 0usize);
         for (_, k, _, c) in &segs {
@@ -808,13 +819,14 @@ fn read_ordered(id: &str, stage: Option<usize>, offset: u64, max: usize, wait_ms
             let skip = offset.saturating_sub(pos);
             let want = ((len - skip) as usize).min(max - taken);
             let path = d.join(format!("s{k}.{}", if c.err { "err" } else { "out" }));
-            let (bytes, _) = read_concat(&[path], c.offset + skip, want)?;
+            let start = c.offset.checked_add(skip).context("run chunk offset overflow")?;
+            let (bytes, _) = read_concat(&[path], start, want)?;
             let short = (bytes.len() as u64) < len - skip;
             taken += bytes.len();
             pos += skip + bytes.len() as u64;
             match out.last_mut() {
                 Some((e, b)) if *e == c.err => b.extend_from_slice(&bytes),
-                _ => out.push((c.err, bytes)),
+                Some(_) | None => out.push((c.err, bytes)),
             }
             if short {
                 break; // the file is shorter than its index says (still being written): read the rest next time
@@ -883,12 +895,16 @@ fn read(id: &str, stage: Option<usize>, stream: &str, offset: u64, max: usize, w
 fn kill(id: &str, a: H) -> Result<Value> {
     run_dir(id)?;
     let Some(l) = store().live.lock().get(id).cloned() else { return Ok(value!(in a; { "ok": true, "running": false })) };
-    let pg = l.pid as i32;
-    unsafe { libc::kill(-pg, libc::SIGTERM) };
+    let pid = l.pid;
+    if !signal_group(pid, libc::SIGTERM).with_context(|| format!("terminate run {id}"))? {
+        return Ok(value!(in a; { "ok": true, "running": false }));
+    }
     let mut done = l.done.clone();
     tokio::spawn(async move {
         if tokio::time::timeout(Duration::from_secs(3), done.wait_for(|d| *d)).await.is_err() {
-            unsafe { libc::kill(-pg, libc::SIGKILL) };
+            if let Err(e) = signal_group(pid, libc::SIGKILL) {
+                eprintln!("kill run group {pid}: {e}");
+            }
         }
     });
     Ok(value!(in a; { "ok": true, "running": true }))

@@ -5,19 +5,28 @@
 //!
 //! - `den_module_manifest_<name>`: a data-only [`Manifest`] static (hyperion's schema 3) the host reads with `dlsym` before any
 //!   code of the image runs: the rustc build id and this crate's layout table as the image's copy has it.
-//! - `den_module_init_<name>(world) -> 0`: create the module's systems. The host calls it with the world's scope set to the
+//! - `den_module_v2_init_<name>(world) -> 0`: create the module's systems. The host calls it with the world's scope set to the
 //!   module's own entity, so all it makes is a child of that entity; deinit is the host deleting it, which drops the systems'
 //!   closures through the image that made them while it is still mapped. The module keeps no state of its own.
 //! - `den_module_take_panic_<name>(buf, cap) -> len`: a panic the image caught at an entry (init, a system), for the host's log.
 //!   After one the image is quarantined: every entry returns at once.
 use core::ffi::{CStr, c_int, c_void};
 use harness_native_flecs::WorldRef;
+use hyperion_manifest_types::manifest_u32;
 pub use hyperion_manifest_types::{DEP_REQUIRED, MANIFEST_MAGIC, MANIFEST_SCHEMA, Manifest, ManifestDep};
 
 pub type InitFn = unsafe extern "C" fn(world: *mut c_void) -> c_int;
 pub type TakePanicFn = hyperion_abi::TakePanicFn;
 
-/// `den_module_init_<name>` returns this after a panic (the message waits in `den_module_take_panic_<name>`).
+// Version 1 exported den_module_init_<name> and passed a bare WorldCore.
+// Version 2 passes RefCell<WorldCore>. Never alias the old entry point.
+/// Require this manifest contract before passing a world to a module.
+pub const WORLD_ABI_VERSION: u32 = 2;
+/// Append the module name for lookup. An incompatible image has no such entry.
+pub const INIT_PREFIX: &str = "den_module_v2_init_";
+const _: () = assert!(WORLD_ABI_VERSION == 2);
+
+/// The init entry returns this after a panic (the message waits in `den_module_take_panic_<name>`).
 pub const INIT_PANICKED: c_int = 1;
 
 // ALLOW-STATE: per image, read only by this image's host through the manifest (`deps`).
@@ -35,14 +44,14 @@ pub const fn manifest_with_deps(name: &'static CStr, deps: &'static [ManifestDep
     Manifest {
         magic: MANIFEST_MAGIC,
         schema: MANIFEST_SCHEMA,
-        size: size_of::<Manifest>() as u32,
+        size: manifest_u32(size_of::<Manifest>()),
         name: name.as_ptr(),
         version: 1,
-        contract: hyperion_abi::ABI_VERSION,
+        contract: WORLD_ABI_VERSION,
         host_need: 0,
         _pad: 0,
         build_id: hyperion_abi::BUILD_ID,
-        n_deps: deps.len() as u32,
+        n_deps: manifest_u32(deps.len()),
         n_data: 0,
         deps: deps.as_ptr(),
         data: core::ptr::null(),
@@ -52,49 +61,73 @@ pub const fn manifest_with_deps(name: &'static CStr, deps: &'static [ManifestDep
     }
 }
 
-/// Body of `den_module_init_<name>`: `install` under this image's panic catch, after which a fault quarantines the image.
+// Quarantine handles ordinary install panics. A second panic (including from
+// dropping the original payload) or a mailbox failure must stay in this image.
+fn abort_on_unwind<R>(entry: impl FnOnce() -> R) -> R {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(entry)) {
+        Ok(value) => value,
+        Err(_) => std::process::abort(),
+    }
+}
+
+/// Body of the versioned init entry: `install` under this image's panic catch, after which a fault quarantines the image.
 ///
 /// # Safety
-/// `world` is the host's live world, used on the host's world thread outside `progress`.
+/// `world` comes from a layout-compatible host's `World::as_ptr` and stays live on
+/// its world thread outside `progress` for this call. The host must keep this
+/// image mapped until all installed callbacks, hooks and drop glue are retired.
 pub unsafe fn init(world: *mut c_void, install: fn(WorldRef<'_>)) -> c_int {
-    hyperion_panic::enable_quarantine();
-    hyperion_panic::catch(
-        "init",
-        || INIT_PANICKED,
-        || {
-            // Hook installation can panic. Keep it inside the ABI boundary
-            // and avoid recursively wrapping the hook on repeated init.
-            static HOOK: std::sync::Once = std::sync::Once::new();
-            HOOK.call_once(|| {
-                let default = std::panic::take_hook();
-                std::panic::set_hook(Box::new(move |info| {
-                    if let Some(l) = info.location() {
-                        hyperion_panic::note_location(l);
-                    }
-                    default(info);
-                }));
-            });
-            // SAFETY: the caller's contract.
-            install(unsafe { WorldRef::from_ptr(world) });
-            0
-        },
-    )
+    abort_on_unwind(|| {
+        hyperion_panic::enable_quarantine();
+        hyperion_panic::catch(
+            "init",
+            || INIT_PANICKED,
+            || {
+                // Hook installation can panic. Keep it inside the ABI boundary
+                // and avoid recursively wrapping the hook on repeated init.
+                static HOOK: std::sync::Once = std::sync::Once::new();
+                HOOK.call_once(|| {
+                    let default = std::panic::take_hook();
+                    std::panic::set_hook(Box::new(move |info| {
+                        if let Some(l) = info.location() {
+                            hyperion_panic::note_location(l);
+                        }
+                        default(info);
+                    }));
+                });
+                // SAFETY: the host keeps its original world pointer live on this
+                // thread and the higher-ranked install function cannot retain the borrow.
+                install(unsafe { WorldRef::from_ptr(world) });
+                0
+            },
+        )
+    })
 }
 
 /// Body of `den_module_take_panic_<name>`.
 ///
 /// # Safety
-/// `buf` is writable for `cap` bytes.
+/// For nonzero `cap`, `buf` must designate `cap` exclusively writable bytes
+/// in a single live allocation. The bytes may be uninitialized.
 pub unsafe fn take_panic(buf: *mut u8, cap: usize) -> usize {
-    // A zero-capacity caller may pass null. Still consume the pending message and report its full length.
-    if cap == 0 {
-        return hyperion_panic::take(&mut []);
-    }
-    // SAFETY: the caller's contract.
-    hyperion_panic::take(unsafe { core::slice::from_raw_parts_mut(buf, cap) })
+    abort_on_unwind(|| {
+        // Match hyperion_panic's fixed mailbox. Never form a Rust slice over
+        // potentially uninitialized caller storage or touch the unused tail.
+        let mut message = [0u8; 1024];
+        let len = hyperion_panic::take(&mut message);
+        let copied = len.min(cap);
+        if copied != 0 {
+            assert!(!buf.is_null() && copied <= message.len());
+            // SAFETY: the fresh local array cannot overlap the caller's exclusive
+            // buffer. Both have at least copied bytes, with byte alignment.
+            unsafe { core::ptr::copy_nonoverlapping(message.as_ptr(), buf, copied) };
+        }
+        len
+    })
 }
 
 /// Export a module: `harness_native_api::module!("hover", install);` with `fn install(w: WorldRef)` creating its systems.
+/// Each module name must be unique among images linked into the same symbol namespace.
 #[macro_export]
 macro_rules! module {
     ($name:literal, $install:path) => {
@@ -113,18 +146,21 @@ macro_rules! module {
             }, DEN_MODULE_DEPS);
 
         /// # Safety
-        /// The host's module ABI (harness-native-api `module`).
-        #[unsafe(export_name = concat!("den_module_init_", $name))]
+        /// Pass the compatible host's live `World::as_ptr` on its world thread
+        /// outside progress. Keep this image mapped until all hooks and callbacks
+        /// and their destructors are retired.
+        #[unsafe(export_name = concat!("den_module_v2_init_", $name))]
         pub unsafe extern "C" fn den_module_init(world: *mut ::core::ffi::c_void) -> ::core::ffi::c_int {
-            // SAFETY: the host passes its live world, outside `progress`.
+            // SAFETY: the export requires the same world and image lifetime as init.
             unsafe { $crate::module::init(world, $install) }
         }
 
         /// # Safety
-        /// `buf` is writable for `cap` bytes.
+        /// For nonzero capacity, provide exclusive write access to `cap` bytes
+        /// in one live allocation. Null is permitted for zero capacity.
         #[unsafe(export_name = concat!("den_module_take_panic_", $name))]
         pub unsafe extern "C" fn den_module_take_panic(buf: *mut u8, cap: usize) -> usize {
-            // SAFETY: the caller's contract.
+            // SAFETY: the export requires exclusive storage for the forwarded capacity.
             unsafe { $crate::module::take_panic(buf, cap) }
         }
     };

@@ -18,7 +18,7 @@
 //! GPU, so the flight is kept (and its picture never shown) until Metal ends it.
 //!
 //! Completion is polled: each prepare reads the in-flight command buffer's `status` (and its GPU start and end times once
-//! completed), so no completion block crosses threads.
+//! completed). A completion block keeps video mappings alive independently of the element.
 use core::cell::Cell;
 use std::collections::HashMap;
 use core::ptr::NonNull;
@@ -64,8 +64,9 @@ const MAX_LEVEL: u32 = 3;
 const MAX_SIDE: u32 = 2048;
 /// Fragment data up to this many bytes goes by setBytes (Metal's limit for it); more goes in a buffer of its own.
 const INLINE_BYTES: usize = 4096;
-/// The fewest floats of a ShaderFrame: size, pointer and one slot (the prelude declares at least one).
-const MIN_FLOATS: usize = 12;
+/// Cover the entire wire layout even if a spec omits slots: size, pointer, 16 float4 uniforms.
+const MIN_FLOATS: usize = 8 + 16 * 4;
+const TEXTURE_SLOTS: usize = 8;
 /// How often a photo input's file is looked at again for a change.
 const PHOTO_RECHECK: Duration = Duration::from_secs(1);
 
@@ -100,8 +101,6 @@ struct Flight {
     /// The full-resolution data and the input versions it rendered.
     data: Vec<f32>,
     inputs: Vec<u64>,
-    /// The video frames it samples, alive until it finishes (their pixel buffers are not recycled under it).
-    _frames: Vec<Rc<Frame>>,
 }
 
 struct Element {
@@ -172,15 +171,7 @@ fn rgba8(dev: &Dev, w: usize, h: usize, px: &[u8]) -> Result<Tex, String> {
     if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(px.len()) {
         return Err(format!("{} bytes for a {w}x{h} RGBA picture", px.len()));
     }
-    // SAFETY: a plain 2D descriptor of a supported format and a positive size.
-    let d = unsafe {
-        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-            MTLPixelFormat::RGBA8Unorm,
-            w.max(1),
-            h.max(1),
-            false,
-        )
-    };
+    let d = crate::gpu::texture_2d(MTLPixelFormat::RGBA8Unorm, w, h);
     d.setUsage(MTLTextureUsage::ShaderRead);
     let t = dev.newTextureWithDescriptor(&d).ok_or_else(|| format!("Metal made no {w}x{h} texture"))?;
     let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w, height: h, depth: 1 } };
@@ -199,15 +190,7 @@ fn rgba8(dev: &Dev, w: usize, h: usize, px: &[u8]) -> Result<Tex, String> {
 
 /// A picture to render into: `w` by `h`, PIXEL_FORMAT, private to the GPU.
 fn target(dev: &Dev, w: u32, h: u32) -> Option<Tex> {
-    // SAFETY: a plain 2D descriptor of a supported format and a positive size.
-    let d = unsafe {
-        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-            PIXEL_FORMAT,
-            w.max(1) as usize,
-            h.max(1) as usize,
-            false,
-        )
-    };
+    let d = crate::gpu::texture_2d(PIXEL_FORMAT, w as usize, h as usize);
     d.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
     d.setStorageMode(MTLStorageMode::Private);
     dev.newTextureWithDescriptor(&d)
@@ -341,20 +324,28 @@ impl Shaders {
         let built: Built = Arc::default();
         let (out, dev) = (built.clone(), self.dev.clone());
         let handler = RcBlock::new(move |lib: *mut ProtocolObject<dyn MTLLibrary>, err: *mut NSError| {
-            // SAFETY: Metal passes a live library or null, and a live error or null, for the handler's duration; retaining
-            // keeps them.
-            let (lib, err) = unsafe { (Retained::retain(lib), Retained::retain(err)) };
-            let made = match lib {
-                Some(lib) => pipeline(&dev, &lib),
-                None => Err(format!(
-                    "Metal could not build the shader: {}",
-                    err.as_deref().map_or_else(|| "it gave no reason".to_owned(), describe)
-                )),
-            };
-            *out.lock().unwrap_or_else(PoisonError::into_inner) = Some(made);
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                // SAFETY: Metal passes a live library or null, and a live error or null, for the handler's duration; retaining
+                // keeps them.
+                let (lib, err) = unsafe { (Retained::retain(lib), Retained::retain(err)) };
+                let made = match lib {
+                    Some(lib) => pipeline(&dev, &lib),
+                    None => Err(format!(
+                        "Metal could not build the shader: {}",
+                        err.as_deref().map_or_else(|| "it gave no reason".to_owned(), describe)
+                    )),
+                };
+                *out.lock().unwrap_or_else(PoisonError::into_inner) = Some(made);
+            }));
+            if let Err(payload) = result {
+                // A user panic payload can itself panic on drop. The normal build timeout
+                // reports a missing result without further fallible work in this block.
+                core::mem::forget(payload);
+            }
         });
         let opts = MTLCompileOptions::new();
-        // SAFETY: the source and options are live for the call, and Metal copies the block, which outlives the call.
+        // SAFETY: Metal copies this block before returning. It captures an owned thread-safe
+        // device and synchronized output only. Source and options live through submission.
         unsafe {
             self.dev.newLibraryWithSource_options_completionHandler(
                 &NSString::from_str(msl),
@@ -406,6 +397,10 @@ impl Shaders {
 
     /// What `spec`'s texture slots bind now, or why one cannot be.
     fn inputs(&mut self, spec: &ShaderSpec, videos: &Videos) -> Result<Vec<Bound>, String> {
+        // The Shader prelude exposes at most eight texture slots.
+        if spec.textures.len() > TEXTURE_SLOTS {
+            return Err(format!("a shader has {} textures, at most {TEXTURE_SLOTS} are supported", spec.textures.len()));
+        }
         let mut out = Vec::with_capacity(spec.textures.len());
         for input in &spec.textures {
             let b = match input {
@@ -449,7 +444,7 @@ impl Shaders {
         for spec in specs {
             self.step(spec, videos, now, done);
         }
-        // Elements unasked for: polled until their flight ends (it holds video frames), then dropped. Ready pipelines no
+        // Elements unasked for: polled until their flight ends, then dropped. Ready pipelines no
         // element uses go too; a failed one is kept so a shader that faulted the GPU is never sent again.
         for e in self.elements.values_mut() {
             if now.duration_since(e.seen).as_secs_f64() >= FORGET_SECS
@@ -549,7 +544,10 @@ impl Shaders {
         }
         let size = scaled_size(spec.pixels, el.level);
         // A picture to write: not the one shown, and no window frame still in flight samples it.
-        let free = |p: &Picture| p.sampled.get() <= done;
+        // Feedback may have bound the old front just before we harvested a new one.
+        let free = |p: &Picture| {
+            p.sampled.get() <= done && !bound.iter().any(|b| core::ptr::eq(&*b.tex, &*p.tex))
+        };
         let fits = |p: &Picture| (p.tex.width() as u32, p.tex.height() as u32) == (size[0], size[1]);
         let pick = (0..el.pictures.len()).find(|&i| Some(i) != el.front && free(&el.pictures[i]) && fits(&el.pictures[i]));
         let pick = match pick {
@@ -578,7 +576,7 @@ impl Shaders {
             }
         };
         let data = scaled_data(&spec.data, spec.pixels, size);
-        match render(&self.queue, &self.dev, pso, &self.sampler, &el.pictures[pick].tex, &data, &bound) {
+        match render(&self.queue, &self.dev, pso, &self.sampler, &el.pictures[pick].tex, &data, &bound, &self.blank) {
             Ok(cmd) => {
                 el.flight = Some(Flight {
                     cmd,
@@ -587,7 +585,6 @@ impl Shaders {
                     level: el.level,
                     data: spec.data.clone(),
                     inputs: versions,
-                    _frames: bound.into_iter().filter_map(|b| b.frame).collect(),
                 });
             }
             Err(why) => el.status = Status::Failed(why),
@@ -638,7 +635,20 @@ fn render(
     tex: &Tex,
     data: &[f32],
     inputs: &[Bound],
+    blank: &Tex,
 ) -> Result<Cmd, String> {
+    let bytes: &[u8] = bytemuck::cast_slice(data);
+    if data.len() < MIN_FLOATS || bytes.len() > dev.maxBufferLength() {
+        return Err(format!("invalid shader frame size of {} bytes", bytes.len()));
+    }
+    let ptr = NonNull::new(bytes.as_ptr().cast_mut().cast()).ok_or("a shader frame with no data")?;
+    let buffer = if bytes.len() > INLINE_BYTES {
+        // SAFETY: Metal copies the nonempty, initialized f32 slice synchronously within the device limit.
+        let buf = unsafe { dev.newBufferWithBytes_length_options(ptr, bytes.len(), MTLResourceOptions::StorageModeShared) };
+        Some(buf.ok_or_else(|| format!("Metal made no {} byte buffer for the shader's data", bytes.len()))?)
+    } else {
+        None
+    };
     let cmd = queue.commandBuffer().ok_or("Metal gave no command buffer for the shader")?;
     let pass = MTLRenderPassDescriptor::new();
     // SAFETY: attachment 0 always exists.
@@ -649,27 +659,24 @@ fn render(
     att.setStoreAction(MTLStoreAction::Store);
     let enc = cmd.renderCommandEncoderWithDescriptor(&pass).ok_or("Metal gave no render encoder for the shader")?;
     enc.setRenderPipelineState(pso);
-    let bytes: &[u8] = bytemuck::cast_slice(data);
-    let ptr = NonNull::new(bytes.as_ptr().cast_mut().cast()).ok_or("a shader frame with no data")?;
-    // SAFETY: live bytes copied by setBytes (or into a new buffer), bound at the prelude's fixed slots; textures and the
-    // sampler are live (the command buffer retains them until it completes) at the slots the wire's order gives; one
-    // full-screen triangle.
+    // SAFETY: the encoder copies at most INLINE_BYTES live bytes or binds the complete buffer
+    // at aligned offset zero. The command retains all resources. Inputs are bounded to slots
+    // 0..8 and exclude the target. The prelude synthesizes three vertices from vertex IDs.
     unsafe {
-        if bytes.len() <= INLINE_BYTES {
-            enc.setFragmentBytes_length_atIndex(ptr, bytes.len(), FRAME_BUFFER);
+        if let Some(buf) = &buffer {
+            enc.setFragmentBuffer_offset_atIndex(Some(buf), 0, FRAME_BUFFER);
         } else {
-            let buf = dev
-                .newBufferWithBytes_length_options(ptr, bytes.len(), MTLResourceOptions::StorageModeShared)
-                .ok_or_else(|| format!("Metal made no {} byte buffer for the shader's data", bytes.len()))?;
-            enc.setFragmentBuffer_offset_atIndex(Some(&buf), 0, FRAME_BUFFER);
+            enc.setFragmentBytes_length_atIndex(ptr, bytes.len(), FRAME_BUFFER);
         }
         enc.setFragmentSamplerState_atIndex(Some(sampler), SAMPLER);
-        for (i, b) in inputs.iter().enumerate() {
-            enc.setFragmentTexture_atIndex(Some(&b.tex), i);
+        for i in 0..TEXTURE_SLOTS {
+            let input = inputs.get(i).map_or(blank, |b| &b.tex);
+            enc.setFragmentTexture_atIndex(Some(input), i);
         }
         enc.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
     }
     enc.endEncoding();
+    Frame::retain_samples(&cmd, inputs.iter().filter_map(|b| b.frame.as_deref()));
     cmd.commit();
     Ok(cmd)
 }

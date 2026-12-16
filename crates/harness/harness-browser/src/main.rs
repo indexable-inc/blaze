@@ -71,6 +71,21 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use crate::extensions::Lossy;
 
+/// Contain panics from our CEF and Objective-C handler bodies before returning to the caller.
+#[cfg(target_os = "macos")]
+fn callback<T>(fallback: T, f: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(value) => value,
+        Err(payload) => {
+            // Release the payload's resources unless its destructor itself panics.
+            if let Err(second) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(payload))) {
+                core::mem::forget(second);
+            }
+            fallback
+        }
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 fn main() {
     eprintln!("harness-browser: the harness's embedded browser runs on macOS only (crates/harness/README.md)");
@@ -195,30 +210,49 @@ struct Sandbox {
     _ctx: *mut c_void,
 }
 
+#[cfg(target_os = "macos")]
+struct SandboxLibrary(*mut c_void);
+
+#[cfg(target_os = "macos")]
+impl Drop for SandboxLibrary {
+    fn drop(&mut self) {
+        // SAFETY: we own one successful dlopen and no sandbox context escaped on this path.
+        unsafe { libc::dlclose(self.0) };
+    }
+}
+
 /// Initialise the macOS sandbox before the framework loads, with `libcef_sandbox.dylib` beside the framework. libc's
 /// dlopen: bstd has none (a gap in the report).
 #[cfg(target_os = "macos")]
 fn sandbox(exe: &Path, args: &MainArgs) -> Result<Sandbox, MainError> {
     let lib = parent(exe)?.join("../../../Chromium Embedded Framework.framework/Libraries/libcef_sandbox.dylib");
     let Ok(c) = CString::new(lib.as_os_str().as_bytes()) else { return Err(MainError::Nul { lib }) };
-    // SAFETY: dlopen of a path we built; the handle is kept for the process's life (never dlclosed).
+    // SAFETY: c is a live NUL-terminated path and both flags are valid on macOS.
     let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
     if h.is_null() {
-        // SAFETY: dlerror's thread-local message, read at once and copied.
-        let why = unsafe { core::ffi::CStr::from_ptr(libc::dlerror()) }.to_owned();
+        // SAFETY: dlerror takes no arguments. Its non-null thread-local C string is copied immediately.
+        let why = unsafe {
+            let message = libc::dlerror();
+            if message.is_null() { c"dlopen failed without a diagnostic".to_owned() } else { core::ffi::CStr::from_ptr(message).to_owned() }
+        };
         return Err(MainError::SandboxLoad { lib, why });
     }
-    // SAFETY: a symbol of the handle just opened.
-    let sym = unsafe { libc::dlsym(h, c"cef_sandbox_initialize".as_ptr()) };
+    let library = SandboxLibrary(h);
+    // SAFETY: library owns the live handle and the static symbol name is NUL-terminated.
+    let sym = unsafe { libc::dlsym(library.0, c"cef_sandbox_initialize".as_ptr()) };
     if sym.is_null() {
         return Err(MainError::NoSandboxInit { lib });
     }
-    // SAFETY: cef_sandbox.h's `void* cef_sandbox_initialize(int argc, char** argv)`.
-    let init: extern "C" fn(c_int, *mut *mut c_char) -> *mut c_void = unsafe { core::mem::transmute(sym) };
-    let ctx = init(args.argc, args.argv);
+    // SAFETY: cef_sandbox.h specifies this ABI. The library and CEF's argument storage are live through the call.
+    let ctx = unsafe {
+        let init: unsafe extern "C" fn(c_int, *mut *mut c_char) -> *mut c_void = core::mem::transmute(sym);
+        init(args.argc, args.argv)
+    };
     if ctx.is_null() {
         return Err(MainError::SandboxRefused { lib });
     }
+    // A successful sandbox remains installed until process exit, including after CEF unloads.
+    core::mem::forget(library);
     Ok(Sandbox { _ctx: ctx })
 }
 

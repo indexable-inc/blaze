@@ -113,12 +113,14 @@ fn refusal(e: &std::io::Error) -> Option<&str> {
 fn peer_pid(s: &UnixStream) -> Option<i32> {
     use std::os::fd::AsRawFd;
     let mut pid: libc::pid_t = 0;
-    let mut len = core::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-    // SAFETY: getsockopt writes at most `len` bytes into `pid`, which is that size.
+    let size = core::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    let mut len = size;
+    // SAFETY: s keeps the descriptor open. The distinct pid and length slots
+    // are writable for the call, and getsockopt writes at most size bytes to pid.
     let r = unsafe {
         libc::getsockopt(s.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&raw mut pid).cast(), &mut len)
     };
-    (r == 0 && pid > 0).then_some(pid)
+    (r == 0 && len == size && pid > 0).then_some(pid)
 }
 
 /// A fresh connection: the hello and `first` written together, and the daemon's hello read (an error naming both
@@ -284,11 +286,14 @@ pub fn ensure_daemon(config: &crate::config::Config) -> Result<(), String> {
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone().map_err(|e| e.to_string())?)
         .stderr(log);
-    // SAFETY: setsid in the child before exec only; it touches no state of this process.
+    // SAFETY: the child captures nothing and calls only async-signal-safe setsid
+    // and, on failure, reads errno into an allocation-free OS error before exec.
     unsafe {
         use std::os::unix::process::CommandExt;
         cmd.pre_exec(|| {
-            libc::setsid();
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         });
     }

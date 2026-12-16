@@ -20,7 +20,7 @@
 //!
 //! Showing: a panel's layer presents with its transaction, and a panel is ordered in only after its first picture is
 //! drawn, so a window is never seen with nothing or with the overlay it showed last (a reused panel's stale picture).
-use super::HarnessView;
+use super::{HarnessView, callback};
 use crate::app::Float;
 use crate::gpu::{self, Dest};
 use objc2::rc::Retained;
@@ -54,90 +54,91 @@ define_class!(
     #[ivars = OverlayIvars]
     pub struct OverlayView;
 
+    // SAFETY: NSView inherits the complete NSObject protocol implementation.
     unsafe impl NSObjectProtocol for OverlayView {}
 
-    // SAFETY (each forward): the main view is a live HarnessView (it lives as long as the app), and each selector is one it
-    // implements, taking one NSEvent and returning nothing.
+    // SAFETY: these overrides match the NSView and NSResponder event signatures.
+    // The ivar retains the main view for every forwarded event.
     impl OverlayView {
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
-            true
+            callback(|| true)
         }
 
         /// A press on a menu while the app is in the background acts at once, as NSMenu's does.
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
-            true
+            callback(|| true)
         }
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, mouseDown: event] }
+            callback(|| self.ivars().main.mouseDown(event))
         }
 
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, rightMouseDown: event] }
+            callback(|| self.ivars().main.rightMouseDown(event))
         }
 
         #[unsafe(method(otherMouseDown:))]
         fn other_mouse_down(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, otherMouseDown: event] }
+            callback(|| self.ivars().main.otherMouseDown(event))
         }
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, mouseUp: event] }
+            callback(|| self.ivars().main.mouseUp(event))
         }
 
         #[unsafe(method(rightMouseUp:))]
         fn right_mouse_up(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, rightMouseUp: event] }
+            callback(|| self.ivars().main.rightMouseUp(event))
         }
 
         #[unsafe(method(otherMouseUp:))]
         fn other_mouse_up(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, otherMouseUp: event] }
+            callback(|| self.ivars().main.otherMouseUp(event))
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, mouseDragged: event] }
+            callback(|| self.ivars().main.mouseDragged(event))
         }
 
         #[unsafe(method(rightMouseDragged:))]
         fn right_mouse_dragged(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, rightMouseDragged: event] }
+            callback(|| self.ivars().main.rightMouseDragged(event))
         }
 
         #[unsafe(method(otherMouseDragged:))]
         fn other_mouse_dragged(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, otherMouseDragged: event] }
+            callback(|| self.ivars().main.otherMouseDragged(event))
         }
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, mouseMoved: event] }
+            callback(|| self.ivars().main.mouseMoved(event))
         }
 
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, mouseEntered: event] }
+            callback(|| self.ivars().main.mouseEntered(event))
         }
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, mouseExited: event] }
+            callback(|| self.ivars().main.mouseExited(event))
         }
 
         #[unsafe(method(cursorUpdate:))]
         fn cursor_update(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, cursorUpdate: event] }
+            callback(|| self.ivars().main.cursorUpdate(event))
         }
 
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
-            unsafe { msg_send![&*self.ivars().main, scrollWheel: event] }
+            callback(|| self.ivars().main.scrollWheel(event))
         }
     }
 );
@@ -164,6 +165,19 @@ struct Panel {
     shown: bool,
     frame: NSRect,
     pixels: CGSize,
+}
+
+impl Drop for Panel {
+    fn drop(&mut self) {
+        // A parent can retain its child beyond the pool's lifetime, along with
+        // the tracking view and its strong reference to the main view.
+        if let Some(parent) = self.panel.parentWindow() {
+            parent.removeChildWindow(&self.panel);
+        }
+        if self.shown {
+            self.panel.orderOut(None);
+        }
+    }
 }
 
 /// The overlay windows, by the overlay each shows.
@@ -275,9 +289,9 @@ impl Overlays {
         }
         for p in &mut self.panels {
             if p.id == 0 && p.shown {
-                p.shown = false;
                 window.removeChildWindow(&p.panel);
                 p.panel.orderOut(None);
+                p.shown = false;
             }
         }
         let mut spare = 0;
@@ -348,7 +362,8 @@ impl Overlays {
             | NSTrackingAreaOptions::CursorUpdate
             | NSTrackingAreaOptions::ActiveInActiveApp
             | NSTrackingAreaOptions::InVisibleRect;
-        // SAFETY: the view owns the area and outlives it; no user info.
+        // SAFETY: the area is installed only on its owner, which implements all requested
+        // tracking selectors and retains the area while installed. No user info.
         let area = unsafe {
             NSTrackingArea::initWithRect_options_owner_userInfo(NSTrackingArea::alloc(), NSRect::ZERO, options, Some(&view), None)
         };
@@ -403,6 +418,6 @@ pub fn local(view: &NSView, event: &NSEvent) -> NSPoint {
         (Some(from), Some(to)) if !core::ptr::eq(&*from, &*to) => {
             view.convertPoint_fromView(to.convertPointFromScreen(from.convertPointToScreen(at)), None)
         }
-        _ => view.convertPoint_fromView(at, None),
+        (Some(_), Some(_)) | (Some(_), None) | (None, _) => view.convertPoint_fromView(at, None),
     }
 }

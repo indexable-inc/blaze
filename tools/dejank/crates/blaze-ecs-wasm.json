@@ -1,8 +1,8 @@
 {
   "crate": "blaze-ecs-wasm",
   "status": "clean",
-  "wave": 1,
-  "last_pr": 3916,
+  "wave": 2,
+  "last_pr": 3991,
   "fixed": [
     {
       "pr": 3916,
@@ -23,6 +23,16 @@
       "files": [
         "crates/blaze-ecs-wasm/src/lib.rs",
         "crates/blaze-ecs-wasm/src/shaders.rs"
+      ]
+    },
+    {
+      "pr": 3991,
+      "lane": "H121",
+      "severity": "P0",
+      "summary": "Eliminate WasmAlloc Stacked Borrows header-provenance UB, add aligned free-list scan, and replace raw handle reconstruction with owned registry boxes",
+      "mechanism": "Removed per-allocation header pointer backtracking in WasmAlloc in favor of aligned ZST handling, checked arithmetic, and full free-list alignment scanning; replaced raw OwnBox::from_raw_in handle reconstruction with owned registry slots and documented every remaining unsafe site with SAFETY proofs.",
+      "files": [
+        "crates/blaze-ecs-wasm/src/lib.rs"
       ]
     }
   ],
@@ -52,6 +62,7 @@
   "conclusions": [
     "All foreign handles resolve through a generation-checked registry with permanent slot retirement on exhaustion and an atomic reentrancy guard (#3916).",
     "Input buffers require handle ownership, checked bounds, and valid UTF-8; shader projection and indexing guard against OOB and nonfinite arithmetic (#3916).",
-    "Crate retains #![no_std]; zero open P0/P1 issues remain after audit and adversarial diff review (#3916)."
+    "Crate retains #![no_std]; zero open P0/P1 issues remain after audit and adversarial diff review (#3916).",
+    "Miri-grade unsafe audit (H121): eliminated WasmAlloc header-provenance UB and raw handle reconstruction, added aligned free-list reuse, and documented all remaining unsafe C-ABI boundaries with SAFETY proofs (source-only review pending runtime/Miri execution)."
   ]
 }

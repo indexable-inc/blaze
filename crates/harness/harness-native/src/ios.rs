@@ -14,11 +14,11 @@ use crate::app::{App, Chrome, KeyMods, Wheel};
 use crate::gpu::{self, Dest, Pass, Renderer};
 use crate::term::{self, Button, KeyAction};
 use objc2::rc::Retained;
-use objc2::runtime::{AnyClass, AnyObject};
+use objc2::runtime::AnyClass;
 use objc2::{ClassType, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceExtendedSRGB};
-use objc2_foundation::{NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSSet, NSString};
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSSet, NSString, NSValue};
 use objc2_metal::MTLCreateSystemDefaultDevice;
 use objc2_quartz_core::{CADisplayLink, CAMetalLayer};
 use objc2_ui_kit::{
@@ -39,6 +39,7 @@ const KEY_RETURN: u16 = 36;
 const KEY_DELETE: u16 = 51;
 
 struct State {
+    link: Retained<CADisplayLink>,
     app: App,
     renderer: Renderer,
     layer: Retained<CAMetalLayer>,
@@ -49,6 +50,28 @@ struct State {
     touch: Option<(CGPoint, CGPoint, bool)>,
     /// How much of the window's foot the keyboard covers, points.
     keyboard: f64,
+}
+
+impl Drop for State {
+    fn drop(&mut self) {
+        self.link.invalidate();
+        // SAFETY: the main-thread state still retains this observer during unregistration.
+        unsafe { NSNotificationCenter::defaultCenter().removeObserver(&self.view) };
+    }
+}
+
+// The panic hook has run. Abort before reentering damaged state or unwinding
+// through UIKit or dispatch, even if the payload's destructor would panic.
+fn catch_callback<R>(body: impl FnOnce() -> R) -> R {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(value) => value,
+        Err(_payload) => std::process::abort(),
+    }
+}
+
+// Notifications may arrive on the posting thread. Reject them before accessing UIKit or TLS.
+fn callback<R>(body: impl FnOnce() -> R) -> Option<R> {
+    catch_callback(|| MainThreadMarker::new().map(|_| body()))
 }
 
 thread_local! {
@@ -68,124 +91,155 @@ define_class!(
     #[name = "HarnessView"]
     struct HarnessView;
 
+    // SAFETY: UIView inherits NSObjectProtocol and we preserve its implementations.
     unsafe impl NSObjectProtocol for HarnessView {}
 
     impl HarnessView {
         /// The view's layer is the Metal layer the renderer presents into.
+        // SAFETY: UIView.layerClass returns a non-null CALayer subclass.
         #[unsafe(method(layerClass))]
         fn layer_class() -> &'static AnyClass {
-            CAMetalLayer::class()
+            catch_callback(|| CAMetalLayer::class())
         }
 
         /// It takes the keyboard.
+        // SAFETY: UIResponder queries a BOOL with no arguments.
         #[unsafe(method(canBecomeFirstResponder))]
         fn can_become_first_responder(&self) -> bool {
-            true
+            callback(|| true).unwrap_or(false)
         }
 
         /// The display's clock: one frame.
+        // SAFETY: Our display link invokes this void selector with itself.
         #[unsafe(method(step:))]
         fn step(&self, _link: &CADisplayLink) {
-            self.draw_frame();
+            let _ = callback(|| {
+                self.draw_frame();
+            });
         }
 
+        // SAFETY: UIKit passes a live touch set and an optional event for this void selector.
         #[unsafe(method(touchesBegan:withEvent:))]
         fn touches_began(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
-            let Some(p) = self.point(touches) else { return };
-            with(|st| {
-                st.touch = Some((p, p, false));
-                st.app.pointer_move(p.x as f32, p.y as f32, KeyMods::default());
+            let _ = callback(|| {
+                let Some(p) = self.point(touches) else { return };
+                let _ = with(|st| {
+                    st.touch = Some((p, p, false));
+                    st.app.pointer_move(p.x as f32, p.y as f32, KeyMods::default());
+                });
+                // A touch anywhere brings the keyboard's owner back.
+                let _ = self.becomeFirstResponder();
             });
-            // A touch anywhere brings the keyboard's owner back.
-            let _ = self.becomeFirstResponder();
         }
 
+        // SAFETY: UIKit passes a live touch set and an optional event for this void selector.
         #[unsafe(method(touchesMoved:withEvent:))]
         fn touches_moved(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
-            let Some(p) = self.point(touches) else { return };
-            with(|st| {
-                let Some((from, last, scrolling)) = st.touch else { return };
-                let far = (p.x - from.x).hypot(p.y - from.y) > SLOP;
-                if !scrolling && !far {
-                    return;
-                }
-                let phase = if scrolling { CHANGED } else { BEGAN };
-                st.touch = Some((from, p, true));
-                // The content follows the finger: natural scrolling's deltas.
-                let ev = Wheel { dx: (p.x - last.x) as f32, dy: (p.y - last.y) as f32, precise: true, phase, momentum: 0, inverted: true };
-                st.app.scroll_wheel(ev, KeyMods::default());
+            let _ = callback(|| {
+                let Some(p) = self.point(touches) else { return };
+                let _ = with(|st| {
+                    let Some((from, last, scrolling)) = st.touch else { return };
+                    let far = (p.x - from.x).hypot(p.y - from.y) > SLOP;
+                    if !scrolling && !far {
+                        return;
+                    }
+                    let phase = if scrolling { CHANGED } else { BEGAN };
+                    st.touch = Some((from, p, true));
+                    // The content follows the finger: natural scrolling's deltas.
+                    let ev = Wheel { dx: (p.x - last.x) as f32, dy: (p.y - last.y) as f32, precise: true, phase, momentum: 0, inverted: true };
+                    st.app.scroll_wheel(ev, KeyMods::default());
+                });
             });
         }
 
+        // SAFETY: UIKit passes a live touch set and an optional event for this void selector.
         #[unsafe(method(touchesEnded:withEvent:))]
         fn touches_ended(&self, touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
-            let at = self.point(touches);
-            with(|st| {
-                let Some((from, last, scrolling)) = st.touch.take() else { return };
-                let p = at.unwrap_or(last);
-                let m = KeyMods::default();
-                if scrolling {
-                    st.app.scroll_wheel(Wheel { dx: 0.0, dy: 0.0, precise: true, phase: ENDED, momentum: 0, inverted: true }, m);
-                } else {
-                    // A tap: a click where it began.
-                    st.app.pointer_down(from.x as f32, from.y as f32, Button::Left, 1, m);
-                    st.app.pointer_up(p.x as f32, p.y as f32, Button::Left, m);
-                }
+            let _ = callback(|| {
+                let at = self.point(touches);
+                let _ = with(|st| {
+                    let Some((from, last, scrolling)) = st.touch.take() else { return };
+                    let p = at.unwrap_or(last);
+                    let m = KeyMods::default();
+                    if scrolling {
+                        st.app.scroll_wheel(Wheel { dx: 0.0, dy: 0.0, precise: true, phase: ENDED, momentum: 0, inverted: true }, m);
+                    } else {
+                        // A tap: a click where it began.
+                        st.app.pointer_down(from.x as f32, from.y as f32, Button::Left, 1, m);
+                        st.app.pointer_up(p.x as f32, p.y as f32, Button::Left, m);
+                    }
+                });
             });
         }
 
+        // SAFETY: UIKit passes a live touch set and an optional event for this void selector.
         #[unsafe(method(touchesCancelled:withEvent:))]
         fn touches_cancelled(&self, _touches: &NSSet<UITouch>, _event: Option<&UIEvent>) {
-            with(|st| {
-                if let Some((_, _, true)) = st.touch.take() {
-                    st.app.scroll_wheel(Wheel { dx: 0.0, dy: 0.0, precise: true, phase: ENDED, momentum: 0, inverted: true }, KeyMods::default());
-                }
+            let _ = callback(|| {
+                let _ = with(|st| {
+                    if let Some((_, _, true)) = st.touch.take() {
+                        st.app.scroll_wheel(Wheel { dx: 0.0, dy: 0.0, precise: true, phase: ENDED, momentum: 0, inverted: true }, KeyMods::default());
+                    }
+                });
             });
         }
 
         /// The keyboard came, went or changed size: the view ends where it begins.
+        // SAFETY: The center supplies a live notification to this void selector.
         #[unsafe(method(keyboardChanged:))]
         fn keyboard_changed(&self, note: &NSNotification) {
-            // SAFETY: the notification's user info holds the keyboard's end frame as an NSValue of a CGRect, in screen points.
-            let end: Option<CGRect> = unsafe {
-                let info: Option<Retained<AnyObject>> = msg_send![note, userInfo];
+            let _ = callback(|| {
+                let Some(info) = note.userInfo() else { return };
                 let key = NSString::from_str("UIKeyboardFrameEndUserInfoKey");
-                let value: Option<Retained<AnyObject>> = info.and_then(|i| msg_send![&*i, objectForKey: &*key]);
-                value.map(|v| msg_send![&*v, CGRectValue])
-            };
-            let Some(end) = end else { return };
-            with(|st| {
-                let all = st.window.bounds();
-                st.keyboard = (all.size.height - end.origin.y).clamp(0.0, all.size.height);
-                fit(st);
-                st.app.poke();
+                let Some(value) = info.objectForKey(&key) else { return };
+                let Some(value) = value.downcast_ref::<NSValue>() else { return };
+                if !value.contains_encoding::<CGRect>() {
+                    return;
+                }
+                // SAFETY: UIKit adds CGRectValue to NSValue and the stored encoding matches CGRect.
+                let end: CGRect = unsafe { msg_send![value, CGRectValue] };
+                let _ = with(|st| {
+                    let all = st.window.bounds();
+                    st.keyboard = (all.size.height - end.origin.y).clamp(0.0, all.size.height);
+                    fit(st);
+                    st.app.poke();
+                });
             });
         }
     }
 
+    // SAFETY: All text trait methods are optional.
     unsafe impl UITextInputTraits for HarnessView {}
 
+    // SAFETY: The three required text methods below use UIKit signatures on the main thread.
     unsafe impl UIKeyInput for HarnessView {
+        // SAFETY: UIKeyInput expects a BOOL with no arguments.
         #[unsafe(method(hasText))]
         fn has_text(&self) -> bool {
-            true
+            callback(|| true).unwrap_or(false)
         }
 
+        // SAFETY: UIKeyInput supplies a non-null string for this void selector.
         #[unsafe(method(insertText:))]
         fn insert_text(&self, text: &NSString) {
-            let text = text.to_string();
-            with(|st| {
-                if text == "\n" {
-                    st.app.key(&key(KEY_RETURN, "\r"));
-                } else {
-                    st.app.commit_text(&text);
-                }
+            let _ = callback(|| {
+                let text = text.to_string();
+                let _ = with(|st| {
+                    if text == "\n" {
+                        st.app.key(&key(KEY_RETURN, "\r"));
+                    } else {
+                        st.app.commit_text(&text);
+                    }
+                });
             });
         }
 
+        // SAFETY: UIKeyInput expects no arguments or return value.
         #[unsafe(method(deleteBackward))]
         fn delete_backward(&self) {
-            with(|st| st.app.key(&key(KEY_DELETE, "")));
+            let _ = callback(|| {
+                let _ = with(|st| st.app.key(&key(KEY_DELETE, "")));
+            });
         }
     }
 );
@@ -221,7 +275,7 @@ impl HarnessView {
         let bounds = self.bounds();
         let scale = self.contentScaleFactor();
         let now = objc2_quartz_core::CACurrentMediaTime();
-        with(|st| {
+        let _ = with(|st| {
             // The safe area moves with the device's turn: the view follows it.
             fit(st);
             let (w, h) = (bounds.size.width as f32, bounds.size.height as f32);
@@ -265,22 +319,27 @@ define_class!(
     #[name = "HarnessSceneDelegate"]
     struct SceneDelegate;
 
+    // SAFETY: UIResponder inherits NSObjectProtocol unchanged.
     unsafe impl NSObjectProtocol for SceneDelegate {}
 
+    // SAFETY: The connection callback matches UISceneDelegate and runs on the main thread.
     unsafe impl UISceneDelegate for SceneDelegate {
         /// The app's one scene connected: its window, the view, the app, and the display's clock.
+        // SAFETY: UISceneDelegate supplies a scene, session and connection options for this void selector.
         #[unsafe(method(scene:willConnectToSession:options:))]
         fn will_connect(&self, scene: &UIScene, _session: &UISceneSession, _options: &UISceneConnectionOptions) {
-            let mtm = self.mtm();
-            // SAFETY: the app's scenes are window scenes (Info.plist's manifest names no other role).
-            let scene: &UIWindowScene = unsafe { &*core::ptr::from_ref(scene).cast() };
-            if let Err(e) = start(mtm, scene) {
-                eprintln!("harness-native: {e}");
-                std::process::exit(1);
-            }
+            let _ = callback(|| {
+                let mtm = self.mtm();
+                let Some(scene) = scene.downcast_ref::<UIWindowScene>() else { return };
+                if let Err(e) = start(mtm, scene) {
+                    eprintln!("harness-native: {e}");
+                    std::process::exit(1);
+                }
+            });
         }
     }
 
+    // SAFETY: The scene delegate conforms to UISceneDelegate and all extra methods are optional.
     unsafe impl UIWindowSceneDelegate for SceneDelegate {}
 );
 
@@ -291,8 +350,10 @@ define_class!(
     #[name = "HarnessAppDelegate"]
     struct AppDelegate;
 
+    // SAFETY: UIResponder inherits NSObjectProtocol unchanged.
     unsafe impl NSObjectProtocol for AppDelegate {}
 
+    // SAFETY: UIApplicationDelegate adds only optional methods to this main-thread responder.
     unsafe impl UIApplicationDelegate for AppDelegate {}
 );
 
@@ -301,14 +362,14 @@ fn start(mtm: MainThreadMarker, scene: &UIWindowScene) -> Result<(), String> {
     let window = UIWindow::initWithWindowScene(UIWindow::alloc(mtm), scene);
     let bounds = window.bounds();
     // SAFETY: UIView's designated initialiser, on a fresh allocation of its subclass.
-    let view: Retained<HarnessView> = unsafe { msg_send![HarnessView::alloc(mtm), initWithFrame: bounds] };
+    let view: Option<Retained<HarnessView>> = unsafe { msg_send![HarnessView::alloc(mtm), initWithFrame: bounds] };
+    let view = view.ok_or("HarnessView initialization returned nil")?;
     let alloc = LAUNCH
         .with(|l| l.borrow().as_ref().map(|g| g.alloc))
         .ok_or_else(|| "harness-native: the scene connected without main's grants (ios::run hands them over)".to_owned())?;
     let renderer = Renderer::compiled(MTLCreateSystemDefaultDevice().ok_or("no Metal device")?, alloc)
         .map_err(|e| format!("{}", blaze_text::Shown(&e)))?;
-    // SAFETY: the view's layer is a CAMetalLayer (`layerClass`).
-    let layer: Retained<CAMetalLayer> = unsafe { Retained::cast_unchecked(view.layer()) };
+    let layer = view.layer().downcast::<CAMetalLayer>().map_err(|_| "HarnessView needs a CAMetalLayer")?;
     layer.setDevice(Some(&**renderer.device()));
     layer.setPixelFormat(gpu::PIXEL_FORMAT);
     layer.setMaximumDrawableCount(3);
@@ -326,7 +387,7 @@ fn start(mtm: MainThreadMarker, scene: &UIWindowScene) -> Result<(), String> {
 
     let wake: crate::app::Wake = Arc::new(|| {
         dispatch2::DispatchQueue::main().exec_async(|| {
-            with(|st| st.app.poke());
+            let _ = callback(|| with(|st| st.app.poke()));
         });
     });
     let grants = LAUNCH
@@ -342,17 +403,18 @@ fn start(mtm: MainThreadMarker, scene: &UIWindowScene) -> Result<(), String> {
     if let Err(e) = app.start_sound() {
         eprintln!("harness-native: sound: {e}");
     }
-    // SAFETY: the view lives as long as the app; `step:` takes the link and returns nothing.
+    // SAFETY: step: accepts a CADisplayLink and returns void. State owns both before scheduling.
     let link = unsafe { CADisplayLink::displayLinkWithTarget_selector(&view, sel!(step:)) };
-    // SAFETY: the main run loop, common modes.
-    unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
-    // SAFETY: the view observes for as long as the app runs; the selector takes the notification.
+    let state = State { link, app, renderer, layer, window, view, last: None, touch: None, keyboard: 0.0 };
+    // SAFETY: both the main loop and its common modes constant live throughout registration.
+    unsafe { state.link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+    let name = NSString::from_str("UIKeyboardWillChangeFrameNotification");
+    // SAFETY: keyboardChanged: accepts a notification and returns void. State unregisters before releasing the view.
     unsafe {
-        let name = NSString::from_str("UIKeyboardWillChangeFrameNotification");
-        NSNotificationCenter::defaultCenter().addObserver_selector_name_object(&view, sel!(keyboardChanged:), Some(&name), None);
+        NSNotificationCenter::defaultCenter().addObserver_selector_name_object(&state.view, sel!(keyboardChanged:), Some(&name), None);
     }
-    let _ = view.becomeFirstResponder();
-    STATE.with(|s| *s.borrow_mut() = Some(State { app, renderer, layer, window, view, last: None, touch: None, keyboard: 0.0 }));
+    let _ = state.view.becomeFirstResponder();
+    STATE.with(|s| *s.borrow_mut() = Some(state));
     Ok(())
 }
 

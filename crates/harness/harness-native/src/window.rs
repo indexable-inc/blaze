@@ -52,6 +52,8 @@ struct State {
     renderer: Renderer,
     layer: Retained<CAMetalLayer>,
     link: Retained<CAMetalDisplayLink>,
+    bench_timer: Option<Retained<objc2_foundation::NSTimer>>,
+    view: Retained<HarnessView>,
     window: Retained<NSWindow>,
     last: Option<f64>,
     /// The view's size in points and its backing scale at the last frame drawn (what a step out of sight lays out for).
@@ -81,6 +83,28 @@ struct State {
     framelog: Option<framelog::FrameLog>,
 }
 
+impl Drop for State {
+    fn drop(&mut self) {
+        self.link.setDelegate(None);
+        self.link.invalidate();
+        if let Some(timer) = &self.bench_timer {
+            timer.invalidate();
+        }
+        // SAFETY: remove the exact live observer while its strong reference is still held.
+        // Clear any shared panel target before the view hierarchy is released.
+        unsafe {
+            objc2_foundation::NSNotificationCenter::defaultCenter().removeObserver(&self.view);
+            objc2_app_kit::NSWorkspace::sharedWorkspace().notificationCenter().removeObserver(&self.view);
+            let mtm = self.view.mtm();
+            if NSColorPanel::sharedColorPanelExists(mtm) {
+                let panel = NSColorPanel::sharedColorPanel(mtm);
+                panel.setAction(None);
+                panel.setTarget(None);
+            }
+        }
+    }
+}
+
 /// Tuck the window away for chat `sid`: it is ordered out and the chat's item floats until a press on it (or the Dock
 /// icon) brings the window back ([`untuck`]).
 fn tuck(st: &mut State, sid: u64) {
@@ -88,20 +112,26 @@ fn tuck(st: &mut State, sid: u64) {
     if let Some(old) = st.mini.take() {
         old.close();
     }
-    let block = block2::RcBlock::new(move |_: core::ptr::NonNull<objc2_foundation::NSTimer>| {
+    let block = block2::RcBlock::new(move |_: core::ptr::NonNull<objc2_foundation::NSTimer>| callback(|| {
         let now = objc2_quartz_core::CACurrentMediaTime();
         with(|st| {
             let Some(m) = st.mini.as_mut() else { return };
             let (face, running) = st.app.tucked(m.sid);
             m.step(now, face, running);
         });
-    });
+    }));
     // SAFETY: the block runs on the main thread (a main-run-loop timer) and touches only main-thread state.
     let timer = unsafe { objc2_foundation::NSTimer::timerWithTimeInterval_repeats_block(1.0 / 12.0, true, &block) };
-    // SAFETY: the main run loop, common modes.
+    st.mini = Some(mini::Mini::show(mtm, &st.window, sid, timer.clone(), objc2_quartz_core::CACurrentMediaTime()));
+    // SAFETY: install on the main run loop only once the mini owns the timer.
     unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
-    st.mini = Some(mini::Mini::show(mtm, &st.window, sid, timer, objc2_quartz_core::CACurrentMediaTime()));
     st.window.orderOut(None);
+}
+
+/// Explicit user requests must bring the window forward even while another app is active.
+#[expect(deprecated, reason = "activate() is cooperative and can leave the requested window behind another app")]
+fn activate_foreground(mtm: MainThreadMarker) {
+    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
 }
 
 /// Bring a tucked-away window back, on the chat it was tucked for. Nothing when it is not tucked.
@@ -119,8 +149,7 @@ fn untuck() {
     });
     if back == Some(true) {
         // The person pressed the item (or the Dock icon): the app comes to the front with its window.
-        #[allow(deprecated)]
-        NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+        activate_foreground(mtm);
     }
 }
 
@@ -144,6 +173,22 @@ struct Launch {
     select: Option<u64>,
 }
 
+/// All AppKit entry points share this boundary, including block and dispatch trampolines.
+fn try_callback<R>(f: impl FnOnce() -> R) -> Option<R> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        MainThreadMarker::new()?;
+        Some(f())
+    })) {
+        Ok(value) => value,
+        // The panic hook has run. Never reenter partial state or unwind a payload destructor into AppKit.
+        Err(_payload) => std::process::abort(),
+    }
+}
+
+fn callback<R: Default>(f: impl FnOnce() -> R) -> R {
+    try_callback(f).unwrap_or_default()
+}
+
 fn composing() -> bool {
     with(|st| st.app.marked().is_some()).unwrap_or(false)
 }
@@ -159,14 +204,22 @@ fn text_of(obj: &AnyObject) -> String {
     }
 }
 
+fn file_url_type() -> &'static NSString {
+    // SAFETY: AppKit exports this immutable pasteboard type for process lifetime.
+    unsafe { NSPasteboardTypeFileURL }
+}
+
+fn string_type() -> &'static NSString {
+    // SAFETY: AppKit exports this immutable pasteboard type for process lifetime.
+    unsafe { NSPasteboardTypeString }
+}
+
 /// The paths of the files a drag carries (den-native window.rs).
 fn dragged_paths(pb: &NSPasteboard) -> Vec<String> {
     let items = pb.pasteboardItems().map(|items| items.to_vec()).unwrap_or_default();
-    // SAFETY: NSPasteboardTypeFileURL is a valid static pasteboard type.
-    let file = unsafe { NSPasteboardTypeFileURL };
     items
         .iter()
-        .filter_map(|it| it.stringForType(file).and_then(|u| objc2_foundation::NSURL::URLWithString(&u)))
+        .filter_map(|it| it.stringForType(file_url_type()).and_then(|u| objc2_foundation::NSURL::URLWithString(&u)))
         .filter(|u| u.isFileURL())
         .filter_map(|u| u.path())
         .map(|s| s.to_string())
@@ -205,7 +258,7 @@ const UNSEEN_STEP: core::time::Duration = core::time::Duration::from_millis(100)
 
 fn step_unseen_soon() {
     let when = dispatch2::DispatchTime::try_from(UNSEEN_STEP).expect("a short delay");
-    let _ = DispatchQueue::main().after(when, step_unseen);
+    let _ = DispatchQueue::main().after(when, || callback(step_unseen));
 }
 
 /// One step of the app with nothing drawn, out of sight: it takes the daemon's messages as a frame would. Then asleep
@@ -253,7 +306,7 @@ fn wake_from_any_thread() -> Arc<dyn Fn() + Send + Sync> {
             return;
         }
         // Only unpause: the frame drains the message and draws on if it changed anything (`daemon`), else sleeps again.
-        DispatchQueue::main().exec_async(move || {
+        DispatchQueue::main().exec_async(move || callback(|| {
             with(|st| {
                 if let Some(log) = st.framelog.as_mut() {
                     log.wake(
@@ -265,7 +318,7 @@ fn wake_from_any_thread() -> Arc<dyn Fn() + Send + Sync> {
                 }
                 st.link.setPaused(false);
             });
-        });
+        }));
     })
 }
 
@@ -279,7 +332,7 @@ fn arm_kip_nap(secs: f64) {
     let Ok(when) = dispatch2::DispatchTime::try_from(core::time::Duration::from_secs_f64(secs.clamp(0.05, 60.0))) else {
         return;
     };
-    let _ = DispatchQueue::main().after(when, move || {
+    let _ = DispatchQueue::main().after(when, move || callback(|| {
         if FRAMES_DRAWN.load(Ordering::SeqCst) != at {
             return;
         }
@@ -287,7 +340,7 @@ fn arm_kip_nap(secs: f64) {
             st.app.kip_woke(secs);
             st.link.setPaused(false);
         });
-    });
+    }));
 }
 
 /// The app went idle with a finished row lingering in the tree: wake in `secs`, when its linger is out and it folds
@@ -297,7 +350,7 @@ fn arm_linger(secs: f64) {
     let Ok(when) = dispatch2::DispatchTime::try_from(core::time::Duration::from_secs_f64(secs.clamp(0.02, 60.0))) else {
         return;
     };
-    let _ = DispatchQueue::main().after(when, move || {
+    let _ = DispatchQueue::main().after(when, move || callback(|| {
         if FRAMES_DRAWN.load(Ordering::SeqCst) != at {
             return;
         }
@@ -305,7 +358,7 @@ fn arm_linger(secs: f64) {
             st.app.linger_woke();
             st.link.setPaused(false);
         });
-    });
+    }));
 }
 
 /// The headroom of the screen `view`'s window is on (SDR when it is on none). Public NSScreen API: CoreDisplay's private
@@ -330,7 +383,7 @@ const HEADROOM_WATCH: core::time::Duration = core::time::Duration::from_millis(5
 fn arm_headroom_watch() {
     let at = FRAMES_DRAWN.load(Ordering::SeqCst);
     let when = dispatch2::DispatchTime::try_from(HEADROOM_WATCH).expect("a short delay");
-    let _ = DispatchQueue::main().after(when, move || {
+    let _ = DispatchQueue::main().after(when, move || callback(|| {
         if FRAMES_DRAWN.load(Ordering::SeqCst) != at {
             return;
         }
@@ -349,27 +402,27 @@ fn arm_headroom_watch() {
             Some(false) => arm_headroom_watch(),
             None => {}
         }
-    });
+    }));
 }
 
 /// F3's overlay is shown and the app idle: wake once in its tick (about 4 Hz), no sooner.
 fn arm_stats_tick() {
     let when = dispatch2::DispatchTime::try_from(crate::app::STATS_TICK).expect("a short delay");
-    let _ = DispatchQueue::main().after(when, || {
+    let _ = DispatchQueue::main().after(when, || callback(|| {
         with(|st| {
             st.app.stats_wake();
             st.link.setPaused(false);
         });
-    });
+    }));
 }
 
 /// Hover help owns one short deadline while the view is idle. A generation makes a late callback inert.
 fn arm_tooltip(generation: u64, secs: f64) {
     let when = dispatch2::DispatchTime::try_from(core::time::Duration::from_secs_f64(secs))
         .expect("hover help's bounded dwell");
-    let _ = DispatchQueue::main().after(when, move || {
+    let _ = DispatchQueue::main().after(when, move || callback(|| {
         if with(|st| st.app.tooltip_woke(generation)).unwrap_or(false) { wake(); }
-    });
+    }));
 }
 
 fn mods_of(flags: NSEventModifierFlags) -> KeyMods {
@@ -388,294 +441,357 @@ define_class!(
     #[name = "HarnessView"]
     struct HarnessView;
 
+    // SAFETY: NSView inherits the full NSObject protocol implementation.
     unsafe impl NSObjectProtocol for HarnessView {}
 
     impl HarnessView {
         #[unsafe(method(isFlipped))]
         fn is_flipped(&self) -> bool {
-            true
+            callback(|| {
+                true
+            })
         }
 
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
-            true
+            callback(|| {
+                true
+            })
         }
 
         #[unsafe(method(acceptsFirstMouse:))]
         fn accepts_first_mouse(&self, _event: Option<&NSEvent>) -> bool {
-            true
+            callback(|| {
+                true
+            })
         }
 
         #[unsafe(method(setFrameSize:))]
         fn set_frame_size(&self, size: NSSize) {
-            // SAFETY: forwarding the same selector to the superclass with its own argument.
-            let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
-            self.sync_size();
+            callback(|| {
+                // SAFETY: forwarding the same selector to the superclass with its own argument.
+                let _: () = unsafe { msg_send![super(self), setFrameSize: size] };
+                self.sync_size();
+            })
         }
 
         #[unsafe(method(viewDidChangeBackingProperties))]
         fn did_change_backing(&self) {
-            self.sync_size();
+            callback(|| {
+                self.sync_size();
+            })
         }
 
         /// Light or dark: the scene's fills pick their half, the sidebar's vibrancy follows on its own.
         #[unsafe(method(viewDidChangeEffectiveAppearance))]
         fn did_change_appearance(&self) {
-            let dark = is_dark(self);
-            with(|st| {
-                st.app.dark = dark;
-                st.app.poke();
-                st.link.setPaused(false);
-            });
+            callback(|| {
+                let dark = is_dark(self);
+                with(|st| {
+                    st.app.dark = dark;
+                    st.app.poke();
+                    st.link.setPaused(false);
+                });
+            })
         }
 
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
-            with(|st| st.app.dismiss_tooltip());
-            let m = mods_of(event.modifierFlags());
-            let was = composing();
-            // Control, Option (as Meta), Command and the function keys go straight to the encoder; typing goes
-            // through the input method (dead keys, IMEs), which calls back into NSTextInputClient below.
-            if !was && (m.ctrl || m.alt || m.cmd || term::is_function_key(event.keyCode())) {
-                self.send_key(event, None, if event.isARepeat() { KeyAction::Repeat } else { KeyAction::Press });
-            } else {
-                IME_KEY.with(|k| *k.borrow_mut() = Some((event.retain(), was)));
-                self.interpretKeyEvents(&NSArray::from_slice(&[event]));
-                // No text and no preedit came of it (return, tab, backspace, escape): the key itself, unless the
-                // input method was composing and so owned it.
-                if let Some((ev, was)) = IME_KEY.with(|k| k.borrow_mut().take())
-                    && !was
-                    && !composing()
-                {
-                    self.send_key(&ev, None, if ev.isARepeat() { KeyAction::Repeat } else { KeyAction::Press });
+            callback(|| {
+                with(|st| st.app.dismiss_tooltip());
+                let m = mods_of(event.modifierFlags());
+                let was = composing();
+                // Control, Option (as Meta), Command and the function keys go straight to the encoder; typing goes
+                // through the input method (dead keys, IMEs), which calls back into NSTextInputClient below.
+                if !was && (m.ctrl || m.alt || m.cmd || term::is_function_key(event.keyCode())) {
+                    self.send_key(event, None, if event.isARepeat() { KeyAction::Repeat } else { KeyAction::Press });
+                } else {
+                    IME_KEY.with(|k| *k.borrow_mut() = Some((event.retain(), was)));
+                    self.interpretKeyEvents(&NSArray::from_slice(&[event]));
+                    // No text and no preedit came of it (return, tab, backspace, escape): the key itself, unless the
+                    // input method was composing and so owned it.
+                    if let Some((ev, false)) = IME_KEY.with(|k| k.borrow_mut().take()) {
+                        if !composing() {
+                            self.send_key(&ev, None, if ev.isARepeat() { KeyAction::Repeat } else { KeyAction::Press });
+                        }
+                    }
                 }
-            }
-            wake();
+                wake();
+            })
         }
 
         #[unsafe(method(keyUp:))]
         fn key_up(&self, event: &NSEvent) {
-            if !composing() {
-                self.send_key(event, None, KeyAction::Release);
-            }
+            callback(|| {
+                if !composing() {
+                    self.send_key(event, None, KeyAction::Release);
+                }
+            })
         }
 
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
-            if with(|st| st.app.dismiss_tooltip()).unwrap_or(false) { wake(); }
-            let m = mods_of(event.modifierFlags());
-            // A Command key: the bindings (scene/20-keys.flecs) first, then AppKit's menu.
-            let out = if m.cmd {
-                let unshifted = event.charactersByApplyingModifiers(NSEventModifierFlags::empty()).and_then(|s| s.to_string().chars().next());
-                with(|st| st.app.shortcut(event.keyCode(), unshifted, m)).unwrap_or(Outcome::None)
-            } else {
-                Outcome::None
-            };
-            match out {
-                Outcome::Done => {
+            callback(|| {
+                if with(|st| st.app.dismiss_tooltip()).unwrap_or(false) { wake(); }
+                let m = mods_of(event.modifierFlags());
+                // A Command key: the bindings (scene/20-keys.flecs) first, then AppKit's menu.
+                let out = if m.cmd {
+                    let unshifted = event.charactersByApplyingModifiers(NSEventModifierFlags::empty()).and_then(|s| s.to_string().chars().next());
+                    with(|st| st.app.shortcut(event.keyCode(), unshifted, m)).unwrap_or(Outcome::None)
+                } else {
+                    Outcome::None
+                };
+                let handled = match out {
+                    Outcome::Done => true,
+                    Outcome::Selector(sel) => send_selector(self.mtm(), &sel),
+                    Outcome::None => false,
+                };
+                if handled {
                     wake();
-                    true
+                    return true;
                 }
-                Outcome::Selector(sel) => {
-                    send_selector(self.mtm(), &sel);
-                    wake();
-                    true
-                }
-                Outcome::None => {
-                    // SAFETY: forwarding the same selector to the superclass with its own argument.
-                    let handled: objc2::runtime::Bool = unsafe { msg_send![super(self), performKeyEquivalent: event] };
-                    handled.as_bool()
-                }
-            }
+                // SAFETY: forwarding the same selector to the superclass with its own argument.
+                let result: objc2::runtime::Bool = unsafe { msg_send![super(self), performKeyEquivalent: event] };
+                result.as_bool()
+            })
         }
 
         /// A menu bar item made from an action (its tag the action's entity).
         #[unsafe(method(runAction:))]
-        fn run_action(&self, sender: &NSMenuItem) {
-            let id = sender.tag() as u64;
-            if let Some(Outcome::Selector(sel)) = with(|st| st.app.run_action(id, None)) {
-                send_selector(self.mtm(), &sel);
-            }
-            wake();
+        fn run_action(&self, sender: Option<&AnyObject>) {
+            callback(|| {
+                let Some(sender) = sender.and_then(|s| s.downcast_ref::<NSMenuItem>()) else { return };
+                let id = sender.tag() as u64;
+                if let Some(Outcome::Selector(sel)) = with(|st| st.app.run_action(id, None)) {
+                    if !send_selector(self.mtm(), &sel) {
+                        eprintln!("harness-native: unhandled menu action {sel:?}");
+                    }
+                }
+                wake();
+            })
         }
 
         // Files carried in from Finder (den-native window.rs): a generated DropZone under them lights, and takes them when
         // they are let go (genui/dropzone.rs).
         #[unsafe(method(draggingEntered:))]
         fn dragging_entered(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            self.files_over(info)
+            try_callback(|| {
+                self.files_over(info)
+            }).unwrap_or_else(|| NSDragOperation::None)
         }
 
         #[unsafe(method(draggingUpdated:))]
         fn dragging_updated(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> NSDragOperation {
-            self.files_over(info)
+            try_callback(|| {
+                self.files_over(info)
+            }).unwrap_or_else(|| NSDragOperation::None)
         }
 
         #[unsafe(method(draggingExited:))]
         fn dragging_exited(&self, _info: Option<&ProtocolObject<dyn NSDraggingInfo>>) {
-            with(|st| st.app.genui_files_over(None));
-            wake();
+            callback(|| {
+                with(|st| st.app.genui_files_over(None));
+                wake();
+            })
         }
 
         #[unsafe(method(performDragOperation:))]
         fn perform_drag_operation(&self, info: &ProtocolObject<dyn NSDraggingInfo>) -> bool {
-            let p = self.convertPoint_fromView(info.draggingLocation(), None);
-            let paths = dragged_paths(&info.draggingPasteboard());
-            let took = with(|st| st.app.genui_files_dropped(p.x as f32, p.y as f32, &paths)).unwrap_or(false);
-            wake();
-            took
+            callback(|| {
+                let p = self.convertPoint_fromView(info.draggingLocation(), None);
+                let paths = dragged_paths(&info.draggingPasteboard());
+                let took = with(|st| st.app.genui_files_dropped(p.x as f32, p.y as f32, &paths)).unwrap_or(false);
+                wake();
+                took
+            })
         }
 
         /// The system colour panel's colour changed (a ColorPicker's well opened it, genui/color.rs): its colour in sRGB
         /// goes to the picker.
         #[unsafe(method(genuiColorChanged:))]
         fn genui_color_changed(&self, _sender: Option<&AnyObject>) {
-            let panel = NSColorPanel::sharedColorPanel(self.mtm());
-            let Some(c) = panel.color().colorUsingColorSpace(&NSColorSpace::sRGBColorSpace()) else {
-                eprintln!("harness-native: the colour panel's colour has no sRGB form");
-                return;
-            };
-            let rgb = [c.redComponent(), c.greenComponent(), c.blueComponent()];
-            with(|st| st.app.genui_color_panel(rgb));
-            wake();
+            callback(|| {
+                let panel = NSColorPanel::sharedColorPanel(self.mtm());
+                let Some(c) = panel.color().colorUsingColorSpace(&NSColorSpace::sRGBColorSpace()) else {
+                    eprintln!("harness-native: the colour panel's colour has no sRGB form");
+                    return;
+                };
+                let rgb = [c.redComponent(), c.greenComponent(), c.blueComponent()];
+                with(|st| st.app.genui_color_panel(rgb));
+                wake();
+            })
         }
 
         #[unsafe(method(mouseDown:))]
         fn mouse_down(&self, event: &NSEvent) {
-            self.pointer_down(event, Button::Left);
+            callback(|| {
+                self.pointer_down(event, Button::Left);
+            })
         }
 
         #[unsafe(method(rightMouseDown:))]
         fn right_mouse_down(&self, event: &NSEvent) {
-            self.pointer_down(event, Button::Right);
+            callback(|| {
+                self.pointer_down(event, Button::Right);
+            })
         }
 
         #[unsafe(method(otherMouseDown:))]
         fn other_mouse_down(&self, event: &NSEvent) {
-            self.pointer_down(event, Button::Middle);
+            callback(|| {
+                self.pointer_down(event, Button::Middle);
+            })
         }
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, event: &NSEvent) {
-            self.pointer_up(event, Button::Left);
+            callback(|| {
+                self.pointer_up(event, Button::Left);
+            })
         }
 
         #[unsafe(method(rightMouseUp:))]
         fn right_mouse_up(&self, event: &NSEvent) {
-            self.pointer_up(event, Button::Right);
+            callback(|| {
+                self.pointer_up(event, Button::Right);
+            })
         }
 
         #[unsafe(method(otherMouseUp:))]
         fn other_mouse_up(&self, event: &NSEvent) {
-            self.pointer_up(event, Button::Middle);
+            callback(|| {
+                self.pointer_up(event, Button::Middle);
+            })
         }
 
         #[unsafe(method(mouseDragged:))]
         fn mouse_dragged(&self, event: &NSEvent) {
-            self.pointer_move(event);
+            callback(|| {
+                self.pointer_move(event);
+            })
         }
 
         #[unsafe(method(rightMouseDragged:))]
         fn right_mouse_dragged(&self, event: &NSEvent) {
-            self.pointer_move(event);
+            callback(|| {
+                self.pointer_move(event);
+            })
         }
 
         #[unsafe(method(otherMouseDragged:))]
         fn other_mouse_dragged(&self, event: &NSEvent) {
-            self.pointer_move(event);
+            callback(|| {
+                self.pointer_move(event);
+            })
         }
 
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
-            with(|st| st.inside = true);
-            self.pointer_move(event);
+            callback(|| {
+                with(|st| st.inside = true);
+                self.pointer_move(event);
+            })
         }
 
         #[unsafe(method(mouseEntered:))]
         fn mouse_entered(&self, event: &NSEvent) {
-            with(|st| st.inside = true);
-            self.pointer_move(event);
+            callback(|| {
+                with(|st| st.inside = true);
+                self.pointer_move(event);
+            })
         }
 
         #[unsafe(method(mouseExited:))]
         fn mouse_exited(&self, _event: &NSEvent) {
-            with(|st| st.inside = false);
-            // A drag that leaves the view goes on (mouseDragged keeps coming): the pointer is where those put it.
-            if NSEvent::pressedMouseButtons() != 0 {
-                return;
-            }
-            // From the view into an interactive overlay's window or back: still over the app. Passive hover help
-            // cannot hold the pointer outside its source window (overlay.rs excludes it).
-            if with(|st| st.overlays.holds(&st.window, NSEvent::mouseLocation())).unwrap_or(false) {
-                with(|st| st.inside = true);
-                return;
-            }
-            with(|st| st.app.pointer_move(-1.0e4, -1.0e4, KeyMods::default()));
-            wake();
+            callback(|| {
+                with(|st| st.inside = false);
+                // A drag that leaves the view goes on (mouseDragged keeps coming): the pointer is where those put it.
+                if NSEvent::pressedMouseButtons() != 0 {
+                    return;
+                }
+                // From the view into an interactive overlay's window or back: still over the app. Passive hover help
+                // cannot hold the pointer outside its source window (overlay.rs excludes it).
+                if with(|st| st.overlays.holds(&st.window, NSEvent::mouseLocation())).unwrap_or(false) {
+                    with(|st| st.inside = true);
+                    return;
+                }
+                with(|st| st.app.pointer_move(-1.0e4, -1.0e4, KeyMods::default()));
+                wake();
+            })
         }
 
         /// AppKit asks for the pointer's shape (the pointer came into the view, the window became key, a live resize
         /// ended): set the one last resolved now, and move the app's pointer here so the next frame resolves it afresh.
         #[unsafe(method(cursorUpdate:))]
         fn cursor_update(&self, event: &NSEvent) {
-            with(|st| {
-                st.inside = true;
-                st.cursor = None;
-            });
-            self.pointer_move(event);
-            with(|st| apply_cursor(st));
+            callback(|| {
+                with(|st| {
+                    st.inside = true;
+                    st.cursor = None;
+                });
+                self.pointer_move(event);
+                with(|st| apply_cursor(st));
+            })
         }
 
         /// Shift (or another modifier) went down or up with no pointer event: Shift over a terminal whose program reports
         /// the mouse selects instead, so the pointer's shape may change.
         #[unsafe(method(flagsChanged:))]
         fn flags_changed(&self, event: &NSEvent) {
-            with(|st| st.app.dismiss_tooltip());
-            let m = mods_of(event.modifierFlags());
-            with(|st| st.app.set_mods(m));
-            wake();
+            callback(|| {
+                with(|st| st.app.dismiss_tooltip());
+                let m = mods_of(event.modifierFlags());
+                with(|st| st.app.set_mods(m));
+                wake();
+            })
         }
 
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
-            // AppKit sends wheel events to the window under the pointer even when it is not key, but the tracking area
-            // (ActiveInKeyWindow) sends no moves then, so the app's pointer is stale and the wheel would go to the wrong
-            // place or nowhere. Take the pointer from the wheel event itself first.
-            with(|st| st.inside = true);
-            self.pointer_move(event);
-            let ev = crate::app::Wheel {
-                dx: event.scrollingDeltaX() as f32,
-                dy: event.scrollingDeltaY() as f32,
-                precise: event.hasPreciseScrollingDeltas(),
-                phase: event.phase().0 as usize,
-                momentum: event.momentumPhase().0 as usize,
-                inverted: event.isDirectionInvertedFromDevice(),
-            };
-            let m = mods_of(event.modifierFlags());
-            // A swipe over the chat's effort pulses at each stop it steps (chat/pick.rs): play them with the event.
-            let pulses = with(|st| {
-                st.app.dismiss_tooltip();
-                st.app.scroll_wheel(ev, m);
-                st.app.take_haptics()
-            });
-            play(&pulses.unwrap_or_default());
-            wake();
+            callback(|| {
+                // AppKit sends wheel events to the window under the pointer even when it is not key, but the tracking area
+                // (ActiveInKeyWindow) sends no moves then, so the app's pointer is stale and the wheel would go to the wrong
+                // place or nowhere. Take the pointer from the wheel event itself first.
+                with(|st| st.inside = true);
+                self.pointer_move(event);
+                let ev = crate::app::Wheel {
+                    dx: event.scrollingDeltaX() as f32,
+                    dy: event.scrollingDeltaY() as f32,
+                    precise: event.hasPreciseScrollingDeltas(),
+                    phase: event.phase().0 as usize,
+                    momentum: event.momentumPhase().0 as usize,
+                    inverted: event.isDirectionInvertedFromDevice(),
+                };
+                let m = mods_of(event.modifierFlags());
+                // A swipe over the chat's effort pulses at each stop it steps (chat/pick.rs): play them with the event.
+                let pulses = with(|st| {
+                    st.app.dismiss_tooltip();
+                    st.app.scroll_wheel(ev, m);
+                    st.app.take_haptics()
+                });
+                play(&pulses.unwrap_or_default());
+                wake();
+            })
         }
 
         #[unsafe(method(copy:))]
         fn copy(&self, _sender: Option<&AnyObject>) {
-            if let Some(text) = with(|st| st.app.copy()).flatten() {
-                pasteboard_put(&text);
-            }
-            wake();
+            callback(|| {
+                if let Some(text) = with(|st| st.app.copy()).flatten() {
+                    pasteboard_put(&text);
+                }
+                wake();
+            })
         }
 
         #[unsafe(method(cut:))]
         fn cut(&self, _sender: Option<&AnyObject>) {
-            if let Some(text) = with(|st| st.app.cut()).flatten() {
-                pasteboard_put(&text);
-            }
-            wake();
+            callback(|| {
+                if let Some(text) = with(|st| st.app.cut()).flatten() {
+                    pasteboard_put(&text);
+                }
+                wake();
+            })
         }
 
         /// Files on the pasteboard (a Finder copy, which carries their names as a string too) paste as their paths (a
@@ -683,191 +799,242 @@ define_class!(
         /// Copy Image) is saved and attached to a chat's message, or its path pasted elsewhere.
         #[unsafe(method(paste:))]
         fn paste(&self, _sender: Option<&AnyObject>) {
-            let pb = NSPasteboard::generalPasteboard();
-            let paths = pasteboard_paths(&pb);
-            if paths.is_empty() {
-                // SAFETY: NSPasteboardTypeString is a valid static pasteboard type.
-                let text = pb.stringForType(unsafe { NSPasteboardTypeString }).map(|s| s.to_string());
-                if let Some(text) = text {
-                    with(|st| st.app.paste(&text));
-                } else {
-                    let pngs = pasteboard_pngs(&pb);
-                    if !pngs.is_empty() {
-                        with(|st| st.app.paste_pictures(&pngs));
+            callback(|| {
+                let pb = NSPasteboard::generalPasteboard();
+                let paths = pasteboard_paths(&pb);
+                if paths.is_empty() {
+                    let text = pb.stringForType(string_type()).map(|s| s.to_string());
+                    if let Some(text) = text {
+                        with(|st| st.app.paste(&text));
+                    } else {
+                        let pngs = pasteboard_pngs(&pb);
+                        if !pngs.is_empty() {
+                            with(|st| st.app.paste_pictures(&pngs));
+                        }
                     }
+                } else {
+                    with(|st| st.app.paste_paths(&paths));
                 }
-            } else {
-                with(|st| st.app.paste_paths(&paths));
-            }
-            wake();
+                wake();
+            })
         }
 
         #[unsafe(method(windowDidBecomeKey:))]
         fn did_become_key(&self, _note: &NSNotification) {
-            with(|st| {
-                st.app.focused = true;
-                st.app.poke();
-            });
-            wake();
+            callback(|| {
+                with(|st| {
+                    st.app.focused = true;
+                    st.app.poke();
+                });
+                wake();
+            })
         }
 
         /// The window resized or went in or out of fullscreen: AppKit has laid the title bar out again.
         #[unsafe(method(windowChromeChanged:))]
         fn chrome_changed(&self, _note: &NSNotification) {
-            self.sync_chrome();
+            callback(|| {
+                self.sync_chrome();
+            })
         }
 
         /// The system's display options changed (Accessibility, Display): Reduce Motion may have gone on or off.
         #[unsafe(method(motionChanged:))]
         fn motion_changed(&self, _note: &NSNotification) {
-            let on = reduce_motion();
-            with(|st| {
-                st.app.set_reduce_motion(on);
-                st.link.setPaused(false);
-            });
+            callback(|| {
+                let on = reduce_motion();
+                with(|st| {
+                    st.app.set_reduce_motion(on);
+                    st.link.setPaused(false);
+                });
+            })
         }
 
         /// The window moved to another screen, or a screen changed: the next frame reads its headroom (`screen_headroom`).
         #[unsafe(method(screenChanged:))]
         fn screen_changed(&self, _note: &NSNotification) {
-            let headroom = screen_headroom(self);
-            with(|st| {
-                if headroom != st.app.headroom {
-                    st.app.headroom = headroom;
-                    st.app.poke();
-                    st.link.setPaused(false);
-                }
-            });
+            callback(|| {
+                let headroom = screen_headroom(self);
+                with(|st| {
+                    if headroom != st.app.headroom {
+                        st.app.headroom = headroom;
+                        st.app.poke();
+                        st.link.setPaused(false);
+                    }
+                });
+            })
         }
 
         /// The window came into sight or went out of it ([`UNSEEN`]).
         #[unsafe(method(windowOcclusionChanged:))]
         fn occlusion_changed(&self, _note: &NSNotification) {
-            let Some(visible) = with(|st| {
-                st.window.occlusionState().contains(objc2_app_kit::NSWindowOcclusionState::Visible)
-            }) else {
-                return;
-            };
-            if visible == !UNSEEN.load(Ordering::SeqCst) {
-                return;
-            }
-            if visible {
-                UNSEEN.store(false, Ordering::SeqCst);
-                with(|st| st.app.poke());
-                wake();
-            } else {
-                UNSEEN.store(true, Ordering::SeqCst);
-                ASLEEP.store(false, Ordering::SeqCst);
-                step_unseen();
-            }
+            callback(|| {
+                let Some(visible) = with(|st| {
+                    st.window.occlusionState().contains(objc2_app_kit::NSWindowOcclusionState::Visible)
+                }) else {
+                    return;
+                };
+                if visible == !UNSEEN.load(Ordering::SeqCst) {
+                    return;
+                }
+                if visible {
+                    UNSEEN.store(false, Ordering::SeqCst);
+                    with(|st| st.app.poke());
+                    wake();
+                } else {
+                    UNSEEN.store(true, Ordering::SeqCst);
+                    ASLEEP.store(false, Ordering::SeqCst);
+                    step_unseen();
+                }
+            })
         }
 
         #[unsafe(method(windowDidResignKey:))]
         fn did_resign_key(&self, _note: &NSNotification) {
-            with(|st| {
-                // The tracking area sleeps until the window is key again (its cursorUpdate: then gives the pointer back).
-                st.inside = false;
-                st.cursor = None;
-                st.app.focused = false;
-                // Another app or window took the keyboard: open menus and popovers close, as NSMenu and NSPopover do.
-                st.app.close_floats();
-                st.app.poke();
-            });
-            wake();
+            callback(|| {
+                with(|st| {
+                    // The tracking area sleeps until the window is key again (its cursorUpdate: then gives the pointer back).
+                    st.inside = false;
+                    st.cursor = None;
+                    st.app.focused = false;
+                    // Another app or window took the keyboard: open menus and popovers close, as NSMenu and NSPopover do.
+                    st.app.close_floats();
+                    st.app.poke();
+                });
+                wake();
+            })
         }
 
         /// The window moved (to another screen, or across one): the room the overlays are kept in moves with it.
         #[unsafe(method(windowMoved:))]
         fn window_moved(&self, _note: &NSNotification) {
-            let changed = with(|st| {
-                let Some(room) = overlay::screen_room(&st.window, self) else { return false };
-                st.app.set_screen(room);
-                true
-            });
-            if changed == Some(true) {
-                wake();
-            }
+            callback(|| {
+                let changed = with(|st| {
+                    let Some(room) = overlay::screen_room(&st.window, self) else { return false };
+                    st.app.set_screen(room);
+                    true
+                });
+                if changed == Some(true) {
+                    wake();
+                }
+            })
         }
     }
 
     // The input method's client: preedit (marked) text, committed text (IMEs, dead keys, the emoji picker, dictation)
     // and where the candidate window goes. The terminal has no text storage to offer, so ranges are the preedit's.
+    // SAFETY: signatures follow NSTextInputClient, optional out slots are initialized before use.
     unsafe impl NSTextInputClient for HarnessView {
         #[unsafe(method(insertText:replacementRange:))]
         fn insert_text(&self, string: &AnyObject, _replacement: NSRange) {
-            let text = text_of(string);
-            match IME_KEY.with(|k| k.borrow_mut().take()) {
-                // A plain keystroke that typed its own text: encode it as that key (the kitty protocol may want it).
-                Some((ev, false)) if !composing() => self.send_key(&ev, Some(&text), if ev.isARepeat() { KeyAction::Repeat } else { KeyAction::Press }),
-                _ => {
-                    with(|st| st.app.commit_text(&text));
+            callback(|| {
+                let text = text_of(string);
+                match IME_KEY.with(|k| k.borrow_mut().take()) {
+                    // A plain keystroke that typed its own text: encode it as that key (the kitty protocol may want it).
+                    Some((ev, false)) if !composing() => self.send_key(&ev, Some(&text), if ev.isARepeat() { KeyAction::Repeat } else { KeyAction::Press }),
+                    Some(_) | None => {
+                        with(|st| st.app.commit_text(&text));
+                    }
                 }
-            }
-            wake();
+                wake();
+            })
         }
 
         #[unsafe(method(doCommandBySelector:))]
         fn do_command(&self, _selector: objc2::runtime::Sel) {
-            // Left for keyDown: the key event itself is encoded once interpretKeyEvents returns.
+            callback(|| {
+                // Left for keyDown: the key event itself is encoded once interpretKeyEvents returns.
+            })
         }
 
         #[unsafe(method(setMarkedText:selectedRange:replacementRange:))]
         fn set_marked_text(&self, string: &AnyObject, _selected: NSRange, _replacement: NSRange) {
-            IME_KEY.with(|k| k.borrow_mut().take());
-            let text = text_of(string);
-            with(|st| st.app.set_marked(Some(text)));
-            wake();
+            callback(|| {
+                IME_KEY.with(|k| k.borrow_mut().take());
+                let text = text_of(string);
+                with(|st| st.app.set_marked(Some(text)));
+                wake();
+            })
         }
 
         #[unsafe(method(unmarkText))]
         fn unmark_text(&self) {
-            with(|st| st.app.set_marked(None));
-            wake();
+            callback(|| {
+                with(|st| st.app.set_marked(None));
+                wake();
+            })
         }
 
         #[unsafe(method(selectedRange))]
         fn selected_range(&self) -> NSRange {
-            not_found()
+            try_callback(|| {
+                not_found()
+            }).unwrap_or_else(not_found)
         }
 
         #[unsafe(method(markedRange))]
         fn marked_range(&self) -> NSRange {
-            with(|st| st.app.marked().map(|m| NSRange::new(0, m.encode_utf16().count()))).flatten().unwrap_or_else(not_found)
+            try_callback(|| {
+                with(|st| st.app.marked().map(|m| NSRange::new(0, m.encode_utf16().count()))).flatten().unwrap_or_else(not_found)
+            }).unwrap_or_else(not_found)
         }
 
         #[unsafe(method(hasMarkedText))]
         fn has_marked_text(&self) -> bool {
-            composing()
+            callback(|| {
+                composing()
+            })
         }
 
         #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
-        fn attributed_substring(&self, _range: NSRange, _actual: NSRangePointer) -> Option<Retained<NSAttributedString>> {
-            None
+        // SAFETY: NSTextInputClient requires a writable NSRange or null for actualRange.
+        unsafe fn attributed_substring(&self, _range: NSRange, actual: NSRangePointer) -> Option<Retained<NSAttributedString>> {
+            callback(|| {
+                if !actual.is_null() {
+                    // SAFETY: the protocol provides one writable out slot, possibly uninitialized.
+                    unsafe { actual.write(not_found()) };
+                }
+                None
+            })
         }
 
         #[unsafe(method_id(validAttributesForMarkedText))]
         fn valid_attributes(&self) -> Retained<NSArray<NSAttributedStringKey>> {
-            NSArray::new()
+            try_callback(|| {
+                NSArray::new()
+            }).unwrap_or_else(|| std::process::abort())
         }
 
         #[unsafe(method(firstRectForCharacterRange:actualRange:))]
-        fn first_rect(&self, _range: NSRange, _actual: NSRangePointer) -> NSRect {
-            let [x, y, w, h] = with(|st| st.app.caret_rect()).flatten().unwrap_or_default();
-            let local = NSRect::new(NSPoint::new(f64::from(x), f64::from(y)), NSSize::new(f64::from(w), f64::from(h)));
-            let in_window = self.convertRect_toView(local, None);
-            self.window().map_or(NSRect::ZERO, |w| w.convertRectToScreen(in_window))
+        // SAFETY: NSTextInputClient requires a writable NSRange or null for actualRange.
+        unsafe fn first_rect(&self, range: NSRange, actual: NSRangePointer) -> NSRect {
+            try_callback(|| {
+                if !actual.is_null() {
+                    // SAFETY: the protocol provides one writable out slot, possibly uninitialized.
+                    unsafe { actual.write(NSRange::new(range.location, 0)) };
+                }
+                let [x, y, w, h] = with(|st| st.app.caret_rect()).flatten().unwrap_or_default();
+                let local = NSRect::new(NSPoint::new(f64::from(x), f64::from(y)), NSSize::new(f64::from(w), f64::from(h)));
+                let in_window = self.convertRect_toView(local, None);
+                self.window().map_or(NSRect::ZERO, |w| w.convertRectToScreen(in_window))
+            }).unwrap_or_else(|| NSRect::ZERO)
         }
 
         #[unsafe(method(characterIndexForPoint:))]
         fn character_index(&self, _point: NSPoint) -> NSUInteger {
-            NSNotFound as NSUInteger
+            try_callback(|| {
+                NSNotFound as NSUInteger
+            }).unwrap_or_else(|| NSNotFound as NSUInteger)
         }
     }
 
+    // SAFETY: delegate updates borrow the drawable only on the registered main run loop.
     unsafe impl CAMetalDisplayLinkDelegate for HarnessView {
         #[unsafe(method(metalDisplayLink:needsUpdate:))]
         fn needs_update(&self, _link: &CAMetalDisplayLink, update: &CAMetalDisplayLinkUpdate) {
-            self.frame(update);
+            callback(|| {
+                self.frame(update);
+            })
         }
     }
 );
@@ -932,7 +1099,11 @@ impl HarnessView {
         };
         // A Command key that reached keyDown (no key equivalent took it) can still be bound to a selector (`copy:`).
         if let Some(crate::app::Outcome::Selector(sel)) = with(|st| st.app.key(&k)) {
-            send_selector(self.mtm(), &sel);
+            if !send_selector(self.mtm(), &sel) {
+                // SAFETY: App::key only dispatches selectors for presses and repeats.
+                // Forward the original NSEvent to NSView's keyDown: implementation.
+                let _: () = unsafe { msg_send![super(self), keyDown: event] };
+            }
         }
         wake();
     }
@@ -1008,7 +1179,7 @@ impl HarnessView {
         let menu = with(|st| {
             (st.app.keys_gen() != st.menu_gen).then(|| {
                 st.menu_gen = st.app.keys_gen();
-                st.app.menu()
+                binding_menu(&st.app)
             })
         })
         .flatten();
@@ -1141,11 +1312,11 @@ impl HarnessView {
 /// display link, while the link is unpaused (as the link would call). For measuring frame pacing where no display link
 /// calls (a locked screen, an occluded window): the timer is a run-loop source like the link, so whatever keeps the main
 /// thread busy delays it the same way.
-fn bench_clock(view: &Retained<HarnessView>, hz: f64) {
+fn bench_clock(view: &Retained<HarnessView>, hz: f64) -> Retained<objc2_foundation::NSTimer> {
     let view = view.clone();
     let tex: RefCell<Option<gpu::Tex>> = RefCell::new(None);
     let last = core::cell::Cell::new(0.0f64);
-    let block = block2::RcBlock::new(move |_: core::ptr::NonNull<objc2_foundation::NSTimer>| {
+    let block = block2::RcBlock::new(move |_: core::ptr::NonNull<objc2_foundation::NSTimer>| callback(|| {
         let Some((paused, texture)) = with(|st| {
             let size = st.layer.drawableSize();
             let (w, h) = (size.width.max(1.0) as usize, size.height.max(1.0) as usize);
@@ -1172,13 +1343,11 @@ fn bench_clock(view: &Retained<HarnessView>, hz: f64) {
         let now = objc2_quartz_core::CACurrentMediaTime();
         last.set(now);
         view.frame_into(Dest::Texture(texture), now, now + 1.0 / hz, now + 2.0 / hz);
-    });
+    }));
     // SAFETY: the block runs on the main thread (a main-run-loop timer) and touches only main-thread state.
-    let timer = unsafe {
+    unsafe {
         objc2_foundation::NSTimer::timerWithTimeInterval_repeats_block(1.0 / hz, true, &block)
-    };
-    // SAFETY: the main run loop, common modes.
-    unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes) };
+    }
 }
 
 /// `HARNESS_NATIVE_FRAMELOG=<path>`: one line a display-link callback (media-time seconds: entered, target, target
@@ -1300,9 +1469,13 @@ fn reduce_motion() -> bool {
     objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
 }
 
+fn appearance_names() -> (&'static NSString, &'static NSString) {
+    // SAFETY: AppKit exports both immutable appearance names for process lifetime.
+    unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) }
+}
+
 fn is_dark(view: &NSView) -> bool {
-    // SAFETY: the appearance names are valid static strings.
-    let (aqua, dark) = unsafe { (NSAppearanceNameAqua, NSAppearanceNameDarkAqua) };
+    let (aqua, dark) = appearance_names();
     view.effectiveAppearance()
         .bestMatchFromAppearancesWithNames(&NSArray::from_slice(&[aqua, dark]))
         .is_some_and(|n| &*n == dark)
@@ -1323,10 +1496,9 @@ fn set_lights(window: &NSWindow, alpha: f32) {
 /// `HARNESS_NATIVE_APPEARANCE=light|dark`: this app's appearance (NSApp.appearance), not the system's; for captures.
 fn force_appearance(app: &NSApplication, config: &crate::config::Config) {
     let name = match config.get(crate::config::Var::Appearance) {
-        // SAFETY: the appearance names are valid static strings.
-        Some("light") => unsafe { NSAppearanceNameAqua },
-        Some("dark") => unsafe { NSAppearanceNameDarkAqua },
-        _ => return,
+        Some("light") => appearance_names().0,
+        Some("dark") => appearance_names().1,
+        Some(_) | None => return,
     };
     app.setAppearance(NSAppearance::appearanceNamed(name).as_deref());
 }
@@ -1373,13 +1545,13 @@ fn chrome_test(_window: &NSWindow) {
     fn later(secs: f64, f: fn(&NSWindow)) {
         let when = dispatch2::DispatchTime::try_from(core::time::Duration::from_secs_f64(secs))
             .expect("a short delay");
-        let _ = DispatchQueue::main().after(when, move || {
+        let _ = DispatchQueue::main().after(when, move || callback(|| {
             let w = with(|st| (st.window.clone(), st.app.config().is_set(crate::config::Var::ChromeLog)));
             if let Some((w, log)) = w {
                 f(&w);
                 eprintln!("harness-native: chrome test step at {secs}s: {:?}", chrome(&w, log));
             }
-        });
+        }));
     }
     later(2.0, |w| {
         let mut f = w.frame();
@@ -1410,7 +1582,7 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
     let material = match config.get(Var::Material) {
         Some("sidebar") => NSVisualEffectMaterial::Sidebar,
         Some("hud") => NSVisualEffectMaterial::HUDWindow,
-        _ => NSVisualEffectMaterial::UnderWindowBackground,
+        Some(_) | None => NSVisualEffectMaterial::UnderWindowBackground,
     };
     let vibrancy_active = config.is(Var::Vibrancy, "active");
     let frame = config
@@ -1418,7 +1590,7 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
         .and_then(|v| v.split(',').map(|p| p.trim().parse::<f64>().ok()).collect::<Option<Vec<_>>>())
         .and_then(|v| <[f64; 4]>::try_from(v).ok());
     let chrome_test_on = config.is_set(Var::ChromeTest);
-    let bench = config.parsed::<f64>(Var::BenchHz).filter(|hz| *hz > 0.0);
+    let bench = config.parsed::<f64>(Var::BenchHz).filter(|hz| hz.is_finite() && *hz >= 1.0);
     let rect = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(INITIAL.0, INITIAL.1));
     let style = NSWindowStyleMask::Titled
         | NSWindowStyleMask::Closable
@@ -1489,20 +1661,12 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
     };
     view.addTrackingArea(&area);
     // Finder files dragged over the window, for a generated DropZone (genui/dropzone.rs).
-    // SAFETY: NSPasteboardTypeFileURL is a valid static pasteboard type.
-    view.registerForDraggedTypes(&NSArray::from_slice(&[unsafe { NSPasteboardTypeFileURL }]));
+    view.registerForDraggedTypes(&NSArray::from_slice(&[file_url_type()]));
 
     let link = CAMetalDisplayLink::initWithMetalLayer(CAMetalDisplayLink::alloc(), &layer);
     link.setDelegate(Some(ProtocolObject::from_ref(&*view)));
     link.setPreferredFrameRateRange(LIVE);
     link.setPreferredFrameLatency(1.0);
-    if let Some(hz) = bench {
-        bench_clock(&view, hz);
-    } else {
-        // SAFETY: the main run loop and the common modes (frames keep coming during live resize and tracking).
-        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
-    }
-
     let mut app = App::new(wake_from_any_thread(), grants)?;
     app.set_gpu_clock(renderer.gpu_clock());
     app.set_media(renderer.media());
@@ -1521,7 +1685,7 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
     // The menu bar, from the keys' actions and bindings (rebuilt in `frame` when they are loaded again).
     NSApplication::sharedApplication(mtm).setMainMenu(Some(&main_menu(
         mtm,
-        &app.menu(),
+        &binding_menu(&app),
         Some(&*view),
     )));
     let menu_gen = app.keys_gen();
@@ -1532,7 +1696,9 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
             app,
             renderer,
             layer,
-            link,
+            link: link.clone(),
+            bench_timer: None,
+            view: view.clone(),
             window: window.clone(),
             last: None,
             points: (1.0, 1.0),
@@ -1550,6 +1716,17 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
             framelog,
         })
     });
+    // Publish the owner before scheduling callbacks, after all fallible setup.
+    if let Some(hz) = bench {
+        with(|st| {
+            let timer = st.bench_timer.insert(bench_clock(&view, hz));
+            // SAFETY: State owns and invalidates the timer on this same main run loop.
+            unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(timer, NSRunLoopCommonModes) };
+        });
+    } else {
+        // SAFETY: State retains the main-thread delegate and invalidates the link before release.
+        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+    }
     // The sidebar's material behind the whole window (Finder's, Zed's): the main card covers it with an opaque plate,
     // and the sidebar's ground (`tone_sidebar`, scene/00-tokens.flecs) is a tint over it, so what is behind the window
     // shows blurred through the sidebar only. It follows the window's appearance, as the scene's fills do (`is_dark`).
@@ -1573,8 +1750,8 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
         st.app.set_reduce_motion(reduce_motion());
     });
     // Reduce Motion going on or off is posted on the workspace's own notification centre.
-    // SAFETY: the view outlives the workspace's notifications (it lives until the app quits); the selector takes one
-    // NSNotification, and the name is a valid static string.
+    // SAFETY: State owns the observer through deregistration. The selector accepts
+    // one notification and the workspace exports the immutable notification name.
     unsafe {
         objc2_app_kit::NSWorkspace::sharedWorkspace().notificationCenter().addObserver_selector_name_object(
             &view,
@@ -1585,8 +1762,8 @@ fn make_window(mtm: MainThreadMarker, launch: Launch) -> Result<(), String> {
     }
     // The view hears the window's key changes (focus for the cursor).
     let center = objc2_foundation::NSNotificationCenter::defaultCenter();
-    // SAFETY: the view outlives the window's notifications (both live until the app quits); the selectors take one
-    // NSNotification.
+    // SAFETY: State retains the view and window through deregistration. These
+    // AppKit notification names are static and all selectors take one notification.
     unsafe {
         center.addObserver_selector_name_object(
             &view,
@@ -1668,45 +1845,55 @@ define_class!(
     #[ivars = AppDelegateIvars]
     struct AppDelegate;
 
+    // SAFETY: NSObject provides every required method.
     unsafe impl NSObjectProtocol for AppDelegate {}
 
+    // SAFETY: AppKit passes borrowed notifications and application references on the main thread.
     unsafe impl NSApplicationDelegate for AppDelegate {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _note: &NSNotification) {
-            let mtm = self.mtm();
-            let Some(launch) = self.ivars().launch.borrow_mut().take() else {
-                eprintln!("harness-native: AppKit finished launching twice; the window was made the first time");
-                std::process::exit(1);
-            };
-            let activate = !no_activate(&launch.grants.config);
-            if let Err(e) = make_window(mtm, launch) {
-                eprintln!("harness-native: {e}");
-                std::process::exit(1);
-            }
-            if activate {
-                NSApplication::sharedApplication(mtm).activate();
-            }
+            try_callback(|| {
+                let mtm = self.mtm();
+                let Some(launch) = self.ivars().launch.borrow_mut().take() else {
+                    eprintln!("harness-native: AppKit finished launching twice; the window was made the first time");
+                    std::process::exit(1);
+                };
+                let activate = !no_activate(&launch.grants.config);
+                if let Err(e) = make_window(mtm, launch) {
+                    eprintln!("harness-native: {e}");
+                    std::process::exit(1);
+                }
+                if activate {
+                    NSApplication::sharedApplication(mtm).activate();
+                }
+            }).unwrap_or_else(|| std::process::exit(1))
         }
 
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _note: &NSNotification) {
-            // What was typed since the last pause is kept too.
-            with(|st| {
-                st.app.flush_drafts();
-                single::release(st.app.config().harness_home());
-            });
+            callback(|| {
+                // What was typed since the last pause is kept too.
+                with(|st| {
+                    st.app.flush_drafts();
+                    single::release(st.app.config().harness_home());
+                });
+            })
         }
 
         /// The Dock icon pressed: a tucked-away window comes back.
         #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
         fn handle_reopen(&self, _app: &NSApplication, _visible: bool) -> bool {
-            untuck();
-            true
+            callback(|| {
+                untuck();
+                true
+            })
         }
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn terminate_after_last_window(&self, _app: &NSApplication) -> bool {
-            true
+            callback(|| {
+                true
+            })
         }
     }
 );
@@ -1730,7 +1917,7 @@ fn item(
     action: objc2::runtime::Sel,
     key: &str,
 ) -> Retained<NSMenuItem> {
-    // SAFETY: a fresh item with a valid selector; the target is the responder chain.
+    // SAFETY: main_menu supplies only runAction: or sel_of actions, each void with one sender.
     unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
             NSMenuItem::alloc(mtm),
@@ -1756,6 +1943,21 @@ fn submenu(
     holder
 }
 
+/// Validate each loaded generation at the AppKit boundary, including keyboard-only actions.
+fn binding_menu(app: &App) -> Vec<(String, Vec<MenuLine>)> {
+    if let Some(actions) = app.world.world_ref().try_lookup("act") {
+        actions.each_child(|action| {
+            if let Some(selector) = action.try_cloned::<&crate::keys::Selector>() {
+                let name = selector.sel.as_str();
+                if sel_of(name).is_none() {
+                    eprintln!("harness-native: act.{}: unsupported AppKit action {name:?}", action.name());
+                }
+            }
+        });
+    }
+    app.menu()
+}
+
 /// The menu bar from the keys' menus (`App::menu`): each action an item, its key equivalent its binding's; an item with
 /// a selector sends it up the responder chain, the others run their action through `target`'s `runAction:`.
 fn main_menu(
@@ -1767,10 +1969,16 @@ fn main_menu(
     for (title, lines) in bars {
         let mut items = Vec::new();
         for l in lines {
+            let sel = match l.selector.as_deref() {
+                None => sel!(runAction:),
+                Some(name) => {
+                    let Some(action) = sel_of(name) else { continue };
+                    action
+                }
+            };
             if l.sep && !items.is_empty() {
                 items.push(NSMenuItem::separatorItem(mtm));
             }
-            let sel = l.selector.as_deref().map_or(sel!(runAction:), sel_of);
             let (key, mask) =
                 l.key.as_ref().map_or((String::new(), NSEventModifierFlags::empty()), |(k, m)| {
                     let mut f = NSEventModifierFlags::empty();
@@ -1790,8 +1998,8 @@ fn main_menu(
             it.setKeyEquivalentModifierMask(mask);
             if l.selector.is_none() {
                 it.setTag(l.action as isize);
-                // SAFETY: the view outlives the menu bar (both live until the app quits); the item holds it weakly.
                 if let Some(t) = target {
+                    // SAFETY: the item holds a weak target implementing runAction: with one sender.
                     unsafe { it.setTarget(Some(t)) };
                 }
             }
@@ -1806,8 +2014,7 @@ fn main_menu(
 fn pasteboard_put(text: &str) {
     let pb = NSPasteboard::generalPasteboard();
     pb.clearContents();
-    // SAFETY: NSPasteboardTypeString is a valid static pasteboard type.
-    pb.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+    pb.setString_forType(&NSString::from_str(text), string_type());
 }
 
 /// The pictures on pasteboard `pb` as PNG bytes, one for each item that holds one (a copy of several pictures is
@@ -1839,8 +2046,7 @@ fn pasteboard_paths(pb: &NSPasteboard) -> Vec<String> {
     let Some(items) = pb.pasteboardItems() else { return Vec::new() };
     let mut out = Vec::new(); // alloc: a paste's few paths
     for item in &items {
-        // SAFETY: NSPasteboardTypeFileURL is a valid static pasteboard type.
-        let Some(url) = item.stringForType(unsafe { objc2_app_kit::NSPasteboardTypeFileURL }) else { continue };
+        let Some(url) = item.stringForType(file_url_type()) else { continue };
         let path = objc2_foundation::NSURL::URLWithString(&url).and_then(|u| u.filePathURL()).and_then(|u| u.path());
         if let Some(p) = path {
             out.push(p.to_string());
@@ -1850,15 +2056,27 @@ fn pasteboard_paths(pb: &NSPasteboard) -> Vec<String> {
 }
 
 /// Send AppKit action `sel` (`copy:`) up the responder chain from the key window's first responder to the app.
-fn send_selector(mtm: MainThreadMarker, sel: &str) {
+fn send_selector(mtm: MainThreadMarker, sel: &str) -> bool {
+    let Some(action) = sel_of(sel) else { return false };
     let app = NSApplication::sharedApplication(mtm);
-    // SAFETY: a registered selector; a nil target walks the responder chain, which only calls methods taking a sender.
-    unsafe { app.sendAction_to_from(sel_of(sel), None, None) };
+    // SAFETY: sel_of admits only AppKit actions taking one nullable sender and returning void.
+    unsafe { app.sendAction_to_from(action, None, None) }
 }
 
-/// The selector named `name` (`copy:`).
-fn sel_of(name: &str) -> objc2::runtime::Sel {
-    objc2::runtime::Sel::register(&std::ffi::CString::new(name).unwrap_or_default())
+/// Only scene/keys.rs actions with the responder-chain ABI. Registration alone cannot
+/// establish the signature or ownership effects of a selector from configuration.
+fn sel_of(name: &str) -> Option<objc2::runtime::Sel> {
+    Some(match name {
+        "hide:" => sel!(hide:),
+        "terminate:" => sel!(terminate:),
+        "cut:" => sel!(cut:),
+        "copy:" => sel!(copy:),
+        "paste:" => sel!(paste:),
+        "selectAll:" => sel!(selectAll:),
+        "orderFrontCharacterPalette:" => sel!(orderFrontCharacterPalette:),
+        "performMiniaturize:" => sel!(performMiniaturize:),
+        _ => return None,
+    })
 }
 
 /// `HARNESS_NATIVE_MENU_DUMP`: the menu bar as AppKit holds it, one line an item (title, key equivalent and its
@@ -1912,7 +2130,7 @@ pub fn dump_menu(bars: &[(String, Vec<MenuLine>)]) -> String {
 
 /// Another launch asked for the window (and maybe a session): bring it forward on the main thread.
 fn asked(ask: Ask) {
-    DispatchQueue::main().exec_async(move || {
+    DispatchQueue::main().exec_async(move || callback(|| {
         let Some(mtm) = MainThreadMarker::new() else { return };
         with(|st| {
             if let Ask::Select(sid) = ask {
@@ -1925,9 +2143,8 @@ fn asked(ask: Ask) {
             }
             st.window.makeKeyAndOrderFront(None);
         });
-        #[allow(deprecated)]
-        NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
-    });
+        activate_foreground(mtm);
+    }));
 }
 
 /// The app on `main`'s `grants`, holding the single-instance `listener` (when it has one) and showing session `select`

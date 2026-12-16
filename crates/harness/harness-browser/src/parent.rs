@@ -2,6 +2,8 @@
 //! one named thread, which asks the UI thread to quit when it fires.
 //!
 //! A thin driver over libc's kqueue: bstd has no process watch (the gap in the report).
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
 use blaze_text::{Put, PutDisplay, Show, Writes};
 
 use crate::host::{Al, Cmd, Poster};
@@ -34,11 +36,13 @@ impl Show for WatchError {
 /// # Errors
 /// kqueue or kevent refused, or the thread could not be spawned, naming the pid.
 pub fn watch(pid: i32, poster: Poster, alloc: Al) -> Result<(), WatchError> {
-    // SAFETY: plain syscalls on values we own.
+    // SAFETY: kqueue takes no arguments and returns a new descriptor on success.
     let kq = unsafe { libc::kqueue() };
     if kq < 0 {
         return Err(WatchError::Kqueue { pid, error: std::io::Error::last_os_error() });
     }
+    // SAFETY: kqueue returned a fresh nonnegative fd. Transfer sole ownership to the watch thread on spawn.
+    let kq = unsafe { OwnedFd::from_raw_fd(kq) };
     let change = libc::kevent {
         ident: pid as libc::uintptr_t,
         filter: libc::EVFILT_PROC,
@@ -48,11 +52,9 @@ pub fn watch(pid: i32, poster: Poster, alloc: Al) -> Result<(), WatchError> {
         udata: core::ptr::null_mut(),
     };
     // SAFETY: one change, no events out, no timeout (registration does not wait).
-    let r = unsafe { libc::kevent(kq, &change, 1, core::ptr::null_mut(), 0, core::ptr::null()) };
+    let r = unsafe { libc::kevent(kq.as_raw_fd(), &change, 1, core::ptr::null_mut(), 0, core::ptr::null()) };
     if r < 0 {
         let error = std::io::Error::last_os_error();
-        // SAFETY: our descriptor.
-        unsafe { libc::close(kq) };
         return Err(WatchError::Register { pid, error });
     }
     std::thread::Builder::new()
@@ -65,7 +67,7 @@ pub fn watch(pid: i32, poster: Poster, alloc: Al) -> Result<(), WatchError> {
             let why = 'wait: {
                 for _ in 0..MAX_INTERRUPTS {
                     // SAFETY: one event out into a local, no timeout.
-                    let n = unsafe { libc::kevent(kq, core::ptr::null(), 0, &mut out, 1, core::ptr::null()) };
+                    let n = unsafe { libc::kevent(kq.as_raw_fd(), core::ptr::null(), 0, &mut out, 1, core::ptr::null()) };
                     if n == 1 {
                         break 'wait blaze_text::text_in(alloc, |o| o.str("the daemon (pid ").int(pid).str(") exited"));
                     }

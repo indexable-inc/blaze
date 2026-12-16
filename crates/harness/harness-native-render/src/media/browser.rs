@@ -18,7 +18,7 @@ use objc2::encode::{Encoding, RefEncode};
 use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLPixelFormat, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage};
+use objc2_metal::{MTLPixelFormat, MTLStorageMode, MTLTexture, MTLTextureUsage};
 
 use super::{BrowserSpec, FORGET_SECS};
 use crate::gpu::{Dev, Tex};
@@ -52,6 +52,16 @@ struct IOSurfaceOpaque {
 // SAFETY: IOSurfaceRef is `struct __IOSurface *`, an opaque CF type; this is that struct's encoding.
 unsafe impl RefEncode for IOSurfaceOpaque {
     const ENCODING_REF: Encoding = Encoding::Pointer(&Encoding::Struct("__IOSurface", &[]));
+}
+
+// SAFETY: IOSurface.h declares these metadata queries on an opaque IOSurfaceRef.
+#[link(name = "IOSurface", kind = "framework")]
+unsafe extern "C" {
+    fn IOSurfaceGetPixelFormat(surface: *mut IOSurfaceOpaque) -> u32;
+    fn IOSurfaceGetPlaneCount(surface: *mut IOSurfaceOpaque) -> usize;
+    fn IOSurfaceGetBytesPerElement(surface: *mut IOSurfaceOpaque) -> usize;
+    fn IOSurfaceGetBytesPerRow(surface: *mut IOSurfaceOpaque) -> usize;
+    fn IOSurfaceGetAllocSize(surface: *mut IOSurfaceOpaque) -> usize;
 }
 
 /// One ring slot: the texture over the host's surface, and the window frame that last drew it.
@@ -190,21 +200,32 @@ impl Browsers {
 /// A BGRA8 texture over `s` (sampled as a non-sRGB format so the values stay sRGB-encoded, as video frames and every other
 /// colour the UI draws are).
 fn wrap(dev: &Dev, s: &Surface, w: u32, h: u32) -> Option<Tex> {
-    // SAFETY: a plain descriptor factory.
-    let d = unsafe {
-        MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
-            MTLPixelFormat::BGRA8Unorm,
-            w.max(1) as usize,
-            h.max(1) as usize,
-            false,
+    let surf = s.as_ptr().cast::<IOSurfaceOpaque>();
+    if surf.is_null() || w == 0 || h == 0 {
+        return None;
+    }
+    let (w, h) = (w as usize, h as usize);
+    // SAFETY: Surface owns this live IOSurfaceRef. Metadata queries do not map or access pixel data.
+    let (format, planes, element, stride, capacity) = unsafe {
+        (
+            IOSurfaceGetPixelFormat(surf),
+            IOSurfaceGetPlaneCount(surf),
+            IOSurfaceGetBytesPerElement(surf),
+            IOSurfaceGetBytesPerRow(surf),
+            IOSurfaceGetAllocSize(surf),
         )
     };
+    if format != u32::from_be_bytes(*b"BGRA") || planes != 0 || element != 4
+        || stride < w.checked_mul(4)? || stride % 4 != 0 || stride.checked_mul(h)? > capacity
+    {
+        return None;
+    }
+    let d = crate::gpu::texture_2d(MTLPixelFormat::BGRA8Unorm, w, h);
     d.setUsage(MTLTextureUsage::ShaderRead);
     d.setStorageMode(MTLStorageMode::Shared);
-    // SAFETY: `s` is a live IOSurfaceRef (held by the Slot for the texture's life as well as by the texture itself);
-    // plane 0 of a BGRA8 surface; the selector is in the `new` family, so the result is +1 and Retained takes it.
-    let surf = unsafe { &*s.as_ptr().cast::<IOSurfaceOpaque>() };
     let dev: &ProtocolObject<dyn objc2_metal::MTLDevice> = dev;
+    // SAFETY: plane zero covers the checked packed BGRA8 image. The slot holds the surface,
+    // Metal retains it, and the new-family selector returns +1 (or nil) to Retained.
     let t: Option<Retained<ProtocolObject<dyn MTLTexture>>> =
         unsafe { msg_send![dev, newTextureWithDescriptor: &*d, iosurface: surf, plane: 0usize] };
     t

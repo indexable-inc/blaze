@@ -19,6 +19,30 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::broadcast;
 
+/// Only a run started in its own process group may address an entire group.
+#[derive(Clone, Copy)]
+pub(crate) enum SignalTarget {
+    Process(u32),
+    Group(u32),
+}
+
+impl SignalTarget {
+    pub(crate) fn send(self, signal: i32) -> std::io::Result<()> {
+        // kill(0, ...) targets our group and kill(-1, ...) broadcasts.
+        let invalid = || std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid signal target");
+        let target = match self {
+            Self::Process(0) | Self::Group(0 | 1) => return Err(invalid()),
+            Self::Process(pid) => i32::try_from(pid).map_err(|_| invalid())?,
+            Self::Group(pid) => -i32::try_from(pid).map_err(|_| invalid())?,
+        };
+        // SAFETY: kill takes only scalar arguments. The checked sign selects a single process or group.
+        if unsafe { libc::kill(target, signal) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
 /// The tree's generation: bumped whenever a session or run comes, goes, or changes what `list`/`runs` say of it that a
 /// client draws (status, title, busy). `watch` clients get an event per change (coalesced), instead of polling.
 static CHANGES: std::sync::LazyLock<tokio::sync::watch::Sender<u64>> = std::sync::LazyLock::new(|| tokio::sync::watch::channel(0).0);
@@ -1117,12 +1141,7 @@ pub async fn run(heap: &'static blaze_own::Heap) -> Result<()> {
     // otherwise both see ConnectionRefused and unlink the winner's listener.
     let guard = std::fs::OpenOptions::new().create(true).truncate(false).write(true)
         .open(sock.with_extension("lock"))?;
-    use std::os::fd::AsRawFd;
-    // SAFETY: guard owns the descriptor throughout the call and releases the lock on drop.
-    if unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let e = std::io::Error::last_os_error();
-        bail!("lock daemon socket {}: {e}", sock.display());
-    }
+    guard.try_lock().with_context(|| format!("lock daemon socket {}", sock.display()))?;
     match UnixStream::connect(&sock).await {
         Ok(_) => bail!("harnessd already running at {}", sock.display()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1547,6 +1566,14 @@ fn uuid_v4() -> Result<String> {
 mod tests {
     use super::*;
     use crate::client::{recv, send};
+
+    #[test]
+    fn reject_broadcast_and_truncated_signal_targets() {
+        use SignalTarget::{Group, Process};
+        for target in [Process(0), Process(u32::MAX), Group(0), Group(1), Group(1 << 31), Group(u32::MAX)] {
+            assert_eq!(target.send(0).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        }
+    }
 
     /// A Claude chat no turn ever reached has no conversation on disk, so its relaunch starts it under its id; `--resume`
     /// of it is what failed with "No conversation found with session ID". One the agent spoke in resumes.
