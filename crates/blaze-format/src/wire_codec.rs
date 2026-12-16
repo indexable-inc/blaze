@@ -1,5 +1,5 @@
 //! `BZWC01`: Blaze's ONE unified structured wire codec for SoA `ZIR`/`AIR` columns, `CodeRecord`
-//! machine code, and zero-copy `blaze-format` (`BLAZEV2\0` / `f7s4`) store records.
+//! machine code, and zero-copy `blaze-format` (`BLAZEV2\0`) store records.
 //!
 //! Exploits exact Blaze payload structure before entropy coding so both wire ratio and decode
 //! throughput beat generic byte-stream compressors (e.g., monolithic Zstd):
@@ -476,7 +476,7 @@ pub fn decode_payload<A: Allocator + Copy>(
 }
 
 /// Unpack a `BZWC01` wire frame straight into 16-byte-aligned, mmap-ready `blaze-format`
-/// (`BLAZEV2\0` / `f7s4`) store bytes, verifying the BLAKE3 digest ONCE and enforcing
+/// (`BLAZEV2\0`) store bytes, verifying the BLAKE3 digest ONCE and enforcing
 /// `max_decoded_bytes` BEFORE allocating.
 pub fn decode_record<A: Allocator + Copy>(
     wire: &[u8],
@@ -487,7 +487,7 @@ pub fn decode_record<A: Allocator + Copy>(
     let max_aligned = (isize::MAX as usize / crate::ALIGN) * crate::ALIGN;
     let mut raw: Vec<u8, A> = Vec::new_in(alloc);
     let header = decode_payload(wire, max_decoded_bytes.min(max_aligned as u64), &mut raw, alloc)?;
-    let aligned = AlignedIn::copy_from(raw.as_slice(), alloc);
+    let aligned = AlignedIn::try_copy_from(raw.as_slice(), alloc)?;
     Ok((header, aligned))
 }
 
@@ -2573,6 +2573,20 @@ mod tests {
             offsets: Slice<u32>,
             checksum: u64,
         }
+    }
+
+    #[test]
+    fn decode_record_reports_refusal_of_the_final_aligned_copy() {
+        let raw = [0u8; crate::ALIGN + 1];
+        let (_, wire) = round_trip_assert(PayloadKind::MonotonicU32, &raw, heap());
+        // The decoded byte vector succeeds. Refuse the two aligned blocks it is copied into.
+        let alloc = blaze_own::testing::FailAt::at(blaze_own::testing::Counting::new(heap()), 1);
+        assert!(matches!(
+            decode_record(wire.as_slice(), raw.len() as u64, &alloc),
+            Err(WireCodecError::Alloc(AllocFailure::Refused { layout, .. }))
+                if layout.align() == crate::ALIGN && layout.size() == 2 * crate::ALIGN
+        ));
+        alloc.inner().assert_empty();
     }
 
     #[test]

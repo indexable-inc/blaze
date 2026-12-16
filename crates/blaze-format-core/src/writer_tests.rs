@@ -5,11 +5,11 @@
 use core::mem::offset_of;
 use std::vec::Vec;
 
-use blaze_own::Inline;
+use blaze_own::{AllocFailure, Inline};
 
 use crate::{
-    AlignedIn, FormatError, Own, Persist, RelSpan, SchemaHash, Slice, Str, Writer, WriterIn,
-    WriterOpts, open_as, record, schema, to_bytes,
+    AlignedIn, FormatError, Own, Persist, Placed, Record, Rel, RelSpan, SchemaHash, Slice, Str,
+    Writer, WriterIn, WriterOpts, open, open_as, record, schema, to_bytes,
 };
 
 record! {
@@ -100,4 +100,56 @@ fn a_record_is_the_same_bytes_in_any_allocator() {
 
     let aligned = AlignedIn::copy_from(&on_heap, heap);
     assert_eq!(Note::read(&aligned), Ok((&note.spans[..], note.text, note.id)), "read back in place");
+}
+
+#[test]
+fn aligned_copy_reports_refusal_and_skips_empty_allocations() {
+    let tiny = Inline::<1>::new();
+    assert!(AlignedIn::try_copy_from(&[], &tiny).unwrap().is_empty());
+    assert!(matches!(
+        AlignedIn::try_copy_from(&[1], &tiny),
+        Err(AllocFailure::Refused { layout, .. })
+            if layout.size() == crate::ALIGN && layout.align() == crate::ALIGN
+    ));
+    let heap = blaze_own::testing::heap().alloc();
+    let aligned = AlignedIn::try_copy_from(&pinned(), heap).unwrap();
+    let expected = note();
+    assert_eq!(Note::read(&aligned), Ok((&expected.spans[..], expected.text, expected.id)));
+}
+
+#[test]
+fn a_standalone_zero_sized_record_can_be_a_root_or_rel_target() {
+    type Empty = [u64; 0];
+    let heap = blaze_own::testing::heap().alloc();
+    let writer = |schema| Writer::new(WriterOpts { schema, alloc: Own(heap), capacity: None });
+    let mut out = writer(Empty::SCHEMA);
+    let at = out.push(&[0u64; 0]);
+    let root = AlignedIn::try_copy_from(&out.finish(at), heap).unwrap();
+    assert!(open::<Empty>(&root).unwrap().is_empty());
+
+    let mut out = writer(Rel::<Empty>::SCHEMA);
+    let target = out.push(&[0u64; 0]);
+    let at = out.next::<Rel<Empty>>();
+    out.push(&Rel::<Empty>::between(at, target));
+    let root = AlignedIn::try_copy_from(&out.finish(at), heap).unwrap();
+    assert!(open::<Rel<Empty>>(&root).unwrap().target().is_some());
+}
+
+#[test]
+fn zero_sized_columns_have_no_per_item_padding() {
+    type Column = Slice<[u64; 0]>;
+    let heap = blaze_own::testing::heap().alloc();
+    let mut out = Writer::new(WriterOpts { schema: Column::SCHEMA, alloc: Own(heap), capacity: None });
+    let values = [[0u64; 0]; 3];
+    let placed = Placed::push(&mut out, &values);
+    let each = Placed::push_each(&mut out, values.len(), values.into_iter());
+    assert_eq!(placed, each);
+    assert_eq!(out.next::<u8>(), each.at);
+
+    let at = out.next::<Column>();
+    assert_eq!(at, each.at);
+    out.push(&each.slice::<[u64; 0]>(at));
+    let bytes = AlignedIn::try_copy_from(&out.finish(at), heap).unwrap();
+    let column = open::<Column>(&bytes).unwrap();
+    assert_eq!(column.items().len(), values.len());
 }

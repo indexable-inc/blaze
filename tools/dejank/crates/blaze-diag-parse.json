@@ -1,0 +1,28 @@
+{
+  "crate": "blaze-diag-parse",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3895,
+  "fixed": [
+    {
+      "pr": 3895,
+      "lane": "H29",
+      "severity": "P1",
+      "summary": "Fix Markdown delimiter indexing and nested URL parens, location-first/Windows/badge/note classification, and overflow-safe summary count parsing",
+      "mechanism": "Indexed matching Markdown delimiters and nested URL parentheses with bounded backtick storage, preserved location-first/Windows/badge/note diagnostic classification, and parsed summary counts with overflow-safe arithmetic in lib.rs.",
+      "files": [
+        "crates/blaze-diag-parse/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Wave-2 P0/P1 audit landed cleanly in H29 (#3895); ledger synced in H61 (#3906)."
+  },
+  "conclusions": [
+    "Markdown delimiter/URL parsing uses bounded storage, diagnostic line classification handles location-first/Windows/badge/note formats, and summary counts are overflow-safe (#3895).",
+    "Zero open P0/P1 findings verified at Wave-2 sign-off (#3895, #3906)."
+  ]
+}

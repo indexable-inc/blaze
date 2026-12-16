@@ -1,8 +1,8 @@
 {
   "crate": "blaze-format-core",
-  "status": "dirty",
-  "wave": 1,
-  "last_pr": 3878,
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3906,
   "fixed": [
     {
       "pr": 3878,
@@ -15,15 +15,57 @@
         "crates/blaze-format-core/src/verified.rs",
         "crates/blaze-format-core/src/verified_tests.rs"
       ]
+    },
+    {
+      "pr": 3895,
+      "lane": "H29",
+      "severity": "P1",
+      "summary": "Prevent recursive validation deadlocks/pool saturation/stack overflow, diagnostic offset overflow, Placed arithmetic/iterator bugs, trailing digest bytes, quadratic append copies, and LEB128 10th-byte overflow skipping",
+      "mechanism": "Hardened check_ctx slot reentrancy/depth bounds and offset calculations in lib.rs, checked reservation arithmetic and ExactSizeIterator invariants in placed.rs, rejected trailing bytes in standalone digest decode and eliminated quadratic append copying in derive_record.rs, and rejected overflowing 10th LEB128 bytes during skip in leb.rs.",
+      "files": [
+        "crates/blaze-format-core/src/cursor.rs",
+        "crates/blaze-format-core/src/derive_record.rs",
+        "crates/blaze-format-core/src/leb.rs",
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/placed.rs",
+        "crates/blaze-format-core/src/verified_tests.rs"
+      ]
+    },
+    {
+      "pr": 3906,
+      "lane": "H61",
+      "severity": "P1",
+      "summary": "Add fallible AlignedIn::try_copy_from, unify ZST array/record handling, and make Record::columns DAG traversal bounded and fallible",
+      "mechanism": "Added raw::try_copy_into_blocks and AlignedIn::try_copy_from returning Result<AlignedIn<A>, AllocFailure> with checked block-layout arithmetic while preserving AlignedIn::copy_from signature and allocator refusal diagnostics; unified nonplain ZST array/slice validation and reserved one position byte for standalone ZST Writer::push records while keeping packed ZST slices; introduced ColumnError, fallible WordTables::push_table, and a shared per-walk visit budget across declared sibling fields and inline arrays without charging extra reference-depth slots on inline containers.",
+      "files": [
+        "crates/blaze-format-core/src/declared.rs",
+        "crates/blaze-format-core/src/lib.rs",
+        "crates/blaze-format-core/src/placed.rs",
+        "crates/blaze-format-core/src/raw.rs",
+        "crates/blaze-format-core/src/verified_tests.rs",
+        "crates/blaze-format-core/src/writer.rs",
+        "crates/blaze-format-core/src/writer_tests.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Schema-part framing distinguishes part lengths without encoding explicit variant tags",
+      "files": [
+        "crates/blaze-format-core/src/schema.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "H6 landed cleanly; pending Wave-2 clean sign-off."
+    "notes": "Wave-2 P0/P1 audit (#3895) and cross-crate format tuple hardening (#3906) complete."
   },
   "conclusions": [
-    "ZST slice validation is O(1), Rel/Slice DAG verification uses a 64-slot #![no_std] pool, and Slice<Text> UTF-8 validation uses interval caching (#3878)."
+    "ZST slice validation is O(1), standalone ZST records reserve a valid position byte, and Rel/Slice DAG verification uses a 64-slot #![no_std] pool with interval-cached UTF-8 checking (#3878, #3895, #3906).",
+    "AlignedIn::try_copy_from provides fallible 16-byte-aligned block copying for untrusted wire decoders while preserving infallible copy_from refusal diagnostics (#3906).",
+    "Record::columns, Layout::columns, and FieldList::columns share one bounded visit budget without charging inline containers against reference depth and report allocation failures via ColumnError (#3906)."
   ]
 }

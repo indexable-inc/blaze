@@ -1,0 +1,32 @@
+{
+  "crate": "blaze-profile",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3895,
+  "fixed": [
+    {
+      "pr": 3895,
+      "lane": "H29",
+      "severity": "P1",
+      "summary": "Validate cumulative u32 wire slab overflow and impossible ref/generation counts before allocating, enforce exact GC ownership counts, and eliminate O(N^2) shared generation subtree walks",
+      "mechanism": "Added checked cumulative slab sizing and pre-allocation ref/generation bounds validation in wire.rs, enforced exact ownership counts before mutating shared records during GC in dedup.rs, and deduplicated shared generation subtree traversals in generation.rs and gc.rs.",
+      "files": [
+        "crates/blaze-profile/src/dedup.rs",
+        "crates/blaze-profile/src/gc.rs",
+        "crates/blaze-profile/src/generation.rs",
+        "crates/blaze-profile/src/tests.rs",
+        "crates/blaze-profile/src/wire.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Wave-2 P0/P1 audit landed cleanly in H29 (#3895); ledger synced in H61 (#3906)."
+  },
+  "conclusions": [
+    "Wire decoding validates cumulative u32 slab offsets and ref/generation bounds before allocation, GC verifies exact ownership counts before mutation, and shared generation subtrees are traversed in linear time (#3895).",
+    "Zero open P0/P1 findings verified at Wave-2 sign-off (#3895, #3906)."
+  ]
+}

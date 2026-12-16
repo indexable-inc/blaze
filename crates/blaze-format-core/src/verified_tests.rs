@@ -19,8 +19,9 @@ use core::mem::{align_of, offset_of, size_of};
 use crate::declared::{ByteEnum, Declared, Fields, FromByte, Layout, Verdict};
 use crate::planted::{self, Plant};
 use crate::{
-    FormatError, HEADER_LEN, MAGIC, Offset, Own, Part, Record, Rel, SchemaHash, Slice, Text,
-    Unfit, Verified, Writer, WriterOpts, bytes_of_slice, field, open, record, schema, schema_of,
+    ColumnError, FormatError, HEADER_LEN, MAGIC, Offset, Own, Part, Record, Rel, SchemaHash, Slice,
+    Text, Unfit, Verified, WordTable, Writer, WriterOpts, bytes_of_slice, field, open, record,
+    schema, schema_of,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -447,12 +448,37 @@ fn a_long_reference_chain_exhausts_depth_before_the_stack() {
     crate::record_at::<DagNode>(buffer.bytes(), leaf).expect("failed walk released its guards");
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ArrayNode {
+    next: [Rel<ArrayNode>; 1],
+}
+
+impl Declared for ArrayNode {
+    const SCHEMA: SchemaHash = schema("verified_tests ArrayNode 1");
+    type Layout = Fields<([Rel<ArrayNode>; 1], ())>;
+}
+
 #[test]
-fn shared_dag_targets_are_checked_once_per_open() {
+fn inline_arrays_do_not_double_reference_depth_in_columns() {
+    let mut out = out_of(<ArrayNode as Record>::SCHEMA);
+    let mut child = out.push(&ArrayNode { next: [Rel::NONE] });
+    for _ in 0..65 {
+        let at = out.next::<ArrayNode>();
+        child = out.push(&ArrayNode { next: [Rel::between(at, child)] });
+    }
+    let buffer = Aligned::of(&out.finish(child));
+    let root = open::<ArrayNode>(buffer.bytes()).expect("65 reference edges");
+    let bytes = bytes_of_slice(core::slice::from_ref(Verified::get(root)));
+    let mut tables = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+    assert_eq!(ArrayNode::columns(bytes, buffer.bytes(), &mut tables), Ok(()));
+}
+
+fn shared_dag(levels: usize) -> (Aligned, u64) {
     let mut out = out_of(<DagNode as Record>::SCHEMA);
     let leaf = out.push(&DagNode { left: Rel::NONE, right: Rel::NONE, ok: true, pad: [0; 3] });
     let mut child = leaf;
-    for _ in 0..60 {
+    for _ in 0..levels {
         let at = out.next::<DagNode>();
         child = out.push(&DagNode {
             left: Rel::between(at + offset_of!(DagNode, left) as u64, child),
@@ -461,14 +487,68 @@ fn shared_dag_targets_are_checked_once_per_open() {
             pad: [0; 3],
         });
     }
-    let mut buffer = Aligned::of(&out.finish(child));
-    open::<DagNode>(buffer.bytes()).expect("sixty levels of shared children");
+    (Aligned::of(&out.finish(child)), leaf)
+}
+
+#[test]
+fn sibling_fields_share_one_column_budget() {
+    // Each root field visits 2^16 - 1 targets, just under the 65,536 visit limit.
+    let (buffer, _) = shared_dag(16);
+    let dag = open::<DagNode>(buffer.bytes()).expect("shared children");
+    let bytes = bytes_of_slice(core::slice::from_ref(Verified::get(dag)));
+    let mut tables = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+    assert!(matches!(
+        DagNode::columns(bytes, buffer.bytes(), &mut tables),
+        Err(ColumnError::Format(FormatError::Invalid {
+            what: "record reference graph exceeds column budget", ..
+        }))
+    ));
+}
+
+#[test]
+fn shared_dag_targets_are_checked_once_per_open() {
+    let (mut buffer, leaf) = shared_dag(60);
+    let dag = open::<DagNode>(buffer.bytes()).expect("sixty levels of shared children");
+    // Validation can memoize a child. Emission must account for both paths to it.
+    let mut tables = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+    let bytes = bytes_of_slice(core::slice::from_ref(Verified::get(dag)));
+    assert!(matches!(
+        DagNode::columns(bytes, buffer.bytes(), &mut tables),
+        Err(ColumnError::Format(FormatError::Invalid {
+            what: "record reference graph exceeds column budget", ..
+        }))
+    ));
     let at = leaf + offset_of!(DagNode, ok) as u64;
     buffer.set(at as usize, 2);
     assert_eq!(
         open::<DagNode>(buffer.bytes()).err(),
         Some(FormatError::Invalid { at, what: "a bool that is neither 0 nor 1" })
     );
+}
+
+#[test]
+fn column_walk_preserves_aliases_and_reports_allocator_refusal() {
+    type Pair = [Slice<u32>; 2];
+    let mut out = out_of(Pair::SCHEMA);
+    let words = out.push_slice(&[11u32, 22]);
+    let at = out.next::<Pair>();
+    let root = out.push(&[
+        Slice::<u32>::between(at, words, 2),
+        Slice::<u32>::between(at + size_of::<Slice<u32>>() as u64, words, 2),
+    ]);
+    let buffer = Aligned::of(&out.finish(root));
+    let pair = open::<Pair>(buffer.bytes()).expect("two aliases of the same words");
+    let bytes = bytes_of_slice(core::slice::from_ref(Verified::get(pair)));
+    let tiny = blaze_own::Inline::<1>::new();
+    let mut limited = blaze_own::Vec::new_in(&tiny);
+    assert!(matches!(
+        Pair::columns(bytes, buffer.bytes(), &mut limited),
+        Err(ColumnError::Alloc(blaze_own::AllocFailure::Refused { .. }))
+    ));
+    let mut tables = blaze_own::Vec::new_in(blaze_own::testing::heap().alloc());
+    assert_eq!(Pair::columns(bytes, buffer.bytes(), &mut tables), Ok(()));
+    let expected = WordTable { at: words as usize, rows: 2, stride: 1 };
+    assert_eq!(tables.as_slice(), &[expected, expected]);
 }
 
 // The reads through the proof, with no check.

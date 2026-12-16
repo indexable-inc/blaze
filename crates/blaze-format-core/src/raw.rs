@@ -85,22 +85,32 @@ pub(crate) fn view_slice<'a, T: Record, const DEEP: bool>(
     buffer: &[u8],
 ) -> Result<&'a [T], FormatError> {
     const { T::VERIFIED };
+    check_slice::<T, DEEP>(bytes, len, buffer)?;
+    // SAFETY: check_slice checked size, alignment and the validity of each element,
+    // including the single shared range for zero-sized elements. The slice borrows bytes.
+    Ok(unsafe { core::slice::from_raw_parts(bytes.as_ptr().cast::<T>(), len) })
+}
+
+/// Arrays and slices validate the same sequence of element ranges.
+pub(crate) fn check_slice<T: Record, const DEEP: bool>(
+    bytes: &[u8],
+    len: usize,
+    buffer: &[u8],
+) -> Result<(), FormatError> {
     fits::<T>(bytes, len, buffer)?;
     let size = size_of::<T>();
+    // All zero-sized elements name the same empty range, even at the maximum wire count.
+    let checks = if size == 0 { len.min(1) } else { len };
     match DEEP {
         true if !T::PLAIN => {
-            (0..len).try_for_each(|i| crate::check_field::<T>(bytes, i * size, buffer))?
+            (0..checks).try_for_each(|i| crate::check_field::<T>(bytes, i * size, buffer))?
         }
         false if !T::SHALLOW_PLAIN => {
-            (0..len).try_for_each(|i| crate::check_field_shallow::<T>(bytes, i * size, buffer))?
+            (0..checks).try_for_each(|i| crate::check_field_shallow::<T>(bytes, i * size, buffer))?
         }
-        _ => {}
+        true | false => {}
     }
-    // SAFETY: `fits` checked `bytes` is `len` `T`s long, the first at `T`'s alignment and so
-    // each (a size is a multiple of its alignment), and each is a valid `T`: checked above, or
-    // `T::PLAIN`, or `T::SHALLOW_PLAIN` (any bits, references unfollowed) when not `DEEP`. The
-    // slice borrows `bytes`.
-    Ok(unsafe { core::slice::from_raw_parts(bytes.as_ptr().cast::<T>(), len) })
+    Ok(())
 }
 
 /// `bytes`, a part of `buffer`, as an `H`, which any bytes of its size are.
@@ -131,22 +141,33 @@ pub(crate) fn blocks_bytes(blocks: &[crate::writer::Block], len: usize) -> &[u8]
     unsafe { core::slice::from_raw_parts(blocks.as_ptr().cast::<u8>(), len) }
 }
 
+/// Round without adding to `len`. Vec checks the array layout against isize::MAX before
+/// allocating, so the returned block count times ALIGN fits even for a partial final block.
+fn try_block_storage<A: core::alloc::Allocator>(
+    len: usize,
+    blocks: &mut blaze_own::Vec<crate::writer::Block, A>,
+) -> Result<usize, blaze_own::AllocFailure> {
+    let count = len.div_ceil(crate::ALIGN);
+    blocks.clear();
+    blocks.try_reserve_exact(count)?;
+    Ok(count)
+}
+
 /// Copies `bytes` into `count = bytes.len().div_ceil(ALIGN)` aligned blocks with a single bulk
 /// copy and zeros only the trailing `< ALIGN` padding bytes of the final block (avoiding a
 /// redundant full-buffer zero-fill and per-block loop).
-pub(crate) fn copy_into_blocks<A: core::alloc::Allocator>(
+pub(crate) fn try_copy_into_blocks<A: core::alloc::Allocator>(
     bytes: &[u8],
-    alloc: A,
-) -> blaze_own::Vec<crate::writer::Block, A> {
-    let count = bytes.len().div_ceil(crate::ALIGN);
-    let mut blocks = blaze_own::Vec::with_capacity_in(count, alloc);
+    blocks: &mut blaze_own::Vec<crate::writer::Block, A>,
+) -> Result<(), blaze_own::AllocFailure> {
+    let count = try_block_storage(bytes.len(), blocks)?;
     if count > 0 {
         let total = count * crate::ALIGN;
         let tail = total - bytes.len();
         let dst = blocks.spare_capacity_mut().as_mut_ptr().cast::<u8>();
         // SAFETY: `blocks` has capacity `>= count` `Block`s (`total = count * ALIGN` contiguous
-        // bytes, `>= bytes.len()`). `bytes` and `blocks` are non-overlapping because `blocks` was
-        // freshly allocated. Copying `bytes.len()` bytes and zeroing the remaining `tail` bytes
+        // bytes, `>= bytes.len()`). The cleared vector's spare capacity is exclusively borrowed.
+        // Copying `bytes.len()` bytes and zeroing the remaining `tail` bytes
         // initializes all `count * ALIGN` bytes of the `count` `Block`s before `set_len(count)`.
         unsafe {
             core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
@@ -156,7 +177,7 @@ pub(crate) fn copy_into_blocks<A: core::alloc::Allocator>(
             blocks.set_len(count);
         }
     }
-    blocks
+    Ok(())
 }
 
 #[cfg(test)]
@@ -236,11 +257,49 @@ mod tests {
     }
 
     #[test]
+    fn nonplain_zero_sized_sequences_validate_one_shared_range() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+
+        static VISITS: AtomicUsize = AtomicUsize::new(0);
+        #[derive(Clone, Copy)]
+        #[repr(C)]
+        struct Empty;
+        // SAFETY: an inhabited unit struct with no bytes or references.
+        unsafe impl Record for Empty {
+            const SCHEMA: crate::SchemaHash = crate::schema("zero-sized validation probe");
+            fn check(bytes: &[u8], _: &[u8]) -> Result<(), FormatError> {
+                assert!(bytes.is_empty());
+                VISITS.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        <[Empty; 17]>::check(&[], &[]).unwrap();
+        <[Empty; 17]>::check_shallow(&[], &[]).unwrap();
+        assert_eq!(view_slice::<Empty, true>(&[], 17, &[]).unwrap().len(), 17);
+        assert_eq!(view_slice::<Empty, false>(&[], 17, &[]).unwrap().len(), 17);
+        assert!(view_slice::<Empty, true>(&[], 0, &[]).unwrap().is_empty());
+        assert_eq!(VISITS.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn rounded_block_layout_overflow_precedes_allocation() {
+        // Exercise the length calculation without fabricating an invalid slice.
+        let inline = blaze_own::Inline::<1>::new();
+        for len in [isize::MAX as usize, usize::MAX] {
+            assert!(matches!(
+                try_block_storage(len, &mut blaze_own::Vec::new_in(&inline)),
+                Err(blaze_own::AllocFailure::CapacityOverflow { .. })
+            ));
+        }
+    }
+
+    #[test]
     fn blocks_give_their_first_bytes() {
         let bytes: Vec<u8> = (0..=255).collect();
         let alloc = blaze_own::testing::heap().alloc();
         for len in [0, 1, 15, 16, 17, 255] {
-            let aligned = crate::AlignedIn::copy_from(&bytes[..len], alloc);
+            let aligned = crate::AlignedIn::try_copy_from(&bytes[..len], alloc).unwrap();
             assert_eq!(&*aligned, &bytes[..len]);
             assert!((aligned.as_ptr() as usize).is_multiple_of(crate::ALIGN) || len == 0);
         }

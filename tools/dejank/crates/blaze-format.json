@@ -1,37 +1,39 @@
 {
   "crate": "blaze-format",
-  "status": "dirty",
+  "status": "clean",
   "wave": 2,
-  "last_pr": 3884,
+  "last_pr": 3906,
   "fixed": [
     {
       "pr": 3884,
       "lane": "H20",
       "severity": "P1",
-      "summary": "Harden BZWC01 wire_codec against allocation bombs, unvalidated pre-allocation, >4 GiB LZ distance truncation, and non-exhaustive PayloadKind matches",
-      "mechanism": "Enforced host and aligned-layout bounds before allocating, delayed allocation until structural header validation succeeds, switched LZ output to incremental growth, recovered modular >4 GiB LZ distances, and matched PayloadKind exhaustively.",
+      "summary": "Harden BZWC01 wire_codec layout bounds, delayed allocation, incremental LZ output growth, >4 GiB LZ distance recovery, and exhaustive PayloadKind matching",
+      "mechanism": "Enforced host and aligned-layout upper bounds before allocating, delayed output allocation until structural header validation passed, grew LZ output incrementally, fixed modular >4 GiB LZ distance recovery, and replaced non-exhaustive PayloadKind matches in wire_codec.rs.",
       "files": [
+        "crates/blaze-format/src/wire_codec.rs"
+      ]
+    },
+    {
+      "pr": 3906,
+      "lane": "H61",
+      "severity": "P1",
+      "summary": "Eliminate OOM panic in decode_record by switching to fallible AlignedIn::try_copy_from and re-exporting ColumnError",
+      "mechanism": "Switched decode_record in wire_codec.rs from infallible AlignedIn::copy_from to AlignedIn::try_copy_from so aligned-block allocation refusal and layout overflow return Err(WireCodecError::Alloc(..)) cleanly; re-exported ColumnError in lib.rs and verified cross-crate wire magic, 16-byte alignment, ZST slice, digest-domain, and header invariants against blaze-format-core and blaze-cas.",
+      "files": [
+        "crates/blaze-format/src/lib.rs",
         "crates/blaze-format/src/wire_codec.rs"
       ]
     }
   ],
-  "open": [
-    {
-      "severity": "P1",
-      "summary": "decode_record calls infallible AlignedIn::copy_from(raw.as_slice(), alloc), which panics on allocator refusal instead of returning WireCodecError; replace once blaze-format-core adds fallible AlignedIn::try_copy_from",
-      "files": [
-        "crates/blaze-format/src/wire_codec.rs"
-      ],
-      "blocked_by": "blaze-format-core: add fallible AlignedIn::try_copy_from constructor"
-    }
-  ],
+  "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wire codec and persisted format facade over blaze-format-core; wire_codec hardened in H20 (#3884), only blocked on fallible AlignedIn::try_copy_from in blaze-format-core."
+    "notes": "Thin facade over blaze-format-core plus BZWC01 wire_codec, zero_copy, and cursor modules; Wave-2 and cross-crate tuple audit complete."
   },
   "conclusions": [
-    "BZWC01 wire_codec pre-allocation bounds, incremental LZ growth, >4 GiB modular distance recovery, and exhaustive PayloadKind matching landed in H20 (#3884).",
-    "Remaining OOM-panic seam in decode_record is caused by infallible AlignedIn::copy_from in blaze-format-core/src/writer.rs; tracked as open P1 blocked on blaze-format-core (#3899)."
+    "BZWC01 wire_codec enforces pre-allocation bounds, verifies BLAKE3 digests once, and propagates aligned-copy allocation failures cleanly via WireCodecError::Alloc (#3884, #3906).",
+    "Cross-crate tuple audit across (blaze-cas, blaze-format-core, blaze-format) confirmed consistent BLAZEV2\\0/BZWC01/BLPS magics, 16-byte alignment, ZST slice invariants, and domain-separated digests with zero remaining P0/P1 issues (#3906)."
   ]
 }

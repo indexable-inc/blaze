@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cas",
-  "status": "dirty",
-  "wave": 1,
-  "last_pr": 3878,
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3906,
   "fixed": [
     {
       "pr": 3878,
@@ -19,14 +19,46 @@
         "crates/blaze-cas/src/plain/snapshot.rs",
         "crates/blaze-cas/src/plain/snapshot_tests.rs"
       ]
+    },
+    {
+      "pr": 3895,
+      "lane": "H29",
+      "severity": "P0",
+      "summary": "Fix GC/compaction/lease/root-union reachability, full-digest segment reuse, CRC/collision validation, namespace commit/carry confusion, and O(N^2) scans",
+      "mechanism": "Validated caller-supplied CRCs and rejected CRC-collision deduplication, made presorted batch insertion atomic, protected replacement leases across dead-lease reclamation and concurrent compaction, enforced full-digest checks on segment reuse/probe, made commit/carry/root revalidation namespace-aware, hardened indexed root union rebasing and lazy GC reachability caches, bounded immediate-write stack depth, rejected overlapping payloads/duplicate manifest rows/invalid snapshot flags, and replaced O(N^2) stream/root/lease/orphan/retirement/commit-row scans.",
+      "files": [
+        "crates/blaze-cas/src/plain/core.rs",
+        "crates/blaze-cas/src/plain/core/extent_write.rs",
+        "crates/blaze-cas/src/plain/core/probe.rs",
+        "crates/blaze-cas/src/plain/format.rs",
+        "crates/blaze-cas/src/plain/snapshot.rs"
+      ]
+    },
+    {
+      "pr": 3895,
+      "lane": "H29",
+      "severity": "P1",
+      "summary": "Harden storage bottom, lent batches, sidecar filters, handles, driver tags, publication machine, re_pgm clamping, and ribbon bounds",
+      "mechanism": "Fixed directory corruption checks, parked rename races, write/growth overflow, live-mapped mutation, and short relocation zero-fill in bottom.rs; rejected bad batch CRCs and narrowing chunk offsets in lent.rs; bounded sidecar allocations and entry counts; hardened handle refresh and lane-ID exhaustion; prevented driver/core tag collisions and fetched-segment geometry overflow; hardened publication path collisions/parent-dir fsync/cancel cleanup in machine.rs; clamped re_pgm predictions and fixed ribbon plane sizing overflow and truncated decode panics.",
+      "files": [
+        "crates/blaze-cas/src/machine.rs",
+        "crates/blaze-cas/src/plain/bottom.rs",
+        "crates/blaze-cas/src/plain/driven.rs",
+        "crates/blaze-cas/src/plain/driven/extent_write.rs",
+        "crates/blaze-cas/src/plain/handle.rs",
+        "crates/blaze-cas/src/plain/lent.rs",
+        "crates/blaze-cas/src/plain/sidecar.rs",
+        "crates/blaze-cas/src/re_pgm.rs",
+        "crates/blaze-cas/src/ribbon.rs"
+      ]
     }
   ],
   "open": [
     {
-      "severity": "P1",
-      "summary": "Wave-2 blaze-cas de-jank audit (H29)",
+      "severity": "P2",
+      "summary": "StartupImage::decode_in still uses infallible allocation for startup-image decoding",
       "files": [
-        "crates/blaze-cas/src/"
+        "crates/blaze-cas/src/plain/image.rs"
       ],
       "blocked_by": null
     }
@@ -34,9 +66,11 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Wave-2 audit active in H29."
+    "notes": "Wave-2 P0/P1 audit (#3895) and cross-crate format tuple invariant audit (#3906) complete."
   },
   "conclusions": [
-    "Plain store At::Held UAF (#3859) and snapshot grace/crash-tail, format.rs checks, BLPSDIR2 predecessor binding, and O(N log N) probe pruning (#3878) are fixed."
+    "Plain store At::Held UAF (#3859) and Wave-1 snapshot/format/BLPSDIR2/probe fixes (#3878) are closed.",
+    "Wave-2 durability, GC/compaction/lease/root-union, bottom/lent/sidecar/handle/driven/machine, and re_pgm/ribbon P0/P1s are closed (#3895).",
+    "Cross-crate tuple audit against (blaze-format-core, blaze-format) verified BLPS v4 magic/versions, 16-byte alignment, domain-separated digests, ZST slice bounds, and little-endian header layouts with zero P0/P1 mismatches (#3906)."
   ]
 }
