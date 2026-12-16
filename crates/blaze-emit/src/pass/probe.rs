@@ -78,26 +78,20 @@ use crate::{
 pub(crate) const PROBE_STEP: u32 = 4096;
 
 impl<A: Allocator> Pass<'_, '_, A> {
-    /// Where the `byval` copies' stretch starts from `sp`: after the staging words, at 16.
-    /// Final once the last instruction is lowered.
-    pub(super) fn byval_at(&self) -> u64 {
-        (u64::from(self.staging_at) + 8 * u64::from(self.staging)).next_multiple_of(16)
-    }
-
-    /// The frame's size: the cells, slots, staging words and `byval` copies, rounded to 16,
-    /// plus the room the rounding of `sp` to `most_align` takes. Final once the last
-    /// instruction is lowered; refused past 16 MiB.
-    pub(super) fn frame_bytes(&self, most_align: u64) -> Result<u32, EmitError> {
+    /// The frame size including alignment slack and the offset of the `byval`
+    /// copies. Both are final once the last instruction is lowered.
+    fn frame_bytes(&self, most_align: u64) -> Result<(u32, u32), EmitError> {
         let too_large = EmitError::TooLarge { what: "the frame (16 MiB)" };
-        let used = self.byval_at() + u64::from(self.byval_most);
-        if used >= FRAME_LIMIT {
-            return Err(too_large);
-        }
-        let frame = used.next_multiple_of(16) + (most_align - 16);
+        let staging_bytes = self.staging.checked_mul(8).ok_or(too_large)?;
+        let end = self.staging_at.checked_add(staging_bytes).ok_or(too_large)?;
+        let copies = super::byval_range(end, self.byval_most, super::MOST_BYVAL_ALIGN)?;
+        let slack = most_align.checked_sub(16).ok_or(too_large)?;
+        let frame = u64::from(copies.end).checked_next_multiple_of(16)
+            .and_then(|n| n.checked_add(slack)).ok_or(too_large)?;
         if frame >= FRAME_LIMIT {
             return Err(too_large);
         }
-        Ok(frame as u32)
+        Ok((u32::try_from(frame).map_err(|_| too_large)?, copies.start))
     }
 
     /// Writes the frame's adjustment at `frame_at` (the two words the prologue reserved after
@@ -106,10 +100,19 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// doc). Called once, first in `finish`, after the last instruction is lowered and before
     /// any literal word or data row is placed.
     pub(super) fn place_frame(&mut self, frame_at: u32, most_align: u64) -> Result<(), EmitError> {
-        let frame = self.frame_bytes(most_align)?;
-        // `frame < 16 MiB` and `most_align <= 4 KiB`: no sum below wraps.
-        let drop = u64::from(frame) + (most_align - 16);
-        if 16 + drop <= u64::from(PROBE_STEP) {
+        let (frame, byval_at) = self.frame_bytes(most_align)?;
+        self.patch_restores(frame);
+        for i in 0..self.byval_fixes.len() {
+            let (at, rd, off) = self.byval_fixes[i];
+            let too_large = EmitError::TooLarge { what: "a `byval` address fixup" };
+            let to = byval_at.checked_add(off).filter(|&to| to <= frame).ok_or(too_large)?;
+            self.set(at, enc::add_imm(rd, SP, to >> 12, true));
+            self.set(at.checked_add(4).ok_or(too_large)?, enc::add_imm(rd, rd, to & 0xfff, false));
+        }
+        // Include the saved pair and up to most_align - 16 more bytes of rounding.
+        let drop = u64::from(frame).checked_add(most_align)
+            .ok_or(EmitError::TooLarge { what: "the stack probe distance" })?;
+        if drop <= u64::from(PROBE_STEP) {
             self.set(frame_at, enc::sub_imm(SP, SP, frame >> 12, true));
             self.set(frame_at + 4, enc::sub_imm(SP, SP, frame & 0xfff, false));
             return Ok(());

@@ -59,7 +59,7 @@ use super::misel::{
     emit_tail_call_site_raw, emit_tls_addr_raw,
     fits_base_off_checked, float_cond_to_mcond, insert_prologue_epilogue, int_bits, is_scalar_fp, is_scalar_int_or_ptr,
     is_supported_scalar, lookup_lir_call_clobbers, map_encode_err, map_mra_err, mem_size_for_ty,
-    mverify_refusal, sign_extend_u64, vreg_class_for_ty,
+    mverify_refusal, quiet_numeric_operand, sign_extend_u64, vreg_class_for_ty,
 };
 use super::mra::{MRaOpts, MRaStats};
 use super::misel::{
@@ -871,22 +871,6 @@ impl<'a> DirectFastIselSink<'a> {
         let id = self.next_vflag;
         self.next_vflag = self.next_vflag.saturating_add(1);
         id
-    }
-
-    // FMINNM/FMAXNM propagate a signaling NaN even when the other operand
-    // is numeric. FMIN(x, x) quiets it without changing numbers or signed zero.
-    fn quiet_numeric_operand(&mut self, src: MReg, ty: Ty) -> MReg {
-        let dst = self.mfunc.alloc_vreg(direct_value_class(ty).expect("admitted float operand"));
-        let double = ty.lane() == Ty::F64;
-        if ty.is_vector() {
-            emit_vec_alu_raw(&mut self.mfunc, dst, Op::Fminimum, VecAluOp::Fmin,
-                if double { 3 } else { 2 }, src, Some(src), None);
-        } else {
-            self.mfunc.push_inst(MOp::FpAlu {
-                op: FpAluOp::Fmin, dst: MReg::V(dst), rn: src, rm: Some(src), ra: None, double,
-            }, MInstFlags::NONE);
-        }
-        MReg::V(dst)
     }
 
     fn emit_fcmp_bool(&mut self, dst: VReg, fc: FloatCond, rn: MReg, rm: MReg, double: bool) {
@@ -2595,21 +2579,9 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             let a = Value(if unary { data } else { extra[0] });
             let mut rn = self.get_val(a, false);
             let mut rm = (!unary).then(|| self.get_val(Value(extra[1]), false));
-            if matches!(op, Op::Shl | Op::Lshr | Op::Ashr) {
-                // NEON interprets the low byte as a signed count. Reduce each
-                // count modulo the lane width before negating right shifts.
-                let mut bytes = [0; 16];
-                for lane in bytes.chunks_exact_mut(1usize << elem_size) {
-                    lane[0] = (8u8 << elem_size) - 1;
-                }
-                let mask = materialize_vec16_bytes_raw(&mut self.mfunc, bytes);
-                let counts = self.mfunc.alloc_vreg(VRegClass::Vec128);
-                emit_vec_alu_raw(&mut self.mfunc, counts, Op::And, VecAluOp::And, 0,
-                    rm.expect("binary shift"), Some(MReg::V(mask)), None);
-                rm = Some(MReg::V(counts));
-            } else if matches!(op, Op::FminNum | Op::FmaxNum) {
-                rn = self.quiet_numeric_operand(rn, ty);
-                rm = rm.map(|src| self.quiet_numeric_operand(src, ty));
+            if matches!(op, Op::FminNum | Op::FmaxNum) {
+                rn = quiet_numeric_operand(&mut self.mfunc, rn, ty);
+                rm = rm.map(|src| quiet_numeric_operand(&mut self.mfunc, src, ty));
             }
             let dst = self.alloc_res_vreg(val, ty).expect("supported vector ALU result");
             if vec_op == VecAluOp::Fmla {
@@ -2898,7 +2870,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let cls = direct_value_class(ty).expect("scalar float result");
                 let vector = self.get_val(src, false);
                 let vector = if !ordered && vec_ty.lanes() > 1 {
-                    self.quiet_numeric_operand(vector, vec_ty)
+                    quiet_numeric_operand(&mut self.mfunc, vector, vec_ty)
                 } else {
                     vector
                 };
@@ -3514,8 +3486,8 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 }
                 let mut rm = (!unary).then(|| self.get_val(Value(extra[1]), false));
                 let rn = if matches!(op, Op::FminNum | Op::FmaxNum) {
-                    rm = rm.map(|src| self.quiet_numeric_operand(src, ty));
-                    self.quiet_numeric_operand(rn, ty)
+                    rm = rm.map(|src| quiet_numeric_operand(&mut self.mfunc, src, ty));
+                    quiet_numeric_operand(&mut self.mfunc, rn, ty)
                 } else {
                     rn
                 };

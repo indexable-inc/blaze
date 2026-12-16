@@ -10,7 +10,8 @@
 //! comments are gone assembles to nothing.
 //!
 //! Supported forms (covering `std`/`core`, `blaze-sys`, `blaze-trace`, and `blaze-launch-rt`):
-//! - zero-operand: `cpuid`, `syscall`, `rdtsc`, `ret`, `ud2`, `nop`, `pause`;
+//! - zero-operand: `cpuid`, `syscall`, `rdtsc`, `rdtscp`, `ret`, `ud2`, `nop`, `pause`;
+//! - unary 16/32/64-bit GPR: `rdrand`, `rdseed`;
 //! - unary 64-bit GPR: `push r64`, `pop r64`;
 //! - `mov` (reg-reg 64/32, reg-imm 64/32, `r64, qword ptr fs:[0]`, load/store `[base (+|-) disp]`);
 //! - `xchg` (reg-reg 64/32), `test` (reg-reg 64/32), `lea r64/r32, [base (+|-) disp]`;
@@ -28,6 +29,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard, cap};
 use crate::pass::scratch_vec;
 
 use super::super::super::enc_x64::{self as x64, Cc, FpControlMem, XReg};
+use super::AsmEffects;
 
 /// The most bytes one statement holds once its comments are gone.
 const STATEMENT_MOST: usize = 256;
@@ -273,6 +275,7 @@ struct LocalLabel {
 
 /// Assembler state across all statements of one template (for local numeric labels & `sym` sites).
 struct State<'b, S: ByteSink> {
+    effects: AsmEffects,
     got_mode: bool,
     code: &'b mut S,
     sym_sites: &'b mut cap::Vec<SymSite>,
@@ -346,10 +349,11 @@ pub(super) fn assemble<'b, 'a, S: ByteSink>(
     got_mode: bool,
     code: &'b mut S,
     sym_sites: &'b mut cap::Vec<SymSite>,
-) -> Result<(), &'static str> using alloc: Alloc<'a> {
+) -> Result<AsmEffects, &'static str> using alloc: Alloc<'a> {
     let mut labels = LinearGuard::new(cap::BTreeMap::<u32, LocalLabel>::new(), |map| map.drop_with(alloc));
     let mut forward = scratch_vec(cap::Vec::new());
     let mut st = State {
+        effects: AsmEffects::default(),
         got_mode,
         code,
         sym_sites,
@@ -389,7 +393,7 @@ pub(super) fn assemble<'b, 'a, S: ByteSink>(
     if st.labels.values().any(|label| label.pending.is_some()) {
         return Err("an undefined forward local label in an x86-64 `asm!` template");
     }
-    Ok(())
+    Ok(st.effects)
 }
 
 fn push(stmt: &mut [u8; STATEMENT_MOST], len: &mut usize, byte: u8) -> Result<(), &'static str> {
@@ -517,7 +521,7 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
     let is = |name: &str| mnemonic.eq_ignore_ascii_case(name.as_bytes());
 
     // Zero-operand instructions.
-    if is("cpuid") || is("syscall") || is("rdtsc") || is("ret") || is("ud2") || is("nop") || is("pause") {
+    if is("cpuid") || is("syscall") || is("rdtsc") || is("rdtscp") || is("ret") || is("ud2") || is("nop") || is("pause") {
         if !rest.is_empty() {
             return Err("a zero-operand x86-64 `asm!` instruction given an operand");
         }
@@ -525,8 +529,13 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
             x64::cpuid(st.code);
         } else if is("syscall") {
             x64::syscall(st.code);
+            st.effects.0 |= AsmEffects::SYSCALL;
         } else if is("rdtsc") {
             x64::rdtsc(st.code);
+            st.effects.0 |= AsmEffects::RDTSC;
+        } else if is("rdtscp") {
+            x64::rdtscp(st.code);
+            st.effects.0 |= AsmEffects::RDTSCP;
         } else if is("ret") {
             x64::ret(st.code);
         } else if is("ud2") {
@@ -536,6 +545,14 @@ fn statement(stmt: &[u8], st: &mut State<'_, impl ByteSink>) -> Result<(), &'sta
         } else {
             x64::pause(st.code);
         }
+        return Ok(());
+    }
+
+    if is("rdrand") || is("rdseed") {
+        let dst = gpr(rest).ok_or("rdrand/rdseed requires one general register")?;
+        let seed = is("rdseed");
+        x64::random_gpr(st.code, seed, dst.reg, dst.bits)?;
+        st.effects.0 |= if seed { AsmEffects::RDSEED } else { AsmEffects::RDRAND };
         return Ok(());
     }
 
@@ -806,6 +823,17 @@ mod tests {
         assert_eq!(bytes("syscall\nmov rdx, rbp\nmov r8, rsp").unwrap().as_slice(), &[0x0f, 0x05, 0x48, 0x89, 0xea, 0x49, 0x89, 0xe0]);
         assert_eq!(bytes("rdtsc").unwrap().as_slice(), &[0x0f, 0x31]);
         assert_eq!(bytes("mov rax, qword ptr fs:[0]").unwrap().as_slice(), &[0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn timestamp_and_random_register_encodings() {
+        assert_eq!(bytes("RDTSCP").unwrap().as_slice(), &[0x0f, 0x01, 0xf9]);
+        assert_eq!(bytes("rdrand eax").unwrap().as_slice(), &[0x0f, 0xc7, 0xf0]);
+        assert_eq!(bytes("rdseed r9").unwrap().as_slice(), &[0x49, 0x0f, 0xc7, 0xf9]);
+        assert_eq!(bytes("rdrand r10w").unwrap().as_slice(), &[0x66, 0x41, 0x0f, 0xc7, 0xf2]);
+        for invalid in ["rdtscp eax", "rdrand al", "rdseed [rax]", "rdrand ax, bx"] {
+            assert!(bytes(invalid).is_err());
+        }
     }
 
     /// Exact machine code for `blaze-sys::linux::vfork::vfork_call` and `signal::restore_rt`.

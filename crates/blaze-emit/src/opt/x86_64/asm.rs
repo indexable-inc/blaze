@@ -53,6 +53,50 @@ use super::{
     to_idx, ty_at, u32_of,
 };
 
+/// Collected while encoding, so comments, immediate bytes and symbol names cannot
+/// masquerade as instructions. Union across blocks before touching the name table.
+#[derive(Clone, Copy, Default)]
+pub(super) struct AsmEffects(u8);
+
+impl AsmEffects {
+    const RDTSC: u8 = 1;
+    const RDTSCP: u8 = 2;
+    const RDRAND: u8 = 4;
+    const RDSEED: u8 = 8;
+    const SYSCALL: u8 = 16;
+    const OPAQUE: u8 = 32;
+    const XGETBV: u8 = 64;
+
+    pub(super) fn merge(&mut self, block: Self) {
+        self.0 |= block.0;
+    }
+
+    pub(super) fn read_xstate(&mut self) {
+        self.0 |= Self::XGETBV;
+    }
+
+    /// The purity walk reads all targets. No relocation or word references these
+    /// weak names, so they impose no imports on the exported program.
+    pub(super) fn record(self, out: &mut Emitted<'_>) {
+        if self.0 == 0 {
+            return;
+        }
+        for (bit, name) in [
+            (Self::RDTSC, "__blaze_x86_64_rdtsc"),
+            (Self::RDTSCP, "__blaze_x86_64_rdtscp"),
+            (Self::RDRAND, "__blaze_x86_64_rdrand"),
+            (Self::RDSEED, "__blaze_x86_64_rdseed"),
+            (Self::SYSCALL, "__blaze_x86_64_syscall"),
+            (Self::OPAQUE, "__blaze_x86_64_impure_asm"),
+            (Self::XGETBV, "__blaze_x86_64_xgetbv"),
+        ] {
+            if self.0 & bit != 0 {
+                out.weak_outside(name);
+            }
+        }
+    }
+}
+
 /// The most operands one block may have here: one general register each.
 const OPERANDS_MOST: usize = 16;
 
@@ -86,6 +130,7 @@ struct Placed {
 
 /// A block's operands, placed, in operand order, and how many outputs it has.
 struct Block {
+    pure: bool,
     placed: [Option<Placed>; OPERANDS_MOST],
     syms: [Option<RefId>; OPERANDS_MOST],
     sym_count: u32,
@@ -155,6 +200,7 @@ fn place(view: &View<'_>, inst: usize, allow_naked: bool) -> Result<Block, &'sta
         return Err("an x86-64 `asm!` block of more than 16 operands");
     }
     let mut block = Block {
+        pure: rec.options & AsmRec::PURE != 0,
         placed: [None; OPERANDS_MOST],
         syms: [None; OPERANDS_MOST],
         sym_count: 0,
@@ -164,7 +210,7 @@ fn place(view: &View<'_>, inst: usize, allow_naked: bool) -> Result<Block, &'sta
     let mut next_input = 0usize;
     for (i, rec) in operands.iter().enumerate() {
         let kind = AsmOperandKind::from_byte(rec.kind).ok_or("an `asm!` operand of no known kind")?;
-        match kind {
+        let (reserve_input, reserve_output) = match kind {
             AsmOperandKind::Sym => {
                 let ref_id = RefId(rec.aux);
                 let ref_rec = view.refs.get(ref_id.index()).ok_or("a `sym` operand past the function's references")?;
@@ -183,8 +229,13 @@ fn place(view: &View<'_>, inst: usize, allow_naked: bool) -> Result<Block, &'sta
                 continue;
             }
             AsmOperandKind::Label => return Err("a `label` operand of an x86-64 `asm!`"),
-            _ if allow_naked => return Err("a register operand in a naked x86-64 `asm!`"),
-            _ => {}
+            AsmOperandKind::In => (true, false),
+            AsmOperandKind::LateOut => (false, true),
+            // An early output also conflicts with every input.
+            AsmOperandKind::Out | AsmOperandKind::InOut | AsmOperandKind::InLateOut => (true, true),
+        };
+        if allow_naked {
+            return Err("a register operand in a naked x86-64 `asm!`");
         }
         let input = match kind.takes() {
             true => {
@@ -212,12 +263,8 @@ fn place(view: &View<'_>, inst: usize, allow_naked: bool) -> Result<Block, &'sta
         }
         let reg = explicit(name)?;
         let bit = 1u32 << reg;
-        // An `out` is written before every input is read: it takes the register both ways.
-        let (ins, outs) = match kind {
-            AsmOperandKind::In => (bit, 0),
-            AsmOperandKind::LateOut => (0, bit),
-            _ => (bit, bit),
-        };
+        let ins = if reserve_input { bit } else { 0 };
+        let outs = if reserve_output { bit } else { 0 };
         if in_used & ins != 0 || out_used & outs != 0 {
             return Err("two x86-64 `asm!` operands in one explicit register");
         }
@@ -271,25 +318,28 @@ fn refused(inst: usize, what: &'static str) -> TierError {
     TierError::Refused { tier: TIER, inst: Some(u32_of(inst)), what }
 }
 
+/// The source and member number of an inline assembly projection.
+fn projection(view: &View<'_>, inst: usize) -> Option<(usize, u32)> {
+    if view.op(inst) != Op::Project {
+        return None;
+    }
+    let at = to_idx(at_u32(view.data, inst));
+    let src = to_idx(at_u32(view.extra, at));
+    (view.op(src) == Op::Asm).then_some((src, at_u32(view.extra, at + 1)))
+}
+
 /// The subset check (x86_64.rs `check_x64_subset`) of `asm` instruction `inst` and of a
 /// `project` of one; `None` for any other instruction.
 pub(super) fn check(view: &View<'_>, inst: usize) -> Option<Result<(), TierError>> {
-    match view.op(inst) {
-        Op::Asm => Some(place(view, inst, false).map(|_| ()).map_err(|why| refused(inst, why))),
-        Op::Project => {
-            let at = to_idx(at_u32(view.data, inst));
-            let src = to_idx(at_u32(view.extra, at));
-            if view.op(src) != Op::Asm {
-                return None;
-            }
-            let members = view.members(ty_at(view.tys, src)).len();
-            Some(match members >= 2 && to_idx(at_u32(view.extra, at + 1)) < members {
-                true => Ok(()),
-                false => Err(refused(inst, "an x86-64 `project` of an `asm` that is not one of its two or more outputs")),
-            })
-        }
-        _ => None,
+    if view.op(inst) == Op::Asm {
+        return Some(place(view, inst, false).map(|_| ()).map_err(|why| refused(inst, why)));
     }
+    let (src, member) = projection(view, inst)?;
+    let members = view.members(ty_at(view.tys, src)).len();
+    Some(match members >= 2 && to_idx(member) < members {
+        true => Ok(()),
+        false => Err(refused(inst, "an x86-64 `project` of an `asm` that is not one of its two or more outputs")),
+    })
 }
 
 /// Reserve one contiguous slot per output of a multi-output `asm`.
@@ -317,7 +367,7 @@ fn render_and_assemble<'a>(
     code: &mut Vec<u8, Alloc<'a>>,
     inst: usize,
     block: &Block,
-) -> Result<(), TierError> using alloc: Alloc<'a> {
+) -> Result<AsmEffects, TierError> using alloc: Alloc<'a> {
     let mut text = scratch_vec(cap::Vec::new());
     let id = view.operands(inst).asm();
     for piece in view.asm_pieces_of(id) {
@@ -362,7 +412,11 @@ fn render_and_assemble<'a>(
     }
     let got_mode = call_mode == CallMode::GotSlot;
     let mut sym_sites = scratch_vec(cap::Vec::new());
-    assemble::assemble(&text, got_mode, code, &mut sym_sites).map_err(|why| refused(inst, why))?;
+    let mut effects = assemble::assemble(&text, got_mode, code, &mut sym_sites).map_err(|why| refused(inst, why))?;
+    // A specific reason takes precedence even when the author claimed purity.
+    if !block.pure && effects.0 == 0 {
+        effects.0 = AsmEffects::OPAQUE;
+    }
     let reloc_kind = if got_mode { RelocKind::GotPc32 } else { RelocKind::Pc32 };
     for site in sym_sites.iter() {
         let ref_id = block
@@ -381,7 +435,7 @@ fn render_and_assemble<'a>(
             addend: -4,
         });
     }
-    Ok(())
+    Ok(effects)
 }
 
 /// Emits one `naked_asm!` instruction inside a `#[unsafe(naked)]` x86-64 function (zero prologue/epilogue).
@@ -393,31 +447,23 @@ pub(super) fn emit_naked<'a>(
     code: &mut Vec<u8, Alloc<'a>>,
     inst: usize,
     alloc: Alloc<'a>,
-) -> Result<(), TierError> {
+) -> Result<AsmEffects, TierError> {
     let block = place(view, inst, true).map_err(|why| refused(inst, why))?;
     with alloc = alloc { render_and_assemble(view, names, call_mode, out, code, inst, &block) }
 }
 
 /// Emits `asm` instruction `inst`, or a `project` of one: `true` when `inst` was one of them.
 pub(super) fn emit<'a>(
-    ctx: &X64EmitCtx<'_, 'a>,
+    ctx: &mut X64EmitCtx<'_, 'a>,
     out: &mut Emitted<'a>,
     code: &mut Vec<u8, Alloc<'a>>,
     inst: usize,
 ) -> Result<bool, TierError> {
     let view = &ctx.view;
-    match view.op(inst) {
-        Op::Asm => {}
-        Op::Project => {
-            let at = to_idx(at_u32(view.data, inst));
-            let src = to_idx(at_u32(view.extra, at));
-            if view.op(src) != Op::Asm {
-                return Ok(false);
-            }
-            project(ctx, code, inst, src, at_u32(view.extra, at + 1))?;
-            return Ok(true);
-        }
-        _ => return Ok(false),
+    if view.op(inst) != Op::Asm {
+        let Some((src, member)) = projection(view, inst) else { return Ok(false) };
+        project(ctx, code, inst, src, member)?;
+        return Ok(true);
     }
     let block = place(view, inst, false).map_err(|why| refused(inst, why))?;
 
@@ -439,12 +485,17 @@ pub(super) fn emit<'a>(
             X64Loc::GprSpill(s) | X64Loc::XmmSpill(s) => x64::load_disp(code, 8, p.reg, RSP, spill_off(ctx.spill_base, s)),
             X64Loc::Xmm(x) => x64::mov_xmm_to_gpr(code, is_fp_ty(ty_at(view.tys, to_idx(v))) == Some(true), p.reg, x),
             X64Loc::None => ctx.remat_gpr(code, v, p.reg)?,
-            _ => return Err(refused(inst, "an x86-64 `asm!` input held other than in a general or float register, a spill slot or a constant")),
+            X64Loc::VecSpill(_) | X64Loc::Vec256Spill(_) | X64Loc::Vec512Spill(_)
+            | X64Loc::GprPair(..) | X64Loc::XmmPair(..) | X64Loc::PairSpill(..)
+            | X64Loc::AsmSpill(_) | X64Loc::WideOvfSpill(_) => {
+                return Err(refused(inst, "an x86-64 `asm!` input held other than in a general or float register, a spill slot or a constant"));
+            }
         }
     }
 
     // 3. The template.
-    with alloc = ctx.alloc { render_and_assemble(view, ctx.names, ctx.call_mode, out, code, inst, &block) }?;
+    let effects = with alloc = ctx.alloc { render_and_assemble(view, ctx.names, ctx.call_mode, out, code, inst, &block) }?;
+    ctx.asm_effects.merge(effects);
 
     // 4. Outputs.
     let loc = at_loc(ctx.loc_of, inst);
@@ -462,7 +513,11 @@ pub(super) fn emit<'a>(
             (X64Loc::Gpr(_), None) => {}
             (X64Loc::GprSpill(s) | X64Loc::XmmSpill(s), _) => x64::store_disp(code, 8, p.reg, RSP, spill_off(ctx.spill_base, s)),
             (X64Loc::Xmm(x), Some(double)) => x64::mov_gpr_to_xmm(code, double, x, p.reg),
-            _ => return Err(refused(inst, "an x86-64 `asm!` result placed other than in a register or spill slot of its type")),
+            (X64Loc::Gpr(_), Some(_)) | (X64Loc::Xmm(_), None)
+            | (X64Loc::VecSpill(_) | X64Loc::Vec256Spill(_) | X64Loc::Vec512Spill(_)
+                | X64Loc::GprPair(..) | X64Loc::XmmPair(..) | X64Loc::PairSpill(..) | X64Loc::WideOvfSpill(_), _) => {
+                return Err(refused(inst, "an x86-64 `asm!` result placed other than in a register or spill slot of its type"));
+            }
         }
     }
     Ok(true)
@@ -540,5 +595,87 @@ fn parallel_move(code: &mut Vec<u8, Alloc<'_>>, moves: &mut [(XReg, XReg)]) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_code::record::{Space, Symbol};
+    use blaze_lir::{
+        Ty,
+        builder::{AsmOperand, AsmPiece, Builder, Full, Param, RegKind, Variadic},
+        func::{AsmOperandKind, AsmRec, BlockKind, Conv, FnAttrs},
+    };
+    use blaze_tier::{Machine, record};
+
+    use super::CallMode;
+    use super::super::{emit_opt_x64, tests::NoNames};
+
+    // Deliberately mislabel hardware reads as pure. Inspect the sealed bytes only,
+    // so these fixtures require neither a native x86 host nor the RNG extensions.
+    fn assert_markers(text: &str, options: u32, expected: &[&str]) {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::SysV64, Variadic::No, &[], &[Param::of(Ty::I32)]);
+        b.set_signature(sig);
+        let naked = options & AsmRec::NAKED != 0;
+        if naked {
+            b.set_attrs(FnAttrs(FnAttrs::NAKED));
+        }
+        let output = [AsmOperand { kind: AsmOperandKind::Out, reg: "eax", reg_kind: RegKind::Reg, aux: 0 }];
+        let id = b.asm_block(&[AsmPiece::Text(text)], if naked { &[] } else { &output }, options, "");
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        if naked {
+            b.asm(id, Ty::NONE, &[]);
+            b.unreachable();
+        } else {
+            let result = b.asm(id, Ty::I32, &[]);
+            b.ret(&[result]);
+        }
+        let func = b.finish_verified().expect("asm LIR verifies");
+        for fast in [false, true] {
+            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::GotSlot, Machine::X64_LEVEL, fast, alloc)
+                .unwrap_or_else(|err| panic!("emit {text}: {err:?}"));
+            let bytes = record::encoded(&record::seal(emitted).unwrap(), alloc);
+            assert!(bytes.as_slice().starts_with(b"bzcode10"));
+            let view = record::read(bytes.as_slice()).unwrap();
+            assert!(view.is_x86_64());
+            assert_eq!((view.words(), view.relocs()), (0, 0), "{text}");
+            assert_eq!(view.targets(), expected.len(), "{text}");
+            for &name in expected {
+                assert!((0..view.targets()).any(|i| {
+                    let t = view.target(i);
+                    t.space == Space::WeakOutside && t.symbol == Symbol::of_name(name) && view.name(t.symbol) == Some(name)
+                }), "{text} missing {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn hardware_effects_override_pure_and_survive_sealing() {
+        let pure = AsmRec::PURE | AsmRec::NOMEM;
+        for (text, name) in [
+            ("rdtsc", "__blaze_x86_64_rdtsc"),
+            ("rdtscp", "__blaze_x86_64_rdtscp"),
+            ("rdrand eax", "__blaze_x86_64_rdrand"),
+            ("rdseed eax", "__blaze_x86_64_rdseed"),
+            ("syscall", "__blaze_x86_64_syscall"),
+        ] {
+            assert_markers(text, pure, &[name]);
+        }
+        assert_markers("rdtsc\nrdtsc\nrdseed eax", pure, &["__blaze_x86_64_rdtsc", "__blaze_x86_64_rdseed"]);
+    }
+
+    #[test]
+    fn opaque_asm_and_naked_asm_are_untraced_but_pure_controls_are_clean() {
+        let pure = AsmRec::PURE | AsmRec::NOMEM;
+        let naked = AsmRec::NAKED | AsmRec::NORETURN;
+        assert_markers("nop /* rdtsc */\nmov eax, 1", pure, &[]);
+        assert_markers("cpuid", pure, &[]);
+        assert_markers("cpuid", AsmRec::NOSTACK, &["__blaze_x86_64_impure_asm"]);
+        assert_markers("mov eax, 1", 0, &["__blaze_x86_64_impure_asm"]);
+        assert_markers("mov eax, 1\nret", naked, &["__blaze_x86_64_impure_asm"]);
+        assert_markers("rdtscp\nret", naked, &["__blaze_x86_64_rdtscp"]);
     }
 }

@@ -1538,6 +1538,10 @@ fn emit_mfunc_ssa_a64_inner<'a>(
         allocate_mfunc(&mut sel.mfunc, mra_opts, alloc)
     }
     .map_err(|e| map_mra_err(e, fast_or_sfi, mra_origin))?;
+    // Even without spills, the dynamic frame restores SP from X28 in the epilogue.
+    if sel.has_dyn_alloca && mra_out.clobbers.clobbered.0 & (1u64 << 28) != 0 {
+        return Err(map_mra_err(MRaError::ClobberedSpillBase { reg: PReg::X28 }, fast_or_sfi, mra_origin));
+    }
 
     // 8. Exact AAPCS64 / preserve_all_cold prologue & epilogue lowering + incoming stack-arg patching.
     let frame_info = insert_prologue_epilogue(
@@ -1823,8 +1827,15 @@ pub(super) fn map_mra_err(err: MRaError, fast_mode: bool, origin: Option<&LirOri
         },
         MRaError::InvalidSpillOffset { .. } => TierError::TooLarge {
             tier: TIER,
-            what: "misel mra: a spill slot offset past u32, or a misaligned spill base (InvalidSpillOffset)",
+            what: "misel mra: a spill slot offset past its limit, or an invalid spill base register or alignment (InvalidSpillOffset)",
         },
+        MRaError::ClobberedSpillBase { reg } => refused(None, match reg {
+            PReg::Sp => "misel mra: clobbered SP spill base (ClobberedSpillBase)",
+            PReg::X28 => "misel mra: clobbered X28 dynamic frame spill base (ClobberedSpillBase)",
+            PReg::Gpr(_) | PReg::V(_) | PReg::Xzr | PReg::Nzcv => {
+                "misel mra: clobbered spill base register (ClobberedSpillBase)"
+            }
+        }),
         MRaError::UnsupportedVRegClass { .. } => {
             refused(None, "misel mra: a live vreg of class Nzcv, which has no register or spill form (UnsupportedVRegClass)")
         }
@@ -5984,6 +5995,24 @@ pub(super) fn emit_vec_minmax64_raw(mfunc: &mut MFunc<'_>, dst: VReg, op: Op, va
     push_vec_alu(mfunc, dst, VecAluOp::Bsl, va, Some(vb), 0);
 }
 
+/// FMINNM/FMAXNM propagate signaling NaNs opposite a number. FMIN(x, x)
+/// quiets them without changing numbers (including signed zero) or the source SSA value.
+pub(super) fn quiet_numeric_operand(mfunc: &mut MFunc<'_>, src: MReg, ty: Ty) -> MReg {
+    let double = ty.lane() == Ty::F64;
+    if ty.is_vector() {
+        let dst = mfunc.alloc_vreg(VRegClass::Vec128);
+        push_vec_alu(mfunc, dst, VecAluOp::Fmin, src, Some(src), if double { 3 } else { 2 });
+        MReg::V(dst)
+    } else {
+        let dst = MReg::V(mfunc.alloc_vreg(if double { VRegClass::Fp64 } else { VRegClass::Fp32 }));
+        mfunc.push_inst(
+            MOp::FpAlu { op: FpAluOp::Fmin, dst, rn: src, rm: Some(src), ra: None, double },
+            MInstFlags::NONE,
+        );
+        dst
+    }
+}
+
 pub(super) fn emit_vec_alu_raw(
     mfunc: &mut MFunc<'_>,
     dst: VReg,
@@ -6007,6 +6036,17 @@ pub(super) fn emit_vec_alu_raw(
             VecAluOp::SshrImm { shift }
         }
     } else {
+        if matches!(op, Op::Shl | Op::Lshr | Op::Ashr) {
+            // NEON reads a signed byte. LIR reduces counts modulo the lane width first.
+            let mut bytes = [0; 16];
+            for lane in bytes.chunks_exact_mut(1usize << elem_size) {
+                lane[0] = (8u8 << elem_size) - 1;
+            }
+            let mask = materialize_vec16_bytes_raw(mfunc, bytes);
+            let counts = mfunc.alloc_vreg(VRegClass::Vec128);
+            push_vec_alu(mfunc, counts, VecAluOp::And, rm.expect("shift count"), Some(MReg::V(mask)), 0);
+            rm = Some(MReg::V(counts));
+        }
         if matches!(op, Op::Lshr | Op::Ashr) {
             let neg = mfunc.alloc_vreg(VRegClass::Vec128);
             push_vec_alu(mfunc, neg, VecAluOp::Neg, rm.expect("shift count"), None, elem_size);
@@ -8540,6 +8580,11 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         };
         let rn = self.get_val(a, false);
         let rm = self.get_val(b, false);
+        let (rn, rm) = if matches!(fp_op, FpAluOp::FminNm | FpAluOp::FmaxNm) {
+            (quiet_numeric_operand(&mut self.mfunc, rn, ty), quiet_numeric_operand(&mut self.mfunc, rm, ty))
+        } else {
+            (rn, rm)
+        };
         let ra = acc.map(|v| self.get_val(v, false));
         let dst = self.alloc_res_vreg(inst, ty);
         self.push_fp_alu(fp_op, dst, rn, Some(rm), ra, ty == Ty::F64);
@@ -8639,6 +8684,13 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                     None
                 };
                 (const_shift.is_none().then(|| self.get_val(b, false)), const_shift)
+            };
+            let (rn, rm) = if matches!(op, Op::FminNum | Op::FmaxNum) {
+                let lhs = quiet_numeric_operand(&mut self.mfunc, rn, res_ty);
+                let rhs = quiet_numeric_operand(&mut self.mfunc, rm.expect("binary min/max"), res_ty);
+                (lhs, Some(rhs))
+            } else {
+                (rn, rm)
             };
             emit_vec_alu_raw(&mut self.mfunc, dst, op, vec_op, elem_size, rn, rm, const_shift);
             return Ok(());
@@ -12216,13 +12268,12 @@ fn select_mfunc_ssa<'a>(
         .map_err(|_| TierError::TooLarge { tier: TIER, what: "local stack slots" })?;
     // `spill_base_off` is finalized after `plan_osr_loops` reserves any OSR live-value cells.
 
-    blaze_own::with_brand(|brand| -> Result<SelectOut<'a>, TierError> {
-    let balloc = blaze_own::BrandedAlloc::new(alloc, brand);
+    blaze_own::BrandedAlloc::scope(alloc, |balloc| -> Result<SelectOut<'a>, TierError> {
 
     // 3. Populate per-instruction metadata (`inst_sel`, `inst_lower`) in two single-slab SoAs.
     let mut inst_sel = blaze_own::LinearGuard::new(
         InstSelSoa::from_elem_in(
-            &balloc,
+            balloc,
             InstSelRow {
                 inst_block: 0,
                 const_u64: None,
@@ -12232,11 +12283,11 @@ fn select_mfunc_ssa<'a>(
             },
             n_insts,
         ),
-        |v| v.free(&balloc),
+        |v| v.free(balloc),
     );
     let mut inst_lower = blaze_own::LinearGuard::new(
         InstLowerSoa::from_elem_in(
-            &balloc,
+            balloc,
             InstLowerRow {
                 val_vreg: NONE_U32,
                 result_pair: (NONE_U32, NONE_U32),
@@ -12244,7 +12295,7 @@ fn select_mfunc_ssa<'a>(
             },
             n_insts,
         ),
-        |v| v.free(&balloc),
+        |v| v.free(balloc),
     );
     {
         let (inst_block, const_u64, _, flags, _pattern) = inst_sel.columns_mut();
@@ -12395,7 +12446,7 @@ fn select_mfunc_ssa<'a>(
         }
     }
 
-    match_patterns(view, &mut *inst_sel, &slot_off, opts.machine.features & Machine::DOTPROD != 0, &balloc);
+    match_patterns(view, &mut *inst_sel, &slot_off, opts.machine.features & Machine::DOTPROD != 0, balloc);
 
     // 4. Create `MFunc`, pre-allocate entry `MBlock`s and block-parameter `VReg`s.
     let fn_sig = view.sig(SigId(view.head.sig));
@@ -12438,11 +12489,11 @@ fn select_mfunc_ssa<'a>(
     let mut has_landing_blocks = false;
     let mut block_sel = blaze_own::LinearGuard::new(
         BlockSelSoa::from_elem_in(
-            &balloc,
+            balloc,
             BlockSelRow { mblock: MBlock(0), is_cleanup: false },
             n_blocks,
         ),
-        |v| v.free(&balloc),
+        |v| v.free(balloc),
     );
     {
         let is_cleanup_block = block_sel.is_cleanups_mut();
@@ -14584,6 +14635,83 @@ mod tests {
             internal_fast_calls: &[],
             fast_mode: false,
             sfi: None,
+        }
+    }
+
+    #[test]
+    fn numeric_minmax_quiets_both_inputs_before_combining() {
+        use super::{FpAluOp, MOp, VecAluOp};
+        let alloc = test_alloc();
+        for (scalar, vector, snan) in [
+            (Ty::F32, Ty::vector(Scalar::F32, 4).unwrap(), 0x7f80_0001u128),
+            (Ty::F64, Ty::vector(Scalar::F64, 2).unwrap(), 0x7ff0_0000_0000_0001u128),
+        ] {
+            for (op, fp, neon) in [
+                (Op::FminNum, FpAluOp::FminNm, VecAluOp::FminNm),
+                (Op::FmaxNum, FpAluOp::FmaxNm, VecAluOp::FmaxNm),
+            ] {
+                for ty in [scalar, vector] {
+                    let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+                    let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(scalar)]);
+                    b.set_signature(sig);
+                    let entry = b.create_block(BlockKind::Normal);
+                    b.begin(entry);
+                    let p = b.param(Ty::PTR);
+                    let x = b.load(ty, Flags::NONE, p, 0, MemAttrs::aligned(2));
+                    let y = if ty.is_vector() {
+                        b.load(ty, Flags::NONE, p, 16, MemAttrs::aligned(2))
+                    } else {
+                        b.fconst(ty, snan)
+                    };
+                    let z = b.binary(op, Flags::NONE, x, y);
+                    let result = if ty.is_vector() { b.extract(z, 0) } else { z };
+                    b.ret(&[result]);
+                    let func = b.finish_checked().unwrap();
+                    let verified = verify(func.view()).unwrap();
+                    let view = verified.view();
+                    let layout = super::compute_block_layout(&view, alloc);
+                    let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc).unwrap();
+                    let mut steps = sel.mfunc.ops.iter().filter_map(|inst| {
+                        if let MOp::FpAlu { op, dst, rn, rm: Some(rm), double, .. } = *inst {
+                            if !ty.is_vector() && (op == fp || op == FpAluOp::Fmin) {
+                                assert_eq!(double, scalar == Ty::F64);
+                                return Some((op == fp, dst, rn, rm));
+                            }
+                        }
+                        if let MOp::VecAlu { op, dst, rn, rm: Some(rm), elem_size } = *inst {
+                            if ty.is_vector() && (op == neon || op == VecAluOp::Fmin) {
+                                assert_eq!(elem_size, if scalar == Ty::F64 { 3 } else { 2 });
+                                return Some((op == neon, dst, rn, rm));
+                            }
+                        }
+                        None
+                    });
+                    let (first, a, x0, x1) = steps.next().unwrap();
+                    let (second, b, y0, y1) = steps.next().unwrap();
+                    assert!(!first && !second);
+                    assert_eq!(x0, x1);
+                    assert_eq!(y0, y1);
+                    assert_ne!(x0, y0);
+                    let (combine, _, lhs, rhs) = steps.next().unwrap();
+                    assert!(combine);
+                    assert_eq!((lhs, rhs), (a, b));
+                    assert!(steps.next().is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn spill_base_clobber_is_a_register_refusal_not_an_offset_limit() {
+        use super::{MRaError, PReg, map_mra_err};
+        for fast in [false, true] {
+            for (reg, name) in [(PReg::Sp, "SP"), (PReg::X28, "X28")] {
+                let err = map_mra_err(MRaError::ClobberedSpillBase { reg }, fast, None);
+                let TierError::Refused { what, .. } = err else { panic!("expected clobber refusal") };
+                assert!(what.contains(name) && what.contains("ClobberedSpillBase"));
+            }
+            let limit = map_mra_err(MRaError::InvalidSpillOffset { off: u32::MAX }, fast, None);
+            assert!(matches!(limit, TierError::TooLarge { .. }));
         }
     }
 
@@ -19208,12 +19336,14 @@ mod tests {
             let s31 = b.convert(Op::Splat, Flags::NONE, v4, k31);
             let masked = b.binary(Op::And, Flags::NONE, s12, s31);
             let shifted = b.binary(Op::Lshr, Flags::NONE, vw, masked);
+            let variable = b.binary(Op::Lshr, Flags::NONE, vw, vw);
 
             b.store(Flags::NONE, r32_8h, dst, 0, MemAttrs::aligned(4));
             b.store(Flags::NONE, r32_16b, dst, 16, MemAttrs::aligned(4));
             b.store(Flags::NONE, r16_16b, dst, 32, MemAttrs::aligned(4));
             b.store(Flags::NONE, r64_4s, dst, 48, MemAttrs::aligned(4));
             b.store(Flags::NONE, shifted, dst, 64, MemAttrs::aligned(4));
+            b.store(Flags::NONE, variable, dst, 80, MemAttrs::aligned(4));
             b.ret(&[]);
 
             let func = b.finish_checked().expect("rev+shift finish");
@@ -19239,20 +19369,23 @@ mod tests {
             #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
             {
                 let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
-                // SAFETY: Valid AAPCS64 function matching `(*const u32, *mut u32)`.
+                #[repr(C, align(16))]
+                struct Aligned16<T>(T);
+                // SAFETY: Valid AAPCS64 function matching `(*const u32, *mut u32)` with 16-byte aligned buffers.
                 let f: extern "C" fn(*const u32, *mut u32) = unsafe { exec.as_fn() };
-                let input = [0x0102_0304u32, 0x1122_3344, 0xaabb_ccdd, 0xfeed_face];
-                let mut out = [0u32; 20];
-                f(input.as_ptr(), out.as_mut_ptr());
+                let input = Aligned16([0x0102_0304u32, 0x1122_3344, 0xaabb_ccdd, 0xfeed_face]);
+                let mut out = Aligned16([0u32; 24]);
+                f(input.0.as_ptr(), out.0.as_mut_ptr());
                 for i in 0..4 {
-                    assert_eq!(out[i], input[i].rotate_right(16), "rev32.8h lane {i}");
-                    assert_eq!(out[4 + i], input[i].swap_bytes(), "rev32.16b lane {i}");
-                    let lo = (input[i] as u16).swap_bytes() as u32;
-                    let hi = ((input[i] >> 16) as u16).swap_bytes() as u32;
-                    assert_eq!(out[8 + i], lo | (hi << 16), "rev16.16b lane {i}");
-                    assert_eq!(out[16 + i], input[i] >> 12, "masked const ushr lane {i}");
+                    assert_eq!(out.0[i], input.0[i].rotate_right(16), "rev32.8h lane {i}");
+                    assert_eq!(out.0[4 + i], input.0[i].swap_bytes(), "rev32.16b lane {i}");
+                    let lo = (input.0[i] as u16).swap_bytes() as u32;
+                    let hi = ((input.0[i] >> 16) as u16).swap_bytes() as u32;
+                    assert_eq!(out.0[8 + i], lo | (hi << 16), "rev16.16b lane {i}");
+                    assert_eq!(out.0[16 + i], input.0[i] >> 12, "masked const ushr lane {i}");
+                    assert_eq!(out.0[20 + i], input.0[i] >> (input.0[i] & 31), "variable ushr lane {i}");
                 }
-                assert_eq!(&out[12..16], &[input[1], input[0], input[3], input[2]], "rev64.4s");
+                assert_eq!(&out.0[12..16], &[input.0[1], input.0[0], input.0[3], input.0[2]], "rev64.4s");
             }
         }
     }

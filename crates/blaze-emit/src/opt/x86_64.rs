@@ -28,7 +28,7 @@ use blaze_lir::{
     AtomicRmw, Block, Flags, FloatCond, IntCond, Op, Ordering, Ty, View,
     func::{BlockKind, Conv, Ext, IntrinsicId, ParamKind, ParamRec, RefId, RefKind, SigId},
 };
-use blaze_own::{Alloc, BTreeMap, BrandedAlloc, LinearGuard, Vec, soa, with_brand};
+use blaze_own::{Alloc, BTreeMap, BrandedAlloc, LinearGuard, Vec, soa};
 use blaze_tier::{Emitted, Names, Outside, Reloc, RelocKind, TierError, TierName};
 use super::lir_helpers::resolve_outside_emitted as resolve_x64_outside;
 
@@ -1966,6 +1966,7 @@ struct X64VaStart {
 
 /// Per-function emission context for Phase 4 of [`emit_opt_x64`].
 pub(crate) struct X64EmitCtx<'b, 'a> {
+    asm_effects: asm::AsmEffects,
     c_routines: CRoutineTargets<'a>,
     view: View<'b>,
     va_start: Option<X64VaStart>,
@@ -2707,11 +2708,12 @@ fn emit_opt_x64_inner<'a>(
         }
         let mut out = Emitted::new_in(alloc);
         out.is_x86_64 = true;
+        let mut effects = asm::AsmEffects::default();
         let mut code: Vec<u8, Alloc<'a>> = Vec::new_in(alloc);
         let range = view.block(Block(0));
         for inst in view.params(Block(0)).end..range.end {
             if view.op(inst) == Op::Asm {
-                asm::emit_naked(&view, names, call_mode, &mut out, &mut code, inst, alloc)?;
+                effects.merge(asm::emit_naked(&view, names, call_mode, &mut out, &mut code, inst, alloc)?);
             } else if view.op(inst) == Op::Unreachable {
                 break;
             } else {
@@ -2722,6 +2724,7 @@ fn emit_opt_x64_inner<'a>(
                 });
             }
         }
+        effects.record(&mut out);
         with alloc = alloc { out.code.extend_from_slice(&code); }
         return Ok((
             out,
@@ -2890,11 +2893,10 @@ fn emit_opt_x64_inner<'a>(
     };
 
     // 1. Precompute block ownership, use counts, constants, and loop depths (single-slab SoAs).
-    with_brand(|brand| -> Result<(Emitted<'a>, X64EmitStats), TierError> {
-    let balloc = BrandedAlloc::new(alloc, brand);
+    BrandedAlloc::scope(alloc, |balloc| -> Result<(Emitted<'a>, X64EmitStats), TierError> {
     let mut inst_soa = LinearGuard::new(
         X64InstTable::from_elem_in(
-            &balloc,
+            balloc,
             X64InstRow {
                 inst_block: 0,
                 use_count: 0,
@@ -2911,15 +2913,15 @@ fn emit_opt_x64_inner<'a>(
             },
             len,
         ),
-        |v| v.free(&balloc),
+        |v| v.free(balloc),
     );
     let mut blk_soa = LinearGuard::new(
         X64BlockTable::from_elem_in(
-            &balloc,
+            balloc,
             X64BlockRow { depth: 0, is_loop_header: false, byte_off: 0 },
             blocks,
         ),
-        |v| v.free(&balloc),
+        |v| v.free(balloc),
     );
     let entry_params = view.params(Block(0));
     let sret_param: Option<usize> = func_sig
@@ -4174,6 +4176,7 @@ fn emit_x64_body<'a>(
         None
     };
     let mut ctx = X64EmitCtx {
+        asm_effects: asm::AsmEffects::default(),
         c_routines: BTreeMap::new_in(alloc),
         view,
         va_start,
@@ -4387,7 +4390,7 @@ fn emit_x64_body<'a>(
                 }
             }
             let first_target = out.targets.len();
-            if asm::emit(&ctx, &mut out, &mut code, inst)? {
+            if asm::emit(&mut ctx, &mut out, &mut code, inst)? {
                 index_x64_outsides(&mut ctx.c_routines, &out, first_target);
                 inst += 1;
                 continue;
@@ -4503,6 +4506,7 @@ fn emit_x64_body<'a>(
             patch_x64_delta(&mut code, disp_at, disp_at + 4, cold_offset)?;
         }
     }
+    ctx.asm_effects.record(&mut out);
     with alloc = alloc { out.code.extend_from_slice(&code); }
     Ok(out)
 }
@@ -9056,6 +9060,11 @@ fn emit_x64_fp_call_ctrl_inst<'a>(
                     } else if name == b"llvm.x86.xgetbv" {
                         let (rd, sp) = ctx.dst_gpr(inst)?;
                         let xcr_v = at_u32(view.extra, at + 2);
+                        // XCR0 is feature detection. ECX=1 can observe the live
+                        // XINUSE bitmap, including state modified by earlier code.
+                        if at_opt(const_u64, to_idx(xcr_v)) != Some(0) {
+                            ctx.asm_effects.read_xstate();
+                        }
                         let rxcr = ctx.load_gpr(&mut code, xcr_v, R10)?;
                         copy_gpr(&mut code, false, R10, rxcr);
                         x64::push_r64(&mut code, RAX);
@@ -9163,7 +9172,7 @@ mod tests {
         }
     }
 
-    struct NoNames;
+    pub(super) struct NoNames;
 
     impl Names for NoNames {
         fn name(&self, _of: Outside) -> Option<Named<'_>> {
@@ -9511,25 +9520,30 @@ mod tests {
     #[test]
     fn emits_x86_xgetbv_target_intrinsic() {
         let alloc = test_alloc();
-        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
-        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I64)]);
-        b.set_signature(sig);
-        let entry = b.create_block(BlockKind::Normal);
-        b.begin(entry);
-        let xcr = b.param(Ty::I32);
-        let intr_sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I64)]);
-        let intr_id = b.intrinsic("llvm.x86.xgetbv", intr_sig);
-        let val = b.target_intrinsic(intr_id, &[xcr]);
-        b.ret(&[val]);
-        let func = b.finish_checked().expect("xgetbv LIR builds");
-
-        let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
-            .expect("llvm.x86.xgetbv emits on x86-64");
-        assert!(
-            emitted.code.windows(3).any(|w| w == [0x0F, 0x01, 0xD0]),
-            "expected xgetbv opcode 0F 01 D0 in {:02x?}",
-            emitted.code.as_slice()
-        );
+        for selector in [Some(0), Some(1), None] {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let input = b.param(Ty::I32);
+            let xcr = match selector {
+                Some(index) => b.iconst(Ty::I32, index),
+                None => input,
+            };
+            let intr_id = b.intrinsic("llvm.x86.xgetbv", sig);
+            let val = b.target_intrinsic(intr_id, &[xcr]);
+            b.ret(&[val]);
+            let func = b.finish_checked().expect("xgetbv LIR builds");
+            let emitted = emit_opt_x64(func.view(), &NoNames, CallMode::DirectBl, 0, alloc)
+                .expect("llvm.x86.xgetbv emits on x86-64");
+            assert!(emitted.code.windows(3).any(|w| w == [0x0F, 0x01, 0xD0]));
+            let marked = emitted.targets.iter().any(|target| {
+                target.space == blaze_code::record::Space::WeakOutside
+                    && target.symbol == Symbol::of_name("__blaze_x86_64_xgetbv")
+            });
+            assert_eq!(marked, selector != Some(0));
+        }
     }
 
     #[test]
@@ -11613,11 +11627,15 @@ mod tests {
             assert_eq!(em.relocs.len(), 1);
             assert_eq!(em.relocs[0].kind, want_kind);
             assert_eq!(em.relocs[0].addend, -4);
-            assert_eq!(em.targets.len(), 1);
+            assert_eq!(em.targets.len(), 2);
             assert_eq!(
-                em.targets[0],
+                em.targets[super::to_idx(em.relocs[0].target)],
                 blaze_code::record::Target { space: blaze_code::record::Space::Func, symbol: Symbol([0x42; 32]) }
             );
+            assert!(em.targets.iter().any(|target|
+                target.space == blaze_code::record::Space::WeakOutside
+                    && target.symbol == Symbol::of_name("__blaze_x86_64_impure_asm")
+            ));
 
             let em_c = emit_opt_x64(func.view(), &OneCName("blaze_naked_callee"), mode, Machine::X64_LEVEL, alloc)
                 .expect("naked x86-64 fn with C sym emits");
