@@ -150,7 +150,8 @@ impl FloatFn {
         match self {
             FloatFn::Minnum | FloatFn::Maxnum | FloatFn::Minimum | FloatFn::Maximum | FloatFn::Copysign => 2,
             FloatFn::Fma => 3,
-            _ => 1,
+            FloatFn::Roundeven | FloatFn::Nearbyint | FloatFn::Rint | FloatFn::Fabs | FloatFn::Sqrt
+            | FloatFn::Floor | FloatFn::Ceil | FloatFn::Trunc | FloatFn::Round => 1,
         }
     }
 

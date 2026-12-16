@@ -99,20 +99,20 @@ fn wrong<A: Allocator + Clone>(name: &str, ls: &Layouts<A>, id: LayoutId, w: &Wa
     if place != w.tag {
         out.push(format!("{name}: the tag at {place:?} (offset, bytes), want {:?}", w.tag));
     }
-    if let (Some(want), Some((_, s))) = (w.tag_valid, tag)
-        && (s.valid.start, s.valid.end) != want
-    {
-        out.push(format!("{name}: the tag's valid range {:?}, want {want:?}", (s.valid.start, s.valid.end)));
+    if let (Some(want), Some((_, s))) = (w.tag_valid, tag) {
+        if (s.valid.start, s.valid.end) != want {
+            out.push(format!("{name}: the tag's valid range {:?}, want {want:?}", (s.valid.start, s.valid.end)));
+        }
     }
     for &(v, value) in w.writes {
         let written = ls.tag_write(id, v).map(|t| t.value);
         if written != value {
             out.push(format!("{name}: variant {v} writes {written:x?}, want {value:x?}"));
         }
-        if let Some(bits) = written
-            && ls.variant_of_tag(id, bits) != Some(v)
-        {
-            out.push(format!("{name}: variant {v}'s value {bits:#x} reads as {:?}", ls.variant_of_tag(id, bits)));
+        if let Some(bits) = written {
+            if ls.variant_of_tag(id, bits) != Some(v) {
+                out.push(format!("{name}: variant {v}'s value {bits:#x} reads as {:?}", ls.variant_of_tag(id, bits)));
+            }
         }
     }
     if let Some(want) = w.scalar {

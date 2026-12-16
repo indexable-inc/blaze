@@ -1071,12 +1071,10 @@ pub struct ClosureOf {
 
 /// Ground type `ty` as a closure, or `None`.
 pub fn closure_of(ground: PTys<'_>, ty: PTy) -> Option<ClosureOf> {
-    match ground.node(ty).ok()? {
-        blaze_typeck::PNode::Closure { owner, ordinal, args } => {
-            Some(ClosureOf { owner, owner_args: args, ordinal })
-        }
-        _ => None,
-    }
+    let Some(&blaze_typeck::PNode::Closure { owner, ordinal, args }) = ground.get(ty) else {
+        return None;
+    };
+    Some(ClosureOf { owner, owner_args: args, ordinal })
 }
 
 /// One built function.

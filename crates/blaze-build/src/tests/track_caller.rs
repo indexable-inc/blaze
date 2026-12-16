@@ -255,13 +255,11 @@ fn has_direct_call_sig(view: blaze_lir::func::View<'_>, want_params: &[Ty], want
     use blaze_lir::Op;
     (0..view.len()).any(|inst| {
         let mut o = view.operands(inst);
-        let sig = match view.op(inst) {
-            Op::Call | Op::Invoke | Op::TailCall => {
-                let _callee = o.reference();
-                o.sig()
-            }
-            _ => return false,
-        };
+        if !matches!(view.op(inst), Op::Call | Op::Invoke | Op::TailCall) {
+            return false;
+        }
+        let _callee = o.reference();
+        let sig = o.sig();
         let s = view.sig(sig);
         s.params.len() == want_params.len()
             && s.params.iter().zip(want_params).all(|(p, &w)| Ty(p.ty) == w)

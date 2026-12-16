@@ -219,7 +219,7 @@ fn inst(line: &str) -> Inst<'_> {
     }
     let (def, after) = match line.split_once(" = ") {
         Some((d, a)) if d.starts_with('v') && !d.contains(' ') => (Some(d), a),
-        _ => (None, line),
+        Some(_) | None => (None, line),
     };
     let (token, rest) = after.split_once(' ').unwrap_or((after, ""));
     let op = token.split('.').next().unwrap_or(token);

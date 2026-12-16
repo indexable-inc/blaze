@@ -54,3 +54,12 @@ fn a_cut_row_is_read_by_name() {
     assert_eq!(row_panic("t", [("target_os", Some("macos"))].into_iter()), Err(UnitPanicError::NoPanicAtom { triple: "t" }));
     assert_eq!(row_panic("t", [("panic", Some("immediate-abort"))].into_iter()), Err(UnitPanicError::Value { triple: "t", written: Some("immediate-abort") }));
 }
+
+#[test]
+fn a_cut_requires_one_consistent_panic_strategy() {
+    for (first, second) in [("abort", Some("unwind")), ("unwind", Some("abort")), ("abort", None), ("unwind", Some("unknown"))] {
+        let atoms = [("panic", Some(first)), ("unix", None), ("panic", second)];
+        assert_eq!(row_panic("t", atoms.into_iter()), Err(UnitPanicError::Value { triple: "t", written: second }));
+    }
+    assert_eq!(row_panic("t", [("panic", Some("abort")); 2].into_iter()), Ok(ProfilePanic::Abort));
+}

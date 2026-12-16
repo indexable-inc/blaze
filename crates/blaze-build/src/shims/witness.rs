@@ -360,11 +360,10 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
         if self.adts.nounwind(owner) == Some(true) {
             attrs.0 |= FnAttrs::NOUNWIND;
         }
-        if let Some(proof) = self.adts.pure_proof(owner)
-            && proof.item() == owner
-            && proof.authorizes_lir_pure()
-        {
-            attrs = attrs.with_pure();
+        if let Some(proof) = self.adts.pure_proof(owner) {
+            if proof.item() == owner && proof.authorizes_lir_pure() {
+                attrs = attrs.with_pure();
+            }
         }
         self.b.set_attrs(attrs);
         let caller_sret = if matches!(output_pass, Pass::Ref | Pass::Memory { .. }) {
@@ -378,14 +377,14 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
         };
         let concrete_result = match (output_adapt, caller_sret) {
             (Adapt::Unchanged, _) | (_, Some(_)) => caller_sret,
-            _ => {
+            (Adapt::Indirect | Adapt::Enum(_), None) => {
                 let slot = self.new_slot(output_layout, SlotKind::Temp)?;
                 Some(self.b.slot_addr(slot))
             }
         };
         let erased_result = match output_adapt {
             Adapt::Enum(bridge) => Some(self.witness_enum_buffer(bridge)),
-            _ => concrete_result,
+            Adapt::Indirect | Adapt::Unchanged => concrete_result,
         };
         let mut call_args = Vec::with_capacity_in(callee_params.len(), self.alloc);
         call_args.extend(erased_result);
@@ -414,7 +413,7 @@ impl<A: Allocator + Copy> ShimCx<'_, '_, '_, A> {
                         self.copy_witness_enum(bridge, concrete, erased, true)?;
                         erased
                     }
-                    _ => concrete,
+                    Adapt::Indirect | Adapt::Unchanged => concrete,
                 };
                 call_args.push(erased);
                 needs_frame |=

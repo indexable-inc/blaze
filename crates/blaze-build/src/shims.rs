@@ -45,6 +45,61 @@ use blaze_code::record::{TrapKind, TrapSource};
 mod witness;
 pub use witness::build_witness_trampoline;
 
+// A sub-union conversion needs a destination for every possible source tag.
+// Resolve the whole mapping before emitting even a single switch arm.
+fn union_remap<A: Allocator + Copy>(src: &[PTy], dst: &[PTy], alloc: A) -> Result<Vec<u32, A>, BuildError> {
+    let mut index = crate::instance::PtyMap::new_in(alloc);
+    for (i, &ty) in dst.iter().enumerate() {
+        let tag = u32::try_from(i).map_err(|_| BuildError::Malformed { what: "a union variant index past u32" })?;
+        // Distinct generic members may ground to one type. Preserve the first tag.
+        if index.get(ty).is_none() {
+            index.set(ty, tag);
+        }
+    }
+    let mut tags = Vec::with_capacity_in(src.len(), alloc);
+    for &ty in src {
+        tags.push(index.get(ty).ok_or(BuildError::Malformed { what: "a remapped union missing a source member" })?);
+    }
+    Ok(tags)
+}
+
+// Pads in order of increasing cleanup depth share the older suffix. Each
+// segment emits just the new steps, newest first, then joins its predecessor.
+fn cleanup_segments<T: Copy>(pads: &[(usize, T)]) -> impl Iterator<Item = (T, core::ops::Range<usize>)> + '_ {
+    let mut previous = 0;
+    pads.iter().map(move |&(depth, pad)| {
+        let segment = previous..depth;
+        previous = depth;
+        (pad, segment)
+    })
+}
+
+#[cfg(test)]
+mod shim_plan_tests {
+    use super::*;
+
+    #[test]
+    fn shared_cleanup_emits_each_drop_once_even_for_equal_depths_and_gaps() {
+        let pads = [(0, 0), (2, 1), (2, 2), (5, 3)];
+        let mut segments = cleanup_segments(&pads);
+        assert_eq!(segments.next(), Some((0, 0..0)));
+        assert_eq!(segments.next(), Some((1, 0..2)));
+        assert_eq!(segments.next(), Some((2, 2..2)));
+        assert_eq!(segments.next(), Some((3, 2..5)));
+        assert_eq!(segments.next(), None);
+    }
+
+    #[test]
+    fn union_remap_is_total_and_keeps_source_order() {
+        let a = blaze_own::testing::heap().alloc();
+        let dst = [PTy(9), PTy(2), PTy(8), PTy(3), PTy(7), PTy(4), PTy(6), PTy(5), PTy(1)];
+        let tags = union_remap(&[PTy(1), PTy(9), PTy(3)], &dst, a).unwrap();
+        assert_eq!(&tags[..], &[8, 0, 3]);
+        assert!(union_remap(&[PTy(2), PTy(0)], &dst, a).is_err());
+        assert_eq!(union_remap(&[PTy(1)], &[PTy(1), PTy(1)], a).unwrap()[0], 0);
+    }
+}
+
 /// Preserve the fact a driver can produce before asking for this instance again.
 pub(crate) fn layout_error(error: LayoutError) -> BuildError {
     let ty = error.ty;
@@ -82,13 +137,13 @@ pub(crate) fn box_pointer_offset<A: Allocator + Copy>(
     let bad = || BuildError::Malformed { what: "an owned box without its wrapped pointer field" };
     let mut offset = 0u64;
     for _ in 0..16 {
-        match cx.ground.view().node(ty).map_err(|_| bad())? {
-            PNode::Ptr(..) | PNode::Ref(..) | PNode::OutRef(_) => return Ok(offset),
-            PNode::Pat(base, _) => {
-                ty = base;
-                continue;
-            }
-            _ => {}
+        let node = cx.ground.view().node(ty).map_err(|_| bad())?;
+        if matches!(node, PNode::Ptr(..) | PNode::Ref(..) | PNode::OutRef(_)) {
+            return Ok(offset);
+        }
+        if let PNode::Pat(base, _) = node {
+            ty = base;
+            continue;
         }
         let id = layouts.of(ty, cx).map_err(layout_error)?;
         if !matches!(layouts.get(id).fields, Fields::Struct { .. }) {
@@ -412,7 +467,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
     fn scalar(&self, x: V) -> Result<Value, BuildError> {
         match x {
             V::One(v) => Ok(v),
-            _ => Err(self.malformed("a scalar expected in a shim")),
+            V::None | V::Two(..) | V::Mem { .. } => Err(self.malformed("a scalar expected in a shim")),
         }
     }
 
@@ -695,7 +750,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 values.push(ptr);
                 Some(ptr)
             }
-            _ => None,
+            Pass::Ignore | Pass::Scalar { .. } | Pass::Wide { .. } | Pass::Words { .. } | Pass::Hfa { .. } => None,
         };
         for ((&v, &lay), &pass) in arg_vals.iter().zip(arg_lays.iter()).zip(arg_passes.iter()) {
             self.pass_arg(v, lay, pass, &mut values)?;
@@ -1015,10 +1070,13 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         len: Value,
         unwinding: bool,
     ) -> Result<Option<blaze_lir::Block>, BuildError> {
-        let elem = match self.node(g)? {
-            PNode::Slice(elem) => elem,
-            PNode::Str => return Ok(None),
-            _ => return Err(self.malformed("slice drop glue asked of non-slice type")),
+        let node = self.node(g)?;
+        let elem = if let PNode::Slice(elem) = node {
+            elem
+        } else if let PNode::Str = node {
+            return Ok(None);
+        } else {
+            return Err(self.malformed("slice drop glue asked of non-slice type"));
         };
         if !self.needs_drop_of(elem)? {
             return Ok(None);
@@ -1049,48 +1107,45 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let metadata_offset = pointer_offset.checked_add(i32::from(pointer_bytes))
             .ok_or(self.malformed("a `Box` pointer metadata offset past i32"))?;
         let pointer_align = MemAttrs::aligned(pointer_bytes.trailing_zeros() as u8);
-        match self.node(t)? {
-            PNode::Dynamic(_) => {
+        let node = self.node(t)?;
+        if let PNode::Dynamic(_) = node {
+            let data = self.b.load(Ty::PTR, Flags::NONE, p, pointer_offset, pointer_align);
+            let vt = self.b.load(Ty::PTR, Flags::NONE, p, metadata_offset, pointer_align);
+            let word = self.b.load(Ty::I64, Flags::NONE, vt, 0, MemAttrs::aligned(3));
+            let zero = self.b.iconst(Ty::I64, 0);
+            let set = self.b.icmp(IntCond::Ne, word, zero);
+            let yes = self.b.create_block(BlockKind::Normal);
+            let next = self.b.create_block(BlockKind::Normal);
+            self.b.br(Flags::NONE, set, (yes, &[]), (next, &[]));
+            self.b.begin(yes);
+            let f = self.b.load(Ty::PTR, Flags::NONE, vt, 0, MemAttrs::aligned(3));
+            let sig = self.b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+            let pad =
+                self.emit_void_call(ShimTarget::Pointer(f), sig, &[data], true, unwinding)?;
+            self.b.jump((next, &[]));
+            self.b.begin(next);
+            Ok(pad)
+        } else if let PNode::Slice(_) | PNode::Str = node {
+            let data = self.b.load(Ty::PTR, Flags::NONE, p, pointer_offset, pointer_align);
+            let len = self.b.load(Ty::I64, Flags::NONE, p, metadata_offset, pointer_align);
+            self.emit_slice_glue(t, data, len, unwinding)
+        } else {
+            if self.needs_drop_of(t)? {
+                let t_lay = self.layout(t)?;
                 let data = self.b.load(Ty::PTR, Flags::NONE, p, pointer_offset, pointer_align);
-                let vt = self.b.load(Ty::PTR, Flags::NONE, p, metadata_offset, pointer_align);
-                let word = self.b.load(Ty::I64, Flags::NONE, vt, 0, MemAttrs::aligned(3));
-                let zero = self.b.iconst(Ty::I64, 0);
-                let set = self.b.icmp(IntCond::Ne, word, zero);
-                let yes = self.b.create_block(BlockKind::Normal);
-                let next = self.b.create_block(BlockKind::Normal);
-                self.b.br(Flags::NONE, set, (yes, &[]), (next, &[]));
-                self.b.begin(yes);
-                let f = self.b.load(Ty::PTR, Flags::NONE, vt, 0, MemAttrs::aligned(3));
-                let sig = self.b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
-                let pad =
-                    self.emit_void_call(ShimTarget::Pointer(f), sig, &[data], true, unwinding)?;
-                self.b.jump((next, &[]));
-                self.b.begin(next);
-                Ok(pad)
-            }
-            PNode::Slice(_) | PNode::Str => {
-                let data = self.b.load(Ty::PTR, Flags::NONE, p, pointer_offset, pointer_align);
-                let len = self.b.load(Ty::I64, Flags::NONE, p, metadata_offset, pointer_align);
-                self.emit_slice_glue(t, data, len, unwinding)
-            }
-            _ => {
-                if self.needs_drop_of(t)? {
-                    let t_lay = self.layout(t)?;
-                    let data = self.b.load(Ty::PTR, Flags::NONE, p, pointer_offset, pointer_align);
-                    match self.layouts.get(t_lay).tail {
-                        Tail::Sized => self.emit_drop_sized_call(t, data, 0, unwinding),
-                        Tail::Slice { .. } => {
-                            let len = self.b.load(Ty::I64, Flags::NONE, p, metadata_offset, pointer_align);
-                            self.emit_drop_wide_call(t, data, len, Ty::I64, unwinding)
-                        }
-                        Tail::Dyn => {
-                            let vt = self.b.load(Ty::PTR, Flags::NONE, p, metadata_offset, pointer_align);
-                            self.emit_drop_wide_call(t, data, vt, Ty::PTR, unwinding)
-                        }
+                match self.layouts.get(t_lay).tail {
+                    Tail::Sized => self.emit_drop_sized_call(t, data, 0, unwinding),
+                    Tail::Slice { .. } => {
+                        let len = self.b.load(Ty::I64, Flags::NONE, p, metadata_offset, pointer_align);
+                        self.emit_drop_wide_call(t, data, len, Ty::I64, unwinding)
                     }
-                } else {
-                    Ok(None)
+                    Tail::Dyn => {
+                        let vt = self.b.load(Ty::PTR, Flags::NONE, p, metadata_offset, pointer_align);
+                        self.emit_drop_wide_call(t, data, vt, Ty::PTR, unwinding)
+                    }
                 }
+            } else {
+                Ok(None)
             }
         }
     }
@@ -1105,87 +1160,83 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
     ) -> Result<Vec<(i32, PTy), A>, BuildError> {
         let mut field_tys: Vec<PTy, A> = Vec::new_in(self.alloc);
         let mut closure_env: Option<(i32, LayoutId)> = None;
-        match self.node(ty)? {
-            PNode::Tuple(l) | PNode::Record(_, l) => {
+        let node = self.node(ty)?;
+        if let PNode::Tuple(l) | PNode::Record(_, l) = node {
+            let slice = self
+                .subst
+                .ground
+                .view()
+                .list(l)
+                .map_err(|_| self.malformed("a tuple's fields past the ground table"))?;
+            field_tys.extend_from_slice(slice);
+        } else if let PNode::Closure { owner, ordinal, args } = node {
+            let facts = self.adts.facts();
+            let c = facts
+                .closure(owner, ordinal)
+                .ok_or(self.malformed("a closure without facts in drop glue"))?;
+            let mut argv: Vec<PTy, A> = Vec::new_in(self.alloc);
+            argv.extend_from_slice(
+                self.subst
+                    .ground
+                    .view()
+                    .list(args)
+                    .map_err(|_| self.malformed("a closure's args past the ground table"))?,
+            );
+            let env =
+                ground(c.types, c.env, &argv, self.subst.ground, self.subst.scratch, facts)?;
+            if let PNode::Tuple(el) = self.node(env)? {
                 let slice = self
                     .subst
                     .ground
                     .view()
-                    .list(l)
-                    .map_err(|_| self.malformed("a tuple's fields past the ground table"))?;
+                    .list(el)
+                    .map_err(|_| self.malformed("a closure env past the ground table"))?;
                 field_tys.extend_from_slice(slice);
             }
-            PNode::Closure { owner, ordinal, args } => {
-                let facts = self.adts.facts();
-                let c = facts
-                    .closure(owner, ordinal)
-                    .ok_or(self.malformed("a closure without facts in drop glue"))?;
-                let mut argv: Vec<PTy, A> = Vec::new_in(self.alloc);
-                argv.extend_from_slice(
-                    self.subst
-                        .ground
-                        .view()
-                        .list(args)
-                        .map_err(|_| self.malformed("a closure's args past the ground table"))?,
-                );
-                let env =
-                    ground(c.types, c.env, &argv, self.subst.ground, self.subst.scratch, facts)?;
-                if let PNode::Tuple(el) = self.node(env)? {
-                    let slice = self
-                        .subst
-                        .ground
-                        .view()
-                        .list(el)
-                        .map_err(|_| self.malformed("a closure env past the ground table"))?;
-                    field_tys.extend_from_slice(slice);
-                }
-                let raw_env_off = self
-                    .layouts
-                    .field_offset(lay, 0)
-                    .ok_or(self.malformed("a closure environment offset missing"))?;
-                let env_off = i32::try_from(raw_env_off)
-                    .map_err(|_| self.malformed("a closure environment offset past i32"))?;
-                let env_lay = self.layout(env)?;
-                closure_env = Some((env_off, env_lay));
+            let raw_env_off = self
+                .layouts
+                .field_offset(lay, 0)
+                .ok_or(self.malformed("a closure environment offset missing"))?;
+            let env_off = i32::try_from(raw_env_off)
+                .map_err(|_| self.malformed("a closure environment offset past i32"))?;
+            let env_lay = self.layout(env)?;
+            closure_env = Some((env_off, env_lay));
+        } else if let PNode::Adt(key, args) = node {
+            let adt =
+                self.adts.adt(key).ok_or(self.malformed("an ADT missing in drop glue"))?;
+            if adt.kind == AdtKind::Union {
+                return Ok(Vec::new_in(self.alloc));
             }
-            PNode::Adt(key, args) => {
-                let adt =
-                    self.adts.adt(key).ok_or(self.malformed("an ADT missing in drop glue"))?;
-                if adt.kind == AdtKind::Union {
-                    return Ok(Vec::new_in(self.alloc));
-                }
-                let v_idx = usize::try_from(variant)
-                    .map_err(|_| self.malformed("a variant past its ADT"))?;
-                let v = adt.variants.get(v_idx).ok_or(self.malformed("a variant past its ADT"))?;
-                let mut argv: Vec<PTy, A> = Vec::new_in(self.alloc);
-                argv.extend_from_slice(
-                    self.subst
-                        .ground
-                        .view()
-                        .list(args)
-                        .map_err(|_| self.malformed("an ADT's args past the ground table"))?,
-                );
-                let start = usize::try_from(v.fields.start)
-                    .map_err(|_| self.malformed("a field range past usize"))?;
-                let len = usize::try_from(v.fields.len)
-                    .map_err(|_| self.malformed("a field range past usize"))?;
-                let fields = adt
-                    .fields
-                    .get(start..start + len)
-                    .ok_or(self.malformed("a variant's fields past its ADT"))?;
-                for f in fields {
-                    let ft = ground(
-                        adt.types,
-                        f.ty,
-                        &argv,
-                        self.subst.ground,
-                        self.subst.scratch,
-                        self.adts.facts(),
-                    )?;
-                    field_tys.push(ft);
-                }
+            let v_idx = usize::try_from(variant)
+                .map_err(|_| self.malformed("a variant past its ADT"))?;
+            let v = adt.variants.get(v_idx).ok_or(self.malformed("a variant past its ADT"))?;
+            let mut argv: Vec<PTy, A> = Vec::new_in(self.alloc);
+            argv.extend_from_slice(
+                self.subst
+                    .ground
+                    .view()
+                    .list(args)
+                    .map_err(|_| self.malformed("an ADT's args past the ground table"))?,
+            );
+            let start = usize::try_from(v.fields.start)
+                .map_err(|_| self.malformed("a field range past usize"))?;
+            let len = usize::try_from(v.fields.len)
+                .map_err(|_| self.malformed("a field range past usize"))?;
+            let fields = adt
+                .fields
+                .get(start..start + len)
+                .ok_or(self.malformed("a variant's fields past its ADT"))?;
+            for f in fields {
+                let ft = ground(
+                    adt.types,
+                    f.ty,
+                    &argv,
+                    self.subst.ground,
+                    self.subst.scratch,
+                    self.adts.facts(),
+                )?;
+                field_tys.push(ft);
             }
-            _ => {}
         }
         let (base_off, vlay) = if let Some((env_off, env_lay)) = closure_env {
             (env_off, env_lay)
@@ -1226,36 +1277,35 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         p: Value,
         unwinding: bool,
     ) -> Result<(), BuildError> {
-        match self.node(ty)? {
-            PNode::Array(elem, _) => {
-                if !self.needs_drop_of(elem)? {
-                    return Ok(());
-                }
-                let (stride, count) = match self.layouts.get(lay).fields {
-                    Fields::Array { stride, count, .. } => (stride, count),
-                    _ => return Err(self.malformed("an array without an array layout")),
-                };
-                if count == 0 {
-                    return Ok(());
-                }
-                let zero = self.b.iconst(Ty::I64, 0);
-                let len = self.b.iconst(Ty::I64, u128::from(count));
-                if let Some(u_exit) =
-                    self.emit_elements_loop(elem, p, zero, len, stride, unwinding)?
-                {
-                    let after = self.b.create_block(BlockKind::Normal);
-                    self.b.jump((after, &[]));
-                    self.b.begin(u_exit);
-                    let exn = self.b.param(Ty::PTR);
-                    self.b.resume(exn);
-                    self.b.begin(after);
-                }
+        let node = self.node(ty)?;
+        if let PNode::Array(elem, _) = node {
+            if !self.needs_drop_of(elem)? {
                 return Ok(());
             }
-            PNode::Adt(key, _) if self.adts.adt(key).is_some_and(|a| a.kind == AdtKind::Union) => {
+            let (stride, count) = match self.layouts.get(lay).fields {
+                Fields::Array { stride, count, .. } => (stride, count),
+                Fields::Primitive | Fields::Struct { .. } | Fields::Union { .. } => return Err(self.malformed("an array without an array layout")),
+            };
+            if count == 0 {
                 return Ok(());
             }
-            _ => {}
+            let zero = self.b.iconst(Ty::I64, 0);
+            let len = self.b.iconst(Ty::I64, u128::from(count));
+            if let Some(u_exit) =
+                self.emit_elements_loop(elem, p, zero, len, stride, unwinding)?
+            {
+                let after = self.b.create_block(BlockKind::Normal);
+                self.b.jump((after, &[]));
+                self.b.begin(u_exit);
+                let exn = self.b.param(Ty::PTR);
+                self.b.resume(exn);
+                self.b.begin(after);
+            }
+            return Ok(());
+        } else if let PNode::Adt(key, _) = node {
+            if self.adts.adt(key).is_some_and(|a| a.kind == AdtKind::Union) {
+                return Ok(());
+            }
         }
 
         match self.layouts.get(lay).variants {
@@ -1427,21 +1477,42 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let mut pads: Vec<(usize, blaze_lir::Block), A> = Vec::new_in(self.alloc);
         for (i, &step) in steps.iter().enumerate() {
             if let Some(pad) = self.emit_one_step(step, unwinding)? {
-                pads.push((i, pad));
+                pads.push((steps.len() - i - 1, pad));
             }
         }
+        pads.reverse();
+        self.emit_cleanup_ladder(&pads, |i| steps.iter().rev().nth(i).copied())
+    }
+
+    fn emit_cleanup_ladder(
+        &mut self,
+        pads: &[(usize, blaze_lir::Block)],
+        step: impl Fn(usize) -> Option<DropStep>,
+    ) -> Result<(), BuildError> {
         if pads.is_empty() {
             return Ok(());
         }
         let after = self.b.create_block(BlockKind::Normal);
         self.b.jump((after, &[]));
-        for &(i, pad) in pads.iter() {
+        let mut tail = None;
+        for (pad, segment) in cleanup_segments(pads) {
             self.b.begin(pad);
             let exn = self.b.param(Ty::PTR);
-            for &rem in steps.iter().skip(i + 1) {
-                let _ = self.emit_one_step(rem, true)?;
+            // Only an invoke may enter a landing pad. Share a cold successor
+            // that receives the original exception on every incoming edge.
+            let entry = self.b.create_block(BlockKind::Cold);
+            self.b.jump((entry, &[exn]));
+            self.b.begin(entry);
+            let exn = self.b.param(Ty::PTR);
+            for i in segment.rev() {
+                let drop_step = step(i).ok_or(self.malformed("a cleanup depth past its drop steps"))?;
+                let _ = self.emit_one_step(drop_step, true)?;
             }
-            self.b.resume(exn);
+            match tail {
+                Some(next) => self.b.jump((next, &[exn])),
+                None => self.b.resume(exn),
+            }
+            tail = Some(entry);
         }
         self.b.begin(after);
         Ok(())
@@ -1463,59 +1534,56 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         meta_ty: Ty,
     ) -> Result<(), BuildError> {
         let mut field_tys: Vec<PTy, A> = Vec::new_in(self.alloc);
-        match self.node(g)? {
-            PNode::Tuple(l) | PNode::Record(_, l) => {
-                let slice =
-                    self.subst.ground.view().list(l).map_err(|_| {
-                        self.malformed("a DST tuple's fields past the ground table")
-                    })?;
-                field_tys.extend_from_slice(slice);
-            }
-            PNode::Adt(key, args) => {
-                let adt =
-                    self.adts.adt(key).ok_or(self.malformed("a DST ADT missing in drop glue"))?;
-                if adt.kind != AdtKind::Struct || adt.variants.len() != 1 {
-                    return Err(
-                        self.malformed("an unsized ADT that is not a single-variant struct")
-                    );
-                }
-                let v = adt
-                    .variants
-                    .first()
-                    .ok_or(self.malformed("a DST struct without its variant"))?;
-                let mut argv: Vec<PTy, A> = Vec::new_in(self.alloc);
-                argv.extend_from_slice(
-                    self.subst
-                        .ground
-                        .view()
-                        .list(args)
-                        .map_err(|_| self.malformed("a DST struct's args past the ground table"))?,
-                );
-                let start = usize::try_from(v.fields.start)
-                    .map_err(|_| self.malformed("a field range past usize"))?;
-                let len = usize::try_from(v.fields.len)
-                    .map_err(|_| self.malformed("a field range past usize"))?;
-                let fields = adt
-                    .fields
-                    .get(start..start + len)
-                    .ok_or(self.malformed("a DST struct's fields past its ADT"))?;
-                for f in fields {
-                    let ft = ground(
-                        adt.types,
-                        f.ty,
-                        &argv,
-                        self.subst.ground,
-                        self.subst.scratch,
-                        self.adts.facts(),
-                    )?;
-                    field_tys.push(ft);
-                }
-            }
-            _ => {
+        let node = self.node(g)?;
+        if let PNode::Tuple(l) | PNode::Record(_, l) = node {
+            let slice =
+                self.subst.ground.view().list(l).map_err(|_| {
+                    self.malformed("a DST tuple's fields past the ground table")
+                })?;
+            field_tys.extend_from_slice(slice);
+        } else if let PNode::Adt(key, args) = node {
+            let adt =
+                self.adts.adt(key).ok_or(self.malformed("a DST ADT missing in drop glue"))?;
+            if adt.kind != AdtKind::Struct || adt.variants.len() != 1 {
                 return Err(
-                    self.malformed("a custom unsized type that is neither a struct nor a tuple")
+                    self.malformed("an unsized ADT that is not a single-variant struct")
                 );
             }
+            let v = adt
+                .variants
+                .first()
+                .ok_or(self.malformed("a DST struct without its variant"))?;
+            let mut argv: Vec<PTy, A> = Vec::new_in(self.alloc);
+            argv.extend_from_slice(
+                self.subst
+                    .ground
+                    .view()
+                    .list(args)
+                    .map_err(|_| self.malformed("a DST struct's args past the ground table"))?,
+            );
+            let start = usize::try_from(v.fields.start)
+                .map_err(|_| self.malformed("a field range past usize"))?;
+            let len = usize::try_from(v.fields.len)
+                .map_err(|_| self.malformed("a field range past usize"))?;
+            let fields = adt
+                .fields
+                .get(start..start + len)
+                .ok_or(self.malformed("a DST struct's fields past its ADT"))?;
+            for f in fields {
+                let ft = ground(
+                    adt.types,
+                    f.ty,
+                    &argv,
+                    self.subst.ground,
+                    self.subst.scratch,
+                    self.adts.facts(),
+                )?;
+                field_tys.push(ft);
+            }
+        } else {
+            return Err(
+                self.malformed("a custom unsized type that is neither a struct nor a tuple")
+            );
         }
         let (&tail_ty, prefix_tys) = field_tys
             .split_last()
@@ -1605,40 +1673,36 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             return Ok(());
         }
 
-        match self.node(g)? {
-            PNode::Coroutine { .. } => {
-                return Err(self.malformed(
-                    "a coroutine's `drop_in_place` glue is built by `build_coroutine` (`BuiltCoroutine::drop`), not `build_drop_glue`",
-                ));
+        let node = self.node(g)?;
+        if let PNode::Coroutine { .. } = node {
+            return Err(self.malformed(
+                "a coroutine's `drop_in_place` glue is built by `build_coroutine` (`BuiltCoroutine::drop`), not `build_drop_glue`",
+            ));
+        } else if let PNode::Dynamic(_) = node {
+            let &[data, vt] = vals.as_slice() else {
+                return Err(
+                    self.malformed("`drop_in_place::<dyn T>` without wide pointer parameters")
+                );
+            };
+            self.emit_dyn_glue(data, vt, false)?;
+            self.b.ret(&[]);
+            return Ok(());
+        } else if let PNode::Slice(_) | PNode::Str = node {
+            let &[data, len] = vals.as_slice() else {
+                return Err(
+                    self.malformed("`drop_in_place::<[T]>` without wide pointer parameters")
+                );
+            };
+            if let Some(u_exit) = self.emit_slice_glue(g, data, len, false)? {
+                let after = self.b.create_block(BlockKind::Normal);
+                self.b.jump((after, &[]));
+                self.b.begin(u_exit);
+                let exn = self.b.param(Ty::PTR);
+                self.b.resume(exn);
+                self.b.begin(after);
             }
-            PNode::Dynamic(_) => {
-                let &[data, vt] = vals.as_slice() else {
-                    return Err(
-                        self.malformed("`drop_in_place::<dyn T>` without wide pointer parameters")
-                    );
-                };
-                self.emit_dyn_glue(data, vt, false)?;
-                self.b.ret(&[]);
-                return Ok(());
-            }
-            PNode::Slice(_) | PNode::Str => {
-                let &[data, len] = vals.as_slice() else {
-                    return Err(
-                        self.malformed("`drop_in_place::<[T]>` without wide pointer parameters")
-                    );
-                };
-                if let Some(u_exit) = self.emit_slice_glue(g, data, len, false)? {
-                    let after = self.b.create_block(BlockKind::Normal);
-                    self.b.jump((after, &[]));
-                    self.b.begin(u_exit);
-                    let exn = self.b.param(Ty::PTR);
-                    self.b.resume(exn);
-                    self.b.begin(after);
-                }
-                self.b.ret(&[]);
-                return Ok(());
-            }
-            _ => {}
+            self.b.ret(&[]);
+            return Ok(());
         }
 
         let lay = self.layout(g)?;
@@ -1662,9 +1726,12 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let drop_fn = self.adts.drop_impl(g, self.subst.ground)?;
 
         // `Box<T>`: drop contents first, then run `Box`'s own `Drop::drop` (which frees) and fields.
-        if let PNode::Adt(k, list) = self.node(g)?
-            && self.adts.lang_adt(LangItem::OwnedBox) == Some(k)
-        {
+        let box_args = if let PNode::Adt(k, list) = self.node(g)? {
+            (self.adts.lang_adt(LangItem::OwnedBox) == Some(k)).then_some(list)
+        } else {
+            None
+        };
+        if let Some(list) = box_args {
             let mut fields = Vec::new_in(self.alloc);
             let mut cx = LayoutCx {
                 ground: self.subst.ground,
@@ -1868,7 +1935,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     c_values.push(p);
                     Some(p)
                 }
-                _ => None,
+                Pass::Ignore | Pass::Scalar { .. } | Pass::Wide { .. } | Pass::Words { .. } | Pass::Hfa { .. } => None,
             };
             for ((&v, &l), &p) in arg_vals.iter().zip(arg_lays.iter()).zip(arg_passes.iter()) {
                 self.pass_arg(v, l, p, &mut c_values)?;
@@ -1900,7 +1967,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             )?
         };
 
-        if env_needs_drop && let Some(env_ptr) = owned_env_ptr {
+        if let (true, Some(env_ptr)) = (env_needs_drop, owned_env_ptr) {
             if let Some(pad) = self.emit_drop_sized_call(closure_ty, env_ptr, 0, false)? {
                 let after = self.b.create_block(BlockKind::Normal);
                 self.b.jump((after, &[]));
@@ -1938,66 +2005,65 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 .map_err(|_| self.malformed("a tuple list past the ground table"))?,
         );
 
-        let (direct_inst, callee_abi, output) = match self.node(callee)? {
-            PNode::FnDef(item, args) => {
-                let sig =
-                    sig.ok_or(self.malformed("a fn item shim built without its signature"))?;
-                if sig.c_variadic {
-                    return Err(BuildError::UnsupportedSig {
-                        what: "a variadic function item used as an Fn trait value",
-                    });
-                }
-                let slice = self
-                    .subst
-                    .ground
-                    .view()
-                    .list(args)
-                    .map_err(|_| self.malformed("a fn item's args past the ground table"))?;
-                if slice != self.subst.args {
-                    return Err(
-                        self.malformed("a fn item shim whose args do not match `subst.args`")
-                    );
-                }
-                if sig.call_inputs().count() != inputs.len() {
-                    return Err(
-                        self.malformed("a fn item shim whose tuple and signature differ in length")
-                    );
-                }
-                let output = ground(
-                    sig.types,
-                    sig.output,
-                    self.subst.args,
-                    self.subst.ground,
-                    self.subst.scratch,
-                    self.adts.facts(),
-                )?;
-                let abi = self.adts.abi(item).ok_or(BuildError::NoAbi { item })?;
-                (Some(Instance { item, args }), abi, output)
+        let node = self.node(callee)?;
+        let (direct_inst, callee_abi, output) = if let PNode::FnDef(item, args) = node {
+            let sig =
+                sig.ok_or(self.malformed("a fn item shim built without its signature"))?;
+            if sig.c_variadic {
+                return Err(BuildError::UnsupportedSig {
+                    what: "a variadic function item used as an Fn trait value",
+                });
             }
-            PNode::FnPtr(fl, header) => {
-                if header.c_variadic {
-                    return Err(BuildError::UnsupportedSig {
-                        what: "a variadic function pointer used as an Fn trait value",
-                    });
-                }
-                let all = self
-                    .subst
-                    .ground
-                    .view()
-                    .list(fl)
-                    .map_err(|_| self.malformed("a fn ptr sig list past the ground table"))?;
-                let (&output, ins) =
-                    all.split_last().ok_or(self.malformed("a fn pointer without its output"))?;
-                if ins.len() != inputs.len() {
-                    return Err(self.malformed(
-                        "a fn pointer shim whose tuple and signature differ in length",
-                    ));
-                }
-                let (abi, _) = Abi::from_typeck(header.abi)
-                    .ok_or(self.malformed("a fn pointer of unsupported ABI in fn shim"))?;
-                (None, abi, output)
+            let slice = self
+                .subst
+                .ground
+                .view()
+                .list(args)
+                .map_err(|_| self.malformed("a fn item's args past the ground table"))?;
+            if slice != self.subst.args {
+                return Err(
+                    self.malformed("a fn item shim whose args do not match `subst.args`")
+                );
             }
-            _ => return Err(self.malformed("a fn shim asked of neither fn item nor fn pointer")),
+            if sig.call_inputs().count() != inputs.len() {
+                return Err(
+                    self.malformed("a fn item shim whose tuple and signature differ in length")
+                );
+            }
+            let output = ground(
+                sig.types,
+                sig.output,
+                self.subst.args,
+                self.subst.ground,
+                self.subst.scratch,
+                self.adts.facts(),
+            )?;
+            let abi = self.adts.abi(item).ok_or(BuildError::NoAbi { item })?;
+            (Some(Instance { item, args }), abi, output)
+        } else if let PNode::FnPtr(fl, header) = node {
+            if header.c_variadic {
+                return Err(BuildError::UnsupportedSig {
+                    what: "a variadic function pointer used as an Fn trait value",
+                });
+            }
+            let all = self
+                .subst
+                .ground
+                .view()
+                .list(fl)
+                .map_err(|_| self.malformed("a fn ptr sig list past the ground table"))?;
+            let (&output, ins) =
+                all.split_last().ok_or(self.malformed("a fn pointer without its output"))?;
+            if ins.len() != inputs.len() {
+                return Err(self.malformed(
+                    "a fn pointer shim whose tuple and signature differ in length",
+                ));
+            }
+            let (abi, _) = Abi::from_typeck(header.abi)
+                .ok_or(self.malformed("a fn pointer of unsupported ABI in fn shim"))?;
+            (None, abi, output)
+        } else {
+            return Err(self.malformed("a fn shim asked of neither fn item nor fn pointer"));
         };
         if callee_abi == Abi::RustCall {
             return Err(self.malformed("a \"rust-call\" fn used as an `Fn*` value"));
@@ -2324,13 +2390,9 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 .list(target.args)
                 .map_err(|_| self.malformed("a vtable shim target args past ground table"))?,
         );
-        let builtin_fn_once = if is_fn_once && let &[callee_ty, tuple_ty] = target_args.as_slice() {
-            match self.node(callee_ty)? {
-                PNode::Closure { .. } | PNode::FnDef(..) | PNode::FnPtr(..) => {
-                    Some((callee_ty, tuple_ty))
-                }
-                _ => None,
-            }
+        let builtin_fn_once = if let (true, &[callee_ty, tuple_ty]) = (is_fn_once, target_args.as_slice()) {
+            matches!(self.node(callee_ty)?, PNode::Closure { .. } | PNode::FnDef(..) | PNode::FnPtr(..))
+                .then_some((callee_ty, tuple_ty))
         } else {
             None
         };
@@ -2349,69 +2411,67 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     .list(tl)
                     .map_err(|_| self.malformed("a tuple list past the ground table"))?,
             );
-            let output = match self.node(callee_ty)? {
-                PNode::Closure { owner, ordinal, args } => {
-                    let facts = self.adts.facts();
-                    let c = facts
-                        .closure(owner, ordinal)
-                        .ok_or(self.malformed("a closure without facts in vtable shim"))?;
-                    let mut oa: Vec<PTy, A> = Vec::new_in(self.alloc);
-                    oa.extend_from_slice(
-                        self.subst
-                            .ground
-                            .view()
-                            .list(args)
-                            .map_err(|_| self.malformed("closure args past ground table"))?,
-                    );
-                    let sig_ty =
-                        ground(c.types, c.sig, &oa, self.subst.ground, self.subst.scratch, facts)?;
-                    let PNode::FnPtr(fl, _) = self.node(sig_ty)? else {
-                        return Err(self.malformed("closure sig is not a fn ptr"));
-                    };
-                    *self
-                        .subst
+            let node = self.node(callee_ty)?;
+            let output = if let PNode::Closure { owner, ordinal, args } = node {
+                let facts = self.adts.facts();
+                let c = facts
+                    .closure(owner, ordinal)
+                    .ok_or(self.malformed("a closure without facts in vtable shim"))?;
+                let mut oa: Vec<PTy, A> = Vec::new_in(self.alloc);
+                oa.extend_from_slice(
+                    self.subst
                         .ground
                         .view()
-                        .list(fl)
-                        .map_err(|_| self.malformed("fn ptr list past ground table"))?
-                        .last()
-                        .ok_or(self.malformed("closure sig without output"))?
-                }
-                PNode::FnDef(_, fn_args) => {
-                    let sig =
-                        sig.ok_or(self.malformed("a fn item vtable shim without its signature"))?;
-                    if self
-                        .subst
-                        .ground
-                        .view()
-                        .list(fn_args)
-                        .map_err(|_| self.malformed("fn args past ground table"))?
-                        != self.subst.args
-                    {
-                        return Err(self.malformed("a fn item vtable shim with mismatched args"));
-                    }
-                    ground(
-                        sig.types,
-                        sig.output,
-                        self.subst.args,
-                        self.subst.ground,
-                        self.subst.scratch,
-                        self.adts.facts(),
-                    )?
-                }
-                PNode::FnPtr(fl, _) => *self
+                        .list(args)
+                        .map_err(|_| self.malformed("closure args past ground table"))?,
+                );
+                let sig_ty =
+                    ground(c.types, c.sig, &oa, self.subst.ground, self.subst.scratch, facts)?;
+                let PNode::FnPtr(fl, _) = self.node(sig_ty)? else {
+                    return Err(self.malformed("closure sig is not a fn ptr"));
+                };
+                *self
                     .subst
                     .ground
                     .view()
                     .list(fl)
                     .map_err(|_| self.malformed("fn ptr list past ground table"))?
                     .last()
-                    .ok_or(self.malformed("fn ptr without output"))?,
-                _ => {
-                    return Err(
-                        self.malformed("unexpected receiver in built-in `FnOnce` vtable shim")
-                    );
+                    .ok_or(self.malformed("closure sig without output"))?
+            } else if let PNode::FnDef(_, fn_args) = node {
+                let sig =
+                    sig.ok_or(self.malformed("a fn item vtable shim without its signature"))?;
+                if self
+                    .subst
+                    .ground
+                    .view()
+                    .list(fn_args)
+                    .map_err(|_| self.malformed("fn args past ground table"))?
+                    != self.subst.args
+                {
+                    return Err(self.malformed("a fn item vtable shim with mismatched args"));
                 }
+                ground(
+                    sig.types,
+                    sig.output,
+                    self.subst.args,
+                    self.subst.ground,
+                    self.subst.scratch,
+                    self.adts.facts(),
+                )?
+            } else if let PNode::FnPtr(fl, _) = node {
+                *self
+                    .subst
+                    .ground
+                    .view()
+                    .list(fl)
+                    .map_err(|_| self.malformed("fn ptr list past ground table"))?
+                    .last()
+                    .ok_or(self.malformed("fn ptr without output"))?
+            } else {
+                return Err(
+                    self.malformed("unexpected receiver in built-in `FnOnce` vtable shim")
+                );
             };
             (callee_ty, output, Abi::RustCall, false)
         } else {
@@ -2636,7 +2696,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 c_values.push(p);
                 Some(p)
             }
-            _ => None,
+            Pass::Ignore | Pass::Scalar { .. } | Pass::Wide { .. } | Pass::Words { .. } | Pass::Hfa { .. } => None,
         };
         c_values.push(field_ptr);
         c_passes.push(ptr_pass);
@@ -2663,96 +2723,92 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         let mut fields: Vec<PTy, A> = Vec::new_in(self.alloc);
         let mut base = 0u64;
         let mut is_union = false;
-        let held = match self.node(me)? {
-            PNode::FnDef(..) | PNode::FnPtr(..) => None,
-            PNode::Tuple(l) | PNode::Record(_, l) => {
-                let slice = self
-                    .subst
+        let node = self.node(me)?;
+        let held = if let PNode::FnDef(..) | PNode::FnPtr(..) = node {
+            None
+        } else if let PNode::Tuple(l) | PNode::Record(_, l) = node {
+            let slice = self
+                .subst
+                .ground
+                .view()
+                .list(l)
+                .map_err(|_| self.malformed("a tuple list past the ground table"))?;
+            fields.extend_from_slice(slice);
+            Some(me)
+        } else if let PNode::Union(l) = node {
+            is_union = true;
+            let slice = self
+                .subst
+                .ground
+                .view()
+                .list(l)
+                .map_err(|_| self.malformed("a union list past the ground table"))?;
+            fields.extend_from_slice(slice);
+            if slice.is_empty() { None } else { Some(me) }
+        } else if let PNode::Closure { owner, ordinal, args } = node {
+            let facts = self.adts.facts();
+            let c = facts
+                .closure(owner, ordinal)
+                .ok_or(self.malformed("a closure without facts in builtin `clone`"))?;
+            let mut oa: Vec<PTy, A> = Vec::new_in(self.alloc);
+            oa.extend_from_slice(
+                self.subst
                     .ground
                     .view()
-                    .list(l)
-                    .map_err(|_| self.malformed("a tuple list past the ground table"))?;
-                fields.extend_from_slice(slice);
-                Some(me)
+                    .list(args)
+                    .map_err(|_| self.malformed("closure args past ground table"))?,
+            );
+            let env =
+                ground(c.types, c.env, &oa, self.subst.ground, self.subst.scratch, facts)?;
+            let PNode::Tuple(el) = self.node(env)? else {
+                return Err(self.malformed("a closure's environment that is not a tuple"));
+            };
+            let slice = self
+                .subst
+                .ground
+                .view()
+                .list(el)
+                .map_err(|_| self.malformed("a closure env past the ground table"))?;
+            fields.extend_from_slice(slice);
+            if !fields.is_empty() {
+                let lc = self.layout(me)?;
+                base = self.layouts.field_offset(lc, 0).ok_or(self.malformed(
+                    "a closure type's layout without its one field, the environment",
+                ))?;
             }
-            PNode::Union(l) => {
-                is_union = true;
-                let slice = self
-                    .subst
+            Some(env)
+        } else if let PNode::Adt(adt_key, adt_args) = node {
+            let facts = self.adts.facts();
+            let adt = facts
+                .adt(adt_key)
+                .ok_or(self.malformed("a builtin `clone` of an ADT without facts"))?;
+            if adt.kind != AdtKind::Struct || adt.variants.len() != 1 {
+                return Err(self.malformed("a builtin `clone` of an ADT that is not a struct"));
+            }
+            let mut argv: Vec<PTy, A> = Vec::new_in(self.alloc);
+            argv.extend_from_slice(
+                self.subst
                     .ground
                     .view()
-                    .list(l)
-                    .map_err(|_| self.malformed("a union list past the ground table"))?;
-                fields.extend_from_slice(slice);
-                if slice.is_empty() { None } else { Some(me) }
+                    .list(adt_args)
+                    .map_err(|_| self.malformed("an ADT's args past the ground table"))?,
+            );
+            for f in adt.fields.iter() {
+                let g = ground(
+                    adt.types,
+                    f.ty,
+                    &argv,
+                    self.subst.ground,
+                    self.subst.scratch,
+                    facts,
+                )?;
+                fields.push(g);
             }
-            PNode::Closure { owner, ordinal, args } => {
-                let facts = self.adts.facts();
-                let c = facts
-                    .closure(owner, ordinal)
-                    .ok_or(self.malformed("a closure without facts in builtin `clone`"))?;
-                let mut oa: Vec<PTy, A> = Vec::new_in(self.alloc);
-                oa.extend_from_slice(
-                    self.subst
-                        .ground
-                        .view()
-                        .list(args)
-                        .map_err(|_| self.malformed("closure args past ground table"))?,
-                );
-                let env =
-                    ground(c.types, c.env, &oa, self.subst.ground, self.subst.scratch, facts)?;
-                let PNode::Tuple(el) = self.node(env)? else {
-                    return Err(self.malformed("a closure's environment that is not a tuple"));
-                };
-                let slice = self
-                    .subst
-                    .ground
-                    .view()
-                    .list(el)
-                    .map_err(|_| self.malformed("a closure env past the ground table"))?;
-                fields.extend_from_slice(slice);
-                if !fields.is_empty() {
-                    let lc = self.layout(me)?;
-                    base = self.layouts.field_offset(lc, 0).ok_or(self.malformed(
-                        "a closure type's layout without its one field, the environment",
-                    ))?;
-                }
-                Some(env)
-            }
-            PNode::Adt(adt_key, adt_args) => {
-                let facts = self.adts.facts();
-                let adt = facts
-                    .adt(adt_key)
-                    .ok_or(self.malformed("a builtin `clone` of an ADT without facts"))?;
-                if adt.kind != AdtKind::Struct || adt.variants.len() != 1 {
-                    return Err(self.malformed("a builtin `clone` of an ADT that is not a struct"));
-                }
-                let mut argv: Vec<PTy, A> = Vec::new_in(self.alloc);
-                argv.extend_from_slice(
-                    self.subst
-                        .ground
-                        .view()
-                        .list(adt_args)
-                        .map_err(|_| self.malformed("an ADT's args past the ground table"))?,
-                );
-                for f in adt.fields.iter() {
-                    let g = ground(
-                        adt.types,
-                        f.ty,
-                        &argv,
-                        self.subst.ground,
-                        self.subst.scratch,
-                        facts,
-                    )?;
-                    fields.push(g);
-                }
-                if fields.is_empty() { None } else { Some(me) }
-            }
-            _ => {
-                return Err(self.malformed(
-                    "a builtin `clone` of a type whose `Clone` the language does not give",
-                ));
-            }
+            if fields.is_empty() { None } else { Some(me) }
+        } else {
+            return Err(self.malformed(
+                "a builtin `clone` of a type whose `Clone` the language does not give",
+            ));
         };
         let copy = copy || held.is_none();
         let me_lay = self.layout(me)?;
@@ -2915,10 +2971,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 self.b.slot_addr(slot)
             }
         };
-        let mut cloned_info: Vec<(PTy, i32, bool), A> =
-            Vec::with_capacity_in(fields.len(), self.alloc);
+        let mut drops = Vec::new_in(self.alloc);
         let mut pads: Vec<(usize, blaze_lir::Block), A> = Vec::new_in(self.alloc);
-        let mut any_prior_drops = false;
         for (j, &ft) in fields.iter().enumerate() {
             let idx = u32::try_from(j).map_err(|_| self.malformed("a field index past u32"))?;
             let foff = self
@@ -2936,34 +2990,18 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
             let dst_field = self.addr(dst, off);
             let reuse = matches!(fpass, Pass::Ref | Pass::Memory { .. }).then_some(dst_field);
             let (cloned, pad) =
-                self.call_clone_field(clone, ft, field_ptr, flay, fpass, reuse, any_prior_drops)?;
+                self.call_clone_field(clone, ft, field_ptr, flay, fpass, reuse, !drops.is_empty())?;
             if let Some(pad) = pad {
-                pads.push((j, pad));
+                pads.push((drops.len(), pad));
             }
             if reuse.is_none() {
                 self.store_v(dst, off, flay, cloned)?;
             }
-            let drops = self.needs_drop_of(ft)?;
-            cloned_info.push((ft, off, drops));
-            if drops {
-                any_prior_drops = true;
+            if self.needs_drop_of(ft)? {
+                drops.push(DropStep::DropSized { ty: ft, p: dst, off });
             }
         }
-        if !pads.is_empty() {
-            let done = self.b.create_block(BlockKind::Normal);
-            self.b.jump((done, &[]));
-            for &(j, pad) in pads.iter() {
-                self.b.begin(pad);
-                let exn = self.b.param(Ty::PTR);
-                for &(ft, off, drops) in cloned_info.iter().take(j).rev() {
-                    if drops {
-                        let _ = self.emit_drop_sized_call(ft, dst, off, true)?;
-                    }
-                }
-                self.b.resume(exn);
-            }
-            self.b.begin(done);
-        }
+        self.emit_cleanup_ladder(&pads, |i| drops.get(i).copied())?;
         if sret.is_some() {
             self.b.ret(&[]);
         } else if self.layouts.get(me_lay).is_zst() {
@@ -3016,36 +3054,34 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
 
         let mut inject_member: Option<u32> = None;
         let mut src_members: Vec<PTy, A> = Vec::new_in(self.alloc);
-        match self.node(src)? {
-            PNode::Union(src_l_list) => {
-                src_members.extend_from_slice(
-                    self.subst
-                        .ground
-                        .view()
-                        .list(src_l_list)
-                        .map_err(|_| self.malformed("a source union list past the ground table"))?,
-                );
-                if let [only] = src_members.as_slice() {
-                    let j = dst_members
-                        .iter()
-                        .position(|dm| dm == only)
-                        .ok_or(self.malformed("a builtin `from` missing a source union member"))?;
-                    inject_member = Some(
-                        u32::try_from(j)
-                            .map_err(|_| self.malformed("a union variant index past u32"))?,
-                    );
-                }
-            }
-            _ => {
+        let node = self.node(src)?;
+        if let PNode::Union(src_l_list) = node {
+            src_members.extend_from_slice(
+                self.subst
+                    .ground
+                    .view()
+                    .list(src_l_list)
+                    .map_err(|_| self.malformed("a source union list past the ground table"))?,
+            );
+            if let [only] = src_members.as_slice() {
                 let j = dst_members
                     .iter()
-                    .position(|&dm| dm == src)
-                    .ok_or(self.malformed("a builtin `from` missing a source member"))?;
+                    .position(|dm| dm == only)
+                    .ok_or(self.malformed("a builtin `from` missing a source union member"))?;
                 inject_member = Some(
                     u32::try_from(j)
                         .map_err(|_| self.malformed("a union variant index past u32"))?,
                 );
             }
+        } else {
+            let j = dst_members
+                .iter()
+                .position(|&dm| dm == src)
+                .ok_or(self.malformed("a builtin `from` missing a source member"))?;
+            inject_member = Some(
+                u32::try_from(j)
+                    .map_err(|_| self.malformed("a union variant index past u32"))?,
+            );
         }
 
         if let Some(variant) = inject_member {
@@ -3091,6 +3127,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
         }
 
         // Multi-member source sub-union -> destination super-union remapping.
+        let tags = union_remap(&src_members, &dst_members, self.alloc)?;
         if self.layouts.get(dst_lay).is_zst() {
             return self.ret_value(V::None, dst_lay, ret_pass, sret);
         }
@@ -3130,21 +3167,17 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                     .ok_or(cx.malformed("a dest union field offset past i32"))?;
                 let mlay = cx.layout(member_ty)?;
                 cx.write_tag(dst_lay, j, dst_ptr)?;
-                let pv = cx.load_at(src_ptr, src_off + soff, mlay)?;
+                let off = src_off.checked_add(soff).ok_or(cx.malformed("a source union field address past i32"))?;
+                let pv = cx.load_at(src_ptr, off, mlay)?;
                 cx.store_v(dst_ptr, doff, mlay, pv)
             };
         match self.layouts.get(src_lay).variants {
             Variants::Single { index } => {
                 let idx = usize::try_from(index)
                     .map_err(|_| self.malformed("a source union variant past usize"))?;
-                if let Some(&sm) = src_members.get(idx) {
-                    let j = dst_members.iter().position(|&dm| dm == sm).ok_or(
-                        self.malformed("a remapped union missing the single present source member"),
-                    )?;
-                    let j = u32::try_from(j)
-                        .map_err(|_| self.malformed("a union variant index past u32"))?;
-                    copy_member(self, index, j, sm)?;
-                }
+                let &sm = src_members.get(idx).ok_or(self.malformed("a source union variant past its members"))?;
+                let &tag = tags.get(idx).ok_or(self.malformed("a source union variant past its remap"))?;
+                copy_member(self, index, tag, sm)?;
             }
             Variants::Multiple { tag, .. } => {
                 let rty = match lir(tag.prim).0 {
@@ -3166,13 +3199,8 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 let none = self.b.create_block(BlockKind::Cold);
                 let mut arms: Vec<(u128, blaze_lir::Block, u32, u32, PTy), A> =
                     Vec::with_capacity_in(src_members.len(), self.alloc);
-                for (i_idx, &sm) in src_members.iter().enumerate() {
-                    let Some(j_idx) = dst_members.iter().position(|&dm| dm == sm) else {
-                        continue;
-                    };
+                for (i_idx, (&sm, &j)) in src_members.iter().zip(tags.iter()).enumerate() {
                     let i = u32::try_from(i_idx)
-                        .map_err(|_| self.malformed("a union variant index past u32"))?;
-                    let j = u32::try_from(j_idx)
                         .map_err(|_| self.malformed("a union variant index past u32"))?;
                     let d = self
                         .layouts
@@ -3364,7 +3392,7 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 off,
                 MemAttrs::aligned(self.layouts.get(in_lay).align.min(3)),
             ),
-            _ => {
+            V::One(_) | V::Mem { .. } | V::None | V::Two(..) => {
                 return Err(BuildError::UnsupportedSig {
                     what: "a builtin `FnPtr` input that is not pointer-sized",
                 });
@@ -3377,13 +3405,13 @@ impl<'a, 'g, 't, A: Allocator + Copy> ShimCx<'a, 'g, 't, A> {
                 let addr = self.b.convert(Op::Expose, Flags::NONE, Ty::I64, ptr);
                 V::One(resize_in(&mut self.b, addr, lir(prim).0, false))
             }
-            _ if out.size == 8 => {
+            Some(Prim::F16 | Prim::F32 | Prim::F64 | Prim::F128) | None if out.size == 8 => {
                 let slot = self.new_slot(out_lay, SlotKind::Temp)?;
                 let dst = self.b.slot_addr(slot);
                 self.b.store(Flags::NONE, ptr, dst, 0, MemAttrs::aligned(out.align.min(3)));
                 V::Mem { ptr: dst, off: 0, lay: out_lay }
             }
-            _ => {
+            Some(Prim::F16 | Prim::F32 | Prim::F64 | Prim::F128) | None => {
                 return Err(BuildError::UnsupportedSig {
                     what: "a builtin `FnPtr` output that is not a pointer or integer",
                 });

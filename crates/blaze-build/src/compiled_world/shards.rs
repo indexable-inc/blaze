@@ -1181,11 +1181,11 @@ enum MountedShard<'a> {
     Reloc(VerifiedRelocWorld<'a>),
 }
 
-/// Views stay in mount order while a separate sorted index maps store IDs
-/// to stable handles. Mounts borrow validated images without re-opening them.
+/// Views stay in mount order. Only small handles move when the index grows.
 pub struct ShardMountSet<'a, A: Allocator + Copy> {
-    views: Vec<MountedShard<'a>, A>,
-    index: Vec<(ContentId, MountId), A>,
+    views: Vec<(ContentId, MountedShard<'a>), A>,
+    index: Vec<Option<MountId>, A>,
+    api_count: usize,
 }
 
 impl<'a, A: Allocator + Copy> ShardMountSet<'a, A> {
@@ -1197,9 +1197,14 @@ impl<'a, A: Allocator + Copy> ShardMountSet<'a, A> {
     /// Mounts within the reservation need no allocation.
     pub fn with_capacity_in(capacity: usize, alloc: A) -> Self {
         let capacity = capacity.min(usize::from(u16::MAX) + 1);
+        let mut index = Vec::new_in(alloc);
+        if capacity != 0 {
+            index.resize(2 * capacity.next_power_of_two(), None);
+        }
         Self {
             views: Vec::with_capacity_in(capacity, alloc),
-            index: Vec::with_capacity_in(capacity, alloc),
+            index,
+            api_count: 0,
         }
     }
 
@@ -1240,7 +1245,7 @@ impl<'a, A: Allocator + Copy> ShardMountSet<'a, A> {
 
     /// Access the remaining mapped columns using a resolved import's mount.
     pub fn reloc(&self, mount: MountId) -> Option<VerifiedRelocWorld<'a>> {
-        match self.views.get(usize::from(mount.0))? {
+        match &self.views.get(usize::from(mount.0))?.1 {
             MountedShard::Reloc(world) => Some(*world),
             MountedShard::Sealed(_) | MountedShard::Api(_) => None,
         }
@@ -1301,44 +1306,71 @@ impl<'a, A: Allocator + Copy> ShardMountSet<'a, A> {
 
     /// Sealed shards, relocatable worlds and unknown handles have no API tag.
     pub fn mount_visibility(&self, mount: MountId) -> Option<ShardVisibility> {
-        match self.views.get(usize::from(mount.0))? {
+        match &self.views.get(usize::from(mount.0))?.1 {
             MountedShard::Api(_) => Some(ShardVisibility::PublicApi),
             MountedShard::Sealed(_) | MountedShard::Reloc(_) => None,
         }
     }
 
     pub fn api_mount_count(&self) -> usize {
-        let mut count = 0;
-        for mounted in &self.views {
-            if matches!(mounted, MountedShard::Api(_)) {
-                count += 1;
+        self.api_count
+    }
+
+    // A nonempty directory is power-of-two sized and at most half occupied.
+    // Even the last representable mount has a slot; no u16 value is reserved.
+    fn slot(&self, id: ContentId) -> Result<(usize, Option<MountId>), ShardError> {
+        let mask = self.index.len().checked_sub(1).ok_or(ShardError::MissingShard(id))?;
+        let hash = blaze_own::low_u32(blaze_own::xxh64(&id.0, 0));
+        let mut slot = usize::try_from(hash).map_err(|_| ShardError::Overflow)? & mask;
+        while let Some(mount) = *self.index.get(slot).ok_or(ShardError::Overflow)? {
+            let (stored, _) =
+                self.views.get(usize::from(mount.0)).ok_or(ShardError::MissingShard(id))?;
+            if *stored == id {
+                return Ok((slot, Some(mount)));
             }
+            slot = (slot + 1) & mask;
         }
-        count
+        Ok((slot, None))
     }
 
     fn insert(&mut self, id: ContentId, view: MountedShard<'a>) -> Result<MountId, ShardError> {
-        let slot = match self.index.binary_search_by_key(&id, |entry| entry.0) {
-            Ok(_) => return Err(ShardError::DuplicateShard(id)),
-            Err(slot) => slot,
+        let vacant = if self.index.is_empty() {
+            None
+        } else {
+            let (slot, existing) = self.slot(id)?;
+            if existing.is_some() {
+                return Err(ShardError::DuplicateShard(id));
+            }
+            Some(slot)
         };
         let mount =
             MountId(u16::try_from(self.views.len()).map_err(|_| ShardError::TooManyMounts)?);
-        self.views.push(view);
-        self.index.insert(slot, (id, mount));
+        let slot = if self.views.len() == self.index.len() / 2 {
+            let size = 2 * self.index.len().max(1);
+            self.index.clear();
+            self.index.resize(size, None);
+            for (old, (stored, _)) in (0..mount.0).zip(self.views.iter()) {
+                let (slot, _) = self.slot(*stored)?;
+                *self.index.get_mut(slot).ok_or(ShardError::Overflow)? = Some(MountId(old));
+            }
+            self.slot(id)?.0
+        } else {
+            vacant.ok_or(ShardError::Overflow)?
+        };
+        let entry = self.index.get_mut(slot).ok_or(ShardError::Overflow)?;
+        self.api_count += usize::from(matches!(&view, MountedShard::Api(_)));
+        self.views.push((id, view));
+        *entry = Some(mount);
         Ok(mount)
     }
 
     /// Select a mount by store ID, then query its mapped export index.
     pub fn resolve(&self, import: &ShardImportEntry) -> Result<MountedItemRef, ShardError> {
         let id = ContentId(import.source_shard);
-        let slot = self
-            .index
-            .binary_search_by_key(&id, |entry| entry.0)
-            .map_err(|_| ShardError::MissingShard(id))?;
-        let mount = self.index[slot].1;
+        let mount = self.slot(id)?.1.ok_or(ShardError::MissingShard(id))?;
         let key = ItemKey(import.item_key);
-        let local = match &self.views[usize::from(mount.0)] {
+        let (_, view) = self.views.get(usize::from(mount.0)).ok_or(ShardError::MissingShard(id))?;
+        let local = match view {
             MountedShard::Sealed(view) | MountedShard::Api(view) => view.local_id(key),
             MountedShard::Reloc(world) => world.lookup_item(key).map(|id| LocalShardId(id.0)),
         }
@@ -1347,7 +1379,7 @@ impl<'a, A: Allocator + Copy> ShardMountSet<'a, A> {
     }
 
     pub fn item(&self, reference: MountedItemRef) -> Option<ShardItem<'a>> {
-        match self.views.get(usize::from(reference.mount.0))? {
+        match &self.views.get(usize::from(reference.mount.0))?.1 {
             MountedShard::Sealed(view) | MountedShard::Api(view) => view.item(reference.local.0),
             MountedShard::Reloc(world) => world.item(WorldItemId(reference.local.0)),
         }

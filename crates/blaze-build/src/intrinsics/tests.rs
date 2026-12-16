@@ -730,6 +730,40 @@ fn float_to_int_unchecked_truncates_toward_zero() {
 }
 
 #[test]
+fn records_disjoint_follows_resolved_row_tails() {
+    use blaze_typeck::{List, Name, RecordSchema};
+
+    let mut g = G::new();
+    let i32_ = g.n(I32);
+    let fields = g.t.intern_list(&[i32_]).unwrap();
+    let mut record = |name| {
+        let names = [name];
+        let schema = RecordSchema::of_sorted_names(&names);
+        g.t.register_record_schema(schema, &names).unwrap();
+        g.n(PNode::Record(schema, fields))
+    };
+    let x = record(Name::of("x"));
+    let y = record(Name::of("y"));
+    let empty = g.n(PNode::Record(RecordSchema::EMPTY, List::EMPTY));
+    let param = g.n(PNode::Param(0));
+    let mut open = |tail| {
+        let fields = g.t.intern_list(&[tail]).unwrap();
+        g.n(PNode::Record(RecordSchema::OPEN_EMPTY, fields))
+    };
+    let resolved = open(x);
+    let chained = open(resolved);
+    let unresolved = open(param);
+    let tys = g.t.view();
+    assert_eq!(super::records_disjoint(chained, y, tys), Ok(true));
+    assert_eq!(super::records_disjoint(resolved, chained, tys), Ok(false));
+    for row in [resolved, chained, unresolved] {
+        assert_eq!(super::records_disjoint(row, x, tys), Ok(false));
+        assert_eq!(super::records_disjoint(x, row, tys), Ok(false));
+        assert_eq!(super::records_disjoint(row, empty, tys), Ok(true));
+    }
+}
+
+#[test]
 fn structural_record_reflection_intrinsics_lower_to_constants() {
     use blaze_typeck::{ItemKey, List, Name, RecordSchema};
 
@@ -844,8 +878,63 @@ fn structural_record_reflection_intrinsics_lower_to_constants() {
     }
 
     // 2. `blaze_records_disjoint`
+    // The last type in an open record has no corresponding field name.
+    let open_schema = RecordSchema::of_open_sorted_names(&pos_names);
+    env.g.t.register_record_schema(open_schema, &pos_names).unwrap();
+    let open_fields = env.g.t.intern_list(&[i32_, i32_, rec_empty]).unwrap();
+    let open_pos = env.g.n(PNode::Record(open_schema, open_fields));
+    let tail_only = env.g.t.intern_list(&[rec_empty]).unwrap();
+    let open_empty = env.g.n(PNode::Record(RecordSchema::OPEN_EMPTY, tail_only));
+    let extra = env.g.t.intern_list(&[i32_, i32_, rec_empty, rec_empty]).unwrap();
+    for malformed in [
+        env.g.n(PNode::Record(open_schema, pos_fields)),
+        env.g.n(PNode::Record(open_schema, extra)),
+        env.g.n(PNode::Record(pos_schema, open_fields)),
+    ] {
+        assert_eq!(
+            super::records_disjoint(rec_empty, malformed, env.g.t.view()),
+            Err(super::DisjointError::MissingRecordNames),
+        );
+    }
+    // Exercise promotion of the index with non-monotonic Name values.
+    let wide = |env: &mut Env, names: &[Name; 35]| {
+        let schema = RecordSchema::of_sorted_names(names);
+        env.g.t.register_record_schema(schema, names).unwrap();
+        let fields = env.g.t.intern_list(&[i32_; 35]).unwrap();
+        env.g.n(PNode::Record(schema, fields))
+    };
+    let left_names = core::array::from_fn(|i| Name(((i * 19) % 35) as u64 + 1));
+    let mut right_names = core::array::from_fn(|i| Name(((i * 23) % 35) as u64 + 100));
+    let left = wide(&mut env, &left_names);
+    let right = wide(&mut env, &right_names);
+    right_names[34] = left_names[29];
+    let shared = wide(&mut env, &right_names);
+    let short = env.g.t.intern_list(&[i32_]).unwrap();
+    let malformed = env.g.n(PNode::Record(pos_schema, short));
+    for other in [rec_vel, rec_empty] {
+        assert_eq!(
+            super::records_disjoint(malformed, other, env.g.t.view()),
+            Err(super::DisjointError::MissingRecordNames),
+        );
+        let c = Call {
+            which: Which::BlazeRecordsDisjoint,
+            generics: &[GenericArg::Ty(other), GenericArg::Ty(malformed)],
+            args: &[],
+            ret: bool_,
+            site: None,
+        };
+        let mut b = Builder::<Global, Full>::new_in(64, Global);
+        assert!(matches!(env.call(&mut b, &c), Err(IntrinsicError::Shape { .. })));
+    }
     for (a, b, want) in [
         (rec_pos, rec_vel, 1u128),
+        (open_pos, rec_vel, 1),
+        (rec_overlap, open_pos, 0),
+        (open_pos, open_pos, 0),
+        (open_empty, open_pos, 1),
+        (left, right, 1),
+        (left, shared, 0),
+        (shared, left, 0),
         (rec_pos, rec_overlap, 0),
         (rec_pos, rec_pos, 0),
         (rec_empty, rec_pos, 1),
@@ -863,6 +952,7 @@ fn structural_record_reflection_intrinsics_lower_to_constants() {
             ret: bool_,
             site: None,
         };
+        assert_eq!(super::records_disjoint(a, b, env.g.t.view()), Ok(want != 0));
         assert_eq!(eval_one(&mut env, &c, Ty::I8), want, "blaze_records_disjoint({a:?}, {b:?})");
     }
 

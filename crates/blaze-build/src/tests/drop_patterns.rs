@@ -406,7 +406,7 @@ fn order_drops(order: Order) -> Result<Vec<i32, Global>, String> {
                     let iff = b.e(Expr::If { cond, then, else_: None });
                     stmts.push(Stmt::Expr { expr: iff, semi: true });
                 }
-                _ => stmts.push(let_stmt(pat, value)),
+                Order::LetTuple | Order::MatchStructOutOfOrder => stmts.push(let_stmt(pat, value)),
             }
         }
         Order::MatchStructOutOfOrder => {

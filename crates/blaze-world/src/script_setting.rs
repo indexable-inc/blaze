@@ -30,7 +30,7 @@ use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
 use blaze_scope::lib_features::{LibFeatures, LibFeaturesOpts, ScanError};
 use blaze_scope::resolve::SourceTexts;
 
-use crate::lib_features_record::{self, FeatureKeyError, FeatureRecordError, FeatureRecords, Phase, PhaseListing, ShelfTexts, features_key};
+use crate::lib_features_record::{self, FeatureKeyError, FeatureRecordError, FeatureRecordWhy, FeatureRecords, Phase, PhaseListing, ShelfTexts, features_key};
 use crate::{Crate, Origin, Side, World};
 
 /// The toolchain crates the world holds for `side` (its sysroot's), by library name.
@@ -135,11 +135,29 @@ pub(crate) fn feature_table_by<'w, 'a, S: FeatureRecords>(
 ) -> Result<GuardedVec<'a, Row>, FeatureTableError<'w, 'a, S::Error>> {
     let phases = lib_features_record::phases(world, side, alloc);
     let key = features_key(world, &phases, triple, tool, alloc).map_err(FeatureTableError::Key)?;
+    // The codec checks phase order. Only the world can tell whether a well-formed
+    // listing actually has all and only the phases named by this key.
+    let validate = |listed: &[PhaseListing<'_, '_>]| -> Result<(), FeatureRecordError> {
+        if listed.len() != phases.len() {
+            let count = u32::try_from(listed.len()).map_err(|_| FeatureRecordError { key, why: FeatureRecordWhy::TooLarge })?;
+            return Err(FeatureRecordError { key, why: FeatureRecordWhy::Phases { count } });
+        }
+        for (index, (row, phase)) in listed.iter().zip(phases.iter()).enumerate() {
+            if row.needs != phase.needs {
+                let at = lib_features_record::HEADER + index * lib_features_record::PHASE_ROW;
+                let found = lib_features_record::needs_code(row.needs);
+                return Err(FeatureRecordError { key, why: FeatureRecordWhy::Needs { at, found } });
+            }
+        }
+        Ok(())
+    };
     if let Some(bytes) = records.get(key).map_err(|why| FeatureTableError::Store { key, why })? {
         let listed = lib_features_record::decode(key, bytes, alloc).map_err(FeatureTableError::Record)?;
+        validate(&listed).map_err(FeatureTableError::Record)?;
         return Ok(with alloc = alloc { rows_of(triple, &listed) });
     }
     let listed = scan(&phases, alloc).map_err(FeatureTableError::Scan)?;
+    validate(&listed).map_err(FeatureTableError::Record)?;
     let bytes = lib_features_record::encode(key, &listed, alloc).map_err(FeatureTableError::Record)?;
     records.put(key, &bytes).map_err(|why| FeatureTableError::Store { key, why })?;
     Ok(with alloc = alloc { rows_of(triple, &listed) })
@@ -157,8 +175,8 @@ pub(crate) fn scan_phases<'w, 'a>(world: &World<'w>, phases: &[Phase<'_>], tripl
             // Only a crate of `#![feature(staged_api)]` may carry a stability attribute (rustc
             // refuses one elsewhere, E0734): the registry crates beneath std (libc, cfg-if,
             // hashbrown, ...) declare no feature and are not read.
-            let staged = texts.read(at, krate.input.root).is_some_and(|text| text.contains("staged_api"));
-            if !staged {
+            // A missing root must reach scan, which returns ScanError::Missing.
+            if texts.read(at, krate.input.root).is_some_and(|text| !text.contains("staged_api")) {
                 continue;
             }
             let mut atoms = GuardedVec::with_capacity_in(krate.input.cfg.len() + krate.input.features.len(), alloc);

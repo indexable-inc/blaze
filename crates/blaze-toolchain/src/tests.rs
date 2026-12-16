@@ -204,6 +204,11 @@ fn a_shelf_opens_what_it_holds_and_names_what_it_lacks() {
     let view = ToolchainView::open(&manifest, id).expect("checked");
     let core = view.with_role(Role::Core).expect("core");
     let pack = shelf::open_pack(&mut shelf, id, &core).expect("core's pack");
+    let other_kind = crate::CrateRow { pack_kind: 1, ..core };
+    assert_eq!(
+        shelf::open_pack(&mut shelf, id, &other_kind).expect_err("tree advertised as a crate").why,
+        Why::Pack(blaze_pack::PackRefused::NotTheSource)
+    );
     let files = PackView::open_verified(&pack).expect("a pack");
     let root = files.read("core/src/lib.rs", heap()).expect("read").expect("core's root");
     assert_eq!(root.bytes.as_slice(), b"pub mod result;");

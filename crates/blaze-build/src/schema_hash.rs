@@ -226,7 +226,14 @@ fn default_eval_const_len(len: PTy, tys: PTys<'_>) -> Result<u64, SchemaHashErro
         PNode::Error => Err(SchemaHashError::UnsupportedType {
             what: "error type in array length",
         }),
-        _ => Err(SchemaHashError::FactsFailed {
+        PNode::Bool | PNode::Char | PNode::Int(..) | PNode::Uint(..) | PNode::Float(..)
+        | PNode::Str | PNode::Never | PNode::Tuple(..) | PNode::Record(..) | PNode::Union(..)
+        | PNode::Ref(..) | PNode::OutRef(..) | PNode::Ptr(..) | PNode::Array(..)
+        | PNode::Slice(..) | PNode::Pat(..) | PNode::Adt(..) | PNode::Future(..)
+        | PNode::Coroutine { .. } | PNode::ExTrait(..) | PNode::ExProj { .. }
+        | PNode::ExAuto(..) | PNode::Foreign(..) | PNode::Param(..) | PNode::Alias { .. }
+        | PNode::Opaque(..) | PNode::Dynamic(..) | PNode::Closure { .. }
+        | PNode::FnDef(..) | PNode::FnPtr(..) => Err(SchemaHashError::FactsFailed {
             what: "array length is not a constant value",
         }),
     }
@@ -302,6 +309,9 @@ fn hash_type_schema_inner<F: SchemaFacts>(
             }
         }
 
+        // Each active ADT owns exactly one uncharged EndAdt marker.
+        // Reserve the budget of queued siblings before expanding this node.
+        let committed = steps + work.0.len().saturating_sub(active_adts.0.len());
         match item {
             Work::EndAdt => {
                 let _ = active_adts.0.pop();
@@ -333,7 +343,7 @@ fn hash_type_schema_inner<F: SchemaFacts>(
 
                 let field_count = usize::try_from(vinfo.field_count)
                     .map_err(|_| SchemaHashError::WalkLimitExceeded { limit: MAX_TY_WALK })?;
-                check_budget(field_count, steps)?;
+                check_budget(field_count, committed)?;
                 work.0.try_reserve(field_count).map_err(|_| SchemaHashError::Alloc)?;
                 for field in (0..vinfo.field_count).rev() {
                     try_push(&mut work.0, Work::VisitField { adt, args, variant, field })?;
@@ -389,7 +399,7 @@ fn hash_type_schema_inner<F: SchemaFacts>(
                         })?;
                         h.update(&[TAG_TUPLE]);
                         h.update(&u64_len(elems.len())?.to_le_bytes());
-                        check_budget(elems.len(), steps)?;
+                        check_budget(elems.len(), committed)?;
                         work.0.try_reserve(elems.len()).map_err(|_| SchemaHashError::Alloc)?;
                         for &elem in elems.iter().rev() {
                             try_push(&mut work.0, Work::VisitTy(elem))?;
@@ -408,7 +418,7 @@ fn hash_type_schema_inner<F: SchemaFacts>(
                                     what: "structural record field name count does not match field type count",
                                 });
                             }
-                            check_budget(field_tys.len(), steps)?;
+                            check_budget(field_tys.len(), committed)?;
                             record_buf.0.clear();
                             record_buf.0
                                 .try_reserve(field_tys.len())
@@ -430,7 +440,7 @@ fn hash_type_schema_inner<F: SchemaFacts>(
                         })?;
                         h.update(&[TAG_STRUCTURAL_UNION]);
                         h.update(&u64_len(members.len())?.to_le_bytes());
-                        check_budget(members.len(), steps)?;
+                        check_budget(members.len(), committed)?;
                         work.0.try_reserve(members.len()).map_err(|_| SchemaHashError::Alloc)?;
                         for &member in members.iter().rev() {
                             try_push(&mut work.0, Work::VisitTy(member))?;
@@ -451,9 +461,9 @@ fn hash_type_schema_inner<F: SchemaFacts>(
                             what: "pattern type range list past type table",
                         })?;
                         h.update(&[TAG_PAT]);
-                        if let Some(&first) = items.first()
-                            && matches!(tys.get(first), Some(PNode::Never))
-                        {
+                        check_budget(items.len(), committed)?;
+                        steps += items.len();
+                        if matches!(items.first().and_then(|&ty| tys.get(ty)), Some(PNode::Never)) {
                             let members = &items[1..];
                             if members.is_empty() {
                                 return Err(SchemaHashError::FactsFailed {
@@ -550,7 +560,7 @@ fn hash_type_schema_inner<F: SchemaFacts>(
                         let pending = arg_slice.len().checked_add(variant_count).ok_or(
                             SchemaHashError::WalkLimitExceeded { limit: MAX_TY_WALK },
                         )?;
-                        check_budget(pending, steps)?;
+                        check_budget(pending, committed)?;
 
                         try_push(&mut active_adts.0, ty)?;
                         work.0.try_reserve(pending.saturating_add(1))
@@ -943,8 +953,10 @@ mod tests {
                 .get(f_idx)
                 .ok_or(SchemaHashError::FactsFailed { what: "field out of range" })?;
             // Support generic Option<T> mock by substituting arg 0 when present.
-            if adt == OPTION_K && variant == 1 && field == 0 && let Some(&arg0) = args.first() {
-                info.ty = arg0;
+            if adt == OPTION_K && variant == 1 && field == 0 {
+                if let Some(&arg0) = args.first() {
+                    info.ty = arg0;
+                }
             }
             Ok(info)
         }
@@ -954,10 +966,10 @@ mod tests {
             schema: RecordSchema,
             tys: PTys<'b>,
         ) -> Result<&'b [Name], SchemaHashError> {
-            if let Some((s, names)) = &self.record_override
-                && *s == schema
-            {
-                return Ok(names.as_slice());
+            if let Some((s, names)) = &self.record_override {
+                if *s == schema {
+                    return Ok(names.as_slice());
+                }
             }
             if schema == RecordSchema::EMPTY {
                 return Ok(&[]);
@@ -1373,6 +1385,15 @@ mod tests {
         let facts = MockFacts::new(alloc);
         assert_eq!(
             hash_type_schema(&facts, g.view(), cur, alloc),
+            Err(SchemaHashError::WalkLimitExceeded { limit: MAX_TY_WALK }),
+        );
+
+        let base = g.intern(PNode::Uint(UintTy::U8)).unwrap();
+        let bound = g.intern(PNode::ConstValue { ty: base, bits: 0 }).unwrap();
+        let wide = g.intern_list(&[bound; MAX_TY_WALK]).unwrap();
+        let pattern = g.intern(PNode::Pat(base, wide)).unwrap();
+        assert_eq!(
+            hash_type_schema(&facts, g.view(), pattern, alloc),
             Err(SchemaHashError::WalkLimitExceeded { limit: MAX_TY_WALK }),
         );
 

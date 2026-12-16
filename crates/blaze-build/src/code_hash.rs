@@ -138,7 +138,8 @@ pub fn visit_arguments(
                 PNode::Adt(key, _) | PNode::FnDef(key, _)
                 | PNode::Closure { owner: key, .. } | PNode::Coroutine { owner: key, .. }
                 | PNode::ExTrait(key, _) | PNode::ExAuto(key) => owner(key),
-                // The instance key packs a name over the high half of the trait key.
+                // Reflection requires a resolved argument. The instance digest
+                // distinguishes projections, but does not resolve their bindings.
                 PNode::ExProj { .. } => return Err(FnCodeHashError::AmbiguousProjection),
                 PNode::Infer | PNode::Error | PNode::Param(_) | PNode::ConstParam(_)
                 | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Foreign(_) | PNode::Future(..) => {

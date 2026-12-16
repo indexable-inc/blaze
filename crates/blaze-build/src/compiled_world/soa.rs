@@ -204,7 +204,7 @@ impl<T: Wire, A: Allocator + Copy> Column<T, A> {
     }
 
     fn next(&self, len: usize) -> WorldResult<(u32, u32)> {
-        span(self.view().len() as usize, len, T::NAME)
+        span(self.bytes.len() / T::WIDTH, len, T::WIDTH, T::NAME)
     }
 
     fn push(&mut self, row: T) -> WorldResult<u32> {
@@ -220,11 +220,19 @@ impl<T: Wire, A: Allocator + Copy> Column<T, A> {
     }
 }
 
-fn span(start: usize, len: usize, section: &'static str) -> WorldResult<(u32, u32)> {
+fn span(start: usize, len: usize, width: usize, section: &'static str) -> WorldResult<(u32, u32)> {
     let start = u32::try_from(start).map_err(|_| Overflow(section))?;
     let len = u32::try_from(len).map_err(|_| Overflow(section))?;
-    start.checked_add(len).ok_or(Overflow(section))?;
+    let end = start.checked_add(len).ok_or(Overflow(section))?;
+    byte_len(usize::try_from(end).map_err(|_| Overflow(section))?, width, section)?;
     Ok((start, len))
+}
+
+// A valid wire count can still exceed the host's maximum contiguous allocation.
+fn byte_len(rows: usize, width: usize, section: &'static str) -> WorldResult<usize> {
+    let bytes = rows.checked_mul(width).ok_or(Overflow(section))?;
+    isize::try_from(bytes).map_err(|_| Overflow(section))?;
+    Ok(bytes)
 }
 
 fn index_len(items: u32) -> WorldResult<u32> {
@@ -232,7 +240,8 @@ fn index_len(items: u32) -> WorldResult<u32> {
 }
 
 fn index_byte_len(slots: u32) -> WorldResult<usize> {
-    (slots as usize).checked_mul(WorldItemId::WIDTH).ok_or(Overflow("item index"))
+    let rows = usize::try_from(slots).map_err(|_| Overflow("item index"))?;
+    byte_len(rows, WorldItemId::WIDTH, "item index")
 }
 
 fn write_index(out: &mut [u8], slots: u32, outlines: TableView<'_, OutlineRow>) -> WorldResult<()> {
@@ -340,7 +349,7 @@ macro_rules! columns {
                 $(total = total.checked_add(self.$field.bytes.len()).ok_or(Overflow(stringify!($field)))?;)+
                 let total = total.checked_add(index_bytes)
                     .and_then(|n| n.checked_add(self.payload.len())).ok_or(Overflow("world"))?;
-                let mut bytes = Vec::with_capacity_in(total, alloc);
+                let mut bytes = Vec::with_capacity_in(byte_len(total, 1, "world")?, alloc);
                 bytes.resize(FRAME_LEN, 0);
                 $(bytes.extend_from_slice(&self.$field.view().len().to_le_bytes());)+
                 bytes.extend_from_slice(&slots.to_le_bytes());
@@ -426,7 +435,7 @@ impl<A: Allocator + Copy> CompiledWorldBuilder<A> {
     }
 
     pub fn push_head(&mut self, mut row: HeadRow, bytes: &[u8]) -> WorldResult<WorldItemId> {
-        (row.payload_off, row.payload_len) = span(self.payload.len(), bytes.len(), "head")?;
+        (row.payload_off, row.payload_len) = span(self.payload.len(), bytes.len(), 1, "head")?;
         let id = self.heads.push(row)?;
         self.payload.extend_from_slice(bytes);
         Ok(WorldItemId(id))
@@ -438,14 +447,14 @@ impl<A: Allocator + Copy> CompiledWorldBuilder<A> {
 
     pub fn push_opaque(&mut self, mut row: OpaqueRow, bytes: &[u8]) -> WorldResult<WorldOpaqueId> {
         (row.hidden_ty_off, row.hidden_ty_len) =
-            span(self.payload.len(), bytes.len(), "hidden type")?;
+            span(self.payload.len(), bytes.len(), 1, "hidden type")?;
         let id = self.opaques.push(row)?;
         self.payload.extend_from_slice(bytes);
         Ok(WorldOpaqueId(id))
     }
 
     pub fn push_const(&mut self, mut row: ConstRow, bytes: &[u8]) -> WorldResult<WorldConstId> {
-        (row.value_off, row.value_len) = span(self.payload.len(), bytes.len(), "const value")?;
+        (row.value_off, row.value_len) = span(self.payload.len(), bytes.len(), 1, "const value")?;
         let id = self.consts.push(row)?;
         self.payload.extend_from_slice(bytes);
         Ok(WorldConstId(id))
@@ -461,7 +470,7 @@ impl<A: Allocator + Copy> CompiledWorldBuilder<A> {
         opaques: &[WorldOpaqueId],
         consts: &[WorldConstId],
     ) -> WorldResult<WorldFnId> {
-        (row.body_off, row.body_len) = span(self.payload.len(), bytes.len(), "checked body")?;
+        (row.body_off, row.body_len) = span(self.payload.len(), bytes.len(), 1, "checked body")?;
         (row.adt_start, row.adt_len) = self.fn_adt_refs.next(adts.len())?;
         (row.callee_start, row.callee_len) = self.fn_callee_refs.next(callees.len())?;
         (row.opaque_start, row.opaque_len) = self.fn_opaque_refs.next(opaques.len())?;
@@ -481,7 +490,7 @@ impl<A: Allocator + Copy> CompiledWorldBuilder<A> {
         bytes: &[u8],
         deps: &[WorldFnId],
     ) -> WorldResult<WorldFnId> {
-        (row.air_off, row.air_len) = span(self.payload.len(), bytes.len(), "AIR")?;
+        (row.air_off, row.air_len) = span(self.payload.len(), bytes.len(), 1, "AIR")?;
         (row.dep_start, row.dep_len) = self.air_dep_refs.next(deps.len())?;
         let id = self.air_bodies.push(row)?;
         self.payload.extend_from_slice(bytes);
@@ -751,4 +760,18 @@ fn advance(next: &mut u32, start: u32, len: u32, field: &'static str) -> WorldRe
     }
     *next = start.checked_add(len).ok_or(Overflow(field))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Overflow, byte_len};
+
+    #[test]
+    fn allocation_limits_apply_to_encoded_bytes_before_reserving() {
+        let limit = usize::MAX / 2;
+        assert_eq!(byte_len(limit, 1, "world"), Ok(limit));
+        assert_eq!(byte_len(limit + 1, 1, "world"), Err(Overflow("world")));
+        assert_eq!(byte_len(limit / 4 + 1, 4, "index"), Err(Overflow("index")));
+        assert_eq!(byte_len(usize::MAX, 4, "rows"), Err(Overflow("rows")));
+    }
 }

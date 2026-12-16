@@ -20,6 +20,28 @@ use crate::{
     RootsPlant, Seen, Unmounted, normalize_into,
 };
 
+#[test]
+fn double_stars_are_wildcards_only_outside_escapes_and_classes() {
+    let path = |p| RelPath::new(p, 64).unwrap();
+    assert!(Glob::new(r"\**").unwrap().matches(path("*name")));
+    assert!(Glob::new("[**]").unwrap().matches(path("*")));
+    assert!(Glob::new("[!][:alpha:]**]").unwrap().matches(path("4")));
+    for pattern in [r"\\**", r"\***", "[**]**", "[]**]x**", "[a-z]**"] {
+        assert_eq!(Glob::new(pattern), Err(crate::GlobError::MixedDoubleStar));
+    }
+}
+
+#[test]
+fn anchored_globs_agree_with_path_patterns_at_component_boundaries() {
+    for pattern in ["*", "*é", "*/x", "*é/x", "**/é", "**/é/x", "**", "é/x"] {
+        let glob = Glob::new(pattern).unwrap();
+        let oracle = blaze_glob::path::PathPattern::new(pattern).unwrap();
+        for name in ["", "x", "é", "aé", "é/x", "aé/x", "a/é", "a/é/x", "a/b/é/x", "a/b/x"] {
+            assert_eq!(glob.matches(RelPath::new(name, 64).unwrap()), oracle.matches(name), "{pattern} against {name}");
+        }
+    }
+}
+
 fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
@@ -348,6 +370,17 @@ fn check_many_roots() using alloc: Alloc<'_> {
     assert_eq!(rel.as_slice(), b"stdio.h");
     assert_eq!(mounts.resolve(b"/sysroot/d297/limits.h", 4096, &mut rel), Ok(RootId(297)));
     assert_eq!(rel.as_slice(), b"limits.h");
+    mount_list[299].spelling = spellings[255].as_str().as_bytes();
+    assert_eq!(
+        Mounts::new(mount_list.as_slice(), None, &roots),
+        Err(crate::MountsError::Twice { first: 255, second: 299 })
+    );
+    // A duplicate inside the second block precedes the cross-block collision.
+    mount_list[258].spelling = spellings[256].as_str().as_bytes();
+    assert_eq!(
+        Mounts::new(mount_list.as_slice(), None, &roots),
+        Err(crate::MountsError::Twice { first: 256, second: 258 })
+    );
 
     // Checked::digest must distinguish RootId(0) from RootId(256) (no u8 truncation).
     let file = Seen::File { digest: Digest([9; 32]), len: 42 };
@@ -367,4 +400,82 @@ fn check_many_roots() using alloc: Alloc<'_> {
         over.push(Root { name: "t", kind: RootKind::Tree { tree: Digest([0; 32]) } });
     }
     assert_eq!(Roots::new(over.as_slice()), Err(crate::RootsError::TooMany { most: crate::MOST_ROOTS }));
+}
+
+#[test]
+fn mounts_validate_cwd_once_and_report_the_first_duplicate_in_input_order() {
+    assert_eq!(
+        Mounts::new(&[], Some(b"/bad/.."), &Roots::NONE),
+        Err(crate::MountsError::Spelling { at: 0 })
+    );
+    let list = [
+        Root { name: "base", kind: RootKind::Tree { tree: Digest([1; 32]) } },
+        Root { name: "nested", kind: RootKind::Tree { tree: Digest([2; 32]) } },
+    ];
+    let roots = Roots::new(&list).unwrap();
+    let paths: [&[u8]; 18] = [
+        b"/z", b"/", b"/ab", b"/a", b"/e", b"/g", b"/h", b"/i", b"/j",
+        b"/k", b"/l", b"/m", b"/n", b"/o", b"/p", b"/q", b"/r", b"/s",
+    ];
+    let mut entries = paths.map(|spelling| Mount { spelling, root: RootId(0) });
+    entries[3].root = RootId(1);
+    let mounts = Mounts::new(&entries, Some(b"/"), &roots).unwrap();
+    assert_eq!(mounts.spelling_of(RootId(0)), Some(&b"/z"[..]));
+    let mut out = Vec::new_in(heap());
+    assert_eq!(mounts.resolve(b"//a/b/../", 0, &mut out), Ok(RootId(1)));
+    assert!(out.is_empty());
+    assert_eq!(mounts.resolve(b"abc/", 3, &mut out), Ok(RootId(0)));
+    assert_eq!(out.as_slice(), b"abc");
+    entries[15].spelling = b"/z";
+    entries[16].spelling = b"/a";
+    entries[17].spelling = b"/bad/";
+    assert_eq!(
+        Mounts::new(&entries, None, &roots),
+        Err(crate::MountsError::Twice { first: 0, second: 15 })
+    );
+}
+
+#[test]
+fn read_list_enforces_local_path_limit_and_reclaims_duplicate_text() {
+    let limits = Limits { most_entries: 6, most_path: 2, most_text: 5 };
+    let mut list = ReadList::new(ReadListOpts { limits, alloc: heap() });
+    let id = RootId(0);
+    assert_eq!(list.push(id, RelPath::new("abc", 8).unwrap(), Seen::Absent), Err(crate::Full::Text { most: 2 }));
+    assert!(list.is_empty());
+    let trees = [Root { name: "tree", kind: RootKind::Tree { tree: Digest([3; 32]) } }];
+    let roots = Roots::new(&trees).unwrap();
+    for name in ["z", "z", "", "é", "a"] {
+        list.push(id, RelPath::new(name, 2).unwrap(), Seen::Dir).unwrap();
+    }
+    let mut list = list.under(&roots).unwrap().into_list();
+    assert!(list.entries().map(|e| e.path.as_str()).eq(["", "a", "z", "é"]));
+    list.push(id, RelPath::new("b", 2).unwrap(), Seen::Dir).unwrap();
+    assert_eq!(list.push(id, RelPath::new("c", 2).unwrap(), Seen::Dir), Err(crate::Full::Text { most: 5 }));
+    let checked = list.under(&roots).unwrap();
+    assert!(checked.entries().map(|e| e.path.as_str()).eq(["", "a", "b", "z", "é"]));
+}
+
+#[test]
+fn later_conflict_returns_even_the_duplicates_skipped_during_compaction() {
+    let trees = [Root { name: "tree", kind: RootKind::Tree { tree: Digest([3; 32]) } }];
+    let roots = Roots::new(&trees).unwrap();
+    let mut list = ReadList::new(ReadListOpts { limits: Limits::SHIPPED, alloc: heap() });
+    let root = RootId(0);
+    let file = Seen::File { digest: Digest([7; 32]), len: 9 };
+    let reads = [("a", Seen::Dir), ("a", Seen::Dir), ("b", file), ("c", file), ("c", Seen::Absent)];
+    for (name, seen) in reads {
+        list.push(root, RelPath::new(name, 1).unwrap(), seen).unwrap();
+    }
+    let refused = match list.under(&roots) {
+        Ok(_) => panic!("a file and an absence at c must conflict"),
+        Err(refused) => refused,
+    };
+    assert_eq!(refused.why(), Outside::Moved { root });
+    assert_eq!(refused.entry(), crate::Entry { root, path: RelPath::new("c", 1).unwrap(), seen: Seen::Absent });
+    let returned = refused.into_list();
+    assert_eq!(returned.len(), reads.len());
+    for (name, seen) in reads {
+        let count = returned.entries().filter(|e| e.root == root && e.path.as_str() == name && e.seen == seen).count();
+        assert_eq!(count, reads.iter().filter(|&&read| read == (name, seen)).count());
+    }
 }

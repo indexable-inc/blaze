@@ -22,8 +22,7 @@ use std::sync::Arc;
 use std::vec::Vec;
 
 use blaze_fetch::{FileBytes, PackView};
-use blaze_proc_macro::sandbox::{Files, ListedBytes};
-use blaze_proc_macro::script_sandbox::ScriptRoot;
+use blaze_proc_macro::sandbox::{Files, ListedBytes, ScriptRoot};
 
 /// Where one crate's package is, as the caller already knows it from loading the crate's own
 /// files (the same place its sources are read from).
@@ -56,7 +55,8 @@ pub fn sandbox_files(at: PackageAt<'_>) -> Result<Files, SandboxFilesError> {
     match at {
         PackageAt::Disk(dir) => Ok(Files::Folder(dir.to_path_buf())),
         PackageAt::Pack { view, dir, alloc } => {
-            let dir = dir.trim_matches('/');
+            let dir = if dir == "/" { dir } else { dir.strip_suffix('/').unwrap_or(dir) };
+            let root = ScriptRoot::git(dir).map_err(|error| SandboxFilesError::RepoDir { dir: error.dir.to_string() })?;
             // A git package sees its repository (D230): the record whole, by path from its root.
             let git = view.kind() == blaze_fetch::pack::Kind::Git;
             let mut prefix = String::with_capacity(dir.len() + 1);
@@ -82,7 +82,6 @@ pub fn sandbox_files(at: PackageAt<'_>) -> Result<Files, SandboxFilesError> {
                 listed.push((rel.to_string(), bytes));
             }
             if git {
-                let root = ScriptRoot::git(dir).map_err(|error| SandboxFilesError::RepoDir { dir: error.dir.to_string() })?;
                 return Ok(Files::Repo { files: Arc::from(listed), root });
             }
             Ok(Files::Listed(Arc::from(listed)))
@@ -273,6 +272,9 @@ mod tests {
             ("crates/rpc/rpc-eth-api/src/lib.rs", "mod core;"),
         ]);
         let repo = PackView::open(std::boxed::Box::leak(repo.into_boxed_slice())).expect("a git record");
+        for dir in ["/", "/crates", "crates//", "crates/../rpc"] {
+            assert!(matches!(sandbox_files(PackageAt::Pack { view: repo, dir, alloc }), Err(super::SandboxFilesError::RepoDir { .. })));
+        }
         let served = sandbox_files(PackageAt::Pack { view: repo, dir: "crates/rpc/rpc-eth-api/", alloc }).expect("a git listing");
         // `repo_root`, not `root`: the planted control below takes the workspace's `root`.
         let Files::Repo { files, root: repo_root } = &served else { panic!("a git package is not served as its repository: {served:?}") };

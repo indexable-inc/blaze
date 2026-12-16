@@ -3,7 +3,7 @@
 //! that are older than a threshold are a deadlock (a cycle of threads each waiting on a lock
 //! the next holds) and which a convoy (a chain that ends at one head: a thread running, or
 //! waiting on something no thread holds, such as IO). It reads no clock; `now_ns` is given.
-//! It allocates only from the allocator it is handed, all of it before the walk starts.
+//! It allocates only from the allocator it is handed, including each reported cycle.
 //!
 //! Each thread waits on at most one thing, so the graph is functional (one edge out of each
 //! waiting thread, to the holder of what it waits on), and a walk from any waiter either
@@ -134,7 +134,7 @@ impl<A: Allocator> fmt::Display for Said<'_, A> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StallError {
     /// The allocator it was handed refused the room for the analysis of `rows` waits: its
-    /// tables, its walk and its answer, all taken before the walk starts.
+    /// tables, its walk and its answer.
     Memory { rows: usize },
 }
 
@@ -165,7 +165,8 @@ fn age(row: &WaitRow) -> (u64, u64, u64) {
 /// is in `alloc`; a refusal of it is [`StallError::Memory`], and nothing is half answered.
 ///
 /// The invariant: the answer is a function of the rows' contents; it does not depend on the
-/// order of the rows (each thread has at most one row, as the registry keeps it).
+/// order of the rows. Multiple active rows for one mark (nested probes or
+/// simulated queues) give no unique outgoing edge for that mark.
 pub fn analyze_in<A: Allocator + Clone>(
     waits: &[WaitRow],
     now_ns: u64,
@@ -174,129 +175,198 @@ pub fn analyze_in<A: Allocator + Clone>(
 ) -> Result<Vec<Stall<A>, A>, StallError> {
     let n = waits.len();
     let refused = StallError::Memory { rows: n };
-    // Every table at its most before the walk: a row is in at most one stall, one walk visits
+    // Reserve the walk tables: a row is in at most one stall, one walk visits
     // each row at most once, and there is at most one convoy per head.
-    let mut by_thread: Map<u64, usize, FixedState, A> =
+    let mut by_thread: Map<u64, Option<(usize, &WaitRow)>, FixedState, A> =
         Map::try_new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: Some(n) })
             .map_err(|_| refused)?;
-    // head -> (index of the stall in `stalls`, the direct waiter its `holds` is taken from)
-    let mut convoys: Map<u64, (usize, WaitRow), FixedState, A> =
+    struct Convoy<'a> {
+        direct: &'a WaitRow,
+        oldest: &'a WaitRow,
+        waiters: usize,
+    }
+    let mut convoys: Map<u64, Convoy<'_>, FixedState, A> =
         Map::try_new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: Some(n) })
             .map_err(|_| refused)?;
     let mut stalls: Vec<Stall<A>, A> =
         Vec::try_with_capacity_in(n, alloc.clone()).map_err(|_| refused)?;
-    let mut seen_cycles: Vec<Vec<u64, A>, A> =
+    // Each outgoing edge is walked once. A completed path either feeds a cycle or
+    // shares its direct waiter with every later path joining it.
+    #[derive(Clone, Copy)]
+    enum Visit<'a> {
+        Fresh(u64),
+        Walking(usize),
+        Finished(Option<(&'a WaitRow, u64)>),
+    }
+    let mut visits: Vec<Visit<'_>, A> =
         Vec::try_with_capacity_in(n, alloc.clone()).map_err(|_| refused)?;
-    // The walk from one wait, reused for every wait.
-    let mut path: Vec<usize, A> =
-        Vec::try_with_capacity_in(n + 1, alloc.clone()).map_err(|_| refused)?;
+    let mut path: Vec<(usize, &WaitRow), A> =
+        Vec::try_with_capacity_in(n, alloc.clone()).map_err(|_| refused)?;
     for (i, row) in waits.iter().enumerate() {
-        by_thread.insert(row.thread, i);
+        match by_thread.get_mut(&row.thread) {
+            Some(slot) => *slot = None,
+            None => {
+                by_thread.insert(row.thread, Some((i, row)));
+            }
+        }
+        visits.push(row.holder.map_or(Visit::Finished(None), Visit::Fresh));
     }
     let old = |row: &WaitRow| now_ns.saturating_sub(row.since_ns) >= threshold_ns;
-    for row in waits {
-        // The walk from this wait, bounded by the number of waits (`bounded-progress`).
-        path.clear();
-        let mut at = by_thread[&row.thread];
-        let mut end = None;
-        for _ in 0..=n {
-            if let Some(start) = path.iter().position(|&it| it == at) {
-                end = Some(Err(start));
-                break;
-            }
-            path.push(at);
-            let here = &waits[at];
-            match here.holder.and_then(|holder| by_thread.get(&holder).map(|&i| (holder, i))) {
-                Some((_, next)) => at = next,
-                None => {
-                    end = Some(Ok(here.holder));
-                    break;
-                }
-            }
+    for (i, row) in waits.iter().enumerate() {
+        if !matches!(by_thread.get(&row.thread), Some(Some(_))) {
+            continue;
         }
-        match end {
-            Some(Err(start)) => {
-                let len = path.len() - start;
-                let mut cycle: Vec<WaitRow, A> =
-                    Vec::try_with_capacity_in(len, alloc.clone()).map_err(|_| refused)?;
-                for &i in &path[start..] {
-                    cycle.push(waits[i]);
-                }
-                if !cycle.iter().any(old) {
-                    continue;
-                }
-                // Start at the least thread, not where the walk from this row entered it.
-                let least =
-                    cycle.iter().enumerate().min_by_key(|(_, it)| it.thread).map_or(0, |(i, _)| i);
-                cycle.rotate_left(least);
-                let mut key: Vec<u64, A> =
-                    Vec::try_with_capacity_in(len, alloc.clone()).map_err(|_| refused)?;
-                for it in cycle.iter() {
-                    key.push(it.thread);
-                }
-                key.sort_unstable();
-                if !seen_cycles.iter().any(|seen| *seen == key) {
-                    seen_cycles.push(key);
-                    stalls.push(Stall::Deadlock { cycle });
-                }
-            }
-            Some(Ok(holder)) => {
-                // The head: a holder that is not waiting, or the last thread on the path when
-                // it waits on something no thread holds (IO, a signal). A wait with no holder
-                // of its own is no convoy.
-                // `direct` is the wait on this path directly behind the head.
-                let last = waits[path[path.len() - 1]];
-                let (head, direct) = match holder {
-                    Some(head) => (head, last),
-                    None if path.len() >= 2 => (last.thread, waits[path[path.len() - 2]]),
-                    None => continue,
-                };
-                if !old(row) {
-                    continue;
-                }
-                match convoys.get_mut(&head) {
-                    Some((i, holds_from)) => {
-                        if let Stall::Convoy { waiters, holds, oldest, .. } = &mut stalls[*i] {
-                            *waiters += 1;
-                            if age(row) < age(oldest) {
-                                *oldest = *row;
-                            }
-                            if age(&direct) < age(holds_from) {
-                                *holds_from = direct;
-                                *holds = direct.on;
+        path.clear();
+        let mut current = (i, row);
+        let direct = loop {
+            let visit = &mut visits[current.0];
+            match *visit {
+                Visit::Finished(direct) => break direct,
+                Visit::Walking(start) => {
+                    let members = &path[start..];
+                    if members.iter().all(|(_, member)| member.deadline_ns.is_none())
+                        && members.iter().any(|(_, member)| old(member))
+                    {
+                        let mut cycle: Vec<WaitRow, A> =
+                            Vec::try_with_capacity_in(members.len(), alloc.clone())
+                                .map_err(|_| refused)?;
+                        let mut least = 0;
+                        let mut least_thread = u64::MAX;
+                        for &(_, member) in members {
+                            cycle.push(*member);
+                            if member.thread < least_thread {
+                                least_thread = member.thread;
+                                least = cycle.len() - 1;
                             }
                         }
+                        cycle.rotate_left(least);
+                        stalls.push(Stall::Deadlock { cycle });
                     }
-                    None => {
-                        convoys.insert(head, (stalls.len(), direct));
-                        stalls.push(Stall::Convoy {
-                            head,
-                            head_wait: None,
-                            holds: direct.on,
-                            waiters: 1,
-                            oldest: *row,
-                        });
+                    break None;
+                }
+                Visit::Fresh(holder) => {
+                    *visit = Visit::Walking(path.len());
+                    path.push(current);
+                    match by_thread.get(&holder) {
+                        Some(&Some(next)) if next.1.holder.is_some() => current = next,
+                        Some(_) | None => break Some((current.1, holder)),
                     }
                 }
             }
-            // The walk ran out of fuel: it cannot, each step visits a new wait.
-            None => {}
+        };
+        for &(j, _) in path.iter() {
+            visits[j] = Visit::Finished(direct);
         }
     }
-    // A head that waits itself (on IO, a signal) says so.
-    for stall in stalls.iter_mut() {
-        if let Stall::Convoy { head, head_wait, .. } = stall
-            && let Some(&i) = by_thread.get(head)
-        {
-            *head_wait = Some(waits[i]);
+    // Count the entire convoy. Its oldest wait determines whether to report it.
+    for (row, &visit) in waits.iter().zip(visits.iter()) {
+        let Visit::Finished(Some((direct, head))) = visit else {
+            continue;
+        };
+        match convoys.get_mut(&head) {
+            Some(group) => {
+                group.waiters += 1;
+                if age(row) < age(group.oldest) {
+                    group.oldest = row;
+                }
+                if age(direct) < age(group.direct) {
+                    group.direct = direct;
+                }
+            }
+            None => {
+                convoys.insert(head, Convoy { direct, oldest: row, waiters: 1 });
+            }
+        }
+    }
+    for (&head, group) in convoys.iter() {
+        if old(group.oldest) {
+            stalls.push(Stall::Convoy {
+                head,
+                head_wait: by_thread.get(&head).copied().flatten().map(|(_, row)| *row),
+                holds: group.direct.on,
+                waiters: group.waiters,
+                oldest: *group.oldest,
+            });
         }
     }
     // A key of each stall's own: a deadlock by its least thread (its first row; cycles share
     // no thread), a convoy by its count, then its head (one convoy per head). No two stalls
     // share a key, so the order is the rows' contents', not their positions'.
-    stalls.sort_by_key(|it| match it {
+    stalls.sort_unstable_by_key(|it| match it {
         Stall::Deadlock { cycle } => (0u8, 0usize, cycle.first().map_or(0, |row| row.thread)),
         Stall::Convoy { head, waiters, .. } => (1u8, usize::MAX - waiters, *head),
     });
     Ok(stalls)
+}
+
+#[cfg(test)]
+mod tests {
+    use blaze_own::testing::TestHeap;
+
+    use super::{Blocked, Stall, WaitRow, analyze_in};
+
+    fn row(thread: u64, since_ns: u64, holder: Option<u64>) -> WaitRow {
+        WaitRow {
+            thread,
+            span: thread,
+            since_ns,
+            deadline_ns: None,
+            on: Blocked::Wait("test"),
+            holder,
+            site: None,
+        }
+    }
+
+    #[test]
+    fn convoy_counts_young_waiters_on_shared_paths_at_threshold() {
+        let mut rows = [
+            row(1, 0, Some(3)),
+            row(2, 9, Some(3)),
+            row(3, 8, Some(4)),
+            row(4, 7, None),
+        ];
+        assert!(analyze_in(&rows, 9, 10, TestHeap).unwrap().is_empty());
+        let stalls = analyze_in(&rows, 10, 10, TestHeap).unwrap();
+        let [Stall::Convoy { head: 4, head_wait, oldest, waiters: 3, .. }] = stalls.as_slice() else {
+            panic!("expected all three waits behind the blocked head");
+        };
+        assert_eq!(*head_wait, Some(rows[3]));
+        assert_eq!(*oldest, rows[0]);
+        rows.reverse();
+        assert_eq!(stalls, analyze_in(&rows, 10, 10, TestHeap).unwrap());
+    }
+
+    #[test]
+    fn ambiguous_thread_marks_do_not_invent_cycles_by_row_order() {
+        let mut rows = [row(1, 0, Some(2)), row(2, 0, None), row(2, 1, Some(1))];
+        let stalls = analyze_in(&rows, 10, 1, TestHeap).unwrap();
+        assert!(matches!(stalls.as_slice(), [Stall::Convoy { head: 2, waiters: 1, .. }]));
+        rows.reverse();
+        assert_eq!(stalls, analyze_in(&rows, 10, 1, TestHeap).unwrap());
+    }
+
+    #[test]
+    fn a_cycle_with_a_deadline_can_break_itself() {
+        let mut rows = [row(1, 0, Some(2)), row(2, 0, Some(1))];
+        rows[1].deadline_ns = Some(100);
+        assert!(analyze_in(&rows, 10, 1, TestHeap).unwrap().is_empty());
+        rows[1].deadline_ns = None;
+        assert_eq!(analyze_in(&rows, 10, 1, TestHeap).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn long_tail_never_enters_or_duplicates_the_cycle() {
+        let mut rows = blaze_own::Vec::new_in(TestHeap);
+        for thread in 1..4096 {
+            rows.push(row(thread, 0, Some(thread + 1)));
+        }
+        rows.push(row(4096, 0, Some(4095)));
+        let stalls = analyze_in(&rows, 1, 1, TestHeap).unwrap();
+        let [Stall::Deadlock { cycle }] = stalls.as_slice() else {
+            panic!("expected one cycle");
+        };
+        assert_eq!(cycle.as_slice(), &rows[4094..]);
+        rows.reverse();
+        assert_eq!(stalls, analyze_in(&rows, 1, 1, TestHeap).unwrap());
+    }
 }

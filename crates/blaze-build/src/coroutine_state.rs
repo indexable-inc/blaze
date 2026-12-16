@@ -134,7 +134,10 @@ impl<'a> StateNames<'a> {
 
     /// The saved local of identity `id`, if the flow saves one.
     pub fn get(self, id: Identity) -> Option<StateName> {
-        self.rows.binary_search_by_key(&id, |r| r.identity).ok().map(|i| self.rows[i])
+        match self.rows.binary_search_by_key(&id, |r| r.identity) {
+            Ok(i) => self.rows.get(i).copied(),
+            Err(_) => None,
+        }
     }
 }
 
@@ -177,6 +180,10 @@ pub fn lay_state_with_upvar_flags<A: Allocator + Copy>(
     scratch: Alloc<'_>,
     alloc: A,
 ) -> Result<Laid<A>, BuildError> {
+    // Each requested upvar flag and the mandatory tag take at least one byte.
+    if !matches!(u32::try_from(upvar_flags), Ok(n) if n < u32::MAX) {
+        return Err(BuildError::UnsupportedSig { what: "a coroutine state past 4 GiB" });
+    }
     let mut needs_rest: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(saved.len(), scratch);
     needs_rest.resize(saved.len(), false);
     let mut upvar_has_flag: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(upvar_flags, scratch);
@@ -230,6 +237,18 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
     if env.1 > MOST_ALIGN || saved.iter().any(|f| f.1 > MOST_ALIGN) {
         return Err(too_aligned);
     }
+    // Reject oversized components before alignment. Otherwise even adding the
+    // mandatory tag to a u64::MAX prefix can wrap to an empty state.
+    let count = u32::try_from(saved.len()).map_err(|_| too_big())?;
+    if env.0 >= u64::from(u32::MAX) || saved.iter().any(|f| f.0 >= u64::from(u32::MAX)) {
+        return Err(too_big());
+    }
+    let rw = saved.len().div_ceil(64);
+    if let Some(matrix) = conflicts {
+        if saved.len().checked_mul(rw) != Some(matrix.len()) {
+            return Err(BuildError::Malformed { what: "a coroutine storage conflict matrix with the wrong dimensions" });
+        }
+    }
     let tags = u64::from(points) + 3;
     // The same widths as blaze-lir coroutine.rs `plan`.
     let (tag_ty, tag_align) = if tags <= 1 << 8 {
@@ -247,14 +266,17 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
     let mut at = start;
     let mut field: Vec<u32, A> = Vec::with_capacity_in(saved.len(), alloc);
     field.resize(saved.len(), 0);
-    let rw = saved.len().div_ceil(64);
-    let valid_matrix = conflicts.filter(|m| !saved.is_empty() && m.len() == saved.len().saturating_mul(rw));
-    if let Some(matrix) = valid_matrix {
+    if let Some(matrix) = conflicts {
         // Greedy falling-size, falling-align, rising-index placement: each field at the lowest
         // aligned offset >= `start` overlapping no conflicting already-placed field.
+        let conflict = |a: usize, b: usize| {
+            let word = matrix.get(a * rw + b / 64)
+                .ok_or(BuildError::Malformed { what: "a missing coroutine storage conflict word" })?;
+            Ok::<bool, BuildError>(*word & (1u64 << (b % 64)) != 0)
+        };
         let n = saved.len();
         let mut order: Vec<u32, Alloc<'_>> = Vec::with_capacity_in(n, scratch);
-        order.extend(0..n as u32);
+        order.extend(0..count);
         order.sort_unstable_by_key(|&i| (core::cmp::Reverse(saved[i as usize].0), core::cmp::Reverse(saved[i as usize].1), i));
         let mut placed: Vec<bool, Alloc<'_>> = Vec::with_capacity_in(n, scratch);
         placed.resize(n, false);
@@ -265,10 +287,16 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
             let (size, align) = saved[idx];
             taken.clear();
             if size > 0 {
-                for j in 0..n {
-                    if j != idx && placed[j] && saved[j].0 > 0 && matrix[idx * rw + j / 64] & (1u64 << (j % 64)) != 0 {
-                        let off = u64::from(field[j]);
-                        let end = off.checked_add(saved[j].0).ok_or_else(too_big)?;
+                for (j, ((&done, &(other_size, _)), &offset)) in
+                    placed.iter().zip(saved.iter()).zip(field.iter()).enumerate()
+                {
+                    if !done || other_size == 0 {
+                        continue;
+                    }
+                    // Either direction forbids aliasing, regardless of placement order.
+                    if conflict(idx, j)? || conflict(j, idx)? {
+                        let off = u64::from(offset);
+                        let end = off.checked_add(other_size).ok_or_else(too_big)?;
                         taken.push((off, end));
                     }
                 }
@@ -295,7 +323,7 @@ pub fn lay_state_with_conflicts<A: Allocator + Copy>(
     } else {
         // The saved fields by falling alignment, then recipe index.
         let mut order: Vec<u32, Alloc<'_>> = Vec::with_capacity_in(saved.len(), scratch);
-        order.extend(0..saved.len() as u32);
+        order.extend(0..count);
         // Keys are unique (the index is in them): an unstable sort is deterministic.
         order.sort_unstable_by_key(|&i| (core::cmp::Reverse(saved[i as usize].1), i));
         for &i in order.iter() {
@@ -369,44 +397,47 @@ pub fn may_partial_move_bindings<'a>(body: &blaze_typeck::BodyView<'_>, checked:
     out.resize(body.pats.len(), false);
     let root_local = |mut cur: ExprId| -> Option<blaze_typeck::PatId> {
         for _ in 0..=body.exprs.len() {
-            match *body.exprs.get(cur.ix())? {
-                Expr::Local(p) => return Some(p),
-                Expr::Paren(inner)
+            let expr = body.exprs.get(cur.ix())?;
+            if let Expr::Local(p) = *expr {
+                return Some(p);
+            }
+            if let Expr::Paren(inner)
                 | Expr::Field { base: inner, .. }
                 | Expr::TupleField { base: inner, .. }
-                | Expr::Unary { op: UnOp::Deref, operand: inner } => cur = inner,
-                _ => return None,
+                | Expr::Unary { op: UnOp::Deref, operand: inner } = *expr
+            {
+                cur = inner;
+            } else {
+                return None;
             }
         }
         None
     };
     let mark = |out: &mut Vec<bool, Alloc<'a>>, e: ExprId| {
-        if let Some(p) = root_local(e)
-            && let Some(slot) = out.get_mut(p.ix())
-        {
+        if let Some(slot) = root_local(e).and_then(|p| out.get_mut(p.ix())) {
             *slot = true;
         }
     };
     for (i, x) in body.exprs.iter().enumerate() {
-        match *x {
-            Expr::Field { base, .. } | Expr::TupleField { base, .. } | Expr::Unary { op: UnOp::Deref, operand: base } => {
-                mark(&mut out, base);
-            }
-            Expr::Match { scrutinee, .. } => mark(&mut out, scrutinee),
-            Expr::Let { init, .. } => mark(&mut out, init),
-            Expr::Struct { base: blaze_typeck::StructBase::Expr(base), .. } | Expr::Record { base: blaze_typeck::StructBase::Expr(base), .. } => mark(&mut out, base),
-            Expr::Closure { .. } | Expr::AsyncBlock { .. } => {
-                if let Ok(ix) = u32::try_from(i) {
-                    for f in checked.env_fields_by::<crate::layout::BuildEnv>(ExprId(ix)) {
-                        if !f.is_whole()
-                            && let Some(slot) = out.get_mut(f.base.ix())
-                        {
+        if let Expr::Field { base, .. }
+            | Expr::TupleField { base, .. }
+            | Expr::Unary { op: UnOp::Deref, operand: base }
+            | Expr::Match { scrutinee: base, .. }
+            | Expr::Let { init: base, .. }
+            | Expr::Struct { base: blaze_typeck::StructBase::Expr(base), .. }
+            | Expr::Record { base: blaze_typeck::StructBase::Expr(base), .. } = *x
+        {
+            mark(&mut out, base);
+        } else if let Expr::Closure { .. } | Expr::AsyncBlock { .. } = *x {
+            if let Ok(ix) = u32::try_from(i) {
+                for f in checked.env_fields_by::<crate::layout::BuildEnv>(ExprId(ix)) {
+                    if !f.is_whole() {
+                        if let Some(slot) = out.get_mut(f.base.ix()) {
                             *slot = true;
                         }
                     }
                 }
             }
-            _ => {}
         }
     }
     for s in body.stmts.iter() {
@@ -433,22 +464,25 @@ pub fn may_partial_move_temps<'a>(body: &blaze_typeck::BodyView<'_>, alloc: Allo
     out.resize(body.exprs.len(), false);
     let peel_parens = |mut cur: ExprId| -> ExprId {
         for _ in 0..=body.exprs.len() {
-            match body.exprs.get(cur.ix()) {
-                Some(&Expr::Paren(inner)) => cur = inner,
-                _ => break,
-            }
+            let Some(&Expr::Paren(inner)) = body.exprs.get(cur.ix()) else { break };
+            cur = inner;
         }
         cur
     };
     let root_temp = |mut cur: ExprId| -> Option<ExprId> {
         for _ in 0..=body.exprs.len() {
-            match *body.exprs.get(cur.ix())? {
-                Expr::Local(_) => return None,
-                Expr::Paren(inner)
+            let expr = body.exprs.get(cur.ix())?;
+            if let Expr::Local(_) = *expr {
+                return None;
+            }
+            if let Expr::Paren(inner)
                 | Expr::Field { base: inner, .. }
                 | Expr::TupleField { base: inner, .. }
-                | Expr::Unary { op: UnOp::Deref, operand: inner } => cur = inner,
-                _ => return Some(cur),
+                | Expr::Unary { op: UnOp::Deref, operand: inner } = *expr
+            {
+                cur = inner;
+            } else {
+                return Some(cur);
             }
         }
         None
@@ -459,22 +493,22 @@ pub fn may_partial_move_temps<'a>(body: &blaze_typeck::BodyView<'_>, alloc: Allo
         }
     };
     for x in body.exprs.iter() {
-        match *x {
-            Expr::Match { scrutinee, .. } => mark_expr(&mut out, peel_parens(scrutinee)),
-            Expr::Let { init, .. } => mark_expr(&mut out, peel_parens(init)),
-            Expr::Field { base, .. } | Expr::TupleField { base, .. } | Expr::Unary { op: UnOp::Deref, operand: base } => {
-                if let Some(root) = root_temp(base) {
-                    mark_expr(&mut out, root);
-                }
+        if let Expr::Match { scrutinee: init, .. } | Expr::Let { init, .. } = *x {
+            mark_expr(&mut out, peel_parens(init));
+        } else if let Expr::Field { base, .. }
+            | Expr::TupleField { base, .. }
+            | Expr::Unary { op: UnOp::Deref, operand: base } = *x
+        {
+            if let Some(root) = root_temp(base) {
+                mark_expr(&mut out, root);
             }
-            Expr::Struct { base: blaze_typeck::StructBase::Expr(base), .. }
-            | Expr::Record { base: blaze_typeck::StructBase::Expr(base), .. } => {
-                mark_expr(&mut out, peel_parens(base));
-                if let Some(root) = root_temp(base) {
-                    mark_expr(&mut out, root);
-                }
+        } else if let Expr::Struct { base: blaze_typeck::StructBase::Expr(base), .. }
+            | Expr::Record { base: blaze_typeck::StructBase::Expr(base), .. } = *x
+        {
+            mark_expr(&mut out, peel_parens(base));
+            if let Some(root) = root_temp(base) {
+                mark_expr(&mut out, root);
             }
-            _ => {}
         }
     }
     for s in body.stmts.iter() {
@@ -491,6 +525,31 @@ pub fn may_partial_move_temps<'a>(body: &blaze_typeck::BodyView<'_>, alloc: Allo
 #[cfg(test)]
 mod overlap_tests {
     use super::*;
+
+    #[test]
+    fn state_must_have_room_for_the_tag_before_rounding() {
+        let a = blaze_own::testing::heap().alloc();
+        for size in [u64::MAX, u64::from(u32::MAX)] {
+            assert!(matches!(lay_state((size, 0), &[], &[], 0, a, a), Err(BuildError::UnsupportedSig { .. })));
+            assert!(matches!(lay_state((0, 0), &[(size, 0)], &[false], 0, a, a), Err(BuildError::UnsupportedSig { .. })));
+        }
+        let last = lay_state((u64::from(u32::MAX) - 1, 0), &[], &[], 0, a, a).expect("last legal tag");
+        assert_eq!(last.state.shape.size, u32::MAX);
+        assert!(lay_state_with_upvar_flags((0, 0), &[], &[], usize::MAX, 0, a, a).is_err());
+    }
+
+    #[test]
+    fn state_conflicts_are_undirected_and_dimension_checked() {
+        let a = blaze_own::testing::heap().alloc();
+        let plan = |matrix: &[u64]| lay_state_with_conflicts(
+            (0, 0), &[(8, 3), (4, 2)], Some(matrix), &[false; 2], &[false; 2], &[], &[], 0, a, a,
+        );
+        assert!(matches!(plan(&[2]), Err(BuildError::Malformed { .. })));
+        for matrix in [[2, 0], [0, 1]] {
+            let laid = plan(&matrix).expect("one conflict");
+            assert_eq!(laid.field[1], 8);
+        }
+    }
 
     #[test]
     fn lay_state_with_conflicts_overlaps_disjoint_fields_and_keeps_flags_separate() {

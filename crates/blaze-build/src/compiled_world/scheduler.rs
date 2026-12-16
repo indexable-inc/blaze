@@ -604,26 +604,35 @@ pub fn split_top_level_chunks<A: Allocator + Copy>(
     assert!(max_items_per_chunk != 0, "chunk item limit must be positive");
     assert!(u32::try_from(items.len()).is_ok(), "chunk input exceeds u32 item space");
     let mut chunks = Vec::new_in(alloc);
-    let mut first = 0;
-    while first < items.len() {
-        let mut end = first + 1;
-        let mut weight = items[first].weight;
-        while end < items.len() && end - first < max_items_per_chunk as usize {
-            if weight > target_weight || items[end].weight > target_weight - weight {
+    // Source order constrains starts, not ends. An enclosing item may
+    // extend beyond every later item in its chunk.
+    let end_of = |item: &ChunkItem| {
+        item.byte_start.checked_add(item.byte_len).expect("chunk exceeds u32 span")
+    };
+    let mut first_item_idx = 0;
+    let mut remaining = items;
+    while let Some((first, rest)) = remaining.split_first() {
+        remaining = rest;
+        let mut byte_end = end_of(first);
+        let mut item_count = 1;
+        let mut weight = first.weight;
+        while let Some((next, rest)) = remaining.split_first() {
+            if item_count == max_items_per_chunk || weight > target_weight || next.weight > target_weight - weight {
                 break;
             }
-            weight += items[end].weight;
-            end += 1;
+            weight += next.weight;
+            byte_end = byte_end.max(end_of(next));
+            item_count += 1;
+            remaining = rest;
         }
-        let last = items[end - 1];
         chunks.push(ItemChunk {
-            first_item_idx: first as u32,
-            item_count: (end - first) as u32,
-            byte_start: items[first].byte_start,
-            byte_end: last.byte_start.checked_add(last.byte_len).expect("chunk exceeds u32 span"),
+            first_item_idx,
+            item_count,
+            byte_start: first.byte_start,
+            byte_end,
             total_weight: weight,
         });
-        first = end;
+        first_item_idx += item_count;
     }
     chunks
 }

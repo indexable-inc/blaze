@@ -115,7 +115,8 @@ impl Sha2Fn {
     pub fn vectors(self) -> usize {
         match self {
             Sha2Fn::Sha256su0 | Sha2Fn::Sha512su0 => 2,
-            _ => 3,
+            Sha2Fn::Sha256h | Sha2Fn::Sha256h2 | Sha2Fn::Sha256su1
+            | Sha2Fn::Sha512h | Sha2Fn::Sha512h2 | Sha2Fn::Sha512su1 => 3,
         }
     }
 }
@@ -206,8 +207,9 @@ pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, f: Sha2Fn,
     }
     let ty = Ty::scalar(f.shape().elem());
     let mut l = Lanes { b, ty };
-    Some(match (f, ops) {
-        (Sha2Fn::Sha512h, &[w, x, y]) => {
+    Some(match f {
+        Sha2Fn::Sha512h => {
+            let &[w, x, y] = ops else { return None };
             let [w0, w1] = l.lanes::<2>(w);
             let [x0, x1] = l.lanes::<2>(x);
             let [y0, y1] = l.lanes::<2>(y);
@@ -226,7 +228,8 @@ pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, f: Sha2Fn,
             let lo = l.add3(ch, s1, w0);
             l.vector(w, [lo, hi])
         }
-        (Sha2Fn::Sha512h2, &[w, x, y]) => {
+        Sha2Fn::Sha512h2 => {
+            let &[w, x, y] = ops else { return None };
             let [w0, w1] = l.lanes::<2>(w);
             let [x0, _] = l.lanes::<2>(x);
             let [y0, y1] = l.lanes::<2>(y);
@@ -243,7 +246,8 @@ pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, f: Sha2Fn,
             let lo = l.add3(maj, s0, w0);
             l.vector(w, [lo, hi])
         }
-        (Sha2Fn::Sha512su0, &[w, x]) => {
+        Sha2Fn::Sha512su0 => {
+            let &[w, x] = ops else { return None };
             let [w0, w1] = l.lanes::<2>(w);
             let [x0, _] = l.lanes::<2>(x);
             let s = l.small_sigma(w1, 1, 8, 7);
@@ -252,7 +256,8 @@ pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, f: Sha2Fn,
             let hi = l.add(w1, s);
             l.vector(w, [lo, hi])
         }
-        (Sha2Fn::Sha512su1, &[w, x, y]) => {
+        Sha2Fn::Sha512su1 => {
+            let &[w, x, y] = ops else { return None };
             let [w0, w1] = l.lanes::<2>(w);
             let [x0, x1] = l.lanes::<2>(x);
             let [y0, y1] = l.lanes::<2>(y);
@@ -262,7 +267,6 @@ pub fn build<A: Allocator + Clone, S: Sink<A>>(b: &mut Builder<A, S>, f: Sha2Fn,
             let lo = l.add3(w0, s, y0);
             l.vector(w, [lo, hi])
         }
-        // The count was checked above: every function's arm takes its `vectors()` operands.
-        _ => return None,
+        Sha2Fn::Sha256h | Sha2Fn::Sha256h2 | Sha2Fn::Sha256su0 | Sha2Fn::Sha256su1 => return None,
     })
 }

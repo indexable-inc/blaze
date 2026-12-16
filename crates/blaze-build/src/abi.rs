@@ -101,7 +101,10 @@ pub fn check_c_hfa_args(inputs: &[Pass]) -> Result<(), &'static str> {
                 nsrn = nsrn.saturating_add(1).min(8);
             }
             Pass::Hfa { ty, count } => {
-                if nsrn.saturating_add(count) <= 8 {
+                if !(1..=4).contains(&count) || !matches!(ty, Ty::F16 | Ty::F32 | Ty::F64 | Ty::F128) {
+                    return Err("a homogeneous float aggregate without one to four floating-point members");
+                }
+                if nsrn + count <= 8 {
                     nsrn += count;
                 } else if nsrn == 8 && Pass::hfa_elem_bytes(ty) >= 8 {
                     // `v0..v7` already full and element size >= 8: scalar stacking matches HFA.
@@ -109,7 +112,8 @@ pub fn check_c_hfa_args(inputs: &[Pass]) -> Result<(), &'static str> {
                     return Err("a homogeneous float aggregate argument straddling `v7` or packed on the stack past `v7` (AAPCS64 C.3)");
                 }
             }
-            _ => {}
+            Pass::Ignore | Pass::Scalar { .. } | Pass::Wide { .. } | Pass::Ref
+            | Pass::Memory { .. } | Pass::Words { .. } => {}
         }
     }
     Ok(())
@@ -290,6 +294,15 @@ mod tests {
         // Two CGRects fit in v0..v7; a third CGRect starts at NSRN == 8 with 8-byte lanes (exact).
         assert!(super::check_c_hfa_args(&[rect, rect]).is_ok());
         assert!(super::check_c_hfa_args(&[rect, rect, rect]).is_ok());
+        for bad in [
+            Pass::Hfa { ty: Ty::I64, count: 2 },
+            Pass::Hfa { ty: Ty::F32, count: 0 },
+            Pass::Hfa { ty: Ty::F64, count: 5 },
+            Pass::Hfa { ty: Ty::F64, count: u8::MAX },
+        ] {
+            assert!(super::check_c_hfa_args(&[bad]).is_err());
+            assert!(super::check_c_hfa_args(&[rect, rect, bad]).is_err());
+        }
         // 6 f64s + CGRect straddles v7 (NSRN=6, 6+4>8): refused by name (AAPCS64 C.3).
         assert!(super::check_c_hfa_args(&[d, d, d, d, d, d, rect]).is_err());
         // 8 f64s + 3-f32 HFA stacked: refused by name (Linux stacks f32 HFA contiguously, not 8B/lane).

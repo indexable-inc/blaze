@@ -283,7 +283,7 @@ extern "C" fn host_drive(state: *mut u8, poll: usize, drop_state: usize) -> u64 
                 // SAFETY: the state's tag is `bytes` bytes at `at` (its `StateShape`).
                 unsafe { core::ptr::write_bytes(state.add(at), 0, bytes) };
             }
-            _ => {}
+            Script::Complete | Script::CancelAfter(_) | Script::TagNotAdvanced => {}
         }
     }
     drop_state(state);
@@ -523,10 +523,7 @@ impl Adts for FxAdts<'_> {
     }
 
     fn drop_impl(&self, ty: PTy, ground: &mut PortableTys<'_>) -> Result<Option<ItemKey>, BuildError> {
-        Ok(match ground.view().node(ty) {
-            Ok(PNode::Adt(k, _)) if k == self.w.d => Some(self.w.drop_d),
-            _ => None,
-        })
+        Ok(matches!(ground.view().node(ty), Ok(PNode::Adt(k, _)) if k == self.w.d).then_some(self.w.drop_d))
     }
 
     fn lang_fn(&self, name: &str) -> Option<ItemKey> {

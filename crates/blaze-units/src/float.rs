@@ -99,6 +99,7 @@ macro_rules! float_quantity {
         impl<K: Kind> Div<f64> for $name<K> {
             type Output = $name<K>;
             fn div(self, k: f64) -> $name<K> {
+                assert!(k.is_finite() && k != 0.0, "blaze-units: divisor must be finite and nonzero");
                 $name::$base(self.$field / k)
             }
         }

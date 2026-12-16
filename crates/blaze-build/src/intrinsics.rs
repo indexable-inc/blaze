@@ -40,7 +40,7 @@ use core::fmt;
 use blaze_lir::builder::MemAttrs;
 use blaze_lir::func::SlotKind;
 use blaze_lir::{AtomicRmw, Builder, Flags, IntCond, Op, Ordering, Sink, Ty, Value};
-use blaze_typeck::{AdtKind, ItemKey, PNode, PTy, PTys};
+use blaze_typeck::{AdtKind, ItemKey, Name, PNode, PTy, PTys, RecordSchema};
 
 use crate::layout::{
     LayoutCx, LayoutError, LayoutFacts, LayoutId, Layouts, Prim, TagEncoding, Tail, Variants,
@@ -2147,9 +2147,18 @@ pub(crate) fn build_with_runtime_layout<
         }
         W::BlazeRecordsDisjoint => {
             let (a, b) = (t0.ok_or_else(need_t)?, ty_arg(c, 1).ok_or_else(need_t)?);
-            let disjoint = records_disjoint(a, b, s.cx.cx.ground.view()).map_err(|e| match e {
+            let scratch = s.cx.cx.scratch;
+            let disjoint = records_disjoint_by(a, b, s.cx.cx.ground.view(), |small, large| {
+                // Canonical order is by spelling, not by Name's hash.
+                let mut index = crate::instance::IndexSlots::new_in(scratch);
+                // The first promotion indexes the entire supplied slice in one pass.
+                if let Some((last, prefix)) = small.split_last() {
+                    index.record_push(small, prefix.len(), last.0, |n| n.0);
+                }
+                !large.iter().any(|name| index.find_by(small, name.0, |n| n == name).is_some())
+            }).map_err(|e| match e {
                 DisjointError::MissingType => s.shape("a type argument not in the ground table"),
-                DisjointError::MissingRecordNames => s.shape("a structural record type without registered schema field names"),
+                DisjointError::MissingRecordNames => s.shape("a structural record type without one registered name per explicit field"),
             })?;
             Out::Scalar(s.b.iconst(Ty::I8, u128::from(disjoint)))
         }
@@ -2296,25 +2305,67 @@ pub fn field_count(
 pub enum DisjointError {
     /// A type argument is not in the ground table.
     MissingType,
-    /// A non-empty structural record type has no registered schema field names in `tys`.
+    /// A structural record does not have one registered name per explicit field in `tys`.
     MissingRecordNames,
 }
 
 /// `blaze_records_disjoint::<A, B>()`'s rule:
 /// - if `A` and `B` are both `PNode::Record`: `true` iff their canonical field-name sets share
-///   zero `Name` elements
+///   zero `Name` elements, including resolved row tails. An unknown tail can overlap
+///   any record except a provably empty one.
 /// - if either is the empty tuple `()`: `true`
 /// - otherwise: `a != b`.
 pub fn records_disjoint(a: PTy, b: PTy, tys: PTys<'_>) -> Result<bool, DisjointError> {
+    records_disjoint_by(a, b, tys, |small, large| !large.iter().any(|name| small.contains(name)))
+}
+
+fn records_disjoint_by(
+    a: PTy,
+    b: PTy,
+    tys: PTys<'_>,
+    disjoint: impl Fn(&[Name], &[Name]) -> bool,
+) -> Result<bool, DisjointError> {
     let na = tys.get(a).copied().ok_or(DisjointError::MissingType)?;
     let nb = tys.get(b).copied().ok_or(DisjointError::MissingType)?;
-    if let (PNode::Record(sa, fa), PNode::Record(sb, fb)) = (na, nb) {
-        if fa.len == 0 || fb.len == 0 {
-            return Ok(true);
+    if let (PNode::Record(..), PNode::Record(..)) = (na, nb) {
+        // Keep borrowed name slices for the root and up to 64 resolved tails, matching
+        // typeck's MAX_ROW_DEPTH. A cycle or a deeper chain leaves an unknown tail.
+        let rows = |mut node: PNode| {
+            let mut parts: [&[Name]; 65] = [&[]; 65];
+            for part in &mut parts {
+                let PNode::Record(schema, fields) = node else { break };
+                let names = tys.record_names(schema).unwrap_or(&[]);
+                *part = names;
+                if schema != RecordSchema::of_open_sorted_names(names) {
+                    if usize::try_from(fields.len) != Ok(names.len()) {
+                        return Err(DisjointError::MissingRecordNames);
+                    }
+                    return Ok((parts, true));
+                }
+                if !RecordSchema::is_open_arity(names.len(), fields.len) {
+                    return Err(DisjointError::MissingRecordNames);
+                }
+                let tail = tys.list(fields).map_err(|_| DisjointError::MissingType)?
+                    .last().ok_or(DisjointError::MissingType)?;
+                node = tys.get(*tail).copied().ok_or(DisjointError::MissingType)?;
+            }
+            Ok((parts, false))
+        };
+        let (left, left_closed) = rows(na)?;
+        let (right, right_closed) = rows(nb)?;
+        if !left_closed || !right_closed {
+            return Ok((left_closed && left.iter().all(|names| names.is_empty()))
+                || (right_closed && right.iter().all(|names| names.is_empty())));
         }
-        let names_a = tys.record_names(sa).ok_or(DisjointError::MissingRecordNames)?;
-        let names_b = tys.record_names(sb).ok_or(DisjointError::MissingRecordNames)?;
-        return Ok(!names_a.iter().any(|name| names_b.contains(name)));
+        for &x in left.iter().filter(|names| !names.is_empty()) {
+            for &y in right.iter().filter(|names| !names.is_empty()) {
+                let (small, large) = if x.len() <= y.len() { (x, y) } else { (y, x) };
+                if !disjoint(small, large) {
+                    return Ok(false);
+                }
+            }
+        }
+        return Ok(true);
     }
     let unit = |node| matches!(node, PNode::Tuple(l) if l.len == 0);
     Ok(unit(na) || unit(nb) || a != b)

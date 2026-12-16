@@ -154,7 +154,7 @@ fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>,
             }
             PNode::Array(..) => match l.fields {
                 Fields::Array { count: 0, .. } => continue,
-                _ => None,
+                Fields::Array { .. } | Fields::Primitive | Fields::Struct { .. } | Fields::Union { .. } => None,
             },
             PNode::Tuple(_) | PNode::Record(..) | PNode::Closure { .. } => None,
             PNode::Union(ul) => {
@@ -181,7 +181,9 @@ fn filled<A: Allocator + Clone>(check: Check, ty: PTy, layouts: &mut Layouts<A>,
             PNode::Str | PNode::Slice(_) | PNode::Dynamic(_) => {
                 return Err(refuse(Refusal::Unsupported("the zero or 0x01 validity of an unsized type (the assertion's `T` is sized)")));
             }
-            _ => return Err(refuse(Refusal::Malformed("a validity assertion's type the layout lays out but no rule names"))),
+            PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer
+            | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::ExTrait(..)
+            | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) => return Err(refuse(Refusal::Malformed("a validity assertion's type the layout lays out but no rule names"))),
         };
         parts.clear();
         layouts.field_types(t, cx, &mut parts)?;
@@ -242,7 +244,7 @@ fn inhabited<A: Allocator + Clone>(ty: PTy, layouts: &mut Layouts<A>, cx: &mut L
             }
             PNode::Array(..) => match l.fields {
                 Fields::Array { count: 0, .. } => Form::Yes,
-                _ => Form::All,
+                Fields::Array { .. } | Fields::Primitive | Fields::Struct { .. } | Fields::Union { .. } => Form::All,
             },
             PNode::Tuple(_) | PNode::Record(..) | PNode::Closure { .. } | PNode::Coroutine { .. } | PNode::Pat(..) => Form::All,
             PNode::Union(_) => Form::Any,
@@ -260,7 +262,9 @@ fn inhabited<A: Allocator + Clone>(ty: PTy, layouts: &mut Layouts<A>, cx: &mut L
             | PNode::FnDef(..)
             | PNode::FnPtr(..)
             | PNode::Dynamic(_) => Form::Record,
-            _ => return Err(LayoutError { ty: t, why: Refusal::Malformed("a validity assertion's type the layout lays out but no rule names") }),
+            PNode::Future(..) | PNode::Param(_) | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer
+            | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::ExTrait(..)
+            | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) => return Err(LayoutError { ty: t, why: Refusal::Malformed("a validity assertion's type the layout lays out but no rule names") }),
         };
         parts.clear();
         if matches!(form, Form::All | Form::Any | Form::AnyVariant(_)) {

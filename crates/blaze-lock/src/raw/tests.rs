@@ -6,12 +6,86 @@
 
 #[cfg(not(blaze_check))]
 mod threads {
-    use std::{sync::Arc, thread};
+    use std::{borrow::ToOwned, format, sync::Arc, thread, vec::Vec};
 
     use super::super::{Cond, Mutex, RwLock};
 
     const THREADS: usize = 8;
     const EACH: usize = 10_000;
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn panic_during_condition_wait_restores_guard_ownership() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let lock = Mutex::new(1);
+        let mut held = lock.lock();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            held.unlocked(|| {
+                *lock.try_lock().expect("wait must release the mutex") = 2;
+                panic!("failed wait");
+            });
+        }));
+        assert!(result.is_err());
+        assert!(lock.try_lock().is_none());
+        assert_eq!(*held, 2);
+        drop(held);
+        assert!(lock.try_lock().is_some());
+    }
+
+    #[test]
+    fn cancelling_a_writer_reopens_readers_without_losing_the_current_hold() {
+        use super::super::{Ordering, READERS_WAITING};
+
+        let lock = RwLock::new(());
+        let held = lock.read();
+        let writer = lock.raw.register_writer().unwrap();
+        lock.raw.state.value.fetch_or(READERS_WAITING, Ordering::Relaxed);
+        assert!(lock.try_read().is_none());
+        drop(writer);
+        assert!(lock.try_read().is_some());
+        assert!(lock.try_write().is_none());
+        drop(held);
+        assert!(lock.try_write().is_some());
+    }
+
+    #[test]
+    fn cancellation_after_a_single_wake_invalidates_other_writers_sleep() {
+        use super::super::Ordering;
+
+        let lock = RwLock::new(());
+        let held = lock.write();
+        let first = lock.raw.register_writer().unwrap();
+        let second = lock.raw.register_writer().unwrap();
+        drop(held);
+        // The release woke one writer. It withdraws before taking the lock.
+        let seq = lock.raw.writer_notify.value.load(Ordering::Relaxed);
+        drop(first);
+        assert_ne!(lock.raw.writer_notify.value.load(Ordering::Relaxed), seq);
+        assert!(lock.try_read().is_none());
+        drop(second);
+        assert!(lock.try_read().is_some());
+    }
+
+    #[test]
+    #[cfg(panic = "unwind")]
+    fn unwinding_writer_reopens_readers_only_when_last() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let lock = RwLock::new(());
+        let held = lock.read();
+        let survivor = lock.raw.register_writer().unwrap();
+        let failed = catch_unwind(AssertUnwindSafe(|| {
+            let _writer = lock.raw.register_writer().unwrap();
+            panic!("writer wait failed");
+        }));
+        assert!(failed.is_err());
+        assert!(lock.try_read().is_none());
+        drop(survivor);
+        assert!(lock.try_read().is_some());
+        drop(held);
+        assert!(lock.try_write().is_some());
+    }
 
     fn spawn_all(work: impl Fn() + Send + Sync + 'static) {
         let work = Arc::new(work);
@@ -97,6 +171,7 @@ mod threads {
 
     /// A timed acquire of a lock held throughout gives up, and one of a free lock takes it.
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     fn a_timed_acquire_gives_up_on_a_held_lock() {
         let lock = Mutex::new(());
         let held = lock.lock();
@@ -104,10 +179,31 @@ mod threads {
         drop(held);
         assert!(lock.try_lock_for(core::time::Duration::from_millis(20)).is_some());
     }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn writer_timeout_does_not_block_a_second_reader() {
+        let lock = RwLock::new(());
+        let held = lock.read();
+        assert!(lock.try_write_for(core::time::Duration::from_millis(1)).is_none());
+        assert!(lock.try_read().is_some());
+        drop(held);
+    }
+
+    #[test]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    #[should_panic(expected = "timed wait requires a monotonic clock")]
+    fn clockless_timed_wait_rejects_an_unmeasurable_deadline() {
+        let lock = Mutex::new(());
+        let _held = lock.lock();
+        assert!(lock.try_lock_for(core::time::Duration::ZERO).is_none());
+        drop(lock.try_lock_for(core::time::Duration::from_millis(1)));
+    }
 }
 
 #[cfg(blaze_check)]
 mod checked {
+    use std::vec::Vec;
     use blaze_check::{
         cell, model,
         sync::{

@@ -281,3 +281,47 @@ fn library_features_record_that_does_not_read_is_refused_by_name() {
         }
     }
 }
+
+#[test]
+fn a_missing_toolchain_root_never_publishes_a_negative_listing() {
+    let mut w = hello(STAGED_STD);
+    let std = w.crates.iter_mut().find(|krate| krate.input.name == "std" && krate.side == Side::Target).expect("std");
+    let (dir, _) = std.input.root.rsplit_once('/').expect("shelf root");
+    std.input.root = b().alloc_str(&std::format!("{dir}/absent.rs"));
+    let mut held = FeatureMemory::new(a());
+    match feature_table(&w, Side::Target, TRIPLE, TOOL, &mut held, a()) {
+        Err(FeatureTableError::Scan(error)) => {
+            assert_eq!(error.krate, "std");
+            assert!(matches!(error.why, blaze_scope::lib_features::ScanError::Missing { .. }));
+        }
+        Err(error) => panic!("wrong refusal: {error}"),
+        Ok(_) => panic!("missing root treated as unstaged"),
+    }
+    assert_eq!(held.len(), 0);
+}
+
+#[test]
+fn a_hit_must_match_the_worlds_phase_count_and_needs() {
+    let mut w = hello(STAGED_STD);
+    let std = w.crates.iter_mut().find(|krate| krate.input.name == "std" && krate.side == Side::Target).expect("std");
+    std.input.name = "other";
+    let plan = phases(&w, Side::Target, a());
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].needs, Needs::Core);
+    let key = key_of(&w, TRIPLE, TOOL);
+    let mut walked = scan_phases(&w, &plan, TRIPLE, a()).expect("scan core");
+    walked[0].needs = Needs::Std;
+    for (listing, why) in [
+        (&walked[..0], FeatureRecordWhy::Phases { count: 0 }),
+        (&walked[..], FeatureRecordWhy::Needs { at: crate::lib_features_record::HEADER, found: 1 }),
+    ] {
+        let bytes = encode(key, listing, a()).expect("well-formed record");
+        let mut held = FeatureMemory::new(a());
+        held.put(key, &bytes).expect("insert");
+        match feature_table_by(&w, Side::Target, TRIPLE, TOOL, &mut held, a(), |_, _| panic!("hit walked")) {
+            Err(FeatureTableError::Record(error)) => assert_eq!(error.why, why),
+            Err(error) => panic!("wrong refusal: {error}"),
+            Ok(_) => panic!("accepted another phase plan"),
+        }
+    }
+}

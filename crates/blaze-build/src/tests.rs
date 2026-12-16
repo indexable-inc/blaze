@@ -702,9 +702,8 @@ impl World for TestWorld {
 
     fn impls_of(&self, _: Seal, trait_: ItemKey, shape: Shape) -> Fetch<&[ItemKey]> {
         // Whether the impl's self type `s` is an ADT of `shape`.
-        let ours = |s: Option<PTy>| match s.map(|s| self.types.view().node(s)) {
-            Some(Ok(PNode::Adt(k, _))) => shape == Shape::Adt(k),
-            _ => false,
+        let ours = |s: Option<PTy>| {
+            matches!(s.map(|s| self.types.view().node(s)), Some(Ok(PNode::Adt(k, _))) if shape == Shape::Adt(k))
         };
         Ok(if trait_ == DEREF && ours(self.deref.map(|(s, _)| s)) {
             &[DEREF_IMPL]
@@ -811,13 +810,17 @@ impl World for TestWorld {
     }
 
     fn lang_item(&self, _: Seal, item: LangItem) -> Fetch<Option<ItemKey>> {
-        Ok(match item {
-            LangItem::Deref => self.deref.is_some().then_some(DEREF),
-            LangItem::Index => self.index.is_some().then_some(INDEX),
-            LangItem::IndexMut => self.index_mut_fn.is_some().then_some(INDEX_MUT),
+        Ok(if item == LangItem::Deref {
+            self.deref.is_some().then_some(DEREF)
+        } else if item == LangItem::Index {
+            self.index.is_some().then_some(INDEX)
+        } else if item == LangItem::IndexMut {
+            self.index_mut_fn.is_some().then_some(INDEX_MUT)
+        } else if item == LangItem::CStr {
             // forms.rs: `c"..."`'s referent, when the test declares it.
-            LangItem::CStr => self.structs.0.iter().any(|s| s.key == forms::CSTR).then_some(forms::CSTR),
-            _ => None,
+            self.structs.0.iter().any(|s| s.key == forms::CSTR).then_some(forms::CSTR)
+        } else {
+            None
         })
     }
 
@@ -1019,10 +1022,12 @@ impl Adts for TestAdts<'_> {
     }
 
     fn lang_adt(&self, item: LangItem) -> Option<ItemKey> {
-        match item {
-            LangItem::ManuallyDrop => self.world.manually_drop,
-            LangItem::OwnedBox => self.world.owned_box,
-            _ => None,
+        if item == LangItem::ManuallyDrop {
+            self.world.manually_drop
+        } else if item == LangItem::OwnedBox {
+            self.world.owned_box
+        } else {
+            None
         }
     }
 
@@ -1919,7 +1924,8 @@ fn arithmetic(tape: &Tape) -> Result<(), Broke> {
         let allowed = match op {
             BinOp::Div | BinOp::Rem => rlit.is_some_and(|v| v != 0),
             BinOp::Shl | BinOp::Shr => rlit.is_some_and(|v| v < u128::from(bits)),
-            _ => true,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
+            | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or => true,
         };
         if !allowed {
             op = BinOp::Add;
@@ -1937,7 +1943,10 @@ fn arithmetic(tape: &Tape) -> Result<(), Broke> {
             BinOp::Rem => lv % rv,
             BinOp::Shl => m(lv << rv),
             BinOp::Shr if signed => m((sx(lv) >> rv) as u128),
-            _ => lv >> rv,
+            BinOp::Shr => lv >> rv,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge | BinOp::And | BinOp::Or => {
+                return Err(Broke::Harness(String::from("a non-arithmetic operator in the arithmetic generator")));
+            }
         };
         let e = b.bin(op, le, re);
         stack.push((e, v, None));
@@ -1992,17 +2001,15 @@ fn has_call_sig(built: &Built<Global>, params: &[Ty], rets: &[Ty]) -> bool {
     let view = built.func.view();
     (0..view.len()).any(|inst| {
         let mut o = view.operands(inst);
-        let sig = match view.op(inst) {
-            Op::Call | Op::Invoke | Op::TailCall => {
-                let _callee = o.reference();
-                o.sig()
-            }
-            Op::CallIndirect | Op::InvokeIndirect | Op::TailCallIndirect => {
-                let _callee = o.value();
-                o.sig()
-            }
-            _ => return false,
-        };
+        let op = view.op(inst);
+        if matches!(op, Op::Call | Op::Invoke | Op::TailCall) {
+            let _callee = o.reference();
+        } else if matches!(op, Op::CallIndirect | Op::InvokeIndirect | Op::TailCallIndirect) {
+            let _callee = o.value();
+        } else {
+            return false;
+        }
+        let sig = o.sig();
         let (p, r) = sig_tys(built, sig);
         p.as_slice() == params && r.as_slice() == rets
     })
@@ -3728,12 +3735,11 @@ impl Tables<'_> {
             let table = crate::vtable::Vtable::build(&shape, t.concrete, &args, size, align, drop, None, self.ground, &world, alloc, Global).expect("the table");
             let mut pushed_super = false;
             for &(_, to) in table.relocs.iter() {
-                if let VtableTarget::Super(sup) = to
-                    && !self.placed.iter().any(|(r, _)| *r == sup)
-                    && !stack.contains(&sup)
-                {
-                    stack.push(sup);
-                    pushed_super = true;
+                if let VtableTarget::Super(sup) = to {
+                    if !self.placed.iter().any(|(r, _)| *r == sup) && !stack.contains(&sup) {
+                        stack.push(sup);
+                        pushed_super = true;
+                    }
                 }
             }
             if pushed_super {
@@ -4610,12 +4616,11 @@ fn arm_list(b: &mut BodyBuf, arms: Arms) -> List {
             push(b, y, false);
         }
         Arms::Wild | Arms::Deep | Arms::DeepGuard(_) => {
-            let (first, w0) = match arms {
-                Arms::Wild => (b.bind("n"), b.pat(Pat::Wild)),
-                _ => {
-                    let s = b.bind("s");
-                    (variant_pat(b, "P", &[s]), b.pat(Pat::Wild))
-                }
+            let (first, w0) = if let Arms::Wild = arms {
+                (b.bind("n"), b.pat(Pat::Wild))
+            } else {
+                let s = b.bind("s");
+                (variant_pat(b, "P", &[s]), b.pat(Pat::Wild))
             };
             let pw = variant_pat(b, "W", &[first, w0]);
             push(b, pw, false);
@@ -5202,22 +5207,17 @@ fn count_dest_pass_ops(view: blaze_lir::View<'_>) -> (usize, usize, usize, usize
     let (mut slot_live, mut memset, mut memcpy, mut memmove) = (0usize, 0usize, 0usize, 0usize);
     let (mut first_live, mut first_memset) = (None, None);
     for inst in 0..view.len() {
-        match view.op(inst) {
-            blaze_lir::Op::SlotLive => {
-                slot_live += 1;
-                if first_live.is_none() {
-                    first_live = Some(inst);
-                }
-            }
-            blaze_lir::Op::Memset => {
-                memset += 1;
-                if first_memset.is_none() {
-                    first_memset = Some(inst);
-                }
-            }
-            blaze_lir::Op::Memcpy => memcpy += 1,
-            blaze_lir::Op::Memmove => memmove += 1,
-            _ => {}
+        let op = view.op(inst);
+        if op == blaze_lir::Op::SlotLive {
+            slot_live += 1;
+            first_live.get_or_insert(inst);
+        } else if op == blaze_lir::Op::Memset {
+            memset += 1;
+            first_memset.get_or_insert(inst);
+        } else if op == blaze_lir::Op::Memcpy {
+            memcpy += 1;
+        } else if op == blaze_lir::Op::Memmove {
+            memmove += 1;
         }
     }
     (slot_live, memset, memcpy, memmove, first_live, first_memset)

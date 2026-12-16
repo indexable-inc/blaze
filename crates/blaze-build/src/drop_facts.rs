@@ -125,11 +125,15 @@ pub fn needs_drop<'g, E>(
                 todo.extend_from_slice(ground_tys.view().list(l).map_err(malformed("a tuple's list past the ground table"))?);
             }
             PNode::Slice(elem) => todo.push(elem),
-            PNode::Array(elem, len) => match ground_tys.view().node(len).map_err(malformed("an array length past the ground table"))? {
-                PNode::ConstValue { bits: 0, .. } => {}
-                PNode::ConstValue { .. } => todo.push(elem),
-                _ => return Err(NeedsDropError::ArrayLength { ty: t }),
-            },
+            PNode::Array(elem, len) => {
+                let length = ground_tys.view().node(len).map_err(malformed("an array length past the ground table"))?;
+                let PNode::ConstValue { bits, .. } = length else {
+                    return Err(NeedsDropError::ArrayLength { ty: t });
+                };
+                if bits != 0 {
+                    todo.push(elem);
+                }
+            }
             // The underlying type is not known: its destructor may do anything.
             PNode::Dynamic(_) => return Ok(true),
             // A coroutine's drop is its pass's `drop`, which reads the state's tag.

@@ -399,6 +399,18 @@ fn lpt_meets_the_giant_item_lower_bound() {
 }
 
 #[test]
+fn chunks_include_enclosing_spans_even_when_the_final_item_is_empty() {
+    let items = [
+        ChunkItem { item_id: 0, byte_start: 1, byte_len: 2, weight: 1 },
+        ChunkItem { item_id: 1, byte_start: 3, byte_len: u32::MAX - 3, weight: 1 },
+        ChunkItem { item_id: 2, byte_start: 4, byte_len: 0, weight: 1 },
+    ];
+    let chunks = split_top_level_chunks(&items, 3, 3, Global);
+    assert_eq!(chunks.len(), 1);
+    assert_eq!((chunks[0].byte_start, chunks[0].byte_end), (1, u32::MAX));
+}
+
+#[test]
 fn chunks_cover_gapped_source_spans_and_isolate_giant_items() {
     assert!(split_top_level_chunks(&[], 6, 4, Global).is_empty());
     let mut items = Vec::new_in(Global);

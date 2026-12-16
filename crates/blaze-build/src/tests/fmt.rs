@@ -98,10 +98,12 @@ impl World for FmtWorld {
     }
 
     fn lang_item(&self, s: Seal, item: LangItem) -> Fetch<Option<ItemKey>> {
-        match item {
-            LangItem::FormatArguments => Ok(Some(ARGUMENTS)),
-            LangItem::FmtDisplay => Ok(Some(DISPLAY)),
-            _ => self.w.lang_item(s, item),
+        if item == LangItem::FormatArguments {
+            Ok(Some(ARGUMENTS))
+        } else if item == LangItem::FmtDisplay {
+            Ok(Some(DISPLAY))
+        } else {
+            self.w.lang_item(s, item)
         }
     }
 
@@ -199,10 +201,12 @@ impl Adts for FmtAdts<'_> {
     }
 
     fn fmt_argument_new(&self, trait_: blaze_typeck::FmtTrait) -> Option<ItemKey> {
+        use blaze_typeck::FmtTrait;
         match trait_ {
-            blaze_typeck::FmtTrait::Display => Some(NEW_DISPLAY),
-            blaze_typeck::FmtTrait::Count => Some(FROM_USIZE),
-            _ => None,
+            FmtTrait::Display => Some(NEW_DISPLAY),
+            FmtTrait::Count => Some(FROM_USIZE),
+            FmtTrait::Debug | FmtTrait::LowerHex | FmtTrait::UpperHex | FmtTrait::Octal | FmtTrait::Binary
+            | FmtTrait::LowerExp | FmtTrait::UpperExp | FmtTrait::Pointer => None,
         }
     }
 

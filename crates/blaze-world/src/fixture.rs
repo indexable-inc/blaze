@@ -20,8 +20,18 @@ pub(crate) fn manifest_bytes(crates: &[CrateIn<'_>], targets: &[TargetIn<'_>], a
 /// A tree pack of `files` (path, text), built in `alloc` (a test's, from
 /// `blaze_own::testing::heap()`).
 pub fn pack(files: &[(&str, &str)], alloc: Alloc<'_>) -> StdVec<u8> {
+    pack_with_source(Kind::Tree, [7; 32], files, alloc)
+}
+
+/// Registry fixtures use the zero SHA-256 written in the synthetic locks.
+#[cfg(test)]
+pub(crate) fn registry_pack(files: &[(&str, &str)], alloc: Alloc<'_>) -> StdVec<u8> {
+    pack_with_source(Kind::Crate, [0; 32], files, alloc)
+}
+
+fn pack_with_source(kind: Kind, source: [u8; 32], files: &[(&str, &str)], alloc: Alloc<'_>) -> StdVec<u8> {
     let limits = Limits { most_files: 64, most_bytes: 1 << 20, most_path: 256 };
-    let mut builder = Builder::new(Kind::Tree, [7; 32], limits, 0, alloc).expect("a builder");
+    let mut builder = Builder::new(kind, source, limits, 0, alloc).expect("a builder");
     for (path, text) in files {
         builder.file(path, Mode::File, text.as_bytes()).expect("a file");
     }

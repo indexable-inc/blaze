@@ -235,6 +235,13 @@ fn check_side_with<'n, G: CrateGraph<'n>, I: Iterator<Item = usize>>(
     owner: usize,
     deps: impl FnOnce() -> I,
 ) -> Result<Side, ScopeError<'n>> {
+    let n = graph.len();
+    if owner >= n {
+        return Err(ScopeError::NoSuchCrate { krate: owner, crates: n });
+    }
+    if graph.refused(owner) {
+        return Err(ScopeError::Refused { krate: graph.name(owner) });
+    }
     if macros_only(graph, owner) {
         return Err(ScopeError::MacrosOnly { krate: graph.name(owner) });
     }
@@ -258,7 +265,7 @@ fn check_side_with<'n, G: CrateGraph<'n>, I: Iterator<Item = usize>>(
 /// is on the macro side (list.rs `world`: `UnitCrates::macro_side`), and one it refused for want
 /// of that side is refused ([`ScopeError::Refused`]), so the row's side tells the two apart.
 fn macros_only<'n, G: CrateGraph<'n>>(graph: &G, at: usize) -> bool {
-    graph.proc_macro(at) && graph.side(at) == Side::Target && !graph.refused(at)
+    graph.proc_macro(at) && graph.side(at) == Side::Target
 }
 
 /// Whether crate `at` of `graph` has a check scope ([`check_scope_in`] makes one): it is a
@@ -305,12 +312,6 @@ pub fn check_scope_in<'n, 'a, G: CrateGraph<'n>>(graph: &G, owner: usize, no_cor
 
 fn walk<'n, 'a, G: CrateGraph<'n>>(graph: &G, owner: usize, no_core: bool) -> Result<CheckScope<'a>, ScopeError<'n>> using alloc: Alloc<'a> {
     let n = graph.len();
-    if owner >= n {
-        return Err(ScopeError::NoSuchCrate { krate: owner, crates: n });
-    }
-    if graph.refused(owner) {
-        return Err(ScopeError::Refused { krate: graph.name(owner) });
-    }
     let side = check_side(graph, owner)?;
     let memory = |why: AllocFailure| ScopeError::Memory { owner: graph.name(owner), why };
     // By index, how each crate is seen (`None`: not seen); the work list in the order reached,
@@ -376,39 +377,34 @@ impl<'n, 'a> WorkspaceScopes<'n, 'a> {
         let closure = DependencyClosure::new(graph)?;
         let mut readers = ScopeVec::try_with_capacity(0)?;
         let mut scopes = ScopeVec::try_with_capacity(count)?;
-        let mut reached = filled(closure.words, 0u64)?;
+        let mut reached = WordSet::new(count)?;
         for owner in 0..count {
-            let side = if graph.refused(owner) {
-                Err(ScopeError::Refused { krate: graph.name(owner) })
-            } else {
-                check_side_with(graph, owner, || closure.deps(owner).iter().copied())
-            };
-            let side = match side {
+            let side = match check_side_with(graph, owner, || closure.deps(owner).iter().copied()) {
                 Ok(side) => side,
                 Err(error) => {
                     scopes.push([Err(error), Err(error)]);
                     continue;
                 }
             };
-            reached.fill(0);
+            reached.clear();
             // A proc macro can be an owner on the macro side, but it is terminal when seen
             // from any other crate. Expand its own direct edges only here.
             if graph.proc_macro(owner) {
                 for &dep in closure.deps(owner) {
-                    union_bits(&mut reached, closure.of(dep));
+                    reached.union(closure.of(dep));
                 }
             } else {
-                reached.copy_from_slice(closure.of(owner));
+                reached.union(closure.of(owner));
             }
-            let without = append_readers(graph, owner, side, true, &reached, &mut readers)?;
+            let without = append_readers(graph, owner, side, true, &mut reached, &mut readers)?;
             let mut changed = false;
             if side == Side::Target {
                 for root in graph.sysroot().into_iter().flatten().filter(|&root| root != owner) {
-                    changed |= union_bits(&mut reached, closure.of(root));
+                    changed |= reached.union(closure.of(root));
                 }
             }
             let with = if changed || (side == Side::Target && without.is_err() && graph.sysroot().iter().any(Option::is_some)) {
-                append_readers(graph, owner, side, false, &reached, &mut readers)?
+                append_readers(graph, owner, side, false, &mut reached, &mut readers)?
             } else {
                 without.clone()
             };
@@ -434,13 +430,14 @@ fn append_readers<'n, G: CrateGraph<'n>>(
     owner: usize,
     side: Side,
     no_core: bool,
-    reached: &[u64],
+    reached: &mut WordSet<'_>,
     readers: &mut Vec<(usize, Seen)>,
 ) -> Result<Result<(Side, ReaderSpan), ScopeError<'n>>, AllocFailure> using alloc: Alloc<'_> {
     let start = readers.len();
     readers.try_push((owner, Seen::Owner)).map_err(|refused| refused.why)?;
-    for (word, &bits) in reached.iter().enumerate() {
-        let mut bits = bits;
+    reached.touched.sort_unstable();
+    for &word in reached.touched.iter() {
+        let mut bits = reached.bits[word];
         while bits != 0 {
             let at = word * 64 + bits.trailing_zeros() as usize;
             bits &= bits - 1;
@@ -473,21 +470,54 @@ fn filled<'a, T: Copy>(count: usize, value: T) -> Result<ScopeVec<'a, T>, AllocF
     Ok(values)
 }
 
-fn union_bits(into: &mut [u64], from: &[u64]) -> bool {
-    let mut changed = false;
-    for (one, other) in into.iter_mut().zip(from) {
-        changed |= *one & *other != *other;
-        *one |= *other;
+/// One scratch bitset per pass. Each nonempty word enters the work list exactly once.
+/// Clearing and copying a sparse scope never scan unrelated crates.
+struct WordSet<'a> {
+    bits: ScopeVec<'a, u64>,
+    touched: ScopeVec<'a, usize>,
+}
+
+impl<'a> WordSet<'a> {
+    fn new(count: usize) -> Result<Self, AllocFailure> using alloc: Alloc<'a> {
+        let words = count.div_ceil(64);
+        Ok(Self { bits: filled(words, 0)?, touched: ScopeVec::try_with_capacity(words)? })
     }
-    changed
+
+    fn clear(&mut self) {
+        for &word in self.touched.iter() {
+            self.bits[word] = 0;
+        }
+        self.touched.clear();
+    }
+
+    fn add(&mut self, word: usize, bits: u64) -> bool using alloc: Alloc<'_> {
+        let slot = &mut self.bits[word];
+        let old = *slot;
+        if (old | bits) == old {
+            return false;
+        }
+        if old == 0 {
+            self.touched.push(word);
+        }
+        *slot = old | bits;
+        true
+    }
+
+    fn union(&mut self, row: &[(usize, u64)]) -> bool using alloc: Alloc<'_> {
+        let mut changed = false;
+        for &(word, bits) in row {
+            changed |= self.add(word, bits);
+        }
+        changed
+    }
 }
 
 struct DependencyClosure<'a> {
     edges: ScopeVec<'a, usize>,
     ends: ScopeVec<'a, usize>,
     components: ScopeVec<'a, usize>,
-    bits: ScopeVec<'a, u64>,
-    words: usize,
+    bits: ScopeVec<'a, (usize, u64)>,
+    rows: ScopeVec<'a, (usize, usize)>,
     #[cfg(test)]
     order: ScopeVec<'a, usize>,
 }
@@ -495,7 +525,6 @@ struct DependencyClosure<'a> {
 impl<'a> DependencyClosure<'a> {
     fn new<'n, G: CrateGraph<'n>>(graph: &G) -> Result<Self, AllocFailure> using alloc: Alloc<'a> {
         let count = graph.len();
-        let words = count.div_ceil(64);
         let mut edges = ScopeVec::try_with_capacity(0)?;
         let mut incoming = ScopeVec::try_with_capacity(0)?;
         let mut ends = ScopeVec::try_with_capacity(count + 1)?;
@@ -515,7 +544,7 @@ impl<'a> DependencyClosure<'a> {
         back_ends.push(0);
         let mut back = 0;
         for to in 0..count {
-            while back < incoming.len() && incoming[back].0 == to {
+            while incoming.get(back).is_some_and(|edge| edge.0 == to) {
                 back += 1;
             }
             back_ends.push(back);
@@ -525,12 +554,11 @@ impl<'a> DependencyClosure<'a> {
         let mut seen = filled(count, false)?;
         let mut finish = ScopeVec::try_with_capacity(count)?;
         let mut stack = ScopeVec::try_with_capacity(count)?;
-        for root in 0..count {
-            if seen[root] {
+        for (root, &start) in ends.iter().take(count).enumerate() {
+            if core::mem::replace(&mut seen[root], true) {
                 continue;
             }
-            seen[root] = true;
-            stack.push((root, ends[root]));
+            stack.push((root, start));
             while let Some((at, next)) = stack.last_mut() {
                 if graph.proc_macro(*at) || *next == ends[*at + 1] {
                     finish.push(*at);
@@ -539,8 +567,7 @@ impl<'a> DependencyClosure<'a> {
                 }
                 let dep = edges[*next];
                 *next += 1;
-                if !seen[dep] {
-                    seen[dep] = true;
+                if !core::mem::replace(&mut seen[dep], true) {
                     stack.push((dep, ends[dep]));
                 }
             }
@@ -553,19 +580,20 @@ impl<'a> DependencyClosure<'a> {
         let mut component_ends = ScopeVec::try_with_capacity(count + 1)?;
         component_ends.push(0);
         for &root in finish.iter().rev() {
-            if components[root] != usize::MAX {
+            let root_component = &mut components[root];
+            if *root_component != usize::MAX {
                 continue;
             }
             let component = component_ends.len() - 1;
             let mut next = members.len();
-            components[root] = component;
+            *root_component = component;
             members.push(root);
-            while next < members.len() {
-                let at = members[next];
+            while let Some(&at) = members.get(next) {
                 next += 1;
                 for &(_, from) in &incoming[back_ends[at]..back_ends[at + 1]] {
-                    if components[from] == usize::MAX {
-                        components[from] = component;
+                    let found = &mut components[from];
+                    if *found == usize::MAX {
+                        *found = component;
                         members.push(from);
                     }
                 }
@@ -573,43 +601,44 @@ impl<'a> DependencyClosure<'a> {
             component_ends.push(members.len());
         }
         let components_count = component_ends.len() - 1;
-        let len = components_count.checked_mul(words).ok_or(AllocFailure::CapacityOverflow {
-            what: "check-scope closure words",
-            len: components_count,
-            additional: words,
-        })?;
-        let mut bits = filled(len, 0u64)?;
+        let mut bits = ScopeVec::try_with_capacity(0)?;
+        let mut rows = filled(components_count, (0usize, 0usize))?;
+        let mut row = WordSet::new(count)?;
         #[cfg(test)]
         let mut order = ScopeVec::try_with_capacity(count)?;
-        for component in (0..components_count).rev() {
-            let (through, after) = bits.split_at_mut((component + 1) * words);
-            let row = &mut through[component * words..];
-            for &at in &members[component_ends[component]..component_ends[component + 1]] {
+        for (component, span) in component_ends.windows(2).enumerate().rev() {
+            row.clear();
+            for &at in &members[span[0]..span[1]] {
                 #[cfg(test)]
                 order.push(at);
-                row[at / 64] |= 1 << (at % 64);
+                row.add(at / 64, 1 << (at % 64));
                 if graph.proc_macro(at) {
                     continue;
                 }
                 for &dep in &edges[ends[at]..ends[at + 1]] {
                     let other = components[dep];
                     if component != other {
-                        let start = (other - component - 1) * words;
-                        union_bits(row, &after[start..start + words]);
+                        let (start, end) = rows[other];
+                        row.union(&bits[start..end]);
                     }
                 }
             }
+            let start = bits.len();
+            for &word in row.touched.iter() {
+                bits.try_push((word, row.bits[word])).map_err(|refused| refused.why)?;
+            }
+            rows[component] = (start, bits.len());
         }
-        Ok(Self { edges, ends, components, bits, words, #[cfg(test)] order })
+        Ok(Self { edges, ends, components, bits, rows, #[cfg(test)] order })
     }
 
     fn deps(&self, at: usize) -> &[usize] {
         &self.edges[self.ends[at]..self.ends[at + 1]]
     }
 
-    fn of(&self, at: usize) -> &[u64] {
-        let start = self.components[at] * self.words;
-        &self.bits[start..start + self.words]
+    fn of(&self, at: usize) -> &[(usize, u64)] {
+        let (start, end) = self.rows[self.components[at]];
+        &self.bits[start..end]
     }
 }
 
@@ -638,6 +667,50 @@ mod tests {
             edges[at].iter().copied()
         }
         fn sysroot(&self) -> [Option<usize>; 5] { [Some(4), None, None, None, None] }
+    }
+
+    struct Sparse;
+
+    impl CrateGraph<'static> for Sparse {
+        fn len(&self) -> usize { 257 }
+        fn name(&self, _: usize) -> &'static str { "sparse" }
+        fn side(&self, _: usize) -> Side { Side::Target }
+        fn proc_macro(&self, _: usize) -> bool { false }
+        fn toolchain(&self, _: usize) -> bool { false }
+        fn member_package(&self, _: usize) -> Option<&'static str> { None }
+        fn refused(&self, at: usize) -> bool { at == 1 }
+        fn deps(&self, at: usize) -> impl Iterator<Item = usize> + '_ {
+            let edges: &[usize] = match at {
+                0 => &[256, 64, 64],
+                64 => &[0],
+                _ => &[],
+            };
+            edges.iter().copied()
+        }
+        fn sysroot(&self) -> [Option<usize>; 5] { [Some(128), None, None, None, None] }
+    }
+
+    #[test]
+    fn sparse_scopes_share_cycles_and_skip_empty_words() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let graph = Sparse;
+        let closure = (with alloc = alloc { DependencyClosure::new(&graph) }).expect("closure");
+        // 255 singleton components plus one cycle spanning three words.
+        assert_eq!(closure.bits.len(), 258);
+        let workspace = WorkspaceScopes::new(&graph, alloc).expect("workspace");
+        assert!(workspace.get(0, false).expect("scope").crates().eq([0, 64, 128, 256]));
+        assert!(workspace.get(64, true).expect("scope").crates().eq([64, 0, 256]));
+        assert!(workspace.get(65, true).expect("scope").crates().eq([65]));
+        for owner in [1, 257] {
+            let expected = if owner == 1 {
+                ScopeError::Refused { krate: "sparse" }
+            } else {
+                ScopeError::NoSuchCrate { krate: owner, crates: graph.len() }
+            };
+            assert_eq!(check_side(&graph, owner), Err(expected));
+            assert_eq!(workspace.get(owner, true).err(), Some(expected));
+            assert_eq!(check_scope_in(&graph, owner, true, alloc).err(), Some(expected));
+        }
     }
 
     #[test]

@@ -143,6 +143,11 @@ pub fn type_name_text<A: Allocator + Copy>(tys: PTys<'_>, ty: PTy, names: &dyn T
                     seq.0.clear();
                     node(tys, t, &mut out, &mut seq.0)?;
                     for &p in seq.0.iter().rev() {
+                        // Strict descent prevents a malformed cycle from
+                        // allocating pending siblings up to the text limit.
+                        if matches!(p, Piece::Ty(child) if child.0 >= t.0) {
+                            return Err(TypeNameError::NotGround { ty: t, what: "a child not preceding its parent" });
+                        }
                         stack.0.push(p);
                     }
                 }
@@ -275,74 +280,69 @@ fn node<A: Allocator>(tys: PTys<'_>, t: PTy, out: &mut String<A>, seq: &mut Vec<
             let preds = list(l)?;
             // The principal and its projections share one argument list; the auto traits
             // follow, ` + ` between each (the one order `PortableTys::dynamic` makes).
-            let mut first = true;
-            for &p in preds {
-                match *tys.get(p).ok_or(TypeNameError::PastTable { ty: p })? {
-                    PNode::ExTrait(item, al) => {
-                        seq.push(Piece::Path(item));
-                        let a = list(al)?;
-                        // Its projections are the predicates right after it.
-                        let binds = preds.iter().skip(1).any(|&q| matches!(tys.get(q), Some(PNode::ExProj { .. })));
-                        if !a.is_empty() || binds {
-                            text(seq, "<");
-                            for (k, &x) in a.iter().enumerate() {
-                                if k > 0 {
-                                    text(seq, ", ");
-                                }
-                                seq.push(Piece::Ty(x));
+            let mut args = None;
+            for (index, &p) in preds.iter().enumerate() {
+                let predicate = *tys.get(p).ok_or(TypeNameError::PastTable { ty: p })?;
+                if let PNode::ExTrait(item, al) = predicate {
+                    if index != 0 {
+                        return not("a misplaced principal trait");
+                    }
+                    seq.push(Piece::Path(item));
+                    let a = list(al)?;
+                    if !a.is_empty() {
+                        text(seq, "<");
+                        for (k, &x) in a.iter().enumerate() {
+                            if k > 0 {
+                                text(seq, ", ");
                             }
-                            let mut k = a.len();
-                            for &q in preds.iter().skip(1) {
-                                if let Some(PNode::ExProj { trait_, name, term, .. }) = tys.get(q) {
-                                    if k > 0 {
-                                        text(seq, ", ");
-                                    }
-                                    seq.push(Piece::AssocName(*trait_, *name));
-                                    text(seq, " = ");
-                                    seq.push(Piece::Ty(*term));
-                                    k += 1;
-                                }
-                            }
-                            text(seq, ">");
-                        }
-                        first = false;
-                    }
-                    PNode::ExProj { .. } => {
-                        // Printed in the principal's list above; with no principal there is
-                        // no trait to bind it to.
-                        if first {
-                            return not("a `dyn` type with a projection and no principal trait");
+                            seq.push(Piece::Ty(x));
                         }
                     }
-                    PNode::ExAuto(item) => {
-                        if !first {
-                            text(seq, " + ");
-                        }
-                        seq.push(Piece::Path(item));
-                        first = false;
+                    args = Some(!a.is_empty());
+                } else if let PNode::ExProj { trait_, name, term, .. } = predicate {
+                    let Some(open) = args else {
+                        return not("a `dyn` type with a projection and no principal trait");
+                    };
+                    text(seq, if open { ", " } else { "<" });
+                    seq.push(Piece::AssocName(trait_, name));
+                    text(seq, " = ");
+                    seq.push(Piece::Ty(term));
+                    args = Some(true);
+                } else if let PNode::ExAuto(item) = predicate {
+                    if args.take() == Some(true) {
+                        text(seq, ">");
                     }
-                    _ => return not("a `dyn` type's predicate that is not a trait, a projection or an auto trait"),
+                    if index > 0 {
+                        text(seq, " + ");
+                    }
+                    seq.push(Piece::Path(item));
+                } else {
+                    return not("a `dyn` type's predicate that is not a trait, a projection or an auto trait");
                 }
             }
-        }
-        PNode::ConstValue { ty, bits } => match *tys.get(ty).ok_or(past)? {
-            PNode::Bool => out.push_str(if bits != 0 { "true" } else { "false" }),
-            PNode::Uint(_) => {
-                let _ = write!(out, "{bits}");
+            if args == Some(true) {
+                text(seq, ">");
             }
-            PNode::Int(i) => {
+        }
+        PNode::ConstValue { ty, bits } => {
+            let kind = *tys.get(ty).ok_or(past)?;
+            if kind == PNode::Bool {
+                out.push_str(if bits != 0 { "true" } else { "false" });
+            } else if matches!(kind, PNode::Uint(_)) {
+                let _ = write!(out, "{bits}");
+            } else if let PNode::Int(i) = kind {
                 let w = int_bits(i);
                 let v = if w == 128 { bits as i128 } else { ((bits << (128 - w)) as i128) >> (128 - w) };
                 let _ = write!(out, "{v}");
+            } else if kind == PNode::Char {
+                let invalid = || TypeNameError::NotGround { ty: t, what: "a `char` const argument that is not a char" };
+                let scalar = u32::try_from(bits).map_err(|_| invalid())?;
+                let c = char::from_u32(scalar).ok_or_else(invalid)?;
+                let _ = write!(out, "'{}'", c.escape_debug());
+            } else {
+                return not("a const argument of an enum type (`adt_const_params`)");
             }
-            PNode::Char => match u32::try_from(bits).ok().and_then(char::from_u32) {
-                Some(c) => {
-                    let _ = write!(out, "'{}'", c.escape_debug());
-                }
-                None => return not("a `char` const argument that is not a char"),
-            },
-            _ => return not("a const argument of an enum type (`adt_const_params`)"),
-        },
+        }
         PNode::Pat(..) => return not("a pattern type (`T is PAT`)"),
         PNode::Param(_) => return not("a generic parameter (the type is not ground)"),
         PNode::ConstParam(_) => return not("a const generic parameter (the type is not ground)"),

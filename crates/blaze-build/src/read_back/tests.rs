@@ -4,7 +4,7 @@
 use std::alloc::Global;
 
 use blaze_own::Alloc;
-use blaze_typeck::{AdtKind, PNode, UintTy};
+use blaze_typeck::{AdtKind, ItemKey, List, PNode, UintTy};
 
 use super::read_back;
 use crate::data::{DataAlloc, DataRecord, DataReloc, DataTarget};
@@ -102,4 +102,103 @@ fn references_and_a_slice_are_followed() {
     let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: Alloc::global() };
     let got = read_back(t, &rec, &mut ls, &mut cx).unwrap();
     assert_eq!(got, [5, 3, 1, 2, 3]);
+}
+
+#[test]
+fn reads_must_fit_one_allocation_including_after_relocation() {
+    let w = World::default();
+    let mut g = G::new();
+    let word = g.n(PNode::Uint(UintTy::U16));
+    let reference = g.r(word);
+    let slice = g.n(PNode::Slice(word));
+    let wide = g.r(slice);
+    let mut ls = Layouts::new_in(Global);
+    let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: Alloc::global() };
+    let local = DataReloc { offset: 0, target: DataTarget::Local(1) };
+    for (ty, rec) in [
+        (word, record(vec![])),
+        (word, record(vec![(vec![0], 0, vec![]), (vec![1], 0, vec![])])),
+        (reference, record(vec![(vec![0; 8], 3, vec![])])),
+        (reference, record(vec![
+            (2u64.to_le_bytes().to_vec(), 3, vec![local]),
+            (vec![0; 2], 1, vec![]),
+            (vec![0; 2], 1, vec![]),
+        ])),
+    ] {
+        assert!(matches!(read_back(ty, &rec, &mut ls, &mut cx), Err(super::ReadBackError::Record { .. })));
+    }
+    for n in [2, u64::MAX] {
+        let mut bytes = vec![0; 16];
+        put(&mut bytes, 8, n, 8);
+        let rec = record(vec![(bytes, 3, vec![local]), (vec![0; 2], 1, vec![])]);
+        assert!(matches!(read_back(wide, &rec, &mut ls, &mut cx),
+            Err(super::ReadBackError::Record { .. } | super::ReadBackError::Refused { .. })));
+    }
+}
+
+#[test]
+fn a_trait_object_is_not_a_zero_sized_referent() {
+    let w = World::default();
+    let mut g = G::new();
+    let principal = g.n(PNode::ExTrait(ItemKey(0x77), List::EMPTY));
+    let predicates = g.t.intern_list(&[principal]).unwrap();
+    let object = g.n(PNode::Dynamic(predicates));
+    let reference = g.r(object);
+    let mut ls = Layouts::new_in(Global);
+    let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: Alloc::global() };
+    let rec = record(vec![(vec![0; 16], 3, vec![])]);
+    assert!(matches!(read_back(reference, &rec, &mut ls, &mut cx),
+        Err(super::ReadBackError::Refused { ty, .. }) if ty == reference));
+}
+
+#[test]
+fn a_slice_of_zero_sized_elements_only_reads_the_length() {
+    let w = World::default();
+    let mut g = G::new();
+    let unit = g.tuple(&[]);
+    let slice = g.n(PNode::Slice(unit));
+    let wide = g.r(slice);
+    let mut ls = Layouts::new_in(Global);
+    let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: Alloc::global() };
+    let mut bytes = vec![0; 16];
+    put(&mut bytes, 0, 1, 8);
+    put(&mut bytes, 8, u64::MAX, 8);
+    let rec = record(vec![(bytes, 3, vec![])]);
+    assert_eq!(read_back(wide, &rec, &mut ls, &mut cx).unwrap(), [u64::MAX]);
+}
+
+#[test]
+fn a_wide_array_must_leave_budget_for_its_pending_sibling() {
+    let w = World::default();
+    let mut g = G::new();
+    let byte = g.n(PNode::Uint(UintTy::U8));
+    let array = g.array(byte, super::MAX_READ_PARTS - 2);
+    let pair = g.tuple(&[array, byte]);
+    let mut ls = Layouts::new_in(Global);
+    let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: Alloc::global() };
+    let rec = record(vec![(vec![0; super::MAX_READ_PARTS as usize], 0, vec![])]);
+    assert!(matches!(read_back(pair, &rec, &mut ls, &mut cx),
+        Err(super::ReadBackError::Refused { ty, .. }) if ty == array));
+}
+
+#[test]
+fn packed_word_reads_at_a_byte_offset() {
+    let mut w = World::default();
+    let mut g = G::new();
+    let packed = w.strukt(
+        0,
+        &[F::Leaf(PNode::Uint(UintTy::U8)), F::Leaf(PNode::Uint(UintTy::U64))],
+        ReprAttrs { c: true, packed: Some(0), ..ReprAttrs::RUST },
+    );
+    let t = g.adt(packed, &[]);
+    let mut ls = Layouts::new_in(Global);
+    let id = lay(&w, &mut g, &mut ls, t).unwrap();
+    assert_eq!(ls.field_offset(id, 1), Some(1));
+    let mut bytes = vec![0; 9];
+    bytes[0] = 7;
+    let word = 0x0102_0304_0506_0708;
+    put(&mut bytes, 1, word, 8);
+    let rec = record(vec![(bytes, 0, vec![])]);
+    let mut cx = LayoutCx { ground: &mut g.t, facts: &w, scratch: Alloc::global() };
+    assert_eq!(read_back(t, &rec, &mut ls, &mut cx).unwrap(), [7, word]);
 }

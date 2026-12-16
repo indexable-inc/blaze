@@ -35,6 +35,10 @@ impl<'p> RelPath<'p> {
     /// The root itself.
     pub const ROOT: RelPath<'static> = RelPath("");
 
+    pub(crate) fn from_stored(path: crate::list::StoredPath<'p>) -> Self {
+        RelPath(path.text())
+    }
+
     /// `text`, when it is already in canonical form; `most` is the cap on its bytes.
     pub fn new(text: &'p str, most: u32) -> Result<RelPath<'p>, PathError> {
         check(text.as_bytes(), most)?;

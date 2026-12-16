@@ -43,6 +43,51 @@ const I64: Class = Class::Int { size: 8, signed: true };
 const D: Class = Class::Float { size: 8 };
 
 #[test]
+fn repeated_subtrees_count_through_four_and_still_check_late_fields() {
+    let mut w = World::default();
+    let union = w.def(AdtKind::Union, 0, &[&[F::Leaf(F32)]], ReprAttrs::RUST);
+    let mut g = G::new();
+    let f = g.n(F32);
+    let pair = g.array(f, 2);
+    let mut t = g.tuple(&[pair, pair]);
+    assert_eq!(class(&w, &mut g, t).unwrap(), Class::Hfa { count: 4, size: 4 });
+    for _ in 0..24 {
+        t = g.tuple(&[t, t]);
+    }
+    assert_eq!(class(&w, &mut g, t).unwrap(), Class::Composite { size: 16 << 24, align: 2 });
+    let bad = g.adt(union, &[]);
+    let outer = g.tuple(&[t, bad]);
+    assert!(matches!(class(&w, &mut g, outer), Err(CAbiError::Refused { why: "a union", .. })));
+}
+
+#[test]
+fn assign_validates_hfas_before_register_or_stack_placement() {
+    for (platform, variadic) in [(Platform::Aapcs, None), (Platform::Apple, Some(0))] {
+        for (count, size) in [(0, 8), (5, 8), (255, 8), (1, 0), (2, 1), (3, 3), (4, 32)] {
+            let mut out = Vec::new_in(Global);
+            let args = [Class::Hfa { count, size }];
+            assert!(matches!(
+                assign(&args, variadic, platform, &mut out),
+                Err(CAbiError::InvalidHfa { count: n, size: s }) if n == count && s == size
+            ));
+            assert!(out.is_empty());
+        }
+    }
+    for size in [2, 4, 8, 16] {
+        let args = [Class::Hfa { count: 1, size }, Class::Hfa { count: 4, size }];
+        assert_eq!(locs(&args, None, Platform::Aapcs), [fpr(0, 1), fpr(1, 4)]);
+    }
+}
+
+#[test]
+fn stack_alignment_must_fit_the_address_width() {
+    let mut args = vec![I64; 8];
+    args.push(Class::Composite { size: 8, align: 64 });
+    let mut out = Vec::new_in(Global);
+    assert!(matches!(assign(&args, None, Platform::Aapcs, &mut out), Err(CAbiError::TooLarge)));
+}
+
+#[test]
 fn classes_follow_the_fundamental_types_and_homogeneous_aggregates() {
     let mut w = World::default();
     let three_f32 = w.strukt(0, &[F::Leaf(F32), F::Leaf(F32), F::Leaf(F32)], ReprAttrs { c: true, ..ReprAttrs::RUST });
@@ -130,6 +175,10 @@ fn sixteen_byte_alignment_rounds_to_an_even_register() {
     let pair = Class::Composite { size: 16, align: 3 };
     let twelve = Class::Composite { size: 12, align: 2 };
     assert_eq!(locs(&[I64, i128_], None, Platform::Aapcs), [gpr(0, 1), gpr(2, 2)]);
+    for wide in [i128_, Class::Composite { size: 16, align: 4 }] {
+        assert_eq!(locs(&[I64, wide, I64], None, Platform::Apple), [gpr(0, 1), gpr(1, 2), gpr(3, 1)]);
+        assert_eq!(locs(&[I64, wide, I64], None, Platform::Aapcs), [gpr(0, 1), gpr(2, 2), gpr(4, 1)]);
+    }
     assert_eq!(locs(&[I64, pair, twelve], None, Platform::Aapcs), [gpr(0, 1), gpr(1, 2), gpr(3, 2)]);
     // C.11: seven registers taken, a two-word composite does not fit and closes them.
     let mut args = vec![I64; 7];

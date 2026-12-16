@@ -191,7 +191,15 @@ pub fn open_pack<S: Shelf>(shelf: &mut S, id: ToolchainId, krate: &CrateRow<'_>)
     };
     let bytes = read_sized(shelf, &krate.pack, Some(krate.pack_len), MOST_PACK).map_err(|why| error(shelf, why))?;
     let held = bytes.as_ref();
-    PackView::open(held).map_err(|why| error(shelf, Why::Pack(why)))?;
+    let pack = PackView::open(held).map_err(|why| error(shelf, Why::Pack(why)))?;
+    let kind = match pack.kind() {
+        blaze_pack::pack::Kind::Crate => 1,
+        blaze_pack::pack::Kind::Tree => 3,
+        blaze_pack::pack::Kind::Git => return Err(error(shelf, Why::Pack(PackRefused::NotTheSource))),
+    };
+    if kind != krate.pack_kind {
+        return Err(error(shelf, Why::Pack(PackRefused::NotTheSource)));
+    }
     let footer: [u8; 32] = held[held.len() - 32..].try_into().expect("an opened pack ends in its 32-byte footer");
     if footer != krate.pack {
         return Err(error(shelf, Why::Digest { found: footer }));
@@ -202,6 +210,6 @@ pub fn open_pack<S: Shelf>(shelf: &mut S, id: ToolchainId, krate: &CrateRow<'_>)
 /// The BLAKE3 a pack is named by: its footer, which `PackView::open` checks is its bytes'.
 pub fn pack_digest(pack: &[u8]) -> Option<[u8; 32]> {
     let at = pack.len().checked_sub(32)?;
-    let footer: [u8; 32] = pack[at..].try_into().ok()?;
+    let footer: [u8; 32] = pack[at..].try_into().expect("checked 32-byte footer");
     (Blake3::of(&pack[..at]).0 == footer).then_some(footer)
 }

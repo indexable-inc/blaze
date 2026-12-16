@@ -16,13 +16,18 @@ use crate::raw;
 
 const SLAB_BYTES: usize = 64 * 1024;
 
+#[cold]
+fn mapping_failed(operation: &str, len: usize, cause: impl core::fmt::Debug) -> ! {
+    panic!("blaze-lock: {operation} of {len} bytes failed ({cause:?})")
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn map_pages(len: usize) -> *mut u8 {
     use blaze_sys::posix::io::{MapFlags, Prot, mmap};
     // SAFETY: anonymous private RW mapping with no fixed address hint.
     match unsafe { mmap(None, len, Prot::READ | Prot::WRITE, MapFlags::PRIVATE | MapFlags::ANONYMOUS, None, 0) } {
         Ok(ptr) => ptr.as_ptr(),
-        Err(err) => panic!("blaze-lock: anonymous page allocation of {len} bytes failed (errno {})", err.raw()),
+        Err(err) => mapping_failed("mmap", len, err.raw()),
     }
 }
 
@@ -32,13 +37,13 @@ fn map_pages(len: usize) -> *mut u8 {
     // SAFETY: anonymous committed RW pages with no fixed address hint.
     match unsafe { virtual_alloc(core::ptr::null_mut(), len, Allocation::COMMIT | Allocation::RESERVE, Protect::ReadWrite) } {
         Ok(ptr) => ptr.as_ptr().cast::<u8>(),
-        Err(err) => panic!("blaze-lock: VirtualAlloc of {len} bytes failed ({err:?})"),
+        Err(err) => mapping_failed("VirtualAlloc", len, err),
     }
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn map_pages(_len: usize) -> *mut u8 {
-    panic!("blaze-lock: anonymous page allocation is unsupported on this target")
+fn map_pages(len: usize) -> *mut u8 {
+    mapping_failed("anonymous page allocation", len, "unsupported target")
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -46,18 +51,22 @@ unsafe fn unmap_pages(ptr: *mut u8, len: usize) {
     use core::ptr::NonNull;
     if let Some(nn) = NonNull::new(ptr) {
         // SAFETY: caller guarantees `ptr..ptr + len` came from `map_pages` and is no longer used.
-        let _ = unsafe { blaze_sys::posix::io::munmap(nn, len) };
+        if let Err(err) = unsafe { blaze_sys::posix::io::munmap(nn, len) } {
+            mapping_failed("munmap", len, err.raw());
+        }
     }
 }
 
 #[cfg(windows)]
-unsafe fn unmap_pages(ptr: *mut u8, _len: usize) {
+unsafe fn unmap_pages(ptr: *mut u8, len: usize) {
     use core::ffi::c_void;
     use core::ptr::NonNull;
     use blaze_sys::windows::memory::{MemFree, virtual_free};
     if let Some(nn) = NonNull::new(ptr.cast::<c_void>()) {
         // SAFETY: caller guarantees `ptr` came from `map_pages` and is no longer used.
-        let _ = unsafe { virtual_free(nn, MemFree::Release) };
+        if let Err(err) = unsafe { virtual_free(nn, MemFree::Release) } {
+            mapping_failed("VirtualFree", len, err);
+        }
     }
 }
 
@@ -107,9 +116,9 @@ pub(crate) fn alloc_contention(value: crate::Contention) -> *mut crate::Contenti
                 let base = map_pages(bytes);
                 let base_addr = base.addr();
                 let aligned_addr = (base_addr + align - 1) & !(align - 1);
-                let avail = bytes.saturating_sub(aligned_addr - base_addr);
+                // Alignment consumes less than one stride, leaving at least 15 slots.
+                let avail = bytes - (aligned_addr - base_addr);
                 let count = avail / stride;
-                assert!(count > 0, "blaze-lock: slab too small for Contention slot");
                 let start = base.with_addr(aligned_addr).cast::<Slot>();
                 pool.cur = start;
                 // SAFETY: `count * size_of::<Slot>() <= avail <= bytes` within the fresh mapping.
@@ -172,6 +181,10 @@ impl<T> PageVec<T> {
         unsafe { core::slice::from_raw_parts(self.ptr, self.len) }
     }
 
+    pub(crate) fn at(&self, index: usize) -> &T {
+        &self.as_slice()[index]
+    }
+
     pub(crate) fn iter(&self) -> core::slice::Iter<'_, T> {
         self.as_slice().iter()
     }
@@ -204,16 +217,21 @@ impl<T> PageVec<T> {
 
     #[cold]
     fn grow(&mut self) {
+        // PageVec retains the mapping base for unmap, so its first element must
+        // fit the minimum alignment of an OS page on every supported target.
+        assert!(align_of::<T>() <= 4096, "blaze-lock: over-aligned wait table element");
         let elem = size_of::<T>().max(1);
         let new_bytes = if self.mapped_bytes == 0 {
-            (64 * elem).max(4096).next_power_of_two()
+            elem.checked_mul(64).and_then(|bytes| bytes.max(4096).checked_next_power_of_two())
         } else {
-            self.mapped_bytes.checked_mul(2).expect("blaze-lock: wait table overflow")
-        };
+            self.mapped_bytes.checked_mul(2)
+        }
+        .filter(|&bytes| isize::try_from(bytes).is_ok())
+        .expect("blaze-lock: wait table overflow");
+        // Initially at least 64 rows, then doubling the mapping at least doubles capacity.
         let new_cap = new_bytes / elem;
-        assert!(new_cap > self.cap, "blaze-lock: wait table growth produced no capacity");
         let raw = map_pages(new_bytes);
-        debug_assert_eq!(raw.addr() % align_of::<T>(), 0);
+        assert_eq!(raw.addr() % align_of::<T>(), 0, "blaze-lock: misaligned page mapping");
         let new_ptr = raw.cast::<T>();
         if self.len > 0 {
             // SAFETY: `self.ptr` holds `self.len` initialized `T`s and `new_ptr` is disjoint with `new_cap >= self.len`.
@@ -230,5 +248,18 @@ impl<T> PageVec<T> {
         self.ptr = new_ptr;
         self.cap = new_cap;
         self.mapped_bytes = new_bytes;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PageVec;
+
+    #[test]
+    #[should_panic(expected = "over-aligned wait table element")]
+    fn page_alignment_is_required_even_for_zero_sized_rows() {
+        #[repr(align(8192))]
+        struct OverAligned;
+        PageVec::new().push(OverAligned);
     }
 }

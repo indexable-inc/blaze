@@ -314,6 +314,9 @@ fn build_struct_schema_inner<'a, F: HotSchemaFacts>(
     let schema_hash = digest_to_u128(schema_digest);
 
     let (size, align) = facts.type_layout(root, tys)?;
+    if !align.is_power_of_two() {
+        return Err(HotSchemaError::LayoutFailed { what: "invalid struct byte alignment" });
+    }
 
     let vinfo = facts.variant_info(adt, arg_slice, 0)?;
     let field_count_usize = usize::try_from(vinfo.field_count).unwrap_or(usize::MAX);
@@ -353,6 +356,13 @@ fn build_struct_schema_inner<'a, F: HotSchemaFacts>(
         let field_type_digest = hash_type_schema(facts, tys, finfo.ty, alloc)?;
         let field_type_hash = digest_to_u128(field_type_digest);
         let (fsize, falign) = facts.type_layout(finfo.ty, tys)?;
+        if !falign.is_power_of_two() {
+            return Err(HotSchemaError::LayoutFailed { what: "invalid field byte alignment" });
+        }
+        // Packed fields may be unaligned, but the entire byte range must fit.
+        if offset > size || fsize > size - offset {
+            return Err(HotSchemaError::InvalidOffset { field: f_idx });
+        }
         let flags = facts.field_flags(adt, arg_slice, f_idx, finfo.ty, tys)?;
 
         state_hasher.part(fname.as_str().as_bytes());
@@ -401,7 +411,7 @@ pub enum HotFieldDeltaKind {
     Added { has_default: bool, new_offset: u32 },
     /// Field removed from `old` schema.
     Removed { old_offset: u32, needs_drop: bool },
-    /// Field kept its name, but its structural `field_type_hash` changed.
+    /// Field kept its name, but its structural digest or byte layout changed.
     TypeChanged { old_type_hash: u128, new_type_hash: u128 },
     /// Field kept its name, type, and offset, but semantic flags changed.
     FlagsChanged,
@@ -441,6 +451,24 @@ pub struct HotSchemaDiff<A: Allocator> {
     pub deltas: Vec<HotFieldDelta<A>, A>,
 }
 
+// Index full names because field IDs can collide. Keep declaration indices
+// for output ordering and validate both sides, including newly added fields.
+fn field_index<'a, 's, A: Allocator>(
+    schema: &'s HotTypeSchema<A>,
+    alloc: Alloc<'a>,
+) -> Result<Vec<(&'s str, usize), Alloc<'a>>, HotSchemaError> {
+    let mut names = Vec::new_in(alloc);
+    names.try_reserve(schema.fields.len()).map_err(|_| HotSchemaError::Alloc)?;
+    for (index, field) in schema.fields.as_slice().iter().enumerate() {
+        names.try_push((field.name.as_str(), index)).map_err(|_| HotSchemaError::Alloc)?;
+    }
+    names.as_mut_slice().sort_unstable_by_key(|entry| entry.0);
+    if names.as_slice().windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(HotSchemaError::LayoutFailed { what: "duplicate field name" });
+    }
+    Ok(names)
+}
+
 /// Diffs `old` and `new` [`HotTypeSchema`]s field-by-field by field name (declaration order of
 /// `new`, followed by removed fields from `old`), returning a deterministic [`HotSchemaDiff`].
 pub fn diff_hot_schemas<'a, A1: Allocator, A2: Allocator>(
@@ -454,18 +482,37 @@ pub fn diff_hot_schemas<'a, A1: Allocator, A2: Allocator>(
         .map_err(|_| HotSchemaError::Alloc)?;
 
     let mut manual_reason: Option<&'static str> = None;
-    let mut any_change = old.schema_hash != new.schema_hash
+    let mut any_change = old.type_path.as_str() != new.type_path.as_str()
+        || old.type_path_hash != new.type_path_hash
+        || old.state_schema_hash != new.state_schema_hash
+        || old.schema_digest != new.schema_digest
+        || old.schema_hash != new.schema_hash
         || old.size != new.size
         || old.align != new.align;
 
-    for nf in new.fields.as_slice() {
+    let old_names = field_index(old, alloc)?;
+    let new_names = field_index(new, alloc)?;
+    for (index, nf) in new.fields.as_slice().iter().enumerate() {
         let mut dname = String::new_in(alloc);
         dname
             .try_push_str(nf.name.as_str())
             .map_err(|_| HotSchemaError::Alloc)?;
 
-        if let Some(of) = old.fields.as_slice().iter().find(|f| f.name.as_str() == nf.name.as_str()) {
-            let kind = if of.field_type_hash != nf.field_type_hash {
+        if let Ok(pos) = old_names.as_slice().binary_search_by(|entry| entry.0.cmp(nf.name.as_str())) {
+            let &(_, old_index) = old_names.as_slice().get(pos)
+                .ok_or(HotSchemaError::LayoutFailed { what: "invalid name index" })?;
+            let of = old.fields.as_slice().get(old_index)
+                .ok_or(HotSchemaError::LayoutFailed { what: "invalid field index" })?;
+            any_change |= old_index != index;
+            if of.field_id != nf.field_id {
+                any_change = true;
+                manual_reason.get_or_insert("field identity changed");
+            }
+            let kind = if of.field_type_hash != nf.field_type_hash
+                || of.field_type_digest != nf.field_type_digest
+                || of.size != nf.size
+                || of.align != nf.align
+            {
                 any_change = true;
                 manual_reason.get_or_insert("field type changed");
                 HotFieldDeltaKind::TypeChanged {
@@ -510,7 +557,7 @@ pub fn diff_hot_schemas<'a, A1: Allocator, A2: Allocator>(
     }
 
     for of in old.fields.as_slice() {
-        if !new.fields.as_slice().iter().any(|f| f.name.as_str() == of.name.as_str()) {
+        if new_names.as_slice().binary_search_by(|entry| entry.0.cmp(of.name.as_str())).is_err() {
             any_change = true;
             let mut dname = String::new_in(alloc);
             dname
@@ -709,7 +756,7 @@ mod tests {
         };
 
         let s1 = build_hot_type_schema(&facts, g.view(), state_ty, a).expect("schema 1");
-        let s2 = build_hot_type_schema(&facts, g.view(), state_ty, a).expect("schema 2");
+        let mut s2 = build_hot_type_schema(&facts, g.view(), state_ty, a).expect("schema 2");
         assert_eq!(s1, s2, "HotTypeSchema must be strictly deterministic");
 
         // Must agree bit-for-bit with `hash_type_schema` (what `bstd::reflect::type_schema_hash` returns).
@@ -730,6 +777,62 @@ mod tests {
         assert_eq!(s1.fields[1].offset, 8);
         assert_eq!(s1.fields[1].size, 4);
         assert_eq!(s1.fields[1].align, 4);
+
+        let verdict = |other: &super::HotTypeSchema<blaze_own::Alloc<'_>>| {
+            diff_hot_schemas(&s1, other, a).unwrap().verdict
+        };
+        assert_eq!(verdict(&s2), HotMigrationVerdict::Identical);
+        s2.fields.as_mut_slice().swap(0, 1);
+        assert_ne!(verdict(&s2), HotMigrationVerdict::Identical);
+        s2.fields.as_mut_slice().swap(0, 1);
+        s2.fields[0].field_id ^= 1;
+        assert!(matches!(verdict(&s2), HotMigrationVerdict::RequiresManualMigration { .. }));
+        s2.fields[0].field_id ^= 1;
+        s2.state_schema_hash[31] ^= 1;
+        assert_ne!(verdict(&s2), HotMigrationVerdict::Identical);
+        s2.state_schema_hash[31] ^= 1;
+        s2.type_path_hash ^= 1;
+        assert_ne!(verdict(&s2), HotMigrationVerdict::Identical);
+        s2.type_path_hash ^= 1;
+        s2.type_path.try_push_str("2").unwrap();
+        assert_ne!(verdict(&s2), HotMigrationVerdict::Identical);
+
+        // Neither field layout nor the high digest bytes are in the short hash.
+        for (size, align, high_bit) in [(4, 8, 0), (8, 4, 0), (8, 8, 1)] {
+            s2.fields[0].size = size;
+            s2.fields[0].align = align;
+            s2.fields[0].field_type_digest[31] = s1.fields[0].field_type_digest[31] ^ high_bit;
+            let diff = diff_hot_schemas(&s1, &s2, a).unwrap();
+            assert!(matches!(diff.verdict, HotMigrationVerdict::RequiresManualMigration { .. }));
+            assert!(matches!(diff.deltas[0].kind, HotFieldDeltaKind::TypeChanged { .. }));
+        }
+
+        let short = TestStructFacts { struct_size: 11, ..facts };
+        assert_eq!(
+            build_hot_type_schema(&short, g.view(), state_ty, a).unwrap_err(),
+            HotSchemaError::InvalidOffset { field: 1 },
+        );
+        let empty = TestStructFacts { fields: &[], ..facts };
+        let empty_schema = build_hot_type_schema(&empty, g.view(), state_ty, a).unwrap();
+        let removed = diff_hot_schemas(&s1, &empty_schema, a).unwrap();
+        assert_eq!(removed.deltas[0].name.as_str(), "tick");
+        assert_eq!(removed.deltas[1].name.as_str(), "score");
+
+        s2.fields[1].name.truncate(0);
+        s2.fields[1].name.try_push_str("tick").unwrap();
+        for (old, new) in [(&empty_schema, &s2), (&s2, &empty_schema)] {
+            assert_eq!(
+                diff_hot_schemas(old, new, a).unwrap_err(),
+                HotSchemaError::LayoutFailed { what: "duplicate field name" },
+            );
+        }
+        for struct_align in [0, 3] {
+            let invalid = TestStructFacts { struct_align, ..facts };
+            assert!(matches!(
+                build_hot_type_schema(&invalid, g.view(), state_ty, a),
+                Err(HotSchemaError::LayoutFailed { .. })
+            ));
+        }
     }
 
     #[test]

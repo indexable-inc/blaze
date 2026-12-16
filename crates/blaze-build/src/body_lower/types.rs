@@ -89,15 +89,16 @@ using alloc: Alloc<'a> {
             PNode::Slice(ty) => PortableTy::Slice(self.convert_type(ty, depth)?),
             PNode::Array(ty, len) => {
                 let elem = self.convert_type(ty, depth)?;
-                match self.subst.ground.view().node(len) {
-                    Ok(PNode::ConstValue { bits, .. }) => PortableTy::Array(
+                let length = self.subst.ground.view().node(len);
+                if let Ok(PNode::ConstValue { bits, .. }) = length {
+                    PortableTy::Array(
                         elem,
                         u64::try_from(bits).map_err(|_| malformed("array length past u64"))?,
-                    ),
-                    Ok(PNode::ConstParam(_)) => {
-                        PortableTy::ArrayGeneric(elem, self.convert_type(len, depth)?)
-                    }
-                    _ => return Err(malformed("an AIR array length without a value or parameter")),
+                    )
+                } else if matches!(length, Ok(PNode::ConstParam(_))) {
+                    PortableTy::ArrayGeneric(elem, self.convert_type(len, depth)?)
+                } else {
+                    return Err(malformed("an AIR array length without a value or parameter"));
                 }
             }
             PNode::Pat(ty, list) => PortableTy::Pattern {
@@ -272,12 +273,12 @@ using alloc: Alloc<'a> {
         self.ref_slots.clear();
         let item = |id: ItemId| remap[id.index()];
         for pending in &mut self.pending_types {
-            if let PendingType::Node(ty) = pending
-                && let Some((id, member)) = type_items(ty)
-            {
-                *id = item(*id);
-                if let Some(member) = member {
-                    *member = item(*member);
+            if let PendingType::Node(ty) = pending {
+                if let Some((id, member)) = type_items(ty) {
+                    *id = item(*id);
+                    if let Some(member) = member {
+                        *member = item(*member);
+                    }
                 }
             }
         }

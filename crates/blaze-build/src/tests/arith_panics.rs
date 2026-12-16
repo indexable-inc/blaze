@@ -244,7 +244,7 @@ fn definition(form: Form, t: Int, checks: bool, a: u128, b: u128) -> End {
         Some(v) if fits(v) || !checks => End::Value(t.wrapped_as_i64(v)),
         // Past i128 only for a 64-bit product, which wraps to the low 64 bits of the product.
         None if !checks => End::Value(t.wrapped_as_i64((x as u128).wrapping_mul(y as u128) as i128)),
-        _ => End::Panic(p),
+        Some(_) | None => End::Panic(p),
     };
     match form {
         // `a op= b` on integers is `a = a op b`, checked alike (the Reference, "Compound

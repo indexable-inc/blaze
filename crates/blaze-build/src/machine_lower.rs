@@ -211,7 +211,7 @@ fn insert_params<A: Allocator>(
     for row in body.locals.iter_mut() {
         row.kind = match row.kind {
             LocalKind::DropFlag(local) => LocalKind::DropFlag(remap(local)),
-            kind => kind,
+            LocalKind::Return | LocalKind::Param(_) | LocalKind::Var(_) | LocalKind::Temp(_) => row.kind,
         };
         if let Some(context) = &mut row.drop_context {
             context.binding = remap(context.binding);
@@ -230,7 +230,16 @@ fn insert_params<A: Allocator>(
             | StmtKind::StorageDead(ctx) => {
                 *ctx = remap(*ctx);
             }
-            _ => {}
+            StmtKind::Nop | StmtKind::Assign { .. } | StmtKind::BorrowPlace { .. }
+            | StmtKind::TwoPhaseActivate(_) | StmtKind::LoadPlace { .. }
+            | StmtKind::StorePlace { .. } | StmtKind::MovePlace { .. } | StmtKind::DropPlace { .. }
+            | StmtKind::CallPoly { .. } | StmtKind::MakeClosure { .. } | StmtKind::Suspend { .. }
+            | StmtKind::SwitchInt { .. } | StmtKind::Goto(_) | StmtKind::Return | StmtKind::Resume
+            | StmtKind::Unreachable | StmtKind::InlineAsm { .. } | StmtKind::Intrinsic { .. }
+            | StmtKind::Assert { .. } | StmtKind::Assume(_) | StmtKind::RefineCheck { .. }
+            | StmtKind::SetDiscriminant { .. } | StmtKind::Cancelled | StmtKind::Terminate
+            | StmtKind::FakeRead(_) | StmtKind::Deinit(_) | StmtKind::Defer(_)
+            | StmtKind::TailCall { .. } => {}
         }
     }
     let start = PlaceId(body.places.len() as u32);

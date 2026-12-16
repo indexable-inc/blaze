@@ -32,6 +32,34 @@ const A: ItemKey = ItemKey(0x20);
 const B: ItemKey = ItemKey(0x30);
 const C: ItemKey = ItemKey(0x40);
 
+#[test]
+fn relocation_limits_count_header_bytes_before_allocation() {
+    let limit = (u32::MAX as usize).min(isize::MAX as usize) / 8;
+    for header in [HEADER_WORDS, super::WITNESS_HEADER_WORDS] {
+        let body = limit - header as usize;
+        assert_eq!(super::table_bytes(body, header), Ok(limit * 8));
+        assert_eq!(super::table_bytes(body + 1, header), Err(VtableError::TooLarge));
+        assert_eq!(super::table_bytes(usize::MAX, header), Err(VtableError::TooLarge));
+    }
+}
+
+#[test]
+fn repeated_supers_keep_first_visit_order_across_index_growth() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let supers: Vec<_> = (100u128..200).chain(100..200)
+        .map(|i| ObjectSuper::plain(ItemKey(i))).collect();
+    let facts = |t: ItemKey| Some(ObjectTrait {
+        supers: if t == C { supers.as_slice() } else { &[] },
+        tys: PTys::EMPTY, methods: &[], shape: id("empty"),
+    });
+    let shape = Shape::of(C, facts, alloc).unwrap();
+    assert_eq!(&shape.prefix[..], &[ItemKey(100), C]);
+    assert_eq!(shape.words.len(), 99);
+    for (i, w) in shape.words.iter().enumerate() {
+        assert_eq!(*w, Word::Super { trait_: ItemKey(101 + i as u128), args: TraitArgs::At(List::EMPTY) });
+    }
+}
+
 fn m(item: u128, dispatch: bool) -> ObjectMethod {
     ObjectMethod { item: ItemKey(item), dispatch: if dispatch { MethodDispatch::Direct } else { MethodDispatch::None } }
 }

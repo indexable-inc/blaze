@@ -169,3 +169,53 @@ fn printing_picks_the_unit() {
     assert_eq!(shown(&Nanos::<Wall>::new(12_500_000)), "12.5ms");
     assert_eq!(shown(&Count::<Cells>::new(12)), "12 cells");
 }
+
+#[test]
+fn grid_scaling_rounds_only_once_across_the_signed_range() {
+    for n in [i64::MIN, i64::MAX, (1i64 << 53) + 1, -(1i64 << 53) - 1] {
+        let length: Length = Length::nm(n);
+        let angle: Angle = Angle::microarcsec(n);
+        assert_eq!(length * 1.0, length);
+        assert_eq!(length / 1.0, length);
+        assert_eq!(angle * 1.0, angle);
+    }
+    let odd: Length = Length::nm((1i64 << 53) + 1);
+    let half: Length = Length::nm((1i64 << 52) + 1);
+    assert_eq!(odd * -0.5, -half);
+    assert_eq!(-odd / -2.0, half);
+    assert_eq!(odd * f64::from_bits(1), Length::ZERO);
+    assert_eq!(odd / f64::MAX, Length::ZERO);
+    assert_eq!(Length::<crate::Plain>::mm(9_007_199_254_741.0).as_nm(), 9_007_199_254_741_000_000);
+    assert_eq!(Angle::<crate::Plain>::radians(core::f64::consts::FRAC_PI_2), Angle::turns(0.25));
+}
+
+#[test]
+#[should_panic(expected = "outside the range held")]
+fn positive_grid_overflow_is_rejected() {
+    let _ = Length::<crate::Plain>::nm(i64::MIN) / -1.0;
+}
+
+#[test]
+#[should_panic(expected = "requires finite operands")]
+fn infinite_grid_divisor_cannot_erase_a_length() {
+    let _ = Length::<crate::Plain>::nm(1) / f64::INFINITY;
+}
+
+#[test]
+#[should_panic(expected = "divides by zero")]
+fn signed_zero_grid_divisor_is_rejected() {
+    let _ = Length::<crate::Plain>::ZERO / -0.0;
+}
+
+#[test]
+#[should_panic(expected = "finite and nonzero")]
+fn infinite_derived_divisor_cannot_erase_mass() {
+    let _ = Mass::<crate::Plain>::kg(2.0) / f64::NEG_INFINITY;
+}
+
+#[test]
+fn printing_preserves_small_nonzero_magnitudes() {
+    assert_eq!(shown(&Area::<crate::Plain>::m2(0.0001)), "100 mm²");
+    assert_eq!(shown(&Angle::<crate::Plain>::microarcsec(-1)), "-1 µas");
+    assert_ne!(shown(&Mass::<crate::Plain>::kg(1e-10)), "0 g");
+}

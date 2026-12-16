@@ -379,11 +379,10 @@ fn run_case(steps: &[Step], desc: u64, touch: extern "C" fn(u64) -> u64) -> Resu
                                 }
                             }
                             for (other, s) in seen.iter().enumerate() {
-                                if let Some((q, qs)) = *s
-                                    && p < q + qs
-                                    && q < p + size
-                                {
-                                    return Err(Broke::Oracle(format!("index {index}'s copy overlaps index {other}'s")));
+                                if let Some((q, qs)) = *s {
+                                    if p < q + qs && q < p + size {
+                                        return Err(Broke::Oracle(format!("index {index}'s copy overlaps index {other}'s")));
+                                    }
                                 }
                             }
                             bytes.fill(mark_byte(index));

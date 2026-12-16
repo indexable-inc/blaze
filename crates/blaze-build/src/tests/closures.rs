@@ -212,10 +212,7 @@ impl Adts for FxAdts<'_> {
     }
 
     fn drop_impl(&self, ty: PTy, ground: &mut PortableTys<'_>) -> Result<Option<ItemKey>, crate::BuildError> {
-        Ok(match ground.view().node(ty) {
-            Ok(PNode::Adt(k, _)) if k == self.w.d => Some(self.w.drop_d),
-            _ => None,
-        })
+        Ok(matches!(ground.view().node(ty), Ok(PNode::Adt(k, _)) if k == self.w.d).then_some(self.w.drop_d))
     }
 
     fn lang_fn(&self, name: &str) -> Option<ItemKey> {
@@ -369,9 +366,10 @@ fn run_progs(w: &World, progs: &[Prog<'_>]) -> (u64, usize) {
                 built
             } else {
                 // A fn item or fn pointer as an `Fn*` value: its shim (lib.rs `build_fn_shim`).
-                let (sig, fargs) = match ground.view().node(all[0]).expect("the callee's type") {
-                    PNode::FnDef(f, fa) => (w.fx.sig_of(f), ground.view().list(fa).expect("the fn item's arguments").to_vec()),
-                    _ => (None, StdVec::new()),
+                let (sig, fargs) = if let PNode::FnDef(f, fa) = ground.view().node(all[0]).expect("the callee's type") {
+                    (w.fx.sig_of(f), ground.view().list(fa).expect("the fn item's arguments").to_vec())
+                } else {
+                    (None, StdVec::new())
                 };
                 let mut subst = Subst { args: &fargs, ground: &mut ground, scratch: blaze_own::testing::heap().alloc() };
                 crate::build_fn_shim(all[0], all[1], which, sig.as_ref(), &mut subst, &adts, Global)

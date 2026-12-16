@@ -168,40 +168,38 @@ fn edges(built: &Built<Global>) -> Edges {
         let block = Block(n as u32);
         let kind = view.block_kind(block);
         for at in view.block(block) {
-            match view.op(at) {
-                Op::Invoke => {
-                    assert!(!kind.is_landing(), "an invoke in landing block {block} (a drop there is a plain call: walk/unwind.rs):\n{text}");
-                    let mut o = view.operands(at);
-                    let item = callee(built, &view, o.reference(), &text);
-                    let _sig = o.sig();
-                    let _normal = o.block();
-                    let pad = o.block();
-                    if item == DROP_IN_PLACE {
-                        let p = o.values().get(0);
-                        normal_drops.push(slot_of(&view, p, &text));
-                    } else {
-                        callees.push(item);
-                    }
-                    landings.push(Landing { callee: item, pad, drops: Vec::new_in(Global), parts: Vec::new_in(Global) });
+            let op = view.op(at);
+            if op == Op::Invoke {
+                assert!(!kind.is_landing(), "an invoke in landing block {block} (a drop there is a plain call: walk/unwind.rs):\n{text}");
+                let mut o = view.operands(at);
+                let item = callee(built, &view, o.reference(), &text);
+                let _sig = o.sig();
+                let _normal = o.block();
+                let pad = o.block();
+                if item == DROP_IN_PLACE {
+                    let p = o.values().get(0);
+                    normal_drops.push(slot_of(&view, p, &text));
+                } else {
+                    callees.push(item);
                 }
-                Op::Call => {
-                    let mut o = view.operands(at);
-                    let item = callee(built, &view, o.reference(), &text);
-                    let _sig = o.sig();
-                    if item == DROP_IN_PLACE {
-                        let p = o.values().get(0);
-                        let slot = slot_of(&view, p, &text);
-                        // A landing block's (or shared cold suffix pad's) drops are read below, from its invoke.
-                        if !kind.is_landing() && kind != BlockKind::Cold {
-                            normal_drops.push(slot);
-                        }
-                    } else {
-                        assert!(!kind.is_landing() && kind != BlockKind::Cold, "landing/cold block {block} calls {item:?}, not drop glue:\n{text}");
-                        callees.push(item);
+                landings.push(Landing { callee: item, pad, drops: Vec::new_in(Global), parts: Vec::new_in(Global) });
+            } else if op == Op::Call {
+                let mut o = view.operands(at);
+                let item = callee(built, &view, o.reference(), &text);
+                let _sig = o.sig();
+                if item == DROP_IN_PLACE {
+                    let p = o.values().get(0);
+                    let slot = slot_of(&view, p, &text);
+                    // A landing block's (or shared cold suffix pad's) drops are read below, from its invoke.
+                    if !kind.is_landing() && kind != BlockKind::Cold {
+                        normal_drops.push(slot);
                     }
+                } else {
+                    assert!(!kind.is_landing() && kind != BlockKind::Cold, "landing/cold block {block} calls {item:?}, not drop glue:\n{text}");
+                    callees.push(item);
                 }
-                Op::CallIndirect | Op::InvokeIndirect => panic!("these bodies make no call through a pointer, yet v{at} is one:\n{text}"),
-                _ => {}
+            } else if matches!(op, Op::CallIndirect | Op::InvokeIndirect) {
+                panic!("these bodies make no call through a pointer, yet v{at} is one:\n{text}");
             }
         }
     }
@@ -226,23 +224,21 @@ fn edges(built: &Built<Global>) -> Edges {
                     l.parts.push(PartDrop { slot, off, ty: args });
                 }
             }
-            match view.op(range.end - 1) {
-                Op::Resume => break,
-                Op::Jump => {
-                    let next = view.operands(range.end - 1).target().block;
-                    assert_eq!(
-                        view.block_kind(next),
-                        BlockKind::Cold,
-                        "cleanup {cur} (from {}) jumps to {next}, which is not a shared `cold` suffix pad:\n{text}",
-                        l.pad
-                    );
-                    cur = next;
-                }
-                _ => panic!(
-                    "cleanup {cur} (from {}) does not end in `resume` or unconditional `jump` to shared `cold` pad:\n{text}",
-                    l.pad
-                ),
+            let term = view.op(range.end - 1);
+            if term == Op::Resume {
+                break;
             }
+            if term != Op::Jump {
+                panic!("cleanup {cur} (from {}) does not end in `resume` or unconditional `jump` to shared `cold` pad:\n{text}", l.pad);
+            }
+            let next = view.operands(range.end - 1).target().block;
+            assert_eq!(
+                view.block_kind(next),
+                BlockKind::Cold,
+                "cleanup {cur} (from {}) jumps to {next}, which is not a shared `cold` suffix pad:\n{text}",
+                l.pad
+            );
+            cur = next;
         }
     }
     for n in 0..view.blocks() {

@@ -21,21 +21,77 @@ pub enum UnitsPlant {
 
 impl Plants for UnitsPlant {}
 
-/// The largest magnitude held, as f64 (just under 2^63).
-const MOST: f64 = 9.223_372_036_854_775e18;
+type GridResult<T> = Result<T, &'static str>;
+const OUT_OF_RANGE: &str = "outside the range held";
 
-/// `x * per` rounded to the nearest whole number, halves away from zero.
-///
-/// # Panics
-///
-/// When `x` is NaN or infinite or the result is beyond the range of `i64`, naming `what`: a
-/// quantity outside its range is a bug at the call, never a wrapped or clamped value.
-pub(crate) fn to_grid(x: f64, per: f64, what: &'static str, plant: impl Planted<UnitsPlant>) -> i64 {
-    let v = x * per;
-    assert!(v.is_finite() && v.abs() < MOST, "blaze-units: {what} of {x} is outside the range held");
-    let r = if plant.has(UnitsPlant::Truncates) { core::f64::math::trunc(v) } else { core::f64::math::round(v) };
-    // In range and integral, so the conversion is exact.
-    r as i64
+/// Absolute value as an exact binary significand and exponent, including subnormals.
+fn binary(x: f64) -> GridResult<(u128, i32)> {
+    if !x.is_finite() {
+        return Err("requires finite operands");
+    }
+    let bits = x.to_bits();
+    let exponent = i32::try_from((bits >> 52) & 2047).map_err(|_| OUT_OF_RANGE)?;
+    let fraction = u128::from(bits & ((1u64 << 52) - 1));
+    if exponent == 0 {
+        Ok((fraction, -1074))
+    } else {
+        Ok((fraction | (1u128 << 52), exponent - 1075))
+    }
+}
+
+/// Apply the sign after rounding so that the extra negative endpoint is representable.
+fn signed_grid(magnitude: u128, negative: bool) -> GridResult<i64> {
+    if negative && magnitude == 1u128 << 63 {
+        return Ok(i64::MIN);
+    }
+    let value = i64::try_from(magnitude).map_err(|_| OUT_OF_RANGE)?;
+    Ok(if negative { -value } else { value })
+}
+
+/// An integer grid count times an exact binary scale. The product needs at most
+/// 64 + 53 bits, so even a half step beside a large odd count survives until rounding.
+fn to_grid(x: f64, count: i64, plant: impl Planted<UnitsPlant>) -> GridResult<i64> {
+    let (sig, exp) = binary(x)?;
+    let product = sig * u128::from(count.unsigned_abs());
+    if product == 0 || exp <= -128 {
+        return Ok(0);
+    }
+    let magnitude = if exp >= 0 {
+        if exp.unsigned_abs() > product.leading_zeros() {
+            return Err(OUT_OF_RANGE);
+        }
+        product << exp
+    } else {
+        let half = if plant.has(UnitsPlant::Truncates) { 0 } else { 1u128 << (-exp - 1) };
+        (product + half) >> -exp
+    };
+    signed_grid(magnitude, (count < 0) != x.is_sign_negative())
+}
+
+/// Divide a grid count or binary significand by a finite, nonzero scale.
+/// The numerator has at most 64 bits and the divisor at most 53 before shifting.
+fn grid_quotient(n: u128, exp: i32, negative: bool, divisor: f64) -> GridResult<i64> {
+    let (d, divisor_exp) = binary(divisor)?;
+    if d == 0 {
+        return Err("divides by zero");
+    }
+    let shift = exp - divisor_exp;
+    if n == 0 || (shift < 0 && shift.unsigned_abs() > d.leading_zeros()) {
+        // A denominator beyond u128 is more than twice any input numerator.
+        return Ok(0);
+    }
+    // A numerator beyond u128 divided by a 53-bit significand cannot fit i64.
+    if shift >= 0 && shift.unsigned_abs() > n.leading_zeros() {
+        return Err(OUT_OF_RANGE);
+    }
+    let (num, den) = if shift >= 0 { (n << shift, d) } else { (n, d << -shift) };
+    let magnitude = num / den + u128::from(num % den >= den.div_ceil(2));
+    signed_grid(magnitude, negative != divisor.is_sign_negative())
+}
+
+/// Exact constructors and operators reject invalid results at their public boundary.
+fn grid_value(result: GridResult<i64>, what: &'static str) -> i64 {
+    result.expect(what)
 }
 
 /// A length: a whole number of nanometres (see the crate's doc for why).
@@ -58,9 +114,9 @@ impl<K: Kind> Length<K> {
     ///
     /// # Panics
     ///
-    /// When `x` is not finite or beyond +-9.2 * 10^12 micrometres.
+    /// When `x` is not finite or beyond +-9.2 * 10^15 micrometres.
     pub fn um(x: f64) -> Length<K> {
-        Length::nm(to_grid(x, 1e3, "Length::um", NoPlant))
+        Length::nm(grid_value(to_grid(x, 1_000, NoPlant), "blaze-units: Length::um"))
     }
 
     /// `x` millimetres, rounded to the nearest nanometre.
@@ -69,7 +125,7 @@ impl<K: Kind> Length<K> {
     ///
     /// When `x` is not finite or beyond +-9.2 * 10^12 millimetres.
     pub fn mm(x: f64) -> Length<K> {
-        Length::nm(to_grid(x, 1e6, "Length::mm", NoPlant))
+        Length::nm(grid_value(to_grid(x, 1_000_000, NoPlant), "blaze-units: Length::mm"))
     }
 
     /// `x` metres, rounded to the nearest nanometre.
@@ -78,12 +134,12 @@ impl<K: Kind> Length<K> {
     ///
     /// When `x` is not finite or beyond +-9.2 * 10^9 metres.
     pub fn m(x: f64) -> Length<K> {
-        Length::nm(to_grid(x, 1e9, "Length::m", NoPlant))
+        Length::nm(grid_value(to_grid(x, 1_000_000_000, NoPlant), "blaze-units: Length::m"))
     }
 
     /// `x` millimetres through the plant seam, for the controls.
     pub fn mm_with(x: f64, plant: impl Planted<UnitsPlant>) -> Length<K> {
-        Length::nm(to_grid(x, 1e6, "Length::mm", plant))
+        Length::nm(grid_value(to_grid(x, 1_000_000, plant), "blaze-units: Length::mm"))
     }
 
     /// The whole nanometres: the value a key holds.
@@ -158,7 +214,7 @@ impl<K: Kind> Neg for Length<K> {
     ///
     /// At `i64::MIN` nanometres.
     fn neg(self) -> Length<K> {
-        Length::nm(self.nm.checked_neg().expect("blaze-units: -Length beyond the range held"))
+        Length::nm(grid_value(self.nm.checked_neg().ok_or(OUT_OF_RANGE), "blaze-units: -Length"))
     }
 }
 
@@ -166,7 +222,7 @@ impl<K: Kind> Mul<f64> for Length<K> {
     type Output = Length<K>;
     /// The length scaled by a plain number, rounded to the nearest nanometre.
     fn mul(self, k: f64) -> Length<K> {
-        Length::nm(to_grid(self.nm as f64, k, "Length * f64", NoPlant))
+        Length::nm(grid_value(to_grid(k, self.nm, NoPlant), "blaze-units: Length * f64"))
     }
 }
 
@@ -174,7 +230,7 @@ impl<K: Kind> Div<f64> for Length<K> {
     type Output = Length<K>;
     /// The length divided by a plain number, rounded to the nearest nanometre.
     fn div(self, k: f64) -> Length<K> {
-        Length::nm(to_grid(self.nm as f64 / k, 1.0, "Length / f64", NoPlant))
+        Length::nm(grid_value(grid_quotient(u128::from(self.nm.unsigned_abs()), 0, self.nm < 0, k), "blaze-units: Length / f64"))
     }
 }
 
@@ -225,7 +281,7 @@ impl<K: Kind> Angle<K> {
     ///
     /// When `x` is not finite or beyond +-2.5 * 10^9 degrees.
     pub fn degrees(x: f64) -> Angle<K> {
-        Angle::microarcsec(to_grid(x, 3_600_000_000.0, "Angle::degrees", NoPlant))
+        Angle::microarcsec(grid_value(to_grid(x, 3_600_000_000, NoPlant), "blaze-units: Angle::degrees"))
     }
 
     /// `x` turns, rounded to the nearest micro-arcsecond.
@@ -234,7 +290,7 @@ impl<K: Kind> Angle<K> {
     ///
     /// When `x` is not finite or beyond the range held.
     pub fn turns(x: f64) -> Angle<K> {
-        Angle::microarcsec(to_grid(x, 1_296_000_000_000.0, "Angle::turns", NoPlant))
+        Angle::microarcsec(grid_value(to_grid(x, MICROARCSEC_PER_TURN, NoPlant), "blaze-units: Angle::turns"))
     }
 
     /// `x` radians, rounded to the nearest micro-arcsecond (a radian is not a whole number of
@@ -245,7 +301,8 @@ impl<K: Kind> Angle<K> {
     ///
     /// When `x` is not finite or beyond the range held.
     pub fn radians(x: f64) -> Angle<K> {
-        Angle::microarcsec(to_grid(x / RAD_PER_UNIT, 1.0, "Angle::radians", NoPlant))
+        let units = binary(x).and_then(|(sig, exp)| grid_quotient(sig, exp, x.is_sign_negative(), RAD_PER_UNIT));
+        Angle::microarcsec(grid_value(units, "blaze-units: Angle::radians"))
     }
 
     /// The whole micro-arcseconds: the value a key holds, and what blaze-math's
@@ -301,7 +358,7 @@ impl<K: Kind> Neg for Angle<K> {
     ///
     /// At `i64::MIN`.
     fn neg(self) -> Angle<K> {
-        Angle::microarcsec(self.units.checked_neg().expect("blaze-units: -Angle beyond the range held"))
+        Angle::microarcsec(grid_value(self.units.checked_neg().ok_or(OUT_OF_RANGE), "blaze-units: -Angle"))
     }
 }
 
@@ -309,7 +366,7 @@ impl<K: Kind> Mul<f64> for Angle<K> {
     type Output = Angle<K>;
     /// The angle scaled by a plain number, rounded to the nearest micro-arcsecond.
     fn mul(self, k: f64) -> Angle<K> {
-        Angle::microarcsec(to_grid(self.units as f64, k, "Angle * f64", NoPlant))
+        Angle::microarcsec(grid_value(to_grid(k, self.units, NoPlant), "blaze-units: Angle * f64"))
     }
 }
 
