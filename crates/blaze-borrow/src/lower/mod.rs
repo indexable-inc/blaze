@@ -6156,9 +6156,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
     pub(crate) fn eval_block(&mut self, e: ExprId, stmts: List, tail: Option<ExprId>) -> Result<(), Refusal> {
         let body = self.body;
         let target = self.is_break_target(e);
-        let dest = match tail {
-            Some(_) => self.dest_for(e)?,
-            None => None,
+        let dest = if tail.is_some() || target {
+            self.dest_for(e)?
+        } else {
+            None
         };
         if target {
             let exit = self.b.block();
@@ -11785,6 +11786,10 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: one_call::CallRule> Lower<'b, 'c,
                 let dp = self.place_of(d);
                 let dt = self.local_ty[d.0 as usize];
                 self.assign_val(dp, dt, v, e)?;
+            } else if !self.is_unit_or_never(v.ty.ty, e)? {
+                let d = self.temp(v.ty, e)?;
+                let dp = self.place_of(d);
+                self.assign_val(dp, v.ty, v, e)?;
             }
         }
         self.exit_drops(tg.scopes, tg.temps, e)?;

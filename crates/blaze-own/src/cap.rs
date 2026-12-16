@@ -5021,30 +5021,23 @@ impl<T> SharedSegs<T> {
     /// Drops all published values and resets length to 0, freeing segments `1..` via `using alloc`
     /// while keeping segment `0` allocated for reuse.
     pub fn clear_keep_first(&mut self) using alloc: Alloc<'_> {
-        let len = *self.len.get_mut();
-        let mut left = len;
+        // Detach `len` and segments `1..` before running any destructor so a panicking `T::drop`
+        // can never leave dropped slots published (UAF / double-drop on subsequent read or teardown).
+        let len = core::mem::replace(self.len.get_mut(), 0);
+        let mut detached = [ptr::null_mut::<T>(); segs::SEGMENTS];
         for (s, slot) in self.segs.iter_mut().enumerate() {
             let seg = *slot.get_mut();
             if seg.is_null() {
                 break;
             }
-            let here = left.min(segs::segment_len(s));
-            left -= here;
-            if here > 0 {
-                // SAFETY: `&mut self` guarantees exclusive access; `seg[..here]` are initialized.
-                unsafe { ptr::drop_in_place(ptr::slice_from_raw_parts_mut(seg, here)) };
-            }
+            detached[s] = seg;
             if s > 0 {
                 *slot.get_mut() = ptr::null_mut();
-                if size_of::<T>() != 0
-                    && let Ok(layout) = segs::segment_layout::<T>(s, 0)
-                {
-                    // SAFETY: segment `s` was allocated in `alloc` with `layout`.
-                    unsafe { alloc.deallocate(NonNull::new_unchecked(seg.cast::<u8>()), layout) };
-                }
             }
         }
-        *self.len.get_mut() = 0;
+        // SAFETY: `&mut self` guarantees exclusive access; `self.len` is already 0 and segments
+        // `1..` are nulled, while `detached` owns the `len` initialized slots and freed blocks.
+        unsafe { segs::clear_detached(&detached, len, true, &alloc) };
     }
 
     /// Drops all published values and frees every allocated segment via `using alloc: Alloc<'_>`.
