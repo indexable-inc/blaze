@@ -51,7 +51,7 @@ pub mod toml;
 
 use std::{
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
@@ -191,18 +191,10 @@ impl Ran {
     }
 }
 
-/// Runs `argv` in `cwd` with no standard input and both outputs captured. `Err` is the program
-/// that could not be started, with why.
+/// Capture both pipes without a deadline, sharing the caller's foreground signals.
+/// Report start, read and wait errors separately.
 pub fn run(argv: &[&str], cwd: &Path) -> Result<Ran, String> {
-    let (program, args) = argv.split_first().ok_or_else(|| "no program to run".to_owned())?;
-    let mut command = Command::new(program);
-    let done = command
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("{program} did not start in {}: {e}", cwd.display()))?;
-    Ok(Ran { status: exit_code(done.status), stdout: done.stdout, stderr: done.stderr })
+    run_captured(argv, cwd, Duration::MAX, child::GroupMode::Inherited)?.ok_or_else(|| "capture exceeded Duration::MAX".to_owned())
 }
 
 /// Runs `argv` in `cwd` with this process's standard input, output and error, as Python's
@@ -221,10 +213,14 @@ pub fn run_shown(argv: &[&str], cwd: &Path) -> Result<i32, String> {
 /// Runs `argv` as [`run`] does. The deadline covers the child and both output pipes,
 /// including pipes inherited by descendants. On timeout kill the group and return `Ok(None)`.
 pub fn run_within(argv: &[&str], cwd: &Path, limit: Duration) -> Result<Option<Ran>, String> {
+    run_captured(argv, cwd, limit, child::GroupMode::Isolated)
+}
+
+fn run_captured(argv: &[&str], cwd: &Path, limit: Duration, mode: child::GroupMode) -> Result<Option<Ran>, String> {
     let (program, args) = argv.split_first().ok_or_else(|| "no program to run".to_owned())?;
     let mut command = Command::new(program);
     command.args(args).current_dir(cwd);
-    match engine::capture(command, limit) {
+    match engine::capture(command, limit, mode) {
         Ok(engine::Ended::Exited { status, stdout, stderr, .. }) => Ok(Some(Ran { status, stdout, stderr })),
         Ok(engine::Ended::TimedOut { .. }) => Ok(None),
         Err(engine::Unran::Start(error)) => Err(format!("{program} did not start in {}: {error}", cwd.display())),
@@ -349,6 +345,30 @@ pub use blaze_core::temp::TempDir;
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn untimed_capture_keeps_both_pipes_on_nonzero_exit() {
+        let ran = run(&["sh", "-c", "printf out; printf err >&2; exit 7"], Path::new(".")).unwrap();
+        assert_eq!(ran.status, 7);
+        assert_eq!(ran.stdout, b"out");
+        assert_eq!(ran.stderr, b"err");
+    }
+
+    #[test]
+    fn only_a_timed_child_leads_its_own_group() {
+        let here = Path::new(".");
+        let argv = ["sh", "-c", "echo $$; ps -o pgid= -p $$ && ps -o pgid= -p $PPID"];
+        let untimed = run(&argv, here).unwrap();
+        let timed = run_within(&argv, here, Duration::from_secs(10)).unwrap().unwrap();
+        for (ran, isolated) in [(untimed, false), (timed, true)] {
+            assert_eq!(ran.status, 0, "{}", ran.err());
+            let out = ran.out();
+            let fields: Vec<_> = out.split_whitespace().collect();
+            let [pid, group, parent_group] = fields.as_slice() else { panic!("unexpected process groups: {out}") };
+            assert_eq!(group == pid, isolated);
+            assert_eq!(group != parent_group, isolated);
+        }
+    }
 
     #[test]
     fn a_run_past_its_deadline_is_killed() {

@@ -1673,9 +1673,8 @@ fn unified_primitives_share_nominal_types_with_blaze_own() {
         TypeId::of::<blaze_own::planted::Plant<TaskFramePlant>>()
     );
 
-    // `Arena::of_frame` + `CompactVec::push` and `Brand` from
-    // `blaze_machine::with_brand` interoperate directly with `blaze_own::BrandedAlloc`
-    // and `blaze_machine::BufferRing` in the same branded scope.
+    assert_eq!(TypeId::of::<crate::Brand<'static>>(), TypeId::of::<blaze_own::Brand<'static>>());
+
     let inline = Inline::<256>::new();
     let erased = Erased::new(&inline);
     let arena = Arena::of_frame(&erased);
@@ -1685,12 +1684,8 @@ fn unified_primitives_share_nominal_types_with_blaze_own() {
         assert_eq!(v.as_slice(), &[42]);
         v.drop_with(arena);
     }
-    with_brand(|brand| {
-        assert_eq!(
-            TypeId::of::<crate::Brand<'static>>(),
-            TypeId::of::<blaze_own::Brand<'static>>()
-        );
-        let branded = BrandedAlloc::new(&inline, brand);
+    // The ring accepts the allocator's fresh brand directly.
+    BrandedAlloc::scope(&inline, |branded| {
         let mut ring = BufferRing::<1>::with_words(RingGroupId(1), 4, branded.brand()).unwrap();
         let lease = ring.acquire_for_rx(16).unwrap();
         assert_eq!(ring.release(lease.into_return()), Ok(()));

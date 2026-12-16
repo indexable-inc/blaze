@@ -8,7 +8,7 @@ use blaze_text::{Put, Writes};
 
 use crate::{ArenaGuard, Encoded};
 #[cfg(any(feature = "commands", test))]
-use crate::dsl::RepoEnv;
+use crate::dsl::{PkgSpec, RepoEnv};
 #[cfg(any(feature = "commands", test))]
 use crate::types::CapProfile;
 use crate::types::{
@@ -178,18 +178,29 @@ pub struct VerifiedEnvLock<'a> {
 impl<'a> VerifiedEnvLock<'a> {
     #[cfg(any(feature = "commands", test))]
     pub(crate) fn validate_manifest(&self, manifest: &RepoEnv<'_>) -> Result<(), EnvError> {
-        if (!manifest.blaze_version.is_empty() && manifest.blaze_version != self.lock.blaze_pin.exact_version)
-            || self.lock.blaze_pin.cap_manifest_digest != CapProfile::Workspace.default_manifest_digest()
-        {
-            return Err(EnvError::MalformedWireLine { line: 5, what: "unexpected Blaze version or capability profile" });
+        if self.lock.blaze_pin.cap_manifest_digest != CapProfile::Workspace.default_manifest_digest() {
+            return Err(EnvError::MalformedWireLine { line: 5, what: "unexpected Blaze capability profile" });
+        }
+        self.validate_rows(manifest.blaze_version, manifest.packages.as_slice(), manifest.vars.as_slice())
+    }
+
+    #[cfg(any(feature = "commands", test))]
+    pub(crate) fn validate_rows(
+        &self,
+        blaze_version: &str,
+        packages: &[PkgSpec<'_>],
+        vars: &[EnvVar<'_>],
+    ) -> Result<(), EnvError> {
+        if !blaze_version.is_empty() && blaze_version != self.lock.blaze_pin.exact_version {
+            return Err(EnvError::MalformedWireLine { line: 5, what: "unexpected Blaze version" });
         }
         // The manifest may come from the public builder in insertion order.
         // The sealed rows are sorted and unique. Count each match only once.
-        if self.lock.packages.len() != manifest.packages.len() || self.lock.vars.len() != manifest.vars.len() {
+        if self.lock.packages.len() != packages.len() || self.lock.vars.len() != vars.len() {
             return Err(EnvError::MalformedWireLine { line: 0, what: "manifest and lock row counts differ" });
         }
         let mut matched = [0u64; MAX_LOCK_PACKAGES / 64];
-        for spec in manifest.packages.as_slice() {
+        for spec in packages {
             let rows = self.lock.packages.as_slice();
             let index = rows.binary_search_by(|pkg| {
                 (pkg.name, pkg.target).cmp(&(spec.name, spec.target))
@@ -216,8 +227,8 @@ impl<'a> VerifiedEnvLock<'a> {
             }
             *word |= bit;
         }
-        // RepoEnv::with_var upserts by key and the lock has unique keys.
-        for var in manifest.vars.as_slice() {
+        // Both builders upsert by key and the lock has unique keys.
+        for var in vars {
             if self.lock.vars.as_slice().binary_search(var).is_err() {
                 return Err(EnvError::MalformedWireLine { line: 0, what: "environment differs from manifest" });
             }

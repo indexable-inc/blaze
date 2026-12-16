@@ -846,6 +846,113 @@ fn unified_system_spec_across_darwin_linux_and_bare_metal_blaze_os() {
 }
 
 #[test]
+fn switch_rejects_each_changed_identity_field_before_lock_validation() {
+    let frame = test_frame();
+    let arena = frame.arena();
+    let platform = HostPlatform::DarwinAarch64;
+    let system = SystemSpec::new(platform).with_blaze("1");
+    let lock = make_lock_for_manifest(
+        LayerKind::System, platform, system.manifest_digest(), "1", b"blaze", &[], &[], arena,
+    );
+    let plan = || diff_system_specs(None, &system, arena).expect("system plan");
+    VerifiedSwitch::verify(plan(), &lock).expect("unchanged target");
+    let reject = |changed| {
+        assert!(matches!(
+            VerifiedSwitch::verify(changed, &lock),
+            Err(EnvError::InvalidLedger { what: "switch identity changed after diff" })
+        ));
+    };
+    let mut changed = plan();
+    changed.layer = LayerKind::Home;
+    reject(changed);
+    let mut changed = plan();
+    changed.platform = HostPlatform::LinuxAarch64;
+    reject(changed);
+    let mut changed = plan();
+    changed.target_system_blake3 = crate::SystemDigest::ZERO;
+    reject(changed);
+    let mut changed = plan();
+    changed.target_services_hash = Digest32::from_bytes([1; 32]);
+    reject(changed);
+    let mut changed = plan();
+    changed.target_dotfiles_hash = Digest32::from_bytes([2; 32]);
+    reject(changed);
+}
+
+#[test]
+fn package_sharing_cannot_hide_duplicates_or_conflicting_requirements() {
+    let frame = test_frame();
+    let arena = frame.arena();
+    let platform = HostPlatform::DarwinAarch64;
+    let pkg = PkgSpec::attested("fd", "9", platform);
+    let system = SystemSpec::new(platform)
+        .with_pkg(arena, pkg).expect("system package")
+        .with_pkg(arena, pkg).expect("duplicate system package");
+    assert!(matches!(diff_system_specs(None, &system, arena), Err(EnvError::InvalidLedger { .. })));
+    let system = system.with_home(crate::HomeSpec::new());
+    assert!(matches!(diff_system_specs(None, &system, arena), Err(EnvError::InvalidLedger { .. })));
+
+    let home = crate::HomeSpec::new()
+        .with_pkg(arena, pkg).expect("home package")
+        .with_pkg(arena, pkg).expect("duplicate home package");
+    assert!(matches!(diff_home_specs(platform, None, &home, arena), Err(EnvError::InvalidLedger { .. })));
+    let system = SystemSpec::new(platform).with_home(home);
+    assert!(matches!(diff_system_specs(None, &system, arena), Err(EnvError::InvalidLedger { .. })));
+
+    let home = crate::HomeSpec::new()
+        .with_pkg(arena, PkgSpec::attested("fd", "10", platform)).expect("different home version");
+    let system = SystemSpec::new(platform).with_blaze("1")
+        .with_pkg(arena, pkg).expect("system package")
+        .with_home(home);
+    let fd = make_verified("fd", "9", platform, b"fd", CapProfile::Workspace, arena).as_locked();
+    let lock = make_lock_for_manifest(
+        LayerKind::System, platform, system.manifest_digest(), "1", b"blaze", &[fd], &[], arena,
+    );
+    let plan = diff_system_specs(None, &system, arena).expect("composed requirements");
+    assert!(matches!(
+        VerifiedSwitch::verify(plan, &lock),
+        Err(EnvError::MalformedWireLine { what: "manifest and lock row counts differ", .. })
+    ));
+}
+
+#[test]
+fn switch_checks_lock_rows_even_when_the_manifest_digest_matches() {
+    let frame = test_frame();
+    let arena = frame.arena();
+    let platform = HostPlatform::DarwinAarch64;
+    let pkg = PkgSpec::attested("fd", "9", platform);
+    let home = crate::HomeSpec::new()
+        .with_blaze("1")
+        .with_pkg(arena, pkg).expect("home package")
+        .with_var(arena, "EDITOR", "zed").expect("home variable");
+    let fd = make_verified("fd", "9", platform, b"fd", CapProfile::Workspace, arena).as_locked();
+    let vars = home.vars.as_slice();
+    let wrong = [EnvVar { key: "EDITOR", value: "vim" }];
+    let pkgs = [fd];
+    for (version, packages, values) in [
+        ("2", &pkgs[..], vars),
+        ("1", &[][..], vars),
+        ("1", &pkgs[..], &wrong[..]),
+    ] {
+        let lock = make_lock_for_manifest(
+            LayerKind::Home, platform, home.manifest_digest(), version, b"blaze",
+            packages, values, arena,
+        );
+        let plan = diff_home_specs(platform, None, &home, arena).expect("home plan");
+        assert!(VerifiedSwitch::verify(plan, &lock).is_err());
+    }
+    let system = SystemSpec::new(platform)
+        .with_pkg(arena, pkg).expect("system package")
+        .with_home(home);
+    let lock = make_lock_for_manifest(
+        LayerKind::System, platform, system.manifest_digest(), "1", b"blaze",
+        &pkgs, &[EnvVar { key: "EDITOR", value: "zed" }], arena,
+    );
+    let plan = diff_system_specs(None, &system, arena).expect("system plan");
+    VerifiedSwitch::verify(plan, &lock).expect("one lock row for the shared package");
+}
+
+#[test]
 fn atomic_generation_switch_and_o1_rollback_with_unverified_abort() {
     let frame = test_frame();
     let arena = frame.arena();

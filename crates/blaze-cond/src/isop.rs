@@ -246,8 +246,9 @@ pub fn write_atom(space: &Space<'_>, var: Var, home: &str, out: &mut impl fmt::W
 }
 
 fn write_pair(key: &str, value: &str, out: &mut impl fmt::Write) -> fmt::Result {
+    // Literal CR would normalize or fail lexing. Other controls can stay borrowed.
     if value.contains('\r') {
-        return Err(fmt::Error);
+        return write!(out, "{key} = {value:?}");
     }
     if !value.contains('"') && !value.contains('\\') {
         return write!(out, "{key} = \"{value}\"");
@@ -259,7 +260,7 @@ fn write_pair(key: &str, value: &str, out: &mut impl fmt::Write) -> fmt::Result 
         hashes = hashes.max(run + 1);
     }
     if hashes > 255 {
-        return Err(fmt::Error);
+        return write!(out, "{key} = {value:?}");
     }
     write!(out, "{key} = r")?;
     for _ in 0..hashes {

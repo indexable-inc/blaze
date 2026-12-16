@@ -8,7 +8,7 @@
 
 use blaze_own::testing::{Counting, heap};
 use blaze_own::{
-    Alloc, BrandedAlloc, DropWith, Erased, FixedVec, LinearGuard, cap::CompactVec, with_brand,
+    Alloc, BrandedAlloc, DropWith, Erased, FixedVec, LinearGuard, cap::CompactVec,
 };
 
 use crate::arith::{ArithError, ArithOracle, ArithQuery, Interval};
@@ -36,13 +36,12 @@ use crate::resource::{ResourceError, ResourceQuery, ResourceSolver};
 #[test]
 fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
     let counting = Counting::new(heap().alloc());
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(&counting, brand);
-        let mut g1 = LinearGuard::new(KernelGraph::new(), |g| g.free(&alloc));
+    BrandedAlloc::scope(&counting, |alloc| {
+        let mut g1 = LinearGuard::new(KernelGraph::new(), |g| g.free(alloc));
 
         let data_u32 = g1
             .intern(
-                &alloc,
+                alloc,
                 NodeInput {
                     kind: NodeKind::Data,
                     qty: Qty::Many,
@@ -58,7 +57,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
         // Exact duplicate must deduplicate in O(1) without growing the SoA slab.
         let data_u32_dup = g1
             .intern(
-                &alloc,
+                alloc,
                 NodeInput {
                     kind: NodeKind::Data,
                     qty: Qty::Many,
@@ -77,7 +76,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
         // Same payload with different `Qty` must yield a distinct content hash.
         let data_u32_linear = g1
             .intern(
-                &alloc,
+                alloc,
                 NodeInput {
                     kind: NodeKind::Data,
                     qty: Qty::One,
@@ -93,7 +92,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
 
         let term_node = g1
             .intern(
-                &alloc,
+                alloc,
                 NodeInput {
                     kind: NodeKind::Term,
                     qty: Qty::One,
@@ -106,7 +105,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
             .expect("intern Term");
         let spec_node = g1
             .intern(
-                &alloc,
+                alloc,
                 NodeInput {
                     kind: NodeKind::Spec,
                     qty: Qty::Zero,
@@ -119,7 +118,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
             .expect("intern Spec");
         let rule_node = g1
             .intern(
-                &alloc,
+                alloc,
                 NodeInput {
                     kind: NodeKind::Rule,
                     qty: Qty::Zero,
@@ -132,7 +131,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
             .expect("intern Rule");
         let lower_node = g1
             .intern(
-                &alloc,
+                alloc,
                 NodeInput {
                     kind: NodeKind::Lowering,
                     qty: Qty::Many,
@@ -156,16 +155,15 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
         assert_eq!(g1.payload_of(rule_node.idx), Some(&b"trans"[..]));
 
         // Insertion-order invariance (Rule 25): build the same DAG in a second graph inside its
-        // own invariant `with_brand` scope with extra unrelated nodes inserted first and verify
+        // own allocator scope with extra unrelated nodes inserted first and verify
         // byte-identical `DefHash`.
         let mut g2_lower_hash = DefHash::ZERO;
         let mut g2_lower_raw = 0u32;
-        with_brand(|brand2| {
-            let alloc2 = BrandedAlloc::new(&counting, brand2);
-            let mut g2 = LinearGuard::new(KernelGraph::new(), |g| g.free(&alloc2));
+        BrandedAlloc::scope(&counting, |alloc2| {
+            let mut g2 = LinearGuard::new(KernelGraph::new(), |g| g.free(alloc2));
             let _noise = g2
                 .intern(
-                    &alloc2,
+                    alloc2,
                     NodeInput {
                         kind: NodeKind::Data,
                         qty: Qty::Many,
@@ -178,7 +176,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
                 .expect("noise");
             let g2_u32 = g2
                 .intern(
-                    &alloc2,
+                    alloc2,
                     NodeInput {
                         kind: NodeKind::Data,
                         qty: Qty::Many,
@@ -191,7 +189,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
                 .expect("g2 u32");
             let g2_term = g2
                 .intern(
-                    &alloc2,
+                    alloc2,
                     NodeInput {
                         kind: NodeKind::Term,
                         qty: Qty::One,
@@ -204,7 +202,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
                 .expect("g2 term");
             let g2_spec = g2
                 .intern(
-                    &alloc2,
+                    alloc2,
                     NodeInput {
                         kind: NodeKind::Spec,
                         qty: Qty::Zero,
@@ -217,7 +215,7 @@ fn graph_5_kinds_dedup_soa_and_insertion_order_invariance() {
                 .expect("g2 spec");
             let g2_lower = g2
                 .intern(
-                    &alloc2,
+                    alloc2,
                     NodeInput {
                         kind: NodeKind::Lowering,
                         qty: Qty::Many,

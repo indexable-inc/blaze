@@ -163,6 +163,12 @@ blaze_own::enum_from!(ImportError { Cond(CondError) });
 pub enum ParseError {
     /// Something other than what the grammar allows there.
     Unexpected { at: usize },
+    InvalidEscape { at: usize },
+    BareCarriageReturn { at: usize },
+    UnterminatedString { at: usize },
+    InvalidDelimiter { at: usize },
+    /// Decoded text cannot borrow its source or fit the reader's scratch space.
+    NeedsArena { at: usize },
     /// The text ended inside a predicate.
     End { at: usize },
     /// A function other than `all`, `any` and `not`.
@@ -179,6 +185,11 @@ impl fmt::Display for ParseError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ParseError::Unexpected { at } => write!(f, "a cfg predicate has an unexpected token at byte {at}"),
+            ParseError::InvalidEscape { at } => write!(f, "invalid cfg string escape at byte {at}"),
+            ParseError::BareCarriageReturn { at } => write!(f, "bare carriage return in cfg string at byte {at}"),
+            ParseError::UnterminatedString { at } => write!(f, "unterminated cfg string at byte {at}"),
+            ParseError::InvalidDelimiter { at } => write!(f, "invalid raw cfg string delimiter at byte {at}"),
+            ParseError::NeedsArena { at } => write!(f, "cfg string at byte {at} needs arena decoding with parse_cfg"),
             ParseError::End { at } => write!(f, "a cfg predicate ends early at byte {at}"),
             ParseError::UnknownFunction { at } => {
                 write!(f, "a cfg predicate calls a function other than all, any or not at byte {at}")
