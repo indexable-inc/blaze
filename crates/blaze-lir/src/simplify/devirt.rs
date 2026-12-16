@@ -66,7 +66,30 @@ pub fn sig_fingerprint(view: View<'_>, sig: SigId) -> Option<u64> {
 
     let mut h = Fnv1a64::new().byte(rec.conv).byte(rec.bits).u16_le(rec.params).u16_le(rec.rets);
     for p in slice {
-        h = h.u16_le(p.ty).byte(p.ext).byte(p.kind);
+        // Compound row numbers are local to a function. Their members are
+        // scalar/vector encodings, never further compound rows (verify::structure_tables).
+        if let Some(row) = Ty(p.ty).compound_row() {
+            let layout = view.compounds.get(to_idx(row))?;
+            if layout.len == 0 {
+                return None;
+            }
+            let start = to_idx(layout.first);
+            let end = start.checked_add(to_idx(layout.len))?;
+            h = h.u16_le(Ty::NONE.0).u32_le(layout.len);
+            for &member in view.compound_tys.get(start..end)? {
+                let ty = Ty(member);
+                if !ty.is_valid() || ty.is_none() || ty.compound_row().is_some() {
+                    return None;
+                }
+                h = h.u16_le(member);
+            }
+        } else {
+            if !Ty(p.ty).is_valid() || Ty(p.ty).is_none() {
+                return None;
+            }
+            h = h.u16_le(p.ty);
+        }
+        h = h.byte(p.ext).byte(p.kind);
     }
     Some(h.get())
 }
@@ -110,39 +133,63 @@ pub fn find_direct_func_addr_site(view: View<'_>, call_inst: usize) -> Option<(R
 /// - `vt_ptr_val` is the SSA value index of the base vtable pointer (unwrapped through `Freeze`),
 /// - `known_vtable_ref = Some(ref_id)` when `vt_ptr` is `Op::DataAddr(ref_id)` with
 ///   `RefKind::Vtable` (exact concrete vtable -> unconditionally devirtualizable!),
-/// - `known_vtable_ref = None` when `vt_ptr` is dynamic and `byte_off >= 24 && byte_off % 8 == 0`
-///   (standard Rust `dyn Trait` / `using` capability method slot offset past the 3-word header).
+/// - `known_vtable_ref = None` for a split fat-pointer forwarding thunk. This shape
+///   alone is not a closed-world proof of the possible incoming metadata values.
 pub fn find_vtable_load_base(view: View<'_>, call_inst: usize) -> Option<(u32, Option<RefId>, i32, SigId)> {
     if call_inst >= view.len() || view.op(call_inst) != Op::CallIndirect {
         return None;
     }
-    let extra_at = to_idx(at(view.data, call_inst, 0));
-    let fp_val = unwrap_freeze(view, at(view.extra, extra_at, 0));
-    let sig_id = SigId(at(view.extra, extra_at.checked_add(1)?, 0));
+    let call = view.extra.get(to_idx(*view.data.get(call_inst)?)..)?;
+    let fp_val = unwrap_freeze(view, *call.first()?);
+    let sig_id = SigId(*call.get(1)?);
     let fp_idx = to_idx(fp_val);
-    if fp_idx >= view.len() || view.op(fp_idx) != Op::Load {
+    if fp_idx >= view.len() || view.op(fp_idx) != Op::Load || view.flags(fp_idx).contains(Flags::VOLATILE) {
         return None;
     }
-    let load_at = to_idx(at(view.data, fp_idx, 0));
-    let base_val = unwrap_freeze(view, at(view.extra, load_at, 0));
-    let byte_off = at(view.extra, load_at.checked_add(1)?, 0).cast_signed();
-    if byte_off < 0 || (byte_off & 7) != 0 {
+    let load = view.extra.get(to_idx(*view.data.get(fp_idx)?)..)?;
+    let base_val = unwrap_freeze(view, *load.first()?);
+    let byte_off = load.get(1)?.cast_signed();
+    let word = if view.head.ptr_bits == 64 {
+        8
+    } else if view.head.ptr_bits == 32 {
+        4
+    } else {
+        return None;
+    };
+    if byte_off < 0 || byte_off % word != 0 || (byte_off != 0 && byte_off < 3 * word) {
         return None;
     }
     let base_idx = to_idx(base_val);
-    if base_idx < view.len() && view.op(base_idx) == Op::DataAddr {
-        let vt_ref = RefId(at(view.data, base_idx, 0));
-        if let Some(rec) = view.refs.get(vt_ref.index())
-            && RefKind::from_word(rec.kind) == Some(RefKind::Vtable)
-        {
-            return Some((base_val, Some(vt_ref), byte_off, sig_id));
+    if base_idx >= view.len() {
+        return None;
+    }
+    if view.op(base_idx) == Op::DataAddr {
+        let vt_ref = RefId(*view.data.get(base_idx)?);
+        let rec = view.refs.get(vt_ref.index())?;
+        return (RefKind::from_word(rec.kind) == Some(RefKind::Vtable))
+            .then_some((base_val, Some(vt_ref), byte_off, sig_id));
+    }
+    // An aligned callback field is not evidence of a vtable. Recognize only
+    // (data, metadata, args...) -> metadata[slot](data, args...), with the
+    // two pointer halves adjacent at entry and metadata absent from the call.
+    let entry = view.sigs.get(to_idx(view.head.sig))?;
+    let method = view.sigs.get(sig_id.index())?;
+    let argc = to_idx(*call.get(2)?);
+    if byte_off < 3 * word || base_idx != 1 || argc == 0 || usize::from(method.params) != argc
+        || usize::from(entry.params) != argc.checked_add(1)?
+        || entry.conv != method.conv || entry.rets != method.rets || entry.bits != 0 || method.bits != 0
+        || view.op(0) != Op::Param || view.op(1) != Op::Param
+        || *view.tys.first()? != Ty::PTR.0 || *view.tys.get(1)? != Ty::PTR.0
+    {
+        return None;
+    }
+    for (i, &arg) in call.get(3..3usize.checked_add(argc)?)?.iter().enumerate() {
+        let expected = if i == 0 { 0 } else { i + 1 };
+        if to_idx(unwrap_freeze(view, arg)) != expected {
+            return None;
         }
     }
-    // Dynamic vtable pointer: method slots begin after the 3-word header (`drop_in_place`, `size`, `align`).
-    if byte_off >= 24 {
-        return Some((base_val, None, byte_off, sig_id));
-    }
-    None
+    Some((base_val, None, byte_off, sig_id))
 }
 
 /// If `call_inst` is an `Op::CallIndirect` whose callee pointer is loaded from a vtable slot
@@ -318,139 +365,87 @@ pub struct DevirtOutput<A: Allocator> {
     pub stats: DevirtStats,
 }
 
-/// Rewrites the first eligible hot `Op::CallIndirect` site (`hit_percent >= min_hit_percent`) into
-/// a branch-predicted guarded direct `Op::Call` + cold `Op::CallIndirect` fallback.
-///
-/// Call in a loop or before `inline_guided_with_cache` / `lto_optimize_module` so every hot
-/// devirtualized site immediately unlocks cross-function inlining and post-inline SROA/SIMD!
+/// Rewrites all eligible hot sites with one block remap, one emission pass and one
+/// verification. Duplicate profile records select the first eligible target per site.
 pub fn speculative_devirt<A: Allocator + Copy>(
     view: View<'_>,
     targets: &[IndirectTarget],
     min_hit_percent: u8,
     alloc: A,
 ) -> Result<DevirtOutput<A>, SimplifyError> {
-    let mut cur = view.to_func_in(alloc);
-    let mut total = 0u32;
-
-    // Sort targets descending by `call_inst` so splitting blocks at higher instruction indices
-    // never shifts instruction indices of earlier sites!
-    let mut sorted: Vec<IndirectTarget, A> = Vec::with_capacity_in(targets.len(), alloc);
-    for &t in targets {
-        if t.total_hit_percent() >= min_hit_percent {
-            sorted.push(t);
-        }
+    if targets.is_empty() || view.head.ptr_bits != 64 {
+        return Ok(DevirtOutput { func: view.to_func_in(alloc), stats: DevirtStats::default() });
     }
-    sorted.sort_unstable_by(|a, b| b.call_inst.cmp(&a.call_inst));
-
-    for target in sorted {
-        let (next, did) = devirt_one(cur.view(), target, alloc)?;
-        if did {
-            cur = next;
+    let mut sites = filled(view.len(), None, &alloc);
+    let is_func = |r: RefId| {
+        view.refs.get(r.index()).and_then(|rec| RefKind::from_word(rec.kind)) == Some(RefKind::Func)
+    };
+    let mut total = 0u32;
+    let mut output_insts = view.len();
+    let mut output_extra = view.extra.len();
+    for mut target in targets.iter().copied() {
+        let ci = to_idx(target.call_inst);
+        let Some(slot) = sites.get_mut(ci) else { continue };
+        if slot.is_some() || view.op(ci) != Op::CallIndirect
+            || view.flags(ci).contains(Flags::COLD) || !is_func(target.callee)
+        {
+            continue;
+        }
+        let extra_at = to_idx(at(view.data, ci, 0));
+        if view.extra.get(extra_at.saturating_add(1)) != Some(&target.sig.0) {
+            continue;
+        }
+        target.secondary = target.secondary.filter(|&(r, h)| h > 0 && r != target.callee && is_func(r));
+        if target.total_hit_percent() >= min_hit_percent {
+            // Each guard emits an address, comparison, branch, call and jump.
+            // The original call moves to the slow arm, with a new jump to merge.
+            let guards = if target.secondary.is_some() { 2 } else { 1 };
+            let argc = to_idx(at(view.extra, extra_at + 2, 0));
+            let returns = usize::from(at(view.tys, ci, 0) != Ty::NONE.0);
+            let jump = 2 + returns;
+            output_insts = output_insts.saturating_add(guards * 5 + 1 + returns);
+            let guard_words = argc.saturating_add(3 + 5 + 3 + jump);
+            output_extra = output_extra.saturating_add(guard_words.saturating_mul(guards)).saturating_add(jump);
+            if output_insts >= to_idx(NONE) || output_extra >= to_idx(NONE) {
+                return Err(SimplifyError::Refused { inst: ci, what: "guarded calls exceed LIR column limits" });
+            }
+            *slot = Some(target);
             total += 1;
         }
     }
-
-    Ok(DevirtOutput {
-        func: cur,
-        stats: DevirtStats { sites_devirtualized: total },
-    })
-}
-
-#[inline]
-fn u32_of(v: usize) -> u32 {
-    u32::try_from(v).unwrap_or(u32::MAX)
-}
-
-#[inline]
-fn at<T: Copy>(s: &[T], i: usize, default: T) -> T {
-    s.get(i).copied().unwrap_or(default)
-}
-
-fn devirt_one<A: Allocator + Copy>(
-    view: View<'_>,
-    target: IndirectTarget,
-    alloc: A,
-) -> Result<(Func<A>, bool), SimplifyError> {
-    let wave_allocator = blaze_own::Erased::new(alloc);
-    let wave_alloc = wave_allocator.handle();
-    let ci = to_idx(target.call_inst);
-    if view.head.ptr_bits != 64
-        || ci >= view.len()
-        || view.op(ci) != Op::CallIndirect
-        || Flags(at(view.flags, ci, 0)).contains(Flags::COLD)
-    {
-        return Ok((view.to_func_in(alloc), false));
+    if total == 0 {
+        return Ok(DevirtOutput { func: view.to_func_in(alloc), stats: DevirtStats::default() });
     }
-    if view
-        .refs
-        .get(target.callee.index())
-        .and_then(|r| RefKind::from_word(r.kind))
-        != Some(RefKind::Func)
-    {
-        return Ok((view.to_func_in(alloc), false));
-    }
-    let extra_at = to_idx(at(view.data, ci, 0));
-    let fp_val = at(view.extra, extra_at, 0);
-    let sig_id = SigId(at(view.extra, extra_at + 1, 0));
-    if sig_id != target.sig {
-        return Ok((view.to_func_in(alloc), false));
-    }
-    let argc_u32 = at(view.extra, extra_at + 2, 0);
-    let argc = to_idx(argc_u32);
-    let ret_ty = Ty(at(view.tys, ci, 0));
 
-    // Locate the block containing `ci`.
+    // Existing edges enter the first guard's block. Each site adds fast, slow
+    // and merge blocks, plus another guard and fast block for a second target.
+    // Count splits before copying any edges, including forward references.
     let blocks = view.blocks();
-    let mut call_blk = None;
+    let mut blk_map = Vec::with_capacity_in(blocks, alloc);
+    let mut next = 0usize;
     for b in 0..blocks {
-        let r = view.block(Block(u32_of(b)));
-        if ci >= r.start && ci < r.end {
-            call_blk = Some(b);
-            break;
+        blk_map.push(u32_of(next));
+        next += 1;
+        for inst in view.block(Block(u32_of(b))) {
+            if let Some(Some(target)) = sites.get(inst) {
+                next += if target.secondary.is_some() { 5 } else { 3 };
+            }
         }
     }
-    let Some(split_b) = call_blk else {
-        return Ok((view.to_func_in(alloc), false));
-    };
 
-    // Split `split_b` into `[split_b (guard), fast_b (direct Call), slow_b (cold CallIndirect), merge_b (tail)]`.
-    // Blocks `<= split_b` keep their index; blocks `> split_b` shift by `+3`.
-    // Wait: back-edges targeting `split_b` still target `split_b` (its entry!), while edges leaving `split_b`
-    // move into `merge_b` — so EVERY existing predecessor edge targeting `split_b` stays 100% valid!
-    let secondary = target.secondary.filter(|&(r, h)| {
-        h > 0
-            && r != target.callee
-            && view
-                .refs
-                .get(r.index())
-                .and_then(|rec| RefKind::from_word(rec.kind))
-                == Some(RefKind::Func)
-    });
-    let extra_blks: usize = if secondary.is_some() { 5 } else { 3 };
-    let fast1_blk = u32_of(split_b + 1);
-    let check2_blk = u32_of(split_b + 2);
-    let fast2_blk = u32_of(split_b + 3);
-    let slow_blk = if secondary.is_some() { u32_of(split_b + 4) } else { u32_of(split_b + 2) };
-    let merge_blk = u32_of(split_b + extra_blks);
-
-    let mut blk_map = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
-    for b in 0..blocks {
-        with alloc = wave_alloc { blk_map.push(if b <= split_b { u32_of(b) } else { u32_of(b + extra_blks) }) };
-    }
-
-    let mut func = view.to_func_in(alloc);
-    func.ops.clear();
-    func.flags.clear();
-    func.tys.clear();
-    func.data.clear();
-    func.extra.clear();
-    func.attrs.clear();
-    func.locs.clear();
-    func.block_starts.clear();
-    func.block_kinds.clear();
+    let mut func = View {
+        ops: &[], flags: &[], tys: &[], data: &[], extra: &[], attrs: &[], locs: &[],
+        block_starts: &[], block_kinds: &[], ..view
+    }.to_func_in(alloc);
+    func.ops.reserve(output_insts);
+    func.flags.reserve(output_insts);
+    func.tys.reserve(output_insts);
+    func.data.reserve(output_insts);
+    func.attrs.reserve(output_insts);
+    func.locs.reserve(output_insts);
+    func.extra.reserve(output_extra);
+    func.block_starts.reserve(next);
+    func.block_kinds.reserve(next);
 
     let mut val_map = filled(view.len(), NONE, &alloc);
 
@@ -472,12 +467,21 @@ fn devirt_one<A: Allocator + Copy>(
         func.block_kinds.push(at(view.block_kinds, b, 0));
         let range = view.block(Block(u32_of(b)));
 
-        if b == split_b {
-            // Emit instructions strictly before `ci`.
-            for inst in range.start..ci {
-                let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
-                set_at(&mut val_map, inst, mapped);
-            }
+        for ci in range {
+            let Some(target) = at(&sites, ci, None) else {
+                let mapped = copy_remapped_with_fixups(&view, ci, &val_map, Some(&blk_map), &mut func, &mut fixups);
+                set_at(&mut val_map, ci, mapped);
+                continue;
+            };
+            let extra_at = to_idx(at(view.data, ci, 0));
+            let fp_val = at(view.extra, extra_at, 0);
+            let sig_id = target.sig;
+            let argc_u32 = at(view.extra, extra_at + 2, 0);
+            let argc = to_idx(argc_u32);
+            let ret_ty = Ty(at(view.tys, ci, 0));
+            let call_flags = view.flags(ci);
+            let added_blocks = if target.secondary.is_some() { 5 } else { 3 };
+            let merge_blk = u32_of(func.block_starts.len() + added_blocks - 1);
             let loc = at(view.locs, ci, 0);
             let fp_emit = EmitVal::resolve(&val_map, fp_val);
             let vtable_base_emit = find_vtable_load_base(view, ci).map(|(vt_val, _, _, _)| {
@@ -492,116 +496,59 @@ fn devirt_one<A: Allocator + Copy>(
                     == Some(RefKind::Vtable);
                 (ok && vtable_base_emit.is_some()).then_some(vt)
             };
-            let vt1_guard = valid_vtable(target.vtable);
-            let vt2_guard = valid_vtable(target.secondary_vtable);
-            let mut args_emit = blaze_own::LinearGuard::new(
-                with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(argc) },
-                move |v: blaze_own::cap::Vec<EmitVal>| with alloc = wave_alloc { v.free() },
-            );
-            for k in 0..argc {
-                with alloc = wave_alloc { args_emit.push(EmitVal::resolve(&val_map, at(view.extra, extra_at + 3 + k, 0))) };
-            }
+            let start = extra_at + 3;
+            let args = view.extra.get(start..start + argc).ok_or(SimplifyError::Refused {
+                inst: ci, what: "truncated indirect call arguments",
+            })?;
 
-            // Guard 1: prefer `vtable == data_addr(EXPECTED_VTABLE)` when this is a `&dyn Trait` /
-            // `using` vtable-load call with a unique expected vtable (removes vtable load from the
-            // hot critical path!); otherwise guard `fp == func_addr(callee1)`.
-            let (lhs1, expected1) = if let (Some(vt_ref), Some(vt_emit)) = (vt1_guard, vtable_base_emit) {
-                let exp = push(&mut func, Op::DataAddr, Flags::NONE, Ty::PTR, vt_ref.0, loc);
-                (vt_emit, exp)
-            } else {
-                let exp = push(&mut func, Op::FuncAddr, Flags::NONE, Ty::PTR, target.callee.0, loc);
-                (fp_emit, exp)
-            };
-            let cmp_at = u32_of(func.extra.len());
-            func.extra.push(IntCond::Eq.word());
-            push_emit_val(&mut func, lhs1, &mut fixups);
-            func.extra.push(expected1);
-            let is_hot = push(&mut func, Op::Icmp, Flags::NONE, Ty::I1, cmp_at, loc);
-            let br_at = u32_of(func.extra.len());
-            func.extra.push(is_hot);
-            func.extra.push(fast1_blk);
-            func.extra.push(0);
-            func.extra.push(if secondary.is_some() { check2_blk } else { slow_blk });
-            func.extra.push(0);
-            push(&mut func, Op::Br, Flags::EXPECT_TRUE, Ty::NONE, br_at, loc);
-
-            // Fast block 1: direct `Op::Call(callee1, sig, args...)` -> ready for immediate inlining!
-            func.block_starts.push(u32_of(func.ops.len()));
-            func.block_kinds.push(BlockKind::Normal.to_byte());
-            let fast_call_at = u32_of(func.extra.len());
-            func.extra.push(target.callee.0);
-            func.extra.push(sig_id.0);
-            func.extra.push(argc_u32);
-            for &a in args_emit.iter() {
-                push_emit_val(&mut func, a, &mut fixups);
-            }
-            let fast_res = push(&mut func, Op::Call, Flags::NONE, ret_ty, fast_call_at, loc);
-            let fj_at = u32_of(func.extra.len());
-            func.extra.push(merge_blk);
-            if ret_ty != Ty::NONE {
-                func.extra.push(1);
-                func.extra.push(fast_res);
-            } else {
-                func.extra.push(0);
-            }
-            push(&mut func, Op::Jump, Flags::NONE, Ty::NONE, fj_at, loc);
-
-            // Optional bimorphic second target (`dyn Trait` 2-target inline cache)!
-            if let Some((callee2, _)) = secondary {
-                func.block_starts.push(u32_of(func.ops.len()));
-                func.block_kinds.push(BlockKind::Normal.to_byte());
-                let (lhs2, exp2) = if let (Some(vt_ref2), Some(vt_emit)) = (vt2_guard, vtable_base_emit) {
-                    let exp = push(&mut func, Op::DataAddr, Flags::NONE, Ty::PTR, vt_ref2.0, loc);
-                    (vt_emit, exp)
+            // Each miss enters the next guard, or the original indirect call
+            // after the last guard. All successful arms jump over it to merge.
+            let first = (target.callee, target.vtable);
+            let second = target.secondary.map(|(r, _)| (r, target.secondary_vtable));
+            for (callee, hint) in core::iter::once(first).chain(second) {
+                let fast = u32_of(func.block_starts.len());
+                let (lhs, expected) = if let (Some(vt), Some(base)) = (valid_vtable(hint), vtable_base_emit) {
+                    (base, push(&mut func, Op::DataAddr, Flags::NONE, Ty::PTR, vt.0, loc))
                 } else {
-                    let exp = push(&mut func, Op::FuncAddr, Flags::NONE, Ty::PTR, callee2.0, loc);
-                    (fp_emit, exp)
+                    (fp_emit, push(&mut func, Op::FuncAddr, Flags::NONE, Ty::PTR, callee.0, loc))
                 };
-                let cmp2_at = u32_of(func.extra.len());
+                let cmp_at = u32_of(func.extra.len());
                 func.extra.push(IntCond::Eq.word());
-                push_emit_val(&mut func, lhs2, &mut fixups);
-                func.extra.push(exp2);
-                let is_hot2 = push(&mut func, Op::Icmp, Flags::NONE, Ty::I1, cmp2_at, loc);
-                let br2_at = u32_of(func.extra.len());
-                func.extra.push(is_hot2);
-                func.extra.push(fast2_blk);
-                func.extra.push(0);
-                func.extra.push(slow_blk);
-                func.extra.push(0);
-                push(&mut func, Op::Br, Flags::EXPECT_TRUE, Ty::NONE, br2_at, loc);
+                push_emit_val(&mut func, lhs, &mut fixups);
+                func.extra.push(expected);
+                let is_hot = push(&mut func, Op::Icmp, Flags::NONE, Ty::I1, cmp_at, loc);
+                let br_at = u32_of(func.extra.len());
+                func.extra.extend_from_slice(&[is_hot, fast, 0, fast + 1, 0]);
+                push(&mut func, Op::Br, Flags::EXPECT_TRUE, Ty::NONE, br_at, loc);
 
                 func.block_starts.push(u32_of(func.ops.len()));
                 func.block_kinds.push(BlockKind::Normal.to_byte());
-                let fast2_call_at = u32_of(func.extra.len());
-                func.extra.push(callee2.0);
-                func.extra.push(sig_id.0);
-                func.extra.push(argc_u32);
-                for &a in args_emit.iter() {
-                    push_emit_val(&mut func, a, &mut fixups);
+                let call_at = u32_of(func.extra.len());
+                func.extra.extend_from_slice(&[callee.0, sig_id.0, argc_u32]);
+                for &arg in args {
+                    push_emit_val(&mut func, EmitVal::resolve(&val_map, arg), &mut fixups);
                 }
-                let fast2_res = push(&mut func, Op::Call, Flags::NONE, ret_ty, fast2_call_at, loc);
-                let fj2_at = u32_of(func.extra.len());
+                let result = push(&mut func, Op::Call, call_flags, ret_ty, call_at, loc);
+                let jump_at = u32_of(func.extra.len());
                 func.extra.push(merge_blk);
                 if ret_ty != Ty::NONE {
-                    func.extra.push(1);
-                    func.extra.push(fast2_res);
+                    func.extra.extend_from_slice(&[1, result]);
                 } else {
                     func.extra.push(0);
                 }
-                push(&mut func, Op::Jump, Flags::NONE, Ty::NONE, fj2_at, loc);
+                push(&mut func, Op::Jump, Flags::NONE, Ty::NONE, jump_at, loc);
+                func.block_starts.push(u32_of(func.ops.len()));
+                func.block_kinds.push(BlockKind::Normal.to_byte());
             }
 
-            // Slow block: cold `Op::CallIndirect` fallback (automatically sunk out of hot loops!).
-            func.block_starts.push(u32_of(func.ops.len()));
-            func.block_kinds.push(BlockKind::Normal.to_byte());
             let slow_call_at = u32_of(func.extra.len());
             push_emit_val(&mut func, fp_emit, &mut fixups);
             func.extra.push(sig_id.0);
             func.extra.push(argc_u32);
-            for &a in args_emit.iter() {
-                push_emit_val(&mut func, a, &mut fixups);
+            for &arg in args {
+                push_emit_val(&mut func, EmitVal::resolve(&val_map, arg), &mut fixups);
             }
-            let slow_res = push(&mut func, Op::CallIndirect, Flags::COLD, ret_ty, slow_call_at, loc);
+            let slow_res = push(&mut func, Op::CallIndirect, call_flags | Flags::COLD, ret_ty, slow_call_at, loc);
             let sj_at = u32_of(func.extra.len());
             func.extra.push(merge_blk);
             if ret_ty != Ty::NONE {
@@ -612,28 +559,29 @@ fn devirt_one<A: Allocator + Copy>(
             }
             push(&mut func, Op::Jump, Flags::NONE, Ty::NONE, sj_at, loc);
 
-            // Merge block: receives `call` result via block param and runs remaining instructions of `split_b`.
+            // Merge block: receives `call` result via block param and runs the original block tail.
             func.block_starts.push(u32_of(func.ops.len()));
             func.block_kinds.push(BlockKind::Normal.to_byte());
             if ret_ty != Ty::NONE {
                 let merged = push(&mut func, Op::Param, Flags::NONE, ret_ty, 0, loc);
                 set_at(&mut val_map, ci, merged);
             }
-            for inst in (ci + 1)..range.end {
-                let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
-                set_at(&mut val_map, inst, mapped);
-            }
-        } else {
-            for inst in range {
-                let mapped = copy_remapped_with_fixups(&view, inst, &val_map, Some(&blk_map), &mut func, &mut fixups);
-                set_at(&mut val_map, inst, mapped);
-            }
         }
     }
 
     apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand in speculative_devirt")?;
     crate::verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
-    Ok((func, true))
+    Ok(DevirtOutput { func, stats: DevirtStats { sites_devirtualized: total } })
+}
+
+#[inline]
+fn u32_of(v: usize) -> u32 {
+    u32::try_from(v).unwrap_or(u32::MAX)
+}
+
+#[inline]
+fn at<T: Copy>(s: &[T], i: usize, default: T) -> T {
+    s.get(i).copied().unwrap_or(default)
 }
 
 #[cfg(test)]
@@ -641,9 +589,55 @@ mod tests {
     use blaze_own::testing::TestHeap;
     use super::*;
     use crate::{
-        builder::{Builder, Full, Param, Variadic},
+        builder::{Builder, Full, MemAttrs, Param, Variadic},
         func::{Conv, RefKind},
     };
+
+    #[test]
+    fn signature_hash_uses_members_not_local_row_numbers() {
+        let fingerprint = |prefix: bool, last: Ty| {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            if prefix {
+                b.compound(&[Ty::I32, Ty::I32]);
+            }
+            let pair = b.compound(&[Ty::I64, last]);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(pair)], &[]);
+            sig_fingerprint(b.func(), sig).unwrap()
+        };
+        assert_eq!(fingerprint(false, Ty::PTR), fingerprint(true, Ty::PTR));
+        assert_ne!(fingerprint(false, Ty::PTR), fingerprint(false, Ty::I64));
+    }
+
+    #[test]
+    fn aligned_callback_fields_are_not_vtables_and_batch_once_per_site() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::PTR)]);
+        b.set_signature(sig);
+        let a = b.reference(RefKind::Func, 0);
+        let c = b.reference(RefKind::Func, 1);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let obj = b.param(Ty::PTR);
+        let callback = b.load(Ty::PTR, Flags::NONE, obj, 24, MemAttrs::aligned(3));
+        let first = b.call_indirect(Flags::PURE, callback, sig, &[obj]);
+        let second = b.call_indirect(Flags::PURE, callback, sig, &[first]);
+        b.ret(&[second]);
+        let f = b.finish_checked().unwrap();
+        assert_eq!(find_vtable_load_site(f.view(), first.index()), None);
+        let mono = IndirectTarget::monomorphic(first.0, a, sig, 95);
+        let bi = IndirectTarget::bimorphic(second.0, a, 50, c, 45, sig);
+        let out = speculative_devirt(f.view(), &[bi, mono, bi], 80, TestHeap).unwrap();
+        assert_eq!(out.stats.sites_devirtualized, 2);
+        let v = out.func.view();
+        assert_eq!(v.blocks(), 9);
+        assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::Call).count(), 3);
+        assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::CallIndirect).count(), 2);
+        for i in 0..v.len() {
+            if matches!(v.op(i), Op::Call | Op::CallIndirect) {
+                assert!(v.flags(i).contains(Flags::PURE));
+            }
+        }
+    }
 
     #[test]
     fn speculative_devirt_splits_hot_indirect_call_into_guarded_direct_call() {

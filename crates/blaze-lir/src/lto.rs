@@ -274,6 +274,13 @@ struct ModuleBodies<'a, A: Allocator> {
     external: &'a dyn Bodies,
 }
 
+fn lookup_import(imports: &[ImportedRef], reference: RefId) -> Option<&ImportedRef> {
+    match imports.binary_search_by_key(&reference, |r| r.caller_ref) {
+        Ok(pos) => imports.get(pos),
+        Err(_) => None,
+    }
+}
+
 impl<A: Allocator> ModuleBodies<'_, A> {
     fn resolve_origin(&self, mut from: BodyId, mut reference: RefId) -> (BodyId, RefId) {
         for _ in 0..32 {
@@ -286,10 +293,9 @@ impl<A: Allocator> ModuleBodies<'_, A> {
             let Some(body_imports) = self.imports.get(idx) else {
                 break;
             };
-            let Ok(pos) = body_imports.binary_search_by_key(&reference, |r| r.caller_ref) else {
+            let Some(imp) = lookup_import(body_imports, reference) else {
                 break;
             };
-            let imp = body_imports[pos];
             from = imp.source_body;
             reference = imp.source_ref;
         }
@@ -301,28 +307,22 @@ impl<A: Allocator> Bodies for ModuleBodies<'_, A> {
     fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
         let (orig_from, orig_ref) = self.resolve_origin(from, reference);
         if orig_ref == ImportedRef::DIRECT_BODY_REF {
-            if let Some(&idx) = self.id_to_index.get(&orig_from)
-                && let Some(mb) = self.bodies.get(idx)
-            {
-                return Some((orig_from, mb.func.view()));
+            if let Some(body) = self.id_to_index.get(&orig_from).and_then(|&idx| self.bodies.get(idx)) {
+                return Some((orig_from, body.func.view()));
             }
             return self.external.body(orig_from).map(|v| (orig_from, v));
         }
         if let Some((callee_id, ext_view)) = self.external.callee(orig_from, orig_ref) {
-            if let Some(&idx) = self.id_to_index.get(&callee_id)
-                && let Some(mb) = self.bodies.get(idx)
-            {
-                return Some((callee_id, mb.func.view()));
+            if let Some(body) = self.id_to_index.get(&callee_id).and_then(|&idx| self.bodies.get(idx)) {
+                return Some((callee_id, body.func.view()));
             }
             return Some((callee_id, ext_view));
         }
-        if let Some(Target::Func(callee_id)) = self.external.target(orig_from, orig_ref)
-            && let Some(&idx) = self.id_to_index.get(&callee_id)
-            && let Some(mb) = self.bodies.get(idx)
-        {
-            return Some((callee_id, mb.func.view()));
-        }
-        None
+        let Target::Func(callee_id) = self.external.target(orig_from, orig_ref)? else {
+            return None;
+        };
+        let &idx = self.id_to_index.get(&callee_id)?;
+        Some((callee_id, self.bodies.get(idx)?.func.view()))
     }
 
     fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
@@ -796,11 +796,14 @@ impl HeapSymbol {
             other => {
                 let path = other.strip_prefix("_R").or_else(|| other.strip_prefix("__R"))?;
                 let (_, item) = path.rsplit_once("7___rustc")?;
-                match item {
-                    "12___rust_alloc" => Self::RustAlloc,
-                    "14___rust_dealloc" => Self::RustDealloc,
-                    "35___rust_no_alloc_shim_is_unstable_v2" => Self::Shim,
-                    _ => return None,
+                if item == "12___rust_alloc" {
+                    Self::RustAlloc
+                } else if item == "14___rust_dealloc" {
+                    Self::RustDealloc
+                } else if item == "35___rust_no_alloc_shim_is_unstable_v2" {
+                    Self::Shim
+                } else {
+                    return None;
                 }
             }
         };
@@ -878,9 +881,7 @@ pub fn promote_body_heap_to_stack_with_escape<A: Allocator + Copy>(
             if let Some(slot) = roles.get_mut(r) {
                 *slot = role;
             }
-        } else if let Some(mask) = callee_escape_mask(rid)
-            && mask != u64::MAX
-        {
+        } else if let Some(mask) = callee_escape_mask(rid).filter(|&mask| mask != u64::MAX) {
             if let Some(mslot) = masks.get_mut(r) {
                 *mslot = Some(mask);
             }
@@ -1117,9 +1118,7 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
                 simplify_stats.simplify_rounds_skipped_unchanged += 1;
             }
 
-            let tce = if let Some(mb) = module.get(idx)
-                && has_call_or_tailcall(mb.func.view())
-            {
+            let tce = if let Some(mb) = module.get(idx).filter(|mb| has_call_or_tailcall(mb.func.view())) {
                 let overlay = ModuleBodies {
                     bodies: &module,
                     imports: &imports,
@@ -1130,11 +1129,9 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
             } else {
                 None
             };
-            if let Some((tce_func, _)) = tce
-                && module
-                    .get(idx)
-                    .is_some_and(|mb| !views_equal(mb.func.view(), tce_func.view()))
-            {
+            if let Some((tce_func, _)) = tce.filter(|(f, _)| {
+                module.get(idx).is_some_and(|mb| !views_equal(mb.func.view(), f.view()))
+            }) {
                 let (post_tce, skipped) = simplify_body_counted(tce_func.view(), alloc)?;
                 simplify_stats.simplify_body_runs += 1;
                 simplify_stats.simplify_subpasses_skipped += skipped;
@@ -1301,9 +1298,7 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
             } else {
                 None
             };
-            if let Some((tce_func, _)) = tce
-                && !views_equal(cur_view, tce_func.view())
-            {
+            if let Some((tce_func, _)) = tce.filter(|(f, _)| !views_equal(cur_view, f.view())) {
                 let (post_tce, skipped) = simplify_body_counted(tce_func.view(), alloc)?;
                 simplify_stats.simplify_body_runs += 1;
                 simplify_stats.simplify_subpasses_skipped += skipped;
@@ -1360,14 +1355,10 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
                     mb.func = f;
                 }
             }
-            if let Some(read) = item.read
-                && let Some(slot) = reads.get_mut(item.idx)
-            {
+            if let (Some(read), Some(slot)) = (item.read, reads.get_mut(item.idx)) {
                 *slot = read;
             }
-            if let Some(imported_refs) = item.imported_refs
-                && let Some(slot) = imports.get_mut(item.idx)
-            {
+            if let (Some(imported_refs), Some(slot)) = (item.imported_refs, imports.get_mut(item.idx)) {
                 *slot = imported_refs;
             }
         }
@@ -1419,19 +1410,12 @@ impl<A: Allocator> SelfImpModuleBodies<'_, A> {
     fn resolve_origin(&self, mut from: BodyId, mut reference: RefId) -> (BodyId, RefId) {
         for _ in 0..32 {
             let found = if from == self.self_id {
-                self.self_imports
-                    .binary_search_by_key(&reference, |r| r.caller_ref)
-                    .ok()
-                    .and_then(|pos| self.self_imports.get(pos).copied())
+                lookup_import(self.self_imports, reference)
             } else {
                 self.id_to_index
                     .get(&from)
                     .and_then(|&idx| self.imports.get(idx))
-                    .and_then(|imps| {
-                        imps.binary_search_by_key(&reference, |r| r.caller_ref)
-                            .ok()
-                            .and_then(|pos| imps.get(pos).copied())
-                    })
+                    .and_then(|imps| lookup_import(imps, reference))
             };
             let Some(imp) = found else {
                 break;
@@ -1447,9 +1431,7 @@ impl<A: Allocator> Bodies for SelfImpModuleBodies<'_, A> {
     fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
         let (orig_from, orig_ref) = self.resolve_origin(from, reference);
         let (callee_id, ext_view) = self.external.callee(orig_from, orig_ref)?;
-        if let Some(&idx) = self.id_to_index.get(&callee_id)
-            && let Some(mb) = self.bodies.get(idx)
-        {
+        if let Some(mb) = self.id_to_index.get(&callee_id).and_then(|&idx| self.bodies.get(idx)) {
             return Some((callee_id, mb.func.view()));
         }
         Some((callee_id, ext_view))
@@ -1512,9 +1494,7 @@ impl<A: Allocator> DagReadyHeap<A> {
         self.entries.push((priority, id));
         while idx > 0 {
             let parent = (idx - 1) / 2;
-            if let (Some(&cur), Some(&par)) = (self.entries.get(idx), self.entries.get(parent))
-                && Self::higher(cur, par)
-            {
+            if Self::higher(self.entries[idx], self.entries[parent]) {
                 self.entries.swap(idx, parent);
                 idx = parent;
             } else {
@@ -1542,15 +1522,10 @@ impl<A: Allocator> DagReadyHeap<A> {
             }
             let right = left.saturating_add(1);
             let mut best = left;
-            if right < new_len
-                && let (Some(&l), Some(&r)) = (self.entries.get(left), self.entries.get(right))
-                && Self::higher(r, l)
-            {
+            if right < new_len && Self::higher(self.entries[right], self.entries[left]) {
                 best = right;
             }
-            if let (Some(&cur), Some(&child)) = (self.entries.get(idx), self.entries.get(best))
-                && Self::higher(child, cur)
-            {
+            if Self::higher(self.entries[best], self.entries[idx]) {
                 self.entries.swap(idx, best);
                 idx = best;
             } else {
@@ -1630,9 +1605,7 @@ where
         if let Some(deps) = dependents.get(start..end) {
             for &v_u32 in deps {
                 let v = to_idx(v_u32);
-                if let Some(rem) = remaining.get_mut(v)
-                    && *rem > 0
-                {
+                if let Some(rem) = remaining.get_mut(v).filter(|rem| **rem > 0) {
                     *rem -= 1;
                     if *rem == 0 {
                         let prio = priorities.get(v).copied().unwrap_or(0);
@@ -1788,29 +1761,19 @@ impl ParDagBodies<'_> {
         }
         match self.completed.get(idx) {
             Some(Ok(Some(res))) => Some(res),
-            _ => None,
+            Some(Ok(None)) | Some(Err(_)) | None => None,
         }
     }
 
     fn resolve_origin(&self, mut from: BodyId, mut reference: RefId) -> (BodyId, RefId) {
         for _ in 0..32 {
-            let found = if from == self.self_id
-                && let Some(self_imps) = self.self_imports
-            {
-                self_imps
-                    .binary_search_by_key(&reference, |r| r.caller_ref)
-                    .ok()
-                    .and_then(|pos| self_imps.get(pos).copied())
+            let found = if let Some(self_imps) = self.self_imports.filter(|_| from == self.self_id) {
+                lookup_import(self_imps, reference)
             } else {
                 self.id_to_index
                     .get(&from)
                     .and_then(|&idx| self.completed_node(idx))
-                    .and_then(|res| {
-                        res.imported_refs
-                            .binary_search_by_key(&reference, |r| r.caller_ref)
-                            .ok()
-                            .and_then(|pos| res.imported_refs.get(pos).copied())
-                    })
+                    .and_then(|res| lookup_import(&res.imported_refs, reference))
             };
             let Some(imp) = found else {
                 break;
@@ -1827,9 +1790,7 @@ impl Bodies for ParDagBodies<'_> {
         let (orig_from, orig_ref) = self.resolve_origin(from, reference);
         let (callee_id, ext_view) = self.external.callee(orig_from, orig_ref)?;
         if let Some(&idx) = self.id_to_index.get(&callee_id) {
-            if let Some(done) = self.completed_node(idx)
-                && let Some(ref f) = done.func
-            {
+            if let Some(f) = self.completed_node(idx).and_then(|done| done.func.as_ref()) {
                 return Some((callee_id, f.view()));
             }
             if let Some(mb) = self.base_bodies.get(idx) {
@@ -1850,9 +1811,7 @@ impl Bodies for ParDagBodies<'_> {
 
     fn body(&self, id: BodyId) -> Option<View<'_>> {
         if let Some(&idx) = self.id_to_index.get(&id) {
-            if let Some(done) = self.completed_node(idx)
-                && let Some(ref f) = done.func
-            {
+            if let Some(f) = self.completed_node(idx).and_then(|done| done.func.as_ref()) {
                 return Some(f.view());
             }
             return self.base_bodies.get(idx).map(|b| b.func.view());
@@ -1879,10 +1838,10 @@ impl SummaryLookup for ParDagSummaries<'_> {
     #[inline]
     fn get_summary(&self, id: BodyId) -> Option<FnSummary> {
         let &idx = self.id_to_index.get(&id)?;
-        if self.node_scc.get(idx).copied() != Some(self.my_scc)
-            && let Some(Ok(Some(done))) = self.completed.get(idx)
-        {
-            return Some(done.summary);
+        if self.node_scc.get(idx).copied() != Some(self.my_scc) {
+            if let Some(Ok(Some(done))) = self.completed.get(idx) {
+                return Some(done.summary);
+            }
         }
         self.phase1_summaries.get(idx).copied()
     }
@@ -2010,9 +1969,7 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
         simplify_stats.simplify_subpasses_skipped += skipped;
         prev_summaries.push(prev);
         phase1_summaries.push(post);
-        if let Some(f) = simplified
-            && let Some(mb) = module.get_mut(idx)
-        {
+        if let (Some(f), Some(mb)) = (simplified, module.get_mut(idx)) {
             mb.func = f;
         }
     }
@@ -2062,9 +2019,9 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
             if let Some(callees) = adj.get(start..end) {
                 for &callee in callees {
                     let cs = node_scc.get(to_idx(callee)).copied().map_or(scc_idx, to_idx);
-                    if cs != scc_idx
-                        && let Some(mark) = seen_callee_scc.get_mut(cs)
-                        && *mark != scc_u32
+                    if let Some(mark) = seen_callee_scc
+                        .get_mut(cs)
+                        .filter(|mark| cs != scc_idx && **mark != scc_u32)
                     {
                         *mark = scc_u32;
                         let dep = scc_exit.get(cs).copied().unwrap_or(0);
@@ -2295,10 +2252,8 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
                     id_to_index: id_to_index_ref,
                     external,
                 };
-                if let Some((tce_func, _)) =
-                    eliminate_self_tail_calls_if_any(cur_view, body_id, &tce_overlay, scratch)?
-                    && !views_equal(cur_view, tce_func.view())
-                {
+                let tce = eliminate_self_tail_calls_if_any(cur_view, body_id, &tce_overlay, scratch)?;
+                if let Some((tce_func, _)) = tce.filter(|(f, _)| !views_equal(cur_view, f.view())) {
                     let (post_tce, skipped) = simplify_body_counted(tce_func.view(), scratch)?;
                     node_stats.simplify_body_runs += 1;
                     node_stats.simplify_subpasses_skipped += skipped;
@@ -2311,9 +2266,7 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
                 node_stats.simplify_rounds_skipped_unchanged += 1;
             }
 
-            let (func_out, mut final_summary) = if changed
-                && let Some(ref f) = cur_scratch
-            {
+            let (func_out, mut final_summary) = if let Some(f) = cur_scratch.as_ref().filter(|_| changed) {
                 let sum = FnSummary::compute(f.view(), &scratch);
                 (Some(f.view().to_func_in(alloc)), sum)
             } else {
@@ -2340,13 +2293,7 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
                     |ref_id| {
                         let (callee_id, _) = esc_overlay.callee(body_id, ref_id)?;
                         let &c_idx = id_to_index_ref.get(&callee_id)?;
-                        if node_scc_ref.get(c_idx).copied() == Some(my_scc) {
-                            return None;
-                        }
-                        match completed.get(c_idx) {
-                            Some(Ok(Some(done))) => Some(done.summary.escape_mask),
-                            _ => None,
-                        }
+                        esc_overlay.completed_node(c_idx).map(|done| done.summary.escape_mask)
                     },
                     scratch,
                 );
@@ -2465,7 +2412,7 @@ pub trait IndirectProfiles {
 }
 
 /// Empty indirect-call profile provider (disables PGO speculative devirtualization while still
-/// permitting closed-world CHA).
+/// permitting guarded CHA).
 pub struct NoIndirectProfiles;
 impl IndirectProfiles for NoIndirectProfiles {}
 
@@ -2522,11 +2469,11 @@ fn stamp_pure_call_flags<A: Allocator>(
         let Some((_, callee_view)) = bodies.callee(body_id, RefId(ref_word)) else {
             continue;
         };
-        if FnAttrs(callee_view.head.attrs).is_pure()
-            && let Some(fl) = func.flags.get_mut(inst)
-        {
-            *fl = cur_flags.union(Flags::PURE).0;
-            stamped = stamped.saturating_add(1);
+        if FnAttrs(callee_view.head.attrs).is_pure() {
+            if let Some(fl) = func.flags.get_mut(inst) {
+                *fl = cur_flags.union(Flags::PURE).0;
+                stamped = stamped.saturating_add(1);
+            }
         }
     }
     stamped
@@ -2673,7 +2620,7 @@ fn opt_optimize_body<A: Allocator + Copy>(
     if has_loops && opts.auto_vectorize {
         cur = tail_duplicate_dispatch(cur.view(), alloc)?.func;
     }
-    if has_loops && let Some(sopts) = opts.superopt {
+    if let Some(sopts) = opts.superopt.filter(|_| has_loops) {
         if let Ok(sout) = superopt_a64(cur.view(), sopts, |_| true, alloc) {
             cur = sout.func;
         }
@@ -2728,7 +2675,7 @@ pub fn specialize_body_const_param<A: Allocator + Copy>(
 ) -> Result<Func<A>, SimplifyError> {
     use crate::{
         Block, Flags, Ty,
-        op::{Field, Layout},
+        simplify::dce::{apply_val_fixups, copy_remapped_with_fixups},
         verify,
     };
 
@@ -2758,6 +2705,8 @@ pub fn specialize_body_const_param<A: Allocator + Copy>(
     func.block_kinds.clear();
 
     let mut val_map: OwnVec<u32, A> = OwnVec::from_elem_in(crate::func::NONE, len, alloc);
+    // Block order need not be dominance order. Resolve forward uses after the copy.
+    let mut fixups = OwnVec::new_in(alloc);
     for b in 0..callee.blocks() {
         func.block_starts.push(u32_of(func.ops.len()));
         func.block_kinds.push(at(callee.block_kinds, b, 0));
@@ -2805,102 +2754,12 @@ pub fn specialize_body_const_param<A: Allocator + Copy>(
         }
 
         for inst in params_end..range.end {
-            let op = callee.op(inst);
-            let data = match op.info().layout {
-                Layout::None => 0,
-                Layout::Data(Field::Value) => at(&val_map, to_idx(at(callee.data, inst, 0)), crate::func::NONE),
-                Layout::Data(_) => at(callee.data, inst, 0),
-                Layout::Extra(fields) => {
-                    let src = to_idx(at(callee.data, inst, 0));
-                    let dst = u32_of(func.extra.len());
-                    let mut p = src;
-                    for &f in fields {
-                        match f {
-                            Field::Value => {
-                                func.extra.push(at(&val_map, to_idx(at(callee.extra, p, 0)), crate::func::NONE));
-                                p += 1;
-                            }
-                            Field::Values => {
-                                let n_u32 = at(callee.extra, p, 0);
-                                let n = to_idx(n_u32);
-                                func.extra.push(n_u32);
-                                p += 1;
-                                for k in 0..n {
-                                    func.extra.push(at(&val_map, to_idx(at(callee.extra, p + k, 0)), crate::func::NONE));
-                                }
-                                p += n;
-                            }
-                            Field::Target => {
-                                func.extra.push(at(callee.extra, p, 0));
-                                let n_u32 = at(callee.extra, p + 1, 0);
-                                let n = to_idx(n_u32);
-                                func.extra.push(n_u32);
-                                p += 2;
-                                for k in 0..n {
-                                    func.extra.push(at(&val_map, to_idx(at(callee.extra, p + k, 0)), crate::func::NONE));
-                                }
-                                p += n;
-                            }
-                            Field::Cases => {
-                                let n_u32 = at(callee.extra, p, 0);
-                                let n = to_idx(n_u32);
-                                func.extra.push(n_u32);
-                                p += 1;
-                                let scrutinee = at(callee.extra, src, 0);
-                                let w = to_idx(Ty(at(callee.tys, to_idx(scrutinee), 0)).const_words());
-                                for _ in 0..n {
-                                    for k in 0..w {
-                                        func.extra.push(at(callee.extra, p + k, 0));
-                                    }
-                                    p += w;
-                                    func.extra.push(at(callee.extra, p, 0));
-                                    let an_u32 = at(callee.extra, p + 1, 0);
-                                    let an = to_idx(an_u32);
-                                    func.extra.push(an_u32);
-                                    p += 2;
-                                    for k in 0..an {
-                                        func.extra.push(at(&val_map, to_idx(at(callee.extra, p + k, 0)), crate::func::NONE));
-                                    }
-                                    p += an;
-                                }
-                            }
-                            Field::Mask | Field::Blocks => {
-                                let n_u32 = at(callee.extra, p, 0);
-                                let n = to_idx(n_u32);
-                                func.extra.push(n_u32);
-                                p += 1;
-                                for k in 0..n {
-                                    func.extra.push(at(callee.extra, p + k, 0));
-                                }
-                                p += n;
-                            }
-                            Field::Const => {
-                                let w = to_idx(Ty(at(callee.tys, inst, 0)).const_words());
-                                for k in 0..w {
-                                    func.extra.push(at(callee.extra, p + k, 0));
-                                }
-                                p += w;
-                            }
-                            _ => {
-                                func.extra.push(at(callee.extra, p, 0));
-                                p += 1;
-                            }
-                        }
-                    }
-                    dst
-                }
-            };
-            let idx = u32_of(func.ops.len());
-            func.ops.push(at(callee.ops, inst, 0));
-            func.flags.push(at(callee.flags, inst, 0));
-            func.tys.push(at(callee.tys, inst, 0));
-            func.data.push(data);
-            func.attrs.push(at(callee.attrs, inst, 0));
-            func.locs.push(at(callee.locs, inst, 0));
+            let idx = copy_remapped_with_fixups(&callee, inst, &val_map, None, &mut func, &mut fixups);
             set_at(&mut val_map, inst, idx);
         }
     }
 
+    apply_val_fixups(&mut func, &val_map, &fixups, "unmapped value in constant specialization")?;
     verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     opt_optimize_body(func.view(), opts, alloc)
 }
@@ -2951,94 +2810,6 @@ fn is_tail_trailing_allowed(view: &View<'_>, inst: usize) -> bool {
     crate::simplify::dce::removable(op) || matches!(op, Op::FromExposed | Op::TlsAddr | Op::Swizzle)
 }
 
-/// Returns `true` if any value operand of `inst` is tainted in `taint`.
-fn any_value_operand_tainted(view: &View<'_>, inst: usize, taint: &[bool]) -> bool {
-    use crate::{
-        Ty,
-        op::{Field, Layout},
-    };
-
-    let op = view.op(inst);
-    match op.info().layout {
-        Layout::None => false,
-        Layout::Data(Field::Value) => at(taint, to_idx(at(view.data, inst, 0)), false),
-        Layout::Data(_) => false,
-        Layout::Extra(fields) => {
-            let src = to_idx(at(view.data, inst, 0));
-            let mut p = src;
-            for &f in fields {
-                match f {
-                    Field::Value => {
-                        if at(taint, to_idx(at(view.extra, p, 0)), false) {
-                            return true;
-                        }
-                        p += 1;
-                    }
-                    Field::Values => {
-                        let n = to_idx(at(view.extra, p, 0));
-                        p += 1;
-                        for k in 0..n {
-                            if at(taint, to_idx(at(view.extra, p + k, 0)), false) {
-                                return true;
-                            }
-                        }
-                        p += n;
-                    }
-                    Field::Target => {
-                        let n = to_idx(at(view.extra, p + 1, 0));
-                        p += 2;
-                        for k in 0..n {
-                            if at(taint, to_idx(at(view.extra, p + k, 0)), false) {
-                                return true;
-                            }
-                        }
-                        p += n;
-                    }
-                    Field::Cases => {
-                        let n = to_idx(at(view.extra, p, 0));
-                        p += 1;
-                        let scrutinee = at(view.extra, src, 0);
-                        let w = to_idx(Ty(at(view.tys, to_idx(scrutinee), 0)).const_words());
-                        for _ in 0..n {
-                            p += w;
-                            let an = to_idx(at(view.extra, p + 1, 0));
-                            p += 2;
-                            for k in 0..an {
-                                if at(taint, to_idx(at(view.extra, p + k, 0)), false) {
-                                    return true;
-                                }
-                            }
-                            p += an;
-                        }
-                    }
-                    Field::Mask | Field::Blocks => {
-                        let n = to_idx(at(view.extra, p, 0));
-                        p += 1 + n;
-                    }
-                    Field::Const => {
-                        let w = to_idx(Ty(at(view.tys, inst, 0)).const_words());
-                        p += w;
-                    }
-                    Field::Imm
-                    | Field::Offset
-                    | Field::IntCond
-                    | Field::FloatCond
-                    | Field::Rmw
-                    | Field::Ref
-                    | Field::Sig
-                    | Field::Slot
-                    | Field::Intrinsic
-                    | Field::Asm
-                    | Field::Block => {
-                        p += 1;
-                    }
-                }
-            }
-            false
-        }
-    }
-}
-
 /// Sound escape check for local `StackSlot`s: returns `true` if any `Op::SlotAddr` (or pointer
 /// derived from it through `PtrAdd`/`PtrWithAddr`/`Freeze`/`Select`/block-param edges) could
 /// escape into memory, a callee, a return value, an address cast, or an entry parameter.
@@ -3048,7 +2819,10 @@ fn any_value_operand_tainted(view: &View<'_>, inst: usize, taint: &[bool]) -> bo
 /// `StackSlot` in `Op::Memmove`) do NOT escape and remain 100% sound to reuse across loop
 /// iterations after tail-call elimination.
 fn any_slot_escapes<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> bool {
-    use crate::Block;
+    use crate::{
+        Block,
+        op::{MemoryRole, PtrDerivation},
+    };
 
     if view.slots.is_empty() {
         return false;
@@ -3070,90 +2844,39 @@ fn any_slot_escapes<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> bool {
     for _ in 0..=len {
         let mut changed = false;
         for inst in 0..len {
-            match view.op(inst) {
-                Op::PtrAdd | Op::PtrWithAddr => {
-                    let mut o = view.operands(inst);
-                    let base = o.value().index();
-                    if at(&taint, base, false) && !at(&taint, inst, false) {
-                        set_at(&mut taint, inst, true);
-                        changed = true;
+            let op = view.op(inst);
+            let derived = match op.pointer_derivation() {
+                PtrDerivation::OffsetAdd | PtrDerivation::WithAddr => {
+                    at(&taint, view.operands(inst).value().index(), false)
+                }
+                PtrDerivation::Identity => op == Op::Freeze && at(&taint, to_idx(view.data[inst]), false),
+                PtrDerivation::None | PtrDerivation::Root => {
+                    if op == Op::Select {
+                        let mut o = view.operands(inst);
+                        let _cond = o.value();
+                        let a = o.value().index();
+                        let b = o.value().index();
+                        at(&taint, a, false) || at(&taint, b, false)
+                    } else {
+                        false
                     }
                 }
-                Op::Freeze => {
-                    let v = to_idx(at(view.data, inst, 0));
-                    if at(&taint, v, false) && !at(&taint, inst, false) {
-                        set_at(&mut taint, inst, true);
-                        changed = true;
-                    }
-                }
-                Op::Select => {
-                    let mut o = view.operands(inst);
-                    let _cond = o.value();
-                    let a = o.value().index();
-                    let b = o.value().index();
-                    if (at(&taint, a, false) || at(&taint, b, false)) && !at(&taint, inst, false) {
-                        set_at(&mut taint, inst, true);
-                        changed = true;
-                    }
-                }
-                Op::Jump => {
-                    let mut o = view.operands(inst);
-                    let target = o.target();
+            };
+            if derived && !taint[inst] {
+                taint[inst] = true;
+                changed = true;
+            }
+
+            if op.is_terminator() {
+                view.each_plain_target(inst, |target| {
                     let params = view.params(target.block);
-                    for (k, arg) in target.args.iter().enumerate() {
-                        if at(&taint, arg.index(), false) {
-                            let p_inst = params.start + k;
-                            if !at(&taint, p_inst, false) {
-                                set_at(&mut taint, p_inst, true);
-                                changed = true;
-                            }
+                    for (p, arg) in params.zip(target.args.iter()) {
+                        if at(&taint, arg.index(), false) && !taint[p] {
+                            taint[p] = true;
+                            changed = true;
                         }
                     }
-                }
-                Op::Br => {
-                    let mut o = view.operands(inst);
-                    let _cond = o.value();
-                    for target in [o.target(), o.target()] {
-                        let params = view.params(target.block);
-                        for (k, arg) in target.args.iter().enumerate() {
-                            if at(&taint, arg.index(), false) {
-                                let p_inst = params.start + k;
-                                if !at(&taint, p_inst, false) {
-                                    set_at(&mut taint, p_inst, true);
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                Op::Switch => {
-                    let mut o = view.operands(inst);
-                    let scrut = o.value();
-                    let def = o.target();
-                    let def_params = view.params(def.block);
-                    for (k, arg) in def.args.iter().enumerate() {
-                        if at(&taint, arg.index(), false) {
-                            let p_inst = def_params.start + k;
-                            if !at(&taint, p_inst, false) {
-                                set_at(&mut taint, p_inst, true);
-                                changed = true;
-                            }
-                        }
-                    }
-                    for (_, target) in o.cases(scrut) {
-                        let params = view.params(target.block);
-                        for (k, arg) in target.args.iter().enumerate() {
-                            if at(&taint, arg.index(), false) {
-                                let p_inst = params.start + k;
-                                if !at(&taint, p_inst, false) {
-                                    set_at(&mut taint, p_inst, true);
-                                    changed = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
+                });
             }
         }
         if !changed {
@@ -3170,31 +2893,18 @@ fn any_slot_escapes<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> bool {
 
     // Phase 2: verify every use of every slot-derived value is strictly a non-escaping address use.
     for inst in 0..len {
-        match view.op(inst) {
-            Op::Param
-            | Op::SlotAddr
-            | Op::PtrAdd
-            | Op::PtrWithAddr
-            | Op::Freeze
-            | Op::Select
-            | Op::Jump
-            | Op::Br
-            | Op::Switch
-            | Op::Load
-            | Op::AtomicLoad
-            | Op::Memcpy
-            | Op::Memmove
-            | Op::Memset
-            | Op::Memcmp
-            | Op::Icmp => {}
-            Op::Store | Op::AtomicStore => {
+        let op = view.op(inst);
+        match op.memory_role() {
+            MemoryRole::Load | MemoryRole::AtomicLoad | MemoryRole::Memcpy
+            | MemoryRole::Memmove | MemoryRole::Memset | MemoryRole::Memcmp => {}
+            MemoryRole::Store | MemoryRole::AtomicStore | MemoryRole::MaskedStore => {
                 let mut o = view.operands(inst);
                 let val = o.value();
                 if at(&taint, val.index(), false) {
                     return true;
                 }
             }
-            Op::AtomicRmw => {
+            MemoryRole::AtomicRmw => {
                 let mut o = view.operands(inst);
                 let _rmw = o.rmw();
                 let _ptr = o.value();
@@ -3203,7 +2913,7 @@ fn any_slot_escapes<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> bool {
                     return true;
                 }
             }
-            Op::Cmpxchg => {
+            MemoryRole::Cmpxchg => {
                 let mut o = view.operands(inst);
                 let _ptr = o.value();
                 let exp = o.value();
@@ -3212,7 +2922,7 @@ fn any_slot_escapes<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> bool {
                     return true;
                 }
             }
-            Op::MaskedLoad => {
+            MemoryRole::MaskedLoad => {
                 let mut o = view.operands(inst);
                 let _ptr = o.value();
                 let _mask = o.value();
@@ -3221,16 +2931,19 @@ fn any_slot_escapes<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> bool {
                     return true;
                 }
             }
-            Op::MaskedStore => {
-                let mut o = view.operands(inst);
-                let val = o.value();
-                if at(&taint, val.index(), false) {
-                    return true;
-                }
-            }
-            _ => {
-                if any_value_operand_tainted(view, inst, &taint) {
-                    return true;
+            MemoryRole::None | MemoryRole::Gather | MemoryRole::Scatter | MemoryRole::Fence
+            | MemoryRole::GpuBarrier | MemoryRole::SlotLifetime | MemoryRole::FrameAlloc
+            | MemoryRole::CallOrOpaque => {
+                if !matches!(
+                    op,
+                    Op::Param | Op::SlotAddr | Op::PtrAdd | Op::PtrWithAddr | Op::Freeze
+                        | Op::Select | Op::Jump | Op::Br | Op::Switch | Op::Icmp
+                ) {
+                    let mut escapes = false;
+                    view.each_value(inst, |v| escapes |= at(&taint, to_idx(v), false));
+                    if escapes {
+                        return true;
+                    }
                 }
             }
         }
@@ -3336,7 +3049,11 @@ fn emit_remapped_inst<A: Allocator>(
             mapped
         }
         Layout::Data(Field::Block) => at(view.data, inst, 0).wrapping_add(blk_shift),
-        Layout::Data(_) => at(view.data, inst, 0),
+        Layout::Data(
+            Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
+            | Field::Ref | Field::Sig | Field::Slot | Field::Intrinsic | Field::Asm
+            | Field::Target | Field::Values | Field::Blocks | Field::Mask | Field::Const | Field::Cases,
+        ) => at(view.data, inst, 0),
         Layout::Extra(fields) => {
             let src = to_idx(at(view.data, inst, 0));
             let dst = u32_of(func.extra.len());
@@ -3538,16 +3255,14 @@ fn eliminate_self_tail_calls_if_any<A: Allocator + Copy>(
     // Refuse coroutines and frame-introspection ops; also collect slots closed by `SlotDead`.
     let mut has_slot_dead: OwnVec<bool, A> = OwnVec::from_elem_in(false, view.slots.len(), alloc);
     for inst in 0..len {
-        match view.op(inst) {
-            Op::Suspend
-            | Op::FrameAddress
-            | Op::ReturnAddress
-            | Op::StackPointer
-            | Op::DynAlloca
-            | Op::StackSave
-            | Op::StackRestore => return Ok(None),
-            Op::SlotDead => set_at(&mut has_slot_dead, to_idx(at(view.data, inst, 0)), true),
-            _ => {}
+        let op = view.op(inst);
+        if op.memory_role() == crate::op::MemoryRole::FrameAlloc
+            || matches!(op, Op::Suspend | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::StackSave)
+        {
+            return Ok(None);
+        }
+        if op == Op::SlotDead {
+            set_at(&mut has_slot_dead, to_idx(at(view.data, inst, 0)), true);
         }
     }
 
@@ -3742,12 +3457,7 @@ impl<A: Allocator> OptimizedBodies<'_, A> {
             let Some(ob) = self.bodies.get(idx) else {
                 break;
             };
-            let Some(imp) = ob
-                .imported_refs
-                .binary_search_by_key(&reference, |r| r.caller_ref)
-                .ok()
-                .and_then(|pos| ob.imported_refs.get(pos))
-            else {
+            let Some(imp) = lookup_import(&ob.imported_refs, reference) else {
                 break;
             };
             from = imp.source_body;
@@ -3761,28 +3471,22 @@ impl<A: Allocator> Bodies for OptimizedBodies<'_, A> {
     fn callee(&self, from: BodyId, reference: RefId) -> Option<(BodyId, View<'_>)> {
         let (orig_from, orig_ref) = self.resolve_origin(from, reference);
         if orig_ref == ImportedRef::DIRECT_BODY_REF {
-            if let Some(&idx) = self.id_to_index.get(&orig_from)
-                && let Some(ob) = self.bodies.get(idx)
-            {
-                return Some((orig_from, ob.func.view()));
+            if let Some(body) = self.id_to_index.get(&orig_from).and_then(|&idx| self.bodies.get(idx)) {
+                return Some((orig_from, body.func.view()));
             }
             return self.external.body(orig_from).map(|v| (orig_from, v));
         }
         if let Some((callee_id, ext_view)) = self.external.callee(orig_from, orig_ref) {
-            if let Some(&idx) = self.id_to_index.get(&callee_id)
-                && let Some(ob) = self.bodies.get(idx)
-            {
-                return Some((callee_id, ob.func.view()));
+            if let Some(body) = self.id_to_index.get(&callee_id).and_then(|&idx| self.bodies.get(idx)) {
+                return Some((callee_id, body.func.view()));
             }
             return Some((callee_id, ext_view));
         }
-        if let Some(Target::Func(callee_id)) = self.external.target(orig_from, orig_ref)
-            && let Some(&idx) = self.id_to_index.get(&callee_id)
-            && let Some(ob) = self.bodies.get(idx)
-        {
-            return Some((callee_id, ob.func.view()));
-        }
-        None
+        let Target::Func(callee_id) = self.external.target(orig_from, orig_ref)? else {
+            return None;
+        };
+        let &idx = self.id_to_index.get(&callee_id)?;
+        Some((callee_id, self.bodies.get(idx)?.func.view()))
     }
 
     fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
@@ -3819,10 +3523,9 @@ struct ChaBodiesOverlay<'a, A: Allocator> {
 
 impl<A: Allocator> ChaBodiesOverlay<'_, A> {
     fn resolve(&self, from: BodyId, reference: RefId) -> (BodyId, RefId) {
-        if let Some(&idx) = self.id_to_index.get(&from)
-            && let Some(list) = self.cha_imports.get(idx)
-            && let Ok(pos) = list.binary_search_by_key(&reference, |r| r.caller_ref)
-            && let Some(imp) = list.get(pos)
+        if let Some(imp) = self.id_to_index.get(&from)
+            .and_then(|&idx| self.cha_imports.get(idx))
+            .and_then(|list| lookup_import(list, reference))
         {
             return (imp.source_body, imp.source_ref);
         }
@@ -3900,9 +3603,7 @@ fn ensure_cha_callee_ref<A: Allocator>(
         if external.target(caller_id, rid) == Some(Target::Func(entry.callee_id)) {
             return Some(rid);
         }
-        if let Ok(pos) = cha_imports.binary_search_by_key(&rid, |r| r.caller_ref)
-            && let Some(imp) = cha_imports.get(pos)
-        {
+        if let Some(imp) = lookup_import(cha_imports, rid) {
             let target = if imp.source_ref == ImportedRef::DIRECT_BODY_REF {
                 Some(Target::Func(imp.source_body))
             } else {
@@ -3952,11 +3653,10 @@ fn ensure_cha_vtable_ref<A: Allocator>(
         if external.target(caller_id, rid) == Some(Target::Datum(vt.vtable_id)) {
             return Some(rid);
         }
-        if let Ok(pos) = cha_imports.binary_search_by_key(&rid, |r| r.caller_ref)
-            && let Some(imp) = cha_imports.get(pos)
-            && external.target(imp.source_body, imp.source_ref) == Some(Target::Datum(vt.vtable_id))
-        {
-            return Some(rid);
+        if let Some(imp) = lookup_import(cha_imports, rid) {
+            if external.target(imp.source_body, imp.source_ref) == Some(Target::Datum(vt.vtable_id)) {
+                return Some(rid);
+            }
         }
     }
 
@@ -4039,9 +3739,7 @@ fn cha_entry_for_callee(
 ///
 /// 1. Direct (`Op::Call`, zero guard) when:
 ///    - `fp` is directly `Op::FuncAddr`,
-///    - `fp` is loaded from a concrete `Op::DataAddr(RefKind::Vtable)` whose datum resolves the slot,
-///    - or the module is provably closed-world and a `&dyn Trait` / `using` vtable slot (or fn-ptr
-///      signature) has **exactly 1** concrete reachable implementer!
+///    - or `fp` is loaded from a concrete `Op::DataAddr(RefKind::Vtable)` whose datum resolves the slot.
 /// 2. Profile-Guided PIC (`speculative_devirt`) from `IndirectProfiles::targets` and persisted
 ///    `BPG1` [`IndirectSiteEntry`] records (`>= 90%` dominant monomorphic or top-2 bimorphic),
 ///    preferring fast `if vtable == EXPECTED_VTABLE { direct_call(); } else { indirect_call(); }`
@@ -4079,176 +3777,93 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
 
     let mut impls: OwnVec<ChaImplEntry, A> = OwnVec::new_in(alloc);
     let mut vtable_slots: OwnVec<VtableSlotEntry, A> = OwnVec::new_in(alloc);
-    let mut internally_reached: OwnVec<bool, A> = OwnVec::from_elem_in(false, n, alloc);
-    let mut module_is_closed = true;
     let mut any_indirect_call = false;
+    let signature = |cid: BodyId| {
+        let &idx = id_to_index.get(&cid)?;
+        body_sig_fps.get(idx).copied().flatten()
+    };
 
     for mb in module.iter() {
         let view = mb.func.view();
         for (ref_idx, r) in view.refs.iter().enumerate() {
+            let is_vtable = match RefKind::from_word(r.kind) {
+                Some(RefKind::Vtable) => true,
+                Some(RefKind::Static) => false,
+                Some(RefKind::Func | RefKind::Tls | RefKind::Data) | None => continue,
+            };
             let Ok(ref_idx_u32) = u32::try_from(ref_idx) else {
-                module_is_closed = false;
                 continue;
             };
             let rid = RefId(ref_idx_u32);
-            match RefKind::from_word(r.kind) {
-                Some(RefKind::Vtable) => {
-                    if let Some(Target::Datum(vtable_id)) = external.target(mb.id, rid)
-                        && let Some(datum) = external.datum(vtable_id)
-                        && !datum.writable
-                    {
-                        for reloc in datum.relocs {
-                            let Ok(slot_off) = i32::try_from(reloc.offset) else {
-                                module_is_closed = false;
-                                continue;
-                            };
-                            if reloc.addend == 0
-                                && let Target::Func(cid) = reloc.target
-                            {
-                                if let Some(&cidx) = id_to_index.get(&cid)
-                                    && let Some(Some(fp)) = body_sig_fps.get(cidx).copied()
-                                {
-                                    if let Some(slot) = internally_reached.get_mut(cidx) {
-                                        *slot = true;
-                                    }
-                                    vtable_slots.push(VtableSlotEntry {
-                                        vtable_id,
-                                        vtable_source_body: mb.id,
-                                        vtable_source_ref: rid,
-                                        vtable_ref_kind: r.kind,
-                                        slot_offset: slot_off,
-                                        sig_fp: fp,
-                                        callee_id: cid,
-                                    });
-                                    impls.push(ChaImplEntry {
-                                        sig_fp: fp,
-                                        callee_id: cid,
-                                        source_body: cid,
-                                        source_ref: ImportedRef::DIRECT_BODY_REF,
-                                        ref_kind: RefKind::Func as u32,
-                                    });
-                                } else if slot_off >= 24 {
-                                    // Unresolved method slot (`>= 24`) means an out-of-module impl
-                                    // is reachable through this vtable (`offset 0` is `drop_in_place`).
-                                    module_is_closed = false;
-                                }
-                            } else if slot_off >= 24 {
-                                module_is_closed = false;
-                            }
-                        }
-                    } else {
-                        module_is_closed = false;
+            let Some(Target::Datum(id)) = external.target(mb.id, rid) else {
+                continue;
+            };
+            let Some(datum) = external.datum(id).filter(|d| !d.writable) else {
+                continue;
+            };
+            for reloc in datum.relocs {
+                let Target::Func(cid) = reloc.target else {
+                    continue;
+                };
+                let Some(fp) = signature(cid) else {
+                    continue;
+                };
+                if is_vtable {
+                    if reloc.addend != 0 {
+                        continue;
                     }
+                    let Ok(slot_offset) = i32::try_from(reloc.offset) else {
+                        continue;
+                    };
+                    vtable_slots.push(VtableSlotEntry {
+                        vtable_id: id,
+                        vtable_source_body: mb.id,
+                        vtable_source_ref: rid,
+                        vtable_ref_kind: r.kind,
+                        slot_offset,
+                        sig_fp: fp,
+                        callee_id: cid,
+                    });
                 }
-                Some(RefKind::Static) => {
-                    if let Some(Target::Datum(sid)) = external.target(mb.id, rid)
-                        && let Some(datum) = external.datum(sid)
-                        && !datum.writable
-                    {
-                        for reloc in datum.relocs {
-                            match reloc.target {
-                                Target::Func(cid) => {
-                                    if let Some(&cidx) = id_to_index.get(&cid)
-                                        && let Some(Some(fp)) = body_sig_fps.get(cidx).copied()
-                                    {
-                                        if let Some(slot) = internally_reached.get_mut(cidx) {
-                                            *slot = true;
-                                        }
-                                        impls.push(ChaImplEntry {
-                                            sig_fp: fp,
-                                            callee_id: cid,
-                                            source_body: cid,
-                                            source_ref: ImportedRef::DIRECT_BODY_REF,
-                                            ref_kind: RefKind::Func as u32,
-                                        });
-                                    } else {
-                                        module_is_closed = false;
-                                    }
-                                }
-                                Target::Datum(_) => {
-                                    module_is_closed = false;
-                                }
-                            }
-                        }
-                    } else {
-                        module_is_closed = false;
-                    }
-                }
-                _ => {}
+                impls.push(ChaImplEntry {
+                    sig_fp: fp,
+                    callee_id: cid,
+                    source_body: cid,
+                    source_ref: ImportedRef::DIRECT_BODY_REF,
+                    ref_kind: RefKind::Func as u32,
+                });
             }
         }
+
+        let mut record_func = |ref_id: RefId| {
+            let Some(r) = view.refs.get(ref_id.index()) else {
+                return;
+            };
+            if RefKind::from_word(r.kind) != Some(RefKind::Func) {
+                return;
+            }
+            let Some(Target::Func(cid)) = external.target(mb.id, ref_id) else {
+                return;
+            };
+            if let Some(fp) = signature(cid) {
+                impls.push(ChaImplEntry {
+                    sig_fp: fp,
+                    callee_id: cid,
+                    source_body: mb.id,
+                    source_ref: ref_id,
+                    ref_kind: r.kind,
+                });
+            }
+        };
         for inst in 0..view.len() {
-            match view.op(inst) {
-                Op::CallIndirect => {
-                    any_indirect_call = true;
-                }
-                Op::FuncAddr => {
-                    if let Some(&rw) = view.data.get(inst) {
-                        let ref_id = RefId(rw);
-                        let ref_kind = view.refs.get(ref_id.index()).map_or(0, |r| r.kind);
-                        if let Some(Target::Func(cid)) = external.target(mb.id, ref_id)
-                            && let Some(&cidx) = id_to_index.get(&cid)
-                            && let Some(Some(fp)) = body_sig_fps.get(cidx).copied()
-                        {
-                            if let Some(slot) = internally_reached.get_mut(cidx) {
-                                *slot = true;
-                            }
-                            impls.push(ChaImplEntry {
-                                sig_fp: fp,
-                                callee_id: cid,
-                                source_body: mb.id,
-                                source_ref: ref_id,
-                                ref_kind,
-                            });
-                        } else {
-                            module_is_closed = false;
-                        }
-                    }
-                }
-                Op::FromExposed | Op::Asm | Op::AsmBr => {
-                    module_is_closed = false;
-                }
-                Op::Call | Op::Invoke | Op::TailCall => {
-                    if let Some(es) = view.data.get(inst).and_then(|&d| usize::try_from(d).ok())
-                        && let Some(&rw) = view.extra.get(es)
-                    {
-                        if let Some(Target::Func(cid)) = external.target(mb.id, RefId(rw))
-                            && let Some(&cidx) = id_to_index.get(&cid)
-                        {
-                            if let Some(slot) = internally_reached.get_mut(cidx) {
-                                *slot = true;
-                            }
-                        } else {
-                            module_is_closed = false;
-                        }
-                    }
-                }
-                _ => {}
+            let op = view.op(inst);
+            any_indirect_call |= op.call_kind() == crate::op::CallKind::IndirectCall;
+            if op == Op::FuncAddr {
+                record_func(RefId(view.data[inst]));
             }
         }
         for reloc in view.data_relocs {
-            let ref_id = RefId(reloc.target);
-            if let Some(r) = view.refs.get(ref_id.index())
-                && RefKind::from_word(r.kind) == Some(RefKind::Func)
-            {
-                if let Some(Target::Func(cid)) = external.target(mb.id, ref_id)
-                    && let Some(&cidx) = id_to_index.get(&cid)
-                    && let Some(Some(fp)) = body_sig_fps.get(cidx).copied()
-                {
-                    if let Some(slot) = internally_reached.get_mut(cidx) {
-                        *slot = true;
-                    }
-                    impls.push(ChaImplEntry {
-                        sig_fp: fp,
-                        callee_id: cid,
-                        source_body: mb.id,
-                        source_ref: ref_id,
-                        ref_kind: r.kind,
-                    });
-                } else {
-                    module_is_closed = false;
-                }
-            }
+            record_func(RefId(reloc.target));
         }
     }
 
@@ -4312,29 +3927,9 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
     }
     vtable_slots.truncate(vw);
 
-    // Any genuine root function (not reached via any internal call, vtable, static, or FuncAddr)
-    // that takes a `Ty::PTR` entry parameter could receive an external vtable or function pointer
-    // from outside the module, opening the world.
-    if module_is_closed {
-        for (idx, mb) in module.iter().enumerate() {
-            if !internally_reached.get(idx).copied().unwrap_or(false) {
-                let view = mb.func.view();
-                let entry_params = view.params(crate::Block(0));
-                for p in entry_params {
-                    if view.tys.get(p).is_some_and(|&t| Ty(t) == Ty::PTR) {
-                        module_is_closed = false;
-                        break;
-                    }
-                }
-                if !module_is_closed {
-                    break;
-                }
-            }
-        }
-    }
-
-    // 2. Apply direct devirt (exact FuncAddr, exact known vtable slot, and closed-world CHA
-    //    single-implementer), then PGO `BPG1` PIC `speculative_devirt`, then open-world guarded CHA.
+    // ModuleBody carries neither private linkage nor a complete set of callers.
+    // An internal call does not exclude external calls or address escapes. Only
+    // an exact target at the site permits dropping the indirect fallback.
     for idx in 0..n {
         let Some(mb) = module.get_mut(idx) else {
             break;
@@ -4343,7 +3938,7 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
             break;
         };
 
-        // Step 2a: Direct unguarded devirt (FuncAddr, exact known vtable, closed-world CHA).
+        // Step 2a: Direct unguarded devirt (FuncAddr, exact known vtable).
         let mut direct_targets: OwnVec<DirectTarget, A> = OwnVec::new_in(alloc);
         let mut pending_cha_direct: OwnVec<(u32, SigId, ChaImplEntry), A> = OwnVec::new_in(alloc);
         {
@@ -4359,83 +3954,27 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                     direct_targets.push(DirectTarget::new(inst_u32, callee_ref, sig_id));
                     continue;
                 }
-                if let Some((_, known_vt_ref, byte_off, sig_id)) = find_vtable_load_base(view, inst)
-                    && let Some(fp) = sig_fingerprint(view, sig_id)
-                {
-                    if let Some(vt_ref) = known_vt_ref {
-                        // Exact known concrete vtable: unconditionally devirtualizable even open-world!
-                        if let Some(Target::Datum(vtable_id)) = external.target(mb.id, vt_ref) {
-                            let mut sole_callee: Option<BodyId> = None;
-                            let mut ambiguous = false;
-                            for &ve in vtable_slots.iter() {
-                                if ve.vtable_id == vtable_id
-                                    && ve.slot_offset == byte_off
-                                    && ve.sig_fp == fp
-                                {
-                                    match sole_callee {
-                                        None => sole_callee = Some(ve.callee_id),
-                                        Some(prev) if prev != ve.callee_id => {
-                                            ambiguous = true;
-                                            break;
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                            if !ambiguous
-                                && let Some(cid) = sole_callee
-                                && let Some(entry) =
-                                    cha_entry_for_callee(&impls, id_to_index, &body_sig_fps, cid, fp)
-                            {
-                                pending_cha_direct.push((inst_u32, sig_id, entry));
-                                continue;
-                            }
-                        }
-                    } else if module_is_closed {
-                        // Closed-World CHA for `&dyn Trait` / `using` dynamic vtable calls:
-                        // exactly 1 concrete impl reachable across all vtables at `(byte_off, fp)`.
-                        let mut sole_callee: Option<BodyId> = None;
-                        let mut ambiguous = false;
-                        for &ve in vtable_slots.iter() {
-                            if ve.slot_offset == byte_off && ve.sig_fp == fp {
-                                match sole_callee {
-                                    None => sole_callee = Some(ve.callee_id),
-                                    Some(prev) if prev != ve.callee_id => {
-                                        ambiguous = true;
-                                        break;
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        if !ambiguous
-                            && let Some(cid) = sole_callee
-                            && let Some(entry) =
-                                cha_entry_for_callee(&impls, id_to_index, &body_sig_fps, cid, fp)
-                        {
-                            pending_cha_direct.push((inst_u32, sig_id, entry));
-                            continue;
-                        }
-                    }
+                let Some((_, Some(vt_ref), byte_off, sig_id)) = find_vtable_load_base(view, inst)
+                else {
+                    continue;
+                };
+                let Some(fp) = sig_fingerprint(view, sig_id) else {
+                    continue;
+                };
+                let Some(Target::Datum(vtable_id)) = external.target(mb.id, vt_ref) else {
+                    continue;
+                };
+                let mut callees = vtable_slots.iter()
+                    .filter(|ve| ve.vtable_id == vtable_id && ve.slot_offset == byte_off && ve.sig_fp == fp)
+                    .map(|ve| ve.callee_id);
+                let Some(cid) = callees.next() else {
+                    continue;
+                };
+                if callees.any(|other| other != cid) {
                     continue;
                 }
-                if module_is_closed
-                    && let Some(es) = view.data.get(inst).and_then(|&d| usize::try_from(d).ok())
-                    && let Some(&sig_word) = view.extra.get(es.saturating_add(1))
-                {
-                    let sig_id = SigId(sig_word);
-                    if let Some(fp) = sig_fingerprint(view, sig_id) {
-                        let start = impls.partition_point(|e| e.sig_fp < fp);
-                        let mut end = start;
-                        while impls.get(end).is_some_and(|e| e.sig_fp == fp) {
-                            end += 1;
-                        }
-                        if end.saturating_sub(start) == 1
-                            && let Some(&sole) = impls.get(start)
-                        {
-                            pending_cha_direct.push((inst_u32, sig_id, sole));
-                        }
-                    }
+                if let Some(entry) = cha_entry_for_callee(&impls, id_to_index, &body_sig_fps, cid, fp) {
+                    pending_cha_direct.push((inst_u32, sig_id, entry));
                 }
             }
         }
@@ -4455,7 +3994,7 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
         // Direct devirt edits in place. Defunctionalization and guarded
         // rewrites split blocks, invalidating input instruction offsets.
         if let Some(pgo_targets) = (!renumbered.contains(&mb.id)).then(|| indirect.targets(mb.id))
-            && !pgo_targets.is_empty()
+            .filter(|sites| !sites.is_empty())
         {
             let dev = speculative_devirt(mb.func.view(), pgo_targets, min_hit_percent, alloc)?;
             if dev.stats.sites_devirtualized > 0 {
@@ -4469,7 +4008,7 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
         // a target maps to a unique vtable at that slot (monomorphic when `>= 90%`, or top-2
         // bimorphic when combined hits `>= min_hit_percent`).
         if let Some(bpg_sites) = (!renumbered.contains(&mb.id)).then(|| indirect.indirect_sites(mb.id))
-            && !bpg_sites.is_empty()
+            .filter(|sites| !sites.is_empty())
         {
             struct PendingPic {
                 inst_u32: u32,
@@ -4567,24 +4106,24 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                     else {
                         continue;
                     };
-                    let mut target = if let Some((e2, h2, vt2)) = p.second
-                        && let Some(r2) = ensure_cha_callee_ref(mb.id, &mut mb.func, e2, external, imps)
-                    {
+                    let second = p.second.and_then(|(e2, h2, vt2)| {
+                        let r2 = ensure_cha_callee_ref(mb.id, &mut mb.func, e2, external, imps)?;
+                        Some((r2, h2, vt2))
+                    });
+                    let mut target = if let Some((r2, h2, vt2)) = second {
                         let mut t = IndirectTarget::bimorphic(p.inst_u32, r1, p.hit1, r2, h2, p.sig_id);
-                        if let Some(vt) = vt2
-                            && let Some(vref2) =
-                                ensure_cha_vtable_ref(mb.id, &mut mb.func, vt, external, imps)
-                        {
+                        if let Some(vref2) = vt2.and_then(|vt| {
+                            ensure_cha_vtable_ref(mb.id, &mut mb.func, vt, external, imps)
+                        }) {
                             t = t.with_secondary_vtable(vref2);
                         }
                         t
                     } else {
                         IndirectTarget::monomorphic(p.inst_u32, r1, p.sig_id, p.hit1)
                     };
-                    if let Some(vt) = p.vt1
-                        && let Some(vref1) =
-                            ensure_cha_vtable_ref(mb.id, &mut mb.func, vt, external, imps)
-                    {
+                    if let Some(vref1) = p.vt1.and_then(|vt| {
+                        ensure_cha_vtable_ref(mb.id, &mut mb.func, vt, external, imps)
+                    }) {
                         target = target.with_vtable(vref1);
                     }
                     pic_targets.push(target);
@@ -4647,31 +4186,20 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                             }
                         }
                     }
-                    if ccount == 1
-                        && let Some(c1) = cands[0]
-                        && let Some(e1) = cha_entry_for_callee(&impls, id_to_index, &body_sig_fps, c1, fp)
-                    {
-                        let vt1 = unique_vtable_for_callee(&vtable_slots, byte_off, fp, c1);
-                        pending_guarded.push(PendingGuarded { inst_u32, sig_id, e1, vt1, e2: None });
-                        continue;
-                    } else if ccount == 2
-                        && let (Some(c1), Some(c2)) = (cands[0], cands[1])
-                        && let Some(e1) = cha_entry_for_callee(&impls, id_to_index, &body_sig_fps, c1, fp)
-                        && let Some(e2) = cha_entry_for_callee(&impls, id_to_index, &body_sig_fps, c2, fp)
-                    {
-                        let vt1 = unique_vtable_for_callee(&vtable_slots, byte_off, fp, c1);
-                        let vt2 = unique_vtable_for_callee(&vtable_slots, byte_off, fp, c2);
-                        pending_guarded.push(PendingGuarded {
-                            inst_u32,
-                            sig_id,
-                            e1,
-                            vt1,
-                            e2: Some((e2, vt2)),
-                        });
-                        continue;
-                    }
                     if ccount > 2 {
                         continue;
+                    }
+                    let candidate = |cid| {
+                        let entry = cha_entry_for_callee(&impls, id_to_index, &body_sig_fps, cid, fp)?;
+                        let vt = unique_vtable_for_callee(&vtable_slots, byte_off, fp, cid);
+                        Some((entry, vt))
+                    };
+                    if let Some((e1, vt1)) = cands[0].and_then(candidate) {
+                        let e2 = cands[1].and_then(candidate);
+                        if ccount == 1 || e2.is_some() {
+                            pending_guarded.push(PendingGuarded { inst_u32, sig_id, e1, vt1, e2 });
+                            continue;
+                        }
                     }
                 }
 
@@ -4680,21 +4208,15 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                 while impls.get(end).is_some_and(|e| e.sig_fp == fp) {
                     end += 1;
                 }
-                let count = end.saturating_sub(start);
-                if count == 1
-                    && let Some(&e1) = impls.get(start)
-                {
-                    pending_guarded.push(PendingGuarded { inst_u32, sig_id, e1, vt1: None, e2: None });
-                } else if count == 2
-                    && let Some(&e1) = impls.get(start)
-                    && let Some(&e2) = impls.get(start + 1)
-                {
+                if let [e1] = &impls[start..end] {
+                    pending_guarded.push(PendingGuarded { inst_u32, sig_id, e1: *e1, vt1: None, e2: None });
+                } else if let [e1, e2] = &impls[start..end] {
                     pending_guarded.push(PendingGuarded {
                         inst_u32,
                         sig_id,
-                        e1,
+                        e1: *e1,
                         vt1: None,
-                        e2: Some((e2, None)),
+                        e2: Some((*e2, None)),
                     });
                 }
             }
@@ -4706,24 +4228,24 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
                 let Some(r1) = ensure_cha_callee_ref(mb.id, &mut mb.func, p.e1, external, imps) else {
                     continue;
                 };
-                let mut target = if let Some((e2, vt2)) = p.e2
-                    && let Some(r2) = ensure_cha_callee_ref(mb.id, &mut mb.func, e2, external, imps)
-                {
+                let second = p.e2.and_then(|(e2, vt2)| {
+                    let r2 = ensure_cha_callee_ref(mb.id, &mut mb.func, e2, external, imps)?;
+                    Some((r2, vt2))
+                });
+                let mut target = if let Some((r2, vt2)) = second {
                     let mut t = IndirectTarget::bimorphic(p.inst_u32, r1, 50, r2, 50, p.sig_id);
-                    if let Some(vt) = vt2
-                        && let Some(vref2) =
-                            ensure_cha_vtable_ref(mb.id, &mut mb.func, vt, external, imps)
-                    {
+                    if let Some(vref2) = vt2.and_then(|vt| {
+                        ensure_cha_vtable_ref(mb.id, &mut mb.func, vt, external, imps)
+                    }) {
                         t = t.with_secondary_vtable(vref2);
                     }
                     t
                 } else {
                     IndirectTarget::monomorphic(p.inst_u32, r1, p.sig_id, 100)
                 };
-                if let Some(vt) = p.vt1
-                    && let Some(vref1) =
-                        ensure_cha_vtable_ref(mb.id, &mut mb.func, vt, external, imps)
-                {
+                if let Some(vref1) = p.vt1.and_then(|vt| {
+                    ensure_cha_vtable_ref(mb.id, &mut mb.func, vt, external, imps)
+                }) {
                     target = target.with_vtable(vref1);
                 }
                 guarded_targets.push(target);
@@ -4877,8 +4399,8 @@ fn devirt_module_cha_and_pgo<A: Allocator + Copy>(
 
 /// Full Optimizer Cross-Function Bottom-Up ThinLTO:
 ///
-/// 1. Runs whole-program CHA (direct unguarded single-implementer when closed-world proven,
-///    guarded mono/bimorphic otherwise) and PGO `dyn Trait` / fn-pointer [`speculative_devirt`]
+/// 1. Runs whole-program CHA (direct for exact targets, guarded for inferred candidates)
+///    and PGO `dyn Trait` / fn-pointer [`speculative_devirt`]
 ///    across the module BEFORE Tarjan SCC condensation, exposing newly direct
 ///    `caller -> hot_dyn_impl` edges to the bottom-up call graph.
 /// 2. Condenses the enriched call graph with iterative Tarjan SCCs (callees before callers).
@@ -4982,9 +4504,7 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
     // Merge any CHA-synthesized `ImportedRef` entries into each `OptimizedBody::imported_refs`
     // so downstream callers resolving `RefId`s see them identically to inline-imported refs.
     for (idx, imps) in cha_imports.iter().enumerate() {
-        if !imps.is_empty()
-            && let Some(ob) = lto.bodies.get_mut(idx)
-        {
+        if let Some(ob) = lto.bodies.get_mut(idx).filter(|_| !imps.is_empty()) {
             let existing_len = ob.imported_refs.len();
             ob.imported_refs.reserve(imps.len());
             for &imp in imps.iter() {
@@ -5116,9 +4636,7 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
             };
             stamp_pure_call_flags(&mut cloned, body_id, &overlay)
         };
-        if stamped > 0
-            && let Some(ob) = lto.bodies.get_mut(idx)
-        {
+        if let Some(ob) = lto.bodies.get_mut(idx).filter(|_| stamped > 0) {
             ob.func = cloned;
         }
     }
@@ -5144,7 +4662,9 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
                     Some(AllocRole::Dealloc { ptr_arg }) if arity == 1 || arity == 3 => {
                         HeapFwdCallRole::Dealloc { ptr_arg }
                     }
-                    _ => HeapFwdCallRole::ClobberingCall,
+                    Some(AllocRole::Alloc { .. } | AllocRole::Dealloc { .. }
+                        | AllocRole::NonEscapingCall | AllocRole::EscapingCall)
+                    | None => HeapFwdCallRole::ClobberingCall,
                 },
                 |ref_id| {
                     let (callee_id, _) = overlay.callee(body_id, ref_id)?;
@@ -5159,9 +4679,7 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
         } else {
             None
         };
-        if let Some((prom_func, _)) = promoted
-            && let Some(ob) = lto.bodies.get_mut(idx)
-        {
+        if let (Some((prom_func, _)), Some(ob)) = (promoted, lto.bodies.get_mut(idx)) {
             ob.func = prom_func;
         }
 
@@ -6127,12 +5645,12 @@ mod tests {
     }
 
     #[test]
-    fn closed_world_cha_devirtualizes_single_impl_dyn_trait_vtable_and_inlines() {
+    fn internal_call_does_not_close_dispatch_to_external_vtables() {
         use crate::body::{Datum, DatumId, DatumReloc};
 
         let alloc = blaze_own::testing::heap().alloc();
 
-        // Closed-world `&dyn Trait` / `using` capability program with 1 concrete impl:
+        // Single known caller `&dyn Trait` / `using` capability program with 1 concrete impl:
         //   impl_a(self_ptr: PTR, x: I64) -> I64 { *self_ptr + x * 3 + 5 }
         //   dispatch(self_ptr: PTR, vt: PTR, x: I64) -> I64 { (load vt+24)(self_ptr, x) }
         //   root(x: I64) -> I64 { let state = 100; dispatch(&state, &VTABLE_A, x) }
@@ -6295,6 +5813,7 @@ mod tests {
             &NoIndirectProfiles,
             InlinePolicy::default(),
             OptLtoOpts {
+                split_fastpaths: false,
                 auto_vectorize: false,
                 scalar_unroll: false,
                 superopt: None,
@@ -6302,37 +5821,32 @@ mod tests {
             },
             alloc,
         )
-        .expect("closed-world CHA lto_optimize_module_opt succeeds");
+        .expect("guarded CHA lto_optimize_module_opt succeeds");
 
-        let opt_root = &lto.bodies[0].func;
-        let opt_dispatch = &lto.bodies[1].func;
-        verify(opt_root.view()).unwrap();
-        verify(opt_dispatch.view()).unwrap();
+        let dispatch = &lto.bodies[1];
+        verify(lto.bodies[0].func.view()).unwrap();
+        let dv = dispatch.func.view();
+        verify(dv).unwrap();
+        assert!(
+            (0..dv.len()).any(|i| dv.op(i) == Op::CallIndirect && dv.flags(i).contains(Flags::COLD)),
+            "dispatch must retain a cold indirect fallback for callers outside the module"
+        );
+        assert!(
+            (0..dv.len()).any(|i| dv.op(i) == Op::DataAddr),
+            "the single known vtable should still get a fast path"
+        );
 
-        let count_op = |v: View<'_>, op: Op| (0..v.len()).filter(|&i| v.op(i) == op).count();
-        assert_eq!(
-            count_op(opt_dispatch.view(), Op::CallIndirect),
-            0,
-            "closed-world CHA must unconditionally eliminate CallIndirect in dispatch"
-        );
-        assert_eq!(
-            count_op(opt_dispatch.view(), Op::Call),
-            0,
-            "devirtualized single-impl dyn method must inline completely into dispatch"
-        );
-        assert_eq!(
-            count_op(opt_dispatch.view(), Op::Br),
-            0,
-            "closed-world single-impl CHA must emit zero guard branches"
-        );
-        assert_eq!(count_op(opt_root.view(), Op::CallIndirect), 0);
-        assert_eq!(count_op(opt_root.view(), Op::Call), 0);
-
+        let opt_bank = SingleDynBank { dispatch_view: dv, ..bank };
+        let adapted = crate::inline::WithImported {
+            root: dispatch_id,
+            imported: &dispatch.imported_refs,
+            inner: &opt_bank,
+        };
         for x in [0u64, 1, 7, 42, 1000] {
             let args = [Val::Int(u128::from(x))];
             let before = eval::run_calls_in(root_func.view(), root_id, &args, 100_000, &bank, alloc).unwrap();
-            let after = eval::run_calls_in(opt_root.view(), root_id, &args, 100_000, &bank, alloc).unwrap();
-            assert_eq!(before, after, "closed-world CHA mismatch for x={x}");
+            let after = eval::run_calls_in(root_func.view(), root_id, &args, 100_000, &adapted, alloc).unwrap();
+            assert_eq!(before, after, "guarded CHA mismatch for x={x}");
             assert_eq!(after, Outcome::Returned(vals![Val::Int(u128::from(100 + x * 3 + 5))]));
         }
     }

@@ -41,7 +41,7 @@ pub use crate::coroutine::SuspendPointId as DurableSuspendPointId;
 /// 2. Zero raw pointer (`Ty::PTR`, address-spaced pointers, or pointer vectors) or opaque GPU
 ///    resource handle SSA values live across any suspension point.
 /// 3. Zero ephemeral `Handle<'io, K>` values crossing suspension boundaries.
-/// 4. Every suspend point `0..points` carries a unique deterministic [`SuspendPointId`].
+/// 4. Every reachable suspend point carries a unique deterministic [`SuspendPointId`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct DurableFrameProof {
     state_bytes: u32,
@@ -129,7 +129,7 @@ impl fmt::Display for DurableViolation {
 impl core::error::Error for DurableViolation {}
 
 /// Verifies that `layout` contains zero pinned stack slots, zero raw/ephemeral pointer SSA
-/// values, and unique deterministic [`SuspendPointId`] stamps for every suspend point `0..points`.
+/// values, and unique deterministic [`SuspendPointId`] stamps for every reachable suspend point.
 pub fn check_durable_frame<A: Allocator>(
     layout: &StateLayout<A>,
 ) -> Result<DurableFrameProof, DurableViolation> {
@@ -174,20 +174,25 @@ pub fn check_durable_frame_with_handles<A: Allocator>(
             }
         }
     }
-    let points = layout.points as usize;
-    if layout.suspend_point_ids.len() < points {
-        return Err(DurableViolation::MissingSuspendPointId {
-            point: u32::try_from(layout.suspend_point_ids.len()).unwrap_or(u32::MAX),
-        });
+    // Keep the layout in dense point order. Sorting a scratch copy by (id, point)
+    // puts equal stamps together and preserves the earliest duplicate diagnostic.
+    let ids = &layout.suspend_point_ids;
+    let points = idx_u32(layout.points);
+    if ids.len() < points {
+        return Err(DurableViolation::MissingSuspendPointId { point: to_u32(ids.len()) });
     }
-    for i in 0..points {
-        let id = layout.suspend_point_ids[i];
-        if layout.suspend_point_ids[..i].contains(&id) {
-            return Err(DurableViolation::DuplicateSuspendPointId {
-                point: u32::try_from(i).unwrap_or(u32::MAX),
-                id,
-            });
-        }
+    let mut stamps = Vec::with_capacity_in(points, ids.allocator());
+    for (index, &id) in ids[..points].iter().enumerate() {
+        stamps.push((id, to_u32(index)));
+    }
+    stamps.sort_unstable();
+    if let Some((id, point)) = stamps
+        .windows(2)
+        .filter(|pair| pair[0].0 == pair[1].0)
+        .map(|pair| pair[1])
+        .min_by_key(|&(_, point)| point)
+    {
+        return Err(DurableViolation::DuplicateSuspendPointId { point, id });
     }
     Ok(DurableFrameProof {
         state_bytes: layout.size,
@@ -306,6 +311,7 @@ pub enum MachineEdgeKind {
 
 /// One transition edge in a lowered machine's state graph.
 ///
+/// Point numbers are dense ranks in increasing source ordinal order, as in [`StateLayout`].
 /// `from_point == None` denotes the entry (`Unresumed`) state; `Some(k)` denotes suspend point `k`.
 /// `to_point == Some(j)` for `Suspend` edges and `None` for terminal `Return` / `Cancel` edges.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -591,11 +597,9 @@ fn check_no_slot_addr_across_suspend<S: Allocator + Copy>(
     // Least fixed point via bounded iterative worklist (monotone bitset union).
     let mut queued = filled(blocks, false, alloc);
     let mut work = Vec::with_capacity_in(blocks, alloc);
-    for b in (0..blocks).rev() {
-        if in_poll.get(b).copied().unwrap_or(false)
-            && let Some(q) = queued.get_mut(b)
-        {
-            *q = true;
+    for (b, &reachable) in in_poll.iter().enumerate().rev() {
+        if reachable {
+            queued[b] = true;
             work.push(to_u32(b));
         }
     }
@@ -630,11 +634,8 @@ fn check_no_slot_addr_across_suspend<S: Allocator + Copy>(
                     *dst |= out;
                 }
             }
-            if grew
-                && let Some(q) = queued.get_mut(to_idx)
-                && !*q
-            {
-                *q = true;
+            if grew && !queued[to_idx] {
+                queued[to_idx] = true;
                 work.push(to.0);
             }
         });
@@ -703,19 +704,11 @@ fn check_no_slot_addr_ssa_crossing<S: Allocator + Copy>(
         return Ok(());
     }
 
-    // Mark every suspend's resume and cancel entry blocks with their index in `suspends`.
-    let mut after = filled(blocks, NONE, alloc);
-    for (idx, s) in suspends.iter().enumerate() {
-        let idx = u32::try_from(idx).map_err(|_| MachineError::Inner(CoroutineError::TooLarge))?;
-        if let Some(slot) = after.get_mut(idx_u32(s.resume))
-            && *slot == NONE
-        {
-            *slot = idx;
-        }
-        if let Some(slot) = after.get_mut(idx_u32(s.cancel))
-            && *slot == NONE
-        {
-            *slot = idx;
+    // Associate shared resume and cancel entries with their first suspension.
+    let mut after = filled(blocks, None::<&SuspendAt>, alloc);
+    for s in suspends {
+        for block in [s.resume, s.cancel] {
+            after[idx_u32(block)].get_or_insert(s);
         }
     }
 
@@ -796,19 +789,15 @@ fn check_no_slot_addr_ssa_crossing<S: Allocator + Copy>(
                 break;
             }
             i += 1;
-            if let Some(p) = passed.get_mut(idx_u32(use_b))
-                && *p != val
-            {
-                *p = val;
+            let mark = &mut passed[idx_u32(use_b)];
+            if *mark != val {
+                *mark = val;
                 work.push(use_b);
             }
         }
         while let Some(b) = work.pop() {
             let b_idx = idx_u32(b);
-            let susp_idx = after.get(b_idx).copied().unwrap_or(NONE);
-            if susp_idx != NONE
-                && let Some(&s) = suspends.get(idx_u32(susp_idx))
-            {
+            if let Some(s) = after[b_idx] {
                 let slot_raw = view.data.get(idx_u32(val)).copied().unwrap_or(0);
                 return Err(MachineError::LocalSlotAddrAcrossSuspend {
                     slot: SlotId(slot_raw),
@@ -820,11 +809,9 @@ fn check_no_slot_addr_ssa_crossing<S: Allocator + Copy>(
             let p_end = idx_u32(starts.get(b_idx + 1).copied().unwrap_or(0));
             if let Some(slice) = preds.get(p_start..p_end) {
                 for &pred in slice {
-                    if pred != made_in
-                        && let Some(p) = passed.get_mut(idx_u32(pred))
-                        && *p != val
-                    {
-                        *p = val;
+                    let mark = &mut passed[idx_u32(pred)];
+                    if pred != made_in && *mark != val {
+                        *mark = val;
                         work.push(pred);
                     }
                 }
@@ -849,14 +836,19 @@ fn extract_edges<S: Allocator + Copy, A: Allocator>(
     let mut work = Vec::with_capacity_in(blocks, scratch);
     let mut edges = Vec::new_in(out_alloc);
 
-    // Entry (`None`) step path and unresumed cancel path.
-    walk_step_edges(view, 0, None, &mut seen, &mut work, &mut edges);
-    walk_cancel_edges(view, shape.unresumed.0, None, &mut seen, &mut work, &mut edges);
-
-    // Each suspend point's resume path and cancel path.
-    for s in suspends.iter() {
-        walk_step_edges(view, s.resume, Some(s.point), &mut seen, &mut work, &mut edges);
-        walk_cancel_edges(view, s.cancel, Some(s.point), &mut seen, &mut work, &mut edges);
+    // A suspend's point number is its rank in the sorted list. Resolve it once per block,
+    // including when several states can step to the same suspension.
+    let mut point_at = filled(blocks, None, scratch);
+    for (rank, s) in suspends.iter().enumerate() {
+        point_at[idx_u32(s.block)] = Some(to_u32(rank));
+    }
+    let mut visit = |from, resume, cancel| {
+        walk_edges(view, resume, from, Path::Step(&point_at), &mut seen, &mut work, &mut edges);
+        walk_edges(view, cancel, from, Path::Cancel, &mut seen, &mut work, &mut edges);
+    };
+    visit(None, 0, shape.unresumed.0);
+    for s in suspends {
+        visit(point_at[idx_u32(s.block)], s.resume, s.cancel);
     }
 
     edges.sort_unstable();
@@ -864,104 +856,61 @@ fn extract_edges<S: Allocator + Copy, A: Allocator>(
     edges
 }
 
-fn walk_step_edges<S: Allocator, A: Allocator>(
-    view: &View<'_>,
-    start_block: u32,
-    from_point: Option<u32>,
-    seen: &mut [bool],
-    work: &mut Vec<u32, S>,
-    edges: &mut Vec<MachineEdge, A>,
-) {
-    seen.fill(false);
-    work.clear();
-    let start_idx = idx_u32(start_block);
-    if start_idx >= view.blocks() {
-        return;
-    }
-    let Some(start_slot) = seen.get_mut(start_idx) else {
-        return;
-    };
-    *start_slot = true;
-    work.push(start_block);
-
-    while let Some(b) = work.pop() {
-        let term = view.terminator(Block(b));
-        match view.op(term) {
-            Op::Suspend => {
-                let mut o = view.operands(term);
-                let to_point = o.imm();
-                edges.push(MachineEdge {
-                    from_point,
-                    to_point: Some(to_point),
-                    kind: MachineEdgeKind::Suspend,
-                });
-            }
-            Op::Return => {
-                edges.push(MachineEdge {
-                    from_point,
-                    to_point: None,
-                    kind: MachineEdgeKind::Return,
-                });
-            }
-            _ => {
-                successors(view, term, |to, cancel| {
-                    let idx = to.index();
-                    if !cancel
-                        && let Some(slot) = seen.get_mut(idx)
-                        && !*slot
-                    {
-                        *slot = true;
-                        work.push(to.0);
-                    }
-                });
-            }
-        }
-    }
+#[derive(Clone, Copy)]
+enum Path<'a> {
+    Step(&'a [Option<u32>]),
+    Cancel,
 }
 
-fn walk_cancel_edges<S: Allocator, A: Allocator>(
+fn walk_edges<S: Allocator, A: Allocator>(
     view: &View<'_>,
     start_block: u32,
     from_point: Option<u32>,
+    path: Path<'_>,
     seen: &mut [bool],
     work: &mut Vec<u32, S>,
     edges: &mut Vec<MachineEdge, A>,
 ) {
-    seen.fill(false);
-    work.clear();
-    let start_idx = idx_u32(start_block);
-    if start_idx >= view.blocks() {
-        return;
-    }
-    let Some(start_slot) = seen.get_mut(start_idx) else {
-        return;
-    };
-    *start_slot = true;
+    // All roots and successors have already passed verification. Keep the visited
+    // blocks in the queue so reset work is proportional to this state's walk.
+    seen[idx_u32(start_block)] = true;
     work.push(start_block);
-
-    while let Some(b) = work.pop() {
+    let mut cursor = 0;
+    while let Some(&b) = work.get(cursor) {
+        cursor += 1;
         let term = view.terminator(Block(b));
-        match view.op(term) {
-            Op::Cancelled => {
-                edges.push(MachineEdge {
-                    from_point,
-                    to_point: None,
-                    kind: MachineEdgeKind::Cancel,
-                });
+        let edge = match path {
+            Path::Step(point_at) => {
+                if let Some(point) = point_at[idx_u32(b)] {
+                    Some((MachineEdgeKind::Suspend, Some(point)))
+                } else if view.op(term) == Op::Return {
+                    Some((MachineEdgeKind::Return, None))
+                } else {
+                    None
+                }
             }
-            _ => {
-                successors(view, term, |to, _| {
-                    let idx = to.index();
-                    if let Some(slot) = seen.get_mut(idx)
-                        && !*slot
-                    {
-                        *slot = true;
-                        work.push(to.0);
-                    }
-                });
+            Path::Cancel => {
+                (view.op(term) == Op::Cancelled).then_some((MachineEdgeKind::Cancel, None))
             }
+        };
+        if let Some((kind, to_point)) = edge {
+            edges.push(MachineEdge { from_point, to_point, kind });
+        } else {
+            successors(view, term, |to, cancel| {
+                if cancel && matches!(path, Path::Step(_)) {
+                    return;
+                }
+                if !seen[to.index()] {
+                    seen[to.index()] = true;
+                    work.push(to.0);
+                }
+            });
         }
     }
+    for &block in work.iter() {
+        seen[idx_u32(block)] = false;
+    }
+    work.clear();
 }
 
 #[cfg(test)]

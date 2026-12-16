@@ -1012,12 +1012,12 @@ const fn eval_add(a: ValFact, b: ValFact, m: u128) -> ValFact {
 
     let range = match a.range.hi.checked_add(b.range.hi) {
         Some(hi_sum) if hi_sum <= m => ConstRange { lo: a.range.lo + b.range.lo, hi: hi_sum },
-        _ => ConstRange::full(m),
+        Some(_) | None => ConstRange::full(m),
     };
     let (smin, smax) = (signed_min(w), signed_max(w));
     let srange = match (a.srange.lo.checked_add(b.srange.lo), a.srange.hi.checked_add(b.srange.hi)) {
         (Some(slo), Some(shi)) if slo >= smin && shi <= smax => SignedRange { lo: slo, hi: shi },
-        _ => SignedRange::full(w),
+        (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) | (None, None) => SignedRange::full(w),
     };
     ValFact { bits: KnownBits { zeros, ones }, range, srange, nonzero: range.lo > 0, width: w }
         .tighten(m)
@@ -1054,7 +1054,7 @@ const fn eval_sub(a: ValFact, b: ValFact, m: u128) -> ValFact {
     let (smin, smax) = (signed_min(w), signed_max(w));
     let srange = match (a.srange.lo.checked_sub(b.srange.hi), a.srange.hi.checked_sub(b.srange.lo)) {
         (Some(slo), Some(shi)) if slo >= smin && shi <= smax => SignedRange { lo: slo, hi: shi },
-        _ => SignedRange::full(w),
+        (Some(_), Some(_)) | (Some(_), None) | (None, Some(_)) | (None, None) => SignedRange::full(w),
     };
     ValFact { bits: KnownBits { zeros, ones }, range, srange, nonzero: range.lo > 0, width: w }
         .tighten(m)
@@ -1072,7 +1072,7 @@ const fn eval_mul(a: ValFact, b: ValFact, width: u32, m: u128) -> ValFact {
     let ones = if (a.bits.ones & 1) != 0 && (b.bits.ones & 1) != 0 { 1 } else { 0 };
     let range = match a.range.hi.checked_mul(b.range.hi) {
         Some(hi_prod) if hi_prod <= m => ConstRange { lo: a.range.lo * b.range.lo, hi: hi_prod },
-        _ => ConstRange::full(m),
+        Some(_) | None => ConstRange::full(m),
     };
     ValFact::from_parts(KnownBits { zeros, ones }, range, range.lo > 0, m)
 }

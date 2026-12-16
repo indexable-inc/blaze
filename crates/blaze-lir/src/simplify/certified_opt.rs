@@ -20,9 +20,10 @@ use super::cert_text;
 
 use super::cert_validate::{BvTranslationVerdict, validate_pass_bv_lrat};
 use crate::{
-    BlockKind, BuildError, Builder, Flags, Full, Func, IntCond, Op, Ty, Value,
+    BlockKind, BuildError, Builder, Flags, Full, Func, IntCond, Op, Scalar, Ty, Value,
     builder::{Param, Variadic},
     func::Conv,
+    ty::Form,
 };
 
 /// Certification report for one LIR rewrite rule or planted miscompilation control in
@@ -256,12 +257,17 @@ pub const SCALAR_INT_TYS: [Ty; 4] = [Ty::I8, Ty::I16, Ty::I32, Ty::I64];
 
 /// Diagnostic width tag for a fixed-width scalar integer type.
 pub const fn scalar_int_width_tag(ty: Ty) -> &'static str {
-    match ty {
-        Ty::I8 => "i8",
-        Ty::I16 => "i16",
-        Ty::I32 => "i32",
-        Ty::I64 => "i64",
-        _ => "int",
+    match ty.form() {
+        Form::Scalar => match ty.elem() {
+            Scalar::I8 => "i8",
+            Scalar::I16 => "i16",
+            Scalar::I32 => "i32",
+            Scalar::I64 => "i64",
+            Scalar::None | Scalar::I1 | Scalar::I128 | Scalar::F16 | Scalar::F32
+            | Scalar::F64 | Scalar::F128 | Scalar::Ptr | Scalar::Tex2d | Scalar::Sampler
+            | Scalar::Tlas => "int",
+        },
+        Form::Vector | Form::Scalable | Form::Compound => "int",
     }
 }
 

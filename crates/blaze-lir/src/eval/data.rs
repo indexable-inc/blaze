@@ -36,9 +36,10 @@
 //!
 //! Deterministic: data are numbered in the order first referenced, and nothing observable
 //! depends on a number (different allocations are unordered: memory.rs `ptr_compare`).
-//! Storage: the crate's present form, std `Vec` in the run's allocator.
+//! The placement map is only an index. Its iteration order never determines an id.
 
 use alloc::vec::Vec;
+use blaze_hash::{FixedState, Map, MapOpts};
 use core::alloc::Allocator;
 
 use super::{
@@ -81,7 +82,7 @@ pub(super) enum Kind {
 }
 
 /// What a placed allocation is, by identity: each is placed once per run.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Placed {
     /// Row `row` of body `body`'s own data (`RefKind::Data`).
     Own(BodyId, u32),
@@ -97,21 +98,24 @@ pub(super) struct Data<A: Allocator> {
     pub(super) fixed: Vec<Alloc, A>,
     /// `Memory::bytes[..end]` are the data's bytes; the stack slots' follow.
     pub(super) end: usize,
-    /// Each placed allocation's id, by what it is, ascending.
-    placed: Vec<(Placed, u32), A>,
+    /// Each placed allocation's id, by what it is.
+    placed: Map<Placed, u32, FixedState, A>,
     /// The function each `Kind::Func { at }` names.
     funcs: Vec<BodyId, A>,
 }
 
 impl<A: Allocator + Clone> Data<A> {
     pub(super) fn new_in(alloc: A) -> Data<A> {
-        let (fixed, placed, funcs) = (Vec::new_in(alloc.clone()), Vec::new_in(alloc.clone()), Vec::new_in(alloc));
-        Data { fixed, end: 0, placed, funcs }
+        Data {
+            fixed: Vec::new_in(alloc.clone()),
+            end: 0,
+            placed: Map::new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: None }),
+            funcs: Vec::new_in(alloc),
+        }
     }
 
     fn id_of(&self, what: Placed) -> Option<u32> {
-        let at = self.placed.binary_search_by_key(&what, |it| it.0).ok()?;
-        Some(self.placed[at].1)
+        self.placed.get(&what).copied()
     }
 }
 
@@ -130,20 +134,23 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
     /// What reference `reference` of the running body names.
     fn resolve(&self, inst: usize, reference: RefId) -> Result<Placed, EvalError> {
         let rec = self.view.reference(reference);
-        let kind = RefKind::from_word(rec.kind);
-        if kind == Some(RefKind::Data) {
-            return match (rec.place as usize) < self.view.datas.len() {
+        let mismatch = "a reference the run's bodies answer with a target of another kind";
+        match RefKind::from_word(rec.kind) {
+            Some(RefKind::Data) => match (rec.place as usize) < self.view.datas.len() {
                 true => Ok(Placed::Own(self.body, rec.place)),
                 false => Err(self.refuse(inst, "a data reference past its function's data")),
-            };
-        }
-        let bodies: &'a dyn Bodies = self.bodies;
-        match (kind, bodies.target(self.body, reference)) {
-            (Some(RefKind::Func), Some(Target::Func(id))) => Ok(Placed::Func(id)),
-            (Some(RefKind::Static | RefKind::Tls | RefKind::Vtable), Some(Target::Datum(id))) => Ok(Placed::Given(id)),
-            (Some(RefKind::Func), None) => Err(self.refuse(inst, "a function reference the run's bodies name no function for")),
-            (_, None) => Err(self.refuse(inst, "a static, thread-local or vtable the run's bodies do not give")),
-            _ => Err(self.refuse(inst, "a reference the run's bodies answer with a target of another kind")),
+            },
+            Some(RefKind::Func) => match self.bodies.target(self.body, reference) {
+                Some(Target::Func(id)) => Ok(Placed::Func(id)),
+                Some(Target::Datum(_)) => Err(self.refuse(inst, mismatch)),
+                None => Err(self.refuse(inst, "a function reference the run's bodies name no function for")),
+            },
+            Some(RefKind::Static | RefKind::Tls | RefKind::Vtable) => match self.bodies.target(self.body, reference) {
+                Some(Target::Datum(id)) => Ok(Placed::Given(id)),
+                Some(Target::Func(_)) => Err(self.refuse(inst, mismatch)),
+                None => Err(self.refuse(inst, "a static, thread-local or vtable the run's bodies do not give")),
+            },
+            None => Err(self.refuse(inst, "a reference of unknown kind")),
         }
     }
 
@@ -263,9 +270,7 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         self.memory.data.end += bytes.len();
         self.memory.data.fixed.push(Alloc { id, start, size, align: align as u8, live: true, kind });
         self.memory.next = id + 1;
-        let placed = &mut self.memory.data.placed;
-        let at = placed.partition_point(|it| it.0 < what);
-        placed.insert(at, (what, id));
+        self.memory.data.placed.insert(what, id);
         Ok(id)
     }
 
@@ -309,7 +314,7 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
     pub(super) fn read_only(&self, ptr: Val) -> bool {
         match ptr {
             Val::Ptr { slot, .. } => self.memory.find(slot).is_some_and(|it| it.kind == Kind::ReadOnly),
-            _ => false,
+            Val::Int(_) | Val::Pair(_, _) | Val::Uninit | Val::Tuple { .. } => false,
         }
     }
 

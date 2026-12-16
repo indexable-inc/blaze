@@ -82,7 +82,7 @@ fn same_val_or_const(view: &View<'_>, a: u32, b: u32) -> bool {
     }
     match (Narrow.const_u64(view, ai), Narrow.const_u64(view, bi)) {
         (Some(ca), Some(cb)) => ca == cb,
-        _ => false,
+        (None, None) | (None, Some(_)) | (Some(_), None) => false,
     }
 }
 
@@ -100,6 +100,9 @@ fn is_step_one(view: &View<'_>, inst: u32, iv: u32) -> bool {
 
 /// Parsed loop header branch: `iv < bound` (unsigned or signed).
 struct HeaderBranch<A: Allocator> {
+    iv_inst: u32,
+    iv_pos: usize,
+    iv_ty: Ty,
     bound: u32,
     is_signed: bool,
     body_blk: u32,
@@ -112,13 +115,10 @@ struct HeaderBranch<A: Allocator> {
 fn parse_header_branch<A: Allocator + Copy>(
     view: &View<'_>,
     header: u32,
-    iv_inst: u32,
-    expected_body: u32,
+    params: &core::ops::Range<usize>,
     alloc: &A,
 ) -> Option<HeaderBranch<A>> {
-    let range = view.block(Block(header));
-    let params = view.params(Block(header));
-    let term = range.end - 1;
+    let term = view.terminator(Block(header));
     if view.op(term) != Op::Br {
         return None;
     }
@@ -144,41 +144,33 @@ fn parse_header_branch<A: Allocator + Copy>(
     let cond = IntCond::from_word(at_u32(view.extra, cat))?;
     let (lhs, rhs) = (at_u32(view.extra, cat + 1), at_u32(view.extra, cat + 2));
 
-    let (body_is_then, exit_blk, exit_start, exit_argc, body_argc) = if t_blk == expected_body && e_blk != expected_body
-    {
-        (true, e_blk, e_at + 2, e_argc, t_argc)
-    } else if e_blk == expected_body && t_blk != expected_body {
-        (false, t_blk, at + 3, t_argc, e_argc)
-    } else {
+    // Exactly one operand can be a parameter: the bound must be invariant.
+    // Normalize to IV on the left and index the incoming edges directly.
+    let (iv_inst, bound, pred) = match (params.contains(&to_idx(lhs)), params.contains(&to_idx(rhs))) {
+        (true, false) => (lhs, rhs, cond),
+        (false, true) => (rhs, lhs, cond.swap()),
+        (false, false) | (true, true) => return None,
+    };
+    let iv_pos = to_idx(iv_inst) - params.start;
+    let iv_ty = Ty(at_u16(view.tys, to_idx(iv_inst)));
+    if (iv_ty != Ty::I64 && iv_ty != Ty::I32) || t_blk == e_blk {
         return None;
+    }
+    let (body_is_then, is_signed) = match pred {
+        IntCond::Ult => (true, false),
+        IntCond::Slt => (true, true),
+        IntCond::Uge => (false, false),
+        IntCond::Sge => (false, true),
+        IntCond::Eq | IntCond::Ne | IntCond::Ule | IntCond::Ugt | IntCond::Sle | IntCond::Sgt => return None,
+    };
+    let (body_blk, body_argc, exit_blk, exit_start, exit_argc) = if body_is_then {
+        (t_blk, t_argc, e_blk, e_at + 2, e_argc)
+    } else {
+        (e_blk, e_argc, t_blk, at + 3, t_argc)
     };
     if body_argc != 0 {
         return None;
     }
-
-    let (bound, is_signed) = if body_is_then {
-        if lhs == iv_inst && cond == IntCond::Ult {
-            (rhs, false)
-        } else if lhs == iv_inst && cond == IntCond::Slt {
-            (rhs, true)
-        } else if rhs == iv_inst && cond == IntCond::Ugt {
-            (lhs, false)
-        } else if rhs == iv_inst && cond == IntCond::Sgt {
-            (lhs, true)
-        } else {
-            return None;
-        }
-    } else if lhs == iv_inst && cond == IntCond::Uge {
-        (rhs, false)
-    } else if lhs == iv_inst && cond == IntCond::Sge {
-        (rhs, true)
-    } else if rhs == iv_inst && cond == IntCond::Ule {
-        (lhs, false)
-    } else if rhs == iv_inst && cond == IntCond::Sle {
-        (lhs, true)
-    } else {
-        return None;
-    };
 
     let mut exit_args: Vec<u32, A> = Vec::with_capacity_in(exit_argc, *alloc);
     for k in 0..exit_argc {
@@ -186,9 +178,12 @@ fn parse_header_branch<A: Allocator + Copy>(
     }
 
     Some(HeaderBranch {
+        iv_inst,
+        iv_pos,
+        iv_ty,
         bound,
         is_signed,
-        body_blk: expected_body,
+        body_blk,
         exit_blk,
         exit_args,
         body_is_then,
@@ -464,43 +459,31 @@ fn parse_simple_loop<A: Allocator + Copy>(
         back_args.push(at_u32(view.extra, bat + 2 + k));
     }
 
-    // Find induction variable param (`step == +1`, `I64` or `I32`).
-    for pos in 0..h_params.len() {
-        let iv_inst = to_u32(h_params.start + pos);
-        let iv_ty = Ty(at_u16(view.tys, to_idx(iv_inst)));
-        if iv_ty != Ty::I64 && iv_ty != Ty::I32 {
-            continue;
-        }
-        let iv_next = at_u32(&back_args, pos);
-        if at_u32(inst_block, to_idx(iv_next)) != body || !is_step_one(view, iv_next, iv_inst) {
-            continue;
-        }
-        let Some(hb) = parse_header_branch(view, header, iv_inst, body, alloc) else {
-            continue;
-        };
-        let bound_b = at_u32(inst_block, to_idx(hb.bound));
-        if bound_b == header || bound_b == body {
-            continue;
-        }
-        let iv_init = at_u32(&pre_args, pos);
-        return Some(SimpleLoop {
-            header,
-            body,
-            exit: hb.exit_blk,
-            exit_args: hb.exit_args,
-            body_is_then: hb.body_is_then,
-            pre_args,
-            back_args,
-            iv_pos: pos,
-            iv_inst,
-            iv_ty,
-            iv_init,
-            iv_next,
-            bound: hb.bound,
-            is_signed: hb.is_signed,
-        });
+    let hb = parse_header_branch(view, header, &h_params, alloc)?;
+    let iv_next = at_u32(&back_args, hb.iv_pos);
+    let bound_b = at_u32(inst_block, to_idx(hb.bound));
+    if hb.body_blk != body || bound_b == header || bound_b == body
+        || at_u32(inst_block, to_idx(iv_next)) != body || !is_step_one(view, iv_next, hb.iv_inst)
+    {
+        return None;
     }
-    None
+    let iv_init = at_u32(&pre_args, hb.iv_pos);
+    Some(SimpleLoop {
+        header,
+        body,
+        exit: hb.exit_blk,
+        exit_args: hb.exit_args,
+        body_is_then: hb.body_is_then,
+        pre_args,
+        back_args,
+        iv_pos: hb.iv_pos,
+        iv_inst: hb.iv_inst,
+        iv_ty: hb.iv_ty,
+        iv_init,
+        iv_next,
+        bound: hb.bound,
+        is_signed: hb.is_signed,
+    })
 }
 
 struct FusionPlan<A: Allocator> {
@@ -1031,7 +1014,10 @@ impl Stride {
     fn combine_add(a: Stride, b: Stride) -> Stride {
         match (a, b) {
             (Stride::Zero, x) | (x, Stride::Zero) => x,
-            _ => Stride::Complex,
+            (
+                Stride::Const(_) | Stride::Dynamic | Stride::Complex,
+                Stride::Const(_) | Stride::Dynamic | Stride::Complex,
+            ) => Stride::Complex,
         }
     }
 }
@@ -1157,7 +1143,10 @@ fn analyze_iv_stride(
                                     Stride::Complex
                                 }
                             }
-                            _ => Stride::Complex,
+                            (
+                                Stride::Const(_) | Stride::Dynamic | Stride::Complex,
+                                Stride::Const(_) | Stride::Dynamic | Stride::Complex,
+                            ) => Stride::Complex,
                         },
                     };
                 }
@@ -1267,43 +1256,17 @@ fn find_interchange_candidate<A: Allocator + Copy>(
             continue;
         }
 
-        // Find outer IV `i` (incremented by +1 inside `outer_latch`).
-        let mut outer_iv_pos = None;
-        for pos in 0..oh_pc {
-            let p_inst = to_u32(oh_params.start + pos);
-            let ty = Ty(at_u16(view.tys, to_idx(p_inst)));
-            if ty != Ty::I64 && ty != Ty::I32 {
-                continue;
-            }
-            let back_v = at_u32(view.extra, lat_at + 2 + pos);
-            if at_u32(&inst_block, to_idx(back_v)) == outer_latch && is_step_one(view, back_v, p_inst) {
-                outer_iv_pos = Some(pos);
-                break;
-            }
-        }
-        let Some(outer_iv_pos) = outer_iv_pos else {
+        let Some(outer_hb) = parse_header_branch(view, outer_hdr, &oh_params, alloc) else {
             continue;
         };
-        let outer_iv = to_u32(oh_params.start + outer_iv_pos);
-        let iv_ty = Ty(at_u16(view.tys, to_idx(outer_iv)));
+        let outer_iv = outer_hb.iv_inst;
+        let outer_iv_pos = outer_hb.iv_pos;
+        let back_v = at_u32(view.extra, lat_at + 2 + outer_iv_pos);
+        if at_u32(&inst_block, to_idx(back_v)) != outer_latch || !is_step_one(view, back_v, outer_iv) {
+            continue;
+        }
+        let iv_ty = outer_hb.iv_ty;
         let outer_init = at_u32(view.extra, pre_at + 2 + outer_iv_pos);
-
-        // Parse `outer_hdr`'s branch (`i < M` -> `outer_body_target`, else `exit`).
-        // Discover `outer_body_target` from `outer_hdr`'s `Op::Br`.
-        let oh_term = view.terminator(Block(outer_hdr));
-        if view.op(oh_term) != Op::Br {
-            continue;
-        }
-        let oh_br_at = to_idx(at_u32(view.data, oh_term));
-        let oh_t = at_u32(view.extra, oh_br_at + 1);
-        let oh_t_argc = to_idx(at_u32(view.extra, oh_br_at + 2));
-        let oh_e = at_u32(view.extra, oh_br_at + 3 + oh_t_argc);
-        // Try both arms as the loop-entry target (`outer_body_target`).
-        let outer_branch = parse_header_branch(view, outer_hdr, outer_iv, oh_t, alloc)
-            .or_else(|| parse_header_branch(view, outer_hdr, outer_iv, oh_e, alloc));
-        let Some(outer_hb) = outer_branch else {
-            continue;
-        };
         let outer_bound = outer_hb.bound;
         let exit = outer_hb.exit_blk;
         let enter_target = outer_hb.body_blk;
@@ -1421,25 +1384,25 @@ fn find_interchange_candidate<A: Allocator + Copy>(
                 red_ok = false;
                 break;
             }
-            // Find matching inner param that receives `outer_p` from `inner_pre`.
-            let Some(ipos) = inner_loop.pre_args.iter().position(|&a| a == outer_p) else {
-                red_ok = false;
-                break;
-            };
-            if ipos == inner_loop.iv_pos {
+            // The latch indexes the inner parameter directly. Checking its
+            // inverse on entry also excludes duplicate accumulator mappings.
+            let inner_p = at_u32(view.extra, lat_at + 2 + opos);
+            if !ih_params.contains(&to_idx(inner_p)) || inner_p == inner_loop.iv_inst {
                 red_ok = false;
                 break;
             }
-            let inner_p = to_u32(ih_params.start + ipos);
-            // `outer_latch` must pass `inner_p` straight back to `outer_hdr` at `opos`!
-            if at_u32(view.extra, lat_at + 2 + opos) != inner_p {
+            let ipos = to_idx(inner_p) - ih_params.start;
+            if at_u32(&inner_loop.pre_args, ipos) != outer_p {
                 red_ok = false;
                 break;
             }
             // `inner_body` back-edge updates `inner_p` via an associative+commutative reduction op!
             let upd = at_u32(&inner_loop.back_args, ipos);
             let ui = to_idx(upd);
-            if at_u32(&inst_block, ui) != inner_body || !is_assoc_comm_reduction(view.op(ui), view.flags(ui)) {
+            // One update cannot serve two accumulators: it would read both.
+            if at_u32(&inst_block, ui) != inner_body || at_bool(&is_red_update, ui)
+                || !is_assoc_comm_reduction(view.op(ui), view.flags(ui))
+            {
                 red_ok = false;
                 break;
             }
@@ -1449,22 +1412,6 @@ fn find_interchange_candidate<A: Allocator + Copy>(
             // in the other operand would change the recurrence on interchange.
             if (ua == inner_p) == (ub == inner_p) || ua == outer_p || ub == outer_p {
                 red_ok = false;
-                break;
-            }
-            // Ensure `inner_p` is ONLY read by `upd` inside `inner_body` (and passed through `outer_latch`),
-            // and `outer_p` is NOT read inside `inner_body`!
-            let ib_range = view.block(Block(inner_body));
-            for inst in ib_range.start..(ib_range.end - 1) {
-                if inst == ui {
-                    continue;
-                }
-                for_each_use(view, inst, |v| {
-                    if v == inner_p || v == outer_p {
-                        red_ok = false;
-                    }
-                });
-            }
-            if !red_ok {
                 break;
             }
             set_at(&mut is_red_update, ui, true);
@@ -1499,13 +1446,17 @@ fn find_interchange_candidate<A: Allocator + Copy>(
                 body_ok = false;
                 break;
             }
-            // Header computations and the old increment are not copied.
-            // Partial reductions cannot feed another update or a load address.
+            // The back-edge argument table names the unique permitted user
+            // of each inner accumulator. Check every operand once, rejecting
+            // cross-reduction reads, partial results and header computations.
             for_each_use(view, inst, |v| {
-                let owner = at_u32(&inst_block, to_idx(v));
-                if v == inner_loop.iv_next || at_bool(&is_red_update, to_idx(v))
+                let vi = to_idx(v);
+                let owner = at_u32(&inst_block, vi);
+                if v == inner_loop.iv_next || at_bool(&is_red_update, vi)
                     || (owner == outer_hdr && v != outer_iv)
-                    || (owner == inner_hdr && !ih_params.contains(&to_idx(v)))
+                    || (owner == inner_hdr && v != inner_loop.iv_inst
+                        && (!ih_params.contains(&vi)
+                            || at_u32(&inner_loop.back_args, vi - ih_params.start) != to_u32(inst)))
                 {
                     body_ok = false;
                 }
@@ -1553,11 +1504,15 @@ fn find_interchange_candidate<A: Allocator + Copy>(
             let s_outer = analyze_iv_stride(view, ptr, outer_iv, inner_loop.iv_inst, &inst_block, &in_nest, 0);
             let s_inner = analyze_iv_stride(view, ptr, inner_loop.iv_inst, outer_iv, &inst_block, &in_nest, 0);
             match (s_outer, s_inner) {
-                (Stride::Const(co), Stride::Dynamic) if co > 0 => any_improved = true,
-                (Stride::Const(co), Stride::Const(ci)) if co > 0 && ci > co => any_improved = true,
-                (Stride::Dynamic, Stride::Const(ci)) if ci > 0 => any_regressed = true,
-                (Stride::Const(co), Stride::Const(ci)) if ci > 0 && co > ci => any_regressed = true,
-                _ => {}
+                (Stride::Const(co), Stride::Dynamic) => any_improved |= co > 0,
+                (Stride::Dynamic, Stride::Const(ci)) => any_regressed |= ci > 0,
+                (Stride::Const(co), Stride::Const(ci)) => {
+                    any_improved |= co > 0 && ci > co;
+                    any_regressed |= ci > 0 && co > ci;
+                }
+                (Stride::Dynamic, Stride::Dynamic)
+                | (Stride::Zero | Stride::Complex, Stride::Zero | Stride::Complex | Stride::Const(_) | Stride::Dynamic)
+                | (Stride::Const(_) | Stride::Dynamic, Stride::Zero | Stride::Complex) => {}
             }
         }
         if !any_improved || any_regressed {
@@ -1756,6 +1711,14 @@ pub fn interchange_and_tile_loops<A: Allocator + Copy>(
         );
         with alloc = wave_alloc { i_back_args.push(EmitVal::New(i_next)) };
         for red in &plan.reductions {
+            // Interchange can overflow an intermediate and then combine
+            // infinities or multiply by zero. Only the reduction changed order.
+            let old = to_idx(red.update_inst);
+            if matches!(view.op(old), Op::Fadd | Op::Fmul) {
+                let update = to_idx(at_u32(val_map, old));
+                let flags = view.flags(old).without(Flags::NINF | Flags::NNAN);
+                set_at(&mut func.flags, update, flags.bits());
+            }
             with alloc = wave_alloc { i_back_args.push(EmitVal::resolve(val_map, red.update_inst)) };
         }
         push_jump_emit(func, i_hdr_blk, &i_back_args, fixups);

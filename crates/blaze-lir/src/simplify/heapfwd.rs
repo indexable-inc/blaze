@@ -1,6 +1,6 @@
 //! Elide fresh heap copies whose only observations are reads and null tests.
 //! Index all uses (including edge arguments) once, then prove source stability
-//! over the intersection of paths from the copy and paths to its reads.
+//! by walking backwards from reads to the most recent copy.
 
 use core::alloc::Allocator;
 
@@ -14,7 +14,7 @@ use super::{
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
     cfg::{CfgAnalysis, build_csr},
-    func::{ParamFactsRec, ParamKind},
+    func::{ParamFactsRec, ParamKind, SigId},
 };
 
 /// Trusted call effects. `Alloc` permits eliding a fresh allocation as a
@@ -69,19 +69,26 @@ fn pointer_constant(view: &View<'_>, v: u32) -> Option<u128> {
     }
 }
 
-fn zero_arm(view: &View<'_>, term: usize, ordinal: u32, size: u32) -> bool {
+fn zero_arm(view: &View<'_>, term: usize, ordinal: u32) -> Option<u32> {
     if view.op(term) != Op::Br {
-        return false;
+        return None;
     }
     let test = view.operands(term).value().index();
     if view.op(test) != Op::Icmp {
-        return false;
+        return None;
     }
     let mut o = view.operands(test);
     let (cond, a, b) = (o.int_cond(), o.value().0, o.value().0);
-    matches!((cond, ordinal), (IntCond::Eq, 0) | (IntCond::Ne, 1))
-        && ((a == size && constant_of(view, b) == Some(0))
-            || (b == size && constant_of(view, a) == Some(0)))
+    if !matches!((cond, ordinal), (IntCond::Eq, 0) | (IntCond::Ne, 1)) {
+        return None;
+    }
+    if constant_of(view, b) == Some(0) {
+        Some(a)
+    } else if constant_of(view, a) == Some(0) {
+        Some(b)
+    } else {
+        None
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -147,30 +154,79 @@ fn origins<A: Allocator + Copy>(
     root
 }
 
-fn clobbers(
-    view: &View<'_>,
-    i: usize,
-    src: u32,
-    classify: &impl Fn(u32, usize) -> HeapFwdCallRole,
-) -> bool {
-    let op = view.op(i);
-    if op == Op::Call {
-        return !matches!(call(view, i, classify).0,
-            HeapFwdCallRole::ReadOnlyMemCmp { .. } | HeapFwdCallRole::ReadOnlyCall
-            | HeapFwdCallRole::NoAllocShim);
-    }
-    if matches!(op, Op::Store | Op::Memcpy | Op::Memmove | Op::Memset) {
-        let mut o = view.operands(i);
-        if op == Op::Store {
-            let _ = o.value();
+// Prefix offsets also index partial blocks. Each interval contains just
+// the destinations requiring alias checks, or NONE for a hard barrier.
+struct Clobbers<A: Allocator> {
+    offsets: Vec<u32, A>,
+    writes: Vec<u32, A>,
+}
+
+impl<A: Allocator + Copy> Clobbers<A> {
+    fn build(
+        view: &View<'_>,
+        classify: &impl Fn(u32, usize) -> HeapFwdCallRole,
+        alloc: A,
+    ) -> Self {
+        let mut offsets = Vec::with_capacity_in(view.len() + 1, alloc);
+        let mut writes = Vec::new_in(alloc);
+        for i in 0..view.len() {
+            offsets.push(to_u32(writes.len()));
+            let op = view.op(i);
+            if op == Op::Call {
+                if !matches!(call(view, i, classify).0,
+                    HeapFwdCallRole::ReadOnlyMemCmp { .. } | HeapFwdCallRole::ReadOnlyCall
+                    | HeapFwdCallRole::NoAllocShim)
+                {
+                    writes.push(NONE);
+                }
+            } else if matches!(op, Op::Store | Op::Memcpy | Op::Memmove | Op::Memset) {
+                let mut o = view.operands(i);
+                if op == Op::Store {
+                    let _ = o.value();
+                }
+                writes.push(if view.flags(i).contains(Flags::VOLATILE) { NONE } else { o.value().0 });
+            } else if (op == Op::Load && view.flags(i).contains(Flags::VOLATILE))
+                || (op != Op::Load && op.may_clobber_memory())
+            {
+                writes.push(NONE);
+            }
         }
-        return view.flags(i).contains(Flags::VOLATILE)
-            || !provably_noalias_bases(view, src, o.value().0);
+        offsets.push(to_u32(writes.len()));
+        Self { offsets, writes }
     }
-    if op == Op::Load {
-        return view.flags(i).contains(Flags::VOLATILE);
+}
+
+struct Scratch<A: Allocator> {
+    reads: Vec<usize, A>,
+    pending: Vec<(u32, usize), A>,
+    // The copy instruction is a unique generation. A later visit through
+    // a successor may extend the checked prefix to the terminator.
+    checked: Vec<(usize, usize), A>,
+    budget: usize,
+}
+
+// Kosaraju's second pass. Component ranks increase along all inter-component
+// edges, so an empty bypass upstream of the copy need never be searched.
+fn components<A: Allocator + Copy>(cfg: &CfgAnalysis<A>, alloc: A) -> Vec<u32, A> {
+    let mut rank = filled(cfg.blocks, NONE, &alloc);
+    let mut work = Vec::new_in(alloc);
+    for &b in &cfg.rpo {
+        if rank[to_idx(b)] != NONE {
+            continue;
+        }
+        let r = cfg.rpo_num(b);
+        rank[to_idx(b)] = r;
+        work.push(b);
+        while let Some(v) = work.pop() {
+            for &pred in cfg.preds(v) {
+                if rank[to_idx(pred)] == NONE {
+                    rank[to_idx(pred)] = r;
+                    work.push(pred);
+                }
+            }
+        }
     }
-    op.may_clobber_memory()
+    rank
 }
 
 struct Analysis<'a, A: Allocator> {
@@ -178,6 +234,8 @@ struct Analysis<'a, A: Allocator> {
     cfg: CfgAnalysis<A>,
     owner: Vec<u32, A>,
     root: Vec<u32, A>,
+    clobbers: Clobbers<A>,
+    component: Vec<u32, A>,
 }
 
 impl<A: Allocator + Copy> Analysis<'_, A> {
@@ -195,8 +253,35 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
         let may_suspend = view.ops.contains(&Op::Suspend.to_byte());
         // Check each argument once, even on a switch carrying many distinct
         // allocations. An unresolved join is an escape for its incoming roots.
+        // Scope each zero fact to the subtree reached solely through that
+        // branch. Nested proofs of the same fact are counted independently.
+        let mut zeros = filled(view.len(), 0usize, &alloc);
+        let mut work = Vec::new_in(alloc);
         for bi in 0..view.blocks() {
-            let b = to_u32(bi);
+            if bi == 0 || !self.cfg.is_reachable(to_u32(bi)) {
+                work.push((to_u32(bi), None));
+            }
+        }
+        while let Some((b, leaving)) = work.pop() {
+            if let Some(size) = leaving {
+                zeros[to_idx(size)] -= 1;
+                continue;
+            }
+            if b != 0 {
+                if let &[pred] = self.cfg.preds(b) {
+                    let succs = self.cfg.succs(pred);
+                    if succs.len() == 2 {
+                        let ordinal = u32::from(succs[0] != b);
+                        if let Some(size) = zero_arm(view, view.terminator(Block(pred)), ordinal) {
+                            zeros[to_idx(size)] += 1;
+                            work.push((b, Some(size)));
+                        }
+                    }
+                }
+            }
+            for &child in self.cfg.dom_children(b) {
+                work.push((child, None));
+            }
             let term = view.terminator(Block(b));
             dce::each(view, term, |item| {
                 let Item::Edge(edge) = item else { return };
@@ -226,18 +311,8 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
                         continue;
                     };
                     let size = args[size_arg];
-                    let mut empty = zero_arm(view, term, edge.ordinal, size);
-                    let mut block = b;
-                    while !empty && block != 0 && block != self.owner[to_idx(size)] {
-                        if let &[pred] = self.cfg.preds(block) {
-                            let succs = self.cfg.succs(pred);
-                            if succs.len() == 2 {
-                                let ordinal = u32::from(succs[0] != block);
-                                empty = zero_arm(view, view.terminator(Block(pred)), ordinal, size);
-                            }
-                        }
-                        block = self.cfg.idom(block);
-                    }
+                    let empty = zeros[to_idx(size)] != 0
+                        || zero_arm(view, term, edge.ordinal) == Some(size);
                     alt[p] = if empty { Alternate::Empty } else { Alternate::Unproven };
                 }
             });
@@ -245,72 +320,67 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
         alt
     }
 
-    fn stable(
-        &self,
-        copy: usize,
-        src: u32,
-        reads: &[usize],
-        classify: &impl Fn(u32, usize) -> HeapFwdCallRole,
-        alloc: A,
-    ) -> bool {
-        let view = &self.view;
+    fn stable(&self, copy: usize, src: u32, scratch: &mut Scratch<A>) -> bool {
         let cb = self.owner[copy];
         let sb = self.owner[to_idx(src)];
-        if reads.iter().any(|&r| self.owner[r] == cb && r <= copy) {
-            return false;
-        }
-        // Every re-entry executes the copy before the local reads again.
-        // Successors never extend this interval, even inside loops.
-        if reads.iter().all(|&r| self.owner[r] == cb) {
-            return (copy + 1..reads.iter().copied().max().unwrap_or(copy))
-                .all(|i| !clobbers(view, i, src, classify));
-        }
-        let mut forward = filled(view.blocks(), false, &alloc);
-        let mut work = Vec::from_slice_in(self.cfg.succs(cb), alloc);
-        while let Some(b) = work.pop() {
-            if !forward[to_idx(b)] {
-                forward[to_idx(b)] = true;
-                work.extend_from_slice(self.cfg.succs(b));
-            }
-        }
-        let mut last = filled(view.blocks(), None, &alloc);
-        for &r in reads {
+        scratch.pending.clear();
+        for &r in &scratch.reads {
             let b = self.owner[r];
-            if b != cb && !forward[to_idx(b)] {
+            if (b == cb && r <= copy) || !self.cfg.is_reachable(b)
+                || self.component[to_idx(b)] < self.component[to_idx(cb)]
+            {
                 return false;
             }
-            last[to_idx(b)] = Some(last[to_idx(b)].unwrap_or(r).max(r));
-            work.push(b);
+            scratch.pending.push((b, r));
         }
-        // Walk backwards only through blocks also reachable from the copy.
-        // A successor leading to any read extends the interval to the terminator.
-        let mut backward = filled(view.blocks(), false, &alloc);
-        while let Some(b) = work.pop() {
-            if backward[to_idx(b)] || (b != cb && !forward[to_idx(b)]) {
+
+        // Reverse from reads only. Re-entering the copy block refreshes
+        // the clone, so no predecessor of that block extends the interval.
+        // If it also defines src, the allocation must be in that block:
+        // src precedes allocation, which precedes copy in origins' RPO.
+        // A parameter dominating the block is visited before allocation
+        // and cannot have resolved to it, ruling out a carried old clone.
+        while let Some((b, end)) = scratch.pending.pop() {
+            let bi = to_idx(b);
+            if self.component[bi] < self.component[to_idx(cb)] {
                 continue;
             }
-            backward[to_idx(b)] = true;
-            work.extend_from_slice(self.cfg.preds(b));
-        }
-        let root = self.root[view.operands(copy).value().index()];
-        if forward[to_idx(sb)] && backward[to_idx(sb)] && self.root.iter().enumerate().any(|(i, &r)| {
-            r == root && view.op(i) == Op::Param && self.cfg.dominates(self.owner[i], sb)
-        }) {
-            return false;
-        }
-        for &b in &self.cfg.rpo {
-            if !backward[to_idx(b)] {
-                continue;
+            if b == sb && b != cb {
+                // A loop can rebind the source before the read.
+                return false;
             }
-            let block = view.block(Block(b));
-            let start = if b == cb && !forward[to_idx(cb)] { copy + 1 } else { block.start };
-            let end = if self.cfg.succs(b).iter().any(|&s| backward[to_idx(s)]) {
-                block.end
+            let (generation, checked) = scratch.checked[bi];
+            let first = generation != copy;
+            let start = if !first {
+                checked
+            } else if b == cb {
+                copy + 1
             } else {
-                last[to_idx(b)].unwrap_or(block.end)
+                self.view.block(Block(b)).start
             };
-            if (start..end).any(|i| i != copy && clobbers(view, i, src, classify)) {
-                return false;
+            if !first && end <= start {
+                continue;
+            }
+            scratch.checked[bi] = (copy, end);
+            let offsets = &self.clobbers.offsets;
+            let writes = &self.clobbers.writes[to_idx(offsets[start])..to_idx(offsets[end])];
+            // Bound overlapping searches across the whole function. An
+            // incomplete proof leaves this allocation and its uses intact.
+            for &dst in writes {
+                if scratch.budget == 0 || dst == NONE || !provably_noalias_bases(&self.view, src, dst) {
+                    return false;
+                }
+                scratch.budget -= 1;
+            }
+            if first && b != cb {
+                let preds = self.cfg.preds(b);
+                let Some(left) = scratch.budget.checked_sub(preds.len()) else {
+                    return false;
+                };
+                scratch.budget = left;
+                for &pred in preds {
+                    scratch.pending.push((pred, self.view.block(Block(pred)).end));
+                }
             }
         }
         true
@@ -322,7 +392,7 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
         alternate: Alternate,
         users: &[usize],
         classify: &impl Fn(u32, usize) -> HeapFwdCallRole,
-        alloc: A,
+        scratch: &mut Scratch<A>,
     ) -> Option<u32> {
         if alternate == Alternate::Unproven {
             return None;
@@ -338,7 +408,8 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
         }
         let member = |v: u32| self.root[to_idx(v)] == to_u32(p);
         let mut copy = None;
-        let mut reads = Vec::new_in(alloc);
+        scratch.reads.clear();
+        let mut external_compare = false;
         for &i in users {
             let op = view.op(i);
             let mut o = view.operands(i);
@@ -356,13 +427,13 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
                 {
                     return None;
                 }
-                reads.push(i);
+                scratch.reads.push(i);
             } else if op == Op::Memcmp {
                 let _ = (o.value(), o.value());
                 if alternate == Alternate::Empty && o.value().0 != size {
                     return None;
                 }
-                reads.push(i);
+                scratch.reads.push(i);
             } else if op == Op::Call {
                 let (role, args) = call(view, i, classify);
                 match role {
@@ -384,7 +455,8 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
                         }) {
                             return None;
                         }
-                        reads.push(i);
+                        external_compare = true;
+                        scratch.reads.push(i);
                     }
                     HeapFwdCallRole::Dealloc { ptr_arg } => {
                         if !Ty(view.tys[i]).is_none() || !member(*args.get(ptr_arg)?)
@@ -400,9 +472,9 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
                             let b = self.owner[i];
                             let &[pred] = self.cfg.preds(b) else { return None };
                             let succs = self.cfg.succs(pred);
-                            if succs.len() != 2 || !zero_arm(
-                                view, view.terminator(Block(pred)), u32::from(succs[0] == b), size,
-                            ) {
+                            if succs.len() != 2 || zero_arm(
+                                view, view.terminator(Block(pred)), u32::from(succs[0] == b),
+                            ) != Some(size) {
                                 return None;
                             }
                         }
@@ -424,6 +496,22 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
             }
         }
         let (ci, src) = copy?;
+        // libc requires valid pointers even for memcmp(..., 0). Only a
+        // nonempty copy proves that the source was actually dereferenced.
+        // An empty bypass does not execute the copy at all.
+        if external_compare && (alternate == Alternate::Empty
+            || !constant_of(view, size).is_some_and(|n| n != 0))
+        {
+            let i = to_idx(src);
+            let nonnull = view.op(i) == Op::SlotAddr || (view.op(i) == Op::Param
+                && self.owner[i] == 0
+                && view.sig(SigId(view.head.sig)).params.get(i)
+                    .and_then(|p| view.facts(p))
+                    .is_some_and(|facts| facts.bits & ParamFactsRec::NONNULL != 0));
+            if !nonnull {
+                return None;
+            }
+        }
         // Invoke and asm-branch results are only available on their normal
         // edge. Dominance of the terminator's block alone cannot prove that.
         if view.op(to_idx(src)).is_terminator() || view.op(to_idx(src)) == Op::Uninit {
@@ -443,10 +531,10 @@ impl<A: Allocator + Copy> Analysis<'_, A> {
             if self.owner[ci] != self.owner[p] {
                 return None;
             }
-        } else if reads.iter().any(|&r| !precedes(ci, r)) {
+        } else if scratch.reads.iter().any(|&r| !precedes(ci, r)) {
             return None;
         }
-        self.stable(ci, src, &reads, classify, alloc).then_some(src)
+        self.stable(ci, src, scratch).then_some(src)
     }
 }
 
@@ -469,7 +557,14 @@ pub fn forward_readonly_heap_clones<A: Allocator + Copy>(
     if !cfg.dom_settled || root.iter().all(|&r| r == NONE) {
         return Ok(HeapFwdOutput { func: view.to_func_in(alloc), stats });
     }
-    let analysis = Analysis { view, cfg, owner: dce::owners(&view, &alloc), root };
+    let analysis = Analysis {
+        view,
+        component: components(&cfg, alloc),
+        clobbers: Clobbers::build(&view, &classify_call, alloc),
+        cfg,
+        owner: dce::owners(&view, &alloc),
+        root,
+    };
     let alternates = analysis.alternates(&classify_call, alloc);
     let n = view.len();
     let mut offsets = filled(n + 1, 0u32, &alloc);
@@ -484,6 +579,12 @@ pub fn forward_readonly_heap_clones<A: Allocator + Copy>(
             });
         }
     });
+    let mut scratch = Scratch {
+        reads: Vec::new_in(alloc),
+        pending: Vec::new_in(alloc),
+        checked: filled(view.blocks(), (usize::MAX, 0usize), &alloc),
+        budget: n.saturating_add(analysis.cfg.pred_data.len()).saturating_mul(8),
+    };
     let mut source = filled(n, NONE, &alloc);
     let mut unique: Vec<usize, A> = Vec::new_in(alloc);
     for (p, &r) in analysis.root.iter().enumerate() {
@@ -493,7 +594,7 @@ pub fn forward_readonly_heap_clones<A: Allocator + Copy>(
         unique.clear();
         unique.extend_from_slice(&users[to_idx(offsets[p])..to_idx(offsets[p + 1])]);
         unique.dedup();
-        if let Some(src) = analysis.source(p, alternates[p], &unique, &classify_call, alloc) {
+        if let Some(src) = analysis.source(p, alternates[p], &unique, &classify_call, &mut scratch) {
             source[p] = src;
             stats.clones_forwarded += 1;
         }

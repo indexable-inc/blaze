@@ -241,16 +241,177 @@ fn lower_ty(ty: Ty) -> Result<CicTy, CertLowerError> {
         Scalar::I16 => Ok(CicTy::Uint(16)),
         Scalar::I32 => Ok(CicTy::Uint(32)),
         Scalar::I64 => Ok(CicTy::Uint(64)),
-        _ => Err(CertLowerError::UnsupportedType { ty }),
+        Scalar::None | Scalar::I128 | Scalar::F16 | Scalar::F32 | Scalar::F64
+        | Scalar::F128 | Scalar::Ptr | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => {
+            Err(CertLowerError::UnsupportedType { ty })
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CertUnary {
+    Not, Neg,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CertBinary {
+    Add, Sub, Mul, And, Or, Xor, Shl, Lshr, Ashr, Udiv, Urem, Sdiv, Srem, Umin, Umax, Smin, Smax,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CertConvert {
+    Zext, Sext, Trunc,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CertTerm {
+    Return, Trap, Unreachable, Jump, Br, Switch,
+}
+
+/// A single, exhaustive boundary for the two proof languages. Their instruction
+/// subsets differ, but neither models semantic promises or mandatory flag effects.
+enum CertOp {
+    Param,
+    Assume,
+    Iconst,
+    IconstWide,
+    Icmp,
+    Select,
+    Freeze,
+    Bitcast,
+    Unary(CertUnary),
+    Binary(CertBinary),
+    Convert(CertConvert),
+    Term(CertTerm),
+}
+
+fn cert_op(view: View<'_>, inst: usize) -> Result<CertOp, CertLowerError> {
+    let op = view.op(inst);
+    let hints = op.info().flags.of_kind(crate::FlagKind::Hint);
+    if view.flags(inst).without(hints) != crate::Flags::NONE {
+        return Err(CertLowerError::UnsupportedOp { op, inst });
+    }
+    Ok(match op {
+        Op::Param => CertOp::Param,
+        Op::Assume => CertOp::Assume,
+        Op::Iconst => CertOp::Iconst,
+        Op::IconstWide => CertOp::IconstWide,
+        Op::Icmp => CertOp::Icmp,
+        Op::Select => CertOp::Select,
+        Op::Freeze => CertOp::Freeze,
+        Op::Bitcast => CertOp::Bitcast,
+        Op::Not => CertOp::Unary(CertUnary::Not),
+        Op::Neg => CertOp::Unary(CertUnary::Neg),
+        Op::Add => CertOp::Binary(CertBinary::Add),
+        Op::Sub => CertOp::Binary(CertBinary::Sub),
+        Op::Mul => CertOp::Binary(CertBinary::Mul),
+        Op::And => CertOp::Binary(CertBinary::And),
+        Op::Or => CertOp::Binary(CertBinary::Or),
+        Op::Xor => CertOp::Binary(CertBinary::Xor),
+        Op::Shl => CertOp::Binary(CertBinary::Shl),
+        Op::Lshr => CertOp::Binary(CertBinary::Lshr),
+        Op::Ashr => CertOp::Binary(CertBinary::Ashr),
+        Op::Udiv => CertOp::Binary(CertBinary::Udiv),
+        Op::Urem => CertOp::Binary(CertBinary::Urem),
+        Op::Sdiv => CertOp::Binary(CertBinary::Sdiv),
+        Op::Srem => CertOp::Binary(CertBinary::Srem),
+        Op::Umin => CertOp::Binary(CertBinary::Umin),
+        Op::Umax => CertOp::Binary(CertBinary::Umax),
+        Op::Smin => CertOp::Binary(CertBinary::Smin),
+        Op::Smax => CertOp::Binary(CertBinary::Smax),
+        Op::Zext => CertOp::Convert(CertConvert::Zext),
+        Op::Sext => CertOp::Convert(CertConvert::Sext),
+        Op::Trunc => CertOp::Convert(CertConvert::Trunc),
+        Op::Return => CertOp::Term(CertTerm::Return),
+        Op::Trap => CertOp::Term(CertTerm::Trap),
+        Op::Unreachable => CertOp::Term(CertTerm::Unreachable),
+        Op::Jump => CertOp::Term(CertTerm::Jump),
+        Op::Br => CertOp::Term(CertTerm::Br),
+        Op::Switch => CertOp::Term(CertTerm::Switch),
+        Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Uninit | Op::Rotl | Op::Rotr
+        | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat | Op::UsubSat
+        | Op::SsubSat | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow
+        | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz
+        | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Fcmp | Op::Fpext | Op::Fptrunc
+        | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Fadd | Op::Fsub
+        | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum
+        | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor
+        | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd
+        | Op::PtrAdd | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr
+        | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive
+        | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset
+        | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg
+        | Op::Fence | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle
+        | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
+        | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax
+        | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
+        | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter
+        | Op::Call | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::Project
+        | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Resume
+        | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect
+        | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier
+        | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
+        | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave
+        | Op::StackRestore => {
+            return Err(CertLowerError::UnsupportedOp { op, inst });
+        }
+    })
+}
+
+/// A completed tail includes only this block and its successors. The caller
+/// still applies its own traps and assumptions. In verified SSA, external
+/// operands dominate their uses, so only block parameters can introduce new
+/// path-dependent bindings. Give every parameterized entry a fresh scope,
+/// inherited by its parameter-free descendants and restored on unwind.
+#[derive(Clone, Copy)]
+enum Tail<T> {
+    Fresh,
+    Visiting,
+    Done { scope: u32, value: T },
+}
+
+struct TailMemo<'s, T> {
+    blocks: &'s mut [Tail<T>],
+    visits: u32,
+    scope: u32,
+}
+
+impl<T: Copy> TailMemo<'_, T> {
+    fn enter(&mut self, block: Block, has_params: bool) -> Result<Option<T>, CertLowerError> {
+        let bi = block.index();
+        if matches!(self.blocks[bi], Tail::Visiting) {
+            return Err(CertLowerError::LoopNotSupported { block });
+        }
+        if self.visits >= MAX_LOWER_VISITS {
+            return Err(CertLowerError::ComplexityLimitExceeded { limit: MAX_LOWER_VISITS });
+        }
+        self.visits += 1;
+        if has_params {
+            self.scope = self.visits;
+        }
+        if let Tail::Done { scope, value } = self.blocks[bi] {
+            if scope == self.scope {
+                return Ok(Some(value));
+            }
+        }
+        self.blocks[bi] = Tail::Visiting;
+        Ok(None)
+    }
+
+    fn finish(&mut self, block: Block, parent: u32, result: Result<T, CertLowerError>) {
+        self.blocks[block.index()] = match result {
+            Ok(value) => Tail::Done { scope: self.scope, value },
+            Err(_) => Tail::Fresh,
+        };
+        self.scope = parent;
     }
 }
 
 struct LowerCtx<'a, 's> {
     cic: CicFn<'a>,
     val_env: &'s mut [Option<CicExprId>],
-    visiting: &'s mut [bool],
+    tails: TailMemo<'s, CicExprId>,
     undo: &'s mut Vec<(usize, Option<CicExprId>)>,
-    visits: u32,
     alloc: Alloc<'a>,
 }
 
@@ -319,7 +480,8 @@ impl<'a> LowerCtx<'a, '_> {
 
 /// Lowers a single-entry pure scalar SSA DAG LIR [`View`] into a [`CicFn`].
 ///
-/// Rejects loops, memory operations, calls, floats, vectors, and multi-value returns with a typed
+/// Rejects loops, memory operations, calls, floats, vectors, division, remainder,
+/// unmodeled semantic flags and multi-value returns with a typed
 /// [`CertLowerError`] (Rule 3: no silent fallback).
 pub fn lower_lir_to_cic<'a>(
     name: &str,
@@ -366,15 +528,15 @@ pub fn lower_lir_to_cic<'a>(
         val_env[inst] = Some(expr);
     }
 
-    let mut visiting = {
+    let mut tails = {
         let scratch_alloc = alloc;
         LinearGuard::new(
             with alloc = scratch_alloc { Vec::with_capacity(view.blocks()) },
-            move |v: Vec<bool>| with alloc = scratch_alloc { v.free() },
+            move |v: Vec<Tail<CicExprId>>| with alloc = scratch_alloc { v.free() },
         )
     };
     for _ in 0..view.blocks() {
-        with alloc = alloc { visiting.push(false) };
+        with alloc = alloc { tails.push(Tail::Fresh) };
     }
     let mut undo = {
         let scratch_alloc = alloc;
@@ -384,7 +546,13 @@ pub fn lower_lir_to_cic<'a>(
         )
     };
 
-    let mut ctx = LowerCtx { cic, val_env: &mut val_env, visiting: &mut visiting, undo: &mut undo, visits: 0, alloc };
+    let mut ctx = LowerCtx {
+        cic,
+        val_env: &mut val_env,
+        tails: TailMemo { blocks: &mut tails, visits: 0, scope: 0 },
+        undo: &mut undo,
+        alloc,
+    };
     let body = lower_block(view, Block(0), ret_ty, &mut ctx)?;
     ctx.cic.set_body(body);
     Ok(ctx.cic)
@@ -443,18 +611,14 @@ fn lower_block<'a>(
             reason: "block index out of bounds",
         });
     }
-    if ctx.visiting[bi] {
-        return Err(CertLowerError::LoopNotSupported { block });
+    let parent = ctx.tails.scope;
+    if let Some(value) = ctx.tails.enter(block, view.params(block).len() != 0)? {
+        return Ok(value);
     }
-    ctx.visits = ctx.visits.saturating_add(1);
-    if ctx.visits > MAX_LOWER_VISITS {
-        return Err(CertLowerError::ComplexityLimitExceeded { limit: MAX_LOWER_VISITS });
-    }
-    ctx.visiting[bi] = true;
     let undo_mark = ctx.undo.len();
     let res = lower_block_inner(view, block, ret_ty, ctx);
     ctx.unwind(undo_mark);
-    ctx.visiting[bi] = false;
+    ctx.tails.finish(block, parent, res);
     res
 }
 
@@ -484,15 +648,14 @@ fn lower_block_inner<'a>(
         )
     };
     for inst in view.block(block) {
-        let op = view.op(inst);
-        match op {
-            Op::Param => {}
-            Op::Assume => {
+        match cert_op(view, inst)? {
+            CertOp::Param => {}
+            CertOp::Assume => {
                 let mut ops = view.operands(inst);
                 let cond = ctx.lookup(ops.value().index(), inst)?;
                 with alloc = ctx.alloc { assumes.push(cond) };
             }
-            Op::Iconst => {
+            CertOp::Iconst => {
                 let ty = Ty(view.tys[inst]);
                 let cic_ty = lower_ty(ty)?;
                 let width = ty.bits(view.head.ptr_bits);
@@ -504,7 +667,7 @@ fn lower_block_inner<'a>(
                 };
                 ctx.bind(inst, expr);
             }
-            Op::IconstWide => {
+            CertOp::IconstWide => {
                 let ty = Ty(view.tys[inst]);
                 let cic_ty = lower_ty(ty)?;
                 let width = ty.bits(view.head.ptr_bits);
@@ -517,31 +680,19 @@ fn lower_block_inner<'a>(
                 };
                 ctx.bind(inst, expr);
             }
-            Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::Udiv
-            | Op::Sdiv
-            | Op::Urem
-            | Op::Srem
-            | Op::And
-            | Op::Or
-            | Op::Xor
-            | Op::Shl
-            | Op::Lshr
-            | Op::Ashr => {
+            CertOp::Binary(op) => {
                 let expr = lower_binary(view, inst, op, ctx)?;
                 ctx.bind(inst, expr);
             }
-            Op::Neg | Op::Not => {
+            CertOp::Unary(op) => {
                 let expr = lower_unary(view, inst, op, ctx)?;
                 ctx.bind(inst, expr);
             }
-            Op::Icmp => {
+            CertOp::Icmp => {
                 let expr = lower_icmp(view, inst, ctx)?;
                 ctx.bind(inst, expr);
             }
-            Op::Select => {
+            CertOp::Select => {
                 let ty = Ty(view.tys[inst]);
                 let _ = lower_ty(ty)?;
                 let mut ops = view.operands(inst);
@@ -551,42 +702,42 @@ fn lower_block_inner<'a>(
                 let expr = ctx.push(CicExpr::Select { cond, then_val, else_val })?;
                 ctx.bind(inst, expr);
             }
-            Op::Zext | Op::Sext | Op::Trunc => {
+            CertOp::Convert(op) => {
                 let expr = lower_convert(view, inst, op, ctx)?;
                 ctx.bind(inst, expr);
             }
-            Op::Freeze => {
+            CertOp::Freeze => {
                 let ty = Ty(view.tys[inst]);
                 let _ = lower_ty(ty)?;
                 let mut ops = view.operands(inst);
                 let val = ctx.lookup(ops.value().index(), inst)?;
                 ctx.bind(inst, val);
             }
-            Op::Return => {
+            CertOp::Term(CertTerm::Return) => {
                 let mut ops = view.operands(inst);
                 let vals = ops.values();
-                let res = match (vals.len(), ret_ty) {
-                    (0, CicTy::Unit) => ctx.push(CicExpr::UintLit(0))?,
-                    (1, _) => ctx.lookup(vals.get(0).index(), inst)?,
-                    (count, _) => return Err(CertLowerError::UnsupportedMultiReturn { count }),
+                let res = match vals.len() {
+                    0 if ret_ty == CicTy::Unit => ctx.push(CicExpr::UintLit(0))?,
+                    1 => ctx.lookup(vals.get(0).index(), inst)?,
+                    count => return Err(CertLowerError::UnsupportedMultiReturn { count }),
                 };
                 return wrap_assumes(&assumes, res, ctx);
             }
-            Op::Trap => {
+            CertOp::Term(CertTerm::Trap) => {
                 let trap = ctx.push(CicExpr::Trap)?;
                 return wrap_assumes(&assumes, trap, ctx);
             }
-            Op::Unreachable => {
+            CertOp::Term(CertTerm::Unreachable) => {
                 let ub = ctx.push(CicExpr::Ub)?;
                 return wrap_assumes(&assumes, ub, ctx);
             }
-            Op::Jump => {
+            CertOp::Term(CertTerm::Jump) => {
                 let mut ops = view.operands(inst);
                 let target = ops.target();
                 let res = lower_target(view, target, ret_ty, inst, ctx)?;
                 return wrap_assumes(&assumes, res, ctx);
             }
-            Op::Br => {
+            CertOp::Term(CertTerm::Br) => {
                 let mut ops = view.operands(inst);
                 let cond = ctx.lookup(ops.value().index(), inst)?;
                 let then_target = ops.target();
@@ -596,7 +747,7 @@ fn lower_block_inner<'a>(
                 let res = ctx.push(CicExpr::Select { cond, then_val, else_val })?;
                 return wrap_assumes(&assumes, res, ctx);
             }
-            Op::Switch => {
+            CertOp::Term(CertTerm::Switch) => {
                 let mut ops = view.operands(inst);
                 let scrut_val = ops.value();
                 let scrut_ty = view.ty(scrut_val);
@@ -633,7 +784,7 @@ fn lower_block_inner<'a>(
                 }
                 return wrap_assumes(&assumes, acc, ctx);
             }
-            _ => return Err(CertLowerError::UnsupportedOp { op, inst }),
+            CertOp::Bitcast => return Err(CertLowerError::UnsupportedOp { op: view.op(inst), inst }),
         }
     }
     Err(CertLowerError::MalformedIr {
@@ -645,7 +796,7 @@ fn lower_block_inner<'a>(
 fn lower_unary<'a>(
     view: View<'_>,
     inst: usize,
-    op: Op,
+    op: CertUnary,
     ctx: &mut LowerCtx<'a, '_>,
 ) -> Result<CicExprId, CertLowerError> {
     let ty = Ty(view.tys[inst]);
@@ -654,24 +805,26 @@ fn lower_unary<'a>(
     let mut ops = view.operands(inst);
     let arg = ctx.lookup(ops.value().index(), inst)?;
     match (op, cic_ty) {
-        (Op::Not, CicTy::Bool) => ctx.push(CicExpr::UnOp { op: CicUnOp::Not, arg }),
-        (Op::Neg, CicTy::Bool) => Ok(arg),
-        (Op::Not, _) => {
+        (CertUnary::Not, CicTy::Bool) => ctx.push(CicExpr::UnOp { op: CicUnOp::Not, arg }),
+        (CertUnary::Neg, CicTy::Bool) => Ok(arg),
+        (CertUnary::Not, CicTy::Uint(_)) => {
             let raw = ctx.push(CicExpr::UnOp { op: CicUnOp::BitNot, arg })?;
             ctx.mask_if_narrow(raw, bits)
         }
-        (Op::Neg, _) => {
+        (CertUnary::Neg, CicTy::Uint(_)) => {
             let raw = ctx.push(CicExpr::UnOp { op: CicUnOp::Neg, arg })?;
             ctx.mask_if_narrow(raw, bits)
         }
-        _ => Err(CertLowerError::UnsupportedOp { op, inst }),
+        (CertUnary::Not | CertUnary::Neg, CicTy::Nat | CicTy::Int(_) | CicTy::Unit) => {
+            Err(CertLowerError::UnsupportedType { ty })
+        }
     }
 }
 
 fn lower_binary<'a>(
     view: View<'_>,
     inst: usize,
-    op: Op,
+    op: CertBinary,
     ctx: &mut LowerCtx<'a, '_>,
 ) -> Result<CicExprId, CertLowerError> {
     let ty = Ty(view.tys[inst]);
@@ -683,41 +836,45 @@ fn lower_binary<'a>(
 
     if cic_ty == CicTy::Bool {
         return match op {
-            Op::And | Op::Mul => ctx.push(CicExpr::BinOp { op: CicBinOp::And, lhs, rhs }),
-            Op::Or => ctx.push(CicExpr::BinOp { op: CicBinOp::Or, lhs, rhs }),
-            Op::Xor | Op::Add | Op::Sub => {
+            CertBinary::And | CertBinary::Mul => ctx.push(CicExpr::BinOp { op: CicBinOp::And, lhs, rhs }),
+            CertBinary::Or => ctx.push(CicExpr::BinOp { op: CicBinOp::Or, lhs, rhs }),
+            CertBinary::Xor | CertBinary::Add | CertBinary::Sub => {
                 ctx.push(CicExpr::BinOp { op: CicBinOp::Ne, lhs, rhs })
             }
-            _ => Err(CertLowerError::UnsupportedOp { op, inst }),
+            CertBinary::Shl | CertBinary::Lshr | CertBinary::Ashr
+            | CertBinary::Udiv | CertBinary::Urem | CertBinary::Sdiv | CertBinary::Srem
+            | CertBinary::Umin | CertBinary::Umax | CertBinary::Smin | CertBinary::Smax => {
+                Err(CertLowerError::UnsupportedOp { op: view.op(inst), inst })
+            }
         };
     }
 
     match op {
-        Op::Add => {
+        CertBinary::Add => {
             let raw = ctx.push(CicExpr::BinOp { op: CicBinOp::Add, lhs, rhs })?;
             ctx.mask_if_narrow(raw, bits)
         }
-        Op::Sub => {
+        CertBinary::Sub => {
             let raw = ctx.push(CicExpr::BinOp { op: CicBinOp::Sub, lhs, rhs })?;
             ctx.mask_if_narrow(raw, bits)
         }
-        Op::Mul => {
+        CertBinary::Mul => {
             let raw = ctx.push(CicExpr::BinOp { op: CicBinOp::Mul, lhs, rhs })?;
             ctx.mask_if_narrow(raw, bits)
         }
-        Op::And => ctx.push(CicExpr::BinOp { op: CicBinOp::BitAnd, lhs, rhs }),
-        Op::Or => ctx.push(CicExpr::BinOp { op: CicBinOp::BitOr, lhs, rhs }),
-        Op::Xor => ctx.push(CicExpr::BinOp { op: CicBinOp::BitXor, lhs, rhs }),
-        Op::Shl => {
+        CertBinary::And => ctx.push(CicExpr::BinOp { op: CicBinOp::BitAnd, lhs, rhs }),
+        CertBinary::Or => ctx.push(CicExpr::BinOp { op: CicBinOp::BitOr, lhs, rhs }),
+        CertBinary::Xor => ctx.push(CicExpr::BinOp { op: CicBinOp::BitXor, lhs, rhs }),
+        CertBinary::Shl => {
             let amt = ctx.mask_shift_amt(rhs, bits)?;
             let raw = ctx.push(CicExpr::BinOp { op: CicBinOp::Shl, lhs, rhs: amt })?;
             ctx.mask_if_narrow(raw, bits)
         }
-        Op::Lshr => {
+        CertBinary::Lshr => {
             let amt = ctx.mask_shift_amt(rhs, bits)?;
             ctx.push(CicExpr::BinOp { op: CicBinOp::Shr, lhs, rhs: amt })
         }
-        Op::Ashr => {
+        CertBinary::Ashr => {
             let amt = ctx.mask_shift_amt(rhs, bits)?;
             let lshr = ctx.push(CicExpr::BinOp { op: CicBinOp::Shr, lhs, rhs: amt })?;
             let sign_bit = ctx.push(CicExpr::UintLit(1u64 << (bits - 1)))?;
@@ -743,71 +900,12 @@ fn lower_binary<'a>(
             let filled = ctx.push(CicExpr::BinOp { op: CicBinOp::BitOr, lhs: lshr, rhs: fill })?;
             ctx.push(CicExpr::Select { cond: is_neg, then_val: filled, else_val: lshr })
         }
-        Op::Udiv => ctx.push(CicExpr::BinOp { op: CicBinOp::Div, lhs, rhs }),
-        Op::Urem => ctx.push(CicExpr::BinOp { op: CicBinOp::Rem, lhs, rhs }),
-        Op::Sdiv | Op::Srem => lower_signed_div_rem(op, lhs, rhs, bits, ctx),
-        _ => Err(CertLowerError::UnsupportedOp { op, inst }),
-    }
-}
-
-fn lower_signed_div_rem<'a>(
-    op: Op,
-    lhs: CicExprId,
-    rhs: CicExprId,
-    bits: u32,
-    ctx: &mut LowerCtx<'a, '_>,
-) -> Result<CicExprId, CertLowerError> {
-    let sign_mask_u64 = 1u64 << (bits - 1);
-    let all_ones_u64 = width_mask(bits);
-    let zero = ctx.push(CicExpr::UintLit(0))?;
-    let sign_bit = ctx.push(CicExpr::UintLit(sign_mask_u64))?;
-    let neg_one = ctx.push(CicExpr::UintLit(all_ones_u64))?;
-
-    let rhs_zero = ctx.push(CicExpr::BinOp { op: CicBinOp::Eq, lhs: rhs, rhs: zero })?;
-    let lhs_min = ctx.push(CicExpr::BinOp { op: CicBinOp::Eq, lhs, rhs: sign_bit })?;
-    let rhs_neg_one = ctx.push(CicExpr::BinOp { op: CicBinOp::Eq, lhs: rhs, rhs: neg_one })?;
-    let is_overflow = ctx.push(CicExpr::BinOp {
-        op: CicBinOp::And,
-        lhs: lhs_min,
-        rhs: rhs_neg_one,
-    })?;
-
-    let a_sign = ctx.push(CicExpr::BinOp { op: CicBinOp::BitAnd, lhs, rhs: sign_bit })?;
-    let a_neg = ctx.push(CicExpr::BinOp { op: CicBinOp::Ne, lhs: a_sign, rhs: zero })?;
-    let b_sign = ctx.push(CicExpr::BinOp { op: CicBinOp::BitAnd, lhs: rhs, rhs: sign_bit })?;
-    let b_neg = ctx.push(CicExpr::BinOp { op: CicBinOp::Ne, lhs: b_sign, rhs: zero })?;
-
-    let neg_a_raw = ctx.push(CicExpr::UnOp { op: CicUnOp::Neg, arg: lhs })?;
-    let neg_a = ctx.mask_if_narrow(neg_a_raw, bits)?;
-    let abs_a = ctx.push(CicExpr::Select { cond: a_neg, then_val: neg_a, else_val: lhs })?;
-
-    let neg_b_raw = ctx.push(CicExpr::UnOp { op: CicUnOp::Neg, arg: rhs })?;
-    let neg_b = ctx.mask_if_narrow(neg_b_raw, bits)?;
-    let abs_b = ctx.push(CicExpr::Select { cond: b_neg, then_val: neg_b, else_val: rhs })?;
-
-    let trap = ctx.push(CicExpr::Trap)?;
-    if op == Op::Sdiv {
-        let q = ctx.push(CicExpr::BinOp { op: CicBinOp::Div, lhs: abs_a, rhs: abs_b })?;
-        let neg_q_raw = ctx.push(CicExpr::UnOp { op: CicUnOp::Neg, arg: q })?;
-        let neg_q = ctx.mask_if_narrow(neg_q_raw, bits)?;
-        let diff_sign = ctx.push(CicExpr::BinOp { op: CicBinOp::Ne, lhs: a_neg, rhs: b_neg })?;
-        let signed_q =
-            ctx.push(CicExpr::Select { cond: diff_sign, then_val: neg_q, else_val: q })?;
-        let bad = ctx.push(CicExpr::BinOp {
-            op: CicBinOp::Or,
-            lhs: rhs_zero,
-            rhs: is_overflow,
-        })?;
-        ctx.push(CicExpr::Select { cond: bad, then_val: trap, else_val: signed_q })
-    } else {
-        let r = ctx.push(CicExpr::BinOp { op: CicBinOp::Rem, lhs: abs_a, rhs: abs_b })?;
-        let neg_r_raw = ctx.push(CicExpr::UnOp { op: CicUnOp::Neg, arg: r })?;
-        let neg_r = ctx.mask_if_narrow(neg_r_raw, bits)?;
-        let signed_r = ctx.push(CicExpr::Select { cond: a_neg, then_val: neg_r, else_val: r })?;
-        // Per LIR semantics (`arith.rs`): `MIN % -1` evaluates to `0`, only division by zero traps.
-        let non_zero_res =
-            ctx.push(CicExpr::Select { cond: is_overflow, then_val: zero, else_val: signed_r })?;
-        ctx.push(CicExpr::Select { cond: rhs_zero, then_val: trap, else_val: non_zero_res })
+        // CIC expression values can be discarded or selected lazily. A division or
+        // remainder must trap eagerly even when its SSA result is never demanded.
+        CertBinary::Udiv | CertBinary::Urem | CertBinary::Sdiv | CertBinary::Srem
+        | CertBinary::Umin | CertBinary::Umax | CertBinary::Smin | CertBinary::Smax => {
+            Err(CertLowerError::UnsupportedOp { op: view.op(inst), inst })
+        }
     }
 }
 
@@ -848,34 +946,30 @@ fn lower_icmp<'a>(
         };
     }
 
-    match cond {
-        IntCond::Eq => ctx.push(CicExpr::BinOp { op: CicBinOp::Eq, lhs, rhs }),
-        IntCond::Ne => ctx.push(CicExpr::BinOp { op: CicBinOp::Ne, lhs, rhs }),
-        IntCond::Ult => ctx.push(CicExpr::BinOp { op: CicBinOp::Lt, lhs, rhs }),
-        IntCond::Ule => ctx.push(CicExpr::BinOp { op: CicBinOp::Le, lhs, rhs }),
-        IntCond::Ugt => ctx.push(CicExpr::BinOp { op: CicBinOp::Gt, lhs, rhs }),
-        IntCond::Uge => ctx.push(CicExpr::BinOp { op: CicBinOp::Ge, lhs, rhs }),
-        IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => {
-            // Exact order-preserving bijection between w-bit two's-complement and unsigned order:
-            // toggle the sign bit `(1 << (bits - 1))` on both operands.
-            let bias = ctx.push(CicExpr::UintLit(1u64 << (bits - 1)))?;
-            let bl = ctx.push(CicExpr::BinOp { op: CicBinOp::BitXor, lhs, rhs: bias })?;
-            let br = ctx.push(CicExpr::BinOp { op: CicBinOp::BitXor, lhs: rhs, rhs: bias })?;
-            let cmp = match cond {
-                IntCond::Slt => CicBinOp::Lt,
-                IntCond::Sle => CicBinOp::Le,
-                IntCond::Sgt => CicBinOp::Gt,
-                _ => CicBinOp::Ge,
-            };
-            ctx.push(CicExpr::BinOp { op: cmp, lhs: bl, rhs: br })
-        }
-    }
+    let cmp = match cond {
+        IntCond::Eq => CicBinOp::Eq,
+        IntCond::Ne => CicBinOp::Ne,
+        IntCond::Ult | IntCond::Slt => CicBinOp::Lt,
+        IntCond::Ule | IntCond::Sle => CicBinOp::Le,
+        IntCond::Ugt | IntCond::Sgt => CicBinOp::Gt,
+        IntCond::Uge | IntCond::Sge => CicBinOp::Ge,
+    };
+    // Toggle both sign bits to map signed order to unsigned order.
+    let (lhs, rhs) = if matches!(cond, IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge) {
+        let bias = ctx.push(CicExpr::UintLit(1u64 << (bits - 1)))?;
+        let bl = ctx.push(CicExpr::BinOp { op: CicBinOp::BitXor, lhs, rhs: bias })?;
+        let br = ctx.push(CicExpr::BinOp { op: CicBinOp::BitXor, lhs: rhs, rhs: bias })?;
+        (bl, br)
+    } else {
+        (lhs, rhs)
+    };
+    ctx.push(CicExpr::BinOp { op: cmp, lhs, rhs })
 }
 
 fn lower_convert<'a>(
     view: View<'_>,
     inst: usize,
-    op: Op,
+    op: CertConvert,
     ctx: &mut LowerCtx<'a, '_>,
 ) -> Result<CicExprId, CertLowerError> {
     let dst_ty = Ty(view.tys[inst]);
@@ -889,7 +983,7 @@ fn lower_convert<'a>(
     let src = ctx.lookup(src_v.index(), inst)?;
 
     match op {
-        Op::Zext => {
+        CertConvert::Zext => {
             if src_cic == CicTy::Bool {
                 let one = ctx.push(CicExpr::UintLit(1))?;
                 let zero = ctx.push(CicExpr::UintLit(0))?;
@@ -898,7 +992,7 @@ fn lower_convert<'a>(
                 ctx.mask_if_narrow(src, src_bits)
             }
         }
-        Op::Trunc => {
+        CertConvert::Trunc => {
             if dst_cic == CicTy::Bool {
                 let one = ctx.push(CicExpr::UintLit(1))?;
                 let zero = ctx.push(CicExpr::UintLit(0))?;
@@ -908,7 +1002,7 @@ fn lower_convert<'a>(
                 ctx.mask_if_narrow(src, dst_bits)
             }
         }
-        Op::Sext => {
+        CertConvert::Sext => {
             if src_cic == CicTy::Bool {
                 let all_ones = ctx.push(CicExpr::UintLit(width_mask(dst_bits)))?;
                 let zero = ctx.push(CicExpr::UintLit(0))?;
@@ -937,7 +1031,6 @@ fn lower_convert<'a>(
                 ctx.push(CicExpr::Select { cond: is_neg, then_val: extended, else_val: low })
             }
         }
-        _ => Err(CertLowerError::UnsupportedOp { op, inst }),
     }
 }
 
@@ -1203,7 +1296,10 @@ fn lower_bv_ty(ty: Ty) -> Result<BvScalarTy, CertLowerError> {
         Scalar::I16 => Ok(BvScalarTy::Bits(16)),
         Scalar::I32 => Ok(BvScalarTy::Bits(32)),
         Scalar::I64 => Ok(BvScalarTy::Bits(64)),
-        _ => Err(CertLowerError::UnsupportedType { ty }),
+        Scalar::None | Scalar::I128 | Scalar::F16 | Scalar::F32 | Scalar::F64
+        | Scalar::F128 | Scalar::Ptr | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => {
+            Err(CertLowerError::UnsupportedType { ty })
+        }
     }
 }
 
@@ -1229,9 +1325,8 @@ fn lower_bv_ret_ty(view: View<'_>) -> Result<BvScalarTy, CertLowerError> {
 struct BvLowerCtx<'a, 'b, 's> {
     bv: &'b mut BvBuilder<'a>,
     val_env: &'s mut [Option<BvVal>],
-    visiting: &'s mut [bool],
+    tails: TailMemo<'s, BvOutcome>,
     undo: &'s mut Vec<(usize, Option<BvVal>)>,
-    visits: u32,
     nodes: usize,
     alloc: Alloc<'a>,
 }
@@ -1361,7 +1456,9 @@ fn bv_val_ite(
                 Ok(BvVal::Bv { id: res, width: tw, known_const: kc })
             }
         }
-        _ => Err(CertLowerError::MalformedIr {
+        (BvVal::Unit, BvVal::Bool(_) | BvVal::Bv { .. })
+        | (BvVal::Bool(_), BvVal::Unit | BvVal::Bv { .. })
+        | (BvVal::Bv { .. }, BvVal::Unit | BvVal::Bool(_) | BvVal::Bv { .. }) => Err(CertLowerError::MalformedIr {
             inst: at_inst,
             reason: "select/branch arms have mismatched bitvector types",
         }),
@@ -1388,7 +1485,7 @@ fn finish_block_outcome(
     term: BvOutcome,
 ) -> BvOutcome {
     let gated_term_trap = match (block_ub, term.trap) {
-        (_, None) => None,
+        (None | Some(_), None) => None,
         (None, Some(t)) => Some(t),
         (Some(u), Some(t)) => {
             let not_u = bv.pred_not(u);
@@ -1396,7 +1493,7 @@ fn finish_block_outcome(
         }
     };
     let gated_term_ub = match (block_trap, term.ub) {
-        (_, None) => None,
+        (None | Some(_), None) => None,
         (None, Some(u)) => Some(u),
         (Some(t), Some(u)) => {
             let not_t = bv.pred_not(t);
@@ -1428,15 +1525,15 @@ fn lower_view_into_bv<'a>(
     for (p_inst, &param_val) in view.params(Block(0)).zip(shared_params.iter()) {
         val_env[p_inst] = Some(param_val);
     }
-    let mut visiting = {
+    let mut tails = {
         let scratch_alloc = alloc;
         LinearGuard::new(
             with alloc = scratch_alloc { Vec::with_capacity(view.blocks()) },
-            move |v: Vec<bool>| with alloc = scratch_alloc { v.free() },
+            move |v: Vec<Tail<BvOutcome>>| with alloc = scratch_alloc { v.free() },
         )
     };
     for _ in 0..view.blocks() {
-        with alloc = alloc { visiting.push(false) };
+        with alloc = alloc { tails.push(Tail::Fresh) };
     }
     let mut undo = {
         let scratch_alloc = alloc;
@@ -1445,7 +1542,14 @@ fn lower_view_into_bv<'a>(
             move |v: Vec<(usize, Option<BvVal>)>| with alloc = scratch_alloc { v.free() },
         )
     };
-    let mut ctx = BvLowerCtx { bv, val_env: &mut val_env, visiting: &mut visiting, undo: &mut undo, visits: 0, nodes: 0, alloc };
+    let mut ctx = BvLowerCtx {
+        bv,
+        val_env: &mut val_env,
+        tails: TailMemo { blocks: &mut tails, visits: 0, scope: 0 },
+        undo: &mut undo,
+        nodes: 0,
+        alloc,
+    };
     lower_bv_block(view, Block(0), ret_ty, &mut ctx)
 }
 
@@ -1501,22 +1605,19 @@ fn lower_bv_block<'a, 'b>(
             reason: "block index out of bounds",
         });
     }
-    if ctx.visiting[bi] {
-        return Err(CertLowerError::LoopNotSupported { block });
+    let parent = ctx.tails.scope;
+    if let Some(value) = ctx.tails.enter(block, view.params(block).len() != 0)? {
+        return Ok(value);
     }
-    ctx.visits = ctx.visits.saturating_add(1);
-    if ctx.visits > MAX_LOWER_VISITS {
-        return Err(CertLowerError::ComplexityLimitExceeded { limit: MAX_LOWER_VISITS });
-    }
-    ctx.visiting[bi] = true;
     let undo_mark = ctx.undo.len();
     let res = lower_bv_block_inner(view, block, ret_ty, ctx);
     ctx.unwind(undo_mark);
-    ctx.visiting[bi] = false;
+    ctx.tails.finish(block, parent, res);
     res
 }
 
 struct BlockBodyState {
+    term: CertTerm,
     term_inst: usize,
     trap: Option<PredId>,
     ub: Option<PredId>,
@@ -1531,10 +1632,9 @@ fn lower_bv_block_prefix<'a, 'b>(
     let mut block_ub: Option<PredId> = None;
 
     for inst in view.block(block) {
-        let op = view.op(inst);
-        match op {
-            Op::Param => {}
-            Op::Assume => {
+        match cert_op(view, inst)? {
+            CertOp::Param => {}
+            CertOp::Assume => {
                 ctx.bump_node()?;
                 let mut ops = view.operands(inst);
                 let BvVal::Bool(cond) = ctx.lookup(ops.value().index(), inst)? else {
@@ -1553,7 +1653,7 @@ fn lower_bv_block_prefix<'a, 'b>(
                 };
                 block_ub = opt_pred_or(ctx.bv, block_ub, Some(gated_ub));
             }
-            Op::Iconst => {
+            CertOp::Iconst => {
                 ctx.bump_node()?;
                 let ty = Ty(view.tys[inst]);
                 let bv_ty = lower_bv_ty(ty)?;
@@ -1574,7 +1674,7 @@ fn lower_bv_block_prefix<'a, 'b>(
                 };
                 ctx.bind(inst, val);
             }
-            Op::IconstWide => {
+            CertOp::IconstWide => {
                 ctx.bump_node()?;
                 let ty = Ty(view.tys[inst]);
                 let bv_ty = lower_bv_ty(ty)?;
@@ -1596,23 +1696,7 @@ fn lower_bv_block_prefix<'a, 'b>(
                 };
                 ctx.bind(inst, val);
             }
-            Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::Udiv
-            | Op::Sdiv
-            | Op::Urem
-            | Op::Srem
-            | Op::And
-            | Op::Or
-            | Op::Xor
-            | Op::Shl
-            | Op::Lshr
-            | Op::Ashr
-            | Op::Umin
-            | Op::Umax
-            | Op::Smin
-            | Op::Smax => {
+            CertOp::Binary(op) => {
                 let (val, op_trap) = lower_bv_binary(view, inst, op, ctx)?;
                 if let Some(t) = op_trap {
                     let gated_trap = match block_ub {
@@ -1626,15 +1710,15 @@ fn lower_bv_block_prefix<'a, 'b>(
                 }
                 ctx.bind(inst, val);
             }
-            Op::Neg | Op::Not => {
+            CertOp::Unary(op) => {
                 let val = lower_bv_unary(view, inst, op, ctx)?;
                 ctx.bind(inst, val);
             }
-            Op::Icmp => {
+            CertOp::Icmp => {
                 let val = lower_bv_icmp(view, inst, ctx)?;
                 ctx.bind(inst, val);
             }
-            Op::Select => {
+            CertOp::Select => {
                 ctx.bump_node()?;
                 let ty = Ty(view.tys[inst]);
                 let _ = lower_bv_ty(ty)?;
@@ -1650,32 +1734,33 @@ fn lower_bv_block_prefix<'a, 'b>(
                 let val = bv_val_ite(ctx.bv, cond, then_val, else_val, inst)?;
                 ctx.bind(inst, val);
             }
-            Op::Zext | Op::Sext | Op::Trunc => {
+            CertOp::Convert(op) => {
                 let val = lower_bv_convert(view, inst, op, ctx)?;
                 ctx.bind(inst, val);
             }
-            Op::Freeze => {
+            CertOp::Freeze => {
                 let ty = Ty(view.tys[inst]);
                 let _ = lower_bv_ty(ty)?;
                 let mut ops = view.operands(inst);
                 let val = ctx.lookup(ops.value().index(), inst)?;
                 ctx.bind(inst, val);
             }
-            Op::Bitcast => {
+            CertOp::Bitcast => {
                 let dst_ty = lower_bv_ty(Ty(view.tys[inst]))?;
                 let mut ops = view.operands(inst);
                 let src_v = ops.value();
                 let src_ty = lower_bv_ty(view.ty(src_v))?;
                 if dst_ty != src_ty {
-                    return Err(CertLowerError::UnsupportedOp { op, inst });
+                    return Err(CertLowerError::UnsupportedOp { op: view.op(inst), inst });
                 }
                 let val = ctx.lookup(src_v.index(), inst)?;
                 ctx.bind(inst, val);
             }
-            Op::Return | Op::Trap | Op::Unreachable | Op::Jump | Op::Br | Op::Switch => {
-                return Ok(BlockBodyState { term_inst: inst, trap: block_trap, ub: block_ub });
+            CertOp::Term(term) => {
+                return Ok(BlockBodyState {
+                    term, term_inst: inst, trap: block_trap, ub: block_ub,
+                });
             }
-            _ => return Err(CertLowerError::UnsupportedOp { op, inst }),
         }
     }
     Err(CertLowerError::MalformedIr {
@@ -1694,38 +1779,37 @@ fn lower_bv_block_inner<'a, 'b>(
     let inst = state.term_inst;
     let block_trap = state.trap;
     let block_ub = state.ub;
-    let op = view.op(inst);
-    match op {
-        Op::Return => {
+    match state.term {
+        CertTerm::Return => {
             let mut ops = view.operands(inst);
             let vals = ops.values();
-            let val = match (vals.len(), ret_ty) {
-                (0, BvScalarTy::Unit) => BvVal::Unit,
-                (1, _) => ctx.lookup(vals.get(0).index(), inst)?,
-                (count, _) => return Err(CertLowerError::UnsupportedMultiReturn { count }),
+            let val = match vals.len() {
+                0 if ret_ty == BvScalarTy::Unit => BvVal::Unit,
+                1 => ctx.lookup(vals.get(0).index(), inst)?,
+                count => return Err(CertLowerError::UnsupportedMultiReturn { count }),
             };
             let term = BvOutcome { val, trap: None, ub: None };
             Ok(finish_block_outcome(ctx.bv, block_trap, block_ub, term))
         }
-        Op::Trap => {
+        CertTerm::Trap => {
             let dummy = ctx.dummy_val(ret_ty)?;
             let t = ctx.bv.pred_const(true);
             let term = BvOutcome { val: dummy, trap: Some(t), ub: None };
             Ok(finish_block_outcome(ctx.bv, block_trap, block_ub, term))
         }
-        Op::Unreachable => {
+        CertTerm::Unreachable => {
             let dummy = ctx.dummy_val(ret_ty)?;
             let u = ctx.bv.pred_const(true);
             let term = BvOutcome { val: dummy, trap: None, ub: Some(u) };
             Ok(finish_block_outcome(ctx.bv, block_trap, block_ub, term))
         }
-        Op::Jump => {
+        CertTerm::Jump => {
             let mut ops = view.operands(inst);
             let target = ops.target();
             let term = lower_bv_target(view, target, ret_ty, inst, ctx)?;
             Ok(finish_block_outcome(ctx.bv, block_trap, block_ub, term))
         }
-        Op::Br => {
+        CertTerm::Br => {
             ctx.bump_node()?;
             let mut ops = view.operands(inst);
             let BvVal::Bool(cond) = ctx.lookup(ops.value().index(), inst)? else {
@@ -1741,7 +1825,7 @@ fn lower_bv_block_inner<'a, 'b>(
             let term = merge_bv_outcomes(ctx.bv, cond, then_out, else_out, inst)?;
             Ok(finish_block_outcome(ctx.bv, block_trap, block_ub, term))
         }
-        Op::Switch => {
+        CertTerm::Switch => {
             ctx.bump_node()?;
             let mut ops = view.operands(inst);
             let scrut_val = ops.value();
@@ -1789,14 +1873,13 @@ fn lower_bv_block_inner<'a, 'b>(
             }
             Ok(finish_block_outcome(ctx.bv, block_trap, block_ub, acc))
         }
-        _ => Err(CertLowerError::UnsupportedOp { op, inst }),
     }
 }
 
 fn lower_bv_unary<'a, 'b>(
     view: View<'_>,
     inst: usize,
-    op: Op,
+    op: CertUnary,
     ctx: &mut BvLowerCtx<'a, 'b, '_>,
 ) -> Result<BvVal, CertLowerError> {
     ctx.bump_node()?;
@@ -1804,18 +1887,24 @@ fn lower_bv_unary<'a, 'b>(
     let bv_ty = lower_bv_ty(ty)?;
     let mut ops = view.operands(inst);
     let arg = ctx.lookup(ops.value().index(), inst)?;
-    match (op, bv_ty, arg) {
-        (Op::Not, BvScalarTy::Bool, BvVal::Bool(p)) => Ok(BvVal::Bool(ctx.bv.pred_not(p))),
-        (Op::Neg, BvScalarTy::Bool, BvVal::Bool(p)) => Ok(BvVal::Bool(p)),
-        (Op::Not, BvScalarTy::Bits(w), BvVal::Bv { id, width, .. }) if w == width => {
-            let res = ctx.bv.bv_un(BvUnOp::Not, id);
+    match (bv_ty, arg) {
+        (BvScalarTy::Bool, BvVal::Bool(p)) => Ok(BvVal::Bool(match op {
+            CertUnary::Not => ctx.bv.pred_not(p),
+            CertUnary::Neg => p,
+        })),
+        (BvScalarTy::Bits(w), BvVal::Bv { id, width, .. }) if w == width => {
+            let un = match op {
+                CertUnary::Not => BvUnOp::Not,
+                CertUnary::Neg => BvUnOp::Neg,
+            };
+            let res = ctx.bv.bv_un(un, id);
             Ok(BvVal::Bv { id: res, width: w, known_const: None })
         }
-        (Op::Neg, BvScalarTy::Bits(w), BvVal::Bv { id, width, .. }) if w == width => {
-            let res = ctx.bv.bv_un(BvUnOp::Neg, id);
-            Ok(BvVal::Bv { id: res, width: w, known_const: None })
+        (BvScalarTy::Unit, BvVal::Unit | BvVal::Bool(_) | BvVal::Bv { .. })
+        | (BvScalarTy::Bool, BvVal::Unit | BvVal::Bv { .. })
+        | (BvScalarTy::Bits(_), BvVal::Unit | BvVal::Bool(_) | BvVal::Bv { .. }) => {
+            Err(CertLowerError::UnsupportedOp { op: view.op(inst), inst })
         }
-        _ => Err(CertLowerError::UnsupportedOp { op, inst }),
     }
 }
 
@@ -1837,7 +1926,7 @@ fn mask_bv_shift_amt(
 fn lower_bv_binary<'a, 'b>(
     view: View<'_>,
     inst: usize,
-    op: Op,
+    op: CertBinary,
     ctx: &mut BvLowerCtx<'a, 'b, '_>,
 ) -> Result<(BvVal, Option<PredId>), CertLowerError> {
     ctx.bump_node()?;
@@ -1855,11 +1944,14 @@ fn lower_bv_binary<'a, 'b>(
             });
         };
         let p = match op {
-            Op::And | Op::Mul => ctx.bv.pred_and(a, b),
-            Op::Or => ctx.bv.pred_or(a, b),
-            Op::Xor | Op::Add | Op::Sub => ctx.bv.pred_xor(a, b),
-            Op::Shl | Op::Lshr | Op::Ashr => a,
-            _ => return Err(CertLowerError::UnsupportedOp { op, inst }),
+            CertBinary::And | CertBinary::Mul => ctx.bv.pred_and(a, b),
+            CertBinary::Or => ctx.bv.pred_or(a, b),
+            CertBinary::Xor | CertBinary::Add | CertBinary::Sub => ctx.bv.pred_xor(a, b),
+            CertBinary::Shl | CertBinary::Lshr | CertBinary::Ashr => a,
+            CertBinary::Udiv | CertBinary::Urem | CertBinary::Sdiv | CertBinary::Srem
+            | CertBinary::Umin | CertBinary::Umax | CertBinary::Smin | CertBinary::Smax => {
+                return Err(CertLowerError::UnsupportedOp { op: view.op(inst), inst });
+            }
         };
         return Ok((BvVal::Bool(p), None));
     }
@@ -1885,70 +1977,70 @@ fn lower_bv_binary<'a, 'b>(
     }
 
     match op {
-        Op::Add => {
+        CertBinary::Add => {
             let id = ctx.bv.bv_bin(BvBinOp::Add, a, b);
             Ok((BvVal::Bv { id, width: w, known_const: None }, None))
         }
-        Op::Sub => {
+        CertBinary::Sub => {
             let id = ctx.bv.bv_bin(BvBinOp::Sub, a, b);
             Ok((BvVal::Bv { id, width: w, known_const: None }, None))
         }
-        Op::Mul => {
+        CertBinary::Mul => {
             let id = ctx.bv.bv_bin(BvBinOp::Mul, a, b);
             Ok((BvVal::Bv { id, width: w, known_const: None }, None))
         }
-        Op::And => {
+        CertBinary::And => {
             let id = ctx.bv.bv_bin(BvBinOp::BitAnd, a, b);
             Ok((BvVal::Bv { id, width: w, known_const: None }, None))
         }
-        Op::Or => {
+        CertBinary::Or => {
             let id = ctx.bv.bv_bin(BvBinOp::BitOr, a, b);
             Ok((BvVal::Bv { id, width: w, known_const: None }, None))
         }
-        Op::Xor => {
+        CertBinary::Xor => {
             let id = ctx.bv.bv_bin(BvBinOp::BitXor, a, b);
             Ok((BvVal::Bv { id, width: w, known_const: None }, None))
         }
-        Op::Shl => {
+        CertBinary::Shl => {
             let amt = mask_bv_shift_amt(ctx.bv, b, b_const, w);
             let id = ctx.bv.bv_bin(BvBinOp::Shl, a, amt);
             Ok((BvVal::Bv { id, width: w, known_const: None }, None))
         }
-        Op::Lshr => {
+        CertBinary::Lshr => {
             let amt = mask_bv_shift_amt(ctx.bv, b, b_const, w);
             let id = ctx.bv.bv_bin(BvBinOp::LShr, a, amt);
             Ok((BvVal::Bv { id, width: w, known_const: None }, None))
         }
-        Op::Ashr => {
+        CertBinary::Ashr => {
             let amt = mask_bv_shift_amt(ctx.bv, b, b_const, w);
             let id = ctx.bv.bv_bin(BvBinOp::AShr, a, amt);
             Ok((BvVal::Bv { id, width: w, known_const: None }, None))
         }
-        Op::Umin => {
+        CertBinary::Umin => {
             let lt = ctx.bv.cmp(BvCmp::Ult, a, b);
             let id = ctx.bv.bv_ite(lt, a, b);
             Ok((BvVal::Bv { id, width: w, known_const: None }, None))
         }
-        Op::Umax => {
+        CertBinary::Umax => {
             let gt = ctx.bv.cmp(BvCmp::Ugt, a, b);
             let id = ctx.bv.bv_ite(gt, a, b);
             Ok((BvVal::Bv { id, width: w, known_const: None }, None))
         }
-        Op::Smin => {
+        CertBinary::Smin => {
             let lt = ctx.bv.cmp(BvCmp::Slt, a, b);
             let id = ctx.bv.bv_ite(lt, a, b);
             Ok((BvVal::Bv { id, width: w, known_const: None }, None))
         }
-        Op::Smax => {
+        CertBinary::Smax => {
             let gt = ctx.bv.cmp(BvCmp::Sgt, a, b);
             let id = ctx.bv.bv_ite(gt, a, b);
             Ok((BvVal::Bv { id, width: w, known_const: None }, None))
         }
-        Op::Udiv | Op::Urem => {
-            let bv_op = if op == Op::Udiv { BvBinOp::UDiv } else { BvBinOp::URem };
+        CertBinary::Udiv | CertBinary::Urem => {
+            let bv_op = if op == CertBinary::Udiv { BvBinOp::UDiv } else { BvBinOp::URem };
             let trap = match b_const {
                 Some(k) if k != 0 => None,
-                _ => {
+                Some(_) | None => {
                     let zero = ctx.bv.bv_const(0, w);
                     Some(ctx.bv.cmp(BvCmp::Eq, b, zero))
                 }
@@ -1956,13 +2048,12 @@ fn lower_bv_binary<'a, 'b>(
             let id = ctx.bv.bv_bin(bv_op, a, b);
             Ok((BvVal::Bv { id, width: w, known_const: None }, trap))
         }
-        Op::Sdiv | Op::Srem => lower_bv_signed_div_rem(op, a, b, b_const, w, ctx),
-        _ => Err(CertLowerError::UnsupportedOp { op, inst }),
+        CertBinary::Sdiv | CertBinary::Srem => lower_bv_signed_div_rem(op, a, b, b_const, w, ctx),
     }
 }
 
 fn lower_bv_signed_div_rem<'a, 'b>(
-    op: Op,
+    op: CertBinary,
     a: BvId,
     b: BvId,
     b_const: Option<u64>,
@@ -1981,17 +2072,17 @@ fn lower_bv_signed_div_rem<'a, 'b>(
     let all_ones = width_mask(u32::from(width));
     let rhs_zero = match b_const {
         Some(k) if k != 0 => None,
-        _ => Some(ctx.bv.cmp(BvCmp::Eq, b, zero)),
+        Some(_) | None => Some(ctx.bv.cmp(BvCmp::Eq, b, zero)),
     };
 
-    if op == Op::Sdiv {
+    if op == CertBinary::Sdiv {
         let q = ctx.bv.bv_bin(BvBinOp::UDiv, abs_a, abs_b);
         let neg_q = ctx.bv.bv_un(BvUnOp::Neg, q);
         let diff_sign = ctx.bv.pred_xor(a_neg, b_neg);
         let signed_q = ctx.bv.bv_ite(diff_sign, neg_q, q);
         let overflow = match b_const {
             Some(k) if k != all_ones => None,
-            _ => {
+            Some(_) | None => {
                 let min_bits = 1u64 << (u32::from(width) - 1);
                 let min_v = ctx.bv.bv_const(min_bits, width);
                 let neg_one = ctx.bv.bv_const(all_ones, width);
@@ -2081,7 +2172,7 @@ fn lower_bv_icmp<'a, 'b>(
 fn lower_bv_convert<'a, 'b>(
     view: View<'_>,
     inst: usize,
-    op: Op,
+    op: CertConvert,
     ctx: &mut BvLowerCtx<'a, 'b, '_>,
 ) -> Result<BvVal, CertLowerError> {
     ctx.bump_node()?;
@@ -2092,13 +2183,13 @@ fn lower_bv_convert<'a, 'b>(
     let src = ctx.lookup(src_v.index(), inst)?;
 
     match (op, src, dst_ty) {
-        (Op::Zext, BvVal::Bool(p), BvScalarTy::Bits(dst_w)) => {
+        (CertConvert::Zext, BvVal::Bool(p), BvScalarTy::Bits(dst_w)) => {
             let one = ctx.bv.bv_const(1, dst_w);
             let zero = ctx.bv.bv_const(0, dst_w);
             let id = ctx.bv.bv_ite(p, one, zero);
             Ok(BvVal::Bv { id, width: dst_w, known_const: None })
         }
-        (Op::Zext, BvVal::Bv { id, width: src_w, known_const }, BvScalarTy::Bits(dst_w)) => {
+        (CertConvert::Zext, BvVal::Bv { id, width: src_w, known_const }, BvScalarTy::Bits(dst_w)) => {
             if dst_w > src_w {
                 let res = ctx.bv.bv_zext(id, dst_w);
                 Ok(BvVal::Bv { id: res, width: dst_w, known_const })
@@ -2110,13 +2201,13 @@ fn lower_bv_convert<'a, 'b>(
                 Ok(BvVal::Bv { id: res, width: dst_w, known_const: kc })
             }
         }
-        (Op::Sext, BvVal::Bool(p), BvScalarTy::Bits(dst_w)) => {
+        (CertConvert::Sext, BvVal::Bool(p), BvScalarTy::Bits(dst_w)) => {
             let all_ones = ctx.bv.bv_const(width_mask(u32::from(dst_w)), dst_w);
             let zero = ctx.bv.bv_const(0, dst_w);
             let id = ctx.bv.bv_ite(p, all_ones, zero);
             Ok(BvVal::Bv { id, width: dst_w, known_const: None })
         }
-        (Op::Sext, BvVal::Bv { id, width: src_w, .. }, BvScalarTy::Bits(dst_w)) => {
+        (CertConvert::Sext, BvVal::Bv { id, width: src_w, .. }, BvScalarTy::Bits(dst_w)) => {
             if dst_w > src_w {
                 let res = ctx.bv.bv_sext(id, dst_w);
                 Ok(BvVal::Bv { id: res, width: dst_w, known_const: None })
@@ -2127,14 +2218,14 @@ fn lower_bv_convert<'a, 'b>(
                 Ok(BvVal::Bv { id: res, width: dst_w, known_const: None })
             }
         }
-        (Op::Trunc, BvVal::Bv { id, width: src_w, .. }, BvScalarTy::Bool) => {
+        (CertConvert::Trunc, BvVal::Bv { id, width: src_w, .. }, BvScalarTy::Bool) => {
             let one = ctx.bv.bv_const(1, src_w);
             let lsb = ctx.bv.bv_bin(BvBinOp::BitAnd, id, one);
             let zero = ctx.bv.bv_const(0, src_w);
             let p = ctx.bv.cmp(BvCmp::Ne, lsb, zero);
             Ok(BvVal::Bool(p))
         }
-        (Op::Trunc, BvVal::Bv { id, width: src_w, known_const }, BvScalarTy::Bits(dst_w)) => {
+        (CertConvert::Trunc, BvVal::Bv { id, width: src_w, known_const }, BvScalarTy::Bits(dst_w)) => {
             if dst_w < src_w {
                 let res = ctx.bv.bv_trunc(id, dst_w);
                 let kc = known_const.map(|k| k & width_mask(u32::from(dst_w)));
@@ -2146,8 +2237,16 @@ fn lower_bv_convert<'a, 'b>(
                 Ok(BvVal::Bv { id: res, width: dst_w, known_const })
             }
         }
-        (Op::Trunc, BvVal::Bool(p), BvScalarTy::Bool) => Ok(BvVal::Bool(p)),
-        _ => Err(CertLowerError::UnsupportedOp { op, inst }),
+        (CertConvert::Trunc, BvVal::Bool(p), BvScalarTy::Bool) => Ok(BvVal::Bool(p)),
+        (CertConvert::Zext | CertConvert::Sext | CertConvert::Trunc,
+            BvVal::Unit, BvScalarTy::Unit | BvScalarTy::Bool | BvScalarTy::Bits(_))
+        | (CertConvert::Zext | CertConvert::Sext | CertConvert::Trunc,
+            BvVal::Bool(_) | BvVal::Bv { .. }, BvScalarTy::Unit)
+        | (CertConvert::Zext | CertConvert::Sext,
+            BvVal::Bool(_) | BvVal::Bv { .. }, BvScalarTy::Bool)
+        | (CertConvert::Trunc, BvVal::Bool(_), BvScalarTy::Bits(_)) => {
+            Err(CertLowerError::UnsupportedOp { op: view.op(inst), inst })
+        }
     }
 }
 
@@ -2156,14 +2255,7 @@ fn build_bv_refinement_goal(
     before_out: BvOutcome,
     after_out: BvOutcome,
 ) -> Option<PredId> {
-    let vals_eq = match (before_out.val, after_out.val) {
-        (BvVal::Unit, BvVal::Unit) => bv.pred_const(true),
-        (BvVal::Bool(b), BvVal::Bool(a)) => bv.pred_iff(b, a),
-        (BvVal::Bv { id: b, width: bw, .. }, BvVal::Bv { id: a, width: aw, .. }) if bw == aw => {
-            bv.cmp(BvCmp::Eq, b, a)
-        }
-        _ => return None,
-    };
+    let vals_eq = bv_val_eq(bv, before_out.val, after_out.val)?;
 
     if before_out.ub.is_none()
         && after_out.ub.is_none()
@@ -2227,7 +2319,7 @@ const fn phi_label(idx: usize) -> Option<&'static str> {
         13 => Some("phi13"),
         14 => Some("phi14"),
         15 => Some("phi15"),
-        _ => None,
+        16.. => None,
     }
 }
 
@@ -2271,7 +2363,9 @@ fn bv_val_eq(bv: &mut BvBuilder<'_>, a: BvVal, b: BvVal) -> Option<PredId> {
         (BvVal::Bv { id: ia, width: wa, .. }, BvVal::Bv { id: ib, width: wb, .. }) if wa == wb => {
             Some(bv.cmp(BvCmp::Eq, ia, ib))
         }
-        _ => None,
+        (BvVal::Unit, BvVal::Bool(_) | BvVal::Bv { .. })
+        | (BvVal::Bool(_), BvVal::Unit | BvVal::Bv { .. })
+        | (BvVal::Bv { .. }, BvVal::Unit | BvVal::Bool(_) | BvVal::Bv { .. }) => None,
     }
 }
 
@@ -2461,31 +2555,22 @@ fn detect_osr_aux(
             continue;
         }
         let iv_next_inst = iv_next_val.index();
-        match before.op(iv_next_inst) {
-            Op::Add => {
-                let mut iv_ops = before.operands(iv_next_inst);
-                let lhs = iv_ops.value().index();
-                let rhs = iv_ops.value().index();
-                let step_inst = if lhs == iv_param_inst {
-                    rhs
-                } else if rhs == iv_param_inst {
-                    lhs
-                } else {
-                    continue;
-                };
-                if const_u64_in_view(before, step_inst) == Some(1) {
-                    return Some(OsrAuxSpec { iv_idx, iv_is_inc: true, delta_inst, width: aux_w });
-                }
-            }
-            Op::Sub => {
-                let mut iv_ops = before.operands(iv_next_inst);
-                let lhs = iv_ops.value().index();
-                let rhs = iv_ops.value().index();
-                if lhs == iv_param_inst && const_u64_in_view(before, rhs) == Some(1) {
-                    return Some(OsrAuxSpec { iv_idx, iv_is_inc: false, delta_inst, width: aux_w });
-                }
-            }
-            _ => {}
+        let op = before.op(iv_next_inst);
+        if op != Op::Add && op != Op::Sub {
+            continue;
+        }
+        let mut iv_ops = before.operands(iv_next_inst);
+        let lhs = iv_ops.value().index();
+        let rhs = iv_ops.value().index();
+        let step_inst = if lhs == iv_param_inst {
+            rhs
+        } else if op == Op::Add && rhs == iv_param_inst {
+            lhs
+        } else {
+            continue;
+        };
+        if const_u64_in_view(before, step_inst) == Some(1) {
+            return Some(OsrAuxSpec { iv_idx, iv_is_inc: op == Op::Add, delta_inst, width: aux_w });
         }
     }
     None
@@ -2555,12 +2640,19 @@ fn lower_canonical_preheader<'a>(
     for (p_inst, &param_val) in view.params(info.preheader).zip(shared_params.iter()) {
         val_env[p_inst] = Some(param_val);
     }
-    let mut visiting = crate::guard_vec(Vec::with_capacity(view.blocks()), alloc);
+    let mut tails = crate::guard_vec(Vec::with_capacity(view.blocks()), alloc);
     for _ in 0..view.blocks() {
-        visiting.push(false);
+        tails.push(Tail::Fresh);
     }
     let mut undo = crate::guard_vec(Vec::new(), alloc);
-    let mut ctx = BvLowerCtx { bv, val_env: &mut val_env, visiting: &mut visiting, undo: &mut undo, visits: 0, nodes: 0, alloc };
+    let mut ctx = BvLowerCtx {
+        bv,
+        val_env: &mut val_env,
+        tails: TailMemo { blocks: &mut tails, visits: 0, scope: 0 },
+        undo: &mut undo,
+        nodes: 0,
+        alloc,
+    };
     let pre_state = lower_bv_block_prefix(view, info.preheader, &mut ctx)?;
     if pre_state.term_inst != info.pre_jump_inst || view.op(pre_state.term_inst) != Op::Jump {
         return Err(CertLowerError::MalformedIr {
@@ -2595,12 +2687,19 @@ fn lower_canonical_step<'a>(
     for (p_inst, &param_val) in view.params(info.preheader).zip(shared_params.iter()) {
         val_env[p_inst] = Some(param_val);
     }
-    let mut visiting = crate::guard_vec(Vec::with_capacity(view.blocks()), alloc);
+    let mut tails = crate::guard_vec(Vec::with_capacity(view.blocks()), alloc);
     for _ in 0..view.blocks() {
-        visiting.push(false);
+        tails.push(Tail::Fresh);
     }
     let mut undo = crate::guard_vec(Vec::new(), alloc);
-    let mut ctx = BvLowerCtx { bv, val_env: &mut val_env, visiting: &mut visiting, undo: &mut undo, visits: 0, nodes: 0, alloc };
+    let mut ctx = BvLowerCtx {
+        bv,
+        val_env: &mut val_env,
+        tails: TailMemo { blocks: &mut tails, visits: 0, scope: 0 },
+        undo: &mut undo,
+        nodes: 0,
+        alloc,
+    };
 
     // 1. Lower preheader so loop-invariant definitions live in `ctx.val_env`.
     let pre_state = lower_bv_block_prefix(view, info.preheader, &mut ctx)?;
@@ -2660,11 +2759,11 @@ fn lower_canonical_step<'a>(
 
     // 3. Lower the exit DAG while marking `preheader` and `header` as `visiting` so any nested
     //    or unstructured back-edge from the exit path is loudly refused with `LoopNotSupported`.
-    ctx.visiting[info.preheader.index()] = true;
-    ctx.visiting[info.header.index()] = true;
+    ctx.tails.blocks[info.preheader.index()] = Tail::Visiting;
+    ctx.tails.blocks[info.header.index()] = Tail::Visiting;
     let exit_res = lower_bv_target(view, exit_tgt, ret_ty, hdr_state.term_inst, &mut ctx);
-    ctx.visiting[info.header.index()] = false;
-    ctx.visiting[info.preheader.index()] = false;
+    ctx.tails.blocks[info.header.index()] = Tail::Fresh;
+    ctx.tails.blocks[info.preheader.index()] = Tail::Fresh;
     let exit_out = exit_res?;
 
     Ok(LoopStepLowered {

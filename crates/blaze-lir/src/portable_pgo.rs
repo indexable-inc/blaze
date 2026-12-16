@@ -125,7 +125,7 @@ impl PgoSourceBucket {
             0 => Ok(PgoSourceBucket::CiShard(id)),
             1 => Ok(PgoSourceBucket::ReleaseAttested(id)),
             2 => Ok(PgoSourceBucket::LocalRun(id)),
-            _ => Err(PortablePgoError::InvalidSourceBucket { tag }),
+            3..=u8::MAX => Err(PortablePgoError::InvalidSourceBucket { tag }),
         }
     }
 }
@@ -881,10 +881,7 @@ pub(crate) fn decode_blzpgo_planted<'a>(
             return Err(PortablePgoError::ZeroObservation);
         }
         let cur_key = (row.key, row.source);
-        if check_order
-            && let Some(prev) = prev_body
-            && cur_key <= prev
-        {
+        if check_order && prev_body.is_some_and(|prev| cur_key <= prev) {
             return Err(PortablePgoError::UnsortedOrDuplicateEntry);
         }
         prev_body = Some(cur_key);
@@ -901,10 +898,7 @@ pub(crate) fn decode_blzpgo_planted<'a>(
             return Err(PortablePgoError::ZeroObservation);
         }
         let cur_key = (row.key, row.source);
-        if check_order
-            && let Some(prev) = prev_call
-            && cur_key <= prev
-        {
+        if check_order && prev_call.is_some_and(|prev| cur_key <= prev) {
             return Err(PortablePgoError::UnsortedOrDuplicateEntry);
         }
         prev_call = Some(cur_key);
@@ -921,10 +915,7 @@ pub(crate) fn decode_blzpgo_planted<'a>(
             return Err(PortablePgoError::ZeroObservation);
         }
         let cur_key = (row.key, row.source);
-        if check_order
-            && let Some(prev) = prev_indirect
-            && cur_key <= prev
-        {
+        if check_order && prev_indirect.is_some_and(|prev| cur_key <= prev) {
             return Err(PortablePgoError::UnsortedOrDuplicateEntry);
         }
         prev_indirect = Some(cur_key);
@@ -941,10 +932,7 @@ pub(crate) fn decode_blzpgo_planted<'a>(
             return Err(PortablePgoError::ZeroObservation);
         }
         let cur_key = (row.key, row.source);
-        if check_order
-            && let Some(prev) = prev_branch
-            && cur_key <= prev
-        {
+        if check_order && prev_branch.is_some_and(|prev| cur_key <= prev) {
             return Err(PortablePgoError::UnsortedOrDuplicateEntry);
         }
         prev_branch = Some(cur_key);
@@ -1316,15 +1304,13 @@ impl<'id> ProjectedPortableWeights<'id> {
         let bodies = self.bodies.as_slice();
 
         // Tier 1: exact `(item_body_digest, cfg_shape_digest)` ALWAYS wins (O(log N), 100%).
-        if let Ok(idx) = bodies.binary_search_by_key(&query.key, |b| b.key)
-            && let Some(row) = bodies.get(idx)
-            && row.weight > 0
-        {
+        let raw_weight = self.body_weight(query.key);
+        if raw_weight > 0 {
             stats.record_hit(MatchConfidence::Exact);
             return Some(StaleBodyMatch {
-                matched_key: row.key,
-                raw_weight: row.weight,
-                decayed_weight: policy.decay_weight(row.weight, MatchConfidence::Exact),
+                matched_key: query.key,
+                raw_weight,
+                decayed_weight: policy.decay_weight(raw_weight, MatchConfidence::Exact),
                 confidence: MatchConfidence::Exact,
             });
         }
@@ -1373,27 +1359,20 @@ impl<'id> ProjectedPortableWeights<'id> {
             // and never crosses a conflicting known `symbol_of_key`).
             if policy.allow_unique_shape_fallback {
                 let mut unique: Option<ProjectedBodyWeight> = None;
-                let mut count: usize = 0;
                 for &row in bodies {
                     if row.weight == 0 || row.key.cfg_shape_digest != query.key.cfg_shape_digest {
                         continue;
                     }
-                    if let (Some(want), Some(have)) = (target_sym, symbol_of_key(row.key))
-                        && have != want
-                    {
+                    if target_sym.is_some_and(|want| symbol_of_key(row.key).is_some_and(|have| have != want)) {
                         continue;
                     }
-                    count = count.saturating_add(1);
-                    if count == 1 {
-                        unique = Some(row);
-                    } else {
+                    if unique.is_some() {
                         unique = None;
                         break;
                     }
+                    unique = Some(row);
                 }
-                if count == 1
-                    && let Some(row) = unique
-                {
+                if let Some(row) = unique {
                     stats.record_hit(MatchConfidence::StaleShapeExact);
                     return Some(StaleBodyMatch {
                         matched_key: row.key,
@@ -1472,19 +1451,20 @@ impl<'id> ProjectedPortableWeights<'id> {
         if policy.stale_shape_permille > 0 {
             let mut body_stats = StaleMatchStats::ZERO;
             let shape_only_policy = StaleMatchPolicy { stale_symbol_permille: 0, ..policy };
-            if let Some(m) =
-                self.match_body_with_symbol_map(query, symbol_of_key, shape_only_policy, &mut body_stats)
-                && m.confidence == MatchConfidence::StaleShapeExact
-                && let Some((taken, not_taken)) =
-                    self.branch_weight(PortableBranchKey { body: m.matched_key, block_ordinal })
-            {
-                stats.record_hit(MatchConfidence::StaleShapeExact);
-                return Some(StaleBranchMatch {
-                    matched_key: m.matched_key,
-                    taken: policy.decay_weight(taken, MatchConfidence::StaleShapeExact),
-                    not_taken: policy.decay_weight(not_taken, MatchConfidence::StaleShapeExact),
-                    confidence: MatchConfidence::StaleShapeExact,
-                });
+            let hit = self
+                .match_body_with_symbol_map(query, symbol_of_key, shape_only_policy, &mut body_stats)
+                .filter(|m| m.confidence == MatchConfidence::StaleShapeExact);
+            if let Some(m) = hit {
+                let key = PortableBranchKey { body: m.matched_key, block_ordinal };
+                if let Some((taken, not_taken)) = self.branch_weight(key) {
+                    stats.record_hit(MatchConfidence::StaleShapeExact);
+                    return Some(StaleBranchMatch {
+                        matched_key: m.matched_key,
+                        taken: policy.decay_weight(taken, MatchConfidence::StaleShapeExact),
+                        not_taken: policy.decay_weight(not_taken, MatchConfidence::StaleShapeExact),
+                        confidence: MatchConfidence::StaleShapeExact,
+                    });
+                }
             }
         }
         stats.record_miss();
@@ -1618,9 +1598,8 @@ impl<'id> ProjectedPortableWeights<'id> {
             if identity.is_valid() {
                 with alloc = scratch_alloc { raw_identities.push(identity) };
             }
-            if let Some(m) = self.match_body_with_symbol_map(query, &symbol_of_key, policy, &mut stats)
-                && m.decayed_weight > 0
-            {
+            let hit = self.match_body_with_symbol_map(query, &symbol_of_key, policy, &mut stats);
+            if let Some(m) = hit.filter(|m| m.decayed_weight > 0) {
                 with alloc = scratch_alloc { raw_bodies.push(BodyWeight { body, weight: m.decayed_weight }) };
                 with alloc = scratch_alloc { matched_targets.push((body, m)) };
                 with alloc = scratch_alloc { old_to_new.push((m.matched_key, body)) };
@@ -1783,9 +1762,7 @@ fn project_iters<'id, A: Allocator>(
             continue;
         }
         total_body_weight = total_body_weight.saturating_add(w);
-        if let Some(last) = bodies.as_mut_slice().last_mut()
-            && last.key == obs.key
-        {
+        if let Some(last) = bodies.as_mut_slice().last_mut().filter(|last| last.key == obs.key) {
             last.weight = last.weight.saturating_add(w);
         } else {
             with alloc = scratch_alloc { bodies
@@ -1805,9 +1782,7 @@ fn project_iters<'id, A: Allocator>(
             continue;
         }
         total_call_weight = total_call_weight.saturating_add(w);
-        if let Some(last) = calls.as_mut_slice().last_mut()
-            && last.key == obs.key
-        {
+        if let Some(last) = calls.as_mut_slice().last_mut().filter(|last| last.key == obs.key) {
             last.weight = last.weight.saturating_add(w);
         } else {
             with alloc = scratch_alloc { calls
@@ -1825,9 +1800,7 @@ fn project_iters<'id, A: Allocator>(
         if w == 0 {
             continue;
         }
-        if let Some(last) = indirects.as_mut_slice().last_mut()
-            && last.key == obs.key
-        {
+        if let Some(last) = indirects.as_mut_slice().last_mut().filter(|last| last.key == obs.key) {
             last.weight = last.weight.saturating_add(w);
         } else {
             with alloc = scratch_alloc { indirects
@@ -1847,9 +1820,7 @@ fn project_iters<'id, A: Allocator>(
         if taken == 0 && not_taken == 0 {
             continue;
         }
-        if let Some(last) = branches.as_mut_slice().last_mut()
-            && last.key == obs.key
-        {
+        if let Some(last) = branches.as_mut_slice().last_mut().filter(|last| last.key == obs.key) {
             last.taken = last.taken.saturating_add(taken);
             last.not_taken = last.not_taken.saturating_add(not_taken);
         } else {
@@ -2033,10 +2004,10 @@ fn coalesce_sorted<T: Copy>(
                 merge(prev, &cur);
             }
         } else {
-            if write != read
-                && let Some(dst) = slice.get_mut(write)
-            {
-                *dst = cur;
+            if write != read {
+                if let Some(dst) = slice.get_mut(write) {
+                    *dst = cur;
+                }
             }
             write += 1;
         }

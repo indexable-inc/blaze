@@ -934,17 +934,20 @@ columns!(wire);
 fn validate(view: View<'_>) -> Result<()> {
     use crate::{Ordering, Res, gpu_barrier};
 
-    // structure checks the CSR partition after walking its ranges. Bound
-    // that work even for forged overlapping ranges and the pairwise
-    // position/relocation overlap check.
+    // Bound the verifier's work even for forged overlapping ranges.
     let mut work = LIMIT as u64;
     let mut spend = |cost: u64| -> Result<()> {
         work = work.checked_sub(cost).ok_or(Error::CountOverflow)?;
         Ok(())
     };
     for r in view.datas {
-        spend(r.relocs_len as u64 * r.positions_len as u64)?;
         spend(r.relocs_len as u64 + r.positions_len as u64)?;
+        // After checking sorted positions, structure uses partition_point
+        // per relocation: ceil(log2(len)) halvings and a final comparison.
+        if r.positions_len != 0 {
+            let probes = u32::BITS - (r.positions_len - 1).leading_zeros() + 1;
+            spend(r.relocs_len as u64 * probes as u64)?;
+        }
     }
     for r in view.intrinsics {
         spend(r.name_len as u64)?;

@@ -24,6 +24,7 @@
 
 use core::fmt;
 
+use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::{Alloc, Vec};
 
 use crate::{
@@ -47,7 +48,7 @@ mod tests;
 pub use quad::SoftFloat;
 
 /// The version of scalar and target-aware legalization.
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 /// Bind a code record key to the lowering rules used to produce its instructions.
 pub fn hash_version(key: &mut blaze_ids::Hasher) {
@@ -231,6 +232,8 @@ pub(super) struct Out<'v, 'r, 'a> {
     parts: Vec<parts::Part, Alloc<'a>>,
     /// Vector slots hold register parts or lanes, followed by any boundary conversions.
     lanes: Vec<u32, Alloc<'a>>,
+    /// Last scalar comparison emitted for each retained mask and lane.
+    mask_lanes: Map<(u32, u32), u32, FixedState, Alloc<'a>>,
     /// Per pending use: the input value and the lane.
     pending: Vec<(u32, u32), Alloc<'a>>,
     holes: Vec<Hole, Alloc<'a>>,
@@ -262,6 +265,7 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
             map,
             parts: Vec::new_in(alloc),
             lanes: Vec::new_in(alloc),
+            mask_lanes: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             pending: Vec::new_in(alloc),
             holes: Vec::new_in(alloc),
             loc: 0,
@@ -341,11 +345,12 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
     }
 
     /// The output value a [`PENDING`] word stands for: a chain of aliases (an `extract` of a
-    /// `splat` of a later value) followed at most once per pending row.
-    fn resolve(&self, mut word: u32) -> Result<u32, LegalizeError> {
+    /// `splat` of a later value). Compress shared tails after checking for cycles.
+    fn resolve(&mut self, first: u32) -> Result<u32, LegalizeError> {
+        let mut word = first;
         let mut steps = 0usize;
         while word & PENDING != 0 && word != NONE {
-            if steps > self.pending.len() {
+            if steps >= self.pending.len() {
                 return Err(self.refuse(0, "a use that names itself (a cycle of aliases)"));
             }
             steps += 1;
@@ -359,10 +364,23 @@ impl<'v, 'r, 'a> Out<'v, 'r, 'a> {
                 false => at,
             };
         }
-        match word {
-            NONE => Err(self.refuse(0, "a use of a value that is never defined")),
-            it => Ok(it),
+        if word == NONE {
+            return Err(self.refuse(0, "a use of a value that is never defined"));
         }
+        // Only scalar map entries and individual vector slots hold aliases.
+        // The final slot already contains the resolved word.
+        let mut alias = first;
+        for _ in 1..steps {
+            let (old, lane) = self.pending[(alias & !PENDING) as usize];
+            let at = &mut self.map[old as usize];
+            let slot = if Ty(self.view.tys[old as usize]).is_vector() {
+                &mut self.lanes[*at as usize + lane as usize]
+            } else {
+                at
+            };
+            alias = core::mem::replace(slot, word);
+        }
+        Ok(word)
     }
 
     pub(super) fn refuse(&self, inst: usize, what: &'static str) -> LegalizeError {

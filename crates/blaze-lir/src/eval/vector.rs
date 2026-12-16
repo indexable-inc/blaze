@@ -38,47 +38,65 @@ const fn with_lane(v: u128, i: u32, w: u32, x: u128) -> u128 {
     (v & !(mask(w) << (i * w))) | ((x & mask(w)) << (i * w))
 }
 
+#[derive(Clone, Copy)]
+enum Arithmetic {
+    Int,
+    Float,
+}
+
 /// How instruction `op` treats vectors, if it is one this module claims.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Kind {
-    LaneInt,
-    LaneFloat,
+    Lane(Arithmetic),
     LaneDivision,
-    Whole,
-    ToScalar,
+    Splat,
+    Insert,
+    Shuffle,
+    Swizzle,
+    Bitcast,
+    Extract,
+    Reduce(Arithmetic),
+    FloatExtremum,
+    Bitmask,
 }
 
 const fn kind(op: Op) -> Option<Kind> {
     Some(match op {
         Op::Add | Op::Sub | Op::Mul | Op::And | Op::Or | Op::Xor | Op::Shl | Op::Lshr | Op::Ashr
         | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::Umin | Op::Umax | Op::Smin | Op::Smax
-        | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat => Kind::LaneInt,
+        | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat => Kind::Lane(Arithmetic::Int),
         Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem => Kind::LaneDivision,
         Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum
-        | Op::Fminimum | Op::Fmaximum | Op::Fcopysign => Kind::LaneFloat,
-        Op::Splat | Op::Insert | Op::Shuffle | Op::Swizzle | Op::Bitcast => Kind::Whole,
-        Op::Extract | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
-        | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd
-        | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask => Kind::ToScalar,
-        _ => return None,
+        | Op::Fminimum | Op::Fmaximum | Op::Fcopysign => Kind::Lane(Arithmetic::Float),
+        Op::Splat => Kind::Splat,
+        Op::Insert => Kind::Insert,
+        Op::Shuffle => Kind::Shuffle,
+        Op::Swizzle => Kind::Swizzle,
+        Op::Bitcast => Kind::Bitcast,
+        Op::Extract => Kind::Extract,
+        Op::Bitmask => Kind::Bitmask,
+        Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
+        | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax => Kind::Reduce(Arithmetic::Int),
+        Op::ReduceFadd | Op::ReduceFmul => Kind::Reduce(Arithmetic::Float),
+        Op::ReduceFmin | Op::ReduceFmax => Kind::FloatExtremum,
+        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null
+        | Op::Uninit | Op::Neg | Op::Not | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow
+        | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt
+        | Op::Bswap | Op::Bitrev | Op::Icmp | Op::Fcmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc
+        | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Fneg
+        | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma
+        | Op::Fmuladd | Op::Freeze | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose
+        | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr
+        | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset
+        | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence
+        | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect
+        | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress | Op::ReturnAddress
+        | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Unreachable | Op::Trap
+        | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr
+        | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp
+        | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery | Op::DynAlloca
+        | Op::StackSave | Op::StackRestore => return None,
     })
-}
-
-/// The lane-wise operation an integer reduction folds by.
-const fn fold_op(op: Op) -> Op {
-    match op {
-        Op::ReduceAdd => Op::Add,
-        Op::ReduceMul => Op::Mul,
-        Op::ReduceAnd => Op::And,
-        Op::ReduceOr => Op::Or,
-        Op::ReduceXor => Op::Xor,
-        Op::ReduceUmin => Op::Umin,
-        Op::ReduceUmax => Op::Umax,
-        Op::ReduceSmin => Op::Smin,
-        Op::ReduceSmax => Op::Smax,
-        Op::ReduceFmul => Op::Fmul,
-        _ => Op::Fadd,
-    }
 }
 
 impl<A: Allocator + Clone> Run<'_, A> {
@@ -88,7 +106,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
         match ty.form() {
             Form::Vector => {}
             Form::Scalable => return refuse("a scalable vector, whose length is the machine's"),
-            _ => return refuse("a vector operation on an operand that is not a vector"),
+            Form::Scalar | Form::Compound => return refuse("a vector operation on an operand that is not a vector"),
         }
         if ty.elem() == Scalar::Ptr {
             return refuse("a vector of pointers");
@@ -105,7 +123,9 @@ impl<A: Allocator + Clone> Run<'_, A> {
         self.held(inst, op, ty)?;
         match self.get(inst, value)? {
             Val::Int(bits) => Ok((bits & mask(ty.bits(self.view.head.ptr_bits)), ty)),
-            _ => Err(EvalError::Unsupported { inst, op, what: "a vector operand that holds no bits" }),
+            Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. } => {
+                Err(EvalError::Unsupported { inst, op, what: "a vector operand that holds no bits" })
+            }
         }
     }
 
@@ -114,7 +134,9 @@ impl<A: Allocator + Clone> Run<'_, A> {
         let ty = self.view.ty(value);
         match self.get(inst, value)? {
             Val::Int(bits) if ty.is_scalar() && !ty.is_ptr() => Ok(bits & mask(ty.bits(self.view.head.ptr_bits))),
-            _ => Err(EvalError::Unsupported { inst, op, what: "a lane operand that is not a scalar's bits" }),
+            Val::Int(_) | Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. } => {
+                Err(EvalError::Unsupported { inst, op, what: "a lane operand that is not a scalar's bits" })
+            }
         }
     }
 
@@ -125,120 +147,115 @@ impl<A: Allocator + Clone> Run<'_, A> {
         let Some(kind) = kind(op) else { return Ok(None) };
         let ty = self.view.ty(Value(inst as u32));
         let ptr_bits = self.view.head.ptr_bits;
-        if (matches!(kind, Kind::LaneInt | Kind::LaneFloat | Kind::LaneDivision) || op == Op::Bitcast) && !ty.is_vector() {
-            return Ok(None);
-        }
         let refuse = |what| EvalError::Unsupported { inst, op, what };
-        if kind != Kind::ToScalar {
-            self.held(inst, op, ty)?;
+        match kind {
+            Kind::Lane(_) | Kind::LaneDivision | Kind::Bitcast if !ty.is_vector() => return Ok(None),
+            Kind::Lane(_) | Kind::LaneDivision | Kind::Bitcast | Kind::Splat | Kind::Insert
+            | Kind::Shuffle | Kind::Swizzle => self.held(inst, op, ty)?,
+            Kind::Extract | Kind::Reduce(_) | Kind::FloatExtremum | Kind::Bitmask => {}
         }
+        let w = ty.elem().bits(ptr_bits);
         let mut o = self.view.operands(inst);
         let bits = match kind {
             Kind::LaneDivision => {
                 return Err(refuse("a lane-wise division or remainder, whose zero lane LIR does not define for a vector"));
             }
-            Kind::LaneInt | Kind::LaneFloat => {
+            Kind::Lane(arithmetic) => {
                 let ((a, _), (b, _)) = (self.vec(inst, op, o.value())?, self.vec(inst, op, o.value())?);
-                let w = ty.elem().bits(ptr_bits);
                 let mut out = 0u128;
                 for i in 0..ty.lanes() {
                     let (x, y) = (lane(a, i, w), lane(b, i, w));
-                    let r = match kind {
+                    let r = match arithmetic {
                         // Not a division: `binary` traps for nothing else.
-                        Kind::LaneInt => binary(op, x, y, w).map_err(|_| refuse("a lane-wise integer operation that traps"))?,
-                        _ => float_bin(op, ty.lane(), x, y).map_err(|error| placed(error, inst))?,
+                        Arithmetic::Int => binary(op, x, y, w).map_err(|_| refuse("a lane-wise integer operation that traps"))?,
+                        Arithmetic::Float => float_bin(op, ty.lane(), x, y).map_err(|error| placed(error, inst))?,
                     };
                     out = with_lane(out, i, w, r);
                 }
                 out
             }
-            Kind::Whole => {
-                let w = ty.elem().bits(ptr_bits);
-                match op {
-                    Op::Splat => {
-                        let x = self.lane_operand(inst, op, o.value())?;
-                        (0..ty.lanes()).fold(0u128, |v, i| with_lane(v, i, w, x))
-                    }
-                    Op::Insert => {
-                        let (v, _) = self.vec(inst, op, o.value())?;
-                        let x = self.lane_operand(inst, op, o.value())?;
-                        with_lane(v, o.imm(), w, x)
-                    }
-                    // "Two vectors and the lanes of their concatenation to take."
-                    Op::Shuffle => {
-                        let ((a, from), (b, _)) = (self.vec(inst, op, o.value())?, self.vec(inst, op, o.value())?);
-                        let n = from.lanes();
-                        let mut out = 0u128;
-                        for (i, &k) in (0u32..).zip(o.mask()) {
-                            let x = match k < n {
-                                true => lane(a, k, w),
-                                false => lane(b, k - n, w),
-                            };
-                            out = with_lane(out, i, w, x);
+            Kind::Splat => {
+                let x = self.lane_operand(inst, op, o.value())?;
+                (0..ty.lanes()).fold(0u128, |v, i| with_lane(v, i, w, x))
+            }
+            Kind::Insert => {
+                let (v, _) = self.vec(inst, op, o.value())?;
+                let x = self.lane_operand(inst, op, o.value())?;
+                with_lane(v, o.imm(), w, x)
+            }
+            // "Two vectors and the lanes of their concatenation to take."
+            Kind::Shuffle => {
+                let ((a, from), (b, _)) = (self.vec(inst, op, o.value())?, self.vec(inst, op, o.value())?);
+                let n = from.lanes();
+                let mut out = 0u128;
+                for (i, &k) in (0u32..).zip(o.mask()) {
+                    let x = match k < n {
+                        true => lane(a, k, w),
+                        false => lane(b, k - n, w),
+                    };
+                    out = with_lane(out, i, w, x);
+                }
+                out
+            }
+            // "The lanes of the first vector the second's lanes index (a table lookup); 0
+            // for one out of range."
+            Kind::Swizzle => {
+                let ((a, _), (index, by)) = (self.vec(inst, op, o.value())?, self.vec(inst, op, o.value())?);
+                let (n, iw) = (ty.lanes(), by.elem().bits(ptr_bits));
+                let mut out = 0u128;
+                for i in 0..n {
+                    let k = lane(index, i, iw);
+                    let x = match k < u128::from(n) {
+                        true => lane(a, k as u32, w),
+                        false => 0,
+                    };
+                    out = with_lane(out, i, w, x);
+                }
+                out
+            }
+            Kind::Bitcast => {
+                let (v, _) = self.vec(inst, op, o.value())?;
+                v
+            }
+            // "The vector, then the lane."
+            Kind::Extract => {
+                let (v, from) = self.vec(inst, op, o.value())?;
+                lane(v, o.imm(), from.elem().bits(ptr_bits))
+            }
+            Kind::Reduce(arithmetic) => {
+                let fold = op.reduction_scalar_op().ok_or_else(|| refuse("a reduction without a scalar operation"))?;
+                // Float folds take an explicit start before the vector. Integer folds start at lane 0.
+                let start = match arithmetic {
+                    Arithmetic::Int => None,
+                    Arithmetic::Float => Some(self.lane_operand(inst, op, o.value())?),
+                };
+                let (v, from) = self.vec(inst, op, o.value())?;
+                let w = from.elem().bits(ptr_bits);
+                match start {
+                    None => {
+                        let mut acc = lane(v, 0, w);
+                        for i in 1..from.lanes() {
+                            acc = binary(fold, acc, lane(v, i, w), w)
+                                .map_err(|_| refuse("an integer reduction that traps"))?;
                         }
-                        out
+                        acc
                     }
-                    // "The lanes of the first vector the second's lanes index (a table lookup); 0
-                    // for one out of range."
-                    Op::Swizzle => {
-                        let ((a, _), (index, by)) = (self.vec(inst, op, o.value())?, self.vec(inst, op, o.value())?);
-                        let (n, iw) = (ty.lanes(), by.elem().bits(ptr_bits));
-                        let mut out = 0u128;
-                        for i in 0..n {
-                            let k = lane(index, i, iw);
-                            let x = match k < u128::from(n) {
-                                true => lane(a, k as u32, w),
-                                false => 0,
-                            };
-                            out = with_lane(out, i, w, x);
+                    Some(mut acc) => {
+                        for i in 0..from.lanes() {
+                            acc = float_bin(fold, from.lane(), acc, lane(v, i, w)).map_err(|error| placed(error, inst))?;
                         }
-                        out
+                        acc
                     }
-                    Op::Bitcast => {
-                        let (v, _) = self.vec(inst, op, o.value())?;
-                        v
-                    }
-                    _ => return Err(refuse("this vector operation")),
                 }
             }
-            Kind::ToScalar => match op {
-                // "The vector, then the lane."
-                Op::Extract => {
-                    let (v, from) = self.vec(inst, op, o.value())?;
-                    lane(v, o.imm(), from.elem().bits(ptr_bits))
-                }
-                Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
-                | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax => {
-                    let (v, from) = self.vec(inst, op, o.value())?;
-                    let w = from.elem().bits(ptr_bits);
-                    let mut acc = lane(v, 0, w);
-                    for i in 1..from.lanes() {
-                        acc = binary(fold_op(op), acc, lane(v, i, w), w)
-                            .map_err(|_| refuse("an integer reduction that traps"))?;
-                    }
-                    acc
-                }
-                // "The start, then the vector: in lane order, unless `reassoc`" (a flag the
-                // evaluator refuses before it gets here).
-                Op::ReduceFadd | Op::ReduceFmul => {
-                    let start = self.lane_operand(inst, op, o.value())?;
-                    let (v, from) = self.vec(inst, op, o.value())?;
-                    let w = from.elem().bits(ptr_bits);
-                    let mut acc = start;
-                    for i in 0..from.lanes() {
-                        acc = float_bin(fold_op(op), from.lane(), acc, lane(v, i, w)).map_err(|error| placed(error, inst))?;
-                    }
-                    acc
-                }
-                // "An integer of each `<n x i1>` lane's bit, lane 0 lowest."
-                Op::Bitmask => {
-                    let (v, from) = self.vec(inst, op, o.value())?;
-                    v & mask(from.lanes())
-                }
-                _ => {
-                    return Err(refuse("a `reduce_fmin` or `reduce_fmax`, whose NaN and signed-zero result op.rs does not state"));
-                }
-            },
+            // "An integer of each `<n x i1>` lane's bit, lane 0 lowest."
+            Kind::Bitmask => {
+                let (v, from) = self.vec(inst, op, o.value())?;
+                v & mask(from.lanes())
+            }
+            Kind::FloatExtremum => {
+                return Err(refuse("a `reduce_fmin` or `reduce_fmax`, whose NaN and signed-zero result op.rs does not state"));
+            }
         };
         Ok(Some(Val::Int(bits)))
     }

@@ -1730,7 +1730,12 @@ fn slicecmp_tail(view: View<'_>, a: Value, b: Value, len: Value) -> bool {
         o.value();
         const_int(&view, o.value().index()).is_some_and(|(c, _)| c == 1)
     };
-    adjusts_by_one(a, Op::PtrAdd) && adjusts_by_one(b, Op::PtrAdd) && adjusts_by_one(len, Op::Sub)
+    // The tail length is either len - 1 or its constant value, whether
+    // emitted directly by lower_slicecmp_fast_guards or folded later.
+    adjusts_by_one(a, Op::PtrAdd)
+        && adjusts_by_one(b, Op::PtrAdd)
+        && (matches!(view.op(len.index()), Op::Iconst | Op::IconstWide)
+            || adjusts_by_one(len, Op::Sub))
 }
 
 /// Ends the current block and starts its continuation with the memcmp result as a parameter.

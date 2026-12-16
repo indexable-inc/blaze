@@ -29,10 +29,10 @@ fn partition(target: &dyn VectorTarget, ty: Ty) -> Ty {
     }
     let mut lanes = ty.lanes() / 2;
     while lanes > 1 {
-        if let Some(part) = Ty::vector(ty.elem(), lanes)
-            && target.packable(part)
-        {
-            return part;
+        if let Some(part) = Ty::vector(ty.elem(), lanes) {
+            if target.packable(part) {
+                return part;
+            }
         }
         lanes /= 2;
     }
@@ -277,9 +277,18 @@ impl Out<'_, '_, '_> {
         // Compare masks have no insert/extract representation. Materialize just the
         // requested comparison from its data operands, retaining the native mask users.
         if ty.elem() == Scalar::I1 && self.view.op(i) == Op::Icmp {
+            // Reuse shared subexpressions only within the emitting block. A lane
+            // materialized for one successor need not dominate a sibling.
+            if let Some(&value) = self.mask_lanes.get(&(old, lane)) {
+                if self.func.block_starts.last().is_some_and(|&start| value >= start) {
+                    return value;
+                }
+            }
             let a = self.get(self.word(i, 1), lane);
             let b = self.get(self.word(i, 2), lane);
-            return self.emit(Op::Icmp, self.view.flags[i], Ty::I1, self.word(i, 0), &[a, b]);
+            let value = self.emit(Op::Icmp, self.view.flags[i], Ty::I1, self.word(i, 0), &[a, b]);
+            self.mask_lanes.insert((old, lane), value);
+            return value;
         }
         let width = self.part(i).lanes();
         let value = self.piece(old, lane / width);

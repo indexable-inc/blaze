@@ -35,6 +35,7 @@ use crate::{
 };
 
 mod calls;
+use calls::Resume;
 pub use calls::{Bodies, BodyId, run_calls_in};
 #[cfg(test)]
 mod calls_tests;
@@ -66,8 +67,8 @@ pub enum Val {
     Int(u128),
     /// A pointer `offset` bytes from the start of stack slot `slot`: a run-wide id, the slot's
     /// index in its frame plus the frame's base (eval/memory.rs), so a pointer means the same
-    /// in every frame (the root frame's base is 0). [`Val::NO_SLOT`] for a pointer of no
-    /// provenance, whose `offset` is its address.
+    /// in every frame (the root frame's base is 1). A stack save has its own id and zero
+    /// offset. [`Val::NO_SLOT`] for a pointer of no provenance, whose `offset` is its address.
     Ptr { slot: u32, offset: i128 },
     /// An overflow operation's `{T, i1}`.
     Pair(u128, bool),
@@ -98,7 +99,10 @@ impl<A: Allocator, B: Allocator> PartialEq<Outcome<B>> for Outcome<A> {
                 a == b && x == y
             }
             (Outcome::OutOfFuel, Outcome::OutOfFuel) => true,
-            _ => false,
+            (Outcome::Returned(_), Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel)
+            | (Outcome::Trapped(_), Outcome::Returned(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel)
+            | (Outcome::Undefined { .. }, Outcome::Returned(_) | Outcome::Trapped(_) | Outcome::OutOfFuel)
+            | (Outcome::OutOfFuel, Outcome::Returned(_) | Outcome::Trapped(_) | Outcome::Undefined { .. }) => false,
         }
     }
 }
@@ -170,12 +174,6 @@ pub fn run_in<A: Allocator + Clone>(
     run_calls_in(view, BodyId([0; 32]), args, fuel, &calls::NoBodies, alloc)
 }
 
-/// Where a block's terminator sends the run.
-enum Next<A: Allocator> {
-    To(Block),
-    Done(Outcome<A>),
-}
-
 impl<A: Allocator + Clone> Run<'_, A> {
     fn get(&self, inst: usize, value: Value) -> Result<Val, EvalError> {
         self.values[value.index()].ok_or(EvalError::Unset { inst, value })
@@ -189,7 +187,9 @@ impl<A: Allocator + Clone> Run<'_, A> {
         }
         match self.get(inst, value)? {
             Val::Int(it) => Ok((it, ty.bits(self.view.head.ptr_bits))),
-            _ => Err(EvalError::Unsupported { inst, op, what: "an integer operand that holds no integer" }),
+            Val::Ptr { .. } | Val::Pair(..) | Val::Uninit | Val::Tuple { .. } => {
+                Err(EvalError::Unsupported { inst, op, what: "an integer operand that holds no integer" })
+            }
         }
     }
 
@@ -210,7 +210,9 @@ impl<A: Allocator + Clone> Run<'_, A> {
     /// cursor, `inst`, moves through the running body: a direct `call` moves it into the
     /// callee (its caller waits in `frames`), a callee's `return` back after the call.
     fn go(&mut self, block: Block, mut fuel: u64) -> Result<Outcome<A>, EvalError> {
-        let mut inst = self.view.params(block).end;
+        let params = self.view.params(block);
+        let mut inst = params.end;
+        self.memory.reserve_inputs(&self.values[params]);
         loop {
             let Some(left) = fuel.checked_sub(1) else { return Ok(Outcome::OutOfFuel) };
             fuel = left;
@@ -219,44 +221,22 @@ impl<A: Allocator + Clone> Run<'_, A> {
             if let Some(what) = promises::unmodelled(op, self.view.flags(inst)) {
                 return Err(EvalError::Unsupported { inst, op, what });
             }
-            if op.is_terminator() {
-                inst = match self.end(inst, op)? {
-                    Next::To(next) => self.view.params(next).end,
-                    Next::Done(outcome) => match self.resume(outcome)? {
-                        calls::Resume::At(next) => next,
-                        calls::Resume::Done(outcome) => return Ok(outcome),
-                    },
-                };
-                continue;
-            }
-            if op == Op::Call {
-                inst = self.call(inst)?;
-                continue;
-            }
-            if op == Op::CallIndirect {
-                match self.call_indirect(inst)? {
-                    Ok(next) => inst = next,
-                    Err(outcome) => return Ok(outcome),
-                }
-                continue;
-            }
             match self.step(inst, op)? {
-                Ok(Some(value)) => self.values[inst] = Some(value),
-                Ok(None) => {}
-                Err(outcome) => return Ok(outcome),
+                Resume::At(next) => inst = next,
+                Resume::Done(outcome) => return Ok(outcome),
             }
-            inst += 1;
         }
     }
 
-    /// Instruction `inst`, not a terminator: its value, if it has one, or how the run ends.
-    fn step(&mut self, inst: usize, op: Op) -> Result<Result<Option<Val>, Outcome<A>>, EvalError> {
+    /// Run one instruction, recording its value if any, and choose the next instruction.
+    fn step(&mut self, inst: usize, op: Op) -> Result<Resume<A>, EvalError> {
         let mut o = self.view.operands(inst);
-        let undefined = |why| Ok(Err(Outcome::Undefined { inst, why }));
+        let undefined = |why| Ok(Resume::Done(Outcome::Undefined { inst, why }));
         // A vector of at most 128 bits, or a lane-wise operation on one (eval/vector.rs); every
         // other instruction goes on below.
         if let Some(value) = self.vector(inst, op)? {
-            return Ok(Ok(Some(value)));
+            self.values[inst] = Some(value);
+            return Ok(Resume::At(inst + 1));
         }
         let value = match op {
             Op::Iconst => {
@@ -275,7 +255,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 let ((a, _), (b, _)) = (self.int(inst, o.value())?, self.int(inst, o.value())?);
                 match binary(op, a, b, width) {
                     Ok(it) => Val::Int(it),
-                    Err(trap) => return Ok(Err(Outcome::Trapped(trap))),
+                    Err(trap) => return Ok(Resume::Done(Outcome::Trapped(trap))),
                 }
             }
             Op::Neg | Op::Not | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => {
@@ -292,7 +272,8 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 (Val::Pair(value, _), 0) => Val::Int(value),
                 (Val::Pair(_, flag), 1) => Val::Int(u128::from(flag)),
                 (Val::Tuple { at, len }, k) if k < len => self.tuples[at as usize + k as usize],
-                _ => {
+                (Val::Pair(..), 2..) | (Val::Tuple { .. }, _)
+                | (Val::Int(_) | Val::Ptr { .. } | Val::Uninit, _) => {
                     return Err(EvalError::Unsupported {
                         inst,
                         op,
@@ -321,16 +302,17 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 let (a, from) = self.int(inst, o.value())?;
                 Val::Int(convert(op, a, from, width))
             }
-            Op::Freeze => match self.get(inst, o.value())? {
-                Val::Uninit => {
+            Op::Freeze => {
+                let value = self.get(inst, o.value())?;
+                if value == Val::Uninit {
                     return Err(EvalError::Unsupported { inst, op, what: "a `freeze` of `uninit`, whose bits LIR leaves open" });
                 }
-                it => it,
-            },
+                value
+            }
             Op::SlotAddr => Val::Ptr { slot: self.base + o.slot().0, offset: 0 },
             Op::SlotLive | Op::SlotDead => {
                 self.restart(inst, o.slot(), op == Op::SlotLive)?;
-                return Ok(Ok(None));
+                return Ok(Resume::At(inst + 1));
             }
             Op::DynAlloca => {
                 let (size, _) = self.int(inst, o.value())?;
@@ -355,17 +337,18 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 };
                 Val::Ptr { slot, offset: 0 }
             }
-            Op::StackSave => Val::Ptr { slot: Val::NO_SLOT, offset: i128::from(self.memory.next) },
-            Op::StackRestore => {
-                let Val::Ptr { slot: Val::NO_SLOT, offset } = self.get(inst, o.value())? else {
-                    return undefined("`stack_restore` pointer did not come from `stack_save`");
+            Op::StackSave => {
+                let Some(token) = self.memory.stack_save(self.base) else {
+                    return Err(self.refuse(inst, "a `stack_save` past the evaluator's slot id limit"));
                 };
-                let min_watermark = self.base.saturating_add(self.view.slots.len() as u32);
-                if offset < i128::from(min_watermark) || offset > i128::from(self.memory.next) {
-                    return undefined("`stack_restore` pointer does not belong to the active frame");
+                token
+            }
+            Op::StackRestore => {
+                let token = self.get(inst, o.value())?;
+                if let Err(why) = self.memory.stack_restore(self.base, token) {
+                    return undefined(why);
                 }
-                self.memory.close(offset as u32);
-                return Ok(Ok(None));
+                return Ok(Resume::At(inst + 1));
             }
             Op::PtrAdd => {
                 let Val::Ptr { slot, offset } = self.get(inst, o.value())? else {
@@ -390,33 +373,65 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 if let Err(why) = self.store(inst)? {
                     return undefined(why);
                 }
-                return Ok(Ok(None));
+                return Ok(Resume::At(inst + 1));
             }
-            _ => return self.more(inst, op),
-        };
-        Ok(Ok(Some(value)))
-    }
-
-    /// Block terminator `inst`: where the run goes, or how it ends.
-    fn end(&mut self, inst: usize, op: Op) -> Result<Next<A>, EvalError> {
-        let mut o = self.view.operands(inst);
-        let next = match op {
-            Op::Jump => o.target(),
+            Op::Memcpy | Op::Memmove | Op::Memset => {
+                return match self.bulk(inst, op)? {
+                    Ok(()) => Ok(Resume::At(inst + 1)),
+                    Err(why) => undefined(why),
+                };
+            }
+            Op::Memcmp => match self.memcmp(inst)? {
+                Ok(it) => it,
+                Err(why) => return undefined(why),
+            },
+            Op::Assume => {
+                let (holds, _) = self.int(inst, o.value())?;
+                if holds == 0 {
+                    return undefined("an `assume` of false");
+                }
+                return Ok(Resume::At(inst + 1));
+            }
+            Op::Null | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr => self.pointer(inst, op)?,
+            Op::DataAddr | Op::TlsAddr | Op::FuncAddr => self.address_of(inst)?,
+            Op::Uninit => match self.view.ty(Value(inst as u32)).is_scalar() {
+                true => Val::Uninit,
+                false => return Err(self.refuse(inst, "an `uninit` of a vector or compound")),
+            },
+            Op::Fconst | Op::FconstWide | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem
+            | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Fneg
+            | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround
+            | Op::Fma | Op::Fmuladd | Op::Fcmp | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi
+            | Op::UitoFp | Op::SitoFp | Op::Bitcast => self.float(inst, op)?,
+            Op::TargetIntrinsic => match self.target_intrinsic(inst)? {
+                Ok(Some(it)) => it,
+                Ok(None) => return Ok(Resume::At(inst + 1)),
+                Err(outcome) => return Ok(Resume::Done(outcome)),
+            },
+            Op::Call => return Ok(Resume::At(self.call(inst)?)),
+            Op::CallIndirect => {
+                return match self.call_indirect(inst)? {
+                    Ok(next) => Ok(Resume::At(next)),
+                    Err(outcome) => Ok(Resume::Done(outcome)),
+                };
+            }
+            Op::Jump => return self.enter(inst, o.target()),
             Op::Br => {
                 let (cond, _) = self.int(inst, o.value())?;
                 let (then, otherwise) = (o.target(), o.target());
-                if cond != 0 { then } else { otherwise }
+                return self.enter(inst, if cond != 0 { then } else { otherwise });
             }
             Op::Switch => {
                 let scrutinee = o.value();
                 let (value, _) = self.int(inst, scrutinee)?;
                 let default = o.target();
-                o.cases(scrutinee)
+                let next = o.cases(scrutinee)
                     .find(|(words, _)| {
                         words.iter().rev().fold(0u128, |it, &word| (it << 32) | u128::from(word))
                             == value
                     })
-                    .map_or(default, |(_, to)| to)
+                    .map_or(default, |(_, to)| to);
+                return self.enter(inst, next);
             }
             Op::Return => {
                 let values = o.values();
@@ -424,20 +439,31 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 for value in values.iter() {
                     out.push(self.get(inst, value)?);
                 }
-                return Ok(Next::Done(Outcome::Returned(out)));
+                return self.resume(out);
             }
-            Op::Trap => return Ok(Next::Done(Outcome::Trapped(Trap::Code(o.imm())))),
-            Op::Unreachable => {
-                return Ok(Next::Done(Outcome::Undefined { inst, why: "`unreachable` reached" }));
+            Op::Trap => return Ok(Resume::Done(Outcome::Trapped(Trap::Code(o.imm())))),
+            Op::Unreachable => return undefined("`unreachable` reached"),
+            Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect
+            | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::GpuDiscard => {
+                return Err(self.refuse(inst, "this terminator"));
             }
-            _ => return Err(EvalError::Unsupported { inst, op, what: "this terminator" }),
+            Op::Param | Op::AddrSpaceCast | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer
+            | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter | Op::AtomicLoad
+            | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Asm | Op::GpuBarrier
+            | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDeriv | Op::TexSample | Op::RayQuery
+            | Op::Vconst | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle
+            | Op::Bitmask | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr
+            | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax
+            | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax => {
+                return Err(self.refuse(inst, "this operation"));
+            }
         };
-        self.enter(inst, next)?;
-        Ok(Next::To(next.block))
+        self.values[inst] = Some(value);
+        Ok(Resume::At(inst + 1))
     }
 
     /// The target's parameters take its arguments, all read before any is written.
-    fn enter(&mut self, inst: usize, to: Target<'_>) -> Result<(), EvalError> {
+    fn enter(&mut self, inst: usize, to: Target<'_>) -> Result<Resume<A>, EvalError> {
         let params = self.view.params(to.block);
         if params.len() != to.args.len() {
             return Err(EvalError::Unsupported {
@@ -450,9 +476,55 @@ impl<A: Allocator + Clone> Run<'_, A> {
         for value in to.args.iter() {
             args.push(self.get(inst, value)?);
         }
+        let next = params.end;
         for (param, arg) in params.zip(args) {
             self.values[param] = Some(arg);
         }
-        Ok(())
+        Ok(Resume::At(next))
     }
+}
+
+#[test]
+fn from_exposed_cannot_restore_an_empty_stack() {
+    use blaze_own::testing::TestHeap;
+    use crate::{BlockKind, Ty, builder::{Builder, Full, Variadic}, func::Conv};
+
+    for with_save in [false, true] {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        if with_save {
+            let _saved = b.stack_save();
+        }
+        let one = b.iconst(Ty::I64, 1);
+        let forged = b.convert(Op::FromExposed, Flags::NONE, Ty::PTR, one);
+        b.stack_restore(forged);
+        b.ret(&[]);
+        let f = b.finish_checked().expect("stack restore builds");
+        let outcome = run_in(f.view(), &[], 16, TestHeap).expect("stack restore runs");
+        assert!(matches!(outcome, Outcome::Undefined { .. }));
+    }
+}
+
+#[test]
+fn stack_restore_keeps_only_active_saves_of_the_current_frame() {
+    use blaze_own::testing::TestHeap;
+
+    let mut memory = Memory::new_in(TestHeap);
+    let root = memory.next;
+    let guessed = Val::Ptr { slot: root, offset: 0 };
+    memory.reserve_inputs(&[Some(guessed)]);
+    let first = memory.stack_save(root).expect("root save");
+    assert!(memory.stack_restore(root, guessed).is_err());
+    let child = memory.next;
+    assert!(memory.stack_restore(child, first).is_err());
+    let nested = memory.stack_save(child).expect("child save");
+    memory.close(child);
+    assert!(memory.stack_restore(child, nested).is_err());
+    let later = memory.stack_save(root).expect("second root save");
+    memory.stack_restore(root, first).expect("restore root");
+    assert!(memory.stack_restore(root, later).is_err());
+    memory.stack_restore(root, first).expect("reuse restored save");
 }

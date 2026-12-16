@@ -192,12 +192,18 @@ impl Out<'_, '_, '_> {
         if !index_lane.is_int() {
             return Err(self.refuse(inst, "a `swizzle` whose indices are not integers"));
         }
-        let zero = match (lane.is_float(), lane.is_int()) {
-            (true, _) => self.fconst(lane, 0),
-            (_, true) => self.iconst(lane, 0),
-            _ => return Err(self.refuse(inst, "a `swizzle` of pointers")),
+        let zero = if lane.is_float() {
+            self.fconst(lane, 0)
+        } else if lane.is_int() {
+            self.iconst(lane, 0)
+        } else {
+            return Err(self.refuse(inst, "a `swizzle` of pointers"));
         };
-        let entries = self.ty_of(table).lanes();
+        // iconst truncates to the index width. An unreachable entry must never
+        // compare equal to a lower one (e.g. entry 2 and index 0 for i1).
+        let bits = index_lane.bits(self.ptr_bits());
+        let lanes = self.ty_of(table).lanes();
+        let entries = if bits < u32::BITS { lanes.min(1u32 << bits) } else { lanes };
         self.begin_lanes(inst);
         for k in 0..ty.lanes() {
             let at = self.get(index, k);

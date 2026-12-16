@@ -35,7 +35,7 @@ use crate::{
     arith::{self, low_u32},
     cfg::CfgAnalysis,
     func::{NONE, ParamKind, RefKind, SigId},
-    op::{Field, Layout, Res},
+    op::{ConstKind, Field, Layout, Res},
     verify::verify_in,
 };
 
@@ -264,19 +264,17 @@ impl GvnKey {
     }
 
     #[inline]
-    fn hash(self) -> usize {
+    fn hash(self) -> u64 {
         let mut h = u64::from(self.op)
             | (u64::from(self.cond) << 8)
             | (u64::from(self.ty) << 16)
             | (u64::from(self.a) << 32);
         h = h.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h ^= u64::from(self.b) | (u64::from(self.c) << 32);
-        h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        h ^= h >> 31;
-        let Ok(u) = usize::try_from(h) else {
-            return 0;
-        };
-        u
+        // Avalanche both halves before truncating to the host's index width.
+        h = (h ^ (h >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        h = (h ^ (h >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        h ^ (h >> 31)
     }
 }
 
@@ -292,7 +290,10 @@ struct ScopedGvn<'a> {
 
 impl<'a> ScopedGvn<'a> {
     fn new(hint_insts: usize, alloc: Alloc<'a>) -> Self {
-        let cap = hint_insts.saturating_mul(3).max(32).next_power_of_two();
+        // At most two bindings per instruction (original and reduced form)
+        // keep the active load at or below 2/3, even in a straight-line block.
+        let cap = hint_insts.checked_mul(3).and_then(usize::checked_next_power_of_two)
+            .expect("aegraph GVN capacity exceeds host address space").max(32);
         Self {
             keys: Vec::from_elem_in(GvnKey::EMPTY, cap, alloc),
             vals: Vec::from_elem_in(NONE, cap, alloc),
@@ -320,7 +321,11 @@ impl<'a> ScopedGvn<'a> {
     /// permits a new class, just without interning it.
     #[inline]
     fn probe(&self, key: GvnKey) -> Result<EClassId, Option<usize>> {
-        let mut slot = key.hash() & self.mask;
+        let hash = key.hash();
+        let mut slot = (hash as usize) & self.mask;
+        // An odd stride visits every slot in a power-of-two table. Independent
+        // high bits keep colliding starts from forming a single linear cluster.
+        let stride = ((hash >> 32) as usize) | 1;
         for _ in 0..=self.mask {
             let k = self.keys[slot];
             if k == GvnKey::EMPTY {
@@ -329,7 +334,7 @@ impl<'a> ScopedGvn<'a> {
             if k == key {
                 return Ok(EClassId(self.vals[slot]));
             }
-            slot = (slot + 1) & self.mask;
+            slot = slot.wrapping_add(stride) & self.mask;
         }
         Err(None)
     }
@@ -363,10 +368,10 @@ impl<'a> ScopedGvn<'a> {
     ) -> Option<EClassId> {
         for lhs in ctx.aliases(a, eg) {
             for rhs in ctx.aliases(b, eg) {
-                if (lhs != a || rhs != b)
-                    && let Some(found) = self.lookup(GvnKey::binary(op, ty, lhs, rhs))
-                {
-                    return Some(found);
+                if lhs != a || rhs != b {
+                    if let Some(found) = self.lookup(GvnKey::binary(op, ty, lhs, rhs)) {
+                        return Some(found);
+                    }
                 }
             }
         }
@@ -441,20 +446,22 @@ fn is_distinct_slot_or_null(view: &View<'_>, eg: &AeGraph<'_>, a: EClassId, b: E
     }
     let ai = u32_ix(oa_inst);
     let bi = u32_ix(ob_inst);
-    match (view.op(ai), view.op(bi)) {
-        (Op::SlotAddr, Op::Null) | (Op::Null, Op::SlotAddr) => true,
-        (Op::SlotAddr, Op::SlotAddr) => {
-            let Some(sa) = view.data.get(ai).copied() else { return false };
-            let Some(sb) = view.data.get(bi).copied() else { return false };
-            if sa == sb {
-                return false;
-            }
-            let size_a = view.slots.get(u32_ix(sa)).map_or(0, |s| s.size);
-            let size_b = view.slots.get(u32_ix(sb)).map_or(0, |s| s.size);
-            size_a > 0 && size_b > 0
-        }
-        _ => false,
+    let left = view.op(ai).constant_kind();
+    let right = view.op(bi).constant_kind();
+    if left == ConstKind::Null || right == ConstKind::Null {
+        return left == ConstKind::SlotAddr || right == ConstKind::SlotAddr;
     }
+    if left != ConstKind::SlotAddr || right != ConstKind::SlotAddr {
+        return false;
+    }
+    let Some(sa) = view.data.get(ai).copied() else { return false };
+    let Some(sb) = view.data.get(bi).copied() else { return false };
+    if sa == sb {
+        return false;
+    }
+    let size_a = view.slots.get(u32_ix(sa)).map_or(0, |s| s.size);
+    let size_b = view.slots.get(u32_ix(sb)).map_or(0, |s| s.size);
+    size_a > 0 && size_b > 0
 }
 
 /// An active dominator scope. The root holds unconditional facts.
@@ -584,7 +591,7 @@ impl<'a> ScopedCtxEq<'a> {
         }
         let previous = self.version(id);
         if let Some(version) = self.versions.get_mut(u32_ix(previous))
-            && version.frame == self.active
+            .filter(|version| version.frame == self.active)
         {
             version.class = class;
             return;
@@ -643,9 +650,7 @@ impl<'a> ScopedCtxEq<'a> {
         }
         let const_a = ca.const_id(eg);
         let const_b = cb.const_id(eg);
-        if let (Some(a), Some(b)) = (const_a, const_b)
-            && a != b
-        {
+        if const_a.zip(const_b).is_some_and(|(a, b)| a != b) {
             return;
         }
         let (parent, mut parent_class, child, mut child_class) = if ca.rank >= cb.rank {
@@ -663,8 +668,9 @@ impl<'a> ScopedCtxEq<'a> {
         parent_class.rep = match (eg.const_of(rep_a), eg.const_of(rep_b)) {
             (Some(_), None) => rep_a,
             (None, Some(_)) => rep_b,
-            _ if rep_a.0 <= rep_b.0 => rep_a,
-            _ => rep_b,
+            (None, None) | (Some(_), Some(_)) => {
+                if rep_a.0 <= rep_b.0 { rep_a } else { rep_b }
+            }
         };
         parent_class.constant = const_a.or(const_b).unwrap_or(ConstId(NONE));
         self.links.push((ca.rep, cb.rep));
@@ -723,17 +729,15 @@ impl<'a> ScopedCtxEq<'a> {
             } else {
                 continue;
             };
-            if same(b, cb, other, other_const)
-                && let Some(result) = implies(fact_cond, cond)
-            {
-                return Some(result);
+            if same(b, cb, other, other_const) {
+                if let Some(result) = implies(fact_cond, cond) {
+                    return Some(result);
+                }
             }
-            if let (Some(width), Some(fact_constant), Some(query_constant)) =
-                (width, other_const, cb)
-                && let Some(result) =
-                    eval_const_range(fact_cond, fact_constant, cond, query_constant, width)
-            {
-                return Some(result);
+            if let (Some(width), Some(fact_constant), Some(query_constant)) = (width, other_const, cb) {
+                if let Some(result) = eval_const_range(fact_cond, fact_constant, cond, query_constant, width) {
+                    return Some(result);
+                }
             }
         }
         None
@@ -825,8 +829,8 @@ fn assert_contextual_fact<'a>(
         (cid != NONE).then(|| eg.find_const(EClassId(cid)))
     };
 
-    match op {
-        Op::Icmp => {
+    match rewrite_and_cost(op).0 {
+        Rewrite::Icmp => {
             let Some(at) = view.data.get(ci).copied().map(u32_ix) else { return };
             let Some((cond_word, raw_a, raw_b)) = extra_triple(view, at) else { return };
             let Some(icond) = IntCond::from_word(cond_word) else { return };
@@ -857,74 +861,30 @@ fn assert_contextual_fact<'a>(
             };
 
             match eff {
-                IntCond::Eq => {
-                    if let Some(kb) = cb
-                        && (kb == 0 || kb == 1)
-                        && let Some(inner) = unwrap_i1(a0)
-                    {
-                        assert_contextual_fact(
-                            view,
-                            eg,
-                            inst_class,
-                            inner,
-                            kb == 1,
-                            ctx_eq,
-                            depth.saturating_add(1),
-                        );
-                    } else if let Some(ka) = ca
-                        && (ka == 0 || ka == 1)
-                        && let Some(inner) = unwrap_i1(b0)
-                    {
-                        assert_contextual_fact(
-                            view,
-                            eg,
-                            inst_class,
-                            inner,
-                            ka == 1,
-                            ctx_eq,
-                            depth.saturating_add(1),
-                        );
+                IntCond::Eq | IntCond::Ne => {
+                    let compared_bool = |constant: Option<u128>, operand| {
+                        let bit = constant.filter(|&k| k <= 1)?;
+                        Some((unwrap_i1(operand)?, (bit == 1) == (eff == IntCond::Eq)))
+                    };
+                    if let Some((inner, value)) = compared_bool(cb, a0).or_else(|| compared_bool(ca, b0)) {
+                        assert_contextual_fact(view, eg, inst_class, inner, value, ctx_eq, depth.saturating_add(1));
                     }
-                    ctx_eq.union(a, b, eg);
-                }
-                IntCond::Ne => {
-                    if let Some(kb) = cb
-                        && (kb == 0 || kb == 1)
-                        && let Some(inner) = unwrap_i1(a0)
-                    {
-                        assert_contextual_fact(
-                            view,
-                            eg,
-                            inst_class,
-                            inner,
-                            kb == 0,
-                            ctx_eq,
-                            depth.saturating_add(1),
-                        );
-                    } else if let Some(ka) = ca
-                        && (ka == 0 || ka == 1)
-                        && let Some(inner) = unwrap_i1(b0)
-                    {
-                        assert_contextual_fact(
-                            view,
-                            eg,
-                            inst_class,
-                            inner,
-                            ka == 0,
-                            ctx_eq,
-                            depth.saturating_add(1),
-                        );
+                    if eff == IntCond::Eq {
+                        ctx_eq.union(a, b, eg);
+                    } else {
+                        ctx_eq.record_relation(eff, a, b);
                     }
-                    ctx_eq.record_relation(eff, a, b);
                 }
-                _ if op_ty.is_int() => ctx_eq.record_relation(eff, a, b),
-                _ => {}
+                IntCond::Ult | IntCond::Ule | IntCond::Ugt | IntCond::Uge
+                | IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => {
+                    if op_ty.is_int() {
+                        ctx_eq.record_relation(eff, a, b);
+                    }
+                }
             }
         }
-        Op::Not => {
-            if let Some(raw_inner) = view.data.get(ci).copied()
-                && let Some(inner) = resolve_const(raw_inner)
-            {
+        Rewrite::Not => {
+            if let Some(inner) = view.data.get(ci).copied().and_then(resolve_const) {
                 assert_contextual_fact(
                     view,
                     eg,
@@ -936,11 +896,10 @@ fn assert_contextual_fact<'a>(
                 );
             }
         }
-        Op::Xor => {
-            if let Some(at) = view.data.get(ci).copied().map(u32_ix)
-                && let Some((ra, rb)) = extra_pair(view, at)
-                && let (Some(a0), Some(b0)) = (resolve_const(ra), resolve_const(rb))
-            {
+        Rewrite::Binary(BinaryRule::Xor) => {
+            let pair = view.data.get(ci).and_then(|&at| extra_pair(view, u32_ix(at)))
+                .and_then(|(ra, rb)| resolve_const(ra).zip(resolve_const(rb)));
+            if let Some((a0, b0)) = pair {
                 let ca = ctx_eq.const_of(ctx_eq.rep_of(a0, eg), eg);
                 let cb = ctx_eq.const_of(ctx_eq.rep_of(b0, eg), eg);
                 if cb == Some(1) {
@@ -966,63 +925,24 @@ fn assert_contextual_fact<'a>(
                 }
             }
         }
-        Op::And if truth => {
-            if let Some(at) = view.data.get(ci).copied().map(u32_ix)
-                && let Some((ra, rb)) = extra_pair(view, at)
-            {
-                if let Some(a0) = resolve_const(ra) {
-                    assert_contextual_fact(
-                        view,
-                        eg,
-                        inst_class,
-                        a0,
-                        true,
-                        ctx_eq,
-                        depth.saturating_add(1),
-                    );
-                }
-                if let Some(b0) = resolve_const(rb) {
-                    assert_contextual_fact(
-                        view,
-                        eg,
-                        inst_class,
-                        b0,
-                        true,
-                        ctx_eq,
-                        depth.saturating_add(1),
-                    );
+        Rewrite::Binary(BinaryRule::And | BinaryRule::Or) => {
+            if (op == Op::And) == truth {
+                if let Some((ra, rb)) = view.data.get(ci).and_then(|&at| extra_pair(view, u32_ix(at))) {
+                    for raw in [ra, rb] {
+                        if let Some(inner) = resolve_const(raw) {
+                            assert_contextual_fact(view, eg, inst_class, inner, truth, ctx_eq, depth.saturating_add(1));
+                        }
+                    }
                 }
             }
         }
-        Op::Or if !truth => {
-            if let Some(at) = view.data.get(ci).copied().map(u32_ix)
-                && let Some((ra, rb)) = extra_pair(view, at)
-            {
-                if let Some(a0) = resolve_const(ra) {
-                    assert_contextual_fact(
-                        view,
-                        eg,
-                        inst_class,
-                        a0,
-                        false,
-                        ctx_eq,
-                        depth.saturating_add(1),
-                    );
-                }
-                if let Some(b0) = resolve_const(rb) {
-                    assert_contextual_fact(
-                        view,
-                        eg,
-                        inst_class,
-                        b0,
-                        false,
-                        ctx_eq,
-                        depth.saturating_add(1),
-                    );
-                }
-            }
-        }
-        _ => {}
+        Rewrite::Binary(BinaryRule::Add | BinaryRule::Sub | BinaryRule::Mul
+            | BinaryRule::Shl | BinaryRule::Lshr | BinaryRule::ShiftRotate
+            | BinaryRule::Udiv | BinaryRule::Urem | BinaryRule::Sdiv | BinaryRule::Srem
+            | BinaryRule::MinMax | BinaryRule::Saturating)
+        | Rewrite::Keep | Rewrite::Unary | Rewrite::Convert | Rewrite::PtrAdd
+        | Rewrite::FromExposed | Rewrite::PtrAddr | Rewrite::Select | Rewrite::FloatUnary
+        | Rewrite::FloatBinary | Rewrite::Fcmp => {}
     }
 }
 
@@ -1373,13 +1293,13 @@ impl<'a> AeGraph<'a> {
             ENode::IntConst { .. } | ENode::F32Const(_) | ENode::F64Const(_) => 1,
             ENode::Unary { op, a, .. } => {
                 let c_a = self.class_tree_cost(a);
-                let op_c = op_base_cost(op);
+                let op_c = rewrite_and_cost(op).1;
                 op_c.saturating_add(c_a)
             }
             ENode::Binary { op, a, b, .. } => {
                 let c_a = self.class_tree_cost(a);
                 let c_b = self.class_tree_cost(b);
-                let op_c = op_base_cost(op);
+                let op_c = rewrite_and_cost(op).1;
                 op_c.saturating_add(c_a).saturating_add(c_b)
             }
             ENode::Fma { a, b, c, .. } => {
@@ -1399,56 +1319,47 @@ impl<'a> AeGraph<'a> {
             ENode::Orig(inst) => {
                 let i = u32_ix(inst);
                 let op = view.op(i);
-                match op {
-                    Op::Param
-                    | Op::Null
-                    | Op::Uninit
-                    | Op::SlotAddr
-                    | Op::FuncAddr
-                    | Op::DataAddr
-                    | Op::TlsAddr => 0,
-                    Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst => 1,
-                    _ => {
-                        let base = op_base_cost(op);
-                        // Include direct pure operand tree cost so reassociated shallower trees
-                        // (`x + (c1 + c2)` vs `(x + c1) + c2`) strictly win extraction!
-                        let mut child_sum = 0u32;
+                match op.constant_kind() {
+                    ConstKind::Null | ConstKind::Uninit | ConstKind::SlotAddr
+                    | ConstKind::FuncAddr | ConstKind::DataAddr | ConstKind::TlsAddr => 0,
+                    ConstKind::Int | ConstKind::WideInt | ConstKind::Float
+                    | ConstKind::WideFloat | ConstKind::Vector => 1,
+                    ConstKind::None => {
+                        // Include direct operand costs so shallower reassociations win.
+                        let child_cost = |word: Option<&u32>| {
+                            word.and_then(|&raw| inst_class.get(u32_ix(raw)))
+                                .copied()
+                                .filter(|&cc| cc != NONE)
+                                .map_or(0, |cc| self.class_tree_cost(EClassId(cc)))
+                        };
+                        let mut cost = rewrite_and_cost(op).1;
                         match op.info().layout {
-                            Layout::Data(Field::Value) => {
-                                if let Some(&raw) = view.data.get(i)
-                                    && let Some(&cc) = inst_class.get(u32_ix(raw))
-                                    && cc != NONE
-                                {
-                                    child_sum = child_sum.saturating_add(self.class_tree_cost(EClassId(cc)));
+                            Layout::None => {}
+                            Layout::Data(field) => {
+                                if field == Field::Value {
+                                    cost = cost.saturating_add(child_cost(view.data.get(i)));
                                 }
                             }
                             Layout::Extra(fields) => {
                                 if let Some(&at_raw) = view.data.get(i) {
                                     let mut at = u32_ix(at_raw);
-                                    for &f in fields {
-                                        match f {
+                                    for &field in fields {
+                                        match field {
                                             Field::Value => {
-                                                if let Some(&raw) = view.extra.get(at)
-                                                    && let Some(&cc) = inst_class.get(u32_ix(raw))
-                                                    && cc != NONE
-                                                {
-                                                    child_sum = child_sum.saturating_add(
-                                                        self.class_tree_cost(EClassId(cc)),
-                                                    );
-                                                }
-                                                at += 1;
+                                                cost = cost.saturating_add(child_cost(view.extra.get(at)));
                                             }
-                                            Field::IntCond | Field::FloatCond | Field::Imm | Field::Offset => {
-                                                at += 1;
-                                            }
-                                            _ => break,
+                                            Field::IntCond | Field::FloatCond | Field::Imm | Field::Offset => {}
+                                            Field::Rmw | Field::Ref | Field::Sig | Field::Slot
+                                            | Field::Intrinsic | Field::Asm | Field::Block | Field::Target
+                                            | Field::Values | Field::Blocks | Field::Mask | Field::Const
+                                            | Field::Cases => break,
                                         }
+                                        at += 1;
                                     }
                                 }
                             }
-                            _ => {}
                         }
-                        base.saturating_add(child_sum)
+                        cost
                     }
                 }
             }
@@ -1456,50 +1367,101 @@ impl<'a> AeGraph<'a> {
     }
 }
 
+/// Integer binary rewrites share one classification across folding, shape
+/// recording, reassociation, and strength reduction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BinaryRule {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+    Shl,
+    Lshr,
+    ShiftRotate,
+    Udiv,
+    Urem,
+    Sdiv,
+    Srem,
+    MinMax,
+    Saturating,
+}
+
+enum Rewrite {
+    Keep,
+    Unary,
+    Not,
+    Binary(BinaryRule),
+    Convert,
+    PtrAdd,
+    FromExposed,
+    PtrAddr,
+    Icmp,
+    Select,
+    FloatUnary,
+    FloatBinary,
+    Fcmp,
+}
+
+/// Classify each opcode once for insertion and extraction. A new opcode
+/// needs an explicit rewrite policy and base cost.
 #[inline]
-const fn op_base_cost(op: Op) -> u32 {
+const fn rewrite_and_cost(op: Op) -> (Rewrite, u32) {
     match op {
-        Op::Param | Op::Null | Op::Uninit => 0,
-        Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst => 1,
-        Op::Add
-        | Op::Sub
-        | Op::Neg
-        | Op::And
-        | Op::Or
-        | Op::Xor
-        | Op::Not
-        | Op::Shl
-        | Op::Lshr
-        | Op::Ashr
-        | Op::Rotl
-        | Op::Rotr
-        | Op::Zext
-        | Op::Sext
-        | Op::Trunc
-        | Op::Icmp
-        | Op::Select
-        | Op::PtrAdd
-        | Op::PtrAddr
-        | Op::Expose
-        | Op::FromExposed
-        | Op::PtrWithAddr
-        | Op::Fneg
-        | Op::Fabs => 2,
-        Op::Umin
-        | Op::Umax
-        | Op::Smin
-        | Op::Smax
-        | Op::Clz
-        | Op::Ctz
-        | Op::Popcnt
-        | Op::Bswap
-        | Op::Bitrev => 3,
-        Op::Fadd | Op::Fsub | Op::Fmul | Op::Fcmp => 4,
-        Op::Fma => 5,
-        Op::Mul | Op::Umulhi | Op::Smulhi => 6,
-        Op::Fdiv | Op::Sqrt => 14,
-        Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem => 20,
-        _ => 4,
+        Op::Param | Op::Null | Op::Uninit => (Rewrite::Keep, 0),
+        Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst => (Rewrite::Keep, 1),
+        Op::Neg => (Rewrite::Unary, 2),
+        Op::Not => (Rewrite::Not, 2),
+        Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => (Rewrite::Unary, 3),
+        Op::Add => (Rewrite::Binary(BinaryRule::Add), 2),
+        Op::Sub => (Rewrite::Binary(BinaryRule::Sub), 2),
+        Op::Mul => (Rewrite::Binary(BinaryRule::Mul), 6),
+        Op::And => (Rewrite::Binary(BinaryRule::And), 2),
+        Op::Or => (Rewrite::Binary(BinaryRule::Or), 2),
+        Op::Xor => (Rewrite::Binary(BinaryRule::Xor), 2),
+        Op::Shl => (Rewrite::Binary(BinaryRule::Shl), 2),
+        Op::Lshr => (Rewrite::Binary(BinaryRule::Lshr), 2),
+        Op::Ashr | Op::Rotl | Op::Rotr => (Rewrite::Binary(BinaryRule::ShiftRotate), 2),
+        Op::Udiv => (Rewrite::Binary(BinaryRule::Udiv), 20),
+        Op::Urem => (Rewrite::Binary(BinaryRule::Urem), 20),
+        Op::Sdiv => (Rewrite::Binary(BinaryRule::Sdiv), 20),
+        Op::Srem => (Rewrite::Binary(BinaryRule::Srem), 20),
+        Op::Umin | Op::Umax | Op::Smin | Op::Smax => (Rewrite::Binary(BinaryRule::MinMax), 3),
+        Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat => (Rewrite::Binary(BinaryRule::Saturating), 4),
+        Op::Zext | Op::Sext | Op::Trunc => (Rewrite::Convert, 2),
+        Op::Icmp => (Rewrite::Icmp, 2),
+        Op::Select => (Rewrite::Select, 2),
+        Op::PtrAdd => (Rewrite::PtrAdd, 2),
+        Op::FromExposed => (Rewrite::FromExposed, 2),
+        Op::PtrAddr => (Rewrite::PtrAddr, 2),
+        Op::Fneg | Op::Fabs => (Rewrite::FloatUnary, 2),
+        Op::Sqrt => (Rewrite::FloatUnary, 14),
+        Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround => (Rewrite::FloatUnary, 4),
+        Op::Fadd | Op::Fsub | Op::Fmul | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
+        | Op::Fcopysign => (Rewrite::FloatBinary, 4),
+        Op::Fdiv => (Rewrite::FloatBinary, 14),
+        Op::Fcmp => (Rewrite::Fcmp, 4),
+        Op::Expose | Op::PtrWithAddr => (Rewrite::Keep, 2),
+        Op::Fma => (Rewrite::Keep, 5),
+        Op::Umulhi | Op::Smulhi => (Rewrite::Keep, 6),
+        Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow
+        | Op::SmulOverflow | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp
+        | Op::SitoFp | Op::Bitcast | Op::Frem | Op::Fmuladd | Op::Freeze | Op::Assume
+        | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead
+        | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp
+        | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence
+        | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd
+        | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin
+        | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul
+        | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore
+        | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect | Op::TargetIntrinsic
+        | Op::Asm | Op::Project | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer
+        | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Unreachable | Op::Trap | Op::Resume
+        | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr
+        | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp
+        | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery
+        | Op::DynAlloca | Op::StackSave | Op::StackRestore => (Rewrite::Keep, 4),
     }
 }
 
@@ -1803,9 +1765,7 @@ pub fn aegraph_optimize<'a>(
                 if let Some((br_cond, branch_truth)) = edge {
                     stats.colors_entered = stats.colors_entered.saturating_add(1);
                     stats.max_color_depth = stats.max_color_depth.max(color_depth);
-                    if let Some(&cond_cid) = inst_class.get(u32_ix(br_cond))
-                        && cond_cid != NONE
-                    {
+                    if let Some(cond_cid) = inst_class.get(u32_ix(br_cond)).copied().filter(|&id| id != NONE) {
                         assert_contextual_fact(
                             &view, &eg, &inst_class, EClassId(cond_cid), branch_truth, &mut ctx_eq, 0,
                         );
@@ -1933,9 +1893,7 @@ pub fn aegraph_optimize<'a>(
                         if let Some(slot) = inst_class.get_mut(inst) {
                             *slot = c.0;
                         }
-                        if let Some(cond_raw) = view.data.get(inst).copied()
-                            && let Some(cond_cls) = resolve(&mut eg, &inst_class, cond_raw)
-                        {
+                        if let Some(cond_cls) = view.data.get(inst).and_then(|&raw| resolve(&mut eg, &inst_class, raw)) {
                             assert_contextual_fact(
                                 &view,
                                 &eg,
@@ -1951,37 +1909,20 @@ pub fn aegraph_optimize<'a>(
                     // Record contextually-known constant `Op::Br` / `Op::Switch` conditions so
                     // Phase 3 folds them to `Op::Jump` even when the condition is only constant
                     // inside the active dominator scope (from `Op::Assume` or a dominating branch).
-                    if op == Op::Br {
+                    if matches!(op, Op::Br | Op::Switch) {
                         let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
                         if let Some(slot) = inst_class.get_mut(inst) {
                             *slot = c.0;
                         }
-                        if let Some(&at_raw) = view.data.get(inst)
-                            && let Some(&cond_raw) = view.extra.get(u32_ix(at_raw))
-                            && let Some(cond_cls) = resolve(&mut eg, &inst_class, cond_raw)
-                            && let Some(cv) = ctx_eq.const_id(cond_cls, &eg)
-                            && let Some(slot) = term_const.get_mut(inst)
-                        {
-                            *slot = cv;
-                            contextual_term[inst] = eg.const_of(cond_cls).is_none()
-                                || contextual_value[u32_ix(cond_raw)];
-                        }
-                        continue;
-                    }
-                    if op == Op::Switch {
-                        let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
-                        if let Some(slot) = inst_class.get_mut(inst) {
-                            *slot = c.0;
-                        }
-                        if let Some(&at_raw) = view.data.get(inst)
-                            && let Some(&scrut_raw) = view.extra.get(u32_ix(at_raw))
-                            && let Some(scrut_cls) = resolve(&mut eg, &inst_class, scrut_raw)
-                            && let Some(sv) = ctx_eq.const_id(scrut_cls, &eg)
-                            && let Some(slot) = term_const.get_mut(inst)
-                        {
-                            *slot = sv;
-                            contextual_term[inst] = eg.const_of(scrut_cls).is_none()
-                                || contextual_value[u32_ix(scrut_raw)];
+                        let condition = view.data.get(inst)
+                            .and_then(|&at| view.extra.get(u32_ix(at)))
+                            .and_then(|&raw| {
+                                let cls = resolve(&mut eg, &inst_class, raw)?;
+                                Some((raw, cls, ctx_eq.const_id(cls, &eg)?))
+                            });
+                        if let Some((raw, cls, value)) = condition {
+                            term_const[inst] = value;
+                            contextual_term[inst] = eg.const_of(cls).is_none() || contextual_value[u32_ix(raw)];
                         }
                         continue;
                     }
@@ -2001,10 +1942,7 @@ pub fn aegraph_optimize<'a>(
                         ).0;
                         continue;
                     }
-                    if op == Op::SlotAddr
-                        && ty == Ty::PTR
-                        && let Some(&slot_id) = view.data.get(inst)
-                    {
+                    if let (Op::SlotAddr, Ty::PTR, Some(&slot_id)) = (op, ty, view.data.get(inst)) {
                         let key = GvnKey {
                             op: Op::SlotAddr.to_byte(),
                             cond: 0,
@@ -2046,9 +1984,7 @@ pub fn aegraph_optimize<'a>(
                         }
                     }
                     if op == Op::IconstWide {
-                        if let Some((bits, _)) = scalar_int_bits(ty, ptr_bits)
-                            && let Some(&at_raw) = view.data.get(inst)
-                        {
+                        if let (Some((bits, _)), Some(&at_raw)) = (scalar_int_bits(ty, ptr_bits), view.data.get(inst)) {
                             let at = u32_ix(at_raw);
                             let nw = u32_ix(ty.const_words());
                             if let Some(words) = view.extra.get(at..at + nw) {
@@ -2085,9 +2021,7 @@ pub fn aegraph_optimize<'a>(
                         continue;
                     }
                     if op == Op::FconstWide && ty.is_scalar() && ty.is_float() && ty.const_words() == 2 {
-                        if let Some(&at_raw) = view.data.get(inst)
-                            && let Some((lo, hi)) = extra_pair(&view, u32_ix(at_raw))
-                        {
+                        if let Some((lo, hi)) = view.data.get(inst).and_then(|&at| extra_pair(&view, u32_ix(at))) {
                             let key = GvnKey { op: Op::FconstWide.to_byte(), cond: 0, ty: ty.0, a: lo, b: hi, c: 0 };
                             inst_class[inst] = gvn.intern_leaf(
                                 key, Some(u128::from(lo) | (u128::from(hi) << 32)), inst_u32, &mut eg, &mut stats,
@@ -2146,8 +2080,8 @@ pub fn aegraph_optimize<'a>(
                     }
 
                     // Pure SSA expression insertion + inline rewrite rules + scoped hash-consing GVN.
-                    match op {
-                        Op::Neg | Op::Not | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev => {
+                    match rewrite_and_cost(op).0 {
+                        Rewrite::Unary | Rewrite::Not => {
                             let Some((bits, mask)) = scalar_int_bits(ty, ptr_bits) else {
                                 let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
                                 if let Some(slot) = inst_class.get_mut(inst) {
@@ -2176,16 +2110,9 @@ pub fn aegraph_optimize<'a>(
                             }
 
                             // 2. Double-neg / double-not involution: `neg(neg(x)) -> x`, `not(not(x)) -> x`.
-                            if (op == Op::Neg && matches!(eg.shape_of(a), ClassShape::Neg(_)))
-                                || (op == Op::Not && matches!(eg.shape_of(a), ClassShape::Not(_)))
-                            {
-                                let inner = match eg.shape_of(a) {
-                                    ClassShape::Neg(x) | ClassShape::Not(x) => {
-                                        let r = eg.find(x);
-                                        ctx_eq.rep_of(r, &eg)
-                                    }
-                                    _ => a,
-                                };
+                            if let (Op::Neg, ClassShape::Neg(x)) | (Op::Not, ClassShape::Not(x)) = (op, eg.shape_of(a)) {
+                                let r = eg.find(x);
+                                let inner = ctx_eq.rep_of(r, &eg);
                                 if let Some(cv) = ctx_eq.const_of(inner, &eg) {
                                     let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, cv, &mut stats);
                                     if let Some(slot) = inst_class.get_mut(inst) {
@@ -2235,29 +2162,7 @@ pub fn aegraph_optimize<'a>(
                             }
                         }
 
-                        Op::Add
-                        | Op::Sub
-                        | Op::Mul
-                        | Op::And
-                        | Op::Or
-                        | Op::Xor
-                        | Op::Shl
-                        | Op::Lshr
-                        | Op::Ashr
-                        | Op::Rotl
-                        | Op::Rotr
-                        | Op::Udiv
-                        | Op::Urem
-                        | Op::Sdiv
-                        | Op::Srem
-                        | Op::Umin
-                        | Op::Umax
-                        | Op::Smin
-                        | Op::Smax
-                        | Op::UaddSat
-                        | Op::SaddSat
-                        | Op::UsubSat
-                        | Op::SsubSat => {
+                        Rewrite::Binary(rule) => {
                             let Some((bits, mask)) = scalar_int_bits(ty, ptr_bits) else {
                                 let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
                                 if let Some(slot) = inst_class.get_mut(inst) {
@@ -2306,23 +2211,22 @@ pub fn aegraph_optimize<'a>(
                             }
 
                             // 1. Exact constant folding (never drops trapping div/rem).
-                            if let (Some(va), Some(vb)) = (ca, cb)
-                                && safe_div
-                                && let Ok(res) = arith::binary(op, va & mask, vb & mask, bits)
-                            {
-                                note_contextual_rewrite(contextual_operands, &mut contextual_value[inst], &mut stats);
-                                let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, res, &mut stats);
-                                if let Some(slot) = inst_class.get_mut(inst) {
-                                    *slot = c.0;
+                            if let (true, Some(va), Some(vb)) = (safe_div, ca, cb) {
+                                if let Ok(res) = arith::binary(op, va & mask, vb & mask, bits) {
+                                    note_contextual_rewrite(contextual_operands, &mut contextual_value[inst], &mut stats);
+                                    let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, res, &mut stats);
+                                    if let Some(slot) = inst_class.get_mut(inst) {
+                                        *slot = c.0;
+                                    }
+                                    continue;
                                 }
-                                continue;
                             }
 
                             // 2. Inline algebraic identity & absorbing rules.
                             let mut folded_cls: Option<EClassId> = None;
                             let mut folded_const: Option<u128> = None;
-                            match op {
-                                Op::Add => {
+                            match rule {
+                                BinaryRule::Add => {
                                     if cb == Some(0) {
                                         folded_cls = Some(a);
                                     } else if ca == Some(0) {
@@ -2333,19 +2237,17 @@ pub fn aegraph_optimize<'a>(
                                         folded_const = Some(0);
                                     }
                                 }
-                                Op::Sub => {
+                                BinaryRule::Sub => {
                                     if cb == Some(0) {
                                         folded_cls = Some(a);
                                     } else if a == b {
                                         folded_const = Some(0);
-                                    } else if ca == Some(0)
-                                        && let ClassShape::Neg(inner) = eg.shape_of(b)
-                                    {
+                                    } else if let (Some(0), ClassShape::Neg(inner)) = (ca, eg.shape_of(b)) {
                                         let r = eg.find(inner);
                                         folded_cls = Some(ctx_eq.rep_of(r, &eg));
                                     }
                                 }
-                                Op::Mul => {
+                                BinaryRule::Mul => {
                                     if ca == Some(0) || cb == Some(0) {
                                         folded_const = Some(0);
                                     } else if cb == Some(1) {
@@ -2354,7 +2256,7 @@ pub fn aegraph_optimize<'a>(
                                         folded_cls = Some(b);
                                     }
                                 }
-                                Op::And => {
+                                BinaryRule::And => {
                                     if ca == Some(0) || cb == Some(0) {
                                         folded_const = Some(0);
                                     } else if a == b || cb == Some(mask) {
@@ -2367,7 +2269,7 @@ pub fn aegraph_optimize<'a>(
                                         folded_const = Some(0);
                                     }
                                 }
-                                Op::Or => {
+                                BinaryRule::Or => {
                                     if ca == Some(mask) || cb == Some(mask) {
                                         folded_const = Some(mask);
                                     } else if a == b || cb == Some(0) {
@@ -2380,7 +2282,7 @@ pub fn aegraph_optimize<'a>(
                                         folded_const = Some(mask);
                                     }
                                 }
-                                Op::Xor => {
+                                BinaryRule::Xor => {
                                     if a == b {
                                         folded_const = Some(0);
                                     } else if cb == Some(0) {
@@ -2393,39 +2295,37 @@ pub fn aegraph_optimize<'a>(
                                         folded_const = Some(mask);
                                     }
                                 }
-                                Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr => {
-                                    if let Some(sh) = cb
-                                        && (sh % u128::from(bits)) == 0
-                                    {
+                                BinaryRule::Shl | BinaryRule::Lshr | BinaryRule::ShiftRotate => {
+                                    if cb.is_some_and(|sh| sh % u128::from(bits) == 0) {
                                         folded_cls = Some(a);
                                     }
                                 }
-                                Op::Udiv => {
+                                BinaryRule::Udiv => {
                                     if cb == Some(1) {
                                         folded_cls = Some(a);
                                     }
                                 }
-                                Op::Urem => {
+                                BinaryRule::Urem => {
                                     if cb == Some(1) {
                                         folded_const = Some(0);
                                     }
                                 }
-                                Op::Sdiv => {
+                                BinaryRule::Sdiv => {
                                     if cb == Some(1) && mask != 1 {
                                         folded_cls = Some(a);
                                     }
                                 }
-                                Op::Srem => {
+                                BinaryRule::Srem => {
                                     if cb == Some(1) && mask != 1 {
                                         folded_const = Some(0);
                                     }
                                 }
-                                Op::Umin | Op::Umax | Op::Smin | Op::Smax => {
+                                BinaryRule::MinMax => {
                                     if a == b {
                                         folded_cls = Some(a);
                                     }
                                 }
-                                _ => {}
+                                BinaryRule::Saturating => {}
                             }
 
                             if let Some(target) = folded_cls {
@@ -2468,7 +2368,7 @@ pub fn aegraph_optimize<'a>(
                             if let Some(reassoc_cls) = try_inline_reassoc(
                                 &mut eg,
                                 &mut gvn,
-                                op,
+                                rule,
                                 ty.0,
                                 bits,
                                 mask,
@@ -2514,11 +2414,8 @@ pub fn aegraph_optimize<'a>(
                                     if let Some(slot) = inst_class.get_mut(inst) {
                                         *slot = c.0;
                                     }
-                                    if safe_div
-                                        && matches!(op, Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem)
-                                        && let Some(k) = inst_kept.get_mut(inst)
-                                    {
-                                        *k = false;
+                                    if safe_div && matches!(op, Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem) {
+                                        inst_kept[inst] = false;
                                     }
                                     continue;
                                 }
@@ -2542,18 +2439,16 @@ pub fn aegraph_optimize<'a>(
                             gvn.insert(key, c);
 
                             // Record structural shape for downstream inline reassociation.
-                            record_binary_shape(&mut eg, c, op, bits, mask, a, b, ca, cb);
+                            record_binary_shape(&mut eg, c, rule, bits, mask, a, b, ca, cb);
 
                             // Add lower-cost equivalent e-nodes directly into `c` for bottom-up extraction!
-                            match op {
-                                Op::Mul => {
+                            match rule {
+                                BinaryRule::Mul => {
                                     let pow2_pair = cb
                                         .and_then(is_pow2_gt1)
                                         .map(|k| (a, k))
                                         .or_else(|| ca.and_then(is_pow2_gt1).map(|k| (b, k)));
-                                    if let Some((base, k)) = pow2_pair
-                                        && k < bits
-                                    {
+                                    if let Some((base, k)) = pow2_pair.filter(|&(_, k)| k < bits) {
                                         let k_cls = lookup_or_synth_int_const(&mut eg, &gvn, ty.0, u128::from(k));
                                         let shl_key = GvnKey {
                                             op: Op::Shl.to_byte(),
@@ -2604,11 +2499,9 @@ pub fn aegraph_optimize<'a>(
                                         stats.rewrites = stats.rewrites.saturating_add(1);
                                     }
                                 }
-                                Op::Udiv => {
+                                BinaryRule::Udiv => {
                                     if let Some(d) = cb {
-                                        if let Some(k) = is_pow2_gt1(d)
-                                            && k < bits
-                                        {
+                                        if let Some(k) = is_pow2_gt1(d).filter(|&k| k < bits) {
                                             let k_cls = lookup_or_synth_int_const(&mut eg, &gvn, ty.0, u128::from(k));
                                             let lshr_key = GvnKey {
                                                 op: Op::Lshr.to_byte(),
@@ -2632,21 +2525,19 @@ pub fn aegraph_optimize<'a>(
                                             eg.set_shape(c, ClassShape::LshrConst { base: a, k });
                                             gvn.insert(lshr_key, c);
                                             stats.rewrites = stats.rewrites.saturating_add(1);
-                                        } else if opts.magic_udiv64
-                                            && bits == 64
-                                            && let Ok(d64) = u64::try_from(d)
-                                            && let Some(plan) = compute_magic_udiv64(d64)
-                                        {
-                                            eg.add_division(c, a, d64, plan, false);
-                                            stats.rewrites = stats.rewrites.saturating_add(1);
+                                        } else if opts.magic_udiv64 && bits == 64 {
+                                            if let Ok(d64) = u64::try_from(d) {
+                                                if let Some(plan) = compute_magic_udiv64(d64) {
+                                                    eg.add_division(c, a, d64, plan, false);
+                                                    stats.rewrites = stats.rewrites.saturating_add(1);
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                                Op::Urem => {
+                                BinaryRule::Urem => {
                                     if let Some(d) = cb {
-                                        if let Some(k) = is_pow2_gt1(d)
-                                            && k < bits
-                                        {
+                                        if let Some(k) = is_pow2_gt1(d).filter(|&k| k < bits) {
                                             let m_val = d - 1;
                                             let m_cls = lookup_or_synth_int_const(&mut eg, &gvn, ty.0, m_val);
                                             let (ka, kb) = if a.0 > m_cls.0 { (m_cls, a) } else { (a, m_cls) };
@@ -2672,17 +2563,17 @@ pub fn aegraph_optimize<'a>(
                                             eg.set_const_shape(c, m_val, |c| ClassShape::AndConst { base: a, c });
                                             gvn.insert(and_key, c);
                                             stats.rewrites = stats.rewrites.saturating_add(1);
-                                        } else if opts.magic_udiv64
-                                            && bits == 64
-                                            && let Ok(d64) = u64::try_from(d)
-                                            && let Some(plan) = compute_magic_udiv64(d64)
-                                        {
-                                            eg.add_division(c, a, d64, plan, true);
-                                            stats.rewrites = stats.rewrites.saturating_add(1);
+                                        } else if opts.magic_udiv64 && bits == 64 {
+                                            if let Ok(d64) = u64::try_from(d) {
+                                                if let Some(plan) = compute_magic_udiv64(d64) {
+                                                    eg.add_division(c, a, d64, plan, true);
+                                                    stats.rewrites = stats.rewrites.saturating_add(1);
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                                Op::Xor => {
+                                BinaryRule::Xor => {
                                     if cb == Some(mask) || ca == Some(mask) {
                                         let base = if cb == Some(mask) { a } else { b };
                                         let not_key = GvnKey {
@@ -2709,7 +2600,10 @@ pub fn aegraph_optimize<'a>(
                                         stats.rewrites = stats.rewrites.saturating_add(1);
                                     }
                                 }
-                                _ => {}
+                                BinaryRule::Add | BinaryRule::Sub | BinaryRule::And | BinaryRule::Or
+                                | BinaryRule::Shl | BinaryRule::Lshr | BinaryRule::ShiftRotate
+                                | BinaryRule::Sdiv | BinaryRule::Srem | BinaryRule::MinMax
+                                | BinaryRule::Saturating => {}
                             }
 
                             if let Some(slot) = inst_class.get_mut(inst) {
@@ -2717,7 +2611,7 @@ pub fn aegraph_optimize<'a>(
                             }
                         }
 
-                        Op::Zext | Op::Sext | Op::Trunc => {
+                        Rewrite::Convert => {
                             let Some((bits, mask)) = scalar_int_bits(ty, ptr_bits) else {
                                 let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
                                 if let Some(slot) = inst_class.get_mut(inst) {
@@ -2748,9 +2642,7 @@ pub fn aegraph_optimize<'a>(
                                 continue;
                             }
                             // `trunc(zext|sext(inner)) -> inner` when `ty(inner) == ty`.
-                            if op == Op::Trunc
-                                && let ClassShape::Ext { inner, .. } = eg.shape_of(a)
-                            {
+                            if let (Op::Trunc, ClassShape::Ext { inner, .. }) = (op, eg.shape_of(a)) {
                                 let r = eg.find(inner);
                                 let inner_root = ctx_eq.rep_of(r, &eg);
                                 if eg.ty_of(inner_root) == ty.0 {
@@ -2767,9 +2659,7 @@ pub fn aegraph_optimize<'a>(
                                 }
                             }
                             // Constant fold scalar int conversions (including contextually known constants).
-                            if let Some(ca) = ctx_eq.const_of(a, &eg)
-                                && let Some((src_bits, _)) = scalar_int_bits(src_ty, ptr_bits)
-                            {
+                            if let (Some(ca), Some((src_bits, _))) = (ctx_eq.const_of(a, &eg), scalar_int_bits(src_ty, ptr_bits)) {
                                 let res = arith::convert(op, ca, src_bits, bits);
                                 let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, res, &mut stats);
                                 if let Some(slot) = inst_class.get_mut(inst) {
@@ -2813,12 +2703,13 @@ pub fn aegraph_optimize<'a>(
                             }
                         }
 
-                        Op::PtrAdd => {
-                            if let Some(&at_raw) = view.data.get(inst)
-                                && let Some((ra, rb)) = extra_pair(&view, u32_ix(at_raw))
-                                && let (Some(a), Some(b)) =
-                                    (resolve(&mut eg, &inst_class, ra), resolve(&mut eg, &inst_class, rb))
-                            {
+                        Rewrite::PtrAdd => {
+                            let pair = view.data.get(inst)
+                                .and_then(|&at| extra_pair(&view, u32_ix(at)))
+                                .and_then(|(ra, rb)| {
+                                    Some((resolve(&mut eg, &inst_class, ra)?, resolve(&mut eg, &inst_class, rb)?))
+                                });
+                            if let Some((a, b)) = pair {
                                 if eg.const_of(b) == Some(0) {
                                     if let Some(slot) = inst_class.get_mut(inst) {
                                         *slot = a.0;
@@ -2849,7 +2740,7 @@ pub fn aegraph_optimize<'a>(
                             }
                         }
 
-                        Op::FromExposed => {
+                        Rewrite::FromExposed => {
                             if let Some(a) = view.data.get(inst).copied().and_then(|r| resolve(&mut eg, &inst_class, r))
                             {
                                 // Equal addresses can carry different provenance, and `from_exposed`
@@ -2868,7 +2759,7 @@ pub fn aegraph_optimize<'a>(
                         }
 
                         // Only the address read is pure. Expose must keep its provenance effect.
-                        Op::PtrAddr => {
+                        Rewrite::PtrAddr => {
                             if let Some(a) = view.data.get(inst).copied().and_then(|r| resolve(&mut eg, &inst_class, r))
                             {
                                 if let ClassShape::IntToPtr(x) = eg.shape_of(a) {
@@ -2904,13 +2795,16 @@ pub fn aegraph_optimize<'a>(
                             }
                         }
 
-                        Op::Icmp => {
-                            if let Some(&at_raw) = view.data.get(inst)
-                                && let Some((cond_raw, ra, rb)) = extra_triple(&view, u32_ix(at_raw))
-                                && let Some(cond) = IntCond::from_word(cond_raw)
-                                && let (Some(a_raw), Some(b_raw)) =
-                                    (resolve(&mut eg, &inst_class, ra), resolve(&mut eg, &inst_class, rb))
-                            {
+                        Rewrite::Icmp => {
+                            let operands = view.data.get(inst)
+                                .and_then(|&at| extra_triple(&view, u32_ix(at)))
+                                .and_then(|(word, ra, rb)| {
+                                    let cond = IntCond::from_word(word)?;
+                                    let a = resolve(&mut eg, &inst_class, ra)?;
+                                    let b = resolve(&mut eg, &inst_class, rb)?;
+                                    Some((cond, ra, rb, a, b))
+                                });
+                            if let Some((cond, ra, rb, a_raw, b_raw)) = operands {
                                 let op_ty = Ty(eg.ty_of(a_raw));
                                 let a = ctx_eq.rep_of(a_raw, &eg);
                                 let b = ctx_eq.rep_of(b_raw, &eg);
@@ -2923,9 +2817,7 @@ pub fn aegraph_optimize<'a>(
                                     || contextual_value[u32_ix(rb)];
                                 if ty == Ty::I1 {
                                     // 1. Exact constant comparison fold (including contextually known constants).
-                                    if let (Some(va), Some(vb)) = (ca, cb)
-                                        && let Some((op_bits, mask)) = int_bits
-                                    {
+                                    if let (Some(va), Some(vb), Some((op_bits, mask))) = (ca, cb, int_bits) {
                                         note_contextual_rewrite(contextual_operands, &mut contextual_value[inst], &mut stats);
                                         let truth = u128::from(arith::compare(cond, va & mask, vb & mask, op_bits));
                                         let c = register_folded_int(&mut eg, &mut gvn, ty.0, inst_u32, truth, &mut stats);
@@ -3012,7 +2904,9 @@ pub fn aegraph_optimize<'a>(
                                         IntCond::Eq if ca == Some(1) => {
                                             unwrap_bool(&eg, b_raw).or_else(|| unwrap_bool(&eg, b))
                                         }
-                                        _ => None,
+                                        IntCond::Eq | IntCond::Ne | IntCond::Ult | IntCond::Ule
+                                        | IntCond::Ugt | IntCond::Uge | IntCond::Slt | IntCond::Sle
+                                        | IntCond::Sgt | IntCond::Sge => None,
                                     };
                                     if let Some(inner) = bool_folded {
                                         let inner_rep = ctx_eq.rep_of(inner, &eg);
@@ -3094,15 +2988,17 @@ pub fn aegraph_optimize<'a>(
                             }
                         }
 
-                        Op::Select => {
-                            if let Some(&at_raw) = view.data.get(inst)
-                                && let Some((rc, rt, rf)) = extra_triple(&view, u32_ix(at_raw))
-                                && let (Some(cond_raw_cls), Some(t_raw_cls), Some(f_raw_cls)) = (
-                                    resolve(&mut eg, &inst_class, rc),
-                                    resolve(&mut eg, &inst_class, rt),
-                                    resolve(&mut eg, &inst_class, rf),
-                                )
-                            {
+                        Rewrite::Select => {
+                            let operands = view.data.get(inst)
+                                .and_then(|&at| extra_triple(&view, u32_ix(at)))
+                                .and_then(|(rc, rt, rf)| {
+                                    Some((
+                                        resolve(&mut eg, &inst_class, rc)?,
+                                        resolve(&mut eg, &inst_class, rt)?,
+                                        resolve(&mut eg, &inst_class, rf)?,
+                                    ))
+                                });
+                            if let Some((cond_raw_cls, t_raw_cls, f_raw_cls)) = operands {
                                 let cond_c = ctx_eq.rep_of(cond_raw_cls, &eg);
                                 // Only unify `Select` arms through contextual equality for scalar
                                 // integers — pointer provenance stays strictly untouched!
@@ -3114,9 +3010,7 @@ pub fn aegraph_optimize<'a>(
                                 };
                                 // 1. `select(c, x, x) -> x`.
                                 if t == f {
-                                    if is_scalar_int
-                                        && let Some(cv) = ctx_eq.const_of(t, &eg)
-                                    {
+                                    if let (true, Some(cv)) = (is_scalar_int, ctx_eq.const_of(t, &eg)) {
                                         let c = register_folded_int(
                                             &mut eg,
                                             &mut gvn,
@@ -3135,13 +3029,9 @@ pub fn aegraph_optimize<'a>(
                                     continue;
                                 }
                                 // 2. `select(const_bool, t, f) -> t | f`.
-                                if eg.ty_of(cond_c) == Ty::I1.0
-                                    && let Some(cv) = ctx_eq.const_of(cond_c, &eg)
-                                {
+                                if let (true, Some(cv)) = (eg.ty_of(cond_c) == Ty::I1.0, ctx_eq.const_of(cond_c, &eg)) {
                                     let chosen = if (cv & 1) != 0 { t } else { f };
-                                    if is_scalar_int
-                                        && let Some(cval) = ctx_eq.const_of(chosen, &eg)
-                                    {
+                                    if let (true, Some(cval)) = (is_scalar_int, ctx_eq.const_of(chosen, &eg)) {
                                         let c = register_folded_int(
                                             &mut eg,
                                             &mut gvn,
@@ -3210,9 +3100,7 @@ pub fn aegraph_optimize<'a>(
                                 };
                                 if let Some(prev) = gvn.lookup(key) {
                                     let prev_root = eg.find(prev);
-                                    if is_scalar_int
-                                        && let Some(cv) = ctx_eq.const_of(prev_root, &eg)
-                                    {
+                                    if let (true, Some(cv)) = (is_scalar_int, ctx_eq.const_of(prev_root, &eg)) {
                                         let c = register_folded_int(
                                             &mut eg,
                                             &mut gvn,
@@ -3246,9 +3134,7 @@ pub fn aegraph_optimize<'a>(
                             }
                         }
 
-                        Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround
-                            if ty.is_scalar() && ty.is_float() =>
-                        {
+                        Rewrite::FloatUnary if ty.is_scalar() && ty.is_float() => {
                             if let Some(a) = view.data.get(inst).copied().and_then(|r| resolve(&mut eg, &inst_class, r))
                             {
                                 // Exact IEEE-754 bit-exact unary float constant folding (`fneg`, `fabs`).
@@ -3316,17 +3202,7 @@ pub fn aegraph_optimize<'a>(
                             }
                         }
 
-                        Op::Fadd
-                        | Op::Fsub
-                        | Op::Fmul
-                        | Op::Fdiv
-                        | Op::FminNum
-                        | Op::FmaxNum
-                        | Op::Fminimum
-                        | Op::Fmaximum
-                        | Op::Fcopysign
-                            if ty.is_scalar() && ty.is_float() =>
-                        {
+                        Rewrite::FloatBinary if ty.is_scalar() && ty.is_float() => {
                             let pair = extra_pair(&view, u32_ix(view.data[inst])).and_then(|(ra, rb)| {
                                 Some((resolve(&mut eg, &inst_class, ra)?, resolve(&mut eg, &inst_class, rb)?))
                             });
@@ -3368,19 +3244,25 @@ pub fn aegraph_optimize<'a>(
                             }
                         }
 
-                        Op::Fcmp => {
-                            if let Some(&at_raw) = view.data.get(inst)
-                                && let Some((cond_raw, ra, rb)) = extra_triple(&view, u32_ix(at_raw))
-                                && let Some(cond) = FloatCond::from_word(cond_raw)
-                                && let (Some(a), Some(b)) =
-                                    (resolve(&mut eg, &inst_class, ra), resolve(&mut eg, &inst_class, rb))
-                            {
+                        Rewrite::Fcmp => {
+                            let operands = view.data.get(inst)
+                                .and_then(|&at| extra_triple(&view, u32_ix(at)))
+                                .and_then(|(word, ra, rb)| {
+                                    let cond = FloatCond::from_word(word)?;
+                                    let a = resolve(&mut eg, &inst_class, ra)?;
+                                    let b = resolve(&mut eg, &inst_class, rb)?;
+                                    Some((word, cond, a, b))
+                                });
+                            if let Some((cond_raw, cond, a, b)) = operands {
                                 let op_ty = Ty(eg.ty_of(a));
-                                if ty == Ty::I1
-                                    && let Some(ca) = float_const_bits(&eg, a, op_ty)
-                                    && let Some(cb) = float_const_bits(&eg, b, op_ty)
-                                    && let Some(truth) = arith::fold_float_cmp(cond, op_ty, ca, cb)
-                                {
+                                let folded = if ty == Ty::I1 {
+                                    float_const_bits(&eg, a, op_ty)
+                                        .zip(float_const_bits(&eg, b, op_ty))
+                                        .and_then(|(ca, cb)| arith::fold_float_cmp(cond, op_ty, ca, cb))
+                                } else {
+                                    None
+                                };
+                                if let Some(truth) = folded {
                                     let c = register_folded_int(
                                         &mut eg,
                                         &mut gvn,
@@ -3418,7 +3300,7 @@ pub fn aegraph_optimize<'a>(
                             }
                         }
 
-                        _ => {
+                        Rewrite::Keep | Rewrite::FloatUnary | Rewrite::FloatBinary => {
                             let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
@@ -3456,10 +3338,10 @@ pub fn aegraph_optimize<'a>(
 #[inline]
 fn intersect_owner_flags(eg: &AeGraph<'_>, root: EClassId, flags: u8, flags_and: &mut [u8]) {
     let owner = eg.class_owner.get(root.idx()).copied().unwrap_or(NONE);
-    if owner != NONE
-        && let Some(slot) = flags_and.get_mut(u32_ix(owner))
-    {
-        *slot &= flags;
+    if owner != NONE {
+        if let Some(slot) = flags_and.get_mut(u32_ix(owner)) {
+            *slot &= flags;
+        }
     }
 }
 
@@ -3557,7 +3439,7 @@ fn register_folded_float<'a>(
 fn record_binary_shape(
     eg: &mut AeGraph<'_>,
     class: EClassId,
-    op: Op,
+    rule: BinaryRule,
     bits: u32,
     mask: u128,
     a: EClassId,
@@ -3565,48 +3447,48 @@ fn record_binary_shape(
     ca: Option<u128>,
     cb: Option<u128>,
 ) {
-    match op {
-        Op::Add => {
+    match rule {
+        BinaryRule::Add => {
             if let Some(c) = cb {
                 eg.set_const_shape(class, c & mask, |c| ClassShape::AddConst { base: a, c });
             } else if let Some(c) = ca {
                 eg.set_const_shape(class, c & mask, |c| ClassShape::AddConst { base: b, c });
             }
         }
-        Op::Sub => {
+        BinaryRule::Sub => {
             if let Some(c) = cb {
                 eg.set_const_shape(class, c.wrapping_neg() & mask, |c| ClassShape::AddConst { base: a, c });
             }
         }
-        Op::Mul => {
+        BinaryRule::Mul => {
             if let Some(c) = cb {
                 eg.set_const_shape(class, c & mask, |c| ClassShape::MulConst { base: a, c });
             } else if let Some(c) = ca {
                 eg.set_const_shape(class, c & mask, |c| ClassShape::MulConst { base: b, c });
             }
         }
-        Op::And => {
+        BinaryRule::And => {
             if let Some(c) = cb {
                 eg.set_const_shape(class, c & mask, |c| ClassShape::AndConst { base: a, c });
             } else if let Some(c) = ca {
                 eg.set_const_shape(class, c & mask, |c| ClassShape::AndConst { base: b, c });
             }
         }
-        Op::Or => {
+        BinaryRule::Or => {
             if let Some(c) = cb {
                 eg.set_const_shape(class, c & mask, |c| ClassShape::OrConst { base: a, c });
             } else if let Some(c) = ca {
                 eg.set_const_shape(class, c & mask, |c| ClassShape::OrConst { base: b, c });
             }
         }
-        Op::Xor => {
+        BinaryRule::Xor => {
             if let Some(c) = cb {
                 eg.set_const_shape(class, c & mask, |c| ClassShape::XorConst { base: a, c });
             } else if let Some(c) = ca {
                 eg.set_const_shape(class, c & mask, |c| ClassShape::XorConst { base: b, c });
             }
         }
-        Op::Shl => {
+        BinaryRule::Shl => {
             if let Some(sh) = cb {
                 let k = low_u32(sh % u128::from(bits));
                 if k > 0 && k < bits {
@@ -3614,7 +3496,7 @@ fn record_binary_shape(
                 }
             }
         }
-        Op::Lshr => {
+        BinaryRule::Lshr => {
             if let Some(sh) = cb {
                 let k = low_u32(sh % u128::from(bits));
                 if k > 0 && k < bits {
@@ -3622,7 +3504,9 @@ fn record_binary_shape(
                 }
             }
         }
-        _ => {}
+        BinaryRule::ShiftRotate | BinaryRule::Udiv | BinaryRule::Urem
+        | BinaryRule::Sdiv | BinaryRule::Srem | BinaryRule::MinMax
+        | BinaryRule::Saturating => {}
     }
 }
 
@@ -3638,7 +3522,7 @@ fn record_binary_shape(
 fn try_inline_reassoc<'a>(
     eg: &mut AeGraph<'a>,
     gvn: &mut ScopedGvn<'a>,
-    op: Op,
+    rule: BinaryRule,
     ty: u16,
     bits: u32,
     mask: u128,
@@ -3649,23 +3533,17 @@ fn try_inline_reassoc<'a>(
     cb: Option<u128>,
     stats: &mut AegraphStats,
 ) -> Option<EClassId> {
-    match op {
-        Op::Add | Op::Sub => {
-            let (base, c1, c2) = if op == Op::Add {
-                if let Some(k2) = cb
-                    && let ClassShape::AddConst { base, c: k1 } = eg.shape_of(a)
-                {
+    match rule {
+        BinaryRule::Add | BinaryRule::Sub => {
+            let (base, c1, c2) = if rule == BinaryRule::Add {
+                if let (Some(k2), ClassShape::AddConst { base, c: k1 }) = (cb, eg.shape_of(a)) {
                     (eg.find(base), eg.constant(k1), k2)
-                } else if let Some(k2) = ca
-                    && let ClassShape::AddConst { base, c: k1 } = eg.shape_of(b)
-                {
+                } else if let (Some(k2), ClassShape::AddConst { base, c: k1 }) = (ca, eg.shape_of(b)) {
                     (eg.find(base), eg.constant(k1), k2)
                 } else {
                     return None;
                 }
-            } else if let Some(k2) = cb
-                && let ClassShape::AddConst { base, c: k1 } = eg.shape_of(a)
-            {
+            } else if let (Some(k2), ClassShape::AddConst { base, c: k1 }) = (cb, eg.shape_of(a)) {
                 (eg.find(base), eg.constant(k1), k2.wrapping_neg() & mask)
             } else {
                 return None;
@@ -3689,14 +3567,10 @@ fn try_inline_reassoc<'a>(
             Some(c)
         }
 
-        Op::Mul => {
-            let (base, c1, c2) = if let Some(k2) = cb
-                && let ClassShape::MulConst { base, c: k1 } = eg.shape_of(a)
-            {
+        BinaryRule::Mul => {
+            let (base, c1, c2) = if let (Some(k2), ClassShape::MulConst { base, c: k1 }) = (cb, eg.shape_of(a)) {
                 (eg.find(base), eg.constant(k1), k2)
-            } else if let Some(k2) = ca
-                && let ClassShape::MulConst { base, c: k1 } = eg.shape_of(b)
-            {
+            } else if let (Some(k2), ClassShape::MulConst { base, c: k1 }) = (ca, eg.shape_of(b)) {
                 (eg.find(base), eg.constant(k1), k2)
             } else {
                 return None;
@@ -3710,9 +3584,7 @@ fn try_inline_reassoc<'a>(
                 return Some(base);
             }
             let c = eg.make_class(ty, inst_u32, ENode::Orig(inst_u32));
-            if let Some(k) = is_pow2_gt1(combined)
-                && k < bits
-            {
+            if let Some(k) = is_pow2_gt1(combined).filter(|&k| k < bits) {
                 let k_cls = eg.make_synth_int_const(ty, u128::from(k));
                 eg.add_enode(c, ENode::Binary { op: Op::Shl, ty, a: base, b: k_cls });
                 eg.set_shape(c, ClassShape::ShlConst { base, k });
@@ -3727,14 +3599,10 @@ fn try_inline_reassoc<'a>(
             Some(c)
         }
 
-        Op::And => {
-            let (base, c1, c2) = if let Some(k2) = cb
-                && let ClassShape::AndConst { base, c: k1 } = eg.shape_of(a)
-            {
+        BinaryRule::And => {
+            let (base, c1, c2) = if let (Some(k2), ClassShape::AndConst { base, c: k1 }) = (cb, eg.shape_of(a)) {
                 (eg.find(base), eg.constant(k1), k2)
-            } else if let Some(k2) = ca
-                && let ClassShape::AndConst { base, c: k1 } = eg.shape_of(b)
-            {
+            } else if let (Some(k2), ClassShape::AndConst { base, c: k1 }) = (ca, eg.shape_of(b)) {
                 (eg.find(base), eg.constant(k1), k2)
             } else {
                 return None;
@@ -3761,14 +3629,10 @@ fn try_inline_reassoc<'a>(
             Some(c)
         }
 
-        Op::Or => {
-            let (base, c1, c2) = if let Some(k2) = cb
-                && let ClassShape::OrConst { base, c: k1 } = eg.shape_of(a)
-            {
+        BinaryRule::Or => {
+            let (base, c1, c2) = if let (Some(k2), ClassShape::OrConst { base, c: k1 }) = (cb, eg.shape_of(a)) {
                 (eg.find(base), eg.constant(k1), k2)
-            } else if let Some(k2) = ca
-                && let ClassShape::OrConst { base, c: k1 } = eg.shape_of(b)
-            {
+            } else if let (Some(k2), ClassShape::OrConst { base, c: k1 }) = (ca, eg.shape_of(b)) {
                 (eg.find(base), eg.constant(k1), k2)
             } else {
                 return None;
@@ -3795,14 +3659,10 @@ fn try_inline_reassoc<'a>(
             Some(c)
         }
 
-        Op::Xor => {
-            let (base, c1, c2) = if let Some(k2) = cb
-                && let ClassShape::XorConst { base, c: k1 } = eg.shape_of(a)
-            {
+        BinaryRule::Xor => {
+            let (base, c1, c2) = if let (Some(k2), ClassShape::XorConst { base, c: k1 }) = (cb, eg.shape_of(a)) {
                 (eg.find(base), eg.constant(k1), k2)
-            } else if let Some(k2) = ca
-                && let ClassShape::XorConst { base, c: k1 } = eg.shape_of(b)
-            {
+            } else if let (Some(k2), ClassShape::XorConst { base, c: k1 }) = (ca, eg.shape_of(b)) {
                 (eg.find(base), eg.constant(k1), k2)
             } else {
                 return None;
@@ -3831,7 +3691,7 @@ fn try_inline_reassoc<'a>(
             Some(c)
         }
 
-        Op::Shl => {
+        BinaryRule::Shl => {
             let k2 = low_u32(cb? % u128::from(bits));
             let ClassShape::ShlConst { base, k: k1 } = eg.shape_of(a) else {
                 return None;
@@ -3850,7 +3710,7 @@ fn try_inline_reassoc<'a>(
             Some(c)
         }
 
-        Op::Lshr => {
+        BinaryRule::Lshr => {
             let k2 = low_u32(cb? % u128::from(bits));
             let ClassShape::LshrConst { base, k: k1 } = eg.shape_of(a) else {
                 return None;
@@ -3869,7 +3729,9 @@ fn try_inline_reassoc<'a>(
             Some(c)
         }
 
-        _ => None,
+        BinaryRule::ShiftRotate | BinaryRule::Udiv | BinaryRule::Urem
+        | BinaryRule::Sdiv | BinaryRule::Srem | BinaryRule::MinMax
+        | BinaryRule::Saturating => None,
     }
 }
 
@@ -3963,15 +3825,10 @@ fn elaborate<'a>(
         if op == Op::Br {
             if let Some(&at_raw) = view.data.get(term) {
                 let at = u32_ix(at_raw);
-                if let Some(&cond_raw) = view.extra.get(at)
-                    && let Some(&then_blk) = view.extra.get(at + 1)
-                    && let Some(&then_n_raw) = view.extra.get(at + 2)
-                {
+                if let Some((cond_raw, then_blk, then_n_raw)) = extra_triple(view, at) {
                     let then_n = u32_ix(then_n_raw);
                     let else_at = at + 3 + then_n;
-                    if let Some(&else_blk) = view.extra.get(else_at)
-                        && let Some(&else_n_raw) = view.extra.get(else_at + 1)
-                    {
+                    if let Some((else_blk, else_n_raw)) = extra_pair(view, else_at) {
                         let else_n = u32_ix(else_n_raw);
                         let cond_const = term_const
                             .get(term)
@@ -3999,16 +3856,14 @@ fn elaborate<'a>(
         } else if op == Op::Switch {
             if let Some(&at_raw) = view.data.get(term) {
                 let at = u32_ix(at_raw);
-                if let Some(&scrut_raw) = view.extra.get(at)
-                    && let Some(s_cls) = class_of_inst(scrut_raw)
-                    && let Some(sv) = term_const
-                        .get(term)
-                        .copied()
+                let scrutinee = view.extra.get(at).copied().and_then(class_of_inst).and_then(|s_cls| {
+                    let sv = term_const.get(term).copied()
                         .filter(|id| id.0 != NONE)
                         .map(|id| eg.constant(id))
-                        .or_else(|| eg.const_of(s_cls))
-                    && let Some(&def_n_raw) = view.extra.get(at + 2)
-                {
+                        .or_else(|| eg.const_of(s_cls))?;
+                    Some((s_cls, sv))
+                });
+                if let (Some((s_cls, sv)), Some(&def_n_raw)) = (scrutinee, view.extra.get(at + 2)) {
                     let def_n = u32_ix(def_n_raw);
                     let scrut_ty = Ty(eg.ty_of(s_cls));
                     let cwords = u32_ix(scrut_ty.const_words());
@@ -4057,18 +3912,14 @@ fn elaborate<'a>(
         let term = range.end - 1;
         if let Some((target_blk, _, _)) = jump_choice[term].target(view.extra) {
             let ti = u32_ix(target_blk);
-            if let Some(slot) = reached.get_mut(ti)
-                && !*slot
-            {
+            if let Some(slot) = reached.get_mut(ti).filter(|slot| !**slot) {
                 *slot = true;
                 blk_work.push(target_blk);
             }
         } else {
             crate::cfg::for_each_succ(view, b, |succ| {
                 let si = u32_ix(succ);
-                if let Some(slot) = reached.get_mut(si)
-                    && !*slot
-                {
+                if let Some(slot) = reached.get_mut(si).filter(|slot| !**slot) {
                     *slot = true;
                     blk_work.push(succ);
                 }
@@ -4099,10 +3950,8 @@ fn elaborate<'a>(
     let mut block_map = Vec::from_elem_in(NONE, blocks, alloc);
     let mut next_blk = 0u32;
     for b in 0..blocks {
-        if reached.get(b).copied().unwrap_or(false)
-            && let Some(slot) = block_map.get_mut(b)
-        {
-            *slot = next_blk;
+        if reached.get(b).copied().unwrap_or(false) {
+            block_map[b] = next_blk;
             next_blk = next_blk.saturating_add(1);
         }
     }
@@ -4271,9 +4120,9 @@ fn elaborate<'a>(
                     &mut fixups,
                     &mut func,
                 );
-                if let Some(c) = cls_opt
-                    && eg.class_owner.get(c.idx()).copied().unwrap_or(NONE) == inst_u32
-                    && let Some(slot) = class_emitted.get_mut(c.idx())
+                if let Some(slot) = cls_opt
+                    .filter(|c| eg.class_owner.get(c.idx()).copied().unwrap_or(NONE) == inst_u32)
+                    .and_then(|c| class_emitted.get_mut(c.idx()))
                 {
                     *slot = new_v;
                 }
@@ -4462,12 +4311,10 @@ fn emit_enode(
             let a_v = resolve_class_operand(a, eg, class_emitted, fixups, false, data_pos, loc, func);
             // Re-check `data_pos` in case `a` materialized a synthetic const before us.
             let final_pos = func.ops.len();
-            if final_pos != data_pos
-                && let Some(last) = fixups.last_mut()
-                && !last.in_extra
-                && last.pos == data_pos
-            {
-                last.pos = final_pos;
+            if final_pos != data_pos {
+                if let Some(last) = fixups.last_mut().filter(|last| !last.in_extra && last.pos == data_pos) {
+                    last.pos = final_pos;
+                }
             }
             push_raw_inst(func, op, Flags::NONE, Ty(ty), a_v, 0, loc)
         }
@@ -4642,7 +4489,11 @@ fn emit_orig_inst(
             let raw = view.data.get(inst).copied().unwrap_or(0);
             block_map.get(u32_ix(raw)).copied().unwrap_or(0)
         }
-        Layout::Data(_) => view.data.get(inst).copied().unwrap_or(0),
+        Layout::Data(
+            Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
+            | Field::Ref | Field::Sig | Field::Slot | Field::Intrinsic | Field::Asm
+            | Field::Target | Field::Values | Field::Blocks | Field::Mask | Field::Const | Field::Cases,
+        ) => view.data.get(inst).copied().unwrap_or(0),
         Layout::Extra(fields) => {
             let start = usize_u32(func.extra.len());
             let mut at = u32_ix(view.data.get(inst).copied().unwrap_or(0));

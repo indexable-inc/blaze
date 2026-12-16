@@ -43,7 +43,8 @@
 //! sharing bytes when no point of the body has both storage-live (coroutine_overlap.rs; the
 //! design's D8), then the kept values, two of them sharing bytes when their spill-to-reload
 //! live ranges do not interfere (`simplify::coro_opt::pack_coroutine_frame_colored_for`),
-//! then the tag: `Unresumed` 0, `Returned` 1, `Panicked` 2, point `k` is `3 + k`, in the
+//! then the tag. Number reachable suspends densely in sorted source-point order.
+//! `Unresumed` is 0, `Returned` 1, `Panicked` 2, and point `k` is `3 + k`, in the
 //! narrowest of `i8`, `i16`, `i32`.
 //!
 //! `poll`, of the body's signature: its entry block loads the tag and switches: 0 to the body's
@@ -76,7 +77,7 @@ use core::{convert::Infallible, fmt};
 use crate::{
     Block, Func, Op, Ty, Value, View,
     func::{BlockKind, Ext, NONE, ParamKind, ParamRec, SigRec, SlotId},
-    op::{Field, Layout, RewriteSink, rewrite_fields},
+    op::{CallKind, ConstKind, Field, Layout, RewriteSink, rewrite_fields},
     ty::Form,
     VerifyError, verify,
 };
@@ -182,7 +183,7 @@ pub struct StateLayout<A: Allocator> {
     pub tag_offset: u32,
     /// `i8`, `i16` or `i32`.
     pub tag_ty: Ty,
-    /// One past the highest point's number.
+    /// Number of reachable suspends. Their dense ordinals are ranks in source-point order.
     pub points: u32,
     /// The kept slots and values, in offset order.
     pub fields: Vec<StateField, A>,
@@ -234,10 +235,12 @@ impl<A: Allocator> StateLayout<A> {
     }
 }
 
-/// Deterministic, item-relative BLAKE3 digest over a LIR [`View`]'s semantic columns (excluding
-/// debug spans/source positions/host paths). Shared by `coroutine` and `tenant_cert` (rule 30).
+/// Deterministic, item-relative BLAKE3 digest over a LIR [`View`]'s semantic columns.
+/// Excludes debug locations and host paths. Item-relative position fixups belong to the
+/// data image because placement writes their results into program-visible bytes.
+/// Shared by `coroutine` and `tenant_cert`.
 pub(crate) fn canonical_view_digest(view: &View<'_>) -> blaze_ids::ContentId {
-    let mut h = blaze_ids::Hasher::new("blaze serverless lir code v1");
+    let mut h = blaze_ids::Hasher::new("blaze serverless lir code v2");
     h.update(&crate::VERSION.to_le_bytes());
     h.update(&view.head.ptr_bits.to_le_bytes());
     h.update(&view.head.sig.to_le_bytes());
@@ -256,6 +259,10 @@ pub(crate) fn canonical_view_digest(view: &View<'_>) -> blaze_ids::ContentId {
     h.update(&(view.extra.len() as u32).to_le_bytes());
     for &e in view.extra {
         h.update(&e.to_le_bytes());
+    }
+    h.update(&(view.attrs.len() as u32).to_le_bytes());
+    for &a in view.attrs {
+        h.update(&a.to_le_bytes());
     }
     h.update(&(view.block_starts.len() as u32).to_le_bytes());
     for &bs in view.block_starts {
@@ -284,18 +291,88 @@ pub(crate) fn canonical_view_digest(view: &View<'_>) -> blaze_ids::ContentId {
         h.update(&p.ty.to_le_bytes());
         h.update(&[p.ext, p.kind]);
     }
+    h.update(&(view.param_facts.len() as u32).to_le_bytes());
+    for p in view.param_facts {
+        h.update(&p.deref.to_le_bytes());
+        h.update(&p.size.to_le_bytes());
+        h.update(&p.range.to_le_bytes());
+        h.update(&[p.align, p.bits]);
+    }
+    h.update(&(view.mem_attrs.len() as u32).to_le_bytes());
+    for m in view.mem_attrs {
+        h.update(&m.range.to_le_bytes());
+        h.update(&[m.align, m.src_align, m.pointee_align, m.bits]);
+    }
+    h.update(&(view.ranges.len() as u32).to_le_bytes());
+    for r in view.ranges {
+        h.update(&r.start.to_le_bytes());
+        h.update(&r.end.to_le_bytes());
+    }
     h.update(&(view.refs.len() as u32).to_le_bytes());
     for r in view.refs {
         h.update(&r.place.to_le_bytes());
         h.update(&r.kind.to_le_bytes());
+    }
+    h.update(&(view.datas.len() as u32).to_le_bytes());
+    for d in view.datas {
+        h.update(&d.bytes_first.to_le_bytes());
+        h.update(&d.bytes_len.to_le_bytes());
+        h.update(&d.relocs_first.to_le_bytes());
+        h.update(&d.relocs_len.to_le_bytes());
+        h.update(&d.align.to_le_bytes());
+        h.update(&d.positions_first.to_le_bytes());
+        h.update(&d.positions_len.to_le_bytes());
+    }
+    h.part(view.data_bytes);
+    h.update(&(view.data_relocs.len() as u32).to_le_bytes());
+    for r in view.data_relocs {
+        h.update(&r.addend.to_le_bytes());
+        h.update(&r.offset.to_le_bytes());
+        h.update(&r.target.to_le_bytes());
+    }
+    h.update(&(view.data_positions.len() as u32).to_le_bytes());
+    for p in view.data_positions {
+        h.update(&p.item);
+        h.update(&p.offset.to_le_bytes());
+        h.update(&p.site.to_le_bytes());
+        h.update(&p.field.to_le_bytes());
+    }
+    h.update(&(view.intrinsics.len() as u32).to_le_bytes());
+    for i in view.intrinsics {
+        h.update(&i.name_first.to_le_bytes());
+        h.update(&i.name_len.to_le_bytes());
+        h.update(&i.sig.to_le_bytes());
     }
     h.update(&(view.slots.len() as u32).to_le_bytes());
     for s in view.slots {
         h.update(&s.size.to_le_bytes());
         h.update(&[s.align, s.kind]);
     }
-    h.part(view.data_bytes);
+    h.update(&(view.asms.len() as u32).to_le_bytes());
+    for a in view.asms {
+        h.update(&a.pieces_first.to_le_bytes());
+        h.update(&a.pieces_len.to_le_bytes());
+        h.update(&a.operands_first.to_le_bytes());
+        h.update(&a.operands_len.to_le_bytes());
+        h.update(&a.options.to_le_bytes());
+        h.update(&a.clobbers_first.to_le_bytes());
+        h.update(&a.clobbers_len.to_le_bytes());
+    }
+    h.update(&(view.asm_pieces.len() as u32).to_le_bytes());
+    for p in view.asm_pieces {
+        h.update(&p.kind.to_le_bytes());
+        h.update(&p.a.to_le_bytes());
+        h.update(&p.b.to_le_bytes());
+    }
+    h.update(&(view.asm_operands.len() as u32).to_le_bytes());
+    for o in view.asm_operands {
+        h.update(&o.reg_first.to_le_bytes());
+        h.update(&o.reg_len.to_le_bytes());
+        h.update(&o.aux.to_le_bytes());
+        h.update(&[o.kind, o.class]);
+    }
     h.part(view.names);
+    h.part(view.asm_text);
     h.part(view.features);
     h.finish()
 }
@@ -375,7 +452,7 @@ pub enum CoroutineError {
     /// that is not made again after it. Only flow-level locals cross a suspension; the builder
     /// writes each into its slot (main's ruling, 2026-11-16; coroutine_region.rs).
     ValueAcrossSuspend { value: u32 },
-    /// In a state laid out from types: its tag is not the width `points` suspend points need.
+    /// In a state laid out from types: its tag has the wrong width or lies outside the space after the fields.
     RegionTag { points: u32 },
     /// In a state laid out from types: a kept slot asks alignment `2^needed`, past its `2^align`.
     RegionAlign { needed: u8, align: u8 },
@@ -435,7 +512,7 @@ impl fmt::Display for CoroutineError {
                 "v{value} is live across a suspend and is no saved local's slot: only flow-level locals cross a suspension (the builder writes each into its slot)"
             ),
             CoroutineError::RegionTag { points } => {
-                write!(f, "the state laid from types has a tag of another width than {points} suspend points need")
+                write!(f, "invalid tag width or placement in the state laid from types for {points} suspend points")
             }
             CoroutineError::RegionAlign { needed, align } => {
                 write!(f, "a kept slot asks alignment 2^{needed}, past the 2^{align} of the state laid from types")
@@ -515,7 +592,7 @@ fn split_inner<A: Allocator + Clone>(
             (lir_kept, None, conflicts)
         }
     };
-    let crossing = crossing_values(&body, &scratch);
+    let crossing = crossing_values(&body, &scratch)?;
     let plan = plan(
         &body,
         &kept,
@@ -573,41 +650,25 @@ fn filled<T: Clone, A: Allocator + Copy>(len: usize, item: T, alloc: &A) -> Vec<
 /// Calls `f` with each block the terminator `at` leads to, and whether the edge is a
 /// suspend's cancel edge. Machine analysis also visits `asm_br` before [`read`] rejects it.
 pub(crate) fn successors(view: &View<'_>, at: usize, mut f: impl FnMut(Block, bool)) {
+    let op = view.op(at);
     let mut o = view.operands(at);
-    match view.op(at) {
-        Op::Jump => f(o.target().block, false),
-        Op::Br => {
-            o.value();
-            f(o.target().block, false);
-            f(o.target().block, false);
+    if op == Op::Suspend {
+        o.imm();
+        f(o.block(), false);
+        f(o.block(), true);
+    } else if matches!(op.call_kind(), CallKind::DirectInvoke | CallKind::IndirectInvoke) {
+        o.word();
+        o.sig();
+        f(o.block(), false);
+        f(o.block(), false);
+    } else if op == Op::AsmBr {
+        o.asm();
+        f(o.block(), false);
+        for &lbl in o.blocks() {
+            f(Block(lbl), false);
         }
-        Op::Switch => {
-            let scrutinee = o.value();
-            f(o.target().block, false);
-            for (_, target) in o.cases(scrutinee) {
-                f(target.block, false);
-            }
-        }
-        Op::Suspend => {
-            o.imm();
-            f(o.block(), false);
-            f(o.block(), true);
-        }
-        // The normal edge, then the unwind edge.
-        Op::Invoke | Op::InvokeIndirect => {
-            o.word();
-            o.sig();
-            f(o.block(), false);
-            f(o.block(), false);
-        }
-        Op::AsmBr => {
-            o.asm();
-            f(o.block(), false);
-            for &lbl in o.blocks() {
-                f(Block(lbl), false);
-            }
-        }
-        _ => {}
+    } else {
+        view.each_plain_target(at, |target| f(target.block, false));
     }
 }
 
@@ -622,9 +683,7 @@ pub(crate) fn reach<A: Allocator + Copy>(
     let mut work = Vec::with_capacity_in(view.blocks(), *alloc);
     for &root in roots {
         let idx = Block(root).index();
-        if let Some(slot) = seen.get_mut(idx)
-            && !*slot
-        {
+        if let Some(slot) = seen.get_mut(idx).filter(|slot| !**slot) {
             *slot = true;
             work.push(root);
         }
@@ -632,10 +691,10 @@ pub(crate) fn reach<A: Allocator + Copy>(
     while let Some(b) = work.pop() {
         successors(view, view.terminator(Block(b)), |to, cancel| {
             let idx = to.index();
-            if (cancel_edges || !cancel)
-                && let Some(slot) = seen.get_mut(idx)
-                && !*slot
-            {
+            if cancel && !cancel_edges {
+                return;
+            }
+            if let Some(slot) = seen.get_mut(idx).filter(|slot| !**slot) {
                 *slot = true;
                 work.push(to.0);
             }
@@ -664,10 +723,12 @@ fn read<'a, A: Allocator + Copy>(
         for at in view.block(Block(b as u32)) {
             block_of[at] = b as u32;
             let op = view.op(at);
-            let why = match op {
-                Op::AsmBr => "an `asm!` block with labels is not built",
-                Op::TailCall | Op::TailCallIndirect => "a tail call would return without the `Returned` tag stored",
-                _ => continue,
+            let why = if op == Op::AsmBr {
+                "an `asm!` block with labels is not built"
+            } else if matches!(op.call_kind(), CallKind::DirectTailCall | CallKind::IndirectTailCall) {
+                "a tail call would return without the `Returned` tag stored"
+            } else {
+                continue;
             };
             return Err(CoroutineError::Refused { inst: at as u32, op, why });
         }
@@ -687,18 +748,14 @@ fn read<'a, A: Allocator + Copy>(
             continue;
         }
         let at = view.terminator(Block(b as u32));
-        match view.op(at) {
-            Op::Suspend => {
-                let mut o = view.operands(at);
-                let point = o.imm();
-                if point > u32::MAX - FIRST_POINT {
-                    return Err(CoroutineError::PointRange { point, inst: at as u32 });
-                }
-                let (resume, cancel) = (o.block().0, o.block().0);
-                suspends.push(SuspendAt { point, inst: at as u32, block: b as u32, resume, cancel });
-            }
-            Op::Cancelled => return Err(CoroutineError::CancelledOnResume { block: b as u32 }),
-            _ => {}
+        let op = view.op(at);
+        if op == Op::Suspend {
+            let mut o = view.operands(at);
+            let point = o.imm();
+            let (resume, cancel) = (o.block().0, o.block().0);
+            suspends.push(SuspendAt { point, inst: at as u32, block: b as u32, resume, cancel });
+        } else if op == Op::Cancelled {
+            return Err(CoroutineError::CancelledOnResume { block: b as u32 });
         }
     }
     suspends.sort_unstable_by_key(|it| (it.point, it.inst));
@@ -713,10 +770,12 @@ fn read<'a, A: Allocator + Copy>(
         if !in_drop[b] {
             continue;
         }
-        match view.op(view.terminator(Block(b as u32))) {
-            Op::Suspend => return Err(CoroutineError::SuspendOnCancel { block: b as u32 }),
-            Op::Return => return Err(CoroutineError::ReturnOnCancel { block: b as u32 }),
-            _ => {}
+        let op = view.op(view.terminator(Block(b as u32)));
+        if op == Op::Suspend {
+            return Err(CoroutineError::SuspendOnCancel { block: b as u32 });
+        }
+        if op == Op::Return {
+            return Err(CoroutineError::ReturnOnCancel { block: b as u32 });
         }
     }
     Ok(Body { view, shape, entry_params, block_of, in_poll, in_drop, suspends, panics, invoked })
@@ -750,7 +809,7 @@ fn kept_slots<A: Allocator + Copy>(
 /// Per value, whether it is live into the resume or the cancel block of some suspend. Each
 /// value is walked back from the blocks that use it to the block that makes it; the blocks
 /// passed are those it is live into.
-fn crossing_values<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Vec<bool, A> {
+fn crossing_values<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Result<Vec<bool, A>, CoroutineError> {
     let view = &body.view;
     let blocks = view.blocks();
     let held = |b: usize| body.in_poll[b] || body.in_drop[b];
@@ -783,6 +842,7 @@ fn crossing_values<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Vec<bo
             next[to.index()] += 1;
         });
     }
+    let predecessors = |b: usize| &preds[starts[b] as usize..starts[b + 1] as usize];
     // Each use of a value in another block than the one that makes it, once per block. An
     // entry parameter is each poll's own and is never kept.
     let mut uses: Vec<(u32, u32), A> = Vec::new_in(*alloc);
@@ -819,7 +879,7 @@ fn crossing_values<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Vec<bo
                 crossing[value as usize] = true;
                 break;
             }
-            for &pred in &preds[starts[b as usize] as usize..starts[b as usize + 1] as usize] {
+            for &pred in predecessors(b as usize) {
                 if pred != made_in && passed[pred as usize] != value {
                     passed[pred as usize] = value;
                     work.push(pred);
@@ -827,7 +887,108 @@ fn crossing_values<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) -> Vec<bo
             }
         }
     }
-    crossing
+    check_poll_stack(body, &crossing, predecessors, alloc)?;
+    Ok(crossing)
+}
+
+/// A poll's dynamic storage and stack snapshots expire at suspension. A pointer
+/// can outlive the poll through memory even when its SSA lifetime ends early.
+fn check_poll_stack<'p, A: Allocator + Copy>(
+    body: &Body<'_, A>,
+    crossing: &[bool],
+    predecessors: impl Fn(usize) -> &'p [u32],
+    alloc: &A,
+) -> Result<(), CoroutineError> {
+    let view = &body.view;
+    if body.suspends.is_empty() || !view.ops.iter().any(|&op| {
+        op == Op::DynAlloca.to_byte() || op == Op::StackSave.to_byte()
+    }) {
+        return Ok(());
+    }
+    // Suspend is a terminator. Every instruction in its block or a transitive
+    // predecessor can therefore be followed by suspension, including via a loop.
+    let mut may_suspend = filled(view.blocks(), false, alloc);
+    let mut blocks = Vec::new_in(*alloc);
+    blocks.extend(body.suspends.iter().map(|s| s.block));
+    while let Some(b) = blocks.pop() {
+        if !core::mem::replace(&mut may_suspend[b as usize], true) {
+            blocks.extend_from_slice(predecessors(b as usize));
+        }
+    }
+
+    // Index forwarding edges by source, including loop-carried arguments.
+    let mut heads = filled(view.len(), usize::MAX, alloc);
+    let mut links = Vec::new_in(*alloc);
+    let mut link = |src: usize, dst: usize| {
+        links.push((dst, heads[src]));
+        heads[src] = links.len() - 1;
+    };
+    let mut escapes = filled(view.len(), false, alloc);
+    let mut work = Vec::new_in(*alloc);
+    for b in 0..view.blocks() {
+        if !may_suspend[b] {
+            continue;
+        }
+        let block = Block(b as u32);
+        view.each_plain_target(view.terminator(block), |target| {
+            let first = view.block(target.block).start;
+            for (i, arg) in target.args.iter().enumerate() {
+                link(arg.index(), first + i);
+            }
+        });
+        for at in view.block(block) {
+            let op = view.op(at);
+            if matches!(op, Op::DynAlloca | Op::StackSave) {
+                work.push((at, at));
+            } else if matches!(op, Op::PtrAdd | Op::PtrWithAddr | Op::Freeze | Op::AddrSpaceCast
+                | Op::Bitcast | Op::Select | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle)
+            {
+                view.each_value(at, |src| link(src as usize, at));
+            } else if matches!(op, Op::MaskedLoad | Op::Gather) {
+                // Only the passthrough lanes, never the load address.
+                let mut o = view.operands(at);
+                o.value();
+                o.value();
+                link(o.value().index(), at);
+            } else if matches!(op, Op::Store | Op::AtomicStore | Op::MaskedStore | Op::Scatter) {
+                escapes[view.operands(at).value().index()] = true;
+            } else if matches!(op, Op::AtomicRmw | Op::Cmpxchg) {
+                let mut o = view.operands(at);
+                if op == Op::AtomicRmw {
+                    o.rmw();
+                }
+                o.value(); // address
+                escapes[o.value().index()] = true;
+                if op == Op::Cmpxchg {
+                    escapes[o.value().index()] = true;
+                }
+            } else if op.call_kind() != CallKind::None
+                || matches!(op, Op::Asm | Op::AsmBr | Op::TargetIntrinsic | Op::Expose | Op::PtrAddr | Op::Suspend)
+            {
+                view.each_value(at, |v| escapes[v as usize] = true);
+            }
+        }
+    }
+    let mut seen = filled(view.len(), false, alloc);
+    while let Some((at, root)) = work.pop() {
+        if core::mem::replace(&mut seen[at], true) {
+            continue;
+        }
+        if crossing[at] || escapes[at] {
+            return Err(CoroutineError::Refused {
+                inst: root as u32,
+                op: view.op(root),
+                why: "a poll's stack address or stack snapshot cannot survive suspension",
+            });
+        }
+        let mut edge = heads[at];
+        while edge != usize::MAX {
+            let (dst, next) = links[edge];
+            work.push((dst, root));
+            edge = next;
+        }
+    }
+    Ok(())
 }
 
 /// A value's home: used as it is made.
@@ -891,8 +1052,9 @@ fn can_remat(view: &View<'_>, state_param: u32, kept: &[bool], value: usize, dep
         if rem == 0 || visited > MAX_REMAT_NODES {
             return false;
         }
-        match view.op(cur) {
-            Op::SlotAddr => {
+        let op = view.op(cur);
+        match op.constant_kind() {
+            ConstKind::SlotAddr => {
                 let is_kept = view
                     .data
                     .get(cur)
@@ -904,57 +1066,57 @@ fn can_remat(view: &View<'_>, state_param: u32, kept: &[bool], value: usize, dep
                     return false;
                 }
             }
-            Op::Iconst
-            | Op::IconstWide
-            | Op::Fconst
-            | Op::FconstWide
-            | Op::Vconst
-            | Op::Null
-            | Op::Uninit
-            | Op::FuncAddr
-            | Op::DataAddr => {}
-            Op::PtrAdd
-            | Op::PtrAddr
-            | Op::Expose
-            | Op::FromExposed
-            | Op::PtrWithAddr
-            | Op::Zext
-            | Op::Sext
-            | Op::Trunc
-            | Op::Bitcast
-            | Op::Fpext
-            | Op::Fptrunc
-            | Op::UitoFp
-            | Op::SitoFp
-            | Op::Add
-            | Op::Sub
-            | Op::Mul
-            | Op::Neg
-            | Op::And
-            | Op::Or
-            | Op::Xor
-            | Op::Not
-            | Op::Shl
-            | Op::Lshr
-            | Op::Ashr
-            | Op::Rotl
-            | Op::Rotr
-            | Op::Umin
-            | Op::Umax
-            | Op::Smin
-            | Op::Smax
-            | Op::UaddSat
-            | Op::SaddSat
-            | Op::UsubSat
-            | Op::SsubSat
-            | Op::Clz
-            | Op::Ctz
-            | Op::Popcnt
-            | Op::Bswap
-            | Op::Bitrev
-            | Op::Icmp
-            | Op::Fcmp
-            | Op::Select => {
+            ConstKind::Int | ConstKind::WideInt | ConstKind::Float | ConstKind::WideFloat
+            | ConstKind::Vector | ConstKind::Null | ConstKind::Uninit | ConstKind::FuncAddr
+            | ConstKind::DataAddr => {}
+            ConstKind::TlsAddr => return false,
+            ConstKind::None => {
+                if !matches!(op,
+                    Op::PtrAdd
+                    | Op::PtrAddr
+                    | Op::Expose
+                    | Op::FromExposed
+                    | Op::PtrWithAddr
+                    | Op::Zext
+                    | Op::Sext
+                    | Op::Trunc
+                    | Op::Bitcast
+                    | Op::Fpext
+                    | Op::Fptrunc
+                    | Op::UitoFp
+                    | Op::SitoFp
+                    | Op::Add
+                    | Op::Sub
+                    | Op::Mul
+                    | Op::Neg
+                    | Op::And
+                    | Op::Or
+                    | Op::Xor
+                    | Op::Not
+                    | Op::Shl
+                    | Op::Lshr
+                    | Op::Ashr
+                    | Op::Rotl
+                    | Op::Rotr
+                    | Op::Umin
+                    | Op::Umax
+                    | Op::Smin
+                    | Op::Smax
+                    | Op::UaddSat
+                    | Op::SaddSat
+                    | Op::UsubSat
+                    | Op::SsubSat
+                    | Op::Clz
+                    | Op::Ctz
+                    | Op::Popcnt
+                    | Op::Bswap
+                    | Op::Bitrev
+                    | Op::Icmp
+                    | Op::Fcmp
+                    | Op::Select
+                ) {
+                    return false;
+                }
                 let mut ok = true;
                 view.each_value(cur, |op_v| {
                     let Ok(op_ix) = usize::try_from(op_v) else {
@@ -972,7 +1134,6 @@ fn can_remat(view: &View<'_>, state_param: u32, kept: &[bool], value: usize, dep
                     return false;
                 }
             }
-            _ => return false,
         }
     }
     true
@@ -1122,8 +1283,12 @@ fn plan<S: Allocator + Copy, A: Allocator + Clone>(
         };
         (it.offset, kind, id)
     });
-    let points = body.suspends.last().map_or(0, |it| it.point + 1);
-    // The highest tag stored or switched on.
+    let points = u32::try_from(body.suspends.len()).map_err(|_| CoroutineError::TooLarge)?;
+    if points > u32::MAX - FIRST_POINT {
+        let s = body.suspends[(u32::MAX - FIRST_POINT) as usize];
+        return Err(CoroutineError::PointRange { point: s.point, inst: s.inst });
+    }
+    // One past the highest tag, also the number of drop switch cases.
     let top = u64::from(FIRST_POINT) + u64::from(points);
     let (tag_ty, tag_align) = if top <= 1 << 8 {
         (Ty::I8, 0u8)
@@ -1135,9 +1300,7 @@ fn plan<S: Allocator + Copy, A: Allocator + Clone>(
     let (size, align, tag_offset) = match region {
         // The caller's layout: the tag where it says, of the width these points need.
         Some((r, _)) => {
-            if r.tag_ty != tag_ty {
-                return Err(CoroutineError::RegionTag { points });
-            }
+            r.validate_tag(body.shape.prefix_size, tag_ty, tag_align, points)?;
             (u64::from(r.size), r.align, u64::from(r.tag_offset))
         }
         None => {
@@ -1380,7 +1543,10 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
                         word
                     }
                     Field::Slot => self.plan.slot_row[word as usize],
-                    _ => word,
+                    Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
+                    | Field::Ref | Field::Sig | Field::Intrinsic | Field::Asm | Field::Block
+                    | Field::Target | Field::Values | Field::Blocks | Field::Mask | Field::Const
+                    | Field::Cases => word,
                 }
             }
             Layout::Extra(fields) => {
@@ -1398,44 +1564,40 @@ impl<S: Allocator + Copy, A: Allocator> Emit<'_, '_, S, A> {
         let view = self.body.view;
         let op = view.op(at);
         let loc = view.locs[at];
-        match op {
-            Op::SlotAddr | Op::SlotLive | Op::SlotDead => {
-                let offset = self.plan.slot_offset[view.data[at] as usize];
-                if offset != NONE {
-                    // A kept slot is a field: its address is the state's plus its offset,
-                    // and its storage is the state's.
-                    if op == Op::SlotAddr {
-                        self.map[at] = self.state_ptr(offset, loc);
-                    }
-                    return;
+        if matches!(op, Op::SlotAddr | Op::SlotLive | Op::SlotDead) {
+            let offset = self.plan.slot_offset[view.data[at] as usize];
+            if offset != NONE {
+                // A kept slot is a field: its address is the state's plus its offset,
+                // and its storage is the state's.
+                if op == Op::SlotAddr {
+                    self.map[at] = self.state_ptr(offset, loc);
                 }
-            }
-            Op::Suspend => {
-                let mut o = view.operands(at);
-                let point = o.imm();
-                o.block();
-                o.block();
-                let pending = o.values();
-                for value in pending.iter() {
-                    self.fetch(value.0, loc);
-                }
-                // Planted (test builds only): the tag is not stored before the return.
-                if !(cfg!(test) && self.plant == Plant::TagAfterReturn) {
-                    self.store_tag(FIRST_POINT + point, loc);
-                }
-                let start = self.func.extra.len() as u32;
-                self.func.extra.push(pending.len() as u32);
-                for value in pending.iter() {
-                    let Ok(()) = self.put_value(value.0);
-                }
-                self.raw(Op::Return, 0, Ty::NONE, start, 0, loc);
                 return;
             }
-            Op::Cancelled => {
-                self.push(Op::Return, Ty::NONE, &[0], loc);
-                return;
+        } else if op == Op::Suspend {
+            let mut o = view.operands(at);
+            let point = o.imm();
+            o.block();
+            o.block();
+            let pending = o.values();
+            for value in pending.iter() {
+                self.fetch(value.0, loc);
             }
-            _ => {}
+            // Planted (test builds only): the tag is not stored before the return.
+            if !(cfg!(test) && self.plant == Plant::TagAfterReturn) {
+                let rank = self.body.suspends.partition_point(|s| s.point < point);
+                self.store_tag(FIRST_POINT + rank as u32, loc);
+            }
+            let start = self.func.extra.len() as u32;
+            self.func.extra.push(pending.len() as u32);
+            for value in pending.iter() {
+                let Ok(()) = self.put_value(value.0);
+            }
+            self.raw(Op::Return, 0, Ty::NONE, start, 0, loc);
+            return;
+        } else if op == Op::Cancelled {
+            self.push(Op::Return, Ty::NONE, &[0], loc);
+            return;
         }
         view.each_value(at, |value| self.fetch(value, loc));
         if op == Op::Return {
@@ -1610,7 +1772,7 @@ fn emit<S: Allocator + Copy, A: Allocator + Clone>(
                     true => &body.suspends[(i + 1) % body.suspends.len()],
                     false => suspend,
                 };
-                case(&mut words, FIRST_POINT + suspend.point, e.block_map[from.resume as usize]);
+                case(&mut words, FIRST_POINT + i as u32, e.block_map[from.resume as usize]);
             }
         }
         Which::Drop => {
@@ -1619,8 +1781,8 @@ fn emit<S: Allocator + Copy, A: Allocator + Clone>(
             case(&mut words, UNRESUMED, e.block_map[body.shape.unresumed.index()]);
             case(&mut words, RETURNED, tail);
             case(&mut words, PANICKED, tail);
-            for suspend in body.suspends.iter() {
-                case(&mut words, FIRST_POINT + suspend.point, e.block_map[suspend.cancel as usize]);
+            for (i, suspend) in body.suspends.iter().enumerate() {
+                case(&mut words, FIRST_POINT + i as u32, e.block_map[suspend.cancel as usize]);
             }
         }
     }
@@ -1680,4 +1842,109 @@ fn emit<S: Allocator + Copy, A: Allocator + Clone>(
         verify::verify_in(func.view(), func.allocator()).map_err(|error| CoroutineError::Output(which, error))?;
     }
     Ok(func)
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use blaze_own::testing::TestHeap;
+    use crate::{Builder, Flags, Full, builder::{MemAttrs, Param, Variadic}, func::Conv};
+
+    const SHAPE: Shape = Shape { state_param: 0, prefix_size: 0, prefix_align: 0, unresumed: Block(3) };
+
+    fn body(carry: Option<Op>) -> Func<TestHeap> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+        b.set_signature(sig);
+        let [entry, resume, cancel, unresumed] = [(); 4].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let _state = b.param(Ty::PTR);
+        let saved = b.stack_save();
+        let eight = b.iconst(Ty::I64, 8);
+        let addr = b.dyn_alloca(eight, eight);
+        if carry.is_none() {
+            b.store(Flags::NONE, eight, addr, 0, MemAttrs::default());
+            let _read = b.load(Ty::I64, Flags::NONE, addr, 0, MemAttrs::default());
+            b.stack_restore(saved);
+        }
+        b.suspend(u32::MAX, resume, cancel, &[]);
+        b.begin(resume);
+        if carry == Some(Op::DynAlloca) {
+            b.store(Flags::NONE, eight, addr, 0, MemAttrs::default());
+        }
+        b.ret(&[]);
+        b.begin(cancel);
+        if carry == Some(Op::StackSave) {
+            b.stack_restore(saved);
+        }
+        b.cancelled();
+        b.begin(unresumed);
+        b.cancelled();
+        b.finish_checked().expect("valid coroutine input")
+    }
+
+    #[test]
+    fn poll_stack_cannot_cross_resume_or_cancel() {
+        for expected in [Op::DynAlloca, Op::StackSave] {
+            let func = body(Some(expected));
+            assert!(matches!(
+                split(func.view(), SHAPE, TestHeap),
+                Err(CoroutineError::Refused { op, .. }) if op == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn poll_stack_cannot_escape_through_a_store_before_suspend() {
+        for expected in [Op::DynAlloca, Op::StackSave] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            let [entry, store, pending, resume, cancel, unresumed] = [(); 6].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let state = b.param(Ty::PTR);
+            let ptr = if expected == Op::DynAlloca {
+                let eight = b.iconst(Ty::I64, 8);
+                b.dyn_alloca(eight, eight)
+            } else {
+                b.stack_save()
+            };
+            let frozen = b.unary(Op::Freeze, Flags::NONE, ptr);
+            b.jump((store, &[frozen]));
+            b.begin(store);
+            let arg = b.param(Ty::PTR);
+            b.store(Flags::NONE, arg, state, 0, MemAttrs::default());
+            b.jump((pending, &[]));
+            b.begin(pending);
+            b.suspend(0, resume, cancel, &[]);
+            b.begin(resume);
+            let _reloaded = b.load(Ty::PTR, Flags::NONE, state, 0, MemAttrs::default());
+            b.ret(&[]);
+            b.begin(cancel);
+            b.cancelled();
+            b.begin(unresumed);
+            b.cancelled();
+            let func = b.finish_checked().expect("valid coroutine input");
+            let shape = Shape { unresumed, prefix_size: 8, ..SHAPE };
+            assert!(matches!(
+                split(func.view(), shape, TestHeap),
+                Err(CoroutineError::Refused { op, .. }) if op == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn sparse_point_uses_one_tag_and_local_stack_dies_before_suspend() {
+        let func = body(None);
+        let layout = split(func.view(), SHAPE, TestHeap).expect("local stack use").layout;
+        assert_eq!((layout.points, layout.tag_ty, layout.suspend_point_ids.len()), (1, Ty::I8, 1));
+        let region = Region { start: 0, end: 8, tag_offset: 8, tag_ty: Ty::I8, size: 9, align: 0 };
+        for tag_offset in [7, 9, u32::MAX] {
+            let bad = Region { tag_offset, ..region };
+            assert!(matches!(
+                split_in(func.view(), SHAPE, Panics::NONE, bad, &[], TestHeap),
+                Err(CoroutineError::RegionTag { points: 1 })
+            ));
+        }
+    }
 }

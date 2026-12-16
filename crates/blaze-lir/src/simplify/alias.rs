@@ -22,7 +22,7 @@ use super::{
     bce_hoist::{AssumeRel, assumes_prove_ule},
     dce::NONE,
     value_info::ValueInfo,
-    at_u16, at_u32, to_idx, to_u32,
+    at_u16, at_u32, to_idx,
 };
 use crate::{
     Block, Flags, IntCond, Op, Ty, View,
@@ -126,18 +126,16 @@ pub fn base_obj_of_root(view: &View<'_>, root: u32) -> BaseObj {
         if view.blocks() == 0 {
             return BaseObj::Unknown;
         }
-        let entry_params = view.params(Block(0));
-        if ri < entry_params.start || ri >= entry_params.end {
-            return BaseObj::Unknown;
-        }
-        let p_idx = ri - entry_params.start;
+        // Verification requires block zero to start at instruction zero and its
+        // Param prefix to match the signature. Use that stored count directly.
         let sig = view.sig(SigId(view.head.sig));
-        let is_noalias = sig
-            .params
-            .get(p_idx)
-            .and_then(|p| view.facts(p))
+        let Some(param) = sig.params.get(ri) else {
+            return BaseObj::Unknown;
+        };
+        let is_noalias = view
+            .facts(param)
             .is_some_and(|f| (f.bits & ParamFactsRec::NOALIAS) != 0);
-        BaseObj::Param { index: to_u32(p_idx), is_noalias }
+        BaseObj::Param { index: root, is_noalias }
     } else {
         BaseObj::Unknown
     }

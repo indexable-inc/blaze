@@ -24,8 +24,8 @@ use crate::{
     Block, Flags, Func, IntCond, Op, Ty, Value, View,
     cfg::CfgAnalysis,
     func::{BlockKind, Conv, Ext, NONE, ParamKind, ParamRec, RefId, RefKind, SigId, SigRec},
-    op::{Field, Layout, Word, walk},
-    simplify::dce::{ValFixup, copy_remapped_with_fixups},
+    op::{Field, RewriteSink, Target, rewrite_fields},
+    simplify::dce::{ValFixup, copy_remapped_with_fixups, push_mapped_extra},
     verify::{self, VerifyError},
 };
 
@@ -578,47 +578,40 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
     //    - Plain (`Jump`/`Br`/`Switch`) target slots -> split via edge trampoline blocks.
     //    - Non-plain (`Invoke`/`AsmBr`/`Suspend`) edges -> split at target block head after params.
     let mut header_check = Vec::from_elem_in(false, orig_blocks, alloc);
-    let mut trampolines: Vec<TrampolineSpec, A> = Vec::new_in(alloc);
-
+    let mut trampolines: Vec<TrampolineSpec<'_>, A> = Vec::new_in(alloc);
+    // Index the contiguous targets of each source block. Within each slice the
+    // rewrite consumes split edges in operand order, including duplicate destinations.
+    let mut starts = Vec::with_capacity_in(orig_blocks + 1, alloc);
     for b in 0..orig_blocks {
-        let b_u32 = to_u32(b)?;
-        let term = view.terminator(Block(b_u32));
-        let op = view.op(term);
-        match op {
-            Op::Jump | Op::Br | Op::Switch => {
-                let mut ordinal = 0u32;
-                for_each_plain_target(&view, term, |dst, args_start, args_len| {
-                    if contains_edge(&backedges, b_u32, dst) {
-                        let cost = config
-                            .cost
-                            .backedge_cost(&view, b_u32, dst, &superblock_weights);
-                        trampolines.push(TrampolineSpec {
-                            src: b_u32,
-                            ordinal,
-                            dst,
-                            args_start,
-                            args_len,
-                            cost,
-                            check_blk: NONE,
-                            debit_blk: NONE,
-                            exhausted_blk: NONE,
-                        });
-                    }
-                    ordinal = ordinal.saturating_add(1);
-                });
-            }
-            Op::Invoke | Op::InvokeIndirect | Op::AsmBr | Op::Suspend => {
-                crate::cfg::for_each_succ(&view, b_u32, |dst| {
-                    if contains_edge(&backedges, b_u32, dst) {
-                        if let Some(slot) = header_check.get_mut(dst as usize) {
-                            *slot = true;
-                        }
-                    }
-                });
-            }
-            _ => {}
+        starts.push(trampolines.len());
+        let src = to_u32(b)?;
+        let term = view.terminator(Block(src));
+        let fields = view.op(term).info().layout.fields();
+        if fields.contains(&Field::Target) {
+            let mut ordinal = 0;
+            view.each_plain_target(term, |target| {
+                let dst = target.block.0;
+                if contains_edge(&backedges, src, dst) {
+                    trampolines.push(TrampolineSpec {
+                        ordinal,
+                        target,
+                        cost: config.cost.backedge_cost(&view, src, dst, &superblock_weights),
+                        check_blk: NONE,
+                        debit_blk: NONE,
+                        exhausted_blk: NONE,
+                    });
+                }
+                ordinal += 1;
+            });
+        } else if fields.contains(&Field::Block) || fields.contains(&Field::Blocks) {
+            crate::cfg::for_each_succ(&view, src, |dst| {
+                if contains_edge(&backedges, src, dst) {
+                    header_check[dst as usize] = true;
+                }
+            });
         }
     }
+    starts.push(trampolines.len());
 
     // 3. Assign exact output block numbers upfront so every branch/jump target is known on emit.
     let mut next_blk: u32 = 0;
@@ -658,6 +651,8 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
         t.debit_blk = alloc_blk(&mut next_blk)?;
         t.exhausted_blk = alloc_blk(&mut next_blk)?;
     }
+
+    let splits = |b: usize| &trampolines[starts[b]..starts[b + 1]];
 
     // 4. Clone function metadata tables and prepare any added signature rows.
     let mut out = copy_tables_empty_code(&view, alloc);
@@ -758,9 +753,8 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
     begin_block(&mut out, view.block_kind(Block(0)))?;
     emit_block_body(
         &view,
-        0,
         entry_params.end..entry_range.end,
-        &trampolines,
+        splits(0),
         &mut val_map,
         &blk_map,
         &mut out,
@@ -800,9 +794,8 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
             begin_block(&mut out, BlockKind::Normal)?;
             emit_block_body(
                 &view,
-                b_u32,
                 params.end..range.end,
-                &trampolines,
+                splits(b),
                 &mut val_map,
                 &blk_map,
                 &mut out,
@@ -812,9 +805,8 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
             begin_block(&mut out, kind)?;
             emit_block_body(
                 &view,
-                b_u32,
                 range,
-                &trampolines,
+                splits(b),
                 &mut val_map,
                 &blk_map,
                 &mut out,
@@ -830,38 +822,22 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
             return Err(FuelError::ZeroFuelCost);
         }
         min_charge = min_charge.min(t.cost);
-        let dst_blk = blk_map[t.dst as usize];
+        let dst_blk = blk_map[t.target.block.0 as usize];
 
         begin_block(&mut out, BlockKind::Normal)?;
         let (vc, vcost) = emit_guard_check(&mut out, fuel_ptr_val, t.cost, t.exhausted_blk, t.debit_blk)?;
 
-        // Remap target block arguments (deferring any forward uses with ValFixup).
+        // Every original block has now been copied, so even forward definitions
+        // have mappings. Both the debit and refill paths pass these same values.
+        mapped_args.clear();
+        for &arg in t.target.args.0 {
+            mapped_args.push(val_map[arg as usize]);
+        }
         begin_block(&mut out, BlockKind::Normal)?;
-        let arg_slice = &view.extra[t.args_start..t.args_start + t.args_len];
-        emit_guard_debit_with_fixups(
-            &mut out,
-            fuel_ptr_val,
-            vc,
-            vcost,
-            dst_blk,
-            arg_slice,
-            &val_map,
-            &mut fixups,
-            &mut mapped_args,
-        )?;
+        emit_guard_debit(&mut out, fuel_ptr_val, vc, vcost, dst_blk, &mapped_args)?;
 
         begin_block(&mut out, BlockKind::Cold)?;
-        emit_guard_exhausted_with_fixups(
-            &mut out,
-            fuel_ptr_val,
-            config.on_exhausted,
-            hook_sig,
-            dst_blk,
-            arg_slice,
-            &val_map,
-            &mut fixups,
-            &mut mapped_args,
-        )?;
+        emit_guard_exhausted(&mut out, fuel_ptr_val, config.on_exhausted, hook_sig, dst_blk, &mapped_args)?;
     }
 
     // 8. Patch all deferred forward value references.
@@ -893,12 +869,9 @@ pub fn instrument_fuel_view<A: Allocator + Copy>(
 }
 
 #[derive(Clone, Copy, Debug)]
-struct TrampolineSpec {
-    src: u32,
-    ordinal: u32,
-    dst: u32,
-    args_start: usize,
-    args_len: usize,
+struct TrampolineSpec<'a> {
+    ordinal: usize,
+    target: Target<'a>,
     cost: u64,
     check_blk: u32,
     debit_blk: u32,
@@ -960,18 +933,21 @@ fn to_u32(v: usize) -> Result<u32, FuelError> {
 ///
 /// Deterministic, zero recursion, bounded to `O(V + E)` work (rule 18 `bounded-progress`).
 fn find_dfs_backedges<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Vec<(u32, u32), A> {
-    const WHITE: u8 = 0;
-    const GRAY: u8 = 1;
-    const BLACK: u8 = 2;
+    #[derive(Clone, Copy)]
+    enum Color {
+        White,
+        Gray,
+        Black,
+    }
 
     let cfg = CfgAnalysis::build(view, alloc);
     let blocks = view.blocks();
-    let mut color = Vec::from_elem_in(WHITE, blocks, alloc);
+    let mut color = Vec::from_elem_in(Color::White, blocks, alloc);
     let mut stack: Vec<(u32, usize), A> = Vec::with_capacity_in(blocks, alloc);
     let mut backedges: Vec<(u32, u32), A> = Vec::new_in(alloc);
 
     if blocks > 0 {
-        color[0] = GRAY;
+        color[0] = Color::Gray;
         stack.push((0, 0));
     }
 
@@ -984,17 +960,17 @@ fn find_dfs_backedges<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> Vec<(u3
                 continue;
             }
             match color[vi] {
-                WHITE => {
-                    color[vi] = GRAY;
+                Color::White => {
+                    color[vi] = Color::Gray;
                     stack.push((v, 0));
                 }
-                GRAY => {
+                Color::Gray => {
                     backedges.push((u, v));
                 }
-                _ => {}
+                Color::Black => {}
             }
         } else {
-            color[u as usize] = BLACK;
+            color[u as usize] = Color::Black;
         }
     }
 
@@ -1008,41 +984,30 @@ fn contains_edge(edges: &[(u32, u32)], src: u32, dst: u32) -> bool {
     edges.binary_search(&(src, dst)).is_ok()
 }
 
-/// Visits every `Field::Target` of a `Jump`, `Br`, or `Switch` terminator in operand order.
-fn for_each_plain_target(view: &View<'_>, term: usize, mut f: impl FnMut(u32, usize, usize)) {
-    let op = view.op(term);
-    let Layout::Extra(fields) = op.info().layout else {
-        return;
-    };
-    let words = view.extra;
-    let mut at = view.data[term] as usize;
-    let mut scrutinee = None;
-    for &field in fields {
-        match field {
-            Field::Value => {
-                scrutinee = Some(words[at]);
-                at += 1;
-            }
-            Field::Target => {
-                let blk = words[at];
-                let n = words[at + 1] as usize;
-                f(blk, at + 2, n);
-                at += 2 + n;
-            }
-            Field::Cases => {
-                let w = scrutinee
-                    .map_or(0, |s| Ty(view.tys[s as usize]).const_words() as usize);
-                let n = words[at] as usize;
-                at += 1;
-                for _ in 0..n {
-                    at += w;
-                    let blk = words[at];
-                    let an = words[at + 1] as usize;
-                    f(blk, at + 2, an);
-                    at += 2 + an;
+impl<'a> View<'a> {
+    /// Visits every `Field::Target` of a `Jump`, `Br`, or `Switch` terminator in operand order.
+    pub(crate) fn each_plain_target(&self, term: usize, mut f: impl FnMut(Target<'a>)) {
+        let fields = self.op(term).info().layout.fields();
+        if !fields.contains(&Field::Target) {
+            return;
+        }
+        let mut operands = self.operands(term);
+        let mut scrutinee = None;
+        for &field in fields {
+            match field {
+                Field::Value => scrutinee = Some(operands.value()),
+                Field::Target => f(operands.target()),
+                Field::Cases => {
+                    for (_, target) in operands.cases(scrutinee.expect("switch scrutinee precedes cases")) {
+                        f(target);
+                    }
+                }
+                Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
+                | Field::Ref | Field::Sig | Field::Slot | Field::Intrinsic | Field::Asm
+                | Field::Block | Field::Values | Field::Blocks | Field::Mask | Field::Const => {
+                    unreachable!("unexpected operand in a plain branch")
                 }
             }
-            _ => {}
         }
     }
 }
@@ -1176,29 +1141,6 @@ fn emit_jump<A: Allocator>(out: &mut Func<A>, target_blk: u32, args: &[u32]) -> 
     push_inst(out, Op::Jump, Flags::NONE, Ty::NONE, extra)
 }
 
-fn emit_jump_with_fixups<A: Allocator>(
-    out: &mut Func<A>,
-    target_blk: u32,
-    old_args: &[u32],
-    val_map: &[u32],
-    fixups: &mut Vec<ValFixup, A>,
-) -> Result<u32, FuelError> {
-    let extra = to_u32(out.extra.len())?;
-    out.extra.push(target_blk);
-    out.extra.push(to_u32(old_args.len())?);
-    for &old_v in old_args {
-        let mapped = val_map[old_v as usize];
-        let pos = out.extra.len();
-        if mapped == NONE {
-            fixups.push(ValFixup::Extra { pos, old_val: old_v });
-            out.extra.push(0);
-        } else {
-            out.extra.push(mapped);
-        }
-    }
-    push_inst(out, Op::Jump, Flags::NONE, Ty::NONE, extra)
-}
-
 fn emit_call_hook<A: Allocator>(
     out: &mut Func<A>,
     callee: RefId,
@@ -1248,24 +1190,6 @@ fn emit_guard_debit<A: Allocator>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_guard_debit_with_fixups<A: Allocator>(
-    out: &mut Func<A>,
-    fuel_ptr: u32,
-    v_cur: u32,
-    v_cost: u32,
-    target_blk: u32,
-    old_args: &[u32],
-    val_map: &[u32],
-    fixups: &mut Vec<ValFixup, A>,
-    _scratch: &mut Vec<u32, A>,
-) -> Result<(), FuelError> {
-    let v_rem = emit_sub_i64(out, v_cur, v_cost)?;
-    emit_store(out, v_rem, fuel_ptr)?;
-    emit_jump_with_fixups(out, target_blk, old_args, val_map, fixups)?;
-    Ok(())
-}
-
 /// Emits the cold fuel-exhausted path: `*fuel_ptr = 0; trap` or `call hook(fuel_ptr)`.
 fn emit_guard_exhausted<A: Allocator>(
     out: &mut Func<A>,
@@ -1294,178 +1218,98 @@ fn emit_guard_exhausted<A: Allocator>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_guard_exhausted_with_fixups<A: Allocator>(
-    out: &mut Func<A>,
-    fuel_ptr: u32,
-    action: FuelExhaustedAction,
-    hook_sig: Option<SigId>,
-    resume_blk: u32,
-    old_resume_args: &[u32],
-    val_map: &[u32],
-    fixups: &mut Vec<ValFixup, A>,
-    _scratch: &mut Vec<u32, A>,
-) -> Result<(), FuelError> {
-    let v_zero = emit_iconst_i64(out, 0)?;
-    emit_store(out, v_zero, fuel_ptr)?;
-    match action {
-        FuelExhaustedAction::Trap { code } => {
-            emit_trap(out, code)?;
-        }
-        FuelExhaustedAction::CallHook { callee, resume_after_refill, .. } => {
-            let sig = hook_sig.expect("hook_sig prepared for CallHook");
-            emit_call_hook(out, callee, sig, fuel_ptr)?;
-            if resume_after_refill {
-                emit_jump_with_fixups(out, resume_blk, old_resume_args, val_map, fixups)?;
-            } else {
-                emit_trap(out, FUEL_EXHAUSTED_TRAP)?;
-            }
-        }
-    }
-    Ok(())
+/// Remaps one plain branch, consuming its split edges in increasing target order.
+struct TrampolineSink<'a, 'v, A: Allocator> {
+    remaining: &'a [TrampolineSpec<'v>],
+    ordinal: usize,
+    val_map: &'a [u32],
+    blk_map: &'a [u32],
+    out: &'a mut Func<A>,
+    fixups: &'a mut Vec<ValFixup, A>,
 }
 
-/// Emits instructions in `range` for original block `orig_block`, rewriting any backedge target
-/// in its terminator to jump to its split trampoline block with zero arguments.
-#[allow(clippy::too_many_arguments)]
+impl<A: Allocator> RewriteSink for TrampolineSink<'_, '_, A> {
+    type Error = FuelError;
+
+    fn put_value(&mut self, value: u32) -> Result<(), FuelError> {
+        push_mapped_extra(self.out, self.val_map, value, self.fixups);
+        Ok(())
+    }
+
+    fn put_block(&mut self, block: u32) -> Result<(), FuelError> {
+        self.out.extra.push(self.blk_map[block as usize]);
+        Ok(())
+    }
+
+    fn put_slot(&mut self, slot: u32) -> Result<(), FuelError> {
+        self.push_word(slot);
+        Ok(())
+    }
+
+    fn put_target(&mut self, block: u32, args: &[u32]) -> Result<(), FuelError> {
+        let ordinal = self.ordinal;
+        self.ordinal += 1;
+        if let Some((split, rest)) = self.remaining.split_first() {
+            if split.ordinal == ordinal {
+                self.remaining = rest;
+                self.push_word(split.check_blk);
+                self.push_word(0);
+                return Ok(());
+            }
+        }
+        self.put_block(block)?;
+        self.push_word(to_u32(args.len())?);
+        for &arg in args {
+            self.put_value(arg)?;
+        }
+        Ok(())
+    }
+
+    fn push_word(&mut self, word: u32) {
+        self.out.extra.push(word);
+    }
+
+    fn push_words(&mut self, words: &[u32]) {
+        self.out.extra.extend_from_slice(words);
+    }
+}
+
+/// Copy a block, redirecting split targets to their argument-free checks.
 fn emit_block_body<A: Allocator>(
     view: &View<'_>,
-    orig_block: u32,
     range: core::ops::Range<usize>,
-    trampolines: &[TrampolineSpec],
+    splits: &[TrampolineSpec<'_>],
     val_map: &mut [u32],
     blk_map: &[u32],
     out: &mut Func<A>,
     fixups: &mut Vec<ValFixup, A>,
 ) -> Result<(), FuelError> {
-    if range.is_empty() {
-        return Ok(());
-    }
-    let last = range.end - 1;
-    for inst in range.start..last {
+    let mut body = range;
+    let split_term = if splits.is_empty() { None } else { body.next_back() };
+    for inst in body {
         let new_v = copy_remapped_with_fixups(view, inst, val_map, Some(blk_map), out, fixups);
         val_map[inst] = new_v;
     }
-    // Terminator: check if any plain target of `orig_block` has a trampoline.
-    let has_tramp = trampolines.iter().any(|t| t.src == orig_block);
-    if !has_tramp {
-        let new_v = copy_remapped_with_fixups(view, last, val_map, Some(blk_map), out, fixups);
-        val_map[last] = new_v;
-        return Ok(());
+    if let Some(term) = split_term {
+        let dst_extra = to_u32(out.extra.len())?;
+        let mut sink = TrampolineSink { remaining: splits, ordinal: 0, val_map, blk_map, out, fixups };
+        rewrite_fields(
+            &view.extra[view.data[term] as usize..],
+            view.op(term).info().layout.fields(),
+            Ty(view.tys[term]),
+            view.tys,
+            &mut sink,
+        )?;
+        debug_assert!(sink.remaining.is_empty());
+        val_map[term] = to_u32(out.ops.len())?;
+        out.ops.push(view.ops[term]);
+        out.flags.push(view.flags[term]);
+        out.tys.push(view.tys[term]);
+        out.data.push(dst_extra);
+        out.attrs.push(view.attrs[term]);
+        out.locs.push(view.locs[term]);
     }
-    let new_v = copy_terminator_with_trampolines(
-        view,
-        last,
-        orig_block,
-        trampolines,
-        val_map,
-        blk_map,
-        out,
-        fixups,
-    )?;
-    val_map[last] = new_v;
     Ok(())
-}
-
-/// Copies a `Jump`/`Br`/`Switch` terminator while redirecting every backedge target `(src, ordinal)`
-/// to `(tramp.check_blk, [])`.
-#[allow(clippy::too_many_arguments)]
-fn copy_terminator_with_trampolines<A: Allocator>(
-    view: &View<'_>,
-    term: usize,
-    orig_block: u32,
-    trampolines: &[TrampolineSpec],
-    val_map: &[u32],
-    blk_map: &[u32],
-    out: &mut Func<A>,
-    fixups: &mut Vec<ValFixup, A>,
-) -> Result<u32, FuelError> {
-    let op = view.op(term);
-    let Layout::Extra(fields) = op.info().layout else {
-        return Ok(copy_remapped_with_fixups(view, term, val_map, Some(blk_map), out, fixups));
-    };
-    let dst_extra = to_u32(out.extra.len())?;
-    let mut p = view.data[term] as usize;
-    let mut scrutinee = None;
-    let mut ordinal = 0u32;
-
-    let find_tramp = |ord: u32| -> Option<u32> {
-        trampolines
-            .iter()
-            .find(|t| t.src == orig_block && t.ordinal == ord)
-            .map(|t| t.check_blk)
-    };
-
-    let mut map_push_val = |old_v: u32, out: &mut Func<A>, fixups: &mut Vec<ValFixup, A>| {
-        let mapped = val_map[old_v as usize];
-        let pos = out.extra.len();
-        if mapped == NONE {
-            fixups.push(ValFixup::Extra { pos, old_val: old_v });
-            out.extra.push(0);
-        } else {
-            out.extra.push(mapped);
-        }
-    };
-
-    let mut copy_target = |p: &mut usize, ord: &mut u32, out: &mut Func<A>, fixups: &mut Vec<ValFixup, A>| {
-        let old_blk = view.extra[*p];
-        let n = view.extra[*p + 1] as usize;
-        let args_start = *p + 2;
-        *p = args_start + n;
-        let cur_ord = *ord;
-        *ord = ord.saturating_add(1);
-        if let Some(tramp_blk) = find_tramp(cur_ord) {
-            out.extra.push(tramp_blk);
-            out.extra.push(0);
-        } else {
-            out.extra.push(blk_map[old_blk as usize]);
-            out.extra.push(n as u32);
-            for k in 0..n {
-                map_push_val(view.extra[args_start + k], out, fixups);
-            }
-        }
-    };
-
-    for &field in fields {
-        match field {
-            Field::Value => {
-                let old_v = view.extra[p];
-                scrutinee = Some(old_v);
-                map_push_val(old_v, out, fixups);
-                p += 1;
-            }
-            Field::Target => {
-                copy_target(&mut p, &mut ordinal, out, fixups);
-            }
-            Field::Cases => {
-                let n = view.extra[p] as usize;
-                out.extra.push(n as u32);
-                p += 1;
-                let w = scrutinee
-                    .map_or(0, |s| Ty(view.tys[s as usize]).const_words() as usize);
-                for _ in 0..n {
-                    for k in 0..w {
-                        out.extra.push(view.extra[p + k]);
-                    }
-                    p += w;
-                    copy_target(&mut p, &mut ordinal, out, fixups);
-                }
-            }
-            _ => {
-                // Plain Jump/Br/Switch only contain Value, Target, Cases.
-                let _ = walk::<()>(&[], &[], Ty::NONE, view.tys, &mut |_: Word| Ok(()));
-            }
-        }
-    }
-
-    let id = to_u32(out.ops.len())?;
-    out.ops.push(view.ops[term]);
-    out.flags.push(view.flags[term]);
-    out.tys.push(view.tys[term]);
-    out.data.push(dst_extra);
-    out.attrs.push(view.attrs[term]);
-    out.locs.push(view.locs[term]);
-    Ok(id)
 }
 
 #[cfg(test)]

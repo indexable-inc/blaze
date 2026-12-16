@@ -117,10 +117,8 @@ fn plan<A: Allocator + Copy>(view: &View<'_>, nodes: &mut [Node], leaves: &mut V
         // so the edge is a true loop-carried recurrence without a separate CFG DFS.
         carried.clear();
         dce::each(view, view.terminator(Block(to_u32(b))), |item| {
-            if let Item::Edge(edge) = item
-                && let Some((pos, n)) = edge.args
-            {
-                let start = view.block(Block(edge.block)).start;
+            if let Item::Edge(dce::Edge { block, args: Some((pos, n)), .. }) = item {
+                let start = view.block(Block(block)).start;
                 for k in 0..n {
                     let arg = view.extra[pos + k];
                     let param = to_u32(start + k);
@@ -203,7 +201,7 @@ fn plan<A: Allocator + Copy>(view: &View<'_>, nodes: &mut [Node], leaves: &mut V
                     let mut derived = tree.iter().copied().filter(|&l| (dep_mask[to_idx(l)] & bit) != 0);
                     match (derived.next(), derived.next()) {
                         (Some(only), None) => Some(only),
-                        _ => None,
+                        (None, None) | (None, Some(_)) | (Some(_), Some(_)) => None,
                     }
                 })
             } else {

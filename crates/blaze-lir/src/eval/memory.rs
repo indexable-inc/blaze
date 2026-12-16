@@ -8,8 +8,8 @@
 //! opens its callee's slots at the next free ids, which are never used again in the run. So
 //! `Val::Ptr { slot, offset }` is the same pointer in every frame: a pointer passes into and out
 //! of calls as any value does, and one into a returned call's slot names an id no allocation
-//! holds any more, which an access refuses as undefined behaviour by name. The root frame's base
-//! is 0, so a run with no call numbers its slots as the function does.
+//! holds any more, which an access refuses as undefined behaviour by name. A stack save consumes
+//! a fresh id too, but names no allocation. Its provenance cannot come from `from_exposed`.
 //!
 //! Each byte is its value, whether it is initialized, and the provenance of the pointer whose
 //! byte it is: a stored pointer writes its offset's bytes, each tagged with its slot and its
@@ -41,7 +41,7 @@ use alloc::vec::Vec;
 use core::{alloc::Allocator, ops::Range};
 
 use super::{
-    EvalError, Outcome, Run, Val,
+    EvalError, Run, Val,
     data::{Data, Kind},
     promises,
 };
@@ -64,7 +64,7 @@ pub(super) struct Byte {
     pub(super) init: bool,
     /// Its place in the pointer `prov` names; 0 for a byte of no pointer.
     pub(super) index: u8,
-    /// The allocation (slot, datum or function) of the pointer this byte is part of, or
+    /// The provenance (slot, datum, function or stack save) of the pointer this byte is part of, or
     /// `Val::NO_SLOT`.
     pub(super) prov: u32,
 }
@@ -96,15 +96,60 @@ pub(super) struct Memory<A: Allocator> {
     /// The stack slots, by id ascending.
     pub(super) allocs: Vec<Alloc, A>,
     pub(super) bytes: Vec<Byte, A>,
-    /// The id the next slot, datum or function takes: every id below it was used once.
+    /// The next run-wide provenance id. Never rewound, even on restore.
     pub(super) next: u32,
+    /// Active (save id, frame base) pairs in issue order.
+    saved_stacks: Vec<(u32, u32), A>,
+    /// Public `Val::Ptr` arguments may name arbitrary ids. Never issue those as saves.
+    input_slots: Vec<u32, A>,
     /// The data and functions placed.
     pub(super) data: Data<A>,
 }
 
 impl<A: Allocator + Clone> Memory<A> {
     pub(super) fn new_in(alloc: A) -> Memory<A> {
-        Memory { allocs: Vec::new_in(alloc.clone()), bytes: Vec::new_in(alloc.clone()), next: 0, data: Data::new_in(alloc) }
+        Memory {
+            allocs: Vec::new_in(alloc.clone()),
+            bytes: Vec::new_in(alloc.clone()),
+            next: 1,
+            saved_stacks: Vec::new_in(alloc.clone()),
+            input_slots: Vec::new_in(alloc.clone()),
+            data: Data::new_in(alloc),
+        }
+    }
+
+    pub(super) fn reserve_inputs(&mut self, inputs: &[Option<Val>]) {
+        for &input in inputs {
+            if let Some(Val::Ptr { slot, .. }) = input {
+                if slot != Val::NO_SLOT {
+                    self.input_slots.push(slot);
+                }
+            }
+        }
+        self.input_slots.sort_unstable();
+    }
+
+    /// Consuming an id puts even an empty callee's base above all caller saves.
+    pub(super) fn stack_save(&mut self, base: u32) -> Option<Val> {
+        let mut id = self.next;
+        while self.input_slots.binary_search(&id).is_ok() {
+            id = id.checked_add(1)?;
+        }
+        self.next = id.checked_add(1)?;
+        self.saved_stacks.push((id, base));
+        Some(Val::Ptr { slot: id, offset: 0 })
+    }
+
+    pub(super) fn stack_restore(&mut self, base: u32, token: Val) -> Result<(), &'static str> {
+        let Val::Ptr { slot, offset: 0 } = token else {
+            return Err("`stack_restore` pointer did not come from `stack_save`");
+        };
+        if self.saved_stacks.binary_search(&(slot, base)).is_err() {
+            return Err("`stack_restore` requires an active `stack_save` in the current frame");
+        }
+        // A save reserves its id, so the following id is its watermark.
+        self.close(slot + 1);
+        Ok(())
     }
 
     /// Opens the slots of a frame of `view`, live and uninitialized: the id of its slot 0, or
@@ -137,8 +182,10 @@ impl<A: Allocator + Clone> Memory<A> {
         Some(id)
     }
 
-    /// Closes the frame whose slot 0 is `base`, with any opened after it. Its ids stay used.
+    /// Discard slots and saves at or beyond a frame base or restore watermark.
     pub(super) fn close(&mut self, base: u32) {
+        let kept = self.saved_stacks.partition_point(|&(id, _)| id < base);
+        self.saved_stacks.truncate(kept);
         let first = self.allocs.partition_point(|it| it.id < base);
         if let Some(alloc) = self.allocs.get(first) {
             self.bytes.truncate(alloc.start);
@@ -210,11 +257,11 @@ impl<A: Allocator + Clone> Run<'_, A> {
                 (0, _) => Err("an access through a null pointer"),
                 (_, 0) if address.trailing_zeros() < u32::from(align) => Err("an access less aligned than it says"),
                 (_, 0) => Ok(0..0),
-                _ => Err("an access through a pointer with no provenance"),
+                (_, 1..) => Err("an access through a pointer with no provenance"),
             });
         }
         let Some(alloc) = self.memory.find(slot) else {
-            return match slot < self.memory.next {
+            return match (1..self.memory.next).contains(&slot) {
                 true => Ok(Err("an access through a pointer to a returned call's slot")),
                 false => Err(self.refuse(inst, "a pointer to no slot of the run")),
             };
@@ -320,15 +367,16 @@ impl<A: Allocator + Clone> Run<'_, A> {
             let Val::Ptr { slot, offset } = loaded else {
                 return Err(self.refuse(inst, "a pointer's promise on a load not of a pointer"));
             };
-            let (address, align) = match slot {
-                Val::NO_SLOT => (self.address(offset), u8::MAX),
-                _ => match self.memory.find(slot) {
+            let (address, align) = if slot == Val::NO_SLOT {
+                (self.address(offset), u8::MAX)
+            } else {
+                match self.memory.find(slot) {
                     Some(alloc) if pointee != 0 && matches!(alloc.kind, Kind::Func { .. }) => {
                         return Err(self.refuse(inst, "a pointee alignment promised of a function pointer"));
                     }
                     Some(alloc) => (offset as u128, alloc.align),
                     None => return Err(self.refuse(inst, "a pointer's promise on a pointer to a returned call's slot")),
-                },
+                }
             };
             if bits & MemAttrsRec::NONNULL != 0 && slot == Val::NO_SLOT && address == 0 {
                 return Ok(Err("a null pointer loaded where `nonnull` promised none"));
@@ -408,7 +456,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
 
     /// `memcmp`: -1, 0 or 1 as the first differing byte of `a` is below or above `b`'s (LIR: "an
     /// `i32` below, equal to or above 0": machine code may give another value of the same sign).
-    fn memcmp(&self, inst: usize) -> Result<Result<Val, &'static str>, EvalError> {
+    pub(super) fn memcmp(&self, inst: usize) -> Result<Result<Val, &'static str>, EvalError> {
         let mut o = self.view.operands(inst);
         let (a, b, len) = (o.value(), o.value(), o.value());
         let (a, b) = (self.get(inst, a)?, self.get(inst, b)?);
@@ -436,7 +484,7 @@ impl<A: Allocator + Clone> Run<'_, A> {
 
     /// `null`, `ptr_addr`, `expose`, `from_exposed` and `ptr_with_addr` (lir.md's table: `addr`,
     /// `expose_provenance`, `with_exposed_provenance`, `with_addr`).
-    fn pointer(&self, inst: usize, op: Op) -> Result<Val, EvalError> {
+    pub(super) fn pointer(&self, inst: usize, op: Op) -> Result<Val, EvalError> {
         let mut o = self.view.operands(inst);
         if op == Op::Null {
             return Ok(Val::Ptr { slot: Val::NO_SLOT, offset: 0 });
@@ -452,13 +500,11 @@ impl<A: Allocator + Clone> Run<'_, A> {
         if slot != Val::NO_SLOT {
             return Err(self.refuse(inst, "the address of a slot's pointer: a slot has no address"));
         }
-        match op {
-            Op::PtrWithAddr => {
-                let (address, _) = self.int(inst, o.value())?;
-                Ok(Val::Ptr { slot, offset: address as i128 })
-            }
-            _ => Ok(Val::Int(self.address(offset))),
+        if op.pointer_derivation() == crate::op::PtrDerivation::WithAddr {
+            let (address, _) = self.int(inst, o.value())?;
+            return Ok(Val::Ptr { slot, offset: address as i128 });
         }
+        Ok(Val::Int(self.address(offset)))
     }
 
     /// `icmp` of two pointers. Addresses are known only for pointers of no provenance; two
@@ -485,62 +531,19 @@ impl<A: Allocator + Clone> Run<'_, A> {
             })
         };
         let null = |slot: u32, offset: i128| slot == Val::NO_SLOT && self.address(offset) == 0;
-        let (x, y) = match (sa == Val::NO_SLOT, sb == Val::NO_SLOT) {
-            (true, true) => (self.address(oa), self.address(ob)),
-            _ if sa == sb && equality => (self.address(oa), self.address(ob)),
-            _ if sa == sb && unsigned && inside(sa, oa, true) && inside(sb, ob, true) => (oa as u128, ob as u128),
-            _ if equality
-                && ((null(sa, oa) && inside(sb, ob, true))
-                    || (null(sb, ob) && inside(sa, oa, true))
-                    || (inside(sa, oa, false) && inside(sb, ob, false))) =>
-            {
-                return Ok(Val::Int(u128::from(cond == IntCond::Ne)));
-            }
-            _ => return Err(self.refuse(inst, "a comparison of pointers whose addresses a slot's lack decides")),
+        let (x, y) = if sa == sb && (sa == Val::NO_SLOT || equality) {
+            (self.address(oa), self.address(ob))
+        } else if sa == sb && unsigned && inside(sa, oa, true) && inside(sb, ob, true) {
+            (oa as u128, ob as u128)
+        } else if equality
+            && ((null(sa, oa) && inside(sb, ob, true))
+                || (null(sb, ob) && inside(sa, oa, true))
+                || (inside(sa, oa, false) && inside(sb, ob, false)))
+        {
+            return Ok(Val::Int(u128::from(cond == IntCond::Ne)));
+        } else {
+            return Err(self.refuse(inst, "a comparison of pointers whose addresses a slot's lack decides"));
         };
         Ok(Val::Int(u128::from(compare(cond, x, y, width))))
-    }
-
-    /// The operations past the integer core: memory's bulk operations, the pointer operations,
-    /// `uninit` and the floats ([`super::floats`]). Anything else is refused by name.
-    pub(super) fn more(&mut self, inst: usize, op: Op) -> Result<Result<Option<Val>, Outcome<A>>, EvalError> {
-        let undefined = |why| Ok(Err(Outcome::Undefined { inst, why }));
-        let value = match op {
-            Op::Memcpy | Op::Memmove | Op::Memset => {
-                return match self.bulk(inst, op)? {
-                    Ok(()) => Ok(Ok(None)),
-                    Err(why) => undefined(why),
-                };
-            }
-            Op::Memcmp => match self.memcmp(inst)? {
-                Ok(it) => it,
-                Err(why) => return undefined(why),
-            },
-            // "The `i1` is true (`assume`, `assert_unchecked`): a promise": broken, it is undefined.
-            Op::Assume => {
-                let mut o = self.view.operands(inst);
-                let (holds, _) = self.int(inst, o.value())?;
-                return match holds {
-                    0 => undefined("an `assume` of false"),
-                    _ => Ok(Ok(None)),
-                };
-            }
-            Op::Null | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr => self.pointer(inst, op)?,
-            // The program's data and functions (eval/data.rs).
-            Op::DataAddr | Op::TlsAddr | Op::FuncAddr => self.address_of(inst)?,
-            Op::Uninit => match self.view.ty(Value(inst as u32)).is_scalar() {
-                true => Val::Uninit,
-                false => return Err(self.refuse(inst, "an `uninit` of a vector or compound")),
-            },
-            Op::Fconst | Op::FconstWide | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem
-            | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Fneg
-            | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround
-            | Op::Fma | Op::Fmuladd | Op::Fcmp | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi
-            | Op::UitoFp | Op::SitoFp | Op::Bitcast => self.float(inst, op)?,
-            // The aarch64 barriers and hints: no effect in the evaluator's machine (eval/target.rs).
-            Op::TargetIntrinsic => return self.target_intrinsic(inst),
-            _ => return Err(self.refuse(inst, "this operation")),
-        };
-        Ok(Ok(Some(value)))
     }
 }

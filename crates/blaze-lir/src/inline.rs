@@ -2625,8 +2625,8 @@ impl<A: Allocator + Copy> Emit<'_, '_, '_, A> {
                 for (r, &span) in view.spans.iter().enumerate() {
                     out.spans.push(span);
                     let inlined = match view.span_inlined.get(r) {
-                        Some(&it) if it != NONE => it + inlined_off,
-                        _ => instance,
+                        Some(&NONE) | None => instance,
+                        Some(&it) => it + inlined_off,
                     };
                     out.span_inlined.push(inlined);
                     if self.scoped {
@@ -3069,13 +3069,13 @@ fn emit<A: Allocator + Copy>(
             Fix::ResumeBody => frame.resume_bodies.get(*word as usize).copied(),
         };
         match to {
-            Some(to) if to != NONE => *word = to,
-            _ => {
+            Some(NONE) | None => {
                 return Err(InlineError::Refused {
                     inst: fixup.place as usize,
                     what: "an operand naming a value or block of a body that the output does not make",
                 });
             }
+            Some(to) => *word = to,
         }
     }
     row(out.extra.len(), "extra")?;

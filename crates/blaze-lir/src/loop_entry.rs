@@ -171,7 +171,7 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
     if values.checked_add(view.slots.len()).is_none_or(|it| it >= NONE as usize) {
         return Err(LoopEntryError::TooLarge);
     }
-    let block_of = block_of(&view, &alloc);
+    let mut def_block = block_of(&view, &alloc);
     let region = reach(&view, header.0, &alloc);
     if region[0] {
         return Err(LoopEntryError::EntryReached { header: header.0 });
@@ -187,20 +187,32 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
         if let Row::Value(v) = *row {
             listed[v as usize] = true;
             let in_header = header_params.contains(&(v as usize));
-            if region[block_of[v as usize] as usize] && !in_header {
+            if region[def_block[v as usize] as usize] && !in_header {
                 demoted[v as usize] = true;
             }
         }
     }
-    // Per block of the function: the invoke whose value is defined there (its normal block),
-    // so a demoted invoke's value is stored at that block's start.
-    let mut invoked = filled(blocks, NONE, &alloc);
-    for at in 0..values {
-        if matches!(view.op(at), Op::Invoke | Op::InvokeIndirect) && demoted[at] {
-            let mut o = view.operands(at);
-            o.word();
-            o.sig();
-            invoked[o.block().index()] = at as u32;
+    // A verified normal return block has exactly one incoming edge. Its first
+    // instruction can therefore spill the result without touching unwind or label paths.
+    let mut normal_result = filled(blocks, NONE, &alloc);
+    for b in (0..blocks).filter(|&b| region[b]) {
+        let at = view.terminator(Block(b as u32));
+        let op = view.op(at);
+        if matches!(op, Op::Invoke | Op::InvokeIndirect | Op::AsmBr) {
+            let mut operands = view.operands(at);
+            operands.word(); // callee or asm row
+            if op != Op::AsmBr {
+                operands.sig();
+            }
+            let normal = operands.block();
+            if normal == header {
+                // The variant's head would introduce a second predecessor.
+                return Err(LoopEntryError::Header { header: header.0 });
+            }
+            if demoted[at] {
+                def_block[at] = normal.0;
+                normal_result[normal.index()] = at as u32;
+            }
         }
     }
 
@@ -271,20 +283,12 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
         slot_ptr: filled(view.slots.len(), NONE, &alloc),
         demoted,
         demote_addr: filled(values, NONE, &alloc),
-        def_block: filled(values, NONE, &alloc),
+        def_block,
         current: NONE,
         fetched: filled(values, NONE, &alloc),
         fetched_in: filled(values, NONE, &alloc),
         fixups: Vec::new_in(alloc),
     };
-    for at in 0..values {
-        e.def_block[at] = block_of[at];
-    }
-    for (b, &inst) in invoked.iter().enumerate() {
-        if inst != NONE {
-            e.def_block[inst as usize] = b as u32;
-        }
-    }
 
     // ---- the head ----
     e.begin(BlockKind::Normal);
@@ -343,8 +347,8 @@ pub fn entry_variant_planted<A: Allocator + Copy>(
         for at in params.start..params.end {
             e.spill(at);
         }
-        if invoked[b] != NONE {
-            e.spill(invoked[b] as usize);
+        if normal_result[b] != NONE {
+            e.spill(normal_result[b] as usize);
         }
         for at in params.end..view.block(block).end {
             e.inst(at)?;
@@ -501,7 +505,7 @@ struct Emit<'v, A: Allocator + Copy> {
     demoted: Vec<bool, A>,
     /// Per demoted value: the head's address of its slot.
     demote_addr: Vec<u32, A>,
-    /// Per value: the block it is defined in (an invoke's: its normal block).
+    /// Per demoted value: its defining block (a terminator's normal successor).
     def_block: Vec<u32, A>,
     /// The function's block being copied.
     current: u32,
@@ -585,8 +589,7 @@ impl<A: Allocator + Copy> Emit<'_, A> {
     }
 
     /// Stores the function's value `at`, made in this block, to its slot if it is demoted. It
-    /// is named by a fixup: an invoke's value is stored in its normal block, which may come
-    /// before the invoke in the function's order.
+    /// is named by a fixup: a normal return block may precede its defining terminator.
     fn spill(&mut self, at: usize) {
         if !self.demoted[at] || self.plant == Plant::NoSpill {
             return;
@@ -656,7 +659,9 @@ impl<A: Allocator + Copy> Emit<'_, A> {
                         row
                     }
                     Field::Block => self.block_map[word as usize],
-                    _ => word,
+                    Field::Imm | Field::Offset | Field::IntCond | Field::FloatCond | Field::Rmw
+                    | Field::Ref | Field::Sig | Field::Intrinsic | Field::Asm | Field::Target
+                    | Field::Values | Field::Blocks | Field::Mask | Field::Const | Field::Cases => word,
                 }
             }
             Layout::Extra(fields) => {
@@ -685,8 +690,8 @@ impl<A: Allocator + Copy> Emit<'_, A> {
         }
         view.each_value(at, |value| self.fetch(value));
         self.map[at] = self.copy(at)?;
-        // An invoke's value is defined in its normal block and stored there.
-        if !matches!(op, Op::Invoke | Op::InvokeIndirect) {
+        // A terminator's result is available only on its normal edge.
+        if !op.is_terminator() {
             self.spill(at);
         }
         Ok(())
