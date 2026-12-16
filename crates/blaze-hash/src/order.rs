@@ -29,7 +29,7 @@
 //! insert appends; iteration is a walk of a vector. [`OrderMap::with_capacity_in`] makes two
 //! allocations (the entries, the table) and none after while the map stays within it.
 
-use core::{alloc::Allocator, fmt, ops::Index};
+use core::{alloc::Allocator, fmt, mem::DropGuard, ops::Index};
 
 use blaze_own::Vec;
 
@@ -279,10 +279,13 @@ impl<K, V, S, A: Allocator + Clone> OrderMap<K, V, S, A> {
     /// Keeps the entries `keep` says to, in their order.
     pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
         let before = self.entries.len();
-        self.entries.retain_mut(|it| keep(&it.key, &mut it.value));
-        if self.entries.len() != before {
-            self.relink();
-        }
+        // Vec closes gaps even if the predicate or a destructor unwinds.
+        let mut map = DropGuard::new(self, |map: &mut Self| {
+            if map.entries.len() != before {
+                map.relink();
+            }
+        });
+        map.entries.retain_mut(|it| keep(&it.key, &mut it.value));
     }
 
     /// Takes the index `at` of an entry with `hash` out of the table.
@@ -352,6 +355,8 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
     fn push(&mut self, hash: u64, key: K, value: V) -> usize {
         let OrderMap { entries, table, .. } = self;
         let at = entries.len();
+        // A refused vector growth must not leave a published index past the end.
+        entries.reserve(1);
         table.insert_unique(hash, held(at), |&it| entries[it as usize].hash);
         entries.push(Slot { hash, key, value });
         at
@@ -427,8 +432,9 @@ impl<K: Eq, V, S: KeyHash<K>, A: Allocator + Clone> OrderMap<K, V, S, A> {
     {
         // Unstable is exact here: the keys are distinct, so there are no ties to keep in order
         // (and core has no stable sort, which needs a buffer).
-        self.entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-        self.relink();
+        // A comparator panic can leave the entries partially permuted.
+        let mut map = DropGuard::new(self, Self::relink);
+        map.entries.sort_unstable_by(|a, b| a.key.cmp(&b.key));
     }
 }
 

@@ -397,8 +397,8 @@ pub trait Source {
 struct Log<'a> {
     reads: SVec<'a, (CellId, ContentId)>,
     refused: Option<Needs<'a>>,
-    /// A refused read beyond [`NEEDS_CAP`]: the need is cut there, and the run says so.
-    overflow: bool,
+    /// Taking the wait list must never make a partial read list publishable.
+    refusal: Option<Refusal>,
 }
 
 /// The one host a task reads through (K1, K2): every answered read is recorded, every refused
@@ -413,7 +413,7 @@ pub struct Recorded<'r, 'a> {
 impl<'r, 'a> Recorded<'r, 'a> {
     /// A host for one run of `reader` over `source`.
     pub fn new(source: &'r dyn Source, reader: Name, alloc: SharedAlloc<'a>) -> Recorded<'r, 'a> {
-        Recorded { source, reader, alloc, log: RefCell::new(Log { reads: Vec::new_in(alloc), refused: None, overflow: false }) }
+        Recorded { source, reader, alloc, log: RefCell::new(Log { reads: Vec::new_in(alloc), refused: None, refusal: None }) }
     }
 
     /// The task this host reads for.
@@ -435,10 +435,8 @@ impl<'r, 'a> Recorded<'r, 'a> {
             return Err(self.refuse(id));
         }
         let digest = self.source.digest(id);
-        let mut log = self.log.borrow_mut();
-        if !log.reads.iter().any(|(read, _)| read == id) {
-            log.reads.push((*id, digest));
-        }
+        // ReadList::sorted checks conflicting observations before deduplicating.
+        self.log.borrow_mut().reads.push((*id, digest));
         Ok(digest)
     }
 
@@ -505,7 +503,7 @@ impl<'r, 'a> Recorded<'r, 'a> {
         let log = &mut *guard;
         if let Some(needs) = log.refused.as_mut() {
             if needs.add(*id).is_err() {
-                log.overflow = true;
+                log.refusal = Some(Refusal::NeedsTooMany { name: self.reader });
             }
         } else {
             log.refused = Some(Needs::new(*id, self.alloc));
@@ -517,15 +515,15 @@ impl<'r, 'a> Recorded<'r, 'a> {
     /// the one the run made, so it is final by construction and asks the request nothing (K1:
     /// still the host's list).
     pub fn read_made(&self, id: CellId, digest: ContentId) {
-        let mut log = self.log.borrow_mut();
-        if !log.reads.iter().any(|(read, _)| *read == id) {
-            log.reads.push((id, digest));
-        }
+        self.log.borrow_mut().reads.push((id, digest));
     }
 
     /// The cells refused so far, taken: `Some` means the run must return [`Ran::Need`] with it.
     pub fn need(&self) -> Option<Needs<'a>> {
-        self.log.borrow_mut().refused.take()
+        let mut log = self.log.borrow_mut();
+        let needs = log.refused.take()?;
+        log.refusal.get_or_insert(Refusal::ResultAfterRefusal { name: self.reader, read: needs.first() });
+        Some(needs)
     }
 
     /// The read list for the result, taken (K1). Refused after a refused read (K2).
@@ -534,11 +532,17 @@ impl<'r, 'a> Recorded<'r, 'a> {
         if let Some(needs) = log.refused.as_ref() {
             return Err(Refusal::ResultAfterRefusal { name: self.reader, read: needs.first() });
         }
-        if log.overflow {
-            return Err(Refusal::NeedsTooMany { name: self.reader });
+        if let Some(refusal) = log.refusal {
+            return Err(refusal);
         }
         let reads = core::mem::replace(&mut log.reads, Vec::new_in(self.alloc));
-        ReadList::sorted(self.reader, reads)
+        let result = ReadList::sorted(self.reader, reads);
+        // Sorting consumed the log. A retry must not certify an empty list
+        // after a conflicting observation.
+        if let Err(refusal) = &result {
+            log.refusal = Some(*refusal);
+        }
+        result
     }
 
     /// A host for a record this task makes inline: its own read list, the same finality as its

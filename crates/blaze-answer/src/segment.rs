@@ -130,6 +130,18 @@ fn row_read_count(meta: u32) -> usize {
     usize::try_from(meta & 0x00FF_FFFF).expect("u32 fits in usize")
 }
 
+/// Check deltas before adding the base. Constant lists and bit widths that
+/// cannot cross the limit need no per-read work.
+fn reads_fit(bytes: &[u8], meta: u32, limit: u32) -> bool {
+    let n = row_read_count(meta);
+    let width = meta >> 24;
+    let base = u32_at(bytes, 0);
+    if n == 0 || u64::from(base) + (1u64 << width) <= u64::from(limit) {
+        return true;
+    }
+    base < limit && (0..n).all(|i| unpack(&bytes[4..], i, 0, width) < limit - base)
+}
+
 // ---------------------------------------------------------------------------------------------
 // The dictionary.
 
@@ -631,7 +643,7 @@ pub struct RowsBytes {
 
 impl<'a> RowsView<'a> {
     pub(crate) fn open(bytes: &'a [u8], segment: u32) -> Result<RowsView<'a>, AnswerError> {
-        check_head(bytes, SegmentKind::Rows, ROWS_HEAD, segment)?;
+        let serial = check_head(bytes, SegmentKind::Rows, ROWS_HEAD, segment)?;
         let (n, t, r, d) = (count(bytes, HEAD), count(bytes, HEAD + 4), count(bytes, HEAD + 8), count(bytes, HEAD + 12));
         if n > MAX_ROWS_PER_SEGMENT || t > MAX_ROWS_PER_SEGMENT {
             return Err(AnswerError::Cap { what: "rows a segment", cap: u64::try_from(MAX_ROWS_PER_SEGMENT).expect("row cap fits in u64") });
@@ -640,20 +652,30 @@ impl<'a> RowsView<'a> {
         if at[END] != bytes.len() {
             return Err(AnswerError::SegmentSize { segment, section: "columns" });
         }
+        let mut read_end = 0usize;
         let mut last_define = 0usize;
         for i in 0..n {
+            if u64_at(bytes, at[SERIAL] + 8 * i) > serial.0 {
+                return Err(AnswerError::Bounds { segment, section: "row serial", at: i });
+            }
             let start = count(bytes, at[READS_AT] + 4 * i);
-            let end = if i + 1 < n { count(bytes, at[READS_AT] + 4 * (i + 1)) } else { r };
             let meta = u32_at(bytes, at[READS_META] + 4 * i);
             let (reads, width) = (row_read_count(meta), meta >> 24);
-            if start > end || end > r || width > 32 || end - start < 4 + packed_bytes(reads, width) {
+            if start != read_end || width > 32 || 4 + packed_bytes(reads, width) > r - start {
                 return Err(AnswerError::Bounds { segment, section: "reads", at: i });
+            }
+            read_end += 4 + packed_bytes(reads, width);
+            if !reads_fit(&bytes[at[READS] + start..at[READS] + read_end], meta, u32::MAX) {
+                return Err(AnswerError::Bounds { segment, section: "read cell", at: i });
             }
             let define_end = count(bytes, at[DEFINES_END] + 4 * i);
             if define_end < last_define || define_end > d {
                 return Err(AnswerError::Bounds { segment, section: "defines", at: i });
             }
             last_define = define_end;
+        }
+        if read_end != r || last_define != d {
+            return Err(AnswerError::SegmentSize { segment, section: "row lists" });
         }
         Ok(RowsView { bytes, n, t, r, at })
     }
@@ -694,21 +716,42 @@ impl<'a> RowsView<'a> {
         }
     }
 
-    pub(crate) fn verify(&self, segment: u32) -> Result<(), AnswerError> {
-        for i in 1..self.n {
-            if u32_at(self.bytes, self.at[TASK] + 4 * (i - 1)) >= u32_at(self.bytes, self.at[TASK] + 4 * i) {
-                return Err(AnswerError::Unsorted { segment, section: "rows", at: i });
+    pub(crate) fn verify(&self, segment: u32, tasks: u32, cells: u32) -> Result<(), AnswerError> {
+        for i in 0..self.t {
+            let task = u32_at(self.bytes, self.at[TOMB] + 4 * i);
+            if task >= tasks {
+                return Err(AnswerError::Bounds { segment, section: "tombs", at: i });
             }
-        }
-        for i in 1..self.t {
-            if u32_at(self.bytes, self.at[TOMB] + 4 * (i - 1)) >= u32_at(self.bytes, self.at[TOMB] + 4 * i) {
+            if i > 0 && u32_at(self.bytes, self.at[TOMB] + 4 * (i - 1)) >= task {
                 return Err(AnswerError::Unsorted { segment, section: "tombs", at: i });
             }
         }
+        let mut tomb = 0;
         for i in 0..self.n {
-            let (start, end) = self.row(i).define_range();
-            for j in start + 1..end {
-                if u32_at(self.bytes, self.at[DEF_CELL] + 4 * (j - 1)) >= u32_at(self.bytes, self.at[DEF_CELL] + 4 * j) {
+            let row = self.row(i);
+            let task = row.task();
+            if task.0 >= tasks || row.file().0 >= tasks {
+                return Err(AnswerError::Bounds { segment, section: "row task or file", at: i });
+            }
+            if i > 0 && self.row(i - 1).task() >= task {
+                return Err(AnswerError::Unsorted { segment, section: "rows", at: i });
+            }
+            while tomb < self.t && u32_at(self.bytes, self.at[TOMB] + 4 * tomb) < task.0 {
+                tomb += 1;
+            }
+            if tomb < self.t && u32_at(self.bytes, self.at[TOMB] + 4 * tomb) == task.0 {
+                return Err(AnswerError::TwoValues { task });
+            }
+            if !reads_fit(row.read_bytes(), row.meta(), cells) {
+                return Err(AnswerError::Bounds { segment, section: "read cell", at: i });
+            }
+            let (start, end) = row.define_range();
+            for j in start..end {
+                let cell = u32_at(self.bytes, self.at[DEF_CELL] + 4 * j);
+                if cell >= cells {
+                    return Err(AnswerError::Bounds { segment, section: "define cell", at: j });
+                }
+                if j > start && u32_at(self.bytes, self.at[DEF_CELL] + 4 * (j - 1)) >= cell {
                     return Err(AnswerError::Unsorted { segment, section: "defines", at: j });
                 }
             }
@@ -896,12 +939,20 @@ pub struct CellsView<'a> {
 
 impl<'a> CellsView<'a> {
     pub(crate) fn open(bytes: &'a [u8], kind: SegmentKind, segment: u32) -> Result<CellsView<'a>, AnswerError> {
-        check_head(bytes, kind, CELLS_HEAD, segment)?;
+        let serial = check_head(bytes, kind, CELLS_HEAD, segment)?;
         let n = count(bytes, HEAD);
         if n.checked_mul(12).and_then(|size| size.checked_add(CELLS_HEAD)) != Some(bytes.len()) {
             return Err(AnswerError::SegmentSize { segment, section: "columns" });
         }
-        Ok(CellsView { bytes, n })
+        let cells = CellsView { bytes, n };
+        if kind == SegmentKind::Cells {
+            for (i, (_, moved)) in cells.all().enumerate() {
+                if moved.0 == 0 || moved > serial {
+                    return Err(AnswerError::Bounds { segment, section: "cell movement serial", at: i });
+                }
+            }
+        }
+        Ok(cells)
     }
 
     pub(crate) fn find(&self, cell: CellNo) -> Option<Serial> {

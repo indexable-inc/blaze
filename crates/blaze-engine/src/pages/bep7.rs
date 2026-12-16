@@ -563,10 +563,7 @@ impl<'r, 'm> RowBlooms<'r, 'm> {
     pub(super) fn slice_for_reader(self, reader: Name) -> Option<&'r [(Name, CellId, ModBloom)]> {
         let Self::ByReader(s) = self else { return None };
         let start = s.partition_point(|&(r, _, _)| r < reader);
-        let mut end = start;
-        while s.get(end).is_some_and(|&(r, _, _)| r == reader) {
-            end += 1;
-        }
+        let end = s.partition_point(|&(r, _, _)| r <= reader);
         (end > start).then(|| s.get(start..end).unwrap_or(&[]))
     }
 
@@ -592,9 +589,14 @@ pub(super) fn count_row_blooms(name: Name, row: &Row<'_>, blooms: RowBlooms<'_, 
         return 0;
     }
     let mut count = 0usize;
-    for (idx, &(cid, _)) in row.reads.iter().enumerate() {
-        if idx <= usize::from(u16::MAX) && blooms.get(cid, name).is_some() {
-            count = count.saturating_add(1);
+    // Both the run count and each index are u16. The reverse READERS
+    // column retains every filter even when this optional cache is full.
+    for &(cid, _) in row.reads.iter().take(usize::from(u16::MAX) + 1) {
+        if blooms.get(cid, name).is_some() {
+            count += 1;
+            if count == usize::from(u16::MAX) {
+                break;
+            }
         }
     }
     count
@@ -783,18 +785,14 @@ fn pre_encode_compact_row<A: Allocator + Copy>(
         } else {
             let bs = bloom_arena.len();
             let mut emitted = 0u16;
-            for (idx, &(_, b)) in pair_buf.iter().enumerate() {
+            for (idx, &(_, b)) in (0..=u16::MAX).zip(pair_buf.iter()) {
+                if emitted == u16::MAX {
+                    break;
+                }
                 if let Some(bloom) = b {
-                    match u16::try_from(idx) {
-                        Ok(idx_u16) => {
-                            bloom_arena.extend_from_slice(&idx_u16.to_le_bytes());
-                            bloom_arena.extend_from_slice(&bloom.0.to_le_bytes());
-                            emitted = emitted.saturating_add(1);
-                        }
-                        Err(overflow) => {
-                            let _ = overflow;
-                        }
-                    }
+                    bloom_arena.extend_from_slice(&idx.to_le_bytes());
+                    bloom_arena.extend_from_slice(&bloom.0.to_le_bytes());
+                    emitted += 1;
                 }
             }
             (vs, ve, bs, emitted)
@@ -1344,17 +1342,15 @@ fn write_row_self_contained<A: Allocator + Copy>(
     if bloom_runs_count > 0 {
         let bc_u16 = sat_u16(bloom_runs_count);
         out.extend_from_slice(&bc_u16.to_le_bytes());
-        for (idx, &(id, _)) in row.reads.iter().enumerate() {
+        let mut remaining = bc_u16;
+        for (idx, &(id, _)) in (0..=u16::MAX).zip(row.reads.iter()) {
+            if remaining == 0 {
+                break;
+            }
             if let Some(b) = blooms.get(id, name) {
-                match u16::try_from(idx) {
-                    Ok(idx_u16) => {
-                        out.extend_from_slice(&idx_u16.to_le_bytes());
-                        out.extend_from_slice(&b.0.to_le_bytes());
-                    }
-                    Err(overflow) => {
-                        let _ = overflow;
-                    }
-                }
+                out.extend_from_slice(&idx.to_le_bytes());
+                out.extend_from_slice(&b.0.to_le_bytes());
+                remaining -= 1;
             }
         }
     }

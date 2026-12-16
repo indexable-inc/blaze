@@ -34,10 +34,10 @@ use core::fmt;
 
 use blaze_pack::{Cut, Mode, PackRefused, PackView, Skip, SourceId, plan};
 use blaze_ids::git_oid::Oid;
-use blaze_manifest::layout::{Entry, Layout, LayoutError, Need, Pass as LayoutPass, Units};
+use blaze_manifest::layout::{Entry, Layout, LayoutError, Member, Need, Pass as LayoutPass, Units};
 use blaze_manifest::lock::{Lock, LockId, LockSource};
 use blaze_own::cap::String as CapString;
-use blaze_own::{Alloc, DropWith, LinearGuard, String};
+use blaze_own::{Alloc, BTreeMap, DropWith, LinearGuard, String};
 
 use crate::{Package, Scratch, Text, scratch, scratch_capacity};
 
@@ -82,10 +82,10 @@ enum Where {
 /// One git commit's packages, as laid out so far.
 struct Commit<'a> {
     commit: Oid,
-    /// Each layout run in this commit (the first from its root).
-    layouts: Scratch<'a, Units<'a>>,
-    /// Whether the layout at the root was tried.
-    root_tried: bool,
+    /// The root workspace guarantees unique names. Publish only after layout succeeds.
+    root: Option<BTreeMap<Text<'a>, Member<'a>, Alloc<'a>>>,
+    /// A nested workspace can answer a directory, never establish uniqueness by name.
+    nested: BTreeMap<Text<'a>, Member<'a>, Alloc<'a>>,
     /// Every `(package.name, directory)` of the commit, made when first needed.
     scan: Option<Scratch<'a, (Text<'a>, Text<'a>)>>,
 }
@@ -210,7 +210,7 @@ impl<'l, 'b, 'a, R: Records<'b>> StoreSources<'l, 'b, 'a, R> {
         dirs.resize(lock.packages.len(), None);
         let mut commits: Scratch<'a, Commit<'a>> = scratch_capacity(git.len(), alloc);
         for &(commit, _) in git.iter() {
-            commits.push(Commit { commit, layouts: scratch(alloc), root_tried: false, scan: None });
+            commits.push(Commit { commit, root: None, nested: BTreeMap::new_in(alloc), scan: None });
         }
         Ok(StoreSources { lock, plan, place, records, open, views, dirs, commits, alloc, _bytes: core::marker::PhantomData })
     }
@@ -351,7 +351,7 @@ fn locate_inner<'l, 'b, 'a, R: Records<'b>>(
     match plan.units.get(at) {
         Some(plan::Unit::Crate { .. }) => {
             let units = lay_out(&view, "", name, &version, alloc)?;
-            match units.members.iter().find(|m| m.name.as_str() == name) {
+            match units.members.iter().find(|m| m.dir.is_empty() && m.name.as_str() == name && member_version(m) == version.as_str()) {
                 Some(member) => {
                     if let Some(slot) = dirs.get_mut(id.index()) {
                         *slot = Some(own(member.dir.as_str(), alloc));
@@ -373,26 +373,21 @@ fn locate_inner<'l, 'b, 'a, R: Records<'b>>(
     }
 }
 
-/// A git package `name` at `version`: from a layout already run in its commit, else from the
-/// layout at the commit's root, else from the layout started at the one directory the scan
-/// finds it in. With its facts, its directory in the commit.
+/// Prefer the root workspace, then require one matching directory in the scan.
 fn git_package<'a>(c: &mut Commit<'a>, view: &PackView<'_>, name: &str, version: &Text<'a>, alloc: Alloc<'a>) -> Result<(Package<'a>, Text<'a>), SourceError<'a>> {
-    let found = |layouts: &[Units<'a>]| {
-        layouts.iter().find_map(|units| {
-            units.members.iter().find(|m| m.name.as_str() == name && member_version(m) == version.as_str()).map(|m| (Package::from_member(m, alloc), m.dir.clone()))
-        })
-    };
-    if let Some(package) = found(c.layouts.as_slice()) {
-        return Ok(package);
-    }
-    if !c.root_tried {
-        c.root_tried = true;
-        // The root may hold no manifest, or one that is no workspace: then only the scan finds.
+    if c.root.is_none() {
+        let mut root = BTreeMap::new_in(alloc);
         if view.find_entry("Cargo.toml").is_some() {
-            c.layouts.push(lay_out(view, "", name, version, alloc)?);
-            if let Some(package) = found(c.layouts.as_slice()) {
-                return Ok(package);
+            for member in lay_out(view, "", name, version, alloc)?.members {
+                root.insert(member.name.clone(), member);
             }
+        }
+        c.root = Some(root);
+    }
+    let root = c.root.as_ref().and_then(|members| members.get(name));
+    if let Some(member) = root {
+        if member_version(member) == version.as_str() {
+            return Ok((Package::from_member(member, alloc), member.dir.clone()));
         }
     }
     if c.scan.is_none() {
@@ -406,21 +401,24 @@ fn git_package<'a>(c: &mut Commit<'a>, view: &PackView<'_>, name: &str, version:
         if n.as_str() != name {
             break;
         }
-        let units = lay_out(view, d, name, version, alloc)?;
-        let fits = units.members.iter().any(|m| m.name.as_str() == name && member_version(m) == version.as_str() && m.dir.as_str() == d.as_str());
-        if !fits {
+        if root.is_some_and(|m| m.dir.as_str() == d.as_str()) {
+            continue;
+        }
+        if !c.nested.contains_key(d.as_str()) {
+            for member in lay_out(view, d, name, version, alloc)?.members {
+                c.nested.insert(member.dir.clone(), member);
+            }
+        }
+        if !c.nested.get(d.as_str()).is_some_and(|m| m.name.as_str() == name && member_version(m) == version.as_str()) {
             continue;
         }
         if let Some(first) = dir {
             return Err(SourceError::TwoInCommit { package: own(name, alloc), version: version.clone(), first: own(first, alloc), second: d.clone() });
         }
         dir = Some(d.as_str());
-        c.layouts.push(units);
     }
-    match dir.is_some() {
-        true => found(c.layouts.as_slice()).ok_or_else(|| SourceError::NoManifest { package: own(name, alloc), version: version.clone() }),
-        false => Err(SourceError::NoManifest { package: own(name, alloc), version: version.clone() }),
-    }
+    let member = dir.and_then(|d| c.nested.get(d)).ok_or_else(|| SourceError::NoManifest { package: own(name, alloc), version: version.clone() })?;
+    Ok((Package::from_member(member, alloc), member.dir.clone()))
 }
 
 /// A member's version as cargo reads it: `0.0.0` when none is written.

@@ -905,10 +905,10 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         self.absorb(&memo);
         let (cap, now) = (self.limits.park_cap, self.now);
         let entry = self.tasks.get_mut(&name).ok_or(Error::NotRunning { name, worker })?;
-        entry.parks = entry.parks.saturating_add(1);
-        if entry.parks > cap {
-            return Err(Error::ParkedTooOften { name, parks: entry.parks, cap });
+        if entry.parks >= cap {
+            return Err(Error::ParkedTooOften { name, parks: entry.parks.saturating_add(1), cap });
         }
+        entry.parks += 1;
         entry.mark = Some(Mark { need: needs.first(), parked: now, since: now });
         let parks = entry.parks;
         self.most_parks = self.most_parks.max(parks);
@@ -1233,13 +1233,11 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
         }
     }
 
-    /// The first parked task, by name, and its first need.
+    /// The first parked task, by name, and its first still-unresolved need.
     fn first_waiting(&self) -> Option<(Name, CellId)> {
         let name = *self.waiting_set.first()?;
-        match &self.tasks.get(&name)?.state {
-            TaskState::Waiting(needs) => Some((name, needs.first())),
-            _ => None,
-        }
+        let mark = self.tasks.get(&name).and_then(|entry| entry.mark).expect("waiting task has a wait mark");
+        Some((name, mark.need))
     }
 
     /// The task parked longest, by name on a tie, with what it waits on now (R5).
@@ -1323,29 +1321,43 @@ impl<'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>, P: Planted<ReadyPlant>> Re
 
     /// R5: why nothing can run while tasks wait: a cycle among them, named, else the first wait.
     fn stall(&self, name: Name, read: CellId) -> Error<'a> {
+        // Active nodes record their stack depth. Close a node only after exploring
+        // every need, so a dead end cannot hide a cycle on a later edge.
+        let mut visited: SMap<'a, Name, Option<usize>> = BTreeMap::new_in(self.alloc);
+        let mut path: SVec<'a, (Name, usize)> = Vec::new_in(self.alloc);
         for start in self.waiting_set.iter() {
-            // Follow each task's first need whose producer waits too; a name met twice closes a
-            // cycle. Each step adds a distinct waiting task, so the walk ends.
-            let mut path: SVec<'a, Name> = Vec::new_in(self.alloc);
-            let mut at = *start;
-            loop {
-                if let Some(from) = path.iter().position(|seen| *seen == at) {
-                    let mut names = Vec::new_in(self.alloc);
-                    names.extend_from_slice(&path[from..]);
-                    return Error::Cycle { names };
-                }
-                path.push(at);
-                let next = match self.tasks.get(&at).map(|entry| &entry.state) {
-                    Some(TaskState::Waiting(needs)) => needs
-                        .cells()
-                        .iter()
-                        .map(|need| need.of)
-                        .find(|of| matches!(self.tasks.get(of).map(|entry| &entry.state), Some(TaskState::Waiting(_)))),
-                    _ => None,
+            if visited.contains_key(start) {
+                continue;
+            }
+            visited.insert(*start, Some(0));
+            path.push((*start, 0));
+            while let Some((at, next)) = path.last_mut() {
+                let Some(TaskState::Waiting(needs)) = self.tasks.get(at).map(|entry| &entry.state) else {
+                    unreachable!("waiting index contains a non-waiting task");
                 };
-                match next {
-                    Some(of) => at = of,
-                    None => break,
+                let Some(need) = needs.cells().get(*next) else {
+                    visited.insert(*at, None);
+                    let _ = path.pop();
+                    continue;
+                };
+                *next += 1;
+                let of = need.of;
+                if !self.waiting_set.contains(&of) {
+                    continue;
+                }
+                match visited.get(&of) {
+                    Some(Some(from)) => {
+                        let mut names = Vec::with_capacity_in(path.len() - *from, self.alloc);
+                        for &(node, _) in &path[*from..] {
+                            names.push(node);
+                        }
+                        return Error::Cycle { names };
+                    }
+                    Some(None) => {}
+                    None => {
+                        visited.insert(of, Some(path.len()));
+                        path.push((of, 0));
+                    }
                 }
             }
         }
@@ -1413,8 +1425,10 @@ impl<'r, 'a, S: Scope, L: LastAnswer, R: ReaderIndex<'a>> Facts<'r, 'a, S, L, R>
         }
         match memo.get(&of) {
             Some(Memo::Final) => return Ok(true),
-            Some(Memo::NotYet) if !gather => return Ok(false),
-            _ => {}
+            // A memo belongs to one pass. Demand always gathers, so the first
+            // walk already queued every moving producer for this root.
+            Some(Memo::NotYet) => return Ok(false),
+            None => {}
         }
         // Within the stage: every row reached through reads of this stage is final.
         let mut seen: SSet<'a, Name> = BTreeSet::new_in(self.alloc);

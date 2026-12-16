@@ -142,8 +142,10 @@ fn sort_key_roundtrip_and_total_order() {
         ValueRef::Integer(i64::MAX),
         ValueRef::Real(-1.0e100),
         ValueRef::Real(-1.5),
+        ValueRef::Real(-f64::from_bits(1)),
         ValueRef::Real(-0.0),
         ValueRef::Real(0.0),
+        ValueRef::Real(f64::from_bits(1)),
         ValueRef::Real(1.5),
         ValueRef::Real(1.0e100),
         ValueRef::Text(""),
@@ -202,6 +204,11 @@ fn sort_key_roundtrip_and_total_order() {
     assert!(k2.as_slice() < k3.as_slice());
     let (_, pk_suffix) = split_composite_index_key(k2.as_slice()).expect("split");
     assert_eq!(decode_sort_key(pk_suffix, alloc).expect("pk"), Value::Int(2));
+    let mut malformed = encode_composite_index_key(
+        ValueRef::Text("a\0b"), ValueRef::Boolean(true), alloc,
+    ).expect("boolean suffix");
+    *malformed.as_mut_slice().last_mut().expect("bool") = 2;
+    assert!(split_composite_index_key(malformed.as_slice()).is_err());
 
     // Verify zero-as-cast i64 <-> f64 conversions.
     for v in [i64::MIN, -1_000_000_000_000, -42, -1, 0, 1, 42, (1i64 << 53) - 1, 1i64 << 53] {
@@ -275,6 +282,31 @@ fn btree_cow_insert_split_delete_coalesce_and_scan() {
         let expected = i64::try_from(idx * 12).unwrap_or(0);
         assert_eq!(decode_sort_key(k.as_slice(), alloc).expect("k"), Value::Int(expected));
     }
+}
+
+#[test]
+fn interior_leaf_split_and_failed_path_copy_require_atomic_publication() {
+    let mut sim = boxed_sim::<8, 16>(TestHeap);
+    let mut pager = Pager::format_with_cache(DriverRef(&mut *sim), 1, TestHeap).expect("format");
+    pager.begin_tx().expect("begin");
+    let left = btree::insert(&mut pager, 0, b"a", &[1; 1800]).expect("left");
+    let pair = btree::insert(&mut pager, left.root_pba, b"c", &[3; 1800]).expect("right");
+    // Neither neighbor fits on a page with b. The new tree needs three leaves and a root.
+    let root = btree::insert(&mut pager, pair.root_pba, b"b", &[2; 3000]).expect("split").root_pba;
+    pager.commit_tx().expect("commit");
+    let middle = btree::scan_range(
+        &mut pager, root, KeyBound::Excluded(b"a"), KeyBound::Excluded(b"c"),
+    ).expect("exclusive bounds");
+    assert_eq!(middle.len(), 1);
+    assert_eq!(middle[0].0.as_slice(), b"b");
+
+    // Only one free page remains. The leaf copy succeeds but its parent cannot be staged.
+    pager.begin_tx().expect("begin replacement");
+    let err = btree::insert(&mut pager, root, b"b", &[4; 3000]).expect_err("parent full");
+    assert!(matches!(err, DbError::OutOfSpace { .. }));
+    assert_eq!(pager.commit_tx(), Err(err));
+    pager.rollback_tx().expect("discard copied leaf");
+    assert_eq!(btree::get(&mut pager, root, b"b").unwrap().unwrap().as_slice(), &[2; 3000]);
 }
 
 // ============================================================================
@@ -756,7 +788,7 @@ fn differential_oracle_randomized_sql_workload() {
                             match (db_res, ref_ok) {
                                 (Ok(r), true) if r.changed_rows == 1 => {}
                                 (Err(DbError::DuplicatePrimaryKey), false) => {}
-                                _ => {
+                                (Ok(_), _) | (Err(_), _) => {
                                     return Err(Broken::Oracle(OracleBroken::Mismatch(
                                         "INSERT diverged from reference oracle",
                                     )));
@@ -1020,6 +1052,73 @@ fn seeded_db<D: BlockDriver>(
     )
     .expect("seed");
     db
+}
+
+#[test]
+fn failed_mutations_cannot_publish_partial_rows_or_indexes() {
+    with_shop_schema(|schema| {
+        let mut sim = boxed_sim::<64, 32>(TestHeap);
+        let mut db = seeded_db(DriverRef(&mut *sim), schema);
+        let txg = db.txg();
+        let mut tx = db.begin().expect("begin");
+        tx.create_index("unique_score", "users", "score", true).expect("index");
+        let err = tx.query_sql(
+            schema,
+            "insert into users (name, score, active) values ('b', 20, true), ('c', 10, false)",
+            &[],
+        ).expect_err("second row conflicts");
+        assert_eq!(err, DbError::DuplicateUniqueIndex);
+        assert_eq!(tx.commit(), Err(DbError::NoActiveTransaction));
+        assert_eq!(db.txg(), txg);
+        assert!(db.catalog().indexes.is_empty());
+        assert_eq!(read_all_scores(&mut db, schema).unwrap().as_slice(), &[(1, 10)]);
+
+        let mut tx = db.begin().expect("retry");
+        tx.query_sql(schema, INSERT_SECOND, &[]).expect("insert");
+        tx.query_sql(schema, "update users set score = 10 where id = 2", &[]).expect("update");
+        assert_eq!(
+            tx.create_index("unique_score", "users", "score", true),
+            Err(DbError::DuplicateUniqueIndex),
+        );
+        assert_eq!(tx.commit(), Err(DbError::NoActiveTransaction));
+        db.query_sql(
+            schema, "insert into users (name, score, active) values ('b', 20, true)", &[],
+        ).expect("generated key after rollback");
+        drop(db);
+        let mut reopened = Database::open(DriverRef(&mut *sim), TestHeap).expect("reopen");
+        assert!(reopened.catalog().indexes.is_empty());
+        assert_eq!(read_all_scores(&mut reopened, schema).unwrap().as_slice(), &[(1, 10), (2, 20)]);
+    });
+}
+
+#[test]
+fn reopen_rejects_a_checksummed_superblock_with_the_wrong_schema() {
+    with_shop_schema(|schema| {
+        let mut sim = boxed_sim::<32, 16>(TestHeap);
+        let db = seeded_db(DriverRef(&mut *sim), schema);
+        let mut sb = db.pager.committed_superblock();
+        drop(db);
+        sb.schema_hash[0] ^= 1;
+        sim.write_unsynced(Lba(sb.txg & 1), &sb.encode()).map_err(DbError::from).expect("slot");
+        sim.sync_platter().map_err(DbError::from).expect("persist");
+        assert!(matches!(
+            Database::open(DriverRef(&mut *sim), TestHeap),
+            Err(DbError::CorruptCatalog { reason: "catalog schema hash mismatch" }),
+        ));
+    });
+}
+
+#[test]
+fn open_or_create_preserves_data_after_zeroed_superblocks() {
+    let mut sim = boxed_sim::<32, 16>(TestHeap);
+    let mut block = Block4K::ZERO;
+    block.as_bytes_mut()[0] = 1;
+    sim.write_unsynced(Lba(2), &block).map_err(DbError::from).expect("data");
+    sim.sync_platter().map_err(DbError::from).expect("persist");
+    assert!(Database::open_or_create(DriverRef(&mut *sim), TestHeap).is_err());
+    let mut after = Block4K::ZERO;
+    sim.read_block(Lba(2), &mut after).map_err(DbError::from).expect("read");
+    assert_eq!(after.as_bytes(), block.as_bytes());
 }
 
 #[test]

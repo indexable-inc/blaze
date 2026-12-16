@@ -249,7 +249,9 @@ impl<'b> IndexedHeaders<'b> {
         let table = r.take(count * ENTRY)?;
         let payload = &bytes[r.at..];
         let end = match table.len().checked_sub(ENTRY) {
-            Some(last) => view::word(&table[last + ENTRY - 8..]) as usize + view::word(&table[last + ENTRY - 4..]) as usize,
+            Some(last) => (view::word(&table[last + ENTRY - 8..]) as usize)
+                .checked_add(view::word(&table[last + ENTRY - 4..]) as usize)
+                .ok_or(PagesError::Total { page, field: "header payload extent" })?,
             None => 0,
         };
         if end != payload.len() { return Err(PagesError::Trailing { page, at: (r.at + end.min(payload.len())) as u32 }); }
@@ -448,10 +450,22 @@ impl HeaderPages {
                 jobs.push(HeaderShardJob { index, old_key, base: None, changes });
             }
         }
-        let built = run_shards(&jobs);
+        let mut built = run_shards(&jobs);
+        for result in built.iter() {
+            if let Err(error) = result {
+                return Err(*error);
+            }
+        }
+        built.sort_unstable_by_key(|result| result.as_ref().map_or(usize::MAX, |one| one.index));
+        if built.len() != jobs.len() {
+            return Err(PagesError::Total { page: ROOT_PAGE, field: "completed header jobs" });
+        }
         let mut puts = SVec::with_capacity_in(built.len(), alloc);
-        for one in built {
+        for (job, one) in jobs.iter().zip(built) {
             let one = one?;
+            if one.index != job.index {
+                return Err(PagesError::Total { page: ROOT_PAGE, field: "completed header jobs" });
+            }
             if let Some(slot) = next.keys.get_mut(one.index) {
                 *slot = one.key;
             }

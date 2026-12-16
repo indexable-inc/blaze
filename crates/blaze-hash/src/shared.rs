@@ -105,6 +105,8 @@ use sync::{AtomicPtr, AtomicUsize, Ordering};
 /// The map's soundness rests on it: while a [`ShardLock::Guard`] lives, no other guard of the
 /// same lock does (mutual exclusion), and the value it lends is the one [`ShardLock::new`] was
 /// given, with every write under an earlier guard happening before the next guard is handed out.
+/// For `T: Send`, the lock must also be safe to move, share and drop across threads, as the
+/// map's `Send` and `Sync` implementations rely on this for the lock's own state.
 pub unsafe trait ShardLock {
     /// A lock holding a `T`.
     type Lock<T>;
@@ -340,6 +342,7 @@ fn note_clear(approx_len: &AtomicUsize, writer: &mut Writer, old_len: usize) {
 /// (`Send + Sync + 'static` for a write): the global heap, or a region kept for the run.
 pub struct Map<K, V, S, A: Allocator + Clone, L: ShardLock> {
     shards: Box<[Shard<K, V, A, L>], A>,
+    small_cap: L::Lock<()>,
     approx_len: Padded<AtomicUsize>,
     hasher: S,
     alloc: A,
@@ -393,6 +396,7 @@ impl<K, V, S, A: Allocator + Clone, L: ShardLock> Map<K, V, S, A, L> {
         shards.resize_with(SHARDS, || Shard::new(opts.name));
         let map = Map {
             shards: shards.into_boxed_slice(),
+            small_cap: L::new(opts.name, ()),
             approx_len: Padded(AtomicUsize::new(0)),
             hasher: opts.hasher,
             alloc: opts.alloc,
@@ -798,7 +802,8 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
     ///
     /// When `total_cap >= SHARDS`, each shard enforces `total_cap / SHARDS` atomically under
     /// its own writer lock in O(1) (zero cross-shard contention), bounding total entries to
-    /// `<= total_cap`. When `0 < total_cap < SHARDS`, checks [`Map::len`] against `total_cap`.
+    /// `<= total_cap`. When `0 < total_cap < SHARDS`, serializes the length check and insert
+    /// across shards for writers using the small cap.
     /// Existing keys always return [`InsertCapped::Occupied`], even at cap.
     pub fn insert_if_under_cap(&self, key: K, value: V, total_cap: usize) -> Result<&V, InsertCapped<'_, V>> {
         let hash = self.map.hash_of::<K>(&key);
@@ -809,9 +814,8 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
                 not_inserted: value,
             }));
         }
-        if self.map.shard_at_cap(shard, total_cap) {
-            return Err(InsertCapped::Full(value));
-        }
+        // A competing insert of this key may fill the last place after the
+        // miss. Only report Full after checking for that key under the lock.
         match self.write_hashed(hash, key, value, Held::Keep, Some(total_cap), NoPlant) {
             Wrote::Inserted(entry) => Ok(&entry.value),
             Wrote::Kept(entry, not_inserted) => {
@@ -923,6 +927,11 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
             if table.is_null() {
                 continue;
             }
+            // Retirement can allocate and unwind. The detached table must no longer
+            // contribute to the next table's occupancy even then.
+            let old_len = shard.len.0.swap(0, Ordering::Relaxed);
+            note_clear(&self.map.approx_len.0, &mut writer, old_len);
+            writer.used = 0;
             // SAFETY: the table just unlinked, under the lock: its slots are this write's to
             // walk, and it is retired below, never freed here.
             for slot in unsafe { &*table }.slots.iter() {
@@ -931,9 +940,6 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
                     retire_entry(shard, &mut writer, &self.map.alloc, entry, NoPlant);
                 }
             }
-            let old_len = shard.len.0.swap(0, Ordering::Relaxed);
-            note_clear(&self.map.approx_len.0, &mut writer, old_len);
-            writer.used = 0;
             retire_table(shard, &mut writer, &self.map.alloc, table);
         }
     }
@@ -1008,7 +1014,17 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
         let horizon = self.horizon(shard);
         let (wrote, passed) = {
             let mut writer = lock(shard);
-            let wrote = if cap.is_some_and(|total_cap| self.map.shard_at_cap(shard, total_cap)) {
+            let full = cap.is_some_and(|limit| {
+                if limit == 0 || limit >= SHARDS {
+                    return self.map.shard_at_cap(shard, limit);
+                }
+                // Without this lock the scan can count both a removed entry and
+                // its later replacement on another shard, falsely reporting Full.
+                // Release before calling key equality, then recheck at publication.
+                let _guard = L::lock(&self.map.small_cap);
+                self.map.len() >= limit
+            });
+            let wrote = if full {
                 let mut existing = None;
                 if held == Held::Keep {
                     if let Some(table) = shard.current() {
@@ -1032,6 +1048,17 @@ impl<K: Eq + Send + Sync + 'static, V: Send + Sync + 'static, S: KeyHash<K>, A: 
                     // SAFETY: a live slot of the current table, under the lock; this pin keeps it.
                     Wrote::Kept(unsafe { &*entry }, value)
                 } else {
+                    // Different shards could both observe the last free place. Take
+                    // this lock after probing, and hold it through the length increment.
+                    let _small_cap = if let Some(limit) = cap.filter(|limit| *limit < SHARDS) {
+                        let guard = L::lock(&self.map.small_cap);
+                        if self.map.len() >= limit {
+                            return Wrote::Full(value);
+                        }
+                        Some(guard)
+                    } else {
+                        None
+                    };
                     let (fresh, _) = Box::into_raw_with_allocator(Box::new_in(Entry { hash, key, value }, self.map.alloc.clone()));
                     sync::wrote(fresh.cast_const());
                     let publish = if plant.has(Plant::RelaxedPublish) { Ordering::Relaxed } else { Ordering::Release };
@@ -1106,8 +1133,10 @@ fn room<'s, K: Send + Sync + 'static, V: Send + Sync + 'static, A: Allocator + C
             }
         }
     }
-    writer.used = len;
     let (grown, _) = Box::into_raw_with_allocator(Box::new_in(grown, alloc.clone()));
+    // Until allocation succeeds the current table still counts its tombstones.
+    // Undercounting them can fill the final null slot and prevent probes ending.
+    writer.used = len;
     // Release: the slots above, before a reader that loads the table reads them.
     shard.table.store(grown, Ordering::Release);
     if !current.is_null() {

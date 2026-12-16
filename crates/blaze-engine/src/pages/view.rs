@@ -609,14 +609,14 @@ pub(super) fn row_facts(b: &[u8]) -> RowFacts {
     }
 }
 
-fn row_facts_v7(b: &[u8], dicts: PageDicts<'_>, tasks: Option<&TaskTable<'_>>) -> RowFacts {
+fn row_facts_v7(b: &[u8], dicts: PageDicts<'_>, tasks: Option<&TaskTable<'_>>) -> Option<RowFacts> {
     let [flags] = fixed::<1>(b.get(ROW_FIXED_V7 - 9..).unwrap_or(&[]), "row flags");
     let file_raw = word(b.get(11..).unwrap_or(&[]));
     let file = match tasks {
-        Some(t) => t.name_of(TaskId(file_raw)).unwrap_or_else(|| Name::new(Kind::FileItems, ContentId([0; 32]))),
+        Some(t) => t.raw_name_of(TaskId(file_raw))?,
         None => dicts.name(file_raw),
     };
-    RowFacts {
+    Some(RowFacts {
         key: Key(dicts.id(word(b.get(4..).unwrap_or(&[])))),
         phase: phase(b.get(8..).unwrap_or(&[])),
         file,
@@ -626,7 +626,7 @@ fn row_facts_v7(b: &[u8], dicts: PageDicts<'_>, tasks: Option<&TaskTable<'_>>) -
         findings: word(b.get(31..).unwrap_or(&[])),
         inline: flags & INLINE != 0,
         failed: flags & FAILED != 0,
-    }
+    })
 }
 
 /// O(log D) binary search for `wanted` in a `BEP9` row's `Cell`-sorted `defines` bytes.
@@ -723,7 +723,7 @@ impl<'b> StoredRow<'b> {
         dicts: PageDicts<'b>,
         page_flags: u8,
         tasks: Option<&TaskTable<'_>>,
-    ) -> Self {
+    ) -> Option<Self> {
         let global_delta = (page_flags & PAGE_FLAG_GLOBAL_CELLS_DELTA) != 0;
         let gen_reads = (page_flags & PAGE_FLAG_GEN_READS) != 0;
         let flags = b.get(ROW_FIXED_V7 - 9).copied().unwrap_or(0);
@@ -744,8 +744,8 @@ impl<'b> StoredRow<'b> {
             } else {
                 &[]
             };
-            return Self {
-                facts: row_facts_v7(b, dicts, tasks),
+            return Some(Self {
+                facts: row_facts_v7(b, dicts, tasks)?,
                 defines,
                 reads,
                 reads_count: observations,
@@ -754,7 +754,7 @@ impl<'b> StoredRow<'b> {
                 dicts: Some(dicts),
                 gen_reads: true,
                 global_delta: true,
-            };
+            });
         }
         let def_end = definitions.saturating_mul(DEFINE_V7).min(tail.len());
         let (defines, after_defs) = tail.split_at(def_end);
@@ -774,8 +774,8 @@ impl<'b> StoredRow<'b> {
         } else {
             &[]
         };
-        Self {
-            facts: row_facts_v7(b, dicts, tasks),
+        Some(Self {
+            facts: row_facts_v7(b, dicts, tasks)?,
             defines,
             reads,
             reads_count: observations,
@@ -784,7 +784,7 @@ impl<'b> StoredRow<'b> {
             dicts: Some(dicts),
             gen_reads,
             global_delta: false,
-        }
+        })
     }
 
     /// Whether this row stores canonically sorted generation-checked reads.
@@ -1372,6 +1372,7 @@ pub(super) fn key_width(section: usize) -> usize {
 /// A `BEP9` page whose bytes are its key's ([`Sealed`]) and whose head delimits its dictionaries
 /// and entries: the pages' one reader. Borrows the record directly, allocates nothing.
 pub struct VerifiedPage<'b> {
+    pub(super) key: Key,
     bytes: &'b [u8],
     page_flags: u8,
     /// The first entry of each section, and past the last: section `s` is entries
@@ -1456,11 +1457,8 @@ impl<'b> VerifiedPage<'b> {
     ) {
         for n in self.row_names() {
             if let Some(row) = self.row(n) {
-                for (read_idx, bloom) in row.bloom_runs() {
-                    if let Some((cid, _)) = row.reads().nth(usize::from(read_idx)) {
-                        kept.answer.reader_blooms.insert((cid, n), bloom);
-                    }
-                }
+                // Only READERS is authoritative. Filter-only edits can leave
+                // a narrow row hint behind after the filter was cleared.
                 let owned = row.to_owned(alloc);
                 if owned.findings > 0 || owned.failed {
                     kept.answer.with_findings.insert(n);
@@ -1533,15 +1531,16 @@ impl<'b> VerifiedPage<'b> {
         kept: &mut Kept<'r>,
         reader_pairs: &mut SVec<'r, (CellId, Name)>,
         alloc: SharedAlloc<'r>,
-    ) {
+        page: u32,
+    ) -> Result<(), PagesError> {
         let cell_prefix16 = (self.page_flags & PAGE_FLAG_CELL_PREFIX16) != 0;
         let global_delta = self.is_global_delta();
         for b in self.entries(ROWS) {
             let Some(n) = tasks.name_of(TaskId(word(b))) else { continue };
-            let row = StoredRow::from_checked_v7(b, self.dicts, self.page_flags, Some(tasks));
-            let owned = row.to_owned_with_tasks_inner(tasks, alloc, |cid, bloom| {
-                kept.answer.reader_blooms.insert((cid, n), bloom);
-            });
+            let row = StoredRow::from_checked_v7(b, self.dicts, self.page_flags, Some(tasks))
+                .ok_or(PagesError::Total { page, field: "row file task" })?;
+            // Restore current filters from READERS as in the self-contained form.
+            let owned = row.to_owned_with_tasks(tasks, alloc);
             if owned.findings > 0 || owned.failed {
                 kept.answer.with_findings.insert(n);
             }
@@ -1626,6 +1625,7 @@ impl<'b> VerifiedPage<'b> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Page `page` of a root paged by `bits`, its bytes proved by `sealed`: the head alone is
@@ -1638,7 +1638,7 @@ impl<'b> VerifiedPage<'b> {
             return Err(PagesError::Magic { page });
         }
         let page_flags = r.u8()?;
-        if page_flags & !bep7::PAGE_FLAG_COMPACT != 0 {
+        if page_flags != 0 && page_flags != bep7::PAGE_FLAG_COMPACT {
             return Err(r.tag(page_flags));
         }
         if bits == 0 || bits > MOST_BITS || page >= (1u32 << bits) {
@@ -1685,7 +1685,7 @@ impl<'b> VerifiedPage<'b> {
             cells: bytes.get(cells_at..ids_at).unwrap_or(&[]),
             ids: bytes.get(ids_at..body_at).unwrap_or(&[]),
         };
-        let view = Self { bytes, page_flags, first, dicts };
+        let view = Self { key: sealed.key(), bytes, page_flags, first, dicts };
         if view.start(0) != body_at {
             return Err(PagesError::Starts { page, entry: 0 });
         }
@@ -1725,7 +1725,7 @@ impl<'b> VerifiedPage<'b> {
         let view = Self::open(sealed, page, bits)?;
         let is_task_table = view.is_compact();
         let global_delta = view.is_global_delta();
-        if (is_task_table || global_delta) && tasks.is_none() {
+        if is_task_table != tasks.is_some() {
             return Err(PagesError::Magic { page });
         }
         let bytes = view.bytes;
@@ -2060,14 +2060,14 @@ impl<'b> VerifiedPage<'b> {
 
     pub fn row(&self, wanted: Name) -> Option<StoredRow<'b>> {
         self.find_name(ROWS, wanted)
-            .map(|b| StoredRow::from_checked_v7(b, self.dicts, self.page_flags, None))
+            .and_then(|b| StoredRow::from_checked_v7(b, self.dicts, self.page_flags, None))
     }
 
     /// Looks up `wanted`'s row on either a compact `TaskTable` or self-contained `BEP9` page.
     pub fn row_with_tasks(&self, wanted: Name, tasks: &TaskTable<'_>) -> Option<StoredRow<'b>> {
         let t = if self.is_compact() { Some(tasks) } else { None };
         self.find_name_with_tasks(ROWS, wanted, t)
-            .map(|b| StoredRow::from_checked_v7(b, self.dicts, self.page_flags, t))
+            .and_then(|b| StoredRow::from_checked_v7(b, self.dicts, self.page_flags, t))
     }
 
     /// O(log R) existence check for `wanted`'s row without decoding `row_facts_v7` or `TaskTable::name_of`.

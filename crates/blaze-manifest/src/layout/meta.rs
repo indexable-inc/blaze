@@ -140,7 +140,7 @@ impl<'s> PackageMetaVars<'s> {
 /// common prefix, then the rest of `to`. What cargo's `resolve_relative_path` gives an
 /// inherited `readme` or `license-file` (`pathdiff::diff_paths(ws_root.join(path),
 /// package_root)`).
-pub(super) fn relative_to<'a>(to: &str, from: &str, alloc: Alloc<'a>) -> Text<'a> {
+pub fn relative_to<'a>(to: &str, from: &str, alloc: Alloc<'a>) -> Text<'a> {
     let parts = |s: &'_ str| s.split('/').filter(|p| !p.is_empty()).count();
     let mut common = 0;
     for (a, b) in to.split('/').filter(|p| !p.is_empty()).zip(from.split('/').filter(|p| !p.is_empty())) {

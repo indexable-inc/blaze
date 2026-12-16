@@ -281,7 +281,7 @@ impl EdgeSpan<'_> {
 
 #[inline(always)]
 fn edge_pack(cell: u32, reader: u32, reads: bool) -> CompactEdge {
-    debug_assert!(reader <= MAX_READER_ID);
+    assert!(reader <= MAX_READER_ID, "compact reader rank exceeds 31 bits");
     (u64::from(cell) << 32) | (u64::from(reader) << 1) | if reads { 1 } else { 0 }
 }
 
@@ -321,7 +321,7 @@ type TailEdge = (u32, u32, u32);
 
 #[inline(always)]
 const fn tail_pack(cell: u32, reader: u32, reads: bool, place: u32) -> TailEdge {
-    debug_assert!(reader <= MAX_READER_ID);
+    assert!(reader <= MAX_READER_ID, "reader id exceeds 31 bits");
     let w0 = cell;
     let w1 = (reader << 1) | (place >> 31);
     let w2 = (place << 1) | if reads { 1 } else { 0 };
@@ -676,7 +676,7 @@ fn merge_compact_edits<'a>(
     let mut n2_map: Vec<u32, Alloc<'_>> = Vec::from_elem_in(0u32, n2.len(), scratch);
     let (mut i, mut j) = (0usize, 0usize);
     while let (Some(&a), Some(&b)) = (n1.get(i), n2.get(j)) {
-        let idx = u32::try_from(names.len()).unwrap_or(MAX_READER_ID);
+        let idx = u32::try_from(names.len()).expect("merged reader name index exceeds u32");
         match a.cmp(&b) {
             Ordering::Less => {
                 names.push(a);
@@ -706,7 +706,7 @@ fn merge_compact_edits<'a>(
         }
     }
     while let Some(&a) = n1.get(i) {
-        let idx = u32::try_from(names.len()).unwrap_or(MAX_READER_ID);
+        let idx = u32::try_from(names.len()).expect("merged reader name index exceeds u32");
         names.push(a);
         if let Some(slot) = n1_map.get_mut(i) {
             *slot = idx;
@@ -714,7 +714,7 @@ fn merge_compact_edits<'a>(
         i += 1;
     }
     while let Some(&b) = n2.get(j) {
-        let idx = u32::try_from(names.len()).unwrap_or(MAX_READER_ID);
+        let idx = u32::try_from(names.len()).expect("merged reader name index exceeds u32");
         names.push(b);
         if let Some(slot) = n2_map.get_mut(j) {
             *slot = idx;
@@ -732,7 +732,7 @@ fn merge_compact_edits<'a>(
     while let (Some(&ca), Some(&cb)) = (c1.get(i), c2.get(j)) {
         let oa = n1_map.get(usize::try_from(ca.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
         let ob = n2_map.get(usize::try_from(cb.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-        let idx = u32::try_from(cells.len()).unwrap_or(u32::MAX);
+        let idx = u32::try_from(cells.len()).expect("merged reader cell index exceeds u32");
         match oa.cmp(&ob).then_with(|| ca.cell.cmp(&cb.cell)) {
             Ordering::Less => {
                 cells.push(CompactCell { of: oa, cell: ca.cell });
@@ -763,7 +763,7 @@ fn merge_compact_edits<'a>(
     }
     while let Some(&ca) = c1.get(i) {
         let oa = n1_map.get(usize::try_from(ca.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-        let idx = u32::try_from(cells.len()).unwrap_or(u32::MAX);
+        let idx = u32::try_from(cells.len()).expect("merged reader cell index exceeds u32");
         cells.push(CompactCell { of: oa, cell: ca.cell });
         if let Some(slot) = c1_map.get_mut(i) {
             *slot = idx;
@@ -772,7 +772,7 @@ fn merge_compact_edits<'a>(
     }
     while let Some(&cb) = c2.get(j) {
         let ob = n2_map.get(usize::try_from(cb.of).unwrap_or(usize::MAX)).copied().unwrap_or(0);
-        let idx = u32::try_from(cells.len()).unwrap_or(u32::MAX);
+        let idx = u32::try_from(cells.len()).expect("merged reader cell index exceeds u32");
         cells.push(CompactCell { of: ob, cell: cb.cell });
         if let Some(slot) = c2_map.get_mut(j) {
             *slot = idx;
@@ -1006,7 +1006,7 @@ impl<'a> Paired<'a> {
         if let Some(&id) = self.name_map.get(&key) {
             return id;
         }
-        let id = u32::try_from(self.names.len()).unwrap_or(MAX_READER_ID);
+        let id = u32::try_from(self.names.len()).expect("reader name index exceeds u32");
         let had_vec = self.names.capacity();
         self.names.push(name);
         self.allocations += u64::from(self.names.capacity() != had_vec);
@@ -1022,7 +1022,7 @@ impl<'a> Paired<'a> {
         if let Some(&cid) = self.cell_map.get(&key) {
             return cid;
         }
-        let cid = u32::try_from(self.cells.len()).unwrap_or(u32::MAX);
+        let cid = u32::try_from(self.cells.len()).expect("reader cell index exceeds u32");
         let had_vec = self.cells.capacity();
         self.cells.push(key);
         self.allocations += u64::from(self.cells.capacity() != had_vec);
@@ -1340,7 +1340,7 @@ impl<'a> ReaderIndex<'a> for Paired<'a> {
             let cell = if let Some(&cid) = self.cell_map.get(&key) {
                 cid
             } else {
-                let cid = u32::try_from(self.cells.len()).unwrap_or(u32::MAX);
+                let cid = u32::try_from(self.cells.len()).expect("reader cell index exceeds u32");
                 let had_vec = self.cells.capacity();
                 self.cells.push(key);
                 self.allocations += u64::from(self.cells.capacity() != had_vec);

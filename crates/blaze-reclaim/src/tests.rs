@@ -194,7 +194,8 @@ fn only_the_outermost_guard_ends_a_task() {
 fn a_parked_task_a_busy_thread_refuses_is_ended_not_left_pinning() {
     let parked = thread::spawn(|| {
         let guard = enter();
-        let parked = park().expect("a thread in a task parks it");
+        // SAFETY: the only guard is abandoned, and join transfers the word once.
+        let parked = unsafe { park() }.expect("a thread in a task parks it");
         // The guard went with the task: a job's guard stays on its fiber, never dropped here.
         std::mem::forget(guard);
         parked
@@ -203,7 +204,8 @@ fn a_parked_task_a_busy_thread_refuses_is_ended_not_left_pinning() {
     .unwrap();
     let grace = Grace::start();
     let busy = enter();
-    let refused = std::panic::catch_unwind(|| unpark(parked));
+    // SAFETY: this is the unique word from join; no guard or borrow will be reused.
+    let refused = std::panic::catch_unwind(|| unsafe { unpark(parked) });
     assert!(refused.is_err(), "a thread in a task took a parked one");
     assert!(in_task(), "the refusal left this thread's own task");
     drop(busy);

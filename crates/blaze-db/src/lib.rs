@@ -10,7 +10,7 @@
 //! actor-native (zero `Arc<Mutex>`), and zero `as` casts.
 
 #![no_std]
-#![feature(register_tool, custom_inner_attributes)]
+#![feature(allocator_api, register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]
 #![deny(blaze::sans_io_core)]
@@ -126,7 +126,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
     #[inline]
     #[must_use]
     pub fn schema_hash(&self) -> [u8; 32] {
-        self.pager.schema_hash()
+        self.pager.committed_superblock().schema_hash
     }
 
     /// Borrows the effective catalog (tentative while active, committed otherwise).
@@ -170,12 +170,9 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
 
     /// Registers a single table from [`blaze_sql::schema::Table`] and commits atomically.
     pub fn create_table(&mut self, table: &Table<'_>) -> Result<(), DbError> {
-        self.with_auto_tx(|db| {
-            let _ = db.catalog.create_table(table, db.alloc)?;
-            let old_root = db.pager.catalog_root_pba();
-            let _ = db.catalog.save(&mut db.pager, old_root)?;
-            Ok(())
-        })
+        let mut tx = self.begin()?;
+        tx.create_table(table)?;
+        tx.commit().map(|_| ())
     }
 
     /// Registers every table in `schema` and commits atomically.
@@ -196,19 +193,9 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
         column_name: &str,
         unique: bool,
     ) -> Result<(), DbError> {
-        self.with_auto_tx(|db| {
-            let idx_id = db.catalog.create_index(
-                index_name,
-                table_name,
-                column_name,
-                unique,
-                db.alloc,
-            )?;
-            exec::backfill_index(&mut db.pager, &mut db.catalog, idx_id)?;
-            let old_root = db.pager.catalog_root_pba();
-            let _ = db.catalog.save(&mut db.pager, old_root)?;
-            Ok(())
-        })
+        let mut tx = self.begin()?;
+        tx.create_index(index_name, table_name, column_name, unique)?;
+        tx.commit().map(|_| ())
     }
 
     /// Executes a pre-checked [`blaze_sql::Checked`] statement directly (zero re-parsing!).
@@ -224,11 +211,11 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
         self.pager.require_readable()?;
         match checked.statement() {
             Statement::Select(_) => {
-                exec::execute_checked(&mut self.pager, &mut self.catalog, checked, params)
+                exec::execute_statement(&mut self.pager, &mut self.catalog, checked, params)
             }
             Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_) => {
                 self.with_auto_tx(|db| {
-                    exec::execute_checked(&mut db.pager, &mut db.catalog, checked, params)
+                    exec::execute_statement(&mut db.pager, &mut db.catalog, checked, params)
                 })
             }
         }
@@ -263,13 +250,18 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
     }
 
     /// Executes a checked statement inside an already-active raw transaction without committing.
+    /// Failed writes abort the entire transaction, including earlier statements.
     pub fn execute_in_raw_tx<B: Allocator>(
         &mut self,
         checked: &Checked<'_, B>,
         params: &[ParamBind<'_>],
     ) -> Result<ResultSet<A>, DbError> {
         self.pager.require_active()?;
-        exec::execute_checked(&mut self.pager, &mut self.catalog, checked, params)
+        let result = exec::execute_statement(&mut self.pager, &mut self.catalog, checked, params);
+        if result.is_err() && !matches!(checked.statement(), Statement::Select(_)) {
+            self.rollback_raw()?;
+        }
+        result
     }
 
     /// Convenience SQL execution inside an active raw transaction without committing.
@@ -342,7 +334,8 @@ impl<D: BlockDriver, A: Allocator + Copy> Database<D, A> {
 
 /// Explicit CoW database transaction borrowing [`Database`].
 ///
-/// Automatically rolls back on [`Drop`] if neither [`Tx::commit`] nor [`Tx::rollback`] was called.
+/// A failed mutation aborts the transaction. Subsequent writes and commit return
+/// [`DbError::NoActiveTransaction`]. Automatically rolls back on [`Drop`] if neither [`Tx::commit`] nor [`Tx::rollback`] was called.
 pub struct Tx<'a, D: BlockDriver, A: Allocator + Copy> {
     db: &'a mut Database<D, A>,
 }
@@ -369,9 +362,9 @@ impl<D: BlockDriver, A: Allocator + Copy> Tx<'_, D, A> {
 
     /// Creates a table inside this transaction (durable only upon [`Tx::commit`]).
     ///
-    /// Restores the in-memory catalog if persisting the updated catalog page fails.
+    /// Failure aborts the transaction, including earlier statements.
     pub fn create_table(&mut self, table: &Table<'_>) -> Result<(), DbError> {
-        let prev_catalog = self.db.catalog.clone_in(self.db.alloc);
+        self.db.pager.require_active()?;
         let res = (|| {
             let _ = self.db.catalog.create_table(table, self.db.alloc)?;
             let old_root = self.db.pager.catalog_root_pba();
@@ -379,14 +372,14 @@ impl<D: BlockDriver, A: Allocator + Copy> Tx<'_, D, A> {
             Ok(())
         })();
         if res.is_err() {
-            self.db.catalog = prev_catalog;
+            self.db.rollback_raw()?;
         }
         res
     }
 
     /// Creates and backfills a secondary index inside this transaction.
     ///
-    /// Restores the in-memory catalog if backfill or catalog persistence fails.
+    /// Failure aborts the transaction, including earlier statements.
     pub fn create_index(
         &mut self,
         index_name: &str,
@@ -394,7 +387,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Tx<'_, D, A> {
         column_name: &str,
         unique: bool,
     ) -> Result<(), DbError> {
-        let prev_catalog = self.db.catalog.clone_in(self.db.alloc);
+        self.db.pager.require_active()?;
         let res = (|| {
             let idx_id = self.db.catalog.create_index(
                 index_name,
@@ -409,7 +402,7 @@ impl<D: BlockDriver, A: Allocator + Copy> Tx<'_, D, A> {
             Ok(())
         })();
         if res.is_err() {
-            self.db.catalog = prev_catalog;
+            self.db.rollback_raw()?;
         }
         res
     }

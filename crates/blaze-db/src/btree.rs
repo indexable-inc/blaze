@@ -37,6 +37,24 @@ const UNDERFLOW_BYTES: usize = NODE_BODY_LEN / 3;
 const KIND_LEAF: u8 = 1;
 const KIND_INTERNAL: u8 = 2;
 
+fn copy_bytes<A: Allocator>(bytes: &[u8], alloc: A) -> Result<Vec<u8, A>, DbError> {
+    let mut out = Vec::new_in(alloc);
+    out.try_extend_from_slice(bytes)?;
+    Ok(out)
+}
+
+fn split_suffix<T, A: Allocator + Copy>(
+    items: &mut Vec<T, A>,
+    at: usize,
+) -> Result<Vec<T, A>, DbError> {
+    let len = items.len().checked_sub(at).ok_or(DbError::IntegerOverflow)?;
+    let mut suffix = Vec::try_with_capacity_in(len, *items.allocator())?;
+    for item in items.drain(at..) {
+        suffix.try_push(item).map_err(|_| DbError::AllocFailed)?;
+    }
+    Ok(suffix)
+}
+
 /// Key bound for [`scan_range`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyBound<'a> {
@@ -69,6 +87,39 @@ struct InternalNode<A: Allocator> {
     children: Vec<u64, A>,
 }
 
+// CoW children may predate their parent, never postdate it. Carry the
+// ancestor fences down the path so even an internally sorted, checksummed
+// page cannot silently contribute keys from a different subtree.
+#[derive(Clone, Copy)]
+struct Path<'a> {
+    max_txg: u64,
+    lower: Option<&'a [u8]>,
+    upper: Option<&'a [u8]>,
+    depth: u8,
+}
+
+impl<'a> Path<'a> {
+    const ROOT: Self = Self { max_txg: u64::MAX, lower: None, upper: None, depth: 0 };
+
+    fn child<'b, A: Allocator>(self, keys: &'b [Vec<u8, A>], index: usize) -> Path<'b>
+    where
+        'a: 'b,
+    {
+        let lower = index.checked_sub(1).and_then(|i| keys.get(i)).map(|k| k.as_slice());
+        let upper = keys.get(index).map(|k| k.as_slice());
+        Path {
+            lower: lower.or(self.lower),
+            upper: upper.or(self.upper),
+            max_txg: self.max_txg,
+            depth: self.depth,
+        }
+    }
+
+    fn contains(self, key: &[u8]) -> bool {
+        self.lower.is_none_or(|lo| key >= lo) && self.upper.is_none_or(|hi| key < hi)
+    }
+}
+
 enum DecodedNode<A: Allocator> {
     Leaf(LeafNode<A>),
     Internal(InternalNode<A>),
@@ -76,12 +127,19 @@ enum DecodedNode<A: Allocator> {
 
 enum InsertStep<A: Allocator> {
     Updated { new_pba: u64, replaced: bool },
-    Split { left_pba: u64, sep_key: Vec<u8, A>, right_pba: u64, replaced: bool },
+    Split {
+        left_pba: u64,
+        middle: Option<(Vec<u8, A>, u64)>,
+        sep_key: Vec<u8, A>,
+        right_pba: u64,
+        replaced: bool,
+    },
 }
 
 enum DeleteStep {
     NotFound,
-    Deleted { new_pba: u64, body_bytes: usize, empty: bool },
+    Empty,
+    Deleted { new_pba: u64, body_bytes: usize },
 }
 
 impl<A: Allocator> LeafNode<A> {
@@ -95,6 +153,20 @@ impl<A: Allocator> LeafNode<A> {
 }
 
 impl<A: Allocator> InternalNode<A> {
+    // Promote the separator straddling the byte midpoint. A child can add at most
+    // two separators, so even the overflow body is smaller than two full pages.
+    fn split_index(&self) -> usize {
+        let half = (self.encoded_body_len() - 8) / 2;
+        let mut bytes = 0;
+        for (index, key) in self.keys.as_slice().iter().enumerate() {
+            bytes += 10 + key.len();
+            if bytes >= half {
+                return index;
+            }
+        }
+        self.keys.len()
+    }
+
     fn encoded_body_len(&self) -> usize {
         let mut total = 8usize;
         for k in self.keys.as_slice() {
@@ -113,35 +185,35 @@ pub fn get<D: BlockDriver, A: Allocator + Copy>(
     if root_pba == 0 {
         return Ok(None);
     }
-    let alloc = pager.allocator();
-    let mut current = root_pba;
-    loop {
-        match read_node(pager, current, alloc)? {
-            DecodedNode::Leaf(leaf) => {
-                let idx = leaf
-                    .entries
-                    .as_slice()
-                    .binary_search_by(|(k, _)| k.as_slice().cmp(key));
-                match idx {
-                    Ok(pos) => {
-                        let Some((_, val)) = leaf.entries.get(pos) else {
-                            return Ok(None);
-                        };
-                        return Ok(Some(Vec::from_slice_in(val.as_slice(), alloc)));
-                    }
-                    Err(_) => return Ok(None),
-                }
-            }
-            DecodedNode::Internal(internal) => {
-                let child_idx = find_child_index(internal.keys.as_slice(), key);
-                let Some(&child_pba) = internal.children.get(child_idx) else {
-                    return Err(DbError::CorruptPage {
-                        page: current,
-                        reason: "missing internal child pointer",
-                    });
-                };
-                current = child_pba;
-            }
+    get_recursive(pager, root_pba, key, Path::ROOT)
+}
+
+fn get_recursive<D: BlockDriver, A: Allocator + Copy>(
+    pager: &mut Pager<D, A>,
+    node_pba: u64,
+    key: &[u8],
+    mut path: Path<'_>,
+) -> Result<Option<Vec<u8, A>>, DbError> {
+    match read_node(pager, node_pba, &mut path)? {
+        DecodedNode::Leaf(leaf) => {
+            let Ok(pos) = leaf.entries.as_slice().binary_search_by(|(k, _)| k.as_slice().cmp(key))
+            else {
+                return Ok(None);
+            };
+            let (_, val) = leaf.entries.get(pos).ok_or(DbError::CorruptPage {
+                page: node_pba,
+                reason: "missing leaf entry",
+            })?;
+            Ok(Some(copy_bytes(val.as_slice(), pager.allocator())?))
+        }
+        DecodedNode::Internal(internal) => {
+            let keys = internal.keys.as_slice();
+            let index = find_child_index(keys, key);
+            let child = *internal.children.get(index).ok_or(DbError::CorruptPage {
+                page: node_pba,
+                reason: "missing internal child pointer",
+            })?;
+            get_recursive(pager, child, key, path.child(keys, index))
         }
     }
 }
@@ -149,7 +221,8 @@ pub fn get<D: BlockDriver, A: Allocator + Copy>(
 /// Inserts or updates `(key, value)` in the CoW B+Tree rooted at `root_pba`.
 ///
 /// Allocates fresh pages along the root-to-leaf path, retires superseded pages, and splits
-/// overflowing leaf/internal nodes cleanly.
+/// overflowing leaf/internal nodes cleanly. A failure during path copying
+/// requires rollback because a child may already have been retired.
 pub fn insert<D: BlockDriver, A: Allocator + Copy>(
     pager: &mut Pager<D, A>,
     root_pba: u64,
@@ -162,26 +235,44 @@ pub fn insert<D: BlockDriver, A: Allocator + Copy>(
     if value.len() > MAX_ROW_BYTES {
         return Err(DbError::ValueTooLarge { len: value.len(), max: MAX_ROW_BYTES });
     }
+    let entry_len = 4 + key.len() + value.len();
+    if entry_len > NODE_BODY_LEN {
+        return Err(DbError::RowTooLarge { len: entry_len, max: NODE_BODY_LEN });
+    }
+    pager.require_active()?;
+    insert_active(pager, root_pba, key, value).inspect_err(|err| pager.mark_rollback_only(*err))
+}
+
+fn insert_active<D: BlockDriver, A: Allocator + Copy>(
+    pager: &mut Pager<D, A>,
+    root_pba: u64,
+    key: &[u8],
+    value: &[u8],
+) -> Result<InsertOutcome, DbError> {
     let alloc = pager.allocator();
     if root_pba == 0 {
         let mut entries = Vec::try_with_capacity_in(1, alloc)?;
         entries
-            .try_push((Vec::from_slice_in(key, alloc), Vec::from_slice_in(value, alloc)))
+            .try_push((copy_bytes(key, alloc)?, copy_bytes(value, alloc)?))
             .map_err(|_| DbError::AllocFailed)?;
         let leaf = LeafNode { entries };
         let new_pba = write_leaf_node(pager, &leaf)?;
         return Ok(InsertOutcome { root_pba: new_pba, replaced: false });
     }
 
-    match insert_recursive(pager, root_pba, key, value, alloc)? {
+    match insert_recursive(pager, root_pba, key, value, Path::ROOT)? {
         InsertStep::Updated { new_pba, replaced } => {
             Ok(InsertOutcome { root_pba: new_pba, replaced })
         }
-        InsertStep::Split { left_pba, sep_key, right_pba, replaced } => {
-            let mut keys = Vec::try_with_capacity_in(1, alloc)?;
-            keys.try_push(sep_key).map_err(|_| DbError::AllocFailed)?;
-            let mut children = Vec::try_with_capacity_in(2, alloc)?;
+        InsertStep::Split { left_pba, middle, sep_key, right_pba, replaced } => {
+            let mut keys = Vec::try_with_capacity_in(2, alloc)?;
+            let mut children = Vec::try_with_capacity_in(3, alloc)?;
             children.try_push(left_pba).map_err(|_| DbError::AllocFailed)?;
+            if let Some((mid_key, mid_pba)) = middle {
+                keys.try_push(mid_key).map_err(|_| DbError::AllocFailed)?;
+                children.try_push(mid_pba).map_err(|_| DbError::AllocFailed)?;
+            }
+            keys.try_push(sep_key).map_err(|_| DbError::AllocFailed)?;
             children.try_push(right_pba).map_err(|_| DbError::AllocFailed)?;
             let root = InternalNode { keys, children };
             let new_root = write_internal_node(pager, &root)?;
@@ -195,27 +286,29 @@ fn insert_recursive<D: BlockDriver, A: Allocator + Copy>(
     node_pba: u64,
     key: &[u8],
     value: &[u8],
-    alloc: A,
+    mut path: Path<'_>,
 ) -> Result<InsertStep<A>, DbError> {
-    match read_node(pager, node_pba, alloc)? {
+    let alloc = pager.allocator();
+    match read_node(pager, node_pba, &mut path)? {
         DecodedNode::Leaf(mut leaf) => {
-            let replaced = match leaf
+            let (pos, replaced) = match leaf
                 .entries
                 .as_slice()
                 .binary_search_by(|(k, _)| k.as_slice().cmp(key))
             {
                 Ok(pos) => {
                     if let Some((_, existing_val)) = leaf.entries.get_mut(pos) {
-                        *existing_val = Vec::from_slice_in(value, alloc);
+                        *existing_val = copy_bytes(value, alloc)?;
                     }
-                    true
+                    (pos, true)
                 }
                 Err(pos) => {
+                    leaf.entries.try_reserve(1)?;
                     leaf.entries.insert_shift(
                         pos,
-                        (Vec::from_slice_in(key, alloc), Vec::from_slice_in(value, alloc)),
+                        (copy_bytes(key, alloc)?, copy_bytes(value, alloc)?),
                     );
-                    false
+                    (pos, false)
                 }
             };
 
@@ -226,25 +319,27 @@ fn insert_recursive<D: BlockDriver, A: Allocator + Copy>(
             }
 
             // Balanced split verifying that BOTH halves fit within NODE_BODY_LEN.
-            let split_idx = choose_leaf_split_index(leaf.entries.as_slice())
-                .ok_or(DbError::RowTooLarge { len: value.len(), max: MAX_ROW_BYTES })?;
-            let right_entries = leaf.entries.split_off(split_idx);
+            let (right_entries, middle) = match choose_leaf_split_index(leaf.entries.as_slice()) {
+                Some(split_idx) => (split_suffix(&mut leaf.entries, split_idx)?, None),
+                None => {
+                    // A large interior entry may fit on neither side. The original page
+                    // fit, so its prefix and suffix each fit around a singleton leaf.
+                    let right = split_suffix(&mut leaf.entries, pos + 1)?;
+                    let mid = LeafNode { entries: split_suffix(&mut leaf.entries, pos)? };
+                    let mid_pba = write_leaf_node(pager, &mid)?;
+                    (right, Some((copy_bytes(key, alloc)?, mid_pba)))
+                }
+            };
             let Some((first_right_key, _)) = right_entries.first() else {
                 return Err(DbError::RowTooLarge { len: value.len(), max: MAX_ROW_BYTES });
             };
-            let sep_key = Vec::from_slice_in(first_right_key.as_slice(), alloc);
+            let sep_key = copy_bytes(first_right_key.as_slice(), alloc)?;
             let right_leaf = LeafNode { entries: right_entries };
 
             let left_pba = write_leaf_node(pager, &leaf)?;
-            let right_pba = match write_leaf_node(pager, &right_leaf) {
-                Ok(pba) => pba,
-                Err(err) => {
-                    let _ = pager.retire_page(left_pba);
-                    return Err(err);
-                }
-            };
+            let right_pba = write_leaf_node(pager, &right_leaf)?;
             pager.retire_page(node_pba)?;
-            Ok(InsertStep::Split { left_pba, sep_key, right_pba, replaced })
+            Ok(InsertStep::Split { left_pba, middle, sep_key, right_pba, replaced })
         }
         DecodedNode::Internal(mut internal) => {
             let child_idx = find_child_index(internal.keys.as_slice(), key);
@@ -254,7 +349,8 @@ fn insert_recursive<D: BlockDriver, A: Allocator + Copy>(
                     reason: "missing internal child pointer",
                 });
             };
-            let child_step = insert_recursive(pager, child_pba, key, value, alloc)?;
+            let child_path = path.child(internal.keys.as_slice(), child_idx);
+            let child_step = insert_recursive(pager, child_pba, key, value, child_path)?;
 
             match child_step {
                 InsertStep::Updated { new_pba, replaced } => {
@@ -265,12 +361,19 @@ fn insert_recursive<D: BlockDriver, A: Allocator + Copy>(
                     pager.retire_page(node_pba)?;
                     Ok(InsertStep::Updated { new_pba: my_new_pba, replaced })
                 }
-                InsertStep::Split { left_pba, sep_key, right_pba, replaced } => {
+                InsertStep::Split { left_pba, middle, sep_key, right_pba, replaced } => {
                     if let Some(slot) = internal.children.get_mut(child_idx) {
                         *slot = left_pba;
                     }
+                    let added = if middle.is_some() { 2 } else { 1 };
+                    internal.keys.try_reserve(added)?;
+                    internal.children.try_reserve(added)?;
                     internal.keys.insert_shift(child_idx, sep_key);
                     internal.children.insert_shift(child_idx + 1, right_pba);
+                    if let Some((mid_key, mid_pba)) = middle {
+                        internal.keys.insert_shift(child_idx, mid_key);
+                        internal.children.insert_shift(child_idx + 1, mid_pba);
+                    }
 
                     if internal.encoded_body_len() <= NODE_BODY_LEN {
                         let my_new_pba = write_internal_node(pager, &internal)?;
@@ -279,24 +382,19 @@ fn insert_recursive<D: BlockDriver, A: Allocator + Copy>(
                     }
 
                     // Split internal node: promote middle separator key up to parent.
-                    let mid = internal.keys.len() / 2;
-                    let mut right_keys = internal.keys.split_off(mid);
+                    let mid = internal.split_index();
+                    let mut right_keys = split_suffix(&mut internal.keys, mid)?;
                     let promoted_key = right_keys.remove_shift(0);
-                    let right_children = internal.children.split_off(mid + 1);
+                    let right_children = split_suffix(&mut internal.children, mid + 1)?;
 
                     let right_internal =
                         InternalNode { keys: right_keys, children: right_children };
                     let my_left_pba = write_internal_node(pager, &internal)?;
-                    let my_right_pba = match write_internal_node(pager, &right_internal) {
-                        Ok(pba) => pba,
-                        Err(err) => {
-                            let _ = pager.retire_page(my_left_pba);
-                            return Err(err);
-                        }
-                    };
+                    let my_right_pba = write_internal_node(pager, &right_internal)?;
                     pager.retire_page(node_pba)?;
                     Ok(InsertStep::Split {
                         left_pba: my_left_pba,
+                        middle: None,
                         sep_key: promoted_key,
                         right_pba: my_right_pba,
                         replaced,
@@ -317,23 +415,33 @@ pub fn delete<D: BlockDriver, A: Allocator + Copy>(
     if root_pba == 0 {
         return Ok(DeleteOutcome { root_pba: 0, deleted: false });
     }
-    let alloc = pager.allocator();
-    match delete_recursive(pager, root_pba, key, alloc)? {
+    pager.require_active()?;
+    delete_active(pager, root_pba, key).inspect_err(|err| pager.mark_rollback_only(*err))
+}
+
+fn delete_active<D: BlockDriver, A: Allocator + Copy>(
+    pager: &mut Pager<D, A>,
+    root_pba: u64,
+    key: &[u8],
+) -> Result<DeleteOutcome, DbError> {
+    match delete_recursive(pager, root_pba, key, Path::ROOT)? {
         DeleteStep::NotFound => Ok(DeleteOutcome { root_pba, deleted: false }),
-        DeleteStep::Deleted { new_pba, empty, .. } => {
-            if empty {
-                pager.retire_page(new_pba)?;
-                return Ok(DeleteOutcome { root_pba: 0, deleted: true });
+        DeleteStep::Empty => Ok(DeleteOutcome { root_pba: 0, deleted: true }),
+        DeleteStep::Deleted { new_pba, .. } => {
+            let mut root = new_pba;
+            let mut path = Path::ROOT;
+            while let DecodedNode::Internal(internal) = read_node(pager, root, &mut path)? {
+                if !internal.keys.is_empty() {
+                    break;
+                }
+                let only_child = *internal.children.first().ok_or(DbError::CorruptPage {
+                    page: root,
+                    reason: "internal root missing child",
+                })?;
+                pager.retire_page(root)?;
+                root = only_child;
             }
-            // Collapse internal root if it has 0 separator keys (1 child).
-            if let DecodedNode::Internal(internal) = read_node(pager, new_pba, alloc)?
-                && internal.keys.is_empty()
-                && let Some(&only_child) = internal.children.first()
-            {
-                pager.retire_page(new_pba)?;
-                return Ok(DeleteOutcome { root_pba: only_child, deleted: true });
-            }
-            Ok(DeleteOutcome { root_pba: new_pba, deleted: true })
+            Ok(DeleteOutcome { root_pba: root, deleted: true })
         }
     }
 }
@@ -342,9 +450,9 @@ fn delete_recursive<D: BlockDriver, A: Allocator + Copy>(
     pager: &mut Pager<D, A>,
     node_pba: u64,
     key: &[u8],
-    alloc: A,
+    mut path: Path<'_>,
 ) -> Result<DeleteStep, DbError> {
-    match read_node(pager, node_pba, alloc)? {
+    match read_node(pager, node_pba, &mut path)? {
         DecodedNode::Leaf(mut leaf) => {
             let Ok(pos) = leaf
                 .entries
@@ -354,11 +462,14 @@ fn delete_recursive<D: BlockDriver, A: Allocator + Copy>(
                 return Ok(DeleteStep::NotFound);
             };
             let _ = leaf.entries.remove_shift(pos);
+            if leaf.entries.is_empty() {
+                pager.retire_page(node_pba)?;
+                return Ok(DeleteStep::Empty);
+            }
             let body_bytes = leaf.encoded_body_len();
-            let empty = leaf.entries.is_empty();
             let new_pba = write_leaf_node(pager, &leaf)?;
             pager.retire_page(node_pba)?;
-            Ok(DeleteStep::Deleted { new_pba, body_bytes, empty })
+            Ok(DeleteStep::Deleted { new_pba, body_bytes })
         }
         DecodedNode::Internal(mut internal) => {
             let child_idx = find_child_index(internal.keys.as_slice(), key);
@@ -368,26 +479,30 @@ fn delete_recursive<D: BlockDriver, A: Allocator + Copy>(
                     reason: "missing internal child pointer",
                 });
             };
-            let DeleteStep::Deleted { new_pba: new_child_pba, body_bytes, empty } =
-                delete_recursive(pager, child_pba, key, alloc)?
-            else {
-                return Ok(DeleteStep::NotFound);
-            };
-
-            if let Some(slot) = internal.children.get_mut(child_idx) {
-                *slot = new_child_pba;
+            let child_path = path.child(internal.keys.as_slice(), child_idx);
+            match delete_recursive(pager, child_pba, key, child_path)? {
+                DeleteStep::NotFound => return Ok(DeleteStep::NotFound),
+                DeleteStep::Empty => {
+                    let _ = internal.children.remove_shift(child_idx);
+                    if internal.children.is_empty() {
+                        pager.retire_page(node_pba)?;
+                        return Ok(DeleteStep::Empty);
+                    }
+                    let _ = internal.keys.remove_shift(child_idx.saturating_sub(1));
+                }
+                DeleteStep::Deleted { new_pba, body_bytes } => {
+                    if let Some(slot) = internal.children.get_mut(child_idx) {
+                        *slot = new_pba;
+                    }
+                    if body_bytes < UNDERFLOW_BYTES && internal.children.len() > 1 {
+                        rebalance_child(pager, &mut internal, child_idx, path)?;
+                    }
+                }
             }
-
-            // Rebalance when child is empty or underflowing and we have at least one sibling.
-            if (empty || body_bytes < UNDERFLOW_BYTES) && internal.children.len() > 1 {
-                rebalance_child(pager, &mut internal, child_idx, alloc)?;
-            }
-
-            let my_body = internal.encoded_body_len();
-            let my_empty = internal.children.is_empty();
-            let my_pba = write_internal_node(pager, &internal)?;
+            let body_bytes = internal.encoded_body_len();
+            let new_pba = write_internal_node(pager, &internal)?;
             pager.retire_page(node_pba)?;
-            Ok(DeleteStep::Deleted { new_pba: my_pba, body_bytes: my_body, empty: my_empty })
+            Ok(DeleteStep::Deleted { new_pba, body_bytes })
         }
     }
 }
@@ -398,8 +513,9 @@ fn rebalance_child<D: BlockDriver, A: Allocator + Copy>(
     pager: &mut Pager<D, A>,
     internal: &mut InternalNode<A>,
     child_idx: usize,
-    alloc: A,
+    path: Path<'_>,
 ) -> Result<(), DbError> {
+    let alloc = pager.allocator();
     let (left_idx, right_idx) = if child_idx > 0 {
         (child_idx - 1, child_idx)
     } else {
@@ -411,8 +527,15 @@ fn rebalance_child<D: BlockDriver, A: Allocator + Copy>(
         return Ok(());
     };
 
-    let left_node = read_node(pager, left_pba, alloc)?;
-    let right_node = read_node(pager, right_pba, alloc)?;
+    let mut left_path = path.child(internal.keys.as_slice(), left_idx);
+    let mut right_path = path.child(internal.keys.as_slice(), right_idx);
+    if child_idx == left_idx {
+        left_path.max_txg = pager.active_txg();
+    } else {
+        right_path.max_txg = pager.active_txg();
+    }
+    let left_node = read_node(pager, left_pba, &mut left_path)?;
+    let right_node = read_node(pager, right_pba, &mut right_path)?;
 
     match (left_node, right_node) {
         (DecodedNode::Leaf(mut left), DecodedNode::Leaf(mut right)) => {
@@ -424,8 +547,8 @@ fn rebalance_child<D: BlockDriver, A: Allocator + Copy>(
                 for entry in right.entries.as_slice() {
                     left.entries
                         .try_push((
-                            Vec::from_slice_in(entry.0.as_slice(), alloc),
-                            Vec::from_slice_in(entry.1.as_slice(), alloc),
+                            copy_bytes(entry.0.as_slice(), alloc)?,
+                            copy_bytes(entry.1.as_slice(), alloc)?,
                         ))
                         .map_err(|_| DbError::AllocFailed)?;
                 }
@@ -437,51 +560,53 @@ fn rebalance_child<D: BlockDriver, A: Allocator + Copy>(
                 }
                 let _ = internal.children.remove_shift(right_idx);
                 let _ = internal.keys.remove_shift(left_idx);
-            } else if left_bytes < UNDERFLOW_BYTES && right.entries.len() > 1 {
-                // Borrow smallest entry from right sibling if it fits inside left leaf.
-                if let Some((rk, rv)) = right.entries.first()
-                    && left_bytes + 4 + rk.len() + rv.len() <= NODE_BODY_LEN
-                {
-                    let borrowed = right.entries.remove_shift(0);
-                    left.entries.try_push(borrowed).map_err(|_| DbError::AllocFailed)?;
-                    if let Some((new_sep, _)) = right.entries.first()
-                        && let Some(sep_slot) = internal.keys.get_mut(left_idx)
-                    {
-                        *sep_slot = Vec::from_slice_in(new_sep.as_slice(), alloc);
-                    }
-                    let new_left = write_leaf_node(pager, &left)?;
-                    let new_right = write_leaf_node(pager, &right)?;
-                    pager.retire_page(left_pba)?;
-                    pager.retire_page(right_pba)?;
-                    if let Some(slot) = internal.children.get_mut(left_idx) {
-                        *slot = new_left;
-                    }
-                    if let Some(slot) = internal.children.get_mut(right_idx) {
-                        *slot = new_right;
-                    }
+                return Ok(());
+            }
+
+            // Borrow only when both the receiving leaf and the replacement
+            // separator fit. A longer separator could otherwise overflow the parent.
+            let parent_bytes = internal.encoded_body_len();
+            let sep = internal.keys.get_mut(left_idx).ok_or(DbError::CorruptPage {
+                page: left_pba,
+                reason: "missing sibling separator",
+            })?;
+            let available = NODE_BODY_LEN - parent_bytes + sep.len();
+            if left_bytes < UNDERFLOW_BYTES {
+                let [(rk, rv), (new_sep, _), ..] = right.entries.as_slice() else {
+                    return Ok(());
+                };
+                if left_bytes + 4 + rk.len() + rv.len() > NODE_BODY_LEN || new_sep.len() > available {
+                    return Ok(());
                 }
+                *sep = copy_bytes(new_sep.as_slice(), alloc)?;
+                let borrowed = right.entries.remove_shift(0);
+                left.entries.try_push(borrowed).map_err(|_| DbError::AllocFailed)?;
             } else if right_bytes < UNDERFLOW_BYTES && left.entries.len() > 1 {
-                // Borrow largest entry from left sibling if it fits inside right leaf.
-                if let Some((lk, lv)) = left.entries.last()
-                    && right_bytes + 4 + lk.len() + lv.len() <= NODE_BODY_LEN
-                    && let Some(borrowed) = left.entries.pop()
-                {
-                    let new_sep = Vec::from_slice_in(borrowed.0.as_slice(), alloc);
-                    right.entries.insert_shift(0, borrowed);
-                    if let Some(sep_slot) = internal.keys.get_mut(left_idx) {
-                        *sep_slot = new_sep;
-                    }
-                    let new_left = write_leaf_node(pager, &left)?;
-                    let new_right = write_leaf_node(pager, &right)?;
-                    pager.retire_page(left_pba)?;
-                    pager.retire_page(right_pba)?;
-                    if let Some(slot) = internal.children.get_mut(left_idx) {
-                        *slot = new_left;
-                    }
-                    if let Some(slot) = internal.children.get_mut(right_idx) {
-                        *slot = new_right;
-                    }
+                let Some((lk, lv)) = left.entries.last() else {
+                    return Ok(());
+                };
+                if right_bytes + 4 + lk.len() + lv.len() > NODE_BODY_LEN || lk.len() > available {
+                    return Ok(());
                 }
+                let borrowed = left.entries.pop().ok_or(DbError::CorruptPage {
+                    page: left_pba,
+                    reason: "missing left sibling entry",
+                })?;
+                *sep = copy_bytes(borrowed.0.as_slice(), alloc)?;
+                right.entries.try_reserve(1)?;
+                right.entries.insert_shift(0, borrowed);
+            } else {
+                return Ok(());
+            }
+            let new_left = write_leaf_node(pager, &left)?;
+            let new_right = write_leaf_node(pager, &right)?;
+            pager.retire_page(left_pba)?;
+            pager.retire_page(right_pba)?;
+            if let Some(slot) = internal.children.get_mut(left_idx) {
+                *slot = new_left;
+            }
+            if let Some(slot) = internal.children.get_mut(right_idx) {
+                *slot = new_right;
             }
         }
         (DecodedNode::Internal(mut left), DecodedNode::Internal(right)) => {
@@ -498,7 +623,7 @@ fn rebalance_child<D: BlockDriver, A: Allocator + Copy>(
                 left.keys.try_push(pulled_sep).map_err(|_| DbError::AllocFailed)?;
                 for k in right.keys.as_slice() {
                     left.keys
-                        .try_push(Vec::from_slice_in(k.as_slice(), alloc))
+                        .try_push(copy_bytes(k.as_slice(), alloc)?)
                         .map_err(|_| DbError::AllocFailed)?;
                 }
                 for &c in right.children.as_slice() {
@@ -537,7 +662,7 @@ pub fn scan_range<D: BlockDriver, A: Allocator + Copy>(
     if root_pba == 0 {
         return Ok(out);
     }
-    scan_range_recursive(pager, root_pba, start, end, &mut out, alloc)?;
+    scan_range_recursive(pager, root_pba, start, end, &mut out, Path::ROOT)?;
     Ok(out)
 }
 
@@ -557,8 +682,7 @@ pub fn count<D: BlockDriver, A: Allocator + Copy>(
     if root_pba == 0 {
         return Ok(0);
     }
-    let alloc = pager.allocator();
-    count_recursive(pager, root_pba, alloc)
+    count_recursive(pager, root_pba, Path::ROOT)
 }
 
 /// Collects every live page PBA reachable from `root_pba` (useful for table drops & integrity DST).
@@ -571,7 +695,7 @@ pub fn collect_pages<D: BlockDriver, A: Allocator + Copy>(
     if root_pba == 0 {
         return Ok(out);
     }
-    collect_pages_recursive(pager, root_pba, &mut out, alloc)?;
+    collect_pages_recursive(pager, root_pba, &mut out, Path::ROOT)?;
     Ok(out)
 }
 
@@ -581,9 +705,10 @@ fn scan_range_recursive<D: BlockDriver, A: Allocator + Copy>(
     start: KeyBound<'_>,
     end: KeyBound<'_>,
     out: &mut Vec<(Vec<u8, A>, Vec<u8, A>), A>,
-    alloc: A,
+    mut path: Path<'_>,
 ) -> Result<(), DbError> {
-    match read_node(pager, node_pba, alloc)? {
+    let alloc = pager.allocator();
+    match read_node(pager, node_pba, &mut path)? {
         DecodedNode::Leaf(leaf) => {
             let start_idx = match start {
                 KeyBound::Unbounded => 0,
@@ -599,8 +724,8 @@ fn scan_range_recursive<D: BlockDriver, A: Allocator + Copy>(
                     break;
                 }
                 out.try_push((
-                    Vec::from_slice_in(k.as_slice(), alloc),
-                    Vec::from_slice_in(v.as_slice(), alloc),
+                    copy_bytes(k.as_slice(), alloc)?,
+                    copy_bytes(v.as_slice(), alloc)?,
                 ))
                 .map_err(|_| DbError::AllocFailed)?;
             }
@@ -615,14 +740,18 @@ fn scan_range_recursive<D: BlockDriver, A: Allocator + Copy>(
             };
             for ci in first_child..internal.children.len() {
                 // Child `ci` holds keys >= internal.keys[ci - 1] (when ci > 0).
-                if ci > 0
-                    && let Some(min_key) = internal.keys.get(ci - 1)
-                    && !within_upper_bound(min_key.as_slice(), end)
-                {
-                    break;
+                if ci > 0 {
+                    let min_key = internal.keys.get(ci - 1).ok_or(DbError::CorruptPage {
+                        page: node_pba,
+                        reason: "missing range separator",
+                    })?;
+                    if !within_upper_bound(min_key.as_slice(), end) {
+                        break;
+                    }
                 }
                 if let Some(&child_pba) = internal.children.get(ci) {
-                    scan_range_recursive(pager, child_pba, start, end, out, alloc)?;
+                    let child_path = path.child(internal.keys.as_slice(), ci);
+                    scan_range_recursive(pager, child_pba, start, end, out, child_path)?;
                 }
             }
             Ok(())
@@ -633,14 +762,16 @@ fn scan_range_recursive<D: BlockDriver, A: Allocator + Copy>(
 fn count_recursive<D: BlockDriver, A: Allocator + Copy>(
     pager: &mut Pager<D, A>,
     node_pba: u64,
-    alloc: A,
+    mut path: Path<'_>,
 ) -> Result<u64, DbError> {
-    match read_node(pager, node_pba, alloc)? {
+    match read_node(pager, node_pba, &mut path)? {
         DecodedNode::Leaf(leaf) => Ok(u64::try_from(leaf.entries.len()).unwrap_or(u64::MAX)),
         DecodedNode::Internal(internal) => {
             let mut total = 0u64;
-            for &child in internal.children.as_slice() {
-                total = total.saturating_add(count_recursive(pager, child, alloc)?);
+            for (index, &child) in internal.children.as_slice().iter().enumerate() {
+                let child_path = path.child(internal.keys.as_slice(), index);
+                total = total.checked_add(count_recursive(pager, child, child_path)?)
+                    .ok_or(DbError::IntegerOverflow)?;
             }
             Ok(total)
         }
@@ -651,12 +782,13 @@ fn collect_pages_recursive<D: BlockDriver, A: Allocator + Copy>(
     pager: &mut Pager<D, A>,
     node_pba: u64,
     out: &mut Vec<u64, A>,
-    alloc: A,
+    mut path: Path<'_>,
 ) -> Result<(), DbError> {
     out.try_push(node_pba).map_err(|_| DbError::AllocFailed)?;
-    if let DecodedNode::Internal(internal) = read_node(pager, node_pba, alloc)? {
-        for &child in internal.children.as_slice() {
-            collect_pages_recursive(pager, child, out, alloc)?;
+    if let DecodedNode::Internal(internal) = read_node(pager, node_pba, &mut path)? {
+        for (index, &child) in internal.children.as_slice().iter().enumerate() {
+            let child_path = path.child(internal.keys.as_slice(), index);
+            collect_pages_recursive(pager, child, out, child_path)?;
         }
     }
     Ok(())
@@ -834,8 +966,14 @@ fn write_internal_node<D: BlockDriver, A: Allocator + Copy>(
 fn read_node<D: BlockDriver, A: Allocator + Copy>(
     pager: &mut Pager<D, A>,
     expected_pba: u64,
-    alloc: A,
+    path: &mut Path<'_>,
 ) -> Result<DecodedNode<A>, DbError> {
+    // Even a binary tree on this single-bitmap volume needs fewer than
+    // 16 levels at full fanout. Bound recursion through malformed cycles.
+    if path.depth >= 32 {
+        return Err(DbError::CorruptPage { page: expected_pba, reason: "excessive B+Tree depth" });
+    }
+    let alloc = pager.allocator();
     let block = pager.read_page(expected_pba)?;
     let raw = block.as_bytes();
     if raw.get(0..4).unwrap_or(&[]) != BTREE_MAGIC {
@@ -867,6 +1005,12 @@ fn read_node<D: BlockDriver, A: Allocator + Copy>(
         });
     }
 
+    let txg = read_u64_le(raw, 16);
+    if txg == 0 || txg > path.max_txg || txg > pager.page_txg_limit(expected_pba) {
+        return Err(DbError::CorruptPage { page: expected_pba, reason: "invalid B+Tree generation" });
+    }
+    path.max_txg = txg;
+    path.depth += 1;
     let kind = raw[4];
     let entry_count = usize::from(read_u16_le(raw, 6));
     let mut cursor = NODE_HEADER_LEN;
@@ -874,6 +1018,10 @@ fn read_node<D: BlockDriver, A: Allocator + Copy>(
 
     match kind {
         KIND_LEAF => {
+            if entry_count > NODE_BODY_LEN / 4 {
+                return Err(DbError::CorruptPage { page: expected_pba, reason: "excess leaf entries" });
+            }
+            let mut previous: Option<&[u8]> = None;
             let mut entries = Vec::try_with_capacity_in(entry_count, alloc)?;
             for _ in 0..entry_count {
                 if cursor + 4 > body_end {
@@ -897,7 +1045,7 @@ fn read_node<D: BlockDriver, A: Allocator + Copy>(
                         reason: "leaf val length overflow",
                     });
                 };
-                if v_end > body_end {
+                if v_end > body_end || klen > MAX_KEY_BYTES || vlen > MAX_ROW_BYTES {
                     return Err(DbError::CorruptPage {
                         page: expected_pba,
                         reason: "leaf entry exceeds page body",
@@ -907,25 +1055,34 @@ fn read_node<D: BlockDriver, A: Allocator + Copy>(
                     page: expected_pba,
                     reason: "leaf key slice out of bounds",
                 })?;
+                if !path.contains(k_slice) || previous.is_some_and(|k| k >= k_slice) {
+                    return Err(DbError::CorruptPage { page: expected_pba, reason: "invalid leaf key order" });
+                }
+                previous = Some(k_slice);
                 let v_slice = raw.get(k_end..v_end).ok_or(DbError::CorruptPage {
                     page: expected_pba,
                     reason: "leaf value slice out of bounds",
                 })?;
                 entries
-                    .try_push((Vec::from_slice_in(k_slice, alloc), Vec::from_slice_in(v_slice, alloc)))
+                    .try_push((copy_bytes(k_slice, alloc)?, copy_bytes(v_slice, alloc)?))
                     .map_err(|_| DbError::AllocFailed)?;
                 cursor = v_end;
             }
             Ok(DecodedNode::Leaf(LeafNode { entries }))
         }
         KIND_INTERNAL => {
-            if cursor + 8 > body_end {
+            if entry_count > (NODE_BODY_LEN - 8) / 10 {
                 return Err(DbError::CorruptPage {
                     page: expected_pba,
-                    reason: "truncated internal leftmost child",
+                    reason: "excess internal separators",
                 });
             }
             let leftmost = read_u64_le(raw, cursor);
+            let mut previous: Option<&[u8]> = None;
+            let valid_children = 2..crate::pager::MAX_BITMAP_BLOCKS;
+            if !valid_children.contains(&leftmost) || leftmost == expected_pba {
+                return Err(DbError::CorruptPage { page: expected_pba, reason: "invalid leftmost child" });
+            }
             cursor += 8;
             let mut keys = Vec::try_with_capacity_in(entry_count, alloc)?;
             let mut children = Vec::try_with_capacity_in(entry_count + 1, alloc)?;
@@ -946,7 +1103,7 @@ fn read_node<D: BlockDriver, A: Allocator + Copy>(
                         reason: "internal key length overflow",
                     });
                 };
-                if k_end > body_end {
+                if k_end > body_end || klen > MAX_KEY_BYTES {
                     return Err(DbError::CorruptPage {
                         page: expected_pba,
                         reason: "internal key exceeds page body",
@@ -956,7 +1113,17 @@ fn read_node<D: BlockDriver, A: Allocator + Copy>(
                     page: expected_pba,
                     reason: "internal key slice out of bounds",
                 })?;
-                keys.try_push(Vec::from_slice_in(k_slice, alloc))
+                if !path.contains(k_slice) || previous.is_some_and(|k| k >= k_slice) {
+                    return Err(DbError::CorruptPage { page: expected_pba, reason: "invalid separator order" });
+                }
+                previous = Some(k_slice);
+                if !valid_children.contains(&child_pba)
+                    || child_pba == expected_pba
+                    || children.contains(&child_pba)
+                {
+                    return Err(DbError::CorruptPage { page: expected_pba, reason: "invalid internal child" });
+                }
+                keys.try_push(copy_bytes(k_slice, alloc)?)
                     .map_err(|_| DbError::AllocFailed)?;
                 children.try_push(child_pba).map_err(|_| DbError::AllocFailed)?;
                 cursor = k_end;

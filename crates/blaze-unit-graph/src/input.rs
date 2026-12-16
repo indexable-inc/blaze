@@ -56,11 +56,9 @@ pub enum Platform<'a> {
 
 impl<'a> Platform<'a> {
     pub fn parse(key: &str, alloc: Alloc<'a>) -> Platform<'a> {
-        let trimmed = key.trim();
-        // An unclosed `cfg(` stays a predicate, so its parse names the error.
-        match trimmed.strip_prefix("cfg(") {
-            Some(rest) => Platform::Cfg(String::from_str_in(rest.strip_suffix(')').unwrap_or(rest), alloc)),
-            None => Platform::Triple(String::from_str_in(trimmed, alloc)),
+        match blaze_manifest::rustflags::platform_predicate(key) {
+            Some(predicate) => Platform::Cfg(String::from_str_in(predicate, alloc)),
+            None => Platform::Triple(String::from_str_in(key.trim(), alloc)),
         }
     }
 }
@@ -180,9 +178,13 @@ impl<'a> Package<'a> {
         let own = |s: &str| String::from_str_in(s, alloc);
         let relative = |root: &str| {
             let dir = member.dir.as_str();
-            match dir.is_empty() {
-                true => own(root),
-                false => own(root.strip_prefix(dir).and_then(|r| r.strip_prefix('/')).unwrap_or(root)),
+            if dir.is_empty() {
+                return own(root);
+            }
+            match root.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) {
+                Some(local) => own(local),
+                // A shared target can be outside the package but inside the layout anchor.
+                None => blaze_manifest::layout::meta::relative_to(root, dir, alloc),
             }
         };
         let lib = member.lib.as_ref().map(|lib| Lib { crate_name: own(&lib.name), root: relative(&lib.root), proc_macro: lib.proc_macro });

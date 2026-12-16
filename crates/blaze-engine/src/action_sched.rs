@@ -316,7 +316,8 @@ impl ChaseLevDeque {
     #[blaze::max_complexity(O(1))]
     pub fn pop(&self) -> Option<ActionId> {
         // MEMORY ORDERING (Lê et al. 2013, Fig. 4 / pop):
-        // 1. Decrement `bottom` with `Relaxed` store (owner-exclusive writer).
+        // 1. A thief can acquire the decrement instead of the preceding push. Publish the
+        //    surviving slots here too: a plain store does not extend a release sequence.
         // 2. Mandatory `SeqCst` store-load fence (`dmb ish` on AArch64): prevents ARM64's weak
         //    memory model from hoisting `top.load` above `bottom.store`. Without this barrier,
         //    both owner `pop` and a concurrent thief `steal` can observe the sole remaining item.
@@ -324,7 +325,7 @@ impl ChaseLevDeque {
         //    arbitrates the unique winner, and `bottom` is unconditionally restored to `b + 1`
         //    (`== t + 1`) so the deque returns to the canonical empty state `top == bottom`.
         let b = self.bottom.value.load(Ordering::Relaxed).wrapping_sub(1);
-        self.bottom.value.store(b, Ordering::Relaxed);
+        self.bottom.value.store(b, Ordering::Release);
         atomic::fence(Ordering::SeqCst);
         let t = self.top.value.load(Ordering::Relaxed);
         if t <= b {
@@ -341,13 +342,13 @@ impl ChaseLevDeque {
                         Ordering::Relaxed,
                     )
                     .is_ok();
-                self.bottom.value.store(b.wrapping_add(1), Ordering::Relaxed);
+                self.bottom.value.store(b.wrapping_add(1), Ordering::Release);
                 if won { Some(ActionId(val)) } else { None }
             } else {
                 Some(ActionId(val))
             }
         } else {
-            self.bottom.value.store(b.wrapping_add(1), Ordering::Relaxed);
+            self.bottom.value.store(b.wrapping_add(1), Ordering::Release);
             None
         }
     }
@@ -359,7 +360,7 @@ impl ChaseLevDeque {
         // 1. `top.load(Acquire)` orders with previous successful CAS increments of `top`.
         // 2. Mandatory `SeqCst` fence (`dmb ish` on AArch64) before loading `bottom` prevents
         //    speculative reordering of `bottom` before `top`, pairing with `pop`'s `SeqCst` fence.
-        // 3. `bottom.load(Acquire)` synchronizes with owner's `bottom.store(Release)` in `push`,
+        // 3. `bottom.load(Acquire)` synchronizes with owner's `bottom.store(Release)` in push or pop,
         //    guaranteeing the slot write at `t & mask` happens-before step 4.
         // 4. Speculatively read `AtomicU32` slot BEFORE `top.compare_exchange(SeqCst, Relaxed)`:
         //    the `SeqCst` CAS has Release semantics so AArch64 cannot reorder the load past the
@@ -1392,6 +1393,18 @@ impl DropWith<Alloc<'_>> for SharedState {
     }
 }
 
+// A worker only exits normally after completion or cancellation. If host code unwinds
+// mid-action, peers must stop even though that action can never decrement remaining.
+struct WorkerExit<'a>(&'a SharedState);
+
+impl Drop for WorkerExit<'_> {
+    fn drop(&mut self) {
+        if self.0.remaining.value.load(Ordering::Acquire) != 0 {
+            self.0.aborted.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// Unified lock-free work-stealing scheduler executing any [`ActionGraph`].
 pub struct ActionScheduler;
 
@@ -1456,6 +1469,7 @@ impl ActionScheduler {
         let exec_ctx = ExecCtx { graph, executor, clock, state: &state, plant };
 
         scope.run_workers(slots.as_mut_slice(), |worker_id, slot| {
+            let _exit = WorkerExit(&state);
             let worker_alloc = shared.local();
             let mut rng = splitmix64(
                 cfg.seed
@@ -1852,9 +1866,7 @@ using alloc: Alloc<'_> {
     // Push remaining roots (`top_p..`) in descending weight order round-robin so FIFO top stays heavy.
     for (offset, &root) in roots.as_slice()[top_p..].iter().enumerate() {
         let target_w = offset % p;
-        if let Err(overflow) = deques[target_w].push(root)
-            && global.try_push(overflow).is_err()
-        {
+        if deques[target_w].push(root).or_else(|id| global.try_push(id)).is_err() {
             roots.drop_with(alloc);
             deques.drop_with_alloc_elems(alloc);
             global.drop_with(alloc);
@@ -1864,9 +1876,7 @@ using alloc: Alloc<'_> {
     }
     // Push top-`p` heaviest roots LAST onto each worker's LIFO end so each worker pops one first.
     for (w, &root) in roots.as_slice()[..top_p].iter().enumerate() {
-        if let Err(overflow) = deques[w].push(root)
-            && global.try_push(overflow).is_err()
-        {
+        if deques[w].push(root).or_else(|id| global.try_push(id)).is_err() {
             roots.drop_with(alloc);
             deques.drop_with_alloc_elems(alloc);
             global.drop_with(alloc);
@@ -1959,21 +1969,19 @@ fn claim_next_action(
     }
 
     // 3. Work-stealing from busy victims (power-of-two-choices heaviest-first + randomized scan).
-    if p > 1
-        && let Some(action) = try_steal_heaviest_first(
-            worker_id,
-            p,
-            rng,
-            state.deques.as_slice(),
-            nodes,
-            &mut slot.failed_steals,
-        )
-    {
-        slot.steals = slot.steals.saturating_add(1);
-        return Some(action);
+    if p <= 1 {
+        return None;
     }
-
-    None
+    let action = try_steal_heaviest_first(
+        worker_id,
+        p,
+        rng,
+        state.deques.as_slice(),
+        nodes,
+        &mut slot.failed_steals,
+    )?;
+    slot.steals = slot.steals.saturating_add(1);
+    Some(action)
 }
 
 fn try_steal_heaviest_first(
@@ -2035,12 +2043,9 @@ fn pick_other_worker(worker_id: usize, p: usize, rng: &mut u64) -> usize {
 }
 
 fn push_local_or_global(worker_id: usize, action: ActionId, state: &SharedState) -> Result<(), SchedError> {
-    if let Err(overflow) = state.deques[worker_id].push(action)
-        && state.global.try_push(overflow).is_err()
-    {
-        return Err(SchedError::TooManyNodes);
-    }
-    Ok(())
+    state.deques[worker_id].push(action)
+        .or_else(|id| state.global.try_push(id))
+        .map_err(|_| SchedError::TooManyNodes)
 }
 
 /// Read-only shared execution context passed by reference to each worker step.
@@ -2083,7 +2088,8 @@ where
 
     let payload_end = u32::try_from(slot.slab.payload_bytes.len())
         .map_err(|_| SchedError::PayloadOverflow { action })?;
-    let payload_len = payload_end.saturating_sub(payload_offset);
+    let payload_len = payload_end.checked_sub(payload_offset)
+        .ok_or(SchedError::PayloadOverflow { action })?;
 
     let entry = DeltaEntry {
         action,
@@ -2213,11 +2219,17 @@ using alloc: Alloc<'_> {
         total_work_ns = total_work_ns.saturating_add(slot.total_work_ns);
     }
 
+    // A host scope can catch a worker unwind. Never publish its partial result as success.
+    let remaining = state.remaining.value.load(Ordering::Acquire);
     state.drop_with(alloc);
 
     if let Some(err) = first_error {
         slots.drop_with_alloc_elems(alloc);
         return Err(err);
+    }
+    if remaining != 0 {
+        slots.drop_with_alloc_elems(alloc);
+        return Err(SchedError::Stalled { remaining, executed: actions_executed });
     }
 
     let mut slabs = match Vec::try_with_capacity(workers) {

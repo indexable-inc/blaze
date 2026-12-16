@@ -103,7 +103,7 @@ impl<'a> RustflagsConfig<'a> {
                         out.push(include_entry(file, entry, alloc)?);
                     }
                 }
-                _ => out.push(include_entry(file, include, alloc)?),
+                Kind::String | Kind::Table | Kind::Integer | Kind::Float | Kind::Bool | Kind::Datetime => out.push(include_entry(file, include, alloc)?),
             }
             Ok(out)
         })
@@ -275,6 +275,14 @@ pub fn choose<'a>(config: &RustflagsConfig<'_>, env: RustflagsEnv<'_>, triple: &
 
 type Has<'h> = &'h dyn Fn(&str, Option<&str>) -> bool;
 
+/// Extract a target table's cfg predicate, or return `None` for a triple.
+/// Keep an unclosed wrapper intact so the cfg parser rejects even `cfg(unix`.
+pub fn platform_predicate(key: &str) -> Option<&str> {
+    let key = key.trim();
+    let rest = key.strip_prefix("cfg")?.trim_start().strip_prefix('(')?;
+    Some(rest.strip_suffix(')').unwrap_or(key))
+}
+
 /// The first source of the four that is set, and its flags; `target_cfg` is `None` on cargo's
 /// first turn (the `cfg(..)` tables are not looked at).
 fn pick<'a>(config: &RustflagsConfig<'_>, env: RustflagsEnv<'_>, triple: &str, target_cfg: Option<Has<'_>>, alloc: Alloc<'a>) -> Result<(FlagsFrom, Vec<Text<'a>, Alloc<'a>>), RustflagsError<'a>> {
@@ -297,7 +305,7 @@ fn pick<'a>(config: &RustflagsConfig<'_>, env: RustflagsEnv<'_>, triple: &str, t
     if let Some(has) = target_cfg {
         for (key, value) in config.tables.iter() {
             let key = key.as_str();
-            let Some(predicate) = key.strip_prefix("cfg(").and_then(|rest| rest.strip_suffix(')')) else { continue };
+            let Some(predicate) = platform_predicate(key) else { continue };
             let held = blaze_cond::cfg::holds(predicate, |atom| has(atom.name, atom.value))
                 .map_err(|error| RustflagsError::Predicate { key: String::from_str_in(key, alloc), error })?;
             if held {
@@ -319,7 +327,6 @@ fn pick<'a>(config: &RustflagsConfig<'_>, env: RustflagsEnv<'_>, triple: &str, t
 
 /// The flags split into the ones blaze does not apply and the `--cfg` atoms (`--cfg X` or
 /// `--cfg=X`).
-#[allow(clippy::type_complexity, reason = "the two lists a split answers, named at `Chosen`")]
 fn split<'a>(from: FlagsFrom, flags: &[Text<'_>], alloc: Alloc<'a>) -> Result<(Vec<Text<'a>, Alloc<'a>>, Vec<(Text<'a>, Option<Text<'a>>), Alloc<'a>>), RustflagsError<'a>> {
     let mut other = Vec::new_in(alloc);
     let mut cfg = Vec::new_in(alloc);

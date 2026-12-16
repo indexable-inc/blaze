@@ -606,6 +606,8 @@ using alloc: Alloc<'_>
 
     let mut need_propagate = true;
     let mut qhead = 0usize;
+    // Variables below this cursor stay assigned until a backjump clears one.
+    let mut first_free = 0usize;
 
     loop {
         // 1. Unit propagation (BCP) with per-clause fuel metering.
@@ -747,6 +749,7 @@ using alloc: Alloc<'_>
                 if let Some(lit) = trail.pop() {
                     let v = lit.var();
                     vals.as_mut_slice()[v] = 0;
+                    first_free = first_free.min(v);
                     levels.as_mut_slice()[v] = 0;
                     reasons.as_mut_slice()[v] = NO_REASON;
                 }
@@ -777,21 +780,18 @@ using alloc: Alloc<'_>
 
         // 3. Deterministic decision: pick the lowest unassigned variable, defaulting to `false`
         //    so slices keep optional features minimal unless required by constraints/obligations.
-        let mut next_var: Option<usize> = None;
-        for v in 0..nvars {
-            if vals.as_slice()[v] == 0 {
-                next_var = Some(v);
-                break;
-            }
+        while first_free < nvars && vals.as_slice()[first_free] != 0 {
+            first_free += 1;
         }
-        let Some(var) = next_var else {
+        if first_free == nvars {
             // Complete model found!
             let mut model = LinearGuard::new(CapVec::<u8>::new(), move |v: CapVec<u8>| v.drop_with(alloc));
             for &val in vals.as_slice() {
                 model.try_push(u8::from(val > 0)).map_err(|_| CfgMatrixError::AllocFailed)?;
             }
             return Ok(SatOutcome::Sat(LinearGuard::dismiss(model)));
-        };
+        }
+        let var = first_free;
 
         if *fuel == 0 {
             return Err(CfgMatrixError::FuelExhausted);
@@ -974,7 +974,8 @@ using alloc: Alloc<'_>
 {
     let mut os_vars = LinearGuard::new(CapVec::<u32>::new(), move |v: CapVec<u32>| v.drop_with(alloc));
     let mut arch_vars = LinearGuard::new(CapVec::<u32>::new(), move |v: CapVec<u32>| v.drop_with(alloc));
-    let mut family_vars = LinearGuard::new(CapVec::<u32>::new(), move |v: CapVec<u32>| v.drop_with(alloc));
+    let mut unix_family = None;
+    let mut windows_family = None;
     let mut unix_var: Option<u32> = None;
     let mut windows_var: Option<u32> = None;
 
@@ -983,7 +984,8 @@ using alloc: Alloc<'_>
         match (spec.name, spec.value) {
             ("target_os", Some(_)) => os_vars.try_push(v).map_err(|_| CfgMatrixError::AllocFailed)?,
             ("target_arch", Some(_)) => arch_vars.try_push(v).map_err(|_| CfgMatrixError::AllocFailed)?,
-            ("target_family", Some(_)) => family_vars.try_push(v).map_err(|_| CfgMatrixError::AllocFailed)?,
+            ("target_family", Some("unix")) => unix_family = Some(v),
+            ("target_family", Some("windows")) => windows_family = Some(v),
             ("unix", None) => unix_var = Some(v),
             ("windows", None) => windows_var = Some(v),
             _ => {}
@@ -1001,6 +1003,16 @@ using alloc: Alloc<'_>
     if arch_vars.len() >= 2 {
         cnf.add_at_most_one(arch_vars.as_slice())?;
     }
+    // A family predicate can be the only spelling present. Use it as the
+    // representative in that case, so OS implications and exclusion still apply.
+    for (flag, family) in [(unix_var, unix_family), (windows_var, windows_family)] {
+        if let (Some(var), Some(fv)) = (flag, family) {
+            cnf.add_clause(&[Lit::neg(fv), Lit::pos(var)])?;
+            cnf.add_clause(&[Lit::neg(var), Lit::pos(fv)])?;
+        }
+    }
+    let unix_var = unix_var.or(unix_family);
+    let windows_var = windows_var.or(windows_family);
     if let (Some(u), Some(w)) = (unix_var, windows_var) {
         cnf.add_clause(&[Lit::neg(u), Lit::neg(w)])?;
     }
@@ -1025,25 +1037,7 @@ using alloc: Alloc<'_>
         }
     }
 
-    // Couple `target_family = "unix"` / `"windows"` with `unix` / `windows` flags.
-    for &fv in family_vars.as_slice() {
-        let Some(fam) = universe[idx(fv)].value else { continue };
-        let flag = if fam == "unix" { unix_var } else if fam == "windows" { windows_var } else { None };
-        if let Some(var) = flag {
-            cnf.add_clause(&[Lit::neg(fv), Lit::pos(var)])?;
-            cnf.add_clause(&[Lit::neg(var), Lit::pos(fv)])?;
-        }
-    }
-
     Ok(())
-}
-
-/// One reachability obligation to be covered by at least one slice in the final matrix.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct Obligation {
-    lit: Lit,
-    /// `Some(branch_idx)` for an explicit `constraints.branches` entry, `None` for an atom polarity.
-    branch: Option<u32>,
 }
 
 /// Plans the minimal covering set of reachable [`CfgSlice`]s for a crate's extracted `#[cfg(...)]`
@@ -1180,8 +1174,8 @@ using alloc: Alloc<'_>
         move |v: CapVec<UnreachableCfg>| v.drop_with_alloc_elems(alloc),
     );
     let mut obligations = LinearGuard::new(
-        CapVec::<Obligation>::new(),
-        move |v: CapVec<Obligation>| v.drop_with(alloc),
+        CapVec::<Lit>::new(),
+        move |v: CapVec<Lit>| v.drop_with(alloc),
     );
 
     for (branch_index, &expr) in constraints.branches.iter().enumerate() {
@@ -1190,8 +1184,6 @@ using alloc: Alloc<'_>
         let arena = Arena::of_frame(&erased);
         let ops = parse_cfg_ops(arena, branch_index, expr)?;
         let tval = encode_cfg_expr(ops, universe.as_slice(), &mut cnf)?;
-        branch_vals.try_push(tval).map_err(|_| CfgMatrixError::AllocFailed)?;
-
         let branch_u32 = u32::try_from(branch_index).map_err(|_| CfgMatrixError::AllocFailed)?;
         let reachable = match tval {
             TseitinVal::Const(true) => true,
@@ -1204,6 +1196,10 @@ using alloc: Alloc<'_>
                 SatOutcome::Unsat => false,
             },
         };
+        // The default model predates Tseitin variables. Never evaluate a
+        // proven-dead negated auxiliary as though its missing value were false.
+        let proven = if reachable { tval } else { TseitinVal::Const(false) };
+        branch_vals.try_push(proven).map_err(|_| CfgMatrixError::AllocFailed)?;
         if !reachable {
             let owned_expr = CapString::try_from_str(expr).map_err(|_| CfgMatrixError::AllocFailed)?;
             let dead = UnreachableCfg { branch_index: branch_u32, expr: owned_expr };
@@ -1212,9 +1208,7 @@ using alloc: Alloc<'_>
                 return Err(CfgMatrixError::AllocFailed);
             }
         } else if let TseitinVal::Lit(lit) = tval {
-            obligations
-                .try_push(Obligation { lit, branch: Some(branch_u32) })
-                .map_err(|_| CfgMatrixError::AllocFailed)?;
+            obligations.try_push(lit).map_err(|_| CfgMatrixError::AllocFailed)?;
         }
     }
 
@@ -1244,11 +1238,8 @@ using alloc: Alloc<'_>
         for lit in [Lit::pos(v), Lit::neg(v)] {
             if let SatOutcome::Sat(m) = solve_cnf(&cnf, &[lit], &mut fuel)? {
                 m.drop_with(alloc);
-                if !obligations.as_slice().iter().any(|o| o.lit == lit && o.branch.is_none()) {
-                    obligations
-                        .try_push(Obligation { lit, branch: None })
-                        .map_err(|_| CfgMatrixError::AllocFailed)?;
-                }
+                // Input atoms were deduplicated above. Each polarity occurs once.
+                obligations.try_push(lit).map_err(|_| CfgMatrixError::AllocFailed)?;
             }
         }
     }
@@ -1256,7 +1247,7 @@ using alloc: Alloc<'_>
     // 5. Greedy SAT-guided maximal cube packing: pack as many compatible uncovered obligations
     //    as possible into each reachable slice!
     let ob_count = obligations.len();
-    let mut covered = LinearGuard::new(CapVec::<u8>::new(), move |v: CapVec<u8>| v.drop_with(alloc));
+    let mut covered = LinearGuard::new(CapVec::<usize>::new(), move |v: CapVec<usize>| v.drop_with(alloc));
     for _ in 0..ob_count {
         covered.try_push(0).map_err(|_| CfgMatrixError::AllocFailed)?;
     }
@@ -1289,7 +1280,7 @@ using alloc: Alloc<'_>
             }
             fuel -= 1;
             cube.clear();
-            let seed_lit = obligations.as_slice()[seed_idx].lit;
+            let seed_lit = obligations.as_slice()[seed_idx];
             cube.try_push(seed_lit).map_err(|_| CfgMatrixError::AllocFailed)?;
 
             // Start with a valid model for `seed_lit`.
@@ -1307,7 +1298,7 @@ using alloc: Alloc<'_>
                     return Err(CfgMatrixError::FuelExhausted);
                 }
                 fuel -= 1;
-                let cand_lit = obligations.as_slice()[cand_idx].lit;
+                let cand_lit = obligations.as_slice()[cand_idx];
                 if cube.as_slice().contains(&cand_lit) {
                     continue;
                 }
@@ -1332,9 +1323,9 @@ using alloc: Alloc<'_>
             }
 
             // Mark every obligation satisfied by `best_model` as covered.
-            for (oi, ob) in obligations.as_slice().iter().enumerate() {
-                if model_satisfies_lit(best_model.as_slice(), ob.lit) {
-                    covered.as_mut_slice()[oi] = 1;
+            for (oi, &lit) in obligations.as_slice().iter().enumerate() {
+                if model_satisfies_lit(best_model.as_slice(), lit) {
+                    covered.as_mut_slice()[oi] += 1;
                 }
             }
 
@@ -1358,23 +1349,19 @@ using alloc: Alloc<'_>
                 return Err(CfgMatrixError::FuelExhausted);
             }
             fuel -= 1;
-            let mut redundant = true;
-            for ob in obligations.as_slice() {
-                if !model_satisfies_lit(raw_models.as_slice()[candidate].as_slice(), ob.lit) {
-                    continue;
-                }
-                let covered_elsewhere = (0..raw_models.len()).any(|other| {
-                    other != candidate
-                        && keep.as_slice()[other] != 0
-                        && model_satisfies_lit(raw_models.as_slice()[other].as_slice(), ob.lit)
-                });
-                if !covered_elsewhere {
-                    redundant = false;
-                    break;
-                }
-            }
-            if redundant {
+            // Count only retained witnesses, avoiding a scan of all other
+            // models for every obligation and candidate.
+            let model = raw_models.as_slice()[candidate].as_slice();
+            let required = obligations.as_slice().iter().enumerate().any(|(oi, &lit)| {
+                covered.as_slice()[oi] == 1 && model_satisfies_lit(model, lit)
+            });
+            if !required {
                 keep.as_mut_slice()[candidate] = 0;
+                for (oi, &lit) in obligations.as_slice().iter().enumerate() {
+                    if model_satisfies_lit(model, lit) {
+                        covered.as_mut_slice()[oi] -= 1;
+                    }
+                }
             }
         }
     }
@@ -1606,6 +1593,19 @@ mod tests {
             assert!(!plan.covers_branch(1));
             assert!(plan.covers_branch(2));
             assert!(plan.covers_branch(3));
+
+            // No bare flags, no requested atom polarities and no reachable
+            // literal obligations. The default slice must cover only all().
+            let branches = [
+                r#"all(target_os = "linux", target_family = "windows")"#,
+                r#"all(target_family = "unix", target_family = "windows")"#,
+                "not(any(a, not(a)))",
+                "all()",
+            ];
+            let constraints = CfgConstraints { branches: &branches, ..CfgConstraints::EMPTY };
+            let plan = LinearGuard::new(plan_cfg_matrix(&[], &constraints, 100_000).expect("default slice"), move |p: CfgMatrixPlan| p.drop_with(alloc));
+            assert_eq!(plan.unreachable_cfgs.len(), 3);
+            assert_eq!(plan.slices.as_slice()[0].covered_branches.as_slice(), &[3]);
         }
     }
 

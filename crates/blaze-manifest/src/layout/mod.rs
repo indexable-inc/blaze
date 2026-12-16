@@ -580,7 +580,12 @@ impl<'a> Layout<'a> {
     /// Everything the answers so far decide: the layout, or every request the reader can see
     /// it needs.
     pub fn pass(&self) -> Result<Pass<'a>, LayoutError<'a>> {
-        let mut p = Passing { layout: self, needs: Vec::new_in(self.alloc) };
+        let mut p = Passing {
+            layout: self,
+            needs: Vec::new_in(self.alloc),
+            pending_manifests: BTreeMap::new_in(self.alloc),
+            pending_listings: BTreeMap::new_in(self.alloc),
+        };
         let units = p.run()?;
         match (units, p.needs.is_empty()) {
             (Some(units), true) => Ok(Pass::Done(units)),
@@ -600,6 +605,8 @@ enum Look<'l, 'a> {
 struct Passing<'l, 'a> {
     layout: &'l Layout<'a>,
     needs: Vec<Need<'a>, Alloc<'a>>,
+    pending_manifests: BTreeMap<Text<'a>, (), Alloc<'a>>,
+    pending_listings: BTreeMap<Text<'a>, (), Alloc<'a>>,
 }
 
 /// Whether a package read into a [`Member`] is a workspace member or a non-member path package.
@@ -629,8 +636,8 @@ impl<'l, 'a> Passing<'l, 'a> {
                 Answer::Read(raw) => Look::Read(ManifestId(id), raw),
             },
             None => {
-                let already = self.needs.iter().any(|need| matches!(need, Need::Manifest(path) if path.as_str() == manifest));
-                if !already {
+                if !self.pending_manifests.contains_key(manifest) {
+                    self.pending_manifests.insert(String::from_str_in(manifest, layout.alloc), ());
                     self.needs.push(Need::Manifest(String::from_str_in(manifest, self.alloc())));
                 }
                 Look::Pending
@@ -645,8 +652,8 @@ impl<'l, 'a> Passing<'l, 'a> {
         match layout.listings.get(dir) {
             Some(entries) => Some(entries.as_ref().map(|it| it.as_slice())),
             None => {
-                let already = self.needs.iter().any(|need| matches!(need, Need::Listing(path) if path.as_str() == dir));
-                if !already {
+                if !self.pending_listings.contains_key(dir) {
+                    self.pending_listings.insert(String::from_str_in(dir, layout.alloc), ());
                     self.needs.push(Need::Listing(String::from_str_in(dir, self.alloc())));
                 }
                 None
@@ -735,7 +742,7 @@ impl<'l, 'a> Passing<'l, 'a> {
                         // cargo's `find_path_deps`: `exclude` leaves out a glob's match as well
                         // as a path dependency; a path dependency outside the root's directory
                         // is not a member.
-                        if (is_path_dep && !within(&dir, &root_dir)) || excluded(ws, &root_dir, &dir) {
+                        if (is_path_dep && !within(&dir, &root_dir)) || ws.excluded(&dir) {
                             continue;
                         }
                         let manifest = self.manifest_of(&dir);
@@ -755,6 +762,14 @@ impl<'l, 'a> Passing<'l, 'a> {
                             }
                             return Err(LayoutError::NotAPackage { manifest });
                         };
+                        if id != root_id && raw.workspace.is_some() {
+                            return Err(LayoutError::Expected { at: package.span, key: "workspace", kind: "absent in a non-root member" });
+                        }
+                        if let Some((rel, at)) = &package.workspace {
+                            if self.rooted(&dir, rel, *at)? != root_dir {
+                                return Err(LayoutError::Expected { at: *at, key: "package.workspace", kind: "the root of the containing workspace" });
+                            }
+                        }
                         for dep in package.dependencies.iter().rev() {
                             if let Some((path, _)) = dep_path(dep, Some(ws), &root_dir, &dir, alloc)? {
                                 visit.push((path, true));
@@ -771,11 +786,14 @@ impl<'l, 'a> Passing<'l, 'a> {
                 }
             }
         }
-        // Names are one per member.
+        // Preserve discovery order for member IDs and duplicate diagnostics.
+        let mut names = BTreeMap::new_in(alloc);
+        let mut member_ids = BTreeMap::new_in(alloc);
         for (i, member) in members.iter().enumerate() {
-            if let Some(first) = members[..i].iter().find(|other| other.package.name == member.package.name) {
-                return Err(LayoutError::DuplicateName { first: first.package.span, second: member.package.span });
+            if let Some(first) = names.insert(member.package.name.as_str(), member.package.span) {
+                return Err(LayoutError::DuplicateName { first, second: member.package.span });
             }
+            member_ids.insert(member.dir.as_str(), i);
         }
         let root_raw = match &self.layout.manifests[root_id.0 as usize].1 {
             Answer::Read(raw) => Some(raw),
@@ -832,9 +850,7 @@ impl<'l, 'a> Passing<'l, 'a> {
                 let dir = dir.clone_in(alloc);
                 let optional = *optional;
                 at += 1;
-                if let Some(&was_required) = seen_paths.get(dir.as_str())
-                    && (was_required || optional)
-                {
+                if seen_paths.get(dir.as_str()).is_some_and(|&was_required| was_required || optional) {
                     continue;
                 }
                 let manifest = self.manifest_of(&dir);
@@ -867,10 +883,10 @@ impl<'l, 'a> Passing<'l, 'a> {
                 seen_paths.insert(dir.clone_in(alloc), true);
                 let child_optional = optional || patch_sources.contains_key(dir.as_str());
                 for dep in package.dependencies.iter().filter(|dep| dep.kind != DepKind::Dev) {
-                    if let Some((dep_dir, _)) = dep_path(dep, pkg_ws, &pkg_root_dir, &dir, alloc)?
-                        && !seen_paths.get(dep_dir.as_str()).is_some_and(|&was_req| was_req || child_optional)
-                    {
-                        visit.push((dep_dir, child_optional));
+                    if let Some((dep_dir, _)) = dep_path(dep, pkg_ws, &pkg_root_dir, &dir, alloc)? {
+                        if !seen_paths.get(dep_dir.as_str()).is_some_and(|&was_req| was_req || child_optional) {
+                            visit.push((dep_dir, child_optional));
+                        }
                     }
                 }
                 path_found.push((Found { dir, id, package }, pkg_ws, pkg_root_dir));
@@ -878,7 +894,7 @@ impl<'l, 'a> Passing<'l, 'a> {
         }
         let mut out = Vec::with_capacity_in(members.len(), alloc);
         for found in members.iter() {
-            match self.member(found, &members, root_ws, &root_dir, MemberRole::Workspace)? {
+            match self.member(found, &member_ids, root_ws, &root_dir, MemberRole::Workspace)? {
                 Some(mut member) => {
                     if let Some(sources) = patch_sources.get(member.dir.as_str()) {
                         for src in sources.iter() {
@@ -892,7 +908,7 @@ impl<'l, 'a> Passing<'l, 'a> {
         }
         let mut path_packages = Vec::with_capacity_in(path_found.len(), alloc);
         for (found, pkg_ws, pkg_root_dir) in path_found.iter() {
-            match self.member(found, &members, *pkg_ws, pkg_root_dir, MemberRole::PathPackage)? {
+            match self.member(found, &member_ids, *pkg_ws, pkg_root_dir, MemberRole::PathPackage)? {
                 Some(mut pkg) => {
                     if let Some(sources) = patch_sources.get(pkg.dir.as_str()) {
                         for src in sources.iter() {
@@ -927,7 +943,6 @@ impl<'l, 'a> Passing<'l, 'a> {
 
     /// The root: its directory, manifest and `[workspace]` (`None` for a start in no
     /// workspace); `Ok(None)` while an answer is still to come.
-    #[allow(clippy::type_complexity)]
     fn root(
         &mut self,
         start: &Text<'a>,
@@ -938,9 +953,7 @@ impl<'l, 'a> Passing<'l, 'a> {
         if let Some(ws) = &start_raw.workspace {
             return Ok(Some((start.clone_in(alloc), start_id, Some(ws))));
         }
-        if let Some(package) = &start_raw.package
-            && let Some((rel, span)) = &package.workspace
-        {
+        if let Some((rel, span)) = start_raw.package.as_ref().and_then(|package| package.workspace.as_ref()) {
             let Some(dir) = join(start, rel, alloc) else { return Err(LayoutError::OutsideAnchor { at: *span }) };
             let manifest = self.manifest_of(&dir);
             return match self.look(&manifest) {
@@ -955,20 +968,18 @@ impl<'l, 'a> Passing<'l, 'a> {
         // Every directory above, nearest first, asked at once.
         let mut found = None;
         let mut waiting = false;
-        let mut dir = start.clone_in(alloc);
-        while let Some(up) = parent(&dir, alloc) {
+        let mut dir = start.as_str();
+        while let Some(up) = parent(dir) {
             dir = up;
-            let manifest = self.manifest_of(&dir);
+            let manifest = self.manifest_of(dir);
             match self.look(&manifest) {
                 Look::Pending => waiting = true,
                 Look::Missing => {}
                 Look::Read(id, raw) => {
-                    if found.is_none()
-                        && !waiting
-                        && let Some(ws) = &raw.workspace
-                        && !excluded(ws, &dir, start)
-                    {
-                        found = Some((dir.clone_in(alloc), id, Some(ws)));
+                    if found.is_none() && !waiting {
+                        if let Some(ws) = raw.workspace.as_ref().filter(|ws| !ws.excluded(start)) {
+                            found = Some((String::from_str_in(dir, alloc), id, Some(ws)));
+                        }
                     }
                 }
             }
@@ -984,6 +995,9 @@ impl<'l, 'a> Passing<'l, 'a> {
     /// listing is still to come.
     fn expand(&mut self, root: &str, glob: &str, span: Span, out: &mut Vec<Text<'a>, Alloc<'a>>) -> Result<bool, LayoutError<'a>> {
         let alloc = self.alloc();
+        if glob.starts_with('/') {
+            return Err(LayoutError::OutsideAnchor { at: span });
+        }
         let pattern = match blaze_glob::Pattern::new_in(glob, alloc) {
             Ok(pattern) => pattern,
             Err(error) => return Err(LayoutError::Pattern { at: span, error }),
@@ -1011,6 +1025,21 @@ impl<'l, 'a> Passing<'l, 'a> {
         };
         for part in parts.iter() {
             let mut next = Vec::new_in(alloc);
+            if *part == ".." {
+                // Siblings collapse to one parent. Re-expanding it once per child
+                // multiplies the frontier at every repeated `*/..`.
+                {
+                    let mut parents = BTreeMap::new_in(alloc);
+                    for dir in dirs.iter() {
+                        let Some(up) = parent(dir) else { return Err(LayoutError::OutsideAnchor { at: span }) };
+                        if parents.insert(up, ()).is_none() {
+                            next.push(String::from_str_in(up, alloc));
+                        }
+                    }
+                }
+                dirs = next;
+                continue;
+            }
             if *part == "**" {
                 return Err(LayoutError::RecursiveGlob { at: span });
             }
@@ -1057,7 +1086,7 @@ impl<'l, 'a> Passing<'l, 'a> {
     fn member(
         &mut self,
         found: &Found<'l, 'a>,
-        members: &[Found<'l, 'a>],
+        member_ids: &BTreeMap<&str, usize, Alloc<'a>>,
         ws: Option<&'l RawWorkspace<'a>>,
         root_dir: &str,
         role: MemberRole,
@@ -1079,6 +1108,11 @@ impl<'l, 'a> Passing<'l, 'a> {
             }
         }
         // Check declarations after inheritance and `.bl` inference, before resolving targets.
+        if edition.syntax >= edition::Edition::Edition2024 {
+            if let Some(at) = package.underscored_table {
+                return Err(LayoutError::Underscored { at });
+            }
+        }
         let forbids_scripts = edition.forbids_scripts_and_proc_macros();
         if forbids_scripts {
             let explicit = match &package.build {
@@ -1089,9 +1123,7 @@ impl<'l, 'a> Passing<'l, 'a> {
             if let Some((root, at)) = explicit {
                 return Err(LayoutError::BlazeEditionBuildScript { package: package.name.clone_in(alloc), root, at });
             }
-            if let Some(lib) = &package.lib
-                && (lib.proc_macro || lib.shadowed_proc_macro)
-            {
+            if let Some(lib) = package.lib.as_ref().filter(|lib| lib.proc_macro || lib.shadowed_proc_macro) {
                 return Err(LayoutError::BlazeEditionProcMacro { package: package.name.clone_in(alloc), at: lib.span });
             }
         }
@@ -1129,8 +1161,10 @@ impl<'l, 'a> Passing<'l, 'a> {
                 },
             },
         };
-        if forbids_scripts && let Some(build) = build {
-            return Err(LayoutError::BlazeEditionBuildScript { package: package.name.clone_in(alloc), root: build.root, at: build.span });
+        if forbids_scripts {
+            if let Some(build) = build {
+                return Err(LayoutError::BlazeEditionBuildScript { package: package.name.clone_in(alloc), root: build.root, at: build.span });
+            }
         }
         let version = match &package.version {
             RawVersion::Absent => None,
@@ -1178,7 +1212,7 @@ impl<'l, 'a> Passing<'l, 'a> {
             if role == MemberRole::PathPackage && dep.kind == DepKind::Dev {
                 continue;
             }
-            dependencies.push(self.dependency(dep, ws, root_dir, &found.dir, members)?);
+            dependencies.push(self.dependency(dep, ws, root_dir, &found.dir, member_ids)?);
         }
         // cargo's implicit features: an optional dependency no feature names as `dep:<name>`
         // is a feature of its own name that turns it on, placed on the dependency's line (the
@@ -1186,20 +1220,25 @@ impl<'l, 'a> Passing<'l, 'a> {
         // proposed 2024 removal did not ship, and tempo (edition 2024) asks for one
         // (`tempo-dkg-onchain-artifacts`'s `commonware-consensus`).
         let mut features = Vec::with_capacity_in(package.features.len(), alloc);
-        for feature in package.features.iter() {
-            features.push(feature.clone_in(alloc));
-        }
-        for dep in dependencies.iter().filter(|dep| dep.optional) {
-            let named = package.features.iter().any(|feature| {
-                feature.enables.iter().any(|enables| enables.strip_prefix("dep:") == Some(dep.name.as_str()))
-            });
-            let taken = features.iter().any(|feature| feature.name == dep.name);
-            if !named && !taken {
-                let mut enables = Vec::with_capacity_in(1, alloc);
-                let mut turn_on = String::from_str_in("dep:", alloc);
-                turn_on.push_str(&dep.name);
-                enables.push(turn_on);
-                features.push(Feature { name: dep.name.clone_in(alloc), enables, span: dep.span });
+        {
+            let mut taken = BTreeMap::new_in(alloc);
+            for feature in package.features.iter() {
+                taken.insert(feature.name.as_str(), ());
+                for value in feature.enables.iter() {
+                    if let Some(name) = value.strip_prefix("dep:") {
+                        taken.insert(name, ());
+                    }
+                }
+                features.push(feature.clone_in(alloc));
+            }
+            for dep in dependencies.iter().filter(|dep| dep.optional) {
+                if taken.insert(dep.name.as_str(), ()).is_none() {
+                    let mut enables = Vec::with_capacity_in(1, alloc);
+                    let mut turn_on = String::from_str_in("dep:", alloc);
+                    turn_on.push_str(&dep.name);
+                    enables.push(turn_on);
+                    features.push(Feature { name: dep.name.clone_in(alloc), enables, span: dep.span });
+                }
             }
         }
         Ok(Some(Member {
@@ -1312,7 +1351,6 @@ impl<'l, 'a> Passing<'l, 'a> {
     }
 
     /// The library and the binaries; `None` while a listing is still to come.
-    #[allow(clippy::type_complexity)]
     fn targets(
         &mut self,
         found: &Found<'l, 'a>,
@@ -1543,14 +1581,14 @@ impl<'l, 'a> Passing<'l, 'a> {
         ws: Option<&'l RawWorkspace<'a>>,
         root_dir: &str,
         dir: &str,
-        members: &[Found<'l, 'a>],
+        member_ids: &BTreeMap<&str, usize, Alloc<'a>>,
     ) -> Result<Dependency<'a>, LayoutError<'a>> {
         let alloc = self.alloc();
         // An inherited one takes the root's entry, with this one's features added and its
         // `optional`.
         let (from, base) = match dep.workspace {
             false => (dep, dir),
-            true => match ws.and_then(|ws| ws.dependencies.iter().find(|it| it.key == dep.key)) {
+            true => match ws.and_then(|ws| ws.dependency(dep.key.as_str())) {
                 Some(entry) => (entry, root_dir),
                 None => return Err(LayoutError::NotInherited { at: dep.span, key: "dependencies" }),
             },
@@ -1558,8 +1596,8 @@ impl<'l, 'a> Passing<'l, 'a> {
         let source = match (&from.path, &from.git) {
             (Some(path), _) => {
                 match join(base, path, alloc) {
-                    Some(joined) => match members.iter().position(|member| member.dir == joined) {
-                        Some(index) => Source::Member(index),
+                    Some(joined) => match member_ids.get(joined.as_str()) {
+                        Some(&index) => Source::Member(index),
                         None => Source::Path(joined),
                     },
                     None => Source::Outside(path.clone_in(alloc)),
@@ -1581,6 +1619,9 @@ impl<'l, 'a> Passing<'l, 'a> {
             Some(package) => package.clone_in(alloc),
             None => dep.key.clone_in(alloc),
         };
+        if dep.workspace && dep.package.as_ref().is_some_and(|name| name != &package) {
+            return Err(LayoutError::Expected { at: dep.span, key: "package", kind: "the package named by the workspace dependency" });
+        }
         let default_features = match dep.workspace {
             true => dep.default_features.or(from.default_features).unwrap_or(true),
             false => dep.default_features.unwrap_or(true),
@@ -1648,7 +1689,7 @@ fn dep_path<'a>(
 ) -> Result<Option<(Text<'a>, Span)>, LayoutError<'a>> {
     let (path, base) = match dep.workspace {
         false => (dep.path.as_ref(), dir),
-        true => match ws.and_then(|ws| ws.dependencies.iter().find(|it| it.key == dep.key)) {
+        true => match ws.and_then(|ws| ws.dependency(dep.key.as_str())) {
             Some(entry) => (entry.path.as_ref(), root_dir),
             None => return Err(LayoutError::NotInherited { at: dep.span, key: "dependencies" }),
         },
@@ -1715,56 +1756,14 @@ fn join<'a>(dir: &str, rel: &str, alloc: Alloc<'a>) -> Option<Text<'a>> {
 }
 
 /// The directory above `dir`; `None` for the anchor.
-fn parent<'a>(dir: &str, alloc: Alloc<'a>) -> Option<Text<'a>> {
+fn parent(dir: &str) -> Option<&str> {
     if dir.is_empty() {
         return None;
     }
-    Some(String::from_str_in(&dir[..dir.rfind('/').unwrap_or(0)], alloc))
+    Some(&dir[..dir.rfind('/').unwrap_or(0)])
 }
 
 /// Whether `path` is `dir` or under it.
 fn within(path: &str, dir: &str) -> bool {
     dir.is_empty() || path == dir || (path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/'))
-}
-
-/// cargo's `is_excluded`: under an `exclude` entry and under no `members` entry (each read as a
-/// path, not a glob), both relative to the root `root`.
-fn excluded(ws: &RawWorkspace<'_>, root: &str, dir: &str) -> bool {
-    let under = |entry: &str| under_entry(root, entry, dir);
-    let excluded = ws.exclude.iter().any(|entry| under(entry));
-    let member = ws.members.as_ref().is_some_and(|members| members.iter().any(|(entry, _)| under(entry)));
-    excluded && !member
-}
-
-/// Whether `dir` is under `root/entry`, comparing components, without allocating.
-fn under_entry(root: &str, entry: &str, dir: &str) -> bool {
-    // Walk `root/entry` component by component against `dir`'s, `.` skipped and `..` popping;
-    // an entry that leaves the anchor covers nothing.
-    let mut want: [&str; 64] = [""; 64];
-    let mut len = 0usize;
-    for part in root.split('/').chain(entry.split('/')) {
-        match part {
-            "" | "." => {}
-            ".." => {
-                if len == 0 {
-                    return false;
-                }
-                len -= 1;
-            }
-            part => {
-                if len == want.len() {
-                    return false;
-                }
-                want[len] = part;
-                len += 1;
-            }
-        }
-    }
-    let mut parts = dir.split('/').filter(|p| !p.is_empty());
-    for expected in &want[..len] {
-        if parts.next() != Some(*expected) {
-            return false;
-        }
-    }
-    true
 }

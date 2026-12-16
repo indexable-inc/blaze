@@ -180,13 +180,29 @@ impl<'a> Lock<'a> {
         };
         Document::with_parsed(text, Limits::CARGO, alloc, |doc| {
             let root = doc.root();
-            let format = LockFormat(root.get("version").and_then(|it| it.as_integer()).and_then(|it| u32::try_from(it).ok()));
+            let format = match root.get("version") {
+                None => LockFormat(None),
+                Some(item) => match item.as_integer().map(u32::try_from) {
+                    Some(Ok(v @ 1..=4)) => LockFormat(Some(v)),
+                    Some(Ok(_)) | Some(Err(_)) | None => return Err(bad(item.line_col().0, "", "expected lock version 1 through 4", "", alloc)),
+                },
+            };
             let listed = root.get("package");
             let count = listed.map_or(0, |it| it.len());
             if count > MOST_PACKAGES {
                 return Err(LockRefused::TooMany { packages: count });
             }
             let text_in = |s: &str| String::from_str_in(s, alloc);
+            // Consumers use a checksum in place of hashing path files or pinning a git commit.
+            let checksum_for = |source: &LockSource<'_>, sum: &str, line: usize, name: &str| {
+                if !matches!(source, LockSource::Registry { .. }) {
+                    return Err(bad(line, name, "has a checksum on a non-registry package", sum, alloc));
+                }
+                if sum.len() != 64 || !sum.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                    return Err(bad(line, name, "has an invalid SHA-256 checksum", sum, alloc));
+                }
+                Ok(Checksum::Sha256(text_in(sum)))
+            };
             let mut packages: Vec<LockPackage<'a>, Alloc<'a>> = Vec::with_capacity_in(count, alloc);
             // Each package's dependency entries, as written, read once the packages are all known.
             let mut wanted: Vec<Vec<&str, Alloc<'a>>, Alloc<'a>> = Vec::with_capacity_in(count, alloc);
@@ -209,10 +225,17 @@ impl<'a> Lock<'a> {
                         Ok(version) => version,
                         Err(_) => return Err(bad(line, name, "has a version that is not semver", version, alloc)),
                     };
-                    let source_text = field("source").unwrap_or("");
+                    let source_text = match table.get("source") {
+                        None => "",
+                        Some(item) => item.as_str().filter(|s| !s.is_empty())
+                            .ok_or_else(|| bad(line, name, "expected a nonempty source string", "", alloc))?,
+                    };
                     let source = source_of(source_text, alloc).ok_or_else(|| bad(line, name, "has a source that is no registry, sparse or git source", source_text, alloc))?;
-                    let checksum = match field("checksum") {
-                        Some(sum) => Checksum::Sha256(text_in(sum)),
+                    let checksum = match table.get("checksum") {
+                        Some(item) => {
+                            let sum = item.as_str().ok_or_else(|| bad(line, name, "expected a checksum string", "", alloc))?;
+                            checksum_for(&source, sum, line, name)?
+                        }
                         None => Checksum::Absent,
                     };
                     let mut deps = Vec::new_in(alloc);
@@ -243,7 +266,20 @@ impl<'a> Lock<'a> {
             for at in 0..packages.len() {
                 by_name.push(LockId(narrow(at)));
             }
-            by_name.sort_by(|a, b| packages[a.index()].name.as_str().cmp(packages[b.index()].name.as_str()));
+            // Detect duplicate identities even when no dependency names them. Restore file
+            // order within each name before exposing the index through named().
+            let identity = |id: LockId| {
+                let p = &packages[id.index()];
+                (p.name.as_str(), &p.version, p.source_text.as_str())
+            };
+            by_name.sort_unstable_by(|a, b| identity(*a).cmp(&identity(*b)).then(a.cmp(b)));
+            for pair in by_name.windows(2) {
+                if identity(pair[0]) == identity(pair[1]) {
+                    let p = &packages[pair[1].index()];
+                    return Err(bad(p.line as usize, p.name.as_str(), "repeats a package with the same version and source", p.source_text.as_str(), alloc));
+                }
+            }
+            by_name.sort_unstable_by(|a, b| packages[a.index()].name.as_str().cmp(packages[b.index()].name.as_str()).then(a.cmp(b)));
             let mut lock = Lock { format, packages, by_name };
             // Legacy checksums may fill a missing value only for a unique package.
             if let Some(metadata) = root.get("metadata") {
@@ -254,7 +290,7 @@ impl<'a> Lock<'a> {
                         Some(v) if v >= 3 => return Err(bad(line, rest, "has a `[metadata]` checksum entry in a v3+ lock", rest, alloc)),
                         Some(_) | None => {}
                     }
-                    let Some(sum) = entry.as_str() else { continue };
+                    let Some(sum) = entry.as_str() else { return Err(bad(line, rest, "expected a checksum string", "", alloc)) };
                     if sum == "<none>" {
                         continue;
                     }
@@ -270,7 +306,7 @@ impl<'a> Lock<'a> {
                                     let why = "has a `[metadata]` checksum that overrides an existing checksum";
                                     return Err(bad(line, package.name.as_str(), why, rest, alloc));
                                 }
-                                Checksum::Absent => package.checksum = Checksum::Sha256(text_in(sum)),
+                                Checksum::Absent => package.checksum = checksum_for(&package.source, sum, line, package.name.as_str())?,
                             }
                         }
                     }
@@ -316,7 +352,7 @@ impl<'a> Lock<'a> {
     }
 
     fn select_entry(&self, entry: &str) -> EntryMatch {
-        let (name, version, source) = split_entry(entry);
+        let Some((name, version, source)) = split_entry(entry) else { return EntryMatch::None };
         let mut hits = self.named(name).filter(|id| {
             let package = &self.packages[id.index()];
             version.is_none_or(|v| version_is(&package.version, v)) && source.is_none_or(|s| source_is(&package.source_text, s))
@@ -358,12 +394,21 @@ fn narrow(n: usize) -> u32 {
 }
 
 /// `NAME [VERSION [(SOURCE)]]` taken apart.
-fn split_entry(entry: &str) -> (&str, Option<&str>, Option<&str>) {
+fn split_entry(entry: &str) -> Option<(&str, Option<&str>, Option<&str>)> {
     let mut parts = entry.splitn(3, ' ');
     let name = parts.next().unwrap_or("");
     let version = parts.next();
-    let source = parts.next().map(|it| it.trim_start_matches('(').trim_end_matches(')'));
-    (name, version, source)
+    let source = match parts.next() {
+        None => None,
+        Some(it) => {
+            let value = it.strip_prefix('(')?.strip_suffix(')')?;
+            if value.is_empty() {
+                return None;
+            }
+            Some(value)
+        }
+    };
+    Some((name, version, source))
 }
 
 /// Whether `version` is the one written as `text`, compared as text so no allocation is made.
@@ -391,7 +436,7 @@ fn version_is(version: &Version<Alloc<'_>>, text: &str) -> bool {
 /// Whether a package whose source is written `written` is the one an entry's `(SOURCE)` names:
 /// the same text, or for git the same but for the `#COMMIT` the entry may leave out.
 fn source_is(written: &str, entry: &str) -> bool {
-    written == entry || written.split_once('#').is_some_and(|(before, _)| before == entry)
+    written == entry || (written.starts_with("git+") && written.split_once('#').is_some_and(|(before, _)| before == entry))
 }
 
 /// `source` as written read, `Path` for none; `None` when it is no source cargo writes.
@@ -400,17 +445,29 @@ fn source_of<'a>(source: &str, alloc: Alloc<'a>) -> Option<LockSource<'a>> {
         return Some(LockSource::Path);
     }
     if let Some(url) = source.strip_prefix("registry+") {
+        if url.is_empty() {
+            return None;
+        }
         return Some(LockSource::Registry { url: String::from_str_in(url, alloc), sparse: false });
     }
     if let Some(url) = source.strip_prefix("sparse+") {
+        if url.is_empty() {
+            return None;
+        }
         return Some(LockSource::Registry { url: String::from_str_in(url, alloc), sparse: true });
     }
     let rest = source.strip_prefix("git+")?;
-    let (rest, commit) = rest.split_once('#').unwrap_or((rest, ""));
+    let (rest, commit) = rest.split_once('#')?;
     let (url, query) = rest.split_once('?').unwrap_or((rest, ""));
+    if url.is_empty() || commit.is_empty() || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
     let mut reference = GitReference::DefaultBranch;
     for pair in query.split('&').filter(|it| !it.is_empty()) {
-        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let (key, value) = pair.split_once('=')?;
+        if value.is_empty() || !matches!(reference, GitReference::DefaultBranch) {
+            return None;
+        }
         let value = String::from_str_in(value, alloc);
         reference = match key {
             "branch" => GitReference::Branch(value),
@@ -489,6 +546,7 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456"
     }
 
     const LEGACY: [&str; 3] = ["", "version = 1", "version = 2"];
+    const SUM: &str = "6a6b1679d49b24bbfe0c803429aa1874472f50d9b363131f0e89fc356b544d03";
     const RAND_073: &str = "[[package]]\nname = 'rand'\nversion = '0.7.3'\nsource = 'registry+https://example.org'";
     const RAND_085: &str = "[[package]]\nname = 'rand'\nversion = '0.8.5'";
 
@@ -501,10 +559,10 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456"
 [metadata]
 "checksum stale" = "unused"
 "checksum rand" = "<none>"
-"checksum rand 0.7.3 (registry+https://example.org)" = "abc"
+"checksum rand 0.7.3 (registry+https://example.org)" = "{SUM}"
 "#);
             let lock = Lock::read(text.as_bytes(), blaze_own::testing::heap().alloc()).unwrap();
-            assert!(matches!(&lock.packages[0].checksum, Checksum::Sha256(sum) if sum.as_str() == "abc"));
+            assert!(matches!(&lock.packages[0].checksum, Checksum::Sha256(sum) if sum.as_str() == SUM));
             assert_eq!(lock.packages[1].checksum, Checksum::Absent);
         }
     }
@@ -526,7 +584,7 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456"
     fn legacy_metadata_cannot_replace_an_inline_checksum() {
         let alloc = blaze_own::testing::heap().alloc();
         for header in LEGACY {
-            let text = std::format!("{header}\n{RAND_073}\nchecksum = 'abc'\n[metadata]\n\"checksum rand 0.7.3\" = 'def'");
+            let text = std::format!("{header}\n{RAND_073}\nchecksum = '{SUM}'\n[metadata]\n\"checksum rand 0.7.3\" = 'def'");
             let why = "has a `[metadata]` checksum that overrides an existing checksum";
             assert_eq!(Lock::read(text.as_bytes(), alloc).err(), Some(super::bad(8, "rand", why, "rand 0.7.3", alloc)));
         }
@@ -536,7 +594,8 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456"
     fn modern_locks_refuse_metadata_checksums_on_the_entry_line() {
         let alloc = blaze_own::testing::heap().alloc();
         for version in [3, 4] {
-            for inline in ["", "checksum = 'abc'"] {
+            let valid = std::format!("checksum = '{SUM}'");
+            for inline in ["", valid.as_str()] {
                 for sum in ["def", "<none>"] {
                     let text = std::format!("version = {version}\n{RAND_073}\n{inline}\n[metadata]\nother = 'ok'\n\"checksum rand\" = '{sum}'");
                     let why = "has a `[metadata]` checksum entry in a v3+ lock";

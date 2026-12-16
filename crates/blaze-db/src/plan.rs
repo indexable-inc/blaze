@@ -255,20 +255,40 @@ pub fn extract_equi_join<'a, 's, A: Allocator, B: Allocator + Copy>(
     right_name: &str,
     alloc: B,
 ) -> Option<EquiJoinKeys<'a, 's, A>> {
+    extract_equi_join_with_columns(join, left_names, right_name, None, alloc)
+}
+
+pub(crate) fn extract_equi_join_with_columns<'a, 's, A: Allocator, B: Allocator + Copy>(
+    join: &'a Join<'s, A>,
+    left_names: &[&str],
+    right_name: &str,
+    right_table: Option<&CatalogTable<B>>,
+    alloc: B,
+) -> Option<EquiJoinKeys<'a, 's, A>> {
+    // Checked ON clauses reject unknown and ambiguous columns. An unqualified
+    // column absent from the right table therefore belongs to the left input.
+    let on_left = |qual: Option<&str>, name: &str| match qual {
+        Some(q) => left_names.iter().any(|a| q.eq_ignore_ascii_case(a)),
+        None => right_table.is_some_and(|t| t.find_column(name).is_none()),
+    };
+    let on_right = |qual: Option<&str>, name: &str| match qual {
+        Some(q) => q.eq_ignore_ascii_case(right_name),
+        None => right_table.is_some_and(|t| t.find_column(name).is_some()),
+    };
     let mut conjuncts = Vec::new_in(alloc);
     collect_and_conjuncts(&join.on, &mut conjuncts);
 
     for &expr in conjuncts.as_slice() {
         if let ExprKind::Compare { op: CompareOp::Eq, left, right } = &expr.kind {
-            if expr_uses_only_tables(left, left_names)
-                && expr_uses_only_table(right, right_name)
+            if expr_uses_only_tables(left, &on_left)
+                && expr_uses_only_tables(right, &on_right)
                 && expr_references_any_column(left)
                 && expr_references_any_column(right)
             {
                 return Some(EquiJoinKeys { left_expr: left, right_expr: right });
             }
-            if expr_uses_only_tables(right, left_names)
-                && expr_uses_only_table(left, right_name)
+            if expr_uses_only_tables(right, &on_left)
+                && expr_uses_only_tables(left, &on_right)
                 && expr_references_any_column(right)
                 && expr_references_any_column(left)
             {
@@ -308,14 +328,14 @@ fn collect_and_conjuncts<'a, 's, A: Allocator, B: Allocator>(
     expr: &'a Expr<'s, A>,
     out: &mut Vec<&'a Expr<'s, A>, B>,
 ) {
-    if let ExprKind::Chain { first, rest } = &expr.kind
-        && rest.iter().all(|link| link.op == ChainOp::And)
-    {
-        collect_and_conjuncts(first, out);
-        for link in rest.iter() {
-            collect_and_conjuncts(&link.operand, out);
+    if let ExprKind::Chain { first, rest } = &expr.kind {
+        if rest.iter().all(|link| link.op == ChainOp::And) {
+            collect_and_conjuncts(first, out);
+            for link in rest.iter() {
+                collect_and_conjuncts(&link.operand, out);
+            }
+            return;
         }
-        return;
     }
     let _ = out.try_push(expr);
 }
@@ -518,7 +538,10 @@ pub fn expr_references_any_column<A: Allocator>(expr: &Expr<'_, A>) -> bool {
     }
 }
 
-fn expr_uses_only_tables<A: Allocator>(expr: &Expr<'_, A>, allowed: &[&str]) -> bool {
+fn expr_uses_only_tables<A: Allocator>(
+    expr: &Expr<'_, A>,
+    allowed: &impl Fn(Option<&str>, &str) -> bool,
+) -> bool {
     match &expr.kind {
         ExprKind::Null
         | ExprKind::Boolean(_)
@@ -527,10 +550,7 @@ fn expr_uses_only_tables<A: Allocator>(expr: &Expr<'_, A>, allowed: &[&str]) -> 
         | ExprKind::Text(_)
         | ExprKind::Blob(_)
         | ExprKind::Param(_) => true,
-        ExprKind::Column { table, .. } => match table {
-            Some(t) => allowed.iter().any(|a| t.text.eq_ignore_ascii_case(a)),
-            None => false,
-        },
+        ExprKind::Column { table, column } => allowed(table.map(|t| t.text), column.text),
         ExprKind::Unary { operand, .. }
         | ExprKind::IsNull { operand, .. }
         | ExprKind::InParam { operand, .. }
@@ -568,8 +588,4 @@ fn expr_uses_only_tables<A: Allocator>(expr: &Expr<'_, A>, allowed: &[&str]) -> 
         },
         ExprKind::Analytic(_) => false,
     }
-}
-
-fn expr_uses_only_table<A: Allocator>(expr: &Expr<'_, A>, allowed: &str) -> bool {
-    expr_uses_only_tables(expr, &[allowed])
 }

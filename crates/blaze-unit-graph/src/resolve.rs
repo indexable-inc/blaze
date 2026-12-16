@@ -105,8 +105,9 @@ struct State<'s, 'a> {
     visited: Scratch<'a, bool>,
     /// Per node: its optional dependency entries turned on, a bit per entry.
     active: Rows<'a, u64>,
-    /// Weak `dep?/feature` values waiting for `dep` to be turned on: (node, dep, feature).
-    deferred: Scratch<'a, (u32, &'s str, &'s str)>,
+    /// One-based list head per (node, dependency entry), zero for no waiting weak features.
+    waiting: Rows<'a, usize>,
+    deferred: Scratch<'a, (&'s str, usize)>,
     needs: Scratch<'a, LockId>,
     work: Scratch<'a, Work<'s>>,
 }
@@ -146,6 +147,14 @@ enum Mode<'l, 'a> {
     HostUnits(Scratch<'a, HostUnitAsk<'a>>),
 }
 
+#[derive(Clone, Copy)]
+enum CachedLock {
+    Found(LockId),
+    Missing,
+    InvalidRequirement,
+    Multiple { start: u32, end: u32 },
+}
+
 /// The sans-IO request: the lock, the platforms and the ask; packages answered as asked.
 pub struct Resolution<'l, 'a> {
     alloc: Alloc<'a>,
@@ -160,9 +169,10 @@ pub struct Resolution<'l, 'a> {
     answers: Scratch<'a, Answer<'a>>,
     /// Per package, per dependency entry: whether its platform holds on (target, host).
     holds: Rows<'a, (bool, bool)>,
-    /// Per package, per dependency entry: cached unambiguous target `LockId.0`, or `u32::MAX` to
-    /// run the full disambiguation path in [`Resolution::locked`].
-    cached_locked: Rows<'a, u32>,
+    /// Defer errors until a dependency entry is actually reached.
+    cached_locked: Rows<'a, CachedLock>,
+    /// Only non-name-ordered locks need a separate candidate order.
+    reordered: Rows<'a, LockId>,
     /// Root `[patch.*]` entries whose `path` left the layout's anchor: named via
     /// [`UnitError::PathOutsideAnchor`] if a `LockSource::Path` entry of that package is reached
     /// while still unanswered.
@@ -223,6 +233,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             answers,
             holds: rows(n),
             cached_locked: rows(n),
+            reordered: rows(n),
             outside_patches: scratch(alloc),
             plant: Plant::None,
         }
@@ -294,22 +305,37 @@ impl<'l, 'a> Resolution<'l, 'a> {
             holds.push(pair);
         }
         let me = self.lock.package(id);
-        let mut cached = LinearGuard::new(CompactVec::with_capacity(package.deps.len()), move |v: CompactVec<u32>| v.drop_with(alloc));
-        // Index each locked edge once. Duplicates still require full disambiguation.
-        let mut by_name = LinearGuard::new(BTreeMap::new(), move |map: BTreeMap<&str, u32>| map.drop_with(alloc));
-        for &d in me.deps.iter() {
-            let name = self.lock.package(d).name.as_str();
-            match by_name.get_mut(name) {
-                Some(slot) => *slot = u32::MAX,
-                None => {
-                    by_name.insert(name, d.0);
-                }
-            }
-        }
+        let mut cached = LinearGuard::new(CompactVec::with_capacity(package.deps.len()), move |v: CompactVec<CachedLock>| v.drop_with(alloc));
+        // Cargo normally writes packages in name order, so the lock's own row suffices.
+        let key = |d: LockId| (self.lock.package(d).name.as_str(), d);
+        let mut reordered = LinearGuard::new(CompactVec::new(), move |v: CompactVec<LockId>| v.drop_with(alloc));
+        let by_name = if me.deps.windows(2).all(|pair| key(pair[0]) <= key(pair[1])) {
+            me.deps.as_slice()
+        } else {
+            reordered.extend_from_slice(me.deps.as_slice());
+            reordered.as_mut_slice().sort_unstable_by_key(|d| key(*d));
+            reordered.as_slice()
+        };
         for dep in package.deps.iter() {
-            cached.push(by_name.get(dep.package.as_str()).copied().unwrap_or(u32::MAX));
+            let name = dep.package.as_str();
+            let start = by_name.partition_point(|d| key(*d).0 < name);
+            let count = by_name[start..].partition_point(|d| key(*d).0 == name);
+            let mut entry = match count {
+                0 => CachedLock::Missing,
+                1 => CachedLock::Found(by_name[start]),
+                2.. => CachedLock::Multiple { start: crate::low_u32(start), end: crate::low_u32(start + count) },
+            };
+            if let (CachedLock::Found(child), DepSource::Registry { req: Some(req) }) = (entry, &dep.source) {
+                entry = match blaze_semver::VersionReq::parse_in(req, blaze_semver::Limits::CARGO, self.alloc) {
+                    Ok(req) if req.matches(&self.lock.package(child).version) => entry,
+                    Ok(_) => CachedLock::Missing,
+                    Err(_) => CachedLock::InvalidRequirement,
+                };
+            }
+            cached.push(entry);
         }
         // Keep the old rows guarded too when a package is answered again.
+        swap_linear(&mut self.reordered.0[id.index()], &mut *reordered);
         swap_linear(&mut self.cached_locked.0[id.index()], &mut *cached);
         swap_linear(&mut self.holds.0[id.index()], &mut *holds);
         self.answers[id.index()] = Answer::Read(package);
@@ -396,6 +422,10 @@ impl<'l, 'a> Resolution<'l, 'a> {
             }
         };
         if dep.kind == DepKind::Dev {
+            // Only a proc-macro root has a host-side test harness.
+            if side == Side::Host && !package.is_proc_macro() {
+                return false;
+            }
             // Dev-dependencies belong ONLY to selected root workspace members (never transitive
             // dependencies, even when those dependencies are also workspace members: Cargo never
             // compiles or activates `[dev-dependencies]` of a dependency crate). Under resolver 2/3
@@ -458,19 +488,24 @@ impl<'l, 'a> Resolution<'l, 'a> {
 
     /// The lock entry dependency entry `e` of `id` names, by name, then by source and requirement.
     fn locked_entry(&self, id: LockId, package: &Package<'a>, e: usize) -> Result<LockId, UnitError<'a>> {
-        if let Some(fast) = self.cached_locked.0.get(id.index()).and_then(|deps| deps.get(e)).copied().filter(|&id| id != u32::MAX) {
-            return Ok(LockId(fast));
-        }
         let dep = &package.deps[e];
         let me = self.lock.package(id);
+        let candidates = match self.cached_locked.0[id.index()][e] {
+            CachedLock::Found(child) => return Ok(child),
+            CachedLock::Missing => return Err(UnitError::NotLocked { package: package.name.clone(), dep: dep.key.clone() }),
+            CachedLock::InvalidRequirement => {
+                let DepSource::Registry { req: Some(req) } = &dep.source else { unreachable!("only a registry requirement is parsed") };
+                return Err(UnitError::Requirement { package: package.name.clone(), dep: dep.key.clone(), req: req.clone() });
+            }
+            CachedLock::Multiple { start, end } => {
+                let reordered = self.reordered.0[id.index()].as_slice();
+                let row = if reordered.is_empty() { me.deps.as_slice() } else { reordered };
+                &row[usize::try_from(start).expect("lock index fits usize")..usize::try_from(end).expect("lock index fits usize")]
+            }
+        };
         let mut found: Option<LockId> = None;
         let mut count = 0usize;
-        let named = || me.deps.iter().copied().filter(|d| self.lock.package(*d).name == dep.package.as_str());
-        for d in named() {
-            found = Some(d);
-            count += 1;
-        }
-        if count > 1 {
+        {
             // Several of the name: by the kind of source, then by the requirement.
             let kind_fits = |d: LockId, allow_patched_path: bool| match (&dep.source, &self.lock.package(d).source) {
                 (DepSource::Path | DepSource::OutsideAnchor { .. }, source) => core::mem::discriminant(source) == core::mem::discriminant(&me.source),
@@ -486,9 +521,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 },
                 DepSource::Registry { req: None } | DepSource::Path | DepSource::OutsideAnchor { .. } | DepSource::Git { .. } => None,
             };
-            found = None;
-            count = 0;
-            for d in named() {
+            for &d in candidates {
                 if kind_fits(d, false) && req.as_ref().is_none_or(|req| req.matches(&self.lock.package(d).version)) {
                     found = Some(d);
                     count += 1;
@@ -497,7 +530,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             if count == 0 {
                 // A `[patch.*]` entry can replace a registry or git dependency with a checkout
                 // path package (`LockSource::Path`).
-                for d in named() {
+                for &d in candidates {
                     if kind_fits(d, true) && req.as_ref().is_none_or(|req| req.matches(&self.lock.package(d).version)) {
                         found = Some(d);
                         count += 1;
@@ -507,7 +540,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     let want = url.trim_end_matches(".git");
                     let mut narrowed = None;
                     let mut narrowed_count = 0usize;
-                    for d in named() {
+                    for &d in candidates {
                         if !kind_fits(d, true) {
                             continue;
                         }
@@ -552,6 +585,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             feats: rows(nodes),
             visited: scratch_capacity(nodes, alloc),
             active: rows(nodes),
+            waiting: rows(nodes),
             deferred: scratch(alloc),
             needs: scratch(alloc),
             work: scratch(alloc),
@@ -620,7 +654,10 @@ impl<'l, 'a> Resolution<'l, 'a> {
             for &(root, package) in roots.iter() {
                 let value = match text.split_once('/') {
                     Some((p, f)) if p == package.name.as_str() => Some(V::Feature(f)),
-                    Some((p, _)) => package.deps.iter().any(|d| d.key.as_str() == p).then(|| V::parse(text)),
+                    Some((p, _)) => {
+                        let dep = p.strip_suffix('?').unwrap_or(p);
+                        package.deps.iter().any(|d| d.key.as_str() == dep).then(|| V::parse(text))
+                    }
                     None => package.feature(text).map(|_| V::Feature(text)),
                 };
                 if let Some(value) = value {
@@ -720,15 +757,17 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     if dep.key.as_str() != name || !self.passes(id, package, side, e) {
                         continue;
                     }
-                    if dep.optional {
-                        set(&mut st.active.0[index], e);
+                    // Visit owns unconditional edges. Only the first activation drains a list.
+                    if !dep.optional || !set(&mut st.active.0[index], e) {
+                        continue;
                     }
+                    let mut head = st.waiting.0[index].get(e).copied().unwrap_or(0);
                     let e = crate::low_u32(e);
                     st.work.push(Work::Edge(n, e));
-                    for &(dn, dname, feature) in st.deferred.iter() {
-                        if dn == n && dname == name {
-                            st.work.push(Work::DepFeat(n, e, feature));
-                        }
+                    while head != 0 {
+                        let (feature, previous) = st.deferred[head - 1];
+                        st.work.push(Work::DepFeat(n, e, feature));
+                        head = previous;
                     }
                 }
             }
@@ -736,6 +775,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 if !package.deps.iter().any(|d| d.key.as_str() == name) {
                     return Err(no_dep(name));
                 }
+                let mut activate = false;
                 for (e, dep) in package.deps.iter().enumerate() {
                     if dep.key.as_str() != name || !self.passes(id, package, side, e) {
                         continue;
@@ -743,17 +783,25 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     if dep.optional {
                         let on = get(&st.active.0[index], e);
                         if weak && !on && self.plant != Plant::WeakEnables {
-                            st.deferred.push((n, name, feature));
+                            let heads = &mut st.waiting.0[index];
+                            if heads.len() <= e {
+                                heads.resize(e + 1, 0);
+                            }
+                            st.deferred.push((feature, heads[e]));
+                            heads[e] = st.deferred.len();
                             continue;
                         }
-                        st.work.push(Work::Value(n, V::Dep(name), by));
-                        // `x/f` also turns on the feature named `x` when there is one (an
-                        // implicit feature, or one written so); `x?/f` never does.
-                        if !weak && package.feature(name).is_some() {
-                            st.work.push(Work::Value(n, V::Feature(name), by));
-                        }
+                        activate = true;
                     }
                     st.work.push(Work::DepFeat(n, crate::low_u32(e), feature));
+                }
+                if activate {
+                    st.work.push(Work::Value(n, V::Dep(name), by));
+                    // `x/f` also turns on the feature named `x` when there is one (an
+                    // implicit feature, or one written so); `x?/f` never does.
+                    if !weak && package.feature(name).is_some() {
+                        st.work.push(Work::Value(n, V::Feature(name), by));
+                    }
                 }
             }
         }
@@ -1063,6 +1111,9 @@ impl<'l, 'a> Resolution<'l, 'a> {
             let Answer::Read(package) = &self.answers[id.index()] else { continue };
             let t = &tmp[old];
             units.push(self.unit(st, key, package, t, new_id.as_slice()));
+        }
+        if let Some(id) = crate::cycle(units.as_slice(), alloc) {
+            return Err(UnitError::Cycle { package: units[id.index()].name.clone() });
         }
         // Each package of a unit with its metadata, once, by id (`UnitGraph::meta`).
         let mut ids: Scratch<'a, LockId> = scratch_capacity(units.len(), alloc);
