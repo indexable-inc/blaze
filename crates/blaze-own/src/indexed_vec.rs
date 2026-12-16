@@ -181,6 +181,7 @@ impl LenIdx for usize {
 ///   allocated.
 /// - Otherwise `ptr` points to a block allocated by the matching branded allocator/arena for
 ///   `Layout::array::<T>(cap.to_usize())`, `len <= cap`, and slots `0..len` hold initialized `T`s.
+#[blaze::covariant(T)]
 pub(crate) struct RawParts<T, I: LenIdx> {
     // A projection I::Ptr<T> is invariant in T. Only the owning PhantomData<T>
     // should constrain T here, so shared reads can shorten element lifetimes.

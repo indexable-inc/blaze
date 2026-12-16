@@ -105,6 +105,7 @@ impl ToyWorld {
                 key: struct_key(i as u32),
                 name: Name(i as u64),
                 ctor: CtorKind::Braces,
+                is_cold: false,
                 fields: List { start: 0, len: fields.len() as u32 },
             });
             adts.push((struct_key(i as u32), AdtAnswer { variants, fields, types: to_owned(t) }));

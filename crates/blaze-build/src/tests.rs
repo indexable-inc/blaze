@@ -588,6 +588,7 @@ impl TestWorld {
                 key: ItemKey(key),
                 name: Name::of(name),
                 ctor: CtorKind::Braces,
+                is_cold: false,
                 fields: List { start: 0, len: fs.0.len() as u32 },
             }]), alloc);
             self.structs.0.push(Struct { key: ItemKey(key), kind: AdtKind::Struct, generics, variants, fields: fs });
@@ -614,7 +615,7 @@ impl TestWorld {
                 let start = fs.0.len() as u32;
                 fs.0.extend_from_iter(fields.iter().map(|&(n, t)| Field { name: Name::of(n), ty: self.ty(t) }));
                 let vkey = key + 1 + i as u128;
-                vs.0.push(Variant { key: ItemKey(vkey), name: Name::of(name), ctor, fields: List { start, len: fs.0.len() as u32 - start } });
+                vs.0.push(Variant { key: ItemKey(vkey), name: Name::of(name), ctor, is_cold: false, fields: List { start, len: fs.0.len() as u32 - start } });
                 if ctor == CtorKind::Tuple {
                     let mut inputs = guard(CapVec::with_capacity(fields.len()), alloc);
                     inputs.0.extend_from_iter(fields.iter().map(|&(_, t)| t));

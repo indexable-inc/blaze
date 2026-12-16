@@ -78,6 +78,7 @@ pub struct Rect<T> {
 pub struct Square(pub u32);
 pub enum Shape {
     Sq(Square),
+    #[cold]
     Pair(u32, u32),
     Empty,
 }
@@ -938,7 +939,8 @@ fn a_seeded_store_answers_every_ctor_lookup_as_lowering() {
         assert_eq!(s.variants.len(), row.variants.len(), "ORACLE: ADT {adt:?}'s variants");
         adts += 1;
         for (v, sv) in row.variants.iter().zip(s.variants.iter()) {
-            assert_eq!((v.key, v.name, v.ctor), (sv.key, sv.name, sv.ctor), "ORACLE: ADT {adt:?}'s variant");
+            assert_eq!(v, sv, "ORACLE: ADT {adt:?}'s variant");
+            assert_eq!(sv.is_cold, sv.name == blaze_typeck::Name::of("Pair"), "only Shape::Pair is cold");
             let at = HeadAt::Ctor(v.key);
             match (lowered.ctors.contains_key(&v.key), seeded.ctors.contains_key(&v.key)) {
                 (false, false) => continue,

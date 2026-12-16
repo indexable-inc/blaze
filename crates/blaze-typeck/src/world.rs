@@ -561,6 +561,8 @@ pub struct Variant {
     pub key: ItemKey,
     pub name: Name,
     pub ctor: CtorKind,
+    /// Explicit `#[cold]` on this variant, independent of ABI heuristics.
+    pub is_cold: bool,
     /// Its fields in `Adt::fields`.
     pub fields: List,
 }
@@ -3145,6 +3147,7 @@ impl ContentHash for Variant {
         h.u128(self.key.0);
         h.u64(self.name.0);
         h.tag(self.ctor as u8);
+        h.tag(u8::from(self.is_cold));
         h.u32(self.fields.start);
         h.u32(self.fields.len);
     }

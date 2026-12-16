@@ -229,12 +229,14 @@ impl NicheWorld {
             key: ItemKey(OPTION.0 * 64),
             name: blaze_typeck::Name(0),
             ctor: blaze_typeck::CtorKind::Tuple,
+            is_cold: false,
             fields: blaze_typeck::List { start: 0, len: 0 },
         };
         let some = blaze_typeck::Variant {
             key: ItemKey(OPTION.0 * 64 + 1),
             name: blaze_typeck::Name(1),
             ctor: blaze_typeck::CtorKind::Tuple,
+            is_cold: false,
             fields: blaze_typeck::List { start: 0, len: 1 },
         };
         NicheWorld { types, env, output: wide, state, niche, option_types, option_variants: [none, some], option_fields }

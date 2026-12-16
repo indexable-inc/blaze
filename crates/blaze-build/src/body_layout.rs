@@ -835,10 +835,8 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         // The same LIR may be selected by the AArch64 baseline or x86-64.
         // Never choose a wider signature from a caller-local tier decision.
         let Some(abi) = self.adts.abi(self.owner) else { return Ok(None) };
-        // ZIR retains variant attrs, but typeck::Variant currently drops them.
-        // fn_attrs is keyed by functions only. Never infer coldness from size.
         let plan = SplitColdVariantPlan::new(SplitColdVariantAbi::NativePair,
-            instance, abi, result, &mut self.layouts, &mut self.layout_cx, |_| false,
+            instance, abi, result, &mut self.layouts, &mut self.layout_cx,
         )?;
         if plan.is_some() {
             // An outline can only belong to its original Rust body. Reject

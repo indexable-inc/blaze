@@ -774,7 +774,7 @@ impl World {
             self.name_text_known(n);
         }
         let fs: Vec<Field> = tys.iter().map(|&(n, ty)| Field { name: Name::of(n), ty }).collect_in(heap());
-        let v = Variant { key: k, name: Name::of(name), ctor: CtorKind::Braces, fields: List { start: 0, len: fs.len() as u32 } };
+        let v = Variant { key: k, name: Name::of(name), ctor: CtorKind::Braces, is_cold: false, fields: List { start: 0, len: fs.len() as u32 } };
         self.adts.push(AdtRow { key: k, kind: AdtKind::Struct, variants: vec_in![heap(); v], fields: fs });
         self.adt_names.push((String::from_str_in(name, heap()), k));
         self.declare(name, k);
@@ -814,7 +814,7 @@ impl World {
                 fields.push(Field { name: Name::of_index(j as u32), ty });
             }
             let ctor = if ts.is_empty() { CtorKind::Unit } else { CtorKind::Tuple };
-            vs.push(Variant { key: vkeys[i], name: Name::of(vname), ctor, fields: List { start, len: ts.len() as u32 } });
+            vs.push(Variant { key: vkeys[i], name: Name::of(vname), ctor, is_cold: false, fields: List { start, len: ts.len() as u32 } });
             if !ts.is_empty() {
                 self.kinds.push((vkeys[i], FnKind::Ctor { adt: k, variant: i as u32 }));
             }

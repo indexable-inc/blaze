@@ -2176,9 +2176,9 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
 
         // Pass 4: ADTs (structs, enums, unions).
         for row in adt_heads.iter_mut() {
-            let (tc_key, zir, marks, scope) = row.take().expect("unprocessed ADT");
+            let (tc_key, zir, marks, mut scope) = row.take().expect("unprocessed ADT");
             let info = world.items[&tc_key];
-            world.lower_adt_head(tc_key, info, zir.view(), marks, scope)?;
+            world.lower_adt_head(tc_key, info, zir.view(), marks, &mut scope)?;
         }
 
         drop(adt_heads);
@@ -2826,7 +2826,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         info: IndexedItem<'n>,
         view: ZirBodyView<'_>,
         marks: Option<TextMarks<'n>>,
-        mut scope: ParamScope<'n>,
+        scope: &mut ParamScope<'n>,
     ) -> Result<(), BootstrapError<'n>> {
         let kind = match info.detail {
             ItemDetail::Struct => AdtKind::Struct,
@@ -2867,7 +2867,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
 
         {
             let ctx = head_ctx!(self, marks, tc_key, &[]);
-            lower_predicates(&view, tc_key, info.module, &ctx, &mut scope, &mut self.tys, &mut preds, self.alloc).ok();
+            lower_predicates(&view, tc_key, info.module, &ctx, scope, &mut self.tys, &mut preds, self.alloc).ok();
         }
         let field_rows = view.rows(view.list(head::FIELDS)).unwrap_or(&[]);
         match kind {
@@ -2889,7 +2889,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                             f.ty,
                             info.module,
                             &ctx,
-                            &mut scope,
+                            scope,
                             None,
                             &mut self.tys,
                             self.alloc,
@@ -2921,6 +2921,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                     key: tc_key,
                     name: Name::of(info.name.unwrap_or("")),
                     ctor,
+                    is_cold: false,
                     fields: List { start, len },
                 });
             }
@@ -2957,7 +2958,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                                     f.ty,
                                     info.module,
                                     &ctx,
-                                    &mut scope,
+                                    scope,
                                     None,
                                     &mut self.tys,
                                     self.alloc,
@@ -3014,13 +3015,16 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                         key: vkey,
                         name: Name::of(vname),
                         ctor,
+                        is_cold: view.variant_is_cold(var).map_err(|err| BootstrapError::Front(fmt_msg(
+                            format_args!("reading attributes of variant {vname}: {err:?}"), self.alloc,
+                        )))?,
                         fields: List { start, len },
                     });
                 }
             }
         }
 
-        self.defer_signature_const(tc_key, &scope)?;
+        self.defer_signature_const(tc_key, scope)?;
         // Defaults are constants over the ADT's parameters. Use the flat
         // field index across variants, including fields without a default.
         let mut field_defaults: Buffer<'n, Option<ItemKey>> = Buffer::new_in(self.alloc);
@@ -3039,7 +3043,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 )))?;
                 let key = anon_const_key(tc_key, 12, ordinal);
                 self.register_anon_const(key, tc_key, AnonSource::Written(range), fields[index].ty, generics);
-                self.record_param_names(key, &scope);
+                self.record_param_names(key, scope);
                 let mut inherited = Buffer::with_capacity_in(preds.len(), self.alloc);
                 inherited.extend_from_slice(&preds);
                 self.predicates.insert(key, inherited);
@@ -3716,7 +3720,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                 | ItemDetail::Enum | ItemDetail::Union => {
                     let signature = blaze_own::HeapArena::new();
                     let (zir, marks) = self.signature(info, signature.alloc())?;
-                    let scope = self.head_parameters(owner, info, &zir.view(), marks)?;
+                    let mut scope = self.head_parameters(owner, info, &zir.view(), marks)?;
                     if matches!(info.detail, ItemDetail::Trait | ItemDetail::TraitAlias) {
                         let frozen = self.buckets.traits.get(&owner).and_then(|t| t.object_shape);
                         let scope = self.lower_trait_head(owner, info, zir.view(), marks, scope)?;
@@ -3737,7 +3741,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
                             }
                         }
                     } else {
-                        self.lower_adt_head(owner, info, zir.view(), marks, scope)?;
+                        self.lower_adt_head(owner, info, zir.view(), marks, &mut scope)?;
                     }
                 }
                 ItemDetail::TypeAlias => {

@@ -602,6 +602,70 @@ pub extern "C" fn main() -> i32 {
     }
 
     #[test]
+    fn parsed_cold_variants_select_the_split_outline_abi() {
+        use blaze_build::abi_split_result::{SplitColdVariantAbi, SplitColdVariantPlan};
+        use blaze_build::layout::{LayoutArch, LayoutCx, Layouts};
+        use blaze_build::{MonoOutlineTarget, UsingCapList, mono_outline_instance};
+        use blaze_typeck::{List, PNode};
+
+        let source = r#"#![feature(no_core, lang_items)]
+            #![no_core]
+            #[lang = "sized"] trait Sized {}
+            #[lang = "copy"] trait Copy {}
+            enum MyRes { Fast(u64), #[cold] Slow([u64; 16]) }
+            enum Plain { Fast(u64), Slow([u64; 16]) }
+            enum Rev { #[cold] Slow([u64; 16]), Fast(u64) }
+            fn forward() -> MyRes { MyRes::Fast(1) }
+            fn plain() -> Plain { Plain::Fast(2) }
+            fn reverse() -> Rev { Rev::Fast(3) }
+            fn main() {
+                let _ = forward();
+                let _ = plain();
+                let _ = reverse();
+            }
+        "#;
+        let alloc = blaze_own::testing::heap().alloc();
+        let tc = Toolchain::none(alloc);
+        let root = "/split/src/main.rs";
+        let files = [(root.to_owned(), source.to_owned())];
+        let user = UserCrate {
+            name: "split", dir: "/split/", root, files: &files,
+            edition: edition::PackageEdition::of_manifest(EDITION).expect("blaze edition"),
+            panic: Panic::Abort,
+        };
+        let inputs = Inputs::new(&user, &tc).expect("inputs");
+        let crates = inputs.crates();
+        let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+        let sources = [SourceFile { path: "src/main.rs", text: source }];
+        let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+        let program = Front2Program::new(&names, &frame, &sources, alloc).expect("front2 program");
+        let facts = ProgramAdts(&program);
+        for (name, cold) in [("forward", Some(1)), ("plain", None), ("reverse", Some(0))] {
+            let idx = (0..program.fn_count()).find(|&i| path_matches(program.function(i).path, name))
+                .unwrap_or_else(|| panic!("missing {name}"));
+            let sig = program.sig(idx);
+            let Ok(PNode::Adt(key, _)) = sig.types.node(sig.output) else { panic!("{name}: expected enum") };
+            let adt = program.adt(key).expect("enum head");
+            assert_eq!(adt.variants.len(), 2);
+            for (i, variant) in adt.variants.iter().enumerate() {
+                assert_eq!(variant.is_cold, Some(i) == cold, "{name} variant {i}");
+            }
+            let mut ground = PortableTys::new_in(alloc);
+            let result = ground.intern(PNode::Adt(key, List::EMPTY)).expect("ground enum");
+            let function = program.function(idx);
+            let outline = mono_outline_instance(MonoOutlineTarget {
+                owner: function.key, region_index: 0, region_key: ItemKey(109), caps: UsingCapList::EMPTY,
+            }, &mut ground).expect("outline");
+            let mut layouts = Layouts::with_target_in(8, LayoutArch::Other, alloc);
+            let mut cx = LayoutCx { ground: &mut ground, facts: &facts, scratch: alloc };
+            let plan = SplitColdVariantPlan::new(
+                SplitColdVariantAbi::NativePair, outline, function.abi, result, &mut layouts, &mut cx,
+            ).expect("plan split");
+            assert_eq!(plan.is_some(), cold.is_some(), "{name}");
+        }
+    }
+
+    #[test]
     fn real_rust_defer_executes_lifo_on_normal_break_and_early_return() {
         let files = [SourceFile { path: "src/main.rs", text: DEFER_PROGRAM }];
         match run(&files, "src/main.rs", None, NEW, blaze_own::testing::heap().shared()) {

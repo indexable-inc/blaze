@@ -710,7 +710,7 @@ impl Fx {
     pub fn strukt(&mut self, name: &str, generics: u32, fields: &[(&str, PTy)]) -> ItemKey {
         let key = self.key(name);
         let fields: Vec<Field> = fields.iter().map(|&(n, ty)| Field { name: Name::of(n), ty }).collect();
-        let v = Variant { key, name: Name::of(name), ctor: CtorKind::Braces, fields: List { start: 0, len: fields.len() as u32 } };
+        let v = Variant { key, name: Name::of(name), ctor: CtorKind::Braces, is_cold: false, fields: List { start: 0, len: fields.len() as u32 } };
         self.adts.push(AdtRow { key, kind: AdtKind::Struct, generics, variants: std::vec![v], fields });
         self.paths.push((std::vec![Name::of(name)], Def::Adt(key)));
         key
@@ -766,7 +766,7 @@ impl Fx {
                 clauses,
             });
         }
-        let v = Variant { key: vkey, name: Name::of(name), ctor, fields: List { start: 0, len: fields.len() as u32 } };
+        let v = Variant { key: vkey, name: Name::of(name), ctor, is_cold: false, fields: List { start: 0, len: fields.len() as u32 } };
         self.adts.push(AdtRow { key, kind: AdtKind::Struct, generics, variants: std::vec![v], fields });
         key
     }
@@ -789,7 +789,7 @@ impl Fx {
                 fields.push(Field { name: Name::of_index(j as u32), ty });
             }
             let ctor = if tys.is_empty() { CtorKind::Unit } else { CtorKind::Tuple };
-            vs.push(Variant { key: vkey, name: Name::of(vname), ctor, fields: List { start, len: tys.len() as u32 } });
+            vs.push(Variant { key: vkey, name: Name::of(vname), ctor, is_cold: false, fields: List { start, len: tys.len() as u32 } });
             if !tys.is_empty() {
                 let mut clauses = Vec::new();
                 self.implied_sized(0, generics, &mut clauses);
@@ -822,7 +822,7 @@ impl Fx {
             for &(fname, ty) in fs {
                 fields.push(Field { name: Name::of(fname), ty });
             }
-            vs.push(Variant { key: vkey, name: Name::of(vname), ctor, fields: List { start, len: fs.len() as u32 } });
+            vs.push(Variant { key: vkey, name: Name::of(vname), ctor, is_cold: false, fields: List { start, len: fs.len() as u32 } });
             if ctor == CtorKind::Tuple {
                 let mut clauses = Vec::new();
                 self.implied_sized(0, generics, &mut clauses);
