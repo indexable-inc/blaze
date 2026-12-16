@@ -10,8 +10,7 @@ use crate::loans::{BorrowFinding, LoanParts, TierOne, facts_with_inits, loan_par
 use crate::moves::{MoveFinding, check_moves_planted, check_moves_with_inits, inits};
 
 /// Maximum word count of the dense TCB safety witness (`~2 MiB`) audited inline by [`check`].
-/// Covers every real Rust function body while keeping 20k-stmt synthetic bump-budget stress tests
-/// bounded; callers with a larger frame can invoke [`crate::cert::certify_flow`] directly.
+/// Callers with a larger frame can invoke [`crate::cert::certify_flow`] directly.
 const TCB_MAX_WITNESS_WORDS: usize = 262_144;
 
 fn within_tcb_witness_budget<A: Allocator>(flow: &Flow<A>) -> bool {
@@ -19,6 +18,8 @@ fn within_tcb_witness_budget<A: Allocator>(flow: &Flow<A>) -> bool {
     if n == 0 || flow.blocks.is_empty() {
         return false;
     }
+    // The verifier recomputes out call targets from the CFG. The inline budget
+    // excludes explicit out loans even though direct certification supports them.
     if flow.loans.iter().any(|l| l.kind == crate::flow::BorrowKind::Out) {
         return false;
     }
@@ -58,14 +59,13 @@ pub enum Plant {
     OperandsAtEntry,
 }
 
-/// The proof that a body passed the move and borrow checks (and independent TCB certificate
-/// verification for every non-empty body within the dense witness bound): only [`check`] makes
-/// one, and the code builder takes it (rule 74).
+/// Proof that a body passed the move and borrow checks. [`check`] also verifies
+/// a TCB certificate for bodies eligible under the inline witness budget.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Checked {
     /// Which tier accepted: 1 or 2.
     tier: u8,
-    /// Proof minted by the independent zero-search TCB verifier (`cert::verify_safety_witness`).
+    /// Proof minted by the linear or dense TCB verifier.
     tcb_proof: Option<FlowSafetyProof>,
 }
 

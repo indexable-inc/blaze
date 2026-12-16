@@ -62,4 +62,6 @@ pub use loans::{BorrowFinding, Kept, LoanParts, LocalBorrowQueries, LocalBorrowS
 pub use moves::{DropKind, MoveFinding, MoveFindingKind, MoveOut};
 pub use record::{Checked, Record, check, check_named};
 pub use suspend::{Saved, SavedPlan, saved, saved_plan};
-pub use view_borrows::{FieldMask, ViewLoan, ViewLoanConflict, ViewLoanKind, ViewLoanSet};
+pub use view_borrows::{
+    FieldMask, ViewLoan, ViewLoanConflict, ViewLoanCounter, ViewLoanKind, ViewLoanSet,
+};

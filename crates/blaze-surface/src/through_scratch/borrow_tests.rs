@@ -121,14 +121,15 @@ fn found() -> Passed {
 }
 
 /// What one cold walk of `graph` leaves held in a fresh scratch over a counting allocator: the
-/// live bytes, the edge slots' capacity, and the answer.
+/// live bytes, the combined forward and reverse slot capacity, and the answer.
 fn cold(graph: &[Spec]) -> (usize, usize, bool) {
     let counting = Erased::new(Counting::new(heap()));
     let alloc: Alloc<'_> = counting.handle();
     let mut scratch = ThroughScratch::new_in(alloc);
     let got = through_in(&mut Reader::new(graph), Def::module(item(0)), &mut scratch);
     let live = counting.inner().live_bytes();
-    let slots = scratch.capacities()[3];
+    let slots = scratch.edge_slots.capacity() + scratch.rev_edges.capacity();
+    assert_eq!(scratch.capacities()[3], slots);
     (live, slots, got == Ok(Some(found())))
 }
 
@@ -149,7 +150,7 @@ fn the_scratch_copies_no_edge_and_no_chain() {
     let chain_bytes = long_bytes as i64 - short_bytes as i64;
     assert_eq!(chain_bytes, 0, "a chain 63 modules longer per node holds {chain_bytes} bytes more: a chain is copied");
     let edge_bytes = many_bytes as i64 - short_bytes as i64;
-    let slot_bytes = (many_slots as i64 - short_slots as i64) * 4;
+    let slot_bytes = (many_slots as i64 - short_slots as i64) * core::mem::size_of::<u32>() as i64;
     assert_eq!(edge_bytes, slot_bytes, "four times the edges hold {edge_bytes} bytes more, their slots {slot_bytes}: an edge is copied");
 
     // One scratch kept across worlds that do not outlive it, and a warm walk allocates nothing.

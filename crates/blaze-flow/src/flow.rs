@@ -474,6 +474,13 @@ impl<A: Allocator> Flow<A> {
         self.out_params.iter().any(|&x| x == l)
     }
 
+    /// The incoming pointer itself, distinct from the caller-owned storage below it.
+    #[inline]
+    pub(crate) fn is_out_root(&self, p: Place) -> bool {
+        let row = self.place(p);
+        row.parent.is_none() && row.local.0 >= 1 && row.local.0 <= self.args && self.is_out_param(row.local)
+    }
+
     /// Arguments arrive initialized, except for projections through an `&out` parameter.
     #[inline]
     pub fn is_entry_initialized(&self, place: Place) -> bool {
@@ -1107,6 +1114,17 @@ impl<A: Allocator + Copy> FlowBuilder<A> {
         }
         if let Some(b) = self.filled.iter().position(|f| !f) {
             return Err(FlowError::UnfilledBlock(Block(b as u32)));
+        }
+        // Even an unused or forwarded parameter owes the caller an initialized pointee.
+        // Intern it last so explicit projections retain their marks and place IDs.
+        for i in 0..self.flow.out_params.len() {
+            let l = self.flow.out_params[i];
+            if l.0 >= 1 && l.0 <= self.flow.args {
+                let Some(&root) = self.flow.local_places.get(l.index()) else {
+                    return Err(FlowError::InvalidStageA);
+                };
+                self.project(root, Proj::Deref);
+            }
         }
         if self.subsets_dirty {
             let alloc = *self.flow.subsets.allocator();

@@ -780,6 +780,10 @@ fn scan_inner<F: EffectFacts>(
     let cfg = guard(compute_reachable(body, facts, &ssa)?, alloc);
     w.settle(&cfg.reachable)?;
 
+    let mut subs = guard(SubBuf {
+        rows: Vec::new(),
+        latest: Vec::from_elem(0usize, hops.len() + 1),
+    }, alloc);
     let mut out = guard(Scan {
         hops: LinearGuard::dismiss(hops),
         trusted: EffectSet::PURE,
@@ -808,7 +812,7 @@ fn scan_inner<F: EffectFacts>(
                         contextual: using_args,
                         explicit: args,
                     };
-                    call_events(&w, callee, args, at, &mut out)?;
+                    call_events(&w, callee, args, at, &mut subs, &mut out)?;
                 }
                 StmtKind::Intrinsic { callee, args, .. } | StmtKind::TailCall { callee, args } => {
                     let args = CallOperands {
@@ -816,10 +820,10 @@ fn scan_inner<F: EffectFacts>(
                         contextual: Range::EMPTY,
                         explicit: args,
                     };
-                    call_events(&w, callee, args, at, &mut out)?;
+                    call_events(&w, callee, args, at, &mut subs, &mut out)?;
                 }
                 StmtKind::DropPlace { place, .. } => {
-                    drop_events(&w, place, None, DropStyle::Ordinary, at, &mut out)?;
+                    drop_events(&w, place, None, DropStyle::Ordinary, at, &mut subs, &mut out)?;
                 }
                 StmtKind::DropWith { place, ctx, is_bump_alloc, needs_drop, .. } => {
                     let style = DropStyle::Contextual {
@@ -827,7 +831,7 @@ fn scan_inner<F: EffectFacts>(
                         is_bump_alloc,
                         needs_drop,
                     };
-                    drop_events(&w, place, Some(ctx), style, at, &mut out)?;
+                    drop_events(&w, place, Some(ctx), style, at, &mut subs, &mut out)?;
                 }
                 StmtKind::Assert { cond, expected, msg, .. } => {
                     operand_events(&w, cond, at, &mut out)?;
@@ -906,6 +910,7 @@ fn call_events<F: EffectFacts>(
     callee: CalleeId,
     args: CallOperands,
     at: Span,
+    subs: &mut SubBuf,
     out: &mut Scan<F::Inst>,
 ) -> Step<(), F> using alloc: Alloc<'_> {
     let callee = w.body.callees[callee.index()];
@@ -925,17 +930,17 @@ fn call_events<F: EffectFacts>(
     for op in operands(w.body, args.witness) {
         operand_events(w, op, at, out)?;
     }
-    let mut subs = guard(Vec::new(), alloc);
+    subs.rows.clear();
     for (op, arg) in operands(w.body, args.contextual).zip(0u32..) {
         operand_events(w, op, at, out)?;
-        arg_subs_of(w, op, arg, &mut subs)?;
+        arg_subs_of(w, op, arg, subs)?;
     }
     for (op, arg) in operands(w.body, args.explicit).zip(0u32..) {
         operand_events(w, op, at, out)?;
         let param = args.contextual.len()
             .checked_add(arg)
             .ok_or(Exit::Err(ScanError::TooManySubs))?;
-        arg_subs_of(w, op, param, &mut subs)?;
+        arg_subs_of(w, op, param, subs)?;
         if !matches!(callee, Callee::Value(_)) {
             if let Some(bound) = need_or(w.facts.bound(callee, arg))? {
                 let value = need_or(w.facts.callable(operand_ty(w.body, op)))?;
@@ -943,7 +948,7 @@ fn call_events<F: EffectFacts>(
             }
         }
     }
-    record_target(target, at, &subs, out).map_err(Exit::Err)
+    record_target(target, at, &subs.rows, out).map_err(Exit::Err)
 }
 
 fn drop_events<F: EffectFacts>(
@@ -952,19 +957,20 @@ fn drop_events<F: EffectFacts>(
     context: Option<Local>,
     style: DropStyle,
     at: Span,
+    subs: &mut SubBuf,
     out: &mut Scan<F::Inst>,
 ) -> Step<(), F> using alloc: Alloc<'_> {
     let ty = w.body.places[place.index()].ty;
     if let Some(target) = need_or(w.facts.drop_glue(ty, style))? {
         let mut f = guard(Vec::new(), alloc);
         w.address_of(place, &mut f)?;
-        let mut subs = guard(Vec::new(), alloc);
-        subs_from_facts(w, &f, 0, Some(Mode::Excl), &mut subs);
+        subs.rows.clear();
+        subs_from_facts(w, &f, 0, Some(Mode::Excl), subs);
         if let Some(local) = context {
             let hop = w.shape(w.body.locals[local.index()].ty)?.hop();
-            subs_from_facts(w, &w.ptrs[local.index()], 1, hop, &mut subs);
+            subs_from_facts(w, &w.ptrs[local.index()], 1, hop, subs);
         }
-        record_target(target, at, &subs, out).map_err(Exit::Err)?;
+        record_target(target, at, &subs.rows, out).map_err(Exit::Err)?;
     }
     Ok(())
 }
@@ -999,7 +1005,7 @@ fn arg_subs_of<F: EffectFacts>(
     w: &Walker<'_, '_, F>,
     op: Operand,
     arg: u32,
-    into: &mut Vec<Sub>,
+    into: &mut SubBuf,
 ) -> Step<(), F> using alloc: Alloc<'_> {
     let mut f = guard(Vec::new(), alloc);
     w.operand_facts(op, &mut f)?;
@@ -1016,7 +1022,7 @@ fn subs_from_facts<F: EffectFacts>(
     facts: &[Fact],
     arg: u32,
     hop: Option<Mode>,
-    into: &mut Vec<Sub>,
+    into: &mut SubBuf,
 ) using alloc: Alloc<'_> {
     let mut locals = guard(Vec::new(), alloc);
     w.reachable_locals(facts, &mut locals);
@@ -1046,12 +1052,36 @@ fn subs_from_facts<F: EffectFacts>(
     }
 }
 
-/// Adds `s`, one row an (argument, root) at the weakest hold (`Shared` wins).
-fn push_sub(into: &mut Vec<Sub>, s: Sub) using alloc: Alloc<'_> {
-    match into.iter_mut().find(|x| x.arg == s.arg && x.root == s.root) {
-        Some(x) => x.floor = x.floor.join(s.floor),
-        None => into.push(s),
+/// Calls and drops each emit one contiguous group per argument, so only the latest
+/// row per root can match. Verified parameters are dense, with slot zero reserved for Global.
+#[blaze::linear]
+struct SubBuf {
+    rows: Vec<Sub>,
+    latest: Vec<usize>,
+}
+
+impl DropWith<Alloc<'_>> for SubBuf {
+    #[blaze::consumes]
+    fn drop_with(self, alloc: Alloc<'_>) {
+        self.rows.drop_with(alloc);
+        self.latest.drop_with(alloc);
     }
+}
+
+/// Validate both keys because clearing rows between calls leaves stale indices.
+fn push_sub(into: &mut SubBuf, s: Sub) using alloc: Alloc<'_> {
+    let slot = match s.root {
+        Root::Global => 0,
+        Root::Param(j) => idx(j) + 1,
+    };
+    if let Some(row) = into.rows.get_mut(into.latest[slot]) {
+        if row.arg == s.arg && row.root == s.root {
+            row.floor = row.floor.join(s.floor);
+            return;
+        }
+    }
+    into.latest[slot] = into.rows.len();
+    into.rows.push(s);
 }
 
 fn operand_events<F: EffectFacts>(

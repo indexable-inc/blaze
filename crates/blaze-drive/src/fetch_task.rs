@@ -16,10 +16,8 @@
 //!   present and one fetched now read the same, so `UnitGraph`'s read of it changes only when
 //!   the entry does.
 //! - **A failure** is one finding naming the unit and why (rule 19), and the build goes on.
-//!   [`Made::Failed::lasting`] says whether the fault is in the bytes (a checksum that is not the
-//!   lock's, an archive that does not unpack, an advertisement that is not git's), which the
-//!   same key meets again. Otherwise the fault is the network's or the store's, which a later
-//!   command may not meet: the caller keeps no record of it, so the next command asks again.
+//!   [`Made::Failed::lasting`] says whether the fault follows from the pinned archive.
+//!   The caller keeps no record of other failures, so the next command asks again.
 //! - **Without the network** (blaze-cli built without `fetch`), a unit whose record the store
 //!   lacks is answered by [`cannot_fetch`]'s finding.
 
@@ -87,17 +85,18 @@ pub fn made<'a>(unit: &Unit<'_, '_>, outcome: &Outcome, alloc: Alloc<'a>) -> Opt
         Outcome::Failed(why) => {
             let mut message = String::new_in(alloc);
             message.str("its sources were not fetched: ").show(&Failed { unit, why });
-            Some(Made::Failed { message, lasting: lasting(why) })
+            Some(Made::Failed { message, lasting: lasting(unit, why) })
         }
     }
 }
 
-/// Whether the same key fails the same way again: the bytes' fault, not the network's or the
-/// store's.
-fn lasting(why: &Why) -> bool {
+/// Only crate unpacking runs on bytes verified against the lock's digest under the tool's
+/// fixed limits. A git commit pins neither the advertisement nor the pack sent for it.
+/// A mismatched or oversized response can change on the next request to the same URL.
+fn lasting(unit: &Unit<'_, '_>, why: &Why) -> bool {
     match why {
-        Why::Mismatch { .. } | Why::Unpack(_) | Why::Git(_) | Why::TooBig { .. } => true,
-        Why::Status { .. } | Why::Net { .. } | Why::Store(_) => false,
+        Why::Unpack(error) => matches!(unit, Unit::Crate { .. }) && !error.is_alloc(),
+        Why::Mismatch { .. } | Why::Git(_) | Why::TooBig { .. } | Why::Status { .. } | Why::Net { .. } | Why::Store(_) => false,
     }
 }
 
@@ -113,9 +112,10 @@ pub fn cannot_fetch<'a>(unit: &Unit<'_, '_>, alloc: Alloc<'a>) -> Made<'a> {
 mod tests {
     use blaze_fetch::fetch::{NetFailure, Outcome, Why};
     use blaze_fetch::plan::Unit;
-    use blaze_git_fetch::Oid;
+    use blaze_fetch::UnpackError;
+    use blaze_git_fetch::{Oid, PktWhy};
     use blaze_manifest::lock::LockId;
-    use blaze_own::String;
+    use blaze_own::{AllocFailure, String};
     use blaze_text::Writes as _;
 
     use super::{Made, index, made, name, unit_of};
@@ -160,8 +160,18 @@ mod tests {
             }
             other => panic!("failed, not {other:?}"),
         };
-        assert!(failed(Why::Mismatch { want: [1; 32], got: [3; 32] }));
+        assert!(!failed(Why::Mismatch { want: [1; 32], got: [3; 32] }));
+        assert!(!failed(Why::TooBig { most: 16, got: 17 }));
+        assert!(!failed(Why::Unpack(UnpackError::Alloc(AllocFailure::Refused {
+            what: "archive",
+            layout: core::alloc::Layout::new::<u8>(),
+        }))));
+        assert!(failed(Why::Unpack(UnpackError::AfterGzip { extra: 1 })));
         assert!(!failed(Why::Net { failure: NetFailure::Reset }));
         assert!(!failed(Why::Status { status: 503 }));
+
+        for why in [Why::Git(PktWhy::Truncated), Why::Unpack(UnpackError::NoCommit)] {
+            assert!(matches!(made(&units[2], &Outcome::Failed(why), alloc), Some(Made::Failed { lasting: false, .. })));
+        }
     }
 }
