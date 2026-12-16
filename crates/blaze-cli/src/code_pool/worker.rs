@@ -679,6 +679,8 @@ pub(crate) struct CompileOutcome<B = ()> {
     pub adopted_handoff: bool,
     pub pending: Option<B>,
     pub lir_bytes: Option<Vec<u8, SharedAlloc<'static>>>,
+    /// Sorted normal-block direct callees from this Tier-0 make, when available.
+    pub wave_calls: Option<Vec<[u8; 32], SharedAlloc<'static>>>,
     /// Publish only after the coordinator accepts this result with `Walk::finish`.
     pub poly_artifact: Option<blaze_ladder::code_records::PolyCanonicalArtifact>,
     pub content_key: Option<CodeKey>,
@@ -1231,6 +1233,7 @@ fn failed_walk<B>(
             adopted_handoff: false,
             pending: None,
             lir_bytes: None,
+            wave_calls: None,
             poly_artifact: None,
             content_key: None,
             built_lir_key: None,
@@ -1376,6 +1379,10 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
     );
     if let Some(world) = source.shared_world() {
         maker.attach_world(world.bridge());
+    }
+    // Only the tiered JIT driver installs a wake pipe.
+    if jobs.wake.is_some() {
+        maker.enable_wave_calls(shared);
     }
 
     let mut scratch = EntryBuffer::new(blaze_own::cap::Vec::new(), heap.alloc());
@@ -1531,6 +1538,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
 
         let mut sizes = None;
         let last_poly_artifact = maker.take_poly_artifact();
+        let wave_calls = maker.take_wave_calls();
         let mut poly_artifact = None;
         let mut dep_body_ir: Option<DepBodyIrRecord> = None;
         let mut reset_after_reply = false;
@@ -1627,6 +1635,7 @@ fn run_walk_worker_epoch<'w, S: WorkerSource>(
                     adopted_handoff,
                     pending,
                     lir_bytes,
+                    wave_calls,
                     poly_artifact,
                     content_key: content_key_val,
                     built_lir_key,

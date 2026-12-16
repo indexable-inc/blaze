@@ -2142,10 +2142,6 @@ pub(crate) enum PooledLookup {
     AlreadyInFlight { waiting_on: [u8; 32] },
 }
 
-fn speculative_in_flight(in_flight: &[InFlight]) -> usize {
-    in_flight.iter().filter(|f| f.kind == FlightKind::Speculative).count()
-}
-
 fn clear_unknown_state(
     symbol: [u8; 32],
     unknown_probes: &mut Covariant<'_, CapVec<UnknownProbe>>,
@@ -2277,6 +2273,16 @@ fn begin_walk_for_pool<'w, 'a, F: Front>(
         )?;
         Ok((begun, crate::code_pool::WorkerVerify::CacheMiss))
     }
+}
+
+enum PrefetchPolicy<'a, 'run> {
+    Profile(Option<&'a dyn PgoWeights>),
+    Wave {
+        weights: &'a dyn PgoWeights,
+        front: Option<&'a blaze_ladder::front2::program::lazy::SharedLazyFrontHandle>,
+        parent: [u8; 32],
+        frontier: &'a mut crate::code_pool::ReachableWave<'run>,
+    },
 }
 
 /// Outcome of one speculative step attempt in [`Lazy::try_begin_speculative`].
@@ -2483,8 +2489,10 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         self.in_flight.iter().any(|f| f.symbol == symbol)
     }
 
-    fn in_flight_speculative_count(&self) -> usize {
-        speculative_in_flight(self.in_flight.as_slice())
+    // The total includes demand. Below the cap we can admit another job
+    // without scanning the entire wave for every edge.
+    fn speculation_full(&self, cap: usize) -> bool {
+        self.in_flight.len() >= cap && self.in_flight.iter().filter(|f| f.kind == FlightKind::Speculative).count() >= cap
     }
 
     /// Records that a previously-speculated symbol was confirmed executed by the child
@@ -2721,7 +2729,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         out_cached_ready: &mut Covariant<'_, CapVec<[u8; 32]>>,
     ) {
         if let Some(row) = self.last_served_row.take() {
-            self.prefetch_direct_callees(row, 0, pgo_weights, spec_limit, shared, out_callees, out_cached_ready);
+            self.prefetch_direct_callees(row, 0, PrefetchPolicy::Profile(pgo_weights), spec_limit, shared, out_callees, out_cached_ready);
         }
     }
 
@@ -2740,7 +2748,29 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         let Some(row) = self.started.as_ref().and_then(|s| s.walk.row_of(&CodeSymbol(symbol))) else {
             return;
         };
-        self.prefetch_direct_callees(row, 0, pgo_weights, spec_limit, shared, out_callees, out_cached_ready);
+        self.prefetch_direct_callees(row, 0, PrefetchPolicy::Profile(pgo_weights), spec_limit, shared, out_callees, out_cached_ready);
+    }
+
+    /// Advance exactly one wave edge. The coordinator schedules cached children
+    /// at their own depth, just like completed worker jobs.
+    #[expect(clippy::too_many_arguments, reason = "wave edge, profile, budget, shared front and two publication sinks")]
+    pub(crate) fn prefetch_wave(
+        &mut self,
+        parent: [u8; 32],
+        depth: u8,
+        weights: &dyn PgoWeights,
+        limit: usize,
+        shared: blaze_own::SharedAlloc<'static>,
+        front: Option<&blaze_ladder::front2::program::lazy::SharedLazyFrontHandle>,
+        frontier: &mut crate::code_pool::ReachableWave<'a>,
+        jobs: &mut Covariant<'_, CapVec<(PooledJob, u64)>>,
+        cached: &mut Covariant<'_, CapVec<[u8; 32]>>,
+    ) {
+        let Some(row) = self.started.as_ref().and_then(|s| s.walk.row_of(&CodeSymbol(parent))) else {
+            return;
+        };
+        assert!((1..=COLD_SPEC_MAX_DEPTH).contains(&depth), "invalid wave depth");
+        self.prefetch_direct_callees(row, depth - 1, PrefetchPolicy::Wave { weights, front, parent, frontier }, limit, shared, jobs, cached);
     }
 
     /// Speculatively begins `row` (an `Instance` row in `How::Waiting`) under [`Codes::Pooled`]:
@@ -2761,7 +2791,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         if self.codes != Codes::Pooled
             || spec_limit == 0
             || in_flight_cap == 0
-            || self.in_flight_speculative_count() >= in_flight_cap
+            || self.speculation_full(in_flight_cap)
             || self.speculative_begun >= self.max_total_speculative(spec_limit)
         {
             return SpeculativeBegin::Skipped;
@@ -2859,32 +2889,27 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
     /// `(PooledJob, weight)` onto `out_callees` and each `CachedReady` symbol onto
     /// `out_cached_ready` for immediate unsolicited wire publication.
     ///
-    /// - Hot callees (`weight >= PGO_OPT_PROMOTE_THRESHOLD`) prefetch up to `spec_limit` with no
-    ///   cold source-size gate (still bounded globally by `max_total_speculative(spec_limit)`).
-    /// - Cold runs (`pgo_weights` absent or empty) use a strictly bounded 2-hop wavefront
-    ///   ([`COLD_SPEC_MAX_DEPTH`] = 2, Rule 18):
-    ///   - Depth 0 (`Demand` or confirmed-executed root) -> depth 1: fanout up to
-    ///     [`cold_spec_limit`]`(spec_limit)` (e.g. 17 on an 18-core Mac, 4 at `spec_limit == 32`),
-    ///     size-gated at [`COLD_SPEC_MAX_TEXT_BYTES`] (32 KiB).
-    ///   - Depth 1 (`Speculative` completion) -> depth 2: fanout up to [`COLD_PREFETCH_FANOUT`]
-    ///     (4), size-gated at [`COLD_DEPTH2_MAX_TEXT_BYTES`] (4 KiB), only while
-    ///     `in_flight_speculative < cold_spec_limit(spec_limit)`.
-    ///   - Depth >= [`COLD_SPEC_MAX_DEPTH`] (or depth >= 1 on PGO-weighted runs): ONLY hot
-    ///     PGO-weighted callees (`weight >= PGO_OPT_PROMOTE_THRESHOLD`) — zero unbounded BFS
-    ///     snowball.
+    /// Profile mode can pass through cached wrappers, applying source-size and depth gates
+    /// to unweighted edges. Wave mode filters each edge before touching the store and leaves
+    /// all recursion to the coordinator. Both bound deeper unweighted fanout per parent.
     #[expect(clippy::too_many_arguments, reason = "bounded cold/PGO callee prefetch takes row, depth, weights, limit, shared alloc, and two sinks")]
     fn prefetch_direct_callees(
         &mut self,
         row: usize,
         parent_depth: u8,
-        pgo_weights: Option<&dyn PgoWeights>,
+        mut policy: PrefetchPolicy<'_, 'a>,
         spec_limit: usize,
         shared: blaze_own::SharedAlloc<'static>,
         out_callees: &mut Covariant<'_, CapVec<(PooledJob, u64)>>,
         out_cached_ready: &mut Covariant<'_, CapVec<[u8; 32]>>,
     ) {
-        let cold_run = pgo_weights.is_none_or(PgoWeights::is_empty);
-        let only_hot_weighted = parent_depth >= COLD_SPEC_MAX_DEPTH || (parent_depth > 0 && !cold_run);
+        let pgo_weights = match &policy {
+            PrefetchPolicy::Profile(weights) => *weights,
+            PrefetchPolicy::Wave { weights, .. } => Some(*weights),
+        };
+        let wave = matches!(policy, PrefetchPolicy::Wave { .. });
+        let cold_run = !wave && pgo_weights.is_none_or(PgoWeights::is_empty);
+        let only_hot_weighted = !wave && (parent_depth >= COLD_SPEC_MAX_DEPTH || (parent_depth > 0 && !cold_run));
         if only_hot_weighted && cold_run {
             return;
         }
@@ -2893,7 +2918,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         if self.codes != Codes::Pooled
             || spec_limit == 0
             || active_cap == 0
-            || self.in_flight_speculative_count() >= active_cap
+            || self.speculation_full(active_cap)
             || self.speculative_begun >= self.max_total_speculative(spec_limit)
         {
             return;
@@ -2914,7 +2939,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
 
         while eq_idx < expand_queue.len() {
             if out_callees.len() >= spec_limit
-                || self.in_flight_speculative_count() >= active_cap
+                || self.speculation_full(active_cap)
                 || self.speculative_begun >= self.max_total_speculative(spec_limit)
             {
                 break;
@@ -2925,7 +2950,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
             if let Some(started) = self.started.as_ref() {
                 for &callee in started.walk.declared(cur_row) {
                     let Ok(idx) = usize::try_from(callee) else { continue };
-                    if started.walk.kind(idx) == RowKind::Instance && started.walk.how(idx) == How::Waiting {
+                    if started.walk.kind(idx) == RowKind::Instance && (wave || started.walk.how(idx) == How::Waiting) {
                         let sym = started.walk.symbol(idx).0;
                         let weight = pgo_weights.map_or(0, |m| m.weight(&sym));
                         if only_hot_weighted && weight < hot_threshold {
@@ -2948,48 +2973,47 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                 {
                     break;
                 }
-                if weight >= hot_threshold {
-                    if self.in_flight_speculative_count() >= spec_limit {
-                        break;
-                    }
-                    match self.try_begin_speculative(callee, next_depth, spec_limit, spec_limit, shared) {
-                        SpeculativeBegin::Begun(job) => {
-                            with alloc = out_callees.get().1 { out_callees.push((job, weight)) };
+                let unweighted = weight < hot_threshold;
+                let cap = if unweighted && !wave { cold_limit } else { spec_limit };
+                if self.speculation_full(cap)
+                    || (unweighted && (!wave || parent_depth > 0) && cold_begun >= cold_fanout)
+                {
+                    break;
+                }
+                match &mut policy {
+                    PrefetchPolicy::Wave { front, parent, frontier, .. } => {
+                        if !frontier.direct(*parent, sym) {
+                            continue;
                         }
-                        SpeculativeBegin::CachedReady => {
-                            with alloc = out_cached_ready.get().1 { out_cached_ready.push(sym) };
-                            if cached_steps < MAX_CACHED_PASSTHROUGH_STEPS {
-                                cached_steps += 1;
-                                with alloc = self.alloc {
-                                    expand_queue.push(callee);
-                                }
-                            }
+                        if crate::code_pool::Locality::cold(tabled, *front, || self.name_of(sym)) {
+                            continue;
                         }
-                        SpeculativeBegin::Skipped => {}
-                    }
-                } else {
-                    if cold_begun >= cold_fanout || self.in_flight_speculative_count() >= cold_limit {
-                        break;
-                    }
-                    if self.front.item_text_bytes(tabled).is_some_and(|len| len > cold_max_bytes) {
-                        continue;
-                    }
-                    match self.try_begin_speculative(callee, next_depth, spec_limit, cold_limit, shared) {
-                        SpeculativeBegin::Begun(job) => {
-                            cold_begun += 1;
-                            with alloc = out_callees.get().1 { out_callees.push((job, weight)) };
+                        if self.started.as_ref().is_some_and(|s| s.walk.how(callee) != How::Waiting) {
+                            frontier.shorten(sym, next_depth);
+                            continue;
                         }
-                        SpeculativeBegin::CachedReady => {
-                            with alloc = out_cached_ready.get().1 { out_cached_ready.push(sym) };
-                            if cached_steps < MAX_CACHED_PASSTHROUGH_STEPS {
-                                cached_steps += 1;
-                                with alloc = self.alloc {
-                                    expand_queue.push(callee);
-                                }
-                            }
-                        }
-                        SpeculativeBegin::Skipped => {}
                     }
+                    PrefetchPolicy::Profile(_) => {
+                        if unweighted && self.front.item_text_bytes(tabled).is_some_and(|len| len > cold_max_bytes) {
+                            continue;
+                        }
+                    }
+                }
+                match self.try_begin_speculative(callee, next_depth, spec_limit, cap, shared) {
+                    SpeculativeBegin::Begun(job) => {
+                        cold_begun += usize::from(unweighted);
+                        with alloc = out_callees.get().1 { out_callees.push((job, weight)) };
+                    }
+                    SpeculativeBegin::CachedReady => {
+                        with alloc = out_cached_ready.get().1 { out_cached_ready.push(sym) };
+                        if wave {
+                            cold_begun += usize::from(unweighted);
+                        } else if cached_steps < MAX_CACHED_PASSTHROUGH_STEPS {
+                            cached_steps += 1;
+                            with alloc = self.alloc { expand_queue.push(callee); }
+                        }
+                    }
+                    SpeculativeBegin::Skipped => {}
                 }
             }
         }
@@ -3023,7 +3047,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
     ) -> usize {
         if self.codes != Codes::Pooled
             || spec_limit == 0
-            || self.in_flight_speculative_count() >= spec_limit
+            || self.speculation_full(spec_limit)
             || self.speculative_begun >= self.max_total_speculative(spec_limit)
         {
             return 0;
@@ -3156,7 +3180,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         let initial_out_jobs = out_jobs.len();
         while !frontier.is_empty()
             && steps < MAX_WARMUP_FRONTIER_STEPS
-            && self.in_flight_speculative_count() < spec_limit
+            && !self.speculation_full(spec_limit)
             && out_jobs.len() < spec_limit
         {
             let mut best_idx = 0usize;
@@ -3337,7 +3361,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         self.prefetch_direct_callees(
             row,
             parent_depth,
-            pgo_weights,
+            PrefetchPolicy::Profile(pgo_weights),
             spec_limit,
             shared,
             out_callees,
@@ -3433,7 +3457,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         self.prefetch_direct_callees(
             row,
             parent_depth,
-            pgo_weights,
+            PrefetchPolicy::Profile(pgo_weights),
             spec_limit,
             shared,
             out_callees,

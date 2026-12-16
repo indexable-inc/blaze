@@ -9082,6 +9082,54 @@ enum Edges<'r, 's> {
     Selected(&'r [InstanceKey]),
 }
 
+/// Price small wrappers after eliminating ABI temporaries. Doing this
+/// once at the ownership transfer keeps every caller from redoing the work.
+pub(crate) fn prepare_inline_body<'a>(
+    original: blaze_lir::Verified<'_>,
+    traps: &[blaze_code::record::TrapSource],
+    name: &str,
+    arena: &mut blaze_own::HeapArena,
+    alloc: Alloc<'a>,
+) -> Result<blaze_lir::VerifiedFunc<Alloc<'a>>, BootstrapError<'a>> {
+    use blaze_lir::{Block, BlockKind, Op};
+    use blaze_lir::func::Inline;
+
+    let view = original.view();
+    let limit = blaze_lir::inline::InlinePolicy::default().max_callee_insts as usize;
+    if view.slots.is_empty() || view.len() <= blaze_lir::inline::TINY_INSTS
+        || view.len() > limit || !traps.is_empty()
+        || view.head.attrs & (FnAttrs::NAKED | FnAttrs::COLD | FnAttrs::NORETURN) != 0
+        || FnAttrs(view.head.attrs).inline() == Inline::Never
+        // Shape deduplication still needs to see every address taken.
+        || !view.data_relocs.is_empty() || !view.asm_operands.is_empty()
+        || view.ops.contains(&Op::FuncAddr.to_byte())
+    {
+        return Ok(original.to_verified_in(alloc));
+    }
+    // Include checked slice and collection accessors with a success/error
+    // branch. Keep exceptional control flow and trap ordinals untouched.
+    for index in 0..view.blocks() {
+        let block = Block(index as u32);
+        if view.block_kind(block) != BlockKind::Normal
+            || !matches!(view.op(view.terminator(block)), Op::Jump | Op::Br | Op::Switch | Op::Return)
+        {
+            return Ok(original.to_verified_in(alloc));
+        }
+    }
+    arena.reset();
+    let scratch = arena.alloc();
+    let compact = blaze_lir::simplify::simplify_linear(view, scratch).map_err(|err| {
+        BootstrapError::Build(fmt_msg(format_args!("simplifying inline body `{name}`: {err}"), alloc))
+    })?;
+    let verified = blaze_lir::verify_in(compact.view(), scratch).map_err(|err| {
+        BootstrapError::Build(fmt_msg(format_args!("invalid simplified LIR for `{name}`: {err}"), alloc))
+    })?;
+    if compact.view().len() >= view.len() {
+        return Ok(original.to_verified_in(alloc));
+    }
+    Ok(verified.to_verified_in(alloc))
+}
+
 impl<'s, 'a> Reachability<'s, 'a> {
     fn enqueue(
         &mut self,
@@ -9142,11 +9190,14 @@ impl<'s, 'a> Reachability<'s, 'a> {
             statics.reach(world, item, world.alloc)?;
         }
         let (key, _) = self.queue[self.current];
+        let func = prepare_inline_body(
+            built.func.verified(), &built.traps, display_name, &mut self.scratch, world.alloc,
+        )?;
         self.finish_local(functions, CompiledFn {
             symbol: Symbol(key.0.0),
             display_name,
             export_c_name,
-            func: built.func.verified().to_verified_in(world.alloc),
+            func,
             traps: world.bump.alloc_slice_copy(&built.traps),
             statics: world.bump.alloc_slice_copy(&built.statics),
             thread_locals: world.bump.alloc_slice_copy(&built.thread_locals),

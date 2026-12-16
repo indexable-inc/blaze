@@ -337,7 +337,8 @@ pub(crate) fn inline_guided_with_base_cache<A: Allocator + Copy>(
 // Use a tighter instruction budget even for repeated Always calls.
 const MAX_CALLER_INSTS: usize = 16_384;
 const MAX_CALLER_BLOCKS: usize = 4096;
-const TINY_INSTS: usize = 24;
+/// Bodies at or below this size are exempt from the discretionary repeat limit.
+pub const TINY_INSTS: usize = 24;
 
 impl InlinePolicy {
     /// Reject impossible candidates before binding trap columns or summarizing.

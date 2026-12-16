@@ -13,34 +13,10 @@ use blaze_own::{SharedAlloc, String, Vec};
 /// (Rule 18: strictly bounded memory).
 pub(crate) const TOP_FN_LIMIT: usize = 10;
 
-/// Zero-valued [`LowerBreakdown`] helper for tests without relying on `Default` or `Copy`.
+/// Empty timing data for synthetic profile entries.
 #[cfg(test)]
-#[inline]
-pub(crate) const fn zero_lower_breakdown() -> LowerBreakdown {
-    LowerBreakdown {
-        open_names: Duration::ZERO,
-        lower_body: Duration::ZERO,
-        type_record: Duration::ZERO,
-        table_facts: Duration::ZERO,
-        consts: Duration::ZERO,
-        coro_lay: Duration::ZERO,
-        resolve_refs: Duration::ZERO,
-    }
-}
-
-/// Copies all seven `Duration` fields of [`LowerBreakdown`] without triggering `clone_on_copy`
-/// or requiring `LowerBreakdown: Copy`.
-#[inline]
-const fn copy_breakdown(b: &LowerBreakdown) -> LowerBreakdown {
-    LowerBreakdown {
-        open_names: b.open_names,
-        lower_body: b.lower_body,
-        type_record: b.type_record,
-        table_facts: b.table_facts,
-        consts: b.consts,
-        coro_lay: b.coro_lay,
-        resolve_refs: b.resolve_refs,
-    }
+pub(crate) fn zero_lower_breakdown() -> LowerBreakdown {
+    LowerBreakdown::default()
 }
 
 /// Borrowed comparison key shared by [`FnCompileStat`] and [`MakeSizes`] so fast-path rejection
@@ -68,7 +44,7 @@ impl<'a> FnCompileKey<'a> {
         Self {
             name: label,
             lower_ns: u64::try_from(sizes.lower.as_nanos()).unwrap_or(u64::MAX),
-            lower_breakdown: copy_breakdown(&sizes.lower_breakdown),
+            lower_breakdown: sizes.lower_breakdown,
             build_ns: u64::try_from(sizes.build.as_nanos()).unwrap_or(u64::MAX),
             emit_ns: u64::try_from(sizes.emit.as_nanos()).unwrap_or(u64::MAX),
             insts: sizes.insts,
@@ -136,7 +112,7 @@ impl FnCompileStat {
         Self {
             name,
             lower_ns: key.lower_ns,
-            lower_breakdown: copy_breakdown(&key.lower_breakdown),
+            lower_breakdown: key.lower_breakdown,
             build_ns: key.build_ns,
             emit_ns: key.emit_ns,
             insts: key.insts,
@@ -150,7 +126,7 @@ impl FnCompileStat {
         FnCompileKey {
             name: self.name.as_str(),
             lower_ns: self.lower_ns,
-            lower_breakdown: copy_breakdown(&self.lower_breakdown),
+            lower_breakdown: self.lower_breakdown,
             build_ns: self.build_ns,
             emit_ns: self.emit_ns,
             insts: self.insts,
@@ -258,13 +234,14 @@ impl CompileTopStats {
 }
 
 struct StackBuf {
-    buf: [u8; 64],
+    // Include a full 128-bit owner, count and peak duration in the type_record column.
+    buf: [u8; 160],
     len: usize,
 }
 
 impl StackBuf {
     fn new() -> Self {
-        Self { buf: [0u8; 64], len: 0 }
+        Self { buf: [0u8; 160], len: 0 }
     }
 
     fn as_str(&self) -> &str {
@@ -340,6 +317,11 @@ fn format_lower_top_col(b: &LowerBreakdown) -> StackBuf {
             let _ = buf.write_str(" ");
             let _ = write_ms1(&mut buf, ns);
             let _ = buf.write_str("ms");
+            if let ("type_record", Some(peak)) = (name, b.type_record_peak) {
+                let _ = write!(buf, " (n={} max={:?} ", b.type_record_count, peak.source);
+                let _ = write_ms1(&mut buf, peak.ns);
+                let _ = write!(buf, "ms owner={:032x})", peak.owner.0);
+            }
         }
         None => {
             let _ = buf.write_str("-");
@@ -578,6 +560,12 @@ mod tests {
         let mut breakdown = zero_lower_breakdown();
         breakdown.open_names = Duration::from_millis(1);
         breakdown.type_record = Duration::from_micros(7_200);
+        breakdown.type_record_count = 3;
+        breakdown.type_record_peak = Some(blaze_ladder::run::make_one::TypeRecordPeak {
+            owner: blaze_typeck::ItemKey(0xab),
+            source: blaze_ladder::seam::TypeRecordSource::Check,
+            ns: 5_100_000,
+        });
         breakdown.resolve_refs = Duration::from_millis(2);
         top.record_key(&FnCompileKey {
             name: "my_crate::big_parser::parse_expr",
@@ -596,7 +584,7 @@ mod tests {
         assert!(rendered.contains("build top-10 slowest compiled fns:"), "{rendered}");
         assert!(rendered.contains("build top-10 largest compiled fns (by LIR insts / frame_estimate):"), "{rendered}");
         assert!(rendered.contains("42.3ms (10.1/25.4/6.8)"), "{rendered}");
-        assert!(rendered.contains("type_record 7.2ms"), "{rendered}");
+        assert!(rendered.contains("type_record 7.2ms (n=3 max=Check 5.1ms owner=000000000000000000000000000000ab)"), "{rendered}");
         assert!(rendered.contains("12450"), "{rendered}");
         assert!(rendered.contains("312"), "{rendered}");
         assert!(rendered.contains("142.5"), "{rendered}");

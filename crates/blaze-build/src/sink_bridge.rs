@@ -187,6 +187,7 @@ pub fn select_stage_b_cold_direct_isel<'a>(
 pub struct AirDirectPlan<'a> {
     blocks: u32,
     slots: Guarded<'a, CompactVec<SlotRec>>,
+    normal_calls: Guarded<'a, CompactVec<u32>>,
     insts: u32,
 }
 
@@ -194,6 +195,9 @@ impl AirDirectPlan<'_> {
     pub fn blocks(&self) -> u32 { self.blocks }
     pub fn insts(&self) -> u32 { self.insts }
     pub fn slots(&self) -> &[SlotRec] { self.slots.0.as_slice() }
+
+    /// Direct calls from normal blocks, by function directory place.
+    pub fn normal_calls(&self) -> &[u32] { self.normal_calls.0.as_slice() }
 }
 
 /// Non-coroutine LIR from either ordinary lowering or a rejected direct stream.
@@ -234,10 +238,12 @@ struct Journal {
     words: Vec<u32>,
     tys: Vec<u16>,
     edges: Vec<(Block, Block)>,
+    cold_blocks: CompactVec<u32>,
 }
 
 impl DropWith<Alloc<'_>> for Journal {
     fn drop_with(self, alloc: Alloc<'_>) {
+        self.cold_blocks.drop_with(alloc);
         self.edges.drop_with(alloc);
         self.tys.drop_with(alloc);
         self.words.drop_with(alloc);
@@ -288,6 +294,7 @@ impl Journal {
 /// layout separately on begin. Keep branch operands symbolic until encoding.
 struct ColdAirSink<'a> {
     journal: Guarded<'a, Journal>,
+    normal_calls: Guarded<'a, CompactVec<u32>>,
     verifier: blaze_lir::StreamVerifier<Alloc<'a>>,
     direct: DirectFastIselSink<'a>,
     os: blaze_tier::Os,
@@ -303,7 +310,9 @@ impl<'a> ColdAirSink<'a> {
                 words: Vec::new(),
                 tys: Vec::new(),
                 edges: Vec::new(),
+                cold_blocks: CompactVec::new(),
             }, alloc),
+            normal_calls: guard(CompactVec::new(), alloc),
             verifier: blaze_lir::StreamVerifier::new(alloc),
             direct: DirectFastIselSink::new(names, opts, alloc),
             os: opts.machine.os,
@@ -326,6 +335,10 @@ impl<'a> LirSink<Alloc<'a>> for ColdAirSink<'a> {
         let direct = <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::create_block(&mut self.direct, kind);
         assert_eq!(id, direct);
         self.eligible &= !kind.is_landing();
+        // IDs increase in creation order, even for out-of-order layout.
+        if kind == BlockKind::Cold {
+            with alloc = self.journal.1 { self.journal.0.cold_blocks.push(id.0); }
+        }
         id
     }
 
@@ -378,6 +391,12 @@ impl<'a> LirSink<Alloc<'a>> for ColdAirSink<'a> {
         if self.verifier.is_valid() {
             with alloc = alloc {
                 journal.edges.extend_from_iter(fixups.iter().map(|&i| (self.current, Block(extra[i as usize]))));
+                // The verifier has checked the direct callee operand. Landing
+                // pads already force materialization. Keep places here so the
+                // JIT never has to replay the journal or decode machine code.
+                if matches!(op, Op::Call | Op::TailCall) && journal.cold_blocks.as_slice().binary_search(&self.current.0).is_err() {
+                    self.normal_calls.0.push(tables.refs[extra[0] as usize].place);
+                }
             }
             <DirectFastIselSink<'a> as LirSink<Alloc<'a>>>::push_op_with_tables(
                 &mut self.direct, val, op, flags, ty, data, extra, fixups, attrs, loc, tables,
@@ -408,6 +427,7 @@ impl<'a> LirSink<Alloc<'a>> for ColdAirSink<'a> {
             AirDirectPlan {
                 blocks: places.len() as u32,
                 slots: guard(CompactVec::from_slice(&tables.slots), alloc),
+                normal_calls: self.normal_calls,
                 insts: journal.tys.len() as u32,
             }
         };
@@ -821,6 +841,41 @@ mod tests {
             assert!(has_cycle(&places, &edges));
             counting.check().expect("cyclic scan released scratch");
         }
+    }
+
+    #[test]
+    fn streamed_calls_keep_only_normal_block_places() {
+        struct Calls;
+        impl Names for Calls {
+            fn name(&self, _: Outside) -> Option<Named<'_>> { Some(Named::C("callee")) }
+            fn routines(&self) -> RoutinePlaces { RoutinePlaces::NONE }
+        }
+        let alloc = heap().alloc();
+        let opts = DirectIselOpts::new(MACHINE, CallMode::DirectBl);
+        let mut b = Builder::with_sink(64, alloc, ColdAirSink::new(&Calls, opts, alloc));
+        let word = [Param::of(Ty::I64)];
+        let sig = b.sig(Conv::C, Variadic::No, &word, &word);
+        b.set_signature(sig);
+        let hot = b.reference(RefKind::Func, 8);
+        let cold = b.reference(RefKind::Func, 9);
+        let entry = b.create_block(BlockKind::Normal);
+        let error = b.create_block(BlockKind::Cold);
+        let normal = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let zero = b.iconst(Ty::I64, 0);
+        let cond = b.icmp(blaze_lir::IntCond::Eq, x, zero);
+        b.br(Flags::NONE, cond, (error, &[]), (normal, &[]));
+        for (block, callee) in [(normal, hot), (error, cold)] {
+            b.begin(block);
+            let y = b.call(Flags::NONE, callee, sig, &[x]);
+            b.ret(&[y]);
+        }
+        let ColdSelection::Direct(plan, selected) = b.finish_sink().expect("verify calls") else {
+            panic!("expected eligible direct calls");
+        };
+        selected.expect("select calls");
+        assert_eq!(plan.normal_calls(), &[8]);
     }
 
     #[test]

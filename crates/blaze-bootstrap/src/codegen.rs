@@ -733,27 +733,66 @@ fn emission_imports(imports: &mut [ImportedRef]) -> &[ImportedRef] {
 #[cfg(test)]
 #[test]
 fn midopt_inlines_ub_guard_through_wrapper_over_trivial_limit() {
-    check_midopt_wrapper(false, false);
+    check_midopt_wrapper(false, false, None);
 }
 
 #[cfg(test)]
 #[test]
 fn midopt_inlines_open_wrapper_preserving_foreign_place() {
-    check_midopt_wrapper(true, false);
+    check_midopt_wrapper(true, false, None);
 }
 
 #[cfg(test)]
 #[test]
 fn nested_inline_copies_preserve_sparse_trap_sources_and_explicit_codes() {
-    check_midopt_wrapper(false, true);
+    check_midopt_wrapper(false, true, None);
 }
 
 #[cfg(test)]
-fn check_midopt_wrapper(open: bool, sourced: bool) {
+#[test]
+fn repeated_wrappers_are_costed_after_slot_elimination() {
+    use blaze_lir::func::Inline;
+    for hint in [Inline::None, Inline::Hint, Inline::Always] {
+        check_midopt_wrapper(false, false, Some(hint));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn oversized_slot_wrapper_keeps_its_original_body() {
+    use blaze_lir::builder::{MemAttrs, Param, Variadic};
+    use blaze_lir::func::{Conv, Inline, SlotKind};
+    use blaze_lir::{BlockKind, Builder, Flags, Full, Ty};
+
+    let arena = HeapArena::new();
+    let alloc = arena.alloc();
+    let mut b = Builder::<_, Full>::new_in(64, alloc);
+    let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+    b.set_signature(sig);
+    b.set_attrs(FnAttrs::default().with_inline(Inline::Hint));
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let slot = b.slot(8, 3, SlotKind::Temp);
+    let addr = b.slot_addr(slot);
+    let value = b.iconst(Ty::I64, 1);
+    for _ in 0..InlinePolicy::default().max_callee_insts {
+        b.store(Flags::NONE, value, addr, 0, MemAttrs::aligned(3));
+    }
+    let output = b.load(Ty::I64, Flags::NONE, addr, 0, MemAttrs::aligned(3));
+    b.ret(&[output]);
+    let raw = b.finish_verified().unwrap();
+    let prepared = crate::front::prepare_inline_body(
+        raw.verified(), &[], "large", &mut HeapArena::new(), alloc,
+    ).unwrap();
+    assert_eq!(prepared.view(), raw.view());
+}
+
+#[cfg(test)]
+fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::func::Inline>) {
     use blaze_build::compiled_world::{AirRow, CheckedBodyRow, CompiledWorldBuilder, OutlineRow};
     use blaze_code::record::TrapKind;
-    use blaze_lir::builder::{Param, Variadic};
-    use blaze_lir::func::{Conv, Inline};
+    use blaze_lir::builder::{MemAttrs, Param, Variadic};
+    use blaze_lir::func::{Conv, Inline, SlotKind};
     use blaze_lir::{BlockKind, Builder, Flags, Full, Ty};
 
     let arena = HeapArena::new();
@@ -780,6 +819,10 @@ fn check_midopt_wrapper(open: bool, sourced: bool) {
         b.set_signature(sig);
         if i == 2 {
             b.set_attrs(FnAttrs::default().with_inline(Inline::Always));
+        } else if i == 1 {
+            if let Some(hint) = repeated {
+                b.set_attrs(FnAttrs::default().with_inline(hint));
+            }
         }
         let entry = b.create_block(BlockKind::Normal);
         b.begin(entry);
@@ -802,7 +845,32 @@ fn check_midopt_wrapper(open: bool, sourced: bool) {
         } else {
             let local = b.reference(RefKind::Func, u32::from(open && i == 1));
             let mut result = b.call(Flags::NONE, local, sig, &[]);
-            if sourced && i == 0 {
+            if repeated.is_some() && i == 0 {
+                // Five uses, as in core's copy_from_slice_impl -> slice::len.
+                for _ in 1..5 {
+                    let again = b.call(Flags::NONE, local, sig, &[]);
+                    result = b.binary(Op::Add, Flags::NONE, result, again);
+                }
+            } else if repeated.is_some() && i == 1 {
+                let continuation = b.create_block(BlockKind::Normal);
+                if repeated == Some(Inline::Hint) {
+                    let empty = b.create_block(BlockKind::Normal);
+                    let zero = b.iconst(Ty::I8, 0);
+                    let check = b.icmp(blaze_lir::IntCond::Eq, result, zero);
+                    b.br(Flags::NONE, check, (empty, &[]), (continuation, &[]));
+                    b.begin(empty);
+                    b.ret(&[zero]);
+                } else {
+                    b.jump((continuation, &[]));
+                }
+                b.begin(continuation);
+                let slot = b.slot(1, 0, SlotKind::Temp);
+                let addr = b.slot_addr(slot);
+                for _ in 0..12 {
+                    b.store(Flags::NONE, result, addr, 0, MemAttrs::aligned(0));
+                    result = b.load(Ty::I8, Flags::NONE, addr, 0, MemAttrs::aligned(0));
+                }
+            } else if sourced && i == 0 {
                 let middle = b.create_block(BlockKind::Cold);
                 let resume = b.create_block(BlockKind::Normal);
                 let zero = b.iconst(Ty::I8, 0);
@@ -836,8 +904,21 @@ fn check_midopt_wrapper(open: bool, sourced: bool) {
             b.begin(exit);
         }
         b.ret(&[value]);
+        let raw = b.finish_verified().unwrap();
+        let func = if repeated.is_some() && i == 1 {
+            assert!(raw.view().len() > blaze_lir::inline::TINY_INSTS);
+            let compact = crate::front::prepare_inline_body(
+                raw.verified(), &[], display_name, &mut HeapArena::new(), alloc,
+            ).unwrap();
+            assert!(compact.view().len() <= blaze_lir::inline::TINY_INSTS);
+            assert_eq!(compact.view().head.attrs, raw.view().head.attrs);
+            assert_eq!(compact.view().refs, raw.view().refs);
+            compact
+        } else {
+            raw
+        };
         functions.push(CompiledFn {
-            symbol, display_name, export_c_name: None, func: b.finish_verified().unwrap(),
+            symbol, display_name, export_c_name: None, func,
             traps: if sourced { sources[i] } else { &[] }, statics: &[], thread_locals: &[], vtables: &[],
             foreign: if i == 1 && open { &[(0, "external")] } else { &[] },
         });

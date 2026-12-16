@@ -2426,6 +2426,43 @@ mod tests {
     }
 
     #[test]
+    fn next_free_worker_takes_fresh_or_promoted_demand_before_max_weight_prefetch() {
+        // A single slot leaves no demand reserve to mask a priority inversion.
+        let alloc = blaze_own::testing::heap().alloc();
+        let run = RunId(0);
+        let worker = JitWorkerId(0);
+        for promote in [false, true] {
+            let mut sched = JitScheduler::new(JitConfig::new(1, 0, Nanos(100)), alloc).expect("scheduler");
+            let mut out = GuardedVec::new_in(alloc);
+            for (symbol, weight) in [(sym(1), 1), (sym(2), u64::MAX), (sym(3), 0)] {
+                if !promote && symbol == sym(3) {
+                    continue;
+                }
+                sched
+                    .step(JitEvent::EnqueueSpeculative { run, symbol, weight, now: Nanos(1) }, &mut out)
+                    .expect("prefetch");
+            }
+            let waiter = Waiter { run, thread: ThreadId(7), slot: None, asked_at: Nanos(2) };
+            sched.step(JitEvent::DemandTrap { run, symbol: sym(3), waiter }, &mut out).expect("demand");
+            assert_eq!(
+                out.as_slice(),
+                &[JitEffect::DispatchCompile { worker, run, symbol: sym(1), class: JobClass::Speculative }]
+            );
+            out.clear();
+            sched
+                .step(JitEvent::CompileFinished { worker, run, symbol: sym(1), ok: true, now: Nanos(3) }, &mut out)
+                .expect("free worker");
+            assert_eq!(
+                out.as_slice(),
+                &[
+                    JitEffect::FinishSpeculative { run, symbol: sym(1) },
+                    JitEffect::DispatchCompile { worker, run, symbol: sym(3), class: JobClass::Demand },
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn jit_scheduler_demand_bound_queue_vs_execution_and_hard_cap() {
         let alloc = blaze_own::testing::heap().alloc();
         let cfg = JitConfig {

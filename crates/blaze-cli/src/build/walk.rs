@@ -339,6 +339,7 @@ fn emitted_row(row: usize, symbol: [u8; 32], result: CompileSuccess) -> WalkComp
         adopted_handoff: false,
         pending: None,
         lir_bytes: None,
+        wave_calls: None,
         poly_artifact: None,
         built_lir_key: None,
         dep_body_ir: None,
