@@ -719,7 +719,18 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
     if let Some(tls) = program.tls.filter(|tls| !has(tls.ender)) {
         return Err(ExportError::TlsEnderNotPlaced { ender: tls.ender }.into());
     }
-    let start = LinearGuard::new(start_with_mode(program.entry, program.tls, platform, link_mode)?, move |s| {
+    // ExitProcess bypasses the UCRT callback table. Only pull in the CRT when the
+    // program uses atexit, leaving freestanding Windows binaries independent of it.
+    let mut windows_exit = WindowsExit::Process;
+    if platform.is_windows() {
+        let atexit = Symbol::of_name("atexit");
+        if program.functions.iter().any(|f| f.record.name(atexit).is_some())
+            || program.data.iter().any(|d| d.outside.iter().any(|&(_, name)| name == "atexit"))
+        {
+            windows_exit = WindowsExit::Crt;
+        }
+    }
+    let start = LinearGuard::new(start_with_exit(program.entry, program.tls, platform, link_mode, windows_exit)?, move |s| {
         with alloc = alloc { s.free() }
     });
     let pinned_exports = LinearGuard::new(
@@ -799,7 +810,14 @@ fn export_records_par_inner<'a, R: ExportRunner, S: EmitSink>(
         }
         Platform::WindowsX86_64 | Platform::WindowsArm64 => (pe::plan_for(), 0u64, 0u64),
     };
-    let tls_plan = program.tls.map(|t| TlsPlan { descriptor: t.descriptor, initial_root });
+    // The Windows loader initializes static TLS for the executable and every new thread.
+    // Explicit runtime plans still go through start_with_exit, which refuses them on Windows.
+    let tls_plan = match program.tls {
+        None if platform == Platform::WindowsArm64 && program.data.iter().any(|d| d.target.space == Space::Tls) => {
+            Some(TlsPlan { descriptor: blaze_code::tls::windows_descriptor(), initial_root: 0 })
+        }
+        runtime => runtime.map(|t| TlsPlan { descriptor: t.descriptor, initial_root }),
+    };
     let t_eh_room = runner.now_ns();
     let room = eh_room_with_par(&members, program.personality, platform, program.natives, runner)?;
     times.eh_room_ns = runner.now_ns().saturating_sub(t_eh_room);

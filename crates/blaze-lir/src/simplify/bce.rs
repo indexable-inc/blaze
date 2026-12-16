@@ -1577,6 +1577,7 @@ impl<A: Allocator> FactView<'_, A> {
                 None
             }
         }
+        None
     }
 }
 

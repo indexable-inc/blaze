@@ -9239,7 +9239,7 @@ pub fn compile_reachable<'a>(
 ) -> Result<Option<CompiledProgram<'a>>, BootstrapError<'a>> {
     let traversal = blaze_own::HeapArena::new();
     let work = traversal.alloc();
-    let Some(mut state) = prepare_lowering(names, crates, sources, extra_envs, bin_krate, persistent, check_items,
+    let Some(mut state) = prepare_lowering(names, crates, sources, extra_envs, bin_krate, persistent, heap, check_items,
         work, false, progress)? else { return Ok(None) };
     walk(&mut state, crates, persistent, heap, runner, trace, progress, None, work)?;
     let Lowering { world, seen, mut functions, statics, entry, seen_statics, tables, .. } = state;
@@ -9499,9 +9499,9 @@ fn prepare_lowering<'s, 'a>(
     progress: &mut dyn FnMut(&str) -> Result<(), BootstrapError<'a>>,
 ) -> Result<Option<Lowering<'s, 'a>>, BootstrapError<'a>> {
     let bump = persistent.bump();
-    let alloc = bump.alloc();
-    let mut world = BootstrapWorld::build(names, crates, bin_krate, sources, extra_envs, bump)?;
-    let (main_item, entry_kind) = world.find_main(bin_krate)?;
+    let alloc = heap.alloc();
+    let mut world = BootstrapWorld::build(names, crates, bin_krate, sources, extra_envs, bump, alloc)?;
+    let main_item = world.find_main(bin_krate)?;
 
     let mut ground_tys = PortableTys::new_in(bump.alloc());
     let mut layouts = Layouts::new_in(bump.alloc());
