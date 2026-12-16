@@ -561,11 +561,12 @@ fn step_wf_in<T: Tys, F: Facts>(
         TyKind::Alias(_, AliasKind::Projection, d, args) => {
             let a = cx.assoc(d)?;
             let Some(tr) = a.trait_ else { return Err(malformed()) };
-            if a.parent_generics > args.len || a.parent_generics == 0 {
+            let parent = crate::alias::object_parent_generics(cx, a, args);
+            if parent > args.len || parent == 0 {
                 return Err(malformed());
             }
             let all = cx.list_small(args);
-            let trait_args = cx.mk_list(&all[..a.parent_generics as usize])?;
+            let trait_args = cx.mk_list(&all[..parent as usize])?;
             preds.push(Pred::Trait { trait_: tr, args: trait_args, polarity: Polarity::Positive });
             let td = cx.trait_def(tr)?;
             for &p in td.where_clauses {

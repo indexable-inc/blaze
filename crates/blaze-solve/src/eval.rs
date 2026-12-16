@@ -2545,13 +2545,13 @@ impl<'a, E: Emit> Solver<'a, E> {
     /// Slot identities must not survive rollback and reuse of inference variable indices.
     fn rollback<T: Tys>(&mut self, tys: &mut T, snap: T::Snapshot) {
         tys.rollback_to(snap);
-        self.scratch.bound_regions.clear();
+        self.scratch.bound_vars.clear();
     }
 
     /// Instantiates the frame's input (`instantiate_canonical`), enters its binder
     /// (`enter_forall`), and computes the path kind of its nested steps.
     fn start<T: Tys, F: Facts>(&mut self, tys: &mut T, facts: &F, top: usize) -> Result<(), Stop> {
-        self.scratch.bound_regions.clear();
+        self.scratch.bound_vars.clear();
         let input = self.frames[top].input;
         if self.scratch.why_no {
             self.why.framed(input);
@@ -3637,8 +3637,12 @@ fn step_other<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand, rule: Ru
         Rule::ConstArgHasType => {
             let Pred::ConstArgHasType { ct, ty } = cx.goal.pred else { return Err(bad()) };
             let ty = cx.resolve(ty);
-            // cx.kind shallow-resolves the const before inspecting its value tag.
-            match cx.kind(ct) {
+            // Only a const-sorted placeholder can carry type evidence.
+            let kind = cx.kind(ct);
+            if kind != TyKind::Error && !crate::term::is_const(kind) {
+                return Ok(Step::No);
+            }
+            match kind {
                 TyKind::ConstValue(vt, _) => {
                     let ct_ty = cx.mk(match vt {
                         ValTy::Bool => TyKind::Bool,
@@ -3700,7 +3704,7 @@ fn step_other<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &Cand, rule: Ru
             let kind = cx.kind(t);
             if matches!(kind, TyKind::ConstValue(..) | TyKind::ConstParam(_) | TyKind::Error) {
                 Step::Done(Certainty::Yes)
-            } else if matches!(kind, TyKind::Infer(_) | TyKind::Alias(_, AliasKind::Const, ..) | TyKind::Placeholder(..)) {
+            } else if crate::term::is_const(kind) && !matches!(kind, TyKind::Bound(..)) {
                 Step::Done(Certainty::Ambiguous)
             } else {
                 Step::No
@@ -4007,6 +4011,7 @@ fn arg_shape<T: Tys>(tys: &T, t: Ty) -> crate::error::ArgShape {
         TyKind::ReStatic | TyKind::ReParam(_) | TyKind::ReErased | TyKind::ReBound(..) | TyKind::RePlaceholder(..) => ArgShape::Region,
         TyKind::Infer(v) if v.kind == VarKind::Region => ArgShape::Region,
         TyKind::Infer(v) if v.kind == VarKind::Const => ArgShape::Const,
+        TyKind::Bound(..) | TyKind::Placeholder(..) if crate::term::is_const(k) => ArgShape::Const,
         TyKind::ConstValue(..) | TyKind::ConstParam(_) => ArgShape::Const,
         TyKind::Bound(..) | TyKind::Canonical(_) => ArgShape::Bound,
         TyKind::Alias(_, _, d, _) => ArgShape::Alias(d),

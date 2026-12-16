@@ -14,7 +14,7 @@ use blaze_formal::octagon::{
     BoundsCheckElidedProof, BoundsProofError, OctAssign, OctConstraint, Octagon, VarId,
 };
 use blaze_formal::{FormalError, ProofDigest};
-use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, Vec, with_brand};
+use blaze_own::{Alloc, BrandedAlloc, DropWith, LinearGuard, Vec};
 
 use crate::body::{BinOp, BodyView, Expr, Pat, Stmt, UnOp};
 use crate::ids::{ExprId, PatId, StmtId};
@@ -602,11 +602,8 @@ pub fn verify_contract_clauses<'a>(
         });
     }
 
-    with_brand(|brand| {
-        let ba = BrandedAlloc::new(alloc, brand);
-        let mut oct = LinearGuard::new(Octagon::top(var_count, &ba)?, |o: Octagon<'_>| {
-            o.drop_with(&ba)
-        });
+    BrandedAlloc::scope(alloc, |ba| {
+        let mut oct = LinearGuard::new(Octagon::top(var_count, ba)?, |o: Octagon<'_>| o.drop_with(ba));
 
         // 1. Assert all `requires(...)` preconditions and verify satisfiability.
         for &(expr, c) in requires {
@@ -643,7 +640,7 @@ pub fn verify_contract_clauses<'a>(
 
         // 4. Verify every `ensures(...)` postcondition is entailed by the closed exit DBM.
         for &(expr, c) in ensures {
-            check_entailed_or_violated(&oct, c, expr, &ba)?;
+            check_entailed_or_violated(&oct, c, expr, ba)?;
         }
 
         Ok(ContractProof {
@@ -671,11 +668,8 @@ pub fn verify_call_precondition<'a>(
         });
     }
 
-    with_brand(|brand| {
-        let ba = BrandedAlloc::new(alloc, brand);
-        let mut oct = LinearGuard::new(Octagon::top(var_count, &ba)?, |o: Octagon<'_>| {
-            o.drop_with(&ba)
-        });
+    BrandedAlloc::scope(alloc, |ba| {
+        let mut oct = LinearGuard::new(Octagon::top(var_count, ba)?, |o: Octagon<'_>| o.drop_with(ba));
         for &fact in caller_facts {
             oct.add_constraint(fact)?;
         }
@@ -683,7 +677,7 @@ pub fn verify_call_precondition<'a>(
         for &(expr, req) in callee_requires {
             if !entails_contract(&oct, req)? {
                 let mut probe =
-                    LinearGuard::new(oct.clone_in(&ba)?, |o: Octagon<'_>| o.drop_with(&ba));
+                    LinearGuard::new(oct.clone_in(ba)?, |o: Octagon<'_>| o.drop_with(ba));
                 probe.add_constraint(req)?;
                 probe.close();
                 return Err(ContractViolation::PreconditionViolated {
@@ -808,11 +802,8 @@ pub fn prove_wire_offset<'a>(
             max: MAX_CONTRACT_VARS,
         });
     }
-    with_brand(|brand| {
-        let ba = BrandedAlloc::new(alloc, brand);
-        let mut oct = LinearGuard::new(Octagon::top(var_count, &ba)?, |o: Octagon<'_>| {
-            o.drop_with(&ba)
-        });
+    BrandedAlloc::scope(alloc, |ba| {
+        let mut oct = LinearGuard::new(Octagon::top(var_count, ba)?, |o: Octagon<'_>| o.drop_with(ba));
         for &c in requires {
             oct.add_constraint(c)?;
         }
@@ -834,6 +825,38 @@ mod tests {
     use super::*;
     use crate::fixture::Bb;
     use crate::ids::ItemKey;
+
+    #[test]
+    fn contract_scopes_release_octagons_and_probes_before_returning() {
+        use blaze_own::Erased;
+        use blaze_own::testing::{Counting, TestHeap};
+
+        let heap = Erased::new(Counting::new(TestHeap));
+        let alloc = Alloc::of(&heap);
+        let off = VarId(0);
+        let len = VarId(1);
+        let facts = [
+            OctConstraint::Lower { var: off, bound: 0 },
+            OctConstraint::Diff { lhs: off, rhs: len, bound: -4 },
+        ];
+        let requires = [(ExprId(1), facts[0]), (ExprId(2), facts[1])];
+        let impossible = [(ExprId(3), OctConstraint::Upper { var: off, bound: -1 })];
+
+        assert!(matches!(
+            verify_contract_clauses(2, &requires, &[], &[], &impossible, alloc),
+            Err(ContractViolation::PostconditionViolated { .. })
+        ));
+        heap.inner().assert_empty();
+        assert!(matches!(
+            verify_call_precondition(2, &facts, &impossible, alloc),
+            Err(ContractViolation::PreconditionViolated { provably_false: true, .. })
+        ));
+        heap.inner().assert_empty();
+
+        let proof = prove_wire_offset(2, &facts, off, 4, len, alloc).expect("four bytes available");
+        heap.inner().assert_empty();
+        assert_eq!(proof.width(), 4);
+    }
 
     #[test]
     fn unsupported_clauses_cannot_disappear_from_a_conjunction() {

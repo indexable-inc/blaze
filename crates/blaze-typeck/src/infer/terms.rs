@@ -41,7 +41,7 @@ impl super::InferCtxIn<'_, '_> {
 // Solver-created slots are dense, starting at zero. Keep them verbatim so
 // assembly and fold can index their binder lists. Canonical words include
 // the entire slot but interpret the universe and depth independently.
-const CONST_SLOT: u32 = 1 << 31;
+use s::CONST_SLOT;
 const INDIRECT: u32 = 1 << 30;
 const _: () = assert!(blaze_solve::canon::MAX_VARS < INDIRECT);
 
@@ -474,13 +474,26 @@ impl<'a> Terms<'a> {
         }
     }
 
-    /// The solver header carries only ABI and safety. Recover the local
-    /// binder from the signature, skipping closed subgraphs. A nested
-    /// function or existential predicate introduces its own De Bruijn level.
-    pub(super) fn fn_ptr(&mut self, io: List, h: s::FnPtrHeader) -> Result<Ty, SolveError> {
+    /// Infer a portable signature's binder or validate an explicit one.
+    /// A nested function or existential predicate introduces its own De Bruijn level.
+    pub(super) fn fn_ptr(
+        &mut self, io: List, h: s::FnPtrHeader, declared: Option<blaze_solve::tys::FnBinder>,
+    ) -> Result<Ty, SolveError> {
         use blaze_solve::Tys as _;
         use s::Children;
 
+        // Even nullary signatures contain an output. The shared list pool
+        // also stores consts, regions and existential rows, none valid here.
+        let args = self.cx.tys.list(io);
+        if args.is_empty() {
+            return Err(sort(io.node().bits(), Met::List));
+        }
+        for &arg in args {
+            let Some(ty) = arg.ty() else { return Err(sort(arg.bits(), met(arg.node()))) };
+            if self.cx.tys.as_pred(ty).is_some() {
+                return Err(sort(arg.bits(), Met::Ty));
+            }
+        }
         let mut count = 0;
         if self.cx.tys.node_flags(io.node()).outer_binder() != 0 {
             let alloc = self.cx.tys.allocator();
@@ -524,7 +537,23 @@ impl<'a> Terms<'a> {
                 }
             }
         }
-        Ok(self.cx.tys.fn_ptr(io, b_header(h, count)))
+        let Some(binder) = declared else {
+            return Ok(self.cx.tys.fn_ptr(io, b_header(h, count)));
+        };
+        if binder.bound_vars > 0x7ff || binder.effects.is_some_and(|bits| bits > 0x3ff) {
+            return Err(SolveError::Limit(blaze_solve::error::Limit::Arena));
+        }
+        if count > binder.bound_vars {
+            return Err(SolveError::Malformed(Malformed::Param {
+                index: u32::from(count - 1), args: u32::from(binder.bound_vars),
+                at: core::panic::Location::caller(), goal: None, head: None,
+            }));
+        }
+        let mut header = b_header(h, binder.bound_vars);
+        if let Some(bits) = binder.effects {
+            header = header.with_effects(blaze_ty::effect_ty::EffectSet::from_bits(bits));
+        }
+        Ok(self.cx.tys.fn_ptr(io, header))
     }
 
     /// Keep placeholder universes visible to subsequent fresh variables.
@@ -841,6 +870,62 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
         SFlags(out)
     }
 
+    fn slot_index(&self, original: STy, slot: u32) -> u32 {
+        if slot & INDIRECT == 0 {
+            return slot & !CONST_SLOT;
+        }
+        // Only kind(original) can issue an indirect slot to an arena walk.
+        self.raw_slot(slot, matches!(self.kind(original), K::Bound(..))).expect("interned slot")
+    }
+
+    fn mk_slot(&mut self, bound: bool, level: u32, index: u32, konst: bool) -> Result<STy, SolveError> {
+        let node = if bound {
+            if konst { self.cx.tys.const_bound(level, index).node() } else { self.cx.tys.bound(level, index).node() }
+        } else {
+            let u = self.enter_universe(level)?;
+            if konst { self.cx.tys.const_placeholder(u, index).node() } else { self.cx.tys.placeholder(u, index).node() }
+        };
+        Ok(STy(node.bits()))
+    }
+
+    fn region_param(&self, t: STy, index: u32) -> (Option<SDef>, u32) {
+        if index < SCOPED_PARAM {
+            return (None, index);
+        }
+        let r = self.region(t).expect("region parameter from Terms::kind");
+        match self.cx.tys.region_kind(r) {
+            RegionKind::LateParam(d, i) => (Some(self.sdef(d)), i),
+            RegionKind::EarlyParam(i) => (None, i),
+            RegionKind::Bound(..) | RegionKind::Static | RegionKind::Var(_) | RegionKind::Placeholder(..)
+            | RegionKind::Erased | RegionKind::Error | RegionKind::Canonical(_) => unreachable!("not a region parameter"),
+        }
+    }
+
+    fn mk_region_param(&mut self, scope: Option<SDef>, index: u32) -> Result<STy, SolveError> {
+        let r = match scope {
+            Some(d) => {
+                let scope = self.bdef(d);
+                self.cx.tys.re_late_param(scope, index)
+            }
+            None => self.cx.tys.re_early_param(index),
+        };
+        Ok(STy(r.node().bits()))
+    }
+
+    fn fn_binder(&self, ptr: STy) -> blaze_solve::tys::FnBinder {
+        let ty = self.ty(ptr).expect("fn pointer from Terms::kind");
+        let TyKind::FnPtr(_, h) = self.cx.tys.ty_kind(ty) else { unreachable!("expected fn pointer") };
+        blaze_solve::tys::FnBinder {
+            bound_vars: h.bound_vars(),
+            effects: h.declared_effects().map(|row| row.bits()),
+        }
+    }
+
+    fn mk_fn_ptr(&mut self, io: SList, h: s::FnPtrHeader, binder: blaze_solve::tys::FnBinder) -> Result<STy, SolveError> {
+        let io = self.blist(io)?;
+        Ok(STy(self.fn_ptr(io, h, Some(binder))?.node().bits()))
+    }
+
     // Use Tys::shift_in's checked depth addition. The arena shifter saturates.
     fn reindex_bound(&mut self, original: STy, depth: u32, var: u32) -> Result<STy, SolveError> {
         let n = self.node(original)?;
@@ -937,7 +1022,7 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
             }
             K::FnPtr(l, h) => {
                 let l = self.blist(l)?;
-                self.fn_ptr(l, h)?.node()
+                self.fn_ptr(l, h, None)?.node()
             }
             K::Closure(d, l) => {
                 let (d, l) = (self.bdef(d), self.blist(l)?);
@@ -970,22 +1055,10 @@ impl<'a> blaze_solve::Tys for Terms<'a> {
                 }
             }
             K::Param(i) => self.cx.tys.param(i).node(),
-            K::Placeholder(u, v) => {
-                let index = self.raw_slot(v, false)?;
-                let universe = self.enter_universe(u)?;
-                if v & CONST_SLOT != 0 {
-                    self.cx.tys.const_placeholder(universe, index).node()
-                } else {
-                    self.cx.tys.placeholder(universe, index).node()
-                }
-            }
-            K::Bound(d, v) => {
-                let index = self.raw_slot(v, true)?;
-                if v & CONST_SLOT != 0 {
-                    self.cx.tys.const_bound(d, index).node()
-                } else {
-                    self.cx.tys.bound(d, index).node()
-                }
+            K::Placeholder(level, v) | K::Bound(level, v) => {
+                let bound = matches!(k, K::Bound(..));
+                let index = self.raw_slot(v, bound)?;
+                return self.mk_slot(bound, level, index, v & CONST_SLOT != 0);
             }
             // Canon::term rejects raw canonical variables. Only the original
             // sorted arena node is valid here. Decode creates fresh variables.
@@ -1307,7 +1380,13 @@ fn rigid_round_trip(terms: &mut Terms<'_>, t: STy) -> Result<Vec<u32, Alloc<'sta
     use blaze_solve::canon::{Canon, Decode};
 
     let alloc = blaze_own::testing::heap().alloc();
-    assert_eq!(terms.mk(terms.kind(t))?, t);
+    let kind = terms.kind(t);
+    let rebuilt = if let K::FnPtr(io, h) = kind {
+        terms.mk_fn_ptr(io, h, terms.fn_binder(t))?
+    } else {
+        terms.mk(kind)?
+    };
+    assert_eq!(rebuilt, t);
     let mut words = Vec::new_in(alloc);
     Canon::new_in(alloc).term(terms, &mut words, t)?;
     let mut decode = Decode::new_in(alloc);
@@ -1329,8 +1408,14 @@ fn type_and_const_slots_are_distinct_in_terms_and_canonical_keys() -> Result<(),
     let wide = terms.cx.tys.const_placeholder(Universe(1), u32::MAX);
     let wide_ty = terms.cx.tys.placeholder(Universe(1), u32::MAX);
     let wide_bound = terms.cx.tys.const_bound(1, u32::MAX);
+    let mut other = Terms::new_in(alloc);
+    let _ = other.cx.tys.const_bound(0, 1);
     for node in [wide.node(), wide_ty.node(), wide_bound.node()] {
-        let _ = rigid_round_trip(&mut terms, STy(node.bits()))?;
+        let words = rigid_round_trip(&mut terms, STy(node.bits()))?;
+        let mut decode = blaze_solve::canon::Decode::new_in(alloc);
+        assert!(decode.run(&mut other, &words)?.is_none());
+        let rebuilt = decode.take_ty().expect("wide slot in a different arena");
+        assert_eq!(&rigid_round_trip(&mut other, rebuilt)?[..], &words[..]);
     }
     let bound = STy(wide_bound.node().bits());
     let shifted = terms.shift_in(&mut scratch, bound, 1)?;
@@ -1429,8 +1514,16 @@ fn higher_ranked_signatures_survive_canonical_decode_and_changed_children() -> R
     let b = terms.cx.tys.re_bound(0, 1);
     let input = terms.cx.tys.reference(a, Ty::BOOL, Mutability::Not);
     let new_input = terms.cx.tys.reference(a, Ty::CHAR, Mutability::Not);
+    let io = terms.mk_list(&[STy(input.node().bits())])?;
+    let short = terms.mk_fn_ptr(io, s::FnPtrHeader::RUST, blaze_solve::tys::FnBinder::default());
+    assert!(matches!(short, Err(SolveError::Malformed(Malformed::Param { index: 0, args: 0, .. }))));
+    let invalid = terms.mk_list(&[STy(a.node().bits())])?;
+    for io in [SList::EMPTY, invalid] {
+        let bad = terms.mk_fn_ptr(io, s::FnPtrHeader::RUST, blaze_solve::tys::FnBinder::default());
+        assert!(matches!(bad, Err(SolveError::Malformed(Malformed::Sort { .. }))));
+    }
     let mut previous = None;
-    for (count, region) in [(1, a), (2, b)] {
+    for (count, region) in [(1, a), (2, a), (2, b)] {
         let header = FnHeader::new(0, false, false, count);
         let output = terms.cx.tys.reference(region, Ty::BOOL, Mutability::Not);
         let sig = terms.cx.tys.mk_list(&[input.arg(), output.arg()]);
@@ -1448,6 +1541,52 @@ fn higher_ranked_signatures_survive_canonical_decode_and_changed_children() -> R
         let expected = terms.cx.tys.fn_ptr(new_sig, header);
         assert_eq!(terms.ty(folded)?, expected);
     }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn canonical_regions_use_the_defining_item_across_arenas() -> Result<(), SolveError> {
+    use blaze_solve::{Tys as _, canon::Decode};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut source = Terms::new_in(alloc);
+    let mut target = Terms::new_in(alloc);
+    let _ = target.mk_region_param(Some(SDef(92)), 4)?;
+    for scope in [None, Some(SDef(91))] {
+        let original = source.mk_region_param(scope, u32::MAX)?;
+        let words = rigid_round_trip(&mut source, original)?;
+        let mut decode = Decode::new_in(alloc);
+        assert!(decode.run(&mut target, &words)?.is_none());
+        let expected = target.mk_region_param(scope, u32::MAX)?;
+        assert_eq!(decode.take_ty(), Some(expected));
+        assert_eq!(&rigid_round_trip(&mut target, expected)?[..], &words[..]);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn portable_const_and_region_slots_open_in_their_own_sorts() -> Result<(), SolveError> {
+    use blaze_solve::{Tys as _, facts::Portable, fold};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut terms = Terms::new_in(alloc);
+    let mut scratch = fold::Scratch::new_in(alloc);
+    let nodes = [
+        K::ReParam(0), K::Param(0), K::Bound(0, CONST_SLOT),
+        K::Array(STy(1), STy(2)), K::Ref(STy(0), STy(3), s::Mutbl::Not),
+    ];
+    let table = Portable { nodes: &nodes, lists: &[] };
+    let r = terms.mk(K::ReStatic)?;
+    let t = terms.mk(K::Bool)?;
+    let seed = terms.mk(K::Placeholder(1, 0))?;
+    let inst = fold::Inst { args: &[r, t], bound: &[seed] };
+    let root = fold::import(&mut terms, &mut scratch, table, STy(4), inst)?;
+    let n = terms.cx.tys.const_placeholder(Universe(1), 0);
+    let array = terms.cx.tys.array(Ty::BOOL, n);
+    let expected = terms.cx.tys.reference(Region::STATIC, array, Mutability::Not);
+    assert_eq!(terms.ty(root)?, expected);
     Ok(())
 }
 

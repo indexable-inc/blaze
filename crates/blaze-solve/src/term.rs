@@ -563,6 +563,7 @@ pub enum TyKind {
     Error,
     // Regions.
     ReStatic,
+    /// Portable: lifetime ordinal. Arena: use Tys::region_param for its defining scope.
     ReParam(u32),
     ReErased,
     /// A region bound by an enclosing `for<..>` binder: De Bruijn index, var.
@@ -953,6 +954,15 @@ pub fn shape_of_kind(k: TyKind) -> Option<Shape> {
         | TyKind::ExProj(..)
         | TyKind::ExAuto(_) => Shape::Blanket,
     })
+}
+
+/// Sort bit of a bound or placeholder slot. Binder lists use the untagged index.
+pub const CONST_SLOT: u32 = 1 << 31;
+
+pub(crate) fn is_const(k: TyKind) -> bool {
+    matches!(k, TyKind::Bound(_, i) | TyKind::Placeholder(_, i) if i & CONST_SLOT != 0)
+        || matches!(k, TyKind::ConstParam(_) | TyKind::ConstValue(..)
+            | TyKind::Alias(_, AliasKind::Const, ..) | TyKind::Infer(Var { kind: VarKind::Const, .. }))
 }
 
 /// Whether a kind is a region.

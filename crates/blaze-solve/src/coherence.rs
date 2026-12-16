@@ -471,10 +471,9 @@ pub fn step<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, rule: 
     }
 }
 
-/// Fresh variables for an impl's generics: a const variable where the impl's OWN terms (its
-/// trait arguments, where clauses and associated type values) name `ConstParam(i)`, else a type
-/// variable (a region parameter is erased on import, so its variable is never used; a parameter
-/// none of them names is never read). `fresh_args_for_item`.
+/// Fresh variables for an impl's generics. Regions occupy a prefix of their own.
+/// The following type/const slots keep their portable numbering, with a const variable
+/// wherever the impl's own terms name `ConstParam(i)`.
 ///
 /// It takes the header, never a bare table: a record's table is shared (the world answers each
 /// record in one table that holds every item built so far), so a scan of the whole table read
@@ -482,15 +481,18 @@ pub fn step<T: Tys, F: Facts>(cx: &mut Cx<'_, '_, T, F>, cand: &mut Cand, rule: 
 /// const as soon as such an item had been built: the result of checking a body depended on
 /// what was checked before it (tests/front2_order.rs in blaze-ladder).
 pub fn fresh_for<'a, T: Tys>(tys: &mut T, s: &mut Scratch<'_>, h: &ImplHeader<'_>, alloc: Alloc<'a>) -> Result<Vec<Ty, Alloc<'a>>, SolveError> {
-    let is_const = const_params(s, h, alloc)?;
+    let (regions, is_const) = impl_params(s, h, alloc)?;
     let mut v = Vec::with_capacity_in(h.generics as usize, alloc);
+    for _ in 0..regions {
+        v.push(tys.fresh(VarKind::Region)?);
+    }
     for c in is_const {
         v.push(tys.fresh(if c { VarKind::Const } else { VarKind::Ty })?);
     }
     Ok(v)
 }
 
-/// [`fresh_for`] for the impl `impl_`, its const parameters found once per solver: kept in
+/// [`fresh_for`] for the impl `impl_`, its parameter sorts found once per solver: kept in
 /// `s` by the impl and its header's digest (an impl met as a candidate of many questions
 /// walked its whole header each time: `fresh_for` was 7.9% of a `blaze run`, runner 2's
 /// sample of 2026-11-16). An impl of more than 64 parameters is walked each time.
@@ -504,28 +506,36 @@ pub(crate) fn fresh_for_impl<'a, T: Tys>(
     if h.generics > 64 {
         return Ok(crate::assembly::SmallTys::Heap(fresh_for(tys, s, h, alloc)?));
     }
-    let mask = match s.const_mask(impl_, h.digest) {
+    let (mask, regions) = match s.param_layout(impl_, h.digest) {
         Some(m) => m,
         None => {
             let mut m = 0u64;
-            for (i, c) in const_params(s, h, alloc)?.into_iter().enumerate() {
+            let (regions, is_const) = impl_params(s, h, alloc)?;
+            for (i, c) in is_const.into_iter().enumerate() {
                 if c {
-                    m |= 1 << i;
+                    m |= 1 << (regions as usize + i);
                 }
             }
-            s.keep_const_mask(impl_, h.digest, m);
-            m
+            s.keep_param_layout(impl_, h.digest, (m, regions));
+            (m, regions)
         }
     };
     let mut v = crate::assembly::SmallTys::new_with_len(h.generics as usize, alloc);
     for (i, slot) in v.iter_mut().enumerate() {
-        *slot = tys.fresh(if (mask >> i) & 1 == 1 { VarKind::Const } else { VarKind::Ty })?;
+        let kind = if i < regions as usize {
+            VarKind::Region
+        } else if (mask >> i) & 1 == 1 {
+            VarKind::Const
+        } else {
+            VarKind::Ty
+        };
+        *slot = tys.fresh(kind)?;
     }
     Ok(v)
 }
 
-/// Which of the impl's generics its own terms name as `ConstParam(i)` ([`fresh_for`]).
-fn const_params<'a>(s: &mut Scratch<'_>, h: &ImplHeader<'_>, alloc: Alloc<'a>) -> Result<Vec<bool, Alloc<'a>>, SolveError> {
+/// Region prefix length and const marks relative to the remaining slots.
+fn impl_params<'a>(s: &mut Scratch<'_>, h: &ImplHeader<'_>, alloc: Alloc<'a>) -> Result<(u32, Vec<bool, Alloc<'a>>), SolveError> {
     if h.generics > crate::canon::MAX_VARS {
         return Err(SolveError::Limit(Limit::Arena));
     }
@@ -588,8 +598,23 @@ fn const_params<'a>(s: &mut Scratch<'_>, h: &ImplHeader<'_>, alloc: Alloc<'a>) -
     room(roots.len(), h.assoc.len())?;
     roots.extend(h.assoc.iter().filter(|a| a.own_generics == 0).map(|a| a.value));
     let mut is_const: Vec<bool, Alloc<'a>> = Vec::from_elem_in(false, h.generics as usize, alloc);
-    let konst = |k: TyKind| if let TyKind::ConstParam(x) = k { Some(x) } else { None };
-    crate::builtin::params_reached(p, roots, konst, &mut is_const, work)?;
+    // Learn the prefix during the same walk that marks consts. A later where-clause
+    // or associated value can raise it, so validate the two namespaces together last.
+    let mut regions = 0u32;
+    let mut required = 0u32;
+    let mut scan = |xs: &[Ty], own: u32, marks: &mut [bool]| {
+        let classify = |k: TyKind| {
+            if let TyKind::ReParam(i) = k {
+                regions = regions.max(i.saturating_add(1));
+            }
+            if let TyKind::Param(i) | TyKind::ConstParam(i) = k {
+                required = required.max(i.saturating_add(1).saturating_sub(own));
+            }
+            if let TyKind::ConstParam(i) = k { Some(i) } else { None }
+        };
+        crate::builtin::params_reached(p, xs, classify, marks, work)
+    };
+    scan(roots, 0, &mut is_const)?;
     // A GAT's parameters follow the impl's. Check each value against its
     // own arity, retaining only marks for the enclosing impl's slots.
     for item in h.assoc.iter().filter(|a| a.own_generics != 0) {
@@ -600,10 +625,17 @@ fn const_params<'a>(s: &mut Scratch<'_>, h: &ImplHeader<'_>, alloc: Alloc<'a>) -
         if arity > is_const.len() {
             is_const.resize(arity, false);
         }
-        crate::builtin::params_reached(p, &[item.value], konst, &mut is_const[..arity], work)?;
+        scan(&[item.value], item.own_generics, &mut is_const[..arity])?;
     }
-    is_const.truncate(h.generics as usize);
-    Ok(is_const)
+    let available = h.generics.saturating_sub(regions);
+    if regions > h.generics || required > available {
+        let (index, args) = if regions > h.generics { (regions - 1, h.generics) } else { (required - 1, available) };
+        return Err(SolveError::Malformed(Malformed::Param {
+            index, args, head: None, at: core::panic::Location::caller(), goal: None,
+        }));
+    }
+    is_const.truncate(available as usize);
+    Ok((regions, is_const))
 }
 
 /// The portable list `l` of `p`, imported with `args`; a parameter past `args` names the
@@ -683,13 +715,17 @@ fn orphan_check_inner<T: Tys, F: Facts>(
         Walk::LocalTy => Ok(Orphan::Ok),
         Walk::NonLocal => Ok(Orphan::NotLocal),
         Walk::Uncovered(t) => {
+            // Param(i) counts type and const arguments only, even when the
+            // impl's fresh substitutions begin with lifetime variables.
+            let prefix = vars.partition_point(|&v| crate::term::is_region(tys.kind(v)));
+            let params = &vars[prefix..];
             let mut first: Option<u32> = None;
             fold::visit(&*tys, &mut work, t, |x, k| {
                 if first.is_some() {
                     return false;
                 }
                 if let TyKind::Infer(Var { kind: VarKind::Ty | VarKind::Int | VarKind::Float, .. }) = k {
-                    first = vars.iter().position(|&v| v == x).map(|i| i as u32);
+                    first = params.iter().position(|&v| v == x).map(|i| i as u32);
                 }
                 true
             })?;
@@ -698,7 +734,7 @@ fn orphan_check_inner<T: Tys, F: Facts>(
                 // An uncovered term holds a variable, and the only variables are the impl's.
                 None => Err(Stop::Error(SolveError::Malformed(Malformed::Param {
                     index: u32::MAX,
-                    args: h.generics,
+                    args: params.len() as u32,
                     head: None,
                     at: core::panic::Location::caller(),
                     goal: None,
@@ -841,6 +877,50 @@ mod tests {
     use crate::testing::run::{PRELUDE, Report, run_text};
 
     #[test]
+    fn impl_regions_are_fresh_shared_and_separate_from_const_slots() -> Result<(), crate::error::SolveError> {
+        use super::*;
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut tys = crate::testing::tys::TestTys::new();
+        let mut scratch = Scratch::new_in(alloc);
+        let h = ImplHeader {
+            generics: 4,
+            polarity: ImplPolarity::Positive,
+            flags: ImplFlags::default(),
+            trait_: Def(1),
+            args: List { start: 0, len: 2 },
+            where_clauses: &[Pred::RegionOutlives { a: Ty(0), b: Ty(3) }],
+            where_clause_bounds: &[],
+            assoc: &[],
+            portable: Portable {
+                nodes: &[
+                    TyKind::ReParam(0), TyKind::Param(0), TyKind::ConstParam(1), TyKind::ReParam(1),
+                    TyKind::Ref(Ty(0), Ty(1), crate::term::Mutbl::Not),
+                    TyKind::ReParam(u32::MAX), // Belongs to an unrelated header.
+                ],
+                lists: &[Ty(4), Ty(2)],
+            },
+            digest: 0,
+        };
+        let (vars, args) = fresh_header(&mut tys, &mut scratch, &h, alloc)?;
+        assert_eq!(vars.len(), 4);
+        assert_eq!(tys.kind(tys.list_get(args, 0)), TyKind::Ref(vars[0], vars[2], crate::term::Mutbl::Not));
+        assert_eq!(tys.list_get(args, 1), vars[3]);
+        let wc = crate::assembly::import_pred(&mut tys, &mut scratch, h.portable, h.where_clauses[0], &vars)?;
+        assert_eq!(wc, Pred::RegionOutlives { a: vars[0], b: vars[1] });
+        for _ in 0..2 {
+            let fresh = fresh_for_impl(&mut tys, &mut scratch, Def(2), &h, alloc)?;
+            assert_eq!(fresh.len(), vars.len());
+            for (i, expected) in [VarKind::Region, VarKind::Region, VarKind::Ty, VarKind::Const].into_iter().enumerate() {
+                assert_ne!(fresh[i], vars[i]);
+                assert!(matches!(tys.kind(fresh[i]), TyKind::Infer(v) if v.kind == expected));
+            }
+        }
+        let short = ImplHeader { generics: 3, ..h };
+        assert!(matches!(fresh_for(&mut tys, &mut scratch, &short, alloc), Err(SolveError::Malformed(Malformed::Param { .. }))));
+        Ok(())
+    }
+
+    #[test]
     fn associated_const_parameters_are_scoped_to_the_item() {
         use super::*;
         let alloc = blaze_own::testing::heap().alloc();
@@ -858,9 +938,9 @@ mod tests {
             portable: Portable { nodes: &[TyKind::Param(0), TyKind::ConstParam(1)], lists: &[Ty(0)] },
             digest: 0,
         };
-        assert_eq!(const_params(&mut scratch, &h, alloc).unwrap().as_slice(), &[false]);
+        assert_eq!(impl_params(&mut scratch, &h, alloc).unwrap().1.as_slice(), &[false]);
         let bad = ImplHeader { assoc: &[crate::facts::ImplAssoc { own_generics: 0, ..item }], ..h };
-        assert!(matches!(const_params(&mut scratch, &bad, alloc), Err(SolveError::Malformed(Malformed::Param { .. }))));
+        assert!(matches!(impl_params(&mut scratch, &bad, alloc), Err(SolveError::Malformed(Malformed::Param { .. }))));
     }
 
     #[test]
@@ -880,19 +960,19 @@ mod tests {
             portable: Portable { nodes: &[TyKind::Bool], lists: &[Ty(0)] },
             digest: 0,
         };
-        assert!(matches!(const_params(&mut scratch, &h, alloc), Err(SolveError::Malformed(Malformed::Pred { .. }))));
+        assert!(matches!(impl_params(&mut scratch, &h, alloc), Err(SolveError::Malformed(Malformed::Pred { .. }))));
         h.args = List { start: 0, len: 1 };
-        assert!(const_params(&mut scratch, &h, alloc).is_ok());
+        assert!(impl_params(&mut scratch, &h, alloc).is_ok());
         h.where_clause_bounds = &[1];
-        assert!(matches!(const_params(&mut scratch, &h, alloc), Err(SolveError::Malformed(Malformed::Pred { .. }))));
+        assert!(matches!(impl_params(&mut scratch, &h, alloc), Err(SolveError::Malformed(Malformed::Pred { .. }))));
         h.where_clause_bounds = &[];
         h.generics = u32::MAX;
-        assert!(matches!(const_params(&mut scratch, &h, alloc), Err(SolveError::Limit(Limit::Arena))));
+        assert!(matches!(impl_params(&mut scratch, &h, alloc), Err(SolveError::Limit(Limit::Arena))));
         h.generics = 0;
         h.args.len = u32::MAX;
-        assert!(matches!(const_params(&mut scratch, &h, alloc), Err(SolveError::Limit(Limit::Walk))));
+        assert!(matches!(impl_params(&mut scratch, &h, alloc), Err(SolveError::Limit(Limit::Walk))));
         h.args = List { start: u32::MAX, len: 2 };
-        assert!(matches!(const_params(&mut scratch, &h, alloc), Err(SolveError::Malformed(Malformed::PortableIndex { .. }))));
+        assert!(matches!(impl_params(&mut scratch, &h, alloc), Err(SolveError::Malformed(Malformed::PortableIndex { .. }))));
     }
 
     #[test]

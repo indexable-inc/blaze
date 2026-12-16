@@ -596,11 +596,11 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
                 }
                 TyView::ExTrait(k, l) => {
                     let l = norm_list(self, l, &done, &mut items)?;
-                    self.mk(TyView::ExTrait(k, l))?
+                    self.ty.rebuild_view(t, TyView::ExTrait(k, l))?
                 }
                 TyView::ExProj { trait_, name, args_term } => {
                     let args_term = norm_list(self, args_term, &done, &mut items)?;
-                    self.mk(TyView::ExProj { trait_, name, args_term })?
+                    self.ty.rebuild_view(t, TyView::ExProj { trait_, name, args_term })?
                 }
                 TyView::Bool | TyView::Char | TyView::Int(_) | TyView::Uint(_) | TyView::Float(_)
                 | TyView::Str | TyView::Never | TyView::Closure(..) | TyView::ClosureOf { .. }

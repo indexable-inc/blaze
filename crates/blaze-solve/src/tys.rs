@@ -5,7 +5,7 @@
 use blaze_own::{Alloc, Vec};
 
 use crate::error::SolveError;
-use crate::term::{Flags, List, Markers, Ty, TyKind, VarKind};
+use crate::term::{Def, FnPtrHeader, Flags, List, Markers, Ty, TyKind, VarKind};
 
 /// How `Tys::unify` treats an alias.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,11 +21,19 @@ pub enum Relate {
     Structural,
 }
 
+/// Signature data independent of ABI and of which slots occur in the body.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FnBinder {
+    pub bound_vars: u16,
+    pub effects: Option<u16>,
+}
+
 /// The arena of terms with its inference table.
 ///
 /// Contracts the solver relies on:
-/// - `mk` hash-conses: two equal kinds give one handle, so handle equality is term equality
-///   for terms without inference variables.
+/// - Constructors hash-cons the full term, including function binders and region scopes.
+///   Handle equality is term equality for terms without inference variables. Comparing
+///   `kind` alone can miss those distinctions.
 /// - `kind` is one level, unresolved: a bound variable is still `Infer`; `shallow_resolve`
 ///   follows bindings at the top.
 /// - `unify` is structural: variables bind (with the occurs check; an int variable binds only
@@ -52,6 +60,41 @@ pub trait Tys {
 
     fn kind(&self, t: Ty) -> TyKind;
     fn flags(&self, t: Ty) -> Flags;
+    /// Logical index of a bound or placeholder slot, without its sort or arena-local escape.
+    fn slot_index(&self, _original: Ty, slot: u32) -> u32 {
+        slot & !crate::term::CONST_SLOT
+    }
+
+    /// Construct a non-region variable from its portable index and sort.
+    fn mk_slot(&mut self, bound: bool, level: u32, index: u32, konst: bool) -> Result<Ty, SolveError> {
+        if index >= crate::term::CONST_SLOT {
+            return Err(SolveError::Limit(crate::error::Limit::Arena));
+        }
+        let slot = if konst { index | crate::term::CONST_SLOT } else { index };
+        self.mk(if bound { TyKind::Bound(level, slot) } else { TyKind::Placeholder(level, slot) })
+    }
+
+    /// Canonical parameters must be independent of arena row allocation.
+    fn region_param(&self, _original: Ty, index: u32) -> (Option<Def>, u32) {
+        (None, index)
+    }
+    fn mk_region_param(&mut self, scope: Option<Def>, index: u32) -> Result<Ty, SolveError> {
+        if scope.is_some() {
+            return Err(SolveError::Malformed(crate::error::bad_pred()));
+        }
+        self.mk(TyKind::ReParam(index))
+    }
+
+    fn fn_binder(&self, _ptr: Ty) -> FnBinder {
+        FnBinder::default()
+    }
+    fn mk_fn_ptr(&mut self, io: List, h: FnPtrHeader, binder: FnBinder) -> Result<Ty, SolveError> {
+        if binder != FnBinder::default() {
+            return Err(SolveError::Malformed(crate::error::bad_pred()));
+        }
+        self.mk(TyKind::FnPtr(io, h))
+    }
+
     /// Rebuilds a bound variable at a new De Bruijn index, keeping its original term sort.
     fn reindex_bound(&mut self, original: Ty, depth: u32, var: u32) -> Result<Ty, SolveError> {
         if matches!(self.kind(original), TyKind::ReBound(..)) {

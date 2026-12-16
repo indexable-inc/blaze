@@ -174,6 +174,9 @@ struct TraitName {
 /// The names in scope of a case's declarations.
 #[derive(Default)]
 pub struct Names {
+    /// Lifetime slots are independent of type and const parameters. The case
+    /// language introduces a named lifetime at its first use in a declaration.
+    regions: core::cell::RefCell<HashMap<String, u32>>,
     traits: HashMap<String, TraitName>,
     assoc: HashMap<(Def, String), (Def, AssocKind)>,
     adts: HashMap<String, Def>,
@@ -557,7 +560,17 @@ impl Names {
         let k = match lt {
             Lt::Static => TyKind::ReStatic,
             Lt::Erased => TyKind::ReErased,
-            Lt::Named(n) => TyKind::ReParam(fnv(n, 3) as u32 & 0xffff),
+            Lt::Named(n) => {
+                let mut regions = self.regions.borrow_mut();
+                let slot = if let Some(&slot) = regions.get(n) {
+                    slot
+                } else {
+                    let next = u32::try_from(regions.len()).map_err(|_| err(line, "too many named lifetimes"))?;
+                    regions.insert(n.clone(), next);
+                    next
+                };
+                TyKind::ReParam(slot)
+            }
         };
         s.node(k).map_err(|x| solve_err(line, x))
     }
@@ -855,11 +868,14 @@ impl World {
         for &(line, d) in decls {
             w.lower_decl(line, d, &impl_defs, &mut impl_i)?;
         }
+        // The case's rigid lifetime names share one scope across goals.
+        w.names.regions.get_mut().clear();
         w.finish();
         Ok(w)
     }
 
     fn lower_decl(&mut self, line: u32, d: &DeclA, impl_defs: &[Def], impl_i: &mut usize) -> Parsed<()> {
+        self.names.regions.get_mut().clear();
         let names = &self.names;
         let t = &mut self.table;
         let e = |x: SolveError| solve_err(line, x);
@@ -1102,10 +1118,15 @@ impl World {
                 if !attrs.extern_ {
                     self.local.insert(def);
                 }
+                // Parameter indices are local to their sort. Instantiation
+                // puts these region slots before the type/const slots.
+                let total = pn.len().checked_add(names.regions.borrow().len())
+                    .ok_or_else(|| err(line, "too many impl parameters"))?;
+                let generics = u32::try_from(total).map_err(|_| err(line, "impl parameters exceed u32"))?;
                 self.impls.insert(
                     def,
                     ImplRec {
-                        generics: pn.len() as u32,
+                        generics,
                         polarity,
                         flags: ImplFlags(fl),
                         trait_: tdef,
@@ -1247,6 +1268,36 @@ impl World {
     fn ask(&self) {
         self.asked.set(self.asked.get() + 1);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn named_lifetimes_use_dense_slots_per_impl_and_rigid_names_per_case() {
+    let file = super::parse::parse_file(
+        "trait T<X: ?Sized>\nimpl @A<X: ?Sized> T<&'b X> for &'a X\nimpl @B T<&'b u16> for &'b u16\n",
+    ).unwrap();
+    let decls: Vec<_> = file.decls.iter().map(|(line, decl)| (*line, decl)).collect();
+    let world = World::build(&decls).unwrap();
+    let slot = |label: &str, index: u32| {
+        let args = world.impls[&def_of("impl", label)].args;
+        let t = world.table.lists[(args.start + index) as usize];
+        let TyKind::Ref(r, ..) = world.table.kind_of(t) else { panic!("expected a reference") };
+        world.table.kind_of(r)
+    };
+    assert_eq!(slot("A", 0), TyKind::ReParam(0));
+    assert_eq!(slot("A", 1), TyKind::ReParam(1));
+    assert_eq!(slot("B", 0), TyKind::ReParam(0));
+    assert_eq!(slot("B", 1), TyKind::ReParam(0));
+    assert_eq!(world.impls[&def_of("impl", "A")].generics, 3);
+    assert_eq!(world.impls[&def_of("impl", "B")].generics, 1);
+
+    let mut tys = TestTys::new();
+    let mut vars = HashMap::new();
+    let mut arena = Arena { tys: &mut tys, vars: &mut vars };
+    let mut named = |name: &str| world.names.region(&mut arena, 1, &Lt::Named(name.to_string())).unwrap();
+    let first = named("a");
+    assert_eq!(first, named("a"));
+    assert_ne!(first, named("b"));
 }
 
 #[cfg(test)]

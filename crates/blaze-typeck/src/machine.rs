@@ -2777,7 +2777,7 @@ impl<'b, 'w, 'c, 'a, W: World, C: TypeCtx> Machine<'b, 'w, 'c, 'a, W, C> {
             Alias { .. } | Bool | Char | Int(_) | Uint(_) | Float(_) | Str | Never | Param(_)
             | Infer(_) | ConstParam(_) | ConstInfer(_) | ExAuto(_) | Foreign(_) | Error => return Ok(original),
         };
-        if rebuilt == view { Ok(original) } else { self.mk(rebuilt) }
+        if rebuilt == view { Ok(original) } else { Ok(self.ty.rebuild_view(original, rebuilt)?) }
     }
 
     /// `resolve_vars_with_obligations` (rustc_hir_typeck fn_ctxt/_impl.rs), the one home for the

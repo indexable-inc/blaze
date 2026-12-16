@@ -1063,25 +1063,53 @@ impl<'x, 'a, 'f> Seen<'x, 'a, 'f> {
         }
     }
 
-    fn blist(self, l: TyList) -> blaze_ty::List {
+    fn existential_list(self, owner: blaze_ty::Ty) -> Option<blaze_ty::List> {
+        let tys = &self.terms.cx.tys;
+        let pred = tys.as_pred(owner)?;
+        if let blaze_ty::PredKind::ExTrait(_, l) | blaze_ty::PredKind::ExProjection(_, l) = tys.pred_kind(pred) {
+            return Some(l);
+        }
+        None
+    }
+
+    /// Only existential argument lists carry a region prefix. The public
+    /// type view indexes the remaining types, consts and projection term.
+    fn list_parts(self, l: TyList) -> (blaze_ty::List, usize) {
         let node = self.node(l.0);
         if let Some(list) = node.as_list() {
-            return list;
+            return (list, 0);
         }
         if let Some(owner) = node.as_ty() {
             if let TyKind::Dynamic(list, _) | TyKind::FnPtr(list, _) = self.terms.cx.tys.ty_kind(owner) {
-                return list;
+                return (list, 0);
+            }
+            if let Some(list) = self.existential_list(owner) {
+                let n = self.terms.cx.tys.list(list).partition_point(|arg| arg.region().is_some());
+                return (list, n);
             }
         }
-        self.unreadable(l.0, crate::error::Unreadable::NotAList, blaze_ty::List::EMPTY)
+        self.unreadable(l.0, crate::error::Unreadable::NotAList, (blaze_ty::List::EMPTY, 0))
+    }
+
+    fn blist(self, l: TyList) -> blaze_ty::List {
+        self.list_parts(l).0
+    }
+
+    fn existential_regions(self, t: Ty) -> &'x [blaze_ty::Arg] {
+        let Some(ty) = self.node(t.0).as_ty() else { return &[] };
+        let Some(l) = self.existential_list(ty) else { return &[] };
+        let args = self.terms.cx.tys.list(l);
+        &args[..args.partition_point(|arg| arg.region().is_some())]
     }
 
     fn list_len(self, l: TyList) -> u32 {
-        self.terms.cx.tys.list_len(self.blist(l))
+        let (list, prefix) = self.list_parts(l);
+        self.terms.cx.tys.list_len(list) - prefix as u32
     }
 
     fn list_get(self, l: TyList, i: u32) -> Ty {
-        match self.terms.cx.tys.list_get(self.blist(l), i) {
+        let (list, prefix) = self.list_parts(l);
+        match i.checked_add(prefix as u32).and_then(|index| self.terms.cx.tys.list_get(list, index)) {
             Some(a) => Ty(a.bits()),
             None => self.unreadable(l.0, crate::error::Unreadable::PastEnd { index: i }, Ty(blaze_ty::Ty::ERROR.node().bits())),
         }
@@ -1216,14 +1244,17 @@ impl<'x, 'a, 'f> Seen<'x, 'a, 'f> {
             TyKind::Foreign(d) => TyView::Foreign(key(d)),
             TyKind::NotAType => {
                 let Some(p) = tys.as_pred(self.bty(t)) else { return bad(U::NeitherTypeNorPred) };
+                let args = |l| {
+                    if tys.list_get(l, 0).and_then(blaze_ty::Arg::region).is_some() { TyList(t.0) } else { list(l) }
+                };
                 match tys.pred_kind(p) {
-                    blaze_ty::PredKind::ExTrait(d, l) => TyView::ExTrait(key(d), list(l)),
+                    blaze_ty::PredKind::ExTrait(d, l) => TyView::ExTrait(key(d), args(l)),
                     blaze_ty::PredKind::ExAuto(d) => TyView::ExAuto(key(d)),
                     blaze_ty::PredKind::ExProjection(d, l) => {
                         let Some(&(trait_, name)) = self.facts.names.get(&def_of(tys.item_key(d))) else {
                             return bad(U::AliasUnnamed);
                         };
-                        TyView::ExProj { trait_, name, args_term: list(l) }
+                        TyView::ExProj { trait_, name, args_term: args(l) }
                     }
                     blaze_ty::PredKind::Trait(..) | blaze_ty::PredKind::NotTrait(..) | blaze_ty::PredKind::Projection(..)
                     | blaze_ty::PredKind::RegionOutlives(..) | blaze_ty::PredKind::TypeOutlives(..)
@@ -1277,62 +1308,11 @@ impl<'x, 'a, 'f> Exporter<'x, 'a, 'f> {
         if !self.terms.cx.tys.node_flags(n).has(blaze_ty::Flags::RE_INFER) {
             return Ok(Ty(n.bits()));
         }
-        // The arena cannot see the region union table. Solver headers omit
-        // unused binder slots and effects, so retain the original fn header
-        // when rebuilding a changed signature, even below another constructor.
-        use blaze_solve::term::{Children, children};
-        let mut work = Vec::new_in(self.alloc);
-        let mut out = Vec::new_in(self.alloc);
-        let mut done = HashMap::new_in(self.alloc);
-        let root = STy(n.bits());
-        work.push((root, None::<usize>));
-        while let Some((t, base)) = work.pop() {
-            if let Some(start) = base {
-                let kids = &out[start..];
-                let k = self.terms.kind(t);
-                let result = if matches!(k, blaze_solve::term::TyKind::FnPtr(..)) {
-                    let old = self.terms.ty(t)?;
-                    let TyKind::FnPtr(_, h) = self.terms.cx.tys.ty_kind(old) else {
-                        return Err(CheckError::Malformed(crate::error::Malformed::HoleInAnswer));
-                    };
-                    let list = self.terms.mk_list(kids)?;
-                    let io = self.terms.blist(list)?;
-                    STy(self.terms.cx.tys.fn_ptr(io, h).node().bits())
-                } else {
-                    blaze_solve::fold::rebuild(self.terms, k, kids)?
-                };
-                done.insert(t.0, result);
-                out.truncate(start);
-                out.push(result);
-            } else if let Some(&result) = done.get(&t.0) {
-                out.push(result);
-            } else if !self.terms.flags(t).has(blaze_solve::term::Flags::HAS_RE_INFER) {
-                out.push(t);
-            } else {
-                let c = children(self.terms.kind(t));
-                work.push((t, Some(out.len())));
-                match c {
-                    Children::None => {
-                        work.pop();
-                        out.push(self.terms.shallow_resolve(t));
-                    }
-                    Children::One(a) => work.push((a, None)),
-                    Children::Two(a, b) => {
-                        work.push((b, None));
-                        work.push((a, None));
-                    }
-                    Children::List(l) | Children::ListThen(l, _) => {
-                        if let Children::ListThen(_, last) = c {
-                            work.push((last, None));
-                        }
-                        for i in (0..l.len).rev() {
-                            work.push((self.terms.list_get(l, i), None));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(Ty(out[0].0))
+        // The arena cannot see the region union table. The solver's DAG
+        // resolver also retains explicit binder counts and declared effects.
+        let mut scratch = blaze_solve::fold::Scratch::new_in(self.alloc);
+        let resolved = blaze_solve::fold::resolve(self.terms, &mut scratch, STy(n.bits()))?;
+        Ok(Ty(resolved.0))
     }
 
     /// Files `t` when it is a closure or async block term the SOLVER made: an opaque's hidden
@@ -1449,6 +1429,7 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
     /// A closure's signature (a `FnPtr`, inputs then output) in the solver's "rust-call" form:
     /// its one input the tuple of the closure's inputs (blaze-solve builtin.rs `callable`).
     fn rust_call_sig(&mut self, sig: Ty) -> Result<blaze_ty::Ty, CheckError> {
+        let sig = self.shallow_resolve(sig);
         let TyView::FnPtr(io, _) = self.view(sig) else {
             return Err(CheckError::Malformed(crate::error::Malformed::Unreadable { node: sig.0, what: crate::error::Unreadable::ClosureSig }));
         };
@@ -1461,11 +1442,25 @@ impl<'a, 'f> InferCtxIn<'a, 'f> {
         let tupled = self.terms.cx.tys.tuple_of(&ins);
         let out = self.bty(self.list_get(io, n.saturating_sub(1)));
         let io = self.terms.cx.tys.mk_list(&[tupled.arg(), out.arg()]);
-        Ok(self.terms.fn_ptr(io, crate::ids::FnPtrHeader::RUST)?)
+        let tupled = self.rebuild_view(sig, TyView::FnPtr(TyList(io.node().bits()), crate::ids::FnPtrHeader::RUST))?;
+        Ok(self.bty(tupled))
     }
 
     fn blist(&self, l: TyList) -> blaze_ty::List {
         self.seen().blist(l)
+    }
+
+    fn rebuild_existential_list(&mut self, original: Ty, children: TyList) -> TyList {
+        let regions = self.seen().existential_regions(original);
+        let (list, prefix) = self.seen().list_parts(children);
+        let args = self.terms.cx.tys.list(list);
+        if regions == &args[..prefix] {
+            return children;
+        }
+        let mut all = Vec::with_capacity_in(regions.len() + args.len() - prefix, self.alloc());
+        all.extend_from_slice(regions);
+        all.extend_from_slice(&args[prefix..]);
+        TyList(self.terms.cx.tys.mk_list(&all).node().bits())
     }
 
     fn slist(&self, l: TyList) -> SList {
@@ -2243,11 +2238,26 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
             }
             None
         };
-        header(a) == header(b)
+        if header(a) != header(b) {
+            return false;
+        }
+        let left = self.seen().existential_regions(a);
+        let right = self.seen().existential_regions(b);
+        let resolve = |r: &blaze_ty::Arg| self.terms.shallow_resolve(STy(r.bits()));
+        left.len() == right.len() && left.iter().zip(right).all(|(x, y)| resolve(x) == resolve(y))
     }
 
     fn rebuild_view(&mut self, original: Ty, view: TyView) -> Result<Ty, CheckError> {
-        let k = self.terms.cx.tys.ty_kind(self.bty(original));
+        if let TyView::ExTrait(k, l) = view {
+            let args = self.rebuild_existential_list(original, l);
+            return self.mk(TyView::ExTrait(k, args));
+        }
+        if let TyView::ExProj { trait_, name, args_term } = view {
+            let args_term = self.rebuild_existential_list(original, args_term);
+            return self.mk(TyView::ExProj { trait_, name, args_term });
+        }
+        let Some(ty) = self.node(original.0).as_ty() else { return self.mk(view) };
+        let k = self.terms.cx.tys.ty_kind(ty);
         if let (TyKind::Ref(r, ..), TyView::Ref(m, p)) = (k, view) {
             let p = self.bty(p);
             return Ok(Ty(self.terms.cx.tys.reference(r, p, mutability(m)).node().bits()));
@@ -2260,13 +2270,10 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
             let l = self.blist(l);
             return Ok(Ty(self.terms.cx.tys.dynamic(l, r).node().bits()));
         }
-        if let (TyKind::FnPtr(_, old), TyView::FnPtr(l, h)) = (k, view) {
+        if let (TyKind::FnPtr(..), TyView::FnPtr(l, h)) = (k, view) {
             let l = self.blist(l);
-            let mut header = terms::b_header(h, old.bound_vars());
-            if let Some(effects) = old.declared_effects() {
-                header = header.with_effects(effects);
-            }
-            return Ok(Ty(self.terms.cx.tys.fn_ptr(l, header).node().bits()));
+            let binder = self.terms.fn_binder(STy(original.0));
+            return Ok(Ty(self.terms.fn_ptr(l, h, Some(binder))?.node().bits()));
         }
         self.mk(view)
     }
@@ -2338,7 +2345,7 @@ impl<'a, 'f> TypeCtx for InferCtxIn<'a, 'f> {
                     }
                 }
                 let io = self.blist(l);
-                self.terms.fn_ptr(io, h)?
+                self.terms.fn_ptr(io, h, None)?
             }
             TyView::Closure(e, sig) => {
                 let mut h = crate::hash::StableHasher::new("blaze-typeck closure def");
@@ -3222,6 +3229,9 @@ mod tests {
         assert_eq!(h.bound_vars(), 1);
         let wider = terms::b_header(crate::ids::FnPtrHeader::RUST, 2);
         let other = Ty(cx.terms.cx.tys.fn_ptr(sig, wider).node().bits());
+        let tupled = cx.rust_call_sig(other)?;
+        let TyKind::FnPtr(_, tupled_header) = cx.terms.cx.tys.ty_kind(tupled) else { panic!("expected rust-call signature") };
+        assert_eq!(tupled_header, wider);
         assert!(!cx.same_region_header(ptr, other));
         assert!(!cx.unify(ptr, other)?);
         for t in [ptr, other] {

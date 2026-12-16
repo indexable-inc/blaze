@@ -5,9 +5,9 @@
 use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::{Alloc, Vec};
 
-use crate::error::{Limit, Malformed, SolveError};
+use crate::error::{Limit, Malformed, Met, SolveError};
 use crate::facts::Portable;
-use crate::term::{Children, List, Ty, TyKind, VarKind, children};
+use crate::term::{CONST_SLOT, Children, List, Ty, TyKind, VarKind, children, is_const, is_region};
 use crate::tys::Tys;
 
 /// The most nodes one walk visits (rule 18).
@@ -188,8 +188,9 @@ fn visit_pairs_distinguish_both_handles_across_growth_and_reset() {
 
 /// Scratch the walks reuse: term work and result stacks, plus portable-parameter buffers.
 pub struct Scratch<'a> {
-    /// Region variables shared by all occurrences of a slot in one fresh binder.
-    pub(crate) bound_regions: Map<Ty, Ty, FixedState, Alloc<'a>>,
+    /// A fresh binder starts with type variables. Each other sort gets its own
+    /// variable per slot, shared across all roots opened with that binder.
+    pub(crate) bound_vars: Map<(Ty, VarKind), Ty, FixedState, Alloc<'a>>,
     pub(crate) direct_pairs: VisitPairs<'a>,
     work: Vec<(Ty, u32, u32), Alloc<'a>>,
     out: Vec<Ty, Alloc<'a>>,
@@ -205,10 +206,9 @@ pub struct Scratch<'a> {
     memo: TermMemo<'a>,
     /// Arena terms resolved in one inference state. Independent of portable imports.
     resolved: TermMemo<'a>,
-    /// Which generics of an impl are const parameters, one bit each, by the impl and its
-    /// header's digest (coherence.rs `fresh_for_impl`): found once per solver, not once per
-    /// candidate.
-    masks: Map<(crate::term::Def, u64), u64, FixedState, Alloc<'a>>,
+    /// Const slots and the region prefix length, by impl and header digest.
+    /// Computed once per solver by coherence.rs `fresh_for_impl`.
+    masks: Map<(crate::term::Def, u64), (u64, u32), FixedState, Alloc<'a>>,
     /// The solver's counters (`eval::Stats`), kept here because every walk and rule is handed
     /// this table.
     pub(crate) stats: crate::eval::Stats,
@@ -234,7 +234,7 @@ pub struct Scratch<'a> {
 impl<'a> Scratch<'a> {
     pub fn new_in(alloc: Alloc<'a>) -> Scratch<'a> {
         Scratch {
-            bound_regions: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            bound_vars: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
             direct_pairs: VisitPairs::new_in(alloc),
             work: Vec::new_in(alloc),
             out: Vec::new_in(alloc),
@@ -267,14 +267,13 @@ impl<'a> Scratch<'a> {
         (&mut self.params_roots, &mut self.params_work)
     }
 
-    /// The const-parameter mask kept for `impl_` with the header digest `digest`.
-    pub(crate) fn const_mask(&self, impl_: crate::term::Def, digest: u64) -> Option<u64> {
+    /// The const mask and region prefix for `impl_` with the header digest `digest`.
+    pub(crate) fn param_layout(&self, impl_: crate::term::Def, digest: u64) -> Option<(u64, u32)> {
         self.masks.get(&(impl_, digest)).copied()
     }
 
-    /// Keeps `mask` for `impl_` with the header digest `digest`.
-    pub(crate) fn keep_const_mask(&mut self, impl_: crate::term::Def, digest: u64, mask: u64) {
-        self.masks.insert((impl_, digest), mask);
+    pub(crate) fn keep_param_layout(&mut self, impl_: crate::term::Def, digest: u64, layout: (u64, u32)) {
+        self.masks.insert((impl_, digest), layout);
     }
 }
 
@@ -291,7 +290,7 @@ fn arity(c: Children) -> u32 {
 
 /// A signature and each existential predicate introduce a binder. The region on a
 /// `Dynamic` node is outside those binders (blaze-ty's kind descriptors).
-fn child_depth(k: TyKind, depth: u32) -> u32 {
+pub(crate) fn child_depth(k: TyKind, depth: u32) -> u32 {
     depth + u32::from(matches!(k, TyKind::FnPtr(..) | TyKind::ExTrait(..) | TyKind::ExProj(..)))
 }
 
@@ -444,6 +443,10 @@ fn fold_walk<const RESOLVE: bool, T: Tys>(
             }
             let r = if same {
                 t
+            } else if let TyKind::FnPtr(_, h) = k {
+                let binder = tys.fn_binder(t);
+                let io = tys.mk_list(&s.out[start..start + n as usize])?;
+                tys.mk_fn_ptr(io, h, binder)?
             } else if (n as usize) <= 8 {
                 let mut kids: [Ty; 8] = [Ty::NONE; 8];
                 kids[..n as usize].copy_from_slice(&s.out[start..start + n as usize]);
@@ -466,15 +469,15 @@ fn fold_walk<const RESOLVE: bool, T: Tys>(
 /// How a portable term's generic parameters are instantiated.
 #[derive(Clone, Copy)]
 pub struct Inst<'i> {
-    /// `Param(i)` and `ConstParam(i)` become `args[i]`.
+    /// Lifetime arguments first, then type and const arguments. In a trait
+    /// reference `Self` precedes both groups and occupies type slot zero.
     pub args: &'i [Ty],
     /// A variable of the enclosing binder becomes `bound[i]` at any depth (empty: kept as is).
     pub bound: &'i [Ty],
 }
 
-/// The portable term `root` of `p` in the arena, its parameters instantiated by `inst`. A region
-/// parameter becomes `ReErased`, while bound regions retain their slot identity. A parameter
-/// past `inst` is `Malformed::Param` naming the caller's line.
+/// The portable term `root` of `p` in the arena, its parameters instantiated by `inst`.
+/// A parameter past `inst` is `Malformed::Param` naming the caller's line.
 #[track_caller]
 pub fn import<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, p: Portable<'_>, root: Ty, inst: Inst<'_>) -> Result<Ty, SolveError> {
     import_at(tys, s, p, root, inst, core::panic::Location::caller())
@@ -493,25 +496,52 @@ fn import_zero_arity<T: Tys>(
     let missing = |index, args| SolveError::Malformed(Malformed::Param {
         index, args, at, goal: None, head: None,
     });
-    if let TyKind::Param(x) | TyKind::ConstParam(x) = k {
-        let arg = *inst.args.get(x as usize).ok_or_else(|| missing(x, inst.args.len() as u32))?;
-        return land(tys, s, arg, depth);
+    if matches!(k, TyKind::FnPtr(..)) {
+        // This path has no children. Even a nullary signature needs an output.
+        return Err(SolveError::Malformed(Malformed::Pred { at, goal: None, asked_by: None }));
     }
-    if let TyKind::ReParam(_) = k {
-        return tys.mk(TyKind::ReErased);
+    if let TyKind::Param(i) | TyKind::ConstParam(i) | TyKind::ReParam(i) = k {
+        // Lifetimes have an independent ordinal space. Only trait references
+        // can have a leading non-region before the lifetime block (Self).
+        let region = |&arg: &Ty| is_region(tys.kind(arg));
+        let args = inst.args;
+        let start = usize::from(args.first().is_some_and(|arg| !region(arg)));
+        let tail = &args[start..];
+        let count = if tail.first().is_some_and(&region) { tail.partition_point(region) } else { 0 };
+        let index = i as usize;
+        let arg = if is_region(k) {
+            *tail[..count].get(index).ok_or_else(|| missing(i, count as u32))?
+        } else if index < start {
+            args[index]
+        } else {
+            *tail[count..].get(index - start).ok_or_else(|| missing(i, (args.len() - count) as u32))?
+        };
+        let actual = tys.kind(arg);
+        if actual != TyKind::Error && argument_sort(actual) != argument_sort(k) {
+            return Err(SolveError::Malformed(Malformed::Sort {
+                term: arg.0, met: argument_sort(actual), at, goal: None,
+            }));
+        }
+        return land(tys, s, arg, depth);
     }
     if let TyKind::Bound(d, x) | TyKind::ReBound(d, x) = k {
         if !inst.bound.is_empty() {
-            let region = matches!(k, TyKind::ReBound(..));
             if d == depth {
-                let arg = *inst.bound.get(x as usize).ok_or_else(|| missing(x, inst.bound.len() as u32))?;
-                return land_slot(tys, s, arg, depth, region);
+                let index = if is_const(k) { x & !CONST_SLOT } else { x };
+                let arg = *inst.bound.get(index as usize).ok_or_else(|| missing(index, inst.bound.len() as u32))?;
+                return land_slot(tys, s, arg, depth, k, at);
             }
             // Removing the enclosing binder moves outer variables one level closer.
             if d > depth {
-                return tys.mk(if region { TyKind::ReBound(d - 1, x) } else { TyKind::Bound(d - 1, x) });
+                if is_region(k) {
+                    return tys.mk(TyKind::ReBound(d - 1, x));
+                }
+                return tys.mk_slot(true, d - 1, x & !CONST_SLOT, is_const(k));
             }
         }
+    }
+    if let TyKind::Bound(level, slot) | TyKind::Placeholder(level, slot) = k {
+        return tys.mk_slot(matches!(k, TyKind::Bound(..)), level, slot & !CONST_SLOT, is_const(k));
     }
     tys.mk(k)
 }
@@ -751,27 +781,42 @@ fn land<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, arg: Ty, depth: u32) -> Result
     tys.shift_in(s, arg, depth)
 }
 
-/// A fresh binder list initially has type slots. Give a region use its own variable
-/// on demand, retaining its identity even when occurrences are in different roots.
-fn land_slot<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, arg: Ty, depth: u32, region: bool) -> Result<Ty, SolveError> {
-    if region {
-        let k = tys.kind(arg);
+fn argument_sort(k: TyKind) -> Met {
+    if is_region(k) { Met::Region } else if is_const(k) { Met::Const } else { Met::Ty }
+}
+
+/// The slot's sort comes from its use. Only the generic seeds created by
+/// `Cx::placeholders` and `Cx::fresh_args` may be specialized to another sort.
+fn land_slot<T: Tys>(
+    tys: &mut T, s: &mut Scratch<'_>, arg: Ty, depth: u32, slot: TyKind,
+    at: &'static core::panic::Location<'static>,
+) -> Result<Ty, SolveError> {
+    let k = tys.kind(arg);
+    let met = argument_sort(k);
+    if met == argument_sort(slot) {
+        return land(tys, s, arg, depth);
+    }
+    if is_region(slot) || is_const(slot) {
         if let TyKind::Placeholder(u, i) = k {
-            return tys.mk(TyKind::RePlaceholder(u, i));
+            // Solver-created placeholders are dense. Never reinterpret an
+            // indirect arena row as a direct slot of a different sort.
+            if i < crate::canon::MAX_VARS {
+                return tys.mk(if is_region(slot) { TyKind::RePlaceholder(u, i) } else { TyKind::Placeholder(u, CONST_SLOT | i) });
+            }
         }
         if let TyKind::Infer(v) = k {
-            if v.kind == VarKind::Region {
-                return Ok(arg);
+            if v.kind == VarKind::Ty {
+                let sort = if is_region(slot) { VarKind::Region } else { VarKind::Const };
+                if let Some(&var) = s.bound_vars.get(&(arg, sort)) {
+                    return Ok(var);
+                }
+                let var = tys.fresh(sort)?;
+                let _ = s.bound_vars.insert((arg, sort), var);
+                return Ok(var);
             }
-            if let Some(&r) = s.bound_regions.get(&arg) {
-                return Ok(r);
-            }
-            let r = tys.fresh(VarKind::Region)?;
-            let _ = s.bound_regions.insert(arg, r);
-            return Ok(r);
         }
     }
-    land(tys, s, arg, depth)
+    Err(SolveError::Malformed(Malformed::Sort { term: arg.0, met, at, goal: None }))
 }
 
 /// Instantiates the binder enclosing an arena term, including its uses under other binders.
@@ -786,23 +831,19 @@ pub(crate) fn instantiate_bound<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, root: 
             return Ok(Some(t));
         }
         let k = tys.kind(t);
-        if let TyKind::Bound(d, i) | TyKind::ReBound(d, i) = k {
-            let region = matches!(k, TyKind::ReBound(..));
+        if let TyKind::Bound(d, slot) | TyKind::ReBound(d, slot) = k {
             if d == depth {
+                let i = if is_region(k) { slot } else { tys.slot_index(t, slot) };
                 if i >= with.len {
                     return Err(SolveError::Malformed(Malformed::Param {
                         index: i, args: with.len, at, goal: None, head: None,
                     }));
                 }
                 let arg = tys.list_get(with, i);
-                return Ok(Some(land_slot(tys, s, arg, depth, region)?));
+                return Ok(Some(land_slot(tys, s, arg, depth, k, at)?));
             }
             if d > depth {
-                return Ok(Some(if region {
-                    tys.mk(TyKind::ReBound(d - 1, i))?
-                } else {
-                    tys.reindex_bound(t, d - 1, i)?
-                }));
+                return Ok(Some(tys.reindex_bound(t, d - 1, slot)?));
             }
         }
         Ok(None)
@@ -932,6 +973,88 @@ pub fn resolve<T: Tys>(tys: &mut T, s: &mut Scratch<'_>, root: Ty) -> Result<Ty,
     fold_mapped::<true, T>(tys, s, root, |tys, _, t, _| {
         Ok(tys.flags(t).no_infer().then_some(t))
     })
+}
+
+#[cfg(test)]
+#[test]
+fn const_binders_open_by_index_and_preserve_sort_across_roots() -> Result<(), SolveError> {
+    use crate::testing::tys::TestTys;
+    let mut tys = TestTys::new();
+    let mut s = Scratch::new_in(blaze_own::testing::heap().alloc());
+    let nodes = [TyKind::Bound(0, CONST_SLOT), TyKind::Bound(1, CONST_SLOT), TyKind::ReBound(0, 0)];
+    let p = Portable { nodes: &nodes, lists: &[] };
+    let n = tys.mk(nodes[0])?;
+    let outer = tys.mk(nodes[1])?;
+    let seed = tys.fresh(VarKind::Ty)?;
+    let with = tys.mk_list(&[seed])?;
+    let inst = Inst { args: &[], bound: &[seed] };
+    let var = import(&mut tys, &mut s, p, Ty(0), inst)?;
+    assert!(matches!(tys.kind(var), TyKind::Infer(v) if v.kind == VarKind::Const));
+    assert_eq!(instantiate_bound(&mut tys, &mut s, n, with)?, var);
+    let re = import(&mut tys, &mut s, p, Ty(2), inst)?;
+    assert!(matches!(tys.kind(re), TyKind::Infer(v) if v.kind == VarKind::Region));
+    assert_eq!(instantiate_bound(&mut tys, &mut s, outer, with)?, n);
+    assert_eq!(import(&mut tys, &mut s, p, Ty(1), inst)?, n);
+    let rigid = tys.mk(TyKind::Placeholder(2, 7))?;
+    let with = tys.mk_list(&[rigid])?;
+    let opened = instantiate_bound(&mut tys, &mut s, n, with)?;
+    assert_eq!(tys.kind(opened), TyKind::Placeholder(2, CONST_SLOT | 7));
+    let wrong = tys.mk(TyKind::Bool)?;
+    let bad = import(&mut tys, &mut s, p, Ty(0), Inst { args: &[], bound: &[wrong] });
+    assert!(matches!(bad, Err(SolveError::Malformed(Malformed::Sort { met: Met::Ty, .. }))));
+    let past = tys.mk(TyKind::Bound(0, CONST_SLOT | 1))?;
+    let bad = instantiate_bound(&mut tys, &mut s, past, with);
+    assert!(matches!(bad, Err(SolveError::Malformed(Malformed::Param { index: 1, args: 1, .. }))));
+    // Region indices do not use the type/const tag bit.
+    let past = tys.mk(TyKind::ReBound(0, CONST_SLOT))?;
+    let bad = instantiate_bound(&mut tys, &mut s, past, with);
+    assert!(matches!(bad, Err(SolveError::Malformed(Malformed::Param { index: CONST_SLOT, args: 1, .. }))));
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn portable_lifetimes_use_declaration_order_and_shift_only_under_binders() -> Result<(), SolveError> {
+    use crate::term::Def;
+    use crate::testing::tys::TestTys;
+    let mut tys = TestTys::new();
+    let mut s = Scratch::new_in(blaze_own::testing::heap().alloc());
+    let nodes = [
+        TyKind::ReParam(1),
+        TyKind::ReParam(0),
+        TyKind::ExTrait(Def(1), List { start: 0, len: 2 }),
+        TyKind::Dynamic(List { start: 2, len: 1 }, Ty(0)),
+        TyKind::Param(0),
+        TyKind::Param(1),
+        TyKind::ConstParam(0),
+    ];
+    let p = Portable { nodes: &nodes, lists: &[Ty(0), Ty(1), Ty(2)] };
+    let t = tys.mk(TyKind::Bool)?;
+    let r = tys.mk(TyKind::ReStatic)?;
+    let free = tys.mk(TyKind::ReBound(0, 3))?;
+    let inst = Inst { args: &[r, free, t], bound: &[] };
+    assert_eq!(import(&mut tys, &mut s, p, Ty(4), inst)?, t);
+    let object = import(&mut tys, &mut s, p, Ty(3), inst)?;
+    let TyKind::Dynamic(preds, lifetime) = tys.kind(object) else { panic!("lost object") };
+    assert_eq!(lifetime, free);
+    let TyKind::ExTrait(_, args) = tys.kind(tys.list_get(preds, 0)) else { panic!("lost principal") };
+    assert_eq!(tys.kind(tys.list_get(args, 0)), TyKind::ReBound(1, 3));
+    assert_eq!(tys.list_get(args, 1), r);
+    let other = tys.mk(TyKind::Char)?;
+    let trait_ref = Inst { args: &[t, r, free, other], bound: &[] };
+    assert_eq!(import(&mut tys, &mut s, p, Ty(4), trait_ref)?, t);
+    assert_eq!(import(&mut tys, &mut s, p, Ty(5), trait_ref)?, other);
+    assert_eq!(import(&mut tys, &mut s, p, Ty(0), trait_ref)?, free);
+    let bad = import(&mut tys, &mut s, p, Ty(0), Inst { args: &[r, t], bound: &[] });
+    assert!(matches!(bad, Err(SolveError::Malformed(Malformed::Param { index: 1, args: 1, .. }))));
+    let bad = import(&mut tys, &mut s, p, Ty(6), inst);
+    assert!(matches!(bad, Err(SolveError::Malformed(Malformed::Sort { met: Met::Ty, .. }))));
+    let n = tys.fresh(VarKind::Const)?;
+    let inst = Inst { args: &[r, n], bound: &[] };
+    assert_eq!(import(&mut tys, &mut s, p, Ty(6), inst)?, n);
+    let bad = import(&mut tys, &mut s, p, Ty(4), inst);
+    assert!(matches!(bad, Err(SolveError::Malformed(Malformed::Sort { met: Met::Const, .. }))));
+    Ok(())
 }
 
 #[cfg(test)]
