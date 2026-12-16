@@ -129,7 +129,7 @@ whose evaluation read that table's reflected fields, and nothing else.
   (library/core/src/reflect.rs).
 - Lang items `blaze_described`, `blaze_type_of`, `blaze_type_of_type`; solver items
   `ReflectTypeOf`, `ReflectTypeOfType`; the trait and normalizes-to candidates
-  (vendor/rustc_next_trait_solver/src/solve/{reflect,trait_goals,normalizes_to}.rs), which call
+  in the former solver (`56ac569400^:vendor/rustc_next_trait_solver/src/solve/{reflect,trait_goals,normalizes_to}.rs`), which called
   the interner's `reflect_described_desc` and `reflect_type_of`; no interner implements them.
 - Not built: the `Described`/`TypeOf` candidates in blaze-solve and the checker's use of them,
   the own diagnostic for a refused description, the cycle error, blaze-sql's `desc_of`, and the

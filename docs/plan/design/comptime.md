@@ -41,8 +41,9 @@ deterministic-output (fields in declaration order, never layout or hash order).
 
 Where each piece stands on the item layer is extensions.md's ledger (the `inline for`,
 `where const` and `#[blaze::reflect]` rows): the syntax is parsed by `crates/parser`,
-`fields_of` is lowered in `crates/blaze-typeck` and built in `crates/blaze-build`, and the
-probes are `crates/blaze-real/extensions/b_comptime_*.rs` and `b_reflect.rs`.
+`fields_of` is lowered in `crates/blaze-typeck` and built in `crates/blaze-build`. The original
+`b_comptime_*.rs` and `b_reflect.rs` probes are at `8e7b347210^:crates/blaze-real/extensions`,
+before the 2026-12-05 removal.
 
 ## Phase 1: `core::mem::type_info`
 
@@ -237,15 +238,16 @@ copy, and a recursion limit.
 
 ### The solver: field-binder clauses
 
-Representation: a field-binder clause is an ordinary
-`Binder<ClauseKind>` whose bound variable is `BoundVariableKind::Reflected(ReflectedVar { kind,
-domain, container })` (`vendor/rustc_type_ir/src/reflect.rs`): `domain` is `Fields` or
+The reference implementation was removed on 2026-12-10. In
+`56ac569400^:vendor/rustc_type_ir/src/reflect.rs`, a field-binder clause used an ordinary
+`Binder<ClauseKind>` with a `BoundVariableKind::Reflected(ReflectedVar { kind, domain, container })`
+bound variable. `domain` is `Fields` or
 `Variants`, `container` the `T` of `Field<T>`, written inside the binder. The binder's bound is
 the variable itself, not a clause beside it, so a binder cannot lose its range: folding,
 visiting, flags and the persisted form (`next_solver/persist.rs`, bound variable tag 3) all
 carry the container. No new `ClauseKind`.
 
-Two rules, in `vendor/rustc_next_trait_solver/src/solve/reflect.rs`:
+The two rules below follow `56ac569400^:vendor/rustc_next_trait_solver/src/solve/reflect.rs`.
 
 1. **Using a clause.** A field binder in the environment never matches a goal directly
    (`assemble_param_env_candidates` skips it): an inference variable for `F` would stand for any

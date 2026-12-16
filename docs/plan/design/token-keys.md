@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "Plan row X4: an item's keys from its normalised tokens, not its bytes, so re-formatting a file or editing a plain comment enters no task. Built for item keys: blaze-file-items feeds every outline entry's `hash` and `signature_hash` by its tokens (`parser::token_key::joined`), except an item that calls a macro or carries a non-inert attribute, which is still fed by its bytes; stored places are `TokenPlace`. The line-map and adjacency cells are built, not wired. Here: the token digest's encoding, the token-relative place, the two layout cells, the table of twelve edits, and what the digest must not merge."
+summary: "Plan row X4 aims to avoid rechecking items after formatting or plain comment edits. In blaze-zir, `hash` and `signature_hash` use normalised tokens by default. If an item calls a macro or carries a non-inert attribute, hashing uses source bytes for that item and all its descendants. Stored places use `TokenPlace`. The line-map and adjacency cells still need readers."
 date: 2026-11-17
 ---
 # Token keys (plan row X4)
@@ -32,9 +32,10 @@ The check: tasks entered after formatting a whole crate: 0.
   adjacency": one bit per token, whether trivia separates it from the next; a line break where a space was
   moves the line map and not the adjacency. A reader of an ABSOLUTE line (`line!()`, a line table) also
   reads the item's start line, a place cell of the next piece; `file!()` reads the file's path. Formatting
-  then re-enters exactly the tasks that read layout. The readers are not wired: until they are, an item
-whose own tokens call a macro or carry a non-inert attribute is fed by its bytes (blaze-file-items
-digest.rs `ByTokens`, `ItemFlags::MACRO_CALL`).
+  then re-enters exactly the tasks that read layout. Until those readers are wired, `ByTokens`
+  hashes source bytes for any item whose own tokens call a macro or carry a non-inert attribute
+  (`ItemFlags::MACRO_CALL`). Every descendant inherits this rule, even if its own tokens have
+  neither feature (see `crates/blaze-zir/src/file_items/digest.rs`).
 
 ## Where it lives
 
@@ -43,9 +44,9 @@ digest.rs `ByTokens`, `ItemFlags::MACRO_CALL`).
 blaze-ids. One lex into the thread's scratch columns and one pass; nothing allocated. `token_digest(text,
 edition) -> Result<ContentId, TokenKeyError>` (the one error: a text over `u32::MAX` bytes), `line_map_digest`
 and `adjacency_digest` likewise (built, not wired: no caller), and `TokenPlace::{to_bytes, from_bytes}`.
-The item keys use the same rule without the whole-text digest: blaze-file-items `Item::hash` and
+The item keys use the same rule without the whole-text digest: the `blaze_zir::file_items` fields `Item::hash` and
 `signature_hash` are a Merkle step over each run of tokens between child entries, a token joined as
-`token_key::joined` says (blaze-file-items lib.rs); records keep `TokenPlace` (blaze-cli engine_lines.rs). A doc comment's kind is the
+`token_key::joined` says (`crates/blaze-zir/src/file_items/digest.rs`); records keep `TokenPlace` (blaze-cli engine_lines.rs). A doc comment's kind is the
 lexer's `INNER_DOC_COMMENT`/`OUTER_DOC_COMMENT`; a `COMMENT` is also read by rustc_lexer's doc rule.
 
 ## The encoding

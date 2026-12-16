@@ -1,14 +1,15 @@
 ---
 status: plan
-summary: The ledger of blaze's language extensions on the new item layer. 61 features from three sources (docs, the old front end's code, blaze's own uses), each probed through the new layer's stages on 2026-11-16 (crates/blaze-real/examples/extensions.rs, one fixture each); what blaze's code uses, where the old layer built it, what the new layer does today, the item-grain design and its floor, a proposed better form, and the port order. Replaces the 2026-11-10 page on extension crates (blaze-ext), whose crates were deleted in 8e87a017ff.
+summary: The ledger of blaze's language extensions on the new item layer. 61 features from three sources (docs, the old front end's code, blaze's own uses), each probed through the new layer's stages on 2026-11-16 (one fixture each, using the former blaze-real probe); what blaze's code uses, where the old layer built it, what the new layer does today, the item-grain design and its floor, a proposed better form, and the port order. Replaces the 2026-11-10 page on extension crates (blaze-ext), whose crates were deleted in 8e87a017ff.
 date: 2026-11-16
 ---
 # Language extensions on the item layer
 
-Every claim below is a line of a run on 2026-11-16 over the tree at `dbae95611d` plus the working
-tree of /Volumes/Projects/blaze-fresh-1115. Reproduce: `examplerun.sh blaze-real extensions
-crates/blaze-real/extensions` (the probe) and `examplerun.sh blaze-real extensions --tree <dir>`
-(a tree). "Better form" cells are **proposals for Andrew to decide**, none decided.
+The probe ran on 2026-11-16 against `dbae95611d` plus local changes. The driver and fixtures
+were removed on 2026-12-05. The last version is available at
+`8e7b347210^:crates/blaze-real/examples/extensions.rs` with fixtures in
+`8e7b347210^:crates/blaze-real/extensions`. Names in the probe results refer to the original
+checkout. "Better form" cells are **proposals for Andrew to decide**, none decided.
 
 ## 1. The list, from three sources
 
@@ -49,8 +50,8 @@ checkers of `sans_io`, `capabilities`, `renders_positions`, `canonical_cbor`, `p
 
 ## 2. The probe
 
-61 fixtures in crates/blaze-real/extensions/, each a `#![no_core]` program with one feature; a
-fixture marked `expect: refuse` carries a violation of the feature's rule. Stages: outline
+The probe used 61 fixtures, each a `#![no_core]` program with one feature. A fixture marked
+`expect: refuse` carried a violation of the feature's rule. Stages included the outline
 (`blaze_file_items::outline`), expansion census (`blaze_real::census`), bodies (`lower_body`,
 `to_typeck`), then names, check and build (`blaze_ladder::run::refusals`, whose front stands in
 for blaze-scope). Verdicts, counted from the run:
@@ -60,15 +61,15 @@ for blaze-scope). Verdicts, counted from the run:
 | ladder: ``"this attribute is not supported by this build of blaze yet"`` (a catch-all for any unknown attribute, not the feature's rule) | 28 | every item attribute: noalloc, nonblocking, nopanic, expect, may, answers_request, bounded_turn, lock_checked, linear, consumes, holds, may_suspend, invariant, program_lifetime, renders_positions, sealed, norefcount, pairs_with, checkfree, drop, early drop, bits, reflect, specialization, theorem, contract_test, multiversion, differentiable |
 | **passes every stage with its violation: nothing reads it** | 7 | `sans_io` (module), `capabilities`, `effects`, `canonical_cbor`, `policy` (field), `implicit_overflow`, **`where const { false }`** (the impl holds anyway: a soundness hole for blaze-std's `Acyclic`; closed 2026-11-16: `{ false }` refused, `{ small::<T>() }` accepted, see the row below) |
 | passes, accepted | 6 | control, `trust`, `edition`, `loop_match`, `views` (parsed with no bit; nothing checks the view), `where const { true }` |
-| outline | 3 | error unions ``"expected a block"``, records ``"expected type, found `{`"``, uniq ``"expected `,`"``. Fixed after the probe: the outline reads the three crate bits (`detect_blaze_extensions`, crates/blaze-file-items/src/lib.rs), and error unions are lowered and type-checked (error-sets.md) |
+| outline | 3 | error unions ``"expected a block"``, records ``"expected type, found `{`"``, uniq ``"expected `,`"``. Fixed after the probe: the outline reads the three crate bits (`detect_blaze_extensions`, now in `crates/blaze-zir/src/syntax.rs`), and error unions are lowered and type-checked (error-sets.md) |
 | bodies | 4 | `const static` ``to_typeck: a const block``; `become` ``to_typeck: `become` ``; `blaze::unreachable!`, `native_lanes!` ``lower_body: a macro call, not expanded`` |
 | check | 8 | `inline for`, `x.[f]` ``"`sum`: 5 type errors, the first UnresolvedPath"``; verify clauses ``"`next`: 1 type errors, the first Mismatch"``; implied bounds ``NoMethod``; anon params ``AnnotationsNeeded``; `u7` ``"the type `u7` names nothing"``; pattern types ``"a pattern type `T is ..` is not supported"``; const exprs ``"a const generic parameter is not supported"`` |
 | ladder, other | 5 | `type_of!` (a macro in a type), handles (`#[lang = "blaze_handle"]`), `pure`, `memo`, `cache` (``"a `static` item is not supported"``, a ladder limit before the feature) |
 
-The new layer's crates name no extension: `rg 'blaze::|Extensions'` over blaze-file-items, -lower,
--typeck, -solve, -consteval, -scope, -expand, -build, -lint, -drive, -ty finds only `sans_io` marks
+At the time of the probe, `rg 'blaze::|Extensions'` over blaze-file-items, -lower,
+-typeck, -solve, -consteval, -scope, -expand, -build, -lint, -drive, -ty found only `sans_io` marks
 on their own modules, `blaze::bits` in blaze-expand's derive and `#[blaze::sealed]` in
-blaze-solve/src/facts.rs:82. blaze-consteval's `Intrinsic` has no reflection entry.
+blaze-solve/src/facts.rs:82. blaze-consteval's `Intrinsic` had no reflection entry.
 
 **blaze's own crates** (`--tree` on a `git archive` of `dbae95611d`, crates/, 3183 files and
 1.73 M lines outside tests): outline syntax errors 1168, of which **1 on an extension's line** (a
@@ -251,7 +252,7 @@ is not in the signature and not local.
 ### 6.2 The uses, by where they live
 
 `rg -n '^\s*#!?\[blaze::NAME\b'` over crates/ and library/, without `tests/`, `tests.rs`,
-`*_tests.rs` and test-utils, minus the one fixture each in crates/blaze-real/extensions:
+`*_tests.rs` and test-utils, minus the one fixture each in the historical blaze-real probe:
 
 | attribute | total | in bstd itself | in crates that depend on bstd (blaze-cli, blaze-h1-net, blaze-ladder) | in crates on core/alloc/std |
 |---|---|---|---|---|

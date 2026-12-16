@@ -1,6 +1,6 @@
 ---
 status: current
-summary: "blaze's HTTP/3 and WebTransport stack (blaze-http `h3`): a sans-IO core over quinn-proto and rustls (static-only QPACK, SETTINGS, extended CONNECT, WebTransport streams and datagrams, plain GET/HEAD requests with tickets and 0-RTT) and one driver on blaze-core's effects. Built, not wired: its one user, blaze-remote's HTTP/3 bucket, has no caller outside tests (the explorer it was written for went with ix-prof on 2026-11-27). Covers its users, the contracts, the browser's requirements, the losing designs, cost and tests."
+summary: "blaze-http's `h3` feature runs HTTP/3 and WebTransport over blaze-quic and blaze-tls with one driver on blaze-core's effects. Covers static QPACK, extended CONNECT, streams, datagrams, GET/HEAD requests with tickets and 0-RTT, and tests of blaze-remote's HTTP/3 bucket."
 ---
 # HTTP/3 and WebTransport, sans-IO
 
@@ -24,11 +24,10 @@ Built, not wired: `bstd::quic` (which re-exports the core) has no user, and blaz
 
 ## 2. The design
 
-- **quinn-proto is the QUIC core.** It is sans-IO: `Endpoint::handle` takes a
-  datagram, `Connection::poll_transmit` hands one back, `poll_timeout` is a deadline, and TLS is
-  rustls's (`crypto::rustls`, on ring). It is vendored without `tracing`
-  (`vendor/quinn-proto`).
-- **An HTTP/3 + WebTransport core in blaze-http** (`blaze_http::h3`), on top of quinn-proto:
+- **`crates/blaze-quic` owns QUIC.** `Endpoint::handle` takes a datagram,
+  `Connection::poll_transmit` hands one back and `Connection::poll_timeout` returns the next
+  deadline. `crates/blaze-tls` provides the TLS 1.3 handshake.
+- **`blaze_http::h3` handles HTTP/3 and WebTransport** over those QUIC connections.
   - QPACK with the static table only. Both sides advertise `SETTINGS_QPACK_MAX_TABLE_CAPACITY
     = 0` and `SETTINGS_QPACK_BLOCKED_STREAMS = 0`, so no peer may reference a dynamic table. A
     field section that does is refused (`QPACK_DECOMPRESSION_FAILED`), never guessed at.
@@ -49,13 +48,11 @@ Built, not wired: `bstd::quic` (which re-exports the core) has no user, and blaz
   `Effect::RecvFrom`) and the one timer, and drives the core; it runs on io_uring, kqueue or
   the simulation. On top of it sits a small async surface (sessions, streams, datagrams) that
   the explorer used, as `Handle::ask -> Answer` is for HTTP/1.
-- **No quinn, quinn-udp, wtransport or wtransport-proto in the graph.** `vendor/quinn-proto` is
-  the one vendored copy (alongside `ra-ap-rustc_pattern_analysis`).
 
 ### The losing alternatives
 
 - **quiche** (Cloudflare): sans-IO and has HTTP/3, but it is built on BoringSSL. That is a
-  second TLS stack beside rustls, a C build in the seed's way, and a second set of roots and
+  second TLS stack beside blaze-tls, a C build in the seed's way, and a second set of roots and
   ciphers to audit. Losing.
 - **Keeping quinn's driver** (quinn + quinn-udp under wtransport): it ties the protocol to
   tokio (`quinn::Runtime`), owns its own timers and tasks, and hides the state machine behind
@@ -64,22 +61,20 @@ Built, not wired: `bstd::quic` (which re-exports the core) has no user, and blaz
   driver, not wrapped. Losing.
 - **h3 + h3-quinn + h3-webtransport**: runtime-bound the same way, and its WebTransport support
   is experimental. Losing.
-- **Our own QUIC**: years of work that quinn-proto already did, sans-IO. Losing.
 
 ## 3. The contracts
 
 ### The core: `blaze_http::h3::Endpoint`
 
-A synchronous state machine. It owns no socket, thread, timer or clock, and its module is
-`#![blaze::sans_io]`. One `Endpoint` holds quinn-proto's `Endpoint`, every connection, and each
+A synchronous state machine. The driver owns the socket and timer.
+One `Endpoint` holds a `blaze_quic::Endpoint`, every connection, and each
 connection's HTTP/3 and WebTransport state. It can serve (a `ServerConfig`: the certificate and
 key, the transport limits), connect (a `ClientConfig`: the pinned hashes), or both.
 
 1. **Clock.** `Endpoint::new(epoch: Instant, ..)` takes the instant the driver started;
-   `advance_clock(since: Duration)` moves the core's time. The core never reads a clock: it
-   hands quinn-proto `epoch + since`, which is input, and every deadline it returns
-   (`next_deadline() -> Option<Duration>`) is on the same scale. A test passes any `epoch` and
-   steps `since` by hand.
+   `advance_clock(since: Duration)` advances QUIC time monotonically. Every deadline
+   (`next_deadline() -> Option<Duration>`) uses that same elapsed time, so a test can
+   step it by hand. Handshake setup separately reads Unix time and OS randomness.
 2. **Datagrams in.** `received(from: SocketAddr, bytes: &[u8])` for each UDP datagram.
 3. **Datagrams out.** After every call, drain `next_transmit() -> Option<Transmit { to, bytes }>`
    and send each with one `send_to`. One datagram per transmit (no GSO yet); a driver may batch
@@ -94,10 +89,10 @@ key, the transport limits), connect (a `ClientConfig`: the pinned hashes), or bo
    `StreamSent`, `StreamsAvailable`, `Datagram`, `Refused` and `ConnectionClosed`.
 6. **Flow.** The core reads a WebTransport stream at most `WINDOW` (256 KiB) ahead of its
    asker (`consumed`), as the HTTP/1 core does; past that QUIC's flow control holds the peer
-   back. A send is buffered in the core until quinn-proto takes it, and `StreamSent` says the
+   back. A send is buffered in the core until blaze-quic takes it, and `StreamSent` says the
    buffer emptied, which is the asker's back-pressure.
 7. **Waits.** Sleep until the next datagram, ask or `next_deadline`. Every wait of the core's
-   is a deadline: quinn-proto's timers (idle 30 s with a 5 s keep-alive for the explorer), the
+   is a deadline: blaze-quic's timers (idle 30 s with a 5 s keep-alive for the explorer), the
    peer's SETTINGS (`SETTINGS_WAIT`, 10 s after the handshake), and the close of a connection
    after its session ended (`LINGER`, 1 s).
 
@@ -141,8 +136,8 @@ exactly what wtransport 0.7.2 sent, which is what the explorer was written again
 Also required, and done:
 
 - ALPN `h3`, TLS 1.3 only, an ECDSA P-256 certificate valid at most 14 days
-  (`serverCertificateHashes`), and quinn-proto's `max_datagram_frame_size` transport parameter
-  above 0 (quinn-proto sends it while datagrams are on, the default).
+  (`serverCertificateHashes`), and a positive `max_datagram_frame_size` transport parameter
+  (65,535 by default in `crates/blaze-quic/src/config.rs`).
 - A draft-02 CONNECT carries `sec-webtransport-http3-draft02: 1`; the 200 then carries
   `sec-webtransport-http3-draft: draft02`, which Chrome's draft-02 client checks. A draft-07
   CONNECT has neither.
@@ -166,17 +161,16 @@ target of the explorer and is not sent.
 
 ## 5. Cost
 
-Nothing here is hot: a few requests a second. The core copies each received stream piece once (quinn-proto's `Bytes`
-into the event) and each sent piece once (into quinn-proto's buffer). AES-GCM through rustls is
-gigabytes a second; loopback adds tens of microseconds.
+The core copies each outgoing datagram from the QUIC packet buffer into an owned
+`Transmit`. The driver can then batch sends after it drains the queue.
 
 The files: `crates/blaze-http/src/h3/` holds the core (`endpoint.rs`), `qpack.rs`, `huffman.rs`,
-`frame.rs`, `varint.rs`, `config.rs` (rustls and quinn-proto configs, the certificate pin
-verifier, a minimal DER reader for its checks) and `driver.rs`.
+`frame.rs`, `varint.rs`, `config.rs` (blaze-tls and blaze-quic configs, certificate
+verification and session tickets) and `driver.rs`.
 
 ## 7. How it is proven
 
-- **Core tests, deterministic** (`crates/blaze-http/src/h3/tests.rs`): a quinn-proto client and
+- **Core tests, deterministic** (`crates/blaze-http/src/h3/tests.rs`): an HTTP/3 client and
   server `Endpoint` in memory, datagrams moved between them by the test, the clock stepped by
   the test to each `next_deadline`. No socket, no runtime. They cover the SETTINGS exchange (each
   side sees the other's), a CONNECT accepted, a bidirectional stream echoed, a datagram each way,
@@ -184,7 +178,7 @@ verifier, a minimal DER reader for its checks) and `driver.rs`.
   closed with a code and reason the other side reads, and a peer that never sends SETTINGS
   failing at exactly `SETTINGS_WAIT`. The QPACK, Huffman, varint, frame and error-code
   functions have unit tests with RFC vectors. The outcomes are deterministic; the bytes are
-  not, because TLS and quinn-proto draw randomness (keys, connection IDs).
+  not, because handshake keys and connection IDs depend on OS randomness.
 - **The browser**, by hand: a real page in Chrome and Firefox. This is the one check no test
   here can make; it has had no page to run since the explorer was deleted (2026-11-27).
 
@@ -210,9 +204,10 @@ server made with `ServerConfig::requests` gets `Event::Request` and answers with
 is enough for the simulation.
 
 **Tickets and 0-RTT.** Tickets go into the core as bytes, with their server name, issue time
-and lifetime (`add_ticket`), and come out as `Event::Ticket`. That needs the vendored rustls
-(`vendor/rustls`): it adds a serializer for TLS 1.3 client sessions, which upstream rustls
-lacks. Only an `Early` may go as early data, and only `Early::get` and `Early::head` make
+and lifetime (`add_ticket`), and come out as `Event::Ticket`. The ticket store in
+`crates/blaze-http/src/h3/config.rs` uses blaze-tls's `QuicTicketData` to encode and decode
+the ticket, resumption secret and server transport parameters. Only an `Early` may go as
+early data, and only `Early::get` and `Early::head` make
 one. Asked before the handshake on a connection that resumes, its HEADERS leave in 0-RTT
 packets. If the server refuses early data, each such request is sent again exactly once, at
 handshake completion. That is QUIC's rule (RFC 9001, 4.6.2: 0-RTT data the server rejected was

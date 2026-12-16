@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: Every speed-of-light bound blaze is held to, one machine-read block each, read by harness/bounds.py; no program measures the two kept today, so neither is held yet.
+summary: Every speed-of-light bound blaze is held to, one structured block each; no program measures the two kept today, so neither is held yet.
 date: 2026-11-26
 ---
 # Bounds
@@ -11,14 +11,13 @@ budget is the bound × 1.1 (a rate: ÷ 1.1). More than 10% off is a bug
 ([plan.md](../plan.md#rules)).
 
 A bound counts only when a program measures it. Each is one `bound` block here, with the
-arithmetic in the sentence above it; `harness/bounds.py` reads the blocks. Prose
-bounds nobody can run are not kept: to hold a component to its bound, add its block and the
-program that prints the number (the block's fields are in `harness/bounds.py`).
+arithmetic in the sentence above it. The old Python reader was removed. The `program` and
+`args` fields below describe proposed benchmark commands.
 
 ## proof
 
-Not measured: `blaze-v2-proof` is a library with no program, so the two bounds below are not held
-until a program prints them.
+The workspace has no `blaze-v2-proof` crate or binary target. Both bounds remain unmeasured
+until a benchmark reports the elapsed time in milliseconds.
 
 First difference of two 512 MiB files on 16 cores: 1.07 GB read at 400 GB/s is 2.7 ms, plus
 0.25 ms of page faults, 2.9 ms.

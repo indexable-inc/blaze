@@ -35,7 +35,7 @@ error type, and the type keeps the name error union in the code.
 | part | what | where | built |
 |---|---|---|---|
 | the type | `A \| B` is core's `ErrorUnion<(A, B)>`, its members flattened, deduplicated and in one canonical order, so `A \| B`, `B \| A` and `A \| (B \| A)` are one type in every crate | `crates/blaze-zir/src/body/form.rs` (`TypeRef::Union`), `library/core/src/error_union.rs` | E3 part 1 (92ea33709b) |
-| widening | `U: UnionFrom<S>` holds when `S` is a member of `U` or a set of some of its members; only the solver answers it, with the path each value takes; core's `Inject` impls over those paths are the conversion, a blanket `From<S> for U` over both makes `?` widen, and a coercion (`Err(e)`, a return, an argument, a typed `let`) calls `widen` | `vendor/rustc_next_trait_solver/src/solve/error_union.rs`, `crates/blaze-typeck/src/machine.rs` | E3 part 2 (eb4c66b4c3) |
+| widening | `U: UnionFrom<S>` holds when `S` is a member of `U` or a set of some of its members; only the solver answers it, with the path each value takes; core's `Inject` impls over those paths are the conversion, a blanket `From<S> for U` over both makes `?` widen, and a coercion (`Err(e)`, a return, an argument, a typed `let`) calls `widen` | `56ac569400^:vendor/rustc_next_trait_solver/src/solve/error_union.rs` (original solver), `crates/blaze-typeck/src/machine.rs` | E3 part 2 (eb4c66b4c3) |
 | `Result<T, A \| B>` parses | a set whose first member starts with a name was a syntax error as a generic argument | `crates/parser/src/grammar/generic_args.rs` | built |
 | matching | a constructor pattern of a member matches the set by member | `UnionPat`, `crates/blaze-typeck/src/columns.rs` | built |
 | inferred sets | `Result<T, _>` collects the body's failures into one set; `-> _` holes | `crates/blaze-typeck`, `Store::inferred_error_set` (blaze-ladder `front2/inspect.rs`) | built |
@@ -96,10 +96,10 @@ pattern of no member is the type mismatch it was.
 The type checker records the member a pattern matches (blaze-typeck `UnionPat`); a match is
 exhaustive exactly when every member is covered, and a member covered twice is unreachable.
 
-**v2 compiler representation (`blaze-ty::union_ty`, `blaze-typeck`, `blaze-build`, `blaze-lower`, `parser`):**
-- `UNION_TYPE` lowers directly to `TypeRef::Union(List)` in `blaze-lower`, and to first-class
-  `PNode::Union(List)` / `TyView::Union(TyList)` across `blaze-typeck`, `blaze-body`,
-  `blaze-borrow`, `blaze-flow-lower`, `blaze-facts`, and `blaze-ladder`, with real tagged-sum
+**v2 compiler representation (`blaze-ty::union_ty`, `blaze-typeck`, `blaze-build`, `blaze-zir`, `parser`):**
+- `UNION_TYPE` lowers directly to `TypeRef::Union(List)` in `blaze-zir`, and to first-class
+  `PNode::Union(List)` / `TyView::Union(TyList)` across `blaze-typeck`, `blaze-zir`,
+  `blaze-borrow` and `blaze-ladder`, with real tagged-sum
   layout (`u8`/`u16` local discriminant + aligned payload, transparent for 1 member, uninhabited
   ZST for 0 members) in `blaze-build/src/layout.rs`.
 - **Canonical result & error-union syntax:** `Result<Row, FsError | Stopped>` and `Result<Row, _>`

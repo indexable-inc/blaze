@@ -67,9 +67,42 @@ private ix Code DB and is accessed through `blaze query` after `blaze login`.
 |---|---|---|
 | `BLAZE_REMOTE_CACHE_FLEET_KEY`, `BLAZE_REMOTE_CACHE_FLEET_ORIGIN` | Signed fleet snapshot reads and their origin. An explicit offline run stays local. | Fleet publishing and cache owners, when fleet reads use the configured origin policy. |
 | `BLAZE_REMOTE_CACHE_FLEET_OUTPUT` | Signed fleet publication directory in a publish build. | Fleet publishing owners, when the publisher supplies the output directory directly. |
+| `BLAZE_BOOTSTRAP_CACHE` | A nonempty path string selects the bootstrap function cache directory. Bootstrap creates missing directories. `--cache-dir` takes precedence. Read-only probes (`--print-closure`, `--check-item`, `--check-changes`) bypass the cache. | Keep for callers that share a cache across bootstrap runs. |
 
 Every other `BLAZE_` variable named outside tests in `crates/` belongs in the list below
 (the `domains` script fails on one that is neither here nor in the table). Other variables: `BLAZE_ALLOC_SAMPLE_BYTES`, `BLAZE_ALLOC_TRACE`, `BLAZE_BACKEND`, `BLAZE_BENCH_MACHINE`, `BLAZE_BIN`, `BLAZE_BRANCH_SEED_PACK`, `BLAZE_BSTD_DIGEST`, `BLAZE_CACHE_ACCESS_KEY_ID`, `BLAZE_CACHE_ANCHOR_SEED`, `BLAZE_CACHE_BUCKET`, `BLAZE_CACHE_ENDPOINT`, `BLAZE_CACHE_KEY_LIST`, `BLAZE_CACHE_PUBLIC_ANCHORS`, `BLAZE_CACHE_PUBLIC_URL`, `BLAZE_CACHE_SECRET_ACCESS_KEY`, `BLAZE_CACHE_SIGNING_SEED`, `BLAZE_CACHE_TRANSPORT`, `BLAZE_CAP_LANDLOCK`, `BLAZE_CAP_MANIFEST`, `BLAZE_CAP_SEATBELT`, `BLAZE_CODE_DB_URL` (code database endpoint for login and token lookup), `BLAZE_CORES`, `BLAZE_CRATES_INDEX_URL` (crates.io sparse index base URL override, default `https://index.crates.io/`), `BLAZE_DAEMONIZED`, `BLAZE_DEPLOY_TOKEN`, `BLAZE_DEPLOY_URL`, `BLAZE_EMIT`, `BLAZE_EMIT_BRANCH_SEED`, `BLAZE_ENV_CACHE` (content-addressed `direnv` cache key exported by `blaze env apply`), `BLAZE_EXPLORE_LOCAL`, `BLAZE_FACT_SHIM_RUN`, `BLAZE_FEATURES`, `BLAZE_GIT_SHA` (optional build-time revision in the image identity), `BLAZE_HOME`, `BLAZE_HUGE_PAGES`, `BLAZE_IX_REGISTRY_URL` (ix prebuilt edge registry base URL override, default `https://pkg.ix.dev`), `BLAZE_LAUNCH_`, `BLAZE_LAUNCH_BINS_DIR`, `BLAZE_LAUNCH_BINS_EXTENT_DIR` (read-only directory of helper images for test entries), `BLAZE_LAUNCH_BINS_SOCK_DIR`, `BLAZE_LAUNCH_BIN_MAP`, `BLAZE_LAUNCH_ENTRY`, `BLAZE_LAUNCH_EXPLORE`, `BLAZE_LAUNCH_FD`, `BLAZE_LAUNCH_GRANTS`, `BLAZE_LAUNCH_IMAGE`, `BLAZE_LAUNCH_IMAGE_DIGEST`, `BLAZE_LAUNCH_NATIVE`, `BLAZE_LAUNCH_SANDBOX_TEMP`, `BLAZE_LAUNCH_STORE`, `BLAZE_LAUNCH_TELEMETRY`, `BLAZE_LAUNCH_UNWOUND_FILE`, `BLAZE_LAUNCH_WORKSPACE` (checkout root remapped to `/workspace` for test entries in `crates/blaze-launcher/src/main.rs`), `BLAZE_MEMORY_BUDGET`, `BLAZE_NO_TELEMETRY`, `BLAZE_NO_UPDATE_CHECK` (disables startup outdated-Blaze warning banner), `BLAZE_OPT`, `BLAZE_PEERS`, `BLAZE_PEER_WORKTREE_STORE` (path to a peer worktree’s store for importing records), `BLAZE_PREBUILT_ORIGIN` (attested prebuilt artifact origin override for custom mirrors and loopback testing), `BLAZE_RELEASE`, `BLAZE_REMOTE_CACHE`, `BLAZE_REMOTE_CACHE_SEED_BRANCH`, `BLAZE_SIM_BOARD`, `BLAZE_SIM_SEED`, `BLAZE_SIM_SEEDS`, `BLAZE_SIM_TAPE`, `BLAZE_SOLVE_COST_SHOW`, `BLAZE_STATS`, `BLAZE_STORE_MAX_BYTES`, `BLAZE_STORE_MAX_GB`, `BLAZE_SYSROOT_` (prefix for `BLAZE_SYSROOT_<UPPER_TRIPLE>` pinned cross-sysroot overrides), `BLAZE_TERM_API`, `BLAZE_TERM_SOCK`, `BLAZE_TERM_STORE`, `BLAZE_TEST_PROCESSES`, `BLAZE_TEST_TIMEOUT`, `BLAZE_THEME`, `BLAZE_TOKEN` (code database bearer token used by login and authenticated requests), `BLAZE_UI`.
+
+**Runtime and build settings**
+
+- `BLAZE_BOOTSTRAP_JOBS` sets the bootstrap worker count. `BLAZE_NO_AUTO_TOOLCHAIN_CUT=1`
+  disables automatic toolchain cuts.
+- `BLAZE_OFFLINE=1` disables automatic toolchain downloads and remote shard prefetch.
+  Offline sysroot fetch requires `--file`. `blaze query` can still send HTTP requests to Code DB.
+- `BLAZE_DAEMON=0` or `BLAZE_NO_DAEMON=1` bypasses the daemon. `BLAZE_DAEMON_IDLE_SECS`
+  sets its idle timeout (default 600 seconds).
+- `BLAZE_INPROC` selects automatic, in-process or native execution. `BLAZE_LAUNCHER` selects
+  an absolute launcher path. `BLAZE_VERIFY_BUNDLE=1` forces bundle verification on Unix.
+- `BLAZE_JIT_TRACE=1` enables JIT telemetry, `BLAZE_JIT_PERF_MAP=1` emits a perf map and
+  `BLAZE_JIT_MAIN_THREAD=1` keeps execution on the OS main thread.
+- `BLAZE_SESSION` supplies the REPL session name when `--session` is absent.
+- `BLAZE_RELEASES` sets the HTTPS base URL for sysroot downloads.
+  `BLAZE_SHARD_UNITS` selects signed sysroot shards. Fetch uses `BLAZE_SHARD_ORIGIN` and
+  `BLAZE_SHARD_PUBLIC_KEYS`. Pack uses `BLAZE_SHARD_OUT`, `BLAZE_SHARD_SIGNING_KEY_FILE`
+  and `BLAZE_SHARD_EXPIRES` (Unix seconds).
+
+**Values passed to child processes and builds**
+
+- The REPL passes the revision and comparison side to A/B commands as `BLAZE_AB_REV` and `BLAZE_AB_SIDE`.
+- The patch command passes `BLAZE_OVERLAY` and optionally `BLAZE_OVERLAY_SLOTS` to the target.
+  The build script shim receives `BLAZE_VERSION_SHORT`, `BLAZE_VERSION_VERBOSE`,
+  `BLAZE_TARGET_LIST` and `BLAZE_DEFAULT_TARGET` for compiler probes.
+- Bootstrap computes `BLAZE_STAGE_SCHEMA` and the CLI's compile-time stage digests
+  `BLAZE_STAGE_UNITS_DIGEST`, `BLAZE_STAGE_LOWERING_DIGEST`, `BLAZE_STAGE_EXPANDER_DIGEST`,
+  `BLAZE_STAGE_FILE_ITEMS_DIGEST`, `BLAZE_STAGE_LINT_DIGEST`, `BLAZE_STAGE_NAMES_DIGEST`,
+  `BLAZE_STAGE_HEADS_DIGEST`, `BLAZE_STAGE_BODY_CHECKER_DIGEST`, `BLAZE_STAGE_CODE_BUILDER_DIGEST`,
+  `BLAZE_STAGE_NATIVE_DIGEST`, `BLAZE_STAGE_SCRIPTS_DIGEST`, `BLAZE_STAGE_PACK_FILE_ITEMS_DIGEST`,
+  `BLAZE_STAGE_LTO_DRIVER_DIGEST` and `BLAZE_STAGE_SCRIPTS_DRIVER_DIGEST`. The function cache key
+  also includes `BLAZE_STAGE_CODEGEN_DIGEST` and `BLAZE_STAGE_LOWER_DIGEST` when supplied at build time.
 
 ## Test-only variables
 

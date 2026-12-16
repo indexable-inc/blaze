@@ -1,6 +1,6 @@
 ---
 status: plan
-summary: "#[blaze::linear]: a type whose values may not be dropped implicitly, checked with the borrow check; built (2026-11-27/28, uncompiled): rules 1-3, 5 (an awaited result made at the resumption), 8 (closure bodies and nested async blocks as their own flows) and 9 (`Copy` refused at the impl's head), rule 4's interim library-callee list (per method and argument), proved-`None` places behind a reference written without an overwrite, a dump of the marked and holding types, on the new layer's flow (front2 borrow_linear.rs over blaze-flow-lower linear.rs); not built: rule 4's generic admission, rule 6's abandonment, rule 7's impl exemption, async closures (refused by kind). Generic code is to admit one only through a `#[blaze::linear]` type parameter, `Option` and `Result` do, and an error exit abandons a value through its type's `Drop`."
+summary: "#[blaze::linear]: a type whose values may not be dropped implicitly, checked with the borrow check; built (2026-11-27/28, uncompiled): rules 1-3, 5 (an awaited result made at the resumption), 8 (closure bodies and nested async blocks as their own flows) and 9 (`Copy` refused at the impl's head), rule 4's interim library-callee list (per method and argument), proved-`None` places behind a reference written without an overwrite, a dump of the marked and holding types, on the new layer's flow (front2 borrow_linear.rs over `crates/blaze-borrow/src/lower/linear.rs`); not built: rule 4's generic admission, rule 6's abandonment, rule 7's impl exemption, async closures (refused by kind). Generic code is to admit one only through a `#[blaze::linear]` type parameter, `Option` and `Result` do, and an error exit abandons a value through its type's `Drop`."
 date: 2026-11-02
 phase: partial
 built: [crates/blaze-surface/src/tool_attrs.rs, crates/blaze-typeck/src/borrow_air, crates/blaze-ladder/src/front2/borrow_linear.rs, library/core/src/option.rs, library/core/src/result.rs]
@@ -184,7 +184,7 @@ and its reads are in the body's read list.
    ACROSS that suspension, made before the `.await` and ended after it. The awaited call's own
    result is made at the resumption: the poll's result is `Poll::Pending` on the edge that
    suspends, which holds nothing, so `let r = op().await; r` and `op().await` as an `async
-   fn`'s tail hold nothing at the suspension (blaze-flow-lower linear.rs `EdgeFact::Pending`,
+   fn`'s tail hold nothing at the suspension (`crates/blaze-borrow/src/lower/linear.rs` `EdgeFact::Pending`,
    on the `Pending` edge of each `.await`'s poll switch, coroutine.rs `await_done`). After the
    resumption the result is tracked as any call's: `let _ = op().await;` drops it.
 
@@ -275,8 +275,8 @@ and its reads are in the body's read list.
      closure expression, whose body is checked, they hand the error on; given anything else
      (a path, a local), they are refused as discards (errors-must-be-handled.md).
    - **Async blocks** (2026-11-28 round 4, A1, uncompiled). An `async` block nested in the body
-     is a closure in the owner (an aggregate of its captures, blaze-flow-lower `closure_value`)
-     and a coroutine of its own: it is lowered again as its own flow (blaze-flow-lower
+     is a closure in the owner (an aggregate of its captures, blaze-borrow’s lowering `closure_value`)
+     and a coroutine of its own: it is lowered again as its own flow (blaze-borrow’s lowering
      coroutine.rs `lower_async_linear` given the block's `ExprId`) and checked like a closure,
      its captures live on entry (`Of::AsyncBlock`), rule 5 inside it; its future type
      (`PNode::Future` or `PNode::Coroutine` of this owner, by ordinal) holds what its by-value
@@ -284,7 +284,7 @@ and its reads are in the body's read list.
      refused by kind (`InAsyncBlock`): a marked value named in an `async` closure, whose body
      the closure lowering does not lower as a coroutine yet.
    - **Inline const blocks** (2026-11-28 round 5, uncompiled). Each `const { .. }` naming a
-     marked value is lowered again as its own flow (blaze-flow-lower const_block.rs
+     marked value is lowered again as its own flow (`crates/blaze-borrow/src/lower/const_block.rs`
      `lower_const_block_linear`; `Of::ConstBlock`, no arguments: it names none of the owner's
      locals) and checked like any body. Its value is a constant of the owner (an anonymous
      `const`), a new value at each evaluation, so a block whose type holds a marked value is
@@ -416,7 +416,7 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
   `the_marks_dump_names_marked_and_holding_types`).
 - **Closures (rule 8; 2026-11-28, uncompiled).** Each closure whose range names a marked value
   (an expression or a parameter pattern of a holding type) is lowered again as its own flow
-  (blaze-flow-lower closure.rs `lower_closure_linear`, its settled kind) and checked with its
+  (`crates/blaze-borrow/src/lower/closure.rs` `lower_closure_linear`, its settled kind) and checked with its
   arguments live on entry; a closure type of the body holds its by-value captures in the owner;
   an `Fn`/`FnMut` closure's by-value marked capture is `HeldByFnClosure` at the closure. A
   closure lowering that refuses refuses the body (`NotChecked::Lowering`), never a pass. The
@@ -455,10 +455,10 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
     `clear`, of any type: when the receiver's ELEMENT type holds a marked value. The elements are
     the pointee ADT's type arguments (what a collection holds); the ADT's own mark and its other
     fields (an allocator, a length, a linear index type) are not dropped by the method, so
-    `UnmanagedVec::<u64>::truncate` is clean though `UnmanagedVec` is linear (frame_vec.rs
-    2506). An unknown inherent `truncate`/`clear` takes the same rule, since a type with such a
-    method that is not a collection of its type arguments is not met; a pointee that is no ADT
-    (a slice, an array) is judged by its whole type.
+    `UnmanagedVecIdx::<'_, u64, u32>::truncate` is clean though `UnmanagedVecIdx` is linear
+    (`crates/blaze-own/src/indexed_vec.rs`). The same rule applies to an unknown inherent
+    `truncate` or `clear` because all observed receivers collect their type arguments.
+    For a slice or array, the checker considers the whole pointee type.
   - Everything else (an unknown library callee, a trait method, a callee of this crate) is
     `Plain`: what it is given by value is consumed. `replace`, `take`, `push`, `pop` are fine
     under it (they return or keep the value). This is the hole.
@@ -473,7 +473,7 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
   library's own marks (rule 4's per-impl admission): `get_or_insert` is then in no marked impl
   and refused for a marked payload, and the list goes.
 - **Not built, lenient (the one hole).** Rule 4: a marked value moved into any other call is
-  taken as consumed, a generic callee included (`keep<T>`): blaze-lower drops attributes on
+  taken as consumed, a generic callee included (`keep<T>`): the ZIR lowering drops attributes on
   generic parameters, so `#[blaze::linear] T` cannot be read. Associated-type fields hold
   nothing. A coarse flow (`Lowered::coarse`) turns a body with a linearity finding into a
   `Stricter` refusal (never a pass).
@@ -494,7 +494,7 @@ records, one `BorrowAdt` read per reached ADT with detail 18, findings filed as 
   and the call is the finding, "handed to a generic callee that does not consume it; pass it to
   `bstd::error::ignored(e, why)` first"; (2) the declared form for a callee with no body to read
   (an extern, a trait method): `#[blaze::consumes]` on a value parameter, read into the fn's
-  head (front2 heads.rs, one bit a parameter beside `FnQualifiers::consumes`), which blaze-lower
+  head (front2 heads.rs, one bit a parameter beside `FnQualifiers::consumes`), which the ZIR lowering
   must keep (it drops parameter attributes today); tool_attrs.rs's `consumes` row then names
   both places (a method's `self`, a value parameter). Test helpers take the reason by value
   through a `bstd::test` sink that calls `ignored`.

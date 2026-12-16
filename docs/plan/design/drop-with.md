@@ -124,9 +124,11 @@ drop outright.
 
 ## 4. Hardware-floor unmanaged containers (`I: LenIdx = u32`) and compressed 32-bit pointers
 
-Implemented today in `crates/blaze-own/src/{brand.rs,frame_vec.rs,frame_string.rs,frame_deque.rs,frame_box.rs,frame_sorted.rs,frame_flat.rs,arena_ptr.rs}`,
-`crates/blaze-hash/src/frame_map.rs` and `crates/blaze-text/src/put.rs` (`#![no_std]`, uncompiled
-as of 2026-11-27). The family a port uses, all under `bstd::arena`:
+The branded vector and string are now `FrameVecIdx` in `crates/blaze-own/src/indexed_vec.rs`
+and `FrameStringIdx` in `crates/blaze-own/src/indexed_string.rs`. Related implementations live in
+`crates/blaze-own/src/{brand.rs,frame_deque.rs,frame_box.rs,frame_sorted.rs,frame_flat.rs,arena_ptr.rs}`,
+`crates/blaze-hash/src/frame_map.rs` and `crates/blaze-text/src/put.rs`. The November 27 plan
+used the following names for the proposed `bstd::arena` API (uncompiled at the time).
 
 - `Arena<'a>` (`BrandedBump<'a, Bump<'a>>`, one Copy word: `put`, `put_slice`, `put_slice_clone`,
   `put_str`, `put_iter`, each refusing a `T` that needs drop at compile time), handed as the first

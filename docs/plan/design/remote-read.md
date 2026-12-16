@@ -522,13 +522,13 @@ form change moves the producer. The `FORMATS` chain in home.rs `tool` goes.
 | `Expansion` | the host side (native proc-macro runner, token codec): [blaze-proc-macro, blaze-expand]; the user's expander stays in the source (`MacroModule` id) |
 | `MacroModule` | the native module compile of a proc-macro crate: [blaze-proc-macro] |
 | `Signature`, `ImplBucket` | heads and buckets: [blaze-surface, blaze-typeck] |
-| `BodyCheck` (types and borrows, one task) | [blaze-typeck, blaze-flow, blaze-flow-lower] |
+| `BodyCheck` (types and borrows, one task) | [blaze-typeck, blaze-flow, blaze-borrow] |
 | `Code` (build to LIR, emit) | lowering and emit: [the LIR and codegen crates] |
 | `Test` | the runner and its wire: [blaze-run] |
 | the toolchain's records | not a stage: they are `CrateScope` (and its shapes) records of public crates, keyed by that stage; the pinned toolchain is in their source by its files' content ids, and in `stage` by blaze-toolchain's `PINNED` file |
 
 **(a) Before the new layer has code ids.** `stage(kind)` is a digest of source text, computed
-before the build by a build-time script (tools/stage-ids, piece 2), never by blaze at run time:
+before the build (see `crates/blaze-bootstrap/src/graph.rs` for the stage inputs):
 over the closure of the kind's root packages (normal and build dependencies, every platform, from
 the lock and manifests; blaze-unit-graph resolves such a closure, sans-IO, one target and host
 per call, but no command hands it to a script: not built), each workspace or
@@ -538,6 +538,9 @@ the toolchain pin. `drive` is the same over blaze-drive. The ids reach
 the binary through one compile-time variable, `BLAZE_STAGE_IDS`, read by `option_env!` in a new
 tiny crate (piece 3); the variable is in that crate's key, so the build remakes it when
 it moves. `bits` are `cfg!(debug_assertions)` and `cfg!(overflow_checks)` in that crate.
+
+These are the original proposed paths. Bootstrap now computes stage digests in
+`crates/blaze-bootstrap/src/graph.rs`.
 
 A build without the variable is UNSTAMPED: every
 producer is `H(build id, kind)`, as today, and the profile says `identity: whole binary

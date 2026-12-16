@@ -89,7 +89,7 @@ No proposed name collides with `ls crates` (V). `blaze-check` exists and is the 
 **LTO: four places, three roles.**
 - `blaze-lir/src/lto.rs` is the home of the algorithm (SCC order, inlining, summaries; its header says sans-IO). Nothing moves out.
 - Ladder's two files are the export driver. `export_lto_all.rs` calls `lto_optimize_module_par` and `tarjan_sccs` directly (`:31`, `:2071`). Their home is `blaze-export`; the LIR-only passes go to `blaze-lir`.
-- `blaze-emit/src/opt/module.rs` `compile_module_a64` is a second whole-module driver over the same `lto_optimize_module`. Only its own tests and re-exports call it (V). D2: `blaze-emit/src/opt/module.rs` (1,522 lines) is deleted with its re-exports at `opt/mod.rs:50` and `lib.rs:221`; the `MidendPass::LtoOptimizeModule` name at `opt/mod.rs:273` and the mention in `opt/fallback_tests.rs:153` are checked by that lane (Wave 1, lane M).
+- D2 landed. The duplicate `compile_module_a64` driver and its re-exports were removed. The old driver is at `406bb4cd64^:crates/blaze-emit/src/opt/module.rs`.
 
 ## 3. Seams after the move
 
@@ -155,7 +155,7 @@ C, E and F all touch `make_one.rs` or `export_lto_all.rs`, so run them in sequen
 - `crates/blaze-ladder/tests/*/*.rs`: 9 `include_str!("../../../blaze-cli/tests/ladder/…")`.
 - Five `join("../blaze-cli/tests/ladder…")`, among them `tests/rungs/mod.rs:22`.
 - `crates/blaze-cli/tests/run_output.rs:124` and `:189`, `tests/command_rungs.rs:407`: `join("tests/ladder…")` on the CLI's manifest directory.
-- About 25 comment or message mentions: `$L/lib.rs:1`, `place.rs:8`, `run.rs:1155` (inside a message string), `front2/program.rs:7`, blaze-build `lib.rs`, `instance.rs` and `Cargo.toml`, `blaze-emit/src/lib.rs:3`, `blaze-typeck/src/fixture.rs:2235`, `blaze-lower/src/typeck_tests.rs:42`, `blaze-rungs/Cargo.toml`, `examples/{rung,front2_rungs}.rs`, `docs/plan/design/{coroutines,one-front-end}.md`.
+- About 25 comment or message mentions: `$L/lib.rs:1`, `place.rs:8`, `run.rs:1155` (inside a message string), `front2/program.rs:7`, blaze-build `lib.rs`, `instance.rs` and `Cargo.toml`, `blaze-emit/src/lib.rs:3`, `blaze-typeck/src/fixture.rs:2235`, `23cbee8a30^:crates/blaze-lower/src/typeck_tests.rs:49`, `blaze-rungs/Cargo.toml`, `examples/{rung,front2_rungs}.rs`, `docs/plan/design/{coroutines,one-front-end}.md`.
 
 **Edits:** `git mv crates/blaze-cli/tests/ladder crates/blaze-rungs/rungs`, then one textual rule `blaze-cli/tests/ladder` to `blaze-rungs/rungs`. The relative prefixes stay correct because both crates sit at the same depth; only `blaze-rungs`' own three lines become `../rungs/`. The three CLI sites become `join("../blaze-rungs/rungs…")`. `README.md` moves with the directory.
 
