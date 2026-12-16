@@ -10,7 +10,8 @@ use crate::{Errno, Fd};
 use super::host::{Stats, read_chunks};
 use super::{
     BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats, BulkWriter,
-    DisjointWrite, FixedSlabPool, FixedSliceWrite, MAX_SHORT_IO_RETRIES, SealedRoMap, SliceWriter,
+    DisjointWrite, FixedSlabPool, FixedSliceWrite, MAX_SHORT_IO_RETRIES, ReadAction, ReadProgress,
+    SealedRoMap, SliceWriter,
     UNIX_PATH_BYTES, unix_path, validate_disjoint_fixed_writes, validate_disjoint_writes,
 };
 
@@ -108,60 +109,26 @@ impl MacosBulkReader<'_> {
         let file = openat(self.dir, path, OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0)
             .map_err(|errno| BulkError::Os { op: BulkOp::Open, errno })?;
         let fd = file.fd();
-        let minimum = request.expected_len.unwrap_or(0).min(buffer.len());
-        let mut progress = IoProgress::new(
-            BulkOp::ReadFixed,
-            0,
-            request.expected_len.map_or(buffer.len(), |_| minimum),
-        );
+        let mut progress =
+            ReadProgress::new(buffer.len(), request.expected_len, i32::MAX as usize);
         let stats = self.stats.get_mut();
-        while let Some(remaining) = buffer.get_mut(progress.transferred..) {
-            if remaining.is_empty() {
-                break;
-            }
-            let window = remaining.len().min(i32::MAX as usize);
-            let Some(chunk) = remaining.get_mut(..window) else {
-                break;
-            };
-            match pread(fd, chunk, progress.transferred as u64) {
-                Ok(0) => {
-                    if progress.transferred < minimum {
-                        return Err(progress.exhausted());
-                    }
-                    break;
+        loop {
+            match progress.next_action() {
+                ReadAction::Read { offset, len } => {
+                    let end = offset.saturating_add(len);
+                    let Some(chunk) = buffer.get_mut(offset..end) else {
+                        return Err(BulkError::BufferTooSmall { needed: end, capacity: buffer.len() });
+                    };
+                    progress.on_read(pread(fd, chunk, offset as u64), stats);
                 }
-                Ok(count) => {
-                    progress.transferred = progress.transferred.saturating_add(count);
-                    if count == window && window < remaining.len() {
-                        continue;
-                    }
-                    if request.expected_len.is_none() && count < window {
-                        break;
-                    }
-                    if progress.transferred >= minimum && request.expected_len.is_some() {
-                        break;
-                    }
-                    if count == remaining.len() {
-                        break;
-                    }
+                ReadAction::ProbeCap { offset } => {
+                    let mut probe = [0u8; 1];
+                    progress.on_probe(pread(fd, &mut probe, offset), stats);
                 }
-                Err(Errno::Intr | Errno::Again) => {}
-                Err(errno) => return Err(BulkError::Os { op: BulkOp::ReadFixed, errno }),
+                ReadAction::Complete(outcome) => return Ok(outcome),
+                ReadAction::Error(err) => return Err(err),
             }
-            progress.retry(stats)?;
         }
-
-        let bytes_read = progress.transferred;
-        let truncated = if bytes_read < request.max_bytes {
-            false
-        } else if let Some(expected) = request.expected_len {
-            expected > bytes_read
-        } else {
-            let status = stat_fd(fd).map_err(|errno| BulkError::Os { op: BulkOp::Stat, errno })?;
-            status.st_size > bytes_read as i64
-        };
-        stats.fixed_reads = stats.fixed_reads.saturating_add(1);
-        Ok(BatchReadOutcome { bytes_read, truncated })
     }
 }
 

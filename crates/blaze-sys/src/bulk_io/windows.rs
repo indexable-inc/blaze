@@ -3,19 +3,20 @@
 use super::host::{Stats, read_chunks};
 use super::{
     BatchReadOutcome, BatchReadReq, BulkError, BulkIo, BulkOp, BulkReader, BulkStats, BulkWriter,
-    DisjointWrite, FixedSlabPool, FixedSliceWrite, MAX_SHORT_IO_RETRIES, SealedRoMap, SliceWriter,
+    DisjointWrite, FixedSlabPool, FixedSliceWrite, MAX_SHORT_IO_RETRIES, ReadAction, ReadProgress,
+    SealedRoMap, SliceWriter,
     validate_disjoint_fixed_writes, validate_disjoint_writes,
 };
 use crate::Errno;
 use crate::windows::{
-    Handle, OwnedHandle, WinError,
+    OwnedHandle, WinError,
     foundation::{GENERIC_READ, GENERIC_WRITE},
     fs::{
         CREATE_ALWAYS, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_CREATION_DISPOSITION,
         FILE_FLAG_OVERLAPPED, FILE_FLAG_SEQUENTIAL_SCAN,
         FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         OPEN_EXISTING, PositionedIo, WideCStr, create_file, flush_data_sync, flush_file_buffers,
-        get_file_size, read_at, set_end_of_file,
+        read_at, set_end_of_file,
     },
 };
 
@@ -114,60 +115,30 @@ impl WindowsBulkReader<'_> {
         // SAFETY: CreateFileW returned a new, open file handle.
         let file = unsafe { OwnedHandle::from_raw(raw) };
 
-        let minimum = request.expected_len.unwrap_or(0).min(buffer.len());
+        let mut progress =
+            ReadProgress::new(buffer.len(), request.expected_len, u32::MAX as usize);
         let stats = self.stats.get_mut();
-        let mut retries = 0;
-        let mut transferred = 0usize;
-        while let Some(remaining) = buffer.get_mut(transferred..) {
-            if remaining.is_empty() {
-                break;
-            }
-            // ReadFile's byte count is a DWORD. A full DWORD is a completed window.
-            let window = remaining.len().min(u32::MAX as usize);
-            match read_at(file.handle(), transferred as u64, remaining).map_err(WinError::to_errno)
-            {
-                Ok(0) => {
-                    if transferred < minimum {
-                        return Err(BulkError::ShortIoExhausted {
-                            op: BulkOp::ReadFixed,
-                            offset: 0,
-                            transferred,
-                            expected: minimum,
-                        });
-                    }
-                    break;
+        loop {
+            match progress.next_action() {
+                ReadAction::Read { offset, len } => {
+                    let end = offset.saturating_add(len);
+                    let Some(chunk) = buffer.get_mut(offset..end) else {
+                        return Err(BulkError::BufferTooSmall { needed: end, capacity: buffer.len() });
+                    };
+                    let result = read_at(file.handle(), offset as u64, chunk)
+                        .map_err(WinError::to_errno);
+                    progress.on_read(result, stats);
                 }
-                Ok(n) => {
-                    transferred = transferred.saturating_add(n);
-                    if n == window && window < remaining.len() {
-                        continue;
-                    }
-                    if request.expected_len.is_none() && n < remaining.len() {
-                        break;
-                    }
-                    if transferred >= minimum && request.expected_len.is_some() {
-                        break;
-                    }
-                    if n == remaining.len() {
-                        break;
-                    }
+                ReadAction::ProbeCap { offset } => {
+                    let mut probe = [0u8; 1];
+                    let result = read_at(file.handle(), offset, &mut probe)
+                        .map_err(WinError::to_errno);
+                    progress.on_probe(result, stats);
                 }
-                Err(Errno::Intr | Errno::Again) => {}
-                Err(errno) => return Err(BulkError::Os { op: BulkOp::ReadFixed, errno }),
+                ReadAction::Complete(outcome) => return Ok(outcome),
+                ReadAction::Error(err) => return Err(err),
             }
-            let expected = request.expected_len.map_or(buffer.len(), |_| minimum);
-            retry(stats, &mut retries, BulkOp::ReadFixed, 0, transferred, expected)?;
         }
-        let truncated = transferred == request.max_bytes
-            && match request.expected_len {
-                Some(len) => len > request.max_bytes,
-                None => {
-                    get_file_size(file.handle()).map_err(|error| os_error(BulkOp::Stat, error))?
-                        > request.max_bytes as u64
-                }
-            };
-        stats.fixed_reads = stats.fixed_reads.saturating_add(1);
-        Ok(BatchReadOutcome { bytes_read: transferred, truncated })
     }
 }
 
