@@ -61,7 +61,7 @@ use blaze_lir::{
 };
 use blaze_own::blaze_int::{Int, idx as u32_idx};
 use blaze_own::cap::Vec as CapVec;
-use blaze_own::{Alloc, DropWith, SharedAlloc, Vec};
+use blaze_own::{Alloc, DropWith, LinearGuard, SharedAlloc, Vec};
 use blaze_tier::record::{MAGIC as BZCODE10_MAGIC, RelocKind, read as read_bzcode10};
 use blaze_tier::{Arch, CallClobbers, Machine, Reg, RegSet};
 use blaze_typeck::ItemKey;
@@ -564,6 +564,39 @@ pub fn decode_lto_scc_header(bytes: &[u8]) -> Option<CachedLtoView<'_>> {
     Some(view)
 }
 
+// A source may outlive its worker and be released by a different worker. Keep
+// the shared allocator with the index, never a worker's scratch allocation.
+type ForeignIndex = (CapMap<ItemKey, usize>, SharedAlloc<'static>);
+
+struct IndexedForeignStatics {
+    rows: Vec<BuiltForeignStatic, SharedAlloc<'static>>,
+    index: LinearGuard<ForeignIndex, fn(ForeignIndex)>,
+}
+
+impl IndexedForeignStatics {
+    fn new(rows: Vec<BuiltForeignStatic, SharedAlloc<'static>>) -> Self {
+        fn release(#[blaze::consumes] (map, shared): ForeignIndex) {
+            map.drop_with(shared.local());
+        }
+        let shared = *rows.allocator();
+        let release_index: fn(ForeignIndex) = release;
+        let local = shared.local();
+        let mut index = with alloc = local {
+            LinearGuard::new((CapMap::with_capacity(rows.len()), shared), release_index)
+        };
+        with alloc = local {
+            for (at, row) in rows.iter().enumerate() {
+                index.0.entry(row.item).or_insert(at);
+            }
+        }
+        Self { rows, index }
+    }
+
+    fn lookup(&self, item: ItemKey) -> Option<&BuiltForeignStatic> {
+        self.rows.get(*self.index.0.get(&item)?)
+    }
+}
+
 /// Self-contained post-LTO inlineable body stored in the active wavefront frontier and optionally
 /// embedded in `BLZOLT01` for incremental cache-hit inlining. All `imported_refs` are already
 /// flattened into its own reference tables, so callers resolve imports in 1 hop with zero
@@ -572,7 +605,7 @@ struct InlineBody {
     func: blaze_lir::Func<SharedAlloc<'static>>,
     funcs: Vec<BuiltCallee, SharedAlloc<'static>>,
     statics: Vec<ItemKey, SharedAlloc<'static>>,
-    c_statics: Vec<BuiltForeignStatic, SharedAlloc<'static>>,
+    c_statics: IndexedForeignStatics,
     vtables: Vec<Symbol, SharedAlloc<'static>>,
     vtable_data: Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
     tls: Vec<ItemKey, SharedAlloc<'static>>,
@@ -595,7 +628,8 @@ impl InlineBody {
         declared: Vec<DeclaredRow, SharedAlloc<'static>>,
     ) -> Self {
         let mut body = Self {
-            func, funcs, statics, c_statics, vtables, vtable_data, tls, c_text, declared, approx_bytes: 0,
+            func, funcs, statics, c_statics: IndexedForeignStatics::new(c_statics),
+            vtables, vtable_data, tls, c_text, declared, approx_bytes: 0,
         };
         body.approx_bytes = body.estimate_bytes();
         body
@@ -605,10 +639,6 @@ impl InlineBody {
         session::callee_at(&self.c_text, &self.funcs, place)
     }
 
-    fn foreign_static(&self, item: ItemKey) -> Option<(&str, bool)> {
-        session::foreign_static(&self.c_text, &self.c_statics, item)
-    }
-
     fn estimate_bytes(&self) -> usize {
         self.func
             .ops
@@ -616,6 +646,8 @@ impl InlineBody {
             .saturating_mul(16)
             .saturating_add(self.func.extra.len().saturating_mul(4))
             .saturating_add(self.funcs.len().saturating_mul(36))
+            .saturating_add(self.c_statics.rows.len().saturating_mul(32))
+            .saturating_add(self.c_statics.index.0.capacity().saturating_mul(32))
             .saturating_add(self.vtable_data.iter().map(|(_, b)| b.len() + 40).sum::<usize>())
             .saturating_add(self.declared.iter().map(|(_, n)| n.len() + 32).sum::<usize>())
             .saturating_add(self.c_text.len())
@@ -629,7 +661,7 @@ fn encode_inline_body(body: &InlineBody, alloc: SharedAlloc<'static>) -> Option<
         .saturating_add(func_bytes.len())
         .saturating_add(body.funcs.len().saturating_mul(33))
         .saturating_add(body.statics.len().saturating_mul(16))
-        .saturating_add(body.c_statics.len().saturating_mul(25))
+        .saturating_add(body.c_statics.rows.len().saturating_mul(25))
         .saturating_add(body.vtables.len().saturating_mul(32))
         .saturating_add(body.tls.len().saturating_mul(16))
         .saturating_add(body.c_text.len())
@@ -640,7 +672,7 @@ fn encode_inline_body(body: &InlineBody, alloc: SharedAlloc<'static>) -> Option<
 
     codec::put_funcs(&mut out, body.funcs.as_slice())?;
     codec::put_items(&mut out, body.statics.as_slice())?;
-    codec::put_c_statics(&mut out, body.c_statics.as_slice())?;
+    codec::put_c_statics(&mut out, body.c_statics.rows.as_slice())?;
     codec::put_symbols(&mut out, body.vtables.as_slice())?;
     codec::put_vtable_data(&mut out, body.vtable_data.as_slice())?;
     codec::put_items(&mut out, body.tls.as_slice())?;
@@ -1366,7 +1398,7 @@ struct BatchOrigin {
     orig_refs: Vec<RefRec, SharedAlloc<'static>>,
     funcs: Vec<BuiltCallee, SharedAlloc<'static>>,
     statics: Vec<ItemKey, SharedAlloc<'static>>,
-    c_statics: Vec<BuiltForeignStatic, SharedAlloc<'static>>,
+    c_statics: IndexedForeignStatics,
     vtables: Vec<Symbol, SharedAlloc<'static>>,
     vtable_data: Vec<(Symbol, Vec<u8, SharedAlloc<'static>>), SharedAlloc<'static>>,
     tls: Vec<ItemKey, SharedAlloc<'static>>,
@@ -1378,10 +1410,6 @@ struct BatchOrigin {
 impl BatchOrigin {
     fn callee_at(&self, place: u32) -> Option<Callee<'_>> {
         session::callee_at(&self.c_text, &self.funcs, place)
-    }
-
-    fn foreign_static(&self, item: ItemKey) -> Option<(&str, bool)> {
-        session::foreign_static(&self.c_text, &self.c_statics, item)
     }
 }
 
@@ -1731,15 +1759,15 @@ impl<F: FrontierView + ?Sized> Bodies for LtoFrontierBodies<'_, F> {
     }
 
     fn target(&self, from: BodyId, reference: RefId) -> Option<Target> {
-        let (rec, funcs, statics, c_statics, c_text, vtables, tls) =
+        let (rec, funcs, statics, c_statics, vtables, tls) =
             if let Some(idx) = find_body_idx(self.batch_by_sym, from.0) {
                 let b = self.batch_origins.get(idx)?;
                 let rec = b.orig_refs.get(reference.index())?;
-                (rec, &b.funcs, &b.statics, &b.c_statics, &b.c_text, &b.vtables, &b.tls)
+                (rec, &b.funcs, &b.statics, &b.c_statics, &b.vtables, &b.tls)
             } else {
                 let b = self.frontier.get_inline_body(&from.0)?;
                 let rec = b.func.view().refs.get(reference.index())?;
-                (rec, &b.funcs, &b.statics, &b.c_statics, &b.c_text, &b.vtables, &b.tls)
+                (rec, &b.funcs, &b.statics, &b.c_statics, &b.vtables, &b.tls)
             };
         let place = usize::try_from(rec.place).ok()?;
         match RefKind::from_word(rec.kind)? {
@@ -1749,7 +1777,7 @@ impl<F: FrontierView + ?Sized> Bodies for LtoFrontierBodies<'_, F> {
             },
             RefKind::Static => {
                 let &item = statics.get(place)?;
-                session::foreign_static(c_text, c_statics, item)
+                c_statics.lookup(item)
                     .is_none()
                     .then(|| Target::Datum(DatumId(static_symbol(item).0)))
             }
@@ -1916,6 +1944,22 @@ fn optimize_cold_fast_bodies_par<R: LtoRunner, F: FrontierView + ?Sized>(
 enum RefOriginSource<'b> {
     Batch(&'b BatchOrigin, RefRec),
     Frontier(&'b InlineBody, RefRec),
+}
+
+impl<'b> RefOriginSource<'b> {
+    fn static_at(self, place: usize) -> Option<(ItemKey, Option<(&'b str, bool)>)> {
+        let (statics, foreign, text) = match self {
+            Self::Batch(src, _) => (&src.statics, &src.c_statics, &src.c_text),
+            Self::Frontier(src, _) => (&src.statics, &src.c_statics, &src.c_text),
+        };
+        let &item = statics.get(place)?;
+        // A malformed name is an invalid origin, never a local static.
+        let name = match foreign.lookup(item) {
+            Some(row) => Some((session::c_str(text, row.start, row.len)?, row.weak)),
+            None => None,
+        };
+        Some((item, name))
+    }
 }
 
 /// Resolves an `ImportedRef` from a batch body through intra-batch SCC layers to either a batch
@@ -3056,6 +3100,7 @@ fn has_wide_abi_args(view: blaze_lir::View<'_>) -> bool {
 /// eligibility verification prior to parallel emission.
 struct BatchAbiNames<'b, F: FrontierView + ?Sized> {
     b_idx: usize,
+    by_place: &'b CapMap<(usize, RefKind, u32), usize>,
     lto_slice: &'b [BatchLtoBody],
     origins: &'b [BatchOrigin],
     batch_by_sym: &'b SymIndexMap,
@@ -3072,10 +3117,7 @@ impl<'b, F: FrontierView + ?Sized> Names for BatchAbiNames<'b, F> {
             Outside::TlsGetter => return Some(Named::Symbol(crate::symbols::tls_getter_symbol())),
             Outside::TlsDesc => return Some(Named::Symbol(crate::symbols::tls_desc_symbol())),
         };
-        let opt = self.lto_slice.get(self.b_idx)?;
-        let ref_idx = opt.view().refs.iter().position(|r| {
-            RefKind::from_word(r.kind) == Some(want_kind) && r.place == want_place
-        })?;
+        let &ref_idx = self.by_place.get(&(self.b_idx, want_kind, want_place))?;
         let ref_id = RefId(u32::try_from(ref_idx).ok()?);
         let resolved = resolve_batch_or_frontier_ref(
             self.b_idx,
@@ -3103,16 +3145,7 @@ impl<'b, F: FrontierView + ?Sized> Names for BatchAbiNames<'b, F> {
                 })
             }
             RefKind::Static => {
-                let (item, foreign) = match resolved {
-                    RefOriginSource::Batch(src, _) => {
-                        let &it = src.statics.get(src_place)?;
-                        (it, src.foreign_static(it))
-                    }
-                    RefOriginSource::Frontier(src, _) => {
-                        let &it = src.statics.get(src_place)?;
-                        (it, src.foreign_static(it))
-                    }
-                };
+                let (item, foreign) = resolved.static_at(src_place)?;
                 Some(match foreign {
                     Some((cname, true)) => Named::WeakC(cname),
                     Some((cname, false)) => Named::C(cname),
@@ -3227,6 +3260,9 @@ fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
     let mut address_taken = with alloc = alloc {
         guard(CapVec::<bool>::with_capacity(bn), alloc)
     };
+    let mut eligibility = with alloc = alloc {
+        guard(CapVec::<[Option<bool>; 2]>::with_capacity(bn), alloc)
+    };
     for _ in 0..bn {
         with alloc = alloc {
             direct_callees.0.push(Covariant::new(CapVec::new(), alloc));
@@ -3236,6 +3272,7 @@ fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
         }
         with alloc = alloc {
             address_taken.0.push(false);
+            eligibility.0.push([None; 2]);
         }
     }
 
@@ -3341,6 +3378,39 @@ fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
 
     // 3. Confirm `InternalFast` ONLY for strictly SCC-closed wide-arg hot helpers whose callee and
     //    every intra-SCC hot caller pass `can_use_internal_fast_a64` (zero ABI mismatch!).
+    // The first role checked builds the shared ref index. Cache both successes
+    // and failures so a caller shared by many helpers is scanned only once per role.
+    let mut by_place = guard(CapMap::new(), alloc);
+    let mut eligible = |b_idx: usize, view: blaze_lir::View<'_>, role: InternalFastRole| {
+        let Some(roles) = eligibility.0.get_mut(b_idx) else { return false };
+        let slot = match role {
+            InternalFastRole::Caller => 0,
+            InternalFastRole::Callee => 1,
+        };
+        if let Some(result) = roles[slot] {
+            return result;
+        }
+        if *roles == [None; 2] {
+            with alloc = alloc {
+                for (at, rec) in view.refs.iter().enumerate() {
+                    if let Some(kind) = RefKind::from_word(rec.kind) {
+                        by_place.0.entry((b_idx, kind, rec.place)).or_insert(at);
+                    }
+                }
+            }
+        }
+        let names = BatchAbiNames {
+            b_idx,
+            by_place: &by_place.0,
+            lto_slice,
+            origins: origins_slice,
+            batch_by_sym,
+            frontier,
+        };
+        let result = can_use_internal_fast_a64(view, &names, machine, role);
+        roles[slot] = Some(result);
+        result
+    };
     for b_idx in 0..bn {
         let is_hot_opt = batch_profiles.get(b_idx).copied().unwrap_or(EmitProfile::Fast) != EmitProfile::Fast;
         if !is_hot_opt {
@@ -3403,19 +3473,7 @@ fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
             && matches!(plan.conv, CallConvKind::InternalFast | CallConvKind::PinnedScc)
             && has_wide_abi_args(opt.view())
         {
-            let callee_names = BatchAbiNames {
-                b_idx,
-                lto_slice,
-                origins: origins_slice,
-                batch_by_sym,
-                frontier,
-            };
-            if can_use_internal_fast_a64(
-                opt.view(),
-                &callee_names,
-                machine,
-                InternalFastRole::Callee,
-            ) {
+            if eligible(b_idx, opt.view(), InternalFastRole::Callee) {
                 let all_callers_ok = callers.iter().all(|&caller_b| {
                     if batch_profiles.get(caller_b).copied().unwrap_or(EmitProfile::Fast) == EmitProfile::Fast {
                         return false;
@@ -3423,19 +3481,7 @@ fn plan_batch_zero_abi<'a, F: FrontierView + ?Sized>(
                     let Some(caller_opt) = lto_slice.get(caller_b) else {
                         return false;
                     };
-                    let caller_names = BatchAbiNames {
-                        b_idx: caller_b,
-                        lto_slice,
-                        origins: origins_slice,
-                        batch_by_sym,
-                        frontier,
-                    };
-                    can_use_internal_fast_a64(
-                        caller_opt.view(),
-                        &caller_names,
-                        machine,
-                        InternalFastRole::Caller,
-                    )
+                    eligible(caller_b, caller_opt.view(), InternalFastRole::Caller)
                 });
                 if all_callers_ok {
                     internal_fast = true;
@@ -3947,6 +3993,50 @@ fn first_source<T>(seen: &mut Guarded<'_, CapSet<[usize; 2]>>, source: &[T]) -> 
     !source.is_empty() && (with alloc = seen.1 { seen.0.insert([source.as_ptr().addr(), source.len()]) })
 }
 
+/// First declaration wins. Only append imported symbol text when its row wins too.
+struct ForeignStaticData<'a> {
+    rows: Vec<BuiltForeignStatic, SharedAlloc<'static>>,
+    seen: Guarded<'a, CapSet<ItemKey>>,
+}
+
+impl<'a> ForeignStaticData<'a> {
+    fn copy(
+        symbol: Symbol,
+        text: &[u8],
+        source: &[BuiltForeignStatic],
+        shared: SharedAlloc<'static>,
+        scratch: Alloc<'a>,
+    ) -> Result<Self, ParLtoErr> {
+        let mut rows = Vec::with_capacity_in(source.len(), shared);
+        let mut seen = with alloc = scratch { guard(CapSet::with_capacity(source.len()), alloc) };
+        for (index, &row) in source.iter().enumerate() {
+            // Validate even shadowed rows against the original caller text.
+            session::c_str(text, row.start, row.len).ok_or(ParLtoErr::BadRef {
+                symbol: symbol.0,
+                what: "caller foreign static name",
+                ref_id: index.saturate::<u32>(),
+            })?;
+            if (with alloc = scratch { seen.0.insert(row.item) }) {
+                rows.push(row);
+            }
+        }
+        Ok(Self { rows, seen })
+    }
+
+    fn import(
+        &mut self,
+        item: ItemKey,
+        weak: bool,
+        append: impl FnOnce() -> Result<(u32, u32), ParLtoErr>,
+    ) -> Result<(), ParLtoErr> {
+        if (with alloc = self.seen.1 { self.seen.0.insert(item) }) {
+            let (start, len) = append()?;
+            self.rows.push(BuiltForeignStatic { item, start, len, weak });
+        }
+        Ok(())
+    }
+}
+
 type VtableDatum = (Symbol, Vec<u8, SharedAlloc<'static>>);
 
 /// Preserve first occurrence and payload in caller order, then import order.
@@ -4293,7 +4383,7 @@ fn emit_surviving_deferred_par<R: LtoRunner>(
             let plan = inp.plan;
             let ib = &inp.ib;
             let mut resolved = LtoNames::reconstruct(
-                plan.symbol, &ib.c_text, &ib.funcs, &ib.c_statics, &ib.statics, &ib.vtables, &ib.tls, fn_alloc,
+                plan.symbol, &ib.c_text, &ib.funcs, &ib.c_statics.rows, &ib.statics, &ib.vtables, &ib.tls, fn_alloc,
             )?;
             let (routines, verified) = with alloc = fn_alloc {
                 CompileSession::bind_lto(plan.symbol, ib.func.view(), bound_routines, &mut resolved.funcs)
@@ -4383,7 +4473,9 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
     funcs_owned.extend_from_slice(orig.funcs.as_slice());
     let mut c_text = Vec::from_slice_in(&orig.c_text, shared);
     let mut statics = Vec::from_slice_in(&orig.statics, shared);
-    let mut c_statics = Vec::from_slice_in(&orig.c_statics, shared);
+    let mut foreign_data = ForeignStaticData::copy(
+        orig.symbol, &orig.c_text, &orig.c_statics.rows, shared, fn_alloc,
+    )?;
     let mut vtables = Vec::from_slice_in(&orig.vtables, shared);
     let mut data = VtableData::copy(&orig.vtable_data, shared, fn_alloc);
     let mut tls = Vec::from_slice_in(&orig.tls, shared);
@@ -4455,18 +4547,10 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
                 put_at(&mut funcs_owned, place, owned_callee, orig.symbol.0, "imported func place", imp.caller_ref.0)?;
             }
             RefKind::Static => {
-                let (item, foreign) = match resolved {
-                    RefOriginSource::Batch(src, _) => src.statics.get(src_place)
-                        .map(|&item| (item, src.foreign_static(item))),
-                    RefOriginSource::Frontier(src, _) => src.statics.get(src_place)
-                        .map(|&item| (item, src.foreign_static(item))),
-                }.ok_or_else(|| bad_ref("origin static item"))?;
+                let (item, foreign) = resolved.static_at(src_place).ok_or_else(|| bad_ref("origin static item"))?;
                 put_at(&mut statics, place, item, orig.symbol.0, "imported static place", imp.caller_ref.0)?;
-                if let Some((cname, weak)) = foreign
-                    && !c_statics.iter().any(|cs| cs.item == item)
-                {
-                    let (start, len) = append_c_str(cname, imp.caller_ref.0)?;
-                    c_statics.push(BuiltForeignStatic { item, start, len, weak });
+                if let Some((cname, weak)) = foreign {
+                    foreign_data.import(item, weak, || append_c_str(cname, imp.caller_ref.0))?;
                 }
             }
             RefKind::Vtable => {
@@ -4490,6 +4574,7 @@ fn emit_single_body_item<F: FrontierView + ?Sized, K: ClobbersLookup + ?Sized>(
         }
     }
 
+    let c_statics = foreign_data.rows;
     let vtable_data = data.rows;
     let mut resolved = LtoNames::reconstruct(
         orig.symbol, &c_text, &funcs_owned, &c_statics, &statics, &vtables, &tls, fn_alloc,
@@ -6806,7 +6891,7 @@ fn execute_missed_scc<F: FrontierView + ClobbersLookup + ?Sized>(
             orig_refs,
             funcs: built.funcs,
             statics: built.statics,
-            c_statics: built.c_statics,
+            c_statics: IndexedForeignStatics::new(built.c_statics),
             vtables: built.vtables,
             vtable_data: built.vtable_data,
             tls: built.tls,
@@ -9145,6 +9230,53 @@ mod tests {
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
     #[test]
+    fn foreign_static_imports_preserve_caller_then_first_import_order() {
+        let scratch = blaze_own::testing::heap().alloc();
+        let shared = blaze_own::testing::heap().shared();
+        let row = |id, start, weak| BuiltForeignStatic { item: ItemKey(id), start, len: 1, weak };
+        let caller = [row(9, 0, true), row(1, 1, false), row(9, 2, false)];
+        let mut text = Vec::from_slice_in(b"abc", shared);
+        let Ok(mut data) = ForeignStaticData::copy(Symbol([0; 32]), &text, &caller, shared, scratch) else {
+            panic!("valid caller names rejected");
+        };
+        for (id, name, weak) in [(4, b'd', false), (9, b'e', false), (2, b'f', true), (4, b'g', true)] {
+            assert!(data.import(ItemKey(id), weak, || {
+                let start = u32::try_from(text.len()).unwrap();
+                text.push(name);
+                Ok((start, 1))
+            }).is_ok());
+        }
+        assert_eq!(text.as_slice(), b"abcdf");
+        assert_eq!(data.rows.as_slice(), &[caller[0], caller[1], row(4, 3, false), row(2, 4, true)]);
+    }
+
+    #[test]
+    fn malformed_duplicate_caller_static_is_rejected_before_deduplication() {
+        let scratch = blaze_own::testing::heap().alloc();
+        let shared = blaze_own::testing::heap().shared();
+        let first = BuiltForeignStatic { item: ItemKey(9), start: 0, len: 1, weak: true };
+        let caller = [first, BuiltForeignStatic { start: 1, ..first }];
+        assert!(matches!(
+            ForeignStaticData::copy(Symbol([0; 32]), b"a", &caller, shared, scratch),
+            Err(ParLtoErr::BadRef { ref_id: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn foreign_static_index_selects_first_name_and_weakness() {
+        let shared = blaze_own::testing::heap().shared();
+        let rows = [
+            BuiltForeignStatic { item: ItemKey(5), start: 1, len: 2, weak: true },
+            BuiltForeignStatic { item: ItemKey(8), start: 0, len: 1, weak: false },
+            BuiltForeignStatic { item: ItemKey(5), start: 3, len: 1, weak: false },
+        ];
+        let table = IndexedForeignStatics::new(Vec::from_slice_in(&rows, shared));
+        assert_eq!(table.lookup(ItemKey(5)), Some(&rows[0]));
+        assert_eq!(table.lookup(ItemKey(8)), Some(&rows[1]));
+        assert_eq!(table.lookup(ItemKey(0)), None);
+    }
+
+    #[test]
     fn vtable_imports_keep_first_bytes_and_complete_source_order() {
         let scratch = blaze_own::testing::heap().alloc();
         let shared = blaze_own::testing::heap().shared();
@@ -9309,7 +9441,7 @@ mod tests {
             func: func.view().to_func_in(shared),
             funcs: funcs_v,
             statics: Vec::new_in(shared),
-            c_statics: Vec::new_in(shared),
+            c_statics: IndexedForeignStatics::new(Vec::new_in(shared)),
             vtables: Vec::new_in(shared),
             vtable_data: Vec::new_in(shared),
             tls: Vec::new_in(shared),
@@ -10340,7 +10472,7 @@ mod tests {
                 orig_refs: Vec::new_in(shared),
                 funcs: Vec::new_in(shared),
                 statics: Vec::new_in(shared),
-                c_statics: Vec::new_in(shared),
+                c_statics: IndexedForeignStatics::new(Vec::new_in(shared)),
                 vtables: Vec::new_in(shared),
                 vtable_data: Vec::new_in(shared),
                 tls: Vec::new_in(shared),

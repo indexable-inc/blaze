@@ -50,6 +50,10 @@ pub enum DirectExecError {
     /// The LIR function failed verification, so it is outside the direct pure-comptime subset
     /// (route to Tier 1 `bstd::procs::hermetic` instead).
     Verify(VerifyError),
+    /// A well-formed instruction is unsafe for unrestricted in-process execution.
+    UnsafeComptimeOp { op: blaze_lir::Op, at: usize },
+    /// A function carries state outside the pure leaf subset.
+    UnsafeComptimeMetadata(&'static str),
     /// The entry is outside the fixed C ABI supported by the native call sites.
     UnsupportedSignature,
     /// The requested call does not match the verified entry.
@@ -71,6 +75,8 @@ impl core::fmt::Display for DirectExecError {
         match self {
             Self::UnsupportedHost => write!(f, "direct LIR JIT comptime requires an aarch64 host"),
             Self::Verify(e) => write!(f, "LIR function requires Tier 1 hermetic execution: LIR verify failed: {e:?}"),
+            Self::UnsafeComptimeOp { op, at } => write!(f, "direct comptime cannot prove {op:?} safe at instruction {at}"),
+            Self::UnsafeComptimeMetadata(reason) => write!(f, "direct comptime rejects {reason}"),
             Self::UnsupportedSignature => write!(f, "direct comptime requires a fixed C entry with 0–2 plain i64 arguments and one i64 result"),
             Self::ArityMismatch { expected, supplied } => write!(f, "direct comptime expected {expected} arguments, received {supplied}"),
             Self::Emit(e) => write!(f, "LIR function requires Tier 1 hermetic execution: {e:?}"),
@@ -148,6 +154,85 @@ impl ComptimeSig {
     }
 }
 
+/// LIR verification establishes types and SSA. Native execution also requires every
+/// instruction to be free of effects, traps and unproved promises, even in dead blocks.
+#[cfg(any(test, all(target_arch = "aarch64", unix)))]
+fn verify_pure_comptime_lir(verified: blaze_lir::Verified<'_>) -> Result<(), DirectExecError> {
+    use blaze_lir::{BlockKind, FlagKind, Op};
+
+    let view = verified.view();
+    for at in 0..view.len() {
+        let op = view.op(at);
+        let safe = match op {
+            Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst
+            | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::And | Op::Or | Op::Xor | Op::Not
+            | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi
+            | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax
+            | Op::Smin | Op::Smax | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow
+            | Op::SsubOverflow | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz
+            | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp | Op::Fcmp | Op::Select
+            | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc | Op::FptoUi
+            | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub
+            | Op::Fmul | Op::Fdiv | Op::FminNum | Op::FmaxNum | Op::Fminimum
+            | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor
+            | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd
+            | Op::Freeze | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle
+            | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
+            | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax
+            | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask
+            | Op::Project | Op::Jump | Op::Br | Op::Switch | Op::Return => true,
+            Op::Udiv | Op::Urem | Op::Sdiv | Op::Srem => {
+                let mut operands = view.operands(at);
+                let _dividend = operands.value();
+                let divisor = operands.value();
+                let ty = view.ty(divisor);
+                let def = divisor.index();
+                if !ty.is_scalar() || !ty.is_int() {
+                    false
+                } else if view.op(def) == Op::IconstWide {
+                    // Verification requires a wide integer not to fit signed i32.
+                    // Both zero and minus one fit, so neither can occur here.
+                    true
+                } else if view.op(def) == Op::Iconst {
+                    // Narrow immediates are zero-padded. Above 32 bits the immediate
+                    // is sign-extended, so -1 still has all 32 stored bits set.
+                    let word = view.data[def];
+                    let width = ty.bits(view.head.ptr_bits).min(32);
+                    let minus_one = u32::MAX >> (32 - width);
+                    word != 0 && (matches!(op, Op::Udiv | Op::Urem) || word != minus_one)
+                } else {
+                    false
+                }
+            }
+            // AArch64 lowers floating remainder to an external fmod or fmodf call.
+            Op::Frem => false,
+            Op::Trap | Op::Unreachable | Op::Resume | Op::Assume | Op::Null | Op::Uninit
+            | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp
+            | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence
+            | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter | Op::PtrAdd
+            | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr
+            | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead
+            | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::DynAlloca
+            | Op::StackSave | Op::StackRestore | Op::AddrSpaceCast | Op::Call | Op::CallIndirect
+            | Op::Invoke | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect
+            | Op::TargetIntrinsic | Op::Asm | Op::AsmBr | Op::Suspend | Op::Cancelled
+            | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
+            | Op::TexSample | Op::RayQuery => false,
+        };
+        // Bits are reused between classes. Only the operation's own hints are harmless.
+        if !safe || view.flags(at).0 & !op.info().flags.of_kind(FlagKind::Hint).0 != 0 {
+            return Err(DirectExecError::UnsafeComptimeOp { op, at });
+        }
+    }
+    if view.block_kinds.iter().any(|&kind| BlockKind::from_byte(kind) != Some(BlockKind::Normal)) {
+        return Err(DirectExecError::UnsafeComptimeMetadata("non-normal blocks"));
+    }
+    if !view.slots.is_empty() || !view.refs.is_empty() || !view.asms.is_empty() || !view.intrinsics.is_empty() {
+        return Err(DirectExecError::UnsafeComptimeMetadata("stack slots, references, assembly or intrinsics"));
+    }
+    Ok(())
+}
+
 /// A compiled, executable native LIR comptime kernel backed by [`blaze_launch_rt::exec::Executable`]
 /// (strict W^X sealed RX memory, zero `libc`).
 #[cfg(all(target_arch = "aarch64", unix))]
@@ -168,6 +253,7 @@ impl CompiledComptime {
         let machine = Machine { arch: Arch::Arm64, os, features: Machine::LSE };
         let verified = verify(view).map_err(DirectExecError::Verify)?;
         let sig = ComptimeSig::entry(verified)?;
+        verify_pure_comptime_lir(verified)?;
         let emitted = Optimizer::standalone().emit(verified, &PureNoNames, machine, alloc).map_err(DirectExecError::Emit)?;
 
         let sealed = seal(emitted).map_err(DirectExecError::Seal)?;
@@ -260,11 +346,144 @@ pub fn exec_lir_u64_1(view: View<'_>, arg0: u64, clock: &dyn Clock, alloc: Alloc
 mod tests {
     use super::*;
     use blaze_lir::{
-        builder::{Builder, Full, Param, Variadic},
-        func::{BlockKind, SigRec},
+        Flags, IntCond, Op,
+        builder::{Builder, Full, MemAttrs, Param, Variadic},
+        func::{BlockKind, RefKind, SigRec},
     };
-    #[cfg(all(target_arch = "aarch64", unix))]
-    use blaze_lir::{Flags, IntCond, Op};
+
+    #[test]
+    fn rejects_trapping_terminators_before_emission() {
+        for op in [Op::Trap, Op::Unreachable] {
+            let mut b = Builder::<_, Full>::new_in(64, blaze_own::testing::heap().alloc());
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            if op == Op::Trap {
+                b.trap(1);
+            } else {
+                b.unreachable();
+            }
+            let func = b.finish_verified().expect("valid trapping terminator");
+            assert_eq!(verify_pure_comptime_lir(func.verified()), Err(DirectExecError::UnsafeComptimeOp { op, at: 0 }));
+        }
+    }
+
+    #[test]
+    fn rejects_non_normal_blocks_and_unused_references() {
+        for kind in [BlockKind::Cold, BlockKind::Normal] {
+            let mut b = Builder::<_, Full>::new_in(64, blaze_own::testing::heap().alloc());
+            let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            if kind == BlockKind::Normal {
+                let _unused = b.reference(RefKind::Func, 0);
+            }
+            let entry = b.create_block(kind);
+            b.begin(entry);
+            let zero = b.iconst(Ty::I64, 0);
+            b.ret(&[zero]);
+            let func = b.finish_verified().expect("valid constant function");
+            assert!(matches!(verify_pure_comptime_lir(func.verified()), Err(DirectExecError::UnsafeComptimeMetadata(_))));
+        }
+    }
+
+    #[test]
+    fn rejects_load_and_both_call_forms_independently_of_entry_abi() {
+        for op in [Op::Load, Op::Call, Op::CallIndirect] {
+            let mut b = Builder::<_, Full>::new_in(64, blaze_own::testing::heap().alloc());
+            let word = Param::of(Ty::I64);
+            let callee = b.sig(Conv::C, Variadic::No, &[], &[word]);
+            let own = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[word]);
+            b.set_signature(own);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let ptr = b.param(Ty::PTR);
+            let value = if op == Op::Load {
+                b.load(Ty::I64, Flags::NONE, ptr, 0, MemAttrs::default())
+            } else if op == Op::Call {
+                let target = b.reference(RefKind::Func, 0);
+                b.call(Flags::NONE, target, callee, &[])
+            } else {
+                b.call_indirect(Flags::NONE, ptr, callee, &[])
+            };
+            b.ret(&[value]);
+            let func = b.finish_verified().expect("valid load or call");
+            assert_eq!(verify_pure_comptime_lir(func.verified()), Err(DirectExecError::UnsafeComptimeOp { op, at: 1 }));
+        }
+    }
+
+    fn binary_policy(ty: Ty, op: Op, flags: Flags, rhs: Option<u128>) -> Result<(), DirectExecError> {
+        let mut b = Builder::<_, Full>::new_in(64, blaze_own::testing::heap().alloc());
+        let arg = Param::of(ty);
+        let sig = b.sig(Conv::C, Variadic::No, &[arg], &[arg]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(ty);
+        let y = match rhs {
+            Some(bits) => b.iconst(ty, bits),
+            None => x,
+        };
+        let result = b.binary(op, flags, x, y);
+        b.ret(&[result]);
+        let func = b.finish_verified().expect("valid binary operation");
+        verify_pure_comptime_lir(func.verified())
+    }
+
+    #[test]
+    fn rejects_floating_remainder_before_emission() {
+        for ty in [Ty::F32, Ty::F64] {
+            assert_eq!(
+                binary_policy(ty, Op::Frem, Flags::NONE, None),
+                Err(DirectExecError::UnsafeComptimeOp { op: Op::Frem, at: 1 })
+            );
+        }
+    }
+
+    #[test]
+    fn division_requires_a_proven_safe_scalar_divisor() {
+        let vector = Ty::vector(Ty::I32.elem(), 4).expect("four i32 lanes");
+        for op in [Op::Udiv, Op::Urem, Op::Sdiv, Op::Srem] {
+            assert_eq!(binary_policy(vector, op, Flags::NONE, None), Err(DirectExecError::UnsafeComptimeOp { op, at: 1 }));
+            for ty in [Ty::I8, Ty::I16, Ty::I32, Ty::I64, Ty::I128] {
+                assert_eq!(binary_policy(ty, op, Flags::NONE, None), Err(DirectExecError::UnsafeComptimeOp { op, at: 1 }));
+                assert_eq!(binary_policy(ty, op, Flags::NONE, Some(0)), Err(DirectExecError::UnsafeComptimeOp { op, at: 2 }));
+                for rhs in [3, (-2i32) as u128] {
+                    assert_eq!(binary_policy(ty, op, Flags::NONE, Some(rhs)), Ok(()));
+                }
+                let result = binary_policy(ty, op, Flags::NONE, Some(u128::MAX));
+                if matches!(op, Op::Sdiv | Op::Srem) {
+                    assert_eq!(result, Err(DirectExecError::UnsafeComptimeOp { op, at: 2 }));
+                } else {
+                    assert_eq!(result, Ok(()));
+                }
+            }
+            for ty in [Ty::I32, Ty::I64, Ty::I128] {
+                assert_eq!(binary_policy(ty, op, Flags::NONE, Some(i32::MIN as u128)), Ok(()));
+            }
+            for ty in [Ty::I64, Ty::I128] {
+                for rhs in [0xffff_ffffu128, 1u128 << 40] {
+                    assert_eq!(binary_policy(ty, op, Flags::NONE, Some(rhs)), Ok(()));
+                }
+            }
+            for rhs in [1u128 << 64, (1u128 << 64) | u64::MAX as u128] {
+                assert_eq!(binary_policy(Ty::I128, op, Flags::NONE, Some(rhs)), Ok(()));
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_unproved_arithmetic_promises() {
+        for (op, flags) in [
+            (Op::Add, Flags::NSW), (Op::Sub, Flags::NUW), (Op::Shl, Flags::IN_RANGE),
+            (Op::Lshr, Flags::EXACT), (Op::Or, Flags::DISJOINT), (Op::Udiv, Flags::NONZERO),
+        ] {
+            assert_eq!(
+                binary_policy(Ty::I64, op, flags, Some(3)),
+                Err(DirectExecError::UnsafeComptimeOp { op, at: 2 })
+            );
+        }
+    }
 
     #[test]
     fn rejects_non_word_and_non_c_signatures() {
@@ -325,7 +544,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(target_arch = "aarch64", unix))]
     fn direct_lir_comptime_executes_loop_natively_without_wasm() {
         // Pure comptime kernel: sum(i * 8 + (n * 3)) for i in 0..n
         // Exercises SROA + Aegraph strength reduction (`* 8 -> shl 3`) + LICM (`n * 3` hoisted!)
@@ -348,7 +566,7 @@ mod tests {
         let i = b.param(Ty::I64);
         let acc = b.param(Ty::I64);
         let cond = b.icmp(IntCond::Ult, i, n);
-        b.br(Flags::NONE, cond, (body, &[]), (exit, &[acc]));
+        b.br(Flags::EXPECT_TRUE, cond, (body, &[]), (exit, &[acc]));
 
         b.begin(body);
         let c8 = b.iconst(Ty::I64, 8);
@@ -365,9 +583,14 @@ mod tests {
         let ret_val = b.param(Ty::I64);
         b.ret(&[ret_val]);
 
-        let func = b.finish_checked().expect("valid LIR");
-        let view = func.view();
+        let func = b.finish_verified().expect("valid LIR");
+        assert_eq!(verify_pure_comptime_lir(func.verified()), Ok(()));
+        #[cfg(all(target_arch = "aarch64", unix))]
+        execute_loop(func.view(), alloc);
+    }
 
+    #[cfg(all(target_arch = "aarch64", unix))]
+    fn execute_loop(view: View<'_>, alloc: Alloc<'_>) {
         let n_val: u64 = 10_000;
         let expected: u64 = (0..n_val).map(|k| k * 8 + n_val * 3).sum();
         let clock = blaze_core::wait::Monotonic::new();

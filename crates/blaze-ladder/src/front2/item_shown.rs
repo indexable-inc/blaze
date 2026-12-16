@@ -428,7 +428,7 @@ impl ItemShown {
                 placed = placed.or(c);
                 c.and_then(|c| lib_path(names, c)).map(|o| format!("{o}::{name}"))
             }
-            _ => placed.and_then(|lib| lib_path(names, lib)),
+            Some(Origin::Item(_)) | None => placed.and_then(|lib| lib_path(names, lib)),
         };
         let written = match path {
             Some(_) => None,
@@ -532,7 +532,7 @@ const MOST_CALLS: usize = 16;
 /// `None`: the source holds neither the item's module path nor its place.
 fn written<'n, S: NamesSource<'n>>(names: S, lib: LibKey) -> Option<Box<str>> {
     use blaze_scope::resolve::At;
-    let module = names.home_of(lib).and_then(|m| names.module_path(m)).map(|p| shown_segments(p).collect::<std::vec::Vec<_>>().join("::")).filter(|p| !p.is_empty());
+    let module = names.home_of(lib).and_then(|m| shown_segments(names, m, Alloc::global())).map(|p| p.join("::"));
     let mut k = lib;
     let mut by_macro = false;
     let mut at: Option<String> = None;
@@ -591,9 +591,9 @@ fn lib_path<'n, S: NamesSource<'n>>(names: S, lib: LibKey) -> Option<String> {
     };
     let mut out = String::new();
     match names.home_of(owner) {
-        Some(m) => match names.module_path(m) {
+        Some(m) => match shown_segments(names, m, Alloc::global()) {
             Some(p) => {
-                for segment in shown_segments(p) {
+                for segment in p.iter() {
                     out.push_str(segment);
                     out.push_str("::");
                 }
@@ -609,24 +609,11 @@ fn lib_path<'n, S: NamesSource<'n>>(names: S, lib: LibKey) -> Option<String> {
             Some(header) => out.push_str(&impl_shown(header)),
             None => {
                 // Module keys (e.g. `PathError::module`) live in `T_MODULES`, not `T_ITEMS`.
-                // Keep anonymous block modules (`__blaze_block_*`) unnamed (`None`), while showing
-                // named modules (including crate roots) by their module path.
-                if last.is_none()
-                    && let Some(p) = names.module_path(owner)
-                    && !p.rsplit("::").next().is_some_and(blaze_scope::blocks::is_block_module)
-                {
-                    out.clear();
-                    for segment in shown_segments(p) {
-                        if !out.is_empty() {
-                            out.push_str("::");
-                        }
-                        out.push_str(segment);
-                    }
-                    if !out.is_empty() {
-                        return Some(out);
-                    }
+                // A block's `self` is its nearest written ancestor, never the block itself.
+                if last.is_some() || !matches!(names.written_module(owner, 0), Ok(m) if m == owner) {
+                    return None;
                 }
-                return None;
+                return Some(shown_segments(names, owner, Alloc::global())?.join("::"));
             }
         },
     }
@@ -637,17 +624,36 @@ fn lib_path<'n, S: NamesSource<'n>>(names: S, lib: LibKey) -> Option<String> {
     Some(out)
 }
 
-/// The segments of module path `path` a person is shown: every one but a block's module. The
-/// names library writes a body's blocks, and a statement call's blocks, as modules named
-/// `__blaze_block_N` and `__blaze_block_x<tag>_N` (blaze-scope blocks.rs, expanded_blocks.rs):
-/// names no text writes and no path can name (`blocks::is_block_module`, the one test), so a
-/// path holding one (tempo's `serde_sealed_or_recovered_block::__blaze_block_0::__blaze_block_0
-/// ::<impl ..>::serialize`, rand's four `__blaze_block_x..` around `<impl Fill for [u64]>`)
-/// names the item by a word that is in no file. rustc's path of an item in a block names the
-/// enclosing body instead (`a::f::<impl ..>`); the module does not say which body it is, so
-/// the block is left out and the key, shown beside the path, tells two such items apart.
-fn shown_segments(path: &str) -> impl Iterator<Item = &str> {
-    path.split("::").filter(|s| !s.is_empty() && !blaze_scope::blocks::is_block_module(s))
+/// Complete written path, root first. Follow one written `super` at a time so each
+/// anonymous stretch is skipped once, even when the named depth exceeds u8::MAX.
+/// Only SuperPastRoot ends a complete path. Missing records must never yield a suffix.
+pub(crate) fn shown_segments<'a, 'n, S: NamesSource<'n>>(
+    names: S,
+    module: LibKey,
+    alloc: Alloc<'a>,
+) -> Option<crate::Covariant<'a, blaze_own::cap::Vec<&'n str>>> {
+    let Ok(mut named) = names.written_module(module, 0) else { return None };
+    let mut path = names.module_path(named)?;
+    with alloc = alloc {
+        let mut segments = crate::Covariant::new(blaze_own::cap::Vec::new(), alloc);
+        loop {
+            let segment = path.rsplit("::").next().filter(|s| !s.is_empty())?;
+            segments.push(segment);
+            match names.written_module(named, 1) {
+                Ok(parent) => {
+                    // A parent loses at least the child's segment. This bounds the walk
+                    // even if a malformed source returns a cycle.
+                    path = names.module_path(parent).filter(|p| p.len() < path.len())?;
+                    named = parent;
+                }
+                Err(e) if e.why == blaze_scope::names::Why::SuperPastRoot => {
+                    segments.reverse();
+                    return Some(segments);
+                }
+                Err(_) => return None,
+            }
+        }
+    }
 }
 
 /// An impl as a path segment shows it (here and in row_path.rs, a row's path): `<` its header
@@ -1071,9 +1077,13 @@ mod tests {
         #[derive(Clone, Copy)]
         struct ModuleOnlySource {
             root: LibKey,
+            file: LibKey,
+            metadata: LibKey,
             push_decoder: LibKey,
             block_mod: LibKey,
+            named_block: LibKey,
             decoder_struct: LibKey,
+            unloaded: Option<LibKey>,
         }
 
         impl<'n> NamesSource<'n> for ModuleOnlySource {
@@ -1096,8 +1106,16 @@ mod tests {
             fn walk(self, module: LibKey, _ns: blaze_surface::Namespace, _written: blaze_scope::names::Written<'_, &str>) -> Result<blaze_scope::names::Resolved, blaze_scope::names::PathError> {
                 Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
             }
-            fn written_module(self, module: LibKey, _n: u8) -> Result<LibKey, blaze_scope::names::PathError> {
-                Err(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
+            fn written_module(self, module: LibKey, n: u8) -> Result<LibKey, blaze_scope::names::PathError> {
+                use blaze_scope::names::{PathError, Unheld, Why};
+                let chain = [self.named_block, self.block_mod, self.push_decoder, self.metadata, self.file, self.root];
+                let unread = PathError { module, at: 0, why: Why::NotRead { module, layer: Unheld::Step } };
+                if self.unloaded == Some(module) {
+                    return Err(unread);
+                }
+                let start = chain.iter().position(|m| *m == module).ok_or(unread)?;
+                chain[start..].iter().copied().filter(|m| *m != self.block_mod).nth(usize::from(n))
+                    .ok_or(PathError { module, at: 0, why: Why::SuperPastRoot })
             }
             fn traits_in_scope<'b>(self, module: LibKey, _alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [LibKey]>, blaze_scope::names::PathError> {
                 Err::<&'static [LibKey], _>(blaze_scope::names::PathError { module, at: 0, why: blaze_scope::names::Why::NotRead { module, layer: blaze_scope::names::Unheld::Step } })
@@ -1113,7 +1131,7 @@ mod tests {
                 (key == self.decoder_struct).then_some("ParquetMetaDataPushDecoder")
             }
             fn home_of(self, key: LibKey) -> Option<LibKey> {
-                (key == self.decoder_struct).then_some(self.push_decoder)
+                (key == self.decoder_struct).then_some(self.block_mod)
             }
             fn place_of(self, _key: LibKey) -> Option<blaze_scope::resolve::Place> { None }
             fn item_start(self, _key: LibKey) -> Option<(blaze_scope::resolve::At, u32)> { None }
@@ -1148,10 +1166,16 @@ mod tests {
             fn module_path(self, module: LibKey) -> Option<&'n str> {
                 if module == self.root {
                     Some("parquet")
+                } else if module == self.file {
+                    Some("parquet::file")
+                } else if module == self.metadata {
+                    Some("parquet::file::metadata")
                 } else if module == self.push_decoder {
                     Some("parquet::file::metadata::push_decoder")
                 } else if module == self.block_mod {
                     Some("parquet::file::metadata::push_decoder::__blaze_block_0")
+                } else if module == self.named_block {
+                    Some("parquet::file::metadata::push_decoder::__blaze_block_0::__blaze_block_0")
                 } else {
                     None
                 }
@@ -1177,35 +1201,26 @@ mod tests {
             push_decoder: key(2),
             block_mod: key(3),
             decoder_struct: key(4),
+            file: key(5),
+            metadata: key(6),
+            named_block: key(7),
+            unloaded: None,
         };
         assert!(ItemShown::of_lib(src, src.root).path() == Some("parquet"));
         assert!(ItemShown::of_lib(src, src.push_decoder).path() == Some("parquet::file::metadata::push_decoder"));
         assert!(ItemShown::of_lib(src, src.block_mod).path().is_none());
+        // The inner module is user-written and has exactly its anonymous parent's spelling.
+        assert_eq!(ItemShown::of_lib(src, src.named_block).path(), Some("parquet::file::metadata::push_decoder::__blaze_block_0"));
         assert!(
             ItemShown::of_lib(src, src.decoder_struct).path()
                 == Some("parquet::file::metadata::push_decoder::ParquetMetaDataPushDecoder")
         );
-    }
-
-    /// The module paths of tempo's t1855d refusals: a body's block module and the derive's
-    /// `const _` block module (`serde_sealed_or_recovered_block::__blaze_block_0::
-    /// __blaze_block_0`), and rand's four statement-call blocks under a body's block. Each is
-    /// shown without its block modules. TWIN: a module whose name only begins like one
-    /// (`__blaze_blocks`, no `_` after `block`) and an ordinary path are kept whole. CONTROL:
-    /// the names the library writes are block modules by the one test (`is_block_module`), so
-    /// the filter is what removed them.
-    #[test]
-    fn a_block_module_is_not_shown_in_a_path() {
-        use super::shown_segments;
-        let shown = |p: &str| shown_segments(p).collect::<std::vec::Vec<_>>().join("::");
-        let serde = "tempo_payload_types::serde_sealed_or_recovered_block::__blaze_block_0::__blaze_block_0";
-        assert_eq!(shown(serde), "tempo_payload_types::serde_sealed_or_recovered_block");
-        let rand = "rand::rng::__blaze_block_0::__blaze_block_x49b4c4837b78ffc5_0::__blaze_block_x49b4c4837b78ffc5_0::__blaze_block_x49b4c4837b78ffc5_0::__blaze_block_x49b4c4837b78ffc5_0";
-        assert_eq!(shown(rand), "rand::rng");
-        assert_eq!(shown("a::__blaze_blocks::b"), "a::__blaze_blocks::b");
-        assert_eq!(shown("tempo_primitives::transaction"), "tempo_primitives::transaction");
-        assert_eq!(shown(""), "");
-        assert!(blaze_scope::blocks::is_block_module("__blaze_block_0"));
-        assert!(blaze_scope::blocks::is_block_module("__blaze_block_x49b4c4837b78ffc5_0"));
+        // A missing ancestor is not the root. Never publish the incomplete suffix.
+        let partial = ModuleOnlySource { unloaded: Some(src.metadata), ..src };
+        assert!(ItemShown::of_lib(partial, src.named_block).path().is_none());
+        assert_eq!(
+            ItemShown::of_lib(partial, src.decoder_struct).path(),
+            Some("<a module the names source holds no path for>::ParquetMetaDataPushDecoder")
+        );
     }
 }

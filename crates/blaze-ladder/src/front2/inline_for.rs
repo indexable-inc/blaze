@@ -1051,32 +1051,30 @@ fn spell_enum_prefix<'n, 'a, S: NamesSource<'n>>(
                 let s = Covariant::new(String::from_str(name), alloc);
                 return Some(EnumPrefix::Path(s));
             }
-            if let Some(mod_path) = r.names.module_path(home) {
-                let same_crate = r.names.crate_of(lib) == r.names.crate_of(body.item);
-                let mut buf = Covariant::new(String::with_capacity(mod_path.len() + name.len() + 8), alloc);
-                if same_crate {
-                    buf.push_str("crate");
-                    for seg in mod_path
-                        .split("::")
-                        .skip(1)
-                        .filter(|s| !s.is_empty() && !blaze_scope::blocks::is_block_module(s))
-                    {
-                        buf.push_str("::");
-                        buf.push_str(seg);
-                    }
-                } else {
-                    for seg in mod_path
-                        .split("::")
-                        .filter(|s| !s.is_empty() && !blaze_scope::blocks::is_block_module(s))
-                    {
-                        buf.push_str("::");
-                        buf.push_str(seg);
-                    }
+            let segments = super::item_shown::shown_segments(r.names, home, alloc)?;
+            if r.names.module_path(home)?.split("::").count() != segments.len() {
+                // An anonymous ancestor breaks the absolute path. Only the defining
+                // module can use `self` without proving a block-relative path is in scope.
+                if home != body.module {
+                    return None;
                 }
-                buf.push_str("::");
-                buf.push_str(name);
-                return Some(EnumPrefix::Path(buf));
+                let mut path = Covariant::new(String::from_str("self::"), alloc);
+                path.push_str(name);
+                return Some(EnumPrefix::Path(path));
             }
+            let same_crate = r.names.crate_of(lib)? == r.names.crate_of(body.item)?;
+            let path_len = segments.iter().map(|s| s.len() + 2).sum::<usize>();
+            let mut buf = Covariant::new(String::with_capacity(path_len + name.len() + 7), alloc);
+            if same_crate {
+                buf.push_str("crate");
+            }
+            for seg in segments.iter().skip(usize::from(same_crate)) {
+                buf.push_str("::");
+                buf.push_str(seg);
+            }
+            buf.push_str("::");
+            buf.push_str(name);
+            return Some(EnumPrefix::Path(buf));
         }
         let s = Covariant::new(String::from_str(name), alloc);
         Some(EnumPrefix::Path(s))

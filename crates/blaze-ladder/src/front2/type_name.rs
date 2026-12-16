@@ -27,7 +27,7 @@ use blaze_surface::ItemKind;
 use blaze_typeck::{FloatTy, IntTy, ItemKey, Mutbl, Name, PNode, PTy, PTys, UintTy};
 
 use super::heads::Store;
-use super::item_shown::write_impl_shown;
+use super::item_shown::{shown_segments, write_impl_shown};
 use super::keys::{Keys, MemberKind, Origin, checker_of};
 use super::locals::LocalKind;
 use super::source::{MemberWant, NamesSource};
@@ -53,8 +53,8 @@ enum Piece<'a> {
     Path(ItemKey),
     Ty(PTy),
     Text(&'a str),
-    /// A module path with internal `__blaze_block_*` segments omitted.
-    ModPath { path: &'a str, trailing_sep: bool },
+    /// A module path with anonymous scopes omitted.
+    ModPath { module: blaze_id::ItemKey, trailing_sep: bool },
     /// Fallback impl header text formatted as a single-line `<...>` segment.
     ImplHeader(&'a str),
 }
@@ -182,16 +182,15 @@ fn write_item_path<'a, 'n: 'a, S: NamesSource<'n>>(
         }
         match piece {
             Piece::Text(t) => buf.push_str(t),
-            Piece::ModPath { path, trailing_sep } => {
-                let mut any = false;
-                for seg in path.split("::").filter(|s| !s.is_empty() && !blaze_scope::blocks::is_block_module(s)) {
-                    if any {
+            Piece::ModPath { module, trailing_sep } => {
+                let Some(segments) = shown_segments(names, module, alloc) else { return false };
+                for (i, seg) in segments.iter().enumerate() {
+                    if i != 0 {
                         buf.push_str("::");
                     }
                     buf.push_str(seg);
-                    any = true;
                 }
-                if any && trailing_sep {
+                if trailing_sep {
                     buf.push_str("::");
                 }
             }
@@ -293,7 +292,7 @@ fn expand_path<'a, 'n: 'a, S: NamesSource<'n>>(
                 stack.push(Piece::Text("::"));
                 stack.push(Piece::Path(local.enclosing));
             }
-            _ if local.kind == LocalKind::Impl => {
+            Some(_) | None if local.kind == LocalKind::Impl => {
                 let Some(header) = local_impl_header(local.text) else {
                     return false;
                 };
@@ -301,7 +300,7 @@ fn expand_path<'a, 'n: 'a, S: NamesSource<'n>>(
                 stack.push(Piece::Text("::"));
                 stack.push(Piece::Path(local.enclosing));
             }
-            _ => {
+            Some(_) | None => {
                 stack.push(Piece::Text("_"));
                 stack.push(Piece::Text("::"));
                 stack.push(Piece::Path(local.enclosing));
@@ -331,53 +330,31 @@ fn expand_path<'a, 'n: 'a, S: NamesSource<'n>>(
         return true;
     }
     if let Some(home) = names.home_of(lib) {
-        if let Some(name) = names.name_of(lib) {
-            return push_in_home(names, store, at, home, Piece::Text(name), stack);
-        }
-        if let Some(header) = names.signature_text_of(lib).and_then(|t| t.impl_header) {
-            return push_in_home(names, store, at, home, Piece::ImplHeader(header), stack);
-        }
-        if names.kind_of_item(lib) == Some(ItemKind::Const) {
-            return push_in_home(names, store, at, home, Piece::Text("_"), stack);
-        }
-        return false;
-    }
-    if let Some(owner) = store.locals.block_owner(lib)
-        && owner != at
-    {
-        stack.push(Piece::Path(owner));
-        return true;
-    }
-    if let Some(path) = names.module_path(lib) {
-        stack.push(Piece::ModPath { path, trailing_sep: false });
-        return true;
-    }
-    false
-}
-
-/// Pushes `leaf` placed in `home`: under the owning body when `home` is a lowered block module,
-/// else under `home`'s module path (with internal block-module segments stripped).
-fn push_in_home<'a, 'n: 'a, S: NamesSource<'n>>(
-    names: S,
-    store: &'a Store<'n>,
-    at: ItemKey,
-    home: blaze_id::ItemKey,
-    leaf: Piece<'a>,
-    stack: &mut Vec<Piece<'a>>,
-) -> bool using alloc: Alloc<'_> {
-    if let Some(owner) = store.locals.block_owner(home)
-        && owner != at
-    {
+        let leaf = if let Some(name) = names.name_of(lib) {
+            Piece::Text(name)
+        } else if let Some(header) = names.signature_text_of(lib).and_then(|t| t.impl_header) {
+            Piece::ImplHeader(header)
+        } else if names.kind_of_item(lib) == Some(ItemKind::Const) {
+            Piece::Text("_")
+        } else {
+            return false;
+        };
         stack.push(leaf);
-        stack.push(Piece::Text("::"));
-        stack.push(Piece::Path(owner));
+        if let Some(owner) = store.locals.block_owner(home).filter(|owner| *owner != at) {
+            stack.push(Piece::Text("::"));
+            stack.push(Piece::Path(owner));
+        } else {
+            stack.push(Piece::ModPath { module: home, trailing_sep: true });
+        }
         return true;
     }
-    let Some(path) = names.module_path(home) else {
+    if let Some(owner) = store.locals.block_owner(lib).filter(|owner| *owner != at) {
+        stack.push(Piece::Path(owner));
+    } else if matches!(names.written_module(lib, 0), Ok(named) if named == lib) {
+        stack.push(Piece::ModPath { module: lib, trailing_sep: false });
+    } else {
         return false;
-    };
-    stack.push(leaf);
-    stack.push(Piece::ModPath { path, trailing_sep: true });
+    }
     true
 }
 
