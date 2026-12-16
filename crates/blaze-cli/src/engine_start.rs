@@ -2860,14 +2860,16 @@ fn run_program_with(
     // tables are the root's body ids and the program's image, so both stay rooted beside it.
     let cache = |why| CliError::Start(StartError::Cache { what: "reading the body IDs table", why });
     let certificate = crate::start_list::Certificate::of_answer(&standing);
-    let mut today = crate::start_list::Today {
-        certificate,
-        name: crate::start_list::ListName::for_launch(picked.root, &certificate, &builder),
-        tables: [launch_ids_table(&standing)?, blaze_cas::Key(native.key.0)],
+    let list_name = crate::start_list::ListName::for_launch(picked.root, &certificate, &builder);
+    let mut today = match native {
+        Some(image) => Some(crate::start_list::Today {
+            certificate,
+            name: list_name,
+            tables: [launch_ids_table(&standing)?, blaze_cas::Key(image.key.0)],
+        }),
+        None => None,
     };
-    if overrides.pgo_key.is_none() {
-        overrides.pgo_key = Some(crate::pgo_store::pgo_ptr_key(pgo_shape));
-    }
+    overrides.pgo_key = run_pgo_key(windows_jit.is_some(), overrides.pgo_key, pgo_shape);
     if overrides.pgo_shape.is_none() {
         overrides.pgo_shape = Some(pgo_shape);
     }
@@ -2950,7 +2952,9 @@ fn run_program_with(
             watch.see(blaze_screen::Step::Began(blaze_screen::Stage::BodyIds));
             let began = phases.now();
             let (ids, _, table) = body_ids_with_root(cx, &mut standing, list, &asked, ids_snap.as_deref(), bump)?;
-            today.tables[0] = table;
+            if let Some(start) = &mut today {
+                start.tables[0] = table;
+            }
             let ids_ns = phases.since(began);
             phases.mark_cx(cx, "body_ids", frame);
             let ids_line = ids.line(&asked, ids_ns);
