@@ -1,8 +1,8 @@
 {
   "crate": "blaze-tar",
-  "status": "dirty",
-  "wave": 2,
-  "last_pr": 3881,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3941,
   "fixed": [
     {
       "pr": 3881,
@@ -17,15 +17,42 @@
         "crates/blaze-tar/src/tests.rs",
         "crates/blaze-tar/src/write.rs"
       ]
+    },
+    {
+      "pr": 3941,
+      "lane": "H73",
+      "severity": "P0",
+      "summary": "Block root-stripping symlink escapes and ASCII case-alias symlink traversal bypasses across both header orders",
+      "mechanism": "Rejected symlink targets that exit and re-enter a stripped shared archive root and tracked ASCII-folded path components in a shared trie while preserving exact hard-link target identity.",
+      "files": [
+        "crates/blaze-tar/src/path.rs",
+        "crates/blaze-tar/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3941,
+      "lane": "H73",
+      "severity": "P1",
+      "summary": "Enforce single-use PAX/GNU metadata slots, checked offsets, incremental allocations, signed checksums, and writer non-file payload/UTF-8 safety",
+      "mechanism": "Replaced ambiguous PAX/GNU metadata state with single-use consumed slots handling global PAX headers and rejecting dangling metadata or sparse/non-file payloads; added checked offset arithmetic, incremental buffer allocation, signed header checksum compatibility, and bounded UTF-8-safe PAX fallback fields in the writer.",
+      "files": [
+        "crates/blaze-tar/src/error.rs",
+        "crates/blaze-tar/src/lib.rs",
+        "crates/blaze-tar/src/read.rs",
+        "crates/blaze-tar/src/write.rs",
+        "crates/blaze-tar/src/tests.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "H18 landed cleanly; pending final clean sign-off."
+    "notes": "Self-contained #![no_std] sans-IO tar reader/writer crate with clean separation from destination filesystem unpacking."
   },
   "conclusions": [
-    "Tar extraction path/symlink/hardlink validation is O(N log N) with terminal refusals and overflow-safe counters (#3881)."
+    "Tar extraction path/symlink/hardlink validation is O(N log N) with terminal refusals and overflow-safe counters (#3881).",
+    "All 7 source files audited (including plant.rs, which required no changes); root-stripping symlink escapes, ASCII case-alias symlink bypasses, PAX/GNU metadata handling, and writer safety hardened with zero remaining in-crate P0/P1 findings (#3941).",
+    "Destination-specific Unicode normalization remains an explicit caller responsibility under the reader's documented path contract (#3941)."
   ]
 }

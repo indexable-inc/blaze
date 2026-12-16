@@ -1,8 +1,8 @@
 {
   "crate": "blaze-pack",
-  "status": "dirty",
-  "wave": 2,
-  "last_pr": 3881,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3941,
   "fixed": [
     {
       "pr": 3881,
@@ -14,15 +14,30 @@
         "crates/blaze-pack/src/pack.rs",
         "crates/blaze-pack/src/tree.rs"
       ]
+    },
+    {
+      "pr": 3941,
+      "lane": "H73",
+      "severity": "P1",
+      "summary": "Enforce independent zstd decompression bounds, non-overlapping ranges, canonical listing hashes, binary-narrowed submodule search, and indexed plan lookups",
+      "mechanism": "Added independent decompression output limits, frame-size/decoded-length/digest agreement, cumulative range and paired boundary validation, checked integer conversions, and shared canonical listing digest verification; replaced quadratic submodule prefix scans and commit/registry lookups with sorted range narrowing and ordered indexes; validated Git URL hosts and ports.",
+      "files": [
+        "crates/blaze-pack/src/lib.rs",
+        "crates/blaze-pack/src/pack.rs",
+        "crates/blaze-pack/src/plan.rs",
+        "crates/blaze-pack/src/tree.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "H18 landed cleanly; pending final clean sign-off."
+    "notes": "Clean #![no_std] content-addressed pack/tree/plan crate decoupled from network fetch and unpackers."
   },
   "conclusions": [
-    "Path prefix folding in blaze-pack is linear in depth with deterministic sorting (#3881)."
+    "Path prefix folding in blaze-pack is linear in depth with deterministic sorting (#3881).",
+    "All 7 source files audited (blake3.rs, casefold.rs, and cut.rs required no changes); zero remaining in-crate P0/P1 findings (#3941).",
+    "Unicode path collision checks are enforced at pack build time; zero-copy PackView readers validate canonical byte order, bounds, decompression limits, and digests without repeating Unicode folding (#3941)."
   ]
 }

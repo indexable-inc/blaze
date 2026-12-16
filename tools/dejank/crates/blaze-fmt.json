@@ -1,8 +1,8 @@
 {
   "crate": "blaze-fmt",
-  "status": "dirty",
-  "wave": 2,
-  "last_pr": 3881,
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3941,
   "fixed": [
     {
       "pr": 3881,
@@ -13,15 +13,102 @@
       "files": [
         "crates/blaze-fmt/src/command.rs"
       ]
+    },
+    {
+      "pr": 3941,
+      "lane": "H73",
+      "severity": "P0",
+      "summary": "Eliminate silent AST/macro lowering drops, unsafe truncating file writes, module destination corruption, and --check argument misparsing",
+      "mechanism": "Validated all lowered AST/item/expr/pat/ty children and macro grammars (cfg_if, cfg_select, lazy_static, macro definitions) so unrepresentable syntax or comment-sensitive rewrites refuse cleanly instead of dropping tokens/comments; switched file emission to exclusive temp-file staging with permission preservation, BOM/CRLF source revalidation, and atomic rename; isolated module resolution errors and guarded skipped-module destinations; preserved positional boundaries in CLI/cargo_fmt/getopts so --check cannot silently write.",
+      "files": [
+        "crates/blaze-fmt/src/cargo_fmt.rs",
+        "crates/blaze-fmt/src/cli.rs",
+        "crates/blaze-fmt/src/command.rs",
+        "crates/blaze-fmt/src/emitter.rs",
+        "crates/blaze-fmt/src/emitter/tests.rs",
+        "crates/blaze-fmt/src/expand_module.rs",
+        "crates/blaze-fmt/src/getopts.rs",
+        "crates/blaze-fmt/src/macros.rs",
+        "crates/blaze-fmt/src/modules.rs",
+        "crates/blaze-fmt/src/modules/visitor.rs",
+        "crates/blaze-fmt/src/parse/lower/expr.rs",
+        "crates/blaze-fmt/src/parse/lower/item.rs",
+        "crates/blaze-fmt/src/parse/lower/mod.rs",
+        "crates/blaze-fmt/src/parse/lower/pat.rs",
+        "crates/blaze-fmt/src/parse/lower/ty.rs",
+        "crates/blaze-fmt/src/parse/macros/cfg_if.rs",
+        "crates/blaze-fmt/src/parse/macros/cfg_select.rs",
+        "crates/blaze-fmt/src/parse/macros/lazy_static.rs",
+        "crates/blaze-fmt/src/parse/macros/mod.rs",
+        "crates/blaze-fmt/src/parse/session.rs"
+      ]
+    },
+    {
+      "pr": 3941,
+      "lane": "H73",
+      "severity": "P1",
+      "summary": "Fix lexer/parser/source-map bounds & nesting, UTF-8 slicing/underflow panics, XML escaping, symlink cycles, quadratic cliffs, and Stage-0 incompatibilities",
+      "mechanism": "Added checked BytePos/range/UTF-8 boundary validation, indexed filename/line lookups, and bounded parser nesting (512) and work budgets; fixed checkstyle XML escaping, quiet output sinks, canonical workspace/module cycle tracking, overflow-safe numeric sorting, iterative comment/string/visitor/vertical/pattern/import/list formatting without quadratic scans or underflow, and removed Stage-0 let-chains and finite-enum wildcards.",
+      "files": [
+        "crates/blaze-fmt/src/ast/attr.rs",
+        "crates/blaze-fmt/src/ast/mod.rs",
+        "crates/blaze-fmt/src/ast/stubs.rs",
+        "crates/blaze-fmt/src/ast/token.rs",
+        "crates/blaze-fmt/src/ast/tokenstream.rs",
+        "crates/blaze-fmt/src/ast/util/literal.rs",
+        "crates/blaze-fmt/src/ast/visit.rs",
+        "crates/blaze-fmt/src/chains.rs",
+        "crates/blaze-fmt/src/comment.rs",
+        "crates/blaze-fmt/src/config/config_type.rs",
+        "crates/blaze-fmt/src/config/file_lines.rs",
+        "crates/blaze-fmt/src/config/lists.rs",
+        "crates/blaze-fmt/src/config/mod.rs",
+        "crates/blaze-fmt/src/emitter/checkstyle.rs",
+        "crates/blaze-fmt/src/emitter/checkstyle/xml.rs",
+        "crates/blaze-fmt/src/expr.rs",
+        "crates/blaze-fmt/src/formatting.rs",
+        "crates/blaze-fmt/src/imports.rs",
+        "crates/blaze-fmt/src/items.rs",
+        "crates/blaze-fmt/src/lib.rs",
+        "crates/blaze-fmt/src/lists.rs",
+        "crates/blaze-fmt/src/matches.rs",
+        "crates/blaze-fmt/src/parse/lexer.rs",
+        "crates/blaze-fmt/src/parse/parser.rs",
+        "crates/blaze-fmt/src/parse/stream.rs",
+        "crates/blaze-fmt/src/patterns.rs",
+        "crates/blaze-fmt/src/reorder.rs",
+        "crates/blaze-fmt/src/rustfmt_diff.rs",
+        "crates/blaze-fmt/src/sort.rs",
+        "crates/blaze-fmt/src/source_file.rs",
+        "crates/blaze-fmt/src/source_map.rs",
+        "crates/blaze-fmt/src/span/source_map.rs",
+        "crates/blaze-fmt/src/string.rs",
+        "crates/blaze-fmt/src/term.rs",
+        "crates/blaze-fmt/src/utils.rs",
+        "crates/blaze-fmt/src/vertical.rs",
+        "crates/blaze-fmt/src/visitor.rs",
+        "crates/blaze-fmt/src/workspace.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "parse/lower/lowered.txt source-fingerprint snapshot requires UPDATE_EXPECT regeneration in a test-enabled run",
+      "files": [
+        "crates/blaze-fmt/src/parse/lower/lowered.txt"
+      ],
+      "blocked_by": null
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "H18 landed cleanly; pending final clean sign-off."
+    "notes": "Self-contained rustfmt-compatible formatter crate over rust-analyzer syntax trees."
   },
   "conclusions": [
-    "Workspace member discovery/dedup in command.rs is expected O(M) and order-preserving (#3881)."
+    "Workspace member discovery/dedup in command.rs is expected O(M) and order-preserving (#3881).",
+    "Full-crate sweep across parse/ast/span/source-map and formatter/CLI/config/emitter/modules completed with zero remaining in-crate P0/P1 findings and Stage-0 compatibility verified statically (#3941).",
+    "JSON emitter escaping uses blaze_json directly; parse/lower/lowered.txt hashes crate sources and is tracked as P2 for regeneration on next test run (#3941)."
   ]
 }
