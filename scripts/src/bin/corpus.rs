@@ -19,12 +19,14 @@ const DOC: &str = r#"corpus: Blaze ecosystem compatibility and blast-radius repo
     corpus '<json>'
     corpus --source harness|top|local-cache|list [options]
     corpus --suite flagship|crater|rustc-suites [options]
+    corpus merge-reports <file1> <file2> [...] [--report <md>] [--json-report <json>] [--checkpoint <jsonl>] [--baseline <json>]
     corpus selftest
 
 Typed JSON fields (rule 42, unknown fields refused) / equivalent CLI flags:
 
     source          "harness" | "top" | "local-cache" | "list" (default "harness", or "list" if list set)
     limit           optional max crate count (default 100 for "top"/"local-cache", all for "harness"/"list")
+    rank_range      optional 1-based half-open slice "<start>..<end>" (e.g. "1..501", "501..1001"; CLI: --rank-range)
     list            optional path to crate list file (JSON or `<name> <version>` lines; overrides `<root>/top-N.txt` cache)
     harness_path    path to harness corpus.json (default "harness/corpus.json"; CLI: --harness)
     local_cache     read-only cargo cache dir (default "/home/ix/.cargo/registry/cache"; CLI: --local-cache)
@@ -44,6 +46,8 @@ Typed JSON fields (rule 42, unknown fields refused) / equivalent CLI flags:
     suite           optional "flagship" | "crater" | "rustc-suites" (CLI: --suite)
     shared_store    default true for named suites, false otherwise (CLI: --shared-store | --isolated-store)
     blaze_home      optional shared store home (default $BLAZE_HOME or $HOME/.blaze; CLI: --blaze-home)
+    seed_home       optional pre-warmed BLAZE_HOME whose native-code-v1/native-code-v2/native-sysroot-v1/toolchain
+                    files are hardlinked into each --isolated-store shard at startup (CLI: --seed-home)
     flagship_manifest path to pinned repos (default "tools/corpus-flagship.txt"; CLI: --flagship-manifest)
     fuel_limit      BLAZE_FUEL_LIMIT for child binaries that support it (default 1000000; CLI: --fuel)
     json_report     optional structured report path (CLI: --json-report)
@@ -280,6 +284,52 @@ impl Status {
     }
 }
 
+/// 1-based half-open rank slice `[start, end)` over the ranked corpus list
+/// (e.g. `1..501` selects ranks 1..=500; `501..1001` selects ranks 501..=1000).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RankRange {
+    start: usize,
+    end: usize,
+}
+
+impl RankRange {
+    fn parse(raw: &str) -> Result<RankRange, String> {
+        let err = || {
+            format!(
+                "invalid rank_range {raw:?}: expected `<start>..<end>` (1-based half-open with 1 <= start < end, e.g. `1..501`)"
+            )
+        };
+        let (start_str, end_str) = raw.trim().split_once("..").ok_or_else(err)?;
+        if start_str.is_empty()
+            || end_str.is_empty()
+            || !start_str.bytes().all(|b| b.is_ascii_digit())
+            || !end_str.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Err(err());
+        }
+        let start: usize = start_str.parse().map_err(|_| err())?;
+        let end: usize = end_str.parse().map_err(|_| err())?;
+        if start == 0 || end <= start {
+            return Err(err());
+        }
+        Ok(RankRange { start, end })
+    }
+
+    fn format(self) -> String {
+        format!("{}..{}", self.start, self.end)
+    }
+
+    fn required_len(self) -> usize {
+        self.end - 1
+    }
+
+    fn slice_vec<T>(self, items: Vec<T>) -> Vec<T> {
+        let lo = (self.start - 1).min(items.len());
+        let hi = (self.end - 1).min(items.len());
+        items.into_iter().skip(lo).take(hi.saturating_sub(lo)).collect()
+    }
+}
+
 /// Canonical typed configuration shared by both the JSON ADT front end and thin CLI flag adapter.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Args {
@@ -287,6 +337,7 @@ struct Args {
     suite: Option<Suite>,
     shared_store: bool,
     blaze_home: Option<PathBuf>,
+    seed_home: Option<PathBuf>,
     flagship_manifest: PathBuf,
     fuel_limit: u64,
     json_report: Option<PathBuf>,
@@ -295,6 +346,7 @@ struct Args {
     only: Vec<String>,
     source: Source,
     limit: Option<usize>,
+    rank_range: Option<RankRange>,
     list: Option<PathBuf>,
     harness_path: PathBuf,
     local_cache: PathBuf,
@@ -320,6 +372,7 @@ impl Default for Args {
             suite: None,
             shared_store: false,
             blaze_home: None,
+            seed_home: None,
             flagship_manifest: PathBuf::from(DEFAULT_FLAGSHIP_MANIFEST),
             fuel_limit: DEFAULT_FUEL_LIMIT,
             json_report: None,
@@ -328,6 +381,7 @@ impl Default for Args {
             only: Vec::new(),
             source: Source::Harness,
             limit: None,
+            rank_range: None,
             list: None,
             harness_path: PathBuf::from(DEFAULT_HARNESS_PATH),
             local_cache: PathBuf::from(DEFAULT_LOCAL_CACHE),
@@ -358,10 +412,16 @@ impl Args {
     }
 
     fn effective_limit(&self) -> Option<usize> {
-        match (self.limit, self.source) {
-            (Some(n), _) => Some(n),
-            (None, Source::Top | Source::LocalCache) => Some(DEFAULT_TOP_LIMIT),
-            (None, Source::Harness | Source::List) => {
+        match (self.limit, self.rank_range, self.source) {
+            (Some(n), _, _) => Some(n),
+            (None, Some(range), Source::Top | Source::LocalCache) => Some(range.required_len()),
+            (None, Some(range), Source::Harness | Source::List)
+                if self.suite == Some(Suite::Crater) =>
+            {
+                Some(range.required_len())
+            }
+            (None, _, Source::Top | Source::LocalCache) => Some(DEFAULT_TOP_LIMIT),
+            (None, _, Source::Harness | Source::List) => {
                 (self.suite == Some(Suite::Crater)).then_some(DEFAULT_TOP_LIMIT)
             }
         }
@@ -397,6 +457,7 @@ impl Input for Args {
         "suite",
         "shared_store",
         "blaze_home",
+        "seed_home",
         "flagship_manifest",
         "fuel_limit",
         "json_report",
@@ -405,6 +466,7 @@ impl Input for Args {
         "only",
         "source",
         "limit",
+        "rank_range",
         "list",
         "harness_path",
         "local_cache",
@@ -509,12 +571,24 @@ impl Input for Args {
         let offline = f.bool("offline", Some(false))?;
         let warm_toolchain = f.bool("warm_toolchain", Some(true))?;
 
+        let rank_range = f
+            .str_or_null("rank_range")?
+            .map(|s| RankRange::parse(&s).map_err(InputError))
+            .transpose()?;
+        let seed_home = optional_input_path(f, "seed_home")?;
         let default_shared = suite.is_some() || harness.prefers_shared_store();
+        let shared_store = f.bool("shared_store", Some(default_shared))?;
+        if seed_home.is_some() && shared_store {
+            return Err(InputError(
+                "seed_home requires isolated store (shared_store must be false)".to_owned(),
+            ));
+        }
         Ok(Args {
             harness,
             suite,
-            shared_store: f.bool("shared_store", Some(default_shared))?,
+            shared_store,
             blaze_home: optional_input_path(f, "blaze_home")?,
+            seed_home,
             flagship_manifest: input_path(
                 f.str("flagship_manifest", Some(DEFAULT_FLAGSHIP_MANIFEST))?,
                 "flagship_manifest",
@@ -532,6 +606,7 @@ impl Input for Args {
                 .map_err(InputError)?,
             source,
             limit,
+            rank_range,
             list,
             harness_path,
             local_cache,
@@ -671,6 +746,8 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
             "--shared-store" => shared_store = Some(true),
             "--isolated-store" => shared_store = Some(false),
             "--blaze-home" => args.blaze_home = Some(input_path(next_val(&mut i, flag)?, flag)?),
+            "--seed-home" => args.seed_home = Some(input_path(next_val(&mut i, flag)?, flag)?),
+            "--rank-range" => args.rank_range = Some(RankRange::parse(&next_val(&mut i, flag)?)?),
             "--flagship-manifest" => {
                 args.flagship_manifest = input_path(next_val(&mut i, flag)?, flag)?
             }
@@ -842,6 +919,9 @@ fn parse_cli_flags(argv: &[String]) -> Result<Args, String> {
     }
     args.shared_store =
         shared_store.unwrap_or(args.suite.is_some() || args.harness.prefers_shared_store());
+    if args.seed_home.is_some() && args.shared_store {
+        return Err("--seed-home requires --isolated-store (cannot seed a shared store)".to_owned());
+    }
     args.root = validate_tmpfs_root(&args.root)?;
     if args.source == Source::List && args.list.is_none() {
         return Err("--list <path> is required when --source list is selected".to_owned());
@@ -1529,6 +1609,99 @@ fn prepare_shared_toolchain_source(
         "no toolchain shelf found beside `{blaze_bin}` or at {}",
         host.user_home.join(blaze_paths::home::TOOLCHAIN).display()
     ))
+}
+
+const SEED_HOME_SUBDIRS: [&str; 4] = [
+    "native-code-v1",
+    "native-code-v2",
+    blaze_paths::home::names::NATIVE_SYSROOT,
+    blaze_paths::home::names::TOOLCHAIN,
+];
+
+/// Resolves `--seed-home <dir>` to the concrete `BLAZE_HOME` directory containing seeded shelves
+/// (accepting either a direct `BLAZE_HOME` dir or a parent home dir containing `.blaze/`).
+fn resolve_seed_blaze_home(seed_home: &Path) -> Result<PathBuf, String> {
+    let abs = std::path::absolute(seed_home)
+        .map_err(|e| format!("resolve --seed-home {}: {e}", seed_home.display()))?;
+    if !abs.is_dir() {
+        return Err(format!("--seed-home {} is not an existing directory", abs.display()));
+    }
+    let has_direct_shelf = SEED_HOME_SUBDIRS.iter().any(|sub| abs.join(sub).is_dir());
+    if !has_direct_shelf {
+        let nested = abs.join(blaze_paths::ROOT);
+        if nested.is_dir() {
+            return Ok(nested);
+        }
+    }
+    Ok(abs)
+}
+
+/// Hardlinks regular files (and replicates safe relative symlinks) from `src_root` into `dst_root`
+/// up to `MAX_COPY_DEPTH`, creating separate directory trees per shard so shard writes remain
+/// isolated while sharing immutable pre-warmed files with zero extra tmpfs footprint.
+fn hardlink_tree_safe_symlinks(src_root: &Path, dst_root: &Path) -> Result<usize, String> {
+    let mut linked_files = 0usize;
+    let mut stack: Vec<(PathBuf, PathBuf, usize)> =
+        vec![(src_root.to_path_buf(), dst_root.to_path_buf(), 0)];
+    while let Some((src, dst, depth)) = stack.pop() {
+        if depth > MAX_COPY_DEPTH {
+            return Err(format!("seed hardlink depth exceeded {MAX_COPY_DEPTH} at {}", src.display()));
+        }
+        std::fs::create_dir_all(&dst)
+            .map_err(|e| format!("failed to create {}: {e}", dst.display()))?;
+        let entries = std::fs::read_dir(&src)
+            .map_err(|e| format!("failed to read {}: {e}", src.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("dir entry error in {}: {e}", src.display()))?;
+            let sp = entry.path();
+            let dp = dst.join(entry.file_name());
+            let meta = std::fs::symlink_metadata(&sp)
+                .map_err(|e| format!("stat failed on {}: {e}", sp.display()))?;
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&sp)
+                    .map_err(|e| format!("read_link failed on {}: {e}", sp.display()))?;
+                validate_relative_symlink_within(src_root, &sp, &target)?;
+                if std::fs::symlink_metadata(&dp).is_err() {
+                    create_symlink(&target, &dp).map_err(|e| {
+                        format!(
+                            "failed to create symlink {} -> {}: {e}",
+                            dp.display(),
+                            target.display()
+                        )
+                    })?;
+                }
+            } else if meta.is_dir() {
+                stack.push((sp, dp, depth + 1));
+            } else if meta.is_file() && std::fs::symlink_metadata(&dp).is_err() {
+                std::fs::hard_link(&sp, &dp).map_err(|e| {
+                    format!(
+                        "failed to hardlink seed file {} -> {}: {e} (ensure --seed-home and --root reside on the same filesystem)",
+                        sp.display(),
+                        dp.display()
+                    )
+                })?;
+                linked_files += 1;
+            }
+        }
+    }
+    Ok(linked_files)
+}
+
+/// Pre-seeds an isolated shard's `.blaze/` directory by hardlinking immutable pre-warmed shelves
+/// (`native-code-v1`, `native-code-v2`, `native-sysroot-v1`, `toolchain`) from `seed_blaze_home`.
+fn seed_shard_from_home(seed_blaze_home: &Path, isolated_home: &Path) -> Result<usize, String> {
+    let dst_blaze_home = isolated_home.join(blaze_paths::ROOT);
+    std::fs::create_dir_all(&dst_blaze_home)
+        .map_err(|e| format!("failed to create {}: {e}", dst_blaze_home.display()))?;
+    let mut linked = 0usize;
+    for sub in SEED_HOME_SUBDIRS {
+        let src_sub = seed_blaze_home.join(sub);
+        if src_sub.is_dir() {
+            let dst_sub = dst_blaze_home.join(sub);
+            linked += hardlink_tree_safe_symlinks(&src_sub, &dst_sub)?;
+        }
+    }
+    Ok(linked)
 }
 
 /// Seeds `<isolated_home>/.blaze/toolchain` by symlinking directly to `toolchain_source` on Unix
@@ -4958,11 +5131,15 @@ fn repro_command(row: &CrateResult, args: &Args) -> String {
             (args.suite == Some(Suite::Flagship)).then_some(args.flagship_manifest.as_path()),
         ),
         ("--blaze-home", args.blaze_home.as_deref()),
+        ("--seed-home", args.seed_home.as_deref()),
         ("--rustc-repos-dir", args.rustc_repos_dir.as_deref()),
     ] {
         if let Some(path) = path {
             cmd.extend([flag.to_owned(), shell_arg(&path.to_string_lossy())]);
         }
+    }
+    if let Some(range) = args.rank_range {
+        cmd.extend(["--rank-range".to_owned(), range.format()]);
     }
     cmd.push(if args.shared_store { "--shared-store" } else { "--isolated-store" }.to_owned());
     if args.offline {
@@ -5053,6 +5230,7 @@ fn md_code(text: &str) -> String {
 }
 
 /// Summary metadata for the Pareto Markdown report.
+#[derive(Clone)]
 struct ReportMeta {
     blaze_version: String,
     source: Source,
@@ -5139,10 +5317,13 @@ fn render_pareto_report(
     push_line(
         &mut out,
         format_args!(
-            "- **Run:** source=`{}` kind=`{}` mode=`{}` · **Crates:** {}/{} completed ({} resumed from checkpoint)",
+            "- **Run:** source=`{}` kind=`{}` mode=`{}`{} · **Crates:** {}/{} completed ({} resumed from checkpoint)",
             meta.source.as_str(),
             meta.kind.as_str(),
             meta.mode.as_str(),
+            args.rank_range
+                .map(|r| format!(" rank_range=`{}`", r.format()))
+                .unwrap_or_default(),
             total,
             meta.total_target,
             meta.resumed_count
@@ -5408,6 +5589,9 @@ fn render_json_report(
     ] {
         report.put(field, value);
     }
+    if let Some(range) = args.rank_range {
+        report.put("rank_range", json::text(&range.format()));
+    }
     if let Some(diff) = diff {
         report.put("diff", report_diff_json(diff));
     }
@@ -5601,7 +5785,16 @@ fn run_corpus(mut args: Args) {
             })
         });
     let isolated_home = shard_home_path(&root, 0, 1);
-    let toolchain_source = shared_blaze_home.is_none().then(|| {
+    let seed_blaze_home = args
+        .seed_home
+        .as_deref()
+        .map(resolve_seed_blaze_home)
+        .transpose()
+        .unwrap_or_else(|e| fail(SCRIPT, &e));
+    let seed_has_toolchain = seed_blaze_home
+        .as_ref()
+        .is_some_and(|dir| dir.join(blaze_paths::home::names::TOOLCHAIN).is_dir());
+    let toolchain_source = (shared_blaze_home.is_none() && !seed_has_toolchain).then(|| {
         prepare_shared_toolchain_source(&args.blaze, &host, &root)
             .unwrap_or_else(|e| fail(SCRIPT, &e))
     });
@@ -5645,6 +5838,14 @@ fn run_corpus(mut args: Args) {
         write_stderr(&format!("{SCRIPT}: mirror {} {stats:?}\n", dir.display()));
     }
     if args.harness.uses_dag_pipeline(&root) {
+        if let Some(seed_dir) = &seed_blaze_home {
+            let linked = seed_shard_from_home(seed_dir, &isolated_home)
+                .unwrap_or_else(|e| fail(SCRIPT, &e));
+            write_stderr(&format!(
+                "{SCRIPT}: seeded isolated store from {} ({linked} hardlinked files)\n",
+                seed_dir.display()
+            ));
+        }
         if let Some(source) = &toolchain_source {
             seed_tmpfs_blaze_home(source, &isolated_home).unwrap_or_else(|e| fail(SCRIPT, &e));
         }
@@ -5721,9 +5922,17 @@ fn run_corpus(mut args: Args) {
     } else {
         args.store_shards.min(worker_count)
     };
+    let mut seeded_per_shard = 0usize;
     let shard_envs: Vec<_> = (0..shard_count)
         .map(|shard_idx| {
             let shard_home = shard_home_path(&root, shard_idx, shard_count);
+            if let Some(seed_dir) = &seed_blaze_home {
+                let linked = seed_shard_from_home(seed_dir, &shard_home)
+                    .unwrap_or_else(|e| fail(SCRIPT, &e));
+                if shard_idx == 0 {
+                    seeded_per_shard = linked;
+                }
+            }
             if let Some(source) = &toolchain_source {
                 seed_tmpfs_blaze_home(source, &shard_home).unwrap_or_else(|e| fail(SCRIPT, &e));
             }
@@ -5735,6 +5944,12 @@ fn run_corpus(mut args: Args) {
             )
         })
         .collect();
+    if let Some(seed_dir) = &seed_blaze_home {
+        write_stderr(&format!(
+            "{SCRIPT}: seeded {shard_count} shard(s) from {} ({seeded_per_shard} hardlinked files per shard)\n",
+            seed_dir.display()
+        ));
+    }
     let shard_env_refs: Vec<_> = shard_envs.iter().map(Vec::as_slice).collect();
 
     write_stderr(&format!(
@@ -6058,10 +6273,17 @@ fn load_suite_specs(
 ) -> Result<Vec<CrateSpec>, String> {
     match args.suite {
         Some(Suite::Flagship) => {
-            return Ok(load_flagship_manifest(&args.flagship_manifest)?
+            let mut repos = load_flagship_manifest(&args.flagship_manifest)?;
+            if let Some(range) = args.rank_range {
+                repos.truncate(args.limit.unwrap_or(usize::MAX));
+                repos = range.slice_vec(repos);
+                repos.retain(|repo| args.selects(&repo.name, &repo.tag));
+            } else {
+                repos.retain(|repo| args.selects(&repo.name, &repo.tag));
+                repos.truncate(args.limit.unwrap_or(usize::MAX));
+            }
+            return Ok(repos
                 .into_iter()
-                .filter(|repo| args.selects(&repo.name, &repo.tag))
-                .take(args.limit.unwrap_or(usize::MAX))
                 .map(|repo| CrateSpec {
                     name: repo.name.clone(),
                     version: repo.tag.clone(),
@@ -6076,7 +6298,7 @@ fn load_suite_specs(
     }
 
     let limit = args.effective_limit();
-    let discovery_limit = if args.only.is_empty() { limit } else { None };
+    let discovery_limit = if args.only.is_empty() || args.rank_range.is_some() { limit } else { None };
     if args.source == Source::Top && !args.only.is_empty() {
         let exact: Option<Vec<_>> = args
             .only
@@ -6131,8 +6353,14 @@ fn load_suite_specs(
             load_list_file(path, discovery_limit)
         }
     }?;
-    specs.retain(|spec| args.selects(&spec.name, &spec.version));
-    specs.truncate(limit.unwrap_or(usize::MAX));
+    if let Some(range) = args.rank_range {
+        specs.truncate(limit.unwrap_or(usize::MAX));
+        specs = range.slice_vec(specs);
+        specs.retain(|spec| args.selects(&spec.name, &spec.version));
+    } else {
+        specs.retain(|spec| args.selects(&spec.name, &spec.version));
+        specs.truncate(limit.unwrap_or(usize::MAX));
+    }
     Ok(specs)
 }
 
@@ -6609,6 +6837,95 @@ fn run_report_selftest_cases() {
             && parse_json_report_results(&rendered).is_ok_and(|rows| rows.as_slice() == current),
         "JSON report round-trips counts, clusters, baseline diff, and exact rows with warm timings",
     );
+
+    // 9. --rank-range sharding, --seed-home hardlink isolation, and merge-reports.
+    let rr1 = RankRange::parse("1..4").unwrap_or_else(|e| fail(SCRIPT, &e));
+    let rr2 = RankRange::parse("4..7").unwrap_or_else(|e| fail(SCRIPT, &e));
+    check(
+        RankRange::parse("0..10").is_err()
+            && RankRange::parse("5..5").is_err()
+            && rr1.slice_vec(vec![1, 2, 3, 4, 5, 6]) == vec![1, 2, 3]
+            && rr2.slice_vec(vec![1, 2, 3, 4, 5, 6]) == vec![4, 5, 6],
+        "RankRange validates bounds and partitions ranked lists cleanly",
+    );
+    let seed_tmp = TempDir::new("blaze-corpus-selftest-seed-")
+        .unwrap_or_else(|e| fail(SCRIPT, &format!("TempDir failed: {e}")));
+    let seed_dir = seed_tmp.path().join("selftest-seed");
+    let seed_nc = seed_dir.join("native-code-v1");
+    let seed_tc = seed_dir.join(blaze_paths::home::names::TOOLCHAIN);
+    check(
+        std::fs::create_dir_all(&seed_nc).is_ok()
+            && std::fs::create_dir_all(&seed_tc).is_ok()
+            && std::fs::write(seed_nc.join("std.bin"), b"seed-v1").is_ok()
+            && std::fs::write(seed_tc.join("manifest"), b"tc").is_ok(),
+        "seed home fixture created",
+    );
+    let sh0 = seed_tmp.path().join("selftest-shard-0");
+    let sh1 = seed_tmp.path().join("selftest-shard-1");
+    let linked0 = seed_shard_from_home(&seed_dir, &sh0).unwrap_or_else(|e| fail(SCRIPT, &e));
+    let linked1 = seed_shard_from_home(&seed_dir, &sh1).unwrap_or_else(|e| fail(SCRIPT, &e));
+    let sh0_std = sh0.join(blaze_paths::ROOT).join("native-code-v1").join("std.bin");
+    let sh0_tmp = sh0.join(blaze_paths::ROOT).join("native-code-v1").join("std.bin.tmp");
+    let sh1_std = sh1.join(blaze_paths::ROOT).join("native-code-v1").join("std.bin");
+    check(
+        linked0 == 2
+            && linked1 == 2
+            && std::fs::write(&sh0_tmp, b"replaced").is_ok()
+            && std::fs::rename(&sh0_tmp, &sh0_std).is_ok()
+            && std::fs::read(&sh0_std).ok().as_deref() == Some(b"replaced".as_slice())
+            && std::fs::read(seed_nc.join("std.bin")).ok().as_deref() == Some(b"seed-v1".as_slice())
+            && std::fs::read(&sh1_std).ok().as_deref() == Some(b"seed-v1".as_slice()),
+        "--seed-home hardlinks shelves with full per-shard atomic-rename write isolation",
+    );
+    let mr_a = seed_tmp.path().join("merge-a.json");
+    let mr_b = seed_tmp.path().join("merge-b.json");
+    let mr_row_ok = CrateResult {
+        name: "serde".to_owned(),
+        version: "1.0.219".to_owned(),
+        status: Status::Ok,
+        exit_code: 0,
+        wall_ms: 150,
+        warm_ms: None,
+        rss_bytes: 12_000_000,
+        first_error: String::new(),
+        signature: "ok".to_owned(),
+    };
+    let mr_row_err = CrateResult {
+        name: "tokio".to_owned(),
+        version: "1.44.0".to_owned(),
+        status: Status::CompileErr,
+        exit_code: 1,
+        wall_ms: 420,
+        warm_ms: None,
+        rss_bytes: 40_000_000,
+        first_error: "error[E0277]: missing trait".to_owned(),
+        signature: "error[E0277]: missing trait".to_owned(),
+    };
+    let merge_args_def = Args::default();
+    let mr_meta_a = ReportMeta { total_target: 1, total_wall_ms: 200, ..meta.clone() };
+    let mr_meta_b = ReportMeta { total_target: 1, total_wall_ms: 350, ..meta.clone() };
+    check(
+        std::fs::write(
+            &mr_a,
+            render_json_report(&[mr_row_ok.clone()], &mr_meta_a, &merge_args_def, None),
+        )
+        .is_ok()
+            && std::fs::write(
+                &mr_b,
+                render_json_report(&[mr_row_err.clone()], &mr_meta_b, &merge_args_def, None),
+            )
+            .is_ok(),
+        "shard JSON reports written for merge-reports selftest",
+    );
+    let (merged_rows, merged_meta) =
+        merge_report_files(&[mr_a.clone(), mr_b]).unwrap_or_else(|e| fail(SCRIPT, &e));
+    check(
+        merged_rows == vec![mr_row_ok, mr_row_err]
+            && merged_meta.total_target == 2
+            && merged_meta.total_wall_ms == 350
+            && merge_report_files(&[mr_a.clone(), mr_a]).is_err(),
+        "merge-reports combines disjoint shards and refuses duplicate crates",
+    );
 }
 
 fn selftest() {
@@ -6616,10 +6933,234 @@ fn selftest() {
     write_stdout(&format!("{SCRIPT} selftest: ok\n"));
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct MergeReportsArgs {
+    inputs: Vec<PathBuf>,
+    report: Option<PathBuf>,
+    json_report: Option<PathBuf>,
+    checkpoint: Option<PathBuf>,
+    baseline: Option<PathBuf>,
+}
+
+fn parse_merge_reports_flags(argv: &[String]) -> Result<MergeReportsArgs, String> {
+    let mut out = MergeReportsArgs::default();
+    let mut i = 0usize;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        let next_val = |idx: &mut usize, name: &str| -> Result<String, String> {
+            *idx += 1;
+            argv.get(*idx).cloned().ok_or_else(|| format!("missing value for {name}"))
+        };
+        match arg {
+            "--report" => out.report = Some(input_path(next_val(&mut i, arg)?, arg)?),
+            "--json-report" => out.json_report = Some(input_path(next_val(&mut i, arg)?, arg)?),
+            "--checkpoint" => out.checkpoint = Some(input_path(next_val(&mut i, arg)?, arg)?),
+            "--baseline" => out.baseline = Some(input_path(next_val(&mut i, arg)?, arg)?),
+            other if other.starts_with('-') => {
+                return Err(format!("unknown merge-reports flag {other:?}"));
+            }
+            path => out.inputs.push(input_path(path.to_owned(), "input")?),
+        }
+        i += 1;
+    }
+    if out.inputs.is_empty() {
+        return Err("merge-reports requires at least one JSON report or JSONL checkpoint path".to_owned());
+    }
+    Ok(out)
+}
+
+fn load_shard_report_or_jsonl(path: &Path) -> Result<(Vec<CrateResult>, Option<ReportMeta>), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok((Vec::new(), None));
+    }
+    if let Ok(Value::Map(ref map)) = json::parse(trimmed)
+        && map.get("schema_version").and_then(Value::as_u64) == Some(1)
+        && map.contains_key("results")
+    {
+        let rows = parse_json_report_results(trimmed)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let meta = ReportMeta {
+            blaze_version: map
+                .get("blaze_version")
+                .and_then(Value::as_str)
+                .unwrap_or("merged")
+                .to_owned(),
+            source: map
+                .get("source")
+                .and_then(Value::as_str)
+                .and_then(Source::parse)
+                .unwrap_or(Source::Top),
+            kind: map
+                .get("kind")
+                .and_then(Value::as_str)
+                .and_then(Kind::parse)
+                .unwrap_or(Kind::Check),
+            mode: map
+                .get("mode")
+                .and_then(Value::as_str)
+                .and_then(Mode::parse)
+                .unwrap_or(Mode::Auto),
+            jobs: map
+                .get("jobs")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(DEFAULT_JOBS),
+            blaze_workers: map
+                .get("blaze_workers")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(DEFAULT_BLAZE_WORKERS),
+            store_shards: map
+                .get("store_shards")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(DEFAULT_STORE_SHARDS),
+            timeout_secs: map
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_TIMEOUT_SECS),
+            total_target: map
+                .get("total_target")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(rows.len()),
+            resumed_count: map
+                .get("resumed_count")
+                .and_then(Value::as_u64)
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(0),
+            total_wall_ms: map
+                .get("wall_ms")
+                .and_then(Value::as_map)
+                .and_then(|w| w.get("total"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            peak_tmpfs_bytes: map
+                .get("peak_tmpfs_bytes")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            gc_runs: map
+                .get("gc_runs")
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0),
+            halted_reason: map
+                .get("halted_reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        };
+        return Ok((rows, Some(meta)));
+    }
+    let mut rows = Vec::new();
+    for (idx, raw) in text.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let val = json::parse(line)
+            .map_err(|e| format!("{}:{}: invalid JSONL: {e}", path.display(), idx + 1))?;
+        let row = CrateResult::from_json_value(&val)
+            .map_err(|e| format!("{}:{}: {e}", path.display(), idx + 1))?;
+        rows.push(row);
+    }
+    Ok((rows, None))
+}
+
+fn merge_report_files(inputs: &[PathBuf]) -> Result<(Vec<CrateResult>, ReportMeta), String> {
+    let mut merged = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut meta: Option<ReportMeta> = None;
+    for path in inputs {
+        let (rows, shard_meta) = load_shard_report_or_jsonl(path)?;
+        for row in rows {
+            if !seen.insert((row.name.clone(), row.version.clone())) {
+                return Err(format!(
+                    "{}: duplicate crate {}@{} across merged shard reports (rank ranges must be disjoint)",
+                    path.display(),
+                    row.name,
+                    row.version
+                ));
+            }
+            merged.push(row);
+        }
+        if let Some(sm) = shard_meta {
+            match &mut meta {
+                None => meta = Some(sm),
+                Some(acc) => {
+                    acc.total_target = acc.total_target.saturating_add(sm.total_target);
+                    acc.resumed_count = acc.resumed_count.saturating_add(sm.resumed_count);
+                    acc.total_wall_ms = acc.total_wall_ms.max(sm.total_wall_ms);
+                    acc.peak_tmpfs_bytes = acc.peak_tmpfs_bytes.max(sm.peak_tmpfs_bytes);
+                    acc.gc_runs = acc.gc_runs.saturating_add(sm.gc_runs);
+                    if acc.halted_reason.is_none() {
+                        acc.halted_reason = sm.halted_reason;
+                    }
+                }
+            }
+        }
+    }
+    let final_meta = meta.unwrap_or_else(|| ReportMeta {
+        blaze_version: "merged".to_owned(),
+        source: Source::Top,
+        kind: Kind::Check,
+        mode: Mode::Auto,
+        jobs: DEFAULT_JOBS,
+        blaze_workers: DEFAULT_BLAZE_WORKERS,
+        store_shards: DEFAULT_STORE_SHARDS,
+        timeout_secs: DEFAULT_TIMEOUT_SECS,
+        total_target: merged.len(),
+        resumed_count: 0,
+        total_wall_ms: 0,
+        peak_tmpfs_bytes: 0,
+        gc_runs: 0,
+        halted_reason: None,
+    });
+    Ok((merged, final_meta))
+}
+
+fn run_merge_reports(merge_args: &MergeReportsArgs) {
+    let (merged, meta) =
+        merge_report_files(&merge_args.inputs).unwrap_or_else(|e| fail(SCRIPT, &e));
+    let baseline = merge_args.baseline.as_deref().map(|path| {
+        let text = std::fs::read_to_string(path)
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("read baseline {}: {e}", path.display())));
+        parse_json_report_results(&text)
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("parse baseline {}: {e}", path.display())))
+    });
+    let diff = baseline.as_deref().map(|previous| diff_reports(previous, &merged));
+    let render_args = Args { source: meta.source, kind: meta.kind, mode: meta.mode, ..Args::default() };
+    let report_md = render_pareto_report(&merged, &meta, &render_args, diff.as_ref());
+    if let Some(report_path) = &merge_args.report {
+        write_report(report_path, &report_md);
+    }
+    if let Some(report_path) = &merge_args.json_report {
+        write_report(
+            report_path,
+            &render_json_report(&merged, &meta, &render_args, diff.as_ref()),
+        );
+    }
+    if let Some(ckpt_path) = &merge_args.checkpoint {
+        let mut jsonl = String::new();
+        for row in &merged {
+            jsonl.push_str(&row.to_json_line());
+            jsonl.push('\n');
+        }
+        write_report(ckpt_path, &jsonl);
+    }
+    write_stdout(&report_md);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.as_slice() {
         [one] if one == "selftest" => selftest(),
+        [first, rest @ ..] if first == "merge-reports" => match parse_merge_reports_flags(rest) {
+            Ok(parsed) => run_merge_reports(&parsed),
+            Err(msg) => fail(SCRIPT, &msg),
+        },
         [one] if one == "-h" || one == "--help" => {
             write_stdout(DOC);
             exit(0)
@@ -6633,7 +7174,9 @@ fn main() {
             Err(msg) => fail(SCRIPT, &msg),
         },
         _ => {
-            write_stderr(&format!("usage: {SCRIPT} '<json>' | --source ... | selftest\n\n{DOC}"));
+            write_stderr(&format!(
+                "usage: {SCRIPT} '<json>' | --source ... | merge-reports ... | selftest\n\n{DOC}"
+            ));
             exit(1)
         }
     }
