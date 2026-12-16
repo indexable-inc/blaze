@@ -2,7 +2,7 @@
   "crate": "blaze-std",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3893,
+  "last_pr": 4004,
   "fixed": [
     {
       "pr": 3877,
@@ -68,6 +68,7 @@
       ]
     },
     {
+      "pr": 4004,
       "lane": "H133",
       "severity": "P0",
       "summary": "Harden bstd::gpu unified-slice lifetime bounds, drop-before-release ordering, Pod typed views, and scoped/RAII borrow guards",

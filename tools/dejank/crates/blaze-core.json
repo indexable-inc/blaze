@@ -2,7 +2,7 @@
   "crate": "blaze-core",
   "status": "clean",
   "wave": 3,
-  "last_pr": 3893,
+  "last_pr": 4004,
   "fixed": [
     {
       "pr": 3877,
@@ -80,6 +80,7 @@
       ]
     },
     {
+      "pr": 4004,
       "lane": "H133",
       "severity": "P0",
       "summary": "Close interrupt.rs trap re-exports, macOS signal-handler errno preservation, wake-FD lifetime/generation pinning, and temp.rs exclusive random creation",
