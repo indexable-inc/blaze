@@ -174,27 +174,10 @@ impl Unfollowed {
     }
 }
 
-/// Which part of a written visibility names no ancestor of its module.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum BadVis {
-    /// `pub(super)` or `super` in `pub(in ..)` above the root.
-    AboveRoot,
-    /// `pub(path)` without `in`.
-    WithoutIn,
-    /// `pub(in path)` starting with neither `crate`, `self` nor `super`.
-    Start,
-    /// The segment at this index is not the next module down toward the item: on a `use` or
-    /// `extern crate`, whose `pub(in path)` the core does not read through names (vis.rs).
-    Segment(usize),
-}
-
 /// Why the core stopped, naming the thing.
 #[derive(Clone, Debug)]
 pub enum CellError {
     Facts { module: ItemKey, error: SurfaceError },
-    /// A `use` or `extern crate` whose `pub(in path)` leaves the module chain (vis.rs): refused
-    /// by name. A visibility naming no ancestor is its item's scope error, never this.
-    BadVisibility { module: ItemKey, why: BadVis },
     /// A cycle's least fixed point did not settle within its bound.
     NoFixpoint { module: ItemKey, cells: usize },
     /// The driver was asked to expand the call and the facts still have no expansion of it.
@@ -227,7 +210,6 @@ impl fmt::Display for CellError {
                 write!(f, "call {call:?}: marked textual-transparent, but its expansion violated transparency ({why})")
             }
             CellError::Facts { module, error } => write!(f, "module {module:?}: reading its facts: {error}"),
-            CellError::BadVisibility { module, why } => write!(f, "module {module:?}: a visibility that names no ancestor: {why:?}"),
             CellError::NoFixpoint { module, cells } => {
                 write!(f, "module {module:?}: a glob cycle of {cells} cells has no fixed point within its bound")
             }
@@ -586,8 +568,10 @@ struct Module<'a, N> {
     parent: Option<ModId>,
     /// Inherited while the module chain is built, before any import reads an outer scope.
     no_implicit_prelude: bool,
-    /// Itself, then its ancestors up to the root.
-    chain: GuardedVec<'a, ItemKey>,
+    /// Root depth is one. Equal-length jumps coalesce as children are added.
+    depth: usize,
+    jump: Option<ModId>,
+    normal: ModId,
     explicit: ABTreeMap<'a, (Namespace, N), Entry>,
     /// The named imports binding each name, by index.
     named: ABTreeMap<'a, N, GuardedVec<'a, ItemId>>,
@@ -989,8 +973,6 @@ pub(crate) struct Cells<'a, N> {
     pub(crate) bad_extern: GuardedVec<'a, (ItemKey, N)>,
     /// Visibilities naming no ancestor wherever names resolve: each its item's error (vis.rs).
     bad_vis: GuardedVec<'a, vis::BadVisAt<'a, N>>,
-    /// Explicit entries whose `pub(in path)` is read through the cells, by entry (vis.rs).
-    vis_paths: ABTreeMap<'a, (ModId, Namespace, N), vis::VisPath<'a, N>>,
     /// R8's errors: a macro-written root `extern crate .. as n;` whose `n` a dependency holds,
     /// each with the fragment (an expansion at the root) it is written in.
     pub(crate) r8: GuardedVec<'a, (FragId, EarlyAmbiguity<N>)>,
@@ -1489,7 +1471,6 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             used_externs: GuardedVec::new_in(alloc),
             bad_extern: GuardedVec::new_in(alloc),
             bad_vis: GuardedVec::new_in(alloc),
-            vis_paths: ABTreeMap::new_in(alloc),
             r8: GuardedVec::new_in(alloc),
             unread: GuardedVec::new_in(alloc),
             extern_watches: ABTreeMap::new_in(alloc),
@@ -1622,7 +1603,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 name: None,
                 parent: None,
                 no_implicit_prelude: false,
-                chain: GuardedVec::new_in(alloc),
+                depth: if unread.contains(&k) { 1 } else { 0 },
+                jump: None,
+                normal: id,
                 explicit: ABTreeMap::new_in(alloc),
                 named: ABTreeMap::new_in(alloc),
                 globs_pending: 0,
@@ -1656,20 +1639,27 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 self.modules[m as usize].name = info.name;
             }
         }
-        for &k in unread.iter() {
-            let m = self.by_key[&k];
-            self.modules[m as usize].chain.push(k);
-        }
-        // Chains only after every parent is set: modules are numbered in key order, not tree order.
+        // Module ids are in key order. Finish each pending parent path once, from
+        // the nearest finished ancestor down, without copying any chain.
+        let mut path = GuardedVec::new_in(alloc);
         for &m in made.iter() {
             let mut at = Some(m);
             while let Some(a) = at {
-                let k = self.modules[a as usize].key;
-                if self.modules[a as usize].no_implicit_prelude {
-                    self.modules[m as usize].no_implicit_prelude = true;
+                let md = &self.modules[a as usize];
+                if md.depth != 0 {
+                    break;
                 }
-                self.modules[m as usize].chain.push(k);
-                at = self.modules[a as usize].parent;
+                if path.len() == made.len() {
+                    return Err(CellError::Facts {
+                        module: md.key,
+                        error: SurfaceError::NotBuilt(blaze_surface::NotBuilt { method: "cyclic module ancestry", item: md.key }),
+                    });
+                }
+                path.push(a);
+                at = md.parent;
+            }
+            while let Some(child) = path.pop() {
+                self.finish_ancestry(child);
             }
         }
         self.stats.modules += made.len() as u64;
@@ -1683,10 +1673,6 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     fn make_recorded_child(&mut self, parent: ModId, key: ItemKey, name: N) -> ModId {
         let alloc = self.alloc;
         let id = self.modules.len() as ModId;
-        let mut chain: GuardedVec<'a, ItemKey> = GuardedVec::with_capacity_in(self.modules[parent as usize].chain.len() + 1, alloc);
-        chain.push(key);
-        chain.extend(self.modules[parent as usize].chain.iter().copied());
-        let no_implicit_prelude = self.modules[parent as usize].no_implicit_prelude;
         self.by_key.insert(key, id);
         self.modules.push(Module {
             key,
@@ -1694,8 +1680,10 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             origin: ModuleOrigin::Named,
             name: Some(name),
             parent: Some(parent),
-            no_implicit_prelude,
-            chain,
+            no_implicit_prelude: false,
+            depth: 0,
+            jump: None,
+            normal: id,
             explicit: ABTreeMap::new_in(alloc),
             named: ABTreeMap::new_in(alloc),
             globs_pending: 0,
@@ -1715,6 +1703,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             answered: Answered::Pending,
             lines: None,
         });
+        self.finish_ancestry(id);
         self.stats.modules += 1;
         id
     }
@@ -2033,9 +2022,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             slots.push((c.pos, Slot::Mod(child, c.macro_use)));
         }
         for (k, ec) in d.extern_crates.iter().enumerate() {
-            let vis = self.import_vis(m, &ec.vis, vis::VisAt { module: m, frag: fid, ord: (vis::ORD_EXTERN_CRATE, k as u32) })?;
+            let at = vis::VisAt { module: m, frag: fid, ord: (vis::ORD_EXTERN_CRATE, k as u32) };
             let macro_use = ec.macro_use.as_ref().map(|names| names.as_slice());
-            self.extern_crate(m, ec.target, ec.rename, vis, macro_use, ec.pos, fid, up)?;
+            self.extern_crate(ec.target, ec.rename, &ec.vis, macro_use, ec.pos, at, up)?;
         }
         if m == self.root && up.is_none() {
             // Pair root-text `#[macro_use] extern crate` declarations (from the tail so any
@@ -2194,7 +2183,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             guess_prev_live: GuardedVec::new_in(self.alloc),
         });
         for (k, u) in d.uses.iter().enumerate() {
-            let vis = self.import_vis(m, &u.vis, vis::VisAt { module: m, frag: fid, ord: (vis::ORD_USE, k as u32) })?;
+            let at = vis::VisAt { module: m, frag: fid, ord: (vis::ORD_USE, k as u32) };
+            let id = self.items.len() as ItemId;
+            let vis = self.written_vis(at, &u.vis);
             let (glob, binds) = match u.leaf {
                 UseForm::Glob => (true, None),
                 UseForm::Named { rename, .. } => {
@@ -2216,7 +2207,6 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             // they are read: the glob edges are ordered by it.
             let index = self.modules[m as usize].uses;
             self.modules[m as usize].uses += 1;
-            let id = self.items.len() as ItemId;
             self.item_queue.insert(id);
             self.items.push(Item {
                 module: m,
@@ -2295,15 +2285,15 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 
     fn extern_crate(
         &mut self,
-        m: ModId,
         target: ExternTarget<N>,
         rename: Rename<N>,
-        vis: Visibility,
+        restriction: &crate::WrittenVis<crate::Path<N>>,
         macro_use: blaze_surface::MacroUse<&[N]>,
         pos: u32,
-        fid: FragId,
+        at: vis::VisAt,
         up: Option<(FragId, u32)>,
     ) -> Result<(), CellError> {
+        let (m, fid) = (at.module, at.frag);
         let expanded = up.is_some();
         let (root, written) = match target {
             ExternTarget::Dep(name) => (self.dep_roots.binary_search_by(|d| d.0.cmp(&name)).ok().map(|k| self.dep_roots[k].1), Some(name)),
@@ -2314,6 +2304,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             Rename::To(name) => Some(name),
             Rename::Underscore => None,
         };
+        let vis = self.written_vis(at, restriction);
         let Some(root) = root else {
             if let Some(name) = written {
                 self.bad_extern.push((self.modules[m as usize].key, name));
@@ -2553,12 +2544,48 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     // -----------------------------------------------------------------------------------------
     // Visibility (R4).
 
-    // A written visibility's walk, its errors and `pub(in path)` through an import: vis.rs.
+    // A written visibility's walk and its errors: vis.rs.
 
     /// Whether `m` is a block's module ([`ModuleOrigin::AnonBlock`]): an anonymous
     /// scope, passed over by a written `self` and `super`.
     fn anonymous(&self, m: ModId) -> bool {
         self.modules[m as usize].origin.is_block()
+    }
+
+    /// Extend the parent's index in constant space. A jump spans 2^k - 1
+    /// levels. Merge the two preceding equal jumps plus the parent edge.
+    fn finish_ancestry(&mut self, m: ModId) {
+        let Some(p) = self.modules[m as usize].parent else {
+            self.modules[m as usize].depth = 1;
+            return;
+        };
+        let parent = &self.modules[p as usize];
+        let jump = parent.jump.and_then(|j| {
+            let mid = &self.modules[j as usize];
+            let to = mid.jump?;
+            (parent.depth - mid.depth == mid.depth - self.modules[to as usize].depth).then_some(to)
+        });
+        let depth = parent.depth + 1;
+        let normal = if self.anonymous(m) { parent.normal } else { m };
+        let inherited = parent.no_implicit_prelude;
+        let md = &mut self.modules[m as usize];
+        md.depth = depth;
+        md.jump = Some(jump.unwrap_or(p));
+        md.normal = normal;
+        md.no_implicit_prelude |= inherited;
+    }
+
+    fn ancestor_at(&self, mut m: ModId, depth: usize) -> Option<ModId> {
+        while self.modules[m as usize].depth > depth {
+            let md = &self.modules[m as usize];
+            let jump = md.jump?;
+            m = if self.modules[jump as usize].depth >= depth { jump } else { md.parent? };
+        }
+        (self.modules[m as usize].depth == depth).then_some(m)
+    }
+
+    fn is_ancestor(&self, at: ModId, m: ModId) -> bool {
+        self.ancestor_at(m, self.modules[at as usize].depth) == Some(at)
     }
 
     /// The module a written `self` names from `m`: `m`, or for a block's module the nearest
@@ -2567,12 +2594,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     /// loaded first, so its parent is always held and the walk ends at a module that is no
     /// block's.
     fn normal(&self, m: ModId) -> ModId {
-        let mut at = m;
-        while self.anonymous(at) {
-            let Some(p) = self.modules[at as usize].parent else { break };
-            at = p;
-        }
-        at
+        self.modules[m as usize].normal
     }
 
     /// The module `super` written `n` times names from `m` (`n == 0`: `self`): [`Cells::normal`]
@@ -2606,7 +2628,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         match v {
             Visibility::Public => true,
             Visibility::Crate(k) => k == self.krate,
-            Visibility::Restricted(a) => self.modules[from as usize].chain.contains(&a),
+            Visibility::Restricted(a) => self.by_key.get(&a).is_some_and(|&at| self.is_ancestor(at, from)),
         }
     }
 
@@ -2615,13 +2637,10 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         match v {
             Visibility::Public => 0,
             Visibility::Crate(_) => 1,
-            Visibility::Restricted(a) => {
-                let chain = &self.modules[from as usize].chain;
-                match chain.iter().position(|&k| k == a) {
-                    Some(i) => 2 + chain.len() - i,
-                    None => usize::MAX,
-                }
-            }
+            Visibility::Restricted(a) => match self.by_key.get(&a) {
+                Some(&at) if self.is_ancestor(at, from) => 2 + self.modules[at as usize].depth,
+                Some(_) | None => usize::MAX,
+            },
         }
     }
 
@@ -2731,15 +2750,15 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let id = self.modules.len() as ModId;
         let alloc = self.alloc;
         self.by_key.insert(key, id);
-        let mut chain = GuardedVec::new_in(alloc);
-        chain.push(key);
         self.modules.push(Module {
             key,
             origin: ModuleOrigin::Named,
             name: None,
             parent: None,
             no_implicit_prelude: false,
-            chain,
+            depth: 1,
+            jump: None,
+            normal: id,
             explicit: ABTreeMap::new_in(alloc),
             named: ABTreeMap::new_in(alloc),
             globs_pending: 0,
@@ -2945,16 +2964,10 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 
     /// The half of `m`'s `Full` cell of `name` its own text decides: an item or `mod` it
     /// declares, else what its named imports of the name bind; `None` when neither binds it (the
-    /// cell is then its `Globs` layer). A function of the module alone and the cells a
-    /// `pub(in path)` reads: the binding cell a group record defines (groups.rs).
+    /// cell is then its `Globs` layer). This is the binding cell a group record defines (groups.rs).
     pub(super) fn own_value(&mut self, m: ModId, ns: Namespace, name: N, guess: Option<&Guess<'a>>) -> Step<Option<Value>> {
                 if let Some(&(def, vis, ..)) = self.modules[m as usize].explicit.get(&(ns, name)) {
-                    // A `pub(in path)` read through the cells waits on them (vis.rs).
-                    return match self.entry_vis(m, ns, name, vis, guess) {
-                        Step::Done(Some(vis)) => Step::Done(Some(Value::Found(def, vis))),
-                        Step::Done(None) => Step::Done(Some(Value::Outside)),
-                        Step::Wait(on) => Step::Wait(on),
-                    };
+                    return Step::Done(Some(Value::Found(def, vis)));
                 }
                 let mut found = None;
                 let mut outside = false;
@@ -3605,12 +3618,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         }
         if let Some(&(def, vis, ..)) = self.modules[m as usize].explicit.get(&(ns, name)) {
             let from = self.written.get(&(m, ns, name)).map_or(From::Own, |&f| From::Wrote(f));
-            let value = match self.entry_vis(m, ns, name, vis, guess) {
-                Step::Done(Some(vis)) => Value::Found(def, vis),
-                Step::Done(None) => Value::Outside,
-                Step::Wait(on) => return Step::Wait(on),
-            };
-            return Step::Done((value, from));
+            return Step::Done((Value::Found(def, vis), from));
         }
         let (mut found, mut outside) = (None, false);
         let named_count = self.modules[m as usize].named.get(&name).map_or(0, |v| v.len());
@@ -4597,7 +4605,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     // sequence before this `mod` line read from its record, up to the first
                     // parent whose text is read here (or the root). The chain bounds it.
                     let mut at = module;
-                    for _ in 0..self.modules[module as usize].chain.len() {
+                    for _ in 0..self.modules[module as usize].depth {
                         let Some(p) = self.modules[at as usize].parent else { break };
                         self.fill_pending(p);
                         // A body solve's outermost block (body.rs): out of the body, the scope is
@@ -4748,7 +4756,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         let mut at = p;
         let mut child: Option<ItemKey> = None;
         // The tree bounds the walk (rule 18): one step per module of `p`'s chain.
-        for _ in 0..=self.modules[p as usize].chain.len() {
+        for _ in 0..=self.modules[p as usize].depth {
             self.fill_pending(at);
             let key = self.modules[at as usize].key;
             let Some(r) = self.recorded_textual.get(&at) else { return Err(key) };
@@ -5160,10 +5168,6 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                             if self.cells[g as usize].value.is_none() {
                                 out.push(Node::Cell(g));
                             }
-                        }
-                        // An explicit entry's `pub(in path)` read through the cells (vis.rs).
-                        if let Some(on) = self.vis_wait(m, ns, name) {
-                            out.push(on);
                         }
                     }
                     Layer::Globs => {

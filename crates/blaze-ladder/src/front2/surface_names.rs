@@ -16,7 +16,7 @@ use blaze_id::ItemKey;
 use blaze_ids::ContentId;
 use blaze_own::Alloc;
 use blaze_scope::macro_effect::EffectNames;
-use blaze_scope::names::Written;
+use blaze_scope::names::{PathError, Why, Written};
 use blaze_scope::surface::{BodyAt, BodyNames, FileSurface, Plant, file_surface, surface_key};
 use blaze_scope::task::MacroSrc;
 use blaze_surface::{Namespace, PathKind};
@@ -72,6 +72,40 @@ impl<'n, S: NamesSource<'n>> EffectNames<'n> for SurfaceNames<'n, '_, S> {
 }
 
 impl<'n, S: NamesSource<'n>> BodyNames<'n> for SurfaceNames<'n, '_, S> {
+    fn body_cut(&self, body: BodyAt, text: &'n str, alloc: Alloc<'_>) -> Option<u32> {
+        use blaze_zir::body_paths::item_name;
+        use blaze_zir::nested::NestedKind;
+
+        // BodyAt predates held bodies and carries only a module and a range.
+        // Validate the declaration's position and text too: a member can have
+        // the same name as a free item. member_owner requires a key, and
+        // each_item would scan the crate per body. Leave members unplaced.
+        let values = [NestedKind::Fn, NestedKind::Const, NestedKind::Static];
+        let types = [NestedKind::TypeAlias, NestedKind::Struct, NestedKind::Enum, NestedKind::Union, NestedKind::Trait];
+        let (ns, name) = match values.iter().find_map(|&kind| item_name(text, kind, alloc)) {
+            Some(name) => (Namespace::Values, name),
+            None => (Namespace::Types, types.iter().find_map(|&kind| item_name(text, kind, alloc))?),
+        };
+        let segments = [blaze_scope::task::unraw(name)];
+        let written = Written { kind: PathKind::SelfMod, segments: &segments };
+        let Ok(found) = self.names.walk(body.module, ns, written) else { return None };
+        let key = found.whole(1)?.key;
+        let (blaze_scope::resolve::At::File(_), start) = self.names.item_start(key)? else { return None };
+        let item = self.names.text_of(key)?;
+        if item.module != body.module || start != body.range.start || item.text.trim() != text.trim() {
+            return None;
+        }
+        self.names.body_cut(body.module, key)
+    }
+
+    fn macro_in_body(&self, module: ItemKey, cut: Option<u32>, kind: PathKind, segments: &[&'n str]) -> Result<Option<ItemKey>, PathError> {
+        match self.names.body_macro_at(module, cut, Written { kind, segments }) {
+            Ok(at) => Ok(Some(self.keep(at))),
+            Err(error) if error.why == Why::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     fn macro_in(&self, module: ItemKey, kind: PathKind, segments: &[&'n str]) -> Option<ItemKey> {
         self.names.macro_at(module, Written { kind, segments }).ok().map(|at| self.keep(at))
     }
@@ -141,11 +175,15 @@ macro_rules! emits_impl { () => { $crate::writes!() } }
 macro_rules! plain { () => { 0 } }
 ";
 
-    /// The user crate: `format` renamed to `emits_impl` (D189's case), `fine` to `plain`.
+    /// The later textual definition of `fine` must not hide the import at `h`.
     const USER: &str = "use dep::emits_impl as format;
 use dep::plain as fine;
 pub fn g() { format!(); }
 pub fn h() { let _ = fine!(); }
+macro_rules! fine { () => { impl dep::Marker for u16 {} } }
+macro_rules! n { () => { 3 } }
+type A = [u8; n!()];
+pub fn later() { fine!(); }
 pub fn main() {}
 ";
 
@@ -215,8 +253,28 @@ pub fn main() {}
         let root = solved.root(0);
         // `g` and `h` are in the root module: their module is the root.
         let named = names::path(&solved, root, Namespace::Values, Written { kind: PathKind::Plain, segments: &["g"] }, alloc).unwrap_or_else(|e| panic!("`g`: {e}"));
-        assert!(named.whole(1).is_some(), "`g` is named in the user crate");
-        let bodies = [BodyAt { range: line_of(USER, "pub fn g"), module: root }, BodyAt { range: line_of(USER, "pub fn h"), module: root }];
+        let early = named.whole(1).expect("`g` is named in the user crate").key;
+        {
+            use crate::front2::scoped::ScopedBy;
+            use blaze_zir::body::by_name::{MacroNames, NoMacro, PathAt, Resolved};
+            use blaze_zir::body::expand::MacroLookupError;
+
+            // lower_at shares prepared definitions even for an anonymous
+            // constant with no library blocks. Only a known owner bounds n!
+            let prepared = blaze_scope::body_macros::Prepares::new_in(erased.bump());
+            let scoped = ScopedBy { names: &solved, module: root, prepared: Some(prepared), blocks: None };
+            let kind = blaze_expand::ProcKind::FnLike;
+            assert!(matches!(scoped.resolve("n", PathAt::default(), kind, alloc), Ok(Resolved::Prepared(_))));
+            assert!(matches!(
+                scoped.with_owner(early).resolve("n", PathAt::default(), kind, alloc),
+                Err(NoMacro::Names(MacroLookupError::NotFound(_)))
+            ));
+        }
+        let bodies = [
+            BodyAt { range: line_of(USER, "pub fn g"), module: root },
+            BodyAt { range: line_of(USER, "pub fn h"), module: root },
+            BodyAt { range: line_of(USER, "pub fn later"), module: root },
+        ];
 
         let (key, real) = surface_of(&solved, 0, USER, &bodies, Plant::None, alloc).unwrap_or_else(|e| panic!("{e}"));
         let g = real.rows.iter().find(|r| r.body == 0).map(|r| r.why);
@@ -225,6 +283,7 @@ pub fn main() {}
         println!("surface: reads {}", real.reads.len());
         assert!(matches!(g, Some(SurfaceWhy::Emits { .. })), "`format!` is `emits_impl!`: g is a surface body: {:?}", real.rows);
         assert!(!real.is_surface(1), "the twin: `fine!` is `plain!`, an expression: {:?}", real.rows);
+        assert!(real.is_surface(2), "the later call sees the textual `fine!`: {:?}", real.rows);
         assert!(!real.reads.is_empty(), "the record names what it read");
 
         let (again_key, again) = surface_of(&solved, 0, USER, &bodies, Plant::None, alloc).unwrap_or_else(|e| panic!("{e}"));

@@ -17,17 +17,28 @@ use blaze_surface::{
 use crate::facts::Name;
 use crate::task::Variant;
 
-/// A trait's binding in this scope, with its visibility.
+/// A direct type binding's effect on trait lookup. An anonymous import has no
+/// spelling to shadow, while even a private non-trait blocks a glob of its name.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct TraitEntry {
-    pub key: ItemKey,
-    pub vis: Visibility,
+pub enum TraitEntry<'w> {
+    Trait { name: Option<&'w str>, key: ItemKey, vis: Visibility },
+    Shadow(&'w str),
+}
+
+impl<'w> TraitEntry<'w> {
+    fn named(name: &'w str, binding: Binding) -> Self {
+        if binding.def.kind == DefKind::Trait {
+            Self::Trait { name: Some(name), key: binding.def.key, vis: binding.vis }
+        } else {
+            Self::Shadow(name)
+        }
+    }
 }
 
 /// A module's finished scope, as the walk reads it. `Copy`: a reference or a view.
 pub trait ScopeRead<'w, N>: Copy {
     /// The module's own binding of `name` in `ns`.
-    fn get(self, ns: Namespace, name: N) -> Option<Binding>;
+    fn get(self, ns: Namespace, name: N) -> Result<Option<Binding>, super::Why>;
     /// Its glob edges, for a lookup through them.
     fn globs(self) -> Globs<'w>;
     /// Its first refused macro call and why.
@@ -40,8 +51,8 @@ pub trait ScopeRead<'w, N>: Copy {
     fn textual_prefix(self, len: u32, name: N) -> Option<Option<(ItemKey, MacroShapes)>>;
     /// Whether it marks a place for a child module or body block.
     fn marked(self, child: ItemKey) -> bool;
-    /// Each trait it binds in the type namespace and each `use .. as _` import's trait.
-    fn each_trait(self, each: &mut dyn FnMut(TraitEntry));
+    /// Direct type bindings and anonymous trait imports, in scope order.
+    fn each_trait(self, each: &mut dyn FnMut(TraitEntry<'w>));
 }
 
 /// A crate's root record, as the walk reads it. `Copy`: a reference or a view.
@@ -71,8 +82,8 @@ pub fn variant_in<N: Name>(variants: &[Variant<N>], name: N) -> Option<VariantHi
 }
 
 impl<'w, N: Name> ScopeRead<'w, N> for &'w ScopeBuilder<N> {
-    fn get(self, ns: Namespace, name: N) -> Option<Binding> {
-        ScopeBuilder::get(self, ns, name).copied()
+    fn get(self, ns: Namespace, name: N) -> Result<Option<Binding>, super::Why> {
+        Ok(ScopeBuilder::get(self, ns, name).copied())
     }
 
     fn globs(self) -> Globs<'w> {
@@ -103,21 +114,21 @@ impl<'w, N: Name> ScopeRead<'w, N> for &'w ScopeBuilder<N> {
         Some(prefix.iter().rev().find(|d| d.name == name).map(|d| (d.def, d.shapes)))
     }
 
-    fn each_trait(self, each: &mut dyn FnMut(TraitEntry)) {
+    fn each_trait(self, each: &mut dyn FnMut(TraitEntry<'w>)) {
         for entry in self.bindings.iter() {
-            if entry.ns == Namespace::Types && entry.binding.def.kind == DefKind::Trait {
-                each(TraitEntry { key: entry.binding.def.key, vis: entry.binding.vis });
+            if entry.ns == Namespace::Types {
+                each(TraitEntry::named(entry.name.as_ref(), entry.binding));
             }
         }
         for anon in self.traits.iter() {
-            each(TraitEntry { key: anon.def.key, vis: anon.vis });
+            each(TraitEntry::Trait { name: None, key: anon.def.key, vis: anon.vis });
         }
     }
 }
 
 impl<'w, N: Name> ScopeRead<'w, N> for ScopeView<'w> {
-    fn get(self, ns: Namespace, name: N) -> Option<Binding> {
-        ScopeView::get(&self, ns, name.as_ref())
+    fn get(self, ns: Namespace, name: N) -> Result<Option<Binding>, super::Why> {
+        Ok(ScopeView::get(&self, ns, name.as_ref()))
     }
 
     fn globs(self) -> Globs<'w> {
@@ -144,14 +155,14 @@ impl<'w, N: Name> ScopeRead<'w, N> for ScopeView<'w> {
         Some(defs.take(len as usize).filter(|d| d.name == name.as_ref()).last().map(|d| (d.def, d.shapes)))
     }
 
-    fn each_trait(self, each: &mut dyn FnMut(TraitEntry)) {
+    fn each_trait(self, each: &mut dyn FnMut(TraitEntry<'w>)) {
         for entry in self.bindings() {
-            if entry.ns == Namespace::Types && entry.binding.def.kind == DefKind::Trait {
-                each(TraitEntry { key: entry.binding.def.key, vis: entry.binding.vis });
+            if entry.ns == Namespace::Types {
+                each(TraitEntry::named(entry.name, entry.binding));
             }
         }
         for anon in self.traits() {
-            each(TraitEntry { key: anon.def.key, vis: anon.vis });
+            each(TraitEntry::Trait { name: None, key: anon.def.key, vis: anon.vis });
         }
     }
 }

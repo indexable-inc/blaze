@@ -62,7 +62,7 @@ use crate::exported as alias;
     let pick = Written { kind: PathKind::Plain, segments: &["pick"] };
     let first = c.done[&c.root].scope.0.textual[0].def;
     assert_ne!(names.item_at(c.root, Namespace::Macros, pick, alloc).expect("last").def.key, first);
-    assert!(names.lookup(block, Namespace::Types, "First").is_some());
+    assert!(names.try_lookup(block, Namespace::Types, "First").expect("read block scope").is_some());
     assert_eq!(names.item_at(block, Namespace::Macros, pick, alloc).expect("live").def.key, first);
     let bump = super::SyncFrame::leaked();
     let bytes = encode(blaze_own::Arena::of(bump), c).expect("encode names");

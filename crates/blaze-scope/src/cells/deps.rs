@@ -58,7 +58,7 @@ pub(crate) struct BuiltDeps<'q, 'r, 'a> {
     /// Whether to record dependency reads for the crate's read list.
     pub(crate) asks: bool,
     /// The glob walk's scratch, kept across every name read here (taken out for one
-    /// [`crate::resolve::Built::lookup_in`] and put back): made once in `alloc`.
+    /// [`crate::resolve::Built::lookup_tracked_in`] and put back): made once in `alloc`.
     pub(crate) through: core::cell::Cell<Option<blaze_surface::ThroughScratch<'q>>>,
 }
 
@@ -90,18 +90,16 @@ impl<'a> DepNames<&'a str> for BuiltDeps<'_, '_, 'a> {
         // glob-walked or absent lookups so unrelated `pub use` edits in a dependency never widen
         // explicit imports to structural module reads).
         #[cfg(test)]
-        let noted = !forgets(found);
+        let noted = !found.is_ok_and(forgets);
         #[cfg(not(test))]
         let noted = true;
         if noted && self.asks {
-            match tracked {
-                crate::resolve::DepLookup::Direct(b) => self.built.ask(|| crate::asked::Question::direct_name(module, ns, name, b)),
-                crate::resolve::DepLookup::Walked(found) => self.built.ask(|| crate::asked::Question::lookup(module, ns, name, found, self.alloc)),
-            }
+            self.built.ask(|| tracked.question(module, ns, name));
         }
         match found {
-            None => DepAnswer::NotFound,
-            Some(b) => match b.state {
+            Err(_) => DepAnswer::Unknown,
+            Ok(None) => DepAnswer::NotFound,
+            Ok(Some(b)) => match b.state {
                 BindingState::Determined => DepAnswer::Found(b.def, b.vis),
                 BindingState::Ambiguous(_) => DepAnswer::Ambiguous(b.def, b.vis),
             },

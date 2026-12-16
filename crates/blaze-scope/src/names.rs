@@ -16,9 +16,9 @@
 
 use core::fmt;
 
-use blaze_hash::cap::Set;
+use blaze_hash::cap::Map;
 use blaze_id::{CrateItemKey, ItemKey};
-use blaze_own::{ABTreeSet, Alloc};
+use blaze_own::{Alloc, Heap4};
 use blaze_surface::{
     BindingState, Def, DefKind, Edition, Namespace, Node, Passed, PathKind, RefusedWhy, Sources, Through, ThroughScratch,
     Visibility, through_in,
@@ -415,8 +415,7 @@ pub fn traits_exported_for<'a, N: Name, W: World<N>>(
     with alloc = alloc { traits_from(world, target, caller, false) }
 }
 
-/// Temporary target-local view for blaze-ladder's record readers until its
-/// NamesSource and blaze-bootstrap's module_traits carry the caller.
+/// Temporary target-local view for blaze-bootstrap's module_traits.
 pub fn traits_exported<'a, N: Name, W: World<N>>(world: &W, module: ItemKey, alloc: Alloc<'a>) -> Result<GuardedVec<'a, ItemKey>, PathError> {
     traits_exported_for(world, module, module, alloc)
 }
@@ -425,8 +424,25 @@ fn require_scope<'w, N: Name, W: World<N>>(world: &'w W, origin: ItemKey, target
     world.scope(target).ok_or(PathError { module: origin, at: 0, why: Why::NotRead { module: target, layer } })
 }
 
-fn traits_from<'a, N: Name, W: World<N>>(
-    world: &W,
+/// Aligned parent chains share a suffix. Once equal, every remaining
+/// ancestor is equal too. A route can only lose ancestors as it grows.
+fn shared_cut(chain: &[ItemKey], importer: &[ItemKey], cut: usize) -> usize {
+    let n = (chain.len() - cut).min(importer.len());
+    let mut lo = 0;
+    let mut hi = n;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if chain[chain.len() - n + mid] == importer[importer.len() - n + mid] {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    chain.len() - n + lo
+}
+
+fn traits_from<'a, 'w, N: Name, W: World<N>>(
+    world: &'w W,
     target: ItemKey,
     caller: ItemKey,
     include_prelude: bool,
@@ -436,46 +452,167 @@ fn traits_from<'a, N: Name, W: World<N>>(
     let head = world.root_of(caller).ok_or(missing)?.head();
     let mut out: GuardedVec<'a, ItemKey> = GuardedVec::new_in(alloc);
     let prelude = if include_prelude && !world.no_implicit_prelude(caller) { head.prelude } else { None };
+    // Process narrower routes later. The buckets are indexed by the first
+    // caller ancestor shared by every importer. A hop can only increase it.
+    let mut positions = guard(Map::new(), alloc);
+    for (i, &key) in chain.iter().enumerate() {
+        positions.0.insert(key, i);
+    }
+    let admits = |cut: usize, vis: Visibility| match vis {
+        Visibility::Public => true,
+        Visibility::Crate(k) => cut < chain.len() && k == head.krate,
+        Visibility::Restricted(m) => positions.0.get(&m).is_some_and(|&i| i >= cut),
+    };
+    let mut buckets = GuardedVec::new_in(alloc);
+    buckets.resize(chain.len() + 1, None::<usize>);
+    let mut active = Heap4::new_in(alloc);
+    let mut pending: GuardedVec<'a, (ItemKey, Option<usize>)> = GuardedVec::new_in(alloc);
     // Finish local globs first so a missing scope also reached from the prelude reports Glob.
     for (start, via) in [(Some(target), Unheld::Glob), (prelude, Unheld::Prelude { builtin: None })] {
         let Some(start) = start else { continue };
-        let mut seen = guard(Set::<ItemKey>::new(), alloc);
-        let mut pending = ABTreeSet::new_in(alloc);
-        pending.insert((0usize, start));
-        // chain[cut..] contains exactly the ancestors shared by the caller and every
-        // importer along this route. A hop can only shrink it. Taking the smallest cut
-        // first therefore finds the widest route even through diamonds and cycles.
-        while let Some((cut, m)) = pending.pop_first() {
-            if !seen.0.insert(m) {
-                continue;
-            }
-            let layer = if m == start && via == Unheld::Glob { Unheld::Step } else { via };
-            let scope = require_scope::<N, W>(world, caller, m, layer)?;
-            let shared = &chain[cut..];
-            // An empty intersection crosses a crate boundary, even when the route
-            // returns to the caller's crate through a re-export.
-            let admits = |vis| vis == Visibility::Public || (!shared.is_empty() && visible(vis, shared, head.krate));
-            scope.each_trait(&mut |entry| {
-                if admits(entry.vis) {
-                    out.push(entry.key);
+        let layer = if via == Unheld::Glob { Unheld::Step } else { via };
+        let first: W::Scope<'w> = require_scope::<N, W>(world, caller, start, layer)?;
+        if first.globs().is_empty() {
+            first.each_trait(&mut |entry| {
+                if let TraitEntry::Trait { key, vis, .. } = entry {
+                    if admits(0, vis) {
+                        out.push(key);
+                    }
                 }
             });
-            let globs = scope.globs();
-            if globs.is_empty() {
-                continue;
-            }
-            let next_cut = if m == caller || shared.is_empty() {
-                cut
-            } else {
-                let importer = world.chain(m).ok_or(PathError { module: caller, at: 0, why: Why::NotRead { module: m, layer } })?;
-                let common = shared.iter().rev().zip(importer.iter().rev()).take_while(|(a, b)| a == b).count();
-                chain.len() - common
-            };
-            for edge in globs.iter() {
-                if edge.source.kind == DefKind::Module && admits(edge.vis) {
-                    pending.insert((next_cut, edge.source.key));
+            continue;
+        }
+        let mut bindings = guard(Map::<(ItemKey, &'w str), Option<(ItemKey, Visibility)>>::new(), alloc);
+        let mut blockers = guard(Map::<&'w str, Option<ItemKey>>::new(), alloc);
+        let mut named = GuardedVec::new_in(alloc);
+        // Walk once for all traits. Only spellings with a possible shadow need
+        // a separate reachability query. Stop at the first direct binding on
+        // each route, so a blocker on one arm cannot hide a diamond's other arm.
+        // Each module's edges and ancestry are read once. Cache the widest
+        // outgoing cut and only narrow it on a shadow-sensitive replay.
+        let mut routes = guard(Map::<ItemKey, (usize, usize, usize)>::new(), alloc);
+        let mut edges = GuardedVec::new_in(alloc);
+        let mut seen = guard(Map::<ItemKey, Option<&'w str>>::new(), alloc);
+        let unbounded = PathError { module: caller, at: 0, why: Why::Unbounded };
+        // Each distinct disputed spelling earns a small walk. Larger walks
+        // share one overflow budget per layer, so even a cyclic graph costs
+        // at most MAX_REACHED + 256 * disputed spellings in replayed edges.
+        let mut overflow = blaze_surface::MAX_REACHED;
+        let mut walk = |spelling: Option<&'w str>, queries: &mut GuardedVec<'a, &'w str>, out: &mut GuardedVec<'a, ItemKey>| -> Result<(), PathError> {
+            let mut credit = 256usize;
+            pending.clear();
+            buckets[0] = Some(0);
+            pending.push((start, None));
+            active.push(0usize);
+            while let Some(cut) = active.pop() {
+                while let Some(i) = buckets[cut] {
+                    let (m, next) = pending[i];
+                    buckets[cut] = next;
+                    if seen.0.insert(m, spelling) == Some(spelling) {
+                        continue;
+                    }
+                    if seen.0.len() > blaze_surface::MAX_REACHED {
+                        return Err(unbounded);
+                    }
+                    if let Some(name) = spelling {
+                        if let Some(&direct) = bindings.0.get(&(m, name)) {
+                            if let Some((key, vis)) = direct {
+                                if admits(cut, vis) {
+                                    out.push(key);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    let (floor, begin, end) = match routes.0.get(&m) {
+                        Some(&route) => route,
+                        None => {
+                            let scope: W::Scope<'w> = if m == start { first } else { require_scope::<N, W>(world, caller, m, via)? };
+                            let globs = scope.globs();
+                            let imports = !globs.is_empty();
+                            scope.each_trait(&mut |entry| {
+                                let (name, value) = match entry {
+                                    TraitEntry::Shadow(name) => (name, None),
+                                    TraitEntry::Trait { name: Some(name), key, vis } => {
+                                        if admits(cut, vis) {
+                                            named.push((m, name, key));
+                                        }
+                                        (name, Some((key, vis)))
+                                    }
+                                    TraitEntry::Trait { name: None, key, vis } => {
+                                        if admits(cut, vis) {
+                                            out.push(key);
+                                        }
+                                        return;
+                                    }
+                                };
+                                if imports {
+                                    if let Some(owner) = blockers.0.get_mut(&name) {
+                                        *owner = None;
+                                    } else {
+                                        blockers.0.insert(name, Some(m));
+                                    }
+                                }
+                                if imports || value.is_some() {
+                                    bindings.0.insert((m, name), value);
+                                }
+                            });
+                            let floor = if !imports || m == caller || cut == chain.len() {
+                                cut
+                            } else {
+                                let from = if m == start { layer } else { via };
+                                let importer = world.chain(m).ok_or(PathError { module: caller, at: 0, why: Why::NotRead { module: m, layer: from } })?;
+                                shared_cut(chain, importer, cut)
+                            };
+                            let begin = edges.len();
+                            for edge in globs.iter() {
+                                if edge.source.kind == DefKind::Module && admits(cut, edge.vis) {
+                                    edges.push((edge.source.key, edge.vis));
+                                }
+                            }
+                            let route = (floor, begin, edges.len());
+                            routes.0.insert(m, route);
+                            route
+                        }
+                    };
+                    // Every visit after the start is paid for by an incoming
+                    // edge, including duplicate arrivals at a diamond or cycle.
+                    if spelling.is_some() {
+                        let cost = end - begin;
+                        overflow = overflow.checked_sub(cost.saturating_sub(credit)).ok_or(unbounded)?;
+                        credit = credit.saturating_sub(cost);
+                    }
+                    let next_cut = cut.max(floor);
+                    for &(key, vis) in &edges[begin..end] {
+                        if admits(cut, vis) {
+                            let next = buckets[next_cut].replace(pending.len());
+                            // This loop drains the current cut, even when a
+                            // same-cut edge refills its last slot.
+                            if next.is_none() && next_cut != cut {
+                                active.push(next_cut);
+                            }
+                            pending.push((key, next));
+                        }
+                    }
                 }
             }
+            if spelling.is_none() {
+                for &(m, name, key) in named.iter() {
+                    if m == start || blockers.0.get(&name).is_none_or(|&owner| owner == Some(m)) {
+                        out.push(key);
+                    } else if !bindings.0.contains_key(&(start, name)) {
+                        queries.push(name);
+                    }
+                }
+            }
+            Ok(())
+        };
+        let mut queries = GuardedVec::new_in(alloc);
+        walk(None, &mut queries, &mut out)?;
+        queries.sort_unstable();
+        queries.dedup();
+        while let Some(name) = queries.pop() {
+            walk(Some(name), &mut queries, &mut out)?;
         }
     }
     out.sort_unstable();
@@ -616,20 +753,21 @@ pub(crate) fn in_source<N: Name, W: World<N>>(
         name: N,
     }
     impl<'w, N: Name + 'w, W: World<N>> Sources<'w> for Records<'w, N, W> {
-        type Stop = ItemKey;
-        fn node(&mut self, source: Def) -> Result<Node<'w>, ItemKey> {
+        type Stop = Why;
+        fn node(&mut self, source: Def) -> Result<Node<'w>, Why> {
             let world: &'w W = self.world;
+            let missing = Why::NotRead { module: source.key, layer: Unheld::Step };
             if source.kind == DefKind::Enum {
-                let hit = world.variant(source.key, self.name).ok_or(source.key)?;
+                let hit = world.variant(source.key, self.name).ok_or(missing)?;
                 let found = hit.and_then(|v| fits(v, self.ns));
                 return Ok(Node::Value(found.map(|def| Passed { def, vis: Visibility::Public, state: BindingState::Determined })));
             }
-            let scope = world.scope(source.key).ok_or(source.key)?;
-            if let Some(b) = scope.get(self.ns, self.name) {
+            let scope = world.scope(source.key).ok_or(missing)?;
+            if let Some(b) = scope.get(self.ns, self.name)? {
                 return Ok(Node::Value(Some(Passed { def: b.def, vis: b.vis, state: b.state })));
             }
-            let chain = world.chain(source.key).ok_or(source.key)?;
-            let krate = world.root_of(source.key).ok_or(source.key)?.head().krate;
+            let chain = world.chain(source.key).ok_or(missing)?;
+            let krate = world.root_of(source.key).ok_or(missing)?.head().krate;
             Ok(Node::Edges { edges: scope.globs(), krate, chain })
         }
     }
@@ -638,7 +776,8 @@ pub(crate) fn in_source<N: Name, W: World<N>>(
         Ok(Some(p)) if matches!(p.state, BindingState::Ambiguous(_)) => Err(Why::Ambiguous),
         Ok(found) => Ok(found),
         // `source` itself not held is the walk's own step; a module behind its globs is a glob's.
-        Err(Through::Stop(module)) => Err(Why::NotRead { module, layer: if module == source.key { Unheld::Step } else { Unheld::Glob } }),
+        Err(Through::Stop(Why::NotRead { module, .. })) if module != source.key => Err(Why::NotRead { module, layer: Unheld::Glob }),
+        Err(Through::Stop(why)) => Err(why),
         Err(Through::Unbounded) => Err(Why::Unbounded),
     }
 }

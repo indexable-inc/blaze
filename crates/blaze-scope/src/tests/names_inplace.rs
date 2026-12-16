@@ -99,11 +99,16 @@ mod relay { pub use crate::a::*; pub use crate::back::*; }
 mod back { pub use crate::relay::*; }
 mod b { use crate::a::*; }
 mod outside { use crate::b::*; }
+mod shadow { pub use crate::a::*; struct Public; struct PubAnon; }
+mod indirect { use crate::shadow::*; }
+mod renamed { pub use crate::a::Public as Alias; }
+mod replace { use crate::renamed::*; trait Alias {} }
+mod diamond { use crate::shadow::*; use crate::relay::*; }
 ")]]);
 
     fn check<W: World<&'static str>>(world: &W, root: ItemKey, alloc: blaze_own::Alloc<'_>) {
         let key = |module: ItemKey, name: &'static str| {
-            world.scope(module).expect("scope").get(Namespace::Types, name).expect(name).def.key
+            world.scope(module).expect("scope").get(Namespace::Types, name).expect("read binding").expect(name).def.key
         };
         let traits = |module: ItemKey| traits_in_scope::<&'static str, _>(world, module, alloc).expect("traits in scope");
         let exported = |target, caller| traits_exported_for::<&'static str, _>(world, target, caller, alloc).expect("glob traits");
@@ -127,12 +132,49 @@ mod outside { use crate::b::*; }
         let b_traits = traits(key(root, "b"));
         assert!(b_traits.contains(&public) && b_traits.contains(&pub_anon) && !b_traits.contains(&hidden) && !b_traits.contains(&priv_anon), "a private glob imports only visible traits locally");
         assert!(traits(key(root, "outside")).is_empty(), "b's private glob cannot re-export traits");
+        let shadow = key(root, "shadow");
+        assert_eq!(&traits(shadow)[..], &[pub_anon], "only named traits can be shadowed");
+        assert_eq!(&exported(shadow, root)[..], &[pub_anon], "even a private type blocks re-export");
+        assert_eq!(&traits(key(root, "indirect"))[..], &[pub_anon], "a blocker on the only route hides Public");
+        let replace = key(root, "replace");
+        assert_eq!(&traits(replace)[..], &[key(replace, "Alias")], "the bound spelling controls shadowing");
+        assert_eq!(&traits(key(root, "diamond"))[..], &root_traits[..], "the unshadowed arm still imports Public");
     }
 
     let (fresh, record) = trait_fixture(&SOURCE);
     let alloc = super::SyncFrame::leaked().alloc();
     check(&fresh, fresh.root(0), alloc);
     check(&record, record.root_module(), alloc);
+}
+
+#[test]
+fn small_acyclic_glob_replays_do_not_starve_later_spellings() {
+    use crate::names::traits_in_scope;
+    use std::boxed::Box;
+
+    // Each spelling has a blocked and a clear route. Charging every edge
+    // and module to one shared counter exhausted it before the last name.
+    let mut text = std::string::String::from("#![no_core]\nmod source {\n");
+    for i in 0..256 {
+        text += &format!("pub trait T{i} {{}}\n");
+    }
+    text += "}\nmod blocked { pub use crate::source::*;\n";
+    for i in 0..256 {
+        text += &format!("struct T{i};\n");
+    }
+    text += "}\nuse blocked::*; use source::*;\n";
+    for i in 0..130 {
+        text += &format!("mod m{i} {{}} use m{i}::*;\n");
+    }
+    let source: &'static str = Box::leak(text.into_boxed_str());
+    let files: &'static [(&'static str, &'static str)] = Vec::leak(std::vec![("/k/lib.rs", source)]);
+    let texts = Box::leak(Box::new(Texts(Vec::leak(std::vec![files]))));
+    let (fresh, record) = trait_fixture(texts);
+    let alloc = super::SyncFrame::leaked().alloc();
+    let expected = traits_in_scope::<&'static str, _>(&fresh, fresh.root(0), alloc).expect("builder traits");
+    assert_eq!(expected.len(), 256);
+    let actual = traits_in_scope::<&'static str, _>(&record, record.root_module(), alloc).expect("record traits");
+    assert_eq!(&actual[..], &expected[..]);
 }
 
 #[cfg(feature = "records")]

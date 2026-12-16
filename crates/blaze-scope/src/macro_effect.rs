@@ -217,7 +217,11 @@ impl<'a> EffectNames<'a> for CrateEffectNames<'_, 'a> {
 
     fn lookup(&self, module: ItemKey, ns: Namespace, name: &'a str) -> Option<ItemKey> {
         if module.crate_prefix() != self.names.key.prefix() {
-            let binding = crate::attr_values::dep_lookup(self.built?, module, ns, name, self.alloc)?;
+            // A failed read is recorded separately and forces ANY in Effects::walk.
+            let binding = match crate::attr_values::dep_lookup(self.built?, module, ns, name, self.alloc) {
+                Ok(found) => found?,
+                Err(_) => return None,
+            };
             return (binding.state == BindingState::Determined).then_some(binding.def.key);
         }
         let scope = &self.names.done.get(&module)?.scope.0;

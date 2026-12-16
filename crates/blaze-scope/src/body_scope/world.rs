@@ -57,8 +57,8 @@ impl<'r, 'a> World<&'a str> for BodyWorld<'r, 'a> {
     }
 
     fn chain(&self, module: ItemKey) -> Option<&[ItemKey]> {
-        match self.body.solved.made.get(&module) {
-            Some(m) => Some(m.chain.as_slice()),
+        match self.body.solved.chains.get(&module) {
+            Some(chain) => Some(chain.as_slice()),
             None => self.krate.chains.get(&module).map(|c| c.as_slice()),
         }
     }
@@ -131,15 +131,15 @@ pub enum RecordBodyScopeRead<'w, 'a> {
 }
 
 impl<'w, 'a: 'w, 's> crate::names::ScopeRead<'w, &'s str> for RecordBodyScopeRead<'w, 'a> {
-    fn get(self, ns: Namespace, name: &'s str) -> Option<blaze_surface::Binding> {
-        match self {
+    fn get(self, ns: Namespace, name: &'s str) -> Result<Option<blaze_surface::Binding>, crate::names::Why> {
+        Ok(match self {
             RecordBodyScopeRead::Built(s) => s
                 .bindings
                 .binary_search_by(|e| e.ns.cmp(&ns).then_with(|| e.name.cmp(name)))
                 .ok()
                 .and_then(|at| s.bindings.get(at).map(|e| e.binding)),
-            RecordBodyScopeRead::View(v) => v.get(ns, name),
-        }
+            RecordBodyScopeRead::View(v) => blaze_surface::ScopeView::get(&v, ns, name),
+        })
     }
 
     fn globs(self) -> blaze_surface::Globs<'w> {
@@ -186,10 +186,10 @@ impl<'w, 'a: 'w, 's> crate::names::ScopeRead<'w, &'s str> for RecordBodyScopeRea
         }
     }
 
-    fn each_trait(self, each: &mut dyn FnMut(TraitEntry)) {
+    fn each_trait(self, each: &mut dyn FnMut(TraitEntry<'w>)) {
         match self {
             RecordBodyScopeRead::Built(s) => <&ScopeBuilder<&'a str> as crate::names::ScopeRead<'w, &'a str>>::each_trait(s, each),
-            RecordBodyScopeRead::View(v) => <blaze_surface::ScopeView<'a> as crate::names::ScopeRead<'a, &'s str>>::each_trait(v, each),
+            RecordBodyScopeRead::View(v) => <blaze_surface::ScopeView<'w> as crate::names::ScopeRead<'w, &'s str>>::each_trait(v, each),
         }
     }
 }
@@ -226,8 +226,8 @@ impl<'r, 'a, 's> World<&'s str> for RecordBodyWorld<'r, 'a> {
     }
 
     fn chain(&self, module: ItemKey) -> Option<&[ItemKey]> {
-        match self.body.solved.made.get(&module) {
-            Some(m) => Some(m.chain.as_slice()),
+        match self.body.solved.chains.get(&module) {
+            Some(chain) => Some(chain.as_slice()),
             None => self.host.names.chain(module),
         }
     }
@@ -256,7 +256,7 @@ impl<'r, 'a, 's> World<&'s str> for RecordBodyWorld<'r, 'a> {
         let Some(chain) = self.chain(module) else { return false };
         chain.iter().any(|&m| match self.body.solved.made.get(&m) {
             Some(made) => made.info.no_implicit_prelude,
-            None => self.host.names.no_implicit_prelude(m),
+            None => self.host.names.no_implicit_prelude_here(m),
         })
     }
 

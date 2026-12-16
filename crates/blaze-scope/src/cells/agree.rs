@@ -239,6 +239,7 @@ fn open_opt<'h>(module: ItemKey, bytes: &'h Option<blaze_surface::RecordBytes<'_
 /// written module of this crate (another crate's, an enum) stops the walk: `Outside`.
 struct OldScopes<'h, 'a, N> {
     cells: &'h Cells<'a, N>,
+    chains: &'h [&'h [ItemKey]],
     old: &'h ABTreeMap<'a, ItemKey, Guarded<'a, ScopeBuilder<N>>>,
     ns: Namespace,
     name: N,
@@ -274,7 +275,7 @@ impl<'h, 'a, N: crate::Name> Sources<'h> for OldScopes<'h, 'a, N> {
             return Ok(Node::Value(Some(Passed { def: b.def, vis: b.vis, state: b.state })));
         }
         let &m = cells.by_key.get(&source.key).ok_or(())?;
-        let chain: &'h [ItemKey] = &cells.modules[m as usize].chain;
+        let chain = self.chains[m as usize];
         Ok(Node::Edges { edges: Globs::of(&s.globs), krate: cells.krate, chain })
     }
 }
@@ -309,6 +310,40 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             Ok(())
         })
         .map_err(Disagreement::Unwritten)?;
+        // Only this differential needs contiguous ancestor slices. Keep
+        // one path per leaf for the two readers.
+        let mut leaves = GuardedVec::new_in(alloc);
+        leaves.resize(self.modules.len(), true);
+        for md in self.modules.iter() {
+            if let Some(p) = md.parent {
+                leaves[p as usize] = false;
+            }
+        }
+        let mut keys = GuardedVec::with_capacity_in(self.modules.len(), alloc);
+        let mut starts = GuardedVec::new_in(alloc);
+        starts.resize(self.modules.len(), usize::MAX);
+        for (leaf, &is_leaf) in leaves.iter().enumerate() {
+            if !is_leaf {
+                continue;
+            }
+            let mut at = Some(leaf);
+            while let Some(i) = at {
+                let start = starts[i];
+                if start != usize::MAX {
+                    // Preserve the first path's offsets. Only the new leaf needs
+                    // another contiguous copy of the shared ancestor suffix.
+                    let end = keys.len();
+                    let depth = self.modules[i].depth;
+                    keys.resize(end + depth, self.modules[i].key);
+                    keys.copy_within(start..start + depth, end);
+                    break;
+                }
+                starts[i] = keys.len();
+                keys.push(self.modules[i].key);
+                at = self.modules[i].parent.map(|p| p as usize);
+            }
+        }
+        let chains = GuardedVec::from_iter_in(starts.iter().zip(self.modules.iter()).map(|(&i, md)| &keys[i..i + md.depth]), alloc);
         let mut held = Held { krate: self.krate, opened: ABTreeMap::new_in(alloc) };
         for (&key, r) in new.iter() {
             totals.new_bytes += r.bytes() as u64;
@@ -322,7 +357,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 textual: open_opt(key, &r.textual).map_err(unread)?,
                 exported: open_opt(key, &r.exported).map_err(unread)?,
                 imports,
-                chain: &self.modules[m as usize].chain,
+                chain: chains[m as usize],
             };
             held.opened.insert(key, opened);
         }
@@ -411,7 +446,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     None => match published.get(&name) {
                         Some(&def) if key == root_key && ns == Namespace::Macros => Answer::Found { def, vis: Visibility::Public, ambiguous: false },
                         _ => {
-                            let mut sources = OldScopes { cells: self, old: &old, ns, name };
+                            let mut sources = OldScopes { cells: self, chains: &chains, old: &old, ns, name };
                             match through_in(&mut sources, Def::module(key), &mut scratch) {
                                 Ok(Some(p)) => Answer::of_passed(p),
                                 Ok(None) => Answer::Absent,
@@ -433,7 +468,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             }
             // The textual scope: every name of this module's sequence and its ancestors'.
             let mut textual: ABTreeSet<'a, N> = ABTreeSet::new_in(alloc);
-            for &k in md.chain.iter() {
+            for &k in o.chain.iter() {
                 if let Some(a) = old.get(&k) {
                     for t in a.0.textual.iter() {
                         textual.insert(t.name);
@@ -441,7 +476,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 }
             }
             for &name in textual.iter() {
-                let old_answer = old_textual(&old, &md.chain, name);
+                let old_answer = old_textual(&old, o.chain, name);
                 log.clear();
                 let hop = lookup_textual(&held, key, name.as_ref(), &mut log).map_err(|error| Disagreement::Lookup { module: key, error })?;
                 let new_answer = match hop {
@@ -450,7 +485,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                     // The ancestor `at` has no mark for the child the walk came up from because
                     // that child is a block's module (no `mod` line): core-only on both sides
                     // ([`Unfollowed::BlockTextualCut`]). Any other child's missing mark stays a gap.
-                    TextualHop::Unfollowed(at, Unfollowed::TextualCut) if self.block_below(&md.chain, at) => Answer::Unfollowed(Unfollowed::BlockTextualCut),
+                    TextualHop::Unfollowed(at, Unfollowed::TextualCut) if self.block_below(o.chain, at) => Answer::Unfollowed(Unfollowed::BlockTextualCut),
                     TextualHop::Unfollowed(_, why) => Answer::Unfollowed(why),
                 };
                 self.judge(&mut totals, key, Asked::Textual, name, old_answer, new_answer, &log, report)?;

@@ -25,7 +25,7 @@
 
 use blaze_expand::{DefAt, DefSite, Export, LocalInner, MacroDefinition, ProcKind};
 use blaze_own::{Alloc, LinearGuard, cap::Vec};
-use crate::names::{PathError as NameError, Unheld, Why, Written};
+use crate::names::{PathError as NameError, Unheld, Why, World, Written};
 // The one home of the prepared definitions, shared with the item-position expansions.
 pub use crate::prepares::Prepares;
 use crate::prepares::Kept;
@@ -106,10 +106,10 @@ where
     }
 }
 
-/// A module lookup tied to one held body, including calls without a block module.
+/// A module lookup tied to one body's source position, including calls without a block module.
 pub struct BodyScoped<'d, 'p: 'd> {
     scope: Scoped<'d, 'p>,
-    cut: Option<u32>,
+    cut: u32,
 }
 
 impl<'d, 'p: 'd> Scoped<'d, 'p> {
@@ -117,13 +117,8 @@ impl<'d, 'p: 'd> Scoped<'d, 'p> {
     /// functions separated by a `macro_rules!` definition.
     pub fn for_body(self, body: ItemKey) -> Result<BodyScoped<'d, 'p>, NameError> {
         let missing = NameError { module: self.module, at: 0, why: Why::NotRead { module: body, layer: Unheld::Step } };
-        let bodies = &self.names.krate(self.names.crate_of(body).ok_or(missing)?).bodies;
-        let index = bodies.binary_search_by_key(&body, |b| b.src.key).map_err(|_| missing)?;
-        let held = &bodies[index];
-        if held.src.module != self.module {
-            return Err(missing);
-        }
-        Ok(BodyScoped { scope: self, cut: held.cut })
+        let cut = self.names.scope(self.module).and_then(|scope| scope.mark(body)).ok_or(missing)?;
+        Ok(BodyScoped { scope: self, cut })
     }
 
     fn resolve_at<'a>(&self, path: &str, at: PathAt, kind: ProcKind, alloc: Alloc<'a>, body: Option<&BodyScoped<'d, 'p>>) -> Result<Resolved<'d, 'a>, NoMacro<'a>>
@@ -175,7 +170,7 @@ impl<'d, 'p: 'd> Scoped<'d, 'p> {
         let module = if call_site { at.block.unwrap_or(site.module) } else { site.module };
         // Resolve once. The prepared key and its source must agree even under shadowing.
         let found = match body {
-            Some(body) if call_site && module == self.module => self.names.macro_at_cut(module, written, body.cut, alloc),
+            Some(body) if call_site && module == self.module => self.names.macro_at_cut(module, written, Some(body.cut), alloc),
             Some(_) | None => self.names.item_at(module, Namespace::Macros, written, alloc),
         }
         .and_then(|item| item.for_call(module, written.segments.len(), shape))

@@ -792,6 +792,42 @@ pub fn run() {
 }
 
 #[test]
+fn expression_calls_keep_their_macro_cuts_in_both_block_modes() {
+    use crate::names::Written;
+    use crate::{Namespace, PathKind};
+
+    const SRC: &str = "#![no_core]
+macro_rules! value { () => { 1 } }
+fn before() -> u8 { let x = value!(); x }
+macro_rules! value { () => { 2 } }
+fn after() -> u8 { let x = value!(); x }
+";
+    fn compare(par: &impl Par) {
+        let bump = super::SyncFrame::leaked();
+        let alloc = bump.alloc();
+        let texts = Texts(&[&[("/user/lib.rs", SRC)]]);
+        let names = resolve_crates(&[input("user", "/user/lib.rs", &[])], Sysroot::default(), &texts, par, bump).expect("resolve");
+        let c = names.krate(0);
+        let bytes = encode_names(blaze_own::Arena::of(bump), c).expect("encode names");
+        let record = NamesRecord::open(VerifiedNames::check(aligned(&bytes, bump)).expect("verify names"));
+        let scope = &c.done[&c.root].scope.0;
+        let plain = Written { kind: PathKind::Plain, segments: &["value"] };
+        for (name, len) in [("before", 1u32), ("after", 2u32)] {
+            let written = Written { kind: PathKind::Plain, segments: &[name] };
+            let body = names.item_at(c.root, Namespace::Values, written, alloc).expect("function").def.key;
+            assert_eq!(scope.mark(body), Some(len));
+            let cut = record.scope(c.root).expect("root").mark(body);
+            assert_eq!(cut, Some(len));
+            let expected = scope.textual[len as usize - 1].def;
+            assert_eq!(names.macro_at_cut(c.root, plain, cut, alloc).expect("solved").def.key, expected);
+            assert_eq!(crate::names::body_macro_path(&record, c.root, cut, plain, alloc).expect("record").def.key, expected);
+        }
+    }
+    compare(&Serial);
+    compare(&BodiesPar);
+}
+
+#[test]
 fn d189_held_bodies_record_and_solve_from_records_match_in_memory() {
     use crate::body_scope::{body_scope, body_scope_from_records};
     use crate::names::{Written, path};
@@ -883,6 +919,7 @@ write_body!();
         let from_rec = body_scope_from_records(&host, row, &deps, krate.into(), 0, &texts, prepares, &crate::task::Scratch::kept, bump)
             .expect("record-backed body_scope_from_records");
         assert_eq!(row.cut, held_body.cut);
+        assert_eq!(host.names.scope(row.module).expect("body module").mark(row.key), row.cut);
         if held_body.src.key == local {
             use crate::body_scope::{BodyWorld, RecordBodyWorld};
             use blaze_zir::body::by_name::{MacroNames, PathAt};

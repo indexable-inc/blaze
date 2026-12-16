@@ -83,11 +83,12 @@ pub fn fetched_seen<'d>(source: &blaze_manifest::lock::LockSource<'_>, dir: &'d 
         blaze_manifest::lock::LockSource::Registry { .. } | blaze_manifest::lock::LockSource::Path => Ok(SeenRoot::Package),
     }
 }
-use blaze_own::cap::{String, Vec};
+use blaze_manifest::lock::LockId;
+use blaze_own::cap::Vec;
 use blaze_own::{Alloc, Bump};
 use blaze_unit_graph::{PackageMetaVars, UnitGraph, UnitKind};
 
-use crate::guarded::{GuardedString, GuardedVec, dedup_sorted, guard};
+use crate::guarded::{GuardedString, GuardedVec, guard};
 use crate::units::{Origin, UnitCrates};
 
 /// Every name cargo sets for every crate it compiles (the cargo book's list for crates), sorted:
@@ -599,6 +600,12 @@ impl<'e, 'a> EnvLent<'e, 'a> {
 }
 
 impl<'a> UnitCrates<'a> {
+    /// Borrow the sorted target binaries for `package` from this list's index.
+    /// The requesting crate's name identifies the reader of a malformed binary name.
+    pub fn package_bins<'b>(&'b self, package: LockId, krate: &'b str) -> Result<BinNames<'b>, CrateEnvError<'b>> {
+        self.bins.get(package).map_err(|name| CrateEnvError::BinName { krate, name })
+    }
+
     /// The environment of the crate at `at` of the list ([`CrateEnv`]), from its unit in
     /// `graph` (the graph [`crate::units::unit_crates`] made the list from): its package's name
     /// and version, its crate and binary name, its package's stable folder
@@ -615,7 +622,7 @@ impl<'a> UnitCrates<'a> {
                 }
                 let test_or_bench = matches!(unit.kind, UnitKind::IntegrationTest(_) | UnitKind::Bench(_));
                 let bin_exes = match test_or_bench {
-                    true => package_bins(graph, unit.package, c.name, alloc)?,
+                    true => self.package_bins(unit.package, c.name)?,
                     false => BinNames::NONE,
                 };
                 EnvFacts {
@@ -623,7 +630,8 @@ impl<'a> UnitCrates<'a> {
                     package: Some((unit.name.as_str(), unit.version.as_str())),
                     bin: match &unit.kind {
                         UnitKind::Bin(name) => Some(name.as_str()),
-                        _ => None,
+                        UnitKind::Lib | UnitKind::ProcMacro | UnitKind::BuildScript | UnitKind::Test { .. }
+                        | UnitKind::IntegrationTest(_) | UnitKind::Example(_) | UnitKind::Bench(_) => None,
                     },
                     seen: c.seen,
                     read_folder: c.shown_from.as_str(),
@@ -656,42 +664,65 @@ impl<'a> UnitCrates<'a> {
 /// The binaries of package `package` in `graph`: its target-side `UnitKind::Bin` units (a
 /// binary whose `required-features` are off has no unit: blaze-unit-graph resolve.rs skips
 /// it, as cargo builds it not), sorted, each once. `krate`: the test or bench asking, named
-/// by the refusal of a name that cannot be one of a list ([`CrateEnvError::BinName`]). The one
-/// source of [`EnvFacts::bin_exes`] for a unit (this file's `env_of`, blaze-world list.rs).
-pub fn package_bins<'a>(graph: &UnitGraph<'_>, package: blaze_manifest::lock::LockId, krate: &'a str, alloc: Bump<'a>) -> Result<BinNames<'a>, CrateEnvError<'a>> {
-    let bump = alloc;
-    with alloc = bump.alloc() {
-        package_bins_in(graph, package, krate, bump)
+/// by the refusal of a name that cannot be one of a list ([`CrateEnvError::BinName`]).
+/// This single-package entry point serves blaze-world. Use [`UnitCrates::package_bins`]
+/// for repeated queries to avoid rescanning the graph.
+pub fn package_bins<'a>(graph: &UnitGraph<'_>, package: LockId, krate: &'a str, alloc: Bump<'a>) -> Result<BinNames<'a>, CrateEnvError<'a>> {
+    let bins = PackageBins::collect(graph.units.iter().filter(|unit| unit.package == package).filter_map(target_bin), alloc.alloc());
+    match bins.get(package) {
+        Ok(names) => Ok(BinNames(alloc.alloc_str(names.joined()))),
+        Err(name) => Err(CrateEnvError::BinName { krate, name: alloc.alloc_str(name) }),
     }
 }
 
-fn package_bins_in<'a>(
-    graph: &UnitGraph<'_>,
-    package: blaze_manifest::lock::LockId,
-    krate: &'a str,
-    bump: Bump<'a>,
-) -> Result<BinNames<'a>, CrateEnvError<'a>> using alloc: Alloc<'_> {
-    let mut names = guard(Vec::new(), alloc);
-    for unit in graph.units.iter().filter(|unit| unit.package == package && !unit.for_host) {
+fn target_bin<'a>(unit: &'a blaze_unit_graph::Unit<'_>) -> Option<(LockId, &'a str)> {
+    if !unit.for_host {
         if let UnitKind::Bin(name) = &unit.kind {
-            names.0.push(name.as_str());
+            return Some((unit.package, name.as_str()));
         }
     }
-    names.0.sort_unstable();
-    dedup_sorted(&mut names.0);
-    let mut joined = guard(String::new(), alloc);
-    for &name in names.0.iter() {
-        if name.is_empty() || name.contains('\n') {
-            let name = bump.alloc_str(name);
-            return Err(CrateEnvError::BinName { krate, name });
-        }
-        if !joined.0.is_empty() {
-            joined.0.push('\n');
-        }
-        joined.0.push_str(name);
+    None
+}
+
+/// Join once for all tests and benches of each package. Keep malformed names
+/// with their package so only its own readers see the error.
+pub(crate) struct PackageBins<'a>(GuardedVec<'a, (LockId, Result<GuardedString<'a>, &'a str>)>);
+
+impl<'a> PackageBins<'a> {
+    pub(crate) fn of(graph: &'a UnitGraph<'_>, alloc: Alloc<'a>) -> Self {
+        Self::collect(graph.units.iter().filter_map(target_bin), alloc)
     }
-    // Sorted, each once, none empty or holding a `\n`: `BinNames::new`'s form, checked above.
-    Ok(BinNames(bump.alloc_str(joined.0.as_str())))
+
+    pub(crate) fn collect(bins: impl IntoIterator<Item = (LockId, &'a str)>, alloc: Alloc<'a>) -> Self {
+        let mut names = GuardedVec::from_iter_in(bins, alloc);
+        names.sort_unstable();
+        names.dedup();
+        let mut rows = GuardedVec::new_in(alloc);
+        for group in names.chunk_by(|a, b| a.0 == b.0) {
+            let result = group.iter().try_fold(GuardedString::new_in(alloc), |mut joined, &(_, name)| {
+                if name.is_empty() || name.contains('\n') {
+                    return Err(name);
+                }
+                if !joined.is_empty() {
+                    joined.push('\n');
+                }
+                joined.push_str(name);
+                Ok(joined)
+            });
+            rows.push((group[0].0, result));
+        }
+        Self(rows)
+    }
+
+    fn get(&self, package: LockId) -> Result<BinNames<'_>, &str> {
+        let Ok(at) = self.0.binary_search_by_key(&package, |row| row.0) else {
+            return Ok(BinNames::NONE);
+        };
+        match &self.0[at].1 {
+            Ok(joined) => Ok(BinNames(joined.as_str())),
+            Err(name) => Err(*name),
+        }
+    }
 }
 
 type Given<'a> = (GuardedString<'a>, GuardedString<'a>, u32);
@@ -719,6 +750,19 @@ mod tests {
     use blaze_own::Alloc;
 
     use super::{BinNames, CrateEnv, EnvFacts, EnvUnknown};
+
+    #[test]
+    fn bins_are_joined_once_per_package_and_invalid_names_stay_local() {
+        use super::{LockId, PackageBins};
+        let (a, b, c) = (LockId(8), LockId(5), LockId(3));
+        let bins = PackageBins::collect([(a, "z"), (b, "z"), (a, "a"), (c, "bad\nname"), (a, "z")], Alloc::global());
+        let first = bins.get(a).expect("package a");
+        assert_eq!(first.joined(), "a\nz");
+        assert!(core::ptr::eq(first.joined(), bins.get(a).expect("same package").joined()));
+        assert_eq!(bins.get(b).expect("package b").joined(), "z");
+        assert_eq!(bins.get(c), Err("bad\nname"));
+        assert_eq!(bins.get(LockId(2)), Ok(BinNames::NONE));
+    }
 
     fn facts(version: &'static str) -> EnvFacts<'static> {
         EnvFacts {

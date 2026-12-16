@@ -1,4 +1,4 @@
-//! The read list's answer digests ([`crate::asked`], version 2) are canonical: each answer's
+//! The read list's answer digests ([`crate::asked`]) are canonical: each answer's
 //! fields are fed to the hasher in a fixed order with a tag byte per choice, never its `Debug`
 //! text. Two answers that differ in one field, or in their variant, have different digests, for
 //! every answer type and every variant of it (a variant or field the digest forgot to feed makes
@@ -12,6 +12,7 @@ use blaze_surface::{
 
 use crate::asked::{CrateFacts, facts_digest, lookup_digest, macro_digest, name_digest, shadow_digest};
 use crate::read::NameAnswer;
+use crate::resolve::DepFailure;
 use crate::scope_record::Reaches;
 use crate::task::{MacroBody, MacroSrc};
 
@@ -21,6 +22,19 @@ fn k(n: u8) -> ItemKey {
 
 fn ck(n: u8) -> CrateItemKey {
     CrateItemKey(ContentId([n; 32]))
+}
+
+#[test]
+fn legacy_miss_is_stale_when_the_dependency_was_unread() {
+    use crate::asked::{Kind, Question, Stale, check, encode};
+    let alloc = Alloc::global();
+    let old = Question::lookup(k(2), blaze_surface::Namespace::Types, "Missing", Ok(None));
+    let mut bytes = encode(ck(1), &[], &[old], alloc);
+    bytes[4..8].copy_from_slice(&2u32.to_le_bytes());
+    assert!(matches!(
+        check(&bytes, &|_| None, alloc).expect("read v2"),
+        Some(Stale::Answer { kind: Kind::Lookup, module, .. }) if module == k(2)
+    ));
 }
 
 fn attr_shapes() -> MacroShapes {
@@ -34,10 +48,10 @@ fn found(f: impl FnOnce(&mut Def, &mut Visibility, &mut BindingState, &mut Origi
     NameAnswer::Found { def, vis, state, origin }
 }
 
-fn binding(f: impl FnOnce(&mut Binding)) -> Option<Binding> {
+fn binding(f: impl FnOnce(&mut Binding)) -> Result<Option<Binding>, DepFailure> {
     let mut b = Binding { def: Def::module(k(1)), vis: Visibility::Public, origin: Origin::Declared, expansion: 0, state: BindingState::Determined };
     f(&mut b);
-    Some(b)
+    Ok(Some(b))
 }
 
 fn mac(f: impl FnOnce(&mut MacroSrc<'static>)) -> Option<MacroSrc<'static>> {
@@ -52,13 +66,12 @@ fn facts(f: impl FnOnce(&mut CrateFacts<'static>)) -> CrateFacts<'static> {
     c
 }
 
-/// 56 answers, pairwise distinct; prints (no `std` line added, so libtest's own line):
-/// `test tests::asked_digest::answer_digests_differ_in_every_field_and_every_variant ... ok`.
+/// Every answer below must produce a distinct digest.
 #[test]
 fn answer_digests_differ_in_every_field_and_every_variant() {
     let g = Alloc::global();
     let base_reaches: &'static [CrateItemKey] = &[CrateItemKey(ContentId([2; 32])), CrateItemKey(ContentId([3; 32]))];
-    let digests: [ContentId; 56] = [
+    let digests = [
         // NameAnswer: both variants, and each field of `Found` (each choice of each enum field).
         name_digest(&NameAnswer::Absent),
         name_digest(&found(|_, _, _, _| {})),
@@ -75,7 +88,7 @@ fn answer_digests_differ_in_every_field_and_every_variant() {
         name_digest(&found(|_, _, s, _| *s = BindingState::Ambiguous(AmbiguityKind::GlobVsExpanded))),
         name_digest(&found(|_, _, _, o| *o = Origin::Import)),
         // A lookup's `Option<Binding>`: none, and each field of the binding.
-        lookup_digest(None),
+        lookup_digest(Ok(None)),
         lookup_digest(binding(|_| {})),
         lookup_digest(binding(|b| b.def.key = k(2))),
         lookup_digest(binding(|b| b.def.kind = DefKind::Enum)),
@@ -120,6 +133,14 @@ fn answer_digests_differ_in_every_field_and_every_variant() {
         facts_digest(facts(|c| c.reaches = Reaches::Keys(base_reaches)), g),
         facts_digest(facts(|c| c.reaches = Reaches::Keys(&base_reaches[..1])), g),
         facts_digest(facts(|c| c.reaches = Reaches::Keys(&base_reaches[1..])), g),
+        lookup_digest(Err(DepFailure::NotRead(k(1)))),
+        lookup_digest(Err(DepFailure::NotRead(k(2)))),
+        lookup_digest(Err(DepFailure::Unbounded)),
+        lookup_digest(Err(DepFailure::Refused { module: k(1), call: k(2), why: blaze_surface::RefusedWhy::Expansion })),
+        lookup_digest(Err(DepFailure::Refused { module: k(3), call: k(2), why: blaze_surface::RefusedWhy::Expansion })),
+        lookup_digest(Err(DepFailure::Refused { module: k(1), call: k(3), why: blaze_surface::RefusedWhy::Expansion })),
+        lookup_digest(Err(DepFailure::Refused { module: k(1), call: k(2), why: blaze_surface::RefusedWhy::UnknownEnv })),
+        lookup_digest(Err(DepFailure::Refused { module: k(1), call: k(2), why: blaze_surface::RefusedWhy::BuildScriptOutputs })),
     ];
     for (i, a) in digests.iter().enumerate() {
         for (j, b) in digests.iter().enumerate().skip(i + 1) {

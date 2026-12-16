@@ -334,7 +334,9 @@ impl<'l, 'n, S: NamesSource<'n>> Reader<'l, 'n, S> {
         // glob-importing from a later-edition crate (e.g. an Edition 2018 crate expanding
         // Edition 2021 `quote!`'s `use $crate::__private::ext::*;`) never leaks `target`'s
         // edition prelude into the body's scope.
-        let traits = self.names.traits_exported(target, alloc).map_err(|_| Self::gap(row, UNRESOLVED))?;
+        // Keep the importing side of the path walk. A local module is seen from
+        // its declaring block. A `$crate` head changes the target alone.
+        let traits = self.names.traits_exported_for(target, at, alloc).map_err(|_| Self::gap(row, UNRESOLVED))?;
         for &k in traits.iter() {
             out.push(checker_of(k));
         }

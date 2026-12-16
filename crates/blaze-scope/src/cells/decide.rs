@@ -679,7 +679,7 @@ pub struct DecideCheck<'a, N> {
     pub(crate) text_rule_ns: u64,
     pub(crate) text_key_ns: u64,
     /// Over the text pass's full decisions: tree-map node inserts (the open stack's `at`, the
-    /// log's `seen`) and index lookups (`explicit`, `vis_paths`).
+    /// log's `seen`) and index lookups (`explicit`).
     pub(crate) text_inserts: u64,
     pub(crate) text_lookups: u64,
     /// D116 point 7: the records at module grain against the written scopes (cells/agree.rs),
@@ -841,10 +841,9 @@ pub(crate) fn check<'a, 'o, N: crate::Name>(core: &mut Cells<'a, N>, now: &dyn F
             }
         }
         // Counted, not timed: what one full text decision does. The open stack and the log are
-        // flat arrays (no tree-map insert); its rule reads `explicit` once and, through
-        // `entry_vis`, `vis_paths` once.
+        // flat arrays (no tree-map insert); its rule reads `explicit` once.
         out.text_inserts = 0;
-        out.text_lookups = 2 * text.len() as u64;
+        out.text_lookups = text.len() as u64;
         // The text split, by removal (rule 23): the bare rule alone (no walk, no log). The hop
         // derives no key now (`cell key` reads 0; the walk is the text pass less the rule).
         freeze(d.core);

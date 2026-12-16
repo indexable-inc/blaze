@@ -187,8 +187,14 @@ pub(super) fn direct_name_in<'a, 'n, S: super::source::NamesSource<'n>>(
     let range = blaze_surface::Range::new(0, 0);
     let bound = block_binding(names, blocks, module, ns, name).ok_or(super::locals::LocalGap { item: module, form: "the names scope of the block containing the path", range })?;
     let Some(bound) = bound else { return Ok(None) };
-    if blaze_scope::blocks::is_block_module(name) && body.scopes.iter().any(|place| place.own() == Some(bound.def.key)) {
-        return Ok(None);
+    if bound.def.kind == blaze_surface::DefKind::Module {
+        let origin = match blocks {
+            BlockNames::Modules => names.module_origin(bound.def.key),
+            BlockNames::Bodies(view) => view.module_origin(bound.def.key),
+        };
+        if origin == Some(blaze_scope::blocks::ModuleOrigin::AnonBlock) {
+            return Ok(None);
+        }
     }
     let start = Start { at: module, abs: false, dollar: None, path: Covariant::new(with alloc = alloc { Vec::from_slice(&[name]) }, alloc) };
     Ok(Some(UseAt { depth, bound: Some(name), start: Some(start), written: Covariant::new(Vec::new(), alloc), item: module, range }))
@@ -539,6 +545,7 @@ pub(super) struct HandBlocks<'a> {
 pub enum OwnedHandBlocks<'a> {
     /// Module keys in the names library's block order.
     Library {
+        body: LibKey,
         modules: Covariant<'a, Vec<Option<LibKey>>>,
         head_module: Option<LibKey>,
     },
@@ -564,12 +571,12 @@ impl<'a> OwnedHandBlocks<'a> {
             Covariant::new(keys, alloc)
         };
         let head_module = (!nested.head_calls.is_empty()).then(|| blaze_scope::blocks::head_call_module(krate, body));
-        Self::Library { modules, head_module }
+        Self::Library { body, modules, head_module }
     }
 
     pub(super) fn as_ref(&self) -> HandBlocks<'_> {
         match self {
-            Self::Library { modules, head_module } => HandBlocks {
+            Self::Library { modules, head_module, .. } => HandBlocks {
                 modules: modules.as_slice(),
                 head_module: *head_module,
                 call_keys: &[],

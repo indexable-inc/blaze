@@ -107,7 +107,7 @@ impl<'c> SourceTexts<'c> for Texts<'c> {
 
 /// The crate the macro-namespace binding `name` of crate `krate`'s root names, if any.
 fn bound_in(names: &Names<'_>, krate: usize, name: &'static str) -> Option<usize> {
-    names.lookup(names.root(krate), Namespace::Macros, name).and_then(|b| names.crate_of(b.def.key))
+    names.try_lookup(names.root(krate), Namespace::Macros, name).expect("read crate root").and_then(|b| names.crate_of(b.def.key))
 }
 
 /// Expected line: `test units::macro_side_prelude::a_macro_side_glob_of_cores_macros_beside_the_preludes_is_no_ambiguity ... ok`.
@@ -179,7 +179,7 @@ pub use self::core::primitives;
 
 /// The crate of the type-namespace binding `name` in crate `krate`'s root, if any.
 fn type_in(names: &Names<'_>, krate: usize, name: &'static str) -> Option<usize> {
-    names.lookup(names.root(krate), Namespace::Types, name).and_then(|b| names.crate_of(b.def.key))
+    names.try_lookup(names.root(krate), Namespace::Types, name).expect("read crate root").and_then(|b| names.crate_of(b.def.key))
 }
 
 /// Expected line: `test units::macro_side_prelude::a_written_core_stands_beside_the_injected_one_from_2018 ... ok`.

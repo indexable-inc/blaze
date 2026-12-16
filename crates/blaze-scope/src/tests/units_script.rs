@@ -95,7 +95,22 @@ fn list() -> UnitCrates<'static> {
     let mut crates = GuardedVec::new_in(a());
     crates.push(krate("user", 0, &[("dep", 1)], false));
     crates.push(krate("dep", 1, &[], true));
-    UnitCrates { crates, sysroot: Sysroot::default(), toolchain: 0, build_scripts: 1, refused: GuardedVec::new_in(a()), macro_from: 2, built_for_macro: GuardedVec::new_in(a()), alloc: a() }
+    let bins = crate::crate_env::PackageBins::collect([], a());
+    UnitCrates { crates, bins, sysroot: Sysroot::default(), toolchain: 0, build_scripts: 1, refused: GuardedVec::new_in(a()), macro_from: 2, built_for_macro: GuardedVec::new_in(a()), alloc: a() }
+}
+
+#[test]
+fn package_bins_borrows_the_index_and_identifies_the_requesting_crate() {
+    use blaze_manifest::lock::LockId;
+    use crate::crate_env::{CrateEnvError, PackageBins};
+
+    let mut crates = list();
+    crates.bins = PackageBins::collect([(LockId(0), "tool"), (LockId(1), "bad\nname")], a());
+    let test = crates.package_bins(LockId(0), "test").expect("valid package");
+    let bench = crates.package_bins(LockId(0), "bench").expect("same package");
+    assert_eq!(test.joined(), "tool");
+    assert!(core::ptr::eq(test.joined(), bench.joined()));
+    assert_eq!(crates.package_bins(LockId(1), "bench"), Err(CrateEnvError::BinName { krate: "bench", name: "bad\nname" }));
 }
 
 fn resolved(crates: UnitCrates<'static>) -> Names<'static> {

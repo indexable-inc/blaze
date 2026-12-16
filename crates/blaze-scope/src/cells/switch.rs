@@ -11,7 +11,7 @@ use blaze_surface::{ScopeBuilder, ScopeView};
 use super::{BuiltDeps, CellError, Cells, EnumNames, FragId, MemberRefusal, Members};
 use crate::Def;
 use crate::facts::ScopeFacts;
-use crate::resolve::Built;
+use crate::resolve::{BodySite, Built};
 use crate::scope::Resolved;
 use crate::task::NamesPart;
 
@@ -84,9 +84,9 @@ pub(crate) struct Solved<'a> {
 /// Solves the crate under `root` with the cell core and writes each of its modules' scopes.
 /// `expand_batch(batch)` expands a deterministic wave of resolved calls in ascending `ItemId`
 /// order. [`ScopeFacts::with_expansion`] lends each expansion to the solver. `made` appends
-/// new modules from expansions and blocks. `places` says where a block's body is written. `held` lists the
-/// places of the bodies whose blocks are left to their own solve (D189 step 4,
-/// `BlockScopes::Bodies`), each counted into [`Solved::cuts`]. When `par_workers > 1` and
+/// new modules from expansions and blocks. `places` says where a block's body is written.
+/// `cut_sites` lists the bodies and attribute calls counted into [`Solved::cuts`].
+/// When `par_workers > 1` and
 /// `par_alloc` is `Some` (a thread-safe allocator living for `'a`), `NamesPart::Scopes` builds
 /// module scopes in parallel via `par.map` and merges them in exact sorted `ItemKey` order.
 #[expect(clippy::too_many_arguments, reason = "the solve's inputs, each named; one caller")]
@@ -98,7 +98,7 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
     root: ItemKey,
     expand_batch: &dyn Fn(&[(ItemKey, Def)]),
     made: &dyn Fn(&mut GuardedVec<'_, ItemKey>),
-    held: &dyn Fn(&mut GuardedVec<'_, (ItemKey, u32)>),
+    cut_sites: &dyn Fn(&mut GuardedVec<'_, BodySite>, &mut GuardedVec<'_, (ItemKey, u32)>),
     check: Option<&dyn Fn() -> u64>,
     plant: crate::task::DecidePlant,
     groups: bool,
@@ -178,13 +178,6 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
             part(NamesPart::Run);
             c.run_batched(facts, expand_batch, &[]).map_err(Unwritten::Run)?;
         }
-        // Each held body's cut of its module's textual sequence, over the final fragments.
-        let mut at: GuardedVec<'_, (ItemKey, u32)> = GuardedVec::new_in(solver_alloc);
-        held(&mut at);
-        at.sort_unstable();
-        at.dedup();
-        let mut cuts: GuardedVec<'a, ((ItemKey, u32), u32)> = GuardedVec::with_capacity_in(at.len(), out_alloc);
-        c.textual_cuts(&at, &mut cuts).map_err(|module| Unwritten::TextualLimit { module })?;
         part(NamesPart::Scopes);
         // A member that read a module the solve holds neither the text nor a record of saw it as
         // unknown: the refusal names the cause, before any scope's unknowns (E13's on-demand
@@ -192,7 +185,11 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
         if let Some(r) = c.member_refusal {
             return Err(Unwritten::Member(r));
         }
-        let ix = c.write_index(solver_alloc).map_err(|module| Unwritten::TextualLimit { module })?;
+        let mut sites = GuardedVec::new_in(solver_alloc);
+        let mut at = GuardedVec::new_in(solver_alloc);
+        cut_sites(&mut sites, &mut at);
+        let mut cuts = GuardedVec::new_in(out_alloc);
+        let ix = c.write_index_at(solver_alloc, &sites, &mut at, &mut cuts).map_err(|module| Unwritten::TextualLimit { module })?;
         let mut keys: GuardedVec<'_, ItemKey> = GuardedVec::with_capacity_in(c.modules.len(), solver_alloc);
         keys.extend(c.modules.iter().filter(|m| !m.foreign && !m.unread && m.text != FragId::MAX).map(|m| m.key));
         keys.sort_unstable();

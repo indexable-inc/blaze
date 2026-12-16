@@ -45,14 +45,14 @@ pub(crate) struct FinishedScopes<'r, 'a> {
     /// Each module's chain up to the root, itself first (`CrateNames::chains`): how a module
     /// no text of the body solve names is reached ([`Outside::chain`]). `None` only under the
     /// planted bug ([`crate::resolve::ReachPlant::Unplaced`]).
-    chains: Option<&'r HashMap<ItemKey, GuardedVec<'a, ItemKey>, Alloc<'a>>>,
+    chains: Option<&'r crate::resolve::ModuleChains<'a>>,
     read: RefCell<GuardedVec<'a, ItemKey>>,
 }
 
 impl<'r, 'a> FinishedScopes<'r, 'a> {
     pub(crate) fn new(
         done: &'r HashMap<ItemKey, Resolved<'a, &'a str>, Alloc<'a>>,
-        chains: Option<&'r HashMap<ItemKey, GuardedVec<'a, ItemKey>, Alloc<'a>>>,
+        chains: Option<&'r crate::resolve::ModuleChains<'a>>,
         alloc: Alloc<'a>,
     ) -> FinishedScopes<'r, 'a> {
         FinishedScopes { done, chains, read: RefCell::new(GuardedVec::new_in(alloc)) }
@@ -187,6 +187,8 @@ pub(crate) struct BodyTree<'r, 'a> {
     pub(crate) members: &'r dyn Fn(ItemKey) -> bool,
     /// A block module's body place (`BodySrc::place`), for a walk out of it.
     pub(crate) places: &'r dyn Fn(ItemKey) -> Option<(ItemKey, u32)>,
+    /// Local item bodies, including those that made no blocks of their own.
+    pub(crate) sites: &'r dyn Fn(&mut GuardedVec<'_, crate::resolve::BodySite>),
     /// Each outermost block module of the body, with the length of its module's finished
     /// textual sequence at the body's place.
     pub(crate) cuts: &'r [(ItemKey, u32)],
@@ -268,7 +270,10 @@ pub(crate) fn solve_body_in<'a, F: ScopeFacts<Name = &'a str>>(
     if let Some(r) = c.member_refusal {
         return Err(Unwritten::Member(r));
     }
-    let ix = c.write_index(work).map_err(|module| Unwritten::TextualLimit { module })?;
+    let mut sites = GuardedVec::new_in(work);
+    (tree.sites)(&mut sites);
+    let ix = c.write_index_at(work, &sites, &mut GuardedVec::new_in(work), &mut GuardedVec::new_in(work))
+        .map_err(|module| Unwritten::TextualLimit { module })?;
     let mut keys: GuardedVec<'_, ItemKey> = GuardedVec::new_in(work);
     keys.extend(c.modules.iter().filter(|m| m.answered == Answered::Text && !m.foreign && !m.unread && m.text != FragId::MAX).map(|m| m.key));
     keys.sort_unstable();

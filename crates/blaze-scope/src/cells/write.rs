@@ -36,7 +36,7 @@ pub(crate) struct WriteIndex<'a, N> {
     /// Each fragment's explicit entries (no `#[macro_export]`): the non-glob bindings a later
     /// import of the same name is a `Duplicate` of.
     explicit: GuardedVec<'a, GuardedVec<'a, (Namespace, N, Def)>>,
-    /// A body's outer blocks have a place in the sequence but no named declaration.
+    /// Bodies and outer blocks have a place in the sequence but no named declaration.
     blocks: HashMap<ModId, GuardedVec<'a, TextualMark>, Alloc<'a>>,
     /// Sparse diagnostic rows, preserving the order within each source list.
     diagnostics: HashMap<ModId, ModuleDiagnostics<'a, N>, Alloc<'a>>,
@@ -46,7 +46,6 @@ pub(crate) struct WriteIndex<'a, N> {
 struct ModuleDiagnostics<'a, N> {
     bad_extern: GuardedVec<'a, N>,
     bad_vis: GuardedVec<'a, usize>,
-    vis_paths: GuardedVec<'a, (Namespace, N)>,
 }
 
 impl<'a, N: crate::Name> Cells<'a, N> {
@@ -77,15 +76,6 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             if self.published_later(origin, frag) {
                 continue;
             }
-            // A `pub(in path)` read through the cells: where it ended (vis.rs); a cell on its
-            // path unknown leaves the scope not the answer.
-            let vis = match self.entry_vis_final(m, ns, name, vis) {
-                Some(v) => v,
-                None => {
-                    unknown += 1;
-                    vis
-                }
-            };
             let binding = Binding { def, vis, origin, expansion: self.depth_u16(frag), state: BindingState::Determined };
             bindings.push(ScopeEntry { ns, name, binding });
         }
@@ -146,6 +136,17 @@ impl<'a, N: crate::Name> Cells<'a, N> {
 
     /// The writer's index over the fragments read so far (made after the run, once).
     pub(crate) fn write_index(&self, alloc: Alloc<'a>) -> Result<WriteIndex<'a, N>, ItemKey> {
+        self.write_index_at(alloc, &[], &mut GuardedVec::new_in(alloc), &mut GuardedVec::new_in(alloc))
+    }
+
+    /// Collect body, block and attribute cuts in one walk of the final fragments.
+    pub(super) fn write_index_at(
+        &self,
+        alloc: Alloc<'a>,
+        sites: &[crate::resolve::BodySite],
+        places: &mut GuardedVec<'_, (ItemKey, u32)>,
+        cuts: &mut GuardedVec<'_, ((ItemKey, u32), u32)>,
+    ) -> Result<WriteIndex<'a, N>, ItemKey> {
         let n = self.frags.len();
         let mut ix = WriteIndex {
             uses: GuardedVec::with_capacity_in(n, alloc),
@@ -157,33 +158,38 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         };
         // Exactly the cuts a separate body solve receives. Group the queries once,
         // including bodies written by expansions and bodies of local items.
-        let mut places = GuardedVec::new_in(alloc);
+        places.extend(sites.iter().map(|site| site.place));
         places.extend(self.modules.iter().filter_map(|m| m.block_at));
         places.sort_unstable();
         places.dedup();
-        let mut cuts = GuardedVec::new_in(alloc);
-        self.textual_cuts(&places, &mut cuts)?;
+        cuts.reserve(places.len());
+        self.textual_cuts(places, cuts)?;
+        let mut mark = |parent, child, place| {
+            // A parent outside a one-group or separate body solve has no fragment
+            // here. Its recorded scope or HeldBody supplies the cut.
+            if let Ok(i) = cuts.binary_search_by_key(&place, |c| c.0) {
+                ix.blocks.entry(parent).or_insert_with(|| GuardedVec::new_in(alloc))
+                    .push(TextualMark { child, len: cuts[i].1 });
+            }
+        };
+        for site in sites {
+            if let Some(&module) = self.by_key.get(&site.module) {
+                mark(module, site.key, site.place);
+            }
+        }
         for md in self.modules.iter() {
             if let (Some(parent), Some(place)) = (md.parent, md.block_at) {
-                // The parent of a separately solved body has no fragment here.
-                // Its cut belongs to HeldBody and is read by BodyWorld instead.
-                if let Ok(i) = cuts.binary_search_by_key(&place, |c| c.0) {
-                    ix.blocks.entry(parent).or_insert_with(|| GuardedVec::new_in(alloc))
-                        .push(TextualMark { child: md.key, len: cuts[i].1 });
-                }
+                mark(parent, md.key, place);
             }
         }
         let empty = || -> ModuleDiagnostics<'a, N> {
-            ModuleDiagnostics { bad_extern: GuardedVec::new_in(alloc), bad_vis: GuardedVec::new_in(alloc), vis_paths: GuardedVec::new_in(alloc) }
+            ModuleDiagnostics { bad_extern: GuardedVec::new_in(alloc), bad_vis: GuardedVec::new_in(alloc) }
         };
         for &(key, name) in self.bad_extern.iter() {
             ix.diagnostics.entry(self.by_key[&key]).or_insert_with(empty).bad_extern.push(name);
         }
         for (i, row) in self.bad_vis.iter().enumerate() {
             ix.diagnostics.entry(row.at.module).or_insert_with(empty).bad_vis.push(i);
-        }
-        for &(m, ns, name) in self.vis_paths.keys() {
-            ix.diagnostics.entry(m).or_insert_with(empty).vis_paths.push((ns, name));
         }
         for (i, &(f, _)) in self.r8.iter().enumerate() {
             ix.r8.entry(f).or_insert_with(|| GuardedVec::new_in(alloc)).push(i);
@@ -234,7 +240,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
             for &name in rows.bad_extern.iter() {
                 out.errors.push(ScopeError::ExternCrate { name });
             }
-            self.vis_errors(m, &rows.bad_vis, &rows.vis_paths, &ix.call, out);
+            self.vis_errors(&rows.bad_vis, &ix.call, out);
         }
         // The walk: (fragment, next slot, next import, the module's own fragment or a
         // `#[macro_use]` child's carried out). Slots and imports merge by text position.
@@ -413,11 +419,6 @@ impl<'a, N: crate::Name> Cells<'a, N> {
     pub(crate) fn first_unknown(&self, ix: &WriteIndex<'_, N>, module: ItemKey) -> &'static str {
         let Some(&m) = self.by_key.get(&module) else { return "no_module" };
         let Some(md) = usize::try_from(m).ok().and_then(|i| self.modules.get(i)) else { return "no_module" };
-        for (&(ns, name), &(_, vis, origin, frag)) in md.explicit.iter() {
-            if !self.published_later(origin, frag) && self.entry_vis_final(m, ns, name, vis).is_none() {
-                return "entry_vis_final";
-            }
-        }
         for imports in md.named.values() {
             for &j in imports.iter() {
                 if let Some(it) = usize::try_from(j).ok().and_then(|i| self.items.get(i)) {

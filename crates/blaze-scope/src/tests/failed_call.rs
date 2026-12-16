@@ -49,6 +49,7 @@ macro_rules! make {
 }
 make!(struct foo);
 pub fn here() {}
+pub mod relay { pub use crate::*; }
 ";
 
 static TEXTS: Texts = Texts(&[&[("/user/main.rs", USER)], &[("/std/lib.rs", STD)], &[("/maker/lib.rs", MAKER)]]);
@@ -104,6 +105,11 @@ fn a_name_a_failed_call_could_have_written_names_the_call() {
         other => panic!("`foo` must be unknown behind the failed `make!`; got {other:?}"),
     };
     let failed = FailedCall::of(&names, &error, "foo").unwrap_or_else(|| panic!("the refusal joins its failed call: {error}"));
+    let relay = names.try_lookup(names.root(2), Namespace::Types, "relay").expect("read").expect("relay").def.key;
+    let through = names.try_lookup(relay, Namespace::Values, "foo").expect_err("the glob reached a refused expansion");
+    assert_eq!(through.why, error.why);
+    assert!(names.try_lookup(relay, Namespace::Values, "here").expect("read").is_some());
+    assert!(names.try_lookup(names.root(1), Namespace::Values, "foo").expect("complete walk").is_none());
     assert!(!failed.implicit);
     assert_eq!(failed.path, "make");
     let shown = format!("{failed}");
