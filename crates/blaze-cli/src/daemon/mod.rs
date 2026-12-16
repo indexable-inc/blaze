@@ -2,6 +2,7 @@
 //! cache hit. Every request still goes through the ordinary command's verifier.
 
 mod client;
+mod env;
 mod protocol;
 mod server;
 #[cfg(test)]
@@ -224,16 +225,30 @@ enum Target {
     Remote,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnvKind {
+    Compiler,
+    Guest,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Route {
+    target: Target,
+    env_kind: EnvKind,
+}
+
 // Both peers classify the same command words. Only the parser can distinguish
 // a remote positional from e.g. an --origin value. Leave guest words untouched.
-fn route(argv: &[String]) -> io::Result<Option<Target>> {
-    if !matches!(argv.first().map(String::as_str), Some("check" | "build" | "run" | "test")) {
-        return Ok(None);
-    }
+fn route(argv: &[String]) -> io::Result<Option<Route>> {
+    let env_kind = match argv.first().map(String::as_str) {
+        Some("check" | "build") => EnvKind::Compiler,
+        Some("run" | "test") => EnvKind::Guest,
+        Some(_) | None => return Ok(None),
+    };
     let end = argv.iter().position(|word| word == "--").unwrap_or(argv.len());
     let command = &argv[..end];
     if command.len() == 1 {
-        return Ok(Some(Target::Workspace));
+        return Ok(Some(Route { target: Target::Workspace, env_kind }));
     }
     // Only a leading JSON object is a command spec. A --grants value can
     // itself be JSON and belongs to the ordinary flag parser.
@@ -279,133 +294,31 @@ fn route(argv: &[String]) -> io::Result<Option<Target>> {
         )) {
             return Ok(None);
         }
-        return Ok(Some(Target::Remote));
+        return Ok(Some(Route { target: Target::Remote, env_kind }));
     }
-    Ok((flags.raw_grants.is_empty() && flags.grants_specs.is_empty()).then_some(Target::Workspace))
-}
-
-// Keep secrets off the wire. Overlay only shell-local presentation, directory,
-// transport and runtime controls read from the request's Env. Overlay entries
-// take precedence over semantic prefixes, including BLAZE_*.
-const OVERLAY: &[&str] = &[
-    "PWD", "OLDPWD", "_", "COLUMNS", "LINES", "TERM", "NO_COLOR", "CLICOLOR_FORCE",
-    "TERM_PROGRAM", "COLORTERM", "COLORFGBG", "DISPLAY", "WAYLAND_DISPLAY", "TF_BUILD",
-    "BLAZE_DAEMON", "BLAZE_NO_DAEMON",
-    "BLAZE_UI", "BLAZE_THEME", "BLAZE_NO_UPDATE_CHECK", "BLAZE_NO_TELEMETRY",
-    crate::engine_start::LAUNCHER_ENV, crate::fast_run::BLAZE_INPROC_ENV,
-    "BLAZE_TEST_PROCESSES", "BLAZE_TEST_TIMEOUT",
-];
-const ENV_ID: &str = "BLZD_ENV_DIGEST";
-
-// The allowlist is fixed. Index both sides' duplicate checks by its slots,
-// independent of how many entries the environment already contains.
-fn overlay_slot(key: &str) -> Option<usize> {
-    OVERLAY.iter().position(|&name| name == key)
-}
-
-// Only fixed compiler/runtime inputs may be inherited from the resident.
-// Ignore unrelated shell state on both sides, including in the request Env.
-fn semantic_env(key: &str) -> bool {
-    if key == "BLAZE_DAEMON_IDLE_SECS" {
-        return false;
-    }
-    matches!(key,
-        "PATH" | "HOME" | "TMPDIR" | "TMP" | "TEMP" | "USER" | "TZ" | "LANG" |
-        "CC" | "CXX" | "AR" | "LD" | "RANLIB" | "CFLAGS" | "CXXFLAGS" | "CPPFLAGS" | "LDFLAGS" |
-        "SDKROOT" | "DEVELOPER_DIR" | "TOOLCHAINS" | "MACOSX_DEPLOYMENT_TARGET" | "IPHONEOS_DEPLOYMENT_TARGET" |
-        "NIX_CFLAGS_COMPILE" | "NIX_LDFLAGS" | "LD_LIBRARY_PATH" | "LD_PRELOAD" | "LIBRARY_PATH" |
-        "CPATH" | "C_INCLUDE_PATH" | "CPLUS_INCLUDE_PATH" | "CARGO" | "RUSTC" | "RUSTDOC" |
-        "RUSTFLAGS" | "RUSTDOCFLAGS" | "RUST_BACKTRACE" | "RUST_LIB_BACKTRACE" | "RUST_LOG" |
-        "OUT_DIR" | "TARGET" | "HOST" | "PROFILE" | "OPT_LEVEL" | "DEBUG" |
-        "CI" | "GITHUB_ACTIONS" | "GITHUB_REPOSITORY" | "GITHUB_BASE_REF" |
-        "GITHUB_REF_NAME" | "GITHUB_STEP_SUMMARY" | "GITHUB_TOKEN" | "GH_TOKEN" |
-        "ACTIONS_ID_TOKEN_REQUEST_URL" | "ACTIONS_ID_TOKEN_REQUEST_TOKEN" | "REQUEST_METHOD"
-    ) || ["BLAZE_", "__BLAZE_", "CARGO_", "RUSTC_", "RUSTUP_", "PKG_CONFIG", "OPENSSL_", "XDG_", "SSL_", "LC_", "DYLD_"]
-        .iter().any(|prefix| key.starts_with(*prefix))
-        // blaze_http::proxy distinguishes spellings and checks REQUEST_METHOD
-        // for CGI. Fold case for selection only, hash the original key.
-        || ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"]
-            .iter().any(|name| key.eq_ignore_ascii_case(name))
-}
-
-// Hash and materialize the fixed entries from the same snapshot. A second
-// walk could expose a different environment than the one we authenticated.
-struct Environment {
-    wire: Vec<(String, String)>,
-    fixed: std::collections::BTreeMap<String, String>,
-}
-
-fn environment(entries: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>) -> io::Result<Environment> {
-    let mut pairs = Vec::new();
-    let mut seen = [false; OVERLAY.len()];
-    let mut fixed = std::collections::BTreeMap::new();
-    let mut left = protocol::MAX_FRAME_BYTES;
-    for (key, value) in entries {
-        if key == RESIDENT {
-            continue;
-        }
-        let key = key.into_string().map_err(|_| io::Error::other("non-UTF8 environment key"))?;
-        let slot = overlay_slot(&key);
-        if slot.is_none() && !semantic_env(&key) {
-            continue;
-        }
-        left = left.checked_sub(key.len()).and_then(|n| n.checked_sub(value.len()))
-            .ok_or_else(|| invalid(ProtocolError::OversizedFrame))?;
-        // Vars::given holds text only. Refuse before submission if it cannot
-        // reproduce the native world's byte-valued get_os lookups.
-        let value = value.into_string().map_err(|_| io::Error::other("non-UTF8 environment value"))?;
-        if key.contains('\0') || value.contains('\0') {
-            return Err(io::Error::other("NUL in environment"));
-        }
-        if let Some(slot) = slot {
-            if seen[slot] {
-                return Err(io::Error::other("duplicate environment key"));
-            }
-            seen[slot] = true;
-            pairs.push((key, value));
-        } else if fixed.insert(key, value).is_some() {
-            return Err(io::Error::other("duplicate environment key"));
-        }
-        if fixed.len() + pairs.len() >= protocol::MAX_ENV_ENTRIES {
-            return Err(invalid(ProtocolError::TooManyItems));
-        }
-    }
-    let mut hash = blaze_blake3::Hasher::new_derive_key("blazed semantic environment v2");
-    for (key, value) in &fixed {
-        hash.update(key.as_bytes()).update(&[0]).update(value.as_bytes()).update(&[0]);
-    }
-    pairs.push((ENV_ID.into(), hex(&hash.finalize())));
-    Ok(Environment { wire: pairs, fixed })
-}
-
-fn request_env(local: Environment, subset: &[(String, String)]) -> io::Result<bstd::env::Vars> {
-    let Some((digest, overlay)) = subset.split_last() else {
-        return Err(io::Error::other(server::Refused));
-    };
-    if Some(digest) != local.wire.last() || overlay.len() > OVERLAY.len() {
-        return Err(io::Error::other(server::Refused));
-    }
-    let mut vars: Vec<_> = local.fixed.into_iter().collect();
-    let mut seen = [false; OVERLAY.len()];
-    for (key, value) in overlay {
-        let slot = overlay_slot(key).ok_or_else(|| io::Error::other(server::Refused))?;
-        if seen[slot] || value.contains('\0') {
-            return Err(io::Error::other(server::Refused));
-        }
-        seen[slot] = true;
-        vars.push((key.clone(), value.clone()));
-    }
-    vars.push((RESIDENT.into(), DAEMONIZED_MARKER_VALUE.into()));
-    Ok(bstd::env::Vars::given(vars))
+    Ok((flags.raw_grants.is_empty() && flags.grants_specs.is_empty())
+        .then_some(Route { target: Target::Workspace, env_kind }))
 }
 
 struct Request {
+    route: Route,
     cwd: PathBuf,
     argv: Vec<String>,
     env_subset: Vec<(String, String)>,
     tty_cols: Option<u16>,
     color: bool,
     coverage: Option<std::sync::Arc<std::sync::Mutex<watch::Coverage>>>,
+}
+
+impl Request {
+    fn verify_env(
+        &self,
+        entries: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+    ) -> io::Result<bstd::env::Vars> {
+        env::RequestEnv::verify(self.route.env_kind, entries, &self.env_subset)
+            .map(env::RequestEnv::into_vars)
+            .map_err(io::Error::other)
+    }
 }
 
 enum ClientDispatch {
@@ -435,10 +348,7 @@ pub(super) fn dispatch(
             let world = bstd::io::NativeWorld {
                 root: &request.cwd,
                 threads: host.cores().get().clamp(1, 8),
-                env: request_env(
-                    environment(std::env::vars_os()).map_err(|_| io::Error::other(server::Refused))?,
-                    &request.env_subset,
-                )?,
+                env: request.verify_env(std::env::vars_os())?,
                 args: bstd::args::ArgList::given(core::mem::take(&mut request.argv)),
                 host_name: host.name(),
                 seed: None,
