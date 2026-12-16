@@ -8,25 +8,26 @@ use blaze_lir::builder::{AsmOperand, AsmPiece, MemAttrs, Param, RegKind, Sink, V
 use blaze_lir::func::{AsmOperandKind, AsmPieceRec, AsmRec, Conv, FnAttrs, RefKind, SlotId};
 use blaze_lir::{Builder, Flags, Ty, Value as Ssa, VerifiedFunc};
 use blaze_own::Alloc;
+use blaze_own::cap::Vec as CapVec;
 use blaze_tier::{Emitted, Named, Names, Outside, RoutinePlaces};
 use blaze_typeck::typed_body::{
     ASM_CONST_PIECE, AggregateKind, AirTy, AsmArch, AssertKind, BinOp, Callee, CalleeId, ConstId,
     ConstKind, Local, LoweringHints, Operand, PlaceId, PortableTy, PortableTys, StmtKind, Unwind,
     Value, VerifiedLowering, ref_flags, verify_lowering_in,
 };
-use blaze_typeck::{AdtKind, BodyView, Checked, FnSig, ItemKey, LangItem, PNode, PTy};
+use blaze_typeck::{Adt, AdtKind, BodyView, Checked, FnSig, ItemKey, LangItem, PNode, PTy};
 
 use crate::abi_split_result::{self, Boundary, SplitColdVariantAbi, SplitColdVariantPlan, Transport};
 use crate::drop_lower::{self, DropAnalysis};
 use crate::body_lower::{CalleeTarget, ContractAssumeMode, DirectAirLowering, LowerEntry, LoweredAir, lower_checked_direct};
 use crate::guarded::guard;
-use crate::instance::PtyMap;
+use crate::instance::{PtyMap, ground};
 use crate::intrinsics::target::{self, Target};
 use crate::intrinsics::{self, Arg, Call, GenericArg, IntrinsicCx, IntrinsicError, Out, VaListAbi, Which};
-use crate::layout::{DynChain, Fields, LayoutCx, LayoutId, Layouts, TagEncoding, Tail, Variants};
+use crate::layout::{DynChain, Fields, LayoutCx, LayoutError, LayoutId, Layouts, Refusal, TagEncoding, Tail, Variants};
 use crate::lower_lir::{
     BitFieldLayout, BoxDropCall, CallAbi, CallPass, CoroutinePlan, DropFlags, DropProjection, DropState,
-    DropTarget, DynamicReceiverPlan, EnumTag, FieldLayout, IndirectReceiver, IntrinsicResult,
+    DropTarget, DynamicReceiverPlan, EnumTag, FieldAt, FieldLayout, IndirectReceiver, IntrinsicResult,
     IntrinsicValue, LayoutKind, NeedsDrop, StageBAsm, StageBError, StageBIntrinsic, StageBLowerCx,
     StageBOpts, TypeLayout, UnsizeCopy, UnsizeMetadata, UnsizePlan, VerifiedStageB, WitnessPlan,
     lower_do_machine_to_lir_with_allocator, lower_lowering_to_b_with_allocator,
@@ -1365,6 +1366,111 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
         Ok((dest, indirect))
     }
 
+    fn unwrap_field_owner(&self, mut ty: PTy) -> (PTy, Option<Adt<'g>>) {
+        let adts = self.adts;
+        loop {
+            match self.ground_node(ty) {
+                Ok(PNode::Pat(base, _)) => ty = base,
+                Ok(PNode::Adt(item, _)) => return (ty, adts.adt(item).filter(|adt| adt.kind == AdtKind::Enum)),
+                Ok(PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+                   | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..)
+                   | PNode::Union(_) | PNode::Ref(..) | PNode::OutRef(_)
+                   | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(_)
+                   | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
+                   | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(_)
+                   | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer
+                   | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(_)
+                   | PNode::Dynamic(_) | PNode::ExTrait(..) | PNode::ExProj { .. }
+                   | PNode::ExAuto(_) | PNode::Foreign(_)) | Err(_) => return (ty, None),
+            }
+        }
+    }
+
+    fn is_array_literal(&self, ty: AirTy) -> bool {
+        self.array_literal_tys.get(ty.index() / 64)
+            .is_some_and(|bits| bits & (1u64 << (ty.0 % 64)) != 0)
+    }
+
+    /// Index the declaration order used by Layouts::parts without grounding siblings.
+    fn field_ground_type(&mut self, ty: PTy, index: usize) -> Result<PTy, Refusal> {
+        let cx = &mut self.layout_cx;
+        let view = cx.ground.view();
+        let facts = cx.facts;
+        let missing = Refusal::Malformed("a field past its ground declaration");
+        let node = view.node(ty).map_err(|_| Refusal::Malformed("a type past the ground table"))?;
+        let (types, field, args, named) = match node {
+            PNode::Tuple(list) | PNode::Record(_, list) | PNode::Union(list) => {
+                let fields = view.list(list).map_err(|_| Refusal::Malformed("a list past the ground table"))?;
+                return fields.get(index).copied().ok_or(missing);
+            }
+            PNode::Array(elem, _) | PNode::Slice(elem) | PNode::Pat(elem, _) => {
+                return (index == 0).then_some(elem).ok_or(missing);
+            }
+            PNode::Adt(key, args) => {
+                let adt = facts.adt(key).ok_or(Refusal::NoAdt(key))?;
+                if adt.generics != args.len {
+                    return Err(Refusal::Malformed("an ADT type whose argument count is not its generic count"));
+                }
+                let field = adt.fields.get(index).ok_or(missing)?;
+                (adt.types, field.ty, args, Some((key, field.name)))
+            }
+            PNode::Closure { owner, ordinal, args } => {
+                if index != 0 { return Err(missing); }
+                let c = facts.closure(owner, ordinal).ok_or(Refusal::NoClosure { owner, ordinal })?;
+                (c.types, c.env, args, None)
+            }
+            PNode::Coroutine { owner, ordinal, args } => {
+                if index != 0 { return Err(missing); }
+                let c = facts.coroutine(owner, ordinal).ok_or(Refusal::NoCoroutine { owner, ordinal })?;
+                (c.types, c.env, args, None)
+            }
+            PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
+            | PNode::Str | PNode::Never | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..)
+            | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Future(..) | PNode::Param(_)
+            | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer | PNode::Error
+            | PNode::ConstValue { .. } | PNode::ConstParam(_) | PNode::Dynamic(_)
+            | PNode::ExTrait(..) | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) =>
+                return Err(missing),
+        };
+        // Grounding can grow the table that owns the argument list.
+        let args = view.list(args).map_err(|_| Refusal::Malformed("a list past the ground table"))?;
+        let copied;
+        let args: &[PTy] = if args.is_empty() {
+            &[]
+        } else {
+            copied = with alloc = cx.scratch { guard(CapVec::from_slice(args), cx.scratch) };
+            copied.0.as_slice()
+        };
+        ground(types, field, args, cx.ground, cx.scratch, facts).map_err(|error| match named {
+            Some((adt, name)) => Refusal::FieldGround { adt, field: index as u32, name, error },
+            None => Refusal::Ground(error),
+        })
+    }
+
+    fn field_row(
+        &self, id: LayoutId, index: u32, ty: PTy, owner: AirTy,
+    ) -> Result<FieldLayout, StageBError> {
+        let offset = self.layouts.field_offset(id, index).ok_or(StageBError::Layout { ty: owner })?;
+        let bit = self.layouts.field_bit_layout(id, index).map(|span| BitFieldLayout {
+            bit_offset: span.bit_offset,
+            bit_width: span.bit_width,
+            signed: span.signed,
+        });
+        Ok(FieldLayout { ty: self.ground_to_air.get(ty), offset, bit })
+    }
+
+    fn single_field_at(
+        &mut self, id: LayoutId, field_owner: PTy, flat_index: usize, index: u32,
+        owner: AirTy, container_size: u64,
+    ) -> Result<Option<FieldAt>, StageBError> {
+        let ty = self.field_ground_type(field_owner, flat_index).map_err(|why| {
+            self.failure = Some(crate::shims::layout_error(LayoutError { ty: field_owner, why }));
+            StageBError::Layout { ty: owner }
+        })?;
+        let field = self.field_row(id, index, ty, owner)?;
+        Ok(Some(FieldAt { field, container_size }))
+    }
+
     fn field_rows(
         &mut self,
         id: LayoutId,
@@ -1377,19 +1483,8 @@ impl<'b, 'g, 't, A: Allocator + Copy> LowerCx<'b, 'g, 't, A> {
             self.field_types.get(first..end).ok_or(StageBError::Layout { ty: owner })?;
         self.fields.reserve(field_types.len());
         for (index, &ty) in field_types.iter().enumerate() {
-            let field = self.ground_to_air.get(ty);
-            let offset = self
-                .layouts
-                .field_offset(id, index as u32)
-                .ok_or(StageBError::Layout { ty: owner })?;
-            let bit = self.layouts.field_bit_layout(id, index as u32).map(|span| {
-                BitFieldLayout {
-                    bit_offset: span.bit_offset,
-                    bit_width: span.bit_width,
-                    signed: span.signed,
-                }
-            });
-            self.fields.push(FieldLayout { ty: field, offset, bit });
+            let field = self.field_row(id, index as u32, ty, owner)?;
+            self.fields.push(field);
         }
         Ok(())
     }
@@ -2341,6 +2436,109 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         Ok(crate::dyn_tail::tail_offset(builder, self.dyn_tail(ty)?, vtable))
     }
 
+    fn field_at(
+        &mut self, ty: AirTy, variant: Option<u32>, index: u32, _: &PortableTys,
+    ) -> Result<Option<FieldAt>, StageBError> {
+        let id = self.layout_id(ty)?;
+        let row = *self.layouts.get(id);
+        let storage = self.storage(id, ty)?;
+        let portable = self.body.tys().get(ty).ok_or(StageBError::Layout { ty })?;
+        if matches!(storage.kind, LayoutKind::WidePointer(_))
+            || matches!(portable, PortableTy::Slice(_) | PortableTy::Str | PortableTy::DynTrait(_))
+        {
+            return Ok(None);
+        }
+        let (field_owner, enum_decl) = self.unwrap_field_owner(row.ty);
+        let (field_id, selected, len) = match row.variants {
+            Variants::Multiple { encoding, .. } => {
+                if encoding == TagEncoding::TbiTopByte {
+                    return Err(StageBError::Layout { ty });
+                }
+                let Some(v) = variant else { return Ok(None); };
+                let variant_id = self.layouts.variant(id, v).ok_or(StageBError::Layout { ty })?;
+                let len = match self.layouts.get(variant_id).fields {
+                    Fields::Struct { len, .. } => len,
+                    Fields::Primitive => return Ok(None),
+                    Fields::Array { .. } | Fields::Union { .. } => return Err(StageBError::Layout { ty }),
+                };
+                (variant_id, v, len)
+            }
+            Variants::Single { index: single } => {
+                if self.layouts.discriminant(id, single).is_some() {
+                    let Some(v) = variant else { return Ok(None); };
+                    if v != single { return Err(StageBError::Layout { ty }); }
+                }
+                match row.fields {
+                    Fields::Primitive => return Ok(None),
+                    Fields::Array { elem, stride, count } => {
+                        if !self.is_array_literal(ty) || u64::from(index) >= count {
+                            return Ok(None);
+                        }
+                        let elem = self.ground_to_air.get(self.layouts.get(elem).ty);
+                        let field = FieldLayout::byte(elem, u64::from(index) * stride);
+                        return Ok(Some(FieldAt { field, container_size: storage.size }));
+                    }
+                    Fields::Struct { len, .. } | Fields::Union { count: len } => {
+                        if matches!(portable, PortableTy::SharedRef(_) | PortableTy::MutRef(_)
+                            | PortableTy::OutRef(_) | PortableTy::RawConst(_) | PortableTy::RawMut(_))
+                        {
+                            return Ok(None);
+                        }
+                        (id, single, len)
+                    }
+                }
+            }
+        };
+        let start = match enum_decl {
+            Some(adt) => adt.variants.get(selected as usize)
+                .ok_or(StageBError::Layout { ty })?.fields.start as usize,
+            // Structural unions are the only non-ADT multi-variant layouts.
+            // Each variant contributes exactly one member to the flat list.
+            None if matches!(row.variants, Variants::Multiple { .. })
+                || matches!(portable, PortableTy::Union(_)) => selected as usize,
+            None => 0,
+        };
+        if index >= len { return Ok(None); }
+        let flat = start.checked_add(index as usize).ok_or(StageBError::Layout { ty })?;
+        self.single_field_at(field_id, field_owner, flat, index, ty, storage.size)
+    }
+
+    fn single_enum_variant(&mut self, ty: AirTy, _: &PortableTys) -> Result<Option<u32>, StageBError> {
+        let id = self.layout_id(ty)?;
+        let row = *self.layouts.get(id);
+        let storage = self.storage(id, ty)?;
+        let portable = self.body.tys().get(ty).ok_or(StageBError::Layout { ty })?;
+        if matches!(storage.kind, LayoutKind::WidePointer(_))
+            || matches!(portable, PortableTy::Slice(_) | PortableTy::Str | PortableTy::DynTrait(_))
+        {
+            return Ok(None);
+        }
+        match row.variants {
+            Variants::Multiple { encoding: TagEncoding::TbiTopByte, .. } => Err(StageBError::Layout { ty }),
+            Variants::Multiple { .. } => Ok(None),
+            Variants::Single { index } => {
+                if matches!(row.fields, Fields::Struct { .. } | Fields::Union { .. })
+                    && !matches!(
+                        portable,
+                        PortableTy::SharedRef(_)
+                            | PortableTy::MutRef(_)
+                            | PortableTy::OutRef(_)
+                            | PortableTy::RawConst(_)
+                            | PortableTy::RawMut(_)
+                    )
+                {
+                    let (_, enum_decl) = self.unwrap_field_owner(row.ty);
+                    if let Some(adt) = enum_decl
+                        && adt.variants.get(index as usize).is_none()
+                    {
+                        return Err(StageBError::Layout { ty });
+                    }
+                }
+                Ok(self.layouts.discriminant(id, index).map(|_| index))
+            }
+        }
+    }
+
     fn layout_of(&mut self, ty: AirTy, _: &PortableTys) -> Result<TypeLayout<'_>, StageBError> {
         let id = self.layout_id(ty)?;
         let row = *self.layouts.get(id);
@@ -2356,24 +2554,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
         self.variants.clear();
         self.tags.clear();
         self.discriminants.clear();
-        let mut field_owner = row.ty;
-        let adts = self.adts;
-        let enum_decl = loop {
-            match self.ground_node(field_owner) {
-                Ok(PNode::Pat(base, _)) => field_owner = base,
-                Ok(PNode::Adt(item, _)) => break adts.adt(item).filter(|adt| adt.kind == AdtKind::Enum),
-                Ok(PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_)
-                   | PNode::Str | PNode::Never | PNode::Tuple(_) | PNode::Record(..)
-                   | PNode::Union(_) | PNode::Ref(..) | PNode::OutRef(_)
-                   | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(_)
-                   | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Closure { .. }
-                   | PNode::Future(..) | PNode::Coroutine { .. } | PNode::Param(_)
-                   | PNode::Alias { .. } | PNode::Opaque(..) | PNode::Infer
-                   | PNode::Error | PNode::ConstValue { .. } | PNode::ConstParam(_)
-                   | PNode::Dynamic(_) | PNode::ExTrait(..) | PNode::ExProj { .. }
-                   | PNode::ExAuto(_) | PNode::Foreign(_)) | Err(_) => break None,
-            }
-        };
+        let (field_owner, enum_decl) = self.unwrap_field_owner(row.ty);
         let kind = match row.variants {
             Variants::Multiple { tag, tag_offset, encoding, count, .. } => {
                 if encoding == TagEncoding::TbiTopByte {
@@ -2442,9 +2623,7 @@ impl<A: Allocator + Copy> StageBLowerCx for LowerCx<'_, '_, '_, A> {
                     Fields::Primitive => {}
                     Fields::Array { elem, stride, count } => {
                         // Only array literals need one field row per element.
-                        if self.array_literal_tys.get(ty.index() / 64)
-                            .is_some_and(|bits| bits & (1u64 << (ty.0 % 64)) != 0)
-                        {
+                        if self.is_array_literal(ty) {
                             let elem = self.layouts.get(elem).ty;
                             let field = self.ground_to_air.get(elem);
                             if let Ok(reserve) = usize::try_from(count) {
@@ -2760,6 +2939,71 @@ pub(super) fn cached_drop_answer<A: Allocator + Copy>(
     let answer = query()?;
     answers.set(ty, answer);
     Ok(answer)
+}
+
+#[cfg(test)]
+#[test]
+fn wide_tuple_projections_leave_field_directories_empty() {
+    use blaze_typeck::UintTy;
+    use blaze_typeck::typed_body::{
+        AirBodyBuilder, BlockDecl, BlockKind, LocalDecl, LocalKind, Place, Range, Span, Statement,
+    };
+    use crate::layout::{LayoutFacts, tests::{G, World}};
+    use crate::{OverflowChecks, UbChecks, UsingCapList};
+
+    struct Facts(World);
+
+    impl Adts for Facts {
+        fn adt(&self, item: ItemKey) -> Option<Adt<'_>> { self.0.adt(item) }
+        fn facts(&self) -> &dyn LayoutFacts { &self.0 }
+        fn overflow_checks(&self) -> OverflowChecks { OverflowChecks::Off }
+        fn ub_checks(&self) -> UbChecks { UbChecks::Off }
+        fn drop_impl(
+            &self, _: PTy, _: &mut blaze_typeck::PortableTys<'_>,
+        ) -> Result<Option<ItemKey>, BuildError> {
+            Ok(None)
+        }
+    }
+
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let mut tys = PortableTys::new();
+        let unit = tys.push(PortableTy::Unit);
+        let word = tys.push(PortableTy::U64);
+        let members = tys.push_list(&[word; 64]);
+        let tuple = tys.push(PortableTy::Tuple(members));
+        let mut body = guard(AirBodyBuilder::new(tys), alloc);
+        for (ty, kind) in [(unit, LocalKind::Return), (tuple, LocalKind::Param(0))] {
+            let local = Local(body.0.locals.len() as u32);
+            body.0.locals.push(LocalDecl {
+                ty, kind, mutable: true, drop_context: None, region_alloc: false,
+            });
+            body.0.places.push(Place { local, parent: None, projection: None, ty });
+        }
+        body.0.statements.push(Statement { span: Span::default(), kind: StmtKind::Return });
+        body.0.blocks.push(BlockDecl { kind: BlockKind::Normal, stmts: Range { start: 0, end: 1 } });
+
+        let mut g = G::new();
+        let u64_ty = g.n(PNode::Uint(UintTy::U64));
+        let ground_types = [g.tuple(&[]), u64_ty, g.tuple(&[u64_ty; 64])];
+        let input = StageInput {
+            body: verify_lowering_in(body.0.as_lowering(None), alloc).unwrap(),
+            owner: ItemKey(1), entry: None, using_caps: UsingCapList::EMPTY,
+            ground_types: &ground_types, refs: &[], callees: &[],
+        };
+        let mut subst = Subst { args: &[], ground: &mut g.t, scratch: alloc };
+        let facts = Facts(World::default());
+        let mut cx = LowerCx::new(&input, None, &mut subst, &facts, None, None, alloc).unwrap();
+        for index in 0..64 {
+            let field = FieldLayout::byte(Some(word), u64::from(index) * 8);
+            assert_eq!(
+                cx.field_at(tuple, None, index, &body.0.tys).unwrap(),
+                Some(FieldAt { field, container_size: 64 * 8 }),
+            );
+            assert!(cx.fields.is_empty() && cx.field_types.is_empty());
+        }
+        assert_eq!(cx.field_at(tuple, None, 64, &body.0.tys).unwrap(), None);
+    }
 }
 
 #[cfg(test)]

@@ -363,6 +363,12 @@ impl Grace {
     pub fn passed(self) -> bool {
         oldest() > self.0
     }
+
+    fn include_in_min(self, minimum: &mut Option<Grace>) {
+        if !matches!(*minimum, Some(min) if min <= self) {
+            *minimum = Some(self);
+        }
+    }
 }
 
 /// Which graces had passed when it was taken, from one scan of every thread's slot: a grace
@@ -399,12 +405,39 @@ pub struct Limbo {
     // One owner retires values of several types (blaze-cas: a view, chunks and owned values).
     // dyn: boxed once per retire, on the writer's side, and only ever dropped.
     held: Vec<(Grace, Box<dyn Send + Sync>)>,
+    // Minimum held grace, or None when empty. Recomputed on unwind if drop or allocation panics.
+    min_grace: Option<Grace>,
+    #[cfg(test)]
+    held_visits: usize,
+}
+
+/// Restores `Limbo::min_grace` if `retain` or `extract_if` unwinds (panicking `Drop` or OOM).
+struct MinSync<'a> {
+    limbo: &'a mut Limbo,
+    synced: bool,
+}
+
+impl Drop for MinSync<'_> {
+    fn drop(&mut self) {
+        if !self.synced {
+            let mut min = None;
+            for (grace, _) in &self.limbo.held {
+                grace.include_in_min(&mut min);
+            }
+            self.limbo.min_grace = min;
+        }
+    }
 }
 
 impl Limbo {
     /// An empty limbo; `const`, so a table in a `static` keeps one (hir-ty's interner index).
     pub const fn new() -> Limbo {
-        Limbo { held: Vec::new() }
+        Limbo {
+            held: Vec::new(),
+            min_grace: None,
+            #[cfg(test)]
+            held_visits: 0,
+        }
     }
 
     /// Holds `value`, unlinked before `grace` started, until `grace` has passed. One grace may
@@ -424,6 +457,7 @@ impl Limbo {
         // layout are a `Box<T>`'s; from here the limbo owns the value and drops it once passed.
         let boxed: Box<T> = unsafe { Box::from_raw(boxed.cast::<T>()) };
         self.held.push((grace, boxed));
+        grace.include_in_min(&mut self.min_grace);
     }
 
     /// Holds `value`, unlinked just now, under a grace of its own.
@@ -433,29 +467,77 @@ impl Limbo {
 
     /// Drops what has passed its grace; says how many values it dropped.
     pub fn collect(&mut self) -> usize {
-        if self.held.is_empty() {
+        let Some(min) = self.min_grace else { return 0 };
+        let oldest = oldest();
+        if min.0 >= oldest {
             return 0;
         }
-        let oldest = oldest();
-        let before = self.held.len();
-        self.held.retain(|(grace, _)| grace.0 >= oldest);
-        before - self.held.len()
+        let mut sync = MinSync { limbo: self, synced: false };
+        let before = sync.limbo.held.len();
+        let mut next_min = None;
+        #[cfg(test)]
+        let mut visits = 0usize;
+        sync.limbo.held.retain(|(grace, _)| {
+            #[cfg(test)]
+            {
+                visits += 1;
+            }
+            if grace.0 < oldest {
+                return false;
+            }
+            grace.include_in_min(&mut next_min);
+            true
+        });
+        #[cfg(test)]
+        {
+            sync.limbo.held_visits += visits;
+        }
+        sync.limbo.min_grace = next_min;
+        sync.synced = true;
+        before - sync.limbo.held.len()
     }
 
     /// Takes out what had passed its grace by `horizon`, for the caller to drop once it has let
     /// go of what guards this limbo ([`Passed`]). For a limbo behind a lock other threads wait
     /// on: the scan of every thread's slot that says which graces passed is the caller's,
     /// taken before it locks ([`Horizon::now`], as [`scans`] asks), and a value's drop (a free
-    /// of a table, as big as the table) runs after the lock is let go. Here it is a walk of the
-    /// held graces. [`Limbo::collect`] is for an owner no other thread waits on.
+    /// of a table, as big as the table) runs after the lock is let go. Checking `min_grace` takes
+    /// O(1). We walk the held graces only when at least one has passed.
+    /// [`Limbo::collect`] is for an owner no other thread waits on.
     pub fn collect_passed(&mut self, horizon: Horizon) -> Passed {
-        if !self.held.iter().any(|(grace, _)| horizon.passed(*grace)) {
+        let Some(min) = self.min_grace else { return Passed(Vec::new()) };
+        if !horizon.passed(min) {
             return Passed(Vec::new());
         }
+        let mut sync = MinSync { limbo: self, synced: false };
+        let mut next_min = None;
+        #[cfg(test)]
+        let mut visits = 0usize;
         // alloc: the passed values' list, dropped by the caller with its lock let go; charged to
         // the tag it runs under, as the limbo's own list is
-        let passed = self.held.extract_if(.., |(grace, _)| horizon.passed(*grace));
-        Passed(passed.map(|(_, value)| value).collect())
+        let values = sync
+            .limbo
+            .held
+            .extract_if(.., |(grace, _)| {
+                #[cfg(test)]
+                {
+                    visits += 1;
+                }
+                if horizon.passed(*grace) {
+                    return true;
+                }
+                grace.include_in_min(&mut next_min);
+                false
+            })
+            .map(|(_, value)| value)
+            .collect();
+        #[cfg(test)]
+        {
+            sync.limbo.held_visits += visits;
+        }
+        sync.limbo.min_grace = next_min;
+        sync.synced = true;
+        Passed(values)
     }
 
     /// How many values it holds.
