@@ -88,7 +88,11 @@ pub struct Pipe {
 /// Monotonic nanoseconds, or the errno of the clock.
 fn mono() -> Result<u64, Errno> {
     let now = clock_gettime(ClockId::Monotonic)?;
-    Ok(now.sec as u64 * 1_000_000_000 + now.nsec as u64)
+    let sec = u64::try_from(now.sec).map_err(|_| Errno::Inval)?;
+    let nsec = u64::try_from(now.nsec).map_err(|_| Errno::Inval)?;
+    sec.checked_mul(1_000_000_000)
+        .and_then(|s| s.checked_add(nsec))
+        .ok_or(Errno::Inval)
 }
 
 fn io(errno: Errno) -> TransportError {
@@ -123,8 +127,10 @@ impl Pipe {
         // The previous read did not complete this frame. All trailing bytes still live
         // in the current chunk, so the next call can start there.
         let len = body.len();
-        self.pending.start -= frame.len() - took;
-        frame.copy_within(took - len..took, 0);
+        let trailing = frame.len().checked_sub(took).ok_or(TransportError::Frame)?;
+        self.pending.start = self.pending.start.checked_sub(trailing).ok_or(TransportError::Frame)?;
+        let start = took.checked_sub(len).ok_or(TransportError::Frame)?;
+        frame.copy_within(start..took, 0);
         into.truncate(len);
         Ok(true)
     }
@@ -136,7 +142,7 @@ impl Transport for Pipe {
         while !left.is_empty() {
             match write(self.fd, left) {
                 Ok(0) => return Err(TransportError::Closed),
-                Ok(wrote) => left = &left[wrote..],
+                Ok(wrote) => left = left.get(wrote..).ok_or(TransportError::Closed)?,
                 // A signal before any byte moved: the call is not done, not failed (not a retry).
                 Err(Errno::Intr) => {}
                 Err(errno) => return Err(io(errno)),
@@ -147,7 +153,7 @@ impl Transport for Pipe {
 
     fn receive(&mut self, into: &mut Vec<u8>) -> Result<(), TransportError> using alloc: Alloc<'_> {
         into.clear();
-        let deadline = mono().map_err(io)? + ANSWER_WITHIN_NS;
+        let deadline = mono().map_err(io)?.saturating_add(ANSWER_WITHIN_NS);
         loop {
             if self.take_frame(into)? {
                 return Ok(());
@@ -258,12 +264,19 @@ pub fn argv() -> Result<(c_int, *const *const c_char), ComptimeError> {
 /// Ends the process as a C `main`'s return does: the layer's `exit` with `status`, which sends
 /// `Exit` and ends through [`Pipe`]'s `end`. Returns only when the table has no such function.
 pub fn exit(status: c_int) -> ComptimeError {
+    const _: () = assert!(
+        core::mem::size_of::<usize>() == core::mem::size_of::<unsafe extern "C" fn(c_int) -> !>()
+    );
     let Ok(Binding::Here(at)) = child::binding("exit", OS) else {
         return ComptimeError::NoExit;
     };
-    // SAFETY: `at` is the layer's `exit` (blaze-comptime-sys child.rs `c_exit`), an
-    // `unsafe extern "C" fn(c_int) -> !` by the table's row, installed above; it ends the
-    // process on every path.
+    if at == 0 {
+        return ComptimeError::NoExit;
+    }
+    // SAFETY: `at` is non-zero and is the layer's `exit` (blaze-comptime-sys child.rs `c_exit`),
+    // an `unsafe extern "C" fn(c_int) -> !` by the table's row, installed above; `usize` and the
+    // function pointer have identical size (asserted above) and `c_exit` ends the process on every
+    // path.
     let exit: unsafe extern "C" fn(c_int) -> ! = unsafe { core::mem::transmute(at) };
     // SAFETY: called on the program's one thread after its entry returned, as C's `exit` is.
     unsafe { exit(status) }

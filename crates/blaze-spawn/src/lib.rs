@@ -18,6 +18,7 @@
 //! spawn by name ([`SpawnRefused::NoSandbox`]): a spawned command never runs natively (rule 3).
 
 #![no_std]
+#![forbid(unsafe_code)]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]

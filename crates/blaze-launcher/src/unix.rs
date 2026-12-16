@@ -167,6 +167,11 @@ struct StubSlotBytes {
     rest: [u8; STUB_SLOT_SIZE - 32],
 }
 
+const _: () = assert!(
+    core::mem::size_of::<StubSlotBytes>() == STUB_SLOT_SIZE
+        && core::mem::align_of::<StubSlotBytes>() == 1
+);
+
 #[repr(C, align(4096))]
 pub struct EmbeddedStubSlot(core::cell::UnsafeCell<StubSlotBytes>);
 
@@ -185,14 +190,21 @@ pub static EMBEDDED_STUB_SLOT: EmbeddedStubSlot = EmbeddedStubSlot(core::cell::U
     rest: [0u8; STUB_SLOT_SIZE - 32],
 }));
 
+fn embedded_stub_slot() -> &'static [u8] {
+    // Pass the slot pointer through `black_box` so LLVM cannot constant-fold the initial bytes
+    // even under LTO.
+    let ptr: *const StubSlotBytes = core::hint::black_box(EMBEDDED_STUB_SLOT.0.get().cast_const());
+    // SAFETY: `EMBEDDED_STUB_SLOT` is a `'static`, 4096-byte aligned `StubSlotBytes` of exactly
+    // `STUB_SLOT_SIZE` initialized `u8` bytes (verified by the const assert above) and is never
+    // mutated at runtime.
+    unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), STUB_SLOT_SIZE) }
+}
+
 /// Returns `true` when this binary carries a patched `EMBEDDED_STUB_SLOT` (a `CARGO_BIN_EXE_*`
 /// stub or default `blaze build` JIT executable), so user flags like `--viewer` are forwarded to
 /// the program instead of intercepted by `blaze-launcher`'s own helper flags.
 fn has_patched_stub_slot() -> bool {
-    let ptr: *const StubSlotBytes = core::hint::black_box(EMBEDDED_STUB_SLOT.0.get().cast_const());
-    // SAFETY: `EMBEDDED_STUB_SLOT` is a `'static`, 4096-byte aligned `StubSlotBytes` of
-    // `STUB_SLOT_SIZE` bytes, never mutated at runtime.
-    let slot: &[u8] = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), STUB_SLOT_SIZE) };
+    let slot = embedded_stub_slot();
     slot.get(..16) == Some(STUB_SLOT_MAGIC.as_slice()) && slot.get(16..32) == Some(STUB_SLOT_PATCHED.as_slice())
 }
 
@@ -301,12 +313,7 @@ fn read_optional_row_sidecar(exe: &Path) -> Result<Option<(String, String)>, Str
 /// shared signed launcher binary, an adjacent `<exe>.blaze-program` supplies per-row `owner=` and
 /// optional `image_hex=`/`image_gen=` fields without copying or re-signing the launcher per row.
 fn sidecar(exe: &Path) -> Result<Sidecar, String> {
-    // Pass the slot pointer through `black_box` so LLVM cannot constant-fold the initial bytes
-    // even under LTO.
-    let ptr: *const StubSlotBytes = core::hint::black_box(EMBEDDED_STUB_SLOT.0.get().cast_const());
-    // SAFETY: `EMBEDDED_STUB_SLOT` is a `'static`, 4096-byte aligned `StubSlotBytes` of
-    // `STUB_SLOT_SIZE` bytes, never mutated at runtime.
-    let slot: &[u8] = unsafe { core::slice::from_raw_parts(ptr.cast::<u8>(), STUB_SLOT_SIZE) };
+    let slot = embedded_stub_slot();
     let (label, owned_text, from_embedded);
     let text: &str = if slot.get(..16) == Some(STUB_SLOT_MAGIC.as_slice())
         && slot.get(16..32) == Some(STUB_SLOT_PATCHED.as_slice())
@@ -472,7 +479,8 @@ fn exec_jit_built(blaze: &Path, exe: &Path, raw_manifest: &str) -> ! {
     let mut argv: Vec<*const c_char> = args.iter().map(|s| s.as_ptr()).collect();
     argv.push(core::ptr::null());
     // SAFETY: `blaze_c` and every element of `argv` are valid NUL-terminated C strings alive across
-    // the call, and `argv` is NULL-terminated. The process environment is inherited unchanged.
+    // the call, `argv` is NULL-terminated, and the process is still single-threaded with no
+    // concurrent mutation of the process environment.
     let failed = unsafe { execv_inherit_env(blaze_c.as_ptr(), argv.as_ptr()) };
     stop(
         CANNOT_RUN,
@@ -490,24 +498,29 @@ fn exec_jit_built(blaze: &Path, exe: &Path, raw_manifest: &str) -> ! {
 /// # Safety
 ///
 /// `path` and every element of `argv` are valid NUL-terminated C strings alive across the call,
-/// and `argv` is NULL-terminated.
+/// `argv` is NULL-terminated, and no other thread concurrently mutates the process environment.
 unsafe fn execv_inherit_env(path: *const c_char, argv: *const *const c_char) -> std::io::Error {
     #[cfg(target_os = "macos")]
     {
-        // SAFETY: the caller's contract for `path` and `argv`.
+        // SAFETY: the caller's contract for `path`, `argv`, and single-threaded environment access.
         unsafe { blaze_sys::posix::proc::execv(path, argv) };
         std::io::Error::last_os_error()
     }
     #[cfg(target_os = "linux")]
     {
-        // SAFETY: the caller's contract for `path` and `argv`; `environ` is the process's
-        // NULL-terminated environment array maintained by the runtime.
-        let errno = unsafe { blaze_sys::posix::proc::execve_raw(path, argv, environ) };
+        const EMPTY_ENV: [*const c_char; 1] = [core::ptr::null()];
+        // SAFETY: the caller guarantees no concurrent mutation of the process `environ` global.
+        let envp = unsafe { environ };
+        let envp = if envp.is_null() { EMPTY_ENV.as_ptr() } else { envp };
+        // SAFETY: the caller's contract for `path` and `argv`; `envp` is a live NULL-terminated
+        // array (either the non-null runtime `environ` or the static empty terminator).
+        let errno = unsafe { blaze_sys::posix::proc::execve_raw(path, argv, envp) };
         std::io::Error::from_raw_os_error(i32::from(errno.raw()))
     }
 }
 
 #[cfg(target_os = "linux")]
+// SAFETY: `environ` is the standard POSIX process environment pointer provided by the C runtime.
 unsafe extern "C" {
     /// The process's environment, as the C library keeps it.
     static environ: *const *const c_char;
@@ -596,7 +609,11 @@ impl MarkerSink {
         while !rest.is_empty() {
             match retry_intr(|| write(Fd::new(raw), rest)) {
                 Ok(0) => return Err(format!("test marker write on descriptor {raw} made no progress")),
-                Ok(n) => rest = &rest[n..],
+                Ok(n) => {
+                    rest = rest
+                        .get(n..)
+                        .ok_or_else(|| format!("test marker write on descriptor {raw} returned invalid length {n}"))?;
+                }
                 Err(why) => return Err(format!("test marker write on descriptor {raw} failed: {why}")),
             }
         }
@@ -646,13 +663,17 @@ fn capture_message(slot: &OnceLock<String>, bytes: &[u8], len: usize) -> Result<
 }
 
 /// # Safety
-/// The guest wrapper lends a non-null readable UTF-8 string for this call only.
+/// `ptr` must be non-null and valid for reads of at least `len.min(PANIC_PAYLOAD_MAX + 4)`
+/// initialized bytes (for `len == 0`, any non-null pointer is valid) with no concurrent mutation
+/// for the duration of this synchronous call.
 unsafe extern "C" fn report_test_panic(ptr: *const u8, len: usize) {
     if ptr.is_null() {
         stop_now(STOPPED, "null test panic message");
     }
-    // SAFETY: the wrapper's live string covers this bounded prefix.
-    let bytes = unsafe { core::slice::from_raw_parts(ptr, len.min(PANIC_PAYLOAD_MAX + 4)) };
+    let bounded = len.min(PANIC_PAYLOAD_MAX + 4);
+    // SAFETY: `ptr` was checked non-null, `u8` has alignment 1, `bounded <= PANIC_PAYLOAD_MAX + 4 <= isize::MAX`,
+    // and the caller guarantees `ptr` is valid for reads of `bounded` initialized bytes for this call.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr, bounded) };
     if let Err(why) = capture_message(&PANIC_MESSAGE, bytes, len) {
         stop_now(STOPPED, why);
     }
@@ -710,6 +731,10 @@ mod completion_tests {
     fn guest_text_survives_the_unwind_with_a_bounded_utf8_prefix() {
         let slot = OnceLock::new();
         assert!(capture_message(&slot, b"\xff", 1).is_err());
+        let empty_slot = OnceLock::new();
+        capture_message(&empty_slot, b"", 0).unwrap();
+        assert_eq!(empty_slot.get().map(String::as_str), Some(""));
+        assert_eq!(super::embedded_stub_slot().len(), super::STUB_SLOT_SIZE);
         let message = format!("{}\u{10000}\u{10000}", "a".repeat(PANIC_PAYLOAD_MAX - 1));
         capture_message(&slot, &message.as_bytes()[..PANIC_PAYLOAD_MAX + 4], message.len()).unwrap();
         drop(message);
@@ -901,7 +926,10 @@ fn run_mode(
                 if let Err(why) = retry_intr(|| set_close_on_exec(Fd::new(fd), true)) {
                     stop(CANNOT_RUN, &format!("BLAZE_LAUNCH_UNWOUND_FILE fd {fd} could not be marked close-on-exec: {why}"));
                 }
-                // SAFETY: `fd` was inherited from `blaze test` exclusively for this launcher.
+                // SAFETY: `fd` is > 3 (disjoint from stdio 0..=2 and control socket 3, and
+                // `start.form` is not `Comptime` so disjoint from FD 4), was verified open by
+                // `close_on_exec` and marked `FD_CLOEXEC`, and was inherited exclusively for this
+                // launcher.
                 MarkerSink::Fd(unsafe { OwnedFd::from_raw_fd(fd) })
             } else {
                 MarkerSink::open_file(Path::new(target)).unwrap_or_else(|why| {
@@ -1184,8 +1212,11 @@ fn run_mode(
                 Ok(args) => args,
                 Err(why) => break 'comptime why.to_string(),
             };
-            // SAFETY: `argc` and `argv` are the layer's (`child::argv`): `argc` strings and a
-            // null, in words the installed layer keeps, unchanged, for the process's life.
+            if argc < 0 || argv.is_null() {
+                break 'comptime String::from("the compile-time host returned invalid argument pointers");
+            }
+            // SAFETY: `argc >= 0` and `argv` is non-null from the installed layer (`child::argv`):
+            // `argc` NUL-terminated strings and a trailing null kept unchanged for the process's life.
             let args = unsafe { run_mode::ComptimeArgs::new(argc, argv) };
             // The table's data rows bound HERE, on the thread that installed the layer, before
             // `run` starts its threads: its control thread binds the rest from constants and
@@ -1356,6 +1387,8 @@ fn ensure_viewer_and_open_explore() -> ! {
 #[inline(never)]
 fn retain_libm() {
     #[link(name = "m")]
+    // SAFETY: `log2(double) -> double` is a standard C math symbol in `libm`; it is referenced
+    // solely to keep `DT_NEEDED libm.so.6` and is never invoked here.
     unsafe extern "C" {
         fn log2(x: f64) -> f64;
     }
@@ -1365,6 +1398,8 @@ fn retain_libm() {
 
 #[used]
 static BUNDLE_CAPABILITY: [u8; 32] = blaze_export::bundle::BUNDLE_LAUNCHER_MARKER;
+const BUNDLE_CAPABILITY_MARKER_INDEX: usize = 31;
+const _: () = assert!(BUNDLE_CAPABILITY_MARKER_INDEX < BUNDLE_CAPABILITY.len());
 
 pub(crate) fn retry_intr<T>(mut operation: impl FnMut() -> Result<T, Errno>) -> Result<T, Errno> {
     loop {
@@ -1433,13 +1468,13 @@ impl Show for BundleReadError {
     }
 }
 
-fn read_bundle_at(fd: Fd, mut at: u64, mut out: &mut [core::mem::MaybeUninit<u8>]) -> Result<(), BundleReadError> {
+fn read_bundle_at(fd: Fd, mut at: u64, mut out: &mut [u8]) -> Result<(), BundleReadError> {
     while !out.is_empty() {
-        match blaze_sys::posix::io::pread_uninit(fd, out, at) {
+        match blaze_sys::posix::io::pread(fd, out, at) {
             Ok(0) => return Err(BundleReadError::ReadRange),
             Ok(n) => {
                 at = at.checked_add(n as u64).ok_or(BundleReadError::ExecutableSize)?;
-                out = &mut out[n..];
+                out = out.get_mut(n..).ok_or(BundleReadError::ReadRange)?;
             }
             Err(Errno::Intr) => continue,
             Err(why) => return Err(BundleReadError::Read(why)),
@@ -1452,7 +1487,7 @@ fn bundle_marker_cache_dir(buf: &mut [u8; 4096]) -> Option<usize> {
     if let Some(home) = std::env::var_os("HOME") {
         let h = home.as_os_str().as_bytes();
         let suffix = b"/.blaze/bundle-verified";
-        if !h.is_empty() && h.len() + suffix.len() < buf.len() {
+        if !h.is_empty() && h.len().checked_add(suffix.len()).is_some_and(|n| n < buf.len()) {
             buf[..h.len()].copy_from_slice(h);
             let mut at = h.len();
             buf[at..at + suffix.len()].copy_from_slice(suffix);
@@ -1488,9 +1523,10 @@ fn read_bundle(
     use blaze_launch_rt::run_mode::{BundleStamp, MmapBundleSlice, VerifiedBundleProof};
     use blaze_sys::posix::{io, proc};
 
-    // SAFETY: this byte is inside the static. Read the value patched into the
-    // executable by the bundler, even under constant folding and dead stripping.
-    let marker = unsafe { core::ptr::read_volatile(&BUNDLE_CAPABILITY[31]) };
+    // SAFETY: `BUNDLE_CAPABILITY_MARKER_INDEX` is statically in bounds of the initialized `'static`
+    // array `BUNDLE_CAPABILITY`. Volatile read observes the byte patched offline by the bundler
+    // without constant folding.
+    let marker = unsafe { core::ptr::read_volatile(&BUNDLE_CAPABILITY[BUNDLE_CAPABILITY_MARKER_INDEX]) };
     if marker != blaze_export::bundle::BUNDLE_REQUIRED_BYTE {
         return Ok(None);
     }
@@ -1513,9 +1549,6 @@ fn read_bundle(
     let file_len = u64::try_from(status.st_size)
         .map_err(|_| BundleReadError::ExecutableSize)?;
     let Some(trailer) = blaze_export::bundle::locate(file_len, true, |at, out| {
-        // SAFETY: MaybeUninit<u8> has the same layout as u8. Every bit pattern
-        // written by pread is valid for u8 and the slice is exclusively borrowed.
-        let out = unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().cast(), out.len()) };
         read_bundle_at(file.fd(), at, out)
     })
         .map_err(|why| match why {
@@ -1613,7 +1646,8 @@ fn start_bundle(
             };
             let host = make_host(os, &grants, shared);
             let table = host.table();
-            // SAFETY: the host and table remain live in this block until the process exits.
+            // SAFETY: `table` is made by `host`, a `Hosting` of this process; both stay live and
+            // unmoved in this block until the process exits because `run` returns `!`.
             let at = unsafe { HostTableAt::new(core::ptr::NonNull::from(&table).cast()) };
             run(Handed::Hosted(at))
         }

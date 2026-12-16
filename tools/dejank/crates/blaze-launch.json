@@ -2,7 +2,7 @@
   "crate": "blaze-launch",
   "status": "clean",
   "wave": 2,
-  "last_pr": 3966,
+  "last_pr": 3987,
   "fixed": [
     {
       "pr": 3867,
@@ -60,6 +60,17 @@
         "crates/blaze-launch/src/wire/run.rs",
         "crates/blaze-launch/src/tests/run_wire.rs"
       ]
+    },
+    {
+      "pr": 3987,
+      "lane": "H134",
+      "severity": "P2",
+      "summary": "Strengthen crate-root #![forbid(unsafe_code)] and tighten blaze_test_entry! FFI // SAFETY: proofs",
+      "mechanism": "Upgraded crates/blaze-launch/src/lib.rs from #![deny(unsafe_code)] to #![forbid(unsafe_code)] and documented non-unwinding C callback ABI and non-null empty-&str borrowing invariants in blaze_test_entry!.",
+      "files": [
+        "crates/blaze-launch/src/lib.rs",
+        "crates/blaze-launch/src/wire/run.rs"
+      ]
     }
   ],
   "open": [],
@@ -71,6 +82,7 @@
   "conclusions": [
     "Launch handshake, image/placement/TLS/unwind bounds, and strict CBOR/wire framing were hardened in H11 (#3867) and H39 (#3920).",
     "Additive TestCompletion and PanicPayload framing distinguishes normal test return from premature exit(0) and carries bounded UTF-8 panic payloads without scraping stderr (#3966).",
-    "Cross-crate seam audit confirmed framing/version alignment with blaze-launcher and blaze-launch-rt with zero remaining P0/P1 issues (#3966)."
+    "Cross-crate seam audit confirmed framing/version alignment with blaze-launcher and blaze-launch-rt with zero remaining P0/P1 issues (#3966).",
+    "Miri-grade unsafe audit upgraded crate root to #![forbid(unsafe_code)] and verified all 4 macro FFI sites in wire/run.rs with explicit // SAFETY: invariants (#3987)."
   ]
 }

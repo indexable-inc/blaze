@@ -107,13 +107,17 @@ impl<'a> PanicPayload<'a> {
 macro_rules! blaze_test_entry {
     ($entry:expr) => {{
         let () = $crate::blaze_test_entry!($entry, |text: &str| {
+            // SAFETY: the completion launcher must bind a non-unwinding C callback
+            // that borrows the UTF-8 bytes only for the duration of this call.
             unsafe extern "C" {
                 fn __blaze_test_panic_v1(ptr: *const u8, len: usize);
             }
-            // SAFETY: the launcher copies a bounded prefix synchronously. The guest
-            // owns the string and keeps it live and immutable throughout this call.
+            // SAFETY: even an empty &str has a non-null data pointer. The borrow
+            // keeps all text.len() bytes live and immutable during the synchronous copy.
             unsafe { __blaze_test_panic_v1(text.as_ptr(), text.len()) }
         });
+        // SAFETY: the completion launcher must bind a non-unwinding C callback
+        // taking no arguments and returning void.
         unsafe extern "C" {
             fn __blaze_test_return_v1();
         }

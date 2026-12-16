@@ -56,6 +56,7 @@
   },
   "conclusions": [
     "Atomic snapshot restore, reflow/grapheme/style invariants, parser/OSC/UTF-8 bounds, Kitty graphics allocation caps, and input encoders were hardened in H39 (#3920).",
-    "Cross-crate seam audit across launcher/launch/spawn/record/replay/vt confirmed zero framing, version, or serialization mismatches (#3966)."
+    "Cross-crate seam audit across launcher/launch/spawn/record/replay/vt confirmed zero framing, version, or serialization mismatches (#3966).",
+    "Miri-grade unsafe audit verified crate-root #![forbid(unsafe_code)] with 0 unsafe blocks across blaze-vt, blaze-record, blaze-replay, and blaze-fact-shim (#3987)."
   ]
 }

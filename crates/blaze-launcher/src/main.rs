@@ -26,6 +26,7 @@ mod unix;
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
 ))]
+#[forbid(unsafe_code)]
 fn main() {
     unix::main();
 }
@@ -34,6 +35,7 @@ fn main() {
     all(target_os = "macos", target_arch = "aarch64"),
     all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")),
 )))]
+#[forbid(unsafe_code)]
 fn main() {
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "bootstrap") {
         bootstrap::run_from_cli(blaze_own::SharedAlloc::global());
