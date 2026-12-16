@@ -3761,10 +3761,12 @@ fn refused_scoped_widening_replaces_the_previous_profile() {
     next.scope = engine_check::CheckScope::Test { packages: &["app"], bin: None, bin_roots: &[] };
     next.driver = Some(Driver::Ready);
     let cx = io.cx(BUDGET, TASK_FRAME).expect("context");
-    let result = try_engine_view(&cx, &io, next, View::Person);
-    assert!(matches!(result, Err(CliError::EngineCheck(engine_check::EngineCheckError::ReadyRefused(
-        ReadyRefused::Root(PhasesWhy::ScopedCoverage)
-    )))));
+    match bstd::test::expect_err(try_engine_view(&cx, &io, next, View::Person)) {
+        CliError::EngineCheck(engine_check::EngineCheckError::ReadyRefused(
+            ReadyRefused::Root(PhasesWhy::ScopedCoverage),
+        )) => {}
+        error => panic!("expected a scoped coverage refusal, got {error:?}"),
+    }
     let text = profile(&io);
     for part in ["driver: ready refused", PhasesWhy::ScopedCoverage.words(), "scope: overlap=", "certificate missed:", "uncovered=", "entered because"] {
         assert!(text.contains(part), "missing {part} in {text}");

@@ -138,6 +138,8 @@ enum Ignore {
     Unsaid,
     /// An OSR request needs the baseline code record as input.
     OsrSourceUnavailable,
+    /// Demand hints only prioritize speculative work on the next launch.
+    DemandHintUnavailable,
     /// Withdrawing speculative in-flight walk jobs when switching modes or after the child exited.
     WithdrawInFlight,
     AfterFirstTierFailure,
@@ -150,6 +152,7 @@ impl bstd::error::Why for Ignore {
             Ignore::KeptAfterRun => "kept-after-run: the program has ended and its status is the answer; the failure is said on stderr by name, and the next run builds or verifies what was not kept (the module doc: the list is a hint)",
             Ignore::Unsaid => "unsaid: a line to stderr failed while the run's own outcome was still to be returned; the run's error, or the first failed line when the run did not fail, is returned instead",
             Ignore::OsrSourceUnavailable => "osr-source-unavailable: the baseline code record could not be read, so this OSR request ends and the active loop continues",
+            Ignore::DemandHintUnavailable => "demand-hint-unavailable: the launch can discover demand without a saved symbol order",
             Ignore::WithdrawInFlight => "withdraw-in-flight: abandoning speculative in-flight walk jobs when switching to serial mode or after child exit failed; the run's own outcome is preserved",
             Ignore::AfterFirstTierFailure => "after-first-tier-failure: the first callback failure already prevents publication and is reported after draining the workers",
             Ignore::ShutdownReported => "shutdown-reported: the run failure takes precedence over a secondary shutdown diagnostic",
@@ -1173,8 +1176,20 @@ impl DemandHint {
     }
 
     fn load<'s, D: Driver>(self, lent: &'s Lent<D, StoreAlloc>) -> Option<&'s [[u8; 32]]> {
-        let rec = lent.pointed(ReservedTag::Drive.tag(), &self.0).ok()??;
-        let bytes = lent.get(&rec).ok()??.bytes;
+        let rec = match lent.pointed(ReservedTag::Drive.tag(), &self.0) {
+            Ok(rec) => rec?,
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::DemandHintUnavailable);
+                return None;
+            }
+        };
+        let bytes = match lent.get(&rec) {
+            Ok(held) => held?.bytes,
+            Err(why) => {
+                bstd::error::ignored(why, Ignore::DemandHintUnavailable);
+                return None;
+            }
+        };
         let (symbols, tail) = bytes.as_chunks::<32>();
         if !tail.is_empty() || symbols.is_empty() || symbols.len() > run_parent::DEMAND_LIMIT
             || ContentId::of(Self::RECORD, bytes) != rec.0
@@ -1191,8 +1206,14 @@ impl DemandHint {
         let bytes = symbols.as_flattened();
         let rec = CasKey(ContentId::of(Self::RECORD, bytes));
         let tag = ReservedTag::Drive.tag();
-        lent.put(&rec, Namespace::LOCAL, tag, bytes).ok()?;
-        lent.point(tag, &self.0, &rec).ok()?;
+        if let Err(why) = lent.put(&rec, Namespace::LOCAL, tag, bytes) {
+            bstd::error::ignored(why, Ignore::DemandHintUnavailable);
+            return None;
+        }
+        if let Err(why) = lent.point(tag, &self.0, &rec) {
+            bstd::error::ignored(why, Ignore::DemandHintUnavailable);
+            return None;
+        }
         Some([self.0, rec])
     }
 }
@@ -2679,7 +2700,10 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         if ran.is_ok() {
             return Err(OwnError::Parent(why));
         }
-        err.line(cx, format_args!("blaze run: tier-up failed: {why}")).map_err(OwnError::Out)?;
+        if let Err(unsaid) = err.line(cx, format_args!("blaze run: tier-up failed: {why}")) {
+            bstd::error::ignored(unsaid, Ignore::Unsaid);
+        }
+        bstd::error::ignored(why, Ignore::KeptAfterRun);
     }
     // Preserve the child failure if both the run and an optimized record save failed.
     let ran = match (ran, blaze_own::take_option(&mut tier_table.opt_save_error)) {
@@ -3012,16 +3036,31 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         || !toolchain_made.is_empty();
     // Flush worker-persisted dependency/toolchain `Typed` and `BZAIR01` records from `RunCratesSource`
     // (`reader_persisting` + `DepBodyIrPool`) into CAS and root them under program/toolchain roots.
-    for batch in pending_typed_batches.drain(..) {
-        walked.extend_from_slice(batch.hit_program.as_slice());
-        toolchain_made.extend_from_slice(batch.hit_toolchain.as_slice());
-        for put in batch.puts {
-            root_worker_put(lent, CasKey(put.key.0), put.class, put.bytes.as_slice(), &mut walked, &mut toolchain_made)?;
+    let flushed = (|| -> Result<(), OwnError> {
+        for batch in pending_typed_batches.drain(..) {
+            walked.extend_from_slice(batch.hit_program.as_slice());
+            toolchain_made.extend_from_slice(batch.hit_toolchain.as_slice());
+            for put in batch.puts {
+                root_worker_put(lent, CasKey(put.key.0), put.class, put.bytes.as_slice(), &mut walked, &mut toolchain_made)?;
+            }
         }
-    }
-    for put in pending_dep_air.drain(..) {
-        root_worker_put(lent, put.key, put.class, put.bytes.as_slice(), &mut walked, &mut toolchain_made)?;
-    }
+        for put in pending_dep_air.drain(..) {
+            root_worker_put(lent, put.key, put.class, put.bytes.as_slice(), &mut walked, &mut toolchain_made)?;
+        }
+        Ok(())
+    })();
+    let workers_kept = match flushed {
+        Ok(()) => true,
+        Err(why) => {
+            if ran.is_ok() && unsaid.is_none() {
+                return Err(why);
+            }
+            let told = err.line(cx, format_args!("blaze run: worker records were not kept: {why}"));
+            bstd::error::ignored(why, Ignore::KeptAfterRun);
+            keep_unsaid(&mut unsaid, told);
+            false
+        }
+    };
     if crate::store::TRUSTED_BUILDER {
         // Root `Namespace::PUBLIC` opt code records under `tool.<toolchain>` so
         // `blaze store publish` bundles them for R2 fetch.
@@ -3043,7 +3082,7 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         has_external_blzpgo,
         hot_opt_symbols.is_empty(),
     );
-    if let Some(verified) = verified.filter(|cache| cache.dirty || !persist_plan.skip_verified_cache) {
+    if let Some(verified) = verified.filter(|cache| workers_kept && (cache.dirty || !persist_plan.skip_verified_cache)) {
         if let Err(why) = verified.save_split(lent, run_verified_id, *today.certificate.bytes(), closed_crates_digest, alloc) {
             if ran.is_ok() {
                 return Err(OwnError::Parent(ParentError::VerifiedCache(why)));
@@ -3316,12 +3355,8 @@ pub(crate) fn run_own<'h, F: Front<Maker = crate::run_parent::VerifiedRunMaker<'
         walked.extend_from_slice(&datum_keys);
         // Root replacement on a launch with no new traps must retain the
         // last useful frontier too. A missing advisory pointer is harmless.
-        if let Some(hint) = demand_hint.filter(|_| saved_demand.is_none()) {
-            if let Ok(Some(rec)) = lent.pointed(ReservedTag::Drive.tag(), &hint.0) {
-                walked.extend_from_slice(&[hint.0, rec]);
-            }
-        }
-        if let Some(ptr) = hint_ptr() {
+        let demand_ptr = demand_hint.filter(|_| saved_demand.is_none()).map(|hint| hint.0);
+        for ptr in [demand_ptr, hint_ptr()].into_iter().flatten() {
             match lent.pointed(ReservedTag::Drive.tag(), &ptr) {
                 Ok(Some(rec)) => walked.extend_from_slice(&[ptr, rec]),
                 Ok(None) | Err(LentError::TargetGone { .. }) => {}
