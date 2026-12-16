@@ -46,6 +46,35 @@ fn h(tag: &[u8]) -> [u8; 32] {
 }
 
 #[test]
+fn signing_scrubs_full_buffers_and_preserves_repeated_signatures() {
+    let mut bytes = [0xff; 64];
+    let mut limbs = [u64::MAX; 8];
+    crate::signing::scrub_bytes(&mut bytes);
+    crate::signing::scrub_u64s(&mut limbs);
+    assert_eq!(bytes, [0; 64]);
+    assert_eq!(limbs, [0; 8]);
+    let key = Ed25519SigningKey::from_seed([7; 32]);
+    let signature = key.sign_parts(&[b"abc", b"def"]);
+    assert_eq!(key.sign(b"abcdef"), signature);
+    assert_eq!(verify(key.public_key(), b"abcdef", &signature), Ok(()));
+}
+
+#[test]
+fn key_comparisons_include_every_byte() {
+    use crate::signing::{ct_eq_32, ct_is_zero_32};
+    let zero = [0; 32];
+    assert!(ct_is_zero_32(&zero));
+    for i in 0..32 {
+        let mut changed = zero;
+        changed[i] = 0x80;
+        assert!(ct_eq_32(&changed, &changed));
+        assert!(!ct_eq_32(&zero, &changed));
+        assert!(!ct_is_zero_32(&changed));
+    }
+    assert!(!ct_eq_32(&zero, &[1; 32]));
+}
+
+#[test]
 fn ed25519_rfc8032_vector_1_sign_and_verify() {
     // RFC 8032 section 7.1 TEST 1 (empty message).
     let seed: [u8; 32] = [
@@ -336,6 +365,12 @@ fn sbom_signed_reachability_cve_audit_and_tamper_rejection() {
 
             let mut packages = Vec::<SbomPackage>::new();
             packages.push(SbomPackage {
+                name: String::from_str("a\n\r\t\"\\"),
+                version: String::from_str("1\0\x1f"),
+                source_digest: h(b"escaped"),
+                license: String::from_str("MIT"),
+            });
+            packages.push(SbomPackage {
                 name: String::from_str("xml_parser"),
                 version: String::from_str("2.1.0"),
                 source_digest: h(b"pkg:xml_parser:2.1.0"),
@@ -449,6 +484,8 @@ fn sbom_signed_reachability_cve_audit_and_tamper_rejection() {
             // 4. CycloneDX JSON emission is deterministic and contains zero timestamps/host paths.
             let cdx = LinearGuard::new(emit_cyclonedx_json(&verified), |s| s.drop_with(cap));
             let cdx_str = cdx.as_str();
+            assert!(cdx_str.contains(r#""purl":"pkg:cargo/a%0A%0D%09%22%5C@1%00%1F""#));
+            assert!(!cdx_str.bytes().any(|b| b < 0x20));
             assert!(cdx_str.contains("\"bomFormat\":\"CycloneDX\""));
             assert!(cdx_str.contains("\"specVersion\":\"1.5\""));
             assert!(cdx_str.contains("\"blaze:sbom_digest_blake3\""));
@@ -561,7 +598,7 @@ fn sbom_canonical_encoding_is_order_independent_and_rejects_cycles() {
                 caller_idx: Some(1),
             });
 
-            let in_a = LinearGuard::new(
+            let mut in_a = LinearGuard::new(
                 BuildSbomInput {
                     binary_name: String::from_str("svc"),
                     target_triple: String::from_str("x86_64-unknown-linux-gnu"),
@@ -591,6 +628,20 @@ fn sbom_canonical_encoding_is_order_independent_and_rejects_cycles() {
                 |v| v.drop_with(cap),
             );
             assert_eq!(bytes_a.as_slice(), bytes_b.as_slice());
+
+            // Self-loop and lasso (0 -> 1 -> 2 -> 1).
+            for callers in [[0, 0, 1], [1, 2, 1]] {
+                for (i, caller) in callers.iter().enumerate() {
+                    in_a.reachable_fns.as_mut_slice()[i].caller_idx = Some(*caller);
+                }
+                match encode_canonical_sbom(&in_a) {
+                    Ok(v) => {
+                        v.drop_with(cap);
+                        panic!("accepted cyclic caller graph");
+                    }
+                    Err(e) => assert_eq!(e, SbomBuildError::CallerCycle { fn_index: 0 }),
+                }
+            }
 
             // Caller cycle is refused at build time.
             let mut cyclic_fns = Vec::<ReachableFn>::new();

@@ -562,11 +562,12 @@ using alloc: Alloc<'_>
             v.drop_with_alloc_elems(cap);
         });
 
-        if let Some(pkg_tbl) = root.get("package")
-            && let Some(meta) = pkg_tbl.get("metadata")
-            && let Some(blaze) = meta.get("blaze")
-            && let Some(caps) = blaze.get("capabilities")
-        {
+        let capabilities = |section: &str| {
+            let table = root.get(section)?;
+            let caps = table.get("metadata")?.get("blaze")?.get("capabilities")?;
+            Some((table, caps))
+        };
+        if let Some((pkg_tbl, caps)) = capabilities("package") {
             let Some(name_item) = pkg_tbl.get("name") else {
                 return Err(PolicyParseError::MissingPackageName);
             };
@@ -579,11 +580,7 @@ using alloc: Alloc<'_>
             }
         }
 
-        if let Some(ws_tbl) = root.get("workspace")
-            && let Some(meta) = ws_tbl.get("metadata")
-            && let Some(blaze) = meta.get("blaze")
-            && let Some(caps_tbl) = blaze.get("capabilities")
-        {
+        if let Some((_, caps_tbl)) = capabilities("workspace") {
             if !caps_tbl.is_table() {
                 return Err(with alloc = cap {
                     PolicyParseError::InvalidType {
@@ -762,11 +759,11 @@ using alloc: Alloc<'_>
             visited.as_mut_slice()[pkg_idx] = true;
 
             for dep_name in pkg.dep_names.as_slice() {
-                if let Some(dep_idx) = find_observed_idx(observed, dep_name.as_str())
-                    && !visited.as_slice()[dep_idx]
-                {
-                    visited.as_mut_slice()[dep_idx] = true;
-                    queue.push(dep_idx);
+                if let Some(dep_idx) = find_observed_idx(observed, dep_name.as_str()) {
+                    if !visited.as_slice()[dep_idx] {
+                        visited.as_mut_slice()[dep_idx] = true;
+                        queue.push(dep_idx);
+                    }
                 }
             }
 
@@ -791,11 +788,11 @@ using alloc: Alloc<'_>
                 }
 
                 for next_dep in dep_pkg.dep_names.as_slice() {
-                    if let Some(next_idx) = find_observed_idx(observed, next_dep.as_str())
-                        && !visited.as_slice()[next_idx]
-                    {
-                        visited.as_mut_slice()[next_idx] = true;
-                        queue.push(next_idx);
+                    if let Some(next_idx) = find_observed_idx(observed, next_dep.as_str()) {
+                        if !visited.as_slice()[next_idx] {
+                            visited.as_mut_slice()[next_idx] = true;
+                            queue.push(next_idx);
+                        }
                     }
                 }
             }

@@ -119,8 +119,8 @@ pub(crate) fn ct_eq_mask(a: &[u8], b: &[u8]) -> u8 {
 }
 
 /// Constant-time conditional select into `out`: when `mask == 0xFF`, copies `when_ff`; when
-/// `mask == 0x00`, copies `when_00`. Uses an optimization barrier on `mask` so LLVM cannot lower
-/// the selection back into a secret-dependent branch.
+/// `mask == 0x00`, copies `when_00`. Separate optimization barriers obscure the relationship
+/// between the masks to discourage lowering the selection to a branch.
 #[inline(never)]
 pub(crate) fn ct_select_bytes(mask: u8, when_ff: &[u8], when_00: &[u8], out: &mut [u8]) {
     let m = core::hint::black_box(mask);

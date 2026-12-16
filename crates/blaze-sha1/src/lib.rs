@@ -61,15 +61,24 @@ impl Default for Sha1 {
 }
 
 impl Sha1 {
+    fn clear(&mut self) {
+        self.state.fill(0);
+        self.pending.fill(0);
+        self.pending_len = 0;
+        self.len = 0;
+        core::hint::black_box(&*self);
+    }
+
     #[must_use]
     pub const fn new() -> Sha1 {
         Sha1 { state: INITIAL, pending: [0; BLOCK_LEN], pending_len: 0, len: 0 }
     }
 
+    /// Panics before changing the state if the total bit count would exceed `u64::MAX`.
     pub fn update(&mut self, mut bytes: &[u8]) -> &mut Sha1 {
-        // `usize` is at most 64 bits on every target blaze builds for; the length is counted
-        // modulo 2^64 bytes, past which FIPS 180-4 defines no SHA-1.
-        self.len = self.len.wrapping_add(bytes.len() as u64);
+        let added = bytes.len() as u64;
+        assert!(added <= u64::MAX / 8 - self.len, "SHA-1 message too long");
+        self.len += added;
         if self.pending_len > 0 {
             let take = (BLOCK_LEN - self.pending_len).min(bytes.len());
             self.pending[self.pending_len..self.pending_len + take].copy_from_slice(&bytes[..take]);
@@ -101,7 +110,7 @@ impl Sha1 {
         tail[..rest.len()].copy_from_slice(rest);
         tail[rest.len()] = 0x80;
         let len = if rest.len() < BLOCK_LEN - 8 { BLOCK_LEN } else { 2 * BLOCK_LEN };
-        tail[len - 8..len].copy_from_slice(&self.len.wrapping_mul(8).to_be_bytes());
+        tail[len - 8..len].copy_from_slice(&(self.len * 8).to_be_bytes());
         let (blocks, _) = tail[..len].as_chunks::<BLOCK_LEN>();
         for block in blocks {
             compress(&mut state, block);
@@ -117,13 +126,20 @@ impl Sha1 {
 /// HMAC-SHA-1 (RFC 2104) of a message given in parts. A key longer than SHA-1's block (64
 /// bytes) is hashed first, a shorter one padded with zeros.
 ///
-/// The padded key lives in this value's two hashers' states, already mixed, and in no buffer
-/// that outlives [`HmacSha1::new`]; the stack copies made there are not wiped (this crate has no
-/// unsafe code, so no volatile write), as in blaze-sha256's `HmacSha256`.
+/// Clearing owned state on drop and temporary pads after use is best effort.
+/// `black_box` cannot guarantee erasure of compiler copies or registers.
+/// The caller retains responsibility for the original key.
 #[derive(Clone)]
 pub struct HmacSha1 {
     inner: Sha1,
     outer: Sha1,
+}
+
+impl Drop for HmacSha1 {
+    fn drop(&mut self) {
+        self.inner.clear();
+        self.outer.clear();
+    }
 }
 
 impl HmacSha1 {
@@ -131,20 +147,28 @@ impl HmacSha1 {
     pub fn new(key: &[u8]) -> HmacSha1 {
         let mut block = [0u8; BLOCK_LEN];
         if key.len() > BLOCK_LEN {
-            block[..DIGEST_LEN].copy_from_slice(&digest(key));
+            let mut long_key = Sha1::new();
+            let mut reduced = long_key.update(key).finish();
+            long_key.clear();
+            block[..DIGEST_LEN].copy_from_slice(&reduced);
+            reduced.fill(0);
+            core::hint::black_box(&reduced);
         } else {
             block[..key.len()].copy_from_slice(key);
         }
-        let mut inner_pad = [0x36u8; BLOCK_LEN];
-        let mut outer_pad = [0x5cu8; BLOCK_LEN];
-        for ((inner, outer), byte) in inner_pad.iter_mut().zip(outer_pad.iter_mut()).zip(block) {
-            *inner ^= byte;
-            *outer ^= byte;
+        for byte in &mut block {
+            *byte ^= 0x36;
         }
         let mut inner = Sha1::new();
-        inner.update(&inner_pad);
+        inner.update(&block);
+        // Convert the inner pad to the outer pad in the same buffer.
+        for byte in &mut block {
+            *byte ^= 0x36 ^ 0x5c;
+        }
         let mut outer = Sha1::new();
-        outer.update(&outer_pad);
+        outer.update(&block);
+        block.fill(0);
+        core::hint::black_box(&block);
         HmacSha1 { inner, outer }
     }
 
@@ -157,8 +181,13 @@ impl HmacSha1 {
     #[must_use]
     pub fn finish(&self) -> [u8; DIGEST_LEN] {
         let mut outer = self.outer.clone(); // clone: 100 bytes of hasher state, so `finish` borrows
-        outer.update(&self.inner.finish());
-        outer.finish()
+        let mut inner_tag = self.inner.finish();
+        outer.update(&inner_tag);
+        inner_tag.fill(0);
+        core::hint::black_box(&inner_tag);
+        let tag = outer.finish();
+        outer.clear();
+        tag
     }
 }
 

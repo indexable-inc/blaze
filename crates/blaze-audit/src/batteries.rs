@@ -133,11 +133,11 @@ fn reachable_from(
         if skip_node == Some(root) {
             continue;
         }
-        if let Some(slot) = visited.get_mut(root)
-            && !*slot
-        {
-            *slot = true;
-            queue.push_back(root);
+        if let Some(slot) = visited.get_mut(root) {
+            if !*slot {
+                *slot = true;
+                queue.push_back(root);
+            }
         }
     }
 
@@ -155,11 +155,11 @@ fn reachable_from(
             if at_is_root && skip_root_targets.and_then(|mask| mask.get(dep)).copied().unwrap_or(false) {
                 continue;
             }
-            if let Some(slot) = visited.get_mut(dep)
-                && !*slot
-            {
-                *slot = true;
-                queue.push_back(dep);
+            if let Some(slot) = visited.get_mut(dep) {
+                if !*slot {
+                    *slot = true;
+                    queue.push_back(dep);
+                }
             }
         }
     }
@@ -204,10 +204,10 @@ pub fn audit_batteries(lock: &Lock<'_>, members: &[&str]) -> BatteryAuditReport 
         }
         for dep_id in pkg.deps.iter() {
             let dep = dep_id.index();
-            if is_root
-                && let Some(slot) = is_direct_mask.get_mut(dep)
-            {
-                *slot = true;
+            if is_root {
+                if let Some(slot) = is_direct_mask.get_mut(dep) {
+                    *slot = true;
+                }
             }
             if let Some(rev) = reverse_deps.get_mut(dep) {
                 rev.push(idx);

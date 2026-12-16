@@ -417,13 +417,22 @@ impl Ord for InternedName<'_> {
     }
 }
 
+// Both caches record the additional depth needed to reproduce a completed walk.
+struct LevelComparison<'a> {
+    steps: usize,
+    searches: Guarded<'a, Vec<Option<(Option<NameId>, u32)>>>,
+    pairs: ABTreeMap<'a, (LevelId, LevelId), (bool, u32)>,
+}
+
 /// Self-contained Lean 4 Dependent Type Theory kernel environment and arena.
 pub struct KernelEnv<'a> {
     alloc: Alloc<'a>,
     name_ranges: Guarded<'a, Vec<Range<usize>>>,
     name_text: Guarded<'a, String>,
     name_intern: ABTreeMap<'a, InternedName<'a>, NameId>,
-    levels: Guarded<'a, Vec<Level>>,
+    levels: Guarded<'a, Vec<(Level, bool)>>,
+    // Per-walk (result, required depth), indexed by input LevelId.
+    level_memo: Guarded<'a, Vec<Option<(LevelId, u32)>>>,
     level_intern: ABTreeMap<'a, Level, LevelId>,
     level_lists: Guarded<'a, Vec<LevelId>>,
     level_list_intern_1: ABTreeMap<'a, LevelId, LevelRange>,
@@ -434,7 +443,8 @@ pub struct KernelEnv<'a> {
     expr_intern: ABTreeMap<'a, Expr, ExprId>,
     decls: ABTreeMap<'a, NameId, StoredDecl>,
     decl_order: Guarded<'a, Vec<NameId>>,
-    next_fvar: u32,
+    next_fvar: Option<u32>,
+    reserved_fvars: ABTreeSet<'a, u32>,
     next_def_height: u32,
     max_depth: u32,
     fuel_budget: u32,
@@ -447,7 +457,7 @@ impl<'a> KernelEnv<'a> {
         let mut levels = guard(Vec::new(), alloc);
         let mut level_intern = ABTreeMap::new_in(alloc);
         with alloc = alloc {
-            levels.0.push(Level::Zero);
+            levels.0.push((Level::Zero, false));
         }
         let zero_level = LevelId(0);
         level_intern.insert(Level::Zero, zero_level);
@@ -458,6 +468,7 @@ impl<'a> KernelEnv<'a> {
             name_text: guard(String::new(), alloc),
             name_intern: ABTreeMap::new_in(alloc),
             levels,
+            level_memo: guard(Vec::new(), alloc),
             level_intern,
             level_lists: guard(Vec::new(), alloc),
             level_list_intern_1: ABTreeMap::new_in(alloc),
@@ -468,7 +479,8 @@ impl<'a> KernelEnv<'a> {
             expr_intern: ABTreeMap::new_in(alloc),
             decls: ABTreeMap::new_in(alloc),
             decl_order: guard(Vec::new(), alloc),
-            next_fvar: 0,
+            next_fvar: Some(0),
+            reserved_fvars: ABTreeSet::new_in(alloc),
             next_def_height: 1,
             max_depth: DEFAULT_MAX_DEPTH,
             fuel_budget: DEFAULT_FUEL_BUDGET,
@@ -546,7 +558,7 @@ impl<'a> KernelEnv<'a> {
     /// Inspect the [`Level`] stored at `id`.
     #[inline]
     pub fn level(&self, id: LevelId) -> Level {
-        self.levels.0[idx(id.0)]
+        self.levels.0[idx(id.0)].0
     }
 
     fn intern_level(&mut self, lvl: Level) -> LevelId {
@@ -554,8 +566,15 @@ impl<'a> KernelEnv<'a> {
             return id;
         }
         let id = LevelId(count32(self.levels.0.len()));
+        // Children are interned first. Compute this once even for heavily shared DAGs.
+        let nonzero = match lvl {
+            Level::Zero | Level::Param(_) => false,
+            Level::Succ(_) => true,
+            Level::Max(a, b) => self.is_level_nonzero(a) || self.is_level_nonzero(b),
+            Level::IMax(_, b) => self.is_level_nonzero(b),
+        };
         with alloc = self.alloc {
-            self.levels.0.push(lvl);
+            self.levels.0.push((lvl, nonzero));
         }
         self.level_intern.insert(lvl, id);
         id
@@ -591,16 +610,16 @@ impl<'a> KernelEnv<'a> {
     }
 
     /// Peel off outer `Succ` constructors: returns `(base, offset)` with `l == Succ^offset(base)`.
-    fn level_to_offset(&self, mut l: LevelId) -> (LevelId, u32) {
+    fn level_to_offset_checked(&self, mut l: LevelId) -> Result<(LevelId, u32), KernelError> {
         let mut off = 0u32;
         while let Level::Succ(inner) = self.level(l) {
             l = inner;
-            off = off.saturating_add(1);
-            if off >= self.max_depth.saturating_mul(4) {
-                break;
+            off = off.checked_add(1).ok_or(KernelError::DepthExceeded)?;
+            if off > self.max_depth.saturating_mul(4) {
+                return Err(KernelError::DepthExceeded);
             }
         }
-        (l, off)
+        Ok((l, off))
     }
 
     fn level_add_offset(&mut self, mut base: LevelId, offset: u32) -> LevelId {
@@ -612,18 +631,8 @@ impl<'a> KernelEnv<'a> {
 
     /// True if `l` is guaranteed to evaluate to a strictly positive universe (`>= 1`) under
     /// every parameter assignment.
-    fn is_level_nonzero(&self, l: LevelId, depth: u32) -> bool {
-        if depth > self.max_depth {
-            return false;
-        }
-        match self.level(l) {
-            Level::Zero | Level::Param(_) => false,
-            Level::Succ(_) => true,
-            Level::Max(a, b) => {
-                self.is_level_nonzero(a, depth + 1) || self.is_level_nonzero(b, depth + 1)
-            }
-            Level::IMax(_, b) => self.is_level_nonzero(b, depth + 1),
-        }
+    fn is_level_nonzero(&self, l: LevelId) -> bool {
+        self.levels.0[idx(l.0)].1
     }
 
     /// Normalize a universe level expression into canonical simplified form.
@@ -635,210 +644,353 @@ impl<'a> KernelEnv<'a> {
     /// - `Max(Zero, u) = u`, `Max(u, Zero) = u`, `Max(u, u) = u`
     /// - `Max(Succ(u), Succ(v)) = Succ(Max(u, v))`
     pub fn normalize_level(&mut self, l: LevelId) -> LevelId {
-        self.normalize_level_rec(l, 0)
+        // Public convenience API: keep the original expression on exhaustion.
+        self.normalize_level_rec_checked(l, 0).unwrap_or(l)
     }
 
-    fn normalize_level_rec(&mut self, l: LevelId, depth: u32) -> LevelId {
-        if depth > self.max_depth {
-            return l;
+    fn normalize_level_rec_checked(&mut self, l: LevelId, depth: u32) -> Result<LevelId, KernelError> {
+        self.transform_level_checked(l, depth, None)
+    }
+
+    // Each pass has its own depth limit and fixed substitution.
+    fn transform_level_checked(
+        &mut self,
+        l: LevelId,
+        depth: u32,
+        subst: Option<(&[NameId], &[LevelId])>,
+    ) -> Result<LevelId, KernelError> {
+        let mut touched = guard(Vec::new(), self.alloc);
+        with alloc = self.alloc {
+            self.level_memo.0.resize(self.levels.0.len(), None);
         }
-        match self.level(l) {
-            Level::Zero | Level::Param(_) => l,
+        let result = self.transform_level_rec(l, depth, subst, &mut touched.0);
+        // Clear only visited entries, including on depth exhaustion.
+        for &id in touched.0.iter() {
+            self.level_memo.0[idx(id.0)] = None;
+        }
+        result.map(|(value, _)| value)
+    }
+
+    fn transform_level_rec(
+        &mut self,
+        l: LevelId,
+        depth: u32,
+        subst: Option<(&[NameId], &[LevelId])>,
+        touched: &mut Vec<LevelId>,
+    ) -> Result<(LevelId, u32), KernelError> {
+        if depth > self.max_depth {
+            return Err(KernelError::DepthExceeded);
+        }
+        if let Some((value, required)) = self.level_memo.0[idx(l.0)] {
+            // A shared child can be reached later along a longer path.
+            if required > self.max_depth - depth {
+                return Err(KernelError::DepthExceeded);
+            }
+            return Ok((value, depth + required));
+        }
+
+        let mut peak = depth;
+        let node = self.level(l);
+        let value = match node {
+            Level::Zero => l,
+            Level::Param(p) => {
+                let mut value = l;
+                if let Some((params, args)) = subst {
+                    for (&param, &arg) in params.iter().zip(args.iter()) {
+                        if p == param {
+                            value = arg;
+                            break;
+                        }
+                    }
+                }
+                value
+            }
             Level::Succ(u) => {
-                let u_norm = self.normalize_level_rec(u, depth + 1);
-                self.mk_level_succ(u_norm)
+                let (a, child_peak) = self.transform_level_rec(u, depth + 1, subst, touched)?;
+                peak = child_peak;
+                if a == u { l } else { self.mk_level_succ(a) }
             }
-            Level::Max(u, v) => {
-                let u_norm = self.normalize_level_rec(u, depth + 1);
-                let v_norm = self.normalize_level_rec(v, depth + 1);
-                self.simplify_max(u_norm, v_norm, depth + 1)
+            Level::Max(u, v) | Level::IMax(u, v) => {
+                let (a, left) = self.transform_level_rec(u, depth + 1, subst, touched)?;
+                let (b, right) = self.transform_level_rec(v, depth + 1, subst, touched)?;
+                peak = left.max(right);
+                if subst.is_some() {
+                    if (a, b) == (u, v) {
+                        l
+                    } else if matches!(node, Level::Max(..)) {
+                        self.mk_level_max(a, b)
+                    } else {
+                        self.mk_level_imax(a, b)
+                    }
+                } else if matches!(node, Level::Max(..)) {
+                    self.simplify_max(a, b, depth + 1, &mut peak)?
+                } else {
+                    let mut distributed = ABTreeMap::new_in(self.alloc);
+                    self.simplify_imax(a, b, depth + 1, &mut peak, &mut distributed)?
+                }
             }
-            Level::IMax(u, v) => {
-                let u_norm = self.normalize_level_rec(u, depth + 1);
-                let v_norm = self.normalize_level_rec(v, depth + 1);
-                self.simplify_imax(u_norm, v_norm, depth + 1)
-            }
+        };
+        with alloc = self.alloc {
+            touched.push(l);
         }
+        self.level_memo.0[idx(l.0)] = Some((value, peak - depth));
+        Ok((value, peak))
     }
 
-    fn simplify_max(&mut self, u: LevelId, v: LevelId, depth: u32) -> LevelId {
+    fn simplify_max(
+        &mut self,
+        u: LevelId,
+        v: LevelId,
+        depth: u32,
+        peak: &mut u32,
+    ) -> Result<LevelId, KernelError> {
+        *peak = (*peak).max(depth);
         if depth > self.max_depth {
-            return self.mk_level_max(u, v);
+            return Err(KernelError::DepthExceeded);
         }
         if u == v {
-            return u;
+            return Ok(u);
         }
         if u == self.zero_level {
-            return v;
+            return Ok(v);
         }
         if v == self.zero_level {
-            return u;
+            return Ok(u);
         }
         if let (Level::Succ(u1), Level::Succ(v1)) = (self.level(u), self.level(v)) {
-            let inner = self.simplify_max(u1, v1, depth + 1);
-            return self.mk_level_succ(inner);
+            let inner = self.simplify_max(u1, v1, depth + 1, peak)?;
+            return Ok(self.mk_level_succ(inner));
         }
         // Absorb concrete vs offset when base matches (e.g. Max(u, Succ(u)) = Succ(u)).
-        let (u_base, u_off) = self.level_to_offset(u);
-        let (v_base, v_off) = self.level_to_offset(v);
+        let (u_base, u_off) = self.level_to_offset_checked(u)?;
+        let (v_base, v_off) = self.level_to_offset_checked(v)?;
         if u_base == v_base {
-            return if u_off >= v_off { u } else { v };
+            return Ok(if u_off >= v_off { u } else { v });
         }
         if u_base == self.zero_level && u_off <= v_off {
-            return v;
+            return Ok(v);
         }
         if v_base == self.zero_level && v_off <= u_off {
-            return u;
+            return Ok(u);
         }
         // Canonical ordering so Max(u, v) and Max(v, u) share the same LevelId.
-        if u <= v { self.mk_level_max(u, v) } else { self.mk_level_max(v, u) }
+        Ok(if u <= v { self.mk_level_max(u, v) } else { self.mk_level_max(v, u) })
     }
 
-    fn simplify_imax(&mut self, u: LevelId, v: LevelId, depth: u32) -> LevelId {
+    fn simplify_imax(
+        &mut self,
+        u: LevelId,
+        v: LevelId,
+        depth: u32,
+        peak: &mut u32,
+        distributed: &mut ABTreeMap<'a, LevelId, (LevelId, u32)>,
+    ) -> Result<LevelId, KernelError> {
+        *peak = (*peak).max(depth);
         if depth > self.max_depth {
-            return self.mk_level_imax(u, v);
+            return Err(KernelError::DepthExceeded);
         }
         if v == self.zero_level {
-            return self.zero_level;
+            return Ok(self.zero_level);
         }
         if u == self.zero_level || u == v {
-            return v;
+            return Ok(v);
         }
-        if self.is_level_nonzero(v, 0) {
-            return self.simplify_max(u, v, depth + 1);
+        if self.is_level_nonzero(v) {
+            return self.simplify_max(u, v, depth + 1, peak);
         }
         if let Level::Max(v1, v2) = self.level(v) {
-            let a = self.simplify_imax(u, v1, depth + 1);
-            let b = self.simplify_imax(u, v2, depth + 1);
-            return self.simplify_max(a, b, depth + 1);
+            // Distribution traverses a normalized DAG with a fixed left operand.
+            if let Some(&(value, required)) = distributed.get(&v) {
+                if required > self.max_depth - depth {
+                    return Err(KernelError::DepthExceeded);
+                }
+                *peak = (*peak).max(depth + required);
+                return Ok(value);
+            }
+            let mut local_peak = depth;
+            let a = self.simplify_imax(u, v1, depth + 1, &mut local_peak, distributed)?;
+            let b = self.simplify_imax(u, v2, depth + 1, &mut local_peak, distributed)?;
+            let value = self.simplify_max(a, b, depth + 1, &mut local_peak)?;
+            distributed.insert(v, (value, local_peak - depth));
+            *peak = (*peak).max(local_peak);
+            return Ok(value);
         }
-        self.mk_level_imax(u, v)
+        Ok(self.mk_level_imax(u, v))
     }
 
     /// Instantiate universe parameters `params` with `args` inside `l` and normalize.
     pub fn subst_level(&mut self, l: LevelId, params: &[NameId], args: &[LevelId]) -> LevelId {
-        if params.is_empty() {
-            return self.normalize_level(l);
-        }
-        let substituted = self.subst_level_rec(l, params, args, 0);
-        self.normalize_level(substituted)
+        // Never expose a partially substituted level. Kernel checks propagate errors.
+        self.subst_level_checked(l, params, args).unwrap_or(l)
     }
 
-    fn subst_level_rec(
+    fn subst_level_checked(
         &mut self,
         l: LevelId,
         params: &[NameId],
         args: &[LevelId],
-        depth: u32,
-    ) -> LevelId {
-        if depth > self.max_depth {
-            return l;
-        }
-        match self.level(l) {
-            Level::Zero => l,
-            Level::Param(p) => {
-                for (i, &param) in params.iter().enumerate() {
-                    if param == p && i < args.len() {
-                        return args[i];
-                    }
-                }
-                l
-            }
-            Level::Succ(u) => {
-                let u2 = self.subst_level_rec(u, params, args, depth + 1);
-                if u2 == u { l } else { self.mk_level_succ(u2) }
-            }
-            Level::Max(u, v) => {
-                let u2 = self.subst_level_rec(u, params, args, depth + 1);
-                let v2 = self.subst_level_rec(v, params, args, depth + 1);
-                if u2 == u && v2 == v { l } else { self.mk_level_max(u2, v2) }
-            }
-            Level::IMax(u, v) => {
-                let u2 = self.subst_level_rec(u, params, args, depth + 1);
-                let v2 = self.subst_level_rec(v, params, args, depth + 1);
-                if u2 == u && v2 == v { l } else { self.mk_level_imax(u2, v2) }
-            }
-        }
+    ) -> Result<LevelId, KernelError> {
+        let substituted = self.transform_level_checked(l, 0, Some((params, args)))?;
+        self.normalize_level_rec_checked(substituted, 0)
     }
 
     /// Find an arbitrary universe parameter appearing in the second argument of an `IMax`,
     /// used for sound case-splitting (`p = 0` vs `p = Succ p`) in [`KernelEnv::level_leq`].
-    fn find_imax_param(&self, l: LevelId, depth: u32) -> Option<NameId> {
+    fn find_imax_param(
+        &self,
+        l: LevelId,
+        depth: u32,
+        peak: &mut u32,
+        memo: &mut Vec<Option<(Option<NameId>, u32)>>,
+    ) -> Result<Option<NameId>, KernelError> {
         if depth > self.max_depth {
-            return None;
+            return Err(KernelError::DepthExceeded);
         }
-        match self.level(l) {
-            Level::Zero | Level::Param(_) => None,
-            Level::Succ(u) => self.find_imax_param(u, depth + 1),
-            Level::Max(u, v) => {
-                self.find_imax_param(u, depth + 1).or_else(|| self.find_imax_param(v, depth + 1))
+        let i = idx(l.0);
+        // Case splits and offset distribution can intern new levels during comparison.
+        if i >= memo.len() {
+            with alloc = self.alloc {
+                memo.resize(i + 1, None);
             }
-            Level::IMax(u, v) => match self.level(v) {
-                Level::Param(p) => Some(p),
-                Level::Zero | Level::Succ(_) | Level::Max(..) | Level::IMax(..) => self
-                    .find_imax_param(v, depth + 1)
-                    .or_else(|| self.find_imax_param(u, depth + 1)),
-            },
         }
+        if let Some((param, required)) = memo[i] {
+            if required > self.max_depth - depth {
+                return Err(KernelError::DepthExceeded);
+            }
+            *peak = (*peak).max(depth + required);
+            return Ok(param);
+        }
+        let mut local_peak = depth;
+        let param = match self.level(l) {
+            Level::Zero | Level::Param(_) => None,
+            Level::Succ(u) => self.find_imax_param(u, depth + 1, &mut local_peak, memo)?,
+            Level::Max(u, v) => {
+                match self.find_imax_param(u, depth + 1, &mut local_peak, memo)? {
+                    Some(p) => Some(p),
+                    None => self.find_imax_param(v, depth + 1, &mut local_peak, memo)?,
+                }
+            }
+            Level::IMax(u, v) => {
+                if let Level::Param(p) = self.level(v) {
+                    Some(p)
+                } else {
+                    match self.find_imax_param(v, depth + 1, &mut local_peak, memo)? {
+                        Some(p) => Some(p),
+                        None => self.find_imax_param(u, depth + 1, &mut local_peak, memo)?,
+                    }
+                }
+            }
+        };
+        memo[i] = Some((param, local_peak - depth));
+        *peak = (*peak).max(local_peak);
+        Ok(param)
     }
 
     /// Sound universe inequality check: returns `true` only if `u <= v` holds for all universe
     /// parameter assignments.
     pub fn level_leq(&mut self, u: LevelId, v: LevelId) -> bool {
-        let u_norm = self.normalize_level(u);
-        let v_norm = self.normalize_level(v);
-        self.level_leq_core(u_norm, v_norm, 0)
+        self.level_leq_checked(u, v).unwrap_or(false)
     }
 
-    fn level_leq_core(&mut self, u: LevelId, v: LevelId, depth: u32) -> bool {
-        if u == v || u == self.zero_level {
-            return true;
-        }
-        if depth > 64 {
-            return false;
-        }
+    fn level_leq_checked(&mut self, u: LevelId, v: LevelId) -> Result<bool, KernelError> {
+        let u_norm = self.normalize_level_rec_checked(u, 0)?;
+        let v_norm = self.normalize_level_rec_checked(v, 0)?;
+        let mut comparison = self.level_comparison();
+        self.level_leq_core(u_norm, v_norm, 0, &mut comparison, &mut 0)
+    }
 
+    fn level_comparison(&self) -> LevelComparison<'a> {
+        LevelComparison {
+            steps: idx(self.fuel_budget),
+            searches: guard(Vec::new(), self.alloc),
+            pairs: ABTreeMap::new_in(self.alloc),
+        }
+    }
+
+    fn level_leq_core(
+        &mut self,
+        u: LevelId,
+        v: LevelId,
+        depth: u32,
+        comparison: &mut LevelComparison<'a>,
+        peak: &mut u32,
+    ) -> Result<bool, KernelError> {
+        if u == v || u == self.zero_level {
+            return Ok(true);
+        }
+        let limit = self.max_depth.min(64);
+        if depth > limit {
+            return Err(KernelError::DepthExceeded);
+        }
+        if let Some(&(value, required)) = comparison.pairs.get(&(u, v)) {
+            if required > limit - depth {
+                return Err(KernelError::DepthExceeded);
+            }
+            *peak = (*peak).max(depth + required);
+            return Ok(value);
+        }
+        comparison.steps = comparison.steps.checked_sub(1).ok_or(KernelError::DepthExceeded)?;
+        let mut local_peak = depth;
+        let value = self.level_leq_uncached(u, v, depth, comparison, &mut local_peak)?;
+        comparison.pairs.insert((u, v), (value, local_peak - depth));
+        *peak = (*peak).max(local_peak);
+        Ok(value)
+    }
+
+    fn level_leq_uncached(
+        &mut self,
+        u: LevelId,
+        v: LevelId,
+        depth: u32,
+        comparison: &mut LevelComparison<'a>,
+        peak: &mut u32,
+    ) -> Result<bool, KernelError> {
         // Case-split on any parameter controlling an `IMax(_, Param(p))` so that e.g.
         // `v <= IMax(u, v)` and `IMax(u, v) <= Max(u, v)` are decided soundly and completely.
-        if let Some(p) = self.find_imax_param(u, 0).or_else(|| self.find_imax_param(v, 0)) {
+        let searches = &mut comparison.searches.0;
+        let param = match self.find_imax_param(u, 0, &mut 0, searches)? {
+            Some(p) => Some(p),
+            None => self.find_imax_param(v, 0, &mut 0, searches)?,
+        };
+        if let Some(p) = param {
             let zero = self.zero_level;
             let p_lvl = self.mk_level_param(p);
             let p_succ = self.mk_level_succ(p_lvl);
 
-            let u0 = self.subst_level(u, &[p], &[zero]);
-            let v0 = self.subst_level(v, &[p], &[zero]);
-            if !self.level_leq_core(u0, v0, depth + 1) {
-                return false;
+            let u0 = self.subst_level_checked(u, &[p], &[zero])?;
+            let v0 = self.subst_level_checked(v, &[p], &[zero])?;
+            if !self.level_leq_core(u0, v0, depth + 1, comparison, peak)? {
+                return Ok(false);
             }
-            let u1 = self.subst_level(u, &[p], &[p_succ]);
-            let v1 = self.subst_level(v, &[p], &[p_succ]);
-            return self.level_leq_core(u1, v1, depth + 1);
+            let u1 = self.subst_level_checked(u, &[p], &[p_succ])?;
+            let v1 = self.subst_level_checked(v, &[p], &[p_succ])?;
+            return self.level_leq_core(u1, v1, depth + 1, comparison, peak);
         }
 
-        let (u_base, u_off) = self.level_to_offset(u);
-        let (v_base, v_off) = self.level_to_offset(v);
+        let (u_base, u_off) = self.level_to_offset_checked(u)?;
+        let (v_base, v_off) = self.level_to_offset_checked(v)?;
 
         if u_base == v_base {
-            return u_off <= v_off;
+            return Ok(u_off <= v_off);
         }
         if u_base == self.zero_level && u_off <= v_off {
-            return true;
+            return Ok(true);
         }
 
         // Distribute offsets into `Max` on the left: `Max(a, b) + k <= v` iff `a + k <= v && b + k <= v`.
         if let Level::Max(a, b) = self.level(u_base) {
             let a_off = self.level_add_offset(a, u_off);
             let b_off = self.level_add_offset(b, u_off);
-            return self.level_leq_core(a_off, v, depth + 1)
-                && self.level_leq_core(b_off, v, depth + 1);
+            return Ok(self.level_leq_core(a_off, v, depth + 1, comparison, peak)?
+                && self.level_leq_core(b_off, v, depth + 1, comparison, peak)?);
         }
 
         // Distribute offsets into `Max` on the right: `u <= Max(a, b) + k` if `u <= a + k || u <= b + k`.
         if let Level::Max(a, b) = self.level(v_base) {
             let a_off = self.level_add_offset(a, v_off);
             let b_off = self.level_add_offset(b, v_off);
-            return self.level_leq_core(u, a_off, depth + 1)
-                || self.level_leq_core(u, b_off, depth + 1);
+            return Ok(self.level_leq_core(u, a_off, depth + 1, comparison, peak)?
+                || self.level_leq_core(u, b_off, depth + 1, comparison, peak)?);
         }
 
         // Peel common `Succ` offsets.
@@ -846,27 +998,33 @@ impl<'a> KernelEnv<'a> {
             let common = u_off.min(v_off);
             let u_rem = self.level_add_offset(u_base, u_off - common);
             let v_rem = self.level_add_offset(v_base, v_off - common);
-            return self.level_leq_core(u_rem, v_rem, depth + 1);
+            return self.level_leq_core(u_rem, v_rem, depth + 1, comparison, peak);
         }
 
         // Sound fallback for residual `IMax` without bare `Param`: `IMax(a, b) <= Max(a, b)`.
         if let Level::IMax(a, b) = self.level(u_base) {
-            let m = self.simplify_max(a, b, 0);
+            let m = self.simplify_max(a, b, 0, &mut 0)?;
             let m_off = self.level_add_offset(m, u_off);
-            return self.level_leq_core(m_off, v, depth + 1);
+            return self.level_leq_core(m_off, v, depth + 1, comparison, peak);
         }
 
-        false
+        Ok(false)
     }
 
     /// Sound universe equality check (`u <= v && v <= u`).
     pub fn level_eq(&mut self, u: LevelId, v: LevelId) -> bool {
-        let u_norm = self.normalize_level(u);
-        let v_norm = self.normalize_level(v);
+        self.level_eq_checked(u, v).unwrap_or(false)
+    }
+
+    fn level_eq_checked(&mut self, u: LevelId, v: LevelId) -> Result<bool, KernelError> {
+        let u_norm = self.normalize_level_rec_checked(u, 0)?;
+        let v_norm = self.normalize_level_rec_checked(v, 0)?;
         if u_norm == v_norm {
-            return true;
+            return Ok(true);
         }
-        self.level_leq_core(u_norm, v_norm, 0) && self.level_leq_core(v_norm, u_norm, 0)
+        let mut comparison = self.level_comparison();
+        Ok(self.level_leq_core(u_norm, v_norm, 0, &mut comparison, &mut 0)?
+            && self.level_leq_core(v_norm, u_norm, 0, &mut comparison, &mut 0)?)
     }
 
     // -------------------------------------------------------------------------
@@ -988,15 +1146,25 @@ impl<'a> KernelEnv<'a> {
 
     /// Construct `FVar { id, ty }`.
     pub fn mk_fvar(&mut self, id: u32, ty: ExprId) -> ExprId {
+        if self.next_fvar.is_some_and(|next| id >= next) {
+            self.reserved_fvars.insert(id);
+        }
         self.intern_expr(Expr::FVar { id, ty })
     }
 
     /// Allocate a fresh local free variable with type `ty`.
     pub fn mk_fresh_fvar(&mut self, ty: ExprId) -> (u32, ExprId) {
-        let id = self.next_fvar;
-        self.next_fvar = self.next_fvar.wrapping_add(1);
-        let expr = self.mk_fvar(id, ty);
-        (id, expr)
+        self.try_mk_fresh_fvar(ty).expect("free variable identifiers exhausted")
+    }
+
+    fn try_mk_fresh_fvar(&mut self, ty: ExprId) -> Result<(u32, ExprId), KernelError> {
+        while let Some(id) = self.next_fvar {
+            self.next_fvar = id.checked_add(1);
+            if !self.reserved_fvars.contains(&id) {
+                return Ok((id, self.intern_expr(Expr::FVar { id, ty })));
+            }
+        }
+        Err(KernelError::DepthExceeded)
     }
 
     /// Construct `Sort(level)`.
@@ -1094,7 +1262,7 @@ impl<'a> KernelEnv<'a> {
             Expr::BVar(i) => match op {
                 SubstOp::Lift { amount } => {
                     if i >= bvar_depth {
-                        Ok(self.mk_bvar(i.saturating_add(amount)))
+                        Ok(self.mk_bvar(i.checked_add(amount).ok_or(KernelError::DepthExceeded)?))
                     } else {
                         Ok(expr)
                     }
@@ -1120,7 +1288,7 @@ impl<'a> KernelEnv<'a> {
                 }
                 SubstOp::AbstractFVar { .. } => {
                     if i >= bvar_depth {
-                        Ok(self.mk_bvar(i + 1))
+                        Ok(self.mk_bvar(i.checked_add(1).ok_or(KernelError::DepthExceeded)?))
                     } else {
                         Ok(expr)
                     }
@@ -1218,7 +1386,7 @@ impl<'a> KernelEnv<'a> {
                 if ty2 == ty { Ok(expr) } else { Ok(self.mk_fvar(id, ty2)) }
             }
             Expr::Sort(l) => {
-                let l2 = self.subst_level(l, params, args);
+                let l2 = self.subst_level_checked(l, params, args)?;
                 if l2 == l { Ok(expr) } else { Ok(self.mk_sort(l2)) }
             }
             Expr::Const { name, levels } => {
@@ -1230,7 +1398,7 @@ impl<'a> KernelEnv<'a> {
                     let mut changed = false;
                     for i in 0..levels.len {
                         let old = self.level_lists.0[idx(levels.start) + idx(i)];
-                        let new = self.subst_level(old, params, args);
+                        let new = self.subst_level_checked(old, params, args)?;
                         if new != old {
                             changed = true;
                         }
@@ -1307,9 +1475,7 @@ impl<'a> KernelEnv<'a> {
                 }
                 Ok(())
             }
-            Expr::FVar { ty, .. } => {
-                self.validate_closed_and_levels(ty, allowed_params, 0, depth + 1, budget)
-            }
+            Expr::FVar { id, .. } => Err(KernelError::LooseBVar(id)),
             Expr::Sort(l) => self.validate_level_params(l, allowed_params, 0),
             Expr::Const { levels, .. } => {
                 for &l in self.const_levels(levels) {
@@ -1367,24 +1533,52 @@ impl<'a> KernelEnv<'a> {
         allowed: &[NameId],
         depth: u32,
     ) -> Result<(), KernelError> {
+        let mut best_depth = guard(Vec::new(), self.alloc);
+        self.validate_level_params_rec(l, allowed, depth, &mut best_depth.0)
+    }
+
+    fn validate_level_params_rec(
+        &self,
+        l: LevelId,
+        allowed: &[NameId],
+        depth: u32,
+        best_depth: &mut Vec<Option<u32>>,
+    ) -> Result<(), KernelError> {
         if depth > self.max_depth {
             return Err(KernelError::DepthExceeded);
         }
-        match self.level(l) {
-            Level::Zero => Ok(()),
-            Level::Param(p) => {
-                if allowed.contains(&p) {
-                    Ok(())
-                } else {
-                    Err(KernelError::UnknownLevelParam(p))
+        let node = self.level(l);
+        let i = idx(l.0);
+        if best_depth.is_empty() {
+            // A single leaf needs no memo. Children are interned before their parent.
+            if !matches!(node, Level::Zero | Level::Param(_)) {
+                with alloc = self.alloc {
+                    best_depth.resize(i + 1, None);
                 }
             }
-            Level::Succ(u) => self.validate_level_params(u, allowed, depth + 1),
-            Level::Max(u, v) | Level::IMax(u, v) => {
-                self.validate_level_params(u, allowed, depth + 1)?;
-                self.validate_level_params(v, allowed, depth + 1)
+        } else if let Some(prev) = best_depth[i] {
+            // A deeper successful walk had less room for every descendant.
+            if depth <= prev {
+                return Ok(());
             }
         }
+        match node {
+            Level::Zero => {}
+            Level::Param(p) => {
+                if !allowed.contains(&p) {
+                    return Err(KernelError::UnknownLevelParam(p));
+                }
+            }
+            Level::Succ(u) => self.validate_level_params_rec(u, allowed, depth + 1, best_depth)?,
+            Level::Max(u, v) | Level::IMax(u, v) => {
+                self.validate_level_params_rec(u, allowed, depth + 1, best_depth)?;
+                self.validate_level_params_rec(v, allowed, depth + 1, best_depth)?;
+            }
+        }
+        if !best_depth.is_empty() {
+            best_depth[i] = Some(depth);
+        }
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -1533,8 +1727,13 @@ impl<'a> KernelEnv<'a> {
                             ..
                         } => {
                             // Iota-reduction: recursor applied to a constructor (or Nat literal).
-                            let prefix_len = idx(num_params) + idx(num_motives) + idx(num_minors);
-                            let major_idx = prefix_len + idx(num_indices);
+                            let prefix = num_params
+                                .checked_add(num_motives)
+                                .and_then(|n| n.checked_add(num_minors))
+                                .ok_or(KernelError::InvalidInductive(ind_name))?;
+                            let prefix_len = idx(prefix);
+                            let major_idx = idx(prefix.checked_add(num_indices)
+                                .ok_or(KernelError::InvalidInductive(ind_name))?);
                             if args.len() <= major_idx {
                                 return Ok(e);
                             }
@@ -1572,7 +1771,10 @@ impl<'a> KernelEnv<'a> {
                                 let (m_head, m_args_storage) = self.unpack_app_spine(major_whnf);
                                 let m_args = &m_args_storage.0;
                                 if let Expr::Const { name: mk_name, .. } = self.expr(m_head) {
-                                    if self.name_str(mk_name) == "Quot.mk" && m_args.len() >= 3 {
+                                    if self.name_str(mk_name) == "Quot.mk"
+                                        && matches!(self.decls.get(&mk_name), Some(StoredDecl::Quot { .. }))
+                                        && m_args.len() == 3
+                                    {
                                         let f_a = self.mk_app(args[3], m_args[2]);
                                         e = self.mk_apps(f_a, &args[6..]);
                                         continue;
@@ -1705,13 +1907,12 @@ impl<'a> KernelEnv<'a> {
         budget: &mut Budget,
     ) -> Result<bool, KernelError> {
         budget.tick(depth)?;
+        // Even equal Sort IDs must satisfy the current universe depth bound.
+        if let (Expr::Sort(u), Expr::Sort(v)) = (self.expr(a), self.expr(b)) {
+            return self.level_eq_checked(u, v);
+        }
         if a == b {
             return Ok(true);
-        }
-
-        // Fast check for identical Sort levels before doing any inference.
-        if let (Expr::Sort(u), Expr::Sort(v)) = (self.expr(a), self.expr(b)) {
-            return Ok(self.level_eq(u, v));
         }
 
         // Proof irrelevance: if `a : P`, `b : Q`, `P : Prop`, and `P ≡ Q`, then `a ≡ b`.
@@ -1728,7 +1929,7 @@ impl<'a> KernelEnv<'a> {
 
         // Direct structural match on core constructors.
         match (self.expr(a1), self.expr(b1)) {
-            (Expr::Sort(u), Expr::Sort(v)) => return Ok(self.level_eq(u, v)),
+            (Expr::Sort(u), Expr::Sort(v)) => return self.level_eq_checked(u, v),
             (Expr::BVar(i), Expr::BVar(j)) => return Ok(i == j),
             (Expr::FVar { id: i, .. }, Expr::FVar { id: j, .. }) => return Ok(i == j),
             (Expr::Lit(l1), Expr::Lit(l2)) => return Ok(l1 == l2),
@@ -1743,7 +1944,7 @@ impl<'a> KernelEnv<'a> {
                 if !self.is_def_eq_impl(t1, t2, depth + 1, budget)? {
                     return Ok(false);
                 }
-                let (_, x) = self.mk_fresh_fvar(t1);
+                let (_, x) = self.try_mk_fresh_fvar(t1)?;
                 let e1_x = self.instantiate_impl(e1, x, depth + 1, budget)?;
                 let e2_x = self.instantiate_impl(e2, x, depth + 1, budget)?;
                 return self.is_def_eq_impl(e1_x, e2_x, depth + 1, budget);
@@ -1818,14 +2019,12 @@ impl<'a> KernelEnv<'a> {
         depth: u32,
         budget: &mut Budget,
     ) -> Result<bool, KernelError> {
-        let Ok(sort_expr) = self.infer_type_impl(ty, true, depth + 1, budget) else {
-            return Ok(false);
-        };
+        let sort_expr = self.infer_type_impl(ty, true, depth + 1, budget)?;
         let sort_whnf = self.whnf_impl(sort_expr, true, depth + 1, budget)?;
         let Expr::Sort(lvl) = self.expr(sort_whnf) else {
             return Ok(false);
         };
-        Ok(self.level_eq(lvl, self.zero_level))
+        self.level_eq_checked(lvl, self.zero_level)
     }
 
     fn is_def_eq_eta(
@@ -1847,7 +2046,7 @@ impl<'a> KernelEnv<'a> {
         if !self.is_def_eq_impl(binder_ty, dom, depth + 1, budget)? {
             return Ok(false);
         }
-        let (_, x) = self.mk_fresh_fvar(binder_ty);
+        let (_, x) = self.try_mk_fresh_fvar(binder_ty)?;
         let lhs = self.instantiate_impl(body, x, depth + 1, budget)?;
         let rhs = self.mk_app(other, x);
         self.is_def_eq_impl(lhs, rhs, depth + 1, budget)
@@ -1904,7 +2103,7 @@ impl<'a> KernelEnv<'a> {
                 for i in 0..l1.len {
                     let u = self.level_lists.0[idx(l1.start) + idx(i)];
                     let v = self.level_lists.0[idx(l2.start) + idx(i)];
-                    if !self.level_eq(u, v) {
+                    if !self.level_eq_checked(u, v)? {
                         ok = false;
                         break;
                     }
@@ -2013,7 +2212,7 @@ impl<'a> KernelEnv<'a> {
         let Expr::Sort(lvl) = self.expr(ty_whnf) else {
             return Err(KernelError::NotASort { expr: e, ty: ty_whnf });
         };
-        Ok(self.normalize_level(lvl))
+        self.normalize_level_rec_checked(lvl, 0)
     }
 
     fn infer_type_impl(
@@ -2029,7 +2228,7 @@ impl<'a> KernelEnv<'a> {
             Expr::FVar { ty, .. } => Ok(ty),
             Expr::Sort(u) => {
                 // Sort(u) : Sort(Succ u) — strictly stratified, prevents Girard's paradox.
-                let u_norm = self.normalize_level(u);
+                let u_norm = self.normalize_level_rec_checked(u, 0)?;
                 let succ = self.mk_level_succ(u_norm);
                 Ok(self.mk_sort(succ))
             }
@@ -2071,7 +2270,7 @@ impl<'a> KernelEnv<'a> {
                 if !infer_only {
                     let _u = self.infer_sort_impl(binder_ty, false, depth + 1, budget)?;
                 }
-                let (x_id, x) = self.mk_fresh_fvar(binder_ty);
+                let (x_id, x) = self.try_mk_fresh_fvar(binder_ty)?;
                 let body_open = self.instantiate_impl(body, x, depth + 1, budget)?;
                 let body_ty = self.infer_type_impl(body_open, infer_only, depth + 1, budget)?;
                 let body_ty_abs = self.subst_expr_rec(
@@ -2085,12 +2284,12 @@ impl<'a> KernelEnv<'a> {
             }
             Expr::ForallE { binder_ty, body } => {
                 let u = self.infer_sort_impl(binder_ty, infer_only, depth + 1, budget)?;
-                let (_, x) = self.mk_fresh_fvar(binder_ty);
+                let (_, x) = self.try_mk_fresh_fvar(binder_ty)?;
                 let body_open = self.instantiate_impl(body, x, depth + 1, budget)?;
                 let v = self.infer_sort_impl(body_open, infer_only, depth + 1, budget)?;
                 // Impredicative Prop: Sort(IMax(u, v)) yields Prop whenever v == 0.
                 let imax_raw = self.mk_level_imax(u, v);
-                let imax = self.normalize_level(imax_raw);
+                let imax = self.normalize_level_rec_checked(imax_raw, 0)?;
                 Ok(self.mk_sort(imax))
             }
             Expr::LetE { ty, val, body } => {
@@ -2196,11 +2395,16 @@ impl<'a> KernelEnv<'a> {
         }
 
         // Instantiate preceding dependent fields via `Proj(struct_name, i, inner)`.
+        let inner_is_prop =
+            !infer_only && self.is_prop_type_impl(inner_ty_whnf, depth + 1, budget)?;
         for i in 0..field_idx {
             let cur_whnf = self.whnf_impl(cur_ty, true, depth + 1, budget)?;
-            let Expr::ForallE { body, .. } = self.expr(cur_whnf) else {
+            let Expr::ForallE { binder_ty, body } = self.expr(cur_whnf) else {
                 return Err(KernelError::InvalidProjection { struct_name, field_idx });
             };
+            if inner_is_prop && !self.is_prop_type_impl(binder_ty, depth + 1, budget)? {
+                return Err(KernelError::InvalidProjection { struct_name, field_idx });
+            }
             let prev_proj = self.mk_proj(struct_name, i, inner);
             cur_ty = self.instantiate_impl(body, prev_proj, depth + 1, budget)?;
         }
@@ -2211,11 +2415,8 @@ impl<'a> KernelEnv<'a> {
         };
 
         // Soundness: prevent projecting non-`Prop` data out of a `Prop` structure (e.g. `Exists`).
-        if !infer_only && self.is_prop_type_impl(inner_ty_whnf, depth + 1, budget)? {
-            let field_is_prop = self.is_prop_type_impl(field_ty, depth + 1, budget)?;
-            if !field_is_prop {
-                return Err(KernelError::InvalidProjection { struct_name, field_idx });
-            }
+        if inner_is_prop && !self.is_prop_type_impl(field_ty, depth + 1, budget)? {
+            return Err(KernelError::InvalidProjection { struct_name, field_idx });
         }
 
         Ok(field_ty)
@@ -2224,6 +2425,412 @@ impl<'a> KernelEnv<'a> {
     // -------------------------------------------------------------------------
     // Declaration Checking & Theorem Verification
     // -------------------------------------------------------------------------
+
+    fn local_ty(&self, var: ExprId) -> ExprId {
+        let Expr::FVar { ty, .. } = self.expr(var) else {
+            unreachable!("opened telescope binder")
+        };
+        ty
+    }
+
+    fn open_pi(
+        &mut self,
+        ty: ExprId,
+        ind: NameId,
+        budget: &mut Budget,
+    ) -> Result<(ExprId, ExprId), KernelError> {
+        let whnf = self.whnf_impl(ty, true, 0, budget)?;
+        let Expr::ForallE { binder_ty, body } = self.expr(whnf) else {
+            return Err(KernelError::InvalidInductive(ind));
+        };
+        let (_, var) = self.try_mk_fresh_fvar(binder_ty)?;
+        Ok((var, self.instantiate_impl(body, var, 0, budget)?))
+    }
+
+    // Open parallel telescopes with the SAME locals, including dependent indices.
+    fn consume_pi(
+        &mut self,
+        ty: ExprId,
+        var: ExprId,
+        ind: NameId,
+        budget: &mut Budget,
+    ) -> Result<ExprId, KernelError> {
+        let whnf = self.whnf_impl(ty, true, 0, budget)?;
+        let Expr::ForallE { binder_ty, body } = self.expr(whnf) else {
+            return Err(KernelError::InvalidInductive(ind));
+        };
+        if !self.is_def_eq_impl(binder_ty, self.local_ty(var), 0, budget)? {
+            return Err(KernelError::InvalidInductive(ind));
+        }
+        self.instantiate_impl(body, var, 0, budget)
+    }
+
+    fn check_recursor(
+        &mut self,
+        name: NameId,
+        ind: NameId,
+        num_params: u32,
+        num_indices: u32,
+        num_motives: u32,
+        num_minors: u32,
+        levels: &[NameId],
+        mut ty: ExprId,
+        rules: &[RecRule],
+        budget: &mut Budget,
+    ) -> Result<(), KernelError> {
+        let invalid = KernelError::InvalidInductive(ind);
+        let Some(&StoredDecl::Inductive {
+            level_params, num_params: params, ty: mut family, ctors,
+        }) = self.decls.get(&ind) else {
+            return Err(invalid);
+        };
+        if params != num_params || num_motives != 1 || num_minors != ctors.len
+            || rules.len() != idx(ctors.len) || !levels.ends_with(self.name_slice(level_params))
+        {
+            return Err(invalid);
+        }
+        with alloc = self.alloc {
+            let mut universes = guard(Vec::new(), alloc);
+            for &level in levels {
+                universes.0.push(self.mk_level_param(level));
+            }
+            let ind_levels = &universes.0[levels.len() - idx(level_params.len)..];
+            let family_head = self.mk_const(ind, ind_levels);
+            let mut major_ty = family_head;
+            let mut prefix = guard(Vec::new(), alloc);
+            for _ in 0..params {
+                let (param, rest) = self.open_pi(family, ind, budget)?;
+                family = rest;
+                ty = self.consume_pi(ty, param, ind, budget)?;
+                major_ty = self.mk_app(major_ty, param);
+                prefix.0.push(param);
+            }
+            let (motive, rest) = self.open_pi(ty, ind, budget)?;
+            prefix.0.push(motive);
+            ty = rest;
+            for _ in 0..num_minors {
+                let (minor, rest) = self.open_pi(ty, ind, budget)?;
+                prefix.0.push(minor);
+                ty = rest;
+            }
+            let mut motive_ty = self.local_ty(motive);
+            let mut result = motive;
+            for _ in 0..num_indices {
+                let (index, rest) = self.open_pi(family, ind, budget)?;
+                family = rest;
+                ty = self.consume_pi(ty, index, ind, budget)?;
+                motive_ty = self.consume_pi(motive_ty, index, ind, budget)?;
+                major_ty = self.mk_app(major_ty, index);
+                result = self.mk_app(result, index);
+            }
+            let family = self.whnf_impl(family, true, 0, budget)?;
+            let Expr::Sort(source) = self.expr(family) else {
+                return Err(invalid);
+            };
+            let (major, codomain) = self.open_pi(ty, ind, budget)?;
+            if !self.is_def_eq_impl(self.local_ty(major), major_ty, 0, budget)? {
+                return Err(invalid);
+            }
+            motive_ty = self.whnf_impl(motive_ty, true, 0, budget)?;
+            let dependent = matches!(self.expr(motive_ty), Expr::ForallE { .. });
+            if dependent {
+                let target = self.consume_pi(motive_ty, major, ind, budget)?;
+                motive_ty = self.whnf_impl(target, true, 0, budget)?;
+                result = self.mk_app(result, major);
+            } else if !self.level_eq_checked(source, self.zero_level)? {
+                return Err(invalid);
+            }
+            let Expr::Sort(target) = self.expr(motive_ty) else {
+                return Err(invalid);
+            };
+            // Sort u may specialize to Prop, where distinct proofs are definitionally equal.
+            let large = !self.is_level_nonzero(source)
+                && !self.level_eq_checked(target, self.zero_level)?;
+            if (large && ctors.len > 1) || !self.is_def_eq_impl(codomain, result, 0, budget)? {
+                return Err(invalid);
+            }
+
+            let rec = self.mk_const(name, &universes.0);
+            let recurse = self.mk_apps(rec, &prefix.0);
+            for (i, rule) in rules.iter().enumerate() {
+                let ctor = self.name_slice(ctors)[i];
+                let Some(&StoredDecl::Ctor {
+                    ind_name, ctor_idx, num_fields, ty: mut ctor_ty, ..
+                }) = self.decls.get(&ctor) else {
+                    return Err(invalid);
+                };
+                if ind_name != ind || idx(ctor_idx) != i
+                    || rule.ctor_name != ctor || rule.nfields != num_fields
+                {
+                    return Err(invalid);
+                }
+                self.validate_closed_and_levels(rule.rhs, levels, 0, 0, budget)?;
+                let params = &prefix.0[..idx(num_params)];
+                for &param in params {
+                    ctor_ty = self.consume_pi(ctor_ty, param, ind, budget)?;
+                }
+                let minor = prefix.0[idx(num_params) + 1 + i];
+                let mut minor_ty = self.local_ty(minor);
+                let mut fields = guard(Vec::new(), alloc);
+                for _ in 0..num_fields {
+                    let (field, rest) = self.open_pi(ctor_ty, ind, budget)?;
+                    ctor_ty = rest;
+                    minor_ty = self.consume_pi(minor_ty, field, ind, budget)?;
+                    fields.0.push(field);
+                }
+                let ctor_ty = self.whnf_impl(ctor_ty, true, 0, budget)?;
+                let (_, args) = self.unpack_app_spine(ctor_ty);
+                let indices = args.0.as_slice().get(params.len()..).ok_or(invalid)?;
+                let mut expected = self.mk_apps(motive, indices);
+                if dependent {
+                    let c = self.mk_const(ctor, ind_levels);
+                    let c = self.mk_apps(c, params);
+                    let c = self.mk_apps(c, &fields.0);
+                    expected = self.mk_app(expected, c);
+                }
+
+                // Derive each induction hypothesis from its field. Never expose unverified
+                // reduction rules, even temporarily, to definitional equality.
+                let mut body = self.mk_apps(minor, &fields.0);
+                for &field in fields.0.iter() {
+                    let field_ty = self.local_ty(field);
+                    if large && !indices.contains(&field)
+                        && !self.is_prop_type_impl(field_ty, 0, budget)?
+                    {
+                        return Err(invalid);
+                    }
+                    // For f : ∀ x, I (i x), the IH is ∀ x, motive (i x) (f x).
+                    let mut field_ty = self.whnf_impl(field_ty, true, 0, budget)?;
+                    let mut binders = guard(Vec::new(), alloc);
+                    while matches!(self.expr(field_ty), Expr::ForallE { .. }) {
+                        let (arg, rest) = self.open_pi(field_ty, ind, budget)?;
+                        binders.0.push(arg);
+                        field_ty = self.whnf_impl(rest, true, 0, budget)?;
+                    }
+                    let (head, args) = self.unpack_app_spine(field_ty);
+                    if matches!(self.expr(head), Expr::Const { name, .. } if name == ind) {
+                        if head != family_head || !args.0.as_slice().starts_with(params) {
+                            return Err(invalid);
+                        }
+                        let indices = &args.0[params.len()..];
+                        let child = self.mk_apps(field, &binders.0);
+                        let mut ih_ty = self.mk_apps(motive, indices);
+                        if dependent {
+                            ih_ty = self.mk_app(ih_ty, child);
+                        }
+                        let rec_at = self.mk_apps(recurse, indices);
+                        let mut call = self.mk_app(rec_at, child);
+                        for &arg in binders.0.iter().rev() {
+                            let Expr::FVar { id, ty } = self.expr(arg) else {
+                                return Err(invalid);
+                            };
+                            let op = SubstOp::AbstractFVar { target_fvar: id };
+                            let result = self.subst_expr_rec(ih_ty, op, 0, 0, budget)?;
+                            ih_ty = self.mk_forall(ty, result);
+                            let applied = self.subst_expr_rec(call, op, 0, 0, budget)?;
+                            call = self.mk_lam(ty, applied);
+                        }
+                        let (_, ih) = self.try_mk_fresh_fvar(ih_ty)?;
+                        minor_ty = self.consume_pi(minor_ty, ih, ind, budget)?;
+                        body = self.mk_app(body, call);
+                    }
+                }
+                if !self.is_def_eq_impl(minor_ty, expected, 0, budget)? {
+                    return Err(invalid);
+                }
+
+                // Check the RHS against the same telescope. Its body must be the
+                // corresponding minor applied to the fields and structurally smaller
+                // recursive calls. Type equality alone would admit looping rules.
+                let mut rhs = rule.rhs;
+                for &var in prefix.0.iter().chain(fields.0.iter()) {
+                    let Expr::Lam { binder_ty, body } = self.expr(rhs) else {
+                        return Err(invalid);
+                    };
+                    self.infer_sort_impl(binder_ty, false, 0, budget)?;
+                    if !self.is_def_eq_impl(binder_ty, self.local_ty(var), 0, budget)? {
+                        return Err(invalid);
+                    }
+                    rhs = self.instantiate_impl(body, var, 0, budget)?;
+                }
+                if rhs != body {
+                    return Err(invalid);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn inductive_shape(
+        &mut self,
+        mut ty: ExprId,
+        ind: NameId,
+        budget: &mut Budget,
+    ) -> Result<(u32, LevelId), KernelError> {
+        let mut arity = 0u32;
+        loop {
+            ty = self.whnf_impl(ty, true, 0, budget)?;
+            if let Expr::Sort(level) = self.expr(ty) {
+                return Ok((arity, level));
+            }
+            let (_, rest) = self.open_pi(ty, ind, budget)?;
+            arity = arity.checked_add(1).ok_or(KernelError::InvalidInductive(ind))?;
+            ty = rest;
+        }
+    }
+
+    // Only the final result of a field telescope may be recursive. An unknown
+    // type operator cannot be assumed covariant. Follow aliases even inside
+    // applications, where head reduction alone cannot expose a negative use.
+    fn require_nonrecursive(
+        &self,
+        expr: ExprId,
+        ind: NameId,
+        seen: &mut ABTreeSet<'a, ExprId>,
+        depth: u32,
+        budget: &mut Budget,
+    ) -> Result<(), KernelError> {
+        budget.tick(depth)?;
+        if !seen.insert(expr) {
+            return Ok(());
+        }
+        let mut visit = |e| self.require_nonrecursive(e, ind, seen, depth + 1, budget);
+        match self.expr(expr) {
+            Expr::BVar(_) | Expr::FVar { .. } | Expr::Sort(_) | Expr::Lit(_) => {}
+            Expr::Const { name, .. } | Expr::Proj { struct_name: name, .. } => {
+                if name == ind {
+                    return Err(KernelError::InvalidInductive(ind));
+                }
+                if let Expr::Proj { expr: inner, .. } = self.expr(expr) {
+                    visit(inner)?;
+                }
+                let decl = *self.decls.get(&name).ok_or(KernelError::UnknownConst(name))?;
+                visit(decl.ty())?;
+                match decl {
+                    StoredDecl::Inductive { ctors, .. } => {
+                        // An unfinished family could later acquire a negative
+                        // edge back to ind. Only traverse closed families.
+                        for &ctor in self.name_slice(ctors) {
+                            let Some(&StoredDecl::Ctor { ind_name, ty, .. }) = self.decls.get(&ctor)
+                            else {
+                                return Err(KernelError::InvalidInductive(ind));
+                            };
+                            if ind_name != name {
+                                return Err(KernelError::InvalidInductive(ind));
+                            }
+                            visit(ty)?;
+                        }
+                    }
+                    StoredDecl::Def { value, .. } => visit(value)?,
+                    StoredDecl::Recursor { rules, .. } => {
+                        for rule in self.rule_slice(rules) {
+                            visit(rule.rhs)?;
+                        }
+                    }
+                    StoredDecl::Axiom { .. } | StoredDecl::Ctor { .. } | StoredDecl::Quot { .. } => {}
+                }
+            }
+            Expr::App(a, b)
+            | Expr::Lam { binder_ty: a, body: b }
+            | Expr::ForallE { binder_ty: a, body: b } => {
+                visit(a)?;
+                visit(b)?;
+            }
+            Expr::LetE { ty, val, body } => {
+                visit(ty)?;
+                visit(val)?;
+                visit(body)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn matches_level_params(&self, levels: LevelRange, params: &[NameId]) -> bool {
+        let actual = self.const_levels(levels);
+        actual.len() == params.len()
+            && actual.iter().zip(params).all(|(&l, &p)| self.level(l) == Level::Param(p))
+    }
+
+    fn check_positive_field(
+        &mut self,
+        mut ty: ExprId,
+        ind: NameId,
+        level_params: &[NameId],
+        seen: &mut ABTreeSet<'a, ExprId>,
+        budget: &mut Budget,
+    ) -> Result<(), KernelError> {
+        loop {
+            ty = self.whnf_impl(ty, true, 0, budget)?;
+            if let Expr::ForallE { binder_ty, .. } = self.expr(ty) {
+                self.require_nonrecursive(binder_ty, ind, seen, 0, budget)?;
+                let (_, rest) = self.open_pi(ty, ind, budget)?;
+                ty = rest;
+            } else {
+                let (head, args) = self.unpack_app_spine(ty);
+                for &arg in args.0.as_slice() {
+                    self.require_nonrecursive(arg, ind, seen, 0, budget)?;
+                }
+                if let Expr::Const { name, levels } = self.expr(head) {
+                    if name == ind {
+                        if !self.matches_level_params(levels, level_params) {
+                            return Err(KernelError::InvalidInductive(ind));
+                        }
+                        return Ok(());
+                    }
+                }
+                return self.require_nonrecursive(head, ind, seen, 0, budget);
+            }
+        }
+    }
+
+    fn check_ctor_type(
+        &mut self,
+        ind: NameId,
+        mut ind_ty: ExprId,
+        mut ty: ExprId,
+        num_params: u32,
+        num_fields: u32,
+        level_params: &[NameId],
+        budget: &mut Budget,
+    ) -> Result<(), KernelError> {
+        with alloc = self.alloc {
+            let mut params = guard(Vec::new(), alloc);
+            for _ in 0..num_params {
+                let (param, rest) = self.open_pi(ind_ty, ind, budget)?;
+                ind_ty = rest;
+                ty = self.consume_pi(ty, param, ind, budget)?;
+                params.0.push(param);
+            }
+            let (indices, level) = self.inductive_shape(ind_ty, ind, budget)?;
+            let prop = self.level_eq_checked(level, self.zero_level)?;
+            let mut seen = ABTreeSet::new_in(self.alloc);
+            for _ in 0..num_fields {
+                let (field, rest) = self.open_pi(ty, ind, budget)?;
+                let field_ty = self.local_ty(field);
+                self.check_positive_field(field_ty, ind, level_params, &mut seen, budget)?;
+                if !prop {
+                    let sort = self.infer_sort_impl(field_ty, false, 0, budget)?;
+                    if !self.level_leq_checked(sort, level)? {
+                        return Err(KernelError::InvalidInductive(ind));
+                    }
+                }
+                ty = rest;
+            }
+            let result = self.whnf_impl(ty, true, 0, budget)?;
+            let (head, args) = self.unpack_app_spine(result);
+            let Expr::Const { name, levels } = self.expr(head) else {
+                return Err(KernelError::InvalidInductive(ind));
+            };
+            if name != ind
+                || !self.matches_level_params(levels, level_params)
+                || args.0.len().checked_sub(params.0.len()) != Some(idx(indices))
+                || !args.0.as_slice().starts_with(params.0.as_slice())
+            {
+                return Err(KernelError::InvalidInductive(ind));
+            }
+            Ok(())
+        }
+    }
 
     fn check_unique_level_params(params: &[NameId]) -> Result<(), KernelError> {
         for (i, &p) in params.iter().enumerate() {
@@ -2266,7 +2873,7 @@ impl<'a> KernelEnv<'a> {
                     &mut budget,
                 )?;
                 let ty_sort = self.infer_sort_impl(ty, false, 0, &mut budget)?;
-                if is_theorem && !self.level_eq(ty_sort, self.zero_level) {
+                if is_theorem && !self.level_eq_checked(ty_sort, self.zero_level)? {
                     return Err(KernelError::NotAProp { name, sort: ty_sort });
                 }
                 let val_ty = self.infer_type_impl(value, false, 0, &mut budget)?;
@@ -2292,6 +2899,11 @@ impl<'a> KernelEnv<'a> {
                 Self::check_unique_level_params(level_params)?;
                 self.validate_closed_and_levels(ty, level_params, 0, 0, &mut budget)?;
                 let _sort = self.infer_sort_impl(ty, false, 0, &mut budget)?;
+                let (arity, _) = self.inductive_shape(ty, name, &mut budget)?;
+                let mut seen = ABTreeSet::new_in(self.alloc);
+                if arity < num_params || ctors.iter().any(|&ctor| !seen.insert(ctor)) {
+                    return Err(KernelError::InvalidInductive(name));
+                }
                 let lp_range = self.push_name_range(level_params);
                 let ctors_range = self.push_name_range(ctors);
                 self.decls.insert(
@@ -2312,12 +2924,26 @@ impl<'a> KernelEnv<'a> {
                 if self.decls.contains_key(&name) {
                     return Err(KernelError::DuplicateDecl(name));
                 }
-                if !matches!(self.decls.get(&ind_name), Some(StoredDecl::Inductive { .. })) {
+                let Some(&StoredDecl::Inductive {
+                    level_params: ind_levels,
+                    num_params: ind_params,
+                    ty: ind_ty,
+                    ctors,
+                }) = self.decls.get(&ind_name) else {
+                    return Err(KernelError::InvalidInductive(ind_name));
+                };
+                if self.name_slice(ctors).get(idx(ctor_idx)) != Some(&name)
+                    || num_params != ind_params
+                    || level_params != self.name_slice(ind_levels)
+                {
                     return Err(KernelError::InvalidInductive(ind_name));
                 }
                 Self::check_unique_level_params(level_params)?;
                 self.validate_closed_and_levels(ty, level_params, 0, 0, &mut budget)?;
                 let _sort = self.infer_sort_impl(ty, false, 0, &mut budget)?;
+                self.check_ctor_type(
+                    ind_name, ind_ty, ty, num_params, num_fields, level_params, &mut budget,
+                )?;
                 let lp_range = self.push_name_range(level_params);
                 self.decls.insert(
                     name,
@@ -2356,8 +2982,10 @@ impl<'a> KernelEnv<'a> {
                 self.validate_closed_and_levels(ty, level_params, 0, 0, &mut budget)?;
                 let _sort = self.infer_sort_impl(ty, false, 0, &mut budget)?;
 
-                // Insert the recursor before checking rule RHS terms because recursive rules
-                // (e.g. `Nat.rec` for `Nat.succ`) reference the recursor itself.
+                self.check_recursor(
+                    name, ind_name, num_params, num_indices, num_motives, num_minors,
+                    level_params, ty, rules, &mut budget,
+                )?;
                 let lp_range = self.push_name_range(level_params);
                 let rules_range = self.push_rule_range(rules);
                 self.decls.insert(
@@ -2374,21 +3002,6 @@ impl<'a> KernelEnv<'a> {
                     },
                 );
 
-                for &rule in rules {
-                    if let Err(err) = self
-                        .validate_closed_and_levels(
-                            rule.rhs,
-                            level_params,
-                            0,
-                            0,
-                            &mut budget,
-                        )
-                        .and_then(|()| self.infer_type_impl(rule.rhs, false, 0, &mut budget).map(|_| ()))
-                    {
-                        self.decls.remove(&name);
-                        return Err(err);
-                    }
-                }
                 with alloc = self.alloc {
                     self.decl_order.0.push(name);
                 }
@@ -2398,9 +3011,21 @@ impl<'a> KernelEnv<'a> {
                 if self.decls.contains_key(&name) {
                     return Err(KernelError::DuplicateDecl(name));
                 }
+                let arity = match self.name_str(name) {
+                    "Quot" | "Quot.mk" | "Quot.ind" => 1,
+                    "Quot.lift" => 2,
+                    _other => return Err(KernelError::InvalidInductive(name)),
+                };
+                if level_params.len() != arity || !self.trusted_dependencies(name)? {
+                    return Err(KernelError::InvalidInductive(name));
+                }
                 Self::check_unique_level_params(level_params)?;
                 self.validate_closed_and_levels(ty, level_params, 0, 0, &mut budget)?;
                 let _sort = self.infer_sort_impl(ty, false, 0, &mut budget)?;
+                let expected = self.canonical_signature(name, level_params)?;
+                if !self.is_def_eq_impl(ty, expected, 0, &mut budget)? {
+                    return Err(KernelError::TypeMismatch { expected, got: ty });
+                }
                 let lp_range = self.push_name_range(level_params);
                 self.decls.insert(name, StoredDecl::Quot { level_params: lp_range, ty });
                 with alloc = self.alloc {
@@ -2495,6 +3120,200 @@ impl<'a> KernelEnv<'a> {
         self.decls.iter().map(|(&name, _)| name)
     }
 
+    fn is_quot_primitive(&self, text: &str) -> bool {
+        matches!(self.lookup_name(text).and_then(|id| self.decls.get(&id)), Some(StoredDecl::Quot { .. }))
+    }
+
+    // These names occur in the statements of trusted axioms or reduction rules.
+    // Type checking the statement alone would also accept lookalike declarations.
+    fn trusted_dependencies(&mut self, name: NameId) -> Result<bool, KernelError> {
+        Ok(match self.name_str(name) {
+            "Quot" => true,
+            "Quot.mk" => self.is_quot_primitive("Quot"),
+            "Quot.ind" => self.is_quot_primitive("Quot") && self.is_quot_primitive("Quot.mk"),
+            "Quot.lift" | "Quot.sound" => {
+                self.is_quot_primitive("Quot") && self.is_quot_primitive("Quot.mk")
+                    && self.is_canonical_eq_inductive()?
+            }
+            "propext" => self.is_canonical_eq_inductive()?
+                && self.canonical_inductive("Iff", "Iff.intro", 0, 2, 2)?,
+            "Classical.choice" => self.canonical_inductive("Nonempty", "Nonempty.intro", 1, 1, 1)?,
+            _other => false,
+        })
+    }
+
+    fn is_canonical_eq_inductive(&mut self) -> Result<bool, KernelError> {
+        self.canonical_inductive("Eq", "Eq.refl", 1, 2, 0)
+    }
+
+    fn canonical_inductive(
+        &mut self,
+        family: &str,
+        constructor: &str,
+        universes: u32,
+        params: u32,
+        fields: u32,
+    ) -> Result<bool, KernelError> {
+        let Some(name) = self.lookup_name(family) else { return Ok(false) };
+        let Some(ctor) = self.lookup_name(constructor) else { return Ok(false) };
+        let Some(&StoredDecl::Inductive { level_params, num_params, ty, ctors }) =
+            self.decls.get(&name) else { return Ok(false) };
+        let Some(&StoredDecl::Ctor {
+            ind_name, ctor_idx: 0, num_params: ctor_params, num_fields,
+            level_params: ctor_levels, ty: ctor_ty,
+        }) = self.decls.get(&ctor) else { return Ok(false) };
+        let levels = self.name_slice(level_params);
+        if level_params.len != universes || num_params != params || self.name_slice(ctors) != [ctor]
+            || ind_name != name || ctor_params != params || num_fields != fields
+            || self.name_slice(ctor_levels) != levels
+        {
+            return Ok(false);
+        }
+        // Expressions are interned. Require the exact schemas at the declared
+        // universe, without unfolding any user definitions.
+        let level = levels.first().copied();
+        let args = level.as_slice();
+        Ok(ty == self.canonical_signature(name, args)? && ctor_ty == self.canonical_signature(ctor, args)?)
+    }
+
+    // Callers check universe arity before constructing the signature. Binder
+    // annotations are erased by this kernel, including implicit arguments.
+    fn canonical_signature(
+        &mut self,
+        name: NameId,
+        params: &[NameId],
+    ) -> Result<ExprId, KernelError> {
+        let prop = self.mk_prop();
+        let b0 = self.mk_bvar(0);
+        let b1 = self.mk_bvar(1);
+        let b2 = self.mk_bvar(2);
+        let b3 = self.mk_bvar(3);
+        let b4 = self.mk_bvar(4);
+        if self.name_str(name) == "Iff" {
+            let tail = self.mk_forall(prop, prop);
+            return Ok(self.mk_forall(prop, tail));
+        }
+        if self.name_str(name) == "Iff.intro" {
+            let iff_name = self.intern_name("Iff");
+            let iff = self.mk_const(iff_name, &[]);
+            let result = self.mk_apps(iff, &[b3, b2]);
+            let mp = self.mk_forall(b1, b1);
+            let mpr = self.mk_forall(b1, b3);
+            let tail = self.mk_forall(mpr, result);
+            let fields = self.mk_forall(mp, tail);
+            let all_b = self.mk_forall(prop, fields);
+            return Ok(self.mk_forall(prop, all_b));
+        }
+        if self.name_str(name) == "propext" {
+            let iff_name = self.intern_name("Iff");
+            let iff = self.mk_const(iff_name, &[]);
+            let ab = self.mk_apps(iff, &[b1, b0]);
+            let eq_name = self.intern_name("Eq");
+            let one = self.mk_level_nat(1);
+            let eq = self.mk_const(eq_name, &[one]);
+            let equal = self.mk_apps(eq, &[prop, b1, b0]);
+            let implication = self.mk_arrow(ab, equal)?;
+            let inner = self.mk_forall(prop, implication);
+            return Ok(self.mk_forall(prop, inner));
+        }
+        let u = self.mk_level_param(params[0]);
+        let sort_u = self.mk_sort(u);
+        if self.name_str(name) == "Eq" {
+            let tail = self.mk_forall(b1, prop);
+            let args = self.mk_forall(b0, tail);
+            return Ok(self.mk_forall(sort_u, args));
+        }
+        if self.name_str(name) == "Eq.refl" {
+            let eq_name = self.intern_name("Eq");
+            let eq = self.mk_const(eq_name, &[u]);
+            let result = self.mk_apps(eq, &[b1, b0, b0]);
+            let all_a = self.mk_forall(b0, result);
+            return Ok(self.mk_forall(sort_u, all_a));
+        }
+        if self.name_str(name) == "Nonempty" {
+            return Ok(self.mk_forall(sort_u, prop));
+        }
+        if self.name_str(name) == "Nonempty.intro" {
+            let ne_name = self.intern_name("Nonempty");
+            let ne = self.mk_const(ne_name, &[u]);
+            let result = self.mk_app(ne, b1);
+            let witness = self.mk_forall(b0, result);
+            return Ok(self.mk_forall(sort_u, witness));
+        }
+        if self.name_str(name) == "Classical.choice" {
+            let ne_name = self.intern_name("Nonempty");
+            let ne = self.mk_const(ne_name, &[u]);
+            let inhabited = self.mk_app(ne, b0);
+            let choice = self.mk_forall(inhabited, b1);
+            return Ok(self.mk_forall(sort_u, choice));
+        }
+
+        // Common prefix (α : Sort u) (r : α → α → Prop).
+        let pred = self.mk_forall(b1, prop);
+        let relation = self.mk_forall(b0, pred);
+        let quot_name = self.intern_name("Quot");
+        let quot = self.mk_const(quot_name, &[u]);
+        let tail = match self.name_str(name) {
+            "Quot" => sort_u,
+            "Quot.mk" => {
+                let result = self.mk_apps(quot, &[b2, b1]);
+                self.mk_forall(b1, result)
+            }
+            "Quot.lift" => {
+                // β, f : α → β, h : ∀ a b, r a b → f a = f b, q : Quot r
+                let v = self.mk_level_param(params[1]);
+                let sort_v = self.mk_sort(v);
+                let f_ty = self.mk_forall(b2, b1);
+                let related = self.mk_apps(b4, &[b1, b0]);
+                let fa = self.mk_app(b2, b1);
+                let fb = self.mk_app(b2, b0);
+                let eq_name = self.intern_name("Eq");
+                let eq = self.mk_const(eq_name, &[v]);
+                let equal = self.mk_apps(eq, &[b3, fa, fb]);
+                let implication = self.mk_arrow(related, equal)?;
+                let all_b = self.mk_forall(b4, implication);
+                let h_ty = self.mk_forall(b3, all_b);
+                let q_ty = self.mk_apps(quot, &[b4, b3]);
+                let result = self.mk_forall(q_ty, b3);
+                let all_h = self.mk_forall(h_ty, result);
+                let all_f = self.mk_forall(f_ty, all_h);
+                self.mk_forall(sort_v, all_f)
+            }
+            "Quot.ind" | "Quot.sound" => {
+                let mk_name = self.intern_name("Quot.mk");
+                let mk = self.mk_const(mk_name, &[u]);
+                if self.name_str(name) == "Quot.ind" {
+                    // p : Quot r → Prop, h : ∀ a, p (mk r a), q : Quot r
+                    let q = self.mk_apps(quot, &[b1, b0]);
+                    let motive = self.mk_forall(q, prop);
+                    let ma = self.mk_apps(mk, &[b3, b2, b0]);
+                    let p_ma = self.mk_app(b1, ma);
+                    let h_ty = self.mk_forall(b2, p_ma);
+                    let q_ty = self.mk_apps(quot, &[b3, b2]);
+                    let p_q = self.mk_app(b2, b0);
+                    let result = self.mk_forall(q_ty, p_q);
+                    let all_h = self.mk_forall(h_ty, result);
+                    self.mk_forall(motive, all_h)
+                } else {
+                    // a b : α, h : r a b
+                    let q = self.mk_apps(quot, &[b3, b2]);
+                    let ma = self.mk_apps(mk, &[b3, b2, b1]);
+                    let mb = self.mk_apps(mk, &[b3, b2, b0]);
+                    let eq_name = self.intern_name("Eq");
+                    let eq = self.mk_const(eq_name, &[u]);
+                    let equal = self.mk_apps(eq, &[q, ma, mb]);
+                    let related = self.mk_apps(b2, &[b1, b0]);
+                    let implication = self.mk_arrow(related, equal)?;
+                    let all_b = self.mk_forall(b2, implication);
+                    self.mk_forall(b1, all_b)
+                }
+            }
+            _other => return Err(KernelError::InvalidInductive(name)),
+        };
+        let all_r = self.mk_forall(relation, tail);
+        Ok(self.mk_forall(sort_u, all_r))
+    }
+
     /// Verify a theorem in the environment:
     /// 1. Confirms `name` is a checked `Def`/`Theorem` with a proof body.
     /// 2. Confirms its type inhabits `Prop` (`Sort 0`).
@@ -2516,7 +3335,7 @@ impl<'a> KernelEnv<'a> {
 
             let mut budget = self.budget();
             let ty_sort = self.infer_sort_impl(ty, false, 0, &mut budget)?;
-            if !self.level_eq(ty_sort, self.zero_level) {
+            if !self.level_eq_checked(ty_sort, self.zero_level)? {
                 return Err(KernelError::NotAProp { name, sort: ty_sort });
             }
             let val_ty = self.infer_type_impl(value, false, 0, &mut budget)?;
@@ -2532,6 +3351,38 @@ impl<'a> KernelEnv<'a> {
                 used_axioms.0.push(dep);
                 Ok(())
             })?;
+            for &dep in used_axioms.0.as_slice() {
+                if DEFAULT_ALLOWED_AXIOMS.contains(&self.name_str(dep)) {
+                    let error = KernelError::DisallowedAxiom { theorem: name, axiom: dep };
+                    let arity = if self.name_str(dep) == "propext" { 0 } else { 1 };
+                    if !self.trusted_dependencies(dep)? {
+                        return Err(error);
+                    }
+                    let params = self.decl_level_params(dep);
+                    if params.len() != arity {
+                        return Err(error);
+                    }
+                    let expected = if arity == 0 {
+                        self.canonical_signature(dep, &[])?
+                    } else {
+                        let u = params[0];
+                        self.canonical_signature(dep, &[u])?
+                    };
+                    let actual = self.decl_ty(dep).ok_or(KernelError::UnknownConst(dep))?;
+                    // Reject missing or ill-typed dependencies of the canonical signature.
+                    let check = self.infer_sort_impl(expected, false, 0, &mut budget)
+                        .and_then(|_| self.is_def_eq_impl(actual, expected, 0, &mut budget));
+                    if !check.map_err(|cause| {
+                        if matches!(cause, KernelError::DepthExceeded | KernelError::FuelExhausted) {
+                            cause
+                        } else {
+                            error
+                        }
+                    })? {
+                        return Err(error);
+                    }
+                }
+            }
             Ok(VerifiedTheorem { name, used_axioms })
         }
     }
@@ -3853,6 +4704,26 @@ mod tests {
         .unwrap();
     }
 
+    fn nat_succ_rhs(
+        env: &mut KernelEnv<'static>,
+        rec: NameId,
+        u: LevelId,
+        domains: [ExprId; 4],
+    ) -> ExprId {
+        // λ motive z s n => s n (rec.{u} motive z s n)
+        let b0 = env.mk_bvar(0);
+        let b1 = env.mk_bvar(1);
+        let b2 = env.mk_bvar(2);
+        let b3 = env.mk_bvar(3);
+        let rec_u = env.mk_const(rec, &[u]);
+        let ih = env.mk_apps(rec_u, &[b3, b2, b1, b0]);
+        let mut rhs = env.mk_apps(b1, &[b0, ih]);
+        for &domain in domains.iter().rev() {
+            rhs = env.mk_lam(domain, rhs);
+        }
+        rhs
+    }
+
     /// Populate `Nat`, `Nat.zero`, `Nat.succ`, `Nat.rec`, and `Nat.add`.
     fn add_nat(env: &mut KernelEnv<'static>) {
         let u_name = env.intern_name("u");
@@ -3935,15 +4806,9 @@ mod tests {
         let z_rhs_1 = env.mk_lam(zero_case_ty, z_rhs_2);
         let z_rhs = env.mk_lam(motive_ty, z_rhs_1);
 
-        // Rule for Nat.succ: λ motive z s n => s n (Nat.rec.{u} motive z s n)
-        // Under (motive=b3, z=b2, s=b1, n=b0):
-        let rec_u = env.mk_const(rec_n, &[u_lvl]);
-        let ih = env.mk_apps(rec_u, &[b3, b2, b1, b0]);
-        let s_app = env.mk_apps(b1, &[b0, ih]);
-        let s_rhs_3 = env.mk_lam(nat_c, s_app);
-        let s_rhs_2 = env.mk_lam(succ_case_ty, s_rhs_3);
-        let s_rhs_1 = env.mk_lam(zero_case_ty, s_rhs_2);
-        let s_rhs = env.mk_lam(motive_ty, s_rhs_1);
+        let s_rhs = nat_succ_rhs(
+            env, rec_n, u_lvl, [motive_ty, zero_case_ty, succ_case_ty, nat_c],
+        );
 
         env.check_decl(Decl::Recursor {
             name: rec_n,
@@ -4191,6 +5056,282 @@ mod tests {
         let (_, a1) = env.mk_fresh_fvar(big_a);
         let (_, a2) = env.mk_fresh_fvar(big_a);
         assert!(!env.is_def_eq(a1, a2).unwrap());
+    }
+
+    #[test]
+    fn recursor_checks_metadata_motive_and_each_iota_equation_before_registration() {
+        let mut env = KernelEnv::new_in(alloc());
+        add_nat(&mut env);
+        let nat = env.lookup_name("Nat").unwrap();
+        let rec = env.lookup_name("Nat.rec").unwrap();
+        let Some(&StoredDecl::Recursor { ty, rules, level_params, .. }) = env.decls.get(&rec)
+        else {
+            panic!("missing Nat.rec")
+        };
+        let u = env.name_slice(level_params)[0];
+        let zero = env.rule_slice(rules)[0];
+        let nat_succ = env.rule_slice(rules)[1];
+        let name = env.intern_name("invalidRec");
+        let prop = env.mk_prop();
+        let loose = env.mk_fvar(101, prop);
+        // Rebuild the same well-formed Π telescope with a forged minor or result.
+        let mut cursor = ty;
+        let mut domains = [prop; 4];
+        for domain in &mut domains {
+            let Expr::ForallE { binder_ty, body } = env.expr(cursor) else {
+                panic!("unexpected Nat.rec telescope")
+            };
+            *domain = binder_ty;
+            cursor = body;
+        }
+        let level = env.mk_level_param(u);
+        let succ = RecRule { rhs: nat_succ_rhs(&mut env, name, level, domains), ..nat_succ };
+        let mut wrong_result = prop;
+        let mut wrong_minor = cursor;
+        for (i, &domain) in domains.iter().enumerate().rev() {
+            wrong_result = env.mk_forall(domain, wrong_result);
+            wrong_minor = env.mk_forall(if i == 1 { prop } else { domain }, wrong_minor);
+        }
+        let mut check = |ty, num_params, num_indices, num_motives, num_minors, rules: &[RecRule]| {
+            let result = env.check_decl(Decl::Recursor {
+                name, ind_name: nat, num_params, num_indices, num_motives, num_minors,
+                level_params: &[u], ty, rules,
+            });
+            assert!(!env.contains_decl(name));
+            result.unwrap_err()
+        };
+        let valid = [zero, succ];
+        for (params, indices, motives, minors) in [
+            (1, 0, 1, 2), (0, 1, 1, 2), (0, 0, 0, 2), (0, 0, 1, 1),
+        ] {
+            check(ty, params, indices, motives, minors, &valid);
+        }
+        check(prop, 0, 0, 1, 2, &valid);
+        check(wrong_result, 0, 0, 1, 2, &valid);
+        check(wrong_minor, 0, 0, 1, 2, &valid);
+        check(ty, 0, 0, 1, 2, &[zero]);
+        check(ty, 0, 0, 1, 2, &[succ, zero]);
+        check(ty, 0, 0, 1, 2, &[zero, nat_succ]);
+        check(ty, 0, 0, 1, 2, &[RecRule { nfields: 1, ..zero }, succ]);
+        check(ty, 0, 0, 1, 2, &[RecRule { rhs: succ.rhs, ..zero }, succ]);
+        assert_eq!(
+            check(ty, 0, 0, 1, 2, &[RecRule { rhs: loose, ..zero }, succ]),
+            KernelError::LooseBVar(101),
+        );
+        let levels = [u];
+        let declaration = || Decl::Recursor {
+            name, ind_name: nat, num_params: 0, num_indices: 0, num_motives: 1,
+            num_minors: 2, level_params: &levels, ty, rules: &valid,
+        };
+        let stored = *env.decls.get(&succ.ctor_name).unwrap();
+        let mut corrupted = stored;
+        let StoredDecl::Ctor { ctor_idx, .. } = &mut corrupted else {
+            panic!("missing Nat.succ")
+        };
+        *ctor_idx = 0;
+        env.decls.insert(succ.ctor_name, corrupted);
+        assert_eq!(env.check_decl(declaration()), Err(KernelError::InvalidInductive(nat)));
+        env.decls.insert(succ.ctor_name, stored);
+        env.check_decl(declaration()).unwrap();
+    }
+
+    #[test]
+    fn duplicate_constructor_names_are_rejected_before_registration() {
+        let mut env = KernelEnv::new_in(alloc());
+        let name = env.intern_name("Repeated");
+        let ctor = env.intern_name("Repeated.mk");
+        let ty = env.mk_type0();
+        assert_eq!(
+            env.check_decl(Decl::Inductive {
+                name, level_params: &[], num_params: 0, ty, ctors: &[ctor, ctor],
+            }),
+            Err(KernelError::InvalidInductive(name)),
+        );
+        assert!(!env.contains_decl(name));
+    }
+
+    #[test]
+    fn two_constructors_in_sort_u_cannot_be_distinguished_in_type() {
+        let mut env = KernelEnv::new_in(alloc());
+        let u = env.intern_name("u");
+        let level = env.mk_level_param(u);
+        let sort = env.mk_sort(level);
+        let ind = env.intern_name("Two");
+        let left = env.intern_name("Two.left");
+        let right = env.intern_name("Two.right");
+        let name = env.intern_name("Two.rec");
+        let two = env.mk_const(ind, &[level]);
+        env.check_decl(Decl::Inductive {
+            name: ind, level_params: &[u], num_params: 0, ty: sort, ctors: &[left, right],
+        }).unwrap();
+        for (ctor_idx, ctor) in [(0, left), (1, right)] {
+            env.check_decl(Decl::Ctor {
+                name: ctor, ind_name: ind, ctor_idx, num_params: 0, num_fields: 0,
+                level_params: &[u], ty: two,
+            }).unwrap();
+        }
+        // ∀ (P : Two → Sort v), P left → P right → ∀ t, P t
+        let b0 = env.mk_bvar(0);
+        let b1 = env.mk_bvar(1);
+        let b3 = env.mk_bvar(3);
+        let l = env.mk_const(left, &[level]);
+        let r = env.mk_const(right, &[level]);
+        let left_ty = env.mk_app(b0, l);
+        let right_ty = env.mk_app(b1, r);
+        let result = env.mk_app(b3, b0);
+        let major = env.mk_forall(two, result);
+        let right_minor = env.mk_forall(right_ty, major);
+        let minors = env.mk_forall(left_ty, right_minor);
+        let prop = env.mk_prop();
+        for target in [env.mk_type0(), prop] {
+            let motive = env.mk_forall(two, target);
+            let ty = env.mk_forall(motive, minors);
+            let mut rule = |ctor_name, body| {
+                let rhs = env.mk_lam(right_ty, body);
+                let rhs = env.mk_lam(left_ty, rhs);
+                RecRule { ctor_name, nfields: 0, rhs: env.mk_lam(motive, rhs) }
+            };
+            let rules = [rule(left, b1), rule(right, b0)];
+            let result = env.check_decl(Decl::Recursor {
+                name, ind_name: ind, num_params: 0, num_indices: 0, num_motives: 1,
+                num_minors: 2, level_params: &[u], ty, rules: &rules,
+            });
+            if target == prop {
+                result.unwrap();
+            } else {
+                assert_eq!(result, Err(KernelError::InvalidInductive(ind)));
+            }
+        }
+    }
+
+    #[test]
+    fn two_prop_constructors_cannot_be_distinguished_in_type() {
+        let mut env = KernelEnv::new_in(alloc());
+        let ind = env.intern_name("TwoProofs");
+        let left = env.intern_name("TwoProofs.left");
+        let right = env.intern_name("TwoProofs.right");
+        let name = env.intern_name("TwoProofs.rec");
+        let prop = env.mk_prop();
+        let type0 = env.mk_type0();
+        let two = env.mk_const(ind, &[]);
+        env.check_decl(Decl::Inductive {
+            name: ind, level_params: &[], num_params: 0, ty: prop, ctors: &[left, right],
+        }).unwrap();
+        for (ctor_idx, ctor) in [(0, left), (1, right)] {
+            env.check_decl(Decl::Ctor {
+                name: ctor, ind_name: ind, ctor_idx, num_params: 0, num_fields: 0,
+                level_params: &[], ty: two,
+            }).unwrap();
+        }
+        // ∀ P, P → P → TwoProofs → P
+        let b0 = env.mk_bvar(0);
+        let b1 = env.mk_bvar(1);
+        let b3 = env.mk_bvar(3);
+        let major = env.mk_forall(two, b3);
+        let right_minor = env.mk_forall(b1, major);
+        let minors = env.mk_forall(b0, right_minor);
+        for sort in [type0, prop] {
+            let ty = env.mk_forall(sort, minors);
+            let mut rule = |ctor_name, result| {
+                let r = env.mk_lam(b1, result);
+                let l = env.mk_lam(b0, r);
+                RecRule { ctor_name, nfields: 0, rhs: env.mk_lam(sort, l) }
+            };
+            let rules = [rule(left, b1), rule(right, b0)];
+            let result = env.check_decl(Decl::Recursor {
+                name, ind_name: ind, num_params: 0, num_indices: 0, num_motives: 1,
+                num_minors: 2, level_params: &[], ty, rules: &rules,
+            });
+            if sort == prop {
+                result.unwrap();
+            } else {
+                assert_eq!(result, Err(KernelError::InvalidInductive(ind)));
+            }
+        }
+    }
+
+    #[test]
+    fn singleton_prop_can_eliminate_when_data_is_an_index() {
+        let mut env = KernelEnv::new_in(alloc());
+        let ind = env.intern_name("Indexed");
+        let ctor = env.intern_name("Indexed.mk");
+        let name = env.intern_name("Indexed.rec");
+        let prop = env.mk_prop();
+        let type0 = env.mk_type0();
+        let family = env.mk_forall(type0, prop);
+        env.check_decl(Decl::Inductive {
+            name: ind, level_params: &[], num_params: 0, ty: family, ctors: &[ctor],
+        }).unwrap();
+        let b0 = env.mk_bvar(0);
+        let b1 = env.mk_bvar(1);
+        let b3 = env.mk_bvar(3);
+        let indexed = env.mk_const(ind, &[]);
+        let indexed_x = env.mk_app(indexed, b0);
+        let ctor_ty = env.mk_forall(type0, indexed_x);
+        env.check_decl(Decl::Ctor {
+            name: ctor, ind_name: ind, ctor_idx: 0, num_params: 0, num_fields: 1,
+            level_params: &[], ty: ctor_ty,
+        }).unwrap();
+        // ∀ (M : Type → Type), (∀ x, M x) → ∀ x, Indexed x → M x
+        let motive = env.mk_forall(type0, type0);
+        let mx = env.mk_app(b1, b0);
+        let minor = env.mk_forall(type0, mx);
+        let result = env.mk_app(b3, b1);
+        let major = env.mk_forall(indexed_x, result);
+        let index = env.mk_forall(type0, major);
+        let rest = env.mk_forall(minor, index);
+        let ty = env.mk_forall(motive, rest);
+        let field = env.mk_lam(type0, mx);
+        let body = env.mk_lam(minor, field);
+        let rhs = env.mk_lam(motive, body);
+        env.check_decl(Decl::Recursor {
+            name, ind_name: ind, num_params: 0, num_indices: 1, num_motives: 1,
+            num_minors: 1, level_params: &[], ty,
+            rules: &[RecRule { ctor_name: ctor, nfields: 1, rhs }],
+        }).unwrap();
+    }
+
+    #[test]
+    fn prop_recursor_cannot_recover_a_hidden_type() {
+        let mut env = KernelEnv::new_in(alloc());
+        let ind = env.intern_name("Hidden");
+        let ctor = env.intern_name("Hidden.mk");
+        let name = env.intern_name("Hidden.rec");
+        let prop = env.mk_prop();
+        let type0 = env.mk_type0();
+        let hidden = env.mk_const(ind, &[]);
+        env.check_decl(Decl::Inductive {
+            name: ind, level_params: &[], num_params: 0, ty: prop, ctors: &[ctor],
+        }).unwrap();
+        let ctor_ty = env.mk_arrow(type0, hidden).unwrap();
+        env.check_decl(Decl::Ctor {
+            name: ctor, ind_name: ind, ctor_idx: 0, num_params: 0, num_fields: 1,
+            level_params: &[], ty: ctor_ty,
+        }).unwrap();
+        // ∀ (P : Sort u), (Type → P) → Hidden → P
+        let b0 = env.mk_bvar(0);
+        let b1 = env.mk_bvar(1);
+        let b2 = env.mk_bvar(2);
+        let minor = env.mk_forall(type0, b1);
+        let major = env.mk_forall(hidden, b2);
+        let tail = env.mk_forall(minor, major);
+        let app = env.mk_app(b1, b0);
+        let field = env.mk_lam(type0, app);
+        let body = env.mk_lam(minor, field);
+        for sort in [type0, prop] {
+            let ty = env.mk_forall(sort, tail);
+            let rhs = env.mk_lam(sort, body);
+            let result = env.check_decl(Decl::Recursor {
+                name, ind_name: ind, num_params: 0, num_indices: 0, num_motives: 1,
+                num_minors: 1, level_params: &[], ty,
+                rules: &[RecRule { ctor_name: ctor, nfields: 1, rhs }],
+            });
+            if sort == prop {
+                result.unwrap();
+            } else {
+                assert_eq!(result, Err(KernelError::InvalidInductive(ind)));
+            }
+        }
     }
 
     #[test]
@@ -4661,6 +5802,179 @@ mod tests {
     }
 
     #[test]
+    fn declarations_cannot_capture_locals() {
+        let mut env = KernelEnv::new_in(alloc());
+        let name = env.intern_name("captured");
+        let prop = env.mk_prop();
+        let local = env.mk_fvar(37, prop);
+        assert_eq!(
+            env.check_decl(Decl::Axiom { name, level_params: &[], ty: local }),
+            Err(KernelError::LooseBVar(37))
+        );
+        assert_eq!(
+            env.check_decl(Decl::Def {
+                name,
+                level_params: &[],
+                ty: prop,
+                value: local,
+                is_theorem: false,
+            }),
+            Err(KernelError::LooseBVar(37))
+        );
+        assert!(!env.contains_decl(name));
+    }
+
+    #[test]
+    fn prop_projections_cannot_skip_hidden_data() {
+        let mut env = KernelEnv::new_in(alloc());
+        let name = env.intern_name("SomeProp");
+        let ctor = env.intern_name("SomeProp.mk");
+        let prop = env.mk_prop();
+        env.check_decl(Decl::Inductive {
+            name, level_params: &[], num_params: 0, ty: prop, ctors: &[ctor],
+        }).unwrap();
+        // SomeProp.mk : ∀ p : Prop, p → SomeProp.
+        let some = env.mk_const(name, &[]);
+        let p = env.mk_bvar(0);
+        let proof = env.mk_forall(p, some);
+        let ty = env.mk_forall(prop, proof);
+        env.check_decl(Decl::Ctor {
+            name: ctor, ind_name: name, ctor_idx: 0, num_params: 0,
+            num_fields: 2, level_params: &[], ty,
+        }).unwrap();
+        let (_, h) = env.mk_fresh_fvar(some);
+        for field_idx in 0..2 {
+            let proj = env.mk_proj(name, field_idx, h);
+            assert_eq!(
+                env.infer_type(proj),
+                Err(KernelError::InvalidProjection { struct_name: name, field_idx })
+            );
+        }
+    }
+
+    #[test]
+    fn variable_indices_never_wrap_or_alias() {
+        let mut env = KernelEnv::new_in(alloc());
+        let prop = env.mk_prop();
+        let max = env.mk_bvar(u32::MAX);
+        assert_eq!(env.mk_arrow(prop, max), Err(KernelError::DepthExceeded));
+        assert_eq!(env.abstract_fvar(max, 0), Err(KernelError::DepthExceeded));
+        let _high = env.mk_fvar(u32::MAX - 1, prop);
+        assert_eq!(env.mk_fresh_fvar(prop).0, 0);
+        let _low = env.mk_fvar(1, prop);
+        assert_eq!(env.mk_fresh_fvar(prop).0, 2);
+        // Simulate a cursor that has already allocated every lower identifier.
+        env.next_fvar = Some(u32::MAX - 1);
+        assert_eq!(env.mk_fresh_fvar(prop).0, u32::MAX);
+        assert_eq!(env.try_mk_fresh_fvar(prop), Err(KernelError::DepthExceeded));
+    }
+
+    #[test]
+    fn checked_universe_walks_share_work_without_skipping_depth_limits() {
+        let mut env = KernelEnv::new_in(alloc());
+        let p = env.intern_name("p");
+        let u = env.mk_level_param(p);
+        let z = env.level_zero();
+        let mut shared = u;
+        for _ in 0..64 {
+            shared = env.mk_level_max(shared, shared);
+        }
+        assert_eq!(env.normalize_level_rec_checked(shared, 0), Ok(u));
+        assert_eq!(env.subst_level_checked(shared, &[p], &[z]), Ok(z));
+
+        let deeper = env.mk_level_succ(shared);
+        let root = env.mk_level_max(shared, deeper);
+        env.set_max_depth(65);
+        assert_eq!(env.validate_level_params(root, &[p], 0), Err(KernelError::DepthExceeded));
+        let mut comparison = env.level_comparison();
+        assert_eq!(
+            env.find_imax_param(root, 0, &mut 0, &mut comparison.searches.0),
+            Err(KernelError::DepthExceeded)
+        );
+        assert_eq!(env.normalize_level_rec_checked(root, 0), Err(KernelError::DepthExceeded));
+        assert_eq!(env.subst_level_checked(root, &[p], &[z]), Err(KernelError::DepthExceeded));
+        env.set_max_depth(66);
+        assert_eq!(env.validate_level_params(root, &[p], 0), Ok(()));
+        assert_eq!(env.validate_level_params(root, &[], 0), Err(KernelError::UnknownLevelParam(p)));
+        assert_eq!(env.find_imax_param(root, 0, &mut 0, &mut comparison.searches.0), Ok(None));
+        assert_eq!(env.normalize_level_rec_checked(root, 0), Ok(env.mk_level_succ(u)));
+        assert_eq!(env.subst_level_checked(root, &[p], &[z]), Ok(env.mk_level_succ(z)));
+    }
+
+    #[test]
+    fn universe_comparison_charges_each_distinct_pair_once() {
+        let mut env = KernelEnv::new_in(alloc());
+        let p = env.intern_name("p");
+        let q = env.intern_name("q");
+        let r = env.intern_name("r");
+        let mut a = env.mk_level_param(p);
+        let mut b = env.mk_level_param(q);
+        let other = env.mk_level_param(r);
+        for _ in 0..40 {
+            let next = env.mk_level_max(a, b);
+            a = b;
+            b = next;
+        }
+        // Every right branch is false, so both children of every Max are needed.
+        env.set_fuel_budget(41);
+        assert_eq!(env.level_leq_checked(other, b), Err(KernelError::DepthExceeded));
+        env.set_fuel_budget(42);
+        assert_eq!(env.level_leq_checked(other, b), Ok(false));
+    }
+
+    #[test]
+    fn imax_distribution_shares_nested_maxima() {
+        let mut env = KernelEnv::new_in(alloc());
+        let p = env.intern_name("p");
+        let q = env.intern_name("q");
+        let mut a = env.mk_level_param(p);
+        let mut b = env.mk_level_param(q);
+        for _ in 0..64 {
+            let next = env.mk_level_max(a, b);
+            a = b;
+            b = next;
+        }
+        let one = env.mk_level_nat(1);
+        let root = env.mk_level_imax(one, b);
+        let normalized = env.normalize_level_rec_checked(root, 0).unwrap();
+        assert!(matches!(env.level(normalized), Level::Max(..)));
+    }
+
+    #[test]
+    fn universe_checks_propagate_depth_exhaustion() {
+        let mut env = KernelEnv::new_in(alloc());
+        let u = env.intern_name("u");
+        let zero = env.level_zero();
+        let deep = env.mk_level_nat(9);
+        let sort = env.mk_sort(deep);
+        env.set_max_depth(2);
+        assert_eq!(env.validate_level_params(deep, &[], 0), Err(KernelError::DepthExceeded));
+        assert_eq!(env.level_to_offset_checked(deep), Err(KernelError::DepthExceeded));
+        assert_eq!(env.infer_type(sort), Err(KernelError::DepthExceeded));
+        assert_eq!(env.is_def_eq(sort, sort), Err(KernelError::DepthExceeded));
+        assert_eq!(env.level_leq_checked(zero, deep), Err(KernelError::DepthExceeded));
+        assert_eq!(env.instantiate_levels(sort, &[u], &[zero]), Err(KernelError::DepthExceeded));
+    }
+
+    #[test]
+    fn malformed_stored_recursor_arity_cannot_wrap() {
+        let mut env = KernelEnv::new_in(alloc());
+        let ind_name = env.intern_name("Bad");
+        let rec = env.intern_name("Bad.rec");
+        let ty = env.mk_prop();
+        let level_params = env.push_name_range(&[]);
+        let rules = env.push_rule_range(&[]);
+        let head = env.mk_const(rec, &[]);
+        for (num_minors, num_indices) in [(1, 0), (0, 1)] {
+            env.decls.insert(rec, StoredDecl::Recursor {
+                ind_name, num_params: u32::MAX - 1, num_indices, num_motives: 1,
+                num_minors, level_params, ty, rules,
+            });
+            assert_eq!(env.whnf(head), Err(KernelError::InvalidInductive(ind_name)));
+        }
+    }
+
+    #[test]
     fn projection_reduction_and_let_zeta_reduction() {
         let mut env = KernelEnv::new_in(alloc());
         add_core_logic(&mut env);
@@ -4935,8 +6249,33 @@ mod tests {
 
         // 4. Allowed axiom (`propext`) passes when allowlisted, fails when allowlist is empty.
         let propext_n = env.intern_name("propext");
-        let propext_inner = env.mk_forall(prop, b1);
-        let propext_ty = env.mk_forall(prop, propext_inner); // simplified Prop axiom
+        add_core_logic(&mut env);
+        let iff_n = env.intern_name("Iff");
+        let intro = env.intern_name("Iff.intro");
+        let iff_tail = env.mk_forall(prop, prop);
+        let iff_ty = env.mk_forall(prop, iff_tail);
+        env.check_decl(Decl::Inductive {
+            name: iff_n, level_params: &[], num_params: 2, ty: iff_ty, ctors: &[intro],
+        }).unwrap();
+        let iff = env.mk_const(iff_n, &[]);
+        let ab = env.mk_apps(iff, &[b1, b0]);
+        let mp = env.mk_arrow(b1, b0).unwrap();
+        let mpr = env.mk_arrow(b0, b1).unwrap();
+        let tail = env.mk_arrow(mpr, ab).unwrap();
+        let fields = env.mk_arrow(mp, tail).unwrap();
+        let all_b = env.mk_forall(prop, fields);
+        let intro_ty = env.mk_forall(prop, all_b);
+        env.check_decl(Decl::Ctor {
+            name: intro, ind_name: iff_n, ctor_idx: 0, num_params: 2, num_fields: 2,
+            level_params: &[], ty: intro_ty,
+        }).unwrap();
+        let one = env.mk_level_nat(1);
+        let eq = env.mk_const(env.lookup_name("Eq").unwrap(), &[one]);
+        let b2 = env.mk_bvar(2);
+        let equal = env.mk_apps(eq, &[prop, b2, b1]);
+        let implication = env.mk_forall(ab, equal);
+        let all_b = env.mk_forall(prop, implication);
+        let propext_ty = env.mk_forall(prop, all_b);
         env.check_decl(Decl::Axiom { name: propext_n, level_params: &[], ty: propext_ty })
             .unwrap();
         let uses_propext_n = env.intern_name("uses_propext");
@@ -4956,6 +6295,178 @@ mod tests {
             err_strict,
             KernelError::DisallowedAxiom { theorem: uses_propext_n, axiom: propext_n }
         );
+    }
+
+    #[test]
+    fn standard_axiom_names_do_not_whitelist_arbitrary_propositions() {
+        for text in DEFAULT_ALLOWED_AXIOMS {
+            for arity in 0..=1 {
+                let mut env = KernelEnv::new_in(alloc());
+                let axiom = env.intern_name(text);
+                let theorem = env.intern_name("forgery");
+                let u = env.intern_name("u");
+                let prop = env.mk_prop();
+                let p = env.mk_bvar(0);
+                let ty = env.mk_forall(prop, p);
+                env.check_decl(Decl::Axiom { name: axiom, level_params: &[u][..arity], ty }).unwrap();
+                let value = env.mk_const(axiom, &[env.level_zero()][..arity]);
+                env.check_decl(Decl::Def {
+                    name: theorem, level_params: &[], ty, value, is_theorem: true,
+                }).unwrap();
+                assert_eq!(
+                    env.verify_theorem(theorem, &DEFAULT_ALLOWED_AXIOMS).unwrap_err(),
+                    KernelError::DisallowedAxiom { theorem, axiom }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn choice_requires_a_witness_of_the_declared_type() {
+        for canonical in [false, true] {
+            let mut env = KernelEnv::new_in(alloc());
+            let u = env.intern_name("u");
+            let level = env.mk_level_param(u);
+            let sort = env.mk_sort(level);
+            let prop = env.mk_prop();
+            let ne = env.intern_name("Nonempty");
+            let intro = env.intern_name("Nonempty.intro");
+            let ty = env.mk_forall(sort, prop);
+            env.check_decl(Decl::Inductive {
+                name: ne, level_params: &[u], num_params: 1, ty, ctors: &[intro],
+            }).unwrap();
+            // Same constructor name and field count, but a proof of P → P
+            // for every proposition P cannot witness an arbitrary α.
+            let b0 = env.mk_bvar(0);
+            let ne_u = env.mk_const(ne, &[level]);
+            let result = env.mk_app(ne_u, b0);
+            let identity = env.mk_arrow(b0, b0).unwrap();
+            let tautology = env.mk_forall(prop, identity);
+            let tail = env.mk_arrow(if canonical { b0 } else { tautology }, result).unwrap();
+            let ty = env.mk_forall(sort, tail);
+            env.check_decl(Decl::Ctor {
+                name: intro, ind_name: ne, ctor_idx: 0, num_params: 1, num_fields: 1,
+                level_params: &[u], ty,
+            }).unwrap();
+            let axiom = env.intern_name("Classical.choice");
+            let ty = env.canonical_signature(axiom, &[u]).unwrap();
+            env.check_decl(Decl::Axiom { name: axiom, level_params: &[u], ty }).unwrap();
+            let theorem = env.intern_name("choice_prop");
+            let value = env.mk_const(axiom, &[env.level_zero()]);
+            let ty = env.infer_type(value).unwrap();
+            env.check_decl(Decl::Def {
+                name: theorem, level_params: &[], ty, value, is_theorem: true,
+            }).unwrap();
+            let verdict = env.verify_theorem(theorem, &DEFAULT_ALLOWED_AXIOMS);
+            if canonical {
+                verdict.unwrap();
+            } else {
+                assert_eq!(verdict.unwrap_err(), KernelError::DisallowedAxiom { theorem, axiom });
+            }
+        }
+    }
+
+    #[test]
+    fn quotient_rejects_counterfeit_dependencies() {
+        let mut env = KernelEnv::new_in(alloc());
+        let u = env.intern_name("u");
+        let quot = env.intern_name("Quot");
+        let mk = env.intern_name("Quot.mk");
+        let ty = env.canonical_signature(quot, &[u]).unwrap();
+        env.check_decl(Decl::Axiom { name: quot, level_params: &[u], ty }).unwrap();
+        let ty = env.canonical_signature(mk, &[u]).unwrap();
+        assert_eq!(
+            env.check_decl(Decl::Quot { name: mk, level_params: &[u], ty }),
+            Err(KernelError::InvalidInductive(mk))
+        );
+
+        let mut env = KernelEnv::new_in(alloc());
+        let u = env.intern_name("u");
+        let v = env.intern_name("v");
+        let eq = env.intern_name("Eq");
+        let ty = env.canonical_signature(eq, &[u]).unwrap();
+        env.check_decl(Decl::Inductive {
+            name: eq, level_params: &[u], num_params: 2, ty, ctors: &[],
+        }).unwrap();
+        for text in ["Quot", "Quot.mk"] {
+            let name = env.intern_name(text);
+            let ty = env.canonical_signature(name, &[u]).unwrap();
+            env.check_decl(Decl::Quot { name, level_params: &[u], ty }).unwrap();
+        }
+        let name = env.intern_name("Quot.lift");
+        let ty = env.canonical_signature(name, &[u, v]).unwrap();
+        assert_eq!(
+            env.check_decl(Decl::Quot { name, level_params: &[u, v], ty }),
+            Err(KernelError::InvalidInductive(name))
+        );
+    }
+
+    #[test]
+    fn quotient_primitives_require_canonical_types_and_universes() {
+        let mut env = KernelEnv::new_in(alloc());
+        add_core_logic(&mut env);
+        let u = env.intern_name("u");
+        let v = env.intern_name("v");
+        let prop = env.mk_prop();
+        let fake = env.intern_name("Quot.fake");
+        assert!(env.check_decl(Decl::Quot { name: fake, level_params: &[u], ty: prop }).is_err());
+        for text in ["Quot", "Quot.mk", "Quot.lift", "Quot.ind"] {
+            let name = env.intern_name(text);
+            let params = [u, v];
+            let level_params = &params[..if text == "Quot.lift" { 2 } else { 1 }];
+            let ty = env.canonical_signature(name, level_params).unwrap();
+            assert!(env.check_decl(Decl::Quot { name, level_params: &[], ty }).is_err());
+            assert!(env.check_decl(Decl::Quot { name, level_params, ty: prop }).is_err());
+            env.check_decl(Decl::Quot { name, level_params, ty }).unwrap();
+        }
+        let sound = env.intern_name("Quot.sound");
+        let ty = env.canonical_signature(sound, &[u]).unwrap();
+        env.check_decl(Decl::Axiom { name: sound, level_params: &[u], ty }).unwrap();
+    }
+
+    #[test]
+    fn quotient_lift_reduces_only_primitive_mk() {
+        for primitive in [false, true] {
+            let mut env = KernelEnv::new_in(alloc());
+            add_core_logic(&mut env);
+            let u = env.intern_name("u");
+            let v = env.intern_name("v");
+            let quot = env.intern_name("Quot");
+            let mk = env.intern_name("Quot.mk");
+            let lift = env.intern_name("Quot.lift");
+            let ty = env.canonical_signature(quot, &[u]).unwrap();
+            env.check_decl(Decl::Quot { name: quot, level_params: &[u], ty }).unwrap();
+            let ty = env.canonical_signature(mk, &[u]).unwrap();
+            let decl = if primitive {
+                Decl::Quot { name: mk, level_params: core::slice::from_ref(&u), ty }
+            } else {
+                Decl::Axiom { name: mk, level_params: core::slice::from_ref(&u), ty }
+            };
+            env.check_decl(decl).unwrap();
+            let ty = env.canonical_signature(lift, &[u, v]).unwrap();
+            let checked = env.check_decl(Decl::Quot { name: lift, level_params: &[u, v], ty });
+            if !primitive {
+                assert_eq!(checked, Err(KernelError::InvalidInductive(lift)));
+                let ind = env.intern_name("Quot.ind");
+                let ty = env.canonical_signature(ind, &[u]).unwrap();
+                assert_eq!(
+                    env.check_decl(Decl::Quot { name: ind, level_params: &[u], ty }),
+                    Err(KernelError::InvalidInductive(ind))
+                );
+                continue;
+            }
+            checked.unwrap();
+
+            // Probe WHNF directly with opaque arguments.
+            let zero = env.level_zero();
+            let mk_c = env.mk_const(mk, &[zero]);
+            let lift_c = env.mk_const(lift, &[zero, zero]);
+            let arg = env.mk_prop();
+            let major = env.mk_apps(mk_c, &[arg, arg, arg]);
+            let term = env.mk_apps(lift_c, &[arg, arg, arg, arg, arg, major]);
+            let reduced = env.mk_app(arg, arg);
+            assert_eq!(env.whnf(term).unwrap(), reduced);
+        }
     }
 
     #[test]
@@ -5139,5 +6650,177 @@ mod tests {
         // Unknown constant returns `KernelError::UnknownConst`.
         let missing = env.intern_name("Does.Not.Exist");
         assert_eq!(env.export_theorem_cert(missing).unwrap_err(), KernelError::UnknownConst(missing));
+    }
+
+    #[test]
+    fn constructor_fields_cannot_close_indirect_negative_cycles() {
+        let mut env = KernelEnv::new_in(alloc());
+        let type0 = env.mk_type0();
+        let prop = env.mk_prop();
+        let false_name = env.intern_name("False");
+        env.check_decl(Decl::Inductive {
+            name: false_name, level_params: &[], num_params: 0, ty: prop, ctors: &[],
+        }).unwrap();
+        let false_ty = env.mk_const(false_name, &[]);
+        let i = env.intern_name("I");
+        let j = env.intern_name("J");
+        let mk_i = env.intern_name("I.mk");
+        let mk_j = env.intern_name("J.mk");
+        for (name, ctor) in [(i, mk_i), (j, mk_j)] {
+            env.check_decl(Decl::Inductive {
+                name, level_params: &[], num_params: 0, ty: type0, ctors: &[ctor],
+            }).unwrap();
+        }
+        let i_ty = env.mk_const(i, &[]);
+        let j_ty = env.mk_const(j, &[]);
+        let neg_i = env.mk_arrow(i_ty, false_ty).unwrap();
+        let j_ctor = env.mk_arrow(neg_i, j_ty).unwrap();
+        let i_ctor = env.mk_arrow(j_ty, i_ty).unwrap();
+        // Reject the first edge in either registration order.
+        for (name, ind_name, ty) in [(mk_j, j, j_ctor), (mk_i, i, i_ctor)] {
+            assert_eq!(
+                env.check_decl(Decl::Ctor {
+                    name, ind_name, ctor_idx: 0, num_params: 0, num_fields: 1,
+                    level_params: &[], ty,
+                }),
+                Err(KernelError::InvalidInductive(ind_name))
+            );
+        }
+        // A completed family's raw constructor type can still mention I,
+        // even when its own field reduced to False during registration.
+        let k = env.intern_name("K");
+        let mk_k = env.intern_name("K.mk");
+        env.check_decl(Decl::Inductive {
+            name: k, level_params: &[], num_params: 0, ty: type0, ctors: &[mk_k],
+        }).unwrap();
+        let k_ty = env.mk_const(k, &[]);
+        let field = env.mk_let(type0, i_ty, false_ty);
+        let k_ctor = env.mk_arrow(field, k_ty).unwrap();
+        env.check_decl(Decl::Ctor {
+            name: mk_k, ind_name: k, ctor_idx: 0, num_params: 0, num_fields: 1,
+            level_params: &[], ty: k_ctor,
+        }).unwrap();
+        let through_k = env.mk_arrow(k_ty, i_ty).unwrap();
+        assert_eq!(
+            env.check_decl(Decl::Ctor {
+                name: mk_i, ind_name: i, ctor_idx: 0, num_params: 0, num_fields: 1,
+                level_params: &[], ty: through_k,
+            }),
+            Err(KernelError::InvalidInductive(i))
+        );
+        // Once J is closed without the back edge, I may depend on it.
+        env.check_decl(Decl::Ctor {
+            name: mk_j, ind_name: j, ctor_idx: 0, num_params: 0, num_fields: 0,
+            level_params: &[], ty: j_ty,
+        }).unwrap();
+        env.check_decl(Decl::Ctor {
+            name: mk_i, ind_name: i, ctor_idx: 0, num_params: 0, num_fields: 1,
+            level_params: &[], ty: i_ctor,
+        }).unwrap();
+    }
+
+    #[test]
+    fn inductive_and_ctor_telescope_checks() {
+        let mut env = KernelEnv::new_in(alloc());
+        let ind = env.intern_name("Tree");
+        let ctor = env.intern_name("Tree.node");
+        let rogue = env.intern_name("Tree.rogue");
+        let type0 = env.mk_type0();
+        let prop = env.mk_prop();
+        let b0 = env.mk_bvar(0);
+        let dependent = env.mk_forall(prop, b0);
+        for (num_params, ty) in [(1, type0), (0, dependent)] {
+            assert_eq!(
+                env.check_decl(Decl::Inductive {
+                    name: ind, level_params: &[], num_params, ty, ctors: &[ctor],
+                }),
+                Err(KernelError::InvalidInductive(ind))
+            );
+        }
+        env.check_decl(Decl::Inductive {
+            name: ind, level_params: &[], num_params: 0, ty: type0, ctors: &[ctor],
+        }).unwrap();
+        let tree = env.mk_const(ind, &[]);
+        let arrow = env.mk_arrow(tree, tree).unwrap();
+        let negative = env.mk_arrow(arrow, tree).unwrap();
+        let too_large = env.mk_arrow(type0, tree).unwrap();
+        let alias = env.intern_name("Alias");
+        env.check_decl(Decl::Def {
+            name: alias, level_params: &[], ty: type0, value: tree, is_theorem: false,
+        }).unwrap();
+        let hidden = env.mk_const(alias, &[]);
+        let hidden_arrow = env.mk_arrow(hidden, tree).unwrap();
+        let hidden_negative = env.mk_arrow(hidden_arrow, tree).unwrap();
+        let u = env.intern_name("u");
+        let extra_levels = [u];
+        let empty: &[NameId] = &[];
+        for (name, ctor_idx, num_params, num_fields, level_params, ty) in [
+            (rogue, 0, 0, 0, empty, tree),
+            (ctor, 1, 0, 0, empty, tree),
+            (ctor, 0, 1, 0, empty, tree),
+            (ctor, 0, 0, 1, empty, tree),
+            (ctor, 0, 0, 0, &extra_levels[..], tree),
+            (ctor, 0, 0, 0, empty, prop),
+            (ctor, 0, 0, 0, empty, arrow),
+            (ctor, 0, 0, 1, empty, negative),
+            (ctor, 0, 0, 1, empty, hidden_negative),
+            (ctor, 0, 0, 1, empty, too_large),
+        ] {
+            assert_eq!(
+                env.check_decl(Decl::Ctor {
+                    name, ind_name: ind, ctor_idx, num_params, num_fields, level_params, ty,
+                }),
+                Err(KernelError::InvalidInductive(ind))
+            );
+        }
+        env.check_decl(Decl::Ctor {
+            name: ctor, ind_name: ind, ctor_idx: 0, num_params: 0, num_fields: 1,
+            level_params: &[], ty: arrow,
+        }).unwrap();
+    }
+
+    #[test]
+    fn ctor_must_preserve_inductive_parameters_and_universes() {
+        let mut env = KernelEnv::new_in(alloc());
+        let ind = env.intern_name("Tagged");
+        let ctor = env.intern_name("Tagged.mk");
+        let u = env.intern_name("u");
+        let level = env.mk_level_param(u);
+        let zero = env.level_zero();
+        let type0 = env.mk_type0();
+        let prop = env.mk_prop();
+        let ty = env.mk_arrow(type0, type0).unwrap();
+        env.check_decl(Decl::Inductive {
+            name: ind, level_params: &[u], num_params: 1, ty, ctors: &[ctor],
+        }).unwrap();
+        let tagged = env.mk_const(ind, &[level]);
+        let other = env.mk_const(ind, &[zero]);
+        let b0 = env.mk_bvar(0);
+        let wrong_arg = env.mk_app(tagged, prop);
+        let wrong_level = env.mk_app(other, b0);
+        let b1 = env.mk_bvar(1);
+        let result = env.mk_app(tagged, b1);
+        let wrong_field = env.mk_forall(wrong_level, result);
+        let wrong_field_ty = env.mk_forall(type0, wrong_field);
+        assert_eq!(
+            env.check_decl(Decl::Ctor {
+                name: ctor, ind_name: ind, ctor_idx: 0, num_params: 1, num_fields: 1,
+                level_params: &[u], ty: wrong_field_ty,
+            }),
+            Err(KernelError::InvalidInductive(ind))
+        );
+        for ty in [
+            env.mk_forall(prop, wrong_arg),
+            env.mk_forall(type0, wrong_arg),
+            env.mk_forall(type0, wrong_level),
+        ] {
+            assert_eq!(
+                env.check_decl(Decl::Ctor {
+                    name: ctor, ind_name: ind, ctor_idx: 0, num_params: 1, num_fields: 0,
+                    level_params: &[u], ty,
+                }),
+                Err(KernelError::InvalidInductive(ind))
+            );
+        }
     }
 }

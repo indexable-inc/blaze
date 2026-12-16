@@ -55,7 +55,11 @@ impl PinRefused {
     pub fn rule(&self) -> &'static str {
         match self {
             PinRefused::OutsidePath { .. } => UNPINNED_PATH,
-            _ => WEAK_SOURCE_PIN,
+            PinRefused::Missing { .. }
+            | PinRefused::Mismatch { .. }
+            | PinRefused::Tree { .. }
+            | PinRefused::NoCommit { .. }
+            | PinRefused::NoChecksum { .. } => WEAK_SOURCE_PIN,
         }
     }
 
@@ -131,7 +135,7 @@ pub fn require_git<'a>(pins: &'a SourcePins, package: &str, url: &str, commit: &
 
 /// Whether the tree fetched, `found` (in the recorded digest's algorithm), is the one pinned.
 pub fn verify_git(recorded: &Digest, found: &Digest, package: &str, url: &str, commit: &str) -> Result<(), PinRefused> {
-    if recorded == found {
+    if crate::ct_eq_digest(recorded, found) {
         return Ok(());
     }
     Err(PinRefused::Mismatch {

@@ -24,6 +24,9 @@
 
 
 extern crate alloc;
+
+use blaze_fetch::Digest;
+
 pub mod advisory;
 pub mod audit;
 pub mod batteries;
@@ -39,6 +42,18 @@ pub mod yanked;
 
 #[cfg(test)]
 mod tests;
+
+/// The algorithm determines the public length. Compare every byte of like digests.
+pub(crate) fn ct_eq_digest(a: &Digest, b: &Digest) -> bool {
+    if a.algo() != b.algo() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&left, &right) in a.bytes().iter().zip(b.bytes()) {
+        diff |= left ^ right;
+    }
+    core::hint::black_box(diff) == 0
+}
 
 pub use crate::audit::{Input, audit};
 pub use crate::batteries::{

@@ -18,6 +18,7 @@ use bstd::brand::LinearGuard;
 use bstd::cap::{Alloc, DropWith, String, Vec};
 
 use crate::pkg_caps::CapMask;
+use crate::signing::ct_eq_32;
 
 /// Magic prefix for Blaze canonical capability-pinned lock records (`BZCLK01`).
 pub const CAP_LOCK_MAGIC: [u8; 7] = *b"BZCLK01";
@@ -552,7 +553,7 @@ impl fmt::Display for CapLockCodecError {
 fn approval_matches_entry(approval: &CapEscalationApproval, entry: &CapLockEntry) -> bool {
     approval.crate_name.as_str() == entry.crate_name.as_str()
         && approval.new_version.as_str() == entry.version.as_str()
-        && approval.new_blake3_tree_hash == entry.blake3_tree_hash
+        && ct_eq_32(&approval.new_blake3_tree_hash, &entry.blake3_tree_hash)
         && CapMask::from_raw(approval.approved_caps.bits()).is_some()
 }
 
@@ -569,9 +570,10 @@ fn has_unsafe_approval(
     entry: &CapLockEntry,
     needed_digest: [u8; 32],
 ) -> bool {
-    approvals
-        .iter()
-        .any(|a| approval_matches_entry(a, entry) && a.approved_unsafe_digest == Some(needed_digest))
+    approvals.iter().any(|a| {
+        approval_matches_entry(a, entry)
+            && a.approved_unsafe_digest.as_ref().is_some_and(|d| ct_eq_32(d, &needed_digest))
+    })
 }
 
 fn hash_lock_entries(hasher: &mut blaze_blake3::Hasher, entries: &[CapLockEntry], order: &[usize]) {
@@ -720,14 +722,14 @@ using alloc: Alloc<'_>
                         granted_caps: new_e.granted_caps,
                     });
                 }
-                if let Some(digest) = new_e.unsafe_digest
-                    && !has_unsafe_approval(approvals, new_e, digest)
-                {
-                    return Err(CapEscalationError::NewCrateWithUnsafe {
-                        crate_name: String::from_str(new_e.crate_name.as_str()),
-                        version: String::from_str(new_e.version.as_str()),
-                        unsafe_digest: digest,
-                    });
+                if let Some(digest) = new_e.unsafe_digest {
+                    if !has_unsafe_approval(approvals, new_e, digest) {
+                        return Err(CapEscalationError::NewCrateWithUnsafe {
+                            crate_name: String::from_str(new_e.crate_name.as_str()),
+                            version: String::from_str(new_e.version.as_str()),
+                            unsafe_digest: digest,
+                        });
+                    }
                 }
                 added.push(CapLockAdded {
                     crate_name: String::from_str(new_e.crate_name.as_str()),
@@ -754,7 +756,7 @@ using alloc: Alloc<'_>
                     });
                 }
 
-                if let Some(new_digest) = new_e.unsafe_digest {
+                let same_digest = if let Some(new_digest) = new_e.unsafe_digest {
                     match old_e.unsafe_digest {
                         None => {
                             if !has_unsafe_approval(approvals, new_e, new_digest) {
@@ -765,8 +767,9 @@ using alloc: Alloc<'_>
                                     new_unsafe_digest: new_digest,
                                 });
                             }
+                            false
                         }
-                        Some(old_digest) if old_digest != new_digest => {
+                        Some(old_digest) if !ct_eq_32(&old_digest, &new_digest) => {
                             if !has_unsafe_approval(approvals, new_e, new_digest) {
                                 return Err(CapEscalationError::UnsafeDigestChanged {
                                     crate_name: String::from_str(new_e.crate_name.as_str()),
@@ -776,15 +779,18 @@ using alloc: Alloc<'_>
                                     new_unsafe_digest: new_digest,
                                 });
                             }
+                            false
                         }
-                        Some(_) => {}
+                        Some(_) => true,
                     }
-                }
+                } else {
+                    old_e.unsafe_digest.is_none()
+                };
 
                 let identical = old_e.version.as_str() == new_e.version.as_str()
-                    && old_e.blake3_tree_hash == new_e.blake3_tree_hash
+                    && ct_eq_32(&old_e.blake3_tree_hash, &new_e.blake3_tree_hash)
                     && old_e.granted_caps == new_e.granted_caps
-                    && old_e.unsafe_digest == new_e.unsafe_digest;
+                    && same_digest;
                 if identical {
                     unchanged_count = unchanged_count.checked_add(1).expect("entry count fits u32");
                 } else {

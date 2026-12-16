@@ -483,25 +483,29 @@ impl Database {
         if ours.len() > MOST_ADVISORIES {
             return Err(AdvisoryRefused::TooMany { files: ours.len() });
         }
-        let bytes: usize = ours.iter().map(|(_, it)| it.len()).sum();
+        let bytes = ours
+            .iter()
+            .try_fold(0usize, |acc, (_, it)| acc.checked_add(it.len()))
+            .ok_or(AdvisoryRefused::DatabaseTooBig { bytes: usize::MAX })?;
         if bytes > MOST_DATABASE_BYTES {
             return Err(AdvisoryRefused::DatabaseTooBig { bytes });
         }
         let mut advisories = Vec::with_capacity_in(ours.len(), Global);
-        let mut withdrawn = Vec::new_in(Global);
+        let mut withdrawn_entries = Vec::new_in(Global);
         let mut newest = None;
         for (path, bytes) in ours {
             let advisory = Advisory::parse(path, bytes)?;
             newest = newest.max(Some(advisory.date));
             if advisory.withdrawn.is_some() {
-                withdrawn.push(advisory.id);
+                withdrawn_entries.push((advisory.id, advisory.package));
             } else {
                 advisories.push(advisory);
             }
         }
         advisories.sort_by(|a, b| (&a.package, &a.id).cmp(&(&b.package, &b.id)));
-        let mut ids: Vec<(&str, &str), Global> = Vec::with_capacity_in(advisories.len(), Global);
+        let mut ids: Vec<(&str, &str), Global> = Vec::with_capacity_in(advisories.len() + withdrawn_entries.len(), Global);
         ids.extend(advisories.iter().map(|it| (it.id.as_str(), it.package.as_str())));
+        ids.extend(withdrawn_entries.iter().map(|(id, package)| (id.as_str(), package.as_str())));
         ids.sort();
         if let Some(pair) = ids.windows(2).find(|it| it[0].0 == it[1].0) {
             return Err(AdvisoryRefused::Bad {
@@ -509,6 +513,7 @@ impl Database {
                 why: format!("has the id `{}`, which the advisory of `{}` has too", pair[1].0, pair[0].1),
             });
         }
+        let mut withdrawn: Vec<String, Global> = withdrawn_entries.into_iter().map(|(id, _)| id).collect();
         withdrawn.sort();
         Ok(Database { advisories, withdrawn, newest })
     }

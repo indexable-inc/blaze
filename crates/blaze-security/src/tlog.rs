@@ -21,7 +21,7 @@ use core::fmt;
 use bstd::brand::LinearGuard;
 use bstd::cap::{Alloc, DropWith, String, Vec};
 
-use crate::signing::{Ed25519SigningKey, Refused, VerifyingKey};
+use crate::signing::{Ed25519SigningKey, Refused, VerifyingKey, ct_eq_32};
 
 /// Domain separator for Ed25519 release payload threshold signatures.
 pub const RELEASE_SIGN_DOMAIN: &[u8] = b"blaze-release-sig-v1\0";
@@ -196,7 +196,7 @@ fn validate_policy_parts(threshold: u8, authorized_keys: &[[u8; 32]]) -> Result<
         });
     }
     for (i, key) in authorized_keys.iter().enumerate() {
-        if authorized_keys[..i].contains(key) {
+        if authorized_keys[..i].iter().any(|prev| ct_eq_32(prev, key)) {
             return Err(ThresholdError::DuplicateAuthorizedKey { pubkey: *key });
         }
     }
@@ -227,10 +227,13 @@ pub fn verify_threshold_parts(
 
     let mut verified_count = 0usize;
     for (idx, sig) in signatures.iter().enumerate() {
-        if !authorized.contains(&sig.signer_pubkey) {
+        if !authorized.iter().any(|key| ct_eq_32(key, &sig.signer_pubkey)) {
             return Err(ThresholdError::UnknownSigner { signer_pubkey: sig.signer_pubkey });
         }
-        if signatures[..idx].iter().any(|prev| prev.signer_pubkey == sig.signer_pubkey) {
+        if signatures[..idx]
+            .iter()
+            .any(|prev| ct_eq_32(&prev.signer_pubkey, &sig.signer_pubkey))
+        {
             return Err(ThresholdError::DuplicateSigner { signer_pubkey: sig.signer_pubkey });
         }
         let vk = VerifyingKey::decode(&sig.signer_pubkey).map_err(|refused| {
@@ -659,7 +662,7 @@ pub fn verify_inclusion(
     if sn != 0 {
         return Err(TlogError::InvalidProofLength { len: hashes.len() });
     }
-    if r != *root {
+    if !ct_eq_32(&r, root) {
         return Err(TlogError::RootMismatch { expected: *root, computed: r });
     }
     Ok(())
@@ -687,13 +690,13 @@ pub fn verify_consistency(
 
     if old_size == 0 {
         let empty = hash_empty_tree();
-        if *old_root != empty {
+        if !ct_eq_32(old_root, &empty) {
             return Err(TlogError::OldRootMismatch { expected: empty, computed: *old_root });
         }
         if !hashes.is_empty() {
             return Err(TlogError::InvalidProofLength { len: hashes.len() });
         }
-        if new_size == 0 && *new_root != empty {
+        if new_size == 0 && !ct_eq_32(new_root, &empty) {
             return Err(TlogError::NewRootMismatch { expected: empty, computed: *new_root });
         }
         return Ok(());
@@ -703,7 +706,7 @@ pub fn verify_consistency(
         if !hashes.is_empty() {
             return Err(TlogError::InvalidProofLength { len: hashes.len() });
         }
-        if old_root != new_root {
+        if !ct_eq_32(old_root, new_root) {
             return Err(TlogError::NewRootMismatch { expected: *old_root, computed: *new_root });
         }
         return Ok(());
@@ -747,10 +750,10 @@ pub fn verify_consistency(
     if sn != 0 {
         return Err(TlogError::InvalidProofLength { len: hashes.len() });
     }
-    if fr != *old_root {
+    if !ct_eq_32(&fr, old_root) {
         return Err(TlogError::OldRootMismatch { expected: *old_root, computed: fr });
     }
-    if sr != *new_root {
+    if !ct_eq_32(&sr, new_root) {
         return Err(TlogError::NewRootMismatch { expected: *new_root, computed: sr });
     }
     Ok(())
@@ -787,7 +790,7 @@ pub fn verify_signed_tree_head(
 ) -> Result<ThresholdProof, TlogError> {
     if sth.tree_size == 0 {
         let empty = hash_empty_tree();
-        if sth.root_hash != empty {
+        if !ct_eq_32(&sth.root_hash, &empty) {
             return Err(TlogError::RootMismatch { expected: empty, computed: sth.root_hash });
         }
     }

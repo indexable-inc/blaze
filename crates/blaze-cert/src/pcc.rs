@@ -1011,6 +1011,15 @@ pub fn parse_envelope<'a>(wire: &str) -> Result<PccEnvelope<'a>, Guarded<'a, Str
     })
 }
 
+/// Accumulate every byte difference before testing the result.
+pub(crate) fn digests_equal_ct(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    core::hint::black_box(diff) == 0
+}
+
 /// The standalone zero-trust load-time / link-time verification gate:
 /// 1. Validates format version.
 /// 2. Recomputes `cert_blake3` and `envelope_blake3` -> rejects any single-bit tampering.
@@ -1031,7 +1040,7 @@ pub fn verify_pcc_envelope<'a>(
     }
 
     let expected_cert = compute_cert_blake3(env.payload_a.as_str(), env.payload_b.as_str());
-    if expected_cert != env.cert_blake3 {
+    if !digests_equal_ct(&expected_cert, &env.cert_blake3) {
         return Err(format_scratch(
             alloc,
             format_args!("pcc: cert_blake3 integrity check failed for item `{}`", env.item.as_str()),
@@ -1049,7 +1058,7 @@ pub fn verify_pcc_envelope<'a>(
         env.payload_a.as_str(),
         env.payload_b.as_str(),
     );
-    if expected_env != env.envelope_blake3 {
+    if !digests_equal_ct(&expected_env, &env.envelope_blake3) {
         return Err(format_scratch(
             alloc,
             format_args!("pcc: envelope_blake3 integrity check failed for item `{}`", env.item.as_str()),
@@ -1193,7 +1202,7 @@ pub fn verify_k_induction_envelope<'a>(
     let cert = compute_k_induction_cert_blake3(
         env.k, bases, env.step_cnf.as_str(), env.step_lrat.as_str(),
     );
-    if cert != env.cert_blake3 {
+    if !digests_equal_ct(&cert, &env.cert_blake3) {
         return Err(format_scratch(
             alloc, format_args!("k-induction: cert_blake3 mismatch for {}", env.item.as_str()),
         ));
@@ -1201,7 +1210,7 @@ pub fn verify_k_induction_envelope<'a>(
     let envelope = compute_k_induction_envelope_blake3(
         env.version, env.item.as_str(), env.effects, env.k, &env.spec_blake3, &env.impl_blake3, &cert,
     );
-    if envelope != env.envelope_blake3 {
+    if !digests_equal_ct(&envelope, &env.envelope_blake3) {
         return Err(format_scratch(
             alloc, format_args!("k-induction: envelope_blake3 mismatch for {}", env.item.as_str()),
         ));
@@ -1341,6 +1350,19 @@ mod tests {
         out.0.push_str(replacement);
         out.0.push_str(&wire[pos + needle.len()..]);
         out
+    }
+
+    #[test]
+    fn digest_comparison_detects_each_byte_and_non_cancelling_differences() {
+        let digest = [0xa5; 32];
+        assert!(super::digests_equal_ct(&digest, &digest));
+        for i in 0..32 {
+            let mut changed = digest;
+            changed[i] ^= 0x80;
+            assert!(!super::digests_equal_ct(&digest, &changed));
+            changed[(i + 1) % 32] ^= 0x80;
+            assert!(!super::digests_equal_ct(&digest, &changed));
+        }
     }
 
     #[test]

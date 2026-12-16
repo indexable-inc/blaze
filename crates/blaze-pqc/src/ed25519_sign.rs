@@ -214,6 +214,7 @@ fn scalar_mul_add_mod_l(r: &[u64; 4], k: &[u64; 4], a: &[u64; 4]) -> [u64; 4] {
         *dst = u128_lo(total);
         carry = total >> 64;
     }
+    crate::ct::zeroize_u128(&mut prod);
     let mut wide_bytes = [0u8; 64];
     for (dst, &w) in wide_bytes.chunks_exact_mut(8).zip(wide_limbs.iter()) {
         dst.copy_from_slice(&w.to_le_bytes());
@@ -272,7 +273,7 @@ impl Ed25519SigningKey {
     /// Parse an RFC 8410 PKCS#8 v1 or v2 DER-encoded Ed25519 private key.
     ///
     /// Supports both v1 (`SEQUENCE { INTEGER 0, SEQUENCE { OID 1.3.101.112 }, OCTET STRING { OCTET STRING(32) } }`)
-    /// and v2 (with optional `[1] BIT STRING` public key, verifying that if present it matches).
+    /// and v2 (with a matching `[1] BIT STRING` public key). Attributes are unsupported.
     pub fn from_pkcs8_der(der: &[u8]) -> Result<Self, InvalidEd25519Key> {
         const ED25519_ALG_ID: &[u8] = &[0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70];
 
@@ -287,21 +288,13 @@ impl Ed25519SigningKey {
         let rest = rest.strip_prefix(ED25519_ALG_ID).ok_or(InvalidEd25519Key)?;
         let (priv_outer, rest) = read_der_tlv::<2>(rest, 0x04).ok_or(InvalidEd25519Key)?;
         let (seed_slice, priv_tail) = read_der_tlv::<2>(priv_outer, 0x04).ok_or(InvalidEd25519Key)?;
-        if !priv_tail.is_empty() || seed_slice.len() != 32 {
+        if !priv_tail.is_empty() || (ver == [0x00]) != rest.is_empty() {
             return Err(InvalidEd25519Key);
         }
-        let mut seed = [0u8; 32];
-        seed.copy_from_slice(seed_slice);
-        let key = Self::from_seed(&seed);
-        zeroize_bytes(&mut seed);
-
-        // Optional trailing v2 attributes ([0]) and/or publicKey ([1]).
-        let mut tail = rest;
-        if let Some((_attrs, next)) = read_der_tlv::<2>(tail, 0xa0) {
-            tail = next;
-        }
-        if !tail.is_empty() {
-            let (pub_bits, after) = read_der_tlv::<2>(tail, 0x81).ok_or(InvalidEd25519Key)?;
+        let seed: &[u8; 32] = seed_slice.try_into().map_err(|_| InvalidEd25519Key)?;
+        let key = Self::from_seed(seed);
+        if ver == [0x01] {
+            let (pub_bits, after) = read_der_tlv::<2>(rest, 0x81).ok_or(InvalidEd25519Key)?;
             if !after.is_empty() {
                 return Err(InvalidEd25519Key);
             }
@@ -447,6 +440,22 @@ mod tests {
         ]);
         der[16..].copy_from_slice(&seed);
         let sk = Ed25519SigningKey::from_pkcs8_der(&der).expect("valid pkcs8 v1");
+        let mut v2 = [0u8; 83];
+        v2[..48].copy_from_slice(&der);
+        v2[1] = 81;
+        v2[48..51].copy_from_slice(&[0x81, 33, 0]);
+        v2[51..].copy_from_slice(sk.public_key());
+        assert!(Ed25519SigningKey::from_pkcs8_der(&v2).is_err());
+        v2[4] = 1;
+        assert!(Ed25519SigningKey::from_pkcs8_der(&v2).is_ok());
+        v2[82] ^= 1;
+        assert!(Ed25519SigningKey::from_pkcs8_der(&v2).is_err());
+        der[4] = 1;
+        assert!(Ed25519SigningKey::from_pkcs8_der(&der).is_err());
+        v2[1] = 48;
+        v2[4] = 0;
+        v2[48..50].copy_from_slice(&[0xa0, 0]);
+        assert!(Ed25519SigningKey::from_pkcs8_der(&v2[..50]).is_err());
         let sig = sk.sign(b"blaze pure rust ed25519");
         assert_eq!(blaze_ed25519::verify(sk.public_key(), b"blaze pure rust ed25519", &sig), Ok(()));
     }

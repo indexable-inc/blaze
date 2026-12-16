@@ -170,14 +170,23 @@ impl Default for Sha512 {
     }
 }
 
+/// The padding stores a bit count, so only 125 bits are available for whole bytes.
+pub(super) fn updated_byte_count(fed: u128, additional: usize) -> u128 {
+    let bytes = blaze_int::Cast::<usize, u128>::widen(additional);
+    fed.checked_add(bytes)
+        .filter(|total| *total <= u128::MAX / 8)
+        .expect("SHA-512 message must be shorter than 2^128 bits")
+}
+
 impl Sha512 {
     pub const fn new() -> Sha512 {
         Sha512 { state: IV, buffer: [0; BLOCK_LEN], buffered: 0, fed: 0 }
     }
 
     /// Feeds `input`: whole blocks are compressed where they lie, with no copy.
+    /// Panics before changing the state if the message would reach 2^128 bits.
     pub fn update(&mut self, mut input: &[u8]) {
-        self.fed = self.fed.wrapping_add(blaze_int::Cast::<usize, u128>::widen(input.len()));
+        self.fed = updated_byte_count(self.fed, input.len());
         if self.buffered > 0 {
             let take = (BLOCK_LEN - self.buffered).min(input.len());
             self.buffer[self.buffered..self.buffered + take].copy_from_slice(&input[..take]);
@@ -202,7 +211,7 @@ impl Sha512 {
     /// The digest: padding (section 5.1.2: a one bit, zeros, the length in bits as 128 bits
     /// big-endian), then the state big-endian.
     pub fn finalize(mut self) -> [u8; DIGEST_LEN] {
-        let bits = self.fed.wrapping_mul(8);
+        let bits = self.fed * 8;
         self.buffer[self.buffered] = 0x80;
         self.buffer[self.buffered + 1..].fill(0);
         if self.buffered + 1 > BLOCK_LEN - 16 {
@@ -260,6 +269,7 @@ impl Sha384 {
         Sha384 { inner: Sha512 { state: IV_384, buffer: [0; BLOCK_LEN], buffered: 0, fed: 0 } }
     }
 
+    /// Panics before changing the state if the message would reach 2^128 bits.
     pub fn update(&mut self, input: &[u8]) {
         self.inner.update(input);
     }

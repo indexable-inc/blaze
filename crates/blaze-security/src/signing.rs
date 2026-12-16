@@ -17,6 +17,30 @@ use core::fmt;
 use blaze_ed25519::sha512::Sha512;
 pub use blaze_ed25519::{Encoding, Refused, VerifyingKey, verify, verify_parts};
 
+pub(crate) fn scrub_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    core::hint::black_box(&*buf);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn scrub_u64s(buf: &mut [u64]) {
+    buf.fill(0);
+    core::hint::black_box(&*buf);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+pub(crate) fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= a[i] ^ b[i];
+    }
+    core::hint::black_box(diff) == 0
+}
+
+pub(crate) fn ct_is_zero_32(a: &[u8; 32]) -> bool {
+    ct_eq_32(a, &[0; 32])
+}
+
 const MASK51: u64 = (1u64 << 51) - 1;
 const MASK51_128: u128 = (1u128 << 51) - 1;
 
@@ -410,7 +434,10 @@ fn mul_add_mod_l(r: &[u64; 4], k: &[u64; 4], a: &[u64; 4]) -> [u8; 32] {
     for (slot, &word) in bytes64.chunks_exact_mut(8).zip(wide_sum.iter()) {
         slot.copy_from_slice(&word.to_le_bytes());
     }
-    scalar_to_32(&reduce_512_mod_l(&bytes64))
+    scrub_u64s(&mut wide_sum);
+    let result = scalar_to_32(&reduce_512_mod_l(&bytes64));
+    scrub_bytes(&mut bytes64);
+    result
 }
 
 /// Deterministic RFC 8032 Ed25519 signing keypair derived from a 32-byte secret seed.
@@ -424,14 +451,8 @@ pub struct Ed25519SigningKey {
 
 impl Drop for Ed25519SigningKey {
     fn drop(&mut self) {
-        for b in &mut self.clamped_scalar {
-            *b = 0;
-        }
-        for b in &mut self.nonce_prefix {
-            *b = 0;
-        }
-        core::hint::black_box(&self.clamped_scalar);
-        core::hint::black_box(&self.nonce_prefix);
+        scrub_bytes(&mut self.clamped_scalar);
+        scrub_bytes(&mut self.nonce_prefix);
     }
 }
 
@@ -448,10 +469,11 @@ impl fmt::Debug for Ed25519SigningKey {
 impl Ed25519SigningKey {
     /// Derives an Ed25519 signing keypair from a 32-byte secret seed (RFC 8032 section 5.1.5).
     #[must_use]
-    pub fn from_seed(seed: [u8; 32]) -> Self {
+    pub fn from_seed(mut seed: [u8; 32]) -> Self {
         let mut h = Sha512::new();
         h.update(&seed);
-        let digest = h.finalize();
+        scrub_bytes(&mut seed);
+        let mut digest = h.finalize();
         let mut clamped = [0u8; 32];
         clamped.copy_from_slice(&digest[0..32]);
         clamped[0] &= 248;
@@ -459,6 +481,7 @@ impl Ed25519SigningKey {
         clamped[31] |= 64;
         let mut nonce_prefix = [0u8; 32];
         nonce_prefix.copy_from_slice(&digest[32..64]);
+        scrub_bytes(&mut digest);
         let public_key = ExtPoint::scalar_mul_base(&clamped).encode();
         Self { public_key, clamped_scalar: clamped, nonce_prefix }
     }
@@ -485,9 +508,12 @@ impl Ed25519SigningKey {
         for part in parts {
             h1.update(part);
         }
-        let r_limbs = reduce_512_mod_l(&h1.finalize());
-        let r_bytes_scalar = scalar_to_32(&r_limbs);
+        let mut r_digest = h1.finalize();
+        let mut r_limbs = reduce_512_mod_l(&r_digest);
+        scrub_bytes(&mut r_digest);
+        let mut r_bytes_scalar = scalar_to_32(&r_limbs);
         let r_point = ExtPoint::scalar_mul_base(&r_bytes_scalar).encode();
+        scrub_bytes(&mut r_bytes_scalar);
 
         let mut h2 = Sha512::new();
         h2.update(&r_point);
@@ -496,8 +522,10 @@ impl Ed25519SigningKey {
             h2.update(part);
         }
         let k_limbs = reduce_512_mod_l(&h2.finalize());
-        let a_limbs = scalar_from_32(&self.clamped_scalar);
+        let mut a_limbs = scalar_from_32(&self.clamped_scalar);
         let s_bytes = mul_add_mod_l(&r_limbs, &k_limbs, &a_limbs);
+        scrub_u64s(&mut r_limbs);
+        scrub_u64s(&mut a_limbs);
 
         let mut sig = [0u8; 64];
         sig[0..32].copy_from_slice(&r_point);

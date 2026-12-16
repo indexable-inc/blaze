@@ -441,6 +441,36 @@ fn padded_blocks(data: &[u8], mut update: impl FnMut([u8; 16])) {
     }
 }
 
+// GCM reserves 0 and 1. Apply the same byte budget to total AAD by policy.
+const GCM_LIMIT: u64 = ((1u64 << 32) - 2) * 16;
+const CHACHA_LIMIT: u64 = ((1u64 << 32) - 1) * 64;
+
+struct TagLengths {
+    aad: [u8; 8],
+    text: [u8; 8],
+}
+
+impl TagLengths {
+    fn gcm(aad: usize, text: usize, prefix: u64) -> Result<Self, AesGcmAuthError> {
+        let aad = u64::try_from(aad).map_err(|_| AesGcmAuthError)?
+            .checked_add(prefix).ok_or(AesGcmAuthError)?;
+        let text = u64::try_from(text).map_err(|_| AesGcmAuthError)?;
+        if aad > GCM_LIMIT || text > GCM_LIMIT {
+            return Err(AesGcmAuthError);
+        }
+        Ok(Self { aad: (aad * 8).to_be_bytes(), text: (text * 8).to_be_bytes() })
+    }
+
+    fn chacha(aad: usize, text: usize) -> Result<Self, AesGcmAuthError> {
+        let aad = u64::try_from(aad).map_err(|_| AesGcmAuthError)?;
+        let text = u64::try_from(text).map_err(|_| AesGcmAuthError)?;
+        if text > CHACHA_LIMIT {
+            return Err(AesGcmAuthError);
+        }
+        Ok(Self { aad: aad.to_le_bytes(), text: text.to_le_bytes() })
+    }
+}
+
 /// Wipe the computed tag on both paths, and the caller's buffer on failure.
 fn verify_tag(
     expected: &mut [u8; 16],
@@ -496,15 +526,13 @@ macro_rules! aes_gcm {
 
             /// GCTR encryption/decryption starting from `inc_32(J0)` (counter = 2).
             fn gctr_in_place(&self, nonce: [u8; AES_GCM_NONCE_LEN], buf: &mut [u8]) {
-                let mut counter = 2u32;
-                for chunk in buf.chunks_mut(16) {
+                for (chunk, counter) in buf.chunks_mut(16).zip(2u32..=u32::MAX) {
                     let ctr_block = Self::make_counter_block(nonce, counter);
                     let mut keystream = self.encrypt_block(ctr_block);
                     for (dst, &ks) in chunk.iter_mut().zip(keystream.iter()) {
                         *dst ^= ks;
                     }
                     zeroize_bytes(&mut keystream);
-                    counter = counter.wrapping_add(1);
                 }
             }
 
@@ -516,26 +544,16 @@ macro_rules! aes_gcm {
                 prefix_aad: Option<&[u8; 16]>,
                 aad: &[u8],
                 ciphertext: &[u8],
+                lengths: TagLengths,
             ) -> [u8; AES_GCM_TAG_LEN] {
                 let mut acc = 0u128;
-                let aad_total_len = match prefix_aad {
-                    Some(prefix) => {
-                        ghash_update_block(&mut acc, self.h, *prefix);
-                        aad.len().saturating_add(16)
-                    }
-                    None => aad.len(),
-                };
+                if let Some(prefix) = prefix_aad {
+                    ghash_update_block(&mut acc, self.h, *prefix);
+                }
                 padded_blocks(aad, |block| ghash_update_block(&mut acc, self.h, block));
                 padded_blocks(ciphertext, |block| ghash_update_block(&mut acc, self.h, block));
 
-                let aad_bits = u64::try_from(aad_total_len)
-                    .unwrap_or(u64::MAX)
-                    .wrapping_mul(8)
-                    .to_be_bytes();
-                let ct_bits = u64::try_from(ciphertext.len())
-                    .unwrap_or(u64::MAX)
-                    .wrapping_mul(8)
-                    .to_be_bytes();
+                let TagLengths { aad: aad_bits, text: ct_bits } = lengths;
                 let len_block = [
                     aad_bits[0], aad_bits[1], aad_bits[2], aad_bits[3], aad_bits[4], aad_bits[5],
                     aad_bits[6], aad_bits[7], ct_bits[0], ct_bits[1], ct_bits[2], ct_bits[3], ct_bits[4],
@@ -556,6 +574,8 @@ macro_rules! aes_gcm {
             }
 
             /// Encrypt `buf` in place and return the 16-byte GCM authentication tag.
+            /// Never reuse a nonce with this key. Panics before encryption if either
+            /// input exceeds 2^36 − 32 bytes.
             #[must_use]
             pub fn seal_in_place(
                 &self,
@@ -563,8 +583,10 @@ macro_rules! aes_gcm {
                 aad: &[u8],
                 buf: &mut [u8],
             ) -> [u8; AES_GCM_TAG_LEN] {
+                let lengths = TagLengths::gcm(aad.len(), buf.len(), 0)
+                    .expect("GCM length limit exceeded");
                 self.gctr_in_place(nonce, buf);
-                self.compute_tag(nonce, None, aad, buf)
+                self.compute_tag(nonce, None, aad, buf, lengths)
             }
 
             /// Authenticate `tag` over `(aad, buf)` in constant time; on success, decrypt `buf` in place.
@@ -576,7 +598,9 @@ macro_rules! aes_gcm {
                 buf: &mut [u8],
                 tag: &[u8; AES_GCM_TAG_LEN],
             ) -> Result<(), AesGcmAuthError> {
-                let mut expected = self.compute_tag(nonce, None, aad, buf);
+                let lengths = TagLengths::gcm(aad.len(), buf.len(), 0)
+                    .inspect_err(|_| zeroize_bytes(buf))?;
+                let mut expected = self.compute_tag(nonce, None, aad, buf, lengths);
                 verify_tag(&mut expected, tag, buf)?;
                 self.gctr_in_place(nonce, buf);
                 Ok(())
@@ -590,8 +614,7 @@ macro_rules! aes_gcm {
                 for rk in &mut self.round_keys {
                     zeroize_bytes(rk);
                 }
-                self.h = 0;
-                black_box(&mut self.h);
+                crate::ct::zeroize_u128(core::slice::from_mut(&mut self.h));
             }
         }
     };
@@ -689,14 +712,12 @@ fn chacha20_block(key: &[u8; 32], counter: u32, nonce: &[u8; 12]) -> [u8; 64] {
 }
 
 fn chacha20_xor_from_one(key: &[u8; 32], nonce: &[u8; 12], buf: &mut [u8]) {
-    let mut counter = 1u32;
-    for chunk in buf.chunks_mut(64) {
+    for (chunk, counter) in buf.chunks_mut(64).zip(1u32..=u32::MAX) {
         let mut block = chacha20_block(key, counter, nonce);
         for (dst, &ks) in chunk.iter_mut().zip(block.iter()) {
             *dst ^= ks;
         }
         zeroize_bytes(&mut block);
-        counter = counter.wrapping_add(1);
     }
 }
 
@@ -865,7 +886,13 @@ impl ChaCha20Poly1305 {
         mask
     }
 
-    fn compute_tag(&self, nonce: [u8; 12], aad: &[u8], ciphertext: &[u8]) -> [u8; 16] {
+    fn compute_tag(
+        &self,
+        nonce: [u8; 12],
+        aad: &[u8],
+        ciphertext: &[u8],
+        lengths: TagLengths,
+    ) -> [u8; 16] {
         let mut block0 = chacha20_block(&self.key, 0, &nonce);
         let mut otk = [0u8; 32];
         if let Some(src) = block0.get(..32) {
@@ -877,10 +904,7 @@ impl ChaCha20Poly1305 {
         padded_blocks(aad, |block| poly.update_full_block(block));
         padded_blocks(ciphertext, |block| poly.update_full_block(block));
 
-        let aad_len = u64::try_from(aad.len()).unwrap_or(u64::MAX).to_le_bytes();
-        let ct_len = u64::try_from(ciphertext.len())
-            .unwrap_or(u64::MAX)
-            .to_le_bytes();
+        let TagLengths { aad: aad_len, text: ct_len } = lengths;
         poly.update_full_block([
             aad_len[0], aad_len[1], aad_len[2], aad_len[3], aad_len[4], aad_len[5], aad_len[6],
             aad_len[7], ct_len[0], ct_len[1], ct_len[2], ct_len[3], ct_len[4], ct_len[5],
@@ -890,10 +914,14 @@ impl ChaCha20Poly1305 {
     }
 
     /// Encrypt `buf` in place and return the 16-byte Poly1305 authentication tag.
+    /// Never reuse a nonce with this key. Panics before encryption if more than
+    /// 2^32 − 1 ChaCha20 blocks are needed.
     #[must_use]
     pub fn seal_in_place(&self, nonce: [u8; 12], aad: &[u8], buf: &mut [u8]) -> [u8; 16] {
+        let lengths = TagLengths::chacha(aad.len(), buf.len())
+            .expect("ChaCha20-Poly1305 length limit exceeded");
         chacha20_xor_from_one(&self.key, &nonce, buf);
-        self.compute_tag(nonce, aad, buf)
+        self.compute_tag(nonce, aad, buf, lengths)
     }
 
     /// Authenticate `tag` over `(aad, buf)` in constant time; on success, decrypt `buf` in place.
@@ -905,7 +933,9 @@ impl ChaCha20Poly1305 {
         buf: &mut [u8],
         tag: &[u8; 16],
     ) -> Result<(), AesGcmAuthError> {
-        let mut expected = self.compute_tag(nonce, aad, buf);
+        let lengths = TagLengths::chacha(aad.len(), buf.len())
+            .inspect_err(|_| zeroize_bytes(buf))?;
+        let mut expected = self.compute_tag(nonce, aad, buf, lengths);
         verify_tag(&mut expected, tag, buf)?;
         chacha20_xor_from_one(&self.key, &nonce, buf);
         Ok(())
@@ -947,6 +977,8 @@ impl CascadedAead {
 
     /// Encrypt `buf` in place through both cipher layers (inner ChaCha20-Poly1305, then outer
     /// AES-256-GCM) and return the 32-byte combined tag `inner_tag || outer_tag`.
+    /// Never reuse a nonce with this key. Panics before encryption if the payload
+    /// or AAD (including the 16-byte inner tag) exceeds 2^36 − 32 bytes.
     #[must_use]
     pub fn seal_in_place(
         &self,
@@ -954,9 +986,11 @@ impl CascadedAead {
         aad: &[u8],
         buf: &mut [u8],
     ) -> [u8; CASCADED_TAG_LEN] {
+        let lengths = TagLengths::gcm(aad.len(), buf.len(), 16)
+            .expect("cascaded GCM length limit exceeded");
         let inner_tag = self.chacha.seal_in_place(nonce, aad, buf);
         self.aes.gctr_in_place(nonce, buf);
-        let outer_tag = self.aes.compute_tag(nonce, Some(&inner_tag), aad, buf);
+        let outer_tag = self.aes.compute_tag(nonce, Some(&inner_tag), aad, buf, lengths);
 
         let mut tag = [0u8; CASCADED_TAG_LEN];
         if let Some(dst) = tag.get_mut(..16) {
@@ -990,6 +1024,8 @@ impl CascadedAead {
         plant_skip_outer: bool,
         plant_skip_inner: bool,
     ) -> Result<(), AesGcmAuthError> {
+        let lengths = TagLengths::gcm(aad.len(), buf.len(), 16)
+            .inspect_err(|_| zeroize_bytes(buf))?;
         let mut inner_tag = [0u8; 16];
         let mut outer_tag = [0u8; 16];
         if let Some(src) = tag.get(..16) {
@@ -1000,7 +1036,7 @@ impl CascadedAead {
         }
 
         if !plant_skip_outer {
-            let mut expected_outer = self.aes.compute_tag(nonce, Some(&inner_tag), aad, buf);
+            let mut expected_outer = self.aes.compute_tag(nonce, Some(&inner_tag), aad, buf, lengths);
             verify_tag(&mut expected_outer, &outer_tag, buf)?;
         }
 
@@ -1023,6 +1059,22 @@ mod tests {
 
     use super::*;
     use crate::decode_hex;
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn aead_counter_and_aad_limits() {
+        let max = (1usize << 36) - 32;
+        let lengths = TagLengths::gcm(max - 16, max, 16).unwrap();
+        assert_eq!(lengths.aad, ((1u64 << 39) - 256).to_be_bytes());
+        assert_eq!(lengths.text, lengths.aad);
+        assert!(TagLengths::gcm(max - 15, 0, 16).is_err());
+        assert!(TagLengths::gcm(max + 1, 0, 0).is_err());
+        assert!(TagLengths::gcm(0, max + 1, 0).is_err());
+        assert!(TagLengths::gcm(usize::MAX, 0, 16).is_err());
+        let max = (1usize << 38) - 64;
+        assert!(TagLengths::chacha(0, max).is_ok());
+        assert!(TagLengths::chacha(0, max + 1).is_err());
+    }
 
     #[test]
     fn bitsliced_sbox_and_fips197_aes256_kat() {
@@ -1316,7 +1368,8 @@ mod tests {
         let mut forged_inner = [0u8; 16];
         forged_inner.copy_from_slice(&tag[..16]);
         forged_inner[0] ^= 0x01;
-        let matching_outer = aead.aes.compute_tag(nonce, Some(&forged_inner), aad, &ct);
+        let lengths = TagLengths::gcm(aad.len(), ct.len(), 16).unwrap();
+        let matching_outer = aead.aes.compute_tag(nonce, Some(&forged_inner), aad, &ct, lengths);
         let mut forged_tag = [0u8; 32];
         forged_tag[..16].copy_from_slice(&forged_inner);
         forged_tag[16..32].copy_from_slice(&matching_outer);

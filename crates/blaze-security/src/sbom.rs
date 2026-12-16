@@ -16,7 +16,7 @@ use core::fmt;
 use bstd::brand::LinearGuard;
 use bstd::cap::{Alloc, DropWith, String, Vec};
 
-use crate::signing::{Ed25519SigningKey, Refused, VerifyingKey};
+use crate::signing::{Ed25519SigningKey, Refused, VerifyingKey, ct_eq_32};
 
 /// Magic prefix for Blaze canonical SBOM records (`BZSBM01`).
 pub const SBOM_MAGIC: [u8; 7] = *b"BZSBM01";
@@ -346,27 +346,40 @@ impl<'a> DropWith<Alloc<'a>> for CveAuditVerdict {
     }
 }
 
-fn validate_caller_graph(fns: &[ReachableFn]) -> Result<(), (u32, Option<u32>)> {
+fn validate_caller_graph(fns: &[ReachableFn]) -> Result<(), (u32, Option<u32>)>
+using alloc: Alloc<'_>
+{
+    const UNVISITED: u8 = 0;
+    const VISITING: u8 = 1;
+    const ACYCLIC: u8 = 2;
+    let cap = alloc;
+    let mut state = LinearGuard::new(Vec::<u8>::new(), |v| v.drop_with(cap));
+    let mut path = LinearGuard::new(Vec::<usize>::new(), |v| v.drop_with(cap));
     let fn_count = u32::try_from(fns.len()).expect("fn count fits u32");
     for (idx, f) in fns.iter().enumerate() {
-        let fn_index = u32::try_from(idx).expect("fn index fits u32");
-        if let Some(caller) = f.caller_idx
-            && caller >= fn_count
-        {
-            return Err((fn_index, Some(caller)));
-        }
-    }
-    // Check acyclicity via tortoise-and-hare / bounded step walk (zero allocation).
-    for idx in 0..fns.len() {
-        let mut cur = fns[idx].caller_idx;
-        let mut steps = 0usize;
-        while let Some(parent) = cur {
-            steps += 1;
-            if steps > fns.len() {
-                let fn_index = u32::try_from(idx).expect("fn index fits u32");
-                return Err((fn_index, None));
+        if let Some(caller) = f.caller_idx {
+            if caller >= fn_count {
+                return Err((u32::try_from(idx).expect("fn index fits u32"), Some(caller)));
             }
-            cur = fns[usize::try_from(parent).expect("parent fits usize")].caller_idx;
+        }
+        state.push(UNVISITED);
+    }
+    // Each node enters and leaves the path at most once, even across shared tails.
+    for idx in 0..fns.len() {
+        let mut cur = idx;
+        while state.as_slice()[cur] != ACYCLIC {
+            if state.as_slice()[cur] == VISITING {
+                return Err((u32::try_from(idx).expect("fn index fits u32"), None));
+            }
+            state.as_mut_slice()[cur] = VISITING;
+            path.push(cur);
+            match fns[cur].caller_idx {
+                Some(parent) => cur = usize::try_from(parent).expect("parent fits usize"),
+                None => break,
+            }
+        }
+        while let Some(node) = path.pop() {
+            state.as_mut_slice()[node] = ACYCLIC;
         }
     }
     Ok(())
@@ -570,11 +583,11 @@ using alloc: Alloc<'_>
     if payload.len() > MAX_SBOM_BYTES {
         return Err(SbomVerifyError::PayloadTooLarge { len: payload.len(), max: MAX_SBOM_BYTES });
     }
-    if attestation.signer_pubkey != *public_key {
+    if !ct_eq_32(&attestation.signer_pubkey, public_key) {
         return Err(SbomVerifyError::PublicKeyMismatch);
     }
     let computed_digest = blaze_blake3::hash(payload);
-    if computed_digest != attestation.canonical_digest {
+    if !ct_eq_32(&computed_digest, &attestation.canonical_digest) {
         return Err(SbomVerifyError::DigestMismatch);
     }
     let vk = VerifyingKey::decode(public_key).map_err(SbomVerifyError::InvalidSignature)?;
@@ -750,6 +763,24 @@ using alloc: Alloc<'_>
     }
 }
 
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Percent-encode a PURL component (RFC 3986 unreserved bytes pass through verbatim;
+/// delimiters, whitespace, and control bytes are encoded as `%XX`).
+fn push_purl_component(out: &mut String, s: &str) using alloc: Alloc<'_> {
+    let mut encoded = [b'%', 0, 0];
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            encoded[1] = HEX_UPPER[usize::from(b >> 4)];
+            encoded[2] = HEX_UPPER[usize::from(b & 0x0f)];
+            let pct = core::str::from_utf8(&encoded).expect("ASCII percent-encoding is valid UTF-8");
+            out.push_str(pct);
+        }
+    }
+}
+
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 fn push_hex_lower(out: &mut String, bytes: &[u8]) using alloc: Alloc<'_> {
@@ -829,20 +860,14 @@ pub fn emit_cyclonedx_json(sbom: &VerifiedSbom) -> String using alloc: Alloc<'_>
         push_json_str(&mut out, pkg.name.as_str());
         out.push_str(",\"version\":");
         push_json_str(&mut out, pkg.version.as_str());
-        out.push_str(",\"purl\":\"pkg:cargo/");
-        // Escape package name/version inside purl string safely.
+        out.push_str(",\"purl\":");
         let mut purl_inner = LinearGuard::new(String::new(), |s| s.drop_with(cap));
-        purl_inner.push_str(pkg.name.as_str());
+        purl_inner.push_str("pkg:cargo/");
+        push_purl_component(&mut purl_inner, pkg.name.as_str());
         purl_inner.push('@');
-        purl_inner.push_str(pkg.version.as_str());
-        for ch in purl_inner.as_str().chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                c => out.push(c),
-            }
-        }
-        out.push_str("\",\"hashes\":[{\"alg\":\"BLAKE3\",\"content\":\"");
+        push_purl_component(&mut purl_inner, pkg.version.as_str());
+        push_json_str(&mut out, purl_inner.as_str());
+        out.push_str(",\"hashes\":[{\"alg\":\"BLAKE3\",\"content\":\"");
         push_hex_lower(&mut out, &pkg.source_digest);
         out.push_str("\"}],\"licenses\":[{\"license\":{\"id\":");
         push_json_str(&mut out, pkg.license.as_str());

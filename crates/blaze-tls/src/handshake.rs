@@ -29,6 +29,7 @@ use blaze_pqc::rsa::{RsaHash, rsa_verify_pss};
 use blaze_pqc::x25519::{x25519_checked, x25519_public_key};
 use blaze_pqc::zeroize_bytes;
 
+use crate::ZeroizeArray;
 use crate::error::{HandshakeError, TlsError};
 use crate::key_schedule::{
     Digest, KeySchedule, SecretBytes, TranscriptHash, compute_finished_verify_data,
@@ -210,7 +211,7 @@ pub struct ClientEntropy {
 impl ClientEntropy {
     /// Deterministically expand a 64-byte CSPRNG seed into domain-separated handshake entropy.
     #[must_use]
-    pub fn from_seed(seed: [u8; 64]) -> Self {
+    pub fn from_seed(mut seed: [u8; 64]) -> Self {
         let derive32 = |domain: &[u8]| -> [u8; 32] {
             let mut h = blaze_sha256::Sha256::new();
             h.update(b"blaze-tls-entropy-v1:");
@@ -218,21 +219,21 @@ impl ClientEntropy {
             h.update(&seed);
             h.finish()
         };
-        let hrr_a = derive32(b"hrr-a");
-        let hrr_b = derive32(b"hrr-b");
-        let mut hrr_seed = [0u8; 48];
-        hrr_seed[..32].copy_from_slice(&hrr_a);
-        hrr_seed[32..48].copy_from_slice(&hrr_b[..16]);
-
-        Self {
+        let hrr_a = ZeroizeArray(derive32(b"hrr-a"));
+        let hrr_b = ZeroizeArray(derive32(b"hrr-b"));
+        let mut entropy = Self {
             client_random: derive32(b"client-random"),
             legacy_session_id: derive32(b"legacy-session-id"),
             x25519_sk: derive32(b"x25519-sk"),
             hybrid_x25519_sk: derive32(b"hybrid-x25519-sk"),
             mlkem_d: derive32(b"mlkem-d"),
             mlkem_z: derive32(b"mlkem-z"),
-            hrr_seed,
-        }
+            hrr_seed: [0u8; 48],
+        };
+        zeroize_bytes(&mut seed);
+        entropy.hrr_seed[..32].copy_from_slice(&hrr_a.0);
+        entropy.hrr_seed[32..].copy_from_slice(&hrr_b.0[..16]);
+        entropy
     }
 
     pub(crate) fn quic_parts(&self) -> ([u8; 32], [u8; 32], [u8; 32], [u8; 32], [u8; 32]) {
@@ -337,7 +338,7 @@ impl EphemeralKeys {
         }
     }
 
-    fn wipe(&mut self) {
+    fn wipe_shares(&mut self) {
         if let Some(ref mut sk) = self.x25519_sk {
             zeroize_bytes(sk);
         }
@@ -355,6 +356,10 @@ impl EphemeralKeys {
             zeroize_bytes(sk);
         }
         self.p384_sk = None;
+    }
+
+    fn wipe(&mut self) {
+        self.wipe_shares();
         zeroize_bytes(&mut self.hrr_seed);
     }
 }
@@ -508,6 +513,56 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Track every extension, including unknown types, or reject the entire message.
+pub(crate) struct SeenExtensions {
+    types: [u16; 64],
+    len: usize,
+}
+
+impl SeenExtensions {
+    pub(crate) const fn new() -> Self {
+        Self { types: [0u16; 64], len: 0 }
+    }
+
+    pub(crate) fn contains(&self, ty: u16) -> bool {
+        self.types[..self.len].contains(&ty)
+    }
+
+    pub(crate) fn insert(&mut self, ty: u16, overflow: &'static str) -> Result<(), HandshakeError> {
+        if self.contains(ty) {
+            return Err(HandshakeError::UnexpectedExtension(ty));
+        }
+        if self.len >= self.types.len() {
+            return Err(HandshakeError::MalformedMessage(overflow));
+        }
+        self.types[self.len] = ty;
+        self.len += 1;
+        Ok(())
+    }
+}
+
+/// RFC 8446 §4.1.3 forbids either downgrade marker in a TLS 1.3 ServerHello.
+pub(crate) fn check_downgrade_sentinel(random: &[u8]) -> Result<(), HandshakeError> {
+    if random.len() != 32 {
+        return Err(HandshakeError::InvalidServerHello("invalid random length"));
+    }
+    let suffix = &random[24..32];
+    if suffix == b"DOWNGRD\x01" || suffix == b"DOWNGRD\x00" {
+        return Err(HandshakeError::InvalidServerHello("TLS downgrade sentinel"));
+    }
+    Ok(())
+}
+
+/// Validate an extension containing a single non-empty vector of u16 codepoints.
+fn validate_codepoints(data: &[u8], what: &'static str) -> Result<(), HandshakeError> {
+    let mut r = Reader::new(data);
+    let list = r.read_vec_u16(what)?;
+    if list.len() < 2 || list.len() % 2 != 0 {
+        return Err(HandshakeError::MalformedMessage(what));
+    }
+    r.expect_empty(what)
+}
+
 /// Internal phase of the TLS 1.3 client handshake.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Phase {
@@ -538,13 +593,13 @@ pub(crate) struct HandshakeMachine {
     client_random: [u8; 32],
     legacy_session_id: [u8; 32],
     ephemeral: EphemeralKeys,
+    initial_hybrid_share: Option<[u8; MLKEM768_EK_LEN + 32]>,
     transcript: TranscriptHash,
     hrr_received: bool,
     hrr_cipher_suite: Option<CipherSuite>,
+    hrr_selected_group: Option<NamedGroup>,
     ccs_sent: bool,
     cert_requested: bool,
-    cert_request_context: [u8; 64],
-    cert_request_context_len: usize,
     pub negotiated_suite: Option<CipherSuite>,
     pub negotiated_group: Option<NamedGroup>,
     negotiated_alpn_buf: [u8; MAX_ALPN_LEN],
@@ -557,7 +612,20 @@ pub(crate) struct HandshakeMachine {
     leaf_public_key: Option<OwnedPublicKey>,
 }
 
+impl Drop for HandshakeMachine {
+    fn drop(&mut self) {
+        self.wipe_initial_hybrid_share();
+    }
+}
+
 impl HandshakeMachine {
+    fn wipe_initial_hybrid_share(&mut self) {
+        if let Some(share) = self.initial_hybrid_share.as_mut() {
+            zeroize_bytes(share);
+        }
+        self.initial_hybrid_share = None;
+    }
+
     /// Create a fresh client handshake machine and serialize the initial `ClientHello` record
     /// into `wire_out`, returning `(machine, bytes_written)`.
     pub(crate) fn start(
@@ -617,13 +685,13 @@ impl HandshakeMachine {
             client_random: entropy.client_random,
             legacy_session_id: entropy.legacy_session_id,
             ephemeral,
+            initial_hybrid_share: hybrid_share_opt,
             transcript: TranscriptHash::new(),
             hrr_received: false,
             hrr_cipher_suite: None,
+            hrr_selected_group: None,
             ccs_sent: false,
             cert_requested: false,
-            cert_request_context: [0u8; 64],
-            cert_request_context_len: 0,
             negotiated_suite: None,
             negotiated_group: None,
             negotiated_alpn_buf: [0u8; MAX_ALPN_LEN],
@@ -638,7 +706,7 @@ impl HandshakeMachine {
 
         let mut ch_buf = [0u8; MAX_CLIENT_HELLO_LEN];
         let ch_len = machine.build_client_hello(
-            hybrid_share_opt.as_ref().map(|a| a.as_slice()),
+            machine.initial_hybrid_share.as_ref().map(|a| a.as_slice()),
             x25519_pk_opt.as_ref().map(|a| a.as_slice()),
             None,
             None,
@@ -946,6 +1014,11 @@ impl HandshakeMachine {
             return Err(HandshakeError::InvalidServerHello("legacy_version != 0x0303").into());
         }
         let server_random = r.read_exact(32, "ServerHello.random")?;
+        let is_hrr = server_random == HELLO_RETRY_REQUEST_RANDOM;
+        if !is_hrr {
+            self.wipe_initial_hybrid_share();
+            check_downgrade_sentinel(server_random)?;
+        }
         let session_id_echo = r.read_vec_u8("ServerHello.legacy_session_id_echo")?;
         if session_id_echo != self.legacy_session_id {
             return Err(HandshakeError::InvalidServerHello("session_id_echo mismatch").into());
@@ -964,7 +1037,6 @@ impl HandshakeMachine {
         let exts_bytes = r.read_vec_u16("ServerHello.extensions")?;
         r.expect_empty("ServerHello trailing bytes")?;
 
-        let is_hrr = server_random == HELLO_RETRY_REQUEST_RANDOM;
         let mut selected_version: Option<u16> = None;
         let mut key_share_ext: Option<&[u8]> = None;
         let mut cookie_ext: Option<&[u8]> = None;
@@ -1030,14 +1102,23 @@ impl HandshakeMachine {
 
         let group = NamedGroup::from_wire(group_code)
             .ok_or(HandshakeError::UnsupportedGroup(group_code))?;
+        if let Some(expected_group) = self.hrr_selected_group {
+            if group != expected_group {
+                return Err(HandshakeError::InvalidServerHello(
+                    "key_share group changed after HRR",
+                )
+                .into());
+            }
+        }
         if !self.is_group_allowed(group) {
             return Err(HandshakeError::PolicyViolation("server chose disallowed key group").into());
         }
 
         // Perform key agreement and immediately wipe all ephemeral secret keys.
-        let mut shared_buf = [0u8; 64];
-        let shared_len = self.complete_key_agreement(group, peer_share, &mut shared_buf)?;
+        let mut shared_buf = ZeroizeArray([0u8; 64]);
+        let agreement = self.complete_key_agreement(group, peer_share, &mut shared_buf.0);
         self.ephemeral.wipe();
+        let shared_len = agreement?;
 
         // Feed ServerHello into transcript and derive handshake keys.
         self.transcript.update(raw_msg);
@@ -1046,8 +1127,8 @@ impl HandshakeMachine {
 
         let mut ks = KeySchedule::new(alg);
         let (client_hs, server_hs) =
-            ks.derive_handshake_traffic_secrets(&shared_buf[..shared_len], &ch_to_sh);
-        zeroize_bytes(&mut shared_buf);
+            ks.derive_handshake_traffic_secrets(&shared_buf.0[..shared_len], &ch_to_sh);
+        drop(shared_buf);
 
         *send_cipher = Some(RecordCipher::from_traffic_secret(suite, &client_hs));
         *recv_cipher = Some(RecordCipher::from_traffic_secret(suite, &server_hs));
@@ -1089,7 +1170,7 @@ impl HandshakeMachine {
         self.transcript.update(raw_msg);
 
         // Determine key share for ClientHello2.
-        let mut share_buf = [0u8; MLKEM768_EK_LEN + 32];
+        let mut share_buf = [0u8; 97]; // Largest unoffered share is uncompressed P-384.
         let hrr_single_share: Option<(NamedGroup, usize)> = if let Some(ks) = key_share_ext {
             if ks.len() != 2 {
                 return Err(HandshakeError::InvalidHelloRetryRequest("bad key_share len").into());
@@ -1103,6 +1184,7 @@ impl HandshakeMachine {
                 );
             }
             let share_len = self.generate_hrr_key_share(group, &mut share_buf)?;
+            self.hrr_selected_group = Some(group);
             Some((group, share_len))
         } else {
             None
@@ -1119,8 +1201,14 @@ impl HandshakeMachine {
             )?
         } else {
             // Re-offer same shares if HRR only sent a cookie.
-            let x_pk = self.ephemeral.x25519_sk.map(x25519_public_key);
-            self.build_client_hello(None, x_pk.as_ref().map(|a| a.as_slice()), None, cookie_ext, &mut ch2_buf)?
+            let x_pk = self.ephemeral.x25519_sk.as_ref().map(|sk| x25519_public_key(*sk));
+            self.build_client_hello(
+                self.initial_hybrid_share.as_ref().map(|a| a.as_slice()),
+                x_pk.as_ref().map(|a| a.as_slice()),
+                None,
+                cookie_ext,
+                &mut ch2_buf,
+            )?
         };
         let ch2_msg = &ch2_buf[..ch2_len];
         self.transcript.update(ch2_msg);
@@ -1149,51 +1237,38 @@ impl HandshakeMachine {
     fn generate_hrr_key_share(
         &mut self,
         group: NamedGroup,
-        out: &mut [u8; MLKEM768_EK_LEN + 32],
+        out: &mut [u8; 97],
     ) -> Result<usize, HandshakeError> {
-        let seed = self.ephemeral.hrr_seed;
-        let derive32 = |tag: &[u8]| -> [u8; 32] {
+        self.ephemeral.wipe_shares();
+        let derive32 = |tag: &[u8]| {
             let mut h = blaze_sha256::Sha256::new();
             h.update(b"blaze-tls-hrr-v1:");
             h.update(tag);
-            h.update(&seed);
-            h.finish()
+            h.update(&self.ephemeral.hrr_seed);
+            ZeroizeArray(h.finish())
         };
         match group {
-            NamedGroup::X25519 => {
-                let sk = derive32(b"x25519");
-                let pk = x25519_public_key(sk);
-                self.ephemeral.x25519_sk = Some(sk);
-                out[..32].copy_from_slice(&pk);
-                Ok(32)
+            // Every policy advertising either of these groups also sent its share in CH1.
+            NamedGroup::X25519 | NamedGroup::X25519MlKem768 => {
+                Err(HandshakeError::InvalidServerHello("HRR requested an offered key share"))
             }
             NamedGroup::Secp256r1 => {
-                let sk = p256_scalar_from_random(derive32(b"p256"));
-                let pk = p256_public_key(&sk).map_err(|_| HandshakeError::InvalidKeyShare)?;
-                self.ephemeral.p256_sk = Some(sk);
+                let raw = derive32(b"p256");
+                let sk = ZeroizeArray(p256_scalar_from_random(raw.0));
+                let pk = p256_public_key(&sk.0).map_err(|_| HandshakeError::InvalidKeyShare)?;
+                self.ephemeral.p256_sk = Some(sk.0);
                 out[..65].copy_from_slice(&pk);
                 Ok(65)
             }
             NamedGroup::Secp384r1 => {
-                let mut raw = [0u8; 48];
-                raw[..32].copy_from_slice(&derive32(b"p384-a"));
-                raw[32..48].copy_from_slice(&derive32(b"p384-b")[..16]);
-                let sk = p384_scalar_from_random(raw);
-                let pk = p384_public_key(&sk).map_err(|_| HandshakeError::InvalidKeyShare)?;
-                self.ephemeral.p384_sk = Some(sk);
+                let mut raw = ZeroizeArray([0u8; 48]);
+                raw.0[..32].copy_from_slice(&derive32(b"p384-a").0);
+                raw.0[32..].copy_from_slice(&derive32(b"p384-b").0[..16]);
+                let sk = ZeroizeArray(p384_scalar_from_random(raw.0));
+                let pk = p384_public_key(&sk.0).map_err(|_| HandshakeError::InvalidKeyShare)?;
+                self.ephemeral.p384_sk = Some(sk.0);
                 out[..97].copy_from_slice(&pk);
                 Ok(97)
-            }
-            NamedGroup::X25519MlKem768 => {
-                let ml_kp = MlKem768KeyPair::generate(derive32(b"ml-d"), derive32(b"ml-z"));
-                let (ek, dk) = ml_kp.into_parts();
-                let x_sk = derive32(b"hyb-x");
-                let x_pk = x25519_public_key(x_sk);
-                out[..MLKEM768_EK_LEN].copy_from_slice(ek.as_bytes());
-                out[MLKEM768_EK_LEN..MLKEM768_EK_LEN + 32].copy_from_slice(&x_pk);
-                self.ephemeral.mlkem_dk = Some(dk);
-                self.ephemeral.hybrid_x25519_sk = Some(x_sk);
-                Ok(MLKEM768_EK_LEN + 32)
             }
         }
     }
@@ -1206,29 +1281,29 @@ impl HandshakeMachine {
     ) -> Result<usize, HandshakeError> {
         match group {
             NamedGroup::X25519 => {
-                let sk = self.ephemeral.x25519_sk.ok_or(HandshakeError::InvalidKeyShare)?;
+                let sk = self.ephemeral.x25519_sk.as_ref().ok_or(HandshakeError::InvalidKeyShare)?;
                 let peer_pk: [u8; 32] =
                     peer_share.try_into().map_err(|_| HandshakeError::InvalidKeyShare)?;
-                let mut ss =
-                    x25519_checked(sk, peer_pk).map_err(|_| HandshakeError::InvalidKeyShare)?;
-                out[..32].copy_from_slice(&ss);
-                zeroize_bytes(&mut ss);
+                let ss = ZeroizeArray(
+                    x25519_checked(*sk, peer_pk).map_err(|_| HandshakeError::InvalidKeyShare)?,
+                );
+                out[..32].copy_from_slice(&ss.0);
                 Ok(32)
             }
             NamedGroup::Secp256r1 => {
-                let sk = self.ephemeral.p256_sk.ok_or(HandshakeError::InvalidKeyShare)?;
-                let mut ss =
-                    p256_ecdh(&sk, peer_share).map_err(|_| HandshakeError::InvalidKeyShare)?;
-                out[..32].copy_from_slice(&ss);
-                zeroize_bytes(&mut ss);
+                let sk = self.ephemeral.p256_sk.as_ref().ok_or(HandshakeError::InvalidKeyShare)?;
+                let ss = ZeroizeArray(
+                    p256_ecdh(sk, peer_share).map_err(|_| HandshakeError::InvalidKeyShare)?,
+                );
+                out[..32].copy_from_slice(&ss.0);
                 Ok(32)
             }
             NamedGroup::Secp384r1 => {
-                let sk = self.ephemeral.p384_sk.ok_or(HandshakeError::InvalidKeyShare)?;
-                let mut ss =
-                    p384_ecdh(&sk, peer_share).map_err(|_| HandshakeError::InvalidKeyShare)?;
-                out[..48].copy_from_slice(&ss);
-                zeroize_bytes(&mut ss);
+                let sk = self.ephemeral.p384_sk.as_ref().ok_or(HandshakeError::InvalidKeyShare)?;
+                let ss = ZeroizeArray(
+                    p384_ecdh(sk, peer_share).map_err(|_| HandshakeError::InvalidKeyShare)?,
+                );
+                out[..48].copy_from_slice(&ss.0);
                 Ok(48)
             }
             NamedGroup::X25519MlKem768 => {
@@ -1236,8 +1311,11 @@ impl HandshakeMachine {
                     return Err(HandshakeError::InvalidKeyShare);
                 }
                 let dk = self.ephemeral.mlkem_dk.as_ref().ok_or(HandshakeError::InvalidKeyShare)?;
-                let x_sk =
-                    self.ephemeral.hybrid_x25519_sk.ok_or(HandshakeError::InvalidKeyShare)?;
+                let x_sk = self
+                    .ephemeral
+                    .hybrid_x25519_sk
+                    .as_ref()
+                    .ok_or(HandshakeError::InvalidKeyShare)?;
 
                 let (ct_slice, x_slice) = peer_share
                     .split_at_checked(MLKEM768_CT_LEN)
@@ -1248,13 +1326,13 @@ impl HandshakeMachine {
                     x_slice.try_into().map_err(|_| HandshakeError::InvalidKeyShare)?;
 
                 let ml_ss = dk.decapsulate(&ct);
-                let mut x_ss =
-                    x25519_checked(x_sk, peer_x).map_err(|_| HandshakeError::InvalidKeyShare)?;
+                let x_ss = ZeroizeArray(
+                    x25519_checked(*x_sk, peer_x).map_err(|_| HandshakeError::InvalidKeyShare)?,
+                );
 
                 // draft-ietf-tls-ecdhe-mlkem: shared_secret = mlkem768_ss (32) || x25519_ss (32)
                 out[..32].copy_from_slice(ml_ss.as_bytes());
-                out[32..64].copy_from_slice(&x_ss);
-                zeroize_bytes(&mut x_ss);
+                out[32..64].copy_from_slice(&x_ss.0);
                 Ok(64)
             }
         }
@@ -1272,6 +1350,7 @@ impl HandshakeMachine {
         let mut er = Reader::new(exts);
         let mut seen_sni = false;
         let mut seen_alpn = false;
+        let mut seen_groups = false;
 
         while !er.is_empty() {
             let ext_type = er.read_u16("EncryptedExtensions type")?;
@@ -1301,16 +1380,14 @@ impl HandshakeMachine {
                     self.negotiated_alpn_len = proto.len();
                 }
                 EXT_SUPPORTED_GROUPS => {
-                    // Server may send supported_groups in EncryptedExtensions (RFC 8446 §4.2.7).
+                    if seen_groups {
+                        return Err(HandshakeError::UnexpectedExtension(ext_type).into());
+                    }
+                    validate_codepoints(ext_data, "supported_groups")?;
+                    seen_groups = true;
                 }
-                EXT_KEY_SHARE | EXT_SUPPORTED_VERSIONS | EXT_SIGNATURE_ALGORITHMS | EXT_COOKIE => {
-                    return Err(HandshakeError::UnexpectedExtension(ext_type).into());
-                }
-                _ => {
-                    // Ignore unknown non-negotiated extensions only if we didn't forbid them;
-                    // RFC 8446 §4.2 forbids unsolicited extensions, but servers may echo
-                    // extensions like record_size_limit only if offered.
-                    return Err(HandshakeError::UnexpectedExtension(ext_type).into());
+                other => {
+                    return Err(HandshakeError::UnexpectedExtension(other).into());
                 }
             }
         }
@@ -1327,15 +1404,27 @@ impl HandshakeMachine {
     ) -> Result<HandshakeStep, TlsError> {
         let mut r = Reader::new(body);
         let ctx = r.read_vec_u8("CertificateRequest.context")?;
-        if ctx.len() > self.cert_request_context.len() {
-            return Err(HandshakeError::MalformedMessage("CertificateRequest context too long").into());
+        if !ctx.is_empty() {
+            return Err(HandshakeError::MalformedMessage("non-empty CertificateRequest context").into());
         }
-        let _exts = r.read_vec_u16("CertificateRequest.extensions")?;
+        let exts = r.read_vec_u16("CertificateRequest.extensions")?;
         r.expect_empty("CertificateRequest trailing")?;
 
+        let mut er = Reader::new(exts);
+        let mut seen = SeenExtensions::new();
+        while !er.is_empty() {
+            let ty = er.read_u16("CertificateRequest extension type")?;
+            let data = er.read_vec_u16("CertificateRequest extension data")?;
+            seen.insert(ty, "too many CertificateRequest extensions")?;
+            if ty == EXT_SIGNATURE_ALGORITHMS {
+                validate_codepoints(data, "signature_algorithms")?;
+            }
+        }
+        if !seen.contains(EXT_SIGNATURE_ALGORITHMS) {
+            return Err(HandshakeError::MissingExtension(EXT_SIGNATURE_ALGORITHMS).into());
+        }
+
         self.cert_requested = true;
-        self.cert_request_context[..ctx.len()].copy_from_slice(ctx);
-        self.cert_request_context_len = ctx.len();
         self.transcript.update(raw_msg);
         self.phase = Phase::ExpectCertificate;
         Ok(HandshakeStep { key_change_boundary: false, emit_len: 0 })
@@ -1481,18 +1570,8 @@ impl HandshakeMachine {
         // If server sent CertificateRequest, emit an empty Client Certificate message first
         // (RFC 8446 §4.4.2) and include it in the transcript before Client Finished.
         if self.cert_requested {
-            let mut empty_cert = [0u8; 72];
-            let mut cw = Writer::new(&mut empty_cert);
-            cw.push_u8(HT_CERTIFICATE)?;
-            let body_at = cw.pos;
-            cw.push_u24(0)?;
-            let ctx_len = u8::try_from(self.cert_request_context_len)
-                .map_err(|_| HandshakeError::BufferTooSmall)?;
-            cw.push_u8(ctx_len)?;
-            cw.push_slice(&self.cert_request_context[..self.cert_request_context_len])?;
-            cw.push_u24(0)?; // empty certificate_list
-            cw.patch_u24(body_at)?;
-            let msg = cw.written();
+            // Four-byte body: empty request context and empty certificate_list.
+            let msg = &[HT_CERTIFICATE, 0, 0, 4, 0, 0, 0, 0];
             self.transcript.update(msg);
             let rec = hs_send.seal_record(
                 ContentType::Handshake,
@@ -1654,6 +1733,23 @@ pub fn verify_certificate_verify_sig(
         (OwnedPublicKey::Rsa { der, len }, SignatureScheme::RsaPssRsaeSha512) => {
             rsa_verify_pss(&der[..*len], RsaHash::Sha512, msg, signature)
         }
-        _ => false,
+        (
+            OwnedPublicKey::EcdsaP256(_) | OwnedPublicKey::EcdsaP384(_) | OwnedPublicKey::Rsa { .. },
+            SignatureScheme::Ed25519,
+        )
+        | (
+            OwnedPublicKey::Ed25519(_) | OwnedPublicKey::EcdsaP384(_) | OwnedPublicKey::Rsa { .. },
+            SignatureScheme::EcdsaSecp256r1Sha256,
+        )
+        | (
+            OwnedPublicKey::Ed25519(_) | OwnedPublicKey::EcdsaP256(_) | OwnedPublicKey::Rsa { .. },
+            SignatureScheme::EcdsaSecp384r1Sha384,
+        )
+        | (
+            OwnedPublicKey::Ed25519(_) | OwnedPublicKey::EcdsaP256(_) | OwnedPublicKey::EcdsaP384(_),
+            SignatureScheme::RsaPssRsaeSha256
+            | SignatureScheme::RsaPssRsaeSha384
+            | SignatureScheme::RsaPssRsaeSha512,
+        ) => false,
     }
 }

@@ -224,6 +224,12 @@ impl<'a> DerCursor<'a> {
         if unused > 7 || (bits.is_empty() && unused != 0) {
             return Err(X509Error::InvalidBitString);
         }
+        if unused > 0 {
+            let mask = (1u8 << unused) - 1;
+            if bits[bits.len() - 1] & mask != 0 {
+                return Err(X509Error::InvalidBitString);
+            }
+        }
         Ok((unused, bits))
     }
 
@@ -287,44 +293,32 @@ pub enum ServerName {
     IpAddress(IpAddr),
 }
 
+fn valid_dns_labels(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+}
+
 impl ServerName {
     /// Parse and validate a host string (DNS name or IPv4/IPv6 literal without brackets).
     pub fn try_from_str(host: &str) -> Result<Self, TlsError> {
-        if host.is_empty() {
-            return Err(TlsError::InvalidServerName);
-        }
-        // Accept literal IPv4 / IPv6 addresses.
-        if let Ok(ip) = host.parse::<IpAddr>() {
+        // Only DNS names may carry a trailing root dot.
+        let trimmed = host.strip_suffix('.').unwrap_or(host);
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
+            if trimmed.len() != host.len() {
+                return Err(TlsError::InvalidServerName);
+            }
             return Ok(Self::IpAddress(ip));
         }
-
-        // Strip at most one trailing DNS root dot.
-        let trimmed = host.strip_suffix('.').unwrap_or(host);
-        if trimmed.is_empty() || trimmed.len() > 253 {
+        if !valid_dns_labels(trimmed) {
             return Err(TlsError::InvalidServerName);
         }
 
         let mut bytes = [0u8; 255];
-        let mut label_len = 0usize;
-        let mut prev_dot = true;
-        for (i, &b) in trimmed.as_bytes().iter().enumerate() {
-            if b == b'.' {
-                if prev_dot || label_len > 63 {
-                    return Err(TlsError::InvalidServerName);
-                }
-                bytes[i] = b'.';
-                label_len = 0;
-                prev_dot = true;
-            } else if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' {
-                bytes[i] = b.to_ascii_lowercase();
-                label_len += 1;
-                prev_dot = false;
-            } else {
-                return Err(TlsError::InvalidServerName);
-            }
-        }
-        if prev_dot || label_len > 63 {
-            return Err(TlsError::InvalidServerName);
+        for (i, b) in trimmed.bytes().enumerate() {
+            bytes[i] = b.to_ascii_lowercase();
         }
         let len = u8::try_from(trimmed.len()).map_err(|_| TlsError::InvalidServerName)?;
         Ok(Self::DnsName { bytes, len })
@@ -869,9 +863,12 @@ fn parse_basic_constraints(bytes: &[u8]) -> Result<BasicConstraints, X509Error> 
 
 fn parse_key_usage(bytes: &[u8]) -> Result<KeyUsage, X509Error> {
     let mut outer = DerCursor::new(bytes);
-    let (_unused, bits) = outer.read_bit_string_raw()?;
+    let (unused, bits) = outer.read_bit_string_raw()?;
     outer.expect_empty()?;
-    let first = bits.first().copied().unwrap_or(0);
+    let mut first = *bits.first().ok_or(X509Error::InvalidBitString)?;
+    if bits.len() == 1 {
+        first &= u8::MAX << unused;
+    }
     // ASN.1 BIT STRING bit 0 is MSB (0x80) = digitalSignature; bit 5 (0x04) = keyCertSign.
     let digital_signature = (first & 0x80) != 0;
     let key_cert_sign = (first & 0x04) != 0;
@@ -967,10 +964,13 @@ pub fn parse_certificate(der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
         let (mut ext_list, _) = ew.read_sequence()?;
         ew.expect_empty()?;
 
-        let mut seen_oids: [&[u8]; 32] = [&[]; 32];
+        let mut seen_oids: [&[u8]; 64] = [&[]; 64];
         let mut seen_count = 0usize;
 
         while !ext_list.is_empty() {
+            if seen_count >= seen_oids.len() {
+                return Err(X509Error::InvalidExtension("too many extensions"));
+            }
             let (mut ext, _) = ext_list.read_sequence()?;
             let oid = ext.read_oid()?;
 
@@ -980,10 +980,8 @@ pub fn parse_certificate(der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
                     return Err(X509Error::DuplicateExtension);
                 }
             }
-            if seen_count < seen_oids.len() {
-                seen_oids[seen_count] = oid;
-                seen_count += 1;
-            }
+            seen_oids[seen_count] = oid;
+            seen_count += 1;
 
             let critical = if ext.peek_tag() == Some(TAG_BOOLEAN) {
                 ext.read_bool()?
@@ -1041,37 +1039,25 @@ pub fn parse_certificate(der: &[u8]) -> Result<ParsedCert<'_>, X509Error> {
 /// two remaining labels (`*.com` refused) and matches exactly one non-empty label.
 #[must_use]
 pub fn dns_pattern_matches(pattern_raw: &[u8], target: &str) -> bool {
-    let Ok(pattern_str) = core::str::from_utf8(pattern_raw) else {
+    let Ok(pattern) = core::str::from_utf8(pattern_raw) else {
         return false;
     };
-    // Strip at most one trailing dot from SAN DNS entry if present.
-    let pattern = pattern_str.strip_suffix('.').unwrap_or(pattern_str);
-    if pattern.is_empty() || pattern.len() > 253 {
+    if pattern.len() > 253 || !valid_dns_labels(target) {
         return false;
     }
 
     if let Some(suffix) = pattern.strip_prefix("*.") {
         // Must have at least two labels after `*.` (e.g. `example.com`, never `*.com`).
-        if !suffix.contains('.') || suffix.contains('*') {
-            return false;
-        }
-        // Validate suffix labels have no empty labels or control chars.
-        if suffix.starts_with('.') || suffix.ends_with('.') || suffix.contains("..") {
+        if !suffix.contains('.') || !valid_dns_labels(suffix) {
             return false;
         }
         // Target must have `<leftmost-label>.<suffix>` with exactly one leftmost label.
-        let Some((left, rest)) = target.split_once('.') else {
+        let Some((_, rest)) = target.split_once('.') else {
             return false;
         };
-        if left.is_empty() || left.contains('.') {
-            return false;
-        }
         rest.eq_ignore_ascii_case(suffix)
     } else {
-        if pattern.contains('*') {
-            return false;
-        }
-        pattern.eq_ignore_ascii_case(target)
+        valid_dns_labels(pattern) && pattern.eq_ignore_ascii_case(target)
     }
 }
 
@@ -1104,7 +1090,7 @@ pub fn check_san_matches(san_raw: Option<&[u8]>, server_name: &ServerName) -> Re
                     return Ok(());
                 }
             }
-            _ => {}
+            (_, ServerName::DnsName { .. } | ServerName::IpAddress(_)) => {}
         }
     }
     Err(X509Error::HostnameMismatch)
@@ -1150,7 +1136,21 @@ pub fn verify_cert_signature(
         (PublicKey::Rsa(pk), CertSignatureAlgorithm::RsaPss(hash)) => {
             rsa_verify_pss(pk, hash, cert.tbs_der, cert.sig_value)
         }
-        _ => return Err(X509Error::BadSignature),
+        (
+            PublicKey::EcdsaP256(_) | PublicKey::EcdsaP384(_) | PublicKey::Rsa(_),
+            CertSignatureAlgorithm::Ed25519,
+        )
+        | (
+            PublicKey::Ed25519(_) | PublicKey::Rsa(_),
+            CertSignatureAlgorithm::EcdsaSha256 | CertSignatureAlgorithm::EcdsaSha384,
+        )
+        | (
+            PublicKey::Ed25519(_) | PublicKey::EcdsaP256(_) | PublicKey::EcdsaP384(_),
+            CertSignatureAlgorithm::RsaPkcs1Sha256
+            | CertSignatureAlgorithm::RsaPkcs1Sha384
+            | CertSignatureAlgorithm::RsaPkcs1Sha512
+            | CertSignatureAlgorithm::RsaPss(_),
+        ) => return Err(X509Error::BadSignature),
     };
     if ok { Ok(()) } else { Err(X509Error::BadSignature) }
 }
@@ -1172,6 +1172,7 @@ fn verify_path_recursive(
     depth: usize,
     roots: &dyn RootStore,
     now_unix_secs: u64,
+    sig_budget: &mut usize,
 ) -> Result<(), X509Error> {
     if depth >= MAX_CHAIN_DEPTH {
         return Err(X509Error::ChainTooDeep);
@@ -1192,6 +1193,10 @@ fn verify_path_recursive(
             last_err = Some(e);
             continue;
         }
+        if *sig_budget == 0 {
+            return Err(X509Error::ChainTooDeep);
+        }
+        *sig_budget -= 1;
         match verify_cert_signature(anchor.public_key, current) {
             Ok(()) => return Ok(()),
             Err(e) => last_err = Some(e),
@@ -1231,10 +1236,18 @@ fn verify_path_recursive(
                 continue;
             }
         }
+        if inter.eku_present && !inter.eku_server_auth {
+            last_err = Some(X509Error::InvalidExtendedKeyUsage);
+            continue;
+        }
         if let Err(e) = check_validity(inter.not_before, inter.not_after, now_unix_secs) {
             last_err = Some(e);
             continue;
         }
+        if *sig_budget == 0 {
+            return Err(X509Error::ChainTooDeep);
+        }
+        *sig_budget -= 1;
         if let Err(e) = verify_cert_signature(inter.public_key, current) {
             last_err = Some(e);
             continue;
@@ -1246,8 +1259,10 @@ fn verify_path_recursive(
             depth + 1,
             roots,
             now_unix_secs,
+            sig_budget,
         ) {
             Ok(()) => return Ok(()),
+            Err(X509Error::ChainTooDeep) if *sig_budget == 0 => return Err(X509Error::ChainTooDeep),
             Err(e) => last_err = Some(e),
         }
     }
@@ -1271,6 +1286,9 @@ pub fn verify_server_chain(
     }
 
     let leaf = parse_certificate(leaf_der)?;
+    if let Some(BasicConstraints { is_ca: true, .. }) = leaf.basic_constraints {
+        return Err(X509Error::InvalidCaConstraints);
+    }
     check_validity(leaf.not_before, leaf.not_after, now_unix_secs)?;
     check_san_matches(leaf.san_raw, server_name)?;
 
@@ -1303,6 +1321,16 @@ pub fn verify_server_chain(
         }
     }
 
-    verify_path_recursive(&leaf, &inter_buf[..inter_count], 0, 0, roots, now_unix_secs)?;
+    // All candidate paths share the same bound on signature verification work.
+    let mut sig_budget = 32;
+    verify_path_recursive(
+        &leaf,
+        &inter_buf[..inter_count],
+        0,
+        0,
+        roots,
+        now_unix_secs,
+        &mut sig_budget,
+    )?;
     OwnedPublicKey::from_borrowed(leaf.public_key)
 }

@@ -5,6 +5,39 @@ use std::{string::{String, ToString}, vec, vec::Vec};
 
 use super::*;
 
+#[test]
+fn hmac_clears_chaining_words_and_buffered_bytes() {
+    assert!(core::mem::needs_drop::<HmacSha1>());
+    let mut mac = HmacSha1::new(&[0xa5; 65]);
+    mac.update(b"partial");
+    for hash in [&mut mac.inner, &mut mac.outer] {
+        hash.clear();
+        assert_eq!(hash.state, [0; 5]);
+        assert_eq!(hash.pending, [0; BLOCK_LEN]);
+        assert_eq!((hash.pending_len, hash.len), (0, 0));
+    }
+}
+
+#[test]
+fn last_representable_byte_and_empty_update() {
+    let mut hash = Sha1::new();
+    hash.len = u64::MAX / 8 - 1;
+    hash.pending_len = 62;
+    hash.update(&[1]);
+    assert_eq!(hash.len, u64::MAX / 8);
+    let digest = hash.finish();
+    assert_eq!(hash.update(&[]).finish(), digest);
+}
+
+#[test]
+#[should_panic(expected = "SHA-1 message too long")]
+fn update_rejects_unrepresentable_bit_length() {
+    let mut hash = Sha1::new();
+    hash.len = u64::MAX / 8 - 1;
+    hash.pending_len = 62;
+    hash.update(&[1, 2]);
+}
+
 /// The reference: the copy bstd's `ws` and blaze-launch-rt's viewer each carried, the 80-word
 /// schedule over one padded buffer, written as FIPS 180-4 section 6.1.2 states it.
 fn reference(bytes: &[u8]) -> [u8; DIGEST_LEN] {

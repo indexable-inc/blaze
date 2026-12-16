@@ -486,6 +486,16 @@ impl ChunkState {
         BLOCK_LEN * usize::from(self.blocks_compressed) + usize::from(self.block_len)
     }
 
+    // Construction bounds the starting counter. Each update checks the entire
+    // feed before even the short append path can advance this position.
+    fn byte_position(&self) -> u64 {
+        self.counter * CHUNK_LEN.widen_to::<u64>() + self.len().widen_to::<u64>()
+    }
+
+    fn check_feed(&self, bytes: usize) {
+        assert!(bytes.widen_to::<u64>() <= u64::MAX - self.byte_position(), "BLAKE3 input too long");
+    }
+
     fn start_flag(&self) -> u32 {
         if self.blocks_compressed == 0 { CHUNK_START } else { 0 }
     }
@@ -634,11 +644,12 @@ impl Hasher {
 
     /// Bytes fed so far.
     pub fn count(&self) -> u64 {
-        self.chunk.counter * CHUNK_LEN.widen_to::<u64>() + self.chunk.len().widen_to::<u64>()
+        self.chunk.byte_position()
     }
 
-    /// Feeds `input`.
+    /// Feeds `input`. Panics before mutation if the byte count would exceed u64::MAX.
     pub fn update(&mut self, mut input: &[u8]) -> &mut Hasher {
+        self.chunk.check_feed(input.len());
         // A few bytes that fit the held block: one bounds check and a copy.
         if self.chunk.append(input) {
             return self;
@@ -818,6 +829,7 @@ impl SubtreeHasher {
     }
 
     fn with_engine(engine: Engine, key: [u32; 8], flags: u32, start_chunk: u64) -> SubtreeHasher {
+        assert!(start_chunk <= u64::MAX / CHUNK_LEN.widen_to::<u64>(), "BLAKE3 start chunk out of range");
         SubtreeHasher {
             start_chunk,
             chunk: ChunkState::new(&key, start_chunk, flags),
@@ -829,8 +841,9 @@ impl SubtreeHasher {
         }
     }
 
-    /// Feeds `input` into this subtree.
+    /// Feeds `input`. Panics before mutation if the absolute byte position would exceed u64::MAX.
     pub fn update(&mut self, mut input: &[u8]) -> &mut SubtreeHasher {
+        self.chunk.check_feed(input.len());
         if self.chunk.append(input) {
             return self;
         }
@@ -849,15 +862,15 @@ impl SubtreeHasher {
                 return self;
             }
             let global_counter = self.chunk.counter;
-            let local_counter = global_counter.wrapping_sub(self.start_chunk);
+            let local_counter = global_counter - self.start_chunk;
             let cv = self.chunk.output(e).chaining_value();
             self.push_cv(cv, local_counter);
-            self.chunk = ChunkState::new(&self.key, global_counter.wrapping_add(1), self.flags);
+            self.chunk = ChunkState::new(&self.key, global_counter + 1, self.flags);
         }
         while input.len() > CHUNK_LEN {
             let global_counter = self.chunk.counter;
-            let local_counter = global_counter.wrapping_sub(self.start_chunk);
-            let so_far = local_counter.wrapping_mul(CHUNK_LEN.widen_to::<u64>());
+            let local_counter = global_counter - self.start_chunk;
+            let so_far = local_counter * CHUNK_LEN.widen_to::<u64>();
             let mut subtree = tree::largest_power_of_two_at_most(input.len());
             while subtree > CHUNK_LEN && (subtree - 1).widen_to::<u64>() & so_far != 0 {
                 subtree /= 2;
@@ -868,7 +881,7 @@ impl SubtreeHasher {
                     break;
                 };
                 self.push_cv(tree::chunk_cv(e, &self.key, self.flags, chunk, global_counter), local_counter);
-                self.chunk = ChunkState::new(&self.key, global_counter.wrapping_add(1), self.flags);
+                self.chunk = ChunkState::new(&self.key, global_counter + 1, self.flags);
                 input = rest;
             } else {
                 let Some(head) = input.get(..subtree) else {
@@ -879,8 +892,8 @@ impl SubtreeHasher {
                 };
                 let [left, right] = tree::subtree_to_parent(e, &self.key, self.flags, head, global_counter);
                 self.push_cv(left, local_counter);
-                self.push_cv(right, local_counter.wrapping_add(chunks / 2));
-                self.chunk = ChunkState::new(&self.key, global_counter.wrapping_add(chunks), self.flags);
+                self.push_cv(right, local_counter + chunks / 2);
+                self.chunk = ChunkState::new(&self.key, global_counter + chunks, self.flags);
                 input = rest;
             }
         }
@@ -917,7 +930,7 @@ impl SubtreeHasher {
             return self.chunk.output(e);
         }
         let (mut output, left) = if self.chunk.len() > 0 {
-            let local_counter = self.chunk.counter.wrapping_sub(self.start_chunk);
+            let local_counter = self.chunk.counter - self.start_chunk;
             let keep = local_counter.count_ones();
             let mut top = self.stack_len;
             let mut merged = self.stack.get(depth.saturating_sub(1)).copied().unwrap_or(self.key);
@@ -1041,9 +1054,48 @@ pub struct OutputReader {
     position: u64,
 }
 
+// Best effort for storage still owned at drop. black_box discourages dead-store
+// removal, but cannot guarantee erasure of compiler copies or temporaries.
+fn clear_state(key: &mut [u32; 8], chunk: &mut ChunkState, stack: &mut [[u32; 8]]) {
+    key.fill(0);
+    chunk.cv.fill(0);
+    chunk.block.fill(0);
+    stack.fill([0; 8]);
+    core::hint::black_box((key, chunk, stack));
+}
+
+impl Drop for Hasher {
+    fn drop(&mut self) {
+        if self.chunk.flags & (KEYED_HASH | DERIVE_KEY_MATERIAL | DERIVE_KEY_CONTEXT) != 0 {
+            let stack: &mut [[u32; 8]] = match &mut self.stack {
+                CvStack::Empty => &mut [],
+                CvStack::Active { cvs, .. } => cvs,
+            };
+            clear_state(&mut self.key, &mut self.chunk, stack);
+        }
+    }
+}
+
+impl Drop for SubtreeHasher {
+    fn drop(&mut self) {
+        // The raw constructor accepts caller-supplied key words even with flags zero.
+        clear_state(&mut self.key, &mut self.chunk, &mut self.stack);
+    }
+}
+
+impl Drop for OutputReader {
+    fn drop(&mut self) {
+        self.root.input_cv.fill(0);
+        self.root.block.fill(0);
+        core::hint::black_box(&self.root);
+    }
+}
+
 impl OutputReader {
     /// Fills `out` with the output from the position on, and moves the position past them.
+    /// Panics before writing if the new position would exceed u64::MAX.
     pub fn fill(&mut self, mut out: &mut [u8]) {
+        assert!(out.len().widen_to::<u64>() <= u64::MAX - self.position, "BLAKE3 output too long");
         while !out.is_empty() {
             let block = self.root.root_block(self.position / BLOCK_LEN.widen_to::<u64>());
             // A remainder of `BLOCK_LEN` (64): it fits a `usize`.
@@ -1309,6 +1361,54 @@ mod tests {
         BLOCK_LEN, CHUNK_LEN, Hasher, SubtreeHasher, compress, compress_in_place, context_key, first_8,
         finalize_subtrees, finalize_subtrees_from_context_key, finalize_subtrees_keyed, lanes,
     };
+
+    #[test]
+    #[should_panic(expected = "BLAKE3 input too long")]
+    fn last_chunk_cannot_append_past_the_byte_limit() {
+        let mut h = Hasher::new();
+        h.chunk.counter = u64::MAX / CHUNK_LEN as u64;
+        h.update(&[0; CHUNK_LEN - 1]);
+        assert_eq!(h.count(), u64::MAX);
+        h.update(&[1]);
+    }
+
+    #[test]
+    #[should_panic(expected = "BLAKE3 start chunk out of range")]
+    fn subtree_requires_a_representable_byte_offset() {
+        let _ = SubtreeHasher::new_subtree(u64::MAX / CHUNK_LEN as u64 + 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "BLAKE3 input too long")]
+    fn subtree_limit_includes_start_offset() {
+        let mut h = SubtreeHasher::new_subtree(u64::MAX / CHUNK_LEN as u64);
+        h.update(&[0; CHUNK_LEN]);
+    }
+
+    #[test]
+    #[should_panic(expected = "BLAKE3 output too long")]
+    fn xof_position_cannot_wrap() {
+        let mut reader = Hasher::new().finalize_xof();
+        reader.set_position(u64::MAX - 1);
+        reader.fill(&mut [0]);
+        assert_eq!(reader.position(), u64::MAX);
+        reader.fill(&mut [0]);
+    }
+
+    #[test]
+    fn clearing_includes_inactive_stack_slots_and_buffered_bytes() {
+        let mut h = SubtreeHasher::new_keyed(&[42; 32], 0);
+        h.update(&[17; CHUNK_LEN + 1]);
+        h.stack[super::MAX_DEPTH] = [9; 8];
+        super::clear_state(&mut h.key, &mut h.chunk, &mut h.stack);
+        assert_eq!(h.key, [0; 8]);
+        assert_eq!(h.chunk.cv, [0; 8]);
+        assert_eq!(h.chunk.block, [0; BLOCK_LEN]);
+        assert!(h.stack.iter().all(|cv| *cv == [0; 8]));
+        assert!(core::mem::needs_drop::<Hasher>());
+        assert!(core::mem::needs_drop::<SubtreeHasher>());
+        assert!(core::mem::needs_drop::<super::OutputReader>());
+    }
 
     #[test]
     fn stack_stays_empty_through_the_first_chunk() {

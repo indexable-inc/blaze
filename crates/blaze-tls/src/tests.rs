@@ -49,6 +49,157 @@ fn decode_hex<const N: usize>(hex: &[u8]) -> [u8; N] {
     out
 }
 
+#[test]
+fn server_names_and_sans_require_valid_dns_labels() {
+    for host in ["127.0.0.1.", "::1."] {
+        assert_eq!(ServerName::try_from_str(host), Err(TlsError::InvalidServerName));
+    }
+    let name = ServerName::try_from_str("A_B-1.Example.Org.").unwrap();
+    let target = name.as_dns_str().unwrap();
+    assert!(dns_pattern_matches(b"A_B-1.example.org", target));
+    assert!(!dns_pattern_matches(b"a_b-1.example.org.", target));
+    assert!(!dns_pattern_matches(b"*.example.org.", target));
+    for bad in [
+        "a\0.example.org",
+        "a\n.example.org",
+        "a b.example.org",
+        "a/.example.org",
+        "é.example.org",
+        ".example.org",
+        "a..example.org",
+    ] {
+        assert!(!dns_pattern_matches(bad.as_bytes(), bad));
+        assert!(!dns_pattern_matches(b"*.example.org", bad));
+    }
+}
+
+#[test]
+fn certificate_key_usage_checks_der_padding_and_extension_capacity() {
+    use crate::x509::{KeyUsage, parse_certificate};
+
+    let signer = TestSigner::ed25519(1);
+    let cert = |extra_extensions: &[u8]| {
+        build_cert_der(
+            &signer,
+            &signer,
+            &CertOpts {
+                serial: 1,
+                subject_cn: "test",
+                issuer_cn: "test",
+                not_before: 1_700_000_000,
+                not_after: 1_800_000_000,
+                is_ca: None,
+                dns_sans: &[],
+                ip_sans: &[],
+                server_auth_eku: false,
+                extra_extensions,
+            },
+        )
+    };
+    let usage = |bits: &[u8]| {
+        let mut ext = Vec::from([0x06, 0x03, 0x55, 0x1d, 0x0f]); // KeyUsage
+        ext.extend_from_slice(&der_tlv(0x04, &der_tlv(0x03, bits)));
+        parse_certificate(&cert(&der_seq(&ext))).map(|parsed| parsed.key_usage)
+    };
+    assert_eq!(usage(&[0]), Err(X509Error::InvalidBitString));
+    assert_eq!(usage(&[7, 0x84]), Err(X509Error::InvalidBitString));
+    assert_eq!(usage(&[7, 0x80, 0x81]), Err(X509Error::InvalidBitString));
+    assert_eq!(
+        usage(&[7, 0x80]),
+        Ok(Some(KeyUsage { digital_signature: true, key_cert_sign: false }))
+    );
+    assert_eq!(
+        usage(&[7, 0x84, 0x80]),
+        Ok(Some(KeyUsage { digital_signature: true, key_cert_sign: true }))
+    );
+
+    let mut extensions = Vec::new();
+    for id in 0u8..64 {
+        extensions.extend_from_slice(&der_seq(&[0x06, 0x02, 0x2a, id, 0x04, 0]));
+    }
+    assert!(parse_certificate(&cert(&extensions)).is_ok());
+    extensions.extend_from_slice(&der_seq(&[0x06, 0x02, 0x2a, 64, 0x04, 0]));
+    assert_eq!(
+        parse_certificate(&cert(&extensions)).unwrap_err(),
+        X509Error::InvalidExtension("too many extensions")
+    );
+}
+
+#[test]
+fn chain_rejects_ca_leaf_and_client_auth_only_intermediate() {
+    use crate::x509::verify_server_chain;
+
+    let (roots, chain, _) =
+        make_three_cert_chain(true, &["test.org"], &[], 1_700_000_000, 1_800_000_000, true);
+    let name = ServerName::try_from_str("test.org").unwrap();
+    let now = 1_750_000_000;
+    let mut opts = CertOpts {
+        serial: 2,
+        subject_cn: "Blaze Test Intermediate CA",
+        issuer_cn: "Blaze Test Root CA",
+        not_before: 1_700_000_000,
+        not_after: 1_800_000_000,
+        is_ca: Some((true, None)),
+        dns_sans: &["test.org"],
+        ip_sans: &[],
+        server_auth_eku: false,
+        extra_extensions: &[],
+    };
+    let root = TestSigner::ed25519(1);
+    let inter = TestSigner::ed25519(2);
+    let ca = build_cert_der(&inter, &root, &opts);
+    assert_eq!(
+        verify_server_chain(&ca, &[], &roots, &name, now).unwrap_err(),
+        X509Error::InvalidCaConstraints
+    );
+    assert!(verify_server_chain(&chain[0], &[&ca], &roots, &name, now).is_ok());
+
+    // ExtendedKeyUsage containing only id-kp-clientAuth.
+    opts.extra_extensions = &[
+        0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b,
+        0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02,
+    ];
+    let restricted = build_cert_der(&inter, &root, &opts);
+    assert_eq!(
+        verify_server_chain(&chain[0], &[&restricted], &roots, &name, now).unwrap_err(),
+        X509Error::InvalidExtendedKeyUsage
+    );
+}
+
+#[test]
+fn chain_signature_budget_is_shared_by_intermediates_and_roots() {
+    use crate::x509::{PublicKey, RootStore, TrustAnchor, verify_server_chain};
+
+    struct Candidates<'a> {
+        root: TrustAnchor<'a>,
+        count: usize,
+    }
+    impl RootStore for Candidates<'_> {
+        fn anchor_count(&self) -> usize {
+            self.count
+        }
+
+        fn anchor(&self, index: usize) -> Option<TrustAnchor<'_>> {
+            let mut candidate = self.root;
+            if index + 1 < self.count {
+                candidate.public_key = PublicKey::Rsa(&[]);
+            }
+            Some(candidate)
+        }
+    }
+
+    let (roots, chain, _) =
+        make_three_cert_chain(true, &["test.org"], &[], 1_700_000_000, 1_800_000_000, true);
+    let name = ServerName::try_from_str("test.org").unwrap();
+    let verify = |count| {
+        let candidates = Candidates { root: roots.anchor(0).unwrap(), count };
+        verify_server_chain(&chain[0], &[&chain[1]], &candidates, &name, 1_750_000_000)
+    };
+    // The leaf consumes one check. Only the final root has the correct key type.
+    assert!(verify(31).is_ok());
+    assert_eq!(verify(32).unwrap_err(), X509Error::ChainTooDeep);
+}
+
 // ---------------------------------------------------------------------------
 // 1. Official RFC 8448 §3 Key Schedule & Finished Vectors
 // ---------------------------------------------------------------------------
@@ -330,6 +481,7 @@ struct CertOpts<'a> {
     dns_sans: &'a [&'a str],
     ip_sans: &'a [&'a [u8]],
     server_auth_eku: bool,
+    extra_extensions: &'a [u8],
 }
 
 fn build_cert_der(subject_key: &TestSigner, issuer_key: &TestSigner, opts: &CertOpts<'_>) -> Vec<u8> {
@@ -378,6 +530,7 @@ fn build_cert_der(subject_key: &TestSigner, issuer_key: &TestSigner, opts: &Cert
         exts.extend_from_slice(&der_seq(&ext));
     }
 
+    exts.extend_from_slice(opts.extra_extensions);
     let mut tbs_inner = Vec::new();
     tbs_inner.extend_from_slice(&[0xa0, 0x03, 0x02, 0x01, 0x02]); // v3
     tbs_inner.extend_from_slice(&der_uint(opts.serial));
@@ -902,6 +1055,7 @@ fn make_three_cert_chain(
             dns_sans: &[],
             ip_sans: &[],
             server_auth_eku: false,
+            extra_extensions: &[],
         },
     );
     let inter_der = build_cert_der(
@@ -917,6 +1071,7 @@ fn make_three_cert_chain(
             dns_sans: &[],
             ip_sans: &[],
             server_auth_eku: false,
+            extra_extensions: &[],
         },
     );
     let leaf_der = build_cert_der(
@@ -932,6 +1087,7 @@ fn make_three_cert_chain(
             dns_sans,
             ip_sans,
             server_auth_eku: true,
+            extra_extensions: &[],
         },
     );
 
@@ -1108,6 +1264,191 @@ fn e2e_hello_retry_request_secp256r1_with_cookie_and_ip_san() {
 // ---------------------------------------------------------------------------
 // 3. Negative Security Tests (Fail-Closed Guarantees)
 // ---------------------------------------------------------------------------
+
+/// Single-certificate test server. Trust its self-signed leaf explicitly in client tests.
+pub(crate) fn test_server_config() -> crate::TlsServerConfig {
+    let signer = TestSigner::ed25519(3);
+    let cert = build_cert_der(
+        &signer,
+        &signer,
+        &CertOpts {
+            serial: 1,
+            subject_cn: "example.com",
+            issuer_cn: "example.com",
+            not_before: 1_700_000_000,
+            not_after: 1_800_000_000,
+            is_ca: Some((false, None)),
+            dns_sans: &["example.com"],
+            ip_sans: &[],
+            server_auth_eku: true,
+            extra_extensions: &[],
+        },
+    );
+    let mut key = der_uint(0);
+    key.extend_from_slice(signer.alg_id_der());
+    key.extend_from_slice(&der_tlv(0x04, &der_tlv(0x04, &[3; 32])));
+    crate::TlsServerConfig::new(&cert, &der_seq(&key)).unwrap()
+}
+
+mod record_tests {
+    use super::*;
+    use crate::{ServerEntropy, TlsServerConfig, TlsServerConnection};
+
+    #[test]
+    #[should_panic(expected = "HKDF-Expand-Label bounds exceeded")]
+    fn oversized_hkdf_label_cannot_produce_a_secret() {
+        // The "tls13 " prefix brings the label to 256 bytes.
+        drop(derive_secret(HashAlgorithm::Sha256, &[1; 32], &[2; 250], &[]));
+    }
+
+    #[test]
+    #[should_panic(expected = "HKDF-Expand-Label bounds exceeded")]
+    fn oversized_ticket_nonce_cannot_produce_a_resumption_psk() {
+        let secret = SecretBytes::from_slice(&[1; 48]);
+        drop(crate::derive_resumption_psk(HashAlgorithm::Sha384, &secret, &[2; 256]));
+    }
+
+    #[test]
+    fn authenticated_invalid_inner_plaintext_wipes_entire_payload() {
+        use blaze_pqc::aes_gcm::Aes128Gcm;
+
+        let key = [1; 16];
+        let iv = [2; 12];
+        let header = [23, 3, 3, 0, 19];
+        for (inner, expected) in [
+            ([0, 0, 0], RecordError::EmptyInnerPlaintext),
+            ([42, 99, 0], RecordError::InvalidInnerContentType(99)),
+            ([42, 43, 23], RecordError::OversizedPlaintext { len: 2, max: 1 }),
+        ] {
+            let mut payload = [0; 19];
+            payload[..3].copy_from_slice(&inner);
+            let tag = Aes128Gcm::new(key).seal_in_place(iv, &header, &mut payload[..3]);
+            payload[3..].copy_from_slice(&tag);
+            let mut cipher = RecordCipher::from_raw(CipherSuite::TlsAes128GcmSha256, &key, iv);
+            assert_eq!(cipher.open_record(header, &mut payload, 1), Err(expected));
+            assert_eq!(payload, [0; 19]);
+        }
+    }
+
+    fn client() -> TlsClientConnection {
+        TlsClientConnection::new(
+            &TlsClientConfig::with_policy(TlsPolicy::ClassicalOnly),
+            ServerName::try_from_str("example.com").unwrap(),
+            ClientEntropy::from_seed([4; 64]),
+            1_750_000_000,
+        )
+        .unwrap()
+    }
+
+    fn server(config: &TlsServerConfig) -> TlsServerConnection {
+        TlsServerConnection::new(config, ServerEntropy::from_seed([5; 64]))
+    }
+
+    fn connect(
+        client: &mut TlsClientConnection,
+        server: &mut TlsServerConnection,
+        config: &TlsServerConfig,
+    ) {
+        let mut roots = RootCertStore::empty();
+        roots.add_der(config.cert_der()).unwrap();
+        server.read_tls(&drain_client(client)).unwrap();
+        server.process_new_packets().unwrap();
+        feed_client(client, &roots, server.pending_write_bytes()).unwrap();
+        let sent = server.pending_write_bytes().len();
+        server.consume_write_bytes(sent);
+        // Client Finished includes the compatibility CCS in the permitted window.
+        server.read_tls(&drain_client(client)).unwrap();
+        server.process_new_packets().unwrap();
+        assert!(client.is_connected() && server.is_connected());
+    }
+
+    fn interrupted(ct: ContentType) -> TlsError {
+        HandshakeError::UnexpectedMessage {
+            expected: "handshake continuation",
+            got: ct.to_u8(),
+        }
+        .into()
+    }
+
+    #[test]
+    fn neither_endpoint_accepts_plaintext_interrupting_a_handshake() {
+        let config = test_server_config();
+        let roots = RootCertStore::empty();
+        for (ct, payload) in [
+            (ContentType::Alert, &[1, 0][..]),
+            (ContentType::ChangeCipherSpec, &[1][..]),
+        ] {
+            let mut client = client();
+            let mut server = server(&config);
+            let mut wire = vec_record(ContentType::Handshake, LEGACY_VERSION_TLS12, &[1]);
+            wire.extend_from_slice(&vec_record(ct, LEGACY_VERSION_TLS12, payload));
+            client.read_tls(&wire).unwrap();
+            server.read_tls(&wire).unwrap();
+            assert_eq!(client.process_new_packets(&roots), Err(interrupted(ct)));
+            assert_eq!(server.process_new_packets(), Err(interrupted(ct)));
+        }
+    }
+
+    #[test]
+    fn neither_endpoint_accepts_encrypted_interruptions_during_key_update() {
+        let config = test_server_config();
+        for ct in [ContentType::ApplicationData, ContentType::Alert] {
+            let mut client = client();
+            let mut server = server(&config);
+            connect(&mut client, &mut server, &config);
+            let suite = client.negotiated_cipher_suite().unwrap();
+            let wire = |secret: &SecretBytes| {
+                let mut cipher = RecordCipher::from_traffic_secret(suite, secret);
+                let mut buf = [0; 64];
+                let n = cipher.seal_record(ContentType::Handshake, &[24], 64, &mut buf).unwrap();
+                let m = cipher.seal_record(ct, &[1, 0], 64, &mut buf[n..]).unwrap();
+                buf[..n + m].to_vec()
+            };
+            server.read_tls(&wire(client.hs.client_app_secret.as_ref().unwrap())).unwrap();
+            let to_client = wire(client.hs.server_app_secret.as_ref().unwrap());
+            client.read_tls(&to_client).unwrap();
+            assert_eq!(client.process_new_packets(&RootCertStore::empty()), Err(interrupted(ct)));
+            assert_eq!(server.process_new_packets(), Err(interrupted(ct)));
+        }
+    }
+
+    #[test]
+    fn server_rejects_ccs_before_client_hello_and_after_finished() {
+        let config = test_server_config();
+        for connected in [false, true] {
+            let mut server = server(&config);
+            if connected {
+                connect(&mut client(), &mut server, &config);
+            }
+            server.read_tls(&MIDDLEBOX_CCS_RECORD).unwrap();
+            assert_eq!(
+                server.process_new_packets(),
+                Err(TlsError::Record(RecordError::InvalidChangeCipherSpec))
+            );
+        }
+    }
+
+    #[test]
+    fn close_notify_stops_writes_and_subsequent_record_processing() {
+        let config = test_server_config();
+        let mut client = client();
+        let mut server = server(&config);
+        connect(&mut client, &mut server, &config);
+        client.send_close_notify().unwrap();
+        server.send_close_notify().unwrap();
+        assert_eq!(client.write_plaintext(b"late"), Err(TlsError::ConnectionClosed));
+        assert_eq!(server.write_plaintext(b"late"), Err(TlsError::ConnectionClosed));
+        client.read_tls(server.pending_write_bytes()).unwrap();
+        server.read_tls(client.pending_write_bytes()).unwrap();
+        // A malformed trailing record must stay uninterpreted even on the next poll.
+        client.read_tls(&[0; 5]).unwrap();
+        server.read_tls(&[0; 5]).unwrap();
+        for _ in 0..2 {
+            assert!(client.process_new_packets(&RootCertStore::empty()).unwrap().peer_has_closed());
+            assert!(server.process_new_packets().unwrap().peer_has_closed());
+        }
+    }
+}
 
 #[test]
 fn rejects_expired_and_not_yet_valid_certificates() {
@@ -1331,6 +1672,159 @@ fn rejects_tampered_aead_ciphertext_tag() {
     assert_eq!(err, TlsError::Record(RecordError::DecryptionFailed));
 }
 
+mod client_hello {
+    use super::{
+        ContentType, HandshakeError, LEGACY_VERSION_TLS12, NamedGroup, SignatureScheme, TlsError,
+        TlsPolicy, Vec, test_server_config, vec_record, wrap_hs,
+    };
+    use crate::handshake::{
+        EXT_EARLY_DATA, EXT_KEY_SHARE, EXT_PRE_SHARED_KEY, EXT_PSK_KEY_EXCHANGE_MODES,
+        EXT_SIGNATURE_ALGORITHMS, EXT_SUPPORTED_VERSIONS, HT_CLIENT_HELLO,
+    };
+    use crate::server::{ParsedClientHello, parse_client_hello};
+    use crate::{AlpnList, ServerEntropy, TlsServerConnection};
+
+    const X25519: u16 = NamedGroup::X25519.wire_code();
+
+    fn push_vector(out: &mut Vec<u8>, data: &[u8]) {
+        out.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(data);
+    }
+
+    fn hello(groups: &[u16], extra: &[(u16, &[u8])]) -> Vec<u8> {
+        let mut body = LEGACY_VERSION_TLS12.to_be_bytes().to_vec();
+        body.extend_from_slice(&[0; 32]);
+        // Empty session ID, TLS_AES_128_GCM_SHA256, null compression.
+        body.extend_from_slice(&[0, 0, 2, 0x13, 1, 1, 0]);
+        let mut shares = Vec::new();
+        for group in groups {
+            shares.extend_from_slice(&group.to_be_bytes());
+            push_vector(&mut shares, &[9; 32]);
+        }
+        let mut key_share = Vec::new();
+        push_vector(&mut key_share, &shares);
+        let mut exts = EXT_SUPPORTED_VERSIONS.to_be_bytes().to_vec();
+        push_vector(&mut exts, &[2, 3, 4]);
+        exts.extend_from_slice(&EXT_KEY_SHARE.to_be_bytes());
+        push_vector(&mut exts, &key_share);
+        for &(code, data) in extra {
+            exts.extend_from_slice(&code.to_be_bytes());
+            push_vector(&mut exts, data);
+        }
+        push_vector(&mut body, &exts);
+        wrap_hs(HT_CLIENT_HELLO, &body)
+    }
+
+    fn parse(raw: &[u8]) -> Result<ParsedClientHello<'_>, TlsError> {
+        parse_client_hello(raw, TlsPolicy::ClassicalOnly, &AlpnList::empty())
+    }
+
+    fn rejects(raw: &[u8], expected: HandshakeError) {
+        assert_eq!(parse(raw).err(), Some(TlsError::Handshake(expected)));
+    }
+
+    #[test]
+    fn checks_version_duplicate_groups_and_extension_capacity() {
+        let mut raw = hello(&[X25519], &[]);
+        assert!(parse(&raw).is_ok());
+        raw[5] = 1;
+        rejects(&raw, HandshakeError::UnsupportedVersion(0x0301));
+        for groups in [&[X25519, X25519][..], &[0xfefe, X25519, 0xfefe][..]] {
+            rejects(
+                &hello(groups, &[]),
+                HandshakeError::MalformedMessage("duplicate key_share group"),
+            );
+        }
+
+        // supported_versions and key_share occupy the first two slots.
+        let mut extra = Vec::new();
+        for code in 0xff00u16..0xff3e {
+            extra.push((code, &[][..]));
+        }
+        assert!(parse(&hello(&[X25519], &extra)).is_ok());
+        extra.push((0xff3e, &[]));
+        rejects(
+            &hello(&[X25519], &extra),
+            HandshakeError::MalformedMessage("too many ClientHello extensions"),
+        );
+    }
+
+    #[test]
+    fn checks_psk_extension_dependencies() {
+        rejects(
+            &hello(&[X25519], &[(EXT_PSK_KEY_EXCHANGE_MODES, &[0])]),
+            HandshakeError::MalformedMessage("empty psk_key_exchange_modes"),
+        );
+        rejects(
+            &hello(&[X25519], &[(EXT_EARLY_DATA, &[])]),
+            HandshakeError::MissingExtension(EXT_PRE_SHARED_KEY),
+        );
+        // One identity with a four-byte age, followed by one 32-byte binder.
+        let mut psk = std::vec![0, 7, 0, 1, 42, 0, 0, 0, 0, 0, 33, 32];
+        psk.extend_from_slice(&[0; 32]);
+        rejects(
+            &hello(&[X25519], &[(EXT_PRE_SHARED_KEY, &psk)]),
+            HandshakeError::MissingExtension(EXT_PSK_KEY_EXCHANGE_MODES),
+        );
+        let raw = hello(
+            &[X25519],
+            &[
+                (EXT_PSK_KEY_EXCHANGE_MODES, &[1, 1]),
+                (EXT_EARLY_DATA, &[]),
+                (EXT_PRE_SHARED_KEY, &psk),
+            ],
+        );
+        assert_eq!(parse(&raw).unwrap().psk_identity, Some(&[42u8][..]));
+    }
+
+    #[test]
+    fn tracks_each_signature_scheme_after_sixteen_unknown_entries() {
+        let schemes = [
+            SignatureScheme::EcdsaSecp256r1Sha256,
+            SignatureScheme::EcdsaSecp384r1Sha384,
+            SignatureScheme::RsaPssRsaeSha256,
+            SignatureScheme::RsaPssRsaeSha384,
+            SignatureScheme::RsaPssRsaeSha512,
+            SignatureScheme::Ed25519,
+        ];
+        for offered in schemes {
+            let mut list = std::vec![0, 34];
+            for code in 0xff00u16..0xff10 {
+                list.extend_from_slice(&code.to_be_bytes());
+            }
+            list.extend_from_slice(&offered.wire_code().to_be_bytes());
+            let raw = hello(&[X25519], &[(EXT_SIGNATURE_ALGORITHMS, &list)]);
+            let parsed = parse(&raw).unwrap();
+            assert!(parsed.has_signature_algorithms);
+            for candidate in schemes {
+                assert_eq!(parsed.offered_signature_scheme(candidate), candidate == offered);
+            }
+        }
+    }
+
+    #[test]
+    fn certificate_server_requires_signature_algorithms() {
+        let raw = hello(&[X25519], &[]);
+        let parsed = parse(&raw).unwrap();
+        assert!(!parsed.has_signature_algorithms);
+        assert!(!parsed.offered_signature_scheme(SignatureScheme::Ed25519));
+        let unknown = hello(&[X25519], &[(EXT_SIGNATURE_ALGORITHMS, &[0, 2, 0xfe, 0xfe])]);
+        let config = test_server_config();
+        for (msg, expected) in [
+            (&raw, HandshakeError::MissingExtension(EXT_SIGNATURE_ALGORITHMS)),
+            (
+                &unknown,
+                HandshakeError::UnsupportedSignatureScheme(SignatureScheme::Ed25519.wire_code()),
+            ),
+        ] {
+            let mut server = TlsServerConnection::new(&config, ServerEntropy::from_seed([9; 64]));
+            let wire = vec_record(ContentType::Handshake, LEGACY_VERSION_TLS12, msg);
+            assert_eq!(server.read_tls(&wire).unwrap(), wire.len());
+            assert_eq!(server.process_new_packets().unwrap_err(), TlsError::Handshake(expected));
+        }
+    }
+}
+
 #[test]
 fn rejects_oversized_record_and_policy_violation() {
     let now = 1_750_000_000u64;
@@ -1379,4 +1873,177 @@ fn rejects_oversized_record_and_policy_violation() {
         matches!(err2, TlsError::Handshake(HandshakeError::PolicyViolation(_))),
         "expected PolicyViolation, got {err2:?}"
     );
+}
+
+mod handshake_validation {
+    use super::*;
+    use crate::handshake::{
+        AlpnList, EXT_KEY_SHARE, EXT_SIGNATURE_ALGORITHMS, HT_CERTIFICATE_REQUEST,
+        HT_ENCRYPTED_EXTENSIONS, HandshakeMachine, Phase, Reader, verify_certificate_verify_sig,
+    };
+
+    fn start(policy: TlsPolicy) -> (HandshakeMachine, Vec<u8>) {
+        let mut wire = [0u8; 2560];
+        let (machine, n) = HandshakeMachine::start(
+            policy,
+            ServerName::try_from_str("retry.example").unwrap(),
+            AlpnList::empty(),
+            ClientEntropy::from_seed([0x41; 64]),
+            1_750_000_000,
+            &mut wire,
+        )
+        .unwrap();
+        (machine, wire[..n].to_vec())
+    }
+
+    fn receive(machine: &mut HandshakeMachine, msg: &[u8]) -> Result<Vec<u8>, TlsError> {
+        let mut wire = [0u8; 2560];
+        let step = machine.handle_message(
+            msg,
+            &crate::RootStoreVerifier(&RootCertStore::empty()),
+            &mut None,
+            &mut None,
+            crate::MAX_PLAINTEXT_LEN,
+            &mut wire,
+        )?;
+        Ok(wire[..step.emit_len].to_vec())
+    }
+
+    fn client_fields(record: &[u8]) -> (&[u8], &[u8]) {
+        let mut r = Reader::new(&record[RECORD_HEADER_LEN + 4..]);
+        r.read_exact(34, "version and random").unwrap();
+        let session = r.read_vec_u8("session id").unwrap();
+        r.read_vec_u16("suites").unwrap();
+        r.read_vec_u8("compression").unwrap();
+        let mut exts = Reader::new(r.read_vec_u16("extensions").unwrap());
+        while !exts.is_empty() {
+            let kind = exts.read_u16("type").unwrap();
+            let body = exts.read_vec_u16("body").unwrap();
+            if kind == EXT_KEY_SHARE {
+                return (session, body);
+            }
+        }
+        panic!("missing key_share");
+    }
+
+    fn retry(session: &[u8], group: Option<NamedGroup>) -> Vec<u8> {
+        let mut exts = std::vec![0, 43, 0, 2, 3, 4, 0, 44, 0, 3, 0, 1, 0xaa];
+        if let Some(g) = group {
+            exts.extend_from_slice(&[0, 51, 0, 2]);
+            exts.extend_from_slice(&g.wire_code().to_be_bytes());
+        }
+        build_server_hello_msg(
+            &HELLO_RETRY_REQUEST_RANDOM,
+            session,
+            CipherSuite::TlsAes256GcmSha384,
+            &exts,
+        )
+    }
+
+    #[test]
+    fn cookie_only_retry_preserves_all_offered_shares_byte_for_byte() {
+        for policy in [
+            TlsPolicy::ClassicalOnly,
+            TlsPolicy::HybridPostQuantumPreferred,
+            TlsPolicy::PostQuantumRequired,
+        ] {
+            let (mut machine, first) = start(policy);
+            let (session, shares) = client_fields(&first);
+            let second = receive(&mut machine, &retry(session, None)).unwrap();
+            let ch2 = second.strip_prefix(MIDDLEBOX_CCS_RECORD.as_slice()).unwrap();
+            assert_eq!(client_fields(ch2), (session, shares));
+        }
+    }
+
+    #[test]
+    fn retry_cannot_request_an_offered_group_even_with_a_cookie() {
+        for (policy, group) in [
+            (TlsPolicy::ClassicalOnly, NamedGroup::X25519),
+            (TlsPolicy::HybridPostQuantumPreferred, NamedGroup::X25519),
+            (TlsPolicy::HybridPostQuantumPreferred, NamedGroup::X25519MlKem768),
+            (TlsPolicy::PostQuantumRequired, NamedGroup::X25519MlKem768),
+        ] {
+            let (mut machine, first) = start(policy);
+            let msg = retry(client_fields(&first).0, Some(group));
+            assert!(matches!(
+                receive(&mut machine, &msg),
+                Err(TlsError::Handshake(HandshakeError::InvalidServerHello(_)))
+            ));
+        }
+    }
+
+    #[test]
+    fn retry_binds_server_hello_to_the_new_group() {
+        let (mut machine, first) = start(TlsPolicy::HybridPostQuantumPreferred);
+        let (session, _) = client_fields(&first);
+        let second = receive(&mut machine, &retry(session, Some(NamedGroup::Secp256r1))).unwrap();
+        let ch2 = second.strip_prefix(MIDDLEBOX_CCS_RECORD.as_slice()).unwrap();
+        let mut shares = Reader::new(client_fields(ch2).1);
+        let mut list = Reader::new(shares.read_vec_u16("shares").unwrap());
+        assert_eq!(list.read_u16("group").unwrap(), NamedGroup::Secp256r1.wire_code());
+        assert_eq!(list.read_vec_u16("point").unwrap().len(), 65);
+        assert!(list.is_empty());
+
+        let mut exts = std::vec![0, 43, 0, 2, 3, 4, 0, 51, 0, 36, 0, 29, 0, 32];
+        exts.extend_from_slice(&x25519_public_key([0x58; 32]));
+        let sh = build_server_hello_msg(&[7; 32], session, CipherSuite::TlsAes256GcmSha384, &exts);
+        assert_eq!(
+            receive(&mut machine, &sh),
+            Err(HandshakeError::InvalidServerHello("key_share group changed after HRR").into())
+        );
+    }
+
+    #[test]
+    fn encrypted_extensions_requires_one_well_formed_supported_groups_list_if_present() {
+        let valid = [0, 8, 0, 10, 0, 4, 0, 2, 0, 29];
+        for body in [
+            &[0, 6, 0, 10, 0, 2, 0, 0][..],             // empty
+            &[0, 9, 0, 10, 0, 5, 0, 3, 0, 29, 0],       // odd
+            &[0, 8, 0, 10, 0, 4, 0, 4, 0, 29],          // truncated
+            &[0, 16, 0, 10, 0, 4, 0, 2, 0, 29, 0, 10, 0, 4, 0, 2, 0, 29],
+            &valid,
+        ] {
+            let (mut machine, _) = start(TlsPolicy::ClassicalOnly);
+            machine.phase = Phase::ExpectEncryptedExtensions;
+            let result = receive(&mut machine, &wrap_hs(HT_ENCRYPTED_EXTENSIONS, body));
+            assert_eq!(result.is_ok(), body == valid, "{body:?}: {result:?}");
+        }
+    }
+
+    #[test]
+    fn initial_certificate_request_requires_empty_context_and_unique_extensions() {
+        let request = |body: &[u8]| {
+            let (mut machine, _) = start(TlsPolicy::ClassicalOnly);
+            machine.phase = Phase::ExpectCertificateOrRequest;
+            receive(&mut machine, &wrap_hs(HT_CERTIFICATE_REQUEST, body))
+        };
+        let sig = [0, 13, 0, 4, 0, 2, 8, 7];
+        assert!(request(&[&[0, 0, 8][..], &sig].concat()).is_ok());
+        assert!(request(&[&[1, 9, 0, 8][..], &sig].concat()).is_err());
+        assert_eq!(
+            request(&[0, 0, 0]),
+            Err(HandshakeError::MissingExtension(EXT_SIGNATURE_ALGORITHMS).into())
+        );
+        assert_eq!(
+            request(&[&[0, 0, 16][..], &sig, &sig].concat()),
+            Err(HandshakeError::UnexpectedExtension(EXT_SIGNATURE_ALGORITHMS).into())
+        );
+        let repeated = [0xfa, 0xfa, 0, 0, 0xfa, 0xfa, 0, 0];
+        assert_eq!(
+            request(&[&[0, 0, 16][..], &sig, &repeated].concat()),
+            Err(HandshakeError::UnexpectedExtension(0xfafa).into())
+        );
+        assert!(request(&[0, 0, 4, 0, 13, 0, 4]).is_err());
+        assert!(request(&[0, 0, 7, 0, 13, 0, 3, 0, 1, 8]).is_err());
+    }
+
+    #[test]
+    fn certificate_verify_rejects_a_mismatched_key_scheme() {
+        assert!(!verify_certificate_verify_sig(
+            &crate::OwnedPublicKey::Ed25519([7; 32]),
+            SignatureScheme::EcdsaSecp256r1Sha256,
+            &HashAlgorithm::Sha256.empty_hash(),
+            &[0; 64],
+        ));
+    }
 }

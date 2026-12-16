@@ -1002,9 +1002,7 @@ fn hqc128_decaps(
     zeroize_bytes(&mut k_ok);
     zeroize_bytes(&mut k_rej);
 
-    let ss = SharedSecret::from_bytes(out);
-    zeroize_bytes(&mut out);
-    ss
+    SharedSecret::take_from(&mut out)
 }
 
 fn validate_poly_top_byte(last_byte: u8) -> bool {
@@ -1064,9 +1062,8 @@ impl Hqc128PublicKey {
         write_slice(&mut ct_bytes, VEC_N_SIZE_BYTES, &v_bytes);
         write_slice(&mut ct_bytes, 2 * VEC_N_SIZE_BYTES, &salt);
 
-        let ss = SharedSecret::from_bytes(key_bytes);
         zeroize_bytes(&mut m);
-        zeroize_bytes(&mut key_bytes);
+        let ss = SharedSecret::take_from(&mut key_bytes);
         (Hqc128Ciphertext { bytes: ct_bytes }, ss)
     }
 }
@@ -1181,10 +1178,10 @@ impl Hqc128KeyPair {
         write_slice(&mut pk_bytes, 0, &pk_seed);
         write_slice(&mut pk_bytes, SEED_SIZE, &s_bytes);
 
-        let mut sk_bytes = [0u8; HQC128_SK_LEN];
-        write_slice(&mut sk_bytes, 0, &sk_seed);
-        write_slice(&mut sk_bytes, SEED_SIZE, &sigma);
-        write_slice(&mut sk_bytes, SEED_SIZE + SIGMA_SIZE, &pk_bytes);
+        let mut sk = Hqc128SecretKey { bytes: [0u8; HQC128_SK_LEN] };
+        write_slice(&mut sk.bytes, 0, &sk_seed);
+        write_slice(&mut sk.bytes, SEED_SIZE, &sigma);
+        write_slice(&mut sk.bytes, SEED_SIZE + SIGMA_SIZE, &pk_bytes);
 
         zeroize_bytes(&mut sk_seed);
         zeroize_bytes(&mut sigma);
@@ -1194,7 +1191,7 @@ impl Hqc128KeyPair {
 
         Self {
             pk: Hqc128PublicKey { bytes: pk_bytes },
-            sk: Hqc128SecretKey { bytes: sk_bytes },
+            sk,
         }
     }
 

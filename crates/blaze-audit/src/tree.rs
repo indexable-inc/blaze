@@ -23,7 +23,7 @@
 
 use alloc::{borrow::ToOwned, string::String, string::ToString, vec::Vec};
 use alloc::alloc::Global;
-use core::fmt;
+use core::{cmp::Ordering, fmt};
 
 use blaze_fetch::tree::{Entry, listing};
 use blaze_fetch::{Algo, Blake3, Digest};
@@ -86,26 +86,90 @@ pub fn skipped(path: &str) -> bool {
     MARKERS.contains(&path) || path.split('/').any(|part| part.eq_ignore_ascii_case(".git"))
 }
 
-/// Whether the symlink at `path` pointing at `target` leaves the tree: an absolute target, a
-/// Windows drive or a backslash, or more `..` than the directories `path` is under.
+/// Count the original link as the first hop, including when it points directly to a file.
+const MAX_SYMLINK_HOPS: usize = 40;
+
+/// Whether a single symlink leaves the tree or visits a name excluded from its digest.
 pub fn escapes(path: &str, target: &str) -> bool {
-    if target.starts_with('/') || target.contains('\\') || target.contains(':') {
+    resolves_outside(path, target, &[])
+}
+
+fn link_order(a: &str, b: &str) -> Ordering {
+    a.bytes().map(|c| c.to_ascii_lowercase()).cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+}
+
+fn bad_target(target: &str) -> bool {
+    target.is_empty()
+        || target.starts_with('/')
+        || target.contains('\\')
+        || target.contains(':')
+        || target.contains('\0')
+}
+
+/// Expand a link before consuming the suffix that follows it, especially a subsequent
+/// `..`. The listing guarantees no link can occur in the original link's parent path.
+fn resolves_outside(path: &str, target: &str, links: &[(&str, &str)]) -> bool {
+    if path.starts_with('/') || bad_target(target) {
         return true;
     }
-    let mut depth = path.matches('/').count() as i64;
-    for part in target.split('/') {
-        match part {
-            "" | "." => {}
-            ".." => {
-                depth -= 1;
-                if depth < 0 {
+    let mut resolved = String::new();
+    let mut offsets = Vec::new_in(Global);
+    let mut parents = path.split('/').filter(|s| !s.is_empty() && *s != ".").peekable();
+    while let Some(part) = parents.next() {
+        if part == ".." || excluded_component(part, resolved.is_empty()) {
+            return true;
+        }
+        if parents.peek().is_some() {
+            offsets.push(resolved.len());
+            if !resolved.is_empty() {
+                resolved.push('/');
+            }
+            resolved.push_str(part);
+        }
+    }
+
+    let mut hops = 1;
+    let mut pending = Vec::new_in(Global);
+    pending.push(target.split('/'));
+    while let Some(parts) = pending.last_mut() {
+        match parts.next() {
+            None => {
+                pending.pop();
+            }
+            Some("" | ".") => {}
+            Some("..") => {
+                let Some(offset) = offsets.pop() else { return true };
+                resolved.truncate(offset);
+            }
+            Some(name) => {
+                if excluded_component(name, resolved.is_empty()) {
                     return true;
                 }
+                let offset = resolved.len();
+                if offset != 0 {
+                    resolved.push('/');
+                }
+                resolved.push_str(name);
+                match links.binary_search_by(|(key, _)| link_order(key, &resolved)) {
+                    Ok(index) => {
+                        if hops == MAX_SYMLINK_HOPS {
+                            return true;
+                        }
+                        hops += 1;
+                        resolved.truncate(offset);
+                        pending.push(links[index].1.split('/'));
+                    }
+                    Err(_) => offsets.push(offset),
+                }
             }
-            _ => depth += 1,
         }
     }
     false
+}
+
+fn excluded_component(name: &str, root: bool) -> bool {
+    name.eq_ignore_ascii_case(".git")
+        || (root && MARKERS.iter().any(|marker| name.eq_ignore_ascii_case(marker)))
 }
 
 /// The digest in `algo` of the tree of `files`, in any order: see the module's text for what
@@ -116,16 +180,21 @@ pub fn digest(files: &[TreeFile<'_>], algo: Algo) -> Result<Digest, TreeRefused>
     }
     let mut bytes = 0u64;
     let mut entries: Vec<Entry, Global> = Vec::with_capacity_in(files.len(), Global);
+    let mut links = Vec::new_in(Global);
     for file in files.iter().filter(|it| !skipped(it.path)) {
         bytes = bytes.saturating_add(file.bytes.len() as u64);
         if bytes > MOST_BYTES {
             return Err(TreeRefused::TooBig { bytes });
         }
         if file.kind == Kind::Link {
-            let target = String::from_utf8_lossy(file.bytes);
-            if escapes(file.path, &target) {
-                return Err(TreeRefused::Escapes { path: file.path.to_owned(), target: target.into_owned() });
+            let target = core::str::from_utf8(file.bytes).map_err(|why| TreeRefused::Escapes {
+                path: file.path.to_owned(),
+                target: why.to_string(),
+            })?;
+            if bad_target(target) {
+                return Err(TreeRefused::Escapes { path: file.path.to_owned(), target: target.to_owned() });
             }
+            links.push((file.path, target));
         }
         entries.push(Entry {
             path: file.path.to_owned(),
@@ -135,5 +204,11 @@ pub fn digest(files: &[TreeFile<'_>], algo: Algo) -> Result<Digest, TreeRefused>
         });
     }
     let listed = listing(&mut entries).map_err(|it| TreeRefused::Listing(it.to_string()))?;
+    links.sort_unstable_by(|a, b| link_order(a.0, b.0));
+    for &(path, target) in &links {
+        if resolves_outside(path, target, &links) {
+            return Err(TreeRefused::Escapes { path: path.to_owned(), target: target.to_owned() });
+        }
+    }
     Ok(Digest::of(algo, &listed))
 }
