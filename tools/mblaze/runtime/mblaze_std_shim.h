@@ -402,6 +402,24 @@ size_t mb_std_cpu_count(void);
  * on the caller outside this scope. */
 void mb_std_run_workers(uint8_t *base, size_t count, size_t stride, void (*run)(uint8_t *));
 
+#if defined(__APPLE__) || defined(__linux__)
+/* Stage-0 host JIT. Use begin/publish around each code write. Except on
+ * Apple Silicon, publish consumes whole, previously unpublished pages. */
+uint8_t *mb_std_jit_map(size_t len, bool code);
+int32_t mb_std_jit_unmap(uint8_t *p, size_t len);
+void mb_std_jit_begin(void);
+int32_t mb_std_jit_publish(uint8_t *p, size_t len);
+uint8_t *mb_std_dlsym(const uint8_t *name);
+void mb_std_jit_lock(void);
+void mb_std_jit_unlock(void);
+int32_t mb_std_jit_key(size_t *key, size_t ender);
+int32_t mb_std_jit_delete(size_t key);
+#if defined(__linux__)
+size_t mb_std_jit_page_size(void);
+size_t mb_std_jit_root(void);
+#endif
+#endif
+
 /* Filesystem */
 typedef struct MbDirEntry {
     char *name;

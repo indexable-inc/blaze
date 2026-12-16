@@ -10,6 +10,9 @@
  * Supports POSIX (macOS/Linux) and Windows (#if MBLAZE_OS_WINDOWS).
  */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE 1 /* RTLD_DEFAULT and MAP_ANONYMOUS */
+#endif
 #include "mblaze_std_shim.h"
 
 #include <limits.h>
@@ -20,6 +23,16 @@
 
 #if MBLAZE_OS_POSIX
 #include <dirent.h>
+#endif
+
+#if defined(__APPLE__) || defined(__linux__)
+#include <dlfcn.h>
+#include <errno.h>
+#include <sys/mman.h>
+#endif
+#if defined(__APPLE__) && defined(__aarch64__)
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
 #endif
 
 /* Only hosts linking with -pthread opt in. Even independent arenas share
@@ -2924,6 +2937,112 @@ void mb_std_run_workers(uint8_t *base, size_t count, size_t stride, void (*run)(
     mb_std_panic("parallel workers require -DMBLAZE_PTHREADS -pthread and hardware atomics", __FILE__, __LINE__);
 #endif
 }
+
+#if defined(__APPLE__) || defined(__linux__)
+uint8_t *mb_std_jit_map(size_t len, bool code) {
+    int flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    int prot = PROT_READ | PROT_WRITE;
+#if defined(__APPLE__)
+    if (code) {
+        flags |= MAP_JIT;
+        prot |= PROT_EXEC;
+    }
+#else
+    (void)code;
+#endif
+    void *p = mmap(NULL, len, prot, flags, -1, 0);
+    return p == MAP_FAILED ? NULL : (uint8_t *)p;
+}
+
+int32_t mb_std_jit_unmap(uint8_t *p, size_t len) {
+    return munmap(p, len);
+}
+
+void mb_std_jit_begin(void) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    pthread_jit_write_protect_np(0);
+#endif
+}
+
+int32_t mb_std_jit_publish(uint8_t *p, size_t len) {
+#if defined(__APPLE__) && defined(__aarch64__)
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(p, len);
+    return 0;
+#elif defined(__APPLE__)
+    (void)p;
+    (void)len;
+    return 0;
+#else
+#if defined(__aarch64__)
+    __builtin___clear_cache((char *)p, (char *)p + len);
+#endif
+    return mprotect(p, len, PROT_READ | PROT_EXEC);
+#endif
+}
+
+uint8_t *mb_std_dlsym(const uint8_t *name) {
+    return (uint8_t *)dlsym(RTLD_DEFAULT, (const char *)name);
+}
+
+/* The generated C prelude's Mutex stores only its payload. Serialize the
+ * single host resolver even when invoked from guest-created threads. */
+#if MB_STD_PARALLEL
+static pthread_mutex_t mb_std_jit_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif
+
+void mb_std_jit_lock(void) {
+#if MB_STD_PARALLEL
+    mb_std_check_thread(pthread_mutex_lock(&mb_std_jit_mutex), "pthread_mutex_lock");
+#else
+    mb_std_panic("JIT requires -DMBLAZE_PTHREADS -pthread and hardware atomics", __FILE__, __LINE__);
+#endif
+}
+
+void mb_std_jit_unlock(void) {
+#if MB_STD_PARALLEL
+    mb_std_check_thread(pthread_mutex_unlock(&mb_std_jit_mutex), "pthread_mutex_unlock");
+#else
+    mb_std_panic("JIT requires -DMBLAZE_PTHREADS -pthread and hardware atomics", __FILE__, __LINE__);
+#endif
+}
+
+int32_t mb_std_jit_key(size_t *key, size_t ender) {
+#if MB_STD_PARALLEL
+    pthread_key_t native;
+    int rc = pthread_key_create(&native, (void (*)(void *))ender);
+    if (rc == 0) *key = (size_t)native;
+    return rc;
+#else
+    (void)key;
+    (void)ender;
+    return ENOTSUP;
+#endif
+}
+
+int32_t mb_std_jit_delete(size_t key) {
+#if MB_STD_PARALLEL
+    return pthread_key_delete((pthread_key_t)key);
+#else
+    (void)key;
+    return ENOTSUP;
+#endif
+}
+
+#if defined(__linux__)
+size_t mb_std_jit_page_size(void) {
+    long n = sysconf(_SC_PAGESIZE);
+    return n > 0 ? (size_t)n : 0;
+}
+
+/* A single executable TLS slot for the thread's guest storage pointer.
+ * Its signed offset is represented modulo the native address width. */
+size_t mb_std_jit_root(void) {
+    static __thread void *root;
+    return (uintptr_t)&root - (uintptr_t)__builtin_thread_pointer();
+}
+#endif
+#endif
 
 void mb_std_init_args(int argc, const char *const *argv) {
     mb_os_args_init(argc, argv);

@@ -9,26 +9,31 @@ use crate::error::{BootstrapError, fmt_msg};
 /// Usage text printed for `--help` / `-h`.
 pub const USAGE: &str = "\
 usage: blaze-bootstrap build [OPTIONS]
+       blaze-bootstrap run [OPTIONS] [-- [ARGS...]]
 
 Offline Stage-1 bootstrap compiler over Blaze's severed core compiler crates.
-Zero network, zero CAS store, zero JIT, zero daemon, zero sockets.
+build compiles and links an executable offline.
+run JIT-compiles functions on first use and forwards arguments after -- to the binary.
 
 OPTIONS:
   --manifest-path <Cargo.toml>   Path to workspace or package Cargo.toml (default: Cargo.toml)
-  -p, --package <package>        Package to build
-  --bin <name>                   Binary target name to compile and link
+  -p, --package <package>        Package to build or run
+  --bin <name>                   Binary target name
   --target <triple>              Target triple (aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu)
-  -o, --out <output-binary>      Explicit output executable path
-  --out-dir <dir>                Output directory for binary and intermediate artifacts (default: target/blaze-bootstrap)
+                                 run requires the host triple (default)
   --cache-dir <dir>              Reuse compiled functions (defaults to BLAZE_BOOTSTRAP_CACHE if set)
   --sysroot <path>               Offline toolchain shelf directory (default: $HOME/.blaze/toolchain)
+  -h, --help                     Print this help text
+
+BUILD ONLY:
+  -o, --out <output-binary>      Explicit output executable path
+  --out-dir <dir>                Output directory for binary and intermediate artifacts (default: target/blaze-bootstrap)
   --print-closure                Print resolved crate graph in topological order and exit
   --check-item <selector,...>    Check functions or evaluate free constants by key without linking
                                  Separate crate::function names or 32-digit hex keys with commas
   --check-changes <manifest>     Type-check bodies touched by workspace-relative changes
                                  Tab-separated path, new start (1-based), new count per row
                                  Count 0 means deletion after start (0 before the first line)
-  -h, --help                     Print this help text
 ";
 
 /// Parsed top-level CLI action.
@@ -36,39 +41,50 @@ OPTIONS:
 pub enum CliAction<'a> {
     Help,
     Build(BuildCommand<'a>),
+    Run(RunCommand<'a>),
+}
+
+pub type BuildCommand<'a> = Command<'a, BuildArgs<'a>>;
+pub type RunCommand<'a> = Command<'a, RunArgs<'a>>;
+
+/// Shared workspace options and guest arguments, excluding the binary name.
+#[derive(Debug, PartialEq, Eq)]
+pub struct RunArgs<'a> {
+    pub build: BuildArgs<'a>,
+    pub args: Buffer<'a, Text<'a>>,
 }
 
 /// Keep the large argument record off the action's stack frame. Taking the box
 /// releases its allocation and all nested argument guards exactly once.
-pub struct BuildCommand<'a>(Option<Box<BuildArgs<'a>>>, Alloc<'a>);
+pub struct Command<'a, T>(Option<Box<T>>, Alloc<'a>);
 
-impl Drop for BuildCommand<'_> {
+impl<T> Drop for Command<'_, T> {
     fn drop(&mut self) {
         blaze_own::take_option(&mut self.0).drop_with(self.1);
     }
 }
 
-impl<'a> core::ops::Deref for BuildCommand<'a> {
-    type Target = BuildArgs<'a>;
+impl<T> core::ops::Deref for Command<'_, T> {
+    type Target = T;
 
     fn deref(&self) -> &Self::Target {
         self.0.as_deref().expect("command is live until drop")
     }
 }
 
-impl core::fmt::Debug for BuildCommand<'_> {
+impl<T: core::fmt::Debug> core::fmt::Debug for Command<'_, T> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         core::fmt::Debug::fmt(&**self, f)
     }
 }
 
-impl PartialEq for BuildCommand<'_> {
+impl<T: PartialEq> PartialEq for Command<'_, T> {
     fn eq(&self, other: &Self) -> bool {
         **self == **other
     }
 }
 
-impl Eq for BuildCommand<'_> {}
+impl<T: Eq> Eq for Command<'_, T> {}
 
 /// Validate probe syntax before opening a workspace or the toolchain shelf.
 #[derive(Debug, PartialEq, Eq)]
@@ -224,35 +240,45 @@ pub fn parse_args<'a>(args: &[&str], alloc: Alloc<'a>) -> Result<CliAction<'a>, 
 fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> using alloc: Alloc<'a> {
     let Some((&first, rest)) = args.split_first() else {
         return Err(BootstrapError::Cli(fmt_msg(
-            format_args!("expected subcommand `build` (pass --help for usage)"),
+            format_args!("expected subcommand `build` or `run` (pass --help for usage)"),
             alloc,
         )));
     };
     if first == "-h" || first == "--help" || first == "help" {
         return Ok(CliAction::Help);
     }
-    if first != "build" {
+    let run = first == "run";
+    if !run && first != "build" {
         return Err(BootstrapError::Cli(fmt_msg(
-            format_args!("unknown subcommand `{first}`; expected `build`"),
+            format_args!("unknown subcommand `{first}`; expected `build` or `run`"),
             alloc,
         )));
     }
 
+    // Split before parsing so a missing option value cannot consume the separator.
+    let mut guest: &[&str] = &[];
+    let mut rest = rest;
+    if run {
+        if let Some(index) = rest.iter().position(|arg| *arg == "--") {
+            guest = &rest[index + 1..];
+            rest = &rest[..index];
+        }
+    }
     let mut parsed = BuildArgs::empty();
     let mut i = 0usize;
     while i < rest.len() {
         let arg = rest[i];
         match arg {
             "-h" | "--help" => return Ok(CliAction::Help),
-            "--print-closure" => {
+            "--print-closure" if !run => {
                 parsed.print_closure = true;
                 i += 1;
             }
-            "--check-item" => {
+            "--check-item" if !run => {
                 let val = take_value(rest, &mut i, arg)?;
                 parsed.set_check_item(val)?;
             }
-            "--check-changes" => {
+            "--check-changes" if !run => {
                 let val = take_value(rest, &mut i, arg)?;
                 parsed.set_check_changes(val)?;
             }
@@ -272,11 +298,11 @@ fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> 
                 let val = take_value(rest, &mut i, "--target")?;
                 parsed.target = Some(val);
             }
-            "-o" | "--out" => {
+            "-o" | "--out" if !run => {
                 let val = take_value(rest, &mut i, arg)?;
                 parsed.out = Some(val);
             }
-            "--out-dir" => {
+            "--out-dir" if !run => {
                 let val = take_value(rest, &mut i, "--out-dir")?;
                 parsed.out_dir = Some(val);
             }
@@ -292,19 +318,19 @@ fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> 
                 if let Some((flag, val)) = other.split_once('=') {
                     let s = Text::from_str_in(val, alloc);
                     match flag {
-                        "--check-item" => parsed.set_check_item(s)?,
-                        "--check-changes" => parsed.set_check_changes(s)?,
+                        "--check-item" if !run => parsed.set_check_item(s)?,
+                        "--check-changes" if !run => parsed.set_check_changes(s)?,
                         "--manifest-path" => parsed.manifest_path = Some(s),
                         "--package" => parsed.package = Some(s),
                         "--bin" => parsed.bin = Some(s),
                         "--target" => parsed.target = Some(s),
-                        "--out" => parsed.out = Some(s),
-                        "--out-dir" => parsed.out_dir = Some(s),
+                        "--out" if !run => parsed.out = Some(s),
+                        "--out-dir" if !run => parsed.out_dir = Some(s),
                         "--cache-dir" => parsed.set_cache_dir(s)?,
                         "--sysroot" => parsed.sysroot = Some(s),
-                        _ => {
+                        unknown => {
                             return Err(BootstrapError::Cli(fmt_msg(
-                                format_args!("unknown flag `{other}`"),
+                                format_args!("unknown flag `{unknown}={val}`"),
                                 alloc,
                             )));
                         }
@@ -320,6 +346,14 @@ fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> 
         }
     }
 
+    if run {
+        let mut args = Buffer::with_capacity_in(guest.len(), alloc);
+        for &arg in guest {
+            args.push(Text::from_str_in(arg, alloc));
+        }
+        let command = Box::new(RunArgs { build: parsed, args });
+        return Ok(CliAction::Run(Command(Some(command), alloc)));
+    }
     if parsed.check_changes.is_some()
         && (parsed.check_items.is_some() || parsed.print_closure || parsed.out.is_some())
     {
@@ -335,7 +369,7 @@ fn parse_action<'a>(args: &[&str]) -> Result<CliAction<'a>, BootstrapError<'a>> 
         )));
     }
     let args = Box::new(parsed);
-    Ok(CliAction::Build(BuildCommand(Some(args), alloc)))
+    Ok(CliAction::Build(Command(Some(args), alloc)))
 }
 
 fn take_value<'a>(
@@ -357,6 +391,66 @@ fn take_value<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_forwards_guest_arguments_verbatim_and_releases_storage() {
+        use blaze_own::testing::{Counting, TestHeap};
+
+        let blocks = Counting::new(TestHeap);
+        let erased = blaze_own::Erased::new(&blocks);
+        let alloc = erased.handle();
+        let CliAction::Run(command) = parse_args(&[
+            "run", "-p", "mypkg", "--bin", "mybin", "--cache-dir", "/tmp/c",
+            "--", "arg1", "--flag", "arg2", "--help", "--", "", "a b",
+        ], alloc).unwrap() else { panic!("expected run arguments") };
+        assert_eq!(command.build.package.as_deref(), Some("mypkg"));
+        assert_eq!(command.build.bin.as_deref(), Some("mybin"));
+        assert_eq!(command.build.cache_dir.as_deref(), Some("/tmp/c"));
+        let expected = ["arg1", "--flag", "arg2", "--help", "--", "", "a b"];
+        assert!(command.args.iter().map(Text::as_str).eq(expected));
+        drop(command);
+        blocks.assert_empty();
+
+        for flag in ["-h", "--help"] {
+            assert_eq!(parse_args(&["run", "-p", "demo", flag], alloc).unwrap(), CliAction::Help);
+            blocks.assert_empty();
+        }
+        let invalid: &[&[&str]] = &[
+            &["run", "--flag", "--", "arg1"],
+            &["run", "--unknown=value"],
+            &["run", "arg1"],
+            &["run", "-p", "--", "guest"],
+            &["run", "--out-dir=dir"],
+            &["run", "-o", "bin"],
+            &["run", "--print-closure"],
+            &["run", "--check-item", "a::f"],
+            &["run", "--check-changes=changes.tsv"],
+            &["run", "--cache-dir=a", "--cache-dir=b"],
+            &["build", "--", "arg1"],
+        ];
+        for args in invalid {
+            assert!(matches!(parse_args(args, alloc), Err(BootstrapError::Cli(_))), "{args:?}");
+            blocks.assert_empty();
+        }
+    }
+
+    #[test]
+    fn run_defaults_to_empty_arguments_and_accepts_shared_options() {
+        let arena = blaze_own::HeapArena::new();
+        let CliAction::Run(defaults) = parse_args(&["run"], arena.alloc()).unwrap()
+            else { panic!("expected run defaults") };
+        assert_eq!(defaults.build, BuildArgs::empty());
+        assert!(defaults.args.is_empty());
+        let CliAction::Run(command) = parse_args(&[
+            "run", "--manifest-path", "demo/Cargo.toml", "--sysroot=/offline", "--package=pkg",
+            "--target", "aarch64-apple-darwin", "--",
+        ], arena.alloc()).unwrap() else { panic!("expected run arguments") };
+        assert_eq!(command.build.manifest_path.as_deref(), Some("demo/Cargo.toml"));
+        assert_eq!(command.build.sysroot.as_deref(), Some("/offline"));
+        assert_eq!(command.build.package.as_deref(), Some("pkg"));
+        assert_eq!(command.build.target.as_deref(), Some("aarch64-apple-darwin"));
+        assert!(command.args.is_empty());
+    }
 
     #[test]
     fn command_storage_is_released_on_success_help_and_mid_parse_failure() {

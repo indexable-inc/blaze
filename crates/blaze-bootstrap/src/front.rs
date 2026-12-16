@@ -8115,6 +8115,226 @@ pub fn compile_reachable<'a>(
     trace: bool,
     progress: &mut dyn FnMut(&str) -> Result<(), BootstrapError<'a>>,
 ) -> Result<Option<CompiledProgram<'a>>, BootstrapError<'a>> {
+    let traversal = blaze_own::HeapArena::new();
+    let work = traversal.alloc();
+    let Some(mut state) = prepare_lowering(names, crates, sources, bin_krate, persistent, check_items,
+        work, false, progress)? else { return Ok(None) };
+    walk(&mut state, crates, persistent, heap, runner, trace, progress, None, work)?;
+    let Lowering { world, seen, mut functions, statics, entry_symbol, entry_kind, seen_statics, tables, .. } = state;
+    let alloc = world.alloc;
+    let mut outlines = Outlines {
+        items: Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: Some(world.checked_bodies.len()) }),
+        texts: Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: Some(256) }),
+        files: Buffer::new_in(alloc),
+    };
+    let world = seen.compile_world(&world, &mut functions, &mut outlines, work)?;
+    let emit = EmitData {
+        entry_symbol, entry_kind, functions, statics,
+        files: outlines.files,
+        static_symbols: seen_statics.names,
+        vtable_symbols: tables.symbols,
+    };
+    Ok(Some(CompiledProgram { world, emit }))
+}
+
+/// A single verified function. Place directories keep the exact order of its
+/// LIR. Data includes the transitive static, TLS and table definitions newly
+/// reached by this request. Function addresses in that data remain lazy.
+pub struct LazyBody<'a> {
+    pub function: CompiledFn<'a>,
+    pub functions: Buffer<'a, Named<'a>>,
+    pub static_names: Buffer<'a, Named<'a>>,
+    pub tls_names: Buffer<'a, Named<'a>>,
+    pub vtable_names: Buffer<'a, Symbol>,
+    pub items: Buffer<'a, (Symbol, ItemKey)>,
+    pub statics: Buffer<'a, CompiledStatic<'a>>,
+    pub positions: Map<(u128, u32), Result<(u32, u32), SiteGap>, FixedState, Alloc<'a>>,
+}
+
+impl LazyBody<'_> {
+    pub fn source_position(&self, item: u128, site: u32) -> Result<(u32, u32), SiteGap> {
+        self.positions.get(&(item, site)).copied().unwrap_or(Err(SiteGap::NoRow { item: ItemKey(item) }))
+    }
+}
+
+/// Call only for the entry or an internal symbol discovered by an earlier
+/// request. The loader owns the compiled-address cache and serializes calls.
+pub trait LazyFront<'a> {
+    fn lower_one(&mut self, symbol: Symbol) -> Result<LazyBody<'a>, BootstrapError<'a>>;
+}
+
+struct Lowering<'s, 'a> {
+    world: BootstrapWorld<'s, 'a>,
+    scratch_arena: blaze_own::HeapArena,
+    ground_tys: PortableTys<'a>,
+    layouts: Layouts<Alloc<'a>>,
+    codes: Codes<Alloc<'a>>,
+    entry_instance: Instance,
+    entry_symbol: Symbol,
+    entry_kind: EntryKind,
+    seen: Reachability<'s, 'a>,
+    seen_statics: ReachedStatics<'s, 'a>,
+    tables: Tables<'s, 'a>,
+    functions: Buffer<'a, CompiledFn<'a>>,
+    statics: Buffer<'a, CompiledStatic<'a>>,
+}
+
+struct OnDemand<'s, 'a, R> {
+    state: Lowering<'s, 'a>,
+    crates: &'a UnitCrates<'a>,
+    persistent: &'a blaze_own::HeapArena,
+    heap: &'a blaze_own::Heap,
+    runner: &'s R,
+    files: Map<blaze_ids::ContentId, crate::codegen::IndexedSource<'s>, FixedState, Alloc<'s>>,
+    temporary: blaze_own::HeapArena,
+}
+
+/// Keep traversal storage scoped to the guest. Resolve declarations and
+/// constants here and defer LIR lowering until the guest requests a symbol.
+pub fn with_lazy_front<'a, T>(
+    names: &'a Names<'a>,
+    crates: &'a UnitCrates<'a>,
+    sources: &dyn SourceTexts<'a>,
+    bin_krate: usize,
+    persistent: &'a blaze_own::HeapArena,
+    heap: &'a blaze_own::Heap,
+    runner: &impl BodyRunner,
+    run: impl FnOnce(Symbol, EntryKind, &mut dyn LazyFront<'a>) -> Result<T, BootstrapError<'a>>,
+) -> Result<T, BootstrapError<'a>> {
+    let traversal = blaze_own::HeapArena::new();
+    let work = traversal.alloc();
+    let state = prepare_lowering(names, crates, sources, bin_krate, persistent, None, work, true,
+        &mut |_| Ok(()))?.expect("only body checks omit the entry");
+    let mut front = OnDemand {
+        state, crates, persistent, heap, runner,
+        files: Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: None }),
+        temporary: blaze_own::HeapArena::new(),
+    };
+    run(front.state.entry_symbol, front.state.entry_kind, &mut front)
+}
+
+impl<'s, 'a, R: BodyRunner> LazyFront<'a> for OnDemand<'s, 'a, R> {
+    fn lower_one(&mut self, symbol: Symbol) -> Result<LazyBody<'a>, BootstrapError<'a>> {
+        let state = &mut self.state;
+        let alloc = state.world.alloc;
+        let key = InstanceKey(blaze_ids::ContentId(symbol.0));
+        let row = state.seen.by_key.get(&key).copied().ok_or_else(|| BootstrapError::Front(fmt_msg(
+            format_args!("unregistered JIT function {symbol:?}"), alloc,
+        )))?;
+        // The permanent queue indexes monomorphizations. Only the requested
+        // row's edges and the data it discovered need transient directories.
+        state.seen.refs.clear();
+        state.seen.ends.clear();
+        state.seen.bindings.clear();
+        state.seen_statics.definitions.clear();
+        state.tables.fn_words.clear();
+        self.temporary.reset();
+        walk(state, self.crates, self.persistent, self.heap, self.runner, false,
+            &mut |_| Ok(()), Some(row), self.temporary.alloc())?;
+        let function = state.functions.pop().ok_or_else(|| BootstrapError::Front(fmt_msg(
+            format_args!("JIT function {symbol:?} has no local body"), alloc,
+        )))?;
+        let mut items = Buffer::new_in(alloc);
+        let mut functions = Buffer::with_capacity_in(state.seen.refs.len(), alloc);
+        for &callee in state.seen.refs.iter() {
+            let index = callee as usize;
+            let name = state.seen.lazy_name(&state.world, index)?;
+            if let Named::Symbol(symbol) = name {
+                items.push((symbol, state.seen.queue[index].1.item));
+            }
+            functions.push(name);
+        }
+        let mut static_names = Buffer::with_capacity_in(function.statics.len(), alloc);
+        let mut tls_names = Buffer::with_capacity_in(function.thread_locals.len(), alloc);
+        for (keys, directory) in [(function.statics, &mut static_names), (function.thread_locals, &mut tls_names)] {
+            for &item in keys {
+                let name = state.seen_statics.names[&item];
+                if let Named::Symbol(symbol) = name {
+                    items.push((symbol, item));
+                }
+                directory.push(name);
+            }
+        }
+        let mut vtable_names = Buffer::with_capacity_in(function.vtables.len(), alloc);
+        for table in function.vtables {
+            let symbol = state.tables.symbols[table];
+            items.push((symbol, table.principal));
+            vtable_names.push(symbol);
+        }
+        let mut positions = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
+        let world = &state.world;
+        let storage = state.seen.storage;
+        let files = &mut self.files;
+        let mut record = |key: u128, site: u32| {
+            positions.entry((key, site)).or_insert_with(|| {
+                let item = ItemKey(key);
+                let (file, start, fixed) = source_anchor(world.names, &world.locations, &world.items, item)?;
+                let length = if fixed { 0 } else { world.items[&item].text.len() };
+                let past = SiteGap::Placement { item, gap: blaze_build::PositionGap::PastText };
+                if site as usize > length {
+                    return Err(past);
+                }
+                let source = files.entry(file.id)
+                    .or_insert_with(|| crate::codegen::IndexedSource::new(file.text, storage));
+                source.position(start.checked_add(site).ok_or(past)? as usize).ok_or(past)
+            });
+        };
+        for pos in function.func.view().data_positions {
+            record(pos.item_key(), pos.site);
+        }
+        for trap in function.traps {
+            if let Some((item, site)) = trap.site {
+                record(item, site);
+            }
+        }
+        Ok(LazyBody {
+            function, functions, static_names, tls_names, vtable_names, items, positions,
+            statics: core::mem::replace(&mut state.statics, Buffer::new_in(alloc)),
+        })
+    }
+}
+
+impl<'a> Reachability<'_, 'a> {
+    // Forward references use the stable instance key. Only a foreign
+    // declaration needs its link name before a body is requested.
+    fn lazy_name(&self, world: &BootstrapWorld<'_, 'a>, row: usize) -> Result<Named<'a>, BootstrapError<'a>> {
+        let (key, instance) = self.queue[row];
+        let local = Named::Symbol(Symbol(key.0.0));
+        let Some(info) = world.items.get(&instance.item) else { return Ok(local) };
+        if info.foreign_abi.is_none() {
+            return Ok(local);
+        }
+        let missing = || BootstrapError::Front(fmt_msg(
+            format_args!("missing foreign signature or name for {instance:?}"), world.alloc,
+        ));
+        let sig = world.fn_sigs.get(&instance.item).ok_or_else(missing)?;
+        if sig.has_body {
+            return Ok(local);
+        }
+        let name = match &sig.symbol {
+            Ok(explicit) => explicit.or(info.name).ok_or_else(missing)?,
+            Err(why) => return Err(BootstrapError::Front(Text::from_str_in(why.as_str(), world.alloc))),
+        };
+        if sig.header.abi == blaze_typeck::Abi::LlvmIntrinsic || BuildAbi::from_typeck(sig.header.abi).is_none() {
+            return Err(BootstrapError::Build(fmt_msg(
+                format_args!("unsupported JIT import ABI {:?} for {name}", sig.header.abi.name()), world.alloc,
+            )));
+        }
+        Ok(Named::C(name))
+    }
+}
+
+fn prepare_lowering<'s, 'a>(
+    names: &'a Names<'a>,
+    crates: &'a UnitCrates<'a>,
+    sources: &'s dyn SourceTexts<'a>,
+    bin_krate: usize,
+    persistent: &'a blaze_own::HeapArena,
+    check_items: Option<&[CheckItem<'_>]>,
+    work: Alloc<'s>,
+    lazy: bool,
+    progress: &mut dyn FnMut(&str) -> Result<(), BootstrapError<'a>>,
+) -> Result<Option<Lowering<'s, 'a>>, BootstrapError<'a>> {
     let bump = persistent.bump();
     let alloc = bump.alloc();
     let mut world = BootstrapWorld::build(names, crates, bin_krate, sources, bump)?;
@@ -8198,46 +8418,69 @@ pub fn compile_reachable<'a>(
         BootstrapError::Build(fmt_msg(format_args!("intern empty args: {e:?}"), alloc))
     })?;
     let entry_instance = Instance { item: main_item, args: empty_args };
-    let traversal = blaze_own::HeapArena::new();
-    let work = traversal.alloc();
     // Reserve from callable declarations, excluding module and type rows.
     // Stay on the vector's doubling sequence to avoid a larger final allocation.
-    let instance_capacity = world.fn_sigs.len().next_power_of_two();
+    let instance_capacity = if lazy { 1 } else { world.fn_sigs.len().next_power_of_two() };
     let mut seen = with alloc = work { Reachability::new(instance_capacity) };
     let entry_key = instance_key(item_symbol_id(main_item), empty_args, ground_tys.view(), work)
         .map_err(|e| BootstrapError::Build(fmt_msg(format_args!("entry key: {e:?}"), alloc)))?;
     let entry_symbol = Symbol(entry_key.0.0);
     seen.keys.insert(entry_instance, entry_key);
     seen.discover(&world.items, entry_key, entry_instance, alloc)?;
-    let mut functions: Buffer<'a, CompiledFn<'a>> = Buffer::with_capacity_in(instance_capacity, alloc);
+    let seen_statics = ReachedStatics {
+        names: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
+        definitions: Buffer::new_in(work),
+    };
+
+    Ok(Some(Lowering {
+        world, ground_tys, layouts, codes, entry_instance, entry_symbol, entry_kind, seen, seen_statics,
+        scratch_arena: blaze_own::HeapArena::new(),
+        tables: Tables::new(alloc, work),
+        functions: Buffer::with_capacity_in(instance_capacity, alloc),
+        statics: Buffer::new_in(alloc),
+    }))
+}
+
+/// With a requested row, process one body and drain only its data edges.
+/// Otherwise preserve the FIFO order and batching of the AOT traversal.
+fn walk<'a>(
+    state: &mut Lowering<'_, 'a>,
+    crates: &'a UnitCrates<'a>,
+    persistent: &'a blaze_own::HeapArena,
+    heap: &'a blaze_own::Heap,
+    runner: &impl BodyRunner,
+    trace: bool,
+    progress: &mut dyn FnMut(&str) -> Result<(), BootstrapError<'a>>,
+    requested: Option<usize>,
+    work: Alloc<'_>,
+) -> Result<(), BootstrapError<'a>> {
+    let entry_instance = state.entry_instance;
+    let Lowering {
+        world, ground_tys, layouts, codes, seen, seen_statics, functions, statics, tables, scratch_arena, ..
+    } = state;
+    let names = world.names;
+    let alloc = world.alloc;
+    let bump = world.bump;
     let mut pointer_starts = Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: None });
     let mut pointer_candidates = Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: None });
     let mut pointer_templates: Map<ItemKey, usize, FixedState, _> =
         Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: None });
-    let mut statics = Buffer::new_in(alloc);
-    let mut tables = Tables::new(alloc, work);
     let mut static_records: Buffer<'_, (ItemKey, RecordKey, Symbol)> = Buffer::new_in(work);
     let mut numbered_names: Map<(&str, u32), &'a str, FixedState, _> = Map::new(MapOpts {
         hasher: FixedState, alloc: work, capacity: Some(32),
     });
     let mut display_names: Map<ItemKey, &'a str, FixedState, _> = Map::new(MapOpts {
-        hasher: FixedState, alloc: work, capacity: Some(world.fn_sigs.len()),
+        hasher: FixedState, alloc: work, capacity: requested.is_none().then_some(world.fn_sigs.len()),
     });
     let mut built_cursor = 0usize;
     let mut static_fns = Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: Some(64) });
-    let mut seen_statics = ReachedStatics {
-        names: Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(128) }),
-        definitions: Buffer::new_in(work),
-    };
-
     let drop_in_place_fn = world.langs_by_name.get("drop_in_place").copied();
     let clone_fn = world
         .lang_item_raw(LangItem::Clone)
         .and_then(|tr| world.buckets.assoc_items.get(&(tr, Name::of("clone"))).map(|a| a.item));
 
     // Reuse AIR, grounding and builder storage after copying the finished body.
-    let mut scratch_arena = blaze_own::HeapArena::new();
-    let jobs = runner.jobs().min(128);
+    let jobs = if requested.is_some() { 1 } else { runner.jobs().min(128) };
     let window = if jobs < 2 { 0 } else { (jobs * 32).max(256).min(512) };
     let mut arenas = BodyArenas { slots: Buffer::with_capacity_in(window, work) };
     for _ in 0..window {
@@ -8265,15 +8508,15 @@ pub fn compile_reachable<'a>(
             // Walk each body and each static exactly once, including addresses in data.
             while built_cursor < functions.len() {
                 for &table in functions[built_cursor].vtables.iter() {
-                    tables.reach(table, &world, &mut ground_tys, alloc, scratch)?;
+                    tables.reach(table, world, ground_tys, alloc, scratch)?;
                 }
                 built_cursor += 1;
             }
             if let Some(table) = tables.pending.pop() {
                 // Tables append ground rows and queue entries without changing
                 // declarations. Delta import already handles overlapping rows.
-                let data = tables.materialize(table, statics.len(), &world, &mut ground_tys, &mut layouts,
-                    &mut seen, alloc, scratch)?;
+                let data = tables.materialize(table, statics.len(), world, ground_tys, layouts,
+                    seen, alloc, scratch)?;
                 statics.push(data);
                 continue;
             }
@@ -8282,7 +8525,7 @@ pub fn compile_reachable<'a>(
                 // Relocations in a static begin a new discovery path.
                 seen.current = usize::MAX;
                 let (item, symbol) = seen_statics.definitions[static_records.len()];
-                let key = world.eval_const_settled(item, List::EMPTY, &mut ground_tys, &mut layouts, &mut codes)?;
+                let key = world.eval_const_settled(item, List::EMPTY, ground_tys, layouts, codes)?;
                 static_records.push((item, key, symbol));
                 let callees = Callees::new(scratch);
                 let record = &world.const_store.records[&key];
@@ -8291,14 +8534,14 @@ pub fn compile_reachable<'a>(
                         match reloc.target {
                             DataTarget::Local(_) => {}
                             DataTarget::Static(key) => {
-                                seen_statics.reach(&world, key, alloc)?;
+                                seen_statics.reach(world, key, alloc)?;
                             }
                             DataTarget::Fn(key) => {
                                 let instance = world.const_store.fn_instances.get(&key).copied()
                                     .ok_or_else(|| BootstrapError::Build(fmt_msg(
                                         format_args!("missing static function relocation {key:?}"), alloc,
                                     )))?;
-                                let row = seen.enqueue(&world, instance, &mut ground_tys, &callees)?;
+                                let row = seen.enqueue(world, instance, ground_tys, &callees)?;
                                 static_fns.insert(key, row);
                             }
                             DataTarget::Vtable(key) => {
@@ -8306,17 +8549,21 @@ pub fn compile_reachable<'a>(
                                     .ok_or_else(|| BootstrapError::Build(fmt_msg(
                                         format_args!("missing static vtable relocation {key:?}"), alloc,
                                     )))?;
-                                tables.reach(table, &world, &mut ground_tys, alloc, scratch)?;
+                                tables.reach(table, world, ground_tys, alloc, scratch)?;
                             }
                         }
                     }
                 }
                 continue;
             }
-            let cursor = seen.bindings.len();
-            if cursor != 0 && (cursor == seen.queue.len() || cursor % REACH_PROGRESS_INTERVAL == 0) {
+            if requested.is_some() && !seen.bindings.is_empty() {
+                done = true;
+                break;
+            }
+            let cursor = requested.unwrap_or(seen.bindings.len());
+            if requested.is_none() && cursor != 0 && (cursor == seen.queue.len() || cursor % REACH_PROGRESS_INTERVAL == 0) {
                 let active = if batch.used() == 0 { 0 } else { 1 };
-                report_reachability(&world, &seen, cursor, persistent, trace, committed,
+                report_reachability(world, seen, cursor, persistent, trace, committed,
                     batches + active, dispatched + batch.used(), progress)?;
             }
             if cursor == seen.queue.len() {
@@ -8340,14 +8587,14 @@ pub fn compile_reachable<'a>(
             // First checks can publish opaque types and run CTFE. Settle only
             // the current owner, then include its lowering in the frozen run.
             if window != 0 && batch.is_empty() && cursor + 1 < seen.queue.len() {
-                let head = Job::prepare(&world, instance, ground_tys.view(), drop_in_place_fn, clone_fn);
+                let head = Job::prepare(world, instance, ground_tys.view(), drop_in_place_fn, clone_fn);
                 if let Some(job) = head {
                     if let Some(owner) = job.checked_owner(instance) {
-                        world.ensure_body_checked(owner.item, &mut ground_tys, &mut layouts, &mut codes)?;
+                        world.ensure_body_checked(owner.item, ground_tys, layouts, codes)?;
                     }
                 }
             }
-            let detached = batch.next(runner, &mut world, &mut ground_tys, cursor, &mut skipped_until,
+            let detached = batch.next(runner, world, ground_tys, cursor, &mut skipped_until,
                 &seen.queue[cursor..], &seen.keys, drop_in_place_fn, clone_fn, &mut pointer_candidates);
             if let Some((job, built, keys)) = detached {
                 let mut export: Option<&'a str> = None;
@@ -8379,17 +8626,17 @@ pub fn compile_reachable<'a>(
                     Job::Table => "vtable shim",
                 };
                 committed += 1;
-                seen.finish_built(&world, &mut ground_tys, &mut seen_statics, &mut functions,
+                seen.finish_built(world, ground_tys, seen_statics, functions,
                     &built, Edges::Selected(&keys), name, export)?;
                 continue;
             }
 
-            let helper = if let Some((co, part)) = coroutines::part(&world, instance, ground_tys.view()) {
+            let helper = if let Some((co, part)) = coroutines::part(world, instance, ground_tys.view()) {
                 let args = ground_tys.view().list(co.owner_args).map_err(|e| BootstrapError::Build(
                     fmt_msg(format_args!("coroutine owner arguments: {e:?}"), alloc),
                 ))?;
                 let request = coroutines::Request::new(co.owner, co.ordinal, args, alloc);
-                world.ensure_split(request, &mut ground_tys, &mut layouts, &mut codes)?;
+                world.ensure_split(request, ground_tys, layouts, codes)?;
                 let args = ground_tys.view().list(co.owner_args).expect("validated owner arguments");
                 let split = &world.checked_bodies[&co.owner].coroutines[&co.ordinal].instances[args];
                 let (name, built) = part.body(split, scratch);
@@ -8409,8 +8656,8 @@ pub fn compile_reachable<'a>(
                 })?;
                 let zir = entry.zir.view();
                 let pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(0) });
-                let adts = BodyBuildAdts::new(&world, target.owner, Some(&zir), &pre_eval, scratch_bump);
-                let mut subst = Subst { args: &[], ground: &mut ground_tys, scratch };
+                let adts = BodyBuildAdts::new(world, target.owner, Some(&zir), &pre_eval, scratch_bump);
+                let mut subst = Subst { args: &[], ground: ground_tys, scratch };
                 let built = blaze_build::build_mono_outline(
                     &entry.body_view(), &entry.checked, &sig, target, &mut subst, &adts, scratch,
                 ).map_err(|err| BootstrapError::Build(fmt_msg(
@@ -8418,11 +8665,11 @@ pub fn compile_reachable<'a>(
                 )))?;
                 Some(("monomorphic outline", adts.finish(built)))
             } else {
-                build_table_helper(instance, &world, &mut ground_tys, alloc, scratch_bump)?
+                build_table_helper(instance, world, ground_tys, alloc, scratch_bump)?
                     .map(|built| ("vtable shim", built))
             };
             if let Some((name, built)) = helper {
-                seen.finish_fn(&world, &mut ground_tys, &mut seen_statics, &mut functions,
+                seen.finish_fn(world, ground_tys, seen_statics, functions,
                     &built, name, None)?;
                 continue;
             }
@@ -8435,7 +8682,7 @@ pub fn compile_reachable<'a>(
 
             // The linked drop-glue lang item is synthesized for each concrete type.
             if drop_in_place_fn == Some(instance.item) {
-                world.ensure_body_checked(instance.item, &mut ground_tys, &mut layouts, &mut codes)?;
+                world.ensure_body_checked(instance.item, ground_tys, layouts, codes)?;
                 let pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(4) });
                 let built = {
                     let entry = &world.checked_bodies[&instance.item];
@@ -8446,8 +8693,8 @@ pub fn compile_reachable<'a>(
                             alloc,
                         ))
                     })?;
-                    let mut subst = Subst { args: &args_buf, ground: &mut ground_tys, scratch };
-                    let adts = BodyBuildAdts::new(&world, instance.item, None, &pre_eval, scratch_bump);
+                    let mut subst = Subst { args: &args_buf, ground: ground_tys, scratch };
+                    let adts = BodyBuildAdts::new(world, instance.item, None, &pre_eval, scratch_bump);
                     let body = build_drop_glue(&bv, &entry.checked, &sig_view, &mut subst, &adts, scratch).map_err(
                         |err| {
                             let mut message = fmt_msg(
@@ -8460,26 +8707,26 @@ pub fn compile_reachable<'a>(
                     )?;
                     adts.finish(body)
                 };
-                seen.finish_fn(&world, &mut ground_tys, &mut seen_statics, &mut functions,
+                seen.finish_fn(world, ground_tys, seen_statics, functions,
                     &built, "core::ptr::drop_glue", None)?;
                 continue;
             }
 
             // 2. Special case: `Fn::call` / `FnMut::call_mut` / `FnOnce::call_once` on closures,
             //    fn items, or fn pointers.
-            if let Some(which) = fn_trait_of_item(&world, instance.item).filter(|_| args_buf.len() >= 2) {
+            if let Some(which) = fn_trait_of_item(world, instance.item).filter(|_| args_buf.len() >= 2) {
                 let callee_ty = args_buf[0];
                 let tuple_ty = args_buf[1];
                 let mut pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(4) });
                 if let Some(cl) = closure_of(ground_tys.view(), callee_ty) {
-                    world.ensure_body_checked(cl.owner, &mut ground_tys, &mut layouts, &mut codes)?;
+                    world.ensure_body_checked(cl.owner, ground_tys, layouts, codes)?;
                     let mut owner_args = Buffer::new_in(scratch);
                     if let Ok(slice) = ground_tys.view().list(cl.owner_args) {
                         owner_args.extend_from_slice(slice);
                     }
                     pre_evaluate_body_consts(
-                        &mut world, cl.owner, &owner_args, &mut ground_tys, &mut layouts,
-                        &mut codes, &mut pre_eval, alloc, scratch,
+                        world, cl.owner, &owner_args, ground_tys, layouts,
+                        codes, &mut pre_eval, alloc, scratch,
                     )?;
                     let built = loop {
                         let entry = &world.checked_bodies[&cl.owner];
@@ -8492,8 +8739,8 @@ pub fn compile_reachable<'a>(
                             ))
                         })?;
                         let mut subst =
-                            Subst { args: &owner_args, ground: &mut ground_tys, scratch };
-                        let adts = BodyBuildAdts::new(&world, cl.owner, Some(&zir_view), &pre_eval, scratch_bump);
+                            Subst { args: &owner_args, ground: ground_tys, scratch };
+                        let adts = BodyBuildAdts::new(world, cl.owner, Some(&zir_view), &pre_eval, scratch_bump);
                         let result = build_closure(
                             &bv,
                             &entry.checked,
@@ -8507,7 +8754,7 @@ pub fn compile_reachable<'a>(
                         if result.is_err() {
                             if let Some(request) = adts.facts.pending.take() {
                                 batch.invalidate();
-                                world.ensure_split(request, &mut ground_tys, &mut layouts, &mut codes)?;
+                                world.ensure_split(request, ground_tys, layouts, codes)?;
                                 continue;
                             }
                         }
@@ -8522,7 +8769,7 @@ pub fn compile_reachable<'a>(
                     let name = *numbered_names.entry(("closure", cl.ordinal)).or_insert_with(|| {
                         bump.alloc_str(fmt_msg(format_args!("closure#{}", cl.ordinal), scratch).as_str())
                     });
-                    seen.finish_fn(&world, &mut ground_tys, &mut seen_statics, &mut functions,
+                    seen.finish_fn(world, ground_tys, seen_statics, functions,
                         &built, name, None)?;
                     continue;
                 }
@@ -8551,8 +8798,8 @@ pub fn compile_reachable<'a>(
                     let built = {
                         let sig_view = fn_sig_opt.and_then(|k| world.fn_sig_view(k));
                         let mut subst =
-                            Subst { args: &fn_args, ground: &mut ground_tys, scratch };
-                        let adts = BodyBuildAdts::new(&world, instance.item, None, &pre_eval, scratch_bump);
+                            Subst { args: &fn_args, ground: ground_tys, scratch };
+                        let adts = BodyBuildAdts::new(world, instance.item, None, &pre_eval, scratch_bump);
                         let body = build_fn_shim(
                             callee_ty,
                             tuple_ty,
@@ -8570,7 +8817,7 @@ pub fn compile_reachable<'a>(
                         })?;
                         adts.finish(body)
                     };
-                    seen.finish_fn(&world, &mut ground_tys, &mut seen_statics, &mut functions,
+                    seen.finish_fn(world, ground_tys, seen_statics, functions,
                         &built, "fn_shim", None)?;
                     continue;
                 }
@@ -8586,8 +8833,8 @@ pub fn compile_reachable<'a>(
                             alloc,
                         ))
                     })?;
-                    let mut subst = Subst { args: &args_buf, ground: &mut ground_tys, scratch };
-                    let adts = BodyBuildAdts::new(&world, instance.item, None, &pre_eval, scratch_bump);
+                    let mut subst = Subst { args: &args_buf, ground: ground_tys, scratch };
+                    let adts = BodyBuildAdts::new(world, instance.item, None, &pre_eval, scratch_bump);
                     let body = build_ctor_fn(instance.item, variant_idx, &sig_view, &mut subst, &adts, scratch)
                         .map_err(|err| {
                             BootstrapError::Build(fmt_msg(
@@ -8600,7 +8847,7 @@ pub fn compile_reachable<'a>(
                 let name = *numbered_names.entry(("ctor", variant_idx)).or_insert_with(|| {
                     bump.alloc_str(fmt_msg(format_args!("ctor#{variant_idx}"), scratch).as_str())
                 });
-                seen.finish_fn(&world, &mut ground_tys, &mut seen_statics, &mut functions,
+                seen.finish_fn(world, ground_tys, seen_statics, functions,
                     &built, name, None)?;
                 continue;
             }
@@ -8614,7 +8861,7 @@ pub fn compile_reachable<'a>(
                 )
             {
                 let is_copy = match world.lang_item_raw(LangItem::Copy) {
-                    Some(copy_tr) => holds(&world, copy_tr, &args_buf, &ground_tys, scratch)
+                    Some(copy_tr) => holds(world, copy_tr, &args_buf, ground_tys, scratch)
                         .map_err(|err| BootstrapError::Build(fmt_msg(
                             format_args!("Copy selection for {instance:?}: {err:?}"), alloc,
                         )))?,
@@ -8622,8 +8869,8 @@ pub fn compile_reachable<'a>(
                 };
                 let pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(4) });
                 let built = {
-                    let mut subst = Subst { args: &args_buf, ground: &mut ground_tys, scratch };
-                    let adts = BodyBuildAdts::new(&world, instance.item, None, &pre_eval, scratch_bump);
+                    let mut subst = Subst { args: &args_buf, ground: ground_tys, scratch };
+                    let adts = BodyBuildAdts::new(world, instance.item, None, &pre_eval, scratch_bump);
                     let body = build_builtin_clone(instance.item, is_copy, &mut subst, &adts, scratch).map_err(
                         |err| {
                             BootstrapError::Build(fmt_msg(
@@ -8634,7 +8881,7 @@ pub fn compile_reachable<'a>(
                     )?;
                     adts.finish(body)
                 };
-                seen.finish_fn(&world, &mut ground_tys, &mut seen_statics, &mut functions,
+                seen.finish_fn(world, ground_tys, seen_statics, functions,
                     &built, "core::clone::Clone::clone", None)?;
                 continue;
             }
@@ -8690,32 +8937,32 @@ pub fn compile_reachable<'a>(
                         alloc,
                     )));
                 }
-                with alloc = work { seen.bindings.push(Binding::Foreign(explicit.unwrap_or(fn_name))); }
+                with alloc = seen.storage { seen.bindings.push(Binding::Foreign(explicit.unwrap_or(fn_name))); }
                 continue;
             }
             let export_c_name = explicit.or(fn_sig_owned.no_mangle.then_some(fn_name));
 
             // Check body once (cached across all monomorphizations of this generic function).
-            world.ensure_body_checked(instance.item, &mut ground_tys, &mut layouts, &mut codes)?;
+            world.ensure_body_checked(instance.item, ground_tys, layouts, codes)?;
 
-            let candidate = pointer_candidate(&world, instance, &mut pointer_candidates);
+            let candidate = pointer_candidate(world, instance, &mut pointer_candidates);
             let mut reusable = false;
             if let Some(nonnull) = candidate {
-                if export_c_name.is_none() && instance != entry_instance {
-                    reusable = pointer_template_eligible(&world, instance.item, nonnull, args_buf[0],
-                        &mut ground_tys, &mut layouts, &mut pointer_starts, work, scratch).is_some();
+                if requested.is_none() && export_c_name.is_none() && instance != entry_instance {
+                    reusable = pointer_template_eligible(world, instance.item, nonnull, args_buf[0],
+                        ground_tys, layouts, &mut pointer_starts, work, scratch).is_some();
                 }
             }
             if reusable {
                 if let Some(&first) = pointer_templates.get(&instance.item) {
-                    seen.finish_pointer(&mut functions, first, alloc);
+                    seen.finish_pointer(functions, first, alloc);
                     continue;
                 }
             }
             let mut pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(16) });
             pre_evaluate_body_consts(
-                &mut world, instance.item, &args_buf, &mut ground_tys, &mut layouts,
-                &mut codes, &mut pre_eval, alloc, scratch,
+                world, instance.item, &args_buf, ground_tys, layouts,
+                codes, &mut pre_eval, alloc, scratch,
             )?;
             let display_name = *display_names.entry(instance.item).or_insert_with(|| {
                 let krate_name = names.krate(info.krate).name;
@@ -8731,13 +8978,13 @@ pub fn compile_reachable<'a>(
                         alloc,
                     ))
                 })?;
-                let mut subst = Subst { args: &args_buf, ground: &mut ground_tys, scratch };
-                let adts = BodyBuildAdts::new(&world, instance.item, Some(&zir_view), &pre_eval, scratch_bump);
+                let mut subst = Subst { args: &args_buf, ground: ground_tys, scratch };
+                let adts = BodyBuildAdts::new(world, instance.item, Some(&zir_view), &pre_eval, scratch_bump);
                 let result = build(&bv, &entry.checked, &sig_view, &mut subst, &adts, scratch);
                 if result.is_err() {
                     if let Some(request) = adts.facts.pending.take() {
                         batch.invalidate();
-                        world.ensure_split(request, &mut ground_tys, &mut layouts, &mut codes)?;
+                        world.ensure_split(request, ground_tys, layouts, codes)?;
                         continue;
                     }
                 }
@@ -8748,7 +8995,7 @@ pub fn compile_reachable<'a>(
                     if world.checked_bodies.get(owner).is_none()
                         && world.fn_sigs.get(owner).is_some_and(|sig| sig.has_body) {
                         batch.invalidate();
-                        world.ensure_body_checked(*owner, &mut ground_tys, &mut layouts, &mut codes)?;
+                        world.ensure_body_checked(*owner, ground_tys, layouts, codes)?;
                         continue;
                     }
                 }
@@ -8816,7 +9063,7 @@ pub fn compile_reachable<'a>(
                         }.expect("formatting into a string cannot fail");
                         if matches!(err, BuildError::Malformed { .. }) {
                             describe_checked_types(entry, &sig_view, alloc, &mut message);
-                            describe_adt_arities(&world, subst.ground.view(), &mut message);
+                            describe_adt_arities(world, subst.ground.view(), &mut message);
                         }
                     }
                     BootstrapError::Build(message)
@@ -8831,7 +9078,7 @@ pub fn compile_reachable<'a>(
             {
                 pointer_templates.insert(instance.item, functions.len());
             }
-            seen.finish_fn(&world, &mut ground_tys, &mut seen_statics, &mut functions,
+            seen.finish_fn(world, ground_tys, seen_statics, functions,
                 &built, display_name, export_c_name)?;
         }
         used = batch.used();
@@ -8839,10 +9086,23 @@ pub fn compile_reachable<'a>(
         if used != 0 { batches += 1; }
     }
 
-    // Only now does every queued method have its final local or import binding.
+    let data_target = |row: usize, outside: &mut Buffer<'a, (Symbol, &'a str)>| -> Result<Target, BootstrapError<'a>> {
+        if requested.is_some() {
+            match seen.lazy_name(world, row)? {
+                Named::Symbol(symbol) => return Ok(Target { space: Space::Func, symbol }),
+                Named::C(name) => return Ok(Binding::Foreign(name).data_target(functions, outside)),
+                Named::WeakC(name) => {
+                    let symbol = Symbol::of_name(name);
+                    outside.push((symbol, name));
+                    return Ok(Target { space: Space::WeakOutside, symbol });
+                }
+            }
+        }
+        Ok(seen.bindings[row].data_target(functions, outside))
+    };
     for &(datum, word, row) in tables.fn_words.iter() {
         let data = &mut statics[datum];
-        let target = seen.bindings[row].data_target(&functions, &mut data.outside);
+        let target = data_target(row, &mut data.outside)?;
         data.words[word].target = Some(target);
     }
 
@@ -8913,7 +9173,7 @@ pub fn compile_reachable<'a>(
                         })
                     }
                     DataTarget::Fn(fkey) => Some(
-                        seen.bindings[static_fns[&fkey]].data_target(&functions, &mut outside),
+                        data_target(static_fns[&fkey], &mut outside)?,
                     ),
                     DataTarget::Vtable(key) => {
                         let table = world.const_store.vtable_refs[&key];
@@ -8935,19 +9195,7 @@ pub fn compile_reachable<'a>(
         }
     }
 
-    let mut outlines = Outlines {
-        items: Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: Some(world.checked_bodies.len()) }),
-        texts: Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: Some(256) }),
-        files: Buffer::new_in(alloc),
-    };
-    let world = seen.compile_world(&world, &mut functions, &mut outlines, work)?;
-    let emit = EmitData {
-        entry_symbol, entry_kind, functions, statics,
-        files: outlines.files,
-        static_symbols: seen_statics.names,
-        vtable_symbols: tables.symbols,
-    };
-    Ok(Some(CompiledProgram { world, emit }))
+    Ok(())
 }
 
 /// Written impls and specialization ancestors take precedence. A builtin
