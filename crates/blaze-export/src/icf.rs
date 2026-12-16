@@ -322,10 +322,11 @@ impl<'r> Records<'_, 'r> {
         target_idx: u32,
         class_of: &impl Fn(u32) -> Option<u32>,
     ) -> TargetNorm<'r> {
-        match target_idx {
-            OWN_CODE => return TargetNorm::OwnCode,
-            OWN_RELRO => return TargetNorm::OwnRelro,
-            _ => {}
+        if target_idx == OWN_CODE {
+            return TargetNorm::OwnCode;
+        }
+        if target_idx == OWN_RELRO {
+            return TargetNorm::OwnRelro;
         }
         let target = member.record.target(idx(target_idx));
         match target.space {
@@ -492,7 +493,7 @@ fn discover_param_groups(
                 }
                 continue;
             }
-            _ => {}
+            [_, _, _, ..] => {}
         }
 
         signatures.clear();
@@ -551,6 +552,336 @@ fn discover_param_groups(
     LinearGuard::dismiss(groups)
 }
 
+#[derive(Clone, Copy)]
+struct RevEdge {
+    caller: u32,
+    use_idx: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ClassSpan {
+    start: u32,
+    len: u32,
+    in_worklist: bool,
+}
+
+impl ClassSpan {
+    fn positions(self) -> core::ops::Range<usize> {
+        idx(self.start)..idx(self.start + self.len)
+    }
+}
+
+#[derive(Default)]
+struct RefinementWork {
+    #[cfg(test)]
+    touches: usize,
+}
+
+type Touch = (u32, u32, u32, u32); // caller class, caller, use index, splitter class
+
+#[derive(Clone, Copy)]
+struct Signature {
+    hash: u32,
+    start: usize,
+    len: usize,
+}
+
+impl Signature {
+    fn sites(self, touches: &[Touch]) -> &[Touch] {
+        &touches[self.start..self.start + self.len]
+    }
+
+    fn same(self, other: Self, touches: &[Touch]) -> bool {
+        self.hash == other.hash && self.len == other.len
+            && self.sites(touches).iter().zip(other.sites(touches))
+                .all(|(a, b)| (a.2, a.3) == (b.2, b.3))
+    }
+}
+
+// A comparison sort per wave would add another log N. Use stable byte passes
+// for large batches, including exact (use index, splitter) pairs on collisions.
+fn sort_words<T: Copy, const N: usize>(
+    rows: &mut [T],
+    scratch: &mut CapVec<T>,
+    key: impl Fn(T) -> [u32; N],
+) using alloc: Alloc<'_> {
+    if rows.len() <= 32 {
+        // Stable insertion keeps the lower-order sites sorted across passes.
+        for i in 1..rows.len() {
+            let value = key(rows[i]);
+            let at = rows[..i].partition_point(|&row| key(row) <= value);
+            rows[at..=i].rotate_right(1);
+        }
+        return;
+    }
+    scratch.resize(rows.len(), rows[0]);
+    for word in (0..N).rev() {
+        for byte in 0..4 {
+            let digit = |row| usize::from(key(row)[word].to_le_bytes()[byte]);
+            let mut offsets = [0usize; 256];
+            for &row in rows.iter() {
+                offsets[digit(row)] += 1;
+            }
+            let mut sum = 0;
+            for count in &mut offsets {
+                let len = *count;
+                *count = sum;
+                sum += len;
+            }
+            for &row in rows.iter() {
+                let next = &mut offsets[digit(row)];
+                scratch[*next] = row;
+                *next += 1;
+            }
+            rows.copy_from_slice(scratch.as_slice());
+        }
+    }
+}
+
+fn group_signatures(
+    touches: &[Touch],
+    signatures: &mut CapVec<Signature>,
+    scratch: &mut CapVec<Signature>,
+) using alloc: Alloc<'_> {
+    signatures.clear();
+    let mut start = 0;
+    for sites in touches.chunk_by(|a, b| a.1 == b.1) {
+        let hash = sites.iter().fold(0u32, |h, site| {
+            let h = (h ^ site.2).wrapping_mul(0x9e37_79b9);
+            (h ^ site.3).wrapping_mul(0x9e37_79b9)
+        });
+        signatures.push(Signature { hash, start, len: sites.len() });
+        start += sites.len();
+    }
+    let sigs = signatures.as_mut_slice();
+    sort_words(sigs, scratch, |s| [index(s.len), s.hash]);
+    let mut run_start = 0;
+    while run_start < sigs.len() {
+        let first = sigs[run_start];
+        let mut run_end = run_start + 1;
+        while run_end < sigs.len()
+            && sigs[run_end].hash == first.hash
+            && sigs[run_end].len == first.len
+        {
+            run_end += 1;
+        }
+        let run = &mut sigs[run_start..run_end];
+        if run.iter().any(|s| !first.same(*s, touches)) {
+            // Equal lengths bound all passes together by the number of touched edges.
+            for i in (0..first.len).rev() {
+                sort_words(run, scratch, |s| {
+                    let site = touches[s.start + i];
+                    [site.2, site.3]
+                });
+            }
+        }
+        run_start = run_end;
+    }
+}
+
+struct Partition<'a> {
+    elems: &'a mut [u32],
+    loc: &'a mut [u32],
+    class_of: &'a mut [u32],
+    classes: &'a mut CapVec<ClassSpan>,
+    worklist: &'a mut CapVec<u32>,
+}
+
+impl Partition<'_> {
+    // Each wave drains its queue before splitting each original class at most once.
+    // Membership in the largest piece follows from the parent and all its siblings.
+    fn schedule(&mut self, retained: usize, new: usize) using alloc: Alloc<'_> {
+        debug_assert!(!self.classes[retained].in_worklist);
+        let children = new..self.classes.len();
+        let mut omit = retained;
+        for cid in children.clone() {
+            if self.classes[cid].len > self.classes[omit].len {
+                omit = cid;
+            }
+        }
+        for cid in core::iter::once(retained).chain(children) {
+            if cid != omit {
+                self.classes[cid].in_worklist = true;
+                self.worklist.push(index(cid));
+            }
+        }
+    }
+
+    fn split(&mut self, cid: usize, touches: &[Touch], signatures: &[Signature])
+    using alloc: Alloc<'_> {
+        let new = self.classes.len();
+        let mut groups = signatures.chunk_by(|a, b| a.same(*b, touches));
+        // The empty signature stays put. If everyone was touched, retain the
+        // first group instead, so no split ever creates an empty class.
+        if signatures.len() == idx(self.classes[cid].len) {
+            let _ = groups.next();
+        }
+        for group in groups {
+            let child = index(self.classes.len());
+            let parent = &mut self.classes[cid];
+            let len = index(group.len());
+            parent.len -= len;
+            let start = parent.start + parent.len;
+            for (offset, sig) in group.iter().enumerate() {
+                let caller = touches[sig.start].1;
+                let from = idx(self.loc[idx(caller)]);
+                let to = idx(start) + offset;
+                let displaced = self.elems[to];
+                self.elems.swap(from, to);
+                self.loc[idx(displaced)] = index(from);
+                self.loc[idx(caller)] = index(to);
+                self.class_of[idx(caller)] = child;
+            }
+            self.classes.push(ClassSpan { start, len, in_worklist: false });
+        }
+        if self.classes.len() != new {
+            self.schedule(cid, new);
+        }
+    }
+
+    fn reverse_edges(
+        &self,
+        records: &Records<'_, '_>,
+        member_to_pos: &[u32],
+        mut emit: impl FnMut(usize, RevEdge),
+    ) {
+        // Normalize FuncClass to the actual position here. All other variants
+        // (including self references and out-of-order symbols) are static.
+        let position = |member| {
+            let pos = member_to_pos[idx(member)];
+            (pos != u32::MAX).then_some(pos)
+        };
+        for (p, &cid) in self.class_of.iter().enumerate() {
+            if self.classes[idx(cid)].len == 1 {
+                continue;
+            }
+            let caller = index(p);
+            let member = records.member(caller);
+            for (i, target) in target_uses(member.record).enumerate() {
+                if let TargetNorm::FuncClass(q) = records.resolve_target_norm(member, target, &position) {
+                    emit(idx(q), RevEdge { caller, use_idx: index(i) });
+                }
+            }
+        }
+    }
+}
+
+fn refine_splits(
+    records: &Records<'_, '_>,
+    member_to_pos: &[u32],
+    rep: &mut [u32],
+    class_of: &mut [u32],
+    stats: &mut IcfStats,
+    _work: &mut RefinementWork,
+) using alloc: Alloc<'_> {
+    let n = rep.len();
+    let mut elems = LinearGuard::new(CapVec::from_elem(u32::MAX, n), move |v| v.drop_with(alloc));
+    let mut loc = LinearGuard::new(CapVec::from_elem(0u32, n), move |v| v.drop_with(alloc));
+    let mut classes = LinearGuard::new(CapVec::with_capacity(n), move |v| v.drop_with(alloc));
+    let mut worklist = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    let mut part = Partition {
+        elems: elems.as_mut_slice(), loc: loc.as_mut_slice(), class_of,
+        classes: &mut classes, worklist: &mut worklist,
+    };
+
+    // Representatives precede their peers. Use loc to translate them to dense
+    // ids, and temporarily store the structural parent in each span's start.
+    for p in 0..n {
+        let canonical = idx(part.class_of[p]);
+        if canonical == p {
+            part.loc[p] = index(part.classes.len());
+            part.classes.push(ClassSpan { start: rep[p], len: 0, in_worklist: false });
+        }
+        let cid = part.loc[canonical];
+        part.class_of[p] = cid;
+        part.classes[idx(cid)].len += 1;
+    }
+    // Before scattering, elems[parent] is the largest child. Ascending ids
+    // and strict comparison omit exactly one child even for equal sizes.
+    for (cid, class) in part.classes.iter().enumerate() {
+        let largest = &mut part.elems[idx(class.start)];
+        if *largest == u32::MAX || class.len > part.classes[idx(*largest)].len {
+            *largest = index(cid);
+        }
+    }
+    let mut end = 0;
+    for (cid, class) in part.classes.iter_mut().enumerate() {
+        if part.elems[idx(class.start)] != index(cid) {
+            class.in_worklist = true;
+            part.worklist.push(index(cid));
+        }
+        end += class.len;
+        class.start = end;
+    }
+    for p in (0..n).rev() {
+        let class = &mut part.classes[idx(part.class_of[p])];
+        class.start -= 1;
+        part.loc[p] = class.start;
+        part.elems[idx(class.start)] = index(p);
+    }
+
+    // Count into end offsets, then fill backwards to leave start offsets.
+    let mut rev_off = LinearGuard::new(CapVec::from_elem(0usize, n + 1), move |v| v.drop_with(alloc));
+    part.reverse_edges(records, member_to_pos, |q, _| rev_off[q] += 1);
+    for q in 1..=n {
+        let prev = rev_off[q - 1];
+        rev_off[q] += prev;
+    }
+    let mut rev_edges = LinearGuard::new(
+        CapVec::from_elem(RevEdge { caller: 0, use_idx: 0 }, rev_off[n]),
+        move |v| v.drop_with(alloc),
+    );
+    part.reverse_edges(records, member_to_pos, |q, edge| {
+        rev_off[q] -= 1;
+        rev_edges[rev_off[q]] = edge;
+    });
+
+    let mut touches = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    let mut touch_scratch = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    let mut signatures = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    let mut sig_scratch = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+    let mut wl_head = 0;
+    while wl_head < part.worklist.len() {
+        let wave_end = part.worklist.len();
+        let wave = &part.worklist.as_slice()[wl_head..wave_end];
+        for &splitter in wave {
+            part.classes[idx(splitter)].in_worklist = false;
+        }
+        // Freeze the whole wave before splitting any callers. Splitters are
+        // disjoint, so each (caller, use index) contributes at most one touch.
+        touches.clear();
+        for &splitter in wave {
+            for &pos in &part.elems[part.classes[idx(splitter)].positions()] {
+                let q = idx(pos);
+                for edge in &rev_edges.as_slice()[rev_off[q]..rev_off[q + 1]] {
+                    #[cfg(test)]
+                    {
+                        _work.touches += 1;
+                    }
+                    let cid = part.class_of[idx(edge.caller)];
+                    if part.classes[idx(cid)].len > 1 {
+                        touches.push((cid, edge.caller, edge.use_idx, splitter));
+                    }
+                }
+            }
+        }
+        wl_head = wave_end;
+        sort_words(touches.as_mut_slice(), &mut touch_scratch, |(c, p, i, s)| [c, p, i, s]);
+        for class in touches.as_slice().chunk_by(|a, b| a.0 == b.0) {
+            group_signatures(class, &mut signatures, &mut sig_scratch);
+            part.split(idx(class[0].0), class, signatures.as_slice());
+        }
+        stats.icf_rounds += 1;
+    }
+    for class in part.classes.iter() {
+        let positions = &part.elems[class.positions()];
+        let canonical = *positions.iter().min().expect("nonempty ICF class");
+        for &p in positions {
+            rep[idx(p)] = canonical;
+        }
+    }
+}
+
 pub(crate) fn fold_records_fixed_point_par<R: ExportRunner>(
     members: &[Member<'_>],
     order: &[u32],
@@ -563,15 +894,30 @@ pub(crate) fn fold_records_fixed_point_par<R: ExportRunner>(
     runner: &R,
 ) -> IcfPlan using alloc: Alloc<'_> {
     let records = Records { members, order, by_symbol, data, by_target, data_dedup };
-    let n = order.len();
-    assert!(u32::try_from(n).is_ok(), "ICF order exceeds the u32 position space");
-    let mut member_to_pos = LinearGuard::new(
-        CapVec::from_elem(u32::MAX, members.len()),
+    fold_records(&records, pinned_symbols, is_x86_64, runner, &mut RefinementWork::default())
+}
+
+fn member_positions(records: &Records<'_, '_>) -> CapVec<u32> using alloc: Alloc<'_> {
+    let mut positions = LinearGuard::new(
+        CapVec::from_elem(u32::MAX, records.members.len()),
         move |v| v.drop_with(alloc),
     );
-    for (pos, &member) in order.iter().enumerate() {
-        member_to_pos[idx(member)] = index(pos);
+    for (pos, &member) in records.order.iter().enumerate() {
+        positions[idx(member)] = index(pos);
     }
+    LinearGuard::dismiss(positions)
+}
+
+fn fold_records(
+    records: &Records<'_, '_>,
+    pinned_symbols: &[Symbol],
+    is_x86_64: bool,
+    runner: &impl ExportRunner,
+    work: &mut RefinementWork,
+) -> IcfPlan using alloc: Alloc<'_> {
+    let n = records.order.len();
+    assert!(u32::try_from(n).is_ok(), "ICF order exceeds the u32 position space");
+    let member_to_pos = LinearGuard::new(member_positions(records), move |v| v.drop_with(alloc));
     let member_to_pos = member_to_pos.as_slice();
     let mut structures = LinearGuard::new(
         CapVec::from_elem(Entry::default(), n),
@@ -587,14 +933,14 @@ pub(crate) fn fold_records_fixed_point_par<R: ExportRunner>(
         }
         hash
     });
-    let mut class_count = partition(structures.as_slice(), rep.as_mut_slice(), |a, b| {
+    let class_count = partition(structures.as_slice(), rep.as_mut_slice(), |a, b| {
         let a = records.member(a);
         let b = records.member(b);
         !is_pinned(a.symbol) && !is_pinned(b.symbol) && same_structure(&a.record, &b.record)
     });
 
     let mut stats = IcfStats::default();
-    if let Some(plan) = data_dedup {
+    if let Some(plan) = records.data_dedup {
         stats.rodata_deduped_items = plan.deduped_items;
         stats.rodata_deduped_bytes = plan.deduped_bytes;
     }
@@ -604,31 +950,29 @@ pub(crate) fn fold_records_fixed_point_par<R: ExportRunner>(
             move |v| v.drop_with(alloc),
         );
         let mut next = LinearGuard::new(CapVec::from_elem(0u32, n), move |v| v.drop_with(alloc));
-        // Refinement only splits classes, so each nonterminal round increases the count.
-        loop {
-            let classes = rep.as_slice();
-            let class_of = |member| function_class(member_to_pos, classes, member);
-            hash_positions(runner, entries.as_mut_slice(), |pos| {
-                let member = records.member(pos);
-                let mut hash = Digest::new();
-                hash.word(u64::from(classes[idx(pos)]));
-                for target in target_uses(member.record) {
-                    records.resolve_target_norm(member, target, &class_of).mix(&mut hash);
-                }
-                hash
-            });
-            let refined = partition(entries.as_slice(), next.as_mut_slice(), |a, b| {
-                classes[idx(a)] == classes[idx(b)]
-                    && records.same_targets_under_classes(
-                        records.member(a), records.member(b), &class_of,
-                    )
-            });
-            rep.as_mut_slice().copy_from_slice(next.as_slice());
-            stats.icf_rounds += 1;
-            if refined == class_count {
-                break;
+        let classes = rep.as_slice();
+        let class_of = |member| function_class(member_to_pos, classes, member);
+        hash_positions(runner, entries.as_mut_slice(), |pos| {
+            let member = records.member(pos);
+            let mut hash = Digest::new();
+            hash.word(u64::from(classes[idx(pos)]));
+            for target in target_uses(member.record) {
+                records.resolve_target_norm(member, target, &class_of).mix(&mut hash);
             }
-            class_count = refined;
+            hash
+        });
+        let refined = partition(entries.as_slice(), next.as_mut_slice(), |a, b| {
+            classes[idx(a)] == classes[idx(b)]
+                && records.same_targets_under_classes(
+                    records.member(a), records.member(b), &class_of,
+                )
+        });
+        drop(entries);
+        stats.icf_rounds += 1;
+        if refined != class_count {
+            refine_splits(
+                records, member_to_pos, rep.as_mut_slice(), next.as_mut_slice(), &mut stats, work,
+            );
         }
     }
 
@@ -636,7 +980,7 @@ pub(crate) fn fold_records_fixed_point_par<R: ExportRunner>(
     let class_of = |member| function_class(member_to_pos, rep.as_slice(), member);
     let thunk_bytes = if is_x86_64 { 12 } else { 16 };
     let param_groups = discover_param_groups(
-        &records, structures.as_slice(), rep.as_slice(), &class_of, pinned_symbols,
+        records, structures.as_slice(), rep.as_slice(), &class_of, pinned_symbols,
         thunk_bytes, &mut stats,
     );
     IcfPlan { rep: LinearGuard::dismiss(rep), param_groups, stats }
@@ -659,7 +1003,11 @@ pub fn verify_icf_soundness(
         return Err((boundary, boundary));
     }
     let records = Records { members, order, by_symbol, data, by_target, data_dedup };
-    let class_of = |member| order.iter().position(|&i| i == member).map(|p| rep[p]);
+    let alloc = blaze_own::testing::heap().alloc();
+    let member_to_pos = with alloc = alloc {
+        LinearGuard::new(member_positions(&records), move |v| v.drop_with(alloc))
+    };
+    let class_of = |member| function_class(member_to_pos.as_slice(), rep, member);
     for (pos, &canonical) in rep.iter().enumerate() {
         let pos = index(pos);
         if canonical > pos || rep.get(idx(canonical)) != Some(&canonical) {
@@ -676,4 +1024,172 @@ pub fn verify_icf_soundness(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::par::SequentialExportRunner;
+    use blaze_tier::record::{
+        Declare, DeclaredKind, Declares, Emitted, Reloc, RelocKind, declare, encoded, read, seal,
+    };
+
+    struct Functions;
+
+    impl Declares for Functions {
+        fn declared(&self, _: Target) -> Option<Declare<'_>> {
+            Some(Declare { kind: DeclaredKind::Instance, item: 1, name: b"function" })
+        }
+    }
+
+    fn symbol(p: usize) -> Symbol {
+        let mut bytes = [0; 32];
+        bytes[..4].copy_from_slice(&index(p + 1).to_be_bytes());
+        Symbol(bytes)
+    }
+
+    fn check_graph(
+        count: usize,
+        calls: impl Fn(usize) -> [Option<usize>; 2],
+        check: impl FnOnce(&[u32]),
+    ) -> usize {
+        check_graph_in_order(count, calls, None, |rep, _| check(rep))
+    }
+
+    fn check_graph_in_order(
+        count: usize,
+        calls: impl Fn(usize) -> [Option<usize>; 2],
+        order: Option<&[u32]>,
+        check: impl FnOnce(&[u32], u32),
+    ) -> usize {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut bytes = LinearGuard::new(CapVec::with_capacity(count), move |v| v.drop_with(alloc));
+            for p in 0..count {
+                let mut emitted = Emitted::new_in(alloc);
+                for q in calls(p).into_iter().flatten() {
+                    let at = index(emitted.code.len());
+                    emitted.code.extend_from_slice(&0x9400_0000u32.to_le_bytes());
+                    let target = emitted.target(Target { space: Space::Func, symbol: symbol(q) });
+                    emitted.relocs.push(Reloc {
+                        at, in_relro: false, kind: RelocKind::Branch26, target, addend: 0,
+                    });
+                }
+                emitted.code.extend_from_slice(&0xD65F_03C0u32.to_le_bytes());
+                declare(&mut emitted, &Functions).unwrap();
+                bytes.push(encoded(&seal(emitted).unwrap(), alloc));
+            }
+            let mut members = LinearGuard::new(CapVec::with_capacity(count), move |v| v.drop_with(alloc));
+            let mut by_symbol = LinearGuard::new(CapVec::with_capacity(count), move |v| v.drop_with(alloc));
+            for (p, record) in bytes.iter().enumerate() {
+                members.push(Member {
+                    symbol: symbol(p), record: read(record.as_slice()).unwrap(), tier: None,
+                });
+                by_symbol.push(index(p));
+            }
+            // Big-endian symbols stay sorted by member number for every layout.
+            let by_symbol = by_symbol.as_slice();
+            let records = Records {
+                members: members.as_slice(), order: order.unwrap_or(by_symbol), by_symbol,
+                data: &[], by_target: &[], data_dedup: None,
+            };
+            let mut work = RefinementWork::default();
+            let plan = LinearGuard::new(
+                fold_records(&records, &[], false, &SequentialExportRunner, &mut work),
+                move |v| with alloc = alloc { v.free() },
+            );
+            assert_eq!(verify_icf_soundness(
+                records.members, records.order, records.by_symbol, &[], &[], None, plan.rep.as_slice(),
+            ), Ok(()));
+            check(plan.rep.as_slice(), plan.stats.icf_rounds);
+            work.touches
+        }
+    }
+
+    #[test]
+    fn permutations_preserve_folded_pairs_and_rounds() {
+        // Splitters 1 and 2 distinguish 5/6 at the same site. Both 5/6 and
+        // 7/8 are queued too, so mutating either mid-wave can skip a round.
+        let calls = [
+            [None, None],
+            [Some(0), None], [Some(1), None], [Some(3), None], [Some(4), None],
+            [Some(1), Some(0)], [Some(2), Some(0)],
+            [Some(5), Some(1)], [Some(6), Some(1)],
+            [Some(7), Some(0)], [Some(8), Some(0)], [Some(7), Some(0)],
+        ];
+        let classes = [0usize, 1, 2, 3, 3, 5, 6, 7, 8, 9, 10, 9];
+        for order in [
+            [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+            [11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+            [2, 8, 4, 6, 0, 11, 5, 10, 3, 1, 9, 7],
+        ] {
+            check_graph_in_order(calls.len(), |p| calls[p], Some(&order), |rep, rounds| {
+                let mut first = [u32::MAX; 12];
+                for (p, &member) in order.iter().enumerate() {
+                    let class = classes[idx(member)];
+                    first[class] = first[class].min(index(p));
+                    assert_eq!(rep[p], first[class], "member {member} in {order:?}");
+                }
+                // Initial partition, three successive splits, then the final drain.
+                assert_eq!(rounds, 5, "order {order:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn twin_wrapper_chains_scale_with_affected_calls() {
+        let chain = |n: usize| check_graph(
+            2 * n,
+            |p| [((p + 1) % n != 0).then_some(p + 1), None],
+            |rep| {
+                for i in 0..n {
+                    assert_eq!(rep[i], index(i));
+                    assert_eq!(rep[n + i], index(i));
+                }
+            },
+        );
+        let small = chain(64);
+        let large = chain(512);
+        assert!(small > 0 && large > 0);
+        assert!(large <= 16 * small, "reverse-edge touches grew from {small} to {large}");
+    }
+
+    #[test]
+    fn colliding_site_hashes_still_group_by_exact_positions() {
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut touches = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+            let mut signatures = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+            let mut scratch = LinearGuard::new(CapVec::new(), move |v| v.drop_with(alloc));
+            // Cancel each prefix hash with the final splitter. Both signatures
+            // use identical positions, so only the splitter ids distinguish them.
+            let mix = 0x9e37_79b9u32;
+            for caller in 0..64u32 {
+                let first = caller % 2;
+                let prefix = (first.wrapping_mul(mix) ^ 1).wrapping_mul(mix);
+                touches.push((0, caller, 0, first));
+                touches.push((0, caller, 1, prefix));
+            }
+            let touches = touches.as_slice();
+            group_signatures(touches, &mut signatures, &mut scratch);
+            assert_eq!(signatures[0].hash, signatures[32].hash);
+            let mut groups = signatures.as_slice().chunk_by(|a, b| a.same(*b, touches));
+            assert_eq!(groups.next().unwrap().len(), 32);
+            assert_eq!(groups.next().unwrap().len(), 32);
+            assert!(groups.next().is_none());
+        }
+    }
+
+    #[test]
+    fn swapped_call_sites_distinguish_round_one_children() {
+        // a calls itself, b calls a. Only round one distinguishes their targets.
+        let calls = [
+            [Some(2), Some(3)], [Some(3), Some(2)], [Some(2), None], [Some(2), None],
+        ];
+        let touches = check_graph(calls.len(), |p| calls[p], |rep| {
+            assert_ne!(rep[2], rep[3]);
+            assert_ne!(rep[0], rep[1]);
+        });
+        assert_eq!(touches, 2);
+    }
 }
