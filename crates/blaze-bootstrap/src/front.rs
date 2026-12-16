@@ -9086,6 +9086,110 @@ enum Edges<'r, 's> {
     Selected(&'r [InstanceKey]),
 }
 
+/// RefIds index mixed-kind records. Function places independently index both
+/// Built::refs and the worker's keys. Keep the original order of each. The
+/// cache and inliner read even unused records, so remove dead rows as well.
+fn copy_reachable<'a>(
+    original: blaze_lir::Verified<'_>,
+    places: &mut [u32],
+    name: &str,
+    scratch: Alloc<'_>,
+    alloc: Alloc<'a>,
+) -> Result<blaze_lir::VerifiedFunc<Alloc<'a>>, BootstrapError<'a>> {
+    use blaze_lir::func::{AsmOperandKind, RefKind};
+    use blaze_lir::{Field, Layout, Op};
+
+    // RefId is always the first operand. Reject future layouts that would
+    // silently hide a second edge, without rescanning layouts per instruction.
+    const HAS_REF: [bool; Op::COUNT] = {
+        let mut result = [false; Op::COUNT];
+        let mut op = 0;
+        while op < Op::COUNT {
+            let fields = blaze_lir::op::INFOS[op].layout.fields();
+            let mut i = 0;
+            while i < fields.len() {
+                if matches!(fields[i], Field::Ref) {
+                    assert!(i == 0);
+                    result[op] = true;
+                }
+                i += 1;
+            }
+            op += 1;
+        }
+        result
+    };
+    if places.is_empty() { return Ok(original.to_verified_in(alloc)); }
+    let view = original.view();
+    let mut ids = Buffer::from_elem_in(u32::MAX, view.refs.len(), scratch);
+    for (at, &op) in view.ops.iter().enumerate() {
+        if HAS_REF[op as usize] {
+            ids[view.operands(at).reference().index()] = 0;
+        }
+    }
+    for reloc in view.data_relocs {
+        ids[reloc.target as usize] = 0;
+    }
+    for operand in view.asm_operands {
+        if operand.kind == AsmOperandKind::Sym as u8 {
+            ids[operand.aux as usize] = 0;
+        }
+    }
+
+    places.fill(u32::MAX);
+    let mut kept = 0;
+    for (rec, id) in view.refs.iter().zip(ids.iter_mut()) {
+        if rec.kind == RefKind::Func as u32 {
+            if *id == u32::MAX { continue; }
+            places[rec.place as usize] = 0;
+        }
+        *id = kept;
+        kept += 1;
+    }
+    let mut next = 0;
+    for place in places.iter_mut() {
+        if *place != u32::MAX {
+            *place = next;
+            next += 1;
+        }
+    }
+    if kept as usize == view.refs.len() && next as usize == places.len() {
+        return Ok(original.to_verified_in(alloc));
+    }
+
+    let mut compact = view.to_func_in(scratch);
+    for (&rec, &id) in view.refs.iter().zip(ids.iter()) {
+        if id == u32::MAX { continue; }
+        let row = &mut compact.refs[id as usize];
+        *row = rec;
+        if rec.kind == RefKind::Func as u32 {
+            row.place = places[rec.place as usize];
+        }
+    }
+    compact.refs.truncate(kept as usize);
+    // Read from the original, even if two calls share an extra offset.
+    for (at, &op) in view.ops.iter().enumerate() {
+        if !HAS_REF[op as usize] { continue; }
+        let id = ids[view.operands(at).reference().index()];
+        match view.op(at).info().layout {
+            Layout::Data(_) => compact.data[at] = id,
+            Layout::Extra(_) => compact.extra[view.data[at] as usize] = id,
+            Layout::None => unreachable!("reference without operands"),
+        }
+    }
+    for reloc in compact.data_relocs.iter_mut() {
+        reloc.target = ids[reloc.target as usize];
+    }
+    for operand in compact.asm_operands.iter_mut() {
+        if operand.kind == AsmOperandKind::Sym as u8 {
+            operand.aux = ids[operand.aux as usize];
+        }
+    }
+    let verified = blaze_lir::verify_in(compact.view(), scratch).map_err(|err| {
+        BootstrapError::Build(fmt_msg(format_args!("invalid reference remap for `{name}`: {err}"), alloc))
+    })?;
+    Ok(verified.to_verified_in(alloc))
+}
+
 /// Price small wrappers after eliminating ABI temporaries. Doing this
 /// once at the ownership transfer keeps every caller from redoing the work.
 pub(crate) fn prepare_inline_body<'a>(
@@ -9094,12 +9198,18 @@ pub(crate) fn prepare_inline_body<'a>(
     name: &str,
     arena: &mut blaze_own::HeapArena,
     bump: Bump<'a>,
+    places: &mut [u32],
 ) -> Result<(blaze_lir::VerifiedFunc<Alloc<'a>>, &'a [blaze_code::record::TrapSource]), BootstrapError<'a>> {
     use blaze_lir::{Block, BlockKind, Op};
     use blaze_lir::func::Inline;
 
     let alloc = bump.alloc();
-    let unchanged = || (original.to_verified_in(alloc), &*bump.alloc_slice_copy(traps));
+    arena.reset();
+    let scratch = arena.alloc();
+    let mut unchanged = || {
+        let func = copy_reachable(original, places, name, scratch, alloc)?;
+        Ok((func, &*bump.alloc_slice_copy(traps)))
+    };
     let view = original.view();
     let inline = FnAttrs(view.head.attrs).inline();
     let limit = blaze_lir::inline::InlinePolicy::default().max_callee_insts as usize;
@@ -9113,7 +9223,7 @@ pub(crate) fn prepare_inline_body<'a>(
         || !view.data_relocs.is_empty() || !view.asm_operands.is_empty()
         || view.ops.contains(&Op::FuncAddr.to_byte())
     {
-        return Ok(unchanged());
+        return unchanged();
     }
     // A cold bounds failure is ordinary control flow. Keep unwind edges
     // out of this pass, and track trap identities across CFG pruning.
@@ -9123,11 +9233,9 @@ pub(crate) fn prepare_inline_body<'a>(
             || !matches!(view.op(view.terminator(block)),
                 Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Trap | Op::Unreachable)
         {
-            return Ok(unchanged());
+            return unchanged();
         }
     }
-    arena.reset();
-    let scratch = arena.alloc();
     let mut mapping = crate::codegen::TrapSources::new(scratch);
     let trap_error = |err| BootstrapError::Build(fmt_msg(
         format_args!("mapping traps in inline body `{name}`: {err}"), alloc,
@@ -9144,9 +9252,109 @@ pub(crate) fn prepare_inline_body<'a>(
         BootstrapError::Build(fmt_msg(format_args!("invalid simplified LIR for `{name}`: {err}"), alloc))
     })?;
     if compact.view().len() >= view.len() {
-        return Ok(unchanged());
+        return unchanged();
     }
-    Ok((verified.to_verified_in(alloc), bump.alloc_slice_copy(&sources)))
+    Ok((copy_reachable(verified, places, name, scratch, alloc)?, bump.alloc_slice_copy(&sources)))
+}
+
+#[cfg(test)]
+#[test]
+fn unused_place_before_relocation_and_asm_symbol_shifts_both_targets() {
+    use blaze_lir::builder::{AsmOperand, AsmPiece, DataReloc, Param, RegKind, Variadic};
+    use blaze_lir::func::{AsmOperandKind, Conv, RefKind};
+    use blaze_lir::{BlockKind, Builder, Full, Ty};
+
+    let arena = blaze_own::HeapArena::new();
+    let mut b = Builder::<_, Full>::new_in(64, arena.alloc());
+    let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::PTR)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let _ = b.reference(RefKind::Func, 0);
+    let symbol = b.reference(RefKind::Func, 2);
+    let target = b.reference(RefKind::Func, 1);
+    let data = b.data(&[0; 8], 3, &[DataReloc { offset: 0, target, addend: 0 }]);
+    let asm = b.asm_block(
+        &[AsmPiece::Operand { index: 0, modifier: None }],
+        &[AsmOperand { kind: AsmOperandKind::Sym, reg: "", reg_kind: RegKind::Reg, aux: symbol.0 }],
+        0, "",
+    );
+    b.asm(asm, Ty::NONE, &[]);
+    let ptr = b.data_addr(data);
+    b.ret(&[ptr]);
+    let raw = b.finish_verified().unwrap();
+    let mut places = [0; 3];
+    let (func, _) = prepare_inline_body(
+        raw.verified(), &[], "relocs", &mut blaze_own::HeapArena::new(), arena.bump(), &mut places,
+    ).unwrap();
+    let view = func.view();
+    assert_eq!(places, [u32::MAX, 0, 1]);
+    assert_eq!(view.refs[view.data_relocs[0].target as usize].place, 0);
+    assert_eq!(view.refs[view.asm_operands[0].aux as usize].place, 1);
+    assert_eq!(view.reference(view.operands(ptr.index()).reference()).kind, RefKind::Data as u32);
+}
+
+#[cfg(test)]
+#[test]
+fn dead_call_never_reaches_discovery_and_live_places_keep_fifo_order() {
+    use blaze_lir::builder::{MemAttrs, Param, Variadic};
+    use blaze_lir::func::{Conv, RefKind, SlotKind};
+    use blaze_lir::{BlockKind, Builder, Flags, Full, IntCond, Op, Ty};
+
+    let arena = blaze_own::HeapArena::new();
+    let alloc = arena.alloc();
+    let mut b = Builder::<_, Full>::new_in(64, alloc);
+    let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I8)]);
+    b.set_signature(sig);
+    let entry = b.create_block(BlockKind::Normal);
+    let dead = b.create_block(BlockKind::Cold);
+    let live = b.create_block(BlockKind::Normal);
+    b.begin(entry);
+    let zero = b.iconst(Ty::I8, 0);
+    let check = b.icmp(IntCond::Eq, zero, zero);
+    b.br(Flags::NONE, check, (live, &[]), (dead, &[]));
+    b.begin(dead);
+    let gone = b.reference(RefKind::Func, 1);
+    let result = b.call(Flags::NONE, gone, sig, &[]);
+    b.ret(&[result]);
+    b.begin(live);
+    // RefId order differs from function place order, with an intervening static.
+    let last = b.reference(RefKind::Func, 2);
+    let _ = b.reference(RefKind::Static, 0);
+    let first = b.reference(RefKind::Func, 0);
+    let x = b.call(Flags::NONE, last, sig, &[]);
+    let y = b.call(Flags::NONE, first, sig, &[]);
+    let mut value = b.binary(Op::Add, Flags::NONE, x, y);
+    let slot = b.slot(1, 0, SlotKind::Temp);
+    let addr = b.slot_addr(slot);
+    for _ in 0..16 {
+        b.store(Flags::NONE, value, addr, 0, MemAttrs::aligned(0));
+        value = b.load(Ty::I8, Flags::NONE, addr, 0, MemAttrs::aligned(0));
+    }
+    b.ret(&[value]);
+    let raw = b.finish_verified().unwrap();
+    let mut seen = with alloc = alloc { Reachability::new(3) };
+    let items = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(0) });
+    let mut ground = PortableTys::new_in(alloc);
+    let args = ground.intern_list(&[]).unwrap();
+    let (func, _) = seen.prepare_edges(raw.verified(), &[], "wrapper", arena.bump(), 3, |seen, place| {
+        let instance = Instance { item: ItemKey(10 + place as u128), args };
+        let key = seen.key(instance, ground.view(), alloc)?;
+        seen.discover(&items, key, instance, alloc)
+    }).unwrap();
+    assert_eq!(seen.queue.len(), 2);
+    assert_eq!(seen.queue[0].1.item, ItemKey(10));
+    assert_eq!(seen.queue[1].1.item, ItemKey(12));
+    assert_eq!(seen.refs.as_slice(), &[0, 1]);
+    let view = func.view();
+    let mut calls = (0..view.len()).filter(|&at| view.op(at) == Op::Call)
+        .map(|at| view.reference(view.operands(at).reference()).place);
+    assert_eq!(calls.next(), Some(1));
+    assert_eq!(calls.next(), Some(0));
+    assert_eq!(calls.next(), None);
+    assert_eq!(view.refs.len(), 3);
+    assert_eq!(view.refs[1].kind, RefKind::Static as u32);
+    assert_eq!(view.refs[1].place, 0);
 }
 
 impl<'s, 'a> Reachability<'s, 'a> {
@@ -9191,27 +9399,25 @@ impl<'s, 'a> Reachability<'s, 'a> {
         display_name: &'a str,
         export_c_name: Option<&'a str>,
     ) -> Result<(), BootstrapError<'a>> {
-        for (place, &callee) in built.refs.iter().enumerate() {
-            // Selection and structural hashing can run ahead. Only this loop
-            // assigns discovery parents, queue rows and reference places.
-            let row = match edges {
-                Edges::Pending(cache) => self.enqueue(world, callee, ground, cache)?,
-                Edges::Selected(keys) => {
-                    let key = keys[place];
-                    let existing = *self.keys.entry(callee).or_insert(key);
-                    assert!(existing == key);
-                    self.discover(&world.items, key, callee, world.alloc)?
+        let (func, traps) = self.prepare_edges(
+            built.func.verified(), &built.traps, display_name, world.bump, built.refs.len(),
+            |seen, place| {
+                let callee = built.refs[place];
+                match edges {
+                    Edges::Pending(cache) => seen.enqueue(world, callee, ground, cache),
+                    Edges::Selected(keys) => {
+                        let key = keys[place];
+                        let existing = *seen.keys.entry(callee).or_insert(key);
+                        assert!(existing == key);
+                        seen.discover(&world.items, key, callee, world.alloc)
+                    }
                 }
-            };
-            with alloc = self.storage { self.refs.push(row as u32); }
-        }
+            },
+        )?;
         for &item in built.statics.iter().chain(built.thread_locals.iter()) {
             statics.reach(world, item, world.alloc)?;
         }
         let (key, _) = self.queue[self.current];
-        let (func, traps) = prepare_inline_body(
-            built.func.verified(), &built.traps, display_name, &mut self.scratch, world.bump,
-        )?;
         self.finish_local(functions, CompiledFn {
             symbol: Symbol(key.0.0),
             display_name,
@@ -9224,6 +9430,31 @@ impl<'s, 'a> Reachability<'s, 'a> {
             foreign: &[],
         });
         Ok(())
+    }
+
+    fn prepare_edges(
+        &mut self,
+        original: blaze_lir::Verified<'_>,
+        traps: &[blaze_code::record::TrapSource],
+        name: &str,
+        bump: Bump<'a>,
+        count: usize,
+        mut enqueue: impl FnMut(&mut Self, usize) -> Result<usize, BootstrapError<'a>>,
+    ) -> Result<(blaze_lir::VerifiedFunc<Alloc<'a>>, &'a [blaze_code::record::TrapSource]), BootstrapError<'a>> {
+        // Use the unpublished tail as the old-to-new map. It survives the
+        // scratch reset in enqueue. Unchanged bodies keep every place.
+        let start = self.refs.len();
+        with alloc = self.storage { self.refs.resize(start + count, 0); }
+        let prepared = prepare_inline_body(original, traps, name, &mut self.scratch, bump, &mut self.refs[start..])?;
+        let mut end = start;
+        for index in start..self.refs.len() {
+            if self.refs[index] == u32::MAX { continue; }
+            let row = enqueue(self, index - start)?;
+            self.refs[end] = row as u32;
+            end += 1;
+        }
+        self.refs.truncate(end);
+        Ok(prepared)
     }
 
     fn finish_local(&mut self, functions: &mut Buffer<'a, CompiledFn<'a>>, function: CompiledFn<'a>) {

@@ -184,28 +184,6 @@ impl BootstrapDeclares<'_, '_> {
         self.shapes.representative(i).expect("missing bootstrap shape row").0
     }
 
-    fn pointer_declaration<'s>(
-        view: &CompiledWorldView<'_, ()>,
-        sources: &[Result<IndexedSource<'_>, SiteGap>],
-        i: usize,
-        files: &mut [Option<Map<u32, (), FixedState, Alloc<'s>>>],
-        alloc: Alloc<'s>,
-    ) -> Option<(ItemKey, bool)> {
-        let row = view.fn_emit_view(WorldFnId(i as u32))?;
-        let owner = view.outline(WorldItemId(row.checked.fn_item))?;
-        if owner.parent_item != u32::MAX || owner.span_len == 0 {
-            return None;
-        }
-        let source = sources.get(owner.file_id as usize)?.as_ref().ok()?;
-        let end = owner.span_start.checked_add(owner.span_len)?;
-        let text = source.text.get(owner.span_start as usize..end as usize)?;
-        let nonnull = crate::lower::pointer_identity(text)?;
-        let starts = files.get_mut(owner.file_id as usize)?
-            .get_or_insert_with(|| crate::lower::free_function_starts(source.text, alloc));
-        starts.get(&owner.span_start)?;
-        Some((ItemKey(owner.item_key), nonnull))
-    }
-
     /// Finish the escape scan before interning even the first body. A later
     /// function, a promoted constant or a vtable can expose an earlier address.
     fn plan_shapes(&mut self, target: TargetSpec) -> Option<()> using alloc: Alloc<'_> {
@@ -253,13 +231,6 @@ impl BootstrapDeclares<'_, '_> {
             }
         }
         let functions = &self.program.functions;
-        let mut files = LinearGuard::new(
-            cap::Vec::with_capacity(self.files.len()),
-            move |v| v.drop_with(alloc),
-        );
-        for _ in 0..self.files.len() {
-            files.push(None);
-        }
         for (i, &escaped) in taken.iter().enumerate() {
             let f = &functions[i];
             if escaped {
@@ -271,15 +242,13 @@ impl BootstrapDeclares<'_, '_> {
             {
                 self.shapes.push(Err(Refusal::UnknownBody));
             } else {
-                self.shapes.push_pointer_outline(
-                    abi, f.func.verified(),
-                    || Self::pointer_declaration(self.view, &self.files, i, files.as_mut_slice(), alloc)
-                        .ok_or(Refusal::UnknownBody),
-                    |first| {
-                        let other = &functions[first];
-                        (other.display_name == f.display_name).then(|| other.func.verified())
-                    },
-                );
+                // No imports: place p resolves to air_deps[p]. Require the
+                // complete ordered bindings in addition to identical LIR.
+                let deps = self.view.fn_emit_view(WorldFnId(i as u32))?.air_deps;
+                self.shapes.push_lowered(abi, f.func.verified(), deps, |first| {
+                    let row = self.view.fn_emit_view(WorldFnId(first as u32))?;
+                    Some((functions[first].func.verified(), row.air_deps))
+                });
             }
         }
         Some(())
@@ -293,7 +262,7 @@ impl BootstrapDeclares<'_, '_> {
 
 #[cfg(test)]
 #[test]
-fn only_private_direct_calls_share_a_pointer_instance() {
+fn distinct_private_definitions_share_exact_lir_without_source_text() {
     use crate::front::CompiledStatic;
     use blaze_build::compiled_world::{AirRow, CheckedBodyRow, CompiledWorldBuilder, OutlineRow};
     use blaze_export::DataWord;
@@ -303,12 +272,12 @@ fn only_private_direct_calls_share_a_pointer_instance() {
 
     let arena = HeapArena::new();
     let alloc = arena.alloc();
-    let source = "fn id<T>(p: *const T) -> *const T { p }";
     let mut world = CompiledWorldBuilder::new_in(alloc);
-    world.push_outline(OutlineRow {
-        item_key: 1, parent_item: u32::MAX, span_len: source.len() as u32,
-        ..OutlineRow::default()
-    }).unwrap();
+    for item_key in [1, 2] {
+        world.push_outline(OutlineRow {
+            item_key, parent_item: u32::MAX, ..OutlineRow::default()
+        }).unwrap();
+    }
     let mut functions = Buffer::new_in(alloc);
     let mut items = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
     // Only 1 and 2 may share. Caller 3 takes the address of 0 and calls 2.
@@ -336,12 +305,14 @@ fn only_private_direct_calls_share_a_pointer_instance() {
             b.ret(&[p]);
         }
         functions.push(CompiledFn {
-            symbol, display_name: "id", export_c_name: (i == 6).then_some("public_id"),
+            symbol, display_name: if i == 2 { "other" } else { "id" },
+            export_c_name: (i == 6).then_some("public_id"),
             func: b.finish_verified().unwrap(),
             traps: &[], statics: &[], thread_locals: &[], vtables: &[], foreign: &[],
         });
         assert!(items.insert(symbol, Definition::Function(WorldFnId(i))).is_none());
-        world.push_checked_body(CheckedBodyRow::default(), &[], &[], &[], &[], &[]).unwrap();
+        let checked = CheckedBodyRow { fn_item: u32::from(i == 2), ..CheckedBodyRow::default() };
+        world.push_checked_body(checked, &[], &[], &[], &[], &[]).unwrap();
         let deps = [WorldFnId(0), WorldFnId(2), WorldFnId(8)];
         let air = AirRow { fn_id: i, ..AirRow::default() };
         world.push_air(air, &[], if i == 3 { &deps } else { &[] }).unwrap();
@@ -365,10 +336,9 @@ fn only_private_direct_calls_share_a_pointer_instance() {
         static_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
         vtable_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
     };
-    let mut files = Buffer::new_in(alloc);
-    files.push(Ok(IndexedSource::new(source, alloc)));
     let mut runtime = BootstrapDeclares {
-        shapes: ShapeDeduper::new_in(alloc), view: &view, program: &program, files, items,
+        shapes: ShapeDeduper::new_in(alloc), view: &view, program: &program,
+        files: Buffer::new_in(alloc), items,
         descriptor: Symbol([11; 32]), getter: Symbol([12; 32]),
     };
     with alloc = alloc { runtime.plan_shapes(TargetSpec::LinuxX86_64).unwrap(); }
@@ -381,6 +351,7 @@ fn only_private_direct_calls_share_a_pointer_instance() {
     let stats = runtime.shapes.stats();
     assert_eq!((stats.nominal_instances, stats.canonical_shapes), (9, 8));
     assert_eq!((stats.address_taken, stats.externally_visible), (4, 2));
+    assert_eq!(stats.ineligible, 7);
     assert_eq!(stats.dedup_ratio(), 1.0 / 9.0);
     let deps = view.fn_emit_view(WorldFnId(3)).unwrap().air_deps;
     let names = BootstrapNames {
@@ -811,7 +782,7 @@ fn oversized_slot_wrapper_keeps_its_original_body() {
     b.ret(&[output]);
     let raw = b.finish_verified().unwrap();
     let (prepared, _) = crate::front::prepare_inline_body(
-        raw.verified(), &[], "large", &mut HeapArena::new(), arena.bump(),
+        raw.verified(), &[], "large", &mut HeapArena::new(), arena.bump(), &mut [],
     ).unwrap();
     assert_eq!(prepared.view(), raw.view());
 }
@@ -950,7 +921,7 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
         let (func, traps) = if repeated.is_some() && i == 1 {
             assert!(!blaze_lir::inline::tiny_body(raw.view()));
             let (compact, remapped) = crate::front::prepare_inline_body(
-                raw.verified(), traps, display_name, &mut HeapArena::new(), arena.bump(),
+                raw.verified(), traps, display_name, &mut HeapArena::new(), arena.bump(), &mut [0; 2],
             ).unwrap();
             assert!(blaze_lir::inline::tiny_body(compact.view()));
             assert_eq!(compact.view().head.attrs, raw.view().head.attrs);

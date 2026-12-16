@@ -8893,15 +8893,14 @@ fn checking<'f, 's: 'f>(
         puts += upstream.globals.commit(cx, &mut store)?;
         let read_world = bstd::mem::format_in!(frame, "{aux_read_root}.world");
         let prior_world = pointer.as_ref().filter(|_| !invalid_heads).map(|p| p.root);
-        let previous = publish::reopen(cx, &mut store, read_world.as_str(), prior_world, alloc)?;
+        let (previous, verified_frames) = publish::reopen(cx, &mut store, read_world.as_str(), prior_world, alloc)?;
         let carry = !fresh && !own_whole && !own_scoped && !did_project
             && base != crate::engine_ready_edit::StoredBase::OtherCheckout
             && matches!(chosen, crate::engine_ready_edit::Chosen::Wake { .. })
-            && stored.is_some();
-        let (frames, semantic_keys, relocated) = if carry
-            && let Some(frames) = publish::unchanged(&finished.answer, &records, &previous, alloc)?
-        {
-            (frames, SVec::new_in(alloc), SVec::new_in(alloc))
+            && stored.is_some()
+            && publish::unchanged(&finished.answer, &records, &previous, alloc)?;
+        let (frames, semantic_keys, relocated) = if carry {
+            (verified_frames, SVec::new_in(alloc), SVec::new_in(alloc))
         } else {
             let image = upstream.world.finish()?;
             let (frames, keys, moved, written) = publish::publish(
@@ -9214,15 +9213,26 @@ fn checking<'f, 's: 'f>(
         let same_own_root = !fresh && !own_whole && !own_scoped && base != crate::engine_ready_edit::StoredBase::OtherCheckout;
         if !save_skipped {
             let root = bstd::mem::format_in!(frame, "{answer_root}.world");
-            let mut directory = SVec::with_capacity_in(frames.len() + 2, alloc);
-            directory.push(saved.root);
-            if !frames.is_empty() {
-                // WorkspaceBase export starts from the answer root without a checkout name.
-                store.index_beside(cx, saved.root, &frames)?;
-                directory.push(publish::frame_index_key(saved.root));
+            let index = publish::frame_index_key(saved.root);
+            let retained = carry && prior_world == Some(saved.root)
+                && store.named(root.as_str())?.is_some_and(|keys| publish::same_directory(keys, saved.root, index, &frames))
+                && opened.lent.get(&blaze_cas::Key(index.0)).map_err(crate::store::PlaceError::from)?.is_some_and(|held| {
+                    held.namespace == blaze_keyed::kind::Namespace::LOCAL
+                        && blaze_keyed::kind::ReservedTag::Index.is(held.tag)
+                        && held.bytes.chunks(32).eq(frames.iter().map(|key| key.0.0.as_slice()))
+                })
+                && opened.lent.rely_root(root.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live();
+            if !retained {
+                let mut directory = SVec::with_capacity_in(frames.len() + 2, alloc);
+                directory.push(saved.root);
+                if !frames.is_empty() {
+                    // WorkspaceBase export starts from the answer root without a checkout name.
+                    store.index_beside(cx, saved.root, &frames)?;
+                    directory.push(index);
+                }
+                directory.extend_from_slice(&frames);
+                store.pin(root.as_str(), &directory)?;
             }
-            directory.extend_from_slice(&frames);
-            store.pin(root.as_str(), &directory)?;
             for (root, prior, next) in [
                 (grains_root.as_str(), grains_record, next_grains),
                 (members_root.as_str(), members_record, next_members),

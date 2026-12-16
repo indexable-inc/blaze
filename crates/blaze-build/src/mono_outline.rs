@@ -19,7 +19,6 @@ use blaze_typeck::{
 
 use crate::checked_lookup::{adjustments, expr_def};
 use crate::instance::{PtyMap, each_child, type_id_hash};
-use crate::shape_mono::{CanonicalShapeId, QuotientKey, Refusal, ShapeDeduper, TargetAbi};
 use crate::{Adts, BuildError, MonoOutlineTarget, Subst, UsingCap, UsingCapList, copy_written};
 
 /// Outlining policy for checked source. Reflection exclusions use stable item keys because
@@ -59,50 +58,6 @@ const MAX_TYPE_NODES: usize = 1 << 16;
 // Each candidate needs whole-body liveness and drop-order checks. Bound
 // retries per kind. Unexamined regions stay in the original function.
 const MAX_REGION_PROBES: usize = 16;
-
-/// Whole-body counterpart to the source region planner. The driver owns the
-/// address-escape scan and source evidence. Require both before sharing even
-/// two byte-identical bodies. The declaration query returns the owner and
-/// whether the input is a non-null reference for a single-parameter pointer
-/// identity function. A generic signature without the body is insufficient.
-impl<A: Allocator + Copy> ShapeDeduper<'static, A> {
-    pub fn push_pointer_outline<'v>(
-        &mut self,
-        abi: TargetAbi,
-        body: blaze_lir::Verified<'v>,
-        declaration: impl FnOnce() -> Result<(ItemKey, bool), Refusal>,
-        representative: impl FnOnce(usize) -> Option<blaze_lir::Verified<'v>>,
-    ) -> CanonicalShapeId {
-        use blaze_lir::func::{Conv, Ext, ParamKind};
-        use blaze_lir::{Op, Ty};
-        let view = body.view();
-        if !view.refs.is_empty() || !view.datas.is_empty() || !view.data_bytes.is_empty()
-            || !view.data_relocs.is_empty() || !view.data_positions.is_empty()
-            || !view.asms.is_empty() || !view.asm_operands.is_empty() || !view.intrinsics.is_empty()
-            || view.head.ptr_bits != 64 || view.len() > 64
-            || view.head.attrs & blaze_lir::func::FnAttrs::NAKED != 0
-        {
-            return self.push(Err(Refusal::UnknownBody));
-        }
-        let sig = view.sig(blaze_lir::func::SigId(view.head.sig));
-        let ([arg], [ret]) = (sig.params, sig.rets) else {
-            return self.push(Err(Refusal::UnknownLayout));
-        };
-        if arg.ty != Ty::PTR.0 || ret.ty != Ty::PTR.0 || sig.bits != 0
-            || sig.conv != Conv::C as u8
-            || arg.kind != ParamKind::Value as u8 || ret.kind != ParamKind::Value as u8
-            || arg.ext != Ext::None as u8 || ret.ext != Ext::None as u8
-            || !(0..view.len()).all(|at| matches!(view.op(at),
-                Op::Param | Op::SlotAddr | Op::Load | Op::Store | Op::Jump | Op::Return))
-        {
-            return self.push(Err(Refusal::UnknownBody));
-        }
-        let key = declaration().and_then(|(owner, nonnull)| QuotientKey::pointer(owner, abi, nonnull));
-        // Includes the entire signature, extension and aliasing facts, calling
-        // convention, instruction operands, attributes and source positions.
-        self.push_checked(key, |first| representative(first).is_some_and(|f| f.view() == view))
-    }
-}
 
 /// Proves that the type has no reference to the instance's generic arguments.
 fn is_concrete<A: Allocator + Copy>(tys: PTys<'_>, mut ty: PTy, owner: ItemKey, alloc: A) -> bool {

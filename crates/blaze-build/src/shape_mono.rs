@@ -10,6 +10,8 @@ use core::hash::{Hash, Hasher};
 use blaze_own::Vec;
 use blaze_typeck::{ItemKey, StableHasher};
 
+use crate::compiled_world::{TableView, WorldFnId};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TargetAbi {
     AppleArm64,
@@ -540,17 +542,19 @@ pub struct Dependencies<'a> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct QuotientKey<'a> {
-    owner: ItemKey,
     target: TargetAbi,
     arguments: ShapeArguments<'a>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ShapeArguments<'a> {
-    Projected(&'a [AbiClass<'a>], Dependencies<'a>),
+    Projected(ItemKey, &'a [AbiClass<'a>], Dependencies<'a>),
     // The list is interned in the maker's one ground table. Never persist
     // it. Stable cross-worker lookup uses the structural forest digest.
-    Ground(blaze_typeck::List, blaze_ids::ContentId),
+    Ground(ItemKey, blaze_typeck::List, blaze_ids::ContentId),
+    // Session-local probe only. Constructed exclusively by push_lowered,
+    // which always checks the entire verified body and resolved bindings.
+    Lowered(u64),
 }
 
 impl QuotientKey<'static> {
@@ -564,14 +568,7 @@ impl QuotientKey<'static> {
         if representative.len == 0 || representative.len > 64 {
             return Err(Refusal::UnknownLayout);
         }
-        Ok(Self { owner, target, arguments: ShapeArguments::Ground(representative, forest) })
-    }
-
-    pub fn pointer(owner: ItemKey, target: TargetAbi, nonnull: bool) -> Result<Self, Refusal> {
-        const RAW: &[Layout<'static>] = &[Layout::Pointer { nonnull: false, metadata: Metadata::Thin }];
-        const REF: &[Layout<'static>] = &[Layout::Pointer { nonnull: true, metadata: Metadata::Thin }];
-        Self::new(owner, target, if nonnull { REF } else { RAW },
-            Ok(Dependencies { calls: &[], drops: &[], vtables: &[], constants: &[] }))
+        Ok(Self { target, arguments: ShapeArguments::Ground(owner, representative, forest) })
     }
 }
 
@@ -597,7 +594,7 @@ impl<'a> QuotientKey<'a> {
             || matches!(arg, Layout::Pointer { metadata: Metadata::Function, .. })) {
             return Err(Refusal::UnknownLayout);
         }
-        Ok(Self { owner, target, arguments: ShapeArguments::Projected(args, dependencies) })
+        Ok(Self { target, arguments: ShapeArguments::Projected(owner, args, dependencies) })
     }
 }
 
@@ -684,6 +681,53 @@ impl<'a, A: Allocator + Copy> ShapeDeduper<'a, A> {
 
     pub fn push(&mut self, decision: Result<QuotientKey<'a>, Refusal>) -> CanonicalShapeId {
         self.push_checked(decision, |_| true)
+    }
+
+    /// Private, nonescaping definitions after lowering. The caller excludes
+    /// external side tables (foreign symbols, statics, vtables, TLS and trap
+    /// sources), so a function place indexes the local AIR edges directly.
+    /// Unlike pre-lowering substitution, no source template is needed.
+    pub fn push_lowered<'v>(
+        &mut self,
+        target: TargetAbi,
+        body: blaze_lir::Verified<'v>,
+        deps: TableView<'v, WorldFnId>,
+        representative: impl FnOnce(usize) -> Option<(blaze_lir::Verified<'v>, TableView<'v, WorldFnId>)>,
+    ) -> CanonicalShapeId {
+        use blaze_lir::Op;
+        use blaze_lir::func::{FnAttrs, RefKind};
+
+        let view = body.view();
+        if view.head.attrs & FnAttrs::NAKED != 0
+            || !view.datas.is_empty() || !view.data_bytes.is_empty()
+            || !view.data_relocs.is_empty() || !view.data_positions.is_empty()
+            || !view.asms.is_empty() || !view.asm_operands.is_empty() || !view.intrinsics.is_empty()
+            || view.refs.iter().any(|r| r.kind != RefKind::Func as u32 || r.place >= deps.len())
+            || (0..view.len()).any(|at| matches!(view.op(at),
+                Op::Trap | Op::Unreachable | Op::Resume | Op::Invoke | Op::InvokeIndirect
+                | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer))
+        {
+            return self.push(Err(Refusal::UnknownBody));
+        }
+
+        // Cheap discriminators only. View equality below includes every
+        // column, even future ones, including ABI facts and instruction flags.
+        let mut h = BucketHash(StableHasher::new("blaze.lowered-shape.v1"));
+        view.head.hash(&mut h);
+        view.sigs.hash(&mut h);
+        view.sig_params.hash(&mut h);
+        view.slots.hash(&mut h);
+        h.write(view.ops);
+        view.tys.hash(&mut h);
+        view.data.hash(&mut h);
+        view.extra.hash(&mut h);
+        h.write(deps.as_bytes());
+        let key = QuotientKey { target, arguments: ShapeArguments::Lowered(h.finish()) };
+        self.push_checked(Ok(key), |first| {
+            representative(first).is_some_and(|(other, bindings)| {
+                bindings.as_bytes() == deps.as_bytes() && other.view() == view
+            })
+        })
     }
 
     /// A late verifier may veto a candidate (e.g. different lowering facts).
@@ -1134,10 +1178,11 @@ mod tests {
     }
 
     #[test]
-    fn whole_body_outline_requires_source_and_exact_verified_lir() {
+    fn lowered_shapes_require_exact_verified_lir_and_resolved_callees() {
+        use crate::compiled_world::{AirRow, CheckedBodyRow, CompiledWorldBuilder, OutlineRow};
         use blaze_lir::builder::{Param, Variadic};
-        use blaze_lir::func::Conv;
-        use blaze_lir::{BlockKind, Builder, Full, Ty};
+        use blaze_lir::func::{Conv, RefKind};
+        use blaze_lir::{BlockKind, Builder, Flags, Full, Ty};
         let arena = HeapArena::new();
         let alloc = arena.alloc();
         let mut builder = Builder::<_, Full>::new_in(64, alloc);
@@ -1147,19 +1192,34 @@ mod tests {
         let entry = builder.create_block(BlockKind::Normal);
         builder.begin(entry);
         let x = builder.param(Ty::PTR);
-        builder.ret(&[x]);
+        let target = builder.reference(RefKind::Func, 0);
+        let result = builder.call(Flags::NONE, target, sig, &[x]);
+        builder.ret(&[result]);
         let f = builder.finish_verified().unwrap();
         let mut table = ShapeDeduper::new_in(alloc);
-        let decl = || Ok((ItemKey(5), false));
-        let original = |_| Some(f.verified());
-        let first = table.push_pointer_outline(ARM, f.verified(), decl, original);
-        assert_eq!(first, table.push_pointer_outline(ARM, f.verified(), decl, original));
-        assert_ne!(first, table.push_pointer_outline(ARM, f.verified(),
-            || Err(Refusal::UnknownBody), original));
+        let mut world = CompiledWorldBuilder::new_in(alloc);
+        world.push_outline(OutlineRow { item_key: 1, parent_item: u32::MAX, ..OutlineRow::default() }).unwrap();
+        for id in 0..2 {
+            world.push_checked_body(CheckedBodyRow::default(), &[], &[], &[], &[], &[]).unwrap();
+            world.push_air(AirRow { fn_id: id, ..AirRow::default() }, &[], &[WorldFnId(id)]).unwrap();
+        }
+        let view = world.view().unwrap();
+        let deps = view.fn_emit_view(WorldFnId(0)).unwrap().air_deps;
+        let different = view.fn_emit_view(WorldFnId(1)).unwrap().air_deps;
+        let original = |_| Some((f.verified(), deps));
+        let first = table.push_lowered(ARM, f.verified(), deps, original);
+        assert_eq!(first, table.push_lowered(ARM, f.verified(), deps, original));
+        assert_ne!(first, table.push_lowered(ARM, f.verified(), different, original));
+        let mut other_abi = f.view().to_func_in(alloc);
+        other_abi.sigs[0].conv = Conv::PreserveMost as u8;
+        let other_abi = blaze_lir::VerifiedFunc::new(other_abi).unwrap();
+        assert_ne!(first, table.push_lowered(ARM, other_abi.verified(), deps, original));
         let mut changed = f.view().to_func_in(alloc);
-        changed.head.attrs |= blaze_lir::func::FnAttrs::COLD;
+        // Deliberate bucket collision: features are outside the probe hash.
+        changed.features.extend_from_slice(b"+neon");
         let changed = blaze_lir::VerifiedFunc::new(changed).unwrap();
-        assert_ne!(first, table.push_pointer_outline(ARM, changed.verified(), decl, |_| Some(f.verified())));
-        assert_eq!(table.stats().canonical_shapes, 3);
+        assert_ne!(first, table.push_lowered(ARM, changed.verified(), deps, original));
+        assert_eq!(table.stats().canonical_shapes, 4);
+        assert_eq!(table.stats().ineligible, 1);
     }
 }

@@ -2158,9 +2158,58 @@ impl LastSaveHint<'_> {
     pub(crate) const NONE: LastSaveHint<'static> = LastSaveHint { pointer: None, leaves: None };
 }
 
-/// Maximum carried delta `kept_beside` index keys pinned beside `base_direct_index` under
-/// `{name}.answer` on `Writer::Ready` before consolidating into a single merged index (Rule 18).
+/// Maximum number of row indexes beside the direct answer index on a Ready save.
 const BESIDE_DELTA_CAP: usize = 8;
+
+/// Ready edits can report keys that were read again. Probe the immutable sorted
+/// indexes in place and file only additions. Keep the largest index intact
+/// when folding small deltas into one index at the cap.
+fn extend_beside_indexes<D: Driver>(
+    lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    owner: Key,
+    indexes: &mut blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>>,
+    row_keys: &[Key],
+    alloc: SharedAlloc<'_>,
+) -> Result<(), CliError> {
+    if row_keys.is_empty() {
+        return Ok(());
+    }
+    let mut carried = blaze_own::Vec::with_capacity_in(indexes.len(), alloc);
+    for &index in indexes.iter() {
+        let invalid = || page_error(PagesError::Reach {
+            owner, index: Key(index.0), what: "missing or malformed carried answer index",
+        });
+        let held = lent.get(&index).map_err(crate::store::PlaceError::from)?.ok_or_else(invalid)?;
+        let (keys, tail) = held.bytes.as_chunks::<32>();
+        if held.namespace != blaze_keyed::kind::Namespace::LOCAL
+            || !blaze_keyed::kind::ReservedTag::Index.is(held.tag) || !tail.is_empty()
+        {
+            return Err(invalid());
+        }
+        carried.push((index, keys));
+    }
+    let capacity = if carried.is_empty() { row_keys.len() } else { 0 };
+    let mut added = blaze_own::Vec::with_capacity_in(capacity, alloc);
+    for key in row_keys {
+        if !carried.iter().any(|(_, keys)| keys.binary_search(&key.0.0).is_ok()) {
+            added.push(blaze_cas::Key(key.0));
+        }
+    }
+    if added.is_empty() {
+        return Ok(());
+    }
+    if carried.len() >= BESIDE_DELTA_CAP {
+        let largest = carried.iter().max_by_key(|(_, keys)| keys.len()).expect("at cap").0;
+        for (index, keys) in carried {
+            if index != largest {
+                added.extend(keys.iter().map(|&raw| blaze_cas::Key(ContentId(raw))));
+            }
+        }
+        indexes.retain(|index| *index == largest);
+    }
+    indexes.push(lent.index(&added).map_err(crate::store::PlaceError::from)?);
+    Ok(())
+}
 
 /// Batch size for local page/header puts via `PlainPlace::put_local_batch_with_crc_par`.
 const PUT_LOCAL_BATCH: usize = 2048;
@@ -3507,58 +3556,23 @@ fn save<'m, D: Driver, S: Sharing>(
     // commit's proof that the reach roots are this answer's ([`prove_last_reach`]).
     //
     // `base_direct_index` already holds `[pointer, encoded.root, tree_keys..., lines, headers...]`.
-    // Keeping `row_keys` in separate `beside` index(es) lets `Writer::Ready` carry forward standing
-    // `kept_beside` indexes in O(1) without re-collecting/re-sorting all 6,436+ standing keys on
-    // every 1-line edit, while empty `row_keys` reuses `base_direct_index` alone (32 bytes).
+    // Keep the row indexes separate so a Ready edit can carry their digests
+    // across changes to the pointer and look up only this edit's candidates.
     let mut answer_indexes: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> =
         blaze_own::Vec::with_capacity_in(BESIDE_DELTA_CAP + 2, alloc);
-    answer_indexes.push(base_direct_index);
-    if writer == Writer::Ready
-        && let Some(prev_ptr) = hint.pointer
-        && let Some(prev_answer) = held_root_bytes(lent, answer_name.as_str())?
-    {
-        let old_base = blaze_cas::plain::beside_key(blaze_cas::Key(prev_ptr.0));
-        let prev_count = prev_answer.len() / 32;
-        for i in 0..prev_count {
-            let k = cas_key_at(prev_answer, i);
-            if k != old_base && k != base_direct_index {
-                answer_indexes.push(k);
-            }
-        }
-    }
-    if !row_keys.is_empty() {
-        let mut beside_keys: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> =
-            blaze_own::Vec::with_capacity_in(row_keys.len(), alloc);
-        beside_keys.extend(row_keys.iter().map(|k| blaze_cas::Key(k.0)));
-        if answer_indexes.len() > BESIDE_DELTA_CAP {
-            // Consolidate carried delta beside indexes with `row_keys` once past the cap (Rule 18).
-            let mut merged: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> =
-                blaze_own::Vec::with_capacity_in(beside_keys.len(), alloc);
-            for &idx_key in answer_indexes.iter().skip(1) {
-                if let Some(held) = lent.get(&idx_key).map_err(crate::store::PlaceError::from)?
-                    && blaze_keyed::kind::ReservedTag::Index.is(held.tag)
-                    && held.bytes.len() % 32 == 0
-                {
-                    let count = held.bytes.len() / 32;
-                    merged.reserve(count);
-                    for i in 0..count {
-                        merged.push(cas_key_at(held.bytes, i));
-                    }
+    if let (Writer::Ready, Some(prev_ptr)) = (writer, hint.pointer) {
+        if let Some(prev_answer) = held_root_bytes(lent, answer_name.as_str())? {
+            let old_base = blaze_cas::plain::beside_key(blaze_cas::Key(prev_ptr.0));
+            for i in 0..prev_answer.len() / 32 {
+                let k = cas_key_at(prev_answer, i);
+                if k != old_base && k != base_direct_index {
+                    answer_indexes.push(k);
                 }
             }
-            merged.extend_from_slice(&beside_keys);
-            merged.sort_unstable();
-            merged.dedup();
-            let consolidated = lent.index(&merged).map_err(crate::store::PlaceError::from)?;
-            answer_indexes.truncate(1);
-            answer_indexes.push(consolidated);
-        } else {
-            let delta = lent.index(&beside_keys).map_err(crate::store::PlaceError::from)?;
-            if !answer_indexes.contains(&delta) {
-                answer_indexes.push(delta);
-            }
         }
     }
+    extend_beside_indexes(lent, key, &mut answer_indexes, row_keys, alloc)?;
+    answer_indexes.push(base_direct_index);
     lent.root_through(answer_name.as_str(), &answer_indexes, blaze_cas::plain::ROOT_LIFE_NS).map_err(crate::store::PlaceError::from)?;
     // This root accumulates indexes across commands. Unchanged pages' toolchain
     // payloads were admitted with the page and this renewal extends their lifetime.
@@ -5514,6 +5528,51 @@ mod reach_shard_tests {
     use bstd::io::{Io, Limits, SimWorld};
     use bstd::mem::TASK_FRAME;
     use bstd::test::BUDGET;
+
+    #[test]
+    fn ready_beside_reuses_the_workspace_index_across_edits_and_folds() {
+        use blaze_keyed::kind::{Namespace, ReservedTag};
+        let io = Io::simulated(SimWorld::new(42, Limits::USUAL));
+        let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+        let home = crate::store::Home::of(&cx, &io.need_fs().expect("filesystem"), Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.shared();
+        let lent = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 42 }, heap.alloc()).expect("store");
+        let put = |i: usize| {
+            let bytes = (i as u32).to_le_bytes();
+            let key = Key(ContentId::of("beside test row", &bytes));
+            lent.put(&blaze_cas::Key(key.0), Namespace::LOCAL, ReservedTag::Drive.tag(), &bytes).expect("row");
+            key
+        };
+        let mut rows = blaze_own::Vec::new_in(alloc);
+        rows.extend((0..1024).map(put));
+        let mut indexes = blaze_own::Vec::new_in(alloc);
+        extend_beside_indexes(&lent, rows[0], &mut indexes, &rows, alloc).expect("initial index");
+        let base = indexes[0];
+        lent.root_through("beside.answer", &indexes, blaze_cas::plain::ROOT_LIFE_NS).expect("root");
+        lent.commit().expect("cold commit");
+        for edit in 0..BESIDE_DELTA_CAP {
+            let original = rows[edit];
+            let count = indexes.len();
+            extend_beside_indexes(&lent, original, &mut indexes, &[original], alloc).expect("no change");
+            assert_eq!(indexes.len(), count);
+            assert_eq!(lent.uncommitted_bytes(), 0);
+            let fresh = put(rows.len());
+            rows.push(fresh);
+            extend_beside_indexes(&lent, fresh, &mut indexes, &[original, fresh], alloc).expect("edit");
+            assert_eq!(indexes[0], base);
+            let delta = lent.get(indexes.last().expect("delta")).unwrap().unwrap();
+            let folded = edit + 1 == BESIDE_DELTA_CAP;
+            assert_eq!(delta.bytes.len(), 32 * if folded { BESIDE_DELTA_CAP } else { 1 });
+            lent.root_through("beside.answer", &indexes, blaze_cas::plain::ROOT_LIFE_NS).expect("root");
+            lent.commit().expect("edit commit");
+        }
+        extend_beside_indexes(&lent, rows[0], &mut indexes, &rows, alloc).expect("all still held");
+        assert_eq!(indexes.len(), 2);
+        assert_eq!(lent.uncommitted_bytes(), 0);
+        indexes.push(blaze_cas::Key(rows[0].0));
+        assert!(extend_beside_indexes(&lent, rows[0], &mut indexes, &rows, alloc).is_err());
+    }
 
     /// Answers spanning `> REACH_SHARD_PAGES` pages shard reach roots into `{name}.reach.00`..
     /// so an incremental edit touching 1 page renews unchanged shards in O(1) (0 CAS probes) and
