@@ -2255,7 +2255,7 @@ impl<'w, 'l, 'g, 't, 'wk, 'a, W: ConstWorld, L: Layout, K: Allocator + Copy> Mac
             }
             (PNode::Ptr(..) | PNode::FnPtr(..) | PNode::Ref(..), PNode::Int(_) | PNode::Uint(_)) => {
                 return match v.as_int() {
-                    Some(a) => Ok(Val::int(a)),
+                    Some(a) => Ok(Val::int(crate::arith::num_cast(PNode::Uint(UintTy::Usize), tnode, a)?)),
                     None => Err(Stop::Refused(Refusal::PointerAsInt)),
                 };
             }

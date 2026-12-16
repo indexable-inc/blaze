@@ -769,8 +769,8 @@ pub fn verify_safety_witness<F: Allocator>(
     }
     for (qi, row) in flow.places.iter().enumerate() {
         let Ok(qu) = u32::try_from(qi) else { return Err(FlowCertError::DimensionMismatch) };
-        let is_param = row.local.0 >= 1 && row.local.0 <= flow.args;
-        if witness.is_place_uninit(entry, Place(qu)) == is_param {
+        let p = Place(qu);
+        if witness.is_place_uninit(entry, p) == flow.is_entry_initialized(p) {
             return Err(FlowCertError::EntryInvariantViolated { local: row.local.0 });
         }
     }
@@ -1361,9 +1361,9 @@ using alloc: Alloc<'a> {
     }
 
     // Pass 2: Forward uninit (place-grained) + linear_live fixed-point in RPO.
-    for (qi, row) in flow.places.iter().enumerate() {
-        let is_param = row.local.0 >= 1 && row.local.0 <= flow.args;
-        if is_param {
+    for qi in 0..num_places {
+        let Ok(qu) = u32::try_from(qi) else { return Err(EmitWitnessError::UnsafeFlow) };
+        if flow.is_entry_initialized(Place(qu)) {
             continue;
         }
         if let Some(r) = row_slice_mut(&mut uninit_bits, entry.index(), lw_plc) {
@@ -1382,8 +1382,9 @@ using alloc: Alloc<'a> {
     let mut post_u = guarded(Vec::from_elem(0u64, lw_plc));
     let mut post_lin = guarded(Vec::from_elem(0u64, lw_loc));
 
-    if post_rank[entry.index()] != u32::MAX {
-        worklist.push(num_reach - 1 - post_rank[entry.index()] as usize);
+    // Even an all-zero input can generate facts, e.g. StorageDead after the last initialization.
+    for rank in 0..num_reach {
+        worklist.push(rank);
     }
     let fwd_limit = u64::try_from(num_points)
         .unwrap_or(u64::MAX)

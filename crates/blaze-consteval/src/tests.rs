@@ -238,6 +238,25 @@ fn casts() {
     assert_eq!(int("f64", "0.5 + 0.25 * 2.0"), Ok(u128::from(1.0f64.to_bits())));
 }
 
+#[test]
+fn integer_pointer_casts() {
+    use blaze_typeck::{IntTy, Mutbl, UintTy};
+    use crate::arith::num_cast;
+
+    let mut w = world();
+    let byte = w.fx.ty(PNode::Uint(UintTy::U8));
+    let ptr = PNode::Ptr(Mutbl::Not, byte);
+    assert_eq!(num_cast(PNode::Int(IntTy::I8), ptr, 0xff), Ok(u128::from(u64::MAX)));
+    assert_eq!(num_cast(PNode::Uint(UintTy::U128), ptr, 1u128 << 80), Ok(0));
+    assert!(matches!(num_cast(PNode::Str, ptr, 0), Err(Refusal::Malformed { .. })));
+
+    assert_eq!(int("usize", "(-1i8) as *const u8 as usize"), Ok(u128::from(u64::MAX)));
+    assert_eq!(int("usize", "(1u128 << 80) as *const u8 as usize"), Ok(0));
+    assert_eq!(int("u8", "(0x1234usize as *const u8) as u8"), Ok(0x34));
+    // Widen again so storing the final constant cannot hide a missing truncation.
+    assert_eq!(int("usize", "(0x1234usize as *const u8) as u8 as usize"), Ok(0x34));
+}
+
 /// The Reference, "Struct expressions", "Tuple expressions", "Array expressions", "Field
 /// access", "Array and slice indexing" and "Match expressions": aggregates are built and read
 /// by field, index and pattern; an index past the length is an error.

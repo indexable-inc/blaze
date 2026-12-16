@@ -115,6 +115,12 @@ impl Condition {
 
     /// Both at once; `None` if they disagree on a variable.
     pub fn and(&self, other: &Condition) -> Result<Option<Condition>, ConditionError> {
+        // A new variable can sort before a conflict. Only compatible unions need to fit.
+        for (var, value) in other.atoms() {
+            if self.get(*var).is_some_and(|current| current != *value) {
+                return Ok(None);
+            }
+        }
         let mut out = *self;
         for (var, value) in other.atoms() {
             match out.with(*var, *value)? {
@@ -547,6 +553,29 @@ mod model {
         assert!(a.implies(&Condition::ANY.with(3, 1).unwrap().unwrap()));
         assert!(!Condition::ANY.implies(&a));
         assert_eq!(a.with(1, 1).unwrap(), None);
+    }
+
+    #[test]
+    fn conjunction_detects_conflicts_before_the_atom_limit_in_either_order() {
+        let mut a = Condition::ANY;
+        for var in 1u16..=16 {
+            a = a.with(var, 1).unwrap().unwrap();
+        }
+        let b = Condition::ANY.with(0, 1).unwrap().unwrap().with(16, 0).unwrap().unwrap();
+        assert_eq!(a.and(&b), Ok(None));
+        assert_eq!(b.and(&a), Ok(None));
+    }
+
+    #[test]
+    fn compatible_conjunction_counts_distinct_variables() {
+        let mut a = Condition::ANY;
+        for var in 1u16..=15 {
+            a = a.with(var, 1).unwrap().unwrap();
+        }
+        let b = Condition::ANY.with(15, 1).unwrap().unwrap().with(16, 1).unwrap().unwrap();
+        assert_eq!(a.and(&b), a.with(16, 1));
+        let c = b.with(17, 1).unwrap().unwrap();
+        assert_eq!(a.and(&c), Err(ConditionError::TooManyAtoms { var: 17 }));
     }
 
     #[test]

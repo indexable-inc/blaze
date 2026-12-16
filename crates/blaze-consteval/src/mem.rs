@@ -420,6 +420,31 @@ impl<A: Allocator + Clone> Memory<A> {
         Ok(a.start)
     }
 
+    /// Return the slots to replace for a checked write to `p.offset..end`. Their
+    /// offsets cannot become ordinary integer bytes when provenance is removed.
+    /// With sorted, fixed-width slots only the outermost ends can leave fragments.
+    fn deinit_clobbered_reloc_fragments(&mut self, p: Pointer, end: u64) -> (usize, usize) {
+        let ix = p.alloc.0 as usize;
+        let r = &self.relocs[ix];
+        if r.is_empty() || p.offset == end {
+            return (0, 0);
+        }
+        let lo = r.partition_point(|&(at, _)| at.saturating_add(PTR) <= p.offset);
+        let hi = lo + r[lo..].partition_point(|&(at, _)| at < end);
+        if lo < hi {
+            let start = self.allocs[ix].start;
+            let first = r[lo].0;
+            let last_end = r[hi - 1].0.saturating_add(PTR).min(self.allocs[ix].len);
+            if first < p.offset {
+                self.set_init(start + first, start + p.offset, false);
+            }
+            if end < last_end {
+                self.set_init(start + end, start + last_end, false);
+            }
+        }
+        (lo, hi)
+    }
+
     /// Writes scalar `v` in `size` bytes at `p`.
     pub fn write(&mut self, p: Pointer, size: u64, v: Scalar) -> Result<(), Refusal<'static>> {
         let start = self.writable(p, size)?;
@@ -433,24 +458,17 @@ impl<A: Allocator + Clone> Memory<A> {
             }
         };
         let end = p.offset + size;
+        let (lo, hi) = self.deinit_clobbered_reloc_fragments(p, end);
         let r = &mut self.relocs[p.alloc.0 as usize];
         match v {
-            Scalar::Int(_) => {
-                if !r.is_empty() {
-                    remove_relocs_in(r, p.offset, end);
-                }
-            }
+            Scalar::Int(_) => splice_relocs_shifted(r, lo, hi, &[], p.offset),
             Scalar::Ptr(q) => {
                 if r.is_empty() {
                     r.push((p.offset, q.alloc));
+                } else if lo + 1 == hi {
+                    r[lo] = (p.offset, q.alloc);
                 } else {
-                    let lo = r.partition_point(|&(at, _)| at.saturating_add(PTR) <= p.offset);
-                    let hi = lo + r[lo..].partition_point(|&(at, _)| at < end);
-                    if lo + 1 == hi {
-                        r[lo] = (p.offset, q.alloc);
-                    } else {
-                        splice_relocs_shifted(r, lo, hi, &[(0, q.alloc)], p.offset);
-                    }
+                    splice_relocs_shifted(r, lo, hi, &[(0, q.alloc)], p.offset);
                 }
             }
         }
@@ -477,10 +495,9 @@ impl<A: Allocator + Clone> Memory<A> {
         }
         let start = self.writable(p, size)?;
         let end = p.offset + size;
+        let (lo, hi) = self.deinit_clobbered_reloc_fragments(p, end);
         let r = &mut self.relocs[p.alloc.0 as usize];
-        if !r.is_empty() {
-            remove_relocs_in(r, p.offset, end);
-        }
+        splice_relocs_shifted(r, lo, hi, &[], p.offset);
         self.set_init(start + p.offset, start + end, false);
         Ok(())
     }
@@ -494,10 +511,9 @@ impl<A: Allocator + Clone> Memory<A> {
         let start = self.writable(p, size)?;
         let end = p.offset + size;
         let alloc_ix = usize::try_from(p.alloc.0).map_err(|_| Refusal::Malformed { what: "allocation index" })?;
+        let (lo, hi) = self.deinit_clobbered_reloc_fragments(p, end);
         let r = self.relocs.get_mut(alloc_ix).ok_or(Refusal::Malformed { what: "allocation index" })?;
-        if !r.is_empty() {
-            remove_relocs_in(r, p.offset, end);
-        }
+        splice_relocs_shifted(r, lo, hi, &[], p.offset);
         let lo = usize::try_from(start + p.offset).map_err(|_| Refusal::Malformed { what: "heap range" })?;
         let hi = usize::try_from(start + end).map_err(|_| Refusal::Malformed { what: "heap range" })?;
         let dst = self.heap.get_mut(lo..hi).ok_or(Refusal::Malformed { what: "heap range" })?;
@@ -547,14 +563,14 @@ impl<A: Allocator + Clone> Memory<A> {
                 }
             }
         }
+        // A destination fragment can be part of the source until the copy is complete.
+        let (lo, hi) = self.deinit_clobbered_reloc_fragments(dst, dst.offset + size);
         let d = &mut self.relocs[dst.alloc.0 as usize];
         if d.is_empty() {
             for &(at, t) in self.scratch.iter() {
                 d.push((dst.offset + at, t));
             }
         } else {
-            let lo = d.partition_point(|&(at, _)| at.saturating_add(PTR) <= dst.offset);
-            let hi = lo + d[lo..].partition_point(|&(at, _)| at < dst.offset + size);
             splice_relocs_shifted(d, lo, hi, &self.scratch, dst.offset);
         }
         Ok(())
@@ -617,17 +633,6 @@ impl<A: Allocator + Clone> Memory<A> {
     }
 }
 
-/// Removes every relocation overlapping `start..end` from sorted slice `r` in one shift.
-fn remove_relocs_in<A: Allocator>(r: &mut Vec<(u64, AllocId), A>, start: u64, end: u64) {
-    let lo = r.partition_point(|&(at, _)| at.saturating_add(PTR) <= start);
-    let hi = lo + r[lo..].partition_point(|&(at, _)| at < end);
-    if lo < hi {
-        let len = r.len();
-        r.copy_within(hi..len, lo);
-        r.truncate(len - (hi - lo));
-    }
-}
-
 /// Replaces `r[lo..hi]` with `src` (each offset shifted by `base`), preserving sorted order in O(N + M).
 fn splice_relocs_shifted<A: Allocator>(
     r: &mut Vec<(u64, AllocId), A>,
@@ -652,5 +657,57 @@ fn splice_relocs_shifted<A: Allocator>(
     }
     for (k, &(at, target)) in src.iter().enumerate() {
         r[lo + k] = (base + at, target);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Memory, Origin, PTR, Pointer, Refusal, Scalar};
+
+    #[test]
+    fn partial_writes_invalidate_every_remaining_pointer_byte() {
+        let mut mem = Memory::new_in(4096, blaze_own::testing::heap().alloc());
+        let target = mem.allocate(8, 3, false, Origin::Data).unwrap();
+        let value = Scalar::Ptr(Pointer { alloc: target, offset: 3 });
+        let buf = mem.allocate(48, 3, true, Origin::Local).unwrap();
+        let base = Pointer { alloc: buf, offset: 0 };
+        for at in [0u64, 8, 16, 24, 32, 40] {
+            mem.write(base.at(at), PTR, value).unwrap();
+        }
+
+        mem.write(base, 1, Scalar::Int(0x12)).unwrap();
+        mem.deinit(base.at(8), 1).unwrap();
+        mem.memset(base.at(16), 1, 0x34).unwrap();
+        mem.copy(base, base.at(24), 1).unwrap();
+        assert_eq!(mem.read(base, 1), Ok(Scalar::Int(0x12)));
+        assert_eq!(mem.read(base.at(8), 1), Err(Refusal::Uninit { offset: 8 }));
+        assert_eq!(mem.read(base.at(16), 1), Ok(Scalar::Int(0x34)));
+        assert_eq!(mem.read(base.at(24), 1), Ok(Scalar::Int(0x12)));
+
+        // Straddle two slots, leaving a four-byte fragment on each side.
+        mem.write(base.at(36), PTR, value).unwrap();
+        assert_eq!(mem.read(base.at(36), PTR), Ok(value));
+        for (start, end) in [(1u64, 8u64), (9, 16), (17, 24), (25, 32), (32, 36), (44, 48)] {
+            for offset in start..end {
+                assert_eq!(mem.read(base.at(offset), 1), Err(Refusal::Uninit { offset }));
+                assert_eq!(mem.read_bytes(base.at(offset), 1), Err(Refusal::Uninit { offset }));
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_copy_reads_pointer_before_invalidating_its_fragment() {
+        let mut mem = Memory::new_in(4096, blaze_own::testing::heap().alloc());
+        let buf = mem.allocate(16, 3, true, Origin::Local).unwrap();
+        let base = Pointer { alloc: buf, offset: 0 };
+        let value = Scalar::Ptr(base.at(7));
+        mem.write(base, PTR, value).unwrap();
+        mem.write(base.at(8), 4, Scalar::Int(0x1234_5678)).unwrap();
+
+        mem.copy(base, base.at(4), 12).unwrap();
+        assert_eq!(mem.read(base, 4), Err(Refusal::Uninit { offset: 0 }));
+        assert_eq!(mem.read_bytes(base, 4), Err(Refusal::Uninit { offset: 0 }));
+        assert_eq!(mem.read(base.at(4), PTR), Ok(value));
+        assert_eq!(mem.read(base.at(12), 4), Ok(Scalar::Int(0x1234_5678)));
     }
 }
