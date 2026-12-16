@@ -42,7 +42,7 @@ use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_own::cap::String;
 use blaze_own::{Alloc, Bump};
 use crate::guarded::{GuardedString, GuardedVec, guard};
-use blaze_surface::{Binding, CallShape, CrateRootBuilder, CrateRootHead, DefKind, Edition, Globs, MacroShapes, Namespace, RefusedWhy, ScopeBuilder};
+use blaze_surface::{Binding, CallShape, CrateRootBuilder, CrateRootHead, Edition, Globs, MacroShapes, Namespace, RefusedWhy, ScopeBuilder};
 
 use crate::asked::Question;
 use crate::crate_scope::Dep;
@@ -369,7 +369,7 @@ impl<'a> ValueWorld<'_, '_, 'a> {
             recursion_limit: u32::from(crate::RECURSION_LIMIT),
             prelude: None,
         };
-        ValueRoot::Dep { head, built: self.built, alloc: self.alloc }
+        ValueRoot::Dep { head }
     }
 }
 
@@ -387,22 +387,19 @@ enum ValueScope<'w, 'a> {
 #[derive(Clone, Copy)]
 enum ValueRoot<'w, 'a> {
     Own(&'w CrateRootBuilder<&'a str>),
-    Dep { head: CrateRootHead, built: &'w Built<'w, 'a>, alloc: Alloc<'w> },
+    Dep { head: CrateRootHead },
 }
 
 /// `name` in `ns` of a dependency's `module`, its answer noted.
-pub(crate) fn dep_lookup<'a>(built: &Built<'_, 'a>, module: ItemKey, ns: Namespace, name: &'a str, alloc: Alloc<'_>) -> Option<Binding> {
+pub(crate) fn dep_lookup<'a>(built: &Built<'_, 'a>, module: ItemKey, ns: Namespace, name: &'a str, alloc: Alloc<'_>) -> Result<Option<Binding>, Why> {
     let mut scratch = blaze_surface::ThroughScratch::new_in(alloc);
     let tracked = built.lookup_tracked_in(module, ns, name, &mut scratch);
-    match tracked {
-        crate::resolve::DepLookup::Direct(b) => built.ask(|| Question::direct_name(module, ns, name, b)),
-        crate::resolve::DepLookup::Walked(found) => built.ask(|| Question::lookup(module, ns, name, found, alloc)),
-    }
-    tracked.binding()
+    built.ask(|| tracked.question(module, ns, name));
+    tracked.binding().map_err(|error| error.why(module))
 }
 
 impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
-    fn get(self, ns: Namespace, name: &'a str) -> Option<Binding> {
+    fn get(self, ns: Namespace, name: &'a str) -> Result<Option<Binding>, Why> {
         match self {
             ValueScope::Own { scope, .. } => <&'w ScopeBuilder<&'a str> as ScopeRead<'w, &'a str>>::get(scope, ns, name),
             ValueScope::Dep { built, module, alloc } => dep_lookup(built, module, ns, name, alloc),
@@ -456,7 +453,7 @@ impl<'w, 'a> ScopeRead<'w, &'a str> for ValueScope<'w, 'a> {
         }
     }
 
-    fn each_trait(self, each: &mut dyn FnMut(TraitEntry)) {
+    fn each_trait(self, each: &mut dyn FnMut(TraitEntry<'w>)) {
         if let ValueScope::Own { scope, .. } = self {
             <&'w ScopeBuilder<&'a str> as ScopeRead<'w, &'a str>>::each_trait(scope, each);
         }
@@ -467,7 +464,7 @@ impl<'w, 'a> RootRead<&'a str> for ValueRoot<'w, 'a> {
     fn head(self) -> CrateRootHead {
         match self {
             ValueRoot::Own(root) => <&'w CrateRootBuilder<&'a str> as RootRead<&'a str>>::head(root),
-            ValueRoot::Dep { head, .. } => head,
+            ValueRoot::Dep { head } => head,
         }
     }
 
@@ -492,17 +489,12 @@ impl<'w, 'a> RootRead<&'a str> for ValueRoot<'w, 'a> {
         }
     }
 
-    /// A dependency's `#[macro_export]` macro: bound in its root module's macro namespace.
+    /// Only the local root has a separate index. Dependency exports are ordinary
+    /// root bindings, read once by the fallible `in_source` step immediately after this.
     fn macro_export(self, name: &'a str) -> Option<(ItemKey, MacroShapes)> {
         match self {
             ValueRoot::Own(root) => <&'w CrateRootBuilder<&'a str> as RootRead<&'a str>>::macro_export(root, name),
-            ValueRoot::Dep { head, built, alloc } => {
-                let found = dep_lookup(built, head.root_module, Namespace::Macros, name, alloc)?;
-                match found.def.kind {
-                    DefKind::Macro(shapes) if shapes.in_macro_use_prelude() => Some((found.def.key, shapes)),
-                    _ => None,
-                }
-            }
+            ValueRoot::Dep { .. } => None,
         }
     }
 }
@@ -560,7 +552,7 @@ impl<'q, 'r, 'a> World<&'a str> for ValueWorld<'q, 'r, 'a> {
         for ns in [Namespace::Types, Namespace::Values] {
             self.built.ask(|| {
                 let found = self.built.lookup(owner, ns, name, self.alloc);
-                Question::lookup(owner, ns, name, found, self.alloc)
+                Question::lookup(owner, ns, name, found)
             });
         }
         Some(self.built.of(owner)?.enum_of(owner)?.find(name))

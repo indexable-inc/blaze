@@ -184,10 +184,18 @@ impl<'t, 'n> Tables<'t, 'n> {
         out
     }
 
-    /// The walk's cells are recorded by walking it here (a macro path, `binds`): `macro_at`
-    /// and `binds` of the records walk again inside, unlogged, over the same cells.
+    /// The walk's cells are recorded while resolving the path.
     fn walked(self, module: ItemKey, ns: Namespace, written: Written<'_, &str>) -> Result<Resolved, PathError> {
         self.records.walk_logged(&NamesInto(self.reads), module, ns, written)
+    }
+
+    fn resolved_macro(self, module: ItemKey, len: usize, found: Resolved) -> Result<MacroAt<'n>, PathError> {
+        if let Some(def) = found.whole(len) {
+            self.item(def.key);
+            self.reads.read(TableRead::Text { key: def.key });
+            self.reads.root(def.key.crate_prefix());
+        }
+        self.records.resolved_macro(module, len, found)
     }
 }
 
@@ -345,12 +353,21 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
         self.records.written_module_logged(&NamesInto(self.reads), module, n)
     }
 
+    fn module_origin(self, module: ItemKey) -> Option<blaze_scope::blocks::ModuleOrigin> {
+        self.cell(NameCell::Module { module });
+        self.records.module_origin(module)
+    }
+
     fn traits_in_scope<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
         self.records.traits_in_scope_logged(&NamesInto(self.reads), module, alloc)
     }
 
     fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
-        self.records.traits_exported_logged(&NamesInto(self.reads), module, alloc)
+        self.traits_exported_for(module, module, alloc)
+    }
+
+    fn traits_exported_for<'b>(self, target: ItemKey, caller: ItemKey, alloc: Alloc<'b>) -> Result<blaze_scope::GuardedVec<'b, ItemKey>, PathError> {
+        self.records.traits_exported_for_logged(&NamesInto(self.reads), target, caller, alloc)
     }
 
     fn variants(self, owner: ItemKey) -> Option<source::VariantRows<'n>> {
@@ -623,12 +640,21 @@ impl<'n> NamesSource<'n> for Tables<'_, 'n> {
     /// proc-macro runner, its edition).
     fn macro_at(self, module: ItemKey, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
         let found = self.walked(module, Namespace::Macros, written)?;
-        if let Some(def) = found.whole(written.segments.len()) {
-            self.item(def.key);
-            self.reads.read(TableRead::Text { key: def.key });
-            self.reads.root(def.key.crate_prefix());
-        }
-        self.records.macro_at(module, written)
+        self.resolved_macro(module, written.segments.len(), found)
+    }
+
+    fn body_cut(self, module: ItemKey, body: ItemKey) -> Option<u32> {
+        self.cell(NameCell::Textual { module });
+        self.records.body_cut(module, body)
+    }
+
+    fn body_macro_at(self, module: ItemKey, cut: Option<u32>, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
+        let logged = blaze_scope::names_cells::Logged { world: self.records, log: &NamesInto(self.reads) };
+        let found = blaze_mem::frame::task(blaze_mem::Tag::Nameres, |frame| {
+            let scratch = blaze_own::Erased::new(frame);
+            blaze_scope::names::body_macro_path(&logged, module, cut, written, scratch.handle())
+        })?;
+        self.resolved_macro(module, written.segments.len(), found)
     }
 
     /// The module's own cell (its module row).

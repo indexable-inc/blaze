@@ -35,6 +35,7 @@ use blaze_own::cap::Vec;
 use blaze_own::{ARc, Alloc, Bump, Erased, LocalShare};
 use blaze_scope::GuardedVec;
 use blaze_scope::attr_values::RowValue;
+use blaze_scope::blocks::ModuleOrigin;
 use blaze_scope::crate_roots::RootsLost;
 use blaze_scope::expansion_origins::OriginsView;
 use blaze_scope::items_record::{CurrentFile, ImplRow, ItemsDecoded, ItemsRecord, ItemsRecordError, LoadItems, RecordItems};
@@ -311,11 +312,22 @@ pub trait NamesSource<'n>: Copy {
     /// `use self::*;` / `use super::*;` reads, with no segment to walk.
     fn written_module(self, module: ItemKey, n: u8) -> Result<ItemKey, PathError>;
 
+    /// Whether the module was rendered for a block or declared by name.
+    fn module_origin(self, _module: ItemKey) -> Option<ModuleOrigin> {
+        None
+    }
+
     /// Question 2: the traits method resolution may use in `module`, sorted.
     fn traits_in_scope<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError>;
     /// The traits exported by `module` for a block's glob import `use module::*;` (without
     /// `module`'s crate's implicit standard prelude).
     fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError>;
+
+    /// Traits a glob of `target` can import at `caller`. Sources must establish
+    /// visibility from the caller before returning any traits.
+    fn traits_exported_for<'b>(self, target: ItemKey, caller: ItemKey, _alloc: Alloc<'b>) -> Result<GuardedVec<'b, ItemKey>, PathError> {
+        Err(PathError { module: caller, at: 0, why: Why::NotRead { module: target, layer: Unheld::Step } })
+    }
 
     /// Question 3: an enum's variants, in declaration order, as the source holds them: read in
     /// place, never copied per question ([`VariantRows`]).
@@ -584,6 +596,19 @@ pub trait NamesSource<'n>: Copy {
     /// definition_of` makes a definition from ([`super::scoped::ScopedBy`]).
     fn macro_at(self, module: ItemKey, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError>;
 
+    /// The textual sequence length at the body's declaration in this module.
+    fn body_cut(self, _module: ItemKey, _body: ItemKey) -> Option<u32> {
+        None
+    }
+
+    /// An unqualified call requires a source that can read the bounded sequence.
+    fn body_macro_at(self, module: ItemKey, _cut: Option<u32>, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
+        if written.kind == blaze_surface::PathKind::Plain && written.segments.len() == 1 {
+            return Err(PathError { module, at: 0, why: Why::NotRead { module, layer: Unheld::Step } });
+        }
+        self.macro_at(module, written)
+    }
+
     /// Question 20: a module's path as a finding shows it (`krate::a::b`). `None`: the module
     /// has no path (a block's module), or its crate is not read.
     fn module_path(self, module: ItemKey) -> Option<&'n str>;
@@ -624,8 +649,8 @@ pub trait NamesSource<'n>: Copy {
     fn block_binding(self, module: ItemKey, ns: Namespace, name: &str) -> Option<Option<blaze_surface::Binding>>;
 
     /// Whether `module` (a module, a block's module or an enum) binds `name` in `ns`: its own
-    /// binding, else through its glob edges (`Names::lookup`). Asked for a struct, enum, union
-    /// or alias declared in a block of a body ([`super::locals`]).
+    /// binding, else through its glob edges (`Names::try_lookup`). Only a proven binding
+    /// permits [`super::locals`] to place a block item in this module.
     fn binds(self, module: ItemKey, ns: Namespace, name: &'n str) -> bool;
 
     /// The item, module or variant whose key begins with `first` (a checker key is a library
@@ -668,6 +693,13 @@ pub struct MacroAt<'n> {
 
 // ---------------------------------------------------------------------------------------------
 // Solved: each method is the expression front2 wrote, moved.
+
+impl<'n> MacroAt<'n> {
+    fn solved(names: &'n Names<'n>, found: blaze_scope::resolve::ItemAt<'n>) -> Self {
+        let owner = names.krate(found.krate);
+        Self { krate: found.krate, def: found.def, src: found.macro_src, crate_key: owner.key, proc_key: owner.proc_key, edition: owner.edition }
+    }
+}
 
 impl<'n> NamesSource<'n> for &'n Names<'n> {
     fn code_unit<'a>(self, krate: usize, alloc: Alloc<'a>) -> Inventory<'a>
@@ -756,12 +788,21 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
         names::written_module::<&'n str, _>(self, module, n)
     }
 
+    fn module_origin(self, module: ItemKey) -> Option<ModuleOrigin> {
+        self.chain(module)?;
+        Some(if self.anonymous(module) { ModuleOrigin::AnonBlock } else { ModuleOrigin::Named })
+    }
+
     fn traits_in_scope<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
         Names::traits_in_scope(self, module, alloc)
     }
 
     fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
-        Names::traits_exported(self, module, alloc)
+        self.traits_exported_for(module, module, alloc)
+    }
+
+    fn traits_exported_for<'b>(self, target: ItemKey, caller: ItemKey, alloc: Alloc<'b>) -> Result<GuardedVec<'b, ItemKey>, PathError> {
+        Names::traits_exported_for(self, target, caller, alloc)
     }
 
     fn variants(self, owner: ItemKey) -> Option<VariantRows<'n>> {
@@ -967,12 +1008,19 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
     }
 
     fn macro_body_of(self, module: ItemKey, written: Written<'_, &str>) -> Result<Option<MacroBody<'n>>, PathError> {
-        // The walk's scratch is a task frame of its own, given back when the path is found.
+        Ok(self.macro_at(module, written)?.src.map(|s| s.body))
+    }
+
+    fn body_cut(self, module: ItemKey, body: ItemKey) -> Option<u32> {
+        self.scope(module)?.mark(body)
+    }
+
+    fn body_macro_at(self, module: ItemKey, cut: Option<u32>, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
         let found = blaze_mem::frame::task(blaze_mem::Tag::Nameres, |frame| {
             let scratch = blaze_own::Erased::new(frame);
-            self.item_at(module, Namespace::Macros, written, scratch.handle())
+            self.macro_at_cut(module, written, cut, scratch.handle())
         })?;
-        Ok(found.macro_src.map(|s| s.body))
+        Ok(MacroAt::solved(self, found))
     }
 
     fn macro_at(self, module: ItemKey, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
@@ -980,8 +1028,7 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
             let scratch = blaze_own::Erased::new(frame);
             self.item_at(module, Namespace::Macros, written, scratch.handle())
         })?;
-        let owner: &'n blaze_scope::resolve::CrateNames<'n> = self.krate(found.krate);
-        Ok(MacroAt { krate: found.krate, def: found.def, src: found.macro_src, crate_key: owner.key, proc_key: owner.proc_key, edition: owner.edition })
+        Ok(MacroAt::solved(self, found))
     }
 
     fn module_path(self, module: ItemKey) -> Option<&'n str> {
@@ -1055,7 +1102,11 @@ impl<'n> NamesSource<'n> for &'n Names<'n> {
     }
 
     fn binds(self, module: ItemKey, ns: Namespace, name: &'n str) -> bool {
-        self.lookup(module, ns, name).is_some()
+        match self.try_lookup(module, ns, name) {
+            Ok(found) => found.is_some(),
+            // Leave the item unplaced. A path to it will be refused by LocalKind::unplaced.
+            Err(_) => false,
+        }
     }
 
     fn key_beginning(self, first: [u8; 16]) -> Option<ItemKey> {
@@ -2094,6 +2145,20 @@ impl<'n> Records<'n> {
         names::path_in(&logged, module, ns, written, &mut self.scratch.borrow_mut())
     }
 
+    /// Complete a logged or unlogged macro walk from the same defining item.
+    pub(super) fn resolved_macro(&'n self, module: ItemKey, len: usize, found: Resolved) -> Result<MacroAt<'n>, PathError> {
+        let def = found.whole(len).ok_or(PathError { module, at: found.consumed, why: Why::NotAModule })?;
+        let unread = || PathError { module, at: len.saturating_sub(1), why: Why::NotRead { module: def.key, layer: Unheld::Step } };
+        let krate = self.items.crate_of(def.key).ok_or_else(unread)?;
+        // No record: the loader filed `NoRecord`; the path is then one into a crate not read.
+        let record = self.items_of(krate).ok_or_else(unread)?;
+        let src = self.items.macro_src(def.key).map_err(|error| {
+            self.log.put(SourceError::Items { krate, name: self.log.name(krate), error });
+            unread()
+        })?;
+        Ok(MacroAt { krate, def, src, crate_key: record.key(), proc_key: record.proc_key(), edition: record.edition() })
+    }
+
     /// [`NamesSource::written_module`] with every cell consulted put in `sink`.
     pub fn written_module_logged(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, module: ItemKey, n: u8) -> Result<ItemKey, PathError> {
         let logged = blaze_scope::names_cells::Logged { world: self, log: sink };
@@ -2106,10 +2171,10 @@ impl<'n> Records<'n> {
         names::traits_in_scope::<&'n str, _>(&logged, module, alloc)
     }
 
-    /// [`NamesSource::traits_exported`] with every cell consulted put in `sink`.
-    pub fn traits_exported_logged<'b>(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, module: ItemKey, alloc: Alloc<'b>) -> Result<blaze_scope::GuardedVec<'b, ItemKey>, PathError> {
+    /// [`NamesSource::traits_exported_for`] with every cell consulted put in `sink`.
+    pub fn traits_exported_for_logged<'b>(&'n self, sink: &dyn blaze_scope::names_cells::CellSink, target: ItemKey, caller: ItemKey, alloc: Alloc<'b>) -> Result<GuardedVec<'b, ItemKey>, PathError> {
         let logged = blaze_scope::names_cells::Logged { world: self, log: sink };
-        names::traits_exported::<&'n str, _>(&logged, module, alloc)
+        names::traits_exported_for::<&'n str, _>(&logged, target, caller, alloc)
     }
 
     /// What was opened and decoded so far.
@@ -2608,7 +2673,17 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
     }
 
     fn traits_exported<'b>(self, module: ItemKey, alloc: Alloc<'b>) -> Result<impl core::ops::Deref<Target = [ItemKey]>, PathError> {
-        names::traits_exported::<&'n str, _>(self, module, alloc)
+        self.traits_exported_for(module, module, alloc)
+    }
+
+    fn traits_exported_for<'b>(self, target: ItemKey, caller: ItemKey, alloc: Alloc<'b>) -> Result<GuardedVec<'b, ItemKey>, PathError> {
+        names::traits_exported_for::<&'n str, _>(self, target, caller, alloc)
+    }
+
+    fn module_origin(self, module: ItemKey) -> Option<ModuleOrigin> {
+        let record = self.names_for_key(module)?;
+        record.chain(module)?;
+        Some(if record.anonymous(module) { ModuleOrigin::AnonBlock } else { ModuleOrigin::Named })
     }
 
     fn variants(self, owner: ItemKey) -> Option<VariantRows<'n>> {
@@ -3151,17 +3226,19 @@ impl<'n> NamesSource<'n> for &'n Records<'n> {
 
     fn macro_at(self, module: ItemKey, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
         let found = self.walk(module, Namespace::Macros, written)?;
-        let len = written.segments.len();
-        let def = found.whole(len).ok_or(PathError { module, at: found.consumed, why: Why::NotAModule })?;
-        let unread = || PathError { module, at: len.saturating_sub(1), why: Why::NotRead { module: def.key, layer: Unheld::Step } };
-        let krate = self.items.crate_of(def.key).ok_or_else(unread)?;
-        // No record: the loader filed `NoRecord`; the path is then one into a crate not read.
-        let record = self.items_of(krate).ok_or_else(unread)?;
-        let src = self.items.macro_src(def.key).map_err(|error| {
-            self.log.put(SourceError::Items { krate, name: self.log.name(krate), error });
-            unread()
+        self.resolved_macro(module, written.segments.len(), found)
+    }
+
+    fn body_cut(self, module: ItemKey, body: ItemKey) -> Option<u32> {
+        self.scope_of(module)?.mark(body)
+    }
+
+    fn body_macro_at(self, module: ItemKey, cut: Option<u32>, written: Written<'_, &str>) -> Result<MacroAt<'n>, PathError> {
+        let found = blaze_mem::frame::task(blaze_mem::Tag::Nameres, |frame| {
+            let scratch = blaze_own::Erased::new(frame);
+            names::body_macro_path(self, module, cut, written, scratch.handle())
         })?;
-        Ok(MacroAt { krate, def, src, crate_key: record.key(), proc_key: record.proc_key(), edition: record.edition() })
+        self.resolved_macro(module, written.segments.len(), found)
     }
 
     fn module_path(self, module: ItemKey) -> Option<&'n str> {
@@ -3356,6 +3433,63 @@ mod tests {
         fn expansion(&self, _krate: usize, _call: ItemKey) -> Option<LoadedExpansion<'n>> {
             None
         }
+    }
+
+    #[test]
+    fn declaration_marks_and_module_origins_survive_the_names_record() {
+        struct Source;
+        impl<'a> SourceTexts<'a> for Source {
+            fn read(&self, _: usize, path: &str) -> Option<&'a str> {
+                (path == "/lib.rs").then_some(
+                    "#![no_core]\nmod __blaze_block_0 { pub trait Open {} trait Hidden {} }\nfn early() { late!() }\nmacro_rules! late { () => { 1 } }\n",
+                )
+            }
+        }
+        let frame = Frame::with_reserve(1 << 20, bstd::mem::Tag::Other).expect("source test");
+        let erased = Erased::new(&frame);
+        let bump = erased.bump();
+        let alloc = bump.alloc();
+        let keys = [CrateItemKey(ContentId::of("front2 declaration marks", b"lib"))];
+        let inputs = [CrateInput {
+            name: "lib",
+            key: keys[0],
+            edition: Edition::E2021,
+            implicit: Implicit { std: StdIs::Rust, prelude: Prelude::Rust(edition::Edition::Edition2021), proc_macro: false, entry: false },
+            root: "/lib.rs",
+            shown_from: "/",
+            features: &[],
+            deps: &[],
+            cfg: &[],
+            script: None,
+        }];
+        let solved = resolve_crates(&inputs, Sysroot::default(), &Source, &blaze_scope::task::Serial, bump).expect("solve");
+        let root = solved.root(0);
+        let names = aligned(&names_record::encode(blaze_own::testing::arena(), &solved.crates()[0]).expect("names"), bump);
+        let load = FastLoad {
+            names_bytes: &[names], proofs: &[], items_bytes: &[], proc_macros: &[], use_fast: false,
+            names_calls: Cell::new(0), items_calls: Cell::new(0),
+        };
+        let log = frame.alloc(Log::new(&["lib"], alloc));
+        let records = frame.alloc(Records::new(&keys, &load, log, &frame, alloc));
+        fn inspect<'n, S: NamesSource<'n>>(source: S, root: ItemKey, alloc: Alloc<'_>) {
+            let lookup = |ns, name| {
+                let segments = [name];
+                let path = Written { kind: blaze_surface::PathKind::SelfMod, segments: &segments };
+                source.walk(root, ns, path).expect("direct binding").whole(1).expect("complete").key
+            };
+            let child = lookup(Namespace::Types, "__blaze_block_0");
+            assert_eq!(source.module_origin(child), Some(ModuleOrigin::Named));
+            assert_eq!(source.traits_exported_for(child, root, alloc).expect("caller").len(), 1);
+            assert_eq!(source.traits_exported_for(child, child, alloc).expect("local").len(), 2);
+            let cut = source.body_cut(root, lookup(Namespace::Values, "early"));
+            assert_eq!(cut, Some(0));
+            let path = Written { kind: blaze_surface::PathKind::Plain, segments: &["late"] };
+            assert!(source.walk(root, Namespace::Macros, path).is_ok());
+            assert!(matches!(source.body_macro_at(root, cut, path), Err(PathError { why: Why::NotFound, .. })));
+        }
+        inspect(&solved, root, alloc);
+        inspect(&*records, root, alloc);
+        assert!(log.errors().is_empty());
     }
 
     #[test]

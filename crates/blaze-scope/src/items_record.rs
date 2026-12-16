@@ -273,6 +273,8 @@ pub enum ItemsRecordError {
     Unaligned,
     /// Not `BZIT` and this version.
     NotThisRecord,
+    /// Two expansion rows have the same call key or are in descending order.
+    ExpansionOrder { row: usize },
     /// A section, a row's string or a row's index runs past its table.
     Short { what: &'static str, at: usize },
     /// A string of the record is not UTF-8.
@@ -303,6 +305,8 @@ pub enum ItemsRecordError {
     /// (`extern "abi"`, or a bare `extern`): the row's ABI cannot be written, so the record is
     /// not written.
     ForeignAbi { item: ItemKey },
+    /// A linkage attribute depends on an unreadable or ungated cfg predicate.
+    LinkageCfg { krate: CrateItemKey, start: u32 },
     /// The text of `item` (a struct, enum, union, trait, alias or associated type) does not
     /// read as one whose generics' lifetimes can be counted (D155): its row's count cannot be
     /// written, so the record is not written.
@@ -850,61 +854,67 @@ fn span_in(base: &str, part: &str) -> Option<(u32, u32)> {
     Some((u32::try_from(start).ok()?, u32::try_from(part.len()).ok()?))
 }
 
-/// Classify linkage at attribute boundaries. Only the direct children of a `link` list
-/// can name a Wasm module. The value must be a complete unsuffixed string literal.
+/// Classify one active attribute, either written with brackets or emitted by
+/// `cfg_attr`. Only direct children of a `link` list can name a Wasm module.
+pub fn wasm_import_attr(attr: &str) -> bool {
+    use crate::task::{SplitTop, args, head, prelude_attr, skip_attr_trivia, strip_attr, unraw};
+    let mut meta = unraw(skip_attr_trivia(strip_attr(attr)));
+    if prelude_attr(head(meta)) == "unsafe" {
+        meta = unraw(skip_attr_trivia(args(meta)));
+    }
+    let path = head(meta);
+    prelude_attr(path) == "link" && skip_attr_trivia(&meta[path.len()..]).starts_with('(')
+        && SplitTop::new(args(meta)).any(|entry| {
+            unraw(skip_attr_trivia(entry)).strip_prefix("wasm_import_module")
+                .is_some_and(|rest| blaze_expand::decode_name_value_str(rest, |_| {}))
+        })
+}
+
 fn linkage_flags(
     text: &str,
     outline: &blaze_zir::file_items::Outline<'_>,
     item: &blaze_surface::Item,
-    configured: Option<(&crate::task::Cfg<'_, '_>, Alloc<'_>)>,
-) -> Option<u8> {
+    krate: CrateItemKey,
+    cfg: &crate::task::Cfg<'_, '_>,
+    alloc: Alloc<'_>,
+) -> Result<u8, ItemsRecordError> {
     use crate::task::{SplitTop, args, head, prelude_attr, skip_attr_trivia, strip_attr, unraw};
     let mut flags = 0;
-    let mut pending = configured.map(|(cfg, alloc)| (cfg, GuardedVec::new_in(alloc)));
+    let mut pending = GuardedVec::new_in(alloc);
+    let range = || ItemsRecordError::Range { krate, start: item.range.start, len: item.range.end.saturating_sub(item.range.start) };
+    let written = item.range.get(text).ok_or_else(range)?;
     for attr in outline.attrs(item) {
         if attr.kind == blaze_surface::AttrKind::Doc {
             continue;
         }
-        let mut next = Some(strip_attr(attr.range.get(item.range.get(text)?)?));
+        let mut next = Some(strip_attr(attr.range.get(written).ok_or_else(range)?));
         while let Some(meta) = next {
             let meta = unraw(skip_attr_trivia(meta));
             let path = head(meta);
             let tail = skip_attr_trivia(&meta[path.len()..]);
             match prelude_attr(path) {
-                "cfg_attr" if tail.starts_with('(') => {
-                    if let Some((cfg, stack)) = pending.as_mut() {
-                        let mut parts = SplitTop::new(args(meta));
-                        if parts.next().and_then(|pred| cfg.eval(pred)) == Some(true) {
-                            stack.extend(parts);
-                        }
+                "cfg_attr" => {
+                    let mut parts = SplitTop::new(args(meta));
+                    let active = parts.next().and_then(|pred| cfg.eval(pred)).ok_or(ItemsRecordError::LinkageCfg {
+                        krate, start: item.range.start.saturating_add(attr.range.start),
+                    })?;
+                    if active {
+                        pending.extend(parts);
                     }
                 }
                 "unsafe" if tail.starts_with('(') => {
                     next = Some(args(meta));
                     continue;
                 }
-                "link" if tail.starts_with('(') => {
-                    if SplitTop::new(args(meta)).any(|entry| {
-                        unraw(skip_attr_trivia(entry)).strip_prefix("wasm_import_module")
-                            .is_some_and(|rest| blaze_expand::decode_name_value_str(rest, |_| {}))
-                    }) {
-                        flags |= WASM_IMPORT;
-                    }
-                }
+                "link" if wasm_import_attr(meta) => flags |= WASM_IMPORT,
                 "no_mangle" if tail.is_empty() => flags |= EXPORT_NO_MANGLE,
                 "export_name" if tail.starts_with('=') => flags |= EXPORT_NAME,
                 _ => {}
             }
-            next = pending.as_mut().and_then(|(_, stack)| stack.pop());
+            next = pending.pop();
         }
     }
-    Some(flags)
-}
-
-/// Whether this block directly carries `#[link(wasm_import_module = "...")]`.
-/// Record construction also evaluates `cfg_attr` under the crate's configuration.
-pub fn extern_block_wasm_import(text: &str, outline: &blaze_zir::file_items::Outline<'_>, block: &blaze_surface::Item) -> bool {
-    linkage_flags(text, outline, block, None).is_some_and(|flags| flags & WASM_IMPORT != 0)
+    Ok(flags)
 }
 
 type ForeignBlock<'a> = (&'a str, bool);
@@ -914,8 +924,7 @@ type ForeignBlocks<'t, 'b> = HashMap<(At, ItemIndex), ForeignBlock<'t>, Alloc<'b
 /// while a malformed or unsupported spelling yields a typed error.
 fn read_foreign_block<'t>(text: &'t str, outline: &blaze_zir::file_items::Outline<'_>, block: &blaze_surface::Item, abi: Option<blaze_surface::Range>, item: ItemKey, names: &CrateNames<'_>) -> Result<ForeignBlock<'t>, ItemsRecordError> {
     let krate = names.key;
-    let flags = linkage_flags(text, outline, block, Some((&names.cfg, *names.decls.allocator())))
-        .ok_or(ItemsRecordError::Range { krate, start: block.range.start, len: block.range.end.saturating_sub(block.range.start) })?;
+    let flags = linkage_flags(text, outline, block, krate, &names.cfg, *names.decls.allocator())?;
     let wasm_import = flags & WASM_IMPORT != 0;
     let Some(r) = abi else { return Ok(("C", wasm_import)) };
     let written = block.range.get(text).and_then(|block| r.get(block)).ok_or(ItemsRecordError::Range {
@@ -1899,8 +1908,7 @@ fn encode_in<'n, 'b, H: buckets::HeadNames>(
                     None
                 };
                 if entry.detail.kind() == ItemKind::Function && foreign.is_none() {
-                    let linkage = linkage_flags(whole, outline, entry, Some((&names.cfg, alloc)))
-                        .ok_or(ItemsRecordError::Range { krate: names.key, start: entry.range.start, len: entry.range.end.saturating_sub(entry.range.start) })?;
+                    let linkage = linkage_flags(whole, outline, entry, names.key, &names.cfg, alloc)?;
                     flags |= linkage & (EXPORT_NO_MANGLE | EXPORT_NAME);
                 }
                 work.0.push(ItemWork {
@@ -3093,7 +3101,7 @@ impl<'a> ImplsCols<'a> {
 ///
 /// - [`StringsMode::Verified`]: the entire strings section passed `core::str::from_utf8` once at
 ///   [`VerifiedItems::check`]; individual reads only check range bounds and UTF-8 char boundaries.
-/// - [`StringsMode::Lazy`]: [`VerifiedItems::check_header`] checked all section bounds in O(1)
+/// - [`StringsMode::Lazy`]: [`VerifiedItems::check_header`] checked section bounds and expansion keys
 ///   without touching the strings pages; each accessed slice is validated via `core::str::from_utf8`
 ///   at [`ItemsRecord::str_at`]. Zero unverified bytes are ever returned as `&str`.
 #[derive(Clone, Copy, Debug)]
@@ -3130,7 +3138,7 @@ impl<'a> VerifiedItems<'a> {
     }
 
     /// Checks the header, alignment, every column table header, section bounds, and edition/std
-    /// bytes in O(1), deferring UTF-8 validation of individual accessed strings to
+    /// bytes, plus one pass over the expansion keys, deferring UTF-8 validation of strings to
     /// [`ItemsRecord::str_at`]. Zero unverified bytes are ever returned as `&str`.
     pub fn check_header(bytes: &'a [u8]) -> Result<VerifiedItems<'a>, ItemsRecordError> {
         Self::check_inner(bytes, false)
@@ -3170,6 +3178,13 @@ impl<'a> VerifiedItems<'a> {
         }
         let strings_at = offsets[TABLES];
         within("strings", strings_at, Some(strings_len))?;
+        // Section bounds and count × width were checked above. The lazy reader
+        // also searches by call before it ever requests the code inventory.
+        let start = offsets[T_EXPANSIONS];
+        let calls = &bytes[start..start + counts[T_EXPANSIONS] * EXPANSION_ROW];
+        if let Some(row) = crate::names_record::unordered_key(calls, EXPANSION_ROW) {
+            return Err(ItemsRecordError::ExpansionOrder { row });
+        }
         let item_cols = ItemsCols::open(&bytes[..offsets[T_ITEMS + 1]], offsets[T_ITEMS], counts[T_ITEMS], counts[T_FILES])?;
         let member_cols = MembersCols::open(&bytes[..offsets[T_MEMBERS + 1]], offsets[T_MEMBERS], counts[T_MEMBERS])?;
         let impl_cols = ImplsCols::open(&bytes[..offsets[T_IMPLS + 1]], offsets[T_IMPLS], counts[T_IMPLS])?;
@@ -3650,9 +3665,6 @@ impl<'a> ItemsRecord<'a> {
             }
             expansions.push((row.call.0, id_at(bytes, at)));
             at += 32;
-        }
-        if expansions.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
-            return Err(InvalidInventory);
         }
         Ok(CodeInventory { prelude, injected, deps, aliases, expansions })
     }
@@ -4488,9 +4500,10 @@ mod twins {
 
     #[test]
     fn linkage_uses_active_meta_items() {
-        use super::{EXPORT_NAME, EXPORT_NO_MANGLE, WASM_IMPORT, extern_block_wasm_import, linkage_flags};
+        use super::{EXPORT_NAME, EXPORT_NO_MANGLE, ItemsRecordError, WASM_IMPORT, linkage_flags};
         let alloc = crate::tests::SyncFrame::leaked().alloc();
         let cfg = crate::task::Cfg::from_atoms(&[("on", None)], alloc);
+        let krate = blaze_id::CrateItemKey(ContentId::of("blaze-scope linkage test", b"items"));
         for (source, flags) in [
             (r#"#[link(name = "wasm_import_module")] extern "C" {}"#, 0),
             (r##"#[link(name = r#", wasm_import_module = "x""#, /* wasm_import_module = "y" */ kind = "static")] extern {}"##, 0),
@@ -4500,17 +4513,20 @@ mod twins {
             (r##"#[link /* ( */ ( /* a */ wasm_import_module /* , */ = r#"env"#, )] extern {}"##, WASM_IMPORT),
             (r#"#[cfg_attr(off, link(wasm_import_module = "x"))] extern {}"#, 0),
             (r#"#[cfg_attr(on, link(wasm_import_module = "x"))] extern {}"#, WASM_IMPORT),
+            (r#"#[cfg_attr(on, cfg_attr(off, link(wasm_import_module = "x")))] extern {}"#, 0),
+            (r#"#[cfg_attr(on, cfg_attr(on, link(wasm_import_module = "x")))] extern {}"#, WASM_IMPORT),
             (r#"#[doc = "export_name"] fn no_mangle() {}"#, 0),
             ("#[cfg_attr(on, unsafe(no_mangle))] fn f() {}", EXPORT_NO_MANGLE),
             (r#"#[unsafe(export_name = concat!("x"))] fn f() {}"#, EXPORT_NAME),
         ] {
             let outline = blaze_zir::file_items::outline(source, blaze_surface::Edition::E2021, alloc);
             let (_, item) = outline.children(None).next().expect("an item");
-            assert_eq!(linkage_flags(source, &outline, item, Some((&cfg, alloc))), Some(flags), "{source}");
-            if source.starts_with("#[link") {
-                assert_eq!(extern_block_wasm_import(source, &outline, item), flags == WASM_IMPORT, "{source}");
-            }
+            assert_eq!(linkage_flags(source, &outline, item, krate, &cfg, alloc).expect("read linkage"), flags, "{source}");
         }
+        let source = r#"#[cfg_attr(not(on, off), link(wasm_import_module = "x"))] extern {}"#;
+        let outline = blaze_zir::file_items::outline(source, blaze_surface::Edition::E2021, alloc);
+        let (_, item) = outline.children(None).next().expect("an item");
+        assert!(matches!(linkage_flags(source, &outline, item, krate, &cfg, alloc), Err(ItemsRecordError::LinkageCfg { .. })));
     }
 
     #[test]

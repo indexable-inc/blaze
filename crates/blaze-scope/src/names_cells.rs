@@ -44,6 +44,7 @@
 
 use core::cell::RefCell;
 
+use blaze_hash::cap::{Map, Set as CapSet};
 use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_id::{ContentId, CrateItemKey, ItemKey};
 use blaze_ids::{Domain, Hasher};
@@ -704,26 +705,87 @@ fn variants_digest(record: &NamesRecord<'_>, owner: ItemKey) -> Option<ContentId
     Some(h.finish())
 }
 
+#[derive(Clone, Copy)]
+struct Ancestry {
+    digest: ContentId,
+    excluded: bool,
+}
+
+impl Ancestry {
+    const EMPTY: Self = Self { digest: ContentId([0; 32]), excluded: false };
+
+    fn child(self, key: ItemKey, excluded: bool) -> Self {
+        static CHAIN: Domain = Domain::new("blaze v2 module ancestry 1");
+        let digest = Hasher::of(&CHAIN).id(&self.digest).id(&key.0).finish();
+        Self { digest, excluded: self.excluded || excluded }
+    }
+
+    fn read(record: &NamesRecord<'_>, module: ItemKey) -> Option<Self> {
+        Some(record.chain(module)?.iter().rev().fold(Self::EMPTY, |parent, &key| {
+            parent.child(key, record.no_implicit_prelude_here(key))
+        }))
+    }
+}
+
+/// The writer shares ancestor slices. Memoize by exact record range so even a
+/// separately encoded chain with a conflicting suffix hashes as it was read.
+/// Only module rows need cache entries, regardless of how many keys a branch repeats.
+fn each_ancestry<'m>(
+    record: &NamesRecord<'m>,
+    alloc: Alloc<'_>,
+    mut visit: impl FnMut(ItemKey, bool, Option<Ancestry>, Option<ScopeView<'m>>),
+) {
+    let mut excluded = guard(CapSet::<ItemKey>::new(), alloc);
+    let mut memo = with alloc = alloc { guard(Map::<(usize, usize), Option<Ancestry>>::with_capacity(record.modules().len()), alloc) };
+    record.index_chains(|module, local, range| {
+        with alloc = alloc {
+            if local {
+                excluded.0.insert(module);
+            }
+            if let Some(range) = range {
+                memo.0.insert(range, None);
+            }
+        }
+    });
+    record.each_module(|module, anonymous, chain, scope| {
+        let ancestry = chain.map(|(first, keys)| {
+            let mut parent = Ancestry::EMPTY;
+            let mut missing = 0;
+            while missing < keys.len() {
+                if let Some(&Some(found)) = memo.0.get(&(first + missing, keys.len() - missing)) {
+                    parent = found;
+                    break;
+                }
+                missing += 1;
+            }
+            for i in (0..missing).rev() {
+                parent = parent.child(keys[i], excluded.0.contains(&keys[i]));
+                if let Some(slot) = memo.0.get_mut(&(first + i, keys.len() - i)) {
+                    *slot = Some(parent);
+                }
+            }
+            parent
+        });
+        visit(module, anonymous, ancestry, scope);
+    });
+}
+
 /// What `Module(module)` holds, `None` for a module the record has no row of.
-fn module_digest(record: &NamesRecord<'_>, module: ItemKey, scope: Option<ScopeView<'_>>) -> Option<ContentId> {
-    let chain = record.chain(module);
+fn module_digest(chain: Option<Ancestry>, anonymous: bool, scope: Option<ScopeView<'_>>) -> Option<ContentId> {
     if chain.is_none() && scope.is_none() {
         return None;
     }
-    let mut h = Hasher::of(&DIGESTS);
-    h.update(&[2]);
+    static MODULE: Domain = Domain::new("blaze v2 module cell digest 1");
+    let mut h = Hasher::of(&MODULE);
     match chain {
         Some(chain) => {
-            h.update(&(chain.len() as u64).to_le_bytes());
-            for key in chain {
-                h.id(&key.0);
-            }
+            h.update(&[1]).id(&chain.digest).update(&[u8::from(chain.excluded)]);
         }
         None => {
             h.update(&[0xff]);
         }
     }
-    h.update(&[u8::from(record.no_implicit_prelude(module)), u8::from(record.anonymous(module))]);
+    h.update(&[u8::from(anonymous)]);
     match scope {
         None => {
             h.update(&[0]);
@@ -742,11 +804,14 @@ fn module_digest(record: &NamesRecord<'_>, module: ItemKey, scope: Option<ScopeV
                 h.std(&anon);
             }
             h.update(&[0xfb]);
-            // Scope rows are namespace-sorted, with types first.
+            // A private type can shadow a glob trait. A trait's bound name
+            // matters even in a leaf, since an importer may shadow that alias.
+            let imports = !view.edges().is_empty();
             for entry in view.bindings().take_while(|entry| entry.ns == Namespace::Types) {
                 if entry.binding.def.kind == DefKind::Trait {
-                    // A glob reader observes visibility even when the trait key stays fixed.
-                    h.id(&entry.binding.def.key.0).std(&entry.binding.vis);
+                    h.update(&[1]).part(entry.name.as_bytes()).id(&entry.binding.def.key.0).std(&entry.binding.vis);
+                } else if imports {
+                    h.update(&[0]).part(entry.name.as_bytes());
                 }
             }
         }
@@ -954,9 +1019,8 @@ pub fn table<'a, 'b>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<'a>, 
             rows.push((NameCell::Exports { krate }.key(), cell_digest(digest)));
         }
     }
-    for module in record.modules() {
-        let scope = record.scope(module);
-        if let Some(digest) = module_digest(record, module, scope) {
+    each_ancestry(record, alloc, |module, anonymous, chain, scope| {
+        if let Some(digest) = module_digest(chain, anonymous, scope) {
             rows.push((NameCell::Module { module }.key(), cell_digest(digest)));
         }
         if let Some(view) = scope {
@@ -966,7 +1030,7 @@ pub fn table<'a, 'b>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<'a>, 
                 rows.push((cell.key(), cell_digest(binding_digest(entry.binding))));
             }
         }
-    }
+    });
     for owner in record.enums() {
         if let Some(digest) = variants_digest(record, owner) {
             rows.push((NameCell::Variants { owner }.key(), cell_digest(digest)));
@@ -1117,7 +1181,7 @@ pub struct LoggedScope<'w, S> {
 }
 
 impl<'w, N: Name, S: ScopeRead<'w, N>> ScopeRead<'w, N> for LoggedScope<'w, S> {
-    fn get(self, ns: Namespace, name: N) -> Option<Binding> {
+    fn get(self, ns: Namespace, name: N) -> Result<Option<Binding>, crate::names::Why> {
         // Logged as the read itself: no key is derived per lookup ([`CellSink::put_binding`]).
         self.log.put_binding(self.module, ns, name.as_ref());
         self.scope.get(ns, name)
@@ -1149,7 +1213,7 @@ impl<'w, N: Name, S: ScopeRead<'w, N>> ScopeRead<'w, N> for LoggedScope<'w, S> {
         self.scope.marked(child)
     }
 
-    fn each_trait(self, each: &mut dyn FnMut(TraitEntry)) {
+    fn each_trait(self, each: &mut dyn FnMut(TraitEntry<'w>)) {
         self.log.put(NameCell::Module { module: self.module });
         self.scope.each_trait(each)
     }
@@ -1249,7 +1313,7 @@ pub fn seen_by_record<'a>(record: &NamesRecord<'_>, items: Option<(&ItemsRecord<
             let view: ScopeView<'_> = view;
             view.bindings().find(|entry| cell_key(entry.ns, entry.name) == name).map(|entry| binding_digest(entry.binding))
         }
-        NameCell::Module { module } => module_digest(record, module, record.scope(module)),
+        NameCell::Module { module } => module_digest(Ancestry::read(record, module), record.anonymous(module), record.scope(module)),
         NameCell::Textual { module } => record.scope(module).map(textual_cell_digest),
         NameCell::Root { krate } => (krate == record.key().prefix()).then(|| root_digest(record)),
         NameCell::Variants { owner } => variants_digest(record, owner),
@@ -1385,7 +1449,7 @@ impl InterfaceCell {
 /// Digest of [`InterfaceCell::ModNames`] for `module`, or `None` when `record` holds neither a
 /// chain nor a scope for `module`.
 pub fn mod_names_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<ContentId> {
-    interface_digests(record, module, InterfacePart::Names).0
+    interface_digests(module, record.anonymous(module), Ancestry::read(record, module), record.scope(module), InterfacePart::Names).0
 }
 
 /// Digest of [`InterfaceCell::ModExports`] for `module`: covers `record.chain(module)`,
@@ -1393,7 +1457,7 @@ pub fn mod_names_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<Con
 /// and `view.macro_exports()`. Returns `None` when `record` holds neither a chain nor a scope for
 /// `module`.
 pub fn mod_exports_digest(record: &NamesRecord<'_>, module: ItemKey) -> Option<ContentId> {
-    interface_digests(record, module, InterfacePart::Exports).1
+    interface_digests(module, record.anonymous(module), Ancestry::read(record, module), record.scope(module), InterfacePart::Exports).1
 }
 
 enum InterfacePart {
@@ -1427,16 +1491,20 @@ fn feed_binding(h: &mut Hasher, entry: blaze_surface::ScopeEntry<&str>) {
 }
 
 // The table needs both cells. Decode each binding once for their shared name stream.
-fn interface_digests(record: &NamesRecord<'_>, module: ItemKey, part: InterfacePart) -> (Option<ContentId>, Option<ContentId>) {
-    let scope = record.scope(module);
-    let chain = record.chain(module);
+fn interface_digests(
+    module: ItemKey,
+    anonymous: bool,
+    chain: Option<Ancestry>,
+    scope: Option<ScopeView<'_>>,
+    part: InterfacePart,
+) -> (Option<ContentId>, Option<ContentId>) {
     if chain.is_none() && scope.is_none() {
         return (None, None);
     }
     let mut names = if matches!(part, InterfacePart::Exports) {
         None
     } else {
-        module_digest(record, module, scope).map(|mod_part| {
+        module_digest(chain, anonymous, scope).map(|mod_part| {
             let mut h = Hasher::of(&DIGESTS);
             h.update(&[22]).id(&mod_part);
             match scope.map(textual_cell_digest) {
@@ -1452,13 +1520,10 @@ fn interface_digests(record: &NamesRecord<'_>, module: ItemKey, part: InterfaceP
     } else {
         // Version this cell independently. An older digest omitted anonymous
         // traits and shadows and could otherwise match after their removal.
-        static MOD_EXPORTS: Domain = Domain::new("blaze v2 module exports digest 2");
+        static MOD_EXPORTS: Domain = Domain::new("blaze v2 module exports digest 3");
         let mut h = Hasher::of(&MOD_EXPORTS);
         if let Some(chain) = chain {
-            h.update(&[1]).update(&(chain.len() as u64).to_le_bytes());
-            for key in chain {
-                h.id(&key.0);
-            }
+            h.update(&[1]).id(&chain.digest);
         } else {
             h.update(&[0]);
         }
@@ -1633,15 +1698,15 @@ fn interface_table_inner<'a, 'b>(
     let mut rows = GuardedVec::with_capacity_in(est, alloc);
     let meta = crate_meta_digest_inner(record, items, cell_table)?;
     rows.push((InterfaceCell::CrateMeta { krate }.key(), cell_digest(meta)));
-    for module in record.modules() {
-        let (names, exports) = interface_digests(record, module, InterfacePart::Both);
+    each_ancestry(record, alloc, |module, anonymous, chain, scope| {
+        let (names, exports) = interface_digests(module, anonymous, chain, scope, InterfacePart::Both);
         if let Some(d) = names {
             rows.push((InterfaceCell::ModNames { module }.key(), cell_digest(d)));
         }
         if let Some(d) = exports {
             rows.push((InterfaceCell::ModExports { module }.key(), cell_digest(d)));
         }
-    }
+    });
     if let Some((items_rec, _)) = items {
         let impl_mods = mod_impl_rows_all(items_rec, alloc).map_err(CellsError::Items)?;
         for (module, d) in impl_mods.iter() {
@@ -1692,11 +1757,16 @@ fn bindings<'a>(view: &ScopeView<'a>, exported_from: Option<ItemKey>) -> impl It
 fn diff_bindings<'a>(a: &ScopeView<'a>, b: &ScopeView<'a>, exported_from: Option<ItemKey>) -> (bool, u128) {
     let mut traits = false;
     let mut bits = 0;
+    let imports = match exported_from {
+        Some(module) => binding_filter(a, module).is_none() || binding_filter(b, module).is_none(),
+        None => !a.edges().is_empty() || !b.edges().is_empty(),
+    };
     merge_rows(bindings(a, exported_from), bindings(b, exported_from), |(ns, name), old, new| {
         if old != new {
             bits |= name_bloom_bits(ns, name);
             traits |= ns == Namespace::Types && (old.is_some_and(|v| v.def.kind == DefKind::Trait)
-                || new.is_some_and(|v| v.def.kind == DefKind::Trait));
+                || new.is_some_and(|v| v.def.kind == DefKind::Trait)
+                || (imports && old.is_some() != new.is_some()));
         }
     });
     (traits, bits)
@@ -1705,7 +1775,7 @@ fn diff_bindings<'a>(a: &ScopeView<'a>, b: &ScopeView<'a>, exported_from: Option
 /// Diffs one module's old and new [`ScopeView`]s into `(globs_or_traits_changed, changed_name_bits)`.
 ///
 /// - `globs_or_traits_changed`: `true` if the module was added/removed, any glob edge changed,
-///   any anonymous trait import (`use Tr as _`) changed, any trait-kind binding changed, or the
+///   any anonymous trait import (`use Tr as _`) changed, a glob's type blocker or trait binding changed, or the
 ///   module's first refused call changed.
 /// - `changed_name_bits`: 128-bit Bloom mask over `(ns, ident)` for every binding added, removed,
 ///   or altered between `old` and `new` (zero false negatives).
@@ -2067,6 +2137,19 @@ mod interface_tests {
         let changed = (false, name_bloom_bits(Namespace::Values, "secret"));
         assert_eq!(diff_module_exports(m, None, None, Some(&v_glob), Some(&v_shadow)), changed);
         assert_eq!(diff_module_exports(m, None, None, Some(&v_shadow), Some(&v_glob)), changed);
+        let type_shadow = make_scope(
+            m,
+            &[
+                (Namespace::Values, "alpha", fn_a, Visibility::Public),
+                (Namespace::Types, "T", Def::module(key("T")), Visibility::Restricted(m)),
+            ],
+            &[blaze_surface::GlobEdge { source: Def::module(src_g), vis: Visibility::Public, expansion: 0 }],
+            alloc,
+        );
+        let v_type = ScopeView::read(aligned(&type_shadow, bump)).expect("glob with a private type");
+        let shadowed = (true, name_bloom_bits(Namespace::Types, "T"));
+        assert_eq!(diff_module_scope(Some(&v_glob), Some(&v_type)), shadowed);
+        assert_eq!(diff_module_exports(m, None, None, Some(&v_type), Some(&v_glob)), shadowed);
         // Base export bloom contains `alpha` and not private `secret`.
         let b = mod_export_bloom(&v_priv, m);
         assert!(bloom_may_contain(b, Namespace::Values, "alpha"));

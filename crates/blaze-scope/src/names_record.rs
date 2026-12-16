@@ -327,16 +327,15 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
         }
     }
     chain_order.0.sort_unstable_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
-    // Index only the requested modules. Never hash a whole suffix per offset (quadratic
-    // per leaf). Compare a shared chain before assigning it, once per ancestor in a
-    // tree, so even a partial solve can only reuse bytes identical to its own chain.
+    // ModuleChains assigns a single parent to every key. Once a suffix is
+    // placed, all its ancestors are placed too, even in a partial solve.
     let chain_order = chain_order.0.as_slice();
     let mut emitted = guard(Vec::with_capacity(chain_order.len()), alloc);
     let mut module_chain_at = guard(Vec::from_elem(NONE, modules.len()), alloc);
     // Only looked up, never iterated: its hash order reaches no byte of the record.
     let mut chain_places = guard(Map::with_capacity(chain_order.len()), alloc);
-    for &(idx, slice) in chain_order.iter() {
-        chain_places.0.insert(modules[idx], (idx, slice));
+    for &(idx, _) in chain_order.iter() {
+        chain_places.0.insert(modules[idx], idx);
     }
     let mut chain_keys = 0usize;
     for &(idx, slice) in chain_order.iter() {
@@ -344,10 +343,11 @@ fn encode_in<'b>(arena: Arena<'b>, names: &CrateNames<'_>) -> Result<RecordBytes
             module_chain_at.0[idx] = u32_of(chain_keys, "names chains")?;
             emitted.0.push(slice);
             for (off, ancestor) in slice.iter().enumerate().skip(1) {
-                if let Some(&(parent, expected)) = chain_places.0.get(ancestor) {
-                    if module_chain_at.0[parent] == NONE && expected == &slice[off..] {
-                        module_chain_at.0[parent] = u32_of(chain_keys + off, "names chains")?;
+                if let Some(&parent) = chain_places.0.get(ancestor) {
+                    if module_chain_at.0[parent] != NONE {
+                        break;
                     }
+                    module_chain_at.0[parent] = u32_of(chain_keys + off, "names chains")?;
                 }
             }
             chain_keys += slice.len();
@@ -543,6 +543,14 @@ pub(crate) fn key_at(bytes: &[u8], at: usize) -> ItemKey {
     ItemKey(ContentId(k))
 }
 
+/// First row whose 32-byte key invalidates binary search in a bounded fixed-width table.
+pub(crate) fn unordered_key(rows: &[u8], width: usize) -> Option<usize> {
+    (1..rows.len() / width).find(|&i| {
+        let at = i * width;
+        rows[at - width..at - width + KEY] >= rows[at..at + KEY]
+    })
+}
+
 /// Binary search of `count` fixed-width rows of `width` bytes at `at` of `bytes`, keyed by their
 /// first 32 bytes in strictly increasing order (each reader's `Verified` checked it): the row's
 /// index.
@@ -587,7 +595,7 @@ struct Head {
 }
 
 impl Head {
-    /// The header of `bytes`, every section checked to lie inside them: O(1).
+    /// Check section bounds and the order of every index used by lazy and full readers.
     fn read(bytes: &[u8]) -> Result<Head, NamesRecordError> {
         if !(bytes.as_ptr() as usize).is_multiple_of(ALIGN) {
             return Err(NamesRecordError::Unaligned);
@@ -636,6 +644,16 @@ impl Head {
         {
             return Err(NamesRecordError::Short { what: "failed call rows", at: head.failed_at });
         }
+        let failed = le32(bytes, head.failed_at) as usize;
+        for (what, at, count, width) in [
+            ("module rows", HEADER, head.modules, ROW),
+            ("enum rows", head.enums_at, head.enums, ENUM_ROW),
+            ("failed call rows", head.failed_at + ALIGN, failed, FAILED_ROW),
+        ] {
+            if let Some(row) = unordered_key(&bytes[at..at + count * width], width) {
+                return Err(NamesRecordError::OutOfOrder { what, at: at + row * width });
+            }
+        }
         Ok(head)
     }
 
@@ -661,7 +679,7 @@ impl Head {
 /// - [`CheckMode::Full`]: [`Verified::check`] verified every module scope, enum variant, crate
 ///   root, and failed call eagerly.
 /// - [`CheckMode::Lazy`]: [`Verified::check_header`] verified the header, all section bounds, and
-///   the single `CrateRoot` in O(1); module scopes are verified on first access via
+///   the index keys and single `CrateRoot`. Module scopes are verified on first access via
 ///   [`ScopeView::read`] and recorded in the optional bitmap, and enum variants / failed
 ///   calls are verified on access.
 #[derive(Clone, Copy, Debug)]
@@ -739,7 +757,7 @@ pub struct Verified<'m> {
 }
 
 impl<'m> Verified<'m> {
-    /// Checks the header, alignment, all section bounds, and the crate root record in O(1),
+    /// Checks the header, alignment, section bounds, sorted index keys, and crate root,
     /// deferring per-module `ScopeView::read`, enum variant name and flag checks, and failed-call checks until
     /// each accessed entry is read through [`NamesRecord`].
     pub fn check_header(bytes: &'m [u8]) -> Result<Verified<'m>, NamesRecordError> {
@@ -799,17 +817,6 @@ impl<'m> Verified<'m> {
     /// `bytes` checked whole as a names record.
     pub fn check(bytes: &'m [u8]) -> Result<Verified<'m>, NamesRecordError> {
         let head = Head::read(bytes)?;
-        let increasing = |what: &'static str, at: usize, count: usize, width: usize| {
-            for i in 1..count {
-                let (a, b) = (at + (i - 1) * width, at + i * width);
-                if bytes[a..a + KEY] >= bytes[b..b + KEY] {
-                    return Err(NamesRecordError::OutOfOrder { what, at: b });
-                }
-            }
-            Ok(())
-        };
-        increasing("module rows", HEADER, head.modules, ROW)?;
-        increasing("enum rows", head.enums_at, head.enums, ENUM_ROW)?;
         for i in 0..head.modules {
             let row = HEADER + i * ROW;
             let module = key_at(bytes, row);
@@ -863,7 +870,6 @@ impl<'m> Verified<'m> {
         // blaze-expand's check of its record).
         let s = &bytes[head.failed_at..head.failed_at + head.failed_len];
         let count = le32(s, 0) as usize;
-        increasing("failed call rows", head.failed_at + ALIGN, count, FAILED_ROW)?;
         let texts_at = ALIGN + count * FAILED_ROW;
         let text = |at: usize, len: usize| texts_at.checked_add(at).and_then(|start| Some(start..start.checked_add(len)?)).and_then(|r| s.get(r));
         for i in 0..count {
@@ -942,6 +948,27 @@ impl<'m> NamesRecord<'m> {
         (0..count).map(move |i| key_at(bytes, HEADER + i * ROW))
     }
 
+    /// Index just the chain ranges and local exclusions before folding the module tree.
+    #[cfg(feature = "records")]
+    pub(crate) fn index_chains(&self, mut visit: impl FnMut(ItemKey, bool, Option<(usize, usize)>)) {
+        for (i, module) in self.modules().enumerate() {
+            let row = HEADER + i * ROW;
+            let excluded = le16(self.bytes, row + 46) & NO_IMPLICIT_PRELUDE != 0;
+            visit(module, excluded, self.chain_at(row).map(|(first, chain)| (first, chain.len())));
+        }
+    }
+
+    /// Walk fixed-width rows directly for the cell tables. The chain's first key
+    /// offset identifies shared suffixes within this record only.
+    #[cfg(feature = "records")]
+    pub(crate) fn each_module(&self, mut visit: impl FnMut(ItemKey, bool, Option<(usize, &'m [ItemKey])>, Option<ScopeView<'m>>)) {
+        for (idx, module) in self.modules().enumerate() {
+            let row = HEADER + idx * ROW;
+            let anonymous = le16(self.bytes, row + 46) & ANONYMOUS != 0;
+            visit(module, anonymous, self.chain_at(row), self.scope_at(module, idx));
+        }
+    }
+
     /// Every enum of the crate by key, in key order.
     pub fn enums(&self) -> impl ExactSizeIterator<Item = ItemKey> + 'm {
         let (bytes, at, count) = (self.bytes, self.head.enums_at, self.head.enums);
@@ -955,8 +982,12 @@ impl<'m> NamesRecord<'m> {
 
     /// The module's solved scope, viewed in place; `None` for no such module or a failed one.
     pub fn scope(&self, module: ItemKey) -> Option<ScopeView<'m>> {
-        let bytes: &'m [u8] = self.bytes;
         let idx = self.find(HEADER, ROW, self.head.modules, module)?;
+        self.scope_at(module, idx)
+    }
+
+    fn scope_at(&self, module: ItemKey, idx: usize) -> Option<ScopeView<'m>> {
+        let bytes: &'m [u8] = self.bytes;
         let row = HEADER + idx * ROW;
         let at = le32(bytes, row + 32);
         if at == NONE {
@@ -984,8 +1015,11 @@ impl<'m> NamesRecord<'m> {
 
     /// The module's chain up to the root, itself first: a slice of the bytes.
     pub fn chain(&self, module: ItemKey) -> Option<&'m [ItemKey]> {
+        self.chain_at(self.row(module)?).map(|(_, chain)| chain)
+    }
+
+    fn chain_at(&self, row: usize) -> Option<(usize, &'m [ItemKey])> {
         let bytes: &'m [u8] = self.bytes;
-        let row = self.row(module)?;
         let first = le32(bytes, row + 40);
         if first == NONE {
             return None;
@@ -998,10 +1032,10 @@ impl<'m> NamesRecord<'m> {
         let start = self.head.chains_at.checked_add(first.checked_mul(KEY)?)?;
         let slice = bytes.get(start..start.checked_add(len.checked_mul(KEY)?)?)?;
         let (words, _) = slice.as_chunks::<KEY>();
-        Some(ItemKey::slice_of(words))
+        Some((first, ItemKey::slice_of(words)))
     }
 
-    fn no_implicit_prelude_here(&self, module: ItemKey) -> bool {
+    pub(crate) fn no_implicit_prelude_here(&self, module: ItemKey) -> bool {
         self.row(module).is_some_and(|row| le16(self.bytes, row + 46) & NO_IMPLICIT_PRELUDE != 0)
     }
 
@@ -1492,6 +1526,20 @@ mod sizing_tests {
     }
 
     #[test]
+    fn lazy_and_full_readers_reject_duplicate_index_keys() {
+        let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
+        let erased = blaze_own::Erased::new(&frame);
+        let bump = erased.bump();
+        let (bytes, head) = two_enums(bump);
+        let mut corrupt = bytes.to_vec();
+        let second = head.enums_at + ENUM_ROW;
+        corrupt.copy_within(head.enums_at..head.enums_at + KEY, second);
+        let corrupt = aligned(&corrupt, bump);
+        assert!(matches!(Verified::check_header(corrupt), Err(NamesRecordError::OutOfOrder { at, .. }) if at == second));
+        assert!(matches!(Verified::check(corrupt), Err(NamesRecordError::OutOfOrder { at, .. }) if at == second));
+    }
+
+    #[test]
     fn enum_runs_cannot_overlap_or_leave_gaps() {
         let frame = blaze_mem::Frame::new(blaze_mem::Tag::Nameres).expect("frame");
         let erased = blaze_own::Erased::new(&frame);
@@ -1541,6 +1589,9 @@ mod sizing_tests {
         let mut src = std::string::String::with_capacity(4096);
         src.push_str("#![no_core]\n");
         for i in 0..DEPTH {
+            if i == DEPTH / 2 {
+                src.push_str("#[no_implicit_prelude]\n");
+            }
             let _ = writeln!(src, "pub mod m{i} {{");
         }
         src.push_str("pub struct Leaf;\n");
@@ -1570,6 +1621,12 @@ mod sizing_tests {
 
         let pre_dedup_keys: usize = krate.chains.values().map(|c| c.len()).sum();
         assert!(pre_dedup_keys > DEPTH * DEPTH / 2, "pre-dedup sum should be quadratic (got {pre_dedup_keys})");
+        let deepest = krate.chains.values().max_by_key(|c| c.len()).expect("leaf").as_slice();
+        assert_eq!(deepest.len(), DEPTH + 1);
+        for (i, key) in deepest.iter().enumerate() {
+            let chain = krate.chains.get(key).expect("ancestor").as_slice();
+            assert!(core::ptr::eq(chain, &deepest[i..]), "solve copied an ancestor suffix at {i}");
+        }
 
         let enc_frame = blaze_mem::Frame::with_reserve(2 << 20, blaze_mem::Tag::Nameres).expect("encode frame");
         let enc_erased = blaze_own::Erased::new(&enc_frame);
@@ -1592,6 +1649,19 @@ mod sizing_tests {
             bytes.len(),
             enc_frame.peak()
         );
+        #[cfg(feature = "records")]
+        {
+            use crate::names_cells::{InterfaceCell, NameCell, interface_table, mod_exports_digest, mod_names_digest, seen_by_record, seen_in, table};
+            let record = NamesRecord::open(proof);
+            let cells = table(&record, None, &[], enc_bump.alloc()).expect("cells");
+            let interface = interface_table(&record, None, enc_bump.alloc()).expect("interface");
+            for module in record.modules() {
+                let cell = NameCell::Module { module };
+                assert_eq!(seen_in(&cells, cell.key()).expect("cell"), seen_by_record(&record, None, &[], cell).expect("record"));
+                assert_eq!(seen_in(&interface, InterfaceCell::ModNames { module }.key()).expect("names"), mod_names_digest(&record, module));
+                assert_eq!(seen_in(&interface, InterfaceCell::ModExports { module }.key()).expect("exports"), mod_exports_digest(&record, module));
+            }
+        }
     }
 
     /// Modules with many macro-generated `#[macro_export]` definitions and long (>200-byte)

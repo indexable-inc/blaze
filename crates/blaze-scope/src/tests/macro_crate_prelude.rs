@@ -132,7 +132,7 @@ fn of_unit(crates: &UnitCrates<'_>, unit: u32) -> usize {
 
 /// The crate the root's imported `TokenStream` is of, if the import resolved.
 fn imported(names: &Names<'_>, krate: usize) -> Option<usize> {
-    names.lookup(names.root(krate), Namespace::Types, "TokenStream").and_then(|b| names.crate_of(b.def.key))
+    names.try_lookup(names.root(krate), Namespace::Types, "TokenStream").expect("read crate root").and_then(|b| names.crate_of(b.def.key))
 }
 
 /// Expected line: `test units::macro_crate_prelude::a_proc_macro_test_harness_has_proc_macro_in_its_extern_prelude ... ok`.

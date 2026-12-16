@@ -1,110 +1,173 @@
 //! Impl heads resolve where they were written, including private modules. Only
 //! the resulting definition key crosses the boundary, never the lookup scope.
 
+use blaze_expand::origin_column::{InputShape, input_places};
 use blaze_hash::cap::Set;
 use blaze_id::ItemKey;
 use blaze_own::Alloc;
-use blaze_own::cap::Vec;
-use blaze_surface::ItemKind;
+use blaze_surface::{BuildError, ItemKind, Range};
 
 use crate::crate_roots::TextMarks;
 use crate::guarded::guard;
-use crate::names::Written;
+use crate::names::{PathError, Resolved, Why, Written};
 use crate::resolve::{At, Built, CrateNames};
-use crate::task::{ImplSrc, SplitTop, parse_path_marked};
+use crate::task::{ImplSrc, SplitTop, parse_path_marked, skip_attr_trivia, unraw};
 
-pub(super) enum Head {
-    Private,
-    Visible { key: Option<ItemKey>, parameter: bool },
+pub(super) struct Heads {
+    pub self_key: Option<ItemKey>,
+    pub trait_key: Option<ItemKey>,
+    pub blanket: bool,
 }
 
-/// A public trait does not make an impl for a private type public. Check the
-/// arguments too, e.g. `impl Public for (Wrapper<Hidden>,)`. Keep the walk
-/// iterative and only resolve slices of the original, marked header.
-pub(super) fn head<'a>(
+/// Check every path in the header, including generic bounds and where clauses.
+/// Lexical places keep the original expansion marks. Walking consecutive path
+/// segments leaves all nested arguments, projections and fn results in the
+/// same stream, so neither nesting nor an arrow can hide a private owner.
+pub(super) fn heads<'a>(
     names: &CrateNames<'a>,
     built: &Built<'_, 'a>,
     source: &ImplSrc<'a>,
-    ty: &'a str,
-    params: &[&str],
+    header: &blaze_zir::ImplHeader<'a, '_>,
     reachable: &impl Fn(ItemKey) -> bool,
-) -> Head using alloc: Alloc<'_> {
+) -> Result<Option<Heads>, BuildError> using alloc: Alloc<'_> {
+    let text = source.header;
+    let places = input_places(text, InputShape::Whole, names.edition, alloc)
+        .map_err(|_| BuildError::Disagrees { table: super::TABLE, what: "impl header and token places" })?;
+    let token = |i: usize| places.get(i).map_or("", |&(lo, hi)| Range::new(lo, hi).of(text));
+    let colons = |i: usize| token(i) == ":" && token(i + 1) == ":" && places[i].1 == places[i + 1].0;
+    let ident = |s: &str| {
+        s.starts_with(|c: char| c == '_' || c.is_alphabetic() || !c.is_ascii()) && !s.contains(['"', '\''])
+    };
+    let mut i = (0..places.len()).find(|&i| token(i) == "impl")
+        .ok_or(BuildError::Disagrees { table: super::TABLE, what: "impl header without impl token" })? + 1;
+    // ZIR gives both kinds of parameter in declaration order as slices of
+    // this header. Match those exact tokens so a bound, nested argument or
+    // comment cannot be mistaken for a binder. Only types shadow type paths.
     let mut parameters = guard(Set::new(), alloc);
-    for &param in params {
-        parameters.0.insert(param);
+    let mut pos = i;
+    for &param in header.params.iter() {
+        while pos < places.len() && token(pos).as_ptr() != param.as_ptr() {
+            pos += 1;
+        }
+        if pos == places.len() {
+            return Err(BuildError::Disagrees { table: super::TABLE, what: "impl parameter and token places" });
+        }
+        if token(pos - 1) != "const" {
+            parameters.0.insert(unraw(param));
+        }
+        pos += 1;
     }
-    let mut stack = guard(Vec::new(), alloc);
-    let pending = &mut stack.0;
-    pending.push((ty, true));
-    let mut key = None;
-    let mut parameter = false;
-    while let Some((part, outer)) = pending.pop() {
-        let part = referent(part.trim());
-        if let Some(bounds) = part.strip_prefix("dyn").filter(|s| s.starts_with(char::is_whitespace)) {
-            // The principal trait owns inherent methods on a trait object.
-            let mut principal = outer;
-            for bound in bounds.split('+') {
-                pending.push((bound, principal));
-                principal = false;
-            }
+    let owner = principal(header.self_ty);
+    let mut heads = Heads { self_key: None, trait_key: None, blanket: parameters.0.contains(&unraw(owner)) };
+    let mut depth = 0usize;
+    let mut binders = header.params.iter().peekable();
+    while i < places.len() {
+        let start = i;
+        let prev = if i == 0 { "" } else { token(i - 1) };
+        let word = token(i);
+        // Skip just the declaration name. The annotation after `const N:`
+        // and the bounds after a type parameter are still part of the walk.
+        if binders.peek().is_some_and(|param| param.as_ptr() == word.as_ptr()) {
+            let _ = binders.next();
+            i += 1;
             continue;
         }
-        if parameters.0.contains(&part) {
-            parameter |= outer;
+        if matches!(word, "(" | "[" | "{" | "<") {
+            depth += 1;
+        } else if matches!(word, ")" | "]" | "}" | ">") && prev != "-" {
+            depth = depth.saturating_sub(1);
+        }
+        // A trailing projection selects a member of the preceding type.
+        // It cannot refer to an unrelated module-level name of that spelling.
+        let absolute = colons(i);
+        if absolute {
+            i += 2;
+        } else if word == "$" && token(i + 1) == "crate" {
+            i += 1;
+        } else if !ident(word) || matches!(word, "impl" | "unsafe" | "const" | "for" | "where"
+            | "dyn" | "as" | "fn" | "mut" | "extern" | "_") {
+            i += 1;
             continue;
         }
-        if let Some(inner) = part.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-            for field in SplitTop::new(inner) {
-                // Parentheses around one type are transparent. A trailing
-                // comma makes a one-element tuple.
-                pending.push((field, outer && field.len() == inner.len()));
-            }
+        if !ident(token(i)) {
             continue;
         }
-        if let Some(inner) = part.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let element = inner.split_once(';').map_or(inner, |(element, _)| element);
-            pending.push((element, false));
+        let first = token(i);
+        i += 1;
+        while colons(i) && ident(token(i + 2)) {
+            i += 3;
+        }
+        let arrow = prev == ">" && start >= 2 && token(start - 2) == "-";
+        let path = Range::new(places[start].0, places[i - 1].1).of(text);
+        let is_trait = header.trait_.is_some_and(|ty| ty.as_ptr() == path.as_ptr());
+        let is_owner = path.as_ptr() == owner.as_ptr();
+        if absolute && matches!(prev, ">" | ")" | "]") && !arrow && !is_trait && !is_owner {
             continue;
         }
-        if let Some(rest) = part.strip_prefix('*') {
-            let rest = rest.trim_start();
-            if let Some(target) = rest.strip_prefix("const").or_else(|| rest.strip_prefix("mut")) {
-                pending.push((target, false));
-            }
+        if !absolute && (first == "Self" || parameters.0.contains(&unraw(first))) {
             continue;
         }
-        let path = match part.find(['<', '(']) {
-            Some(at) => {
-                let args = &part[at + 1..];
-                if let Some(inner) = args.strip_suffix('>').or_else(|| args.strip_suffix(')')) {
-                    for arg in SplitTop::new(inner) {
-                        pending.push((arg, false));
-                    }
-                }
-                part[..at].trim_end().trim_end_matches("::").trim_end()
-            }
-            None => part,
+        // A bare array length or braced const argument is a value use.
+        // An unbraced generic argument can still refer to a type.
+        if i == start + 1 && matches!((prev, token(i)), (";", "]") | ("{", "}")) {
+            continue;
+        }
+        // Named fn arguments and associated binding labels (Item = Ty,
+        // Item: Bound) introduce no path. A where predicate's LHS does.
+        if depth > 0 && i == start + 1 && matches!(prev, "(" | "<" | ",")
+            && matches!(token(i), ":" | "=") && !colons(i) {
+            continue;
+        }
+        let lookup = resolve(names, built, source.module, source.marks, path, alloc)
+            .ok_or(BuildError::Disagrees { table: super::TABLE, what: "impl header and path tokens" })?;
+        let (resolved, len) = match lookup {
+            Ok(hit) => hit,
+            Err(e) => match e.why {
+                Why::Private | Why::Ambiguous | Why::SuperPastRoot | Why::NotAModule => return Ok(None),
+                Why::Unbounded => return Err(BuildError::Disagrees { table: super::TABLE, what: "impl path exceeds lookup bound" }),
+                // A partial world may still export a known self head with TRAIT_UNREAD.
+                Why::NotFound | Why::NotRead { .. } | Why::Refused { .. } | Why::Empty => continue,
+            },
         };
-        if let Some(mut found) = resolve(names, built, source.module, source.marks, path, alloc) {
-            // A private spelling need not mean a private type. Follow simple
-            // aliases in their own module, with their own expansion marks.
-            let mut left = names.tables.texts.len();
-            while !reachable(found) {
-                if left == 0 {
-                    return Head::Private;
-                }
-                left -= 1;
-                let Some(next) = alias_target(names, built, found, alloc) else {
-                    return Head::Private;
-                };
-                found = next;
+        // Even a prefix (Hidden::Assoc) has to be reachable. A private
+        // spelling can be an alias for a public owner in another module.
+        let mut found = resolved.def.key;
+        let mut left = names.tables.texts.len();
+        while !reachable(found) {
+            if left == 0 {
+                return Ok(None);
             }
-            if outer {
-                key = Some(found);
+            left -= 1;
+            let Some(next) = alias_target(names, built, found, alloc) else { return Ok(None) };
+            found = next;
+        }
+        if resolved.consumed == len {
+            if is_owner {
+                heads.self_key = Some(found);
+            } else if is_trait {
+                heads.trait_key = Some(found);
             }
         }
     }
-    Head::Visible { key, parameter }
+    Ok(Some(heads))
+}
+
+/// Parentheses around one type and references preserve its identity.
+/// For a trait object only its principal trait can own inherent methods.
+fn principal(mut ty: &str) -> &str {
+    loop {
+        ty = referent(skip_attr_trivia(ty));
+        if let Some(inner) = ty.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+            if SplitTop::new(inner).next() == Some(inner) {
+                ty = inner.trim();
+                continue;
+            }
+        }
+        return match ty.strip_prefix("dyn").filter(|s| s.starts_with(char::is_whitespace)) {
+            Some(bounds) => skip_attr_trivia(bounds),
+            None => ty,
+        };
+    }
 }
 
 fn alias_target<'a>(
@@ -149,7 +212,8 @@ fn alias_target<'a>(
             Some(TextMarks { text: made.text, column: made.column.ok()? })
         }
     };
-    resolve(names, built, source.module, marks, path, alloc)
+    let Ok((resolved, len)) = resolve(names, built, source.module, marks, path, alloc)? else { return None };
+    Some(resolved.whole(len)?.key)
 }
 
 /// References preserve the identity of their referent for reachability. The
@@ -167,7 +231,7 @@ fn referent(mut ty: &str) -> &str {
     ty
 }
 
-/// A path here is a slice of the original header, before its generic arguments.
+/// A path here is a slice of the original header or alias, before its generic arguments.
 /// Preserve the first token's mark so an expanded `$crate` names its own root.
 fn resolve<'a>(
     names: &CrateNames<'a>,
@@ -176,12 +240,12 @@ fn resolve<'a>(
     marks: Option<TextMarks<'a>>,
     path: &'a str,
     alloc: Alloc<'_>,
-) -> Option<ItemKey> {
+) -> Option<Result<(Resolved, usize), PathError>> {
     let mark = |segment: &'a str| {
         marks?.mark_of(segment).expect("impl path token outside its expansion text")
     };
     let parsed = guard(parse_path_marked(path, names.key, &mark, alloc)?, alloc);
     let written = Written { kind: parsed.0.kind, segments: &parsed.0.segments };
-    let resolved = crate::attr_values::type_path(names, built, module, written, alloc).ok()?;
-    Some(resolved.whole(written.segments.len())?.key)
+    let len = written.segments.len();
+    Some(crate::attr_values::type_path(names, built, module, written, alloc).map(|hit| (hit, len)))
 }

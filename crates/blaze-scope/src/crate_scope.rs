@@ -542,11 +542,11 @@ fn may_shadow<'a>(
             return true;
         }
         let lookup = built.lookup_tracked_in(key, ns, name, scratch);
-        built.ask(|| match lookup {
-            crate::resolve::DepLookup::Direct(b) => Question::direct_name(key, ns, name, b),
-            crate::resolve::DepLookup::Walked(b) => Question::lookup(key, ns, name, b, *variants.allocator()),
-        });
-        lookup.binding().is_some_and(|b| b.vis == Visibility::Public)
+        built.ask(|| lookup.question(key, ns, name));
+        match lookup.binding() {
+            Ok(found) => found.is_some_and(|b| b.vis == Visibility::Public),
+            Err(_) => true,
+        }
     })
 }
 

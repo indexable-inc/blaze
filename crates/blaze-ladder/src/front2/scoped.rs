@@ -11,7 +11,8 @@
 //!   under an opaque mark (a `macro`'s) in the definition's module; every other path at the call
 //!   site, the body's module, as a written one.
 //!
-//! One question is asked of the source, [`NamesSource::macro_at`]: the item the path names in
+//! [`NamesSource::body_macro_at`] bounds a body's textual lookup. It and
+//! [`NamesSource::macro_at`] return the item the path names in
 //! the macro namespace, its lowered source (a `macro_rules!`' or `macro`'s body, a builtin's
 //! name, a proc macro's kind) and the defining crate's key, proc-macro key and edition. Over
 //! records that is one walk through the names records and one macro row of the defining crate's
@@ -112,11 +113,16 @@ pub fn body_blocks_from<'a>(
     BodyBlocks { krate, nested, hand, read: core::cell::RefCell::new(read), alloc }
 }
 
-/// The two questions [`ScopedBy`] asks of a body's blocks ([`BodyBlocks`]). It holds them
+/// The questions [`ScopedBy`] asks of a body's blocks ([`BodyBlocks`]). It holds them
 /// behind this trait because a [`BodyBlocks`] keeps the expansions it has read in a cell, so
 /// its lifetime is invariant, and a `&'d BodyBlocks<'d>` of a body's local could not be
 /// borrowed for as long as its own lifetime.
 pub trait BlockModules {
+    /// The item's or member's key for reading its module's textual mark.
+    fn body_key(&self) -> Option<ItemKey> {
+        None
+    }
+
     /// The module of the innermost block of the body's text holding the call written at
     /// `call` (item-relative) that the names library made a module. `None` when no such block
     /// holds the call.
@@ -128,6 +134,13 @@ pub trait BlockModules {
 }
 
 impl BlockModules for BodyBlocks<'_> {
+    fn body_key(&self) -> Option<ItemKey> {
+        match &self.hand {
+            super::scope_table::OwnedHandBlocks::Library { body, .. } => Some(*body),
+            super::scope_table::OwnedHandBlocks::Mapped { .. } => None,
+        }
+    }
+
     /// The module of the innermost block of the body's text holding the call written at
     /// `call` (item-relative) that the names library made a module: the last in text order of
     /// those that hold it, since a block inside another opens after it. `None` when no block
@@ -257,8 +270,19 @@ where
     }
 }
 
-impl<'d, 'n: 'd, S: NamesSource<'n>> MacroNames<'d> for ScopedBy<'d, 'n, S> {
-    fn resolve<'a>(&self, path: &str, at: PathAt, kind: ProcKind, alloc: Alloc<'a>) -> Result<Resolved<'d, 'a>, NoMacro<'a>>
+struct AtOwner<'d, 'n: 'd, S> {
+    scope: ScopedBy<'d, 'n, S>,
+    owner: ItemKey,
+}
+
+impl<'d, 'n: 'd, S: NamesSource<'n>> ScopedBy<'d, 'n, S> {
+    /// Attach the enclosing library item to a signature or a synthetic constant.
+    /// A library body's own key takes precedence over this enclosing item.
+    pub fn with_owner(self, owner: ItemKey) -> impl MacroNames<'d> {
+        AtOwner { scope: self, owner }
+    }
+
+    fn resolve_at<'a>(&self, owner: Option<ItemKey>, path: &str, at: PathAt, kind: ProcKind, alloc: Alloc<'a>) -> Result<Resolved<'d, 'a>, NoMacro<'a>>
     where
         'd: 'a,
     {
@@ -311,7 +335,7 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> MacroNames<'d> for ScopedBy<'d, 'n, S> {
         // `const _` block). Every cell of that walk is the block module's (rule 21). Rust's
         // order is the walk's own (blaze-scope names.rs `lexical`): a one-segment name is read
         // first in textual scope, the block's `macro_rules!` and then each enclosing module's
-        // (the body's module whole: a body's block has no `mod` line there), and only then as a
+        // (up to the mark of the child block or body), and only then as a
         // path from the block outward (its items, its `use super::*`, the preludes).
         // A call an expansion wrote inside a block of its own is read at that block first
         // (`PathAt::block`, `BlockModules::expansion_module`): proptest's `prop_assert!` writes
@@ -324,7 +348,23 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> MacroNames<'d> for ScopedBy<'d, 'n, S> {
             (None, Some(call)) if at_call => self.blocks.and_then(|b| b.hand_module(call)).unwrap_or(site.module),
             _ => site.module,
         };
-        let found = self.names.macro_at(module, written).map_err(|e| NoMacro::Names(macro_lookup_error(MacroDefError::Path(e))))?;
+        // Block walks already cross their parent's textual mark. A call made
+        // directly in the enclosing module needs the body's own mark instead.
+        let direct = at_call && module == self.module && written.kind == PathKind::Plain && written.segments.len() == 1;
+        let body = self.blocks.and_then(|blocks| blocks.body_key()).or(owner);
+        let found = match body {
+            Some(key) if direct => {
+                // A local item's library twin is declared in the block module.
+                // Members use their container's module, supplied by the caller.
+                let home = self.names.home_of(key).unwrap_or(module);
+                self.names.body_macro_at(home, self.names.body_cut(home, key), written)
+            }
+            // Neither mapped blocks nor the shared preparation cache identifies
+            // a synthetic constant's owner. Keep ordinary module lookup for
+            // these calls and signatures until the caller supplies that key.
+            Some(_) | None => self.names.macro_at(module, written),
+        }
+        .map_err(|e| NoMacro::Names(macro_lookup_error(MacroDefError::Path(e))))?;
         let Some(src) = found.src else {
             // A procedural macro with no source row: its crate's runner, by the name it is
             // defined under. The last segment is that name unless a `use .. as` renamed it,
@@ -353,6 +393,32 @@ impl<'d, 'n: 'd, S: NamesSource<'n>> MacroNames<'d> for ScopedBy<'d, 'n, S> {
         }
         let src: MacroSrc<'a> = src;
         definition_of(src, found.crate_key, found.proc_key, found.edition, shape, alloc).map(Resolved::Def).map_err(|note| NoMacro::Names(macro_lookup_error(MacroDefError::Refused(note))))
+    }
+}
+
+impl<'d, 'n: 'd, S: NamesSource<'n>> MacroNames<'d> for AtOwner<'d, 'n, S> {
+    fn resolve<'a>(&self, path: &str, at: PathAt, kind: ProcKind, alloc: Alloc<'a>) -> Result<Resolved<'d, 'a>, NoMacro<'a>>
+    where
+        'd: 'a,
+    {
+        self.scope.resolve_at(Some(self.owner), path, at, kind, alloc)
+    }
+
+    fn local_site(&self) -> Option<DefSite> {
+        self.scope.local_site()
+    }
+
+    fn expansion_block(&self, expansions: blaze_zir::body::Expansions<'_>, call: blaze_surface::Range) -> Result<Option<ItemKey>, &'static str> {
+        self.scope.expansion_block(expansions, call)
+    }
+}
+
+impl<'d, 'n: 'd, S: NamesSource<'n>> MacroNames<'d> for ScopedBy<'d, 'n, S> {
+    fn resolve<'a>(&self, path: &str, at: PathAt, kind: ProcKind, alloc: Alloc<'a>) -> Result<Resolved<'d, 'a>, NoMacro<'a>>
+    where
+        'd: 'a,
+    {
+        self.resolve_at(None, path, at, kind, alloc)
     }
 
     /// The crate of the body's module.
@@ -421,6 +487,7 @@ mod tests {
         let krate = CrateItemKey(key(b"app"));
         let body = ItemKey(key(b"body"));
         let blocks = body_blocks(krate, body, text, alloc).unwrap_or_else(|| panic!("the text scans whole"));
+        assert_eq!(blocks.modules().body_key(), Some(body));
         let nested = with alloc = alloc { blaze_zir::nested::scan(text) };
         let modules = blaze_scope::blocks::block_modules(krate, body, &nested, alloc);
         let outer = modules.first().copied().flatten().unwrap_or_else(|| panic!("the constant's block is written: {modules:?}"));

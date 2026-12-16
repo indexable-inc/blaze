@@ -10,7 +10,7 @@
 //! bytes), sorted by (kind, module, namespace, name, answer), no repeats. Its bytes are a
 //! function of the questions asked, never of the order a worker asked them in.
 //!
-//! An answer's digest (version 2) is canonical: [`ANSWER`]'s hasher fed the answer's fields in
+//! An answer's digest (since version 2) is canonical: [`ANSWER`]'s hasher fed the answer's fields in
 //! declaration order, a tag byte first for every choice (the question's kind, each enum's
 //! variant, `Option`'s none or some), each string length-prefixed, each key its 32 bytes, and a
 //! crate's `reaches` as a sorted set. Never the answer's `Debug` text (version 1): how a type
@@ -30,14 +30,13 @@ use crate::crate_scope::Dep;
 use crate::guarded::{GuardedVec, dedup_sorted, guard};
 use crate::scope_record::Reaches;
 use crate::read::{NameAnswer, Read};
-use crate::resolve::Built;
+use crate::resolve::{Built, DepFailure};
 use crate::sync_shim::ReadLock;
 use crate::task::{Held, Lack, MacroBody, MacroSrc, Own, Records, answer};
 
 const MAGIC: [u8; 4] = *b"BZRL";
-/// 2: answers digested canonically ([`ANSWER`]), no longer from `Debug` text; a version 1
-/// record is refused as [`ReadListError::NotThisRecord`] and its solve is redone.
-const VERSION: u32 = 2;
+/// 3: an incomplete walk cannot replay as a miss, even on the unchanged-exports fast path.
+const VERSION: u32 = 3;
 /// The domain every answer digest is hashed in; its context key is derived once.
 static ANSWER: Domain = Domain::new("blaze-scope question answer 2");
 
@@ -93,7 +92,7 @@ impl<'a> Question<'a> {
         Question { kind: Kind::Name, module, ns: ns.byte(), name, answer: name_digest(&NameAnswer::from(Some(binding))) }
     }
 
-    pub(crate) fn lookup(module: ItemKey, ns: Namespace, name: &'a str, found: Option<Binding>, _alloc: Alloc<'_>) -> Question<'a> {
+    pub(crate) fn lookup(module: ItemKey, ns: Namespace, name: &'a str, found: Result<Option<Binding>, DepFailure>) -> Question<'a> {
         Question { kind: Kind::Lookup, module, ns: ns.byte(), name, answer: lookup_digest(found) }
     }
 
@@ -255,19 +254,33 @@ pub(crate) fn name_digest(answer: &NameAnswer) -> ContentId {
     h.finish()
 }
 
-/// The digest of a [`Kind::Lookup`] answer: none, or every field of the binding found.
-pub(crate) fn lookup_digest(found: Option<Binding>) -> ContentId {
+/// A completed miss, every field of the binding found, or why the walk stopped.
+pub(crate) fn lookup_digest(found: Result<Option<Binding>, DepFailure>) -> ContentId {
     let mut h = answer_hasher(Kind::Lookup);
     match found {
-        None => {
+        Ok(None) => {
             h.update(&[0]);
         }
-        Some(Binding { def, vis, origin, expansion, state }) => {
+        Ok(Some(Binding { def, vis, origin, expansion, state })) => {
             h.update(&[1]);
             feed_def(&mut h, def);
             feed_vis(&mut h, vis);
             h.update(&[origin.byte()]).update(&expansion.to_le_bytes());
             feed_state(&mut h, state);
+        }
+        Err(DepFailure::NotRead(module)) => {
+            h.update(&[2]).id(&module.0);
+        }
+        Err(DepFailure::Refused { module, call, why }) => {
+            let reason = match why {
+                blaze_surface::RefusedWhy::BuildScriptOutputs => 0,
+                blaze_surface::RefusedWhy::UnknownEnv => 1,
+                blaze_surface::RefusedWhy::Expansion => 2,
+            };
+            h.update(&[3, reason]).id(&module.0).id(&call.0);
+        }
+        Err(DepFailure::Unbounded) => {
+            h.update(&[4]);
         }
     }
     h.finish()
@@ -476,7 +489,11 @@ impl<'s> Bytes<'s> {
 /// more; each question of a crate whose digest moved is answered again from its record.
 pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Option<Now<'a>>>, alloc: Alloc<'a>) -> Result<Option<Stale<'a>>, ReadListError> {
     let mut r = Bytes { bytes, at: 0 };
-    if r.take(4, "the magic")? != MAGIC || r.u32("the version")? != VERSION as usize {
+    if r.take(4, "the magic")? != MAGIC {
+        return Err(ReadListError::NotThisRecord);
+    }
+    let version = r.u32("the version")?;
+    if version != 2 && version != VERSION as usize {
         return Err(ReadListError::NotThisRecord);
     }
     let here = CrateItemKey(r.id("the crate's key")?);
@@ -502,7 +519,9 @@ pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Op
             moved.push(key.prefix());
         }
     }
-    if moved.is_empty() {
+    // Version 2 has the same layout but used the miss tag for a failed Lookup.
+    // Replay those questions once even if every handed digest stayed the same.
+    if moved.is_empty() && version == VERSION as usize {
         return Ok(None);
     }
     let built = Built { crates: &slots, by_prefix: &by_prefix, asked: None };
@@ -535,7 +554,7 @@ pub(crate) fn check<'a>(bytes: &'a [u8], now: &dyn Fn(CrateItemKey) -> Option<Op
                 1 => Some(Question::macro_effect(module, built.of(module).and_then(|d| d.macro_effect(module))).answer),
                 _ => return Err(ReadListError::BadByte { at: ns_at, what: "unknown macro question" }),
             },
-            Kind::Lookup => Some(Question::lookup(module, ns()?, name, built.lookup(module, ns()?, name, alloc), alloc).answer),
+            Kind::Lookup => Some(lookup_digest(built.lookup(module, ns()?, name, alloc))),
             Kind::Shadow => Some(Question::shadow(module, ns()?, name, crate::crate_scope::dep_may_shadow(&built, module, ns()?, name)).answer),
             Kind::Crate => built.of(module).map(|d| crate_digest(d, alloc)),
         };

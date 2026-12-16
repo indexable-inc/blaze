@@ -574,8 +574,8 @@ pub struct MadeModule<'a> {
     pub origin: ModuleOrigin,
     pub info: ModuleInfo<&'a str>,
     pub decls: Guarded<'a, DeclsBuilder<&'a str>>,
-    /// Itself, then each module up to the crate's root.
-    pub chain: GuardedVec<'a, ItemKey>,
+    /// Inherited when a module is made, before the final chains are packed.
+    in_body: bool,
     pub path: &'a str,
     /// Its children's directory, and what their `#[path]` is relative to.
     pub dir: &'a str,
@@ -890,6 +890,103 @@ impl fmt::Display for NamesError<'_> {
     }
 }
 
+/// A module's suffix of a leaf-to-root path, shared by the whole solve.
+#[derive(Debug)]
+pub struct ModuleChain<'a>(&'a [ItemKey]);
+
+impl<'a> ModuleChain<'a> {
+    pub fn as_slice(&self) -> &'a [ItemKey] {
+        self.0
+    }
+}
+
+impl core::ops::Deref for ModuleChain<'_> {
+    type Target = [ItemKey];
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+/// Each key has one parent. Only construction can assign chains, so the
+/// record writer may reuse any suffix starting with the requested key.
+#[derive(Debug)]
+pub struct ModuleChains<'a>(HashMap<ItemKey, ModuleChain<'a>, Alloc<'a>>);
+
+impl<'a> core::ops::Deref for ModuleChains<'a> {
+    type Target = HashMap<ItemKey, ModuleChain<'a>, Alloc<'a>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+fn module_chains<'a, 'r>(
+    modules: impl Iterator<Item = (ItemKey, Option<ItemKey>)>,
+    outside: impl Fn(ItemKey) -> Option<&'r [ItemKey]>,
+    bump: Bump<'a>,
+) -> Result<ModuleChains<'a>, crate::cells::Unwritten> {
+    let alloc = bump.alloc();
+    let invalid = |module, method| crate::cells::Unwritten::Load(crate::cells::CellError::Facts {
+        module,
+        error: SurfaceError::NotBuilt(blaze_surface::NotBuilt { method, item: module }),
+    });
+    let mut parents = HashMap::with_capacity_in(modules.size_hint().0, alloc);
+    let mut non_leaves = GuardedVec::with_capacity_in(modules.size_hint().0, alloc);
+    for (key, parent) in modules {
+        if parents.insert(key, (parent, true)).is_some() {
+            return Err(invalid(key, "duplicate module in ancestry"));
+        }
+        if let Some(p) = parent {
+            non_leaves.push(p);
+        }
+    }
+    let mut chains: HashMap<ItemKey, ModuleChain<'a>, Alloc<'a>> = HashMap::with_capacity_in(parents.len(), alloc);
+    let mut path = GuardedVec::new_in(alloc);
+    // Each leaf must have a contiguous slice. Write no other paths.
+    for p in non_leaves {
+        if let Some(entry) = parents.get_mut(&p) {
+            entry.1 = false;
+        }
+    }
+    for (&leaf, &(_, is_leaf)) in parents.iter() {
+        if !is_leaf {
+            continue;
+        }
+        path.clear();
+        let mut at = Some(leaf);
+        while let Some(key) = at {
+            if chains.contains_key(&key) {
+                break;
+            }
+            let Some(&(parent, _)) = parents.get(&key) else { break };
+            if path.len() == parents.len() {
+                return Err(invalid(key, "cyclic module ancestry"));
+            }
+            path.push(key);
+            at = parent;
+        }
+        let local = path.len();
+        if let Some(key) = at {
+            // A contiguous leaf needs a copy of this suffix, but no more parent reads.
+            match chains.get(&key) {
+                Some(chain) => path.extend_from_slice(chain.as_slice()),
+                None => path.extend_from_slice(outside(key).ok_or_else(|| invalid(key, "missing outer module chain"))?),
+            }
+        }
+        let shared: &'a [ItemKey] = bump.alloc_slice_copy(&path);
+        for (i, &key) in shared[..local].iter().enumerate() {
+            chains.insert(key, ModuleChain(&shared[i..]));
+        }
+    }
+    if chains.len() != parents.len() {
+        if let Some(&key) = parents.keys().find(|key| !chains.contains_key(*key)) {
+            return Err(invalid(key, "module ancestry has no leaf"));
+        }
+    }
+    Ok(ModuleChains(chains))
+}
+
 /// One crate's names, and everything made on the way.
 #[derive(Debug)]
 pub struct CrateNames<'a> {
@@ -920,7 +1017,7 @@ pub struct CrateNames<'a> {
     /// The `CrateRoot` record, read back.
     pub crate_root: Guarded<'a, CrateRootBuilder<&'a str>>,
     /// Each module's chain up to the root, itself first (walked and made).
-    pub chains: HashMap<ItemKey, GuardedVec<'a, ItemKey>, Alloc<'a>>,
+    pub chains: ModuleChains<'a>,
     pub tables: Tables<'a>,
     pub made: HashMap<ItemKey, MadeModule<'a>, Alloc<'a>>,
     pub expansions: HashMap<ItemKey, Expansion<'a>, Alloc<'a>>,
@@ -1182,10 +1279,21 @@ impl<'a> Names<'a> {
         &self.crates[krate].notes
     }
 
-    /// `name` in `ns` of `module` (a module or an enum of any crate) as a reader of the
-    /// finished scopes finds it: its own binding, else through its glob edges.
+    /// Best-effort probe for examples and external tests. `None` includes refused reads.
+    /// Use [`Names::try_lookup`] before inferring absence or trying another scope.
     pub fn lookup(&self, module: ItemKey, ns: Namespace, name: &'a str) -> Option<Binding> {
-        Built { crates: &self.slots, by_prefix: &self.by_prefix, asked: None }.lookup(module, ns, name, self.alloc)
+        match self.try_lookup(module, ns, name) {
+            Ok(found) => found,
+            Err(_) => None,
+        }
+    }
+
+    /// Read a module or enum's own binding, then its glob edges. A completed miss is
+    /// `Ok(None)`. An unread or incomplete walk cannot prove absence.
+    pub fn try_lookup(&self, module: ItemKey, ns: Namespace, name: &'a str) -> Result<Option<Binding>, PathError> {
+        Built { crates: &self.slots, by_prefix: &self.by_prefix, asked: None }
+            .lookup(module, ns, name, self.alloc)
+            .map_err(|error| PathError { module, at: 0, why: error.why(module) })
     }
 
     /// [`crate::names::path`] with segments of any lifetime (a lowered body's view, an
@@ -1204,8 +1312,7 @@ impl<'a> Names<'a> {
         crate::names::traits_exported_for::<&'a str, _>(self, target, caller, alloc)
     }
 
-    /// Temporary target-local view until blaze-ladder's NamesSource and
-    /// blaze-bootstrap's module_traits pass the module containing the glob.
+    /// Temporary target-local view for blaze-bootstrap's module_traits.
     pub fn traits_exported<'b>(&self, module: ItemKey, alloc: Alloc<'b>) -> Result<GuardedVec<'b, ItemKey>, PathError> {
         self.traits_exported_for(module, module, alloc)
     }
@@ -1245,7 +1352,7 @@ impl<'a> Names<'a> {
     }
 
     /// A call at a held body's place, before any later textual definitions.
-    pub(crate) fn macro_at_cut(&self, module: ItemKey, written: Written<'_, &str>, cut: Option<u32>, alloc: Alloc<'_>) -> Result<ItemAt<'a>, PathError> {
+    pub fn macro_at_cut(&self, module: ItemKey, written: Written<'_, &str>, cut: Option<u32>, alloc: Alloc<'_>) -> Result<ItemAt<'a>, PathError> {
         let found = crate::names::body_macro_path(self.shorter(), module, cut, written, alloc)?;
         self.resolved_item(module, Namespace::Macros, written.segments.len(), found)
     }
@@ -1472,54 +1579,80 @@ impl<'r, 'a> Built<'r, 'a> {
         }
     }
 
-    /// See [`Names::lookup`]: [`Built::lookup_in`] with a glob walk's scratch made for this one
-    /// call.
-    pub(crate) fn lookup(&self, module: ItemKey, ns: Namespace, name: &'a str, alloc: Alloc<'_>) -> Option<Binding> {
-        self.lookup_in(module, ns, name, &mut blaze_surface::ThroughScratch::new_in(alloc))
+    /// One lookup without a reusable scratch or a read list.
+    pub(crate) fn lookup(&self, module: ItemKey, ns: Namespace, name: &'a str, alloc: Alloc<'_>) -> Result<Option<Binding>, DepFailure> {
+        self.lookup_tracked_in(module, ns, name, &mut blaze_surface::ThroughScratch::new_in(alloc)).binding()
     }
 
-    /// [`Built::lookup`] with the glob walk in `scratch`, which a caller asking many names keeps
-    /// (the cell core's dependency reads, cells/deps.rs): the same answer from the same reads.
-    pub(crate) fn lookup_in(&self, module: ItemKey, ns: Namespace, name: &'a str, scratch: &mut blaze_surface::ThroughScratch<'_>) -> Option<Binding> {
-        self.lookup_tracked_in(module, ns, name, scratch).binding()
-    }
-
-    /// Like [`Built::lookup_in`], distinguishing a direct own-binding hit in `module`
+    /// Like [`Built::lookup`], distinguishing a direct own-binding hit in `module`
     /// ([`DepLookup::Direct`]) from a glob-walked or absent result ([`DepLookup::Walked`]).
     pub(crate) fn lookup_tracked_in(&self, module: ItemKey, ns: Namespace, name: &'a str, scratch: &mut blaze_surface::ThroughScratch<'_>) -> DepLookup {
         struct Records<'q, 'r, 'a> {
             built: &'q Built<'r, 'a>,
             ns: Namespace,
             name: &'a str,
+            refused: Option<DepFailure>,
         }
         impl<'a> crate::Sources<'a> for Records<'_, '_, 'a> {
-            type Stop = ();
-            fn node(&mut self, source: Def) -> Result<Node<'a>, ()> {
-                let Some(other) = self.built.of(source.key) else { return Ok(Node::Value(None)) };
+            type Stop = DepFailure;
+            fn node(&mut self, source: Def) -> Result<Node<'a>, DepFailure> {
+                let unread = DepFailure::NotRead(source.key);
+                let other = self.built.of(source.key).ok_or(unread)?;
                 let Some(scope) = other.scope(source.key) else {
-                    let found = other.enum_of(source.key).and_then(|v| match variant_answer(v.iter(), self.ns, self.name) {
+                    let variants = other.enum_of(source.key).ok_or(unread)?;
+                    let found = match variant_answer(variants.iter(), self.ns, self.name) {
                         NameAnswer::Found { def, vis, state, .. } => Some(Passed { def, vis, state }),
                         NameAnswer::Absent => None,
-                    });
+                    };
                     return Ok(Node::Value(found));
                 };
                 if let Some(b) = scope.get(self.ns, self.name) {
                     return Ok(Node::Value(Some(Passed { def: b.def, vis: b.vis, state: b.state })));
                 }
-                let Some(chain) = other.chain(source.key) else { return Err(()) };
+                // A refused expansion explains an otherwise absent name, never a hit.
+                if self.refused.is_none() {
+                    let refused = match scope {
+                        crate::scope_record::ScopeOf::Built(builder) => crate::names::ScopeRead::refused(builder),
+                        crate::scope_record::ScopeOf::Exports(exports) => exports.view().refused(),
+                    };
+                    if let Some((call, why)) = refused {
+                        self.refused = Some(DepFailure::Refused { module: source.key, call, why });
+                    }
+                }
+                let chain = other.chain(source.key).ok_or(unread)?;
                 Ok(Node::Edges { edges: scope.globs(), krate: other.key(), chain })
             }
         }
-        let Some(other) = self.of(module) else { return DepLookup::Walked(None) };
+        let Some(other) = self.of(module) else { return DepLookup::Walked(Err(DepFailure::NotRead(module))) };
         if let Some(b) = other.scope(module).and_then(|s| s.get(ns, name)) {
             return DepLookup::Direct(b);
         }
-        let mut sources = Records { built: self, ns, name };
-        let found = blaze_surface::through_in(&mut sources, Def::module(module), scratch)
-            .ok()
-            .flatten()
-            .map(|p| Binding { def: p.def, vis: p.vis, origin: Origin::Glob, expansion: 0, state: p.state });
-        DepLookup::Walked(found)
+        let mut sources = Records { built: self, ns, name, refused: None };
+        DepLookup::Walked(match blaze_surface::through_in(&mut sources, Def::module(module), scratch) {
+            Ok(Some(p)) => Ok(Some(Binding { def: p.def, vis: p.vis, origin: Origin::Glob, expansion: 0, state: p.state })),
+            Ok(None) => sources.refused.map_or(Ok(None), Err),
+            Err(blaze_surface::Through::Stop(error)) => Err(error),
+            Err(blaze_surface::Through::Unbounded) => Err(DepFailure::Unbounded),
+        })
+    }
+}
+
+/// The only failures a finished dependency walk can produce. All are replayed
+/// by the read list, including the identity of a missing source or refused call.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DepFailure {
+    NotRead(ItemKey),
+    Refused { module: ItemKey, call: ItemKey, why: blaze_surface::RefusedWhy },
+    Unbounded,
+}
+
+impl DepFailure {
+    pub(crate) fn why(self, start: ItemKey) -> Why {
+        match self {
+            Self::NotRead(module) => Why::NotRead { module, layer: if module == start { Unheld::Step } else { Unheld::Glob } },
+            Self::Refused { module, call, why } => Why::Refused { module, call, why },
+            Self::Unbounded => Why::Unbounded,
+        }
     }
 }
 
@@ -1529,15 +1662,22 @@ impl<'r, 'a> Built<'r, 'a> {
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum DepLookup {
     Direct(Binding),
-    Walked(Option<Binding>),
+    Walked(Result<Option<Binding>, DepFailure>),
 }
 
 impl DepLookup {
     #[inline]
-    pub(crate) fn binding(self) -> Option<Binding> {
+    pub(crate) fn binding(self) -> Result<Option<Binding>, DepFailure> {
         match self {
-            DepLookup::Direct(b) => Some(b),
+            DepLookup::Direct(b) => Ok(Some(b)),
             DepLookup::Walked(found) => found,
+        }
+    }
+
+    pub(crate) fn question(self, module: ItemKey, ns: Namespace, name: &str) -> crate::asked::Question<'_> {
+        match self {
+            DepLookup::Direct(b) => crate::asked::Question::direct_name(module, ns, name, b),
+            DepLookup::Walked(found) => crate::asked::Question::lookup(module, ns, name, found),
         }
     }
 }
@@ -1931,20 +2071,6 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         }
         None => &[],
     };
-    let mut chains: HashMap<ItemKey, GuardedVec<'a, ItemKey>, Alloc<'a>> = HashMap::new_in(alloc);
-    let mut by_index: GuardedVec<'a, GuardedVec<'a, ItemKey>> = GuardedVec::with_capacity_in(tree.modules.len(), alloc);
-    for m in tree.modules.iter() {
-        let mut chain = GuardedVec::new_in(alloc);
-        chain.push(m.key);
-        if let Some(p) = m.parent {
-            chain.extend_from_slice(&by_index[p]);
-        }
-        by_index.push(chain);
-    }
-    for (m, chain) in tree.modules.iter().zip(by_index) {
-        chains.insert(m.key, chain);
-    }
-
     // Keep source-file lookup maps (`macros`, `calls`, `enums`) immutable in `base.tables` for
     // lock-free reads across all parallel workers, while moving `low.tables`'s bulk tables
     // (`texts`, `members`, `impls`, ...) straight into `run.tables` so Stage::Publish never
@@ -1976,7 +2102,6 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
             record_macros: None,
             decls: &decls,
             root: &crate_root_record.0,
-            chains: &chains,
             record: record.as_ref().map(|r| &r.1),
             built,
             sources,
@@ -2016,11 +2141,10 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         };
         let made = |out: &mut GuardedVec<'_, ItemKey>| run.append_made(&[], out);
         let names_part = |p: crate::task::NamesPart| par.names_part(p);
-        // The places counted: each held body's, and each attribute value's written as a call
-        // (crate::attr_values: its macros are looked up at its item's place).
-        let held_places = |out: &mut GuardedVec<'_, (ItemKey, u32)>| {
-            run.held.for_each(|b| out.push(b.0.place));
-            run.tables.values_places(out);
+        // Record each body's own position independently of its block modules.
+        let cut_sites = |sites: &mut GuardedVec<'_, BodySite>, values: &mut GuardedVec<'_, (ItemKey, u32)>| {
+            sites.extend_from_slice(run.body_sites.lock().as_slice());
+            run.tables.values_places(values);
         };
         let solve_scratch = |work: &mut dyn FnMut(Alloc<'_>)| par.solve_scratch(work);
         let solved = crate::cells::solve_and_write(
@@ -2031,7 +2155,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
             tree.modules[0].key,
             &expand_batch,
             &made,
-            &held_places,
+            &cut_sites,
             par.decide_check(),
             par.decide_plant(),
             par.names_groups(),
@@ -2159,6 +2283,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         made_keys: _,
         notes: run_notes,
         block_places: _,
+        body_sites: _,
         prepares: _,
         held: held_bodies,
         shadowed_macros: _,
@@ -2195,10 +2320,9 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
     bodies.sort_unstable_by_key(|b| b.src.key);
     let files = files.into_files();
     let tables_all = tables.into_tables(base_tables);
-    chains.reserve(made.len());
-    for (&m, module) in made.iter() {
-        chains.insert(m, GuardedVec::from_slice_in(&module.chain, alloc));
-    }
+    let walked = tree.modules.iter().map(|m| (m.key, m.parent.map(|i| tree.modules[i].key)));
+    let chains = module_chains(walked.chain(made.iter().map(|(&key, m)| (key, m.info.parent))), |_| None, bump)
+        .map_err(|error| NamesError::Cells { krate: input.name, error })?;
     let mut sorted_run_notes = with alloc = alloc { run_notes.into_vec() };
     with alloc = alloc { stable_order(sorted_run_notes.as_mut_slice(), |a, b| note_sort_key(a).cmp(&note_sort_key(b))); }
     notes.extend(sorted_run_notes);
@@ -2256,9 +2380,7 @@ pub(crate) fn resolve_one_with<'a, 'r, 'p: 'a, S: SourceTexts<'a>, P: Par>(
         let file: &'a SourceFile<'a> = names.files.get(site.loc.file as usize).copied().unwrap_or_else(|| {
             panic!("crate `{}`: a `#[{}]` value's file {} is none of the crate's {} files", input.name, site.attr, site.loc.file, names.files.len())
         });
-        let in_body = names.made.get(&site.module).is_some_and(|it| {
-            it.chain.iter().any(|up| names.made.get(up).is_some_and(|m| m.origin.is_block()))
-        });
+        let in_body = names.made.get(&site.module).is_some_and(|it| it.in_body);
         Host {
             cfg: &names.cfg,
             file: shown(file.path, input.shown_from),
@@ -2304,6 +2426,8 @@ pub struct BodySolved<'a> {
     pub made_outside: usize,
     /// The same modules' places and declarations.
     pub made: HashMap<ItemKey, MadeModule<'a>, Alloc<'a>>,
+    /// Chains of the body's made modules, including their outer crate ancestry.
+    pub chains: ModuleChains<'a>,
     /// The body's outermost block modules (each keyed by [`make_blocks`] from the body), sorted.
     pub outermost: GuardedVec<'a, ItemKey>,
     /// What the blocks' items add: their impls (`impls`), macros, calls, item texts, members.
@@ -2554,7 +2678,6 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         record_macros: None,
         decls: &no_decls,
         root: &c.crate_root.0,
-        chains: &c.chains,
         record: Some(record),
         built: &built,
         sources,
@@ -2622,7 +2745,8 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         // The crate's own standard prelude (core's, std's) is read as one of its modules.
         let prelude: &[ItemKey] = c.crate_root.0.head.prelude.and_then(|p| c.chains.get(&p)).map(|up| &up[..]).unwrap_or(&[]);
         let solved = crate::task::Scratch::run(hook, Arena::of(bump), |work: Arena<'_>| {
-            let tree = crate::cells::BodyTree { made: &made, members: &own, places: &places, cuts: &cuts, chain: &chain[..], prelude, whole_tree };
+            let sites = |out: &mut GuardedVec<'_, BodySite>| out.extend_from_slice(run.body_sites.lock().as_slice());
+            let tree = crate::cells::BodyTree { made: &made, members: &own, places: &places, sites: &sites, cuts: &cuts, chain: &chain[..], prelude, whole_tree };
             crate::cells::solve_body_in(&cx.facts, &built, &enums, &finished, c.root, tree, &expand, work.alloc(), alloc)
         })
         .map_err(|error| BodySolveError::Cells { body: at, error })?;
@@ -2641,6 +2765,7 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
         made_keys: _,
         notes,
         block_places: _,
+        body_sites: _,
         held: _,
         prepares: _,
         shadowed_macros: _,
@@ -2648,10 +2773,14 @@ pub fn solve_held_body_scratch<'a, S: SourceTexts<'a>>(
     } = run;
     let mut notes = with alloc = alloc { notes.into_vec() };
     with alloc = alloc { stable_order(notes.as_mut_slice(), |a, b| note_sort_key(a).cmp(&note_sort_key(b))); }
+    let made = made.into_map(alloc);
+    let chains = module_chains(made.iter().map(|(&key, m)| (key, m.info.parent)), |k| c.chains.get(&k).map(|v| v.as_slice()), bump)
+        .map_err(|error| BodySolveError::Cells { body: at, error })?;
     Ok(BodySolved {
         scopes,
         made_outside,
-        made: made.into_map(alloc),
+        made,
+        chains,
         outermost,
         tables: tables.into_tables(Tables::new_in(alloc)),
         expansions: expansions.into_map(alloc),
@@ -2927,7 +3056,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         tokens: None,
     };
 
-    // Reconstruct lightweight `Tree`, `Cfg`, `CrateRootBuilder`, `chains`, and
+    // Reconstruct lightweight `Tree`, `Cfg`, `CrateRootBuilder`, and
     // any ancestor `made_before` modules from the persisted records.
     let n_mods = host.tree.modules.len();
     let mut tree = Tree {
@@ -2961,12 +3090,11 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
     let base_tables = Tables::with_by_place_in(alloc, false);
     let record_macros = RecordMacros { host, error: core::cell::RefCell::new(None) };
 
-    let mut chains: HashMap<ItemKey, GuardedVec<'a, ItemKey>, Alloc<'a>> = HashMap::new_in(alloc);
     let mut made_before: HashMap<ItemKey, MadeModule<'a>, Alloc<'a>> = HashMap::new_in(alloc);
     let mut chain_made: GuardedVec<'a, ItemKey> = GuardedVec::new_in(alloc);
     if let Some(up) = host.names.chain(row.module) {
-        chains.insert(row.module, GuardedVec::from_slice_in(up, alloc));
-        for &m in up {
+        let mut in_body = false;
+        for &m in up.iter().rev() {
             if !tree.by_key.contains_key(&m) {
                 chain_made.push(m);
                 let mod_row = host.items.module(m).map_err(|error| BodySolveError::Items { body: at, error })?
@@ -2981,19 +3109,16 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
                     krate: krate_key,
                     parent,
                     name,
-                    no_implicit_prelude: host.names.no_implicit_prelude(m),
+                    no_implicit_prelude: host.names.no_implicit_prelude_here(m),
                 };
-                let m_chain = host
-                    .names
-                    .chain(m)
-                    .map_or_else(|| GuardedVec::new_in(alloc), |c| GuardedVec::from_slice_in(c, alloc));
+                in_body |= mod_row.origin.is_block();
                 made_before.insert(
                     m,
                     MadeModule {
                         origin: mod_row.origin,
                         info,
                         decls: guard(DeclsBuilder::new(), alloc),
-                        chain: m_chain,
+                        in_body,
                         path,
                         dir: "",
                         path_dir: "",
@@ -3004,11 +3129,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
             }
         }
     }
-    if let Some(p) = crate_root.0.head.prelude {
-        if let Some(up) = host.names.chain(p) {
-            chains.insert(p, GuardedVec::from_slice_in(up, alloc));
-        }
-    }
+    chain_made.reverse();
 
     let asked = crate::asked::Asked::new_in(bump);
     let built = deps.built(at, &asked)?;
@@ -3054,7 +3175,6 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         record_macros: Some(&record_macros),
         decls: &no_decls,
         root: &crate_root.0,
-        chains: &chains,
         record: Some(&host.tree),
         built: &built,
         sources,
@@ -3105,7 +3225,8 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         }
         let prelude: &[ItemKey] = crate_root.0.head.prelude.and_then(|p| host.names.chain(p)).unwrap_or(&[]);
         let solved = crate::task::Scratch::run(hook, Arena::of(bump), |work: Arena<'_>| {
-            let btree = crate::cells::BodyTree { made: &made, members: &own, places: &places, cuts: &cuts, chain: &chain[..], prelude, whole_tree };
+            let sites = |out: &mut GuardedVec<'_, BodySite>| out.extend_from_slice(run.body_sites.lock().as_slice());
+            let btree = crate::cells::BodyTree { made: &made, members: &own, places: &places, sites: &sites, cuts: &cuts, chain: &chain[..], prelude, whole_tree };
             crate::cells::solve_body_in(&cx.facts, &built, &enums, &finished, root_module, btree, &expand, work.alloc(), alloc)
         });
         if let Some(error) = record_macros.error.borrow_mut().take() {
@@ -3127,6 +3248,7 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
         made_keys: _,
         notes,
         block_places: _,
+        body_sites: _,
         held: _,
         prepares: _,
         shadowed_macros: _,
@@ -3134,10 +3256,14 @@ pub fn solve_held_body_from_records<'a, S: SourceTexts<'a>>(
     } = run;
     let mut notes = with alloc = alloc { notes.into_vec() };
     with alloc = alloc { stable_order(notes.as_mut_slice(), |a, b| note_sort_key(a).cmp(&note_sort_key(b))); }
+    let made = made.into_map(alloc);
+    let chains = module_chains(made.iter().map(|(&key, m)| (key, m.info.parent)), |k| host.names.chain(k), bump)
+        .map_err(|error| BodySolveError::Cells { body: at, error })?;
     Ok(BodySolved {
         scopes,
         made_outside,
-        made: made.into_map(alloc),
+        made,
+        chains,
         outermost,
         tables: tables.into_tables(Tables::new_in(alloc)),
         expansions: expansions.into_map(alloc),
@@ -3917,12 +4043,9 @@ fn root_plan<'a>(
         let mut scratch = blaze_surface::ThroughScratch::new_in(alloc);
         for segment in p.path {
             let tracked = built.lookup_tracked_in(at, Namespace::Types, segment, &mut scratch);
-            match tracked {
-                DepLookup::Direct(b) => built.ask(|| crate::asked::Question::direct_name(at, Namespace::Types, segment, b)),
-                DepLookup::Walked(found) => built.ask(|| crate::asked::Question::lookup(at, Namespace::Types, segment, found, alloc)),
-            }
+            built.ask(|| tracked.question(at, Namespace::Types, segment));
             match tracked.binding() {
-                Some(b) if b.state == BindingState::Determined => at = b.def.key,
+                Ok(Some(b)) if b.state == BindingState::Determined => at = b.def.key,
                 found => {
                     push_fmt(&mut why, format_args!("`{}", other.name()));
                     for s in p.path {
@@ -3963,7 +4086,6 @@ struct Base<'r, 'a, S> {
     record_macros: Option<&'r RecordMacros<'r, 'a>>,
     decls: &'r HashMap<ItemKey, (ModuleInfo<&'a str>, Guarded<'a, DeclsBuilder<&'a str>>), Alloc<'a>>,
     root: &'r CrateRootBuilder<&'a str>,
-    chains: &'r HashMap<ItemKey, GuardedVec<'a, ItemKey>, Alloc<'a>>,
     /// A one-group solve's module tree record: the place and `mod` lines of every module
     /// whose text it does not lower.
     record: Option<&'r TreeRecord<'a>>,
@@ -4024,6 +4146,7 @@ fn blocks_of<'a, S: SourceTexts<'a>, P: Par>(
     deferred_tokens: Option<&dyn Fn() -> crate::nested_input::ExpansionTokens<'a>>,
     parallel: Option<(&P, Bump<'a>)>,
 ) {
+    run.record_sites(bodies);
     match base.blocks {
         BlocksAt::Crate | BlocksAt::Body => make_blocks(base, run, bodies, writer.and_then(|writer| writer.made.call_part()), scratch, deferred_tokens, parallel),
         BlocksAt::Held => {
@@ -4211,15 +4334,6 @@ impl<'a, T> ShardedLog<'a, T> {
     fn push(&self, shard: usize, item: T) {
         if let Some(entry) = self.shards.get(shard & (SHARDS - 1)) {
             entry.0.lock().push(item);
-        }
-    }
-
-    fn for_each(&self, mut f: impl FnMut(&T)) {
-        for s in self.shards.iter() {
-            let guard = s.0.lock();
-            for item in guard.iter() {
-                f(item);
-            }
         }
     }
 
@@ -4466,6 +4580,14 @@ impl<'a> RunTables<'a> {
     }
 }
 
+/// A body's place in its module, retained independently of block discovery.
+#[derive(Clone, Copy)]
+pub(crate) struct BodySite {
+    pub(crate) module: ItemKey,
+    pub(crate) key: ItemKey,
+    pub(crate) place: (ItemKey, u32),
+}
+
 /// What the expansions of one crate add, shared by the fill's threads.
 struct Run<'a, 'r, 'p> {
     files: RunFiles<'a>,
@@ -4478,6 +4600,7 @@ struct Run<'a, 'r, 'p> {
     /// Each body's outermost block module: where the body is written (`BodySrc::place`), which
     /// its textual scope goes on from. Lookups only.
     block_places: ShardedReadMap<'a, ItemKey, (ItemKey, u32)>,
+    body_sites: Lock<GuardedVec<'a, BodySite>>,
     /// The bodies whose blocks are left to their own solve ([`BlocksAt::Held`]), each with the
     /// expansion that wrote it.
     held: ShardedLog<'a, (crate::task::BodySrc<'a>, Option<HeldBodyWriter<'a>>)>,
@@ -4506,9 +4629,20 @@ impl<'a, 'r, 'p> Run<'a, 'r, 'p> {
             made_keys: Lock::new("names.run.made_keys", GuardedVec::new_in(alloc)),
             notes: ShardedLog::new_in("names.run.notes", alloc),
             block_places: ShardedReadMap::new_in("names.run.block_places", alloc),
+            body_sites: Lock::new("names.run.body_sites", GuardedVec::new_in(alloc)),
             held: ShardedLog::new_in("names.run.held", alloc),
             shadowed_init: CachePadded::new(AtomicBool::new(false)),
             shadowed_macros: CachePadded::new(ReadLock::new("names.run.shadowed_macros", ShadowedMacros::new_in(alloc))),
+        }
+    }
+
+    fn record_sites(&self, bodies: &[crate::task::BodySrc<'_>]) {
+        if !bodies.is_empty() {
+            self.body_sites.lock().extend(bodies.iter().map(|body| BodySite {
+                module: body.module,
+                key: body.key,
+                place: body.place,
+            }));
         }
     }
 
@@ -7172,10 +7306,8 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     // The file the call is written in ([`CallSrc::written`]): where its `include!` reads from.
     let calling: &'a str = src.written;
     // The calling module's path, for `module_path!()`: a walked module's, or one a macro made.
-    // Snapshot path + ancestor chain from one shard lock so we never nest shard locks while
-    // walking ancestors for `in_body`.
     let made_info = run.made.get_with(shard_of_item_key(src.module), &src.module, |it| {
-        (it.path, GuardedVec::from_slice_in(&it.chain, alloc))
+        (it.path, it.in_body)
     });
     let module_path: Option<&str> = match base.tree.by_key.get(&src.module) {
         Some(&i) => Some(base.tree.modules[i].path.as_str()),
@@ -7183,15 +7315,7 @@ fn expand_call<'a, 'p: 'a, S: SourceTexts<'a>>(
     };
     // A body's modules are made ones (crate::blocks): the call is in a body when its module or
     // one around it is a block's. A walked module is in no body.
-    let in_body = made_info.as_ref().is_some_and(|(_, chain)| {
-        chain.iter().any(|&up| {
-            run.made
-                .get_with(shard_of_item_key(up), &up, |m| {
-                    m.origin.is_block()
-                })
-                .unwrap_or(false)
-        })
-    });
+    let in_body = made_info.is_some_and(|(_, in_body)| in_body);
     let host = || Host {
         cfg: base.cfg,
         file: shown(file.path, base.shown_from),
@@ -8147,6 +8271,7 @@ fn make_blocks<'a, S: SourceTexts<'a>, P: Par>(
             }
             let mut child_bodies: GuardedVec<'_, crate::task::BodySrc<'a>> = GuardedVec::new_in(scratch);
             make_modules(base, run, body.module, mods, place, body.depth, &mut child_bodies, scratch);
+            run.record_sites(&child_bodies);
             let next_block_depth = block_depth.saturating_add(1);
             work.extend(child_bodies.iter().copied().map(|b| (b, next_block_depth)));
             // The outermost block's `mod` declaration: dropped, so the body's module binds nothing.
@@ -8468,23 +8593,21 @@ fn containing_dir(path: &str) -> &str {
     }
 }
 
-/// Borrow paths from the walked tree or the crate arena. Only the ancestor chain needs a
-/// scratch snapshot when releasing the made-module shard lock.
-fn place_of<'r, 's, 'a: 'r, S>(
+/// Borrow paths and the inherited block context without copying ancestors.
+fn place_of<'r, 'a: 'r, S>(
     base: &Base<'r, 'a, S>,
     run: &Run<'a, '_, '_>,
     module: ItemKey,
-) -> Option<(&'r str, &'r str, GuardedVec<'s, ItemKey>, &'r str)> using alloc: Alloc<'s> {
+) -> Option<(&'r str, &'r str, bool, &'r str)> {
     if let Some(&i) = base.tree.by_key.get(&module) {
         let m = &base.tree.modules[i];
-        let chain = GuardedVec::from_slice_in(base.chains.get(&module)?, alloc);
-        return Some((m.dir.as_str(), m.path_dir.as_str(), chain, m.path.as_str()));
+        return Some((m.dir.as_str(), m.path_dir.as_str(), false, m.path.as_str()));
     }
     if let Some(it) = base.made_before.and_then(|m| m.get(&module)) {
-        return Some((it.dir, it.path_dir, GuardedVec::from_slice_in(&it.chain, alloc), it.path));
+        return Some((it.dir, it.path_dir, it.in_body, it.path));
     }
     run.made.get_with(shard_of_item_key(module), &module, |it| {
-        (it.dir, it.path_dir, GuardedVec::from_slice_in(&it.chain, alloc), it.path)
+        (it.dir, it.path_dir, it.in_body, it.path)
     })
 }
 
@@ -8533,8 +8656,7 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
             note(MadeNote::TooMany);
             continue;
         }
-        let location = with alloc = scratch { place_of(base, run, parent) };
-        let Some((dir, path_dir, parent_chain, parent_path)) = location else {
+        let Some((dir, path_dir, in_body, parent_path)) = place_of(base, run, parent) else {
             note(MadeNote::NoPlace);
             continue;
         };
@@ -8642,9 +8764,6 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
         };
         let mut out = lower_in(LowerCx { krate: base.key, tools: &base.root.tools, edition: base.edition, cfg: base.cfg, walked: base.tree, procs: base.expansion_procs(), entry: false, harness: false, order: base.sources.attr_order() }, fragment, scratch, bump);
         bodies.extend(out.bodies.iter().copied());
-        let mut chain = GuardedVec::with_capacity_in(parent_chain.len() + 1, alloc);
-        chain.push(m.key);
-        chain.extend_from_slice(&parent_chain);
         let mut path = GuardedString::with_capacity_in(parent_path.len() + 2 + m.name.len(), scratch);
         path.push_str(parent_path);
         path.push_str("::");
@@ -8653,7 +8772,7 @@ fn make_modules<'c, 'a, S: SourceTexts<'a>>(
             origin: m.origin,
             info: ModuleInfo { krate: base.key, parent: Some(parent), name: Some(m.name), no_implicit_prelude: m.no_implicit_prelude },
             decls: core::mem::replace(&mut out.decls, guard(DeclsBuilder::new(), alloc)),
-            chain,
+            in_body: in_body || m.origin.is_block(),
             path: keep(&path, bump),
             dir: mdir,
             path_dir: mpdir,

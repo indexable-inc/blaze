@@ -1,8 +1,8 @@
 {
   "crate": "blaze-ladder",
   "status": "dirty",
-  "wave": 1,
-  "last_pr": 3874,
+  "wave": 3,
+  "last_pr": 3928,
   "fixed": [
     {
       "pr": 3874,
@@ -18,33 +18,112 @@
         "crates/blaze-ladder/src/front2/inline_for.rs",
         "crates/blaze-ladder/src/front2/project.rs"
       ]
+    },
+    {
+      "pr": 3886,
+      "lane": "H23",
+      "severity": "P0",
+      "summary": "Fix 9 P0/P1 soundness, UAF, cache-key, lexer, and scaling bugs in front2",
+      "mechanism": "Hardened adt_facts, borrows_nested, check, const_inherent, inline_for, poly_canon, project, tables/head, and types across front2.",
+      "files": [
+        "crates/blaze-ladder/src/front2/adt_facts.rs",
+        "crates/blaze-ladder/src/front2/borrows_nested.rs",
+        "crates/blaze-ladder/src/front2/check.rs",
+        "crates/blaze-ladder/src/front2/const_inherent.rs",
+        "crates/blaze-ladder/src/front2/inline_for.rs",
+        "crates/blaze-ladder/src/front2/poly_canon.rs",
+        "crates/blaze-ladder/src/front2/project.rs",
+        "crates/blaze-ladder/src/front2/tables/head.rs",
+        "crates/blaze-ladder/src/front2/types.rs"
+      ]
+    },
+    {
+      "pr": 3889,
+      "lane": "H24",
+      "severity": "P0",
+      "summary": "Fix 8 P0/P1 run, export-LTO, comptime, clone-shim, code-reads, and body-ids bugs",
+      "mechanism": "Hardened non-front2 ladder modules across body_ids, clone_shim, code_reads, direct_comptime, run, export_lto, export_lto_all, and make_one.",
+      "files": [
+        "crates/blaze-ladder/src/body_ids.rs",
+        "crates/blaze-ladder/src/clone_shim.rs",
+        "crates/blaze-ladder/src/code_reads.rs",
+        "crates/blaze-ladder/src/direct_comptime.rs",
+        "crates/blaze-ladder/src/run.rs",
+        "crates/blaze-ladder/src/run/export_lto.rs",
+        "crates/blaze-ladder/src/run/export_lto_all.rs",
+        "crates/blaze-ladder/src/run/make_one.rs"
+      ]
+    },
+    {
+      "pr": 3917,
+      "lane": "H56",
+      "severity": "P1",
+      "summary": "Clear remaining 6 P0/P1 comptime, LTO, slot, intrinsic, cache-domain, and ModuleOrigin display bugs",
+      "mechanism": "Hardened code_records, direct_comptime, export_shim, inline_for, item_shown, links, program/lazy seam rules, type_name, and run export LTO paths.",
+      "files": [
+        "crates/blaze-ladder/src/code_records.rs",
+        "crates/blaze-ladder/src/direct_comptime.rs",
+        "crates/blaze-ladder/src/front2/export_shim.rs",
+        "crates/blaze-ladder/src/front2/inline_for.rs",
+        "crates/blaze-ladder/src/front2/item_shown.rs",
+        "crates/blaze-ladder/src/front2/links.rs",
+        "crates/blaze-ladder/src/front2/program.rs",
+        "crates/blaze-ladder/src/front2/program/lazy/seam_rules.rs",
+        "crates/blaze-ladder/src/front2/program/lazy/seam_rules/local_position.rs",
+        "crates/blaze-ladder/src/front2/type_name.rs",
+        "crates/blaze-ladder/src/run.rs",
+        "crates/blaze-ladder/src/run/export_lto_all.rs"
+      ]
+    },
+    {
+      "pr": 3928,
+      "lane": "H55",
+      "severity": "P1",
+      "summary": "Wire #3888 caller-aware blaze-scope APIs into front2: traits_exported_for, HeldBody::cut body_macro_path, ModuleOrigin::AnonBlock, and cfg-aware Wasm import attrs",
+      "mechanism": "Migrated front2/block_traits.rs, source.rs, and tables/view.rs to caller-aware traits_exported_for with fail-closed NamesSource default; wired HeldBody::cut into scoped.rs and surface_names.rs; migrated scope_table.rs off __blaze_block_ string checks to ModuleOrigin::AnonBlock; and switched foreign_locals.rs to cfg-aware Wasm import evaluation preserving inner-attr comment newlines.",
+      "files": [
+        "crates/blaze-ladder/src/front2/block_traits.rs",
+        "crates/blaze-ladder/src/front2/foreign_locals.rs",
+        "crates/blaze-ladder/src/front2/scope_table.rs",
+        "crates/blaze-ladder/src/front2/scoped.rs",
+        "crates/blaze-ladder/src/front2/source.rs",
+        "crates/blaze-ladder/src/front2/surface_names.rs",
+        "crates/blaze-ladder/src/front2/tables/view.rs"
+      ]
     }
   ],
   "open": [
     {
-      "severity": "P0",
-      "summary": "Wave-2 ranked P0/P1s in front2/** (subset of 17 ranked ladder issues; active in H23)",
+      "severity": "P1",
+      "summary": "Thread enclosing owner key via ScopedBy::with_owner in front2/body.rs (anonymous consts) and front2/type_expand.rs (signature/member type macros) so textual macro cuts apply uniformly",
       "files": [
-        "crates/blaze-ladder/src/front2/"
+        "crates/blaze-ladder/src/front2/body.rs",
+        "crates/blaze-ladder/src/front2/type_expand.rs",
+        "crates/blaze-ladder/src/front2/scoped.rs"
       ],
       "blocked_by": null
     },
     {
-      "severity": "P0",
-      "summary": "Wave-2 ranked P0/P1s in non-front2 blaze-ladder modules (subset of 17 ranked ladder issues; active in H24)",
+      "severity": "P2",
+      "summary": "Remove deprecated NamesSource::traits_exported method and update stub test impls (ModuleOnlySource, CfgOnlySource, DecodeLangSource) once blaze-bootstrap finishes migrating to traits_exported_for",
       "files": [
-        "crates/blaze-ladder/src/"
+        "crates/blaze-ladder/src/front2/source.rs",
+        "crates/blaze-ladder/src/front2/item_shown.rs",
+        "crates/blaze-ladder/src/front2/types.rs",
+        "crates/blaze-ladder/src/front2/tables/task.rs"
       ],
-      "blocked_by": null
+      "blocked_by": "H33"
     }
   ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "17 ranked Wave-2 P0/P1s are split cleanly between H23 (front2/**) and H24 (non-front2)."
+    "notes": "Wave-2 front2 (H23 #3886), non-front2 (H24 #3889), H56 (#3917), and H55 (#3928) blaze-scope caller wiring have landed; only ScopedBy::with_owner threading for anon-consts/signatures and cleanup of the deprecated NamesSource::traits_exported stub method remain."
   },
   "conclusions": [
     "body_ids::record_key and code_records::code_key share KEY_DOMAIN v4 hash_builder_with_producer (#3874).",
-    "Union DropNodeClass, StaticSubstEnv UnsafeCell detection, inline_for v2 key, and effects_driver fail-closed behavior are verified (#3874)."
+    "Union DropNodeClass, StaticSubstEnv UnsafeCell detection, inline_for v2 key, and effects_driver fail-closed behavior are verified (#3874).",
+    "Wave-2 front2 (#3886), non-front2 (#3889), and H56 (#3917) soundness/LTO/comptime/ModuleOrigin fixes landed.",
+    "front2 now calls caller-aware traits_exported_for, HeldBody::cut body_macro_path, explicit ModuleOrigin::AnonBlock, and cfg-aware Wasm import attrs (#3928)."
   ]
 }

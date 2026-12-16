@@ -32,6 +32,28 @@ fn cells_of(w: &World, root: ItemKey, plant: CellPlant) -> Cells<'static, N> {
     solved(w, root, plant, &[]).expect("the core runs")
 }
 
+#[test]
+fn ancestry_jumps_preserve_every_depth_and_exclude_siblings() {
+    let mut w = World::new();
+    let root = w.root(1, Edition::E2021);
+    let sibling = w.module(root, "sibling", V::Pub);
+    let mut path = Vec::new();
+    let mut at = root;
+    path.push(root);
+    for _ in 0..128 {
+        at = w.module(at, "nested", V::Pub);
+        path.push(at);
+    }
+    let c = cells_of(&w, root, CellPlant::None);
+    let leaf = c.by_key[&at];
+    for (i, key) in path.iter().enumerate() {
+        assert_eq!(c.ancestor_at(leaf, i + 1), Some(c.by_key[key]));
+    }
+    assert_eq!(c.ancestor_at(leaf, 0), None);
+    assert_eq!(c.ancestor_at(leaf, path.len() + 1), None);
+    assert!(!c.is_ancestor(c.by_key[&sibling], leaf));
+}
+
 fn outcome(c: &Cells<'static, N>, m: ItemKey, index: u32) -> Outcome {
     c.outcome(m, index).expect("every import is decided")
 }

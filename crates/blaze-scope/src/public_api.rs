@@ -319,14 +319,8 @@ pub(crate) fn project<'a, 'b>(
                     blaze_zir::HeaderError::NoSelfType => "impl outline and header without self type",
                 },
             })?;
-        let resolve = |ty: &'a str| paths::head(names, built, source, ty, &header.params, &reachable);
-        let paths::Head::Visible { key: self_key, parameter: blanket } = resolve(header.self_ty) else {
+        let Some(paths::Heads { self_key, trait_key, blanket }) = paths::heads(names, built, source, &header, &reachable)? else {
             continue;
-        };
-        let trait_key = match header.trait_.map(resolve) {
-            Some(paths::Head::Private) => continue,
-            Some(paths::Head::Visible { key, .. }) => key,
-            None => None,
         };
         if self_key.is_none() && trait_key.is_none() {
             continue;

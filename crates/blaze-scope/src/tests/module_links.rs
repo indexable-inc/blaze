@@ -234,7 +234,7 @@ fn a_type_only_import_does_not_hide_a_value_glob_read() {
 }
 
 #[test]
-fn a_visibility_path_through_an_alias_records_its_decided_ancestor() {
+fn an_aliased_restriction_records_private_recovery() {
     let mut w = World::new();
     let root = w.root(1, Edition::E2021);
     let a = w.module(root, "a", V::Pub);
@@ -244,7 +244,7 @@ fn a_visibility_path_through_an_alias_records_its_decided_ancestor() {
     let h = held(&w, root);
     let (hop, _) = ask(&h, b, Namespace::Values, "f");
     let Hop::Found(p) = hop else { panic!("{hop:?}") };
-    assert_eq!(p.vis, Visibility::Restricted(a));
+    assert_eq!(p.vis, Visibility::Restricted(b));
     agrees(&w, root);
 }
 

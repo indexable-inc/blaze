@@ -18,7 +18,7 @@
 
 use blaze_id::ItemKey;
 use blaze_own::{ABTreeMap, ABTreeSet, Alloc};
-use blaze_surface::{BuildError, DECLARED_VIS, ImportsBuilder, LinksBuilder, ScopeBuilder, Table, TextualDef};
+use blaze_surface::{BuildError, ImportsBuilder, LinksBuilder, ScopeBuilder, Table, TextualDef};
 
 use super::{Cells, FragId, ItemId, ModId, NAMESPACES, Outcome, ns_at};
 use crate::cell_key::{cell_key, textual_cut_key};
@@ -146,9 +146,9 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         }
         // An ancestor's chain is a suffix. A walk past the root must still land outside
         // the chain after encoding, even when there are more than 255 physical levels.
-        let depth = self.modules[it.module as usize].chain.len();
+        let depth = self.modules[it.module as usize].depth;
         let steps = match self.up(it.module, n) {
-            Some(to) => depth - self.modules[to as usize].chain.len(),
+            Some(to) => depth - self.modules[to as usize].depth,
             None => depth,
         };
         match u8::try_from(steps) {
@@ -209,7 +209,6 @@ impl<'a, N: crate::Name> Cells<'a, N> {
         // The cells given a row, in either table: one binding a cell.
         let mut taken: ABTreeSet<'o, [u8; 16]> = ABTreeSet::new_in(alloc);
         for (&(ns, ref name), &(def, vis, origin, frag)) in md.explicit.iter() {
-            let written_name: N = *name;
             let name: &'s str = name.as_ref();
             let cell = cell_key(ns, name).0;
             taken.insert(cell);
@@ -223,17 +222,7 @@ impl<'a, N: crate::Name> Cells<'a, N> {
                 }
             }
             let table = if depth == 0 { &mut outline } else { made.get_or_insert_with(|| LinksBuilder::new(md.key, Table::Made)) };
-            // A `pub(in path)` read through the cells (it left the module chain) is written as its
-            // path; its decided value is the `Imports` row of the cell (rule 21).
-            if let Some(vp) = self.vis_paths.get(&(m, ns, written_name)) {
-                table.def_written_vis(cell, ns, name, def, vp.kind, vp.segments.iter().map(|s| s.as_ref()), origin, depth);
-                match self.entry_vis_final(m, ns, written_name, vis) {
-                    Some(final_vis) => imports.resolved(cell, ns, def, final_vis, DECLARED_VIS),
-                    None => imports.undecided(),
-                }
-            } else {
-                table.def(cell, ns, name, def, vis, origin, depth);
-            }
+            table.def(cell, ns, name, def, vis, origin, depth);
             if ns == Namespace::Types && def.kind == DefKind::Trait {
                 imports.trait_in_scope(def.key);
             }

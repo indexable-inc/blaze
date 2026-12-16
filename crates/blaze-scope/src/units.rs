@@ -149,6 +149,7 @@ pub struct UnitCrate<'a> {
 /// The crates of a workspace and its toolchain, by index (a [`CrateId`]).
 pub struct UnitCrates<'a> {
     pub crates: GuardedVec<'a, UnitCrate<'a>>,
+    pub(crate) bins: crate::crate_env::PackageBins<'a>,
     pub sysroot: Sysroot,
     /// How many toolchain crates lead [`Self::crates`]; the workspace's follow.
     pub toolchain: usize,
@@ -475,7 +476,8 @@ fn unit_crates_in<'a>(
     macro_side::add_macro_side(graph, &macro_crates, lock, members, toolchain, at_of, &mut crates, &mut build_scripts, &mut refused, &mut built_for_macro)?;
     built_for_macro.sort_unstable();
     built_for_macro.dedup();
-    Ok(UnitCrates { crates, sysroot, toolchain: first, build_scripts, refused, macro_from, built_for_macro, alloc })
+    let bins = crate::crate_env::PackageBins::of(graph, alloc);
+    Ok(UnitCrates { crates, bins, sysroot, toolchain: first, build_scripts, refused, macro_from, built_for_macro, alloc })
 }
 
 /// The toolchain units reachable from core and alloc (and Rust's std when `rust_std`, bstd
