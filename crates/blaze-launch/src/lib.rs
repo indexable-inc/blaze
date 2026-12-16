@@ -56,7 +56,7 @@
 // Not yet `blaze::std_use`: `extern crate alloc`, `Kept`/`KEPT`, `image::Image`, and the wire/
 // record/frame/place tables stay on `alloc` until callers in `blaze-launch-rt` and `blaze-cli`
 // port to explicit allocators.
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 
 extern crate alloc;
 

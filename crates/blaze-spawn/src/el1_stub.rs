@@ -190,6 +190,7 @@ impl El1BootRegisters {
         el0_sp: u64,
     ) -> El1BootRegisters {
         assert!(stub_gpa & !PAGE_GPA_MASK == 0, "EL1 stub must fit one aligned 48-bit page");
+        assert!(ttbr0_el1 & !PAGE_GPA_MASK == 0, "TTBR0_EL1 table root must fit one aligned 48-bit page");
         let sctlr_el1 = if ttbr0_el1 != 0 {
             SCTLR_EL1_MMU_ON
         } else {
