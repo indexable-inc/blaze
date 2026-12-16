@@ -330,9 +330,10 @@ impl AnswerSink for Recording {
         Ok(())
     }
 
-    fn index_rows(&mut self, owner: Key, records: &[Key], _: &[(Name, Key)], _: blaze_own::Alloc<'_>) -> Result<(), Self::Error> {
+    fn index_rows(&mut self, owner: Key, records: &[(Name, Key)], _: blaze_own::Alloc<'_>) -> Result<(), Self::Error> {
         // This model has no expansion payloads. CAS sorts and deduplicates index records.
-        let mut keys = records.to_vec();
+        let mut keys: List<_> = records.iter().map(|&(_, key)| key).collect();
+        keys.push(owner);
         keys.sort_unstable();
         keys.dedup();
         let bytes = keys.iter().flat_map(|key| key.0.0).collect();
@@ -610,7 +611,7 @@ fn publish_page<'m>(
 ) -> Result<(), crate::engine_answer_rows::PublishError> {
     let mut sink = StoreSink { cx, store, lent, toolchain: opts.toolchain };
     let mut cas_buf = blaze_own::Vec::new_in(opts.heap.alloc());
-    sink.index_rows_into(page, &[page, scope.1], &[scope], &mut cas_buf).map(|_| ())
+    sink.index_rows_into(page, &[scope], &mut cas_buf).map(|_| ())
 }
 
 /// The keys of the index filed beside `owner`, as the store holds it.

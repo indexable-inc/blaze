@@ -19,7 +19,8 @@ fn task(i: u32) -> Name {
     if i == 1 {
         subject.0[..2].copy_from_slice(&task(0).subject.0[..2]);
     }
-    Name::new(Kind::BodyCheck, subject)
+    // All rows deliberately share one opaque payload, with no embedded record keys.
+    Name::new(Kind::Lint, subject)
 }
 
 fn file(group: u32) -> Name {
@@ -45,7 +46,7 @@ fn editing_one_of_fifty_thousand_rows_reads_only_its_file_and_row_pages() {
     let leaves = Rows::new_in(frame);
     let tools = Tools([Tool(ContentId([3; 32])); blaze_drive::key::KINDS]);
     let toolchain = blaze_toolchain::ToolchainId([1; 32]);
-    let phase = Phase::new(Stage::Bodies, 0);
+    let phase = Phase::new(Stage::Lints, 0);
     let first = Gen(1);
     let old_source = ContentId([1; 32]);
     let old_payload = blaze_drive::key::content_key(b"before");
@@ -283,9 +284,9 @@ fn small_one_chunk_phases_edit_keeps_current_headers_without_inflating_task_coun
 
     let graph = Name::unit_graph();
     let graph_file = file(0);
-    let body_file = file(1);
+    let lint_file = file(1);
     let graph_phase = Phase::new(Stage::Units, 1);
-    let body_phase = Phase::new(Stage::Bodies, 0);
+    let lint_phase = Phase::new(Stage::Lints, 0);
     let old_source = ContentId([1; 32]);
     let old_payload = blaze_drive::key::content_key(b"small-before");
     store.put(&cx, old_payload, b"small-before").expect("old payload");
@@ -302,10 +303,10 @@ fn small_one_chunk_phases_edit_keeps_current_headers_without_inflating_task_coun
     cold.records.insert(graph, old_payload);
 
     for i in 0..7u32 {
-        let name = Name::new(Kind::BodyCheck, ContentId::of("small one-chunk body", &i.to_le_bytes()));
-        cold.answer.by_file.entry(body_file).or_insert_with(|| Vec::new_in(alloc)).push(name);
+        let name = Name::new(Kind::Lint, ContentId::of("small one-chunk lint", &i.to_le_bytes()));
+        cold.answer.by_file.entry(lint_file).or_insert_with(|| Vec::new_in(alloc)).push(name);
         cold.answer.rows.insert(name, Row {
-            key: tools.key(name, &old_source), phase: body_phase, file: body_file, source: old_source,
+            key: tools.key(name, &old_source), phase: lint_phase, file: lint_file, source: old_source,
             out: old_payload.0, serial: Gen(1), defines: Vec::new_in(alloc), reads: Vec::new_in(alloc),
             by_cell: Vec::new_in(alloc), findings: 0, inline: false, failed: false,
         });

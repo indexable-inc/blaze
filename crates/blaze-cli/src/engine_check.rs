@@ -188,6 +188,8 @@ pub enum EngineCheckError {
     HeadRecord(crate::engine_seeds::HeadReadFault),
     StoredHeadMissing { key: blaze_drive::Key, snapshot_gen: u64 },
     MissingAnswerPayload { name: Name, record: blaze_drive::Key, key: blaze_drive::Key },
+    /// The current writer violated a publication invariant. Retrying another base cannot repair it.
+    InvalidAnswerReach { owner: blaze_drive::Key, key: blaze_drive::Key, what: &'static str },
     /// The ready driver cannot serve this request (engine_ready_edit.rs `choose_driver`,
     /// `decide_ready`, `admit`): under `--driver=ready` any refusal, under no override a refusal
     /// that is a failure (`ReadyRefused::not_ready_edit` `None`); refused by name, never run on
@@ -405,11 +407,14 @@ impl fmt::Display for EngineCheckError {
             EngineCheckError::StoredHeadMissing { key, snapshot_gen } => {
                 write!(f, "head record {key} from the prior stored answer is missing in store snapshot generation {snapshot_gen}")
             }
+            EngineCheckError::InvalidAnswerReach { owner, key, what } => {
+                write!(f, "invalid answer reach for {owner} at {key} (rule 3): {what}")
+            }
             EngineCheckError::MissingAnswerPayload { name, record, key } => {
                 if key == record {
                     write!(f, "the answer page's {:?} record {key} is missing from the store", name.kind)
                 } else {
-                    write!(f, "record {key} owned by the answer page's {:?} record {record} is missing from the store", name.kind)
+                    write!(f, "{name:?} record {record} references missing store record {key} (rule 3)")
                 }
             }
             EngineCheckError::StartPage { name, why } => write!(f, "{name:?}: a page of the stored answer is refused ({why}), so the start cannot read its row (engine_run_answer.rs `Records`)"),
@@ -5680,6 +5685,9 @@ fn missing_stored_record(error: &CliError) -> Option<crate::engine_answer::Unrea
             },
         ) => Some(crate::engine_answer::Unreadable::Pages(*reach)),
         CliError::EngineCheck(EngineCheckError::StartNoAnswer { why: Some(why) }) if why.is_hole() => Some(*why),
+        // A vanished prior row can be retried. A held fact naming a missing
+        // child violates the current format's publication invariant (rule 3).
+        CliError::EngineCheck(EngineCheckError::MissingAnswerPayload { record, key, .. }) if record != key => None,
         CliError::EngineCheck(
             EngineCheckError::StoredHeadMissing { key, .. }
             | EngineCheckError::MissingAnswerPayload { key, .. }
@@ -5733,8 +5741,8 @@ pub(crate) fn missing_carried_save_payload(
     had_stored: bool,
     changed: impl FnOnce(Name) -> bool,
 ) -> bool {
-    matches!(error, CliError::EngineCheck(EngineCheckError::MissingAnswerPayload { name, .. })
-        if had_stored && !changed(*name))
+    matches!(error, CliError::EngineCheck(EngineCheckError::MissingAnswerPayload { name, record, key })
+        if record == key && had_stored && !changed(*name))
 }
 
 /// Where a check's stored answer came from (the profile's `base:` line). The base is chosen
@@ -6315,7 +6323,9 @@ impl<'a, 'm> Producers<'a, 'm> {
         }
         let shard = blaze_drive::Key(group.source);
         if !self.shards.contains_key(&shard) {
-            let Some(bytes) = read(shard)? else { return Ok(false) };
+            let bytes = read(shard)?.ok_or(EngineCheckError::MissingAnswerPayload {
+                name, record: key, key: shard,
+            })?;
             let Ok(view) = ItemShardView::from_bytes(bytes) else { return Ok(false) };
             if publish::frame_key(bytes) != shard {
                 return Ok(false);
@@ -8148,8 +8158,15 @@ fn checking<'f, 's: 'f>(
             if name.kind == Kind::CrateScope && !row.facts.failed {
                 if let Some(key) = row.record {
                     scope_children.clear();
-                    crate::engine_answer_rows::verify_scope_record_owned(&opened.lent, key, &mut scope_children)
-                        .map_err(crate::engine_answer::reach_error)?;
+                    crate::engine_answer_rows::verify_page_record(&opened.lent, name, key, &mut scope_children)
+                        .map_err(|why| match why {
+                            // Preserve the stale-page recovery reason for a vanished scope.
+                            // A held scope with a missing child must never enter that retry.
+                            crate::engine_answer_rows::PublishError::ScopeRecord {
+                                why: crate::engine_answer_rows::ScopeRecordWhy::Missing, ..
+                            } => crate::engine_answer::reach_error(why),
+                            other => crate::engine_answer::payload_error(name, key, other),
+                        })?;
                 }
             }
             if !producers.backed(last, name, row.facts, row.record)? {
@@ -8899,17 +8916,17 @@ fn checking<'f, 's: 'f>(
             && matches!(chosen, crate::engine_ready_edit::Chosen::Wake { .. })
             && stored.is_some()
             && publish::unchanged(&finished.answer, &records, &previous, alloc)?;
-        let (frames, semantic_keys, relocated) = if carry {
-            (verified_frames, SVec::new_in(alloc), SVec::new_in(alloc))
+        let (frames, relocated) = if carry {
+            (verified_frames, SVec::new_in(alloc))
         } else {
             let image = upstream.world.finish()?;
-            let (frames, keys, moved, written) = publish::publish(
+            let (frames, moved, written) = publish::publish(
                 cx, &mut store, &mut records, &finished.answer, &image.view(), &previous, alloc,
             )?;
             #[cfg(test)]
             r4_tests::heads_shards::capture(cx, &mut store, &records, &finished.answer, &heads, &frames);
             puts += written;
-            (frames, keys, moved)
+            (frames, moved)
         };
         phases.mark_cx(cx, "world published", frame);
 
@@ -8952,7 +8969,7 @@ fn checking<'f, 's: 'f>(
                 }
                 if finished.answer.row_facts(name).map_err(EngineError::from)?.is_some_and(|row| !row.failed) {
                     scope_check_buf.clear();
-                    crate::engine_answer_rows::verify_scope_record_owned(&opened.lent, rec, &mut scope_check_buf)
+                    crate::engine_answer_rows::verify_page_record(&opened.lent, name, rec, &mut scope_check_buf)
                         .map_err(|why| crate::engine_answer::payload_error(name, rec, why))?;
                 }
             }
@@ -9097,12 +9114,10 @@ fn checking<'f, 's: 'f>(
                 !f.now.rows.iter().any(|leaf| leaf.kind == kind.leaf() && f.now.path(leaf) == path)
             })
         });
-        // The records the answer's root keeps beside its rows' own: each member's listing row and
-        // each head listing, sorted, one each (a record the root does not name is collected and made
-        // again by the next command: correct, but past the floor).
+        // Keep auxiliary listings, world and dependency caches beside the answer. Each page
+        // pins its own fact references, including typed records and body semantic dependencies.
         let mut merged_beside = heads.listing_keys(heap.alloc());
         merged_beside.extend_from_slice(&frames);
-        merged_beside.extend_from_slice(&semantic_keys);
         merged_beside.extend(upstream.globals.keys());
         if let Some(names_stage) = names.as_ref() {
             merged_beside.extend(names_stage.global_keys());
@@ -9115,12 +9130,6 @@ fn checking<'f, 's: 'f>(
             let member_keys = bodies.member_row_keys();
             if !member_keys.is_empty() {
                 merged_beside.extend(member_keys.iter().copied());
-            }
-        }
-        {
-            let typed_keys = bodies.typed_record_keys();
-            if !typed_keys.is_empty() {
-                merged_beside.extend(typed_keys.iter().copied());
             }
         }
         if !unused_dep_keys.is_empty() {
@@ -9139,9 +9148,11 @@ fn checking<'f, 's: 'f>(
             || file_counts.probed > 0
             || serving.served.get().is_some();
         let save_hint = crate::engine_answer::LastSaveHint {
-            pointer: (!own_whole && !own_scoped && base != crate::engine_ready_edit::StoredBase::OtherCheckout)
-                .then(|| pointer.as_ref().map(|p| p.key))
-                .flatten(),
+            source: match (&pointer, &stored) {
+                (Some(p), Some(_)) if base == crate::engine_ready_edit::StoredBase::OtherCheckout => p.source,
+                (Some(p), Some(_)) => Some((aux_read_root, p.key)),
+                (None, _) | (_, None) => None,
+            },
             leaves: (!leaf_set_changed)
                 .then(|| pointer.as_ref().map(|p| (&p.leaves, p.leaves_bytes)))
                 .flatten(),
@@ -9155,10 +9166,10 @@ fn checking<'f, 's: 'f>(
             crate::engine_answer::SaveBase::Skip
         };
         let prior_root = pointer.as_ref().map(|pointer| pointer.root);
-        let (save_stored, save_last_root, ready) = match (chosen, stored.as_ref()) {
-            (crate::engine_ready_edit::Chosen::Wake { .. }, Some(prev_stored)) => (Some(prev_stored), prior_root, Some(save_hint)),
-            _ if did_project => (None, None, None),
-            (_, last) => (last, prior_root, None),
+        let (save_stored, save_last_root, writer) = match (chosen, stored.as_ref()) {
+            (crate::engine_ready_edit::Chosen::Wake { .. }, Some(prev_stored)) => (Some(prev_stored), prior_root, blaze_engine::pages::Writer::Ready),
+            _ if did_project => (None, None, blaze_engine::pages::Writer::Phases),
+            (_, last) => (last, prior_root, blaze_engine::pages::Writer::Phases),
         };
         let policy = if deferred_base.is_some() {
             crate::engine_answer::ToolchainBaseSave::Defer(heap.shared())
@@ -9178,7 +9189,7 @@ fn checking<'f, 's: 'f>(
             Some(crate::engine_answer::save_for_check(
                 cx, &mut store, &opened.lent, &answer_root, toolchain, place.target, &tools, &kept_answer,
                 printed, (lines_key, &lines_bytes), save_stored, &rows, &journal, alloc, frame, kept_beside,
-                (save_last_root, workers), save_base, ready, policy,
+                (save_last_root, workers), save_base, (writer, save_hint), policy,
             ))
         };
         // A carried payload can disappear after diagnostics have been emitted. The page
@@ -9237,7 +9248,12 @@ fn checking<'f, 's: 'f>(
                 (grains_root.as_str(), grains_record, next_grains),
                 (members_root.as_str(), members_record, next_members),
             ] {
-                let Some(key) = next else { continue };
+                let Some(key) = next else {
+                    if opened.lent.has_root(root) {
+                        opened.lent.unroot(root);
+                    }
+                    continue;
+                };
                 if !same_own_root || prior != next || !opened.lent.rely_root(root, blaze_cas::plain::ROOT_LIFE_NS).is_live() {
                     store.pin(root, &[key])?;
                 }

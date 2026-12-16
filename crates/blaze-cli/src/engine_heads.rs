@@ -892,10 +892,8 @@ pub(crate) struct HeadsStage {
     /// `Bodies` (zero cross-command state, rule 51).
     expansion_cache: Option<blaze_own::Arc<crate::front_load::SharedExpansionCache, SharedAlloc<'static>>>,
     /// Pending `BSD1` semantic dependency-prefix CAS puts for entered `Signature` tasks, flushed
-    /// in [`HeadsStage::put_listings`] and pinned via [`HeadsStage::listing_keys`].
+    /// in [`HeadsStage::put_listings`] and pinned by the Signature group's answer pages.
     semantic_deps_pending: std::vec::Vec<(Key, blaze_own::Vec<u8, Global>), Global>,
-    /// Keys of `BSD1` records already flushed by [`HeadsStage::put_listings`] this request.
-    semantic_deps_keys: std::vec::Vec<Key, Global>,
 }
 
 impl HeadsStage {
@@ -916,7 +914,6 @@ impl HeadsStage {
             prev_impl_deltas: std::vec::Vec::new_in(Global),
             expansion_cache: None,
             semantic_deps_pending: std::vec::Vec::new_in(Global),
-            semantic_deps_keys: std::vec::Vec::new_in(Global),
         }
     }
 
@@ -1009,7 +1006,6 @@ impl HeadsStage {
                     bytes.as_slice(),
                 )?;
                 ledger.put_sidecar(stage, key, bytes.as_slice(), put);
-                self.semantic_deps_keys.push(key);
                 count = count.saturating_add(1);
             }
         }
@@ -1020,16 +1016,10 @@ impl HeadsStage {
     /// names beside the member listing rows (engine_answer.rs `save_edit`'s `row_keys`), or the
     /// next command makes each again.
     pub(crate) fn listing_keys(&self, g: Alloc<'static>) -> Vec<Key, Alloc<'static>> {
-        let mut keys = match &self.listings {
+        match &self.listings {
             Some(listings) => listings.keys(g),
             None => Vec::new_in(g),
-        };
-        if !self.semantic_deps_keys.is_empty() {
-            keys.extend(self.semantic_deps_keys.iter().copied());
-            keys.sort_unstable();
-            keys.dedup();
         }
-        keys
     }
 
     /// The head tasks' counts with the listings' as they stand now (the Bodies stretches ask the

@@ -14,10 +14,10 @@
 //! producer that moved) started from no answer and entered every task: a whole check of tempo
 //! per new binary.
 //!
-//! Each changed page gets a CAS reach index containing its key, row payloads, and the
-//! expansion records its names rows own. The checkout pins the sealed pointer alone,
-//! and `<name>.pages` pins the root, printed lines and all live page indexes. The store's
-//! generation flip publishes both roots together (pages_sim.rs).
+//! Each changed page gets a CAS reach index containing its key, row payloads and all
+//! indirect records. The checkout pins the sealed pointer, `<name>.answer` holds its
+//! directory and auxiliary indexes, and `<name>.reach*` holds the live page indexes.
+//! The store's generation flip publishes these roots together.
 //!
 //! The read, before any work: the root name's one key is the sealed pointer; the sweep
 //! follows its leaf table; nothing moved, nothing owed and no findings kept is the certificate,
@@ -28,9 +28,8 @@
 //!
 //! ```text
 //! the root name   engine.<16 hex of H(checkout)>
-//! it names        the sealed pointer's key; `<it>.pages` reaches the root, lines and page
-//!                 indexes, with their payloads
-//! sealed pointer  seal.rs form: last = "BELA" | answer root key [32] | lines key [32] |
+//! it names        the sealed pointer's key, with sibling answer and reach roots
+//! sealed pointer  seal.rs form: last = "BELB" | answer root key [32] | lines key [32] |
 //!                 files u32 | printed u8 (bit 0 names checked, 1 bodies whole, 2 every
 //!                 printed line is in the lines record) | findings u32 | owed u32 (the
 //!                 certificate's facts) | tools digest [32] | headers u8 (0 current, 1
@@ -73,6 +72,8 @@ use crate::{CliError, seal};
 /// Why engine_answer.rs drops an error on purpose ([`bstd::error::ignored`]): one variant per reason.
 #[derive(Clone, Copy)]
 enum Ignore {
+    /// Optional base probes can skip obsolete pointers without a checkout diagnostic.
+    ObsoleteReach,
     /// A carried page's reach index the store does not hold (`RootNamesUnheld` for a key this
     /// command did not index): the same failure is returned as `PagesError::Reach`, naming it.
     SaidAsReach,
@@ -88,6 +89,7 @@ enum Ignore {
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
+            Ignore::ObsoleteReach => "obsolete-reach: rejected pre-BELB engine answer before reading pages whose indirect records may have been collected",
             Ignore::SaidAsReach => "said-as-reach: the store's RootNamesUnheld for a carried page's index is returned as PagesError::Reach naming the same key and owner",
             Ignore::SaidAsPageRecord => "said-as-page-record: the snapshot refused a page's key; the read fails as PagesError::PageRecord naming the page and the key (blaze-engine's Copy PagesError carries no store error)",
             Ignore::ToolchainSaveSkipped => "toolchain-save-skipped: the optional toolchain answer lost a carried payload",
@@ -106,7 +108,9 @@ impl bstd::error::Why for Ignore {
 /// BELA (2026-11-29): combines `BEL9`'s `fate_head` fate-group rooting with compact
 /// `BER7`/`BEP7`/`BEXT` pages (`TaskTable` + `ModBloom`); pre-BELA pointers are old-home answers,
 /// reported and rebuilt (rule 26).
-pub(crate) const POINTER_MAGIC: &[u8; 4] = b"BELA";
+/// BELB: every task page pins its indirect records. BELA could lose typed bodies
+/// even with live reach roots. Reject it before certification or page reuse.
+pub(crate) const POINTER_MAGIC: &[u8; 4] = b"BELB";
 /// The magic, the answer's root, the lines record's key, then the [`Facts`]: files u32, printed
 /// u8, findings u32, owed u32; then the tools' digest ([`tools_digest`]). The header index's
 /// state ([`Headers`]) follows: its tag, its `since`, then every shard's key; then the
@@ -331,6 +335,7 @@ pub(crate) struct BaseAux {
 /// checks skip it so a partial answer never replaces a workspace base.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SaveBase {
+    #[cfg(test)]
     Keep,
     KeepWith(BaseAux),
     Skip,
@@ -754,7 +759,7 @@ pub(crate) enum Unreadable {
     Names { bytes: usize },
     /// A record the root names is not in the store.
     Missing { key: Key },
-    /// The pointer is of an older form (`BEL5`, `BEL4`, or older still): an old home's answer.
+    /// The pointer predates the current answer format.
     Older,
     /// The printed lines' record (engine_lines.rs).
     Lines(crate::engine_lines::LinesError),
@@ -774,7 +779,7 @@ pub(crate) enum Unreadable {
 impl fmt::Display for Unreadable {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Unreadable::Older = self {
-            return write!(f, "the stored engine answer is an old home's answer (its pointer is of an older form than `BELA`, which requires fate_head + compact BER7/BEP7/BEXT), rebuilt (rule 26)");
+            return write!(f, "the stored engine answer is an old home's answer (BELB requires page reach indexes covering indirect records), rebuilt (rule 26)");
         }
         write!(f, "the stored engine answer is not read (engine_answer.rs `load`): ")?;
         self.reason(f)?;
@@ -788,7 +793,7 @@ impl Unreadable {
         match self {
             Unreadable::Names { bytes } => write!(f, "its root names {bytes} bytes, not its pointer's one key")?,
             Unreadable::Missing { key } => write!(f, "{key:?}, which its root names, is not in the store")?,
-            Unreadable::Older => {}
+            Unreadable::Older => f.write_str("its pointer is of an older form")?,
             Unreadable::Lines(why) => write!(f, "{why}")?,
             Unreadable::Torn(torn) => write!(f, "{torn}")?,
             Unreadable::Headers { tag } => write!(f, "its producer header index field (tag {tag}) is no state a writer makes (engine_answer.rs `load_pointer`)")?,
@@ -907,6 +912,9 @@ impl Printed {
 /// The pointer as read: the answer's root, the certificate's facts, and the leaf table of what
 /// the last request read.
 pub(crate) struct Pointer<'m> {
+    /// Actual checkout or workspace slot supplying auxiliary indexes for a fallback.
+    /// Toolchain bases have no auxiliary indexes. Own answers use their checkout name.
+    pub(crate) source: Option<(&'m str, Key)>,
     /// The sealed pointer's own key, as the root named it when read: what a journal
     /// checkpoint extends (journal_checkpoint.rs).
     pub(crate) key: Key,
@@ -921,7 +929,7 @@ pub(crate) struct Pointer<'m> {
     pub(crate) tools: ContentId,
     pub(crate) leaves: Leaves<'m>,
     /// Raw encoded leaf-table bytes from the sealed pointer, reused or patched in place by
-    /// [`save_changes`] when the leaf set did not change.
+    /// [`save_for_check`] when the leaf set did not change.
     pub(crate) leaves_bytes: &'m [u8],
     /// Where the journal of changes stood when the request that wrote it began its reads.
     pub(crate) journal: crate::journal_sweep::Stored<'m>,
@@ -1723,7 +1731,7 @@ impl<'a> Stored<'a> {
                         && let Some(rec) = page.record_with_tasks(scope_name, tasks)
                     {
                         cas_buf.clear();
-                        crate::engine_answer_rows::verify_scope_record_owned(lent, rec, &mut cas_buf)
+                        crate::engine_answer_rows::verify_page_record(lent, scope_name, rec, &mut cas_buf)
                             .map_err(|why| payload_error(scope_name, rec, why))?;
                     }
                 }
@@ -1731,7 +1739,7 @@ impl<'a> Stored<'a> {
                 for (scope_name, rec) in page.records() {
                     if scope_name.kind == blaze_drive::Kind::CrateScope && !is_changed(scope_name) {
                         cas_buf.clear();
-                        crate::engine_answer_rows::verify_scope_record_owned(lent, rec, &mut cas_buf)
+                        crate::engine_answer_rows::verify_page_record(lent, scope_name, rec, &mut cas_buf)
                             .map_err(|why| payload_error(scope_name, rec, why))?;
                     }
                 }
@@ -1936,6 +1944,9 @@ pub(crate) fn decode_pointer_bytes<'m>(first: Key, sealed: &'m [u8]) -> Result<R
         Err(torn) => return Ok(Err(Unreadable::Torn(torn))),
     };
     if pointer.len() < POINTER_BYTES || !pointer.starts_with(POINTER_MAGIC) {
+        // Workspace and toolchain candidates can be skipped without being the
+        // checkout's own answer. Record the rejection for those probes too.
+        bstd::error::ignored(Unreadable::Older, Ignore::ObsoleteReach);
         return Ok(Err(Unreadable::Older));
     }
     let Some(journal) = crate::journal_sweep::Stored::of(&pointer[POINTER_BYTES..]) else {
@@ -1958,7 +1969,7 @@ pub(crate) fn decode_pointer_bytes<'m>(first: Key, sealed: &'m [u8]) -> Result<R
         tag => return Ok(Err(Unreadable::Headers { tag })),
     };
     let tools = key_at(pointer, TOOLS_AT).0;
-    Ok(Ok(Pointer { key: first, root: key_at(pointer, 4), headers, lines: key_at(pointer, 36), facts, tools, leaves, leaves_bytes, journal }))
+    Ok(Ok(Pointer { source: None, key: first, root: key_at(pointer, 4), headers, lines: key_at(pointer, 36), facts, tools, leaves, leaves_bytes, journal }))
 }
 
 /// The printed lines' record the pointer names, every entry checked (engine_lines.rs
@@ -2142,27 +2153,56 @@ impl StoredKeys {
     }
 }
 
-/// `kept` and the leaf table of `rows` stored under the root `name` over `last` (its pages not
-/// put again), by the phase path: the producer header shards its rows sit on rewritten when
-/// current (blaze-engine headers.rs `Headers::after`); visible from the store's commit after
-/// the answer.
-/// Prior answer metadata passed into incremental [`save_changes`] so unchanged `Leaves` bytes
-/// can be reused/patched in place and standing `kept_beside` index roots carried in O(1).
+/// Both writers inherit auxiliary indexes from the selected source, even when the
+/// destination is a new scope or checkout and the leaf table needs rebuilding.
 #[derive(Clone, Copy)]
 pub(crate) struct LastSaveHint<'a> {
-    pub(crate) pointer: Option<Key>,
+    pub(crate) source: Option<(&'a str, Key)>,
     pub(crate) leaves: Option<(&'a Leaves<'a>, &'a [u8])>,
 }
 
+#[cfg(test)]
 impl LastSaveHint<'_> {
-    pub(crate) const NONE: LastSaveHint<'static> = LastSaveHint { pointer: None, leaves: None };
+    pub(crate) const NONE: LastSaveHint<'static> = LastSaveHint { source: None, leaves: None };
 }
 
-/// Maximum number of row indexes beside the direct answer index on a Ready save.
+/// Maximum number of row indexes beside the direct answer index.
 const BESIDE_DELTA_CAP: usize = 8;
 
-/// Ready edits can report keys that were read again. Probe the immutable sorted
-/// indexes in place and file only additions. Keep the largest index intact
+/// Carry only auxiliary indexes. The old pointer's direct index must never become
+/// a permanent auxiliary pin on all of its directory and header records.
+fn carried_beside_indexes<'a, D: Driver>(
+    lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
+    source: Option<(&str, Key)>,
+    alloc: SharedAlloc<'a>,
+    frame: &Frame,
+) -> Result<blaze_own::Vec<blaze_cas::Key, SharedAlloc<'a>>, CliError> {
+    let mut indexes = blaze_own::Vec::with_capacity_in(BESIDE_DELTA_CAP + 1, alloc);
+    if let Some((prefix, pointer)) = source {
+        let name = bstd::mem::format_in!(frame, "{prefix}.{ANSWER_ROOT}");
+        let direct = blaze_cas::plain::beside_key(blaze_cas::Key(pointer.0));
+        let invalid = || page_error(PagesError::Reach {
+            owner: pointer, index: Key(direct.0), what: "source answer does not hold its pointer index",
+        });
+        let bytes = held_root_bytes(lent, name.as_str())?.ok_or_else(invalid)?;
+        let mut found = false;
+        for i in 0..bytes.len() / 32 {
+            let index = cas_key_at(bytes, i);
+            if index == direct {
+                found = true;
+            } else {
+                indexes.push(index);
+            }
+        }
+        if !found {
+            return Err(invalid());
+        }
+    }
+    Ok(indexes)
+}
+
+/// Edits can report keys that were read again. Probe the immutable sorted
+/// indexes in place and skip covered batches. Keep the largest index intact
 /// when folding small deltas into one index at the cap.
 fn extend_beside_indexes<D: Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
@@ -2188,20 +2228,22 @@ fn extend_beside_indexes<D: Driver>(
         }
         carried.push((index, keys));
     }
-    let capacity = if carried.is_empty() { row_keys.len() } else { 0 };
-    let mut added = blaze_own::Vec::with_capacity_in(capacity, alloc);
-    for key in row_keys {
-        if !carried.iter().any(|(_, keys)| keys.binary_search(&key.0.0).is_ok()) {
-            added.push(blaze_cas::Key(key.0));
-        }
-    }
-    if added.is_empty() {
+    if row_keys.iter().all(|key| carried.iter().any(|(_, keys)| keys.binary_search(&key.0.0).is_ok())) {
         return Ok(());
     }
+    // Keep each batch self-contained. A new Names summary can reuse a shard
+    // from an older batch that will rotate out before the summary does.
+    let mut added = blaze_own::Vec::with_capacity_in(row_keys.len(), alloc);
+    added.extend(row_keys.iter().map(|key| blaze_cas::Key(key.0)));
     if carried.len() >= BESIDE_DELTA_CAP {
-        let largest = carried.iter().max_by_key(|(_, keys)| keys.len()).expect("at cap").0;
-        for (index, keys) in carried {
-            if index != largest {
+        let (largest, base) = *carried.iter().max_by_key(|(_, keys)| keys.len()).expect("at cap");
+        // Bound historical cache keys too. A fold must never produce a new
+        // high-water mark just by accumulating old edits. Required children
+        // live in the page indexes, independent of these rebuildable caches.
+        let budget = base.len().max(1024).min(blaze_cas::plain::INDEX_KEYS_MOST);
+        let deltas = carried.iter().filter(|(index, _)| *index != largest);
+        if deltas.clone().fold(added.len(), |n, (_, keys)| n.saturating_add(keys.len())) <= budget {
+            for (_, keys) in deltas {
                 added.extend(keys.iter().map(|&raw| blaze_cas::Key(ContentId(raw))));
             }
         }
@@ -2315,6 +2357,7 @@ fn encode_leaves_fast<'g, 'p>(
     Ok(out)
 }
 
+#[cfg(test)]
 #[expect(clippy::too_many_arguments, reason = "the write's inputs, each one handle")]
 pub(crate) fn save_edit<'m, D: Driver, S: Sharing>(
     cx: &Cx,
@@ -2368,6 +2411,7 @@ pub(crate) fn save_edit_rekeying_all<'m, D: Driver, S: Sharing>(
 /// then the sealed pointer last, in one store commit. No producer header shard is read or
 /// written: the pointer names the index [`Headers::Absent`] (since this request, or since the
 /// commit that first left it so), and every later header lookup reads the row's page.
+#[cfg(test)]
 #[expect(clippy::too_many_arguments, reason = "the write's inputs, each one handle")]
 pub(crate) fn save_changes<'m, D: Driver, S: Sharing>(
     cx: &Cx,
@@ -2436,22 +2480,12 @@ pub(crate) fn save_for_check<'m, D: Driver, S: Sharing>(
     row_keys: &[Key],
     (last_root, workers): (Option<Key>, core::num::NonZeroU32),
     save_base: SaveBase,
-    ready: Option<LastSaveHint<'_>>,
+    (writer, hint): (Writer, LastSaveHint<'_>),
     policy: ToolchainBaseSave,
 ) -> Result<(Saved, Option<DeferredToolchainBase>), CliError> {
-    let (writer, hint) = match (ready, last, &policy) {
-        (Some(_), None, _) => return Err(page_error(PagesError::Base { serial: kept.answer.serial })),
-        (Some(hint), Some(base), ToolchainBaseSave::Immediate) => {
-            return save_changes(cx, store, lent, name, toolchain, target, tools, kept, printed, lines,
-                base, rows, journal, alloc, frame, row_keys, (last_root, workers), save_base, hint).map(|saved| (saved, None));
-        }
-        (None, _, ToolchainBaseSave::Immediate) => {
-            return save_edit(cx, store, lent, name, toolchain, target, tools, kept, printed, lines,
-                last, rows, journal, alloc, frame, row_keys, (last_root, workers), save_base).map(|saved| (saved, None));
-        }
-        (Some(hint), Some(_), ToolchainBaseSave::Defer(_)) => (Writer::Ready, hint),
-        (None, _, ToolchainBaseSave::Defer(_)) => (Writer::Phases, LastSaveHint::NONE),
-    };
+    if writer == Writer::Ready && last.is_none() {
+        return Err(page_error(PagesError::Base { serial: kept.answer.serial }));
+    }
     save(cx, store, lent, name, toolchain, target, tools, kept, printed, lines, last, writer, rows, journal, alloc, frame, row_keys, (last_root, Rekey::Changed), workers, save_base, hint, policy)
 }
 
@@ -2820,13 +2854,12 @@ fn put_local_answer_one<'m, D: Driver, S: Sharing>(
     }
 }
 
-/// Successful payload checks for one save and one held store generation. The scope
-/// check covers owned children too. Only failure diagnostics depend on the full name.
+/// Successful payload checks for one save and one held store generation.
+/// Shared signature groups have one closure regardless of which member came first.
 struct VerifiedRecords<'a> {
     generation: Option<u64>,
-    held: blaze_hash::Map<(blaze_drive::Kind, Key), core::ops::Range<usize>, blaze_hash::FixedState, SharedAlloc<'a>>,
+    held: blaze_hash::Map<(blaze_drive::Kind, Key), (core::ops::Range<usize>, usize, Option<Name>), blaze_hash::FixedState, SharedAlloc<'a>>,
     children: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'a>>,
-    scratch: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'a>>,
 }
 
 impl<'a> VerifiedRecords<'a> {
@@ -2835,7 +2868,6 @@ impl<'a> VerifiedRecords<'a> {
             generation: None,
             held: blaze_hash::Map::new(blaze_hash::MapOpts { hasher: blaze_hash::FixedState, alloc, capacity: None }),
             children: blaze_own::Vec::new_in(alloc),
-            scratch: blaze_own::Vec::new_in(alloc),
         }
     }
 
@@ -2844,11 +2876,7 @@ impl<'a> VerifiedRecords<'a> {
         lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
         name: Name,
         record: Key,
-    ) -> Result<&[blaze_cas::Key], crate::engine_answer_rows::PublishError> {
-        if !matches!(name.kind, blaze_drive::Kind::CrateScope | blaze_drive::Kind::Signature) {
-            crate::engine_answer_rows::verify_page_record(lent, name, record, &mut self.scratch)?;
-            return Ok(&[]);
-        }
+    ) -> Result<(&[blaze_cas::Key], usize), crate::engine_answer_rows::PublishError> {
         let generation = lent.generation();
         if self.generation != Some(generation) {
             self.held.clear();
@@ -2856,25 +2884,31 @@ impl<'a> VerifiedRecords<'a> {
             self.generation = Some(generation);
         }
         let key = (name.kind, record);
-        if let Some(range) = self.held.get(&key) {
-            return Ok(&self.children[range.clone()]);
+        if let Some((range, owned, owner)) = self.held.get(&key) {
+            if owner.is_some_and(|task| task != name) {
+                return Err(crate::engine_answer_rows::PublishError::InvalidPayload {
+                    record, what: "unshared record belongs to another task",
+                });
+            }
+            return Ok((&self.children[range.clone()], *owned));
         }
         let start = self.children.len();
-        if name.kind == blaze_drive::Kind::CrateScope {
-            if let Err(error) = crate::engine_answer_rows::verify_scope_record_owned(lent, record, &mut self.children) {
+        let (owned, shared) = match crate::engine_answer_rows::verify_page_record(lent, name, record, &mut self.children) {
+            Ok(info) => info,
+            Err(error) => {
                 self.children.truncate(start);
                 return Err(error);
             }
-        } else {
-            crate::engine_answer_rows::verify_page_record(lent, name, record, &mut self.scratch)?;
+        };
+        if self.children.len() != start || matches!(name.kind, blaze_drive::Kind::CrateScope | blaze_drive::Kind::Signature | blaze_drive::Kind::BodyCheck) {
+            self.held.insert(key, (start..self.children.len(), owned, (!shared).then_some(name)));
         }
-        self.held.insert(key, start..self.children.len());
-        Ok(&self.children[start..])
+        Ok((&self.children[start..], owned))
     }
 }
 
 /// Enforces strict bottom-up Merkle visibility before writing any answer page, radix shard,
-/// header shard, lines record, or sealed pointer. Verify each encoded page's names and heads
+/// header shard, lines record, or sealed pointer. Verify each encoded page's payloads
 /// using the same payload list that supplies the page's reach index.
 fn verify_encoded_records<D: Driver>(
     lent: &blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
@@ -2894,34 +2928,27 @@ std::thread_local! {
     static OMIT_PAGE_PAYLOAD: core::cell::Cell<Option<Key>> = const { core::cell::Cell::new(None) };
 }
 
-/// Prepares and publishes CAS reach indexes beside every newly written answer page in parallel:
-/// workers compute `beside_key`, sort & deduplicate non-scope key lists, pack contiguous 32-byte
-/// key slices, and compute `record_crc` while bytes are hot in cache; the main thread publishes
-/// all non-scope pages in one batched `index_beside_presorted_batch_par` call and delegates the
-/// few `CrateScope` pages to `StoreSink::index_rows_into` with their worker-collected records.
+/// Flatten verified dependencies before parallel packing. Every page, including
+/// scope pages, passes through the same membership check and batched index put.
 #[expect(clippy::too_many_arguments, reason = "parallel reach publisher: each handle is one store, pool, or allocator input")]
 fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
     cx: &Cx,
     store: &mut CommandStore<'m, '_, D, S>,
     lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
-    toolchain: blaze_toolchain::ToolchainId,
     encoded: &pages::Encoded<'_>,
     workers: core::num::NonZeroU32,
     span: &'static str,
     batch_par: &crate::store::CxPar<'_>,
-    collect_toolchain: Option<&mut blaze_own::Vec<Key, SharedAlloc<'a>>>,
+    mut collect_toolchain: Option<&mut blaze_own::Vec<Key, SharedAlloc<'a>>>,
     alloc: SharedAlloc<'a>,
     verified: &mut VerifiedRecords<'_>,
 ) -> Result<(BesideCache<'a>, u32), CliError> {
-    use crate::engine_answer_rows::{PublishError, StoreSink};
+    use crate::engine_answer_rows::PublishError;
 
     enum ReachPayload<'a> {
         Single([u8; 32]),
         Many(blaze_own::Vec<u8, SharedAlloc<'a>>),
-        Scopes {
-            records: blaze_own::Vec<Key, SharedAlloc<'a>>,
-            scopes: blaze_own::Vec<(Name, Key), SharedAlloc<'a>>,
-        },
+        Missing(Key),
         OverCap,
     }
     struct PreparedReach<'a> {
@@ -2931,10 +2958,33 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
         crc: u32,
     }
 
-    let mut all_recs: blaze_own::Vec<(Key, &[(Name, Key)]), SharedAlloc<'a>> =
-        blaze_own::Vec::with_capacity_in(usize::try_from(encoded.task_puts).unwrap_or(0), alloc);
+    let mut all_recs = blaze_own::Vec::with_capacity_in(usize::try_from(encoded.task_puts).unwrap_or(0), alloc);
+    let mut indirect = blaze_own::Vec::new_in(alloc);
+    let mut groups = blaze_hash::HashSet::new_in(alloc);
+    let mut toolchain_groups = blaze_hash::HashSet::new_in(alloc);
     for (page, rows) in encoded.page_records() {
-        all_recs.push((page, rows));
+        let start = indirect.len();
+        groups.clear();
+        for &(name, record) in rows {
+            let (children, owned) = verified.verify(lent, name, record).map_err(|why| payload_error(name, record, why))?;
+            if let Some(tc) = collect_toolchain.as_deref_mut()
+                && store.is_toolchain(name)
+                && toolchain_groups.insert(record)
+            {
+                tc.push(record);
+                tc.extend(children.iter().map(|child| Key(child.0)));
+            }
+            if name.kind == blaze_drive::Kind::Signature && !groups.insert(record) {
+                continue;
+            }
+            indirect.extend(children.iter().map(|child| Key(child.0)));
+            if owned != 0 {
+                let index = lent.index_beside(blaze_cas::Key(record.0), &children[..owned])
+                    .map_err(|error| reach_error(PublishError::Cas(error)))?;
+                indirect.push(Key(index.0));
+            }
+        }
+        all_recs.push((page, rows, start, indirect.len()));
     }
     #[cfg(test)]
     let omit_payload = OMIT_PAGE_PAYLOAD.get();
@@ -2942,7 +2992,7 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
     let omit_payload = None;
     let admit_payload = |&(_, record): &(Name, Key)| omit_payload != Some(record);
     let index_tag = blaze_keyed::kind::ReservedTag::Index.tag();
-    let mut prepared = run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, span, &all_recs, alloc, None, |&(page, rows), scratch| {
+    let mut prepared = run_jobs_par_framed(cx, workers, PAGE_PAR_MIN, span, &all_recs, alloc, None, |&(page, rows, start, end), scratch| {
         let cas_page = blaze_cas::Key(page.0);
         let beside = blaze_cas::plain::beside_key(cas_page);
         if rows.is_empty() {
@@ -2955,21 +3005,12 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
             };
         }
         let mut keys: blaze_own::Vec<Key, &Frame> =
-            blaze_own::Vec::with_capacity_in(rows.len().saturating_add(1), scratch);
-        let mut scopes: blaze_own::Vec<(Name, Key), SharedAlloc<'a>> = blaze_own::Vec::new_in(alloc);
+            blaze_own::Vec::with_capacity_in(rows.len() + 1 + (end - start), scratch);
         keys.push(page);
-        for &(name, record) in rows.iter().filter(|row| admit_payload(row)) {
+        for &(_, record) in rows.iter().filter(|row| admit_payload(row)) {
             keys.push(record);
-            if name.kind == blaze_drive::Kind::CrateScope {
-                scopes.push((name, record));
-            }
         }
-        if !scopes.is_empty() {
-            // Only scope pages need the record list to outlive this worker's scratch frame.
-            let mut records = blaze_own::Vec::with_capacity_in(keys.len(), alloc);
-            records.extend_from_slice(&keys);
-            return PreparedReach { page, beside, payload: ReachPayload::Scopes { records, scopes }, crc: 0 };
-        }
+        keys.extend(indirect[start..end].iter().copied().filter(|key| Some(*key) != omit_payload));
         keys.sort_unstable();
         keys.dedup();
         if keys.len() > blaze_cas::plain::INDEX_KEYS_MOST {
@@ -2979,6 +3020,12 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
             blaze_own::Vec::with_capacity_in(keys.len().saturating_mul(32), alloc);
         for k in &keys {
             packed.extend_from_slice(&k.0.0);
+        }
+        let (entries, _) = packed.as_chunks::<32>();
+        for &child in &indirect[start..end] {
+            if entries.binary_search(&child.0.0).is_err() {
+                return PreparedReach { page, beside, payload: ReachPayload::Missing(child), crc: 0 };
+            }
         }
         let crc = blaze_cas::plain::record_crc(&beside.0, index_tag, packed.as_slice());
         PreparedReach { page, beside, payload: ReachPayload::Many(packed), crc }
@@ -2992,7 +3039,6 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
     });
     let mut presorted: blaze_own::Vec<(blaze_cas::Key, &[u8], u32), SharedAlloc<'a>> =
         blaze_own::Vec::with_capacity_in(prepared.len(), alloc);
-    let mut scope_pages = blaze_own::Vec::new_in(alloc);
     for item in &mut prepared {
         match &mut item.payload {
             ReachPayload::Single(raw) => {
@@ -3003,9 +3049,9 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
                 presorted.push((item.beside, packed.as_slice(), item.crc));
                 indexed_beside.insert(item.page.0.0, item.beside);
             }
-            ReachPayload::Scopes { records, scopes } => {
-                scope_pages.push((item.page, records, scopes.as_slice()));
-            }
+            ReachPayload::Missing(child) => return Err(crate::engine_check::EngineCheckError::InvalidAnswerReach {
+                owner: item.page, key: *child, what: "page index omits a verified indirect record",
+            }.into()),
             ReachPayload::OverCap => {
                 return Err(reach_error(PublishError::RowsReach {
                     segment: item.page,
@@ -3014,39 +3060,9 @@ fn publish_page_reach_par<'a, 'm, D: Driver, S: Sharing>(
             }
         }
     }
-    if let Some(tc_out) = collect_toolchain {
-        for &(_, rows) in &all_recs {
-            for &(name, record) in rows {
-                if store.is_toolchain(name) {
-                    tc_out.push(record);
-                }
-            }
-        }
-    }
     if !presorted.is_empty() {
         lent.index_beside_presorted_batch_par(presorted.as_slice(), batch_par)
             .map_err(|error| reach_error(PublishError::Cas(error)))?;
-    }
-    drop(presorted);
-
-    if !scope_pages.is_empty() {
-        let mut sink = StoreSink { cx, store, lent, toolchain };
-        let mut cas_buf: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'a>> = blaze_own::Vec::new_in(alloc);
-        for (page, records, scopes) in scope_pages {
-            // Reach follows one index level. Recreate the side index from the
-            // verified record's own children, even if GC swept its old index.
-            for &(name, record) in scopes {
-                let children = verified.verify(lent, name, record).map_err(|error| payload_error(name, record, error))?;
-                if !children.is_empty() {
-                    let index = lent.index_beside(blaze_cas::Key(record.0), children)
-                        .map_err(|error| reach_error(PublishError::Cas(error)))?;
-                    records.extend(children.iter().map(|child| Key(child.0)));
-                    records.push(Key(index.0));
-                }
-            }
-            let beside = sink.index_rows_into(page, records, &[], &mut cas_buf).map_err(reach_error)?;
-            indexed_beside.insert(page.0.0, beside);
-        }
     }
     Ok((indexed_beside, total_pages))
 }
@@ -3487,7 +3503,6 @@ fn save<'m, D: Driver, S: Sharing>(
         &reach_cx,
         store,
         lent,
-        toolchain,
         &encoded,
         workers,
         "answer reach",
@@ -3497,6 +3512,9 @@ fn save<'m, D: Driver, S: Sharing>(
         &mut verified,
     )?;
     saved.puts += reach_puts;
+    // Verify the selected source before replacing any of the destination's reach roots.
+    let mut answer_indexes = carried_beside_indexes(lent, hint.source, alloc, frame)?;
+    extend_beside_indexes(lent, key, &mut answer_indexes, row_keys, alloc)?;
     let reach_name = bstd::mem::format_in!(frame, "{name}.{REACH_ROOT}");
     let answer_name = bstd::mem::format_in!(frame, "{name}.{ANSWER_ROOT}");
     let last_info = match (last, last_root) {
@@ -3556,22 +3574,8 @@ fn save<'m, D: Driver, S: Sharing>(
     // commit's proof that the reach roots are this answer's ([`prove_last_reach`]).
     //
     // `base_direct_index` already holds `[pointer, encoded.root, tree_keys..., lines, headers...]`.
-    // Keep the row indexes separate so a Ready edit can carry their digests
+    // Keep the row indexes separate so either writer can carry their digests
     // across changes to the pointer and look up only this edit's candidates.
-    let mut answer_indexes: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> =
-        blaze_own::Vec::with_capacity_in(BESIDE_DELTA_CAP + 2, alloc);
-    if let (Writer::Ready, Some(prev_ptr)) = (writer, hint.pointer) {
-        if let Some(prev_answer) = held_root_bytes(lent, answer_name.as_str())? {
-            let old_base = blaze_cas::plain::beside_key(blaze_cas::Key(prev_ptr.0));
-            for i in 0..prev_answer.len() / 32 {
-                let k = cas_key_at(prev_answer, i);
-                if k != old_base && k != base_direct_index {
-                    answer_indexes.push(k);
-                }
-            }
-        }
-    }
-    extend_beside_indexes(lent, key, &mut answer_indexes, row_keys, alloc)?;
     answer_indexes.push(base_direct_index);
     lent.root_through(answer_name.as_str(), &answer_indexes, blaze_cas::plain::ROOT_LIFE_NS).map_err(crate::store::PlaceError::from)?;
     // This root accumulates indexes across commands. Unchanged pages' toolchain
@@ -3608,6 +3612,7 @@ fn save<'m, D: Driver, S: Sharing>(
             saved.base = BaseKept::NotAsked;
             return Ok((saved, deferred));
         }
+        #[cfg(test)]
         SaveBase::Keep => BaseAux::default(),
         SaveBase::KeepWith(aux) => aux,
     };
@@ -3621,10 +3626,10 @@ fn save<'m, D: Driver, S: Sharing>(
         &base_cx,
         store,
         lent,
-        name,
         rows,
         key,
         base_direct_index,
+        &answer_indexes,
         base_aux,
         &encoded,
         &indexed_beside,
@@ -3748,10 +3753,10 @@ fn keep_base<'m, D: Driver, S: Sharing>(
     cx: &Cx,
     store: &mut CommandStore<'m, '_, D, S>,
     lent: &'m blaze_cas::plain::Lent<D, crate::store::StoreAlloc>,
-    published_from: &str,
     rows: &Rows<'_>,
     pointer: Key,
     base_direct_index: blaze_cas::Key,
+    answer_indexes: &[blaze_cas::Key],
     base_aux: BaseAux,
     encoded: &pages::Encoded<'_>,
     indexed_beside: &BesideCache<'_>,
@@ -3790,69 +3795,20 @@ fn keep_base<'m, D: Driver, S: Sharing>(
         if lent.has_root(base_reach.as_str()) {
             lent.unroot(base_reach.as_str());
         }
-        // Whenever `save` just published sharded reach roots under `{published_from}.reach.{shard:02x}`
-        // with an empty delta (`{published_from}.reach.delta == &[]`) — true on every cold radix build
-        // and on every warm fold — clone (or O(1)-renew) those exact shard roots directly and keep an
-        // empty `{prefix}.reach.delta` root live (`verify_reach_roots` requires `.delta` present)
-        // instead of re-decoding all 256 radix leaves and re-sorting 2,048+ keys a second time.
-        let mut copied_shards = false;
-        if published_from != prefix.as_str() {
-            let src_delta = bstd::mem::format_in!(frame, "{published_from}.{REACH_ROOT}.{REACH_DELTA_SUFFIX}");
-            if held_root_bytes(lent, src_delta.as_str())?.is_some_and(|b| b.is_empty()) {
-                let shard_count = encoded.page_count().div_ceil(REACH_SHARD_PAGES);
-                let mut src_name = blaze_own::String::new_in(frame);
-                let mut dst_name = blaze_own::String::new_in(frame);
-                let mut keys: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> =
-                    blaze_own::Vec::with_capacity_in(REACH_SHARD_PAGES, alloc);
-                copied_shards = true;
-                for shard in 0..shard_count {
-                    src_name.clear();
-                    let _ = write!(src_name, "{published_from}.{REACH_ROOT}.{shard:02x}");
-                    let Some(bytes) = held_root_bytes(lent, src_name.as_str())? else {
-                        copied_shards = false;
-                        break;
-                    };
-                    dst_name.clear();
-                    let _ = write!(dst_name, "{}.{REACH_ROOT}.{shard:02x}", prefix.as_str());
-                    if held_root_bytes(lent, dst_name.as_str())? == Some(bytes)
-                        && lent.rely_root(dst_name.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live()
-                    {
-                        continue;
-                    }
-                    keys.clear();
-                    let count = bytes.len() / 32;
-                    for i in 0..count {
-                        keys.push(cas_key_at(bytes, i));
-                    }
-                    lent.root_through(dst_name.as_str(), &keys, blaze_cas::plain::ROOT_LIFE_NS)
-                        .map_err(crate::store::PlaceError::from)?;
-                }
-                if copied_shards {
-                    let dst_delta = bstd::mem::format_in!(frame, "{}.{REACH_ROOT}.{REACH_DELTA_SUFFIX}", prefix.as_str());
-                    if !(held_root_bytes(lent, dst_delta.as_str())?.is_some_and(|b| b.is_empty())
-                        && lent.rely_root(dst_delta.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live())
-                    {
-                        lent.root_through(dst_delta.as_str(), &[], blaze_cas::plain::ROOT_LIFE_NS)
-                            .map_err(crate::store::PlaceError::from)?;
-                    }
-                    unroot_reach_shards(lent, prefix.as_str(), shard_count, false, frame);
-                }
-            }
-        }
-        if !copied_shards {
-            let _ = publish_reach_shards_from(
-                lent,
-                prefix.as_str(),
-                base_answer.as_str(),
-                ReachSource::Radix { last: last_info, encoded },
-                rekey,
-                Some(indexed_beside),
-                alloc,
-                frame,
-            )?;
-        }
+        // root_named still reads the prior manifest until commit. Derive this slot
+        // from the encoded pages, never from the checkout shards pending replacement.
+        let _ = publish_reach_shards_from(
+            lent,
+            prefix.as_str(),
+            base_answer.as_str(),
+            ReachSource::Radix { last: last_info, encoded },
+            rekey,
+            Some(indexed_beside),
+            alloc,
+            frame,
+        )?;
     }
-    lent.root_through(base_answer.as_str(), &[base_direct_index], blaze_cas::plain::ROOT_LIFE_NS)
+    lent.root_through(base_answer.as_str(), answer_indexes, blaze_cas::plain::ROOT_LIFE_NS)
         .map_err(crate::store::PlaceError::from)?;
     // Propagate standing `.members` and `.grains` keys under this `(workspace, layout)` base slot
     // (without changing `BEB2` layout) so cross-worktree `adopt_certified` and `OtherCheckout`
@@ -3986,6 +3942,7 @@ pub(crate) fn adopt_certified<'m, D: Driver, S: Sharing>(
         return Ok(None);
     }
 
+    let mut answer_indexes = carried_beside_indexes(lent, pointer.source, alloc, frame)?;
     let leaves = Leaves::bytes_in(rows, frame)?;
     let mut ptr_bytes: blaze_own::Vec<u8, &Frame> = blaze_own::Vec::with_capacity_in(POINTER_BYTES, frame);
     ptr_bytes.extend_from_slice(POINTER_MAGIC);
@@ -4065,15 +4022,17 @@ pub(crate) fn adopt_certified<'m, D: Driver, S: Sharing>(
             .map_err(crate::store::PlaceError::from)?;
         unroot_reach_shards(lent, name, num_shards, false, frame);
     }
-    let answer_index = lent.index(&direct).map_err(crate::store::PlaceError::from)?;
-    lent.root_through(answer_name.as_str(), &[answer_index], blaze_cas::plain::ROOT_LIFE_NS)
+    direct.push(blaze_cas::Key(new_key.0));
+    answer_indexes.push(lent.index_beside(blaze_cas::Key(new_key.0), &direct).map_err(crate::store::PlaceError::from)?);
+    lent.root_through(answer_name.as_str(), &answer_indexes, blaze_cas::plain::ROOT_LIFE_NS)
         .map_err(crate::store::PlaceError::from)?;
-    let mut base_direct: blaze_own::Vec<blaze_cas::Key, SharedAlloc<'_>> = blaze_own::Vec::with_capacity_in(direct.len() + 1, alloc);
-    base_direct.push(blaze_cas::Key(new_key.0));
-    base_direct.extend_from_slice(&direct);
-    let _ = lent.index_beside(blaze_cas::Key(new_key.0), &base_direct).map_err(crate::store::PlaceError::from)?;
     store.pin(name, &[new_key])?;
     store.pin(crate::journal_checkpoint::name(name, frame).as_str(), &[new_key])?;
+    // An adopted pointer supersedes the previous checkout world directory.
+    let world = bstd::mem::format_in!(frame, "{name}.world");
+    if lent.has_root(world.as_str()) {
+        lent.unroot(world.as_str());
+    }
     let members_name = bstd::mem::format_in!(frame, "{name}.members");
     match aux.members {
         Some(key) => store.pin(members_name.as_str(), &[key])?,
@@ -4287,7 +4246,7 @@ pub(crate) fn open_named_base<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
     alloc: SharedAlloc<'a>,
     frame: &'f Frame,
 ) -> Result<Option<LoadedBase<'m, 'a>>, CliError> {
-    let Some(Ok(pointer)) = load_pointer(cx, store, name)? else { return Ok(None) };
+    let Some(Ok(mut pointer)) = load_pointer(cx, store, name)? else { return Ok(None) };
     if exclude == Some(pointer.key) {
         return Ok(None);
     }
@@ -4301,6 +4260,7 @@ pub(crate) fn open_named_base<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
             if verify_reach_roots(lent, prefix, &root, true, alloc, frame)?.is_err() {
                 return Ok(None);
             }
+            pointer.source = Some((frame.alloc_str(prefix), pointer.key));
         }
         ReachCheck::Single(prefix) => {
             if verify_reach_roots(lent, prefix, &root, false, alloc, frame)?.is_err() {
@@ -4362,7 +4322,7 @@ pub(crate) fn open_base_for_tools<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
         if exclude == Some(base.pointer) {
             continue;
         }
-        let Ok(pointer) = pointer_at(cx, store, base.pointer)? else { continue };
+        let Ok(mut pointer) = pointer_at(cx, store, base.pointer)? else { continue };
         let current = pointer.certifies_under(tools);
         if require_current_tools && !current {
             continue;
@@ -4377,6 +4337,7 @@ pub(crate) fn open_base_for_tools<'m, 'f: 'm, 'a, D: Driver, S: Sharing>(
             continue;
         }
         let aux = read_base_aux(store, prefix.as_str(), frame)?;
+        pointer.source = Some((prefix.into_bump_str(), pointer.key));
         let loaded = LoadedBase { pointer, lines, root, aux };
         if current {
             return Ok(Some(loaded));
@@ -4545,19 +4506,12 @@ fn keep_toolchain_base<'m, 'r, D: Driver, S: Sharing, R: core::borrow::Borrow<bl
     verified: &mut VerifiedRecords<'_>,
     fresh: &[ToolchainRow<R>],
 ) -> Result<(), CliError> {
-    let mut verified_rows = blaze_own::Vec::with_capacity_in(fresh.len(), frame);
     for item in fresh {
-        match verified.verify(lent, item.name, item.record) {
-            Ok(_) => verified_rows.push(item),
-            Err(error @ (crate::engine_answer_rows::PublishError::ScopeRecord { .. } | crate::engine_answer_rows::PublishError::MissingSignature { .. })) => {
-                bstd::error::ignored(error, Ignore::ToolchainRowExcluded);
-            }
-            Err(error) => return Err(reach_error(error)),
-        }
+        verified.verify(lent, item.name, item.record).map_err(|why| payload_error(item.name, item.record, why))?;
     }
     // toolchain_rows visits disjoint ranges in Name order.
-    debug_assert!(verified_rows.windows(2).all(|pair| pair[0].name < pair[1].name));
-    if verified_rows.is_empty() {
+    debug_assert!(fresh.windows(2).all(|pair| pair[0].name < pair[1].name));
+    if fresh.is_empty() {
         return Ok(());
     }
     let tc_root = toolchain_base_root(toolchain, target, tools, frame);
@@ -4578,7 +4532,7 @@ fn keep_toolchain_base<'m, 'r, D: Driver, S: Sharing, R: core::borrow::Borrow<bl
         existing_reach_ok = true;
         let snapshot = store.snapshot_in(alloc)?;
         let existing = Stored::new(&root, &snapshot, ptr_headers, pages::Check::Store, alloc);
-        let unchanged = verified_rows.iter().all(|item| {
+        let unchanged = fresh.iter().all(|item| {
             let name = &item.name;
             let new_row: &blaze_engine::Row<'r> = item.row.borrow();
             if !new_row.inline && !root.files.contains_key(&new_row.file) {
@@ -4662,17 +4616,24 @@ fn keep_toolchain_base<'m, 'r, D: Driver, S: Sharing, R: core::borrow::Borrow<bl
                     Some(existing) => {
                         let mut prev_ok = true;
                         for (&name, &record) in existing.records.iter() {
-                            if verified_rows.binary_search_by_key(&name, |item| item.name).is_ok() {
+                            if fresh.binary_search_by_key(&name, |item| item.name).is_ok() {
                                 continue;
                             }
                             match verified.verify(lent, name, record) {
                                 Ok(_) => {}
-                                Err(error @ (crate::engine_answer_rows::PublishError::ScopeRecord { .. } | crate::engine_answer_rows::PublishError::MissingSignature { .. })) => {
+                                Err(error @ crate::engine_answer_rows::PublishError::ScopeRecord {
+                                    why: crate::engine_answer_rows::ScopeRecordWhy::Missing, ..
+                                }) => {
                                     bstd::error::ignored(error, Ignore::ToolchainRowExcluded);
                                     prev_ok = false;
                                     break;
                                 }
-                                Err(error) => return Err(reach_error(error)),
+                                Err(error @ crate::engine_answer_rows::PublishError::MissingPayload { key, .. }) if key == record => {
+                                    bstd::error::ignored(error, Ignore::ToolchainRowExcluded);
+                                    prev_ok = false;
+                                    break;
+                                }
+                                Err(error) => return Err(payload_error(name, record, error)),
                             }
                         }
                         prev_ok.then_some(existing)
@@ -4695,7 +4656,7 @@ fn keep_toolchain_base<'m, 'r, D: Driver, S: Sharing, R: core::borrow::Borrow<bl
     if tc_kept.answer.serial.0 < serial.0 {
         tc_kept.answer.serial = serial;
     }
-    for item in verified_rows {
+    for item in fresh {
         tc_kept.answer.rows.insert(item.name, copy_row(item.row.borrow(), alloc));
         tc_kept.records.insert(item.name, item.record);
         if let Some(cause) = item.cause {
@@ -4762,7 +4723,7 @@ fn keep_toolchain_base<'m, 'r, D: Driver, S: Sharing, R: core::borrow::Borrow<bl
     match verify_encoded_records(lent, &encoded, verified) {
         Ok(()) => {}
         // This cache is optional and its previous rows may have been collected during save.
-        Err(error @ CliError::EngineCheck(crate::engine_check::EngineCheckError::MissingAnswerPayload { .. })) => {
+        Err(error @ CliError::EngineCheck(crate::engine_check::EngineCheckError::MissingAnswerPayload { record, key, .. })) if record == key => {
             bstd::error::ignored(error, Ignore::ToolchainSaveSkipped);
             return Ok(());
         }
@@ -4860,11 +4821,11 @@ fn keep_toolchain_base<'m, 'r, D: Driver, S: Sharing, R: core::borrow::Borrow<bl
         if lent.generation() != verified_generation {
             verify_encoded_records(lent, &encoded, verified)?;
         }
-        publish_page_reach_par(cx, store, lent, toolchain, &encoded, workers, "toolchain base reach", &tc_batch_par, None, alloc, verified)
+        publish_page_reach_par(cx, store, lent, &encoded, workers, "toolchain base reach", &tc_batch_par, None, alloc, verified)
     };
     let (indexed_beside, _) = match publish_reach() {
         Ok(indexed) => indexed,
-        Err(error @ CliError::EngineCheck(crate::engine_check::EngineCheckError::MissingAnswerPayload { .. })) => {
+        Err(error @ CliError::EngineCheck(crate::engine_check::EngineCheckError::MissingAnswerPayload { record, key, .. })) if record == key => {
             bstd::error::ignored(error, Ignore::ToolchainSaveSkipped);
             return Ok(());
         }
@@ -5493,8 +5454,10 @@ pub(crate) fn reach_error(error: crate::engine_answer_rows::PublishError) -> Cli
     match error {
         PublishError::Command(error) => error,
         PublishError::Cas(error) => crate::store::PlaceError::from(error).into(),
-        PublishError::MissingSignature { name, record } =>
-            crate::engine_check::EngineCheckError::MissingAnswerPayload { name, record, key: record }.into(),
+        PublishError::MissingPayload { name, record, key } =>
+            crate::engine_check::EngineCheckError::MissingAnswerPayload { name, record, key }.into(),
+        PublishError::InvalidPayload { record, what } =>
+            crate::engine_check::EngineCheckError::InvalidAnswerReach { owner: record, key: record, what }.into(),
         PublishError::ScopeRecord { record, why } => {
             let index = match &why {
                 crate::engine_answer_rows::ScopeRecordWhy::MissingChild { child } => *child,
@@ -5563,13 +5526,26 @@ mod reach_shard_tests {
             assert_eq!(indexes[0], base);
             let delta = lent.get(indexes.last().expect("delta")).unwrap().unwrap();
             let folded = edit + 1 == BESIDE_DELTA_CAP;
-            assert_eq!(delta.bytes.len(), 32 * if folded { BESIDE_DELTA_CAP } else { 1 });
+            assert_eq!(delta.bytes.len(), 64 * if folded { BESIDE_DELTA_CAP } else { 1 });
             lent.root_through("beside.answer", &indexes, blaze_cas::plain::ROOT_LIFE_NS).expect("root");
             lent.commit().expect("edit commit");
         }
         extend_beside_indexes(&lent, rows[0], &mut indexes, &rows, alloc).expect("all still held");
         assert_eq!(indexes.len(), 2);
         assert_eq!(lent.uncommitted_bytes(), 0);
+        // Each new batch reuses an old key. Overflow the fold budget and
+        // check that both the base and the complete latest batch survive.
+        for edit in 0..BESIDE_DELTA_CAP - 1 {
+            let mut batch = blaze_own::Vec::new_in(alloc);
+            batch.push(rows[1024]);
+            batch.extend((0..160).map(|i| put(2048 + edit * 160 + i)));
+            extend_beside_indexes(&lent, rows[0], &mut indexes, &batch, alloc).expect("large edit");
+        }
+        assert_eq!(indexes.len(), 2);
+        assert_eq!(indexes[0], base);
+        let latest = lent.get(&indexes[1]).unwrap().unwrap();
+        assert_eq!(latest.bytes.len(), 161 * 32);
+        assert!(latest.bytes.as_chunks::<32>().0.contains(&rows[1024].0.0));
         indexes.push(blaze_cas::Key(rows[0].0));
         assert!(extend_beside_indexes(&lent, rows[0], &mut indexes, &rows, alloc).is_err());
     }
@@ -6063,8 +6039,6 @@ mod reach_shard_tests {
             id: ContentId::of(crate::sweep::FILE_DOMAIN, lock_bytes),
         });
 
-        let payload = blaze_drive::key::content_key(b"row-payload");
-        store.put(&cx, payload, b"row-payload").expect("put payload");
         let members_key = blaze_drive::key::content_key(b"members-record-bytes");
         store.put(&cx, members_key, b"members-record-bytes").expect("put members");
         let grains_key = blaze_drive::key::content_key(b"grains-record-bytes");
@@ -6076,6 +6050,7 @@ mod reach_shard_tests {
         let file = Name::new(Kind::FileItems, ContentId::of("base aux test file", b"lib.rs"));
         let task = Name::new(Kind::BodyCheck, ContentId::of("base aux test body", b"f"));
         let src = ContentId::of("base aux test src", b"v1");
+        let payload = put_test_body(&cx, &mut store, task, src, alloc);
         cold.answer.by_file.entry(file).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(task);
         cold.answer.rows.insert(task, Row {
             key: tools.key(task, &src),
@@ -6110,6 +6085,27 @@ mod reach_shard_tests {
         let answer_bytes = held_root_bytes(&lent, wt_a_answer.as_str()).expect("read answer root").expect("answer root");
         assert_eq!(answer_bytes, expected_index.0.0.as_slice(), "empty row_keys reuses base_direct_index");
 
+        let listing = blaze_drive::key::content_key(b"member listing");
+        store.put(&cx, listing, b"member listing").expect("put auxiliary listing");
+        let target = crate::graph::TargetTriple::host().expect("host target");
+        let printed = Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false };
+        save_edit(
+            &cx, &mut store, &lent, wt_a_root.as_str(), toolchain, target, &tools, &cold, printed,
+            (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[listing],
+            (None, core::num::NonZeroU32::MIN), SaveBase::KeepWith(aux),
+        ).expect("save with auxiliary listing");
+        lent.commit().expect("commit auxiliary listing");
+        let assert_listing = |prefix: &str| {
+            let name = bstd::mem::format_in!(frame, "{prefix}.{ANSWER_ROOT}");
+            let bytes = held_root_bytes(&lent, name.as_str()).expect("read indexes").expect("answer root");
+            assert_eq!(bytes.len(), 64, "exactly one direct and one listing index in {prefix}");
+            assert!((0..2).any(|i| {
+                let index = lent.get(&cas_key_at(bytes, i)).expect("read listing index").expect("index held");
+                index.bytes == listing.0.0.as_slice()
+            }), "listing retained by {prefix}");
+        };
+        assert_listing(wt_a_root.as_str());
+
         // A virtual checkout has no disk files. Exercise each base key independently
         // so a read of the other key cannot mask a bypass of the source tree.
         let empty = fs.open_dir(&cx, &bstd::path::Path::new("empty").expect("path")).expect("empty checkout");
@@ -6128,6 +6124,16 @@ mod reach_shard_tests {
             .expect("open base")
             .expect("found base for wt_b");
         assert_eq!(loaded.aux, aux, "open_base_for_tools must return standing members/grains keys");
+        assert_listing(loaded.pointer.source.expect("workspace slot").0);
+        let scoped = bstd::mem::format_in!(frame, "{}.s.demo", wt_b_root.as_str());
+        save_for_check(
+            &cx, &mut store, &lent, scoped.as_str(), toolchain, target, &tools, &cold, Printed::default(),
+            (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
+            (None, core::num::NonZeroU32::MIN), SaveBase::Skip,
+            (Writer::Phases, LastSaveHint { source: loaded.pointer.source, leaves: None }), ToolchainBaseSave::Immediate,
+        ).expect("scoped phases save from another checkout");
+        lent.commit().expect("commit scoped save");
+        assert_listing(scoped.as_str());
 
         // Worktree B adopts the certified answer: its own `<wt_b>.members` and `<wt_b>.grains` are pinned.
         let adopted = adopt_certified(
@@ -6136,6 +6142,7 @@ mod reach_shard_tests {
         ).expect("adopt_certified");
         assert!(adopted.is_some(), "adopt_certified succeeded");
         lent.commit().expect("commit wt_b");
+        assert_listing(wt_b_root.as_str());
 
         let wt_b_aux = read_base_aux(&mut store, wt_b_root.as_str(), frame).expect("read wt_b aux");
         assert_eq!(wt_b_aux, aux, "adopted checkout owns its own .members and .grains roots");
@@ -6529,10 +6536,8 @@ mod reach_shard_tests {
         let src_b = ContentId::of("compact-src", b"b");
         let cell_a = Cell([0x21; 16]);
         let phase = Phase::new(Stage::Bodies, 0);
-        let rec_a = blaze_drive::key::content_key(b"compact-payload-a");
-        let rec_b = blaze_drive::key::content_key(b"compact-payload-b");
-        store.put(&cx, rec_a, b"compact-payload-a").expect("put rec_a");
-        store.put(&cx, rec_b, b"compact-payload-b").expect("put rec_b");
+        let rec_a = put_test_body(&cx, &mut store, task_a, src_a, alloc);
+        let rec_b = put_test_body(&cx, &mut store, task_b, src_b, alloc);
 
         // 1. Cold compact commit via `save_edit`.
         let mut cold = Kept::new_in(alloc);
@@ -6740,13 +6745,12 @@ mod reach_shard_tests {
             id: ContentId::of(crate::sweep::FILE_DOMAIN, lock_bytes),
         });
 
-        let payload = blaze_drive::key::content_key(b"compact-adopt-payload");
-        store.put(&cx, payload, b"compact-adopt-payload").expect("put payload");
         let mut cold = Kept::new_in(alloc);
         cold.answer.serial = Gen(1);
         let file = Name::new(Kind::FileItems, ContentId::of("adopt compact file", b"lib.rs"));
         let task = Name::new(Kind::BodyCheck, ContentId::of("adopt compact body", b"f"));
         let src = ContentId::of("adopt compact src", b"v1");
+        let payload = put_test_body(&cx, &mut store, task, src, alloc);
         cold.answer.by_file.entry(file).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(task);
         cold.answer.rows.insert(task, Row {
             key: tools.key(task, &src),
@@ -6890,10 +6894,8 @@ mod reach_shard_tests {
         let task_reader = Name::new(Kind::BodyCheck, ContentId::of("dp-task", b"reader"));
         let src_v1 = ContentId::of("dp-src", b"v1");
         let src_v2 = ContentId::of("dp-src", b"v2");
-        let rec_v1 = blaze_drive::key::content_key(b"dp-payload-v1");
-        let rec_v2 = blaze_drive::key::content_key(b"dp-payload-v2");
-        store.put(&cx, rec_v1, b"dp-payload-v1").expect("put rec_v1");
-        store.put(&cx, rec_v2, b"dp-payload-v2").expect("put rec_v2");
+        let rec_v1 = put_test_body(&cx, &mut store, task_reader, src_v1, alloc);
+        let rec_v2 = put_test_body(&cx, &mut store, task_reader, src_v2, alloc);
 
         // Create 16 distinct producer cells: half narrowed with a non-ALL bloom, half wildcard
         // (`ModBloom::ALL`, omitted on disk).
@@ -7047,7 +7049,7 @@ mod reach_shard_tests {
             saved_unfiltered.changed.1,
             saved_filtered.changed.1,
         );
-        // Under BEP8 sparse wildcard elision (`non_all_blooms == 0` writes 0 bloom bytes), an
+        // Under BEP9 sparse wildcard elision (`non_all_blooms == 0` writes 0 bloom bytes), an
         // unfiltered re-insertion of unchanged/ALL blooms still dirties, decodes, re-encodes, and
         // re-hashes the reader pages (`changed.0` and `changed.1` strictly larger) before content
         // deduplication notices identical page bytes (`new_pages <=`).
@@ -7120,6 +7122,33 @@ mod reach_shard_tests {
             distinct_frames.len(),
             jobs.len(),
         );
+    }
+
+    pub(super) fn test_run_facts(alloc: SharedAlloc<'_>) -> blaze_own::Vec<u8, SharedAlloc<'_>> {
+        let mut facts = blaze_own::Vec::new_in(alloc);
+        crate::engine_body_facts::write(crate::engine_body_facts::Class::Clean, &[], None, &mut facts).expect("encode run facts");
+        facts
+    }
+
+    pub(super) fn test_head_payload(alloc: SharedAlloc<'_>) -> blaze_own::Vec<u8, SharedAlloc<'_>> {
+        let mut payload = test_run_facts(alloc);
+        let len = u32::try_from(payload.len()).expect("facts length");
+        payload.extend_from_slice(&len.to_le_bytes());
+        payload
+    }
+
+    fn put_test_body(
+        cx: &Cx,
+        store: &mut CommandStore<'_, '_, bstd::io::LentDriver>,
+        name: Name,
+        source: ContentId,
+        alloc: SharedAlloc<'_>,
+    ) -> Key {
+        let facts = test_run_facts(alloc);
+        let bytes = blaze_drive::record::write_plain(name, source, source, &[], &facts, alloc.into());
+        let record = blaze_drive::key::content_key(&bytes);
+        store.put(cx, record, &bytes).expect("put body facts");
+        record
     }
 
     /// Minimal valid `CrateScope` whole drive record listing `expansions` in its expansion
@@ -7325,7 +7354,7 @@ mod reach_shard_tests {
                 &cx, &mut store, &lent, "checkout.one", toolchain, target, &tools, &kept1,
                 Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false },
                 (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
-                (None, core::num::NonZeroU32::MIN), SaveBase::Skip, None, ToolchainBaseSave::Defer(heap.shared()),
+                (None, core::num::NonZeroU32::MIN), SaveBase::Skip, (Writer::Phases, LastSaveHint::NONE), ToolchainBaseSave::Defer(heap.shared()),
             ).expect("defer the same toolchain rows");
             drop(kept1);
             lent.commit().expect("commit checkout before start");
@@ -7398,7 +7427,7 @@ mod reach_shard_tests {
                 &cx2, &mut store2, &lent2, "checkout.two", toolchain, target, &tools, &kept2,
                 Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false },
                 (lines.0, &lines.1), None, &rows, &journal, alloc, frame2, &[],
-                (None, core::num::NonZeroU32::MIN), SaveBase::Skip, None, ToolchainBaseSave::Defer(heap.shared()),
+                (None, core::num::NonZeroU32::MIN), SaveBase::Skip, (Writer::Phases, LastSaveHint::NONE), ToolchainBaseSave::Defer(heap.shared()),
             ).expect("save checkout independently of stale base");
             drop(kept2);
             lent2.commit().expect("commit before start");
@@ -7456,8 +7485,18 @@ mod reach_shard_tests {
         let other_scope = Name::new(Kind::CrateScope, ContentId::of("sig-row-other", b"other"));
         let read_cell = blaze_engine::CellId { of: scope, cell: crate::engine_tasks::WHOLE };
         let sig_src = ContentId::of("sig-row-src", b"s");
-        let sig_rec = blaze_drive::key::content_key(b"sig-payload");
-        store.put(&cx, sig_rec, b"sig-payload").expect("put sig");
+        let deps = crate::unused_deps::encode_semantic_deps(&[[7; 8]], alloc);
+        let deps_key = crate::unused_deps::semantic_deps_key(&deps);
+        store.put(&cx, deps_key, &deps).expect("put signature dependencies");
+        let part = blaze_drive::Part {
+            name: crate::unused_deps::semantic_deps_part_name(sig),
+            locate: blaze_drive::Locate::Source(deps_key.0),
+            place: 0,
+        };
+        let listed = blaze_drive::record::Listed { parts: &[part], paths: &[], findings: &[] };
+        let sig_bytes = blaze_drive::record::write_listed(sig, sig_src, sig_src, &[], &listed, &test_head_payload(alloc), alloc.into());
+        let sig_rec = blaze_drive::key::content_key(&sig_bytes);
+        store.put(&cx, sig_rec, &sig_bytes).expect("put sig");
 
         let mut kept = Kept::new_in(alloc);
         kept.answer.serial = Gen(1);
@@ -7498,6 +7537,10 @@ mod reach_shard_tests {
         let ptr = load_pointer(&cx, &mut store, "sig.current").expect("load").expect("present").expect("valid");
         assert!(ptr.headers.current().is_some(), "phase commit must write Headers::Current");
         let root = open_root(&cx, &mut store, ptr.root, alloc).expect("open").expect("valid");
+        let page = root.pages[pages::content_page_of(sig, root.bits) as usize];
+        let index = blaze_cas::plain::beside_key(blaze_cas::Key(page.0));
+        let held = lent.get(&index).expect("read signature page index").expect("page index");
+        assert!(held.bytes.as_chunks::<32>().0.contains(&deps_key.0.0), "signature page must pin its BSD1 part");
         let snap = store.snapshot_in(alloc).expect("snap");
         let stored = Stored::new(&root, &snap, &ptr.headers, pages::Check::Store, alloc);
 
@@ -7513,5 +7556,265 @@ mod reach_shard_tests {
         assert_eq!(got.out, sig_rec.0);
         assert!(stored.row_reads_any_of(sig, &[scope]).expect("reads scope"));
         assert!(!stored.row_reads_any_of(sig, &[other_scope]).expect("does not read other_scope"));
+    }
+
+    /// Each run leaves just one family of roots. The original checkout and any
+    /// run-side pins must not be able to mask a missing edge in a carried page.
+    #[test]
+    fn body_and_listed_children_survive_base_only_and_scoped_phases_gc() {
+        use crate::{engine_body_facts as facts, engine_body_record as typed, unused_deps as deps};
+        use blaze_build::compiled_world::{ItemShardView, ShardSetBuilder, item_key_from_content_id};
+        use blaze_cas::plain::LEASE_NS;
+        use blaze_drive::{Kind, Tool, record};
+        use blaze_engine::{Cause, Gen, Phase, Row, Stage};
+        use blaze_scope::expansion_records::{ExpansionRecord, compress_chunk};
+
+        for scoped in [false, true] {
+            let io = Io::simulated(SimWorld::new(97, Limits::USUAL));
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("root context");
+            let fs = io.need_fs().expect("fs");
+            let clock = io.need_clock().expect("clock");
+            let err = io.need_err().expect("err");
+            let home = crate::store::Home::of(&cx, &fs, Some(crate::store::HomeRoot::UserHome("/h"))).expect("home");
+            let other = fs.open_dir(&cx, &bstd::path::Path::new("other").expect("path")).expect("other checkout");
+            let lock = b"version = 4\n\n[[package]]\nname = \"demo\"\nversion = \"0.1.0\"\n";
+            other.publish(&cx, &bstd::path::Path::new("Cargo.lock").expect("path"), bstd::fs::Content::bytes(lock), bstd::fs::Durable::No).expect("lock");
+            let frame = cx.frame();
+            let heap = blaze_own::testing::heap();
+            let alloc = heap.shared();
+            let erased = blaze_own::Erased::new(frame);
+            let mut rows = Rows::new_in(frame);
+            rows.workspace = Workspace::of_lock(lock, frame);
+            let path = u32::try_from(rows.names.push(&frame.arena(), "Cargo.lock")).expect("lock path");
+            rows.rows.push(crate::sweep::Leaf {
+                kind: crate::sweep::LeafKind::Manifest, flags: 0, path, stamp: None,
+                id: ContentId::of(crate::sweep::FILE_DOMAIN, lock),
+            });
+            let journal = crate::journal_sweep::take(&cx, &fs, &other, home.dir(), &clock, crate::journal_sweep::Stored::NONE, frame).expect("journal");
+            let lines = crate::engine_lines::Lines::new_in(alloc).record();
+            let printed = Printed { names: true, bodies_whole: true, replayable: true, lints_skipped: false };
+            let tools = Tools([Tool(ContentId([1; 32])); blaze_drive::key::KINDS]);
+            let toolchain = blaze_toolchain::ToolchainId([2; 32]);
+            let target = crate::graph::TargetTriple::Aarch64AppleDarwin;
+            let first = root_name("/first", frame);
+            let second = scoped_root_name("/other", crate::engine_check::CheckScope::Test {
+                packages: &["demo"], bin: None, bin_roots: &[],
+            }, frame);
+            let file = Name::new(Kind::FileItems, ContentId([3; 32]));
+            let body = Name::new(Kind::BodyCheck, ContentId([4; 32]));
+            let sig = Name::new(Kind::Signature, ContentId([5; 32]));
+            let scope = Name::new(Kind::CrateScope, ContentId([6; 32]));
+            let sibling = Name::new(Kind::Signature, ContentId([7; 32]));
+            let checked = typed::tests::sample_checked_bytes(2048, heap.alloc());
+            let (typed_key, encoded) = typed::prepare_typed_in(&checked, heap.alloc()).expect("encode checked body");
+            assert!(encoded.is_compressed());
+            let air = typed::test_air_body(17, heap.alloc());
+            let ir = typed::body_ir_key(&air);
+            let expansions = compress_chunk(&[("fn expanded() {}", &[])], heap.alloc(), alloc).expect("encode expansion");
+            let expansion = Key(expansions[0].0);
+            let junk = Key(ContentId::of("dead page GC control", b"junk"));
+            let mut kept = Kept::new_in(alloc);
+            kept.answer.serial = Gen(1);
+            {
+                let lent = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 97 }, heap.alloc()).expect("store");
+                let mut store = CommandStore::new(&cx, &lent, false, 0, None, clock.clone(), &err, erased.handle()).expect("command store");
+                store.put(&cx, Key(ir.0), &air).expect("AIR");
+                store.put(&cx, expansion, &expansions[0].1).expect("expansion");
+                for (name, stage) in [(sig, Stage::Heads), (body, Stage::Bodies), (scope, Stage::Names)] {
+                    // Distinct BSD1 records prevent one owner's reach from hiding a missing sibling.
+                    let bytes = deps::encode_semantic_deps(&[[name.subject.0[0]; 8]], alloc);
+                    let dep = deps::semantic_deps_key(&bytes);
+                    store.put(&cx, dep, &bytes).expect("BSD1");
+                    let mut payload = blaze_own::Vec::new_in(alloc);
+                    let mut parts = blaze_own::Vec::new_in(alloc);
+                    if name == body {
+                        facts::write_with_body_ir(facts::Class::Clean, &[], Some(typed_key), Some(ir), Some(dep), &mut payload).expect("BRF2");
+                    } else {
+                        parts.push(blaze_drive::Part {
+                            name: deps::semantic_deps_part_name(name), locate: blaze_drive::Locate::Source(dep.0), place: 0,
+                        });
+                        if name == scope {
+                            let plain = test_scope_record(scope, &[expansion], alloc);
+                            let record::Stored::Whole(view) = record::open(&plain).expect("scope") else { panic!("expected whole scope") };
+                            payload.extend_from_slice(view.payload);
+                        } else {
+                            payload = test_head_payload(alloc);
+                        }
+                    }
+                    let source = name.subject;
+                    let key = tools.key(name, &source);
+                    let out = ContentId::of("page GC verdict", &payload);
+                    let record = if scoped && name == sig {
+                        // A scoped answer may retain just one member of a shared trailer.
+                        // The whole group and its backing shard must remain decodable.
+                        let bytes = deps::encode_semantic_deps(&[[sibling.subject.0[0]; 8]], alloc);
+                        let sibling_dep = deps::semantic_deps_key(&bytes);
+                        store.put(&cx, sibling_dep, &bytes).expect("sibling BSD1");
+                        parts.push(blaze_drive::Part {
+                            name: deps::semantic_deps_part_name(sibling), locate: blaze_drive::Locate::Source(sibling_dep.0), place: 0,
+                        });
+                        let mut builder = ShardSetBuilder::new_in(alloc);
+                        for (member, part) in [sig, sibling].into_iter().zip(parts.iter()) {
+                            let hash = crate::engine_store::listed_record_key(
+                                Key(member.subject), member.subject, &[], core::slice::from_ref(part), &payload,
+                            );
+                            builder.push_item(item_key_from_content_id(member.subject), hash.0.fingerprint().0, &payload);
+                        }
+                        let set = builder.finish().expect("seal shard");
+                        let bytes = set.shards()[0].as_bytes();
+                        let shard = crate::engine_check::world_frame_key(bytes);
+                        store.put_local(&cx, shard, bytes).expect("frame");
+                        let listed = record::Listed { parts: &parts, paths: &[], findings: &[] };
+                        let group = record::write_listed(
+                            Name::new(Kind::Signature, shard.0), shard.0, shard.0, &[], &listed, &payload, heap.alloc(),
+                        );
+                        let group_key = crate::engine_check::signature_group_key(&group);
+                        store.put(&cx, group_key, &group).expect("group");
+                        group_key
+                    } else {
+                        let record = if parts.is_empty() {
+                            crate::engine_store::record_key(key, out, &[], &payload)
+                        } else {
+                            crate::engine_store::listed_record_key(key, out, &[], &parts, &payload)
+                        };
+                        let listed = record::Listed { parts: &parts, paths: &[], findings: &[] };
+                        let bytes = record::write_listed(name, key.0, out, &[], &listed, &payload, heap.alloc());
+                        store.put(&cx, record, &bytes).expect("whole record");
+                        record
+                    };
+                    kept.answer.by_file.entry(file).or_insert_with(|| blaze_own::Vec::new_in(alloc)).push(name);
+                    kept.answer.rows.insert(name, Row {
+                        key, phase: Phase::new(stage, 0), file, source, out, serial: Gen(1),
+                        defines: blaze_own::Vec::new_in(alloc), reads: blaze_own::Vec::new_in(alloc),
+                        by_cell: blaze_own::Vec::new_in(alloc), findings: 0, inline: false, failed: false,
+                    });
+                    kept.causes.insert(name, (Gen(1), Cause::New));
+                    kept.records.insert(name, record);
+                }
+                kept.answer.by_file.get_mut(&file).expect("members").sort_unstable();
+                let before = lent.uncommitted_bytes();
+                let refusal = save_edit(
+                    &cx, &mut store, &lent, first.as_str(), toolchain, target, &tools, &kept, printed,
+                    (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
+                    (None, core::num::NonZeroU32::MIN), SaveBase::Keep,
+                ).expect_err("missing typed child must prevent publishing its page");
+                assert!(crate::engine_check::StoredRecovery::Normal.after_missing(&refusal, None, true).is_none());
+                assert!(!crate::engine_check::missing_carried_save_payload(&refusal, true, |_| false));
+                assert!(matches!(refusal, CliError::EngineCheck(crate::engine_check::EngineCheckError::MissingAnswerPayload {
+                    name, record, key,
+                }) if name == body && Some(&record) == kept.records.get(&body) && key == typed_key));
+                assert_eq!(lent.uncommitted_bytes(), before);
+                assert!(!lent.has_pending_roots());
+                store.put(&cx, typed_key, encoded.as_slice()).expect("typed body");
+                let mut cache = VerifiedRecords::new(alloc);
+                let body_record = kept.records[&body];
+                cache.verify(&lent, body, body_record).expect("valid body");
+                let alias = Name::new(Kind::BodyCheck, sibling.subject);
+                assert!(matches!(cache.verify(&lent, alias, body_record),
+                    Err(crate::engine_answer_rows::PublishError::InvalidPayload { .. })));
+                let signature = kept.records[&sig];
+                cache.verify(&lent, sig, signature).expect("valid signature");
+                assert_eq!(cache.verify(&lent, sibling, signature).is_ok(), scoped,
+                    "only the shared group can serve the sibling");
+                let previous = OMIT_PAGE_PAYLOAD.replace(Some(typed_key));
+                let omitted = save_edit(
+                    &cx, &mut store, &lent, first.as_str(), toolchain, target, &tools, &kept, printed,
+                    (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
+                    (None, core::num::NonZeroU32::MIN), SaveBase::Keep,
+                );
+                OMIT_PAGE_PAYLOAD.set(previous);
+                let omitted = omitted.expect_err("incomplete page index");
+                assert!(crate::engine_check::StoredRecovery::Normal.after_missing(&omitted, None, true).is_none());
+                assert!(matches!(omitted, CliError::EngineCheck(
+                    crate::engine_check::EngineCheckError::InvalidAnswerReach { key, .. }
+                ) if key == typed_key));
+                assert!(!lent.has_pending_roots(), "a short index cannot become visible");
+                let mut dead = blaze_own::Vec::new_in(alloc);
+                dead.resize(8 << 20, 0x5A);
+                store.put(&cx, junk, &dead).expect("force a segment rewrite");
+                let saved = save_edit(
+                    &cx, &mut store, &lent, first.as_str(), toolchain, target, &tools, &kept, printed,
+                    (lines.0, &lines.1), None, &rows, &journal, alloc, frame, &[],
+                    (None, core::num::NonZeroU32::MIN), SaveBase::Keep,
+                ).expect("save checkout");
+                assert!(matches!(saved.base, BaseKept::Kept { entries: 1 }));
+                lent.commit().expect("commit checkout");
+
+                if scoped {
+                    let base = open_base_for_tools(&cx, &mut store, &lent, &other, &tools, None, true, alloc, frame)
+                        .expect("other checkout").expect("base");
+                    let snap = store.snapshot_in(alloc).expect("snapshot");
+                    let last = Stored::new(&base.root, &snap, &base.pointer.headers, pages::Check::Store, alloc);
+                    let carried = save_edit(
+                        &cx, &mut store, &lent, second.as_str(), toolchain, target, &tools, &kept, printed,
+                        (lines.0, &lines.1), Some(&last), &rows, &journal, alloc, frame, &[],
+                        (Some(saved.root), core::num::NonZeroU32::MIN), SaveBase::Skip,
+                    ).expect("scoped phases save");
+                    assert_eq!(carried.new_pages, 0, "this path must carry the unchanged pages");
+                    lent.commit().expect("commit scoped answer");
+                }
+                for (name, _) in lent.roots() {
+                    let retain = if scoped { is_checkout_root(name.as_str(), second.as_str()) } else { name.starts_with(BASES_ROOT) };
+                    if !retain {
+                        lent.unroot(name.as_str());
+                    }
+                }
+                lent.release_lease();
+                lent.commit().expect("isolate roots");
+            }
+            io.with_sim(|sim| sim.advance(core::time::Duration::from_nanos(LEASE_NS + 1_000_000))).expect("expire lease");
+            let cx = io.cx(BUDGET, TASK_FRAME).expect("post-GC context");
+            let frame = cx.frame();
+            let erased = blaze_own::Erased::new(frame);
+            let lent = home.open_store(&Settings::default(), crate::store::Facts { boot: Some(1), nonce: 98 }, heap.alloc()).expect("reopen");
+            let _ = lent.compact_foreground(32).expect("compact");
+            lent.commit().expect("commit compaction");
+            assert!(lent.tag_of(&blaze_cas::Key(junk.0)).expect("probe").is_none(), "GC must sweep the control");
+            let mut store = CommandStore::new(&cx, &lent, false, 0, None, clock, &err, erased.handle()).expect("command store");
+            let loaded = if scoped {
+                open_named_base(&cx, &mut store, &lent, second.as_str(), ReachCheck::Sharded(second.as_str()), &tools, None, true, alloc, frame)
+            } else {
+                open_base_for_tools(&cx, &mut store, &lent, &other, &tools, None, true, alloc, frame)
+            }.expect("open after GC").expect("live answer");
+            let snap = store.snapshot_in(alloc).expect("snapshot");
+            let stored = Stored::new(&loaded.root, &snap, &loaded.pointer.headers, pages::Check::Store, alloc);
+            let get = |key: Key| snap.get(&blaze_cas::Key(key.0)).expect("read").expect("held child");
+            for name in [scope, sig, body] {
+                let key = stored.record_fast(name).expect("page").expect("record");
+                let record::Stored::Whole(view) = record::open(get(key)).expect("record") else { panic!("expected whole row") };
+                if scoped && name == sig {
+                    let frame_bytes = get(Key(view.source));
+                    assert_eq!(crate::engine_check::world_frame_key(frame_bytes), Key(view.source));
+                    let frame = ItemShardView::from_bytes(frame_bytes).expect("standing frame");
+                    for member in [sig, sibling] {
+                        let item = frame.lookup_item(item_key_from_content_id(member.subject)).expect("frame member");
+                        assert_eq!(item.payload, view.payload);
+                    }
+                    let key = deps::semantic_deps_key_from_parts(sibling, &view).expect("sibling deps");
+                    let mut used = [false];
+                    assert!(deps::match_semantic_deps(get(key), &[[sibling.subject.0[0]; 8]], &mut used));
+                    assert!(used[0]);
+                }
+                let dep = if name == body {
+                    let facts = facts::read(view.payload).expect("body facts");
+                    let bytes = get(facts.typed.expect("typed"));
+                    let raw = crate::store::record_codec::decode_if_envelope_in(
+                        bytes, crate::store::record_codec::DEFAULT_MAX_DECODED_BYTES, heap.alloc(),
+                    ).expect("BZR1");
+                    assert_eq!(raw.as_slice(), checked.as_slice());
+                    blaze_typeck::checked_record::decode(raw.as_slice(), heap.alloc()).expect("checked columns");
+                    let at = facts.body_ir.expect("body IR");
+                    typed::open_body_ir(body, at, get(Key(at.0))).expect("Stage A");
+                    facts.semantic_deps.expect("body deps")
+                } else {
+                    deps::semantic_deps_key_from_parts(name, &view).expect("listed deps")
+                };
+                let mut used = [false];
+                assert!(deps::match_semantic_deps(get(dep), &[[name.subject.0[0]; 8]], &mut used));
+                assert!(used[0]);
+            }
+            let expanded = ExpansionRecord::open_in(get(expansion), blaze_own::testing::bump()).expect("expansion");
+            assert_eq!(expanded.text, "fn expanded() {}");
+        }
     }
 }

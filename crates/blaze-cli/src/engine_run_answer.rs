@@ -478,8 +478,12 @@ impl SyncAnswer for SyncEngineAnswer<'_, '_> {
 /// `ctor_facts`). A head payload with no trailer is refused by name.
 pub(crate) fn facts_of(check: Name, payload: &[u8]) -> Result<&[u8], &'static str> {
     match check.kind {
-        blaze_drive::Kind::Signature => crate::engine_seeds::runs_from(payload).map(|(_, facts)| facts),
-        _ => Ok(payload),
+        Kind::Signature => crate::engine_seeds::runs_from(payload).map(|(_, facts)| facts),
+        Kind::BodyCheck => Ok(payload),
+        Kind::Units | Kind::UnitGraph | Kind::Fetch | Kind::FileItems | Kind::ModuleScope
+        | Kind::Group | Kind::Expansion | Kind::ImplBucket | Kind::Code | Kind::Test
+        | Kind::MacroModule | Kind::Surface | Kind::Owners | Kind::Script | Kind::Links
+        | Kind::Native | Kind::Given | Kind::Lint | Kind::CrateScope => Err("task has no run facts"),
     }
 }
 

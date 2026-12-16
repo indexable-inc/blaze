@@ -1,6 +1,6 @@
-//! `BEP8` compact Structure-of-Arrays (SoA) stored answer page codec.
+//! `BEP9` compact Structure-of-Arrays (SoA) stored answer page codec.
 //!
-//! Replaces `BEP7` whole-port (Rule 24). Supports two unified wire profiles under `PAGE_MAGIC = b"BEP8"`:
+//! Both wire profiles keep the `BEP8` layout under `PAGE_MAGIC = b"BEP9"`:
 //! 1. **Compact `TaskTable` + global `CellTable` delta-varint mode (`PAGE_FLAG_COMPACT`)**:
 //!    - `names_dict` is EMPTY (`names_count == 0`) AND `cells_dict` is EMPTY (`cells_count == 0`):
 //!      100% elimination of BOTH 33-byte `Name` AND 20-byte `(TaskId, Cell)` per-page duplication
@@ -51,7 +51,7 @@ pub const PAGE_FLAG_CELL_PREFIX16: u8 = 4;
 /// Page header flag: page uses global `CellNo(u32)` (empty `cells_dict`), inline 20-byte
 /// `ROWS.defines`, and LEB128 delta-1 varint encoding for `ROWS.reads` and `READERS`.
 pub const PAGE_FLAG_GLOBAL_CELLS_DELTA: u8 = 8;
-/// Combined compact `BEP8` page flags.
+/// Combined compact `BEP9` page flags.
 pub const PAGE_FLAG_COMPACT: u8 =
     PAGE_FLAG_TASK_TABLE | PAGE_FLAG_GEN_READS | PAGE_FLAG_CELL_PREFIX16 | PAGE_FLAG_GLOBAL_CELLS_DELTA;
 
@@ -77,32 +77,32 @@ pub(super) const CELL_PREFIX_LEN: usize = 16;
 pub(super) const HEAD_V7: usize = 4 + 1 + 4 + 1 + 4 * 3 + 4 * SECTIONS;
 /// One `cells_dict` entry (self-contained mode): `of_idx u32 | cell [16]`.
 pub(super) const DICT_CELL: usize = IDX + CELL;
-/// Fixed prefix of a `BEP8` row (44 bytes):
+/// Fixed prefix of a `BEP9` row (44 bytes):
 /// `name_or_id | key_idx | phase [3] | file_or_id | source_idx | out_idx | serial u64 | findings u32 | flags u8 | defines u32 | reads u32`.
 pub(super) const ROW_FIXED_V7: usize = IDX + IDX + 3 + IDX + IDX + IDX + 8 + 4 + 1 + 4 + 4;
-/// One self-contained `BEP8` row define entry: `cell_idx u32 | digest_idx u32`.
+/// One self-contained `BEP9` row define entry: `cell_idx u32 | digest_idx u32`.
 pub(super) const DEFINE_V7: usize = IDX + IDX;
-/// One compact `BEP8` inline row define entry: `cell [16] | digest_idx u32`.
+/// One compact `BEP9` inline row define entry: `cell [16] | digest_idx u32`.
 pub(super) const DEFINE_V8_COMPACT: usize = CELL + IDX;
-/// One self-contained `BEP8` row read entry: `cell_idx u32 | digest_idx u32`.
+/// One self-contained `BEP9` row read entry: `cell_idx u32 | digest_idx u32`.
 pub(super) const READ_V7_FULL: usize = IDX + IDX;
 /// One fixed generation-checked row read entry (legacy non-delta): `cell_idx u32`.
 pub(super) const READ_V7_GEN: usize = IDX;
-/// One self-contained `BEP8` `CELLS` entry: `cell_idx u32 | digest_idx u32 | gen u64`.
+/// One self-contained `BEP9` `CELLS` entry: `cell_idx u32 | digest_idx u32 | gen u64`.
 pub(super) const CELL_ENTRY_V7_FULL: usize = IDX + IDX + 8;
-/// One compact `BEP8` `CELLS` entry: `cell_no u32 | digest_prefix [16] | gen u64`.
+/// One compact `BEP9` `CELLS` entry: `cell_no u32 | digest_prefix [16] | gen u64`.
 pub(super) const CELL_ENTRY_V7_COMPACT: usize = IDX + CELL_PREFIX_LEN + 8;
-/// One `BEP8` `OWED_CELLS` entry: `cell_no_or_idx u32 | gen u64`.
+/// One `BEP9` `OWED_CELLS` entry: `cell_no_or_idx u32 | gen u64`.
 pub(super) const OWED_CELL_V7: usize = IDX + 8;
-/// One `BEP8` `OWED_TASKS` entry: `name_or_id u32 | phase [3] | source_idx u32 | file_or_id u32`.
+/// One `BEP9` `OWED_TASKS` entry: `name_or_id u32 | phase [3] | source_idx u32 | file_or_id u32`.
 pub(super) const OWED_TASK_V7: usize = IDX + 3 + IDX + IDX;
-/// One `BEP8` `FILES` member entry: `name_or_id u32 | standing u8 | key_idx u32 | phase [3] | source_idx u32`.
+/// One `BEP9` `FILES` member entry: `name_or_id u32 | standing u8 | key_idx u32 | phase [3] | source_idx u32`.
 pub(super) const FILE_MEMBER_V7: usize = IDX + 1 + IDX + 3 + IDX;
-/// Short `BEP8` `CAUSES` entry (`New`, `KeyMoved`, `Owed`, `Inline`): `name_or_id u32 | gen u64 | tag u8`.
+/// Short `BEP9` `CAUSES` entry (`New`, `KeyMoved`, `Owed`, `Inline`): `name_or_id u32 | gen u64 | tag u8`.
 pub(super) const CAUSE_SHORT_V7: usize = IDX + 8 + 1;
-/// Full `BEP8` `CAUSES` entry (`ReadMoved`): short prefix + `cell_no_or_idx u32 | was_idx u32 | now_idx u32`.
+/// Full `BEP9` `CAUSES` entry (`ReadMoved`): short prefix + `cell_no_or_idx u32 | was_idx u32 | now_idx u32`.
 pub(super) const CAUSE_READ_MOVED_V7: usize = CAUSE_SHORT_V7 + IDX + IDX + IDX;
-/// One `BEP8` `RECORDS` entry: `name_or_id u32 | key_idx u32`.
+/// One `BEP9` `RECORDS` entry: `name_or_id u32 | key_idx u32`.
 pub(super) const RECORD_V7: usize = IDX + IDX;
 
 #[inline(always)]
@@ -294,7 +294,7 @@ impl DigestKey for IdKey {
     }
 }
 
-/// Deterministic dictionary builder for `BEP8` pages.
+/// Deterministic dictionary builder for `BEP9` pages.
 ///
 /// - When `tasks` is `Some` (compact `TaskTable` + global `CellTable` mode): BOTH `names` AND
 ///   `cells` stay completely EMPTY (`0` bytes on page, zero per-page `name_map`/`cell_map`
@@ -429,7 +429,7 @@ impl<'r, 't, A: Allocator + Copy> DictBuilder<'r, 't, A> {
     }
 }
 
-/// Byte offset where the first section entry begins in a `BEP8` page.
+/// Byte offset where the first section entry begins in a `BEP9` page.
 pub(super) fn body_start_v7(entries: usize, names: usize, cells: usize, ids: usize) -> Option<usize> {
     let starts = entries.checked_add(1)?.checked_mul(IDX)?;
     let n_bytes = names.checked_mul(NAME)?;
@@ -621,7 +621,7 @@ enum PreEncoded {
     },
 }
 
-/// Source of one section entry when encoding, merging, or re-paging into a `BEP8` page.
+/// Source of one section entry when encoding, merging, or re-paging into a `BEP9` page.
 #[derive(Clone, Copy)]
 pub(super) enum EntrySource<'p, 'm> {
     /// Directly borrowed `Row` (zero flat staging buffer).
@@ -671,7 +671,7 @@ pub(super) enum EntrySource<'p, 'm> {
         ids: &'p [TaskId],
         blooms: Option<&'p [ModBloom]>,
     },
-    /// Existing `BEP8` entry borrowed zero-copy from a previous `VerifiedPage`.
+    /// Existing `BEP9` entry borrowed zero-copy from a previous `VerifiedPage`.
     Existing {
         dicts: PageDicts<'p>,
         page_flags: u8,
@@ -966,7 +966,7 @@ fn pre_encode_compact_readers_ids<A: Allocator + Copy>(
 }
 
 /// Intern every dictionary reference in `src` and return `(exact_encoded_len, PreEncoded)`.
-#[expect(clippy::too_many_arguments, reason = "BEP8 Pass 1 collector takes scratch buffers by ref to avoid stored-alloc structs")]
+#[expect(clippy::too_many_arguments, reason = "BEP9 Pass 1 collector takes scratch buffers by ref to avoid stored-alloc structs")]
 fn collect_entry_v8<A: Allocator + Copy>(
     section: usize,
     src: EntrySource<'_, '_>,
@@ -1101,7 +1101,7 @@ fn collect_entry_v8<A: Allocator + Copy>(
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "BEP8 entry writer: section, source, pre-encoded handle, dicts, and output")]
+#[expect(clippy::too_many_arguments, reason = "BEP9 entry writer: section, source, pre-encoded handle, dicts, and output")]
 fn write_entry_v8<A: Allocator + Copy>(
     section: usize,
     src: EntrySource<'_, '_>,
@@ -1375,7 +1375,7 @@ fn collect_existing_entry<A: Allocator + Copy>(
     let new_gen_reads = (new_flags & PAGE_FLAG_GEN_READS) != 0;
     let new_prefix16 = (new_flags & PAGE_FLAG_CELL_PREFIX16) != 0;
 
-    // Fast path: compact `BEP8` -> compact `BEP8` (both TaskId and CellNo are global, so
+    // Fast path: compact `BEP9` -> compact `BEP9` (both TaskId and CellNo are global, so
     // `ROWS.reads` and `READERS` delta-varint bytes copy verbatim with ZERO decoding!).
     if old_global && new_global {
         match section {
@@ -1423,7 +1423,7 @@ fn collect_existing_entry<A: Allocator + Copy>(
         }
     }
 
-    // Self-contained `BEP8` -> self-contained `BEP8`.
+    // Self-contained `BEP9` -> self-contained `BEP9`.
     match section {
         ROWS => {
             dicts.add_name(old.name(view::word(b)));
@@ -1526,7 +1526,7 @@ fn collect_existing_entry<A: Allocator + Copy>(
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "BEP8 existing-entry transcode: old/new page descriptors and output")]
+#[expect(clippy::too_many_arguments, reason = "BEP9 existing-entry transcode: old/new page descriptors and output")]
 fn write_existing_entry<A: Allocator + Copy>(
     section: usize,
     old: PageDicts<'_>,
@@ -1544,7 +1544,7 @@ fn write_existing_entry<A: Allocator + Copy>(
     let new_gen_reads = (new_flags & PAGE_FLAG_GEN_READS) != 0;
     let new_prefix16 = (new_flags & PAGE_FLAG_CELL_PREFIX16) != 0;
 
-    // Fast path: compact `BEP8` -> compact `BEP8` (zero TaskId/CellNo remapping!).
+    // Fast path: compact `BEP9` -> compact `BEP9` (zero TaskId/CellNo remapping!).
     if old_global && new_global {
         match section {
             ROWS => {
@@ -1606,13 +1606,15 @@ fn write_existing_entry<A: Allocator + Copy>(
                 let rec_id = old.id(view::word(b.get(4..).unwrap_or(&[])));
                 put_idx(out, raw_id);
                 put_idx(out, dicts.id_idx(&rec_id));
-                return tasks.and_then(|t| t.name_of(TaskId(raw_id))).map(|n| (n, Key(rec_id)));
+                let name = tasks.and_then(|t| t.name_of(TaskId(raw_id)))
+                    .expect("a carried compact RECORDS entry must resolve its task for page reach");
+                return Some((name, Key(rec_id)));
             }
             _ => return None,
         }
     }
 
-    // Self-contained `BEP8` -> self-contained `BEP8`.
+    // Self-contained `BEP9` -> self-contained `BEP9`.
     match section {
         ROWS => {
             put_idx(out, dicts.name_idx(old.name(view::word(b))));
@@ -1743,7 +1745,7 @@ fn write_existing_entry<A: Allocator + Copy>(
     }
 }
 
-/// Write a staging flat `FILE_MEMBER` (101 bytes) from a decoded `BEP8` file member slice.
+/// Write a staging flat `FILE_MEMBER` (101 bytes) from a decoded `BEP9` file member slice.
 pub(super) fn write_flat_file_member_from_v7(
     dicts: PageDicts<'_>,
     tasks: Option<&TaskTable<'_>>,
@@ -1769,10 +1771,10 @@ pub(super) fn write_flat_file_member_from_v7(
     }
 }
 
-/// Approximate `BEP8` page weight for sizing paging bits.
+/// Approximate `BEP9` page weight for sizing paging bits.
 pub(super) fn estimate_row_v7(defines: usize, reads: usize, compact: bool) -> u64 {
     if compact {
-        // Compact BEP8: 0 bytes names_dict, 0 bytes cells_dict, ~1.5-2 B/read delta-varint, 20 B/define + 32 B digest.
+        // Compact BEP9: 0 bytes names_dict, 0 bytes cells_dict, ~1.5-2 B/read delta-varint, 20 B/define + 32 B digest.
         let base = ROW_FIXED_V7 + 3 * ID;
         sat_u64(base.saturating_add(defines.saturating_mul(24)).saturating_add(reads.saturating_mul(2)))
     } else {
@@ -1781,7 +1783,7 @@ pub(super) fn estimate_row_v7(defines: usize, reads: usize, compact: bool) -> u6
     }
 }
 
-/// Write a complete `BEP8` page from eight sections of `EntrySource` items (self-contained or
+/// Write a complete `BEP9` page from eight sections of `EntrySource` items (self-contained or
 /// compact `TaskTable` + global `CellTable` delta-varint mode).
 pub(super) fn encode_page_from_sources<'a, A: Allocator + Copy>(
     bits: u8,
@@ -1858,6 +1860,7 @@ pub(super) fn encode_page_from_sources<'a, A: Allocator + Copy>(
             }
         }
     }
-    debug_assert_eq!(page.len(), total_len, "a BEP8 page's start table ends at its length");
+    assert_eq!(records.len(), counts[RECORDS], "every encoded RECORDS entry must supply a page reach edge");
+    debug_assert_eq!(page.len(), total_len, "a BEP9 page's start table ends at its length");
     (page, records)
 }

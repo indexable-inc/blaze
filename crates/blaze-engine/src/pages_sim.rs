@@ -593,10 +593,10 @@ fn a_flipped_or_cut_page_is_refused_by_name() {
     }
 }
 
-/// Previous persisted root layouts (`BER4`, `BER5`, `BER6`, `BER7`) are rejected cleanly by magic (rule 26 / `layouts.txt`).
+/// Previous persisted roots through `BER8` are rejected by magic before any page is read.
 #[test]
 fn previous_root_magic_ber4_is_rejected() {
-    for old_magic in [b"BER4", b"BER5", b"BER6", b"BER7"] {
+    for old_magic in [b"BER4", b"BER5", b"BER6", b"BER7", b"BER8"] {
         let mut old = StdVec::from(&old_magic[..]);
         old.extend_from_slice(&[0u8; 64]);
         let key = content_key(&old);
@@ -607,10 +607,10 @@ fn previous_root_magic_ber4_is_rejected() {
     }
 }
 
-/// Previous persisted page layouts (`BEP5`, `BEP6`, `BEP7`) are rejected cleanly by magic (rule 3 & rule 26 / `layouts.txt`).
+/// Previous persisted pages including `BEP8` with incomplete page reach are rejected by magic.
 #[test]
 fn previous_page_magic_bep5_is_rejected() {
-    for old_magic in [b"BEP5", b"BEP6", b"BEP7"] {
+    for old_magic in [b"BEP5", b"BEP6", b"BEP7", b"BEP8"] {
         let mut old_page = StdVec::from(&old_magic[..]);
         old_page.push(1); // bits
         old_page.extend_from_slice(&0u32.to_le_bytes()); // index
@@ -629,7 +629,7 @@ fn previous_page_magic_bep5_is_rejected() {
     }
 }
 
-/// `BEP8` compact SoA + global chunked `TaskTable`/`CellTable` (`BEX2`) eliminates 100% of
+/// `BEP9` compact SoA + global chunked `TaskTable`/`CellTable` (`BEX2`) eliminates 100% of
 /// per-page `names_dict` AND `cells_dict` duplication, delta-varint compresses `ROWS.reads` and
 /// `READERS`, stores 16-byte `CELLS` prefixes, and round-trips deterministically (Rule 25 & Rule 26).
 #[test]
@@ -638,8 +638,11 @@ fn bep7_compact_soa_page_density_and_task_table() {
     let encoded = crate::pages::encode(&kept, None, alloc());
     let task_puts = encoded.task_puts as usize;
     assert!(task_puts > 0);
-    for (_, bytes) in encoded.puts.iter().take(task_puts) {
-        assert!(bytes.starts_with(b"BEP8"), "page must use BEP8 magic");
+    for (key, bytes) in encoded.puts.iter().take(task_puts) {
+        assert!(bytes.starts_with(b"BEP9"), "page must use BEP9 magic");
+        let mut old = StdVec::from(&bytes[..]);
+        old[..4].copy_from_slice(b"BEP8");
+        assert_ne!(*key, content_key(&old), "the old page's incomplete reach index must have a distinct owner");
     }
     let a = alloc();
     let mut store: blaze_own::BTreeMap<Key, blaze_own::Vec<u8, _>, _> = blaze_own::BTreeMap::new_in(a);
@@ -1601,11 +1604,11 @@ fn bench_compact_answer_scale() {
         sum_ids_dict_bytes as f64 / (1024.0 * 1024.0),
         total_put_bytes as f64 / (total_reads.max(1) as f64),
     );
-    assert_eq!(sum_cells_dict_bytes, 0, "compact BEP8 must emit zero per-page cells_dict bytes");
-    assert!(encoded.live_pages <= 256, "compact BEP8 live_pages should stay <= 256 (was 2,048 in BEP7)");
+    assert_eq!(sum_cells_dict_bytes, 0, "compact BEP9 must emit zero per-page cells_dict bytes");
+    assert!(encoded.live_pages <= 256, "compact BEP9 live_pages should stay <= 256 (was 2,048 in BEP7)");
     assert!(
         total_put_bytes <= 16 * 1024 * 1024,
-        "compact BEP8 total_put_bytes {} must stay <= 16 MiB (was 83.30 MiB in BEP7)",
+        "compact BEP9 total_put_bytes {} must stay <= 16 MiB (was 83.30 MiB in BEP7)",
         total_put_bytes
     );
 }

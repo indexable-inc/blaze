@@ -722,7 +722,7 @@ impl blaze_ladder::front2::program::lazy::typed::KeptBodies for SnapshotTyped<'_
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use blaze_drive::Name;
 
     /// A body task's name, as an error names it.
@@ -786,7 +786,7 @@ mod tests {
 
     /// Minimal valid `CheckedRecord` raw bytes with 2 type nodes (`Bool`, `Uint(U8)`) and
     /// `expr_count` `ExprTy` rows alternating between `PTy(0)` and `PTy(1)`.
-    fn sample_checked_bytes(expr_count: u32, alloc: blaze_own::Alloc<'static>) -> blaze_own::Vec<u8, blaze_own::Alloc<'static>> {
+    pub(crate) fn sample_checked_bytes(expr_count: u32, alloc: blaze_own::Alloc<'static>) -> blaze_own::Vec<u8, blaze_own::Alloc<'static>> {
         use blaze_typeck::checked_record::{CHECKED_RECORD_MAGIC, COL_ALIGN, COLS, Col, HEADER_LEN};
         let mut raw = blaze_own::Vec::new_in(alloc);
         raw.extend_from_slice(&CHECKED_RECORD_MAGIC);

@@ -3,7 +3,7 @@
 //! `CellNo(u32)` to every unique `(TaskId, Cell)` across incremental edits.
 //!
 //! Eliminates 100% of 33-byte `Name` AND 20-byte `(TaskId, Cell)` per-page dictionary duplication
-//! across compact `BEP8` content and `READERS` pages: every page references tasks by global
+//! across compact `BEP9` content and `READERS` pages: every page references tasks by global
 //! `TaskId(u32)` and cells by global `CellNo(u32)` instead of repeating `names_dict` or
 //! `cells_dict` tables on every page.
 //!

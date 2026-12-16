@@ -232,9 +232,8 @@ fn stale_older_format_answer_in_worktree_falls_back_to_current_base_and_control_
         let a2_cold = at(&io, A2);
         assert_eq!(a2_cold.errors, 0);
 
-        // Overwrite A2's own answer pointer root (`engine.<hex>`) with a sealed older-format
-        // (`BEL7`) pointer record, simulating an existing 2nd worktree whose last check ran on an
-        // older binary format.
+        // Change only the pointer magic. A BELA answer can have live roots and a
+        // valid certificate even after GC has collected its typed body records.
         let cx = io.cx(BUDGET, TASK_FRAME).expect("root cx");
         let frame = Frame::with_reserve(16 << 20, bstd::mem::Tag::Other).expect("frame");
         let opts = engine_check_tests::opts(&io, 1, false);
@@ -246,15 +245,23 @@ fn stale_older_format_answer_in_worktree_falls_back_to_current_base_and_control_
         let mut rng = io.need_rng().expect("rng");
         let opened = crate::store::open_for_command(&cx, &fs, &host, &mut rng, opts.place.home_root(), None, &root_dir, A2.dir, &clock, &err, opts.heap).expect("open store");
         let answer_root_name = crate::engine_answer::root_name(A2.dir, &frame);
-        assert!(opened.lent.has_root(answer_root_name.as_str()), "A2 must have its own pointer root");
-        let mut stale_ptr = [0u8; 40];
-        stale_ptr[..4].copy_from_slice(b"BEL7");
-        let sealed = crate::seal::seal(&stale_ptr, &[], &frame).expect("seal stale ptr");
+        let current_key = crate::engine_answer::load_pointer_from_lent(&opened.lent, answer_root_name.as_str())
+            .expect("store").expect("A2 pointer").expect("current answer").key;
+        let held = opened.lent.get(&CasKey(current_key.0)).expect("store").expect("sealed pointer");
+        let (pointer, leaves) = crate::seal::open(held.bytes, crate::seal::Plant::None).expect("valid seal");
+        let mut stale_ptr = blaze_own::Vec::from_slice_in(pointer, &frame);
+        stale_ptr[..4].copy_from_slice(b"BELA");
+        let sealed = crate::seal::seal(&stale_ptr, leaves, &frame).expect("seal stale ptr");
+        drop(stale_ptr);
         let stale_key = CasKey(blaze_ids::ContentId::of("blaze-cli engine-check pointer", &sealed));
         opened.lent.put(&stale_key, Namespace::LOCAL, Tag(1), &sealed).expect("put stale ptr");
         opened.lent.root_for(answer_root_name.as_str(), &[stale_key], blaze_cas::plain::ROOT_LIFE_NS).expect("root stale ptr");
         opened.lent.release_lease();
         opened.lent.commit().expect("commit stale ptr");
+        assert!(matches!(
+            crate::engine_answer::load_pointer_from_lent(&opened.lent, answer_root_name.as_str()).expect("store"),
+            Some(Err(crate::engine_answer::Unreadable::Older))
+        ));
         drop(opened);
         drop(sealed);
         drop(answer_root_name);
@@ -266,9 +273,9 @@ fn stale_older_format_answer_in_worktree_falls_back_to_current_base_and_control_
     };
 
     let fixed = run_case(BasePlant::None);
-    assert!(fixed.engine().from_last, "stale BEL7 own answer must fall back to A1's current base:\n{}", fixed.profile);
-    assert_eq!(fixed.entered(blaze_engine::Stage::Bodies), 0, "stale BEL7 fallback enters 0 bodies:\n{}", fixed.profile);
-    assert_eq!(fixed.entered(blaze_engine::Stage::Names), 0, "stale BEL7 fallback enters 0 names:\n{}", fixed.profile);
+    assert!(fixed.engine().from_last, "stale BELA own answer must fall back to A1's current base:\n{}", fixed.profile);
+    assert_eq!(fixed.entered(blaze_engine::Stage::Bodies), 0, "stale BELA fallback enters 0 bodies:\n{}", fixed.profile);
+    assert_eq!(fixed.entered(blaze_engine::Stage::Names), 0, "stale BELA fallback enters 0 names:\n{}", fixed.profile);
     assert_eq!(fixed.errors, 0);
     // The adopted base is said, with why A2's own answer was not read: never a silent swap.
     assert!(

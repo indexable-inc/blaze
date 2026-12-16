@@ -2589,7 +2589,7 @@ fn merge_page<'a, A: Allocator + Copy>(
         return bep7::encode_page_from_sources(bits, index, page_flags, None, slices, alloc, scratch);
     }
 
-    // Compact BEP8 mode: task sections are ordered strictly ascending by `TaskId(u32)`,
+    // Compact BEP9 mode: task sections are ordered strictly ascending by `TaskId(u32)`,
     // and cell sections (`CELLS`, `OWED_CELLS`, `READERS`) strictly ascending by `CellNo(u32)`!
     let Some(t) = tasks else {
         return (SVec::new_in(alloc), SVec::new_in(alloc));

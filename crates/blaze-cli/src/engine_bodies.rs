@@ -5212,11 +5212,8 @@ pub(crate) struct BodiesStage<'f> {
     /// in the request's heap: what the answer's root names so the next command finds them
     /// ([`BodiesStage::member_row_keys`]). `None`: no row yet.
     member_rows: Option<Vec<Key, blaze_own::Alloc<'static>>>,
-    /// The typed records this request put (blaze-typeck checked_record.rs), each under
-    /// `engine_body_record::typed_key(bytes)`: the keys, in the request's heap, for the
-    /// answer's root to name ([`BodiesStage::typed_record_keys`]), and their count and bytes and
-    /// the clean bodies that made none, for the profile's `bodies: typed records` line.
-    typed: Option<Vec<Key, blaze_own::Alloc<'static>>>,
+    /// Profile totals only. The page holding each BodyCheck pins its typed and BSD1 records.
+    typed_puts: usize,
     typed_bytes: u64,
     untyped_clean: u32,
     /// Pillar #4 per-body `ModBloom` filters accumulated from `Recorder::mod_blooms()` on
@@ -7211,7 +7208,7 @@ impl<'f> BodiesStage<'f> {
             expansion_keys: 0,
             owed_listing: OwedListing::default(),
             member_rows: None,
-            typed: None,
+            typed_puts: 0,
             typed_bytes: 0,
             untyped_clean: 0,
             reader_blooms: None,
@@ -7579,26 +7576,12 @@ impl<'f> BodiesStage<'f> {
         self.grains_key
     }
 
-    /// The keys of the typed records this request put, sorted, each once: records the answer's
-    /// root must name beside the member rows (engine_check.rs `kept_beside`), or `blaze run`
-    /// finds none after the store's sweep and checks each body again.
     /// Each checkout file a body read as data through its `Given` cell this request (a computed
     /// include, [`data_read`]), as a script's `file:` read: the leaf rows engine_check.rs hook H2
     /// keeps beside the scripts' (`ScriptsStage::script_rows`), so the next request follows the
     /// file and plans its `Given` task.
     pub(crate) fn data_files(&self) -> impl Iterator<Item = (crate::engine_script_reads::ReadKind, &str, ContentId)> + '_ {
         self.data_files.iter().flatten().map(|&(path, answer)| (crate::engine_script_reads::ReadKind::File, path, answer))
-    }
-
-    pub(crate) fn typed_record_keys(&mut self) -> &[Key] {
-        match self.typed.as_mut() {
-            Some(keys) => {
-                keys.sort_unstable();
-                keys.dedup();
-                keys
-            }
-            None => &[],
-        }
     }
 
     /// Pillar #4 `ModBloom` filters accumulated from `Recorder::mod_blooms()` for every body's
@@ -8472,22 +8455,16 @@ impl<'f> BodiesStage<'f> {
             }
             let preencoded = run_out.facts_index.len() == ran.len();
             typed_keys.clear();
+            self.typed_puts = self.typed_puts.saturating_add(run_out.typed.len());
             for one in run_out.typed.iter() {
-                let key = one.key;
                 self.typed_bytes = self.typed_bytes.saturating_add(one.bytes.len() as u64);
-                self.typed.get_or_insert_with(|| Vec::new_in(heap.alloc())).push(key);
                 if !preencoded {
-                    typed_keys.push((one.check, key));
-                }
-            }
-            semantic_deps_keys.clear();
-            for one in run_out.semantic_deps.iter() {
-                self.typed.get_or_insert_with(|| Vec::new_in(heap.alloc())).push(one.key);
-                if !preencoded {
-                    semantic_deps_keys.push((one.check, one.key));
+                    typed_keys.push((one.check, one.key));
                 }
             }
             if !preencoded {
+                semantic_deps_keys.clear();
+                semantic_deps_keys.extend(run_out.semantic_deps.iter().map(|one| (one.check, one.key)));
                 typed_keys.sort_unstable_by_key(|one| one.0);
                 semantic_deps_keys.sort_unstable_by_key(|one| one.0);
             }
@@ -9521,7 +9498,7 @@ impl<'f> BodiesStage<'f> {
         writeln!(
             into,
             "bodies: typed records put {} ({} bytes); bodies clean with no typed record {} (floor 0)",
-            self.typed.as_ref().map_or(0, |keys| keys.len()),
+            self.typed_puts,
             self.typed_bytes,
             self.untyped_clean,
         )?;

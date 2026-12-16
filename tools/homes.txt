@@ -18,6 +18,7 @@ codemod (syntax-aware rust rewrites)	crates/blaze-codemod	blaze_codemod
 cpu LIR optimization and verified rewrites	crates/blaze-lir	blaze_lir::simplify
 deflate, gzip, crc32, adler32	crates/blaze-deflate	blaze_deflate
 diff and patch	crates/blaze-std	bstd::diff
+engine answer indirect store keys	crates/blaze-cli	crate::engine_answer_rows::verify_page_record
 fnv-1a	crates/blaze-hash	blaze_hash::fnv
 glob (cargo workspace.members)	crates/blaze-glob	blaze_glob::Pattern
 glob (path segments: gitignore, declared files)	crates/blaze-glob	blaze_glob::path::PathPattern

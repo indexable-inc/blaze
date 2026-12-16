@@ -7,7 +7,7 @@
 //! Every field little-endian and fixed-width; a name is its kind byte and its 32-byte subject.
 //!
 //! ```text
-//! root = "BER7" | serial u64 | bits u8 (>= 1) | bytes u64 | flags u8 | live_pages u32 | outlines u32
+//! root = "BER9" | serial u64 | bits u8 (>= 1) | bytes u64 | flags u8 | live_pages u32 | outlines u32
 //!        | task_chunks u32 | task_chunks x key [32]
 //!        flags: bit 0 = radix (1), bit 1 = compact TaskTable SoA (2)
 //!        if (flags & 1) == 0 (flat, bits <= RADIX_FLAT_MAX_BITS):
@@ -28,7 +28,7 @@
 //! summary rec  = "BES1" | units u32 | units x Name | findings u32 | findings x (Name | u32)
 //! file places = count u32 | count x (file | unit | edition u8 | flags u8), by file, strictly
 //!        ([`FilePlace`]: one a source file the driver planned, each file of the plan digests)
-//! page = "BEP7" | bits u8 | index u32 | page_flags u8 | names u32 | cells u32 | ids u32 | 8 x count u32
+//! page = "BEP9" | bits u8 | index u32 | page_flags u8 | names u32 | cells u32 | ids u32 | 8 x count u32
 //!        | (n + 1) x start u32 | sorted unique dictionaries (names [empty in compact], cells, ids)
 //!        | the eight sections (compact TaskTable SoA or self-contained):
 //!   rows        name_or_tid | key_idx | stage u8 | wave u16 | file_or_tid | source_idx | out_idx
@@ -149,13 +149,15 @@ pub fn bits_kept(bytes: u64, old: Option<u8>) -> u8 {
     }
 }
 
-/// A page's form. A page of another form is never read: it is a [`PagesError::Magic`]. `BEP8`
+/// A page's form. A page of another form is never read: it is a [`PagesError::Magic`].
+/// `BEP9` gives every page a fresh content key because the immutable CAS index beside
+/// the page now includes indirect fact records. The wire layout follows `BEP8`, which
 /// adds global chunked [`TaskTable`] `TaskId(u32)` + `CellNo(u32)` (`BEX2`, eliminating 100% of
 /// per-page `names_dict` AND `cells_dict` duplication), inline 20-byte `ROWS.defines`, LEB128
 /// delta-varint `ROWS.reads` (`~1.2 B/read`), 16-byte `CELLS` prefixes, and LEB128 delta-varint
-/// SoA `READERS` (`~1.1 B/edge`) with automatic sparse/dense `ModBloom` columns. `BEP7` and older
+/// SoA `READERS` (`~1.1 B/edge`) with automatic sparse/dense `ModBloom` columns. `BEP8` and older
 /// are refused cleanly by magic (Rule 3, Rule 24, Rule 26).
-pub const PAGE_MAGIC: &[u8; 4] = b"BEP8";
+pub const PAGE_MAGIC: &[u8; 4] = b"BEP9";
 
 /// The name whose page holds `id`'s readers entry: a placement key, never a task's name. Its
 /// subject is the task's with its first eight bytes replaced by a mix of the task's first word,
@@ -237,11 +239,11 @@ pub fn bits_kept_partitioned(total: u64, old: Option<u8>) -> u8 {
     half + 1
 }
 
-/// Target page size for compact `BEP8` roots (128 KiB per half: Rule 60 Goldilocks 64–128 KiB
+/// Target page size for compact `BEP9` roots (128 KiB per half: Rule 60 Goldilocks 64–128 KiB
 /// pages give 8x–16x fewer CAS puts on cold builds while keeping 1-file incremental edits ~150–300 KiB).
 pub const COMPACT_PAGE_BYTES: u64 = 128 << 10;
 
-/// Partitioned `BER8` bit count for compact `BEP8` roots sized by the larger of the two halves
+/// Partitioned `BER9` bit count for compact `BEP9` roots sized by the larger of the two halves
 /// (`content_bytes.max(readers_bytes)`) against [`COMPACT_PAGE_BYTES`].
 #[inline]
 pub fn bits_kept_compact(content_bytes: u64, readers_bytes: u64, old: Option<u8>) -> u8 {
@@ -258,10 +260,10 @@ pub fn bits_kept_compact(content_bytes: u64, readers_bytes: u64, old: Option<u8>
     half + 1
 }
 
-/// The root's form. `BER8` pairs global chunked `BEX2` `TaskTable` + `CellTable` chunks with
-/// compact delta-varint `BEP8` pages (`PAGE_FLAG_COMPACT`) and lazy radix directory overlays.
-/// `BER7` and older roots are refused cleanly by magic (Rule 3, Rule 24, Rule 26).
-pub const ROOT_MAGIC: &[u8; 4] = b"BER8";
+/// `BER9` requires `BEP9` pages. A pinned JIT certificate can open a root by key,
+/// bypassing the checkout pointer. Reject `BER8` here before a lazy reader can
+/// carry forward a page with incomplete reach without opening it.
+pub const ROOT_MAGIC: &[u8; 4] = b"BER9";
 /// Leaf-shard form of a 2-level radix answer root: 256 page keys (8,192 bytes + 9-byte header).
 pub const RADIX_SHARD_MAGIC: &[u8; 4] = b"BEX1";
 /// File-directory shard form of a radix answer root (16 shards by subject's leading nibble).
@@ -854,7 +856,7 @@ pub enum PagesPlant {
 }
 
 /// One independent encode unit of a whole-answer encode ([`encode_par`], [`encode_compact_par`]):
-/// either one non-empty `BEP8` page (borrowing slices into its eight already-sorted sections) or
+/// either one non-empty `BEP9` page (borrowing slices into its eight already-sorted sections) or
 /// one `BEX2` [`crate::task_table::TaskChunk`] so page serialization, per-file plan digests,
 /// `BEX2` chunk serialization, and BLAKE3 hashing all run in parallel across workers in one fan-out
 /// with zero intermediate `PageBuf` copies (Rule 100).
@@ -1997,7 +1999,7 @@ pub fn reuses_compact_paging(kept: &Kept<'_>, last: Option<&Root<'_>>) -> bool {
 }
 
 /// [`encode_compact`] with caller-supplied parallel executors for pre-page partitioning +
-/// sharded name/cell collection (`run_parts`) and `BEP8` page + `BEX2` task-chunk encoding
+/// sharded name/cell collection (`run_parts`) and `BEP9` page + `BEX2` task-chunk encoding
 /// (`run_pages`), keeping output byte-for-byte identical to serial [`encode_compact`] (Rule 25).
 /// When `last` uses 2-level radix paging (`bits > RADIX_FLAT_MAX_BITS`), `get_radix` reads dirty
 /// old radix leaf shards so unchanged pages inside dirty shards are never rewritten.
@@ -2334,7 +2336,7 @@ pub fn encode_planted<'a>(kept: &Kept<'_>, last: Option<&Root<'_>>, plant: Pages
     .encoded
 }
 
-#[expect(clippy::too_many_arguments, reason = "self-contained whole-answer BEP8 encoder")]
+#[expect(clippy::too_many_arguments, reason = "self-contained whole-answer BEP9 encoder")]
 fn encode_inner<'k, 'm, 'a, 'g, G, FP, F>(
     kept: &'k Kept<'m>,
     last: Option<&Root<'_>>,
@@ -2413,7 +2415,7 @@ where
     )
 }
 
-#[expect(clippy::too_many_arguments, reason = "whole-answer BEP8 page & BEX2 chunk encoder")]
+#[expect(clippy::too_many_arguments, reason = "whole-answer BEP9 page & BEX2 chunk encoder")]
 fn encode_after_parts<'k, 'm, 't, 'a, 'g, G, F>(
     kept: &'k Kept<'m>,
     last: Option<&Root<'_>>,
@@ -2812,7 +2814,7 @@ pub fn decode_root<'a>(root: Sealed<'_>, alloc: SharedAlloc<'a>) -> Result<Root<
     decode_root_with(root, |_| None, alloc)
 }
 
-/// Decodes a flat (`(flags & 1) == 0`) or 2-level radix (`(flags & 1) == 1`) `BER7` answer root
+/// Decodes a flat (`(flags & 1) == 0`) or 2-level radix (`(flags & 1) == 1`) `BER9` answer root
 /// (supporting both self-contained and compact `TaskTable` roots). In radix mode, reads only the
 /// top root and its directory sub-records (`places`, `summary`, non-empty `file_shards`) through
 /// `get` — ZERO page leaf shards are fetched upfront.
@@ -3238,7 +3240,7 @@ mod codex_regression_tests {
     #[test]
     fn previous_root_magic_ber6_is_rejected() {
         let alloc = blaze_own::testing::heap().shared();
-        for old_magic in [b"BER5", b"BER6", b"BER7"] {
+        for old_magic in [b"BER5", b"BER6", b"BER7", b"BER8"] {
             let mut old = Vec::new_in(alloc);
             old.extend_from_slice(old_magic);
             old.extend_from_slice(&[0u8; 64]);
@@ -3930,7 +3932,7 @@ mod codex_regression_tests {
         assert_eq!(
             page_jobs_seen,
             bep7::sat_usize(serial.live_pages) + serial.task_chunks.len(),
-            "run_pages must execute both live BEP8 pages and BEX2 TaskChunks in parallel"
+            "run_pages must execute both live BEP9 pages and BEX2 TaskChunks in parallel"
         );
 
         // 3. Deterministic 4-worker striped & interleaved execution order (simulating N=4 workers
@@ -4115,7 +4117,7 @@ mod codex_regression_tests {
         }
     }
 
-    /// Rule-23 causal test: querying 10 keys on a 50,000-row compact `BEP8` + `BEX2` prior answer
+    /// Rule-23 causal test: querying 10 keys on a 50,000-row compact `BEP9` + `BEX2` prior answer
     /// must touch and hash only `O(|Q|)` pages/rows (`rows_hashed <= 50`, NOT `50,000`), reject
     /// non-matching digests via the inline 16-byte `CELLS` prefix with 0 `Ask::Row` opens, answer
     /// `Overlay::saw` on moved cells with 0 `read_of_gen` comparisons, and scan `READERS` blooms
@@ -4253,7 +4255,7 @@ mod codex_regression_tests {
         bloom_reader_names.sort_unstable();
         expected_even_readers.sort_unstable();
 
-        // Encode all 50,000 rows into compact BEP8 + BEX2 at `MOST_BITS` (32,768 content pages,
+        // Encode all 50,000 rows into compact BEP9 + BEX2 at `MOST_BITS` (32,768 content pages,
         // ~1.5 rows/page average).
         let mut tasks = TaskTable::new_in(alloc);
         let encoded = encode_compact_at_bits(&kept, &mut tasks, MOST_BITS, alloc).expect("encode 50k compact");
@@ -4420,7 +4422,7 @@ mod codex_regression_tests {
             "causal: row_facts + content_eq must not issue extra Ask::Row lookups"
         );
 
-        // 2. Overlay::saw on a moved cell over compact BEP8 must bypass `read_of_gen` and `header`.
+        // 2. Overlay::saw on a moved cell over compact BEP9 must bypass `read_of_gen` and `header`.
         let mut overlay = crate::Overlay::new_in(answer, Gen(8), crate::Plant::None, alloc).expect("overlay");
         let new_hub_out = ContentId([0xDD; 32]);
         overlay.set_cell(hub_cid, Some(new_hub_out));
@@ -4430,7 +4432,7 @@ mod codex_regression_tests {
             assert_eq!(saw, Some(false));
             assert_eq!(
                 compared, 0,
-                "causal: moved cell on compact BEP8 gen_reads row must not scan reads list"
+                "causal: moved cell on compact BEP9 gen_reads row must not scan reads list"
             );
         }
         assert_eq!(

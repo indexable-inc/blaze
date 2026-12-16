@@ -1,6 +1,7 @@
 //! Engine answer publication and collection share a real CAS on a simulated filesystem.
 
 use super::*;
+use super::reach_shard_tests::{test_head_payload, test_run_facts};
 use crate::engine_check::{
     EngineCheckError, IGNORE_STORED_HEAD_MISSING, IGNORE_STORED_START_PAGE_MISSING, StoredRecovery,
     missing_carried_save_payload, pin_jit_cert_roots,
@@ -76,8 +77,8 @@ impl Records {
         store.put(cx, self.expansion, b"expanded source").expect("put expansion");
         let scope_record = super::reach_shard_tests::test_scope_record(scope, &[self.expansion], alloc);
         store.put(cx, names, &scope_record).expect("put names");
-        for (name, key) in [(signature, head), (body, checked)] {
-            let bytes = blaze_drive::record::write_plain(name, name.subject, key.0, &[], &[], alloc.into());
+        for (name, key, payload) in [(signature, head, test_head_payload(alloc)), (body, checked, test_run_facts(alloc))] {
+            let bytes = blaze_drive::record::write_plain(name, name.subject, key.0, &[], &payload, alloc.into());
             store.put(cx, key, &bytes).expect("put task payload");
         }
     }
@@ -285,7 +286,8 @@ fn history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     // A rerun of Heads produces the exact bytes still held by the old answer's segment.
     let heads_lent = open(7);
     let mut heads_store = CommandStore::new(&cx, &heads_lent, false, 0, None, clock.clone(), &err, erased.handle()).expect("Heads writer");
-    let signature_bytes = blaze_drive::record::write_plain(signature, signature.subject, head.0, &[], &[], alloc.into());
+    let head_payload = test_head_payload(alloc);
+    let signature_bytes = blaze_drive::record::write_plain(signature, signature.subject, head.0, &[], &head_payload, alloc.into());
     if plant == Plant::DeduplicateCurrentHead {
         heads_store.put(&cx, head, &signature_bytes).expect("put using older equal record");
     } else {
@@ -295,7 +297,7 @@ fn history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
             source: signature.subject,
             out: head.0,
             reads: &[],
-            payload: &[],
+            payload: &head_payload,
             head: crate::engine_store::PutHead::Build(None),
             extras: None,
             sidecars: &[],
@@ -369,9 +371,12 @@ fn history(tape: &Tape, plant: Plant) -> Result<(), Broke> {
     }
     tape.reach(GcPoint::CurrentHeadRead);
 
-    // Rebuild the signature alone, leaving the names hole for the save preflight to name.
+    // Restore both facts-bearing records so the missing scope is the only possible refusal.
     let mut store = CommandStore::new(&cx, &reader, false, 0, None, clock.clone(), &err, erased.handle()).expect("retry writer");
     store.put(&cx, head, &signature_bytes).expect("rebuild signature");
+    let check = old.tasks[2].0;
+    let body_bytes = blaze_drive::record::write_plain(check, check.subject, body.0, &[], &test_run_facts(alloc), alloc.into());
+    store.put(&cx, body, &body_bytes).expect("rebuild body");
     drop(store);
     let before = reader.uncommitted_bytes();
     let missing = save(&reader, "old", &old_kept, None).expect_err("evicted names payload bars publication");
@@ -403,7 +408,7 @@ fn multi_hop_engine_answer_survives_gc_and_recovers_evicted_payloads() {
 
 #[test]
 fn multi_hop_engine_answer_oracle_rejects_missing_payload_edges() {
-    for kind in [Kind::CrateScope, Kind::Signature] {
+    for kind in [Kind::CrateScope, Kind::Signature, Kind::BodyCheck] {
         control(GC_CASES, Plant::None, Plant::OmitReach(kind), "missing payload reach edge", history);
     }
 }

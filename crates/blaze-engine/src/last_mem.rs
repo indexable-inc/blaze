@@ -280,7 +280,7 @@ impl<'a> Answer<'a> {
             let Some((prefix, moved_at)) = page.cell_prefix(id, Some(tasks)) else {
                 return Ok(None);
             };
-            // Compact `BEP8` stores a 16-byte BLAKE3 prefix in `CELLS`; recover the full 32-byte
+            // Compact `BEP9` stores a 16-byte BLAKE3 prefix in `CELLS`; recover the full 32-byte
             // digest from the definer's `Cell`-sorted `ROWS.defines` in O(log D) without decoding
             // `row_facts_v7`.
             let full = page

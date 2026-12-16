@@ -23,7 +23,10 @@ fn item_key(name: Name) -> ItemKey {
     let id = match name.kind {
         Kind::CrateScope => ContentId::of("blaze-cli shard scope", &name.subject.0),
         Kind::ImplBucket => ContentId::of("blaze-cli shard impl tables", &name.subject.0),
-        _ => name.subject,
+        Kind::Signature | Kind::BodyCheck | Kind::Units | Kind::UnitGraph | Kind::Fetch
+        | Kind::FileItems | Kind::ModuleScope | Kind::Group | Kind::Expansion | Kind::Code
+        | Kind::Test | Kind::MacroModule | Kind::Surface | Kind::Owners | Kind::Script
+        | Kind::Links | Kind::Native | Kind::Given | Kind::Lint => name.subject,
     };
     item_key_from_content_id(id)
 }
@@ -89,7 +92,9 @@ impl<'m> Standing<'_, 'm> {
         let frame = match self.frames.get(&shard) {
             Some(frame) => *frame,
             None => {
-                let held = store.get(cx, shard)?.ok_or(super::EngineCheckError::MissingRecord { name })?;
+                let held = store.get(cx, shard)?.ok_or(super::EngineCheckError::MissingAnswerPayload {
+                    name, record: key, key: shard,
+                })?;
                 let frame = ItemShardView::from_bytes(held.bytes)
                     .map_err(|_| CliError::Text { what: "invalid standing Signature shard" })?;
                 if frame_key(held.bytes) != shard {
@@ -145,7 +150,7 @@ pub(super) fn publish<'a>(
     world: &World<'_, &[u8]>,
     old: &[&[u8]],
     alloc: SharedAlloc<'a>,
-) -> Result<(SVec<'a, Key>, SVec<'a, Key>, SVec<'a, Name>, u32), CliError> {
+) -> Result<(SVec<'a, Key>, SVec<'a, Name>, u32), CliError> {
     // visit_rows applies tombstones before visiting the old pages. A removed
     // row is absent from the updated manifest even when no replacement ran.
     let mut names = SVec::new_in(alloc);
@@ -179,24 +184,10 @@ pub(super) fn publish<'a>(
     };
     let mut partitions = SVec::with_capacity_in(count as usize, alloc);
     partitions.resize_with(count as usize, || SVec::new_in(alloc));
-    let mut extra = SVec::new_in(alloc);
     for (name, key) in &rows {
         let item = item_key(*name);
         if name.kind != Kind::Signature {
-            // Scope reach already covers expansions and D189. BSD1 is a
-            // separate listed part and must survive a phases save as well.
-            if name.kind == Kind::CrateScope && !records.changes.contains_key(name) {
-                let held = store.get(cx, *key)?.ok_or(super::EngineCheckError::MissingRecord { name: *name })?;
-                let Ok(Stored::Whole(record)) = blaze_drive::record::open(held.bytes) else {
-                    return Err(CliError::Text { what: "invalid standing CrateScope record at shard commit" });
-                };
-                if record.name != *name {
-                    return Err(CliError::Text { what: "standing CrateScope record belongs to another task" });
-                }
-                if let Some(key) = crate::unused_deps::semantic_deps_key_from_parts(*name, &record) {
-                    extra.push(key);
-                }
-            }
+            // The page validates and roots the scope's listed parts, including BSD1.
             updated.push((item, key.0.fingerprint().0, &key.0.0[..]));
             continue;
         }
@@ -204,11 +195,8 @@ pub(super) fn publish<'a>(
             Some(bytes) => Head::new(*name, bytes, world.part(*key)),
             None => standing.head(cx, store, *name, *key)?,
         };
-        if let Some(part) = part {
-            let Locate::Source(id) = part.locate else {
-                return Err(CliError::Text { what: "Signature semantic dependency is not a content key" });
-            };
-            extra.push(Key(id));
+        if let Some(part) = part && !matches!(part.locate, Locate::Source(_)) {
+            return Err(CliError::Text { what: "Signature semantic dependency is not a content key" });
         }
         updated.push((item, hash, payload));
         let id = shard_index_for_key(item, count);
@@ -272,7 +260,7 @@ pub(super) fn publish<'a>(
             puts = puts.saturating_add(written);
         }
     }
-    Ok((keys, extra, relocated, puts))
+    Ok((keys, relocated, puts))
 }
 
 pub(super) fn frame_index_key(root: Key) -> Key {
