@@ -14,12 +14,16 @@ mod workers;
 
 use core::cell::Cell;
 use core::fmt;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use blaze_bootstrap::cache::{
+    FnCacheKey, FnCacheStats, FnCodeCache, decode_cache_entry, encode_cache_entry,
+};
 use blaze_bootstrap::cli::{BuildArgs, CliAction, USAGE, parse_args, parse_changes};
 use blaze_bootstrap::codegen::emit_and_link;
 use blaze_bootstrap::error::{BootstrapError, fmt_msg};
@@ -27,6 +31,7 @@ use blaze_bootstrap::front::{CompiledProgram, compile_reachable};
 use blaze_bootstrap::graph::{
     bin_name_of, bootstrap_crates, build_ask, format_closure, format_missing_packages, select_target_bin, topo_sort,
 };
+use blaze_bootstrap::guarded::Buffer;
 use blaze_bootstrap::scope::{crate_index_of_unit, resolve_workspace, verify_workspace_scopes};
 use blaze_bootstrap::target::TargetSpec;
 use blaze_manifest::layout::{Entry as LayoutEntry, Layout, Need, Pass as LayoutPass, Units};
@@ -90,6 +95,17 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> 
         None
     };
     let check_items = changes.as_deref().or(args.check_items.as_deref());
+
+    // Read-only probes never emit functions or need a writable cache directory.
+    let fn_cache = if args.print_closure || check_items.is_some() {
+        None
+    } else if let Some(dir) = args.cache_dir.as_deref() {
+        Some(DiskFnCache::open(dir, alloc)?)
+    } else if let Ok(dir) = std::env::var("BLAZE_BOOTSTRAP_CACHE") {
+        if dir.is_empty() { None } else { Some(DiskFnCache::open(dir.as_str(), alloc)?) }
+    } else {
+        None
+    };
 
     let host = TargetSpec::host_default();
     let target = match args.target.as_ref() {
@@ -349,6 +365,7 @@ fn run_build<'a>(args: &BuildArgs<'_>, arena: &'a HeapArena, heap: &'a Heap) -> 
     let linked = emit_and_link(
         &view, &emit, bin_name, target, alloc, trace, &mut progress,
         heap, jobs, workers::run, &workers::BootstrapExportRunner { jobs },
+        fn_cache.as_ref().map(|c| c as &dyn FnCodeCache),
     )?;
 
     // Stage 7: Write verified executable to `--out` or `<out_dir>/<bin_name>`.
@@ -559,6 +576,102 @@ fn resolve_sysroot_dir<'a>(
         ))
     })?;
     Ok(PathBuf::from(home).join(HOME_SHELF))
+}
+
+struct DiskFnCache {
+    root: PathBuf,
+    hits: AtomicUsize,
+    misses: AtomicUsize,
+    stores: AtomicUsize,
+    corrupt: AtomicUsize,
+}
+
+impl DiskFnCache {
+    fn open<'a>(dir: &str, alloc: Alloc<'a>) -> Result<Self, BootstrapError<'a>> {
+        let root = PathBuf::from(dir);
+        fs::create_dir_all(&root).map_err(|err| {
+            BootstrapError::Io(fmt_msg(format_args!("create function cache {dir}: {err}"), alloc))
+        })?;
+        Ok(Self {
+            root,
+            hits: AtomicUsize::new(0),
+            misses: AtomicUsize::new(0),
+            stores: AtomicUsize::new(0),
+            corrupt: AtomicUsize::new(0),
+        })
+    }
+
+    fn path(&self, key: &FnCacheKey) -> PathBuf {
+        let bytes = key.to_hex();
+        let hex = core::str::from_utf8(&bytes).expect("lowercase hex is ASCII");
+        self.root.join(&hex[..2]).join(format!("{hex}.bzfn"))
+    }
+
+    #[cfg(not(mblaze))]
+    fn publish(&self, path: &Path, frame: &[u8]) -> io::Result<()> {
+        // Exclusive creation keeps a stale file from an earlier process with a
+        // recycled PID from being overwritten. Only unlink files we created.
+        static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
+        let mut file = fs::File::create_new(&tmp)?;
+        let written = file.write_all(frame);
+        drop(file);
+        let result = written.and_then(|()| fs::rename(&tmp, path));
+        if result.is_err() {
+            drop(fs::remove_file(&tmp));
+        }
+        result
+    }
+
+    #[cfg(mblaze)]
+    fn publish(&self, path: &Path, frame: &[u8]) -> io::Result<()> {
+        // Stage 0 lacks rename. Readers verify the complete frame before use,
+        // so a racing read or interrupted write can only cost a cache miss.
+        fs::write(path, frame)
+    }
+}
+
+impl FnCodeCache for DiskFnCache {
+    fn get<'a>(&self, key: &FnCacheKey, alloc: Alloc<'a>) -> Option<Buffer<'a, u8>> {
+        if let Ok(raw) = fs::read(self.path(key)) {
+            if let Some(record) = decode_cache_entry(key, &raw, alloc) {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Some(record);
+            }
+            self.corrupt.fetch_add(1, Ordering::Relaxed);
+        }
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    fn put(&self, key: &FnCacheKey, record_bytes: &[u8]) {
+        let path = self.path(key);
+        let shard = path.parent().expect("cache path includes shard");
+        let arena = HeapArena::with_chunk(0);
+        let frame = encode_cache_entry(key, record_bytes, arena.alloc());
+        let result = match fs::create_dir_all(shard) {
+            Ok(()) => self.publish(&path, frame.as_slice()),
+            Err(err) => Err(err),
+        };
+        match result {
+            Ok(()) => {
+                self.stores.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => {
+                drop(write_err(&format!("blaze-bootstrap: cache write {}: {err}\n", path.display())));
+            }
+        }
+    }
+
+    fn stats(&self) -> FnCacheStats {
+        FnCacheStats {
+            hits: self.hits.load(Ordering::Relaxed),
+            misses: self.misses.load(Ordering::Relaxed),
+            stores: self.stores.load(Ordering::Relaxed),
+            corrupt: self.corrupt.load(Ordering::Relaxed),
+        }
+    }
 }
 
 struct OfflineRecords<'a> {

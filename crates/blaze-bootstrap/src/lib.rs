@@ -23,6 +23,7 @@
 #![deny(blaze::std_use)]
 
 pub mod buckets;
+pub mod cache;
 pub mod cli;
 pub mod codegen;
 pub mod consteval;

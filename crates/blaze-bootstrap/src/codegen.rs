@@ -26,6 +26,7 @@ use blaze_tier::record::{Declare, DeclaredKind, Declares, FormError, RecordView,
 use blaze_tier::{Named, Names, Outside};
 use blaze_typeck::ItemKey;
 
+use crate::cache::{COMPILER_CODEGEN_VERSION, FnCodeCache, compute_fn_cache_key};
 use crate::error::{BootstrapError, fmt_msg};
 use crate::front::{Binding, CompiledFn, EmitData, EntryKind, HAS_TRAPS};
 use crate::guarded::Buffer;
@@ -687,6 +688,7 @@ type Encoded<'a> = Result<(Buffer<'a, u8>, Tier), BootstrapError<'a>>;
 /// Never allocate through their arena handles, even for an error message.
 pub struct EmitWorker<'p, 'a> {
     runtime: &'p BootstrapDeclares<'p, 'a>,
+    cache: Option<&'p dyn FnCodeCache>,
     target: TargetSpec,
     heap: &'a Heap,
     start: usize,
@@ -706,7 +708,7 @@ impl EmitWorker<'_, '_> {
                 i += self.stride;
                 continue;
             }
-            let result = emit_one(self.runtime, i, self.target, arena.bump(), self.heap.alloc());
+            let result = emit_one(self.runtime, i, self.target, arena.bump(), self.heap.alloc(), self.cache);
             self.records.push(Some(result));
             arena.reset();
             i += self.stride;
@@ -1039,6 +1041,7 @@ fn emit_one<'a>(
     target: TargetSpec,
     arena: Bump<'_>,
     alloc: Alloc<'a>,
+    cache: Option<&dyn FnCodeCache>,
 ) -> Encoded<'a> {
     let scratch = arena.alloc();
     let view = runtime.view;
@@ -1076,17 +1079,194 @@ fn emit_one<'a>(
     } else {
         (original, compiled.traps)
     };
+    // Key the exact body and symbol directory that the emitter will consume,
+    // including any imports and source positions introduced by inlining.
+    let position = |item, site| source_position(view, &runtime.files, item, site);
+    let pending = if let Some(cache) = cache {
+        let key = compute_fn_cache_key(
+            COMPILER_CODEGEN_VERSION, target, tier, verified, &names, runtime, traps, position, scratch,
+        ).map_err(|err| BootstrapError::Record(fmt_msg(
+            format_args!("caller positions in `{display_name}`: {err:?}"), alloc,
+        )))?;
+        if let Some(hit) = cache.get(&key, alloc) {
+            return Ok((hit, tier));
+        }
+        Some((cache, key))
+    } else {
+        None
+    };
     let sealed = emit_record(verified, &names, tier, traps, display_name, target, scratch, alloc)?;
     // Resolve positions in the sealed storage before encoding. Sealing has
     // already proved that no slot overlaps a relocation.
-    let sealed = blaze_export::materialize_sealed_record(sealed, |item, site| {
-        source_position(view, &runtime.files, item, site)
-    }).map_err(|err| BootstrapError::Record(fmt_msg(
-        format_args!("caller positions in `{display_name}`: {err:?}"), alloc,
-    )))?;
+    let sealed = blaze_export::materialize_sealed_record(sealed, position)
+        .map_err(|err| BootstrapError::Record(fmt_msg(
+            format_args!("caller positions in `{display_name}`: {err:?}"), alloc,
+        )))?;
     let record_bytes = encoded(&sealed, scratch);
     // Scratch resets after each function. Keep a single exact-sized allocation on the heap.
-    Ok((Buffer::from_slice_in(record_bytes.as_slice(), alloc), tier))
+    let out = Buffer::from_slice_in(record_bytes.as_slice(), alloc);
+    if let Some((cache, key)) = pending {
+        cache.put(&key, out.as_slice());
+    }
+    Ok((out, tier))
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+    use crate::cache::{FnCacheKey, FnCacheStats, decode_cache_entry, encode_cache_entry};
+    use blaze_build::compiled_world::{AirRow, CheckedBodyRow, CompiledWorldBuilder, OutlineRow};
+    use blaze_lir::builder::{Param, Variadic};
+    use blaze_lir::func::Conv;
+    use blaze_lir::{BlockKind, Builder, Flags, Full, Ty};
+    use blaze_own::{SpinMutex, SpinMutexOpts, Yield};
+
+    struct Spin;
+
+    impl Yield for Spin {
+        fn yield_now(&self) {
+            core::hint::spin_loop();
+        }
+    }
+
+    struct Entry {
+        frame: [u8; 4096],
+        len: usize,
+        stats: FnCacheStats,
+        hit_address: usize,
+    }
+
+    struct MemoryCache(SpinMutex<Entry, Spin>);
+
+    impl FnCodeCache for MemoryCache {
+        fn get<'a>(&self, key: &FnCacheKey, alloc: Alloc<'a>) -> Option<Buffer<'a, u8>> {
+            let mut entry = self.0.try_lock().unwrap();
+            let hit = decode_cache_entry(key, &entry.frame[..entry.len], alloc);
+            if let Some(bytes) = &hit {
+                entry.hit_address = bytes.as_ptr().addr();
+                entry.stats.hits += 1;
+            } else {
+                entry.stats.misses += 1;
+            }
+            hit
+        }
+
+        fn put(&self, key: &FnCacheKey, bytes: &[u8]) {
+            let arena = HeapArena::new();
+            let frame = encode_cache_entry(key, bytes, arena.alloc());
+            let mut entry = self.0.try_lock().unwrap();
+            entry.frame[..frame.len()].copy_from_slice(frame.as_slice());
+            entry.len = frame.len();
+            entry.stats.stores += 1;
+        }
+
+        fn stats(&self) -> FnCacheStats {
+            self.0.try_lock().unwrap().stats
+        }
+    }
+
+    // Rebuild the same world on every invocation. Only the literal can change.
+    fn emit<'a>(literal: u128, cache: Option<&dyn FnCodeCache>, out: Alloc<'a>) -> Buffer<'a, u8> {
+        let arena = HeapArena::new();
+        let alloc = arena.alloc();
+        let mut world = CompiledWorldBuilder::new_in(alloc);
+        world.push_outline(OutlineRow {
+            item_key: 1, parent_item: u32::MAX, ..OutlineRow::default()
+        }).unwrap();
+        world.push_checked_body(CheckedBodyRow::default(), &[], &[], &[], &[], &[]).unwrap();
+        world.push_air(AirRow::default(), &[], &[]).unwrap();
+        let view = world.view().unwrap();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I64)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let external = b.reference(RefKind::Func, 0);
+        let value = b.call(Flags::NONE, external, sig, &[]);
+        let offset = b.iconst(Ty::I64, literal);
+        let result = b.binary(Op::Add, Flags::NONE, value, offset);
+        b.ret(&[result]);
+        let symbol = Symbol([1; 32]);
+        let mut functions = Buffer::new_in(alloc);
+        functions.push(CompiledFn {
+            symbol, display_name: "caller", export_c_name: None, func: b.finish_verified().unwrap(),
+            traps: &[], statics: &[], thread_locals: &[], vtables: &[], foreign: &[(0, "external")],
+        });
+        let program = EmitData {
+            entry_symbol: symbol, entry_kind: EntryKind::CMain, functions,
+            statics: Buffer::new_in(alloc), files: Buffer::new_in(alloc),
+            static_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+            vtable_symbols: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
+        };
+        let mut items = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
+        assert!(items.insert(symbol, Definition::Function(WorldFnId(0))).is_none());
+        let mut runtime = BootstrapDeclares {
+            shapes: ShapeDeduper::new_in(alloc),
+            view: &view, program: &program, files: Buffer::new_in(alloc), items,
+            descriptor: Symbol([2; 32]), getter: Symbol([3; 32]),
+        };
+        let target = TargetSpec::LinuxArm64;
+        with alloc = alloc { runtime.plan_shapes(target).unwrap(); }
+        let (bytes, tier) = emit_one(&runtime, 0, target, arena.bump(), out, cache).unwrap();
+        assert_eq!(tier, Tier::Optimized);
+        bytes
+    }
+
+    #[test]
+    fn warm_emit_returns_the_cached_record_and_literal_edits_miss() {
+        let arena = HeapArena::new();
+        let alloc = arena.alloc();
+        let cache = MemoryCache(SpinMutex::new(SpinMutexOpts {
+            name: "bootstrap.test.cache", yielder: Spin, rounds: 0,
+            value: Entry { frame: [0; 4096], len: 0, stats: FnCacheStats::default(), hit_address: 0 },
+        }));
+        let cold = emit(2, Some(&cache), alloc);
+        assert_eq!(cache.stats(), FnCacheStats { hits: 0, misses: 1, stores: 1, corrupt: 0 });
+        let warm = emit(2, Some(&cache), alloc);
+        assert_eq!(cache.stats(), FnCacheStats { hits: 1, misses: 1, stores: 1, corrupt: 0 });
+        // A fresh encoding would have a different allocation in this live arena.
+        assert_eq!(warm.as_ptr().addr(), cache.0.try_lock().unwrap().hit_address);
+        assert_eq!(warm.as_slice(), cold.as_slice());
+        assert_eq!(warm.as_slice(), emit(2, None, alloc).as_slice());
+        assert_eq!(&warm[..8], b"bzcode10");
+        let a = read(cold.as_slice()).unwrap();
+        let b = read(warm.as_slice()).unwrap();
+        assert_eq!(a.code(), b.code());
+        assert!(a.relocs() > 0);
+        assert_eq!(a.relocs(), b.relocs());
+        for i in 0..a.relocs() {
+            assert_eq!(a.reloc(i), b.reloc(i));
+        }
+        assert_eq!(a.unwind_frame(), b.unwind_frame());
+        assert_eq!(a.unwind_rows(), b.unwind_rows());
+        for i in 0..a.unwind_rows() {
+            assert_eq!(a.unwind_row(i), b.unwind_row(i));
+        }
+        let edited = emit(3, Some(&cache), alloc);
+        assert_ne!(a.code(), read(edited.as_slice()).unwrap().code());
+        assert_eq!(cache.stats(), FnCacheStats { hits: 1, misses: 2, stores: 2, corrupt: 0 });
+    }
+
+    #[test]
+    fn rejects_torn_corrupt_and_misdirected_frames() {
+        let arena = HeapArena::new();
+        let alloc = arena.alloc();
+        let record = emit(2, None, alloc);
+        let key = FnCacheKey([7; 32]);
+        let mut frame = encode_cache_entry(&key, record.as_slice(), alloc);
+        assert_eq!(decode_cache_entry(&key, &frame, alloc).unwrap().as_slice(), record.as_slice());
+        assert!(decode_cache_entry(&FnCacheKey([8; 32]), &frame, alloc).is_none());
+        for end in 0..frame.len() {
+            assert!(decode_cache_entry(&key, &frame[..end], alloc).is_none());
+        }
+        for i in [0, 8, 40, 44, 60, frame.len() - 1] {
+            frame[i] ^= 1;
+            assert!(decode_cache_entry(&key, &frame, alloc).is_none());
+            frame[i] ^= 1;
+        }
+        let invalid = encode_cache_entry(&key, b"invalid record", alloc);
+        assert!(decode_cache_entry(&key, &invalid, alloc).is_none());
+    }
 }
 
 /// Emits every compiled LIR function to a sealed `bzcode10` record, links a standalone native
@@ -1103,6 +1283,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     jobs: usize,
     run: fn(&mut [EmitWorker<'_, 'a>]),
     runner: &R,
+    cache: Option<&dyn FnCodeCache>,
 ) -> Result<LinkedBinary<'a>, BootstrapError<'a>> {
     let has_tls = program.statics.iter().any(|st| st.space == Space::Tls);
     let fn_count = program.functions.len() + if has_tls { 2 } else { 0 };
@@ -1187,6 +1368,7 @@ pub fn emit_and_link<'a, R: ExportRunner>(
             let count = 1 + (end - 1 - start) / stride;
             workers.push(EmitWorker {
                 runtime: &runtime,
+                cache,
                 target,
                 heap,
                 start,
@@ -1220,6 +1402,16 @@ pub fn emit_and_link<'a, R: ExportRunner>(
                 program.functions.len(), encoded_records.len(),
             ), alloc);
             progress(line.as_str())?;
+        }
+    }
+
+    if trace {
+        if let Some(cache) = cache {
+            let counts = cache.stats();
+            progress(fmt_msg(format_args!(
+                "blaze-bootstrap: fn_cache hits={} misses={} stores={} corrupt={}\n",
+                counts.hits, counts.misses, counts.stores, counts.corrupt,
+            ), alloc).as_str())?;
         }
     }
 
