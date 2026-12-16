@@ -1,8 +1,8 @@
 {
   "crate": "blaze-unit-graph",
   "status": "clean",
-  "wave": 4,
-  "last_pr": 3975,
+  "wave": 5,
+  "last_pr": 4010,
   "fixed": [
     {
       "pr": 3890,
@@ -59,19 +59,31 @@
         "crates/blaze-unit-graph/src/sources.rs",
         "crates/blaze-unit-graph/src/tests.rs"
       ]
+    },
+    {
+      "pr": 4010,
+      "lane": "H142",
+      "severity": "P1",
+      "summary": "Migrate cfg_matrix to arena-backed cfg::parse_cfg for escaped string literals, enforce deny(unsafe_code) with Miri safety proof, and close remaining Stage-0 finite-enum wildcards",
+      "mechanism": "Switched cfg_matrix.rs from cfg::parse to blaze_cond::cfg::parse_cfg with guarded O(N log N) owned-atom universe sorting/deduplication, 32 KiB stack parse arena, and CfgSlice::satisfies parity fallback; enforced #![deny(unsafe_code)] with scoped #[expect(unsafe_code)] and strengthened Miri/ZST safety proof on Scratch::into_vec; eliminated remaining finite-enum wildcards in record.rs.",
+      "files": [
+        "crates/blaze-unit-graph/src/cfg_matrix.rs",
+        "crates/blaze-unit-graph/src/lib.rs",
+        "crates/blaze-unit-graph/src/record.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Clean sans-IO Cargo feature/cfg/unit graph resolver over blaze-manifest and blaze-own; clean after H17 (#3890), H57 (#3911), H80 (#3940), and H107 (#3975)."
+    "notes": "Clean sans-IO Cargo feature/cfg/unit graph resolver over blaze-manifest and blaze-own; clean after H17 (#3890), H57 (#3911), H80 (#3940), H107 (#3975), and H142 (#4010)."
   },
   "conclusions": [
     "Normal/build dependency cycles are rejected iteratively while preserving valid dev-dep cycles, and Resolver 2/3 isolates dev features from host/proc-macro units (#3890).",
     "Lock disambiguation over large same-name candidate groups uses sorted (name, version)/(name, source) and parent-local semver/source indexes with cached decisions and preserved deterministic tie-breaking (#3911).",
     "Workspace default-features fixture semantics and singleton version-requirement checks are preserved and covered by regression tests (#3801, #3890, #3911).",
     "Cross-crate tuple audit with blaze-manifest and blaze-audit (#3940, #3975) hardened Git reference/checkout isolation, 40/64-hex Git OID & file: URL canonicalization, panic-free SHA-256 store refusal, skipped-source record isolation, omitted-requirement prerelease exclusion, scriptless build-dep isolation, Resolver-1 host build-script deduplication, and v4 resolution digest domain separation.",
-    "Zero open P0/P1 issues remain after Wave-4 Git OID parity and adversarial diff review (#3975)."
+    "cfg_matrix now uses arena-backed blaze_cond::cfg::parse_cfg for escaped string literals with O(N log N) owned-atom sorting and CfgSlice::satisfies parity, crate-wide #![deny(unsafe_code)] guards the sole audited Scratch::into_vec conversion, and Stage-0 finite-enum wildcards in record.rs are eliminated (#4010)."
   ]
 }
