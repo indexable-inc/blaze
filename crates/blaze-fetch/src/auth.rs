@@ -987,7 +987,7 @@ fn collect_providers(
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 // Cargo allows comma- or whitespace-separated list in env (or single provider).
-                for entry in trimmed.rsplit(',').map(str::trim).filter(|s| !s.is_empty()) {
+                for entry in trimmed.rsplit(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
                     out.reserve(1);
                     out.push(parse_provider_str("environment", "global-credential-providers", entry)?);
                 }

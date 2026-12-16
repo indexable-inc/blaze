@@ -90,14 +90,14 @@ pub(super) fn entered_existing(checked: &engine_check::Checked, stage: Stage) ->
 
 /// The printed finding lines (`error[..]`, `warning[..]`: each holds its file, line and column).
 pub(super) fn findings(lines: &[std::string::String]) -> impl Iterator<Item = &str> {
-    lines.iter().map(std::string::String::as_str).filter(|line| line.contains("error[") || line.contains("warning["))
+    lines.iter().map(|line| line.as_str()).filter(|line| line.contains("error[") || line.contains("warning["))
 }
 
 /// The printed answer lines: [`findings`] and each body's `note:` line. A body's note is compared
 /// as printed, never by `Checked::bodies`, which holds only the notes of the bodies checked IN
 /// THAT request (a certificate's is empty while it prints every standing note: run 213126-RX5).
 fn answer_lines(lines: &[std::string::String]) -> impl Iterator<Item = &str> {
-    lines.iter().map(std::string::String::as_str).filter(|line| line.contains("error[") || line.contains("warning[") || line.starts_with("note:"))
+    lines.iter().map(|line| line.as_str()).filter(|line| line.contains("error[") || line.contains("warning[") || line.starts_with("note:"))
 }
 
 /// How many times `line` is among `lines`' [`answer_lines`].

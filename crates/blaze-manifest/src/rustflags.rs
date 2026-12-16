@@ -286,7 +286,7 @@ fn pick<'a>(config: &RustflagsConfig<'_>, env: RustflagsEnv<'_>, triple: &str, t
         return Ok((FlagsFrom::EncodedEnv, out));
     }
     if let Some(plain) = env.plain {
-        out.extend(plain.split(' ').map(str::trim).filter(|flag| !flag.is_empty()).map(|flag| String::from_str_in(flag, alloc)));
+        out.extend(plain.split(' ').map(|flag| flag.trim()).filter(|flag| !flag.is_empty()).map(|flag| String::from_str_in(flag, alloc)));
         return Ok((FlagsFrom::Env, out));
     }
     // cargo's `rustflags_from_target`: the triple's table first, then each matching `cfg(..)`

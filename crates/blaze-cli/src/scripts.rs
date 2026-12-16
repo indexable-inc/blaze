@@ -1636,6 +1636,8 @@ fn open_native_run(
     shared: blaze_own::SharedAlloc<'static>,
     require_clang_shelf: bool,
 ) -> Result<Arc<SharedNativeRun>, ProbeSetupError> {
+    use blaze_text::PutDisplay as _;
+
     let Some(home_root) = env.home_root() else {
         return Err(ProbeSetupError::from_str(
             ProbeErrorKind::NativeRunOpen,
@@ -1694,8 +1696,9 @@ fn open_native_run(
     let owned = match target_sysroot_kind(host, env.target.as_str()) {
         Ok(TargetSysrootKind::Host(blaze_build_script::toolchain::Sysroot::MacosSdk)) => match sdk {
             Err(refused) => {
-                let text = blaze_text::text_in(&scratch, |out| blaze_text::PutDisplay::put_display(out, &refused));
-                return Err(ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, text.as_str(), shared));
+                let mut msg = blaze_own::String::new_in(shared);
+                msg.put_display(&refused);
+                return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
             }
             Ok(sdk) => {
                 let built = if require_clang_shelf {
@@ -1771,8 +1774,7 @@ fn open_native_run(
                     Ok(ensured) => Some(ensured),
                     Err(error) => {
                         let mut msg = blaze_own::String::from_str_in("the native runner's setting (D112): ", shared);
-                        let err_s = blaze_text::text_in(&scratch, |out| blaze_text::PutDisplay::put_display(out, &error));
-                        msg.push_str(err_s.as_str());
+                        msg.put_display(&error);
                         return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
                     }
                 }
@@ -1798,8 +1800,7 @@ fn open_native_run(
                     None,
                 ) {
                     let mut msg = blaze_own::String::from_str_in("the native runner's pinned sysroot: ", shared);
-                    let err_s = blaze_text::text_in(&scratch, |out| blaze_text::PutDisplay::put_display(out, &error));
-                    msg.push_str(err_s.as_str());
+                    msg.put_display(&error);
                     return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
                 }
             }
@@ -1811,8 +1812,9 @@ fn open_native_run(
             ) {
                 Ok(found) => found,
                 Err(error) => {
-                    let msg = blaze_text::text_in(&scratch, |out| blaze_text::PutDisplay::put_display(out, &error));
-                    return Err(ProbeSetupError::from_str(ProbeErrorKind::NativeRunOpen, msg.as_str(), shared));
+                    let mut msg = blaze_own::String::new_in(shared);
+                    msg.put_display(&error);
+                    return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
                 }
             };
             let verified = match blaze_build_script::toolchain::verify_pinned_sysroot(
@@ -1847,8 +1849,7 @@ fn open_native_run(
                 Ok(owned) => owned,
                 Err(error) => {
                     let mut msg = blaze_own::String::from_str_in("the native runner's setting (D112): ", shared);
-                    let err_s = blaze_text::text_in(&scratch, |out| blaze_text::PutDisplay::put_display(out, &error));
-                    msg.push_str(err_s.as_str());
+                    msg.put_display(&error);
                     return Err(ProbeSetupError::new(ProbeErrorKind::NativeRunOpen, msg));
                 }
             }
@@ -2762,13 +2763,12 @@ fn run(cx: &Cx, job: &ScriptJob<'_>, scratch: &Frame, checkout: &mut crate::engi
         }
     };
     if let Some(Err(why)) = shared.linux_sysroot.map(|linux| linux.verify_unchanged(crate::graph::TRIPLE, alloc)) {
-        let text = blaze_text::text_in(scratch, |out| {
-            use blaze_text::{PutDisplay as _, Writes as _};
-            out.str("the build script of ")
-                .str(&package)
-                .str(" cannot commit outputs: ")
-                .put_display(&why)
-        });
+        use blaze_text::{PutDisplay as _, Writes as _};
+        let mut text = blaze_own::String::new_in(scratch);
+        text.str("the build script of ")
+            .str(&package)
+            .str(" cannot commit outputs: ")
+            .put_display(&why);
         return failed_text(
             "the Linux host sysroot changed during build-script execution",
             text.as_str(),

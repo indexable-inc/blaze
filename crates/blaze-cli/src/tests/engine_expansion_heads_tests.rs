@@ -115,7 +115,7 @@ fn request(io: &Io, workers: u32, fresh: bool, units: HeadUnits) -> Answer {
 
 /// The printed answer: each finding line and each body's note, in order.
 fn answer_lines(answer: &Answer) -> std::vec::Vec<&str> {
-    answer.lines.iter().map(std::string::String::as_str).filter(|line| line.contains("error[") || line.contains("warning[") || line.starts_with("note:")).collect()
+    answer.lines.iter().map(|line| line.as_str()).filter(|line| line.contains("error[") || line.contains("warning[") || line.starts_with("note:")).collect()
 }
 
 /// Whether two answers say the same: their findings and notes, and their status.

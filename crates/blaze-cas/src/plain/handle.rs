@@ -403,7 +403,7 @@ impl<D: Driver, S: Allocator + Clone> PlainStore<D, S> {
         }
         let mut batches: Vec<&Batch> = Vec::new_in(Global);
         for (_, held) in &taken {
-            batches.extend(held.iter().map(Held::batch).filter(|it| !it.is_empty()));
+            batches.extend(held.iter().map(|it| it.batch()).filter(|it| !it.is_empty()));
         }
         let outcome = writer.commit_with(&batches);
         drop(batches);

@@ -320,7 +320,7 @@ fn line_with(words: &[u8], needle: &str) -> Option<String> {
 
 /// The first line of `words` with anything on it.
 fn first_line(words: &[u8]) -> Option<String> {
-    String::from_utf8_lossy(words).lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_owned)
+    String::from_utf8_lossy(words).lines().map(|line| line.trim()).find(|line| !line.is_empty()).map(str::to_owned)
 }
 
 /// Whether `words` holds `needle`.
@@ -399,7 +399,7 @@ fn judge_check(ended: Ended) -> Verdict {
 fn must_pass(cli: &Path) -> Vec<String> {
     let path = cli.join("tests/command_rungs.must-pass");
     let text = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
-    text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')).map(str::to_owned).collect()
+    text.lines().map(|line| line.trim()).filter(|line| !line.is_empty() && !line.starts_with('#')).map(str::to_owned).collect()
 }
 
 /// Every program, in order: the owner's hello world, then front2's rungs sorted by name.

@@ -935,13 +935,20 @@ pub(crate) fn warm_toolchain(
                 return Err(error);
             }
         };
-        let opened = reused.ok_or(CliError::Text { what: "warm-toolchain check did not return its committed store" })?;
+        let Some(opened) = reused else {
+            return Err(CliError::Text { what: "warm-toolchain check did not return its committed store" });
+        };
         let verified = if checked.status == Status::OK {
             crate::sysroot_stream::verify_warm_toolchain(&opened.lent, toolchain, target, heap)
         } else {
             Ok(())
         };
-        crate::store::after_answer_printed(cx, opened.lent, &opened.home, false, phases.clock(), err)?;
+        if let Err(cleanup) = crate::store::after_answer_printed(cx, opened.lent, &opened.home, false, phases.clock(), err) {
+            if let Err(error) = verified {
+                bstd::error::ignored(error, Ignore::AfterFailure);
+            }
+            return Err(cleanup);
+        }
         verified?;
         crate::check_cancelled()?;
         let tc_hex = toolchain.hex();

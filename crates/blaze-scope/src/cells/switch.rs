@@ -279,14 +279,21 @@ pub(crate) fn solve_and_write<'a, F: ScopeFacts<Name = &'a str>, P: crate::task:
         });
         Ok(Solved { done, added_externs, final_macro_use, decide, groups, cuts, used_dep_prefixes })
     };
+    // The result owns output buffers, even when the solve uses scratch.
     let mut result = None;
     let mode = solve_scratch(&mut |solver_alloc| {
-        // The result owns output buffers, even when the solve uses scratch.
-        with alloc = out_alloc { result = Some(solve_in(solver_alloc)); }
+        if result.is_none() {
+            result = Some(solve_in(solver_alloc));
+        }
     });
     match (mode, result) {
         (crate::task::Scratch::Reset, Some(res)) => res,
-        _ => solve_in(out_alloc),
+        (_, None | Some(Err(_))) => solve_in(out_alloc),
+        (_, Some(Ok(Solved { final_macro_use: None, .. }))) => solve_in(out_alloc),
+        (_, Some(Ok(Solved { final_macro_use: Some(macro_use), .. }))) => {
+            macro_use.drop_with_each(out_alloc, out_alloc);
+            solve_in(out_alloc)
+        }
     }
 }
 

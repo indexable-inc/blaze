@@ -929,7 +929,7 @@ impl<'n, S: PositionSource<'n>> LazyProgram<'n, S> {
         let (enclosing_key, head_words, row) = match (head, self.store.locals.row_of_gap(&gap)) {
             (Some(h), _) => {
                 // The head as written: its first line that is no attribute or comment, to its `{`.
-                let first = h.text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//")).unwrap_or("");
+                let first = h.text.lines().map(|line| line.trim()).find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("//")).unwrap_or("");
                 (h.enclosing, Some(first.split('{').next().unwrap_or("").trim()), None)
             }
             (None, Some((body, row))) => (body, None, Some(row)),

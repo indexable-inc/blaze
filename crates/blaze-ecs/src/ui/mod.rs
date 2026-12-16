@@ -1800,14 +1800,14 @@ impl<'a> ExplorerApp<'a> {
     fn entity_map_by_slot(&self, slot: u32) -> Option<&Map<Alloc<'a>>> {
         self.snapshot_list("entities")?
             .iter()
-            .filter_map(Value::as_map)
+            .filter_map(|value| value.as_map())
             .find(|m| map_u32(m, "slot") == Some(slot))
     }
 
     fn component_by_name(&self, name: &str) -> Option<&Map<Alloc<'a>>> {
         self.snapshot_list("components")?
             .iter()
-            .filter_map(Value::as_map)
+            .filter_map(|value| value.as_map())
             .find(|m| map_str(m, "name") == Some(name))
     }
 

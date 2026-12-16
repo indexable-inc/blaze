@@ -958,16 +958,14 @@ fn open_dep_linux_native_run(
     require_clang_shelf: bool,
 ) -> Result<OwnArc<DepLinuxNativeRun, SharedAlloc<'static>>, DepLinuxNativeRunError> {
     fn setup_error(
-        scratch: &Frame,
         shared: SharedAlloc<'static>,
         prefix: &str,
-        error: &impl core::fmt::Display,
+        error: &dyn core::fmt::Display,
     ) -> DepLinuxNativeRunError {
-        let msg = blaze_text::text_in(scratch, |out| {
-            use blaze_text::{PutDisplay as _, Writes as _};
-            out.str(prefix).put_display(error)
-        });
-        DepLinuxNativeRunError(blaze_own::String::from_str_in(msg.as_str(), shared))
+        use blaze_text::PutDisplay as _;
+        let mut msg = blaze_own::String::from_str_in(prefix, shared);
+        msg.put_display(error);
+        DepLinuxNativeRunError(msg)
     }
 
     const SETTING: &str = "the native runner's setting (D112): ";
@@ -985,7 +983,7 @@ fn open_dep_linux_native_run(
     let scratch_alloc = scratch_erased.handle();
 
     let shim_dir = host_env.exe_dir.map_err(|why| {
-        setup_error(&scratch, shared, "the native runner's fact shim (D112, N7): ", &why)
+        setup_error(shared, "the native runner's fact shim (D112, N7): ", &why)
     })?;
     let shelf_root_path = store.join("toolchain/clang");
     let Some(shelf_root_str) = shelf_root_path.to_str() else {
@@ -1024,7 +1022,7 @@ fn open_dep_linux_native_run(
             heap,
             None,
         )
-        .map_err(|error| setup_error(&scratch, shared, SETTING, &error))?;
+        .map_err(|error| setup_error(shared, SETTING, &error))?;
         blaze_proc_macro::native_setting::native_setting_from_resolved_linux(
             ensured.shelf_dir(),
             resolved.as_setting(),
@@ -1040,7 +1038,7 @@ fn open_dep_linux_native_run(
             scratch_alloc,
         )
     }
-    .map_err(|error| setup_error(&scratch, shared, SETTING, &error))?;
+    .map_err(|error| setup_error(shared, SETTING, &error))?;
 
     let mut shim_path = blaze_own::String::with_capacity_in(
         shim_dir.len() + 1 + blaze_build_script::fact_shim::SHIM_NAME.len(),
@@ -1058,7 +1056,7 @@ fn open_dep_linux_native_run(
             fs_root,
         },
     )
-    .map_err(|error| setup_error(&scratch, shared, "", &error))?;
+    .map_err(|error| setup_error(shared, "", &error))?;
 
     let s = run.setting();
     Ok(OwnArc::new_in(
@@ -4917,9 +4915,10 @@ fn compile_unit_in<'a, 'tc: 'a>(
                 let helper_list: std::vec::Vec<std::string::String> = entry
                     .helpers
                     .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
+                    .filter_map(|helper| {
+                        let helper = helper.trim();
+                        if helper.is_empty() { None } else { Some(helper.to_owned()) }
+                    })
                     .collect();
                 exported_macros.push(Exported {
                     index: u32::try_from(idx).map_err(|_| static_compile_err("proc-macro export index exceeds u32"))?,
