@@ -201,18 +201,11 @@ impl InProcessBridge {
         }
     }
 
-    /// Returns whether the lock-free [`ShmPromoteRing`] currently has unpopped promotion requests.
-    #[inline]
-    fn has_pending_promote_reqs(&self) -> bool {
-        let stats = self.promote_ring.stats();
-        stats.req_enqueued_total > stats.req_popped_total
-    }
-
     /// Returns whether the guest side has unread bytes, queued [`ShmPromoteRing`] requests, or has
     /// closed (so a caller should call [`Self::recv_into`] without blocking).
     #[must_use]
     pub fn has_parent_readable(&self) -> bool {
-        if self.has_pending_promote_reqs() {
+        if self.promote_ring.has_ready_request() {
             return true;
         }
         match self.parent_inbox.lock() {
@@ -298,7 +291,7 @@ impl InProcessBridge {
         // Re-check `ShmPromoteRing` under `parent_inbox` BEFORE sleeping: `notify_parent_promote`
         // acquires and releases `parent_inbox` AFTER `try_enqueue_nonblocking`, preventing any
         // lost wakeup between the initial drain and entering `wait_timeout`.
-        if self.has_pending_promote_reqs() {
+        if self.promote_ring.has_ready_request() {
             drop(inbox);
             let extra = self.drain_promote_reqs_into(into);
             if extra > 0 {
@@ -345,15 +338,15 @@ impl InProcessBridge {
         let Ok(inbox) = self.parent_inbox.lock() else {
             return true;
         };
-        // Re-check `has_pending_promote_reqs()` under `parent_inbox` so a `notify_parent_promote`
+        // Re-check the head cell under `parent_inbox` so a `notify_parent_promote`
         // racing with lock acquisition can never be missed.
-        if !inbox.bytes.is_empty() || inbox.guest_closed || self.has_pending_promote_reqs() {
+        if !inbox.bytes.is_empty() || inbox.guest_closed || self.promote_ring.has_ready_request() {
             return true;
         }
         let wait_res = self.parent_wake.wait_timeout(inbox, timeout);
         match wait_res {
             Ok((inbox, _)) => {
-                !inbox.bytes.is_empty() || inbox.guest_closed || self.has_pending_promote_reqs()
+                !inbox.bytes.is_empty() || inbox.guest_closed || self.promote_ring.has_ready_request()
             }
             Err(_) => true,
         }
@@ -827,20 +820,15 @@ fn control_in_process<S: RecordSource + RecordFiles, B: Bind>(
                 Act::HotPatch => mode.apply_hot_patch(source, &mut memory, Plant::None),
                 Act::UpdateBlob => mode.apply_update_blob(&mut memory),
                 Act::Wake { thread, slot } => {
-                    match waiting.take(slot, thread) {
-                        Some(row) => {
-                            shared.waiters.answer(row, Answer::Bound);
-                        }
-                        None => {
-                            let mut msg = String::new();
-                            drop(write!(
-                                &mut msg,
-                                "in-process run mode woke thread {} in slot {}, which waits there no more",
-                                thread.0, slot.0
-                            ));
-                            fail_in_process_control(bridge, &shared, &mut waiting, &mut ready, msg);
-                            return;
-                        }
+                    if !waiting.wake(slot, thread, |row| shared.waiters.answer(row, Answer::Bound)) {
+                        let mut msg = String::new();
+                        drop(write!(
+                            &mut msg,
+                            "in-process run mode woke thread {} in slot {}, which waits there no more",
+                            thread.0, slot.0
+                        ));
+                        fail_in_process_control(bridge, &shared, &mut waiting, &mut ready, msg);
+                        return;
                     }
                     Ok(())
                 }

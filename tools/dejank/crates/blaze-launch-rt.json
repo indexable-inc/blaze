@@ -1,8 +1,8 @@
 {
   "crate": "blaze-launch-rt",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3921,
+  "wave": 4,
+  "last_pr": 3956,
   "fixed": [
     {
       "pr": 3867,
@@ -89,6 +89,26 @@
         "crates/blaze-launch-rt/src/viewer/watch.rs",
         "crates/blaze-launch-rt/src/zygote.rs"
       ]
+    },
+    {
+      "pr": 3956,
+      "lane": "H90",
+      "severity": "P0",
+      "summary": "Harden cross-crate JIT runtime seams with blaze-run and blaze-tier (SHM rollover/claims, FirstCall wake, stale promotions, ISA/OSR/overlay/record/outside-symbol/unwind validation, observe & zygote safety)",
+      "mechanism": "Used Acquire-loaded head-cell publication sequence for SHM ring rollover readiness in shm_jit_ring.rs/run_mode/in_process.rs and serialized retry claims via pending bit + slot-word recheck in tier0_dispatch.rs; drained all matching FirstCall wait rows on wake and rejected stale/delayed promotion replies affecting hot-patched bodies or retreated inliners in run_mode.rs; enforced executing ISA checks before native reservation, validated host platform and non-empty executable records in overlay.rs, enforced record-pool alignment and instruction completeness in records.rs, and validated OSR register availability and frame bounds before context mutation in poll.rs; enforced CodeSymbol::of_name(name) == symbol at Binder::outside and bzex.rs and validated BZEX CIE/FDE framing, slot ownership, backlinks, and terminators; added thread-local observe recursion guards and fail-closed write/entropy classification in observe.rs; retired expired-grace descriptors and enforced exclusive owner-thread child callback access in zygote.rs.",
+      "files": [
+        "crates/blaze-launch-rt/src/bzex.rs",
+        "crates/blaze-launch-rt/src/observe.rs",
+        "crates/blaze-launch-rt/src/overlay.rs",
+        "crates/blaze-launch-rt/src/poll.rs",
+        "crates/blaze-launch-rt/src/records.rs",
+        "crates/blaze-launch-rt/src/run_mode.rs",
+        "crates/blaze-launch-rt/src/run_mode/in_process.rs",
+        "crates/blaze-launch-rt/src/run_mode/tests.rs",
+        "crates/blaze-launch-rt/src/shm_jit_ring.rs",
+        "crates/blaze-launch-rt/src/tier0_dispatch.rs",
+        "crates/blaze-launch-rt/src/zygote.rs"
+      ]
     }
   ],
   "open": [
@@ -109,6 +129,7 @@
   "conclusions": [
     "Exec layout overflow, gate retirement race, Linux AArch64 FP OSR, and SHM ring extent checks are fixed (#3867).",
     "Hot-patch sig_hash + atomic batching, disarm_poll_page, stat_fd mmap bounds, and Dekker Linux timer shutdown are fixed (#3880).",
-    "Full 86/86 file audit complete with icache/unwind publication order, AArch64 LDAR, telemetry ring lifetime/CAS safety, OSR/signal/sampling hardening, and O(N^2) removal (#3921)."
+    "Full 86/86 file audit complete with icache/unwind publication order, AArch64 LDAR, telemetry ring lifetime/CAS safety, OSR/signal/sampling hardening, and O(N^2) removal (#3921).",
+    "Cross-crate JIT seam audit with blaze-run and blaze-tier complete: SHM ring layout/masking/Acquire-Release pairing verified and rollover/retry-claim races fixed; FirstCall wake draining, stale promotion rejection, executing-ISA/overlay/record-pool/OSR-home/outside-symbol/BZEX-unwind validation, and observe/zygote callback safety enforced (#3956)."
   ]
 }

@@ -11,7 +11,7 @@
 use std::collections::BTreeSet;
 use std::format;
 
-use blaze_own::{BrandedAlloc, LinearGuard, with_brand};
+use blaze_own::{BrandedAlloc, LinearGuard};
 
 use crate::guarded::GuardedVec;
 use blaze_sim::{Broke, Config, Tape, check, control};
@@ -35,19 +35,18 @@ fn fast(slot: SlotId) -> CodeRef {
 }
 
 fn promoted(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    with_brand(|brand| {
-        let scratch = blaze_own::testing::heap().alloc();
-        let alloc = BrandedAlloc::new(scratch, brand);
+    let scratch = blaze_own::testing::heap().alloc();
+    BrandedAlloc::scope(scratch, |alloc| {
         let mut promote = with alloc = scratch { Promote::new(SLOTS, HeatConfig { bound: BOUND }, HOT).map_err(harness)? };
         promote.plant = plant;
         let mut slots = LinearGuard::new(
-            Slots::new(SLOTS, 64, &alloc).map_err(harness)?,
-            |s| s.free(&alloc),
+            Slots::new(SLOTS, 64, alloc).map_err(harness)?,
+            |s| s.free(alloc),
         );
         let mut writes: GuardedVec<'_, Write> = GuardedVec::new_in(scratch);
         // Every slot runs fast code first, its slot word naming the fast body.
         for at in 0..SLOTS {
-            slots.publish(SlotId(at), Tier::Fast, fast(SlotId(at)), &alloc, &mut writes).map_err(harness)?;
+            slots.publish(SlotId(at), Tier::Fast, fast(SlotId(at)), alloc, &mut writes).map_err(harness)?;
         }
         writes.clear();
         let mut hot: GuardedVec<'_, SlotId> = GuardedVec::new_in(scratch);
@@ -112,7 +111,7 @@ fn promoted(tape: &Tape, plant: Plant) -> Result<(), Broke> {
                             })?;
                         }
                         spans.push((placement.at, end));
-                        slots.publish(slot, Tier::Optimized, placement.code, &alloc, &mut writes).map_err(harness)?;
+                        slots.publish(slot, Tier::Optimized, placement.code, alloc, &mut writes).map_err(harness)?;
                         let stores: Vec<Write> =
                             writes.drain(..).filter(|write| matches!(write, Write::Slot { .. })).collect();
                         let one = match stores[..] {

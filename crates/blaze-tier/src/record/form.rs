@@ -2138,6 +2138,48 @@ mod arch_reloc_tests {
     }
 
     #[test]
+    fn padless_frames_require_a_prologue_at_seal_and_whole_instructions_at_launch() {
+        use super::{Frame, UnwindError};
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            for (x64, len) in [(false, 4), (true, 3)] {
+                let mut e = Emitted::new_in(alloc);
+                e.is_x86_64 = x64;
+                e.code.resize(len, 0);
+                e.unwind_frame = Some(Frame::PLAIN);
+                assert!(matches!(seal(e).err(), Some(FormError::Unwind(UnwindError::CodeShape { .. }))));
+            }
+            let mut e = Emitted::new_in(alloc);
+            e.is_x86_64 = false;
+            e.code.resize(9, 0);
+            e.unwind_frame = Some(Frame::PLAIN);
+            let bytes = encoded(&seal(e).unwrap(), alloc);
+            assert!(matches!(
+                read(bytes.as_slice()).unwrap().unwind(),
+                Err(UnwindError::CodeShape { code: 9, prologue: 8 })
+            ));
+        }
+    }
+
+    #[test]
+    fn win64_saves_round_trip_but_cannot_be_unwound_as_sysv() {
+        use super::{Frame, UnwindError};
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let mut e = Emitted::new_in(alloc);
+            e.is_x86_64 = true;
+            e.frame = 16;
+            e.code.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0x57, 0x56, 0x5e, 0x5f, 0x5d, 0xc3]);
+            let frame = Frame { x_pairs: 0, d_pairs: 3 };
+            e.unwind_frame = Some(frame);
+            let bytes = encoded(&seal(e).unwrap(), alloc);
+            let view = read(bytes.as_slice()).unwrap();
+            assert_eq!(view.unwind_frame(), Some(frame));
+            assert!(matches!(view.unwind(), Err(UnwindError::FrameBits { .. })));
+        }
+    }
+
+    #[test]
     fn both_landing_tables_require_whole_instructions_and_disjoint_ranges() {
         use super::{Action, Frame, Row, UnwindError};
         let alloc = blaze_own::testing::heap().alloc();
@@ -2494,6 +2536,14 @@ fn check_unwind(r: &impl Rows, code: u32, is_x64: bool) -> Result<(), FormError>
     end = 0;
     for i in 0..rows {
         end = check_row(r.unwind_row(i), end)?;
+    }
+    // Frame::word and Frame::of_word already checked the portable bit layout.
+    // Win64 uses d_pairs for extra saves. Only RecordView::unwind knows to
+    // enforce the SysV restriction at launch, including for padless frames.
+    // Inline rodata after `ret` can leave AArch64 code.len() unaligned at seal
+    // time. RecordView::unwind checks the full instruction shape at launch.
+    if r.frame_of_unwind().is_some() && code < prologue {
+        return Err(FormError::Unwind(UnwindError::CodeShape { code, prologue }));
     }
     Ok(())
 }

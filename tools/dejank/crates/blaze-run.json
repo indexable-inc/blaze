@@ -1,8 +1,8 @@
 {
   "crate": "blaze-run",
   "status": "clean",
-  "wave": 3,
-  "last_pr": 3921,
+  "wave": 4,
+  "last_pr": 3956,
   "fixed": [
     {
       "pr": 3867,
@@ -50,6 +50,23 @@
         "crates/blaze-run/src/wire.rs",
         "crates/blaze-run/src/zygote.rs"
       ]
+    },
+    {
+      "pr": 3956,
+      "lane": "H90",
+      "severity": "P1",
+      "summary": "Migrate all 27 BrandedAlloc::new call sites across 8 files to sound generative BrandedAlloc::scope and audit cross-crate runtime seams",
+      "mechanism": "Replaced legacy BrandedAlloc::new + with_brand pairings with generative BrandedAlloc::scope across sim/{declare,heat_tier,parent,promote,registry,slots,toggle}.rs and warm_reuse.rs (preserving distinct generative brands for paired counting allocators), leaving zero BrandedAlloc::new calls across blaze-run, blaze-launch-rt, and blaze-tier; verified wire framing, FirstCall/Promote/Child/Pool/oscall protocol boundaries against blaze-launch-rt.",
+      "files": [
+        "crates/blaze-run/src/sim/declare.rs",
+        "crates/blaze-run/src/sim/heat_tier.rs",
+        "crates/blaze-run/src/sim/parent.rs",
+        "crates/blaze-run/src/sim/promote.rs",
+        "crates/blaze-run/src/sim/registry.rs",
+        "crates/blaze-run/src/sim/slots.rs",
+        "crates/blaze-run/src/sim/toggle.rs",
+        "crates/blaze-run/src/warm_reuse.rs"
+      ]
     }
   ],
   "open": [
@@ -71,6 +88,7 @@
   },
   "conclusions": [
     "JIT scheduler OSR queue leak and shutdown teardown (TierUpStatus::Closing) are hardened (#3867, #3880).",
-    "Full 50/50 file audit complete: Plan::done() is O(1) (#3891), quadratic cliffs eliminated, and framing/state-machine invariants enforced across all modules (#3921)."
+    "Full 50/50 file audit complete: Plan::done() is O(1) (#3891), quadratic cliffs eliminated, and framing/state-machine invariants enforced across all modules (#3921).",
+    "All 27 BrandedAlloc::new call sites across 8 files migrated to generative BrandedAlloc::scope (0 remaining) and cross-crate wire/protocol/FirstCall/oscall seams with blaze-launch-rt and blaze-tier verified (#3956)."
   ]
 }

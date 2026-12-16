@@ -9,7 +9,7 @@
 //!    straight into the Tier-0 interpreter (`Tier0Interpreter`).
 //! 2. **Non-blocking hotness promotion (`ShmPromoteRing`):** only when a slot reaches
 //!    `HOT_PROMOTE_THRESHOLD` (default `64`) or a loop backedge reaches `OSR_BACKEDGE_THRESHOLD`
-//!    (default `256`) does the runtime CAS `ColdTier0 -> Promoting` and push a non-blocking
+//!    (default `256`) does the runtime claim the pending bit and push a non-blocking
 //!    [`PromoteReq`] into [`ShmPromoteRing`]. Callers keep running immediately in Tier-0 with zero
 //!    stalls — even if the promotion ring is full.
 //! 3. **Persistent `~/.blaze/store` lookup + atomic `Release`/`Acquire` OSR slot swap:**
@@ -21,7 +21,7 @@
 //!    machine code.
 
 use core::fmt;
-use core::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::shm_jit_ring::{
     DonePushStatus, DrainReport, EnqueueStatus, PromoteDone, PromoteKind, PromoteReq,
@@ -37,18 +37,14 @@ pub const OSR_BACKEDGE_THRESHOLD: u32 = 256;
 /// Default upper bound on ready completions drained per foreground dispatch check (Rule 18).
 pub const DEFAULT_DRAIN_BATCH_LIMIT: usize = 64;
 
-const PHASE_COLD_TIER0: u8 = 0;
-const PHASE_PROMOTING: u8 = 1;
-const PHASE_NATIVE: u8 = 2;
-
 /// Typed per-slot runtime state in the 2040 1-process JIT runtime.
 ///
-/// Monotonic steady-state lifecycle: `ColdTier0 -> Promoting -> Native` (with non-blocking rollback
-/// `Promoting -> ColdTier0` if the promotion ring was full so a later hot stride retries).
+/// A pending claim marks `Promoting` until native publication. Failed enqueue or worker
+/// failure releases the claim and returns the slot to `ColdTier0` for a later retry.
 pub enum SlotRuntimeState {
     /// Cold function executing in-process via the Tier-0 interpreter (`0` blocking IPC).
     ColdTier0 { hits: AtomicU32 },
-    /// Hot threshold reached; background native promotion enqueued non-blockingly while callers
+    /// Hot threshold reached; background native promotion claimed while callers
     /// continue executing immediately in Tier-0.
     Promoting { hits: AtomicU32 },
     /// Native machine code installed and published via `Release`; callers jump directly via
@@ -262,7 +258,6 @@ pub trait NativeSlotInvoker {
 /// a non-zero `Acquire` load guarantees native code and `epoch` were published with `Release`.
 #[repr(C, align(64))]
 struct SlotPromoteMeta {
-    phase: AtomicU8,
     hits: AtomicU32,
     epoch: AtomicU32,
     promote_attempts: AtomicU32,
@@ -271,7 +266,6 @@ struct SlotPromoteMeta {
 impl SlotPromoteMeta {
     fn cold() -> Self {
         Self {
-            phase: AtomicU8::new(PHASE_COLD_TIER0),
             hits: AtomicU32::new(0),
             epoch: AtomicU32::new(0),
             promote_attempts: AtomicU32::new(0),
@@ -432,28 +426,19 @@ impl Tier0DispatchRuntime {
         let word = self.slot_words.get(idx)?;
         let meta = self.slot_meta.get(idx)?;
 
-        // Linearization point: `Acquire` load of `slot_words[idx]`. Non-zero always means `Native`.
+        // A drainer publishes the native word before clearing pending. Sample
+        // pending first so that observing the clear also makes the word visible.
+        let pending = self.ring.is_slot_pending(slot_idx);
         let addr = word.load(Ordering::Acquire);
         if addr != 0 {
             return Some(SlotRuntimeState::Native { addr: AtomicUsize::new(addr) });
         }
 
-        let phase = meta.phase.load(Ordering::Acquire);
         let hits = meta.hits.load(Ordering::Relaxed);
-        match phase {
-            PHASE_PROMOTING => Some(SlotRuntimeState::Promoting { hits: AtomicU32::new(hits) }),
-            PHASE_NATIVE => {
-                // Re-load `word` with Acquire in case native installation completed concurrently.
-                let latest_addr = word.load(Ordering::Acquire);
-                if latest_addr != 0 {
-                    Some(SlotRuntimeState::Native { addr: AtomicUsize::new(latest_addr) })
-                } else {
-                    Some(SlotRuntimeState::ColdTier0 { hits: AtomicU32::new(hits) })
-                }
-            }
-            PHASE_COLD_TIER0 | 3..=u8::MAX => {
-                Some(SlotRuntimeState::ColdTier0 { hits: AtomicU32::new(hits) })
-            }
+        if pending {
+            Some(SlotRuntimeState::Promoting { hits: AtomicU32::new(hits) })
+        } else {
+            Some(SlotRuntimeState::ColdTier0 { hits: AtomicU32::new(hits) })
         }
     }
 
@@ -472,12 +457,7 @@ impl Tier0DispatchRuntime {
                 // are allocated together at the same length in try_from_ring.
                 self.slot_meta[done.slot_idx as usize].epoch.store(done.epoch, Ordering::Relaxed);
             },
-            |done, _native_addr| {
-                // Written AFTER `slot_words[slot_idx].store(addr, Release)` and BEFORE
-                // `clear_pending(done.slot_idx)` so `PHASE_NATIVE` never precedes a non-zero
-                // `slot_word` and always precedes clearing the pending bit.
-                self.slot_meta[done.slot_idx as usize].phase.store(PHASE_NATIVE, Ordering::Release);
-            },
+            |_, _| {},
         );
         if report.swapped > 0 {
             self.metrics
@@ -607,7 +587,16 @@ impl Tier0DispatchRuntime {
         self.record_enqueue_metrics(status, PromoteKind::LoopBackedgeOsr);
         match status {
             EnqueueStatus::Queued => OsrPollOutcome::Enqueued,
-            EnqueueStatus::AlreadyPending => OsrPollOutcome::AlreadyPending,
+            EnqueueStatus::AlreadyPending => {
+                // The ring also deduplicates against a native word published after
+                // this poll's initial load. In that case there is no pending work.
+                let addr = slot_word.load(Ordering::Acquire);
+                if addr == 0 {
+                    OsrPollOutcome::AlreadyPending
+                } else {
+                    OsrPollOutcome::NativeReady { addr }
+                }
+            }
             EnqueueStatus::RingFullDropped => OsrPollOutcome::RingFullDropped,
             EnqueueStatus::SlotOutOfRange { slot_idx, slot_count } => {
                 OsrPollOutcome::SlotOutOfRange { slot_idx, slot_count }
@@ -642,51 +631,16 @@ impl Tier0DispatchRuntime {
         slot_word: &AtomicUsize,
         meta: &SlotPromoteMeta,
     ) -> EnqueueStatus {
-        let claimed_transition = meta
-            .phase
-            .compare_exchange(
-                PHASE_COLD_TIER0,
-                PHASE_PROMOTING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok();
-
-        // Cross-process resilience: if a background worker cleared the pending bit after a
-        // transient compile error or completion-ring-full drop while `slot_word` is still 0,
-        // permit retrying enqueue on the next hot stride without wedging in `Promoting`.
-        let retry_cleared_pending = !claimed_transition
-            && meta.phase.load(Ordering::Acquire) == PHASE_PROMOTING
-            && slot_word.load(Ordering::Acquire) == 0
-            && !self.ring.is_slot_pending(slot_idx);
-
-        if !claimed_transition && !retry_cleared_pending {
+        // Avoid a contended RMW on every hot backedge. The ring owns the
+        // actual claim and rechecks the word after any preceding clear.
+        if self.ring.is_slot_pending(slot_idx) {
             return EnqueueStatus::AlreadyPending;
         }
 
         let req = PromoteReq { slot_idx, item_key, priority_hits, kind };
-        let status = self.ring.try_enqueue_nonblocking(req);
-        match status {
-            EnqueueStatus::Queued => {
-                meta.promote_attempts.fetch_add(1, Ordering::Relaxed);
-            }
-            EnqueueStatus::AlreadyPending => {}
-            EnqueueStatus::RingFullDropped | EnqueueStatus::SlotOutOfRange { .. } => {
-                // Roll back `Promoting -> ColdTier0` only if a concurrent drain did not already
-                // transition this slot to `Native`.
-                if meta
-                    .phase
-                    .compare_exchange(
-                        PHASE_PROMOTING,
-                        PHASE_COLD_TIER0,
-                        Ordering::Release,
-                        Ordering::Relaxed,
-                    )
-                    .is_err()
-                {
-                    // Slot transitioned concurrently; preserve its newer state.
-                }
-            }
+        let status = self.ring.try_enqueue_if_cold(req, slot_word);
+        if status == EnqueueStatus::Queued {
+            meta.promote_attempts.fetch_add(1, Ordering::Relaxed);
         }
         status
     }
@@ -1310,6 +1264,36 @@ mod tests {
             .on_cold_call(slot_idx, key, 42, &interp, &native)
             .expect("process #2 native call");
         assert_eq!(warm_native.tier, ExecutedTier::Native { addr: expected_addr });
+    }
+
+    #[test]
+    fn retry_after_worker_failure_cannot_requeue_a_drained_slot() {
+        let runtime = Tier0DispatchRuntime::try_new(
+            ShmRingConfig { req_capacity: 2, done_capacity: 2, slot_count: 1 },
+            TEST_NATIVE_BASE,
+            Tier0DispatchConfig::DEFAULT,
+        ).expect("dispatch runtime");
+        let key = item_key_for(0);
+        let hits = runtime.config().osr_backedge_threshold;
+        assert_eq!(runtime.on_loop_backedge(0, key, hits), OsrPollOutcome::Enqueued);
+        let ring = runtime.ring();
+        let req = ring.try_pop_request().expect("first request");
+        ring.clear_pending(req.slot_idx);
+        assert_eq!(runtime.slot_state(0).unwrap().kind(), SlotStateKind::ColdTier0);
+        assert_eq!(runtime.on_loop_backedge(0, key, hits), OsrPollOutcome::Enqueued);
+        assert_eq!(ring.try_pop_request(), Some(req));
+        let done = super::PromoteDone { slot_idx: 0, native_offset: 64, code_len: 16, epoch: 7 };
+        assert_eq!(ring.try_push_done(done), super::DonePushStatus::Pushed);
+        assert_eq!(runtime.drain_ready_slots().swapped, 1);
+
+        // Resume a second mutator that observed a cold slot before the drain.
+        assert_eq!(
+            ring.try_enqueue_if_cold(req, &runtime.slot_table()[0]),
+            super::EnqueueStatus::AlreadyPending,
+        );
+        assert!(!ring.is_slot_pending(0));
+        assert_eq!(ring.try_pop_request(), None);
+        assert_eq!(runtime.slot_epoch(0), Some(7));
     }
 
     #[test]

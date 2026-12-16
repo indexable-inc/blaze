@@ -424,6 +424,19 @@ impl Records for Loaded {
     ) -> Result<(), String> {
         let Loaded { held, data, placed, statics, externs, bodies, scratch, .. } = self;
         let record = Loaded::held(held, &bind.record)?;
+        // Pool padding can turn a partial instruction into a full-sized reservation.
+        // Validate the unpadded entry and the actual placement chosen from the wire bind.
+        let instruction = match record.arch {
+            Arch::Aarch64 => 4,
+            Arch::X86_64 => 1,
+        };
+        if record.size < instruction {
+            return Err(format!("`{}` has {} bytes, too short for an entry instruction", record.name, record.size));
+        }
+        let align = u64::from(record.align).max(instruction);
+        if at.at % align != 0 {
+            return Err(format!("`{}` entry at {:#x} requires alignment {align}", record.name, at.at));
+        }
         let pool = place::pool(&record, KEPT).map_err(|why| format!("`{}`: {why}", record.name))?;
         if pool.len != bind.len {
             // alloc: an error
@@ -597,6 +610,47 @@ impl Records for Loaded {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bind_cannot_weaken_record_alignment_or_pad_an_incomplete_entry() {
+        let mut loaded = Loaded::new_with_data_bytes(crate::sys::page().expect("page")).expect("mapping");
+        let short = if ARCH == Arch::Aarch64 { 3 } else { 0 };
+        for (bytes, at, reason) in [
+            (&[0u8; 4][..], 0x1008, "requires alignment"),
+            (&[0u8; 4][..short], 0x1000, "too short"),
+        ] {
+            let mut encoded = Vec::new();
+            Record {
+                arch: ARCH,
+                what: What::Code,
+                align: 16,
+                size: bytes.len() as u64,
+                bytes,
+                fixups: wire::List::of(&[]),
+                places: wire::List::of(&[]),
+                data: wire::List::of(&[]),
+                unwind: None,
+                name: "bad entry",
+            }.encode(&mut encoded);
+            let record = RecordId(blaze_blake3::hash(&encoded));
+            loaded.record(record, &encoded).expect("record");
+            let bind = wire::Bind {
+                slot: Slot(0),
+                record,
+                code: blaze_launch::CodeId(record.0),
+                tier: blaze_launch::Tier::Zero,
+                len: 8,
+                align: 8,
+                refs: wire::List::of(&[]),
+            };
+            let place = Place { at, words: 0, thunks: 0, slots: 1 };
+            let err = loaded.code(&bind, place, &mut Vec::new()).expect_err("invalid entry");
+            assert!(err.contains(reason), "{err}");
+            assert!(loaded.bodies.is_empty());
+        }
+        // SAFETY: no code or pointers escaped the test.
+        unsafe { loaded.release() };
+    }
 
     #[test]
     fn sparse_static_numbers_cost_one_entry_per_definition() {

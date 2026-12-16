@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use blaze_own::{BrandedAlloc, LinearGuard, with_brand};
+use blaze_own::{BrandedAlloc, LinearGuard};
 use blaze_sim::{Broke, Config, Tape, check, control};
 
 use super::{harness, key, oracle};
@@ -130,13 +130,12 @@ impl World {
 }
 
 fn run(tape: &Tape, plant: Plant) -> Result<(), Broke> {
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+    BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |alloc| {
         let functions = functions();
         let config = ParentConfig { workers: WORKERS, compile_bound: Nanos(u64::MAX / 4), most_waiters: 64 };
         let mut parent = LinearGuard::new(
-            Parent::new(&functions, config, &alloc).map_err(harness)?,
-            |p| p.free(&alloc),
+            Parent::new(&functions, config, alloc).map_err(harness)?,
+            |p| p.free(alloc),
         );
         parent.plant = plant;
         let failing = tape.coin("a failure").then(|| SlotId(tape.below(u64::from(FUNCTIONS), "failing") as u32));
@@ -243,12 +242,11 @@ struct Started {
 }
 
 fn start_once(tape: &Tape, needed: &[SlotId], image: Option<&[Placement]>) -> Result<Started, Broke> {
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+    BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |alloc| {
         let config = ParentConfig { workers: WORKERS, compile_bound: Nanos(u64::MAX / 4), most_waiters: 64 };
         let mut parent = LinearGuard::new(
-            Parent::new(&functions(), config, &alloc).map_err(harness)?,
-            |p| p.free(&alloc),
+            Parent::new(&functions(), config, alloc).map_err(harness)?,
+            |p| p.free(alloc),
         );
         let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         let mut lookups = Vec::new();
@@ -320,13 +318,12 @@ fn a_run_with_an_image_asks_for_the_same_records_only_earlier_and_in_one_pass() 
 /// next caller.
 #[test]
 fn an_overrun_compile_fails_its_askers_and_a_late_success_serves_later_ones() {
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+    BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |alloc| {
         let functions = [Function { instance: InstanceKey(key(0)), code: CodeId(key(100)) }];
         let config = ParentConfig { workers: 2, compile_bound: Nanos(10), most_waiters: 8 };
         let mut parent = LinearGuard::new(
-            Parent::new(&functions, config, &alloc).expect("a parent"),
-            |p| p.free(&alloc),
+            Parent::new(&functions, config, alloc).expect("a parent"),
+            |p| p.free(alloc),
         );
         let mut out = GuardedVec::new_in(blaze_own::testing::heap().alloc());
         parent.start(&[], &[], Nanos(0), &mut out).expect("started");
@@ -358,12 +355,11 @@ fn an_overrun_compile_fails_its_askers_and_a_late_success_serves_later_ones() {
 fn rejected_start_and_malformed_answers_leave_no_partial_work() {
     use crate::parent::Error;
 
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+    BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |alloc| {
         let config = ParentConfig { workers: 2, compile_bound: Nanos(10), most_waiters: 1 };
         let mut parent = LinearGuard::new(
-            Parent::new(&functions(), config, &alloc).expect("a parent"),
-            |p| p.free(&alloc),
+            Parent::new(&functions(), config, alloc).expect("a parent"),
+            |p| p.free(alloc),
         );
         let mut out = GuardedVec::new_in(*alloc.alloc());
         let slot = SlotId(0);
@@ -400,12 +396,11 @@ fn rejected_start_and_malformed_answers_leave_no_partial_work() {
 fn shared_needs_resume_asked_work_on_the_reserved_worker() {
     use crate::parent::Priority;
 
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(blaze_own::testing::heap().alloc(), brand);
+    BrandedAlloc::scope(blaze_own::testing::heap().alloc(), |alloc| {
         let config = ParentConfig { workers: 2, compile_bound: Nanos(10), most_waiters: 2 };
         let mut parent = LinearGuard::new(
-            Parent::new(&functions(), config, &alloc).expect("a parent"),
-            |p| p.free(&alloc),
+            Parent::new(&functions(), config, alloc).expect("a parent"),
+            |p| p.free(alloc),
         );
         let mut out = GuardedVec::new_in(*alloc.alloc());
         let a = SlotId(0);

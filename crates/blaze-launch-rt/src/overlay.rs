@@ -22,12 +22,22 @@ use std::path::{Path, PathBuf};
 
 use blaze_code::record::Symbol;
 use blaze_export::{
-    GotSwap, OverlayApplyError, OverlayCodecError, OverlayManifest, SlotTable, SlotTableCodecError,
+    GotSwap, OverlayApplyError, OverlayCodecError, OverlayManifest, Platform, SlotTable, SlotTableCodecError,
     executable_matches_slots_identity, measure_overlay_slab, plan_overlay_application,
 };
 use blaze_sys::posix::io::{MapFlags, Prot, mmap, mprotect, munmap};
 
+use crate::run_mode::{native_arch, validate_executable_record};
 use crate::sys::{self, SysError};
+
+fn host_platform() -> Platform {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    { Platform::MacosArm64 }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    { Platform::LinuxArm64 }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    { Platform::LinuxX86_64 }
+}
 
 /// Environment variable pointing to a `BZOV01` overlay file to apply before `main`.
 pub const ENV_BLAZE_OVERLAY: &str = "BLAZE_OVERLAY";
@@ -233,6 +243,21 @@ pub unsafe fn apply_overlay_manifest(
 ) -> Result<AppliedOverlay, StartupOverlayError> {
     let alloc = blaze_own::SharedAlloc::global().local();
     // Phase 1: fail-fast ABI + UUID + target verification BEFORE mapping any executable memory.
+    if manifest.platform != host_platform() {
+        return Err(StartupOverlayError::Plan(OverlayApplyError::PlatformMismatch {
+            overlay: manifest.platform,
+            baseline: host_platform(),
+        }));
+    }
+    // An empty record would share its entry address with the next body or veneer.
+    for entry in manifest.entries() {
+        let invalid = |error| {
+            StartupOverlayError::DecodeOverlay(OverlayCodecError::InvalidRecord { symbol: entry.symbol, error })
+        };
+        validate_executable_record(&entry.record, Some(native_arch())).map_err(invalid)?;
+        // Exportable x86-64 frames can use Windows saves that SysV cannot unwind.
+        entry.record.unwind().map_err(|why| invalid(blaze_tier::record::FormError::Unwind(why)))?;
+    }
     let measure = measure_overlay_slab(manifest, slots).map_err(StartupOverlayError::Plan)?;
     if measure.entry_count == 0 {
         return Ok(AppliedOverlay {
@@ -558,7 +583,7 @@ mod tests {
     use super::*;
     use blaze_code::record::Symbol;
     use blaze_export::{
-        Entry, ExportError, ImageSink, IncrementalLayoutConfig, OverlayEntryIn, Panic, Platform,
+        Entry, ExportError, ImageSink, IncrementalLayoutConfig, OverlayEntryIn, Panic,
         RecordFunction, RecordsProgramIn, SequentialExportRunner, Tier, encode_overlay,
         export_records_par_into_sink_with_slots,
     };
@@ -580,13 +605,16 @@ mod tests {
         }
     }
 
-    fn host_platform() -> Platform {
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        { Platform::MacosArm64 }
-        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-        { Platform::LinuxArm64 }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        { Platform::LinuxX86_64 }
+    fn overlay_bytes(
+        slots: &SlotTable<'_>,
+        entry: OverlayEntryIn<'_>,
+    ) -> crate::guarded::Guarded<'static, blaze_own::cap::Vec<u8>> {
+        let alloc = blaze_own::SharedAlloc::global().local();
+        let bytes = with alloc = alloc {
+            encode_overlay(slots.platform(), slots.binary_uuid(), slots.generation(), &[entry])
+                .expect("encode BZOV01")
+        };
+        crate::guarded::guard(bytes, alloc)
     }
 
     fn make_const_fn(platform: Platform, val: u16) -> blaze_tier::record::RecordBytes<'static> {
@@ -639,42 +667,8 @@ mod tests {
         let platform = host_platform();
         let alloc = blaze_own::SharedAlloc::global().local();
         let main_sym = Symbol::of_name("overlay_rt_main");
-        let base_rec = make_const_fn(platform, 11);
         let new_rec = make_const_fn(platform, 77);
-        let fns = [RecordFunction {
-            symbol: main_sym,
-            record: read(base_rec.as_slice()).expect("read base"),
-            tier: Tier::Optimized,
-        }];
-        let prog = RecordsProgramIn {
-            name: "overlay-rt-test",
-            functions: &fns,
-            data: &[],
-            entry: Entry::CMain { main: main_sym },
-            panic: Panic::Abort,
-            personality: None,
-            tls: None,
-            profile: None,
-            natives: None,
-            exports: &[],
-            inits: &[],
-            bootstrap_init: None,
-            symbol_names: &[],
-            producer: None,
-        };
-        let mut sink = VecSink::default();
-        let (_, _, slots) = export_records_par_into_sink_with_slots(
-            &prog,
-            &[],
-            platform,
-            IncrementalLayoutConfig::PADDED,
-            &mut sink,
-            alloc,
-            &SequentialExportRunner,
-        )
-        .expect("sink")
-        .expect("export");
-        let slots = slots.expect("slot table");
+        let slots = baseline(main_sym);
         let slot = *slots.slot_of(main_sym).expect("main slot");
 
         // Allocate a real read-only mapped page standing in for `__DATA_CONST` / `PT_GNU_RELRO`
@@ -701,14 +695,7 @@ mod tests {
             expected_abi_hash: slot.abi_hash,
             record: read(new_rec.as_slice()).expect("read new"),
         };
-        let ov_bytes = encode_overlay(
-            platform,
-            slots.binary_uuid(),
-            slots.generation(),
-            &[entry],
-            alloc,
-        )
-        .expect("encode BZOV01");
+        let ov_bytes = overlay_bytes(&slots, entry);
         let manifest = OverlayManifest::decode(&ov_bytes, alloc).expect("decode BZOV01");
 
         // Apply overlay: must unlock RO GOT page, swap atomically, re-lock RO, and map W^X code!
@@ -732,13 +719,10 @@ mod tests {
         unsafe { munmap(got_page, page) }.expect("munmap got page");
     }
 
-    #[test]
-    fn runtime_overlay_refuses_abi_hash_mismatch_without_touching_got() {
+    fn baseline(main_sym: Symbol) -> SlotTable<'static> {
         let platform = host_platform();
         let alloc = blaze_own::SharedAlloc::global().local();
-        let main_sym = Symbol::of_name("overlay_abi_mismatch");
         let base_rec = make_const_fn(platform, 5);
-        let new_rec = make_const_fn(platform, 9);
         let fns = [RecordFunction {
             symbol: main_sym,
             record: read(base_rec.as_slice()).expect("read base"),
@@ -772,7 +756,79 @@ mod tests {
         )
         .expect("sink")
         .expect("export");
-        let slots = slots.expect("slot table");
+        slots.expect("slot table")
+    }
+
+    #[test]
+    fn overlay_refuses_empty_entry_and_foreign_platform_before_publication() {
+        let alloc = blaze_own::SharedAlloc::global().local();
+        let symbol = Symbol::of_name("overlay_empty");
+        let slots = baseline(symbol);
+        let mut rec = Emitted::new_in(alloc);
+        declare(&mut rec, &BasicDeclares).expect("declare");
+        let sealed = if host_platform().is_x86_64() { seal_x86_64(rec) } else { seal(rec) }.expect("seal");
+        let empty = encoded(&sealed, alloc);
+        let entry = OverlayEntryIn {
+            symbol,
+            expected_abi_hash: slots.slot_of(symbol).expect("slot").abi_hash,
+            record: read(empty.as_slice()).expect("valid container"),
+        };
+        let bytes = overlay_bytes(&slots, entry);
+        let mut manifest = OverlayManifest::decode(&bytes, alloc).expect("manifest");
+        let cell = AtomicU64::new(0);
+        let base = (cell.as_ptr() as u64).wrapping_sub(slots.slot_of(symbol).expect("slot").got_at);
+        // SAFETY: the only GOT cell is the live, aligned atomic above.
+        let err = unsafe { apply_overlay_manifest(&manifest, &slots, base, false, true) }
+            .expect_err("empty entry");
+        assert!(matches!(err, StartupOverlayError::DecodeOverlay(OverlayCodecError::InvalidRecord {
+            error: blaze_tier::record::FormError::Length { have: 0, .. }, ..
+        })));
+        manifest.platform = Platform::WindowsArm64;
+        // SAFETY: same live GOT cell as above.
+        let err = unsafe { apply_overlay_manifest(&manifest, &slots, base, false, true) }
+            .expect_err("foreign platform");
+        assert!(matches!(err, StartupOverlayError::Plan(OverlayApplyError::PlatformMismatch { .. })));
+        assert_eq!(cell.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sysv_overlay_refuses_windows_saves_before_publication() {
+        let alloc = blaze_own::SharedAlloc::global().local();
+        let symbol = Symbol::of_name("overlay_windows_saves");
+        let slots = baseline(symbol);
+        let slot = slots.slot_of(symbol).expect("slot");
+        let mut rec = Emitted::new_in(alloc);
+        with alloc = alloc {
+            rec.code.extend_from_slice(&[0x55, 0x48, 0x89, 0xe5, 0x57, 0x56, 0x5e, 0x5f, 0x5d, 0xc3]);
+        }
+        rec.frame = 16;
+        rec.unwind_frame = Some(blaze_code::unwind::Frame { x_pairs: 0, d_pairs: 3 });
+        let sealed = seal_x86_64(rec).expect("exportable Windows frame");
+        let record = encoded(&sealed, alloc);
+        let bytes = overlay_bytes(&slots, OverlayEntryIn {
+            symbol,
+            expected_abi_hash: slot.abi_hash,
+            record: read(record.as_slice()).expect("valid container"),
+        });
+        let manifest = OverlayManifest::decode(&bytes, alloc).expect("manifest");
+        let cell = AtomicU64::new(0);
+        let base = (cell.as_ptr() as u64).wrapping_sub(slot.got_at);
+        // SAFETY: the sole GOT address resolves to the live, aligned atomic above.
+        let err = unsafe { apply_overlay_manifest(&manifest, &slots, base, false, true) }
+            .expect_err("Windows frame on SysV");
+        assert!(matches!(err, StartupOverlayError::DecodeOverlay(OverlayCodecError::InvalidRecord {
+            error: blaze_tier::record::FormError::Unwind(blaze_code::unwind::UnwindError::FrameBits { .. }), ..
+        })));
+        assert_eq!(cell.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn runtime_overlay_refuses_abi_hash_mismatch_without_touching_got() {
+        let alloc = blaze_own::SharedAlloc::global().local();
+        let main_sym = Symbol::of_name("overlay_abi_mismatch");
+        let slots = baseline(main_sym);
+        let new_rec = make_const_fn(host_platform(), 9);
         let slot = *slots.slot_of(main_sym).expect("main slot");
 
         let mut bad_abi = slot.abi_hash;
@@ -782,19 +838,15 @@ mod tests {
             expected_abi_hash: bad_abi,
             record: read(new_rec.as_slice()).expect("read new"),
         };
-        let ov_bytes = encode_overlay(
-            platform,
-            slots.binary_uuid(),
-            slots.generation(),
-            &[entry],
-            alloc,
-        )
-        .expect("encode BZOV01");
+        let ov_bytes = overlay_bytes(&slots, entry);
         let manifest = OverlayManifest::decode(&ov_bytes, alloc).expect("decode BZOV01");
 
-        // SAFETY: ABI hash mismatch fails in `measure_overlay_slab` before any memory dereference.
-        let err = unsafe { apply_overlay_manifest(&manifest, &slots, 0x1_0000_0000, false, false) }
+        let cell = AtomicU64::new(0);
+        let base = (cell.as_ptr() as u64).wrapping_sub(slot.got_at);
+        // SAFETY: the sole GOT address resolves to the live, aligned atomic above.
+        let err = unsafe { apply_overlay_manifest(&manifest, &slots, base, false, false) }
             .expect_err("must refuse ABI mismatch");
+        assert_eq!(cell.load(Ordering::Acquire), 0);
         assert!(matches!(
             err,
             StartupOverlayError::Plan(OverlayApplyError::AbiHashMismatch { symbol, .. })
