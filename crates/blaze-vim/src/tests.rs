@@ -185,6 +185,46 @@ fn visual_multiline_registers_and_bracket_jump() {
 }
 
 #[test]
+fn operator_and_motion_counts_multiply() {
+    let alloc = test_alloc();
+    let mut buf = OwnedBuf::from_str_in("α β γ δ ε ζ η θ", alloc);
+    let mut vim = VimMachine::new(VimOpts::default(), alloc);
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "2d3w");
+    assert_eq!(buf.text(), "η θ");
+    assert_eq!(vim.register().text.as_str(), "α β γ δ ε ζ ");
+}
+
+#[test]
+fn counted_join_includes_current_line() {
+    let alloc = test_alloc();
+    let mut buf = OwnedBuf::from_str_in("α\n  β\nγ\nδ", alloc);
+    let mut vim = VimMachine::new(VimOpts::default(), alloc);
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "2J");
+    assert_eq!(buf.text(), "α β\nγ\nδ");
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "u3J");
+    assert_eq!(buf.text(), "α β γ\nδ");
+}
+
+#[test]
+fn delete_empty_final_line_round_trips_utf8_cursor() {
+    let alloc = test_alloc();
+    let mut buf = OwnedBuf::from_str_in("猫\n", alloc);
+    let mut vim = VimMachine::new(VimOpts::default(), alloc);
+    vim.set_cursor(buf.text(), buf.text().len());
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "dd");
+    assert_eq!(buf.text(), "猫");
+    assert_eq!(vim.cursor(), 0);
+    assert!(vim.undo(&mut buf));
+    assert_eq!(buf.text(), "猫\n");
+    assert_eq!(vim.cursor(), buf.text().len());
+    assert!(vim.redo(&mut buf));
+    assert_eq!(buf.text(), "猫");
+    assert_eq!(vim.cursor(), 0);
+    feed_str(&mut vim, &mut buf, &BuiltinObjects, "pyyp");
+    assert_eq!(buf.text(), "猫\n\n");
+}
+
+#[test]
 fn sim_random_vim_keystreams_preserve_utf8_invariants_and_bounds() {
     const KEYS: &[char] = &[
         'h', 'j', 'k', 'l', 'w', 'b', 'e', 'W', 'B', 'E', '0', '^', '$', '%', '{', '}', 'g', 'G',
@@ -209,7 +249,7 @@ fn sim_random_vim_keystreams_preserve_utf8_invariants_and_bounds() {
 
         let steps = tape.int_in(16..=80usize, "steps");
         for _ in 0..steps {
-            let idx = tape.below(KEYS.len() as u64, "key") as usize;
+            let idx = tape.index(KEYS.len(), "key");
             let ch = KEYS[idx];
             if ch == '\x1b' {
                 vim.feed(KeyEvent::key(KeyCode::Escape), &mut buf, &ShellObjects);

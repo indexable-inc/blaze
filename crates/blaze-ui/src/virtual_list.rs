@@ -37,6 +37,8 @@ pub struct VirtualList<A: Allocator + Copy + 'static> {
     pub scroll_y: f32,
     /// Fixed pool of reusable ECS row entities (`pool.len() ≈ viewport_rows + 4`).
     pub pool: OwnVec<Entity, A>,
+    /// Logical row zero's action ID, retained when pool slots are recycled.
+    action_base: u32,
     /// Last bound logical item index per pool slot (skips re-binding unchanged rows!).
     bound_item: OwnVec<Option<usize>, A>,
 }
@@ -46,11 +48,12 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
     pub fn new_fixed_in(total_items: usize, row_height: f32, alloc: A) -> Self {
         Self {
             total_items,
-            default_row_h: row_height.max(8.0),
+            default_row_h: row_height.max(8.0).min(f32::MAX),
             heights: OwnVec::new_in(alloc),
             fenwick: OwnVec::new_in(alloc),
             scroll_y: 0.0,
             pool: OwnVec::new_in(alloc),
+            action_base: 0,
             bound_item: OwnVec::new_in(alloc),
         }
     }
@@ -62,7 +65,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         let mut fenwick = OwnVec::try_with_capacity_in(n.saturating_add(1), alloc)?;
         fenwick.try_push(0.0).map_err(|r| UiError::Alloc(r.why))?;
         for &h in row_heights {
-            let clamped = h.max(8.0);
+            let clamped = h.max(8.0).min(f32::MAX);
             heights.try_push(clamped).map_err(|r| UiError::Alloc(r.why))?;
             fenwick.try_push(0.0).map_err(|r| UiError::Alloc(r.why))?;
         }
@@ -73,6 +76,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
             fenwick,
             scroll_y: 0.0,
             pool: OwnVec::new_in(alloc),
+            action_base: 0,
             bound_item: OwnVec::new_in(alloc),
         };
         for i in 0..n {
@@ -94,16 +98,12 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
 
     /// Total scrollable content height in CSS pixels.
     pub fn total_height(&self) -> f32 {
-        if self.is_variable() {
-            self.fenwick_sum(self.heights.len())
-        } else {
-            usize_to_f32(self.total_items) * self.default_row_h
-        }
+        self.offset_of(self.total_items)
     }
 
     /// Update a single variable-height item in $O(\log N)$.
     pub fn set_row_height(&mut self, index: usize, new_height: f32) {
-        let clamped = new_height.max(8.0);
+        let clamped = new_height.max(8.0).min(f32::MAX);
         if let Some(slot) = self.heights.get_mut(index) {
             let delta = clamped - *slot;
             if delta.abs() > 1e-4 {
@@ -121,6 +121,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         } else {
             usize_to_f32(clamped) * self.default_row_h
         }
+        .min(f32::MAX)
     }
 
     /// Find the first visible row at vertical offset `scroll_y` (`O(1)` fixed, `O(log N)` variable).
@@ -157,34 +158,33 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
     /// Compute the exact visible window for `viewport_h` with `overscan` extra rows.
     pub fn visible_range(&self, viewport_h: f32, overscan: usize) -> VisibleRange {
         let total_h = self.total_height();
-        if self.total_items == 0 || viewport_h <= 0.0 {
+        if self.total_items == 0 || !(viewport_h > 0.0) {
             return VisibleRange { first_row: 0, count: 0, first_row_y: 0.0, total_height: total_h };
         }
         let max_scroll = (total_h - viewport_h).max(0.0);
-        let sy = self.scroll_y.clamp(0.0, max_scroll);
+        let sy = self.scroll_y.max(0.0).min(max_scroll);
         let first_row = self.row_at_offset(sy);
         let first_y = self.offset_of(first_row);
-        let mut y = first_y;
-        let end_y = sy + viewport_h;
-        let mut count = 0usize;
-        while first_row + count < self.total_items && y < end_y {
-            let rh = if self.is_variable() {
-                self.heights.get(first_row + count).copied().unwrap_or(self.default_row_h)
-            } else {
-                self.default_row_h
-            };
-            y += rh;
-            count += 1;
-        }
-        let with_over = (count + overscan).min(self.total_items.saturating_sub(first_row));
+        // Adding a row to a large absolute f32 offset can leave it unchanged.
+        // Locate the exclusive end directly, even for a usize::MAX-sized list.
+        let count = if self.is_variable() {
+            let end_y = sy + viewport_h;
+            let last = self.row_at_offset(end_y);
+            let end = last + usize::from(self.offset_of(last) < end_y);
+            end.saturating_sub(first_row)
+        } else {
+            let span = (sy - first_y).max(0.0) + viewport_h;
+            f32_floor_usize(gpu::math::ceil(span / self.default_row_h))
+        };
+        let with_over = count.max(1).saturating_add(overscan).min(self.total_items - first_row);
         VisibleRange { first_row, count: with_over, first_row_y: first_y, total_height: total_h }
     }
 
     /// Scroll by `delta_y` clamped cleanly to `[0, total_height - viewport_h]`.
     pub fn scroll_by(&mut self, delta_y: f32, viewport_h: f32) -> bool {
-        let max_scroll = (self.total_height() - viewport_h).max(0.0);
-        let next = (self.scroll_y + delta_y).clamp(0.0, max_scroll);
-        if (next - self.scroll_y).abs() > 0.01 {
+        let max_scroll = (self.total_height() - viewport_h.max(0.0)).max(0.0);
+        let next = (self.scroll_y.max(0.0) + delta_y).clamp(0.0, max_scroll);
+        if !next.is_nan() && (!self.scroll_y.is_finite() || (next - self.scroll_y).abs() > 0.01) {
             self.scroll_y = next;
             true
         } else {
@@ -201,14 +201,20 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
         pool_size: usize,
         action_base: u32,
     ) -> Result<(), UiError> {
+        if let Some(last) = pool_size.checked_sub(1) {
+            let index = u32::try_from(last).map_err(|_| UiError::CapacityExceeded)?;
+            action_base.checked_add(index).ok_or(UiError::CapacityExceeded)?;
+        }
+        self.action_base = action_base;
         self.pool.clear();
         self.bound_item.clear();
         let alloc = ui.alloc();
         let mut name_buf = blaze_own::String::new_in(alloc);
         for i in 0..pool_size {
             name_buf.clear();
-            let _ = core::fmt::write(&mut name_buf, format_args!("{prefix}_{i}"));
-            let act = action_base.saturating_add(u32::try_from(i).unwrap_or(0));
+            core::fmt::write(&mut name_buf, format_args!("{prefix}_{i}"))?;
+            let index = u32::try_from(i).map_err(|_| UiError::CapacityExceeded)?;
+            let act = action_base.checked_add(index).ok_or(UiError::CapacityExceeded)?;
             let row = ui.spawn_tree_row(
                 parent,
                 name_buf.as_str(),
@@ -246,9 +252,12 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
             let Some(&row_ent) = self.pool.get(slot_i) else { continue };
             if slot_i < visible_n {
                 let item_idx = range.first_row + slot_i;
+                let index = u32::try_from(item_idx).map_err(|_| UiError::CapacityExceeded)?;
+                let action = self.action_base.checked_add(index).ok_or(UiError::CapacityExceeded)?;
                 if ui.world.has_tag_typed::<Hidden>(row_ent)? {
                     let _ = ui.world.remove_tag_typed::<Hidden>(row_ent)?;
-                    ui.mark_layout_dirty(row_ent)?;
+                    // Visibility changes the paint order and GPU slot membership.
+                    ui.mark_full_dirty();
                 }
                 let prev = self.bound_item.get(slot_i).copied().flatten();
                 if prev != Some(item_idx) {
@@ -257,9 +266,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
                     bind_row(item_idx, &mut lbl_buf, &mut sub_buf);
                     let c1 = ui.set_label_text(row_ent, lbl_buf.as_str())?;
                     let c2 = ui.set_sub_text(row_ent, sub_buf.as_str())?;
-                    let _ = ui
-                        .world
-                        .set_copy_if_changed(row_ent, ActionTag(u32::try_from(item_idx).unwrap_or(0)))?;
+                    let _ = ui.world.set_copy_if_changed(row_ent, ActionTag(action))?;
                     if let Some(b) = self.bound_item.get_mut(slot_i) {
                         *b = Some(item_idx);
                     }
@@ -272,7 +279,7 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
                 if let Some(b) = self.bound_item.get_mut(slot_i) {
                     *b = None;
                 }
-                ui.mark_layout_dirty(row_ent)?;
+                ui.mark_full_dirty();
             }
         }
         Ok(updated)
@@ -310,32 +317,23 @@ impl<A: Allocator + Copy + 'static> VirtualList<A> {
 }
 
 #[inline]
-fn usize_to_f32(v: usize) -> f32 {
-    let clamped = u32::try_from(v).unwrap_or(u32::MAX);
-    let hi = u16::try_from(clamped >> 16).unwrap_or(0);
-    let lo = u16::try_from(clamped & 0xFFFF).unwrap_or(0);
-    f32::from(hi) * 65536.0 + f32::from(lo)
+pub(crate) fn usize_to_f32(v: usize) -> f32 {
+    v.to_be_bytes().iter().fold(0.0, |acc, &byte| acc * 256.0 + f32::from(byte))
 }
 
 fn f32_floor_usize(v: f32) -> usize {
-    if !v.is_finite() || v <= 0.0 {
+    if !(v >= 1.0) {
         return 0;
     }
-    let fv = gpu::math::floor(v);
-    if fv >= 1_000_000_000.0 {
-        return 1_000_000_000;
+    // Positive normal values have a 24-bit significand with an implicit leading one.
+    let exponent = (v.to_bits() >> 23) - 127;
+    if exponent >= usize::BITS {
+        return usize::MAX;
     }
-    let mut lo: u32 = 0;
-    let mut hi: u32 = 1_000_000_000;
-    while lo < hi {
-        let mid = lo + (hi - lo + 1) / 2;
-        let mf = f32::from(u16::try_from(mid >> 16).unwrap_or(0)) * 65536.0
-            + f32::from(u16::try_from(mid & 0xFFFF).unwrap_or(0));
-        if mf <= fv {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
+    let significand = blaze_int::idx((v.to_bits() & 0x7f_ffff) | 0x80_0000);
+    if exponent < 23 {
+        significand >> (23 - exponent)
+    } else {
+        significand << (exponent - 23)
     }
-    usize::try_from(lo).unwrap_or(0)
 }

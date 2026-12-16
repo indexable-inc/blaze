@@ -320,7 +320,8 @@ pub struct StatusBlock<'a> {
 impl StatusBlock<'_> {
     /// Total rows this block occupies on the terminal (1 summary line + category rows).
     pub fn rows(&self) -> u16 {
-        1u16.saturating_add(u16::from(self.group_count))
+        // Match the emitted CRLFs even for sparse, caller-constructed blocks.
+        self.groups.iter().take(usize::from(self.group_count)).flatten().fold(1u16, |rows, _| rows + 1)
     }
 }
 
@@ -421,9 +422,8 @@ impl StoredActivity {
         // Store non-empty groups in canonical WorkKind order (external work first).
         for kind in WorkKind::ALL {
             for group in activity.groups {
-                if group.kind == kind && !group.items.is_empty()
-                    && let Some(slot) = groups.get_mut(count)
-                {
+                if group.kind == kind && !group.items.is_empty() {
+                    let Some(slot) = groups.get_mut(count) else { break };
                     *slot = StoredGroup::from_ref(*group);
                     count += 1;
                     break;
@@ -664,7 +664,19 @@ impl RunStatus {
                         self.held = false;
                         self.changed = true;
                     }
-                    _ => {}
+                    Step::Began(_)
+                    | Step::Placed { .. }
+                    | Step::Resolving { .. }
+                    | Step::Answered(_)
+                    | Step::Waits
+                    | Step::Answers
+                    | Step::Progress { .. }
+                    | Step::Activity(_)
+                    | Step::Target(_)
+                    | Step::ProgressCap(_)
+                    | Step::Dashboard(_)
+                    | Step::TestTui(_)
+                    | Step::Workers(_) => {}
                 }
             }
             return;
@@ -1051,9 +1063,7 @@ impl RunStatus {
             let mut items: [Option<StatusItem<'_>>; MAX_GROUP_ITEMS] = [None; MAX_GROUP_ITEMS];
             let mut item_count = 0usize;
             for maybe_idx in top_idx {
-                if let Some(idx) = maybe_idx
-                    && let Some(worker) = workers.get(idx)
-                {
+                if let Some(worker) = maybe_idx.and_then(|idx| workers.get(idx)) {
                     let label = if !worker.label.is_empty() {
                         worker.label.as_str()
                     } else {
@@ -1177,7 +1187,7 @@ impl RunStatus {
         }
         if (self.drawn_rows > 0 || self.in_alt_screen) && !self.changed {
             // The timer's next tenth.
-            at = at.max((self.now / 100 + 1) * 100);
+            at = at.max((self.now / 100 + 1).checked_mul(100)?);
         }
         Some(at)
     }
@@ -1252,6 +1262,25 @@ impl StatusVerb {
     }
 }
 
+/// Keep caller text on one line and leave terminal commands to the encoder.
+struct PlainText<'a>(&'a mut dyn fmt::Write);
+
+impl fmt::Write for PlainText<'_> {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
+        let mut start = 0;
+        for (at, ch) in text.char_indices() {
+            if ch.is_control() {
+                self.0.write_str(&text[start..at])?;
+                for escaped in ch.escape_default() {
+                    self.0.write_char(escaped)?;
+                }
+                start = at + ch.len_utf8();
+            }
+        }
+        self.0.write_str(&text[start..])
+    }
+}
+
 /// Formats one Cargo-style persistent status line onto `out`: right-aligned 12-column verb
 /// (standard ANSI 16 bold green `\x1b[1;32m` when `terminal` enables color so it matches
 /// Cargo's `HEADER` style and follows the user's terminal theme, plain otherwise), one space,
@@ -1270,7 +1299,9 @@ pub fn write_status_line(
     // truecolor RGB, so the green follows the user's terminal color scheme.
     let depth = match terminal.depth() {
         blaze_report::palette::Depth::None => blaze_report::palette::Depth::None,
-        _ => blaze_report::palette::Depth::Ansi16,
+        blaze_report::palette::Depth::Ansi16
+        | blaze_report::palette::Depth::Ansi256
+        | blaze_report::palette::Depth::True => blaze_report::palette::Depth::Ansi16,
     };
     match blaze_report::palette::sgr(verb.token(), depth, terminal.ground) {
         "" => out.write_str(word)?,
@@ -1278,7 +1309,7 @@ pub fn write_status_line(
         code => write!(out, "\x1b[1;{code}m{word}\x1b[0m")?,
     }
     out.write_char(' ')?;
-    out.write_fmt(detail)?;
+    fmt::Write::write_fmt(&mut PlainText(out), detail)?;
     out.write_char('\n')
 }
 
@@ -1299,6 +1330,7 @@ pub fn write_elapsed_secs(out: &mut dyn fmt::Write, elapsed_ms: u64) -> fmt::Res
 
 /// Formats the command payload. The report pen supplies code styling or plain delimiters.
 pub fn write_command_line(out: &mut dyn fmt::Write, bin: &str, args: &[&str]) -> fmt::Result {
+    let out: &mut dyn fmt::Write = &mut PlainText(out);
     out.write_str(bin)?;
     for arg in args {
         out.write_char(' ')?;

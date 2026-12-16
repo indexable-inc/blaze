@@ -1,0 +1,52 @@
+{
+  "crate": "blaze-html",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3894,
+  "fixed": [
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Fail closed on DOM depth exhaustion and zero-node limits, and guard DOM traversal against sibling/parent cycles",
+      "mechanism": "Stopped parsing and marked documents truncated on depth/node exhaustion (fixing off-by-one and zero-node limits) and added parent validation plus constant-space Floyd cycle detection to sibling iteration.",
+      "files": [
+        "crates/blaze-html/src/dom.rs",
+        "crates/blaze-html/src/render.rs",
+        "crates/blaze-html/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Block javascript: links, bound rendered URL copies, and prevent hidden script/style/template content from leaking into preformatted or table output",
+      "mechanism": "Rejected normalized javascript: URLs and capped rendered link targets at 8 KiB, skipped nonvisual script/style/template subtrees in preformatted and table extraction, and cleaned Stage-0 syntax.",
+      "files": [
+        "crates/blaze-html/src/entities.rs",
+        "crates/blaze-html/src/render.rs",
+        "crates/blaze-html/src/tests.rs",
+        "crates/blaze-html/src/tokenizer.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Unmatched closing-tag searches remain depth-dependent under unusually large custom max-depth limits",
+      "files": [
+        "crates/blaze-html/src/dom.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Cohesive no_std HTML5 tokenizer, arena DOM, and visual renderer."
+  },
+  "conclusions": [
+    "Tokenizer advancement, UTF-8 char-boundary safety, and numeric entity scalar validation verified clean (#3894).",
+    "Preserves #![no_std], #![forbid(unsafe_code)], #![blaze::sans_io], explicit allocators, and Stage-0 compatibility (#3894)."
+  ]
+}

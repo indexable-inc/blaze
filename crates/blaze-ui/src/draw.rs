@@ -200,6 +200,12 @@ impl<A: Allocator + Copy> DrawList<A> {
         if new_r_len > slot.rect_cap || new_g_len > slot.glyph_cap {
             return Ok(false);
         }
+        for inst in new_rects {
+            self.check_clip(inst.clip_info[0])?;
+        }
+        for inst in new_glyphs {
+            self.check_clip(inst.clip_info[0])?;
+        }
 
         let (rects, glyphs, r_patches, g_patches) = if slot.layer > 0 {
             (
@@ -327,12 +333,27 @@ impl<A: Allocator + Copy> DrawList<A> {
 
     /// Register a new GPU clip entry intersected with `parent_clip_id` and return its `clip_id`.
     pub fn add_clip(&mut self, parent_clip_id: u32, rect: Rect, radius: f32) -> Result<u32, UiError> {
+        self.add_or_reuse_clip(parent_clip_id, rect, radius, None)
+    }
+
+    pub(crate) fn add_or_reuse_clip(
+        &mut self,
+        parent_clip_id: u32,
+        rect: Rect,
+        radius: f32,
+        previous: Option<u32>,
+    ) -> Result<u32, UiError> {
+        self.check_clip(parent_clip_id)?;
         let parent = self.clip_rect(parent_clip_id);
         let inter = parent.intersect(rect);
-        let id = usize_to_u32_sat(self.clips.len());
-        self.clips
-            .try_push(ClipRectGpu { rect: inter.to_min_max(), params: [radius.max(0.0), 0.0, 0.0, 0.0] })
-            .map_err(|r| UiError::Alloc(r.why))?;
+        let clip = ClipRectGpu { rect: inter.to_min_max(), params: [radius.max(0.0), 0.0, 0.0, 0.0] };
+        if let Some(id) = previous {
+            if self.clips.get(blaze_int::idx(id)) == Some(&clip) {
+                return Ok(id);
+            }
+        }
+        let id = u32::try_from(self.clips.len()).map_err(|_| UiError::CapacityExceeded)?;
+        self.clips.try_push(clip).map_err(|r| UiError::Alloc(r.why))?;
         Ok(id)
     }
 
@@ -344,8 +365,17 @@ impl<A: Allocator + Copy> DrawList<A> {
         Ok(id)
     }
 
+    // Both fragment shaders index the uploaded clip table directly.
+    fn check_clip(&self, clip_id: u32) -> Result<(), UiError> {
+        if blaze_int::idx(clip_id) >= self.clips.len() {
+            return Err(UiError::CapacityExceeded);
+        }
+        Ok(())
+    }
+
     /// Push an already-registered `clip_id` onto the active clip stack.
     pub fn push_clip_id(&mut self, clip_id: u32) -> Result<(), UiError> {
+        self.check_clip(clip_id)?;
         self.clip_stack.try_push(clip_id).map_err(|r| UiError::Alloc(r.why))?;
         Ok(())
     }
@@ -360,6 +390,7 @@ impl<A: Allocator + Copy> DrawList<A> {
     /// Push a raw `RectInst` into the active layer (`base` or `overlay`).
     #[inline]
     pub fn push_rect_inst(&mut self, inst: RectInst) -> Result<(), UiError> {
+        self.check_clip(inst.clip_info[0])?;
         let target = if self.overlay_mode { &mut self.overlay_rects } else { &mut self.rects };
         target.try_push(inst).map_err(|r| UiError::Alloc(r.why))
     }
@@ -367,6 +398,7 @@ impl<A: Allocator + Copy> DrawList<A> {
     /// Push a raw `GlyphInst` into the active layer (`base` or `overlay`).
     #[inline]
     pub fn push_glyph_inst(&mut self, inst: GlyphInst) -> Result<(), UiError> {
+        self.check_clip(inst.clip_info[0])?;
         let target = if self.overlay_mode { &mut self.overlay_glyphs } else { &mut self.glyphs };
         target.try_push(inst).map_err(|r| UiError::Alloc(r.why))
     }
@@ -580,7 +612,6 @@ impl<A: Allocator + Copy> DrawList<A> {
         Ok(cx - x)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_atlas_cell(
         &mut self,
         x: f32,

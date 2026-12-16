@@ -118,10 +118,11 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
         }
     }
 
-    fn mark_paint(&mut self, entity: Entity) {
+    fn mark_paint(&mut self, entity: Entity) -> Result<(), UiError> {
         if !self.dirty_paint.iter().any(|&e| e == entity) {
-            let _ = self.dirty_paint.try_push(entity);
+            self.dirty_paint.try_push(entity).map_err(|r| UiError::Alloc(r.why))?;
         }
+        Ok(())
     }
 
     /// Process a single [`InputEvent`] against the current laid-out UI `world`, `paint_order`,
@@ -359,8 +360,11 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
                 }
 
                 // Walk up from deepest hit entity to nearest scrollable container.
+                // ChildOf and Parent are cycle-checked separately, but parent_of follows both.
+                let mut remaining = world.live_count();
                 let mut cur = hit_canvas;
                 while let Some(ent) = cur {
+                    remaining = remaining.checked_sub(1).ok_or(UiError::CapacityExceeded)?;
                     if let Some(mut scroll) = world.get::<ScrollOffset>(ent)?.copied() {
                         if let Some(cr) = world.get::<ComputedRect>(ent)?.copied() {
                             let max_y = (scroll.content_h - cr.content_rect.h).max(0.0);
@@ -412,7 +416,7 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
                                     }
                                 }
                                 if changed {
-                                    self.mark_paint(f);
+                                    self.mark_paint(f)?;
                                     let action = world.get::<ActionTag>(f)?.map_or(0, |a| a.0);
                                     self.events
                                         .try_push(UiEvent::TextChanged { entity: f, action })
@@ -428,7 +432,8 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
                             }
                         }
                     }
-                    _ => {}
+                    Key::Tab | Key::Delete | Key::ArrowLeft | Key::ArrowRight
+                    | Key::ArrowUp | Key::ArrowDown => {}
                 }
             }
 
@@ -458,7 +463,7 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
                 st.cursor = st.text.len();
             }
         }
-        self.mark_paint(entity);
+        self.mark_paint(entity)?;
         let action = world.get::<ActionTag>(entity)?.map_or(0, |a| a.0);
         self.events
             .try_push(UiEvent::TextChanged { entity, action })
@@ -472,7 +477,7 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
         if kind == WidgetKind::Toggle {
             let next = !world.get::<ToggleState>(entity)?.map_or(false, |t| t.checked);
             world.set_copy(entity, ToggleState { checked: next })?;
-            self.mark_paint(entity);
+            self.mark_paint(entity)?;
             self.events
                 .try_push(UiEvent::ToggleChanged { entity, action, checked: next })
                 .map_err(|r| UiError::Alloc(r.why))?;
@@ -502,7 +507,7 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
         let t = ((pointer_x - track_x0) / track_w).clamp(0.0, 1.0);
         if slider.set_normalized(t) {
             world.set_copy(entity, slider)?;
-            self.mark_paint(entity);
+            self.mark_paint(entity)?;
             let action = world.get::<ActionTag>(entity)?.map_or(0, |a| a.0);
             self.events
                 .try_push(UiEvent::SliderChanged { entity, action, value: slider.value })
@@ -518,13 +523,13 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
         if let Some(prev) = self.hovered {
             if world.is_alive(prev) {
                 let _ = world.remove_tag_typed::<Hovered>(prev)?;
-                self.mark_paint(prev);
+                self.mark_paint(prev)?;
             }
         }
         if let Some(n) = next {
             if world.is_alive(n) {
                 world.add_tag_typed::<Hovered>(n)?;
-                self.mark_paint(n);
+                self.mark_paint(n)?;
             }
         }
         self.hovered = next;
@@ -538,13 +543,13 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
         if let Some(prev) = self.active {
             if world.is_alive(prev) {
                 let _ = world.remove_tag_typed::<Active>(prev)?;
-                self.mark_paint(prev);
+                self.mark_paint(prev)?;
             }
         }
         if let Some(n) = next {
             if world.is_alive(n) {
                 world.add_tag_typed::<Active>(n)?;
-                self.mark_paint(n);
+                self.mark_paint(n)?;
             }
         }
         self.active = next;
@@ -558,13 +563,13 @@ impl<A: Allocator + Copy + 'static> InputState<A> {
         if let Some(prev) = self.focused {
             if world.is_alive(prev) {
                 let _ = world.remove_tag_typed::<Focused>(prev)?;
-                self.mark_paint(prev);
+                self.mark_paint(prev)?;
             }
         }
         if let Some(n) = next {
             if world.is_alive(n) {
                 world.add_tag_typed::<Focused>(n)?;
-                self.mark_paint(n);
+                self.mark_paint(n)?;
             }
         }
         self.focused = next;
@@ -662,6 +667,16 @@ fn cursor_for_entity<A: Allocator + Copy + 'static>(
         | WidgetKind::Toggle
         | WidgetKind::TreeRow
         | WidgetKind::DockTab => CursorHint::Pointer,
-        _ => CursorHint::Default,
+        WidgetKind::Container
+        | WidgetKind::Panel
+        | WidgetKind::Card
+        | WidgetKind::Toolbar
+        | WidgetKind::Badge
+        | WidgetKind::Label
+        | WidgetKind::PropertyRow
+        | WidgetKind::Canvas
+        | WidgetKind::Tooltip
+        | WidgetKind::DockSplit
+        | WidgetKind::DockLeaf => CursorHint::Default,
     })
 }

@@ -94,7 +94,7 @@ impl<'src> Tokenizer<'src> {
             Some(b'?') => Some(self.scan_processing_instruction()),
             Some(b'/') => Some(self.scan_end_tag()),
             Some(b) if b.is_ascii_alphabetic() => Some(self.scan_start_tag(max_attrs)),
-            _ => {
+            Some(_) | None => {
                 // Lone `<` (e.g. `a < b` in prose): emit `<` plus text until the next `<`.
                 let start = self.pos;
                 self.pos = self.pos.saturating_add(1);
@@ -233,7 +233,7 @@ impl<'src> Tokenizer<'src> {
                         }
                         val
                     }
-                    _ => {
+                    Some(_) | None => {
                         let v_start = self.pos;
                         while self.pos < len
                             && bytes.get(self.pos).copied().is_some_and(|c| {
@@ -296,8 +296,7 @@ fn find_closing_raw_tag(src: &str, from: usize, tag: &str) -> Option<usize> {
         {
             let name_start = i.saturating_add(2);
             let name_end = name_start.saturating_add(tlen);
-            if let Some(slice) = src.get(name_start..name_end)
-                && slice.eq_ignore_ascii_case(tag)
+            if src.get(name_start..name_end).is_some_and(|slice| slice.eq_ignore_ascii_case(tag))
                 && bytes
                     .get(name_end)
                     .copied()

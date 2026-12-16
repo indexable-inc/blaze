@@ -28,7 +28,7 @@ impl fmt::Display for Field {
                 Some(call) => write!(f, "{group}[{}]", call.name()),
                 None => write!(f, "{group}[{}]", self.index),
             },
-            _ => write!(f, "{group}[{}]", self.index),
+            Group::Counts | Group::Sizes | Group::FrameBytes | Group::FrameResets => write!(f, "{group}[{}]", self.index),
         }
     }
 }
@@ -280,13 +280,23 @@ pub struct LocksReport<'a> {
 impl fmt::Display for LocksReport<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let locks = &self.used.locks;
-        let (count, ns) = locks.total();
+        // The live table adds modulo u64. Refuse a wrapped report before
+        // computing percentages or subtracting the displayed rows.
+        let total = locks.rows.iter().flatten().try_fold((locks.other_count, locks.other_ns), |(count, ns), row| {
+            Some((count.checked_add(row.contended)?, ns.checked_add(row.ns)?))
+        });
+        let Some((count, ns)) = total else {
+            return f.write_str("locks: OVERFLOWED lock wait count or nanoseconds");
+        };
         write!(f, "locks: {} contended, {} waits {}", locks.named(), Grouped(count), Ns(ns))?;
         if let Some(worker_ns) = self.worker_ns.filter(|ns| *ns > 0) {
             let per_mille = u128::from(ns) * 1000 / u128::from(worker_ns);
             write!(f, " = {}.{}% of {} worker time", per_mille / 10, per_mille % 10, Ns(worker_ns))?;
         }
+        let (mut rest, mut rest_ns) = (count, ns);
         for row in locks.by_wait().iter().flatten().take(REPORT_LOCKS) {
+            rest -= row.contended;
+            rest_ns -= row.ns;
             write!(f, "\n  {:<24} {} waits {}, longest {}", row.lock, Grouped(row.contended), Ns(row.ns), Ns(row.longest_ns))?;
             if row.reads_behind_write > 0 {
                 write!(f, "; {} readers behind a writer", Grouped(row.reads_behind_write))?;
@@ -302,9 +312,6 @@ impl fmt::Display for LocksReport<'_> {
                 write!(f, "; {} with no holder seen", Grouped(row.unseen_holder))?;
             }
         }
-        let shown: u64 = locks.by_wait().iter().flatten().take(REPORT_LOCKS).map(|row| row.contended).sum();
-        let shown_ns: u64 = locks.by_wait().iter().flatten().take(REPORT_LOCKS).map(|row| row.ns).sum();
-        let (rest, rest_ns) = (count.saturating_sub(shown), ns.saturating_sub(shown_ns));
         if rest > 0 {
             write!(f, "\n  {:<24} {} waits {}", "other", Grouped(rest), Ns(rest_ns))?;
         }

@@ -1,0 +1,49 @@
+{
+  "crate": "blaze-bench",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3894,
+  "fixed": [
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Fix bootstrap estimator mismatch, exact-zero median bisection, Walsh pair-count overflow, and NaN/Inf/threshold verdicts",
+      "mechanism": "Used Hodges-Lehmann consistently across all bootstrap sample sizes, bisected ordered f64 bit representations for exact-zero medians, computed Walsh pair counts in u128, and explicitly guarded NaN/Inf and impossible speedup/regression thresholds.",
+      "files": [
+        "crates/blaze-bench/src/stats.rs",
+        "crates/blaze-bench/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Prevent median/percentile float overflow and under-resolved calibration hiding regressions",
+      "mechanism": "Used overflow-safe midpoint and interpolation arithmetic in math.rs and rejected overflowing target durations or insufficient max_batch_iters in harness.rs.",
+      "files": [
+        "crates/blaze-bench/src/harness.rs",
+        "crates/blaze-bench/src/math.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Standalone Wilcoxon truncates above 2,048 samples and diagnostic unpaired Welch can return infinity for distinct constant samples",
+      "files": [
+        "crates/blaze-bench/src/stats.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained no_std interleaved A/B benchmarking and non-parametric statistics crate."
+  },
+  "conclusions": [
+    "Walsh selection remains O(n log U) via <=64 linear passes per rank with zero quadratic storage (#3894).",
+    "Empty-input guards, zero-duration rejection, total-order sorting, #![no_std], #![forbid(unsafe_code)], and Stage-0 compatibility verified (#3894)."
+  ]
+}

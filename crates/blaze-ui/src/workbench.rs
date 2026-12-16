@@ -997,6 +997,9 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
             .world
             .get::<ComputedRect>(self.canvas_ent)?
             .map_or(Rect::new(0.0, 0.0, 640.0, 560.0), |c| c.content_rect);
+        if !bounds.w.is_finite() || !bounds.h.is_finite() {
+            return Err(UiError::InvalidEntity(self.canvas_ent));
+        }
         let w = bounds.w.max(240.0);
         let h = bounds.h.max(220.0);
         let theme = self.ui.theme;
@@ -1051,16 +1054,21 @@ impl<A: Allocator + Copy + 'static> WorkbenchApp<A> {
         let g_rect = Rect::new(8.0, g_top, (w - 16.0).max(40.0), (h - g_top - 8.0).max(80.0));
         tmp.rounded_rect_bordered(g_rect, theme.radius_md, theme.bg, theme.line, 1.0)?;
 
-        // Subtle engineering dot grid
-        let step = 28.0 * self.canvas_zoom;
-        let mut gx = g_rect.x + 18.0;
-        while gx < g_rect.right() - 8.0 {
-            let mut gy = g_rect.y + 34.0;
-            while gy < g_rect.bottom() - 8.0 {
-                tmp.circle(gx, gy, 1.0, 0.0, theme.line)?;
-                gy += step;
+        // Keep a square grid within 256² dots even when a float step would stop advancing.
+        const GRID_AXIS: u16 = 256;
+        let step = (28.0 * self.canvas_zoom).max(g_rect.w.max(g_rect.h) / f32::from(GRID_AXIS));
+        for col in 0..GRID_AXIS {
+            let gx = g_rect.x + 18.0 + f32::from(col) * step;
+            if gx >= g_rect.right() - 8.0 {
+                break;
             }
-            gx += step;
+            for row in 0..GRID_AXIS {
+                let gy = g_rect.y + 34.0 + f32::from(row) * step;
+                if gy >= g_rect.bottom() - 8.0 {
+                    break;
+                }
+                tmp.circle(gx, gy, 1.0, 0.0, theme.line)?;
+            }
         }
 
         let _ = tmp.text_max_width(

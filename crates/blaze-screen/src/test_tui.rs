@@ -32,7 +32,7 @@ use crate::core_meter::{CoreUtilization, write_core_meter};
 use crate::dashboard::{
     FixedStr, RowWriter, bar_eighths, format_timer, push_row, render_rule, sorted_indices, write_progress_bar,
 };
-use crate::encode::{columns as str_cols, encode_erase_lines};
+use crate::encode::{columns as str_cols, encode_erase_lines, painted as write_styled};
 use crate::osc_progress::{OscProgress, write_osc_progress};
 use crate::run_line::{LineBuf, RUN_EVERY_MS, RUN_QUIET_MS};
 
@@ -726,9 +726,9 @@ impl TestTui {
     pub fn seed_suite_counts(&mut self, suite_idx: u8, reused: u32, ignored: u32) {
         self.snapshot.reused = self.snapshot.reused.saturating_add(reused);
         self.snapshot.ignored = self.snapshot.ignored.saturating_add(ignored);
-        if let Some(suite) = self.snapshot.suites.get_mut(usize::from(suite_idx))
-            && usize::from(suite_idx) < usize::from(self.snapshot.suite_count)
-        {
+        let idx = usize::from(suite_idx);
+        if idx < usize::from(self.snapshot.suite_count).min(MAX_SUITES) {
+            let suite = &mut self.snapshot.suites[idx];
             suite.reused = suite.reused.saturating_add(reused);
             suite.ignored = suite.ignored.saturating_add(ignored);
             suite.refresh_state(0, 0);
@@ -740,9 +740,9 @@ impl TestTui {
     pub fn test_started(&mut self, now_ms: u64, suite_idx: u8, test_name: &str) {
         self.advance_clock(now_ms);
         let mut suite_name = FixedStr::EMPTY;
-        if let Some(suite) = self.snapshot.suites.get_mut(usize::from(suite_idx))
-            && usize::from(suite_idx) < usize::from(self.snapshot.suite_count)
-        {
+        let idx = usize::from(suite_idx);
+        if idx < usize::from(self.snapshot.suite_count).min(MAX_SUITES) {
+            let suite = &mut self.snapshot.suites[idx];
             if suite.started_at_ms.is_none() {
                 suite.started_at_ms = Some(self.now_ms);
             }
@@ -771,9 +771,9 @@ impl TestTui {
             self.snapshot.running_count = self.snapshot.running_count.saturating_sub(1);
         }
         let mut suite_name = FixedStr::EMPTY;
-        if let Some(suite) = self.snapshot.suites.get_mut(usize::from(suite_idx))
-            && usize::from(suite_idx) < usize::from(self.snapshot.suite_count)
-        {
+        let idx = usize::from(suite_idx);
+        if idx < usize::from(self.snapshot.suite_count).min(MAX_SUITES) {
+            let suite = &mut self.snapshot.suites[idx];
             suite_name = suite.name;
             if was_running {
                 suite.running = suite.running.saturating_sub(1);
@@ -858,10 +858,10 @@ impl TestTui {
         }
         let suite_len = usize::from(self.snapshot.suite_count).min(MAX_SUITES);
         for suite in &mut self.snapshot.suites[..suite_len] {
-            if suite.running > 0
-                && let Some(started) = suite.started_at_ms
-            {
-                suite.elapsed_ms = self.now_ms.saturating_sub(started);
+            if suite.running > 0 {
+                if let Some(started) = suite.started_at_ms {
+                    suite.elapsed_ms = self.now_ms.saturating_sub(started);
+                }
             }
         }
     }
@@ -1439,9 +1439,7 @@ fn render_wide_body(
             let mut right = RowWriter::new(out, right_w);
             if r == 0 {
                 render_executing_header(&mut right, frame, terminal)?;
-            } else if let Some(rec_start) = recent_start_row
-                && r - 1 >= rec_start
-            {
+            } else if let Some(rec_start) = recent_start_row.filter(|&start| r - 1 >= start) {
                 let rel = (r - 1) - rec_start;
                 if rel == 0 {
                     render_recent_header(&mut right, recent.len(), terminal)?;
@@ -1759,7 +1757,8 @@ fn render_running_test_row(
         RunningSlotKind::Jit { made, found } => {
             let loading_only = made == 0 && found > 0;
             let (tag, tag_token) = if loading_only { ("[cache] ", Token::Path) } else { ("[jit] ", Token::Warning) };
-            let mut body = LineBuf::<96>::new();
+            // Longest suffix is two separators, "loading cached", a u32 and " found".
+            let mut body = LineBuf::<{ SUITE_NAME_BYTES + 38 }>::new();
             let suite = slot.suite.as_str();
             if !suite.is_empty() {
                 body.write_str(suite)?;
@@ -1923,13 +1922,6 @@ fn render_compact_executing_line(
         render_running_test_row(row, first, frame, terminal)
     } else {
         render_jit_row(row, frame, terminal)
-    }
-}
-
-fn write_styled(out: &mut dyn fmt::Write, terminal: &Terminal, token: Token, text: &str) -> fmt::Result {
-    match terminal.sgr(token) {
-        "" => out.write_str(text),
-        code => write!(out, "\x1b[{code}m{text}\x1b[0m"),
     }
 }
 

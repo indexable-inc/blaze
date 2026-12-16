@@ -481,17 +481,14 @@ impl Theme {
             return Ok(false);
         }
         if self.mono {
-            return match fallback {
-                Token::Dim => {
-                    out.write_str("\x1b[2m")?;
-                    Ok(true)
-                }
-                _ if bold => {
-                    out.write_str("\x1b[1m")?;
-                    Ok(true)
-                }
-                _ => Ok(false),
-            };
+            if fallback == Token::Dim {
+                out.write_str("\x1b[2m")?;
+            } else if bold {
+                out.write_str("\x1b[1m")?;
+            } else {
+                return Ok(false);
+            }
+            return Ok(true);
         }
         if terminal.ground == Ground::Light || depth == Depth::Ansi16 {
             let sgr = terminal.sgr(fallback);
@@ -527,8 +524,8 @@ impl Theme {
         }
     }
 
-    /// Writes `text` painted with `rgb` (or `fallback` on 16-color / light terminals), closing
-    /// with `\x1b[0m` whenever SGR was emitted.
+    /// Paints plain text with `rgb` (or `fallback` on 16-color / light terminals), stripping
+    /// control characters and closing with `\x1b[0m` whenever SGR was emitted.
     pub fn write_styled(
         self,
         out: &mut dyn fmt::Write,
@@ -542,7 +539,9 @@ impl Theme {
             return Ok(());
         }
         let styled = self.write_fg(out, terminal, rgb, fallback, bold)?;
-        out.write_str(text)?;
+        for part in text.split(char::is_control) {
+            out.write_str(part)?;
+        }
         if styled {
             out.write_str("\x1b[0m")?;
         }

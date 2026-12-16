@@ -609,10 +609,7 @@ impl TopView {
         } else {
             for r in 0..table_rows {
                 let rank = scroll + r;
-                if let Some(&idx) = order.get(rank)
-                    && rank < proc_count
-                    && let Some(proc_row) = self.snapshot.proc_at(idx)
-                {
+                if let Some(proc_row) = order[..proc_count].get(rank).and_then(|&idx| self.snapshot.proc_at(idx)) {
                     let is_selected = rank == self.selected.min(proc_count - 1);
                     self.render_proc_row(&layout, cols, proc_row, is_selected, terminal, theme, out)?;
                 } else {
@@ -1106,7 +1103,7 @@ impl TopView {
         let _ = detail.write_char(' ');
 
         let inner = cols.saturating_sub(2);
-        let clip_w = detail.as_str().chars().count().min(inner);
+        let clip_w = crate::encode::columns(detail.as_str()).min(inner);
 
         theme.write_styled(out, terminal, theme.border, Token::Dim, false, bl)?;
         let styled = theme.write_fg(out, terminal, theme.text, Token::Code, false)?;
@@ -1452,7 +1449,7 @@ impl TableCells<'_> {
 }
 
 fn write_padded(out: &mut dyn fmt::Write, text: &str, width: usize, right_align: bool) -> fmt::Result {
-    let len = text.chars().count().min(width);
+    let len = crate::encode::columns(text).min(width);
     let pad = width.saturating_sub(len);
     if right_align {
         write_spaces(out, pad)?;
@@ -1463,20 +1460,16 @@ fn write_padded(out: &mut dyn fmt::Write, text: &str, width: usize, right_align:
     }
 }
 
-fn truncate_display(out: &mut dyn fmt::Write, text: &str, max_chars: usize) -> fmt::Result {
-    if max_chars == 0 {
+fn truncate_display(out: &mut dyn fmt::Write, text: &str, width: usize) -> fmt::Result {
+    if width == 0 {
         return Ok(());
     }
-    let total = text.chars().count();
-    if total <= max_chars {
-        return out.write_str(text);
+    if crate::encode::columns(text) <= width {
+        return crate::encode::fitting(out, text, width).map(drop);
     }
-    if max_chars <= 1 {
-        return out.write_char('~');
-    }
-    for ch in text.chars().take(max_chars - 1) {
-        out.write_char(ch)?;
-    }
+    let used = crate::encode::fitting(out, text, width - 1)?;
+    // A wide glyph may leave a spare cell before the truncation marker.
+    write_spaces(out, width - 1 - used)?;
     out.write_char('~')
 }
 
@@ -1497,7 +1490,7 @@ pub fn format_bytes_short(bytes: u64, out: &mut dyn fmt::Write) {
     const MIB: u64 = 1024 * 1024;
     const GIB: u64 = 1024 * 1024 * 1024;
     if bytes >= GIB {
-        let tenths = (bytes.saturating_mul(10) + GIB / 2) / GIB;
+        let tenths = (u128::from(bytes) * 10 + u128::from(GIB / 2)) / u128::from(GIB);
         let _ = write!(out, "{}.{}G", tenths / 10, tenths % 10);
     } else if bytes >= MIB {
         let tenths = (bytes.saturating_mul(10) + MIB / 2) / MIB;

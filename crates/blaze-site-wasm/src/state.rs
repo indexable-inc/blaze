@@ -148,20 +148,26 @@ impl<'a> SiteClient<'a> {
     /// Ingest `search.json` array (`[{"u":"...","t":"...","h":"...","x":"..."}, ...]`).
     pub fn load_search_json(&mut self, json: &str) {
         self.search_docs.clear();
-        let mut rest = json;
-        while let Some(obj_start) = rest.find('{') {
-            rest = &rest[obj_start + 1..];
-            let Some(obj_end) = find_json_object_end(rest) else { break };
-            let obj = &rest[..obj_end];
-            rest = &rest[obj_end + 1..];
-
-            let u = extract_json_field(obj, "u", self.alloc);
-            let t = extract_json_field(obj, "t", self.alloc);
-            let h = extract_json_field(obj, "h", self.alloc);
-            let x = extract_json_field(obj, "x", self.alloc);
-            if !u.is_empty() && !t.is_empty() {
-                self.search_docs.push(SearchDoc { url: u, title: t, heading: h, body: x });
+        let Some(mut rest) = json.trim().strip_prefix('[') else { return };
+        if rest.trim_start() == "]" {
+            return;
+        }
+        loop {
+            let Some(doc) = read_search_doc(&mut rest, self.alloc) else {
+                self.search_docs.clear();
+                return;
+            };
+            if !doc.url.is_empty() && !doc.title.is_empty() {
+                self.search_docs.push(doc);
             }
+            if rest.trim_start() == "]" {
+                return;
+            }
+            let Some(tail) = rest.trim_start().strip_prefix(',') else {
+                self.search_docs.clear();
+                return;
+            };
+            rest = tail;
         }
     }
 
@@ -216,7 +222,7 @@ impl<'a> SiteClient<'a> {
         for &(_, doc_idx) in scored.as_slice().iter().take(12) {
             let doc = &self.search_docs.as_slice()[doc_idx];
             out.push_str("<li><a href=\"");
-            push_html_esc(out, doc.url.as_str());
+            push_html_esc(out, crate::href::safe_href(doc.url.as_str()));
             out.push_str("\"><span class=\"t\">");
             push_html_esc(out, doc.title.as_str());
             if !doc.heading.is_empty() {
@@ -451,41 +457,6 @@ fn push_json_esc<'a>(out: &mut OwnString<Alloc<'a>>, s: &str) {
     }
 }
 
-/// Find the closing `}` of a JSON object body (after its opening `{`), skipping string literals
-/// and nested `{...}` so Rust code blocks inside `"x"` never truncate an entry.
-fn find_json_object_end(s: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    let mut in_str = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_str {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_str = false;
-            }
-        } else {
-            match b {
-                b'"' => in_str = true,
-                b'{' => depth += 1,
-                b'}' => {
-                    if depth == 0 {
-                        return Some(i);
-                    }
-                    depth -= 1;
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    None
-}
-
 fn push_html_esc<'a>(out: &mut OwnString<Alloc<'a>>, s: &str) {
     for ch in s.chars() {
         match ch {
@@ -512,37 +483,88 @@ fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
     false
 }
 
-fn extract_json_field<'a>(obj: &str, key: &str, alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
-    let mut pat = OwnString::with_capacity_in(key.len() + 4, alloc);
-    pat.push('"');
-    pat.push_str(key);
-    pat.push_str("\":\"");
+// The generated search index contains flat objects with string values.
+fn read_search_doc<'a>(rest: &mut &str, alloc: Alloc<'a>) -> Option<SearchDoc<'a>> {
+    *rest = rest.trim_start().strip_prefix('{')?;
+    let mut doc = SearchDoc {
+        url: OwnString::new_in(alloc),
+        title: OwnString::new_in(alloc),
+        heading: OwnString::new_in(alloc),
+        body: OwnString::new_in(alloc),
+    };
+    // Let the caller skip an empty record like any other record missing a title or URL.
+    if let Some(tail) = rest.trim_start().strip_prefix('}') {
+        *rest = tail;
+        return Some(doc);
+    }
+    loop {
+        let key = read_json_string(rest, alloc)?;
+        *rest = rest.trim_start().strip_prefix(':')?;
+        let value = read_json_string(rest, alloc)?;
+        match key.as_str() {
+            "u" => doc.url = value,
+            "t" => doc.title = value,
+            "h" => doc.heading = value,
+            "x" => doc.body = value,
+            _ => {}
+        }
+        if let Some(tail) = rest.trim_start().strip_prefix('}') {
+            *rest = tail;
+            return Some(doc);
+        }
+        *rest = rest.trim_start().strip_prefix(',')?;
+    }
+}
+
+fn hex_quad(chars: &mut core::str::Chars<'_>) -> Option<u32> {
+    let mut value = 0;
+    for _ in 0..4 {
+        value = value * 16 + chars.next()?.to_digit(16)?;
+    }
+    Some(value)
+}
+
+fn read_json_string<'a>(rest: &mut &str, alloc: Alloc<'a>) -> Option<OwnString<Alloc<'a>>> {
+    let mut chars = rest.trim_start().strip_prefix('"')?.chars();
     let mut out = OwnString::new_in(alloc);
-    let Some(pos) = obj.find(pat.as_str()) else { return out };
-    let rest = &obj[pos + pat.len()..];
-    let mut chars = rest.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => break,
-            '\\' => {
-                if let Some(esc) = chars.next() {
-                    out.push(match esc {
-                        'n' => '\n',
-                        't' => '\t',
-                        'r' => '\r',
-                        other => other,
-                    });
-                }
+    loop {
+        match chars.next()? {
+            '"' => {
+                *rest = chars.as_str();
+                return Some(out);
             }
-            other => out.push(other),
+            '\\' => out.push(match chars.next()? {
+                'n' => '\n',
+                't' => '\t',
+                'r' => '\r',
+                'b' => '\u{8}',
+                'f' => '\u{c}',
+                c @ ('"' | '\\' | '/') => c,
+                'u' => {
+                    let mut code = hex_quad(&mut chars)?;
+                    if (0xd800..=0xdbff).contains(&code) {
+                        if chars.next()? != '\\' || chars.next()? != 'u' {
+                            return None;
+                        }
+                        let low = hex_quad(&mut chars)?;
+                        if !(0xdc00..=0xdfff).contains(&low) {
+                            return None;
+                        }
+                        code = 0x10000 + (code - 0xd800) * 1024 + (low - 0xdc00);
+                    }
+                    char::from_u32(code)?
+                }
+                _ => return None,
+            }),
+            c if c < ' ' => return None,
+            c => out.push(c),
         }
     }
-    out
 }
 
 fn fmt_ms_u32<'a>(out: &mut OwnString<Alloc<'a>>, rounded: u32) {
     if rounded >= 10_000 {
-        let tenths = (rounded + 50) / 100;
+        let tenths = rounded / 100 + u32::from(rounded % 100 >= 50);
         let _ = write!(out, "{}.{} s", tenths / 10, tenths % 10);
     } else if rounded >= 1_000 {
         let hundredths = (rounded + 5) / 10;

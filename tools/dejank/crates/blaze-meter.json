@@ -1,0 +1,39 @@
+{
+  "crate": "blaze-meter",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3894,
+  "fixed": [
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Eliminate Linux perf fd 0 sentinel collision, lock eviction/re-entry delta corruption, spread overflow, and reporting sum panics",
+      "mechanism": "Cached typed perf descriptor/error state in os.rs, validated lock-counter continuity across eviction and reinsertion before subtraction, saturated spread stretch counts, checked cumulative totals before formatting, and removed Stage-0 let-chains and finite-enum wildcards.",
+      "files": [
+        "crates/blaze-meter/src/lib.rs",
+        "crates/blaze-meter/src/os.rs",
+        "crates/blaze-meter/src/print.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Live wait/lock tables retain wrapping counter accumulation and already-wrapped single rows cannot be reconstructed during reporting",
+      "files": [
+        "crates/blaze-meter/src/lib.rs",
+        "crates/blaze-meter/src/print.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Minimal bottom-layer metering crate depending only on blaze-sys."
+  },
+  "conclusions": [
+    "System counter deltas saturate, percentage divisors are guarded, perf errors remain typed, and Stage-0 compatibility is verified (#3894)."
+  ]
+}

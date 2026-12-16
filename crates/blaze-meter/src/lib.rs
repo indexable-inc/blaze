@@ -398,7 +398,7 @@ impl Waited {
                 self.other_ns = self.other_ns.wrapping_add(row.ns);
                 self.rows[at] = Some(WaitRow { on, id, count, ns });
             }
-            _ => {
+            Some(_) | None => {
                 self.other_count = self.other_count.wrapping_add(count);
                 self.other_ns = self.other_ns.wrapping_add(ns);
             }
@@ -428,7 +428,7 @@ impl Waited {
             let then = before.rows.iter().flatten().find(|it| it.on == row.on && it.id == row.id);
             let (count, ns) = match then {
                 Some(then) if then.ns <= row.ns && then.count <= row.count => (row.count - then.count, row.ns - then.ns),
-                _ => (row.count, row.ns),
+                Some(_) | None => (row.count, row.ns),
             };
             if count > 0 || ns > 0 {
                 out.rows[at] = Some(WaitRow { count, ns, ..*row });
@@ -650,7 +650,7 @@ impl Locks {
                 self.other_ns = self.other_ns.wrapping_add(old.ns);
                 self.rows[least] = Some(row);
             }
-            _ => {
+            Some(_) | None => {
                 self.other_count = self.other_count.wrapping_add(row.contended);
                 self.other_ns = self.other_ns.wrapping_add(row.ns);
             }
@@ -678,16 +678,24 @@ impl Locks {
         for (at, row) in self.rows.iter().enumerate() {
             let Some(row) = row else { continue };
             let then = before.rows.iter().flatten().find(|it| it.lock == row.lock);
-            let mut got = *row;
-            if let Some(then) = then
-                && then.contended <= row.contended
-                && then.ns <= row.ns
-            {
-                got.contended = row.contended - then.contended;
-                got.ns = row.ns - then.ns;
-                got.reads_behind_write = row.reads_behind_write.wrapping_sub(then.reads_behind_write);
-                got.writes_behind_read = row.writes_behind_read.wrapping_sub(then.writes_behind_read);
-                got.unseen_holder = row.unseen_holder.wrapping_sub(then.unseen_holder);
+            // A lock can be evicted and re-enter under the same name. A new
+            // longest wait must fit in the interval, and the subcounts must
+            // describe a possible subset of the new acquires.
+            let delta = then.and_then(|then| {
+                let mut got = *row;
+                got.contended = row.contended.checked_sub(then.contended)?;
+                got.ns = row.ns.checked_sub(then.ns)?;
+                got.reads_behind_write = row.reads_behind_write.checked_sub(then.reads_behind_write)?;
+                got.writes_behind_read = row.writes_behind_read.checked_sub(then.writes_behind_read)?;
+                got.unseen_holder = row.unseen_holder.checked_sub(then.unseen_holder)?;
+                if (got.contended == 0 && got.ns != 0)
+                    || row.longest_ns < then.longest_ns
+                    || (row.longest_ns > then.longest_ns && row.longest_ns > got.ns)
+                    || got.reads_behind_write.checked_add(got.writes_behind_read)? > got.contended
+                    || got.unseen_holder > got.contended
+                {
+                    return None;
+                }
                 got.longest_ns = row.longest_ns.min(got.ns);
                 got.top = match (row.top, then.top) {
                     (Some(now), Some(old)) if now.doing == old.doing => {
@@ -696,7 +704,9 @@ impl Locks {
                     }
                     (now, _) => now,
                 };
-            }
+                Some(got)
+            });
+            let got = delta.unwrap_or(*row);
             if got.contended > 0 {
                 out.rows[at] = Some(got);
             }
@@ -1449,7 +1459,7 @@ impl Spread {
         }
         self.sum = self.sum.plus(used);
         self.most = self.most.most(used);
-        self.n += 1;
+        self.n = self.n.saturating_add(1);
     }
 
     /// Another spread's stretches (a slice's, joined).
@@ -1465,7 +1475,7 @@ impl Spread {
         }
         self.sum = self.sum.plus(&other.sum);
         self.most = self.most.most(&other.most);
-        self.n += other.n;
+        self.n = self.n.saturating_add(other.n);
     }
 
     /// The mean stretch.

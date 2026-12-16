@@ -82,32 +82,24 @@ mod perf {
 
     use crate::{Reading, Why};
 
-    /// This thread's perf group: 0 before its first snapshot, its leader's descriptor once
-    /// opened, the negated errno once refused (kept, so it is asked once a thread). The
+    /// This thread's perf group: None before its first snapshot, then its leader's descriptor
+    /// (which can be 0) or the reason it was refused, so it is asked once a thread. The
     /// descriptors are this thread's for its life: a thread-local has no destructor here (the
     /// allocator reaches these cells), so a thread's two descriptors close with the process.
     #[thread_local]
-    static GROUP: Cell<i32> = Cell::new(0);
+    static GROUP: Cell<Option<Result<blaze_sys::Fd, blaze_sys::Errno>>> = Cell::new(None);
 
     pub(super) fn read() -> (Reading, Reading) {
-        let mut group = GROUP.get();
-        if group == 0 {
-            group = match blaze_sys::linux::perf_counters_open() {
-                Ok(counters) => {
-                    // Kept open for the thread's life (above): the member's number is not
-                    // needed again, the leader's is read.
-                    let _member = counters.cycles.into_raw();
-                    counters.instructions.into_raw()
-                }
-                Err(errno) => -i32::from(errno.raw()),
-            };
-            GROUP.set(group);
-        }
-        if group < 0 {
-            let why = Reading::Unavailable(Why::Refused(blaze_sys::Errno::from_raw(group.unsigned_abs() as u16).name()));
-            return (why, why);
-        }
-        match blaze_sys::linux::perf_counters_read(blaze_sys::Fd::new(group)) {
+        let group = GROUP.get().unwrap_or_else(|| {
+            let opened = blaze_sys::linux::perf_counters_open().map(|counters| {
+                // Keep both descriptors open. Only the leader is read.
+                let _member = counters.cycles.into_raw();
+                blaze_sys::Fd::new(counters.instructions.into_raw())
+            });
+            GROUP.set(Some(opened));
+            opened
+        });
+        match group.and_then(blaze_sys::linux::perf_counters_read) {
             Ok((instructions, cycles)) => (Reading::Got(instructions), Reading::Got(cycles)),
             Err(errno) => {
                 let why = Reading::Unavailable(Why::Refused(errno.name()));

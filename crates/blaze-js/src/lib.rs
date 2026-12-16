@@ -40,7 +40,7 @@ use parser::SyntaxKind;
 /// Keep scratch buffers and partial results alive until the pass exits, including on error.
 fn scoped<'a, T: DropWith<Alloc<'a>>>(
     #[blaze::consumes] value: T,
-) -> LinearGuard<T, impl FnOnce(T) + use<'a, T>> using alloc: Alloc<'a> {
+) -> LinearGuard<T, impl FnOnce(T)> using alloc: Alloc<'a> {
     LinearGuard::new(value, move |value| value.drop_with(alloc))
 }
 
@@ -114,6 +114,7 @@ impl<'a> DropWith<Alloc<'a>> for EnvBinding {
 pub struct JsCompileLimits {
     pub max_source_bytes: usize,
     pub max_nodes: usize,
+    /// Recursive lowering also enforces the default depth as a hard stack bound.
     pub max_depth: u32,
     pub max_output_bytes: usize,
 }
@@ -269,12 +270,15 @@ pub fn compile_source_to_js(
     source: &str,
     opts: JsCompileOpts,
 ) -> Result<JsEmitOutput, JsEmitError> using alloc: Alloc<'_> {
-    let cst = scoped(cst::Cst::parse(source, opts.limits)?);
+    // The parser can build long chains iteratively, but lowering uses the native stack.
+    let mut limits = opts.limits;
+    limits.max_depth = limits.max_depth.min(JsCompileLimits::DEFAULT.max_depth);
+    let cst = scoped(cst::Cst::parse(source, limits)?);
     let safe = safety::verify_safe_for_js(&cst)?;
-    let mut module = scoped(analysis::ModuleInfo::analyze(&safe, opts.limits)?);
+    let mut module = scoped(analysis::ModuleInfo::analyze(&safe, limits)?);
 
-    let js = scoped(emit_js::emit_js(&cst, &module, opts.limits)?);
-    let dts = scoped(emit_dts::emit_dts(&cst, &module, opts.limits)?);
+    let js = scoped(emit_js::emit_js(&cst, &module, limits)?);
+    let dts = scoped(emit_dts::emit_dts(&cst, &module, limits)?);
 
     let digest = compute_output_digest(js.as_str(), dts.as_str());
 

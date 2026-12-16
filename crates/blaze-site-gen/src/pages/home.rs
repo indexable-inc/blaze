@@ -7,6 +7,7 @@ use core::fmt::Write as _;
 
 use blaze_own::{Alloc, String as OwnString};
 
+use super::push_json_str;
 use crate::html::{HtmlDoc, write_escaped, write_href};
 use crate::schema::{Block, Description, FilmBeat, FilmChapter, FilmNum, FilmText, Served};
 use crate::world::SiteWorld;
@@ -212,6 +213,20 @@ fn write_head_assets<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, title_f
     out.push_str("\" />\n");
 }
 
+// Keep the bundled artwork inline for CSS. Custom artwork is rendered in an
+// image context, with no input bytes interpreted as HTML.
+fn write_artwork<'a>(out: &mut OwnString<Alloc<'a>>, svg: &str, bundled: &str) {
+    if svg.trim() == bundled.trim() {
+        out.push_str(bundled.trim());
+    } else if !svg.is_empty() {
+        out.push_str("<img alt=\"\" src=\"data:image/svg+xml,");
+        for byte in svg.bytes() {
+            let _ = write!(out, "%{byte:02X}");
+        }
+        out.push_str("\" />");
+    }
+}
+
 fn write_bar<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, yc_svg: &str, is_charter: bool) {
     out.push_str("<header class=\"bar\"><div class=\"bar-left\"><a class=\"logo wordmark lnk\" href=\"");
     write_href(out, served, "/");
@@ -230,7 +245,7 @@ fn write_bar<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, yc_svg: &str, i
     out.push_str("</a><span class=\"bar-by\"><span class=\"by-ix\"><span class=\"by-word\" aria-hidden=\"true\">by</span><a class=\"brand-ix lnk\" href=\"https://ix.dev\" aria-label=\"Indexable\" title=\"Indexable\">");
     out.push_str(IX_MARK_SVG);
     out.push_str("</a></span><span class=\"backed\"><a class=\"lnk\" href=\"https://www.ycombinator.com\" target=\"_blank\" rel=\"noopener noreferrer\"><span class=\"ico\" aria-hidden=\"true\">");
-    out.push_str(yc_svg);
+    write_artwork(out, yc_svg, include_str!("../../../blaze-site/assets/yc.svg"));
     out.push_str("</span>Backed by Y Combinator</a></span></span></div><nav class=\"bar-links\" aria-label=\"Primary\">");
     out.push_str("<a class=\"lnk hud-chip\" href=\"");
     write_href(out, served, "/paper.pdf");
@@ -268,46 +283,35 @@ fn write_install_block<'a>(out: &mut OwnString<Alloc<'a>>, served: Served, where
     out.push_str("<span data-gh-stars>3,131</span><span class=\"sr\"> stars</span></span></a></div>\n");
 }
 
-fn write_json_inline_str<'a>(out: &mut OwnString<Alloc<'a>>, s: &str) {
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '<' => out.push_str("\\u003c"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            _ => out.push(c),
-        }
-    }
-    out.push('"');
-}
-
 fn write_film_json<'a>(sw: &SiteWorld<'a>, out: &mut OwnString<Alloc<'a>>) -> Result<(), SiteGenError> {
     out.push_str("{\"chapters\":[");
-    for (ci, &ch_ent) in sw.world.parent_children_slice(sw.film_root).iter().enumerate() {
+    let mut separator = "";
+    for &ch_ent in sw.world.parent_children_slice(sw.film_root) {
         let Some(ch) = sw.world.get::<FilmChapter>(ch_ent)? else { continue };
-        if ci > 0 {
-            out.push(',');
+        if !ch.seconds.is_finite() {
+            return Err(SiteGenError::InvalidData { what: "non-finite chapter duration" });
         }
-        let _ = write!(
-            out,
-            "{{\"id\":\"{}\",\"title\":\"{}\",\"scene\":\"{}\",\"seconds\":{},\"beats\":[",
-            ch.id,
-            ch.title,
-            ch.scene.as_str(),
-            ch.seconds
-        );
+        out.push_str(separator);
+        separator = ",";
+        out.push_str("{\"id\":");
+        push_json_str(out, ch.id);
+        out.push_str(",\"title\":");
+        push_json_str(out, ch.title);
+        out.push_str(",\"scene\":");
+        push_json_str(out, ch.scene.as_str());
+        let _ = write!(out, ",\"seconds\":{},\"beats\":[", ch.seconds);
         let mut bi = 0usize;
         for &kid in sw.world.parent_children_slice(ch_ent) {
             if let Some(beat) = sw.world.get::<FilmBeat>(kid)? {
+                if !beat.from.is_finite() || !beat.to.is_finite() {
+                    return Err(SiteGenError::InvalidData { what: "non-finite beat time" });
+                }
                 if bi > 0 {
                     out.push(',');
                 }
                 bi += 1;
                 out.push_str("{\"text\":");
-                write_json_inline_str(out, beat.text);
+                push_json_str(out, beat.text);
                 let _ = write!(out, ",\"from\":{},\"to\":{}", beat.from, beat.to);
                 if beat.card {
                     out.push_str(",\"card\":true");
@@ -323,7 +327,11 @@ fn write_film_json<'a>(sw: &SiteWorld<'a>, out: &mut OwnString<Alloc<'a>>) -> Re
                     out.push(',');
                 }
                 ni += 1;
-                let _ = write!(out, "\"{}\":{}", num.key, num.value);
+                if !num.value.is_finite() {
+                    return Err(SiteGenError::InvalidData { what: "non-finite film number" });
+                }
+                push_json_str(out, num.key);
+                let _ = write!(out, ":{}", num.value);
             }
         }
         out.push_str("},\"texts\":{");
@@ -334,9 +342,9 @@ fn write_film_json<'a>(sw: &SiteWorld<'a>, out: &mut OwnString<Alloc<'a>>) -> Re
                     out.push(',');
                 }
                 ti += 1;
-                write_json_inline_str(out, txt.key);
+                push_json_str(out, txt.key);
                 out.push(':');
-                write_json_inline_str(out, txt.text);
+                push_json_str(out, txt.text);
             }
         }
         out.push_str("}}");
@@ -374,11 +382,11 @@ pub(crate) fn render_home<'a>(
         .meta_prop("og:title", page_title)
         .meta_prop("og:description", desc);
     if !served.origin.is_empty() {
-        let _ = write!(
-            doc.buf,
-            "<link rel=\"canonical\" href=\"{}{}/\" />\n<meta property=\"og:url\" content=\"{}{}/\" />\n<meta property=\"og:image\" content=\"{}{}/og.png\" />\n",
-            served.origin, served.base, served.origin, served.base, served.origin, served.base
-        );
+        let origin = crate::href::safe_href(served.origin);
+        doc.raw("<link rel=\"canonical\" href=\"").text(origin).text(served.base)
+            .raw("/\" />\n<meta property=\"og:url\" content=\"").text(origin).text(served.base)
+            .raw("/\" />\n<meta property=\"og:image\" content=\"").text(origin).text(served.base)
+            .raw("/og.png\" />\n");
     }
     doc.raw("<link rel=\"preload\" href=\"");
     write_href(&mut doc.buf, served, "/brand/first-fire-phone.webp");
@@ -489,7 +497,7 @@ pub(crate) fn render_home<'a>(
     doc.raw("\" width=\"1200\" height=\"675\" loading=\"lazy\" decoding=\"async\" alt=\"The clearing at night, fire lit.\" /></picture><span class=\"ending-shade\" aria-hidden=\"true\"></span><div class=\"ending-words\"><h2 class=\"title ending-title\" id=\"install-heading\">Install blaze</h2>");
     write_install_block(&mut doc.buf, served, "end");
     doc.raw("<div class=\"sign\" id=\"sign\"><div class=\"letter\"><p class=\"closing\">I hope you enjoy using blaze. If you have any thoughts, please reach out. I would love to work with your team.</p><div class=\"sig-row\"><div class=\"sig-svg\" aria-hidden=\"true\">");
-    doc.raw(inputs.signature_svg);
+    write_artwork(&mut doc.buf, inputs.signature_svg, include_str!("../../../blaze-site/assets/signature.svg"));
     doc.raw("</div>");
     write_px(&mut doc.buf, "px-flame", 48, 48, "flame flame-l");
     doc.raw("</div><p class=\"sign-line\">Andrew Gazelka, CEO of Indexable</p><p class=\"sign-contact\"><a class=\"lnk\" href=\"mailto:andrew@ix.dev\">andrew@ix.dev</a><a class=\"lnk\" href=\"https://x.com/andrewgazelka\" target=\"_blank\" rel=\"noopener noreferrer\">@andrewgazelka on X</a></p></div></div></div></section>\n");

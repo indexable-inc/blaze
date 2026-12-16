@@ -473,7 +473,7 @@ fn emit_link_open<A: Allocator + Copy + 'static>(
             out.try_push_str("#note-")?;
             push_escaped_attr(note.as_str(), out)?;
         } else if !l.href.is_empty() {
-            push_escaped_attr(l.href.as_str(), out)?;
+            push_escaped_attr(crate::href::safe_href(l.href.as_str()), out)?;
         } else {
             out.try_push('#')?;
         }
@@ -511,8 +511,9 @@ fn emit_single_word<A: Allocator + Copy>(w: &Word<A>, out: &mut OwnString<A>) ->
     if let Some(img) = w.image {
         let cls = match img {
             ImageName::Helix => "ico ico-helix",
-            _ if img.is_mask() => "ico ico-mask",
-            _ => "ico",
+            ImageName::Rust | ImageName::X | ImageName::Signature => "ico ico-mask",
+            ImageName::RsFile | ImageName::KindStruct | ImageName::Folder
+            | ImageName::Yc | ImageName::Mail => "ico",
         };
         let h_em = (w.rise + w.drop).max(0.85);
         let va_em = -w.drop;
@@ -583,7 +584,12 @@ fn role_css_class(role: RoleName) -> Option<&'static str> {
         RoleName::TitleMark | RoleName::SubMark => Some("r-mark"),
         RoleName::TipCode => Some("r-tipCode"),
         RoleName::TipPrompt => Some("r-tipPrompt"),
-        _ => None,
+        RoleName::Wordmark | RoleName::Bar | RoleName::Footer | RoleName::Backed
+        | RoleName::Title | RoleName::Label | RoleName::Button | RoleName::Item
+        | RoleName::Sub | RoleName::SubHead | RoleName::Badge | RoleName::RaceWho
+        | RoleName::RaceWhoLead | RoleName::RaceNum | RoleName::RaceNumLead
+        | RoleName::RaceUnit | RoleName::Sign | RoleName::Note | RoleName::TipTitle
+        | RoleName::Tip => None,
     }
 }
 

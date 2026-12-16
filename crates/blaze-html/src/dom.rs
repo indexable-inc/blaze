@@ -43,6 +43,7 @@ pub enum TextAlign {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HtmlLimits {
     pub max_nodes: usize,
+    /// Maximum number of simultaneously open elements, excluding the document root.
     pub max_depth: usize,
     pub max_attrs_per_tag: usize,
 }
@@ -314,14 +315,20 @@ impl Tag {
 
     /// Heading level `1..=6`, if this tag is `<h1>`..`<h6>`.
     pub const fn heading_level(self) -> Option<u8> {
-        match self {
-            Self::H1 => Some(1),
-            Self::H2 => Some(2),
-            Self::H3 => Some(3),
-            Self::H4 => Some(4),
-            Self::H5 => Some(5),
-            Self::H6 => Some(6),
-            _ => None,
+        if let Self::H1 = self {
+            Some(1)
+        } else if let Self::H2 = self {
+            Some(2)
+        } else if let Self::H3 = self {
+            Some(3)
+        } else if let Self::H4 = self {
+            Some(4)
+        } else if let Self::H5 = self {
+            Some(5)
+        } else if let Self::H6 = self {
+            Some(6)
+        } else {
+            None
         }
     }
 }
@@ -421,6 +428,28 @@ impl Document {
         self.nodes.get(id.index())
     }
 
+    // Public arenas may have reordered IDs. Parent checks prevent re-entry from the root;
+    // a second cursor moving twice as fast detects sibling cycles without a visited set.
+    pub(crate) fn children(&self, parent: NodeId) -> impl Iterator<Item = (NodeId, &Node)> {
+        let mut next = self.node(parent).and_then(|node| node.first_child);
+        let mut fast = next;
+        core::iter::from_fn(move || {
+            let id = next.take()?;
+            let child = self.node(id)?;
+            if id == NodeId::ROOT || child.parent != Some(parent) {
+                return None;
+            }
+            next = child.next_sibling;
+            for _ in 0..2 {
+                fast = fast.and_then(|cid| self.node(cid)).and_then(|node| node.next_sibling);
+            }
+            if fast == next {
+                next = None;
+            }
+            Some((id, child))
+        })
+    }
+
     /// Borrow all attributes of element `id`.
     pub fn element_attrs(&self, id: NodeId) -> &[Attr] {
         let Some(node) = self.node(id) else {
@@ -447,9 +476,7 @@ impl Document {
 
     /// Extract explicit text alignment from `align="..."`, `<center>`, or `style="text-align: ..."`.
     pub fn element_align(&self, id: NodeId) -> Option<TextAlign> {
-        if let Some(node) = self.node(id)
-            && matches!(node.kind, NodeKind::Element { tag: Tag::Center, .. })
-        {
+        if matches!(self.node(id)?.kind, NodeKind::Element { tag: Tag::Center, .. }) {
             return Some(TextAlign::Center);
         }
         if let Some(a) = self.attr(id, "align") {
@@ -466,8 +493,8 @@ impl Document {
         }
         if let Some(style) = self.attr(id, "style") {
             for decl in style.split(';') {
-                if let Some((k, v)) = decl.split_once(':')
-                    && k.trim().eq_ignore_ascii_case("text-align")
+                if let Some((_, v)) = decl.split_once(':')
+                    .filter(|(k, _)| k.trim().eq_ignore_ascii_case("text-align"))
                 {
                     let val = v.trim();
                     if val.eq_ignore_ascii_case("center") {
@@ -491,29 +518,17 @@ impl Document {
         let mut matched_src: Option<&str> = None;
         let mut fallback_img: Option<NodeId> = None;
 
-        let mut cur = self.node(picture_id).and_then(|n| n.first_child);
-        while let Some(cid) = cur {
-            let Some(child) = self.node(cid) else {
-                break;
-            };
+        for (cid, child) in self.children(picture_id) {
             if let NodeKind::Element { tag, .. } = child.kind {
-                match tag {
-                    Tag::Source if matched_src.is_none() => {
-                        let media = self.attr(cid, "media").unwrap_or("");
-                        if media_matches_scheme(media, scheme)
-                            && let Some(srcset) = self.attr(cid, "srcset")
-                            && let Some(url) = first_srcset_url(srcset)
-                        {
-                            matched_src = Some(url);
-                        }
+                if tag == Tag::Source && matched_src.is_none() {
+                    let media = self.attr(cid, "media").unwrap_or("");
+                    if media_matches_scheme(media, scheme) {
+                        matched_src = self.attr(cid, "srcset").and_then(first_srcset_url);
                     }
-                    Tag::Img if fallback_img.is_none() => {
-                        fallback_img = Some(cid);
-                    }
-                    _ => {}
+                } else if tag == Tag::Img && fallback_img.is_none() {
+                    fallback_img = Some(cid);
                 }
             }
-            cur = child.next_sibling;
         }
 
         let img_id = fallback_img;
@@ -582,6 +597,9 @@ impl Document {
 /// Parse an HTML5 document or fragment into an arena [`Document`] using `alloc`.
 pub fn parse_html(src: &str, limits: HtmlLimits) -> Document using alloc: Alloc<'_> {
     let mut nodes = Vec::new();
+    if limits.max_nodes == 0 {
+        return Document { nodes, attrs: Vec::new(), truncated: true };
+    }
     nodes.push(Node {
         parent: None,
         first_child: None,
@@ -614,6 +632,14 @@ pub fn parse_html(src: &str, limits: HtmlLimits) -> Document using alloc: Alloc<
                 let tag = Tag::from_name(name);
                 apply_implicit_closes(&mut open, tag);
 
+                // Flattening would expose descendants of non-visual elements as siblings.
+                let opens = !self_closing && !tag.is_void();
+                // The root occupies one slot, so open.len() is the incoming element's depth.
+                if opens && open.len() > limits.max_depth {
+                    attrs.drop_with(alloc);
+                    doc.truncated = true;
+                    break;
+                }
                 let attr_start = u32::try_from(doc.attrs.len()).unwrap_or(u32::MAX);
                 let mut attr_count: u32 = 0;
                 for raw_attr in attrs.iter() {
@@ -635,11 +661,10 @@ pub fn parse_html(src: &str, limits: HtmlLimits) -> Document using alloc: Alloc<
                 if let Some(new_id) = doc.append_node(
                     parent,
                     NodeKind::Element { tag, tag_name, attr_start, attr_len: attr_count },
-                ) && !self_closing
-                    && !tag.is_void()
-                    && open.len() < limits.max_depth
-                {
-                    open.push((new_id, tag));
+                ) {
+                    if opens {
+                        open.push((new_id, tag));
+                    }
                 }
             }
             Token::EndTag { name } => {
@@ -655,9 +680,7 @@ pub fn parse_html(src: &str, limits: HtmlLimits) -> Document using alloc: Alloc<
                     if let Some(&(nid, open_tag)) = open.get(idx) {
                         let matched = if tag != Tag::Unknown {
                             open_tag == tag
-                        } else if let Some(node) = doc.node(nid)
-                            && let NodeKind::Element { ref tag_name, .. } = node.kind
-                        {
+                        } else if let Some(Node { kind: NodeKind::Element { tag_name, .. }, .. }) = doc.node(nid) {
                             tag_name.as_str().eq_ignore_ascii_case(name)
                         } else {
                             false
@@ -682,40 +705,25 @@ pub fn parse_html(src: &str, limits: HtmlLimits) -> Document using alloc: Alloc<
 }
 
 fn apply_implicit_closes(open: &mut Vec<(NodeId, Tag)>, incoming: Tag) {
-    if incoming.closes_p()
-        && let Some(&(_, Tag::P)) = open.last()
-    {
+    if incoming.closes_p() && matches!(open.last(), Some(&(_, Tag::P))) {
         let _ = open.pop();
     }
-    match incoming {
-        Tag::Li => {
-            if let Some(&(_, Tag::Li)) = open.last() {
-                let _ = open.pop();
-            }
+    if matches!((incoming, open.last()),
+        (Tag::Li, Some(&(_, Tag::Li)))
+        | (Tag::Dt | Tag::Dd, Some(&(_, Tag::Dt | Tag::Dd)))
+        | (Tag::Td | Tag::Th, Some(&(_, Tag::Td | Tag::Th)))
+    ) {
+        let _ = open.pop();
+    } else if incoming == Tag::Tr {
+        while let Some(&(_, Tag::Td | Tag::Th | Tag::Tr)) = open.last() {
+            let _ = open.pop();
         }
-        Tag::Dt | Tag::Dd => {
-            if let Some(&(_, Tag::Dt | Tag::Dd)) = open.last() {
-                let _ = open.pop();
-            }
+    } else if matches!(incoming, Tag::Thead | Tag::Tbody | Tag::Tfoot) {
+        while let Some(&(_, Tag::Td | Tag::Th | Tag::Tr | Tag::Thead | Tag::Tbody | Tag::Tfoot)) =
+            open.last()
+        {
+            let _ = open.pop();
         }
-        Tag::Td | Tag::Th => {
-            if let Some(&(_, Tag::Td | Tag::Th)) = open.last() {
-                let _ = open.pop();
-            }
-        }
-        Tag::Tr => {
-            while let Some(&(_, Tag::Td | Tag::Th | Tag::Tr)) = open.last() {
-                let _ = open.pop();
-            }
-        }
-        Tag::Thead | Tag::Tbody | Tag::Tfoot => {
-            while let Some(&(_, Tag::Td | Tag::Th | Tag::Tr | Tag::Thead | Tag::Tbody | Tag::Tfoot)) =
-                open.last()
-            {
-                let _ = open.pop();
-            }
-        }
-        _ => {}
     }
 }
 

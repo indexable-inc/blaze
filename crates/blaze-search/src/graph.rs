@@ -141,16 +141,16 @@ impl<A: Allocator + Clone> EntityGraph<A> {
             0.85
         };
         let tol = if eps.is_finite() && eps > 0.0 { eps } else { 1e-6 };
-        let inv_n = 1.0 / (f64::from(u32::try_from(doc_count).unwrap_or(1)) as f32);
+        let inv_n = 1.0 / doc_count as f64;
 
-        // Build normalized teleportation vector.
+        // Repeated finite f32 weights can overflow before normalization.
         let mut teleport = Vec::with_capacity_in(doc_count, self.alloc.clone());
-        teleport.resize(doc_count, 0.0f32);
+        teleport.resize(doc_count, 0.0f64);
         let mut seed_sum = 0.0f64;
         for &(doc_id, w) in seeds {
             if w.is_finite() && w > 0.0 {
                 if let Some(slot) = teleport.get_mut(doc_id.index()) {
-                    *slot += w;
+                    *slot += f64::from(w);
                     seed_sum += f64::from(w);
                 }
             }
@@ -158,7 +158,7 @@ impl<A: Allocator + Clone> EntityGraph<A> {
         if seed_sum > 0.0 {
             let inv_seed = 1.0 / seed_sum;
             for slot in teleport.iter_mut() {
-                *slot = (f64::from(*slot) * inv_seed) as f32;
+                *slot *= inv_seed;
             }
         } else {
             for slot in teleport.iter_mut() {
@@ -168,18 +168,18 @@ impl<A: Allocator + Clone> EntityGraph<A> {
 
         // Compute outgoing weight sum per document.
         let mut out_sum = Vec::with_capacity_in(doc_count, self.alloc.clone());
-        out_sum.resize(doc_count, 0.0f32);
+        out_sum.resize(doc_count, 0.0f64);
         for edge in self.edges.iter() {
             let s = edge.src.index();
             let t = edge.dst.index();
             if s < doc_count && t < doc_count && s != t && edge.weight.is_finite() && edge.weight > 0.0 {
                 if let Some(slot) = out_sum.get_mut(s) {
-                    *slot += edge.weight;
+                    *slot += f64::from(edge.weight);
                 }
             }
         }
 
-        rank.resize(doc_count, inv_n);
+        rank.resize(doc_count, inv_n as f32);
         let mut next = Vec::with_capacity_in(doc_count, self.alloc.clone());
         next.resize(doc_count, 0.0f32);
 
@@ -193,7 +193,7 @@ impl<A: Allocator + Clone> EntityGraph<A> {
 
             let base_scale = (1.0 - f64::from(d)) + f64::from(d) * dangling_mass;
             for (dst_slot, &tp) in next.iter_mut().zip(teleport.iter()) {
-                *dst_slot = (base_scale * f64::from(tp)) as f32;
+                *dst_slot = (base_scale * tp) as f32;
             }
 
             for edge in self.edges.iter() {
@@ -204,7 +204,7 @@ impl<A: Allocator + Clone> EntityGraph<A> {
                     let src_rank = rank.get(s).copied().unwrap_or(0.0);
                     if os > 0.0 {
                         if let Some(dst_slot) = next.get_mut(t) {
-                            *dst_slot += d * src_rank * (edge.weight / os);
+                            *dst_slot += d * src_rank * (f64::from(edge.weight) / os) as f32;
                         }
                     }
                 }
@@ -223,7 +223,7 @@ impl<A: Allocator + Clone> EntityGraph<A> {
         // Normalize so mean authority across all documents equals 1.0.
         let total_mass: f64 = rank.iter().map(|&v| f64::from(v)).sum();
         if total_mass > 0.0 {
-            let scale = f64::from(u32::try_from(doc_count).unwrap_or(1)) / total_mass;
+            let scale = doc_count as f64 / total_mass;
             for slot in rank.iter_mut() {
                 *slot = (f64::from(*slot) * scale) as f32;
             }

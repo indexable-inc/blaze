@@ -6,7 +6,7 @@ use core::cmp::Ordering;
 use core::fmt::Write as _;
 
 use blaze_data::{Int, Map as DataMap, ToValue, Value};
-use blaze_hash::{FixedState, Map, MapOpts};
+use blaze_hash::{FixedState, Map, MapOpts, OrderSet, OrderSetOpts};
 use blaze_own::{Alloc, String, Vec};
 
 use crate::graph::{EntityGraph, authority_boost};
@@ -55,6 +55,7 @@ impl<'a> QueryBranch<'a> {
 }
 
 /// Signal fusion weights for [`SearchQuery`].
+/// A non-finite weight disables that signal.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct SignalWeights {
     pub lexical: f32,
@@ -204,7 +205,7 @@ impl<'a> SearchQuery<'a> {
 
 /// Transparent additive per-signal breakdown explaining why a hit ranked where it did.
 ///
-/// Every component is the exact weighted contribution added into [`ScoreBreakdown::total`].
+/// Components and their total saturate at the finite bounds of `f32`.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct ScoreBreakdown {
     pub lexical: f32,
@@ -567,6 +568,8 @@ fn signed_log1p(x: f32) -> f32 {
 struct Posting {
     doc_id: DocId,
     field_tf: [u16; FieldKind::COUNT],
+    // Backlink into this document's indexed_terms for constant-time swap removal.
+    doc_slot: u32,
 }
 
 /// Indexed document metadata + owned term list for clean O(doc_terms) re-indexing on upsert.
@@ -578,13 +581,14 @@ struct DocRecord<A: Allocator> {
     script: ScriptKind,
     updated_ms: u64,
     field_lengths: [u32; FieldKind::COUNT],
-    indexed_terms: Vec<u32, A>,
+    // (term ID, slot in that term's posting list)
+    indexed_terms: Vec<(u32, u32), A>,
 }
 
 /// Candidate accumulator during a search query.
 struct CandidateAcc<A: Allocator> {
-    lexical_raw: f32,
-    rrf_raw: f32,
+    lexical_raw: f64,
+    rrf_raw: f64,
     external_raw: f32,
     matched_term_ids: Vec<u32, A>,
 }
@@ -648,32 +652,11 @@ impl<A: Allocator + Clone> SearchEngine<A> {
 
     /// Inserts a new document or replaces an existing document with the same URI in place
     /// (preserving its [`DocId`] so graph edges and behavioral events remain attached).
+    ///
+    /// # Panics
+    ///
+    /// If a new document or distinct term would exceed the corresponding 32-bit ID space.
     pub fn upsert_doc(&mut self, input: DocInput<'_>) -> DocId {
-        let existing = self.uri_to_id.get(input.uri).copied();
-        let doc_id = match existing {
-            Some(id) => {
-                self.remove_doc_postings(id);
-                id
-            }
-            None => {
-                let id = DocId(u32::try_from(self.docs.len()).unwrap_or(u32::MAX));
-                self.uri_to_id
-                    .insert(String::from_str_in(input.uri, self.alloc.clone()), id);
-                self.docs.push(DocRecord {
-                    id,
-                    uri: String::from_str_in(input.uri, self.alloc.clone()),
-                    namespace: String::from_str_in(input.namespace, self.alloc.clone()),
-                    kind: input.kind,
-                    script: ScriptKind::Other,
-                    updated_ms: input.updated_ms,
-                    field_lengths: [0; FieldKind::COUNT],
-                    indexed_terms: Vec::new_in(self.alloc.clone()),
-                });
-                self.authority_dirty = true;
-                id
-            }
-        };
-
         // Tokenize all fields into per-term per-field counts and track dominant script.
         let mut doc_terms: Map<u32, [u16; FieldKind::COUNT], FixedState, A> = Map::new(MapOpts {
             hasher: FixedState,
@@ -715,6 +698,32 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             });
         }
 
+        // Finish interning before replacing any postings. An exhausted ID space
+        // must never alias another document or invalidate its reverse links.
+        let doc_id = match self.uri_to_id.get(input.uri).copied() {
+            Some(id) => {
+                self.remove_doc_postings(id);
+                id
+            }
+            None => {
+                let id = DocId(u32::try_from(self.docs.len()).expect("document ID space exhausted"));
+                self.uri_to_id
+                    .insert(String::from_str_in(input.uri, self.alloc.clone()), id);
+                self.docs.push(DocRecord {
+                    id,
+                    uri: String::from_str_in(input.uri, self.alloc.clone()),
+                    namespace: String::from_str_in(input.namespace, self.alloc.clone()),
+                    kind: input.kind,
+                    script: ScriptKind::Other,
+                    updated_ms: input.updated_ms,
+                    field_lengths: [0; FieldKind::COUNT],
+                    indexed_terms: Vec::new_in(self.alloc.clone()),
+                });
+                self.authority_dirty = true;
+                id
+            }
+        };
+
         let dominant = dominant_script_from_counts(&script_counts);
         for (total, &added) in self.total_field_lengths.iter_mut().zip(field_lengths.iter()) {
             *total = total.saturating_add(u64::from(added));
@@ -722,10 +731,12 @@ impl<A: Allocator + Clone> SearchEngine<A> {
 
         let mut indexed_terms = Vec::with_capacity_in(doc_terms.len(), self.alloc.clone());
         for (&term_id, &field_tf) in doc_terms.iter() {
-            indexed_terms.push(term_id);
-            if let Some(list) = self.postings.get_mut(term_id as usize) {
-                list.push(Posting { doc_id, field_tf });
-            }
+            let list = &mut self.postings[term_id as usize];
+            // At most one posting per distinct (term ID, document ID) pair.
+            let doc_slot = u32::try_from(indexed_terms.len()).expect("more terms than term IDs");
+            let slot = u32::try_from(list.len()).expect("more postings than document IDs");
+            indexed_terms.push((term_id, slot));
+            list.push(Posting { doc_id, field_tf, doc_slot });
         }
 
         if let Some(rec) = self.docs.get_mut(doc_id.index()) {
@@ -754,9 +765,11 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         for (total, &sub) in self.total_field_lengths.iter_mut().zip(old_lengths.iter()) {
             *total = total.saturating_sub(u64::from(sub));
         }
-        for term_id in old_terms.iter().copied() {
-            if let Some(list) = self.postings.get_mut(term_id as usize) {
-                list.retain(|p| p.doc_id != doc_id);
+        for &(term_id, slot) in old_terms.iter() {
+            let list = &mut self.postings[term_id as usize];
+            list.remove_swap(slot as usize);
+            if let Some(moved) = list.get(slot as usize) {
+                self.docs[moved.doc_id.index()].indexed_terms[moved.doc_slot as usize].1 = slot;
             }
         }
     }
@@ -766,7 +779,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         if let Some(&id) = self.term_to_id.get(term) {
             return id;
         }
-        let id = u32::try_from(self.terms.len()).unwrap_or(u32::MAX);
+        let id = u32::try_from(self.terms.len()).expect("term ID space exhausted");
         self.terms.push(String::from_str_in(term, self.alloc.clone()));
         self.postings.push(Vec::new_in(self.alloc.clone()));
         self.term_to_id
@@ -893,7 +906,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         };
 
         // Precompute average field lengths across corpus.
-        let n_f64 = f64::from(u32::try_from(doc_count).unwrap_or(1));
+        let n_f64 = doc_count as f64;
         let mut avg_field_len = [1.0f32; FieldKind::COUNT];
         for (dst, &total) in avg_field_len.iter_mut().zip(self.total_field_lengths.iter()) {
             let avg = (total as f64) / n_f64;
@@ -907,27 +920,39 @@ impl<A: Allocator + Clone> SearchEngine<A> {
         });
 
         // Collect unique query signatures for Navboost lookup across main query + branches.
-        let mut query_sigs: Vec<u64, A> = Vec::new_in(self.alloc.clone());
+        let mut query_sigs = OrderSet::new(OrderSetOpts {
+            hasher: FixedState,
+            alloc: self.alloc.clone(),
+            capacity: None,
+        });
         let main_sig = query_signature(query.text);
         if main_sig != 0 {
-            query_sigs.push(main_sig);
+            query_sigs.insert(main_sig);
         }
 
-        for branch in branches {
+        // Filters are shared by all branches. A term's first posting walk therefore
+        // records every matching document, even if later branches score it again.
+        let mut last_branch = Map::new(MapOpts {
+            hasher: FixedState,
+            alloc: self.alloc.clone(),
+            capacity: None,
+        });
+        for (branch_idx, branch) in branches.iter().enumerate() {
             if !branch.weight.is_finite() || branch.weight <= 0.0 {
                 continue;
             }
             let b_sig = query_signature(branch.terms);
-            if b_sig != 0 && !query_sigs.as_slice().contains(&b_sig) {
-                query_sigs.push(b_sig);
+            if b_sig != 0 {
+                query_sigs.insert(b_sig);
             }
 
             // Collect unique term IDs for this branch.
-            let mut branch_terms: Vec<u32, A> = Vec::new_in(self.alloc.clone());
+            let mut branch_terms = Vec::new_in(self.alloc.clone());
             for_each_token(branch.terms, |tok, _, _, _| {
                 if let Some(&tid) = self.term_to_id.get(tok) {
-                    if !branch_terms.as_slice().contains(&tid) {
-                        branch_terms.push(tid);
+                    let previous = last_branch.insert(tid, branch_idx);
+                    if previous != Some(branch_idx) {
+                        branch_terms.push((tid, previous.is_none()));
                     }
                 }
             });
@@ -941,14 +966,14 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                 capacity: None,
             });
 
-            for &tid in branch_terms.iter() {
+            for &(tid, first_branch) in branch_terms.iter() {
                 let Some(posting_list) = self.postings.get(tid as usize) else {
                     continue;
                 };
                 if posting_list.is_empty() {
                     continue;
                 }
-                let df = f64::from(u32::try_from(posting_list.len()).unwrap_or(1));
+                let df = posting_list.len() as f64;
                 let idf = blaze_math::ln(1.0 + (n_f64 - df + 0.5) / (df + 0.5)) as f32;
 
                 for posting in posting_list.iter() {
@@ -981,7 +1006,7 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                     }
 
                     if let Some(cand) = candidates.get_mut(&posting.doc_id) {
-                        if !cand.matched_term_ids.as_slice().contains(&tid) {
+                        if first_branch {
                             cand.matched_term_ids.push(tid);
                         }
                     } else {
@@ -1011,10 +1036,11 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             });
 
             for (rank_zero, &(doc_id, bm25f)) in ranked.iter().enumerate() {
-                let rank_one = f64::from(u32::try_from(rank_zero + 1).unwrap_or(u32::MAX)) as f32;
-                let rrf_contrib = branch.weight / (rrf_k + rank_one);
+                let rank_one = (rank_zero + 1) as f64;
+                let weight = f64::from(branch.weight);
+                let rrf_contrib = weight / (f64::from(rrf_k) + rank_one);
                 if let Some(cand) = candidates.get_mut(&doc_id) {
-                    cand.lexical_raw += branch.weight * bm25f;
+                    cand.lexical_raw += weight * f64::from(bm25f);
                     cand.rrf_raw += rrf_contrib;
                 }
             }
@@ -1121,15 +1147,22 @@ impl<A: Allocator + Clone> SearchEngine<A> {
             let raw_recency =
                 decay_factor(rec.updated_ms, query.now_ms, query.recency_half_life_ms);
 
-            let lexical = w.lexical * blaze_math::lnf(1.0 + cand.lexical_raw.max(0.0));
-            let rrf = w.lexical * cand.rrf_raw * (rrf_k + 1.0);
-            let graph_authority = w.graph_authority * authority_boost(pr);
-            let frecency = w.frecency * signed_log1p(raw_frecency);
-            let navboost_vote = w.navboost_vote * raw_navboost;
-            let recency = w.recency * raw_recency;
-            let external = w.external * cand.external_raw;
-            let total =
-                lexical + rrf + graph_authority + frecency + navboost_vote + recency + external;
+            // Wide products prevent finite branch and signal weights overflowing
+            // before the log or cancelling in the sum as infinity - infinity.
+            let narrow = |x: f64| x.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32;
+            let weighted = |weight: f32, value: f64| {
+                if weight.is_finite() { f64::from(weight) * value } else { 0.0 }
+            };
+            let lexical = weighted(w.lexical, blaze_math::ln(1.0 + cand.lexical_raw));
+            let rrf = weighted(w.lexical, cand.rrf_raw * (f64::from(rrf_k) + 1.0));
+            let graph_authority = weighted(w.graph_authority, f64::from(authority_boost(pr)));
+            let frecency = weighted(w.frecency, f64::from(signed_log1p(raw_frecency)));
+            let navboost_vote = weighted(w.navboost_vote, f64::from(raw_navboost));
+            let recency = weighted(w.recency, f64::from(raw_recency));
+            let external = weighted(w.external, f64::from(cand.external_raw));
+            let total = narrow(
+                lexical + rrf + graph_authority + frecency + navboost_vote + recency + external,
+            );
 
             let mut matched_terms =
                 Vec::with_capacity_in(cand.matched_term_ids.len(), self.alloc.clone());
@@ -1148,13 +1181,13 @@ impl<A: Allocator + Clone> SearchEngine<A> {
                 script: rec.script,
                 score: total,
                 breakdown: ScoreBreakdown {
-                    lexical,
-                    rrf,
-                    graph_authority,
-                    frecency,
-                    navboost_vote,
-                    recency,
-                    external,
+                    lexical: narrow(lexical),
+                    rrf: narrow(rrf),
+                    graph_authority: narrow(graph_authority),
+                    frecency: narrow(frecency),
+                    navboost_vote: narrow(navboost_vote),
+                    recency: narrow(recency),
+                    external: narrow(external),
                     total,
                 },
                 matched_terms,

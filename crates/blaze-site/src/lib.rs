@@ -13,6 +13,7 @@
 #![deny(blaze::std_use)]
 
 pub mod error;
+mod href;
 pub mod html;
 pub mod layout;
 pub mod model;

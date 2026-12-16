@@ -833,8 +833,9 @@ impl<'a> RowWriter<'a> {
     }
 }
 
-pub(super) fn format_timer(ms: u64) -> Result<LineBuf<16>, fmt::Error> {
-    let mut buf = LineBuf::<16>::new();
+pub(super) fn format_timer(ms: u64) -> Result<LineBuf<24>, fmt::Error> {
+    // u64::MAX milliseconds takes 15 minute digits plus "mSSs".
+    let mut buf = LineBuf::<24>::new();
     write_timer(&mut buf, ms)?;
     Ok(buf)
 }
@@ -1074,8 +1075,7 @@ fn render_header_title(
     let sep = if frame.unicode { " · " } else { " - " };
     let glyph = if frame.unicode { spinner(frame.elapsed_ms) } else { "> " };
 
-    let mut cmd_buf = LineBuf::<32>::new();
-    write!(cmd_buf, "blaze {}", frame.command)?;
+    let prefix = "blaze ";
     let target = frame.target.filter(|s| !s.is_empty());
 
     // Format right-hand status cluster into stack buffers to measure exact width.
@@ -1104,7 +1104,7 @@ fn render_header_title(
         right_w += sep_w + str_cols(rss.as_str());
     }
 
-    let left_base_w = 1 + str_cols(glyph) + str_cols(cmd_buf.as_str());
+    let left_base_w = 1 + str_cols(glyph) + prefix.len() + str_cols(frame.command);
     let budget = row.budget;
     let show_right = left_base_w + 2 + right_w <= budget;
     let show_rss_fit = show_right && show_rss;
@@ -1121,7 +1121,13 @@ fn render_header_title(
 
     row.write_plain(" ")?;
     row.write_painted(terminal, Token::Running, glyph)?;
-    row.write_painted(terminal, Token::Emphasis, cmd_buf.as_str())?;
+    let room = row.remaining();
+    if room > 0 {
+        row.used += styled(row.out, terminal, Token::Emphasis, |out| {
+            let used = fitting(out, prefix, room)?;
+            Ok(used + fitting(out, frame.command, room - used)?)
+        })?;
+    }
 
     if let Some(target_str) = target {
         let target_room = if effective_right_w > 0 {
@@ -1196,9 +1202,8 @@ fn render_header_progress(
         } else {
             write!(counts, "{clamped}/{} ({pct}%)", snap.total)?;
         }
-    } else {
-        counts.write_str(snap.verb)?;
     }
+    let counts_text = if snap.total == 0 { snap.verb } else { counts.as_str() };
 
     let rate = format_rate(frame.throughput.items_per_sec_x10())?;
 
@@ -1212,7 +1217,7 @@ fn render_header_progress(
     let mut spark = LineBuf::<128>::new();
     frame.throughput.write_sparkline(spark_target_w, frame.unicode, &mut spark)?;
 
-    let counts_w = str_cols(counts.as_str());
+    let counts_w = str_cols(counts_text);
     let rate_w = str_cols(rate.as_str());
     let spark_w = str_cols(spark.as_str());
     let cache_w = str_cols(cache_buf.as_str());
@@ -1247,7 +1252,7 @@ fn render_header_progress(
     row.write_plain(" ")?;
     write_progress_bar(row, terminal, frame.unicode, eighths, bar_cells, false)?;
     row.write_plain("  ")?;
-    row.write_painted(terminal, Token::Number, counts.as_str())?;
+    row.write_painted(terminal, Token::Number, counts_text)?;
     if show_rate {
         row.write_plain("  ")?;
         row.write_painted(terminal, Token::Dim, rate.as_str())?;
@@ -1279,7 +1284,7 @@ pub(super) fn render_rule(
             row.fill_char(terminal, Token::Dim, glyph, 1)?;
             row.fill_char(terminal, Token::Dim, dash, total.saturating_sub(col + 1))
         }
-        _ => row.fill_char(terminal, Token::Dim, dash, total),
+        Some(_) | None => row.fill_char(terminal, Token::Dim, dash, total),
     }
 }
 
@@ -1426,9 +1431,7 @@ fn render_phase_pipeline(
     };
 
     let mut emitted = 0usize;
-    if use_prefix
-        && let Some(ref chip) = prefix_chip
-    {
+    if let (true, Some(chip)) = (use_prefix, prefix_chip.as_ref()) {
         let cw = str_cols(chip.as_str());
         if row.remaining() >= cw {
             row.write_painted(terminal, Token::Success, chip.as_str())?;
@@ -1501,9 +1504,7 @@ fn render_phase_pipeline(
         }
     }
 
-    if use_suffix
-        && let Some(ref chip) = suffix_chip
-    {
+    if let (true, Some(chip)) = (use_suffix, suffix_chip.as_ref()) {
         let cw = str_cols(chip.as_str());
         let need_sep = emitted > 0;
         let needed = cw + if need_sep { sep_w } else { 0 };

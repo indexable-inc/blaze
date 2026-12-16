@@ -253,16 +253,20 @@ pub fn log_ratio_to_speedup_pct(log_ratio: f64) -> f64 {
 /// negative log-ratio threshold `ln(1 - bps / 10_000)`.
 #[inline]
 fn speedup_bps_to_log_ratio(bps: i64) -> f64 {
-    let frac = (i64_to_f64(bps) / 10_000.0).clamp(-0.999_999, 0.999_999);
-    ln(1.0 - frac)
+    // Preserve the finite equivalence margin when Faster is disabled.
+    if bps >= 10_000 {
+        return ln(1.0 - 0.999_999);
+    }
+    ln(i64_to_f64(10_000 - bps) / 10_000.0)
 }
 
 /// Converts a slowdown threshold in basis points (`bps > 0` means slower) into the corresponding
 /// positive log-ratio threshold `ln(1 + bps / 10_000)`.
 #[inline]
 fn regression_bps_to_log_ratio(bps: i64) -> f64 {
-    let frac = (i64_to_f64(bps) / 10_000.0).max(0.0);
-    ln(1.0 + frac)
+    // Compare against the same single division used for the measured ratio.
+    // The validated nonnegative i64 plus 10_000 always fits in u64.
+    ln(u64_to_f64(10_000 + bps.unsigned_abs()) / 10_000.0)
 }
 
 /// Computes MAD and IQR of an already-sorted slice using a caller-provided scratch buffer of equal
@@ -286,26 +290,22 @@ fn mad_and_iqr_sorted(sorted: &[f64], scratch: &mut [f64]) -> (f64, f64) {
 }
 
 /// Counts pairs `(i, j)` with `0 <= i <= j < sorted.len()` such that
-/// `sorted[i] + sorted[j] <= target_sum` in `O(N)` time using a monotone two-pointer walk.
-fn count_walsh_le(sorted: &[f64], target_sum: f64) -> u64 {
+/// their average is at most `target` in `O(N)` time using a monotone two-pointer walk.
+fn count_walsh_le(sorted: &[f64], target: f64) -> u128 {
     let n = sorted.len();
     if n == 0 {
         return 0;
     }
-    let mut count = 0u64;
+    let mut count = 0u128;
     let mut j = n - 1;
     let mut i = 0usize;
-    while i < n {
-        while j > i && sorted[i] + sorted[j] > target_sum {
+    while i <= j {
+        while j > i && sorted[i].midpoint(sorted[j]) > target {
             j -= 1;
         }
-        if sorted[i] + sorted[j] <= target_sum {
+        if sorted[i].midpoint(sorted[j]) <= target {
             let span = (j - i) + 1;
-            let span_u64 = match u64::try_from(span) {
-                Ok(v) => v,
-                Err(_) => u64::MAX,
-            };
-            count = count.saturating_add(span_u64);
+            count += u128::try_from(span).expect("slice span fits in u128");
         } else {
             break;
         }
@@ -316,34 +316,38 @@ fn count_walsh_le(sorted: &[f64], target_sum: f64) -> u64 {
 
 /// Finds the 1-indexed `rank`-th smallest Walsh average `0.5 * (sorted[i] + sorted[j])` (`i <= j`)
 /// via 64 iterations of bisection in `O(N)` memoryless steps.
-fn select_walsh_average(sorted: &[f64], rank: u64) -> f64 {
+fn select_walsh_average(sorted: &[f64], rank: u128) -> f64 {
     let n = sorted.len();
     if n == 0 {
         return 0.0;
     }
-    let mut lo = sorted[0];
-    let mut hi = sorted[n - 1];
-    if lo == hi {
-        return lo;
+    if sorted[0] == sorted[n - 1] {
+        return sorted[0];
     }
-    let mut iter = 0u8;
-    while iter < 64 {
-        let mid = 0.5 * (lo + hi);
-        if mid == lo || mid == hi {
-            break;
-        }
-        if count_walsh_le(sorted, 2.0 * mid) >= rank {
+    // Bisect representable values. Arithmetic bisection can leave a nonzero
+    // residual at an exact zero median, changing a strict gate decision.
+    const SIGN: u64 = 1 << 63;
+    let key = |x: f64| {
+        let bits = x.to_bits();
+        if bits & SIGN == 0 { bits ^ SIGN } else { !bits }
+    };
+    let value = |k: u64| f64::from_bits(if k & SIGN == 0 { !k } else { k ^ SIGN });
+    let mut lo = key(sorted[0]);
+    let mut hi = key(sorted[n - 1]);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if count_walsh_le(sorted, value(mid)) >= rank {
             hi = mid;
         } else {
-            lo = mid;
+            lo = mid + 1;
         }
-        iter += 1;
     }
-    0.5 * (lo + hi)
+    value(lo)
 }
 
 /// Exact Hodges-Lehmann location estimator (median of all `N*(N+1)/2` Walsh averages
 /// `(d_i + d_j) / 2`, `i <= j`) over a sorted slice `sorted`.
+/// Returns NaN if any Walsh average is undefined.
 pub fn hodges_lehmann_sorted(sorted: &[f64]) -> f64 {
     let n = sorted.len();
     if n == 0 {
@@ -352,17 +356,20 @@ pub fn hodges_lehmann_sorted(sorted: &[f64]) -> f64 {
     if n == 1 {
         return sorted[0];
     }
-    let n_u64 = match u64::try_from(n) {
-        Ok(v) => v,
-        Err(_) => return median_sorted(sorted),
-    };
-    let total_pairs = n_u64.saturating_mul(n_u64.saturating_add(1)) / 2;
+    // In total order NaNs sort at the ends. Opposite infinities also give
+    // an unordered average, which invalidates the monotone rank predicate.
+    if sorted[0].midpoint(sorted[n - 1]).is_nan() {
+        return f64::NAN;
+    }
+    // Widen before multiplying. Even a 2^32-element slice overflows u64 here.
+    let len = u128::try_from(n).expect("slice length fits in u128");
+    let total_pairs = len * (len + 1) / 2;
     if total_pairs % 2 == 1 {
         select_walsh_average(sorted, total_pairs / 2 + 1)
     } else {
         let a = select_walsh_average(sorted, total_pairs / 2);
         let b = select_walsh_average(sorted, total_pairs / 2 + 1);
-        0.5 * (a + b)
+        a.midpoint(b)
     }
 }
 
@@ -551,9 +558,8 @@ fn sift_down_indices(order: &mut [u16], keys: &[f64], mut root: usize, end: usiz
 /// Deterministic seeded paired bootstrap percentile confidence interval over paired log-ratios.
 ///
 /// Resamples `diffs` with replacement `resamples` times using `SplitMix64`, computing the exact
-/// Hodges-Lehmann location estimator on each resample (matching the point estimator so point
-/// estimate and CI are always estimator-aligned; for very large `n > 256`, uses sample median
-/// which converges identically to Hodges-Lehmann at `O(N log N)` cost).
+/// Hodges-Lehmann location estimator on each resample. On skewed data the ordinary sample
+/// median can converge to a different value and conceal a regression.
 fn paired_bootstrap_ci(
     diffs: &[f64],
     sample_buf: &mut [f64],
@@ -575,11 +581,7 @@ fn paired_bootstrap_ci(
             i += 1;
         }
         sort_f64(&mut sample_buf[..n]);
-        estimates[r] = if n <= 256 {
-            hodges_lehmann_sorted(&sample_buf[..n])
-        } else {
-            median_sorted(&sample_buf[..n])
-        };
+        estimates[r] = hodges_lehmann_sorted(&sample_buf[..n]);
         r += 1;
     }
 
@@ -633,7 +635,8 @@ fn classify_verdict(
 
     // Statistically significant speedup: candidate faster, p <= max_p_value, CI strictly < 0, and
     // point estimate beats min_speedup_bps.
-    if wilcoxon.two_sided_p <= policy.max_p_value
+    if policy.min_speedup_bps < 10_000
+        && wilcoxon.two_sided_p <= policy.max_p_value
         && ci.upper_log_ratio < 0.0
         && hl_log_ratio <= min_speedup_lr
     {

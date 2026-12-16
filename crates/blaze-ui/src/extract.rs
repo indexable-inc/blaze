@@ -228,7 +228,12 @@ pub fn patch_entity_gpu<A: Allocator + Copy + 'static>(
     scratch.begin_frame(draw.viewport.size[0], draw.viewport.size[1], draw.viewport.dpr, time)?;
     let mut num_buf = OwnString::new_in(world.alloc());
     if !cr.rect.is_empty() {
-        extract_single_entity(world, entity, cr, theme, time, &mut num_buf, scratch)?;
+        // Retained clip IDs refer to the live frame. Lend its table in O(1)
+        // and restore both buffers before propagating an extraction error.
+        core::mem::swap(&mut scratch.clips, &mut draw.clips);
+        let result = extract_single_entity(world, entity, cr, theme, time, &mut num_buf, scratch);
+        core::mem::swap(&mut scratch.clips, &mut draw.clips);
+        result?;
     }
 
     let (new_rects, new_glyphs) = if cr.layer > 0 {
@@ -257,7 +262,8 @@ const fn entity_slack(kind: WidgetKind) -> (u32, u32) {
         | WidgetKind::PropertyRow
         | WidgetKind::Tooltip => (2, 32),
         WidgetKind::Panel | WidgetKind::Card | WidgetKind::Toolbar => (1, 0),
-        _ => (0, 0),
+        WidgetKind::Container | WidgetKind::Canvas | WidgetKind::DockSplit
+        | WidgetKind::DockLeaf | WidgetKind::DockTab => (0, 0),
     }
 }
 
@@ -554,7 +560,8 @@ fn extract_single_entity<A: Allocator + Copy + 'static>(
                 }
             }
         }
-        _ => {}
+        WidgetKind::Container | WidgetKind::Panel | WidgetKind::Card | WidgetKind::Toolbar
+        | WidgetKind::DockSplit | WidgetKind::DockLeaf | WidgetKind::DockTab => {}
     }
 
     // Subtle scrollbar thumb for scrollable containers whose content overflows vertically.

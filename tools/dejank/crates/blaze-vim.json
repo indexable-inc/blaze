@@ -1,0 +1,51 @@
+{
+  "crate": "blaze-vim",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3894,
+  "fixed": [
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Fix operator/motion count overflow, EOF deletion, stale visual anchors, empty-register paste, counted J/G/cw, and unsafe dot-repeat replay",
+      "mechanism": "Separated operator and motion counts with saturating multiplication and progress guards, validated ranges before mutation, fixed counted J and empty final-line yank registers, and discarded truncated or failed dot-repeat recordings.",
+      "files": [
+        "crates/blaze-vim/src/engine.rs",
+        "crates/blaze-vim/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Eliminate quadratic cursor/join scans and delimiter/paragraph text-object overflows",
+      "mechanism": "Traversed intervening chars/lines directly, collapsed counted joins into a single buffer replacement, fixed >64 delimiter tracking and enclosing-pair fallback, guarded paragraph count overflow, and removed casts/let-chains/wildcards.",
+      "files": [
+        "crates/blaze-vim/src/buffer.rs",
+        "crates/blaze-vim/src/engine.rs",
+        "crates/blaze-vim/src/objects.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Quote text-object resolution retains a 32-pair limit and very large repeated pastes remain allocator-bounded",
+      "files": [
+        "crates/blaze-vim/src/objects.rs",
+        "crates/blaze-vim/src/engine.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Self-contained modal editing engine over pluggable TextBuffer and TextObjectResolver traits."
+  },
+  "conclusions": [
+    "Preserves #![no_std], #![forbid(unsafe_code)], explicit allocators, UTF-8 byte-offset invariants, and Stage-0 compatibility (#3894).",
+    "Added regression tests for multiplied counts, Unicode EOF deletion with undo/redo, counted J, and empty-line yank/paste (#3894)."
+  ]
+}

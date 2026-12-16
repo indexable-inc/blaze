@@ -1,0 +1,79 @@
+{
+  "crate": "blaze-screen",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3894,
+  "fixed": [
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Prevent terminal control injection across command, status, test, process, and themed output boundaries",
+      "mechanism": "Escaped or filtered raw control characters before writing untrusted labels, paths, and arguments into ANSI/OSC output.",
+      "files": [
+        "crates/blaze-screen/src/encode.rs",
+        "crates/blaze-screen/src/run_line.rs",
+        "crates/blaze-screen/src/test_tui.rs",
+        "crates/blaze-screen/src/theme.rs",
+        "crates/blaze-screen/src/top_view.rs"
+      ]
+    },
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Preserve grapheme-cluster boundaries and column accounting during wide-char and suffix clipping",
+      "mechanism": "Measured and emitted whole grapheme clusters via shared width and fitting_tail helpers in encode.rs.",
+      "files": [
+        "crates/blaze-screen/src/encode.rs",
+        "crates/blaze-screen/src/split_pane.rs",
+        "crates/blaze-screen/src/top_view.rs"
+      ]
+    },
+    {
+      "pr": 3894,
+      "lane": "H50",
+      "severity": "P1",
+      "summary": "Eliminate fixed-buffer exhaustion mid-DEC-2026 sync update, telemetry/timer overflow, and sparse cursor-up mismatch",
+      "mechanism": "Streamed long command/verb text, sized numeric buffers for max representable values, used checked/bounded telemetry and timer math, counted actual emitted status rows, and removed Stage-0 let-chains/wildcards.",
+      "files": [
+        "crates/blaze-screen/src/core_meter.rs",
+        "crates/blaze-screen/src/dashboard.rs",
+        "crates/blaze-screen/src/encode.rs",
+        "crates/blaze-screen/src/run_line.rs",
+        "crates/blaze-screen/src/split_pane.rs",
+        "crates/blaze-screen/src/test_tui.rs",
+        "crates/blaze-screen/src/top_view.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Fragmented child PTY output can interleave with dock redraws and generic sparkline capacities above 255 exceed internal counters",
+      "files": [
+        "crates/blaze-screen/src/split_pane.rs",
+        "crates/blaze-screen/src/core_meter.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P2",
+      "summary": "Long test names can prevent executing-slot removal and full-width top-view rows can clip rightmost border during EL clearing",
+      "files": [
+        "crates/blaze-screen/src/test_tui.rs",
+        "crates/blaze-screen/src/top_view.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Cohesive sans-IO terminal rendering crate; shared display-width and clipping primitives belong in encode.rs."
+  },
+  "conclusions": [
+    "Preserves #![no_std], #![forbid(unsafe_code)], public APIs, and Stage-0 mblaze compatibility with zero let-chains or finite-enum wildcards (#3894).",
+    "No unbounded history growth or quadratic redraw cliffs found in static audit (#3894)."
+  ]
+}

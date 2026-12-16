@@ -121,7 +121,7 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
     s.rule(".lnk-u:hover", &[("color", "var(--fire-ink)")]);
     s.rule("a:focus-visible,button:focus-visible,[tabindex]:focus-visible", &[("outline", "3px solid var(--focus)"), ("outline-offset", "3px")]);
     s.rule(".ico", &[("display", "inline-flex"), ("align-items", "center"), ("height", "1.1em"), ("line-height", "1")]);
-    s.rule(".ico svg", &[("height", "100%"), ("width", "auto"), ("display", "block")]);
+    s.rule(".ico svg, .ico img", &[("height", "100%"), ("width", "auto"), ("display", "block")]);
     s.rule(".page", &[("max-width", "1440px"), ("margin", "0 auto"), ("padding", "0 var(--gutter) 56px"), ("box-sizing", "border-box")]);
     s.rule(".page-doc", &[("max-width", "calc(720px + 2 * var(--gutter))")]);
 
@@ -403,7 +403,7 @@ pub(crate) fn emit_home_css<'a>(alloc: Alloc<'a>) -> OwnString<Alloc<'a>> {
     s.rule(".closing", &[("margin", "0 0 18px"), ("font", "500 19px/1.5 var(--sans)"), ("color", "var(--hud-ink)")]);
     s.rule(".sig-row", &[("display", "flex"), ("align-items", "center"), ("gap", "20px"), ("margin-bottom", "10px")]);
     s.rule(".sig-svg", &[("width", "150px"), ("color", "var(--hud-ink)")]);
-    s.rule(".sig-svg svg", &[("width", "100%"), ("height", "auto"), ("display", "block"), ("fill", "currentColor")]);
+    s.rule(".sig-svg svg, .sig-svg img", &[("width", "100%"), ("height", "auto"), ("display", "block"), ("fill", "currentColor")]);
     s.rule(".sign-line,.sign-contact", &[("margin", "0"), ("font-size", "var(--fs-small)"), ("line-height", "1.6"), ("color", "var(--crt-dim)")]);
     s.rule(".sign-contact", &[("display", "flex"), ("gap", "0 24px"), ("flex-wrap", "wrap")]);
     s.rule(".sign-contact .lnk", &[("color", "var(--hud-ink)"), ("text-decoration", "underline"), ("text-decoration-color", "var(--crt-fire)")]);

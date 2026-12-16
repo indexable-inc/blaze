@@ -228,7 +228,7 @@ pub fn build_og_scene<A: Allocator + Copy + 'static>(
             while j > 0 {
                 let swap = match (bullet_runs.get(j - 1), bullet_runs.get(j)) {
                     (Some(a), Some(b)) => a.0 > b.0,
-                    _ => false,
+                    (None, None) | (None, Some(_)) | (Some(_), None) => false,
                 };
                 if !swap {
                     break;

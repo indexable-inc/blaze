@@ -161,15 +161,10 @@ pub fn normal_line_last_char(s: &str, idx: usize) -> usize {
 /// Clamp `idx` to a valid Normal-mode cursor offset on its current line (never sitting on `\n`
 /// unless the line is empty, and never at `s.len()` unless the line is empty).
 pub fn clamp_normal_cursor(s: &str, idx: usize) -> usize {
-    if s.is_empty() {
-        return 0;
-    }
     let i = clamp_boundary(s, idx);
-    let lb = line_bounds(s, i);
-    if lb.start == lb.end {
-        lb.start
-    } else if i >= lb.end {
-        prev_char(s, lb.end)
+    let at_end = i == s.len() || s.as_bytes()[i] == b'\n';
+    if at_end && i > 0 && s.as_bytes()[i - 1] != b'\n' {
+        prev_char(s, i)
     } else {
         i
     }
@@ -185,30 +180,34 @@ pub fn line_col(s: &str, idx: usize) -> (usize, usize) {
     let i = clamp_boundary(s, idx);
     let before = &s[..i];
     let line = before.bytes().filter(|&b| b == b'\n').count();
-    let lb = line_bounds(s, i);
-    let col = s[lb.start..i].chars().count();
-    (line, col)
+    (line, line_column(s, i))
+}
+
+/// Vertical motions need only the column, independent of the number of preceding lines.
+pub(crate) fn line_column(s: &str, idx: usize) -> usize {
+    let before = &s[..clamp_boundary(s, idx)];
+    let start = before.rfind('\n').map_or(0, |p| p + 1);
+    before[start..].chars().count()
 }
 
 /// Move up or down `delta` lines while attempting to preserve `target_col`.
 pub fn move_vertical(s: &str, idx: usize, delta: isize, target_col: usize, normal_clamp: bool) -> usize {
-    let (cur_line, _) = line_col(s, idx);
-    let total_lines = s.bytes().filter(|&b| b == b'\n').count() + 1;
-    let next_line = if delta < 0 {
-        cur_line.saturating_sub(delta.unsigned_abs())
-    } else {
-        (cur_line + delta as usize).min(total_lines - 1)
-    };
-    let mut start = 0usize;
-    for (li, part) in s.split('\n').enumerate() {
-        if li == next_line {
-            let off = nth_char_offset(part, target_col);
-            let raw = start + off;
-            return if normal_clamp { clamp_normal_cursor(s, raw) } else { raw };
+    let mut line = line_bounds(s, idx);
+    for _ in 0..delta.unsigned_abs() {
+        if delta < 0 {
+            if line.start == 0 {
+                break;
+            }
+            line = line_bounds(s, line.start - 1);
+        } else {
+            if line.end == s.len() {
+                break;
+            }
+            line = line_bounds(s, line.end + 1);
         }
-        start += part.len() + 1;
     }
-    if normal_clamp { clamp_normal_cursor(s, s.len()) } else { s.len() }
+    let raw = line.start + nth_char_offset(&s[line.start..line.end], target_col);
+    if normal_clamp { clamp_normal_cursor(s, raw) } else { raw }
 }
 
 // =============================================================================
@@ -319,9 +318,7 @@ pub fn motion_word_end_backward(s: &str, idx: usize, big_word: bool) -> usize {
         return 0;
     }
     let start_cls = char_at(s, i).map(|c| classify(c, big_word));
-    if let Some(cls) = start_cls
-        && cls != CharClass::Whitespace
-    {
+    if let Some(cls) = start_cls.filter(|&cls| cls != CharClass::Whitespace) {
         // Step past the beginning of the current word.
         while i > 0 {
             let p = prev_char(s, i);
@@ -349,9 +346,7 @@ pub fn motion_match_bracket(s: &str, idx: usize) -> Option<usize> {
     let mut i = clamp_boundary(s, idx);
     let mut open_pos = None;
     while i < lb.end {
-        if let Some(ch) = char_at(s, i)
-            && matches!(ch, '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>')
-        {
+        if let Some(ch @ ('(' | ')' | '[' | ']' | '{' | '}' | '<' | '>')) = char_at(s, i) {
             open_pos = Some((i, ch));
             break;
         }

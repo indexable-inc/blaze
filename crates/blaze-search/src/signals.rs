@@ -4,6 +4,7 @@
 use core::alloc::Allocator;
 use core::fmt;
 
+use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::Vec;
 
 use crate::model::{ActorKind, DocId, EventKind, SignalEvent};
@@ -184,13 +185,19 @@ fn navboost_event_weight(kind: EventKind) -> f32 {
 /// and BLAKE3-verified `BSG1` binary serialization.
 pub struct SignalLedger<A: Allocator + Clone> {
     events: Vec<SignalEvent, A>,
+    // Sparse IDs, with positions in append order to preserve floating-point summation order.
+    by_doc: Map<DocId, Vec<usize, A>, FixedState, A>,
     alloc: A,
 }
 
 impl<A: Allocator + Clone> SignalLedger<A> {
     /// Creates an empty signal ledger in `alloc`.
     pub fn new_in(alloc: A) -> Self {
-        Self { events: Vec::new_in(alloc.clone()), alloc }
+        Self {
+            events: Vec::new_in(alloc.clone()),
+            by_doc: Map::new(MapOpts { hasher: FixedState, alloc: alloc.clone(), capacity: None }),
+            alloc,
+        }
     }
 
     /// Number of recorded events.
@@ -214,7 +221,20 @@ impl<A: Allocator + Clone> SignalLedger<A> {
     /// Appends a raw behavioral event.
     #[inline]
     pub fn record_event(&mut self, event: SignalEvent) {
+        self.events.reserve(1);
+        self.by_doc
+            .entry(event.doc_id)
+            .or_insert_with(|| Vec::new_in(self.alloc.clone()))
+            .push(self.events.len());
         self.events.push(event);
+    }
+
+    fn doc_events(&self, doc_id: DocId) -> impl Iterator<Item = &SignalEvent> {
+        self.by_doc
+            .get(&doc_id)
+            .into_iter()
+            .flat_map(|positions| positions.iter())
+            .map(move |&pos| &self.events[pos])
     }
 
     /// Records a query-specific thumbs-up or thumbs-down vote from a human or LLM actor.
@@ -227,7 +247,7 @@ impl<A: Allocator + Clone> SignalLedger<A> {
         up: bool,
     ) {
         let sig = query_signature(query);
-        self.events.push(SignalEvent {
+        self.record_event(SignalEvent {
             ts_ms,
             actor,
             kind: if up { EventKind::VoteUp } else { EventKind::VoteDown },
@@ -239,12 +259,10 @@ impl<A: Allocator + Clone> SignalLedger<A> {
     /// Computes the exponentially decayed frecency score for `doc_id` at `now_ms`.
     pub fn frecency_score(&self, doc_id: DocId, now_ms: u64, half_life_ms: u64) -> f32 {
         let mut sum = 0.0f64;
-        for ev in self.events.iter() {
-            if ev.doc_id == doc_id {
-                let w = f64::from(frecency_event_weight(ev.kind));
-                let decay = f64::from(decay_factor(ev.ts_ms, now_ms, half_life_ms));
-                sum += w * decay;
-            }
+        for ev in self.doc_events(doc_id) {
+            let w = f64::from(frecency_event_weight(ev.kind));
+            let decay = f64::from(decay_factor(ev.ts_ms, now_ms, half_life_ms));
+            sum += w * decay;
         }
         sum as f32
     }
@@ -261,8 +279,8 @@ impl<A: Allocator + Clone> SignalLedger<A> {
             return 0.0;
         }
         let mut sum = 0.0f64;
-        for ev in self.events.iter() {
-            if ev.doc_id == doc_id && ev.query_sig == Some(query_sig) {
+        for ev in self.doc_events(doc_id) {
+            if ev.query_sig == Some(query_sig) {
                 let w = f64::from(navboost_event_weight(ev.kind));
                 let decay = f64::from(decay_factor(ev.ts_ms, now_ms, half_life_ms));
                 sum += w * decay;
@@ -363,7 +381,8 @@ impl<A: Allocator + Clone> SignalLedger<A> {
             return Err(LedgerError::ChecksumMismatch);
         }
 
-        let mut events = Vec::with_capacity_in(count, alloc.clone());
+        let mut ledger = Self::new_in(alloc);
+        ledger.events.reserve_exact(count);
         let records = body.get(BSG1_HEADER_LEN..).ok_or(LedgerError::Truncated)?;
         for chunk in records.chunks_exact(BSG1_RECORD_LEN) {
             let ts_ms = read_u64_le(chunk, 0).ok_or(LedgerError::Truncated)?;
@@ -391,10 +410,10 @@ impl<A: Allocator + Clone> SignalLedger<A> {
                 other => return Err(LedgerError::UnknownEventTag(other)),
             };
             let query_sig = if has_sig != 0 { Some(sig_val) } else { None };
-            events.push(SignalEvent { ts_ms, actor, kind, doc_id, query_sig });
+            ledger.record_event(SignalEvent { ts_ms, actor, kind, doc_id, query_sig });
         }
 
-        Ok(Self { events, alloc })
+        Ok(ledger)
     }
 }
 

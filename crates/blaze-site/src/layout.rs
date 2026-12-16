@@ -169,7 +169,16 @@ impl<'a, A: Allocator + Copy> LayoutCtx<'a, A> {
         match role {
             RoleName::Title => self.title_size,
             RoleName::TitleMark => 0.62 * self.title_size,
-            _ => {
+            RoleName::Wordmark | RoleName::Bar | RoleName::Footer | RoleName::Backed
+            | RoleName::Label | RoleName::Cmd | RoleName::CmdDim | RoleName::CmdFaint
+            | RoleName::CmdPrompt | RoleName::Button | RoleName::Item | RoleName::Sub
+            | RoleName::SubHead | RoleName::SubMark | RoleName::Code | RoleName::CodeArg
+            | RoleName::CodeProg | RoleName::CodeMark | RoleName::CodePrompt | RoleName::Badge
+            | RoleName::RsText | RoleName::RsKw | RoleName::RsFn | RoleName::RsTy
+            | RoleName::RsParam | RoleName::RsMark | RoleName::RaceWho | RoleName::RaceWhoLead
+            | RoleName::RaceNum | RoleName::RaceNumLead | RoleName::RaceUnit | RoleName::Sign
+            | RoleName::Note | RoleName::TipTitle | RoleName::Tip | RoleName::TipCode
+            | RoleName::TipPrompt => {
                 let s = role.spec();
                 if self.narrow {
                     s.narrow.unwrap_or(s.size)
@@ -226,7 +235,7 @@ fn measure_boxes<A: Allocator + Copy>(
         let in_chip = |other: Option<&Word<A>>| -> bool {
             match (w.chip, other.and_then(|o| o.chip)) {
                 (Some(a), Some(b)) => a == b,
-                _ => false,
+                (None, None) | (None, Some(_)) | (Some(_), None) => false,
             }
         };
         let gap = w.space * size;
@@ -304,7 +313,11 @@ fn balance_width<A: Allocator + Copy>(bs: &[WordBox], max_w: f32, alloc: A) -> R
     let mut lo = 0.0f32;
     let mut hi = max_w;
     while hi - lo > 0.25 {
-        let mid = (lo + hi) * 0.5;
+        let mid = lo + (hi - lo) * 0.5;
+        // Adjacent f32 widths can be more than a quarter pixel apart.
+        if !(lo < mid && mid < hi) {
+            break;
+        }
         if break_lines(bs, mid, alloc)?.len() <= count {
             hi = mid;
         } else {
@@ -358,6 +371,7 @@ struct LayoutOut<'a, A: Allocator + Copy> {
     chars: OwnVec<CharBox, A>,
     links: OwnVec<OwnVec<Rect, A>, A>,
     parts: OwnVec<Option<Rect>, A>,
+    part_count: usize,
     block: u32,
     item: Option<u32>,
     sep: Option<char>,
@@ -378,6 +392,7 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
             chars: OwnVec::new_in(alloc),
             links,
             parts: OwnVec::new_in(alloc),
+            part_count: 0,
             block: 0,
             item: None,
             sep: None,
@@ -647,7 +662,10 @@ impl<'a, A: Allocator + Copy> LayoutOut<'a, A> {
                     let x0 = left + bi.x + bi.lead;
                     let x1 = left + bj.x + bj.lead + bj.body;
                     let pbox = Rect::new(x0, baseline - ma, x1 - x0, ma + md);
-                    let pid_u = usize::try_from(pid).unwrap_or(0);
+                    let pid_u = usize::try_from(pid).map_err(|_| SiteError::InvalidModel)?;
+                    if pid_u >= self.part_count {
+                        return Err(SiteError::InvalidModel);
+                    }
                     while self.parts.len() <= pid_u {
                         self.parts.try_push(None).map_err(|r| SiteError::Alloc(r.why))?;
                     }
@@ -829,6 +847,7 @@ pub fn layout_page<A: Allocator + Copy>(
     win: Viewport,
     alloc: A,
 ) -> Result<PageLayout<A>, SiteError> {
+    model.validate_items(alloc)?;
     let ctx = LayoutCtx::new(win, table);
     let mut out = LayoutOut::new(ctx, model.links.len(), alloc)?;
     let cw = (width - 2.0 * PAD).max(160.0);
@@ -925,7 +944,8 @@ pub fn layout_page<A: Allocator + Copy>(
                 pend = 0.0;
                 y = out.para(words.as_slice(), RoleName::Label, PAD, cw, y, false)?;
             }
-            Block::Command { words, button: btn_words, copied: cpd_words, .. } => {
+            Block::Command { words, parts, button: btn_words, copied: cpd_words, .. } => {
+                out.part_count = parts.len();
                 let m = if prev_was_label { 10.0 } else { 28.0 };
                 y += pend.max(m);
                 pend = 0.0;
@@ -1002,6 +1022,7 @@ pub fn layout_page<A: Allocator + Copy>(
                     cb,
                     EmitOpts { final_line: true, base_size: ctx.size(RoleName::Cmd), button: None, tail_to: None },
                 )?;
+                out.part_count = 0;
                 y += h;
             }
             Block::List { items } => {

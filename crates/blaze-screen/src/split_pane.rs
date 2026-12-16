@@ -562,11 +562,8 @@ impl ActiveWorkerSlots {
     /// Marks `(worker_id, tier)` as actively compiling `symbol` since `now_ms`.
     pub fn begin_worker(&mut self, worker_id: u16, tier: JitTier, symbol: &str, now_ms: u64) {
         let entry = WorkerSlot::new(worker_id, tier, symbol, now_ms);
-        for slot in &mut self.slots {
-            if let Some(existing) = slot
-                && existing.worker_id == worker_id
-                && existing.tier == tier
-            {
+        for existing in self.slots.iter_mut().flatten() {
+            if existing.worker_id == worker_id && existing.tier == tier {
                 *existing = entry;
                 self.version = self.version.wrapping_add(1);
                 return;
@@ -588,10 +585,7 @@ impl ActiveWorkerSlots {
     pub fn end_worker(&mut self, worker_id: u16, tier: JitTier, compiled: bool) {
         let mut found = false;
         for slot in &mut self.slots {
-            if let Some(existing) = slot
-                && existing.worker_id == worker_id
-                && existing.tier == tier
-            {
+            if matches!(slot, Some(existing) if existing.worker_id == worker_id && existing.tier == tier) {
                 *slot = None;
                 found = true;
                 break;
@@ -1213,10 +1207,10 @@ fn encode_dock_rows(ctx: &DockRenderCtx<'_>, out: &mut dyn fmt::Write) -> fmt::R
                     encode_idle_row(ctx, budget, "jit idle", out)?;
                 }
             }
-        } else if row_idx == visible_count
-            && let Some(telem) = ctx.telemetry
-        {
-            encode_running_telemetry_row(ctx, telem, budget, out)?;
+        } else if row_idx == visible_count {
+            if let Some(telem) = ctx.telemetry {
+                encode_running_telemetry_row(ctx, telem, budget, out)?;
+            }
         }
         out.write_str("\x1b[K")?;
     }
@@ -1234,8 +1228,8 @@ fn encode_divider_row(ctx: &DockRenderCtx<'_>, budget: usize, out: &mut dyn fmt:
     let sep_w = columns(sep);
 
     // Pre-format compact timer (` · 11.6s `).
-    let mut timer_buf = LineBuf::<16>::new();
-    let _ = write_timer(&mut timer_buf, ctx.elapsed_ms);
+    let mut timer_buf = LineBuf::<19>::new();
+    write_timer(&mut timer_buf, ctx.elapsed_ms)?;
     let timer_str = timer_buf.as_str();
     let timer_w = sep_w + columns(timer_str) + 1; // sep + timer + trailing space
 
@@ -1455,11 +1449,11 @@ fn encode_worker_row(
             }
         }
         (Some(telem), 1) => {
-            let mut rw_buf = LineBuf::<64>::new();
-            let _ = format_rw_mem_chip(&mut rw_buf, telem, sep);
+            let mut rw_buf = LineBuf::<68>::new();
+            format_rw_mem_chip(&mut rw_buf, telem, sep)?;
             let full_w = columns(rw_buf.as_str());
-            let mut tm_buf = LineBuf::<32>::new();
-            let _ = format_thr_mem_chip(&mut tm_buf, telem, sep);
+            let mut tm_buf = LineBuf::<33>::new();
+            format_thr_mem_chip(&mut tm_buf, telem, sep)?;
             let short_w = columns(tm_buf.as_str());
             if full_w > 0 && budget >= MIN_LEFT_FOR_CHIP + 2 + full_w {
                 (RightChip::IoReadWriteMem, full_w)
@@ -1469,7 +1463,7 @@ fn encode_worker_row(
                 (RightChip::None, 0)
             }
         }
-        _ => (RightChip::None, 0),
+        (None, _) | (Some(_), 2..) => (RightChip::None, 0),
     };
 
     let left_budget = if right_w > 0 { budget.saturating_sub(right_w + 2) } else { budget };
@@ -1628,16 +1622,16 @@ fn encode_running_telemetry_row(
     }
 
     // ` · R 479 MB/s · W 0 B/s` (or compact ` (R 479M W 0)` when tighter)
-    let mut r_full = LineBuf::<16>::new();
-    let _ = write_rate_bps(&mut r_full, telem.io_read_bps);
-    let mut w_full = LineBuf::<16>::new();
-    let _ = write_rate_bps(&mut w_full, telem.io_write_bps);
+    let mut r_full = LineBuf::<18>::new();
+    write_rate_bps(&mut r_full, telem.io_read_bps)?;
+    let mut w_full = LineBuf::<18>::new();
+    write_rate_bps(&mut w_full, telem.io_write_bps)?;
     let rw_full_w = sep_w + 2 + r_full.as_str().len() + sep_w + 2 + w_full.as_str().len();
 
-    let mut r_short = LineBuf::<12>::new();
-    let _ = write_rate_compact(&mut r_short, telem.io_read_bps);
-    let mut w_short = LineBuf::<12>::new();
-    let _ = write_rate_compact(&mut w_short, telem.io_write_bps);
+    let mut r_short = LineBuf::<14>::new();
+    write_rate_compact(&mut r_short, telem.io_read_bps)?;
+    let mut w_short = LineBuf::<14>::new();
+    write_rate_compact(&mut w_short, telem.io_write_bps)?;
     // ` (R 479M W 0)`
     let rw_short_w = 4 + r_short.as_str().len() + 3 + w_short.as_str().len() + 1;
 
@@ -1697,7 +1691,7 @@ fn encode_idle_row(
     Ok(())
 }
 
-fn format_rw_mem_chip(buf: &mut LineBuf<64>, telem: &RunTelemetry, sep: &str) -> fmt::Result {
+fn format_rw_mem_chip(buf: &mut LineBuf<68>, telem: &RunTelemetry, sep: &str) -> fmt::Result {
     buf.write_str("R ")?;
     write_rate_bps(buf, telem.io_read_bps)?;
     buf.write_str(sep)?;
@@ -1717,10 +1711,10 @@ fn write_rw_mem_styled(
     telem: &RunTelemetry,
     sep: &str,
 ) -> fmt::Result {
-    let mut r_buf = LineBuf::<16>::new();
-    let _ = write_rate_bps(&mut r_buf, telem.io_read_bps);
-    let mut w_buf = LineBuf::<16>::new();
-    let _ = write_rate_bps(&mut w_buf, telem.io_write_bps);
+    let mut r_buf = LineBuf::<18>::new();
+    write_rate_bps(&mut r_buf, telem.io_read_bps)?;
+    let mut w_buf = LineBuf::<18>::new();
+    write_rate_bps(&mut w_buf, telem.io_write_bps)?;
     write_rw_styled(out, ctx, telem, sep, r_buf.as_str(), w_buf.as_str())?;
     write_memory(out, ctx, telem, sep)
 }
@@ -1748,7 +1742,7 @@ fn write_rw_styled(
     rate(out, "W ", telem.io_write_bps, write)
 }
 
-fn format_thr_mem_chip(buf: &mut LineBuf<32>, telem: &RunTelemetry, sep: &str) -> fmt::Result {
+fn format_thr_mem_chip(buf: &mut LineBuf<33>, telem: &RunTelemetry, sep: &str) -> fmt::Result {
     let mut any = false;
     if telem.thread_count > 0 {
         write!(buf, "{} thr", telem.thread_count)?;
@@ -1984,7 +1978,8 @@ fn write_scaled(
         return write!(out, "{}{m}", (value + mega / 2) / mega);
     }
     let (scale, suffix) = if value < giga { (mega, m) } else { (giga, g) };
-    let tenths = (value * 10 + scale / 2) / scale;
+    // Only the remainder needs scaling before division, even at u64::MAX.
+    let tenths = (value / scale) * 10 + ((value % scale) * 10 + scale / 2) / scale;
     write!(out, "{}.{}{suffix}", tenths / 10, tenths % 10)
 }
 
@@ -2018,21 +2013,9 @@ fn fit_symbol_tail(
         return fitting(out, symbol, max_cols);
     }
     let tail_budget = max_cols - ell_w;
-    let mut start = symbol.len();
-    let mut used = 0usize;
-    for (idx, ch) in symbol.char_indices().rev() {
-        if ch.is_control() {
-            continue;
-        }
-        let w = blaze_unicode::char_width(ch).unwrap_or(0);
-        if used + w > tail_budget {
-            break;
-        }
-        used += w;
-        start = idx;
-    }
+    let tail = crate::encode::fitting_tail(symbol, tail_budget);
     out.write_str(ellipsis)?;
-    let tail_used = fitting(out, symbol[start..].trim_start_matches(':'), tail_budget)?;
+    let tail_used = fitting(out, tail, tail_budget)?;
     Ok(ell_w + tail_used)
 }
 

@@ -145,7 +145,6 @@ impl<'w, A: Allocator + Copy + 'static> ViewScope<'w, A> {
     }
 
     /// SwiftUI-style `Text` entity storing `LabelText<A>` + `TextStyle` + Slug-measured `IntrinsicSize`.
-    #[allow(clippy::too_many_arguments)]
     pub fn text(
         &mut self,
         content: &str,

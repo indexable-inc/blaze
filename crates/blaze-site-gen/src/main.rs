@@ -16,7 +16,7 @@ use blaze_site_gen::{BuildInputs, SiteGenError, generate_site};
 use std::Cx;
 use std::args::Args;
 use std::entry::{Error, Status};
-use std::fs::{Content, Dir, EntryKind, FsError, ReadWrite, Unsynced, WalkError, WalkLimits};
+use std::fs::{Content, Dir, EntryKind, FsError, FsKind, ReadWrite, Unsynced, WalkError, WalkLimits};
 use std::mem::Bytes;
 use std::out::{Out, OutError};
 use std::path::{Path, PathError};
@@ -73,19 +73,22 @@ impl From<SiteGenError> for GenCliError {
     }
 }
 
-fn read_optional<'a>(
+fn read_asset<'a>(
     cx: &Cx,
     dir: &Dir<ReadWrite>,
     rel: &str,
+    required: bool,
     alloc: Alloc<'a>,
-) -> OwnVec<u8, Alloc<'a>> {
+) -> Result<OwnVec<u8, Alloc<'a>>, GenCliError> {
     let mut out = OwnVec::new_in(alloc);
-    let Ok(p) = Path::new(rel) else { return out };
+    let p = Path::new(rel)?;
     let mut buf = Bytes::new_in(cx.frame(), "site asset");
-    if dir.read_all(cx, &p, &mut buf).is_ok() {
-        out.extend_from_slice(buf.as_slice());
+    match dir.read_all(cx, &p, &mut buf) {
+        Ok(_) => out.extend_from_slice(buf.as_slice()),
+        Err(e) if !required && e.kind == FsKind::NotFound => {}
+        Err(e) => return Err(GenCliError::Fs(e)),
     }
-    out
+    Ok(out)
 }
 
 fn copy_tree<'a>(
@@ -168,7 +171,7 @@ fn main(
 
     let mut out_dir = "site/dist";
     let mut gen_dir = "site/.gen";
-    let mut wasm_path = "site/static/blaze_site.wasm";
+    let mut wasm_override = None;
     let mut iter = args.each().skip(1);
     while let Some(arg) = iter.next() {
         match arg {
@@ -179,7 +182,7 @@ fn main(
                 gen_dir = iter.next().ok_or(GenCliError::Usage("expected path after --gen"))?;
             }
             "--wasm" => {
-                wasm_path = iter.next().ok_or(GenCliError::Usage("expected path after --wasm"))?;
+                wasm_override = Some(iter.next().ok_or(GenCliError::Usage("expected path after --wasm"))?);
             }
             "--help" | "-h" => {
                 let msg = "usage: blaze-site-gen [--out <dist-dir>] [--gen <gen-dir>] [--wasm <wasm-path>]\n";
@@ -190,13 +193,17 @@ fn main(
         }
     }
 
-    let yc_bytes = read_optional(cx, &root, "crates/blaze-site/assets/yc.svg", alloc);
-    let sig_bytes = read_optional(cx, &root, "crates/blaze-site/assets/signature.svg", alloc);
-    let tweets_bytes = read_optional(cx, &root, "site/gen/tweets.json", alloc);
-    let github_bytes = read_optional(cx, &root, "site/gen/github.json", alloc);
-    let brand_bytes = read_optional(cx, &root, "site/gen/brand.json", alloc);
-    let shim_bytes = read_optional(cx, &root, "site/static/blaze_shim.js", alloc);
-    let wasm_bytes = read_optional(cx, &root, wasm_path, alloc);
+    let yc_bytes = read_asset(cx, &root, "crates/blaze-site/assets/yc.svg", false, alloc)?;
+    let sig_bytes = read_asset(cx, &root, "crates/blaze-site/assets/signature.svg", false, alloc)?;
+    let tweets_bytes = read_asset(cx, &root, "site/gen/tweets.json", false, alloc)?;
+    let github_bytes = read_asset(cx, &root, "site/gen/github.json", false, alloc)?;
+    let brand_bytes = read_asset(cx, &root, "site/gen/brand.json", false, alloc)?;
+    let shim_bytes = read_asset(cx, &root, "site/static/blaze_shim.js", false, alloc)?;
+    let wasm_path = wasm_override.unwrap_or("site/static/blaze_site.wasm");
+    let wasm_bytes = read_asset(cx, &root, wasm_path, wasm_override.is_some(), alloc)?;
+    if wasm_override.is_some() && wasm_bytes.is_empty() {
+        return Err(Error::from(GenCliError::Usage("--wasm requires a nonempty file")));
+    }
 
     let inputs = BuildInputs {
         yc_svg: core::str::from_utf8(yc_bytes.as_slice()).unwrap_or("").trim(),
@@ -220,9 +227,9 @@ fn main(
             .map_err(GenCliError::from)?;
     }
 
-    // Copy static assets, installers, custom --wasm (if outside site/static), and paper.pdf into `out_dir`
+    // Publish the exact --wasm bytes hashed above after copying any bundled default.
     let copied = copy_tree(cx, &root, "site/static", out_dir, alloc)?;
-    if !wasm_bytes.is_empty() && wasm_path != "site/static/blaze_site.wasm" {
+    if wasm_override.is_some() {
         joined.clear();
         joined.push_str(out_dir);
         joined.push_str("/blaze_site.wasm");
@@ -235,7 +242,7 @@ fn main(
         ("site/install.ps1", "install.ps1"),
         ("docs/paper/blaze.pdf", "paper.pdf"),
     ] {
-        let data = read_optional(cx, &root, src, alloc);
+        let data = read_asset(cx, &root, src, false, alloc)?;
         if !data.is_empty() {
             joined.clear();
             joined.push_str(out_dir);

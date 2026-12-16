@@ -57,6 +57,7 @@ pub struct QueryOpts<'q> {
     /// Optional dense embedding vector for hybrid retrieval.
     /// When `Some`, the index MUST hold matching-dimension embeddings or [`SearchError`] is returned.
     pub dense: Option<&'q [f32]>,
+    /// Only finite fused scores are eligible for ranking and graph expansion.
     pub weights: Option<HybridWeights>,
 }
 
@@ -529,6 +530,8 @@ fn prepare_corpus<'a, 'idx, 'storage>(
 
 /// Runs hybrid retrieval over `index`, expanding 1 hop through the concept graph and packing the
 /// highest-signal slice within `opts.budget_tokens`.
+/// If even the query and metadata exceed the budget, returns no hits or sections and reports
+/// their mandatory metadata cost in `used_tokens`.
 pub fn search<'a>(
     index: &CtxIndex<'_>,
     opts: &QueryOpts<'_>,
@@ -569,16 +572,9 @@ pub fn search<'a>(
         let corpus = prepare_corpus(index);
         let n_docs = corpus.len();
         if n_docs == 0 {
-            return Ok(SearchResult {
-                query: Text::from_str(opts.query),
-                budget_tokens: opts.budget_tokens,
-                used_tokens: 0,
-                total_candidates: 0,
-                omitted: 0,
-                kb_stale_omitted: 0,
-                hits: Scratch::new(),
-                sections: Scratch::new(),
-            });
+            return Ok(pack_to_budget(
+                opts.query, opts.budget_tokens, 0, 0, Scratch::new(), Scratch::new(), Scratch::new(),
+            ));
         }
 
         // Compute corpus average weighted length & document frequencies for query terms.
@@ -678,7 +674,7 @@ pub fn search<'a>(
 
             let mult = doc.node.freshness_multiplier(opts.include_stale);
             if mult == 0.0 {
-                if raw_score >= threshold && stale_counted.insert(node_id) {
+                if raw_score.is_finite() && raw_score >= threshold && stale_counted.insert(node_id) {
                     kb_stale_omitted = kb_stale_omitted.saturating_add(1);
                 }
                 continue;
@@ -687,7 +683,7 @@ pub fn search<'a>(
             let combined = raw_score * mult;
 
             // Filter noise (require meaningful lexical or dense match).
-            if combined < threshold {
+            if !combined.is_finite() || combined < threshold {
                 continue;
             }
 
@@ -816,9 +812,10 @@ pub fn search<'a>(
                         if stale_counted.insert(n.id.as_str()) {
                             kb_stale_omitted = kb_stale_omitted.saturating_add(1);
                         }
-                    } else if !present.contains(n.id.as_str())
-                        && let Some(&cidx) = id_to_idx.get(n.id.as_str())
-                    {
+                    } else if !present.contains(n.id.as_str()) {
+                        let Some(&cidx) = id_to_idx.get(n.id.as_str()) else {
+                            continue;
+                        };
                         let adj = sscore
                             * EdgeKind::AppliesTo.expansion_weight()
                             * corpus[cidx].node.freshness_multiplier(true);
@@ -1029,8 +1026,8 @@ fn pack_to_budget<'a>(
     kb_hits: Scratch<'a, SearchHit<'a>>,
     all_sections: Scratch<'a, SectionHit<'a>>,
 ) -> SearchResult<'a> using alloc: Alloc<'a> {
-    let budget = budget_tokens.max(64);
-    let kb_budget = (budget * QUERY_KB_BUDGET_PCT) / 100;
+    let kb_budget = (budget_tokens / 100) * QUERY_KB_BUDGET_PCT
+        + (budget_tokens % 100) * QUERY_KB_BUDGET_PCT / 100;
     let mut kept_primary = primary_hits;
     let mut kept_kb = kb_hits;
     let mut kept_sections = all_sections;
@@ -1062,7 +1059,7 @@ fn pack_to_budget<'a>(
         let hits = merge_ranked_hits(&kept_primary.as_slice()[..primary_count], kept_kb.as_slice());
         let mut probe = SearchResult {
             query: Text::from_str(query),
-            budget_tokens: budget,
+            budget_tokens,
             used_tokens: 0,
             total_candidates,
             omitted: total_candidates.saturating_sub(hits.len()),
@@ -1074,7 +1071,17 @@ fn pack_to_budget<'a>(
         let rendered = render_value(&val, OutputFormat::Tab, alloc)
             .expect("rendering the search budget as blaze-tab");
         probe.used_tokens = estimate_tokens(rendered.as_str());
-        if probe.used_tokens <= budget {
+        // The probe rendered a single '0'. Account for the extra decimal digits
+        // until writing the count no longer changes its own token estimate.
+        loop {
+            let extra = probe.used_tokens.max(1).ilog10() as usize;
+            let actual = (rendered.len() + extra).div_ceil(4);
+            if actual == probe.used_tokens {
+                break;
+            }
+            probe.used_tokens = actual;
+        }
+        if probe.used_tokens <= budget_tokens {
             if first_over - primary_count <= 1 {
                 return probe;
             }
@@ -1092,13 +1099,18 @@ fn pack_to_budget<'a>(
         } else {
             // Even a single hit exceeded a tiny budget: truncate its summary so we still stay within budget.
             let sole = kept_primary.first_mut().or_else(|| kept_kb.first_mut());
-            if let Some(first) = sole
-                && first.summary.len() > 40
-            {
+            if let Some(first) = sole.filter(|h| h.summary.len() > 40) {
                 let cut = floor_char_boundary(first.summary.as_str(), first.summary.len() / 2);
                 first.summary.truncate(cut);
                 first.summary.push_str("...");
+            } else if primary_count == 1 {
+                first_over = 1;
+                primary_count = 0;
+                kept_primary.clear();
+            } else if !kept_kb.is_empty() {
+                kept_kb.pop();
             } else {
+                // The query and metadata alone exceed the budget.
                 return probe;
             }
         }
@@ -1246,9 +1258,10 @@ pub fn area_report<'a>(index: &CtxIndex<'_>, target: &str, opts: AreaOpts, alloc
                         dependents.push(Text::from_str(dep_name));
                     }
                 } else if edge.kind == EdgeKind::DesignedBy && edge.from.as_str() == c.id.as_str() {
-                    if let Some(d) = docs_by_id.get(edge.to.as_str())
-                        && seen_docs.insert(d.path.as_str())
-                    {
+                    if let Some(d) = docs_by_id.get(edge.to.as_str()) {
+                        if !seen_docs.insert(d.path.as_str()) {
+                            continue;
+                        }
                         design_docs.push(AreaDoc {
                             status: d.effective_status(alloc),
                             path: Text::from_str(d.path.as_str()),

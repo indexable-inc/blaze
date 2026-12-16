@@ -495,6 +495,13 @@ fn fail_closed_safety_gate_refuses_unsafe_raw_ptrs_asm_unions_and_extern() {
         );
         assert!(matches!(err, JsEmitError::InlineAsmNotAllowedInJs { .. }));
 
+        let err = expect_error(
+            r#"pub fn bad() { core::arch:: /* comment */ r#asm!("nop"); }"#,
+            JsCompileOpts::ES2024_MODULE,
+            "qualified raw asm must be refused even with path comments",
+        );
+        assert!(matches!(err, JsEmitError::InlineAsmNotAllowedInJs { .. }));
+
         // 5. untagged C union
         let err = expect_error(
             "pub union Raw { a: u32, b: f32 }",

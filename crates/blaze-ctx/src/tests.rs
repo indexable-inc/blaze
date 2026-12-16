@@ -576,17 +576,11 @@ fn kb_fresh_auto_surfacing_priority_and_budget_in_area_and_query() {
         .unwrap();
     assert_eq!(plan_area_doc.status.as_str(), "plan:partial");
 
-    // Verify `area` KB section stays strictly <= 350 tokens even when > 5 fresh KB entries match.
+    // The rendered KB section must be present and fit the area budget.
     let area_val = area_to_value(&area, a);
-    if let blaze_data::Value::Map(m) = &area_val
-        && let Some(kb_val) = m.get("kb")
-    {
-        let kb_tab = render_value(kb_val, OutputFormat::Tab, a).unwrap();
-        assert!(
-            estimate_tokens(kb_tab.as_str()) <= AREA_KB_BUDGET_TOKENS,
-            "area kb section exceeded 350 tokens"
-        );
-    }
+    let kb_val = area_val.get("kb").expect("area must render its KB section");
+    let kb_tab = render_value(kb_val, OutputFormat::Tab, a).unwrap();
+    assert!(estimate_tokens(kb_tab.as_str()) <= AREA_KB_BUDGET_TOKENS, "area kb section exceeded 350 tokens");
 
     // `query` auto-surfaces fresh KB entries matching directly or via 1-hop `applies_to` within budget.
     let res = search(&index, &QueryOpts::new("blaze-ty CBOR refinement", 2000), a).unwrap();
@@ -764,6 +758,9 @@ Details without phase.
 
 #[test]
 fn domain_classifier_and_pure_core_math_accuracy() {
+    for score in [5_000_000_000_000.125, f64::MAX] {
+        assert_eq!(crate::math::round3(score), score);
+    }
     assert_eq!(crate::classify_domain("blaze-c"), "backend");
     assert_eq!(crate::classify_domain("blaze-core"), "runtime-and-exec");
     assert_eq!(crate::classify_domain("blaze-cbor"), "data-and-formats");
