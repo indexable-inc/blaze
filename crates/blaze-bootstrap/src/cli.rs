@@ -13,13 +13,14 @@ usage: blaze-bootstrap build [OPTIONS]
 
 Offline Stage-1 bootstrap compiler over Blaze's severed core compiler crates.
 build compiles and links an executable offline.
-run JIT-compiles functions on first use and forwards arguments after -- to the binary.
+run JIT-compiles functions on first use on macOS and Linux and forwards arguments after --.
 
 OPTIONS:
   --manifest-path <Cargo.toml>   Path to workspace or package Cargo.toml (default: Cargo.toml)
   -p, --package <package>        Package to build or run
   --bin <name>                   Binary target name
-  --target <triple>              Target triple (aarch64-apple-darwin, aarch64-unknown-linux-gnu, x86_64-unknown-linux-gnu)
+  --target <triple>              Target triple (aarch64-apple-darwin, aarch64-unknown-linux-gnu,
+                                 x86_64-unknown-linux-gnu, aarch64-pc-windows-msvc)
                                  run requires the host triple (default)
   --cache-dir <dir>              Reuse compiled functions (defaults to BLAZE_BOOTSTRAP_CACHE if set)
   --sysroot <path>               Offline toolchain shelf directory (default: $HOME/.blaze/toolchain)
@@ -29,6 +30,7 @@ RUN ONLY:
   --opt                          Optimize on first call (default: fast JIT)
 
 BUILD ONLY:
+  --no-sysroot                   Require #![no_core] in every crate and omit the toolchain
   -o, --out <output-binary>      Explicit output executable path
   --out-dir <dir>                Output directory for binary and intermediate artifacts (default: target/blaze-bootstrap)
   --print-closure                Print resolved crate graph in topological order and exit
@@ -465,6 +467,8 @@ mod tests {
             &["run", "--out-dir=dir"],
             &["run", "-o", "bin"],
             &["run", "--print-closure"],
+            &["run", "--no-sysroot"],
+            &["build", "--no-sysroot", "--sysroot=/offline"],
             &["run", "--check-item", "a::f"],
             &["run", "--check-changes=changes.tsv"],
             &["run", "--cache-dir=a", "--cache-dir=b"],

@@ -60,7 +60,7 @@ use blaze_cas::plain::{Lent, LentError, Namespace};
 use blaze_code::record::Symbol as CodeSymbol;
 use blaze_tier::record::{VerifiedRecordBytes, read as read_record, read_preverified};
 use blaze_core::Driver;
-use blaze_emit::{Isa, Os};
+use blaze_emit::Isa;
 use blaze_hash::{BuildKeyHasher, ByHash};
 use blaze_ids::{ContentId, Hasher, LtHash16, LtHashMap};
 use blaze_keyed::kind::ReservedTag;
@@ -1181,10 +1181,7 @@ impl DemandHint {
             blaze_emit::Arch::Nvptx64 => 3,
             blaze_emit::Arch::Amdgpu => 4,
         };
-        let os: u8 = match isa.os {
-            Os::MacOs => 1,
-            Os::Linux => 2,
-        };
+        let os = isa.os.tier().key_byte();
         let mut hash = Hasher::new("blaze run target demand pointer 1");
         hash.id(&shape).update(&[arch, os]);
         Self(CasKey(hash.finish()))
@@ -7723,6 +7720,7 @@ mod tests {
     use blaze_cas::plain::{Liveness, Settings as StoreSettings};
     use blaze_core::FileName;
     use blaze_core::sim::{Faults, Sim};
+    use blaze_emit::Os;
     use blaze_ids::producer::{CodeBuilder, Producers};
     use blaze_ladder::body_ids::DeclaredList;
     use blaze_ladder::code_records::MemoryStore;
@@ -10505,6 +10503,11 @@ mod tests {
         assert_eq!(rows.len(), run_parent::DEMAND_LIMIT);
         assert!(rows.iter().enumerate().all(|(i, s)| *s == sym_of(u128::try_from(i).must("demand index fits u128"))));
         assert!(DemandHint::target(ContentId([4; 32]), isa).load(&lent).is_none());
+        let windows = DemandHint::target(shape, Isa { os: Os::Windows, ..isa });
+        assert!(windows.load(&lent).is_none());
+        windows.save(&lent, &[sym_of(9)]).expect("save Windows demand");
+        assert_eq!(windows.load(&lent).expect("load Windows demand"), &[sym_of(9)]);
+        assert_eq!(hint.load(&lent).expect("retain macOS demand"), full.as_slice());
         assert!(DemandHint::target(shape, Isa { os: Os::Linux, ..isa }).load(&lent).is_none());
         assert!(DemandHint::target(shape, Isa { arch: blaze_emit::Arch::X86_64, ..isa }).load(&lent).is_none());
         let tag = ReservedTag::Drive.tag();

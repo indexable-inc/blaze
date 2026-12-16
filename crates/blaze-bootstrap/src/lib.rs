@@ -14,7 +14,7 @@
 //!    constant evaluation (`blaze-consteval`), effect/purity marks (`blaze-effects`), closures,
 //!    and monomorphization reachability lowering (`blaze-zir` -> `blaze-typeck` -> `blaze-build`).
 //! 6. [`codegen`]: `blaze-emit` -> `blaze-tier` `bzcode10` sealing -> `blaze-export` standalone
-//!    Mach-O/ELF linking (functions + static data) + `blaze-export::check` structural verification.
+//!    Mach-O/ELF/PE32+ linking (functions + static data) and structural verification.
 //!    For `run`, [`front::with_lazy_front`] keeps the instance directory live while
 //!    [`codegen::emit_one_record`] seals each demanded body independently.
 

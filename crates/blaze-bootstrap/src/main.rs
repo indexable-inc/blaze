@@ -8,6 +8,7 @@
 #![register_tool(blaze)]
 #![deny(unsafe_code)]
 
+#[cfg(not(target_os = "windows"))]
 #[expect(unsafe_code, reason = "host executable mappings, guest entry and lazy ABI dispatch")]
 mod jit;
 mod output;
@@ -140,6 +141,15 @@ fn drive<'a>(
                 )));
             }
         }
+    }
+    // The bootstrap runner relies on POSIX executable mappings and pthread TLS.
+    // Windows JIT execution lives in the Stage 2 CLI and its separate launcher.
+    #[cfg(target_os = "windows")]
+    if guest.is_some() {
+        return Err(BootstrapError::Target(fmt_msg(
+            format_args!("blaze-bootstrap run is unavailable on Windows. Use blaze-bootstrap build or the Stage 2 blaze run command."),
+            alloc,
+        )));
     }
     let changes = if let Some(path) = args.check_changes.as_ref() {
         let manifest = path.as_str();
@@ -1731,7 +1741,7 @@ mod run_tests {
         let host = TargetSpec::host_default();
         let other = match host {
             TargetSpec::MacosArm64 => TargetSpec::LinuxArm64,
-            TargetSpec::LinuxArm64 | TargetSpec::LinuxX86_64 => TargetSpec::MacosArm64,
+            TargetSpec::LinuxArm64 | TargetSpec::LinuxX86_64 | TargetSpec::WindowsArm64 => TargetSpec::MacosArm64,
         };
         let CliAction::Run(command) = parse_args(&[
             "run", "--manifest-path", "nonexistent/Cargo.toml", "--target", other.triple(),
@@ -1740,14 +1750,17 @@ mod run_tests {
         assert!(matches!(result, Err(BootstrapError::Target(msg)) if msg.contains(host.triple())));
     }
 
+    #[cfg(not(target_os = "windows"))]
     struct Workspace(PathBuf);
 
+    #[cfg(not(target_os = "windows"))]
     impl Drop for Workspace {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).expect("remove the private JIT test workspace");
         }
     }
 
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn capture_excludes_driver_files_but_preserves_siblings_and_rejects_overlap() {
         let root = std::env::temp_dir().join(format!("bootstrap-inputs-{}", std::process::id()));

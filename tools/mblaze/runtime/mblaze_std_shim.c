@@ -35,8 +35,8 @@
 #include <pthread.h>
 #endif
 
-/* Only hosts linking with -pthread opt in. Even independent arenas share
- * the global allocation counters, so they require hardware atomics. */
+/* Even independent arenas share the global allocation counters, so both
+ * Windows workers and opt-in pthread workers require hardware atomics. */
 #if defined(MBLAZE_PTHREADS) && MBLAZE_OS_POSIX && MBLAZE_ATOMICS_HW
 #include <pthread.h>
 #define MB_STD_PARALLEL 1
