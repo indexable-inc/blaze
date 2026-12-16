@@ -242,6 +242,10 @@ fn target_of(record: &mut Emitted<'_>, names: &dyn Names, to: RelocTo, addend: i
             Space::Func | Space::Static => Err(RecordEmitError::CAddend { of, addend }),
             Space::Vtable | Space::Tls | Space::Outside | Space::WeakOutside => Err(RecordEmitError::CName { of }),
         },
+        // The descriptor is dereferenced and the getter called without a null check.
+        Some(Named::WeakC(_)) if matches!(of, Outside::TlsDesc | Outside::TlsGetter) => {
+            Err(RecordEmitError::Emit(EmitError::Record { why: "weak indexed TLS runtime symbol" }))
+        }
         Some(Named::WeakC(name)) => match space {
             Space::Func | Space::Static if addend == 0 => Ok(record.weak_outside(name)),
             Space::Func | Space::Static => Err(RecordEmitError::CAddend { of, addend }),

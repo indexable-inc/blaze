@@ -445,6 +445,59 @@ fn x64_float_predicates_match_lir_on_ordered_and_unordered_inputs() {
 }
 
 #[test]
+fn x64_scalar_minmax_quiets_signaling_nans() {
+    let alloc = test_alloc();
+    for ty in [Ty::F32, Ty::F64] {
+        for op in [Op::FminNum, Op::FmaxNum, Op::Fminimum, Op::Fmaximum] {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::SysV64, Variadic::No, &[Param::of(ty); 2], &[Param::of(ty)]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let lhs = b.param(ty);
+            let rhs = b.param(ty);
+            let result = b.binary(op, Flags::NONE, lhs, rhs);
+            b.ret(&[result]);
+            let f = b.finish_verified().unwrap();
+            for tier in [OptTier::FastDev, OptTier::Release] {
+                let (code, _) = emit_with_opt_tier(
+                    f.verified(), &NoNames, LINUX_X64, tier, CallMode::GotSlot, alloc,
+                ).unwrap();
+                let exec = place_x64(&code).unwrap();
+                macro_rules! exercise {
+                    ($float:ty, $quiet:expr) => {{
+                        // SAFETY: the placed SysV function takes two scalars and returns the same type.
+                        let run: extern "C" fn($float, $float) -> $float = unsafe { exec.as_fn() };
+                        let snan = <$float>::from_bits(<$float>::INFINITY.to_bits() | 1);
+                        for rhs in [snan, <$float>::NAN] {
+                            let result = run(snan, rhs);
+                            assert!(result.is_nan() && result.to_bits() & $quiet != 0, "{op:?} {ty:?} {tier:?}");
+                        }
+                        let neg_zero: $float = -0.0;
+                        for result in [run(snan, neg_zero), run(neg_zero, snan)] {
+                            if matches!(op, Op::FminNum | Op::FmaxNum) {
+                                assert_eq!(result.to_bits(), neg_zero.to_bits());
+                            } else {
+                                assert!(result.is_nan() && result.to_bits() & $quiet != 0);
+                            }
+                        }
+                        let expected: $float = if matches!(op, Op::Fminimum | Op::FminNum) { -0.0 } else { 0.0 };
+                        for result in [run(0.0, -0.0), run(-0.0, 0.0)] {
+                            assert_eq!(result.to_bits(), expected.to_bits(), "{op:?} {ty:?} {tier:?}");
+                        }
+                    }};
+                }
+                if ty == Ty::F32 {
+                    exercise!(f32, 1u32 << 22);
+                } else {
+                    exercise!(f64, 1u64 << 51);
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn x64_unary_rounding_matches_ieee_at_ties_and_adjacent_values() {
     let alloc = test_alloc();
     for features in [0, Machine::AVX2] {
@@ -784,7 +837,7 @@ fn x64_atomics_match_model() {
     use blaze_lir::{AtomicRmw, Ordering};
     let alloc = test_alloc();
     let seq = Flags::NONE.with_ordering(Ordering::SeqCst);
-    for (width, ty) in [(8u32, Ty::I8), (16, Ty::I16), (32, Ty::I32), (64, Ty::I64)] {
+    for (width, ty) in [(1u32, Ty::I1), (8, Ty::I8), (16, Ty::I16), (32, Ty::I32), (64, Ty::I64)] {
         let attrs = blaze_lir::builder::MemAttrs::aligned(3);
         let made = |b: &mut Builder<Alloc<'static>, Full>| -> (Value, Value, Value) {
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(ty), Param::of(ty)], &[Param::of(Ty::I64)]);
@@ -795,16 +848,25 @@ fn x64_atomics_match_model() {
             let x = b.param(ty);
             let y = b.param(ty);
             let p = b.slot_addr(slot);
-            b.store(Flags::NONE, x, p, 0, attrs);
+            let byte = if ty == Ty::I1 {
+                let bit = b.convert(Op::Zext, Flags::NONE, Ty::I8, x);
+                let padding = b.iconst(Ty::I8, 0xfe);
+                b.binary(Op::Or, Flags::NONE, bit, padding)
+            } else {
+                x
+            };
+            b.store(Flags::NONE, byte, p, 0, attrs);
             (p, x, y)
         };
+        let widen = |b: &mut Builder<Alloc<'static>, Full>, value: Value| {
+            if width < 64 { b.convert(Op::Zext, Flags::NONE, Ty::I64, value) } else { value }
+        };
         let finish = |b: &mut Builder<Alloc<'static>, Full>, p: Value, got: Value| {
-            let left = b.load(ty, Flags::NONE, p, 0, attrs);
-            let g = if width < 64 { b.convert(Op::Zext, Flags::NONE, Ty::I64, got) } else { got };
-            let l = if width < 64 { b.convert(Op::Zext, Flags::NONE, Ty::I64, left) } else { left };
+            let left = b.load(if ty == Ty::I1 { Ty::I8 } else { ty }, Flags::NONE, p, 0, attrs);
+            let l = widen(b, left);
             let k = b.iconst(Ty::I64, 0x9e37_79b9_7f4a_7c15);
             let lk = b.binary(Op::Mul, Flags::NONE, l, k);
-            let r = b.binary(Op::Xor, Flags::NONE, g, lk);
+            let r = b.binary(Op::Xor, Flags::NONE, got, lk);
             b.ret(&[r]);
         };
         let k = 0x9e37_79b9_7f4a_7c15u64;
@@ -815,7 +877,7 @@ fn x64_atomics_match_model() {
                 .unwrap_or_else(|e| panic!("{what}: emit: {e:?}"));
             let exec = place_x64(&emitted).unwrap_or_else(|| panic!("{what}: place"));
             for &(x, y) in pairs.iter() {
-                let (got, left) = model(x, y);
+                let (got, left) = model(x & mask(width), y & mask(width));
                 let want = got ^ left.wrapping_mul(k);
                 assert_eq!(call(&exec, [x, y, 0, 0]), want, "{what} width {width} x={x:#x} y={y:#x}");
             }
@@ -824,6 +886,7 @@ fn x64_atomics_match_model() {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
             let (p, _, y) = made(&mut b);
             let got = b.atomic_rmw(kind, seq, p, y, attrs);
+            let got = widen(&mut b, got);
             finish(&mut b, p, got);
             let f = b.finish_checked().unwrap();
             run(&f, &format_args!("atomic_rmw {kind:?}"), &|x, y| (x, rmw_model(kind, x, y, width)));
@@ -835,17 +898,19 @@ fn x64_atomics_match_model() {
             let pair = b.cmpxchg(seq.with_failure(Ordering::SeqCst), p, expected, y, attrs);
             let old = b.project(pair, 0);
             let ok = b.project(pair, 1);
-            let one = b.iconst(ty, 1);
-            let zero = b.iconst(ty, 0);
-            let okv = b.select(Flags::NONE, ok, one, zero);
-            let got = b.binary(Op::Add, Flags::NONE, old, okv);
+            // Preserve both i1 results. Adding in i1 loses simultaneous old/flag inversions.
+            let old = widen(&mut b, old);
+            let success = b.iconst(Ty::I64, 1 << 63);
+            let zero = b.iconst(Ty::I64, 0);
+            let okv = b.select(Flags::NONE, ok, success, zero);
+            let got = b.binary(Op::Xor, Flags::NONE, old, okv);
             finish(&mut b, p, got);
             let f = b.finish_checked().unwrap();
-            let m = mask(width);
             run(&f, &format_args!("cmpxchg matching={matching}"), &|x, y| {
                 let expected = if matching { x } else { x ^ y };
                 let ok = x == expected;
-                (x.wrapping_add(u64::from(ok)) & m, if ok { y } else { x })
+                let unchanged = if width == 1 { x | 0xfe } else { x };
+                (x ^ (u64::from(ok) << 63), if ok { y } else { unchanged })
             });
         }
         with alloc = alloc { pairs.free(); }

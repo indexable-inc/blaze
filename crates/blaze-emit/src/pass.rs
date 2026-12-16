@@ -2028,6 +2028,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// A `tail_call` or `tail_call_indirect`: loads all register arguments and the callee address
     /// into `x16` from the current frame, tears down the frame (`add sp, fp, #0; ldp fp, lr,
     /// [sp], #16`), and branches directly to `x16` (`br x16`) in O(1) stack space.
+    /// Rejects `byval` because the outgoing copy would need to survive frame teardown.
     fn tail_call(&mut self, inst: usize, op: Op) -> Result<(), EmitError> {
         let view = self.view;
         let mut o = view.operands(inst);
@@ -2061,13 +2062,17 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let mut reg_args = with alloc = scratch { scratch_vec(cap::Vec::<(Value, Loc, u32)>::with_capacity(args.len())) };
         let mut stacked_args = with alloc = scratch { scratch_vec(cap::Vec::<stack::StackedArg>::new()) };
         for (arg, param) in args.iter().zip(sig.params) {
-            if ParamKind::from_byte(param.kind) == Some(ParamKind::Sret) {
-                sret_arg = Some(arg);
-                continue;
+            match ParamKind::from_byte(param.kind) {
+                Some(ParamKind::Sret) => {
+                    sret_arg = Some(arg);
+                    continue;
+                }
+                // A caller-owned copy dies when we pop this frame. Forwarding the
+                // source pointer instead would let the callee mutate the original.
+                Some(ParamKind::Byval) => return Err(unsupported(inst, op, "byval tail call argument")),
+                Some(ParamKind::Value) => {}
+                None => return Err(unsupported(inst, op, "an unknown parameter kind")),
             }
-            // Note: on AArch64 AAPCS64, a `ParamKind::Byval` tail-call argument already points
-            // to a surviving grandcaller-owned buffer populated by the builder, so it passes
-            // through the next `x` register (or stacked pointer slot) identically to `Ty::PTR`.
             let sext = if Ext::from_byte(param.ext) == Some(Ext::Sext) {
                 self.width_of(inst, op, arg)?
             } else {

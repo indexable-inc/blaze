@@ -39,13 +39,13 @@
 
 use core::alloc::Allocator;
 
-use blaze_lir::{Scalar, Ty, Value};
+use blaze_lir::{Ty, Value};
 
 use super::probe::PROBE_STEP;
 use super::{EmitError, FloatWidth, Pass};
 use crate::Os;
 use crate::enc::{self, FP, Reg, SP, Size, X9, X16, ZR};
-use crate::opt::soft_fp_abi::FpAbiTarget;
+use crate::opt::soft_fp_abi::{FpAbiTarget, natural};
 
 /// One stacked argument's place: its offset in the area and the bytes it takes there (1, 2, 4,
 /// 8 or 16).
@@ -60,22 +60,6 @@ pub(crate) struct Stacked {
 pub(crate) struct Nsaa {
     os: Os,
     next: u32,
-}
-
-/// A value's natural size in bytes, which is also its alignment: every scalar LIR type a
-/// signature takes (pass.rs `check_sig`); `None` for any other.
-pub(crate) fn natural(ty: Ty) -> Option<u32> {
-    if !ty.is_scalar() {
-        return None;
-    }
-    match ty.elem() {
-        Scalar::I1 | Scalar::I8 => Some(1),
-        Scalar::I16 | Scalar::F16 => Some(2),
-        Scalar::I32 | Scalar::F32 => Some(4),
-        Scalar::I64 | Scalar::Ptr | Scalar::F64 => Some(8),
-        Scalar::I128 | Scalar::F128 => Some(16),
-        Scalar::None | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => None,
-    }
 }
 
 impl Nsaa {

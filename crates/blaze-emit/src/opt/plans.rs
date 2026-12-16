@@ -1,21 +1,100 @@
-//! Shared AArch64 instruction selection plans.
+//! AArch64 argument placement shared by both instruction selectors.
 
-use blaze_lir::{Op, Ty, func::{ParamFactsRec, ParamKind, ParamRec}, ty::{Form, Scalar}};
+use blaze_lir::{Ty, func::{ParamFactsRec, ParamKind, ParamRec}, ty::Form};
 use blaze_tier::Os;
 
 use super::abi::{INTERNAL_FAST_FP_ARGS, INTERNAL_FAST_GPR_ARGS, take_arg_gpr};
-use super::mfunc::{FpAluOp, MemSize};
-use super::misel::{
-    StackArgCursor, align_up_u32, int_vec_elem_size, is_scalar_fp, is_scalar_int_or_ptr,
-    is_supported_value_ty, is_vec128, vec_mask_elem_size,
-};
+use super::soft_fp_abi::{FpAbiTarget, natural};
+
+/// Twice the exclusive limit for each argument or byval copy area.
+pub(super) const FRAME_LIMIT: u32 = 1 << 24;
+
+#[inline]
+pub(super) const fn align_up_u32(val: u32, align: u32) -> Option<u32> {
+    let mask = align - 1;
+    match val.checked_add(mask) {
+        Some(v) => Some(v & !mask),
+        None => None,
+    }
+}
+
+#[inline]
+pub(super) const fn is_scalar_int_or_ptr(ty: Ty) -> bool {
+    int_bits(ty) != 0
+}
+
+#[inline]
+pub(super) const fn is_scalar_fp(ty: Ty) -> bool {
+    matches!(ty, Ty::F32 | Ty::F64)
+}
+
+#[inline]
+pub(super) const fn is_vec128(ty: Ty) -> bool {
+    matches!(ty.form(), Form::Vector) && ty.bits(64) == 128
+}
+
+#[inline]
+pub(super) const fn int_bits(ty: Ty) -> u32 {
+    if matches!(ty, Ty::I1) {
+        1
+    } else if matches!(ty, Ty::I8) {
+        8
+    } else if matches!(ty, Ty::I16) {
+        16
+    } else if matches!(ty, Ty::I32) {
+        32
+    } else if matches!(ty, Ty::I64 | Ty::PTR) {
+        64
+    } else {
+        0
+    }
+}
+
+/// AAPCS64 stacked-argument cursor (`Os::MacOs` uses natural size/align; `Os::Linux` uses 8B slots).
+#[derive(Clone, Copy)]
+pub(super) struct StackArgCursor {
+    os: Os,
+    next: u32,
+}
+
+impl StackArgCursor {
+    #[inline]
+    pub(super) const fn new(os: Os) -> Self {
+        Self { os, next: 0 }
+    }
+
+    // The access type carries the register bank and width independently of
+    // slot padding. Both selectors map it to a machine memory operand.
+    fn place(&mut self, ty: Ty) -> Option<(u32, Ty)> {
+        let apple = self.os == Os::MacOs;
+        let slot = FpAbiTarget::Aapcs64 { apple }.stack_slot(natural(ty)?);
+        let off = align_up_u32(self.next, slot)?;
+        self.next = off.checked_add(slot)?;
+        let access = if ty == Ty::PTR || (!apple && is_scalar_int_or_ptr(ty)) {
+            Ty::I64
+        } else {
+            ty
+        };
+        Some((off, access))
+    }
+
+    #[inline]
+    pub(super) const fn aligned16(&self) -> Option<u32> {
+        align_up_u32(self.next, 16)
+    }
+
+    #[inline]
+    pub(super) const fn raw_end(&self) -> u32 {
+        self.next
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AbiLoc {
     Gpr(u8),
     GprPair(u8, u8),
     Fp(u8),
-    Stack { off: u32, size: MemSize },
+    Stack { off: u32, access: Ty },
     Stack128 { off: u32 },
 }
 
@@ -128,7 +207,7 @@ impl AbiWalk {
 
     /// Both selectors reserve independent, 16-byte aligned argument and copy areas.
     pub(super) fn check_areas(&self) -> Result<(), ArgumentReject> {
-        let limit = super::misel::FRAME_LIMIT / 2;
+        let limit = FRAME_LIMIT / 2;
         if self.stack.aligned16().is_none_or(|size| size >= limit)
             || align_up_u32(self.byval_bytes.unwrap_or(0), 16).is_none_or(|size| size >= limit)
         {
@@ -156,8 +235,9 @@ impl AbiWalk {
                 if ty != Ty::PTR {
                     return Err(ArgumentReject::NonPointerByval);
                 }
-                let row = p.facts.checked_sub(1).and_then(|i| facts.get(crate::scalar::to_idx(i)))
-                    .ok_or(ArgumentReject::MissingFacts)?;
+                let index = p.facts.checked_sub(1).ok_or(ArgumentReject::MissingFacts)?;
+                let index = usize::try_from(index).map_err(|_| ArgumentReject::MissingFacts)?;
+                let row = facts.get(index).ok_or(ArgumentReject::MissingFacts)?;
                 if row.align > 4 {
                     return Err(ArgumentReject::Overaligned);
                 }
@@ -188,8 +268,8 @@ impl AbiWalk {
                 Some((lo, Some(hi))) => AbiLoc::GprPair(lo, hi),
                 Some((reg, None)) => AbiLoc::Gpr(reg),
                 None => {
-                    let (off, size) = self.stack.place(ty)?;
-                    if ty == Ty::I128 { AbiLoc::Stack128 { off } } else { AbiLoc::Stack { off, size } }
+                    let (off, access) = self.stack.place(ty)?;
+                    if ty == Ty::I128 { AbiLoc::Stack128 { off } } else { AbiLoc::Stack { off, access } }
                 }
             };
             self.next_gpr = next;
@@ -203,273 +283,13 @@ impl AbiWalk {
                 return Some(AbiLoc::Fp(*INTERNAL_FAST_FP_ARGS.get(idx)?));
             }
             if is_vec128(ty) || (ty.is_vector() && ty.lane() == Ty::I1) {
-                let (off, _) = self.stack.place(Ty::I128)?;
-                return Some(AbiLoc::Stack { off, size: MemSize::Q128 });
+                let (off, access) = self.stack.place(Ty::I128)?;
+                return Some(AbiLoc::Stack { off, access });
             }
-            let (off, size) = self.stack.place(if ty.is_vector() { Ty::F64 } else { ty })?;
-            Some(AbiLoc::Stack { off, size })
+            let (off, access) = self.stack.place(if ty.is_vector() { Ty::F64 } else { ty })?;
+            Some(AbiLoc::Stack { off, access })
         } else {
             None
-        }
-    }
-}
-
-/// A single predicate lane uses a D register. Larger masks fill Q.
-pub(super) fn mask_size(ty: Ty) -> Option<u8> {
-    if ty.form() == Form::Vector && ty.lane() == Ty::I1 && ty.lanes() == 1 {
-        Some(3)
-    } else {
-        vec_mask_elem_size(ty)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ConversionOp {
-    Bitcast, Sext, Zext, Trunc, SitoFp, UitoFp, FptoSi, FptoUi, Fpext, Fptrunc,
-}
-
-impl ConversionOp {
-    pub(super) fn from_op(op: Op) -> Option<Self> {
-        match op {
-            Op::Bitcast => Some(Self::Bitcast),
-            Op::Sext => Some(Self::Sext),
-            Op::Zext => Some(Self::Zext),
-            Op::Trunc => Some(Self::Trunc),
-            Op::SitoFp => Some(Self::SitoFp),
-            Op::UitoFp => Some(Self::UitoFp),
-            Op::FptoSi => Some(Self::FptoSi),
-            Op::FptoUi => Some(Self::FptoUi),
-            Op::Fpext => Some(Self::Fpext),
-            Op::Fptrunc => Some(Self::Fptrunc),
-            Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst
-            | Op::Null | Op::Uninit | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
-            | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr
-            | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat
-            | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax
-            | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
-            | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap
-            | Op::Bitrev | Op::Icmp | Op::Fcmp | Op::Select | Op::Fadd | Op::Fsub | Op::Fmul
-            | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
-            | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
-            | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Freeze | Op::Assume
-            | Op::PtrAdd | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr
-            | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive
-            | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset
-            | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg
-            | Op::Fence | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle
-            | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
-            | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd
-            | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedLoad
-            | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect
-            | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress | Op::ReturnAddress
-            | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Unreachable
-            | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect | Op::TailCall
-            | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast
-            | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
-            | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => None,
-        }
-    }
-}
-
-/// A mask occupies the whole Q register even when its logical width is tiny.
-/// Lanes without a whole-vector implementation are scalarized by direct isel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ConversionShape {
-    Scalar,
-    VectorBits,
-    Mask { from: u8, to: u8 },
-    Shuffle { from: u8, to: u8 },
-    Lanes,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum InputClean {
-    None,
-    Sign { bits: u32, wide: bool },
-    Zero { bits: u32 },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BitcastMove {
-    Alias,
-    Scalar(FpAluOp),
-    Vector { from_gpr: bool, elem_size: u8 },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ConversionAction {
-    Bitcast(BitcastMove),
-    Extend { signed: bool, to: u32 },
-    Truncate { to: u32 },
-    Float(FpAluOp),
-    FloatToInt { op: FpAluOp, bits: u32 },
-    I128ToFloat { signed: bool },
-    FloatToI128 { signed: bool },
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ConversionPlan {
-    pub(super) shape: ConversionShape,
-    pub(super) clean: InputClean,
-    pub(super) action: ConversionAction,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ConversionReject {
-    NotConversion,
-    UnsupportedType,
-    Shape,
-    Width,
-    Operand,
-}
-
-impl ConversionPlan {
-    fn supported(ty: Ty) -> bool {
-        if !ty.is_valid() {
-            return false;
-        }
-        match ty.form() {
-            Form::Scalar => {}
-            Form::Vector if ty.bits(64) <= 128 && ty.lanes() <= 16 => {}
-            Form::Vector | Form::Compound | Form::Scalable => return false,
-        }
-        match ty.elem() {
-            Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::I128
-            | Scalar::F32 | Scalar::F64 => true,
-            Scalar::Ptr => ty.lane() == Ty::PTR,
-            Scalar::None | Scalar::F16 | Scalar::F128 | Scalar::Tex2d | Scalar::Sampler
-            | Scalar::Tlas => false,
-        }
-    }
-
-    pub(super) fn plan_op(op: Op, src: Ty, dst: Ty) -> Result<Self, ConversionReject> {
-        Self::plan(ConversionOp::from_op(op).ok_or(ConversionReject::NotConversion)?, src, dst)
-    }
-
-    pub(super) fn plan(op: ConversionOp, src: Ty, dst: Ty) -> Result<Self, ConversionReject> {
-        use ConversionAction as Action;
-        use ConversionReject as Reject;
-        if !Self::supported(src) || !Self::supported(dst) {
-            return Err(Reject::UnsupportedType);
-        }
-        let (a, b) = (src.lane(), dst.lane());
-        let (from, to) = (a.bits(64), b.bits(64));
-        let mut shape = if src.is_vector() || dst.is_vector() {
-            ConversionShape::Lanes
-        } else {
-            ConversionShape::Scalar
-        };
-        if op != ConversionOp::Bitcast && (src.form() != dst.form() || src.lanes() != dst.lanes()) {
-            return Err(Reject::Shape);
-        }
-        let mut clean = InputClean::None;
-        let action = match op {
-            ConversionOp::Bitcast => {
-                if src.bits(64) != dst.bits(64) {
-                    return Err(Reject::Width);
-                }
-                if src != dst && ((src.is_vector() && a == Ty::I1) || (dst.is_vector() && b == Ty::I1)) {
-                    return Err(Reject::Shape);
-                }
-                if shape == ConversionShape::Lanes && is_supported_value_ty(src) && is_supported_value_ty(dst) {
-                    shape = ConversionShape::VectorBits;
-                }
-                let from_gpr = is_scalar_int_or_ptr(src);
-                let transfer = if from_gpr == is_scalar_int_or_ptr(dst) {
-                    BitcastMove::Alias
-                } else if shape == ConversionShape::Scalar {
-                    BitcastMove::Scalar(if from_gpr { FpAluOp::MovFromGpr } else { FpAluOp::MovToGpr })
-                } else {
-                    let elem_size = u8::try_from(dst.bits(64).trailing_zeros() - 3).expect("byte lane");
-                    BitcastMove::Vector { from_gpr, elem_size }
-                };
-                Action::Bitcast(transfer)
-            }
-            ConversionOp::Sext | ConversionOp::Zext | ConversionOp::Trunc => {
-                if !(a.is_int() || a == Ty::PTR) || !(b.is_int() || b == Ty::PTR) {
-                    return Err(Reject::Operand);
-                }
-                if let (Some(x), Some(y)) = (int_vec_elem_size(src), int_vec_elem_size(dst)) {
-                    shape = ConversionShape::Shuffle { from: x, to: y };
-                } else if src.is_vector() && a == Ty::I1 && (8..=64).contains(&to) {
-                    let x = mask_size(src).ok_or(Reject::Shape)?;
-                    let y = u8::try_from(to.trailing_zeros() - 3).expect("NEON lane size");
-                    shape = ConversionShape::Mask { from: x, to: y };
-                }
-                if op == ConversionOp::Trunc {
-                    if from <= to {
-                        return Err(Reject::Width);
-                    }
-                    Action::Truncate { to }
-                } else {
-                    if from >= to {
-                        return Err(Reject::Width);
-                    }
-                    let signed = op == ConversionOp::Sext;
-                    clean = if signed && from < 64 {
-                        InputClean::Sign { bits: from, wide: to >= 64 }
-                    } else if !signed && from <= 32 {
-                        InputClean::Zero { bits: from }
-                    } else {
-                        InputClean::None
-                    };
-                    Action::Extend { signed, to }
-                }
-            }
-            ConversionOp::SitoFp | ConversionOp::UitoFp => {
-                if !a.is_int() || !b.is_float() {
-                    return Err(Reject::Operand);
-                }
-                let signed = op == ConversionOp::SitoFp;
-                if from == 128 {
-                    Action::I128ToFloat { signed }
-                } else {
-                    if from < 32 {
-                        clean = if signed {
-                            InputClean::Sign { bits: from, wide: false }
-                        } else {
-                            InputClean::Zero { bits: from }
-                        };
-                    }
-                    let int_wide = from == 64;
-                    Action::Float(if signed { FpAluOp::Scvtf { int_wide } } else { FpAluOp::Ucvtf { int_wide } })
-                }
-            }
-            ConversionOp::FptoSi | ConversionOp::FptoUi => {
-                if !a.is_float() || !b.is_int() {
-                    return Err(Reject::Operand);
-                }
-                let signed = op == ConversionOp::FptoSi;
-                if to == 128 {
-                    Action::FloatToI128 { signed }
-                } else {
-                    let int_wide = to == 64;
-                    let op = if signed { FpAluOp::Fcvtzs { int_wide } } else { FpAluOp::Fcvtzu { int_wide } };
-                    Action::FloatToInt { op, bits: to }
-                }
-            }
-            ConversionOp::Fpext => {
-                if (a, b) != (Ty::F32, Ty::F64) {
-                    return Err(Reject::Operand);
-                }
-                Action::Float(FpAluOp::CvtS2D)
-            }
-            ConversionOp::Fptrunc => {
-                if (a, b) != (Ty::F64, Ty::F32) {
-                    return Err(Reject::Operand);
-                }
-                Action::Float(FpAluOp::CvtD2S)
-            }
-        };
-        Ok(Self { shape, clean, action })
-    }
-
-    pub(super) fn for_misel(op: Op, src: Ty, dst: Ty) -> Result<Self, ConversionReject> {
-        let plan = Self::plan_op(op, src, dst)?;
-        match plan.shape {
-            ConversionShape::Scalar | ConversionShape::VectorBits | ConversionShape::Shuffle { .. } => Ok(plan),
-            ConversionShape::Mask { from, to } if from == to && src.lanes() > 1 => Ok(plan),
-            ConversionShape::Mask { .. } | ConversionShape::Lanes => Err(ConversionReject::Shape),
         }
     }
 }

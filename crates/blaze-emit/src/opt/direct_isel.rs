@@ -21,8 +21,8 @@ use blaze_code::record::{Held, Space, TrapKind};
 use blaze_lir::flags::{BulkAccess, NonvolatileBulk};
 use blaze_lir::{
     AtomicRmw, Block, BlockKind, BuildError, Flags, FloatCond, IntCond, LirSink, LirTables,
-    LirTablesView, Op, Ordering, Sink, Ty, Value,
-    func::{Conv, Ext, FnAttrs, ParamKind, ParamRec, RefId, RefKind, Sig, SigId, SigRec, SlotId, SlotKind, SlotRec},
+    LirTablesView, Op, Sink, Ty, Value,
+    func::{Conv, FnAttrs, ParamKind, ParamRec, RefId, RefKind, Sig, SigId, SigRec, SlotId, SlotKind, SlotRec},
     op::{Layout, Word, walk},
 };
 use blaze_own::{Alloc, Vec};
@@ -37,14 +37,12 @@ use super::mfunc::{
     MInst, MInstFlags, MNoteKind, MOp, MReg, MShift, MemSize, PReg, VReg, VRegClass, VecAluOp, mencode_preverified,
     mverify,
 };
-use super::plans::{
-    AbiLoc, AbiWalk, ArgumentPlan, BitcastMove, ConversionAction, ConversionPlan, ConversionShape,
-    mask_size as direct_mask_size,
-};
+use super::plans::{AbiLoc, AbiWalk, ArgumentPlan};
 use super::misel::{
+    BitcastMove, ConversionAction, ConversionPlan, ConversionShape, mask_size as direct_mask_size,
     INLINE_BULK_MAX, INLINE_MEMMOVE_MAX, IncomingStackParam, RelroData,
     TargetTable, VerifyStage, align_up_u32, bind_call_clobbers, bit_mask, build_emitted,
-    emit_addr_base_off_raw, emit_addr_sp_off_raw, emit_atomic_load_raw, emit_atomic_rmw_raw,
+    emit_abi_value_raw, emit_addr_base_off_raw, emit_addr_sp_off_raw, emit_atomic_load_raw, emit_atomic_rmw_raw,
     emit_atomic_store_raw, emit_cmpxchg_raw, emit_const_memcpy_inline_raw,
     emit_const_memmove_inline_raw, emit_const_memset_inline_raw, emit_cset_raw,
     emit_direct_call_site_raw, emit_fence_raw, emit_got_load_addr_raw, emit_materialize_fp_const,
@@ -340,7 +338,10 @@ pub fn direct_op_admission(
             let src = operand_ty(0);
             check(is_scalar_int_or_ptr(src) || src == Ty::I128, "non-integer switch")
         }
-        DirectOpRule::Tls => check(has_tls, "TLS symbol resolution is unavailable"),
+        DirectOpRule::Tls => {
+            check(ty == Ty::PTR, "non-ptr tls_addr")?;
+            check(has_tls, "TLS symbol resolution is unavailable")
+        }
         DirectOpRule::VectorResult => check(direct_vector_kind(ty).is_some()
             && extra.len() == to_idx(ty.const_words()), "unsupported vector constant"),
         DirectOpRule::VectorLanes => {
@@ -1631,7 +1632,6 @@ impl<'a> DirectFastIselSink<'a> {
         };
         if !is_scalar_fp(ty) || Ty(base.ty) != ty || Ty(power.ty) != Ty::I32 || Ty(ret.ty) != ty
             || [base, power, ret].iter().any(|p| ParamKind::from_byte(p.kind) != Some(ParamKind::Value))
-            || self.vals.get(to_idx(x))?.ty != ty || self.vals.get(to_idx(k))?.ty != Ty::I32
         {
             return None;
         }
@@ -1678,11 +1678,7 @@ impl<'a> DirectFastIselSink<'a> {
     fn outgoing_value(&mut self, val: Value, param: &ParamRec) -> MReg {
         let ty = Ty(param.ty);
         let src = self.get_val(val, is_scalar_int_or_ptr(ty));
-        if is_scalar_int_or_ptr(ty) && Ext::from_byte(param.ext) == Some(Ext::Sext) {
-            emit_sign_extend_raw(&mut self.mfunc, src, int_bits(ty), true)
-        } else {
-            src
-        }
+        emit_abi_value_raw(&mut self.mfunc, src, param)
     }
 
     #[expect(clippy::too_many_arguments, reason = "direct call lowering over raw extra operand slice")]
@@ -1697,6 +1693,10 @@ impl<'a> DirectFastIselSink<'a> {
         res_ty: Ty,
         tables: &LirTablesView<'_>,
     ) {
+        if tables.sigs.get(sig_id.index()).is_none() {
+            self.fail_unsupported(op, val, "call signature out of bounds");
+            return;
+        }
         let sig = tables.sig(sig_id);
         let tail = matches!(op, Op::TailCall | Op::TailCallIndirect);
         if tail && self.opts.preserve_all_cold {
@@ -1710,13 +1710,18 @@ impl<'a> DirectFastIselSink<'a> {
                 return;
             }
         };
-        if arg_words.len() != sig.params.len() {
+        if arg_words.len() != sig.params.len() || arg_words.iter().zip(sig.params)
+            .any(|(&arg, param)| self.vals.get(to_idx(arg)).is_none_or(|entry| entry.ty != Ty(param.ty)))
+        {
             self.fail_unsupported(op, val, "variadic or mismatched call arguments");
             return;
         }
 
         let direct_target = if !is_indirect {
-            let ref_rec = tables.reference(RefId(callee_word));
+            let Some(ref_rec) = tables.refs.get(RefId(callee_word).index()) else {
+                self.fail_unsupported(op, val, "call target ref out of bounds");
+                return;
+            };
             if RefKind::from_word(ref_rec.kind) != Some(RefKind::Func) {
                 self.fail_unsupported(op, val, "call target is not RefKind::Func");
                 return;
@@ -1735,6 +1740,10 @@ impl<'a> DirectFastIselSink<'a> {
             None
         };
         let indirect_reg = if is_indirect {
+            if self.vals.get(to_idx(callee_word)).is_none_or(|entry| entry.ty != Ty::PTR) {
+                self.fail_unsupported(op, val, "missing or non-pointer indirect call target");
+                return;
+            }
             Some(self.get_val(Value(callee_word), false))
         } else {
             None
@@ -1821,7 +1830,8 @@ impl<'a> DirectFastIselSink<'a> {
                     let sr = self.get_val(arg_val, false);
                     arg_pairs.push((MReg::vec(v), sr));
                 }
-                AbiLoc::Stack { off, size } => {
+                AbiLoc::Stack { off, access } => {
+                    let size = mem_size_for_ty(access).expect("ABI stack access width");
                     if size.is_fp_or_vec() {
                         self.uses_fp = true;
                     }
@@ -2661,7 +2671,8 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                             self.uses_fp = true;
                             self.entry_reg_copies.push((MReg::V(dst_v), MReg::vec(v)));
                         }
-                        AbiLoc::Stack { off, size } => {
+                        AbiLoc::Stack { off, access } => {
+                            let size = mem_size_for_ty(access).expect("ABI stack access width");
                             let bits = if size.is_fp_or_vec() { 64 } else { int_bits(ty) };
                             self.entry_stack_loads.push((dst_v, off, size, bits));
                         }
@@ -3782,11 +3793,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let size = mem_size_for_ty(ty).expect("admitted atomic width");
                 let ptr_r = self.get_val(Value(data), false);
                 if let Some(dst) = self.alloc_res_vreg(val, ty) {
-                    let raw = if ty == Ty::I1 { self.mfunc.alloc_vreg(VRegClass::Gpr32) } else { dst };
-                    emit_atomic_load_raw(&mut self.mfunc, raw, ptr_r, size, flags);
-                    if ty == Ty::I1 {
-                        emit_narrow_mask_raw(&mut self.mfunc, MReg::V(dst), MReg::V(raw), 1);
-                    }
+                    emit_atomic_load_raw(&mut self.mfunc, dst, ptr_r, size, int_bits(ty), flags);
                 }
             }
 
@@ -3797,7 +3804,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let size = mem_size_for_ty(val_ty).expect("admitted atomic width");
                 let val_r = self.get_val(v, true);
                 let ptr_r = self.get_val(ptr, false);
-                emit_atomic_store_raw(&mut self.mfunc, val_r, ptr_r, size, flags);
+                emit_atomic_store_raw(&mut self.mfunc, val_r, ptr_r, size, int_bits(val_ty), flags);
             }
 
             Op::AtomicRmw => {
@@ -3809,56 +3816,6 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let val_r = self.get_val(v, true);
                 let has_lse = (self.opts.machine.features & Machine::LSE) != 0;
                 if let Some(dst) = self.alloc_res_vreg(val, ty) {
-                    if ty == Ty::I1 {
-                        // Byte RMWs can retain padding bits or set them on NAND.
-                        // Mask inside the exclusive loop so both results are canonical.
-                        let order = flags.ordering().unwrap_or(Ordering::SeqCst);
-                        let acq = matches!(order, Ordering::Acquire | Ordering::AcqRel | Ordering::SeqCst);
-                        let rel = matches!(order, Ordering::Release | Ordering::AcqRel | Ordering::SeqCst);
-                        let retry = self.mfunc.new_block(false);
-                        self.mfunc.push_inst(MOp::B { target: retry }, MInstFlags::TERMINATOR);
-                        self.mfunc.end_block(self.cur_mblk);
-                        self.mfunc.begin_block(retry);
-                        self.cur_mblk = retry;
-                        let atomic = MInstFlags::VOLATILE.union(MInstFlags::PINNED);
-                        let raw = MReg::V(self.mfunc.alloc_vreg(VRegClass::Gpr32));
-                        let load = self.mfunc.push_inst(
-                            MOp::Ldxr { dst: raw, base: ptr_r, size, acq }, atomic.union(MInstFlags::MEM_READ),
-                        );
-                        self.mfunc.attach_note(load, MNoteKind::Volatile);
-                        emit_narrow_mask_raw(&mut self.mfunc, MReg::V(dst), raw, 1);
-                        // Signed true is -1, reversing the unsigned ordering.
-                        let logical = match kind {
-                            AtomicRmw::Add | AtomicRmw::Sub | AtomicRmw::Xor => Some(LogicalKind::Eor),
-                            AtomicRmw::Min | AtomicRmw::Umax | AtomicRmw::Or => Some(LogicalKind::Orr),
-                            AtomicRmw::Max | AtomicRmw::Umin | AtomicRmw::And | AtomicRmw::Nand => Some(LogicalKind::And),
-                            AtomicRmw::Xchg => None,
-                        };
-                        let src = if let Some(logical) = logical {
-                            let result = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                            emit_scalar_logical_raw(&mut self.mfunc, result, logical, MReg::V(dst), val_r, None, 1);
-                            if kind == AtomicRmw::Nand {
-                                let inv = self.mfunc.alloc_vreg(VRegClass::Gpr32);
-                                emit_scalar_not_raw(&mut self.mfunc, inv, MReg::V(result), 1);
-                                MReg::V(inv)
-                            } else {
-                                MReg::V(result)
-                            }
-                        } else {
-                            val_r
-                        };
-                        let status = MReg::V(self.mfunc.alloc_vreg(VRegClass::Gpr32));
-                        let store = self.mfunc.push_inst(
-                            MOp::Stxr { status, src, base: ptr_r, size, rel },
-                            atomic.union(MInstFlags::MEM_WRITE).union(MInstFlags::MEM_BARRIER),
-                        );
-                        self.mfunc.attach_note(store, MNoteKind::Volatile);
-                        self.mfunc.push_inst(
-                            MOp::Cbnz { rt: status, target: retry, wide: false }, MInstFlags::TERMINATOR,
-                        );
-                        self.split_fallthrough();
-                        return;
-                    }
                     emit_atomic_rmw_raw(
                         &mut self.mfunc,
                         &mut self.cur_mblk,
@@ -3888,9 +3845,7 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
                 let ptr_r = self.get_val(ptr, false);
                 let exp_raw = self.get_val(exp, true);
                 let new_r = self.get_val(new_v, true);
-                // CASB compares all eight bits, but the success result compares
-                // only the low bit. LL/SC masks before deciding whether to store.
-                let has_lse = vbits != 1 && (self.opts.machine.features & Machine::LSE) != 0;
+                let has_lse = (self.opts.machine.features & Machine::LSE) != 0;
                 emit_cmpxchg_raw(
                     &mut self.mfunc,
                     &mut self.cur_mblk,
@@ -3927,7 +3882,14 @@ impl<'a, A: Allocator + Clone> LirSink<A> for DirectFastIselSink<'a> {
             }
 
             Op::TlsAddr => {
-                let ref_rec = tables.reference(RefId(data));
+                let Some(ref_rec) = tables.refs.get(RefId(data).index()) else {
+                    self.fail_unsupported(op, val, "tls_addr ref out of bounds");
+                    return;
+                };
+                if RefKind::from_word(ref_rec.kind) != Some(RefKind::Tls) {
+                    self.fail_unsupported(op, val, "non-tls tls_addr");
+                    return;
+                }
                 let Some(res_v) = self.alloc_res_vreg(val, Ty::PTR) else {
                     return;
                 };
@@ -4603,6 +4565,7 @@ mod tests {
         assert!(direct_slot_admitted(slot));
         assert!(!direct_slot_admitted(SlotRec { align: 13, ..slot }));
         assert!(!direct_slot_admitted(SlotRec { kind: SlotKind::WorkgroupShared as u8, ..slot }));
+        assert!(direct_op_admission(Op::TlsAddr, Ty::I64, 0, &[], |_| Ty::NONE, true).is_err());
         for has_tls in [false, true] {
             assert_eq!(
                 direct_op_admission(Op::TlsAddr, Ty::PTR, 0, &[], |_| Ty::NONE, has_tls).is_ok(),

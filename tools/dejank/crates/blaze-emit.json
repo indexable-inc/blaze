@@ -2,7 +2,7 @@
   "crate": "blaze-emit",
   "status": "dirty",
   "wave": 2,
-  "last_pr": 3942,
+  "last_pr": 3972,
   "fixed": [
     {
       "pr": 3865,
@@ -130,6 +130,38 @@
         "crates/blaze-emit/src/pass.rs",
         "crates/blaze-emit/src/pass/probe.rs"
       ]
+    },
+    {
+      "pr": 3972,
+      "lane": "H109",
+      "severity": "P0",
+      "summary": "Cross-backend parity sweep across pass/, direct_isel, misel, and x86_64/tpde_x64 plus enc-a64/enc-x64/abi extraction cut decoupling",
+      "mechanism": "Fixed calling-convention/admission, byval tail calls, AArch64 SSA Sext call/return boundaries, x86-64 sNaN/signed-zero scalar min/max, i1 atomic normalization/NAND/cmpxchg padding, single-access volatile i128 and volatile bulk refusal, TLS reference/symbol validation, and frame/unwind/OSR/probe parity; decoupled enc.rs, aarch64_spectre.rs, opt/sme2.rs, opt/abi.rs, opt/plans.rs, and opt/soft_fp_abi.rs from upward pass/mfunc/misel/opt/LIR dependencies.",
+      "files": [
+        "crates/blaze-emit/src/aarch64_spectre.rs",
+        "crates/blaze-emit/src/atomic_tests.rs",
+        "crates/blaze-emit/src/enc.rs",
+        "crates/blaze-emit/src/enc_tests.rs",
+        "crates/blaze-emit/src/lib.rs",
+        "crates/blaze-emit/src/opt/abi.rs",
+        "crates/blaze-emit/src/opt/direct_isel.rs",
+        "crates/blaze-emit/src/opt/lir_helpers.rs",
+        "crates/blaze-emit/src/opt/misel.rs",
+        "crates/blaze-emit/src/opt/mod.rs",
+        "crates/blaze-emit/src/opt/plans.rs",
+        "crates/blaze-emit/src/opt/sme2.rs",
+        "crates/blaze-emit/src/opt/soft_fp_abi.rs",
+        "crates/blaze-emit/src/opt/tests.rs",
+        "crates/blaze-emit/src/opt/x64_run_tests.rs",
+        "crates/blaze-emit/src/opt/x86_64.rs",
+        "crates/blaze-emit/src/pass.rs",
+        "crates/blaze-emit/src/pass/atomic.rs",
+        "crates/blaze-emit/src/pass/stack.rs",
+        "crates/blaze-emit/src/pass/wide.rs",
+        "crates/blaze-emit/src/record.rs",
+        "crates/blaze-emit/src/sme2_exec_tests.rs",
+        "crates/blaze-emit/src/tpde_x64.rs"
+      ]
     }
   ],
   "open": [],
@@ -142,12 +174,16 @@
       "blaze-ra",
       "blaze-cfg-layout"
     ],
-    "notes": "blaze-bpg2 has been extracted (#3900) and all in-crate Wave-2 P0/P1 findings are resolved (#3900, #3915, #3918, #3942); status stays dirty strictly per schema.json until the five listed encoder, ABI, register-allocation, and CFG-layout sub-crates are extracted."
+    "notes": "H109 separated source dependencies for three proposed crates. blaze-enc-a64 uses core and blaze_own, with the LIR policy emitters, Spectre integration tests and SME2 hardware tests staying in blaze-emit. blaze-enc-x64 uses core, blaze_code::ByteSink and blaze_own. blaze-abi uses core, blaze_lir, blaze_own and blaze_tier. All three still need manifests, visibility changes and import updates. Register allocation and CFG layout remain in blaze-emit."
   },
   "conclusions": [
-    "AArch64 C-ABI x7/[sp] pair spill and volatile bulk lowering prohibition are enforced by construction (#3865).",
-    "Stack frame sizing is hard-capped at 32 MiB in pass/frame.rs (#3868).",
-    "blaze-bpg2 is extracted out of blaze-emit (#3900); all Wave-2 soundness and quadratic-cliff findings across pass/, enc*, ABI, regalloc, SME2, SFI, direct_isel, misel, and x86_64 are resolved (#3900, #3915, #3918, #3942).",
+    "H109 reviewed all four backends by source only. AAPCS64 aligns i128 register pairs to even registers. Darwin permits odd starts and packs stack arguments naturally. With only x7 left, both spill the entire i128 to a 16-byte-aligned slot. SysV uses two GPRs or a whole stack slot. Win64 requires explicit indirect lowering for i128.",
+    "H109 tightened x86-64 scalar and variadic admission, rejected baseline byval tail calls without a surviving copy, and applied Sext to AArch64 SSA calls and returns. Cold preservation accounts for runtime calls introduced during selection. Direct calls validate signature and argument indices, argument types and target references. Indirect targets must be pointers. Machine conversion selection stays in misel.",
+    "The streaming and optimizing x86-64 paths share scalar min/max handling for signaling NaNs and signed zero. The execution tests cover both operand orders for zero ties.",
+    "H109 normalized byte-backed i1 atomics, including compare-exchange with nonzero padding. Volatile i128 transfers use a single Q or MOVDQU access. Volatile bulk operations are refused. x86-64 C bulk calls now rematerialize slot addresses and refuse i128 lengths wider than size_t.",
+    "The AArch64 baseline, direct and SSA selectors and the optimizing x86-64 selector use Blaze indexed TLS. H109 rejected weak runtime symbols, malformed direct TLS references and unsupported thread-pointer targets. The x86-64 sequence requires Linux FS:[0].",
+    "Baseline cell layout and final frame sizing both require less than 16 MiB. H109 fixed stack probing, AArch64 dynamic allocation underflow and x86-64 cleanup unwind rows. Dynamic AArch64 frames skip OSR polls that require fixed SP offsets. x86-64 TLS and bulk calls outside cleanup blocks get Continue rows when landing pads exist. Win64 landing pads with saves outside the shared unwind format are refused.",
+    "blaze-bpg2 was extracted in #3900.",
     "Zero BrandedAlloc::new calls remain in blaze-emit; all 6 sites use generative BrandedAlloc::scope (#3942).",
     "x86-64 rdtsc/rdtscp/rdrand/rdseed/syscall, dynamic/nonzero xgetbv, and non-PURE inline asm emit unreferenced Space::WeakOutside purity markers so test_cache::check_record_purity_with_grant never misclassifies timing/RNG/impure asm reads (#3942)."
   ]

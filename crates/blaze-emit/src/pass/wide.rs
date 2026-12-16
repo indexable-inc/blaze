@@ -27,8 +27,8 @@ use core::alloc::Allocator;
 
 use blaze_lir::{IntCond, Op, Scalar, Ty, Value, View, func::NONE};
 
-use super::{EmitError, Pass, unsupported};
-use crate::enc::{self, Cond, Reg, Size, X0, X1, X2, X9, X10, X11};
+use super::{EmitError, FloatWidth, Pass, unsupported};
+use crate::enc::{self, Cond, Reg, X0, X1, X2, X9, X10, X11};
 
 /// Whether `ty` is a wide pair (lib.rs, "Pairs"): `{i128, iN}` with N at most 64, the result
 /// of a 128-bit overflow operation.
@@ -232,26 +232,26 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.st(X9, inst);
             }
             Op::Load | Op::Store => {
+                // Both i128 and f128 occupy one quad cell. A volatile access must
+                // touch the target exactly once, including at unaligned offsets.
                 let load = op == Op::Load;
                 if !load {
-                    self.ld2(X0, X1, o.value());
+                    self.v_out(0, o.value(), FloatWidth::Quad);
                 }
                 let (ptr, off) = (o.value(), o.offset());
                 self.ld(X2, ptr);
-                // The LIR displacement fits i32, but the second word can lie beyond
-                // i32::MAX. In that case form the effective address at pointer width.
-                let (lo, hi) = match off.checked_add(8) {
-                    Some(hi) => (off, hi),
-                    None => {
-                        self.mov_imm(X3, i64::from(off) as u64);
-                        self.put(enc::add(X2, X2, X3));
-                        (0, 8)
-                    }
+                let imm = if off >= 0 && off % 16 == 0 && off / 16 < 4096 {
+                    off.cast_unsigned() / 16
+                } else {
+                    self.mov_imm(X3, i64::from(off).cast_unsigned());
+                    self.put(enc::add(X2, X2, X3));
+                    0
                 };
-                self.mem(load, Size::X, X0, X2, lo);
-                self.mem(load, Size::X, X1, X2, hi);
                 if load {
-                    self.st2(X0, X1, inst);
+                    self.put(enc::ldr_q(0, X2, imm));
+                    self.v_in(0, inst, FloatWidth::Quad);
+                } else {
+                    self.put(enc::str_q(0, X2, imm));
                 }
             }
             Op::Select => {

@@ -77,7 +77,7 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use blaze_bpg2::{Bpg2BodyKey, Bpg2View};
 use blaze_code::record::{TrapRow, TrapSource};
 use blaze_lir::{
-    Block, BlockKind, Op, Verified,
+    Block, Op, Verified,
     amac::{AmacOpts, interleave_amac_loops},
     bce::eliminate_redundant_checks,
     bce_hoist::{BceHoistOpts, hoist_loop_bounds_checks},
@@ -2412,6 +2412,7 @@ impl Optimizer {
             }
             Arch::X86_64 => {
                 let x64_fast_mode = midend_profile == EmitProfile::Fast || is_mega_fn(opt_verified.view());
+                x86_64::require_x64_tls_target(opt_verified.view(), machine.os)?;
                 let emitted = x86_64::emit_opt_x64(
                     opt_verified.view(),
                     names,
@@ -2758,36 +2759,6 @@ pub fn can_use_internal_fast_a64(
     .is_ok()
 }
 
-/// Returns `true` iff `view` can soundly use `CallConvKind::ColdPreserveAll` without breaking
-/// compact/DWARF unwinding or tail-call lowering:
-/// - no `Op::Invoke` / `Op::InvokeIndirect` / `Op::Resume` / non-normal landing-pad blocks,
-/// - no `Op::TailCall` / `Op::TailCallIndirect` (refused by `isel` under `preserve_all_cold`),
-/// - no inline `Op::Asm` / `Op::AsmBr`, and
-/// - either explicitly `FnAttrs::NOUNWIND` or a strict zero-call leaf that cannot unwind.
-fn is_safe_for_cold_preserve_all(view: blaze_lir::View<'_>) -> bool {
-    if (view.head.attrs & FnAttrs::NAKED) != 0 {
-        return false;
-    }
-    for b in 0..view.blocks() {
-        let Ok(b_u32) = u32::try_from(b) else {
-            return false;
-        };
-        if view.block_kind(Block(b_u32)) != BlockKind::Normal {
-            return false;
-        }
-    }
-    let nounwind = (view.head.attrs & FnAttrs::NOUNWIND) != 0;
-    for inst in 0..view.len() {
-        let op = view.op(inst);
-        if matches!(op, Op::Invoke | Op::InvokeIndirect | Op::Resume | Op::TailCall | Op::TailCallIndirect | Op::Asm | Op::AsmBr)
-            || (!nounwind && matches!(op, Op::Call | Op::CallIndirect))
-        {
-            return false;
-        }
-    }
-    true
-}
-
 /// The clobber set of a direct call whose callee has no IPRA summary in the caller's table
 /// ([`OptRecordAbiOpts::callee_clobbers`], misel's `MIseOpts::call_clobbers`): the C ABI's.
 ///
@@ -3122,7 +3093,7 @@ fn try_emit_opt_a64_core<'a>(
     let emit_v = restored.restore(emit_v, origins, &mut ordinals, machine.arch, alloc)?;
     let full_view = emit_v.view();
     let effective_preserve_all_cold =
-        opts.preserve_all_cold && !opts.internal_fast && is_safe_for_cold_preserve_all(full_view);
+        opts.preserve_all_cold && !opts.internal_fast && abi::is_safe_for_cold_preserve_all(full_view);
     let lookup_clobbers = |inst: usize| -> Option<CallClobbers> {
         lookup_direct_callee_clobbers(full_view, inst, opts.callee_clobbers)
     };
@@ -3409,6 +3380,8 @@ fn emit_opt_record_planted_with_bpg2<'a>(
         let mut ordinals = blaze_own::Vec::new_in(alloc);
         let emit_v = restored.restore(emit_v, &origins, &mut ordinals, machine.arch, alloc)?;
         let x64_fast_mode = fast_mode || is_mega_fn(emit_v.view());
+        x86_64::require_x64_tls_target(emit_v.view(), machine.os)
+            .map_err(|error| selector_refused(Selector::X64, Some(emit_v.view()), error))?;
         let mut emitted = x86_64::emit_opt_x64_with_stack_protector(
             &emit_v.view(), names, machine.features, x64_fast_mode, stack_protector, &ordinals, alloc,
         ).map_err(|error| selector_refused(Selector::X64, Some(emit_v.view()), error))?;
@@ -3592,7 +3565,7 @@ pub fn portable_machine(isa: Isa) -> Machine {
 #[test]
 fn loop_free_crc_byte_requires_arm64_crc32() {
     use blaze_lir::{
-        Flags,
+        BlockKind, Flags,
         builder::{Builder, Full, Param, Variadic},
         func::Conv,
         simd_idioms::{A64_CRC32B_INTRINSIC, A64_CRC32CB_INTRINSIC},
