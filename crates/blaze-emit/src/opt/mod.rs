@@ -93,7 +93,6 @@ use blaze_lir::{
     rvsdg::{PortCostModel, co_optimize_regions},
     sched::schedule_dag,
     semproof::apply_semantic_proofs_auto,
-    simd_idioms::{SimdIdiomOpts, lower_simd_idioms},
     simplify::{
         SimplifyError, TrapOrigin, bind_traps, restore_traps,
         aegraph::{AegraphOpts, aegraph_optimize},
@@ -103,6 +102,7 @@ use blaze_lir::{
         propagate,
         reg_budget::RegBudget,
         scalar_replace,
+        simd_idioms::{SimdIdiomOpts, lower_crc_unrolled, lower_simd_idioms},
     },
     slp::{slp_vectorize, vectorize_memchr_loops},
     soa::rewrite_local_aos_to_soa,
@@ -1519,6 +1519,16 @@ fn run_opt_loop_and_late_passes_with_loops<'a>(
                     break;
                 }
                 st.take(MidendPass::VectorizeMemchrLoops, o.func)?;
+            }
+        } else if machine.arch == Arch::Arm64 && machine.features & Machine::CRC32 != 0 {
+            // The loop pipeline already folds unrolled CRCs. Here only the final
+            // definition changes, so remove bit steps with no remaining users.
+            let mut crc_func = st.view().to_func_in(alloc);
+            if lower_crc_unrolled(&mut crc_func) {
+                did_simd_idiom = true;
+                st.take(MidendPass::LowerSimdIdioms, crc_func)?;
+                let cleaned = st.ran(MidendPass::Dead, dead(st.view(), alloc))?;
+                st.take(MidendPass::Dead, cleaned)?;
             }
         }
         // Straight-line SLP vectorization applies to both loop-free and loop-bearing functions,
@@ -3554,4 +3564,47 @@ pub fn portable_machine(isa: Isa) -> Machine {
         crate::Os::Linux => blaze_tier::Os::Linux,
     };
     Machine { arch: isa.arch, os, features }
+}
+
+#[test]
+fn loop_free_crc_byte_requires_arm64_crc32() {
+    use blaze_lir::{
+        Flags,
+        builder::{Builder, Full, Param, Variadic},
+        func::Conv,
+        simd_idioms::{A64_CRC32B_INTRINSIC, A64_CRC32CB_INTRINSIC},
+    };
+
+    let alloc = Alloc::global();
+    for (poly, name) in [(0xEDB8_8320, A64_CRC32B_INTRINSIC), (0x82F6_3B78, A64_CRC32CB_INTRINSIC)] {
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I32)], &[Param::of(Ty::I32)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let mut state = b.param(Ty::I32);
+        let one = b.iconst(Ty::I32, 1);
+        let poly = b.iconst(Ty::I32, poly);
+        for _ in 0..8 {
+            let bit = b.binary(Op::And, Flags::NONE, state, one);
+            let mask = b.unary(Op::Neg, Flags::NONE, bit);
+            let feedback = b.binary(Op::And, Flags::NONE, mask, poly);
+            let shifted = b.binary(Op::Lshr, Flags::NONE, state, one);
+            state = b.binary(Op::Xor, Flags::NONE, shifted, feedback);
+        }
+        b.ret(&[state]);
+        let input = b.finish_verified().unwrap();
+        for features in [0, Machine::CRC32] {
+            let machine = Machine { arch: Arch::Arm64, os: blaze_tier::Os::MacOs, features };
+            let staged = optimize_opt_midend(input.verified(), None, machine, 3, true, None, Plant::None, alloc).unwrap();
+            let view = staged.verified().view();
+            let mut calls = (0..view.len()).filter(|&i| view.op(i) == Op::TargetIntrinsic);
+            if features != 0 {
+                let call = calls.next().expect("reflected CRC byte");
+                assert_eq!(view.intrinsic_name(view.operands(call).intrinsic()), name.as_bytes());
+                assert!(!(0..view.len()).any(|i| matches!(view.op(i), Op::Lshr | Op::And | Op::Neg | Op::Xor)));
+            }
+            assert_eq!(calls.next(), None);
+        }
+    }
 }

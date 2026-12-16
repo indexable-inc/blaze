@@ -25,6 +25,7 @@ use crate::{
     Block, Flags, Op, Ty, View,
     body::{Bodies, BodyId, Datum, DatumId, Target},
     defunc::{ClosedDefault, DEFAULT_MAX_AUTO_TARGETS, DefuncSite, defunctionalize, defunctionalize_auto},
+    fastpath::{FastpathOpts, FastpathSplitRecord, split_leaf_fastpaths},
     func::{FnAttrs, Func, RefId, RefKind, RefRec, SigId},
     inline::{
         ImportedRef, InlineError, InlinePolicy, SiteWeights, SummaryLookup,
@@ -123,8 +124,10 @@ impl LtoSimplifyStats {
 
 /// Output of [`lto_optimize_module`].
 pub struct ModuleLto<A: Allocator> {
-    /// Optimized bodies in the same index order as the input slice.
+    /// Input bodies in their original order, followed by any outlined slow paths.
     pub bodies: OwnVec<OptimizedBody<A>, A>,
+    /// Parent-to-slow edges in append order, after all inlining decisions.
+    pub fastpath_splits: OwnVec<FastpathSplitRecord, A>,
     /// Number of strongly connected components discovered in the intra-module call graph.
     pub scc_count: usize,
     /// Total number of callee bodies spliced across all functions in the module.
@@ -1325,6 +1328,7 @@ pub fn lto_optimize_module_with_budget<A: Allocator + Copy>(
 
     Ok(ModuleLto {
         bodies: out_bodies,
+        fastpath_splits: OwnVec::new_in(alloc),
         scc_count: sccs.len(),
         total_inlined_bodies,
         simplify_stats,
@@ -1878,6 +1882,7 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
     if n == 0 {
         return Ok(ModuleLto {
             bodies: OwnVec::new_in(alloc),
+            fastpath_splits: OwnVec::new_in(alloc),
             scc_count: 0,
             total_inlined_bodies: 0,
             simplify_stats: LtoSimplifyStats::default(),
@@ -2327,6 +2332,7 @@ pub fn lto_optimize_module_par_with_budget_and_watch<R: LtoRunner>(
 
     Ok(ModuleLto {
         bodies: out_bodies,
+        fastpath_splits: OwnVec::new_in(alloc),
         scc_count,
         total_inlined_bodies,
         simplify_stats,
@@ -2401,6 +2407,8 @@ pub struct OptLtoOpts {
     pub min_devirt_hit_percent: u8,
     pub auto_vectorize: bool,
     pub scalar_unroll: bool,
+    /// Leave register-only paths in the parent and tail-call the outlined remainder.
+    pub split_fastpaths: bool,
     pub superopt: Option<SuperoptOpts>,
 }
 
@@ -2411,6 +2419,7 @@ impl Default for OptLtoOpts {
             min_devirt_hit_percent: 80,
             auto_vectorize: true,
             scalar_unroll: true,
+            split_fastpaths: true,
             superopt: Some(SuperoptOpts::apple_silicon()),
         }
     }
@@ -5116,7 +5125,62 @@ pub fn lto_optimize_module_opt_with_alloc_classifier<A: Allocator + Copy>(
         }
     }
 
+    // Split last so neither the inliner nor the optimizer revisits synthesized bodies.
+    if opts.split_fastpaths {
+        // The FMA feature can vary without changing argument registers.
+        let fastpath = if opts.reg_budget.gprs == RegBudget::X86_64.gprs
+            && opts.reg_budget.fprs == RegBudget::X86_64.fprs
+        {
+            FastpathOpts::x86_64_sysv()
+        } else {
+            FastpathOpts::aarch64()
+        };
+        lto.fastpath_splits = split_leaf_fastpaths(&mut lto.bodies, fastpath, alloc)?.splits;
+    }
     Ok(lto)
+}
+
+/// The reference evaluator rejects tail calls. For single-result tests, keep the
+/// exact callee, signature and argument words and spell the tail as call + return.
+#[cfg(test)]
+pub(crate) fn for_eval<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Func<A> {
+    use crate::simplify::dce::copy_remapped_checked;
+
+    let rets = view.sig(SigId(view.head.sig)).rets;
+    assert_eq!(rets.len(), 1);
+    let mut values = OwnVec::with_capacity_in(view.len(), alloc);
+    let mut inserted = 0;
+    for i in 0..view.len() {
+        values.push(u32_of(i + inserted));
+        inserted += usize::from(view.op(i) == Op::TailCall);
+    }
+    let mut out = view.to_func_in(alloc);
+    out.ops.clear();
+    out.flags.clear();
+    out.tys.clear();
+    out.data.clear();
+    out.attrs.clear();
+    out.locs.clear();
+    out.extra.clear();
+    for start in out.block_starts.iter_mut() {
+        *start = values[to_idx(*start)];
+    }
+    for i in 0..view.len() {
+        let call = copy_remapped_checked(&view, i, &values, None, &mut out).unwrap();
+        if view.op(i) == Op::TailCall {
+            out.ops[to_idx(call)] = Op::Call.to_byte();
+            out.tys[to_idx(call)] = rets[0].ty;
+            out.ops.push(Op::Return.to_byte());
+            out.flags.push(Flags::NONE.0);
+            out.tys.push(Ty::NONE.0);
+            out.attrs.push(0);
+            out.locs.push(0);
+            out.data.push(u32_of(out.extra.len()));
+            out.extra.extend_from_slice(&[1, call]);
+        }
+    }
+    crate::verify(out.view()).unwrap();
+    out
 }
 
 #[cfg(test)]
@@ -5172,6 +5236,86 @@ mod tests {
                 return Some(Target::Func(self.dc_id));
             }
             None
+        }
+    }
+
+    #[test]
+    fn default_opt_lto_outlines_a_slow_call_and_resolves_both_edges() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let scalar = [Param::of(Ty::I64)];
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &scalar, &scalar);
+        b.set_signature(sig);
+        b.set_attrs(FnAttrs::default().with_inline(crate::func::Inline::Never));
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let doubled = b.binary(Op::Add, Flags::NONE, x, x);
+        b.ret(&[doubled]);
+        let helper = b.finish_checked().unwrap();
+
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &scalar, &scalar);
+        b.set_signature(sig);
+        let reference = b.reference(RefKind::Func, 0);
+        let [entry, hit, miss] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+        b.begin(entry);
+        let x = b.param(Ty::I64);
+        let limit = b.iconst(Ty::I64, 16);
+        let in_bounds = b.icmp(IntCond::Ult, x, limit);
+        b.br(Flags::NONE, in_bounds, (hit, &[]), (miss, &[]));
+        b.begin(hit);
+        let result = b.binary(Op::Add, Flags::NONE, x, limit);
+        b.ret(&[result]);
+        b.begin(miss);
+        let result = b.call(Flags::NONE, reference, sig, &[x]);
+        b.ret(&[result]);
+        let original = b.finish_checked().unwrap();
+
+        let id = BodyId([1; 32]);
+        let bank = TwoBodyBank {
+            driver_id: id,
+            driver_to_dc: reference,
+            dc_id: BodyId([2; 32]),
+            dc_self_ref: RefId(crate::func::NONE),
+            dc_view: helper.view(),
+        };
+        let mut module = OwnVec::new_in(alloc);
+        module.push(ModuleBody { id, func: original.view().to_func_in(alloc) });
+        let lto = lto_optimize_module_opt(
+            module,
+            &bank,
+            &NoWeights,
+            &NoIndirectProfiles,
+            InlinePolicy::default(),
+            OptLtoOpts::default(),
+            alloc,
+        )
+        .unwrap();
+        assert_eq!(lto.fastpath_splits.len(), 1);
+        assert_eq!(lto.bodies.len(), 2);
+        let edge = &lto.fastpath_splits[0];
+        assert_eq!(edge.parent_id, id);
+        assert_eq!(lto.bodies[0].id, id);
+        assert_eq!(lto.bodies[1].id, edge.slow_id);
+        let mut index = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(2) });
+        for (i, body) in lto.bodies.iter().enumerate() {
+            verify(body.func.view()).unwrap();
+            assert_eq!(body.summary.summary_hash, FnSummary::compute(body.func.view(), &alloc).summary_hash);
+            index.insert(body.id, i);
+        }
+        let overlay = OptimizedBodies { bodies: &lto.bodies, id_to_index: &index, external: &bank };
+        assert_eq!(overlay.target(id, edge.slow_ref), Some(Target::Func(edge.slow_id)));
+        assert!(lto.bodies[0].summary_changed);
+        let fast = lto.bodies[0].func.view();
+        assert!((0..fast.len()).any(|i| fast.op(i) == Op::TailCall));
+        let callable = for_eval(fast, alloc);
+        for x in [0, 15, 16, 41] {
+            let args = [Val::Int(x)];
+            let before = eval::run_calls_in(original.view(), id, &args, 1000, &bank, alloc).unwrap();
+            let view = if x < 16 { fast } else { callable.view() };
+            let after = eval::run_calls_in(view, id, &args, 1000, &overlay, alloc).unwrap();
+            assert_eq!(after, before, "input {x}");
         }
     }
 
@@ -6214,6 +6358,7 @@ mod tests {
             &pgo,
             InlinePolicy::default(),
             OptLtoOpts {
+                split_fastpaths: false,
                 auto_vectorize: false,
                 scalar_unroll: false,
                 superopt: None,
@@ -7275,6 +7420,7 @@ mod tests {
             &NoIndirectProfiles,
             InlinePolicy::default(),
             OptLtoOpts {
+                split_fastpaths: false,
                 auto_vectorize: false,
                 scalar_unroll: false,
                 superopt: None,
