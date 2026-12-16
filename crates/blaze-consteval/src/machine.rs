@@ -4348,7 +4348,7 @@ mod validity {
         /// never a recursive walk of the allocation graph.
         fn validate_parts(&mut self, root: Pointer, ty: PTy) -> R<'a, ()> {
             self.ensure_loaded(root.alloc)?;
-            let mut todo = Vec::new_in(self.alloc);
+            let mut todo: Vec<(Pointer, PTy), Alloc<'a>> = Vec::new_in(self.alloc);
             let mut first = Some((root, ty));
             let mut remaining = MOST_PARTS;
             let mut charge = |n: u64| -> R<'a, ()> {
@@ -4359,8 +4359,8 @@ mod validity {
                 Ok(())
             };
             // Reuse one discriminant table across adjacent elements of the same enum.
-            let mut discrs = Vec::new_in(self.alloc);
-            let mut reads = Vec::new_in(self.alloc);
+            let mut discrs: Vec<i128, Alloc<'a>> = Vec::new_in(self.alloc);
+            let mut reads: Vec<ContentId, Alloc<'a>> = Vec::new_in(self.alloc);
             let mut previous = None;
             let mut active_variant = |m: &mut Self, ptr: Pointer, ty: PTy, key: Option<ItemKey>, count: u32| -> R<'a, (u32, bool)> {
                 if count == 0 {

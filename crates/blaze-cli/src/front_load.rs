@@ -54,12 +54,15 @@ enum Ignore {
     /// handed to every asker of that crate (a `OnceLock` shared by the workers, so each later
     /// ask gets the same refusal); the error is formatted into them and ended.
     SaidInSlot,
+    /// The callback inspected a copy so it could reenter the loader.
+    UnservedErrorCopy,
 }
 
 impl bstd::error::Why for Ignore {
     fn id(self) -> &'static str {
         match self {
             Ignore::SaidInSlot => "said-in-slot: a crate's by-need open failed; its shared slot keeps the failure's words, returned to every asker of the crate, so nothing reads it as opened",
+            Ignore::UnservedErrorCopy => "unserved-error-copy: the callback saw the copy and the log retains the original error",
         }
     }
 }
@@ -2507,7 +2510,9 @@ impl<'n> StoreLoad<'n> {
     /// Release the log borrow before calling `f`: it may trigger another expansion read.
     pub(crate) fn with_first_unserved_error_since<R>(&self, since: usize, f: impl FnOnce(&ExpansionReadError) -> R) -> Option<R> {
         let err = self.unserved.borrow().get(since..)?.iter().find_map(|entry| entry.why.clone())?;
-        Some(f(&err))
+        let out = f(&err);
+        bstd::error::ignored(err, Ignore::UnservedErrorCopy);
+        Some(out)
     }
 
     /// `answer` for the call `call` of crate `krate`: `Some` served, else filed unserved.

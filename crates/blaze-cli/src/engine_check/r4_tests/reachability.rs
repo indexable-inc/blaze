@@ -443,6 +443,7 @@ fn custom_derive_and_required_signatures_keep_their_dependencies() {
 
 fn assert_outline_demand(text: &str, roots: &[&str], transitive: &[&str], cold: &[&str]) {
     use super::super::{Name, ReachableSourceFile, compute_reachable_body_names};
+    use blaze_hash::HashSet;
     use blaze_surface::{Edition, FileItemsView, ItemIndex};
 
     let frame = Frame::new(bstd::mem::Tag::Query).expect("frame");
@@ -453,9 +454,10 @@ fn assert_outline_demand(text: &str, roots: &[&str], transitive: &[&str], cold: 
     let view = FileItemsView::read(&bytes).expect("open outline");
     let path = "src/main.rs";
     let name = Name::file(path.as_bytes());
-    let mut parts = blaze_own::Vec::new_in(&frame);
-    let mut bodies = blaze_own::Vec::new_in(&frame);
-    for (index, entry) in view.items().enumerate() {
+    let items = view.items();
+    let mut parts = blaze_own::Vec::with_capacity_in(items.len(), &frame);
+    let mut bodies = blaze_own::Vec::with_capacity_in(items.len(), &frame);
+    for (index, entry) in items.enumerate() {
         if crate::work::checked_body_view(view, &entry.item).is_some()
             || crate::work::expansion_entry_view(view, &entry.item, text)
         {
@@ -469,11 +471,15 @@ fn assert_outline_demand(text: &str, roots: &[&str], transitive: &[&str], cold: 
     let file = ReachableSourceFile { name, path, view, text, body_parts: parts.as_slice() };
     let plan = compute_reachable_body_names(&[file], path, &["main"], &frame).expect("demand plan");
     assert_eq!(plan.mapped_bases.len(), roots.len() + transitive.len() + cold.len());
+    let root_names = HashSet::from_iter_in(roots.iter().copied(), &frame);
+    let transitive_names = HashSet::from_iter_in(transitive.iter().copied(), &frame);
+    let cold_names = HashSet::from_iter_in(cold.iter().copied(), &frame);
     for &(item, part) in &bodies {
-        assert_eq!(plan.root_bases.contains(&part), roots.contains(&item), "{item}");
-        let reachable = roots.contains(&item) || transitive.contains(&item);
-        assert_ne!(reachable, cold.contains(&item), "unclassified or conflicting fixture item {item}");
-        assert_eq!(plan.reachable_bases.contains(&part), reachable, "{item}");
+        let root = root_names.contains(&item);
+        assert_eq!(plan.root_bases.binary_search(&part).is_ok(), root, "{item}");
+        let reachable = root || transitive_names.contains(&item);
+        assert_ne!(reachable, cold_names.contains(&item), "unclassified or conflicting fixture item {item}");
+        assert_eq!(plan.reachable_bases.binary_search(&part).is_ok(), reachable, "{item}");
     }
 }
 
@@ -664,12 +670,16 @@ pub(in crate::engine_check) fn observe_plan(
     assert_eq!(slots.len(), chain.len());
     assert!(plan.reachable.windows(2).all(|pair| pair[0] < pair[1]));
     assert!(slots.windows(2).all(|pair| pair[0].name < pair[1].name));
-    assert_eq!(planned.iter().filter(|p| p.name.kind == blaze_drive::Kind::BodyCheck).count(), chain.len());
+    let mut originals = blaze_hash::HashMap::with_capacity_in(chain.len(), *plan.catalog.slots.allocator());
+    for task in planned.iter().filter(|p| p.name.kind == blaze_drive::Kind::BodyCheck) {
+        assert!(originals.insert(task.name, task).is_none(), "duplicate planned body");
+    }
+    assert_eq!(originals.len(), chain.len());
     for (at, (body, _)) in chain.into_iter().enumerate() {
-        let original = planned.iter().find(|task| task.name == body).expect("planned body");
-        let slot = slots.iter().find(|slot| slot.name == body).expect("catalog body");
+        let original = originals.get(&body).expect("planned body");
+        let slot = &slots[slots.binary_search_by_key(&body, |slot| slot.name).expect("catalog body")];
         assert_eq!((slot.file, slot.source), (original.file, original.source));
-        assert_eq!(plan.reachable.contains(&body), at < 3);
+        assert_eq!(plan.reachable.binary_search(&body).is_ok(), at < 3);
         let expected = if at == 0 {
             BodySlotState::EagerRoot
         } else if at < 3 {

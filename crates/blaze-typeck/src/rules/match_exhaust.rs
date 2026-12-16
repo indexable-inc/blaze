@@ -151,7 +151,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             return Ok(());
         }
 
-        let mut pending = Vec::new_in(self.alloc);
+        let mut pending: Vec<PatId, Alloc<'a>> = Vec::new_in(self.alloc);
         for (match_expr, scrutinee, arms_list) in matches {
             // Skip if an error was already reported on this match expression or its scrutinee
             // (avoids cascading E0004 on type-broken code).
@@ -175,7 +175,7 @@ impl<'a, W: World, C: TypeCtx> Machine<'_, '_, '_, 'a, W, C> {
             let mut has_error_pat = false;
             for arm in arms {
                 if self.diags.iter().any(|d| d.at == At::Pat(arm.pat))
-                    || self.pat_contains_missing(arm.pat, &mut pending, |_| false)?
+                    || self.pat_contains_missing(arm.pat, &mut pending, |_: PatId| false)?
                 {
                     has_error_pat = true;
                     break;
