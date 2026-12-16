@@ -1036,7 +1036,7 @@ fn registry_api_and_sysroot_publish_together_or_neither() {
         ).expect("stream companion sysroot");
         let stage = CommitSummary {
             header, wire_bytes, bytes_saved_via_range: 0, segments_fetched: 1, segments_cached: 0,
-            verified_bundle_receipt: Some(sha), cached_pin_keys: Vec::new(), batches,
+            verified_bundle_receipt: Some(sha), cached_segments: Vec::new(), batches,
         };
         let expires = if attempt == 0 { 0 } else { u64::MAX };
         let result = super::commit_verified_sysroot(&staged, tc, None, None, &stage,
