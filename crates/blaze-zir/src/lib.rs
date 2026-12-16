@@ -31,15 +31,18 @@ mod header;
 mod lower;
 pub mod names_digest;
 pub mod nested;
+pub(crate) mod opaque;
 mod outline;
 mod parallel;
 mod record;
+mod repr;
 mod scratch;
 mod split;
 mod syntax;
 #[cfg(test)]
 mod tests;
 
+pub use blaze_lex::SkipOptions;
 use blaze_own::cap::Vec;
 pub use blaze_own::{Alloc, DropWith, LinearGuard};
 pub use blaze_tokens::{Ctx, CtxNode, NodeRow};
@@ -81,16 +84,23 @@ pub use outline::{
 pub use parser::{Edition, Extensions, SyntaxKind, VerificationEnabled, word_kind};
 pub use parallel::OutlinePar;
 pub use record::{MAGIC, ZirRecord, ZirRecordError, ZirView};
+pub use repr::{
+    CheckedReprArgs, MAX_REPR_ALIGN, MAX_REPR_ALIGN_SHIFT, ReprArgError, ReprInt, WireRepr,
+};
 /// A mapped file and a file under construction share one column interface.
 pub use record::ZirView as ZirFlatView;
 /// A result whose storage stays paired with the allocator that releases it.
 pub type Guarded<'a, T> = scratch::Guarded<'a, T, false>;
 pub use split::{
     Compress, OneByOne, PART_DOMAIN, Part, Resplit, SideBySide, Speculated, chunk_starts,
-    common_prefix, common_suffix, join, part_digest, part_digests, resplit, speculate,
-    split_top_level, split_top_level_par,
+    common_prefix, common_suffix, join, join_with, part_digest, part_digests, resplit, resplit_with,
+    speculate, speculate_with, split_top_level, split_top_level_par, split_top_level_par_with,
+    split_top_level_with,
 };
-pub use syntax::{detect_blaze_extensions, detect_verification_enabled, parser_edition, place_bytes, syntax_kind, syntax_settings, token_place};
+pub use syntax::{
+    detect_blaze_extensions, detect_verification_enabled, parser_edition, place_bytes, skip_options,
+    syntax_kind, syntax_settings, token_place,
+};
 
 /// No instruction, item, hygiene parent or expansion origin.
 pub const NONE: u32 = u32::MAX;

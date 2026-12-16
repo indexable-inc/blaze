@@ -1205,6 +1205,34 @@ fn repr_hints_retain_unknown_and_conflicting_syntax() {
 }
 
 #[test]
+fn repr_syntax_hints_round_trip_before_layout_validation() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let file = guard(ZirFile::parse(r#"
+            #[repr(wire)] struct Bare;
+            #[repr(wire(v1))] struct Versioned;
+            #[repr(align(1073741824))] struct Aligned;
+            #[repr(packed(1073741824))] struct Packed;
+            #[repr(wire)] #[repr(wire(v1))] struct Mixed;
+            #[repr(packed(4))] #[repr(packed(2))] struct Repeated;
+        "#).expect("repr attribute token trees"), alloc);
+        let bytes = blaze_format::to_bytes(&*file, blaze_format::Own(alloc));
+        let view = ZirView::read(&bytes).expect("valid repr syntax hints");
+        use repr_flags::{OTHER, WIRE};
+        let expected = [
+            (WIRE, 0, 0), (OTHER, 0, 0), (0, 1 << 30, 0), (0, 0, 1 << 30),
+            (WIRE | OTHER, 0, 0), (OTHER, 0, 4),
+        ];
+        assert_eq!(file.item_count(), expected.len());
+        for (i, (flags, align, packed)) in expected.into_iter().enumerate() {
+            let hint = ReprMetadata { flags, align, packed };
+            assert_eq!(file.item_metadata(i).repr, hint, "{}", file.item_name_text(i));
+            assert_eq!(view.item_metadata(i).repr, hint, "{}", view.item_name_text(i));
+        }
+    }
+}
+
+#[test]
 fn metadata_and_digests_are_invariant_under_trivia_siblings_and_outlining() {
     let alloc = blaze_own::testing::heap().alloc();
     with alloc = alloc {

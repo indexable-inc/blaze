@@ -1,4 +1,4 @@
-#![blaze::spelling_table = "builtin attribute names and repr arguments read directly from tokens"]
+#![blaze::spelling_table = "builtin attribute names read directly from tokens"]
 
 use blaze_memchr::simd::for_each_newline;
 use blaze_own::{Alloc, DropWith, LinearGuard, cap::Vec};
@@ -8,7 +8,7 @@ use crate::record::opaque::{ENDS_IN_DOT, FLOAT_SPLIT, OpaqueEvent, PARSE_ERROR};
 use crate::scratch::{Guarded, vector};
 use crate::{
     ByTokens, Compress, Edition, Extensions, Feed, ItemKind, ItemMetadata, ItemSpan, MacroPlace, NONE,
-    ParseError, RangeU32, ReprMetadata, SideBySide, ZirFile, ZirTag, blaze_flags, repr_flags,
+    ParseError, RangeU32, SideBySide, ZirFile, ZirTag, blaze_flags, repr_flags,
     inst_flags as flags, item_flags as item_flags,
 };
 
@@ -780,64 +780,12 @@ fn attribute_metadata(file: &ZirFile, start: u32, end: u32, mut metadata: ItemMe
     if name + 3 >= end
         || parser::word_kind(file.raw_tokens[(name + 1) as usize]) != K::L_PAREN
         || parser::word_kind(file.raw_tokens[(end - 2) as usize]) != K::R_PAREN
+        || parser::word_kind(file.raw_tokens[(end - 1) as usize]) != K::R_BRACK
     {
         metadata.repr.flags |= repr_flags::OTHER;
         return metadata;
     }
-    let mut argument = name + 2;
-    let mut depth = 0u32;
-    for t in argument..end - 2 {
-        let kind = parser::word_kind(file.raw_tokens[t as usize]);
-        if kind.is_l_delimiter() {
-            depth += 1;
-        } else if kind.is_r_delimiter() {
-            depth = depth.saturating_sub(1);
-        } else if kind == K::COMMA && depth == 0 {
-            repr_argument(file, argument, t, &mut metadata.repr);
-            argument = t + 1;
-        }
-    }
-    if argument < end - 2 { repr_argument(file, argument, end - 2, &mut metadata.repr); }
+    let tokens = (name + 1..end - 1).map(|t| token_text(file, t));
+    crate::repr::merge_zir_repr_tokens(&mut metadata.repr, tokens);
     metadata
-}
-
-fn repr_argument(file: &ZirFile, start: u32, end: u32, repr: &mut ReprMetadata) {
-    if start == end { repr.flags |= repr_flags::OTHER; return; }
-    let name = token_text(file, start);
-    if name == "align" || name == "packed" {
-        let value = if name == "packed" && end == start + 1 { Some(1) }
-            else if end == start + 4 && token_text(file, start + 1) == "(" && token_text(file, start + 3) == ")" {
-                repr_number(token_text(file, start + 2)).filter(|n| n.is_power_of_two())
-            } else { None };
-        if let Some(value) = value {
-            let slot = if name == "align" { &mut repr.align } else { &mut repr.packed };
-            if *slot != 0 && *slot != value { repr.flags |= repr_flags::OTHER; }
-            *slot = (*slot).max(value);
-        } else { repr.flags |= repr_flags::OTHER; }
-        return;
-    }
-    repr.flags |= if end != start + 1 { repr_flags::OTHER } else { match name {
-        "C" => repr_flags::C, "Rust" => repr_flags::RUST,
-        "transparent" => repr_flags::TRANSPARENT, "simd" => repr_flags::SIMD,
-        "soa" => repr_flags::SOA, "wire" => repr_flags::WIRE,
-        "u8" => repr_flags::U8, "u16" => repr_flags::U16, "u32" => repr_flags::U32,
-        "u64" => repr_flags::U64, "u128" => repr_flags::U128, "usize" => repr_flags::USIZE,
-        "i8" => repr_flags::I8, "i16" => repr_flags::I16, "i32" => repr_flags::I32,
-        "i64" => repr_flags::I64, "i128" => repr_flags::I128, "isize" => repr_flags::ISIZE,
-        _ => repr_flags::OTHER,
-    } };
-}
-
-fn repr_number(text: &str) -> Option<u32> {
-    let (radix, digits) = if let Some(s) = text.strip_prefix("0x") { (16, s) }
-        else if let Some(s) = text.strip_prefix("0o") { (8, s) }
-        else if let Some(s) = text.strip_prefix("0b") { (2, s) }
-        else { (10, text) };
-    let mut value = 0u32;
-    let mut any = false;
-    for c in digits.chars().filter(|&c| c != '_') {
-        value = value.checked_mul(radix)?.checked_add(c.to_digit(radix)?)?;
-        any = true;
-    }
-    any.then_some(value)
 }

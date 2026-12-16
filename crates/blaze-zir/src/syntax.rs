@@ -151,6 +151,16 @@ pub fn place_bytes(
     place.to_bytes(item, parser_edition(edition))
 }
 
+/// Literal forms recognized at token boundaries and inside skipped bodies.
+pub const fn skip_options(edition: Edition) -> blaze_lex::SkipOptions {
+    use blaze_lex::SkipOptions;
+    match edition {
+        Edition::E2015 | Edition::E2018 => SkipOptions::RUST_2015,
+        Edition::E2021 => SkipOptions::RUST_2021,
+        Edition::E2024 => SkipOptions::CURRENT,
+    }
+}
+
 /// The schema's edition as the parser's.
 pub fn parser_edition(edition: Edition) -> parser::Edition {
     match edition {
