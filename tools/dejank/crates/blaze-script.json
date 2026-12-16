@@ -1,8 +1,8 @@
 {
   "crate": "blaze-script",
-  "status": "dirty",
-  "wave": 3,
-  "last_pr": 3955,
+  "status": "clean",
+  "wave": 4,
+  "last_pr": 3971,
   "fixed": [
     {
       "pr": 3914,
@@ -47,28 +47,39 @@
         "crates/blaze-script/src/engine.rs",
         "crates/blaze-script/src/lib.rs"
       ]
-    }
-  ],
-  "open": [
+    },
     {
+      "pr": 3971,
+      "lane": "H122",
       "severity": "P2",
-      "summary": "Split engine.rs (process/storage/status) and ratchet.rs (workspace discovery/archive handling)",
+      "summary": "Decompose engine.rs and ratchet.rs into cohesive submodules and document SAFETY invariants on all unsafe FFI sites",
+      "mechanism": "Split engine.rs (1,852 lines) into engine.rs plus engine/{process,storage,status,tests}.rs while keeping STATUS_FORMAT in engine.rs for scripts/layouts.txt alignment; split ratchet.rs (1,868 lines) into ratchet/{mod,workspace,archive,diff,tests}.rs; preserved 100% of public and pub(crate) APIs; added concise // SAFETY: comments to all unsafe calls and extern blocks in child.rs, engine/storage.rs, lib.rs, and report.rs.",
       "files": [
+        "crates/blaze-script/src/child.rs",
         "crates/blaze-script/src/engine.rs",
-        "crates/blaze-script/src/ratchet.rs"
-      ],
-      "blocked_by": null
+        "crates/blaze-script/src/engine/process.rs",
+        "crates/blaze-script/src/engine/status.rs",
+        "crates/blaze-script/src/engine/storage.rs",
+        "crates/blaze-script/src/engine/tests.rs",
+        "crates/blaze-script/src/lib.rs",
+        "crates/blaze-script/src/ratchet/mod.rs",
+        "crates/blaze-script/src/ratchet/workspace.rs",
+        "crates/blaze-script/src/ratchet/archive.rs",
+        "crates/blaze-script/src/ratchet/diff.rs",
+        "crates/blaze-script/src/ratchet/tests.rs",
+        "crates/blaze-script/src/report.rs"
+      ]
     }
   ],
+  "open": [],
   "placement": {
-    "optimal": false,
-    "split_candidates": [
-      "engine.rs into process, storage, and status modules",
-      "ratchet.rs into workspace discovery and archive handling"
-    ],
-    "notes": "Live scripting runtime crate consumed by scripts, scripts-release, and tools/astlog."
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Live scripting runtime crate consumed by scripts, scripts-release, and tools/astlog; engine.rs and ratchet.rs decomposed into cohesive submodules in H122 (#3971)."
   },
   "conclusions": [
-    "All 15 source files audited and cleared of in-crate P0/P1 defects; Stage-0 let-chains, #[allow(...)], and finite-enum wildcards removed (#3914)."
+    "All source files audited and cleared of in-crate P0/P1 defects; Stage-0 let-chains, #[allow(...)], and finite-enum wildcards removed (#3914, #3955, #3971).",
+    "Finite-deadline capture bounds pipe draining; detached descendants inheriting stdout/stderr FDs in untimed capture or retaining blocked reader threads remain a known OS-pipe tradeoff intentionally left unchanged to avoid invasive behavioral regressions.",
+    "All 8 unsafe FFI calls and 6 unsafe extern blocks carry // SAFETY: comments (#3971); pre-existing Unix-only API usage in child.rs, lib.rs, engine/process.rs, and engine/storage.rs remains Unix-targeted."
   ]
 }

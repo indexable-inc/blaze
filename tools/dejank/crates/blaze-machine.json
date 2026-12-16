@@ -1,8 +1,8 @@
 {
   "crate": "blaze-machine",
   "status": "dirty",
-  "wave": 3,
-  "last_pr": 3955,
+  "wave": 4,
+  "last_pr": 3971,
   "fixed": [
     {
       "pr": 3914,
@@ -54,32 +54,56 @@
       "files": [
         "crates/blaze-machine/src/tests.rs"
       ]
+    },
+    {
+      "pr": 3971,
+      "lane": "H122",
+      "severity": "P2",
+      "summary": "Decompose durable.rs, myhill_nerode.rs, and tests.rs into cohesive submodules while keeping race.rs untouched for HC12",
+      "mechanism": "Split durable.rs (1,684 lines) into durable.rs plus durable/{codec,handler,journal,tests}.rs while keeping JOURNAL_MAGIC, JOURNAL_VERSION, SCHEMA_HASH, REQ_SCHEMA_HASH, and ANS_SCHEMA_HASH in durable.rs for scripts/layouts.txt alignment; split myhill_nerode.rs (1,106 lines) into myhill_nerode/{mod,minimize,verify}.rs separating the independent proof verifier; split tests.rs (2,736 lines) into 13 subsystem suites under tests/ preserving all 41/41 tests; verified #![no_std], #![forbid(unsafe_code)] (zero unsafe blocks), Stage-0 compatibility, and byte-identical race.rs.",
+      "files": [
+        "crates/blaze-machine/src/durable.rs",
+        "crates/blaze-machine/src/durable/codec.rs",
+        "crates/blaze-machine/src/durable/handler.rs",
+        "crates/blaze-machine/src/durable/journal.rs",
+        "crates/blaze-machine/src/durable/tests.rs",
+        "crates/blaze-machine/src/myhill_nerode/mod.rs",
+        "crates/blaze-machine/src/myhill_nerode/minimize.rs",
+        "crates/blaze-machine/src/myhill_nerode/verify.rs",
+        "crates/blaze-machine/src/tests/mod.rs",
+        "crates/blaze-machine/src/tests/buchi.rs",
+        "crates/blaze-machine/src/tests/composition.rs",
+        "crates/blaze-machine/src/tests/graph.rs",
+        "crates/blaze-machine/src/tests/lease.rs",
+        "crates/blaze-machine/src/tests/myhill_nerode.rs",
+        "crates/blaze-machine/src/tests/primitives.rs",
+        "crates/blaze-machine/src/tests/record.rs",
+        "crates/blaze-machine/src/tests/task_frame.rs",
+        "crates/blaze-machine/src/tests/terminals.rs",
+        "crates/blaze-machine/src/tests/transport.rs",
+        "crates/blaze-machine/src/tests/verified_race.rs",
+        "crates/blaze-machine/src/tests/workflow.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P2",
-      "summary": "race.rs excluded from H52 scope (owned by HC12); sync status after HC12 lands and evaluate splitting durable/myhill_nerode/tests",
+      "summary": "race.rs excluded from H52/H83/H122 scope (owned by HC12); sync status to clean after HC12 lands",
       "files": [
-        "crates/blaze-machine/src/race.rs",
-        "crates/blaze-machine/src/durable.rs",
-        "crates/blaze-machine/src/myhill_nerode.rs"
+        "crates/blaze-machine/src/race.rs"
       ],
-      "blocked_by": "HC12 race.rs audit and follow-up module split"
+      "blocked_by": "HC12 race.rs audit"
     }
   ],
   "placement": {
-    "optimal": false,
-    "split_candidates": [
-      "durable.rs codec and journal logic",
-      "myhill_nerode.rs independent proof verifier",
-      "tests.rs subsystem suites"
-    ],
-    "notes": "Active core sans-IO state machine crate with 14+ workspace consumers. All 10 non-race.rs files cleared of P0/P1 in H52 (#3914); race.rs strictly untouched for HC12."
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Active core sans-IO state machine crate with 14+ workspace consumers. All non-race.rs P0/P1 defects cleared (#3914, #3955) and durable/myhill_nerode/tests decomposed into cohesive submodules (#3971); race.rs strictly untouched for HC12."
   },
   "conclusions": [
-    "Preserved #![no_std] and #![forbid(unsafe_code)]; removed let-chains, lint allowances, and finite-enum wildcards across all 10 audited files (#3914).",
+    "Preserved #![no_std] and #![forbid(unsafe_code)] (zero unsafe blocks outside race.rs); removed let-chains, lint allowances, and finite-enum wildcards across all audited files (#3914, #3971).",
     "TaskFrame cross-frame DMA completion (P0) and BufferRing cross-ring lease identity (P1) are closed by construction via unique atomic frame_id/ring_id tags while keeping TaskFrame::new const and LeasedBuf <= 12 bytes (#3914).",
-    "crates/blaze-machine/src/race.rs was intentionally excluded from H52 (owned by HC12)."
+    "durable.rs, myhill_nerode.rs (with independent proof verifier in verify.rs), and tests.rs (41/41 tests) decomposed cleanly in H122 (#3971); crates/blaze-machine/src/race.rs remains strictly untouched for HC12."
   ]
 }
