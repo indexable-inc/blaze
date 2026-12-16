@@ -37,7 +37,7 @@ use blaze_tier::record::{RecordView, Reloc, RelocKind, calls, page_offset};
 use crate::bytes::up;
 use crate::error::ExportError;
 use crate::icf::{self, DataDedupPlan, IcfStats};
-use crate::input::{Data, DataPlace, InitStatic, Platform, Profile, SectionStatic, Tier};
+use crate::input::{Data, DataPlace, InitStatic, Platform, Profile, RecordsProgramIn, SectionStatic, Tier};
 use crate::par::{
     ExportLinkTimes, ExportRunner, SequentialExportRunner, alloc_zeroed, extend_zeros,
     parallel_prefix_sum_u64, parallel_prefix_sum_usize, resize_zero, usize_to_u64,
@@ -783,19 +783,16 @@ pub(crate) struct TlsPlan {
 /// Initializer table and custom section layout inputs for [`lay_out_const_and_data`].
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct InitPlan<'a, 'r> {
-    /// On macOS, the `tls_init` function symbol placed first in `__DATA_CONST,__mod_init_func`.
-    /// `None` on Linux (where the start wrapper calls `tls_init` directly).
+    /// First loader initializer when TLS setup is not called directly by the start wrapper.
     pub tls_init_fn: Option<Symbol>,
     /// Optional exporter-reserved bootstrap initializer function placed immediately after
-    /// `tls_init_fn` (slot 0 on Linux and on macOS without TLS), strictly ahead of every user
+    /// `tls_init_fn` (slot 0 without a TLS initializer), strictly ahead of every user
     /// `InitStatic` (including `.init_array.00000`) and native C archive `Inits`.
     pub bootstrap_init_fn: Option<Symbol>,
     /// Rust `#[link_section = ".init_array..."]` / `"__DATA,__mod_init_func"` statics.
     pub statics: &'a [InitStatic],
-    /// On Linux ELF, when both Rust `statics` (or `bootstrap_init_fn`) and native C
-    /// `Region::Inits` are present, trailing zeroed bytes reserved at the end of `Laid::inits`
-    /// for native C initializers.
-    pub native_tail_len: u64,
+    /// Raw byte length of the native image's initializer region.
+    pub native_inits_len: u64,
     /// Target platform (decides `#[link_section]` parsing and Mach-O segment placement).
     pub platform: Platform,
     /// Rust statics placed in custom `#[link_section = "..."]` sections (`linkme`, etc.).
@@ -810,11 +807,64 @@ impl Default for InitPlan<'_, '_> {
             tls_init_fn: None,
             bootstrap_init_fn: None,
             statics: &[],
-            native_tail_len: 0,
+            native_inits_len: 0,
             platform: Platform::LinuxArm64,
             sections: &[],
             pinned_exports: &[],
         }
+    }
+}
+
+impl<'a, 'r> InitPlan<'a, 'r> {
+    pub(crate) fn for_export(
+        program: &'a RecordsProgramIn<'_>,
+        tls_init_fn: Option<Symbol>,
+        platform: Platform,
+        sections: &'a [SectionStatic<'r>],
+        pinned_exports: &'a [Symbol],
+    ) -> Result<Self, ExportError> {
+        if let Some(symbol) = program.bootstrap_init {
+            if !program.functions.iter().any(|f| f.symbol == symbol) {
+                return Err(ExportError::BootstrapInitNotPlaced { symbol });
+            }
+        }
+        #[cfg(feature = "native")]
+        let native_inits_len = program.natives
+            .and_then(|image| image.region(blaze_native::image::Region::Inits))
+            .map_or(0, |region| region.len);
+        #[cfg(not(feature = "native"))]
+        let native_inits_len = 0;
+        Ok(Self {
+            tls_init_fn,
+            bootstrap_init_fn: program.bootstrap_init,
+            statics: program.inits,
+            native_inits_len,
+            platform,
+            sections,
+            pinned_exports,
+        })
+    }
+
+    pub(crate) fn has_rust_inits(&self) -> bool {
+        self.tls_init_fn.is_some() || self.bootstrap_init_fn.is_some() || !self.statics.is_empty()
+    }
+
+    pub(crate) fn has_inits(&self) -> bool {
+        self.has_rust_inits() || self.native_inits_len > 0
+    }
+
+    /// ELF has a single DT_INIT_ARRAY. Native-only arrays can stay in the native image.
+    pub(crate) fn native_tail_len(&self) -> u64 {
+        match self.platform {
+            Platform::LinuxArm64 | Platform::LinuxX86_64 => {
+                if self.has_rust_inits() { self.native_inits_len } else { 0 }
+            }
+            Platform::MacosArm64 | Platform::WindowsArm64 | Platform::WindowsX86_64 => 0,
+        }
+    }
+
+    pub(crate) fn fixed_slot_bytes(&self) -> u64 {
+        (u64::from(self.tls_init_fn.is_some()) + u64::from(self.bootstrap_init_fn.is_some())) * 8
     }
 }
 
@@ -976,13 +1026,13 @@ fn plan_datum_sections<'r>(
             rust_inits_bytes = rust_inits_bytes.saturating_add(u64::try_from(datum.bytes.len()).unwrap_or(u64::MAX));
         }
     }
-    if !init_plan.native_tail_len.is_multiple_of(8) {
-        return Err(ExportError::TooLarge { what: "unaligned native Inits tail", len: init_plan.native_tail_len });
+    let native_tail_len = init_plan.native_tail_len();
+    if !native_tail_len.is_multiple_of(8) {
+        return Err(ExportError::TooLarge { what: "unaligned native Inits tail", len: native_tail_len });
     }
-    let total_inits_bytes = (if init_plan.tls_init_fn.is_some() { 8u64 } else { 0u64 })
-        .saturating_add(if init_plan.bootstrap_init_fn.is_some() { 8u64 } else { 0u64 })
+    let total_inits_bytes = init_plan.fixed_slot_bytes()
         .saturating_add(rust_inits_bytes)
-        .saturating_add(init_plan.native_tail_len);
+        .saturating_add(native_tail_len);
     // Validate, deduplicate, and deterministically group custom `#[link_section]` statics by
     // `(segment, section)` with elements ordered by ascending `Symbol` (Rule 25).
     let mut is_custom = LinearGuard::new(CapVec::from_elem(false, data.len()), move |v| v.drop_with(alloc));
@@ -1171,16 +1221,12 @@ fn lay_out_const_and_data<'r>(
     extend_zeros(&mut konst, got_len);
     let mut data_home = LinearGuard::new(CapVec::from_elem(0, data.len()), move |v| v.drop_with(alloc));
     let inits_start = const_at + u64::try_from(konst.len()).unwrap_or(u64::MAX);
-    let tls_init_at = init_plan.tls_init_fn.map(|_| {
-        let at = const_at + u64::try_from(konst.len()).unwrap_or(u64::MAX);
-        extend_zeros(&mut konst, 8);
-        at
-    });
-    let bootstrap_init_at = init_plan.bootstrap_init_fn.map(|_| {
-        let at = const_at + u64::try_from(konst.len()).unwrap_or(u64::MAX);
-        extend_zeros(&mut konst, 8);
-        at
-    });
+    let fixed_bytes = init_plan.fixed_slot_bytes();
+    let tls_init_at = init_plan.tls_init_fn.map(|_| inits_start);
+    let bootstrap_init_at = init_plan.bootstrap_init_fn.map(|_| inits_start + (fixed_bytes - 8));
+    let fixed_len = usize::try_from(fixed_bytes)
+        .map_err(|cause| ExportError::Integer { cause, what: "initializer slots", len: fixed_bytes })?;
+    extend_zeros(&mut konst, fixed_len);
     for &d in sorted_inits.iter() {
         let idx = usize::try_from(d).unwrap_or(usize::MAX);
         if let Some(datum) = data.get(idx) {
@@ -1190,10 +1236,11 @@ fn lay_out_const_and_data<'r>(
             konst.extend_from_slice(datum.bytes);
         }
     }
-    let native_inits_at = if init_plan.native_tail_len > 0 {
+    let native_tail_len = init_plan.native_tail_len();
+    let native_inits_at = if native_tail_len > 0 {
         let at = const_at + u64::try_from(konst.len()).unwrap_or(u64::MAX);
-        let tail_usize = usize::try_from(init_plan.native_tail_len)
-            .map_err(|cause| ExportError::Integer { cause, what: "native Inits tail", len: init_plan.native_tail_len })?;
+        let tail_usize = usize::try_from(native_tail_len)
+            .map_err(|cause| ExportError::Integer { cause, what: "native Inits tail", len: native_tail_len })?;
         extend_zeros(&mut konst, tail_usize);
         Some(at)
     } else {

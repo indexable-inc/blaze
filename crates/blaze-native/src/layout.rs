@@ -6,9 +6,9 @@
 //! The order of the image (see [`crate::image`] for what each region holds): Text (code, then a
 //! 12-byte stub per Rust word or import a branch reaches, then far-branch veneers), Const,
 //! EhFrame, UnwindInfo, then on a new page Got, Data (the descriptor first), Words, Inits,
-//! ThreadVars, ThreadData, ThreadZero, Zero. Sections keep (pull order, section order) inside
-//! their region; a weak or common loser keeps its bytes while its name points at the winner (as
-//! lld); the sections of a losing COMDAT group are not laid.
+//! ThreadVars, ThreadData, ThreadZero, Zero. Sections keep (pull order, section order) within
+//! each name group or initializer priority. A weak or common loser keeps its bytes while its
+//! name points at the winner (as lld). The sections of a losing COMDAT group are not laid.
 //!
 //! Every PC-relative relocation inside the image is resolved here, with the ranges of the
 //! Arm Architecture Reference Manual (A64 "B", "BL": imm26, +-128 MiB; "B.cond", "CBZ": imm19,
@@ -43,7 +43,8 @@ use crate::unwind::{self, Row, UnwindInfoError};
 /// 4: ELF `__start_<sec>`/`__stop_<sec>` and Mach-O `section$start$`/`section$end$` section
 /// boundary symbols (including 0-element empty synthesis) and contiguous `(segment, name)`
 /// section grouping across objects.
-pub const LAYOUT_VERSION: u32 = 4;
+/// 5: ELF initializer sections follow numeric priority across objects.
+pub const LAYOUT_VERSION: u32 = 5;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Layout { pub page: u64, pub header_reserve: u64 } // macOS arm64: 0x4000; Linux arm64: 0x10000; Linux x86-64: 0x1000
@@ -301,6 +302,27 @@ fn ri(region: Region) -> usize {
         Region::ThreadZero => 10,
         Region::Zero => 11,
     }
+}
+
+/// ELF `.init_array.<N>` priorities are unsigned decimal integers in `0..=65535`.
+/// Mach-O identifies initializers by section type (`S_MOD_INIT_FUNC_POINTERS`) and preserves
+/// strict link order regardless of section name.
+fn elf_init_array_priority(platform: Platform, name: &[u8]) -> Option<u32> {
+    let digits = match platform {
+        Platform::LinuxArm64 | Platform::LinuxX86_64 => name.strip_prefix(b".init_array.")?,
+        Platform::MacosArm64 => return None,
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut priority = 0u16;
+    for &digit in digits {
+        if !digit.is_ascii_digit() {
+            return None;
+        }
+        priority = priority.checked_mul(10)?.checked_add(u16::from(digit - b'0'))?;
+    }
+    Some(u32::from(priority))
 }
 
 fn align(at: u64, log2: u8) -> u64 {
@@ -1051,8 +1073,9 @@ impl<'p, 'a> Lay<'p, 'a> {
 
     /// Places region `region`'s sections from `at` (aligned to the region); returns its end.
     ///
-    /// Except for `Region::Inits` (which preserves strict link order for constructor pointers),
-    /// sections with the same `(segment, name)` are grouped contiguously in first-seen
+    /// `Region::Inits` orders ELF `.init_array.<N>` by ascending numeric priority, with
+    /// unnumbered sections last. Ties preserve `(object, section)` order, including on Mach-O.
+    /// Elsewhere, sections with the same `(segment, name)` are grouped contiguously in first-seen
     /// `(object, section)` order and aligned to the group's max alignment so section boundary
     /// symbols (`__start_<sec>`/`__stop_<sec>`, `section$start$`/`section$end$`) bracket one
     /// exact, contiguous element array across all pulled objects.
@@ -1062,13 +1085,35 @@ impl<'p, 'a> Lay<'p, 'a> {
         let mut at = start;
         let plan = self.plan;
         if region == Region::Inits {
-            for (o, pulled) in plan.objects.iter().enumerate() {
-                for (s, sec) in pulled.object.sections.iter().enumerate() {
-                    let x = self.sec_mut(o as u32, s as u32);
-                    if x.class == Class::Lay(region) {
+            match self.image.platform {
+                Platform::LinuxArm64 | Platform::LinuxX86_64 => {
+                    let mut order = LinearGuard::new(Vec::<(u32, u32, u32)>::new(), |v| v.drop_with(alloc));
+                    for (o, pulled) in plan.objects.iter().enumerate() {
+                        for (s, sec) in pulled.object.sections.iter().enumerate() {
+                            if self.sec(o as u32, s as u32).map(|x| x.class) == Some(Class::Lay(region)) {
+                                let priority = elf_init_array_priority(self.image.platform, sec.name).unwrap_or(u32::MAX);
+                                push(&mut order, (priority, o as u32, s as u32))?;
+                            }
+                        }
+                    }
+                    order.sort_unstable();
+                    for &(_, o, s) in order.iter() {
+                        let sec = &plan.objects[o as usize].object.sections[s as usize];
                         at = align(at, sec.align_log2);
-                        x.at = at;
+                        self.sec_mut(o, s).at = at;
                         at += sec.size;
+                    }
+                }
+                Platform::MacosArm64 => {
+                    for (o, pulled) in plan.objects.iter().enumerate() {
+                        for (s, sec) in pulled.object.sections.iter().enumerate() {
+                            let x = self.sec_mut(o as u32, s as u32);
+                            if x.class == Class::Lay(region) {
+                                at = align(at, sec.align_log2);
+                                x.at = at;
+                                at += sec.size;
+                            }
+                        }
                     }
                 }
             }
@@ -2190,6 +2235,8 @@ mod x86_64_tests {
         syms: std::vec::Vec<(std::string::String, u8, u16, u64, u64)>,
         text_relas: std::vec::Vec<(u64, u32, u32, i64)>,
         data_relas: std::vec::Vec<(u64, u32, u32, i64)>,
+        // Each x86-64 initializer section holds one pointer to a symbol.
+        init_arrays: std::vec::Vec<(&'static str, u32)>,
     }
 
     impl ElfObjBuilder {
@@ -2203,6 +2250,7 @@ mod x86_64_tests {
                 syms: std::vec::Vec::new(),
                 text_relas: std::vec::Vec::new(),
                 data_relas: std::vec::Vec::new(),
+                init_arrays: std::vec::Vec::new(),
             }
         }
 
@@ -2215,7 +2263,8 @@ mod x86_64_tests {
             // Sections:
             // 0: NULL, 1: .text, 2: .rodata, 3: .data, 4: .tdata,
             // 5: .rela.text, 6: .rela.data, 7: .symtab, 8: .strtab, 9: .shstrtab
-            let shstrtab: &[u8] = b"\0.text\0.rodata\0.data\0.tdata\0.rela.text\0.rela.data\0.symtab\0.strtab\0.shstrtab\0";
+            // 10 onward: pairs of initializer and relocation sections.
+            let mut shstrtab = b"\0.text\0.rodata\0.data\0.tdata\0.rela.text\0.rela.data\0.symtab\0.strtab\0.shstrtab\0".to_vec();
             let mut strtab: std::vec::Vec<u8> = std::vec::Vec::new();
             strtab.push(0);
             let mut symtab: std::vec::Vec<u8> = std::vec::Vec::new();
@@ -2258,7 +2307,8 @@ mod x86_64_tests {
             out.extend_from_slice(&0u16.to_le_bytes()); // e_phentsize
             out.extend_from_slice(&0u16.to_le_bytes()); // e_phnum
             out.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
-            out.extend_from_slice(&10u16.to_le_bytes()); // e_shnum
+            let shnum = u16::try_from(10 + 2 * self.init_arrays.len()).expect("section count");
+            out.extend_from_slice(&shnum.to_le_bytes()); // e_shnum
             out.extend_from_slice(&9u16.to_le_bytes()); // e_shstrndx
 
             let append = |out: &mut std::vec::Vec<u8>, data: &[u8], align: usize| -> (u64, u64) {
@@ -2278,7 +2328,19 @@ mod x86_64_tests {
             let (rd_off, rd_len) = append(&mut out, &rela_data, 8);
             let (sym_off, sym_len) = append(&mut out, &symtab, 8);
             let (str_off, str_len) = append(&mut out, &strtab, 1);
-            let (shstr_off, shstr_len) = append(&mut out, shstrtab, 1);
+            let mut init_headers = std::vec::Vec::new();
+            for &(name, sym) in &self.init_arrays {
+                let rela_name = u32::try_from(shstrtab.len()).expect("section name");
+                shstrtab.extend_from_slice(b".rela");
+                let init_name = u32::try_from(shstrtab.len()).expect("initializer name");
+                shstrtab.extend_from_slice(name.as_bytes());
+                shstrtab.push(0);
+                let (init_off, _) = append(&mut out, &[0; 8], 8);
+                let rela = encode_relas(&[(0, sym, R_X86_64_64, 0)]);
+                let (rela_off, _) = append(&mut out, &rela, 8);
+                init_headers.push((init_name, init_off, rela_name, rela_off));
+            }
+            let (shstr_off, shstr_len) = append(&mut out, &shstrtab, 1);
 
             while !out.len().is_multiple_of(8) {
                 out.push(0);
@@ -2308,8 +2370,82 @@ mod x86_64_tests {
             push_shdr(&mut out, 50, 2, 0, sym_off, sym_len, 8, 1, 8, 24); // 7: .symtab
             push_shdr(&mut out, 58, 3, 0, str_off, str_len, 0, 0, 1, 0); // 8: .strtab
             push_shdr(&mut out, 66, 3, 0, shstr_off, shstr_len, 0, 0, 1, 0); // 9: .shstrtab
+            for (i, &(name, off, rela_name, rela_off)) in init_headers.iter().enumerate() {
+                let target = u32::try_from(10 + 2 * i).expect("initializer index");
+                push_shdr(&mut out, name, 14, 0x3, off, 8, 0, 0, 8, 8); // SHT_INIT_ARRAY
+                push_shdr(&mut out, rela_name, 4, 0, rela_off, 24, 7, target, 8, 24);
+            }
             out
         }
+    }
+
+    #[test]
+    fn elf_init_array_priorities_are_decimal_u16() {
+        for (name, expected) in [
+            (".init_array.0", Some(0)),
+            (".init_array.00098", Some(98)),
+            (".init_array.101", Some(101)),
+            (".init_array.00000101", Some(101)),
+            (".init_array.65535", Some(65535)),
+            (".init_array.65536", None),
+            (".init_array", None),
+            (".init_array.foo", None),
+            (".init_array.", None),
+            (".init_array.1x", None),
+            (".init_array.+1", None),
+            (".init_array.99999999999999999999999999999999", None),
+            ("__mod_init_func", None),
+        ] {
+            assert_eq!(elf_init_array_priority(Platform::LinuxX86_64, name.as_bytes()), expected, "x86_64 {name}");
+            assert_eq!(elf_init_array_priority(Platform::LinuxArm64, name.as_bytes()), expected, "arm64 {name}");
+            assert_eq!(elf_init_array_priority(Platform::MacosArm64, name.as_bytes()), None, "macos {name}");
+        }
+    }
+
+    #[test]
+    fn elf_init_array_fixups_follow_priority_then_object_then_section() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let object = |entries: &[(&'static str, &str)]| {
+            let mut b = ElfObjBuilder::new(EM_X86_64);
+            for &(section, name) in entries {
+                let off = u64::try_from(b.text.len()).expect("function offset");
+                b.text.push(0xc3); // ret
+                let sym = b.sym(name, 1, 2, 1, off, 1);
+                b.init_arrays.push((section, sym));
+            }
+            b.build()
+        };
+        let a = object(&[
+            (".init_array", "a_default"),
+            (".init_array.101", "a_first"),
+            (".init_array.65535", "a_last_numbered"),
+            (".init_array.00101", "a_second"),
+        ]);
+        let b = object(&[
+            (".init_array.101", "b_first"),
+            (".init_array", "b_default"),
+            (".init_array.98", "b_early"),
+        ]);
+        let inputs = [
+            Input { from: Origin { package: "test", file: "a.o" }, kind: InputKind::Object, bytes: &a },
+            Input { from: Origin { package: "test", file: "b.o" }, kind: InputKind::Object, bytes: &b },
+        ];
+        let wanted = crate::resolve::Wanted { roots: &[], rust: &[], libraries: &[] };
+        let resolved = plan(Platform::LinuxX86_64, &inputs, wanted, FixedState, alloc).expect("resolve");
+        let resolved = LinearGuard::new(resolved, |value| value.drop_with(alloc));
+        let img = lay(&resolved, &inputs, Layout::LINUX_X86_64, alloc).expect("lay");
+        let img = LinearGuard::new(img, |value| value.drop_with(alloc));
+        let region = img.region(Region::Inits).expect("initializer region");
+        let expected = ["b_early", "a_first", "a_second", "b_first", "a_last_numbered", "a_default", "b_default"];
+        assert_eq!(img.inits, 7);
+        assert_eq!(region.len, 7 * 8);
+        let mut fixups = img.fixups.iter().filter(|f| (region.at..region.at + region.len).contains(&f.at));
+        for (i, name) in expected.iter().enumerate() {
+            let &(_, addr) = img.exports.iter().find(|&&(symbol, _)| symbol == name.as_bytes()).expect("constructor");
+            let at = region.at + 8 * u64::try_from(i).expect("slot");
+            assert_eq!(fixups.next(), Some(&Fixup { at, to: FixTo::rebase(addr) }), "{name}");
+        }
+        assert_eq!(fixups.next(), None);
     }
 
     #[test]

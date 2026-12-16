@@ -2532,6 +2532,179 @@ fn mold_parallel_linker_bit_identical_macho_arm64_elf_arm64_and_elf_x86_64() {
     }
 }
 
+#[test]
+fn init_plan_presence_and_reservation() {
+    let statics = [InitStatic { symbol: sym("INIT"), priority: None }];
+    assert_eq!(InitPlan::default().native_inits_len, 0);
+    for (platform, elf) in [
+        (Platform::LinuxArm64, true),
+        (Platform::LinuxX86_64, true),
+        (Platform::MacosArm64, false),
+        (Platform::WindowsArm64, false),
+        (Platform::WindowsX86_64, false),
+    ] {
+        for (tls_init_fn, bootstrap_init_fn, fixed_bytes) in [
+            (None, None, 0),
+            (Some(sym("tls")), None, 8),
+            (None, Some(sym("bootstrap")), 8),
+            (Some(sym("tls")), Some(sym("bootstrap")), 16),
+        ] {
+            for has_static in [false, true] {
+                for native_inits_len in [0, 24] {
+                    let plan = InitPlan {
+                        platform,
+                        tls_init_fn,
+                        bootstrap_init_fn,
+                        statics: if has_static { &statics } else { &[] },
+                        native_inits_len,
+                        ..InitPlan::default()
+                    };
+                    let rust = fixed_bytes != 0 || has_static;
+                    assert_eq!(plan.fixed_slot_bytes(), fixed_bytes);
+                    assert_eq!(plan.has_rust_inits(), rust);
+                    assert_eq!(plan.has_inits(), rust || native_inits_len != 0);
+                    assert_eq!(plan.native_tail_len(), if elf && rust { native_inits_len } else { 0 });
+                }
+            }
+        }
+    }
+}
+
+fn elf_program_headers(file: &[u8]) -> core::slice::ChunksExact<'_, u8> {
+    let start = usize::try_from(r64(file, 32)).expect("e_phoff");
+    let count = usize::from(r16(file, 56));
+    file[start..start + count * 56].chunks_exact(56)
+}
+
+fn elf_dynamic_tag(file: &[u8], tag: u64) -> u64 {
+    let ph = elf_program_headers(file).find(|p| r32(p, 0) == elf::PT_DYNAMIC).expect("PT_DYNAMIC");
+    let start = usize::try_from(r64(ph, 8)).expect("p_offset");
+    let len = usize::try_from(r64(ph, 32)).expect("p_filesz");
+    let entry = file[start..start + len].chunks_exact(16)
+        .take_while(|d| r64(d, 0) != elf::DT_NULL)
+        .find(|d| r64(d, 0) == tag)
+        .unwrap_or_else(|| panic!("missing ELF dynamic tag {tag}"));
+    r64(entry, 8)
+}
+
+fn elf_file_offset(file: &[u8], va: u64) -> usize {
+    for ph in elf_program_headers(file).filter(|p| r32(p, 0) == elf::PT_LOAD) {
+        let base = r64(ph, 16);
+        if va >= base && va - base < r64(ph, 32) {
+            return usize::try_from(r64(ph, 8) + (va - base)).expect("PT_LOAD file offset");
+        }
+    }
+    panic!("address {va:#x} outside file-backed PT_LOAD segments");
+}
+
+/// Read DT_INIT_ARRAY, DT_INIT_ARRAYSZ and each (slot offset, target) from AArch64 RELA.
+fn read_elf_init_targets(file: &[u8]) -> (u64, u64, CapVec<(u64, u64)>) using alloc: Alloc<'_> {
+    let init_va = elf_dynamic_tag(file, 25);
+    let init_sz = elf_dynamic_tag(file, 27);
+    let rela_off = elf_file_offset(file, elf_dynamic_tag(file, elf::DT_RELA));
+    let relasz = usize::try_from(elf_dynamic_tag(file, elf::DT_RELASZ)).expect("DT_RELASZ");
+    let mut slots = CapVec::new();
+    for rela in file[rela_off..rela_off + relasz].chunks_exact(24) {
+        let at = r64(rela, 0);
+        if at >= init_va && at - init_va < init_sz {
+            assert_eq!(r64(rela, 8), elf::R_AARCH64_RELATIVE);
+            slots.push((at - init_va, r64(rela, 16)));
+        }
+    }
+    slots.sort_unstable_by_key(|&(slot_off, _)| slot_off);
+    (init_va, init_sz, slots)
+}
+
+#[test]
+fn elf_dylib_bootstrap_only_reserves_dt_init_array() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let bootstrap = sym("bootstrap");
+        let code = rec(&[NOP, RET], &[], &[]);
+        let functions = [
+            RecordFunction { symbol: bootstrap, record: read_v2(code.as_slice()), tier: Tier::Fast },
+        ];
+        let prog = RecordsProgramIn {
+            natives: None,
+            exports: &[],
+            bootstrap_init: Some(bootstrap),
+            inits: &[],
+            tls: None,
+            ..program(&functions, &[], None)
+        };
+        let mut so = guard_bytes(CapVec::new());
+        let symbols = [("bootstrap", bootstrap)];
+        export_records_dylib(&prog, Platform::LinuxArm64, &symbols, "libboot.so", &mut so)
+            .expect("bootstrap-only ELF dylib must reserve DT_INIT_ARRAY without HeaderRoom failure");
+
+        let table = |tag| elf_file_offset(&so, elf_dynamic_tag(&so, tag));
+        let (_, shndx, bootstrap_at) = lookup_elf_sysv_hash(
+            &so,
+            table(4), // DT_HASH
+            table(elf::DT_SYMTAB),
+            table(elf::DT_STRTAB),
+            usize::try_from(elf_dynamic_tag(&so, elf::DT_STRSZ)).expect("DT_STRSZ"),
+            b"bootstrap",
+        ).expect("exported bootstrap function");
+        assert_ne!(shndx, 0);
+        let (_, size, slots) = read_elf_init_targets(&so);
+        assert_eq!(size, 8, "DT_INIT_ARRAYSZ must cover the 8-byte bootstrap slot");
+        assert_eq!(slots.as_slice(), &[(0, bootstrap_at)]);
+        slots.free();
+    }
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn elf_dylib_bootstrap_precedes_native_init_without_rust_statics() {
+    let alloc = blaze_own::testing::heap().alloc();
+    with alloc = alloc {
+        let img = LinearGuard::new(linux_native_image(alloc, false, 0x3_0078, 0), move |v| v.drop_with(alloc));
+        let bootstrap = sym("bootstrap");
+        let code = rec(&[NOP, RET], &[], &[]);
+        let callback = rec(&[MOV_W0_42, RET], &[], &[]);
+        let functions = [
+            RecordFunction { symbol: sym("rust_cb"), record: read_v2(callback.as_slice()), tier: Tier::Fast },
+            RecordFunction { symbol: bootstrap, record: read_v2(code.as_slice()), tier: Tier::Fast },
+        ];
+        let exports = [CExport { name: b"rust_cb", symbol: sym("rust_cb") }];
+        let prog = RecordsProgramIn {
+            natives: Some(&img),
+            exports: &exports,
+            bootstrap_init: Some(bootstrap),
+            inits: &[],
+            tls: None,
+            ..program(&functions, &[], None)
+        };
+        let mut so = guard_bytes(CapVec::new());
+        let symbols = [("rust_cb", sym("rust_cb")), ("bootstrap", bootstrap)];
+        export_records_dylib(&prog, Platform::LinuxArm64, &symbols, "libinit.so", &mut so)
+            .expect("ELF dylib with bootstrap and native constructors");
+
+        // Resolve both targets independently of the init array and its relocation addends.
+        let table = |tag| elf_file_offset(&so, elf_dynamic_tag(&so, tag));
+        let (_, shndx, bootstrap_at) = lookup_elf_sysv_hash(
+            &so,
+            table(4), // DT_HASH
+            table(elf::DT_SYMTAB),
+            table(elf::DT_STRTAB),
+            usize::try_from(elf_dynamic_tag(&so, elf::DT_STRSZ)).expect("DT_STRSZ"),
+            b"bootstrap",
+        ).expect("exported bootstrap function");
+        assert_ne!(shndx, 0);
+        let native_text = elf_program_headers(&so)
+            .filter(|p| r32(p, 0) == elf::PT_LOAD && r32(p, 4) & elf::PF_X != 0)
+            .nth(1)
+            .expect("native executable PT_LOAD");
+        let shift = r64(native_text, 16) - img.region(Region::Text).expect("native text").at;
+        let c_init = img.exports.iter().find(|(name, _)| *name == b"c_init").expect("native c_init").1;
+        let (_, size, slots) = read_elf_init_targets(&so);
+        assert_eq!(size, 16, "DT_INIT_ARRAYSZ");
+        assert_eq!(slots.as_slice(), &[(0, bootstrap_at), (8, c_init + shift)]);
+        slots.free();
+    }
+}
+
 /// Rust `#[link_section = ".init_array..."]` statics are sorted by ascending numeric priority
 /// (e.g. `.init_array.00098` -> `.init_array.00099` -> unsuffixed `.init_array`), emitted into
 /// ELF `DT_INIT_ARRAY` / `DT_INIT_ARRAYSZ` with `R_AARCH64_RELATIVE` relocations, merged cleanly
@@ -2571,64 +2744,6 @@ fn rust_init_array_elf_priority_native_merge_and_macho() {
             InitStatic { symbol: sym("INIT_98"), priority: Some(98) },
         ];
         let inits_b = [inits_a[2], inits_a[1], inits_a[0]];
-
-        // Helper: extract (init_vaddr, init_sz) and map each R_AARCH64_RELATIVE r_offset -> r_addend.
-        let read_elf_init_targets = |file: &[u8]| -> (u64, u64, CapVec<(u64, u64)>) {
-            let u16_at = |at: usize| u16::from_le_bytes(file[at..at + 2].try_into().expect("u16"));
-            let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().expect("u32"));
-            let u64_at = |at: usize| u64::from_le_bytes(file[at..at + 8].try_into().expect("u64"));
-            let phoff = u64_at(32) as usize;
-            let phnum = u16_at(56) as usize;
-            let mut loads = CapVec::new();
-            let mut dyn_ph = None;
-            for k in 0..phnum {
-                let p = phoff + 56 * k;
-                let kind = u32_at(p);
-                let off = u64_at(p + 8);
-                let va = u64_at(p + 16);
-                let filesz = u64_at(p + 32);
-                if kind == 1 {
-                    loads.push((off, va, filesz));
-                } else if kind == 2 {
-                    dyn_ph = Some((off, filesz));
-                }
-            }
-            let vaddr_to_off = |va: u64| -> usize {
-                let l = loads.iter().find(|l| va >= l.1 && va < l.1 + l.2).expect("vaddr in PT_LOAD");
-                (l.0 + (va - l.1)) as usize
-            };
-            let (dyn_off, dyn_len) = dyn_ph.expect("PT_DYNAMIC");
-            let (mut init_va, mut init_sz, mut rela_va, mut relasz) = (0u64, 0u64, 0u64, 0u64);
-            let mut off = dyn_off as usize;
-            while off < (dyn_off + dyn_len) as usize {
-                let (tag, val) = (u64_at(off), u64_at(off + 8));
-                if tag == 0 {
-                    break;
-                }
-                match tag {
-                    7 => rela_va = val,
-                    8 => relasz = val,
-                    25 => init_va = val,
-                    27 => init_sz = val,
-                    _ => {}
-                }
-                off += 16;
-            }
-            let rela_off = vaddr_to_off(rela_va);
-            let mut slots = CapVec::new();
-            for r in 0..(relasz / 24) as usize {
-                let at = rela_off + 24 * r;
-                let r_off = u64_at(at);
-                let r_info = u64_at(at + 8);
-                let r_addend = u64_at(at + 16);
-                if (r_info & 0xFFFF_FFFF) == 1027 && r_off >= init_va && r_off < init_va + init_sz {
-                    slots.push((r_off - init_va, r_addend));
-                }
-            }
-            slots.sort_unstable_by_key(|&(slot_off, _)| slot_off);
-            loads.free();
-            (init_va, init_sz, slots)
-        };
 
         // 1. Pure-Rust ELF with 3 Rust .init_array statics (no native C image).
         let prog_pure_a = RecordsProgramIn {
@@ -3204,6 +3319,16 @@ fn export_dylib_macos_and_linux_exports_func_and_static() {
         // --- Error cases ---
         let mut err_out = guard_bytes(CapVec::new());
         let missing_sym = sym("does_not_exist");
+        assert_eq!(
+            export_records_dylib(
+                &RecordsProgramIn { bootstrap_init: Some(missing_sym), ..prog },
+                Platform::LinuxArm64,
+                &exported_syms,
+                soname,
+                &mut err_out,
+            ),
+            Err(ExportError::BootstrapInitNotPlaced { symbol: missing_sym })
+        );
         assert_eq!(
             export_records_dylib(&prog, Platform::MacosArm64, &[("missing", missing_sym)], install_name, &mut err_out),
             Err(ExportError::ExportNotPlaced { symbol: missing_sym })
