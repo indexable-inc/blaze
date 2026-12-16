@@ -297,7 +297,8 @@ pub(crate) fn blaze_subcommand(args: &Args) -> &'static str {
     match effective_target_layer(args) {
         PassLayer::L3Codegen => "build",
         PassLayer::L4TestParity => "test",
-        _ => args.kind.as_str(),
+        PassLayer::None | PassLayer::L0ParseZir | PassLayer::L1ExpandResolve
+        | PassLayer::L2CheckTypeckBorrow => args.kind.as_str(),
     }
 }
 
@@ -698,8 +699,11 @@ pub(crate) fn run_dag_iteration(
                                         first_error: format!("blocked_by {}", blk.blocked_by),
                                         signature: format!("blocked_by: {}", blk.blocked_by),
                                     };
-                                    let _ =
-                                        CorpusLedger::append_jsonl(ledger_path_ref, &blocked_entry);
+                                    if let Err(e) = CorpusLedger::append_jsonl(ledger_path_ref, &blocked_entry) {
+                                        let mut pbuf = progress_buf_ref.lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        pbuf.push(format!("{SCRIPT}: warning: {e}\n"));
+                                    }
                                     guard.upsert(blocked_entry);
                                 }
                             }
@@ -835,7 +839,7 @@ pub(crate) fn run_dag_iteration(
     }
 
     if let Err(e) = final_ledger.save_atomic(&ledger_path) {
-        write_stderr(&format!("{SCRIPT}: warning: {e}\n"));
+        super::fail(SCRIPT, &e);
     }
 
     let total_wall_ms = u64::try_from(run_started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -909,8 +913,7 @@ impl<'a> ShrinkOracle for BlazeShrinkOracle<'a> {
         }
         for (rel, content) in files {
             let full = tmp.path().join(rel);
-            if let Some(parent) = full.parent()
-                && std::fs::create_dir_all(parent).is_err()
+            if full.parent().is_some_and(|parent| std::fs::create_dir_all(parent).is_err())
             {
                 return OracleVerdict {
                     reproduced: false,
@@ -1135,10 +1138,15 @@ fn collect_rust_files_rec(root: &Path, dir: &Path, depth: usize, out: &mut BTree
             collect_rust_files_rec(root, &path, depth + 1, out);
         } else if ft.is_file()
             && path.extension().is_some_and(|ext| ext == "rs")
-            && let Ok(rel) = path.strip_prefix(root)
-            && let Ok(text) = std::fs::read_to_string(&path)
         {
-            out.insert(rel.to_string_lossy().replace('\\', "/"), text);
+            let Ok(rel) = path.strip_prefix(root) else { continue };
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let Some(name) = rel.to_str() else { continue };
+            if cfg!(unix) && name.contains('\\') {
+                // Never reinterpret a literal backslash as a path separator.
+                continue;
+            }
+            out.insert(name.replace('\\', "/"), text);
         }
     }
 }
@@ -1152,9 +1160,7 @@ fn extract_manifest_dep_names(manifest: &str) -> Vec<String> {
             in_deps = trimmed == "[dependencies]";
             continue;
         }
-        if in_deps
-            && let Some((key, _)) = trimmed.split_once('=')
-        {
+        if let Some((key, _)) = trimmed.split_once('=').filter(|_| in_deps) {
             let name = key.trim().trim_matches('"');
             if !name.is_empty() && !name.starts_with('#') {
                 deps.push(name.to_owned());
@@ -1176,7 +1182,7 @@ fn filter_manifest_deps(manifest: &str, active_deps: &[String]) -> String {
             out.push('\n');
             continue;
         }
-        if in_deps && let Some((key, _)) = trimmed.split_once('=') {
+        if let Some((key, _)) = trimmed.split_once('=').filter(|_| in_deps) {
             let name = key.trim().trim_matches('"');
             if !active.contains(name) {
                 continue;

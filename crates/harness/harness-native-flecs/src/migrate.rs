@@ -70,6 +70,10 @@ pub enum StepError {
     NoField { field: &'static str },
     /// The value set is not the field's size.
     Size { field: &'static str, field_bytes: usize, value_bytes: usize },
+    /// The field and value must have the same numeric or boolean primitive type.
+    Type { field: &'static str },
+    /// The new buffer does not contain the full field.
+    Short { field: &'static str },
     /// The old value the step needs is not there (`old.get(..).ok_or(StepError::Missing { field: ".." })?`).
     Missing { field: &'static str },
 }
@@ -78,6 +82,8 @@ impl Show for StepError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match *self {
             StepError::NoField { field } => out.str("the new type has no field ").str(field),
+            StepError::Type { field } => out.str("expected a matching scalar for field ").str(field),
+            StepError::Short { field } => out.str("new buffer too short for field ").str(field),
             StepError::Size { field, field_bytes, value_bytes } => {
                 out.str("field ").str(field).str(" is ").int(field_bytes).str(" bytes, not ").int(value_bytes)
             }
@@ -303,21 +309,49 @@ fn read_num(kind: Prim, b: &[u8]) -> Option<f64> {
     })
 }
 
-fn write_num(kind: Prim, v: f64, out: &mut [u8]) -> bool {
+// A 64-bit integer must never pass through f64 on its way to another integer.
+fn wide_integer(kind: Prim, bytes: &[u8]) -> Option<i128> {
+    let bits: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
+    match kind {
+        Prim::I64 => Some(i128::from(i64::from_ne_bytes(bits))),
+        Prim::U64 => Some(i128::from(u64::from_ne_bytes(bits))),
+        Prim::Bool | Prim::U8 | Prim::U16 | Prim::U32 | Prim::I8 | Prim::I16 | Prim::I32
+        | Prim::F32 | Prim::F64 | Prim::Ptr | Prim::Str => None,
+    }
+}
+
+fn write_num(kind: Prim, v: f64, exact: Option<i128>, out: &mut [u8]) -> bool {
+    let width = match kind {
+        Prim::Bool | Prim::U8 | Prim::I8 => 1,
+        Prim::U16 | Prim::I16 => 2,
+        Prim::U32 | Prim::I32 | Prim::F32 => 4,
+        Prim::U64 | Prim::I64 | Prim::F64 => 8,
+        Prim::Ptr | Prim::Str => return false,
+    };
+    if out.len() != width {
+        return false;
+    }
     let int = |lo: f64, hi: f64| v.fract() == 0.0 && v >= lo && v <= hi;
     match kind {
         Prim::U8 if int(0.0, 255.0) => out[0] = v as u8,
         Prim::U16 if int(0.0, 65535.0) => out[..2].copy_from_slice(&(v as u16).to_ne_bytes()),
         Prim::U32 if int(0.0, 4_294_967_295.0) => out[..4].copy_from_slice(&(v as u32).to_ne_bytes()),
-        Prim::U64 if int(0.0, 1.8e19) => out[..8].copy_from_slice(&(v as u64).to_ne_bytes()),
+        Prim::U64 if v.fract() == 0.0 => {
+            let Ok(n) = u64::try_from(exact.unwrap_or(v as i128)) else { return false };
+            out.copy_from_slice(&n.to_ne_bytes());
+        }
         Prim::I8 if int(-128.0, 127.0) => out[0] = (v as i8) as u8,
         Prim::I16 if int(-32768.0, 32767.0) => out[..2].copy_from_slice(&(v as i16).to_ne_bytes()),
         Prim::I32 if int(-2_147_483_648.0, 2_147_483_647.0) => out[..4].copy_from_slice(&(v as i32).to_ne_bytes()),
-        Prim::I64 if int(-9.2e18, 9.2e18) => out[..8].copy_from_slice(&(v as i64).to_ne_bytes()),
+        Prim::I64 if v.fract() == 0.0 => {
+            let Ok(n) = i64::try_from(exact.unwrap_or(v as i128)) else { return false };
+            out.copy_from_slice(&n.to_ne_bytes());
+        }
         Prim::F32 => out[..4].copy_from_slice(&(v as f32).to_ne_bytes()),
         Prim::F64 => out[..8].copy_from_slice(&v.to_ne_bytes()),
         Prim::Bool => out[0] = u8::from(v != 0.0),
-        _ => return false,
+        Prim::U8 | Prim::U16 | Prim::U32 | Prim::U64 | Prim::I8 | Prim::I16 | Prim::I32 | Prim::I64
+        | Prim::Ptr | Prim::Str => return false,
     }
     true
 }
@@ -325,36 +359,35 @@ fn write_num(kind: Prim, v: f64, out: &mut [u8]) -> bool {
 fn prim_kind(r: &Recipe) -> Option<Prim> {
     match r {
         Recipe::Prim { kind, .. } if !matches!(kind, Prim::Ptr | Prim::Str) => Some(*kind),
-        _ => None,
+        Recipe::Prim { .. } | Recipe::Array { .. } | Recipe::Struct { .. } | Recipe::Enum { .. } | Recipe::Opaque { .. } => None,
     }
 }
 
 fn struct_fields(r: &Recipe) -> Option<&'static [Field]> {
     match r {
         Recipe::Struct { fields, .. } => Some(fields),
-        _ => None,
+        Recipe::Prim { .. } | Recipe::Array { .. } | Recipe::Enum { .. } | Recipe::Opaque { .. } => None,
     }
 }
 
 /// Convert the value at `path` (its full path from the root, empty there). Report entries carry full paths.
-#[allow(clippy::too_many_arguments, reason = "one recursive walk: the two recipes, the two byte ranges, the renames, the report and the allocator")]
 fn convert_value<'a>(
     path: &str,
-    old: &'static Recipe,
-    new: &'static Recipe,
+    layouts: (&'static Recipe, &'static Recipe),
     ob: &[u8],
     nb: &mut [u8],
     renames: &[(&str, &str)],
     report: &mut Report<'a>,
     alloc: Alloc<'a>,
 ) -> Result<(), Problem<'a>> {
-    if old.hash() == new.hash() {
-        nb[..new.size()].copy_from_slice(&ob[..old.size()]);
+    let (old, new) = layouts;
+    if old.size() == new.size() && old.hash() == new.hash() {
+        nb.copy_from_slice(&ob[..old.size()]);
         return Ok(());
     }
     if let (Some(a), Some(b)) = (prim_kind(old), prim_kind(new)) {
         let v = read_num(a, ob).ok_or_else(|| problem(path, Why::Unreadable, alloc))?;
-        if !write_num(b, v, nb) {
+        if !write_num(b, v, wide_integer(a, ob), nb) {
             return Err(problem(path, Why::DoesNotFit { value: v, into: new }, alloc));
         }
         report.widened.push(text_in(alloc, |o| o.str(path).str(": ").show(&Named(old)).str(" -> ").show(&Named(new))));
@@ -374,8 +407,11 @@ fn convert_value<'a>(
                     if was_renamed {
                         report.renamed.push((join(path, o.name, alloc), join(path, n.name, alloc)));
                     }
-                    let (ob, nb) = (&ob[o.offset..o.offset + o.ty.size()], &mut nb[n.offset..n.offset + n.ty.size()]);
-                    convert_value(here.as_str(), o.ty, n.ty, ob, nb, &[], report, alloc)?;
+                    let ob = ob.get(o.offset..).and_then(|b| b.get(..o.ty.size()))
+                        .ok_or_else(|| problem(here.as_str(), Why::Unreadable, alloc))?;
+                    let nb = nb.get_mut(n.offset..).and_then(|b| b.get_mut(..n.ty.size()))
+                        .ok_or_else(|| problem(here.as_str(), Why::Unreadable, alloc))?;
+                    convert_value(here.as_str(), (o.ty, n.ty), ob, nb, &[], report, alloc)?;
                 }
                 None => report.defaulted.push(here),
             }
@@ -389,26 +425,52 @@ fn convert_value<'a>(
         }
         return Ok(());
     }
-    if let (Recipe::Enum { consts: oc, size: os, .. }, Recipe::Enum { consts: nc, tag, .. }) = (old, new) {
-        let tag_kind = prim_kind(tag).ok_or_else(|| problem(path, Why::UnreadableTag, alloc))?;
-        let value = read_num(prim_for_size(*os), ob).ok_or_else(|| problem(path, Why::Unreadable, alloc))? as i64;
-        let name = oc.iter().find(|(_, v)| *v == value).map(|(n, _)| *n).ok_or_else(|| problem(path, Why::UnknownChoice { value }, alloc))?;
+    if let (Recipe::Enum { consts: oc, .. }, Recipe::Enum { consts: nc, .. }) = (old, new) {
+        // The derive describes signed discriminants with unsigned tags of
+        // the same width. Match the stored bits, including zero-sized enums.
+        let unreadable = || problem(path, Why::UnreadableTag, alloc);
+        let (value, mask) = match ob.len() {
+            0 if oc.len() == 1 => (0, 0),
+            1 => (i64::from(ob[0]), i64::from(u8::MAX)),
+            2 => (i64::from(u16::from_ne_bytes(ob.try_into().map_err(|_| unreadable())?)), i64::from(u16::MAX)),
+            4 => (i64::from(u32::from_ne_bytes(ob.try_into().map_err(|_| unreadable())?)), i64::from(u32::MAX)),
+            8 => (i64::from_ne_bytes(ob.try_into().map_err(|_| unreadable())?), -1),
+            _ => return Err(unreadable()),
+        };
+        let name = oc.iter().find(|(_, v)| *v & mask == value).map(|(n, _)| *n)
+            .ok_or_else(|| problem(path, Why::UnknownChoice { value }, alloc))?;
         let to = nc.iter().find(|(n, _)| *n == name).ok_or_else(|| problem(path, Why::ChoiceGone { choice: name }, alloc))?;
-        if !write_num(tag_kind, to.1 as f64, nb) {
-            return Err(problem(path, Why::DoesNotFit { value: to.1 as f64, into: *tag }, alloc));
+        match nb.len() {
+            0 if nc.len() == 1 => {}
+            1 => nb[0] = to.1 as u8,
+            2 => nb.copy_from_slice(&(to.1 as u16).to_ne_bytes()),
+            4 => nb.copy_from_slice(&(to.1 as u32).to_ne_bytes()),
+            8 => nb.copy_from_slice(&to.1.to_ne_bytes()),
+            _ => return Err(unreadable()),
         }
         return Ok(());
     }
     Err(problem(path, Why::NeedsStep { was: old, now: new }, alloc))
 }
 
-fn prim_for_size(size: usize) -> Prim {
-    match size {
-        1 => Prim::U8,
-        2 => Prim::U16,
-        4 => Prim::U32,
-        _ => Prim::U64,
-    }
+// Copy alone permits references, invalid bit patterns and uninitialized padding.
+fn scalar_matches<T: 'static>(kind: Prim) -> bool {
+    use core::any::TypeId;
+    let expected = match kind {
+        Prim::Bool => TypeId::of::<bool>(),
+        Prim::U8 => TypeId::of::<u8>(),
+        Prim::U16 => TypeId::of::<u16>(),
+        Prim::U32 => TypeId::of::<u32>(),
+        Prim::U64 => TypeId::of::<u64>(),
+        Prim::I8 => TypeId::of::<i8>(),
+        Prim::I16 => TypeId::of::<i16>(),
+        Prim::I32 => TypeId::of::<i32>(),
+        Prim::I64 => TypeId::of::<i64>(),
+        Prim::F32 => TypeId::of::<f32>(),
+        Prim::F64 => TypeId::of::<f64>(),
+        Prim::Ptr | Prim::Str => return false,
+    };
+    TypeId::of::<T>() == expected
 }
 
 /// A value of the old layout, read by field name.
@@ -422,10 +484,16 @@ impl OldValue<'_> {
     #[must_use]
     pub fn get<T: Copy + 'static>(&self, name: &str) -> Option<T> {
         let f = struct_fields(self.recipe)?.iter().find(|f| f.name == name)?;
-        (f.ty.size() == size_of::<T>()).then(|| {
-            // SAFETY: the field's recipe says `size_of::<T>()` bytes live at its offset inside `bytes`; `T` is plain data.
-            unsafe { self.bytes.as_ptr().add(f.offset).cast::<T>().read_unaligned() }
-        })
+        let kind = prim_kind(f.ty)?;
+        if !scalar_matches::<T>(kind) || f.ty.size() != size_of::<T>() {
+            return None;
+        }
+        let bytes = self.bytes.get(f.offset..)?.get(..size_of::<T>())?;
+        if kind == Prim::Bool && *bytes.first()? > 1 {
+            return None;
+        }
+        // SAFETY: the full scalar is present. Numbers accept all bits and bool was validated.
+        Some(unsafe { bytes.as_ptr().cast::<T>().read_unaligned() })
     }
 }
 
@@ -436,17 +504,22 @@ pub struct NewValue<'a> {
 }
 
 impl NewValue<'_> {
-    /// Set the new field `name` to `v`, which must be the field's size.
+    /// Set the new numeric or boolean field `name` to a value of its exact type.
     ///
     /// # Errors
-    /// [`StepError::NoField`] or [`StepError::Size`], naming the field.
+    /// Returns a field-specific error for a missing, mismatched or truncated field.
     pub fn set<T: Copy + 'static>(&mut self, name: &'static str, v: T) -> Result<(), StepError> {
         let f = struct_fields(self.recipe).and_then(|fs| fs.iter().find(|f| f.name == name)).ok_or(StepError::NoField { field: name })?;
         if f.ty.size() != size_of::<T>() {
             return Err(StepError::Size { field: name, field_bytes: f.ty.size(), value_bytes: size_of::<T>() });
         }
-        // SAFETY: bounds are the field's own; `T` is plain data.
-        unsafe { self.bytes.as_mut_ptr().add(f.offset).cast::<T>().write_unaligned(v) };
+        if !prim_kind(f.ty).is_some_and(scalar_matches::<T>) {
+            return Err(StepError::Type { field: name });
+        }
+        let bytes = self.bytes.get_mut(f.offset..).and_then(|b| b.get_mut(..size_of::<T>()))
+            .ok_or(StepError::Short { field: name })?;
+        // SAFETY: the full field is writable and T is a padding-free primitive.
+        unsafe { bytes.as_mut_ptr().cast::<T>().write_unaligned(v) };
         Ok(())
     }
 }
@@ -473,7 +546,7 @@ pub fn convert<'a>(
     }
     let mut out = Vec::from_slice_in(&default[..new.size()], alloc);
     let mut report = Report::new_in(alloc);
-    convert_value("", old, new, bytes, &mut out, renames, &mut report, alloc)?;
+    convert_value("", (old, new), &bytes[..old.size()], &mut out, renames, &mut report, alloc)?;
     for s in steps {
         (s.step)(&OldValue { recipe: old, bytes }, &mut NewValue { recipe: new, bytes: &mut out })
             .map_err(|error| problem("", Why::Step { component: s.component, from: s.from, to: s.to, error }, alloc))?;
@@ -531,11 +604,11 @@ fn check_obj<'a>(
     alloc: Alloc<'a>,
 ) -> Result<(), Problem<'a>> {
     for (new_name, old_name) in renames {
-        if !obj.contains_key(new_name)
-            && let Some(v) = obj.remove(old_name)
-        {
-            obj.insert(String::from_str_in(new_name, alloc), v);
-            report.renamed.push((join(path, old_name, alloc), join(path, new_name, alloc)));
+        if obj.get(new_name).is_none() {
+            if let Some(v) = obj.remove(old_name) {
+                obj.insert(String::from_str_in(new_name, alloc), v);
+                report.renamed.push((join(path, old_name, alloc), join(path, new_name, alloc)));
+            }
         }
     }
     let mut unknown = Vec::new_in(alloc);
@@ -614,9 +687,6 @@ impl Show for LockError {
 pub fn lock_lines<'a>(alloc: Alloc<'a>) -> Result<Vec<String<Alloc<'a>>, Alloc<'a>>, LockError> {
     let mut lines: Vec<(&'static str, String<Alloc<'a>>), Alloc<'a>> = Vec::new_in(alloc);
     for g in goldens() {
-        if lines.iter().any(|(k, _)| *k == g.key) {
-            return Err(LockError { key: g.key });
-        }
         let line = text_in(alloc, |o| {
             o.str(g.key).str(" v=").int(g.version).str(" kind=").str(g.kind).str(" size=").int(g.size).str(" align=").int(g.align).str(" f=");
             for (i, f) in g.fields.iter().enumerate() {
@@ -633,6 +703,11 @@ pub fn lock_lines<'a>(alloc: Alloc<'a>) -> Result<Vec<String<Alloc<'a>>, Alloc<'
         lines.push((g.key, line));
     }
     lines.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    for pair in lines.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(LockError { key: pair[0].0 });
+        }
+    }
     let mut steps = Vec::new_in(alloc);
     for m in inventory::iter::<Migration> {
         steps.push(text_in(alloc, |o| o.str("migration:").str(m.component).str(":").int(m.from).str(":").int(m.to)));

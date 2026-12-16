@@ -63,7 +63,7 @@ pub fn install(world: WorldRef<'_>) {
         let level = e.try_cloned::<&Layer>().map_or_else(Default::default, |l| l.level);
         let z = e.try_cloned::<&Z>().map_or(0.0, |z| z.z);
         let stack = Stack { frame, level, z, root: *e.id() as u32, window: 0 };
-        walk(e, 1.0, Affine::ID, None, [0.0; 2], 0, stack, &mut 0);
+        walk(e, 1.0, Affine::ID, (None, [0.0; 2]), 0, stack, &mut 0);
     });
 }
 
@@ -146,9 +146,8 @@ fn revealed(e: EntityView<'_>, r: Cut) -> (f32, Affine) {
     (alpha, Affine { s: sc, tx: cx - cx * sc + rv.dx * off, ty: cy - cy * sc + rv.dy * off })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn walk(
-    e: EntityView<'_>, parent_alpha: f32, parent: Affine, clip: Option<Cut>, fade: [f32; 2], scheme: u8, stack: Stack, seq: &mut u32,
+    e: EntityView<'_>, parent_alpha: f32, parent: Affine, (clip, fade): (Option<Cut>, [f32; 2]), scheme: u8, stack: Stack, seq: &mut u32,
 ) {
     if e.has(Hidden::id()) {
         return;
@@ -160,7 +159,7 @@ fn walk(
     // against its anchor and kept on screen by layout, never cut by what it floats over.
     let (stack, clip, fade) = match e.try_cloned::<&Layer>() {
         Some(l) if l.level > stack.level => (Stack { level: l.level, ..stack }, None, [0.0; 2]),
-        _ => (stack, clip, fade),
+        Some(_) | None => (stack, clip, fade),
     };
     // A windowed float is drawn, with all in it, into a window of its own (the host's), which no clip of the main one cuts.
     let (stack, clip, fade) = if e.has(Windowed::id()) { (Stack { window: *e.id(), ..stack }, None, [0.0; 2]) } else { (stack, clip, fade) };
@@ -249,7 +248,7 @@ fn walk(
     let mut kids: Vec<_> = harness_native_ui_node_api::children(e).into_iter().map(|c| (layer(c), c.try_cloned::<&Z>().map_or(0.0, |z| z.z), c)).collect();
     kids.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
     for (_, _, c) in kids {
-        walk(c, alpha, kids_affine, inner, fade, scheme, stack, seq);
+        walk(c, alpha, kids_affine, (inner, fade), scheme, stack, seq);
     }
 }
 

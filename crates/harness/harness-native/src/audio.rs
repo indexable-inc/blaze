@@ -175,6 +175,7 @@ impl Mood {
 const SR: u32 = music::SR as u32;
 /// Frames a buffer of the queue holds (about 21 ms).
 const FRAMES: usize = 1024;
+const BUFFER_BYTES: u32 = core::mem::size_of::<[[f32; 2]; FRAMES]>() as u32;
 /// Seconds of nothing sounding before the queue pauses.
 const REST: u64 = 3;
 /// Seconds the music plays on without [`scene`] saying so again (the window stopped drawing).
@@ -438,13 +439,14 @@ unsafe extern "C" {
 
 /// The queue's callback, on its own hard-RT thread: 0 locks, 0 allocations.
 extern "C" fn fill(_user: *mut c_void, queue: *mut c_void, buffer: *mut QueueBuffer) {
-    // SAFETY: the queue hands back a buffer it allocated with room for FRAMES stereo f32 frames (start), aligned as
-    // malloc aligns; nothing else touches it until it is enqueued again below.
-    let (b, out) = unsafe {
-        let b = &mut *buffer;
-        (b as *mut QueueBuffer, core::slice::from_raw_parts_mut(b.data.cast::<[f32; 2]>(), FRAMES))
+    // SAFETY: only buffers validated in start are enqueued. AudioQueue keeps their data
+    // pointer and capacity fixed and grants exclusive access until we enqueue again.
+    // The first fill receives uninitialized storage, so zero it before borrowing floats.
+    let out = unsafe {
+        let frames = (*buffer).data.cast::<[[f32; 2]; FRAMES]>();
+        frames.write_bytes(0, 1);
+        &mut *frames
     };
-    out.fill([0.0; 2]);
     let mut should_pause = false;
     if let Some(cell) = MIXER.get() {
         // Clear pending wake flag BEFORE draining `CUE_RING` and `SCENE_STATE` so a concurrent
@@ -474,8 +476,8 @@ extern "C" fn fill(_user: *mut c_void, queue: *mut c_void, buffer: *mut QueueBuf
     }
     // SAFETY: the buffer is this queue's, filled above.
     unsafe {
-        (*b).byte_size = (FRAMES * 8) as u32;
-        AudioQueueEnqueueBuffer(queue, b, 0, core::ptr::null());
+        (*buffer).byte_size = BUFFER_BYTES;
+        AudioQueueEnqueueBuffer(queue, buffer, 0, core::ptr::null());
     }
 }
 
@@ -541,9 +543,14 @@ pub fn start(level: f32, music: f32, ambient: f32, rain: &[music::RainSource], c
     for _ in 0..3 {
         let mut b = core::ptr::null_mut();
         // SAFETY: the queue just made; the buffer it allocates is primed by the callback itself.
-        let status = unsafe { AudioQueueAllocateBuffer(queue, (FRAMES * 8) as u32, &mut b) };
+        let status = unsafe { AudioQueueAllocateBuffer(queue, BUFFER_BYTES, &mut b) };
         if status != 0 || b.is_null() {
             return Err(format!("AudioQueueAllocateBuffer: status {status}"));
+        }
+        // SAFETY: successful allocation returned a live, non-null AudioQueueBuffer.
+        let (capacity, data) = unsafe { ((*b).capacity, (*b).data.cast::<[f32; 2]>()) };
+        if capacity < BUFFER_BYTES || data.is_null() || !data.is_aligned() {
+            return Err(format!("AudioQueueAllocateBuffer: invalid stereo storage (capacity {capacity}, need {BUFFER_BYTES})"));
         }
         fill(core::ptr::null_mut(), queue, b);
     }
@@ -564,9 +571,7 @@ pub fn start(level: f32, music: f32, ambient: f32, rain: &[music::RainSource], c
         .spawn(move || {
             let mut seed = 7u64;
             for Cue(name, gain, notes) in cues {
-                if let Some(idx) = cue_index(&name)
-                    && let Some(slot) = CUE_BUFS.get(idx)
-                {
+                if let Some(slot) = cue_index(&name).and_then(|idx| CUE_BUFS.get(idx)) {
                     let buf = render(&notes, gain, seed);
                     if slot.set(buf).is_err() {
                         continue;

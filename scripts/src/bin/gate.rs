@@ -170,7 +170,10 @@ fn command_of(row: &Row, scripts: &str, base: Option<&str>) -> Result<String, Ga
             return Err(GateError::Base { base: base.to_owned() });
         }
         command.truncate(command.len() - 2);
-        command.push_str(&format!(", \"base\": \"{base}\"}}'"));
+        if !command.trim_end().ends_with('{') {
+            command.push_str(", ");
+        }
+        command.push_str(&format!("\"base\": \"{base}\"}}'"));
     }
     // The directory in single quotes, each `'` closed, escaped and reopened.
     let quoted = scripts.replace('\'', r"'\''");
@@ -196,7 +199,11 @@ fn runs_a_check(text: &str) -> Option<&'static str> {
 
 /// Whether `text` is a call of the runner's `run`.
 fn is_gate_run(text: &str) -> bool {
-    text.contains("$BLAZE_SCRIPTS/gate\"") && text.contains(r#"\"command\": \"run\""#)
+    text.replace("\\\n", "").lines().any(|line| {
+        line.trim_start().strip_prefix("\"$BLAZE_SCRIPTS/gate\"").is_some_and(|args| {
+            args.starts_with(char::is_whitespace) && args.contains(r#"\"command\": \"run\""#)
+        })
+    })
 }
 
 /// A step of a job: its first line, its name and its run text (empty for a `uses:` step).
@@ -245,14 +252,14 @@ fn steps_of(lines: &[&str], job: &str) -> Result<Vec<Step>, GateError> {
             }
             if let Some(value) = key_value(line, "run") {
                 let key_indent = indent(line) + if line.trim_start().starts_with("- ") { 2 } else { 0 };
-                if value == "|" || value == ">" {
+                if matches!(value, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
                     let mut body = Vec::new();
                     at += 1;
                     while at < end && (lines[at].trim().is_empty() || indent(lines[at]) > key_indent) {
                         body.push(lines[at].trim());
                         at += 1;
                     }
-                    step.run = body.join("\n");
+                    step.run = body.join(if value.starts_with('>') { " " } else { "\n" });
                     continue;
                 }
                 step.run = match value.strip_prefix('\'').and_then(|it| it.strip_suffix('\'')) {
@@ -338,7 +345,7 @@ impl Input for Args {
 
 fn main_with(it: &Args) {
     let root: PathBuf =
-        std::fs::canonicalize(&it.root).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&it.root));
+        std::fs::canonicalize(&it.root).unwrap_or_else(|e| fail(SCRIPT, &format!("workspace {}: {e}", it.root)));
     let rows = checked(&root).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     if it.command == "check" {
         println!("{SCRIPT}: {} rows; the `{JOB}` job runs them and no unlisted check", rows.len());
@@ -404,7 +411,8 @@ fn main_with(it: &Args) {
         }
     });
     let mut failed: Vec<&str> = Vec::new();
-    if let Ok(guard) = state.lock() {
+    {
+        let guard = state.lock().unwrap_or_else(|_| fail(SCRIPT, "gate results lock poisoned"));
         for (row, done) in rows.iter().zip(guard.1.iter()) {
             if done.as_ref().is_none_or(|d| d.why.is_some()) {
                 failed.push(&row.name);
@@ -441,6 +449,10 @@ fn selftest() {
     // The workflow: the `ci` job's one gate step plus non-check setup steps hold; any unlisted check is refused.
     let flow = "jobs:\n  ci:\n    name: ci\n    steps:\n      - uses: actions/checkout@v7\n      - name: scope\n        run: echo ok\n      # the gate\n      - name: the gate\n        env:\n          BASE: x\n        run: |\n          \"$BLAZE_SCRIPTS/gate\" \"{\\\"command\\\": \\\"run\\\"}\"\n";
     expect(check_workflow(flow).is_ok(), "the gate step, uses steps, and setup steps hold");
+    let split = flow.replace("/gate\" ", "/gate\" \\\n          ");
+    expect(check_workflow(&split).is_ok(), "a continued gate command is one call");
+    let folded = flow.replace("run: |", "run: >-").replace("/gate\" ", "/gate\"\n          ");
+    expect(check_workflow(&folded).is_ok(), "a folded gate command is one call");
     let python = flow.replace("      - uses: actions/checkout@v7\n", "      - uses: actions/checkout@v7\n      - run: uv run --frozen ruff check\n");
     expect(matches!(check_workflow(&python), Err(GateError::Step { line: 6, what: "runs Python", .. })), "a Python step beside the gate is refused by its line");
     let cargo = flow.replace("      - uses: actions/checkout@v7\n", "      - uses: actions/checkout@v7\n      - run: cargo test -p blaze-lint\n");
@@ -466,9 +478,10 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+pub fn main() {
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}")))).collect();
     run_cli(&args);
 }
 

@@ -43,6 +43,9 @@ use blaze_script::{
     toml, universal_newlines,
 };
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+
 const SCRIPT: &str = "scripts/src/bin/reality.rs";
 const OUTPUT_PATH: &str = "agents/LIVE_REALITY.md";
 const MUST_READ_SKILL_PATH: &str = ".agents/skills/must_read_blaze/SKILL.md";
@@ -214,11 +217,11 @@ fn collect_rs_files(
         let mut child_files = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| format!("{rel}: {e}"))?;
-            let Ok(ft) = entry.file_type() else { continue };
+            let ft = entry.file_type().map_err(|e| format!("{}: {e}", entry.path().display()))?;
             if ft.is_symlink() {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = entry.file_name().into_string().map_err(|bad| format!("{rel}: non-UTF-8 name {bad:?}"))?;
             if ft.is_dir() {
                 if !skip_dirs.contains(&name.as_str()) {
                     child_dirs.push((entry.path(), format!("{rel}/{name}")));
@@ -347,7 +350,7 @@ fn collect_inventory(root: &Path) -> Result<Inventory, String> {
         format!("Cargo.toml:{line}:{col}: {}", e.what)
     })??;
 
-    let w2_members = if root.join(APPS_MANIFEST).is_file() {
+    let w2_members = if root.join(APPS_MANIFEST).try_exists().map_err(|e| format!("{APPS_MANIFEST}: {e}"))? {
         let apps_text = read_utf8(root, APPS_MANIFEST)?;
         let w2_dirs = expand_member_dirs(root, "apps", &apps_text)?;
         let count = w2_dirs.len();
@@ -425,9 +428,7 @@ fn parse_tier_names(seam_text: &str) -> Result<Vec<String>, String> {
     for part in body.split(',') {
         let mut rest = part.trim();
         while rest.starts_with('#') {
-            if let Some(bracket) = rest.find('[')
-                && let Some(end) = close_of(rest, bracket)
-            {
+            if let Some(end) = rest.find('[').and_then(|bracket| close_of(rest, bracket)) {
                 rest = rest[end + 1..].trim();
             } else {
                 break;
@@ -475,10 +476,10 @@ fn scan_tier_impls(root: &Path, tests: &Tests) -> Result<BTreeMap<String, Vec<St
             }
             let open = m.end() + rel_open;
             let Some(close) = close_of(&code, open) else { continue };
-            if let Some(cap) = name_re.captures(&code[open + 1..close])
-                && let Some(variant) = cap.get(1)
-            {
-                found.entry(variant.as_str().to_owned()).or_default().insert(rel.clone());
+            if let Some(cap) = name_re.captures(&code[open + 1..close]) {
+                if let Some(variant) = cap.get(1) {
+                    found.entry(variant.as_str().to_owned()).or_default().insert(rel.clone());
+                }
             }
         }
     }
@@ -637,7 +638,9 @@ fn inspect_pin_json(path: &str, value: &Value) -> Result<PinInfo, String> {
                 reasons.insert("targets empty");
             }
             Value::List(l) => live_targets = l.len(),
-            _ => {}
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => {
+                return Err(format!("{path}: targets must be an object or list"));
+            }
         }
     } else if let Some(Value::Map(platforms)) = value.get("platforms") {
         if platforms.is_empty() {
@@ -679,7 +682,7 @@ fn inspect_pin_json(path: &str, value: &Value) -> Result<PinInfo, String> {
                     stack.push(item);
                 }
             }
-            _ => {}
+            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => {}
         }
     }
 
@@ -754,7 +757,7 @@ fn collect_docs_rollup(root: &Path) -> Result<DocsRollup, String> {
         let mut child_files = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| format!("{}: {e}", dir.display()))?;
-            let Ok(ft) = entry.file_type() else { continue };
+            let ft = entry.file_type().map_err(|e| format!("{}: {e}", entry.path().display()))?;
             if ft.is_symlink() {
                 continue;
             }
@@ -788,7 +791,7 @@ fn collect_docs_rollup(root: &Path) -> Result<DocsRollup, String> {
                 }
                 Some(("record", _)) => rollup.record += 1,
                 Some(("superseded", _)) => rollup.superseded += 1,
-                _ => rollup.other += 1,
+                Some(_) | None => rollup.other += 1,
             }
         }
         child_dirs.sort();
@@ -1050,7 +1053,7 @@ fn write_reality(root: &Path) -> Result<usize, String> {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("creating directory {}: {e}", parent.display()))?;
     }
-    std::fs::write(&out_path, content.as_bytes())
+    atomic::write(&out_path, content.as_bytes())
         .map_err(|e| format!("{OUTPUT_PATH} could not be written: {e}"))?;
     Ok(lines)
 }
@@ -1114,10 +1117,10 @@ fn main_with(args: &Args) {
 
 fn put_file(root: &Path, rel: &str, content: &str) {
     let full = root.join(rel);
-    if let Some(parent) = full.parent()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        fail(SCRIPT, &format!("selftest mkdir {}: {e}", parent.display()));
+    if let Some(parent) = full.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            fail(SCRIPT, &format!("selftest mkdir {}: {e}", parent.display()));
+        }
     }
     if let Err(e) = std::fs::write(&full, content) {
         fail(SCRIPT, &format!("selftest write {rel}: {e}"));
@@ -1454,9 +1457,7 @@ std-allow-rust = ["h-app"]
         "crates/apps/harness/vendor/Cargo.toml",
         "crates/poc/blaze-cad/Cargo.toml",
     ] {
-        let full = nested_tmp.path().join(rel);
-        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
-        std::fs::write(&full, "[package]\nname = \"x\"\n").unwrap();
+        put_file(nested_tmp.path(), rel, "[package]\nname = \"x\"\n");
     }
     let w1_expanded = expand_member_dirs(nested_tmp.path(), "", w1_nested).unwrap_or_else(|e| fail(SCRIPT, &e));
     let w2_expanded = expand_member_dirs(nested_tmp.path(), "apps", w2_nested).unwrap_or_else(|e| fail(SCRIPT, &e));
@@ -1484,9 +1485,10 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os().skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("non-UTF-8 argument {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 

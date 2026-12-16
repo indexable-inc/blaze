@@ -72,6 +72,9 @@ by crate count; `claims` prints all of them as JSON.
               theorem of lean/theorems.json
 "#;
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -237,10 +240,10 @@ fn scan(p: &Patterns, path: &str, text: &str) -> Result<(Vec<Entry>, Vec<String>
     let lines = splitlines(text);
     let mut i = 0;
     while i < lines.len() {
-        if lines[i].contains("the_oracle_catches_")
-            && let Some(control) = p.control.captures(lines[i])
-        {
-            controls.push(control[1].to_owned());
+        if lines[i].contains("the_oracle_catches_") {
+            if let Some(control) = p.control.captures(lines[i]) {
+                controls.push(control[1].to_owned());
+            }
         }
         let opened = if lines[i].contains("/// The ") { p.open.captures(lines[i]) } else { None };
         let Some(opened) = opened.filter(|_| !(i > 0 && lines[i - 1].trim_start().starts_with("///") && p.doc.is_match(lines[i - 1]))) else {
@@ -298,8 +301,8 @@ fn scan(p: &Patterns, path: &str, text: &str) -> Result<(Vec<Entry>, Vec<String>
         let kind = kind.strip_prefix("reference ").unwrap_or(kind);
         let level = match opened.get(2) {
             Some(said) if !said.as_str().is_empty() => said.as_str(),
-            _ if kind == "model" => "",
-            _ => inferred(p, text),
+            Some(_) | None if kind == "model" => "",
+            Some(_) | None => inferred(p, text),
         };
         if !level.is_empty() && !LEVELS.contains(&level) {
             return Err(format!(
@@ -343,7 +346,7 @@ fn held_by(p: &Patterns, words: &str) -> (String, &'static str, Vec<String>) {
             .filter_map(|c| match (c.get(1), c.get(2)) {
                 (Some(rust), _) => Some(format!("`{}`", rust.as_str())),
                 (_, Some(lean)) => Some(format!("Lean {}", lean.as_str())),
-                _ => None,
+                (None, None) => None,
             })
             .collect();
         let held = if pointers.is_empty() { "none" } else { "evidenced" };
@@ -652,9 +655,7 @@ fn claim_problems(found: &Found, theorems: &BTreeSet<String>, base: Option<(BTre
     }
     let Some((levels, open)) = base else { return out };
     for c in found.claims.iter().filter(|c| has_row(c)) {
-        if let Some(was) = levels.get(&c.id())
-            && rung(&c.level) < rung(was)
-        {
+        if let Some(was) = levels.get(&c.id()).filter(|was| rung(&c.level) < rung(was)) {
             out.push(format!("{}:{}: {}'s level went down, from {was} to {}", c.path, c.line, c.id(), c.level));
         }
     }
@@ -687,12 +688,13 @@ fn claims_json(found: &Found) -> String {
 }
 
 fn find(p: &Patterns, root: &Path) -> Found {
-    let root_arg = root.to_string_lossy();
-    let listed = match git(root, &["-C", root_arg.as_ref(), "ls-files", "crates/*.rs", "harness/*.rs"]) {
-        Ok(out) => out,
-        Err(e) => fail(SCRIPT, &e),
-    };
-    let mut listed: Vec<&str> = splitlines(&listed);
+    let ran = blaze_script::run(&["git", "ls-files", "-z", "--", "crates/*.rs", "harness/*.rs"], root)
+        .unwrap_or_else(|e| fail(SCRIPT, &e));
+    if ran.status != 0 {
+        fail(SCRIPT, &format!("git ls-files exited {}: {}", ran.status, ran.err()));
+    }
+    let listed = String::from_utf8(ran.stdout).unwrap_or_else(|e| fail(SCRIPT, &format!("git ls-files: {e}")));
+    let mut listed: Vec<&str> = listed.split_terminator('\0').collect();
     listed.sort_unstable();
     let n = listed.len();
     let workers = std::thread::available_parallelism().map_or(4, |w| w.get()).clamp(1, 4).min(n.max(1));
@@ -718,7 +720,14 @@ fn find(p: &Patterns, root: &Path) -> Found {
                         break;
                     }
                     let path = listed_ref[idx];
-                    let Some(text) = read_text(&root.join(path)) else { continue };
+                    let text = match std::fs::read_to_string(root.join(path)) {
+                        Ok(raw) => blaze_script::universal_newlines(raw),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            local.push((idx, Err(format!("{SCRIPT}: {path}: {e}"))));
+                            continue;
+                        }
+                    };
                     let test_file = path.ends_with("tests.rs") || path.contains("/tests/");
                     let maybe_claims = test_file
                         || text.contains("test")
@@ -741,10 +750,9 @@ fn find(p: &Patterns, root: &Path) -> Found {
                     let res = scan(p, path, &text).map(|(entries, controls)| PerFile { claims, tests, entries, controls });
                     local.push((idx, res));
                 }
-                if let Ok(mut guard) = slots_ref.lock() {
-                    for (idx, res) in local {
-                        guard[idx] = Some(res);
-                    }
+                let mut guard = slots_ref.lock().unwrap_or_else(|e| fail(SCRIPT, &format!("scan results: {e}")));
+                for (idx, res) in local {
+                    guard[idx] = Some(res);
                 }
             });
         }
@@ -786,8 +794,9 @@ fn problems(found: &Found, root: Option<&Path>) -> Vec<String> {
             out.push(format!("{}:{}: {}'s proof {} is not a file in the tree", e.path, e.line, e.id(), e.proof));
         }
     }
-    let ids: Vec<String> = found.entries.iter().map(Entry::id).collect();
-    let twice: BTreeSet<&String> = ids.iter().filter(|i| ids.iter().filter(|j| j == i).count() > 1).collect();
+    let mut ids: Vec<String> = found.entries.iter().map(Entry::id).collect();
+    ids.sort_unstable();
+    let twice: BTreeSet<&String> = ids.windows(2).filter(|pair| pair[0] == pair[1]).map(|pair| &pair[0]).collect();
     out.extend(twice.iter().map(|i| format!("{i}: two statements have this id; rename one item")));
     let stated: BTreeSet<&str> =
         found.entries.iter().filter(|e| e.kind != "model").map(|e| e.path.as_str()).collect();
@@ -879,9 +888,8 @@ fn listing(found: &Found) -> String {
 }
 
 fn main_with(p: &Patterns, it: &Args) {
-    // `Path(root).resolve()`: a root that is not there is found out when git is asked.
     let root: PathBuf =
-        std::fs::canonicalize(&it.root).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&it.root));
+        std::fs::canonicalize(&it.root).unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", it.root)));
     let mut found = find(p, &root);
     let (names, contracts) = theorems(&root);
     found.claims.extend(contracts);
@@ -892,15 +900,14 @@ fn main_with(p: &Patterns, it: &Args) {
     }
     let text = page(&found);
     if it.command == "write" {
-        if let Err(e) = std::fs::write(root.join(LIST), &text) {
+        if let Err(e) = atomic::write(&root.join(LIST), text.as_bytes()) {
             fail(SCRIPT, &format!("{LIST} is not written: {e}"));
         }
         return;
     }
     let mut wrong = problems(&found, Some(&root));
-    let root_arg = root.to_string_lossy();
     let shown = format!("{}:{LIST}", it.base);
-    let base = match git(&root, &["-C", root_arg.as_ref(), "show", &shown]) {
+    let base = match git(&root, &["show", "--end-of-options", &shown]) {
         Ok(text) => text,
         Err(e) => fail(SCRIPT, &format!("the base ledger {shown} is not readable: {e}")),
     };
@@ -1139,9 +1146,11 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 

@@ -115,7 +115,7 @@ fn ease<T: Tween>(cur: T, tw: Option<(T, T, T, Spring)>, tune: Option<Tune>, dt:
     }
     let going = match tune {
         Some(tune) if shown != to || !t.settled(1.0) => settle(&mut t, 1.0, tune, dt),
-        _ => false,
+        Some(_) | None => false,
     };
     if !going {
         t = Spring::at(1.0);
@@ -243,9 +243,7 @@ pub fn install(world: WorldRef<'_>) {
                     }
                 }
                 (own, tok) => {
-                    if own.is_none()
-                        && let Some(m) = tok
-                    {
+                    if let (None, Some(m)) = (own, tok) {
                         e.set(m);
                     }
                     e.set(Shown { spring: Spring::at(0.0), started: true });

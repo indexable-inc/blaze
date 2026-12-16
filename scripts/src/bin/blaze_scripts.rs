@@ -99,7 +99,6 @@ const SELFTESTS: &[(&str, Entry)] = &[
 ];
 
 struct BatchArgs {
-    command: String,
     root: String,
     base: Option<String>,
 }
@@ -108,8 +107,8 @@ impl Input for BatchArgs {
     const FIELDS: &'static [&'static str] = &["command", "root", "base"];
 
     fn parse(f: &Fields<'_>) -> Result<BatchArgs, InputError> {
+        f.one_of("command", &["all"], None)?;
         Ok(BatchArgs {
-            command: f.one_of("command", &["all"], None)?,
             root: f.str("root", Some("."))?,
             base: f.str_or_null("base")?,
         })
@@ -125,6 +124,7 @@ fn json_escape(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", u32::from(c))),
             c => out.push(c),
         }
     }
@@ -257,6 +257,8 @@ const LEDGERS: &[(&str, Entry, &str, u32)] = &[
 fn ledger_shard(shard: usize, total: usize) -> Vec<usize> {
     let mut order: Vec<usize> = (0..LEDGERS.len()).collect();
     order.sort_by(|&a, &b| LEDGERS[b].3.cmp(&LEDGERS[a].3).then_with(|| a.cmp(&b)));
+    // Extra shards cannot receive work. Never allocate by an untrusted shard count.
+    let total = total.min(LEDGERS.len());
     let mut loads = vec![0u64; total];
     let mut picked = Vec::new();
     for idx in order {
@@ -309,7 +311,9 @@ fn collect_bstd_dirs(root: &Path) -> Vec<String> {
 
     while let Some((dir, rel, depth)) = stack.pop() {
         let manifest = dir.join("Cargo.toml");
-        if manifest.is_file() {
+        let exists = manifest.try_exists()
+            .unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &format!("{}: {e}", manifest.display())));
+        if exists {
             let text = std::fs::read_to_string(&manifest)
                 .unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &format!("{}: {e}", manifest.display())));
             let doc = blaze_script::toml::parse(&text)
@@ -321,17 +325,50 @@ fn collect_bstd_dirs(root: &Path) -> Vec<String> {
                 .and_then(blaze_script::toml::Value::as_str)
             {
                 pkg_dir.insert(pkg_name.to_owned(), rel.clone());
+                // toolchain_cut resolves blaze-std with default features, including
+                // optional dependencies activated through named feature groups.
+                let mut enabled = BTreeSet::new();
+                if pkg_name == "blaze-std" {
+                    if let Some(features) = doc.get("features").and_then(blaze_script::toml::Value::as_map) {
+                        // A dependency and a feature can share a name. Activating
+                        // dep:x must not suppress traversal of a later feature x.
+                        let mut visited = BTreeSet::new();
+                        let mut pending = vec!["default"];
+                        while let Some(feature) = pending.pop() {
+                            if !visited.insert(feature) {
+                                continue;
+                            }
+                            if let Some(items) = features.get(feature).and_then(blaze_script::toml::Value::as_list) {
+                                for item in items {
+                                    let name = item.as_str().unwrap_or_else(|| blaze_script::fail("toolchain_pin", "invalid blaze-std feature"));
+                                    if let Some(dep) = name.strip_prefix("dep:") {
+                                        enabled.insert(dep);
+                                    } else if let Some((dep, _)) = name.split_once('/') {
+                                        if !dep.ends_with('?') {
+                                            enabled.insert(dep);
+                                        }
+                                    } else {
+                                        pending.push(name);
+                                    }
+                                }
+                            } else if feature != "default" {
+                                // An implicit feature enables its optional dependency.
+                                enabled.insert(feature);
+                            }
+                        }
+                    }
+                }
                 let entry = deps.entry(pkg_name.to_owned()).or_default();
                 let mut push_deps = |table: &blaze_script::toml::Table| {
                     for (k, v) in table.iter() {
                         if let Some(m) = v.as_map() {
-                            if m.get("optional").and_then(blaze_script::toml::Value::as_bool) == Some(true) {
+                            if m.get("optional").and_then(blaze_script::toml::Value::as_bool) == Some(true) && !enabled.contains(k) {
                                 continue;
                             }
-                            let dep_name = m.get("package").and_then(blaze_script::toml::Value::as_str).unwrap_or(k.as_str());
+                            let dep_name = m.get("package").and_then(blaze_script::toml::Value::as_str).unwrap_or(k);
                             entry.push(dep_name.to_owned());
                         } else {
-                            entry.push(k.as_str().to_owned());
+                            entry.push(k.to_owned());
                         }
                     }
                 };
@@ -355,14 +392,16 @@ fn collect_bstd_dirs(root: &Path) -> Vec<String> {
         if depth >= 3 {
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for ent in entries.flatten() {
-            let Ok(ft) = ent.file_type() else { continue };
+        let entries = std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &format!("{}: {e}", dir.display())));
+        for entry in entries {
+            let ent = entry.unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &format!("{}: {e}", dir.display())));
+            let ft = ent.file_type().unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &format!("{}: {e}", ent.path().display())));
             if !ft.is_dir() {
                 continue;
             }
             let name = ent.file_name();
-            let Some(name_str) = name.to_str() else { continue };
+            let name_str = name.to_str().unwrap_or_else(|| blaze_script::fail("toolchain_pin", &format!("non-UTF-8 directory {:?}", ent.path())));
             if name_str.starts_with('.') || matches!(name_str, "target" | "tests" | "benches" | "examples" | "vendor") {
                 continue;
             }
@@ -404,24 +443,24 @@ fn is_toolchain_input(path: &str, bstd_dirs: &[String]) -> bool {
     bstd_dirs.iter().any(|dir| path.strip_prefix(dir.as_str()).is_some_and(|rest| rest.starts_with('/')))
 }
 
-fn pin_refresh_range(root: &Path) -> Option<String> {
+fn pin_refresh_range(root: &Path) -> String {
     let log = blaze_script::run(
         &["git", "log", "-n", "1", "--format=%H", "--", "crates/blaze-toolchain/PINNED"],
         root,
     )
     .unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &e));
     if log.status != 0 {
-        return None;
+        blaze_script::fail("toolchain_pin", &format!("git log for PINNED failed: {}", log.err().trim()));
     }
     let pin_commit = log.out().trim().to_owned();
     if pin_commit.is_empty() {
-        return None;
+        blaze_script::fail("toolchain_pin", "no commit found for crates/blaze-toolchain/PINNED");
     }
-    Some(format!("{pin_commit}..HEAD"))
+    format!("{pin_commit}..HEAD")
 }
 
 fn diff_changed_paths(root: &Path, range: &str) -> Vec<String> {
-    let diff = blaze_script::run(&["git", "diff", "--name-only", range], root)
+    let diff = blaze_script::run(&["git", "diff", "--name-only", "-z", "--no-renames", range, "--"], root)
         .unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &e));
     if diff.status != 0 {
         blaze_script::fail(
@@ -429,7 +468,9 @@ fn diff_changed_paths(root: &Path, range: &str) -> Vec<String> {
             &format!("git diff --name-only {range} failed: {}", diff.err().trim()),
         );
     }
-    diff.out().lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_owned).collect()
+    let paths = String::from_utf8(diff.stdout)
+        .unwrap_or_else(|e| blaze_script::fail("toolchain_pin", &format!("non-UTF-8 path in {range}: {e}")));
+    paths.split_terminator('\0').map(str::to_owned).collect()
 }
 
 fn check_toolchain_pin(root_str: &str, base: Option<&str>) {
@@ -443,20 +484,15 @@ fn check_toolchain_pin(root_str: &str, base: Option<&str>) {
     }
 
     let mut range = match base {
+        Some(b) if b.trim().is_empty() || b.starts_with('-') => blaze_script::fail("toolchain_pin", &format!("invalid base {b:?}")),
         Some(b) => format!("{b}..HEAD"),
-        None => match pin_refresh_range(root) {
-            Some(r) => r,
-            None => return,
-        },
+        None => pin_refresh_range(root),
     };
 
     let mut changed = diff_changed_paths(root, &range);
     if base.is_some() && changed.iter().any(|p| p == "crates/blaze-toolchain/PINNED") {
         // A refresh covers changes through its commit. Check for input changes after it.
-        let Some(after_pin) = pin_refresh_range(root) else {
-            return;
-        };
-        range = after_pin;
+        range = pin_refresh_range(root);
         changed = diff_changed_paths(root, &range);
     }
     let bstd_dirs = collect_bstd_dirs(root);
@@ -481,7 +517,6 @@ fn check_toolchain_pin(root_str: &str, base: Option<&str>) {
 
 fn run_structure(args: &[String]) {
     let it = parse_batch("structure", args);
-    let _ = &it.command;
     let start = Instant::now();
     let t0 = Instant::now();
     check_toolchain_pin(&it.root, it.base.as_deref());
@@ -501,7 +536,6 @@ fn run_structure(args: &[String]) {
 
 fn run_ratchets(args: &[String]) {
     let it = parse_batch("ratchets", args);
-    let _ = &it.command;
     let start = Instant::now();
     let steps: &[(&str, Entry, String)] = &[
         ("allocs", allocs::run_cli, json_cmd("check", &it.root, it.base.as_deref())),
@@ -539,7 +573,9 @@ fn supported_list() -> String {
 }
 
 fn main() {
-    let all: Vec<String> = std::env::args().collect();
+    let all: Vec<String> = std::env::args_os()
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail("blaze_scripts", &format!("non-UTF-8 argument {bad:?}"))))
+        .collect();
     let invoked = all.first().map(|s| argv0_name(s)).unwrap_or("");
     if let Some(entry) = lookup(invoked) {
         entry(&all[1..]);

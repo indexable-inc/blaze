@@ -78,10 +78,11 @@ use std::{
 use blaze_script::{
     fail, git,
     input::{self, Fields, Input, InputError},
-    read_text,
-    toml,
-    universal_newlines,
+    toml, universal_newlines,
 };
+
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
 
 /// The manifests' shape: every dependency through the root's `[workspace.dependencies]`.
 #[path = "thirdparty/manifests.rs"]
@@ -289,9 +290,10 @@ impl Tree for Disk {
         let mut out = Vec::new();
         for entry in std::fs::read_dir(&path).map_err(unreadable)? {
             let entry = entry.map_err(unreadable)?;
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-            if is_dir && entry.path().join("Cargo.toml").is_file() {
-                let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().map_err(unreadable)?.is_dir() && entry.path().join("Cargo.toml").try_exists().map_err(unreadable)? {
+                let name = entry.file_name().into_string().map_err(|name| DepsError::Unreadable {
+                    path: dir.to_owned(), why: format!("non-UTF-8 directory {name:?}"),
+                })?;
                 out.push(if dir.is_empty() { name } else { format!("{dir}/{name}") });
             }
         }
@@ -309,8 +311,10 @@ impl Tree for Disk {
         let mut out = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|e| DepsError::Unreadable { path: dir.to_owned(), why: e.to_string() })?;
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                out.push(entry.file_name().to_string_lossy().into_owned());
+            if entry.file_type().map_err(|e| DepsError::Unreadable { path: dir.to_owned(), why: e.to_string() })?.is_dir() {
+                out.push(entry.file_name().into_string().map_err(|name| DepsError::Unreadable {
+                    path: dir.to_owned(), why: format!("non-UTF-8 directory {name:?}"),
+                })?);
             }
         }
         out.sort();
@@ -328,10 +332,9 @@ struct AtBase {
 
 impl AtBase {
     fn new(root: &Path, base: &str) -> Result<AtBase, BaseError> {
-        let dir = root.to_string_lossy().into_owned();
-        let listed = git(root, &["-C", dir.as_str(), "ls-tree", "-r", "--name-only", base])
+        let listed = git(root, &["ls-tree", "-rz", "--name-only", base])
             .map_err(|why| BaseError::Git { base: base.to_owned(), what: "list its tree", why })?;
-        Ok(AtBase { root: root.to_path_buf(), base: base.to_owned(), files: listed.lines().map(str::to_owned).collect() })
+        Ok(AtBase { root: root.to_path_buf(), base: base.to_owned(), files: listed.split_terminator('\0').map(str::to_owned).collect() })
     }
 }
 
@@ -340,9 +343,8 @@ impl Tree for AtBase {
         if !self.files.contains(path) {
             return Ok(None);
         }
-        let dir = self.root.to_string_lossy().into_owned();
         let spec = format!("{}:{path}", self.base);
-        let text = git(&self.root, &["-C", dir.as_str(), "show", spec.as_str()])
+        let text = git(&self.root, &["show", spec.as_str()])
             .map_err(|why| DepsError::Base(BaseError::Git { base: self.base.clone(), what: "show a manifest or the lock", why }))?;
         Ok(Some(universal_newlines(text)))
     }
@@ -798,6 +800,8 @@ fn read_lock(tree: &dyn Tree) -> Result<Vec<Locked>, DepsError> {
             let deps = get_strs(package, "dependencies", LOCK)?.map_or_else(Vec::new, |(_, them)| them);
             out.push(Locked { name, version, source, deps });
         }
+        // Keep versions together so each edge looks only at its package's candidates.
+        out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
     })
 }
@@ -811,13 +815,15 @@ fn lock_index(lock: &[Locked], text: &str, of: &str) -> Result<usize, DepsError>
         None if rest.is_empty() => (None, None),
         None => (Some(rest), None),
     };
-    let found: Vec<usize> = lock
+    let start = lock.partition_point(|it| it.name.as_str() < name);
+    let found: Vec<usize> = lock[start..]
         .iter()
+        .take_while(|it| it.name == name)
         .enumerate()
         .filter(|(_, it)| {
-            it.name == name && version.is_none_or(|v| it.version == v) && source.is_none_or(|s| it.source.as_deref() == Some(s))
+            version.is_none_or(|v| it.version == v) && source.is_none_or(|s| it.source.as_deref() == Some(s))
         })
-        .map(|(at, _)| at)
+        .map(|(at, _)| start + at)
         .collect();
     match found.as_slice() {
         [one] => Ok(*one),
@@ -891,10 +897,16 @@ enum Node {
 struct Graph<'w> {
     manifests: &'w BTreeMap<String, Manifest>,
     lock: &'w [Locked],
+    by_dir: BTreeMap<&'w str, &'w Manifest>,
     reached: BTreeMap<Node, BTreeSet<Pkg>>,
 }
 
 impl<'w> Graph<'w> {
+    fn new(manifests: &'w BTreeMap<String, Manifest>, lock: &'w [Locked]) -> Self {
+        let by_dir = manifests.values().map(|m| (m.dir.as_str(), m)).collect();
+        Self { manifests, lock, by_dir, reached: BTreeMap::new() }
+    }
+
     fn pkg(&self, at: usize) -> Pkg {
         Pkg { name: self.lock[at].name.clone(), version: self.lock[at].version.clone() }
     }
@@ -914,7 +926,8 @@ impl<'w> Graph<'w> {
 
     /// The lock's entry of a package with a manifest in the repository.
     fn path_entry(&self, name: &str) -> Option<usize> {
-        self.lock.iter().position(|it| it.name == name && it.source.is_none())
+        let start = self.lock.partition_point(|it| it.name.as_str() < name);
+        self.lock[start..].iter().take_while(|it| it.name == name).position(|it| it.source.is_none()).map(|at| start + at)
     }
 
     /// What the dependency `dep` of the crate `m` is; `None` for an optional one the lock does
@@ -922,7 +935,7 @@ impl<'w> Graph<'w> {
     fn node_of_dep(&self, m: &Manifest, dep: &Dep) -> Result<Option<Node>, DepsError> {
         let not_locked = || DepsError::NotInLock { krate: m.name.clone(), package: dep.package.clone(), at: dep.at.clone() };
         if let Some(dir) = &dep.path {
-            let Some(target) = self.manifests.values().find(|it| &it.dir == dir) else {
+            let Some(target) = self.by_dir.get(dir.as_str()) else {
                 return Err(DepsError::UnknownPath { name: dep.package.clone() });
             };
             if target.ours {
@@ -944,10 +957,10 @@ impl<'w> Graph<'w> {
                 found.push(at);
             }
         }
-        if found.len() > 1
-            && let Some(req) = &dep.version
-        {
-            found.retain(|at| may_be(req, &self.lock[*at].version) != Some(false));
+        if found.len() > 1 {
+            if let Some(req) = &dep.version {
+                found.retain(|at| may_be(req, &self.lock[*at].version) != Some(false));
+            }
         }
         match found.as_slice() {
             [] if dep.optional => Ok(None),
@@ -999,7 +1012,7 @@ impl<'w> Graph<'w> {
 fn census(tree: &dyn Tree) -> Result<Census, DepsError> {
     let manifests = workspace(tree)?;
     let lock = read_lock(tree)?;
-    let mut graph = Graph { manifests: &manifests, lock: &lock, reached: BTreeMap::new() };
+    let mut graph = Graph::new(&manifests, &lock);
     let mut out = Census::new();
     for m in manifests.values().filter(|it| it.ours) {
         let mut counted = Counted::default();
@@ -1065,7 +1078,7 @@ fn reached(tree: &dyn Tree) -> Result<BTreeMap<String, Reached>, DepsError> {
 fn reached_from(tree: &dyn Tree, roots: &[&str]) -> Result<BTreeMap<String, Reached>, DepsError> {
     let manifests = workspace(tree)?;
     let lock = read_lock(tree)?;
-    let graph = Graph { manifests: &manifests, lock: &lock, reached: BTreeMap::new() };
+    let graph = Graph::new(&manifests, &lock);
     let mut out: BTreeMap<String, Reached> = BTreeMap::new();
     let mut todo: Vec<String> = roots.iter().map(|it| (*it).to_owned()).collect();
     // Bounded: a crate is expanded once (by its directory), and only an expanded crate pushes.
@@ -1262,18 +1275,13 @@ fn parse_rows(text: &str) -> Result<BTreeMap<String, Row>, ListError> {
 
 /// The base's rows: none when it has no list, before the ratchet began.
 fn rows_at_base(root: &Path, base: &str) -> Result<Option<BTreeMap<String, Row>>, BaseError> {
-    let root_arg = root.to_string_lossy();
-    let dir = root_arg.as_ref();
-    let commit = format!("{base}^{{commit}}");
-    git(root, &["-C", dir, "rev-parse", "--verify", "--quiet", commit.as_str()])
-        .map_err(|why| BaseError::NoCommit { base: base.to_owned(), why })?;
     let failed = |what: &'static str| move |why: String| BaseError::Git { base: base.to_owned(), what, why };
-    let listed = git(root, &["-C", dir, "ls-tree", "--name-only", base, "--", LIST]).map_err(failed("list its tree"))?;
+    let listed = git(root, &["ls-tree", "--name-only", base, "--", LIST]).map_err(failed("list its tree"))?;
     if listed.trim().is_empty() {
         return Ok(None);
     }
     let spec = format!("{base}:{LIST}");
-    let text = git(root, &["-C", dir, "show", spec.as_str()]).map_err(failed("show the list"))?;
+    let text = git(root, &["show", spec.as_str()]).map_err(failed("show the list"))?;
     parse_rows(&text).map(Some).map_err(|error| BaseError::List { base: base.to_owned(), error })
 }
 
@@ -1342,7 +1350,7 @@ fn problems(now: &Census, rows: &BTreeMap<String, Row>, base_rows: Option<&BTree
                 // `dev` counts the packages only tests name. A package a deleted crate named in its
                 // normal dependencies and a test still names moves from `direct` to `dev`: nothing
                 // was added, so `dev` may rise by what `direct` fell.
-                let moved = col == Column::Dev && now + n[Column::Direct.index()] <= then + was[Column::Direct.index()];
+                let moved = col == Column::Dev && now.saturating_sub(then) <= was[Column::Direct.index()].saturating_sub(n[Column::Direct.index()]);
                 if now > then && !moved {
                     out.push(format!("{LIST}: the row `{name}`'s `{}` is {now} and was {then} at the base: the list only shrinks ({RULE})", col.name()));
                 }
@@ -1365,8 +1373,7 @@ fn summary(census: &Census) -> String {
 
 fn main_with(it: &Args) {
     // `Path(root).resolve()`.
-    let root: PathBuf =
-        std::fs::canonicalize(&it.root).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&it.root));
+    let root = std::fs::canonicalize(&it.root).unwrap_or_else(|e| fail(SCRIPT, &format!("resolving {}: {e}", it.root)));
     if let Some(what) = it.command.strip_prefix("reach-") {
         if let Err(why) = reach::run(&Disk { root: root.clone() }, &root, what, it.metadata.as_deref()) {
             eprintln!("{why}");
@@ -1402,23 +1409,31 @@ fn main_with(it: &Args) {
     let reached_now = reached(&Disk { root: root.clone() }).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
     let reached_text = render_reached(&reached_now);
     if it.command == "write" {
-        if let Err(e) = std::fs::write(root.join(LIST), &text) {
+        if let Err(e) = atomic::write(&root.join(LIST), text.as_bytes()) {
             fail(SCRIPT, &format!("{LIST} is not written: {e}"));
         }
-        if let Err(e) = std::fs::write(root.join(REACHED_LIST), &reached_text) {
+        if let Err(e) = atomic::write(&root.join(REACHED_LIST), reached_text.as_bytes()) {
             fail(SCRIPT, &format!("{REACHED_LIST} is not written: {e}"));
         }
         println!("{SCRIPT}: wrote {LIST}: {}; wrote {REACHED_LIST}: {} crates reached", summary(&now), reached_now.len());
         return;
     }
-    if read_text(&root.join(REACHED_LIST)).as_deref() != Some(reached_text.as_str()) {
+    let disk = Disk { root: root.clone() };
+    if disk.read(REACHED_LIST).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())).as_deref() != Some(reached_text.as_str()) {
         fail(SCRIPT, &format!("{REACHED_LIST} is not as command `write` writes it from the manifests (the crates the binaries reach): run it"));
     }
-    let Some(listed) = read_text(&root.join(LIST)) else {
+    let Some(listed) = disk.read(LIST).unwrap_or_else(|e| fail(SCRIPT, &e.to_string())) else {
         fail(SCRIPT, &format!("{LIST} could not be read: every crate is held to its row there (command `write` makes it)"))
     };
     let rows = parse_rows(&listed).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
-    let base_rows = match &it.base {
+    // Pin the same commit for both the list and the explanatory census.
+    let resolved = it.base.as_deref().map(|base| {
+        let commit = format!("{base}^{{commit}}");
+        git(&root, &["rev-parse", "--verify", "--quiet", "--end-of-options", commit.as_str()])
+            .unwrap_or_else(|why| fail(SCRIPT, &BaseError::NoCommit { base: base.to_owned(), why }.to_string()))
+    });
+    let base_commit = resolved.as_deref().map(str::trim);
+    let base_rows = match base_commit {
         Some(base) => {
             let rows = rows_at_base(&root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
             if rows.is_none() {
@@ -1428,7 +1443,7 @@ fn main_with(it: &Args) {
         }
         None => None,
     };
-    let then = match &it.base {
+    let then = match base_commit {
         Some(base) if over(&now, &rows) => {
             let tree = AtBase::new(&root, base).unwrap_or_else(|e| fail(SCRIPT, &e.to_string()));
             let then = census(&tree).unwrap_or_else(|e| {
@@ -1436,7 +1451,7 @@ fn main_with(it: &Args) {
             });
             Some(then)
         }
-        _ => None,
+        Some(_) | None => None,
     };
     let mut wrong = problems(&now, &rows, base_rows.as_ref(), then.as_ref());
     if wrong.is_empty() && listed != text {
@@ -1916,9 +1931,10 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}")))).collect();
     run_cli(&args);
 }
 

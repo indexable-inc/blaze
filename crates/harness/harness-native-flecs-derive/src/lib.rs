@@ -42,6 +42,16 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
     let p = quote!(::harness_native_flecs::__private);
     let recipe = match &di.data {
         Data::Struct(s) => {
+            // Opaque field readers form references, so every field must have
+            // its natural alignment even when nested inside another recipe.
+            for attr in di.attrs.iter().filter(|attr| attr.path().is_ident("repr")) {
+                let repr = attr.parse_args_with(
+                    syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+                )?;
+                if repr.iter().any(|item| item.path().is_ident("packed")) {
+                    return Err(syn::Error::new_spanned(attr, "reflected fields require natural alignment"));
+                }
+            }
             let fields: Vec<T2> = match &s.fields {
                 Fields::Named(f) => f
                     .named
@@ -118,7 +128,7 @@ fn layout(di: &DeriveInput) -> syn::Result<T2> {
                         described.push(quote!(#p::Variant { name: #n, data: Some(<#ty as #p::Layout>::RECIPE) }));
                         arms.push(quote!(#name::#vi { #field } => (#i, ::core::ptr::from_ref(#field).cast())));
                     }
-                    _ => {
+                    Fields::Named(_) | Fields::Unnamed(_) => {
                         return Err(syn::Error::new_spanned(
                             v,
                             "a variant of a harness-native-flecs enum holds at most one value: put several in a struct, so flecs can name them",

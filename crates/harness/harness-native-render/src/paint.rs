@@ -239,7 +239,6 @@ pub fn panel_from(
 }
 
 /// A layout's first `limit` glyphs at `(ox, oy)` in `ink`, snapped to the device pixel grid with den's subpixel steps.
-#[allow(clippy::too_many_arguments)]
 pub fn emit_layout(
     d: &mut Draw,
     fonts: &Fonts,
@@ -262,7 +261,6 @@ pub fn emit_layout(
 /// one still moving is drawn where it is. `grow` grows the glyphs of a UTF-16 range (a copied selection, under its pulse)
 /// as their plate grows. Where the pen stands after the last one drawn (x, its line's top and height), in points, if any
 /// was.
-#[allow(clippy::too_many_arguments)]
 pub fn emit_glyphs(
     d: &mut Draw,
     fonts: &Fonts,
@@ -300,7 +298,7 @@ pub fn emit_glyphs(
             let rect = [(ix + e.left as f32) / sc, (base_px - e.top as f32) / sc, e.w as f32 / sc, e.h as f32 / sc];
             let rect = match grow {
                 Some((lo, hi, gr)) if (lo..hi).contains(&g.idx) => gr.rect(rect),
-                _ => rect,
+                Some(_) | None => rect,
             };
             d.glyph(GlyphInst {
                 rect,
@@ -569,7 +567,6 @@ impl Painter {
     /// Draw node `e` as the draw pass painted it (`p`, at `laid`, with `held` its pressed state): a plate, words, a vector
     /// mark or a pixel-art picture, then the transition's scale and the clip it sits in. Err names the node and what this
     /// painter cannot draw of it.
-    #[allow(clippy::too_many_arguments)]
     pub fn node(
         &mut self,
         d: &mut Draw,
@@ -715,12 +712,12 @@ impl Painter {
                 let shown_md = match (md, shown_md) {
                     (Some(_), Some(m)) => Some(m),
                     (Some(_), None) => Some(crate::markdown::inline(text.s.as_str(), &self.forms, &mut self.formulas)),
-                    _ => None,
+                    (None, _) => None,
                 };
                 let link_ink = md.map(|m| if dark { m.link_dark } else { m.link_light }).filter(|c| c.a > 0.0).map(rgba);
                 let links: Vec<(usize, usize)> = match (&shown_md, link_ink) {
                     (Some(m), Some(_)) => m.links.iter().map(|l| (l.0, l.1)).collect(),
-                    _ => Vec::new(),
+                    (None, _) | (Some(_), None) => Vec::new(),
                 };
                 // Inline code's glyphs in the code ink, bold's in the strong ink (each the text's own when unset).
                 let pick = |dark_c: Rgba, light_c: Rgba| {
@@ -742,7 +739,8 @@ impl Painter {
                             .filter_map(|r| match r.face {
                                 Face::InlineCode => inline_code_ink.map(|c| (r.start, r.end, c)),
                                 Face::Bold | Face::BoldItalic => strong_ink.map(|c| (r.start, r.end, c)),
-                                _ => None,
+                                Face::Medium | Face::Tabular | Face::Italic | Face::Code | Face::CodeWeight(_)
+                                | Face::CodeItalic | Face::InlineRef | Face::Heading(_) | Face::Named(_) => None,
                             })
                             .chain(m.tags.iter().filter_map(|t| t.meta.zip(meta_ink).map(|((a, b), c)| (a, b, c))))
                             .collect()
@@ -1242,7 +1240,6 @@ impl Painter {
     /// `Fill` (none when that is clear) and stroked in its `Stroke`, then its `VectorText` at its point. Strokes and fills
     /// are cut to device-pixel accuracy; a transition's scale is folded into the mapping (the caller scales only panels,
     /// glyphs and images).
-    #[allow(clippy::too_many_arguments)]
     fn vector(
         &mut self,
         d: &mut Draw,
@@ -1327,7 +1324,6 @@ impl Painter {
     /// A picture, drawn as pixel art: one texture whose texels are fetched, never filtered, so each is a crisp block with no
     /// seam between neighbours at any size, offset or scale. A `Picture` is a PNG (`Pixelated`; with `Frames`, a sheet of
     /// frames stacked downwards, played from the `Clock` and looped); a `BlazeMark` is drawn live.
-    #[allow(clippy::too_many_arguments)]
     /// The photo at absolute path `handle` (a PNG or JPEG) as a sheet, cut to the shape `milli` (width over height, in
     /// thousandths) about its middle, decoded once per path and shape.
     fn photo(&mut self, handle: &str, milli: u32) -> Result<Rc<Sheet>, String> {
@@ -1411,7 +1407,7 @@ impl Painter {
         }
         let frames = e.try_cloned::<&Frames>().unwrap_or(Frames { count: 1, fps: 0.0 });
         let sheet = self
-            .sheet(pic.handle.as_str(), frames.count.max(1))
+            .sheet(pic.handle.as_str(), frames.count)
             .map_err(|err| format!("{path}: {err}"))?;
         let frame = ((time * frames.fps).floor().max(0.0) as usize) % sheet.frames.len();
         let img =
@@ -1422,7 +1418,6 @@ impl Painter {
 
     /// A `BlazeMark` at frame time `time`: its cells as big as the node's width allows on whole device pixels, centred, with
     /// room above it up to the top of the view for the letters to fall through, shaken as they land.
-    #[allow(clippy::too_many_arguments)]
     fn blaze(
         &mut self,
         d: &mut Draw,
@@ -1470,7 +1465,11 @@ impl Painter {
 
     /// A picture by handle, a PNG under `media` of `count` frames stacked downwards, decoded and cut up once.
     fn sheet(&mut self, handle: &str, count: u32) -> Result<Rc<Sheet>, String> {
-        if let Some(s) = self.sheets.get(handle) {
+        if count == 0 || count > 65_536 {
+            return Err(format!("Picture {handle:?}: expected 1 to 65536 frames, got {count}"));
+        }
+        let key = format!("sheet:{count}:{handle}");
+        if let Some(s) = self.sheets.get(&key) {
             return Ok(s.clone());
         }
         let Some(media) = &self.media else {
@@ -1485,6 +1484,12 @@ impl Painter {
         );
         let mut reader =
             dec.read_info().map_err(|e| format!("Picture {handle:?}: {}: {e}", path.display()))?;
+        // PNG decoder limits exclude the caller's output and expanded RGBA sheets.
+        let header = reader.info();
+        let pixels = u64::from(header.width) * u64::from(header.height);
+        if pixels > 16 * 1024 * 1024 {
+            return Err(format!("Picture {handle:?}: {pixels} pixels in {count} frames exceeds the sheet budget"));
+        }
         let mut buf = vec![0; reader.output_buffer_size()];
         let info = reader
             .next_frame(&mut buf)
@@ -1509,10 +1514,10 @@ impl Painter {
             ));
         }
         let h = info.height / count;
-        let per = (info.width * h * 4) as usize;
+        let per = rgba.len() / count as usize;
         let frames = rgba.chunks_exact(per).map(Rc::from).collect();
         let sheet = Rc::new(Sheet { w: info.width, h, frames, peak: None });
-        self.sheets.insert(handle.to_owned(), sheet.clone());
+        self.sheets.insert(key, sheet.clone());
         Ok(sheet)
     }
 }
@@ -1530,7 +1535,6 @@ fn math_look(w: WorldRef<'_>) -> MathLook {
 /// `ink` (a `\color` it chose wins) at `alpha`: its glyphs from the bundled KaTeX fonts through the atlas, on the quarter-
 /// pixel grid text is placed on; its rules as plates, at least a device pixel thick and on the pixel grid while thin; its
 /// outlines (radicals, tall brackets, stretchy arrows) rasterised into the atlas, strokes `stroke` ems wide.
-#[allow(clippy::too_many_arguments)]
 fn emit_math(
     d: &mut Draw,
     fonts: &mut Fonts,
@@ -1646,7 +1650,6 @@ pub fn spans_of(lay: &Layout, lo: usize, hi: usize) -> Vec<[f32; 4]> {
 /// A `TextEdit`'s marked text's underline and caret over its words' layout (its selection is drawn under the words). The
 /// caret is den's (caret.rs, `ui.caret`'s look): a bar centred on the caret's place, swept when it jumps, its blink the
 /// shader's from when it last moved (`TextEdit::since`), node `node`'s glide kept in `carets`.
-#[allow(clippy::too_many_arguments)]
 fn emit_edit(
     d: &mut Draw, carets: &mut crate::caret::Carets, (node, look): (u64, &harness_native_ui_look_api::CaretLook), lay: &Layout,
     t: &TextEdit, laid: Laid, style: &TextStyle, dark: bool, sc: f32, alpha: f32, time: f32,

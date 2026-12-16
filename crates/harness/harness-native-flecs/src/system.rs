@@ -3,8 +3,10 @@ use crate::engine::{FilterTerm, ObserverEntry, ResolvedId, SystemEntry, WorldCor
 use crate::query::{DeferScope, Filters, QueryTuple, filter_methods};
 use crate::{EntityView, IntoId, WorldRef};
 use blaze_ecs::Entity as EcsEntity;
+use core::cell::RefCell;
 use core::marker::PhantomData;
 use core::ptr::NonNull;
+use std::rc::Rc;
 
 /// Row iterator passed to a system or observer `each_iter` closure.
 pub struct TableIter<'a, 'i> {
@@ -147,11 +149,11 @@ impl<'a, Q: QueryTuple + 'static> SystemBuilder<'a, Q> {
         let core_mut = unsafe { &mut *self.core.as_ptr() };
         let fetched = match Q::terms(core_mut) {
             Some(t) if !self.filters.missing => t,
-            _ => panic!("system {}: a component of its query is not registered", self.name),
+            Some(_) | None => panic!("system {}: a component of its query is not registered", self.name),
         };
         let filters = self.filters.terms;
         let sys_ent = core_mut.ensure_named_path(&self.name);
-        let runner = Box::new(move |ptr: NonNull<WorldCore>, dt: f32| {
+        let runner: Box<dyn FnMut(NonNull<WorldCore>, f32)> = Box::new(move |ptr, dt| {
             // SAFETY: single-threaded world access.
             let entities = unsafe { ptr.as_ref() }.query_entities(&fetched, &filters);
             if entities.is_empty() {
@@ -167,13 +169,12 @@ impl<'a, Q: QueryTuple + 'static> SystemBuilder<'a, Q> {
             };
             for (row, &e) in entities.iter().enumerate() {
                 // SAFETY: single-threaded world access.
-                let core_row = unsafe { &mut *ptr.as_ptr() };
-                if !core_row.is_alive(e) {
+                if !unsafe { ptr.as_ref() }.is_alive(e) {
                     continue;
                 }
                 let _defer = Q::BORROWS_STORAGE.then(|| DeferScope::enter(ptr));
                 // SAFETY: when `Q::BORROWS_STORAGE`, deferral prevents any table move while borrows live.
-                let val = unsafe { Q::fetch(core_row, e) };
+                let val = unsafe { Q::fetch(&mut *ptr.as_ptr(), e) };
                 if let Some(val) = val {
                     f(&view, row, val);
                 }
@@ -184,7 +185,7 @@ impl<'a, Q: QueryTuple + 'static> SystemBuilder<'a, Q> {
             entity: sys_ent,
             phase: self.phase,
             manual: self.manual,
-            runner,
+            runner: Rc::new(RefCell::new(runner)),
         });
         sys_ent.raw()
     }
@@ -262,7 +263,7 @@ impl<'a, Q: QueryTuple + 'static> ObserverBuilder<'a, Q> {
         let core_mut = unsafe { &mut *self.core.as_ptr() };
         let fetched = match Q::terms(core_mut) {
             Some(t) if !self.filters.missing => t,
-            _ => panic!("observer {}: a component of its query is not registered", self.name),
+            Some(_) | None => panic!("observer {}: a component of its query is not registered", self.name),
         };
         let filters = self.filters.terms;
         assert!(
@@ -287,61 +288,53 @@ impl<'a, Q: QueryTuple + 'static> ObserverBuilder<'a, Q> {
         let filters_yield = filters.clone();
         let first_event = events[0];
 
-        let runner = Box::new(move |ptr: NonNull<WorldCore>, entity: EcsEntity, ev: Event, pair_target: Option<EcsEntity>| {
-            // SAFETY: single-threaded world access.
-            let core_check = unsafe { ptr.as_ref() };
-            if !core_check.is_alive(entity) {
-                return;
-            }
-            if !fetched.iter().all(|&id| core_check.has_id(entity, id))
-                || !filters.iter().all(|&ft| core_check.matches_filter(entity, ft))
-            {
-                return;
-            }
-            let entities = [entity];
-            let view = TableIter {
-                core: ptr,
-                entities: &entities,
-                dt: 0.0,
-                event: ev.id(),
-                pair_target,
-                _world: PhantomData,
-            };
-            // SAFETY: single-threaded world access.
-            let core_row = unsafe { &mut *ptr.as_ptr() };
-            let _defer = Q::BORROWS_STORAGE.then(|| DeferScope::enter(ptr));
-            // SAFETY: deferral prevents structural table moves while borrows live.
-            let val = unsafe { Q::fetch(core_row, entity) };
-            if let Some(val) = val {
-                f(&view, 0, val);
-            }
-        });
+        let runner: Box<dyn FnMut(NonNull<WorldCore>, EcsEntity, Event, Option<EcsEntity>)> =
+            Box::new(move |ptr, entity, ev, pair_target| {
+                // SAFETY: single-threaded world access.
+                let core_check = unsafe { ptr.as_ref() };
+                if !core_check.is_alive(entity) {
+                    return;
+                }
+                if !fetched.iter().all(|&id| core_check.has_id(entity, id))
+                    || !filters.iter().all(|&ft| core_check.matches_filter(entity, ft))
+                {
+                    return;
+                }
+                let entities = [entity];
+                let view = TableIter {
+                    core: ptr,
+                    entities: &entities,
+                    dt: 0.0,
+                    event: ev.id(),
+                    pair_target,
+                    _world: PhantomData,
+                };
+                let _defer = Q::BORROWS_STORAGE.then(|| DeferScope::enter(ptr));
+                // SAFETY: deferral prevents structural table moves while borrows live.
+                let val = unsafe { Q::fetch(&mut *ptr.as_ptr(), entity) };
+                if let Some(val) = val {
+                    f(&view, 0, val);
+                }
+            });
 
         core_mut.observers.retain(|o| o.entity != obs_ent);
         core_mut.observers.push(ObserverEntry {
             entity: obs_ent,
             events,
             trigger_ids,
-            runner,
+            runner: Rc::new(RefCell::new(runner)),
         });
 
         if yield_existing {
-            let existing = unsafe { self.core.as_ref() }.query_entities(&fetched_yield, &filters_yield);
+            let existing = core_mut.query_entities(&fetched_yield, &filters_yield);
             for e in existing {
-                let mut r = {
-                    let cm = unsafe { &mut *self.core.as_ptr() };
-                    let Some(pos) = cm.observers.iter().position(|o| o.entity == obs_ent) else {
-                        break;
-                    };
-                    let ph: Box<dyn FnMut(NonNull<WorldCore>, EcsEntity, Event, Option<EcsEntity>)> =
-                        Box::new(|_, _, _, _| {});
-                    core::mem::replace(&mut cm.observers[pos].runner, ph)
+                // SAFETY: clone the callback handle before it can mutate the registry.
+                let world = unsafe { self.core.as_ref() };
+                let Some(observer) = world.observers.iter().find(|o| o.entity == obs_ent) else {
+                    break;
                 };
-                r(self.core, e, first_event, None);
-                let cm = unsafe { &mut *self.core.as_ptr() };
-                if let Some(pos) = cm.observers.iter().position(|o| o.entity == obs_ent) {
-                    cm.observers[pos].runner = r;
-                }
+                let runner = Rc::clone(&observer.runner);
+                runner.borrow_mut()(self.core, e, first_event, None);
             }
         }
 

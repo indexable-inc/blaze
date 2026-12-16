@@ -31,7 +31,6 @@ use objc2_metal::MTLTexture;
 
 use crate::cdp_ids::{Asker, CdpIds, ClientId, HostAsk, HostRequestError, Incoming, OutgoingError};
 use crate::disk::StdDisk;
-use crate::extensions::Lossy;
 use crate::ring::{Copy as Blit, Frames, Gpu, GpuError, Ring, SLOTS};
 use crate::slots::{After, LatchError};
 use crate::ui::Origin;
@@ -76,8 +75,8 @@ pub struct Config {
 /// What other threads (and CEF callbacks that must not act in place) ask of the UI thread.
 pub enum Cmd {
     /// A socket client said hello: its frames go to `tx`.
-    Connected { conn: u64, tx: Sender<Vec<u8, Al>> },
-    Kernel { conn: u64, msg: KernelUp<Al> },
+    Connected { conn: u64, tx: kernel::Replies },
+    Kernel { conn: u64, msg: KernelUp<Al>, done: Sender<()> },
     /// A socket client is gone.
     Dropped { conn: u64, why: Text },
     /// A page asked for a new window (window.open, target=_blank): open it as a view of its own.
@@ -159,7 +158,7 @@ pub enum HostError {
     NoBrowser { view: u64 },
     NoBrowserHost { view: u64 },
     UiView { conn: u64, act: &'static str, view: u64, url: Text },
-    EmptySize { w: u32, h: u32, url: Text },
+    InvalidSize { w: u32, h: u32, url: Text },
     /// A UI view's url has no origin it can be held to (ui.rs's words; its error borrows the url).
     UiUrl { shown: Text },
     Quitting { why: Text, url: Text },
@@ -176,7 +175,7 @@ pub enum HostError {
     CdpNone { conn: u64, view: u64 },
     NotAttached { conn: u64, view: u64 },
     Outgoing(OutgoingError),
-    EmptyResize { view: u64, w: u32, h: u32, scale: f32 },
+    InvalidResize { view: u64, w: u32, h: u32, scale: f32 },
     Latch { view: u64, error: LatchError },
     NotUi { view: u64, url: Text },
     PostNotJson { view: u64, url: Text, error: blaze_json::Error },
@@ -200,7 +199,7 @@ impl Show for HostError {
                 .str(" (")
                 .str(url)
                 .str("): it is a UI view, the app's own page"),
-            Self::EmptySize { w, h, url } => out.str("a view ").int(*w).str("x").int(*h).str(" points at ").str(url).str(" is empty"),
+            Self::InvalidSize { w, h, url } => out.str("a view ").int(*w).str("x").int(*h).str(" points at ").str(url).str(" is outside the texture size range"),
             Self::UiUrl { shown } => out.str(shown),
             Self::Quitting { why, url } => out.str("the host is quitting (").str(why).str("): no view opens for ").str(url),
             Self::OpenNotRunning { url } => out.str("opening ").str(url).str(": the host is not running"),
@@ -216,8 +215,8 @@ impl Show for HostError {
             Self::CdpNone { conn, view } => out.str("connection ").int(*conn).str(" sent a CDP message to view ").int(*view).str(", which does not exist"),
             Self::NotAttached { conn, view } => out.str("connection ").int(*conn).str(" is not attached to view ").int(*view).str(" (send attach first)"),
             Self::Outgoing(e) => out.show(e),
-            Self::EmptyResize { view, w, h, scale } => {
-                out.str("the app resized view ").int(*view).str(" to ").int(*w).str("x").int(*h).str(" points at scale ").float(*scale).str(": empty")
+            Self::InvalidResize { view, w, h, scale } => {
+                out.str("the app resized view ").int(*view).str(" to ").int(*w).str("x").int(*h).str(" points at scale ").float(*scale).str(": invalid texture size")
             }
             Self::Latch { view, error } => out.str("view ").int(*view).str(": ").show(error),
             Self::NotUi { view, url } => out.str("the app posted to view ").int(*view).str(" (").str(url).str("), which is not a UI view"),
@@ -318,7 +317,7 @@ impl Show for StartError {
 // ---------------------------------------------------------------- the state
 
 struct Conn {
-    tx: Sender<Vec<u8, Al>>,
+    tx: kernel::Replies,
 }
 
 /// Who waits for a view's `Opened`.
@@ -381,6 +380,8 @@ pub struct Host {
     pub searches: BTreeMap<(u64, u64), objc2::rc::Retained<objc2::runtime::AnyObject>, Al>,
     /// The manage window, if open (was manage.rs's `OPEN` thread-local).
     pub manage: Option<manage::Open>,
+    // Last to drop, after the views, Mach source and connections.
+    _socket: kernel::SocketGuard,
 }
 
 thread_local! {
@@ -407,7 +408,7 @@ pub fn answer(conn: u64, msg: &KernelDown<Al>) {
 }
 
 /// A DevTools error reply to the client's `id`, keys in sorted order (serde_json's bytes).
-fn cdp_error(id: ClientId, message: &str, alloc: Al) -> Text {
+pub(crate) fn cdp_error(id: ClientId, message: &str, alloc: Al) -> Text {
     blaze_text::text_in(alloc, |out| out.str(r#"{"error":{"code":-32000,"message":"#).json_str(message).str(r#"},"id":"#).show(&id).str("}"))
 }
 
@@ -416,7 +417,7 @@ fn client_id(message: &str, alloc: Al) -> Option<ClientId> {
     match blaze_json::read_in(message.as_bytes(), JSON, alloc).ok()?.get("id")? {
         Value::Int(n) => Some(ClientId::Int(*n)),
         Value::Float(f) => Some(ClientId::Float(*f)),
-        _ => None,
+        Value::Null | Value::Bool(_) | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => None,
     }
 }
 
@@ -457,16 +458,19 @@ impl Host {
     }
 
     pub(crate) fn to_conn(&self, conn: u64, msg: &KernelDown<Al>) {
+        self.send_kernel(conn, msg, None);
+    }
+
+    fn send_kernel(&self, conn: u64, msg: &KernelDown<Al>, id: Option<ClientId>) {
         if let Some(c) = self.conns.get(&conn) {
-            // A connection whose writer ended is dropping; its Dropped command follows.
-            let _ = c.tx.send(kernel::frame(msg, self.alloc));
+            c.tx.send(kernel::frame(msg, id, self.alloc));
         }
     }
 
     fn to_all(&self, msg: &KernelDown<Al>) {
-        let f = kernel::frame(msg, self.alloc);
+        let f = kernel::frame(msg, None, self.alloc);
         for c in self.conns.values() {
-            let _ = c.tx.send(f.clone_in(self.alloc));
+            c.tx.send(f.clone_in(self.alloc));
         }
     }
 
@@ -587,7 +591,7 @@ pub fn start(cfg: Config) {
 fn try_start(config: Config) -> Result<(), StartError> {
     let alloc = config.alloc;
     let gpu = Gpu::new().map_err(StartError::Gpu)?;
-    let listener = kernel::bind(&config.dir).map_err(StartError::Kernel)?;
+    let (listener, socket) = kernel::bind(&config.dir).map_err(StartError::Kernel)?;
     let (tx, rx) = channel();
     let poster = Poster::new(tx, alloc);
     let service = harness_proto::browser::service_name(blaze_own::HostPath::from_bytes(&config.home), alloc);
@@ -609,6 +613,7 @@ fn try_start(config: Config) -> Result<(), StartError> {
             locator: None,
             searches: BTreeMap::new_in(alloc),
             manage: None,
+            _socket: socket,
         });
     });
     kernel::serve(listener, poster.clone(), alloc).map_err(StartError::Kernel)?;
@@ -626,16 +631,7 @@ pub fn teardown() {
         let open = blaze_text::text_in(host.alloc, |out| host.pages.keys().fold(out, |out, v| out.str(" ").int(*v)));
         eprintln!("harness-browser: {} view(s) still open at teardown:{}", host.pages.len(), open.as_str());
     }
-    let mut sock = host.config.dir.clone_in(host.alloc);
-    sock.extend_from_slice(b"/");
-    sock.extend_from_slice(harness_proto::browser::SOCK.as_bytes());
-    // The views, the Mach source and the connections go first; the socket file after.
     drop(host);
-    if let Err(e) = std::fs::remove_file(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&sock))
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        eprintln!("harness-browser: removing {}: {e}", blaze_text::Shown(&Lossy(&sock)));
-    }
 }
 
 // ---------------------------------------------------------------- commands
@@ -647,7 +643,12 @@ fn handle(cmd: Cmd) {
                 h.conns.insert(conn, Conn { tx });
             });
         }
-        Cmd::Kernel { conn, msg } => kernel_msg(conn, msg),
+        Cmd::Kernel { conn, msg, done } => {
+            kernel_msg(conn, msg);
+            if done.send(()).is_err() {
+                eprintln!("harness-browser: connection {conn} stopped waiting for command dispatch");
+            }
+        }
         Cmd::Dropped { conn, why } => dropped(conn, why.as_str()),
         Cmd::OpenPopup { opener, url } => open_popup(opener, url),
         Cmd::AppGone => app_gone(),
@@ -680,6 +681,15 @@ fn no_params(alloc: Al) -> Value<Al> {
     Value::Map(Map::new_in(alloc))
 }
 
+/// CEF takes signed point dimensions and the offscreen Metal texture must fit in pixels.
+fn valid_size([w, h]: [u32; 2], scale: f32) -> bool {
+    let fits = |n: u32| {
+        let pixels = n as f64 * f64::from(scale);
+        n <= i32::MAX as u32 && (1.0..=16_384.0).contains(&pixels)
+    };
+    fits(w) && fits(h)
+}
+
 /// Open a view: the page goes in the table first (CEF asks for its rect while it creates the browser), then the
 /// browser, its DevTools observer, and the `Target.getTargetInfo` whose answer gives the waiter its `Opened`.
 ///
@@ -693,8 +703,8 @@ fn no_params(alloc: Al) -> Value<Al> {
 /// `http://` or `https://`. The waiter is not answered (the caller answers the error).
 pub fn open(spec: OpenSpec) -> Result<u64, HostError> {
     let Some(alloc) = alloc() else { return Err(HostError::OpenNotRunning { url: spec.url }) };
-    if spec.size[0] == 0 || spec.size[1] == 0 {
-        return Err(HostError::EmptySize { w: spec.size[0], h: spec.size[1], url: spec.url });
+    if !valid_size(spec.size, DEFAULT_SCALE) {
+        return Err(HostError::InvalidSize { w: spec.size[0], h: spec.size[1], url: spec.url });
     }
     let ui = if spec.ui {
         let origin = Origin::of(spec.url.as_str(), alloc).map_err(|e| HostError::UiUrl { shown: blaze_text::text_in(alloc, |out| out.show(&e)) })?;
@@ -875,10 +885,10 @@ fn kernel_msg(conn: u64, msg: KernelUp<Al>) {
                 refuse(h, None, &e);
                 Some(())
             });
-            if let Some(None) = refused
-                && let Some(alloc) = alloc()
-            {
-                close(view, blaze_text::text_in(alloc, |out| out.str("connection ").int(conn).str(" closed it")));
+            if let Some(None) = refused {
+                if let Some(alloc) = alloc() {
+                    close(view, blaze_text::text_in(alloc, |out| out.str("connection ").int(conn).str(" closed it")));
+                }
             }
         }
         KernelUp::Views { req } => {
@@ -912,7 +922,7 @@ fn cdp(conn: u64, view: u64, message: &str) {
         // CDP-shaped when the client's id can be read, so its client fails that one call.
         let error = h.shown(e);
         match client_id(message, h.alloc) {
-            Some(id) => h.to_conn(conn, &KernelDown::Cdp { view, message: cdp_error(id, error.as_str(), h.alloc) }),
+            Some(id) => h.send_kernel(conn, &KernelDown::Cdp { view, message: cdp_error(id, error.as_str(), h.alloc) }, Some(id)),
             None => h.to_conn(conn, &KernelDown::Error { req: None, error }),
         }
     };
@@ -940,7 +950,7 @@ fn cdp(conn: u64, view: u64, message: &str) {
         with("a CDP message CEF refused", |h| {
             if let Some(Asker::Conn { id: client, .. }) = h.cdp.cancel(id) {
                 let why = blaze_text::text_in(h.alloc, |out| out.str("view ").int(view).str("'s browser refused the DevTools message"));
-                h.to_conn(conn, &KernelDown::Cdp { view, message: cdp_error(client, why.as_str(), h.alloc) });
+                h.send_kernel(conn, &KernelDown::Cdp { view, message: cdp_error(client, why.as_str(), h.alloc) }, Some(client));
             }
         });
     }
@@ -1107,8 +1117,8 @@ pub fn devtools(view: u64, message: &[u8]) {
                 }
                 None
             }
-            Ok(Incoming::Answer { asker: Asker::Conn { conn, .. }, message, .. }) => {
-                h.to_conn(conn, &KernelDown::Cdp { view, message });
+            Ok(Incoming::Answer { asker: Asker::Conn { conn, id }, message, .. }) => {
+                h.send_kernel(conn, &KernelDown::Cdp { view, message }, Some(id));
                 None
             }
             Ok(Incoming::Answer { asker: Asker::Host(ask @ (HostAsk::RuntimeEnable | HostAsk::AddBinding)), value, .. }) => {
@@ -1199,7 +1209,7 @@ pub fn closed(view: u64) {
         for a in h.cdp.forget_view(view) {
             if let Asker::Conn { conn, id } = a {
                 let words = blaze_text::text_in(alloc, |out| out.str("view ").int(view).str(" closed before answering: ").str(why.as_str()));
-                h.to_conn(conn, &KernelDown::Cdp { view, message: cdp_error(id, words.as_str(), alloc) });
+                h.send_kernel(conn, &KernelDown::Cdp { view, message: cdp_error(id, words.as_str(), alloc) }, Some(id));
             }
         }
         for w in page.waiters.iter().copied() {
@@ -1282,16 +1292,18 @@ pub fn cursor(view: u64, shape: &str) {
 
 pub fn ime_rect(view: u64, bounds: &[Rect]) {
     let Some(first) = bounds.first() else { return };
-    let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x + first.width, first.y + first.height);
+    // Both the far edges and the span between opposite signed coordinates can exceed i32.
+    let (mut x0, mut y0) = (first.x, first.y);
+    let (mut x1, mut y1) = (i64::MIN, i64::MIN);
     for r in bounds {
         x0 = x0.min(r.x);
         y0 = y0.min(r.y);
-        x1 = x1.max(r.x + r.width);
-        y1 = y1.max(r.y + r.height);
+        x1 = x1.max(i64::from(r.x) + i64::from(r.width));
+        y1 = y1.max(i64::from(r.y) + i64::from(r.height));
     }
     with("an IME range change", |h| {
         if h.pages.get(&view).is_some_and(|p| p.watched) {
-            h.to_app(&AppDown::ImeRect { view, x: x0 as f32, y: y0 as f32, w: (x1 - x0) as f32, h: (y1 - y0) as f32 });
+            h.to_app(&AppDown::ImeRect { view, x: x0 as f32, y: y0 as f32, w: (x1 - i64::from(x0)) as f32, h: (y1 - i64::from(y0)) as f32 });
         }
     });
 }
@@ -1513,8 +1525,8 @@ pub fn watch(view: u64, on: bool) -> Result<BrowserHost, HostError> {
 
 /// Resize: the new size in points and scale. Answers the host and whether the scale changed.
 pub fn resize(view: u64, w: u32, hh: u32, scale: f32) -> Result<(BrowserHost, bool), HostError> {
-    if w == 0 || hh == 0 || !(scale > 0.0) {
-        return Err(HostError::EmptyResize { view, w, h: hh, scale });
+    if !valid_size([w, hh], scale) {
+        return Err(HostError::InvalidResize { view, w, h: hh, scale });
     }
     with("a resize", |h| {
         let p = h.pages.get_mut(&view).ok_or(HostError::NoView { view })?;

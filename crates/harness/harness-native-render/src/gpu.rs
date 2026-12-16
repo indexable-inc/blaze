@@ -183,7 +183,6 @@ impl core::fmt::Display for RendererError {
 /// The options the emitted MSL is compiled with: Metal 3.1 with fast math.
 /// No SDK is chosen: the device's own compiler builds for the OS it runs on, so the old per-SDK table (macosx,
 /// iphoneos, iphonesimulator with `-mios-version-min=17.0`) has no counterpart; Metal 3.1 is still iOS 17's and macOS 14's.
-#[allow(deprecated, reason = "`mathMode` is macOS 15's and iOS 18's; the harness loads on iOS 17, where only `fastMathEnabled` exists")]
 fn compile_options() -> Retained<MTLCompileOptions> {
     let opts = MTLCompileOptions::new();
     opts.setLanguageVersion(MTLLanguageVersion::Version3_1);
@@ -326,7 +325,11 @@ impl Renderer {
             origin: MTLOrigin { x: x as usize, y: y as usize, z: 0 },
             size: MTLSize { width: w as usize, height: h as usize, depth: 1 },
         };
-        debug_assert_eq!(bytes.len(), (w * h * 4) as usize);
+        assert!(x <= ATLAS_SIZE && w <= ATLAS_SIZE - x && y <= ATLAS_SIZE && h <= ATLAS_SIZE - y);
+        assert_eq!(bytes.len(), (w * h * 4) as usize);
+        if w == 0 || h == 0 {
+            return;
+        }
         // SAFETY: bytes holds w*h tightly packed RGBA texels and stays alive for the call; the region lies inside the atlas.
         unsafe {
             self.atlas.replaceRegion_mipmapLevel_withBytes_bytesPerRow(
@@ -341,6 +344,8 @@ impl Renderer {
     /// A picture's texture: `w` by `h` texels of `bytes` each: straight RGBA8 (4), or an HDR picture's RGBA half floats
     /// (8, `ImageInst::texel_bytes`).
     fn picture(&self, w: usize, h: usize, bytes: usize, px: &[u8]) -> Tex {
+        assert!(w != 0 && h != 0 && matches!(bytes, 4 | 8));
+        assert_eq!(w.checked_mul(h).and_then(|n| n.checked_mul(bytes)), Some(px.len()), "picture texels");
         let format = if bytes == 8 { MTLPixelFormat::RGBA16Float } else { MTLPixelFormat::RGBA8Unorm };
         // SAFETY: a plain 2D descriptor of a supported format and a positive size.
         let d = unsafe {
@@ -357,7 +362,6 @@ impl Renderer {
             origin: MTLOrigin { x: 0, y: 0, z: 0 },
             size: MTLSize { width: w, height: h, depth: 1 },
         };
-        assert_eq!(px.len(), w * h * bytes, "picture texels");
         // SAFETY: px holds w*h tightly packed texels of `bytes` each, the texture's format, and stays alive for the call;
         // the region is the whole texture.
         unsafe {
@@ -583,7 +587,7 @@ impl Renderer {
                             Some((t, _)) => Some(&**t),
                             None => continue,
                         },
-                        _ => None,
+                        SegKind::Panel | SegKind::Glyph | SegKind::Line | SegKind::Sprite | SegKind::Path | SegKind::Image | SegKind::Kip => None,
                     };
                     enc.setRenderPipelineState(pso);
                     // SAFETY: the pointers are valid for the lengths given; setBytes copies them. Buffers, textures and the
@@ -740,8 +744,10 @@ impl Renderer {
     /// Read an offscreen texture back as it is: RGBA floats, sRGB-encoded and extended (past 1.0 is brighter than SDR
     /// white, up to the frame's headroom), premultiplied.
     pub fn read_float(&self, t: &Tex) -> Vec<f32> {
+        assert!(t.pixelFormat() == PIXEL_FORMAT && t.storageMode() == MTLStorageMode::Shared);
         let (w, h) = (t.width(), t.height());
-        let mut v = vec![0u16; w * h * 4];
+        let len = w.checked_mul(h).and_then(|n| n.checked_mul(4)).expect("RGBA16Float readback size");
+        let mut v = vec![0u16; len];
         let region = MTLRegion {
             origin: MTLOrigin { x: 0, y: 0, z: 0 },
             size: MTLSize { width: w, height: h, depth: 1 },

@@ -47,6 +47,18 @@ impl Stressor {
         }
     }
 
+    // Bound generated source before any per-item allocation or capacity arithmetic.
+    pub(super) fn validate_size(self, n: usize) -> Result<(), String> {
+        let max = match self {
+            Self::Dag => 256,
+            Self::Breadth | Self::CfgBorrow | Self::IncStore => 1_048_576,
+        };
+        if n == 0 || n > max {
+            return Err(format!("{} size {n} outside 1..={max}", self.as_str()));
+        }
+        Ok(())
+    }
+
     pub(super) fn default_sizes(self) -> &'static [usize] {
         match self {
             Self::Breadth | Self::IncStore => &[64, 128, 256, 512, 1024],
@@ -84,9 +96,9 @@ pub(super) struct GeneratedWorkspace {
 pub(super) fn generate_stressor(stressor: Stressor, n: usize) -> GeneratedWorkspace {
     match stressor {
         Stressor::Breadth => generate_breadth(n.max(1)),
-        Stressor::CfgBorrow => generate_cfg_borrow(n.max(4)),
-        Stressor::Dag => generate_dag(n.clamp(2, 256)),
-        Stressor::IncStore => generate_inc_store(n.max(4)),
+        Stressor::CfgBorrow => generate_cfg_borrow(n.max(1)),
+        Stressor::Dag => generate_dag(n.max(1)),
+        Stressor::IncStore => generate_inc_store(n.max(1)),
     }
 }
 

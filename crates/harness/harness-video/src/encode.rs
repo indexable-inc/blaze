@@ -719,7 +719,8 @@ impl Encoder {
     }
 
     /// Append what can be: compressed frames as they come, audio up to [`AUDIO_LEAD`] past them (all of it once the
-    /// video is done). With `wait`, until everything is appended, each stall bounded by [`WAIT`].
+    /// video is done). Apply backpressure at [`IN_FLIGHT`] queued samples even before the final drain. Otherwise
+    /// a stalled writer can retain the entire movie while the encoder keeps returning frames.
     fn pump(&mut self, cx: &Cx, wait: bool) -> Result<(), EncodeError> {
         let mut stalled = self.clock.now();
         loop {
@@ -772,7 +773,7 @@ impl Encoder {
                 }
                 audio_left = a.at < a.frames.len();
             }
-            if !wait {
+            if !wait && self.pending.len() < IN_FLIGHT as usize {
                 return Ok(());
             }
             if video_done && !audio_left {

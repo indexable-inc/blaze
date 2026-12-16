@@ -73,6 +73,9 @@ use blaze_script::{
     run,
 };
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+
 /// What the Python called itself in every line it printed; kept so the output stayed the same
 /// bytes through the switch.
 const SAYS: &str = "tools/docs.py";
@@ -334,7 +337,7 @@ fn yaml_scalar(value: &str) -> Result<String, &'static str> {
             match c {
                 '\\' => match chars.next() {
                     Some(c @ ('"' | '\\')) => out.push(c),
-                    _ => return Err("has an escape other than `\\\"` or `\\\\` in double quotes"),
+                    Some(_) | None => return Err("has an escape other than `\\\"` or `\\\\` in double quotes"),
                 },
                 '"' => return Err("has a `\"` in double quotes not written `\\\"`"),
                 c => out.push(c),
@@ -379,7 +382,7 @@ fn parse_front(p: &Patterns, path: &str, text: &str, errors: &mut Vec<String>) -
         let n = n + 2;
         let (key, value) = match line.split_once(": ") {
             Some((key, value)) if !value.trim().is_empty() => (key, value.trim()),
-            _ => {
+            Some(_) | None => {
                 errors.push(format!("{path}:{n}: front matter line is not `key: value`: {}", py_repr(line)));
                 continue;
             }
@@ -456,10 +459,10 @@ fn parse_front(p: &Patterns, path: &str, text: &str, errors: &mut Vec<String>) -
     if front.status != "current" && front.date.is_none() {
         errors.push(format!("{path}: a {} doc needs `date: YYYY-MM-DD`", front.status));
     }
-    if let Some(date) = &front.date
-        && !p.date.is_match(date)
-    {
-        errors.push(format!("{path}: date `{date}` is not YYYY-MM-DD"));
+    if let Some(date) = &front.date {
+        if !p.date.is_match(date) {
+            errors.push(format!("{path}: date `{date}` is not YYYY-MM-DD"));
+        }
     }
     if (front.status == "superseded") != front.superseded_by.is_some() {
         errors.push(format!("{path}: `superseded_by` goes with status superseded, and only with it"));
@@ -613,10 +616,8 @@ fn strip_list_marker(trimmed: &str) -> Option<&str> {
         }
     }
     let digits = trimmed.bytes().take_while(u8::is_ascii_digit).count();
-    if digits > 0
-        && let Some(rest) = trimmed[digits..].strip_prefix(". ")
-    {
-        return Some(rest);
+    if digits > 0 {
+        return trimmed[digits..].strip_prefix(". ");
     }
     None
 }
@@ -893,10 +894,11 @@ fn walk(root: &Path, dir: &Path, p: &Patterns, docs: &mut Vec<Doc>, errors: &mut
         Err(e) => fail(SAYS, &format!("{} is not read: {e}", dir.display())),
     };
     let (mut dirs, mut files) = (Vec::new(), Vec::new());
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
+    for entry in entries {
+        let entry = entry.unwrap_or_else(|e| fail(SAYS, &format!("{}: {e}", dir.display())));
+        let name = entry.file_name().into_string().unwrap_or_else(|bad| fail(SAYS, &format!("{}: non-UTF-8 name {bad:?}", dir.display())));
         // A link to a directory is not walked into, as os.walk does not follow one.
-        match entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        match entry.file_type().unwrap_or_else(|e| fail(SAYS, &format!("{}: {e}", entry.path().display()))).is_dir() {
             true => dirs.push(name),
             false => files.push(name),
         }
@@ -1017,7 +1019,8 @@ fn git_z(root: &Path, args: &[&str]) -> Vec<String> {
     argv.extend_from_slice(args);
     match run(&argv, root) {
         Ok(ran) if ran.status == 0 => {
-            ran.out().split('\0').filter(|it| !it.is_empty()).map(str::to_owned).collect()
+            String::from_utf8(ran.stdout).unwrap_or_else(|e| fail(SAYS, &format!("git returned non-UTF-8 paths: {e}")))
+                .split('\0').filter(|it| !it.is_empty()).map(str::to_owned).collect()
         }
         Ok(ran) => fail(SAYS, &format!("git {} exited {}: {}", args.join(" "), ran.status, ran.err().trim())),
         Err(e) => fail(SAYS, &e),
@@ -1028,12 +1031,20 @@ fn tracked(root: &Path) -> Vec<String> {
     git_z(root, &["ls-files", "-z"])
 }
 
+fn entry_exists(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => fail(SAYS, &format!("{}: {e}", path.display())),
+    }
+}
+
 /// Every .py file in the tree that git does not ignore, tracked or not (including dangling symlinks).
 fn python_files(root: &Path) -> Vec<String> {
     let found = git_z(root, &["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "*.py"]);
     let found: BTreeSet<String> = found
         .into_iter()
-        .filter(|it| std::fs::symlink_metadata(root.join(it)).is_ok())
+        .filter(|it| entry_exists(&root.join(it)))
         .collect();
     found.into_iter().collect()
 }
@@ -1089,7 +1100,7 @@ fn left(text: &str) -> i64 {
 }
 
 fn has_legacy_python_allowlist(root: &Path) -> bool {
-    std::fs::symlink_metadata(root.join("tools").join("python-allowed.txt")).is_ok()
+    entry_exists(&root.join("tools").join("python-allowed.txt"))
 }
 
 /// Active `(old_path, new_path)` keys from `tools/switches.txt` (non-comment TAB-separated rows).
@@ -1112,7 +1123,7 @@ fn active_switches(text: &str) -> BTreeSet<(String, String)> {
 }
 
 fn switches_now(root: &Path) -> BTreeSet<(String, String)> {
-    active_switches(&read_text(&root.join(SWITCHES_FILE)).unwrap_or_default())
+    active_switches(&std::fs::read_to_string(root.join(SWITCHES_FILE)).unwrap_or_else(|e| fail(SAYS, &format!("{SWITCHES_FILE}: {e}"))))
 }
 
 /// Each `switches:` entry on a plan doc that is no longer active in `tools/switches.txt`.
@@ -1134,7 +1145,7 @@ fn switches_problems(doc: &Doc, front: &Front, active: &BTreeSet<(String, String
 }
 
 fn plan_ratchet_now(root: &Path) -> Vec<String> {
-    allowed(&read_text(&root.join(PLAN_RATCHET)).unwrap_or_default())
+    allowed(&std::fs::read_to_string(root.join(PLAN_RATCHET)).unwrap_or_else(|e| fail(SAYS, &format!("{PLAN_RATCHET}: {e}"))))
 }
 
 /// Shrinking ratchet for legacy `status: plan` docs without `phase:`.
@@ -1236,7 +1247,7 @@ fn undocumented(read: &BTreeMap<String, String>, documented: &BTreeSet<&str>) ->
         .collect()
 }
 
-fn check(root: &Path, p: &Patterns) -> Vec<String> {
+fn check(root: &Path, p: &Patterns) -> (Vec<String>, usize) {
     let (docs, mut errors) = load(root, p);
     // A check of no doc holds nothing (vacuous success, agents/kb/facts.jsonl vac-2): the wrong
     // root, or a tree without docs/, is a failure and never an empty list of problems.
@@ -1252,8 +1263,14 @@ fn check(root: &Path, p: &Patterns) -> Vec<String> {
         if NOT_OURS.iter().any(|ours| path.starts_with(ours)) {
             continue;
         }
-        let Some(text) = read_text(&root.join(&path)) else { continue };
         let markdown = path.ends_with(".md");
+        // Git also tracks binary assets and locally deleted paths.
+        let text = match std::fs::read_to_string(root.join(&path)) {
+            Ok(text) => blaze_script::universal_newlines(text),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData && !markdown && !own_source(&path) => continue,
+            Err(e) => fail(SAYS, &format!("{path}: {e}")),
+        };
         if !markdown && text.contains("BLAZE_") {
             settings.extend(p.settings(&text).into_iter().map(str::to_owned));
             if own_source(&path) {
@@ -1281,7 +1298,9 @@ fn check(root: &Path, p: &Patterns) -> Vec<String> {
     }
     // Any doc, of any status, documents a setting, fenced examples too (`body` has its fences
     // blanked, so each doc is read whole): a plan names the ones it adds.
-    let whole: Vec<String> = docs.iter().filter_map(|doc| read_text(&root.join(&doc.path))).collect();
+    let whole: Vec<String> = docs.iter().map(|doc| {
+        std::fs::read_to_string(root.join(&doc.path)).unwrap_or_else(|e| fail(SAYS, &format!("{}: {e}", doc.path)))
+    }).collect();
     let documented: BTreeSet<&str> = whole.iter().flat_map(|text| p.settings(text)).collect();
     errors.extend(undocumented(&read, &documented));
     let mut cache = BTreeMap::new();
@@ -1312,14 +1331,14 @@ fn check(root: &Path, p: &Patterns) -> Vec<String> {
     {
         errors.push("docs/README.md is stale: run `blaze run -q -p scripts --bin docs -- write` and commit it".to_owned());
     }
-    errors
+    (errors, docs.len())
 }
 
 fn index(docs: &[Doc]) -> String {
     fn line(doc: &Doc, front: &Front) -> String {
-        let phase = match (front.status.as_str(), &front.phase) {
-            ("plan", Some(phase)) => format!(" [{phase}]"),
-            _ => String::new(),
+        let phase = match &front.phase {
+            Some(phase) if front.status == "plan" => format!(" [{phase}]"),
+            Some(_) | None => String::new(),
         };
         let when = match (front.status.as_str(), &front.date) {
             ("current", _) | (_, None) => String::new(),
@@ -1370,7 +1389,7 @@ fn index(docs: &[Doc]) -> String {
 }
 
 fn write_file(path: &Path, text: &str) {
-    if let Err(e) = std::fs::write(path, text) {
+    if let Err(e) = atomic::write(path, text.as_bytes()) {
         fail(SAYS, &format!("{} is not written: {e}", path.display()));
     }
 }
@@ -1764,22 +1783,26 @@ pub(crate) fn run_cli(args: &[String]) {
                 eprintln!("{}", errors.join("\n"));
                 std::process::exit(1);
             }
-            write_file(&root.join("docs").join("README.md"), &index(&docs));
+            if docs.is_empty() {
+                fail(SAYS, "no docs found, refusing to overwrite the index and plan ratchet");
+            }
             let kept_plans = plan_ratchet_after(&docs, &plan_ratchet_now(root));
+            write_file(&root.join("docs").join("README.md"), &index(&docs));
             write_file(&root.join(PLAN_RATCHET), &kept_plans);
         }
         ["check"] => {
-            end(check(root, &p));
-            // Said on success, with the count: the last line is this or an error, never nothing.
-            println!("{SAYS}: {} docs hold", load(root, &p).0.len());
+            let (errors, count) = check(root, &p);
+            end(errors);
+            println!("{SAYS}: {count} docs hold");
         }
         _ => fail(SAYS, "one subcommand: check, write, selftest, or python with its input"),
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os().skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SAYS, &format!("non-UTF-8 argument {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 

@@ -43,10 +43,8 @@ use blaze_text::{Put, Show, Writes};
 pub mod codec;
 pub mod iosurface;
 
-#[allow(non_camel_case_types)]
-type mach_port_t = u32;
-#[allow(non_camel_case_types)]
-type kern_return_t = c_int;
+type MachPort = u32;
+type KernReturn = c_int;
 
 /// The most port rights one message carries (a ring's slots, with room).
 pub const MAX_PORTS: usize = 8;
@@ -60,8 +58,8 @@ const DRAIN_MAX: usize = 256;
 /// bootstrap's `name_t`: a service name and its NUL (`BOOTSTRAP_MAX_NAME_LEN`, servers/bootstrap_defs.h).
 const BOOTSTRAP_MAX_NAME_LEN: usize = 128;
 
-const KERN_SUCCESS: kern_return_t = 0;
-const MACH_PORT_NULL: mach_port_t = 0;
+const KERN_SUCCESS: KernReturn = 0;
+const MACH_PORT_NULL: MachPort = 0;
 const MACH_PORT_RIGHT_RECEIVE: c_int = 1;
 const MACH_MSG_TYPE_MAKE_SEND: u32 = 20;
 const MACH_PORT_LIMITS_INFO: c_int = 1;
@@ -69,31 +67,37 @@ const MACH_SEND_MSG: c_int = 0x1;
 const MACH_RCV_MSG: c_int = 0x2;
 const MACH_SEND_TIMEOUT: c_int = 0x10;
 const MACH_RCV_TIMEOUT: c_int = 0x100;
-const MACH_SEND_TIMED_OUT: kern_return_t = 0x1000_0004;
-const MACH_SEND_INVALID_DEST: kern_return_t = 0x1000_0003;
-const MACH_RCV_TIMED_OUT: kern_return_t = 0x1000_4003;
-const BOOTSTRAP_NOT_PRIVILEGED: kern_return_t = 1100;
-const BOOTSTRAP_UNKNOWN_SERVICE: kern_return_t = 1102;
-const BOOTSTRAP_SERVICE_ACTIVE: kern_return_t = 1103;
+const MACH_SEND_TIMED_OUT: KernReturn = 0x1000_0004;
+const MACH_SEND_INVALID_DEST: KernReturn = 0x1000_0003;
+const MACH_RCV_TIMED_OUT: KernReturn = 0x1000_4003;
+const MACH_RCV_BODY_ERROR: KernReturn = 0x1000_400c;
+const MACH_MSG_MASK: KernReturn = 0x0000_3e00;
+const BOOTSTRAP_NOT_PRIVILEGED: KernReturn = 1100;
+const BOOTSTRAP_UNKNOWN_SERVICE: KernReturn = 1102;
+const BOOTSTRAP_SERVICE_ACTIVE: KernReturn = 1103;
 
 unsafe extern "C" {
-    static mach_task_self_: mach_port_t;
-    static bootstrap_port: mach_port_t;
-    fn mach_port_allocate(task: mach_port_t, right: c_int, name: *mut mach_port_t) -> kern_return_t;
-    fn mach_port_insert_right(task: mach_port_t, name: mach_port_t, poly: mach_port_t, poly_type: u32) -> kern_return_t;
-    fn mach_port_deallocate(task: mach_port_t, name: mach_port_t) -> kern_return_t;
-    fn mach_port_mod_refs(task: mach_port_t, name: mach_port_t, right: c_int, delta: c_int) -> kern_return_t;
-    fn mach_port_set_attributes(task: mach_port_t, name: mach_port_t, flavor: c_int, info: *mut c_int, count: u32) -> kern_return_t;
-    fn mach_msg(msg: *mut c_void, option: c_int, send_size: u32, rcv_size: u32, rcv_name: mach_port_t, timeout: u32, notify: mach_port_t) -> kern_return_t;
+    #[link_name = "mach_task_self_"]
+    static MACH_TASK_SELF: MachPort;
+    #[link_name = "bootstrap_port"]
+    static BOOTSTRAP_PORT: MachPort;
+    fn mach_port_allocate(task: MachPort, right: c_int, name: *mut MachPort) -> KernReturn;
+    fn mach_port_insert_right(task: MachPort, name: MachPort, poly: MachPort, poly_type: u32) -> KernReturn;
+    fn mach_port_deallocate(task: MachPort, name: MachPort) -> KernReturn;
+    fn mach_port_mod_refs(task: MachPort, name: MachPort, right: c_int, delta: c_int) -> KernReturn;
+    fn mach_port_set_attributes(task: MachPort, name: MachPort, flavor: c_int, info: *mut c_int, count: u32) -> KernReturn;
+    fn mach_msg(msg: *mut c_void, option: c_int, send_size: u32, rcv_size: u32, rcv_name: MachPort, timeout: u32, notify: MachPort) -> KernReturn;
+    fn mach_msg_destroy(msg: *mut c_void);
+    fn pthread_main_np() -> c_int;
     // servers/bootstrap.h: undocumented for names launchd does not know (see the module doc).
-    fn bootstrap_check_in(bp: mach_port_t, service_name: *const c_char, sp: *mut mach_port_t) -> kern_return_t;
-    fn bootstrap_look_up(bp: mach_port_t, service_name: *const c_char, sp: *mut mach_port_t) -> kern_return_t;
-    fn mach_error_string(kr: kern_return_t) -> *const c_char;
+    fn bootstrap_check_in(bp: MachPort, service_name: *const c_char, sp: *mut MachPort) -> KernReturn;
+    fn bootstrap_look_up(bp: MachPort, service_name: *const c_char, sp: *mut MachPort) -> KernReturn;
+    fn mach_error_string(kr: KernReturn) -> *const c_char;
 }
 
-fn task() -> mach_port_t {
+fn task() -> MachPort {
     // SAFETY: a process-lifetime constant libsystem sets before main.
-    unsafe { mach_task_self_ }
+    unsafe { MACH_TASK_SELF }
 }
 
 /// A `kern_return_t` a Mach call gave; its text is the kernel's words (`mach_error_string`) and the code in hex.
@@ -140,6 +144,8 @@ pub enum Error {
     NoMemory { port: u32, why: AllocFailure },
     /// `dispatch_source_create(mach recv)` for `port` returned NULL.
     DispatchSource { port: u32 },
+    /// The dispatch context holds thread-local resources.
+    OffMainThread { port: u32 },
     /// `IOSurfaceCreateMachPort` returned MACH_PORT_NULL.
     SurfacePort,
     /// `IOSurfaceLookupFromMachPort(port)` found no surface.
@@ -175,6 +181,7 @@ impl Show for Error {
                 out.str("a receive on port ").int(port).str(" had no memory: ").str(why.what()).str(" refused");
             }
             Self::DispatchSource { port } => _ = out.str("dispatch_source_create(mach recv) for port ").int(port).str(" returned NULL"),
+            Self::OffMainThread { port } => _ = out.str("a dispatch source for port ").int(port).str(" must be created on the main thread"),
             Self::SurfacePort => _ = out.str("IOSurfaceCreateMachPort returned MACH_PORT_NULL"),
             Self::SurfaceLookup { port } => _ = out.str("IOSurfaceLookupFromMachPort(port ").int(port).str(") found no surface"),
         }
@@ -254,10 +261,10 @@ impl core::fmt::Debug for SendError {
 impl core::error::Error for SendError {}
 
 /// A receive right this process owns (destroyed on drop).
-pub struct RecvPort(mach_port_t);
+pub struct RecvPort(MachPort);
 
 /// A send right this process owns (its reference released on drop).
-pub struct SendRight(mach_port_t);
+pub struct SendRight(MachPort);
 
 /// A standalone receive owns the body. A dispatch handler borrows it until the next receive.
 pub struct Msg<B = Vec<u8>> {
@@ -285,7 +292,7 @@ fn name_t(service: &str) -> Result<[u8; BOOTSTRAP_MAX_NAME_LEN], Error> {
     Ok(name)
 }
 
-fn set_qlimit(port: mach_port_t) -> Result<(), Error> {
+fn set_qlimit(port: MachPort) -> Result<(), Error> {
     let mut limit = QUEUE_LIMIT as c_int;
     // SAFETY: MACH_PORT_LIMITS_INFO takes one natural_t (mach_port_limits_t { mpl_qlimit }).
     let kr = unsafe { mach_port_set_attributes(task(), port, MACH_PORT_LIMITS_INFO, &mut limit, 1) };
@@ -316,7 +323,7 @@ impl RecvPort {
         let c = name_t(service)?;
         let mut name = MACH_PORT_NULL;
         // SAFETY: a NUL-terminated name_t and an out-pointer to a local; bootstrap_port is libsystem's, set before main.
-        let kr = unsafe { bootstrap_check_in(bootstrap_port, c.as_ptr().cast(), &mut name) };
+        let kr = unsafe { bootstrap_check_in(BOOTSTRAP_PORT, c.as_ptr().cast(), &mut name) };
         match kr {
             KERN_SUCCESS => {
                 let port = Self(name);
@@ -355,14 +362,29 @@ impl RecvPort {
 
     /// Borrow the received bytes from the drain loop's buffer until the next receive.
     pub fn recv_with<'a>(&self, buf: &'a mut codec::RecvBuf, timeout_ms: u32) -> Result<Option<Msg<&'a [u8]>>, Error> {
+        let raw = buf.as_mut_ptr();
         // SAFETY: buf is RecvBuf::LEN bytes, 8-aligned, and the kernel writes at most that (it refuses a larger message).
-        let kr = unsafe { mach_msg(buf.as_mut_ptr(), MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, codec::RecvBuf::LEN as u32, self.0, timeout_ms, MACH_PORT_NULL) };
+        let kr = unsafe { mach_msg(raw, MACH_RCV_MSG | MACH_RCV_TIMEOUT, 0, codec::RecvBuf::LEN as u32, self.0, timeout_ms, MACH_PORT_NULL) };
         match kr {
             KERN_SUCCESS => {}
             MACH_RCV_TIMED_OUT => return Ok(None),
+            kr if kr & !MACH_MSG_MASK == MACH_RCV_BODY_ERROR => {
+                // SAFETY: this receive error delivers a partial message with the
+                // successfully transferred resources still owned by the receiver.
+                unsafe { mach_msg_destroy(raw) };
+                return Err(Error::Receive { port: self.0, kr: Kern(kr) });
+            }
             kr => return Err(Error::Receive { port: self.0, kr: Kern(kr) }),
         }
-        let d = buf.decode().map_err(|why| Error::Message { port: self.0, why })?;
+        let d = match buf.decode() {
+            Ok(d) => d,
+            Err(why) => {
+                // SAFETY: the kernel delivered this whole message. No right has
+                // been adopted yet and no borrow of its body escapes this arm.
+                unsafe { mach_msg_destroy(raw) };
+                return Err(Error::Message { port: self.0, why });
+            }
+        };
         let mut ports = FixedVec::new();
         for &name in d.ports.iter() {
             // Both hold MAX_PORTS: a refusal would be the decoder's own count, over MAX_PORTS.
@@ -391,7 +413,7 @@ impl SendRight {
         let c = name_t(service)?;
         let mut name = MACH_PORT_NULL;
         // SAFETY: as in check_in.
-        let kr = unsafe { bootstrap_look_up(bootstrap_port, c.as_ptr().cast(), &mut name) };
+        let kr = unsafe { bootstrap_look_up(BOOTSTRAP_PORT, c.as_ptr().cast(), &mut name) };
         match kr {
             KERN_SUCCESS => Ok(Self(name)),
             BOOTSTRAP_UNKNOWN_SERVICE => Err(Error::LookUpUnknown),
@@ -450,10 +472,11 @@ impl Drop for SendRight {
 
 // ---------------------------------------------------------------- a receive port on the main queue
 
-#[allow(non_upper_case_globals)]
 unsafe extern "C" {
-    static _dispatch_source_type_mach_recv: c_void;
-    static _dispatch_main_q: c_void;
+    #[link_name = "_dispatch_source_type_mach_recv"]
+    static DISPATCH_SOURCE_TYPE_MACH_RECV: c_void;
+    #[link_name = "_dispatch_main_q"]
+    static DISPATCH_MAIN_Q: c_void;
     fn dispatch_source_create(kind: *const c_void, handle: usize, mask: usize, queue: *const c_void) -> *mut c_void;
     fn dispatch_set_context(object: *mut c_void, context: *mut c_void);
     fn dispatch_source_set_event_handler_f(source: *mut c_void, handler: extern "C" fn(*mut c_void));
@@ -513,11 +536,17 @@ impl Source {
     /// there, and CEF's UI-thread objects. The context keeps the allocator for the buffer and its own box.
     pub fn on_main_queue(port: RecvPort, handler: Handler, alloc: Alloc<'static>) -> Result<Self, Error> {
         let raw = port.raw();
+        // Neither the handler nor its allocator needs to be Send. Dispatch
+        // invokes and drops both on the main queue.
+        // SAFETY: pthread_main_np takes no arguments and inspects the calling thread.
+        if unsafe { pthread_main_np() } != 1 {
+            return Err(Error::OffMainThread { port: raw });
+        }
         let buf = with alloc = alloc { codec::RecvBuf::new() }.map_err(|why| Error::NoMemory { port: raw, why })?;
         let ctx = Ctx { port, buf: Some(buf), handler, alloc };
         let ctx = Box::try_new_in(ctx, alloc).map_err(|refused| Error::NoMemory { port: raw, why: refused.why })?;
         // SAFETY: dispatch's mach-receive source type and main queue are libdispatch statics; `raw` is our receive right.
-        let src = unsafe { dispatch_source_create(&raw const _dispatch_source_type_mach_recv, raw as usize, 0, &raw const _dispatch_main_q) };
+        let src = unsafe { dispatch_source_create(&raw const DISPATCH_SOURCE_TYPE_MACH_RECV, raw as usize, 0, &raw const DISPATCH_MAIN_Q) };
         if src.is_null() {
             return Err(Error::DispatchSource { port: raw });
         }

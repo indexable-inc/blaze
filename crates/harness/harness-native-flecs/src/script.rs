@@ -77,7 +77,10 @@ impl OwnedProp {
             (PropKind::Float, Prop::Int(v)) => Some(Self::Float(v as f64)),
             (PropKind::Float, Prop::Uint(v)) => Some(Self::Float(v as f64)),
             (PropKind::Bool, Prop::Bool(b)) => Some(Self::Bool(b)),
-            _ => None,
+            (PropKind::Str, Prop::Int(_) | Prop::Uint(_) | Prop::Float(_) | Prop::Bool(_))
+            | (PropKind::Int | PropKind::Uint, Prop::Str(_) | Prop::Float(_) | Prop::Bool(_))
+            | (PropKind::Float, Prop::Str(_) | Prop::Bool(_))
+            | (PropKind::Bool, Prop::Str(_) | Prop::Int(_) | Prop::Uint(_) | Prop::Float(_)) => None,
         }
     }
 }
@@ -120,7 +123,7 @@ impl PropValues {
             .find(|(k, _)| *k == name)
             .and_then(|(_, v)| match v {
                 OwnedProp::Str(s) => Some(s.as_str()),
-                _ => None,
+                OwnedProp::Int(_) | OwnedProp::Uint(_) | OwnedProp::Float(_) | OwnedProp::Bool(_) => None,
             })
             .unwrap_or("")
     }
@@ -134,7 +137,7 @@ impl PropValues {
             .and_then(|(_, v)| match *v {
                 OwnedProp::Int(n) => Some(n),
                 OwnedProp::Uint(n) => i64::try_from(n).ok(),
-                _ => None,
+                OwnedProp::Str(_) | OwnedProp::Float(_) | OwnedProp::Bool(_) => None,
             })
             .unwrap_or(0)
     }
@@ -154,7 +157,7 @@ impl PropValues {
             .and_then(|(_, v)| match *v {
                 OwnedProp::Uint(n) => Some(n),
                 OwnedProp::Int(n) => u64::try_from(n).ok(),
-                _ => None,
+                OwnedProp::Str(_) | OwnedProp::Float(_) | OwnedProp::Bool(_) => None,
             })
             .unwrap_or(0)
     }
@@ -169,7 +172,7 @@ impl PropValues {
                 OwnedProp::Float(x) => Some(x),
                 OwnedProp::Int(n) => Some(n as f64),
                 OwnedProp::Uint(n) => Some(n as f64),
-                _ => None,
+                OwnedProp::Str(_) | OwnedProp::Bool(_) => None,
             })
             .unwrap_or(0.0)
     }
@@ -188,7 +191,7 @@ impl PropValues {
             .find(|(k, _)| *k == name)
             .and_then(|(_, v)| match *v {
                 OwnedProp::Bool(b) => Some(b),
-                _ => None,
+                OwnedProp::Str(_) | OwnedProp::Int(_) | OwnedProp::Uint(_) | OwnedProp::Float(_) => None,
             })
             .unwrap_or(false)
     }

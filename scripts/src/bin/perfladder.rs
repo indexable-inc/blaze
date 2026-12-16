@@ -16,6 +16,10 @@
 #![register_tool(blaze)]
 #![forbid(unsafe_code)]
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+#[path = "thirdparty/lock.rs"]
+mod lock;
 #[path = "perfladder/profile.rs"]
 mod profile;
 #[path = "perfladder/stats.rs"]
@@ -61,6 +65,8 @@ const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_AB_MAX_PAIRS: usize = 12;
 const DEFAULT_AB_MIN_PAIRS: usize = 3;
 const DEFAULT_AB_SEED: u64 = 42;
+// Both Walsh averages and Theil–Sen slopes need triangular f64 arrays (~256 MiB).
+const MAX_QUADRATIC_SAMPLES: usize = 8192;
 
 const HELP: &str = r#"Usage: blaze run -q -p scripts --bin perfladder -- <command>
 
@@ -147,7 +153,9 @@ impl WorkSpace {
             Some(dir) => {
                 fs::create_dir_all(dir)
                     .map_err(|err| format!("create work dir {}: {err}", dir.display()))?;
-                Ok(Self { _temp: None, root: dir.to_path_buf() })
+                let root = fs::canonicalize(dir)
+                    .map_err(|err| format!("resolve work dir {}: {err}", dir.display()))?;
+                Ok(Self { _temp: None, root })
             }
             None => {
                 let temp = TempDir::new("perfladder-")
@@ -176,11 +184,10 @@ impl Runner {
         let home_dir = env::var_os(blaze_paths::env_vars::HOME)
             .ok_or_else(|| format!("{} is not set in environment", blaze_paths::env_vars::HOME))?;
         let path_env = env::var_os("PATH").unwrap_or_else(|| OsString::from("/usr/bin:/bin"));
-        let logical_cores = thread::available_parallelism()
-            .ok()
-            .and_then(|n| u32::try_from(n.get()).ok())
-            .unwrap_or(1)
-            .max(1);
+        let available = thread::available_parallelism()
+            .map_err(|err| format!("query available parallelism: {err}"))?;
+        let logical_cores = u32::try_from(available.get())
+            .map_err(|err| format!("invalid logical core count: {err}"))?;
         let logs_dir = work_root.join("logs");
         fs::create_dir_all(&logs_dir)
             .map_err(|err| format!("create {}: {err}", logs_dir.display()))?;
@@ -215,7 +222,16 @@ impl Runner {
     ) -> Result<ProfileSummary, String> {
         fs::create_dir_all(blaze_home)
             .map_err(|err| format!("create {}: {err}", blaze_home.display()))?;
-        let mut argv = vec![blaze_bin.display().to_string(), mode.subcommand().to_owned()];
+        // The child changes directory. Resolve relative paths here, preserving bare PATH names.
+        let program = if blaze_bin.is_relative() && blaze_bin.components().count() > 1 {
+            env::current_dir().map_err(|err| format!("resolve current directory: {err}"))?
+                .join(blaze_bin)
+        } else {
+            blaze_bin.to_path_buf()
+        };
+        let program = program.into_os_string().into_string()
+            .map_err(|path| format!("non-UTF-8 executable path: {path:?}"))?;
+        let mut argv = vec![program, mode.subcommand().to_owned()];
         if let Some(pkg) = package {
             argv.push("-p".to_owned());
             argv.push(pkg.to_owned());
@@ -249,7 +265,11 @@ impl Runner {
         }
 
         let profile_path = project_dir.join(blaze_paths::checkout::PROFILE);
-        let profile_text = fs::read_to_string(&profile_path).unwrap_or_default();
+        let profile_text = match fs::read_to_string(&profile_path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(err) => return Err(format!("read {}: {err}", profile_path.display())),
+        };
         let effective_cores = workers.map_or(self.logical_cores, |w| w.min(self.logical_cores).max(1));
         Ok(parse_profile_summary(
             &profile_text,
@@ -307,8 +327,9 @@ impl Runner {
 }
 
 fn tail_file(path: &Path, max_lines: usize) -> String {
-    let Ok(text) = read_text_lossy(path) else {
-        return String::new();
+    let text = match read_text_lossy(path) {
+        Ok(text) => text,
+        Err(err) => return format!("read {}: {err}", path.display()),
     };
     let lines: Vec<&str> = text.lines().collect();
     let start = lines.len().saturating_sub(max_lines);
@@ -350,7 +371,9 @@ fn resolve_kpi_path(explicit: Option<&Path>) -> PathBuf {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let args: Vec<String> = env::args_os().skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail("perfladder", &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     match entry(&args) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::FAILURE,
@@ -457,6 +480,9 @@ fn parse_common_flag<'a>(
             let parsed: u64 = raw.parse().map_err(|_| format!("invalid --timeout {raw:?}"))?;
             if parsed == 0 {
                 return Err("--timeout must be >= 1 second".to_owned());
+            }
+            if Instant::now().checked_add(Duration::from_secs(parsed)).is_none() {
+                return Err(format!("--timeout {parsed} exceeds clock range"));
             }
             opts.timeout_secs = parsed;
             Ok(true)
@@ -750,6 +776,12 @@ fn scale_command(rest: &[String]) -> Result<bool, String> {
     if sizes.iter().any(|&n| n <= 1) {
         return Err("scale requires all --sizes values to be >= 2".to_owned());
     }
+    for &n in &sizes {
+        stressor.validate_size(n)?;
+    }
+    let sample_count = sizes.len().checked_mul(repeats)
+        .filter(|&count| count <= MAX_QUADRATIC_SAMPLES)
+        .ok_or_else(|| format!("scale supports at most {MAX_QUADRATIC_SAMPLES} samples"))?;
     let mut distinct_sizes = sizes.clone();
     distinct_sizes.sort_unstable();
     distinct_sizes.dedup();
@@ -764,8 +796,8 @@ fn scale_command(rest: &[String]) -> Result<bool, String> {
     let ws = WorkSpace::open(opts.work_dir.as_deref())?;
     let runner = Runner::new(ws.path(), opts.timeout_secs)?;
 
-    let mut measurements: Vec<(usize, ProfileSummary)> = Vec::with_capacity(sizes.len() * repeats);
-    let mut points: Vec<ScalingPoint> = Vec::with_capacity(sizes.len() * repeats);
+    let mut measurements: Vec<(usize, ProfileSummary)> = Vec::with_capacity(sample_count);
+    let mut points: Vec<ScalingPoint> = Vec::with_capacity(sample_count);
 
     for &n in &sizes {
         let spec = generate_stressor(stressor, n);
@@ -787,9 +819,8 @@ fn scale_command(rest: &[String]) -> Result<bool, String> {
 
     let report = fit_scaling(&points)?;
 
-    if opts.record_kpi
-        && let Some((last_n, last_prof)) = measurements.last()
-    {
+    if opts.record_kpi {
+        if let Some((last_n, last_prof)) = measurements.last() {
             let row = KpiRow {
                 revision_id: resolve_revision_id(opts.revision_id.as_deref()),
                 crate_name: format!("scale_{}_{last_n}", stressor.as_str()),
@@ -813,6 +844,7 @@ fn scale_command(rest: &[String]) -> Result<bool, String> {
                 ts_epoch_s: now_epoch_s(),
             };
             record_kpis_to_file(&resolve_kpi_path(opts.kpi_file.as_deref()), &[row])?;
+        }
     }
 
     if opts.as_json {
@@ -872,6 +904,7 @@ fn amdahl_command(rest: &[String]) -> Result<bool, String> {
     let stressor = stressor
         .ok_or_else(|| "amdahl requires --stressor <breadth|cfg-borrow|dag|inc-store>".to_owned())?;
     let size = size.unwrap_or_else(|| stressor.default_single_size());
+    stressor.validate_size(size)?;
     let mut distinct_cores = cores.clone();
     distinct_cores.sort_unstable();
     distinct_cores.dedup();
@@ -905,9 +938,8 @@ fn amdahl_command(rest: &[String]) -> Result<bool, String> {
 
     let report = fit_amdahl(&points)?;
 
-    if opts.record_kpi
-        && let Some((max_p, max_prof)) = measurements.iter().max_by_key(|(c, _)| *c)
-    {
+    if opts.record_kpi {
+        if let Some((max_p, max_prof)) = measurements.iter().max_by_key(|(c, _)| *c) {
             let row = KpiRow {
                 revision_id: resolve_revision_id(opts.revision_id.as_deref()),
                 crate_name: format!("amdahl_{}_{size}", stressor.as_str()),
@@ -927,6 +959,7 @@ fn amdahl_command(rest: &[String]) -> Result<bool, String> {
                 ts_epoch_s: now_epoch_s(),
             };
             record_kpis_to_file(&resolve_kpi_path(opts.kpi_file.as_deref()), &[row])?;
+        }
     }
 
     if opts.as_json {
@@ -978,8 +1011,8 @@ fn ab_command(rest: &[String]) -> Result<bool, String> {
             "--max-pairs" => {
                 let raw = next_flag(&mut args, arg)?;
                 max_pairs = raw.parse().map_err(|_| format!("invalid --max-pairs {raw:?}"))?;
-                if max_pairs == 0 {
-                    return Err("--max-pairs must be >= 1".to_owned());
+                if max_pairs == 0 || max_pairs > MAX_QUADRATIC_SAMPLES {
+                    return Err(format!("--max-pairs must be in 1..={MAX_QUADRATIC_SAMPLES}"));
                 }
             }
             "--min-pairs" => {
@@ -1006,6 +1039,7 @@ fn ab_command(rest: &[String]) -> Result<bool, String> {
     let stressor = stressor
         .ok_or_else(|| "ab requires --stressor <breadth|cfg-borrow|dag|inc-store>".to_owned())?;
     let size = size.unwrap_or_else(|| stressor.default_single_size());
+    stressor.validate_size(size)?;
     let min_pairs = min_pairs.min(max_pairs);
 
     let ws = WorkSpace::open(opts.work_dir.as_deref())?;

@@ -14,7 +14,7 @@ use blaze_export::linker_diff::{BinaryFormat, BinaryImage, DiffReport, diff_bina
 use blaze_hex::Hex;
 use blaze_own::{Alloc, DropWith, Heap, LinearGuard};
 use blaze_script::{
-    TempDir, Value,
+    TempDir,
     child::{self, Ended},
     exit, fail,
     input::{self, Fields, Input, InputError},
@@ -111,8 +111,7 @@ impl Input for Asked {
                 };
                 let timeout = match fields.get("timeout_secs") {
                     None => Some(900),
-                    Some(Value::Int(value)) => value.as_u64().filter(|&n| n > 0),
-                    _ => None,
+                    Some(value) => value.as_u64().filter(|&n| n > 0),
                 }.ok_or_else(|| InputError(format!("{} must be a positive u64", fields.at("timeout_secs"))))?;
                 let bin = fields.str("bin", Some("blaze"))?;
                 if !matches!(
@@ -258,7 +257,7 @@ fn check_release_gates(bytes: &[u8], cold: bool, alloc: Alloc<'_>) -> Result<(),
         BinaryFormat::Elf64 if !image.integrity.build_id_present || image.integrity.uuid_or_build_id.is_empty() => {
             Err("missing ELF build ID".to_owned())
         }
-        _ => Ok(()),
+        BinaryFormat::MachO64 | BinaryFormat::Elf64 => Ok(()),
     }
 }
 

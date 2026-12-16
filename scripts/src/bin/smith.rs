@@ -451,21 +451,18 @@ fn collect_rs_files_under(root: &Path) -> Result<BTreeMap<String, String>, Strin
     if !root.is_dir() {
         return Err(format!("path does not exist: {}", root.display()));
     }
-    walk_rs_rec(root, root, 0, &mut files);
+    walk_rs_rec(root, root, 0, &mut files)?;
     Ok(files)
 }
 
-fn walk_rs_rec(root: &Path, dir: &Path, depth: usize, out: &mut BTreeMap<String, String>) {
+fn walk_rs_rec(root: &Path, dir: &Path, depth: usize, out: &mut BTreeMap<String, String>) -> Result<(), String> {
     if depth >= MAX_WALK_DEPTH {
-        return;
+        return Err(format!("walk depth exceeded at {}", dir.display()));
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read entry in {}: {e}", dir.display()))?;
+        let ft = entry.file_type().map_err(|e| format!("stat {}: {e}", entry.path().display()))?;
         if ft.is_symlink() {
             continue;
         }
@@ -475,15 +472,17 @@ fn walk_rs_rec(root: &Path, dir: &Path, depth: usize, out: &mut BTreeMap<String,
             if name == "target" || name == ".blaze" || name == ".git" || name == "node_modules" {
                 continue;
             }
-            walk_rs_rec(root, &path, depth + 1, out);
+            walk_rs_rec(root, &path, depth + 1, out)?;
         } else if ft.is_file()
             && path.extension().is_some_and(|e| e == "rs")
-            && let Ok(rel) = path.strip_prefix(root)
-            && let Ok(text) = std::fs::read_to_string(&path)
         {
-            out.insert(rel.to_string_lossy().replace('\\', "/"), text);
+            let rel = path.strip_prefix(root).map_err(|e| format!("{}: {e}", path.display()))?;
+            let text = std::fs::read_to_string(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+            let name = rel.to_str().ok_or_else(|| format!("non-UTF-8 path: {rel:?}"))?;
+            out.insert(name.replace(std::path::MAIN_SEPARATOR, "/"), text);
         }
     }
+    Ok(())
 }
 
 fn run_emit(args: &CliArgs) {
@@ -570,8 +569,7 @@ fn run_fuzz(args: &CliArgs, alloc: Alloc<'_>) {
         for (cid, path) in &report.minimized_repros {
             drop(writeln!(out, "  minimized repro [{cid}]: {}", path.display()));
         }
-        if let Some(canary_path) = &args.add_canary
-            && !report.canary_snippets.is_empty()
+        if let Some(canary_path) = args.add_canary.as_ref().filter(|_| !report.canary_snippets.is_empty())
         {
             drop(writeln!(
                 out,
@@ -744,10 +742,10 @@ fn run_minimize(args: &CliArgs, alloc: Alloc<'_>) {
         Err(err) => fail(SCRIPT, &err),
     };
 
-    if let Some(out_file) = &args.out_file
-        && let Err(err) = std::fs::write(out_file, &report.source)
-    {
-        fail(SCRIPT, &format!("write {}: {err}", out_file.display()));
+    if let Some(out_file) = &args.out_file {
+        if let Err(err) = std::fs::write(out_file, &report.source) {
+            fail(SCRIPT, &format!("write {}: {err}", out_file.display()));
+        }
     }
 
     if let Some(canary_path) = &args.add_canary {
@@ -825,6 +823,9 @@ fn main() {
         Ok(a) => a,
         Err(err) => fail(SCRIPT, &err),
     };
+    if std::time::Instant::now().checked_add(Duration::from_secs(args.timeout_secs)).is_none() {
+        fail(SCRIPT, "--timeout-secs exceeds the host clock range");
+    }
     let heap = blaze_own::Heap::process();
     let alloc = heap.alloc();
 

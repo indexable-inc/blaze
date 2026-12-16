@@ -80,7 +80,7 @@ impl Cell {
             Kind::Url => Cow::Borrowed(host(&self.text)),
             Kind::Bool => Cow::Borrowed(if self.text == "true" { "\u{2713}" } else { "\u{2013}" }),
             // One line in its row: a value of several shows its first (`OneLine` never breaks).
-            _ => {
+            Kind::Text | Kind::Markdown | Kind::Code | Kind::Number | Kind::Dim => {
                 let first = harness_native_ui_text_api::first_line(&self.text);
                 match first.as_str() {
                     Some(line) => Cow::Borrowed(line),
@@ -100,7 +100,7 @@ impl Cell {
     fn markdown(&self) -> String {
         match self.kind {
             Kind::Markdown => self.text.clone(),
-            _ => self.text.replace('|', "\\|").replace('\n', " "),
+            Kind::Text | Kind::Code | Kind::Number | Kind::Bool | Kind::Url | Kind::Dim => self.text.replace('|', "\\|").replace('\n', " "),
         }
     }
 }
@@ -227,23 +227,26 @@ pub struct Opts<'s> {
 /// when it is blank or not there.
 #[must_use]
 pub fn find(text: &str, query: &str) -> Option<(u32, u32)> {
-    let q: Vec<char> = query.chars().flat_map(char::to_lowercase).collect(); // alloc: one query's few chars
-    if q.iter().all(|c| c.is_whitespace()) {
+    if query.trim().is_empty() {
         return None;
     }
-    // Each char of `text` lowered (a char may lower to several), with where it starts in UTF-16 units.
-    let mut low: Vec<(char, u32)> = Vec::new(); // alloc: one cell's chars
-    let mut at = 0u32;
+    let q: String = query.chars().flat_map(char::to_lowercase).collect();
+    let low: String = text.chars().flat_map(char::to_lowercase).collect();
+    let start = low.find(q.as_str())?;
+    let end = start + q.len();
+    // A match may touch just part of an expanded lowercase scalar. Mark the whole original scalar.
+    let (mut byte, mut units, mut from) = (0, 0u32, 0u32);
     for ch in text.chars() {
-        for l in ch.to_lowercase() {
-            low.push((l, at));
+        if byte <= start {
+            from = units;
         }
-        at += ch.len_utf16() as u32;
+        units = units.checked_add(ch.len_utf16() as u32)?;
+        byte += ch.to_lowercase().map(char::len_utf8).sum::<usize>();
+        if byte >= end {
+            return Some((from, units));
+        }
     }
-    let end_of = |k: usize| low.get(k).map_or(at, |&(_, u)| u);
-    (0..=low.len().checked_sub(q.len())?)
-        .find(|&k| low[k..k + q.len()].iter().map(|&(c, _)| c).eq(q.iter().copied()))
-        .map(|k| (low[k].1, end_of(k + q.len())))
+    None
 }
 
 /// A column at most this many ems wide hugs its widest cell, never cut.
@@ -385,14 +388,15 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
     // The long columns split what the short ones and the gaps leave of what shows across.
     let needs: Vec<f32> = measured.iter().map(|&(h, x)| Width::need(h, x, em)).collect();
     let long: Vec<usize> = (0..n).filter(|&c| !Width::short(needs[c], em)).collect();
-    let short_w: f32 = (0..n).filter(|c| !long.contains(c)).map(|c| needs[c]).sum();
+    let short_w: f32 = needs.iter().copied().filter(|&need| Width::short(need, em)).sum();
     let left = view_w - pad - gap * n.saturating_sub(1) as f32 - short_w;
     let shares = allot(&long.iter().map(|&c| needs[c]).collect::<Vec<_>>(), left);
+    let mut by_column = vec![0.0; n];
+    for (c, share) in long.into_iter().zip(shares) {
+        by_column[c] = share;
+    }
     let widths: Vec<Width> = (0..n)
-        .map(|c| {
-            let share = long.iter().position(|&l| l == c).map_or(0.0, |k| shares[k]);
-            Width::of(measured[c].0, measured[c].1, em, share)
-        })
+        .map(|c| Width::of(measured[c].0, measured[c].1, em, by_column[c]))
         .collect();
     // Stacked: every row a record, nothing cut (the module's doc). The grid's parts are then empty and no height.
     let stack = t.part("stack");
@@ -512,21 +516,20 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
             shape(v, c);
             if let Some(a) = cell.action() {
                 v.action(&a);
+            } else if v.entity().has(Action::id()) {
+                // A recycled cell must not open the previous row’s link.
+                v.action("");
             }
             // The whole value on hover: a url's, else the words when the column cuts them.
             let cut = text.is_some_and(|x| {
                 let e = x.entity();
                 match (e.try_cloned::<&Intrinsic>(), e.try_cloned::<&Laid>()) {
                     (Some(i), Some(l)) => l.w > 0.0 && i.w > l.w + 0.5,
-                    _ => false,
+                    (None, None) | (None, Some(_)) | (Some(_), None) => false,
                 }
             });
             // A value of several lines shows only its first ([`Cell::shown`]): cut too.
-            let tip = match cell.kind {
-                Kind::Url => Some(cell.text.clone()),
-                _ if cut || shown != cell.text.as_str() => Some(cell.text.clone()),
-                _ => None,
-            };
+            let tip = (cell.kind == Kind::Url || cut || shown != cell.text.as_str()).then(|| cell.text.clone());
             let had = v.entity().try_cloned::<&Tooltip>();
             match tip {
                 Some(s) if had.as_ref().is_none_or(|h| h.text.as_str() != s) => {
@@ -535,7 +538,7 @@ pub fn table<'a>(t: View<'a>, data: &Table, opts: Opts<'_>, measure: &mut dyn Fn
                 None if had.is_some() => {
                     v.entity().remove(Tooltip::id());
                 }
-                _ => {}
+                Some(_) | None => {}
             }
         });
     };

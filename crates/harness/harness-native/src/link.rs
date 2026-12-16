@@ -55,8 +55,8 @@ pub fn sock() -> PathBuf {
 }
 
 /// One message's frame, in `a`.
-fn up(m: &Up, a: H) -> Bytes {
-    frame::frame(T_CBOR, &proto::encode(m, a), a)
+fn up(m: &Up, a: H) -> std::io::Result<Bytes> {
+    frame_io::encode(T_CBOR, &proto::encode(m, a), a)
 }
 
 fn decode_down(payload: &[u8], a: H) -> std::io::Result<Down> {
@@ -131,8 +131,8 @@ fn open(first: &Up, a: H) -> std::io::Result<UnixStream> {
     let path = sock();
     let mut s = UnixStream::connect(&path)?;
     s.set_read_timeout(Some(HELLO_WAIT))?;
-    let mut out = up(&Up::Hello { schema: harness_proto::SCHEMA }, a);
-    out.extend_from_slice(&up(first, a));
+    let mut out = up(&Up::Hello { schema: harness_proto::SCHEMA }, a)?;
+    out.extend_from_slice(&up(first, a)?);
     std::io::Write::write_all(&mut s, &out)?;
     let pid = peer_pid(&s).map_or("unknown".to_owned(), |p| p.to_string());
     let who = || format!("harnessd (pid {pid}, socket {})", path.display());
@@ -470,10 +470,7 @@ impl Link {
                         Ok(sessions) => {
                             rtt_us.store(asked.elapsed().as_micros() as u64, Ordering::Relaxed);
                             if up != Some(LinkState::Up) {
-                                let p = match request(Request::Info, a) {
-                                    Ok(Ok(Reply::Daemon { pid, .. })) => pid,
-                                    _ => 0,
-                                };
+                                let p = if let Ok(Ok(Reply::Daemon { pid, .. })) = request(Request::Info, a) { pid } else { 0 };
                                 pid.store(p, Ordering::Relaxed);
                             }
                             // The model reads each row by its fields' names (the schema's SessionInfo).
@@ -550,7 +547,8 @@ impl Link {
                     match feed.as_mut() {
                         Some(s) => match recv(s, a) {
                             Ok(Down::Changed { .. }) => {}
-                            _ => feed = None,
+                            Ok(Down::Hello { .. } | Down::Reply(_) | Down::Error { .. } | Down::Exit { .. } | Down::Ui { .. })
+                            | Err(_) => feed = None,
                         },
                         None => {
                             // An older daemon: poll, woken early by a spawn or a kill so the tree follows at once.
@@ -681,22 +679,38 @@ impl Link {
     /// Detach from `id` (`Up::Detach` ends the attach; the session keeps running).
     pub fn detach(&self, id: u64) {
         if let Some((_, mut s)) = self.streams.lock().unwrap().remove(&id) {
-            let _ = std::io::Write::write_all(&mut s, &up(&Up::Detach, self.alloc));
-            let _ = s.shutdown(std::net::Shutdown::Both);
+            if let Err(e) = up(&Up::Detach, self.alloc).and_then(|b| std::io::Write::write_all(&mut s, &b)) {
+                eprintln!("harness-native: detach {id}: {e}");
+            }
+            if let Err(e) = s.shutdown(std::net::Shutdown::Both) {
+                eprintln!("harness-native: shutdown {id}: {e}");
+            }
+        }
+    }
+
+    /// A partial write would consume the next frame's header as payload. Shut down
+    /// both halves so the reader detaches this generation before reconnecting.
+    fn write_attached(&self, id: u64, t: u8, bytes: &[u8]) {
+        if let Some((_, s)) = self.streams.lock().unwrap().get_mut(&id) {
+            if let Err(e) = frame_io::write(s, t, bytes, self.alloc) {
+                eprintln!("harness-native: attach {id} writing frame {t}: {e}");
+                if bytes.len() > frame::MAX_FRAME {
+                    return; // Rejected before the first write.
+                }
+                if let Err(err) = s.shutdown(std::net::Shutdown::Both) {
+                    eprintln!("harness-native: shutdown {id}: {err}");
+                }
+            }
         }
     }
 
     /// Keyboard bytes into `id`'s PTY.
     pub fn input(&self, id: u64, bytes: &[u8]) {
-        if let Some((_, s)) = self.streams.lock().unwrap().get_mut(&id) {
-            let _ = frame_io::write(s, T_DATA, bytes, self.alloc);
-        }
+        self.write_attached(id, T_DATA, bytes);
     }
 
     pub fn resize(&self, id: u64, cols: u16, rows: u16) {
-        if let Some((_, s)) = self.streams.lock().unwrap().get_mut(&id) {
-            let _ = std::io::Write::write_all(s, &up(&Up::Resize { cols, rows }, self.alloc));
-        }
+        self.write_attached(id, T_CBOR, &proto::encode(&Up::Resize { cols, rows }, self.alloc));
     }
 
     /// A message from the person into chat session `id`, with the pictures at `images` (the daemon writes it to the agent

@@ -36,10 +36,15 @@ const DOC: &str = r#"lint_ratchet: unified per-crate ratchet runner over `crates
     base      the commit the change is against, or null
 "#;
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+#[path = "thirdparty/walk.rs"]
+mod walk;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use blaze_lint::{
@@ -436,7 +441,8 @@ fn sites(rule: Rule, text: &str, read_marks: bool, alloc: Alloc<'_>) -> Vec<(usi
 }
 
 fn manifest_on_bstd(root: &Path, dir: &str) -> bool {
-    let Some(text) = read_text(&root.join(dir).join("Cargo.toml")) else { return false };
+    let path = root.join(dir).join("Cargo.toml");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", path.display())));
     text.split('\n').any(|line| {
         let key = line.trim_start();
         key.starts_with("bstd ")
@@ -461,10 +467,7 @@ fn held_file(parts: &[String], engine: bool, compilers: &[&str]) -> bool {
         }
         if engine
             && krate == "blaze-cli"
-            && let [.., k, src, file] = parts
-            && k == "blaze-cli"
-            && src == "src"
-            && file.starts_with("engine")
+            && matches!(parts, [.., k, src, file] if k == "blaze-cli" && src == "src" && file.starts_with("engine"))
         {
             return true;
         }
@@ -478,7 +481,7 @@ fn every_file(rule: Rule, read_marks: bool, root: &Path, only_bstd: bool, alloc:
     let mut pkg_cache = BTreeMap::new();
     let mut bstd_cache: BTreeMap<String, bool> = BTreeMap::new();
     let mut counts: Counts<String> = BTreeMap::new();
-    for parts in ratchet::rust_files(root) {
+    for parts in walk::rust_files(root) {
         if parts.len() < 2 || !members.holds_file(&parts) {
             continue;
         }
@@ -959,7 +962,7 @@ fn format_magic(bytes: &[u8]) -> String {
 
 fn check_magic_tree(root: &Path, alloc: Alloc<'_>) -> (usize, Vec<String>) {
     let mut found: BTreeMap<Vec<u8>, Vec<(String, usize)>> = BTreeMap::new();
-    for parts in ratchet::rust_files(root) {
+    for parts in walk::rust_files(root) {
         if is_magic_test_path(&parts) {
             continue;
         }
@@ -1182,18 +1185,7 @@ impl ScanPlan {
 }
 
 fn spec_index_for_rule(rule: Rule) -> Option<usize> {
-    match rule {
-        Rule::DiscardedError => Some(0),
-        Rule::PathBySpelling => Some(1),
-        Rule::HostTargetFact => Some(2),
-        Rule::CapabilityShadowed => Some(3),
-        Rule::CoreAssertEq => Some(4),
-        Rule::Casts => Some(5),
-        Rule::Clones => Some(6),
-        Rule::Stops => Some(7),
-        Rule::Recursion => Some(8),
-        _ => None,
-    }
+    SPECS.iter().position(|spec| spec.rule == rule)
 }
 
 #[derive(Default)]
@@ -1248,7 +1240,7 @@ fn scan_base(root: &Path, tests: &Tests, plan: ScanPlan) -> TreeScan {
 
 fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan, compilers: &[&str]) -> TreeScan {
     let members = Workspaces::load(SCRIPT, root);
-    let all_files = ratchet::rust_files(root);
+    let all_files = walk::rust_files(root);
     let n = all_files.len();
     let is_member: Vec<bool> = all_files.iter().map(|parts| parts.len() < 2 || members.holds_file(parts)).collect();
     let is_bstd: Vec<bool> = if plan.wants_spec(4) {
@@ -1384,8 +1376,7 @@ fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan, compilers: &[&str]) -> 
                                 let line = cursor.line_of(f.range.start as usize);
                                 let non_test_spec = !matches!(sidx, 3 | 4);
                                 if non_test_spec
-                                    && let Some(ft) = &file_tests
-                                    && ft.test.get(line - 1).copied().unwrap_or(false)
+                                    && file_tests.as_ref().is_some_and(|ft| ft.test.get(line - 1).copied().unwrap_or(false))
                                 {
                                     continue;
                                 }
@@ -1398,8 +1389,7 @@ fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan, compilers: &[&str]) -> 
 
                     if plan.want_fmt && !is_test_file && !is_fmt_bridge(parts) {
                         for (line, kind) in fmt_sites(&text, alloc) {
-                            if let Some(ft) = &file_tests
-                                && ft.test.get(line - 1).copied().unwrap_or(false)
+                            if file_tests.as_ref().is_some_and(|ft| ft.test.get(line - 1).copied().unwrap_or(false))
                             {
                                 continue;
                             }
@@ -1418,7 +1408,7 @@ fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan, compilers: &[&str]) -> 
                         }
                     }
 
-                    if need_rustcsites && let Some(re) = place_ref {
+                    if let Some(re) = place_ref.filter(|_| need_rustcsites) {
                         let (found_lines, asked_lines) = scan_rustcsites_text(&text, re);
                         res.rustcsites_found = found_lines;
                         res.rustcsites_asks = asked_lines;
@@ -1426,10 +1416,9 @@ fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan, compilers: &[&str]) -> 
 
                     local.push((idx, res));
                 }
-                if let Ok(mut guard) = slots_ref.lock() {
-                    for (idx, res) in local {
-                        guard[idx] = Some(res);
-                    }
+                let mut guard = slots_ref.lock().unwrap_or_else(|e| fail(SCRIPT, &format!("scan results: {e}")));
+                for (idx, res) in local {
+                    guard[idx] = Some(res);
                 }
             });
         }
@@ -1537,7 +1526,7 @@ fn scan_tree(root: &Path, tests: &Tests, plan: ScanPlan, compilers: &[&str]) -> 
             }
             let krate = match SPECS[sidx].held {
                 Held::Everywhere | Held::OnBstd => ratchet::package_of(root, parts, &mut pkg_cache),
-                _ => ratchet::crate_of(root, parts, &mut manifests),
+                Held::MembersNonTest | Held::AllDirsNonTest | Held::Compiler | Held::CompilerAndEngine => ratchet::crate_of(root, parts, &mut manifests),
             };
             let row = specs[sidx].entry(krate).or_default();
             row.extend(hits.into_iter().map(|(line, what)| Hit { path: path.clone(), line, what }));
@@ -1607,7 +1596,7 @@ fn check_spec_counts(
     }
     let text = ratchet::render(spec.header, counts, spec.policy.at_zero);
     if write {
-        if let Err(e) = std::fs::write(root.join(spec.policy.list), &text) {
+        if let Err(e) = atomic::write(&root.join(spec.policy.list), text.as_bytes()) {
             fail(SCRIPT, &format!("{} is not written: {e}", spec.policy.list));
         }
         println!("{SCRIPT}: wrote {}: {summary}", spec.policy.list);
@@ -1626,7 +1615,7 @@ fn check_spec_counts(
                     ratchet::by_file(&bs.specs[spec_idx], |_| 0)
                 })
                 .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
-                _ => Moves::none(),
+                (None, _) | (Some(_), None) => Moves::none(),
             };
             (base_rows, moves)
         }
@@ -1687,7 +1676,7 @@ fn check_fmt_counts(
         counts.len()
     );
     if write {
-        if let Err(e) = std::fs::write(root.join(FMT_LIST), &text) {
+        if let Err(e) = atomic::write(&root.join(FMT_LIST), text.as_bytes()) {
             fail(SCRIPT, &format!("{FMT_LIST} is not written: {e}"));
         }
         println!("{SCRIPT}: wrote {FMT_LIST}: {summary}");
@@ -1716,7 +1705,7 @@ fn check_fmt_counts(
                     ratchet::by_file(&bs.fmt, |it| it.column())
                 })
                 .unwrap_or_else(|e| fail(SCRIPT, &e.to_string())),
-                _ => Moves::none(),
+                (None, _) | (Some(_), None) => Moves::none(),
             };
             (br, moves)
         }
@@ -1948,9 +1937,11 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 

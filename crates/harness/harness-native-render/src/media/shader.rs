@@ -169,6 +169,9 @@ fn paused(ms: f64) -> Status {
 
 /// An RGBA8 texture of `w` by `h` texels from tightly packed `px`.
 fn rgba8(dev: &Dev, w: usize, h: usize, px: &[u8]) -> Result<Tex, String> {
+    if w == 0 || h == 0 || w.checked_mul(h).and_then(|n| n.checked_mul(4)) != Some(px.len()) {
+        return Err(format!("{} bytes for a {w}x{h} RGBA picture", px.len()));
+    }
     // SAFETY: a plain 2D descriptor of a supported format and a positive size.
     let d = unsafe {
         MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
@@ -180,9 +183,6 @@ fn rgba8(dev: &Dev, w: usize, h: usize, px: &[u8]) -> Result<Tex, String> {
     };
     d.setUsage(MTLTextureUsage::ShaderRead);
     let t = dev.newTextureWithDescriptor(&d).ok_or_else(|| format!("Metal made no {w}x{h} texture"))?;
-    if px.len() != w * h * 4 {
-        return Err(format!("{} bytes for a {w}x{h} RGBA picture", px.len()));
-    }
     let region = MTLRegion { origin: MTLOrigin { x: 0, y: 0, z: 0 }, size: MTLSize { width: w, height: h, depth: 1 } };
     // SAFETY: px holds w*h tightly packed RGBA texels and stays alive for the call; the region is the whole texture, which
     // no GPU work uses yet.
@@ -534,7 +534,7 @@ impl Shaders {
         // only that a video's picture showed some frame of it.
         let moving = |i: usize| match spec.textures[i] {
             Input::Surface(k) => k == spec.key || videos.has(k),
-            _ => false,
+            Input::None | Input::Photo(_) => false,
         };
         let inputs_fresh = el.shown_inputs.len() == versions.len()
             && (0..versions.len()).all(|i| el.shown_inputs[i] == versions[i] || (moving(i) && el.shown_inputs[i] > 0));

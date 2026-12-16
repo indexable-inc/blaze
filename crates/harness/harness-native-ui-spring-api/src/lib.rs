@@ -32,6 +32,14 @@ impl Spring {
     /// Advance by `dt` seconds towards `target`: the exact solution of the damped oscillator, so any `dt` is stable.
     pub fn step(&mut self, target: f32, tune: Tune, dt: f32) {
         let Tune { omega: w, zeta: z } = tune;
+        if !target.is_finite() || !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        // A disabled or invalid spring has no trajectory to integrate.
+        if !w.is_finite() || w <= 0.0 || !z.is_finite() || z < 0.0 {
+            *self = Self::at(target);
+            return;
+        }
         let x0 = self.x - target;
         let v0 = self.v;
         let (x, v) = if z < 0.999 {
@@ -48,14 +56,20 @@ impl Spring {
             (e * (x0 + b * dt), e * (v0 - w * b * dt))
         } else {
             let q = sqrtf(z * z - 1.0);
-            let (r1, r2) = (-w * (z - q), -w * (z + q));
+            // z - q rounds to zero at high damping. Its reciprocal form keeps the slow mode moving.
+            let (r1, r2) = (-w / (z + q), -w * (z + q));
             let c2 = (v0 - r1 * x0) / (r2 - r1);
             let c1 = x0 - c2;
             let (e1, e2) = (expf(r1 * dt), expf(r2 * dt));
             (c1 * e1 + c2 * e2, c1 * r1 * e1 + c2 * r2 * e2)
         };
-        self.x = target + x;
-        self.v = v;
+        let position = target + x;
+        // Extreme finite scene parameters can overflow the intermediate products.
+        *self = if position.is_finite() && v.is_finite() {
+            Self { x: position, v }
+        } else {
+            Self::at(target)
+        };
     }
 
     #[must_use]

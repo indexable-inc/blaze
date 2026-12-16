@@ -45,6 +45,20 @@ pub struct Input {
 /// only on every other 120 Hz vsync. The margin absorbs vsync jitter.
 const REDUCED_RATE_MARGIN: f64 = 0.002;
 
+impl SurfaceConfig {
+    // Keep invalid measurements out of persistent animator state. A missing
+    // dimension is empty and a missing display interval means no replay.
+    fn normalized(mut self) -> Self {
+        let finite = |v: f64| if v.is_finite() { v } else { 0. };
+        let length = |v: f64| finite(v).max(0.);
+        self.viewport = Vec2::new(length(self.viewport.x), length(self.viewport.y));
+        self.content = Vec2::new(length(self.content.x), length(self.content.y));
+        self.origin = Vec2::new(finite(self.origin.x), finite(self.origin.y));
+        self.frame_interval = length(self.frame_interval);
+        self
+    }
+}
+
 fn geometry(config: &SurfaceConfig) -> Geometry {
     // A non-scrolling axis gets content == viewport, so the animator has no
     // range on it; the removed NSScrollView driver sized its document the same
@@ -65,7 +79,11 @@ fn geometry(config: &SurfaceConfig) -> Geometry {
             ),
         },
         clip_size: config.viewport,
-        points_per_pixel: config.points_per_pixel,
+        points_per_pixel: if config.points_per_pixel.is_normal() && config.points_per_pixel > 0. {
+            config.points_per_pixel
+        } else {
+            1.
+        },
         flipped: true,
         allows_horizontal_stretching: config.axes[0],
         allows_vertical_stretching: config.axes[1],
@@ -130,6 +148,7 @@ pub struct Engine {
 
 impl Engine {
     pub fn new(config: SurfaceConfig, mutation: Mutation) -> Self {
+        let config = config.normalized();
         let geometry = geometry(&config);
         Self {
             geometry,
@@ -167,6 +186,7 @@ impl Engine {
     ///   or snap-back in flight handles the change itself (the animator
     ///   rebuilds its momentum from the new offset).
     pub fn configure(&mut self, config: SurfaceConfig) {
+        let config = config.normalized();
         let geometry = geometry(&config);
         if !same_geometry(&geometry, &self.geometry) {
             self.geometry = geometry;
@@ -199,6 +219,11 @@ impl Engine {
     /// tracking and momentum start with it). Its effect lands at the next
     /// [`Self::advance`].
     pub fn wheel(&mut self, input: Input, now: f64) {
+        if !now.is_finite() || !input.timestamp.is_finite()
+            || !input.delta.x.is_finite() || !input.delta.y.is_finite()
+        {
+            return;
+        }
         // AppKit's display link delivers the tick for vsync T one refresh
         // early (at T - period, `targetTimestamp` = T), so by `now` every tick
         // for a vsync up to `now + period` has consumed what was queued.
@@ -218,6 +243,9 @@ impl Engine {
     /// last tick (a draw outside the display link) changes nothing. Returns
     /// the clip origin.
     pub fn advance(&mut self, t: f64) -> Vec2 {
+        if !t.is_finite() {
+            return self.animator.origin();
+        }
         // The real frame's timestamp replaces the grid tick nearest to it, so
         // the replayed grid re-anchors on the display link every frame
         // instead of drifting from it.
@@ -240,7 +268,8 @@ impl Engine {
     /// more than two seconds (a hidden window) is crossed in one tick.
     fn catch_up(&mut self, until: f64) {
         const MAX_GAP: f64 = 2.;
-        if self.period <= 0. || !self.last_tick.is_finite() || until - self.last_tick > MAX_GAP {
+        // A grid finer than our timestamp tolerance cannot distinguish adjacent ticks.
+        if self.period <= 1e-6 || !self.last_tick.is_finite() || until - self.last_tick > MAX_GAP {
             return;
         }
         while self.last_tick + self.period <= until + 1e-6 {
@@ -253,7 +282,11 @@ impl Engine {
             if self.animator.preferred_frame_rate().is_some() {
                 return;
             }
-            self.tick(self.last_tick + self.period);
+            let next = self.last_tick + self.period;
+            if next <= self.last_tick {
+                return;
+            }
+            self.tick(next);
         }
     }
 
@@ -261,10 +294,10 @@ impl Engine {
     fn tick(&mut self, t: f64) {
         self.last_tick = t;
         self.animator.on_timer(t);
-        if let Some(rate) = self.animator.preferred_frame_rate()
-            && t - self.last_advance < 1. / rate - REDUCED_RATE_MARGIN
-        {
-            return;
+        if let Some(rate) = self.animator.preferred_frame_rate() {
+            if t - self.last_advance < 1. / rate - REDUCED_RATE_MARGIN {
+                return;
+            }
         }
         self.last_advance = t;
         let before = self.animator.origin();

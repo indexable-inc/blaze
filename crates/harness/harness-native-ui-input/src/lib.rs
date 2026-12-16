@@ -135,7 +135,7 @@ pub fn install(world: WorldRef<'_>) {
         .each_iter(move |it, row, (c, s, l)| {
             let (e, w) = (it.entity(row), it.world());
             let Some(p) = w.try_get::<&PointerState>(|p| *p) else { return };
-            scroller(e, w, *c, *s, *l, p, topmost.get(), it.delta_time());
+            scroller(e, w, *c, *s, *l, (p, topmost.get()), it.delta_time());
         });
 }
 
@@ -143,8 +143,7 @@ pub fn install(world: WorldRef<'_>) {
 /// (they widen; only when what is on top is the scroll or inside it), a press on its knob taking hold of it and a press on
 /// its track paging toward the press (a glide on the `ui.spring.scroller_page` spring), the held knob scrolling in
 /// proportion as the pointer moves. It writes `ScrollState` itself; a host that runs a scroll's physics adopts that.
-#[allow(clippy::too_many_arguments)]
-fn scroller(e: EntityView<'_>, w: WorldRef<'_>, c: Scroller, s: ScrollState, l: Laid, p: PointerState, top: Option<u64>, dt: f32) {
+fn scroller(e: EntityView<'_>, w: WorldRef<'_>, c: Scroller, s: ScrollState, l: Laid, (p, top): (PointerState, Option<u64>), dt: f32) {
     let Some(x) = e.try_cloned::<&ScrollExtent>() else { return };
     let st = e.try_cloned::<&ScrollerState>().unwrap_or_default();
     let was = e.try_cloned::<&ScrollerGrip>().unwrap_or_default();
@@ -174,9 +173,9 @@ fn scroller(e: EntityView<'_>, w: WorldRef<'_>, c: Scroller, s: ScrollState, l: 
         // The press is taken once, however many passes the frame runs.
         g.held = true;
         let part = top.map(|t| w.entity_from_id(t)).filter(|t| t.parent().is_some_and(|q| q.id() == e.id()));
-        if let Some(part) = part.and_then(|t| t.try_cloned::<&ScrollerPart>())
-            && let Some(ax) = geom(part.axis)
-        {
+        let hit = part.and_then(|t| t.try_cloned::<&ScrollerPart>())
+            .and_then(|part| geom(part.axis).map(|ax| (part, ax)));
+        if let Some((part, ax)) = hit {
             let along = [p.x, p.y][part.axis.index()];
             let knob = ax.knob_at(part.axis);
             g.page = 0;
@@ -195,9 +194,8 @@ fn scroller(e: EntityView<'_>, w: WorldRef<'_>, c: Scroller, s: ScrollState, l: 
     let mut next = s;
     for a in axes {
         let i = a.index();
-        if g.drag == axis_bit(a)
-            && let Some(ax) = geom(a)
-        {
+        let drag = if g.drag == axis_bit(a) { geom(a) } else { None };
+        if let Some(ax) = drag {
             let to = ax.scroll_for([p.x, p.y][i] - g.grab);
             if (to - at[i]).abs() > 0.01 {
                 if i == 0 { next.x = to } else { next.y = to }
@@ -249,10 +247,10 @@ fn reach(e: EntityView<'_>) -> (Level, Option<Laid>) {
     let (level, above) = reach(p);
     match own {
         Some(l) if l > level => (l, None),
-        _ => {
+        Some(_) | None => {
             let mine = match (p.has(Clip::id()), p.try_cloned::<&Laid>()) {
                 (true, Some(c)) => Some(above.map_or(c, |a| within(a, c))),
-                _ => above,
+                (false, _) | (true, None) => above,
             };
             (level, mine)
         }

@@ -108,6 +108,9 @@ A crate is the nearest directory above the file, under crates/, that holds a Car
 by its path under crates/ (`blaze-cargo`, `harness/harness-native`).
 "#;
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -230,7 +233,7 @@ impl Kind {
     const fn instead(self) -> &'static str {
         match self {
             Kind::Alias => INSTEAD_ALIAS,
-            _ => INSTEAD,
+            Kind::String | Kind::Str | Kind::Boxed | Kind::Anyhow => INSTEAD,
         }
     }
 
@@ -373,7 +376,7 @@ fn untyped_items(text: &str, bin_root: bool) -> Vec<(usize, Kind)> {
                         let rest = text[end..].trim_start();
                         let rest = rest.strip_prefix("r#").unwrap_or(rest);
                         let named = rest.bytes().next().is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
-                        if named && let Some(close) = signature_end(text, end) {
+                        if let Some(close) = signature_end(text, end).filter(|_| named) {
                             let found = untyped_errors(&text[end..close]);
                             if found.contains(&true) {
                                 line += text[counted..at].matches('\n').count();
@@ -383,10 +386,9 @@ fn untyped_items(text: &str, bin_root: bool) -> Vec<(usize, Kind)> {
                         }
                     }
                     "type" if !main_module => {
-                        if let Some(close) = signature_end(text, end)
-                            && let Some(eq) = alias_eq(&text[end..close])
-                            && untyped_errors(&text[end + eq + 1..close]).contains(&true)
-                        {
+                        if signature_end(text, end).is_some_and(|close| {
+                            alias_eq(&text[end..close]).is_some_and(|eq| untyped_errors(&text[end + eq + 1..close]).contains(&true))
+                        }) {
                             line += text[counted..at].matches('\n').count();
                             counted = at;
                             out.push((line, Kind::Alias));
@@ -443,9 +445,9 @@ fn untyped_errors(signature: &str) -> [bool; 4] {
                         }
                     }
                     "Result" if after.starts_with('<') => {
-                        if let Some(args) = type_args(after)
-                            && args.len() >= 2
-                            && let Some(kind) = args.last().copied().and_then(error_kind)
+                        if let Some(kind) = type_args(after)
+                            .filter(|args| args.len() >= 2)
+                            .and_then(|args| args.last().copied().and_then(error_kind))
                         {
                             found[kind.column()] = true;
                         }
@@ -780,7 +782,7 @@ fn main_with(tests: &Tests, it: &Args) {
     }
     let text = render(&counts);
     if it.command == "write" {
-        if let Err(e) = std::fs::write(root.join(LIST), &text) {
+        if let Err(e) = atomic::write(&root.join(LIST), text.as_bytes()) {
             fail(SCRIPT, &format!("{LIST} is not written: {e}"));
         }
         println!("{SCRIPT}: wrote {LIST}: {}", summary(&counts));
@@ -1149,9 +1151,11 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 

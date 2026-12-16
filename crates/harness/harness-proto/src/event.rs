@@ -503,7 +503,7 @@ impl<A: Allocator + Clone> Detail<A> {
             status: s("status"),
             ms: match (t.u64("started_ms"), t.u64("ended_ms")) {
                 (Some(a), Some(b)) => Some(b.saturating_sub(a)),
-                _ => None,
+                (None, _) | (Some(_), None) => None,
             },
             code: s("code"),
             effects: Effect::list_from_json(t.list("effects"), alloc.clone()),
@@ -553,7 +553,16 @@ impl<A: Allocator> Body<A> {
             | Self::ToolCall { block, .. }
             | Self::ToolResult { block, .. }
             | Self::ToolDetail(Detail { block, .. }) => Some(block.as_str()),
-            _ => None,
+            Self::Session { .. }
+            | Self::Models { .. }
+            | Self::Choice { .. }
+            | Self::Context(_)
+            | Self::Plan { .. }
+            | Self::User { .. }
+            | Self::Busy { .. }
+            | Self::Note { .. }
+            | Self::Error { .. }
+            | Self::TurnEnd { .. } => None,
         }
     }
 

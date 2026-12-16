@@ -181,10 +181,13 @@ pub(super) fn graph(path: &str, text: &str) -> Result<Graph, ReachError> {
         let id = string(pkg, "id", path, "string `id`", "a package")?.to_owned();
         let name = string(pkg, "name", path, "string `name`", &id)?.to_owned();
         let version = string(pkg, "version", path, "string `version`", &id)?.to_owned();
-        let source = match field(pkg, "source", path, "`source`", &id)? {
-            Value::Null => None,
-            Value::Text(it) => Some(it.as_str().to_owned()),
-            _ => return Err(ReachError::Shape { path: path.to_owned(), what: "`source` string or null", at: id }),
+        let source = field(pkg, "source", path, "`source`", &id)?;
+        let source = if matches!(source, Value::Null) {
+            None
+        } else {
+            Some(source.as_str().ok_or_else(|| ReachError::Shape {
+                path: path.to_owned(), what: "`source` string or null", at: id.clone(),
+            })?.to_owned())
         };
         let manifest = string(pkg, "manifest_path", path, "string `manifest_path`", &id)?.replace('\\', "/");
         let vendor = source.is_none() && manifest.contains("/vendor/");
@@ -194,7 +197,9 @@ pub(super) fn graph(path: &str, text: &str) -> Result<Graph, ReachError> {
                 binaries.push(id.clone());
             }
         }
-        pkgs.insert(id, Pkg { name, version, source, vendor, member: false });
+        if pkgs.insert(id.clone(), Pkg { name, version, source, vendor, member: false }).is_some() {
+            return Err(ReachError::Shape { path: path.to_owned(), what: "unique package id", at: id });
+        }
     }
     for member in array(&doc, "workspace_members", path, "`workspace_members` array", "the top level")? {
         let id = member.as_str().ok_or_else(|| ReachError::Shape { path: path.to_owned(), what: "string id", at: "`workspace_members`".to_owned() })?;
@@ -216,16 +221,26 @@ pub(super) fn graph(path: &str, text: &str) -> Result<Graph, ReachError> {
             }
             let mut kinds = Kinds::default();
             for kind in array(dep, "dep_kinds", path, "`dep_kinds` array", id)? {
-                match field(kind, "kind", path, "`kind`", id)? {
-                    Value::Null => kinds.built = true,
-                    Value::Text(it) if it.as_str() == "build" => kinds.built = true,
-                    Value::Text(it) if it.as_str() == "dev" => kinds.dev = true,
-                    _ => return Err(ReachError::Shape { path: path.to_owned(), what: "`kind` of null, \"build\" or \"dev\"", at: id.to_owned() }),
+                let value = field(kind, "kind", path, "`kind`", id)?;
+                if matches!(value, Value::Null) || value.as_str() == Some("build") {
+                    kinds.built = true;
+                } else if value.as_str() == Some("dev") {
+                    kinds.dev = true;
+                } else {
+                    return Err(ReachError::Shape { path: path.to_owned(), what: "`kind` of null, \"build\" or \"dev\"", at: id.to_owned() });
                 }
+            }
+            if !kinds.built && !kinds.dev {
+                return Err(ReachError::Shape { path: path.to_owned(), what: "nonempty dep_kinds", at: id.to_owned() });
             }
             out.push((to.to_owned(), kinds));
         }
-        edges.insert(id.to_owned(), out);
+        if edges.insert(id.to_owned(), out).is_some() {
+            return Err(ReachError::Shape { path: path.to_owned(), what: "unique resolve node", at: id.to_owned() });
+        }
+    }
+    if let Some(id) = pkgs.keys().find(|id| !edges.contains_key(*id)) {
+        return Err(ReachError::Shape { path: path.to_owned(), what: "resolve node for package", at: id.clone() });
     }
     match binaries.as_slice() {
         [one] => Ok(Graph { binary: one.clone(), pkgs, edges }),
@@ -405,11 +420,10 @@ pub(super) fn parse_held(text: &str) -> Result<Held, ReachError> {
             return Err(bad(line, raw, "an empty or repeated pair"));
         }
     }
-    let empty = pairs.is_empty() && reached.is_none() && with_tests.is_none();
     match (reached, with_tests) {
         (Some(reached), Some(with_tests)) => Ok(Held { reached, with_tests, pairs }),
-        _ if empty => Ok(Held::default()),
-        _ => Err(bad(0, "", "a list without both count lines (`(reached)` and `(with tests)`)")),
+        (None, None) if pairs.is_empty() => Ok(Held::default()),
+        (None, _) | (Some(_), None) => Err(bad(0, "", "a list without both count lines (`(reached)` and `(with tests)`)")),
     }
 }
 
@@ -661,9 +675,9 @@ pub(super) fn run(tree: &dyn Tree, root: &std::path::Path, what: &str, metadata:
                 return Err(format!("{}\nthirdparty: a write only lowers the lists; {} findings above it cannot", raising.join("\n"), raising.len()));
             }
             if !verdict.end_state {
-                std::fs::write(root.join(RATCHET), render_held(&verdict.now)).map_err(|e| format!("{RATCHET} is not written: {e}"))?;
+                super::atomic::write(&root.join(RATCHET), render_held(&verdict.now).as_bytes()).map_err(|e| format!("{RATCHET} is not written: {e}"))?;
             }
-            std::fs::write(root.join(TESTS), render_tests(&verdict.now, &verdict.tests_why)).map_err(|e| format!("{TESTS} is not written: {e}"))?;
+            super::atomic::write(&root.join(TESTS), render_tests(&verdict.now, &verdict.tests_why).as_bytes()).map_err(|e| format!("{TESTS} is not written: {e}"))?;
             println!("thirdparty: wrote {TESTS}{}", if verdict.end_state { "" } else { " and the ratchet" });
             Ok(())
         }

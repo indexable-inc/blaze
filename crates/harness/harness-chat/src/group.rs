@@ -100,7 +100,10 @@ impl Act {
         match self {
             Act::Search if n == 1 => _ = out.str("searched once"),
             Act::Search => _ = out.str("searched ").int(n).str(" times"),
-            _ => _ = out.str(past).char(' ').int(n).char(' ').str(if n == 1 { one } else { many }),
+            Act::Edit | Act::Write | Act::Delete | Act::Build | Act::Shell | Act::Spawn | Act::Query | Act::Fetch
+            | Act::Cell | Act::Other | Act::Read | Act::List | Act::Skill | Act::Wait => {
+                out.str(past).char(' ').int(n).char(' ').str(if n == 1 { one } else { many });
+            }
         }
     }
 
@@ -119,7 +122,10 @@ impl Act {
         match self {
             Act::Search if n == 1 => _ = out.str("couldn't search"),
             Act::Search => _ = out.str("couldn't search ").int(n).str(" times"),
-            _ => _ = out.str("couldn't ").str(base).char(' ').int(n).char(' ').str(if n == 1 { one } else { many }),
+            Act::Edit | Act::Write | Act::Delete | Act::Build | Act::Shell | Act::Spawn | Act::Query | Act::Fetch
+            | Act::Cell | Act::Other | Act::Read | Act::List | Act::Skill | Act::Wait => {
+                out.str("couldn't ").str(base).char(' ').int(n).char(' ').str(if n == 1 { one } else { many });
+            }
         }
     }
 
@@ -366,7 +372,7 @@ fn draws<A: Allocator>(ui: &Value<A>) -> bool {
     match ui {
         Value::List(a) => a.iter().any(draws),
         Value::Map(o) => o.contains_key("type"),
-        _ => false,
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_) | Value::Bytes(_) => false,
     }
 }
 
@@ -410,7 +416,7 @@ pub fn call<A: Allocator + Copy, B: Allocator + Copy>(t: &Transcript<A>, i: usiz
                     fails.extend(core::iter::repeat_n(a, n));
                     why.push(plain(&r.text, alloc));
                 }
-                _ => {
+                Some(_) | None => {
                     acts.extend(core::iter::repeat_n(a, n));
                     names.extend(tool_targets(name, input).filter_map(|t| name_of(a, t, alloc)).map(|n| (a, n)));
                 }
@@ -474,7 +480,7 @@ fn name_of<A: Allocator>(act: Act, target: &str, alloc: A) -> Option<String<A>> 
         }
         Act::Fetch => t.split("://").nth(1).and_then(|r| r.split('/').next()).map(|host| String::from_str_in(host, alloc)),
         Act::Spawn => Some(cut(t, 32, alloc)),
-        _ => None,
+        Act::Query | Act::Search | Act::Cell | Act::Other | Act::Skill | Act::Wait => None,
     }
 }
 
@@ -548,7 +554,7 @@ fn quiet<A: Allocator>(it: &Item<A>) -> bool {
     match it {
         Item::Text { text, .. } => text.trim().is_empty(),
         Item::Thinking { .. } => true,
-        _ => false,
+        Item::Tool { .. } | Item::User { .. } | Item::Note { .. } | Item::Error { .. } | Item::TurnEnd { .. } => false,
     }
 }
 

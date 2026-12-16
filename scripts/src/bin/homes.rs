@@ -66,6 +66,9 @@ their key, every field non-empty:
     tools/homes.txt             <concept>  <crate dir>  <path::item or module>   key: concept
 "#;
 
+#[path = "thirdparty/atomic.rs"]
+mod atomic;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -572,7 +575,7 @@ fn orphans(root: &Path, write: bool) {
             fail(SCRIPT, &format!("{ORPHANS} does not read, so its reasons cannot be kept:\n  {}", said.join("\n  ")));
         }
         let text = render_orphans(&graph, &rows);
-        if let Err(e) = std::fs::write(root.join(ORPHANS), text) {
+        if let Err(e) = atomic::write(&root.join(ORPHANS), text.as_bytes()) {
             fail(SCRIPT, &format!("{ORPHANS} is not written: {e}"));
         }
         println!("{SCRIPT}: wrote {ORPHANS}: {count} orphans of {} packages", graph.packages.len());
@@ -1045,17 +1048,19 @@ fn path_literal_problems(root: &Path) -> Result<Vec<PathLiteralProblem>, ReadErr
     let mut files: Vec<String> = Vec::new();
     while let Some((dir, depth)) = stack.pop() {
         if depth >= MAX_SCAN_DEPTH {
-            continue;
+            return Err(ReadError::Unreadable { path: dir, why: format!("scan depth reached {MAX_SCAN_DEPTH}") });
         }
         let unreadable = |e: std::io::Error| ReadError::Unreadable { path: dir.clone(), why: e.to_string() };
         let mut entries: Vec<(String, bool, bool)> = Vec::new();
         for entry in std::fs::read_dir(root.join(&dir)).map_err(unreadable)? {
             let entry = entry.map_err(unreadable)?;
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = entry.file_name().into_string().map_err(|bad| ReadError::Unreadable {
+                path: dir.clone(), why: format!("non-UTF-8 entry {bad:?}"),
+            })?;
             if matches!(name.as_str(), "target" | ".git") {
                 continue;
             }
-            let Ok(ft) = entry.file_type() else { continue };
+            let ft = entry.file_type().map_err(unreadable)?;
             let rel = format!("{dir}/{name}");
             entries.push((rel, ft.is_dir(), ft.is_file() && name.ends_with(".rs")));
         }
@@ -1071,7 +1076,9 @@ fn path_literal_problems(root: &Path) -> Result<Vec<PathLiteralProblem>, ReadErr
     files.sort();
     let mut out = Vec::new();
     for rel in files {
-        let Some(text) = read_file(root, &rel)? else { continue };
+        let text = read_file(root, &rel)?.ok_or_else(|| ReadError::Unreadable {
+            path: rel.clone(), why: "file disappeared during scan".to_owned(),
+        })?;
         out.extend(path_literal_problems_in_source(&rel, &text));
     }
     Ok(out)
@@ -1335,17 +1342,19 @@ fn maker_site_problems(root: &Path) -> Result<Vec<MakerSiteProblem>, ReadError> 
     let mut files: Vec<String> = Vec::new();
     while let Some((dir, depth)) = stack.pop() {
         if depth >= MAX_SCAN_DEPTH {
-            continue;
+            return Err(ReadError::Unreadable { path: dir, why: format!("scan depth reached {MAX_SCAN_DEPTH}") });
         }
         let unreadable = |e: std::io::Error| ReadError::Unreadable { path: dir.clone(), why: e.to_string() };
         let mut entries: Vec<(String, bool, bool)> = Vec::new();
         for entry in std::fs::read_dir(root.join(&dir)).map_err(unreadable)? {
             let entry = entry.map_err(unreadable)?;
-            let name = entry.file_name().to_string_lossy().into_owned();
+            let name = entry.file_name().into_string().map_err(|bad| ReadError::Unreadable {
+                path: dir.clone(), why: format!("non-UTF-8 entry {bad:?}"),
+            })?;
             if matches!(name.as_str(), "target" | ".git") {
                 continue;
             }
-            let Ok(ft) = entry.file_type() else { continue };
+            let ft = entry.file_type().map_err(unreadable)?;
             let rel = format!("{dir}/{name}");
             entries.push((rel, ft.is_dir(), ft.is_file() && name.ends_with(".rs")));
         }
@@ -1361,7 +1370,9 @@ fn maker_site_problems(root: &Path) -> Result<Vec<MakerSiteProblem>, ReadError> 
     files.sort();
     let mut out = Vec::new();
     for rel in files {
-        let Some(text) = read_file(root, &rel)? else { continue };
+        let text = read_file(root, &rel)?.ok_or_else(|| ReadError::Unreadable {
+            path: rel.clone(), why: "file disappeared during scan".to_owned(),
+        })?;
         out.extend(maker_site_problems_in_source(&rel, &text));
     }
     Ok(out)
@@ -1737,9 +1748,11 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 

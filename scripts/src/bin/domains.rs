@@ -50,7 +50,7 @@
 
 use std::{
     collections::BTreeMap,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
 use blaze_script::{
@@ -139,31 +139,8 @@ fn test_path(parts: &[String]) -> bool {
         || name.ends_with("_test.rs")
 }
 
-/// `(root / "crates").rglob("*.rs")`, sorted as Python sorts paths (part by part), each as its
-/// parts from the root. Directories that are links are not entered, as rglob does not.
-fn rust_files(root: &Path) -> Vec<Vec<String>> {
-    let mut out = Vec::new();
-    let mut todo = vec![vec!["crates".to_owned()]];
-    // Bounded: each directory is listed once, and links to directories are not followed.
-    while let Some(dir) = todo.pop() {
-        let full: PathBuf = dir.iter().fold(root.to_path_buf(), |path, part| path.join(part));
-        let Ok(listed) = std::fs::read_dir(&full) else { continue };
-        for entry in listed.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let mut parts = dir.clone();
-            parts.push(name.clone());
-            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
-            if name.ends_with(".rs") {
-                out.push(parts.clone());
-            }
-            if is_dir {
-                todo.push(parts);
-            }
-        }
-    }
-    out.sort();
-    out
-}
+#[path = "thirdparty/walk.rs"]
+mod walk;
 
 /// What the tree holds: each domain's sites, and each file that names a hasher that is not
 /// BLAKE3 outside tests, with the first line that does and what it names.
@@ -174,23 +151,15 @@ struct Found {
     envs: BTreeMap<String, String>,
 }
 
-fn sites(p: &Patterns, root: &Path) -> BTreeMap<String, Vec<Site>> {
-    scan(p, root).domains
-}
-
 fn scan(p: &Patterns, root: &Path) -> Found {
     let mut found: BTreeMap<String, Vec<Site>> = BTreeMap::new();
     let mut hashers: BTreeMap<String, (usize, &'static str)> = BTreeMap::new();
     let mut envs: BTreeMap<String, String> = BTreeMap::new();
-    for parts in rust_files(root) {
-        if parts.iter().any(|part| part == "target") {
-            continue;
-        }
+    for parts in walk::rust_files(root) {
         let in_test_file = test_path(&parts);
         let full = parts.iter().fold(root.to_path_buf(), |path, part| path.join(part));
-        // `read_text(errors="replace")`: what is not UTF-8 becomes U+FFFD.
-        let Ok(bytes) = std::fs::read(&full) else { fail(SCRIPT, &format!("{} could not be read", full.display())) };
-        let text = universal_newlines(String::from_utf8_lossy(&bytes).into_owned());
+        let text = universal_newlines(std::fs::read_to_string(&full)
+            .unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", full.display()))));
         let lines: Vec<&str> = text.split('\n').collect();
         // From a `#[cfg(test)]` module on, the rest of the file is its tests (they come last);
         // a `#[cfg(test)]` on another item covers the item's first line.
@@ -215,8 +184,10 @@ fn scan(p: &Patterns, root: &Path) -> Found {
                     found.entry(domain.to_owned()).or_default().push(Site { path: parts.join("/"), line: at + 1, test });
                 }
             }
-            if !test && let Some(named) = hasher_in(line) {
-                hashers.entry(parts.join("/")).or_insert((at + 1, named));
+            if !test {
+                if let Some(named) = hasher_in(line) {
+                    hashers.entry(parts.join("/")).or_insert((at + 1, named));
+                }
             }
             if !test && line.contains("\"BLAZE_") {
                 for name in envs_in(line) {
@@ -322,7 +293,7 @@ fn stem(domain: &str) -> &str {
     }
     match named.strip_suffix([' ', '-']) {
         Some(rest) if !rest.is_empty() => rest,
-        _ => body,
+        Some(_) | None => body,
     }
 }
 
@@ -468,9 +439,9 @@ fn problems(p: &Patterns, root: &Path) -> (Vec<String>, usize) {
     let mut out = Vec::new();
     let Found { domains: found, hashers, envs } = scan(p, root);
     let domain_count = found.len();
-    match std::fs::read(root.join(LEDGER)) {
-        Ok(bytes) => {
-            let doc = universal_newlines(String::from_utf8_lossy(&bytes).into_owned());
+    match std::fs::read_to_string(root.join(LEDGER)) {
+        Ok(text) => {
+            let doc = universal_newlines(text);
             out.extend(ledger_problems(&found, &hashers, &doc));
             out.extend(env_problems(&envs, &doc));
         }
@@ -511,12 +482,11 @@ fn problems(p: &Patterns, root: &Path) -> (Vec<String>, usize) {
 }
 
 pub(crate) fn run_cli(args: &[String]) {
-    let first = args.first().map(String::as_str).unwrap_or_default();
+    let [first] = args else { fail(SCRIPT, "expected one JSON argument") };
     let args = input::parse::<Args>(first, SCRIPT);
     let p = Patterns::new();
     // `Path(root).resolve()`.
-    let root: PathBuf =
-        std::fs::canonicalize(&args.root).unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(&args.root));
+    let root = std::fs::canonicalize(&args.root).unwrap_or_else(|e| fail(SCRIPT, &format!("{}: {e}", args.root)));
     if !root.join("crates").is_dir() {
         fail(SCRIPT, &format!("{} has no crates/ directory", root.display()));
     }
@@ -531,9 +501,10 @@ pub(crate) fn run_cli(args: &[String]) {
     println!("{SCRIPT}: each is under a cache of {LEDGER} with its grain, and each hasher that is not BLAKE3 has its class there");
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os().skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("non-UTF-8 argument {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 

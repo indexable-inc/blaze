@@ -508,10 +508,10 @@ fn resolve_native_version(harness: &Path, root: &Path) -> Result<String, String>
         harness.join("Cargo.toml"),
         root.join("Cargo.toml"),
     ] {
-        if candidate.is_file()
-            && let Some(ver) = read_toml_package_version(&candidate)?
-        {
-            return Ok(ver);
+        if candidate.try_exists().map_err(|e| format!("reading {}: {e}", candidate.display()))? {
+            if let Some(ver) = read_toml_package_version(&candidate)? {
+                return Ok(ver);
+            }
         }
     }
     Err(format!(
@@ -558,24 +558,39 @@ fn make_app(app: &Path, name: &str, ident: &str, binary: &Path) -> Result<(), St
 }
 
 fn remove_dir_if_exists(path: &Path) -> Result<(), String> {
-    if path.exists() || fs::symlink_metadata(path).is_ok() {
-        fs::remove_dir_all(path).map_err(|e| format!("removing {}: {e}", path.display()))?;
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("removing {}: {e}", path.display())),
     }
-    Ok(())
 }
 
-/// Atomically swaps `staging` into `dest`, backing up any existing `dest` into `backup` and
-/// restoring `backup` if the replacement rename fails. Returns `Ok(true)` if `work` is safe to
-/// remove, or `Err` (leaving `backup` intact if rollback also failed).
+fn finish_staging(result: Result<(), String>, work: &Path, backup: &Path) -> Result<(), String> {
+    if let Err(why) = &result {
+        match fs::symlink_metadata(backup) {
+            Ok(_) => return result,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{why}; inspecting {}: {e}", backup.display())),
+        }
+    }
+    if let Err(cleanup) = remove_dir_if_exists(work) {
+        return Err(match result {
+            Ok(()) => cleanup,
+            Err(why) => format!("{why}; {cleanup}"),
+        });
+    }
+    result
+}
+
+/// Back up the destination before replacement. Preserve the backup on failed rollback.
 fn swap_bundle(staging: &Path, dest: &Path, backup: &Path) -> Result<(), String> {
-    let had_existing = dest.exists();
+    let had_existing = dest.try_exists().map_err(|e| format!("inspecting {}: {e}", dest.display()))?;
     if had_existing {
-        remove_dir_if_exists(backup)?;
         fs::rename(dest, backup)
             .map_err(|e| format!("backup {} -> {}: {e}", dest.display(), backup.display()))?;
     }
     if let Err(err) = fs::rename(staging, dest) {
-        if had_existing && backup.exists() {
+        if had_existing {
             if let Err(restore_err) = fs::rename(backup, dest) {
                 return Err(format!(
                     "swap {} -> {} failed ({err}); rollback from {} also failed ({restore_err}); previous app preserved at {}",
@@ -600,7 +615,6 @@ fn fetch(args: &Args, root: &Path) -> Result<(), String> {
     }
     fs::create_dir_all(&version_dir).map_err(|e| format!("mkdir {}: {e}", version_dir.display()))?;
     let work = version_dir.join(format!(".fetch-{}", std::process::id()));
-    remove_dir_if_exists(&work)?;
     fs::create_dir(&work).map_err(|e| format!("mkdir {}: {e}", work.display()))?;
 
     let result = (|| -> Result<(), String> {
@@ -642,20 +656,15 @@ fn fetch(args: &Args, root: &Path) -> Result<(), String> {
         if !top.join("Release").join(FRAMEWORK).is_dir() {
             return Err(format!("extract {}: no Release/{FRAMEWORK} in {}", archive.display(), top.display()));
         }
-        let backup = work.join("previous-dist");
-        swap_bundle(&top, &dist, &backup)?;
         fs::write(
-            dist.join(".verified"),
+            top.join(".verified"),
             format!("{}\nsha1 {PIN_SHA1}\nversion {PIN_VERSION}\n", verified_line()),
         )
         .map_err(|e| format!("writing .verified: {e}"))?;
-        Ok(())
+        swap_bundle(&top, &dist, &work.join("previous-dist"))
     })();
 
-    if result.is_ok() {
-        remove_dir_if_exists(&work)?;
-    }
-    result?;
+    finish_staging(result, &work, &work.join("previous-dist"))?;
     write_stdout_line(&format!("cef: {PIN_VERSION} verified at {}", dist.display()));
     Ok(())
 }
@@ -681,11 +690,18 @@ fn bundle(args: &Args, root: &Path) -> Result<(), String> {
         ));
     }
     let app = out.join(format!("{APP}.app"));
-    let pid = std::process::id();
-    let staging = out.join(format!(".{APP}.app.new-{pid}"));
-    let backup = out.join(format!(".{APP}.app.prev-{pid}"));
-    remove_dir_if_exists(&staging)?;
-    make_app(&staging, APP, BUNDLE_ID, &binary)?;
+    let work = out.join(format!(".{APP}.bundle-{}", std::process::id()));
+    fs::create_dir(&work).map_err(|e| format!("mkdir {}: {e}", work.display()))?;
+    let staging = work.join(format!("{APP}.app"));
+    let backup = work.join("previous");
+    let result = stage_browser(root, &staging, &binary, &dist).and_then(|()| swap_bundle(&staging, &app, &backup));
+    finish_staging(result, &work, &backup)?;
+    write_stdout_line(&format!("cef: bundled {}", app.display()));
+    Ok(())
+}
+
+fn stage_browser(root: &Path, staging: &Path, binary: &Path, dist: &Path) -> Result<(), String> {
+    make_app(staging, APP, BUNDLE_ID, binary)?;
 
     let frameworks = staging.join("Contents/Frameworks");
     fs::create_dir(&frameworks).map_err(|e| format!("mkdir {}: {e}", frameworks.display()))?;
@@ -699,7 +715,7 @@ fn bundle(args: &Args, root: &Path) -> Result<(), String> {
     for (suffix, ident) in HELPERS {
         let name = format!("{APP} Helper{suffix}");
         let helper = frameworks.join(format!("{name}.app"));
-        make_app(&helper, &name, &format!("{BUNDLE_ID}.helper{ident}"), &binary)?;
+        make_app(&helper, &name, &format!("{BUNDLE_ID}.helper{ident}"), binary)?;
         helpers.push(helper);
     }
 
@@ -753,9 +769,6 @@ fn bundle(args: &Args, root: &Path) -> Result<(), String> {
         DEFAULT_CMD_TIMEOUT,
     )?;
 
-    swap_bundle(&staging, &app, &backup)?;
-    remove_dir_if_exists(&backup)?;
-    write_stdout_line(&format!("cef: bundled {}", app.display()));
     Ok(())
 }
 
@@ -767,16 +780,16 @@ fn install(args: &Args, root: &Path) -> Result<(), String> {
     if app.extension().and_then(|s| s.to_str()) != Some("app") {
         return Err(format!("install: destination {} must end in .app", app.display()));
     }
-    if app.exists() {
+    if app.try_exists().map_err(|e| format!("inspecting {}: {e}", app.display()))? {
         let plist = app.join("Contents/Info.plist");
-        let plist_s = plist.to_string_lossy().into_owned();
-        let ok = run_within(
-            &["plutil", "-extract", "CFBundleIdentifier", "raw", "-o", "-", &plist_s],
+        let plist_s = plist.to_str().ok_or_else(|| format!("non-UTF-8 plist path {plist:?}"))?;
+        let ident = run_step(
+            "read installed bundle ID",
+            &["plutil", "-extract", "CFBundleIdentifier", "raw", "-o", "-", plist_s],
             root,
             Duration::from_secs(10),
-        )
-        .is_ok_and(|ran| ran.status == 0 && ran.out().trim() == NATIVE_BUNDLE_ID);
-        if !ok {
+        )?;
+        if ident.trim() != NATIVE_BUNDLE_ID {
             return Err(format!("install: {} is not a harness app; refusing to replace it", app.display()));
         }
     }
@@ -806,10 +819,9 @@ fn install(args: &Args, root: &Path) -> Result<(), String> {
 
     let version = resolve_native_version(&harness, root)?;
     let work = parent.join(format!(".harness-install-{}", std::process::id()));
-    remove_dir_if_exists(&work)?;
     fs::create_dir(&work).map_err(|e| format!("mkdir {}: {e}", work.display()))?;
 
-    let backup = work.join("previous.app");
+    let backup = work.join("previous");
     let install_result = (|| -> Result<(), String> {
         let app_name = app
             .file_name()
@@ -826,11 +838,11 @@ fn install(args: &Args, root: &Path) -> Result<(), String> {
             .map_err(|e| format!("writing Info.plist: {e}"))?;
         fs::write(contents.join("PkgInfo"), b"APPL????")
             .map_err(|e| format!("writing PkgInfo: {e}"))?;
-        let path_env = std::env::var("PATH").unwrap_or_default();
+        let path_env = std::env::var("PATH").map_err(|e| format!("reading PATH: {e}"))?;
         fs::write(resources.join("tool-path"), &path_env)
             .map_err(|e| format!("writing tool-path: {e}"))?;
 
-        let bun_resolved = fs::canonicalize(&bun).unwrap_or(bun);
+        let bun_resolved = fs::canonicalize(&bun).map_err(|e| format!("resolving {}: {e}", bun.display()))?;
         let binaries = [
             ("harness-native", out.join("harness-native")),
             ("harness", out.join("harness")),
@@ -924,13 +936,7 @@ fn install(args: &Args, root: &Path) -> Result<(), String> {
         swap_bundle(&staging, &app, &backup)
     })();
 
-    // Clean up staging workdir ONLY when it does not hold an un-restored backup.
-    if install_result.is_ok() || !backup.exists() {
-        match remove_dir_if_exists(&work) {
-            Ok(()) | Err(_) => {}
-        }
-    }
-    install_result?;
+    finish_staging(install_result, &work, &backup)?;
 
     let app_s = app.to_string_lossy().into_owned();
     run_step(
@@ -1024,7 +1030,9 @@ fn selftest() {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| blaze_script::fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}")))).collect();
     match args.first().map(String::as_str) {
         Some("selftest") if args.len() == 1 => {
             selftest();
@@ -1034,11 +1042,11 @@ fn main() {
             write_stdout_line(DOC);
             return;
         }
-        _ if args.len() > 1 => {
+        Some(_) if args.len() > 1 => {
             write_stderr_line(DOC);
             fail(SCRIPT, "expected at most one JSON argument or `selftest`");
         }
-        _ => {}
+        Some(_) | None => {}
     }
     let raw = args.first().map_or("{}", String::as_str);
     let parsed: Args = input::parse(raw, SCRIPT);

@@ -81,7 +81,8 @@ fn write_recipe_schema<P: Put + ?Sized>(recipe: &'static Recipe, out: &mut P) {
     match recipe {
         Recipe::Prim { kind, .. } => match kind {
             Prim::Bool => _ = out.str("[\"bool\"]"),
-            Prim::U8 | Prim::U16 | Prim::U32 | Prim::U64 | Prim::Ptr => _ = out.str("[\"uint\"]"),
+            Prim::U8 | Prim::U16 | Prim::U32 | Prim::U64 => _ = out.str("[\"uint\"]"),
+            Prim::Ptr => _ = out.str("null"),
             Prim::I8 | Prim::I16 | Prim::I32 | Prim::I64 => _ = out.str("[\"int\"]"),
             Prim::F32 | Prim::F64 => _ = out.str("[\"float\"]"),
             Prim::Str => _ = out.str("[\"string\"]"),
@@ -155,7 +156,8 @@ unsafe fn write_recipe_value<P: Put + ?Sized>(recipe: &'static Recipe, ptr: *con
                 Prim::U8 => _ = out.int(*ptr),
                 Prim::U16 => _ = out.int(ptr.cast::<u16>().read_unaligned()),
                 Prim::U32 => _ = out.int(ptr.cast::<u32>().read_unaligned()),
-                Prim::U64 | Prim::Ptr => _ = out.int(ptr.cast::<u64>().read_unaligned()),
+                Prim::Ptr => _ = out.str("null"),
+                Prim::U64 => _ = out.int(ptr.cast::<u64>().read_unaligned()),
                 Prim::I8 => _ = out.int(*ptr.cast::<i8>()),
                 Prim::I16 => _ = out.int(ptr.cast::<i16>().read_unaligned()),
                 Prim::I32 => _ = out.int(ptr.cast::<i32>().read_unaligned()),
@@ -203,21 +205,22 @@ unsafe fn write_recipe_value<P: Put + ?Sized>(recipe: &'static Recipe, ptr: *con
                 }
                 out.str("}");
             }
-            Recipe::Enum { kind, consts, tag, .. } => {
-                let raw: i64 = match tag {
-                    Recipe::Prim { kind: Prim::I8, .. } => i64::from(*ptr.cast::<i8>()),
-                    Recipe::Prim { kind: Prim::I16, .. } => i64::from(ptr.cast::<i16>().read_unaligned()),
-                    Recipe::Prim { kind: Prim::I32, .. } => i64::from(ptr.cast::<i32>().read_unaligned()),
-                    Recipe::Prim { kind: Prim::I64, .. } => ptr.cast::<i64>().read_unaligned(),
-                    _ => match tag.size() {
-                        1 => i64::from(*ptr),
-                        2 => i64::from(ptr.cast::<u16>().read_unaligned()),
-                        4 => i64::from(ptr.cast::<u32>().read_unaligned()),
-                        _ => ptr.cast::<i64>().read_unaligned(),
-                    },
+            Recipe::Enum { kind, consts, size, .. } => {
+                // A single-variant enum can have no storage even when its
+                // tag recipe says u64. Compare signed constants by their bits.
+                let (raw, mask) = match *size {
+                    0 => (0, 0),
+                    1 => (i64::from(*ptr), i64::from(u8::MAX)),
+                    2 => (i64::from(ptr.cast::<u16>().read_unaligned()), i64::from(u16::MAX)),
+                    4 => (i64::from(ptr.cast::<u32>().read_unaligned()), i64::from(u32::MAX)),
+                    8 => (ptr.cast::<i64>().read_unaligned(), -1),
+                    _ => {
+                        out.str("null");
+                        return;
+                    }
                 };
                 if *kind == EnumKind::Enum {
-                    if let Some(&(name, _)) = consts.iter().find(|&&(_, v)| v == raw) {
+                    if let Some(&(name, _)) = consts.iter().find(|&&(_, v)| (v & mask) == raw) {
                         out.json_str(name);
                         return;
                     }
@@ -288,7 +291,7 @@ unsafe fn write_recipe_value<P: Put + ?Sized>(recipe: &'static Recipe, ptr: *con
                                 write_recipe_value(d, data_ptr, out);
                                 out.str("}");
                             }
-                            _ => _ = out.json_str(v.name),
+                            (None, _) | (Some(_), true) => _ = out.json_str(v.name),
                         }
                     } else {
                         out.str("null");
@@ -308,22 +311,24 @@ impl<P: Put + ?Sized> fmt::Write for FmtPut<'_, P> {
     }
 }
 
-/// Patch a live value described by `recipe` from a parsed `blaze_data::Value`.
+/// Validate with no destination before applying the entire patch.
 ///
 /// # Safety
-/// `ptr` must point to a live, mutable, properly aligned value matching `recipe`.
+/// A supplied destination must point to a live, mutable, properly aligned value matching `recipe`.
 unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
     recipe: &'static Recipe,
-    ptr: *mut u8,
+    dst: Option<*mut u8>,
     val: &Value<A>,
 ) -> bool {
-    // SAFETY: caller guarantees `ptr` points to a live mutable value described by `recipe`.
+    // SAFETY: caller guarantees each supplied destination points to a live mutable value described by `recipe`.
     unsafe {
         match recipe {
             Recipe::Prim { kind, .. } => match kind {
                 Prim::Bool => match val.as_bool() {
                     Some(b) => {
-                        *ptr.cast::<bool>() = b;
+                        if let Some(ptr) = dst {
+                            *ptr.cast::<bool>() = b;
+                        }
                         true
                     }
                     None => false,
@@ -332,68 +337,91 @@ unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
                     .as_f64()
                     .and_then(|n| if n >= 0.0 && n <= f64::from(u8::MAX) { Some(n as u8) } else { None })
                     .is_some_and(|v| {
-                        *ptr = v;
+                        if let Some(ptr) = dst {
+                            *ptr = v;
+                        }
                         true
                     }),
                 Prim::U16 => val
                     .as_f64()
                     .and_then(|n| if n >= 0.0 && n <= f64::from(u16::MAX) { Some(n as u16) } else { None })
                     .is_some_and(|v| {
-                        ptr.cast::<u16>().write_unaligned(v);
+                        if let Some(ptr) = dst {
+                            ptr.cast::<u16>().write_unaligned(v);
+                        }
                         true
                     }),
                 Prim::U32 => val
                     .as_f64()
                     .and_then(|n| if n >= 0.0 && n <= f64::from(u32::MAX) { Some(n as u32) } else { None })
                     .is_some_and(|v| {
-                        ptr.cast::<u32>().write_unaligned(v);
+                        if let Some(ptr) = dst {
+                            ptr.cast::<u32>().write_unaligned(v);
+                        }
                         true
                     }),
-                Prim::U64 | Prim::Ptr => val
+                Prim::Ptr => false,
+                Prim::U64 => val
                     .as_u64()
                     .or_else(|| val.as_f64().and_then(|n| if n >= 0.0 { Some(n as u64) } else { None }))
                     .is_some_and(|v| {
-                        ptr.cast::<u64>().write_unaligned(v);
+                        if let Some(ptr) = dst {
+                            ptr.cast::<u64>().write_unaligned(v);
+                        }
                         true
                     }),
                 Prim::I8 => val
                     .as_f64()
                     .and_then(|n| if n >= f64::from(i8::MIN) && n <= f64::from(i8::MAX) { Some(n as i8) } else { None })
                     .is_some_and(|v| {
-                        *ptr.cast::<i8>() = v;
+                        if let Some(ptr) = dst {
+                            *ptr.cast::<i8>() = v;
+                        }
                         true
                     }),
                 Prim::I16 => val
                     .as_f64()
                     .and_then(|n| if n >= f64::from(i16::MIN) && n <= f64::from(i16::MAX) { Some(n as i16) } else { None })
                     .is_some_and(|v| {
-                        ptr.cast::<i16>().write_unaligned(v);
+                        if let Some(ptr) = dst {
+                            ptr.cast::<i16>().write_unaligned(v);
+                        }
                         true
                     }),
                 Prim::I32 => val
                     .as_f64()
                     .and_then(|n| if n >= f64::from(i32::MIN) && n <= f64::from(i32::MAX) { Some(n as i32) } else { None })
                     .is_some_and(|v| {
-                        ptr.cast::<i32>().write_unaligned(v);
+                        if let Some(ptr) = dst {
+                            ptr.cast::<i32>().write_unaligned(v);
+                        }
                         true
                     }),
                 Prim::I64 => val
                     .as_i64()
                     .or_else(|| val.as_f64().map(|n| n as i64))
                     .is_some_and(|v| {
-                        ptr.cast::<i64>().write_unaligned(v);
+                        if let Some(ptr) = dst {
+                            ptr.cast::<i64>().write_unaligned(v);
+                        }
                         true
                     }),
-                Prim::F32 => val.as_f64().is_some_and(|n| {
-                    ptr.cast::<f32>().write_unaligned(n as f32);
+                Prim::F32 => val.as_f64().map(|n| n as f32).filter(|n| n.is_finite()).is_some_and(|n| {
+                    if let Some(ptr) = dst {
+                        ptr.cast::<f32>().write_unaligned(n);
+                    }
                     true
                 }),
-                Prim::F64 => val.as_f64().is_some_and(|n| {
-                    ptr.cast::<f64>().write_unaligned(n);
+                Prim::F64 => val.as_f64().filter(|n| n.is_finite()).is_some_and(|n| {
+                    if let Some(ptr) = dst {
+                        ptr.cast::<f64>().write_unaligned(n);
+                    }
                     true
                 }),
                 Prim::Str => val.as_str().is_some_and(|s| {
-                    *ptr.cast::<ScriptString>() = ScriptString::from(s);
+                    if let Some(ptr) = dst {
+                        *ptr.cast::<ScriptString>() = ScriptString::from(s);
+                    }
                     true
                 }),
             },
@@ -404,7 +432,7 @@ unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
                 }
                 let stride = elem.size();
                 for (i, item) in items.iter().enumerate() {
-                    if !patch_recipe_value(elem, ptr.add(i * stride), item) {
+                    if !patch_recipe_value(elem, dst.map(|p| p.add(i * stride)), item) {
                         return false;
                     }
                 }
@@ -416,13 +444,13 @@ unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
                     let Some(f) = fields.iter().find(|f| f.name == k.as_str()) else {
                         return false;
                     };
-                    if !patch_recipe_value(f.ty, ptr.add(f.offset), v) {
+                    if !patch_recipe_value(f.ty, dst.map(|p| p.add(f.offset)), v) {
                         return false;
                     }
                 }
                 true
             }
-            Recipe::Enum { kind, consts, tag, .. } => {
+            Recipe::Enum { kind, consts, size, .. } => {
                 let raw = if let Some(name) = val.as_str() {
                     let Some(&(_, v)) = consts.iter().find(|&&(n, _)| n == name) else {
                         return false;
@@ -436,11 +464,13 @@ unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
                 } else {
                     return false;
                 };
-                match tag.size() {
-                    1 => *ptr = raw as u8,
-                    2 => ptr.cast::<u16>().write_unaligned(raw as u16),
-                    4 => ptr.cast::<u32>().write_unaligned(raw as u32),
-                    _ => ptr.cast::<i64>().write_unaligned(raw),
+                match (*size, dst) {
+                    (0, _) | (1 | 2 | 4 | 8, None) => {}
+                    (1, Some(ptr)) => *ptr = raw as u8,
+                    (2, Some(ptr)) => ptr.cast::<u16>().write_unaligned(raw as u16),
+                    (4, Some(ptr)) => ptr.cast::<u32>().write_unaligned(raw as u32),
+                    (8, Some(ptr)) => ptr.cast::<i64>().write_unaligned(raw),
+                    _ => return false,
                 }
                 true
             }
@@ -449,34 +479,43 @@ unsafe fn patch_recipe_value<A: core::alloc::Allocator>(
     }
 }
 
-/// Walk dotted `member_path` through `Recipe::Struct` and write numeric `value`.
+/// Resolve the path before creating any missing component storage.
 ///
 /// # Safety
-/// `ptr` must point to a live, mutable, properly aligned value matching `recipe`.
+/// A non-null pointer returned by `ensure` must be a live mutable value matching `recipe`.
 unsafe fn write_numeric_member(
     mut recipe: &'static Recipe,
-    mut ptr: *mut u8,
+    ensure: impl FnOnce() -> *mut u8,
     member_path: &str,
     value: f32,
 ) -> Result<(), MemberError> {
-    // SAFETY: offsets come from `offset_of!` inside `Recipe::Struct`.
-    unsafe {
-        for seg in member_path.split('.') {
-            if seg.is_empty() {
-                return Err(MemberError::NoMember);
-            }
-            let Recipe::Struct { fields, .. } = recipe else {
-                return Err(MemberError::NoMember);
-            };
-            let Some(f) = fields.iter().find(|f| f.name == seg) else {
-                return Err(MemberError::NoMember);
-            };
-            ptr = ptr.add(f.offset);
-            recipe = f.ty;
+    let mut offset = 0usize;
+    for seg in member_path.split('.') {
+        if seg.is_empty() {
+            return Err(MemberError::NoMember);
         }
-        let Recipe::Prim { kind, .. } = recipe else {
-            return Err(MemberError::NotANumber);
+        let Recipe::Struct { fields, .. } = recipe else {
+            return Err(MemberError::NoMember);
         };
+        let Some(f) = fields.iter().find(|f| f.name == seg) else {
+            return Err(MemberError::NoMember);
+        };
+        offset = offset.checked_add(f.offset).ok_or(MemberError::NoMember)?;
+        recipe = f.ty;
+    }
+    let Recipe::Prim { kind, .. } = recipe else {
+        return Err(MemberError::NotANumber);
+    };
+    if matches!(kind, Prim::Bool | Prim::Ptr | Prim::Str) {
+        return Err(MemberError::NotANumber);
+    }
+    let base = ensure();
+    if base.is_null() {
+        return Err(MemberError::NoData);
+    }
+    // SAFETY: offsets come from `offset_of!` inside the matching struct recipe.
+    unsafe {
+        let ptr = base.add(offset);
         match kind {
             Prim::F32 => ptr.cast::<f32>().write_unaligned(value),
             Prim::F64 => ptr.cast::<f64>().write_unaligned(f64::from(value)),
@@ -548,6 +587,9 @@ impl WorldRef<'_> {
         member_path: &str,
         value: f32,
     ) -> Result<(), MemberError> {
+        if !value.is_finite() {
+            return Err(MemberError::NotANumber);
+        }
         if component.as_bytes().contains(&0) {
             return Err(MemberError::NulInName);
         }
@@ -562,7 +604,7 @@ impl WorldRef<'_> {
                 return Err(MemberError::NoComponent);
             };
             let size = core_mut.comps[idx].size;
-            if size == 0 {
+            if size == 0 || !core_mut.can_borrow(idx, ent, true) {
                 return Err(MemberError::NoData);
             }
             let recipe = core_mut.comps[idx].recipe;
@@ -570,12 +612,9 @@ impl WorldRef<'_> {
             let cid = core_mut.comps[idx].cid;
             let comp_entity = core_mut.comps[idx].entity;
             let alloc = core_mut.alloc;
-            let ptr = ensure_fn(core_mut.ecs_mut(), ent, alloc);
-            if ptr.is_null() {
-                return Err(MemberError::NoData);
-            }
-            // SAFETY: `ptr` points to `component` storage on `ent` matching `recipe`.
-            unsafe { write_numeric_member(recipe, ptr, member_path, value)? };
+            let ensure = || ensure_fn(core_mut.ecs_mut(), ent, alloc);
+            // SAFETY: the getter and recipe belong to the same component registration.
+            unsafe { write_numeric_member(recipe, ensure, member_path, value)? };
             (cid, comp_entity)
         };
         WorldCore::fire_observers(
@@ -592,31 +631,33 @@ impl WorldRef<'_> {
     pub fn schema_json_into<P: Put + ?Sized>(self, out: &mut P, _alloc: Alloc<'_>) {
         // SAFETY: `self.core` is live for `'a`.
         let core = unsafe { self.core.as_ref() };
-        let mut indices: Vec<usize> = (0..core.comps.len()).collect();
-        indices.sort_unstable_by(|&a, &b| core.comps[a].name.cmp(core.comps[b].name));
+        // A caller-supplied Put can register components and reallocate the
+        // registry. Keep only static metadata across calls into the sink.
+        let mut entries: Vec<_> = core.comps.iter()
+            .map(|c| (c.name, c.recipe, c.size, c.host_owned))
+            .collect();
+        entries.sort_unstable_by_key(|entry| entry.0);
         out.str("{\"components\":{");
-        for (i, &idx) in indices.iter().enumerate() {
-            let c = &core.comps[idx];
+        for (i, &(name, recipe, size, _)) in entries.iter().enumerate() {
             if i > 0 {
                 out.str(",");
             }
-            out.json_str(c.name).str(":");
-            if c.size == 0 {
+            out.json_str(name).str(":");
+            if size == 0 {
                 out.str("null");
             } else {
-                write_recipe_schema(c.recipe, out);
+                write_recipe_schema(recipe, out);
             }
         }
         out.str("},\"host\":[");
         let mut first = true;
-        for &idx in &indices {
-            let c = &core.comps[idx];
-            if c.host_owned {
+        for &(name, _, _, host_owned) in &entries {
+            if host_owned {
                 if !first {
                     out.str(",");
                 }
                 first = false;
-                out.json_str(c.name);
+                out.json_str(name);
             }
         }
         out.str("]}");
@@ -726,7 +767,10 @@ impl WorldRef<'_> {
         }
         out.str(",\"components\":{");
         let mut first = true;
-        for c in &core.comps {
+        for (idx, c) in core.comps.iter().enumerate() {
+            if !core.can_borrow(idx, e, false) {
+                return Err(ReflectError::Entity { path });
+            }
             let ptr = (c.get_inherited_ptr)(core.ecs(), e, core.alloc);
             if ptr.is_null() {
                 continue;
@@ -784,13 +828,17 @@ impl WorldRef<'_> {
             let ensure_fn = core_mut.comps[idx].ensure_mut_ptr;
             let cid = core_mut.comps[idx].cid;
             let comp_entity = core_mut.comps[idx].entity;
+            // SAFETY: validation has no destination and cannot write.
+            if !core_mut.can_borrow(idx, ent, true) || !unsafe { patch_recipe_value(recipe, None, &parsed) } {
+                return Err(ReflectError::DoesNotFit { component, json });
+            }
             let w_alloc = core_mut.alloc;
             let ptr = ensure_fn(core_mut.ecs_mut(), ent, w_alloc);
             if ptr.is_null() {
                 return Err(ReflectError::DoesNotFit { component, json });
             }
             // SAFETY: `ptr` points to live mutable component storage matching `recipe`.
-            let ok = unsafe { patch_recipe_value(recipe, ptr, &parsed) };
+            let ok = unsafe { patch_recipe_value(recipe, Some(ptr), &parsed) };
             if !ok {
                 return Err(ReflectError::DoesNotFit { component, json });
             }
@@ -871,7 +919,10 @@ impl WorldRef<'_> {
                 return false;
             }
             // SAFETY: `ptr` points to live mutable variable storage matching `entry.recipe`.
-            unsafe { patch_recipe_value(entry.recipe, ptr, &parsed) }
+            unsafe {
+                patch_recipe_value(entry.recipe, None, &parsed)
+                    && patch_recipe_value(entry.recipe, Some(ptr), &parsed)
+            }
         };
         if updated {
             WorldCore::notify_var_changed(self.core, path);

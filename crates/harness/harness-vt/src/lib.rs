@@ -98,7 +98,6 @@ impl From<VtUnderline> for UnderlineStyle {
 
 /// One cell of the grid, its text in the allocator [`Term::rows_in`] was given.
 #[derive(PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct Cell<'a> {
     /// Its whole grapheme cluster ("" for a blank or a spacer).
     pub text: String<Alloc<'a>>,
@@ -233,7 +232,6 @@ pub enum MouseFormat {
 
 /// The modes input and drawing care about.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct Modes {
     pub app_cursor: bool,
     pub app_keypad: bool,
@@ -321,7 +319,8 @@ pub struct Term {
 // SAFETY: a `Term` is made only from a `SharedAlloc` (`Term::new`), so every `Alloc` it and its terminal hold names a
 // `Sync` allocator (blaze-own's invariant for `SharedAlloc`), and blaze-vt keeps no thread-bound state (no `Rc`, no
 // thread-local): moving the whole value to another thread moves nothing a thread owns. `&mut self` (or the caller's
-// lock) keeps all use on one thread at a time; `Term` is not `Sync`.
+// lock) keeps all use on one thread at a time; `Term` is not `Sync`. Never expose a mutable
+// reference to the terminal: safe code could replace it with one backed by a thread-local allocator.
 unsafe impl Send for Term {}
 
 /// `t` as `term`'s default colours; colours a program set by OSC stay.
@@ -371,19 +370,19 @@ impl Term {
         &self.term
     }
 
-    pub fn raw_mut(&mut self) -> &mut Terminal<'static> {
-        &mut self.term
-    }
-
     /// Takes the effects into [`Changes`].
     fn note_effects(&mut self) {
         let effects = self.term.take_effects();
         for e in effects.iter() {
-            match e {
-                Effect::Bell => self.changes.bells = self.changes.bells.saturating_add(1),
-                Effect::TitleChanged => self.changes.title = true,
-                Effect::PwdChanged => self.changes.pwd = true,
-                _ => self.changes.unhandled = self.changes.unhandled.saturating_add(1),
+            // Effect is non-exhaustive. Count unknown effects alongside known unhandled ones.
+            if matches!(e, Effect::Bell) {
+                self.changes.bells = self.changes.bells.saturating_add(1);
+            } else if matches!(e, Effect::TitleChanged) {
+                self.changes.title = true;
+            } else if matches!(e, Effect::PwdChanged) {
+                self.changes.pwd = true;
+            } else {
+                self.changes.unhandled = self.changes.unhandled.saturating_add(1);
             }
         }
     }
@@ -650,13 +649,13 @@ impl Term {
                 blank_run += 1;
                 continue;
             }
+            if !s.is_empty() {
+                s.try_push_str("\n")?;
+            }
             for _ in 0..blank_run {
                 s.try_push_str("\n")?;
             }
             blank_run = 0;
-            if !s.is_empty() {
-                s.try_push_str("\n")?;
-            }
             s.try_push_str(&line)?;
         }
         Ok(s)

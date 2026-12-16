@@ -296,13 +296,9 @@ fn ws_members_of(
 /// members) and skips `vendor`, `target`, `tests`, `benches`, and `examples`.
 fn discover_crate_dirs(tree: &dyn Tree, top: &str) -> Result<Vec<String>, DepsError> {
     const SKIP: [&str; 5] = ["vendor", "target", "tests", "benches", "examples"];
-    const MAX_DEPTH: usize = 6;
     let mut out = Vec::new();
-    let mut stack: Vec<(String, usize)> = vec![(top.to_owned(), 0)];
-    while let Some((dir, depth)) = stack.pop() {
-        if depth > MAX_DEPTH {
-            continue;
-        }
+    let mut stack = vec![top.to_owned()];
+    while let Some(dir) = stack.pop() {
         for name in tree.child_dirs(&dir)? {
             if name.starts_with('.') || SKIP.contains(&name.as_str()) {
                 continue;
@@ -311,7 +307,7 @@ fn discover_crate_dirs(tree: &dyn Tree, top: &str) -> Result<Vec<String>, DepsEr
             if tree.read(&manifest_path(&child))?.is_some() {
                 out.push(child);
             } else {
-                stack.push((child, depth + 1));
+                stack.push(child);
             }
         }
     }

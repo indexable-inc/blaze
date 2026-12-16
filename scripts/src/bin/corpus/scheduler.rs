@@ -103,10 +103,18 @@ impl DepGraph {
         for spec in specs {
             let id = crate_id(&spec.name, &spec.version);
             let mut deps = Vec::new();
-            if spec.project.is_none()
-                && let Ok(versions) = index.get(&spec.name)
-                && let Some(ver) = versions.iter().find(|v| v.vers == spec.version)
-            {
+            let version = if spec.project.is_none() {
+                match index.get(&spec.name) {
+                    Ok(versions) => versions.into_iter().find(|v| v.vers == spec.version),
+                    Err(e) => {
+                        super::write_stderr(&format!("corpus: missing dependency metadata for {id}: {e}\n"));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(ver) = version {
                 for dep in &ver.deps {
                     if dep.kind == "dev" || dep.optional {
                         continue;
@@ -122,7 +130,7 @@ impl DepGraph {
                             })
                             .max_by(|(a, _), (b, _)| match (a, b) {
                                 (Some(sa), Some(sb)) => sa.cmp_ver(sb),
-                                _ => std::cmp::Ordering::Equal,
+                                (None, _) | (Some(_), None) => std::cmp::Ordering::Equal,
                             });
                         if let Some((_, dep_id)) = matched {
                             deps.push(dep_id.clone());
@@ -192,7 +200,10 @@ pub(crate) fn compute_cluster_id(
         FailKind::ScopeRefusal { refusal_tag } => {
             format!("{}|scope|{}", fail_layer.as_str(), normalize_error_text(refusal_tag))
         }
-        _ => format!("{}|{}|{}", fail_layer.as_str(), fail_kind.tag(), cleaned_sig),
+        FailKind::None | FailKind::CompileError { .. } | FailKind::FetchError { .. }
+        | FailKind::BlockedBy { .. } | FailKind::SkippedPlatform => {
+            format!("{}|{}|{}", fail_layer.as_str(), fail_kind.tag(), cleaned_sig)
+        }
     };
 
     let digest = fnv1a_64(hash_input.as_bytes());
@@ -254,7 +265,7 @@ pub(crate) struct TopoScheduler<P: SchedulerPolicy = ShippedSchedulerPolicy> {
     graph: DepGraph,
     selected: BTreeSet<String>,
     remaining_deps: BTreeMap<String, usize>,
-    ready: Vec<String>,
+    ready: std::collections::BinaryHeap<(u64, std::cmp::Reverse<String>)>,
     in_flight: BTreeSet<String>,
     passed: BTreeSet<String>,
     direct_failures: BTreeMap<String, DirectFailure>,
@@ -276,7 +287,7 @@ impl<P: SchedulerPolicy> TopoScheduler<P> {
     ) -> TopoScheduler<P> {
         let selected: BTreeSet<String> = selected_ids.iter().cloned().collect();
         let mut remaining_deps = BTreeMap::new();
-        let mut ready = Vec::new();
+        let mut ready = std::collections::BinaryHeap::new();
 
         for id in &selected {
             let unsatisfied = graph.node(id).map_or(0, |node| {
@@ -287,11 +298,11 @@ impl<P: SchedulerPolicy> TopoScheduler<P> {
             });
             remaining_deps.insert(id.clone(), unsatisfied);
             if unsatisfied == 0 {
-                ready.push(id.clone());
+                ready.push((graph.node(id).map_or(1, |n| n.weight), std::cmp::Reverse(id.clone())));
             }
         }
 
-        let mut sched = TopoScheduler {
+        TopoScheduler {
             graph,
             selected,
             remaining_deps,
@@ -303,31 +314,18 @@ impl<P: SchedulerPolicy> TopoScheduler<P> {
             prior_passed_skipped: prior_passed.len(),
             executed_count: 0,
             _policy: std::marker::PhantomData,
-        };
-        sched.sort_ready_lpt();
-        sched
+        }
     }
 
     fn weight_of(&self, id: &str) -> u64 {
         self.graph.node(id).map_or(1, |n| n.weight)
     }
 
-    /// Keeps `ready` sorted so `pop()` yields the heaviest-weight crate first (LPT),
-    /// breaking ties deterministically by lexicographically smaller crate ID.
-    fn sort_ready_lpt(&mut self) {
-        let graph = &self.graph;
-        self.ready.sort_by(|a, b| {
-            let wa = graph.node(a).map_or(1, |n| n.weight);
-            let wb = graph.node(b).map_or(1, |n| n.weight);
-            wa.cmp(&wb).then_with(|| b.cmp(a))
-        });
-    }
-
     /// Claims the next ready crate (all in-corpus dependencies passed, heaviest weight first).
     /// Returns `None` if all remaining crates are in-flight or blocked; breaks any rare metadata
     /// cycle deterministically if no crates are in-flight and unresolved nodes remain.
     pub(crate) fn next_ready(&mut self) -> Option<String> {
-        while let Some(id) = self.ready.pop() {
+        while let Some((_, std::cmp::Reverse(id))) = self.ready.pop() {
             if self.blocked.contains_key(&id)
                 || self.passed.contains(&id)
                 || self.direct_failures.contains_key(&id)
@@ -371,7 +369,6 @@ impl<P: SchedulerPolicy> TopoScheduler<P> {
         self.in_flight.remove(id);
         self.passed.insert(id.to_owned());
         let rdeps: Vec<String> = self.graph.rdeps_of(id).to_vec();
-        let mut woke_any = false;
         for rdep in rdeps {
             if !self.selected.contains(&rdep) || self.blocked.contains_key(&rdep) {
                 continue;
@@ -383,13 +380,9 @@ impl<P: SchedulerPolicy> TopoScheduler<P> {
                     && !self.direct_failures.contains_key(&rdep)
                     && !self.in_flight.contains(&rdep)
                 {
-                    self.ready.push(rdep);
-                    woke_any = true;
+                    self.ready.push((self.weight_of(&rdep), std::cmp::Reverse(rdep)));
                 }
             }
-        }
-        if woke_any {
-            self.sort_ready_lpt();
         }
     }
 
@@ -407,7 +400,6 @@ impl<P: SchedulerPolicy> TopoScheduler<P> {
             // Planted-bug mode: treat failure as unlocking downstream crates instead of blocking them,
             // wasting runs on doomed dependents and failing to attribute blocked_by blast radius!
             let rdeps: Vec<String> = self.graph.rdeps_of(&root_id).to_vec();
-            let mut woke_any = false;
             for rdep in rdeps {
                 if !self.selected.contains(&rdep) {
                     continue;
@@ -419,13 +411,9 @@ impl<P: SchedulerPolicy> TopoScheduler<P> {
                         && !self.direct_failures.contains_key(&rdep)
                         && !self.in_flight.contains(&rdep)
                     {
-                        self.ready.push(rdep);
-                        woke_any = true;
+                        self.ready.push((self.weight_of(&rdep), std::cmp::Reverse(rdep)));
                     }
                 }
-            }
-            if woke_any {
-                self.sort_ready_lpt();
             }
             return Vec::new();
         }
@@ -457,10 +445,7 @@ impl<P: SchedulerPolicy> TopoScheduler<P> {
                 queue.push_back(next_rdep.clone());
             }
         }
-        // Remove newly blocked crates from the ready queue.
-        if !newly_blocked.is_empty() {
-            self.ready.retain(|id| !self.blocked.contains_key(id));
-        }
+        // next_ready discards blocked entries lazily.
         newly_blocked
     }
 

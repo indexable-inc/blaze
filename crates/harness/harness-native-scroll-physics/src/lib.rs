@@ -10,7 +10,6 @@
 #![feature(register_tool)]
 #![register_tool(blaze)]
 #![deny(blaze::std_use)]
-#![allow(dead_code)]
 
 mod animator;
 mod engine;

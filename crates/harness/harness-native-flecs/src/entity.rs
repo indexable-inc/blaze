@@ -242,7 +242,7 @@ impl<'a> EntityView<'a> {
         }
         // SAFETY: single-threaded world access.
         let core_mut = unsafe { &mut *self.core.as_ptr() };
-        Q::ptr(core_mut, self.id)
+        crate::query::borrow_component::<Q>(core_mut, self.id)
     }
 
     /// A clone of component `Q` (`&T`), if the entity has it.
@@ -251,7 +251,8 @@ impl<'a> EntityView<'a> {
     where
         Q::C: Clone,
     {
-        // SAFETY: `ptr` returns a live value of the component, read before any structural world change.
+        let _defer = (size_of::<Q::C>() > 0).then(|| crate::query::DeferScope::enter(self.core));
+        // SAFETY: deferral and borrow tracking remain active even if Clone re-enters the world.
         self.ptr::<Q>().map(|p| unsafe { (*p).clone() })
     }
 
@@ -264,7 +265,11 @@ impl<'a> EntityView<'a> {
         // SAFETY: single-threaded world access.
         let core_mut = unsafe { &mut *self.core.as_ptr() };
         let target_ent = target.into_id(core_mut).as_entity()?;
-        core_mut.get_component_pair::<T>(self.id, target_ent)
+        let _defer = crate::query::DeferScope::enter(self.core);
+        // SAFETY: the pair remains in place until Clone returns, even when
+        // it queues a structural change through a nested world callback.
+        let world = unsafe { self.core.as_ref() };
+        world.get_component_pair::<T>(self.id, target_ent).cloned()
     }
 
     /// Iterate direct children in deterministic order (snapshotted so `f` may mutate the world).
@@ -372,8 +377,12 @@ impl<'a> EntityView<'a> {
 
     /// Write full dotted path into `out`.
     pub fn path_into<P: blaze_text::Put + ?Sized>(self, out: &mut P) {
-        // SAFETY: `self.core` is live for `'a`.
-        unsafe { self.core.as_ref() }.entity_path_into(self.id, out);
+        // SAFETY: snapshot the path while the world is borrowed. A caller's
+        // Put implementation can rename or delete entities while writing.
+        let core = unsafe { self.core.as_ref() };
+        let mut path = blaze_own::String::new_in(core.alloc);
+        core.entity_path_into(self.id, &mut path);
+        out.put_str(path.as_str());
     }
 
     /// Set the local name of this entity (scoped to its parent).
@@ -408,8 +417,8 @@ impl<'a> EntityView<'a> {
 
 impl<R> Get<R> for EntityView<'_> {
     fn try_get<Q: Access>(self, f: impl FnOnce(Q::Out<'_>) -> R) -> Option<R> {
-        let p = self.ptr::<Q>()?;
         let _defer = (size_of::<Q::C>() > 0).then(|| crate::query::DeferScope::enter(self.core));
+        let p = self.ptr::<Q>()?;
         // SAFETY: deferral prevents structural table moves while component borrow lives.
         Some(f(unsafe { Q::out(p) }))
     }

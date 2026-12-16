@@ -177,12 +177,16 @@ fn extent(items: &[Item], i: usize) -> [f32; 2] {
 fn place_scrollers(items: &mut [Item], bars: &[Bar]) -> Vec<(usize, [f32; 2])> {
     let extents: Vec<(usize, [f32; 2])> = (0..items.len()).filter(|&i| items[i].scrolls).map(|i| (i, extent(items, i))).collect();
     for b in bars {
-        let measured = extents.iter().find(|(i, _)| *i == b.scroll).map(|(_, x)| *x);
+        // Extents are collected in item order.
+        let measured = match extents.binary_search_by_key(&b.scroll, |&(i, _)| i) {
+            Ok(at) => Some(extents[at].1),
+            Err(_) => None,
+        };
         let s = &items[b.scroll];
         let laid = [s.out.x, s.out.y, s.out.w, s.out.h];
         let geom = match (b.look, b.fed.or(measured)) {
             (Some(c), Some(ext)) => scroller_axis(&c, laid, ext, s.scroll, b.wide, b.part.axis),
-            _ => None,
+            (None, _) | (Some(_), None) => None,
         };
         let show = b.shown && (!b.part.track || b.wide > 0.01);
         match geom.filter(|_| show) {

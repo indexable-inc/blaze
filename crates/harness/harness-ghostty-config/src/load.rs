@@ -16,6 +16,9 @@ use crate::config::{Colors, Config, Layer, PathBytes, Sources, expand, join_in};
 
 /// Includes nest at most this deep (a file including itself stops here).
 pub const MAX_INCLUDE_DEPTH: u8 = 8;
+// Depth alone permits exponential fan-out when a file includes itself repeatedly.
+const MAX_INCLUDES: usize = 1024;
+pub(crate) const MAX_CONFIG_BYTES: usize = 8 * 1024 * 1024;
 
 /// What the machine asks the driver for.
 pub enum Need<'l> {
@@ -72,6 +75,8 @@ impl Show for Warning<'_> {
 /// Why loading stopped.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum LoadError {
+    TooManyIncludes,
+    TooManyBytes,
     /// The allocator refused.
     Alloc(AllocFailure),
     /// [`Load::step`] was given a file nobody asked for.
@@ -89,6 +94,12 @@ impl From<AllocFailure> for LoadError {
 impl Show for LoadError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
+            LoadError::TooManyIncludes => {
+                out.str("harness-ghostty-config: more than ").int(MAX_INCLUDES).str(" config-file directives");
+            }
+            LoadError::TooManyBytes => {
+                out.str("harness-ghostty-config: config and themes exceed ").int(MAX_CONFIG_BYTES).str(" bytes");
+            }
             LoadError::Alloc(f) => {
                 out.str("harness-ghostty-config: the allocator refused while reading the config: ").debug(f);
             }
@@ -145,6 +156,8 @@ pub struct Load<'s, 'a> {
     state: State,
     /// Includes still to read, the next last.
     stack: Vec<Wanted<'a>, Alloc<'a>>,
+    includes_left: usize,
+    bytes_left: usize,
     /// The file asked for and not yet answered.
     asked: Option<Wanted<'a>>,
     /// Whether any of the current layer's own files was there.
@@ -165,6 +178,8 @@ impl<'s, 'a> Load<'s, 'a> {
             src,
             state: State::Layers { layer: 0, next: 0 },
             stack: Vec::new_in(alloc),
+            includes_left: MAX_INCLUDES,
+            bytes_left: MAX_CONFIG_BYTES,
             asked: None,
             layer_found: false,
             layers: [Layer::EMPTY, Layer::EMPTY],
@@ -187,6 +202,9 @@ impl<'s, 'a> Load<'s, 'a> {
     pub fn step(&mut self, event: Event<'_>) -> Result<(), LoadError> {
         let Event::Read(bytes) = event;
         let wanted = self.asked.take().ok_or(LoadError::Unasked)?;
+        if let Some(data) = bytes {
+            self.bytes_left = self.bytes_left.checked_sub(data.len()).ok_or(LoadError::TooManyBytes)?;
+        }
         let text = match bytes.map(core::str::from_utf8) {
             Some(Ok(text)) => Some(text),
             Some(Err(_)) => {
@@ -221,6 +239,7 @@ impl<'s, 'a> Load<'s, 'a> {
                 v = &v[1..v.len() - 1];
             }
             if k == "config-file" {
+                self.includes_left = self.includes_left.checked_sub(1).ok_or(LoadError::TooManyIncludes)?;
                 let (optional, p) = v.strip_prefix('?').map_or((false, v), |p| (true, p));
                 let parent = HostPath::from_bytes(&wanted.path).parent();
                 let path = expand(p, parent, &self.src.home, self.alloc)?;

@@ -144,7 +144,7 @@ impl Lexer<'_> {
         match c {
             Some(b'0') => Ok(false),
             Some(b'1') => Ok(true),
-            _ => Err(PathError { at: self.i - 1, why: PathWhy::BadArcFlag }),
+            Some(_) | None => Err(PathError { at: self.i - 1, why: PathWhy::BadArcFlag }),
         }
     }
 }
@@ -172,7 +172,7 @@ pub fn segments<'a>(d: &str, alloc: Alloc<'a>) -> Result<Vec<Seg, Alloc<'a>>, Pa
         };
         let reflect = |kind: u8| match last_c {
             Some((k, c)) if k == kind => [2.0 * cur[0] - c[0], 2.0 * cur[1] - c[1]],
-            _ => cur,
+            Some(_) | None => cur,
         };
         match up {
             b'M' => {
@@ -320,7 +320,7 @@ pub fn flatten<'a>(
                 // The control polygon bounds the curve; its excess over the chord bounds the flattening error.
                 let poly = dist(a, k1) + dist(k1, k2) + dist(k2, b);
                 let dev = (poly - dist(a, b)).max(0.0);
-                let n = ((dev / tol).sqrt().ceil() as usize + 1).clamp(1, 256);
+                let n = ((dev / tol).sqrt().ceil() as usize).min(255) + 1;
                 for i in 1..=n {
                     let t = i as f64 / n as f64;
                     let u = 1.0 - t;

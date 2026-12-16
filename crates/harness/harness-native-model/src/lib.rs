@@ -458,7 +458,9 @@ impl Msg {
         match self {
             Msg::Rows { answer: Answer::List, .. } => Slot::List,
             Msg::Rows { answer: Answer::Runs, .. } => Slot::Runs,
-            _ => Slot::None,
+            Msg::Rows { answer: Answer::RunsPage { .. } | Answer::RunsFound, .. }
+            | Msg::Link(_) | Msg::Refused(_) | Msg::Data { .. } | Msg::Exit { .. }
+            | Msg::Detached { .. } | Msg::RunData { .. } => Slot::None,
         }
     }
 }
@@ -697,7 +699,7 @@ fn install_with(
             if let Msg::Data { id, bytes } = msg {
                 match &mut data {
                     Some((d, buf)) if *d == id => buf.extend_from_slice(&bytes),
-                    _ => {
+                    Some(_) | None => {
                         flush(&mut data, &mut idx, inbox);
                         data = Some((id, bytes));
                     }
@@ -723,7 +725,9 @@ fn install_with(
                     last_runs = Some(f);
                 }
                 Mail::Plain(Msg::Link(_)) => (last_list, last_runs) = (None, None),
-                _ => {}
+                Mail::Plain(Msg::Refused(_) | Msg::Data { .. } | Msg::Exit { .. } | Msg::Detached { .. }
+                    | Msg::RunData { .. } | Msg::Rows { .. })
+                | Mail::RunsPage { .. } | Mail::RunsFound(_) => {}
             }
             flush(&mut data, &mut idx, inbox);
             inbox.applied = inbox.applied.wrapping_add(1);
@@ -1183,7 +1187,7 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Reco
             (Some("killed"), _) => *w.component_id::<Killed>(),
             (_, Some(_)) => *w.component_id::<Exited>(),
             (Some("exited"), _) => *w.component_id::<Exited>(),
-            _ => *w.component_id::<Running>(),
+            (Some(_) | None, None) => *w.component_id::<Running>(),
         };
         if e.target(Status::id(), 0).is_none_or(|t| *t.id() != status) {
             e.add((Status::id(), status));
@@ -1226,7 +1230,7 @@ fn reconcile(w: WorldRef<'_>, dev: u64, by_id: &mut IdMap<u64>, sessions: &[Reco
         match context {
             Some(context) if e.try_cloned::<&AgentContext>() != Some(context) => { e.set(context); }
             None if e.has(AgentContext::id()) => { e.remove(AgentContext::id()); }
-            _ => {}
+            Some(_) | None => {}
         }
         let past = flag(s, "past").unwrap_or(false);
         if e.has(Past::id()) != past {
@@ -1598,7 +1602,7 @@ pub fn show(world: WorldRef<'_>, pane: u64, obj: Option<u64>) {
         None if p.target(Shows::id(), 0).is_some() => {
             p.remove((Shows::id(), flecs::Wildcard::ID));
         }
-        _ => {}
+        Some(_) | None => {}
     }
 }
 

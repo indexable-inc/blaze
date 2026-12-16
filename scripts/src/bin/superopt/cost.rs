@@ -157,7 +157,7 @@ fn fusion_discount_milli(slice: &AirSlice, idx: usize, isa: TargetIsa) -> u32 {
             }
             0
         }
-        _ => 0,
+        TargetIsa::Any | TargetIsa::Riscv64 => 0,
     }
 }
 
@@ -357,11 +357,11 @@ impl TinyNnueCost {
         }
 
         // Linear output head -> milli-cycle residual
-        let mut out = self.b2;
+        let mut out = i64::from(self.b2);
         for k in 0..NNUE_H2 {
-            out += (h2[k] * i32::from(self.w2[k])) / NNUE_SCALE;
+            out += i64::from((h2[k] * i32::from(self.w2[k])) / NNUE_SCALE);
         }
-        (out, h1, h2)
+        (out.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32, h1, h2)
     }
 
     /// Deterministic binary serialization (`NNUE1` magic + little-endian weights + BLAKE3-256 checksum).
@@ -583,13 +583,13 @@ pub(crate) fn train_nnue_deterministic(
             let target_residual = (s.measured_milli_cycles as i32) - base;
             let feats = TinyNnueCost::extract_sparse_features(&s.slice, s.isa);
             let (pred_res, h1, h2) = model.forward(&feats);
-            let err = (target_residual - pred_res).clamp(-2000, 2000);
+            let err = target_residual.saturating_sub(pred_res).clamp(-2000, 2000);
             if err == 0 {
                 continue;
             }
 
             // Update output bias & L2 weights.
-            model.b2 = (model.b2 + (err / 8)).clamp(-16_000, 16_000);
+            model.b2 = model.b2.saturating_add(err / 8).clamp(-16_000, 16_000);
             let mut dh2 = [0i32; NNUE_H2];
             for k in 0..NNUE_H2 {
                 if h2[k] > 0 {

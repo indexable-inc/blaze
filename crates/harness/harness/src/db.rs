@@ -166,26 +166,23 @@ pub fn upsert_run(m: &Value, dir: &Path, a: H) {
 }
 
 /// Streams of `root` and its children, for compaction: (object, stream, path).
-pub fn tree_streams(root: &str) -> Vec<(String, String, PathBuf)> {
+pub fn tree_streams(root: &str) -> rusqlite::Result<Vec<(String, String, PathBuf)>> {
     let c = conn();
-    let r = (|| {
-        let mut st = c.prepare(
-            "select s.object, s.stream, s.path from streams s join objects o on o.id = s.object
-             where (o.id = ?1 or (o.parent = ?1 and o.kind = 'stage')) and s.stream not in ('messages', 'chat') order by o.created_ms, s.object, s.stream",
-        )?;
-        let rows = st.query_map([root], |r| Ok((r.get(0)?, r.get(1)?, PathBuf::from(r.get::<_, String>(2)?))))?;
-        rows.collect::<rusqlite::Result<Vec<_>>>()
-    })();
-    log("tree_streams", r).unwrap_or_default()
+    let mut st = c.prepare(
+        "select s.object, s.stream, s.path from streams s join objects o on o.id = s.object
+         where (o.id = ?1 or (o.parent = ?1 and o.kind = 'stage')) and s.stream not in ('messages', 'chat') order by o.created_ms, s.object, s.stream",
+    )?;
+    let rows = st.query_map([root], |r| Ok((r.get(0)?, r.get(1)?, PathBuf::from(r.get::<_, String>(2)?))))?;
+    rows.collect()
 }
 
-pub fn set_compacted(root: &str, archive: &Path, ms: u64) {
-    let r = conn().execute(
+pub fn set_compacted(root: &str, archive: &Path, ms: u64) -> rusqlite::Result<()> {
+    conn().execute(
         "update streams set compacted_ms = ?3, archive_path = ?2, bytes = coalesce(bytes, 0)
          where stream not in ('messages', 'chat') and object in (select id from objects where id = ?1 or (parent = ?1 and kind = 'stage'))",
         params![root, archive.display().to_string(), ms as i64],
-    );
-    log("set_compacted", r);
+    )?;
+    Ok(())
 }
 
 /// Top-level objects that are finished but whose streams aren't compacted yet.
@@ -219,13 +216,13 @@ pub fn is_compacted(root: &str) -> bool {
 // ---------------------------------------------------------------- PTY sessions
 
 /// Highest PTY session number ever handed out (`s<N>`), so ids stay unique across restarts.
-pub fn max_session_id() -> u64 {
+pub fn max_session_id() -> Result<u64> {
     let r = conn().query_row(
         "select coalesce(max(cast(substr(id, 2) as integer)), 0) from objects where id like 's%' and kind not in ('proc', 'stage', 'repl')",
         [],
         |r| r.get::<_, i64>(0),
     );
-    log("max_session_id", r).unwrap_or(0) as u64
+    Ok(u64::try_from(r?)?)
 }
 
 pub struct SessionRow<'a> {

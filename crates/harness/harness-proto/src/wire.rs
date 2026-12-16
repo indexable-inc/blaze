@@ -126,25 +126,44 @@ pub(crate) fn value_or_null<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key
 
 /// A float field, an integer read as the float it is.
 pub(crate) fn float<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'static str) -> Result<f64, ShapeError<A>> {
-    f.cursor(key)?.f64_or_int()
+    finite_value(&f.cursor(key)?)
+}
+
+fn finite_value<A: Allocator + Clone>(c: &Cursor<'_, '_, A>) -> Result<f64, ShapeError<A>> {
+    let x = c.f64_or_int()?;
+    if !x.is_finite() {
+        return Err(c.error(Shape::OutOfRange { ty: "f64" }));
+    }
+    Ok(x)
 }
 
 /// A float field that may be missing or null.
 pub(crate) fn float_opt<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'static str) -> Result<Option<f64>, ShapeError<A>> {
     match f.cursor_opt(key)? {
-        Some(c) if !c.is_null() => c.f64_or_int().map(Some),
-        _ => Ok(None),
+        Some(c) if !c.is_null() => finite_value(&c).map(Some),
+        Some(_) | None => Ok(None),
     }
 }
 
 /// A float field, 0 when missing or null (`#[serde(default)] x: f32`).
-pub(crate) fn float_or_zero<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'static str) -> Result<f64, ShapeError<A>> {
-    Ok(float_opt(f, key)?.unwrap_or(0.0))
+pub(crate) fn single_or_zero<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'static str) -> Result<f32, ShapeError<A>> {
+    match f.cursor_opt(key)? {
+        Some(c) if !c.is_null() => single_value(&c),
+        Some(_) | None => Ok(0.0),
+    }
 }
 
 /// A single-precision float field: the double read, narrowed as serde's `f32` narrowed it.
 pub(crate) fn single<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'static str) -> Result<f32, ShapeError<A>> {
-    float(f, key).map(|x| x as f32)
+    single_value(&f.cursor(key)?)
+}
+
+fn single_value<A: Allocator + Clone>(c: &Cursor<'_, '_, A>) -> Result<f32, ShapeError<A>> {
+    let x = c.f64_or_int()? as f32;
+    if !x.is_finite() {
+        return Err(c.error(Shape::OutOfRange { ty: "f32" }));
+    }
+    Ok(x)
 }
 
 /// A pair of `u32`s, written as a list of two (`[u32; 2]`).
@@ -165,7 +184,7 @@ pub(crate) fn pair_field<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &
 pub(crate) fn pair_opt<A: Allocator + Clone>(f: &Fields<'_, '_, '_, A>, key: &'static str) -> Result<Option<[u32; 2]>, ShapeError<A>> {
     match f.cursor_opt(key)? {
         Some(c) if !c.is_null() => pair(&c).map(Some),
-        _ => Ok(None),
+        Some(_) | None => Ok(None),
     }
 }
 

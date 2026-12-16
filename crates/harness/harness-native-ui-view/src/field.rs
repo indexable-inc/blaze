@@ -149,7 +149,7 @@ impl FieldScroll {
             self.y = shown.y;
             self.glide = None;
             self.rev += 1;
-        } else if moved && let Some(line) = line {
+        } else if let Some(line) = line.filter(|_| moved) {
             let at = self.glide.map_or(self.y, |(_, goal)| goal);
             if let Some(goal) = caret_goal(line, at, l.h, content, look.margin) {
                 let spring = self.glide.map_or(Spring::at(self.y), |(s, _)| s);

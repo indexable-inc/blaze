@@ -256,37 +256,32 @@ impl MiniEGraph {
             PatExpr::ConstFold { op, lhs_slot, rhs_slot } => {
                 // Resolve actual bound e-classes (never leak the rule's local slot index!).
                 let la = cb[usize::from(*lhs_slot)].map(|c| self.find(c))?;
-                let lit_a = self.classes[la as usize].iter().find_map(|n| match *n {
-                    ENode::Lit(v) => Some(u128::from(v)),
-                    _ => None,
+                let lit_a = self.classes[la as usize].iter().find_map(|n| {
+                    if let ENode::Lit(v) = *n { Some(u128::from(v)) } else { None }
                 });
                 if op.is_unary() {
                     if let Some(va) = lit_a {
                         let folded = op.eval(va, 0, 64);
                         return self.add(ENode::Lit(folded as u64));
                     }
-                    let slot_a = self.classes[la as usize].iter().find_map(|n| match *n {
-                        ENode::ConstSlot(s) => Some(s),
-                        _ => None,
+                    let slot_a = self.classes[la as usize].iter().find_map(|n| {
+                        if let ENode::ConstSlot(s) = *n { Some(s) } else { None }
                     })?;
                     return self.add(ENode::ConstFold(*op, slot_a, 0));
                 }
                 let lb = cb[usize::from(*rhs_slot)].map(|c| self.find(c))?;
-                let lit_b = self.classes[lb as usize].iter().find_map(|n| match *n {
-                    ENode::Lit(v) => Some(u128::from(v)),
-                    _ => None,
+                let lit_b = self.classes[lb as usize].iter().find_map(|n| {
+                    if let ENode::Lit(v) = *n { Some(u128::from(v)) } else { None }
                 });
                 if let (Some(va), Some(vb_val)) = (lit_a, lit_b) {
                     let folded = op.eval(va, vb_val, 64);
                     return self.add(ENode::Lit(folded as u64));
                 }
-                let slot_a = self.classes[la as usize].iter().find_map(|n| match *n {
-                    ENode::ConstSlot(s) => Some(s),
-                    _ => None,
+                let slot_a = self.classes[la as usize].iter().find_map(|n| {
+                    if let ENode::ConstSlot(s) = *n { Some(s) } else { None }
                 })?;
-                let slot_b = self.classes[lb as usize].iter().find_map(|n| match *n {
-                    ENode::ConstSlot(s) => Some(s),
-                    _ => None,
+                let slot_b = self.classes[lb as usize].iter().find_map(|n| {
+                    if let ENode::ConstSlot(s) = *n { Some(s) } else { None }
                 })?;
                 self.add(ENode::ConstFold(*op, slot_a, slot_b))
             }
@@ -337,7 +332,11 @@ impl MiniEGraph {
                                         unions.push((c as u32, z));
                                     }
                                 }
-                                _ => {}
+                                SliceOp::Udiv | SliceOp::Sdiv | SliceOp::Urem | SliceOp::Srem
+                                | SliceOp::Rotl | SliceOp::Rotr | SliceOp::Umin | SliceOp::Umax
+                                | SliceOp::Smin | SliceOp::Smax | SliceOp::Neg | SliceOp::Not
+                                | SliceOp::Clz | SliceOp::Ctz | SliceOp::Popcnt | SliceOp::Bswap
+                                | SliceOp::Bitrev | SliceOp::Select => {}
                             }
                         }
                         if is_lit(self, b, 1) {
@@ -372,15 +371,31 @@ impl MiniEGraph {
                                 | SliceOp::Umax
                                 | SliceOp::Smin
                                 | SliceOp::Smax => unions.push((c as u32, a)),
-                                _ => {}
+                                SliceOp::Add | SliceOp::Mul | SliceOp::Udiv | SliceOp::Sdiv
+                                | SliceOp::Urem | SliceOp::Srem | SliceOp::Shl | SliceOp::Lshr
+                                | SliceOp::Ashr | SliceOp::Rotl | SliceOp::Rotr | SliceOp::Neg
+                                | SliceOp::Not | SliceOp::Clz | SliceOp::Ctz | SliceOp::Popcnt
+                                | SliceOp::Bswap | SliceOp::Bitrev | SliceOp::Select => {}
                             }
                         }
                         // Associative constant reassociation `(x op c1) op c2 -> x op (c1 op c2)`
                         // (built-in in `blaze_lir::simplify::aegraph`).
-                        if matches!(op, SliceOp::Add | SliceOp::Mul | SliceOp::And | SliceOp::Or | SliceOp::Xor) {
-                            let c2_slot = self.classes[b as usize].iter().find_map(|n| match *n {
-                                ENode::ConstSlot(s) => Some(s),
-                                _ => None,
+                        let fold = match op {
+                            SliceOp::Add => Some(ConstFoldOp::Add),
+                            SliceOp::Mul => Some(ConstFoldOp::Mul),
+                            SliceOp::And => Some(ConstFoldOp::And),
+                            SliceOp::Or => Some(ConstFoldOp::Or),
+                            SliceOp::Xor => Some(ConstFoldOp::Xor),
+                            SliceOp::Sub | SliceOp::Udiv | SliceOp::Sdiv | SliceOp::Urem
+                            | SliceOp::Srem | SliceOp::Shl | SliceOp::Lshr | SliceOp::Ashr
+                            | SliceOp::Rotl | SliceOp::Rotr | SliceOp::Umin | SliceOp::Umax
+                            | SliceOp::Smin | SliceOp::Smax | SliceOp::Neg | SliceOp::Not
+                            | SliceOp::Clz | SliceOp::Ctz | SliceOp::Popcnt | SliceOp::Bswap
+                            | SliceOp::Bitrev | SliceOp::Select => None,
+                        };
+                        if let Some(fop) = fold {
+                            let c2_slot = self.classes[b as usize].iter().find_map(|n| {
+                                if let ENode::ConstSlot(s) = *n { Some(s) } else { None }
                             });
                             if let Some(s2) = c2_slot {
                                 let inner_nodes = self.classes[a as usize].clone();
@@ -389,18 +404,10 @@ impl MiniEGraph {
                                         if iop == op && iargs.len() == 2 {
                                             let ix = self.find(iargs[0]);
                                             let ic = self.find(iargs[1]);
-                                            let c1_slot = self.classes[ic as usize].iter().find_map(|n| match *n {
-                                                ENode::ConstSlot(s) => Some(s),
-                                                _ => None,
+                                            let c1_slot = self.classes[ic as usize].iter().find_map(|n| {
+                                                if let ENode::ConstSlot(s) = *n { Some(s) } else { None }
                                             });
                                             if let Some(s1) = c1_slot {
-                                                let fop = match op {
-                                                    SliceOp::Add => ConstFoldOp::Add,
-                                                    SliceOp::Mul => ConstFoldOp::Mul,
-                                                    SliceOp::And => ConstFoldOp::And,
-                                                    SliceOp::Or => ConstFoldOp::Or,
-                                                    _ => ConstFoldOp::Xor,
-                                                };
                                                 if let Some(cf) = self.add(ENode::ConstFold(fop, s1, s2)) {
                                                     if let Some(rewritten) = self.add(ENode::Op(op, vec![ix, cf])) {
                                                         unions.push((c as u32, rewritten));
@@ -492,7 +499,7 @@ fn rule_has_unconstrained_consts(pat: &PatExpr) -> bool {
     match pat {
         PatExpr::Const { pred, .. } => matches!(pred, super::ir::ConstPred::Any),
         PatExpr::Op { args, .. } => args.iter().all(rule_has_unconstrained_consts),
-        _ => true,
+        PatExpr::Var(_) | PatExpr::Lit(_) | PatExpr::LitAllOnes | PatExpr::ConstFold { .. } => true,
     }
 }
 

@@ -312,15 +312,17 @@ pub(crate) fn evaluate_source(
     pkg_name: &str,
     cfg: &OracleConfig,
     env: &[(String, OsString)],
+    generated: bool,
 ) -> DiffVerdict {
-    let Ok(tmp) = TempDir::new("blaze-smith-case-") else {
-        return DiffVerdict {
+    let tmp = match TempDir::new("blaze-smith-case-") {
+        Ok(tmp) => tmp,
+        Err(err) => return DiffVerdict {
             kind: SmithFailKind::RuntimeCrash,
             cluster_id: Some("runtime_crash-tmpdir".to_owned()),
             signature: Some("failed to create temp dir".to_owned()),
-            detail: "failed to create temp dir".to_owned(),
+            detail: format!("failed to create temp dir: {err}"),
             outcomes: Vec::new(),
-        };
+        },
     };
 
     let manifest = format!(
@@ -328,15 +330,15 @@ pub(crate) fn evaluate_source(
         cfg.edition.as_str()
     );
     let src_dir = tmp.path().join("src");
-    if std::fs::create_dir_all(&src_dir).is_err()
-        || std::fs::write(tmp.path().join("Cargo.toml"), manifest).is_err()
-        || std::fs::write(src_dir.join("main.rs"), source).is_err()
+    if let Err(err) = std::fs::create_dir_all(&src_dir)
+        .and_then(|()| std::fs::write(tmp.path().join("Cargo.toml"), manifest))
+        .and_then(|()| std::fs::write(src_dir.join("main.rs"), source))
     {
         return DiffVerdict {
             kind: SmithFailKind::RuntimeCrash,
             cluster_id: Some("runtime_crash-write".to_owned()),
             signature: Some("failed to write temp crate".to_owned()),
-            detail: "failed to write temp crate".to_owned(),
+            detail: format!("failed to write temp crate {}: {err}", tmp.path().display()),
             outcomes: Vec::new(),
         };
     }
@@ -347,7 +349,23 @@ pub(crate) fn evaluate_source(
         let out = run_single_mode(tmp.path(), pkg_name, mode, cfg, &env_refs);
         outcomes.push(out);
     }
-    classify_outcomes(&outcomes)
+    let verdict = classify_outcomes(&outcomes);
+    let expects_digest = outcomes.iter().any(|o| o.digest.is_some())
+        || (cfg.edition == EditionMode::Rust2024 && generated);
+    if !verdict.kind.is_failure() && expects_digest {
+        if let Some(missing) = outcomes.iter().find(|o| o.mode != RunMode::Check && o.digest.is_none()) {
+            let detail = format!("missing runtime checksum in mode={}", missing.mode.as_str());
+            let kind = SmithFailKind::ChecksumDivergence;
+            return DiffVerdict {
+                cluster_id: Some(failure_cluster_id(kind.tag(), &detail)),
+                signature: Some(normalize_failure_signature(kind.tag(), &detail)),
+                kind,
+                detail,
+                outcomes,
+            };
+        }
+    }
+    verdict
 }
 
 fn run_single_mode(
@@ -425,8 +443,23 @@ fn run_logged_argv(
     mode: RunMode,
 ) -> ModeOutcome {
     let ended = child::run_logged(argv, cwd, env, log_stem, timeout);
-    let stdout = read_text_lossy(&log_stem.with_extension("out"));
-    let stderr = read_text_lossy(&log_stem.with_extension("err"));
+    let mut ended = ended;
+    let mut read_log = |ext: &str| {
+        let path = log_stem.with_extension(ext);
+        match read_text_lossy(&path) {
+            Ok(text) => text,
+            Err(err) => {
+                let msg = format!("read {}: {err}", path.display());
+                ended = Err(match &ended {
+                    Err(previous) => format!("{previous}\n{msg}"),
+                    Ok(_) => msg,
+                });
+                String::new()
+            }
+        }
+    };
+    let stdout = read_log("out");
+    let stderr = read_log("err");
     let digest = parse_runtime_digest(&stdout);
     match ended {
         Ok(Ended::Exited(m)) => ModeOutcome {
@@ -480,7 +513,10 @@ impl ShrinkOracle for DifferentialShrinkOracle<'_> {
             .or_else(|| files.get("src/lib.rs"))
             .or_else(|| files.values().next())
             .map_or("", String::as_str);
-        let verdict = evaluate_source(src, self.pkg_name, self.cfg, self.env);
+        // Keep the checksum obligation while the shrink candidate still prints it.
+        let verdict = evaluate_source(
+            src, self.pkg_name, self.cfg, self.env, src.contains("BLAZESMITH_CHECKSUM="),
+        );
         let wall_ms = verdict.outcomes.iter().map(|o| o.wall_ms).sum();
         OracleVerdict {
             reproduced: verdict.kind.is_failure(),
@@ -539,7 +575,7 @@ pub(crate) fn run_fuzz_campaign(
         |&seed| {
             let (program, _rec) = generate_from_seed(seed, smith_cfg);
             let pkg = format!("smith_s{seed}");
-            let verdict = evaluate_source(&program.source, &pkg, oracle_cfg, &env);
+            let verdict = evaluate_source(&program.source, &pkg, oracle_cfg, &env, true);
             FuzzSeedResult { seed, program, verdict }
         },
         |res| results.push(res),
@@ -581,7 +617,7 @@ pub(crate) fn run_fuzz_campaign(
 
             // Stage 1: `blaze-sim::ShrinkerIn` tape shrinking (deletes unused feature spans!).
             let tape_shrunk = shrink_tape(seed, &initial_record, smith_cfg, 64, alloc, |cand| {
-                let v = evaluate_source(&cand.source, "smith_tshrink", oracle_cfg, &env);
+                let v = evaluate_source(&cand.source, "smith_tshrink", oracle_cfg, &env, true);
                 v.kind.is_failure() && v.cluster_id.as_deref() == Some(target_cid.as_str())
             });
 
@@ -596,6 +632,9 @@ pub(crate) fn run_fuzz_campaign(
             let report =
                 perses::shrink_single_file(&tape_shrunk.program.source, &target, &mut shrink_oracle, alloc);
 
+            if !report.reproduced_originally {
+                return Err(format!("failed to reproduce {target_cid} for seed {seed}"));
+            }
             if let Some(dir) = repro_dir {
                 let meta = ReproHeaderMeta {
                     original_crate: format!("blazesmith:seed={seed}"),
@@ -665,7 +704,7 @@ pub(crate) fn run_slice_batch(
         &indexed,
         |&(idx, slice)| {
             let pkg = format!("slice_{idx}");
-            let verdict = evaluate_source(&slice.source, &pkg, oracle_cfg, &env);
+            let verdict = evaluate_source(&slice.source, &pkg, oracle_cfg, &env, false);
             (idx, verdict)
         },
         |res| outcomes.push(res),
@@ -703,7 +742,9 @@ pub(crate) fn minimize_standalone_file(
     alloc: Alloc<'_>,
 ) -> Result<(ShrinkReport<SmithFailKind>, String), String> {
     let env = inherited_blaze_env();
-    let initial = evaluate_source(source, "smith_min_init", oracle_cfg, &env);
+    let initial = evaluate_source(
+        source, "smith_min_init", oracle_cfg, &env, source.contains("BLAZESMITH_CHECKSUM="),
+    );
     if !initial.kind.is_failure() {
         return Err("input source did not fail under the configured Blaze oracle modes".to_owned());
     }
@@ -718,6 +759,9 @@ pub(crate) fn minimize_standalone_file(
     let mut files = BTreeMap::new();
     files.insert("src/main.rs".to_owned(), source.to_owned());
     let report = perses::shrink_crate(&files, "src/main.rs", &[], &target, &mut oracle, alloc);
+    if !report.reproduced_originally {
+        return Err(format!("failed to reproduce {}", report.cluster_id));
+    }
     let sig = initial.signature.unwrap_or_else(|| report.cluster_id.clone());
     Ok((report, sig))
 }
@@ -725,19 +769,19 @@ pub(crate) fn minimize_standalone_file(
 /// Appends a formatted `--add-canary` regression test to `canary_path` (e.g.,
 /// `crates/blaze-ladder/tests/canary_ladder.rs`) if a test with the same name is not already present.
 pub(crate) fn append_canary_to_file(canary_path: &Path, snippet: &str) -> Result<bool, String> {
-    if canary_path.exists() {
-        let existing = std::fs::read_to_string(canary_path)
-            .map_err(|e| format!("read canary file {}: {e}", canary_path.display()))?;
-        if let Some(fn_line) = snippet.lines().find(|l| l.starts_with("fn "))
-            && existing.contains(fn_line)
-        {
-            return Ok(false);
+    match std::fs::read_to_string(canary_path) {
+        Ok(existing) => {
+            if snippet.lines().find(|l| l.starts_with("fn ")).is_some_and(|line| existing.contains(line)) {
+                return Ok(false);
+            }
         }
-    } else if let Some(parent) = canary_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create canary parent dir {}: {e}", parent.display()))?;
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = canary_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("create canary parent dir {}: {e}", parent.display()))?;
+            }
+        }
+        Err(err) => return Err(format!("read canary file {}: {err}", canary_path.display())),
     }
     let mut file = OpenOptions::new()
         .create(true)

@@ -54,17 +54,20 @@ pub(crate) fn load_pgo_weights(path: &Path) -> Result<BTreeMap<String, u64>, Str
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("read pgo profile {}: {e}", path.display()))?;
     let mut weights = BTreeMap::new();
-    for line in text.lines() {
+    for (idx, line) in text.lines().enumerate() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("BPG") {
             continue;
         }
         let mut parts = trimmed.split_whitespace();
-        if let (Some(sym), Some(w_str)) = (parts.next(), parts.next()) {
-            if let Ok(w) = w_str.parse::<u64>() {
-                *weights.entry(sym.to_owned()).or_insert(0) += w.max(1);
-            }
-        }
+        let (Some(sym), Some(w_str)) = (parts.next(), parts.next()) else {
+            return Err(format!("{}:{}: expected symbol and weight", path.display(), idx + 1));
+        };
+        let w = w_str.parse::<u64>()
+            .map_err(|e| format!("{}:{}: invalid weight: {e}", path.display(), idx + 1))?;
+        let total = weights.entry(sym.to_owned()).or_insert(0u64);
+        *total = total.checked_add(w.max(1))
+            .ok_or_else(|| format!("{}:{}: weight overflow for {sym}", path.display(), idx + 1))?;
     }
     Ok(weights)
 }
@@ -96,17 +99,13 @@ pub(crate) fn harvest_corpus(
     }
 
     if let Some(root) = corpus_path {
-        if !root.exists() {
-            return Err(format!("corpus path does not exist: {}", root.display()));
-        }
         let mut rs_files = Vec::new();
         collect_rs_files(root, &mut rs_files, max_files)?;
         rs_files.sort();
         for file in rs_files {
             files_scanned += 1;
-            let Ok(src) = std::fs::read_to_string(&file) else {
-                continue;
-            };
+            let src = std::fs::read_to_string(&file)
+                .map_err(|e| format!("read corpus source {}: {e}", file.display()))?;
             let origin_prefix = file
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -170,7 +169,8 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>, max_files: usize) -> Res
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("read dir {}: {e}", dir.display()))?;
     let mut paths = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read entry in {}: {e}", dir.display()))?;
         paths.push(entry.path());
     }
     paths.sort();
@@ -178,13 +178,15 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>, max_files: usize) -> Res
         if out.len() >= max_files {
             break;
         }
-        if p.is_dir() {
+        let kind = p.symlink_metadata()
+            .map_err(|e| format!("inspect {}: {e}", p.display()))?.file_type();
+        if kind.is_dir() {
             let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if matches!(name, "target" | ".git" | "node_modules") {
                 continue;
             }
             collect_rs_files(&p, out, max_files)?;
-        } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+        } else if kind.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rs") {
             out.push(p);
         }
     }
@@ -304,8 +306,15 @@ fn tokenize_expr(s: &str) -> Option<Vec<Tok>> {
     let mut toks = Vec::new();
     while i < bytes.len() {
         let b = bytes[i];
+        if matches!(b, b' ' | b'\t') {
+            i += 1;
+            continue;
+        }
+        // Bound recursive unary and parenthesis chains before any DAG node is built.
+        if toks.len() >= 3 * 32 {
+            return None;
+        }
         match b {
-            b' ' | b'\t' => i += 1,
             b'(' => {
                 toks.push(Tok::LParen);
                 i += 1;
@@ -453,7 +462,9 @@ impl<'a> ExprParser<'a> {
         while let Some(op) = match self.peek() {
             Some(Tok::Shl) => Some(SliceOp::Shl),
             Some(Tok::Shr) => Some(SliceOp::Lshr),
-            _ => None,
+            None | Some(Tok::Ident(_) | Tok::Num(_) | Tok::LParen | Tok::RParen | Tok::Plus
+                | Tok::Minus | Tok::Star | Tok::Slash | Tok::Percent | Tok::Amp | Tok::Pipe
+                | Tok::Caret | Tok::Bang) => None,
         } {
             self.pos += 1;
             let rhs = self.parse_add()?;
@@ -467,7 +478,9 @@ impl<'a> ExprParser<'a> {
         while let Some(op) = match self.peek() {
             Some(Tok::Plus) => Some(SliceOp::Add),
             Some(Tok::Minus) => Some(SliceOp::Sub),
-            _ => None,
+            None | Some(Tok::Ident(_) | Tok::Num(_) | Tok::LParen | Tok::RParen | Tok::Shl
+                | Tok::Shr | Tok::Star | Tok::Slash | Tok::Percent | Tok::Amp | Tok::Pipe
+                | Tok::Caret | Tok::Bang) => None,
         } {
             self.pos += 1;
             let rhs = self.parse_mul()?;
@@ -482,7 +495,8 @@ impl<'a> ExprParser<'a> {
             Some(Tok::Star) => Some(SliceOp::Mul),
             Some(Tok::Slash) => Some(SliceOp::Udiv),
             Some(Tok::Percent) => Some(SliceOp::Urem),
-            _ => None,
+            None | Some(Tok::Ident(_) | Tok::Num(_) | Tok::LParen | Tok::RParen | Tok::Shl
+                | Tok::Shr | Tok::Plus | Tok::Minus | Tok::Amp | Tok::Pipe | Tok::Caret | Tok::Bang) => None,
         } {
             self.pos += 1;
             let rhs = self.parse_unary()?;
@@ -503,7 +517,9 @@ impl<'a> ExprParser<'a> {
                 let a = self.parse_unary()?;
                 self.push_node(SliceNode::Op { op: SliceOp::Neg, args: vec![a], flags: 0 })
             }
-            _ => self.parse_atom(),
+            None | Some(Tok::Ident(_) | Tok::Num(_) | Tok::LParen | Tok::RParen | Tok::Plus
+                | Tok::Star | Tok::Slash | Tok::Percent | Tok::Amp | Tok::Pipe | Tok::Caret
+                | Tok::Shl | Tok::Shr) => self.parse_atom(),
         }
     }
 
@@ -531,7 +547,8 @@ impl<'a> ExprParser<'a> {
                 }
                 self.push_node(SliceNode::Var(slot))
             }
-            _ => None,
+            Tok::RParen | Tok::Plus | Tok::Minus | Tok::Star | Tok::Slash | Tok::Percent
+            | Tok::Amp | Tok::Pipe | Tok::Caret | Tok::Bang | Tok::Shl | Tok::Shr => None,
         }
     }
 }

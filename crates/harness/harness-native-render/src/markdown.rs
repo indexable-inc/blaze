@@ -399,7 +399,7 @@ pub fn inline(src: &str, forms: &Forms, formulas: &mut Formulas<'static>) -> Inl
                         strike = None;
                     }
                     None if n <= 2 && left && has_closer(&chars, i + n, '~', n, forms) => strike = Some((at, n)),
-                    _ => {
+                    Some(_) | None => {
                         for _ in 0..n {
                             push(&mut out, &mut at, '~');
                         }
@@ -520,12 +520,19 @@ pub fn inline(src: &str, forms: &Forms, formulas: &mut Formulas<'static>) -> Inl
         }
     }
     // Emphasis as runs: each UTF-16 stretch between span edges gets the face of the spans over it; code keeps its face.
-    let mut edges: Vec<usize> = spans.iter().flat_map(|&(a, b, _)| [a, b]).collect();
+    // Each face has only one open slot. Toggle its bit at each edge, including coincident edges.
+    let mut edges: Vec<(usize, u8)> = spans.iter().flat_map(|&(a, b, k)| [(a, k), (b, k)]).collect();
     edges.sort_unstable();
-    edges.dedup();
+    let mut chips: Vec<(usize, usize)> = out.code.iter().copied().chain(out.tags.iter().map(|t| (t.start, t.end))).collect();
+    chips.sort_unstable();
+    let mut first = 0;
+    let mut k = 0u8;
     for w in edges.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        let k = spans.iter().filter(|s| s.0 <= a && b <= s.1).fold(0u8, |k, s| k | s.2);
+        let (a, b) = (w[0].0, w[1].0);
+        k ^= w[0].1;
+        if a == b {
+            continue;
+        }
         let face = match k {
             3 => Face::BoldItalic,
             2 => Face::Bold,
@@ -534,9 +541,10 @@ pub fn inline(src: &str, forms: &Forms, formulas: &mut Formulas<'static>) -> Inl
         };
         // Cut around the code spans inside it.
         let mut from = a;
-        let mut chips: Vec<(usize, usize)> = out.code.iter().copied().chain(out.tags.iter().map(|t| (t.start, t.end))).collect();
-        chips.sort_unstable();
-        for &(cs, ce) in chips.iter().filter(|(cs, ce)| *ce > a && *cs < b) {
+        while first < chips.len() && chips[first].1 <= a {
+            first += 1;
+        }
+        for &(cs, ce) in chips[first..].iter().take_while(|(cs, _)| *cs < b) {
             if cs > from {
                 out.runs.push(Run { start: from, end: cs, face });
             }
@@ -629,7 +637,7 @@ fn atom(chars: &[char], i: usize, forms: &Forms) -> Option<usize> {
 fn code_span(chars: &[char], i: usize) -> Option<(String, usize)> {
     let ticks = run(chars, i, '`');
     // The closing run of exactly as many ticks.
-    let j = (i + ticks..chars.len()).find(|&j| run(chars, j, '`') == ticks && chars[j - 1] != '`')?;
+    let j = (i + ticks..chars.len()).find(|&j| chars[j - 1] != '`' && run(chars, j, '`') == ticks)?;
     let inner: String = chars[i + ticks..j].iter().map(|&c| if c == '\n' { ' ' } else { c }).collect();
     let inner = if inner.starts_with(' ') && inner.ends_with(' ') && inner.trim() != "" { inner[1..inner.len() - 1].to_owned() } else { inner };
     Some((inner, j + ticks))
@@ -699,16 +707,17 @@ fn bare_url(chars: &[char], i: usize) -> Option<(usize, String)> {
         return None;
     }
     let mut end = domain_end + chars[domain_end..].iter().take_while(|&&t| !t.is_whitespace() && t != '<').count();
+    let open = chars[domain_end..end].iter().filter(|&&t| t == '(').count();
+    let mut close = chars[domain_end..end].iter().filter(|&&t| t == ')').count();
     while end > domain_at {
         let last = chars[end - 1];
         if "?!.,:*_~'\"".contains(last) {
             end -= 1;
         } else if last == ')' {
-            let open = chars[i..end].iter().filter(|&&t| t == '(').count();
-            let close = chars[i..end].iter().filter(|&&t| t == ')').count();
             if close <= open {
                 break;
             }
+            close -= 1;
             end -= 1;
         } else if last == ';' {
             // `&amp;` at the end is an entity, not part of the address.

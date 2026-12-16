@@ -312,13 +312,12 @@ fn scrub_volatile_tokens(line: &str) -> String {
             out.push_str("<n>");
             continue;
         }
-        if let Some(num_part) = word
+        if word
             .strip_suffix("ms")
             .or_else(|| word.strip_suffix("us"))
             .or_else(|| word.strip_suffix("ns"))
             .or_else(|| word.strip_suffix('s'))
-            && !num_part.is_empty()
-            && num_part.bytes().all(|b| b.is_ascii_digit())
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
         {
             out.push_str("<dur>");
             continue;
@@ -427,17 +426,24 @@ pub(crate) struct CanaryMeta {
 pub(crate) fn format_canary_test(source: &str, meta: &CanaryMeta) -> String {
     let fn_name = sanitize_rust_ident(&meta.test_name);
     let body = adapt_source_for_canary(source, meta.rung);
-    let hashes = raw_string_hashes(&body);
     let mut out = String::new();
     drop(writeln!(out, "// Auto-exported by `blaze-smith` / `perses --add-canary`"));
-    drop(writeln!(out, "// origin: {}", meta.origin));
-    drop(writeln!(out, "// signature: {}", meta.signature));
+    drop(writeln!(out, "// origin: {}", meta.origin.escape_debug()));
+    drop(writeln!(out, "// signature: {}", meta.signature.escape_debug()));
     drop(writeln!(out, "#[test]"));
     drop(writeln!(out, "fn {fn_name}() {{"));
-    drop(writeln!(out, "    const SRC: &str = r{hashes}\""));
-    out.push_str(body.trim_end());
-    out.push('\n');
-    drop(writeln!(out, "\"{hashes};"));
+    let count = body.split('"').skip(1)
+        .map(|suffix| suffix.bytes().take_while(|&b| b == b'#').count())
+        .max().unwrap_or(0) + 1;
+    if count > 255 || body.contains('\r') {
+        drop(writeln!(out, "    const SRC: &str = {body:?};"));
+    } else {
+        let hashes = "#".repeat(count);
+        drop(writeln!(out, "    const SRC: &str = r{hashes}\""));
+        out.push_str(body.trim_end());
+        out.push('\n');
+        drop(writeln!(out, "\"{hashes};"));
+    }
     match meta.rung {
         CanaryRung::Std => {
             drop(writeln!(out, "    assert_std_pass(\"{fn_name}\", SRC);"));
@@ -527,16 +533,5 @@ fn sanitize_rust_ident(raw: &str) -> String {
         "canary_minimized_repro".to_owned()
     } else {
         out
-    }
-}
-
-fn raw_string_hashes(body: &str) -> String {
-    let mut count = 1usize;
-    loop {
-        let closing = format!("\"{}", "#".repeat(count));
-        if !body.contains(&closing) {
-            return "#".repeat(count);
-        }
-        count += 1;
     }
 }

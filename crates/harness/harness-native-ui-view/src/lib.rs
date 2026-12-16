@@ -229,10 +229,9 @@ pub fn for_each_of<'a, 'p, K: AsRef<str>, T>(parent: View<'a>, rows: impl IntoIt
         let base = self::prefab(world, prefab);
         // The prefab it was made from, not one that prefab is made from: a lit toggle (`ui.CodeChangesOn`, made from
         // `ui.CodeChanges`) is made again when the unlit one is asked for.
-        let old = parent.part(key).filter(|row| made_from(row.0, base));
-        if old.is_none()
-            && let Some(stale) = parent.part(key)
-        {
+        let existing = parent.part(key);
+        let old = existing.filter(|row| made_from(row.0, base));
+        if let Some(stale) = existing.filter(|_| old.is_none()) {
             leave(stale);
         }
         let (row, new) = match old {
@@ -340,7 +339,7 @@ pub fn lazy_for_each_of<'a, 'p, K: AsRef<str>>(
         lazy.count = count;
         e.set(lazy);
     }
-    let range = e.try_cloned::<&LazyRange>().map_or(0..count.min(lazy.overscan + 16), |r| r.first.min(count)..r.last.min(count));
+    let range = e.try_cloned::<&LazyRange>().map_or(0..count.min(lazy.overscan.saturating_add(16)), |r| r.first.min(count)..r.last.min(count));
     let want: Vec<(u32, String)> = range.map(|i| (i, key(i).as_ref().to_owned())).collect();
     let wanted: HashSet<&str> = want.iter().map(|(_, k)| k.as_str()).collect();
     // Rows no longer in view, free to be bound again.
@@ -354,10 +353,9 @@ pub fn lazy_for_each_of<'a, 'p, K: AsRef<str>>(
     for (i, k) in &want {
         let pf = prefab(*i);
         let b = base(pf);
-        let kept = parent.part(k).filter(|row| made_from(row.0, b));
-        if kept.is_none()
-            && let Some(stale) = parent.part(k)
-        {
+        let existing = parent.part(k);
+        let kept = existing.filter(|row| made_from(row.0, b));
+        if let Some(stale) = existing.filter(|_| kept.is_none()) {
             stale.0.destruct();
         }
         let (row, fresh) = match kept {
@@ -433,7 +431,6 @@ pub struct Stacked {
 /// with a modal open over the pane) stays an entity, parked out of the flow (`Placed`, laid below the view, so the clip
 /// around the stack hides it) and still updated, so what it floats over the pane stays up; in view again, it rejoins the
 /// flow as the same entity.
-#[allow(clippy::too_many_arguments)]
 pub fn lazy_stack<'a, 'p, K: AsRef<str>>(
     parent: View<'a>, heights: &mut Heights, top: f32, room: f32, count: usize, key: impl Fn(usize) -> K,
     prefab: impl Fn(usize) -> &'p str, keep: impl Fn(usize) -> bool, mut update: impl FnMut(View<'a>, usize, bool),
@@ -456,6 +453,7 @@ pub fn lazy_stack<'a, 'p, K: AsRef<str>>(
         v
     };
     let before = tops(heights);
+    let indices: std::collections::HashMap<&str, usize> = keys.iter().enumerate().rev().map(|(i, k)| (k.as_str(), i)).collect();
     let mut shift = 0.0;
     e.each_child(|c| {
         let name = c.name().to_string();
@@ -463,7 +461,7 @@ pub fn lazy_stack<'a, 'p, K: AsRef<str>>(
             return;
         }
         let Some(l) = c.try_cloned::<&Laid>().filter(|l| l.h > 0.0) else { return };
-        let Some(i) = keys.iter().position(|k| *k == name) else { return };
+        let Some(&i) = indices.get(name.as_str()) else { return };
         let old = heights.h.get(&name).copied().unwrap_or(spec.estimate);
         if (old - l.h).abs() > 0.25 {
             if before[i] + old <= top {

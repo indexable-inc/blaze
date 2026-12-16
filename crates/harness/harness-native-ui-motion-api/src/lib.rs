@@ -363,10 +363,11 @@ impl Paced {
             return have;
         }
         let behind = have_f - self.shown;
-        let even = (behind / pace.lag.max(1e-3)).clamp(pace.min, pace.max.max(pace.min));
+        let minimum = pace.min.max(0.0);
+        let even = (behind / pace.lag.max(1e-3)).clamp(minimum, pace.max.max(minimum));
         let rate = even.max(behind / pace.most.max(1e-3));
         self.shown = (self.shown + rate * dt.max(0.0)).min(have_f);
-        self.shown as usize
+        (self.shown as usize).min(have)
     }
 
     /// Whether it shows all of `have`.

@@ -58,19 +58,22 @@ pub const fn manifest_with_deps(name: &'static CStr, deps: &'static [ManifestDep
 /// `world` is the host's live world, used on the host's world thread outside `progress`.
 pub unsafe fn init(world: *mut c_void, install: fn(WorldRef<'_>)) -> c_int {
     hyperion_panic::enable_quarantine();
-    // Driver over std's panic hook: bstd has no panic-hook capability yet (listed in the harness-bstd report), so the
-    // location is noted through std's hook, boxed on the process heap std's hook API requires.
-    let default = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        if let Some(l) = info.location() {
-            hyperion_panic::note_location(l);
-        }
-        default(info);
-    }));
     hyperion_panic::catch(
         "init",
         || INIT_PANICKED,
         || {
+            // Hook installation can panic. Keep it inside the ABI boundary
+            // and avoid recursively wrapping the hook on repeated init.
+            static HOOK: std::sync::Once = std::sync::Once::new();
+            HOOK.call_once(|| {
+                let default = std::panic::take_hook();
+                std::panic::set_hook(Box::new(move |info| {
+                    if let Some(l) = info.location() {
+                        hyperion_panic::note_location(l);
+                    }
+                    default(info);
+                }));
+            });
             // SAFETY: the caller's contract.
             install(unsafe { WorldRef::from_ptr(world) });
             0
@@ -83,6 +86,10 @@ pub unsafe fn init(world: *mut c_void, install: fn(WorldRef<'_>)) -> c_int {
 /// # Safety
 /// `buf` is writable for `cap` bytes.
 pub unsafe fn take_panic(buf: *mut u8, cap: usize) -> usize {
+    // A zero-capacity caller may pass null. Still consume the pending message and report its full length.
+    if cap == 0 {
+        return hyperion_panic::take(&mut []);
+    }
     // SAFETY: the caller's contract.
     hyperion_panic::take(unsafe { core::slice::from_raw_parts_mut(buf, cap) })
 }

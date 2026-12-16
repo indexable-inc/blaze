@@ -58,8 +58,8 @@ fn check_blazesmith_2024_valid(alloc: Alloc<'_>) -> Result<(), String> {
 
     for seed in 1u64..=32 {
         let (prog, _rec) = generate_from_seed(seed, &cfg);
-        if prog.seed != seed || prog.edition != EditionMode::Blaze202611 {
-            return Err(format!("BlazeSmith Blaze 2026.11 seed={seed} provenance mismatch"));
+        if prog.seed != seed || prog.edition != EditionMode::Rust2024 {
+            return Err(format!("BlazeSmith Rust 2024 seed={seed} provenance mismatch"));
         }
         if !zir_is_syntactically_valid_with(&prog.source, Extensions::NONE, alloc) {
             return Err(format!("BlazeSmith Rust 2024 seed={seed} failed ZIR syntax check"));

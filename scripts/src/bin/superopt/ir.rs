@@ -82,7 +82,9 @@ impl SliceOp {
         match self {
             Self::Neg | Self::Not | Self::Clz | Self::Ctz | Self::Popcnt | Self::Bswap | Self::Bitrev => 1,
             Self::Select => 3,
-            _ => 2,
+            Self::Add | Self::Sub | Self::Mul | Self::Udiv | Self::Sdiv | Self::Urem | Self::Srem
+            | Self::And | Self::Or | Self::Xor | Self::Shl | Self::Lshr | Self::Ashr | Self::Rotl
+            | Self::Rotr | Self::Umin | Self::Umax | Self::Smin | Self::Smax => 2,
         }
     }
 
@@ -414,7 +416,7 @@ impl AirSlice {
     pub(crate) fn root_flags(&self) -> u8 {
         match self.nodes.get(self.root as usize) {
             Some(SliceNode::Op { flags, .. }) => *flags,
-            _ => 0,
+            None | Some(SliceNode::Var(_) | SliceNode::Const(_) | SliceNode::AllOnes) => 0,
         }
     }
 }
@@ -488,11 +490,11 @@ pub(crate) fn eval_op(op: SliceOp, args: &[u128], flags: u8, width: u32) -> Eval
     match op {
         SliceOp::Add => {
             let res = ua.wrapping_add(ub) & m;
-            if (flags & FLAG_NUW) != 0 && ua + ub > m {
+            if (flags & FLAG_NUW) != 0 && ua > m - ub {
                 return EvalOutcome::Ub;
             }
             if (flags & FLAG_NSW) != 0 {
-                let sum = sa + sb;
+                let Some(sum) = sa.checked_add(sb) else { return EvalOutcome::Ub };
                 if sum < smin || sum > smax {
                     return EvalOutcome::Ub;
                 }
@@ -505,7 +507,7 @@ pub(crate) fn eval_op(op: SliceOp, args: &[u128], flags: u8, width: u32) -> Eval
                 return EvalOutcome::Ub;
             }
             if (flags & FLAG_NSW) != 0 {
-                let diff = sa - sb;
+                let Some(diff) = sa.checked_sub(sb) else { return EvalOutcome::Ub };
                 if diff < smin || diff > smax {
                     return EvalOutcome::Ub;
                 }
@@ -520,7 +522,7 @@ pub(crate) fn eval_op(op: SliceOp, args: &[u128], flags: u8, width: u32) -> Eval
             if (flags & FLAG_NSW) != 0 {
                 match sa.checked_mul(sb) {
                     Some(p) if p >= smin && p <= smax => {}
-                    _ => return EvalOutcome::Ub,
+                    Some(_) | None => return EvalOutcome::Ub,
                 }
             }
             EvalOutcome::Ok(res)
@@ -573,7 +575,7 @@ pub(crate) fn eval_op(op: SliceOp, args: &[u128], flags: u8, width: u32) -> Eval
             if (flags & FLAG_IN_RANGE) != 0 && ub >= u128::from(width) {
                 return EvalOutcome::Ub;
             }
-            let sh = (ub as u32) % width.max(1);
+            let sh = (ub % u128::from(width.max(1))) as u32;
             let res = if sh >= 128 { 0 } else { (ua << sh) & m };
             if (flags & FLAG_NUW) != 0 && (res >> sh) != ua {
                 return EvalOutcome::Ub;
@@ -584,7 +586,7 @@ pub(crate) fn eval_op(op: SliceOp, args: &[u128], flags: u8, width: u32) -> Eval
             if (flags & FLAG_IN_RANGE) != 0 && ub >= u128::from(width) {
                 return EvalOutcome::Ub;
             }
-            let sh = (ub as u32) % width.max(1);
+            let sh = (ub % u128::from(width.max(1))) as u32;
             let res = if sh >= 128 { 0 } else { ua >> sh };
             if (flags & FLAG_EXACT) != 0 && ((res << sh) & m) != ua {
                 return EvalOutcome::Ub;
@@ -595,7 +597,7 @@ pub(crate) fn eval_op(op: SliceOp, args: &[u128], flags: u8, width: u32) -> Eval
             if (flags & FLAG_IN_RANGE) != 0 && ub >= u128::from(width) {
                 return EvalOutcome::Ub;
             }
-            let sh = (ub as u32) % width.max(1);
+            let sh = (ub % u128::from(width.max(1))) as u32;
             let res = (sa >> sh) as u128 & m;
             if (flags & FLAG_EXACT) != 0 && ((res << sh) & m) != ua {
                 return EvalOutcome::Ub;
@@ -603,7 +605,7 @@ pub(crate) fn eval_op(op: SliceOp, args: &[u128], flags: u8, width: u32) -> Eval
             EvalOutcome::Ok(res)
         }
         SliceOp::Rotl => {
-            let sh = (ub as u32) % width.max(1);
+            let sh = (ub % u128::from(width.max(1))) as u32;
             if sh == 0 {
                 EvalOutcome::Ok(ua)
             } else {
@@ -611,7 +613,7 @@ pub(crate) fn eval_op(op: SliceOp, args: &[u128], flags: u8, width: u32) -> Eval
             }
         }
         SliceOp::Rotr => {
-            let sh = (ub as u32) % width.max(1);
+            let sh = (ub % u128::from(width.max(1))) as u32;
             if sh == 0 {
                 EvalOutcome::Ok(ua)
             } else {
@@ -875,7 +877,7 @@ impl PatExpr {
         match self {
             Self::Var(v) => Some(*v),
             Self::Op { args, .. } => args.iter().filter_map(Self::max_var_slot).max(),
-            _ => None,
+            Self::Lit(_) | Self::LitAllOnes | Self::Const { .. } | Self::ConstFold { .. } => None,
         }
     }
 
@@ -890,7 +892,7 @@ impl PatExpr {
                 }
             }
             Self::Op { args, .. } => args.iter().filter_map(Self::max_const_slot).max(),
-            _ => None,
+            Self::Lit(_) | Self::LitAllOnes | Self::Var(_) => None,
         }
     }
 
@@ -904,7 +906,7 @@ impl PatExpr {
                     a.const_preds(out);
                 }
             }
-            _ => {}
+            Self::Lit(_) | Self::LitAllOnes | Self::Var(_) | Self::Const { .. } | Self::ConstFold { .. } => {}
         }
     }
 
@@ -930,14 +932,14 @@ impl PatExpr {
     pub(crate) fn has_trapping_op(&self) -> bool {
         match self {
             Self::Op { op, args } => op.may_trap() || args.iter().any(Self::has_trapping_op),
-            _ => false,
+            Self::Lit(_) | Self::LitAllOnes | Self::Var(_) | Self::Const { .. } | Self::ConstFold { .. } => false,
         }
     }
 
     pub(crate) fn node_count(&self) -> usize {
         match self {
             Self::Op { args, .. } => 1 + args.iter().map(Self::node_count).sum::<usize>(),
-            _ => 1,
+            Self::Lit(_) | Self::LitAllOnes | Self::Var(_) | Self::Const { .. } | Self::ConstFold { .. } => 1,
         }
     }
 
@@ -1115,7 +1117,8 @@ impl RuleEntry {
                 SideCond::Exact => f |= FLAG_EXACT,
                 SideCond::InRange => f |= FLAG_IN_RANGE,
                 SideCond::Disjoint => f |= FLAG_DISJOINT,
-                _ => {}
+                SideCond::WidthAtMost(_) | SideCond::WidthAtLeast(_) | SideCond::TargetIsa(_)
+                | SideCond::NonZero(_) | SideCond::NonNegative(_) => {}
             }
         }
         f
@@ -1146,7 +1149,7 @@ impl RuleEntry {
 
 pub(crate) fn parse_pat_expr(src: &str) -> Result<PatExpr, String> {
     let bytes = src.as_bytes();
-    let (expr, next) = parse_pat_node(bytes, 0)?;
+    let (expr, next) = parse_pat_node(bytes, 0, 0)?;
     let rest = skip_ws(bytes, next);
     if rest != bytes.len() {
         return Err(format!("trailing tokens in pattern `{src}`"));
@@ -1203,7 +1206,10 @@ fn parse_const_atom(atom: &str) -> Result<(u8, ConstPred), String> {
     Ok((slot, pred))
 }
 
-fn parse_pat_node(bytes: &[u8], pos: usize) -> Result<(PatExpr, usize), String> {
+fn parse_pat_node(bytes: &[u8], pos: usize, depth: usize) -> Result<(PatExpr, usize), String> {
+    if depth > MAX_SLICE_OPS {
+        return Err(format!("pattern exceeds {MAX_SLICE_OPS} nested operations"));
+    }
     let pos = skip_ws(bytes, pos);
     if pos >= bytes.len() {
         return Err("unexpected end of pattern".to_owned());
@@ -1234,7 +1240,7 @@ fn parse_pat_node(bytes: &[u8], pos: usize) -> Result<(PatExpr, usize), String> 
         let op = SliceOp::parse(tok).ok_or_else(|| format!("unknown op `{tok}`"))?;
         let mut args = Vec::with_capacity(op.arity());
         for _ in 0..op.arity() {
-            let (child, next_cur) = parse_pat_node(bytes, cur)?;
+            let (child, next_cur) = parse_pat_node(bytes, cur, depth + 1)?;
             args.push(child);
             cur = next_cur;
         }

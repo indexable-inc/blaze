@@ -311,30 +311,27 @@ fn extract_impl_header_targets(source: &str, sig_tokens: &[ZirToken]) -> Vec<Str
     let mut seen_impl = false;
     while i < sig_tokens.len() {
         let tok = sig_tokens[i];
-        match tok.kind {
-            SyntaxKind::IMPL_KW => {
-                seen_impl = true;
-            }
-            SyntaxKind::WHERE_KW | SyntaxKind::L_CURLY => break,
-            SyntaxKind::L_ANGLE => angle_depth += 1,
-            SyntaxKind::R_ANGLE
-                if !is_preceded_by_adjacent(sig_tokens, i, SyntaxKind::MINUS)
-                    && !is_preceded_by_adjacent(sig_tokens, i, SyntaxKind::EQ) =>
+        if tok.kind == SyntaxKind::IMPL_KW {
+            seen_impl = true;
+        } else if matches!(tok.kind, SyntaxKind::WHERE_KW | SyntaxKind::L_CURLY) {
+            break;
+        } else if tok.kind == SyntaxKind::L_ANGLE {
+            angle_depth += 1;
+        } else if tok.kind == SyntaxKind::R_ANGLE && !is_preceded_by_adjacent(sig_tokens, i, SyntaxKind::MINUS)
+                    && !is_preceded_by_adjacent(sig_tokens, i, SyntaxKind::EQ) {
+            angle_depth = angle_depth.saturating_sub(1);
+        } else if tok.kind == SyntaxKind::L_PAREN {
+            paren_depth += 1;
+        } else if tok.kind == SyntaxKind::R_PAREN {
+            paren_depth = paren_depth.saturating_sub(1);
+        } else if tok.kind == SyntaxKind::IDENT && seen_impl && angle_depth == 0 && paren_depth == 0 {
+            let name = &source[tok.start..tok.end];
+            if !is_colon2(sig_tokens, i + 1)
+                && !is_builtin_ident(name)
+                && !out.iter().any(|s| s == name)
             {
-                angle_depth = angle_depth.saturating_sub(1);
+                out.push(name.to_owned());
             }
-            SyntaxKind::L_PAREN => paren_depth += 1,
-            SyntaxKind::R_PAREN => paren_depth = paren_depth.saturating_sub(1),
-            SyntaxKind::IDENT if seen_impl && angle_depth == 0 && paren_depth == 0 => {
-                let name = &source[tok.start..tok.end];
-                if !is_colon2(sig_tokens, i + 1)
-                    && !is_builtin_ident(name)
-                    && !out.iter().any(|s| s == name)
-                {
-                    out.push(name.to_owned());
-                }
-            }
-            _ => {}
         }
         i += 1;
     }
@@ -380,47 +377,39 @@ fn collect_item_ident_refs(
             let mut paren_depth = 0usize;
             let mut in_params = false;
             for k in (fn_pos + 1)..item_tokens.len() {
-                match item_tokens[k].kind {
-                    SyntaxKind::L_PAREN => {
-                        paren_depth += 1;
-                        if paren_depth == 1 {
-                            in_params = true;
-                        }
+                if item_tokens[k].kind == SyntaxKind::L_PAREN {
+                    paren_depth += 1;
+                    if paren_depth == 1 {
+                        in_params = true;
                     }
-                    SyntaxKind::R_PAREN => {
-                        paren_depth = paren_depth.saturating_sub(1);
-                        if in_params && paren_depth == 0 {
-                            break;
-                        }
+                } else if item_tokens[k].kind == SyntaxKind::R_PAREN {
+                    paren_depth = paren_depth.saturating_sub(1);
+                    if in_params && paren_depth == 0 {
+                        break;
                     }
-                    SyntaxKind::L_CURLY if paren_depth == 0 => break,
-                    SyntaxKind::IDENT
-                        if in_params
+                } else if item_tokens[k].kind == SyntaxKind::L_CURLY && paren_depth == 0 {
+                    break;
+                } else if item_tokens[k].kind == SyntaxKind::IDENT && in_params
                             && paren_depth == 1
                             && item_tokens
                                 .get(k + 1)
                                 .is_some_and(|n| n.kind == SyntaxKind::COLON)
-                            && !is_colon2(item_tokens, k + 1) =>
-                    {
-                        locals.insert(&source[item_tokens[k].start..item_tokens[k].end]);
-                    }
-                    _ => {}
+                            && !is_colon2(item_tokens, k + 1) {
+                    locals.insert(&source[item_tokens[k].start..item_tokens[k].end]);
                 }
             }
         }
 
         // Capture `let [mut] <ident>` local bindings.
         for i in 0..item_tokens.len() {
-            if item_tokens[i].kind == SyntaxKind::LET_KW
-                && let Some(next) = item_tokens.get(i + 1)
-            {
+            if item_tokens[i].kind == SyntaxKind::LET_KW {
+                let Some(next) = item_tokens.get(i + 1) else { break };
                 let binding_tok = if next.kind == SyntaxKind::MUT_KW {
                     item_tokens.get(i + 2)
                 } else {
                     Some(next)
                 };
-                if let Some(bt) = binding_tok
-                    && bt.kind == SyntaxKind::IDENT
+                if let Some(bt) = binding_tok.filter(|t| t.kind == SyntaxKind::IDENT)
                 {
                     locals.insert(&source[bt.start..bt.end]);
                 }
@@ -484,8 +473,7 @@ impl CrateSliceIndex {
             let parsed = parse_top_level_items(rel, src, extensions, alloc);
             for item in parsed {
                 let item_idx = idx.items.len();
-                if item.kind.is_def()
-                    && let Some(name) = &item.name
+                if let Some(name) = item.name.as_ref().filter(|_| item.kind.is_def())
                 {
                     idx.defs_by_name.entry(name.clone()).or_default().push(item_idx);
                 }
@@ -663,13 +651,16 @@ pub(crate) fn match_arm_spans(
         let mut paren = 0usize;
         let mut brack = 0usize;
         while j < body_toks.len() {
-            match body_toks[j].kind {
-                SyntaxKind::L_PAREN => paren += 1,
-                SyntaxKind::R_PAREN => paren = paren.saturating_sub(1),
-                SyntaxKind::L_BRACK => brack += 1,
-                SyntaxKind::R_BRACK => brack = brack.saturating_sub(1),
-                SyntaxKind::L_CURLY if paren == 0 && brack == 0 => break,
-                _ => {}
+            if body_toks[j].kind == SyntaxKind::L_PAREN {
+                paren += 1;
+            } else if body_toks[j].kind == SyntaxKind::R_PAREN {
+                paren = paren.saturating_sub(1);
+            } else if body_toks[j].kind == SyntaxKind::L_BRACK {
+                brack += 1;
+            } else if body_toks[j].kind == SyntaxKind::R_BRACK {
+                brack = brack.saturating_sub(1);
+            } else if body_toks[j].kind == SyntaxKind::L_CURLY && paren == 0 && brack == 0 {
+                break;
             }
             j += 1;
         }
@@ -686,60 +677,52 @@ pub(crate) fn match_arm_spans(
 
         while k < body_toks.len() {
             let tk = body_toks[k];
-            match tk.kind {
-                SyntaxKind::L_CURLY | SyntaxKind::L_PAREN | SyntaxKind::L_BRACK => {
-                    depth = (depth + 1).min(MAX_DELIM_DEPTH);
-                }
-                SyntaxKind::R_CURLY if depth == 0 => {
-                    if seen_arrow && arm_start_idx < k {
-                        let s = body_toks[arm_start_idx].start;
-                        let e = body_toks[k - 1].end;
-                        if valid_span(source, s, e) {
-                            block_arms.push((s, e));
-                        }
-                    }
-                    break;
-                }
-                SyntaxKind::R_CURLY => {
-                    depth = depth.saturating_sub(1);
-                    let continues_expr = body_toks.get(k + 1).is_some_and(|n| {
-                        matches!(n.kind, SyntaxKind::ELSE_KW | SyntaxKind::DOT | SyntaxKind::QUESTION)
-                    });
-                    if depth == 0 && seen_arrow && !continues_expr {
-                        let end_tok = if body_toks
-                            .get(k + 1)
-                            .is_some_and(|n| n.kind == SyntaxKind::COMMA)
-                        {
-                            k += 1;
-                            body_toks[k].end
-                        } else {
-                            tk.end
-                        };
-                        let s = body_toks[arm_start_idx].start;
-                        if valid_span(source, s, end_tok) {
-                            block_arms.push((s, end_tok));
-                        }
-                        arm_start_idx = k + 1;
-                        seen_arrow = false;
-                    }
-                }
-                SyntaxKind::R_PAREN | SyntaxKind::R_BRACK => {
-                    depth = depth.saturating_sub(1);
-                }
-                SyntaxKind::EQ if depth == 0 && is_fat_arrow(body_toks, k) => {
-                    seen_arrow = true;
-                    k += 1;
-                }
-                SyntaxKind::COMMA if depth == 0 && seen_arrow => {
+            if matches!(tk.kind, SyntaxKind::L_CURLY | SyntaxKind::L_PAREN | SyntaxKind::L_BRACK) {
+                depth = (depth + 1).min(MAX_DELIM_DEPTH);
+            } else if tk.kind == SyntaxKind::R_CURLY && depth == 0 {
+                if seen_arrow && arm_start_idx < k {
                     let s = body_toks[arm_start_idx].start;
-                    let e = tk.end;
+                    let e = body_toks[k - 1].end;
                     if valid_span(source, s, e) {
                         block_arms.push((s, e));
+                    }
+                }
+                break;
+            } else if tk.kind == SyntaxKind::R_CURLY {
+                depth = depth.saturating_sub(1);
+                let continues_expr = body_toks.get(k + 1).is_some_and(|n| {
+                    matches!(n.kind, SyntaxKind::ELSE_KW | SyntaxKind::DOT | SyntaxKind::QUESTION)
+                });
+                if depth == 0 && seen_arrow && !continues_expr {
+                    let end_tok = if body_toks
+                        .get(k + 1)
+                        .is_some_and(|n| n.kind == SyntaxKind::COMMA)
+                    {
+                        k += 1;
+                        body_toks[k].end
+                    } else {
+                        tk.end
+                    };
+                    let s = body_toks[arm_start_idx].start;
+                    if valid_span(source, s, end_tok) {
+                        block_arms.push((s, end_tok));
                     }
                     arm_start_idx = k + 1;
                     seen_arrow = false;
                 }
-                _ => {}
+            } else if matches!(tk.kind, SyntaxKind::R_PAREN | SyntaxKind::R_BRACK) {
+                depth = depth.saturating_sub(1);
+            } else if tk.kind == SyntaxKind::EQ && depth == 0 && is_fat_arrow(body_toks, k) {
+                seen_arrow = true;
+                k += 1;
+            } else if tk.kind == SyntaxKind::COMMA && depth == 0 && seen_arrow {
+                let s = body_toks[arm_start_idx].start;
+                let e = tk.end;
+                if valid_span(source, s, e) {
+                    block_arms.push((s, e));
+                }
+                arm_start_idx = k + 1;
+                seen_arrow = false;
             }
             k += 1;
         }
@@ -787,36 +770,30 @@ pub(crate) fn rhs_expr_spans(
         let mut eq_idx = None;
         let mut semi_idx = None;
         while j < body_toks.len() {
-            match body_toks[j].kind {
-                SyntaxKind::L_PAREN | SyntaxKind::L_BRACK | SyntaxKind::L_CURLY => {
-                    depth = (depth + 1).min(MAX_DELIM_DEPTH);
-                }
-                SyntaxKind::R_PAREN | SyntaxKind::R_BRACK | SyntaxKind::R_CURLY => {
-                    depth = depth.saturating_sub(1);
-                }
-                SyntaxKind::EQ
-                    if depth == 0
+            if matches!(body_toks[j].kind, SyntaxKind::L_PAREN | SyntaxKind::L_BRACK | SyntaxKind::L_CURLY) {
+                depth = (depth + 1).min(MAX_DELIM_DEPTH);
+            } else if matches!(body_toks[j].kind, SyntaxKind::R_PAREN | SyntaxKind::R_BRACK | SyntaxKind::R_CURLY) {
+                depth = depth.saturating_sub(1);
+            } else if body_toks[j].kind == SyntaxKind::EQ && depth == 0
                         && eq_idx.is_none()
                         && !is_preceded_by_adjacent(body_toks, j, SyntaxKind::EQ)
                         && !is_preceded_by_adjacent(body_toks, j, SyntaxKind::BANG)
                         && !is_preceded_by_adjacent(body_toks, j, SyntaxKind::L_ANGLE)
                         && !is_preceded_by_adjacent(body_toks, j, SyntaxKind::R_ANGLE)
                         && !is_followed_by_adjacent(body_toks, j, SyntaxKind::EQ)
-                        && !is_followed_by_adjacent(body_toks, j, SyntaxKind::R_ANGLE) =>
-                {
-                    eq_idx = Some(j);
-                }
-                SyntaxKind::SEMICOLON if depth == 0 => {
-                    semi_idx = Some(j);
-                    break;
-                }
-                _ => {}
+                        && !is_followed_by_adjacent(body_toks, j, SyntaxKind::R_ANGLE) {
+                eq_idx = Some(j);
+            } else if body_toks[j].kind == SyntaxKind::SEMICOLON && depth == 0 {
+                semi_idx = Some(j);
+                break;
             }
             j += 1;
         }
-        if let (Some(eq), Some(semi)) = (eq_idx, semi_idx)
-            && eq + 1 < semi
-        {
+        if let (Some(eq), Some(semi)) = (eq_idx, semi_idx) {
+            if eq + 1 >= semi {
+                i = j + 1;
+                continue;
+            }
             let s = body_toks[eq + 1].start;
             let e = body_toks[semi - 1].end;
             if valid_span(source, s, e) && e.saturating_sub(s) > 4 {
@@ -850,53 +827,40 @@ pub(crate) fn struct_field_spans(
 
     while k < item_toks.len() {
         let tk = item_toks[k];
-        match tk.kind {
-            SyntaxKind::L_PAREN | SyntaxKind::L_BRACK | SyntaxKind::L_CURLY => {
-                depth = (depth + 1).min(MAX_DELIM_DEPTH);
-            }
-            SyntaxKind::L_ANGLE
-                if !is_preceded_by_adjacent(item_toks, k, SyntaxKind::L_ANGLE)
+        if matches!(tk.kind, SyntaxKind::L_PAREN | SyntaxKind::L_BRACK | SyntaxKind::L_CURLY) {
+            depth = (depth + 1).min(MAX_DELIM_DEPTH);
+        } else if tk.kind == SyntaxKind::L_ANGLE && !is_preceded_by_adjacent(item_toks, k, SyntaxKind::L_ANGLE)
                     && !is_followed_by_adjacent(item_toks, k, SyntaxKind::L_ANGLE)
-                    && !is_followed_by_adjacent(item_toks, k, SyntaxKind::EQ) =>
-            {
-                depth = (depth + 1).min(MAX_DELIM_DEPTH);
-            }
-            SyntaxKind::R_PAREN | SyntaxKind::R_BRACK => {
-                depth = depth.saturating_sub(1);
-            }
-            SyntaxKind::R_ANGLE
-                if !is_preceded_by_adjacent(item_toks, k, SyntaxKind::MINUS)
+                    && !is_followed_by_adjacent(item_toks, k, SyntaxKind::EQ) {
+            depth = (depth + 1).min(MAX_DELIM_DEPTH);
+        } else if matches!(tk.kind, SyntaxKind::R_PAREN | SyntaxKind::R_BRACK) {
+            depth = depth.saturating_sub(1);
+        } else if tk.kind == SyntaxKind::R_ANGLE && !is_preceded_by_adjacent(item_toks, k, SyntaxKind::MINUS)
                     && !is_preceded_by_adjacent(item_toks, k, SyntaxKind::EQ)
                     && !is_preceded_by_adjacent(item_toks, k, SyntaxKind::R_ANGLE)
                     && !is_followed_by_adjacent(item_toks, k, SyntaxKind::R_ANGLE)
-                    && !is_followed_by_adjacent(item_toks, k, SyntaxKind::EQ) =>
-            {
-                depth = depth.saturating_sub(1);
-            }
-            SyntaxKind::R_CURLY if depth == 0 => {
-                if field_start < k {
-                    let s = item_toks[field_start].start;
-                    let e = item_toks[k - 1].end;
-                    if valid_span(source, s, e) {
-                        fields.push((s, e));
-                    }
+                    && !is_followed_by_adjacent(item_toks, k, SyntaxKind::EQ) {
+            depth = depth.saturating_sub(1);
+        } else if tk.kind == SyntaxKind::R_CURLY && depth == 0 {
+            if field_start < k {
+                let s = item_toks[field_start].start;
+                let e = item_toks[k - 1].end;
+                if valid_span(source, s, e) {
+                    fields.push((s, e));
                 }
-                break;
             }
-            SyntaxKind::R_CURLY => {
-                depth = depth.saturating_sub(1);
-            }
-            SyntaxKind::COMMA if depth == 0 => {
-                if field_start < k {
-                    let s = item_toks[field_start].start;
-                    let e = tk.end;
-                    if valid_span(source, s, e) {
-                        fields.push((s, e));
-                    }
+            break;
+        } else if tk.kind == SyntaxKind::R_CURLY {
+            depth = depth.saturating_sub(1);
+        } else if tk.kind == SyntaxKind::COMMA && depth == 0 {
+            if field_start < k {
+                let s = item_toks[field_start].start;
+                let e = tk.end;
+                if valid_span(source, s, e) {
+                    fields.push((s, e));
                 }
-                field_start = k + 1;
             }
-            _ => {}
+            field_start = k + 1;
         }
         k += 1;
     }
@@ -932,13 +896,11 @@ pub(crate) fn generic_param_spans(
 
     let mut open_idx = None;
     for (idx, tok) in sig_toks.iter().enumerate().skip(item_kw_idx + 1) {
-        match tok.kind {
-            SyntaxKind::L_ANGLE => {
-                open_idx = Some(idx);
-                break;
-            }
-            SyntaxKind::L_PAREN | SyntaxKind::L_CURLY | SyntaxKind::WHERE_KW => break,
-            _ => {}
+        if tok.kind == SyntaxKind::L_ANGLE {
+            open_idx = Some(idx);
+            break;
+        } else if matches!(tok.kind, SyntaxKind::L_PAREN | SyntaxKind::L_CURLY | SyntaxKind::WHERE_KW) {
+            break;
         }
     }
     let open = open_idx?;
@@ -948,51 +910,40 @@ pub(crate) fn generic_param_spans(
     let mut close_byte = None;
 
     for (k, tok) in sig_toks.iter().enumerate().skip(open + 1) {
-        match tok.kind {
-            SyntaxKind::L_PAREN | SyntaxKind::L_BRACK | SyntaxKind::L_CURLY => {
-                depth = (depth + 1).min(MAX_DELIM_DEPTH);
-            }
-            SyntaxKind::L_ANGLE
-                if !is_preceded_by_adjacent(sig_toks, k, SyntaxKind::L_ANGLE)
+        if matches!(tok.kind, SyntaxKind::L_PAREN | SyntaxKind::L_BRACK | SyntaxKind::L_CURLY) {
+            depth = (depth + 1).min(MAX_DELIM_DEPTH);
+        } else if tok.kind == SyntaxKind::L_ANGLE && !is_preceded_by_adjacent(sig_toks, k, SyntaxKind::L_ANGLE)
                     && !is_followed_by_adjacent(sig_toks, k, SyntaxKind::L_ANGLE)
-                    && !is_followed_by_adjacent(sig_toks, k, SyntaxKind::EQ) =>
-            {
-                depth = (depth + 1).min(MAX_DELIM_DEPTH);
-            }
-            SyntaxKind::R_PAREN | SyntaxKind::R_BRACK | SyntaxKind::R_CURLY => {
-                depth = depth.saturating_sub(1);
-            }
-            SyntaxKind::R_ANGLE
-                if !is_preceded_by_adjacent(sig_toks, k, SyntaxKind::MINUS)
+                    && !is_followed_by_adjacent(sig_toks, k, SyntaxKind::EQ) {
+            depth = (depth + 1).min(MAX_DELIM_DEPTH);
+        } else if matches!(tok.kind, SyntaxKind::R_PAREN | SyntaxKind::R_BRACK | SyntaxKind::R_CURLY) {
+            depth = depth.saturating_sub(1);
+        } else if tok.kind == SyntaxKind::R_ANGLE && !is_preceded_by_adjacent(sig_toks, k, SyntaxKind::MINUS)
                     && !is_preceded_by_adjacent(sig_toks, k, SyntaxKind::EQ)
                     && !is_preceded_by_adjacent(sig_toks, k, SyntaxKind::R_ANGLE)
                     && !is_followed_by_adjacent(sig_toks, k, SyntaxKind::R_ANGLE)
-                    && !is_followed_by_adjacent(sig_toks, k, SyntaxKind::EQ) =>
-            {
-                if depth == 0 {
-                    if param_start < k {
-                        let s = sig_toks[param_start].start;
-                        let e = sig_toks[k - 1].end;
-                        if valid_span(source, s, e) {
-                            params.push((s, e));
-                        }
-                    }
-                    close_byte = Some(tok.end);
-                    break;
-                }
-                depth = depth.saturating_sub(1);
-            }
-            SyntaxKind::COMMA if depth == 0 => {
+                    && !is_followed_by_adjacent(sig_toks, k, SyntaxKind::EQ) {
+            if depth == 0 {
                 if param_start < k {
                     let s = sig_toks[param_start].start;
-                    let e = tok.end;
+                    let e = sig_toks[k - 1].end;
                     if valid_span(source, s, e) {
                         params.push((s, e));
                     }
                 }
-                param_start = k + 1;
+                close_byte = Some(tok.end);
+                break;
             }
-            _ => {}
+            depth = depth.saturating_sub(1);
+        } else if tok.kind == SyntaxKind::COMMA && depth == 0 {
+            if param_start < k {
+                let s = sig_toks[param_start].start;
+                let e = tok.end;
+                if valid_span(source, s, e) {
+                    params.push((s, e));
+                }
+            }
+            param_start = k + 1;
         }
     }
 

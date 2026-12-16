@@ -85,6 +85,8 @@ pub enum DecodeError {
     Id { id: u32 },
     /// The header lacks `MACH_MSGH_BITS_COMPLEX`.
     NotComplex,
+    /// The receive header carries a reply or voucher right the protocol never uses.
+    HeaderRights,
     /// The body count says `n` descriptors, over [`MAX_PORTS`].
     Descriptors { n: usize },
     /// Descriptor `i` is of type `kind`, not a port.
@@ -101,6 +103,7 @@ impl Show for DecodeError {
             Self::Short { at } => _ = out.str("cut short at byte ").int(at),
             Self::Id { id } => _ = out.str("its id is 0x").hex(id).str(", not harness's 0x").hex(MSG_ID as u32),
             Self::NotComplex => _ = out.str("it is not a complex message"),
+            Self::HeaderRights => _ = out.str("its header carries an unexpected reply or voucher right"),
             Self::Descriptors { n } => _ = out.str("it carries ").int(n).str(" descriptors, over ").int(MAX_PORTS),
             Self::NotPort { i, kind } => _ = out.str("descriptor ").int(i).str(" is of type ").int(kind).str(", not a port"),
             Self::NotSend { i, disposition } => {
@@ -159,7 +162,14 @@ impl RecvBuf {
     /// The message the kernel wrote, or why it is not one of ours (naming the field). On an error the port names it
     /// carried are not handed back: the caller should treat the sender as broken.
     pub fn decode(&self) -> Result<Decoded<'_>, DecodeError> {
-        decode(self.bytes())
+        let bytes = self.bytes();
+        // After receive, only the local (destination) field may carry a disposition.
+        // Check here because encode uses the remote field for the destination.
+        let bits = word(bytes, 0)?;
+        if bits & 0x001f_001f != 0 {
+            return Err(DecodeError::HeaderRights);
+        }
+        decode(bytes)
     }
 }
 
@@ -178,6 +188,7 @@ fn byte(b: &[u8], at: usize) -> Result<u8, DecodeError> {
 pub fn decode(b: &[u8]) -> Result<Decoded<'_>, DecodeError> {
     let bits = word(b, 0)?;
     let size = word(b, 4)? as usize;
+    let b = b.get(..size).ok_or(DecodeError::Short { at: size })?;
     let id = word(b, 20)?;
     if id != MSG_ID as u32 {
         return Err(DecodeError::Id { id });

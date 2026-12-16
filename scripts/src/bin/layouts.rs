@@ -175,6 +175,8 @@ fn consts(p: &Patterns, text: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     let mut offset = 0usize;
     for line in text.split('\n') {
+        let start = offset;
+        offset += line.len() + 1;
         let trimmed = line.trim_start();
         if (trimmed.starts_with("const ") || trimmed.starts_with("const\t") || trimmed.starts_with("pub"))
             && (line.contains("SCHEMA")
@@ -182,11 +184,11 @@ fn consts(p: &Patterns, text: &str) -> BTreeMap<String, String> {
                 || line.contains("FORMAT")
                 || line.contains("MAGIC")
                 || line.contains("VERSION"))
-            && let Some(found) = p.konst.captures(line)
-            && let (Some(whole), Some(name)) = (found.get(0), found.get(1))
         {
+            let Some(found) = p.konst.captures(line) else { continue };
+            let (Some(whole), Some(name)) = (found.get(0), found.get(1)) else { continue };
             // The type's own `;` (`[u8; 8]`) is inside brackets, so the first one outside ends it.
-            let abs_end = offset + whole.end();
+            let abs_end = start + whole.end();
             if let Some(end) = value_end(text, abs_end) {
                 let item = &text[abs_end..end];
                 let value = item.find('=').map_or("", |eq| &item[eq + 1..]);
@@ -194,7 +196,6 @@ fn consts(p: &Patterns, text: &str) -> BTreeMap<String, String> {
                     .or_insert_with(|| value.split_whitespace().collect::<Vec<_>>().join(" "));
             }
         }
-        offset += line.len() + 1;
     }
     out
 }
@@ -327,9 +328,13 @@ fn read_head(p: &Patterns, root: &Path, dir: &str) -> Head {
     }
     for path in files.iter().filter(|path| path.ends_with(".rs")) {
         // A tracked file deleted in the working tree is gone: not read.
-        let Some(text) = read_text(&root.join(path)) else { continue };
+        let text = match std::fs::read_to_string(root.join(path)) {
+            Ok(raw) => blaze_script::universal_newlines(raw),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => fail(SCRIPT, &format!("{path}: {e}")),
+        };
         let has_earlier = EARLIER.iter().any(|w| text.contains(w)) && WHAT.iter().any(|w| text.contains(w));
-        if has_earlier && let Some(krate) = crate_of(path, &head.manifests).cloned() {
+        if let Some(krate) = crate_of(path, &head.manifests).filter(|_| has_earlier).cloned() {
             for line in text.split('\n') {
                 if !line.contains("fn ") && !line.contains("fn\t") {
                     continue;
@@ -539,9 +544,11 @@ pub(crate) fn run_cli(args: &[String]) {
     }
 }
 
-#[allow(dead_code, reason = "entry point when built standalone; unused when included in blaze-scripts")]
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.into_string().unwrap_or_else(|bad| fail(SCRIPT, &format!("argument is not UTF-8: {bad:?}"))))
+        .collect();
     run_cli(&args);
 }
 

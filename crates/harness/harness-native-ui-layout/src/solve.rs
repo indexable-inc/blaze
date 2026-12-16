@@ -125,7 +125,7 @@ pub struct Item {
     pub bl: [Option<f32>; 2],
     /// `ViewThatFits`: which of its flow children shows.
     pub chosen: usize,
-    /// A `Grid`'s column widths; `GridColumns`' columns (each as wide).
+    /// A `Grid`'s column widths. Adaptive grids derive their uniform columns from the assigned width.
     pub cols: Vec<f32>,
     pub out: Laid,
     /// Left out by its `ViewThatFits` parent this pass.
@@ -163,7 +163,8 @@ impl Item {
         match (self.flex.axis, self.flex.align) {
             (FlexAxis::Row, Align::FirstBaseline) => Some(0),
             (FlexAxis::Row, Align::LastBaseline) => Some(1),
-            _ => None,
+            (FlexAxis::Row, Align::Start | Align::Center | Align::End | Align::Stretch)
+            | (FlexAxis::Column | FlexAxis::Z, _) => None,
         }
     }
 }
@@ -308,19 +309,24 @@ pub fn lazy_range(lo: f32, hi: f32, row: f32, gap: f32, count: u32, cols: u32, o
         return (0, 0);
     }
     // The first row whose far edge is past `lo`, the last whose near edge is before `hi`.
-    let first = ((lo - row) / stride).floor().max(-1.0) as i64 + 1;
+    let first = (((lo - row) / stride).floor().max(-1.0) as i64).saturating_add(1);
     let last = (hi / stride).ceil().max(0.0) as i64;
     let first = (first - i64::from(overscan)).clamp(0, i64::from(rows)) as u32;
-    let last = (last + i64::from(overscan)).clamp(0, i64::from(rows)) as u32;
+    let last = last.saturating_add(i64::from(overscan)).min(i64::from(rows)) as u32;
     if last <= first {
         return (0, 0);
     }
-    (first * cols, (last * cols).min(count))
+    (first * cols, last.saturating_mul(cols).min(count))
 }
 
 /// Columns of a `GridColumns` container `inner` wide with `gap` between: how many and how wide.
-fn adaptive_cols(inner: f32, gap: f32, min: f32, max: f32) -> (usize, f32) {
-    let n = (((inner + gap) / (min.max(1.0) + gap)).floor() as usize).max(1);
+fn adaptive_cols(it: &Item) -> (usize, f32) {
+    let inner = (it.rest_room[0].filter(|_| it.at_rest).unwrap_or(it.out.w) - it.pads(0)).max(0.0);
+    let Some([min, max]) = it.adaptive else { return (1, inner) };
+    let gap = it.flex.gap;
+    let stride = min.max(1.0) + gap;
+    // A nonpositive stride admits no meaningful column count. Lazy indices are u32.
+    let n = if stride > 0.0 { (((inner + gap) / stride).floor() as u32).max(1) as usize } else { 1 };
     let w = ((inner - gap * (n - 1) as f32) / n as f32).max(0.0);
     (n, if max > 0.0 { w.min(max) } else { w })
 }
@@ -334,8 +340,8 @@ fn natural(items: &mut [Item], i: usize, a: usize) {
     let it = &items[i];
     // A `Lazy` container is as long as all its rows whether or not any are made: its rows come from the range this
     // length puts in view, so measuring only the made ones would let a container with none stay empty for good.
-    let content = if let Some(l) = it.lazy.filter(|_| it.main(a) || (it.adaptive.is_some() && a == 1)) {
-        lazy_extent(l, it.cols.len(), it.flex.gap)
+    let content = if let Some(l) = it.lazy.filter(|_| if it.adaptive.is_some() { a == 1 } else { it.main(a) }) {
+        lazy_extent(l, adaptive_cols(it).0, it.flex.gap)
     } else if flow.is_empty() {
         it.intrinsic[a]
     } else if it.fits {
@@ -347,7 +353,7 @@ fn natural(items: &mut [Item], i: usize, a: usize) {
         if a == 0 {
             flow.iter().map(|&c| contribution(&items[c], 0)).fold(min, f32::max)
         } else {
-            let n = it.cols.len().max(1);
+            let n = adaptive_cols(it).0;
             let rows: Vec<f32> = flow.chunks(n).map(|r| r.iter().map(|&c| items[c].nat[1]).fold(0.0, f32::max)).collect();
             rows.iter().sum::<f32>() + it.flex.gap * rows.len().saturating_sub(1) as f32
         }
@@ -438,16 +444,16 @@ fn grid_rows(items: &[Item], i: usize) -> Vec<(usize, Option<Vec<usize>>)> {
 /// The natural widths of a `Grid`'s columns: a `Fixed` column's own, else its widest cell (within its min and max).
 fn grid_cols(items: &[Item], g: &GridSpec, rows: &[(usize, Option<Vec<usize>>)]) -> Vec<f32> {
     let n = rows.iter().filter_map(|(_, c)| c.as_ref().map(Vec::len)).max().unwrap_or(0).max(g.cols.len());
-    (0..n)
-        .map(|j| {
-            let widest = rows.iter().filter_map(|(_, c)| c.as_ref()?.get(j)).map(|&c| contribution(&items[c], 0)).fold(0.0, f32::max);
-            match g.cols.get(j) {
-                Some((_, s)) if s.kind == SizeKind::Fixed => s.value,
-                Some((_, s)) => s.clamp(widest),
-                None => widest,
-            }
-        })
-        .collect()
+    let mut widths = vec![0.0f32; n];
+    for cells in rows.iter().filter_map(|(_, cells)| cells.as_ref()) {
+        for (width, &c) in widths.iter_mut().zip(cells) {
+            *width = (*width).max(contribution(&items[c], 0));
+        }
+    }
+    for (width, (_, s)) in widths.iter_mut().zip(&g.cols) {
+        *width = if s.kind == SizeKind::Fixed { s.value } else { s.clamp(*width) };
+    }
+    widths
 }
 
 fn grid_natural(items: &[Item], i: usize, g: &GridSpec, a: usize) -> f32 {
@@ -482,7 +488,7 @@ fn lines(items: &[Item], i: usize) -> Vec<Vec<usize>> {
                 line.push(c);
                 used += it.flex.gap + w;
             }
-            _ => {
+            Some(_) | None => {
                 out.push(vec![c]);
                 used = w;
             }
@@ -505,7 +511,7 @@ fn across_size(ch: &Item, a: usize, inner: f32, align: Align, stretch_fit: bool,
         SizeKind::Grow if grow && !ch.fixed[a] => s.clamp(inner),
         SizeKind::Fit if align == Align::Stretch && (stretch_fit || ch.align_self == Some(Align::Stretch)) && !ch.fixed[a] => s.clamp(inner),
         SizeKind::Fit if a == 0 && !ch.fixed[0] => ch.nat[0].min(inner.max(ch.floor[0])),
-        _ => ch.nat[a],
+        SizeKind::Fit | SizeKind::Grow => ch.nat[a],
     }
 }
 
@@ -558,21 +564,15 @@ fn assign(items: &mut [Item], i: usize, a: usize, size: f32) {
         grid_assign(items, i, &g, a, inner);
         return;
     }
-    if let Some([min, max]) = it.adaptive {
-        let (gap, align, lazy) = (it.flex.gap, it.flex.align, it.lazy);
-        let cw = if a == 0 {
-            let (n, cw) = adaptive_cols(inner, gap, min, max);
-            items[i].cols = vec![cw; n];
-            cw
-        } else {
-            0.0
-        };
+    if it.adaptive.is_some() {
+        let (align, lazy) = (it.flex.align, it.lazy);
+        let cw = adaptive_cols(it).1;
         for c in kids {
             let ch = &items[c];
             let s = match (a, lazy) {
                 (0, _) => across_size(ch, 0, cw, align, true, true).min(if ch.size[0].kind == SizeKind::Fixed { f32::MAX } else { cw }),
                 (_, Some(l)) => l.row,
-                _ => across_size(ch, 1, ch.nat[1], align, false, false),
+                (_, None) => across_size(ch, 1, ch.nat[1], align, false, false),
             };
             assign(items, c, a, s);
         }
@@ -601,6 +601,11 @@ fn assign(items: &mut [Item], i: usize, a: usize, size: f32) {
     }
 }
 
+/// Invalid weights count as the default unit share. Sum in f64 so even f32::MAX shares stay proportional.
+fn grow_weight(s: Sizing) -> f64 {
+    if s.value.is_finite() && s.value > 0.0 { f64::from(s.value) } else { 1.0 }
+}
+
 /// A `Grid`'s columns on the width pass (Grow columns share what is spare; too little shrinks the rest), then each row and
 /// cell; on the height pass each row as tall as its tallest cell.
 fn grid_assign(items: &mut [Item], i: usize, g: &GridSpec, a: usize, inner: f32) {
@@ -612,10 +617,10 @@ fn grid_assign(items: &mut [Item], i: usize, g: &GridSpec, a: usize, inner: f32)
         let kind = |j: usize| g.cols.get(j).map_or(SizeKind::Fit, |(_, s)| s.kind);
         if free > 0.0 {
             let grow: Vec<usize> = (0..cols.len()).filter(|&j| kind(j) == SizeKind::Grow).collect();
-            let total: f32 = grow.iter().map(|&j| g.cols[j].1.value.max(f32::from(g.cols[j].1.value <= 0.0))).sum();
+            let total: f64 = grow.iter().map(|&j| grow_weight(g.cols[j].1)).sum();
             for &j in &grow {
                 let s = g.cols[j].1;
-                cols[j] = s.clamp(cols[j] + free * s.value.max(f32::from(s.value <= 0.0)) / total);
+                cols[j] = s.clamp(cols[j] + (f64::from(free) * grow_weight(s) / total) as f32);
             }
         } else if free < 0.0 {
             let soft: Vec<usize> = (0..cols.len()).filter(|&j| kind(j) != SizeKind::Fixed).collect();
@@ -720,52 +725,45 @@ fn distribute(items: &[Item], i: usize, kids: &[usize], a: usize, inner: f32) ->
     if free > 0.0 {
         let mut open: Vec<usize> = (0..kids.len()).filter(|&k| items[kids[k]].size[a].kind == SizeKind::Grow && !items[kids[k]].fixed[a]).collect();
         while free > 0.01 && !open.is_empty() {
-            let weight = |k: usize| items[kids[k]].size[a].value.max(0.0).max(f32::from(items[kids[k]].size[a].value <= 0.0));
-            let total: f32 = open.iter().map(|&k| weight(k)).sum();
+            let total: f64 = open.iter().map(|&k| grow_weight(items[kids[k]].size[a])).sum();
             let mut spent = 0.0;
-            let mut capped = Vec::new();
-            for &k in &open {
+            let before = open.len();
+            open.retain(|&k| {
                 let s = items[kids[k]].size[a];
-                let want = sizes[k] + free * weight(k) / total;
+                let want = sizes[k] + (f64::from(free) * grow_weight(s) / total) as f32;
                 let got = if s.max > 0.0 { want.min(s.max) } else { want };
-                if s.max > 0.0 && want >= s.max {
-                    capped.push(k);
-                }
                 spent += got - sizes[k];
                 sizes[k] = got;
-            }
+                !(s.max > 0.0 && want >= s.max)
+            });
             free -= spent;
-            open.retain(|k| !capped.contains(k));
-            if capped.is_empty() {
+            if before == open.len() {
                 break;
             }
         }
     } else if free < -0.01 && !it.scrolls {
         let soft = |k: usize| matches!(items[kids[k]].size[a].kind, SizeKind::Fit | SizeKind::Grow) && !items[kids[k]].fixed[a];
-        let mut levels: Vec<f32> = (0..kids.len()).filter(|&k| soft(k)).map(|k| items[kids[k]].priority).collect();
-        levels.sort_by(f32::total_cmp);
-        levels.dedup();
-        for level in levels {
-            let mut shrinkable: Vec<usize> = (0..kids.len()).filter(|&k| soft(k) && items[kids[k]].priority == level).collect();
+        let mut order: Vec<usize> = (0..kids.len()).filter(|&k| soft(k)).collect();
+        let priority = |k: usize| items[kids[k]].priority;
+        order.sort_by(|&a, &b| priority(a).total_cmp(&priority(b)));
+        for level in order.chunk_by(|&a, &b| priority(a) == priority(b)) {
+            let mut shrinkable = level.to_vec();
             while free < -0.01 && !shrinkable.is_empty() {
                 let total: f32 = shrinkable.iter().map(|&k| sizes[k]).sum();
                 if total <= 0.0 {
                     break;
                 }
-                let mut floored = Vec::new();
+                let before = shrinkable.len();
                 let deficit = -free;
-                for &k in &shrinkable {
+                shrinkable.retain(|&k| {
                     let min = items[kids[k]].floor[a];
                     let want = sizes[k] - deficit * sizes[k] / total;
-                    if want <= min {
-                        floored.push(k);
-                    }
                     let got = want.max(min).min(sizes[k]);
                     free += sizes[k] - got;
                     sizes[k] = got;
-                }
-                shrinkable.retain(|k| !floored.contains(k));
-                if floored.is_empty() {
+                    want > min
+                });
+                if before == shrinkable.len() {
                     break;
                 }
             }
@@ -908,7 +906,7 @@ fn baseline_align(items: &mut [Item], kids: &[usize], align: Align, oy: f32, vie
     let which = |al: Align| match al {
         Align::FirstBaseline => Some(0),
         Align::LastBaseline => Some(1),
-        _ => None,
+        Align::Start | Align::Center | Align::End | Align::Stretch => None,
     };
     let mut on: Vec<(usize, usize, f32)> = Vec::new();
     for (n, &c) in kids.iter().enumerate() {
@@ -973,8 +971,7 @@ fn grid_place(items: &mut [Item], i: usize, g: &GridSpec, [ox, oy]: [f32; 2], vi
 fn lazy_place(items: &mut [Item], i: usize, kids: &[usize], [ox, oy, iw, ih]: [f32; 4], view: [f32; 4]) {
     let (flex, lazy) = (items[i].flex, items[i].lazy);
     let a = if items[i].adaptive.is_some() { 1 } else { items[i].main_axis() };
-    let n = items[i].cols.len().max(1);
-    let cw = items[i].cols.first().copied().unwrap_or(if a == 1 { iw } else { ih });
+    let (n, cw) = adaptive_cols(&items[i]);
     if let Some(l) = lazy {
         let start = if a == 0 { ox } else { oy };
         let (lo, hi) = if a == 0 { (view[0] - start, view[2] - start) } else { (view[1] - start, view[3] - start) };
@@ -1021,7 +1018,7 @@ pub fn anchored(anchor: Laid, size: [f32; 2], side: Side, room: [f32; 4]) -> [f3
     let along = |room: f32, len: f32| match side.align {
         Align::Center => (room - len) / 2.0,
         Align::End => room - len,
-        _ => 0.0,
+        Align::Start | Align::Stretch | Align::FirstBaseline | Align::LastBaseline => 0.0,
     };
     let (ax, ay) = (anchor.x + along(anchor.w, size[0]), anchor.y + along(anchor.h, size[1]));
     let at = |e: Opens| match e {

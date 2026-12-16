@@ -11,10 +11,9 @@
 //! files, the benchmarks' inputs) and prints to standard error; those lines stay on Rust's `std`
 //! until a test is handed bstd's capabilities (std.md, row S5b).
 
-#![allow(clippy::print_stderr)]
-
 pub mod bench_fixture;
 mod diff;
+#[expect(clippy::print_stderr, reason = "snapshot diagnostics belong on stderr")]
 pub mod expect;
 
 use std::{path::PathBuf, time::Instant};
@@ -55,31 +54,15 @@ macro_rules! assert_eq_text {
     }};
 }
 
-/// Returns the offset of the first occurrence of `$0` marker and the copy of `text`
-/// without the marker.
-fn try_extract_offset(text: &str) -> Option<(TextSize, String)> {
-    let cursor_pos = text.find(CURSOR_MARKER)?;
-    let mut new_text = String::with_capacity(text.len() - CURSOR_MARKER.len());
-    new_text.push_str(&text[..cursor_pos]);
-    new_text.push_str(&text[cursor_pos + CURSOR_MARKER.len()..]);
-    let cursor_pos = TextSize::from(cursor_pos as u32);
-    Some((cursor_pos, new_text))
-}
-
-/// Infallible version of `try_extract_range()`.
-pub fn extract_range(text: &str) -> (TextRange, String) {
-    match try_extract_range(text) {
-        None => panic!("text should contain cursor marker"),
-        Some(result) => result,
-    }
-}
-
 /// Returns `TextRange` between the first two markers `$0...$0` and the copy
 /// of `text` without both of these markers.
-fn try_extract_range(text: &str) -> Option<(TextRange, String)> {
-    let (start, text) = try_extract_offset(text)?;
-    let (end, text) = try_extract_offset(&text)?;
-    Some((TextRange::new(start, end), text))
+pub fn extract_range(text: &str) -> (TextRange, String) {
+    // Locate both markers before joining slices, which can itself form a new marker.
+    let (before, rest) = text.split_once(CURSOR_MARKER).expect("fixture lacks opening $0");
+    let (inside, after) = rest.split_once(CURSOR_MARKER).expect("fixture lacks closing $0");
+    let start = u32::try_from(before.len()).expect("fixture start exceeds TextSize");
+    let end = u32::try_from(before.len() + inside.len()).expect("fixture end exceeds TextSize");
+    (TextRange::new(TextSize::from(start), TextSize::from(end)), [before, inside, after].concat())
 }
 
 /// Finds the repository root by walking upward from `start` until a directory containing both
@@ -152,6 +135,7 @@ pub fn bench(label: &'static str) -> impl Drop {
     }
 
     impl Drop for Bencher {
+        #[expect(clippy::print_stderr, reason = "benchmark timing belongs on stderr")]
         fn drop(&mut self) {
             eprintln!("{}: {:.2?}", self.label, self.start.elapsed());
         }

@@ -13,9 +13,17 @@ use crate::proto::{Bytes, H};
 /// Write one frame of type `t`, header and payload in one write.
 ///
 /// # Errors
-/// The writer's.
+/// The writer's, or an oversized payload (`InvalidInput`).
 pub fn write<W: Write + ?Sized>(w: &mut W, t: u8, payload: &[u8], alloc: H) -> io::Result<()> {
-    w.write_all(&frame::frame(t, payload, alloc))
+    w.write_all(&encode(t, payload, alloc)?)
+}
+
+/// Validate before allocating a frame, including when batching the hello with a request.
+pub(crate) fn encode(t: u8, payload: &[u8], alloc: H) -> io::Result<Bytes> {
+    if payload.len() > frame::MAX_FRAME {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, frame::FrameError::TooLong { len: payload.len() }));
+    }
+    Ok(frame::frame(t, payload, alloc))
 }
 
 /// Read one frame: its type and payload; `Ok(None)` on a clean end before its first byte.
