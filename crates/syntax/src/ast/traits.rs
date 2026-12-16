@@ -21,6 +21,10 @@ pub trait HasVisibility: AstNode {
 
 pub trait HasLoopBody: AstNode {
     fn loop_body(&self) -> Option<ast::BlockExpr> {
+        // AnyHasLoopBody also wraps loops whose condition or iterable is itself a block.
+        if matches!(self.syntax().kind(), SyntaxKind::FOR_EXPR | SyntaxKind::WHILE_EXPR) {
+            return ast::node_ext::second_or_first(support::children(self.syntax()));
+        }
         support::child(self.syntax())
     }
 
@@ -119,12 +123,8 @@ pub trait HasAttrs: AstNode {
 /// Whether a lazy block's text may start with an inner attribute:
 /// [`crate::view::block_may_start_with_inner_attr`].
 fn may_start_with_inner_attr(block: &SyntaxNode) -> bool {
-    match block.flat() {
-        Some((tree, at)) => {
-            crate::view::block_may_start_with_inner_attr(&tree.source()[tree.range(at)], false)
-        }
-        None => true,
-    }
+    let (tree, at) = block.flat().expect("a lazy block belongs to a flat tree");
+    crate::view::block_may_start_with_inner_attr(&tree.text()[tree.range(at)], true)
 }
 
 /// Returns all attributes of this node, including inner attributes that may not be directly under this node
@@ -204,7 +204,7 @@ mod tests {
     };
     use crate::{
         AstNode, Edition, SourceFile, Text,
-        ast::{self, HasModuleItem},
+        ast,
         view::block_may_start_with_inner_attr,
     };
 
@@ -257,11 +257,9 @@ mod tests {
         let outline = SourceFile::parse_outline(Text::from(text), Edition::CURRENT);
         let fns: Vec<ast::Fn> = outline
             .tree()
-            .items()
-            .filter_map(|it| match it {
-                ast::Item::Fn(it) => Some(it),
-                _ => None,
-            })
+            .syntax()
+            .children()
+            .filter_map(ast::Fn::cast)
             .collect();
         let parsed = |it: &ast::Fn| !it.body().unwrap().syntax().is_lazy();
         assert!(fns.iter().all(|it| it.body_is_lazy() && !parsed(it)));
@@ -278,11 +276,9 @@ mod tests {
         let file = SourceFile::parse(text, Edition::CURRENT);
         let module = file
             .tree()
-            .items()
-            .find_map(|it| match it {
-                ast::Item::Module(it) => Some(it),
-                _ => None,
-            })
+            .syntax()
+            .children()
+            .find_map(ast::Module::cast)
             .unwrap();
         let with_doc: Vec<(bool, bool)> = attrs_with_doc_including_inner(&module)
             .map(|it| (it.kind().is_inner(), matches!(it, ast::AnyAttr::DocComment(_))))

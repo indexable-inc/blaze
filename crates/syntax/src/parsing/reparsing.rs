@@ -57,11 +57,13 @@ pub(crate) fn incremental_reparse(
         return None;
     }
     let source = tree.source();
-    let new_source = joined(&[
-        &source[..usize::from(delete.start())],
-        insert,
-        &source[usize::from(delete.end())..],
-    ]);
+    let before = source.get(..usize::from(delete.start()))?;
+    let after = source.get(usize::from(delete.end())..)?;
+    let len = before.len().checked_add(after.len())?.checked_add(insert.len())?;
+    if TextSize::try_from(len).is_err() {
+        return None;
+    }
+    let new_source = joined(&[before, insert, after]);
     reparse_onto(
         tree, delete, insert, &new_source, errors, edition, extensions, verification, outline,
     )
@@ -79,14 +81,19 @@ pub(crate) fn incremental_reparse_onto(
     verification: VerificationEnabled,
     outline: Option<Edition>,
 ) -> Option<(FlatTree, Vec<SyntaxError>, TextRange)> {
-    if outline.is_some_and(|it| it != edition) {
+    if outline.is_some_and(|it| it != edition) || TextSize::try_from(new_source.len()).is_err() {
         return None;
     }
     let start = usize::from(delete.start());
-    let insert_len = (new_source.len() + usize::from(delete.len()))
-        .checked_sub(tree.source().len())
-        .expect("the edit deletes no more than the old text has");
-    let insert = &new_source[start..start + insert_len];
+    let before = tree.text().get(..start)?;
+    let after = tree.text().get(usize::from(delete.end())..)?;
+    let end = new_source.len().checked_sub(after.len())?;
+    let insert = new_source.get(start..end)?;
+    // The caller supplies the whole new file. A stale edit hint must not bind old
+    // token offsets (or cached subtree hashes) to unrelated bytes.
+    if !new_source.starts_with(before) || !new_source.ends_with(after) {
+        return None;
+    }
     reparse_onto(
         tree, delete, insert, new_source, errors, edition, extensions, verification, outline,
     )
@@ -103,6 +110,11 @@ fn reparse_onto(
     verification: VerificationEnabled,
     outline: Option<Edition>,
 ) -> Option<(FlatTree, Vec<SyntaxError>, TextRange)> {
+    // A leading #! can look through arbitrarily many comments and newlines
+    // for an attribute bracket, beyond the local lexing window.
+    if rustc_lexer::strip_shebang(tree.text()) != rustc_lexer::strip_shebang(new_source) {
+        return None;
+    }
     let edit = Edit::new(
         tree, delete, insert, new_source, 0, edition, extensions, verification, outline.is_some(),
     );
@@ -129,11 +141,18 @@ pub(crate) fn reparse_all(
     verification: VerificationEnabled,
     outline: Option<Edition>,
 ) -> Option<(FlatTree, Vec<SyntaxError>)> {
-    if outline.is_some_and(|it| it != edition) {
+    if edits.is_empty() || outline.is_some_and(|it| it != edition) {
+        return None;
+    }
+    // raw::spliced has already established ordered, disjoint edits on character
+    // boundaries. Both texts fit TextSize, hence every group delta fits i64.
+    if TextSize::try_from(new_source.len()).is_err()
+        || rustc_lexer::strip_shebang(tree.text()) != rustc_lexer::strip_shebang(new_source)
+    {
         return None;
     }
     let grown = |&(delete, insert): &(TextRange, &str)| {
-        insert.len() as i64 - u32::from(delete.len()) as i64
+        i64::from(u32::from(TextSize::of(insert))) - i64::from(u32::from(delete.len()))
     };
     // alloc: one of each an edit, once a call
     let (mut units, mut groups): (Vec<Unit>, Vec<Group>) = (Vec::new(), Vec::new());
@@ -142,12 +161,18 @@ pub(crate) fn reparse_all(
         let mut group = Group { delete: first.0, shift, grown: grown(first) };
         next += 1;
         let unit = loop {
+            // Touching edits necessarily read one another. In particular, many
+            // insertions at one offset must not re-lex every prefix in turn.
+            while let Some(edit) = edits.get(next).filter(|it| it.0.start() == group.delete.end()) {
+                group = group.joined(Group { delete: edit.0, shift: 0, grown: grown(edit) });
+                next += 1;
+            }
             let after = groups.last().map_or(TextSize::new(0), |it: &Group| it.delete.end());
             let before = edits.get(next).map_or(TextSize::of(&**tree.source()), |it| it.0.start());
             let bounds = TextRange::new(after, before);
             let attempt = group.edit(
                 tree, new_source, bounds, edition, extensions, verification, outline.is_some(),
-            );
+            )?;
             let unit = attempt.unit();
             let reach = attempt.reach.get();
             if units.last().is_some_and(|it: &Unit| it.reach.end() >= reach.start()) {
@@ -200,10 +225,13 @@ impl Group {
         extensions: Extensions,
         verification: VerificationEnabled,
         outline: bool,
-    ) -> Edit<'a> {
-        let start = u32::from(self.delete.start()) as i64 + self.shift;
-        let end = u32::from(self.delete.end()) as i64 + self.shift + self.grown;
-        let insert = &new_source[start as usize..end as usize];
+    ) -> Option<Edit<'a>> {
+        let start = i64::from(u32::from(self.delete.start())) + self.shift;
+        let end = i64::from(u32::from(self.delete.end())) + self.shift + self.grown;
+        let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else {
+            return None;
+        };
+        let insert = new_source.get(start..end)?;
         let edit = Edit::new(
             tree,
             self.delete,
@@ -215,7 +243,7 @@ impl Group {
             verification,
             outline,
         );
-        Edit { bounds, ..edit }
+        Some(Edit { bounds, ..edit })
     }
 }
 
@@ -346,7 +374,8 @@ impl Edit<'_> {
 
     /// The element parsed again for the edit: the token, else the smallest node.
     fn unit(&self) -> Option<Unit> {
-        self.token().or_else(|| self.node())
+        let at = covering(self.tree, self.delete)?;
+        self.token(at).or_else(|| self.node(at))
     }
 
     /// The checks read `range` of the old text too.
@@ -374,8 +403,17 @@ impl Edit<'_> {
             self.reads(range);
             return None;
         }
-        let start = TextSize::new((u32::from(range.start()) as i64 + self.shift) as u32);
-        Some(TextRange::at(start, range.len() + TextSize::of(self.insert) - self.delete.len()))
+        if !range.contains_range(self.delete) {
+            return None;
+        }
+        let shifted = i64::from(u32::from(range.start())) + self.shift;
+        let Ok(start) = u32::try_from(shifted) else { return None };
+        let Ok(inserted) = TextSize::try_from(self.insert.len()) else { return None };
+        let start = TextSize::new(start);
+        let len = range.len().checked_sub(self.delete.len())?.checked_add(inserted)?;
+        let end = start.checked_add(len)?;
+        self.new_source.get(usize::from(start)..usize::from(end))?;
+        Some(TextRange::new(start, end))
     }
 
     /// The text of the old `range`, which holds the edit, after it.
@@ -383,9 +421,8 @@ impl Edit<'_> {
         Some(&self.new_source[self.new_range(range)?])
     }
 
-    fn token(&self) -> Option<Unit> {
+    fn token(&self, at: u32) -> Option<Unit> {
         let tree = self.tree;
-        let at = covering(tree, self.delete);
         if !tree.is_token(at) {
             return None;
         }
@@ -402,10 +439,12 @@ impl Edit<'_> {
             return None;
         }
         let new_text = self.new_text(range)?;
-        let (new_kind, new_err) = LexedStr::single_token(self.edition, new_text)?;
+        let lexed = LexedStr::new(self.edition, new_text);
         let contextual =
             |text: &str| SyntaxKind::from_contextual_keyword(text, self.edition).is_some();
-        if new_kind != kind || (kind == IDENT && (contextual(old_text) || contextual(new_text))) {
+        if lexed.len() != 1 || lexed.kind(0) != kind
+            || (kind == IDENT && (contextual(old_text) || contextual(new_text)))
+        {
             return None;
         }
         // Which comments an item takes (`n_attached_trivias`) depends on their style and on the
@@ -423,42 +462,18 @@ impl Edit<'_> {
             return None;
         }
 
-        // The edited token must not take the start of the next one, nor the previous one its
-        // start: for source code `bruh"str"`, removing `ruh` makes `b"str"` one byte string.
-        if let Some(next_char) = self.tree.source()[usize::from(range.end())..].chars().next() {
-            self.reads(TextRange::at(range.end(), TextSize::of(next_char)));
-            let takes_next = blaze_mem::scratch::with_string(|with_next| {
-                with_next.push_str(new_text);
-                with_next.push(next_char);
-                LexedStr::single_token(self.edition, with_next).is_some()
-            });
-            if takes_next {
-                return None;
-            }
+        // A single following character cannot decide a prefix such as r#name.
+        // Check both joins together, including errors such as an unknown prefix.
+        if !self.lexes_alone(at, &lexed) {
+            return None;
         }
-        if let Some(prev) = prev.filter(|&it| tree.is_token(it)) {
-            let prev_text = tree.token_text(prev);
-            let alone = LexedStr::new(self.edition, prev_text).len();
-            let joins = blaze_mem::scratch::with_string(|joint| {
-                joint.push_str(prev_text);
-                joint.push_str(new_text);
-                let joint = LexedStr::new(self.edition, joint);
-                joint.len() == alone + 1 && joint.text(joint.len() - 1) == new_text
-            });
-            if !joins {
-                return None;
-            }
-        }
-
-        let token_range = TextRange::up_to(TextSize::of(new_text));
-        let errors = new_err.into_iter().map(|msg| SyntaxError::new(msg, token_range)).collect();
+        let errors = lexer_errors(&lexed, TextSize::new(0)).collect();
         self.parsed(at, None, errors)
     }
 
     /// The smallest node holding the edit that parses again alone.
-    fn node(&self) -> Option<Unit> {
+    fn node(&self, covering: u32) -> Option<Unit> {
         let tree = self.tree;
-        let covering = covering(tree, self.delete);
         let start = match tree.is_token(covering) {
             true => tree.parent(covering)?,
             false => covering,
@@ -612,16 +627,14 @@ impl Edit<'_> {
         self.parsed(at, Some(with), errors)
     }
 
-    /// Whether item `at`'s new text `new` starts with the trivia its old text does: the same
-    /// kinds, and whitespace of the same text. Whitespace before an item is its parent's, and
-    /// a comment before it is the item's or its parent's by the new lines after it, so a parse
-    /// of the item alone places them as the whole parse does only when these are unchanged; the
-    /// text of a comment may change.
+    /// Leading comments and whitespace decide attachment across the item boundary.
+    /// In particular, dropping all leading comments can change the preceding item's trivia.
     fn same_leading_trivia(&self, at: u32, new: &LexedStr<'_>) -> bool {
-        if !new.kind(0).is_trivia() {
+        let old_text = &self.tree.source()[self.tree.range(at)];
+        if !new.kind(0).is_trivia() && !old_text.starts_with('/') {
             return true;
         }
-        let old = LexedStr::new(self.edition, &self.tree.source()[self.tree.range(at)]);
+        let old = LexedStr::new(self.edition, old_text);
         leading_trivia(&old).eq(leading_trivia(new))
     }
 
@@ -633,10 +646,7 @@ impl Edit<'_> {
         let range = self.tree.range(at);
         let edit = usize::from(self.delete.start() - range.start());
         let last = (0..new.len()).filter(|&it| !new.kind(it).is_trivia()).nth(LOOKAHEAD - 1);
-        if let Some(last) = last
-            && last + 2 < new.len()
-            && new.text_range(last + 2).end <= edit
-        {
+        if last.is_some_and(|i| i + 2 < new.len() && new.text_range(i + 2).end <= edit) {
             return true;
         }
         let old = LexedStr::new(self.edition, &self.tree.source()[range]);
@@ -669,21 +679,31 @@ impl Edit<'_> {
                 false => tree.range(it).end(),
             },
         );
-        self.reads(TextRange::new(before, after));
+        let context = TextRange::new(before, after);
+        self.reads(context);
+        let Some(joint) = self.new_text(context) else { return false };
         let before = &source[TextRange::new(before, range.start())];
         let after = &source[TextRange::new(range.end(), after)];
-        blaze_mem::scratch::with_string(|joint| {
-            joint.push_str(before);
-            joint.push_str(new.as_str());
-            joint.push_str(after);
-            // Locals drop in reverse, so each lexing's columns go back to the shelf in the
-            // order the next reparse takes them.
-            let joint = LexedStr::new(self.edition, joint);
-            let before = LexedStr::new(self.edition, before);
-            let after = LexedStr::new(self.edition, after);
-            let alone = [&before, new, &after].into_iter().flat_map(token_lengths);
-            alone.eq(token_lengths(&joint))
-        })
+        let joint = LexedStr::new(self.edition, joint);
+        let before = LexedStr::new(self.edition, before);
+        let after = LexedStr::new(self.edition, after);
+        let parts = [&before, new, &after];
+        if !parts.into_iter().flat_map(token_signatures).eq(token_signatures(&joint)) {
+            return false;
+        }
+        // A token can have several diagnostics. Compare the complete streams
+        // at joint token indices, including errors on the adjacent tokens.
+        let mut errors = joint.errors();
+        let mut base = 0;
+        for part in parts {
+            for (index, message) in part.errors() {
+                if errors.next() != Some((base + index, message)) {
+                    return false;
+                }
+            }
+            base += part.len();
+        }
+        errors.next().is_none()
     }
 }
 
@@ -694,25 +714,27 @@ fn comment_style(text: &str) -> (bool, bool) {
     (outer, text.starts_with("//!") || text.starts_with("/*!"))
 }
 
-fn token_lengths<'a>(lexed: &'a LexedStr<'_>) -> impl Iterator<Item = (SyntaxKind, usize)> + 'a {
-    (0..lexed.len()).map(|it| (lexed.kind(it), lexed.text_len(it)))
+fn token_signatures<'a>(
+    lexed: &'a LexedStr<'_>,
+) -> impl Iterator<Item = (SyntaxKind, usize)> + 'a {
+    (0..lexed.len()).map(move |it| (lexed.kind(it), lexed.text_len(it)))
 }
 
 /// The first [`LOOKAHEAD`] tokens of `lexed` that are not trivia.
 fn first_tokens<'a>(lexed: &'a LexedStr<'_>) -> impl Iterator<Item = (SyntaxKind, &'a str)> + 'a {
     (0..lexed.len())
-        .filter(|&it| !lexed.kind(it).is_trivia())
+        .filter(move |&it| !lexed.kind(it).is_trivia())
         .take(LOOKAHEAD)
-        .map(|it| (lexed.kind(it), lexed.text(it)))
+        .map(move |it| (lexed.kind(it), lexed.text(it)))
 }
 
-/// The trivia `lexed` starts with: each one's kind, and a whitespace's text.
+/// Comment style and whitespace both determine attachment to the following item.
 fn leading_trivia<'a>(
     lexed: &'a LexedStr<'_>,
-) -> impl Iterator<Item = (SyntaxKind, Option<&'a str>)> + 'a {
+) -> impl Iterator<Item = (SyntaxKind, &'a str)> + 'a {
     (0..lexed.len())
-        .take_while(|&it| lexed.kind(it).is_trivia())
-        .map(|it| (lexed.kind(it), (lexed.kind(it) == WHITESPACE).then(|| lexed.text(it))))
+        .take_while(move |&it| lexed.kind(it).is_trivia())
+        .map(move |it| (lexed.kind(it), lexed.text(it)))
 }
 
 /// Whether `lexed` is a `{ ... }` that parses to its last `}`: its braces balance and it holds
@@ -723,7 +745,8 @@ fn braced(lexed: &LexedStr<'_>, edition: Edition) -> bool {
         return false;
     }
     let input = lexed.to_input(edition);
-    parser::lazy_block_len(&input, 0) == u32::try_from(input.len()).ok()
+    let Ok(len) = u32::try_from(input.len()) else { return false };
+    parser::lazy_block_len(&input, 0) == Some(len)
 }
 
 /// Whether a `{` of `lexed` has no `}` of `lexed` closing it, and whether a `}` of it closes
@@ -731,11 +754,15 @@ fn braced(lexed: &LexedStr<'_>, edition: Edition) -> bool {
 fn unpaired_curlies(lexed: &LexedStr<'_>) -> (bool, bool) {
     let (mut open, mut stray) = (0usize, false);
     for at in 0..lexed.len() {
-        match lexed.kind(at) {
-            T!['{'] => open += 1,
-            T!['}'] if open == 0 => stray = true,
-            T!['}'] => open -= 1,
-            _ => (),
+        let kind = lexed.kind(at);
+        if kind == T!['{'] {
+            open += 1;
+        } else if kind == T!['}'] {
+            if open == 0 {
+                stray = true;
+            } else {
+                open -= 1;
+            }
         }
     }
     (open > 0, stray)
@@ -743,30 +770,28 @@ fn unpaired_curlies(lexed: &LexedStr<'_>) -> (bool, bool) {
 
 /// The smallest element of `tree` whose range holds `range`, never in a lazy node's part:
 /// for an empty range between two elements, the one before it.
-fn covering(tree: &FlatTree, range: TextRange) -> u32 {
-    let mut at = 0;
-    loop {
-        if tree.is_token(at) || tree.is_lazy(at) {
-            return at;
-        }
-        let (mut overlapping, mut before, mut first) = (None, None, None);
-        for child in tree.children_with_tokens(at) {
-            first = first.or(Some(child));
-            let child_range = tree.range(child);
-            if child_range.end() <= range.start() {
-                before = Some(child);
-            } else if range.end() <= child_range.start() {
-                break;
-            } else {
-                overlapping = Some(child);
-                break;
-            }
-        }
-        match overlapping.or(before).or(first) {
-            Some(child) if tree.range(child).contains_range(range) => at = child,
-            _ => return at,
+fn covering(tree: &FlatTree, range: TextRange) -> Option<u32> {
+    // Starts are monotone in preorder. Locate the leaf containing the first
+    // changed byte, rather than walking all preceding siblings for every edit.
+    // At an insertion use the byte to the left, except at the start of the file.
+    let mut byte = range.start();
+    if range.is_empty() && byte > TextSize::new(0) {
+        byte -= TextSize::new(1);
+    }
+    let (mut lo, mut hi) = (0, tree.len());
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if tree.range(mid).start() <= byte {
+            lo = mid + 1;
+        } else {
+            hi = mid;
         }
     }
+    let mut at = lo.checked_sub(1)?;
+    while !tree.range(at).contains_range(range) {
+        at = tree.parent(at)?;
+    }
+    Some(at)
 }
 
 /// The errors of the tree `units` make: `old_errors`, those of the old tree, that are outside
@@ -795,21 +820,30 @@ fn merge_errors(
         {
             return None;
         }
-        if units.get(before).is_some_and(|it| it.range.start() < range.end()) {
+        if let Some(unit) = units.get(before).filter(|it| it.range.start() < range.end()) {
+            if !unit.range.contains_range(range) {
+                return None;
+            }
             continue;
         }
         match before.checked_sub(1).map(|it| &units[it]) {
             None => res.push(old_err),
             // The old end is subtracted first: the error starts past it.
-            Some(it) => res.push(old_err.with_range(range - it.range.end() + it.new_range.end())),
+            Some(it) => {
+                let shifted = range.checked_sub(it.range.end())?.checked_add(it.new_range.end())?;
+                res.push(old_err.with_range(shifted));
+            }
         }
     }
     for unit in units.iter_mut() {
         let start = unit.new_range.start();
-        res.extend(unit.errors.drain(..).map(|it| {
-            let range = it.range() + start;
-            it.with_range(range)
-        }));
+        for error in unit.errors.drain(..) {
+            let range = error.range().checked_add(start)?;
+            if !unit.new_range.contains_range(range) {
+                return None;
+            }
+            res.push(error.with_range(range));
+        }
     }
     Some(res)
 }
@@ -1167,7 +1201,8 @@ enum Foo {
         let reparsed = Parse::with_outline(
             Tree::new(std::sync::Arc::new(tree)),
             errors,
-            Some(Edition::CURRENT),
+            Edition::CURRENT,
+            true,
             Extensions::NONE,
             VerificationEnabled::Disabled,
         );

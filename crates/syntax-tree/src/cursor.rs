@@ -12,7 +12,7 @@
 //
 // A `FlatRoot` is counted by every cursor into its tree, and owns the tree. Cursors are not
 // `Send`: the count is a `Cell`. Two roots of one tree have equal cursors: a cursor's identity
-// is its tree's address and its number.
+// is its file tree's address, its part (if any), and its number.
 //
 // A cursor into a lazy node's part points at a `FlatRoot` of the part, which the file's
 // `FlatRoot` makes the first time a cursor enters the part and owns: such a root has no
@@ -165,7 +165,7 @@ impl FlatRoot {
 fn flat_ref(root: ptr::NonNull<FlatRoot>, at: u32) -> Ref {
     let (root, at) = match flat(&root).file {
         Some(lazy) if at == 0 => lazy,
-        _ => (root, at),
+        Some(_) | None => (root, at),
     };
     flat(&owner(root)).inc_rc();
     Ref { root, at }
@@ -197,7 +197,7 @@ fn up(root: ptr::NonNull<FlatRoot>, at: u32) -> Option<(ptr::NonNull<FlatRoot>, 
     let parent = flat(&root).tree.parent(at)?;
     Some(match flat(&root).file {
         Some(lazy) if parent == 0 => lazy,
-        _ => (root, parent),
+        Some(_) | None => (root, parent),
     })
 }
 
@@ -258,6 +258,19 @@ pub(crate) fn copy_node(builder: &mut FlatTreeBuilder, node: &SyntaxNode) {
 
 pub type SyntaxElement = NodeOrToken<SyntaxNode, SyntaxToken>;
 
+impl<N, T> NodeOrToken<N, T> {
+    /// Follow one edge of the subtree without a stack frame per node. An empty
+    /// edge ends the search, even if a sibling has tokens.
+    pub(crate) fn edge_token(mut self, child: impl Fn(N) -> Option<Self>) -> Option<T> {
+        loop {
+            match self {
+                Self::Node(node) => self = child(node)?,
+                Self::Token(token) => return Some(token),
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct SyntaxNode(Ref);
 
@@ -301,8 +314,14 @@ impl Ref {
     }
 
     #[inline]
-    fn key(&self) -> (usize, u32) {
-        (Arc::as_ptr(&flat(&self.root).tree) as usize, self.at)
+    fn key(&self) -> (*const FlatTree, u32, u32) {
+        // Cloning a FlatTree shares the Arc of each already parsed part. Children
+        // in the two files have distinct parents even when their part is shared.
+        let (file, part) = match flat(&self.root).file {
+            Some(location) => location,
+            None => (self.root, crate::view::NodeId::FILE),
+        };
+        (Arc::as_ptr(&flat(&file).tree), part, self.at)
     }
 }
 
@@ -549,11 +568,11 @@ impl SyntaxNode {
     }
 
     pub fn first_token(&self) -> Option<SyntaxToken> {
-        self.first_child_or_token()?.first_token()
+        self.first_child_or_token()?.edge_token(|node| node.first_child_or_token())
     }
 
     pub fn last_token(&self) -> Option<SyntaxToken> {
-        self.last_child_or_token()?.last_token()
+        self.last_child_or_token()?.edge_token(|node| node.last_child_or_token())
     }
 
     #[inline]
@@ -591,7 +610,13 @@ impl SyntaxNode {
         <TokenAtOffset<SyntaxToken>>::at::<SyntaxElement>(
             self.text_range(),
             offset,
-            |range| self.child_or_token_at_range(range),
+            // The last element starting at or before a covered byte is its
+            // token or a lazy leaf. Only the latter needs one more search.
+            |range| {
+                let (root, at) = inner(self.0.root, self.0.at);
+                let leaf = flat(&root).tree.last_starting(at, range.start())?;
+                Some(flat_element(root, leaf))
+            },
             |it, offset| it.token_at_offset(offset),
         )
     }
@@ -805,7 +830,7 @@ impl fmt::Display for SyntaxNode {
         self.preorder_with_tokens()
             .filter_map(|event| match event {
                 WalkEvent::Enter(NodeOrToken::Token(token)) => Some(token),
-                _ => None,
+                WalkEvent::Enter(NodeOrToken::Node(_)) | WalkEvent::Leave(_) => None,
             })
             .try_for_each(|it| fmt::Display::fmt(&it, f))
     }

@@ -3,9 +3,9 @@
 //! again (docs/plan/design/bottom.md section 10).
 //!
 //! A parse's record, little-endian, from a multiple of 8, every offset from its start: a head
-//! of [`HEAD`] `u32`s (magic, the record's length, [`TREE_VERSION`], the outline's edition
-//! plus one or 0 for a full parse with extensions in the byte above and verification in bit 16, how
-//! many errors, where their rows are, where their messages
+//! of [`HEAD`] `u32`s (magic, the record's length, [`TREE_VERSION`], the edition plus one
+//! in byte 0 for outlines or byte 3 for full parses with extensions in byte 1 and verification
+//! in bit 16, how many errors, where their rows are, where their messages
 //! are and how long, where the tree's record is and how long, two 0s), the lexer's and
 //! parser's errors as rows `[start, end, message offset, message length]`, their messages,
 //! and the tree's record (`syntax_tree`'s `FlatTree::write_image`).
@@ -44,7 +44,7 @@ const ERROR: usize = 4;
 /// Appends `parse` (its tree, the bodies parsed so far, and its lexer's and parser's errors)
 /// to `out` as a record [`read`] maps back: from the next multiple of 8 of `out`'s length,
 /// which is where in `out` it is. The record keeps the syntax extensions the parse was made
-/// under beside the outline's edition, and [`read`] takes a record only under the extensions
+/// under beside the file's edition, and [`read`] takes a record only under the extensions
 /// it was made under, so one made under an extension never reads back as one made under
 /// another set or none.
 pub fn write(parse: &Parse<SourceFile>, out: &mut Vec<u8>) -> Range<usize> {
@@ -56,14 +56,14 @@ pub fn write(parse: &Parse<SourceFile>, out: &mut Vec<u8>) -> Range<usize> {
     // alloc: the errors' messages, once per parse stored
     let messages: Vec<String> = errors.iter().map(ToString::to_string).collect();
     head[5] = offset(out, start);
-    let mut message = 0;
+    let mut message = 0u32;
     for (error, text) in errors.iter().zip(&messages) {
         let range = error.range();
         let len = to_u32(text.len());
         for word in [range.start().into(), range.end().into(), message, len] {
             out.extend_from_slice(&u32::to_le_bytes(word));
         }
-        message += len;
+        message = message.checked_add(len).expect("parse error messages must fit in a record");
     }
     head[6] = offset(out, start);
     head[7] = message;
@@ -75,8 +75,7 @@ pub fn write(parse: &Parse<SourceFile>, out: &mut Vec<u8>) -> Range<usize> {
     head[0] = MAGIC;
     head[1] = offset(out, start);
     head[2] = TREE_VERSION;
-    // The syntax extensions above the edition (`Extensions::bits`, shifted 8).
-    head[3] = kind_word(parse.outline, parse.extensions, parse.verification);
+    head[3] = kind_word(parse.edition, parse.outline, parse.extensions, parse.verification);
     head[4] = to_u32(errors.len());
     head[8] = to_u32(tree.start - start);
     head[9] = to_u32(tree.len());
@@ -86,17 +85,16 @@ pub fn write(parse: &Parse<SourceFile>, out: &mut Vec<u8>) -> Range<usize> {
     start..out.len()
 }
 
-/// A record's word for what parse it is of: the outline's edition plus one, or 0 for a full
-/// parse, and above it the syntax extensions it was made under (`Extensions::bits`, shifted
-/// 8) and verification mode (bit 16).
+/// Keep the outline encoding. Old full parses recorded no edition and cannot be reused.
 fn kind_word(
-    outline: Option<Edition>,
+    edition: Edition,
+    outline: bool,
     extensions: Extensions,
     verification: VerificationEnabled,
 ) -> u32 {
-    outline.map_or(0, |edition| edition as u32 + 1)
-        | u32::from(extensions.bits()) << 8
-        | u32::from(verification.is_enabled()) << 16
+    let data = parsing::lazy_data(edition, extensions, verification);
+    let code = (data & 0xff) + 1;
+    (data & !0xff) | if outline { code } else { code << 24 }
 }
 
 /// The parse of `text` in `edition` under `extensions` (an outline when `outline`) stored at
@@ -128,9 +126,13 @@ pub fn read_with_verification(
     verification: VerificationEnabled,
 ) -> Result<Parse<SourceFile>, ImageError> {
     let wrong = |what| ImageError { at, what };
+    if at % 8 != 0 {
+        return Err(wrong("a misaligned parse record"));
+    }
+    let tail = bytes.get(at..).ok_or(wrong("a parse record past its bytes' end"))?;
     let mut head = [0u32; HEAD];
     for (n, word) in head.iter_mut().enumerate() {
-        *word = u32_at(bytes, at + 4 * n).ok_or(wrong("a parse record past its bytes' end"))?;
+        *word = u32_at(tail, 4 * n).ok_or(wrong("a truncated parse header"))?;
     }
     if head[0] != MAGIC {
         return Err(wrong("not a parse record of this layout"));
@@ -138,54 +140,131 @@ pub fn read_with_verification(
     if head[2] != TREE_VERSION {
         return Err(wrong("a tree of another parser version"));
     }
-    if head[3] != kind_word(outline.then_some(edition), extensions, verification) {
+    if head[3] != kind_word(edition, outline, extensions, verification) {
         return Err(wrong("a tree of another edition, syntax extensions or kind of parse"));
     }
-    let len = head[1] as usize;
-    if at.checked_add(len).is_none_or(|end| end > bytes.len()) {
-        return Err(wrong("a parse record's length past its bytes' end"));
+    let size = |n: u32| usize::try_from(n).map_err(|_| wrong("a parse offset too large"));
+    let len = size(head[1])?;
+    let record = tail.get(..len).ok_or(wrong("a truncated parse record"))?;
+    let (count, rows, messages) = (size(head[4])?, size(head[5])?, size(head[6])?);
+    let (tree_at, tree_len) = (size(head[8])?, size(head[9])?);
+    let rows_end = count.checked_mul(ERROR * 4).and_then(|n| rows.checked_add(n));
+    let messages_end = messages.checked_add(size(head[7])?).ok_or(wrong("message range overflow"))?;
+    // These sections are consecutive. Independently bounding them permits aliases into
+    // the header or tree, and an inner tree could extend into the next parse.
+    if head[10] != 0 || head[11] != 0 || rows != HEAD * 4 || rows_end != Some(messages)
+        || messages_end > len || messages_end.next_multiple_of(8) != tree_at
+        || tree_at.checked_add(tree_len) != Some(len) || len % 8 != 0
+    {
+        return Err(wrong("invalid parse record layout"));
     }
-    let inside = |offset: u32, size: usize| {
-        (offset as usize).checked_add(size).is_some_and(|end| end <= len)
+    if record[messages_end..tree_at].iter().any(|&byte| byte != 0) {
+        return Err(wrong("nonzero parse record padding"));
+    }
+    // FlatTree layout 1 has eight fixed words and sixteen offset/count pairs.
+    // Its decoder allocates the kept slots before validating the hash column
+    // (third pair). Bound that allocation by this record, not the whole image.
+    const _: () = assert!(syntax_tree::IMAGE_LAYOUT == 1);
+    const TREE_HEAD: usize = (8 + 2 * 16) * 4;
+    let stored = &record[tree_at..];
+    let word = |bytes: &[u8], n: usize| {
+        size(u32_at(bytes, n * 4).ok_or(wrong("truncated embedded tree field"))?)
     };
-    let (count, rows, messages, messages_len) = (head[4] as usize, head[5], head[6], head[7]);
-    let (tree_at, tree_len) = (head[8], head[9] as usize);
-    let fits = inside(rows, count.saturating_mul(ERROR * 4))
-        && inside(messages, messages_len as usize)
-        && inside(tree_at, tree_len)
-        && tree_at as usize >= HEAD * 4;
-    if !fits {
-        return Err(wrong("a part of a parse record outside it"));
+    let validate_tree = |tree: &[u8]| {
+        if tree.len() < TREE_HEAD || word(tree, 1)? != tree.len()
+            || tree.len() % 8 != 0 || tree.as_ptr().align_offset(8) != 0
+        {
+            return Err(wrong("invalid embedded tree length or alignment"));
+        }
+        let hashes = word(tree, 12)?;
+        let kept = word(tree, 13)?;
+        if hashes < TREE_HEAD || hashes > tree.len() || kept > (tree.len() - hashes) / 16 {
+            return Err(wrong("embedded tree hashes outside their record"));
+        }
+        Ok(())
+    };
+    validate_tree(stored)?;
+    let data = parsing::lazy_data(edition, extensions, verification);
+    if word(stored, 3)? == 1 {
+        if !outline || u32_at(stored, 16) != Some(data) {
+            return Err(wrong("lazy bodies with incompatible parse settings"));
+        }
+        // The decoder reads each part recursively before rejecting nested lazy trees.
+        // Validate the single permitted level and its allocation bounds first.
+        let table = |index, width: usize| {
+            let start = word(stored, index)?;
+            let count = word(stored, index + 1)?;
+            let end = count.checked_mul(width).and_then(|len| start.checked_add(len))
+                .ok_or(wrong("embedded table overflow"))?;
+            stored.get(start..end).ok_or(wrong("embedded table outside tree"))
+        };
+        let errors = table(36, 16)?;
+        let mut first = 0usize;
+        let mut previous = TREE_HEAD;
+        for row in table(34, 24)?.chunks_exact(24) {
+            let start = word(row, 1)?;
+            let end = start.checked_add(word(row, 2)?).ok_or(wrong("body length overflow"))?;
+            let part = stored.get(start..end).ok_or(wrong("body outside tree"))?;
+            if start < previous || end > word(stored, 34)? || word(part, 3)? != 0 {
+                return Err(wrong("overlapping or nested lazy body"));
+            }
+            validate_tree(part)?;
+            previous = end;
+            if word(row, 3)? != first {
+                return Err(wrong("nonconsecutive body errors"));
+            }
+            first = first.checked_add(word(row, 4)?).ok_or(wrong("body error count overflow"))?;
+        }
+        if first != errors.len() / 16 {
+            return Err(wrong("inconsistent body error count"));
+        }
+        for row in errors.chunks_exact(16) {
+            if text.as_str().get(word(row, 0)?..word(row, 1)?).is_none() {
+                return Err(wrong("body error outside source character boundaries"));
+            }
+        }
     }
-    let messages = &bytes[at + messages as usize..at + messages as usize + messages_len as usize];
+    let text_len = TextSize::try_from(text.len()).map_err(|_| wrong("source too long"))?;
+    let whole = TextRange::up_to(text_len);
+    let rows = &record[rows..messages];
+    let messages = &record[messages..messages_end];
     // alloc: the parse's errors, as parsing makes them
     let mut errors = Vec::with_capacity(count);
-    for n in 0..count {
-        let row = at + rows as usize + ERROR * 4 * n;
-        let word = |k: usize| u32_at(bytes, row + 4 * k).map_or(0, |it| it as usize);
-        let (start, end, message) = (word(0), word(1), word(2));
-        let message = messages.get(message..message.saturating_add(word(3)));
-        let message = message.and_then(|it| core::str::from_utf8(it).ok());
-        let (Some(message), true) = (message, start <= end && end <= text.len()) else {
-            return Err(wrong("an error of a parse that is not one"));
-        };
-        let range = TextRange::new(TextSize::from(start as u32), TextSize::from(end as u32));
-        errors.push(SyntaxError::new(message, range));
+    let mut next = 0usize;
+    for row in rows.chunks_exact(ERROR * 4) {
+        let word = |k: usize| u32_at(row, 4 * k).ok_or(wrong("a truncated parse error"));
+        let (start, end) = (word(0)?, word(1)?);
+        if text.as_str().get(size(start)?..size(end)?).is_none() {
+            return Err(wrong("a parse error outside source character boundaries"));
+        }
+        let offset = size(word(2)?)?;
+        if offset != next {
+            return Err(wrong("nonconsecutive parse error messages"));
+        }
+        next = offset.checked_add(size(word(3)?)?).ok_or(wrong("message length overflow"))?;
+        let message = messages.get(offset..next).ok_or(wrong("a truncated parse error message"))?;
+        let message = core::str::from_utf8(message)
+            .map_err(|_| wrong("invalid UTF-8 in a parse error"))?;
+        errors.push(SyntaxError::new(message, TextRange::new(start.into(), end.into())));
+    }
+    if next != messages.len() {
+        return Err(wrong("extra parse error message bytes"));
     }
     let tree = FlatTree::from_image(
         bytes,
-        at + tree_at as usize,
+        at + tree_at,
         text.clone(), // clone: a count of the file's text, which the tree shares
         parsing::expand_lazy,
     )?;
     let file = <RustLanguage as syntax_tree::Language>::kind_to_raw(SyntaxKind::SOURCE_FILE);
-    let whole = TextRange::up_to(TextSize::of(text.as_str()));
-    if tree.is_token(0) || tree.kind(0) != file || tree.range(0) != whole {
+    if tree.is_token(0) || tree.is_lazy(0) || tree.end(0) != tree.len()
+        || tree.kind(0) != file || tree.range(0) != whole
+    {
         return Err(wrong("a tree that is not a file of this text's length"));
     }
     // alloc: the parse's shared tree, once per file read
     let tree = Tree::new(Arc::new(tree));
-    Ok(Parse::with_outline(tree, errors, outline.then_some(edition), extensions, verification))
+    Ok(Parse::with_outline(tree, errors, edition, outline, extensions, verification))
 }
 
 fn pad(out: &mut Vec<u8>) {

@@ -17,6 +17,7 @@ use blaze_own::Alloc;
 use crate::c_tasks::{self, CStore, CompilerKind, GuestRoots, Refused, StoreFailed, Toolchain};
 use crate::c_tasks_tree::{TreeError, TreeExit, TreeInputs, TreeJob, TreeRan, TreeRunner, last_lines, run_tree};
 use crate::guarded::{GuardedString, GuardedVec, Scratch, guard};
+use crate::instr::SearchKind;
 use crate::key::HostToolKey;
 use crate::c_tasks_tests::request;
 use crate::outputs::{CState, CTree, FileLimits, FileMode, OutFileRef, Outputs, OutputsRef, RecordError, Snap, StoredFile, snap_digest};
@@ -33,16 +34,28 @@ fn roots() -> GuestRoots<'static> {
 struct Shape {
     cc: &'static str,
     configure: &'static str,
+    library: &'static str,
+    search: SearchKind,
+    directory: &'static str,
     /// The sandbox kept each tree's folder and environment.
     trees: bool,
 }
 
-const BASE: Shape = Shape { cc: "cc", configure: "#!/bin/sh\necho configured\n", trees: true };
+const BASE: Shape = Shape {
+    cc: "cc",
+    configure: "#!/bin/sh\necho configured\n",
+    library: "static=jemalloc_pic",
+    search: SearchKind::Native,
+    directory: OUT,
+    trees: true,
+};
 
 /// tikv-jemalloc-sys's record as `check` leaves it: three tree requests in `OUT_DIR/build`, one
 /// state holding the copied `configure`, and the script's own copy of it as an inline file.
 fn record(shape: Shape, alloc: Alloc<'_>) -> GuardedVec<'_, u8> {
     let mut outputs = Outputs::new_in(OUT, alloc);
+    outputs.link_libs.push(GuardedString::from_str_in(shape.library, alloc));
+    outputs.link_search.push((shape.search, GuardedString::from_str_in(shape.directory, alloc)));
     let (configure, prefix, cwd) = with alloc = alloc {
         let mut configure = guard(blaze_own::cap::String::from_str(OUT), alloc);
         configure.0.push_str("/build/configure");
@@ -238,9 +251,12 @@ fn a_changed_input_reruns_the_tree() {
     let mut store = Store { held: std::vec::Vec::new(), puts: 0 };
     let mut runner = Fake { ran: 0, fails: None };
     let (key, _, _) = ask(&base, SAME, &mut runner, &mut store).unwrap_or_else(|e| panic!("{e}"));
-    let cases: [(&str, GuardedVec<'_, u8>, Beyond); 5] = [
+    let cases = [
         ("a step's environment", record(Shape { cc: "clang", ..BASE }, alloc), SAME),
         ("the state's bytes", record(Shape { configure: "#!/bin/sh\necho other\n", ..BASE }, alloc), SAME),
+        ("a demanded file", record(Shape { library: "static:+verbatim=config.log", ..BASE }, alloc), SAME),
+        ("a search kind", record(Shape { search: SearchKind::Crate, ..BASE }, alloc), SAME),
+        ("a search path", record(Shape { directory: "/package", ..BASE }, alloc), SAME),
         ("a tool's digest", record(BASE, alloc), Beyond { make: 9, ..SAME }),
         ("the compiler", record(BASE, alloc), Beyond { compiler: 8, ..SAME }),
         ("the OS build", record(BASE, alloc), Beyond { os_build: "25C56", ..SAME }),
@@ -254,7 +270,23 @@ fn a_changed_input_reruns_the_tree() {
     // Control: the same inputs again run nothing.
     let (again, _, ran) = ask(&base, SAME, &mut runner, &mut store).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!((again, ran), (key, false));
-    assert_eq!(runner.ran, 6);
+    assert_eq!(runner.ran as usize, cases.len() + 1);
+}
+
+#[test]
+fn tree_state_keys_final_files_by_the_same_content_as_held_files() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let bytes = record(BASE, alloc);
+    let held = OutputsRef::open(&bytes).expect("opens");
+    let mut outputs = held.to_owned(alloc);
+    outputs.c_states[0].entries[1].1 = Snap::Final;
+    let mut encoded = GuardedVec::new_in(alloc);
+    outputs.encode_into(&mut encoded);
+    let replaced = OutputsRef::open(&encoded).expect("opens");
+    assert_eq!(
+        crate::c_tasks_tree::state_digest(&held, 0).expect("held state"),
+        crate::c_tasks_tree::state_digest(&replaced, 0).expect("final state"),
+    );
 }
 
 /// (c) A failing step: the crate, its command as recorded, its exit and its last lines; nothing
@@ -376,6 +408,8 @@ fn a_file_holding_a_host_folder_is_named_unless_a_log_or_a_depfile() {
     for file in ["config.log", "src/arena.d"] {
         let mut store = Store { held: std::vec::Vec::new(), puts: 0 };
         assert_eq!(run(file, &mut store), Ok(1), "twin: {file} is let go and counted");
+        assert_eq!(run(file, &mut store), Ok(1), "a hit preserves the count for {file}");
+        assert_eq!(store.puts, 1);
     }
     let mut store = Store { held: std::vec::Vec::new(), puts: 0 };
     let error = run("bin/jemalloc-config", &mut store).expect_err("control: an installed file holding the folder is refused");
@@ -383,6 +417,18 @@ fn a_file_holding_a_host_folder_is_named_unless_a_log_or_a_depfile() {
     assert_eq!(store.puts, 0, "nothing recorded");
     assert!(!crate::c_tasks_tree::left_out_holding_a_host_folder("lib/libjemalloc.a"), "an archive is never let go");
     assert!(!crate::c_tasks_tree::left_out_holding_a_host_folder("src/arena.d/x.h"), "a folder named like a depfile is not one");
+}
+
+#[test]
+fn a_tree_file_name_cannot_contain_nul() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut files = [StoredFile {
+        name: GuardedString::from_str_in("lib/x\0.a", alloc),
+        len: 1,
+        mode: FileMode::Plain,
+        sha256: [1; 32],
+    }];
+    assert_eq!(crate::c_tasks_tree::check_files(&mut files), Err("lib/x\0.a"));
 }
 
 /// A tree error's words name what the coordinator reads first.

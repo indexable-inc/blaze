@@ -1,15 +1,15 @@
 //! The tar reader: a sans-IO state machine fed the archive in any pieces. Each
 //! [`Reader::step`] takes what it can of its input and hands out at most one [`Event`]: an
 //! entry, a piece of the current file's bytes, or the end. File bytes are handed out from the
-//! caller's input as they come, never buffered; only metadata (a pax header, a GNU long name,
-//! at most [`Limits::most_meta`] bytes) and the current entry's names are kept.
+//! caller's input as they come, never buffered; metadata (a pax header, a GNU long name,
+//! at most [`Limits::most_meta`] bytes) and the current names are kept alongside a component index.
 //!
-//! **What is refused, each naming the entry.** A header whose checksum is wrong; a path or link
-//! target that is absolute, has a `..`, a NUL or a `\`, is not UTF-8 or is too long; a device
-//! or FIFO; a link, unless [`Links::Inside`]; then a symbolic link whose target leaves the
-//! destination, any path through an earlier symbolic link, and a symbolic link at a directory
-//! an earlier link's target runs through (which would move it); a file, the files together or
-//! the entries past the caller's bounds; and an archive that ends before its two zero blocks.
+//! Refuse malformed headers, truncated archives, devices and entries over the caller's bounds.
+//! Paths must be relative UTF-8 without NUL, backslash, drive prefixes or parent components.
+//! Each normalized name can be declared once. Only directories may have children.
+//! With [`Links::Inside`], hard links require an earlier file. Symbolic targets may use
+//! `..` inside the destination. No symbolic link can stand at a traversed directory in
+//! either header order, even if a later `..` removes the directory from the resolved name.
 //!
 //! With these held, writing the entries in order under one directory, every link last (as
 //! blaze-fetch does), writes nothing outside it and follows no link. The reader knows nothing
@@ -30,7 +30,7 @@ use blaze_own::{
 
 use crate::{
     error::{Error, Field, Name, PathWhy, Why},
-    path::{normalize, resolve, within},
+    path::{Paths, normalize},
     plant::TarPlant,
 };
 
@@ -69,7 +69,7 @@ pub enum Kind<'a> {
     Dir,
     /// A symbolic link: its target as written and as resolved from the top (normal form).
     Symlink { target: &'a str, resolved: &'a str },
-    /// A hard link to an earlier entry's path (normal form).
+    /// A hard link to an earlier file's path (normal form).
     HardLink { target: &'a str },
 }
 
@@ -115,11 +115,12 @@ enum State {
     Meta { kind: u8, left: u64, pad: u64 },
     Body { left: u64, pad: u64 },
     Skip { left: u64 },
+    Failed(Why),
     End,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Tag {
+pub(crate) enum Tag {
     File,
     Dir,
     Symlink,
@@ -150,8 +151,7 @@ pub struct PlantedReader<A: Allocator, P> {
     path: Vec<u8, A>,
     target: Vec<u8, A>,
     resolved: Vec<u8, A>,
-    /// Every symbolic link so far: `path NUL resolved NUL`, end to end.
-    links: Vec<u8, A>,
+    paths: Paths<A>,
     tag: Tag,
     size: u64,
     mode: u32,
@@ -191,7 +191,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
             path: Vec::new_in(alloc.clone()),
             target: Vec::new_in(alloc.clone()),
             resolved: Vec::new_in(alloc.clone()),
-            links: Vec::new_in(alloc.clone()),
+            paths: Paths::new_in(alloc.clone()),
             tag: Tag::File,
             size: 0,
             mode: 0,
@@ -205,12 +205,16 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
         }
     }
 
-    /// Takes what it can of `input`; see the module.
+    /// Takes what it can of `input`. After a refusal, every step and finish return that error.
     pub fn step<'a>(&'a mut self, input: &'a [u8]) -> Result<Step<'a>, Error> {
         let mut at = 0;
         let out = self.advance(input, &mut at);
         self.offset += at as u64;
-        let out = out.map_err(|why| self.error(why))?;
+        let out = out.map_err(|why| {
+            // A failed header may have updated only part of the path index.
+            self.state = State::Failed(why);
+            self.error(why)
+        })?;
         let event = match out {
             Out::Need => None,
             Out::End => Some(Event::End),
@@ -225,6 +229,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
             let rest = &input[*at..];
             match self.state {
                 State::End => return Ok(Out::End),
+                State::Failed(why) => return Err(why),
                 State::Header | State::SecondZero => {
                     let n = (BLOCK - self.have).min(rest.len());
                     self.header[self.have..self.have + n].copy_from_slice(&rest[..n]);
@@ -295,7 +300,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
             return Err(Why::EndBlock);
         }
         self.path.clear();
-        self.entries += 1;
+        self.entries = self.entries.checked_add(1).ok_or(Why::EntriesOver { most: self.limits.most_entries })?;
         if self.entries > self.limits.most_entries {
             return Err(Why::EntriesOver { most: self.limits.most_entries });
         }
@@ -360,14 +365,14 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
         };
         // The name first, so a refusal from here on names the entry.
         self.path.try_extend_from_slice(&self.raw).map_err(Why::Alloc)?;
-        normalize(&self.raw, self.limits.most_path, &mut self.resolved, self.plant)?;
+        normalize(&self.raw, self.limits.most_path, &mut self.resolved, self.plant, Why::Path, Why::Alloc)?;
         core::mem::swap(&mut self.path, &mut self.resolved);
         let file = self.tag == Tag::File;
         if file {
             if size > self.limits.most_entry {
                 return Err(Why::EntryOver { size, most: self.limits.most_entry });
             }
-            self.total = self.total.saturating_add(size);
+            self.total = self.total.checked_add(size).ok_or(Why::TotalOver { most: self.limits.most_total })?;
             if self.total > self.limits.most_total {
                 return Err(Why::TotalOver { most: self.limits.most_total });
             }
@@ -379,8 +384,8 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
         if self.path.is_empty() && self.tag != Tag::Dir {
             return Err(Why::Path(PathWhy::Empty));
         }
-        if self.through_link(&self.path) {
-            return Err(Why::ThroughLink);
+        if self.tag != Tag::Dir && (self.raw.ends_with(b"/") || self.raw.ends_with(b"/.")) {
+            return Err(Why::Path(PathWhy::NotNormal));
         }
         if matches!(self.tag, Tag::Symlink | Tag::HardLink) {
             if self.limits.links == Links::Refuse {
@@ -389,7 +394,9 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
             self.target.clear();
             let written = long_link.as_deref().unwrap_or(cstring(&h[157..257]));
             self.target.try_extend_from_slice(written).map_err(Why::Alloc)?;
-            self.link()?;
+        }
+        if !self.path.is_empty() {
+            self.paths.record(&self.path, self.tag, &self.target, &mut self.resolved, self.limits.most_path, self.plant)?;
         }
         self.size = if file { size } else { 0 };
         self.state = match (file, size) {
@@ -404,56 +411,16 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
         Ok(Some(Out::Entry))
     }
 
-    /// A link's target checked and, for a symbolic link, resolved and recorded.
-    fn link(&mut self) -> Result<(), Why> {
-        match self.tag {
-            Tag::HardLink => {
-                normalize(&self.target, self.limits.most_path, &mut self.resolved, self.plant).map_err(|why| match why {
-                    Why::Path(why) => Why::Target(why),
-                    other => other,
-                })?;
-                if self.resolved.is_empty() {
-                    return Err(Why::Target(PathWhy::Empty));
-                }
-                if self.through_link(&self.resolved) {
-                    return Err(Why::ThroughLink);
-                }
-            }
-            _ => {
-                let (links, plant) = (&self.links, self.plant);
-                let through = |p: &[u8]| !plant.has(TarPlant::ThroughLinkUnchecked) && is_link(links, p);
-                resolve(&self.path, &self.target, self.limits.most_path, through, &mut self.resolved)?;
-                // A link at a directory an earlier link's target runs through moves that target.
-                let path = &self.path;
-                if pairs(&self.links).any(|(_, target)| within(target, path) && target != &path[..]) {
-                    return Err(Why::UnderTarget);
-                }
-                let resolved = &self.resolved;
-                self.links.try_reserve(path.len() + resolved.len() + 2).map_err(Why::Alloc)?;
-                self.links.extend_from_slice(path);
-                self.links.push(0);
-                self.links.extend_from_slice(resolved);
-                self.links.push(0);
-            }
-        }
-        Ok(())
-    }
-
-    /// Whether `path` is, or runs through, an earlier symbolic link.
-    fn through_link(&self, path: &[u8]) -> bool {
-        !self.plant.has(TarPlant::ThroughLinkUnchecked) && pairs(&self.links).any(|(link, _)| within(path, link))
-    }
-
     /// A metadata header's bytes taken into the next entry's extensions.
     fn extension(&mut self, kind: u8) -> Result<(), Why> {
         let mut value = Vec::new_in(self.alloc.clone());
         match kind {
             b'L' => {
-                value.try_extend_from_slice(cstring(&self.meta)).map_err(Why::Alloc)?;
+                value.try_extend_from_slice(self.meta.strip_suffix(b"\0").unwrap_or(&self.meta)).map_err(Why::Alloc)?;
                 self.long_path = Some(value);
             }
             b'K' => {
-                value.try_extend_from_slice(cstring(&self.meta)).map_err(Why::Alloc)?;
+                value.try_extend_from_slice(self.meta.strip_suffix(b"\0").unwrap_or(&self.meta)).map_err(Why::Alloc)?;
                 self.long_link = Some(value);
             }
             _ => {
@@ -484,7 +451,7 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
     fn entry(&self) -> Entry<'_> {
         // Every path and target here passed `normalize` or `syntax`, which refuse non-UTF-8.
         fn text(bytes: &[u8]) -> &str {
-            core::str::from_utf8(bytes).unwrap_or("")
+            core::str::from_utf8(bytes).expect("entry names passed UTF-8 validation")
         }
         let kind = match self.tag {
             Tag::File => Kind::File,
@@ -494,18 +461,20 @@ impl<A: Allocator + Clone, P: Planted<TarPlant>> PlantedReader<A, P> {
         };
         Entry { path: text(&self.path), kind, size: self.size, mode: self.mode, mtime: self.mtime }
     }
-
-    fn error(&self, why: Why) -> Error {
-        Error { entry: self.entries.saturating_sub(1), at: self.entry_at, name: Name::of(&self.path), why }
-    }
 }
 
 impl<A: Allocator, P> PlantedReader<A, P> {
+    fn error(&self, why: Why) -> Error {
+        let entry = if let Why::EntriesOver { most } = why { most } else { self.entries.saturating_sub(1) };
+        Error { entry, at: self.entry_at, name: Name::of(&self.path), why }
+    }
+
     /// The input ended: an error unless the archive did.
     pub fn finish(&self) -> Result<(), Error> {
         match self.state {
             State::End => Ok(()),
-            _ => Err(Error {
+            State::Failed(why) => Err(self.error(why)),
+            State::Header | State::SecondZero | State::Meta { .. } | State::Body { .. } | State::Skip { .. } => Err(Error {
                 entry: self.entries.saturating_sub(1),
                 at: self.offset,
                 name: Name::NONE,
@@ -518,20 +487,6 @@ impl<A: Allocator, P> PlantedReader<A, P> {
     pub fn offset(&self) -> u64 {
         self.offset
     }
-}
-
-/// Every `(link, resolved target)` of `links`.
-fn pairs(links: &[u8]) -> impl Iterator<Item = (&[u8], &[u8])> {
-    let mut parts = links.split(|&b| b == 0);
-    core::iter::from_fn(move || {
-        let link = parts.next().filter(|l| !l.is_empty())?;
-        let target = parts.next()?;
-        Some((link, target))
-    })
-}
-
-fn is_link(links: &[u8], path: &[u8]) -> bool {
-    pairs(links).any(|(link, _)| link == path)
 }
 
 /// The bytes before the first NUL.

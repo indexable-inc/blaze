@@ -10,7 +10,7 @@ use blaze_own::AllocFailure;
 pub enum PathWhy {
     /// No name at all (or only `.` and `/`), for an entry other than the top directory.
     Empty,
-    /// Starts at `/`: outside any destination.
+    /// Starts at `/` or names a Windows drive.
     Absolute,
     /// A `..` component.
     Parent,
@@ -70,6 +70,12 @@ pub enum Why {
     /// A symbolic link at a directory an earlier link's target runs through: it would move
     /// where that target points.
     UnderTarget,
+    /// Two entries name the same normalized path.
+    Duplicate,
+    /// A non-directory also serves as a directory.
+    PathConflict,
+    /// A hard link must name a file already present in this archive.
+    HardLinkTarget,
     /// A file bigger than the caller allows.
     EntryOver { size: u64, most: u64 },
     /// The files together are bigger than the caller allows.
@@ -141,7 +147,7 @@ impl fmt::Display for PathWhy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             PathWhy::Empty => f.write_str("is empty"),
-            PathWhy::Absolute => f.write_str("is absolute"),
+            PathWhy::Absolute => f.write_str("is absolute or contains a Windows drive prefix"),
             PathWhy::Parent => f.write_str("has a `..` component"),
             PathWhy::Nul => f.write_str("holds a NUL byte"),
             PathWhy::Backslash => f.write_str("holds a backslash"),
@@ -185,6 +191,9 @@ impl fmt::Display for Why {
             Why::TargetEscapes => f.write_str("a symbolic link whose target leaves the destination"),
             Why::ThroughLink => f.write_str("its path runs through an earlier symbolic link"),
             Why::UnderTarget => f.write_str("a symbolic link where an earlier link's target runs"),
+            Why::Duplicate => f.write_str("its path was already declared"),
+            Why::PathConflict => f.write_str("a non-directory is used as a directory"),
+            Why::HardLinkTarget => f.write_str("a hard link must name an earlier file"),
             Why::EntryOver { size, most } => write!(f, "a file of {size} bytes, past the most allowed, {most}"),
             Why::TotalOver { most } => write!(f, "the files pass the most bytes allowed in all, {most}"),
             Why::EntriesOver { most } => write!(f, "more than the most entries allowed, {most}"),

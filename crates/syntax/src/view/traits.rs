@@ -19,6 +19,10 @@ pub trait HasVisibility<'t>: AstNode<'t> {
 
 pub trait HasLoopBody<'t>: AstNode<'t> {
     fn loop_body(&self) -> Option<ast::BlockExpr<'t>> {
+        // AnyHasLoopBody also wraps loops whose condition or iterable is itself a block.
+        if matches!(self.syntax().kind(), SyntaxKind::FOR_EXPR | SyntaxKind::WHILE_EXPR) {
+            return crate::ast::node_ext::second_or_first(support::children(self.syntax()));
+        }
         support::child(self.syntax())
     }
 
@@ -92,7 +96,7 @@ pub trait HasAttrs<'t>: AstNode<'t> {
                     // An outline's lazy body is parsed when a walk enters it: one that surely
                     // starts with no inner attribute stays unparsed.
                     let lazy = body.syntax().is_lazy();
-                    if lazy && !block_may_start_with_inner_attr(body.syntax().text(), false) {
+                    if lazy && !block_may_start_with_inner_attr(body.syntax().text(), true) {
                         return None;
                     }
                     body.stmt_list()?.syntax()
@@ -175,20 +179,38 @@ fn block_comment_len(text: &str) -> Option<usize> {
 /// Every attribute of `owner` with its doc comments, the inner ones under a child included.
 pub fn attrs_with_doc_including_inner<'t, O: HasAttrs<'t>>(
     owner: &O,
-) -> impl Iterator<Item = ast::AnyAttr<'t>> + Clone + use<'t, O> {
-    owner.attrs_with_doc().filter(|attr| attr.kind().is_outer()).chain(
-        owner
-            .inner_attributes_node()
-            .into_iter()
-            .flat_map(support::children::<ast::AnyAttr<'t>>)
-            .filter(|attr| attr.kind().is_inner()),
-    )
+) -> AttrsWithDocIncludingInner<'t> {
+    AttrsWithDocIncludingInner {
+        outer: Some(owner.attrs_with_doc()),
+        inner: owner.inner_attributes_node().map(support::children),
+    }
+}
+
+/// The iterator borrows the tree, independently of the borrow of the owner.
+#[derive(Clone)]
+pub struct AttrsWithDocIncludingInner<'t> {
+    outer: Option<AstChildren<'t, ast::AnyAttr<'t>>>,
+    inner: Option<AstChildren<'t, ast::AnyAttr<'t>>>,
+}
+
+impl<'t> Iterator for AttrsWithDocIncludingInner<'t> {
+    type Item = ast::AnyAttr<'t>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(outer) = &mut self.outer {
+            match outer.find(|attr| attr.kind().is_outer()) {
+                Some(attr) => return Some(attr),
+                None => self.outer = None,
+            }
+        }
+        self.inner.as_mut()?.find(|attr| attr.kind().is_inner())
+    }
 }
 
 /// Every attribute of `owner`, the inner ones under a child included.
 pub fn attrs_including_inner<'t, O: HasAttrs<'t>>(
     owner: &O,
-) -> impl Iterator<Item = ast::Attr<'t>> + Clone + use<'t, O> {
+) -> AttrsIter<AttrsWithDocIncludingInner<'t>> {
     AttrsIter::new(attrs_with_doc_including_inner(owner))
 }
 

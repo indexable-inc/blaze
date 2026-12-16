@@ -7,31 +7,34 @@
 
 use core::alloc::Allocator;
 
-use blaze_own::{Vec, planted::Planted};
+use blaze_own::{AllocFailure, BTreeMap, Vec, planted::Planted};
 
 use crate::{
     error::{PathWhy, Why},
     plant::TarPlant,
+    read::Tag,
 };
 
 /// `raw` in normal form, written to `out` (cleared first). An empty result is the top
 /// directory itself, which only a directory entry may name. `plant` is the seam.
-pub(crate) fn normalize<A: Allocator>(
+pub(crate) fn normalize<A: Allocator, E>(
     raw: &[u8],
     most: u32,
     out: &mut Vec<u8, A>,
     plant: impl Planted<TarPlant>,
-) -> Result<(), Why> {
+    path: fn(PathWhy) -> E,
+    alloc: fn(AllocFailure) -> E,
+) -> Result<(), E> {
     out.clear();
     if raw.len() > most as usize {
-        return Err(Why::Path(PathWhy::TooLong { len: raw.len().min(u32::MAX as usize) as u32, most }));
+        return Err(path(PathWhy::TooLong { len: raw.len().min(u32::MAX as usize) as u32, most }));
     }
-    syntax(raw)?;
-    out.try_reserve(raw.len()).map_err(Why::Alloc)?;
+    syntax(raw).map_err(path)?;
+    out.try_reserve(raw.len()).map_err(alloc)?;
     for part in raw.split(|&b| b == b'/') {
         match part {
             b"" | b"." => {}
-            b".." if !plant.has(TarPlant::ParentUnchecked) => return Err(Why::Path(PathWhy::Parent)),
+            b".." if !plant.has(TarPlant::ParentUnchecked) => return Err(path(PathWhy::Parent)),
             _ => {
                 if !out.is_empty() {
                     out.push(b'/');
@@ -44,74 +47,193 @@ pub(crate) fn normalize<A: Allocator>(
 }
 
 /// What any path or target may not hold.
-fn syntax(raw: &[u8]) -> Result<(), Why> {
-    let refuse = |why| Err(Why::Path(why));
-    if raw.first() == Some(&b'/') {
-        return refuse(PathWhy::Absolute);
+pub(crate) fn syntax(raw: &[u8]) -> Result<(), PathWhy> {
+    // A caller may strip an archive's top directory. Reject drive prefixes
+    // at component boundaries, even after dots or a stripped directory.
+    if raw.first() == Some(&b'/')
+        || raw.split(|&b| b == b'/').any(|p| p.get(1) == Some(&b':') && p[0].is_ascii_alphabetic())
+    {
+        return Err(PathWhy::Absolute);
     }
     if raw.contains(&0) {
-        return refuse(PathWhy::Nul);
+        return Err(PathWhy::Nul);
     }
     if raw.contains(&b'\\') {
-        return refuse(PathWhy::Backslash);
+        return Err(PathWhy::Backslash);
     }
     if core::str::from_utf8(raw).is_err() {
-        return refuse(PathWhy::NotUtf8);
+        return Err(PathWhy::NotUtf8);
     }
     Ok(())
 }
 
-/// A symbolic link's target, read from the directory of the link at `link` (normal form),
-/// resolved by its components to a path from the top, written to `out`; refused if it leaves
-/// the top. `through` says whether a path (a proper prefix of the result, as resolved so far)
-/// is an earlier link, which resolving would follow.
-pub(crate) fn resolve<A: Allocator>(
-    link: &[u8],
-    target: &[u8],
-    most: u32,
-    through: impl Fn(&[u8]) -> bool,
-    out: &mut Vec<u8, A>,
-) -> Result<(), Why> {
-    out.clear();
-    let as_target = |why: Why| match why {
-        Why::Path(why) => Why::Target(why),
-        other => other,
-    };
-    if target.is_empty() {
-        return Err(Why::Target(PathWhy::Empty));
-    }
-    if target.len() > most as usize {
-        return Err(Why::Target(PathWhy::TooLong { len: target.len().min(u32::MAX as usize) as u32, most }));
-    }
-    syntax(target).map_err(as_target)?;
-    out.try_reserve(link.len() + target.len()).map_err(Why::Alloc)?;
-    // The link's directory: its path less its last component.
-    if let Some(slash) = link.iter().rposition(|&b| b == b'/') {
-        out.extend_from_slice(&link[..slash]);
-    }
-    let parts = target.split(|&b| b == b'/').filter(|p| !p.is_empty() && *p != b".");
-    let count = parts.clone().count();
-    for (i, part) in parts.enumerate() {
-        if part == b".." {
-            if out.is_empty() {
-                return Err(Why::TargetEscapes);
-            }
-            let cut = out.iter().rposition(|&b| b == b'/').unwrap_or(0);
-            out.truncate(cut);
-            continue;
+/// A component trie. Each edge owns just one name, so a deep path never copies all
+/// its prefixes. Each component takes one ordered lookup, independent of link count
+/// except for the logarithmic tree height. Parent indices make `..` a single hop.
+pub(crate) struct Paths<A: Allocator> {
+    edges: BTreeMap<(usize, Vec<u8, A>), usize, A>,
+    nodes: Vec<Node, A>,
+    key: (usize, Vec<u8, A>),
+}
+
+struct Node {
+    parent: usize,
+    role: Role,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Vacant,
+    /// Required by an entry or a link target, but no explicit directory header yet.
+    Parent,
+    TargetParent,
+    Directory,
+    File,
+    Symlink,
+}
+
+impl<A: Allocator + Clone> Paths<A> {
+    pub(crate) fn new_in(alloc: A) -> Self {
+        Self {
+            edges: BTreeMap::new_in(alloc.clone()),
+            nodes: Vec::new_in(alloc.clone()),
+            key: (0, Vec::new_in(alloc)),
         }
-        if !out.is_empty() {
-            out.push(b'/');
+    }
+
+    fn child(&mut self, parent: usize, name: &[u8]) -> Result<usize, Why> {
+        self.key.0 = parent;
+        self.key.1.clear();
+        self.key.1.try_extend_from_slice(name).map_err(Why::Alloc)?;
+        if let Some(&id) = self.edges.get(&self.key) {
+            return Ok(id);
         }
-        out.extend_from_slice(part);
-        if i + 1 < count && through(out) {
+        let id = self.nodes.len();
+        self.nodes.try_reserve(1).map_err(Why::Alloc)?;
+        let empty = Vec::new_in(self.edges.allocator().clone());
+        let key = core::mem::replace(&mut self.key, (0, empty));
+        let old = self.edges.try_insert(key, id).map_err(|e| Why::Alloc(e.why))?;
+        debug_assert!(old.is_none());
+        self.nodes.push(Node { parent, role: Role::Vacant });
+        Ok(id)
+    }
+
+    fn directory(&mut self, id: usize, needed: Role, plant: impl Planted<TarPlant>) -> Result<(), Why> {
+        let role = &mut self.nodes[id].role;
+        match *role {
+            Role::Symlink if !plant.has(TarPlant::ThroughLinkUnchecked) => return Err(Why::ThroughLink),
+            Role::File => return Err(Why::PathConflict),
+            Role::Vacant | Role::Parent => *role = needed,
+            Role::Symlink | Role::Directory | Role::TargetParent => {}
+        }
+        Ok(())
+    }
+
+    fn walk(&mut self, path: &[u8], plant: impl Planted<TarPlant>) -> Result<usize, Why> {
+        let mut id = 0;
+        for part in path.split(|&b| b == b'/') {
+            self.directory(id, Role::Parent, plant)?;
+            id = self.child(id, part)?;
+        }
+        if self.nodes[id].role == Role::Symlink && !plant.has(TarPlant::ThroughLinkUnchecked) {
             return Err(Why::ThroughLink);
         }
+        Ok(id)
     }
-    Ok(())
-}
 
-/// Whether `path` is `under` or a path inside it (both in normal form).
-pub(crate) fn within(path: &[u8], under: &[u8]) -> bool {
-    path.starts_with(under) && (path.len() == under.len() || path[under.len()] == b'/')
+    pub(crate) fn record(
+        &mut self,
+        path: &[u8],
+        tag: Tag,
+        target: &[u8],
+        resolved: &mut Vec<u8, A>,
+        most: u32,
+        plant: impl Planted<TarPlant>,
+    ) -> Result<(), Why> {
+        if self.nodes.is_empty() {
+            self.nodes.try_push(Node { parent: 0, role: Role::Directory }).map_err(|e| Why::Alloc(e.why))?;
+        }
+        let id = self.walk(path, plant)?;
+        match self.nodes[id].role {
+            Role::Vacant => {}
+            Role::Parent | Role::TargetParent if tag == Tag::Dir => {}
+            Role::TargetParent if tag == Tag::Symlink => return Err(Why::UnderTarget),
+            Role::Parent | Role::TargetParent => return Err(Why::PathConflict),
+            Role::Directory | Role::File | Role::Symlink => return Err(Why::Duplicate),
+        }
+        // Record the link before walking its own target, so even self-traversal is checked.
+        self.nodes[id].role = match tag {
+            Tag::Dir => Role::Directory,
+            Tag::File => Role::File,
+            Tag::Symlink => Role::Symlink,
+            Tag::HardLink => {
+                normalize(target, most, resolved, plant, Why::Target, Why::Alloc)?;
+                if resolved.is_empty() {
+                    return Err(Why::Target(PathWhy::Empty));
+                }
+                if target.ends_with(b"/") || target.ends_with(b"/.") {
+                    return Err(Why::Target(PathWhy::NotNormal));
+                }
+                let source = self.walk(resolved, plant)?;
+                if self.nodes[source].role != Role::File {
+                    return Err(Why::HardLinkTarget);
+                }
+                Role::File
+            }
+        };
+        if tag == Tag::Symlink {
+            let parent = self.nodes[id].parent;
+            self.resolve(parent, path, target, most, resolved, plant)?;
+        }
+        Ok(())
+    }
+
+    fn resolve(
+        &mut self,
+        mut id: usize,
+        link: &[u8],
+        target: &[u8],
+        most: u32,
+        out: &mut Vec<u8, A>,
+        plant: impl Planted<TarPlant>,
+    ) -> Result<(), Why> {
+        out.clear();
+        if target.is_empty() {
+            return Err(Why::Target(PathWhy::Empty));
+        }
+        if target.len() > most as usize {
+            return Err(Why::Target(PathWhy::TooLong { len: target.len().min(u32::MAX as usize) as u32, most }));
+        }
+        syntax(target).map_err(Why::Target)?;
+        out.try_reserve(link.len() + target.len()).map_err(Why::Alloc)?;
+        if let Some(slash) = link.iter().rposition(|&b| b == b'/') {
+            out.extend_from_slice(&link[..slash]);
+        }
+        // Keep even directories later removed by `..`: a future symlink there would
+        // change what `..` means. A trailing slash or dot also requires a directory.
+        let mut parts = target.split(|&b| b == b'/').peekable();
+        while let Some(part) = parts.next() {
+            match part {
+                b"" | b"." => {}
+                b".." => {
+                    if id == 0 {
+                        return Err(Why::TargetEscapes);
+                    }
+                    id = self.nodes[id].parent;
+                    out.truncate(out.iter().rposition(|&b| b == b'/').unwrap_or(0));
+                }
+                _ => {
+                    id = self.child(id, part)?;
+                    if parts.peek().is_some() {
+                        self.directory(id, Role::TargetParent, plant)?;
+                    }
+                    if !out.is_empty() {
+                        out.push(b'/');
+                    }
+                    out.extend_from_slice(part);
+                }
+            }
+        }
+        Ok(())
+    }
 }

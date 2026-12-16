@@ -109,7 +109,8 @@ fn the_family_probe_keeps_its_folder_and_name_out_of_the_key() {
     for name in ["123456789detect_compiler_family.c", "out-apple_core_services_check/563577319973579455detect_compiler_family.c"] {
         let path = format!("{OUT}/{name}");
         let args = ["-E", path.as_str()];
-        let Ok(answered) = table.answer(&CLANG_PIN, &spawn("/usr/bin/cc", &args, ENV), files, alloc) else {
+        assert!(table.answer(&CLANG_PIN, &spawn("/usr/bin/cc", &args, ENV), files, alloc).is_err());
+        let Ok(answered) = table.answer(&CLANG_PIN, &spawn("cc", &args, ENV), files, alloc) else {
             panic!("the row answers the probe of {name}, whatever its folder and digits");
         };
         assert_eq!(answered.stdout.as_str(), format!("# 1 \"{path}\"\n#pragma message \"clang\"\n"));
@@ -187,6 +188,11 @@ fn only_probe_shaped_compiler_spawns_are_probes() {
     assert!(!is_probe("/opt/gcc/bin/gcc", &["-E", "/out/1detect_compiler_family.c"]), "explicit compiler path must not route to pinned clang");
     assert!(!is_probe("/missing/cc", &flag_args("-fno-builtin")), "missing path-qualified compiler must not route to pinned clang");
     assert!(is_probe("cc", &["-?"]));
+    assert!(is_probe("cc", &["-c", "/out/flag_check.c", "-o", "/out/flag_check"]));
+    assert!(!is_probe("cc", &["-D", "-c", "-o", "/out/flag_check", "/out/flag_check.c"]));
+    assert!(!is_probe("cc", &["-D", "-E", "/out/1detect_compiler_family.c"]));
+    assert!(!is_probe("cc", &["-c", "-o", "/out/flag_check", "/out/flag_check.c", "/out/flag_check.c"]));
+    assert!(!is_probe("cc", &["-E", "/out/1detect_compiler_family.c", "-D"]));
     assert!(!is_probe("cc", &["-?", "/package/check.c"]), "-? with extra args must stay on normal compiler route");
     assert!(!is_probe("cc", &["-c", "-?", "/out/flag_check.c"]), "-? combined with other flags is not a bare -? probe");
     assert!(!is_probe("cc", &["-c", "/pkg/src/a.c", "-o", "/out/a.o"]), "an object compile is a C request");
@@ -258,6 +264,16 @@ fn mount_normalization_shares_probe_key_across_package_and_vendored_workspace() 
     let other_sdk = Spawn { sdk_id: "macos-sdk 15.1", ..pkg_spawn };
     let c = canonicalize(id, &CLANG_PIN, &other_sdk, files, alloc).expect("other sdk");
     assert_ne!(a.key, c.key);
+
+    let old = flag_row("-ffile-prefix-map=/package=", r#"{"code": 1, "stdout": "", "stderr": ""}"#);
+    let exact = flag_row("-ffile-prefix-map=$MOUNT=", r#"{"code": 0, "stdout": "", "stderr": ""}"#);
+    let table = parse(&table_text(&[&old, &exact]), alloc);
+    assert_eq!(table.answer(&CLANG_PIN, &ws_spawn, files, alloc).expect("exact").code, 0);
+    let legacy = parse(&table_text(&[&old]), alloc);
+    assert_eq!(legacy.answer(&CLANG_PIN, &ws_spawn, files, alloc).expect("legacy").code, 1);
+    let literal = flag_args("-ffile-prefix-map=$MOUNT=");
+    let literal_spawn = Spawn { args: &literal, ..pkg_spawn };
+    assert!(table.answer(&CLANG_PIN, &literal_spawn, files, alloc).is_err());
 }
 
 #[test]
@@ -295,10 +311,12 @@ fn binary_probe_answer_round_trips_and_resolves_once_via_cache() {
         fn answer<'a, 'b>(
             &self,
             _probe: &CanonicalProbe<'_, '_>,
-            _input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
+            input_bytes: &mut dyn FnMut(&str) -> Option<&'b [u8]>,
             alloc: Alloc<'a>,
         ) -> Result<ProbeAnswer<'a>, GuardedString<'a>> {
             self.0.fetch_add(1, Ordering::SeqCst);
+            let src = input_bytes("flag_check.c").expect("frozen source");
+            assert_eq!(input_bytes("flag_check.c"), Some(src));
             Ok(ProbeAnswer {
                 code: 0,
                 stdout: GuardedString::from_str_in("ok $IN0.c\n", alloc),
@@ -324,13 +342,33 @@ fn binary_probe_answer_round_trips_and_resolves_once_via_cache() {
     let cache = MemCache(RefCell::new(std::vec::Vec::new()));
     let args = flag_args("-Wshadow");
     let sp = Spawn { program: "cc", args: &args, env: ENV, out_dir: OUT, sdk: SDK, mount: "/package", sdk_id: "macos-sdk 15.0", stdin: &[] };
-    let mut no_bytes = |_: &str| -> Option<&[u8]> { None };
-    let first = resolve(&answerer, &cache, &CLANG_PIN, &sp, files, &mut no_bytes, alloc).expect("first");
-    let second = resolve(&answerer, &cache, &CLANG_PIN, &sp, files, &mut no_bytes, alloc).expect("second");
+    let mut reads = 0;
+    let mut source = |rel: &str| {
+        if rel == "flag_check.c" {
+            reads += 1;
+            Some(b"int x;".as_slice())
+        } else {
+            None
+        }
+    };
+    let first = resolve(&answerer, &cache, &CLANG_PIN, &sp, files, &mut source, alloc).expect("first");
+    let second = resolve(&answerer, &cache, &CLANG_PIN, &sp, files, &mut source, alloc).expect("second");
+    assert_eq!(reads, 2, "one snapshot per request, including hits");
     assert_eq!(answerer.0.load(Ordering::SeqCst), 1, "second probe must hit cache");
     assert_eq!(first.key, second.key);
     assert_eq!(first.canonical_digest, second.canonical_digest);
     assert_eq!(first.answered.stdout.as_str(), "ok /target/debug/build/zstd-sys-1/out/flag_check.c\n");
+    let mut changed = |rel: &str| (rel == "flag_check.c").then_some(b"int y;".as_slice());
+    let third = resolve(&answerer, &cache, &CLANG_PIN, &sp, files, &mut changed, alloc).expect("changed source");
+    assert_ne!(first.key, third.key, "same declared digest cannot hide different bytes");
+    assert_eq!(answerer.0.load(Ordering::SeqCst), 2);
+    assert!(resolve(&answerer, &cache, &CLANG_PIN, &sp, files, &mut |_| None, alloc).is_err());
+    assert!(resolve(&answerer, &cache, &CLANG_PIN, &sp, |_| None, &mut changed, alloc).is_err());
+    let switching = SwitchingAnswerer { calls: core::cell::Cell::new(0) };
+    let error = resolve(&switching, &cache, &CLANG_PIN, &sp, files, &mut changed, alloc)
+        .expect_err("a changing runtime cannot publish its answer");
+    assert!(error.as_str().contains("runtime closure changed during execution"));
+    assert_eq!(cache.0.borrow().len(), 2);
 }
 
 struct PanicAnswerer;
@@ -411,24 +449,24 @@ fn header_search_and_package_paths_are_not_deferred_or_cached_unkeyed() {
     // `flag_check` referencing package headers or non-prefix-map `$MOUNT` paths is refused cleanly.
     let files = |name: &str| (name == "flag_check.c").then_some(FLAG_SRC);
     let bad_inc = ["-c", "-I/package/include", "-o", "/target/debug/build/zstd-sys-1/out/flag_check", "/target/debug/build/zstd-sys-1/out/flag_check.c"];
-    let sp_inc = Spawn { program: "cc", args: &bad_inc, env: ENV, out_dir: OUT, sdk: SDK, mount: "/package", sdk_id: "", stdin: &[] };
+    let sp_inc = Spawn { program: "cc", args: &bad_inc, env: ENV, out_dir: OUT, sdk: SDK, mount: "/package", sdk_id: "macos-sdk 15.0", stdin: &[] };
     let err = canonicalize(blaze_ids::ContentId([1; 32]), &CLANG_PIN, &sp_inc, files, alloc).err().expect("must refuse -I in flag_check");
     assert_eq!(err.why, ProbeWhy::PackageInput);
 
     // Non-prefix-map reference to `$MOUNT` is refused, while `-ffile-prefix-map=<mount>=` is allowed.
     let bad_mount = ["-c", "/workspace/vendored/foo/header.h", "-o", "/target/debug/build/zstd-sys-1/out/flag_check", "/target/debug/build/zstd-sys-1/out/flag_check.c"];
-    let sp_mount = Spawn { program: "cc", args: &bad_mount, env: ENV, out_dir: OUT, sdk: SDK, mount: "/workspace/vendored/foo", sdk_id: "", stdin: &[] };
+    let sp_mount = Spawn { program: "cc", args: &bad_mount, env: ENV, out_dir: OUT, sdk: SDK, mount: "/workspace/vendored/foo", sdk_id: "macos-sdk 15.0", stdin: &[] };
     let err2 = canonicalize(blaze_ids::ContentId([1; 32]), &CLANG_PIN, &sp_mount, files, alloc).err().expect("must refuse mount path in flag_check");
     assert_eq!(err2.why, ProbeWhy::PackageInput);
 
     // Relative source path (`probe.c`) and include-steering env (`CPATH`, `C_INCLUDE_PATH`) are refused.
     let rel_args = ["-c", "probe.c", "-o", "/target/debug/build/zstd-sys-1/out/flag_check"];
-    let sp_rel = Spawn { program: "cc", args: &rel_args, env: ENV, out_dir: OUT, sdk: SDK, mount: "/package", sdk_id: "", stdin: &[] };
+    let sp_rel = Spawn { program: "cc", args: &rel_args, env: ENV, out_dir: OUT, sdk: SDK, mount: "/package", sdk_id: "macos-sdk 15.0", stdin: &[] };
     assert_eq!(canonicalize(blaze_ids::ContentId([1; 32]), &CLANG_PIN, &sp_rel, files, alloc).err().unwrap().why, ProbeWhy::PackageInput);
 
     let ok_args = flag_args("-Wshadow");
     let bad_env = [("CPATH", "/package/include")];
-    let sp_env = Spawn { program: "cc", args: &ok_args, env: &bad_env, out_dir: OUT, sdk: SDK, mount: "/package", sdk_id: "", stdin: &[] };
+    let sp_env = Spawn { program: "cc", args: &ok_args, env: &bad_env, out_dir: OUT, sdk: SDK, mount: "/package", sdk_id: "macos-sdk 15.0", stdin: &[] };
     assert_eq!(canonicalize(blaze_ids::ContentId([1; 32]), &CLANG_PIN, &sp_env, files, alloc).err().unwrap().why, ProbeWhy::PackageInput);
 
     // OUT_DIR source containing `#include` is refused in `resolve` before caching or running.
@@ -460,20 +498,21 @@ fn header_search_and_package_paths_are_not_deferred_or_cached_unkeyed() {
 
     // Host-CPU-probing flags and argv `-D` host-dependent macros are refused before caching.
     for native_args in [
+        ["-E", "-mcpu=native+crypto", "/target/debug/build/zstd-sys-1/out/flag_check.c"].as_slice(),
         ["-E", "-dM", "-march=native", "/target/debug/build/zstd-sys-1/out/flag_check.c"].as_slice(),
         ["-c", "-mcpu=native", "-o", "/target/debug/build/zstd-sys-1/out/flag_check", "/target/debug/build/zstd-sys-1/out/flag_check.c"].as_slice(),
         ["-c", "-mtune", "native", "-o", "/target/debug/build/zstd-sys-1/out/flag_check", "/target/debug/build/zstd-sys-1/out/flag_check.c"].as_slice(),
         ["-c", "-DTS=__TIMESTAMP__", "-o", "/target/debug/build/zstd-sys-1/out/flag_check", "/target/debug/build/zstd-sys-1/out/flag_check.c"].as_slice(),
         ["-c", "-D", "TS=__TIMESTAMP__", "-o", "/target/debug/build/zstd-sys-1/out/flag_check", "/target/debug/build/zstd-sys-1/out/flag_check.c"].as_slice(),
     ] {
-        let sp = Spawn { program: "cc", args: native_args, env: ENV, out_dir: OUT, sdk: SDK, mount: "/package", sdk_id: "", stdin: &[] };
+        let sp = Spawn { program: "cc", args: native_args, env: ENV, out_dir: OUT, sdk: SDK, mount: "/package", sdk_id: "macos-sdk 15.0", stdin: &[] };
         assert_eq!(
             canonicalize(blaze_ids::ContentId([1; 32]), &CLANG_PIN, &sp, files, alloc).err().expect("native flag").why,
             ProbeWhy::HostDependent
         );
     }
     let argv_has_inc = ["-c", "-DH=__has_include(\"a.h\")", "-o", "/target/debug/build/zstd-sys-1/out/flag_check", "/target/debug/build/zstd-sys-1/out/flag_check.c"];
-    let sp_argv_inc = Spawn { program: "cc", args: &argv_has_inc, env: ENV, out_dir: OUT, sdk: SDK, mount: "/package", sdk_id: "", stdin: &[] };
+    let sp_argv_inc = Spawn { program: "cc", args: &argv_has_inc, env: ENV, out_dir: OUT, sdk: SDK, mount: "/package", sdk_id: "macos-sdk 15.0", stdin: &[] };
     assert_eq!(
         canonicalize(blaze_ids::ContentId([1; 32]), &CLANG_PIN, &sp_argv_inc, files, alloc).err().expect("argv __has_include").why,
         ProbeWhy::PackageInput
@@ -488,6 +527,8 @@ fn header_search_and_package_paths_are_not_deferred_or_cached_unkeyed() {
     // Unbound `SDKROOT` (non-empty `SDKROOT` env / `sdk` with empty `sdk_id`) is refused before caching.
     let sdk_env = [("SDKROOT", SDK)];
     let sp_unbound_sdk = Spawn { program: "cc", args: &ok_args, env: &sdk_env, out_dir: OUT, sdk: SDK, mount: "/package", sdk_id: "", stdin: &[] };
+    let implicit_sdk = Spawn { env: ENV, ..sp_unbound_sdk };
+    assert!(canonicalize(blaze_ids::ContentId([1; 32]), &CLANG_PIN, &implicit_sdk, files, alloc).is_err());
     assert_eq!(
         canonicalize(blaze_ids::ContentId([1; 32]), &CLANG_PIN, &sp_unbound_sdk, files, alloc).err().expect("unbound SDKROOT").why,
         ProbeWhy::PackageInput
@@ -697,6 +738,7 @@ fn header_search_and_package_paths_are_not_deferred_or_cached_unkeyed() {
     // `OUT_DIR` paths with `.` and repeated `//` normalize before lookup and key construction.
     let dot_args = ["-c", "-Wall", "-o", "/target/debug/build/zstd-sys-1/out/./flag_check", "/target/debug/build/zstd-sys-1/out/.//flag_check.c"];
     assert!(is_probe("cc", &dot_args));
+    assert!(crate::c_tasks_probe::normalize_under_out_dir("/out/flag_check.c/.", "/out", alloc).is_none());
     let sp_dot = Spawn { program: "cc", args: &dot_args, env: ENV, out_dir: OUT, sdk: SDK, mount: "/package", sdk_id: "macos-sdk 15.0", stdin: &[] };
     let canon_dot = canonicalize(blaze_ids::ContentId([1; 32]), &CLANG_PIN, &sp_dot, files, alloc).expect("normalized OUT_DIR probe");
     assert_eq!(canon_dot.row.files.len(), 1, "normalized ./flag_check.c must resolve the OUT_DIR input digest");
@@ -761,8 +803,8 @@ fn header_search_and_package_paths_are_not_deferred_or_cached_unkeyed() {
     };
     let switching = SwitchingAnswerer { calls: core::cell::Cell::new(0) };
     let hit_cache = HitCache(encoded_hit.as_slice().to_vec());
-    let mut no_bytes = |_: &str| None;
-    let err = crate::c_tasks_probe::resolve(&switching, &hit_cache, &CLANG_PIN, &sp_no_tmp, files, &mut no_bytes, alloc)
+    let mut source = |rel: &str| (rel == "flag_check.c").then_some(b"int x;".as_slice());
+    let err = crate::c_tasks_probe::resolve(&switching, &hit_cache, &CLANG_PIN, &sp_no_tmp, files, &mut source, alloc)
         .expect_err("mid-lookup runtime-closure switch must reject cache hit");
     assert!(
         err.as_str().contains("runtime closure changed during cache lookup"),
