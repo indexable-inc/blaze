@@ -5529,8 +5529,11 @@ fn pooled<'h, 'id: 'h, 'p>(
     let joined = scope.join(&ending);
     let ran = started.map_err(multi_suite_drive_error)?;
     let status = ran?;
-    if let Some(ended) = ended {
+    if let Some((ended, fault)) = ended {
         let _dropped = ended.map_err(DriveError::CodeWorkers)?;
+        if let Some(fault) = fault {
+            return Err(multi_suite_drive_error(MultiSuiteError::Relay(fault)));
+        }
     }
     joined.map_err(DriveError::CodeWorkers)?;
     Ok(status)

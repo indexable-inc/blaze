@@ -14,15 +14,13 @@
 //! - each such crate's build script's RUN, its `Script` record (marked into the same names
 //!   stage by the Scripts stage), opened as outputs (native_image.rs [`native_image::script_outputs`]).
 //!
-//! THE KEY ([`image_key`]), computed before any of the image's work (rule 65) and covering
-//! every input of it (rule 21): the program's `Native` name (its root's path, the target, the
-//! profile), the platform, the producer's id (D105), and for each closure crate in link order its
+//! THE KEY ([`image_key`]) covers the platform, the producer's id (D105), and for each
+//! native-contributing closure crate in link order its
 //! package, its `Links` name, the digest of its table's bytes (`table_digest`) and, when it has a
 //! script, that run's name and out; on macOS the SDK's identity (blaze-apple-sdk `Sdk::identity`,
-//! its version, never its folder), since each library's install name is read from that SDK's
-//! stub. A body edit moves none of them, so a repeat start is one get.
+//! its version and build, never its folder) and the digest of every resolved SDK stub.
 //!
-//! THE LIBRARIES' INSTALL NAMES (macOS), on a miss: each library the link line asks for
+//! THE LIBRARIES' INSTALL NAMES (macOS), before lookup: each library the link line asks for
 //! (native_links.rs `program_libraries`) is named by its SDK stub, `<SDK>/usr/lib/lib<N>.tbd`
 //! or `<SDK>/System/Library/Frameworks/<N>.framework/<N>.tbd`, read through the file system the
 //! command was handed ([`NativeAsk::fs`], rule 75) and parsed by blaze-native tbd.rs. A stub
@@ -36,8 +34,8 @@
 //!
 //! FLOOR (rule 67): a hit is one read of the unit graph's record, one of each closure crate's
 //! names record and of its script's record, all in place from the store's mapping (nothing
-//! copied), one hash over the tables, and one get. Nothing cheaper names what the image reads:
-//! the `CrateScope` record's out moves on every names edit and is not the table's.
+//! copied), one hash over the tables, the resolved stub reads on Darwin, and one get.
+//! The `CrateScope` record's out moves on every names edit and is not the table's.
 //!
 //! A missing input is a typed error naming the crate ([`NativeError`]); a record at the key that
 //! is not this program's image is refused by its key, never made again over (rule 3).
@@ -766,23 +764,46 @@ pub(crate) struct ScriptIn<'a> {
     pub(crate) payload: &'a [u8],
 }
 
-/// The image's platform as one byte of the key.
-fn platform_code(platform: Platform) -> u8 {
-    match platform {
-        Platform::MacosArm64 => 0,
-        Platform::LinuxArm64 => 1,
-        Platform::LinuxX86_64 => 2,
+/// Only these targets can key the image before reading the link line and SDK stubs.
+#[derive(Clone, Copy)]
+pub(crate) enum StubFreePlatform {
+    LinuxArm64,
+    LinuxX86_64,
+}
+
+impl StubFreePlatform {
+    pub(crate) fn of(platform: Platform) -> Option<Self> {
+        match platform {
+            Platform::MacosArm64 => None,
+            Platform::LinuxArm64 => Some(Self::LinuxArm64),
+            Platform::LinuxX86_64 => Some(Self::LinuxX86_64),
+        }
     }
+
+    pub(crate) fn code(self) -> u8 {
+        match self {
+            Self::LinuxArm64 => 1,
+            Self::LinuxX86_64 => 2,
+        }
+    }
+}
+
+enum ImageTarget {
+    StubFree(StubFreePlatform),
+    Darwin { sdk: blaze_apple_sdk::SdkId, stubs: ContentId },
 }
 
 /// The store key of the native image linking `crates` (content-addressed by native link inputs
 /// alone, before the work): excludes the program's identity and pure-Rust crates with empty link
 /// tables and no build script so binaries/tests sharing a native closure share one store record
-/// and one dylib file (`v2/run/records/<key>`). `sdk`: the macOS SDK's identity (`None` on Linux),
-/// whose stubs state the libraries' install names.
-pub(crate) fn image_key(platform: Platform, producer: &ProducerId<Native>, crates: &[CrateIn<'_>], sdk: Option<blaze_apple_sdk::SdkId>) -> Key {
+/// and one dylib file (`v2/run/records/<key>`).
+fn image_key(target: ImageTarget, producer: &ProducerId<Native>, crates: &[CrateIn<'_>]) -> Key {
     let mut h = blaze_ids::Hasher::new(KEY_FORM);
-    h.update(&[platform_code(platform)]).update(&producer.id().0);
+    let code = match &target {
+        ImageTarget::StubFree(platform) => platform.code(),
+        ImageTarget::Darwin { .. } => 0,
+    };
+    h.update(&[code]).update(&producer.id().0);
     let contributing = crates.iter().filter(|c| contributes_native(c)).count();
     h.update(&u64::try_from(contributing).unwrap_or(u64::MAX).to_le_bytes());
     for (idx, c) in crates.iter().enumerate() {
@@ -802,12 +823,13 @@ pub(crate) fn image_key(platform: Platform, producer: &ProducerId<Native>, crate
             }
         }
     }
-    match sdk {
-        None => {
+    match target {
+        ImageTarget::StubFree(_) => {
             h.update(&[0]);
         }
-        Some(id) => {
-            h.update(&[1]).update(&id.key());
+        ImageTarget::Darwin { sdk, stubs } => {
+            // Tag 1 was the SDK build alone. Keep Linux keys unchanged.
+            h.update(&[2]).update(&sdk.key()).id(&stubs);
         }
     }
     Key(h.finish())
@@ -1157,7 +1179,7 @@ pub(crate) fn export_native_for<'r, 'm: 's, 's>(
     let linked: &'s [ProgramCrate<'s>] = linked.into_bump_slice();
     let producer: &'s ProducerId<Native> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(ask.producer, out_frame));
     let installs = match native_links::program_libraries(linked, prepared.platform, producer, alloc) {
-        Ok(asked) => stubs_read(&cx, &asked, prepared.sdk, ask, out_frame)?,
+        Ok(asked) => stubs_read(&cx, &asked, prepared.sdk, ask, out_frame)?.installs,
         Err(error) => return Err(NativeError::Link { what: "the program's libraries", words: held(bstd::mem::format_in!(out_frame, "{error:?}").as_str(), ask) }),
     };
     let installs: &'s [Linked<'s>] = installs.into_bump_slice();
@@ -1434,46 +1456,25 @@ fn image_in_with_payload<'s, 'w>(
     if crates.is_empty() {
         return Err(NativeError::NoProgram);
     }
-    let sdk = match (platform, sdk) {
-        (Platform::MacosArm64, Some(sdk)) => Some(sdk),
-        (Platform::MacosArm64, None) => return Err(NativeError::Sdk { words: "none was handed to the image (engine_native.rs `image_in`)" }),
-        (Platform::LinuxArm64 | Platform::LinuxX86_64, _) => None,
-    };
-    let key = image_key(platform, &ask.producer, crates, sdk.map(|sdk| sdk.identity()));
-    let record_name = Name::new(Kind::Native, key.0);
-    if let Some(bytes) = store.get(&cx, key).map_err(NativeError::Store)? {
-        let view = match blaze_drive::record::open(bytes) {
-            Ok(Stored::Whole(view)) => view,
-            Ok(Stored::Shape(_)) => return Err(NativeError::Damaged { key, why: "a shape record, which holds no image" }),
-            Err(_) => return Err(NativeError::Damaged { key, why: "bytes that are no drive record" }),
-        };
-        if view.name != record_name || view.source != key.0 {
-            return Err(NativeError::Damaged { key, why: "the record of another native image or of other inputs" });
-        }
-        if view.payload.is_empty() {
-            return Err(NativeError::Damaged { key, why: "an empty image (a program with no C input still has one)" });
-        }
-        if need_payload || validate_payload {
-            let decoded = decode_image_payload(key, view.payload, scratch)?;
-            let len = decoded.as_slice().len();
-            if len == 0 {
-                return Err(NativeError::Damaged { key, why: "an empty image (a program with no C input still has one)" });
-            }
-            let payload: Option<&'s [u8]> = if need_payload {
-                Some(match decoded {
-                    crate::store::record_codec::Decoded::Owned(buf) => &*buf.into_bump_slice(),
-                    crate::store::record_codec::Decoded::Borrowed(raw) => &*scratch.alloc_slice_copy(raw),
-                })
-            } else {
-                None
-            };
-            return Ok((Image { key, made: false, bytes: len }, payload));
-        }
-        let len = check_image_payload_header(key, view.payload)?;
-        return Ok((Image { key, made: false, bytes: len }, None));
+    enum Lookup<'a> {
+        Miss(Key),
+        Pending(blaze_apple_sdk::Sdk<'a>),
     }
-
-    // Made now: each crate's table and its script's outputs opened, in the scratch frame.
+    let lookup = match StubFreePlatform::of(platform) {
+        Some(target) => {
+            let key = image_key(ImageTarget::StubFree(target), &ask.producer, crates);
+            if let Some(hit) = cached_image(&cx, store, key, need_payload, validate_payload, scratch)? {
+                return Ok(hit);
+            }
+            Lookup::Miss(key)
+        }
+        None => Lookup::Pending(sdk.ok_or(NativeError::Sdk { words: "none was handed to the image (engine_native.rs `image_in`)" })?),
+    };
+    let sdk = match &lookup {
+        Lookup::Miss(_) => None,
+        Lookup::Pending(sdk) => Some(*sdk),
+    };
+    // Darwin needs the link line even for a hit. Reuse these same inputs on a miss.
     let erased = blaze_own::Erased::new(scratch);
     let alloc = erased.handle();
     let mut tables = Vec::with_capacity_in(crates.len(), scratch);
@@ -1500,10 +1501,23 @@ fn image_in_with_payload<'s, 'w>(
     for (at, c) in crates.iter().enumerate() {
         linked.push(ProgramCrate { package: c.package, outputs: outputs[at], links: &tables[at] });
     }
-    let installs = match native_links::program_libraries(&linked, platform, &ask.producer, alloc) {
+    let resolved = match native_links::program_libraries(&linked, platform, &ask.producer, alloc) {
         Ok(asked) => stubs_read(&cx, &asked, sdk, ask, scratch)?,
         Err(error) => return Err(NativeError::Link { what: "the program's libraries", words: held(bstd::mem::format_in!(scratch, "{error:?}").as_str(), ask) }),
     };
+    let key = match lookup {
+        Lookup::Miss(key) => key,
+        Lookup::Pending(sdk) => {
+            let target = ImageTarget::Darwin { sdk: sdk.identity(), stubs: resolved.digest };
+            let key = image_key(target, &ask.producer, crates);
+            if let Some(hit) = cached_image(&cx, store, key, need_payload, validate_payload, scratch)? {
+                return Ok(hit);
+            }
+            key
+        }
+    };
+    let record_name = Name::new(Kind::Native, key.0);
+    let installs = resolved.installs;
     let out = match native_links::program_key(&linked, &installs, platform, &ask.producer, alloc) {
         Ok(out) => out,
         Err(error) => return Err(NativeError::Link { what: "the program's native key", words: held(bstd::mem::format_in!(scratch, "{error:?}").as_str(), ask) }),
@@ -1532,10 +1546,60 @@ fn image_in_with_payload<'s, 'w>(
     Ok((Image { key, made: true, bytes: image.len() }, payload))
 }
 
+fn cached_image<'s, 'w>(
+    cx: &Cx,
+    store: &mut dyn ImageStore<'_>,
+    key: Key,
+    need_payload: bool,
+    validate_payload: bool,
+    scratch: &'s Frame,
+) -> Result<Option<(Image, Option<&'s [u8]>)>, NativeError<'w>> {
+    let record_name = Name::new(Kind::Native, key.0);
+    if let Some(bytes) = store.get(cx, key).map_err(NativeError::Store)? {
+        let view = match blaze_drive::record::open(bytes) {
+            Ok(Stored::Whole(view)) => view,
+            Ok(Stored::Shape(_)) => return Err(NativeError::Damaged { key, why: "a shape record, which holds no image" }),
+            Err(_) => return Err(NativeError::Damaged { key, why: "bytes that are no drive record" }),
+        };
+        if view.name != record_name || view.source != key.0 {
+            return Err(NativeError::Damaged { key, why: "the record of another native image or of other inputs" });
+        }
+        if view.payload.is_empty() {
+            return Err(NativeError::Damaged { key, why: "an empty image (a program with no C input still has one)" });
+        }
+        if need_payload || validate_payload {
+            let decoded = decode_image_payload(key, view.payload, scratch)?;
+            let len = decoded.as_slice().len();
+            if len == 0 {
+                return Err(NativeError::Damaged { key, why: "an empty image (a program with no C input still has one)" });
+            }
+            let payload: Option<&'s [u8]> = if need_payload {
+                Some(match decoded {
+                    crate::store::record_codec::Decoded::Owned(buf) => &*buf.into_bump_slice(),
+                    crate::store::record_codec::Decoded::Borrowed(raw) => &*scratch.alloc_slice_copy(raw),
+                })
+            } else {
+                None
+            };
+            return Ok(Some((Image { key, made: false, bytes: len }, payload)));
+        }
+        let len = check_image_payload_header(key, view.payload)?;
+        return Ok(Some((Image { key, made: false, bytes: len }, None)));
+    }
+    Ok(None)
+}
+
+/// Install names in link order and the canonical digest of the exact bytes they borrow.
+struct ResolvedStubs<'s> {
+    installs: Vec<Linked<'s>, &'s Frame>,
+    digest: ContentId,
+}
+
 /// Each library `asked` names by an SDK stub (macOS), linked as its stub states: the stub read
 /// through `ask.fs` under the SDK's folder into `scratch` and parsed by blaze-native tbd.rs.
 /// Linux asks for none. A stub missing or unread is refused by name ([`NativeError::Stub`]).
-fn stubs_read<'s, 'w>(cx: &Cx, asked: &[Asked<'s>], sdk: Option<blaze_apple_sdk::Sdk<'_>>, ask: &NativeAsk<'w>, scratch: &'s Frame) -> Result<Vec<Linked<'s>, &'s Frame>, NativeError<'w>> {
+fn stubs_read<'s, 'w>(cx: &Cx, asked: &[Asked<'s>], sdk: Option<blaze_apple_sdk::Sdk<'_>>, ask: &NativeAsk<'w>, scratch: &'s Frame) -> Result<ResolvedStubs<'s>, NativeError<'w>> {
+    let mut entries = Vec::with_capacity_in(asked.len(), scratch);
     let mut installs = Vec::with_capacity_in(asked.len(), scratch);
     for one in asked {
         let Source::Stub(at) = one.source else { continue };
@@ -1551,7 +1615,8 @@ fn stubs_read<'s, 'w>(cx: &Cx, asked: &[Asked<'s>], sdk: Option<blaze_apple_sdk:
         };
         let unread = |words: &str| refused(StubWhy::Unread { words: held(words, ask) });
         let folder = bstd::path::Path::new(at.folder()).map_err(|e| unread(bstd::mem::format_in!(scratch, "{e}").as_str()))?;
-        let file = bstd::path::Path::new(bstd::mem::format_in!(scratch, "{}", at.file()).as_str()).map_err(|e| unread(bstd::mem::format_in!(scratch, "{e}").as_str()))?;
+        let file_name = bstd::mem::format_in!(scratch, "{}", at.file());
+        let file = bstd::path::Path::new(file_name.as_str()).map_err(|e| unread(bstd::mem::format_in!(scratch, "{e}").as_str()))?;
         let dir = ask.fs.home(cx, sdk.folder(), &folder).map_err(|e| unread(bstd::mem::format_in!(scratch, "{e}").as_str()))?;
         let mut bytes = bstd::mem::Bytes::new_in(scratch, "an SDK library stub");
         match dir.read_all(cx, &file, &mut bytes) {
@@ -1562,8 +1627,18 @@ fn stubs_read<'s, 'w>(cx: &Cx, asked: &[Asked<'s>], sdk: Option<blaze_apple_sdk:
         // Held in the scratch frame for as long as the link reads the install name.
         let bytes: &'s bstd::mem::Bytes<'s> = blaze_own::Box::into_bump_ref(blaze_own::Box::new_in(bytes, scratch));
         installs.push(at.linked(bytes.as_slice()).map_err(|why| refused(StubWhy::Form(why)))?);
+        let mut entry = blaze_ids::Hasher::new("blaze-cli Darwin SDK relative stub and content 1");
+        entry.part(at.folder().as_bytes()).part(file_name.as_str().as_bytes()).part(bytes.as_slice());
+        entries.push(entry.finish());
     }
-    Ok(installs)
+    // program_libraries deduplicates by kind and name. Sort only the fixed-width hashes,
+    // preserving the link order of the borrowed install names.
+    entries.sort_unstable();
+    let mut set = blaze_ids::Hasher::new("blaze-cli Darwin SDK resolved stub set 1");
+    for entry in entries.iter() {
+        set.id(entry);
+    }
+    Ok(ResolvedStubs { installs, digest: set.finish() })
 }
 
 #[cfg(test)]
@@ -1744,14 +1819,6 @@ mod tests {
         }
     }
 
-    /// The SDK's part of [`image_key`] as [`image_in`] passes it.
-    fn sdk_key(f: &Fixture) -> Option<blaze_apple_sdk::SdkId> {
-        match f.platform {
-            Platform::MacosArm64 => Some(f.sdk.identity()),
-            Platform::LinuxArm64 | Platform::LinuxX86_64 => None,
-        }
-    }
-
     fn try_image<'f>(f: &'f Fixture, store: &mut Model, crates: &[CrateIn<'_>]) -> Result<Image, NativeError<'f>> {
         let cx = f.io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
         let ask = NativeAsk {
@@ -1872,7 +1939,7 @@ mod tests {
         let hit = image(&f, &mut two, &crates);
         assert!(!hit.made && hit.key == a.key && two.image(hit.key) == one.image(a.key), "the hit's image is not the fresh one");
         let other = fixture(b"engine_native restore: another producer");
-        assert_ne!(image_key(other.platform, &other.producer, &crates, sdk_key(&other)), a.key, "control: the producer is not in the key");
+        assert_ne!(image(&other, &mut one, &crates).key, a.key, "control: the producer is not in the key");
         std::println!("engine_native: two homes, one key, equal bytes ({})", a.bytes);
     }
 
@@ -1882,7 +1949,7 @@ mod tests {
     fn a_damaged_record_is_refused_by_its_key() {
         let f = fixture(b"engine_native damaged");
         let crates = [CrateIn { package: "app", links: links(1), table: leak(table(&[])), script: None }];
-        let key = image_key(f.platform, &f.producer, &crates, sdk_key(&f));
+        let key = image(&f, &mut Model::default(), &crates).key;
         let mut store = Model::default();
         store.held.push((key, &b"not a record"[..]));
         match try_image(&f, &mut store, &crates) {
@@ -1926,6 +1993,43 @@ mod tests {
         std::println!("engine_native: Foundation is Versions/C and IOKit Versions/A, read from the SDK; Kernel refused: {words}");
     }
 
+    #[test]
+    fn darwin_requires_resolved_stub_contents_even_on_a_cache_hit() {
+        assert!(StubFreePlatform::of(Platform::MacosArm64).is_none());
+        let f = fixture(b"Darwin stub contents");
+        let crates = over_script(b"cargo::rustc-link-lib=z\ncargo::rustc-link-lib=framework=Foundation\n");
+        let mut store = Model::default();
+        let first = image(&f, &mut store, &crates);
+
+        // Unrelated SDK files must not invalidate this image.
+        put(&f.io, SDK_STUBS[3].0, "unread by this program");
+        let hit = image(&f, &mut store, &crates);
+        assert_eq!((first.key, false), (hit.key, hit.made));
+
+        // Same SDK metadata, file size, and install names. Only exported symbols change.
+        let mut previous = first.key;
+        for &(path, install) in &SDK_STUBS[1..=2] {
+            put(&f.io, path, &stub(install).replace("_f ]", "_g ]"));
+            let changed = image(&f, &mut store, &crates);
+            assert!(changed.made && changed.key != previous, "unchanged key for {path}");
+            previous = changed.key;
+        }
+        for &(path, install) in &SDK_STUBS[1..=2] {
+            put(&f.io, path, &stub(install));
+        }
+        let restored = image(&f, &mut store, &crates);
+        assert_eq!((first.key, false), (restored.key, restored.made));
+
+        let gets = store.gets;
+        put(&f.io, SDK_STUBS[1].0, "malformed");
+        assert!(matches!(try_image(&f, &mut store, &crates), Err(NativeError::Stub { why: StubWhy::Form(_), .. })));
+        let cx = f.io.cx(bstd::test::BUDGET, bstd::mem::TASK_FRAME).expect("a root context");
+        let path = bstd::path::Path::new(SDK_STUBS[1].0).expect("libz path");
+        f.io.need_fs().expect("files").root().remove(&cx, &path, bstd::fs::Durable::No).expect("remove libz stub");
+        assert!(matches!(try_image(&f, &mut store, &crates), Err(NativeError::Stub { why: StubWhy::Missing, .. })));
+        assert_eq!(store.gets, gets, "a bad stub must fail before lookup");
+    }
+
     /// CONTROL of the read (rule 21, 23): the same program over an SDK whose `libz.tbd` states
     /// another install name makes another image, whose own key (the record's out, natives.rs
     /// `native_key`) moved and whose load command names the new path; a stub that is no stub is
@@ -1956,7 +2060,10 @@ mod tests {
             Err(NativeError::Stub { package: "app", library: "`-lz`", why: StubWhy::Form(_), .. }) => {}
             other => panic!("a stub of no form was not refused: {:?}", other.map(|image| image.key)),
         }
-        let key = |sdk: blaze_apple_sdk::Sdk<'static>| image_key(f.platform, &f.producer, &crates, Some(sdk.identity()));
+        let key = |sdk: blaze_apple_sdk::Sdk<'static>| {
+            let target = ImageTarget::Darwin { sdk: sdk.identity(), stubs: ContentId([42; 32]) };
+            image_key(target, &f.producer, &crates)
+        };
         let tools = sdk_at("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk", r#"{"Version":"27.2"}"#, BUILD_26B118);
         let older = sdk_at("/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk", r#"{"Version":"26.5"}"#, "<key>ProductBuildVersion</key><string>25F70</string>");
         let beta = sdk_at("/Library/Developer/CommandLineTools/SDKs/MacOSX27.2.sdk", r#"{"Version":"27.2"}"#, "<key>ProductBuildVersion</key><string>26B5044k</string>");
@@ -2175,10 +2282,6 @@ mod tests {
             CrateIn { package: "zsys@1.0.0", links: links(2), table: with_z, script: Some(run) },
         ];
 
-        let key_a = image_key(f.platform, &f.producer, &crates_a, sdk_key(&f));
-        let key_b = image_key(f.platform, &f.producer, &crates_b, sdk_key(&f));
-        assert_eq!(key_a, key_b, "two programs with identical native link closure must share one image_key");
-
         // Shared store: second program hits the first program's record with 0 new puts.
         let mut shared = Model::default();
         let first = image(&f, &mut shared, &crates_a);
@@ -2199,8 +2302,8 @@ mod tests {
             CrateIn { package: "zsys@1.0.0", links: links(2), table: with_z, script: Some(run) },
         ];
         assert_ne!(
-            image_key(f.platform, &f.producer, &crates_native_prog, sdk_key(&f)),
-            key_a,
+            image(&f, &mut shared, &crates_native_prog).key,
+            first.key,
             "control: a program crate with its own native link table must produce a distinct image_key"
         );
     }

@@ -48,6 +48,8 @@ use blaze_own::{Alloc, SharedAlloc};
 use crate::guarded::{Scratch as CapScratch, dedup_sorted, guard};
 use blaze_run::plan::NotKept;
 use blaze_run::postings::FnName;
+use blaze_scope::blocks::ModuleOrigin;
+use blaze_scope::items_record::{ItemsRecordError, ModuleRow};
 use blaze_screen::{Answered, Step, Watch};
 use blaze_typeck::ItemKey;
 use bstd::Cx;
@@ -73,6 +75,40 @@ type SuiteSerialMaker<'h> =
 
 /// Cap on warm suite functions queued for batch pre-publishing per suite (rule 18).
 pub(super) const WARM_CAP: usize = 16_384;
+
+/// Match named components from the item's home back to the crate root. A block
+/// can occur anywhere in the chain, even when its own display path is absent.
+fn audited_module_is<'a>(
+    mut module: blaze_id::ItemKey,
+    root: blaze_id::ItemKey,
+    modules: usize,
+    want: &[&str],
+    read: impl Fn(blaze_id::ItemKey) -> Result<Option<ModuleRow<'a>>, ItemsRecordError>,
+) -> Result<bool, ParentError> {
+    let mut names = want.iter().rev();
+    for _ in 0..modules {
+        let row = read(module).map_err(|error| ParentError::Names {
+            shown: std::format!("reading purity grant module {module:?}: {error:?}").into_boxed_str(),
+        })?;
+        let Some(row) = row else { return Ok(false) };
+        match row.origin {
+            ModuleOrigin::Named => {
+                let Some(name) = names.next() else { return Ok(false) };
+                if row.path.and_then(|path| path.rsplit("::").next()) != Some(*name) {
+                    return Ok(false);
+                }
+            }
+            ModuleOrigin::AnonBlock => {}
+        }
+        match row.parent {
+            Some(parent) => module = parent,
+            None => return Ok(module == root && names.next().is_none()),
+        }
+    }
+    Err(ParentError::Names {
+        shown: std::format!("cycle in purity grant module ancestry at {module:?}").into_boxed_str(),
+    })
+}
 
 fn copy_bytes<'a>(bytes: &[u8]) -> CapScratch<'a, u8> using alloc: Alloc<'a> {
     let mut copy = CapScratch::with_capacity(bytes.len());
@@ -835,7 +871,7 @@ impl<'h> SuiteCache<'h> {
             let detail = with alloc = self.tables { Covariant::new(String::from_str("unkeyed code entry"), self.tables) };
             (Err(NotKept::Untraced), Some(detail))
         } else {
-            let grant = self.std_purity_grant(tabled, ids);
+            let grant = self.std_purity_grant(tabled, ids)?;
             match check_record_purity_with_grant(record, grant) {
                 Ok(()) => (Ok(()), None),
                 Err((why, detail)) => (Err(why), Some(format_purity_detail(detail, self.tables))),
@@ -1599,59 +1635,48 @@ impl<'h> SuiteCache<'h> {
     /// Returns the narrow [`StdPurityGrant`] for `tabled` iff it is one of the audited items in
     /// the pinned toolchain's `std` crate (`CodeClass::Toolchain` + `lang_crates`), never for any
     /// user crate.
-    fn std_purity_grant(&self, tabled: ItemKey, ids: &ReadableRunIds<'h>) -> StdPurityGrant {
+    fn std_purity_grant(&self, tabled: ItemKey, ids: &ReadableRunIds<'h>) -> Result<StdPurityGrant, ParentError> {
         use blaze_ladder::code_records::CodeClass;
         use blaze_ladder::front2::source::NamesSource;
         if ids.class(tabled) != CodeClass::Toolchain {
-            return StdPurityGrant::None;
+            return Ok(StdPurityGrant::None);
         }
         let Some(lib) = self.names.records.key_beginning(tabled.0.to_be_bytes()) else {
-            return StdPurityGrant::None;
+            return Ok(StdPurityGrant::None);
         };
         let Some(krate) = self.names.records.crate_of(lib) else {
-            return StdPurityGrant::None;
+            return Ok(StdPurityGrant::None);
         };
         if !self.names.lang_crates.contains(&krate) {
-            return StdPurityGrant::None;
+            return Ok(StdPurityGrant::None);
         }
-        let module_is = |module: blaze_id::ItemKey, want: &[&str]| -> bool {
-            let Some(path) = self.names.records.module_path(module) else {
-                return false;
+        let module_is = |item: blaze_id::ItemKey, want: &[&str]| {
+            let Some(module) = self.names.records.home_of(item) else {
+                return Ok(false);
             };
-            path.split("::")
-                .filter(|s| !s.is_empty() && !blaze_scope::blocks::is_block_module(s))
-                .eq(want.iter().copied())
+            let Some(record) = self.names.records.items_record(krate) else {
+                return Ok(false);
+            };
+            audited_module_is(module, record.root_module(), record.modules(), want, |key| record.module(key))
         };
         if self.names.records.name_of(lib) == Some("environ")
-            && self
-                .names
-                .records
-                .home_of(lib)
-                .is_some_and(|m| module_is(m, &["std", "sys", "env", "unix"]))
+            && module_is(lib, &["std", "sys", "env", "unix"])?
         {
-            return StdPurityGrant::StdEnvEnviron;
+            return Ok(StdPurityGrant::StdEnvEnviron);
         }
         if let Some((owner, member)) = self.names.records.member_owner(lib) {
             if matches!(member, "write" | "write_vectored")
-                && self
-                    .names
-                    .records
-                    .home_of(owner)
-                    .is_some_and(|m| module_is(m, &["std", "sys", "fd", "unix"]))
+                && module_is(owner, &["std", "sys", "fd", "unix"])?
             {
-                return StdPurityGrant::StdFdWrite;
+                return Ok(StdPurityGrant::StdFdWrite);
             }
         }
         if self.names.records.name_of(lib) == Some("register")
-            && self
-                .names
-                .records
-                .home_of(lib)
-                .is_some_and(|m| module_is(m, &["std", "sys", "thread_local", "destructors", "linux_like"]))
+            && module_is(lib, &["std", "sys", "thread_local", "destructors", "linux_like"])?
         {
-            return StdPurityGrant::StdLinuxTlsDtor;
+            return Ok(StdPurityGrant::StdLinuxTlsDtor);
         }
-        StdPurityGrant::None
+        Ok(StdPurityGrant::None)
     }
 
     pub(crate) fn name_of(&self, symbol: [u8; 32]) -> Named {
@@ -2320,6 +2345,58 @@ fn preflight_entry_wire_bytes(
     }
     total = total.saturating_add(PUBLISH_BASE_BYTES.saturating_add(entry.values.len()));
     total
+}
+
+#[cfg(test)]
+mod purity_module_tests {
+    use super::*;
+    use blaze_id::{ContentId, ItemKey as ModuleKey};
+
+    #[test]
+    fn only_anonymous_ancestors_disappear_from_the_audited_path() {
+        let root = ModuleKey(ContentId([1; 32]));
+        let middle = ModuleKey(ContentId([2; 32]));
+        let leaf = ModuleKey(ContentId([3; 32]));
+        let matches_path = |origin, path: Option<&'static str>, want: &[&str]| {
+            let rows = [
+                ModuleRow {
+                    key: root, parent: None, origin: ModuleOrigin::Named, path: Some("std"),
+                    listed: true, made: false, sans_io: false,
+                },
+                ModuleRow {
+                    key: middle, parent: Some(root), origin, path,
+                    listed: true, made: true, sans_io: false,
+                },
+                ModuleRow {
+                    key: leaf, parent: Some(middle), origin: ModuleOrigin::Named,
+                    path: Some("std::__blaze_block_7::sys"), listed: true, made: true, sans_io: false,
+                },
+            ];
+            audited_module_is(leaf, root, rows.len(), want, |key| {
+                Ok(rows.iter().find(|row| row.key == key).copied())
+            }).expect("valid module chain")
+        };
+        let path = Some("std::__blaze_block_7");
+        let short = &["std", "sys"];
+        assert!(matches_path(ModuleOrigin::AnonBlock, path, short));
+        assert!(matches_path(ModuleOrigin::AnonBlock, None, short));
+        assert!(!matches_path(ModuleOrigin::Named, path, short));
+        assert!(matches_path(ModuleOrigin::Named, path, &["std", "__blaze_block_7", "sys"]));
+    }
+
+    #[test]
+    fn anonymous_parent_cycle_cannot_grant_purity() {
+        let root = ModuleKey(ContentId([1; 32]));
+        let block = ModuleKey(ContentId([2; 32]));
+        let other = ModuleKey(ContentId([3; 32]));
+        let result = audited_module_is(block, root, 3, &["std"], |key| {
+            Ok(Some(ModuleRow {
+                key, parent: Some(if key == block { other } else { block }),
+                origin: ModuleOrigin::AnonBlock, path: None, listed: true, made: true, sans_io: false,
+            }))
+        });
+        assert!(matches!(result, Err(ParentError::Names { .. })));
+    }
 }
 
 #[cfg(test)]

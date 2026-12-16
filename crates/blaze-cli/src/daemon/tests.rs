@@ -21,7 +21,7 @@ fn request_can_reserve_a_worker_beside_the_coordinator() {
     let child = bstd::test::native("/tmp".as_ref()).expect("native request world");
     let out = child.need_out().expect("request stdout");
     let err = child.need_err().expect("request stderr");
-    let code = super::run_request(child, &out, &err, |cx, _world| {
+    let code = super::run_request(child, &out, &err, &bstd::cx::CancelToken::never(), |cx, _world| {
         let scope = cx.scope();
         match scope.must_overlap("request worker", bstd::mem::TASK_FRAME, |worker| {
             Ok::<_, &'static str>(worker.worker_id().is_ok())
@@ -704,6 +704,82 @@ mod loopback {
     }
 
     #[test]
+    fn client_eof_cancels_a_silent_request_context() -> io::Result<()> {
+        let (socket, client) = UnixStream::pair()?;
+        let child = bstd::test::native("/tmp".as_ref()).expect("native request world");
+        let out = child.need_out().expect("request stdout");
+        let err = child.need_err().expect("request stderr");
+        let mut observed = false;
+        let result = server::Output::during(&socket, bstd::procs::CancelToken::NONE, |output| {
+            let token = output.token();
+            let code = super::super::run_request(child, &out, &err, &token, |cx, _| {
+                assert!(!cx.cancelled());
+                client.shutdown(std::net::Shutdown::Write)?;
+                let start = Instant::now();
+                while !cx.cancelled() && start.elapsed() < WAIT {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                observed = cx.cancelled() && token.is_cancelled();
+                Ok(bstd::entry::Status::OK)
+            });
+            ServerMsg::Exit { code: i32::from(code) }
+        });
+        assert!(observed);
+        assert_eq!(result.expect_err("reply to cancelled client").kind(), io::ErrorKind::ConnectionAborted);
+        Ok(())
+    }
+
+    #[test]
+    fn slow_reader_receives_every_chunk_and_exit() -> io::Result<()> {
+        let (socket, client) = UnixStream::pair()?;
+        let data: Vec<u8> = (0..2 * 1024 * 1024).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        thread::scope(|scope| {
+            let expected = &data;
+            let reader = scope.spawn(move || -> io::Result<()> {
+                for (index, chunk) in expected.chunks(32 * 1024).enumerate() {
+                    assert_eq!(receive(&client, WAIT)?, Frame::Server(ServerMsg::StreamChunk {
+                        stream: OutputStream::Stdout, data: chunk.to_vec(),
+                    }));
+                    if index == 0 {
+                        // The writer has started. Let its socket fill and
+                        // stay full beyond the old 500 ms frame deadline.
+                        thread::sleep(Duration::from_millis(650));
+                    }
+                }
+                assert_eq!(receive(&client, WAIT)?, Frame::Server(ServerMsg::Exit { code: 17 }));
+                Ok(())
+            });
+            let result = server::Output::during(&socket, bstd::procs::CancelToken::NONE, |output| {
+                output.write(OutputStream::Stdout, &data, None).expect("complete output");
+                ServerMsg::Exit { code: 17 }
+            });
+            drop(socket);
+            reader.join().expect("slow reader")?;
+            result
+        })
+    }
+
+    #[test]
+    fn disconnect_stops_backpressured_writer() -> io::Result<()> {
+        let (socket, client) = UnixStream::pair()?;
+        thread::scope(|scope| {
+            let reader = scope.spawn(move || -> io::Result<()> {
+                assert!(matches!(receive(&client, WAIT)?, Frame::Server(ServerMsg::StreamChunk { .. })));
+                drop(client);
+                Ok(())
+            });
+            let result = server::Output::during(&socket, bstd::procs::CancelToken::NONE, |output| {
+                let data = vec![7; 2 * 1024 * 1024];
+                assert!(output.write(OutputStream::Stderr, &data, None).is_err());
+                assert!(output.token().is_cancelled());
+                ServerMsg::Exit { code: 0 }
+            });
+            assert!(result.is_err());
+            reader.join().expect("disconnecting reader")
+        })
+    }
+
+    #[test]
     fn queued_output_and_exit_survive_peer_close() -> io::Result<()> {
         let (mut server, mut client) = UnixStream::pair()?;
         let chunk = Frame::Server(ServerMsg::StreamChunk { stream: OutputStream::Stderr, data: b"failed".to_vec() });
@@ -735,7 +811,7 @@ mod loopback {
             let selected = route(&argv[1..])?.expect("remote run");
             assert_eq!(selected, Route { target: Target::Remote, env_kind: EnvKind::Guest });
             thread::scope(|scope| {
-                let daemon = scope.spawn(|| server::serve(blaze_core::testing::os(), endpoint, WAIT, |request, _, _| {
+                let daemon = scope.spawn(|| server::serve(blaze_core::testing::os(), bstd::procs::CancelToken::NONE, endpoint, WAIT, |request, _, _| {
                     assert_eq!(request.argv, argv);
                     assert_eq!(request.cwd, cwd);
                     assert!(request.coverage.is_none());
@@ -791,12 +867,12 @@ mod loopback {
             // Simulate a crash between bind and chmod.
             fs::set_permissions(&endpoint.socket, fs::Permissions::from_mode(0o755))?;
             thread::scope(|scope| {
-                let daemon = scope.spawn(|| server::serve(blaze_core::testing::os(), endpoint, WAIT, |request, output, _descriptors| {
+                let daemon = scope.spawn(|| server::serve(blaze_core::testing::os(), bstd::procs::CancelToken::NONE, endpoint, WAIT, |request, output, _descriptors| {
                     let coverage = request.coverage.as_ref().expect("workspace watch");
                     let batch = coverage.lock().expect("watch").take(&request.cwd);
                     assert!(matches!(batch.dirty, DirtySnapshot::FullRescan { .. }));
-                    output.write(OutputStream::Stdout, b"out")?;
-                    output.write(OutputStream::Stderr, b"err")?;
+                    output.write(OutputStream::Stdout, b"out", None)?;
+                    output.write(OutputStream::Stderr, b"err", None)?;
                     Ok(37)
                 }));
                 let mut status = ready(endpoint)?;
@@ -812,7 +888,7 @@ mod loopback {
                 assert_eq!((info.watched_roots, info.dirty_paths, info.full_rescan_roots), (0, 0, 0));
                 drop(status);
 
-                let busy = server::serve(blaze_core::testing::os(), endpoint, WAIT, |_, _, _| panic!("second server accepted work"))
+                let busy = server::serve(blaze_core::testing::os(), bstd::procs::CancelToken::NONE, endpoint, WAIT, |_, _, _| panic!("second server accepted work"))
                     .expect_err("second server replaced a live listener");
                 assert_eq!(busy.kind(), io::ErrorKind::AddrInUse);
 
@@ -909,7 +985,7 @@ mod loopback {
             let workspace = endpoint.store.join("workspace");
             fs::create_dir(&workspace)?;
             thread::scope(|scope| {
-                let stale = scope.spawn(|| server::serve(blaze_core::testing::os(), &old, WAIT, |_, _, _| panic!("old image executed a command")));
+                let stale = scope.spawn(|| server::serve(blaze_core::testing::os(), bstd::procs::CancelToken::NONE, &old, WAIT, |_, _, _| panic!("old image executed a command")));
                 let mut probe = ready(&old)?;
                 send(&mut probe, &Frame::Client(ClientMsg::Status))?;
                 assert!(matches!(receive(&mut probe, WAIT)?, Frame::Server(ServerMsg::StatusReply(_))));
@@ -920,7 +996,7 @@ mod loopback {
                 let (launch, start) = std::sync::mpsc::sync_channel(1);
                 let replacement = scope.spawn(move || {
                     start.recv_timeout(WAIT).map_err(io::Error::other)?;
-                    server::serve(blaze_core::testing::os(), endpoint, WAIT, |_, _, _| Ok(43))
+                    server::serve(blaze_core::testing::os(), bstd::procs::CancelToken::NONE, endpoint, WAIT, |_, _, _| Ok(43))
                 });
                 let mut run = client::daemon_start_with(endpoint, WAIT, move |target, _idle, _began| {
                     assert!(!target.socket.try_exists()?);
@@ -947,7 +1023,7 @@ mod loopback {
         with_socket("live", |endpoint| {
             let listener = UnixListener::bind(&endpoint.socket)?;
             fs::set_permissions(&endpoint.socket, fs::Permissions::from_mode(0o600))?;
-            let error = server::serve(blaze_core::testing::os(), endpoint, WAIT, |_, _, _| panic!("unexpected dispatch"))
+            let error = server::serve(blaze_core::testing::os(), bstd::procs::CancelToken::NONE, endpoint, WAIT, |_, _, _| panic!("unexpected dispatch"))
                 .expect_err("live listener replaced");
             assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
             verify_socket(&endpoint.socket)?;
@@ -961,11 +1037,11 @@ mod loopback {
         with_socket("replace", |endpoint| {
             fs::write(&endpoint.socket, b"keep")?;
             assert!(secure_socket(&endpoint.socket).is_err());
-            assert!(server::serve(blaze_core::testing::os(), endpoint, WAIT, |_, _, _| panic!("unexpected dispatch")).is_err());
+            assert!(server::serve(blaze_core::testing::os(), bstd::procs::CancelToken::NONE, endpoint, WAIT, |_, _, _| panic!("unexpected dispatch")).is_err());
             assert_eq!(fs::read(&endpoint.socket)?, b"keep");
             fs::remove_file(&endpoint.socket)?;
             thread::scope(|scope| {
-                let daemon = scope.spawn(|| server::serve(blaze_core::testing::os(), endpoint, WAIT, |_, _, _| panic!("unexpected dispatch")));
+                let daemon = scope.spawn(|| server::serve(blaze_core::testing::os(), bstd::procs::CancelToken::NONE, endpoint, WAIT, |_, _, _| panic!("unexpected dispatch")));
                 let mut stop = ready(endpoint)?;
                 // The first listener remains live on the connected stream.
                 fs::remove_file(&endpoint.socket)?;
@@ -1016,7 +1092,7 @@ mod loopback {
         with_socket("idle", |endpoint| {
             let idle = Duration::from_millis(75);
             let start = Instant::now();
-            server::serve(blaze_core::testing::os(), endpoint, idle, |_, _, _| panic!("unexpected dispatch"))?;
+            server::serve(blaze_core::testing::os(), bstd::procs::CancelToken::NONE, endpoint, idle, |_, _, _| panic!("unexpected dispatch"))?;
             assert!(start.elapsed() >= idle);
             Ok(())
         })

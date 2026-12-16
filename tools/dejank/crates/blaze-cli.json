@@ -1,8 +1,8 @@
 {
   "crate": "blaze-cli",
   "status": "dirty",
-  "wave": 1,
-  "last_pr": 3871,
+  "wave": 2,
+  "last_pr": 3904,
   "fixed": [
     {
       "pr": 3871,
@@ -31,16 +31,115 @@
         "crates/blaze-cli/src/test_drive.rs",
         "crates/blaze-cli/src/tests/engine_run_answer_tests.rs"
       ]
+    },
+    {
+      "pr": 3891,
+      "lane": "H19",
+      "severity": "P0",
+      "summary": "Fix 18 P0/P1 test-cache, build-lock, sysroot, GC, store, and demand bugs by construction",
+      "mechanism": "Hardened binary shelf locking, link/build locks, doctest execution, demand scheduling, GC root preservation, JIT test runner, native module compilation, native sysroot validation, remote CAS client, root pinning, sysroot streaming, and test cache/loop/suite handling.",
+      "files": [
+        "crates/blaze-cli/src/bin_shelf.rs",
+        "crates/blaze-cli/src/build/link.rs",
+        "crates/blaze-cli/src/build/mod.rs",
+        "crates/blaze-cli/src/code_pool/sched.rs",
+        "crates/blaze-cli/src/doctest.rs",
+        "crates/blaze-cli/src/engine_check/demand.rs",
+        "crates/blaze-cli/src/gc.rs",
+        "crates/blaze-cli/src/jit_test_runner.rs",
+        "crates/blaze-cli/src/names.rs",
+        "crates/blaze-cli/src/native_module_compile.rs",
+        "crates/blaze-cli/src/native_sysroot.rs",
+        "crates/blaze-cli/src/scripts.rs",
+        "crates/blaze-cli/src/store/remote_cas_client.rs",
+        "crates/blaze-cli/src/store/roots.rs",
+        "crates/blaze-cli/src/sysroot_stream.rs",
+        "crates/blaze-cli/src/test_cache.rs",
+        "crates/blaze-cli/src/test_drive.rs",
+        "crates/blaze-cli/src/test_loop.rs",
+        "crates/blaze-cli/src/test_suite_cache.rs"
+      ]
+    },
+    {
+      "pr": 3904,
+      "lane": "H58",
+      "severity": "P1",
+      "summary": "Fix 8 Wave-2 P1 sysroot, Darwin SDK, store-take, doctest, daemon, JIT launcher, and sched/cache bugs by construction",
+      "mechanism": "Sealed all 8 native sysroot section slots into the snapshot digest and rejected missing/mismatched/extra/nonregular files; folded sorted resolved Darwin .tbd content digests into image_key and closed the startup memo bypass; published signed stdlib images atomically in one .bzex01.signed envelope; handed off refreshed CommandLent in place from singleflight waiters; verified structured compile_fail,E#### diagnostic codes across fresh and cached engine_check paths; wired daemon client disconnect/interrupt into server Cx cancellation and removed 500ms silent backpressure truncation; verified full content digests and Unix execute permissions for JIT launcher sidecars/outputs; replaced quadratic relay.exited scans with O(1) Fresh/Live/Exited child states and migrated test_suite_cache.rs to exhaustive ModuleOrigin matching.",
+      "files": [
+        "crates/blaze-cli/src/build/jit.rs",
+        "crates/blaze-cli/src/code_pool/sched.rs",
+        "crates/blaze-cli/src/daemon/client.rs",
+        "crates/blaze-cli/src/daemon/mod.rs",
+        "crates/blaze-cli/src/daemon/server.rs",
+        "crates/blaze-cli/src/daemon/tests.rs",
+        "crates/blaze-cli/src/doctest.rs",
+        "crates/blaze-cli/src/engine_check.rs",
+        "crates/blaze-cli/src/engine_native.rs",
+        "crates/blaze-cli/src/engine_start.rs",
+        "crates/blaze-cli/src/launcher_stub.rs",
+        "crates/blaze-cli/src/native_sysroot.rs",
+        "crates/blaze-cli/src/remote_shards.rs",
+        "crates/blaze-cli/src/store/take.rs",
+        "crates/blaze-cli/src/store/take_tests.rs",
+        "crates/blaze-cli/src/sysroot_stream.rs",
+        "crates/blaze-cli/src/test_drive.rs",
+        "crates/blaze-cli/src/test_suite_cache.rs"
+      ]
     }
   ],
-  "open": [],
+  "open": [
+    {
+      "severity": "P1",
+      "summary": "Track compile-time include_str!/include_bytes! dependency set across native_module_compile.rs and blaze-proc-macro",
+      "files": [
+        "crates/blaze-cli/src/native_module_compile.rs"
+      ],
+      "blocked_by": "blaze-proc-macro"
+    },
+    {
+      "severity": "P1",
+      "summary": "Propagate structured ExportRunner Result errors across blaze-export boundary instead of collapsing failures",
+      "files": [
+        "crates/blaze-cli/src/build/mod.rs"
+      ],
+      "blocked_by": "blaze-export"
+    },
+    {
+      "severity": "P1",
+      "summary": "Carry structured exit(0) and should_panic payload across blaze-launcher test execution boundary",
+      "files": [
+        "crates/blaze-cli/src/jit_test_runner.rs",
+        "crates/blaze-cli/src/test_drive.rs"
+      ],
+      "blocked_by": "blaze-launcher"
+    },
+    {
+      "severity": "P1",
+      "summary": "Preserve x86-64 rdtsc impurity classification in blaze-emit so test-cache purity checks cannot misclassify timing reads",
+      "files": [
+        "crates/blaze-cli/src/test_cache.rs"
+      ],
+      "blocked_by": "blaze-emit"
+    },
+    {
+      "severity": "P1",
+      "summary": "Propagate Plan::done() completion/error contract cleanly from blaze-run into CLI scheduling",
+      "files": [
+        "crates/blaze-cli/src/test_loop.rs"
+      ],
+      "blocked_by": "blaze-run"
+    }
+  ],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "blaze-lazy-demand has been extracted out of blaze-cli (#3871); awaiting Wave-2 audit for any further split candidates or P0/P1s."
+    "notes": "blaze-lazy-demand has been extracted out of blaze-cli (#3871); all in-crate Wave-2 P0/P1 findings outside the HC12 scope are resolved (#3891, #3904), leaving 5 cross-crate P1s blocked on companion crates."
   },
   "conclusions": [
     "Today::out propagates failures explicitly and blaze live tracks PendingEdit/HotPatchAck (#3871).",
-    "Demand scheduling core now lives in blaze-lazy-demand (#3871)."
+    "Demand scheduling core now lives in blaze-lazy-demand (#3871).",
+    "H19 (#3891) fixed 18 P0/P1 test-cache, build-lock, sysroot, GC, store, and demand bugs by construction.",
+    "H58 (#3904) fixed all 8 remaining in-crate Wave-2 P1 findings (sysroot section digests, Darwin .tbd image_key digests, atomic signed stdlib envelopes, singleflight CommandLent refresh handoff, structured compile_fail,E#### checks, daemon cancellation and backpressured output, JIT launcher digest+exec checks, and O(1) child lifecycle + ModuleOrigin)."
   ]
 }

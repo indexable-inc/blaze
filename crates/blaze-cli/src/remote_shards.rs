@@ -446,17 +446,10 @@ pub(super) fn export_signed_shard_bundle<D: Driver>(
         artifacts.insert(wire::manifest_path(identity.0), signed);
     }
     if !toolchain.is_empty() {
-        let name = super::StdPaths::filename(&selection.triple, selection.tool.0).map_err(local)?;
-        let scope = blaze_world::ToolchainCrate::shard_scope(
-            blaze_toolchain::PINNED, selection.target, selection.tool.0,
-        );
-        let bytes = blaze_build::compiled_world::ToolchainShard::encode(scope, &toolchain).map_err(local)?;
-        let expiry = expires.to_le_bytes();
-        let signature = signer.sign_parts(&[super::StdPaths::DOMAIN, &scope.0, &expiry, &bytes]);
-        let mut envelope = expiry.to_vec();
-        envelope.extend_from_slice(&signature);
-        artifacts.insert(format!("share/blaze/{name}.sig"), envelope);
-        artifacts.insert(format!("share/blaze/{name}"), bytes);
+        let (name, envelope) = super::StdPaths::signed_artifact(
+            &selection.triple, selection.tool.0, &toolchain, signer, expires,
+        ).map_err(local)?;
+        artifacts.insert(name, envelope);
     }
     Ok(artifacts)
 }

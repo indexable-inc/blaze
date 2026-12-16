@@ -162,6 +162,8 @@ fn invalid(error: ProtocolError) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error)
 }
 
+// Bounded control traffic only. Committed requests use Output for every
+// frame, including the terminal reply queued behind buffered output.
 fn send(stream: &mut UnixStream, frame: &Frame) -> io::Result<()> {
     let bytes = encode_frame(frame).map_err(invalid)?;
     let mut left = bytes.as_slice();
@@ -181,7 +183,33 @@ fn send(stream: &mut UnixStream, frame: &Frame) -> io::Result<()> {
     Ok(())
 }
 
-fn receive(stream: &mut UnixStream, timeout: Duration) -> io::Result<Frame> {
+// Keep cancellation independent of a blocked command or output sink. The
+// sender lives inside the scope so even an unwinding worker wakes its monitor
+// before the implicit join. A probe returns true once it has signalled stop.
+fn monitored<T>(
+    mut probe: impl FnMut() -> io::Result<bool> + Send,
+    work: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+    std::thread::scope(|scope| {
+        let (done, wake) = channel::<()>();
+        let monitor = std::thread::Builder::new().name("blazed-cancel".into()).spawn_scoped(scope, move || {
+            while !probe()? {
+                match wake.recv_timeout(Duration::from_millis(10)) {
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            Ok::<(), io::Error>(())
+        })?;
+        let result = work();
+        drop(done);
+        monitor.join().map_err(|_| io::Error::other("blazed cancellation monitor panicked"))??;
+        result
+    })
+}
+
+fn receive(stream: &UnixStream, timeout: Duration) -> io::Result<Frame> {
     use blaze_sys::posix::io::{PollEvents, PollFd, poll};
     use blaze_sys::posix::net::{MsgFlags, recv};
     use blaze_sys::{Errno, Fd, Timespec};
@@ -344,7 +372,7 @@ pub(super) fn dispatch(
     }
     client::control(args, version, |endpoint, idle| {
         let host = io.need_host().map_err(io::Error::other)?;
-        server::serve(os, endpoint, idle, |mut request, output, descriptors| protocol::with_stdio(descriptors, || {
+        server::serve(os, bstd::procs::CancelToken::active(), endpoint, idle, |mut request, output, descriptors| protocol::with_stdio(descriptors, || {
             let world = bstd::io::NativeWorld {
                 root: &request.cwd,
                 threads: host.cores().get().clamp(1, 8),
@@ -364,7 +392,7 @@ pub(super) fn dispatch(
             // serve discards the entire daemon before accepting another client.
             std::env::set_current_dir(&request.cwd).map_err(|_| io::Error::other(server::Refused))?;
             let code = watch::in_request(request, || {
-                run_request(child, &out, &err, |cx, child| run(cx, child, args, heap, (&out, &err)))
+                run_request(child, &out, &err, &output.token(), |cx, child| run(cx, child, args, heap, (&out, &err)))
             });
             std::env::set_current_dir("/").expect("blazed cannot release request cwd");
             Ok(i32::from(code))
@@ -375,8 +403,18 @@ pub(super) fn dispatch(
 
 // Each command owns a threaded root and drains it before releasing its
 // cwd and descriptors. Io::cx alone always runs scopes inline.
-fn run_request(child: Io, out: &Out, err: &Out, command: impl FnOnce(&Cx, Io) -> Result<Status, Error>) -> u8 {
-    let bstd::entry::Exit(Status(code)) = bstd::entry::run_io(Ok(child), |cx, child| -> io::Result<Status> {
+fn run_request(
+    child: Io,
+    out: &Out,
+    err: &Out,
+    token: &bstd::cx::CancelToken,
+    command: impl FnOnce(&Cx, Io) -> Result<Status, Error>,
+) -> u8 {
+    let bstd::entry::Exit(Status(code)) = bstd::entry::run_io(Ok(child), |root, child| -> io::Result<Status> {
+        let cx = &root.with_cancel_token(token);
+        if cx.cancelled() {
+            return Ok(Status::FAILED);
+        }
         let result = command(cx, child);
         out.flush(cx).map_err(io::Error::other)?;
         if let Err(error) = &result {

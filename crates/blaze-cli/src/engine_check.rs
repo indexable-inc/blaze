@@ -574,7 +574,60 @@ pub(crate) fn run_with_toolchain(
     heap: &'static blaze_own::Heap,
     toolchain: blaze_toolchain::ToolchainId,
 ) -> Result<Status, CliError> {
-    match serve(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, None, toolchain) {
+    run_with_toolchain_and_codes(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, toolchain, None)
+}
+
+type ErrorCodes = std::vec::Vec<std::string::String>;
+
+/// `engine_bodies::found_of` files the checker code as argument zero of TYPES
+/// and BORROWS. Other rules can carry a code directly in the wording table.
+fn diagnostic_error_code(area: blaze_report::frame::words::Area, rule: u16, args: &[u8]) -> Result<Option<&str>, CliError> {
+    use blaze_report::frame::words::{self, Area, Policy};
+
+    let Some(row) = words::wording(area, rule) else { return Ok(None) };
+    let policy = Policy { borrows_are_errors: crate::body_types::BORROWS_ARE_ERRORS };
+    if row.kind.severity(policy) != blaze_report::Severity::Error {
+        return Ok(None);
+    }
+    let code = if area == Area::Cli && matches!(rule, crate::body_types::TYPES | crate::body_types::BORROWS) {
+        let separator = args.iter().position(|&byte| byte == 0x1f)
+            .ok_or(CliError::Text { what: "body diagnostic lacks its code separator" })?;
+        core::str::from_utf8(&args[..separator]).map_err(|_| CliError::Text { what: "body diagnostic code is not UTF-8" })?
+    } else {
+        row.name
+    };
+    Ok(crate::doctest::is_error_code_token(code).then_some(code))
+}
+
+#[test]
+fn diagnostic_codes_come_only_from_the_rule_or_structured_code_argument() {
+    use blaze_report::frame::words::Area;
+
+    let body = diagnostic_error_code(Area::Cli, crate::body_types::TYPES, b"E0308\x1fexpected E0425").expect("type finding");
+    assert_eq!(body, Some("E0308"));
+    assert_eq!(diagnostic_error_code(Area::Types, 425, b"E0308").expect("coded rule"), Some("E0425"));
+    assert_eq!(diagnostic_error_code(Area::Cli, crate::work::SYNTAX, b"E0308").expect("syntax finding"), None);
+}
+
+/// A compile_fail case needs the listing before the nested request frame goes away.
+#[expect(clippy::too_many_arguments, reason = "the check command and its optional diagnostic consumer")]
+pub(crate) fn run_with_toolchain_and_codes(
+    cx: &Cx,
+    args: &bstd::args::Args,
+    fs: &bstd::fs::Fs,
+    env: Option<&bstd::env::Env>,
+    net: Option<&bstd::net::Net>,
+    host: &bstd::host::Host,
+    clock: &bstd::clock::Clock,
+    rng: &mut bstd::rng::Rng,
+    out: &Out,
+    err: &Out,
+    phases: &mut Phases,
+    heap: &'static blaze_own::Heap,
+    toolchain: blaze_toolchain::ToolchainId,
+    codes: Option<&mut ErrorCodes>,
+) -> Result<Status, CliError> {
+    match serve(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, None, toolchain, codes) {
         // Its words are on stderr and in the profile already: the status a shell gives a
         // process the signal ended (128 and its number).
         Err(CliError::EngineCheck(EngineCheckError::Stopped { by, .. })) => Ok(Status(128 + by.number())),
@@ -664,7 +717,7 @@ pub(crate) fn why(
         Some(target) => WhyMode::Target(work::held_str(target, cx.frame())),
         None => WhyMode::Summary,
     };
-    serve(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, Some(mode), blaze_toolchain::PINNED)
+    serve(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, Some(mode), blaze_toolchain::PINNED, None)
 }
 
 const WARM_TOOLCHAIN_USAGE: &str = "blaze warm-toolchain [--target <triple>] [--workers N] [--power auto|eco|max] [--origin <url|folder>] [--origin-key <hex>] [--fresh] [--offline] [--stats]: warm core/alloc/std/proc_macro (target and wasm32-wasip1 macro side, edition 2024), bstd (edition blaze-2026.11), and the pinned clang toolchain shelf into the shared home store";
@@ -996,6 +1049,7 @@ fn serve(
     heap: &'static blaze_own::Heap,
     why: Option<WhyMode<'_>>,
     toolchain: blaze_toolchain::ToolchainId,
+    mut codes: Option<&mut ErrorCodes>,
 ) -> Result<Status, CliError> {
     let request = request_frame()?;
     let mut raw_packages: blaze_own::Vec<&str, &Frame> = blaze_own::Vec::new_in(&request);
@@ -1011,7 +1065,7 @@ fn serve(
                 flags.active_target = Some(flags.targets()[index]);
                 let _target = session.enter_target(index);
                 let frame = request_frame()?;
-                let status = serve_target(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, why, toolchain, &flags, check_packages, &frame, Some(&mut session.store), crate::store::StoreTeardown::Drop)?;
+                let status = serve_target(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, why, toolchain, &flags, check_packages, &frame, Some(&mut session.store), crate::store::StoreTeardown::Drop, codes.as_deref_mut())?;
                 if status != Status::OK {
                     return Ok(status);
                 }
@@ -1039,13 +1093,14 @@ fn serve(
     // Only a one-shot check can leave its mappings and arenas to process exit.
     // blazed injects the marker into every request, including the first one.
     let teardown = if !cfg!(test) && !cx.is_simulated() && why.is_none() && flags.fix.is_none()
+        && !crate::doctest::is_staged_manifest(crate::units::active_manifest_path(&request))
         && crate::env_var(env, bstd::boot::DEFAULT_DAEMONIZED_MARKER_ENV)?.is_none()
     {
         crate::store::StoreTeardown::ForgetForExit
     } else {
         crate::store::StoreTeardown::Drop
     };
-    let status = serve_target(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, why, toolchain, &flags, check_packages, &request, None, teardown)?;
+    let status = serve_target(cx, args, fs, env, net, host, clock, rng, out, err, phases, heap, why, toolchain, &flags, check_packages, &request, None, teardown, codes)?;
     if teardown == crate::store::StoreTeardown::ForgetForExit {
         // The one-shot native command exits immediately. Leave its frame to the kernel.
         core::mem::forget(request);
@@ -1074,6 +1129,7 @@ fn serve_target(
     request: &Frame,
     shared_store: Option<&mut Option<crate::store::Opened>>,
     teardown: crate::store::StoreTeardown,
+    codes: Option<&mut ErrorCodes>,
 ) -> Result<Status, CliError> {
     edge(cx, fs, env, net, host, out, err, phases, heap, flags, why, request, |edge, phases| {
         let Edge { root, opts, mut shown, err, caps, view, shown_root, frame, lazy_sdk, member, unsafe_policy, .. } = edge;
@@ -1115,6 +1171,10 @@ fn serve_target(
             };
             let checked = match flags.fix {
                 None => {
+                    // Rendered-only replay skips the structured listing on a warm hit.
+                    if codes.is_some() {
+                        shown.output_only = false;
+                    }
                     let mut line = crate::run_line::LineOpts::from_env(
                         env,
                         err,
@@ -1133,6 +1193,20 @@ fn serve_target(
                         watch.see(blaze_screen::Step::Says);
                         res
                     }).map_err(CliError::RunLine)??;
+                    if let Some(codes) = codes {
+                        // A failed task and a compiler rejection both exit with status 1.
+                        // Only the latter can satisfy a compile_fail fence.
+                        if ran.failures != 0 || (ran.status == Status::FAILED && shown.counts.errors == 0) {
+                            return Err(CliError::Text { what: "doctest check failed to complete a compiler task" });
+                        }
+                        for finding in shown.listed.iter() {
+                            if let Some(code) = diagnostic_error_code(finding.area, finding.rule, finding.words)? {
+                                codes.push(std::string::String::from(code));
+                            }
+                        }
+                        codes.sort_unstable();
+                        codes.dedup();
+                    }
                     Some(ran)
                 }
                 // `blaze check --fix <selector>..` (fix.rs): a quiet check, its findings' fixes
@@ -6497,14 +6571,14 @@ fn checking<'f, 's: 'f>(
     let erased = blaze_own::Erased::new(frame);
     // The one store, reused from `check_and_open` when already opened (warm `blaze test`
     // selection) else opened here, committed after the answer.
-    let (opened, store_reused) = match reuse_store.as_deref_mut().and_then(Option::take) {
+    let (mut opened, store_reused) = match reuse_store.as_deref_mut().and_then(Option::take) {
         Some(opened) => (opened, true),
         None => (
             crate::store::open_for_command(cx, fs, host, rng, place.home_root(), place.max_store_bytes, root, place.checkout, phases.clock(), err, heap)?,
             false,
         ),
     };
-    crate::store::take::before_first_phase(cx, args, fs, net, &opened, toolchain, phases, err, heap)?;
+    crate::store::take::before_first_phase(cx, args, fs, net, &mut opened, host, rng, toolchain, phases, err, heap)?;
     if let Some(remote_cas) = remote_cas {
         remote_cas.before_plan(cx, fs, &opened.lent, frame)?;
         phases.mark_cx(cx, "remote CAS boot seed & bloom", frame);
