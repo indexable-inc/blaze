@@ -8,7 +8,8 @@ use blaze_own::testing::heap;
 use blaze_sim::{Broken, Config, Planted, Tape};
 
 use super::{
-    LeakColorAcrossBranches, RuleFuel, UnsoundBcePlant, apply_rules_owned as apply_rules, apply_rules_with_policy,
+    LeakColorAcrossBranches, LutShape, RuleFuel, UnsoundBcePlant, apply_rules_owned as apply_rules,
+    apply_rules_with_policy,
 };
 use crate::builder::{Builder, MemAttrs, Param, Variadic};
 use crate::func::{BlockKind, Conv};
@@ -635,23 +636,26 @@ fn build_dst_slicecmp<'a>(alloc: Alloc<'a>) -> Func<Alloc<'a>> {
 const DST_SWITCH_STRINGS: [&[u8]; 5] = [b"a", b"berry", b"cat", b"drizzle", b"fallback"];
 
 fn build_dst_switch_lut<'a>(
-    ints: &[u32],
-    strings: bool,
+    ints: &[u64],
+    shape: LutShape,
+    min: u128,
     alloc: Alloc<'a>,
 ) -> Func<Alloc<'a>> {
     let mut b = Builder::new_in(64, alloc);
     let inputs = [Param::of(Ty::I32)];
-    let int_result = [Param::of(Ty::I32)];
-    let str_result = [Param::of(Ty::PTR), Param::of(Ty::I64)];
-    let results: &[Param] = if strings { &str_result } else { &int_result };
-    let sig = b.sig(Conv::C, Variadic::No, &inputs, results);
+    let sig = match shape {
+        LutShape::Int(ty) => b.sig(Conv::C, Variadic::No, &inputs, &[Param::of(ty)]),
+        LutShape::Str => b.sig(
+            Conv::C, Variadic::No, &inputs, &[Param::of(Ty::PTR), Param::of(Ty::I64)],
+        ),
+    };
     b.set_signature(sig);
     let entry = b.create_block(BlockKind::Normal);
     let default = b.create_block(BlockKind::Normal);
-    let n = if strings { 4 } else { ints.len() - 1 };
+    let n = if shape == LutShape::Str { 4 } else { ints.len() - 1 };
     let mut cases: [(u128, (Block, &[Value])); 8] = [(0, (default, &[])); 8];
     for (key, case) in cases[..n].iter_mut().enumerate() {
-        *case = (key as u128, (b.create_block(BlockKind::Normal), &[]));
+        *case = (min + key as u128, (b.create_block(BlockKind::Normal), &[]));
     }
     b.begin(entry);
     let key = b.param(Ty::I32);
@@ -663,15 +667,15 @@ fn build_dst_switch_lut<'a>(
         .enumerate()
     {
         b.begin(block);
-        if strings {
+        if let LutShape::Int(ty) = shape {
+            let value = b.iconst(ty, u128::from(ints[index]));
+            b.ret(&[value]);
+        } else {
             let bytes = DST_SWITCH_STRINGS[index];
             let data = b.data(bytes, 0, &[]);
             let ptr = b.data_addr(data);
             let len = b.iconst(Ty::I64, bytes.len() as u128);
             b.ret(&[ptr, len]);
-        } else {
-            let value = b.iconst(Ty::I32, u128::from(ints[index]));
-            b.ret(&[value]);
         }
     }
     b.finish_verified().expect("valid dense switch fixture").into_func()
@@ -699,6 +703,87 @@ fn check_idiom_scalar(
     Ok(())
 }
 
+#[test]
+fn dense_affine_switch_uses_wrapping_arithmetic_without_data() {
+    let alloc = heap().alloc();
+    for ty in [Ty::I8, Ty::I16, Ty::I32, Ty::I64] {
+        let mask = super::width_mask(ty.bits(64)) as u64;
+        for step in [1i64, -1, 2, -2, 4, 8] {
+            let base = if step < 0 { 1 } else { mask - 1 };
+            let mut values = [93u64; 5];
+            for (i, value) in values[..4].iter_mut().enumerate() {
+                *value = base.wrapping_add((step * i as i64) as u64) & mask;
+            }
+            let original = build_dst_switch_lut(&values, LutShape::Int(ty), 19, alloc);
+            let optimized = apply_rules(original.view(), RuleFuel::aggressive(), alloc)
+                .expect("lower affine switch");
+            let view = optimized.func.view();
+            assert_eq!(count_op(view, Op::Switch), 0);
+            assert_eq!(count_op(view, Op::Load), 0);
+            assert_eq!(count_op(view, Op::DataAddr), 0);
+            assert!(view.datas.is_empty() && view.data_bytes.is_empty());
+            let mut mem = EvalMem::new();
+            for key in 18u128..=23 {
+                let index = key.wrapping_sub(19).min(4) as usize;
+                check_idiom_scalar(
+                    "affine switch", original.view(), view, &[SimVal::Scalar(key)],
+                    u128::from(values[index]), &mut mem, alloc,
+                ).expect("affine switch must preserve each case and both default edges");
+            }
+            mem.drop_with(alloc);
+        }
+    }
+}
+
+#[test]
+fn dense_non_affine_switch_uses_narrowest_lossless_table() {
+    let alloc = heap().alloc();
+    // The first three entries look affine. The last one breaks the pattern.
+    for (ty, first, last, storage, extension) in [
+        (Ty::I64, 3, 255, Ty::I8, Some(Op::Zext)),
+        (Ty::I64, 3, 65535, Ty::I16, Some(Op::Zext)),
+        (Ty::I64, 3, u64::from(u32::MAX), Ty::I32, Some(Op::Zext)),
+        (Ty::I64, 3, -128i64 as u64, Ty::I8, Some(Op::Sext)),
+        (Ty::I64, 3, -32768i64 as u64, Ty::I16, Some(Op::Sext)),
+        (Ty::I64, 3, i32::MIN as u64, Ty::I32, Some(Op::Sext)),
+        (Ty::I64, 3, 1u64 << 32, Ty::I64, None),
+        (Ty::I64, 3, -2147483649i64 as u64, Ty::I64, None),
+        // These extrema fit separately in a byte or word, but require opposite extensions.
+        (Ty::I64, 253, u64::MAX, Ty::I16, Some(Op::Sext)),
+        (Ty::I64, 1u64 << 31, u64::MAX, Ty::I64, None),
+        (Ty::I32, 3, 0xffff_ff9c, Ty::I8, Some(Op::Sext)),
+        (Ty::I32, 3, 32768, Ty::I16, Some(Op::Zext)),
+        (Ty::I16, 3, 0xffff, Ty::I8, Some(Op::Sext)),
+        (Ty::I16, 3, 255, Ty::I8, Some(Op::Zext)),
+    ] {
+        let values = [first, first + 1, first + 2, last, 19];
+        let original = build_dst_switch_lut(&values, LutShape::Int(ty), 0, alloc);
+        let optimized = apply_rules(original.view(), RuleFuel::aggressive(), alloc)
+            .expect("lower non-affine switch");
+        let view = optimized.func.view();
+        let stride = storage.bits(64) / 8;
+        assert_eq!(view.datas.len(), 1);
+        assert_eq!(view.datas[0].bytes_len, 4 * stride);
+        assert_eq!(view.datas[0].align, stride.trailing_zeros());
+        assert_eq!(count_op(view, Op::Load), 1);
+        let load = (0..view.len()).find(|&i| view.op(i) == Op::Load).expect("table load");
+        assert_eq!(view.ty(Value(load as u32)), storage);
+        if let Some(op) = extension {
+            assert_eq!(view.op(load + 1), op);
+            assert_eq!(view.operands(load + 1).value(), Value(load as u32));
+            assert_eq!(view.ty(Value((load + 1) as u32)), ty);
+        }
+        let mut mem = EvalMem::new();
+        for (key, value) in values.into_iter().enumerate() {
+            check_idiom_scalar(
+                "narrow switch", original.view(), view, &[SimVal::Scalar(key as u128)],
+                u128::from(value), &mut mem, alloc,
+            ).expect("the load and extension must reconstruct each result");
+        }
+        mem.drop_with(alloc);
+    }
+}
+
 fn dst_returned_string<'m>(outcome: &EvalOutcome, mem: &'m EvalMem) -> Option<&'m [u8]> {
     let EvalOutcome::ReturnedValues([SimVal::Ptr { alloc: buf, offset }, SimVal::Scalar(len)], 2) =
         *outcome
@@ -723,14 +808,16 @@ fn dst_tagphi_bump_slicecmp_switch_lut_equivalence() {
         let lhs = core::array::from_fn::<_, 8, _>(|_| tape.int_in(1u8..=254, "slice byte"));
         let strided_len = tape.int_in(2usize..=8, "slice length");
         let arm_count = tape.int_in(4usize..=8, "switch arm count");
-        let ints = core::array::from_fn::<_, 9, _>(|_| tape.int_in(0u32..=1_000_000, "switch result"));
+        let ints = core::array::from_fn::<_, 9, _>(|_| {
+            u64::from(tape.int_in(0u32..=1_000_000, "switch result"))
+        });
         let input = tape.int_in(1u32..=1000, "nonzero enum input");
 
         let tagphi = build_dst_enum_tag_phi(alloc);
         let bump = build_dst_pointer_bump(alloc);
         let compare = build_dst_slicecmp(alloc);
-        let switch_int = build_dst_switch_lut(&ints[..=arm_count], false, alloc);
-        let switch_str = build_dst_switch_lut(&[], true, alloc);
+        let switch_int = build_dst_switch_lut(&ints[..=arm_count], LutShape::Int(Ty::I32), 0, alloc);
+        let switch_str = build_dst_switch_lut(&[], LutShape::Str, 0, alloc);
 
         for (kernel, baseline) in [
             ("tagphi", tagphi),

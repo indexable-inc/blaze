@@ -361,6 +361,7 @@ struct RuleStats {
     pub tagphi_promoted: u32,
     pub bump_rewrites: u32,
     pub slicecmp_inlined: u32,
+    /// Dense switches lowered, including tables replaced by affine arithmetic.
     pub switch_lut_emitted: u32,
 }
 
@@ -1871,29 +1872,35 @@ fn dense_switch_lut(view: View<'_>, inst: usize, live_out: &[bool]) -> Option<De
     Some(DenseSwitch { min, span, outcome, fill })
 }
 
-fn emit_lut_data(
-    view: View<'_>,
-    cases: crate::op::Cases<'_>,
-    lut: DenseSwitch,
+// The guard proves idx < span <= 256, so even an i8 result index is lossless.
+fn lut_index(writer: &mut FuncWriter<'_>, idx: Value, ty: Ty, loc: u32) -> Value {
+    let from = Ty(writer.func.tys[idx.index()]).bits(writer.ptr_bits());
+    match from.cmp(&ty.bits(writer.ptr_bits())) {
+        core::cmp::Ordering::Less => writer.unary(Op::Zext, Flags::NONE, ty, idx, loc),
+        core::cmp::Ordering::Greater => writer.unary(Op::Trunc, Flags::NONE, ty, idx, loc),
+        core::cmp::Ordering::Equal => idx,
+    }
+}
+
+fn emit_lut_address(
     writer: &mut FuncWriter<'_>,
-) -> (u32, u32, u32) {
-    let ptr_bytes = view.head.ptr_bits / 8;
-    let (elem_bytes, stride) = match lut.outcome.shape {
+    entries: &[LutEntry],
+    storage: LutShape,
+    idx: Value,
+    loc: u32,
+) -> Value {
+    let ptr_bytes = writer.ptr_bits() / 8;
+    let (elem_bytes, stride) = match storage {
         LutShape::Int(ty) => {
-            let bytes = ty.bits(view.head.ptr_bits) / 8;
+            let bytes = ty.bits(writer.ptr_bits()) / 8;
             (bytes, bytes)
         }
         LutShape::Str => (ptr_bytes, 2 * ptr_bytes),
     };
-    let mut entries = [lut.fill; 256];
-    for (words, target) in cases {
-        entries[(lut_case_key(words) - lut.min) as usize] =
-            lut_arm(view, target).expect("matched LUT arm").1;
-    }
     let bytes_first = writer.func.data_bytes.len() as u32;
     let relocs_first = writer.func.data_relocs.len() as u32;
     let positions_first = writer.func.data_positions.len() as u32;
-    for (i, entry) in entries[..lut.span as usize].iter().enumerate() {
+    for (i, entry) in entries.iter().enumerate() {
         if let Some(target) = entry.reference {
             for _ in 0..ptr_bytes {
                 writer.func.data_bytes.push(0);
@@ -1906,7 +1913,7 @@ fn emit_lut_data(
     let relocs_len = writer.func.data_relocs.len() as u32 - relocs_first;
     writer.func.datas.push(DataRec {
         bytes_first,
-        bytes_len: lut.span * stride,
+        bytes_len: entries.len() as u32 * stride,
         relocs_first,
         relocs_len,
         align: elem_bytes.trailing_zeros(),
@@ -1915,7 +1922,86 @@ fn emit_lut_data(
     });
     let reference = writer.func.refs.len() as u32;
     writer.func.refs.push(RefRec { place: data, kind: RefKind::Data as u32 });
-    (reference, stride, ptr_bytes)
+    let ptr_ty = Ty::int(writer.ptr_bits()).expect("verified pointer width");
+    let idx = lut_index(writer, idx, ptr_ty, loc);
+    let offset = if stride == 1 {
+        idx
+    } else {
+        let shift = writer.iconst(ptr_ty, u128::from(stride.trailing_zeros()), loc);
+        writer.binary(Op::Shl, Flags::NONE, ptr_ty, idx, shift, loc)
+    };
+    let base = writer.push_raw(Op::DataAddr, Flags::NONE, Ty::PTR, reference, 0, loc);
+    writer.ptr_add(Flags::NONE, base, offset, loc)
+}
+
+fn emit_lut_integer(
+    writer: &mut FuncWriter<'_>,
+    entries: &[LutEntry],
+    ty: Ty,
+    idx: Value,
+    loc: u32,
+) -> Value {
+    let bits = ty.bits(writer.ptr_bits());
+    // Constant first differences modulo 2^bits prove the formula across both
+    // signed and unsigned wrap, including any holes filled by the default arm.
+    let delta = |pair: &[LutEntry]| {
+        sign_extend(u128::from(pair[1].integer.wrapping_sub(pair[0].integer)), bits)
+    };
+    let step = delta(&entries[..2]);
+    if matches!(step, 1 | -1 | 2 | -2 | 4 | 8)
+        && entries.windows(2).all(|pair| delta(pair) == step)
+    {
+        let idx = lut_index(writer, idx, ty, loc);
+        let scaled = if step.abs() == 1 {
+            idx
+        } else {
+            let shift = writer.iconst(ty, u128::from(step.abs().trailing_zeros()), loc);
+            writer.binary(Op::Shl, Flags::NONE, ty, idx, shift, loc)
+        };
+        if step > 0 && entries[0].integer == 0 {
+            return scaled;
+        }
+        let base = writer.iconst(ty, u128::from(entries[0].integer), loc);
+        let op = if step < 0 { Op::Sub } else { Op::Add };
+        return writer.binary(op, Flags::NONE, ty, base, scaled, loc);
+    }
+
+    // A single extension must reconstruct every arm. Test unsigned first
+    // at each width so a signed byte still wins over an unsigned halfword.
+    let mut max_unsigned = 0u128;
+    let mut min_signed = 0i128;
+    let mut max_signed = 0i128;
+    for entry in entries {
+        let value = u128::from(entry.integer);
+        let signed = sign_extend(value, bits);
+        max_unsigned = max_unsigned.max(value);
+        min_signed = min_signed.min(signed);
+        max_signed = max_signed.max(signed);
+    }
+    let mut storage = ty;
+    let mut extension = None;
+    for narrow in [Ty::I8, Ty::I16, Ty::I32] {
+        let width = narrow.bits(writer.ptr_bits());
+        if width >= bits {
+            break;
+        }
+        let limit = 1i128 << (width - 1);
+        if max_unsigned <= width_mask(width) {
+            extension = Some(Op::Zext);
+        } else if min_signed >= -limit && max_signed < limit {
+            extension = Some(Op::Sext);
+        } else {
+            continue;
+        }
+        storage = narrow;
+        break;
+    }
+    let addr = emit_lut_address(writer, entries, LutShape::Int(storage), idx, loc);
+    let value = writer.load(storage, Flags::NONE, addr, 0, 0, loc);
+    match extension {
+        Some(op) => writer.unary(op, Flags::NONE, ty, value, loc),
+        None => value,
+    }
 }
 
 fn lower_dense_switch_luts(
@@ -1932,11 +2018,9 @@ fn lower_dense_switch_luts(
     let mut o = view.operands(inst);
     let scrutinee = o.value();
     let default = o.target();
-    let (reference, stride, ptr_bytes) = emit_lut_data(view, o.cases(scrutinee), lut, writer);
     let loc = view.locs[inst];
     let ty = view.ty(scrutinee);
     let bits = ty.bits(view.head.ptr_bits);
-    let ptr_ty = Ty::int(view.head.ptr_bits).expect("verified pointer width");
     let min = writer.iconst(ty, lut.min, loc);
     let idx = writer.binary(Op::Sub, Flags::NONE, ty, map_value(scrutinee)?, min, loc);
     let table = Block(writer.func.block_starts.len() as u32);
@@ -1964,21 +2048,21 @@ fn lower_dense_switch_luts(
     }
 
     writer.begin_block(kind);
-    let idx = match bits.cmp(&view.head.ptr_bits) {
-        core::cmp::Ordering::Less => writer.unary(Op::Zext, Flags::NONE, ptr_ty, idx, loc),
-        core::cmp::Ordering::Greater => writer.unary(Op::Trunc, Flags::NONE, ptr_ty, idx, loc),
-        core::cmp::Ordering::Equal => idx,
-    };
-    let shift = writer.iconst(ptr_ty, u128::from(stride.trailing_zeros()), loc);
-    let offset = writer.binary(Op::Shl, Flags::NONE, ptr_ty, idx, shift, loc);
-    let base = writer.push_raw(Op::DataAddr, Flags::NONE, Ty::PTR, reference, 0, loc);
-    let addr = writer.ptr_add(Flags::NONE, base, offset, loc);
+    let mut entries = [lut.fill; 256];
+    for (words, target) in o.cases(scrutinee) {
+        entries[(lut_case_key(words) - lut.min) as usize] =
+            lut_arm(view, target).expect("matched LUT arm").1;
+    }
+    let entries = &entries[..lut.span as usize];
     let (values, len) = match lut.outcome.shape {
         LutShape::Int(elem_ty) => {
-            let value = writer.load(elem_ty, Flags::NONE, addr, 0, 0, loc);
+            let value = emit_lut_integer(writer, entries, elem_ty, idx, loc);
             ([value, value], 1)
         }
         LutShape::Str => {
+            let ptr_ty = Ty::int(view.head.ptr_bits).expect("verified pointer width");
+            let ptr_bytes = view.head.ptr_bits / 8;
+            let addr = emit_lut_address(writer, entries, LutShape::Str, idx, loc);
             let ptr = writer.load(Ty::PTR, Flags::NONE, addr, 0, 0, loc);
             let len = writer.load(ptr_ty, Flags::NONE, addr, ptr_bytes as i32, 0, loc);
             ([ptr, len], 2)
