@@ -20,6 +20,19 @@ fn heap() -> Alloc<'static> {
     blaze_own::testing::heap().alloc()
 }
 
+#[test]
+fn pmap_preserves_distinct_hashes_at_the_last_branch() {
+    assert_eq!(crate::persist::top_bit_entries(heap()), [true; 3]);
+}
+
+#[test]
+fn external_signal_status_does_not_wrap() {
+    use crate::ExternalOutcome;
+    assert_eq!(ExternalOutcome::Signaled(9).exit_code(), 137);
+    assert_eq!(ExternalOutcome::Signaled(i32::MAX).exit_code(), i32::MAX);
+    assert_eq!(ExternalOutcome::Cancelled { signal: i32::MAX }.exit_code(), i32::MAX);
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PersistBroken {
     MapLen { branch: usize, want: usize, got: usize },

@@ -328,23 +328,28 @@ impl<A: Allocator> BuildSpec<A> {
 
     /// Validate cross-field invariants shared by strict JSON/TAB decoding and REPL pipeline actions.
     pub fn validate(&self) -> Result<(), &'static str> {
+        crate::validate_package_names(&self.packages)?;
+        self.validate_options().map_err(|(_, msg)| msg)
+    }
+
+    fn validate_options(&self) -> Result<(), (&'static str, &'static str)> {
         if self.bin.is_some() && self.packages.len() > 1 {
-            return Err("`bin` requires at most one package in `packages`");
+            return Err(("bin", "`bin` requires at most one package in `packages`"));
         }
         if self.opt_all && !matches!(self.emit, EmitMode::Standalone { .. }) {
-            return Err("`opt_all: true` requires `emit: \"standalone\"`");
+            return Err(("opt_all", "`opt_all: true` requires `emit: \"standalone\"`"));
         }
         if self.out.is_some() && self.out_dir.is_some() {
-            return Err("cannot set both `out` and `out_dir`; choose one");
+            return Err(("out", "cannot set both `out` and `out_dir`; choose one"));
         }
         if self.out.is_some() && self.targets.len() > 1 {
-            return Err("`out` requires at most one target; use `out_dir` for multiple targets");
+            return Err(("out", "`out` requires at most one target; use `out_dir` for multiple targets"));
         }
         if self.emit == EmitMode::Bundle && self.targets.len() > 1 {
-            return Err("`emit: \"bundle\"` requires a single host target");
+            return Err(("emit", "`emit: \"bundle\"` requires a single host target"));
         }
         if self.workers == Some(0) {
-            return Err("`workers` must be >= 1");
+            return Err(("workers", "`workers` must be >= 1"));
         }
         Ok(())
     }
@@ -965,7 +970,9 @@ fn decode_emit_mode_with_profile<A: Allocator + Clone>(
                 _ => unreachable!("`one_of` returns an index into the 4-element slice"),
             }
         }),
-        _ => Err(c.expected(Kind::Text)),
+        Kind::Null | Kind::Bool | Kind::Int | Kind::Float | Kind::Bytes | Kind::List => {
+            Err(c.expected(Kind::Text))
+        }
     }
 }
 
@@ -1015,6 +1022,9 @@ impl<A: Allocator + Clone> FromValue<A> for BuildSpec<A> {
         c.fields(|f| {
             let alloc = c.alloc().clone();
             let packages = take_vec_or_empty::<String<A>, A>(f, "packages", alloc.clone())?;
+            if let Err(msg) = crate::validate_package_names(&packages) {
+                return Err(f.cursor("packages")?.invalid("BuildSpec.packages", &msg));
+            }
             let bin = f.take_opt("bin")?;
             let profile = match f.cursor_opt("profile")? {
                 Some(pc) => pc.get::<Profile>()?,
@@ -1047,13 +1057,8 @@ impl<A: Allocator + Clone> FromValue<A> for BuildSpec<A> {
                 workers,
                 debug,
             };
-            if let Err(msg) = spec.validate() {
-                if spec.opt_all && !matches!(spec.emit, EmitMode::Standalone { .. }) {
-                    if let Some(oc) = f.cursor_opt("opt_all")? {
-                        return Err(oc.invalid("BuildSpec.opt_all", &msg));
-                    }
-                }
-                return Err(c.invalid("BuildSpec", &msg));
+            if let Err((field, msg)) = spec.validate_options() {
+                return Err(f.cursor(field)?.invalid("BuildSpec", &msg));
             }
 
             Ok(spec)

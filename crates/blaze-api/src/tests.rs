@@ -590,8 +590,34 @@ fn build_spec_and_emit_mode_strict_json_and_tab_round_trip() {
 }
 
 #[test]
+fn build_packages_obey_request_wire_invariants_without_reordering() {
+    let a = heap();
+    for json in [r#"{"packages":["z","a","z"]}"#, r#"{"packages":["z",""]}"#] {
+        let err = decode_build_spec_json(json, a).expect_err("invalid build packages");
+        assert_eq!(err.path(), Some("packages"));
+        assert!(matches!(err.shape(), Some(Shape::Invalid { .. })));
+    }
+    let (path, shape, _) = expect_schema_err(
+        r#"{"cmd":"check","target":{"kind":"packages","names":["z","a","z"]}}"#,
+    );
+    assert_eq!(path.as_str(), "target.names");
+    assert!(matches!(shape, Shape::Invalid { .. }));
+
+    let mut spec = decode_build_spec_json(r#"{"packages":["z","a","m"]}"#, a).expect("unique names");
+    let request = spec.to_request_in(a);
+    let json = round_trip_request(&request);
+    assert!(json.as_str().contains(r#""names":["z","a","m"]"#));
+    spec.packages.push(String::from_str_in("z", a));
+    assert!(spec.validate().is_err());
+}
+
+#[test]
 fn build_spec_rejects_unknown_keys_and_illegal_combinations() {
     let a = heap();
+
+    let err = decode_build_spec_json(r#"{"emit":[]}"#, a).expect_err("list is not a mode");
+    assert_eq!(err.path(), Some("emit"));
+    assert_eq!(err.shape(), Some(Shape::Expected { expected: Kind::Text, found: Kind::List }));
 
     // Unknown top-level field.
     let err = decode_build_spec_json(r#"{"emit":"jit","bogus":true}"#, a)
@@ -653,6 +679,15 @@ fn build_spec_rejects_unknown_keys_and_illegal_combinations() {
         .expect_err("opt_all on precompiled must be refused");
     assert_eq!(err.path(), Some("opt_all"));
     assert!(matches!(err.shape(), Some(Shape::Invalid { .. })));
+
+    // A second invalid option must not redirect the first diagnostic.
+    let err = decode_build_spec_json(
+        r#"{"packages":["a","b"],"bin":"app","opt_all":true}"#,
+        a,
+    )
+    .expect_err("a bin cannot select multiple packages");
+    assert_eq!(err.path(), Some("bin"));
+    assert!(format_in!(a, "{err}").as_str().contains("at most one package"));
 
     // Both `out` and `out_dir` refused.
     let err = decode_build_spec_json(r#"{"out":"./a","out_dir":"./dist"}"#, a)

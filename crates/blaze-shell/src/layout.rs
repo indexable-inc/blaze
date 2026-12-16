@@ -5396,8 +5396,10 @@ fn parse_ansi_sgr_spans(s: &str, style: &mut AnsiStyle) -> Vec<StyledSpan> {
                     i = j;
                     continue;
                 }
-                _ => {
-                    i += 2;
+                next => {
+                    // Only ASCII can complete a two-byte escape. Leave a following
+                    // Unicode scalar intact for the normal text path.
+                    i += if next.is_ascii() { 2 } else { 1 };
                     continue;
                 }
             }
@@ -10311,6 +10313,17 @@ fn parent_breadcrumbs(cwd: &str) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::{GitTreeRow, GitTreeRowKind, git_status_tree_rows, parse_tree_prefix};
+
+    #[test]
+    fn lone_escape_before_unicode_keeps_text_and_subsequent_style() {
+        let mut style = super::AnsiStyle::default();
+        let spans = super::parse_ansi_sgr_spans("a\x1bé\x1b🦀\x1b[1mb", &mut style);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].text, "aé🦀");
+        assert!(!spans[0].style.bold);
+        assert_eq!(spans[1].text, "b");
+        assert!(spans[1].style.bold);
+    }
 
     #[test]
     fn git_status_tree_groups_and_collapses_directories() {

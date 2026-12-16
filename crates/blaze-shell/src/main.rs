@@ -16,9 +16,37 @@ const fn event_poll_timeout_secs(dirty: bool, is_not_shown: bool) -> f64 {
     }
 }
 
+/// Yield to AppKit even when a descendant keeps writing after the child exits.
+/// The caller drains any remaining output once the child has been reaped.
+#[cfg(any(target_os = "macos", test))]
+fn poll_pty_frame(mut read_chunk: impl FnMut() -> bool, wait: impl FnOnce() -> Option<i32>) -> Option<i32> {
+    for _ in 0..16 {
+        if !read_chunk() {
+            break;
+        }
+    }
+    // Closing the slave can precede exit. Only waitpid knows the result.
+    wait()
+}
+
 #[cfg(test)]
 mod event_loop_tests {
     use super::event_poll_timeout_secs;
+
+    #[test]
+    fn busy_pty_yields_and_eof_waits_for_status() {
+        let mut chunks = 0;
+        let busy = super::poll_pty_frame(|| {
+            chunks += 1;
+            assert!(chunks <= 16);
+            true
+        }, || None);
+        assert_eq!(busy, None);
+        assert_eq!(chunks, 16);
+        assert_eq!(super::poll_pty_frame(|| true, || Some(17)), Some(17));
+        assert_eq!(super::poll_pty_frame(|| false, || None), None);
+        assert_eq!(super::poll_pty_frame(|| false, || Some(23)), Some(23));
+    }
 
     #[test]
     fn dirty_hidden_window_does_not_busy_spin() {
@@ -398,10 +426,44 @@ mod macos_app {
         CursorKind::Arrow
     }
 
-    struct ActivePty {
+    struct ActivePty<T = Pty> {
         block_id: BlockId,
-        pty: Pty,
+        pty: T,
         started: Instant,
+        agent: Option<AgentRecord>,
+    }
+
+    impl<T> ActivePty<T> {
+        fn managed_agents(active: &Option<Self>) -> &[AgentRecord] {
+            match active {
+                Some(ap) => ap.agent.as_slice(),
+                None => &[],
+            }
+        }
+
+        fn require_vacant(active: &Option<Self>) -> Result<(), String> {
+            match active {
+                Some(ap) => Err(format!("terminal block {} is still running", ap.block_id.0)),
+                None => Ok(()),
+            }
+        }
+    }
+
+    #[test]
+    fn managed_agent_follows_its_pty_and_prevents_replacement_until_exit() {
+        let mut source = Some(ActivePty {
+            block_id: BlockId(1),
+            pty: (),
+            started: Instant::now(),
+            agent: Some(AgentRecord { pid: Some(42), ..AgentRecord::default() }),
+        });
+        assert!(ActivePty::require_vacant(&source).is_err());
+        let mut destination = Some(ActivePty { block_id: BlockId(2), ..source.take().unwrap() });
+        assert!(ActivePty::managed_agents(&source).is_empty());
+        assert_eq!(ActivePty::managed_agents(&destination)[0].pid, Some(42));
+        drop(destination.take());
+        assert!(ActivePty::managed_agents(&destination).is_empty());
+        assert!(ActivePty::require_vacant(&destination).is_ok());
     }
 
     /// Lossless `Send` mirror of `blaze_sh::Value` so background command threads can return
@@ -872,7 +934,7 @@ mod macos_app {
         last_sysmon_tick: Instant,
         yazi: Option<YaziState>,
         agent_hub: Option<AgentHub>,
-        managed_agents: Vec<AgentRecord>,
+        agent_seq: usize,
         last_scene: Scene,
         job_tx: mpsc::Sender<AsyncJobDone>,
         job_rx: mpsc::Receiver<AsyncJobDone>,
@@ -930,7 +992,7 @@ mod macos_app {
                 last_sysmon_tick: Instant::now(),
                 yazi: None,
                 agent_hub: None,
-                managed_agents: Vec::new(),
+                agent_seq: 0,
                 last_scene: Scene::new(),
                 job_tx,
                 job_rx,
@@ -1093,7 +1155,9 @@ mod macos_app {
                     let local_host = self.editor.local_host.clone();
                     let home = self.home.clone();
                     let cwd = self.prompt.cwd.clone();
-                    self.agent_hub = Some(AgentHub::open(&local_host, &home, &cwd, &self.managed_agents));
+                    self.agent_hub = Some(AgentHub::open(
+                        &local_host, &home, &cwd, ActivePty::managed_agents(&self.active_pty),
+                    ));
                     return;
                 }
                 // `agent "<prompt>"` or `agent --host <srv> "<prompt>"`: launch an interactive agent session!
@@ -1256,6 +1320,7 @@ mod macos_app {
                         };
                         self.spawn_pty_block(
                             None,
+                            None,
                             trimmed.to_owned(),
                             prompt_snap,
                             state_before.fork(),
@@ -1299,6 +1364,7 @@ mod macos_app {
                                     env: Vec::new(),
                                 };
                                 self.spawn_pty_block(
+                                    None,
                                     None,
                                     format!("cd {}:{}", best.host, best.path),
                                     prompt_snap,
@@ -1502,6 +1568,7 @@ mod macos_app {
             if let Some(spawn) = res.interactive_spawn {
                 self.spawn_pty_block(
                     None,
+                    None,
                     trimmed.to_owned(),
                     prompt_snap,
                     state_before,
@@ -1611,6 +1678,7 @@ mod macos_app {
                         .unwrap_or_else(|| self.store.active_state().fork());
                     let prompt_snap = self.prompt.clone();
                     self.spawn_pty_block(
+                        None,
                         Some(done.block_id),
                         done.source,
                         prompt_snap,
@@ -1660,9 +1728,9 @@ mod macos_app {
             updated
         }
 
-        #[allow(clippy::too_many_arguments)]
         fn spawn_pty_block(
             &mut self,
+            mut agent: Option<AgentRecord>,
             existing_block: Option<BlockId>,
             source: String,
             prompt_snap: PromptInfo,
@@ -1693,62 +1761,70 @@ mod macos_app {
             );
 
             let alloc = Alloc::global();
-            match Pty::spawn(&argv_refs, &spawn.cwd, cols, rows, px) {
-                Ok(pty) => {
+            let prepared = ActivePty::require_vacant(&self.active_pty).and_then(|()| {
+                let mut opts = VtOpts::new(cols, rows, 4 << 20);
+                opts.xtversion = b"blaze-shell";
+                opts.device.secondary = blaze_vt::reply::Da2::APP;
+                opts.cell_px = Some(blaze_vt::input::mouse::Pixels {
+                    width: cell_px.0,
+                    height: cell_px.1,
+                });
+                let term = Terminal::new_in(opts, alloc)
+                    .map_err(|e| format!("terminal allocation failed: {e}"))?;
+                let pty = Pty::spawn(&argv_refs, &spawn.cwd, cols, rows, px)
+                    .map_err(|e| e.to_string())?;
+                Ok((pty, term))
+            });
+            match prepared {
+                Ok((pty, mut term)) => {
                     let child_pid = Some(pty.pid());
-                    let mut opts = VtOpts::new(cols, rows, 4 << 20);
-                    opts.xtversion = b"blaze-shell";
-                    opts.device.secondary = blaze_vt::reply::Da2::APP;
-                    opts.cell_px = Some(blaze_vt::input::mouse::Pixels {
-                        width: cell_px.0,
-                        height: cell_px.1,
-                    });
-                    if let Ok(mut term) = Terminal::new_in(opts, alloc) {
-                        theme::apply_terminal_colors(term.colors_mut());
-                        // The program inherits the cursor shape the line editor left the
-                        // terminal in, as under Ghostty, where the shell's DECSCUSR (nushell's
-                        // `cursor_shape.vi_insert: line`) persists into `claude`, which never
-                        // sends one. Steady: the owner's Ghostty has `cursor-style-blink = false`.
-                        term.feed(match self.editor.vim_cursor_shape() {
-                            blaze_vim::CursorShape::Block => b"\x1b[2 q",
-                            blaze_vim::CursorShape::Underline => b"\x1b[4 q",
-                            blaze_vim::CursorShape::Beam => b"\x1b[6 q",
-                        });
-                        term.set_focused(true);
-                        let body = BlockBody::Terminal {
-                            term,
-                            pid: child_pid,
-                            running: true,
-                            exit_code: None,
-                        };
-                        let block_id = if let Some(id) = existing_block
-                            && let Some(blk) = self.store.block_mut(id)
-                        {
-                            blk.body = body;
-                            blk.state_after = state_after.fork();
-                            id
-                        } else {
-                            self.store.record_block(
-                                source,
-                                prompt_snap,
-                                state_before,
-                                state_after.fork(),
-                                started_ms,
-                                0,
-                                0,
-                                body,
-                            )
-                        };
-                        self.store.set_active_state(state_after);
-                        self.active_pty = Some(ActivePty {
-                            block_id,
-                            pty,
-                            started: Instant::now(),
-                        });
-                        self.pty_focused = true;
-                        self.pty_inline_rows_override = None;
-                        self.auto_scroll_bottom = true;
+                    if let Some(record) = &mut agent {
+                        record.pid = child_pid;
                     }
+                    theme::apply_terminal_colors(term.colors_mut());
+                    // The program inherits the cursor shape the line editor left the
+                    // terminal in, as under Ghostty, where the shell's DECSCUSR (nushell's
+                    // `cursor_shape.vi_insert: line`) persists into `claude`, which never
+                    // sends one. Steady: the owner's Ghostty has `cursor-style-blink = false`.
+                    term.feed(match self.editor.vim_cursor_shape() {
+                        blaze_vim::CursorShape::Block => b"\x1b[2 q",
+                        blaze_vim::CursorShape::Underline => b"\x1b[4 q",
+                        blaze_vim::CursorShape::Beam => b"\x1b[6 q",
+                    });
+                    term.set_focused(true);
+                    let body = BlockBody::Terminal {
+                        term,
+                        pid: child_pid,
+                        running: true,
+                        exit_code: None,
+                    };
+                    let existing = existing_block.and_then(|id| self.store.block_mut(id));
+                    let block_id = if let Some(blk) = existing {
+                        blk.body = body;
+                        blk.state_after = state_after.fork();
+                        blk.id
+                    } else {
+                        self.store.record_block(
+                            source,
+                            prompt_snap,
+                            state_before,
+                            state_after.fork(),
+                            started_ms,
+                            0,
+                            0,
+                            body,
+                        )
+                    };
+                    self.store.set_active_state(state_after);
+                    self.active_pty = Some(ActivePty {
+                        block_id,
+                        pty,
+                        started: Instant::now(),
+                        agent,
+                    });
+                    self.pty_focused = true;
+                    self.pty_inline_rows_override = None;
+                    self.auto_scroll_bottom = true;
                 }
                 Err(msg) => {
                     let err = blaze_sh::ShellError::new(
@@ -1757,9 +1833,7 @@ mod macos_app {
                         &format!("failed to spawn `{}` on PTY: {msg}", spawn.program),
                         alloc,
                     );
-                    if let Some(id) = existing_block
-                        && let Some(blk) = self.store.block_mut(id)
-                    {
+                    if let Some(blk) = existing_block.and_then(|id| self.store.block_mut(id)) {
                         blk.exit_code = 1;
                         blk.body = BlockBody::Error { err };
                     } else {
@@ -1822,7 +1896,6 @@ mod macos_app {
             self.scroll_y = 0.0;
         }
 
-        #[allow(clippy::too_many_arguments)]
         fn launch_agent_session(
             &mut self,
             host: &str,
@@ -1865,9 +1938,10 @@ mod macos_app {
                     },
                 )
             };
-            let id_num = self.managed_agents.len() + 1;
+            self.agent_seq = self.agent_seq.saturating_add(1);
+            let id_num = self.agent_seq;
             let short_cwd = blaze_shell::prompt::abbreviate_home(cwd, &self.home);
-            self.managed_agents.push(AgentRecord {
+            let agent = AgentRecord {
                 id: format!("agent-{id_num}"),
                 host: host.to_owned(),
                 is_remote,
@@ -1892,7 +1966,7 @@ mod macos_app {
                 ],
                 cmdline: display_cmd.clone(),
                 ..AgentRecord::default()
-            });
+            };
             let spawn_cwd = if !is_remote && std::path::Path::new(cwd).is_dir() {
                 cwd.to_owned()
             } else {
@@ -1905,6 +1979,7 @@ mod macos_app {
                 env: Vec::new(),
             };
             self.spawn_pty_block(
+                Some(agent),
                 None,
                 display_cmd,
                 prompt_snap,
@@ -1916,9 +1991,6 @@ mod macos_app {
                 rows,
                 cell_px,
             );
-            if let (Some(ap), Some(rec)) = (&self.active_pty, self.managed_agents.last_mut()) {
-                rec.pid = Some(ap.pty.pid());
-            }
         }
     }
 
@@ -2500,8 +2572,7 @@ mod macos_app {
         let new_block = dst.store.adopt_terminal(handoff);
         dst.active_pty = Some(ActivePty {
             block_id: new_block,
-            pty: ap.pty,
-            started: ap.started,
+            ..ap
         });
         dst.pty_fullscreen = true;
         dst.pty_focused = true;
@@ -2670,7 +2741,9 @@ mod macos_app {
                     let host = p.editor.local_host.clone();
                     let home = p.home.clone();
                     let c = p.cwd().to_owned();
-                    p.agent_hub = Some(AgentHub::open(&host, &home, &c, &p.managed_agents));
+                    p.agent_hub = Some(AgentHub::open(
+                        &host, &home, &c, ActivePty::managed_agents(&p.active_pty),
+                    ));
                     p.yazi = None;
                 }
             }
@@ -3083,6 +3156,12 @@ mod macos_app {
             std::env::set_var("TERM_PROGRAM", "blaze-shell");
         }
 
+        // Publish the terminal environment before AppKit can start worker threads.
+        let term_home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
+        let term_server = blaze_shell::term_server::start_global(&term_home);
+        let mut last_term_rev = term_server.revision();
+        startup.mark("term server");
+
         let mtm = MainThreadMarker::new().expect("blaze-shell must run on the main thread");
         let app = NSApplication::sharedApplication(mtm);
         app.setActivationPolicy(if cli.screenshot.is_some() {
@@ -3191,11 +3270,6 @@ mod macos_app {
         let mut size = view.bounds().size;
         layer.setContentsScale(scale);
         layer.setDrawableSize(NSSize::new(size.width * scale, size.height * scale));
-
-        let term_home = std::env::var("HOME").unwrap_or_else(|_| "/".to_owned());
-        let term_server = blaze_shell::term_server::start_global(&term_home);
-        let mut last_term_rev = term_server.revision();
-        startup.mark("term server");
 
         let (mut wm, _, first_pane_id) = TileManager::new(heap.alloc());
         let mut panes: std::collections::HashMap<PaneId, ShellApp> = std::collections::HashMap::new();
@@ -6815,80 +6889,64 @@ mod macos_app {
 
                 let mut pty_finished: Option<(BlockId, i32, u64)> = None;
                 if let Some(ap) = &pane.active_pty {
-                    let mut closed = false;
-                    loop {
-                        match ap.pty.read(&mut pty_buf) {
-                            PtyRead::Bytes(n) => {
-                                if let Some(blk) = pane.store.block_mut(ap.block_id)
-                                    && let BlockBody::Terminal { term, .. } = &mut blk.body
-                                {
-                                    term.feed(&pty_buf[..n]);
-                                    let replies = term.take_replies();
-                                    if !replies.is_empty() {
-                                        ap.pty.write_all(&replies);
-                                    }
-                                    let effects = term.take_effects();
-                                    for eff in effects.iter() {
-                                        match *eff {
-                                            Effect::TitleChanged if pid == focused_pid => {
-                                                let t = String::from_utf8_lossy(term.title()).into_owned();
-                                                window.setTitle(&NSString::from_str(if t.is_empty() {
-                                                    "blaze-shell"
-                                                } else {
-                                                    &t
-                                                }));
-                                            }
-                                            Effect::BlazeTermApi(span) => {
-                                                let (_mutated, reply) =
-                                                    term_server.handle_osc_7770(effects.bytes(span));
-                                                if let Some(osc_reply) = reply {
-                                                    ap.pty.write_all(osc_reply.as_bytes());
-                                                }
-                                            }
-                                            _ => {}
+                    let mut read_chunk = || {
+                        let read = ap.pty.read(&mut pty_buf);
+                        if let PtyRead::Bytes(n) = read {
+                            if let Some(BlockBody::Terminal { term, .. }) =
+                                pane.store.block_mut(ap.block_id).map(|blk| &mut blk.body)
+                            {
+                                term.feed(&pty_buf[..n]);
+                                let replies = term.take_replies();
+                                if !replies.is_empty() {
+                                    ap.pty.write_all(&replies);
+                                }
+                                let effects = term.take_effects();
+                                for eff in effects.iter() {
+                                    if let Effect::TitleChanged = *eff {
+                                        if pid == focused_pid {
+                                            let t = String::from_utf8_lossy(term.title()).into_owned();
+                                            window.setTitle(&NSString::from_str(if t.is_empty() {
+                                                "blaze-shell"
+                                            } else {
+                                                &t
+                                            }));
+                                        }
+                                    } else if let Effect::BlazeTermApi(span) = *eff {
+                                        let (_mutated, reply) =
+                                            term_server.handle_osc_7770(effects.bytes(span));
+                                        if let Some(osc_reply) = reply {
+                                            ap.pty.write_all(osc_reply.as_bytes());
                                         }
                                     }
                                 }
-                                dirty = true;
                             }
-                            PtyRead::Nothing => break,
-                            PtyRead::Closed => {
-                                closed = true;
-                                break;
+                            dirty = true;
+                        }
+                        read
+                    };
+                    let status = super::poll_pty_frame(
+                        || matches!(read_chunk(), PtyRead::Bytes(_)),
+                        || ap.pty.try_wait(),
+                    );
+                    if let Some(code) = status {
+                        pty_finished = Some((ap.block_id, code, ap.started.elapsed().as_millis() as u64));
+                        let drain_deadline = Instant::now() + core::time::Duration::from_millis(15);
+                        while Instant::now() < drain_deadline {
+                            match read_chunk() {
+                                PtyRead::Bytes(_) => {}
+                                PtyRead::Closed => break,
+                                PtyRead::Nothing => {
+                                    std::thread::sleep(core::time::Duration::from_millis(1));
+                                }
                             }
                         }
-                    }
-                    if let Some(code) = ap.pty.try_wait() {
-                        pty_finished = Some((ap.block_id, code, ap.started.elapsed().as_millis() as u64));
-                    } else if closed {
-                        pty_finished = Some((ap.block_id, 0, ap.started.elapsed().as_millis() as u64));
                     }
                 }
                 if let Some((block_id, code, dur_ms)) = pty_finished {
                     pane.pty_fullscreen = false;
                     pane.pty_focused = false;
                     pane.pty_inline_rows_override = None;
-                    if let Some(ap) = pane.active_pty.take() {
-                        let drain_deadline = Instant::now() + core::time::Duration::from_millis(15);
-                        loop {
-                            match ap.pty.read(&mut pty_buf) {
-                                PtyRead::Bytes(n) => {
-                                    if let Some(blk) = pane.store.block_mut(ap.block_id)
-                                        && let BlockBody::Terminal { term, .. } = &mut blk.body
-                                    {
-                                        term.feed(&pty_buf[..n]);
-                                    }
-                                }
-                                PtyRead::Closed => break,
-                                PtyRead::Nothing => {
-                                    if Instant::now() >= drain_deadline {
-                                        break;
-                                    }
-                                    std::thread::sleep(core::time::Duration::from_millis(1));
-                                }
-                            }
-                        }
-                    }
+                    pane.active_pty = None;
                     if let Some(blk) = pane.store.block_mut(block_id) {
                         blk.exit_code = code;
                         blk.duration_ms = dur_ms;
@@ -6908,9 +6966,10 @@ mod macos_app {
                 // A program in this pane's PTY just switched to the alternate screen: decide once
                 // (below, outside the pane borrow) whether it moves into a pane of its own.
                 if pane.dedicated_tui.is_none()
-                    && let Some(ap) = &pane.active_pty
-                    && pane.alt_screen_settled != Some(ap.block_id)
-                    && pane.store.is_terminal_on_alternate_screen(ap.block_id)
+                    && pane.active_pty.as_ref().is_some_and(|ap| {
+                        pane.alt_screen_settled != Some(ap.block_id)
+                            && pane.store.is_terminal_on_alternate_screen(ap.block_id)
+                    })
                 {
                     alt_screen_entered.push(pid);
                 }

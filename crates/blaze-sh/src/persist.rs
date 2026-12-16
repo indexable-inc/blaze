@@ -18,8 +18,6 @@ use crate::Scoped;
 const BITS: u32 = 5;
 const WIDTH: usize = 1 << BITS;
 const MASK: usize = WIDTH - 1;
-/// Max HAMT depth before collision leaf (12 levels * 5 bits = 60 bits + 4 remaining bits).
-const MAX_SHIFT: u32 = 60;
 const HASH_SEED: u64 = 0x517c_c1b7_2722_0a95;
 
 /// Deterministic 64-bit hasher for `PMap` keys (fixed seed, rule 25).
@@ -123,7 +121,7 @@ impl<'a, K, V> PMap<'a, K, V> {
         match (&self.root, &other.root) {
             (None, None) => true,
             (Some(a), Some(b)) => Rc::ptr_eq(a, b),
-            _ => false,
+            (None, Some(_)) | (Some(_), None) => false,
         }
     }
 }
@@ -249,6 +247,21 @@ fn visit_map_node<'a, K, V>(node: &MapNode<'a, K, V>, f: &mut impl FnMut(&K, &V)
     }
 }
 
+/// Force the last two HAMT branches without searching for a 60-bit hash prefix.
+#[cfg(test)]
+pub(super) fn top_bit_entries(alloc: Alloc<'_>) -> [bool; 3] {
+    let mut root = Rc::new_in(MapNode::Leaf { hash: 0, key: 0u32, val: () }, alloc);
+    with alloc = alloc {
+        assert_eq!(insert_node(&mut root, 1u64 << 55, 0, 1, ()), None);
+        assert_eq!(insert_node(&mut root, 1u64 << 63, 0, 2, ()), None);
+    }
+    [
+        exists_in_node(&root, 0, 0, &0u32),
+        exists_in_node(&root, 1u64 << 55, 0, &1u32),
+        exists_in_node(&root, 1u64 << 63, 0, &2u32),
+    ]
+}
+
 fn insert_node<'a, K: Eq + Clone, V: Clone>(
     slot: &mut ARc<'a, MapNode<'a, K, V>>,
     hash: u64,
@@ -262,7 +275,9 @@ fn insert_node<'a, K: Eq + Clone, V: Clone>(
             if *eh == hash && *ek == key {
                 return Some(core::mem::replace(ev, val));
             }
-            if *eh == hash || shift >= MAX_SHIFT {
+            // Distinct hashes can still branch on the top four bits at shift 60.
+            // Only equal full hashes can reach a leaf beyond that branch.
+            if *eh == hash {
                 let mut entries = Scoped::new(Vec::with_capacity(2), alloc);
                 entries.push((ek.clone(), ev.clone()));
                 entries.push((key, val));
@@ -391,18 +406,14 @@ where
                 (None, None)
             }
         }
-        MapNode::Branch { bitmap, .. } => {
+        MapNode::Branch { bitmap, children } => {
             let bit = 1u32 << ((hash >> shift) as usize & MASK);
             if bitmap & bit == 0 {
                 return (None, None);
             }
             let idx = (bitmap & (bit - 1)).count_ones() as usize;
             // Quick existence check before calling make_mut on the branch.
-            let found = match slot.as_ref() {
-                MapNode::Branch { children, .. } => exists_in_node(&children[idx], hash, shift + BITS, key),
-                _ => false,
-            };
-            if !found {
+            if !exists_in_node(&children[idx], hash, shift + BITS, key) {
                 return (None, None);
             }
             let node = Rc::make_mut(slot);
@@ -691,17 +702,13 @@ impl<'a, T: Clone> PVec<'a, T> {
                 self.root = None;
                 self.shift = BITS;
             }
-            Some(r) => {
-                if self.shift > BITS
-                    && let VecNode::Internal(children) = r.as_ref()
-                    && children.len() == 1
-                {
+            Some(r) => match r.as_ref() {
+                VecNode::Internal(children) if self.shift > BITS && children.len() == 1 => {
                     self.root = Some(children[0].share());
                     self.shift -= BITS;
-                } else {
-                    self.root = Some(r);
                 }
-            }
+                VecNode::Internal(_) | VecNode::Leaf(_) => self.root = Some(r),
+            },
         }
         popped
     }

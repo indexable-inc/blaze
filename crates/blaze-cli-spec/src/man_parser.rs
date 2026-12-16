@@ -15,55 +15,75 @@ fn parse_fish<'a>(cmd: &str, src: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
     let mut spec = CliSpec::empty_in(cmd, SpecSource::Fish, alloc);
     for raw_line in src.lines() {
         let line = raw_line.trim();
-        if !line.starts_with("complete ") || line.contains("__fish_seen_subcommand_from") {
+        if line.split_whitespace().next() != Some("complete") {
             continue;
         }
         let tokens = split_shell_words(line);
         let mut short: Option<&str> = None;
-        let mut long: Option<&str> = None;
+        let mut long = None;
+        let mut has_command = false;
+        let mut matches_command = false;
+        let mut nested = false;
         let mut desc = "";
         let mut sub_arg: Option<&str> = None;
         let mut is_top_subcmd_cond = false;
 
         let mut i = 1usize;
         while i < tokens.len() {
-            match tokens[i].as_str() {
-                "-s" if i + 1 < tokens.len() => {
+            let option = tokens[i].as_str();
+            match option {
+                "-c" | "--command" => {
+                    has_command = true;
+                    matches_command |= i + 1 < tokens.len() && tokens[i + 1].as_str() == cmd;
+                    i += 2;
+                }
+                "-s" | "--short-option" if i + 1 < tokens.len() => {
                     let s = tokens[i + 1].as_str();
                     if s.len() == 1 {
                         short = Some(s);
                     }
                     i += 2;
                 }
-                "-l" | "-o" if i + 1 < tokens.len() => {
+                "-l" | "--long-option" | "-o" | "--old-option" if i + 1 < tokens.len() => {
                     let l = tokens[i + 1].as_str();
                     if !l.is_empty() {
-                        long = Some(l);
+                        let prefix = if matches!(option, "-o" | "--old-option") { "-" } else { "--" };
+                        long = Some((prefix, l));
                     }
                     i += 2;
                 }
-                "-d" if i + 1 < tokens.len() => {
+                "-d" | "--description" if i + 1 < tokens.len() => {
                     desc = tokens[i + 1].as_str();
                     i += 2;
                 }
-                "-a" if i + 1 < tokens.len() => {
+                "-a" | "--arguments" if i + 1 < tokens.len() => {
                     sub_arg = Some(tokens[i + 1].as_str());
                     i += 2;
                 }
-                "-n" if i + 1 < tokens.len() => {
-                    if tokens[i + 1].as_str().contains("__fish_use_subcommand") {
-                        is_top_subcmd_cond = true;
-                    }
+                "-n" | "--condition" if i + 1 < tokens.len() => {
+                    let condition = tokens[i + 1].as_str();
+                    nested |= condition.contains("__fish_seen_subcommand_from");
+                    is_top_subcmd_cond |= condition.contains("__fish_use_subcommand");
                     i += 2;
                 }
-                _ => i += 1,
+                _ => {
+                    if let Some(target) = option.strip_prefix("--command=").or_else(|| option.strip_prefix("-c")) {
+                        has_command = true;
+                        matches_command |= target == cmd;
+                    }
+                    i += 1;
+                }
             }
         }
 
+        if nested || (has_command && !matches_command) {
+            tokens.drop_with_alloc_elems(alloc);
+            continue;
+        }
         if short.is_some() || long.is_some() {
             spec.flags.push(FlagSpec {
-                long: long.map(|name| {
-                    let mut text = String::from_str("--");
+                long: long.map(|(prefix, name)| {
+                    let mut text = String::from_str(prefix);
                     text.push_str(name);
                     text
                 }),
@@ -76,7 +96,8 @@ fn parse_fish<'a>(cmd: &str, src: &str) -> CliSpec<'a> using alloc: Alloc<'a> {
                 description: String::from_str(desc),
             });
         } else if let Some(arg) = sub_arg.filter(|arg| {
-            is_top_subcmd_cond && !arg.contains(' ') && !arg.starts_with('-') && !arg.starts_with('(')
+            is_top_subcmd_cond && !arg.is_empty() && !arg.contains(char::is_whitespace)
+                && !arg.starts_with('-') && !arg.starts_with('(')
         }) {
             spec.subcommands.push(SubcommandSpec {
                 name: String::from_str(arg),
@@ -329,15 +350,24 @@ fn split_shell_words(line: &str) -> Vec<String> using alloc: Alloc<'_> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
-    let mut escape = false;
-    for ch in line.chars() {
-        if escape {
-            cur.push(ch);
-            escape = false;
-            continue;
-        }
-        if ch == '\\' && quote != Some('\'') {
-            escape = true;
+    let mut started = false;
+    let mut chars = line.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            let Some(next) = chars.next() else {
+                cur.free();
+                out.drop_with_alloc_elems(alloc);
+                return Vec::new();
+            };
+            // Fish keeps backslashes inside quotes except before the quote,
+            // another backslash, or a dollar sign inside double quotes.
+            if let Some(q) = quote {
+                if next != q && next != '\\' && !(q == '"' && next == '$') {
+                    cur.push('\\');
+                }
+            }
+            cur.push(next);
+            started = true;
             continue;
         }
         if let Some(q) = quote {
@@ -348,15 +378,25 @@ fn split_shell_words(line: &str) -> Vec<String> using alloc: Alloc<'_> {
             }
         } else if ch == '\'' || ch == '"' {
             quote = Some(ch);
+            started = true;
         } else if ch.is_whitespace() {
-            if !cur.as_str().is_empty() {
+            if started {
                 out.push(replace_linear(&mut cur, String::new()));
+                started = false;
             }
+        } else if ch == '#' && !started {
+            break;
         } else {
             cur.push(ch);
+            started = true;
         }
     }
-    if !cur.as_str().is_empty() {
+    if quote.is_some() {
+        cur.free();
+        out.drop_with_alloc_elems(alloc);
+        return Vec::new();
+    }
+    if started {
         out.push(cur);
     } else {
         cur.free();
@@ -378,11 +418,20 @@ mod tests {
         let fish = r#"
 complete -c fd -s H -l hidden -d 'Search hidden files and directories'
 complete -c fd -s I -l no-ignore -d 'Do not respect .(git|fd)ignore files'
+complete -c other -l unrelated
+complete --command=other -l ignored
+complete --command fd -o legacy -d 'Don\'t split me' # -l comment
+complete -c fd -d '' -l quiet
+complete -c fd -l unfinished -d 'partial
 "#;
         let spec = parse_fish_completions_in("fd", fish, alloc);
-        assert_eq!(spec.flags.len(), 2);
+        assert_eq!(spec.flags.len(), 4);
         assert_eq!(spec.flags[0].long.as_deref(), Some("--hidden"));
         assert_eq!(spec.flags[0].short.as_deref(), Some("-H"));
+        assert_eq!(spec.flags[2].long.as_deref(), Some("-legacy"));
+        assert_eq!(spec.flags[2].description.as_str(), "Don't split me");
+        assert_eq!(spec.flags[3].long.as_deref(), Some("--quiet"));
+        assert!(spec.flags[3].description.as_str().is_empty());
 
         let man = "OPTIONS\n     -a      Include directory entries whose names begin with a dot.\n     -l      List files in the long format.\n";
         let mspec = parse_man_output_in("ls", man, alloc);

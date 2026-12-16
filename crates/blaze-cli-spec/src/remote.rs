@@ -884,7 +884,7 @@ pub fn parse_response<'a>(
             RemoteProvider::Homebrew => parse_formula(&mut scanner, &mut emit),
         }
     };
-    if !parsed {
+    if !parsed || scanner.peek_non_ws().is_some() {
         out.drop_with(alloc);
         return Err(RemoteParseError { provider, at: scanner.pos, len: body.len() });
     }
@@ -1139,7 +1139,7 @@ impl<'b> JsonScanner<'b> {
                     self.depth -= 1;
                     return true;
                 }
-                _ => {
+                Some(_) | None => {
                     self.depth -= 1;
                     return false;
                 }
@@ -1193,7 +1193,7 @@ impl<'b> JsonScanner<'b> {
                     self.depth -= 1;
                     return true;
                 }
-                _ => {
+                Some(_) | None => {
                     self.depth -= 1;
                     return false;
                 }
@@ -1261,6 +1261,10 @@ impl<'b> JsonScanner<'b> {
     }
 
     fn decode_string(&mut self, out: &mut String) -> Option<()> using alloc: Alloc<'_> {
+        self.scan_string(|chunk| out.push_str(chunk))
+    }
+
+    fn scan_string(&mut self, mut emit: impl FnMut(&str)) -> Option<()> {
         if !self.expect_byte(b'"') {
             return None;
         }
@@ -1268,31 +1272,26 @@ impl<'b> JsonScanner<'b> {
 
         while self.pos < self.input.len() {
             let b = self.input[self.pos];
-            if b == b'"' {
+            if matches!(b, b'"' | b'\\') {
                 if self.pos > chunk_start {
-                    let s = core::str::from_utf8(&self.input[chunk_start..self.pos]).ok()?;
-                    out.push_str(s);
+                    let Ok(s) = core::str::from_utf8(&self.input[chunk_start..self.pos]) else {
+                        return None;
+                    };
+                    emit(s);
                 }
                 self.pos += 1;
-                return Some(());
-            }
-            if b == b'\\' {
-                if self.pos > chunk_start {
-                    let s = core::str::from_utf8(&self.input[chunk_start..self.pos]).ok()?;
-                    out.push_str(s);
+                if b == b'"' {
+                    return Some(());
                 }
-                self.pos += 1;
                 let esc = *self.input.get(self.pos)?;
                 self.pos += 1;
-                match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000C}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
+                let ch = match esc {
+                    b'"' | b'\\' | b'/' => char::from(esc),
+                    b'b' => '\u{0008}',
+                    b'f' => '\u{000C}',
+                    b'n' => '\n',
+                    b'r' => '\r',
+                    b't' => '\t',
                     b'u' => {
                         let code = self.parse_hex4()?;
                         if (0xD800..=0xDBFF).contains(&code) {
@@ -1305,22 +1304,23 @@ impl<'b> JsonScanner<'b> {
                                     let combined = 0x10000
                                         + (((code as u32) - 0xD800) << 10)
                                         + ((low as u32) - 0xDC00);
-                                    out.push(char::from_u32(combined).unwrap_or('\u{FFFD}'));
+                                    char::from_u32(combined)?
                                 } else {
                                     self.pos = saved;
-                                    out.push('\u{FFFD}');
+                                    '\u{FFFD}'
                                 }
                             } else {
-                                out.push('\u{FFFD}');
+                                '\u{FFFD}'
                             }
                         } else if (0xDC00..=0xDFFF).contains(&code) {
-                            out.push('\u{FFFD}');
+                            '\u{FFFD}'
                         } else {
-                            out.push(char::from_u32(code as u32).unwrap_or('\u{FFFD}'));
+                            char::from_u32(code as u32)?
                         }
                     }
                     _ => return None,
-                }
+                };
+                emit(ch.encode_utf8(&mut [0; 4]));
                 chunk_start = self.pos;
                 continue;
             }
@@ -1350,39 +1350,23 @@ impl<'b> JsonScanner<'b> {
         Some(val)
     }
 
-    /// Parse a non-negative integer into `u64`, `null` -> `Some(None)`, or skip other values.
+    /// Only a complete unsigned integer token in range contributes a count.
+    /// Other valid values clear the count. Malformed JSON fails the scan.
     fn parse_opt_u64(&mut self) -> Option<Option<u64>> {
-        match self.peek_non_ws()? {
-            b'0'..=b'9' => {
-                let mut val = 0u64;
-                if self.input[self.pos] == b'0' {
-                    self.pos += 1;
-                } else {
-                    while self.pos < self.input.len() && self.input[self.pos].is_ascii_digit() {
-                        let d = (self.input[self.pos] - b'0') as u64;
-                        val = val.saturating_mul(10).saturating_add(d);
-                        self.pos += 1;
-                    }
-                }
-                if !self.skip_number_fraction_and_exp() {
-                    return None;
-                }
-                Some(Some(val))
-            }
-            b'n' => {
-                if self.consume_literal(b"null") {
-                    Some(None)
-                } else {
-                    None
-                }
-            }
-            _ => {
-                if self.skip_value() {
-                    Some(None)
-                } else {
-                    None
-                }
-            }
+        let first = self.peek_non_ws()?;
+        let start = self.pos;
+        if !self.skip_value() {
+            return None;
+        }
+        if !first.is_ascii_digit() {
+            return Some(None);
+        }
+        let Ok(token) = core::str::from_utf8(&self.input[start..self.pos]) else {
+            return None;
+        };
+        match token.parse::<u64>() {
+            Ok(count) => Some(Some(count)),
+            Err(_) => Some(None),
         }
     }
 
@@ -1412,33 +1396,7 @@ impl<'b> JsonScanner<'b> {
     }
 
     fn skip_string(&mut self) -> bool {
-        if !self.expect_byte(b'"') {
-            return false;
-        }
-        while self.pos < self.input.len() {
-            let b = self.input[self.pos];
-            if b == b'"' {
-                self.pos += 1;
-                return true;
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                if self.pos >= self.input.len() {
-                    return false;
-                }
-                let esc = self.input[self.pos];
-                self.pos += 1;
-                if esc == b'u' && self.parse_hex4().is_none() {
-                    return false;
-                }
-                continue;
-            }
-            if b < 0x20 {
-                return false;
-            }
-            self.pos += 1;
-        }
-        false
+        self.scan_string(|_| {}).is_some()
     }
 
     fn skip_number(&mut self) -> bool {
@@ -1490,7 +1448,7 @@ impl<'b> JsonScanner<'b> {
                             self.depth -= 1;
                             return true;
                         }
-                        _ => {
+                        Some(_) | None => {
                             self.depth -= 1;
                             return false;
                         }
@@ -1520,7 +1478,7 @@ impl<'b> JsonScanner<'b> {
                             self.depth -= 1;
                             return true;
                         }
-                        _ => {
+                        Some(_) | None => {
                             self.depth -= 1;
                             return false;
                         }
@@ -1827,16 +1785,23 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_text_fields_replace_even_with_null() {
+    fn duplicate_fields_replace_even_with_null_or_non_integer_counts() {
         with_test_alloc(|alloc| {
             let body = br#"{"items":[
                 {"full_name":"skip","full_name":null},
                 {"full_name":"old","full_name":"new","language":"Rust","language":null,
-                 "owner":{"login":"old","login":null,"avatar_url":"old","avatar_url":""}}
+                 "stargazers_count":42,"stargazers_count":3.5,
+                 "owner":{"login":"old","login":null,"avatar_url":"old","avatar_url":""}},
+                {"full_name":"exp","stargazers_count":2e3},
+                {"full_name":"overflow","stargazers_count":18446744073709551616},
+                {"full_name":"max","stargazers_count":18446744073709551615}
             ]}"#;
             let rows = parse_response(RemoteProvider::GitHubRepo { insert_git_url: false }, body, alloc)
                 .expect("duplicate keys");
-            assert_eq!(rows.len(), 1);
+            assert_eq!(rows.len(), 4);
+            assert_eq!(rows[1].popularity, 0);
+            assert_eq!(rows[2].popularity, 0);
+            assert_eq!(rows[3].popularity, u64::MAX);
             assert_eq!(rows[0].label.as_str(), "new");
             assert_eq!(rows[0].detail.as_str(), "★ 0");
             assert!(rows[0].owner_login.is_none());
@@ -2028,6 +1993,20 @@ mod tests {
                 len
             };
             let html = b"<html>404</html>";
+            let valid = b"{\"crates\":[{\"name\":\"serde\"}]} \r\n\t";
+            assert_eq!(parse_response(RemoteProvider::CratesIo, valid, alloc).map(count), Ok(1));
+            let extra = b"{\"crates\":[{\"name\":\"serde\"}]} \r\n\t{}";
+            assert_eq!(
+                parse_response(RemoteProvider::CratesIo, extra, alloc).map(count),
+                Err(RemoteParseError { provider: RemoteProvider::CratesIo, at: valid.len(), len: extra.len() })
+            );
+            for invalid in [
+                br#"{"crates":[{"name":"bad","downloads":1e+}]}"#.as_slice(),
+                br#"{"crates":[],"other":"\q"}"#.as_slice(),
+                b"{\"crates\":[],\"other\":\"\xff\"}".as_slice(),
+            ] {
+                assert!(parse_response(RemoteProvider::CratesIo, invalid, alloc).map(count).is_err());
+            }
             assert_eq!(
                 parse_response(RemoteProvider::Homebrew, html, alloc).map(count),
                 Err(RemoteParseError { provider: RemoteProvider::Homebrew, at: 0, len: html.len() })

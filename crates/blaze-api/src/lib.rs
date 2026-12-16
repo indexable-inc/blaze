@@ -910,6 +910,26 @@ impl<A: Allocator> From<FromTabError<A>> for ApiTabDecodeError<A> {
 // Strict FromValue / ToValue implementations
 // ---------------------------------------------------------------------------
 
+// An empty selection is valid for a build spec. Only the packages target requires names.
+fn validate_package_names<A: Allocator>(names: &Vec<String<A>, A>) -> Result<(), &'static str> {
+    if names.iter().any(|name| name.as_str().is_empty()) {
+        return Err("package names must not be empty");
+    }
+    if names.len() < 2 {
+        return Ok(());
+    }
+    // Sort borrowed names so validation leaves the requested package order intact.
+    let mut sorted = Vec::with_capacity_in(names.len(), names.allocator());
+    for name in names.iter() {
+        sorted.push(name.as_str());
+    }
+    sorted.as_mut_slice().sort_unstable();
+    if sorted.as_slice().windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err("package names must be distinct");
+    }
+    Ok(())
+}
+
 impl<A: Allocator + Clone> FromValue<A> for Target<A> {
     fn from_value(c: &Cursor<'_, '_, A>) -> Result<Self, ShapeError<A>> {
         c.fields(|f| match f.cursor("kind")?.one_of(&["workspace", "package", "packages", "bin", "test"])? {
@@ -924,22 +944,8 @@ impl<A: Allocator + Clone> FromValue<A> for Target<A> {
                         &"must contain at least one package name",
                     ));
                 }
-                for i in 0..names.len() {
-                    if names[i].as_str().is_empty() {
-                        return Err(names_cur.invalid(
-                            "Target::Packages.names",
-                            &"package names must not be empty",
-                        ));
-                    }
-                    for j in (i + 1)..names.len() {
-                        if names[i].as_str() == names[j].as_str() {
-                            return Err(names_cur.invalid(
-                                "Target::Packages.names",
-                                &"package names must be distinct",
-                            ));
-                        }
-                    }
-                }
+                validate_package_names(&names)
+                    .map_err(|msg| names_cur.invalid("Target::Packages.names", &msg))?;
                 Ok(Target::Packages(names))
             }
             3 => Ok(Target::Bin {

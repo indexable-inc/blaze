@@ -210,7 +210,7 @@ impl ExternalOutcome {
         match self {
             ExternalOutcome::Exited(code) => code,
             ExternalOutcome::Signaled(signal) | ExternalOutcome::Cancelled { signal } => {
-                128 + signal
+                signal.saturating_add(128)
             }
             ExternalOutcome::DeadlinePassed { .. } => 124,
             ExternalOutcome::SpawnFailed { .. } => 127,

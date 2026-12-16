@@ -2,7 +2,10 @@
 //! window resize (`TIOCSWINSZ`), non-blocking `waitpid` exit status, and clean FD teardown.
 //! Calls `libSystem` directly with zero `libc` dependency.
 
+use std::collections::VecDeque;
 use std::ffi::{CString, c_char, c_int, c_void};
+use std::io;
+use std::sync::Mutex;
 
 #[repr(C)]
 struct Winsize {
@@ -54,6 +57,8 @@ unsafe extern "C" {
     fn getuid() -> u32;
 }
 
+const F_SETFD: c_int = 2;
+const FD_CLOEXEC: c_int = 1;
 const F_GETFL: c_int = 3;
 const F_SETFL: c_int = 4;
 const O_NONBLOCK: c_int = 4;
@@ -87,7 +92,7 @@ pub enum PtyError {
     NulInArgument { index: usize },
     /// The working directory's path holds a NUL byte.
     NulInDir,
-    /// `forkpty` failed with `errno`.
+    /// `forkpty` or master setup failed with `errno`.
     Forkpty { errno: i32 },
 }
 
@@ -98,7 +103,7 @@ impl blaze_text::Show for PtyError {
             PtyError::EmptyArgv => _ = out.str("empty argv"),
             PtyError::NulInArgument { index } => _ = out.str("argument ").int(index).str(" holds a NUL byte"),
             PtyError::NulInDir => _ = out.str("the working directory holds a NUL byte"),
-            PtyError::Forkpty { errno } => _ = out.str("forkpty failed (errno ").int(errno).str(")"),
+            PtyError::Forkpty { errno } => _ = out.str("PTY setup failed (errno ").int(errno).str(")"),
         }
     }
 }
@@ -121,6 +126,54 @@ pub enum Read {
 pub struct Pty {
     fd: c_int,
     pid: c_int,
+    exit: Mutex<Option<i32>>,
+    pending: Mutex<VecDeque<u8>>,
+}
+
+fn wait_child(pid: c_int, options: c_int) -> Option<i32> {
+    loop {
+        let mut status = 0;
+        // SAFETY: status is writable and pid is the owned forkpty child.
+        let rc = unsafe { waitpid(pid, &mut status, options) };
+        if rc == 0 {
+            return None;
+        }
+        if rc == pid {
+            let sig = status & 0x7f;
+            return Some(if sig == 0 { (status >> 8) & 0xff } else { 128 + sig });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            eprintln!("blaze-shell: waitpid({pid}) failed: {error}");
+            return Some(125);
+        }
+    }
+}
+
+// A paste can fill the kernel queue while its echo waits for the same UI thread to read.
+// Keep the unwritten suffix in order and resume on the next poll, including idle polls.
+const MAX_PENDING: usize = 8 * 1024 * 1024;
+
+fn pump_input(
+    pending: &mut VecDeque<u8>,
+    bytes: &[u8],
+    mut send: impl FnMut(&[u8]) -> io::Result<usize>,
+) -> io::Result<()> {
+    if bytes.len() > MAX_PENDING - pending.len() {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, "PTY input queue full"));
+    }
+    pending.extend(bytes.iter().copied());
+    while !pending.is_empty() {
+        let chunk = pending.as_slices().0;
+        match send(chunk) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(n) => drop(pending.drain(..n)),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 impl Pty {
@@ -155,19 +208,28 @@ impl Pty {
         if pid == 0 {
             // SAFETY: child process; `dir` and `ptrs` are NUL-terminated arrays prepared above.
             unsafe {
-                chdir(dir.as_ptr());
+                if chdir(dir.as_ptr()) != 0 {
+                    _exit(126);
+                }
                 execvp(ptrs[0], ptrs.as_ptr());
                 _exit(127);
             }
         }
-        // SAFETY: `fd` is a valid master PTY descriptor returned by `forkpty`.
-        unsafe {
-            let fl = fcntl(fd, F_GETFL);
-            if fl >= 0 {
-                fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+        let pty = Pty { fd, pid, exit: Mutex::new(None), pending: Mutex::new(VecDeque::new()) };
+        if let Err(error) = configure_master(|cmd, flags| {
+            // SAFETY: fd is the live master; GETFL ignores the integer argument.
+            let result = unsafe { fcntl(fd, cmd, flags) };
+            if result < 0 {
+                // SAFETY: errno belongs to this thread and fcntl just failed.
+                Err(PtyError::Forkpty { errno: unsafe { *__error() } })
+            } else {
+                Ok(result)
             }
+        }) {
+            pty.hangup();
+            return Err(error);
         }
-        Ok(Pty { fd, pid })
+        Ok(pty)
     }
 
     /// OS process ID of the spawned child process.
@@ -177,6 +239,10 @@ impl Pty {
     }
 
     pub fn read(&self, buf: &mut [u8]) -> Read {
+        self.write_all(&[]);
+        if buf.is_empty() {
+            return Read::Nothing;
+        }
         // SAFETY: `buf` is writable for `buf.len()` bytes and `self.fd` is an open PTY fd.
         let n = unsafe { read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
         if n > 0 {
@@ -190,20 +256,17 @@ impl Pty {
         if e == EAGAIN || e == EINTR { Read::Nothing } else { Read::Closed }
     }
 
-    pub fn write_all(&self, mut bytes: &[u8]) {
-        let mut spins = 0usize;
-        while !bytes.is_empty() {
-            // SAFETY: `bytes` is readable for `bytes.len()` bytes and `self.fd` is open.
-            let n = unsafe { write(self.fd, bytes.as_ptr().cast(), bytes.len()) };
-            if n > 0 {
-                bytes = &bytes[n as usize..];
-                continue;
+    pub fn write_all(&self, bytes: &[u8]) {
+        let mut pending = self.pending.lock().expect("PTY input lock poisoned");
+        if let Err(error) = pump_input(&mut pending, bytes, |chunk| {
+            // SAFETY: the chunk stays readable for this call and the master is open.
+            let n = unsafe { write(self.fd, chunk.as_ptr().cast(), chunk.len()) };
+            if n < 0 { Err(io::Error::last_os_error()) } else { Ok(n as usize) }
+        }) {
+            if error.kind() != io::ErrorKind::WouldBlock {
+                pending.clear();
             }
-            spins += 1;
-            if spins > 10_000 {
-                return;
-            }
-            std::thread::yield_now();
+            eprintln!("blaze-shell: PTY input for {} failed: {error}", self.pid);
         }
     }
 
@@ -215,24 +278,17 @@ impl Pty {
 
     /// Non-blocking check for whether the child process has exited, returning its exit code.
     pub fn try_wait(&self) -> Option<i32> {
-        let mut status: c_int = 0;
-        // SAFETY: `status` is a valid stack local; `WNOHANG` returns immediately if running.
-        let rc = unsafe { waitpid(self.pid, &mut status, WNOHANG) };
-        if rc == self.pid {
-            let sig = status & 0x7f;
-            if sig == 0 {
-                Some((status >> 8) & 0xff)
-            } else {
-                Some(128 + sig)
-            }
-        } else {
-            None
+        let mut exit = self.exit.lock().expect("PTY exit lock poisoned");
+        if exit.is_none() {
+            *exit = wait_child(self.pid, WNOHANG);
         }
+        *exit
     }
 
     /// Send `SIGHUP` to the child process (used when closing the window with a live PTY).
     pub fn hangup(&self) {
-        if self.pid > 0 {
+        let exit = self.exit.lock().expect("PTY exit lock poisoned");
+        if self.pid > 0 && exit.is_none() {
             // SAFETY: `self.pid` is a child PID spawned by `forkpty`.
             unsafe {
                 kill(self.pid, SIGHUP);
@@ -250,6 +306,81 @@ impl Drop for Pty {
             }
             self.fd = -1;
         }
-        let _ = self.try_wait();
+        if self.try_wait().is_none() {
+            let pid = self.pid;
+            if let Err(error) = std::thread::Builder::new()
+                .name(format!("pty-wait-{pid}"))
+                .spawn(move || wait_child(pid, 0))
+            {
+                eprintln!("blaze-shell: failed to start PTY reaper for {pid}: {error}");
+            }
+        }
+    }
+}
+
+fn configure_master(mut control: impl FnMut(c_int, c_int) -> Result<c_int, PtyError>) -> Result<(), PtyError> {
+    // Later shells must not keep earlier PTYs alive across exec.
+    control(F_SETFD, FD_CLOEXEC)?;
+    let flags = control(F_GETFL, 0)?;
+    control(F_SETFL, flags | O_NONBLOCK)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_chdir_reaps_once_and_retains_failure() {
+        // /dev/null is never a directory. The command itself would report success.
+        let pty = Pty::spawn(&["/bin/true"], "/dev/null", 80, 24, (0, 0))
+            .unwrap_or_else(|e| panic!("spawn: {e}"));
+        let status = loop {
+            if let Some(code) = pty.try_wait() {
+                break code;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(status, 126);
+        assert_eq!(pty.try_wait(), Some(126));
+    }
+
+    #[test]
+    fn master_must_be_nonblocking() {
+        let failure = PtyError::Forkpty { errno: 9 };
+        assert!(configure_master(|_, _| Err(failure)) == Err(failure));
+        let result = configure_master(|cmd, flags| {
+            if cmd == F_SETFD {
+                assert_eq!(flags, FD_CLOEXEC);
+                return Ok(0);
+            }
+            if cmd == F_GETFL {
+                return Ok(2);
+            }
+            assert_eq!((cmd, flags), (F_SETFL, 2 | O_NONBLOCK));
+            Err(failure)
+        });
+        assert!(result == Err(failure));
+    }
+
+    #[test]
+    fn partial_paste_resumes_before_later_input() {
+        let mut queue = VecDeque::new();
+        let mut sent = Vec::new();
+        pump_input(&mut queue, b"abc", |chunk| {
+            if sent.is_empty() {
+                sent.push(chunk[0]);
+                return Ok(1);
+            }
+            Err(io::Error::from(io::ErrorKind::WouldBlock))
+        }).unwrap();
+        assert_eq!(queue.len(), 2);
+        pump_input(&mut queue, b"d", |_| Err(io::Error::from(io::ErrorKind::WouldBlock))).unwrap();
+        pump_input(&mut queue, &[], |chunk| {
+            sent.extend_from_slice(chunk);
+            Ok(chunk.len())
+        }).unwrap();
+        assert_eq!(sent.as_slice(), b"abcd");
+        assert!(queue.is_empty());
     }
 }

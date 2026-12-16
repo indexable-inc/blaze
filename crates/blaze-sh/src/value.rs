@@ -22,22 +22,10 @@ pub struct Bytes(pub i64);
 pub struct Nanos(pub i64);
 
 /// UTC timestamp in nanoseconds since Unix epoch plus display timezone offset in seconds.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
 pub struct DateTime {
     pub utc_ns: i64,
     pub offset_secs: i32,
-}
-
-impl PartialOrd for DateTime {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for DateTime {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.utc_ns.cmp(&other.utc_ns)
-    }
 }
 
 /// Numeric range (`1..10`, `1..<10`, `1..2..10`).
@@ -487,22 +475,38 @@ impl<'a> Table<'a> {
         }
     }
 
-    /// Build a table from a list of records if all elements are records (or empty).
+    /// Lift records only when padding missing cells costs at most 16x the input fields.
+    /// Otherwise preserve the sparse list instead of allocating a quadratic table.
     pub fn try_from_list(list: &PVec<'a, Value<'a>>, alloc: Alloc<'a>) -> Option<Table<'a>> {
         if list.is_empty() {
             return None;
         }
-        for i in 0..list.len() {
-            if !matches!(list.get(i), Some(Value::Record(_))) {
-                return None;
+        let mut fields = 0usize;
+        let mut seen: PMap<'a, ARc<'a, str>, ()> = PMap::new(alloc);
+        let mut columns = PVec::new(alloc);
+        for item in list.iter() {
+            let Value::Record(record) = item else { return None };
+            fields = fields.checked_add(record.len())?;
+            for key in record.keys.iter() {
+                if seen.insert(key.share(), ()).is_none() {
+                    columns.push(key.share());
+                }
             }
         }
-        let mut table = Table::new(PVec::new(alloc), alloc);
-        for i in 0..list.len() {
-            if let Some(Value::Record(r)) = list.get(i) {
-                table.push_record(r);
-            }
+        if columns.len().checked_mul(list.len())? > fields.saturating_mul(16) {
+            return None;
         }
+        let mut table = Table::new(columns, alloc);
+        for c in 0..table.ncols() {
+            let name = table.columns.get(c)?.as_ref();
+            let mut col = PVec::new(alloc);
+            for item in list.iter() {
+                let Value::Record(record) = item else { return None };
+                col.push(record.get(name).map(Share::share).unwrap_or(Value::Nothing));
+            }
+            table.cols.set(c, col)?;
+        }
+        table.nrows = list.len();
         Some(table)
     }
 }
@@ -609,24 +613,23 @@ impl<'a> CommandOutput<'a> {
         self.stream_bytes(OutputStream::Stderr, alloc)
     }
 
-    fn write_stream(&self, stream: OutputStream, out: &mut impl fmt::Write, alloc: Alloc<'a>) {
+    fn write_stream(&self, stream: OutputStream, out: &mut impl fmt::Write, alloc: Alloc<'a>) -> fmt::Result {
         let raw = self.stream_bytes(stream, alloc);
         match core::str::from_utf8(raw.as_slice()) {
             Ok(s) => out.write_str(s),
             Err(_) => write!(out, "<binary {} B>", raw.len()),
         }
-        .expect("formatting command output failed");
     }
 
     pub fn stdout_string(&self, alloc: Alloc<'a>) -> Scoped<'a, String> {
         let mut out = Scoped::new(String::new(), alloc);
-        self.write_stream(OutputStream::Stdout, &mut out, alloc);
+        self.write_stream(OutputStream::Stdout, &mut out, alloc).expect("writing to a string");
         out
     }
 
     pub fn stderr_string(&self, alloc: Alloc<'a>) -> Scoped<'a, String> {
         let mut out = Scoped::new(String::new(), alloc);
-        self.write_stream(OutputStream::Stderr, &mut out, alloc);
+        self.write_stream(OutputStream::Stderr, &mut out, alloc).expect("writing to a string");
         out
     }
 
@@ -716,6 +719,19 @@ pub enum Value<'a> {
 
 impl<'a> Share for Value<'a> {}
 
+// The truncated float can exceed i64::MAX. Widen before comparing, then
+// inspect the fraction only on a tie, when the integer is exactly representable.
+fn compare_int_float(n: i64, f: f64) -> Option<Ordering> {
+    if f.is_nan() {
+        return None;
+    }
+    match i128::from(n).cmp(&(f as i128)) {
+        Ordering::Equal => (n as f64).partial_cmp(&f),
+        Ordering::Less => Some(Ordering::Less),
+        Ordering::Greater => Some(Ordering::Greater),
+    }
+}
+
 impl<'a> Value<'a> {
     pub fn string(s: &str, alloc: Alloc<'a>) -> Value<'a> {
         Value::String(Rc::from_str_in(s, alloc))
@@ -779,14 +795,21 @@ impl<'a> Value<'a> {
         match self {
             Value::String(s) => Some(s.as_ref()),
             Value::Path { path, .. } => Some(path.as_ref()),
-            _ => None,
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_)
+            | Value::Binary(_) | Value::Output(_) | Value::List(_) | Value::Record(_)
+            | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => None,
         }
     }
 
     pub fn as_int(&self) -> Option<i64> {
         match self {
             Value::Int(n) => Some(*n),
-            _ => None,
+            Value::Nothing | Value::Bool(_) | Value::Float(_) | Value::String(_)
+            | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+            | Value::Range(_) | Value::Binary(_) | Value::Output(_) | Value::List(_)
+            | Value::Record(_) | Value::Table(_) | Value::Closure(_) | Value::CellPath(_)
+            | Value::Error(_) => None,
         }
     }
 
@@ -794,7 +817,10 @@ impl<'a> Value<'a> {
         match self {
             Value::Float(f) => Some(*f),
             Value::Int(n) => Some(*n as f64),
-            _ => None,
+            Value::Nothing | Value::Bool(_) | Value::String(_) | Value::Path { .. }
+            | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_)
+            | Value::Binary(_) | Value::Output(_) | Value::List(_) | Value::Record(_)
+            | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => None,
         }
     }
 
@@ -927,8 +953,8 @@ impl<'a> Value<'a> {
             (Value::Bool(a), Value::Bool(b)) => Some(a.cmp(b)),
             (Value::Int(a), Value::Int(b)) => Some(a.cmp(b)),
             (Value::Float(a), Value::Float(b)) => a.partial_cmp(b),
-            (Value::Int(a), Value::Float(b)) => (*a as f64).partial_cmp(b),
-            (Value::Float(a), Value::Int(b)) => a.partial_cmp(&(*b as f64)),
+            (Value::Int(a), Value::Float(b)) => compare_int_float(*a, *b),
+            (Value::Float(a), Value::Int(b)) => compare_int_float(*b, *a).map(Ordering::reverse),
             (Value::String(a), Value::String(b)) => Some(a.as_ref().cmp(b.as_ref())),
             (Value::Path { path: a, .. }, Value::Path { path: b, .. }) => Some(a.as_ref().cmp(b.as_ref())),
             (Value::Path { path: a, .. }, Value::String(b)) => Some(a.as_ref().cmp(b.as_ref())),
@@ -937,7 +963,11 @@ impl<'a> Value<'a> {
             (Value::Duration(a), Value::Duration(b)) => Some(a.cmp(b)),
             (Value::Date(a), Value::Date(b)) => Some(a.cmp(b)),
             (Value::Binary(a), Value::Binary(b)) => Some(a.as_ref().cmp(b.as_ref())),
-            _ => None,
+            (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_), _) => None,
         }
     }
 
@@ -969,16 +999,7 @@ impl<'a> Value<'a> {
                 Ok(())
             }
             Value::Binary(b) => write!(out, "<binary {} B>", b.len()),
-            Value::Output(o) => {
-                for ch in o.chunks.iter() {
-                    if ch.stream == OutputStream::Stdout {
-                        if let Ok(s) = core::str::from_utf8(ch.bytes.as_ref()) {
-                            out.write_str(s)?;
-                        }
-                    }
-                }
-                Ok(())
-            }
+            Value::Output(o) => o.write_stream(OutputStream::Stdout, out, o.chunks.alloc()),
             Value::List(l) => write!(out, "[list {} items]", l.len()),
             Value::Record(r) => write!(out, "{{record {} fields}}", r.len()),
             Value::Table(t) => write!(out, "[table {}x{}]", t.nrows(), t.ncols()),
@@ -1009,8 +1030,127 @@ impl<'a> Value<'a> {
         s
     }
 
-    /// Convert to `blaze_data::Value` for JSON/TOML serialization and Rust cell marshalling.
+    /// Convert to data, representing a failed conversion like any other shell error.
+    /// Use `try_to_blaze_data` to distinguish failure from an error-valued input.
     pub fn to_blaze_data(&self, alloc: Alloc<'a>) -> blaze_data::Value<Alloc<'a>> {
+        match self.try_to_blaze_data(Span::ZERO, alloc) {
+            Ok(data) => data,
+            Err(error) => Value::error(error, alloc).encode_data(alloc),
+        }
+    }
+
+    pub fn try_to_blaze_data(
+        &self,
+        span: Span,
+        alloc: Alloc<'a>,
+    ) -> Result<blaze_data::Value<Alloc<'a>>, ShellError<'a>> {
+        // A closure serializes as a scalar. Its captured environment stays local.
+        self.check_expansion(span, alloc, None)?;
+        Ok(self.encode_data(alloc))
+    }
+
+    pub(crate) fn check_structure(&self, span: Span, alloc: Alloc<'a>) -> Result<(), ShellError<'a>> {
+        self.check_expansion(span, alloc, Some(PMap::new(alloc)))
+    }
+
+    fn check_expansion(
+        &self,
+        span: Span,
+        alloc: Alloc<'a>,
+        mut captures: Option<PMap<'a, *const ClosureData<'a>, usize>>,
+    ) -> Result<(), ShellError<'a>> {
+        let limits = blaze_json::Limits::SHIPPED;
+        self.measure(limits.most_depth, limits.most_bytes, &mut captures)
+            .map(|_| ())
+            .ok_or_else(|| ShellError::new(ErrorKind::Budget, span, "value nesting or expansion limit exceeded", alloc))
+    }
+
+    // Charge each occurrence before allocating. Persistent sharing can otherwise turn
+    // a few dozen list nodes into billions of output elements. Return unused bytes.
+    fn measure(
+        &self,
+        depth: usize,
+        bytes: usize,
+        captures: &mut Option<PMap<'a, *const ClosureData<'a>, usize>>,
+    ) -> Option<usize> {
+        let slot = core::mem::size_of::<blaze_data::Value<Alloc<'a>>>();
+        let mut left = bytes.checked_sub(slot)?;
+        match self {
+            Value::List(items) => {
+                let child = depth.checked_sub(1)?;
+                for item in items.iter() {
+                    left = item.measure(child, left, captures)?;
+                }
+            }
+            Value::Record(record) => {
+                let child = depth.checked_sub(1)?;
+                if record.keys.len() != record.values.len() {
+                    return None;
+                }
+                for (key, value) in record.iter() {
+                    left = value.measure(child, left.checked_sub(key.len())?, captures)?;
+                }
+            }
+            Value::Table(table) => {
+                let row_depth = depth.checked_sub(1)?;
+                if table.cols.len() != table.ncols() || table.cols.iter().any(|col| col.len() != table.nrows()) {
+                    return None;
+                }
+                left = left.checked_sub(table.nrows().checked_mul(slot)?)?;
+                if !table.is_empty() {
+                    let cell_depth = row_depth.checked_sub(1)?;
+                    for (c, key) in table.columns.iter().enumerate() {
+                        left = left.checked_sub(table.nrows().checked_mul(key.len())?)?;
+                        for r in 0..table.nrows() {
+                            left = table.cell(r, c)?.measure(cell_depth, left, captures)?;
+                        }
+                    }
+                }
+            }
+            Value::Closure(closure) => {
+                if let Some(seen) = captures {
+                    let id = Rc::as_ptr(closure);
+                    // A previous walk with less depth available proves this path too.
+                    if seen.get(&id).is_some_and(|&prior| prior <= depth) {
+                        return Some(left);
+                    }
+                    let child = depth.checked_sub(1)?;
+                    let _ = seen.insert(id, depth);
+                    let mut remaining = Some(left);
+                    closure.captured.for_each(&mut |_, value| {
+                        remaining = remaining.and_then(|n| value.measure(child, n, captures));
+                    });
+                    return remaining;
+                }
+            }
+            Value::String(s) | Value::Path { path: s, .. } => left = left.checked_sub(s.len())?,
+            Value::Binary(data) => left = left.checked_sub(data.len())?,
+            Value::Output(output) => {
+                depth.checked_sub(1)?;
+                for chunk in output.chunks.iter() {
+                    left = left.checked_sub(chunk.bytes.len())?;
+                }
+            }
+            Value::Error(error) => {
+                depth.checked_sub(1)?;
+                left = left.checked_sub(error.message.len())?;
+            }
+            Value::CellPath(path) => {
+                for member in path.iter() {
+                    let len = match member {
+                        PathMember::Field { name, .. } => name.len(),
+                        PathMember::Index { .. } => 20,
+                    };
+                    left = left.checked_sub(2)?.checked_sub(len)?;
+                }
+            }
+            Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::Size(_) | Value::Duration(_) | Value::Date(_) | Value::Range(_) => {}
+        }
+        Some(left)
+    }
+
+    fn encode_data(&self, alloc: Alloc<'a>) -> blaze_data::Value<Alloc<'a>> {
         // The data format owns map keys and payloads in its allocator-parameterized containers.
         use blaze_data::ToValue;
         use blaze_own::{String as DataString, Vec as DataVec};
@@ -1036,7 +1176,7 @@ impl<'a> Value<'a> {
                 map.insert(DataString::from_str_in("duration_ns", alloc), o.duration.0.to_value(alloc));
                 for (key, stream) in [("stdout", OutputStream::Stdout), ("stderr", OutputStream::Stderr)] {
                     let mut text = DataString::new_in(alloc);
-                    o.write_stream(stream, &mut text, alloc);
+                    o.write_stream(stream, &mut text, alloc).expect("writing to a string");
                     map.insert(DataString::from_str_in(key, alloc), blaze_data::Value::Text(text));
                 }
                 blaze_data::Value::Map(map)
@@ -1044,14 +1184,14 @@ impl<'a> Value<'a> {
             Value::List(items) => {
                 let mut out = DataVec::with_capacity_in(items.len(), alloc);
                 for i in 0..items.len() {
-                    out.push(items.get(i).unwrap().to_blaze_data(alloc));
+                    out.push(items.get(i).unwrap().encode_data(alloc));
                 }
                 blaze_data::Value::List(out)
             }
             Value::Record(rec) => {
                 let mut map = blaze_data::Map::new_in(alloc);
                 for (k, v) in rec.iter() {
-                    map.insert(DataString::from_str_in(k, alloc), v.to_blaze_data(alloc));
+                    map.insert(DataString::from_str_in(k, alloc), v.encode_data(alloc));
                 }
                 blaze_data::Value::Map(map)
             }
@@ -1062,7 +1202,7 @@ impl<'a> Value<'a> {
                     for c in 0..t.ncols() {
                         let k = t.columns.get(c).unwrap().as_ref();
                         let v = t.cell(r, c).unwrap();
-                        map.insert(DataString::from_str_in(k, alloc), v.to_blaze_data(alloc));
+                        map.insert(DataString::from_str_in(k, alloc), v.encode_data(alloc));
                     }
                     out.push(blaze_data::Value::Map(map));
                 }
@@ -1078,14 +1218,38 @@ impl<'a> Value<'a> {
     /// Convert a `blaze_data::Value` (from `blaze-json` or `blaze-toml`) into a `blaze-sh` Value,
     /// automatically lifting uniform lists of maps into columnar [`Table`]s!
     pub fn from_blaze_data(v: &blaze_data::Value<Alloc<'a>>, alloc: Alloc<'a>) -> Value<'a> {
-        match v {
+        match Self::try_from_blaze_data(v, Span::ZERO, alloc) {
+            Ok(value) => value,
+            Err(err) => Value::error(err, alloc),
+        }
+    }
+
+    pub(crate) fn try_from_blaze_data(
+        v: &blaze_data::Value<Alloc<'a>>,
+        span: Span,
+        alloc: Alloc<'a>,
+    ) -> Result<Value<'a>, ShellError<'a>> {
+        // Direct callers can supply deeper trees than the structured readers accept.
+        Self::decode_data(v, span, alloc, blaze_json::Limits::SHIPPED.most_depth)
+    }
+
+    fn decode_data(
+        v: &blaze_data::Value<Alloc<'a>>,
+        span: Span,
+        alloc: Alloc<'a>,
+        remaining: usize,
+    ) -> Result<Value<'a>, ShellError<'a>> {
+        if remaining == 0 && matches!(v, blaze_data::Value::List(_) | blaze_data::Value::Map(_)) {
+            return Err(ShellError::new(ErrorKind::Budget, span, "data nesting limit exceeded", alloc));
+        }
+        Ok(match v {
             blaze_data::Value::Null => Value::Nothing,
             blaze_data::Value::Bool(b) => Value::Bool(*b),
             blaze_data::Value::Int(n) => {
                 if let Some(i) = n.as_i64() {
                     Value::Int(i)
                 } else {
-                    Value::Float(n.as_i128() as f64)
+                    return Err(ShellError::new(ErrorKind::Overflow, span, "integer outside i64 range", alloc));
                 }
             }
             blaze_data::Value::Float(f) => Value::Float(*f),
@@ -1093,28 +1257,22 @@ impl<'a> Value<'a> {
             blaze_data::Value::Bytes(b) => Value::binary(b.as_slice(), alloc),
             blaze_data::Value::List(items) => {
                 let mut list = PVec::new(alloc);
-                let mut all_maps = !items.is_empty();
                 for item in items.iter() {
-                    let converted = Value::from_blaze_data(item, alloc);
-                    if !matches!(converted, Value::Record(_)) {
-                        all_maps = false;
-                    }
-                    list.push(converted);
+                    list.push(Self::decode_data(item, span, alloc, remaining - 1)?);
                 }
-                if all_maps && let Some(table) = Table::try_from_list(&list, alloc) {
-                    Value::Table(table)
-                } else {
-                    Value::List(list)
+                match Table::try_from_list(&list, alloc) {
+                    Some(table) => Value::Table(table),
+                    None => Value::List(list),
                 }
             }
             blaze_data::Value::Map(map) => {
                 let mut rec = Record::new(alloc);
                 for (k, val) in map.iter() {
-                    rec.insert_str(k, Value::from_blaze_data(val, alloc));
+                    rec.insert_str(k, Self::decode_data(val, span, alloc, remaining - 1)?);
                 }
                 Value::Record(rec)
             }
-        }
+        })
     }
 }
 
@@ -1125,8 +1283,8 @@ impl PartialEq for Value<'_> {
             (Value::Bool(a), Value::Bool(b)) => a == b,
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Float(a), Value::Float(b)) => a == b,
-            (Value::Int(a), Value::Float(b)) => (*a as f64) == *b,
-            (Value::Float(a), Value::Int(b)) => *a == (*b as f64),
+            (Value::Int(a), Value::Float(b)) => compare_int_float(*a, *b) == Some(Ordering::Equal),
+            (Value::Float(a), Value::Int(b)) => compare_int_float(*b, *a) == Some(Ordering::Equal),
             (Value::String(a), Value::String(b)) => a.as_ref() == b.as_ref(),
             (Value::Path { path: a, .. }, Value::Path { path: b, .. }) => a.as_ref() == b.as_ref(),
             (Value::Path { path: a, .. }, Value::String(b)) => a.as_ref() == b.as_ref(),
@@ -1142,7 +1300,11 @@ impl PartialEq for Value<'_> {
             (Value::Table(a), Value::Table(b)) => a == b,
             (Value::CellPath(a), Value::CellPath(b)) => a.as_ref() == b.as_ref(),
             (Value::Error(a), Value::Error(b)) => a.as_ref() == b.as_ref(),
-            _ => false,
+            (Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+            | Value::String(_) | Value::Path { .. } | Value::Size(_) | Value::Duration(_)
+            | Value::Date(_) | Value::Range(_) | Value::Binary(_) | Value::Output(_)
+            | Value::List(_) | Value::Record(_) | Value::Table(_) | Value::Closure(_)
+            | Value::CellPath(_) | Value::Error(_), _) => false,
         }
     }
 }

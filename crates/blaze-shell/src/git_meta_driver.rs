@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,12 +19,10 @@ use blaze_git_meta::{
     AvatarCacheStatus, AvatarIndexRow, AvatarSource, avatar_cache_key_in, format_avatar_index_in,
     parse_avatar_index_in, parse_dir_commits_in, parse_github_remote, resolve_avatar_source,
 };
-use blaze_own::{Alloc, IntoIn, cap};
+use blaze_own::{Alloc, LinearGuard, cap};
 use blaze_sh::Scoped;
 
 static REVISION: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_LOG_WORKERS: AtomicUsize = AtomicUsize::new(0);
-static ACTIVE_AVATAR_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 const MAX_CONCURRENT_LOG_WORKERS: usize = 2;
 const MAX_CONCURRENT_AVATAR_WORKERS: usize = 4;
@@ -91,10 +89,10 @@ fn now_unix_secs() -> i64 {
 
 /// Local persistent disk cache directory for GitHub avatars (`~/Library/Caches/blaze-shell/avatars`).
 pub fn avatar_cache_dir() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return Some(PathBuf::from(xdg).join("blaze-shell").join("avatars"));
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        if !xdg.trim().is_empty() {
+            return Some(PathBuf::from(xdg).join("blaze-shell").join("avatars"));
+        }
     }
     let home = std::env::var("HOME").ok()?;
     #[cfg(target_os = "macos")]
@@ -110,19 +108,21 @@ pub fn avatar_cache_dir() -> Option<PathBuf> {
 fn ensure_avatar_index() -> &'static Mutex<HashMap<String, AvatarIndexEntry>> {
     AVATAR_INDEX.get_or_init(|| {
         let mut map = HashMap::new();
-        if let Some(dir) = avatar_cache_dir()
-            && let Ok(raw) = fs::read_to_string(dir.join("index.tsv"))
-        {
-            let alloc = Alloc::global();
-            for row in parse_avatar_index_in(&raw, alloc) {
-                map.insert(
-                    row.email_key.as_str().to_owned(),
-                    AvatarIndexEntry {
-                        fetched_secs: row.fetched_secs,
-                        github_login: row.github_login.as_str().to_owned(),
-                        status: row.status,
-                    },
-                );
+        if let Some(dir) = avatar_cache_dir() {
+            if let Ok(raw) = fs::read_to_string(dir.join("index.tsv")) {
+                let alloc = Alloc::global();
+                let rows = with alloc = alloc { parse_avatar_index_in(&raw) };
+                let rows = LinearGuard::new(rows, |v| v.drop_with_alloc_elems(alloc));
+                for row in rows.as_slice() {
+                    map.insert(
+                        row.email_key.as_str().to_owned(),
+                        AvatarIndexEntry {
+                            fetched_secs: row.fetched_secs,
+                            github_login: row.github_login.as_str().to_owned(),
+                            status: row.status,
+                        },
+                    );
+                }
             }
         }
         Mutex::new(map)
@@ -136,18 +136,19 @@ fn persist_avatar_index(index: &HashMap<String, AvatarIndexEntry>) {
     let _ = fs::create_dir_all(&dir);
     let alloc = Alloc::global();
     let encoded = with alloc = alloc {
-        // The git-meta wire rows own allocator-bound strings and have ordinary drop.
-        let mut rows = Scoped::new(cap::Vec::with_capacity(index.len()), alloc);
+        let mut rows = LinearGuard::new(cap::Vec::<AvatarIndexRow>::with_capacity(index.len()), |v| {
+            v.drop_with_alloc_elems(alloc)
+        });
         for (k, v) in index {
             rows.push(AvatarIndexRow {
-                email_key: k.as_str().into_in(alloc),
+                email_key: cap::String::from_str(k.as_str()),
                 fetched_secs: v.fetched_secs,
-                github_login: v.github_login.as_str().into_in(alloc),
+                github_login: cap::String::from_str(v.github_login.as_str()),
                 status: v.status,
             });
         }
         rows.as_mut_slice().sort_unstable_by(|a, b| a.email_key.as_str().cmp(b.email_key.as_str()));
-        format_avatar_index_in(rows.as_slice(), alloc)
+        Scoped::new(format_avatar_index_in(rows.as_slice()), alloc)
     };
     let tmp = dir.join("index.tsv.tmp");
     if fs::write(&tmp, encoded.as_str()).is_ok() {
@@ -159,10 +160,10 @@ fn persist_avatar_index(index: &HashMap<String, AvatarIndexEntry>) {
 /// populated by `git config --get remote.origin.url`).
 pub fn github_repo_for_dir(dir: &Path) -> Option<(String, String)> {
     let cache = REMOTE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(dir)
-    {
-        return hit.clone();
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(dir) {
+            return hit.clone();
+        }
     }
     let out = Command::new("git")
         .arg("-C")
@@ -176,8 +177,9 @@ pub fn github_repo_for_dir(dir: &Path) -> Option<(String, String)> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
     let parsed = out.and_then(|url| {
         let alloc = Alloc::global();
-        parse_github_remote(&url, alloc)
-            .map(|r| (r.owner.as_str().to_owned(), r.repo.as_str().to_owned()))
+        let repo = with alloc = alloc { parse_github_remote(&url)? };
+        let repo = Scoped::new(repo, alloc);
+        Some((repo.owner.as_str().to_owned(), repo.repo.as_str().to_owned()))
     });
     if let Ok(mut guard) = cache.lock() {
         if guard.len() > 128 {
@@ -195,49 +197,32 @@ pub fn request_dir_commits(dir_path: &Path) -> Option<Arc<DirCommitSnapshot>> {
         return None;
     }
     let cache = DIR_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(dir_path)
-        && hit.updated_at.elapsed() < DIR_COMMIT_TTL
-    {
-        return hit.snapshot.clone();
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(dir_path).filter(|hit| hit.updated_at.elapsed() < DIR_COMMIT_TTL) {
+            return hit.snapshot.clone();
+        }
     }
 
     let inflight = DIR_IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
     let should_spawn = inflight
         .lock()
-        .map(|mut set| {
-            if set.contains(dir_path) {
-                false
-            } else if ACTIVE_LOG_WORKERS.load(Ordering::Relaxed) >= MAX_CONCURRENT_LOG_WORKERS {
-                false
-            } else {
-                set.insert(dir_path.to_path_buf());
-                true
-            }
-        })
+        .map(|mut set| set.len() < MAX_CONCURRENT_LOG_WORKERS && set.insert(dir_path.to_path_buf()))
         .unwrap_or(false);
 
     if should_spawn {
-        ACTIVE_LOG_WORKERS.fetch_add(1, Ordering::Relaxed);
         let root = dir_path.to_path_buf();
         let spawn_res = std::thread::Builder::new()
             .name("blaze-git-meta".to_owned())
             .spawn(move || {
                 run_dir_commit_scan(&root);
-                if let Some(f) = DIR_IN_FLIGHT.get()
-                    && let Ok(mut s) = f.lock()
-                {
+                if let Ok(mut s) = inflight.lock() {
                     s.remove(&root);
                 }
-                ACTIVE_LOG_WORKERS.fetch_sub(1, Ordering::Relaxed);
             });
         if spawn_res.is_err() {
-            if let Some(f) = DIR_IN_FLIGHT.get()
-                && let Ok(mut s) = f.lock()
-            {
+            if let Ok(mut s) = inflight.lock() {
                 s.remove(dir_path);
             }
-            ACTIVE_LOG_WORKERS.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -293,13 +278,14 @@ fn run_dir_commit_scan(dir: &Path) {
 
     let raw = String::from_utf8_lossy(&log_out.stdout);
     let alloc = Alloc::global();
-    let parsed = parse_dir_commits_in(&raw, &rel_dir, 256, alloc);
+    let parsed = with alloc = alloc { parse_dir_commits_in(&raw, &rel_dir, 256) };
+    let parsed = LinearGuard::new(parsed, |v| v.drop_with_alloc_elems(alloc));
 
     let mut entries = HashMap::with_capacity(parsed.len());
     let mut unique_authors: Vec<(String, String)> = Vec::new();
     let mut seen_emails: HashSet<String> = HashSet::new();
 
-    for c in parsed {
+    for c in parsed.as_slice() {
         let email = c.author_email.as_str().to_owned();
         let full_sha = c.full_sha.as_str().to_owned();
         if !email.is_empty() && unique_authors.len() < 12 && seen_emails.insert(email.clone()) {
@@ -366,7 +352,8 @@ pub fn request_avatar(
         return CachedAvatar { image_path: None, github_login: None };
     };
     let alloc = Alloc::global();
-    let key = avatar_cache_key_in(trimmed, alloc).as_str().to_owned();
+    let key = with alloc = alloc { Scoped::new(avatar_cache_key_in(trimmed), alloc) };
+    let key = key.as_str().to_owned();
     let img_path = dir.join(format!("{key}.img"));
     let now = now_unix_secs();
 
@@ -375,25 +362,25 @@ pub fn request_avatar(
     let mut cached_login: Option<String> = None;
     let mut ready_path: Option<String> = None;
 
-    if let Ok(guard) = index.lock()
-        && let Some(ent) = guard.get(&key)
-    {
-        let age = now.saturating_sub(ent.fetched_secs);
-        if !ent.github_login.is_empty() {
-            cached_login = Some(ent.github_login.clone());
-        }
-        match ent.status {
-            AvatarCacheStatus::Ok => {
-                if img_path.is_file() {
-                    ready_path = Some(img_path.to_string_lossy().into_owned());
-                    if age < AVATAR_OK_TTL_SECS {
-                        needs_fetch = false;
+    if let Ok(guard) = index.lock() {
+        if let Some(ent) = guard.get(&key) {
+            let age = now.saturating_sub(ent.fetched_secs);
+            if !ent.github_login.is_empty() {
+                cached_login = Some(ent.github_login.clone());
+            }
+            match ent.status {
+                AvatarCacheStatus::Ok => {
+                    if img_path.is_file() {
+                        ready_path = Some(img_path.to_string_lossy().into_owned());
+                        if age < AVATAR_OK_TTL_SECS {
+                            needs_fetch = false;
+                        }
                     }
                 }
-            }
-            AvatarCacheStatus::Miss => {
-                if age < AVATAR_MISS_TTL_SECS {
-                    needs_fetch = false;
+                AvatarCacheStatus::Miss => {
+                    if age < AVATAR_MISS_TTL_SECS {
+                        needs_fetch = false;
+                    }
                 }
             }
         }
@@ -403,22 +390,10 @@ pub fn request_avatar(
         let inflight = AVATAR_IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()));
         let should_spawn = inflight
             .lock()
-            .map(|mut set| {
-                if set.contains(&key) {
-                    false
-                } else if ACTIVE_AVATAR_WORKERS.load(Ordering::Relaxed)
-                    >= MAX_CONCURRENT_AVATAR_WORKERS
-                {
-                    false
-                } else {
-                    set.insert(key.clone());
-                    true
-                }
-            })
+            .map(|mut set| set.len() < MAX_CONCURRENT_AVATAR_WORKERS && set.insert(key.clone()))
             .unwrap_or(false);
 
         if should_spawn {
-            ACTIVE_AVATAR_WORKERS.fetch_add(1, Ordering::Relaxed);
             let email_owned = trimmed.to_owned();
             let key_owned = key.clone();
             let sha_owned = sample_sha.map(str::to_owned);
@@ -433,20 +408,14 @@ pub fn request_avatar(
                         repo_owned.as_ref(),
                         &dir,
                     );
-                    if let Some(f) = AVATAR_IN_FLIGHT.get()
-                        && let Ok(mut s) = f.lock()
-                    {
+                    if let Ok(mut s) = inflight.lock() {
                         s.remove(&key_owned);
                     }
-                    ACTIVE_AVATAR_WORKERS.fetch_sub(1, Ordering::Relaxed);
                 });
             if spawn_res.is_err() {
-                if let Some(f) = AVATAR_IN_FLIGHT.get()
-                    && let Ok(mut s) = f.lock()
-                {
+                if let Ok(mut s) = inflight.lock() {
                     s.remove(&key);
                 }
-                ACTIVE_AVATAR_WORKERS.fetch_sub(1, Ordering::Relaxed);
             }
         }
     }
@@ -465,8 +434,9 @@ fn fetch_avatar_bg(
     cache_dir: &Path,
 ) {
     let alloc = Alloc::global();
+    let source = with alloc = alloc { Scoped::new(resolve_avatar_source(email), alloc) };
     let (mut login, mut avatar_url): (String, Option<String>) =
-        match resolve_avatar_source(email, alloc) {
+        match &*source {
             AvatarSource::GitHubUserId { id, login } => (
                 login.as_str().to_owned(),
                 Some(format!("https://avatars.githubusercontent.com/u/{id}?s=64&v=4")),
@@ -481,9 +451,8 @@ fn fetch_avatar_bg(
 
     // For regular non-noreply emails inside a GitHub repo, resolve via `gh api` (works on private
     // repos too!) with a fallback to the public GitHub commits API.
-    if avatar_url.is_none()
-        && let (Some((owner, repo)), Some(sha)) = (github_repo, sample_sha)
-        && sha.len() >= 7
+    if let (None, Some((owner, repo)), Some(sha)) =
+        (&avatar_url, github_repo, sample_sha.filter(|sha| sha.len() >= 7))
     {
         if let Some((l, u)) = lookup_github_commit_author(owner, repo, sha) {
             login = l;
@@ -558,14 +527,14 @@ fn lookup_github_commit_author(owner: &str, repo: &str, sha: &str) -> Option<(St
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        && out.status.success()
     {
-        let line = String::from_utf8_lossy(&out.stdout);
-        let trimmed = line.trim();
-        if let Some((login, url)) = trimmed.split_once('\t')
-            && url.starts_with("https://")
-        {
-            return Some((login.trim().to_owned(), url.trim().to_owned()));
+        if out.status.success() {
+            let line = String::from_utf8_lossy(&out.stdout);
+            if let Some((login, url)) = line.trim_end().split_once('\t') {
+                if url.starts_with("https://") {
+                    return Some((login.trim().to_owned(), url.trim().to_owned()));
+                }
+            }
         }
     }
     // 2. Public GitHub REST API fallback (for public repos when `gh` isn't signed in).

@@ -519,21 +519,31 @@ impl<'a> Iterator for TokenIter<'a> {
 
         if ch.is_ascii_digit() {
             self.pos = start + 1;
+            let decimal = ch != b'0' || !matches!(b.get(self.pos), Some(b'x' | b'b' | b'o'));
             while self.pos < b.len()
-                && (b[self.pos].is_ascii_alphanumeric() || b[self.pos] == b'_')
+                && (b[self.pos].is_ascii_digit() || b[self.pos] == b'_')
             {
                 self.pos += 1;
             }
-            if self.pos + 1 < b.len()
+            if decimal && self.pos < b.len()
                 && b[self.pos] == b'.'
-                && b[self.pos + 1].is_ascii_digit()
+                && !b.get(self.pos + 1).is_some_and(|&next| {
+                    next == b'.' || is_ident_start(next) || !next.is_ascii()
+                })
             {
                 self.pos += 1;
-                while self.pos < b.len()
-                    && (b[self.pos].is_ascii_alphanumeric() || b[self.pos] == b'_')
-                {
+                while self.pos < b.len() && (b[self.pos].is_ascii_digit() || b[self.pos] == b'_') {
                     self.pos += 1;
                 }
+            }
+            if decimal && matches!(b.get(self.pos), Some(b'e' | b'E')) {
+                self.pos += 1;
+                if matches!(b.get(self.pos), Some(b'+' | b'-')) {
+                    self.pos += 1;
+                }
+            }
+            while self.pos < b.len() && is_ident_continue(b[self.pos]) {
+                self.pos += 1;
             }
             return Some(Tok {
                 kind: TokKind::Literal,
@@ -559,8 +569,9 @@ impl<'a> Iterator for TokenIter<'a> {
             });
         }
 
-        let two = if start + 1 < b.len() { &self.src[start..start + 2] } else { "" };
-        let three = if start + 2 < b.len() { &self.src[start..start + 3] } else { "" };
+        // ASCII operators can abut a multibyte scalar at either lookahead boundary.
+        let two = self.src.get(start..start + 2).unwrap_or("");
+        let three = self.src.get(start..start + 3).unwrap_or("");
         let len = if matches!(three, "<<=" | ">>=" | "..=") {
             3
         } else if matches!(
@@ -650,14 +661,15 @@ pub fn split_snippet_units(raw: &str) -> CompactVec<CompactString> using alloc: 
 
     let mut depth = 0usize;
     let mut unit_start_byte = 0usize;
-    let mut unit_start_tok = 0usize;
+    // Scan attributes and qualifiers once per unit, even for long chains of blocks.
+    let mut item_head = unit_item_head(toks.as_slice(), 0);
 
     for (idx, tok) in toks.iter().enumerate() {
         match tok.kind {
             TokKind::OpenDelim => depth += 1,
             TokKind::CloseDelim => {
                 depth = depth.saturating_sub(1);
-                if depth == 0 && tok.text == "}" && unit_starts_with_item(&toks.as_slice()[unit_start_tok..=idx]) {
+                if depth == 0 && tok.text == "}" && item_head.is_some_and(|head| head <= idx) {
                     let next_is_semi = toks.get(idx + 1).is_some_and(|t| t.text == ";");
                     if !next_is_semi {
                         let end_byte = tok.start + tok.text.len();
@@ -666,7 +678,7 @@ pub fn split_snippet_units(raw: &str) -> CompactVec<CompactString> using alloc: 
                             out.push(CompactString::from_str(piece));
                         }
                         unit_start_byte = end_byte;
-                        unit_start_tok = idx + 1;
+                        item_head = unit_item_head(toks.as_slice(), idx + 1);
                     }
                 }
             }
@@ -677,7 +689,7 @@ pub fn split_snippet_units(raw: &str) -> CompactVec<CompactString> using alloc: 
                     out.push(CompactString::from_str(piece));
                 }
                 unit_start_byte = end_byte;
-                unit_start_tok = idx + 1;
+                item_head = unit_item_head(toks.as_slice(), idx + 1);
             }
             TokKind::Ident | TokKind::Literal | TokKind::Punct => {}
         }
@@ -699,19 +711,18 @@ pub fn split_snippet_units(raw: &str) -> CompactVec<CompactString> using alloc: 
     out
 }
 
-fn unit_starts_with_item(unit_toks: &[Tok<'_>]) -> bool {
+fn unit_item_head(toks: &[Tok<'_>], offset: usize) -> Option<usize> {
+    let unit_toks = &toks[offset..];
     let start = skip_leading_attrs(unit_toks);
-    if start >= unit_toks.len() {
-        return false;
-    }
     let idx = skip_item_qualifiers(unit_toks, start);
-    if idx >= unit_toks.len() || unit_toks[idx].kind != TokKind::Ident {
-        return false;
+    let head = unit_toks.get(idx)?;
+    if head.kind != TokKind::Ident {
+        return None;
     }
     matches!(
-        unit_toks[idx].text,
+        head.text,
         "fn" | "struct" | "enum" | "trait" | "impl" | "mod" | "macro_rules"
-    )
+    ).then_some(offset + idx)
 }
 
 /// Classify a raw REPL snippet into a meta-command, top-level item, persistent `let` binding,
@@ -1073,18 +1084,6 @@ fn infer_rhs_type_hint_str<'a>(toks: &[Tok<'a>], known_type_names: &[&str]) -> &
             if t.text.starts_with('\'') {
                 return "char";
             }
-            if t.text.contains('.') {
-                return "f64";
-            }
-            for suf in [
-                "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128",
-                "isize", "f32", "f64",
-            ] {
-                if t.text.ends_with(suf) {
-                    return suf;
-                }
-            }
-            return "i64";
         }
     }
 
@@ -1102,42 +1101,54 @@ fn infer_rhs_type_hint_str<'a>(toks: &[Tok<'a>], known_type_names: &[&str]) -> &
     // Pure numeric arithmetic expression (e.g., `40 + 2`, `-10 * 3`, `1.5 + 2.0`).
     let mut saw_num = false;
     let mut saw_float = false;
+    let mut depth = 0usize;
+    let mut shift_depth = None;
     let mut explicit_suf: Option<&'a str> = None;
     let mut all_arith = true;
     for tok in toks {
         match tok.kind {
             TokKind::Literal => {
-                if tok.text.starts_with('"')
-                    || tok.text.starts_with('\'')
-                    || tok.text.starts_with("r\"")
-                    || tok.text.starts_with("r#")
-                    || tok.text.starts_with("b\"")
-                    || tok.text.starts_with("b'")
-                {
+                if !tok.text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
                     all_arith = false;
                     break;
                 }
                 saw_num = true;
-                if tok.text.contains('.') {
+                let hex = tok.text.starts_with("0x");
+                if shift_depth.is_none() && !hex && tok.text.contains(['.', 'e', 'E']) {
                     saw_float = true;
                 }
                 for suf in [
                     "u8", "u16", "u32", "u64", "u128", "usize", "i8", "i16", "i32", "i64", "i128",
                     "isize", "f32", "f64",
                 ] {
-                    if tok.text.ends_with(suf) {
-                        explicit_suf = Some(suf);
+                    // Hex digits can end in f32 or f64. A shift count can also
+                    // carry its own suffix independent of the left operand.
+                    if tok.text.ends_with(suf) && !(hex && suf.starts_with('f')) {
+                        if shift_depth.is_none() {
+                            explicit_suf = Some(suf);
+                        }
                         break;
                     }
                 }
             }
-            TokKind::OpenDelim if tok.text == "(" => {}
-            TokKind::CloseDelim if tok.text == ")" => {}
-            TokKind::Punct
-                if matches!(
-                    tok.text,
-                    "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^" | "<<" | ">>"
-                ) => {}
+            TokKind::OpenDelim if tok.text == "(" => depth += 1,
+            TokKind::CloseDelim if tok.text == ")" => {
+                if shift_depth == Some(depth) {
+                    shift_depth = None;
+                }
+                depth = depth.saturating_sub(1);
+            }
+            TokKind::Punct if matches!(tok.text, "<<" | ">>") => {
+                if shift_depth.is_none() {
+                    shift_depth = Some(depth);
+                }
+            }
+            TokKind::Punct if matches!(tok.text, "&" | "|" | "^") => {
+                if shift_depth == Some(depth) {
+                    shift_depth = None;
+                }
+            }
+            TokKind::Punct if matches!(tok.text, "+" | "-" | "*" | "/" | "%") => {}
             TokKind::Ident | TokKind::OpenDelim | TokKind::CloseDelim | TokKind::Punct => {
                 all_arith = false;
                 break;

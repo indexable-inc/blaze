@@ -437,7 +437,7 @@ fn extract_cmd_base(raw: &str) -> &str {
     let no_caret = unquoted.strip_prefix('^').unwrap_or(unquoted);
     let base = match no_caret.rfind('/') {
         Some(idx) if idx + 1 < no_caret.len() => &no_caret[idx + 1..],
-        _ => no_caret,
+        Some(_) | None => no_caret,
     };
     base.strip_prefix('^').unwrap_or(base)
 }

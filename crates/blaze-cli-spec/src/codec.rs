@@ -10,7 +10,7 @@ use crate::{CliSpec, FlagSpec, SpecSource, SubcommandSpec};
 // Four fixed bytes plus at most 39 and 20 decimal digits.
 fn cache_header(bin_mtime: u128, bin_len: u64) -> FixedString<63> {
     let mut header = FixedString::new();
-    write!(header, "v1\t{bin_mtime}\t{bin_len}").expect("bounded cache header");
+    write!(header, "v2\t{bin_mtime}\t{bin_len}").expect("bounded cache header");
     header
 }
 
@@ -49,6 +49,7 @@ pub fn encode_cache_in<'a>(
             push_sanitized(&mut out, s.description.as_str());
             out.push('\n');
         }
+        out.push_str("E\n");
     }
     out
 }
@@ -61,7 +62,8 @@ pub fn decode_cache_in<'a>(
     bin_len: u64,
     alloc: Alloc<'a>,
 ) -> Option<CliSpec<'a>> {
-    let mut lines = raw.lines();
+    // A cut between complete rows must also invalidate the cache.
+    let mut lines = raw.strip_suffix("\nE\n")?.split('\n');
     let header = lines.next()?;
     if header != cache_header(bin_mtime, bin_len).as_str() {
         return None;
@@ -69,13 +71,20 @@ pub fn decode_cache_in<'a>(
     let mut spec = CliSpec::empty_in(cmd, SpecSource::Help, alloc);
     with alloc = alloc {
         for line in lines {
-            let mut parts = line.splitn(5, '\t');
+            // The encoder replaces carriage returns in every field.
+            if line.contains('\r') {
+                return None;
+            }
+            let mut parts = line.split('\t');
             match parts.next() {
                 Some("F") => {
-                    let long = parts.next().unwrap_or("");
-                    let short = parts.next().unwrap_or("");
-                    let hint = parts.next().unwrap_or("");
-                    let desc = parts.next().unwrap_or("");
+                    let long = parts.next()?;
+                    let short = parts.next()?;
+                    let hint = parts.next()?;
+                    let desc = parts.next()?;
+                    if parts.next().is_some() || (long.is_empty() && short.is_empty()) {
+                        return None;
+                    }
                     spec.flags.push(FlagSpec {
                         long: (!long.is_empty()).then(|| String::from_str(long)),
                         short: (!short.is_empty()).then(|| String::from_str(short)),
@@ -84,16 +93,17 @@ pub fn decode_cache_in<'a>(
                     });
                 }
                 Some("S") => {
-                    let name = parts.next().unwrap_or("");
-                    let desc = parts.next().unwrap_or("");
-                    if !name.is_empty() {
-                        spec.subcommands.push(SubcommandSpec {
-                            name: String::from_str(name),
-                            description: String::from_str(desc),
-                        });
+                    let name = parts.next()?;
+                    let desc = parts.next()?;
+                    if parts.next().is_some() || name.is_empty() {
+                        return None;
                     }
+                    spec.subcommands.push(SubcommandSpec {
+                        name: String::from_str(name),
+                        description: String::from_str(desc),
+                    });
                 }
-                Some(_) | None => {}
+                Some(_) | None => return None,
             }
         }
     }
@@ -127,17 +137,40 @@ mod tests {
     }
 
     #[test]
+    fn cache_requires_complete_rows_and_end_record() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let raw = "v2\t0\t0\nF\t--first\t\t\t\nS\tshow\tShow it\nE\n";
+        assert!(decode_cache_in("tool", raw, 0, 0, alloc).is_some());
+        for cut in 0..raw.len() {
+            assert!(decode_cache_in("tool", &raw[..cut], 0, 0, alloc).is_none());
+        }
+        for invalid in [
+            "v1\t0\t0\n",
+            "v2\t0\t0\nF\t--first\t\t\nE\n",
+            "v2\t0\t0\nF\t--first\t\t\t\textra\nE\n",
+            "v2\t0\t0\nS\tshow\nE\n",
+            "v2\t0\t0\nS\tshow\t\textra\nE\n",
+            "v2\t0\t0\nS\tshow\tShow it\r\nE\n",
+            "v2\t0\t0\nF\t\t\t\tmissing name\nE\n",
+            "v2\t0\t0\nS\t\tmissing name\nE\n",
+            "v2\t0\t0\nX\tshow\t\nE\n",
+        ] {
+            assert!(decode_cache_in("tool", invalid, 0, 0, alloc).is_none());
+        }
+    }
+
+    #[test]
     fn merge_keeps_first_match_after_learning_a_short_name() {
         let alloc = blaze_own::testing::heap().alloc();
         let mut base = decode_cache_in(
             "tool",
-            "v1\t0\t0\nF\t--first\t\t\t\nF\t--second\t-x\t\tsecond\nS\tshow\t",
+            "v2\t0\t0\nF\t--first\t\t\t\nF\t--second\t-x\t\tsecond\nS\tshow\t\nE\n",
             0, 0, alloc,
         ).expect("base");
         {
             let incoming = decode_cache_in(
                 "tool",
-                "v1\t0\t0\nF\t--first\t-x\t\t\nF\t\t-x\t<arg>\tfirst\nS\tshow\tShow it",
+                "v2\t0\t0\nF\t--first\t-x\t\t\nF\t\t-x\t<arg>\tfirst\nS\tshow\tShow it\nE\n",
                 0, 0, alloc,
             ).expect("incoming");
             base.merge_from(&incoming, alloc);

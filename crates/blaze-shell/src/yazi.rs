@@ -221,9 +221,7 @@ impl YaziState {
                     self.refresh_preview();
                 }
                 _ => {
-                    if let Some(c) = ch
-                        && !c.is_control()
-                    {
+                    if let Some(c) = ch.filter(|c| !c.is_control()) {
                         self.filter.push(c);
                         self.selected = 0;
                         self.refresh_preview();
@@ -308,9 +306,7 @@ impl YaziState {
                 YaziAction::Continue
             }
             Some('l') => {
-                if let Some(entry) = self.current_entry().cloned()
-                    && entry.is_dir
-                {
+                if let Some(entry) = self.current_entry().filter(|entry| entry.is_dir).cloned() {
                     self.cwd = entry.path;
                     self.filter.clear();
                     self.reload(None);
@@ -348,7 +344,7 @@ impl YaziState {
                     YaziAction::Continue
                 }
             }
-            _ => YaziAction::Continue,
+            Some(_) | None => YaziAction::Continue,
         }
     }
 
@@ -384,9 +380,7 @@ pub fn load_hover_preview(
     icon: Option<&'static str>,
     max_lines: usize,
 ) -> HoverKind {
-    if let Ok(meta) = fs::metadata(path)
-        && meta.is_dir()
-    {
+    if path.is_dir() {
         let (all_entries, hidden_count, markers) = read_dir_entries_detailed(path, false);
         let total_items = all_entries.len();
         let summary = format_dir_summary(name, &all_entries, markers);
@@ -444,12 +438,15 @@ pub fn load_change_preview(
         line_no: None,
         spans: vec![PreviewSpan { text, color, bold: false, italic: false }],
     };
+    if path.is_dir() {
+        return load_hover_preview(path, name, icon, max_lines);
+    }
     let Some(mut git_diff) = crate::prompt::git_file_diff_command(path) else {
         return load_hover_preview(path, name, icon, max_lines);
     };
     let diff = match git_diff.output() {
-        // A failing status is git saying there is nothing to diff against (no repository, no
-        // `HEAD` yet); its output is then empty and the entry previews as content below.
+        // Git can emit a partial patch before failing. Only display a complete diff.
+        Ok(out) if !out.status.success() => return load_hover_preview(path, name, icon, max_lines),
         Ok(out) => String::from_utf8_lossy(&out.stdout).into_owned(),
         Err(e) => {
             return HoverKind::FilePreview {
@@ -467,7 +464,7 @@ pub fn load_change_preview(
         return load_hover_preview(path, name, icon, max_lines);
     };
     let (mut added, mut deleted, mut total) = (0u32, 0u32, 0usize);
-    let mut lines = Vec::with_capacity(max_lines);
+    let mut lines = Vec::new();
     for text in diff[header_end + 1..].lines() {
         let color = match text.as_bytes().first() {
             Some(b'+') => {
@@ -479,7 +476,7 @@ pub fn load_change_preview(
                 theme::DANGER
             }
             Some(b'@') => theme::INK_4,
-            _ => theme::INK_2,
+            Some(_) | None => theme::INK_2,
         };
         total += 1;
         if lines.len() < max_lines {
@@ -721,7 +718,11 @@ pub fn load_file_preview_lines(path: &Path, max_lines: usize) -> (String, Vec<Pr
             }
         }
         YaziPreview::Error(e) => ("error".to_owned(), vec![plain(e, theme::DANGER, false)], false),
-        _ => (format_size_bytes(size as i64), vec![plain("(empty)".to_owned(), theme::INK_4, true)], false),
+        YaziPreview::Empty | YaziPreview::Directory { .. } => (
+            format_size_bytes(size as i64),
+            vec![plain("(empty)".to_owned(), theme::INK_4, true)],
+            false,
+        ),
     }
 }
 
@@ -823,7 +824,6 @@ pub(crate) fn token_color(kind: TokenKind) -> ([f32; 4], bool, bool) {
 
 /// Lay out the native 3-column Miller file browser (`y`) directly in Metal, rendering
 /// `blaze-preview`'s structured tables, rendered Markdown, and syntax-highlighted code!
-#[allow(clippy::too_many_arguments)]
 pub fn layout_yazi_view(
     yazi: &mut YaziState,
     store: &BlockStore,
@@ -838,7 +838,6 @@ pub fn layout_yazi_view(
 }
 
 /// Lay out `y` as a tiled pane (omits global window titlebar).
-#[allow(clippy::too_many_arguments)]
 pub fn layout_yazi_pane(
     yazi: &mut YaziState,
     store: &BlockStore,
@@ -851,7 +850,6 @@ pub fn layout_yazi_pane(
     layout_yazi_inner(yazi, store, prompt, viewport_w, viewport_h, m, zoom_pct, false, false)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn layout_yazi_inner(
     yazi: &mut YaziState,
     store: &BlockStore,
@@ -1059,7 +1057,7 @@ fn layout_yazi_inner(
             format!(" · {s}")
         }
         YaziPreview::Directory { meta, .. } => format!(" · {meta}"),
-        _ => String::new(),
+        YaziPreview::Empty | YaziPreview::Error(_) => String::new(),
     };
     let pos_lbl = if vis.is_empty() {
         format!("y · 0/0{kind_badge}")
@@ -1079,7 +1077,6 @@ fn layout_yazi_inner(
     scene
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_mini_scrollbar(
     scene: &mut Scene,
     x0: f32,
@@ -1104,7 +1101,6 @@ fn draw_mini_scrollbar(
     scene.over_round_rect(x0, ty0, x0 + w, ty0 + thumb_h, 1.75, theme::INK_4, clip);
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_rich_preview(
     scene: &mut Scene,
     doc: &PreviewDoc,
@@ -1120,7 +1116,6 @@ pub(crate) fn render_rich_preview(
     render_rich_preview_scrolled(scene, doc, base_dir, source_file, x0, y0, w, max_y, m, clip, 0).0
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_rich_preview_scrolled(
     scene: &mut Scene,
     doc: &PreviewDoc,
@@ -1135,10 +1130,7 @@ fn render_rich_preview_scrolled(
     scroll: usize,
 ) -> (f32, usize) {
     // Direct GPU image/animation/SVG preview when opening or selecting an image file directly!
-    if let Some(sf) = source_file
-        && sf.is_file()
-        && is_supported_image_file(sf)
-    {
+    if let Some(sf) = source_file.filter(|sf| sf.is_file() && is_supported_image_file(sf)) {
         let mut y = y0;
         let file_name = sf.file_name().and_then(|s| s.to_str()).unwrap_or("image");
         y = render_md_image(
@@ -1156,9 +1148,7 @@ fn render_rich_preview_scrolled(
             m,
             clip,
         );
-        if let PreviewBody::Summary { pairs } = &doc.body
-            && y + m.ch < max_y
-        {
+        if let (PreviewBody::Summary { pairs }, true) = (&doc.body, y + m.ch < max_y) {
             let mut info = String::new();
             for (i, (k, v)) in pairs.iter().enumerate() {
                 if i > 0 {
@@ -1257,7 +1247,6 @@ fn table_column_color(column: usize) -> [f32; 4] {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_preview_table(
     scene: &mut Scene,
     tbl: &PreviewTable,
@@ -1333,7 +1322,6 @@ fn render_preview_table(
     (y, max_s)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_preview_kv(
     scene: &mut Scene,
     kv: &PreviewKv,
@@ -1363,9 +1351,7 @@ fn render_preview_kv(
         y += m.ch + 4.0;
     }
     let mut max_s = 0usize;
-    if let Some(tbl) = &kv.table
-        && y + m.ch * 3.0 < max_y
-    {
+    if let Some(tbl) = kv.table.as_ref().filter(|_| y + m.ch * 3.0 < max_y) {
         y += 10.0;
         let (end_y, ms) = render_preview_table(scene, tbl, x0, y, w, max_y, m, clip, scroll);
         y = end_y;
@@ -1420,7 +1406,6 @@ fn alert_bg(kind: MdAlertKind) -> [f32; 4] {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_preview_markdown(
     scene: &mut Scene,
     blocks: &[MdBlock],
@@ -1741,7 +1726,6 @@ fn render_preview_markdown(
     y
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_md_image(
     scene: &mut Scene,
     src: &str,
@@ -1782,7 +1766,7 @@ fn render_md_image(
             (None, Some(h), Some((pw, ph))) if ph > 0 => (h as f32 * (pw as f32 / ph as f32), h as f32),
             (_, _, Some((pw, ph))) => (pw as f32, ph as f32),
             (Some(w), None, None) => (w as f32, (w as f32) * 0.5),
-            _ => (320.0, 160.0),
+            (None, _, None) => (320.0, 160.0),
         };
         let mut dw = nat_w.min(max_w);
         let mut dh = if nat_w > 0.0 { nat_h * (dw / nat_w) } else { 160.0 };
@@ -1838,7 +1822,6 @@ fn render_md_image(
     y + badge_h + 8.0
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_md_table(
     scene: &mut Scene,
     tbl: &MdTable,
@@ -1982,7 +1965,7 @@ fn span_face_bold(style: MdStyle, force_bold: bool, prose_face: TextFace) -> (Te
     match style {
         MdStyle::Code | MdStyle::Kbd => (TextFace::Mono, false),
         MdStyle::Bold | MdStyle::BoldItalic => (prose_face, true),
-        _ => (prose_face, force_bold),
+        MdStyle::Plain | MdStyle::Italic | MdStyle::Strike | MdStyle::Link => (prose_face, force_bold),
     }
 }
 
@@ -2096,7 +2079,6 @@ fn with_shaped_md_spans<R>(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_md_spans_wrapped(
     scene: &mut Scene,
     spans: &[MdSpan],
@@ -2241,7 +2223,6 @@ fn render_md_spans_wrapped(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_md_spans_single_line(
     scene: &mut Scene,
     spans: &[MdSpan],
@@ -2308,7 +2289,6 @@ fn render_md_spans_single_line(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_styled_md_run(
     scene: &mut Scene,
     txt: &str,
@@ -2375,10 +2355,7 @@ fn draw_styled_md_run(
             scene.text_with_face(cx, y, txt, link_col, force_bold, false, prose_face, clip);
             let uy = y + m.ch - 1.5;
             scene.line(cx, uy, cx + sw, uy, 1.0, theme::rgba(0x79, 0xb8, 0xff, 0.38), clip);
-            if let Some(url) = href
-                && !url.is_empty()
-                && sw > 2.0
-            {
+            if let Some(url) = href.filter(|url| !url.is_empty() && sw > 2.0) {
                 let base_str = base_dir
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default();
@@ -2391,7 +2368,6 @@ fn draw_styled_md_run(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_code_lines(
     scene: &mut Scene,
     lines: &[CodeLine],

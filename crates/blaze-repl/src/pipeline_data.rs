@@ -492,10 +492,10 @@ impl CrateSet {
     ) -> Self using alloc: Alloc<'_> {
         let mut out = CompactVec::new();
         for &idx in self.indices.iter() {
-            if let Some(krate) = catalog.get(idx)
-                && glob_match(pattern, krate.name.as_str())
-            {
-                out.push(idx);
+            if let Some(krate) = catalog.get(idx) {
+                if glob_match(pattern, krate.name.as_str()) {
+                    out.push(idx);
+                }
             }
         }
         Self { indices: out }
@@ -508,10 +508,10 @@ impl CrateSet {
         name: &str,
     ) -> Self using alloc: Alloc<'_> {
         let mut out = CompactVec::new();
-        if let Some(idx) = catalog.index_of(name)
-            && self.contains_idx(idx)
-        {
-            out.push(idx);
+        if let Some(idx) = catalog.index_of(name) {
+            if self.contains_idx(idx) {
+                out.push(idx);
+            }
         }
         Self { indices: out }
     }
@@ -524,10 +524,10 @@ impl CrateSet {
     ) -> Self using alloc: Alloc<'_> {
         let mut out = CompactVec::new();
         for &idx in self.indices.iter() {
-            if let Some(krate) = catalog.get(idx)
-                && pred(idx, krate)
-            {
-                out.push(idx);
+            if let Some(krate) = catalog.get(idx) {
+                if pred(idx, krate) {
+                    out.push(idx);
+                }
             }
         }
         Self { indices: out }
@@ -542,7 +542,7 @@ impl CrateSet {
         for &idx in self.indices.iter() {
             if let Some(krate) = catalog.get(idx) {
                 for dep in krate.deps.iter() {
-                    if let Some(dep_idx) = catalog.index_of(dep.as_str()) && dep_idx != idx {
+                    if let Some(dep_idx) = catalog.index_of(dep.as_str()).filter(|&d| d != idx) {
                         raw.push(dep_idx);
                     }
                 }
@@ -877,9 +877,9 @@ pub fn tarjan_sccs_table(
     let mut adj: CompactVec<CompactVec<usize>> = CompactVec::with_capacity(n);
     for i in 0..n {
         let mut neighbors = CompactVec::new();
-        if in_subset[i] && let Some(krate) = catalog.get(i) {
-            for dep in krate.deps.iter() {
-                if let Some(d_idx) = catalog.index_of(dep.as_str()) && d_idx < n && in_subset[d_idx] {
+        if in_subset[i] {
+            for dep in catalog.crates[i].deps.iter() {
+                if let Some(d_idx) = catalog.index_of(dep.as_str()).filter(|&d| in_subset[d]) {
                     neighbors.push(d_idx);
                 }
             }
@@ -1011,7 +1011,7 @@ pub fn edges_table(
     for &idx in subset.indices() {
         if let Some(krate) = catalog.get(idx) {
             for dep in krate.deps.iter() {
-                if let Some(dep_idx) = catalog.index_of(dep.as_str()) && members[dep_idx] {
+                if catalog.index_of(dep.as_str()).is_some_and(|d| members[d]) {
                     let mut row = CompactVec::with_capacity(2);
                     row.push(CellValue::Text(CompactString::from_str(krate.name.as_str())));
                     row.push(CellValue::Text(CompactString::from_str(dep.as_str())));
@@ -1040,6 +1040,17 @@ pub enum CellValue {
 }
 
 impl CellValue {
+    fn join_bytes(&self) -> usize {
+        let payload = match self {
+            Self::Null | Self::Bool(_) | Self::Int(_) | Self::Float(_) => 0,
+            Self::Text(s) => s.len(),
+            Self::List(items) => items.iter().fold(0usize, |n, s| {
+                n.saturating_add(core::mem::size_of::<CompactString>()).saturating_add(s.len())
+            }),
+        };
+        core::mem::size_of::<Self>().saturating_add(payload)
+    }
+
     pub fn clone_in(&self) -> Self using alloc: Alloc<'_> {
         match self {
             Self::Null => Self::Null,
@@ -1062,7 +1073,7 @@ impl CellValue {
             Self::Null => Value::Null,
             Self::Bool(b) => Value::Bool(*b),
             Self::Int(n) => Value::Int(Int::from_i64(*n)),
-            Self::Float(n) => Value::Float(if n.is_finite() { *n } else { 0.0 }),
+            Self::Float(n) => Value::Float(*n),
             Self::Text(s) => Value::Text(DataString::from_str_in(s.as_str(), alloc)),
             Self::List(items) => {
                 let mut out = DataVec::with_capacity_in(items.len(), alloc.clone());
@@ -1240,9 +1251,7 @@ impl TableValue {
             out.push_str(")\n");
         } else {
             for (depth, step) in self.plan_steps.iter().rev().enumerate() {
-                for _ in 0..=depth {
-                    out.push_str("  ");
-                }
+                push_indent(&mut out, depth + 1);
                 out.push_str(step.as_str());
                 out.push('\n');
             }
@@ -1368,7 +1377,8 @@ impl TableValue {
         Self { columns, rows, tty_view: None, plan_steps }
     }
 
-    /// Sort rows by column `col_name` (ascending or descending), returning `false` if column absent.
+    /// Sort by column, breaking ties by ascending row contents in either direction.
+    /// Return `false` if the column is absent.
     pub fn sort_by_col(&mut self, col_name: &str, descending: bool) -> bool {
         let Some(col_idx) = self.col_index(col_name) else {
             return false;
@@ -1382,7 +1392,8 @@ impl TableValue {
                 (None, Some(_)) => Ordering::Less,
                 (Some(_), None) => Ordering::Greater,
             };
-            if descending { ord.reverse() } else { ord }
+            let primary = if descending { ord.reverse() } else { ord };
+            primary.then_with(|| a.as_slice().cmp(b.as_slice()))
         });
         true
     }
@@ -1456,7 +1467,9 @@ impl TableValue {
         Some(Self::new(columns, rows))
     }
 
-    /// Equi-join `self` with `other` on `self[left_col] == other[right_col]` (full relational join!).
+    /// Equi-join in input order. Reject missing or ambiguous keys, duplicate
+    /// left column names, ragged rows or more than
+    /// 64 MiB of projected row data, including repeated names in TAB row maps.
     pub fn equi_join(
         &self,
         other: &TableValue,
@@ -1465,11 +1478,22 @@ impl TableValue {
     ) -> Option<Self> using alloc: Alloc<'_> {
         let l_idx = self.col_index(left_col)?;
         let r_idx = other.col_index(right_col)?;
+        if other.columns.iter().skip(r_idx + 1).any(|name| name.as_str() == right_col)
+            || self.rows.iter().any(|r| r.len() != self.columns.len())
+            || other.rows.iter().any(|r| r.len() != other.columns.len())
+        {
+            return None;
+        }
 
         let mut columns = CompactVec::with_capacity(self.columns.len() + other.columns.len());
         let mut names = BTreeSet::new();
         for c in self.columns.iter() {
-            names.insert(c.as_str());
+            if !names.insert(c.as_str()) {
+                // Equal left names would overwrite one another in TAB row maps.
+                names.free();
+                columns.drop_with_alloc_elems(alloc);
+                return None;
+            }
             columns.push(CompactString::from_str(c.as_str()));
         }
         // Give each right-hand column a stable slot so the name index borrows
@@ -1523,14 +1547,46 @@ impl TableValue {
             }
         }
         right.as_mut_slice().sort_unstable();
-        let mut rows = CompactVec::new();
-        for lr in self.rows.iter() {
-            let Some(lk) = lr.as_slice().get(l_idx) else { continue };
-            let start = right.partition_point(|(key, _)| *key < lk);
-            for &(rk, idx) in &right.as_slice()[start..] {
-                if lk != rk {
-                    break;
+        // Prefix sums price each matching range without expanding the product.
+        let mut prefix = CompactVec::with_capacity(right.len() + 1);
+        let mut total = 0usize;
+        prefix.push(total);
+        for &(_, idx) in right.iter() {
+            for (ri, cell) in other.rows[idx].iter().enumerate() {
+                if ri != r_idx || !shared_key {
+                    total = total.saturating_add(cell.join_bytes());
                 }
+            }
+            prefix.push(total);
+        }
+        let overhead = columns.iter().fold(
+            core::mem::size_of::<CompactVec<CellValue>>(),
+            |n, col| n.saturating_add(col.len()),
+        );
+        let mut budget = 64usize * 1024 * 1024;
+        let mut count = 0usize;
+        let mut ranges = CompactVec::with_capacity(self.rows.len());
+        for lr in self.rows.iter() {
+            let lk = &lr[l_idx];
+            let start = right.partition_point(|(key, _)| *key < lk);
+            let end = right.partition_point(|(key, _)| *key <= lk);
+            let left = lr.iter().fold(overhead, |n, c| n.saturating_add(c.join_bytes()));
+            let cost = left.saturating_mul(end - start).saturating_add(prefix[end] - prefix[start]);
+            if total == usize::MAX || cost > budget {
+                ranges.free();
+                prefix.free();
+                right.free();
+                columns.drop_with_alloc_elems(alloc);
+                return None;
+            }
+            budget -= cost;
+            count += end - start;
+            ranges.push((start, end));
+        }
+        prefix.free();
+        let mut rows = CompactVec::with_capacity(count);
+        for (lr, &(start, end)) in self.rows.iter().zip(ranges.iter()) {
+            for &(_, idx) in &right.as_slice()[start..end] {
                 let rr = &other.rows[idx];
                 let mut joined = CompactVec::with_capacity(columns.len());
                 for cell in lr.iter() {
@@ -1545,6 +1601,7 @@ impl TableValue {
                 rows.push(joined);
             }
         }
+        ranges.free();
         right.free();
         Some(Self::new(columns, rows))
     }
@@ -1619,9 +1676,12 @@ impl TableValue {
         if ncols == 0 {
             return CompactString::from_str("(empty table)");
         }
+        // One outlier must not multiply its byte length by every other row.
+        // Bound alignment only. Cell and header contents remain intact.
+        const MAX_ALIGNMENT: usize = 128;
         let mut widths = CompactVec::with_capacity(ncols);
         for c in self.columns.iter() {
-            widths.push(c.as_str().chars().count());
+            widths.push(c.as_str().chars().take(MAX_ALIGNMENT).count());
         }
         let mut formatted_rows: CompactVec<CompactVec<CompactString>> =
             CompactVec::with_capacity(self.rows.len());
@@ -1632,7 +1692,7 @@ impl TableValue {
                 if let Some(cell) = r.as_slice().get(col) {
                     cell.format_plain_in(&mut s);
                 }
-                let w = s.as_str().chars().count();
+                let w = s.as_str().chars().take(MAX_ALIGNMENT).count();
                 if w > widths[col] {
                     widths.as_mut_slice()[col] = w;
                 }
@@ -1789,12 +1849,13 @@ pub fn parse_workspace_edition(root_toml: &str) -> &str {
             in_ws_pkg = hdr == "workspace.package";
             continue;
         }
-        if in_ws_pkg
-            && let Some((k, v)) = line.split_once('=')
-            && k.trim() == "edition"
-            && let Some(ed) = parse_toml_string(v.trim())
-        {
-            return ed;
+        if in_ws_pkg {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            if k.trim() == "edition" {
+                if let Some(ed) = parse_toml_string(v.trim()) {
+                    return ed;
+                }
+            }
         }
     }
     "2024"
@@ -1835,11 +1896,10 @@ pub fn parse_cargo_toml_crate_record(
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
-            if section == Section::DepSubtable
-                && !subtable_renamed
-                && let Some(dep_name) = subtable_default.take()
-            {
-                push_unique_ustr(&mut deps, &mut seen, dep_name);
+            if section == Section::DepSubtable && !subtable_renamed {
+                if let Some(dep_name) = subtable_default.take() {
+                    push_unique_ustr(&mut deps, &mut seen, dep_name);
+                }
             }
             subtable_default = None;
             subtable_renamed = false;
@@ -1902,22 +1962,21 @@ pub fn parse_cargo_toml_crate_record(
                 }
             }
             Section::DepSubtable => {
-                if key == "package"
-                    && let Some(actual) = parse_toml_string(val)
-                {
-                    push_unique_ustr(&mut deps, &mut seen, actual);
-                    subtable_renamed = true;
+                if key == "package" {
+                    if let Some(actual) = parse_toml_string(val) {
+                        push_unique_ustr(&mut deps, &mut seen, actual);
+                        subtable_renamed = true;
+                    }
                 }
             }
             Section::Other => {}
         }
     }
 
-    if section == Section::DepSubtable
-        && !subtable_renamed
-        && let Some(dep_name) = subtable_default
-    {
-        push_unique_ustr(&mut deps, &mut seen, dep_name);
+    if section == Section::DepSubtable && !subtable_renamed {
+        if let Some(dep_name) = subtable_default {
+            push_unique_ustr(&mut deps, &mut seen, dep_name);
+        }
     }
 
     seen.free();
@@ -2076,7 +2135,8 @@ fn push_indent(
     out: &mut CompactString,
     depth: usize,
 ) using alloc: Alloc<'_> {
-    for _ in 0..depth {
+    // Deep plans should grow with their operator text, not the sum of depths.
+    for _ in 0..depth.min(32) {
         out.push_str("  ");
     }
 }
@@ -2086,21 +2146,8 @@ pub(crate) fn push_f64(
     val: f64,
 ) using alloc: Alloc<'_> {
     use fmt::Write as _;
-    // A sign, up to 309 integer digits, a decimal point and two fractional digits.
-    let mut sb = FixedString::<313>::new();
-    let v = if val.is_finite() {
-        if val == 0.0 { 0.0 } else { val }
-    } else {
-        0.0
-    };
-    write!(&mut sb, "{v:.2}").expect("finite f64 with two decimal places fits in 313 bytes");
-    let text = sb.as_str();
-    let trimmed = if text.ends_with(".00") {
-        &text[..text.len() - 3]
-    } else if text.contains('.') && text.ends_with('0') {
-        &text[..text.len() - 1]
-    } else {
-        text
-    };
-    out.push_str(trimmed);
+    // Shortest round-trip decimal, including subnormals with up to 324 fractional digits.
+    let mut sb = FixedString::<327>::new();
+    write!(&mut sb, "{val}").expect("f64 display fits in 327 bytes");
+    out.push_str(sb.as_str());
 }

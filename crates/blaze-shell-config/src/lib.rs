@@ -19,9 +19,9 @@
 
 use core::fmt;
 
-use blaze_data::Value as DataValue;
 use blaze_own::cap::{String, Vec};
 use blaze_own::{Alloc, DropWith, LinearGuard, replace_linear};
+use blaze_toml::Item;
 
 /// Starter `~/.config/blaze-shell/config.toml` written by the thin host driver on first launch.
 pub const STARTER_CONFIG: &str = r#"# blaze-shell configuration (~/.config/blaze-shell/config.toml)
@@ -67,7 +67,7 @@ pub const STARTER_CONFIG: &str = r#"# blaze-shell configuration (~/.config/blaze
 
 # External commands nobody is watching (a stage captured into a pipeline or a variable, or a
 # headless run) are stopped after this many seconds; a command you typed at the prompt runs
-# until it ends or you cancel it:
+# until it ends or you cancel it. Valid range: 1 to 4294967295 seconds.
 # [external]
 # capture_deadline_secs = 600
 
@@ -173,8 +173,8 @@ pub struct ConfigData {
     /// capture_deadline_secs`, default [`EXTERNAL_CAPTURE_DEADLINE_SECS_DEFAULT`]). A command
     /// typed at the prompt has none: the user bounds it by cancelling.
     pub external_capture_deadline_secs: u64,
-    /// The `[external] capture_deadline_secs` value when it was not a whole number of seconds
-    /// above zero. The host names it and keeps the default.
+    /// The rejected `[external] capture_deadline_secs` value or a type/range diagnostic.
+    /// The host names it and keeps the default.
     pub external_capture_deadline_rejected: Option<String>,
 }
 
@@ -323,103 +323,81 @@ impl<'a> UserConfig<'a> {
 
     /// Parse a TOML document into [`UserConfig`] using `blaze-toml` and explicit `alloc`.
     pub fn parse_in(toml_src: &str, alloc: Alloc<'a>) -> Self {
-        with alloc = alloc {
-            Self::parse(toml_src)
+        // Read typed nodes in place. Lowering the whole document to a data map
+        // duplicates ignored subtrees and turns datetimes into command strings.
+        match blaze_toml::Document::with_parsed(toml_src, blaze_toml::Limits::SHIPPED, alloc, |doc| {
+            with alloc = alloc {
+                Self::parse(doc.root())
+            }
+        }) {
+            Ok(owner) => owner,
+            Err(_) => Self::empty_in(alloc),
         }
     }
 
-    fn parse(toml_src: &str) -> Self using alloc: Alloc<'a> {
-        let Ok(root) = blaze_toml::Document::with_parsed(toml_src, blaze_toml::Limits::SHIPPED, alloc, |doc| {
-            doc.to_map_in(alloc)
-        })
-        else {
-            return Self::empty_in(alloc);
-        };
-
+    fn parse(root: Item<'_, '_, '_>) -> Self using alloc: Alloc<'a> {
         let mut owner = Self::empty_in(alloc);
         let cfg = &mut owner.0.0;
-        for (k, v) in root.iter() {
-            match k {
+        for v in root.children() {
+            match v.key() {
                 "host" => {
                     if let Some(rule) = parse_symbol_rule(v) {
                         replace_linear(&mut cfg.host, rule).drop_with(alloc);
                     }
                 }
-                "hosts" => {
-                    if let DataValue::Map(m) = v {
-                        cfg.hosts.reserve(m.len());
-                        for (hk, hv) in m.iter() {
-                            if let Some(rule) = parse_symbol_rule(hv) {
-                                let rule = LinearGuard::new(rule, |r| r.drop_with(alloc));
-                                let mut key = String::from_str(hk);
+                "hosts" | "projects" if v.is_table() => {
+                    let hosts = v.key() == "hosts";
+                    let rules = if hosts { &mut cfg.hosts } else { &mut cfg.projects };
+                    for entry in v.children() {
+                        if let Some(rule) = parse_symbol_rule(entry) {
+                            let rule = LinearGuard::new(rule, |r| r.drop_with(alloc));
+                            rules.reserve(1);
+                            let mut key = String::from_str(entry.key());
+                            if hosts {
                                 key.as_mut_str().make_ascii_lowercase();
-                                cfg.hosts.push((key, LinearGuard::dismiss(rule)));
+                            }
+                            rules.push((key, LinearGuard::dismiss(rule)));
+                        }
+                    }
+                }
+                "abbreviations" | "abbr" if v.is_table() => {
+                    for entry in v.children() {
+                        if let Some(text) = entry.as_str() {
+                            let key = entry.key().trim();
+                            let value = text.trim();
+                            if !key.is_empty() && !value.is_empty() {
+                                cfg.abbreviations.reserve(1);
+                                cfg.abbreviations.push(NamedDesc::new(key, value));
                             }
                         }
                     }
                 }
-                "projects" => {
-                    if let DataValue::Map(m) = v {
-                        cfg.projects.reserve(m.len());
-                        for (pk, pv) in m.iter() {
-                            if let Some(rule) = parse_symbol_rule(pv) {
-                                let rule = LinearGuard::new(rule, |r| r.drop_with(alloc));
-                                cfg.projects.push((String::from_str(pk), LinearGuard::dismiss(rule)));
-                            }
-                        }
-                    }
-                }
-                "abbreviations" | "abbr" => {
-                    if let DataValue::Map(m) = v {
-                        cfg.abbreviations.reserve(m.len());
-                        for (ak, av) in m.iter() {
-                            if let DataValue::Text(t) = av {
-                                let key = ak.trim();
-                                let val_s = t.as_str().trim();
-                                if !key.is_empty() && !val_s.is_empty() {
-                                    cfg.abbreviations.push(NamedDesc::new(key, val_s));
-                                }
-                            }
-                        }
-                    }
-                }
-                "prompt" => {
-                    if let DataValue::Map(m) = v {
-                        for (pk, pv) in m.iter() {
-                            if matches!(pk, "show_toolchains" | "toolchains")
-                                && let DataValue::Bool(b) = *pv
-                            {
-                                cfg.show_toolchains = b;
-                            }
-                            if matches!(pk, "show_processes" | "processes")
-                                && let DataValue::Bool(b) = *pv
-                            {
-                                cfg.show_processes = b;
+                "prompt" if v.is_table() => {
+                    for entry in v.children() {
+                        if let Some(b) = entry.as_bool() {
+                            match entry.key() {
+                                "show_toolchains" | "toolchains" => cfg.show_toolchains = b,
+                                "show_processes" | "processes" => cfg.show_processes = b,
+                                _ => {}
                             }
                         }
                     }
                 }
                 "editor" => {
-                    if let DataValue::Map(m) = v {
-                        for (ek, ev) in m.iter() {
-                            if ek == "auto_popup"
-                                && let DataValue::Bool(b) = *ev
-                            {
-                                cfg.auto_popup = b;
-                            }
-                        }
+                    if let Some(b) = v.get("auto_popup").and_then(|entry| entry.as_bool()) {
+                        cfg.auto_popup = b;
                     }
                 }
                 "terminal" => {
                     if let Some(value) = v.get("alt_screen") {
-                        if let DataValue::Text(t) = value {
-                            let placement = t.as_str().trim();
+                        if let Some(t) = value.as_str() {
+                            let placement = t.trim();
                             if placement == "pane" {
                                 cfg.alt_screen = AltScreenPlacement::Pane;
                             } else if placement == "inline" {
                                 cfg.alt_screen = AltScreenPlacement::Inline;
                             } else {
-                                replace_linear(&mut cfg.alt_screen_rejected, Some(String::from_str(t.as_str())))
+                                replace_linear(&mut cfg.alt_screen_rejected, Some(String::from_str(t)))
                                     .drop_with(alloc);
                             }
                         } else {
@@ -430,28 +408,23 @@ impl<'a> UserConfig<'a> {
                 }
                 "external" => {
                     if let Some(value) = v.get("capture_deadline_secs") {
-                        if let DataValue::Int(n) = value
-                            && let Some(secs) = n.as_u64().filter(|s| *s > 0)
-                        {
-                            cfg.external_capture_deadline_secs = secs;
+                        // The host adds this duration to a monotonic instant after spawning
+                        // the child. Keep headroom even on signed nanosecond clocks.
+                        if let Some(n) = value.as_integer().filter(|s| (1..=i64::from(u32::MAX)).contains(s)) {
+                            cfg.external_capture_deadline_secs = n.cast_unsigned();
                         } else {
-                            let bad = if let DataValue::Text(t) = value {
-                                t.as_str()
-                            } else {
-                                "<not a whole number above 0>"
-                            };
+                            let bad = value.as_str().unwrap_or("<expected whole seconds in 1..=4294967295>");
                             replace_linear(&mut cfg.external_capture_deadline_rejected, Some(String::from_str(bad)))
                                 .drop_with(alloc);
                         }
                     }
                 }
-                "completions" => {
-                    if let DataValue::Map(m) = v {
-                        cfg.completions.reserve(m.len());
-                        for (cmd_name, spec_val) in m.iter() {
-                            if let Some(spec) = parse_completion_override(cmd_name, spec_val) {
-                                cfg.completions.push(spec);
-                            }
+                "completions" if v.is_table() => {
+                    for entry in v.children() {
+                        if let Some(spec) = parse_completion_override(entry) {
+                            let spec = LinearGuard::new(spec, |s| s.drop_with(alloc));
+                            cfg.completions.reserve(1);
+                            cfg.completions.push(LinearGuard::dismiss(spec));
                         }
                     }
                 }
@@ -517,55 +490,38 @@ impl<'a> UserConfig<'a> {
     }
 }
 
-fn parse_symbol_rule(v: &DataValue<Alloc<'_>>) -> Option<SymbolRule> using alloc: Alloc<'_> {
-    match v {
-        DataValue::Text(s) => {
-            let trimmed = s.as_str().trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(SymbolRule {
-                    symbol: Some(String::from_str(trimmed)),
-                    label: None,
-                })
+fn parse_symbol_rule(v: Item<'_, '_, '_>) -> Option<SymbolRule> using alloc: Alloc<'_> {
+    // Resolve aliases before allocating so the last matching value wins.
+    let mut symbol = v.as_str().map(str::trim).filter(|s| !s.is_empty());
+    let mut label = None;
+    if v.is_table() {
+        for entry in v.children() {
+            if let Some(text) = entry.as_str() {
+                if matches!(entry.key(), "symbol" | "icon") && !text.trim().is_empty() {
+                    symbol = Some(text.trim());
+                } else if matches!(entry.key(), "label" | "name") {
+                    label = Some(text);
+                }
             }
         }
-        DataValue::Map(m) => {
-            // Resolve aliases before allocating so the last matching value wins.
-            let mut symbol = None;
-            let mut label = None;
-            for (k, val) in m.iter() {
-                let DataValue::Text(t) = val else { continue };
-                if matches!(k, "symbol" | "icon") && !t.as_str().trim().is_empty() {
-                    symbol = Some(t.as_str().trim());
-                } else if matches!(k, "label" | "name") {
-                    label = Some(t.as_str());
-                }
-            }
-            if symbol.is_some() || label.is_some() {
-                let mut rule = LinearGuard::new(SymbolRule::empty(), |r| r.drop_with(alloc));
-                if let Some(s) = symbol {
-                    replace_linear(&mut rule.symbol, Some(String::from_str(s))).drop_with(alloc);
-                }
-                if let Some(s) = label {
-                    replace_linear(&mut rule.label, Some(String::from_str(s))).drop_with(alloc);
-                }
-                Some(LinearGuard::dismiss(rule))
-            } else {
-                None
-            }
-        }
-        _ => None,
     }
+    if symbol.is_none() && label.is_none() {
+        return None;
+    }
+    let mut rule = LinearGuard::new(SymbolRule::empty(), |r| r.drop_with(alloc));
+    if let Some(s) = symbol {
+        replace_linear(&mut rule.symbol, Some(String::from_str(s))).drop_with(alloc);
+    }
+    if let Some(s) = label {
+        replace_linear(&mut rule.label, Some(String::from_str(s))).drop_with(alloc);
+    }
+    Some(LinearGuard::dismiss(rule))
 }
 
-fn parse_completion_override(
-    cmd_name: &str,
-    v: &DataValue<Alloc<'_>>,
-) -> Option<CompletionSpecOverride> using alloc: Alloc<'_> {
-    let DataValue::Map(m) = v else {
+fn parse_completion_override(v: Item<'_, '_, '_>) -> Option<CompletionSpecOverride> using alloc: Alloc<'_> {
+    if !v.is_table() {
         return None;
-    };
+    }
     let mut spec = LinearGuard::new(
         CompletionSpecOverride {
             command: String::new(),
@@ -574,26 +530,28 @@ fn parse_completion_override(
         },
         |s| s.drop_with(alloc),
     );
-    for (k, val) in m.iter() {
-        let DataValue::Map(entries) = val else { continue };
-        let target = if k == "flags" {
+    for entries in v.children() {
+        if !entries.is_table() {
+            continue;
+        }
+        let target = if entries.key() == "flags" {
             &mut spec.flags
-        } else if matches!(k, "subcommands" | "commands") {
+        } else if matches!(entries.key(), "subcommands" | "commands") {
             &mut spec.subcommands
         } else {
             continue;
         };
-        target.reserve(entries.len());
-        for (name, value) in entries.iter() {
-            if let DataValue::Text(text) = value {
-                target.push(NamedDesc::new(name.trim(), text.as_str().trim()));
+        for entry in entries.children() {
+            if let Some(text) = entry.as_str() {
+                target.reserve(1);
+                target.push(NamedDesc::new(entry.key().trim(), text.trim()));
             }
         }
     }
     if spec.flags.is_empty() && spec.subcommands.is_empty() {
         return None;
     }
-    spec.command.push_str(cmd_name.trim());
+    spec.command.push_str(v.key().trim());
     Some(LinearGuard::dismiss(spec))
 }
 
@@ -695,6 +653,44 @@ mod tests {
     }
 
     #[test]
+    fn rejected_entries_retain_no_buffers_in_cached_config() {
+        let counting = blaze_own::testing::Counting::new(test_alloc());
+        let erased = blaze_own::Erased::new(&counting);
+        let cfg = UserConfig::parse_in(
+            "[hosts]\na = false\n[projects]\nb = 2\n[abbreviations]\nc = []\n[completions.d.flags]\ne = false\n[editor]\nauto_popup = true\n",
+            erased.handle(),
+        );
+        // A parse error returns an empty config and must not pass this check.
+        let mut expected = UserConfig::empty_in(erased.handle());
+        expected.0.0.auto_popup = true;
+        assert_eq!(cfg, expected);
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn only_quoted_dates_are_command_strings() {
+        let cfg = UserConfig::parse_in(
+            r#"
+[abbreviations]
+ignored = 2026-01-02
+literal = "2026-01-02"
+[completions.tool.flags]
+"--ignored" = 12:34:56
+[prompt]
+show_processes = true
+[editor]
+auto_popup = true
+"#,
+            test_alloc(),
+        );
+        assert_eq!(cfg.abbreviations.len(), 1);
+        assert_eq!(cfg.abbreviations[0].name.as_str(), "literal");
+        assert_eq!(cfg.abbreviations[0].desc.as_str(), "2026-01-02");
+        assert!(cfg.completion_override("tool").is_none());
+        assert!(cfg.show_processes && cfg.auto_popup);
+    }
+
+    #[test]
     fn parses_host_project_abbreviations_and_completions_no_std() {
         let counting = blaze_own::testing::Counting::new(test_alloc());
         let erased = blaze_own::Erased::new(&counting);
@@ -789,6 +785,19 @@ ignored = false
         let cfg = UserConfig::parse_in("[external]\ncapture_deadline_secs = 0\n", alloc);
         assert_eq!(cfg.external_capture_deadline_secs, EXTERNAL_CAPTURE_DEADLINE_SECS_DEFAULT);
         assert!(cfg.external_capture_deadline_rejected.is_some());
+
+        let cfg = UserConfig::parse_in("[external]\ncapture_deadline_secs = 4294967295\n", alloc);
+        assert_eq!(cfg.external_capture_deadline_secs, u64::from(u32::MAX));
+        assert!(cfg.external_capture_deadline_rejected.is_none());
+
+        for src in [
+            "[external]\ncapture_deadline_secs = 4294967296\n",
+            "[external]\ncapture_deadline_secs = 9223372036854775807\n",
+        ] {
+            let cfg = UserConfig::parse_in(src, alloc);
+            assert_eq!(cfg.external_capture_deadline_secs, EXTERNAL_CAPTURE_DEADLINE_SECS_DEFAULT);
+            assert!(cfg.external_capture_deadline_rejected.is_some());
+        }
 
         let cfg = UserConfig::parse_in("[external]\ncapture_deadline_secs = \"5m\"\n", alloc);
         assert_eq!(

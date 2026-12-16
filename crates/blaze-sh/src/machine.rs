@@ -23,7 +23,7 @@ use crate::ast::{
     ParamKind, PathKey, PathStep, Pattern, Stmt, TypeAnn, UnaryOp,
 };
 use crate::builtins::{
-    dispatch_builtin, f64_floor, f64_powf, f64_powi, from_json_bytes, path_steps_to_members,
+    dispatch_builtin, f64_floor, f64_powf, f64_powi, from_json_bytes, integer_result, path_steps_to_members,
     to_json_string, to_text_string,
 };
 use crate::error::{ErrorKind, ShellError};
@@ -42,8 +42,8 @@ pub const DEFAULT_FUEL: u32 = 200_000;
 /// Maximum number of host request/answer round-trips per submitted line (rule 18).
 const MAX_ANSWERS: usize = 4096;
 
-/// Maximum nested user `def` / closure call depth (rule 18).
-const MAX_CALL_DEPTH: u32 = 128;
+/// Count live expressions across calls, including argument and default evaluation.
+const MAX_EVAL_DEPTH: u32 = 64;
 
 /// Maximum nested alias expansion depth (rule 18).
 const MAX_ALIAS_DEPTH: u32 = 32;
@@ -68,6 +68,7 @@ pub struct Machine<'a> {
     answers: Scoped<'a, Vec<Answer<'a>>>,
     emitted_streams: usize,
     fuel_limit: u32,
+    replay_remaining: u64,
     done: bool,
     awaiting_answer: bool,
 }
@@ -79,6 +80,7 @@ impl<'a> Machine<'a> {
     }
 
     /// Create a new machine for `src` starting from `state` with an explicit `fuel` budget.
+    /// Suspensions together may replay up to 64 full passes of work.
     pub fn new_with_fuel(src: &str, state: EngineState<'a>, fuel: u32) -> Machine<'a> {
         let alloc = state.alloc();
         let parsed = crate::parse::parse(src, alloc);
@@ -88,6 +90,7 @@ impl<'a> Machine<'a> {
             answers: Scoped::new(Vec::new(), alloc),
             emitted_streams: 0,
             fuel_limit: fuel,
+            replay_remaining: u64::from(fuel) * 64,
             done: false,
             awaiting_answer: false,
         }
@@ -109,6 +112,16 @@ impl<'a> Machine<'a> {
 
     /// Advance execution until the next [`Step::Need`], [`Step::Stream`], or [`Step::Done`].
     pub fn step(&mut self) -> Step<'a> {
+        let step = self.advance();
+        if self.done {
+            // A finished machine will never replay the host's buffers again.
+            self.awaiting_answer = false;
+            self.answers = Scoped::new(Vec::new(), self.initial_state.alloc());
+        }
+        step
+    }
+
+    fn advance(&mut self) -> Step<'a> {
         let alloc = self.initial_state.alloc();
         if self.done {
             return Step::Done(EvalOutcome {
@@ -161,13 +174,25 @@ impl<'a> Machine<'a> {
             alloc,
             row_ctx: None,
             current_input: Value::Nothing,
-            call_depth: 0,
+            eval_depth: 0,
             alias_depth: 0,
             terminal_passthrough: false,
             external_exit_set: false,
         };
 
-        let result = eval.eval_block_top_level(block);
+        let mut result = eval.eval_block_top_level(block);
+        // Bound repeated prefixes without changing fuel inside a replay. Otherwise
+        // a catch block could take a different branch and consume the wrong answer.
+        if matches!(&result, Err(Control::Need(_) | Control::Stream(_))) {
+            let spent = u64::from(self.fuel_limit - eval.fuel);
+            if let Some(left) = self.replay_remaining.checked_sub(spent) {
+                self.replay_remaining = left;
+            } else {
+                result = Err(Control::Error(ShellError::new(
+                    ErrorKind::Budget, Span::ZERO, "effect replay budget exhausted", alloc,
+                )));
+            }
+        }
         let Evaluator {
             state: mut eval_state,
             terminal_passthrough,
@@ -272,7 +297,7 @@ pub(crate) struct Evaluator<'a, 'm> {
     alloc: Alloc<'a>,
     row_ctx: Option<Value<'a>>,
     current_input: Value<'a>,
-    call_depth: u32,
+    eval_depth: u32,
     alias_depth: u32,
     terminal_passthrough: bool,
     external_exit_set: bool,
@@ -309,6 +334,22 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         Ok(())
     }
 
+    // Charge copied payloads in 64-byte units. A loop can double its output
+    // each iteration even when the syntax tree and loop body are tiny.
+    fn charge_bytes(&mut self, bytes: usize, span: Span) -> Result<(), Control<'a>> {
+        let cost = u32::try_from(bytes.div_ceil(64)).map_err(|_| {
+            Control::Error(ShellError::new(ErrorKind::Budget, span, "output exceeds execution fuel", self.alloc))
+        })?;
+        self.charge(cost, span)
+    }
+
+    fn charge_cells(&mut self, columns: usize, rows: usize, span: Span) -> Result<(), Control<'a>> {
+        let cells = u32::try_from(columns.saturating_mul(rows)).map_err(|_| {
+            Control::Error(ShellError::new(ErrorKind::Budget, span, "table exceeds execution fuel", self.alloc))
+        })?;
+        self.charge(cells, span)
+    }
+
     pub(crate) fn request(
         &mut self,
         req: Request<'a>,
@@ -330,12 +371,12 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         }
     }
 
-    pub(crate) fn emit_stream(&mut self, chunk: StreamChunk<'a>) -> Result<(), Control<'a>> {
+    pub(crate) fn emit_stream(&mut self, chunk: impl FnOnce() -> StreamChunk<'a>) -> Result<(), Control<'a>> {
         if self.stream_cursor < self.emitted_streams {
             self.stream_cursor += 1;
             Ok(())
         } else {
-            Err(Control::Stream(chunk))
+            Err(Control::Stream(chunk()))
         }
     }
 
@@ -584,10 +625,12 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     AssignOp::AddSet | AssignOp::AppendSet => {
                         let current = self.state.get_env(key.as_ref()).unwrap_or("");
                         let mut s = Scoped::new(with alloc = alloc { String::from_str(current) }, alloc);
-                        let _ = rhs.format_cell(&mut s);
+                        rhs.format_cell(&mut s).map_err(|_| Control::Error(ShellError::new(
+                            ErrorKind::Format, span, "cannot format environment value", alloc,
+                        )))?;
                         s
                     }
-                    _ => {
+                    AssignOp::SubSet | AssignOp::MulSet | AssignOp::DivSet => {
                         return Err(Control::Error(ShellError::new(
                             ErrorKind::Type,
                             span,
@@ -596,6 +639,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         )));
                     }
                 };
+                self.charge_bytes(new_text.len(), span)?;
                 self.state.set_env(key.as_ref(), new_text.as_str());
                 return Ok(());
             }
@@ -621,6 +665,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         } else {
             self.assign_at_path(root, target.path.as_slice(), op, rhs, span)?
         };
+        // Compound and path assignments can add nesting outside eval_expr_inner.
+        if !target.path.is_empty() || op != AssignOp::Set {
+            updated.check_structure(span, alloc).map_err(Control::Error)?;
+        }
         self.state.set_var(target.var.as_ref(), updated, true);
         Ok(())
     }
@@ -754,6 +802,34 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         input: Value<'a>,
         interactive_tail: bool,
     ) -> Result<Value<'a>, Control<'a>> {
+        if self.eval_depth >= MAX_EVAL_DEPTH {
+            return Err(Control::Error(ShellError::new(
+                ErrorKind::Budget, expr.span, "maximum evaluation depth exceeded", self.alloc,
+            )));
+        }
+        self.eval_depth += 1;
+        let result = self.eval_expr_body(expr, input, interactive_tail);
+        self.eval_depth -= 1;
+        let value = result?;
+        // A shallow loop can construct arbitrarily deep or highly shared trees.
+        // Check newly composed results, leaving plain variable reads constant-time.
+        if matches!(&expr.kind,
+            ExprKind::List(_) | ExprKind::Record(_) | ExprKind::Table { .. }
+            | ExprKind::Closure { .. } | ExprKind::Project { .. } | ExprKind::Call(_)
+            | ExprKind::Flatten { .. } | ExprKind::RustCell { .. }
+            | ExprKind::Binary { op: BinaryOp::Add | BinaryOp::Append, .. }
+        ) {
+            value.check_structure(expr.span, self.alloc).map_err(Control::Error)?;
+        }
+        Ok(value)
+    }
+
+    fn eval_expr_body(
+        &mut self,
+        expr: &Expr<'a>,
+        input: Value<'a>,
+        interactive_tail: bool,
+    ) -> Result<Value<'a>, Control<'a>> {
         self.charge(1, expr.span)?;
         let alloc = self.alloc;
         match &expr.kind {
@@ -767,13 +843,17 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             ExprKind::Interpolated(parts) => {
                 let mut out = Scoped::new(String::new(), alloc);
                 for part in parts.iter() {
+                    let before = out.len();
                     match part {
                         InterpPart::Literal(lit) => with alloc = alloc { out.push_str(lit.as_ref()) },
                         InterpPart::Expr(e) => {
                             let v = self.eval_expr_inner(e, Value::Nothing, false)?;
-                            let _ = v.format_cell(&mut out);
+                            v.format_cell(&mut out).map_err(|_| Control::Error(ShellError::new(
+                                ErrorKind::Format, e.span, "cannot format interpolation", alloc,
+                            )))?;
                         }
                     }
+                    self.charge_bytes(out.len() - before, expr.span)?;
                 }
                 Ok(Value::string(out.as_str(), alloc))
             }
@@ -793,6 +873,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 Ok(Value::Record(rec))
             }
             ExprKind::Table { headers, rows } => {
+                // Missing cells are materialized too, even for empty source rows.
+                self.charge_cells(headers.len(), rows.len(), expr.span)?;
                 let mut cols = PVec::new(alloc);
                 for h in headers.iter() {
                     cols.push(h.share());
@@ -1020,10 +1102,14 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             }
             ExprKind::Try { try_block, catch_var, catch_block } => {
                 let saved_state = self.state.fork();
+                let saved_exit_set = self.external_exit_set;
+                let saved_passthrough = self.terminal_passthrough;
                 match self.eval_block_scoped(try_block, input, &[]) {
                     Ok(v) => Ok(v),
                     Err(Control::Error(err)) => {
                         self.state = saved_state;
+                        self.external_exit_set = saved_exit_set;
+                        self.terminal_passthrough = saved_passthrough;
                         if let Some(cb) = catch_block {
                             let err_rec = error_to_record(&err, alloc);
                             if let Some(cv) = catch_var {
@@ -1153,8 +1239,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         Some(i)
                     };
                     match pos {
-                        Some(p) if p >= 0 && (p as usize) < len => Ok(p as usize),
-                        _ => Err(Control::Error(ShellError::new(
+                        Some(p) if p >= 0 && p < len as i64 => Ok(p as usize),
+                        Some(_) | None => Err(Control::Error(ShellError::new(
                             ErrorKind::IndexOutOfBounds,
                             span,
                             "index out of bounds",
@@ -1172,6 +1258,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         Ok(Value::Record(t.row_record(idx).unwrap()))
                     }
                     Value::String(s) => {
+                        self.charge_bytes(s.len(), span)?;
                         let len = s.as_ref().chars().count();
                         let idx = resolve_idx(len)?;
                         let ch = s.as_ref().chars().nth(idx).unwrap();
@@ -1221,6 +1308,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         Ok(Value::Table(out))
                     }
                     Value::String(st) => {
+                        self.charge_bytes(st.len(), span)?;
                         let len = st.as_ref().chars().count();
                         let (s, e) = clamp_bounds(len);
                         let start = st.chars().take(s).map(char::len_utf8).sum::<usize>();
@@ -1292,6 +1380,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
     ) -> Result<Value<'a>, Control<'a>> {
         let alloc = self.alloc;
         let eval_one_row = |this: &mut Self, row: Value<'a>| -> Result<Record<'a>, Control<'a>> {
+            this.charge_cells(fields.len(), 1, span)?;
             let mut rec = Record::new(alloc);
             for (name, expr_opt) in fields {
                 let v = match expr_opt {
@@ -1376,6 +1465,14 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         span: Span,
     ) -> Result<Value<'a>, Control<'a>> {
         let alloc = self.alloc;
+        // Host-supplied variables can reach recursive equality without a constructor.
+        if matches!(op, BinaryOp::Eq | BinaryOp::Ne | BinaryOp::In | BinaryOp::NotIn) {
+            for value in [&lhs, &rhs] {
+                if matches!(value, Value::List(_) | Value::Record(_) | Value::Table(_)) {
+                    value.check_structure(span, alloc).map_err(Control::Error)?;
+                }
+            }
+        }
         match op {
             BinaryOp::Add => match (lhs, rhs) {
                 (Value::Int(a), Value::Int(b)) => a.checked_add(b).map(Value::Int).ok_or_else(|| {
@@ -1403,6 +1500,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         Control::Error(ShellError::new(ErrorKind::Overflow, span, "datetime overflow", alloc))
                     }),
                 (Value::String(a), Value::String(b)) => {
+                    self.charge_bytes(a.len().saturating_add(b.len()), span)?;
                     Ok(with alloc = alloc { concat_text(a.as_ref(), b.as_ref()) })
                 }
                 (Value::List(mut a), Value::List(b)) => {
@@ -1461,7 +1559,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 }
                 (Value::Size(Bytes(a)), Value::Float(b))
                 | (Value::Float(b), Value::Size(Bytes(a))) => {
-                    Ok(Value::Size(Bytes(((a as f64) * b) as i64)))
+                    let n = scale_unit(a, b, span, alloc, |x, y| x * y)?;
+                    Ok(Value::Size(Bytes(n)))
                 }
                 (Value::Duration(Nanos(a)), Value::Int(b))
                 | (Value::Int(b), Value::Duration(Nanos(a))) => {
@@ -1471,13 +1570,16 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 }
                 (Value::Duration(Nanos(a)), Value::Float(b))
                 | (Value::Float(b), Value::Duration(Nanos(a))) => {
-                    Ok(Value::Duration(Nanos(((a as f64) * b) as i64)))
+                    let n = scale_unit(a, b, span, alloc, |x, y| x * y)?;
+                    Ok(Value::Duration(Nanos(n)))
                 }
                 (Value::String(s), Value::Int(n)) => {
                     if n <= 0 {
                         return Ok(Value::string("", alloc));
                     }
-                    let count = n as usize;
+                    let count = usize::try_from(n).map_err(|_| {
+                        Control::Error(ShellError::new(ErrorKind::Budget, span, "repeat count too large", alloc))
+                    })?;
                     let total = s.len().saturating_mul(count);
                     if total > MAX_STRING_REPEAT {
                         return Err(Control::Error(ShellError::new(
@@ -1487,6 +1589,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             alloc,
                         )));
                     }
+                    self.charge_bytes(total, span)?;
                     let mut out = Scoped::new(with alloc = alloc { String::with_capacity(total) }, alloc);
                     for _ in 0..count {
                         self.charge(1, span)?;
@@ -1550,7 +1653,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             alloc,
                         )));
                     }
-                    Ok(Value::Size(Bytes(a / b)))
+                    a.checked_div(b).map(|q| Value::Size(Bytes(q))).ok_or_else(|| {
+                        Control::Error(ShellError::new(ErrorKind::Overflow, span, "division overflow", alloc))
+                    })
                 }
                 (Value::Size(Bytes(a)), Value::Float(b)) => {
                     if b == 0.0 {
@@ -1561,7 +1666,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             alloc,
                         )));
                     }
-                    Ok(Value::Size(Bytes(((a as f64) / b) as i64)))
+                    let n = scale_unit(a, b, span, alloc, |x, y| x / y)?;
+                    Ok(Value::Size(Bytes(n)))
                 }
                 (Value::Size(Bytes(a)), Value::Size(Bytes(b))) => {
                     if b == 0 {
@@ -1583,7 +1689,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             alloc,
                         )));
                     }
-                    Ok(Value::Duration(Nanos(a / b)))
+                    a.checked_div(b).map(|q| Value::Duration(Nanos(q))).ok_or_else(|| {
+                        Control::Error(ShellError::new(ErrorKind::Overflow, span, "division overflow", alloc))
+                    })
                 }
                 (Value::Duration(Nanos(a)), Value::Float(b)) => {
                     if b == 0.0 {
@@ -1594,7 +1702,8 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             alloc,
                         )));
                     }
-                    Ok(Value::Duration(Nanos(((a as f64) / b) as i64)))
+                    let n = scale_unit(a, b, span, alloc, |x, y| x / y)?;
+                    Ok(Value::Duration(Nanos(n)))
                 }
                 (Value::Duration(Nanos(a)), Value::Duration(Nanos(b))) => {
                     if b == 0 {
@@ -1610,22 +1719,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                 (a, b) => binary_type_err("/", &a, &b, span, alloc),
             },
             BinaryOp::FloorDiv => match (lhs, rhs) {
-                (Value::Int(a), Value::Int(b)) => {
-                    if b == 0 {
-                        return Err(Control::Error(ShellError::new(
-                            ErrorKind::DivisionByZero,
-                            span,
-                            "division by zero",
-                            alloc,
-                        )));
-                    }
-                    let q = a.checked_div(b).ok_or_else(|| {
-                        Control::Error(ShellError::new(ErrorKind::Overflow, span, "division overflow", alloc))
-                    })?;
-                    let r = a % b;
-                    let floored = if r != 0 && ((r < 0) != (b < 0)) { q - 1 } else { q };
-                    Ok(Value::Int(floored))
-                }
+                (Value::Int(a), Value::Int(b)) => floor_quotient(a, b, span, alloc).map(Value::Int),
                 (Value::Float(a), Value::Float(b)) => {
                     if b == 0.0 {
                         return Err(Control::Error(ShellError::new(
@@ -1660,26 +1754,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     Ok(Value::Float(f64_floor(a / (b as f64))))
                 }
                 (Value::Size(Bytes(a)), Value::Int(b)) => {
-                    if b == 0 {
-                        return Err(Control::Error(ShellError::new(
-                            ErrorKind::DivisionByZero,
-                            span,
-                            "division by zero",
-                            alloc,
-                        )));
-                    }
-                    Ok(Value::Size(Bytes(a / b)))
+                    floor_quotient(a, b, span, alloc).map(|q| Value::Size(Bytes(q)))
                 }
                 (Value::Duration(Nanos(a)), Value::Int(b)) => {
-                    if b == 0 {
-                        return Err(Control::Error(ShellError::new(
-                            ErrorKind::DivisionByZero,
-                            span,
-                            "division by zero",
-                            alloc,
-                        )));
-                    }
-                    Ok(Value::Duration(Nanos(a / b)))
+                    floor_quotient(a, b, span, alloc).map(|q| Value::Duration(Nanos(q)))
                 }
                 (a, b) => binary_type_err("//", &a, &b, span, alloc),
             },
@@ -1753,28 +1831,19 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             BinaryOp::Eq => Ok(Value::Bool(lhs == rhs)),
             BinaryOp::Ne => Ok(Value::Bool(lhs != rhs)),
             BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                let (symbol, ordering, invert) = if op == BinaryOp::Lt {
+                    ("<", Ordering::Less, false)
+                } else if op == BinaryOp::Le {
+                    ("<=", Ordering::Greater, true)
+                } else if op == BinaryOp::Gt {
+                    (">", Ordering::Greater, false)
+                } else {
+                    (">=", Ordering::Less, true)
+                };
                 let Some(ord) = lhs.compare(&rhs) else {
-                    return binary_type_err(
-                        match op {
-                            BinaryOp::Lt => "<",
-                            BinaryOp::Le => "<=",
-                            BinaryOp::Gt => ">",
-                            _ => ">=",
-                        },
-                        &lhs,
-                        &rhs,
-                        span,
-                        alloc,
-                    );
+                    return binary_type_err(symbol, &lhs, &rhs, span, alloc);
                 };
-                let ok = match op {
-                    BinaryOp::Lt => ord == Ordering::Less,
-                    BinaryOp::Le => ord != Ordering::Greater,
-                    BinaryOp::Gt => ord == Ordering::Greater,
-                    BinaryOp::Ge => ord != Ordering::Less,
-                    _ => false,
-                };
-                Ok(Value::Bool(ok))
+                Ok(Value::Bool((ord == ordering) != invert))
             }
             BinaryOp::RegexMatch | BinaryOp::RegexNotMatch => {
                 let (Some(text), Some(pat)) = (lhs.as_str(), rhs.as_str()) else {
@@ -1786,8 +1855,7 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                         alloc,
                     );
                 };
-                let cost = ((text.len().saturating_mul(pat.len().max(1))) / 64).max(1);
-                self.charge(cost.min(u32::MAX as usize) as u32, span)?;
+                self.charge_bytes(text.len().max(1).saturating_mul(pat.len().max(1)), span)?;
                 let matched = with alloc = alloc { match_pattern_str(text, pat, span) }?;
                 Ok(Value::Bool(if op == BinaryOp::RegexMatch { matched } else { !matched }))
             }
@@ -1821,7 +1889,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                             }
                             hit
                         }
-                        _ => false,
+                        Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                        | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+                        | Value::Range(_) | Value::Binary(_) | Value::Output(_) | Value::List(_)
+                        | Value::Table(_) | Value::Closure(_) | Value::CellPath(_) | Value::Error(_) => false,
                     },
                     Value::String(haystack) => match lhs.as_str() {
                         Some(needle) => haystack.as_ref().contains(needle),
@@ -1837,29 +1908,32 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                                     None => true,
                                     Some(e) => if r.inclusive { n <= e } else { n < e },
                                 };
-                                after_start && before_end && ((n - r.start) % r.step == 0)
+                                after_start && before_end && (n.abs_diff(r.start) % r.step.unsigned_abs() == 0)
                             } else {
                                 let after_start = n <= r.start;
                                 let before_end = match r.end {
                                     None => true,
                                     Some(e) => if r.inclusive { n >= e } else { n > e },
                                 };
-                                after_start && before_end && ((r.start - n) % (-r.step) == 0)
+                                after_start && before_end && (n.abs_diff(r.start) % r.step.unsigned_abs() == 0)
                             }
                         }
                         None => false,
                     },
-                    _ => return binary_type_err("in", &lhs, &rhs, span, alloc),
+                    Value::Nothing | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                    | Value::Path { .. } | Value::Size(_) | Value::Duration(_) | Value::Date(_)
+                    | Value::Binary(_) | Value::Output(_) | Value::Closure(_) | Value::CellPath(_)
+                    | Value::Error(_) => return binary_type_err("in", &lhs, &rhs, span, alloc),
                 };
                 Ok(Value::Bool(if op == BinaryOp::In { found } else { !found }))
             }
             BinaryOp::StartsWith => match (lhs.as_str(), rhs.as_str()) {
                 (Some(a), Some(b)) => Ok(Value::Bool(a.starts_with(b))),
-                _ => binary_type_err("starts-with", &lhs, &rhs, span, alloc),
+                (None, _) | (Some(_), None) => binary_type_err("starts-with", &lhs, &rhs, span, alloc),
             },
             BinaryOp::EndsWith => match (lhs.as_str(), rhs.as_str()) {
                 (Some(a), Some(b)) => Ok(Value::Bool(a.ends_with(b))),
-                _ => binary_type_err("ends-with", &lhs, &rhs, span, alloc),
+                (None, _) | (Some(_), None) => binary_type_err("ends-with", &lhs, &rhs, span, alloc),
             },
             BinaryOp::Append => match (lhs, rhs) {
                 (Value::List(mut a), Value::List(b)) => {
@@ -1874,6 +1948,11 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     Ok(Value::List(a))
                 }
                 (Value::Table(mut a), Value::Table(b)) => {
+                    if !b.is_empty() {
+                        let new_cols = b.columns.iter().filter(|key| a.col_index(key.as_ref()).is_none()).count();
+                        self.charge_cells(new_cols, a.nrows(), span)?;
+                        self.charge_cells(a.ncols().saturating_add(new_cols), b.nrows(), span)?;
+                    }
                     for r in 0..b.nrows() {
                         self.charge(1, span)?;
                         a.push_record(&b.row_record(r).unwrap());
@@ -1881,13 +1960,18 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     Ok(Value::Table(a))
                 }
                 (Value::Table(mut a), Value::Record(r)) => {
+                    let new_cols = r.iter().filter(|(key, _)| a.col_index(key).is_none()).count();
+                    self.charge_cells(new_cols, a.nrows(), span)?;
+                    self.charge_cells(a.ncols().saturating_add(new_cols), 1, span)?;
                     a.push_record(&r);
                     Ok(Value::Table(a))
                 }
                 (Value::String(a), Value::String(b)) => {
+                    self.charge_bytes(a.len().saturating_add(b.len()), span)?;
                     Ok(with alloc = alloc { concat_text(a.as_ref(), b.as_ref()) })
                 }
                 (Value::Binary(a), Value::Binary(b)) => {
+                    self.charge_bytes(a.len().saturating_add(b.len()), span)?;
                     with alloc = alloc {
                         let mut out = Scoped::new(Vec::with_capacity(a.len() + b.len()), alloc);
                         out.extend_from_slice(a.as_ref());
@@ -1939,23 +2023,26 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         }
     }
 
+    fn eval_callable_body(&mut self, body: &Block<'a>) -> Result<Value<'a>, Control<'a>> {
+        let mut last = Value::Nothing;
+        for stmt in body.stmts.iter() {
+            match self.eval_stmt(stmt, false, None) {
+                Ok(v) => last = v,
+                Err(Control::Return(v)) => return Ok(v),
+                Err(ctrl) => return Err(ctrl),
+            }
+        }
+        Ok(last)
+    }
+
     pub(crate) fn invoke_closure(
         &mut self,
         closure: &ClosureData<'a>,
         args: &[Value<'a>],
         input: Value<'a>,
-        span: Span,
+        _span: Span,
     ) -> Result<Value<'a>, Control<'a>> {
         let alloc = self.alloc;
-        if self.call_depth >= MAX_CALL_DEPTH {
-            return Err(Control::Error(ShellError::new(
-                ErrorKind::Budget,
-                span,
-                "maximum call depth exceeded",
-                alloc,
-            )));
-        }
-        self.call_depth += 1;
         let saved_vars = self.state.vars.fork();
         let saved_input = core::mem::replace(&mut self.current_input, input.share());
         let next_row = if closure.params.is_empty() && !matches!(input, Value::Nothing) {
@@ -1976,29 +2063,10 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         }
         self.state.vars = c_vars;
 
-        let mut last = Value::Nothing;
-        let mut res: Result<Value<'a>, Control<'a>> = Ok(Value::Nothing);
-        for stmt in closure.body.stmts.iter() {
-            match self.eval_stmt(stmt, false, None) {
-                Ok(v) => last = v,
-                Err(Control::Return(v)) => {
-                    res = Ok(v);
-                    break;
-                }
-                Err(ctrl) => {
-                    res = Err(ctrl);
-                    break;
-                }
-            }
-        }
-        if res.is_ok() {
-            res = Ok(last);
-        }
-
+        let res = self.eval_callable_body(&closure.body);
         self.state.vars = saved_vars;
         self.current_input = saved_input;
         self.row_ctx = saved_row;
-        self.call_depth -= 1;
         res
     }
 
@@ -2030,7 +2098,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             match arg {
                 CallArg::Positional(e) => {
                     let v = self.eval_expr_inner(e, Value::Nothing, false)?;
-                    with alloc = alloc { ext_args.push(value_to_ext_arg(&v)); }
+                    let arg = with alloc = alloc { value_to_ext_arg(&v) };
+                    self.charge_bytes(arg.len(), e.span)?;
+                    with alloc = alloc { ext_args.push(arg); }
                 }
                 CallArg::Flag { name, short, value, .. } => {
                     with alloc = alloc {
@@ -2040,7 +2110,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
                     }
                     if let Some(ve) = value {
                         let v = self.eval_expr_inner(ve, Value::Nothing, false)?;
-                        with alloc = alloc { ext_args.push(value_to_ext_arg(&v)); }
+                        let arg = with alloc = alloc { value_to_ext_arg(&v) };
+                        self.charge_bytes(arg.len(), ve.span)?;
+                        with alloc = alloc { ext_args.push(arg); }
                     }
                 }
             }
@@ -2057,6 +2129,9 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             }
         };
 
+        if let Some(bytes) = &stdin {
+            self.charge_bytes(bytes.len(), call.head_span)?;
+        }
         let mut env_pairs = Scoped::new(with alloc = alloc { Vec::with_capacity(self.state.env.len()) }, alloc);
         with alloc = alloc { self.state.env.collect_entries(&mut env_pairs); }
         env_pairs.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
@@ -2146,20 +2221,18 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         // Append invocation args onto the expanded head call if applicable.
         if parsed.stmts.len() == 1 && !call.args.is_empty() {
             if let Stmt::Expr(expr) = &mut parsed.stmts[0] {
-                match &mut expr.kind {
-                    ExprKind::Call(target_call) => {
-                        for a in call.args.iter() {
-                            with alloc = alloc { target_call.args.push(a.clone()); }
-                        }
+                if let ExprKind::Call(target) = &mut expr.kind {
+                    for arg in call.args.iter() {
+                        with alloc = alloc { target.args.push(arg.clone()); }
                     }
-                    ExprKind::Pipeline(stages) if !stages.is_empty() => {
-                        if let ExprKind::Call(first_call) = &mut stages[0].kind {
-                            for a in call.args.iter() {
-                                with alloc = alloc { first_call.args.push(a.clone()); }
+                } else if let ExprKind::Pipeline(stages) = &mut expr.kind {
+                    if let Some(first) = stages.as_mut_slice().first_mut() {
+                        if let ExprKind::Call(target) = &mut first.kind {
+                            for arg in call.args.iter() {
+                                with alloc = alloc { target.args.push(arg.clone()); }
                             }
                         }
                     }
-                    _ => {}
                 }
             }
         }
@@ -2195,14 +2268,6 @@ impl<'a, 'm> Evaluator<'a, 'm> {
         input: Value<'a>,
     ) -> Result<Value<'a>, Control<'a>> {
         let alloc = self.alloc;
-        if self.call_depth >= MAX_CALL_DEPTH {
-            return Err(Control::Error(ShellError::new(
-                ErrorKind::Budget,
-                call.head_span,
-                "maximum call depth exceeded",
-                alloc,
-            )));
-        }
 
         // Evaluate all call arguments in the caller's scope before entering the callee.
         let mut pos_vals = Scoped::new(Vec::new(), alloc);
@@ -2319,34 +2384,14 @@ impl<'a, 'm> Evaluator<'a, 'm> {
             callee_vars.insert(param.name.share(), VarSlot { value: bound, mutable: false });
         }
 
-        self.call_depth += 1;
         let saved_vars = core::mem::replace(&mut self.state.vars, callee_vars);
         let saved_input = core::mem::replace(&mut self.current_input, input);
         let saved_row = self.row_ctx.take();
 
-        let mut last = Value::Nothing;
-        let mut res: Result<Value<'a>, Control<'a>> = Ok(Value::Nothing);
-        for stmt in def.body.stmts.iter() {
-            match self.eval_stmt(stmt, false, None) {
-                Ok(v) => last = v,
-                Err(Control::Return(v)) => {
-                    res = Ok(v);
-                    break;
-                }
-                Err(ctrl) => {
-                    res = Err(ctrl);
-                    break;
-                }
-            }
-        }
-        if res.is_ok() {
-            res = Ok(last);
-        }
-
+        let res = self.eval_callable_body(&def.body);
         self.state.vars = saved_vars;
         self.current_input = saved_input;
         self.row_ctx = saved_row;
-        self.call_depth -= 1;
         res
     }
 
@@ -2397,6 +2442,39 @@ impl<'a, 'm> Evaluator<'a, 'm> {
 // =============================================================================
 // Helpers
 // =============================================================================
+
+fn floor_quotient<'a>(a: i64, b: i64, span: Span, alloc: Alloc<'a>) -> Result<i64, Control<'a>> {
+    if b == 0 {
+        return Err(Control::Error(ShellError::new(
+            ErrorKind::DivisionByZero, span, "division by zero", alloc,
+        )));
+    }
+    let q = a.checked_div(b).ok_or_else(|| {
+        Control::Error(ShellError::new(ErrorKind::Overflow, span, "division overflow", alloc))
+    })?;
+    // A nonzero remainder excludes i64::MIN as the truncated quotient.
+    let r = a % b;
+    Ok(if r != 0 && ((r < 0) != (b < 0)) { q - 1 } else { q })
+}
+
+fn scale_unit<'a>(
+    value: i64,
+    factor: f64,
+    span: Span,
+    alloc: Alloc<'a>,
+    scale: impl FnOnce(f64, f64) -> f64,
+) -> Result<i64, Control<'a>> {
+    // Converting i64::MAX to f64 would round even an identity operation to 2^63.
+    if factor == 1.0 {
+        Ok(value)
+    } else if factor == -1.0 {
+        value.checked_neg().ok_or_else(|| {
+            Control::Error(ShellError::new(ErrorKind::Overflow, span, "unit overflow", alloc))
+        })
+    } else {
+        integer_result(scale(value as f64, factor), span, alloc)
+    }
+}
 
 fn concat_text<'a>(left: &str, right: &str) -> Value<'a> using alloc: Alloc<'a> {
     let mut out = Scoped::new(String::with_capacity(left.len() + right.len()), alloc);

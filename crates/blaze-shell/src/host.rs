@@ -39,8 +39,8 @@ const STOP_GRACE: Duration = Duration::from_secs(2);
 /// After `SIGKILL` reached the group, how long the run waits for the child to be reaped before
 /// it reports the child unreaped (stuck in the kernel) instead of waiting forever.
 const REAP_AFTER_KILL: Duration = Duration::from_secs(5);
-/// Most bytes kept of one external run's stdout; the reader stops there and the program meets a
-/// closed pipe, which its outcome shows (`SIGPIPE`).
+/// Most bytes kept of one external run's stdout. A byte beyond this fails capture even
+/// when the writer already exited successfully before the pipe closed.
 const MAX_STDOUT_BYTES: usize = 16 << 20;
 /// Most bytes kept of one external run's stderr (as [`MAX_STDOUT_BYTES`]).
 const MAX_STDERR_BYTES: usize = 4 << 20;
@@ -287,16 +287,15 @@ fn handle_request(
         Request::SpawnExternal { program, args, cwd, env, stdin, mode, forced_external } => {
             // Fast in-process `libbgit` execution for `bgit` and natively-backed `git` commands
             // (zero fork/exec; bypassed on explicit `^git` / `^bgit` escape or piped stdin).
-            if !forced_external
-                && stdin.is_none()
-                && let Some(res) = try_run_in_process_bgit(
+            if !forced_external && stdin.is_none() {
+                if let Some(res) = try_run_in_process_bgit(
                     program.as_str(),
                     args.as_slice(),
                     cwd.as_str(),
                     mode == ExternalMode::Interactive,
-                )
-            {
-                return Answer::External(res);
+                ) {
+                    return Answer::External(res);
+                }
             }
             if mode == ExternalMode::Interactive && opts.allow_interactive_pty {
                 if let Some(first) = &found.interactive_spawn {
@@ -334,7 +333,9 @@ fn handle_request(
                 // deadline (rule 18).
                 let bound = match (mode, opts.watch) {
                     (ExternalMode::Interactive, Some(_)) => RunBound::Watched,
-                    _ => RunBound::Deadline(opts.capture_deadline),
+                    (ExternalMode::Interactive, None) | (ExternalMode::Capture, _) => {
+                        RunBound::Deadline(opts.capture_deadline)
+                    }
                 };
                 let run = ExternalRun {
                     program: program.as_str(),
@@ -395,10 +396,10 @@ pub fn resolve_path(raw: &str, cwd: &str, home: &str) -> PathBuf {
     if raw == "~" && !home.is_empty() {
         return PathBuf::from(home);
     }
-    if let Some(rest) = raw.strip_prefix("~/")
-        && !home.is_empty()
-    {
-        return Path::new(home).join(rest);
+    if !home.is_empty() {
+        if let Some(rest) = raw.strip_prefix("~/") {
+            return Path::new(home).join(rest);
+        }
     }
     let p = Path::new(raw);
     if p.is_absolute() { p.to_path_buf() } else { Path::new(cwd).join(p) }
@@ -748,10 +749,10 @@ fn read_hostname() -> String {
             .take_while(|&&b| b != 0)
             .copied()
             .collect();
-        if let Ok(s) = String::from_utf8(bytes)
-            && !s.is_empty()
-        {
-            return s;
+        if let Ok(s) = String::from_utf8(bytes) {
+            if !s.is_empty() {
+                return s;
+            }
         }
     }
     std::env::var("HOSTNAME").unwrap_or_else(|_| "localhost".to_owned())
@@ -1015,8 +1016,8 @@ impl ChildRun {
 /// (to the next stop step's time at most) and never polls.
 enum RunEvent {
     Chunk(RunChunk),
-    /// One of the two output pipes reached its end (or its byte cap).
-    PipeClosed,
+    /// Only EOF proves this stream is complete.
+    PipeClosed(Result<(), String>),
     /// The reaper thread's `wait` returned.
     Reaped(std::io::Result<ExitStatus>),
     /// [`RunWatch::cancel`].
@@ -1037,6 +1038,7 @@ struct Stop {
 #[derive(Clone, Copy)]
 enum StopWhy {
     Cancelled,
+    CaptureFailed,
     DeadlinePassed { after: Duration, limit: Duration },
 }
 
@@ -1072,9 +1074,7 @@ fn run_child(
     let (tx, rx) = mpsc::channel::<RunEvent>();
     let cancel_first = watch.is_some_and(|w| w.attach(program, pid, tx.clone()));
 
-    if let Some(input) = stdin_bytes
-        && let Some(mut pipe) = child.stdin.take()
-    {
+    if let (Some(input), Some(mut pipe)) = (stdin_bytes, child.stdin.take()) {
         let data = input.to_vec();
         // A program that exits without reading its input closes the pipe: the write's error
         // is that, and the program's outcome says how it ended.
@@ -1104,6 +1104,7 @@ fn run_child(
         RunBound::Deadline(limit) => Some((started + limit, limit)),
     };
     let mut chunks: Vec<RunChunk> = Vec::new();
+    let mut capture_errors = Vec::new();
     let mut reaped: Option<ExitStatus> = None;
     let mut stop: Option<Stop> = None;
     let mut status_before_stop: Option<Result<ChildStatus, Box<ExternalError>>> = None;
@@ -1138,7 +1139,19 @@ fn run_child(
                 }
                 chunks.push(chunk);
             }
-            Ok(RunEvent::PipeClosed) => pipes_open = pipes_open.saturating_sub(1),
+            Ok(RunEvent::PipeClosed(result)) => {
+                pipes_open -= 1;
+                if let Err(reason) = result {
+                    capture_errors.push(reason);
+                    // A watched child can ignore a broken pipe and keep running indefinitely.
+                    if stop.is_none() {
+                        match begin_stop(StopWhy::CaptureFailed, SIGTERM, reaped.is_some()) {
+                            Ok(s) => stop = Some(s),
+                            Err(e) => break Err(e),
+                        }
+                    }
+                }
+            }
             Ok(RunEvent::Reaped(Ok(status))) => reaped = Some(status),
             Ok(RunEvent::Reaped(Err(e))) => {
                 break Err(ExternalError::Wait { program: program.to_owned(), pid, errno: e.raw_os_error() });
@@ -1201,19 +1214,29 @@ fn run_child(
         (Some(Stop { why: StopWhy::DeadlinePassed { after, limit }, .. }), _) => {
             ExternalOutcome::DeadlinePassed { after: Nanos(nanos_of(after)), limit: Nanos(nanos_of(limit)) }
         }
-        (None, Some(status)) => match (status.code(), status.signal()) {
+        (None | Some(Stop { why: StopWhy::CaptureFailed, .. }), Some(status)) => match (status.code(), status.signal()) {
             (Some(code), _) => ExternalOutcome::Exited(code),
             (None, Some(signal)) => ExternalOutcome::Signaled(signal),
             // An exit status is a code or a signal; a stopped child is not reaped by `wait`.
             (None, None) => unreachable!("`wait` returned a status with neither a code nor a signal"),
         },
-        (None, None) => unreachable!("the wait ends only with the child reaped or stopped"),
+        (None | Some(Stop { why: StopWhy::CaptureFailed, .. }), None) => {
+            unreachable!("the wait ends only with the child reaped or stopped")
+        }
     };
+    // Reap before reporting incomplete capture. A stopped run deliberately keeps its prefix.
+    if matches!(stop, Some(Stop { why: StopWhy::CaptureFailed, .. })) {
+        return Err(ExternalError::Failed {
+            program: program.to_owned(),
+            outcome,
+            stderr: capture_errors.join("; "),
+        });
+    }
     let blaze_profile = match snapshot {
         Snapshot::Take { blaze_profile_in } if program_base(program) == "blaze" => {
             Some(Path::new(blaze_profile_in).join(blaze_paths::checkout::PROFILE))
         }
-        _ => None,
+        Snapshot::Take { .. } | Snapshot::Skip => None,
     };
     let end = ExternalEnd {
         program: program.to_owned(),
@@ -1241,24 +1264,31 @@ fn spawn_reader(
     thread::spawn(move || {
         let mut total = 0usize;
         let mut buf = [0u8; 8192];
-        while total < cap {
+        let result = loop {
             match pipe.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => break Ok(()),
                 Ok(n) => {
-                    total += n;
-                    let chunk = RunChunk { at_ns: nanos_of(started.elapsed()), stream, bytes: buf[..n].to_vec() };
-                    // The run stopped listening (it ended): nothing more to deliver.
-                    if tx.send(RunEvent::Chunk(chunk)).is_err() {
-                        return;
+                    let kept = n.min(cap - total);
+                    if kept != 0 {
+                        total += kept;
+                        let chunk = RunChunk {
+                            at_ns: nanos_of(started.elapsed()),
+                            stream,
+                            bytes: buf[..kept].to_vec(),
+                        };
+                        if tx.send(RunEvent::Chunk(chunk)).is_err() {
+                            return;
+                        }
+                    }
+                    if kept != n {
+                        break Err(format!("{} exceeded the {cap}-byte capture limit", stream.as_str()));
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                // A read error ends this pipe as its end does; the outcome says how the
-                // program ended.
-                Err(_) => break,
+                Err(e) => break Err(format!("reading {} failed: {e}", stream.as_str())),
             }
-        }
-        let _ = tx.send(RunEvent::PipeClosed);
+        };
+        let _ = tx.send(RunEvent::PipeClosed(result));
     });
 }
 
@@ -1416,7 +1446,7 @@ pub enum ExternalError {
     Signal { program: String, pid: u32, signal: i32, errno: blaze_sys::Errno },
     /// `SIGKILL` reached the group and the child was still not reaped [`REAP_AFTER_KILL`] later.
     Unreaped { program: String, pid: u32, after: Duration },
-    /// A program the shell runs for itself (`ps`) ended other than with exit 0.
+    /// Output capture failed, or a program the shell runs for itself failed.
     Failed { program: String, outcome: ExternalOutcome, stderr: String },
     /// `ps -p <pid>` printed something other than the four fields asked for.
     PsUnreadable { pid: u32, output: String },
@@ -1430,7 +1460,11 @@ impl ExternalError {
         match self {
             ExternalError::Spawn { errno, .. } => Some(ExternalOutcome::SpawnFailed { errno: errno.unwrap_or(0) }),
             ExternalError::Failed { outcome, .. } => Some(*outcome),
-            _ => None,
+            ExternalError::Wait { .. }
+            | ExternalError::Signal { .. }
+            | ExternalError::Unreaped { .. }
+            | ExternalError::PsUnreadable { .. }
+            | ExternalError::SecondForegroundCommand { .. } => None,
         }
     }
 }
@@ -1985,6 +2019,32 @@ mod tests {
     fn is_gone(pid: u32) -> bool {
         let pid = i32::try_from(pid).expect("a pid fits pid_t");
         blaze_sys::posix::signal::kill(pid, 0) == Err(blaze_sys::Errno::Srch)
+    }
+
+    #[test]
+    fn capture_requires_eof_at_the_limit() {
+        for input in [b"abc".as_slice(), b"abcd".as_slice()] {
+            let (tx, rx) = mpsc::channel();
+            spawn_reader(input, OutputStream::Stdout, 3, Instant::now(), tx);
+            let Ok(RunEvent::Chunk(chunk)) = rx.recv() else { panic!("missing output") };
+            assert_eq!(chunk.bytes.as_slice(), b"abc");
+            let Ok(RunEvent::PipeClosed(result)) = rx.recv() else { panic!("missing close") };
+            assert_eq!(result.is_ok(), input.len() == 3);
+        }
+    }
+
+    #[test]
+    fn capture_reports_read_failure_instead_of_eof() {
+        struct Broken;
+        impl Read for Broken {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("pipe failed"))
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        spawn_reader(Broken, OutputStream::Stderr, 3, Instant::now(), tx);
+        let Ok(RunEvent::PipeClosed(Err(reason))) = rx.recv() else { panic!("missing error") };
+        assert!(reason.contains("stderr") && reason.contains("pipe failed"));
     }
 
     #[test]
