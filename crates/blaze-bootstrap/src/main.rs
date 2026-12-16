@@ -8,6 +8,7 @@
 #![register_tool(blaze)]
 #![deny(unsafe_code)]
 
+#[cfg(not(target_os = "windows"))]
 #[expect(unsafe_code, reason = "host executable mappings, guest entry and lazy ABI dispatch")]
 mod jit;
 mod output;
@@ -140,6 +141,15 @@ fn drive<'a>(
                 )));
             }
         }
+    }
+    // The bootstrap runner relies on POSIX executable mappings and pthread TLS.
+    // Windows JIT execution lives in the Stage 2 CLI and its separate launcher.
+    #[cfg(target_os = "windows")]
+    if guest.is_some() {
+        return Err(BootstrapError::Target(fmt_msg(
+            format_args!("blaze-bootstrap run is unavailable on Windows. Use blaze-bootstrap build or the Stage 2 blaze run command."),
+            alloc,
+        )));
     }
     let changes = if let Some(path) = args.check_changes.as_ref() {
         let manifest = path.as_str();
@@ -1835,7 +1845,7 @@ mod run_tests {
         let host = TargetSpec::host_default();
         let other = match host {
             TargetSpec::MacosArm64 => TargetSpec::LinuxArm64,
-            TargetSpec::LinuxArm64 | TargetSpec::LinuxX86_64 => TargetSpec::MacosArm64,
+            TargetSpec::LinuxArm64 | TargetSpec::LinuxX86_64 | TargetSpec::WindowsArm64 => TargetSpec::MacosArm64,
         };
         let args = [
             "run", "--manifest-path", "nonexistent/Cargo.toml", "--target", other.triple(),
@@ -1846,14 +1856,17 @@ mod run_tests {
         assert!(matches!(result, Err(BootstrapError::Target(msg)) if msg.contains(host.triple())));
     }
 
+    #[cfg(not(target_os = "windows"))]
     struct Workspace(PathBuf);
 
+    #[cfg(not(target_os = "windows"))]
     impl Drop for Workspace {
         fn drop(&mut self) {
             crate::must_ok(fs::remove_dir_all(&self.0), "remove the private JIT test workspace");
         }
     }
 
+    #[cfg(not(target_os = "windows"))]
     #[test]
     fn disk_and_pack_modules_follow_the_virtual_root() -> std::io::Result<()> {
         use blaze_pack::pack::{Builder, Kind, Limits};

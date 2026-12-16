@@ -113,6 +113,13 @@ fn can_discover_instance(count: usize, depth: usize) -> bool {
 /// Upper bound on demand-driven `Outcome::Need` settle rounds when checking a single body.
 const MAX_CHECK_ROUNDS: usize = 16;
 
+/// Direct call forms accepted by the bootstrap JIT's entry stub.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EntryKind {
+    RustMain,
+    CMain,
+}
+
 // Records a nonempty original TrapSource table. Inlining and MidOpt each
 // bind its ordinals before rewriting instructions.
 pub(crate) const HAS_TRAPS: u32 = 1;
@@ -5002,6 +5009,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         item: ItemKey,
         ground: &mut PortableTys<'n>,
         seen: &mut Reachability<'_, 'n>,
+        lazy: bool,
         alloc: Alloc<'n>,
     ) -> Result<Entry, BootstrapError<'n>> {
         let refuse = |why: &str| BootstrapError::Front(fmt_msg(format_args!("invalid `main`: {why}"), alloc));
@@ -5045,9 +5053,14 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         if !sig.inputs.is_empty() || sig.header.safety != blaze_typeck::Safety::Safe {
             return Err(refuse("expected a safe Rust function with no arguments"));
         }
-        if !self.std_linked {
+        // The lazy runner calls main directly. Only the standalone startup
+        // stub passes a typed Rust main to lang_start for Termination.
+        if lazy || !self.std_linked {
             if matches!(node, PNode::Tuple(fields) if fields.len == 0) || matches!(node, PNode::Never) {
                 return Ok(Entry::RustMain { main });
+            }
+            if lazy {
+                return Err(refuse("the bootstrap JIT requires Rust main to return () or !"));
             }
             return Err(refuse("Rust entry without std must return () or !"));
         }
@@ -9748,7 +9761,7 @@ pub fn compile_reachable<'a>(
     let Some(mut state) = prepare_lowering(names, crates, sources, extra_envs, bin_krate, persistent, check_items,
         work, false, progress)? else { return Ok(None) };
     walk(&mut state, crates, persistent, heap, runner, trace, progress, None, work)?;
-    let Lowering { world, seen, mut functions, statics, entry_symbol, entry_kind, seen_statics, tables, .. } = state;
+    let Lowering { world, seen, mut functions, statics, entry, seen_statics, tables, .. } = state;
     let alloc = world.alloc;
     let mut outlines = Outlines {
         items: Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: Some(world.checked_bodies.len()) }),
@@ -9757,7 +9770,7 @@ pub fn compile_reachable<'a>(
     };
     let world = seen.compile_world(&world, &mut functions, &mut outlines, work)?;
     let emit = EmitData {
-        entry_symbol, entry_kind, functions, statics,
+        entry, functions, statics,
         files: outlines.files,
         static_symbols: seen_statics.names,
         vtable_symbols: tables.symbols,
@@ -9851,7 +9864,7 @@ pub fn with_lazy_front<'a, T>(
         files: Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: None }),
         temporary: blaze_own::HeapArena::new(),
     };
-    run(front.state.entry_symbol, front.state.entry_kind, &mut front)
+    run(main, kind, &mut front)
 }
 
 impl<'s, 'a, R: BodyRunner> LazyFront<'a> for OnDemand<'s, 'a, R> {
@@ -9998,6 +10011,7 @@ fn prepare_lowering<'s, 'a>(
     extra_envs: &'s ExtraCrateEnvs<'a>,
     bin_krate: usize,
     persistent: &'a blaze_own::HeapArena,
+    heap: &'a blaze_own::Heap,
     check_items: Option<&[CheckItem<'_>]>,
     work: Alloc<'s>,
     lazy: bool,
@@ -10751,7 +10765,8 @@ fn walk<'a>(
                         alloc,
                     )));
                 }
-                with alloc = seen.storage { seen.bindings.push(Binding::Foreign(explicit.unwrap_or(fn_name))); }
+                let name = world.foreign_name(instance.item, explicit.unwrap_or(fn_name))?;
+                with alloc = seen.storage { seen.bindings.push(Binding::Foreign(name)); }
                 continue;
             }
             let export_c_name = explicit;

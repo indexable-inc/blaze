@@ -32,7 +32,7 @@ use blaze_typeck::ItemKey;
 
 use crate::cache::{COMPILER_CODEGEN_VERSION, FnCodeCache, compute_fn_cache_key};
 use crate::error::{BootstrapError, fmt_msg};
-use crate::front::{Binding, CompiledFn, EmitData, EntryKind, HAS_TRAPS, LazyBody};
+use crate::front::{Binding, CompiledFn, CompiledProgram, EmitData, HAS_TRAPS, LazyBody};
 use crate::guarded::Buffer;
 use crate::target::TargetSpec;
 
@@ -684,6 +684,13 @@ pub fn tls_descriptor() -> Symbol {
     Symbol(ContentId::of("blaze-bootstrap TLS runtime 1", b"descriptor").0)
 }
 
+fn target_tls_descriptor(target: TargetSpec) -> Symbol {
+    match target {
+        TargetSpec::WindowsArm64 => blaze_code::tls::windows_descriptor(),
+        TargetSpec::MacosArm64 | TargetSpec::LinuxArm64 | TargetSpec::LinuxX86_64 => tls_descriptor(),
+    }
+}
+
 pub fn tls_ender() -> Symbol {
     Symbol(ContentId::of("blaze-bootstrap TLS runtime 1", b"ender").0)
 }
@@ -1304,7 +1311,7 @@ fn emit_one<'a>(
     let (bytes, _) = encode_function(
         verified, &names, runtime, tier, traps, display_name, target, cache, position, scratch, alloc,
     )?;
-    Ok((bytes, tier))
+    Ok((bytes, tier, code_len))
 }
 
 /// Key the exact body and symbol directory consumed by the emitter, including
@@ -1443,14 +1450,15 @@ pub fn emit_one_record<'a>(
             )));
         }
     }
-    let dir = LazyDirectory { body, items, getter: tls_getter(), descriptor: tls_descriptor() };
+    let dir = LazyDirectory { body, items, getter: tls_getter(), descriptor: target_tls_descriptor(target) };
     let f = &body.function;
     let verified = f.func.verified();
     let tier = if verified.view().head.attrs & FnAttrs::NAKED != 0 { Tier::Fast } else { requested };
     let position = |item, site| body.source_position(item, site);
-    encode_function(
+    let (bytes, _) = encode_function(
         verified, &dir, &dir, tier, f.traps, f.display_name, target, cache, position, scratch, alloc,
-    )
+    )?;
+    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -1557,7 +1565,7 @@ mod cache_tests {
         let mut runtime = BootstrapDeclares {
             shapes: ShapeDeduper::new_in(alloc),
             view: &view, program: &program, files: Buffer::new_in(alloc), items,
-            descriptor: Symbol([2; 32]), getter: Symbol([3; 32]),
+            descriptor: target_tls_descriptor(target), getter: tls_getter(),
         };
         let target = TargetSpec::LinuxArm64;
         with alloc = alloc {
@@ -1730,7 +1738,8 @@ mod cache_tests {
         let arena = HeapArena::new();
         let alloc = arena.alloc();
         let cache = memory_cache();
-        let cold = emit(2, Some(&cache), alloc);
+        let target = TargetSpec::LinuxArm64;
+        let cold = emit(target, 2, Some(&cache), alloc);
         assert_eq!(cache.stats(), FnCacheStats { hits: 0, misses: 1, stores: 1, corrupt: 0 });
         let warm = emit(target, 2, Some(&cache), alloc);
         assert_eq!(cache.stats(), FnCacheStats { hits: 1, misses: 1, stores: 1, corrupt: 0 });
@@ -1836,10 +1845,10 @@ pub fn emit_and_link<'a, R: ExportRunner>(
     }
     let mut runtime = BootstrapDeclares {
         shapes: ShapeDeduper::new_in(declarations.alloc()),
-        view,
-        program,
+        view: &view,
+        program: &program,
         files,
-        descriptor: tls_descriptor(),
+        descriptor: target_tls_descriptor(target),
         getter: tls_getter(),
         items: Map::new(MapOpts {
             hasher: FixedState,
@@ -1959,13 +1968,15 @@ pub fn emit_and_link<'a, R: ExportRunner>(
         }
     }
 
-    let tls = if has_tls {
+    let tls = if indexed_runtime {
         let ender_symbol = tls_ender();
         let (getter, ender) = tls_records(target, alloc)?;
-        encoded_records.push((getter, Tier::Optimized));
-        symbol_names.push((runtime.getter, "tls_getter"));
-        encoded_records.push((ender, Tier::Optimized));
-        symbol_names.push((ender_symbol, "tls_ender"));
+        encoded_records.push((runtime.getter, getter, Tier::Optimized));
+        encoded_records.push((ender_symbol, ender, Tier::Optimized));
+        if named {
+            symbol_names.push((runtime.getter, "tls_getter"));
+            symbol_names.push((ender_symbol, "tls_ender"));
+        }
         Some(TlsRuntime { descriptor: runtime.descriptor, ender: ender_symbol })
     } else {
         None

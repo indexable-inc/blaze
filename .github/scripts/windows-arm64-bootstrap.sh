@@ -70,6 +70,14 @@ check_closure aarch64-pc-windows-msvc
 check_closure aarch64-pc-windows-msvc --target aarch64-pc-windows-msvc
 check_closure aarch64-unknown-linux-gnu --target aarch64-unknown-linux-gnu
 
+# The Stage 1 lazy runner needs POSIX mappings and TLS. Reject it before
+# opening the workspace. The Stage 2 job exercises the Windows JIT launcher.
+if diagnostic=$("$compiler" run --manifest-path nonexistent/Cargo.toml 2>&1); then
+  echo "::error::unexpected bootstrap JIT execution on Windows" >&2
+  exit 1
+fi
+[[ "$diagnostic" == *'blaze-bootstrap run is unavailable on Windows'* ]]
+
 # Resolve the CLI as well, including Windows-only edges in the workspace lockfile.
 "$compiler" build -p blaze-cli --bin blaze --print-closure > "$out/cli-closure.txt"
 grep -Eq 'target blaze-spawn .*blaze_sys=' "$out/cli-closure.txt"
