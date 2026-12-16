@@ -4,13 +4,13 @@
 //!
 //! `Cargo.lock` is a file blaze did not write, so its size is bounded before it is decoded, its
 //! package count before the packages are read, and every dependency entry must name exactly one
-//! package of the file. Every refusal names the package and the line of its `[[package]]` (rule
-//! 19). Every owner is in the allocator the caller passes.
+//! package of the file. Package refusals name the package or selector and the offending line
+//! (rule 19). Every owner is in the allocator the caller passes.
 //!
 //! What the formats say (cargo's `src/cargo/core/resolver/encode.rs`, the lock's documented
 //! shape): `version = 3` or `4` at the top (none: format 1 or 2); a `[[package]]` per package
 //! with `name`, `version`, `source` (none for a workspace member or a path dependency),
-//! `checksum` (a registry package's sha256, hex; format 1 keeps them in `[metadata]` as
+//! `checksum` (a registry package's sha256, hex; formats 1 and 2 accept them in `[metadata]` as
 //! `"checksum NAME VERSION (SOURCE)" = "HEX"`), and `dependencies`, each `NAME`, or
 //! `NAME VERSION` where the name alone is ambiguous, or `NAME VERSION (SOURCE)` where that is
 //! too. Format 4 escapes a git reference's query; the text is kept as written here.
@@ -119,6 +119,12 @@ pub struct Lock<'a> {
     by_name: Vec<LockId, Alloc<'a>>,
 }
 
+enum EntryMatch {
+    None,
+    One(LockId),
+    Ambiguous,
+}
+
 /// Why a `Cargo.lock` was not read: each names the package and its line, or the place.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum LockRefused<'a> {
@@ -126,7 +132,7 @@ pub enum LockRefused<'a> {
     TooMany { packages: usize },
     NotUtf8 { at: usize },
     NotToml(blaze_toml::Error),
-    /// `[[package]]` at `line` (named `package`, empty when it has no name) is malformed: `why`
+    /// A package or metadata entry at `line` (named `package`, empty when it has no name) is malformed: `why`
     /// says how, `value` the text that was refused (empty when none).
     Bad { line: u32, package: Text<'a>, why: &'static str, value: Text<'a> },
     /// The package at `line` depends on `dep`, which names no package of the lock, or more
@@ -184,15 +190,13 @@ impl<'a> Lock<'a> {
             let mut packages: Vec<LockPackage<'a>, Alloc<'a>> = Vec::with_capacity_in(count, alloc);
             // Each package's dependency entries, as written, read once the packages are all known.
             let mut wanted: Vec<Vec<&str, Alloc<'a>>, Alloc<'a>> = Vec::with_capacity_in(count, alloc);
+            // Count forward through packages and then metadata. A line_col per table was quadratic.
+            let mut lines = Lines { at: 0, line: 1 };
             if let Some(listed) = listed {
                 if !listed.is_array() {
                     let (line, _) = listed.line_col();
                     return Err(bad(line, "", "`package` is not an array of tables", "", alloc));
                 }
-                // Lines counted forward from the last table, never from the file's start: the
-                // tables come in the text's order, so the whole count is one walk of the text (a
-                // `line_col` per table was quadratic: 32 ms of tempo's 34 ms read).
-                let mut lines = Lines { at: 0, line: 1 };
                 for table in listed.children() {
                     let line = lines.at(text, table.span().start);
                     if !table.is_table() {
@@ -235,25 +239,43 @@ impl<'a> Lock<'a> {
                     wanted.push(deps);
                 }
             }
-            // Format 1 and 2 keep checksums in `[metadata]`: `"checksum NAME VERSION (SOURCE)"`.
-            if let Some(metadata) = root.get("metadata") {
-                for entry in metadata.children() {
-                    let Some(rest) = entry.key().strip_prefix("checksum ") else { continue };
-                    let Some(sum) = entry.as_str() else { continue };
-                    if sum == "<none>" {
-                        continue;
-                    }
-                    if let Some(at) = find_entry(&packages, rest) {
-                        packages[at].checksum = Checksum::Sha256(text_in(sum));
-                    }
-                }
-            }
-            let mut by_name = Vec::with_capacity_in(packages.len(), alloc);
+            let mut by_name: Vec<LockId, Alloc<'a>> = Vec::with_capacity_in(packages.len(), alloc);
             for at in 0..packages.len() {
                 by_name.push(LockId(narrow(at)));
             }
             by_name.sort_by(|a, b| packages[a.index()].name.as_str().cmp(packages[b.index()].name.as_str()));
             let mut lock = Lock { format, packages, by_name };
+            // Legacy checksums may fill a missing value only for a unique package.
+            if let Some(metadata) = root.get("metadata") {
+                for entry in metadata.children() {
+                    let Some(rest) = entry.key().strip_prefix("checksum ") else { continue };
+                    let line = lines.at(text, entry.span().start);
+                    match format.0 {
+                        Some(v) if v >= 3 => return Err(bad(line, rest, "has a `[metadata]` checksum entry in a v3+ lock", rest, alloc)),
+                        Some(_) | None => {}
+                    }
+                    let Some(sum) = entry.as_str() else { continue };
+                    if sum == "<none>" {
+                        continue;
+                    }
+                    match lock.select_entry(rest) {
+                        EntryMatch::None => {}
+                        EntryMatch::Ambiguous => {
+                            return Err(bad(line, rest, "matches more than one package in `[metadata]` checksum", rest, alloc));
+                        }
+                        EntryMatch::One(id) => {
+                            let package = &mut lock.packages[id.index()];
+                            match package.checksum {
+                                Checksum::Sha256(_) => {
+                                    let why = "has a `[metadata]` checksum that overrides an existing checksum";
+                                    return Err(bad(line, package.name.as_str(), why, rest, alloc));
+                                }
+                                Checksum::Absent => package.checksum = Checksum::Sha256(text_in(sum)),
+                            }
+                        }
+                    }
+                }
+            }
             for (at, entries) in wanted.iter().enumerate() {
                 let mut found = Vec::with_capacity_in(entries.len(), alloc);
                 for entry in entries.iter() {
@@ -287,15 +309,22 @@ impl<'a> Lock<'a> {
     /// The one package a dependency entry names (`NAME`, `NAME VERSION` or
     /// `NAME VERSION (SOURCE)`); `None` for none or more than one.
     pub fn entry(&self, entry: &str) -> Option<LockId> {
+        match self.select_entry(entry) {
+            EntryMatch::One(id) => Some(id),
+            EntryMatch::None | EntryMatch::Ambiguous => None,
+        }
+    }
+
+    fn select_entry(&self, entry: &str) -> EntryMatch {
         let (name, version, source) = split_entry(entry);
         let mut hits = self.named(name).filter(|id| {
             let package = &self.packages[id.index()];
             version.is_none_or(|v| version_is(&package.version, v)) && source.is_none_or(|s| source_is(&package.source_text, s))
         });
-        let first = hits.next()?;
+        let Some(first) = hits.next() else { return EntryMatch::None };
         match hits.next() {
-            Some(_) => None,
-            None => Some(first),
+            Some(_) => EntryMatch::Ambiguous,
+            None => EntryMatch::One(first),
         }
     }
 }
@@ -363,16 +392,6 @@ fn version_is(version: &Version<Alloc<'_>>, text: &str) -> bool {
 /// the same text, or for git the same but for the `#COMMIT` the entry may leave out.
 fn source_is(written: &str, entry: &str) -> bool {
     written == entry || written.split_once('#').is_some_and(|(before, _)| before == entry)
-}
-
-/// The package a `[metadata]` checksum key's `NAME VERSION (SOURCE)` names.
-fn find_entry(packages: &[LockPackage<'_>], entry: &str) -> Option<usize> {
-    let (name, version, source) = split_entry(entry);
-    packages.iter().position(|package| {
-        package.name.as_str() == name
-            && version.is_none_or(|v| version_is(&package.version, v))
-            && source.is_none_or(|s| source_is(&package.source_text, s))
-    })
 }
 
 /// `source` as written read, `Path` for none; `None` when it is no source cargo writes.
@@ -467,6 +486,64 @@ source = "git+https://github.com/o/tool?rev=abc123#abc123def456"
         }
         assert_eq!(lock.named("rand").count(), 2);
         assert_eq!(lock.entry("rand"), None, "two packages named rand: an entry by name alone is ambiguous");
+    }
+
+    const LEGACY: [&str; 3] = ["", "version = 1", "version = 2"];
+    const RAND_073: &str = "[[package]]\nname = 'rand'\nversion = '0.7.3'\nsource = 'registry+https://example.org'";
+    const RAND_085: &str = "[[package]]\nname = 'rand'\nversion = '0.8.5'";
+
+    #[test]
+    fn legacy_metadata_fills_only_the_selected_package() {
+        for header in LEGACY {
+            let text = std::format!(r#"{header}
+{RAND_073}
+{RAND_085}
+[metadata]
+"checksum stale" = "unused"
+"checksum rand" = "<none>"
+"checksum rand 0.7.3 (registry+https://example.org)" = "abc"
+"#);
+            let lock = Lock::read(text.as_bytes(), blaze_own::testing::heap().alloc()).unwrap();
+            assert!(matches!(&lock.packages[0].checksum, Checksum::Sha256(sum) if sum.as_str() == "abc"));
+            assert_eq!(lock.packages[1].checksum, Checksum::Absent);
+        }
+    }
+
+    #[test]
+    fn legacy_metadata_refuses_an_ambiguous_entry() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for header in LEGACY {
+            let packages = std::format!("{header}\n{RAND_073}\n{RAND_085}");
+            let lock = Lock::read(packages.as_bytes(), alloc).unwrap();
+            assert_eq!(lock.entry("rand"), None);
+            let text = std::format!("{packages}\n[metadata]\n\"checksum rand\" = 'abc'");
+            let why = "matches more than one package in `[metadata]` checksum";
+            assert_eq!(Lock::read(text.as_bytes(), alloc).err(), Some(super::bad(10, "rand", why, "rand", alloc)));
+        }
+    }
+
+    #[test]
+    fn legacy_metadata_cannot_replace_an_inline_checksum() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for header in LEGACY {
+            let text = std::format!("{header}\n{RAND_073}\nchecksum = 'abc'\n[metadata]\n\"checksum rand 0.7.3\" = 'def'");
+            let why = "has a `[metadata]` checksum that overrides an existing checksum";
+            assert_eq!(Lock::read(text.as_bytes(), alloc).err(), Some(super::bad(8, "rand", why, "rand 0.7.3", alloc)));
+        }
+    }
+
+    #[test]
+    fn modern_locks_refuse_metadata_checksums_on_the_entry_line() {
+        let alloc = blaze_own::testing::heap().alloc();
+        for version in [3, 4] {
+            for inline in ["", "checksum = 'abc'"] {
+                for sum in ["def", "<none>"] {
+                    let text = std::format!("version = {version}\n{RAND_073}\n{inline}\n[metadata]\nother = 'ok'\n\"checksum rand\" = '{sum}'");
+                    let why = "has a `[metadata]` checksum entry in a v3+ lock";
+                    assert_eq!(Lock::read(text.as_bytes(), alloc).err(), Some(super::bad(9, "rand", why, "rand", alloc)));
+                }
+            }
+        }
     }
 
     #[test]
