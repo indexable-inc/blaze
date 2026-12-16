@@ -6,7 +6,7 @@
 //!    ([`CallConvKind::CAbi`]); only strictly module-internal, non-address-taken functions are
 //!    upgraded.
 //! 2. **Cold `preserve_all`** ([`CallConvKind::ColdPreserveAll`]): internal cold / panic-trap
-//!    callees preserve all 28 GPRs (`x0..x17`, `x19..x28`) and all 32 NEON/FP registers
+//!    callees preserve 26 GPRs (`x0..x15`, `x19..x28`) and all 32 NEON/FP registers
 //!    (`v0..v31`) outside their return slots so hot callers incur zero spills across cold edges,
 //!    while [`cold_preserve_save_set`] lets the cold callee save only the registers it actually
 //!    touches.
@@ -95,13 +95,14 @@ const MAX_HW_FAST_FP_ARGS: u8 = 16;
 /// Hardware cap on `InternalFast` return registers per class (`x0..x7` / `v0..v7`).
 const MAX_HW_FAST_RETS: u8 = 8;
 
-/// Standard AAPCS64 callee-preserved register mask: `x19..=x28` and `v8..=v15`.
+/// AAPCS64 preserves `x19..=x28` and only the low halves `d8..=d15`.
+/// The register mask alone cannot prove that a Q value survives a call.
 const C_ABI_PRESERVED: RegSet = RegSet(0x1ff8_0000 | (0x0000_ff00u64 << 32));
 
 /// Full `ColdPreserveAll` preserved register mask before removing return registers:
-/// all 28 GPRs (`x0..=x17`, `x19..=x28`; `x18` is macOS platform-reserved) and all 32 NEON
-/// registers (`v0..=v31`).
-const COLD_PRESERVE_ALL_BASE: RegSet = RegSet(0x1ffb_ffff | (0xffff_ffffu64 << 32));
+/// Match misel's save loop. Veneers may overwrite IP0/IP1 (x16/x17)
+/// before the callee can save them, and x18 belongs to the platform.
+const COLD_PRESERVE_ALL_BASE: RegSet = RegSet(0x1ff8_ffff | (0xffff_ffffu64 << 32));
 
 /// Default scratch GPR allocation order matching `opt::regalloc`'s caller-saved GPR pool
 /// (`x9..x15`, `x8`, `x0..x7`).
@@ -127,7 +128,7 @@ pub enum CallConvKind {
     /// dedicated to `sret`), 16 FP/NEON args (`v0..v7`, `v16..v23`), and multi-reg returns
     /// (`x0..x7` / `v0..v7`).
     InternalFast,
-    /// Module-internal cold ABI preserving all 28 GPRs (`x0..x17`, `x19..x28`) and all 32 NEON
+    /// Module-internal cold ABI preserving 26 GPRs (`x0..x15`, `x19..x28`) and all 32 NEON
     /// registers (`v0..v31`) outside return slots so hot callers suffer zero spills.
     ColdPreserveAll,
     /// Module-internal fast ABI with one or more invariant pointer parameters permanently pinned
@@ -138,7 +139,9 @@ pub enum CallConvKind {
 /// Physical location assigned to a single parameter or return value.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ArgSlot {
-    /// AArch64 general-purpose register (`x0..x28`).
+    /// AArch64 general-purpose register (`x0..x28`). For an i128 parameter
+    /// this names the first of two consecutive entries in the argument pool.
+    /// Return slots enumerate both physical registers for clobber accounting.
     Gpr(u8),
     /// AArch64 FP/NEON register (`v0..v31`).
     Fp(u8),
@@ -244,7 +247,7 @@ pub fn cold_preserve_save_set<A: Allocator>(
     RegSet(actual_touched.0 & plan.preserved_regs.0)
 }
 
-/// Counts scalar/pointer GPR arguments and FP/NEON arguments in `view`'s own signature
+/// Counts scalar/pointer GPR words and FP/NEON arguments in `view`'s own signature
 /// (excluding `ParamKind::Sret`, which occupies dedicated `x8`).
 pub fn count_sig_arg_classes(view: View<'_>) -> (u8, u8) {
     let (params, _) = sig_slices(view, view.head.sig);
@@ -259,7 +262,7 @@ pub fn count_sig_arg_classes(view: View<'_>) -> (u8, u8) {
         if kind == ParamKind::Value && is_fp_or_vec(ty) {
             fp = fp.saturating_add(1);
         } else {
-            gpr = gpr.saturating_add(1);
+            gpr = gpr.saturating_add(if ty == Ty::I128 { 2 } else { 1 });
         }
     }
     (gpr, fp)
@@ -301,6 +304,8 @@ type FnAbiRow<A> = (
 
 /// Plans whole-module AArch64 calling conventions, interprocedural register-avoidance ordering,
 /// global SCC pointer pinning, and cold `preserve_all` preservation sets.
+/// Slot estimates use standard AAPCS64. Only the selector has the target OS
+/// needed for Darwin's packed stack arguments and odd-start register pairs.
 pub fn plan_module_abi<A: Allocator + Copy>(
     fns: &[AbiFnInput<'_>],
     opts: ZeroAbiOpts,
@@ -331,8 +336,12 @@ pub fn plan_module_abi<A: Allocator + Copy>(
             || requires_fixed_c_abi(input.view)
         {
             CallConvKind::CAbi
-        } else if opts.enable_cold_preserve_all && is_cold_candidate(input) {
-            CallConvKind::ColdPreserveAll
+        } else if is_cold_candidate(input) {
+            if opts.enable_cold_preserve_all && super::is_safe_for_cold_preserve_all(input.view) {
+                CallConvKind::ColdPreserveAll
+            } else {
+                CallConvKind::CAbi
+            }
         } else {
             CallConvKind::InternalFast
         };
@@ -621,7 +630,7 @@ fn requires_fixed_c_abi(view: View<'_>) -> bool {
     let Some(rec) = sig_rec(view, view.head.sig) else {
         return true;
     };
-    if (rec.bits & SigRec::VARIADIC) != 0 {
+    if (rec.bits & SigRec::VARIADIC) != 0 || (view.head.attrs & FnAttrs::NAKED) != 0 {
         return true;
     }
     if Conv::from_byte(rec.conv) != Some(Conv::C) {
@@ -706,7 +715,7 @@ const fn stack_arg_step(ty: Ty) -> u32 {
         Some(RegWidth::Bits128) => return standard.stack_slot(16),
         Some(RegWidth::Bits32 | RegWidth::Bits64) | None => {}
     }
-    if ty.is_vector() || ty.bits(64) > 64 {
+    if ty.bits(64) > 64 || (ty.is_vector() && ty.lane().0 == Ty::I1.0) {
         16
     } else {
         8
@@ -733,6 +742,25 @@ fn find_pinned_reg(pinned: &[PinnedReg], param_index: u16) -> Option<u8> {
     None
 }
 
+/// Allocate an entire argument or exhaust the bank. Standard AAPCS64
+/// aligns pairs to even registers, while Apple and InternalFast pack them.
+pub(super) fn take_arg_gpr(
+    next: &mut u8, cap: u8, ty: Ty, even_pair: bool,
+) -> Option<(u8, Option<u8>)> {
+    debug_assert!(*next <= cap && cap <= MAX_HW_FAST_GPR_ARGS);
+    let pair = ty == Ty::I128;
+    let first = if pair && even_pair { (*next).next_multiple_of(2) } else { *next };
+    let end = first + if pair { 2 } else { 1 };
+    if end > cap {
+        *next = cap;
+        return None;
+    }
+    let lo = INTERNAL_FAST_GPR_ARGS[usize::from(first)];
+    let hi = pair.then(|| INTERNAL_FAST_GPR_ARGS[usize::from(first) + 1]);
+    *next = end;
+    Some((lo, hi))
+}
+
 /// Assigns parameter and return [`ArgSlot`]s for `view` under `conv`, returning
 /// `(param_slots, return_slots, stack_args_eliminated, sret_eliminated)`.
 fn assign_slots<A: Allocator + Copy>(
@@ -746,14 +774,16 @@ fn assign_slots<A: Allocator + Copy>(
 ) -> (Vec<ArgSlot, A>, Vec<ArgSlot, A>, usize, usize) {
     let (params, rets) = sig_slices(view, view.head.sig);
 
+    // Cold preservation changes the save set only. Callers use C locations.
+    let fast = matches!(conv, CallConvKind::InternalFast | CallConvKind::PinnedScc);
     let (gpr_cap, fp_cap, ret_gpr_cap, ret_fp_cap) = match conv {
-        CallConvKind::CAbi => (
+        CallConvKind::CAbi | CallConvKind::ColdPreserveAll => (
             C_ABI_MAX_GPR_ARGS,
             C_ABI_MAX_FP_ARGS,
             C_ABI_MAX_GPR_RETS,
             C_ABI_MAX_FP_RETS,
         ),
-        CallConvKind::InternalFast | CallConvKind::ColdPreserveAll | CallConvKind::PinnedScc => {
+        CallConvKind::InternalFast | CallConvKind::PinnedScc => {
             (max_fast_gpr, max_fast_fp, max_fast_ret, max_fast_ret)
         }
     };
@@ -762,7 +792,7 @@ fn assign_slots<A: Allocator + Copy>(
     let c_abi_stack_args = count_c_abi_stack_args(params);
 
     // Check if an explicit `ParamKind::Sret` parameter can be promoted to multi-register returns.
-    let promoted_sret_words = if conv != CallConvKind::CAbi && rets.is_empty() {
+    let promoted_sret_words = if fast && rets.is_empty() {
         find_promotable_sret_words(view, params, ret_gpr_cap)
     } else {
         None
@@ -808,22 +838,14 @@ fn assign_slots<A: Allocator + Copy>(
                 stack_off = stack_off.saturating_add(step);
                 custom_stack_args += 1;
             }
+        } else if let Some((gpr_reg, _)) = take_arg_gpr(&mut next_gpr, gpr_cap, ty, !fast) {
+            param_slots.push(ArgSlot::Gpr(gpr_reg));
         } else {
-            let reg = if next_gpr < gpr_cap {
-                INTERNAL_FAST_GPR_ARGS.get(usize::from(next_gpr)).copied()
-            } else {
-                None
-            };
-            if let Some(gpr_reg) = reg {
-                param_slots.push(ArgSlot::Gpr(gpr_reg));
-                next_gpr += 1;
-            } else {
-                let step = stack_arg_step(ty);
-                stack_off = align_up(stack_off, step);
-                param_slots.push(ArgSlot::StackOff(stack_off));
-                stack_off = stack_off.saturating_add(step);
-                custom_stack_args += 1;
-            }
+            let step = stack_arg_step(ty);
+            stack_off = align_up(stack_off, step);
+            param_slots.push(ArgSlot::StackOff(stack_off));
+            stack_off = stack_off.saturating_add(step);
+            custom_stack_args += 1;
         }
     }
 
@@ -885,7 +907,7 @@ fn assign_slots<A: Allocator + Copy>(
 
         let c_abi_needed_sret =
             total_ret_gprs > C_ABI_MAX_GPR_RETS || total_ret_fps > C_ABI_MAX_FP_RETS;
-        if conv != CallConvKind::CAbi && c_abi_needed_sret && !custom_ret_spilled {
+        if fast && c_abi_needed_sret && !custom_ret_spilled {
             sret_eliminated = 1;
         }
     }
@@ -910,9 +932,7 @@ fn count_c_abi_stack_args(params: &[ParamRec]) -> usize {
             } else {
                 spilled += 1;
             }
-        } else if gpr < C_ABI_MAX_GPR_ARGS {
-            gpr += 1;
-        } else {
+        } else if take_arg_gpr(&mut gpr, C_ABI_MAX_GPR_ARGS, ty, true).is_none() {
             spilled += 1;
         }
     }
@@ -966,11 +986,15 @@ fn push_return_slot<A: Allocator>(
             *spilled = true;
         }
     } else {
-        *total_ret_gprs = total_ret_gprs.saturating_add(1);
-        if *ret_gpr < ret_gpr_cap {
-            out.push(ArgSlot::Gpr(*ret_gpr));
-            *ret_gpr += 1;
+        let words = if ty == Ty::I128 { 2 } else { 1 };
+        *total_ret_gprs = total_ret_gprs.saturating_add(words);
+        if ret_gpr_cap - *ret_gpr >= words {
+            for _ in 0..words {
+                out.push(ArgSlot::Gpr(*ret_gpr));
+                *ret_gpr += 1;
+            }
         } else {
+            *ret_gpr = ret_gpr_cap;
             let step = stack_arg_step(ty);
             *ret_stack = align_up(*ret_stack, step);
             out.push(ArgSlot::StackOff(*ret_stack));
@@ -2025,6 +2049,29 @@ mod tests {
     }
 
     #[test]
+    fn cold_pair_reserves_both_words_on_entry_and_return() {
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, test_alloc());
+        let params = [Param::of(Ty::I64), Param::of(Ty::I128), Param::of(Ty::I64)];
+        let sig = b.sig(Conv::C, Variadic::No, &params, &[Param::of(Ty::I128)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let _first = b.param(Ty::I64);
+        let pair = b.param(Ty::I128);
+        let _last = b.param(Ty::I64);
+        b.ret(&[pair]);
+        let func = b.finish_checked().unwrap();
+        let mut input = pin_input(&func, &[]);
+        input.is_cold = true;
+        let out = plan_module_abi(&[input], ZeroAbiOpts::arm64_export(), test_alloc());
+        let plan = &out.plans[0];
+        assert_eq!(plan.conv, CallConvKind::ColdPreserveAll);
+        assert_eq!(&plan.param_slots[..], &[ArgSlot::Gpr(0), ArgSlot::Gpr(2), ArgSlot::Gpr(4)]);
+        assert_eq!(&plan.return_slots[..], &[ArgSlot::Gpr(0), ArgSlot::Gpr(1)]);
+        assert!(!plan.preserved_regs.contains(Reg(1)));
+    }
+
+    #[test]
     fn cold_preserve_all_clobbers_zero_caller_regs_and_computes_exact_save_set() {
         let f_cold = build_cold_trap_fn(FnAttrs(FnAttrs::COLD | FnAttrs::NORETURN));
         let f_cold_ret = build_i64_fn(1, 1, FnAttrs::default());
@@ -2060,7 +2107,10 @@ mod tests {
 
         let trap_plan = &out.plans[0];
         assert_eq!(trap_plan.conv, CallConvKind::ColdPreserveAll);
-        assert_eq!(trap_plan.preserved_regs.len(), 28 + 32);
+        assert_eq!(trap_plan.preserved_regs.len(), 26 + 32);
+        for r in 16..=18 {
+            assert!(!trap_plan.preserved_regs.contains(Reg(r)));
+        }
         assert_eq!(plan_call_clobbers(trap_plan, touched_x9_x12), CallClobbers::EMPTY);
         assert_eq!(cold_preserve_save_set(trap_plan, touched_x9_x12), touched_x9_x12);
 

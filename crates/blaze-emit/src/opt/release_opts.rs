@@ -10,7 +10,10 @@ use blaze_lir::{
 };
 use blaze_own::{Alloc, Vec};
 
-use super::lir_helpers::{for_each_edge, for_each_succ};
+use super::{
+    lir_helpers::{for_each_edge, for_each_succ},
+    x86_64::{X64Abi, next_x64_arg},
+};
 
 fn frame_address(op: Op) -> bool {
     matches!(op, Op::SlotAddr | Op::FrameAddress | Op::StackPointer | Op::StackSave | Op::DynAlloca)
@@ -71,6 +74,9 @@ fn frame_escape_blocks<'a>(view: &View<'_>, alloc: Alloc<'a>) -> Vec<bool, Alloc
                         link(idx(view.extra[at + k]), first + k);
                     }
                 });
+            } else if matches!(op, Op::Asm | Op::AsmBr) {
+                // Assembly can publish SP or FP without an explicit pointer operand.
+                escaped[b] = true;
             } else if op == Op::TargetIntrinsic {
                 // va_start can publish a pointer into the register save area without
                 // taking a SlotAddr operand.
@@ -261,7 +267,7 @@ enum TailTarget {
 
 impl TailTarget {
     /// Canonical ABI for a signature with only by-value, register-passed arguments.
-    fn register_abi(self, sig: Sig<'_>) -> Option<Conv> {
+    fn register_abi(self, view: &View<'_>, sig: Sig<'_>) -> Option<Conv> {
         if sig.params.iter().any(|p| ParamKind::from_byte(p.kind) != Some(ParamKind::Value)) {
             return None;
         }
@@ -281,22 +287,20 @@ impl TailTarget {
                 Some(Conv::C)
             }
             Self::X64 => {
-                if conv == Conv::Win64 {
-                    return (sig.params.len() <= 4).then_some(Conv::Win64);
-                }
-                if conv != Conv::C && conv != Conv::SysV64 {
-                    return None;
-                }
-                let (mut gpr, mut fp) = (0usize, 0usize);
-                for p in sig.params {
-                    let ty = Ty(p.ty);
-                    if ty.is_scalar() && ty.is_float() {
-                        fp += 1;
-                    } else {
-                        gpr += 1;
+                // Use the marshaler's placement rules. A SysV i128 needs two
+                // GPRs and spills as a unit when only one register remains.
+                let abi = X64Abi::of_conv(conv)?;
+                let (mut gpr, mut fp, mut stack) = (0usize, 0usize, 0u32);
+                for (i, p) in sig.params.iter().enumerate() {
+                    let _ = next_x64_arg(view, abi, i, p, &mut gpr, &mut fp, &mut stack);
+                    if stack != 0 {
+                        return None;
                     }
                 }
-                (gpr <= 6 && fp <= 8).then_some(Conv::SysV64)
+                Some(match abi {
+                    X64Abi::SysV64 => Conv::SysV64,
+                    X64Abi::Win64 => Conv::Win64,
+                })
             }
         }
     }
@@ -315,10 +319,10 @@ fn tail_call_sites<'a>(
     for inst in 0..len {
         let op = view.op(inst);
         is_tail.push(matches!(op, Op::TailCall | Op::TailCallIndirect));
-        may_escape |= frame_address(op) || op == Op::TargetIntrinsic;
+        may_escape |= frame_address(op) || matches!(op, Op::TargetIntrinsic | Op::Asm | Op::AsmBr);
     }
     let func_sig = view.sig(SigId(view.head.sig));
-    let Some(abi) = target.register_abi(func_sig) else {
+    let Some(abi) = target.register_abi(view, func_sig) else {
         return is_tail;
     };
 
@@ -350,7 +354,7 @@ fn tail_call_sites<'a>(
         let call_sig = view.sig(SigId(call_sig_raw));
         // Variadic arguments may live in the outgoing area torn down by the epilogue.
         if call_sig.bits & blaze_lir::func::SigRec::VARIADIC != 0
-            || target.register_abi(call_sig) != Some(abi)
+            || target.register_abi(view, call_sig) != Some(abi)
         {
             continue;
         }

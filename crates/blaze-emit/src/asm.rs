@@ -283,6 +283,11 @@ impl<'out, 'syms, 's, A: Allocator> Assembler<'out, 'syms, 's, A> {
                             return Ok(());
                         }
                         b'*' => {
+                            // A comment separates tokens. Dropping it outright
+                            // would read `#1/**/2` as the immediate `#12`.
+                            if self.len < STATEMENT_MOST && self.len != 0 && !self.statement[self.len - 1].is_ascii_whitespace() {
+                                self.push(b' ')?;
+                            }
                             self.lex = Lex::BlockComment { star: false };
                             return Ok(());
                         }

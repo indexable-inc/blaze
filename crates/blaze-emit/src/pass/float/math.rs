@@ -1,8 +1,8 @@
 //! The float functions of one, two and three operands at `f32` and `f64`: `fabs`, `sqrt`, the
 //! roundings, the IEEE min/max pairs, `fcopysign`, `fma` and `fmuladd` (INTRINSICS.md P7b: the
 //! builder makes them for the generic LLVM float intrinsics the library's NEON code declares,
-//! blaze-build intrinsics/target/float.rs). Each but `fcopysign` is one AArch64 instruction,
-//! computed in `d0`..`d2` (`s0`..`s2`) as pass/float.rs computes `fadd`.
+//! blaze-build intrinsics/target/float.rs). Most use one AArch64 instruction,
+//! computed in `d0`..`d2` (`s0`..`s2`).
 //!
 //! Each instruction against LIR's meaning (blaze-lir op.rs) and the Arm ARM (DDI 0487, C7.2):
 //! - `fabs` FABS, `sqrt` FSQRT (correctly rounded, as IEEE `squareRoot`);
@@ -11,8 +11,7 @@
 //!   nearest, ties away from zero): each "rounds a floating-point value to an integral
 //!   floating-point value of the same size" in the mode its name fixes, not FPCR's;
 //! - `fmin_num`/`fmax_num` (IEEE 754-2008 `minNum`/`maxNum`: a NaN operand gives the other)
-//!   FMINNM/FMAXNM: "If one value is a quiet NaN and the other is numerical, the result is the
-//!   numerical value";
+//!   FMINNM/FMAXNM after quieting any signaling NaNs;
 //! - `fminimum`/`fmaximum` (IEEE 754-2019, NaN propagating, -0 below +0) FMIN/FMAX: a NaN
 //!   operand gives a NaN, and "-0.0 is less than +0.0";
 //! - `fma` (`a * b + c` rounded once) FMADD `d = n * m + a`, unrounded product; `fmuladd`
@@ -72,9 +71,13 @@ const fn one_source(op: Op) -> Option<u32> {
     })
 }
 
-/// The two-source opcode (pass/float.rs `fbin`'s) of `op`, if it is one.
+/// The two-source opcode (`enc::fbin`'s) of `op`, if it is one.
 const fn two_source(op: Op) -> Option<u32> {
     Some(match op {
+        Op::Fmul => 0b0000,
+        Op::Fdiv => 0b0001,
+        Op::Fadd => 0b0010,
+        Op::Fsub => 0b0011,
         Op::Fmaximum => 0b0100,
         Op::Fminimum => 0b0101,
         Op::FmaxNum => 0b0110,
@@ -100,6 +103,13 @@ impl<A: Allocator> Pass<'_, '_, A> {
             let b = o.value();
             self.fld(V0, a, double);
             self.fld(V1, b, double);
+            if matches!(op, Op::FminNum | Op::FmaxNum) {
+                // FMINNM/FMAXNM propagate a signaling NaN even opposite a number.
+                // Applying the same operation to each operand paired with itself
+                // quiets NaNs and preserves every number, including signed zero.
+                self.put(enc::fbin(opcode, double, V0, V0, V0));
+                self.put(enc::fbin(opcode, double, V1, V1, V1));
+            }
             self.put(enc::fbin(opcode, double, V0, V0, V1));
             self.fst(V0, inst, double);
             return Ok(());

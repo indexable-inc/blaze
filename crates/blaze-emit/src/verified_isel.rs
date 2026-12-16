@@ -485,7 +485,26 @@ pub const fn select_verified_rule_for_lir_op(
         Op::Load => Some(VerifiedIselRuleId::Load64Base),
         Op::Store => Some(VerifiedIselRuleId::Store64Base),
         Op::Freeze => Some(VerifiedIselRuleId::MovReg),
-        _ => None,
+        Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Uninit
+        | Op::Neg | Op::Sdiv | Op::Urem | Op::Srem | Op::Not | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi
+        | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax
+        | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow
+        | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp | Op::Fcmp | Op::Select
+        | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp
+        | Op::Bitcast | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum
+        | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
+        | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::PtrAdd | Op::PtrAddr | Op::Expose | Op::FromExposed
+        | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead
+        | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore | Op::AtomicRmw
+        | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd
+        | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax
+        | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
+        | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Call | Op::CallIndirect
+        | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer
+        | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke
+        | Op::InvokeIndirect | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled
+        | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
+        | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => None,
     }
 }
 
@@ -496,72 +515,32 @@ pub fn count_verified_isel_ops(view: View<'_>) -> u32 {
     let mut matched = 0u32;
     for inst in 0..view.len() {
         let op = view.op(inst);
-        let flags = view.flags(inst);
-        let (has_imm12, has_const_u16, has_cmp_cond) = match op {
-            Op::Assume => (false, false, false),
-            Op::Load => {
-                let ty = view.ty(Value(inst as u32));
-                if !ty.is_scalar() || ty.bits(view.head.ptr_bits) != 64 {
-                    continue;
-                }
-                let mut o = view.operands(inst);
-                let _ptr = o.value();
-                if o.offset() != 0 {
-                    continue;
-                }
-                (false, false, false)
+        // Register and immediate forms both count. Only Iconst and Select
+        // require a particular operand shape to have any matching rule.
+        let small = op == Op::Iconst && view.data[inst] <= u32::from(u16::MAX);
+        let cmp = op == Op::Select && view.op(view.operands(inst).value().index()) == Op::Icmp;
+        let Some(rule) = select_verified_rule_for_lir_op(op, view.flags(inst), false, small, cmp) else {
+            continue;
+        };
+        use VerifiedIselRuleId as Rule;
+        let covered = match rule {
+            Rule::AssumeErase => true,
+            Rule::Load64Base | Rule::Store64Base => {
+                let mut operands = view.operands(inst);
+                let value = if rule == Rule::Store64Base { operands.value() } else { Value(inst as u32) };
+                let _ptr = operands.value();
+                let ty = view.ty(value);
+                ty.is_scalar() && ty.bits(view.head.ptr_bits) == 64 && operands.offset() == 0
             }
-            Op::Store => {
-                let mut o = view.operands(inst);
-                let val = o.value();
-                let _ptr = o.value();
-                let ty = view.ty(val);
-                if !ty.is_scalar() || ty.bits(view.head.ptr_bits) != 64 || o.offset() != 0 {
-                    continue;
-                }
-                (false, false, false)
-            }
-            _ => {
+            Rule::MovReg | Rule::ConstU16 | Rule::AddReg | Rule::AddImm12 | Rule::AddNuwReg
+            | Rule::SubReg | Rule::SubImm12 | Rule::MulReg | Rule::AndReg | Rule::OrReg | Rule::XorReg
+            | Rule::ShlReg | Rule::ShlConst | Rule::LshrReg | Rule::LshrConst | Rule::AshrReg
+            | Rule::UdivReg | Rule::CmpCsel => {
                 let ty = view.ty(Value(inst as u32));
-                if !ty.is_scalar() || !ty.is_int() || ty.bits(view.head.ptr_bits) != 64 {
-                    continue;
-                }
-                match op {
-                    Op::Iconst => {
-                        let raw = view.data[inst];
-                        let fit_u16 = raw <= u32::from(u16::MAX);
-                        (false, fit_u16, false)
-                    }
-                    Op::Add | Op::Sub => {
-                        let mut o = view.operands(inst);
-                        let _lhs = o.value();
-                        let rhs = o.value();
-                        let imm12 = view.op(rhs.index()) == Op::Iconst && {
-                            let v = view.data[rhs.index()];
-                            v <= 0xfff || ((v & 0xfff) == 0 && (v >> 12) <= 0xfff)
-                        };
-                        (imm12, false, false)
-                    }
-                    Op::Shl | Op::Lshr => {
-                        let mut o = view.operands(inst);
-                        let _lhs = o.value();
-                        let rhs = o.value();
-                        let const_u16 = view.op(rhs.index()) == Op::Iconst
-                            && view.data[rhs.index()] <= u32::from(u16::MAX);
-                        (false, const_u16, false)
-                    }
-                    Op::Select => {
-                        let mut o = view.operands(inst);
-                        let cond = o.value();
-                        (false, false, view.op(cond.index()) == Op::Icmp)
-                    }
-                    _ => (false, false, false),
-                }
+                ty.is_scalar() && ty.is_int() && ty.bits(view.head.ptr_bits) == 64
             }
         };
-        if select_verified_rule_for_lir_op(op, flags, has_imm12, has_const_u16, has_cmp_cond)
-            .is_some()
-        {
+        if covered {
             matched = matched.saturating_add(1);
         }
     }
@@ -724,13 +703,10 @@ pub fn emit_verified_a64_words_checked(
     shape: VerifiedIselShape,
     live_regs_mask: u32,
 ) -> Result<VerifiedIselWords, VerifiedIselError> {
-    match shape {
-        VerifiedIselShape::ShlConst { tmp, .. } | VerifiedIselShape::LshrConst { tmp, .. } => {
-            if tmp <= MAX_VERIFIED_GPR && (live_regs_mask & (1u32 << tmp)) != 0 {
-                return Err(VerifiedIselError::ScratchClobbersLive { scratch: tmp });
-            }
+    if let VerifiedIselShape::ShlConst { tmp, .. } | VerifiedIselShape::LshrConst { tmp, .. } = shape {
+        if tmp <= MAX_VERIFIED_GPR && (live_regs_mask & (1u32 << tmp)) != 0 {
+            return Err(VerifiedIselError::ScratchClobbersLive { scratch: tmp });
         }
-        _ => {}
     }
     if let Some(dst) = shape_dest_reg(shape) {
         if dst <= MAX_VERIFIED_GPR && (live_regs_mask & (1u32 << dst)) != 0 {

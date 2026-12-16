@@ -2,18 +2,19 @@
 //! `Facile` Analytical Microarchitectural Cost Model (IISWC '23) + `staticdeps` Memory-Carried
 //! Store-to-Load Forwarding Dependence Analysis over typed [`super::mfunc::MFunc`].
 //!
-//! Computes the exact analytical steady-state loop throughput bound
-//! `T_loop = max(FE, Issue, Ports, RecMII)` in sub-microsecond, zero-allocation, `#![no_std]`
-//! integer arithmetic:
+//! Estimates the steady-state loop throughput bound
+//! `T_loop = max(FE, Issue, Ports, RecMII)` using `#![no_std]` integer arithmetic.
+//! Only oversized parallel-copy operand lists require scratch allocation.
 //! 1. **Macro-Op Fusion (`FE` & `Issue`)**: accounts for target-specific adjacent fusion pairs
 //!    (`adds`/`subs`/`ands`/`cmp`/`tst` + `b.cc`, `and`/`ubfm` + `cbz`/`cbnz`, and Apple M5
 //!    `adrp` + `addlo12`/`ldr [base, #off]`).
 //! 2. **Hall Subset Port Pressure (`Ports`)**: exact `max_{S != ∅} uops(S) / |S|` over the 7
 //!    disjoint hardware port groups via 7-bit Sum-over-Subsets DP (`2^7 = 128` states, zero LP
 //!    solver needed, captures shared ALU/MUL/BR and shared Load/Store AGU contention exactly).
-//! 3. **Exact `RecMII` + `staticdeps` Memory-Carried Forwarding**: condenses intra-iteration
+//! 3. **Bounded `RecMII` + `staticdeps` Memory-Carried Forwarding**: condenses intra-iteration
 //!    (`d = 0`) DAG paths and loop-carried (`d = 1`) register + stride-aware store-to-load
-//!    forwarding edges, then computes exact maximum cycle mean via Karp's theorem. Comparing
+//!    forwarding edges, then uses Karp's theorem for up to 32 targets.
+//!    Larger graphs use a conservative critical-path bound. Comparing
 //!    `RecMII` with vs. without memory-carried edges causally distinguishes
 //!    [`FacileBottleneck::MemoryCarried`] from [`FacileBottleneck::RecMii`].
 //! 4. **5-Metric Pareto Dominance ([`pareto_strictly_better`])**: requires a strict win on
@@ -26,7 +27,7 @@ use super::msched::{
     is_cmp_br_fusible, is_flag_cond_branch,
 };
 
-/// Maximum instructions analyzed in one stack-only `Facile` slice (matches `msched::WINDOW_MAX`).
+/// Maximum instructions analyzed in one `Facile` slice (matches `msched::WINDOW_MAX`).
 pub const FACILE_MAX_INSTS: usize = 128;
 
 /// Maximum distinct loop-carried recurrence target instructions tracked in the condensed Karp graph.
@@ -577,7 +578,10 @@ fn classify_facile_op(
             (PORT_MASK_INT_ALU, 1)
         }
         OpClass::Step { reg, delta } => {
-            info.stride_update = Some((reg, delta));
+            // A W-register write clears the high half of its X register.
+            if matches!(op, MOp::AddImm { wide: true, .. } | MOp::SubImm { wide: true, .. }) {
+                info.stride_update = Some((reg, delta));
+            }
             (PORT_MASK_INT_ALU, 1)
         }
         OpClass::Mul => (PORT_INT_MUL, mul_lat),
@@ -647,50 +651,21 @@ fn intervals_overlap(off_a: i64, bytes_a: u32, off_b: i64, bytes_b: u32) -> bool
     off_a < end_b && off_b < end_a
 }
 
-/// `staticdeps` same-iteration store-to-load forwarding predicate.
-#[inline]
-fn mem_may_forward_same_iter(store: MemAccess, load: MemAccess) -> bool {
-    if !store.is_store || !load.is_load {
-        return false;
+/// Walk backwards from the load. Offsets are relative to the base *before*
+/// each instruction, so include the store's writeback but not the load's.
+fn base_delta(ci: FacileOpInfo, base: MReg, delta: i64) -> Option<i64> {
+    if let Some((reg, step)) = ci.stride_update {
+        if reg == base {
+            return delta.checked_add(i64::from(step));
+        }
     }
-    match (store.base, load.base) {
-        (Some(sb), Some(lb)) if sb == lb => match (store.off, load.off) {
-            (Some(so), Some(lo)) => {
-                intervals_overlap(i64::from(so), store.bytes, i64::from(lo), load.bytes)
-            }
-            _ => true,
-        },
-        (Some(MReg::P(PReg::Sp)), _) | (_, Some(MReg::P(PReg::Sp))) => false,
-        (Some(_), Some(_)) => false,
-        _ => true,
-    }
-}
-
-/// `staticdeps` loop-carried (`d = 1`) store-to-load forwarding predicate with constant base stride.
-///
-/// If base `b` advances by `stride` per iteration, store at `b + so` in iteration `k` forwards to
-/// load at `(b + stride) + lo` in iteration `k + 1` iff `[so, so + s_bytes)` overlaps
-/// `[lo + stride, lo + stride + l_bytes)`.
-#[inline]
-fn mem_may_forward_next_iter(store: MemAccess, load: MemAccess, base_stride: Option<i64>) -> bool {
-    if !store.is_store || !load.is_load {
-        return false;
-    }
-    match (store.base, load.base) {
-        (Some(sb), Some(lb)) if sb == lb => match (store.off, load.off, base_stride) {
-            (Some(so), Some(lo), Some(stride)) => {
-                let next_lo = i64::from(lo).saturating_add(stride);
-                intervals_overlap(i64::from(so), store.bytes, next_lo, load.bytes)
-            }
-            (Some(so), Some(lo), None) => {
-                intervals_overlap(i64::from(so), store.bytes, i64::from(lo), load.bytes)
-            }
-            _ => true,
-        },
-        (Some(MReg::P(PReg::Sp)), _) | (_, Some(MReg::P(PReg::Sp))) => false,
-        (Some(_), Some(_)) => false,
-        _ => true,
-    }
+    let written = match base {
+        MReg::P(PReg::Gpr(r)) => r > 30 || ci.regs.phys_gpr_defs & (1u32 << r) != 0,
+        MReg::P(PReg::Sp) => ci.regs.phys_gpr_defs & (1u32 << 31) != 0,
+        MReg::P(PReg::V(_) | PReg::Nzcv | PReg::Xzr) => true,
+        MReg::V(v) => ci.regs.vreg_defs_slice().contains(&v.0),
+    };
+    if written { None } else { Some(delta) }
 }
 
 // -----------------------------------------------------------------------------
@@ -733,122 +708,65 @@ fn compute_hall_ports_mc(uops_by_mask: &[u32; NUM_PORT_SUBSETS], target: FacileT
 
 /// Backward liveness sweep over `infos[0..n]` computing peak simultaneously live registers
 /// (physical GPRs `X0..=X30` + physical FP/SIMD `V0..=V31` + distinct SSA `VReg`s).
-fn compute_peak_regs(infos: &[FacileOpInfo], n: usize, is_loop: bool) -> u16 {
+fn compute_peak_regs(
+    infos: &[FacileOpInfo],
+    n: usize,
+    is_loop: bool,
+    virtual_pressure: &[u32; FACILE_MAX_INSTS],
+) -> u16 {
     if n == 0 {
         return 0;
-    }
-
-    // Compact up to 128 distinct SSA VRegs appearing in the slice into `0..n_vregs`.
-    let mut vreg_ids = [0u32; FACILE_MAX_INSTS];
-    let mut n_vregs = 0usize;
-    let map_vreg = |id: u32, table: &mut [u32; FACILE_MAX_INSTS], count: &mut usize| -> Option<usize> {
-        for (idx, &existing) in table.iter().enumerate().take(*count) {
-            if existing == id {
-                return Some(idx);
-            }
-        }
-        if *count < FACILE_MAX_INSTS {
-            let idx = *count;
-            table[idx] = id;
-            *count += 1;
-            Some(idx)
-        } else {
-            None
-        }
-    };
-
-    let mut vdef_masks = [0u128; FACILE_MAX_INSTS];
-    let mut vuse_masks = [0u128; FACILE_MAX_INSTS];
-    for (i, ci) in infos.iter().enumerate().take(n) {
-        let mut dm = 0u128;
-        for &v in ci.regs.vreg_defs_slice() {
-            if let Some(lid) = map_vreg(v, &mut vreg_ids, &mut n_vregs) {
-                dm |= 1u128 << lid;
-            }
-        }
-        let mut um = 0u128;
-        for &v in ci.regs.vreg_uses_slice() {
-            if let Some(lid) = map_vreg(v, &mut vreg_ids, &mut n_vregs) {
-                um |= 1u128 << lid;
-            }
-        }
-        vdef_masks[i] = dm;
-        vuse_masks[i] = um;
     }
 
     // Seed live-out with registers defined without a subsequent intra-slice consumer (and for loops,
     // upward-exposed registers that remain live across the backedge).
     let mut upward_gpr = 0u32;
     let mut upward_fp = 0u32;
-    let mut upward_v = 0u128;
     let mut seen_def_gpr = 0u32;
     let mut seen_def_fp = 0u32;
-    let mut seen_def_v = 0u128;
     let mut unconsumed_gpr = 0u32;
     let mut unconsumed_fp = 0u32;
-    let mut unconsumed_v = 0u128;
 
-    for (i, ci) in infos.iter().enumerate().take(n) {
+    for ci in infos.iter().take(n) {
         let ug = ci.regs.phys_gpr_uses & 0x7fff_ffff;
         let uf = ci.regs.phys_fp_uses;
-        let uv = vuse_masks[i];
         upward_gpr |= ug & !seen_def_gpr;
         upward_fp |= uf & !seen_def_fp;
-        upward_v |= uv & !seen_def_v;
 
         unconsumed_gpr &= !ug;
         unconsumed_fp &= !uf;
-        unconsumed_v &= !uv;
 
         let dg = ci.regs.phys_gpr_defs & 0x7fff_ffff;
         let df = ci.regs.phys_fp_defs;
-        let dv = vdef_masks[i];
         seen_def_gpr |= dg;
         seen_def_fp |= df;
-        seen_def_v |= dv;
         unconsumed_gpr |= dg;
         unconsumed_fp |= df;
-        unconsumed_v |= dv;
     }
 
     let mut live_gpr = unconsumed_gpr | if is_loop { upward_gpr } else { 0 };
     let mut live_fp = unconsumed_fp | if is_loop { upward_fp } else { 0 };
-    let mut live_v = unconsumed_v | if is_loop { upward_v } else { 0 };
 
-    let mut peak = live_gpr
-        .count_ones()
-        .saturating_add(live_fp.count_ones())
-        .saturating_add(live_v.count_ones());
-
+    // Each instruction's simultaneous set also covers its live-in and live-out.
+    let mut peak = 0u32;
     for i in (0..n).rev() {
         let ci = infos[i];
         let dg = ci.regs.phys_gpr_defs & 0x7fff_ffff;
         let df = ci.regs.phys_fp_defs;
-        let dv = vdef_masks[i];
         let ug = ci.regs.phys_gpr_uses & 0x7fff_ffff;
         let uf = ci.regs.phys_fp_uses;
-        let uv = vuse_masks[i];
 
         // Simultaneous live set while executing `i` (inputs read while outputs written).
         let during = (live_gpr | dg | ug)
             .count_ones()
             .saturating_add((live_fp | df | uf).count_ones())
-            .saturating_add((live_v | dv | uv).count_ones());
+            .saturating_add(virtual_pressure[i]);
         if during > peak {
             peak = during;
         }
 
         live_gpr = (live_gpr & !dg) | ug;
         live_fp = (live_fp & !df) | uf;
-        live_v = (live_v & !dv) | uv;
-
-        let before = live_gpr
-            .count_ones()
-            .saturating_add(live_fp.count_ones())
-            .saturating_add(live_v.count_ones());
-        if before > peak {
-            peak = before;
-        }
     }
 
     u16_of(peak)
@@ -915,15 +833,15 @@ fn karp_max_cycle_mean_mc(adj: &[[i32; MAX_REC_NODES]; MAX_REC_NODES], m: usize)
     best_mc
 }
 
-#[derive(Clone, Copy)]
-struct BackEdge {
-    from: u8,
-    to: u8,
-    lat: u8,
-    is_mem: bool,
+fn copy_operands<'a>(func: &'a MFunc<'_>, op: MOp) -> &'a [(MReg, MReg)] {
+    if let MOp::ParallelCopy { start, len } = op {
+        let start = to_idx_u32(start);
+        let end = start.saturating_add(usize::from(len)).min(func.copy_pairs.len());
+        return func.copy_pairs.get(start..end).unwrap_or(&[]);
+    }
+    &[]
 }
 
-/// Core stack-only `Facile` analyzer over an ordered slice of instructions (`n <= FACILE_MAX_INSTS`).
 fn analyze_indexed_ops(
     func: &MFunc<'_>,
     inst_indices: &[usize],
@@ -1016,10 +934,108 @@ fn analyze_indexed_ops(
     // 3. Build intra-iteration (`d = 0`) register RAW and `staticdeps` store->load forwarding DAGs.
     let mut d0_reg_succs = [0u128; FACILE_MAX_INSTS];
     let mut d0_mem_succs = [0u128; FACILE_MAX_INSTS];
+    let mut d1_mem_succs = [0u128; FACILE_MAX_INSTS];
     let mut last_gpr_def = [None::<usize>; 32];
     let mut last_fp_def = [None::<usize>; 32];
     let mut last_flag_def: Option<usize> = None;
 
+    // Parallel copies bypass the four-use/three-def RegEffects limit. Size
+    // the sweep for both operands of every pair, including repeated sources.
+    let capacity = infos[..n].iter().zip(&ops[..n]).map(|(ci, &op)| {
+        ci.regs.vreg_uses_slice().len() + ci.regs.vreg_defs_slice().len()
+            + 2 * copy_operands(func, op).len()
+    }).sum::<usize>();
+    let mut stack_events = [(0u32, 0u8, false); 7 * FACILE_MAX_INSTS];
+    let mut overflow = blaze_own::Vec::new_in(*func.copy_pairs.allocator());
+    let events = if capacity <= stack_events.len() {
+        &mut stack_events[..capacity]
+    } else {
+        overflow.resize(capacity, (0u32, 0u8, false));
+        &mut overflow[..]
+    };
+    let mut count = 0usize;
+    for (i, ci) in infos.iter_mut().take(n).enumerate() {
+        let pos = u8::try_from(i).expect("Facile instruction index fits u8");
+        for &id in ci.regs.vreg_uses_slice() {
+            events[count] = (id, pos, false);
+            count += 1;
+        }
+        for &id in ci.regs.vreg_defs_slice() {
+            events[count] = (id, pos, true);
+            count += 1;
+        }
+        for &(dst, src) in copy_operands(func, ops[i]) {
+            for (reg, def) in [(src, false), (dst, true)] {
+                let (gpr, fp) = if def {
+                    (&mut ci.regs.phys_gpr_defs, &mut ci.regs.phys_fp_defs)
+                } else {
+                    (&mut ci.regs.phys_gpr_uses, &mut ci.regs.phys_fp_uses)
+                };
+                match reg {
+                    MReg::V(v) => {
+                        events[count] = (v.0, pos, def);
+                        count += 1;
+                    }
+                    MReg::P(PReg::Gpr(r)) if r <= 30 => *gpr |= 1u32 << r,
+                    MReg::P(PReg::V(r)) if r <= 31 => *fp |= 1u32 << r,
+                    MReg::P(PReg::Sp) => *gpr |= 1u32 << 31,
+                    MReg::P(PReg::Gpr(_) | PReg::V(_) | PReg::Nzcv | PReg::Xzr) => {}
+                }
+            }
+        }
+    }
+    // Sorting uses before defs makes simultaneous swaps read the old values.
+    let events = &mut events[..count];
+    events.sort_unstable();
+    // Bound each later latch lookup to two events per instruction, even
+    // when a copy broadcasts one source to thousands of destinations.
+    let mut unique = 0usize;
+    for i in 0..count {
+        if unique == 0 || events[i] != events[unique - 1] {
+            events[unique] = events[i];
+            unique += 1;
+        }
+    }
+    let events = &events[..unique];
+    let mut pressure_delta = [0i32; FACILE_MAX_INSTS + 1];
+    let mut cursor = 0usize;
+    while cursor < events.len() {
+        let id = events[cursor].0;
+        let upward = !events[cursor].2;
+        let mut last_def = None::<usize>;
+        let mut next = 0usize;
+        let mut unconsumed = false;
+        while cursor < events.len() && events[cursor].0 == id {
+            let (_, pos, def) = events[cursor];
+            let v = usize::from(pos);
+            if def {
+                last_def = Some(v);
+            } else if let Some(u) = last_def {
+                d0_reg_succs[u] |= 1u128 << v;
+            }
+            // A use extends liveness back to the previous event. A def
+            // starts a new interval. Count a read-modify-write only once.
+            if next <= v {
+                pressure_delta[if def { v } else { next }] += 1;
+                pressure_delta[v + 1] -= 1;
+            }
+            next = v + 1;
+            unconsumed = def;
+            cursor += 1;
+        }
+        if unconsumed || (is_loop && upward) {
+            pressure_delta[next] += 1;
+            pressure_delta[n] -= 1;
+        }
+    }
+    let mut virtual_pressure = [0u32; FACILE_MAX_INSTS];
+    let mut live = 0i32;
+    for i in 0..n {
+        live += pressure_delta[i];
+        virtual_pressure[i] = u32::try_from(live).expect("nonnegative live VReg count");
+    }
+
+    let has_store = infos[..n].iter().any(|ci| ci.mem.is_store);
     for v in 0..n {
         let iv = infos[v];
 
@@ -1042,33 +1058,40 @@ fn analyze_indexed_ops(
             }
         }
         // Architectural flag RAW edge.
-        if iv.regs.reads_flags
-            && let Some(u) = last_flag_def
-        {
-            d0_reg_succs[u] |= 1u128 << v;
-        }
-        // Virtual register RAW edges (scan backward for most recent def of each used VReg).
-        for &vu in iv.regs.vreg_uses_slice() {
-            for u in (0..v).rev() {
-                let defs = infos[u].regs.vreg_defs_slice();
-                if defs.contains(&vu) {
-                    d0_reg_succs[u] |= 1u128 << v;
-                    break;
-                }
+        if iv.regs.reads_flags {
+            if let Some(u) = last_flag_def {
+                d0_reg_succs[u] |= 1u128 << v;
             }
         }
-        // `staticdeps` intra-iteration store->load forwarding edges.
-        if iv.mem.is_load {
-            for u in (0..v).rev() {
-                if mem_may_forward_same_iter(infos[u].mem, iv.mem) {
-                    d0_mem_succs[u] |= 1u128 << v;
-                    if infos[u].mem.base == iv.mem.base
-                        && infos[u].mem.off.is_some()
-                        && infos[u].mem.off == iv.mem.off
-                        && infos[u].mem.bytes >= iv.mem.bytes
-                    {
-                        break;
+        // Scan only the intervening updates, including the wraparound
+        // for a previous-iteration store. A changed or unrelated base
+        // cannot prove disjointness, even for distinct physical registers.
+        if has_store && iv.mem.is_load {
+            let mut delta = Some(0i64);
+            let steps = if is_loop { v + n } else { v };
+            for step in 0..steps {
+                let u = if step < v { v - 1 - step } else { n - 1 - (step - v) };
+                let ci = infos[u];
+                if let Some(base) = iv.mem.base {
+                    if matches!(ops[u], MOp::ParallelCopy { .. }) && matches!(base, MReg::V(_)) {
+                        delta = None;
                     }
+                    delta = delta.and_then(|d| base_delta(ci, base, d));
+                }
+                if !ci.mem.is_store {
+                    continue;
+                }
+                if ci.mem.base == iv.mem.base {
+                    if let (Some(so), Some(lo), Some(d)) = (ci.mem.off, iv.mem.off, delta) {
+                        if !intervals_overlap(i64::from(so), ci.mem.bytes, i64::from(lo) + d, iv.mem.bytes) {
+                            continue;
+                        }
+                    }
+                }
+                if step < v {
+                    d0_mem_succs[u] |= 1u128 << v;
+                } else {
+                    d1_mem_succs[u] |= 1u128 << v;
                 }
             }
         }
@@ -1132,31 +1155,20 @@ fn analyze_indexed_ops(
     let mut rec_mii_all_mc = 0u32;
 
     if is_loop {
-        let mut back_edges = [BackEdge { from: 0, to: 0, lat: 0, is_mem: false }; FACILE_MAX_INSTS * 2];
-        let mut n_back = 0usize;
-        let mut push_back = |from: usize, to: usize, lat: u8, is_mem: bool| {
-            if n_back < back_edges.len() {
-                back_edges[n_back] = BackEdge {
-                    from: u8::try_from(from).unwrap_or(0),
-                    to: u8::try_from(to).unwrap_or(0),
-                    lat,
-                    is_mem,
-                };
-                n_back += 1;
-            }
-        };
+        let mut d1_reg_succs = [0u128; FACILE_MAX_INSTS];
 
         // 5a. Upward-exposed GPR & FP reads connect from the block's last def (`d = 1`).
         let mut killed_gpr = 0u32;
         let mut killed_fp = 0u32;
+        let mut killed_flags = false;
         for v in 0..n {
             let iv = infos[v];
-            let mut g_up = (iv.regs.phys_gpr_uses & 0x7fff_ffff) & !killed_gpr;
+            let mut g_up = iv.regs.phys_gpr_uses & !killed_gpr;
             while g_up != 0 {
                 let r = to_idx_u32(g_up.trailing_zeros());
                 g_up &= g_up - 1;
                 if let Some(u) = last_gpr_def[r] {
-                    push_back(u, v, infos[u].lat.max(1), false);
+                    d1_reg_succs[u] |= 1u128 << v;
                 }
             }
             let mut f_up = iv.regs.phys_fp_uses & !killed_fp;
@@ -1164,119 +1176,83 @@ fn analyze_indexed_ops(
                 let r = to_idx_u32(f_up.trailing_zeros());
                 f_up &= f_up - 1;
                 if let Some(u) = last_fp_def[r] {
-                    push_back(u, v, infos[u].lat.max(1), false);
+                    d1_reg_succs[u] |= 1u128 << v;
                 }
             }
-            killed_gpr |= iv.regs.phys_gpr_defs & 0x7fff_ffff;
+            if iv.regs.reads_flags && !killed_flags {
+                if let Some(u) = last_flag_def {
+                    d1_reg_succs[u] |= 1u128 << v;
+                }
+            }
+            killed_flags |= iv.regs.writes_flags;
+            killed_gpr |= iv.regs.phys_gpr_defs;
             killed_fp |= iv.regs.phys_fp_defs;
         }
 
         // 5b. SSA latch `ParallelCopy` backedges (`(dst, src)` feeds upward-exposed `dst` reads).
         for (p_idx, &op) in ops.iter().enumerate().take(n) {
-            if let MOp::ParallelCopy { start, len } = op {
-                let cs = to_idx_u32(start);
-                let ce = cs.saturating_add(usize::from(len)).min(func.copy_pairs.len());
-                for &(dst, src) in func.copy_pairs.get(cs..ce).unwrap_or(&[]) {
-                    if let (MReg::V(vd), MReg::V(vs)) = (dst, src) {
-                        let mut producer = None;
-                        for u in (0..p_idx).rev() {
-                            let defs = infos[u].regs.vreg_defs_slice();
-                            if defs.contains(&vs.0) {
-                                producer = Some(u);
+            for &(dst, src) in copy_operands(func, op) {
+                if let (MReg::V(vd), MReg::V(vs)) = (dst, src) {
+                    let end = events.partition_point(|&(id, pos, _)| {
+                        id < vs.0 || (id == vs.0 && usize::from(pos) < p_idx)
+                    });
+                    let producer = events[..end].iter().rev()
+                        .take_while(|event| event.0 == vs.0)
+                        .find(|event| event.2);
+                    if let Some(&(_, pos, _)) = producer {
+                        let u = usize::from(pos);
+                        let start = events.partition_point(|event| event.0 < vd.0);
+                        for &(id, use_pos, def) in &events[start..] {
+                            if id != vd.0 || def {
                                 break;
                             }
-                        }
-                        if let Some(u) = producer {
-                            for (v, iv) in infos.iter().enumerate().take(n) {
-                                let uses = iv.regs.vreg_uses_slice();
-                                if uses.contains(&vd.0) {
-                                    push_back(u, v, infos[u].lat.max(1), false);
-                                }
-                            }
+                            d1_reg_succs[u] |= 1u128 << use_pos;
                         }
                     }
                 }
             }
         }
 
-        // 5c. Compute per-base net constant stride across the loop body for `staticdeps`.
-        let mut stride_regs = [MReg::XZR; 16];
-        let mut stride_vals = [0i64; 16];
-        let mut stride_valid = [false; 16];
-        let mut n_strides = 0usize;
-        for ci in infos.iter().take(n) {
-            if let Some((reg, delta)) = ci.stride_update {
-                let mut found = None;
-                for (s, &sr) in stride_regs.iter().enumerate().take(n_strides) {
-                    if sr == reg {
-                        found = Some(s);
-                        break;
-                    }
-                }
-                if let Some(s) = found {
-                    stride_vals[s] = stride_vals[s].saturating_add(i64::from(delta));
-                } else if n_strides < stride_regs.len() {
-                    stride_regs[n_strides] = reg;
-                    stride_vals[n_strides] = i64::from(delta);
-                    stride_valid[n_strides] = true;
-                    n_strides += 1;
-                }
-            }
-        }
-        // Invalidate any tracked stride register overwritten by a non-constant instruction.
-        for ci in infos.iter().take(n) {
-            for s in 0..n_strides {
-                if !stride_valid[s] {
-                    continue;
-                }
-                let reg = stride_regs[s];
-                let writes_reg = match reg {
-                    MReg::P(PReg::Gpr(r)) if r <= 30 => (ci.regs.phys_gpr_defs & (1u32 << r)) != 0,
-                    MReg::V(v) => ci.regs.vreg_defs_slice()
-                        .contains(&v.0),
-                    _ => false,
-                };
-                if writes_reg && ci.stride_update.is_none_or(|(sr, _)| sr != reg) {
-                    stride_valid[s] = false;
-                }
-            }
-        }
-
-        // 5d. `staticdeps` loop-carried (`d = 1`) store->load forwarding edges.
+        // 5c. Keep all previous-iteration memory edges as bitsets.
+        // A large memory graph must not crowd out a tractable register graph.
+        let mut reg_targets = 0u128;
+        let mut mem_targets = 0u128;
         for u in 0..n {
-            if !infos[u].mem.is_store {
-                continue;
-            }
-            let base_stride = infos[u].mem.base.and_then(|base| {
-                for s in 0..n_strides {
-                    if stride_regs[s] == base {
-                        return if stride_valid[s] { Some(stride_vals[s]) } else { None };
-                    }
-                }
-                Some(0i64)
-            });
-            for v in 0..n {
-                if !infos[v].mem.is_load {
-                    continue;
-                }
-                if mem_may_forward_next_iter(infos[u].mem, infos[v].mem, base_stride) {
-                    push_back(u, v, target.store_to_load_fwd_latency.max(1), true);
+            reg_targets |= d1_reg_succs[u];
+            mem_targets |= d1_mem_succs[u];
+        }
+        let all_targets = reg_targets | mem_targets;
+        let exact_all = to_idx_u32(all_targets.count_ones()) <= MAX_REC_NODES;
+        let exact_reg = to_idx_u32(reg_targets.count_ones()) <= MAX_REC_NODES;
+        let mut targets = if exact_all { all_targets } else { reg_targets };
+        if !exact_reg {
+            // A register-only backedge costs its producer's latency (at least one).
+            for u in 0..n {
+                if d1_reg_succs[u] != 0 {
+                    let path = crit_start[u] + i32::from(infos[u].lat.max(1));
+                    rec_mii_reg_mc = rec_mii_reg_mc.max(u32::try_from(path).expect("bounded path") * 1000);
                 }
             }
         }
-
-        // 5e. Condense `d = 0` DAG paths onto `V_back` (`m <= MAX_REC_NODES`) and run Karp twice
-        //     (register-only vs. register + `staticdeps` memory-carried).
+        if !exact_all {
+            // Only charge forwarding latency to a graph with memory edges.
+            if mem_targets == 0 && d0_mem_succs[..n].iter().all(|&mask| mask == 0) {
+                rec_mii_all_mc = rec_mii_reg_mc;
+            } else {
+                rec_mii_all_mc = rec_mii_reg_mc.max(
+                    u32::try_from(l_crit_cycles + fwd_lat).expect("bounded path") * 1000,
+                );
+            }
+        }
         let mut rec_nodes = [0usize; MAX_REC_NODES];
         let mut inst_to_node = [u8::MAX; FACILE_MAX_INSTS];
         let mut m = 0usize;
-        for be in back_edges.iter().take(n_back) {
-            let tgt = usize::from(be.to);
-            if inst_to_node[tgt] == u8::MAX && m < MAX_REC_NODES {
-                inst_to_node[tgt] = u8::try_from(m).unwrap_or(u8::MAX);
-                rec_nodes[m] = tgt;
-                m += 1;
-            }
+        while exact_reg && targets != 0 {
+            let tgt = to_idx_u32(targets.trailing_zeros());
+            targets &= targets - 1;
+            inst_to_node[tgt] = u8::try_from(m).expect("bounded recurrence index");
+            rec_nodes[m] = tgt;
+            m += 1;
         }
 
         if m > 0 {
@@ -1288,7 +1264,9 @@ fn analyze_indexed_ops(
                 let mut dist_reg = [-1i32; FACILE_MAX_INSTS];
                 let mut dist_all = [-1i32; FACILE_MAX_INSTS];
                 dist_reg[start_inst] = 0;
-                dist_all[start_inst] = 0;
+                if exact_all {
+                    dist_all[start_inst] = 0;
+                }
 
                 for u in start_inst..n {
                     let dr = dist_reg[u];
@@ -1328,35 +1306,43 @@ fn analyze_indexed_ops(
                     }
                 }
 
-                for be in back_edges.iter().take(n_back) {
-                    let from = usize::from(be.from);
-                    let to = usize::from(be.to);
-                    let dst_node = usize::from(inst_to_node[to]);
-                    if dst_node >= m {
-                        continue;
+                for from in 0..n {
+                    let mut mask = d1_reg_succs[from];
+                    if exact_all {
+                        mask |= d1_mem_succs[from];
                     }
-                    let bl = i32::from(be.lat);
-                    if !be.is_mem && dist_reg[from] >= 0 {
-                        let total = dist_reg[from].saturating_add(bl);
-                        if total > adj_reg[src_node][dst_node] {
-                            adj_reg[src_node][dst_node] = total;
+                    while mask != 0 {
+                        let to = to_idx_u32(mask.trailing_zeros());
+                        mask &= mask - 1;
+                        let dst = usize::from(inst_to_node[to]);
+                        let bit = 1u128 << to;
+                        let mut lat = 0i32;
+                        if d1_reg_succs[from] & bit != 0 {
+                            lat = i32::from(infos[from].lat.max(1));
+                            if dist_reg[from] >= 0 {
+                                adj_reg[src_node][dst] = adj_reg[src_node][dst].max(dist_reg[from] + lat);
+                            }
                         }
-                    }
-                    if dist_all[from] >= 0 {
-                        let total = dist_all[from].saturating_add(bl);
-                        if total > adj_all[src_node][dst_node] {
-                            adj_all[src_node][dst_node] = total;
+                        if d1_mem_succs[from] & bit != 0 {
+                            lat = lat.max(fwd_lat);
+                        }
+                        if dist_all[from] >= 0 {
+                            adj_all[src_node][dst] = adj_all[src_node][dst].max(dist_all[from] + lat);
                         }
                     }
                 }
             }
 
             rec_mii_reg_mc = karp_max_cycle_mean_mc(&adj_reg, m);
-            rec_mii_all_mc = karp_max_cycle_mean_mc(&adj_all, m);
+            if exact_all {
+                rec_mii_all_mc = karp_max_cycle_mean_mc(&adj_all, m);
+            } else {
+                rec_mii_all_mc = rec_mii_all_mc.max(rec_mii_reg_mc);
+            }
         }
     }
 
-    let peak_regs = compute_peak_regs(&infos, n, is_loop);
+    let peak_regs = compute_peak_regs(&infos, n, is_loop, &virtual_pressure);
     let rec_mii_mc = if is_loop { rec_mii_all_mc } else { 0 };
     let t_loop_millicycles = fe_mc.max(issue_mc).max(ports_mc).max(rec_mii_mc);
 
@@ -1392,8 +1378,8 @@ fn analyze_indexed_ops(
 
 /// Analyzes basic block `block` of `func` with the analytical `Facile` + `staticdeps` cost model.
 ///
-/// Caps analysis cleanly at [`FACILE_MAX_INSTS`] (`128`) instructions so cost evaluation stays
-/// strictly `O(1)` bounded and stack-only.
+/// Caps analysis at [`FACILE_MAX_INSTS`] (`128`) instructions. Parallel copies also
+/// require visiting their side-table entries.
 pub fn analyze_mfunc_block(
     func: &MFunc<'_>,
     block: MBlock,

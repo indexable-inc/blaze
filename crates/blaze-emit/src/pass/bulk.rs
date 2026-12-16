@@ -37,17 +37,14 @@ impl<A: Allocator> Pass<'_, '_, A> {
         let (dst, src, len) = (o.value(), o.value(), o.value());
         self.width_of(inst, op, len)?;
         let known = self.constant_of(len);
-        let routine = match op {
-            Op::Memcpy => Routine::Memcpy,
-            Op::Memmove => Routine::Memmove,
-            _ => Routine::Memset,
-        };
-        let most = match op {
-            Op::Memmove => self.inline_most.min(MOVE_INLINE_MOST),
-            _ => self.inline_most,
+        let (routine, most) = match op {
+            Op::Memcpy => (Routine::Memcpy, self.inline_most),
+            Op::Memmove => (Routine::Memmove, self.inline_most.min(MOVE_INLINE_MOST)),
+            Op::Memset => (Routine::Memset, self.inline_most),
+            other => return Err(unsupported(inst, other, "a non-bulk operation in bulk lowering")),
         };
         match known {
-            Some(n) if n <= most => {
+            Some(n) if n <= most && i32::try_from(n).is_ok() => {
                 self.ld(X9, dst);
                 self.ld(X10, src);
                 match op {
@@ -71,7 +68,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                             self.mem(false, size, reg, X9, off as i32);
                         }
                     }
-                    _ => {
+                    Op::Memset => {
                         // The byte in every byte of a register.
                         self.mov_imm(X11, 0x0101_0101_0101_0101);
                         self.put(enc::mul(X13, X10, X11));
@@ -79,9 +76,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
                             self.mem(false, size, X13, X9, off as i32);
                         }
                     }
+                    other => return Err(unsupported(inst, other, "a non-bulk operation in inline bulk lowering")),
                 }
             }
-            _ => {
+            Some(_) | None => {
                 self.ld(X0, dst);
                 self.ld(X1, src);
                 self.ld(X2, len);
@@ -94,7 +92,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
     /// Copies `len` bytes from `[src]` to `[dst]` (not overlapping): inline up to the bound,
     /// else by `memcpy`, which may take every caller-saved register.
     pub(super) fn copy(&mut self, dst: Reg, src: Reg, len: u64) {
-        match len <= self.inline_most {
+        match len <= self.inline_most && i32::try_from(len).is_ok() {
             true => self.copy_inline(dst, src, len),
             false => {
                 self.put(enc::mov(X0, dst));
@@ -129,7 +127,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
         self.width_of(inst, op, len)?;
         match self.constant_of(len) {
             Some(0) => self.st(enc::ZR, inst),
-            Some(n) if n <= self.inline_most => {
+            Some(n) if n <= self.inline_most && i32::try_from(n).is_ok() => {
                 self.ld(X9, a);
                 self.ld(X10, b);
                 let scratch = self.scratch;
@@ -156,7 +154,7 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.narrow(X0, 32);
                 self.st(X0, inst);
             }
-            _ => {
+            Some(_) | None => {
                 self.ld(X0, a);
                 self.ld(X1, b);
                 self.ld(X2, len);

@@ -39,10 +39,12 @@ fn pinned_op(func: &MFunc<'_>, i: usize) -> Option<MOp> {
 }
 
 fn frame_flags(op: MOp) -> MInstFlags {
-    let flags = match op {
-        MOp::Stp { .. } | MOp::Str { .. } => MInstFlags::MEM_WRITE,
-        MOp::Ldp { .. } | MOp::Ldr { .. } => MInstFlags::MEM_READ,
-        _ => MInstFlags::NONE,
+    let flags = if matches!(op, MOp::Stp { .. } | MOp::Str { .. }) {
+        MInstFlags::MEM_WRITE
+    } else if matches!(op, MOp::Ldp { .. } | MOp::Ldr { .. }) {
+        MInstFlags::MEM_READ
+    } else {
+        MInstFlags::NONE
     };
     MInstFlags::PINNED.union(flags)
 }
@@ -52,20 +54,18 @@ fn stack_add(imm12: u16, shift12: bool) -> MOp {
 }
 
 fn stack_adjust_inverse(op: MOp) -> Option<MOp> {
-    match op {
-        MOp::SubImm {
-            dst: MReg::SP,
-            rn: MReg::SP,
-            imm12: imm12 @ 1..=4095,
-            shift12,
-            wide: true,
-            sets_flags: false,
-        } => {
-            let bytes = u32::from(imm12) << if shift12 { 12 } else { 0 };
-            (bytes & 15 == 0).then_some(stack_add(imm12, shift12))
-        }
-        _ => None,
-    }
+    let MOp::SubImm {
+        dst: MReg::SP,
+        rn: MReg::SP,
+        imm12: imm12 @ 1..=4095,
+        shift12,
+        wide: true,
+        sets_flags: false,
+    } = op else {
+        return None;
+    };
+    let bytes = u32::from(imm12) << if shift12 { 12 } else { 0 };
+    (bytes & 15 == 0).then_some(stack_add(imm12, shift12))
 }
 
 fn frame_record() -> MOp {
@@ -85,14 +85,16 @@ fn restore_pair(dst0: MReg, dst1: MReg, off: i16, size: MemSize, post_idx: bool)
 }
 
 fn save_bit(reg: MReg, size: MemSize) -> Option<u64> {
-    match (reg, size) {
-        (MReg::P(PReg::Gpr(r)), MemSize::X64) if a64_abi::is_callee_saved_gpr(r, true) => {
-            Some(1 << r)
+    match size {
+        MemSize::X64 => {
+            let MReg::P(PReg::Gpr(r)) = reg else { return None };
+            a64_abi::is_callee_saved_gpr(r, true).then(|| 1u64 << r)
         }
-        (MReg::P(PReg::V(r)), MemSize::D64 | MemSize::Q128) if a64_abi::is_callee_saved_fp(r) => {
-            Some(1 << (32 + r))
+        MemSize::D64 | MemSize::Q128 => {
+            let MReg::P(PReg::V(r)) = reg else { return None };
+            a64_abi::is_callee_saved_fp(r).then(|| 1u64 << (32 + r))
         }
-        _ => None,
+        MemSize::B8 | MemSize::H16 | MemSize::W32 | MemSize::S32 => None,
     }
 }
 
@@ -137,12 +139,13 @@ fn prologue<'a>(
             pre_idx: true,
         }) = at(pos)
         {
-            match (src0, src1, size) {
-                (MReg::P(PReg::Gpr(hi)), MReg::P(PReg::Gpr(lo)), MemSize::X64)
-                    if a64_abi::is_canonical_unwind_x_pair(hi, lo) => {}
-                (MReg::P(PReg::V(hi)), MReg::P(PReg::V(lo)), MemSize::D64)
-                    if a64_abi::is_canonical_unwind_d_pair(hi, lo) => {}
-                _ => return None,
+            let pair = (src0, src1, size);
+            if !matches!(pair, (MReg::P(PReg::Gpr(hi)), MReg::P(PReg::Gpr(lo)), MemSize::X64)
+                if a64_abi::is_canonical_unwind_x_pair(hi, lo))
+                && !matches!(pair, (MReg::P(PReg::V(hi)), MReg::P(PReg::V(lo)), MemSize::D64)
+                    if a64_abi::is_canonical_unwind_d_pair(hi, lo))
+            {
+                return None;
             }
             let bits = save_pair_mask(src0, src1, size)?;
             let pair = bits.trailing_zeros();
@@ -167,22 +170,27 @@ fn prologue<'a>(
         let mut last_end = 0;
         pos += 1;
         while let Some(op) = at(pos) {
-            let (restore, bits, off, width) = match op {
-                MOp::Stp {
-                    src0,
-                    src1,
-                    base: MReg::SP,
-                    off,
-                    size,
-                    post_idx: false,
-                    pre_idx: false,
-                } => (
+            // An in-frame offset can still be unencodable. Validate before removing
+            // any save/restore that would otherwise be checked by post-RA mverify.
+            let (restore, bits, off, width) = if let MOp::Stp {
+                src0,
+                src1,
+                base: MReg::SP,
+                off,
+                size,
+                post_idx: false,
+                pre_idx: false,
+            } = op {
+                super::mopt::legal_pair_offset(i32::from(off), size)?;
+                (
                     restore_pair(src0, src1, off, size, false),
                     save_pair_mask(src0, src1, size)?,
                     i32::from(off),
                     2 * size.byte_size(),
-                ),
-                MOp::Str { src, addr: AddrMode::BaseOff { base: MReg::SP, off }, size } => (
+                )
+            } else if let MOp::Str { src, addr: AddrMode::BaseOff { base: MReg::SP, off }, size } = op {
+                super::misel::fits_base_off_checked(i64::from(off), size)?;
+                (
                     MOp::Ldr {
                         dst: src,
                         addr: AddrMode::BaseOff { base: MReg::SP, off },
@@ -192,8 +200,9 @@ fn prologue<'a>(
                     save_bit(src, size)?,
                     off,
                     size.byte_size(),
-                ),
-                _ => break,
+                )
+            } else {
+                break;
             };
             let off = u32::try_from(off).ok()?;
             if saved & bits != 0 || off < last_end || off.checked_add(width)? > bytes {
@@ -1113,7 +1122,9 @@ mod tests {
         let reg = |operand| match operand {
             MReg::P(PReg::Gpr(n)) => usize::from(n),
             MReg::SP => 31,
-            _ => panic!("unexpected register {operand:?}"),
+            MReg::V(_) | MReg::P(PReg::Xzr | PReg::V(_) | PReg::Nzcv) => {
+                panic!("unexpected register {operand:?}")
+            }
         };
         let mut block = func.block_order[0];
         for _ in 0..24 {
@@ -1193,7 +1204,30 @@ mod tests {
                         assert_eq!(stack, [None; 6]);
                         return regs[0];
                     }
-                    _ => panic!("unexpected fixture instruction {op:?}"),
+                    MOp::Mov { .. } | MOp::MovImm { .. } | MOp::MovSp { .. } | MOp::AddImm { .. }
+                    | MOp::SubImm { .. } | MOp::AddReg { .. } | MOp::SubReg { .. }
+                    | MOp::AddExt { .. } | MOp::SubExt { .. } | MOp::LogicalImm { .. }
+                    | MOp::LogicalReg { .. } | MOp::Mvn { .. } | MOp::ShiftVar { .. }
+                    | MOp::Ubfm { .. } | MOp::Sbfm { .. } | MOp::Bfxil { .. } | MOp::Extr { .. }
+                    | MOp::Rbit { .. } | MOp::Clz { .. } | MOp::Rev { .. } | MOp::Mul { .. }
+                    | MOp::Madd { .. } | MOp::Msub { .. } | MOp::Umulh { .. } | MOp::Smulh { .. }
+                    | MOp::CarryAddSub { .. } | MOp::Udiv { .. } | MOp::Sdiv { .. }
+                    | MOp::Umin { .. } | MOp::Umax { .. } | MOp::Smin { .. } | MOp::Smax { .. }
+                    | MOp::CmpImm { .. } | MOp::CmpReg { .. } | MOp::TstImm { .. }
+                    | MOp::TstReg { .. } | MOp::CcmpImm { .. } | MOp::CcmpReg { .. }
+                    | MOp::Csel { .. } | MOp::Csinc { .. } | MOp::Csinv { .. } | MOp::Csneg { .. }
+                    | MOp::Ldr { .. } | MOp::Str { .. } | MOp::Ldp { .. } | MOp::Stp { .. }
+                    | MOp::FpAlu { .. } | MOp::FpCmp { .. } | MOp::Fcsel { .. }
+                    | MOp::VecAlu { .. } | MOp::Adrp { .. } | MOp::AddLo12 { .. }
+                    | MOp::AdrTable { .. } | MOp::Bl | MOp::BExt | MOp::Blr { .. } | MOp::Br { .. }
+                    | MOp::BCond { .. } | MOp::Cbz { .. } | MOp::Cbnz { .. } | MOp::Tbz { .. }
+                    | MOp::Tbnz { .. } | MOp::Brk { .. } | MOp::Prfm { .. } | MOp::Crc32 { .. }
+                    | MOp::Sha256H { .. } | MOp::Sha256H2 { .. } | MOp::Sha256Su0 { .. }
+                    | MOp::Sha256Su1 { .. } | MOp::Ldar { .. } | MOp::Stlr { .. }
+                    | MOp::LseRmw { .. } | MOp::LseCas { .. } | MOp::Ldxr { .. } | MOp::Stxr { .. }
+                    | MOp::Udf | MOp::Nop | MOp::ParallelCopy { .. } | MOp::RawWord { .. } => {
+                        panic!("unexpected fixture instruction {op:?}")
+                    }
                 }
                 if target.is_some() {
                     break;

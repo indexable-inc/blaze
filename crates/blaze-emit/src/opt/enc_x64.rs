@@ -97,7 +97,8 @@ impl Cc {
 
 #[inline]
 fn rex(w: bool, r: XReg, x: XReg, b: XReg) -> u8 {
-    0x40 | (u8::from(w) << 3) | (((r >> 3) & 1) << 2) | (((x >> 3) & 1) << 1) | ((b >> 3) & 1)
+    assert!((r | x | b) < 16, "REX register outside 0..16");
+    0x40 | (u8::from(w) << 3) | ((r >> 3) << 2) | ((x >> 3) << 1) | (b >> 3)
 }
 
 #[inline]
@@ -151,7 +152,8 @@ fn emit_mem_scaled_disp(buf: &mut impl ByteSink, reg: XReg, base: XReg, disp: i3
 /// Emits ModRM + SIB + displacement for `[base + idx*(1<<scale_log2) + disp]`.
 /// `idx` MUST NOT be `RSP` (4).
 fn emit_mem_sib(buf: &mut impl ByteSink, reg: XReg, base: XReg, idx: XReg, scale_log2: u8, disp: i32) {
-    debug_assert_ne!(idx, RSP, "RSP cannot be SIB index register");
+    assert_ne!(idx, RSP, "RSP cannot be SIB index register");
+    assert!(scale_log2 < 4, "SIB scale exponent outside 0..4");
     let b_lo = base & 7;
     if disp == 0 && b_lo != 5 {
         buf.push(modrm(0, reg, 4));
@@ -170,16 +172,12 @@ fn emit_mem_sib(buf: &mut impl ByteSink, reg: XReg, base: XReg, idx: XReg, scale
 // --- Stack & Moves ---
 
 pub(crate) fn push_r64(buf: &mut impl ByteSink, r: XReg) {
-    if r >= 8 {
-        buf.push(0x41);
-    }
+    emit_rex(buf, false, 0, 0, r);
     buf.push(0x50 | (r & 7));
 }
 
 pub(crate) fn pop_r64(buf: &mut impl ByteSink, r: XReg) {
-    if r >= 8 {
-        buf.push(0x41);
-    }
+    emit_rex(buf, false, 0, 0, r);
     buf.push(0x58 | (r & 7));
 }
 
@@ -265,12 +263,14 @@ pub(crate) fn alu_rr_sized<A: Allocator>(buf: &mut Vec<u8, A>, bytes: u8, op_wor
             buf.push(modrm(3, src, dst));
         }
         4 => alu_rr(buf, false, op_word, dst, src),
-        _ => alu_rr(buf, true, op_word, dst, src),
+        8 => alu_rr(buf, true, op_word, dst, src),
+        _ => panic!("invalid x86 ALU operand width"),
     }
 }
 
 /// Binary ALU reg-imm (`dst op= imm32`): `ext`: `add=0, or=1, and=4, sub=5, xor=6, cmp=7`.
 pub(crate) fn alu_ri(buf: &mut impl ByteSink, w64: bool, ext: u8, dst: XReg, imm: i32) {
+    assert!(ext < 8, "ALU opcode extension exceeds three bits");
     emit_rex(buf, w64, 0, 0, dst);
     if let Ok(d8) = i8::try_from(imm) {
         buf.push(0x83);
@@ -366,6 +366,7 @@ pub(crate) fn cqo<A: Allocator>(buf: &mut Vec<u8, A>) {
 
 /// Shift/rotate by immediate `imm8`: `ext`: `rol=0, ror=1, shl=4, shr=5, sar=7`.
 pub(crate) fn shift_ri<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, ext: u8, dst: XReg, imm: u8) {
+    assert!(ext < 8, "shift opcode extension exceeds three bits");
     emit_rex(buf, w64, 0, 0, dst);
     if imm == 1 {
         buf.push(0xd1);
@@ -379,6 +380,7 @@ pub(crate) fn shift_ri<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, ext: u8, d
 
 /// Shift/rotate by `CL`: `ext`: `rol=0, ror=1, shl=4, shr=5, sar=7`.
 pub(crate) fn shift_cl<A: Allocator>(buf: &mut Vec<u8, A>, w64: bool, ext: u8, dst: XReg) {
+    assert!(ext < 8, "shift opcode extension exceeds three bits");
     emit_rex(buf, w64, 0, 0, dst);
     buf.push(0xd3);
     buf.push(modrm(3, ext, dst));
@@ -537,6 +539,7 @@ fn emit_gpr_mem(
     index: Option<(XReg, u8)>,
     disp: i32,
 ) {
+    assert!(matches!(bytes, 1 | 2 | 4 | 8), "invalid x86 memory operand width");
     let idx = match index {
         Some((idx, _)) => idx,
         None => 0,
@@ -553,7 +556,7 @@ fn emit_gpr_mem(
     if bytes == 1 && !load && (reg >= 4 || base >= 8 || idx >= 8) {
         buf.push(rex(false, reg, idx, base));
     } else {
-        emit_rex(buf, !matches!(bytes, 1 | 2 | 4), reg, idx, base);
+        emit_rex(buf, bytes == 8, reg, idx, base);
     }
     let byte = bytes == 1;
     match op {
@@ -937,7 +940,8 @@ pub(crate) fn movmsk<A: Allocator>(buf: &mut Vec<u8, A>, l256: bool, lane_bits: 
     let (prefix66, opc) = match lane_bits {
         8 => (true, 0xd7),
         32 => (false, 0x50),
-        _ => (true, 0x50),
+        64 => (true, 0x50),
+        _ => panic!("unsupported MOVMSK lane width"),
     };
     if l256 {
         emit_vex3(buf, false, dst, 0, src, 1, 0, true, u8::from(prefix66));
@@ -994,6 +998,8 @@ fn emit_vex3<A: Allocator>(
     l256: bool,
     pp: u8,
 ) {
+    assert!((r | x | b | vvvv) < 16, "VEX register outside 0..16");
+    assert!(matches!(mmmmm, 1..=3) && pp < 4, "invalid VEX map or prefix");
     let b1 = (u8::from((r >> 3) == 0) << 7)
         | (u8::from((x >> 3) == 0) << 6)
         | (u8::from((b >> 3) == 0) << 5)
@@ -1175,7 +1181,8 @@ pub(crate) fn avx2_vpbroadcast<A: Allocator>(buf: &mut Vec<u8, A>, l256: bool, v
         0 => 0x78u8,
         1 => 0x79,
         2 => 0x58,
-        _ => 0x59,
+        3 => 0x59,
+        _ => panic!("invalid VPBROADCAST lane size"),
     };
     emit_vex3(buf, false, dst, 0, src_xmm, 2, 0, l256, 1); // VEX.{128,256}.66.0F38.W0 <opc> /r
     buf.extend_from_slice(&[opc, modrm(3, dst, src_xmm)]);
@@ -1183,6 +1190,7 @@ pub(crate) fn avx2_vpbroadcast<A: Allocator>(buf: &mut Vec<u8, A>, l256: bool, v
 
 /// AVX2 `vextracti128 dst_xmm, src_ymm, imm8` (`VEX.256.66.0F3A.W0 39 /r ib`).
 pub(crate) fn avx2_vextracti128<A: Allocator>(buf: &mut Vec<u8, A>, dst_xmm: XReg, src_ymm: XReg, imm8: u8) {
+    assert!(imm8 < 2, "invalid 128-bit half of a YMM register");
     emit_vex3(buf, false, src_ymm, 0, dst_xmm, 3, 0, true, 1);
     buf.extend_from_slice(&[0x39, modrm(3, src_ymm, dst_xmm), imm8]);
 }
@@ -1197,8 +1205,9 @@ pub(crate) fn avx2_vpblendvb<A: Allocator>(
     src_true: XReg,
     mask: XReg,
 ) {
+    assert!(mask < 16, "VPBLENDVB mask register outside 0..16");
     emit_vex3(buf, false, dst, 0, src_true, 3, src_false, l256, 1);
-    buf.extend_from_slice(&[0x4c, modrm(3, dst, src_true), (mask & 0x0f) << 4]);
+    buf.extend_from_slice(&[0x4c, modrm(3, dst, src_true), mask << 4]);
 }
 
 /// AVX `vzeroupper` (`C5 F8 77`): clears upper YMM halves before returning/calling into SSE code.
@@ -1297,11 +1306,12 @@ pub(crate) fn crc32_rr<A: Allocator>(buf: &mut Vec<u8, A>, data_bytes: u8, dst: 
             emit_rex(buf, false, dst, 0, src);
             buf.extend_from_slice(&[0x0f, 0x38, 0xf1, modrm(3, dst, src)]);
         }
-        _ => {
+        8 => {
             buf.push(0xf2);
             buf.push(rex(true, dst, 0, src));
             buf.extend_from_slice(&[0x0f, 0x38, 0xf1, modrm(3, dst, src)]);
         }
+        _ => panic!("invalid CRC32 operand width"),
     }
 }
 
@@ -1433,6 +1443,8 @@ pub(crate) fn emit_evex512<A: Allocator>(
     vvvv: XReg,
     pp: u8,
 ) {
+    assert!((reg | idx | rm | vvvv) < 16, "EVEX encoder supports registers 0..16");
+    assert!(matches!(mm, 1..=3) && pp < 4, "invalid EVEX map or prefix");
     let r = u8::from(reg < 8) << 7;
     let x = u8::from(idx < 8) << 6;
     let b = u8::from(rm < 8) << 5;
@@ -1475,6 +1487,7 @@ pub(crate) fn avx512_int_bin<A: Allocator>(
 
 /// AVX-512 `vextracti64x4 ymm_dst, zmm_src, imm8` (`EVEX.512.66.0F3A.W1 3B /r ib`).
 pub(crate) fn avx512_vextracti64x4<A: Allocator>(buf: &mut Vec<u8, A>, dst_ymm: XReg, src_zmm: XReg, imm8: u8) {
+    assert!(imm8 < 2, "invalid 256-bit half of a ZMM register");
     emit_evex512(buf, true, src_zmm, 0, dst_ymm, 3, 0, 1);
     buf.extend_from_slice(&[0x3b, modrm(3, src_zmm, dst_ymm), imm8]);
 }

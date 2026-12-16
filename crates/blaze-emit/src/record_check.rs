@@ -55,12 +55,14 @@ pub(crate) fn adr_reaches(code: &[u8], end: usize, at: usize, word: u32) -> i64 
     let imm = (((word >> 5) & 0x7_ffff) << 2) | ((word >> 29) & 3);
     let near = at as i64 + i64::from(((imm << 11) as i32) >> 11);
     let rd = word & 31;
-    if imm != 0 || at + 16 > end {
+    if imm != 0 || end.saturating_sub(at) < 16 {
         return near;
     }
     let (movz, movk, add) = (inst(code, at + 4), inst(code, at + 8), inst(code, at + 12));
     let (lo, hi) = ((movz >> 5) & 0xffff, (movk >> 5) & 0xffff);
-    let far = movz == crate::enc::movz(crate::enc::X10, lo, 0)
+    let far = rd != crate::enc::X10
+        && rd != 31
+        && movz == crate::enc::movz(crate::enc::X10, lo, 0)
         && movk == crate::enc::movk(crate::enc::X10, hi, 1)
         && add == crate::enc::add(rd, rd, crate::enc::X10);
     match far {
@@ -89,7 +91,7 @@ pub fn no_address_word(view: &RecordView<'_>, insts: u32) -> Result<usize, Addre
             if r.in_relro {
                 continue;
             }
-            if !matches!(r.kind, RelocKind::Pc32 | RelocKind::GotPc32) || (r.at as usize) + 4 > end {
+            if !matches!(r.kind, RelocKind::Pc32 | RelocKind::GotPc32) || insts.saturating_sub(r.at) < 4 {
                 return Err(AddressWord::SiteForm { at: r.at, what: "x86-64 Pc32 or GotPc32 inside code" });
             }
             sites += 1;
@@ -121,14 +123,17 @@ pub fn no_address_word(view: &RecordView<'_>, insts: u32) -> Result<usize, Addre
                 return Err(AddressWord::AdrOutside { at: here, to });
             }
         }
-        if let Some(ri) = reloc_idx
-            && view.reloc(ri).at == here
-            && view.reloc(ri).kind == RelocKind::Branch26
-        {
-            sites += 1;
-            reloc_idx = next_code_reloc(ri + 1);
-            at += 4;
-            continue;
+        if let Some(ri) = reloc_idx {
+            let row = view.reloc(ri);
+            if row.at == here && row.kind == RelocKind::Branch26 {
+                if !matches!(word, 0x1400_0000 | 0x9400_0000) {
+                    return Err(AddressWord::SiteForm { at: here, what: "b #0 or bl #0" });
+                }
+                sites += 1;
+                reloc_idx = next_code_reloc(ri + 1);
+                at += 4;
+                continue;
+            }
         }
         if word & 0x9f00_0000 != 0x9000_0000 {
             at += 4;
@@ -142,15 +147,18 @@ pub fn no_address_word(view: &RecordView<'_>, insts: u32) -> Result<usize, Addre
             return Err(AddressWord::UnnamedPage { at: here });
         }
         let rd = word & 31;
-        if word != 0x9000_0000 | rd {
+        if rd == 31 || word != 0x9000_0000 | rd {
             return Err(AddressWord::SiteForm { at: here, what: "adrp xN, 0" });
         }
         let Some(ri2) = next_code_reloc(ri + 1) else {
             return Err(AddressWord::SiteForm { at: here, what: "low-12 relocation after adrp" });
         };
         let row2 = view.reloc(ri2);
-        if at + 8 > end || row2.at != here + 4 {
+        if end - at < 8 || row2.at != here + 4 {
             return Err(AddressWord::SiteForm { at: here, what: "a whole site inside the instructions" });
+        }
+        if row.target != row2.target || row.addend != row2.addend {
+            return Err(AddressWord::SiteForm { at: here, what: "one target and addend for both page relocations" });
         }
         let second = inst(code, at + 4);
         match (row.kind, row2.kind) {
@@ -170,10 +178,12 @@ pub fn no_address_word(view: &RecordView<'_>, insts: u32) -> Result<usize, Addre
                 if (second & !0x1f) != (0xf940_0000 | (rd << 5)) || (second & 0x1f) == 31 {
                     return Err(AddressWord::SiteForm { at: here, what: "ldr xD, [xN]" });
                 }
-                let is_call = rd == 16 && (second & 0x1f) == 16 && at + 12 <= end && inst(code, at + 8) == blaze_code::a64::BLR_X16;
+                let is_call = rd == 16 && (second & 0x1f) == 16 && end - at >= 12 && inst(code, at + 8) == blaze_code::a64::BLR_X16;
                 at += if is_call { 12 } else { 8 };
             }
-            _ => {
+            (RelocKind::Page21 | RelocKind::GotPage21, _)
+            | (RelocKind::PageOff12 { .. } | RelocKind::GotPageOff12 | RelocKind::Branch26
+                | RelocKind::Abs64 | RelocKind::Pc32 | RelocKind::GotPc32, _) => {
                 return Err(AddressWord::SiteForm { at: here, what: "Page21+PageOff12 or GotPage21+GotPageOff12" });
             }
         }

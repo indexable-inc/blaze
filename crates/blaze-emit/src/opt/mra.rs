@@ -19,8 +19,8 @@
 //!      producing exact disjoint live ranges for register candidates. Values that exceed
 //!      the traversal budget are spilled or rematerialized before coloring.
 //! 3. **Rematerialization & Cold-Exit Live-Range Splitting**:
-//!    - Single-def `MovImm`, `Adrp`, `AddImm { rn: SP, sets_flags: false }`, and `VecAlu::Zero`
-//!      can rematerialize at uses with zero stack slots when their inputs are stable.
+//!    - Single-def `MovImm`, `AddImm { rn: SP, sets_flags: false }`, and `VecAlu::Zero`
+//!      can rematerialize at uses when inputs are stable and no notes or virtual flags are attached.
 //!    - Under `opts.block_weights`, values defined outside hot blocks (`weight >= 8`) that cross
 //!      hot blocks with zero hot uses and only cold-exit uses (`weight <= 1`) split before the
 //!      hot loop (rematerialized or spilled once before the loop, reloaded only in the cold exit).
@@ -491,9 +491,9 @@ pub struct MRaStats {
 pub struct MRaOut {
     /// Exact set of physical GPRs and FP/NEON registers written by `func` + transitively by calls.
     pub clobbers: CallClobbers,
-    /// Written callee-saved GPRs, including explicit frame/link register writes in leaves.
+    /// Callee-saved GPRs written by the body or its callees, including explicit LR writes in leaves.
     pub used_callee_saved_gprs: u32,
-    /// Bitmask of callee-saved FP/NEON registers (`V8..=V15`) written by `func`.
+    /// Callee-saved FP registers (`D8..=D15`) written by the body or its callees.
     pub used_callee_saved_fps: u32,
     /// Total stack spill area size in bytes (16-byte aligned).
     pub spill_bytes: u32,
@@ -514,7 +514,7 @@ pub enum MRaError {
     NotInSsa,
     /// Function exceeds `u32` indexing limits.
     FunctionTooLarge,
-    /// The spill base register is invalid, the base offset is not 16-byte aligned,
+    /// The spill base register is invalid or clobbered, the base offset is not 16-byte aligned,
     /// or a spill slot offset passes `u32`.
     InvalidSpillOffset { off: u32 },
     /// A `VReg` operand carries unsupported class `VRegClass::Nzcv`.
@@ -1387,9 +1387,9 @@ fn is_rematerializable_def(
     {
         return dst == target;
     }
-    if let MOp::Adrp { dst } | MOp::AdrTable { dst, .. } = *op {
-        return dst == target && flags.contains(MInstFlags::REMATERIALIZABLE);
-    }
+    // A hint cannot make PC-relative definitions position independent.
+    // Unrelocated ADRP reads its own page, and a new ADR site need not
+    // be within reach of the jump table.
     sp_unchanged && matches!(*op,
         MOp::AddImm { dst, rn: MReg::P(PReg::Sp), sets_flags: false, .. }
         | MOp::SubImm { dst, rn: MReg::P(PReg::Sp), sets_flags: false, .. }
@@ -1729,12 +1729,45 @@ struct SparseVRegLiveness<'a> {
     vreg_crosses_hot: Vec<bool, Alloc<'a>>,
 }
 
+/// Drain a marked live-in frontier without materializing live ranges. Only a
+/// predecessor's definition stops propagation. A definition in the use block
+/// itself may come after the use, including on the first trip through a loop.
+#[expect(clippy::too_many_arguments, reason = "shares the allocator's stamped liveness scratch")]
+fn validate_live_ins(
+    func: &MFunc<'_>,
+    entry: MBlock,
+    vreg: VReg,
+    epoch: u32,
+    def_epoch: &[u32],
+    live_in_epoch: &mut [u32],
+    stack: &mut Vec<MBlock, Alloc<'_>>,
+    in_order: impl Fn(usize) -> bool,
+) -> Result<(), MRaError> {
+    while let Some(blk) = stack.pop() {
+        if blk == entry {
+            return Err(MRaError::UndefinedVReg { vreg });
+        }
+        for &pred in func.block_preds(blk) {
+            let pb = to_idx(pred.0);
+            if pb < live_in_epoch.len()
+                && in_order(pb)
+                && def_epoch[pb] != epoch
+                && live_in_epoch[pb] != epoch
+            {
+                live_in_epoch[pb] = epoch;
+                stack.push(pred);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Compute exact liveness for register candidates, including multi-def edge
 /// copies and irreducible loops. Global IDs follow first upward use. Each
-/// block expands at most 2K walks per bank, so each CFG edge is read at most
-/// 2K times per bank even for a chain carrying thousands of globals. A walk
-/// that exceeds a block's budget must spill or rematerialize throughout. Never
-/// refund earlier expansions, which could otherwise retrace a long prefix.
+/// block expands at most 2K candidate walks per bank. Beyond that budget,
+/// finish only the definition check, visiting each block at most once per
+/// spilled global without recording further live ranges. Never refund earlier
+/// expansions, which could otherwise retrace a long prefix.
 /// The differential test passes no budget to inspect every liveness fact.
 ///
 /// `observe_live(g, blk_id, is_live_out)` is invoked once per newly discovered `(g, blk_id)` live-in
@@ -1800,7 +1833,7 @@ fn compute_sparse_vreg_liveness_with<'a>(
         }
     }
 
-    let entry = func.block_order.first().map(|blk| to_idx(blk.0));
+    let entry = func.block_order.first().copied();
     for g in 0..n_global {
         let g_u32 = u32_of(g).ok_or(MRaError::FunctionTooLarge)?;
         let epoch = g_u32.checked_add(1).ok_or(MRaError::FunctionTooLarge)?;
@@ -1842,8 +1875,7 @@ fn compute_sparse_vreg_liveness_with<'a>(
 
         let pass_start = pass_blocks.len();
         let def_start = def_and_live_out_pairs.len();
-        // Charge before reading any incoming edges. Pushes are paid for by
-        // explicit operands or an already charged edge, even on early exit.
+        // Charge candidate expansion before reading any incoming edges.
         while let Some(blk) = bfs_stack.pop() {
             if let Some((bank, credits)) = limit {
                 let count = &mut expansions[to_idx(blk.0)][bank];
@@ -1853,7 +1885,9 @@ fn compute_sparse_vreg_liveness_with<'a>(
                     // Discard incomplete propagation before transposition.
                     pass_blocks.truncate(pass_start);
                     def_and_live_out_pairs.truncate(def_start);
-                    bfs_stack.clear();
+                    // Keep the unexpanded frontier, including this block, for
+                    // the definition check. Already expanded blocks stay marked.
+                    bfs_stack.push(blk);
                     break;
                 }
                 // Each bank has at most 32 architectural registers (2K <= 64).
@@ -1897,9 +1931,22 @@ fn compute_sparse_vreg_liveness_with<'a>(
         // Machine entry arguments arrive in physical registers. An upward
         // use reaching entry lacks a definition on at least one path, even
         // if a backedge or another branch defines the same virtual register.
-        // Check discovery, since a saturated walk can discard queued blocks.
-        if budget.is_some() && entry.is_some_and(|b| live_in_epoch[b] == epoch) {
+        // Entry may have already been popped before the budget ran out.
+        if budget.is_some() && entry.is_some_and(|b| live_in_epoch[to_idx(b.0)] == epoch) {
             return Err(MRaError::UndefinedVReg { vreg: VReg(v_u32) });
+        }
+        if forced_spill[g] {
+            let root = entry.ok_or(MRaError::UndefinedVReg { vreg: VReg(v_u32) })?;
+            validate_live_ins(
+                func,
+                root,
+                VReg(v_u32),
+                epoch,
+                &def_epoch,
+                &mut live_in_epoch,
+                &mut bfs_stack,
+                |b| block_ord_pos[b] != NONE_U32,
+            )?;
         }
         if track_hot && crosses_hot {
             slice_set(&mut vreg_crosses_hot, g, true);
@@ -2074,6 +2121,7 @@ impl SpillFlags {
 struct RegWrites {
     gprs: u32,
     fps: u32,
+    writes_sp: bool,
 }
 
 impl RegWrites {
@@ -2082,13 +2130,83 @@ impl RegWrites {
         if let MOp::RawWord { defs_gpr, defs_fp, .. } = *op {
             self.gprs |= defs_gpr;
             self.fps |= defs_fp;
+            self.writes_sp |= is_sp_write(op, &[]);
         } else {
             visit_op_defs(op, &[], |r| match r {
+                MReg::SP => self.writes_sp = true,
                 MReg::P(PReg::Gpr(g)) if g <= 30 => self.gprs |= 1u32 << g,
                 MReg::P(PReg::V(v)) if v <= 31 => self.fps |= 1u32 << v,
                 MReg::P(_) | MReg::V(_) => {}
             });
         }
+    }
+
+    /// Both selectors reserve outgoing arguments in the frame. Dynamic allocation
+    /// uses X28. Direct selection can still restore a saved SP in a fixed frame,
+    /// so check its sources before rewriting away the virtual definitions.
+    fn check_sp_base(
+        &self,
+        func: &MFunc<'_>,
+        opts: MRaOpts<'_>,
+        spills: &SpillSlots,
+        alloc: Alloc<'_>,
+    ) -> Result<(), MRaError> {
+        if !self.writes_sp || opts.spill_base_reg != PReg::Sp || spills.count == 0 {
+            return Ok(());
+        }
+        let invalid = MRaError::InvalidSpillOffset { off: opts.spill_base_off };
+        let mut pending = Vec::new_in(alloc);
+        let mut sources = Vec::new_in(alloc);
+        for &block in func.block_order.iter() {
+            for i in func.block_inst_range(block) {
+                let op = func.ops.get(i).ok_or(MRaError::FunctionTooLarge)?;
+                if is_sp_write(op, &func.copy_pairs) {
+                    if let MOp::MovSp { dst: MReg::SP, src: MReg::V(saved) } = *op {
+                        pending.push(saved.0);
+                    } else if !is_redundant_self_move(*op) {
+                        return Err(invalid);
+                    }
+                } else if let MOp::Mov { dst: MReg::V(dst), src: MReg::V(src), wide: true } = *op {
+                    sources.push((dst.0, src.0));
+                } else if let MOp::ParallelCopy { start, len } = *op {
+                    let inst = MInst(u32_of(i).ok_or(MRaError::FunctionTooLarge)?);
+                    for &(dst, src) in parallel_copy_pairs(&func.copy_pairs, start, len, inst)? {
+                        if let MReg::V(v) = dst {
+                            let from = match src {
+                                MReg::V(s) => s.0,
+                                MReg::P(_) => NONE_U32,
+                            };
+                            sources.push((v.0, from));
+                        }
+                    }
+                } else if !matches!(*op, MOp::MovSp { src: MReg::SP, .. }) {
+                    // Only StackSave ends a chain of copies successfully.
+                    visit_op_defs(op, &func.copy_pairs, |dst| {
+                        if let MReg::V(v) = dst {
+                            sources.push((v.0, NONE_U32));
+                        }
+                    });
+                }
+            }
+        }
+        // Definite assignment already excludes unseeded cycles on reachable
+        // paths. Follow every copy input once. A non-save producer (NONE_U32)
+        // or a truncating register class invalidates the fixed-base invariant.
+        let n = func.vreg_class.len();
+        let (off, inputs) = build_u32_csr(n, &sources, alloc)?;
+        let mut seen = Vec::new_in(alloc);
+        seen.resize(n, false);
+        while let Some(v) = pending.pop() {
+            let i = to_idx(v);
+            if func.vreg_class.get(i) != Some(&VRegClass::Gpr64) {
+                return Err(invalid);
+            }
+            if !seen[i] {
+                seen[i] = true;
+                pending.extend_from_slice(&inputs[to_idx(off[i])..to_idx(off[i + 1])]);
+            }
+        }
+        Ok(())
     }
 
     fn finish(
@@ -2110,13 +2228,23 @@ impl RegWrites {
         let body = RegSet(u64::from(self.gprs) | (u64::from(self.fps) << 32));
         let clobbered = if has_calls { body.union(call_mask).with(Reg(30)) } else { body };
         let spill_bytes = spills.total_bytes_aligned16()?;
+        // SP is outside the allocatable masks. Raw words and custom calls may
+        // still declare bit 31, unlike a proven restore in check_sp_base.
+        let base_mask = if opts.spill_base_reg == PReg::Sp {
+            1u64 << 31
+        } else {
+            preg_mask(opts.spill_base_reg)
+        };
+        if spill_bytes != 0 && clobbered.0 & base_mask != 0 {
+            return Err(MRaError::InvalidSpillOffset { off: opts.spill_base_off });
+        }
         if opts.verify_ir {
             mverify(func).map_err(MRaError::OutputMalformed)?;
         }
         Ok(MRaOut {
             clobbers: CallClobbers { clobbered },
-            used_callee_saved_gprs: self.gprs & callee,
-            used_callee_saved_fps: self.fps & CALLEE_SAVED_FP_MASK,
+            used_callee_saved_gprs: u32::try_from(clobbered.0 & u64::from(callee)).expect("masked GPR bits"),
+            used_callee_saved_fps: u32::try_from(clobbered.0 >> 32).expect("FP bits") & CALLEE_SAVED_FP_MASK,
             spill_bytes,
             stats,
         })
@@ -2303,8 +2431,7 @@ impl RewriteOut<'_> {
         // the normal rewrite so a newly admitted opcode cannot disappear.
         let def_op = *orig_ops.get(di).expect("missing rematerializable definition");
         let rewritten = remap_op_regs(def_op, |reg| reg, |_, _| MReg::P(dst));
-        // MFunc::attach_note prepends immutable nodes. Each rematerialized
-        // instruction can share its definition's head in constant time.
+        // Eligibility requires a note-free definition.
         let head = *orig_note_idx.get(di).expect("missing note index for rematerializable definition");
         self.push(rewritten, MInstFlags::REMATERIALIZABLE, NO_VFLAG, NO_VFLAG, head);
     }
@@ -3493,13 +3620,20 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
                     && (write == NONE_U32 || write <= meta.def_lin)
             };
             let def_op = func.ops.get(di).ok_or(MRaError::FunctionTooLarge)?;
-            if is_rematerializable_def(
-                def_op,
-                slice_at(&func.flags, di, MInstFlags::NONE),
-                v,
-                meta.has(VRegMeta::USED_IN_HOT),
-                sp_unchanged,
-            ) {
+            // Rematerialization deletes the original site and can emit zero
+            // or many copies. Keep anchored notes (including paired page
+            // relocations) and virtual flag dependencies at their own site.
+            if func.note_idx.get(di) == Some(&NO_NOTE)
+                && func.vflag_def.get(di) == Some(&NO_VFLAG)
+                && func.vflag_use.get(di) == Some(&NO_VFLAG)
+                && is_rematerializable_def(
+                    def_op,
+                    slice_at(&func.flags, di, MInstFlags::NONE),
+                    v,
+                    meta.has(VRegMeta::USED_IN_HOT),
+                    sp_unchanged,
+                )
+            {
                 meta.flags |= VRegMeta::REMAT;
             }
         }
@@ -3741,6 +3875,7 @@ pub(super) fn allocate_mfunc_with<'a, const PLANT_SKIP_CONFLICT_EDGE: bool>(
     // -------------------------------------------------------------------------
     // Phase 6: Finalize `MFunc` (`is_ssa = false`) & Compute Exact `CallClobbers`
     // -------------------------------------------------------------------------
+    out.writes.check_sp_base(func, opts, &spills, alloc)?;
     func.ops = out.ops;
     func.flags = out.flags;
     func.vflag_def = out.vflag_def;

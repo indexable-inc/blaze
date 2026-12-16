@@ -3,7 +3,7 @@
 use blaze_lir::{Op, Ty, func::{ParamFactsRec, ParamKind, ParamRec}, ty::{Form, Scalar}};
 use blaze_tier::Os;
 
-use super::abi::{INTERNAL_FAST_FP_ARGS, INTERNAL_FAST_GPR_ARGS};
+use super::abi::{INTERNAL_FAST_FP_ARGS, INTERNAL_FAST_GPR_ARGS, take_arg_gpr};
 use super::mfunc::{FpAluOp, MemSize};
 use super::misel::{
     StackArgCursor, align_up_u32, int_vec_elem_size, is_scalar_fp, is_scalar_int_or_ptr,
@@ -177,31 +177,24 @@ impl AbiWalk {
 
     fn next_arg(&mut self, ty: Ty) -> Option<AbiLoc> {
         if ty == Ty::I128 || is_scalar_int_or_ptr(ty) {
-            let cap = if self.internal_fast { INTERNAL_FAST_GPR_ARGS.len() } else { 8 };
-            let mut idx = usize::from(self.next_gpr);
-            if ty == Ty::I128 {
-                // AAPCS64 C.8 aligns pairs to even registers. Darwin allows odd starts.
-                if !self.internal_fast && self.os != Os::MacOs && idx & 1 != 0 {
-                    idx += 1;
+            let cap = if self.internal_fast {
+                u8::try_from(INTERNAL_FAST_GPR_ARGS.len()).expect("AArch64 argument register count")
+            } else {
+                8
+            };
+            let even_pair = !self.internal_fast && self.os != Os::MacOs;
+            let mut next = self.next_gpr;
+            let loc = match take_arg_gpr(&mut next, cap, ty, even_pair) {
+                Some((lo, Some(hi))) => AbiLoc::GprPair(lo, hi),
+                Some((reg, None)) => AbiLoc::Gpr(reg),
+                None => {
+                    let (off, size) = self.stack.place(ty)?;
+                    if ty == Ty::I128 { AbiLoc::Stack128 { off } } else { AbiLoc::Stack { off, size } }
                 }
-                if idx + 1 < cap {
-                    self.next_gpr = u8::try_from(idx + 2).ok()?;
-                    return Some(AbiLoc::GprPair(
-                        *INTERNAL_FAST_GPR_ARGS.get(idx)?, *INTERNAL_FAST_GPR_ARGS.get(idx + 1)?,
-                    ));
-                }
-                // C.11 exhausts the bank even if a single register was left.
-                self.next_gpr = u8::try_from(cap).ok()?;
-                let (off, _) = self.stack.place(ty)?;
-                return Some(AbiLoc::Stack128 { off });
-            }
-            if idx < cap {
-                self.next_gpr += 1;
-                return Some(AbiLoc::Gpr(*INTERNAL_FAST_GPR_ARGS.get(idx)?));
-            }
-            let (off, size) = self.stack.place(ty)?;
-            Some(AbiLoc::Stack { off, size })
-        } else if is_scalar_fp(ty) || ty.is_vector() {
+            };
+            self.next_gpr = next;
+            Some(loc)
+        } else if is_scalar_fp(ty) || (ty.form() == Form::Vector && ty.bits(64) <= 128 && ty.lanes() <= 16) {
             // Direct selection also admits short vectors. They share the FP bank.
             let cap = if self.internal_fast { INTERNAL_FAST_FP_ARGS.len() } else { 8 };
             let idx = usize::from(self.next_fp);

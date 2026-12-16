@@ -41,9 +41,10 @@ use core::alloc::Allocator;
 
 use blaze_lir::{Scalar, Ty, Value};
 
+use super::probe::PROBE_STEP;
 use super::{EmitError, FloatWidth, Pass};
 use crate::Os;
-use crate::enc::{self, FP, Reg, SP, Size, X9, X16};
+use crate::enc::{self, FP, Reg, SP, Size, X9, X16, ZR};
 use crate::opt::soft_fp_abi::FpAbiTarget;
 
 /// One stacked argument's place: its offset in the area and the bytes it takes there (1, 2, 4,
@@ -172,23 +173,31 @@ impl<A: Allocator> Pass<'_, '_, A> {
         }
     }
 
-    /// Opens the call's area of `area` bytes (a multiple of 16 below [`MOST_AREA`]): `sub sp`.
-    pub(super) fn open_area(&mut self, area: u32) {
-        if area >> 12 != 0 {
-            self.put(enc::sub_imm(SP, SP, area >> 12, true));
+    /// The prologue may leave up to `PROBE_STEP - 16` bytes untouched. Probe the first
+    /// 16 bytes before descending farther, then every page. The first argument store
+    /// at `[sp]` touches the final partial page, including for a 16-byte area.
+    pub(super) fn open_area(&mut self, mut area: u32) {
+        if area > 16 {
+            self.put(enc::stp_pre(ZR, ZR, SP, -16));
+            area -= 16;
         }
-        if area & 0xfff != 0 {
-            self.put(enc::sub_imm(SP, SP, area & 0xfff, false));
+        while area >= PROBE_STEP {
+            self.put(enc::sub_imm(SP, SP, PROBE_STEP >> 12, true));
+            self.put(enc::str(Size::X, ZR, SP, 0));
+            area -= PROBE_STEP;
+        }
+        if area != 0 {
+            self.put(enc::sub_imm(SP, SP, area, false));
         }
     }
 
-    /// Closes it: `add sp`, the same immediates.
-    pub(super) fn close_area(&mut self, area: u32) {
+    /// Compensates for the open area in a frame address or in `sp` itself.
+    pub(super) fn add_area(&mut self, reg: Reg, area: u32) {
         if area >> 12 != 0 {
-            self.put(enc::add_imm(SP, SP, area >> 12, true));
+            self.put(enc::add_imm(reg, reg, area >> 12, true));
         }
         if area & 0xfff != 0 {
-            self.put(enc::add_imm(SP, SP, area & 0xfff, false));
+            self.put(enc::add_imm(reg, reg, area & 0xfff, false));
         }
     }
 
@@ -198,8 +207,10 @@ impl<A: Allocator> Pass<'_, '_, A> {
         for arg in named {
             let (at, bytes) = (arg.slot.at, arg.slot.bytes);
             if let Some(copy) = arg.byval {
-                // The copy's address; its stretch is `area` farther from the lowered `sp`.
-                self.byval_addr(X9, copy + area);
+                // Only the frame-relative offset is guaranteed to fit the patched
+                // pair of imm12 fields. Add the outgoing area separately.
+                self.byval_addr(X9, copy);
+                self.add_area(X9, area);
                 self.st_sp_sized(Size::X, X9, at);
                 continue;
             }

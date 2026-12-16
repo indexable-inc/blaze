@@ -2,6 +2,9 @@
 //! + NEON (`TBL`/`SDOT`/`UDOT`/`SMMLA`/`UMMLA`) Instruction Encoders & SVL-Agnostic Executable
 //! GEMM Micro-Kernel Emitters.
 //!
+//! Encoders panic on unrepresentable operands. In particular, grouped register
+//! fields with omitted low bits require an aligned start register.
+//!
 //! Every 32-bit instruction word in this module is pinned bit-for-bit against Apple's
 //! `arm64` assembler and upstream LLVM MC (`-march=armv9-a+sme2+sme-f64f64+dotprod+i8mm`).
 //!
@@ -133,40 +136,59 @@ pub const fn smstop_za() -> u32 {
     0xd503_447f
 }
 
+/// A sparse mask checks both range and alignment without rounding a register down.
+#[inline]
+const fn field(value: u32, mask: u32) -> u32 {
+    assert!(value & !mask == 0, "invalid AArch64 operand or register alignment");
+    value
+}
+
+#[inline]
+const fn counter_field(pn: u32) -> u32 {
+    assert!(pn >= 8 && pn <= 15, "SME2 counter must be PN8..PN15");
+    pn - 8
+}
+
+#[inline]
+const fn signed_field(value: i32, sign_bit: i32) -> u32 {
+    assert!(value >= -sign_bit && value < sign_bit, "signed SVE immediate out of range");
+    value.cast_unsigned() & (2 * sign_bit - 1).cast_unsigned()
+}
+
 /// `rdsvl xd, #imm6`: set `xd = imm6 * SVL_bytes` (`imm6` in `-32..=31`).
 #[inline]
 pub const fn rdsvl(xd: u32, imm6: i32) -> u32 {
-    0x04bf_5800 | ((imm6.cast_unsigned() & 0x3f) << 5) | (xd & 31)
+    0x04bf_5800 | (signed_field(imm6, 32) << 5) | field(xd, 31)
 }
 
 /// `addvl xd, xn, #imm6`: set `xd = xn + imm6 * SVL_bytes` (`imm6` in `-32..=31`, `xd`/`xn` may be `SP`).
 #[inline]
 pub const fn addvl(xd: u32, xn: u32, imm6: i32) -> u32 {
-    0x0420_5000 | ((xn & 31) << 16) | ((imm6.cast_unsigned() & 0x3f) << 5) | (xd & 31)
+    0x0420_5000 | (field(xn, 31) << 16) | (signed_field(imm6, 32) << 5) | field(xd, 31)
 }
 
 /// `cntb xd`: set `xd = SVL_bytes` (8-bit element count per streaming vector).
 #[inline]
 pub const fn cntb(xd: u32) -> u32 {
-    0x0420_e3e0 | (xd & 31)
+    0x0420_e3e0 | field(xd, 31)
 }
 
 /// `cnth xd`: set `xd = SVL_bytes / 2` (16-bit element count per streaming vector).
 #[inline]
 pub const fn cnth(xd: u32) -> u32 {
-    0x0460_e3e0 | (xd & 31)
+    0x0460_e3e0 | field(xd, 31)
 }
 
 /// `cntw xd`: set `xd = SVL_bytes / 4` (32-bit element count per streaming vector).
 #[inline]
 pub const fn cntw(xd: u32) -> u32 {
-    0x04a0_e3e0 | (xd & 31)
+    0x04a0_e3e0 | field(xd, 31)
 }
 
 /// `cntd xd`: set `xd = SVL_bytes / 8` (64-bit element count per streaming vector).
 #[inline]
 pub const fn cntd(xd: u32) -> u32 {
-    0x04e0_e3e0 | (xd & 31)
+    0x04e0_e3e0 | field(xd, 31)
 }
 
 /// `zero {za}`: clear the entire `ZA` array in one instruction.
@@ -178,7 +200,7 @@ pub const fn zero_za_all() -> u32 {
 /// `zero { <tiles> }`: clear the 64-bit `ZA` tiles selected by `mask8` (bit `k` -> `za{k}.d`).
 #[inline]
 pub const fn zero_za_mask(mask8: u32) -> u32 {
-    0xc008_0000 | (mask8 & 0xff)
+    0xc008_0000 | field(mask8, 0xff)
 }
 
 /// `zero { za*.s }`: clear the 32-bit `ZA` tiles selected by `mask4` (bit `t` in `0..=3` -> `za{t}.s`).
@@ -186,7 +208,7 @@ pub const fn zero_za_mask(mask8: u32) -> u32 {
 /// Each 32-bit tile `za{t}.s` aliases 64-bit tiles `za{t}.d` and `za{t+4}.d`.
 #[inline]
 pub const fn zero_za_s_tiles(mask4: u32) -> u32 {
-    let m = mask4 & 0xf;
+    let m = field(mask4, 0xf);
     zero_za_mask(m | (m << 4))
 }
 
@@ -199,7 +221,7 @@ pub const fn zero_za_d_tiles(mask8: u32) -> u32 {
 /// `sub sp, sp, xm, uxtx`: dynamic stack adjustment by an unsigned 64-bit register offset.
 #[inline]
 const fn sub_sp_uxtx(rm: u32) -> u32 {
-    0xcb20_63ff | ((rm & 31) << 16)
+    0xcb20_63ff | (field(rm, 31) << 16)
 }
 
 // ---------------------------------------------------------------------------
@@ -209,139 +231,139 @@ const fn sub_sp_uxtx(rm: u32) -> u32 {
 /// `ptrue pd.b, all`: set all 8-bit predicate lanes of `pd` (`0..=15`) to true.
 #[inline]
 pub const fn ptrue_b(pd: u32) -> u32 {
-    0x2518_e3e0 | (pd & 15)
+    0x2518_e3e0 | field(pd, 15)
 }
 
 /// `ptrue pd.h, all`: set all 16-bit predicate lanes of `pd` (`0..=15`) to true.
 #[inline]
 pub const fn ptrue_h(pd: u32) -> u32 {
-    0x2558_e3e0 | (pd & 15)
+    0x2558_e3e0 | field(pd, 15)
 }
 
 /// `ptrue pd.s, all`: set all 32-bit predicate lanes of `pd` (`0..=15`) to true.
 #[inline]
 pub const fn ptrue_s(pd: u32) -> u32 {
-    0x2598_e3e0 | (pd & 15)
+    0x2598_e3e0 | field(pd, 15)
 }
 
 /// `ptrue pd.d, all`: set all 64-bit predicate lanes of `pd` (`0..=15`) to true.
 #[inline]
 pub const fn ptrue_d(pd: u32) -> u32 {
-    0x25d8_e3e0 | (pd & 15)
+    0x25d8_e3e0 | field(pd, 15)
 }
 
 /// `ptrue pn{pnd}.b`: set SME2 predicate-as-counter `pnd` (`8..=15`) to all-true 8-bit count.
 #[inline]
 pub const fn ptrue_pn_b(pnd: u32) -> u32 {
-    0x2520_7810 | (pnd & 7)
+    0x2520_7810 | counter_field(pnd)
 }
 
 /// `ptrue pn{pnd}.h`: set SME2 predicate-as-counter `pnd` (`8..=15`) to all-true 16-bit count.
 #[inline]
 pub const fn ptrue_pn_h(pnd: u32) -> u32 {
-    0x2560_7810 | (pnd & 7)
+    0x2560_7810 | counter_field(pnd)
 }
 
 /// `ptrue pn{pnd}.s`: set SME2 predicate-as-counter `pnd` (`8..=15`) to all-true 32-bit count.
 #[inline]
 pub const fn ptrue_pn_s(pnd: u32) -> u32 {
-    0x25a0_7810 | (pnd & 7)
+    0x25a0_7810 | counter_field(pnd)
 }
 
 /// `whilelt pd.b, xn, xm`: signed 64-bit loop predicate (`xn + lane < xm`, 8-bit elements).
 #[inline]
 pub const fn whilelt_b(pd: u32, rn: u32, rm: u32) -> u32 {
-    0x2520_1400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (pd & 15)
+    0x2520_1400 | (field(rm, 31) << 16) | (field(rn, 31) << 5) | field(pd, 15)
 }
 
 /// `whilelt pd.h, xn, xm`: signed 64-bit loop predicate (`xn + lane < xm`, 16-bit elements).
 #[inline]
 pub const fn whilelt_h(pd: u32, rn: u32, rm: u32) -> u32 {
-    0x2560_1400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (pd & 15)
+    0x2560_1400 | (field(rm, 31) << 16) | (field(rn, 31) << 5) | field(pd, 15)
 }
 
 /// `whilelt pd.s, xn, xm`: signed 64-bit loop predicate (`xn + lane < xm`, 32-bit elements).
 #[inline]
 pub const fn whilelt_s(pd: u32, rn: u32, rm: u32) -> u32 {
-    0x25a0_1400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (pd & 15)
+    0x25a0_1400 | (field(rm, 31) << 16) | (field(rn, 31) << 5) | field(pd, 15)
 }
 
 /// `whilelt pd.d, xn, xm`: signed 64-bit loop predicate (`xn + lane < xm`, 64-bit elements).
 #[inline]
 pub const fn whilelt_d(pd: u32, rn: u32, rm: u32) -> u32 {
-    0x25e0_1400 | ((rm & 31) << 16) | ((rn & 31) << 5) | (pd & 15)
+    0x25e0_1400 | (field(rm, 31) << 16) | (field(rn, 31) << 5) | field(pd, 15)
 }
 
 /// `whilelt pn{pnd}.b, xn, xm, vlx2`: SME2 2-vector predicate-as-counter (`pnd` in `8..=15`, 8-bit).
 #[inline]
 pub const fn whilelt_pn_b_vlx2(pnd: u32, rn: u32, rm: u32) -> u32 {
-    0x2520_4410 | ((rm & 31) << 16) | ((rn & 31) << 5) | (pnd & 7)
+    0x2520_4410 | (field(rm, 31) << 16) | (field(rn, 31) << 5) | counter_field(pnd)
 }
 
 /// `whilelt pn{pnd}.h, xn, xm, vlx2`: SME2 2-vector predicate-as-counter (`pnd` in `8..=15`, 16-bit).
 #[inline]
 pub const fn whilelt_pn_h_vlx2(pnd: u32, rn: u32, rm: u32) -> u32 {
-    0x2560_4410 | ((rm & 31) << 16) | ((rn & 31) << 5) | (pnd & 7)
+    0x2560_4410 | (field(rm, 31) << 16) | (field(rn, 31) << 5) | counter_field(pnd)
 }
 
 /// `whilelt pn{pnd}.s, xn, xm, vlx2`: SME2 2-vector predicate-as-counter (`pnd` in `8..=15`, 32-bit).
 #[inline]
 pub const fn whilelt_pn_s_vlx2(pnd: u32, rn: u32, rm: u32) -> u32 {
-    0x25a0_4410 | ((rm & 31) << 16) | ((rn & 31) << 5) | (pnd & 7)
+    0x25a0_4410 | (field(rm, 31) << 16) | (field(rn, 31) << 5) | counter_field(pnd)
 }
 
 /// `whilelt pn{pnd}.s, xn, xm, vlx4`: SME2 4-vector predicate-as-counter (`pnd` in `8..=15`, 32-bit).
 #[inline]
 pub const fn whilelt_pn_s_vlx4(pnd: u32, rn: u32, rm: u32) -> u32 {
-    0x25a0_6410 | ((rm & 31) << 16) | ((rn & 31) << 5) | (pnd & 7)
+    0x25a0_6410 | (field(rm, 31) << 16) | (field(rn, 31) << 5) | counter_field(pnd)
 }
 
 /// `whilelo pd.b, xn, xm`: unsigned 64-bit loop predicate (`xn + lane < xm`, 8-bit elements).
 #[inline]
 pub const fn whilelo_b(pd: u32, rn: u32, rm: u32) -> u32 {
-    0x2520_1c00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (pd & 15)
+    0x2520_1c00 | (field(rm, 31) << 16) | (field(rn, 31) << 5) | field(pd, 15)
 }
 
 /// `whilelo pd.s, xn, xm`: unsigned 64-bit loop predicate (`xn + lane < xm`, 32-bit elements).
 #[inline]
 pub const fn whilelo_s(pd: u32, rn: u32, rm: u32) -> u32 {
-    0x25a0_1c00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (pd & 15)
+    0x25a0_1c00 | (field(rm, 31) << 16) | (field(rn, 31) << 5) | field(pd, 15)
 }
 
 /// `whilelo pd.d, xn, xm`: unsigned 64-bit loop predicate (`xn + lane < xm`, 64-bit elements).
 #[inline]
 pub const fn whilelo_d(pd: u32, rn: u32, rm: u32) -> u32 {
-    0x25e0_1c00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (pd & 15)
+    0x25e0_1c00 | (field(rm, 31) << 16) | (field(rn, 31) << 5) | field(pd, 15)
 }
 
 /// `ld1b {zt.b}, pg/z, [xn, #imm4_vl, mul vl]` (`imm4_vl` in `-8..=7`, `pg` in `0..=7`).
 #[inline]
 pub const fn ld1b_imm(zt: u32, pg: u32, rn: u32, imm4_vl: i32) -> u32 {
     0xa400_a000
-        | ((imm4_vl.cast_unsigned() & 0xf) << 16)
-        | ((pg & 7) << 10)
-        | ((rn & 31) << 5)
-        | (zt & 31)
+        | (signed_field(imm4_vl, 8) << 16)
+        | (field(pg, 7) << 10)
+        | (field(rn, 31) << 5)
+        | field(zt, 31)
 }
 
 /// `st1b {zt.b}, pg, [xn, #imm4_vl, mul vl]` (`imm4_vl` in `-8..=7`, `pg` in `0..=7`).
 #[inline]
 pub const fn st1b_imm(zt: u32, pg: u32, rn: u32, imm4_vl: i32) -> u32 {
     0xe400_e000
-        | ((imm4_vl.cast_unsigned() & 0xf) << 16)
-        | ((pg & 7) << 10)
-        | ((rn & 31) << 5)
-        | (zt & 31)
+        | (signed_field(imm4_vl, 8) << 16)
+        | (field(pg, 7) << 10)
+        | (field(rn, 31) << 5)
+        | field(zt, 31)
 }
 
 /// `ld1h {zt.h}, pg/z, [xn, #imm4_vl, mul vl]` (`imm4_vl` in `-8..=7`, `pg` in `0..=7`).
 #[inline]
 pub const fn ld1h_imm(zt: u32, pg: u32, rn: u32, imm4_vl: i32) -> u32 {
     0xa4a0_a000
-        | ((imm4_vl.cast_unsigned() & 0xf) << 16)
-        | ((pg & 7) << 10)
-        | ((rn & 31) << 5)
-        | (zt & 31)
+        | (signed_field(imm4_vl, 8) << 16)
+        | (field(pg, 7) << 10)
+        | (field(rn, 31) << 5)
+        | field(zt, 31)
 }
 
 /// `ld1h {zt.h, z(t+1).h}, pn{pn}/z, [xn, #(imm4_2vl*2), mul vl]` (SME2 2-vector halfword load).
@@ -350,10 +372,10 @@ pub const fn ld1h_imm(zt: u32, pg: u32, rn: u32, imm4_vl: i32) -> u32 {
 #[inline]
 pub const fn ld1h_x2_imm(zt: u32, pn: u32, rn: u32, imm4_2vl: i32) -> u32 {
     0xa040_2000
-        | ((imm4_2vl.cast_unsigned() & 0xf) << 16)
-        | ((pn & 7) << 10)
-        | ((rn & 31) << 5)
-        | (zt & 0x1e)
+        | (signed_field(imm4_2vl, 8) << 16)
+        | (counter_field(pn) << 10)
+        | (field(rn, 31) << 5)
+        | field(zt, 0x1e)
 }
 
 /// `ld1h {zt.h-z(t+3).h}, pn{pn}/z, [xn, #(imm4_4vl*4), mul vl]` (SME2 4-vector halfword load).
@@ -362,42 +384,44 @@ pub const fn ld1h_x2_imm(zt: u32, pn: u32, rn: u32, imm4_2vl: i32) -> u32 {
 #[inline]
 pub const fn ld1h_x4_imm(zt: u32, pn: u32, rn: u32, imm4_4vl: i32) -> u32 {
     0xa040_a000
-        | ((imm4_4vl.cast_unsigned() & 0xf) << 16)
-        | ((pn & 7) << 10)
-        | ((rn & 31) << 5)
-        | (zt & 0x1c)
+        | (signed_field(imm4_4vl, 8) << 16)
+        | (counter_field(pn) << 10)
+        | (field(rn, 31) << 5)
+        | field(zt, 0x1c)
 }
 
 /// `ld1w {zt.s}, pg/z, [xn, #imm4_vl, mul vl]` (`imm4_vl` in `-8..=7`, `pg` in `0..=7`).
 #[inline]
 pub const fn ld1w_imm(zt: u32, pg: u32, rn: u32, imm4_vl: i32) -> u32 {
     0xa540_a000
-        | ((imm4_vl.cast_unsigned() & 0xf) << 16)
-        | ((pg & 7) << 10)
-        | ((rn & 31) << 5)
-        | (zt & 31)
+        | (signed_field(imm4_vl, 8) << 16)
+        | (field(pg, 7) << 10)
+        | (field(rn, 31) << 5)
+        | field(zt, 31)
 }
 
 /// `ld1w {zt.s}, pg/z, [xn, xm, lsl #2]` (`pg` in `0..=7`).
 #[inline]
 pub const fn ld1w_reg(zt: u32, pg: u32, rn: u32, rm: u32) -> u32 {
-    0xa540_4000 | ((rm & 31) << 16) | ((pg & 7) << 10) | ((rn & 31) << 5) | (zt & 31)
+    assert!(rm < 31, "reserved SVE register offset");
+    0xa540_4000 | (field(rm, 31) << 16) | (field(pg, 7) << 10) | (field(rn, 31) << 5) | field(zt, 31)
 }
 
 /// `st1w {zt.s}, pg, [xn, #imm4_vl, mul vl]` (`imm4_vl` in `-8..=7`, `pg` in `0..=7`).
 #[inline]
 pub const fn st1w_imm(zt: u32, pg: u32, rn: u32, imm4_vl: i32) -> u32 {
     0xe540_e000
-        | ((imm4_vl.cast_unsigned() & 0xf) << 16)
-        | ((pg & 7) << 10)
-        | ((rn & 31) << 5)
-        | (zt & 31)
+        | (signed_field(imm4_vl, 8) << 16)
+        | (field(pg, 7) << 10)
+        | (field(rn, 31) << 5)
+        | field(zt, 31)
 }
 
 /// `st1w {zt.s}, pg, [xn, xm, lsl #2]` (`pg` in `0..=7`).
 #[inline]
 pub const fn st1w_reg(zt: u32, pg: u32, rn: u32, rm: u32) -> u32 {
-    0xe540_4000 | ((rm & 31) << 16) | ((pg & 7) << 10) | ((rn & 31) << 5) | (zt & 31)
+    assert!(rm < 31, "reserved SVE register offset");
+    0xe540_4000 | (field(rm, 31) << 16) | (field(pg, 7) << 10) | (field(rn, 31) << 5) | field(zt, 31)
 }
 
 /// `ld1w {zt.s, z(t+1).s}, pn{pn}/z, [xn, #(imm4_2vl*2), mul vl]` (SME2 2-vector load).
@@ -406,10 +430,10 @@ pub const fn st1w_reg(zt: u32, pg: u32, rn: u32, rm: u32) -> u32 {
 #[inline]
 pub const fn ld1w_x2_imm(zt: u32, pn: u32, rn: u32, imm4_2vl: i32) -> u32 {
     0xa040_4000
-        | ((imm4_2vl.cast_unsigned() & 0xf) << 16)
-        | ((pn & 7) << 10)
-        | ((rn & 31) << 5)
-        | (zt & 0x1e)
+        | (signed_field(imm4_2vl, 8) << 16)
+        | (counter_field(pn) << 10)
+        | (field(rn, 31) << 5)
+        | field(zt, 0x1e)
 }
 
 /// `ld1w {zt.s-z(t+3).s}, pn{pn}/z, [xn, #(imm4_4vl*4), mul vl]` (SME2 4-vector load).
@@ -418,10 +442,10 @@ pub const fn ld1w_x2_imm(zt: u32, pn: u32, rn: u32, imm4_2vl: i32) -> u32 {
 #[inline]
 pub const fn ld1w_x4_imm(zt: u32, pn: u32, rn: u32, imm4_4vl: i32) -> u32 {
     0xa040_c000
-        | ((imm4_4vl.cast_unsigned() & 0xf) << 16)
-        | ((pn & 7) << 10)
-        | ((rn & 31) << 5)
-        | (zt & 0x1c)
+        | (signed_field(imm4_4vl, 8) << 16)
+        | (counter_field(pn) << 10)
+        | (field(rn, 31) << 5)
+        | field(zt, 0x1c)
 }
 
 /// `st1w {zt.s, z(t+1).s}, pn{pn}, [xn, #(imm4_2vl*2), mul vl]` (SME2 2-vector store).
@@ -430,10 +454,10 @@ pub const fn ld1w_x4_imm(zt: u32, pn: u32, rn: u32, imm4_4vl: i32) -> u32 {
 #[inline]
 pub const fn st1w_x2_imm(zt: u32, pn: u32, rn: u32, imm4_2vl: i32) -> u32 {
     0xa060_4000
-        | ((imm4_2vl.cast_unsigned() & 0xf) << 16)
-        | ((pn & 7) << 10)
-        | ((rn & 31) << 5)
-        | (zt & 0x1e)
+        | (signed_field(imm4_2vl, 8) << 16)
+        | (counter_field(pn) << 10)
+        | (field(rn, 31) << 5)
+        | field(zt, 0x1e)
 }
 
 /// `st1w {zt.s-z(t+3).s}, pn{pn}, [xn, #(imm4_4vl*4), mul vl]` (SME2 4-vector store).
@@ -442,124 +466,126 @@ pub const fn st1w_x2_imm(zt: u32, pn: u32, rn: u32, imm4_2vl: i32) -> u32 {
 #[inline]
 pub const fn st1w_x4_imm(zt: u32, pn: u32, rn: u32, imm4_4vl: i32) -> u32 {
     0xa060_c000
-        | ((imm4_4vl.cast_unsigned() & 0xf) << 16)
-        | ((pn & 7) << 10)
-        | ((rn & 31) << 5)
-        | (zt & 0x1c)
+        | (signed_field(imm4_4vl, 8) << 16)
+        | (counter_field(pn) << 10)
+        | (field(rn, 31) << 5)
+        | field(zt, 0x1c)
 }
 
 /// `ld1d {zt.d}, pg/z, [xn, #imm4_vl, mul vl]` (`imm4_vl` in `-8..=7`, `pg` in `0..=7`).
 #[inline]
 pub const fn ld1d_imm(zt: u32, pg: u32, rn: u32, imm4_vl: i32) -> u32 {
     0xa5e0_a000
-        | ((imm4_vl.cast_unsigned() & 0xf) << 16)
-        | ((pg & 7) << 10)
-        | ((rn & 31) << 5)
-        | (zt & 31)
+        | (signed_field(imm4_vl, 8) << 16)
+        | (field(pg, 7) << 10)
+        | (field(rn, 31) << 5)
+        | field(zt, 31)
 }
 
 /// `ld1d {zt.d}, pg/z, [xn, xm, lsl #3]` (`pg` in `0..=7`).
 #[inline]
 pub const fn ld1d_reg(zt: u32, pg: u32, rn: u32, rm: u32) -> u32 {
-    0xa5e0_4000 | ((rm & 31) << 16) | ((pg & 7) << 10) | ((rn & 31) << 5) | (zt & 31)
+    assert!(rm < 31, "reserved SVE register offset");
+    0xa5e0_4000 | (field(rm, 31) << 16) | (field(pg, 7) << 10) | (field(rn, 31) << 5) | field(zt, 31)
 }
 
 /// `st1d {zt.d}, pg, [xn, #imm4_vl, mul vl]` (`imm4_vl` in `-8..=7`, `pg` in `0..=7`).
 #[inline]
 pub const fn st1d_imm(zt: u32, pg: u32, rn: u32, imm4_vl: i32) -> u32 {
     0xe5e0_e000
-        | ((imm4_vl.cast_unsigned() & 0xf) << 16)
-        | ((pg & 7) << 10)
-        | ((rn & 31) << 5)
-        | (zt & 31)
+        | (signed_field(imm4_vl, 8) << 16)
+        | (field(pg, 7) << 10)
+        | (field(rn, 31) << 5)
+        | field(zt, 31)
 }
 
 /// `st1d {zt.d}, pg, [xn, xm, lsl #3]` (`pg` in `0..=7`).
 #[inline]
 pub const fn st1d_reg(zt: u32, pg: u32, rn: u32, rm: u32) -> u32 {
-    0xe5e0_4000 | ((rm & 31) << 16) | ((pg & 7) << 10) | ((rn & 31) << 5) | (zt & 31)
+    assert!(rm < 31, "reserved SVE register offset");
+    0xe5e0_4000 | (field(rm, 31) << 16) | (field(pg, 7) << 10) | (field(rn, 31) << 5) | field(zt, 31)
 }
 
 /// `incb xd`: add `SVL_bytes` (8-bit lane count) to `xd`.
 #[inline]
 pub const fn incb(xd: u32) -> u32 {
-    0x0430_e3e0 | (xd & 31)
+    0x0430_e3e0 | field(xd, 31)
 }
 
 /// `incb xd, all, mul #mul`: add `mul * SVL_bytes` (`mul` in `1..=16`) to `xd`.
 #[inline]
 pub const fn incb_mul(xd: u32, mul: u32) -> u32 {
-    let imm4 = mul.saturating_sub(1) & 0xf;
-    0x0430_e3e0 | (imm4 << 16) | (xd & 31)
+    let imm4 = field(mul.wrapping_sub(1), 0xf);
+    0x0430_e3e0 | (imm4 << 16) | field(xd, 31)
 }
 
 /// `inch xd`: add `SVL_bytes / 2` (16-bit lane count) to `xd`.
 #[inline]
 pub const fn inch(xd: u32) -> u32 {
-    0x0470_e3e0 | (xd & 31)
+    0x0470_e3e0 | field(xd, 31)
 }
 
 /// `inch xd, all, mul #mul`: add `mul * (SVL_bytes / 2)` (`mul` in `1..=16`) to `xd`.
 #[inline]
 pub const fn inch_mul(xd: u32, mul: u32) -> u32 {
-    let imm4 = mul.saturating_sub(1) & 0xf;
-    0x0470_e3e0 | (imm4 << 16) | (xd & 31)
+    let imm4 = field(mul.wrapping_sub(1), 0xf);
+    0x0470_e3e0 | (imm4 << 16) | field(xd, 31)
 }
 
 /// `incw xd`: add `SVL_bytes / 4` (32-bit lane count) to `xd`.
 #[inline]
 pub const fn incw(xd: u32) -> u32 {
-    0x04b0_e3e0 | (xd & 31)
+    0x04b0_e3e0 | field(xd, 31)
 }
 
 /// `incw xd, all, mul #mul`: add `mul * (SVL_bytes / 4)` (`mul` in `1..=16`) to `xd`.
 #[inline]
 pub const fn incw_mul(xd: u32, mul: u32) -> u32 {
-    let imm4 = mul.saturating_sub(1) & 0xf;
-    0x04b0_e3e0 | (imm4 << 16) | (xd & 31)
+    let imm4 = field(mul.wrapping_sub(1), 0xf);
+    0x04b0_e3e0 | (imm4 << 16) | field(xd, 31)
 }
 
 /// `incd xd`: add `SVL_bytes / 8` (64-bit lane count) to `xd`.
 #[inline]
 pub const fn incd(xd: u32) -> u32 {
-    0x04f0_e3e0 | (xd & 31)
+    0x04f0_e3e0 | field(xd, 31)
 }
 
 /// `incd xd, all, mul #mul`: add `mul * (SVL_bytes / 8)` (`mul` in `1..=16`) to `xd`.
 #[inline]
 pub const fn incd_mul(xd: u32, mul: u32) -> u32 {
-    let imm4 = mul.saturating_sub(1) & 0xf;
-    0x04f0_e3e0 | (imm4 << 16) | (xd & 31)
+    let imm4 = field(mul.wrapping_sub(1), 0xf);
+    0x04f0_e3e0 | (imm4 << 16) | field(xd, 31)
 }
 
 /// `zip1 zd.b, zn.b, zm.b`: interleave low half bytes of `zn` and `zm`.
 #[inline]
 pub const fn zip1_b(zd: u32, zn: u32, zm: u32) -> u32 {
-    0x0520_6000 | ((zm & 31) << 16) | ((zn & 31) << 5) | (zd & 31)
+    0x0520_6000 | (field(zm, 31) << 16) | (field(zn, 31) << 5) | field(zd, 31)
 }
 
 /// `zip1 zd.h, zn.h, zm.h`: interleave low half 16-bit elements of `zn` and `zm`.
 #[inline]
 pub const fn zip1_h(zd: u32, zn: u32, zm: u32) -> u32 {
-    0x0560_6000 | ((zm & 31) << 16) | ((zn & 31) << 5) | (zd & 31)
+    0x0560_6000 | (field(zm, 31) << 16) | (field(zn, 31) << 5) | field(zd, 31)
 }
 
 /// `zip2 zd.h, zn.h, zm.h`: interleave high half 16-bit elements of `zn` and `zm`.
 #[inline]
 pub const fn zip2_h(zd: u32, zn: u32, zm: u32) -> u32 {
-    0x0560_6400 | ((zm & 31) << 16) | ((zn & 31) << 5) | (zd & 31)
+    0x0560_6400 | (field(zm, 31) << 16) | (field(zn, 31) << 5) | field(zd, 31)
 }
 
 /// `mov zd.b, #0` (`dup zd.b, #0`): zero all lanes of streaming vector `zd`.
 #[inline]
 pub const fn dup_zero_b(zd: u32) -> u32 {
-    0x2538_c000 | (zd & 31)
+    0x2538_c000 | field(zd, 31)
 }
 
 /// `dup zd.s, wn`: unpredicated broadcast of 32-bit GPR `wn` into all `.s` lanes of `zd`.
 #[inline]
 pub const fn dup_s_gpr(zd: u32, rn: u32) -> u32 {
-    0x05a0_3800 | ((rn & 31) << 5) | (zd & 31)
+    0x05a0_3800 | (field(rn, 31) << 5) | field(zd, 31)
 }
 
 // ---------------------------------------------------------------------------
@@ -572,11 +598,11 @@ pub const fn dup_s_gpr(zd: u32, rn: u32) -> u32 {
 #[inline]
 pub const fn bfmopa_s(zada: u32, pn: u32, pm: u32, zn: u32, zm: u32) -> u32 {
     0x8180_0000
-        | ((zm & 31) << 16)
-        | ((pm & 7) << 13)
-        | ((pn & 7) << 10)
-        | ((zn & 31) << 5)
-        | (zada & 3)
+        | (field(zm, 31) << 16)
+        | (field(pm, 7) << 13)
+        | (field(pn, 7) << 10)
+        | (field(zn, 31) << 5)
+        | field(zada, 3)
 }
 
 /// `fmopa za{zada}.s, pn/m, pm/m, zn.h, zm.h`:
@@ -585,11 +611,11 @@ pub const fn bfmopa_s(zada: u32, pn: u32, pm: u32, zn: u32, zm: u32) -> u32 {
 #[inline]
 pub const fn fmopa_h_to_s(zada: u32, pn: u32, pm: u32, zn: u32, zm: u32) -> u32 {
     0x81a0_0000
-        | ((zm & 31) << 16)
-        | ((pm & 7) << 13)
-        | ((pn & 7) << 10)
-        | ((zn & 31) << 5)
-        | (zada & 3)
+        | (field(zm, 31) << 16)
+        | (field(pm, 7) << 13)
+        | (field(pn, 7) << 10)
+        | (field(zn, 31) << 5)
+        | field(zada, 3)
 }
 
 /// `fmopa za{zada}.s, pn/m, pm/m, zn.s, zm.s`:
@@ -597,11 +623,11 @@ pub const fn fmopa_h_to_s(zada: u32, pn: u32, pm: u32, zn: u32, zm: u32) -> u32 
 #[inline]
 pub const fn fmopa_s(zada: u32, pn: u32, pm: u32, zn: u32, zm: u32) -> u32 {
     0x8080_0000
-        | ((zm & 31) << 16)
-        | ((pm & 7) << 13)
-        | ((pn & 7) << 10)
-        | ((zn & 31) << 5)
-        | (zada & 3)
+        | (field(zm, 31) << 16)
+        | (field(pm, 7) << 13)
+        | (field(pn, 7) << 10)
+        | (field(zn, 31) << 5)
+        | field(zada, 3)
 }
 
 /// `fmopa za{zada}.d, pn/m, pm/m, zn.d, zm.d`:
@@ -609,11 +635,11 @@ pub const fn fmopa_s(zada: u32, pn: u32, pm: u32, zn: u32, zm: u32) -> u32 {
 #[inline]
 pub const fn fmopa_d(zada: u32, pn: u32, pm: u32, zn: u32, zm: u32) -> u32 {
     0x80c0_0000
-        | ((zm & 31) << 16)
-        | ((pm & 7) << 13)
-        | ((pn & 7) << 10)
-        | ((zn & 31) << 5)
-        | (zada & 7)
+        | (field(zm, 31) << 16)
+        | (field(pm, 7) << 13)
+        | (field(pn, 7) << 10)
+        | (field(zn, 31) << 5)
+        | field(zada, 7)
 }
 
 /// `smopa za{zada}.s, pn/m, pm/m, zn.b, zm.b`:
@@ -621,11 +647,11 @@ pub const fn fmopa_d(zada: u32, pn: u32, pm: u32, zn: u32, zm: u32) -> u32 {
 #[inline]
 pub const fn smopa_s(zada: u32, pn: u32, pm: u32, zn: u32, zm: u32) -> u32 {
     0xa080_0000
-        | ((zm & 31) << 16)
-        | ((pm & 7) << 13)
-        | ((pn & 7) << 10)
-        | ((zn & 31) << 5)
-        | (zada & 3)
+        | (field(zm, 31) << 16)
+        | (field(pm, 7) << 13)
+        | (field(pn, 7) << 10)
+        | (field(zn, 31) << 5)
+        | field(zada, 3)
 }
 
 /// `umopa za{zada}.s, pn/m, pm/m, zn.b, zm.b`:
@@ -633,11 +659,11 @@ pub const fn smopa_s(zada: u32, pn: u32, pm: u32, zn: u32, zm: u32) -> u32 {
 #[inline]
 pub const fn umopa_s(zada: u32, pn: u32, pm: u32, zn: u32, zm: u32) -> u32 {
     0xa1a0_0000
-        | ((zm & 31) << 16)
-        | ((pm & 7) << 13)
-        | ((pn & 7) << 10)
-        | ((zn & 31) << 5)
-        | (zada & 3)
+        | (field(zm, 31) << 16)
+        | (field(pm, 7) << 13)
+        | (field(pn, 7) << 10)
+        | (field(zn, 31) << 5)
+        | field(zada, 3)
 }
 
 /// `mova zd.s, pg/m, za{tile}h.s[w{12+rv}, #imm2]` (horizontal 32-bit tile slice to vector).
@@ -646,11 +672,11 @@ pub const fn umopa_s(zada: u32, pn: u32, pm: u32, zn: u32, zm: u32) -> u32 {
 #[inline]
 pub const fn mova_tile_to_z_h_s(zd: u32, pg: u32, tile: u32, rv: u32, imm2: u32) -> u32 {
     0xc082_0000
-        | ((rv & 3) << 13)
-        | ((pg & 7) << 10)
-        | ((tile & 3) << 7)
-        | ((imm2 & 3) << 5)
-        | (zd & 31)
+        | (field(rv, 3) << 13)
+        | (field(pg, 7) << 10)
+        | (field(tile, 3) << 7)
+        | (field(imm2, 3) << 5)
+        | field(zd, 31)
 }
 
 /// `mova zd.s, pg/m, za{tile}v.s[w{12+rv}, #imm2]` (vertical 32-bit tile slice to vector).
@@ -659,11 +685,11 @@ pub const fn mova_tile_to_z_h_s(zd: u32, pg: u32, tile: u32, rv: u32, imm2: u32)
 #[inline]
 pub const fn mova_tile_to_z_v_s(zd: u32, pg: u32, tile: u32, rv: u32, imm2: u32) -> u32 {
     0xc082_8000
-        | ((rv & 3) << 13)
-        | ((pg & 7) << 10)
-        | ((tile & 3) << 7)
-        | ((imm2 & 3) << 5)
-        | (zd & 31)
+        | (field(rv, 3) << 13)
+        | (field(pg, 7) << 10)
+        | (field(tile, 3) << 7)
+        | (field(imm2, 3) << 5)
+        | field(zd, 31)
 }
 
 /// `mova za{tile}h.s[w{12+rv}, #imm2], pg/m, zn.s` (vector to horizontal 32-bit tile slice).
@@ -672,11 +698,11 @@ pub const fn mova_tile_to_z_v_s(zd: u32, pg: u32, tile: u32, rv: u32, imm2: u32)
 #[inline]
 pub const fn mova_z_to_tile_h_s(tile: u32, rv: u32, imm2: u32, pg: u32, zn: u32) -> u32 {
     0xc080_0000
-        | ((rv & 3) << 13)
-        | ((pg & 7) << 10)
-        | ((zn & 31) << 5)
-        | ((tile & 3) << 2)
-        | (imm2 & 3)
+        | (field(rv, 3) << 13)
+        | (field(pg, 7) << 10)
+        | (field(zn, 31) << 5)
+        | (field(tile, 3) << 2)
+        | field(imm2, 3)
 }
 
 /// `mova za{tile}v.s[w{12+rv}, #imm2], pg/m, zn.s` (vector to vertical 32-bit tile slice).
@@ -685,11 +711,11 @@ pub const fn mova_z_to_tile_h_s(tile: u32, rv: u32, imm2: u32, pg: u32, zn: u32)
 #[inline]
 pub const fn mova_z_to_tile_v_s(tile: u32, rv: u32, imm2: u32, pg: u32, zn: u32) -> u32 {
     0xc080_8000
-        | ((rv & 3) << 13)
-        | ((pg & 7) << 10)
-        | ((zn & 31) << 5)
-        | ((tile & 3) << 2)
-        | (imm2 & 3)
+        | (field(rv, 3) << 13)
+        | (field(pg, 7) << 10)
+        | (field(zn, 31) << 5)
+        | (field(tile, 3) << 2)
+        | field(imm2, 3)
 }
 
 /// `mova zd.d, pg/m, za{tile}h.d[w{12+rv}, #imm1]` (horizontal 64-bit tile slice to vector).
@@ -698,11 +724,11 @@ pub const fn mova_z_to_tile_v_s(tile: u32, rv: u32, imm2: u32, pg: u32, zn: u32)
 #[inline]
 pub const fn mova_tile_to_z_h_d(zd: u32, pg: u32, tile: u32, rv: u32, imm1: u32) -> u32 {
     0xc0c2_0000
-        | ((rv & 3) << 13)
-        | ((pg & 7) << 10)
-        | ((tile & 7) << 6)
-        | ((imm1 & 1) << 5)
-        | (zd & 31)
+        | (field(rv, 3) << 13)
+        | (field(pg, 7) << 10)
+        | (field(tile, 7) << 6)
+        | (field(imm1, 1) << 5)
+        | field(zd, 31)
 }
 
 /// `mova zd.d, pg/m, za{tile}v.d[w{12+rv}, #imm1]` (vertical 64-bit tile slice to vector).
@@ -711,11 +737,11 @@ pub const fn mova_tile_to_z_h_d(zd: u32, pg: u32, tile: u32, rv: u32, imm1: u32)
 #[inline]
 pub const fn mova_tile_to_z_v_d(zd: u32, pg: u32, tile: u32, rv: u32, imm1: u32) -> u32 {
     0xc0c2_8000
-        | ((rv & 3) << 13)
-        | ((pg & 7) << 10)
-        | ((tile & 7) << 6)
-        | ((imm1 & 1) << 5)
-        | (zd & 31)
+        | (field(rv, 3) << 13)
+        | (field(pg, 7) << 10)
+        | (field(tile, 7) << 6)
+        | (field(imm1, 1) << 5)
+        | field(zd, 31)
 }
 
 /// `mova za{tile}h.d[w{12+rv}, #imm1], pg/m, zn.d` (vector to horizontal 64-bit tile slice).
@@ -724,11 +750,11 @@ pub const fn mova_tile_to_z_v_d(zd: u32, pg: u32, tile: u32, rv: u32, imm1: u32)
 #[inline]
 pub const fn mova_z_to_tile_h_d(tile: u32, rv: u32, imm1: u32, pg: u32, zn: u32) -> u32 {
     0xc0c0_0000
-        | ((rv & 3) << 13)
-        | ((pg & 7) << 10)
-        | ((zn & 31) << 5)
-        | ((tile & 7) << 1)
-        | (imm1 & 1)
+        | (field(rv, 3) << 13)
+        | (field(pg, 7) << 10)
+        | (field(zn, 31) << 5)
+        | (field(tile, 7) << 1)
+        | field(imm1, 1)
 }
 
 /// `mova za{tile}v.d[w{12+rv}, #imm1], pg/m, zn.d` (vector to vertical 64-bit tile slice).
@@ -737,11 +763,11 @@ pub const fn mova_z_to_tile_h_d(tile: u32, rv: u32, imm1: u32, pg: u32, zn: u32)
 #[inline]
 pub const fn mova_z_to_tile_v_d(tile: u32, rv: u32, imm1: u32, pg: u32, zn: u32) -> u32 {
     0xc0c0_8000
-        | ((rv & 3) << 13)
-        | ((pg & 7) << 10)
-        | ((zn & 31) << 5)
-        | ((tile & 7) << 1)
-        | (imm1 & 1)
+        | (field(rv, 3) << 13)
+        | (field(pg, 7) << 10)
+        | (field(zn, 31) << 5)
+        | (field(tile, 7) << 1)
+        | field(imm1, 1)
 }
 
 // ---------------------------------------------------------------------------
@@ -754,7 +780,7 @@ pub const fn mova_z_to_tile_v_d(tile: u32, rv: u32, imm1: u32, pg: u32, zn: u32)
 /// `zd` must be even (`0..=30`), `tile` in `0..=3`, `rv` in `0..=3` (`w12..=w15`), `o1` in `0..=1`.
 #[inline]
 pub const fn mova_tile_to_z_h_s_x2(zd: u32, tile: u32, rv: u32, o1: u32) -> u32 {
-    0xc086_0000 | ((rv & 3) << 13) | ((tile & 3) << 6) | ((o1 & 1) << 5) | (zd & 0x1e)
+    0xc086_0000 | (field(rv, 3) << 13) | (field(tile, 3) << 6) | (field(o1, 1) << 5) | field(zd, 0x1e)
 }
 
 /// `mova {zd.s, z(d+1).s}, za{tile}v.s[w{12+rv}, (o1*2):(o1*2+1)]` (`FEAT_SME2`).
@@ -763,7 +789,7 @@ pub const fn mova_tile_to_z_h_s_x2(zd: u32, tile: u32, rv: u32, o1: u32) -> u32 
 /// `zd` must be even (`0..=30`), `tile` in `0..=3`, `rv` in `0..=3` (`w12..=w15`), `o1` in `0..=1`.
 #[inline]
 pub const fn mova_tile_to_z_v_s_x2(zd: u32, tile: u32, rv: u32, o1: u32) -> u32 {
-    0xc086_8000 | ((rv & 3) << 13) | ((tile & 3) << 6) | ((o1 & 1) << 5) | (zd & 0x1e)
+    0xc086_8000 | (field(rv, 3) << 13) | (field(tile, 3) << 6) | (field(o1, 1) << 5) | field(zd, 0x1e)
 }
 
 /// `mova za{tile}h.s[w{12+rv}, (o1*2):(o1*2+1)], {zn.s, z(n+1).s}` (`FEAT_SME2`).
@@ -772,7 +798,7 @@ pub const fn mova_tile_to_z_v_s_x2(zd: u32, tile: u32, rv: u32, o1: u32) -> u32 
 /// `tile` in `0..=3`, `rv` in `0..=3` (`w12..=w15`), `o1` in `0..=1`, `zn` must be even (`0..=30`).
 #[inline]
 pub const fn mova_z_to_tile_h_s_x2(tile: u32, rv: u32, o1: u32, zn: u32) -> u32 {
-    0xc084_0000 | ((rv & 3) << 13) | ((zn & 0x1e) << 5) | ((tile & 3) << 1) | (o1 & 1)
+    0xc084_0000 | (field(rv, 3) << 13) | (field(zn, 0x1e) << 5) | (field(tile, 3) << 1) | field(o1, 1)
 }
 
 /// `mova za{tile}v.s[w{12+rv}, (o1*2):(o1*2+1)], {zn.s, z(n+1).s}` (`FEAT_SME2`).
@@ -781,7 +807,7 @@ pub const fn mova_z_to_tile_h_s_x2(tile: u32, rv: u32, o1: u32, zn: u32) -> u32 
 /// `tile` in `0..=3`, `rv` in `0..=3` (`w12..=w15`), `o1` in `0..=1`, `zn` must be even (`0..=30`).
 #[inline]
 pub const fn mova_z_to_tile_v_s_x2(tile: u32, rv: u32, o1: u32, zn: u32) -> u32 {
-    0xc084_8000 | ((rv & 3) << 13) | ((zn & 0x1e) << 5) | ((tile & 3) << 1) | (o1 & 1)
+    0xc084_8000 | (field(rv, 3) << 13) | (field(zn, 0x1e) << 5) | (field(tile, 3) << 1) | field(o1, 1)
 }
 
 /// `mova {zd.s-z(d+3).s}, za{tile}h.s[w{12+rv}, 0:3]` (`FEAT_SME2`).
@@ -790,7 +816,7 @@ pub const fn mova_z_to_tile_v_s_x2(tile: u32, rv: u32, o1: u32, zn: u32) -> u32 
 /// `zd` must be a multiple of 4 (`0..=28`), `tile` in `0..=3`, `rv` in `0..=3` (`w12..=w15`).
 #[inline]
 pub const fn mova_tile_to_z_h_s_x4(zd: u32, tile: u32, rv: u32) -> u32 {
-    0xc086_0400 | ((rv & 3) << 13) | ((tile & 3) << 5) | (zd & 0x1c)
+    0xc086_0400 | (field(rv, 3) << 13) | (field(tile, 3) << 5) | field(zd, 0x1c)
 }
 
 /// `mova {zd.s-z(d+3).s}, za{tile}v.s[w{12+rv}, 0:3]` (`FEAT_SME2`).
@@ -799,7 +825,7 @@ pub const fn mova_tile_to_z_h_s_x4(zd: u32, tile: u32, rv: u32) -> u32 {
 /// `zd` must be a multiple of 4 (`0..=28`), `tile` in `0..=3`, `rv` in `0..=3` (`w12..=w15`).
 #[inline]
 pub const fn mova_tile_to_z_v_s_x4(zd: u32, tile: u32, rv: u32) -> u32 {
-    0xc086_8400 | ((rv & 3) << 13) | ((tile & 3) << 5) | (zd & 0x1c)
+    0xc086_8400 | (field(rv, 3) << 13) | (field(tile, 3) << 5) | field(zd, 0x1c)
 }
 
 /// `mova za{tile}h.s[w{12+rv}, 0:3], {zn.s-z(n+3).s}` (`FEAT_SME2`).
@@ -808,7 +834,7 @@ pub const fn mova_tile_to_z_v_s_x4(zd: u32, tile: u32, rv: u32) -> u32 {
 /// `tile` in `0..=3`, `rv` in `0..=3` (`w12..=w15`), `zn` must be a multiple of 4 (`0..=28`).
 #[inline]
 pub const fn mova_z_to_tile_h_s_x4(tile: u32, rv: u32, zn: u32) -> u32 {
-    0xc084_0400 | ((rv & 3) << 13) | ((zn & 0x1c) << 5) | (tile & 3)
+    0xc084_0400 | (field(rv, 3) << 13) | (field(zn, 0x1c) << 5) | field(tile, 3)
 }
 
 /// `mova za{tile}v.s[w{12+rv}, 0:3], {zn.s-z(n+3).s}` (`FEAT_SME2`).
@@ -817,7 +843,7 @@ pub const fn mova_z_to_tile_h_s_x4(tile: u32, rv: u32, zn: u32) -> u32 {
 /// `tile` in `0..=3`, `rv` in `0..=3` (`w12..=w15`), `zn` must be a multiple of 4 (`0..=28`).
 #[inline]
 pub const fn mova_z_to_tile_v_s_x4(tile: u32, rv: u32, zn: u32) -> u32 {
-    0xc084_8400 | ((rv & 3) << 13) | ((zn & 0x1c) << 5) | (tile & 3)
+    0xc084_8400 | (field(rv, 3) << 13) | (field(zn, 0x1c) << 5) | field(tile, 3)
 }
 
 /// `mova {zd.s, z(d+1).s}, za.s[w{8+rv}, #off3, vgx2]` (`FEAT_SME2`).
@@ -825,7 +851,7 @@ pub const fn mova_z_to_tile_v_s_x4(tile: u32, rv: u32, zn: u32) -> u32 {
 /// Unpredicated 2-vector ZA array-to-Z transfer (`zd` even `0..=30`, `rv` in `0..=3` for `w8..=w11`, `off3` in `0..=7`).
 #[inline]
 pub const fn mova_array_to_z_x2(zd: u32, rv: u32, off3: u32) -> u32 {
-    0xc006_0800 | ((rv & 3) << 13) | ((off3 & 7) << 5) | (zd & 0x1e)
+    0xc006_0800 | (field(rv, 3) << 13) | (field(off3, 7) << 5) | field(zd, 0x1e)
 }
 
 /// `mova {zd.s-z(d+3).s}, za.s[w{8+rv}, #off3, vgx4]` (`FEAT_SME2`).
@@ -833,7 +859,7 @@ pub const fn mova_array_to_z_x2(zd: u32, rv: u32, off3: u32) -> u32 {
 /// Unpredicated 4-vector ZA array-to-Z transfer (`zd` mult of 4 `0..=28`, `rv` in `0..=3` for `w8..=w11`, `off3` in `0..=7`).
 #[inline]
 pub const fn mova_array_to_z_x4(zd: u32, rv: u32, off3: u32) -> u32 {
-    0xc006_0c00 | ((rv & 3) << 13) | ((off3 & 7) << 5) | (zd & 0x1c)
+    0xc006_0c00 | (field(rv, 3) << 13) | (field(off3, 7) << 5) | field(zd, 0x1c)
 }
 
 /// `mova za.s[w{8+rv}, #off3, vgx2], {zn.s, z(n+1).s}` (`FEAT_SME2`).
@@ -841,7 +867,7 @@ pub const fn mova_array_to_z_x4(zd: u32, rv: u32, off3: u32) -> u32 {
 /// Unpredicated 2-vector Z-to-ZA-array transfer (`rv` in `0..=3` for `w8..=w11`, `off3` in `0..=7`, `zn` even `0..=30`).
 #[inline]
 pub const fn mova_z_to_array_x2(rv: u32, off3: u32, zn: u32) -> u32 {
-    0xc004_0800 | ((rv & 3) << 13) | ((zn & 0x1e) << 5) | (off3 & 7)
+    0xc004_0800 | (field(rv, 3) << 13) | (field(zn, 0x1e) << 5) | field(off3, 7)
 }
 
 /// `mova za.s[w{8+rv}, #off3, vgx4], {zn.s-z(n+3).s}` (`FEAT_SME2`).
@@ -849,7 +875,7 @@ pub const fn mova_z_to_array_x2(rv: u32, off3: u32, zn: u32) -> u32 {
 /// Unpredicated 4-vector Z-to-ZA-array transfer (`rv` in `0..=3` for `w8..=w11`, `off3` in `0..=7`, `zn` mult of 4 `0..=28`).
 #[inline]
 pub const fn mova_z_to_array_x4(rv: u32, off3: u32, zn: u32) -> u32 {
-    0xc004_0c00 | ((rv & 3) << 13) | ((zn & 0x1c) << 5) | (off3 & 7)
+    0xc004_0c00 | (field(rv, 3) << 13) | (field(zn, 0x1c) << 5) | field(off3, 7)
 }
 
 /// `fadd za.s[w{8+rv}, #off3, vgx2], {zm.s, z(m+1).s}` (`FEAT_SME2`).
@@ -857,7 +883,7 @@ pub const fn mova_z_to_array_x4(rv: u32, off3: u32, zn: u32) -> u32 {
 /// 2-vector multi-vector FP32 accumulate into ZA array vectors (`rv` in `0..=3`, `off3` in `0..=7`, `zm` even `0..=30`).
 #[inline]
 pub const fn fadd_za_s_vgx2(rv: u32, off3: u32, zm: u32) -> u32 {
-    0xc1a0_1c00 | ((rv & 3) << 13) | ((zm & 0x1e) << 5) | (off3 & 7)
+    0xc1a0_1c00 | (field(rv, 3) << 13) | (field(zm, 0x1e) << 5) | field(off3, 7)
 }
 
 /// `fadd za.s[w{8+rv}, #off3, vgx4], {zm.s-z(m+3).s}` (`FEAT_SME2`).
@@ -865,19 +891,19 @@ pub const fn fadd_za_s_vgx2(rv: u32, off3: u32, zm: u32) -> u32 {
 /// 4-vector multi-vector FP32 accumulate into ZA array vectors (`rv` in `0..=3`, `off3` in `0..=7`, `zm` mult of 4 `0..=28`).
 #[inline]
 pub const fn fadd_za_s_vgx4(rv: u32, off3: u32, zm: u32) -> u32 {
-    0xc1a1_1c00 | ((rv & 3) << 13) | ((zm & 0x1c) << 5) | (off3 & 7)
+    0xc1a1_1c00 | (field(rv, 3) << 13) | (field(zm, 0x1c) << 5) | field(off3, 7)
 }
 
 /// `fadd za.d[w{8+rv}, #off3, vgx2], {zm.d, z(m+1).d}` (`FEAT_SME2` + `FEAT_SME_F64F64`).
 #[inline]
 pub const fn fadd_za_d_vgx2(rv: u32, off3: u32, zm: u32) -> u32 {
-    0xc1e0_1c00 | ((rv & 3) << 13) | ((zm & 0x1e) << 5) | (off3 & 7)
+    0xc1e0_1c00 | (field(rv, 3) << 13) | (field(zm, 0x1e) << 5) | field(off3, 7)
 }
 
 /// `fadd za.d[w{8+rv}, #off3, vgx4], {zm.d-z(m+3).d}` (`FEAT_SME2` + `FEAT_SME_F64F64`).
 #[inline]
 pub const fn fadd_za_d_vgx4(rv: u32, off3: u32, zm: u32) -> u32 {
-    0xc1e1_1c00 | ((rv & 3) << 13) | ((zm & 0x1c) << 5) | (off3 & 7)
+    0xc1e1_1c00 | (field(rv, 3) << 13) | (field(zm, 0x1c) << 5) | field(off3, 7)
 }
 
 /// `fsub za.s[w{8+rv}, #off3, vgx2], {zm.s, z(m+1).s}` (`FEAT_SME2`).
@@ -897,7 +923,7 @@ pub const fn fsub_za_s_vgx4(rv: u32, off3: u32, zm: u32) -> u32 {
 /// `rv` in `0..=3` (`w8..=w11`), `off3` in `0..=7`, `zn` in `0..=31` (wraps mod 32), `zm` in `0..=15`.
 #[inline]
 pub const fn fmla_za_s_vgx2_single(rv: u32, off3: u32, zn: u32, zm: u32) -> u32 {
-    0xc120_1800 | ((zm & 15) << 16) | ((rv & 3) << 13) | ((zn & 31) << 5) | (off3 & 7)
+    0xc120_1800 | (field(zm, 15) << 16) | (field(rv, 3) << 13) | (field(zn, 31) << 5) | field(off3, 7)
 }
 
 /// `fmla za.s[w{8+rv}, #off3, vgx4], {zn.s-z(n+3).s}, zm.s` (`FEAT_SME2`, multiple and single vector).
@@ -906,7 +932,7 @@ pub const fn fmla_za_s_vgx2_single(rv: u32, off3: u32, zn: u32, zm: u32) -> u32 
 /// `rv` in `0..=3` (`w8..=w11`), `off3` in `0..=7`, `zn` in `0..=31` (wraps mod 32), `zm` in `0..=15`.
 #[inline]
 pub const fn fmla_za_s_vgx4_single(rv: u32, off3: u32, zn: u32, zm: u32) -> u32 {
-    0xc130_1800 | ((zm & 15) << 16) | ((rv & 3) << 13) | ((zn & 31) << 5) | (off3 & 7)
+    0xc130_1800 | (field(zm, 15) << 16) | (field(rv, 3) << 13) | (field(zn, 31) << 5) | field(off3, 7)
 }
 
 /// `fmla za.s[w{8+rv}, #off3, vgx2], {zn.s, z(n+1).s}, {zm.s, z(m+1).s}` (`FEAT_SME2`, multiple vectors).
@@ -914,7 +940,7 @@ pub const fn fmla_za_s_vgx4_single(rv: u32, off3: u32, zn: u32, zm: u32) -> u32 
 /// `rv` in `0..=3`, `off3` in `0..=7`, `zn`/`zm` even (`0..=30`).
 #[inline]
 pub const fn fmla_za_s_vgx2_multi(rv: u32, off3: u32, zn: u32, zm: u32) -> u32 {
-    0xc1a0_1800 | ((zm & 0x1e) << 16) | ((rv & 3) << 13) | ((zn & 0x1e) << 5) | (off3 & 7)
+    0xc1a0_1800 | (field(zm, 0x1e) << 16) | (field(rv, 3) << 13) | (field(zn, 0x1e) << 5) | field(off3, 7)
 }
 
 /// `fmla za.s[w{8+rv}, #off3, vgx4], {zn.s-z(n+3).s}, {zm.s-z(m+3).s}` (`FEAT_SME2`, multiple vectors).
@@ -922,7 +948,7 @@ pub const fn fmla_za_s_vgx2_multi(rv: u32, off3: u32, zn: u32, zm: u32) -> u32 {
 /// `rv` in `0..=3`, `off3` in `0..=7`, `zn`/`zm` multiples of 4 (`0..=28`).
 #[inline]
 pub const fn fmla_za_s_vgx4_multi(rv: u32, off3: u32, zn: u32, zm: u32) -> u32 {
-    0xc1a1_1800 | ((zm & 0x1c) << 16) | ((rv & 3) << 13) | ((zn & 0x1c) << 5) | (off3 & 7)
+    0xc1a1_1800 | (field(zm, 0x1c) << 16) | (field(rv, 3) << 13) | (field(zn, 0x1c) << 5) | field(off3, 7)
 }
 
 /// `fmla za.s[w{8+rv}, #off3, vgx2], {zn.s, z(n+1).s}, zm.s[i2]` (`FEAT_SME2`, multiple and indexed).
@@ -931,11 +957,11 @@ pub const fn fmla_za_s_vgx4_multi(rv: u32, off3: u32, zn: u32, zm: u32) -> u32 {
 #[inline]
 pub const fn fmla_za_s_vgx2_idx(rv: u32, off3: u32, zn: u32, zm: u32, i2: u32) -> u32 {
     0xc150_0000
-        | ((zm & 15) << 16)
-        | ((rv & 3) << 13)
-        | ((i2 & 3) << 10)
-        | ((zn & 0x1e) << 5)
-        | (off3 & 7)
+        | (field(zm, 15) << 16)
+        | (field(rv, 3) << 13)
+        | (field(i2, 3) << 10)
+        | (field(zn, 0x1e) << 5)
+        | field(off3, 7)
 }
 
 /// `fmla za.s[w{8+rv}, #off3, vgx4], {zn.s-z(n+3).s}, zm.s[i2]` (`FEAT_SME2`, multiple and indexed).
@@ -944,35 +970,35 @@ pub const fn fmla_za_s_vgx2_idx(rv: u32, off3: u32, zn: u32, zm: u32, i2: u32) -
 #[inline]
 pub const fn fmla_za_s_vgx4_idx(rv: u32, off3: u32, zn: u32, zm: u32, i2: u32) -> u32 {
     0xc150_8000
-        | ((zm & 15) << 16)
-        | ((rv & 3) << 13)
-        | ((i2 & 3) << 10)
-        | ((zn & 0x1c) << 5)
-        | (off3 & 7)
+        | (field(zm, 15) << 16)
+        | (field(rv, 3) << 13)
+        | (field(i2, 3) << 10)
+        | (field(zn, 0x1c) << 5)
+        | field(off3, 7)
 }
 
 /// `fmla za.d[w{8+rv}, #off3, vgx2], {zn.d, z(n+1).d}, zm.d` (`FEAT_SME2` + `FEAT_SME_F64F64`).
 #[inline]
 pub const fn fmla_za_d_vgx2_single(rv: u32, off3: u32, zn: u32, zm: u32) -> u32 {
-    0xc160_1800 | ((zm & 15) << 16) | ((rv & 3) << 13) | ((zn & 31) << 5) | (off3 & 7)
+    0xc160_1800 | (field(zm, 15) << 16) | (field(rv, 3) << 13) | (field(zn, 31) << 5) | field(off3, 7)
 }
 
 /// `fmla za.d[w{8+rv}, #off3, vgx4], {zn.d-z(n+3).d}, zm.d` (`FEAT_SME2` + `FEAT_SME_F64F64`).
 #[inline]
 pub const fn fmla_za_d_vgx4_single(rv: u32, off3: u32, zn: u32, zm: u32) -> u32 {
-    0xc170_1800 | ((zm & 15) << 16) | ((rv & 3) << 13) | ((zn & 31) << 5) | (off3 & 7)
+    0xc170_1800 | (field(zm, 15) << 16) | (field(rv, 3) << 13) | (field(zn, 31) << 5) | field(off3, 7)
 }
 
 /// `fmla za.d[w{8+rv}, #off3, vgx2], {zn.d, z(n+1).d}, {zm.d, z(m+1).d}` (`FEAT_SME2` + `FEAT_SME_F64F64`).
 #[inline]
 pub const fn fmla_za_d_vgx2_multi(rv: u32, off3: u32, zn: u32, zm: u32) -> u32 {
-    0xc1e0_1800 | ((zm & 0x1e) << 16) | ((rv & 3) << 13) | ((zn & 0x1e) << 5) | (off3 & 7)
+    0xc1e0_1800 | (field(zm, 0x1e) << 16) | (field(rv, 3) << 13) | (field(zn, 0x1e) << 5) | field(off3, 7)
 }
 
 /// `fmla za.d[w{8+rv}, #off3, vgx4], {zn.d-z(n+3).d}, {zm.d-z(m+3).d}` (`FEAT_SME2` + `FEAT_SME_F64F64`).
 #[inline]
 pub const fn fmla_za_d_vgx4_multi(rv: u32, off3: u32, zn: u32, zm: u32) -> u32 {
-    0xc1e1_1800 | ((zm & 0x1c) << 16) | ((rv & 3) << 13) | ((zn & 0x1c) << 5) | (off3 & 7)
+    0xc1e1_1800 | (field(zm, 0x1c) << 16) | (field(rv, 3) << 13) | (field(zn, 0x1c) << 5) | field(off3, 7)
 }
 
 /// `fmax {zdn.s, z(dn+1).s}, {zdn.s, z(dn+1).s}, zm.s` (`FEAT_SME2`, 2-vector ReLU / max by single vector).
@@ -980,7 +1006,7 @@ pub const fn fmla_za_d_vgx4_multi(rv: u32, off3: u32, zn: u32, zm: u32) -> u32 {
 /// `zdn` even (`0..=30`), `zm` in `0..=15`.
 #[inline]
 pub const fn fmax_s_x2_single(zdn: u32, zm: u32) -> u32 {
-    0xc1a0_a100 | ((zm & 15) << 16) | (zdn & 0x1e)
+    0xc1a0_a100 | (field(zm, 15) << 16) | field(zdn, 0x1e)
 }
 
 /// `fmax {zdn.s-z(dn+3).s}, {zdn.s-z(dn+3).s}, zm.s` (`FEAT_SME2`, 4-vector ReLU / max by single vector).
@@ -988,19 +1014,19 @@ pub const fn fmax_s_x2_single(zdn: u32, zm: u32) -> u32 {
 /// `zdn` multiple of 4 (`0..=28`), `zm` in `0..=15`.
 #[inline]
 pub const fn fmax_s_x4_single(zdn: u32, zm: u32) -> u32 {
-    0xc1a0_a900 | ((zm & 15) << 16) | (zdn & 0x1c)
+    0xc1a0_a900 | (field(zm, 15) << 16) | field(zdn, 0x1c)
 }
 
 /// `fmax {zdn.s, z(dn+1).s}, {zdn.s, z(dn+1).s}, {zm.s, z(m+1).s}` (`FEAT_SME2`, 2-vector multi).
 #[inline]
 pub const fn fmax_s_x2_multi(zdn: u32, zm: u32) -> u32 {
-    0xc1a0_b100 | ((zm & 0x1e) << 16) | (zdn & 0x1e)
+    0xc1a0_b100 | (field(zm, 0x1e) << 16) | field(zdn, 0x1e)
 }
 
 /// `fmax {zdn.s-z(dn+3).s}, {zdn.s-z(dn+3).s}, {zm.s-z(m+3).s}` (`FEAT_SME2`, 4-vector multi).
 #[inline]
 pub const fn fmax_s_x4_multi(zdn: u32, zm: u32) -> u32 {
-    0xc1a0_b900 | ((zm & 0x1c) << 16) | (zdn & 0x1c)
+    0xc1a0_b900 | (field(zm, 0x1c) << 16) | field(zdn, 0x1c)
 }
 
 /// `fclamp {zdn.s, z(dn+1).s}, zn.s, zm.s` (`FEAT_SME2`, 2-vector clamp / ReLU6).
@@ -1008,7 +1034,7 @@ pub const fn fmax_s_x4_multi(zdn: u32, zm: u32) -> u32 {
 /// `zdn` even (`0..=30`), `zn`/`zm` in `0..=31`.
 #[inline]
 pub const fn fclamp_s_x2(zdn: u32, zn: u32, zm: u32) -> u32 {
-    0xc1a0_c000 | ((zm & 31) << 16) | ((zn & 31) << 5) | (zdn & 0x1e)
+    0xc1a0_c000 | (field(zm, 31) << 16) | (field(zn, 31) << 5) | field(zdn, 0x1e)
 }
 
 /// `fclamp {zdn.s-z(dn+3).s}, zn.s, zm.s` (`FEAT_SME2`, 4-vector clamp / ReLU6).
@@ -1016,7 +1042,7 @@ pub const fn fclamp_s_x2(zdn: u32, zn: u32, zm: u32) -> u32 {
 /// `zdn` multiple of 4 (`0..=28`), `zn`/`zm` in `0..=31`.
 #[inline]
 pub const fn fclamp_s_x4(zdn: u32, zn: u32, zm: u32) -> u32 {
-    0xc1a0_c800 | ((zm & 31) << 16) | ((zn & 31) << 5) | (zdn & 0x1c)
+    0xc1a0_c800 | (field(zm, 31) << 16) | (field(zn, 31) << 5) | field(zdn, 0x1c)
 }
 
 /// `fmul {zd.s, z(d+1).s}, {zn.s, z(n+1).s}, zm.s` (`FEAT_SME2p2`, 2-vector scale by single vector).
@@ -1026,7 +1052,7 @@ pub const fn fclamp_s_x4(zdn: u32, zn: u32, zm: u32) -> u32 {
 /// `zd`/`zn` even (`0..=30`), `zm` in `0..=15`.
 #[inline]
 pub const fn fmul_s_x2_single(zd: u32, zn: u32, zm: u32) -> u32 {
-    0xc1a0_e800 | ((zm & 15) << 17) | ((zn & 0x1e) << 5) | (zd & 0x1e)
+    0xc1a0_e800 | (field(zm, 15) << 17) | (field(zn, 0x1e) << 5) | field(zd, 0x1e)
 }
 
 /// `fmul {zd.s-z(d+3).s}, {zn.s-z(n+3).s}, zm.s` (`FEAT_SME2p2`, 4-vector scale by single vector).
@@ -1034,7 +1060,7 @@ pub const fn fmul_s_x2_single(zd: u32, zn: u32, zm: u32) -> u32 {
 /// Requires `FEAT_SME2p2`. `zd`/`zn` multiples of 4 (`0..=28`), `zm` in `0..=15`.
 #[inline]
 pub const fn fmul_s_x4_single(zd: u32, zn: u32, zm: u32) -> u32 {
-    0xc1a1_e800 | ((zm & 15) << 17) | ((zn & 0x1c) << 5) | (zd & 0x1c)
+    0xc1a1_e800 | (field(zm, 15) << 17) | (field(zn, 0x1c) << 5) | field(zd, 0x1c)
 }
 
 /// `fmul {zd.s, z(d+1).s}, {zn.s, z(n+1).s}, {zm.s, z(m+1).s}` (`FEAT_SME2p2`, 2-vector multi).
@@ -1042,7 +1068,7 @@ pub const fn fmul_s_x4_single(zd: u32, zn: u32, zm: u32) -> u32 {
 /// Requires `FEAT_SME2p2`. `zd`/`zn`/`zm` even (`0..=30`).
 #[inline]
 pub const fn fmul_s_x2_multi(zd: u32, zn: u32, zm: u32) -> u32 {
-    0xc1a0_e400 | ((zm & 0x1e) << 16) | ((zn & 0x1e) << 5) | (zd & 0x1e)
+    0xc1a0_e400 | (field(zm, 0x1e) << 16) | (field(zn, 0x1e) << 5) | field(zd, 0x1e)
 }
 
 /// `fmul {zd.s-z(d+3).s}, {zn.s-z(n+3).s}, {zm.s-z(m+3).s}` (`FEAT_SME2p2`, 4-vector multi).
@@ -1050,7 +1076,7 @@ pub const fn fmul_s_x2_multi(zd: u32, zn: u32, zm: u32) -> u32 {
 /// Requires `FEAT_SME2p2`. `zd`/`zn`/`zm` multiples of 4 (`0..=28`).
 #[inline]
 pub const fn fmul_s_x4_multi(zd: u32, zn: u32, zm: u32) -> u32 {
-    0xc1a1_e400 | ((zm & 0x1c) << 16) | ((zn & 0x1c) << 5) | (zd & 0x1c)
+    0xc1a1_e400 | (field(zm, 0x1c) << 16) | (field(zn, 0x1c) << 5) | field(zd, 0x1c)
 }
 
 // ---------------------------------------------------------------------------
@@ -1060,7 +1086,7 @@ pub const fn fmul_s_x4_multi(zd: u32, zn: u32, zm: u32) -> u32 {
 /// `ldr zt0, [xn]`: load the 512-bit SME2 lookup table register `ZT0` from `[xn|sp]` (`FEAT_SME2`).
 #[inline]
 pub const fn ldr_zt0(rn: u32) -> u32 {
-    0xe11f_8000 | ((rn & 31) << 5)
+    0xe11f_8000 | (field(rn, 31) << 5)
 }
 
 /// Reason why emitting a 32-lane `LUTI4` instruction was refused by [`M5Luti4Quirk`].
@@ -1140,7 +1166,7 @@ impl M5Luti4Quirk {
     #[inline]
     pub const fn try_emit_luti4_h_x1(self, zd: u32, zn: u32, imm3: u32) -> Result<u32, Luti4GuardError> {
         match self.check_32_lane_safe() {
-            Ok(()) => Ok(0xc0ca_1000 | ((imm3 & 7) << 14) | ((zn & 31) << 5) | (zd & 31)),
+            Ok(()) => Ok(0xc0ca_1000 | (field(imm3, 7) << 14) | (field(zn, 31) << 5) | field(zd, 31)),
             Err(e) => Err(e),
         }
     }
@@ -1149,7 +1175,7 @@ impl M5Luti4Quirk {
     #[inline]
     pub const fn try_emit_luti4_h_x2(self, zd: u32, zn: u32, imm2: u32) -> Result<u32, Luti4GuardError> {
         match self.check_32_lane_safe() {
-            Ok(()) => Ok(0xc08a_5000 | ((imm2 & 3) << 15) | ((zn & 31) << 5) | (zd & 0x1e)),
+            Ok(()) => Ok(0xc08a_5000 | (field(imm2, 3) << 15) | (field(zn, 31) << 5) | field(zd, 0x1e)),
             Err(e) => Err(e),
         }
     }
@@ -1158,7 +1184,7 @@ impl M5Luti4Quirk {
     #[inline]
     pub const fn try_emit_luti4_h_x4(self, zd: u32, zn: u32, imm1: u32) -> Result<u32, Luti4GuardError> {
         match self.check_32_lane_safe() {
-            Ok(()) => Ok(0xc08a_9000 | ((imm1 & 1) << 16) | ((zn & 31) << 5) | (zd & 0x1c)),
+            Ok(()) => Ok(0xc08a_9000 | (field(imm1, 1) << 16) | (field(zn, 31) << 5) | field(zd, 0x1c)),
             Err(e) => Err(e),
         }
     }
@@ -1171,103 +1197,103 @@ impl M5Luti4Quirk {
 /// `tbl vd.16b, {vn.16b}, vm.16b`: 1-register (16-byte) vector table lookup.
 #[inline]
 pub const fn tbl1_16b(vd: u32, vn: u32, vm: u32) -> u32 {
-    0x4e00_0000 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+    0x4e00_0000 | (field(vm, 31) << 16) | (field(vn, 31) << 5) | field(vd, 31)
 }
 
 /// `tbl vd.16b, {vn.16b, v(n+1).16b}, vm.16b`: 2-register (32-byte) vector table lookup.
 #[inline]
 pub const fn tbl2_16b(vd: u32, vn: u32, vm: u32) -> u32 {
-    0x4e00_2000 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+    0x4e00_2000 | (field(vm, 31) << 16) | (field(vn, 31) << 5) | field(vd, 31)
 }
 
 /// `tbl vd.16b, {vn.16b, v(n+1).16b, v(n+2).16b}, vm.16b`: 3-register (48-byte) vector table lookup.
 #[inline]
 pub const fn tbl3_16b(vd: u32, vn: u32, vm: u32) -> u32 {
-    0x4e00_4000 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+    0x4e00_4000 | (field(vm, 31) << 16) | (field(vn, 31) << 5) | field(vd, 31)
 }
 
 /// `tbl vd.16b, {vn.16b, v(n+1).16b, v(n+2).16b, v(n+3).16b}, vm.16b`: 4-register (64-byte) vector table lookup.
 #[inline]
 pub const fn tbl4_16b(vd: u32, vn: u32, vm: u32) -> u32 {
-    0x4e00_6000 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+    0x4e00_6000 | (field(vm, 31) << 16) | (field(vn, 31) << 5) | field(vd, 31)
 }
 
 /// `sdot vd.4s, vn.16b, vm.16b`: signed `i8`×`i8` -> `i32` 4-way dot product accumulate (`FEAT_DotProd`).
 #[inline]
 pub const fn sdot_4s(vd: u32, vn: u32, vm: u32) -> u32 {
-    0x4e80_9400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+    0x4e80_9400 | (field(vm, 31) << 16) | (field(vn, 31) << 5) | field(vd, 31)
 }
 
 /// `udot vd.4s, vn.16b, vm.16b`: unsigned `u8`×`u8` -> `u32` 4-way dot product accumulate (`FEAT_DotProd`).
 #[inline]
 pub const fn udot_4s(vd: u32, vn: u32, vm: u32) -> u32 {
-    0x6e80_9400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+    0x6e80_9400 | (field(vm, 31) << 16) | (field(vn, 31) << 5) | field(vd, 31)
 }
 
 /// `smmla vd.4s, vn.16b, vm.16b`: signed `2×8` × `8×2` `i8` -> `2×2` `i32` matrix multiply-accumulate (`FEAT_I8MM`).
 #[inline]
 pub const fn smmla_4s(vd: u32, vn: u32, vm: u32) -> u32 {
-    0x4e80_a400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+    0x4e80_a400 | (field(vm, 31) << 16) | (field(vn, 31) << 5) | field(vd, 31)
 }
 
 /// `ummla vd.4s, vn.16b, vm.16b`: unsigned `2×8` × `8×2` `u8` -> `2×2` `u32` matrix multiply-accumulate (`FEAT_I8MM`).
 #[inline]
 pub const fn ummla_4s(vd: u32, vn: u32, vm: u32) -> u32 {
-    0x6e80_a400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+    0x6e80_a400 | (field(vm, 31) << 16) | (field(vn, 31) << 5) | field(vd, 31)
 }
 
 /// `fcvtl vd.4s, vn.4h`: widen low 4 `f16` lanes to 4 `f32` lanes (exact).
 #[inline]
 pub const fn fcvtl_4s_4h(vd: u32, vn: u32) -> u32 {
-    0x0e21_7800 | ((vn & 31) << 5) | (vd & 31)
+    0x0e21_7800 | (field(vn, 31) << 5) | field(vd, 31)
 }
 
 /// `fcvtl2 vd.4s, vn.8h`: widen high 4 `f16` lanes to 4 `f32` lanes (exact).
 #[inline]
 pub const fn fcvtl2_4s_8h(vd: u32, vn: u32) -> u32 {
-    0x4e21_7800 | ((vn & 31) << 5) | (vd & 31)
+    0x4e21_7800 | (field(vn, 31) << 5) | field(vd, 31)
 }
 
 /// `fcvtn vd.4h, vn.4s`: narrow 4 `f32` lanes to low 4 `f16` lanes (zeroes upper 64 bits).
 #[inline]
 pub const fn fcvtn_4h_4s(vd: u32, vn: u32) -> u32 {
-    0x0e21_6800 | ((vn & 31) << 5) | (vd & 31)
+    0x0e21_6800 | (field(vn, 31) << 5) | field(vd, 31)
 }
 
 /// `fcvtn2 vd.8h, vn.4s`: narrow 4 `f32` lanes into high 4 `f16` lanes of `vd`.
 #[inline]
 pub const fn fcvtn2_8h_4s(vd: u32, vn: u32) -> u32 {
-    0x4e21_6800 | ((vn & 31) << 5) | (vd & 31)
+    0x4e21_6800 | (field(vn, 31) << 5) | field(vd, 31)
 }
 
 /// `bfcvtn vd.4h, vn.4s`: narrow 4 `f32` lanes to low 4 `bf16` lanes (`FEAT_BF16`, zeroes upper 64 bits).
 #[inline]
 pub const fn bfcvtn_4h_4s(vd: u32, vn: u32) -> u32 {
-    0x0ea1_6800 | ((vn & 31) << 5) | (vd & 31)
+    0x0ea1_6800 | (field(vn, 31) << 5) | field(vd, 31)
 }
 
 /// `bfcvtn2 vd.8h, vn.4s`: narrow 4 `f32` lanes into high 4 `bf16` lanes (`FEAT_BF16`).
 #[inline]
 pub const fn bfcvtn2_8h_4s(vd: u32, vn: u32) -> u32 {
-    0x4ea1_6800 | ((vn & 31) << 5) | (vd & 31)
+    0x4ea1_6800 | (field(vn, 31) << 5) | field(vd, 31)
 }
 
 /// `bfcvt hd, sn`: scalar `f32` -> `bf16` (`FEAT_BF16`).
 #[inline]
 pub const fn bfcvt_h_s(hd: u32, sn: u32) -> u32 {
-    0x1e63_4000 | ((sn & 31) << 5) | (hd & 31)
+    0x1e63_4000 | (field(sn, 31) << 5) | field(hd, 31)
 }
 
 /// `shll vd.4s, vn.4h, #16`: 1-cycle widen low 4 `bf16` lanes to 4 `f32` lanes (`u16 << 16`).
 #[inline]
 pub const fn shll_4s_4h_16(vd: u32, vn: u32) -> u32 {
-    0x2e61_3800 | ((vn & 31) << 5) | (vd & 31)
+    0x2e61_3800 | (field(vn, 31) << 5) | field(vd, 31)
 }
 
 /// `shll2 vd.4s, vn.8h, #16`: 1-cycle widen high 4 `bf16` lanes to 4 `f32` lanes (`u16 << 16`).
 #[inline]
 pub const fn shll2_4s_8h_16(vd: u32, vn: u32) -> u32 {
-    0x6e61_3800 | ((vn & 31) << 5) | (vd & 31)
+    0x6e61_3800 | (field(vn, 31) << 5) | field(vd, 31)
 }
 
 /// `movi vd.16b, #imm8`: splat 8-bit immediate across all 16 byte lanes of `vd`.
@@ -1275,19 +1301,19 @@ pub const fn shll2_4s_8h_16(vd: u32, vn: u32) -> u32 {
 pub const fn movi_16b_imm(vd: u32, imm8: u8) -> u32 {
     let abc = u32::from_le_bytes([imm8 >> 5, 0, 0, 0]) & 0x7;
     let defgh = u32::from_le_bytes([imm8, 0, 0, 0]) & 0x1f;
-    0x4f00_e400 | (abc << 16) | (defgh << 5) | (vd & 31)
+    0x4f00_e400 | (abc << 16) | (defgh << 5) | field(vd, 31)
 }
 
 /// `zip1 vd.16b, vn.16b, vm.16b`: interleave low 8 byte lanes of `vn` and `vm`.
 #[inline]
 pub const fn zip1_16b(vd: u32, vn: u32, vm: u32) -> u32 {
-    0x4e00_3800 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+    0x4e00_3800 | (field(vm, 31) << 16) | (field(vn, 31) << 5) | field(vd, 31)
 }
 
 /// `zip2 vd.16b, vn.16b, vm.16b`: interleave high 8 byte lanes of `vn` and `vm`.
 #[inline]
 pub const fn zip2_16b(vd: u32, vn: u32, vm: u32) -> u32 {
-    0x4e00_7800 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31)
+    0x4e00_7800 | (field(vm, 31) << 16) | (field(vn, 31) << 5) | field(vd, 31)
 }
 
 // ---------------------------------------------------------------------------
@@ -1315,80 +1341,64 @@ impl SmeBuf {
     }
 
     #[inline]
-    fn rel_words(at: usize, target: usize) -> Option<i32> {
-        let Ok(a) = i32::try_from(at) else { return None };
-        let Ok(t) = i32::try_from(target) else { return None };
-        t.checked_sub(a)
+    fn rel_words(&self, at: usize, target: usize, bits: u32) -> i32 {
+        assert!(target <= self.pos(), "SME branch target past emitted code");
+        let a = i32::try_from(at).expect("SME branch position overflow");
+        let t = i32::try_from(target).expect("SME branch target overflow");
+        let delta = t - a;
+        let limit = 1_i32 << (bits - 1);
+        assert!(-limit <= delta && delta < limit, "SME branch out of range");
+        delta
     }
 
     #[inline]
     fn emit_b_to(&mut self, target: usize) using alloc: Alloc<'_> {
         let at = self.pos();
-        if let Some(delta) = Self::rel_words(at, target) {
-            self.emit(enc::b(delta));
-        }
+        let delta = self.rel_words(at, target, 26);
+        self.emit(enc::b(delta));
     }
 
     #[inline]
     fn emit_b_cond_to(&mut self, cond: Cond, target: usize) using alloc: Alloc<'_> {
         let at = self.pos();
-        if let Some(delta) = Self::rel_words(at, target) {
-            self.emit(enc::b_cond(cond, delta));
-        }
+        let delta = self.rel_words(at, target, 19);
+        self.emit(enc::b_cond(cond, delta));
     }
 
     #[inline]
     fn patch_b(&mut self, at: usize, target: usize) {
-        if let Some(delta) = Self::rel_words(at, target)
-            && let Some(slot) = self.words.get_mut(at)
-        {
-            *slot = enc::b(delta);
-        }
+        let delta = self.rel_words(at, target, 26);
+        *self.words.get_mut(at).expect("missing SME branch slot") = enc::b(delta);
     }
 
     #[inline]
     fn patch_b_cond(&mut self, at: usize, cond: Cond, target: usize) {
-        if let Some(delta) = Self::rel_words(at, target)
-            && let Some(slot) = self.words.get_mut(at)
-        {
-            *slot = enc::b_cond(cond, delta);
-        }
+        let delta = self.rel_words(at, target, 19);
+        *self.words.get_mut(at).expect("missing SME branch slot") = enc::b_cond(cond, delta);
     }
 
     #[inline]
     fn patch_cbz(&mut self, at: usize, rt: u32, target: usize) {
-        if let Some(delta) = Self::rel_words(at, target)
-            && let Some(slot) = self.words.get_mut(at)
-        {
-            *slot = enc::cbz(rt, delta);
-        }
+        let delta = self.rel_words(at, target, 19);
+        *self.words.get_mut(at).expect("missing SME branch slot") = enc::cbz(rt, delta);
     }
 
     #[inline]
     fn patch_cbnz(&mut self, at: usize, rt: u32, target: usize) {
-        if let Some(delta) = Self::rel_words(at, target)
-            && let Some(slot) = self.words.get_mut(at)
-        {
-            *slot = enc::cbnz(rt, delta);
-        }
+        let delta = self.rel_words(at, target, 19);
+        *self.words.get_mut(at).expect("missing SME branch slot") = enc::cbnz(rt, delta);
     }
 
     #[inline]
     fn patch_tbz(&mut self, at: usize, rt: u32, bit: u32, target: usize) {
-        if let Some(delta) = Self::rel_words(at, target)
-            && let Some(slot) = self.words.get_mut(at)
-        {
-            *slot = enc::tbz(rt, bit, delta);
-        }
+        let delta = self.rel_words(at, target, 14);
+        *self.words.get_mut(at).expect("missing SME branch slot") = enc::tbz(rt, bit, delta);
     }
 
     #[inline]
     fn patch_tbnz(&mut self, at: usize, rt: u32, bit: u32, target: usize) {
-        if let Some(delta) = Self::rel_words(at, target)
-            && let Some(slot) = self.words.get_mut(at)
-        {
-            *slot = enc::tbnz(rt, bit, delta);
-        }
+        let delta = self.rel_words(at, target, 14);
+        *self.words.get_mut(at).expect("missing SME branch slot") = enc::tbnz(rt, bit, delta);
     }
 
     #[blaze::consumes]
@@ -1415,6 +1425,40 @@ fn words_to_bytes<'a>(words: &[u32], alloc: Alloc<'a>) -> Vec<u8, Alloc<'a>> {
         }
     }
     out
+}
+
+/// Non-streaming, private-ZA entry. Inline the little-endian AAPCS64
+/// __arm_tpidr2_save protocol so these standalone leaves need no relocation.
+/// Save dormant slices before clearing TPIDR2_EL0 or touching ZA. The caller
+/// checks the cleared pointer to decide whether to restore its saved slices.
+fn emit_private_za_start(buf: &mut SmeBuf) using alloc: Alloc<'_> {
+    buf.emit(0xd53b_d0a0 | X9); // mrs x9, TPIDR2_EL0
+    let no_block = buf.pos();
+    buf.emit(enc::cbz(X9, 0));
+    buf.emit(enc::ldr(Size::X, X10, X9, 1)); // u16 slice count + six reserved bytes
+    buf.emit(enc::lsr_imm(X11, X10, 16));
+    buf.emit(enc::cbz(X11, 2));
+    buf.emit(enc::brk(0)); // unsupported ABI extension, before changing state
+    let no_slices = buf.pos();
+    buf.emit(enc::cbz(X10, 0));
+    buf.emit(enc::ldr(Size::X, X11, X9, 0));
+    let no_buffer = buf.pos();
+    buf.emit(enc::cbz(X11, 0));
+    buf.emit(rdsvl(X13, 1));
+    buf.emit(enc::movz(X12, 0, 0));
+    let save = buf.pos();
+    buf.emit(0xe120_0000 | (X11 << 5)); // str za[w12, 0], [x11]
+    buf.emit(enc::add(X11, X11, X13));
+    buf.emit(enc::add_imm(X12, X12, 1, false));
+    buf.emit(enc::cmp(X12, X10));
+    buf.emit_b_cond_to(Cond::Lt, save);
+    let commit = buf.pos();
+    buf.patch_cbz(no_slices, X10, commit);
+    buf.patch_cbz(no_buffer, X11, commit);
+    buf.emit(0xd51b_d0bf); // msr TPIDR2_EL0, xzr
+    let start = buf.pos();
+    buf.patch_cbz(no_block, X9, start);
+    buf.emit(smstart());
 }
 
 /// Emits early-exit check + AAPCS64 streaming prologue saving FP/LR, X19..=X28, D8..=D15,
@@ -1469,10 +1513,11 @@ fn emit_gemm_prologue(buf: &mut SmeBuf) using alloc: Alloc<'_> {
     buf.emit(enc::mov(X21, X2)); // b_base
     buf.emit(enc::mov(X22, X3)); // m
     buf.emit(enc::mov(X23, X4)); // n
-    buf.emit(enc::mov(X24, X5)); // k
+    buf.emit(enc::cmp_imm(X5, 0));
+    buf.emit(enc::csel(X24, X5, enc::ZR, Cond::Gt)); // nonpositive K overwrites C with zeros
     buf.emit(enc::mov(X25, X6)); // flags
 
-    buf.emit(smstart());
+    emit_private_za_start(buf);
 }
 
 /// Emits `smstop`, optional dynamic stack release (`mov sp, fp`), callee-saved restore, and `ret`.
@@ -1742,11 +1787,8 @@ pub fn emit_sme2_gemm_f32_words<'a>(alloc: Alloc<'a>) -> Vec<u32, Alloc<'a>> {
     // Compute kb_max (<= 256 on 512b SVL -> <= 32 KiB L1d-resident A_pack) in X7,
     // clamp allocation to min(max(k, 0), kb_max), probe stack in 4 KiB chunks, align X17 to 128B.
     emit_compute_kb_max_groups(&mut buf, X7);
-    buf.emit(enc::movz(X14, 0, 0));
-    buf.emit(enc::cmp_imm(X24, 0));
-    buf.emit(enc::csel(X15, X24, X14, Cond::Gt)); // k_pos = max(k, 0)
-    buf.emit(enc::cmp(X15, X7));
-    buf.emit(enc::csel(X15, X15, X7, Cond::Lt)); // kb_alloc = min(k_pos, kb_max)
+    buf.emit(enc::cmp(X24, X7));
+    buf.emit(enc::csel(X15, X24, X7, Cond::Lt)); // kb_alloc = min(X24, kb_max)
     buf.emit(enc::mul(X13, X15, X26)); // kb_alloc * svl_s
     buf.emit(enc::lsl_imm(X13, X13, 3)); // kb_alloc * 2 * svl_bytes
     buf.emit(enc::add_imm(X13, X13, 128, false)); // + 128B alignment slack
@@ -2257,11 +2299,8 @@ fn emit_sme2_gemm_int8_words<'a>(signed: bool, alloc: Alloc<'a>) -> Vec<u32, All
     buf.emit(enc::lsl_imm(X7, X7, 2)); // kb_max_bytes = kb_max_groups * 4
 
     // Allocate A_pack on stack: ceil(min(max(k, 0), kb_max_bytes) / 4) * 2 * svl_bytes + 128.
-    buf.emit(enc::movz(X14, 0, 0));
-    buf.emit(enc::cmp_imm(X24, 0));
-    buf.emit(enc::csel(X15, X24, X14, Cond::Gt)); // k_pos = max(k, 0)
-    buf.emit(enc::cmp(X15, X7));
-    buf.emit(enc::csel(X15, X15, X7, Cond::Lt)); // kb_alloc_bytes
+    buf.emit(enc::cmp(X24, X7));
+    buf.emit(enc::csel(X15, X24, X7, Cond::Lt)); // kb_alloc_bytes
     buf.emit(enc::add_imm(X15, X15, 3, false));
     buf.emit(enc::lsr_imm(X15, X15, 2)); // kb_alloc_groups = ceil(kb_alloc_bytes / 4)
     buf.emit(enc::mul(X13, X15, X26)); // kb_alloc_groups * svl_s
@@ -2668,11 +2707,8 @@ fn emit_sme2_gemm_fp16_widening_words<'a>(is_bf16: bool, alloc: Alloc<'a>) -> Ve
     buf.emit(enc::lsl_imm(X7, X7, 1)); // kb_max_elems = kb_max_groups * 2
 
     // Allocate A_pack on stack: ceil(min(max(k, 0), kb_max_elems) / 2) * 2 * svl_bytes + 128.
-    buf.emit(enc::movz(X14, 0, 0));
-    buf.emit(enc::cmp_imm(X24, 0));
-    buf.emit(enc::csel(X15, X24, X14, Cond::Gt)); // k_pos = max(k, 0)
-    buf.emit(enc::cmp(X15, X7));
-    buf.emit(enc::csel(X15, X15, X7, Cond::Lt)); // kb_alloc_elems
+    buf.emit(enc::cmp(X24, X7));
+    buf.emit(enc::csel(X15, X24, X7, Cond::Lt)); // kb_alloc_elems
     buf.emit(enc::add_imm(X15, X15, 1, false));
     buf.emit(enc::lsr_imm(X15, X15, 1)); // kb_alloc_groups = ceil(kb_alloc_elems / 2)
     buf.emit(enc::mul(X13, X15, X26)); // kb_alloc_groups * svl_s
@@ -3021,6 +3057,18 @@ pub enum Sme2EpilogueWidth {
     FourVec,
 }
 
+impl Sme2EpilogueWidth {
+    /// MOVA overwrites the complete work group before any other operand is read.
+    fn check_work_group(self, base: u32) -> core::ops::Range<u32> {
+        let width = match self {
+            Self::TwoVec => 2,
+            Self::FourVec => 4,
+        };
+        assert!(base < 32 && base % width == 0, "invalid SME2 work group");
+        base..base + width
+    }
+}
+
 /// Register & slice assignment for an in-ZA multi-vector SME2 affine + ReLU epilogue.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Sme2EpilogueConfig {
@@ -3074,6 +3122,11 @@ pub fn emit_sme2_epilogue_za_scale_bias_relu_s_words<'a>(
     cfg: Sme2EpilogueConfig,
     alloc: Alloc<'a>,
 ) -> Vec<u32, Alloc<'a>> {
+    let work = cfg.width.check_work_group(cfg.work_z_base);
+    // Bias has the same group alignment and size as work.
+    assert!(!work.contains(&cfg.bias_z_base), "MOVA would overwrite bias");
+    assert!(!work.contains(&cfg.scale_z), "MOVA would overwrite scale");
+    assert!(!cfg.apply_relu || !work.contains(&cfg.zero_z), "MOVA would overwrite ReLU zero");
     let mut out = Vec::with_capacity_in(5, alloc);
     match cfg.width {
         Sme2EpilogueWidth::TwoVec => {
@@ -3111,6 +3164,8 @@ pub fn emit_sme2_epilogue_tile_relu_store_s_words<'a>(
     dst_ptr_reg: u32,
     alloc: Alloc<'a>,
 ) -> Vec<u32, Alloc<'a>> {
+    let work = width.check_work_group(work_z_base);
+    assert!(!work.contains(&zero_z), "MOVA would overwrite ReLU zero");
     let mut out = Vec::with_capacity_in(3, alloc);
     match width {
         Sme2EpilogueWidth::TwoVec => {
@@ -3150,7 +3205,7 @@ pub fn emit_sme2_epilogue_f32_kernel_words<'a>(apply_relu: bool, alloc: Alloc<'a
     buf.emit(enc::stp_d_off(D12, D13, SP, 48));
     buf.emit(enc::stp_d_off(D14, D15, SP, 64));
 
-    buf.emit(smstart());
+    emit_private_za_start(&mut buf);
     buf.emit(enc::movz(X8, 0, 0)); // w8 = 0 (ZA array vector select base)
     buf.emit(dup_s_gpr(12, X4)); // z12.s = broadcast(scale)
     if apply_relu {

@@ -98,20 +98,6 @@ impl<A: Allocator> Pass<'_, '_, A> {
                 self.mov_imm(X9, u64::from(words[0]) | (u64::from(words[1]) << 32));
                 self.st(X9, inst);
             }
-            Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv => {
-                let (a, b) = (o.value(), o.value());
-                let double = self.float_of(inst, op, a)?;
-                self.fld(V0, a, double);
-                self.fld(V1, b, double);
-                let opcode = match op {
-                    Op::Fadd => 0b0010,
-                    Op::Fsub => 0b0011,
-                    Op::Fmul => 0b0000,
-                    _ => 0b0001,
-                };
-                self.put(enc::fbin(opcode, double, V0, V0, V1));
-                self.fst(V0, inst, double);
-            }
             Op::Fneg => {
                 let a = o.value();
                 let double = self.float_of(inst, op, a)?;
@@ -217,13 +203,12 @@ impl<A: Allocator> Pass<'_, '_, A> {
                     Some(d) => Some(if d { 64 } else { 32 }),
                     None => self.width(t),
                 };
-                match (bits(from), bits(to)) {
-                    (Some(f), Some(t)) if f == t => {
-                        self.ld(X9, a);
-                        self.st(X9, inst);
-                    }
-                    _ => return Err(unsupported(inst, op, "a bitcast of other than a float and an integer of its width")),
+                let width = bits(from);
+                if width.is_none() || width != bits(to) {
+                    return Err(unsupported(inst, op, "a bitcast of other than a float and an integer of its width"));
                 }
+                self.ld(X9, a);
+                self.st(X9, inst);
             }
             Op::Load => {
                 let double = result().ok_or(unsupported(inst, op, "a float load of other than `f32` or `f64`"))?;
@@ -242,7 +227,11 @@ impl<A: Allocator> Pass<'_, '_, A> {
             // A call of `fmod`/`fmodf` (pass/runtime.rs).
             Op::Frem => return self.frem(inst, op),
             // pass/float/math.rs.
-            Op::Fabs
+            Op::Fadd
+            | Op::Fsub
+            | Op::Fmul
+            | Op::Fdiv
+            | Op::Fabs
             | Op::Sqrt
             | Op::Floor
             | Op::Ceil

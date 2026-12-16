@@ -94,10 +94,11 @@ impl FloatWidth {
                 "an `f128` operation other than a move, a constant or a bitcast to or from `i128` (its arithmetic, \
                  comparisons and conversions are legalize's calls of compiler_builtins' routines)"
             }
-            _ => {
+            FloatWidth::Half => {
                 "an `f16` operation other than a move, a constant, a bitcast to or from `i16`, `fpext` to `f32` or \
                  `f64`, or `fptrunc` from them (legalize does its arithmetic in `f32`)"
             }
+            FloatWidth::Single | FloatWidth::Double => "a computed float routed to the move-only path",
         }
     }
 }
