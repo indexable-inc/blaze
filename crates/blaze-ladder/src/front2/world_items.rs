@@ -7,9 +7,10 @@
 //!
 //! Paths and traits in scope are in [`super::world_paths`]; this file is the item records.
 
+extern crate alloc;
+
+use self::alloc::{alloc::Global, vec::Vec};
 use core::cell::RefCell;
-use std::alloc::Global;
-use std::vec::Vec;
 
 use blaze_id::ItemKey as LibKey;
 use blaze_scope::resolve::{At, Names};
@@ -367,6 +368,115 @@ pub(super) fn ctor_world<'n, S: NamesSource<'n>, T>(
     asked.borrow_mut().extend(world.fills.into_inner());
     asked_gaps.borrow_mut().extend(world.gaps.into_inner());
     Ok(out)
+}
+
+#[cfg(test)]
+#[test]
+fn variant_attributes_and_indexed_field_visibility_across_crates() {
+    use super::index::IndexIn;
+    use super::tables::head_tests::{a, cells, world_of};
+
+    let (names, sized, frame) = world_of(r#"#![no_std]
+        pub enum Message {
+            #[non_exhaustive] Unit,
+            #[non_exhaustive] Tuple(u32),
+            #[non_exhaustive] Record { value: u32 },
+            Open,
+        }
+        pub struct Packet { pub first: u32, hidden: u32, pub last: u32 }
+    "#);
+    let foreign = names.crate_of(sized.expect("fixture Sized")).expect("core crate");
+    let shared: &'static IndexIn = frame.alloc(
+        IndexIn::from_source_in(names, &[0, foreign], blaze_own::testing::heap().shared()).expect("fixture index"),
+    );
+    let index = shared.borrow();
+    names.name_lang_crates(index.scope());
+    let mut keys = Keys::new_in(a());
+    let mut store = Store::new(sized, frame, a());
+    for want in cells(names).iter().copied() {
+        store.ensure(names, &mut keys, want).expect("fixture head");
+    }
+    let blocks = super::block_traits::BlockTraits::module(a());
+    let spell = Spelling::fixed();
+    for krate in [0, foreign] {
+        let module = names.root_module(krate).expect("fixture module");
+        let world = BodyWorld {
+            names, keys: &keys, index: &index, store: &store, buckets: None,
+            owner: checker_of(module), module, params: &[], self_: &SelfTy::None,
+            spell: &spell, traits: &[], blocks: &blocks, path_marks: &[], path_ns: &[],
+            fills: RefCell::new(Vec::new_in(Global)), gaps: RefCell::new(Vec::new_in(Global)),
+            reveal: super::opaque_auto::Reveal::InBody,
+        };
+        assert!(world.supports_variant_attrs());
+        let (key, message) = store.adts.iter().find(|(_, row)| row.kind == tc::AdtKind::Enum).expect("Message");
+        assert_eq!(world.same_crate_once(*key), Ok(krate == 0));
+        assert_eq!(world.attrs_once(*key).unwrap().0 & TypeAttrs::NON_EXHAUSTIVE, 0);
+        assert_eq!(message.variants.len(), 4);
+        for variant in message.variants.iter() {
+            let expected = if variant.name == Name::of("Open") { 0 } else { TypeAttrs::NON_EXHAUSTIVE };
+            assert_eq!(world.attrs_once(variant.key), Ok(TypeAttrs(expected)));
+        }
+        let (packet, row) = store.adts.iter().find(|(_, row)| row.kind == tc::AdtKind::Struct).expect("Packet");
+        for (at, name) in ["first", "hidden", "last"].iter().enumerate() {
+            let field = Name::of(name);
+            assert_eq!(row.field_index.0.get(&field), Some(&at));
+            assert_eq!(world.member_visible_once(*packet, field), Ok(at != 1 || krate == 0));
+        }
+        assert_eq!(world.member_visible_once(*packet, Name::of("missing")), Ok(true));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn variant_construction_checks_the_marker_and_the_defining_crate() {
+    use super::project::{BodyRef, ProjectWorld};
+    use super::tables::head_tests::{CORE, CORE_AT, a, paired_world_with_core};
+
+    const ENUMS: &str = r#"
+        pub enum Message {
+            #[non_exhaustive] Unit,
+            #[non_exhaustive] Tuple(u32),
+            #[non_exhaustive] Record { value: u32 },
+        }
+        #[non_exhaustive]
+        pub enum Extensible { Unit, Tuple(u32), Record { value: u32 } }
+    "#;
+    const BODIES: &str = r#"
+        pub fn unit() -> Message { Message::Unit }
+        pub fn tuple() -> Message { Message::Tuple(1u32) }
+        pub fn record() -> Message { Message::Record { value: 1u32 } }
+        pub fn open_unit() -> Extensible { Extensible::Unit }
+        pub fn open_tuple() -> Extensible { Extensible::Tuple(1u32) }
+        pub fn open_record() -> Extensible { Extensible::Record { value: 1u32 } }
+    "#;
+
+    // Move only the declarations across the crate boundary. The constructors
+    // of an extensible enum remain usable unless the variant itself is marked.
+    for foreign in [false, true] {
+        let declarations = if foreign { "use core::Message; use core::Extensible;" } else { ENUMS };
+        let app: &'static str = alloc::format!("#![no_std]\n{declarations}\n{BODIES}").leak();
+        let core: &'static str = if foreign { alloc::format!("{CORE}\n{ENUMS}").leak() } else { CORE };
+        let (solved, records, frame) = paired_world_with_core(app, core);
+        let mut world = ProjectWorld::from_records(records, frame, &[CORE_AT], a()).expect("project world");
+        for (name, marked) in [
+            ("unit", true), ("tuple", true), ("record", true),
+            ("open_unit", false), ("open_tuple", false), ("open_record", false),
+        ] {
+            let key = solved.items(0)
+                .find_map(|(key, _, _)| (solved.item_text(key)?.name == Some(name)).then_some(key))
+                .unwrap_or_else(|| panic!("missing fixture fn {name}"));
+            let verdict = world.check(BodyRef::Free(key), a());
+            assert!(records.errors().is_empty(), "{:?}", records.errors().as_slice());
+            assert!(verdict.gaps.is_empty() && verdict.refused.is_none() && verdict.undecided.is_empty(),
+                "{name} foreign={foreign}: {verdict:?}");
+            if foreign && marked {
+                assert_eq!(verdict.diagnostics.len(), 1, "{name}: {verdict:?}");
+                assert_eq!(verdict.diagnostics[0].code, "E0063", "{name}: {verdict:?}");
+            } else {
+                assert!(verdict.is_clean(), "{name} foreign={foreign}: {verdict:?}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -755,6 +865,9 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
     fn attrs(&self, _: Seal, item: ItemKey) -> Fetch<TypeAttrs> {
         self.again(|| self.attrs_once(item))
     }
+    fn supports_variant_attrs(&self) -> bool {
+        true
+    }
     fn trait_def(&self, _: Seal, trait_: ItemKey) -> Fetch<Option<TraitDef<'_>>> {
         self.again(|| self.trait_def_once(trait_))
     }
@@ -940,7 +1053,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             (vis, frame.module, false)
         } else if let Some(adt) = self.store.adts.get(&container) {
             let gap = |why: &'static str| self.gap(Gap::FieldVisibility { adt: container, name, why });
-            let Some(at) = adt.fields.iter().position(|f| f.name == name) else { return Ok(true) };
+            let Some(&at) = adt.field_index.0.get(&name) else { return Ok(true) };
             // One visibility per field (head_record.rs refuses a row whose counts differ).
             let Some(&vis) = adt.field_vis.get(at) else {
                 return gap("its head row holds no visibility for it");
@@ -1333,7 +1446,8 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
     /// type, blaze-typeck asm.rs), from the same made repr (`ReprAttrs::simd`).
     /// A fn item's (the callee of a borrowed call, blaze-typeck rules/promote.rs): read from
     /// its made head's text ([`super::fn_attrs::fn_type_attrs`], `#[rustc_promotable]`,
-    /// `#[rustc_intrinsic]`, `#[target_feature]`); a ctor fn carries none. A fn's key is never
+    /// `#[rustc_intrinsic]`, `#[target_feature]`). Enum constructors use their variant's own
+    /// attributes, independent of the enum declaration. A fn's key is never
     /// asked for as an ADT (rung x0-drop-11-zst-temporary: "a fn (asked for as an ADT)").
     fn attrs_once(&self, item: ItemKey) -> Fetch<TypeAttrs> {
         if let Some(a) = self.store.adts.get(&item) {
@@ -1448,8 +1562,17 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             }
             return Ok(attrs);
         }
-        if self.store.ctors.contains_key(&item) {
-            return Ok(TypeAttrs(0));
+        if let Some(&(_, marked, _)) = self.store.variant_non_exhaustive.get(&item) {
+            return Ok(TypeAttrs(if marked { TypeAttrs::NON_EXHAUSTIVE } else { 0 }));
+        }
+        if let Some(ctor) = self.store.ctors.get(&item) {
+            // A tuple signature can arrive before its owner. Only a struct ctor
+            // is known to have no variant attributes from its signature alone.
+            return match self.store.adts.get(&ctor.adt).map(|row| row.kind) {
+                Some(tc::AdtKind::Struct | tc::AdtKind::Union) => Ok(TypeAttrs(0)),
+                Some(tc::AdtKind::Enum) => self.want(item),
+                None => self.want(ctor.adt),
+            };
         }
         if let Some(why) = self.store.fn_gaps.get(&item) {
             return self.gap(Gap::FnHead(item, format!("{why:?}").into_boxed_str()));

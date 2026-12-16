@@ -4,8 +4,9 @@
 //! ([`HOSTED_START`]), and the readers of literal and attribute text both use ([`int_value`],
 //! [`string_bytes`], [`repr_parts`], [`unquote`], [`detail_name`]).
 
-use std::alloc::Global;
-use std::vec::Vec;
+extern crate alloc;
+
+use self::alloc::{alloc::Global, string::String, vec::Vec};
 
 use blaze_build::layout::{IntRepr, ReprAttrs};
 use blaze_own::Alloc;
@@ -56,20 +57,27 @@ pub fn int_value(text: &str) -> Option<u128> {
         return parser::unescape::unescape_char(inner).ok().map(|c| u128::from(u32::from(c)));
     }
     const SUFFIXES: [&str; 12] = ["i128", "isize", "i16", "i32", "i64", "i8", "u128", "usize", "u16", "u32", "u64", "u8"];
+    for s in SUFFIXES {
+        if let Some(d) = text.strip_suffix(s) {
+            if !d.is_empty() {
+                return unsigned_digits(d);
+            }
+        }
+    }
+    unsigned_digits(text)
+}
+
+/// The radix and digits only. Unlike an expression literal, a repr number
+/// cannot have a sign, a type suffix or character literal syntax.
+fn unsigned_digits(text: &str) -> Option<u128> {
     let (radix, digits) = match text.get(..2) {
         Some("0x") => (16, &text[2..]),
         Some("0o") => (8, &text[2..]),
         Some("0b") => (2, &text[2..]),
         _ => (10, text),
     };
-    let mut digits = digits;
-    for s in SUFFIXES {
-        if let Some(d) = digits.strip_suffix(s) {
-            if !d.is_empty() {
-                digits = d;
-                break;
-            }
-        }
+    if radix == 10 && !digits.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return None;
     }
     let mut value: u128 = 0;
     let mut any = false;
@@ -164,16 +172,54 @@ pub(crate) fn string_bytes<'a>(text: &str, alloc: Alloc<'a>) -> Option<Vec<u8, A
     ok.then_some(out)
 }
 
-/// `#[repr(..)]`'s arguments (`args`, the parenthesized list) into `out`: `Rust`, `C`,
-/// `transparent`, `simd`, `soa`, `wire(vN)`, an integer type, `packed`, `packed(n)`, `align(n)`,
-/// comma separated. `Err` names the construct refused.
-pub(crate) fn repr_parts(args: &str, out: &mut ReprAttrs) -> Result<(), &'static str> {
-    let args = args.trim();
-    let inner = args.strip_prefix('(').and_then(|a| a.strip_suffix(')')).unwrap_or(args);
+/// Validate each exponent before reducing hints so a smaller packing limit
+/// cannot hide an oversized value.
+fn check_alignment_log2(n: u8) -> Result<u8, &'static str> {
+    if n > 29 {
+        return Err("a `repr` alignment exceeding 2^29 bytes");
+    }
+    Ok(n)
+}
+
+/// Both head record encodings store log2 byte counts. Apply the same semantic
+/// limits here as on source, even when ZIR can represent a larger u32 hint.
+pub(crate) fn check_repr(repr: ReprAttrs) -> Result<ReprAttrs, &'static str> {
+    if repr.align.is_some() && repr.packed.is_some() {
+        return Err("`repr(packed)` and `repr(align)` cannot be combined");
+    }
+    if let Some(n) = repr.align.or(repr.packed) {
+        check_alignment_log2(n)?;
+    }
+    if repr.wire_version == Some(0) {
+        return Err("a zero `repr(wire)` version");
+    }
+    Ok(repr)
+}
+
+/// Integer representations and wire versions must agree across attributes.
+fn repr_hint<T: Eq>(slot: &mut Option<T>, value: T) -> Result<(), &'static str> {
+    if let Some(previous) = slot.as_ref() {
+        if *previous != value {
+            return Err("conflicting `repr` arguments");
+        }
+    }
+    *slot = Some(value);
+    Ok(())
+}
+
+/// Parse the original tokens before committing any layout facts. Treat
+/// `blaze-zir`'s `repr_flags::WIRE` and `blaze-expand`'s `#[repr(wire)]` as
+/// `wire(v1)` (`wire_version: Some(1)`). ZIR reports `wire(vN)` as OTHER, so
+/// read the version here and reject conflicts such as `wire, wire(v2)`.
+pub(crate) fn repr_parts(args: &str, result: &mut ReprAttrs) -> Result<(), &'static str> {
+    let mut out = *result;
+    let inner = args.trim().strip_prefix('(').and_then(|a| a.strip_suffix(')')).ok_or("this `repr`")?.trim();
+    let inner = inner.strip_suffix(',').unwrap_or(inner);
     let pow2 = |n: &str| -> Result<u8, &'static str> {
-        let n = int_value(n.trim()).filter(|n| n.is_power_of_two() && *n <= 1 << 29);
-        n.and_then(|n| u8::try_from(n.trailing_zeros()).ok())
-            .ok_or("a `repr` alignment that is no power of two")
+        let n = unsigned_digits(n.trim()).filter(|n| n.is_power_of_two())
+            .ok_or("a `repr` alignment that is no power of two")?;
+        let log2 = u8::try_from(n.trailing_zeros()).map_err(|_| "a `repr` alignment exponent overflow")?;
+        check_alignment_log2(log2)
     };
     let parse_wire_version = |raw: &str| -> Result<u16, &'static str> {
         let trimmed = raw.trim();
@@ -183,16 +229,9 @@ pub(crate) fn repr_parts(args: &str, out: &mut ReprAttrs) -> Result<(), &'static
         if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
             return Err("a `repr(wire(..))` version that is not `vN` (1..=65535)");
         }
-        let v = digits
-            .parse::<u16>()
-            .ok()
-            .filter(|&v| v != 0)
-            .ok_or("a `repr(wire(..))` version that is not `vN` (1..=65535)")?;
-        Ok(v)
+        digits.parse::<u16>().map_err(|_| "a `repr(wire(..))` version exceeding 65535")
     };
-    for part in inner.split(',').map(|part| part.trim()).filter(|p| !p.is_empty()) {
-        let int = |i| Some(IntRepr::Signed(i));
-        let uint = |u| Some(IntRepr::Unsigned(u));
+    for part in inner.split(',').map(str::trim) {
         match part {
             // The default representation written out (the Reference, "Type layout", "The `Rust`
             // representation"): it sets nothing. core writes it beside a modifier:
@@ -202,36 +241,36 @@ pub(crate) fn repr_parts(args: &str, out: &mut ReprAttrs) -> Result<(), &'static
             "C" => out.c = true,
             "transparent" => out.transparent = true,
             "packed" => out.packed = Some(0),
+            "wire" => repr_hint(&mut out.wire_version, 1)?,
             "simd" => out.simd = true,
             "soa" => out.soa = true,
-            "i8" => out.int = int(tc::IntTy::I8),
-            "i16" => out.int = int(tc::IntTy::I16),
-            "i32" => out.int = int(tc::IntTy::I32),
-            "i64" => out.int = int(tc::IntTy::I64),
-            "i128" => out.int = int(tc::IntTy::I128),
-            "isize" => out.int = int(tc::IntTy::Isize),
-            "u8" => out.int = uint(tc::UintTy::U8),
-            "u16" => out.int = uint(tc::UintTy::U16),
-            "u32" => out.int = uint(tc::UintTy::U32),
-            "u64" => out.int = uint(tc::UintTy::U64),
-            "u128" => out.int = uint(tc::UintTy::U128),
-            "usize" => out.int = uint(tc::UintTy::Usize),
+            "i8" => repr_hint(&mut out.int, IntRepr::Signed(tc::IntTy::I8))?,
+            "i16" => repr_hint(&mut out.int, IntRepr::Signed(tc::IntTy::I16))?,
+            "i32" => repr_hint(&mut out.int, IntRepr::Signed(tc::IntTy::I32))?,
+            "i64" => repr_hint(&mut out.int, IntRepr::Signed(tc::IntTy::I64))?,
+            "i128" => repr_hint(&mut out.int, IntRepr::Signed(tc::IntTy::I128))?,
+            "isize" => repr_hint(&mut out.int, IntRepr::Signed(tc::IntTy::Isize))?,
+            "u8" => repr_hint(&mut out.int, IntRepr::Unsigned(tc::UintTy::U8))?,
+            "u16" => repr_hint(&mut out.int, IntRepr::Unsigned(tc::UintTy::U16))?,
+            "u32" => repr_hint(&mut out.int, IntRepr::Unsigned(tc::UintTy::U32))?,
+            "u64" => repr_hint(&mut out.int, IntRepr::Unsigned(tc::UintTy::U64))?,
+            "u128" => repr_hint(&mut out.int, IntRepr::Unsigned(tc::UintTy::U128))?,
+            "usize" => repr_hint(&mut out.int, IntRepr::Unsigned(tc::UintTy::Usize))?,
             p => match p.split_once('(').map(|(k, v)| (k.trim(), v.trim().strip_suffix(')'))) {
-                Some(("packed", Some(n))) => out.packed = Some(pow2(n)?),
-                Some(("align", Some(n))) => out.align = Some(pow2(n)?),
-                Some(("wire", Some(v))) => {
-                    let version = parse_wire_version(v)?;
-                    if let Some(prev) = out.wire_version
-                        && prev != version
-                    {
-                        return Err("conflicting `repr(wire(..))` versions");
-                    }
-                    out.wire_version = Some(version);
+                Some(("packed", Some(n))) => {
+                    let log2 = pow2(n)?;
+                    out.packed = Some(out.packed.map_or(log2, |prev| prev.min(log2)));
                 }
-                _ => return Err("this `repr`"),
+                Some(("align", Some(n))) => {
+                    let log2 = pow2(n)?;
+                    out.align = Some(out.align.map_or(log2, |prev| prev.max(log2)));
+                }
+                Some(("wire", Some(v))) => repr_hint(&mut out.wire_version, parse_wire_version(v)?)?,
+                Some(_) | None => return Err("this `repr`"),
             },
         }
     }
+    *result = check_repr(out)?;
     Ok(())
 }
 
@@ -266,7 +305,7 @@ pub enum FnKind {
 /// pattern, sorted (ids ascend as they are pushed).
 #[derive(Default)]
 pub struct LitTexts {
-    pub text: std::string::String,
+    pub text: String,
     pub exprs: Vec<tc::ExprId, Global>,
     pub expr_ranges: Vec<tc::Range, Global>,
     pub pats: Vec<tc::PatId, Global>,
@@ -400,6 +439,94 @@ mod tests {
     }
 
     #[test]
+    fn repr_alignment_uses_the_strongest_bound_in_either_order() {
+        use super::{ReprAttrs, repr_parts};
+
+        for (args, expected) in [
+            ("(align(536_870_912),)", 29),
+            ("(align(8), align(16))", 4),
+            ("(align(16), align(8))", 4),
+            ("(align(0b1_000), align(0o20))", 4),
+            ("(align(0x_10))", 4),
+            ("(align(0b_1000))", 3),
+            ("(align(0o_20))", 4),
+        ] {
+            let mut repr = ReprAttrs::RUST;
+            repr_parts(args, &mut repr).unwrap();
+            assert_eq!(repr.align, Some(expected));
+        }
+        for (args, expected) in [
+            ("(packed(0x2000_0000))", 29),
+            ("(packed(4), packed(2))", 1),
+            ("(packed(2), packed(4))", 1),
+            ("(packed(2), packed)", 0),
+            ("(packed, packed(2))", 0),
+        ] {
+            let mut repr = ReprAttrs::RUST;
+            repr_parts(args, &mut repr).unwrap();
+            assert_eq!(repr.packed, Some(expected));
+        }
+    }
+
+    #[test]
+    fn repr_alignment_limits_and_conflicts_are_checked_before_commit() {
+        use super::{ReprAttrs, repr_parts};
+
+        for (first, bad) in [
+            ("(align(8))", "(C, packed)"),
+            ("(packed(2))", "(C, align(8))"),
+            ("(align(8))", "(C, align(3))"),
+            ("(packed(2))", "(C, packed(1073741824))"),
+        ] {
+            let mut repr = ReprAttrs::RUST;
+            repr_parts(first, &mut repr).unwrap();
+            let original = repr;
+            assert!(repr_parts(bad, &mut repr).is_err());
+            assert_eq!(repr, original);
+        }
+        for bad in [
+            "(align(1073741824))", "(packed(1073741824))", "(align(2147483648))",
+            "(packed(4294967296))", "(align(4294967296))", "(align(0))", "(packed(0))",
+            "(align(3))", "(packed(3))", "(align(-8))", "(packed(8u32))", "(align(' '))",
+            "(align(_8))", "(packed(__2))",
+            "(align(8), packed(2))", "(packed, align(8))", "(packed, packed(1073741824))",
+            "(align(8), align(0))", "(i32, u32)", "(wire, wire(v2))", "(C,,packed)",
+        ] {
+            let mut fresh = ReprAttrs::RUST;
+            assert!(repr_parts(bad, &mut fresh).is_err(), "accepted {bad}");
+            assert_eq!(fresh, ReprAttrs::RUST);
+        }
+    }
+
+    #[test]
+    fn repr_resolves_zir_hints_using_original_tokens() {
+        use super::{ReprAttrs, repr_parts};
+        use blaze_own::DropWith;
+        use blaze_zir::{ZirFile, repr_flags};
+
+        let alloc = blaze_own::testing::heap().alloc();
+        with alloc = alloc {
+            let file = ZirFile::parse("
+                #[repr(wire)] struct A;
+                #[repr(wire(v1))] struct B;
+                #[repr(align(1073741824))] struct C;
+            ").unwrap();
+            assert_eq!(file.item_metadata(0).repr.flags, repr_flags::WIRE);
+            assert_eq!(file.item_metadata(1).repr.flags, repr_flags::OTHER);
+            // ZIR records syntax even when the value exceeds the layout limit.
+            assert_eq!(file.item_metadata(2).repr.align, 1u32 << 30);
+            file.drop_with(alloc);
+        }
+        for args in ["(wire)", "(wire(v1))", "(wire, wire(v1))"] {
+            let mut repr = ReprAttrs::RUST;
+            repr_parts(args, &mut repr).unwrap();
+            assert_eq!(repr.wire_version, Some(1));
+            assert!(repr_parts("(wire(v2))", &mut repr).is_err());
+            assert_eq!(repr.wire_version, Some(1));
+        }
+    }
+
+    #[test]
     fn repr_soa_and_wire_versions_parse_and_reject_bad_versions() {
         use super::{ReprAttrs, repr_parts};
 
@@ -407,9 +534,9 @@ mod tests {
         assert_eq!(repr_parts("(soa)", &mut soa), Ok(()));
         assert_eq!(soa, ReprAttrs { soa: true, ..ReprAttrs::default() });
 
-        let mut wire_v1 = ReprAttrs::default();
-        assert_eq!(repr_parts("(wire(v1))", &mut wire_v1), Ok(()));
-        assert_eq!(wire_v1, ReprAttrs { wire_version: Some(1), ..ReprAttrs::default() });
+        let mut wire_max = ReprAttrs::default();
+        assert_eq!(repr_parts("(wire(v65535))", &mut wire_max), Ok(()));
+        assert_eq!(wire_max, ReprAttrs { wire_version: Some(u16::MAX), ..ReprAttrs::default() });
 
         let mut wire_spaced = ReprAttrs::default();
         assert_eq!(repr_parts("(wire ( v42 ), align ( 16 ))", &mut wire_spaced), Ok(()));

@@ -243,7 +243,8 @@ const MAGIC: [u8; 4] = *b"BZHD";
 /// 61: each ADT variant carries its explicit `#[cold]` marker after the constructor kind.
 /// 62: `AdtRow` carries the declaration's `#[non_exhaustive]` flag after `soa`.
 /// 63: function qualifiers encode the declaration mode in bits 14–15.
-pub const VERSION: u32 = 63;
+/// 64: each variant carries its own `#[non_exhaustive]` flag after the cold marker.
+pub const VERSION: u32 = 64;
 /// The digest domains: the record's out digest, a fn text's check, the regions digest.
 const DIGEST_DOMAIN: &str = "blaze.head-record.v1";
 const TEXT_DOMAIN: &str = "blaze.head-record.text.v1";
@@ -1472,6 +1473,7 @@ fn encode_into_scratch<'b>(
             K_FN
         }
         HeadRef::Adt { key, row, defaults, const_params, field_defaults, preds, life, fieldless, regions: _ } => {
+            row.validate_variant_keys(checker_of(key), alloc).map_err(|what| E::Shape { what })?;
             o.lib(key);
             o.byte(match row.kind {
                 tc::AdtKind::Struct => 0,
@@ -1480,7 +1482,7 @@ fn encode_into_scratch<'b>(
             });
             o.u32(row.generics);
             o.count(row.variants.len(), "an ADT's variants")?;
-            for v in &row.variants {
+            for (v, &marked) in row.variants.iter().zip(row.variant_non_exhaustive.iter()) {
                 o.key(v.key);
                 o.name(v.name);
                 o.byte(match v.ctor {
@@ -1489,6 +1491,7 @@ fn encode_into_scratch<'b>(
                     tc::CtorKind::Unit => 2,
                 });
                 o.flag(v.is_cold);
+                o.flag(marked);
                 o.u32(v.fields.start);
                 o.u32(v.fields.len);
             }
@@ -1501,7 +1504,7 @@ fn encode_into_scratch<'b>(
             for &vis in &row.field_vis {
                 o.byte(vis.byte());
             }
-            o.repr(row.repr);
+            o.repr(crate::front_words::check_repr(row.repr).map_err(|what| E::Shape { what })?);
             o.opt(row.valid.start, |o, s| {
                 o.body.extend_from_slice(&s.to_le_bytes());
                 Ok(())
@@ -3940,7 +3943,7 @@ impl<'r> In<'r, '_, '_, '_> {
             byte => return self.fail_byte("an ADT's kind", byte),
         };
         let generics = self.u32("an ADT's generics")?;
-        // Both lists' types are the row's (inferred from it below), never named here.
+        let mut variant_non_exhaustive = Vec::new_in(self.alloc);
         let variants = self.own("an ADT's variants", |r| {
             let key = r.key("a variant's key")?;
             let name = r.name("a variant's name")?;
@@ -3951,6 +3954,11 @@ impl<'r> In<'r, '_, '_, '_> {
                 byte => return r.fail_byte("a variant's constructor kind", byte),
             };
             let is_cold = r.flag("a variant's cold marker")?;
+            let marked = r.flag("a variant's non-exhaustive marker")?;
+            if marked && kind != tc::AdtKind::Enum {
+                return r.fail(E::Shape { what: "a non-enum has a non-exhaustive variant" });
+            }
+            variant_non_exhaustive.push(marked);
             let start = r.u32("a variant's first field")?;
             let len = r.u32("a variant's field count")?;
             Some(tc::Variant { key, name, ctor, is_cold, fields: List { start, len } })
@@ -4021,15 +4029,11 @@ impl<'r> In<'r, '_, '_, '_> {
         })?;
         let fieldless = self.opt("a fieldless enum's variant count", |r| r.u32("a fieldless enum's variant count"))?;
         let field_regions = super::borrows::FieldRegions::new(field_region_at, field_region_list, self.alloc);
-        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, reflect, soa, non_exhaustive, linear, marks, always_sized, lifetimes, field_regions };
+        let field_index = AdtRow::index_fields(&fields, self.alloc);
+        let row = AdtRow { kind, generics, variants, variant_non_exhaustive, fields, field_index, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, reflect, soa, non_exhaustive, linear, marks, always_sized, lifetimes, field_regions };
+        self.accept(row.validate_variant_keys(checker_of(key), self.scratch_alloc).map_err(|what| E::Shape { what }))?;
         if row.field_vis.len() != row.fields.len() {
             return self.fail(E::Shape { what: "an ADT's field visibilities are not one per field" });
-        }
-        for v in &row.variants {
-            let end = v.fields.start.checked_add(v.fields.len);
-            if end.and_then(|e| usize::try_from(e).ok()).is_none_or(|e| e > row.fields.len()) {
-                return self.fail(E::Shape { what: "a variant's fields run past the ADT's" });
-            }
         }
         if !field_defaults.is_empty() && field_defaults.len() != row.fields.len() {
             return self.fail(E::Shape { what: "an ADT's field defaults are not one per field" });
@@ -4055,7 +4059,7 @@ impl<'r> In<'r, '_, '_, '_> {
             let hi = r.u8("an ADT's `wire` version hi")?;
             Some(u16::from_le_bytes([lo, hi]))
         })?;
-        Some(ReprAttrs {
+        let repr = ReprAttrs {
             c: bits & 1 != 0,
             int,
             transparent: bits & 2 != 0,
@@ -4065,7 +4069,8 @@ impl<'r> In<'r, '_, '_, '_> {
             hide_niche: bits & 8 != 0,
             soa: bits & 16 != 0,
             wire_version,
-        })
+        };
+        self.accept(crate::front_words::check_repr(repr).map_err(|what| E::Shape { what }))
     }
 
     fn member(&mut self) -> Option<MemberFacts> {
@@ -4407,6 +4412,7 @@ pub fn same(a: HeadRef<'_, '_>, b: HeadRef<'_, '_>, tys: PTys<'_>) -> Option<&'s
             need!(k1 == k2, "an ADT's key");
             need!(r1.kind == r2.kind && r1.generics == r2.generics, "an ADT's kind or generics");
             need!(r1.variants[..] == r2.variants[..], "an ADT's variants");
+            need!(r1.variant_non_exhaustive[..] == r2.variant_non_exhaustive[..], "an ADT's variant non-exhaustive markers");
             need!(r1.fields[..] == r2.fields[..], "an ADT's fields");
             need!(r1.field_vis[..] == r2.field_vis[..], "an ADT's field visibilities");
             need!(r1.repr == r2.repr && r1.valid == r2.valid, "an ADT's repr");
@@ -5196,7 +5202,8 @@ pub const EXTENDED_HEAD_MAGIC: [u8; 4] = *b"BZHV";
 /// Current version of the `BZHV` extended head envelope.
 /// Version 4 uses byte 25 of each 36-byte variant row for the cold marker.
 /// Version 5 stores the function mode in byte 7 of the fixed-width function facts.
-pub const EXTENDED_HEAD_VERSION: u32 = 5;
+/// Version 6 uses byte 26 of each variant row for its non-exhaustive marker.
+pub const EXTENDED_HEAD_VERSION: u32 = 6;
 
 /// Sentinel stored in [`FnRowFacts::c_variadic`] and [`FnRowFacts::intrinsic`] when absent.
 pub const FN_ROW_NONE: u32 = u32::MAX;
@@ -5641,6 +5648,11 @@ impl<'m> AdtHeadView<'m> {
         self.variants_raw.len() / 36
     }
 
+    pub fn variant_non_exhaustive(&self, index: usize) -> Option<bool> {
+        let at = index.checked_mul(36)?.checked_add(26)?;
+        Some(*self.variants_raw.get(at)? != 0)
+    }
+
     pub fn variant_at(&self, index: usize) -> Option<tc::Variant> {
         let off = index.checked_mul(36)?;
         let row = self.variants_raw.get(off..off + 36)?;
@@ -5758,6 +5770,7 @@ pub struct AdtHeadInput<'a> {
     pub repr: ReprAttrs,
     pub valid: blaze_build::layout::ValidRange,
     pub variants: &'a [tc::Variant],
+    pub variant_non_exhaustive: &'a [bool],
     pub fields: &'a [tc::Field],
     pub discrs: &'a [i128],
     pub tys: PTys<'a>,
@@ -5766,7 +5779,7 @@ pub struct AdtHeadInput<'a> {
 /// Zero-copy verified view over an mmap'd head record (`BZHD` or extended `BZHV` with
 /// [`DefOrigin`], 32-byte [`FnRowFacts`], [`ObjectTraitView`], and [`AdtHeadView`]).
 ///
-/// `Copy`, `Send + Sync`, zero heap allocations on open.
+/// `Copy`, `Send + Sync`. Large ADTs use temporary scratch for key validation.
 #[derive(Clone, Copy, Debug)]
 pub struct HeadView<'m> {
     bytes: &'m [u8],
@@ -5782,15 +5795,14 @@ pub struct HeadView<'m> {
 }
 
 impl<'m> HeadView<'m> {
-    /// Opens an extended zero-copy `BZHV` head record in place with zero heap allocations
+    /// Opens an extended zero-copy `BZHV` head record in place
     /// (Rule 24: legacy `BZHD` fallback deleted; all `HeadView` records use `BZHV`).
     #[inline]
     pub fn open(bytes: &'m [u8]) -> Result<HeadView<'m>, HeadRecordError> {
         HeadView::open_extended(bytes)
     }
 
-    /// Opens and strictly verifies an extended `BZHV` record in place with zero heap
-    /// allocations.
+    /// Opens and strictly verifies an extended `BZHV` record in place.
     pub fn open_extended(bytes: &'m [u8]) -> Result<HeadView<'m>, HeadRecordError> {
         let (hdr, mut rest) = bytes.split_at_checked(28).ok_or_else(|| E::Short { what: "BZHV header", at: 0 })?;
         if &hdr[..4] != EXTENDED_HEAD_MAGIC.as_slice() {
@@ -5846,7 +5858,7 @@ impl<'m> HeadView<'m> {
         };
 
         let adt = if flags & 0x10 != 0 {
-            let (a, tail) = decode_adt_head_view(rest)?;
+            let (a, tail) = decode_adt_head_view(rest, key)?;
             rest = tail;
             Some(a)
         } else {
@@ -5986,7 +5998,7 @@ pub fn encode_extended_head<'a>(input: &ExtendedHeadInput<'_>, alloc: Alloc<'a>)
         }
     }
     if let Some(adt) = input.adt {
-        encode_adt_head_input(&mut out, &adt)?;
+        encode_adt_head_input(&mut out, input.key, &adt)?;
     }
     let bzhd_len = u32::try_from(input.raw_bzhd.len()).map_err(|_| E::TooBig { what: "BZHV raw_bzhd" })?;
     out.extend_from_slice(&bzhd_len.to_le_bytes());
@@ -6060,7 +6072,10 @@ fn decode_object_trait_view<'m>(bytes: &'m [u8]) -> Result<(ObjectTraitView<'m>,
     Ok((ObjectTraitView { shape: ContentId(shape), supers_raw, methods_raw }, tail))
 }
 
-fn encode_adt_head_input(out: &mut RecordBytes<'_>, adt: &AdtHeadInput<'_>) -> Result<(), HeadRecordError> {
+fn encode_adt_head_input(out: &mut RecordBytes<'_>, owner: ItemKey, adt: &AdtHeadInput<'_>) -> Result<(), HeadRecordError> {
+    crate::front_words::check_repr(adt.repr).map_err(|what| E::Shape { what })?;
+    AdtRow::validate_variants(owner, adt.kind, adt.variants, adt.variant_non_exhaustive, adt.fields.len(), *out.allocator())
+        .map_err(|what| E::Shape { what })?;
     out.push(match adt.kind {
         tc::AdtKind::Struct => 0,
         tc::AdtKind::Enum => 1,
@@ -6111,7 +6126,7 @@ fn encode_adt_head_input(out: &mut RecordBytes<'_>, adt: &AdtHeadInput<'_>) -> R
     out.extend_from_slice(&dc.to_le_bytes());
     out.extend_from_slice(&nc.to_le_bytes());
     out.extend_from_slice(&lc.to_le_bytes());
-    for v in adt.variants {
+    for (v, &marked) in adt.variants.iter().zip(adt.variant_non_exhaustive.iter()) {
         out.extend_from_slice(&v.key.0.to_le_bytes());
         out.extend_from_slice(&v.name.0.to_le_bytes());
         let c = match v.ctor {
@@ -6119,7 +6134,7 @@ fn encode_adt_head_input(out: &mut RecordBytes<'_>, adt: &AdtHeadInput<'_>) -> R
             tc::CtorKind::Tuple => 1u8,
             tc::CtorKind::Unit => 2u8,
         };
-        out.extend_from_slice(&[c, u8::from(v.is_cold), 0, 0]);
+        out.extend_from_slice(&[c, u8::from(v.is_cold), u8::from(marked), 0]);
         out.extend_from_slice(&v.fields.start.to_le_bytes());
         out.extend_from_slice(&v.fields.len.to_le_bytes());
     }
@@ -6301,7 +6316,7 @@ fn read_head_ty(row: &[u8; HEAD_TY_BYTES]) -> Option<PNode> {
     (write_head_ty(ty) == *row).then_some(ty)
 }
 
-fn decode_adt_head_view<'m>(bytes: &'m [u8]) -> Result<(AdtHeadView<'m>, &'m [u8]), HeadRecordError> {
+fn decode_adt_head_view<'m>(bytes: &'m [u8], owner: ItemKey) -> Result<(AdtHeadView<'m>, &'m [u8]), HeadRecordError> {
     let (hdr, rest) = bytes.split_at_checked(68).ok_or_else(|| E::Short { what: "AdtHeadView header", at: 0 })?;
     let kind = match hdr[0] {
         0 => tc::AdtKind::Struct,
@@ -6312,6 +6327,11 @@ fn decode_adt_head_view<'m>(bytes: &'m [u8]) -> Result<(AdtHeadView<'m>, &'m [u8
     let repr_bits = hdr[1];
     if repr_bits & !0x3f != 0 {
         return Err(E::Byte { what: "AdtHeadView repr_bits", byte: repr_bits });
+    }
+    for tag in [2, 4, 6] {
+        if hdr[tag] == 0 && hdr[tag + 1] != 0 {
+            return Err(E::Shape { what: "an absent AdtHeadView repr option has a nonzero payload" });
+        }
     }
     let int = match hdr[2] {
         0 => None,
@@ -6347,16 +6367,21 @@ fn decode_adt_head_view<'m>(bytes: &'m [u8]) -> Result<(AdtHeadView<'m>, &'m [u8
         soa: repr_bits & 16 != 0,
         wire_version,
     };
+    let repr = crate::front_words::check_repr(repr).map_err(|what| E::Shape { what })?;
     let mut vs = [0u8; 16];
     vs.copy_from_slice(&hdr[16..32]);
     let mut ve = [0u8; 16];
     ve.copy_from_slice(&hdr[32..48]);
+    if (vflags & 1 == 0 && vs != [0; 16]) || (vflags & 2 == 0 && ve != [0; 16]) {
+        return Err(E::Shape { what: "an absent AdtHeadView valid range bound has a nonzero payload" });
+    }
     let valid = blaze_build::layout::ValidRange {
         start: (vflags & 1 != 0).then_some(u128::from_le_bytes(vs)),
         end: (vflags & 2 != 0).then_some(u128::from_le_bytes(ve)),
     };
     let vc = usize::try_from(u32::from_le_bytes([hdr[48], hdr[49], hdr[50], hdr[51]])).map_err(|_| E::TooBig { what: "AdtHeadView variants" })?;
-    let fc = usize::try_from(u32::from_le_bytes([hdr[52], hdr[53], hdr[54], hdr[55]])).map_err(|_| E::TooBig { what: "AdtHeadView fields" })?;
+    let field_count = u32::from_le_bytes([hdr[52], hdr[53], hdr[54], hdr[55]]);
+    let fc = usize::try_from(field_count).map_err(|_| E::TooBig { what: "AdtHeadView fields" })?;
     let dc = usize::try_from(u32::from_le_bytes([hdr[56], hdr[57], hdr[58], hdr[59]])).map_err(|_| E::TooBig { what: "AdtHeadView discrs" })?;
     let nc = usize::try_from(u32::from_le_bytes([hdr[60], hdr[61], hdr[62], hdr[63]])).map_err(|_| E::TooBig { what: "AdtHeadView ty nodes" })?;
     let lc = usize::try_from(u32::from_le_bytes([hdr[64], hdr[65], hdr[66], hdr[67]])).map_err(|_| E::TooBig { what: "AdtHeadView ty lists" })?;
@@ -6370,14 +6395,49 @@ fn decode_adt_head_view<'m>(bytes: &'m [u8]) -> Result<(AdtHeadView<'m>, &'m [u8
     let (discrs_raw, r3) = r2.split_at_checked(dbytes).ok_or_else(|| E::Short { what: "AdtHeadView discrs", at: 68 + vbytes + fbytes })?;
     let (ty_nodes_raw, r4) = r3.split_at_checked(nbytes).ok_or_else(|| E::Short { what: "AdtHeadView ty nodes", at: 68 + vbytes + fbytes + dbytes })?;
     let (ty_lists_raw, tail) = r4.split_at_checked(lbytes).ok_or_else(|| E::Short { what: "AdtHeadView ty lists", at: 68 + vbytes + fbytes + dbytes + nbytes })?;
-    for i in 0..vc {
-        let row = &variants_raw[i * 36..(i + 1) * 36];
+    for row in variants_raw.chunks_exact(36) {
+        if row[..16] == [0; 16] || row[..16] == owner.0.to_le_bytes() {
+            return Err(E::Shape { what: "an AdtHeadView variant key is zero or equals its owner" });
+        }
+        let start = u32::from_le_bytes([row[28], row[29], row[30], row[31]]);
+        let len = u32::from_le_bytes([row[32], row[33], row[34], row[35]]);
+        if start.checked_add(len).is_none_or(|end| end > field_count) {
+            return Err(E::Shape { what: "a variant's fields run past the ADT's" });
+        }
         if row[25] > 1 {
             return Err(E::Byte { what: "AdtHeadView variant cold marker", byte: row[25] });
         }
-        if row[24] > 2 || row[26] != 0 || row[27] != 0 {
+        if row[26] > 1 || (row[26] != 0 && kind != tc::AdtKind::Enum) {
+            return Err(E::Byte { what: "AdtHeadView variant non-exhaustive marker", byte: row[26] });
+        }
+        if row[24] > 2 || row[27] != 0 {
             return Err(E::Byte { what: "AdtHeadView variant ctor/padding", byte: row[24] });
         }
+        if kind == tc::AdtKind::Union && row[24] == 1 {
+            return Err(E::Shape { what: "a union cannot have a tuple constructor" });
+        }
+    }
+    // Sort full keys in scratch so even a shared prefix costs O(n log n).
+    // The mapped rows stay in declaration order.
+    const INLINE_KEYS: usize = 16;
+    let duplicate = |keys: &mut [[u8; 16]]| {
+        for (key, row) in keys.iter_mut().zip(variants_raw.chunks_exact(36)) {
+            key.copy_from_slice(&row[..16]);
+        }
+        keys.sort_unstable();
+        keys.windows(2).any(|pair| pair[0] == pair[1])
+    };
+    let has_duplicate = if vc <= INLINE_KEYS {
+        duplicate(&mut [[0; 16]; INLINE_KEYS][..vc])
+    } else {
+        blaze_mem::frame::task(blaze_mem::Tag::Parse, |frame| {
+            let mut keys = Vec::with_capacity_in(vc, frame);
+            keys.resize(vc, [0u8; 16]);
+            duplicate(&mut keys)
+        })
+    };
+    if has_duplicate {
+        return Err(E::Shape { what: "duplicate AdtHeadView variant key" });
     }
     Ok((
         AdtHeadView {
@@ -6785,22 +6845,21 @@ mod region_tests {
         assert!(control.is_ok(), "CONTROL: columns in name order were refused: {:?}", control.err().map(|e| std::format!("{e}")));
     }
 
-    /// The previous layout lacks the ADT's `#[non_exhaustive]` flag.
+    /// The previous layout lacks the variant's `#[non_exhaustive]` flag.
     #[test]
-    fn previous_version_61_is_rejected() {
+    fn previous_head_layouts_are_rejected() {
         let t = tys();
         let sig = ctor(&t);
         let filed = every_part(&t, RRegion::Param(0));
         let mut old = record(&t, &sig, Some(&filed));
-        for version in [VERSION - 1, 50, 49, 34] {
+        for version in [VERSION - 1, 62, 61, 50, 49, 34] {
             old[4..8].copy_from_slice(&version.to_le_bytes());
             let err = decode(&old, None, &tys_empty(), a()).err().expect("old version must be rejected");
             assert_eq!(form_of(&err), Some(version));
         }
     }
 
-    #[test]
-    fn extended_adt_preserves_and_validates_variant_cold_markers() {
+    fn unit_variants() -> [tc::Variant; 2] {
         let cold = tc::Variant {
             key: ItemKey(71),
             name: Name::of("Slow"),
@@ -6808,24 +6867,160 @@ mod region_tests {
             is_cold: true,
             fields: List { start: 0, len: 0 },
         };
-        let hot = tc::Variant { key: ItemKey(72), name: Name::of("Fast"), is_cold: false, ..cold };
+        // Distinct keys can share their low bits.
+        let hot = tc::Variant { key: ItemKey(71 + 2048), name: Name::of("Fast"), is_cold: false, ..cold };
+        [cold, hot]
+    }
+
+    #[test]
+    fn adt_records_reject_invalid_variant_keys_and_spans() {
+        let key = LibKey(ContentId([0x33; 32]));
+        let [cold, hot] = unit_variants();
+        let mut variants = Vec::new_in(a());
+        variants.extend_from_slice(&[cold, hot]);
+        let mut variant_non_exhaustive = Vec::new_in(a());
+        variant_non_exhaustive.extend_from_slice(&[false, true]);
+        let mut discrs = Vec::new_in(a());
+        discrs.extend_from_slice(&[0, 1]);
+        let mut row = AdtRow {
+            kind: tc::AdtKind::Enum, generics: 0, marks: CoherenceMarks::default(),
+            always_sized: true, lifetimes: 0,
+            field_regions: super::super::borrows::FieldRegions::new(
+                Covariant::new(CapVec::new(), a()), Covariant::new(CapVec::new(), a()), a(),
+            ),
+            variants, variant_non_exhaustive, fields: Vec::new_in(a()),
+            field_index: AdtRow::index_fields(&[], a()), field_vis: Vec::new_in(a()),
+            repr: ReprAttrs::RUST, valid: blaze_build::layout::ValidRange::default(), discrs,
+            args: false, capability: false, handle: false, sans_io: false, coarse_key: false,
+            pod: false, zeroable: false, immovable: false, reflect: false, soa: false,
+            non_exhaustive: false, linear: super::super::heads::LinearMarks::default(),
+        };
+        let tys = tys_empty();
+        let write = |row: &AdtRow| encode(HeadRef::Adt {
+            key, row, defaults: &[], const_params: &[], field_defaults: &[],
+            preds: None, life: None, fieldless: Some(2), regions: None,
+        }, tys.view(), a());
+        let mut bytes = write(&row).unwrap();
+        assert!(decode(&bytes, None, &tys_empty(), a()).is_ok());
+        let at = bytes.windows(16).position(|k| k == hot.key.0.to_le_bytes()).unwrap();
+        let rejected = |row: &AdtRow| {
+            assert!(matches!(write(row), Err(E::Shape { .. })));
+            let mut out = RecordBytes::new_in(a());
+            let input = AdtHeadInput {
+                kind: row.kind, generics: row.generics, repr: row.repr, valid: row.valid,
+                variants: &row.variants, variant_non_exhaustive: &row.variant_non_exhaustive,
+                fields: &row.fields, discrs: &row.discrs, tys: tys.view(),
+            };
+            assert!(matches!(encode_adt_head_input(&mut out, checker_of(key), &input), Err(E::Shape { .. })));
+            assert!(out.is_empty());
+        };
+        for invalid in [cold.key, checker_of(key), ItemKey(0)] {
+            row.variants[1].key = invalid;
+            rejected(&row);
+            bytes[at..at + 16].copy_from_slice(&invalid.0.to_le_bytes());
+            assert!(matches!(decode(&bytes, None, &tys_empty(), a()), Err(E::Shape { .. })));
+        }
+        row.variants[1] = hot;
+        for (start, len) in [(0, 1), (1, 0), (u32::MAX, 1)] {
+            row.variants[1].fields = List { start, len };
+            rejected(&row);
+        }
+    }
+
+    #[test]
+    fn extended_adt_preserves_and_validates_variant_markers() {
+        let [cold, hot] = unit_variants();
         let mut bytes = RecordBytes::new_in(a());
-        encode_adt_head_input(&mut bytes, &AdtHeadInput {
+        encode_adt_head_input(&mut bytes, S, &AdtHeadInput {
             kind: tc::AdtKind::Enum,
             generics: 0,
             repr: ReprAttrs::RUST,
             valid: blaze_build::layout::ValidRange::default(),
             variants: &[cold, hot],
+            variant_non_exhaustive: &[false, true],
             fields: &[],
             discrs: &[0, 1],
             tys: tys_empty().view(),
         }).unwrap();
-        let (view, rest) = decode_adt_head_view(&bytes).unwrap();
+        let (view, rest) = decode_adt_head_view(&bytes, S).unwrap();
         assert!(rest.is_empty());
         assert_eq!(view.variant_at(0), Some(cold));
         assert_eq!(view.variant_at(1), Some(hot));
-        bytes[68 + 25] = 2;
-        assert!(matches!(decode_adt_head_view(&bytes), Err(HeadRecordError::Byte { byte: 2, .. })));
+        assert_eq!(view.variant_non_exhaustive(0), Some(false));
+        assert_eq!(view.variant_non_exhaustive(1), Some(true));
+        assert_eq!(view.variant_non_exhaustive(2), None);
+        for offset in [3, 5, 7, 16, 31, 32, 47] {
+            bytes[offset] = 1;
+            assert!(matches!(decode_adt_head_view(&bytes, S), Err(E::Shape { .. })));
+            bytes[offset] = 0;
+        }
+        for (start, len) in [(0u32, 1u32), (1, 0), (u32::MAX, 1)] {
+            bytes[68 + 28..68 + 32].copy_from_slice(&start.to_le_bytes());
+            bytes[68 + 32..68 + 36].copy_from_slice(&len.to_le_bytes());
+            assert!(matches!(decode_adt_head_view(&bytes, S), Err(E::Shape { .. })));
+        }
+        bytes[68 + 28..68 + 36].fill(0);
+        for offset in [68 + 25, 68 + 26] {
+            let saved = bytes[offset];
+            bytes[offset] = 2;
+            assert!(matches!(decode_adt_head_view(&bytes, S), Err(HeadRecordError::Byte { byte: 2, .. })));
+            bytes[offset] = saved;
+        }
+        let second = 68 + 36;
+        for invalid in [cold.key, S, ItemKey(0)] {
+            bytes[second..second + 16].copy_from_slice(&invalid.0.to_le_bytes());
+            assert!(matches!(decode_adt_head_view(&bytes, S), Err(E::Shape { .. })));
+        }
+    }
+
+    #[test]
+    fn extended_adt_checks_full_keys_beyond_inline_scratch() {
+        let [cold, _hot] = unit_variants();
+        let mut variants = [cold; 64];
+        for (i, variant) in (0u128..).zip(variants.iter_mut()) {
+            variant.key = ItemKey(cold.key.0 + (i << 112));
+        }
+        let mut bytes = RecordBytes::new_in(a());
+        encode_adt_head_input(&mut bytes, S, &AdtHeadInput {
+            kind: tc::AdtKind::Enum, generics: 0, repr: ReprAttrs::RUST,
+            valid: blaze_build::layout::ValidRange::default(),
+            variants: &variants, variant_non_exhaustive: &[false; 64],
+            fields: &[], discrs: &[], tys: tys_empty().view(),
+        }).unwrap();
+        let (view, _) = decode_adt_head_view(&bytes, S).unwrap();
+        assert_eq!(view.variant_at(63), Some(variants[63]));
+        bytes[0] = 2;
+        bytes[68 + 24] = 1;
+        assert!(matches!(decode_adt_head_view(&bytes, S), Err(E::Shape { .. })));
+        bytes[0] = 1;
+        bytes[68 + 24] = 2;
+        let last = 68 + 63 * 36;
+        bytes[last..last + 16].copy_from_slice(&cold.key.0.to_le_bytes());
+        assert!(matches!(decode_adt_head_view(&bytes, S), Err(E::Shape { .. })));
+    }
+
+    #[test]
+    fn extended_adt_rejects_out_of_range_repr_facts() {
+        let mut bytes = RecordBytes::new_in(a());
+        encode_adt_head_input(&mut bytes, S, &AdtHeadInput {
+            kind: tc::AdtKind::Struct,
+            generics: 0,
+            repr: ReprAttrs { align: Some(29), wire_version: Some(1), ..ReprAttrs::RUST },
+            valid: blaze_build::layout::ValidRange::default(),
+            variants: &[],
+            variant_non_exhaustive: &[],
+            fields: &[],
+            discrs: &[],
+            tys: tys_empty().view(),
+        }).unwrap();
+        let (view, _) = decode_adt_head_view(&bytes, S).unwrap();
+        assert_eq!(view.repr.align, Some(29));
+        assert_eq!(view.repr.wire_version, Some(1));
+        bytes[7] = 30;
+        assert!(matches!(decode_adt_head_view(&bytes, S), Err(E::Shape { .. })));
+        bytes[7] = 29;
+        bytes[14] = 0;
+        assert!(matches!(decode_adt_head_view(&bytes, S), Err(E::Shape { .. })));
     }
 
     /// Extended `BZHV` head records expose `FnHead::{effects, linear_type_params, consumes_params,

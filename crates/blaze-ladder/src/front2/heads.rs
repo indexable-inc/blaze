@@ -1336,6 +1336,65 @@ fn is_always_sized_tail(v: &ZirBodyView<'_>, detail: ItemDetail) -> Result<bool,
     })
 }
 
+impl AdtRow {
+    pub(super) fn validate_variant_keys(&self, owner: ItemKey, alloc: Alloc<'_>) -> Result<(), &'static str> {
+        Self::validate_variants(owner, self.kind, &self.variants, &self.variant_non_exhaustive, self.fields.len(), alloc)
+    }
+
+    pub(super) fn validate_variants(
+        owner: ItemKey,
+        kind: tc::AdtKind,
+        variants: &[tc::Variant],
+        markers: &[bool],
+        field_count: usize,
+        alloc: Alloc<'_>,
+    ) -> Result<(), &'static str> {
+        if variants.len() != markers.len() {
+            return Err("an ADT needs one non-exhaustive marker per variant");
+        }
+        let field_count = u32::try_from(field_count).map_err(|_| "too many fields in an ADT")?;
+        let mut seen = guard(blaze_hash::cap::Set::new(), alloc);
+        for (variant, &marked) in variants.iter().zip(markers) {
+            if variant.key == ItemKey(0) {
+                return Err("a variant has a zero key");
+            }
+            if variant.key == owner {
+                return Err("a variant has its owner's key");
+            }
+            if marked && kind != tc::AdtKind::Enum {
+                return Err("a non-enum has a non-exhaustive variant");
+            }
+            if variant.fields.start.checked_add(variant.fields.len).is_none_or(|end| end > field_count) {
+                return Err("a variant's fields run past the ADT's");
+            }
+            if kind == tc::AdtKind::Union && variant.ctor == tc::CtorKind::Tuple {
+                return Err("a union cannot have a tuple constructor");
+            }
+            if variants.len() > 1 {
+                with alloc = alloc {
+                    if !seen.0.insert(variant.key) {
+                        return Err("duplicate variant key in an ADT");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Derived only from declaration order, never serialized or iterated for a digest.
+    pub(super) fn index_fields(fields: &[tc::Field], alloc: Alloc<'static>) -> Guarded<'static, Map<Name, usize>> {
+        let mut index = guard(Map::new(), alloc);
+        with alloc = alloc {
+            index.0.reserve(fields.len());
+            for (at, field) in fields.iter().enumerate() {
+                // Names may recur across variants. Preserve the first match.
+                index.0.entry(field.name).or_insert(at);
+            }
+        }
+        index
+    }
+}
+
 /// A struct, enum or union: the checker's `Adt` parts.
 pub struct AdtRow {
     pub kind: tc::AdtKind,
@@ -1349,7 +1408,10 @@ pub struct AdtRow {
     /// One region row per field in variant order, shared with the borrow checker.
     pub field_regions: super::borrows::AdtFieldRegions,
     pub variants: blaze_own::Vec<tc::Variant, Alloc<'static>>,
+    /// Parallel to variants, including unit and braced variants without a ctor signature.
+    pub variant_non_exhaustive: blaze_own::Vec<bool, Alloc<'static>>,
     pub fields: blaze_own::Vec<tc::Field, Alloc<'static>>,
+    pub(super) field_index: Guarded<'static, Map<Name, usize>>,
     /// Per-field visibility (`MemberVis`), parallel to `fields` (enums: `MemberVis::Public`),
     /// read by `World::member_visible` during field-access autoderef so private fields of a
     /// wrapper type (e.g. `ManuallyDrop::value`) do not shadow the deref target's fields.
@@ -2042,6 +2104,59 @@ pub struct CtorSig {
     pub generics: u32,
     pub inputs: blaze_own::Vec<PTy, Alloc<'static>>,
     pub output: PTy,
+}
+
+/// Keep signatures and per-owner cardinality together, even when the ADT
+/// arrives after its constructors. Only Store publishes checked signatures.
+pub struct Ctors {
+    signatures: Rows<ItemKey, CtorSig>,
+    counts: Rows<ItemKey, core::cell::Cell<usize>>,
+    // Locate the const parameters and fields without scanning the enum for every import.
+    tuples: Rows<ItemKey, (LibKey, usize)>,
+}
+
+impl Ctors {
+    fn clear(&mut self) {
+        self.signatures.clear();
+        self.counts.clear();
+        self.tuples.clear();
+    }
+
+    fn publish(&self, key: ItemKey, sig: CtorSig) {
+        let owner = sig.adt;
+        if self.signatures.insert(key, sig).is_none() {
+            let count = self.counts.insert_absent(owner, core::cell::Cell::new(0)).expect("filed constructor count");
+            count.set(count.get() + 1);
+        }
+    }
+
+    fn count_for(&self, owner: ItemKey) -> usize {
+        self.counts.get(&owner).map_or(0, |count| count.get())
+    }
+
+    pub fn get(&self, key: &ItemKey) -> Option<&CtorSig> {
+        self.signatures.get(key)
+    }
+
+    pub fn contains_key(&self, key: &ItemKey) -> bool {
+        self.signatures.contains_key(key)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &ItemKey> + '_ {
+        self.signatures.keys()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&ItemKey, &CtorSig)> + '_ {
+        self.signatures.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.signatures.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.signatures.is_empty()
+    }
 }
 
 impl CtorSig {
@@ -3489,6 +3604,9 @@ pub struct Store<'n> {
     /// owning item (`Want`) so its synthetic `FnHead` can be reconstructed on demand.
     pub(super) where_const_owners: Rows<ItemKey, Want>,
     pub adts: Rows<ItemKey, AdtRow>,
+    /// Every variant key maps to its owner, marker and shape, including unmarked
+    /// variants and the synthetic variant of a struct or union.
+    pub(super) variant_non_exhaustive: Rows<ItemKey, (ItemKey, bool, tc::CtorKind)>,
     /// Each ADT's Blaze-edition automatic structural-trait eligibility and `no_auto` suppression
     /// bits, kept in a side table so `AdtRow` and `head_record::VERSION` stay untouched.
     pub(crate) auto_copy_pub: Rows<ItemKey, AutoPubFlags>,
@@ -3572,7 +3690,7 @@ pub struct Store<'n> {
     const_waits: Rows<ItemKey, ConstWait>,
     /// Each tuple struct's and tuple variant's constructor fn, by the variant's key: made with
     /// its ADT's head.
-    pub ctors: Rows<ItemKey, CtorSig>,
+    pub ctors: Ctors,
     /// Each static whose head is made (its type is its [`FnHead`] of no inputs, as a const's),
     /// with its mutability (`static mut`): the checker's `Def::Static`.
     pub statics: Rows<ItemKey, tc::Mutbl>,
@@ -3782,7 +3900,7 @@ struct FrameLowering<'n> {
     low: ZirBody<'static, 'n>,
     // A marked head can participate in recursive variance constraints before
     // it is eligible for publication. Keep it on its resumable frame.
-    pending_adt: Option<Box<AdtRow>>,
+    pending_adt: Option<(Box<AdtRow>, PTy)>,
 }
 
 fn cycle(stack: &[HeadFrame<'_>]) -> Vec<LibKey, Global> {
@@ -3902,13 +4020,17 @@ fn const_at(consts: &[(u32, PTy)], cursor: &mut usize, i: u32) -> Option<PTy> {
     None
 }
 
+fn param_node(consts: &[(u32, PTy)], cursor: &mut usize, i: u32) -> PNode {
+    if const_at(consts, cursor, i).is_some() { PNode::ConstParam(i) } else { PNode::Param(i) }
+}
+
 /// `Param(from)..Param(to)` as one list, a const parameter's as `ConstParam`.
 fn params(tys: &mut PortableTys<'_>, from: u32, to: u32, consts: &[(u32, PTy)]) -> Result<List, Why> {
     with alloc = tys.alloc() {
         let mut l = guard(CapVec::with_capacity((to - from) as usize), alloc);
         let mut cursor = 0;
         for i in from..to {
-            let n = if const_at(consts, &mut cursor, i).is_some() { PNode::ConstParam(i) } else { PNode::Param(i) };
+            let n = param_node(consts, &mut cursor, i);
             l.0.push(intern(tys, n)?);
         }
         intern_list(tys, &l.0)
@@ -4321,6 +4443,7 @@ impl<'n> Store<'n> {
             where_const_pending: core::cell::RefCell::new(blaze_own::Vec::new_in(alloc)),
             where_const_owners: Rows::new_in(alloc),
             adts: Rows::new_in(alloc),
+            variant_non_exhaustive: Rows::new_in(alloc),
             auto_copy_pub: Rows::new_in(alloc),
             hot_state: Rows::new_in(alloc),
             adt_declarations: Rows::new_in(alloc),
@@ -4346,7 +4469,7 @@ impl<'n> Store<'n> {
             gat_const_params: Rows::new_in(alloc),
             member_frames: Rows::new_in(alloc),
             const_waits: Rows::new_in(alloc),
-            ctors: Rows::new_in(alloc),
+            ctors: Ctors { signatures: Rows::new_in(alloc), counts: Rows::new_in(alloc), tuples: Rows::new_in(alloc) },
             statics: Rows::new_in(alloc),
             opaques: Rows::new_in(alloc),
             rpitit_traits: Rows::new_in(alloc),
@@ -4405,7 +4528,7 @@ impl<'n> Store<'n> {
             freeze_consts,
             method_views,
             tys, work, maps, where_const_answers, where_const_pending, where_const_owners,
-            adts, auto_copy_pub, hot_state, adt_declarations, field_defaults,
+            adts, variant_non_exhaustive, auto_copy_pub, hot_state, adt_declarations, field_defaults,
             impls, provisional_impls, provisional_used, active_consts, fns, parametric,
             regions, region_gaps, container_regions, container_scopes, trait_inherits, preds,
             sized: sized_slot, from_trait, alloc_shims, pointers: pointers_slot,
@@ -4437,6 +4560,7 @@ impl<'n> Store<'n> {
         where_const_pending.get_mut().clear();
         where_const_owners.clear();
         adts.clear();
+        variant_non_exhaustive.clear();
         auto_copy_pub.clear();
         hot_state.clear();
         adt_declarations.clear();
@@ -5634,8 +5758,8 @@ impl<'n> Store<'n> {
                 if !self.maps.generics.contains_key(&key) {
                     return Ok(Step::Need(key));
                 }
-                let (row, asserted) = match frame.pending_adt.take() {
-                    Some(row) => (*row, true),
+                let (row, asserted, self_ty) = match frame.pending_adt.take() {
+                    Some((row, self_ty)) => (*row, true, self_ty),
                     None => match self.adt(names, keys, key, module, &v, detail) {
                         Ok(result) => result,
                         Err(Why::Need(k)) => return Ok(Step::Need(k)),
@@ -5647,11 +5771,22 @@ impl<'n> Store<'n> {
                         self.check_covariance(names, keys, key, &v, &row, parents)
                     };
                     if let Some(need) = checked.map_err(|why| HeadError::item(key, why))? {
-                        frame.pending_adt = Some(Box::new(row));
+                        frame.pending_adt = Some((Box::new(row), self_ty));
                         return Ok(Step::First(Want::Adt(need)));
                     }
                 }
-                self.adts.insert(ck, row);
+                let consts = self.maps.const_params.get(&key).ok_or_else(|| HeadError::item(key, Why::Need(key)))?;
+                self.validate_adt_publication(ck, &row, consts)
+                    .map_err(|what| HeadError::item(key, Why::Program(what.into(), Range::new(0, 0))))?;
+                for variant in row.variants.iter() {
+                    if variant.ctor == tc::CtorKind::Tuple {
+                        let fields = &row.fields[variant.fields.range()];
+                        let mut inputs = blaze_own::Vec::with_capacity_in(fields.len(), self.tys.alloc());
+                        inputs.extend(fields.iter().map(|f| f.ty));
+                        self.ctors.publish(variant.key, CtorSig { adt: ck, generics: row.generics, inputs, output: self_ty });
+                    }
+                }
+                self.publish_adt(key, row);
                 self.adt_life_from_view(names, keys, key, module, &v);
                 Ok(())
             }
@@ -5790,14 +5925,31 @@ impl<'n> Store<'n> {
     fn file_one_head(&self, want: Want, at: HeadAt, head: Head<'n>) -> Result<(), HeadError> {
         match head {
             Head::Fn { key, head, preds, static_, regions, misses } => {
+                if self.has_variant_key(key) {
+                    return Err(HeadError::filed(want, at, "a function key is already a variant key"));
+                }
                 self.file_fn_head(key, head, preds, static_, regions, misses);
             }
             Head::Adt { key, row, defaults, const_params, field_defaults, preds, life, fieldless, regions } => {
+                self.validate_adt_publication(checker_of(key), &row, &const_params).map_err(|what| HeadError::filed(want, at, what))?;
                 self.file_adt_head(key, row, defaults, const_params, field_defaults, preds, life, fieldless, regions);
             }
             Head::Ctor { key, sig, regions } => {
+                self.validate_variant_owner(key, sig.adt).map_err(|what| HeadError::filed(want, at, what))?;
+                if let Some(prior) = self.ctors.get(&key) {
+                    if prior.adt != sig.adt || prior.generics != sig.generics || prior.inputs[..] != sig.inputs[..] || prior.output != sig.output {
+                        return Err(HeadError::filed(want, at, "conflicting signatures for a constructor key"));
+                    }
+                }
+                if let Some(row) = self.adts.get(&sig.adt) {
+                    let &(lib, index) = self.ctors.tuples.get(&key)
+                        .ok_or_else(|| HeadError::filed(want, at, "constructor key is not a tuple variant of its owner"))?;
+                    let consts = self.maps.const_params.get(&lib)
+                        .ok_or_else(|| HeadError::filed(want, at, "missing const parameters for a constructor's ADT"))?;
+                    self.validate_ctor(&sig, row, &row.variants[index], consts).map_err(|what| HeadError::filed(want, at, what))?;
+                }
                 self.file_head_regions(key, regions);
-                self.ctors.insert(key, sig);
+                self.ctors.publish(key, sig);
             }
             Head::Trait { key, head, extra, supers, super_lifetimes, const_params, preds, assoc_side, life, regions } => {
                 self.file_trait_head(want, at, key, head, extra, supers, super_lifetimes, const_params, preds, assoc_side, life, regions)?;
@@ -5917,7 +6069,103 @@ impl<'n> Store<'n> {
         self.maps.const_params.insert(key, const_params);
         self.field_defaults.insert(ck, field_defaults);
         self.file_head_preds(ck, Want::Adt(key), preds);
-        self.adts.insert(ck, row);
+        self.publish_adt(key, row);
+    }
+
+    fn has_variant_key(&self, key: ItemKey) -> bool {
+        self.variant_non_exhaustive.contains_key(&key) || self.ctors.contains_key(&key)
+    }
+
+    // Constructor signatures and their owning ADTs can arrive in either order.
+    fn validate_variant_owner(&self, key: ItemKey, owner: ItemKey) -> Result<(), &'static str> {
+        if key == ItemKey(0) || key == owner || self.adts.contains_key(&key) || self.fns.contains_key(&key) {
+            return Err("invalid variant key or collision with an ADT or function key");
+        }
+        if self.ctors.get(&key).is_some_and(|sig| sig.adt != owner)
+            || self.variant_non_exhaustive.get(&key).is_some_and(|&(prior, _, _)| prior != owner)
+        {
+            return Err("a variant key belongs to another ADT");
+        }
+        Ok(())
+    }
+
+    fn validate_ctor(&self, sig: &CtorSig, row: &AdtRow, variant: &tc::Variant, consts: &[(u32, PTy)]) -> Result<(), &'static str> {
+        if variant.ctor != tc::CtorKind::Tuple {
+            return Err("constructor key is not a tuple variant of its owner");
+        }
+        if sig.generics != row.generics {
+            return Err("constructor generics disagree with its ADT");
+        }
+        let fields = &row.fields[variant.fields.range()];
+        if sig.inputs.len() != fields.len() || !sig.inputs.iter().copied().eq(fields.iter().map(|field| field.ty)) {
+            return Err("constructor inputs disagree with its variant fields");
+        }
+        // Match the identity substitution built by adt() without interning new types.
+        let tys = self.tys.view();
+        let Some(&PNode::Adt(owner, args)) = tys.get(sig.output) else {
+            return Err("constructor output is not an ADT");
+        };
+        if owner != sig.adt || args.len != row.generics {
+            return Err("constructor output disagrees with its ADT");
+        }
+        let args = tys.list(args).map_err(|_| "invalid constructor output arguments")?;
+        let mut cursor = 0;
+        for (i, &arg) in (0..row.generics).zip(args) {
+            if tys.get(arg) != Some(&param_node(consts, &mut cursor, i)) {
+                return Err("constructor output arguments disagree with its ADT parameters");
+            }
+        }
+        Ok(())
+    }
+
+    // Check the complete row before replacing any constructor or marker.
+    fn validate_adt_publication(&self, owner: ItemKey, row: &AdtRow, consts: &[(u32, PTy)]) -> Result<(), &'static str> {
+        row.validate_variant_keys(owner, self.work_alloc())?;
+        if self.has_variant_key(owner) {
+            return Err("an ADT key is already a variant key");
+        }
+        let mut matched = 0;
+        for (variant, &marked) in row.variants.iter().zip(row.variant_non_exhaustive.iter()) {
+            self.validate_variant_owner(variant.key, owner)?;
+            if let Some(sig) = self.ctors.get(&variant.key) {
+                self.validate_ctor(sig, row, variant, consts)?;
+                matched += 1;
+            }
+            if let Some(&(_, prior, prior_ctor)) = self.variant_non_exhaustive.get(&variant.key) {
+                if prior_ctor != variant.ctor {
+                    return Err("conflicting constructor kind for a variant key");
+                }
+                if prior != marked {
+                    return Err("conflicting non-exhaustive marker for a variant key");
+                }
+            }
+        }
+        // Row keys are unique and each match has this owner. Equality therefore
+        // proves coverage without walking constructors belonging to other ADTs.
+        if matched != self.ctors.count_for(owner) {
+            return Err("a constructor claiming this ADT has no matching variant key");
+        }
+        Ok(())
+    }
+
+    /// Live lowering and frozen imports publish the same variant-key answers.
+    fn publish_adt(&self, lib: LibKey, row: AdtRow) {
+        let key = checker_of(lib);
+        if let Some(old) = self.adts.get(&key) {
+            for variant in old.variants.iter() {
+                self.variant_non_exhaustive.remove(&variant.key);
+                if variant.ctor == tc::CtorKind::Tuple {
+                    self.ctors.tuples.remove(&variant.key);
+                }
+            }
+        }
+        for (index, (variant, &marked)) in row.variants.iter().zip(row.variant_non_exhaustive.iter()).enumerate() {
+            self.variant_non_exhaustive.insert(variant.key, (key, marked, variant.ctor));
+            if variant.ctor == tc::CtorKind::Tuple {
+                self.ctors.tuples.insert(variant.key, (lib, index));
+            }
+        }
+        self.adts.insert(key, row);
     }
 
     fn file_head_regions(&self, key: ItemKey, regions: Option<super::head_record::FiledRegions>) {
@@ -7226,7 +7474,7 @@ impl<'n> Store<'n> {
                 }
                 let nested = super::tables::view::BodyHeadFacts::new(self, names).adt(child).or_else(|| parents.iter()
                     .find(|f| f.want == Want::Adt(child_lib))
-                    .and_then(|f| f.lowered.as_ref()?.pending_adt.as_deref()));
+                    .and_then(|f| f.lowered.as_ref()?.pending_adt.as_ref().map(|(row, _)| row.as_ref())));
                 let Some(nested) = nested else { return Ok(Some(child_lib)) };
                 todo.0.push((child, child_lib, nested));
             }
@@ -7270,7 +7518,7 @@ impl<'n> Store<'n> {
     }
 
     #[expect(clippy::too_many_arguments, reason = "the item's parts, each read once by the caller")]
-    fn adt<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey, module: LibKey, v: &ZirBodyView<'_>, detail: ItemDetail) -> Result<(AdtRow, bool), Why> {
+    fn adt<S: NamesSource<'n>>(&mut self, names: S, keys: &mut Keys, key: LibKey, module: LibKey, v: &ZirBodyView<'_>, detail: ItemDetail) -> Result<(AdtRow, bool, PTy), Why> {
         let ck = checker_of(key);
         adt_syntax(v)?;
         let alloc = self.tys.alloc();
@@ -7295,6 +7543,7 @@ impl<'n> Store<'n> {
         };
         // Each variant: its key, name, ctor, cold marker and field rows. A struct is its own variant.
         let mut shapes = guard(CapVec::new(), alloc);
+        let mut variant_non_exhaustive = blaze_own::Vec::new_in(alloc);
         // Each variant's written discriminant (`A = 1`) and the variant's range.
         let mut written = blaze_own::Vec::new_in(alloc);
         if kind == tc::AdtKind::Enum {
@@ -7314,6 +7563,14 @@ impl<'n> Store<'n> {
                 let name = v.name_text(var.name)?;
                 let name = name.strip_prefix("r#").unwrap_or(name);
                 let &lk = lib_vs.0.get(name).ok_or_else(|| Why::Program(format!("variant `{name}` is not in the names library").into_boxed_str(), r))?;
+                let mut marked = false;
+                for &node in v.rows(var.attrs)? {
+                    let attr = v.attr(node)?;
+                    if attr.meta == lf::AttrMeta::Path && v.text_at(attr.path)?.trim() == "non_exhaustive" {
+                        marked = true;
+                    }
+                }
+                variant_non_exhaustive.push(marked);
                 with alloc = alloc {
                     shapes.0.push((checker_of(lk), Name::of(name), ctor_of(var.shape), v.variant_is_cold(var)?, var.fields));
                 }
@@ -7326,6 +7583,7 @@ impl<'n> Store<'n> {
             };
             let name = names.name_of(key).unwrap_or("");
             let vk = keys.member(ck, MemberKind::Ctor, "").map_err(|c| Why::Program(format!("{c}").into_boxed_str(), Range::new(0, 0)))?;
+            variant_non_exhaustive.push(false);
             with alloc = alloc {
                 shapes.0.push((vk, Name::of(name), ctor, false, v.list(head::FIELDS)));
             }
@@ -7394,11 +7652,6 @@ impl<'n> Store<'n> {
                 }
             }
             variants.push(tc::Variant { key: vk, name, ctor, is_cold, fields: List { start, len: fields.len() as u32 - start } });
-            if ctor == tc::CtorKind::Tuple {
-                let mut inputs = blaze_own::Vec::with_capacity_in(fields.len() - start as usize, alloc);
-                inputs.extend(fields[start as usize..].iter().map(|f| f.ty));
-                self.ctors.insert(vk, CtorSig { adt: ck, generics, inputs, output: self_ty });
-            }
         }
         let scope = Scope::item(v, None, 0, alloc).map_err(Why::Regions)?;
         let mut preds = Preds::new_in(scope.clone_in(alloc));
@@ -7534,6 +7787,9 @@ impl<'n> Store<'n> {
             let path = v.text_at(a.path)?.trim();
             if path == "repr" {
                 let r = v.site(v.row_range(attrs.start + i as u32)?)?;
+                if a.meta != lf::AttrMeta::Tokens {
+                    return Err(Why::Unsupported("this `repr`", r));
+                }
                 crate::front_words::repr_parts(v.text_at(a.args)?, &mut repr).map_err(|what| Why::Unsupported(what, r))?;
             }
             // `UnsafeCell` and `UnsafePinned` hide their field's niche (core/src/cell.rs: "the
@@ -7595,8 +7851,9 @@ impl<'n> Store<'n> {
         };
         self.auto_copy_pub.insert(ck, auto_pub);
         self.hot_state.insert(ck, hot_state && kind == tc::AdtKind::Struct);
-        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, reflect, soa, non_exhaustive, linear, marks: coherence, always_sized, lifetimes, field_regions };
-        Ok((row, asserted))
+        let field_index = AdtRow::index_fields(&fields, alloc);
+        let row = AdtRow { kind, generics, variants, variant_non_exhaustive, fields, field_index, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, reflect, soa, non_exhaustive, linear, marks: coherence, always_sized, lifetimes, field_regions };
+        Ok((row, asserted, self_ty))
     }
 
     /// Current depth of `active_consts` so callers can truncate cleanly on exit.
@@ -8499,6 +8756,9 @@ impl<'n> Store<'n> {
     /// (front2 item_site.rs).
     #[expect(clippy::too_many_arguments, reason = "the fn's parts and its container's")]
     fn fn_head<S: NamesSource<'n>>(&mut self, names: S, keys: &Keys, lib: LibKey, owner_lib: LibKey, key: ItemKey, container: Option<ItemKey>, outer: member_fn::FnParent, inherited: &[PClause], v: &ZirBodyView<'_>, text: &'n str, detail: ItemDetail, marks: Option<TextMarks<'n>>, container_const: bool, container_const_unstable: Option<&Unstable>, text_inline: bool) -> Result<(), Why> {
+        if self.has_variant_key(key) {
+            return Err(Why::Program("a function key is already a variant key".into(), Range::new(0, 0)));
+        }
         let alloc = self.tys.alloc();
         let parent = outer.parent;
         let mut ps = outer.params;
@@ -9572,6 +9832,111 @@ pub fn p(q: fn(&u8) -> &u8) {}
             assert!(message.contains(name), "{name}: {message}");
             for &expected in details {
                 assert!(message.contains(expected), "{name}: expected {expected:?} in {message}");
+            }
+        }
+    }
+
+    #[test]
+    fn variant_publication_rejects_another_owner_or_marker_before_writing() {
+        let (names, sized, frame) = world_of("pub enum E { A(u8), B } pub enum F { C }");
+        let key = item(names, "E");
+        let owner = checker_of(key);
+        let other = checker_of(item(names, "F"));
+        let mut source = Store::new(sized, frame, a());
+        source.ensure(names, &mut Keys::new_in(a()), Want::Adt(key)).expect("lower E");
+        let row = source.adts.get(&owner).expect("E");
+        let first = row.variants[0].key;
+        let last = row.variants[1].key;
+        assert_eq!(source.validate_adt_publication(owner, row, &[]), Ok(()));
+        assert!(source.validate_adt_publication(other, row, &[]).is_err());
+        for prior in [
+            (other, false, row.variants[1].ctor),
+            (owner, true, row.variants[1].ctor),
+            (owner, false, super::tc::CtorKind::Tuple),
+        ] {
+            let mut store = Store::new(sized, frame, a());
+            store.variant_non_exhaustive.insert(last, prior);
+            let err = store.ensure(names, &mut Keys::new_in(a()), Want::Adt(key)).expect_err("conflicting variant");
+            let super::HeadError::Item(at, why) = err else { panic!("unexpected error: {err:?}") };
+            assert_eq!(at, key);
+            let super::Why::Program(message, _) = *why else { panic!("expected a variant conflict") };
+            assert!(message.contains("variant key"), "{message}");
+            assert_eq!(store.variant_non_exhaustive.get(&last), Some(&prior));
+            assert!(!store.variant_non_exhaustive.contains_key(&first));
+            assert!(!store.ctors.contains_key(&first));
+            assert!(!store.adts.contains_key(&owner));
+        }
+    }
+
+    #[test]
+    fn frozen_constructors_require_a_tuple_variant_in_either_import_order() {
+        use crate::front2::head_record::{self, Head, HeadAt};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Change {
+            None,
+            Generics,
+            Arity,
+            Input,
+            Output,
+        }
+        let (names, sized, frame) = world_of(
+            "pub struct S(pub u8); pub enum E { A(u8), B, C { x: u8 } }
+             pub struct G<T>(pub T); pub enum H<T, const N: usize> { A(T) }",
+        );
+        for name in ["S", "E", "G", "H"] {
+            let key = item(names, name);
+            let owner = checker_of(key);
+            let want = Want::Adt(key);
+            let mut source = Store::new(sized, frame, a());
+            source.ensure(names, &mut Keys::new_in(a()), want).expect("lower ADT");
+            let variants = &source.adts.get(&owner).expect("ADT").variants;
+            // A tuple struct has its own synthetic member key, distinct from the ADT.
+            let tuple = variants[0].key;
+            assert_ne!(tuple, owner);
+            let freeze = |at| head_record::encode(
+                head_record::from_store(&source, at).expect("head"), source.tys.view(), a(),
+            ).expect("freeze");
+            let adt = freeze(HeadAt::Adt(key));
+            let ctor = freeze(HeadAt::Ctor(tuple));
+            let keys = variants.iter().map(|v| v.key).chain(core::iter::once(ItemKey(123)));
+            let changes = [Change::Generics, Change::Arity, Change::Input, Change::Output];
+            for (candidate, change) in keys.map(|k| (k, Change::None)).chain(changes.into_iter().map(|c| (tuple, c))) {
+                for adt_first in [true, false] {
+                    let store = Store::new(sized, frame, a());
+                    let file_adt = || {
+                        let head = head_record::decode(&adt, None, &store.tys, a()).expect("decode ADT");
+                        store.file_one_head(want, HeadAt::Adt(key), head)
+                    };
+                    let file_ctor = |change| {
+                        let mut head = head_record::decode(&ctor, None, &store.tys, a()).expect("decode constructor");
+                        let Head::Ctor { key, sig, .. } = &mut head else { panic!("expected constructor") };
+                        *key = candidate;
+                        match change {
+                            Change::None => {}
+                            Change::Generics => sig.generics += 1,
+                            Change::Arity => sig.inputs.clear(),
+                            Change::Input => sig.inputs[0] = sig.output,
+                            Change::Output => sig.output = sig.inputs[0],
+                        }
+                        store.file_one_head(want, HeadAt::Ctor(candidate), head)
+                    };
+                    let result = if adt_first {
+                        file_adt().expect("ADT first");
+                        file_ctor(change)
+                    } else {
+                        file_ctor(change).expect("constructor first");
+                        file_ctor(change).expect("replaying the same key must not count twice");
+                        if !matches!(change, Change::None) {
+                            assert!(file_ctor(Change::None).is_err(), "conflicting replay {change:?}");
+                        }
+                        file_adt()
+                    };
+                    let valid = candidate == tuple && matches!(change, Change::None);
+                    assert_eq!(result.is_ok(), valid, "{name} {candidate:?} {change:?} adt_first={adt_first}");
+                    assert_eq!(store.adts.contains_key(&owner), adt_first || valid);
+                    assert_eq!(store.ctors.contains_key(&candidate), !adt_first || valid);
+                }
             }
         }
     }
