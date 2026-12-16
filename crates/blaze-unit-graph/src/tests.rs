@@ -867,6 +867,19 @@ fn resolver_1_against_2_on_a_build_dependency() {
     assert_eq!(lib.build_script.map(|b| graph.units[b.index()].kind.clone()), Some(UnitKind::BuildScript));
 }
 
+#[test]
+fn scriptless_build_dependencies_do_not_enable_proc_macro_features() {
+    let world = [
+        pkg("app").member().dep(dep("m")).dep(dep("shared").build().features(&["extra"])),
+        pkg("m").proc_macro().dep(dep("shared")),
+        pkg("shared").feature("extra", &[]),
+    ];
+    for resolver in [Resolver::V2, Resolver::V3] {
+        let got = ok(&world, &opts(resolver));
+        assert_eq!(features_of(&got, "shared "), vec_t!["shared 1.0.0 lib host [] -> ".own()]);
+    }
+}
+
 /// Rule 6: a proc macro's dependencies are on the host, with their own features.
 #[test]
 fn proc_macro_dependencies_are_decoupled() {
@@ -2594,6 +2607,7 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
     assert_eq!(pm_wasm.deps.len(), 1, "ProcMacro on resolver 1 must still walk its normal dep `helper`");
     let helper_wasm = &wasm_graph.units[pm_wasm.deps[0].unit.index()];
     assert!(helper_wasm.features.iter().map(|f| f.as_str()).eq(["default", "std"]));
+    assert_eq!(wasm_graph.units.iter().filter(|u| u.name.as_str() == "pm" && u.kind == UnitKind::BuildScript).count(), 1);
     let (pm_bs_idx, _) = wasm_graph
         .units
         .iter()
@@ -2601,6 +2615,39 @@ fn resolver_v1_host_unit_side_keeps_proc_macro_host_and_build_script_target() {
         .find(|(_, u)| u.name.as_str() == "pm" && u.kind == UnitKind::BuildScript)
         .expect("wasm pm build script");
     assert_eq!(wasm_graph.host_unit_side(UnitId(u32::try_from(pm_bs_idx).expect("unit index fits in u32"))), HostFeatureSide::Target);
+    assert_eq!(pm_wasm.build_script, Some(UnitId(u32::try_from(pm_bs_idx).expect("script index"))));
+}
+
+#[test]
+fn resolver_one_replays_script_features_only_for_reached_host_libraries() {
+    let ps = [
+        pkg("pm").proc_macro().build().feature("script", &["dep:helper"]).feature("host", &[]).dep(dep("helper").optional()),
+        pkg("helper"),
+    ];
+    let text = lock_text(&ps);
+    let lock = Lock::read(text.as_bytes(), a()).expect("lock");
+    let desc = mac();
+    let mut roots = scratch(a());
+    for (kind, side, feature) in [
+        (HostUnitKind::BuildScript, HostFeatureSide::Target, "script"),
+        (HostUnitKind::ProcMacro, HostFeatureSide::Host, "host"),
+    ] {
+        roots.push(HostUnitAsk { package: LockId(0), kind, side, features: vec_t![t(feature)] });
+    }
+    let mut res = Resolution::for_host_units(&lock, &desc, roots, Resolver::V1, a());
+    res.package(LockId(0), Some(ps[0].facts())).expect("pm");
+    res.package(LockId(1), Some(ps[1].facts())).expect("helper");
+    for last in [true, false] {
+        let Pass::Done(graph) = res.run(&mut |n| if last { n - 1 } else { 0 }).expect("host pass") else {
+            panic!("expected all answers");
+        };
+        assert_eq!(graph.units.len(), 3);
+        let pm = graph.units.iter().find(|u| u.kind == UnitKind::ProcMacro).expect("macro");
+        assert_eq!(pm.deps.len(), 1);
+        let script = &graph.units[pm.build_script.expect("script").index()];
+        assert_eq!(script.features, pm.features);
+        assert!(script.features.iter().map(|f| f.as_str()).eq(["host", "script"]));
+    }
 }
 
 /// Issue #601 (`-Z bindeps`): a workspace containing a member with an artifact dependency loads

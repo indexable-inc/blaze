@@ -1,8 +1,8 @@
 {
   "crate": "blaze-db",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3911,
+  "wave": 3,
+  "last_pr": 3940,
   "fixed": [
     {
       "pr": 3890,
@@ -37,18 +37,34 @@
         "crates/blaze-db/src/pager.rs",
         "crates/blaze-db/src/tests.rs"
       ]
+    },
+    {
+      "pr": 3940,
+      "lane": "H80",
+      "severity": "P0",
+      "summary": "Harden superblock recovery vs corruption refusal, lazy PageRef allocation validation, B+Tree/catalog/record canonicality, and DML index corruption checks",
+      "mechanism": "Separated superblock frame verification from semantic validation, validated superblock padding, and refused silent rollback when a superblock checksum is corrupt despite matching generation/digest mirrors; enforced allocation/generation validation on lazy PageRef loads; tightened B+Tree checks against empty leaves, impossible separators, nonzero cell tails, and invalid sibling child refs; unified catalog save/load routing, PK, distinct-root, row-counter, and padding checks; rejected packed -0.0 and over-limit escaped keys; validated stored rows and secondary-index payloads/consistency before duplicate checks, index scans, and PK DELETE/UPDATE.",
+      "files": [
+        "crates/blaze-db/src/btree.rs",
+        "crates/blaze-db/src/catalog.rs",
+        "crates/blaze-db/src/exec.rs",
+        "crates/blaze-db/src/pager.rs",
+        "crates/blaze-db/src/record.rs",
+        "crates/blaze-db/src/tests.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] embedded SQL/B+Tree engine over BlockDriver; clean after H17 (#3890) and H57 (#3911)."
+    "notes": "Self-contained #![no_std] #![blaze::sans_io] #![forbid(unsafe_code)] embedded SQL/B+Tree engine over BlockDriver; clean after H17 (#3890), H57 (#3911), and cross-crate durable-format audit H80 (#3940)."
   },
   "conclusions": [
     "Pager-owned TxState machine prevents post-commit rollback corruption (#3824) and partial-mutation rollback-only state prevents half-applied transactions (#3890).",
     "Format v2 authenticates every persisted page pointer (superblock catalog root, bitmap, catalog chain, table/index roots, B+Tree internal children) with (pba, expected_txg, blake3_tag), loudly rejecting same-address stale-LBA page replay as corruption (#3911).",
+    "Cross-crate durable-record audit with blaze-answer (#3940) verified BLAKE3 domain separation across pager/btree/catalog/schema hashes, strict superblock/PageRef/B+Tree/catalog/record canonicality refusal, and DML secondary-index corruption checks without weakening torn-write recovery.",
     "Whole-volume rollback of the selected superblock itself is outside single-volume storage authentication scope and assumes a trusted selected superblock.",
-    "Zero open P0/P1 issues remain after Wave-2 audit and adversarial diff review (#3890, #3911)."
+    "Zero open P0/P1 issues remain after Wave-3 cross-crate tuple audit and adversarial diff review (#3940)."
   ]
 }

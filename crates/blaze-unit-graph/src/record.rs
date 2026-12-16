@@ -39,7 +39,7 @@ use crate::{Ask, CfgAtom, ExtraUnit, HostFeatureSide, LeftOut, LeftOutKind, Pack
 /// `BUG5`: bit 1 of each unit's flags byte stores `feature_side == HostFeatureSide::Host`.
 pub const MAGIC: &[u8; 4] = b"BUG5";
 /// The domain of [`Source`]'s digest.
-pub const SOURCE_DOMAIN: &str = "blaze-unit-graph: what a request's unit graph read, v3";
+pub const SOURCE_DOMAIN: &str = "blaze-unit-graph: what a request's unit graph read, v4";
 
 fn resolver_tag(resolver: Resolver) -> u8 {
     match resolver {

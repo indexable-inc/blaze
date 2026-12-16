@@ -185,42 +185,19 @@ impl Superblock {
 
     /// Verifies and decodes a superblock read from `expected_lba` (`0` or `1`).
     pub fn verify_and_decode(expected_lba: u64, block: &Block4K) -> Result<Self, DbError> {
-        let raw = block.as_bytes();
-        let magic = raw.get(0..8).unwrap_or(&[]);
-        if magic != SUPERBLOCK_MAGIC {
-            return Err(DbError::CorruptSuperblock {
-                lba: expected_lba,
-                reason: "invalid superblock magic",
-            });
-        }
-        let trailer_magic = raw.get(4052..4060).unwrap_or(&[]);
-        if trailer_magic != SUPERBLOCK_TRAILER_MAGIC {
-            return Err(DbError::CorruptSuperblock {
-                lba: expected_lba,
-                reason: "torn superblock trailer magic",
-            });
-        }
+        Self::verify_frame(expected_lba, block)?;
+        Self::decode_verified(expected_lba, block)
+    }
 
-        let version = read_u64_le(raw, 8);
-        if version != SUPERBLOCK_VERSION {
-            return Err(DbError::CorruptSuperblock {
-                lba: expected_lba,
-                reason: "unsupported superblock version",
-            });
-        }
+    // Only an incomplete frame can be dropped as a torn write during slot selection.
+    fn verify_frame(expected_lba: u64, block: &Block4K) -> Result<(), DbError> {
+        let raw = block.as_bytes();
         let txg = read_u64_le(raw, 16);
         let trailer_txg = read_u64_le(raw, 4060);
-        if txg == 0 || txg != trailer_txg {
+        if txg != trailer_txg {
             return Err(DbError::CorruptSuperblock {
                 lba: expected_lba,
-                reason: "torn or zero superblock txg",
-            });
-        }
-        let lba_self = read_u64_le(raw, 120);
-        if lba_self != expected_lba || (txg & 1) != expected_lba {
-            return Err(DbError::CorruptSuperblock {
-                lba: expected_lba,
-                reason: "misdirected superblock LBA slot",
+                reason: "torn superblock txg",
             });
         }
 
@@ -232,11 +209,59 @@ impl Superblock {
                 reason: "torn superblock digest mirror",
             });
         }
-        let actual_digest = superblock_digest(raw.get(0..128).unwrap_or(&[]));
-        if stored_digest != actual_digest {
+        // Slot zero starts blank. Its first prefix write may stop before
+        // reaching the generation, leaving both mirrors entirely zero.
+        if txg == 0 && raw[16..].iter().all(|&byte| byte == 0) {
+            return Err(DbError::CorruptSuperblock {
+                lba: expected_lba,
+                reason: "unwritten superblock frame",
+            });
+        }
+        Ok(())
+    }
+
+    fn decode_verified(expected_lba: u64, block: &Block4K) -> Result<Self, DbError> {
+        let raw = block.as_bytes();
+        // Matching mirrors alone cannot authenticate the header. A bad
+        // checksum here must stop recovery even if the other slot is valid.
+        if raw[128..160] != superblock_digest(&raw[..128]) {
             return Err(DbError::CorruptSuperblock {
                 lba: expected_lba,
                 reason: "superblock BLAKE3 checksum mismatch",
+            });
+        }
+        if raw[0..8] != SUPERBLOCK_MAGIC {
+            return Err(DbError::CorruptSuperblock {
+                lba: expected_lba,
+                reason: "invalid superblock magic",
+            });
+        }
+        if raw[4052..4060] != SUPERBLOCK_TRAILER_MAGIC {
+            return Err(DbError::CorruptSuperblock {
+                lba: expected_lba,
+                reason: "invalid superblock trailer magic",
+            });
+        }
+        // The v2 digest ends before this reserved gap. Encoders always zero it.
+        if raw[160..4052].iter().any(|&byte| byte != 0) {
+            return Err(DbError::CorruptSuperblock {
+                lba: expected_lba,
+                reason: "nonzero superblock padding",
+            });
+        }
+        let version = read_u64_le(raw, 8);
+        if version != SUPERBLOCK_VERSION {
+            return Err(DbError::CorruptSuperblock {
+                lba: expected_lba,
+                reason: "unsupported superblock version",
+            });
+        }
+        let txg = read_u64_le(raw, 16);
+        let lba_self = read_u64_le(raw, 120);
+        if txg == 0 || lba_self != expected_lba || (txg & 1) != expected_lba {
+            return Err(DbError::CorruptSuperblock {
+                lba: expected_lba,
+                reason: "zero txg or misdirected superblock LBA slot",
             });
         }
 
@@ -659,19 +684,23 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         // structurally invalid slot can be discarded as torn.
         driver.read_block(Lba(0), &mut sb0_blk)?;
         driver.read_block(Lba(1), &mut sb1_blk)?;
-        let sb0 = Superblock::verify_and_decode(0, &sb0_blk);
-        let sb1 = Superblock::verify_and_decode(1, &sb1_blk);
+        // Never roll back to an older database on a complete but invalid commit.
+        // Its predecessor's live pages may already have been trimmed or reused.
+        let sb0 = Superblock::verify_frame(0, &sb0_blk);
+        let sb1 = Superblock::verify_frame(1, &sb1_blk);
 
         let chosen = match (sb0, sb1) {
-            (Ok(a), Ok(b)) => {
+            (Ok(()), Ok(())) => {
+                let a = Superblock::decode_verified(0, &sb0_blk)?;
+                let b = Superblock::decode_verified(1, &sb1_blk)?;
                 if a.txg >= b.txg {
                     a
                 } else {
                     b
                 }
             }
-            (Ok(a), Err(_)) => a,
-            (Err(_), Ok(b)) => b,
+            (Ok(()), Err(_)) => Superblock::decode_verified(0, &sb0_blk)?,
+            (Err(_), Ok(())) => Superblock::decode_verified(1, &sb1_blk)?,
             (Err(err_a), Err(_)) => return Err(err_a),
         };
 
@@ -1095,12 +1124,13 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         Ok(())
     }
 
-    /// Check every edge before decoding a page, including dirty-page and cache hits.
-    pub(crate) fn read_ref(&mut self, expected: PageRef) -> Result<Block4K, DbError> {
+    /// Check allocation without fetching a committed page. A tentative reference
+    /// must resolve to a staged image, never just a reservation.
+    fn resolve_live(&self, expected: PageRef) -> Result<Option<&Block4K>, DbError> {
         self.require_readable()?;
         let pba = expected.pba;
-        if pba < 2 || pba >= self.capacity {
-            return Err(DbError::PageOutOfRange { page: pba, capacity: self.capacity });
+        if pba < 2 || pba >= self.capacity() {
+            return Err(DbError::PageOutOfRange { page: pba, capacity: self.capacity() });
         }
         // CoW keeps committed blocks pinned, so they never require a dirty-page search.
         let committed = bitmap_is_set(self.committed_bitmap.as_slice(), pba);
@@ -1109,15 +1139,36 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
         if self.is_in_tx() && self.tx_slots.as_slice()[pba.truncate_to::<usize>()] == TX_RETIRED {
             return Err(DbError::CorruptPage { page: pba, reason: "retired page" });
         }
-        let block = if !committed {
+        if !committed {
             if !self.is_in_tx() {
                 return Err(DbError::CorruptPage { page: pba, reason: "free page" });
             }
             let slot = self.tx_slots.as_slice()[pba.truncate_to::<usize>()];
             let (_, image) = self.dirty_pages.get(usize::from(slot))
                 .ok_or(DbError::CorruptPage { page: pba, reason: "free or unstaged page" })?;
-            *image
-        } else if let Some(cached) = self.cache.get(pba) {
+            expected.verify_header(image)?;
+            return Ok(Some(image));
+        }
+        if expected.txg == 0 || expected.txg > self.committed_txg() {
+            return Err(DbError::CorruptPage { page: pba, reason: "invalid page generation" });
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn require_live(&self, page: PageRef) -> Result<(), DbError> {
+        if page.pba == self.committed_sb.free_bitmap_pba.pba || page.pba == self.catalog_root_pba().pba {
+            return Err(DbError::CorruptPage { page: page.pba, reason: "tree page aliases metadata" });
+        }
+        self.resolve_live(page).map(|_| ())
+    }
+
+    /// Check every edge before decoding a page, including dirty-page and cache hits.
+    pub(crate) fn read_ref(&mut self, expected: PageRef) -> Result<Block4K, DbError> {
+        if let Some(image) = self.resolve_live(expected)? {
+            return Ok(*image);
+        }
+        let pba = expected.pba;
+        let block = if let Some(cached) = self.cache.get(pba) {
             cached
         } else {
             let mut image = Block4K::ZERO;
@@ -1127,9 +1178,6 @@ impl<D: BlockDriver, A: Allocator + Copy> Pager<D, A> {
             image
         };
         expected.verify_header(&block)?;
-        if committed && (expected.txg == 0 || expected.txg > self.committed_txg()) {
-            return Err(DbError::CorruptPage { page: pba, reason: "invalid page generation" });
-        }
         Ok(block)
     }
 
@@ -1472,4 +1520,81 @@ fn read_u64_le(src: &[u8], off: usize) -> u64 {
         return 0;
     };
     u64::from_le_bytes(arr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blaze_own::testing::TestHeap;
+    use bstd::storage::SimBlockVol;
+
+    #[test]
+    fn lazy_tree_roots_must_own_a_live_page() {
+        let mut disk = SimBlockVol::<8, 4>::new();
+        let mut pager = Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap).expect("format");
+        assert!(pager.require_live(pager.committed_superblock().free_bitmap_pba).is_err());
+        pager.begin_tx().expect("begin");
+        let (catalog, _) = crate::Catalog::empty(TestHeap)
+            .save(&mut pager, PageRef::EMPTY).expect("catalog");
+        assert_ne!(catalog, PageRef::EMPTY);
+        assert!(pager.require_live(catalog).is_err());
+        let root = crate::btree::insert(&mut pager, PageRef::EMPTY, b"a", b"b")
+            .expect("insert").root_pba;
+        pager.require_live(root).expect("staged");
+        pager.commit_tx().expect("commit");
+        pager.begin_tx().expect("begin");
+        assert!(pager.require_live(catalog).is_err());
+        pager.require_live(root).expect("committed");
+        pager.retire_page(root.pba).expect("retire");
+        assert!(pager.require_live(root).is_err());
+        pager.commit_tx().expect("commit");
+        assert!(pager.require_live(root).is_err());
+        assert_eq!(pager.stats().disk_reads, 0);
+    }
+
+    #[test]
+    fn superblock_rejects_unhashed_padding() {
+        let mut disk = SimBlockVol::<8, 4>::new();
+        let pager = Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap).expect("format");
+        let sb = pager.committed_superblock();
+        for offset in [160, 4051] {
+            let mut block = sb.encode();
+            block.as_bytes_mut()[offset] = 1;
+            assert!(matches!(
+                Superblock::verify_and_decode(1, &block),
+                Err(DbError::CorruptSuperblock { reason: "nonzero superblock padding", .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn only_torn_frames_allow_previous_generation_recovery() {
+        let mut disk = SimBlockVol::<8, 4>::new();
+        let pager = Pager::format_with_cache(DriverRef(&mut disk), 1, TestHeap).expect("format");
+        let mut bad = pager.committed_superblock();
+        drop(pager);
+        bad.txg = 2; // Checksummed successor still points at the generation-one bitmap.
+        let mut block = bad.encode();
+        disk.write_unsynced(Lba(0), &block).map_err(DbError::from).expect("write");
+        disk.sync_platter().map_err(DbError::from).expect("sync");
+        assert!(matches!(
+            Pager::open_with_cache(DriverRef(&mut disk), false, 1, TestHeap),
+            Err(DbError::CorruptSuperblock { lba: 0, .. })
+        ));
+
+        block.as_bytes_mut()[80] ^= 1;
+        disk.write_unsynced(Lba(0), &block).map_err(DbError::from).expect("corrupt");
+        disk.sync_platter().map_err(DbError::from).expect("sync");
+        assert!(matches!(
+            Pager::open_with_cache(DriverRef(&mut disk), false, 1, TestHeap),
+            Err(DbError::CorruptSuperblock { lba: 0, reason: "superblock BLAKE3 checksum mismatch" })
+        ));
+
+        block.as_bytes_mut()[80] ^= 1;
+        block.as_bytes_mut()[4095] ^= 1;
+        disk.write_unsynced(Lba(0), &block).map_err(DbError::from).expect("tear");
+        disk.sync_platter().map_err(DbError::from).expect("sync");
+        let old = Pager::open_with_cache(DriverRef(&mut disk), false, 1, TestHeap).expect("recover");
+        assert_eq!(old.committed_txg(), 1);
+    }
 }

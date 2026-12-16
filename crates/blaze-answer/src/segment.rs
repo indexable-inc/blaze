@@ -107,6 +107,9 @@ fn check_head(bytes: &[u8], kind: SegmentKind, fixed: usize, segment: u32) -> Re
     if bytes[8] != kind.as_u8() {
         return Err(AnswerError::SegmentKind { segment, found: bytes[8] });
     }
+    if bytes[9..16] != [0; 7] {
+        return Err(AnswerError::Bounds { segment, section: "reserved head bytes", at: 9 });
+    }
     Ok(Serial(u64_at(bytes, 16)))
 }
 
@@ -128,6 +131,14 @@ fn count(bytes: &[u8], at: usize) -> usize {
 
 fn row_read_count(meta: u32) -> usize {
     usize::try_from(meta & 0x00FF_FFFF).expect("u32 fits in usize")
+}
+
+// A constant read list stores only its base, even for 2^24 - 1 reads.
+fn add_reads(total: usize, meta: u32) -> Result<usize, AnswerError> {
+    total.checked_add(row_read_count(meta)).ok_or(AnswerError::Cap {
+        what: "reads a segment",
+        cap: u64::try_from(usize::MAX).expect("addressable count fits in u64"),
+    })
 }
 
 /// Check deltas before adding the base. Constant lists and bit widths that
@@ -444,6 +455,11 @@ fn a_dictionary_filter_cannot_hide_a_stored_task() {
 // ---------------------------------------------------------------------------------------------
 // Rows.
 
+pub(crate) fn valid_flags(flags: Flags) -> bool {
+    flags.0 & !(Flags::FAILED | Flags::OWED | Flags::INLINE | Flags::UNMADE) == 0
+        && (flags.0 & Flags::UNMADE == 0 || flags.0 & Flags::OWED != 0)
+}
+
 /// A row's fixed and cold fields, as a builder takes them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct RowHead {
@@ -516,6 +532,9 @@ impl RowsBuilder {
         let size_cap = |_| AnswerError::Cap { what: "read bytes or defines a segment", cap: u64::from(u32::MAX) };
         let read_bytes = u32::try_from(r).map_err(size_cap)?;
         let define_count = u32::try_from(d).map_err(size_cap)?;
+        if usize::BITS == 32 {
+            self.recs.iter().try_fold(0, |total, rec| add_reads(total, rec.meta))?;
+        }
         self.recs.sort_unstable_by_key(|rec| rec.head.task);
         self.tombs.sort_unstable();
         let at = rows_layout(n, t, r, d).ok_or(AnswerError::Cap {
@@ -625,6 +644,7 @@ pub struct RowsView<'a> {
     n: usize,
     t: usize,
     r: usize,
+    read_count: usize,
     at: [usize; 17],
 }
 
@@ -653,19 +673,32 @@ impl<'a> RowsView<'a> {
             return Err(AnswerError::SegmentSize { segment, section: "columns" });
         }
         let mut read_end = 0usize;
+        let mut read_count = 0usize;
         let mut last_define = 0usize;
         for i in 0..n {
+            if !valid_flags(Flags(bytes[at[PHASE] + 4 * i + 1])) {
+                return Err(AnswerError::Bounds { segment, section: "row flags", at: i });
+            }
             if u64_at(bytes, at[SERIAL] + 8 * i) > serial.0 {
                 return Err(AnswerError::Bounds { segment, section: "row serial", at: i });
             }
             let start = count(bytes, at[READS_AT] + 4 * i);
             let meta = u32_at(bytes, at[READS_META] + 4 * i);
+            read_count = add_reads(read_count, meta)?;
             let (reads, width) = (row_read_count(meta), meta >> 24);
             if start != read_end || width > 32 || 4 + packed_bytes(reads, width) > r - start {
                 return Err(AnswerError::Bounds { segment, section: "reads", at: i });
             }
             read_end += 4 + packed_bytes(reads, width);
-            if !reads_fit(&bytes[at[READS] + start..at[READS] + read_end], meta, u32::MAX) {
+            let list = &bytes[at[READS] + start..at[READS] + read_end];
+            // The writer emits a zero base for an empty list and packs low bits first.
+            let used = (reads * usize::try_from(width).expect("width <= 32")) % 8;
+            if (reads == 0 && (width != 0 || u32_at(list, 0) != 0))
+                || (used != 0 && list[list.len() - 1] >> used != 0)
+            {
+                return Err(AnswerError::Bounds { segment, section: "read padding", at: i });
+            }
+            if !reads_fit(list, meta, u32::MAX) {
                 return Err(AnswerError::Bounds { segment, section: "read cell", at: i });
             }
             let define_end = count(bytes, at[DEFINES_END] + 4 * i);
@@ -677,7 +710,7 @@ impl<'a> RowsView<'a> {
         if read_end != r || last_define != d {
             return Err(AnswerError::SegmentSize { segment, section: "row lists" });
         }
-        Ok(RowsView { bytes, n, t, r, at })
+        Ok(RowsView { bytes, n, t, r, read_count, at })
     }
 
     pub fn len(&self) -> usize {
@@ -703,13 +736,12 @@ impl<'a> RowsView<'a> {
     }
 
     pub fn bytes(&self) -> RowsBytes {
-        let read_count = (0..self.n).map(|i| row_read_count(u32_at(self.bytes, self.at[READS_META] + 4 * i))).sum();
         RowsBytes {
             rows: self.n,
             fixed: self.at[SOURCE] - self.at[TASK],
             cold: self.at[TOMB] - self.at[SOURCE],
             reads: self.r,
-            read_count,
+            read_count: self.read_count,
             defines: self.at[END] - self.at[DEF_CELL],
             define_count: (self.at[DEF_DIGEST] - self.at[DEF_CELL]) / 4,
             tombs: self.at[READS] - self.at[TOMB],
@@ -945,11 +977,9 @@ impl<'a> CellsView<'a> {
             return Err(AnswerError::SegmentSize { segment, section: "columns" });
         }
         let cells = CellsView { bytes, n };
-        if kind == SegmentKind::Cells {
-            for (i, (_, moved)) in cells.all().enumerate() {
-                if moved.0 == 0 || moved > serial {
-                    return Err(AnswerError::Bounds { segment, section: "cell movement serial", at: i });
-                }
+        for (i, (_, moved)) in cells.all().enumerate() {
+            if moved.0 == 0 || moved > serial {
+                return Err(AnswerError::Bounds { segment, section: "cell movement serial", at: i });
             }
         }
         Ok(cells)
@@ -1052,11 +1082,15 @@ impl<'a> RunView<'a> {
         if total != Some(bytes.len()) {
             return Err(AnswerError::SegmentSize { segment, section: "columns" });
         }
+        // encode_run omits cancelled groups and emits no segment for an empty run.
+        if k == 0 || k > e {
+            return Err(AnswerError::Bounds { segment, section: "run groups", at: 0 });
+        }
         let run = RunView { bytes, k };
         let mut last = 0usize;
         for j in 0..=k {
             let start = run.start(j);
-            if start < last || start > e || (j == 0 && start != 0) || (j == k && start != e) {
+            if (j > 0 && start <= last) || start > e || (j == 0 && start != 0) || (j == k && start != e) {
                 return Err(AnswerError::Bounds { segment, section: "run starts", at: j });
             }
             last = start;
@@ -1195,5 +1229,66 @@ impl<'a> OwedView<'a> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_lists_cannot_wrap_the_read_count() {
+        assert_eq!(add_reads(usize::MAX - 1, 1), Ok(usize::MAX));
+        assert!(add_reads(usize::MAX - 1, 2).is_err());
+    }
+
+    #[test]
+    fn owed_cells_require_zero_padding_and_a_past_or_current_movement() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let kind = SegmentKind::OwedCells;
+        let bytes = with (alloc = alloc) { encode_cells(kind, &[(0, 1)], Serial(1)) };
+        let mut bytes = LinearGuard::new(bytes, |v: Vec<u8>| v.drop_with(alloc));
+        assert!(CellsView::open(&bytes, kind, 0).is_ok());
+        bytes[15] = 1;
+        assert!(CellsView::open(&bytes, kind, 0).is_err());
+        bytes[15] = 0;
+        for moved in [0, 2] {
+            bytes[CELLS_HEAD + 4] = moved;
+            assert!(CellsView::open(&bytes, kind, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn row_rejects_unused_read_bits_and_invalid_flags() {
+        let mut bytes = [0u8; ROWS_HEAD + crate::ROW_FIXED_BYTES + crate::ROW_COLD_BYTES + 5];
+        bytes[..4].copy_from_slice(&SEGMENT_MAGIC);
+        bytes[4..8].copy_from_slice(&FORMAT.to_le_bytes());
+        bytes[8] = SegmentKind::Rows.as_u8();
+        bytes[16] = 1;
+        bytes[HEAD] = 1;
+        bytes[HEAD + 8] = 5;
+        let at = rows_layout(1, 0, 5, 0).unwrap();
+        bytes[at[READS_META]..at[READS_META] + 4].copy_from_slice(&[2, 0, 0, 1]);
+        bytes[at[READS] + 4] = 2; // reads 0, 1
+        assert!(RowsView::open(&bytes, 0).is_ok());
+        bytes[at[READS] + 4] |= 4;
+        assert!(RowsView::open(&bytes, 0).is_err());
+        bytes[at[READS] + 4] = 2;
+        for flags in [Flags::UNMADE, 0x80] {
+            bytes[at[PHASE] + 1] = flags;
+            assert!(RowsView::open(&bytes, 0).is_err());
+        }
+    }
+
+    #[test]
+    fn run_cannot_hide_a_key_in_an_empty_group() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut entries = [(1, 0, 1), (2, 1, 1)];
+        let bytes = with (alloc = alloc) {
+            encode_run(SegmentKind::Run, &mut entries, RunSums::Request, Plant::None, Serial(1))
+        }.unwrap().unwrap();
+        let mut bytes = LinearGuard::new(bytes, |v: Vec<u8>| v.drop_with(alloc));
+        bytes[RUN_HEAD + 8 + 4] = 0; // starts [0, 0, 2] moves both postings to key 2
+        assert!(RunView::open(&bytes, SegmentKind::Run, 0).is_err());
     }
 }

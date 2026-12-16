@@ -11,7 +11,7 @@ use alloc::alloc::Global;
 use alloc::collections::VecDeque;
 
 use blaze_fetch::Digest;
-use blaze_manifest::lock::{Lock, LockPackage as Package, LockSource as Source};
+use blaze_manifest::lock::{Checksum, Lock, LockPackage as Package, LockSource as Source};
 
 use crate::advisory::{Database, Informational};
 use crate::date::Date;
@@ -20,7 +20,7 @@ use crate::policy::{Settings, Severity, judged};
 use crate::report::{DatabaseFacts, Finding, PinnedFacts, Report};
 use crate::source::{OutsidePath, PinRefused, Pinned, Trees, check};
 use crate::version::{affected, fix};
-use crate::yanked::{Yanked, yanked};
+use crate::yanked::{Yanked, inspect};
 use crate::{NOTICE, STALE_ACCEPTANCE, UNMAINTAINED, UNSOUND, VULNERABLE, WEAK_SOURCE_PIN, YANKED};
 
 /// The registries RustSec's advisories are of: crates.io, by either of its index urls.
@@ -227,8 +227,7 @@ pub fn audit(input: Input<'_>) -> Report {
         DatabaseInput::Read { path, tree, database } => {
             let mut elsewhere = 0usize;
             for (at, package) in lock.packages.iter().enumerate() {
-                let from_crates_io = matches!(&package.source, Source::Registry { .. }) && CRATES_IO.contains(&package.source_text.as_str());
-                if !from_crates_io {
+                if !package.source.is_crates_io() {
                     elsewhere += usize::from(!database.of(&package.name).is_empty() && package.source != Source::Path);
                     continue;
                 }
@@ -341,10 +340,25 @@ pub fn audit(input: Input<'_>) -> Report {
                 };
                 // The registry as `Cargo.lock` names it: its `source`, prefix and all.
                 let url = package.source_text.as_str();
+                let mut mismatch = false;
                 let said = match index.file(url, &package.name) {
                     None => Yanked::NotChecked("blaze has no index file of it".to_owned()),
-                    Some(bytes) => yanked(&package.name, &package.version.clone_in(Global), &bytes),
+                    Some(bytes) => inspect(&package.name, &package.version.clone_in(Global), &bytes, |sum| {
+                        if let Checksum::Sha256(locked) = &package.checksum {
+                            mismatch |= !sum.is_some_and(|text| locked.as_str().eq_ignore_ascii_case(text));
+                        }
+                    }),
                 };
+                if mismatch {
+                    let version = package.version.to_string();
+                    let mut finding = Finding::new(
+                        Severity::Error, WEAK_SOURCE_PIN, &package.name, &version,
+                        format!("SHA-256 for `{} {version}` in Cargo.lock disagrees with the index of `{url}`", package.name),
+                    );
+                    finding.title = "registry checksum mismatch".to_owned();
+                    finding.chain = chain(lock, &parent, at);
+                    findings.push(finding);
+                }
                 match said {
                     Yanked::No => {}
                     Yanked::Yes => {

@@ -623,6 +623,47 @@ struct Found<'l, 'a> {
     package: &'l RawPackage<'a>,
 }
 
+/// Identity at a known directory, before the graph lowers paths to a source kind.
+struct LocalPackage<'l, 'a> {
+    member: Option<usize>,
+    name: &'l str,
+    version: Option<&'l Text<'a>>,
+}
+
+impl<'l, 'a> LocalPackage<'l, 'a> {
+    fn validate(&self, dep: &RawDep<'a>, alloc: Alloc<'a>) -> Result<(), LayoutError<'a>> {
+        use blaze_semver::{Limits, Version, VersionReq};
+        if self.name != dep.package.as_ref().unwrap_or(&dep.key).as_str() {
+            return Err(LayoutError::Expected { at: dep.span, key: "package", kind: "the package at the dependency path" });
+        }
+        if let Some(req) = &dep.version {
+            let req = VersionReq::parse_in(req, Limits::CARGO, alloc)
+                .map_err(|_| LayoutError::Expected { at: dep.span, key: "version", kind: "a version requirement" })?;
+            let text = self.version.map_or("0.0.0", |v| v.as_str());
+            let version = Version::parse_in(text, Limits::CARGO, alloc)
+                .map_err(|_| LayoutError::Expected { at: dep.span, key: "path", kind: "a package with a valid version" })?;
+            if !req.matches(&version) {
+                return Err(LayoutError::Expected { at: dep.span, key: "version", kind: "satisfied by the package at the dependency path" });
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'l, 'a> Found<'l, 'a> {
+    fn local(&self, member: Option<usize>, ws: Option<&'l RawWorkspace<'a>>) -> Result<LocalPackage<'l, 'a>, LayoutError<'a>> {
+        let version = match &self.package.version {
+            RawVersion::Absent => None,
+            RawVersion::Written(version) => Some(version),
+            RawVersion::Inherited(span) => match ws.and_then(|ws| ws.version.as_ref()) {
+                Some(version) => Some(version),
+                None => return Err(LayoutError::NotInherited { at: *span, key: "version" }),
+            },
+        };
+        Ok(LocalPackage { member, name: self.package.name.as_str(), version })
+    }
+}
+
 /// Discovery order decides both target order and the first diagnostic. Keep the
 /// first occurrence of each name indexed separately from the ordered rows.
 struct TargetIndex<'a> {
@@ -837,12 +878,10 @@ impl<'l, 'a> Passing<'l, 'a> {
         }
         // Preserve discovery order for member IDs and duplicate diagnostics.
         let mut names = BTreeMap::new_in(alloc);
-        let mut member_ids = BTreeMap::new_in(alloc);
-        for (i, member) in members.iter().enumerate() {
+        for member in members.iter() {
             if let Some(first) = names.insert(member.package.name.as_str(), member.package.span) {
                 return Err(LayoutError::DuplicateName { first, second: member.package.span });
             }
-            member_ids.insert(member.dir.as_str(), i);
         }
         let root_raw = match &self.layout.manifests[root_id.0 as usize].1 {
             Answer::Read(raw) => Some(raw),
@@ -851,7 +890,7 @@ impl<'l, 'a> Passing<'l, 'a> {
         // Non-member path packages: `[patch.*]` entries in the root manifest, excluded path
         // dependencies of workspace members, and their transitive normal/build path dependencies.
         let mut path_found: Vec<(Found<'l, 'a>, Option<&'l RawWorkspace<'a>>, Text<'a>), Alloc<'a>> = Vec::new_in(alloc);
-        let mut patch_sources: BTreeMap<Text<'a>, Vec<Text<'a>, Alloc<'a>>, Alloc<'a>> = BTreeMap::new_in(alloc);
+        let mut patch_sources: BTreeMap<Text<'a>, Vec<(&Text<'a>, &RawDep<'a>), Alloc<'a>>, Alloc<'a>> = BTreeMap::new_in(alloc);
         let mut outside_patches: Vec<OutsidePatch<'a>, Alloc<'a>> = Vec::new_in(alloc);
         if self.layout.path_packages {
             // `seen_paths` maps dir -> `required` (`true` once visited as a required path or
@@ -870,11 +909,7 @@ impl<'l, 'a> Passing<'l, 'a> {
                     if let Some(path) = &patch.path {
                         if let Some(joined) = join(&root_dir, path, alloc) {
                             let entry = patch_sources.entry(joined.clone_in(alloc)).or_insert_with(|| Vec::new_in(alloc));
-                            // raw::read emits each unique [patch.<source>] table as one run.
-                            // Filtering by joined path keeps that source's aliases adjacent.
-                            if entry.last().is_none_or(|existing| existing.as_str() != source_key.as_str()) {
-                                entry.push(source_key.clone_in(alloc));
-                            }
+                            entry.push((source_key, patch));
                             visit.push((joined, false));
                         } else {
                             let package = patch.package.as_ref().unwrap_or(&patch.key);
@@ -943,36 +978,41 @@ impl<'l, 'a> Passing<'l, 'a> {
                 path_found.push((Found { dir, id, package }, pkg_ws, pkg_root_dir));
             }
         }
+        let mut locals = BTreeMap::new_in(alloc);
+        for (i, member) in members.iter().enumerate() {
+            locals.insert(member.dir.as_str(), member.local(Some(i), root_ws)?);
+        }
+        for (found, ws, _) in path_found.iter() {
+            locals.insert(found.dir.as_str(), found.local(None, *ws)?);
+        }
         let mut out = Vec::with_capacity_in(members.len(), alloc);
         for found in members.iter() {
-            match self.member(found, &member_ids, root_ws, &root_dir, MemberRole::Workspace)? {
-                Some(mut member) => {
-                    if let Some(sources) = patch_sources.get(member.dir.as_str()) {
-                        for src in sources.iter() {
-                            member.patched_from.push(src.clone_in(alloc));
-                        }
-                    }
-                    out.push(member);
-                }
+            match self.member(found, &locals, root_ws, &root_dir, MemberRole::Workspace)? {
+                Some(member) => out.push(member),
                 None => complete = false,
             }
         }
         let mut path_packages = Vec::with_capacity_in(path_found.len(), alloc);
         for (found, pkg_ws, pkg_root_dir) in path_found.iter() {
-            match self.member(found, &member_ids, *pkg_ws, pkg_root_dir, MemberRole::PathPackage)? {
-                Some(mut pkg) => {
-                    if let Some(sources) = patch_sources.get(pkg.dir.as_str()) {
-                        for src in sources.iter() {
-                            pkg.patched_from.push(src.clone_in(alloc));
-                        }
-                    }
-                    path_packages.push(pkg);
-                }
+            match self.member(found, &locals, *pkg_ws, pkg_root_dir, MemberRole::PathPackage)? {
+                Some(pkg) => path_packages.push(pkg),
                 None => complete = false,
             }
         }
         if !complete {
             return Ok(None);
+        }
+        for pkg in out.iter_mut().chain(path_packages.iter_mut()) {
+            if let Some(sources) = patch_sources.get(pkg.dir.as_str()) {
+                let local = locals.get(pkg.dir.as_str()).expect("every discovered package is indexed");
+                for &(src, patch) in sources.iter() {
+                    // Aliases from one source are adjacent. Validate every declaration before deduplicating.
+                    local.validate(patch, alloc)?;
+                    if pkg.patched_from.last().is_none_or(|existing| existing.as_str() != src.as_str()) {
+                        pkg.patched_from.push(src.clone_in(alloc));
+                    }
+                }
+            }
         }
         path_packages.sort_unstable_by(|a, b| a.dir.as_str().cmp(b.dir.as_str()));
         outside_patches.sort_unstable_by(|a, b| {
@@ -1137,7 +1177,7 @@ impl<'l, 'a> Passing<'l, 'a> {
     fn member(
         &mut self,
         found: &Found<'l, 'a>,
-        member_ids: &BTreeMap<&str, usize, Alloc<'a>>,
+        locals: &BTreeMap<&str, LocalPackage<'l, 'a>, Alloc<'a>>,
         ws: Option<&'l RawWorkspace<'a>>,
         root_dir: &str,
         role: MemberRole,
@@ -1217,14 +1257,8 @@ impl<'l, 'a> Passing<'l, 'a> {
                 return Err(LayoutError::BlazeEditionBuildScript { package: package.name.clone_in(alloc), root: build.root, at: build.span });
             }
         }
-        let version = match &package.version {
-            RawVersion::Absent => None,
-            RawVersion::Written(version) => Some(version.clone_in(alloc)),
-            RawVersion::Inherited(span) => match ws.and_then(|ws| ws.version.as_ref()) {
-                Some(version) => Some(version.clone_in(alloc)),
-                None => return Err(LayoutError::NotInherited { at: *span, key: "version" }),
-            },
-        };
+        let local = locals.get(found.dir.as_str()).expect("every discovered package is indexed");
+        let version = local.version.map(|v| v.clone_in(alloc));
         // The metadata, as cargo's normalization makes it (meta.rs).
         let mut values: [Text<'a>; 8] = core::array::from_fn(|_| String::new_in(alloc));
         for (at, raw) in package.meta.iter().enumerate() {
@@ -1263,7 +1297,7 @@ impl<'l, 'a> Passing<'l, 'a> {
             if role == MemberRole::PathPackage && dep.kind == DepKind::Dev {
                 continue;
             }
-            dependencies.push(self.dependency(dep, ws, root_dir, &found.dir, member_ids)?);
+            dependencies.push(self.dependency(dep, ws, root_dir, &found.dir, locals)?);
         }
         // cargo's implicit features: an optional dependency no feature names as `dep:<name>`
         // is a feature of its own name that turns it on, placed on the dependency's line (the
@@ -1622,7 +1656,7 @@ impl<'l, 'a> Passing<'l, 'a> {
         ws: Option<&'l RawWorkspace<'a>>,
         root_dir: &str,
         dir: &str,
-        member_ids: &BTreeMap<&str, usize, Alloc<'a>>,
+        locals: &BTreeMap<&str, LocalPackage<'l, 'a>, Alloc<'a>>,
     ) -> Result<Dependency<'a>, LayoutError<'a>> {
         let alloc = self.alloc();
         // An inherited one takes the root's entry, with this one's features added and its
@@ -1634,11 +1668,18 @@ impl<'l, 'a> Passing<'l, 'a> {
                 None => return Err(LayoutError::NotInherited { at: dep.span, key: "dependencies" }),
             },
         };
+        let package = from.package.as_ref().unwrap_or(&dep.key);
         let source = match (&from.path, &from.git) {
             (Some(path), _) => {
                 match join(base, path, alloc) {
-                    Some(joined) => match member_ids.get(joined.as_str()) {
-                        Some(&index) => Source::Member(index),
+                    Some(joined) => match locals.get(joined.as_str()) {
+                        Some(local) => {
+                            local.validate(from, alloc)?;
+                            match local.member {
+                                Some(index) => Source::Member(index),
+                                None => Source::Path(joined),
+                            }
+                        }
                         None => Source::Path(joined),
                     },
                     None => Source::Outside(path.clone_in(alloc)),
@@ -1656,11 +1697,7 @@ impl<'l, 'a> Passing<'l, 'a> {
                 features.push(feature.clone_in(alloc));
             }
         }
-        let package = match &from.package {
-            Some(package) => package.clone_in(alloc),
-            None => dep.key.clone_in(alloc),
-        };
-        if dep.workspace && dep.package.as_ref().is_some_and(|name| name != &package) {
+        if dep.workspace && dep.package.as_ref().is_some_and(|name| name != package) {
             return Err(LayoutError::Expected { at: dep.span, key: "package", kind: "the package named by the workspace dependency" });
         }
         let default_features = match dep.workspace {
@@ -1706,7 +1743,7 @@ impl<'l, 'a> Passing<'l, 'a> {
         };
         Ok(Dependency {
             name: dep.key.clone_in(alloc),
-            package,
+            package: package.clone_in(alloc),
             kind: dep.kind,
             target: dep.target.as_ref().map(|s| s.clone_in(alloc)),
             source,

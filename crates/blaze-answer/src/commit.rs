@@ -257,9 +257,12 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
             with alloc = alloc { Vec::with_capacity(cells.len()) },
             |v: Vec<(u32, u64)>| v.drop_with(alloc),
         );
-        for (cell, at) in cells.iter() {
+        for (i, (cell, at)) in cells.iter().enumerate() {
             if cell.0 >= self.cells() {
                 return Err(AnswerError::UnknownCell { cell: *cell });
+            }
+            if at.0 == 0 || *at > self.serial {
+                return Err(AnswerError::Bounds { segment: crate::ROOT, section: "owed cell movement serial", at: i });
             }
             with alloc = alloc { sorted.push((cell.0, at.0)); }
         }
@@ -375,6 +378,9 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
     pub fn put_row_from(&mut self, task: TaskId, row: &RowIn, reads: &[CellNo], defines: &[(CellNo, CellDigest)], from: Serial) -> Result<(), AnswerError> {
         if from > self.serial {
             return Err(AnswerError::RowSerial { task, serial: from });
+        }
+        if !crate::segment::valid_flags(row.flags) {
+            return Err(AnswerError::Bounds { segment: crate::ROOT, section: "row flags", at: usize::try_from(task.0).expect("task id fits in usize") });
         }
         self.give_value(task)?;
         self.known_task(row.file)?;
@@ -579,7 +585,16 @@ impl<'v, 'a, 'm> Commit<'v, 'a, 'm> {
             }
         }
         if !self.buffers.rows.is_empty() {
-            effects.push_segment(SegmentKind::Rows, with (alloc = alloc) { self.buffers.rows.encode(serial)? });
+            let bytes = LinearGuard::new(
+                with (alloc = alloc) { self.buffers.rows.encode(serial)? },
+                |v: Vec<u8>| v.drop_with(alloc),
+            );
+            // Zero-width read lists can exceed a 32-bit count across otherwise valid segments.
+            if usize::BITS == 32 {
+                let rows = crate::segment::RowsView::open(&bytes, 0)?;
+                self.last.rows_bytes().checked_add(rows.bytes())?;
+            }
+            effects.push_segment(SegmentKind::Rows, LinearGuard::dismiss(bytes));
         }
         if self.buffers.dict.tasks() > 0 || self.buffers.dict.cells() > 0 {
             effects.push_segment(SegmentKind::Dict, with (alloc = alloc) { self.buffers.dict.encode(serial) });
@@ -705,6 +720,29 @@ mod tests {
             findings: 0,
             record: Key(ContentId([4; 32])),
         }
+    }
+
+    #[test]
+    fn invalid_debt_cannot_replace_the_pending_set_or_hide_a_row() {
+        let heap = blaze_own::testing::heap();
+        let empty = AnswerView::empty(Plant::None, heap.shared());
+        let mut commit = Commit::new(&empty, Plant::None, heap.alloc());
+        let task = commit.task(Name { kind: Kind::BodyCheck, subject: ContentId([1; 32]) }).unwrap();
+        let cell = commit.cell(task, Cell([2; 16])).unwrap();
+        let owed = (cell, commit.serial());
+        commit.owe_cells(&[owed]).unwrap();
+        for at in [Serial(0), Serial(2)] {
+            assert!(matches!(commit.owe_cells(&[(cell, at)]), Err(AnswerError::Bounds { .. })));
+        }
+        for flags in [Flags(Flags::UNMADE), Flags(0x80)] {
+            let row = RowIn { flags, ..input(task) };
+            assert!(matches!(commit.put_row(task, &row, &[], &[]), Err(AnswerError::Bounds { .. })));
+        }
+        commit.put_row(task, &input(task), &[], &[]).unwrap();
+        let effects = commit.finish(&TreeDigest([3; 32]), &[], &LinesKey([0; 32])).unwrap();
+        let view = AnswerView::open(effects.root(), |at| segment(&effects, at.id), Plant::None, heap.shared()).unwrap();
+        assert!(view.owed_cells().eq([owed]));
+        assert_eq!(view.row(task).unwrap().flags(), Flags(0));
     }
 
     #[test]

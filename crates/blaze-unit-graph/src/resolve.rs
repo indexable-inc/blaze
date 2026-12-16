@@ -3,7 +3,7 @@
 //! reached whatever order the work is taken in (the property tests take it in drawn orders).
 
 use blaze_manifest::layout::{DepKind, ExtraKind};
-use blaze_manifest::lock::{Lock, LockId, LockSource};
+use blaze_manifest::lock::{GitReference, Lock, LockId, LockSource};
 use blaze_own::cap::{BTreeMap, CompactVec, Vec as CapVec};
 use blaze_own::{Alloc, DropWith, LinearGuard, String, swap_linear};
 
@@ -165,11 +165,39 @@ enum SourceKind {
     Git,
 }
 
-fn source_key<'s>(source: &'s LockSource<'_>) -> (SourceKind, &'s str) {
+fn repository(url: &str) -> &str {
+    let base = url.trim_end_matches('/');
+    base.strip_suffix(".git").unwrap_or(base)
+}
+
+fn git_key(url: &str) -> (SourceKind, &str, &str, &str) {
+    let (base, query) = url.split_once('?').unwrap_or((url, ""));
+    let (kind, value) = query.split_once('=').unwrap_or(("", ""));
+    (SourceKind::Git, repository(base), kind, value)
+}
+
+fn source_key<'s>(source: &'s LockSource<'_>) -> (SourceKind, &'s str, &'s str, &'s str) {
     match source {
-        LockSource::Path => (SourceKind::Path, ""),
-        LockSource::Registry { .. } => (SourceKind::Registry, ""),
-        LockSource::Git { url, .. } => (SourceKind::Git, url.trim_end_matches(".git")),
+        LockSource::Path => (SourceKind::Path, "", "", ""),
+        LockSource::Registry { .. } => (SourceKind::Registry, "", "", ""),
+        LockSource::Git { url, reference, .. } => {
+            let (kind, value) = match reference {
+                GitReference::DefaultBranch => ("", ""),
+                GitReference::Branch(s) => ("branch", s.as_str()),
+                GitReference::Tag(s) => ("tag", s.as_str()),
+                GitReference::Rev(s) => ("rev", s.as_str()),
+            };
+            (SourceKind::Git, repository(url), kind, value)
+        }
+    }
+}
+
+// A path inside a Git checkout belongs to that exact tree, even if another
+// dependency uses the same branch of the same repository at another commit.
+fn checkout<'s>(source: &'s LockSource<'_>) -> &'s str {
+    match source {
+        LockSource::Git { commit, .. } => commit.as_str(),
+        LockSource::Registry { .. } | LockSource::Path => "",
     }
 }
 
@@ -245,10 +273,25 @@ fn select_child<'a>(lock: &Lock<'a>, parent: LockId, ids: &[LockId], source: &De
             Ok(req) => Some(req),
             Err(_) => return CachedLock::InvalidRequirement,
         },
-        DepSource::Registry { req: None } | DepSource::Git { .. } | DepSource::Path | DepSource::OutsideAnchor { .. } => None,
+        DepSource::Registry { req: None } => Some(blaze_semver::VersionReq::star_in(alloc)),
+        DepSource::Git { .. } | DepSource::Path | DepSource::OutsideAnchor { .. } => None,
     };
-    // A singleton can be a replacement from any source. Its requirement still applies.
+    let key = |id: &LockId| source_key(&lock.package(*id).source);
+    let tree = |id: &LockId| (key(id), checkout(&lock.package(*id).source));
+    if matches!(source, DepSource::Path | DepSource::OutsideAnchor { .. }) && key(&parent).0 == SourceKind::Git {
+        let wanted = tree(&parent);
+        return unique(matching(ids, |id| tree(id).cmp(&wanted)));
+    }
+    // A singleton can be a replacement from another source. On the same repository
+    // the lock still has to identify the requested reference.
     if let [child] = ids {
+        if let DepSource::Git { url } = source {
+            let locked = source_key(&lock.package(*child).source);
+            let wanted = git_key(url);
+            if locked.0 == SourceKind::Git && locked.1 == wanted.1 && locked != wanted {
+                return CachedLock::Missing;
+            }
+        }
         return match req {
             Some(req) if !req.matches(&lock.package(*child).version) => CachedLock::Missing,
             Some(_) | None => CachedLock::Found(*child),
@@ -258,13 +301,15 @@ fn select_child<'a>(lock: &Lock<'a>, parent: LockId, ids: &[LockId], source: &De
         Some(req) => required(lock, row, req),
         None => unique(row),
     };
-    let key = |id: &LockId| source_key(&lock.package(*id).source);
     let kind = |want| matching(ids, |id| key(id).0.cmp(&want));
     let direct = match source {
-        DepSource::Path | DepSource::OutsideAnchor { .. } => return unique(kind(source_key(&lock.package(parent).source).0)),
+        DepSource::Path | DepSource::OutsideAnchor { .. } => {
+            let parent_key = key(&parent);
+            return unique(matching(ids, |id| key(id).cmp(&parent_key)));
+        }
         DepSource::Registry { .. } => choose(kind(SourceKind::Registry)),
         DepSource::Git { url } => {
-            let wanted = (SourceKind::Git, url.trim_end_matches(".git"));
+            let wanted = git_key(url);
             unique(matching(ids, |id| key(id).cmp(&wanted)))
         }
     };
@@ -442,7 +487,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
         let lock = self.lock;
         let key = |id: &LockId| {
             let p = lock.package(*id);
-            (p.name.as_str(), source_key(&p.source), !p.version.pre.is_empty(), &p.version, *id)
+            (p.name.as_str(), source_key(&p.source), checkout(&p.source), !p.version.pre.is_empty(), &p.version, *id)
         };
         let mut sorted = scratch(self.alloc);
         let row = if me.deps.windows(2).all(|pair| key(&pair[0]) <= key(&pair[1])) {
@@ -582,6 +627,11 @@ impl<'l, 'a> Resolution<'l, 'a> {
             // Resolver 1: a target-specific dependency's features count on every target.
             return true;
         }
+        // Layout may retain [build-dependencies] with build = false or no build.rs.
+        // No script unit consumes them, so they cannot contribute host features.
+        if dep.kind == DepKind::Build && package.build.is_none() {
+            return false;
+        }
         let (on_target, on_host) = self.holds.0[id.index()][e];
         match dep.kind == DepKind::Build || side == Side::Host {
             true => on_host,
@@ -642,7 +692,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             CachedLock::Ambiguous => {}
             CachedLock::PatchedGit => {
                 let DepSource::Git { url } = &dep.source else { unreachable!("only git replacements need narrowing") };
-                let key = (id, dep.package.as_str(), url.trim_end_matches(".git"));
+                let key = (id, dep.package.as_str(), git_key(url).1);
                 let hits = matching(st.patches.as_slice(), |&(parent, name, source, _)| (parent, name, source).cmp(&key));
                 if let [(_, _, _, child)] = hits {
                     return Ok(*child);
@@ -678,7 +728,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 if let Answer::Read(answer) = &self.answers[child.index()] {
                     let name = self.lock.package(child).name.as_str();
                     for url in answer.patched_from.iter() {
-                        patches.push((parent, name, url.trim_end_matches(".git"), child));
+                        patches.push((parent, name, repository(url), child));
                     }
                 }
             }
@@ -789,6 +839,18 @@ impl<'l, 'a> Resolution<'l, 'a> {
                 let id = node_id(n);
                 let Some(package) = self.facts(id, &mut st.needs) else { return Ok(()) };
                 st.visited[index] = true;
+                // Resolver 1 has one feature set. A script seed alone must not walk
+                // normal dependencies. Replay its features once the host library is reached.
+                if !self.decouple() && node_side(n) == Side::Host {
+                    let script = &st.feats.0[index - 1];
+                    if !script.is_empty() {
+                        for (f, def) in package.features.iter().enumerate() {
+                            if get(script, f) {
+                                st.work.push(Work::Value(n, V::Feature(&def.name), "host unit features"));
+                            }
+                        }
+                    }
+                }
                 for (e, dep) in package.deps.iter().enumerate() {
                     if !dep.optional && self.passes(id, package, node_side(n), e) {
                         st.work.push(Work::Edge(n, crate::low_u32(e)));
@@ -849,6 +911,10 @@ impl<'l, 'a> Resolution<'l, 'a> {
                     return Err(self.no_feature(package, name, by));
                 };
                 if set(&mut st.feats.0[index], f) {
+                    // The worklist may visit the host before this script feature arrives.
+                    if !self.decouple() && side == Side::Target && st.visited[index + 1] {
+                        st.work.push(Work::Value(node(id, Side::Host), V::Feature(name), by));
+                    }
                     for value in package.features[f].values.iter() {
                         st.work.push(Work::Value(n, V::of(value), &package.name));
                     }
@@ -997,6 +1063,13 @@ impl<'l, 'a> Resolution<'l, 'a> {
         // target's, and its crate name and root are made from it, never an empty text for a
         // kind its package lacks.
         let add = |id: LockId, target: Target<'s, 'a>, platform: Side, fside: Side, keys: &mut Scratch<'a, Key>, index: &mut BTreeMap<Key, u32>, tmp: &mut Scratch<'a, Tmp<'s, 'a>>| -> u32 {
+            // A seeded script and the script of its host library are the same
+            // resolver-1 unit. The reached host row includes both sets of features.
+            let fside = if !self.decouple() && target.kind() == Kind::BuildScript && st.visited[id.index() * 2 + 1] {
+                Side::Host
+            } else {
+                fside
+            };
             let key = Key::new(id, target.kind(), target.idx(), platform, fside);
             if let Some(&at) = index.get(&key) {
                 return at;
@@ -1286,6 +1359,7 @@ impl<'l, 'a> Resolution<'l, 'a> {
             for_host: key.platform == Side::Host,
             feature_side: match key.fside {
                 Side::Target => HostFeatureSide::Target,
+                Side::Host if !self.decouple() && key.kind == Kind::BuildScript => HostFeatureSide::Target,
                 Side::Host => HostFeatureSide::Host,
             },
             edition: package.edition,
@@ -1435,6 +1509,88 @@ struct Tmp<'s, 'a> {
     target: Target<'s, 'a>,
     deps: Scratch<'a, (Text<'a>, u32)>,
     build_script: Option<u32>,
+}
+
+#[test]
+fn git_path_sibling_must_share_its_parents_checkout() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let lock = Lock::read(br#"
+[[package]]
+name = "app"
+version = "1.0.0"
+source = "git+https://host/repo#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+[[package]]
+name = "foo"
+version = "1.0.0"
+source = "git+https://host/repo#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+[[package]]
+name = "foo"
+version = "1.0.0"
+source = "git+https://host/repo#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+"#, alloc).expect("lock");
+    let ids = [LockId(1), LockId(2)];
+    assert!(matches!(select_child(&lock, LockId(0), &ids, &DepSource::Path, alloc), CachedLock::Found(LockId(2))));
+    assert!(matches!(select_child(&lock, LockId(0), &ids[..1], &DepSource::Path, alloc), CachedLock::Missing));
+}
+
+#[test]
+fn omitted_registry_requirement_excludes_prereleases_like_star() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let lock = Lock::read(br#"
+[[package]]
+name = "foo"
+version = "1.0.0"
+source = "registry+https://host/index"
+[[package]]
+name = "foo"
+version = "2.0.0-rc.1"
+source = "registry+https://host/index"
+"#, alloc).expect("lock");
+    let source = DepSource::Registry { req: None };
+    let ids = [LockId(0), LockId(1)];
+    assert!(matches!(select_child(&lock, ids[0], &ids, &source, alloc), CachedLock::Found(LockId(0))));
+    assert!(matches!(select_child(&lock, ids[0], &ids[1..], &source, alloc), CachedLock::Missing));
+}
+
+#[test]
+fn renamed_git_dependencies_select_their_own_reference() {
+    use blaze_manifest::layout::{Entry, Layout, Pass as LayoutPass};
+    let alloc = blaze_own::testing::heap().alloc();
+    let mut layout = Layout::new("", alloc).expect("layout");
+    layout.manifest("Cargo.toml", Some(r#"
+[package]
+name = "app"
+[dependencies]
+alias = { package = "foo", git = "https://host/foo.git/", branch = "release/v1" }
+"#)).expect("manifest");
+    layout.listing("", Some(&[Entry { name: "Cargo.toml", is_dir: false }, Entry { name: "src", is_dir: true }]));
+    layout.listing("src", Some(&[Entry { name: "lib.rs", is_dir: false }]));
+    layout.listing("src/bin", None);
+    let LayoutPass::Done(units) = layout.pass().expect("layout") else { panic!("incomplete layout") };
+    let app = Package::from_member(&units.members[0], alloc);
+    let lock = Lock::read(br#"
+version = 4
+[[package]]
+name = "app"
+version = "0.0.0"
+dependencies = ["foo 1.0.0 (git+https://host/foo?tag=release%2Fv1)", "foo 1.0.0 (git+https://host/foo?branch=release%2Fv1)"]
+[[package]]
+name = "foo"
+version = "1.0.0"
+source = "git+https://host/foo?tag=release%2Fv1#aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+[[package]]
+name = "foo"
+version = "1.0.0"
+source = "git+https://host/foo?branch=release%2Fv1#bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+"#, alloc).expect("lock");
+    let target = TargetDesc::new("aarch64-apple-darwin", [CfgAtom::flag("unix", alloc)], alloc);
+    let mut roots = scratch(alloc);
+    roots.push(LockId(0));
+    let ask = Ask { roots, features: scratch(alloc), all_features: false, no_default_features: false, tests: false };
+    let mut res = Resolution::new(&lock, &target, &target, &ask, Resolver::V2, alloc);
+    assert!(matches!(select_child(&lock, LockId(0), &[LockId(1)], &app.deps[0].source, alloc), CachedLock::Missing));
+    res.member(LockId(0), app).expect("app");
+    assert!(matches!(res.pass(), Ok(Pass::Need(ids)) if ids.as_slice() == &[LockId(2)]));
 }
 
 #[test]
