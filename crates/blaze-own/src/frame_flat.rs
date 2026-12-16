@@ -396,7 +396,6 @@ fn clear_detaches_rows_before_panicking_item_drop() {
     use crate::{
         BrandedAlloc, UnmanagedLists,
         testing::{TestArena, TestArenaOpts, TestHeap},
-        with_brand,
     };
 
     struct PanicOnDrop;
@@ -416,14 +415,13 @@ fn clear_detaches_rows_before_panicking_item_drop() {
     assert!(frame.iter().next().is_none());
     drop(frame);
 
-    with_brand(|brand| {
-        let alloc = BrandedAlloc::new(TestHeap, brand);
+    BrandedAlloc::scope(TestHeap, |alloc| {
         let mut lists = UnmanagedLists::new();
-        lists.push_row(&alloc, [PanicOnDrop]);
+        lists.push_row(alloc, [PanicOnDrop]);
         assert!(catch_unwind(AssertUnwindSafe(|| lists.clear())).is_err());
         assert_eq!(lists.len(), 0);
         assert_eq!(lists.items_len(), 0);
         assert!(lists.iter().next().is_none());
-        lists.free(&alloc);
+        lists.free(alloc);
     });
 }

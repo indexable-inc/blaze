@@ -1,0 +1,53 @@
+{
+  "crate": "blaze-mem",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3884,
+  "fixed": [
+    {
+      "pr": 3884,
+      "lane": "H20",
+      "severity": "P0",
+      "summary": "Harden layout/alignment/redzone bounds, provenance reconstruction, pop-stack ABA, bounded reservations, unwind cleanup, and OS/huge error handling across 27 files",
+      "mechanism": "Added checked alignment rounding and redzone bounds in align/arena/hardened, reconstructed expanded pointer provenance in chunk_bump/frame/blocks/root, bounded nested frame grants and TLS telemetry restoration, atomic refusal publication via SpinMutex, serialized pop stack eliminating ABA UB, commit-before-claim reservations and circular queue reuse in chunks/pool/column/region/region_vec, stable boxed revision arenas, DropGuard unwind cleanup for AppendVec::try_extend_with, byte-width atomic copies in racy.rs, synchronized huge-page policy init, and explicit Windows/Unix decommit/release error handling.",
+      "files": [
+        "crates/blaze-mem/src/align.rs",
+        "crates/blaze-mem/src/align/tests.rs",
+        "crates/blaze-mem/src/append.rs",
+        "crates/blaze-mem/src/arena.rs",
+        "crates/blaze-mem/src/blocks.rs",
+        "crates/blaze-mem/src/chunk_bump.rs",
+        "crates/blaze-mem/src/chunks.rs",
+        "crates/blaze-mem/src/column.rs",
+        "crates/blaze-mem/src/error.rs",
+        "crates/blaze-mem/src/frame.rs",
+        "crates/blaze-mem/src/hardened.rs",
+        "crates/blaze-mem/src/host.rs",
+        "crates/blaze-mem/src/huge.rs",
+        "crates/blaze-mem/src/lib.rs",
+        "crates/blaze-mem/src/model.rs",
+        "crates/blaze-mem/src/os.rs",
+        "crates/blaze-mem/src/pool.rs",
+        "crates/blaze-mem/src/racy.rs",
+        "crates/blaze-mem/src/region.rs",
+        "crates/blaze-mem/src/region_vec.rs",
+        "crates/blaze-mem/src/revision.rs",
+        "crates/blaze-mem/src/root.rs",
+        "crates/blaze-mem/src/stack.rs",
+        "crates/blaze-mem/src/stack/links.rs",
+        "crates/blaze-mem/src/sync.rs",
+        "crates/blaze-mem/src/tag.rs",
+        "crates/blaze-mem/src/tests.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Canonical memory/arena/frame/pool allocator crate; zero open P0/P1 findings after H20 (#3884)."
+  },
+  "conclusions": [
+    "All Wave-2 P0/P1 memory safety, ABA, provenance, unwind, and OS error-handling bugs are closed in H20 (#3884); marked clean in H51 (#3899)."
+  ]
+}

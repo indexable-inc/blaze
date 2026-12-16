@@ -761,15 +761,14 @@ const _: () = {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{LinearGuard, Vec, testing, with_brand};
+    use crate::{LinearGuard, Vec, testing};
 
     #[test]
     fn bit_col_word_boundaries_push_get_set_pop_truncate_clear() {
         let base = testing::heap().alloc();
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(base, brand);
+        BrandedAlloc::scope(base, |alloc| {
             for &n in &[0usize, 1, 63, 64, 65, 127, 128, 129, 1000] {
-                let mut col = UnmanagedBitCol::with_capacity_in(&alloc, n);
+                let mut col = UnmanagedBitCol::with_capacity_in(alloc, n);
                 assert!(col.is_empty());
                 assert_eq!(col.len(), 0);
                 assert_eq!(col.get(0), None);
@@ -778,7 +777,7 @@ mod tests {
                 let mut expected = Vec::with_capacity_in(n, base);
                 for i in 0..n {
                     let v = (i % 3 == 0) || (i % 7 == 1);
-                    col.push(&alloc, v);
+                    col.push(alloc, v);
                     expected.push(v);
                 }
                 assert_eq!(col.len(), n);
@@ -834,13 +833,13 @@ mod tests {
                 assert_eq!(col.words().len(), 0);
                 assert_eq!(col.count_ones(), 0);
 
-                col.push(&alloc, true);
-                col.push(&alloc, false);
+                col.push(alloc, true);
+                col.push(alloc, false);
                 col.clear();
                 assert!(col.is_empty());
                 assert_eq!(col.words().len(), 0);
                 assert_eq!(col.count_ones(), 0);
-                col.free(&alloc);
+                col.free(alloc);
             }
         });
     }
@@ -848,10 +847,9 @@ mod tests {
     #[test]
     fn bit_col_from_elem_in_tail_mask_invariant() {
         let base = testing::heap().alloc();
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(base, brand);
+        BrandedAlloc::scope(base, |alloc| {
             for &n in &[0usize, 1, 63, 64, 65, 127, 128, 129, 1000] {
-                let all_true = UnmanagedBitCol::from_elem_in(&alloc, true, n);
+                let all_true = UnmanagedBitCol::from_elem_in(alloc, true, n);
                 assert_eq!(all_true.len(), n);
                 assert_eq!(all_true.count_ones(), n, "from_elem_in(true, {n}) leaked high bits");
                 assert_eq!(all_true.count_zeros(), 0);
@@ -861,53 +859,52 @@ mod tests {
                     count += 1;
                 }
                 assert_eq!(count, n);
-                all_true.free(&alloc);
+                all_true.free(alloc);
 
-                let all_false = UnmanagedBitCol::from_elem_in(&alloc, false, n);
+                let all_false = UnmanagedBitCol::from_elem_in(alloc, false, n);
                 assert_eq!(all_false.len(), n);
                 assert_eq!(all_false.count_ones(), 0);
                 assert_eq!(all_false.count_zeros(), n);
                 assert_eq!(all_false.iter_ones().next(), None);
-                all_false.free(&alloc);
+                all_false.free(alloc);
             }
 
-            let c65 = UnmanagedBitCol::from_elem_in(&alloc, true, 65);
+            let c65 = UnmanagedBitCol::from_elem_in(alloc, true, 65);
             assert_eq!(c65.words(), &[!0u64, 1u64]);
             assert_eq!(c65.count_ones(), 65);
-            c65.free(&alloc);
+            c65.free(alloc);
         });
     }
 
     #[test]
     fn bit_col_and_or_with() {
         let base = testing::heap().alloc();
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(base, brand);
+        BrandedAlloc::scope(base, |alloc| {
             let n = 195usize;
-            let mut a = UnmanagedBitCol::with_capacity_in(&alloc, n);
-            let mut b = UnmanagedBitCol::with_capacity_in(&alloc, n);
+            let mut a = UnmanagedBitCol::with_capacity_in(alloc, n);
+            let mut b = UnmanagedBitCol::with_capacity_in(alloc, n);
             for i in 0..n {
-                a.push(&alloc, i % 2 == 0);
-                b.push(&alloc, i % 3 == 0);
+                a.push(alloc, i % 2 == 0);
+                b.push(alloc, i % 3 == 0);
             }
 
-            let mut anded = a.clone_in(&alloc);
+            let mut anded = a.clone_in(alloc);
             anded.and_with(&b);
             for i in 0..n {
                 assert_eq!(anded.get(i), Some(i % 6 == 0), "and at {i}");
             }
             assert_eq!(anded.count_ones(), (0..n).filter(|i| i % 6 == 0).count());
-            anded.free(&alloc);
+            anded.free(alloc);
 
-            let mut ored = a.clone_in(&alloc);
+            let mut ored = a.clone_in(alloc);
             ored.or_with(&b);
             for i in 0..n {
                 assert_eq!(ored.get(i), Some(i % 2 == 0 || i % 3 == 0), "or at {i}");
             }
             assert_eq!(ored.count_ones(), (0..n).filter(|i| i % 2 == 0 || i % 3 == 0).count());
-            ored.free(&alloc);
-            a.free(&alloc);
-            b.free(&alloc);
+            ored.free(alloc);
+            a.free(alloc);
+            b.free(alloc);
         });
     }
 
@@ -915,10 +912,9 @@ mod tests {
     #[should_panic(expected = "length mismatch")]
     fn bit_col_and_with_panics_on_length_mismatch() {
         let base = testing::heap().alloc();
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(base, brand);
-            let mut a = LinearGuard::new(UnmanagedBitCol::from_elem_in(&alloc, true, 64), |c| c.free(&alloc));
-            let b = LinearGuard::new(UnmanagedBitCol::from_elem_in(&alloc, true, 65), |c| c.free(&alloc));
+        BrandedAlloc::scope(base, |alloc| {
+            let mut a = LinearGuard::new(UnmanagedBitCol::from_elem_in(alloc, true, 64), |c| c.free(alloc));
+            let b = LinearGuard::new(UnmanagedBitCol::from_elem_in(alloc, true, 65), |c| c.free(alloc));
             a.and_with(&b);
         });
     }
@@ -927,10 +923,9 @@ mod tests {
     #[should_panic(expected = "length mismatch")]
     fn bit_col_or_with_panics_on_length_mismatch() {
         let base = testing::heap().alloc();
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(base, brand);
-            let mut a = LinearGuard::new(UnmanagedBitCol::from_elem_in(&alloc, false, 64), |c| c.free(&alloc));
-            let b = LinearGuard::new(UnmanagedBitCol::from_elem_in(&alloc, false, 65), |c| c.free(&alloc));
+        BrandedAlloc::scope(base, |alloc| {
+            let mut a = LinearGuard::new(UnmanagedBitCol::from_elem_in(alloc, false, 64), |c| c.free(alloc));
+            let b = LinearGuard::new(UnmanagedBitCol::from_elem_in(alloc, false, 65), |c| c.free(alloc));
             a.or_with(&b);
         });
     }
@@ -938,9 +933,8 @@ mod tests {
     #[test]
     fn bit_col_iter_ones_sparse_across_zero_words() {
         let base = testing::heap().alloc();
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(base, brand);
-            let mut col = UnmanagedBitCol::from_elem_in(&alloc, false, 1000);
+        BrandedAlloc::scope(base, |alloc| {
+            let mut col = UnmanagedBitCol::from_elem_in(alloc, false, 1000);
             let targets = [0usize, 1, 63, 64, 65, 255, 256, 513, 999];
             for &idx in &targets {
                 col.set(idx, true);
@@ -952,30 +946,29 @@ mod tests {
             assert_eq!(got.as_slice(), &targets);
             assert_eq!(col.count_ones(), targets.len());
             assert_eq!(col.count_zeros(), 1000 - targets.len());
-            col.free(&alloc);
+            col.free(alloc);
         });
     }
 
     #[test]
     fn small_tag_col_1_2_4_round_trips_across_word_boundaries() {
         let base = testing::heap().alloc();
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(base, brand);
+        BrandedAlloc::scope(base, |alloc| {
 
             let mut c1 = UnmanagedSmallTagCol::<1>::new();
             for i in 0..200usize {
-                c1.push(&alloc, (i & 1) as u8);
+                c1.push(alloc, (i & 1) as u8);
             }
             assert_eq!(c1.words().len(), 200usize.div_ceil(64));
             for i in 0..200usize {
                 assert_eq!(c1.get(i), Some((i & 1) as u8));
             }
-            c1.free(&alloc);
+            c1.free(alloc);
 
             for &n in &[0usize, 1, 31, 32, 33, 63, 64, 65, 300] {
-                let mut c2 = UnmanagedSmallTagCol::<2>::with_capacity_in(&alloc, n);
+                let mut c2 = UnmanagedSmallTagCol::<2>::with_capacity_in(alloc, n);
                 for i in 0..n {
-                    c2.push(&alloc, (i % 4) as u8);
+                    c2.push(alloc, (i % 4) as u8);
                 }
                 assert_eq!(c2.len(), n);
                 assert_eq!(c2.words().len(), n.div_ceil(32));
@@ -994,8 +987,8 @@ mod tests {
                 let cut = n / 2;
                 c2.truncate(cut);
                 assert_eq!(c2.len(), cut);
-                c2.push(&alloc, 0);
-                c2.push(&alloc, 2);
+                c2.push(alloc, 0);
+                c2.push(alloc, 2);
                 assert_eq!(c2.get(cut), Some(0));
                 assert_eq!(c2.get(cut + 1), Some(2));
                 assert_eq!(c2.pop(), Some(2));
@@ -1003,13 +996,13 @@ mod tests {
 
                 c2.clear();
                 assert!(c2.is_empty());
-                c2.free(&alloc);
+                c2.free(alloc);
             }
 
             for &n in &[0usize, 1, 15, 16, 17, 31, 32, 33, 300] {
-                let mut c4 = UnmanagedSmallTagCol::<4>::with_capacity_in(&alloc, n);
+                let mut c4 = UnmanagedSmallTagCol::<4>::with_capacity_in(alloc, n);
                 for i in 0..n {
-                    c4.push(&alloc, (i % 16) as u8);
+                    c4.push(alloc, (i % 16) as u8);
                 }
                 assert_eq!(c4.len(), n);
                 assert_eq!(c4.words().len(), n.div_ceil(16));
@@ -1028,10 +1021,10 @@ mod tests {
                 if n > 0 {
                     let popped = c4.pop();
                     assert_eq!(popped, Some((15 - ((n - 1) % 16)) as u8));
-                    c4.push(&alloc, 0);
+                    c4.push(alloc, 0);
                     assert_eq!(c4.get(n - 1), Some(0));
                 }
-                c4.free(&alloc);
+                c4.free(alloc);
             }
         });
     }
@@ -1040,10 +1033,9 @@ mod tests {
     #[should_panic(expected = "out of range")]
     fn small_tag_col_panics_on_tag_overflow() {
         let base = testing::heap().alloc();
-        with_brand(|brand| {
-            let alloc = BrandedAlloc::new(base, brand);
-            let mut c2 = LinearGuard::new(UnmanagedSmallTagCol::<2>::new(), |c| c.free(&alloc));
-            c2.push(&alloc, 4);
+        BrandedAlloc::scope(base, |alloc| {
+            let mut c2 = LinearGuard::new(UnmanagedSmallTagCol::<2>::new(), |c| c.free(alloc));
+            c2.push(alloc, 4);
         });
     }
 
@@ -1051,26 +1043,25 @@ mod tests {
     fn bit_col_and_small_tag_col_handle_allocation_failures() {
         let base = testing::heap().alloc();
         let events = testing::every_failure(&base, |raw_alloc| {
-            with_brand(|brand| {
-                let alloc = BrandedAlloc::new(raw_alloc, brand);
+            BrandedAlloc::scope(raw_alloc, |alloc| {
                 let mut b = LinearGuard::new(
-                    UnmanagedBitCol::try_from_elem_in(&alloc, true, 130)?,
-                    |c| c.free(&alloc),
+                    UnmanagedBitCol::try_from_elem_in(alloc, true, 130)?,
+                    |c| c.free(alloc),
                 );
-                b.try_push(&alloc, false)?;
-                b.try_push(&alloc, true)?;
-                let copy = b.try_clone_in(&alloc)?;
-                copy.free(&alloc);
+                b.try_push(alloc, false)?;
+                b.try_push(alloc, true)?;
+                let copy = b.try_clone_in(alloc)?;
+                copy.free(alloc);
 
                 let mut t = LinearGuard::new(
-                    UnmanagedSmallTagCol::<4>::try_with_capacity_in(&alloc, 33)?,
-                    |c| c.free(&alloc),
+                    UnmanagedSmallTagCol::<4>::try_with_capacity_in(alloc, 33)?,
+                    |c| c.free(alloc),
                 );
                 for i in 0..40usize {
-                    t.try_push(&alloc, (i % 16) as u8)?;
+                    t.try_push(alloc, (i % 16) as u8)?;
                 }
-                let tcopy = t.try_clone_in(&alloc)?;
-                tcopy.free(&alloc);
+                let tcopy = t.try_clone_in(alloc)?;
+                tcopy.free(alloc);
                 Ok::<_, AllocFailure>(())
             })
         })

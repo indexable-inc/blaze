@@ -1,0 +1,37 @@
+{
+  "crate": "blaze-format",
+  "status": "dirty",
+  "wave": 2,
+  "last_pr": 3884,
+  "fixed": [
+    {
+      "pr": 3884,
+      "lane": "H20",
+      "severity": "P1",
+      "summary": "Harden BZWC01 wire_codec against allocation bombs, unvalidated pre-allocation, >4 GiB LZ distance truncation, and non-exhaustive PayloadKind matches",
+      "mechanism": "Enforced host and aligned-layout bounds before allocating, delayed allocation until structural header validation succeeds, switched LZ output to incremental growth, recovered modular >4 GiB LZ distances, and matched PayloadKind exhaustively.",
+      "files": [
+        "crates/blaze-format/src/wire_codec.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P1",
+      "summary": "decode_record calls infallible AlignedIn::copy_from(raw.as_slice(), alloc), which panics on allocator refusal instead of returning WireCodecError; replace once blaze-format-core adds fallible AlignedIn::try_copy_from",
+      "files": [
+        "crates/blaze-format/src/wire_codec.rs"
+      ],
+      "blocked_by": "blaze-format-core: add fallible AlignedIn::try_copy_from constructor"
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Wire codec and persisted format facade over blaze-format-core; wire_codec hardened in H20 (#3884), only blocked on fallible AlignedIn::try_copy_from in blaze-format-core."
+  },
+  "conclusions": [
+    "BZWC01 wire_codec pre-allocation bounds, incremental LZ growth, >4 GiB modular distance recovery, and exhaustive PayloadKind matching landed in H20 (#3884).",
+    "Remaining OOM-panic seam in decode_record is caused by infallible AlignedIn::copy_from in blaze-format-core/src/writer.rs; tracked as open P1 blocked on blaze-format-core (#3899)."
+  ]
+}

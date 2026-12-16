@@ -60,12 +60,13 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
     }
 
     /// After `let` statement `s` bound its pattern (its bindings are `vars[from..]`): when it is
-    /// a `super let`, moves them to the scope the module's rule names; `e` is where a refusal
-    /// points.
-    pub(crate) fn place_super_let(&mut self, s: StmtId, from: usize, e: ExprId) -> Result<(), Refusal> {
+    /// a `super let`, moves them to the scope the module's rule names. Only an initializer
+    /// opens a temporary scope of its own.
+    pub(crate) fn place_super_let(&mut self, s: StmtId, from: usize, init: Option<ExprId>) -> Result<(), Refusal> {
         if !self.is_super_let(s) {
             return Ok(());
         }
+        let e = self.body.root;
         if from > self.vars.len() {
             return self.refuse(Form::Malformed, e);
         }
@@ -73,9 +74,6 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         if n == 0 {
             return Ok(());
         }
-        let Ok(count) = u32::try_from(n) else {
-            return self.refuse(Form::Bound, e);
-        };
         let Some(&block) = self.super_blocks.get(&s.0) else {
             return self.refuse(Form::Malformed, e);
         };
@@ -95,44 +93,46 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                 if m > from {
                     return self.refuse(Form::Malformed, block);
                 }
-                // vars[from..from + n] to vars[m..m + n]; every scope opened from `d` on starts
-                // `n` later.
-                self.vars.as_mut_slice()[m..].rotate_right(n);
-                for x in self.scope_marks.iter_mut().skip(d) {
-                    let Some(next) = x.checked_add(count) else {
-                        return self.refuse(Form::Bound, block);
-                    };
-                    *x = next;
-                }
+                // The parent cannot bind another ordinary local before its
+                // child closes. Queue only these bindings, leaving every
+                // physical scope boundary and younger binding in place.
+                self.var_tails[d].extend_from_slice(&self.vars[from..]);
+                self.var_tail_count += n;
+                self.vars.truncate(from);
             }
             None => {
-                // The innermost temporary scope is the `super let` statement's own (its
-                // `CloseTemps` follows `LetInit`); the one under it holds the block.
                 let k = self.temp_marks.len();
-                if k < 2 {
+                if k == 0 || (init.is_some() && k < 2) {
                     return self.refuse(Form::SuperLet, block);
                 }
-                let m = self.temp_marks[k - 1] as usize;
-                if m > self.temps.locals.len() {
-                    return self.refuse(Form::Malformed, block);
-                }
-                self.temps.extend_from_slice(&self.vars.as_slice()[from..]);
-                self.vars.truncate(from);
-                self.temps.locals.as_mut_slice()[m..].rotate_right(n);
-                self.temps.reindex(m);
-                let Some(next) = self.temp_marks[k - 1].checked_add(count) else {
-                    return self.refuse(Form::Bound, block);
-                };
-                self.temp_marks[k - 1] = next;
-                // A variable scope opened inside temporary scope `k - 2` (the block's, so after
-                // its temporaries so far) has these `n` around it too (`Lower::scope_temps`).
-                for x in self.scope_temps.iter_mut() {
-                    if x.1 as usize > k - 2 {
-                        let Some(next) = x.0.checked_add(count) else {
-                            return self.refuse(Form::Bound, block);
-                        };
-                        x.0 = next;
+                let depth = if init.is_some() {
+                    // CloseTemps follows LetInit. Move only the initializer's
+                    // mark past the bindings, keeping its temporaries above it.
+                    let m = self.temp_marks[k - 1] as usize;
+                    if m > self.temps.len() || self.temps.insertions.last().is_some_and(|x| x.logical >= m) {
+                        return self.refuse(Form::Malformed, block);
                     }
+                    let Ok(count) = u32::try_from(n) else { return self.refuse(Form::Bound, block) };
+                    let Some(next) = self.temp_marks[k - 1].checked_add(count) else {
+                        return self.refuse(Form::Bound, block);
+                    };
+                    self.temps.insert_before_temps(k, m, &self.vars[from..]);
+                    self.temp_marks[k - 1] = next;
+                    k - 1
+                } else {
+                    // The top mark already belongs to the enclosing statement.
+                    // Append inside it so CloseTemps ends these bindings too.
+                    self.temps.extend_from_slice(&self.vars[from..]);
+                    k
+                };
+                self.vars.truncate(from);
+                // Only variable scopes opened inside the destination frame
+                // gain these surrounding temporaries (one or two depths).
+                if self.temp_growth.len() <= k {
+                    self.temp_growth.resize(k + 1, 0);
+                }
+                for d in depth..=k {
+                    self.temp_growth[d] += n;
                 }
             }
         }

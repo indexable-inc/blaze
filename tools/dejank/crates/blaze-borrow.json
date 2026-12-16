@@ -1,8 +1,8 @@
 {
   "crate": "blaze-borrow",
   "status": "dirty",
-  "wave": 1,
-  "last_pr": 3872,
+  "wave": 3,
+  "last_pr": 3899,
   "fixed": [
     {
       "pr": 3872,
@@ -19,22 +19,67 @@
         "crates/blaze-borrow/src/relate.rs",
         "crates/blaze-borrow/src/tests.rs"
       ]
+    },
+    {
+      "pr": 3884,
+      "lane": "H20",
+      "severity": "P1",
+      "summary": "Close Wave-2 quadratic cliffs and soundness gaps across inst, relate, and lower (excluding lower/linear.rs)",
+      "mechanism": "Added indexed sparse bindings, shared fully-bound ranges, checked binder arity/isolation, directional origin hubs, indexed layouts and control-flow targets, prefix indexes, equality stars, memoized capture widths, complete outlives graph traversal replacing the 16-node cutoff, and exhaustive enum matching across 17 files.",
+      "files": [
+        "crates/blaze-borrow/src/inst.rs",
+        "crates/blaze-borrow/src/lower/await_call.rs",
+        "crates/blaze-borrow/src/lower/callee_value.rs",
+        "crates/blaze-borrow/src/lower/capture_places.rs",
+        "crates/blaze-borrow/src/lower/closure.rs",
+        "crates/blaze-borrow/src/lower/coroutine.rs",
+        "crates/blaze-borrow/src/lower/generic_call.rs",
+        "crates/blaze-borrow/src/lower/grain.rs",
+        "crates/blaze-borrow/src/lower/mod.rs",
+        "crates/blaze-borrow/src/lower/one_call.rs",
+        "crates/blaze-borrow/src/lower/param_outlives.rs",
+        "crates/blaze-borrow/src/lower/pattern_forms.rs",
+        "crates/blaze-borrow/src/lower/super_let.rs",
+        "crates/blaze-borrow/src/lower/variance.rs",
+        "crates/blaze-borrow/src/relate.rs",
+        "crates/blaze-borrow/src/self_ref.rs",
+        "crates/blaze-borrow/src/types.rs"
+      ]
+    },
+    {
+      "pr": 3899,
+      "lane": "H51",
+      "severity": "P1",
+      "summary": "Eliminate remaining 4 Wave-3 quadratic cliffs (speculative inst copying, coroutine cancel drops, super_let suffix rotation, and structural candidate scans)",
+      "mechanism": "Replaced speculative higher-ranked substitution cloning with epoch snapshots and sparse delta rollback/commit logs in inst.rs; coalesced coroutine cancellation drops into shared LIFO delta-block chains with checkpoint invalidation to prevent both O(K*L) drop facts and O(L^2) per-block suspend bitset work; replaced super_let suffix rotation with deferred variable tails, temporary insertion logs, and lazy scope offsets (also fixing uninitialized super let scoping); added deterministic structural hashing, ordered candidate buckets, exact collision checks, and isolated per-row comparison fuel across grain.rs, param_outlives.rs, one_call.rs, relate.rs, and inst.rs.",
+      "files": [
+        "crates/blaze-borrow/src/inst.rs",
+        "crates/blaze-borrow/src/lower/coroutine.rs",
+        "crates/blaze-borrow/src/lower/grain.rs",
+        "crates/blaze-borrow/src/lower/mod.rs",
+        "crates/blaze-borrow/src/lower/one_call.rs",
+        "crates/blaze-borrow/src/lower/param_outlives.rs",
+        "crates/blaze-borrow/src/lower/super_let.rs",
+        "crates/blaze-borrow/src/lower/tests/coroutine_tests.rs",
+        "crates/blaze-borrow/src/relate.rs"
+      ]
     }
   ],
   "open": [
     {
       "severity": "P1",
-      "summary": "Fix linear.rs false positives (in flight in HC12)",
+      "summary": "Fix linear.rs false positives (in flight in HC12; excluded from H20 and H51)",
       "files": [
         "crates/blaze-borrow/src/lower/linear.rs"
       ],
-      "blocked_by": null
+      "blocked_by": "HC12"
     },
     {
-      "severity": "P1",
-      "summary": "Eliminate Wave-2 quadratic cliffs in blaze-borrow (in flight in H20)",
+      "severity": "P2",
+      "summary": "Shared coroutine cancellation drop blocks retain the first suspension point's diagnostic span when a later await drops the same prefix, and unresolved alias rows in one_call.rs still fall back to deferred scans",
       "files": [
-        "crates/blaze-borrow/src/"
+        "crates/blaze-borrow/src/lower/coroutine.rs",
+        "crates/blaze-borrow/src/lower/one_call.rs"
       ],
       "blocked_by": null
     }
@@ -42,9 +87,11 @@
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "Core borrow checker crate; HC12 and H20 active."
+    "notes": "Core borrow checker crate; Wave-2 (H20) and Wave-3 (H51) P0/P1 items outside lower/linear.rs are resolved; HC12 owns lower/linear.rs."
   },
   "conclusions": [
-    "6 P0 soundness holes in relate and lower are closed and regression-tested (#3872)."
+    "6 P0 soundness holes in relate and lower are closed and regression-tested (#3872).",
+    "Wave-2 soundness and quadratic-cliff fixes outside lower/linear.rs landed in H20 (#3884).",
+    "All 4 Wave-3 quadratic cliffs in inst.rs, lower/coroutine.rs, lower/super_let.rs, and lower/{grain,param_outlives,one_call}.rs are eliminated by construction in H51 (#3899); crate awaits HC12 linear.rs landing for clean sign-off."
   ]
 }

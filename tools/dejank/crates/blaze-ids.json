@@ -1,0 +1,33 @@
+{
+  "crate": "blaze-ids",
+  "status": "clean",
+  "wave": 2,
+  "last_pr": 3884,
+  "fixed": [
+    {
+      "pr": 3884,
+      "lane": "H20",
+      "severity": "P1",
+      "summary": "Enforce checked bitmap/extent/batch/reservation arithmetic, poisoned partial key digest protection, bounded domain-cache probing, and exhaustive enum matching",
+      "mechanism": "Checked bitmap, isize::MAX extent, batch, and reservation arithmetic; poisoned partial key digests on failure or unwind; bounded domain-cache probing with uncached fallback; replaced finite-enum wildcards with exhaustive matches across all 7 files.",
+      "files": [
+        "crates/blaze-ids/src/bits.rs",
+        "crates/blaze-ids/src/data.rs",
+        "crates/blaze-ids/src/each.rs",
+        "crates/blaze-ids/src/extent.rs",
+        "crates/blaze-ids/src/key.rs",
+        "crates/blaze-ids/src/keyed.rs",
+        "crates/blaze-ids/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Canonical identifier, bitmap, extent, and content-key crate; zero open P0/P1 findings after H20 (#3884)."
+  },
+  "conclusions": [
+    "All Wave-2 checked-arithmetic, digest-poisoning, bounded-probing, and exhaustive-match fixes landed in H20 (#3884); marked clean in H51 (#3899)."
+  ]
+}

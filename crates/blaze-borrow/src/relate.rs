@@ -28,6 +28,7 @@
 
 use core::alloc::Allocator;
 use core::cell::Cell;
+use core::hash::{Hash, Hasher};
 
 use blaze_flow::flow::Origin;
 use blaze_own::Vec;
@@ -296,7 +297,7 @@ enum AskAt<'c> {
 }
 
 /// [`AskArgs`] over a walk: each argument followed through its environment and compared with a
-/// row's type erased (`Walk::erased`), within one step budget for the whole ask.
+/// row's type erased (`Walk::erased`), within one step budget per candidate.
 struct Keyer<'k, 'w, 'c, A: Allocator + Copy> {
     walk: &'k Walk<'w, 'c, A>,
     at: AskAt<'c>,
@@ -348,13 +349,142 @@ impl<'c, A: Allocator + Copy> Keyer<'_, '_, 'c, A> {
     }
 }
 
+/// Deterministic FNV-1a over table-independent node shapes. A hash only
+/// selects a bucket. The relation still verifies every candidate in it.
+#[derive(Clone, Copy)]
+pub(crate) struct StructuralHash(u64);
+
+impl StructuralHash {
+    pub(crate) fn new() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+}
+
+impl Hasher for StructuralHash {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+/// Incremental prefix key shared by selection rows and substituted asks.
+/// Mirror Walk::erased, including the const children absent from region
+/// walks. Open structures can match loosely outside their exact bucket.
+pub(crate) struct SelectionKey {
+    hash: StructuralHash,
+    open: bool,
+    left: u32,
+}
+
+impl SelectionKey {
+    pub(crate) fn new() -> Self {
+        Self { hash: StructuralHash::new(), open: false, left: MOST_WALK_STEPS }
+    }
+
+    pub(crate) fn prefix(&self) -> (u64, bool) {
+        (self.hash.finish(), self.open)
+    }
+
+    pub(crate) fn push_row(&mut self, ty: PTy, types: &dyn RegionTypes) -> Option<()> {
+        let side = Side { ty, slots: Slots::Caller(crate::SlotRange::EMPTY) };
+        self.push(side, |s| Some((s, types)))
+    }
+
+    fn push<'c>(&mut self, root: Side<'c>, resolve: impl Fn(Side<'c>) -> Option<(Side<'c>, &'c dyn RegionTypes)>) -> Option<()> {
+        // One pending parent per level. A deeper tree stays unindexed so
+        // Walk::erased can report Unknown at its normal depth bound.
+        let mut stack = [None; 256];
+        let mut depth = 0usize;
+        let mut next = Some(root);
+        loop {
+            if let Some(side) = next.take() {
+                self.left = self.left.checked_sub(1)?;
+                let (s, types) = resolve(side)?;
+                let Ok(node) = types.node(s.ty) else { return None };
+                self.open |= matches!(node, PNode::Alias { .. } | PNode::Infer | PNode::Error | PNode::Pat(..))
+                    || (matches!(s.slots, Slots::Sig { .. }) && matches!(node, PNode::ConstParam(_)));
+                // BodyTypes compares local closures and coroutines by owner
+                // and ordinal alone. Their capture slots have no children.
+                let mut shape = blaze_typeck::node_shape(node);
+                if let PNode::Closure { args, .. } | PNode::Coroutine { args, .. } = &mut shape {
+                    args.len = 0;
+                }
+                let kids = match node {
+                    PNode::ConstValue { ty, .. } => Kids::One(ty),
+                    PNode::Closure { .. } | PNode::Coroutine { .. } | PNode::Future(..) => {
+                        self.open = true;
+                        Kids::None
+                    }
+                    PNode::Infer | PNode::Error => Kids::None,
+                    PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
+                    | PNode::Never | PNode::Tuple(_) | PNode::Record(..) | PNode::Union(_) | PNode::Ref(..)
+                    | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Array(..) | PNode::Slice(_) | PNode::Pat(..)
+                    | PNode::Adt(..) | PNode::FnDef(..) | PNode::FnPtr(..) | PNode::Param(_) | PNode::Alias { .. }
+                    | PNode::Opaque(..) | PNode::ConstParam(_) | PNode::Dynamic(_) | PNode::ExTrait(..)
+                    | PNode::ExProj { .. } | PNode::ExAuto(_) | PNode::Foreign(_) => {
+                        let Ok(kids) = types.kids(s.ty) else { return None };
+                        kids
+                    }
+                };
+                // ExtendedTypes can supply a substituted projection's kids.
+                if let PNode::ExProj { args, .. } = &mut shape {
+                    args.len = kids.len().checked_sub(1)?;
+                }
+                // A pattern only compares Same inside the caller table
+                // with the very same canonical range list (Walk::erased).
+                if let PNode::Pat(_, ranges) = node {
+                    ranges.hash(&mut self.hash);
+                }
+                shape.hash(&mut self.hash);
+                if kids.len() != 0 {
+                    *stack.get_mut(depth)? = Some((s.slots, kids, 0u32));
+                    depth += 1;
+                    if let PNode::Array(_, len) = node {
+                        next = Some(Side { ty: len, slots: s.slots });
+                    }
+                }
+            }
+            while next.is_none() {
+                let Some(top) = depth.checked_sub(1) else { return Some(()) };
+                let (slots, kids, k) = stack[top].as_mut()?;
+                if *k == kids.len() {
+                    depth = top;
+                } else {
+                    next = Some(Side { ty: kids.get(*k)?, slots: *slots });
+                    *k += 1;
+                }
+            }
+        }
+    }
+}
+
 impl<A: Allocator + Copy> AskArgs for Keyer<'_, '_, '_, A> {
+    fn prefix_key(&self, n: u32) -> Option<(u64, bool)> {
+        let mut key = SelectionKey::new();
+        for k in 0..n {
+            key.push(self.arg(k)?, |s| match self.walk.resolve(s) {
+                Ok(Resolved::Side(side)) => Some((side, self.walk.tab(side.slots))),
+                Ok(Resolved::Unbound { .. }) | Err(_) => None,
+            })?;
+        }
+        Some(key.prefix())
+    }
+
     fn count(&self) -> Option<u32> {
         match self.at {
             AskAt::Kids(s) => self.walk.kids_of(s).ok().map(|k| k.len()),
             AskAt::Subject { of, .. } => self.walk.kids_of(of).ok().and_then(|k| k.len().checked_add(1)),
             AskAt::SubjectKids { len, .. } => Some(len),
         }
+    }
+
+    fn begin_row(&self) {
+        self.budget.set(MOST_WALK_STEPS);
     }
 
     fn compare(&self, k: u32, ty: PTy) -> Keyed {
