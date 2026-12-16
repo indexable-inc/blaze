@@ -283,7 +283,7 @@ impl Owner for Own<'_> {
     fn universal(&self, r: Region) -> Option<Origin> {
         match r {
             Region::Param(i) => Some(Origin(10 + i)),
-            _ => None,
+            Region::Static | Region::Late { .. } => None,
         }
     }
     fn param(&self, p: u32) -> Option<Origin> {
@@ -427,9 +427,10 @@ impl RegionTypes for Lying<'_> {
         self.0.node(t)
     }
     fn own(&self, t: PTy) -> Result<SlotCount, Unknown> {
-        match self.0.node(t)? {
-            PNode::Opaque(..) => Ok(SlotCount::new(1)),
-            _ => self.0.own(t),
+        if matches!(self.0.node(t)?, PNode::Opaque(..)) {
+            Ok(SlotCount::new(1))
+        } else {
+            self.0.own(t)
         }
     }
     fn kids(&self, t: PTy) -> Result<Kids<'_>, Unknown> {
@@ -1744,7 +1745,7 @@ fn assoc_item_bounds_prove_alias_trait_clauses() {
         fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> crate::inst::Clauses<'_> {
             Ok(match &self.bound {
                 Some((n, c)) if trait_ == T_PAT && name == SEARCHER => blaze_query::Answer::have((*n, &c[..])),
-                _ => blaze_query::Answer::absent(),
+                Some(_) | None => blaze_query::Answer::absent(),
             })
         }
         absent!(trait_clauses, opaque_clauses, rpitit_target);
@@ -1867,7 +1868,10 @@ fn higher_ranked_clause_instantiation_and_negative_control() {
     impl Owner for OwnClauses<'_> {
         fn item(&self) -> ItemKey { OWNER }
         fn universal(&self, r: Region) -> Option<Origin> {
-            match r { Region::Param(i) => Some(Origin(10 + i)), _ => None }
+            match r {
+                Region::Param(i) => Some(Origin(10 + i)),
+                Region::Static | Region::Late { .. } => None,
+            }
         }
         fn param(&self, p: u32) -> Option<Origin> { Some(Origin(20 + p)) }
         fn bound(&self, _: u32, _: ItemKey) -> Option<Typed<'_>> { None }
@@ -2518,7 +2522,7 @@ fn higher_ranked_gat_projection_supertrait_clause_normalizes_cleanly() {
         fn universal(&self, r: Region) -> Option<Origin> {
             match r {
                 Region::Param(i) => Some(Origin(50 + i)),
-                _ => None,
+                Region::Static | Region::Late { .. } => None,
             }
         }
         fn param(&self, _p: u32) -> Option<Origin> { None }
@@ -4234,7 +4238,7 @@ fn issue_1636_query_data_option_static_gat_fetch_no_false_e0515() {
             match ask.name {
                 Some(n) if n == FETCH_ASSOC => Selection::Impl { head: self.head, value: Some(self.fetch) },
                 Some(n) if n == ITEM_ASSOC => Selection::Impl { head: self.head, value: Some(self.item) },
-                _ => Selection::Not(NotSelected::Unanswered),
+                Some(_) | None => Selection::Not(NotSelected::Unanswered),
             }
         }
         fn impl_where(&self, _: ItemKey) -> Result<ImplWhere<'_>, NotSelected> {
@@ -4374,7 +4378,7 @@ fn wave19b_slice_index_exproj_alias_wf_normalizes_without_spurious_param_outlive
         fn universal(&self, r: Region) -> Option<Origin> {
             match r {
                 Region::Param(i) => Some(Origin(10 + i)),
-                _ => None,
+                Region::Static | Region::Late { .. } => None,
             }
         }
         // `Param(0)` (`R`) has NO param origin (mirrors `ParamOutlivesUnread`); `Param(1)` (`T`) has `Origin(21)`.
@@ -4702,7 +4706,11 @@ fn wave22c_alias_supertrait_outlives_assoc_and_owner_clauses() {
             clauses_if(trait_ == T_ULE, 0, self.ule_views)
         }
         fn assoc_clauses(&self, trait_: ItemKey, name: Name) -> crate::inst::Clauses<'_> {
-            clauses_if(trait_ == T_AS_ULE && name == Name::of("ULE") && !self.assoc_views.is_empty(), 0, self.assoc_views)
+            if trait_ == T_LIFED && name == Name::of("A") {
+                clauses_if(!self.assoc_views.is_empty(), 1, self.assoc_views)
+            } else {
+                clauses_if(trait_ == T_AS_ULE && name == Name::of("ULE") && !self.assoc_views.is_empty(), 0, self.assoc_views)
+            }
         }
         absent!(opaque_clauses, rpitit_target);
     }
@@ -4814,6 +4822,31 @@ fn wave22c_alias_supertrait_outlives_assoc_and_owner_clauses() {
         "NEGATIVE CONTROL: `<T as Lifed<'a>>::A: Ule` must NOT prove `<T as Lifed<'b>>::A: 'static`; statics={:?}",
         rec3.statics
     );
+
+    // The associated item's own predicates must match the same lifetime too.
+    // A predicate about <T as Lifed<'static>>::A cannot discharge A<'local>.
+    for (region, matches_subject) in [(Region::Param(0), true), (Region::Static, false)] {
+        let col = regions::RegionCol::lay(&t.t.view(), ex_lifed_a_is_ule, &facts, &[region], alloc()).unwrap();
+        let views = [blaze_typeck::region_facts::ClauseView {
+            nth: 0,
+            binders: 0,
+            col: blaze_typeck::region_facts::ColView::of(&col),
+            outlives: None,
+        }];
+        let sel = SuperSel { ule_views: &ule_views, assoc_views: &views };
+        let (res, rec) = run(
+            &cols,
+            &sel,
+            &own_default,
+            1,
+            Callee::Fn(sig),
+            GenericArgs { lifetimes: SlotRange::EMPTY, types: &[arg(p0_lifed_a, 0, 1)] },
+            &[arg(p0_lifed_a, 0, 1)],
+            arg(unit, 0, 0),
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(rejects(&rec, &[0], &[]), !matches_subject);
+    }
 }
 
 /// Wave 22C (`toml@1.2.3` `DeArray::index`): RFC 1214 implied bound `&'a <I as SliceIndex<[Val<'i>]>>::Output`
@@ -4853,7 +4886,7 @@ fn wave22c_toml_alias_implied_bound_emits_slot_congruence() {
             match r {
                 Region::Param(0) => Some(Origin(10)), // 'i
                 Region::Param(1) => Some(Origin(11)), // 'a
-                _ => None,
+                Region::Param(_) | Region::Static | Region::Late { .. } => None,
             }
         }
         fn param(&self, p: u32) -> Option<Origin> { (p == 0).then_some(Origin(50)) }
@@ -5869,4 +5902,211 @@ fn fn_once_output_projection_is_invariant_for_fndef_and_fnptr() {
         rec_ok.statics,
         rec_ok.subsets,
     );
+}
+
+struct FnEvidence<'a> {
+    params: ParamsView<'a>,
+    sig: blaze_typeck::region_facts::ColView<'a>,
+    views: &'a [blaze_typeck::region_facts::ClauseView<'a>],
+}
+impl Selected for FnEvidence<'_> {
+    fn select(&self, _: Ask) -> Selection<'_> {
+        Selection::Not(NotSelected::GenericSelf(crate::inst::SelfHead::Param))
+    }
+    fn is_auto_trait(&self, key: ItemKey) -> bool { key == T_VISITOR }
+    fn is_fn_trait(&self, key: ItemKey) -> bool { key == T_CONV }
+    fn fn_def_sig(&self, item: ItemKey) -> Result<(ParamsView<'_>, blaze_typeck::region_facts::ColView<'_>, ImplWhere<'_>), NotSelected> {
+        assert_eq!(item, KEEP);
+        Ok((self.params, self.sig, ImplWhere { views: self.views, ..ImplWhere::NONE }))
+    }
+    absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+}
+
+/// Even a zero-argument function item must prove the instantiated predicates on
+/// its type parameter. A generic selection is not a proof of an auto trait.
+#[test]
+fn fn_item_requires_auto_trait_and_projection_evidence() {
+    use blaze_typeck::region_facts::{ClauseView, ColView};
+
+    let mut t = Tys::new();
+    let unit = t.unit();
+    let byte = t.u8();
+    let reference = t.r(byte);
+    let p = t.param(0);
+    let args = t.list(&[p]);
+    let item = t.n(PNode::FnDef(KEEP, args));
+    let signature = t.fnptr(&[unit]);
+    let goal = t.extrait(T_CONV, &[p, unit]);
+    let marker = t.extrait(T_VISITOR, &[p]);
+    let projection = t.exproj(T_TR, OUTPUT, &[p], reference);
+    let facts = Facts::default().fn_def(KEEP, 0).trait_(T_CONV, 0).trait_(T_VISITOR, 0).trait_(T_TR, 0).alias(T_TR, OUTPUT, 0);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+    let sig_col = regions::RegionCol::lay(&t.t.view(), signature, &facts, NONE, alloc()).unwrap();
+    let marker_col = regions::RegionCol::lay(&t.t.view(), marker, &facts, NONE, alloc()).unwrap();
+    let proj_col = regions::RegionCol::lay(&t.t.view(), projection, &facts, STATIC, alloc()).unwrap();
+    let views = [
+        ClauseView { nth: 0, binders: 0, col: ColView::of(&marker_col), outlives: None },
+        ClauseView { nth: 1, binders: 0, col: ColView::of(&proj_col), outlives: None },
+    ];
+    let ps = params(0, &[]);
+    let sel = FnEvidence { params: ParamsView::of(&ps), sig: ColView::of(&sig_col), views: &views };
+    let clauses = [ClauseIn::TraitOf { trait_ref: ty(goal, NONE), binders: 0 }];
+    let sig = Sig { item: F, params: ParamsView::of(&ps), inputs: &[], output: ty(unit, NONE), clauses: &clauses };
+    let check = |evidence: &[ClauseView<'_>]| {
+        let owner = Wave19bFoldOwn { clauses: evidence };
+        let types = [arg(item, 0, 0)];
+        let args = GenericArgs { lifetimes: SlotRange::EMPTY, types: &types };
+        run(&cols, &sel, &owner, 0, Callee::Fn(sig), args, &[], arg(unit, 0, 0)).0
+    };
+    assert!(matches!(check(&views[1..]), Err(Refused::Unselected { trait_: T_VISITOR, why: NotSelected::NoBound, .. })));
+    assert!(matches!(check(&views[..1]), Err(Refused::Unselected { trait_: T_TR, name: Some(OUTPUT), .. })));
+    assert_eq!(check(&views), Ok(()));
+}
+
+/// The goal's output is a promise. Using its WF as a premise would discharge
+/// the very inner: outer obligation the function has to prove.
+#[test]
+fn fn_output_cannot_justify_its_own_well_formedness() {
+    let mut t = Tys::new();
+    let unit = t.unit();
+    let r = t.r(unit);
+    let rr = t.r(r);
+    let p = t.param(0);
+    let item = t.n(PNode::FnDef(KEEP, List::EMPTY));
+    let signature = t.fnptr(&[rr]);
+    let projection = t.exproj(T_CONV, OUTPUT, &[p, unit], rr);
+    let facts = Facts::default().fn_def(KEEP, 0).trait_(T_CONV, 0).alias(T_CONV, OUTPUT, 0);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+    let col = regions::RegionCol::lay(&t.t.view(), signature, &facts, P01, alloc()).unwrap();
+    let late = params(2, &[0, 1]);
+    let sel = FnEvidence { params: ParamsView::of(&late), sig: blaze_typeck::region_facts::ColView::of(&col), views: &[] };
+    let early = params(2, &[]);
+    for (goal, distinct) in [(P01, true), (P00, false)] {
+        let clauses = [ClauseIn::ProjOf { proj: ty(projection, goal), binders: 0 }];
+        let sig = Sig { item: F, params: ParamsView::of(&early), inputs: &[], output: ty(unit, NONE), clauses: &clauses };
+        let types = [arg(item, 0, 0)];
+        let args = GenericArgs { lifetimes: range(0, 2), types: &types };
+        let (res, rec) = run(&cols, &sel, &Own::default(), 2, Callee::Fn(sig), args, &[], arg(unit, 0, 0));
+        assert_eq!(res, Ok(()));
+        assert_eq!(rejects(&rec, &[1], &[0]), distinct);
+    }
+}
+
+/// The same erased reference could be &'static u8 or &'a u8. Even a
+/// destination sharing the argument slot needs a projection witness.
+#[test]
+fn ground_gat_requires_evidence_for_a_reference_result() {
+    use blaze_typeck::region_facts::{ClauseView, ColView};
+
+    let mut t = Tys::new();
+    let byte = t.u8();
+    let reference = t.r(byte);
+    let gat = t.alias(T_TR, OUTPUT, &[byte]);
+    let bound = t.extrait(T_TR, &[byte]);
+    let facts = Facts::default().trait_(T_TR, 0).alias(T_TR, OUTPUT, 1);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+    let col = regions::RegionCol::lay(&t.t.view(), bound, &facts, NONE, alloc()).unwrap();
+    let views = [ClauseView { nth: 0, binders: 0, col: ColView::of(&col), outlives: None }];
+    let owner = Wave19bFoldOwn { clauses: &views };
+    let row = (T_TR, Some(OUTPUT), Selection::Not(NotSelected::GenericSelf(crate::inst::SelfHead::Other)));
+    let sel = Sel { rows: SVec::from_array_in([row], alloc()) };
+    let ps = params(1, &[]);
+    let sig = Sig { item: F, params: ParamsView::of(&ps), inputs: &[], output: ty(gat, P0), clauses: &[] };
+    let args = GenericArgs { lifetimes: range(0, 1), types: &[] };
+    for dest in [0, 1] {
+        let (res, _) = run(&cols, &sel, &owner, 2, Callee::Fn(sig), args, &[], arg(reference, dest, 1));
+        assert!(matches!(res, Err(Refused::Unselected {
+            trait_: T_TR, name: Some(OUTPUT), why: NotSelected::GenericSelf(crate::inst::SelfHead::Other), ..
+        })), "{res:?}");
+    }
+}
+
+/// A nested reference must be well formed even when buried inside a function
+/// pointer input, an object argument or an associated type equality.
+#[test]
+fn signature_wf_visits_free_lifetimes_inside_binders() {
+    let mut t = Tys::new();
+    let unit = t.unit();
+    let byte = t.u8();
+    let inner = t.r(byte);
+    let nested = t.r(inner);
+    let pointer = t.fnptr(&[nested, unit]);
+    let principal = t.extrait(T_TR, &[nested]);
+    let object = t.dynamic(&[principal]);
+    let plain = t.extrait(T_TR, &[]);
+    let projection = t.exproj(T_TR, OUTPUT, &[], nested);
+    let projected = t.dynamic(&[plain, projection]);
+    let facts = Facts::default().trait_(T_TR, 0).alias(T_TR, OUTPUT, 0);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+    let ps = params(2, &[]);
+    const DYN_COL: &[Region] = &[Region::Static, Region::Param(0), Region::Param(1)];
+    for (node, col, count) in [(pointer, P01, 2), (object, DYN_COL, 3), (projected, DYN_COL, 3)] {
+        let sig = Sig { item: F, params: ParamsView::of(&ps), inputs: &[], output: ty(node, col), clauses: &[] };
+        let args = GenericArgs { lifetimes: range(0, 2), types: &[] };
+        let (res, rec) = run(&cols, &Sel::default(), &Own::default(), 2 + count, Callee::Fn(sig), args, &[], arg(node, 2, count));
+        assert_eq!(res, Ok(()));
+        assert!(rejects(&rec, &[1], &[0]), "missing inner: outer on {node:?}");
+        assert!(!rejects(&rec, &[0], &[1]), "WF must not require outer: inner on {node:?}");
+    }
+}
+
+#[test]
+fn signature_wf_applies_only_declared_adt_bounds() {
+    struct Declared;
+    impl Selected for Declared {
+        fn select(&self, _: Ask) -> Selection<'_> { Selection::Not(NotSelected::Unanswered) }
+        fn impl_where(&self, item: ItemKey) -> Result<ImplWhere<'_>, NotSelected> {
+            if item == K_HOLD {
+                Ok(ImplWhere { params: &[(Region::Param(0), Region::Static)], ..ImplWhere::NONE })
+            } else {
+                Ok(ImplWhere::NONE)
+            }
+        }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+    }
+    let mut t = Tys::new();
+    let bounded = t.adt(K_HOLD, &[]);
+    let plain = t.adt(K_PLAIN, &[]);
+    let facts = Facts::default().adt(K_HOLD, 1, &[Variance::Co]).adt(K_PLAIN, 1, &[Variance::Co]);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+    let ps = params(1, &[]);
+    for (node, needs_static) in [(bounded, true), (plain, false)] {
+        let sig = Sig { item: F, params: ParamsView::of(&ps), inputs: &[], output: ty(node, P0), clauses: &[] };
+        let args = GenericArgs { lifetimes: range(0, 1), types: &[] };
+        let (res, rec) = run(&cols, &Declared, &Own::default(), 2, Callee::Fn(sig), args, &[], arg(node, 1, 1));
+        assert_eq!(res, Ok(()));
+        assert_eq!(rejects(&rec, &[0], &[]), needs_static);
+    }
+}
+
+#[test]
+fn generic_wrapper_auto_trait_requires_an_actual_bound() {
+    use blaze_typeck::region_facts::{ClauseView, ColView};
+
+    struct Auto;
+    impl Selected for Auto {
+        fn select(&self, _: Ask) -> Selection<'_> {
+            Selection::Not(NotSelected::GenericSelf(crate::inst::SelfHead::Other))
+        }
+        fn is_auto_trait(&self, key: ItemKey) -> bool { key == T_VISITOR }
+        absent!(trait_clauses, assoc_clauses, opaque_clauses, rpitit_target);
+    }
+    let mut t = Tys::new();
+    let unit = t.unit();
+    let p = t.param(0);
+    let wrapper = t.adt(K_WRAP, &[p]);
+    let goal = t.extrait(T_VISITOR, &[p]);
+    let bound = t.extrait(T_VISITOR, &[wrapper]);
+    let facts = Facts::default().trait_(T_VISITOR, 0).adt(K_WRAP, 0, &[Variance::Co]);
+    let cols = Columns::new(t.t.view(), &facts, &facts);
+    let col = regions::RegionCol::lay(&t.t.view(), bound, &facts, NONE, alloc()).unwrap();
+    let views = [ClauseView { nth: 0, binders: 0, col: ColView::of(&col), outlives: None }];
+    let ps = params(0, &[]);
+    let clauses = [ClauseIn::TraitOf { trait_ref: ty(goal, NONE), binders: 0 }];
+    let sig = Sig { item: F, params: ParamsView::of(&ps), inputs: &[], output: ty(unit, NONE), clauses: &clauses };
+    let types = [arg(wrapper, 0, 0)];
+    let args = GenericArgs { lifetimes: SlotRange::EMPTY, types: &types };
+    let check = |owner: &dyn Owner| run(&cols, &Auto, owner, 0, Callee::Fn(sig), args, &[], arg(unit, 0, 0)).0;
+    assert!(matches!(check(&Own::default()), Err(Refused::Unselected { why: NotSelected::GenericSelf(_), .. })));
+    assert_eq!(check(&Wave19bFoldOwn { clauses: &views }), Ok(()));
 }

@@ -1,12 +1,10 @@
 //! Maps impl lifetime and type parameters to positions in a receiver or index.
-//! The same structural walk serves three consumers. Deref forwarding needs the
-//! actual type as well as its span. Index output needs only the span. Relating
-//! the index to the receiver needs every occurrence, including repeated and
-//! static regions. Keep those policies separate from child and slot order.
+//! Deref forwarding needs the actual type as well as its span. Index output
+//! needs only the span. Impl obligations go through the full relation.
 //!
 //! General signature instantiation and clause solving live in `one_call`.
 
-use blaze_flow::flow::{FlowBuilder, Origin, Place};
+use blaze_flow::flow::Place;
 use blaze_own::{BTreeMap, Vec};
 use blaze_typeck::regions::Region;
 use blaze_typeck::{ExprId, ItemKey, PNode, PTy};
@@ -29,7 +27,6 @@ type Positions<A> = BTreeMap<u32, u32, A>;
 enum Bindings<'a, A: Allocator> {
     Deref(&'a mut BTreeMap<u32, (u32, u32, PTy), A>, &'a mut Positions<A>),
     Index(&'a mut Spans<A>, Option<&'a mut Positions<A>>),
-    Occurrences(&'a mut Vec<(u32, u32, u32), A>, &'a mut Vec<(Region, u32), A>),
 }
 
 impl<A: Allocator + Copy> Bindings<'_, A> {
@@ -37,10 +34,6 @@ impl<A: Allocator + Copy> Bindings<'_, A> {
         match self {
             Self::Deref(spans, _) => *spans.entry(p).or_insert((start, len, ty)) == (start, len, ty),
             Self::Index(spans, _) => *spans.entry(p).or_insert((start, len)) == (start, len),
-            Self::Occurrences(spans, _) => {
-                spans.push((p, start, len));
-                true
-            }
         }
     }
 
@@ -52,11 +45,6 @@ impl<A: Allocator + Copy> Bindings<'_, A> {
                 }
             }
             Self::Index(_, None) => {}
-            Self::Occurrences(_, regs) => {
-                if matches!(r, Region::Param(_) | Region::Static) {
-                    regs.push((r, pos));
-                }
-            }
         }
     }
 }
@@ -310,7 +298,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         let heads = crate::Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
         let selected = self.ck.selected_at(e);
         for row in selected.iter() {
-            if row.name != Some(out_name) {
+            if row.name != Some(out_name) || self.list(row.args, e)? != [base_ty, idx_ty] {
                 continue;
             }
             let blaze_typeck::Selected::Impl { imp, .. } = row.selected else { continue };
@@ -393,169 +381,72 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
         Ok(None)
     }
 
-    /// Relates region positions shared between `Self` (`base_ty`, origins at
-    /// `bi.start + 1..bi.start + bi.len`) and the index argument (`idx_ty`, origins at
-    /// `ii.start..ii.start + ii.len`) according to the selected `Index` / `IndexMut` impl header
-    /// (for example `impl<'a, 'id, T> Index<BrandedIdx<'id>> for BrandedCol<'a, 'id, T>`, which
-    /// requires `'id` on the column and `'id` on the index to unify invariantly even when
-    /// `Output = T` carries no lifetime slots).
-    pub(crate) fn relate_index_impl_regions(
+    /// The receiver's first slot is the temporary autoref, never part of
+    /// the impl's Self. Prove the selected header even for a zero-slot
+    /// projection: e.g. `impl<T: 'static> Index<usize> for Wrap<T>`.
+    pub(super) fn prove_place_operator(
         &mut self,
+        base: crate::lower::TyD,
+        borrow: crate::lower::PInfo,
+        index: Option<Val>,
+        output: crate::lower::TyD,
+        mutable: bool,
         e: ExprId,
-        base_ty: PTy,
-        idx_ty: PTy,
-        base_start: u32,
-        base_len: u32,
-        idx_start: u32,
-        idx_len: u32,
-        mutbl: bool,
     ) -> Result<(), Refusal> {
-        if !R::RELATES || base_len <= 1 || idx_len == 0 {
+        if !R::RELATES {
             return Ok(());
         }
-        let base_pos_count = base_len - 1;
-        let out_name = blaze_typeck::Name::of("Output");
-        let facts: &'b F = self.facts;
-        let regions = facts.regions();
-        let arity = crate::lower::one_call::FactsArity { facts };
-        let heads = crate::Columns::new(facts.region_tys().unwrap_or(self.tys), &arity, &arity);
-        let selected = self.ck.selected_at(e);
-
-        let mut self_params: Vec<(u32, u32, u32), A> = Vec::with_capacity_in(4, self.alloc);
-        let mut self_regs: Vec<(Region, u32), A> = Vec::with_capacity_in(8, self.alloc);
-        let mut idx_params: Vec<(u32, u32, u32), A> = Vec::with_capacity_in(4, self.alloc);
-        let mut idx_regs: Vec<(Region, u32), A> = Vec::with_capacity_in(8, self.alloc);
-        let mut matched = false;
-
-        for row in selected.iter() {
-            if row.name != Some(out_name) {
-                continue;
-            }
-            let blaze_typeck::Selected::Impl { imp, .. } = row.selected else { continue };
-            let Ok((self_col, Some(tc))) = regions.impl_header(imp) else { continue };
-            let Ok(crate::Kids::List(hkids)) = crate::RegionTypes::kids(&heads, tc.ty()) else { continue };
-            if hkids.len() < 2 {
-                continue;
-            }
-            let Some(h_idx_slots) = tc.child(1) else { continue };
-            self_params.clear();
-            self_regs.clear();
-            idx_params.clear();
-            idx_regs.clear();
-            if !self.align_impl_ty(&heads, self_col.ty(), self_col.as_slice(), base_ty, Bindings::Occurrences(&mut self_params, &mut self_regs), e)? {
-                continue;
-            }
-            if !self.align_impl_ty(&heads, hkids[1], h_idx_slots, idx_ty, Bindings::Occurrences(&mut idx_params, &mut idx_regs), e)? {
-                continue;
-            }
-            matched = true;
-            break;
-        }
-        if !matched {
-            return Ok(());
-        }
-
-        let mut base_vars: Vec<crate::lower::Variance, A> = Vec::new_in(self.alloc);
-        self.variances_for(crate::lower::TyD::of(base_ty), base_pos_count, &mut base_vars, e)?;
-        let mut idx_vars: Vec<crate::lower::Variance, A> = Vec::new_in(self.alloc);
-        self.variances_for(crate::lower::TyD::of(idx_ty), idx_len, &mut idx_vars, e)?;
-
-        let relate_slot = |b: &mut FlowBuilder<A>, actual: Origin, formal: Origin, v: crate::lower::Variance| match v {
-            crate::lower::Variance::Co => b.subset(actual, formal),
-            crate::lower::Variance::Contra => b.subset(formal, actual),
-            crate::lower::Variance::In => {
-                b.subset(actual, formal);
-                b.subset(formal, actual);
-            }
+        let (Some(start), Some(len)) = (borrow.start.checked_add(1), borrow.len.checked_sub(1)) else {
+            return self.refuse(Form::Malformed, e);
         };
-
-        let Ok(base_start_usize) = usize::try_from(base_start) else {
-            return Ok(());
-        };
-        let Some(base_origin_start) = base_start_usize.checked_add(1) else {
-            return Ok(());
-        };
-        let Ok(idx_origin_start) = usize::try_from(idx_start) else {
-            return Ok(());
-        };
-
-        // Emit 'static first, then repeated lifetime parameters in first-use
-        // order. Keep receiver positions before index positions within a group.
-        let mut groups = BTreeMap::new_in(self.alloc);
-        let mut uses = Vec::with_capacity_in(self_regs.len() + idx_regs.len(), self.alloc);
-        for (is_base, regs) in [(true, &self_regs), (false, &idx_regs)] {
-            for &(r, pos) in regs.iter() {
-                let order = uses.len();
-                let group = match r {
-                    Region::Static => 0,
-                    Region::Param(p) => *groups.entry(p).or_insert(order + 1),
-                    Region::Late { .. } => continue,
-                };
-                uses.push((group, order, is_base, pos));
-            }
-        }
-        uses.sort_unstable_by_key(|&(group, order, _, _)| (group, order));
-        let mut rest = uses.as_slice();
-        while let Some(&(group, ..)) = rest.first() {
-            let count = rest.partition_point(|row| row.0 == group);
-            let (rows, after) = rest.split_at(count);
-            rest = after;
-            if group != 0 && count < 2 {
-                continue;
-            }
-            let mut formal = if group == 0 { None } else { Some(self.b.origin(false)) };
-            for &(_, _, is_base, pos) in rows {
-                let (start, vars) = if is_base { (base_origin_start, &base_vars) } else { (idx_origin_start, &idx_vars) };
-                let Ok(p) = usize::try_from(pos) else { continue };
-                let Some(at) = start.checked_add(p) else { continue };
-                if let (Some(&actual), Some(&variance)) = (self.origs.get(at), vars.get(p)) {
-                    let origin = *formal.get_or_insert_with(|| self.universal(Region::Static));
-                    let v = if is_base && mutbl { crate::lower::Variance::In } else { variance };
-                    relate_slot(&mut self.b, actual, origin, v);
-                }
-            }
-        }
-
-        // Only visit equal parameter/length pairs. Each such pair emits its
-        // own formal origins, in the original index traversal order.
-        let mut by_param = Vec::with_capacity_in(idx_params.len(), self.alloc);
-        for (order, &(p, off, len)) in idx_params.iter().enumerate() {
-            by_param.push(((p, len), order, off));
-        }
-        by_param.sort_unstable_by_key(|&(key, order, _)| (key, order));
-        for &(bp, b_off, b_len) in self_params.iter() {
-            if b_len == 0 {
-                continue;
-            }
-            let key = (bp, b_len);
-            let start = by_param.partition_point(|row| row.0 < key);
-            for &(found, _, i_off) in &by_param[start..] {
-                if found != key {
-                    break;
-                }
-                for k in 0..b_len {
-                    let Some(b_pos_u32) = b_off.checked_add(k) else { continue };
-                    let Some(i_pos_u32) = i_off.checked_add(k) else { continue };
-                    let Ok(b_pos) = usize::try_from(b_pos_u32) else { continue };
-                    let Ok(i_pos) = usize::try_from(i_pos_u32) else { continue };
-                    let (Some(b_at), Some(i_at)) = (base_origin_start.checked_add(b_pos), idx_origin_start.checked_add(i_pos)) else {
-                        continue;
+        let subject = (base, Some(crate::lower::PInfo { start, len, ..borrow }));
+        let mut closed = self.closed_call_type(base, e)? && self.closed_call_type(output, e)?;
+        let imp = if let Some(idx) = index {
+            closed &= self.closed_call_type(idx.ty, e)?;
+            let mut found = None;
+            for row in self.ck.selected_at(e) {
+                if row.name == Some(blaze_typeck::Name::of("Output"))
+                    && self.list(row.args, e)? == [base.ty, idx.ty]
+                {
+                    let blaze_typeck::Selected::Impl { imp, .. } = row.selected else {
+                        return self.refuse(Form::CalleeUnknown, e);
                     };
-                    if let (Some(&b_actual), Some(&i_actual), Some(&bv), Some(&iv)) = (
-                        self.origs.get(b_at),
-                        self.origs.get(i_at),
-                        base_vars.get(b_pos),
-                        idx_vars.get(i_pos),
-                    ) {
-                        let formal = self.b.origin(false);
-                        let v = if mutbl { crate::lower::Variance::In } else { bv };
-                        relate_slot(&mut self.b, b_actual, formal, v);
-                        relate_slot(&mut self.b, i_actual, formal, iv);
+                    if found.replace(imp).is_some_and(|prev| prev != imp) {
+                        return self.refuse(Form::CalleeUnknown, e);
                     }
                 }
             }
+            let Some(imp) = found else { return self.refuse(Form::CalleeUnknown, e) };
+            Some(imp)
+        } else if let PNode::Adt(adt, _) = self.node(base.ty, e)? {
+            self.facts.deref_impl(adt)
+        } else {
+            None
+        };
+        let Some(imp) = imp else {
+            return if closed { Ok(()) } else { self.refuse(Form::CalleeUnknown, e) };
+        };
+        // A closed application may have no region head (e.g. indexing
+        // [u8] by RangeFull). A refused head still propagates below.
+        if closed && matches!(self.facts.regions().impl_header(imp),
+            Err(crate::lower::RegionsUnread { why: crate::lower::UnreadWhy::NoHead, .. })) {
+            return Ok(());
         }
-
+        if let Some(idx) = index {
+            let at = match idx.at {
+                At::Place(ip) => Some(self.info(ip)),
+                At::Const => None,
+            };
+            self.prove_operator_impl(imp, &[subject, (idx.ty, at)], e)?;
+        } else {
+            self.prove_operator_impl(imp, &[subject], e)?;
+        }
+        // Typeck registers the additional DerefMut / IndexMut obligation
+        // without exporting its impl. The shared impl cannot witness that
+        // separate proof. Only closed operations have no region to constrain.
+        if mutable && !closed {
+            return self.refuse(Form::CalleeUnknown, e);
+        }
         Ok(())
     }
 
@@ -607,12 +498,7 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                 | (PNode::Int(_), PNode::Int(_)) | (PNode::Uint(_), PNode::Uint(_))
                 | (PNode::Float(_), PNode::Float(_)) | (PNode::Str, PNode::Str)
                 | (PNode::Never, PNode::Never) => continue,
-                (PNode::ConstValue { .. } | PNode::ConstParam(_), _) => {
-                    if matches!(&bindings, Bindings::Occurrences(..)) {
-                        return Ok(false);
-                    }
-                    continue;
-                }
+                (PNode::ConstValue { .. } | PNode::ConstParam(_), _) => continue,
                 (PNode::Bool | PNode::Char | PNode::Int(_) | PNode::Uint(_) | PNode::Float(_) | PNode::Str
                 | PNode::Never | PNode::Ref(..) | PNode::OutRef(_) | PNode::Ptr(..) | PNode::Slice(_)
                 | PNode::Array(..) | PNode::Pat(..) | PNode::Tuple(_) | PNode::Union(_) | PNode::Record(..)
