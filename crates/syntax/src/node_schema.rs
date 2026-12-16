@@ -139,7 +139,9 @@ macro_rules! syntax_nodes {
             token async_token: [async];
             token const_token: [const];
             token gen_token: [gen];
+            token ghost_token: [ghost];
             token move_token: [move];
+            token proof_token: [proof];
             token unsafe_token: [unsafe];
         }
         $node! { BoxPat BOX_PAT []
@@ -301,7 +303,9 @@ macro_rules! syntax_nodes {
             token default_token: [default];
             token fn_token: [fn];
             token gen_token: [gen];
+            token proof_token: [proof];
             token safe_token: [safe];
+            token spec_token: [spec];
             token unsafe_token: [unsafe];
         }
         $node! { FnPtrType FN_PTR_TYPE []
@@ -426,6 +430,7 @@ macro_rules! syntax_nodes {
             token colon_token: [:];
             token semicolon_token: [;];
             token eq_token: [=];
+            token ghost_token: [ghost];
             token let_token: [let];
             token super_token: [super];
         }

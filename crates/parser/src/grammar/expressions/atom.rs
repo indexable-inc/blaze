@@ -105,6 +105,18 @@ pub(super) fn atom_expr<S: Sink>(
     if at_compute_binder_expr(p) {
         return Some(compute_binder_expr(p));
     }
+    if !r.forbid_structs
+        && p.verification_enabled()
+        && (p.at_contextual_kw(T![ghost]) || p.at_contextual_kw(T![proof]))
+        && p.nth(1) == T!['{']
+    {
+        let m = p.start();
+        if !p.eat_contextual_kw(T![ghost]) {
+            p.bump_remap(T![proof]);
+        }
+        stmt_list(p);
+        return Some((m.complete(p, BLOCK_EXPR), BlockLike::Block));
+    }
     if paths::is_path_start(p) {
         let (mut cm, blocklike) = path_expr(p, r);
         if p.compute_enabled() && cm.kind() == PATH_EXPR {

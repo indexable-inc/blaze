@@ -643,9 +643,19 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "BlockExpr::gen_token"
         );
         assert_eq!(
+            h.ghost_token().map(|it| (it.kind(), it.text_range())),
+            v.ghost_token().map(|it| (it.kind(), it.text_range())),
+            "BlockExpr::ghost_token"
+        );
+        assert_eq!(
             h.move_token().map(|it| (it.kind(), it.text_range())),
             v.move_token().map(|it| (it.kind(), it.text_range())),
             "BlockExpr::move_token"
+        );
+        assert_eq!(
+            h.proof_token().map(|it| (it.kind(), it.text_range())),
+            v.proof_token().map(|it| (it.kind(), it.text_range())),
+            "BlockExpr::proof_token"
         );
         assert_eq!(
             h.unsafe_token().map(|it| (it.kind(), it.text_range())),
@@ -1387,9 +1397,19 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             "Fn::gen_token"
         );
         assert_eq!(
+            h.proof_token().map(|it| (it.kind(), it.text_range())),
+            v.proof_token().map(|it| (it.kind(), it.text_range())),
+            "Fn::proof_token"
+        );
+        assert_eq!(
             h.safe_token().map(|it| (it.kind(), it.text_range())),
             v.safe_token().map(|it| (it.kind(), it.text_range())),
             "Fn::safe_token"
+        );
+        assert_eq!(
+            h.spec_token().map(|it| (it.kind(), it.text_range())),
+            v.spec_token().map(|it| (it.kind(), it.text_range())),
+            "Fn::spec_token"
         );
         assert_eq!(
             h.unsafe_token().map(|it| (it.kind(), it.text_range())),
@@ -1939,6 +1959,11 @@ pub fn check(handle: &SyntaxNode, node: view::Node<'_>) {
             h.eq_token().map(|it| (it.kind(), it.text_range())),
             v.eq_token().map(|it| (it.kind(), it.text_range())),
             "LetStmt::eq_token"
+        );
+        assert_eq!(
+            h.ghost_token().map(|it| (it.kind(), it.text_range())),
+            v.ghost_token().map(|it| (it.kind(), it.text_range())),
+            "LetStmt::ghost_token"
         );
         assert_eq!(
             h.let_token().map(|it| (it.kind(), it.text_range())),

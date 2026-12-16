@@ -15,6 +15,31 @@
 
 use core::fmt;
 
+/// Whether `ghost` and `proof` introduce blocks in expression position.
+/// This is a parse-wide choice, separate from per-token syntax extensions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VerificationEnabled {
+    #[default]
+    Disabled,
+    Enabled,
+}
+
+impl VerificationEnabled {
+    pub const fn from_bool(enabled: bool) -> Self {
+        match enabled {
+            false => Self::Disabled,
+            true => Self::Enabled,
+        }
+    }
+
+    pub const fn is_enabled(self) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::Enabled => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u8)]
 pub enum Edition {
@@ -619,8 +644,18 @@ mod blaze_edition_tests {
 
     use super::{
         BlazeEdition, Edition, Extensions, FileEdition, KnownBlazeEditions, NoEdition, PackageEdition,
-        ParseEditionError,
+        ParseEditionError, VerificationEnabled,
     };
+
+    #[test]
+    fn verification_is_separate_from_token_extensions() {
+        assert_eq!(Extensions::BITS, 7);
+        assert_eq!(VerificationEnabled::default(), VerificationEnabled::Disabled);
+        assert_eq!(VerificationEnabled::from_bool(false), VerificationEnabled::Disabled);
+        assert_eq!(VerificationEnabled::from_bool(true), VerificationEnabled::Enabled);
+        assert!(!VerificationEnabled::Disabled.is_enabled());
+        assert!(VerificationEnabled::Enabled.is_enabled());
+    }
 
     /// What `args` prints, inline: no test here prints past 128 bytes, and one that did is
     /// refused by name rather than cut.

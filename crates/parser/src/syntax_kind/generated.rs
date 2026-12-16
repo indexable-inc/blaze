@@ -417,6 +417,9 @@ pub enum SyntaxKind {
     ERRDEFER_EXPR,
     IMPL_DELEGATE,
     F_STRING,
+    SPEC_KW,
+    PROOF_KW,
+    GHOST_KW,
     #[doc(hidden)]
     __LAST,
 }
@@ -788,6 +791,9 @@ impl SyntaxKind {
             INVARIANT_KW => Some("invariant"),
             RECOMMENDS_KW => Some("recommends"),
             REQUIRES_KW => Some("requires"),
+            SPEC_KW => Some("spec"),
+            PROOF_KW => Some("proof"),
+            GHOST_KW => Some("ghost"),
             UNIQ_KW => Some("uniq"),
             INLINE_KW => Some("inline"),
             DEFER_KW => Some("defer"),
@@ -918,6 +924,9 @@ impl SyntaxKind {
             INVARIANT_KW => true,
             RECOMMENDS_KW => true,
             REQUIRES_KW => true,
+            SPEC_KW => true,
+            PROOF_KW => true,
+            GHOST_KW => true,
             UNIQ_KW => true,
             INLINE_KW => true,
             DEFER_KW => true,
@@ -1036,6 +1045,9 @@ impl SyntaxKind {
             INVARIANT_KW => true,
             RECOMMENDS_KW => true,
             REQUIRES_KW => true,
+            SPEC_KW => true,
+            PROOF_KW => true,
+            GHOST_KW => true,
             UNIQ_KW => true,
             INLINE_KW => true,
             DEFER_KW => true,
@@ -1319,6 +1331,9 @@ macro_rules ! T_ {
     [invariant] => { $ crate :: SyntaxKind :: INVARIANT_KW };
     [recommends] => { $ crate :: SyntaxKind :: RECOMMENDS_KW };
     [requires] => { $ crate :: SyntaxKind :: REQUIRES_KW };
+    [spec] => { $ crate :: SyntaxKind :: SPEC_KW };
+    [proof] => { $ crate :: SyntaxKind :: PROOF_KW };
+    [ghost] => { $ crate :: SyntaxKind :: GHOST_KW };
     [uniq] => { $ crate :: SyntaxKind :: UNIQ_KW };
     [inline] => { $ crate :: SyntaxKind :: INLINE_KW };
     [defer] => { $ crate :: SyntaxKind :: DEFER_KW };

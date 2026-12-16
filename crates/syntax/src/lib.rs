@@ -74,7 +74,10 @@ pub use crate::{
         SyntaxNodeChildren, SyntaxToken, SyntaxTreeBuilder, Tree,
     },
 };
-pub use parser::{BlazeEdition, Edition, Extensions, LexedStr, SyntaxKind, T, UnknownBlazeEdition};
+pub use parser::{
+    BlazeEdition, Edition, Extensions, LexedStr, SyntaxKind, T, UnknownBlazeEdition,
+    VerificationEnabled,
+};
 pub use parser::unescape;
 pub use crate::small_str::SmolStr;
 pub use syntax_tree::{
@@ -98,17 +101,19 @@ pub struct Parse<T> {
     /// The syntax extensions the text was parsed under (its crate's, `edition::Extensions`):
     /// an outline's lazy bodies and every reparse use them too.
     extensions: Extensions,
+    verification: VerificationEnabled,
     _ty: PhantomData<fn() -> T>,
 }
 
 /// What the derived `PartialEq` compares, without bounding the marker `T`: the tree's content
-/// (never its address), the errors, the outline's edition and the extensions.
+/// (never its address), the errors, the outline's edition, the extensions and verification mode.
 impl<T> core::hash::Hash for Parse<T> {
     fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
         self.tree.hash(state);
         self.errors.hash(state);
         self.outline.hash(state);
         self.extensions.hash(state);
+        self.verification.hash(state);
     }
 }
 
@@ -119,6 +124,7 @@ impl<T> Clone for Parse<T> {
             errors: self.errors.clone(),
             outline: self.outline,
             extensions: self.extensions,
+            verification: self.verification,
             _ty: PhantomData,
         }
     }
@@ -126,7 +132,7 @@ impl<T> Clone for Parse<T> {
 
 impl<T> Parse<T> {
     fn new(tree: Tree, errors: Vec<SyntaxError>) -> Parse<T> {
-        Parse::with_outline(tree, errors, None, Extensions::NONE)
+        Parse::with_outline(tree, errors, None, Extensions::NONE, VerificationEnabled::Disabled)
     }
 
     fn with_outline(
@@ -134,12 +140,14 @@ impl<T> Parse<T> {
         errors: Vec<SyntaxError>,
         outline: Option<Edition>,
         extensions: Extensions,
+        verification: VerificationEnabled,
     ) -> Parse<T> {
         Parse {
             tree: Some(tree),
             errors: if errors.is_empty() { None } else { Some(errors.into()) },
             outline,
             extensions,
+            verification,
             _ty: PhantomData,
         }
     }
@@ -149,12 +157,18 @@ impl<T> Parse<T> {
         self.extensions
     }
 
-    fn take(&mut self) -> Parse<SyntaxNode> {
+    /// Whether `ghost` and `proof` introduce verification blocks in this parse.
+    pub fn verification(&self) -> VerificationEnabled {
+        self.verification
+    }
+
+    fn take<U>(&mut self) -> Parse<U> {
         Parse {
             tree: self.tree.take(),
             errors: self.errors.take(),
             outline: self.outline,
             extensions: self.extensions,
+            verification: self.verification,
             _ty: PhantomData,
         }
     }
@@ -196,6 +210,7 @@ impl<T> Parse<T> {
             errors: self.errors.clone(),
             outline: self.outline,
             extensions: self.extensions,
+            verification: self.verification,
             _ty: PhantomData,
         }
     }
@@ -287,6 +302,7 @@ pub struct WeakParse<T> {
     errors: Option<Arc<[SyntaxError]>>,
     outline: Option<Edition>,
     extensions: Extensions,
+    verification: VerificationEnabled,
     _ty: PhantomData<fn() -> T>,
 }
 
@@ -299,6 +315,7 @@ impl<T> WeakParse<T> {
             errors: self.errors.clone(),
             outline: self.outline,
             extensions: self.extensions,
+            verification: self.verification,
             _ty: PhantomData,
         })
     }
@@ -332,13 +349,7 @@ impl<T: AstNode> Parse<T> {
 impl Parse<SyntaxNode> {
     pub fn cast<N: AstNode>(mut self) -> Option<Parse<N>> {
         if N::cast(self.syntax_node()).is_some() {
-            Some(Parse {
-                tree: self.tree.take(),
-                errors: self.errors.take(),
-                outline: self.outline,
-                extensions: self.extensions,
-                _ty: PhantomData,
-            })
+            Some(self.take())
         } else {
             None
         }
@@ -386,10 +397,11 @@ impl Parse<SourceFile> {
             self.errors.as_deref().unwrap_or_default().iter().cloned(),
             edition,
             self.extensions,
+            self.verification,
             self.outline,
         )?;
         let tree = Tree::new(std::sync::Arc::new(tree));
-        Some(Parse::with_outline(tree, errors, self.outline, self.extensions))
+        Some(Parse::with_outline(tree, errors, self.outline, self.extensions, self.verification))
     }
 
     fn full_reparse(&self, delete: TextRange, insert: &str, edition: Edition) -> Parse<SourceFile> {
@@ -405,8 +417,12 @@ impl Parse<SourceFile> {
     /// A whole parse of `text` of this parse's kind (an outline or not) and extensions.
     fn parse_again(&self, text: Text, edition: Edition) -> Parse<SourceFile> {
         match self.outline {
-            Some(_) => SourceFile::parse_outline_with(text, edition, self.extensions),
-            None => SourceFile::parse_shared_with(text, edition, self.extensions),
+            Some(_) => SourceFile::parse_outline_with_verification(
+                text, edition, self.extensions, self.verification,
+            ),
+            None => SourceFile::parse_with_verification(
+                text, edition, self.extensions, self.verification,
+            ),
         }
     }
 
@@ -441,11 +457,11 @@ impl Parse<SourceFile> {
         let errors = self.errors.as_deref().unwrap_or_default().iter().cloned();
         let (extensions, outline) = (self.extensions, self.outline);
         match parsing::incremental_reparse_onto(
-            tree, delete, &text, errors, edition, extensions, outline,
+            tree, delete, &text, errors, edition, extensions, self.verification, outline,
         ) {
             Some((tree, errors, _reparsed)) => {
                 let tree = Tree::new(std::sync::Arc::new(tree));
-                Parse::with_outline(tree, errors, outline, extensions)
+                Parse::with_outline(tree, errors, outline, extensions, self.verification)
             }
             None => self.parse_again(text, edition),
         }
@@ -474,13 +490,14 @@ impl Parse<SourceFile> {
                 errors,
                 edition,
                 self.extensions,
+                self.verification,
                 self.outline,
             ),
         };
         match reparsed {
             Some((tree, errors)) => {
                 let tree = Tree::new(std::sync::Arc::new(tree));
-                Parse::with_outline(tree, errors, self.outline, self.extensions)
+                Parse::with_outline(tree, errors, self.outline, self.extensions, self.verification)
             }
             None => self.parse_again(text, edition),
         }
@@ -508,9 +525,20 @@ impl ast::Expr {
     /// [`ast::Expr::parse`] under `extensions`, the syntax extensions of the crate whose
     /// source `text` is from.
     pub fn parse_with(text: &str, edition: Edition, extensions: Extensions) -> Parse<ast::Expr> {
+        Self::parse_with_verification(text, edition, extensions, VerificationEnabled::Disabled)
+    }
+
+    /// Parses an expression with explicit verification block syntax.
+    pub fn parse_with_verification(
+        text: &str,
+        edition: Edition,
+        extensions: Extensions,
+        verification: VerificationEnabled,
+    ) -> Parse<ast::Expr> {
         let _p = blaze_trace::info_span!(target: "blaze", "Expr::parse").entered();
         let entry = parser::TopEntryPoint::Expr;
-        let (tree, errors) = parsing::parse_text_at(&text.into(), entry, edition, extensions);
+        let (tree, errors) =
+            parsing::parse_text_at(&text.into(), entry, edition, extensions, verification);
         let root = tree.root();
 
         assert!(
@@ -518,7 +546,7 @@ impl ast::Expr {
             "{:?} isn't an expression",
             root.kind()
         );
-        Parse::new(tree, errors)
+        Parse::with_outline(tree, errors, None, extensions, verification)
     }
 }
 
@@ -528,8 +556,9 @@ impl ast::MacroStmts {
     pub fn parse(text: &str, edition: Edition) -> Parse<ast::MacroStmts> {
         let _p = blaze_trace::info_span!(target: "blaze", "MacroStmts::parse").entered();
         let entry = parser::TopEntryPoint::MacroStmts;
-        let (tree, errors) =
-            parsing::parse_text_at(&text.into(), entry, edition, Extensions::NONE);
+        let (tree, errors) = parsing::parse_text_at(
+            &text.into(), entry, edition, Extensions::NONE, VerificationEnabled::Disabled,
+        );
         assert_eq!(tree.root().kind(), SyntaxKind::MACRO_STMTS);
         Parse::new(tree, errors)
     }
@@ -556,12 +585,23 @@ impl SourceFile {
         edition: Edition,
         extensions: Extensions,
     ) -> Parse<SourceFile> {
+        Self::parse_with_verification(text, edition, extensions, VerificationEnabled::Disabled)
+    }
+
+    /// Parses a file with explicit verification block syntax.
+    pub fn parse_with_verification(
+        text: impl Into<Text>,
+        edition: Edition,
+        extensions: Extensions,
+        verification: VerificationEnabled,
+    ) -> Parse<SourceFile> {
         let _p = blaze_trace::info_span!(target: "blaze", "SourceFile::parse").entered();
-        let (tree, errors) = parsing::parse_text(&text.into(), edition, extensions, false);
+        let (tree, errors) =
+            parsing::parse_text(&text.into(), edition, extensions, verification, false);
         let root = tree.root();
 
         assert_eq!(root.kind(), SyntaxKind::SOURCE_FILE);
-        Parse::with_outline(tree, errors, None, extensions)
+        Parse::with_outline(tree, errors, None, extensions, verification)
     }
 
     /// An outline of `text`, for the files of dependency crates (#1294): every `fn` item's body
@@ -580,12 +620,25 @@ impl SourceFile {
         edition: Edition,
         extensions: Extensions,
     ) -> Parse<SourceFile> {
+        Self::parse_outline_with_verification(
+            text, edition, extensions, VerificationEnabled::Disabled,
+        )
+    }
+
+    /// Parses an outline with explicit verification block syntax.
+    pub fn parse_outline_with_verification(
+        text: impl Into<Text>,
+        edition: Edition,
+        extensions: Extensions,
+        verification: VerificationEnabled,
+    ) -> Parse<SourceFile> {
         let _p = blaze_trace::info_span!(target: "blaze", "SourceFile::parse_outline").entered();
-        let (tree, errors) = parsing::parse_text(&text.into(), edition, extensions, true);
+        let (tree, errors) =
+            parsing::parse_text(&text.into(), edition, extensions, verification, true);
         let root = tree.root();
 
         assert_eq!(root.kind(), SyntaxKind::SOURCE_FILE);
-        Parse::with_outline(tree, errors, Some(edition), extensions)
+        Parse::with_outline(tree, errors, Some(edition), extensions, verification)
     }
 }
 

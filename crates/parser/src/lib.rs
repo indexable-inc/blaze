@@ -40,7 +40,7 @@ mod tests;
 pub(crate) use token_set::TokenSet;
 
 pub use edition::{
-    BlazeEdition, Edition, Extensions, UnknownBlazeEdition, default_extensions_for_path,
+    BlazeEdition, Edition, Extensions, UnknownBlazeEdition, VerificationEnabled, default_extensions_for_path,
     is_bl_file, is_blaze_source_ext, is_source_path,
 };
 

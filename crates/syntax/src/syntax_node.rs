@@ -82,9 +82,10 @@ impl SyntaxTreeBuilder {
         mut self,
         edition: parser::Edition,
         extensions: parser::Extensions,
+        verification: parser::VerificationEnabled,
     ) -> (FlatTree, Vec<SyntaxError>) {
         if self.lazy {
-            let data = crate::parsing::lazy_data(edition, extensions);
+            let data = crate::parsing::lazy_data(edition, extensions, verification);
             self.inner.expand_with(crate::parsing::expand_lazy, data);
         }
         (self.inner.finish(), self.errors)
@@ -100,7 +101,11 @@ impl SyntaxTreeBuilder {
     }
 
     fn finish_as<T>(self) -> Parse<T> {
-        let (tree, errors) = self.finish_raw(parser::Edition::CURRENT, parser::Extensions::NONE);
+        let (tree, errors) = self.finish_raw(
+            parser::Edition::CURRENT,
+            parser::Extensions::NONE,
+            parser::VerificationEnabled::Disabled,
+        );
         let tree = Tree(Arc::new(tree)); // alloc: the tree's one shared box, once per parse
         // Disable block validation, see https://github.com/rust-lang/rust-analyzer/pull/10357
         #[allow(clippy::overly_complex_bool_expr)]
