@@ -653,6 +653,7 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
             call_arg_ints: &[],
             legacy_args: &[],
             unsafe_blocks: &[],
+            synthetic_matches: &[],
             expr_editions: &[],
             pat_editions: &[],
             record_expr_schemas: &[],
@@ -1048,19 +1049,28 @@ impl<'n, S: BodySource<'n>> ProjectWorld<'n, S> {
     }
 }
 
-/// A typed lint's finding with its words, the struct named by its path (rule 19).
+/// A typed lint's finding with its words, each item named by its path (rule 19).
 fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_typeck::TypedFinding) -> BodyLintFinding<'a> using alloc: Alloc<'a> {
     let at = f.at();
     let mut text = Covariant::new(String::new(), alloc);
+    let show_item = |text: &mut Covariant<'a, String>, k: blaze_typeck::ItemKey| {
+        let shown = super::item_shown::ItemShown::of_in(r.names, &*r.keys, r.store, k);
+        text.push_str("`");
+        match shown.path() {
+            Some(path) => text.push_str(path),
+            None => text.push_str(&shown.boxed()),
+        }
+        text.push_str("`");
+    };
     match *f {
+        blaze_typeck::TypedFinding::WildcardEnumMatch { enum_adt, .. } => {
+            text.push_str("name the variants of ");
+            show_item(&mut text, enum_adt);
+            text.push_str(" explicitly so adding a variant requires updating this match");
+        }
         blaze_typeck::TypedFinding::ArgsInline { misuse, adt, .. } => {
-            let shown = super::item_shown::ItemShown::of(r.names, &*r.keys, adt);
-            text.push_str("`");
-            match shown.path() {
-                Some(path) => text.push_str(path),
-                None => text.push_str(&shown.boxed()),
-            }
-            text.push_str("` is an options struct (`#[blaze::args]`), a call's named arguments and nothing else: it ");
+            show_item(&mut text, adt);
+            text.push_str(" is an options struct (`#[blaze::args]`), a call's named arguments and nothing else: it ");
             text.push_str(misuse.says());
         }
         // rustc's words for `unsafe_op_in_unsafe_fn` (edition 2024).
@@ -1071,15 +1081,6 @@ fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_ty
         blaze_typeck::TypedFinding::Cost { violation, declared, actual, declared_sync, actual_sync, loop_depth, callee, .. } => {
             use core::fmt::Write as _;
             use blaze_typeck::CostViolation as V;
-            let callee_shown = |text: &mut Covariant<'a, String>, k: blaze_typeck::ItemKey| {
-                let shown = super::item_shown::ItemShown::of(r.names, &*r.keys, k);
-                text.push_str("`");
-                match shown.path() {
-                    Some(path) => text.push_str(path),
-                    None => text.push_str(&shown.boxed()),
-                }
-                text.push_str("`");
-            };
             match violation {
                 V::MalformedContract => {
                     text.push_str(
@@ -1107,7 +1108,7 @@ fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_ty
                 V::CallExceedsBudget => {
                     text.push_str("call to ");
                     match callee {
-                        Some(k) => callee_shown(&mut text, k),
+                        Some(k) => show_item(&mut text, k),
                         None => text.push_str("callee"),
                     }
                     let _ = write!(
@@ -1121,7 +1122,7 @@ fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_ty
                 V::DirectRecursion => {
                     text.push_str("direct recursive call to ");
                     match callee {
-                        Some(k) => callee_shown(&mut text, k),
+                        Some(k) => show_item(&mut text, k),
                         None => text.push_str("self"),
                     }
                     let _ = write!(
@@ -1134,7 +1135,7 @@ fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_ty
                 V::SpaceExceedsBudget => {
                     text.push_str("call to ");
                     match callee {
-                        Some(k) => callee_shown(&mut text, k),
+                        Some(k) => show_item(&mut text, k),
                         None => text.push_str("callee"),
                     }
                     let _ = write!(
@@ -1148,7 +1149,7 @@ fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_ty
                 V::SyncExceedsBudget => {
                     text.push_str("call to ");
                     match callee {
-                        Some(k) => callee_shown(&mut text, k),
+                        Some(k) => show_item(&mut text, k),
                         None => text.push_str("callee"),
                     }
                     let _ = write!(
@@ -1163,7 +1164,7 @@ fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_ty
                 V::LockInLoop => {
                     text.push_str("call to ");
                     match callee {
-                        Some(k) => callee_shown(&mut text, k),
+                        Some(k) => show_item(&mut text, k),
                         None => text.push_str("callee"),
                     }
                     let _ = write!(
@@ -1176,15 +1177,6 @@ fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_ty
             }
         }
         blaze_typeck::TypedFinding::CapabilityInSansIo { adt, capability, via_adt, borrowed, .. } => {
-            let show_item = |text: &mut Covariant<'a, String>, k: blaze_typeck::ItemKey| {
-                let shown = super::item_shown::ItemShown::of(r.names, &*r.keys, k);
-                text.push_str("`");
-                match shown.path() {
-                    Some(path) => text.push_str(path),
-                    None => text.push_str(&shown.boxed()),
-                }
-                text.push_str("`");
-            };
             show_item(&mut text, adt);
             text.push_str(" is defined in `#![blaze::sans_io]` and ");
             if borrowed {
@@ -1207,28 +1199,14 @@ fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_ty
             );
         }
         blaze_typeck::TypedFinding::SuspendInSansIo { owner, .. } => {
-            let shown = super::item_shown::ItemShown::of(r.names, &*r.keys, owner);
-            text.push_str("`");
-            match shown.path() {
-                Some(path) => text.push_str(path),
-                None => text.push_str(&shown.boxed()),
-            }
+            show_item(&mut text, owner);
             text.push_str(
-                "` is inside `#![blaze::sans_io]` and cannot suspend via `.do`: \
+                " is inside `#![blaze::sans_io]` and cannot suspend via `.do`: \
                  sans-IO cores must return requests synchronously for a `#![blaze::driver]` to execute",
             );
         }
         blaze_typeck::TypedFinding::CoarseKeyInItemQuery { func, param_index, coarse_adt, via_adt, borrowed, .. } => {
             use core::fmt::Write as _;
-            let show_item = |text: &mut Covariant<'a, String>, k: blaze_typeck::ItemKey| {
-                let shown = super::item_shown::ItemShown::of(r.names, &*r.keys, k);
-                text.push_str("`");
-                match shown.path() {
-                    Some(path) => text.push_str(path),
-                    None => text.push_str(&shown.boxed()),
-                }
-                text.push_str("`");
-            };
             show_item(&mut text, func);
             let _ = write!(text, " is marked `#[blaze::item_query]` and parameter #{param_index} ");
             if borrowed {
@@ -1246,13 +1224,8 @@ fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_ty
         }
         blaze_typeck::TypedFinding::PodInvariant { adt, kind, violation, .. } => {
             use core::fmt::Write as _;
-            let shown = super::item_shown::ItemShown::of(r.names, &*r.keys, adt);
-            text.push_str("`");
-            match shown.path() {
-                Some(path) => text.push_str(path),
-                None => text.push_str(&shown.boxed()),
-            }
-            text.push_str("` violates `#[blaze::");
+            show_item(&mut text, adt);
+            text.push_str(" violates `#[blaze::");
             match kind {
                 blaze_typeck::PodAttrKind::Pod => text.push_str("pod"),
                 blaze_typeck::PodAttrKind::Zeroable => text.push_str("zeroable"),
@@ -1261,6 +1234,61 @@ fn lint_finding<'a, 'n, S: NamesSource<'n>>(r: &Records<'_, 'n, S>, f: &blaze_ty
         }
     }
     BodyLintFinding { lint: f.lint(), text, start: at.start, end: at.end }
+}
+
+#[test]
+fn local_non_exhaustive_enum_requires_named_variants() {
+    use crate::crates::{Inputs, Toolchain, UserCrate};
+    use super::reads::FactKind;
+
+    let source = r#"#![feature(no_core, lang_items)]
+        #![no_core]
+        #[lang = "sized"] trait Sized {}
+        #[lang = "copy"] trait Copy {}
+        mod model {
+            #[non_exhaustive]
+            pub enum State { Ready, Busy }
+        }
+        fn ready(s: model::State) -> bool {
+            match s { model::State::Ready => true, _ => false }
+        }
+    "#;
+    let alloc = blaze_own::testing::heap().alloc();
+    let tc = Toolchain::none(alloc);
+    let root = "/states/src/lib.rs";
+    let files = [(root.to_owned(), source.to_owned())];
+    let user = UserCrate {
+        name: "states", dir: "/states/", root, files: &files,
+        edition: edition::PackageEdition::of_manifest("2024").expect("edition"),
+        panic: blaze_build::Panic::Abort,
+    };
+    let inputs = Inputs::new(&user, &tc).expect("inputs");
+    let crates = inputs.crates();
+    let names = inputs.resolve(&crates, blaze_own::testing::bump()).expect("resolve names");
+    let sources = [SourceFile { path: "src/lib.rs", text: source }];
+    let frame = blaze_mem::Frame::new(blaze_mem::tag::Tag::Infer).expect("frame");
+    let mut world = ProjectWorld::new(&names, &frame, &sources, alloc).expect("project world");
+    let named = |name: &str| {
+        names.items(0)
+            .find_map(|(k, _, _)| (names.item_text(k)?.name == Some(name)).then_some(k))
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+    let ready = named("ready");
+    let state = checker_of(named("State"));
+    let verdict = world.check(BodyRef::Free(ready), alloc);
+    assert!(verdict.is_clean(), "{verdict:?}");
+    assert!(world.store.adts.get(&state).expect("enum head").non_exhaustive);
+    // Only the attribute bit triggers the ownership read. Its local answer keeps the finding.
+    let facts = verdict.facts.as_ref().expect("body facts");
+    for kind in [FactKind::Attrs, FactKind::SameCrate] {
+        assert!(facts.about(kind, state.0).any(|read| read.answer.is_some()), "{kind:?}");
+    }
+    assert_eq!(verdict.findings.len(), 1, "{verdict:?}");
+    let finding = &verdict.findings[0];
+    assert_eq!(finding.lint, "wildcard-enum-match");
+    assert!(finding.text.contains("model::State`"), "{finding:?}");
+    let item = names.item_text(ready).expect("ready source").text;
+    assert_eq!(&item[finding.start as usize..finding.end as usize], "_");
 }
 
 /// Lowers `body` by [`lower_made`] (each head and constant its lowering needs made first); a

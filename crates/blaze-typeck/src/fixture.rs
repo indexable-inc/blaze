@@ -136,6 +136,8 @@ pub struct Fx {
     /// `where const` conditions: each anonymous constant's value as a function of its ground
     /// arguments' nodes (the evaluator's stand-in).
     conditions: Vec<(ItemKey, fn(&[PNode]) -> ConstHolds)>,
+    /// Items defined in the fixture's dependency crate (see [`Fx::set_foreign`]).
+    foreign: Vec<ItemKey>,
     /// Each item's const generic parameters (index, declared type), sorted by index.
     const_params: Vec<(ItemKey, Vec<(u32, PTy)>)>,
     /// The own type and const parameter count of each generic associated type, by its item
@@ -335,6 +337,7 @@ impl Fx {
             members: HashMap::new(),
             path_ix: HashMap::new(),
             conditions: Vec::new(),
+            foreign: Vec::new(),
             const_params: Vec::new(),
             assoc_generics: Vec::new(),
             attrs: Vec::new(),
@@ -376,7 +379,7 @@ impl Fx {
     }
 
     /// Simulates a pending answer for attributes, predicates, trait definitions, ADTs,
-    /// field defaults and const calls. The checker must ask again after the gap clears.
+    /// field defaults, crate ownership and const calls. The checker must ask again after the gap clears.
     pub fn withhold(&mut self, q: crate::world::Question) {
         self.withheld.push(q);
     }
@@ -417,6 +420,11 @@ impl Fx {
 
     fn param_views_of(&self, f: ItemKey) -> &[(u16, blaze_ty::view_ty::FieldView)] {
         self.param_views.iter().find(|(k, _)| *k == f).map_or(&[], |(_, v)| v.as_slice())
+    }
+
+    /// Places `item` in the fixture's dependency crate.
+    pub fn set_foreign(&mut self, item: ItemKey) {
+        self.foreign.push(item);
     }
 
     /// Sets `item`'s typing attributes (`#[repr(u8)]` is
@@ -1465,6 +1473,13 @@ impl World for Fx {
         Ok(!self.hidden_members.contains(&(container, name)))
     }
 
+    fn same_crate(&self, _: Seal, caller: ItemKey, item: ItemKey) -> Fetch<bool> {
+        if self.withheld.contains(&crate::world::Question::SameCrate(item)) {
+            return Err(Missing);
+        }
+        Ok(self.foreign.contains(&caller) == self.foreign.contains(&item))
+    }
+
     fn const_call(&self, _: Seal, caller: ItemKey, callee: ItemKey) -> Fetch<crate::world::ConstCallStatus> {
         use crate::world::ConstCallStatus;
         if self.withheld.contains(&crate::world::Question::ConstCall(callee)) {
@@ -2243,6 +2258,7 @@ impl Bb {
             call_arg_ints: &self.call_arg_ints,
             legacy_args: &[],
             unsafe_blocks: &self.unsafe_blocks,
+            synthetic_matches: &[],
             expr_editions: &self.expr_editions,
             pat_editions: &self.pat_editions,
             record_expr_schemas: &self.record_expr_schemas,

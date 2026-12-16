@@ -80,6 +80,8 @@ pub enum PodAttrKind {
 pub enum TypedFinding {
     /// `args-inline`: `adt`, an options struct (`#[blaze::args]`), written as `misuse` says.
     ArgsInline { misuse: ArgsMisuse, adt: ItemKey, at: Range },
+    /// The first catch-all in a source match arm over an exhaustively matchable enum.
+    WildcardEnumMatch { enum_adt: ItemKey, at: Range },
     /// `unsafe-op-in-unsafe-fn` (rustc's `unsafe_op_in_unsafe_fn`): `op`, in an `unsafe fn`'s
     /// body of edition 2024 outside any `unsafe` block (rules/unsafety.rs).
     UnsafeOpInUnsafeFn { op: crate::diag::UnsafeOp, at: Range },
@@ -148,6 +150,7 @@ impl TypedFinding {
     pub const fn lint(&self) -> &'static str {
         match self {
             TypedFinding::ArgsInline { .. } => "args-inline",
+            TypedFinding::WildcardEnumMatch { .. } => "wildcard-enum-match",
             TypedFinding::UnsafeOpInUnsafeFn { .. } => "unsafe-op-in-unsafe-fn",
             TypedFinding::Cost { .. } => "cost-contract",
             TypedFinding::CapabilityInSansIo { .. } => "capability-in-sans-io",
@@ -163,6 +166,7 @@ impl TypedFinding {
     pub const fn at(&self) -> Range {
         match *self {
             TypedFinding::ArgsInline { at, .. }
+            | TypedFinding::WildcardEnumMatch { at, .. }
             | TypedFinding::UnsafeOpInUnsafeFn { at, .. }
             | TypedFinding::Cost { at, .. }
             | TypedFinding::CapabilityInSansIo { at, .. }
@@ -188,6 +192,7 @@ impl TypedFinding {
                 (at.start, at.end, 6, sub)
             }
             TypedFinding::PodInvariant { kind, at, .. } => (at.start, at.end, 7, kind as u8),
+            TypedFinding::WildcardEnumMatch { at, .. } => (at.start, at.end, 8, 0),
         }
     }
 }

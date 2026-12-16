@@ -31,7 +31,7 @@ use crate::sequences::{
     WC_LOCK_TYPE, WC_MOD_ALLOC_LOOP, WC_MOD_ANY, WC_MOD_COLLECT, WC_MOD_COMPILE_PAT,
     WC_MOD_CORE_ASSERT, WC_MOD_DISCARDED, WC_MOD_FREESTANDING, WC_MOD_HOST_TARGET,
     WC_MOD_PTR_CHASE, WC_MOD_SHARED_LOCK, WC_MOD_SPELLING_KW, WC_MOD_SPELLING_METHOD,
-    WC_MOD_STORE_DROP, WC_MOD_SWALLOWED_ERROR, WC_MOD_WILDCARD_IR, WC_MOD_ZIP,
+    WC_MOD_STORE_DROP, WC_MOD_SWALLOWED_ERROR, WC_MOD_ZIP,
     WC_PRINT_MACRO, WC_RENAME, WC_SANS_IO, WC_STATIC, WORD_CLASS, WORD_MASK, WORD_TRIGGERS,
     lookup_word_in,
 };
@@ -2641,11 +2641,6 @@ impl<'u, 's, 'a> Pass<'u, 's, 'a> {
                 if (class & WC_MOD_DISCARDED) != 0 && rules.runs(Rule::DiscardedError) {
                     let mut sink = crate::rules::Sink { cands: self.cands, template: Template::DiscardedError, alloc };
                     crate::rules::discarded_error::check_word(&view, i, word_id, brace, &mut sink);
-                }
-                if (class & WC_MOD_WILDCARD_IR) != 0 && rules.runs(Rule::WildcardInIrMatch) {
-                    let mut sink = crate::rules::Sink { cands: self.cands, template: Template::WildcardInIrMatch, alloc };
-                    let saw_marker = self.saw & crate::sequences::SAW_EXHAUSTIVE_IR != 0;
-                    crate::rules::wildcard_in_ir_match::check_match(&view, i, saw_marker, &mut sink);
                 }
                 if class & WC_MOD_STORE_DROP != 0 && !t.in_attr() && rules.runs(Rule::SilentStoreErrorDrop) {
                     let mut sink = crate::rules::Sink { cands: self.cands, template: Template::SilentStoreErrorDrop, alloc };

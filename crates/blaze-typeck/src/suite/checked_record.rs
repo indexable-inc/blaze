@@ -229,11 +229,11 @@ fn every_lang_tag_decodes_to_its_item() {
     assert_eq!(LangItem::of_tag(LangItem::Hash as u8 + 1), None, "past the list");
 }
 
-/// A record written with the previous layout magic (`bzchkd06`) is rejected cleanly.
+/// A record written with the previous layout magic (`bzchkd14`) is rejected cleanly.
 #[test]
-fn previous_magic_bzchkd06_is_rejected() {
+fn previous_magic_bzchkd14_is_rejected() {
     let h = blaze_own::testing::heap();
     let mut old = bytes_of(&a_call());
-    old[..8].copy_from_slice(b"bzchkd06");
+    old[..8].copy_from_slice(b"bzchkd14");
     assert!(matches!(decode(&old, h.alloc()), Err(CheckedRecordError::Magic)));
 }

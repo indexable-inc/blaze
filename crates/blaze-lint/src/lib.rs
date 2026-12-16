@@ -551,9 +551,8 @@ pub enum Rule {
     /// first-party code (deny-by-default): `blaze::prefer_expect_over_allow`,
     /// rules/prefer_expect_over_allow.rs.
     PreferExpectOverAllow = 98,
-    /// Wildcard arms in IR matches: `blaze::wildcard_in_ir_match`,
-    /// rules/wildcard_in_ir_match.rs.
-    WildcardInIrMatch = 99,
+    /// Catch-all arms in matches on enums that can be exhaustively named, checked by typeck.
+    WildcardEnumMatch = 99,
     /// Error conversions that discard the cause: `blaze::swallowed_error_cause`,
     /// rules/swallowed_error_cause.rs.
     SwallowedErrorCause = 100,
@@ -663,7 +662,7 @@ impl Rule {
     };
 
     /// The rules defined in this file, by id.
-    const BUILT_IN: [Rule; 62] = [
+    const BUILT_IN: [Rule; 63] = [
         Rule::Casts,
         Rule::Clones,
         Rule::Allocs,
@@ -721,6 +720,7 @@ impl Rule {
         Rule::ZeroableInvariant,
         Rule::ConstantTime,
         Rule::UnprovenUnsafe,
+        Rule::WildcardEnumMatch,
         Rule::InterleavedBumpVecPush,
         Rule::QuadraticLoopOp,
         Rule::MaxComplexityAttr,
@@ -810,6 +810,7 @@ impl Rule {
             Rule::ZeroableInvariant => "zeroable-invariant",
             Rule::ConstantTime => "constant-time",
             Rule::UnprovenUnsafe => "unproven-unsafe",
+            Rule::WildcardEnumMatch => "wildcard-enum-match",
             Rule::InterleavedBumpVecPush => "interleaved-bump-vec-push",
             Rule::QuadraticLoopOp => "quadratic-loop-op",
             Rule::MaxComplexityAttr => "max-complexity-attr",
@@ -873,6 +874,7 @@ impl Rule {
             Rule::ZeroableInvariant => Some("zeroable_invariant"),
             Rule::ConstantTime => Some("constant_time"),
             Rule::UnprovenUnsafe => Some("unproven_unsafe"),
+            Rule::WildcardEnumMatch => Some("wildcard_enum_match"),
             Rule::InterleavedBumpVecPush => Some("interleaved_bump_vec_push"),
             Rule::QuadraticLoopOp => Some("quadratic_loop_op"),
             Rule::MaxComplexityAttr => Some("max_complexity_attr"),
@@ -903,6 +905,7 @@ impl Rule {
                 | Rule::CoarseKeyInItemQuery
                 | Rule::PodInvariant
                 | Rule::ZeroableInvariant
+                | Rule::WildcardEnumMatch
         )
     }
 
@@ -918,7 +921,7 @@ impl Rule {
             return module.version;
         }
         match self {
-            Rule::AmbientHeap | Rule::Allocs | Rule::Renamed | Rule::AmbientHasher => 3,
+            Rule::AmbientHeap | Rule::Allocs | Rule::Renamed | Rule::AmbientHasher | Rule::WildcardEnumMatch => 3,
             Rule::Clones | Rule::RawSync | Rule::ManualSliceIdioms | Rule::VariantCount | Rule::AmbientRead
             | Rule::Recursion | Rule::Untyped | Rule::UnprovenUnsafe | Rule::BoolParam
             | Rule::SwappableParameters | Rule::PrimitiveMeaning | Rule::AnonTupleReturn
@@ -947,7 +950,8 @@ impl Rule {
         }
         match self {
             Rule::Allocs => TestBits::CFG,
-            Rule::UnsafeComment | Rule::UnsafeDisallowed | Rule::VariantCount | Rule::MutRef | Rule::TestAmbientLeak | Rule::MutForUniqBorrow | Rule::UnusedImport | Rule::UnusedMut => TestBits::NONE,
+            Rule::UnsafeComment | Rule::UnsafeDisallowed | Rule::VariantCount | Rule::MutRef | Rule::TestAmbientLeak
+            | Rule::MutForUniqBorrow | Rule::UnusedImport | Rule::UnusedMut | Rule::WildcardEnumMatch => TestBits::NONE,
             _ => TestBits::ANY,
         }
     }
@@ -1227,7 +1231,6 @@ pub enum Template {
     ImpureCombinatorCapture = 1096,
     ManualOptionResultCombinator = 1097,
     PreferExpectOverAllow = 1098,
-    WildcardInIrMatch = 1099,
     SwallowedErrorCause = 1100,
     BlazeEditionForget = 1101,
     BlazeEditionProcMacro = 1102,
@@ -2235,7 +2238,7 @@ impl Step {
         Rule::ManualOptionResultCombinator,
     ];
     /// The rules of [`Step::Edition`].
-    pub const EDITION: [Rule; 48] = [
+    pub const EDITION: [Rule; 47] = [
         Rule::UnsafeComment,
         Rule::Untyped,
         Rule::Recursion,
@@ -2272,7 +2275,6 @@ impl Step {
         Rule::ManualCapThreading,
         Rule::NonLinearTransfer,
         Rule::PreferExpectOverAllow,
-        Rule::WildcardInIrMatch,
         Rule::SwallowedErrorCause,
         Rule::LossyMapErr,
         Rule::EagerOkOrConstruct,
@@ -2336,7 +2338,6 @@ impl Step {
                 .with(Rule::ImpureCombinatorCapture)
                 .with(Rule::ManualOptionResultCombinator)
                 .with(Rule::PreferExpectOverAllow)
-                .with(Rule::WildcardInIrMatch)
                 .with(Rule::SwallowedErrorCause)
                 .with(Rule::LossyMapErr)
                 .with(Rule::EagerOkOrConstruct)
@@ -2364,8 +2365,13 @@ impl Step {
             Step::Edition => Level::Advice,
             Step::Strict => Level::Error,
         };
+        let wildcard_enum_match = match self {
+            Step::Rust | Step::Suggest => Level::Off,
+            Step::Edition | Step::Strict => Level::Error,
+        };
         Levels::ADVICE
             .with(Rule::ArgsInline, args_inline)
+            .with(Rule::WildcardEnumMatch, wildcard_enum_match)
             .with(Rule::CostContract, Level::Error)
             .with(Rule::CapabilityInSansIo, Level::Error)
             .with(Rule::LocalBorrowAcrossDo, Level::Error)
@@ -2380,7 +2386,6 @@ impl Step {
             .with(Rule::ManualCapThreading, Level::Error)
             .with(Rule::NonLinearTransfer, Level::Error)
             .with(Rule::PreferExpectOverAllow, Level::Error)
-            .with(Rule::WildcardInIrMatch, Level::Error)
             .with(Rule::SwallowedErrorCause, Level::Error)
             .with(Rule::IncompleteKeyHashDestructure, Level::Error)
             .with(Rule::BlazeEditionAsCast, Level::Error)

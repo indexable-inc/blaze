@@ -98,8 +98,6 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::key_ignores_field", Allow, "detects a hand-written key (`Hash`, `PartialEq`, `Ord` or a key builder) that leaves a field out unnamed")
         .externally_loaded(),
-    l("blaze::wildcard_arm", Allow, "detects a catch-all `match` arm over an enum of the workspace, where listing the variants makes a new one a compile error")
-        .externally_loaded(),
     l("blaze::false_sharing", Warn, "detects a struct shared between threads whose atomics or locks, written by different methods, can share one cache line")
         .externally_loaded(),
     l("blaze::seqcst_unexplained", Warn, "detects `Ordering::SeqCst` with no `// seqcst: <why>` saying why the operation needs one total order")
@@ -689,7 +687,7 @@ pub(super) const BLAZE: &[Lint] = &[
         .externally_loaded(),
     l("blaze::prefer_expect_over_allow", Deny, "detects `#[allow(...)]` / `#![allow(...)]` attributes and `#[expect(...)]` / `#![expect(...)]` attributes omitting a non-empty `reason = \"...\"` in first-party code; use `#[expect(..., reason = \"...\")]` so every suppression documents why and self-deletes when the lint stops firing")
         .externally_loaded(),
-    l("blaze::wildcard_in_ir_match", Deny, "detects wildcard arms in IR matches that hide unhandled variants")
+    l("blaze::wildcard_enum_match", Deny, "detects catch-all patterns in enum matches that can name every variant, including guarded catch-alls")
         .externally_loaded(),
     l("blaze::swallowed_error_cause", Deny, "detects error conversions that discard the original cause")
         .externally_loaded(),

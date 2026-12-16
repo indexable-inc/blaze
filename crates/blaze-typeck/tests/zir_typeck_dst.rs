@@ -292,7 +292,7 @@ fn compare(expected: BodyView<'_>, actual: BodyView<'_>, domain: Domain, source:
         owner, edition, root, stmts, expr_lists, pat_lists, stmt_lists, arms, field_inits,
         field_pats, paths, segments, segment_ranges, type_lists, type_list_ranges,
         method_name_ranges, opt_types, fmt_uses, coroutine, super_lets, asm_pieces, asm_operands,
-        asm_clobbers, asm_text, call_arg_ints, legacy_args, unsafe_blocks, expr_editions,
+        asm_clobbers, asm_text, call_arg_ints, legacy_args, unsafe_blocks, synthetic_matches, expr_editions,
         pat_editions, record_expr_schemas, closure_param_regions, loop_marks, for_indices_loops,
         mut_method_bases, requires, ensures, ensures_ret, region_stmts, pat_regions, expr_regions,
     );
@@ -486,6 +486,57 @@ fn generated(tape: &Tape) -> Result<(), Failure> {
         Domain::Arithmetic => unreachable!(),
     };
     exercise(&source, domain, Plant::None)
+}
+
+#[test]
+fn only_written_matches_survive_the_synthetic_match_filter() {
+    let alloc = blaze_own::testing::heap().alloc();
+    let (_, owner) = world(Domain::Macro);
+    for (source, matches, synthetic) in [
+        ("fn probe() { if let Some(_) = x {} while let Some(_) = x {} let Some(_) = x else { return }; }", 0, 0),
+        ("fn probe() { for _ in xs {} }", 2, 2),
+        ("fn probe() { let _ = x?; }", 1, 1),
+        ("fn probe() { let _ = x ?: 0; }", 1, 1),
+        ("fn probe() { macro_rules! matches { () => { match x { A => true, _ => false } }; } let _ = matches!(); }", 1, 1),
+        ("fn probe() { match x { A => true, _ => false } }", 1, 0),
+    ] {
+        let mut types = PortableTys::new_in(alloc);
+        let body = direct(source, Domain::Macro, owner, &mut types, alloc).unwrap();
+        let view = body.view(types.view());
+        let ids = view.exprs.iter().enumerate().filter_map(|(i, expr)| {
+            matches!(expr, Expr::Match { .. }).then_some(blaze_typeck::ExprId(i as u32))
+        });
+        assert_eq!(ids.clone().count(), matches, "{source}");
+        assert!(ids.take(synthetic).eq(view.synthetic_matches.iter().copied()), "{source}");
+    }
+}
+
+#[test]
+fn macro_written_match_inside_an_item_keeps_its_mark() {
+    use blaze_expand::origin_column::OriginsRef;
+    use blaze_zir::body::{lower_body_expanding_marked, mark_site::{ItemMarks, TextMark, TextMarks, column_of_copy}};
+
+    let alloc = blaze_own::testing::heap().alloc();
+    let (_, owner) = world(Domain::Macro);
+    let text = "fn probe() { match x { _ => () } match y { _ => () } }";
+    let mark = TextMark {
+        site: expand_at().site,
+        transparency: blaze_surface::Transparency::SemiOpaque,
+        edition: MacroEdition::E2024,
+        local_inner: false,
+        hygiene: 1,
+    };
+    let marked = [(text.find("match").unwrap() as u32, mark)];
+    let bytes = guarded(with alloc = alloc { column_of_copy(text, &marked).unwrap() }, alloc);
+    let (column, _) = OriginsRef::open(&bytes).unwrap();
+    let item = ItemMarks::of(text, TextMarks { text, column }).unwrap();
+    let zir = lower_body_expanding_marked(
+        item, Edition::E2024, &mut TestCfg, &mut NoModule, &mut Expander::new(false, alloc), alloc,
+    ).unwrap();
+    let mut types = PortableTys::new_in(alloc);
+    let body = with alloc = alloc { to_typeck(&zir.view(), owner, &mut types, &mut WrittenTypes) }.unwrap();
+    let first = body.exprs.iter().position(|e| matches!(e, Expr::Match { .. })).unwrap();
+    assert_eq!(&body.synthetic_matches[..], &[blaze_typeck::ExprId(first as u32)]);
 }
 
 #[test]

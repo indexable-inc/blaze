@@ -468,6 +468,7 @@ fn walk<'a, W: World, C: TypeCtx>(
     m.check_out_refs()?;
     // Pattern-matrix exhaustiveness verification for `match` expressions (rules/match_exhaust.rs).
     m.check_match_exhaustiveness()?;
+    m.check_wildcard_enum_match()?;
     // Compiler-verified `#[blaze::pod]` and `#[blaze::zeroable]` invariants (rules/pod_check.rs).
     m.pod_zeroable_adts()?;
     // Address-stability move prohibition for `#[blaze::immovable]` types (rules/immovable.rs).

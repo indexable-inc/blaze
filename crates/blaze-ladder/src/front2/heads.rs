@@ -1394,6 +1394,8 @@ pub struct AdtRow {
     /// Marked `#[blaze::soa]`: compiler-planned single-slab Structure-of-Arrays backed directly
     /// by `blaze_ty::soa_ty::SoaLayoutPlan` and `SoaLenEnv`. Answered as [`tc::TypeAttrs::SOA`].
     pub soa: bool,
+    /// A declaration-level `#[non_exhaustive]`, independent of any variant attributes.
+    pub non_exhaustive: bool,
     /// Its `#[blaze::linear]`, `#[blaze::must_handle]` and `#[blaze::holds]` marks, read by the
     /// linearity check (borrow_linear.rs).
     pub linear: LinearMarks,
@@ -7508,6 +7510,7 @@ impl<'n> Store<'n> {
         let mut immovable = false;
         let mut reflect = false;
         let mut soa = false;
+        let mut non_exhaustive = false;
         let mut hot_state = false;
         let mut asserted = false;
         let mut no_auto_mask = 0u8;
@@ -7554,6 +7557,7 @@ impl<'n> Store<'n> {
                     _ => {}
                 }
             }
+            non_exhaustive |= path == "non_exhaustive";
             hot_state |= is_hot_state_attr(path);
             if is_no_auto_attr(path) {
                 let r = v.site(v.row_range(attrs.start + i as u32)?)?;
@@ -7581,7 +7585,7 @@ impl<'n> Store<'n> {
         };
         self.auto_copy_pub.insert(ck, auto_pub);
         self.hot_state.insert(ck, hot_state && kind == tc::AdtKind::Struct);
-        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, reflect, soa, linear, marks: coherence, always_sized, lifetimes, field_regions };
+        let row = AdtRow { kind, generics, variants, fields, field_vis, repr, valid, discrs, args, capability, handle, sans_io, coarse_key, pod, zeroable, immovable, reflect, soa, non_exhaustive, linear, marks: coherence, always_sized, lifetimes, field_regions };
         Ok((row, asserted))
     }
 

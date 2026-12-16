@@ -383,7 +383,12 @@ impl<'a> AnswerView<'a> {
         let list = match kind {
             SegmentKind::Plans => &self.plans,
             SegmentKind::Findings => &self.findings,
-            _ => &self.runs,
+            SegmentKind::Run
+            | SegmentKind::Dict
+            | SegmentKind::Rows
+            | SegmentKind::Cells
+            | SegmentKind::Owed
+            | SegmentKind::OwedCells => &self.runs,
         };
         list.iter().map(|(_, run)| run)
     }

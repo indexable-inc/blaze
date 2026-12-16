@@ -823,9 +823,38 @@ fn new_rules_are_off_until_named() {
 }
 
 #[test]
+fn wildcard_enum_match_is_controlled_by_typed_lint_levels() {
+    let rule = Rule::WildcardEnumMatch;
+    assert_eq!(rule.id(), 99);
+    assert!(rule.typed());
+    assert_eq!(rule.name(), "wildcard-enum-match");
+    assert_eq!(rule.lint(), Some("wildcard_enum_match"));
+    assert_eq!(Rule::from_name("wildcard-enum-match"), Some(rule));
+    assert_eq!(Rule::from_lint("wildcard_enum_match"), Some(rule));
+    for (step, level) in [
+        (Step::Rust, Level::Off),
+        (Step::Suggest, Level::Off),
+        (Step::Edition, Level::Error),
+        (Step::Strict, Level::Error),
+    ] {
+        assert!(!step.rules().runs(rule));
+        assert_eq!(step.levels().of(rule), level);
+    }
+    for (root, level) in [
+        ("#![deny(blaze::wildcard_enum_match)]", LevelSet::Deny),
+        ("#![forbid(blaze::wildcard_enum_match)]", LevelSet::Forbid),
+    ] {
+        let marks = RootMarks::read(root);
+        assert_eq!(marks.levels.of(rule), Some(level));
+        assert!(marks.denies(rule));
+        assert_eq!(marks.levels(Step::Rust.levels()).of(rule), Level::Error);
+        assert!(!marks.rules(Step::Rust.rules()).runs(rule));
+    }
+}
+
+#[test]
 fn strict_module_rules_are_registered_with_deny_defaults() {
     for (rule, template, id, name, lint) in [
-        (Rule::WildcardInIrMatch, Template::WildcardInIrMatch, 99, "wildcard-in-ir-match", "wildcard_in_ir_match"),
         (Rule::SwallowedErrorCause, Template::SwallowedErrorCause, 100, "swallowed-error-cause", "swallowed_error_cause"),
         (
             Rule::IncompleteKeyHashDestructure,
@@ -2002,7 +2031,7 @@ fn zir_tokens_match_text_lint_around_item_holes() {
     let units = Units::plan_zir(view, alloc).expect("plan ZIR fixture");
     let rules = RuleSet::only(&[
         Rule::Allocs, Rule::LeftUndone, Rule::IncompleteKeyHashDestructure, Rule::SilentStoreErrorDrop,
-        Rule::WildcardInIrMatch, Rule::LossyMapErr, Rule::SwallowedErrorCause,
+        Rule::LossyMapErr, Rule::SwallowedErrorCause,
         Rule::EagerOkOrConstruct, Rule::LargeResultErr,
     ]);
     let mut scratch = Vec::new();
@@ -2017,7 +2046,7 @@ fn zir_tokens_match_text_lint_around_item_holes() {
     assert!(expected.list.iter().any(|finding| finding.template == Template::AllocComment));
     for template in [
         Template::IncompleteKeyHashDestructure, Template::SilentStoreErrorDrop,
-        Template::WildcardInIrMatch, Template::LossyMapErr, Template::SwallowedErrorCause,
+        Template::LossyMapErr, Template::SwallowedErrorCause,
         Template::EagerOkOrConstruct, Template::LargeResultErr,
     ] {
         assert_eq!(expected.list.iter().filter(|finding| finding.template == template).count(), 1, "{template:?}");
@@ -4071,19 +4100,18 @@ fn constant_time_scope_and_div_lint() {
 fn tok_size_and_word_table_invariants() {
     use crate::sequences::{
         NO_WORD, SEQ_WORD_COUNT, SYMS, W_MAP_ERR, WC_MOD_ANY, WC_MOD_SWALLOWED_ERROR,
-        WC_MOD_STORE_DROP, WC_MOD_WILDCARD_IR, WORD_CLASS, WORDS, WORD_TRIGGERS, SAW_KEY_BUILDER,
+        WC_MOD_STORE_DROP, WORD_CLASS, WORDS, WORD_TRIGGERS, SAW_KEY_BUILDER,
     };
     assert_eq!(core::mem::size_of::<crate::engine::Tok>(), 12, "Tok must stay 12 bytes with packed flags");
     assert!(WORDS.len() < NO_WORD as usize, "WORDS must fit in 10-bit word id");
     assert!(SYMS <= 160, "SEQ_DFA symbol alphabet stayed compact: {SYMS}");
     assert!(SEQ_WORD_COUNT < WORDS.len());
     assert_eq!(WORDS[W_MAP_ERR as usize], "map_err");
-    let new_classes = WC_MOD_WILDCARD_IR | WC_MOD_SWALLOWED_ERROR | WC_MOD_STORE_DROP;
+    let new_classes = WC_MOD_SWALLOWED_ERROR | WC_MOD_STORE_DROP;
     assert_eq!(WC_MOD_ANY & new_classes, new_classes);
     // Every word in WORDS is unique.
     for (i, a) in WORDS.iter().enumerate() {
         let expected = match *a {
-            "match" => WC_MOD_WILDCARD_IR,
             "map_err" => WC_MOD_SWALLOWED_ERROR,
             "Err" => WC_MOD_SWALLOWED_ERROR | WC_MOD_STORE_DROP,
             "ok" | "_" | "ignored" => WC_MOD_STORE_DROP,

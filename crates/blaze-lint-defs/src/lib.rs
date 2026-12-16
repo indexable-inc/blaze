@@ -300,7 +300,7 @@ impl Lint {
     pub fn default_level(&self, edition: Edition) -> Level {
         match self.edition_level {
             Some((since, level)) if since <= edition => level,
-            _ => self.default_level,
+            Some(_) | None => self.default_level,
         }
     }
 
@@ -543,9 +543,10 @@ pub fn declared(name: &str) -> Option<&'static Lint> {
 
 /// The registered lint group named `name`, aliases included.
 pub fn group(name: &str) -> Option<&'static Group> {
-    match other(name.as_bytes()) {
-        Some(Entry::Group(at)) => Some(&groups()[usize::from(at)]),
-        _ => None,
+    if let Some(Entry::Group(at)) = other(name.as_bytes()) {
+        Some(&groups()[usize::from(at)])
+    } else {
+        None
     }
 }
 
@@ -587,9 +588,10 @@ pub fn removed() -> &'static [(&'static str, &'static str)] {
 
 /// The lint `name` is renamed to, following each renaming.
 pub fn renamed_to(name: &str) -> Option<&'static str> {
-    match other(name.as_bytes()) {
-        Some(Entry::Renamed(new)) => Some(new),
-        _ => None,
+    if let Some(Entry::Renamed(new)) = other(name.as_bytes()) {
+        Some(new)
+    } else {
+        None
     }
 }
 
@@ -685,7 +687,7 @@ fn build_members() -> Members {
         for member in named {
             match LINTS_BY_NAME.get(member) {
                 Some(at) if at < BUILTIN_END => put(&mut lints, &ALL[at]),
-                _ => panic!("group `{name}` names no lint `{member}`"),
+                Some(_) | None => panic!("group `{name}` names no lint `{member}`"),
             }
         }
         put_head(&mut heads, (name, start..lints.len(), None));
@@ -693,7 +695,7 @@ fn build_members() -> Members {
     for &(alias, of) in names::ALIASES {
         let range = match other(of.as_bytes()) {
             Some(Entry::Group(at)) if usize::from(at) < heads.len() => heads[usize::from(at)].1.clone(),
-            _ => panic!("alias `{alias}` of no group `{of}`"),
+            Some(_) | None => panic!("alias `{alias}` of no group `{of}`"),
         };
         put_head(&mut heads, (alias, range, Some(of)));
     }
@@ -702,7 +704,7 @@ fn build_members() -> Members {
         for member in named {
             match LINTS_BY_NAME.get(member) {
                 Some(at) if (BUILTIN_END..BLAZE_END).contains(&at) => put(&mut lints, &ALL[at]),
-                _ => panic!("group `{name}` names no lint of blaze's `{member}`"),
+                Some(_) | None => panic!("group `{name}` names no lint of blaze's `{member}`"),
             }
         }
         put_head(&mut heads, (name, start..lints.len(), None));
@@ -723,7 +725,7 @@ fn build_members() -> Members {
     for name in names::INTERNAL_GROUP {
         match LINTS_BY_NAME.get(name) {
             Some(at) if (CLIPPY_END..INTERNAL_END).contains(&at) => put(&mut lints, &ALL[at]),
-            _ => panic!("no internal lint `{name}`"),
+            Some(_) | None => panic!("no internal lint `{name}`"),
         }
     }
     let internal = start..lints.len();
@@ -820,7 +822,7 @@ impl Store<'_> {
         match other(name)? {
             Entry::Group(at) => Some(&groups()[usize::from(at)]),
             Entry::InternalGroup if self.internal => Some(internal_group()),
-            _ => None,
+            Entry::InternalGroup | Entry::Ignored | Entry::Renamed(_) | Entry::Removed(_) => None,
         }
     }
 

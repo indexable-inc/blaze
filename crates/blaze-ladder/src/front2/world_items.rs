@@ -710,6 +710,9 @@ impl<'n, S: NamesSource<'n>> World for BodyWorld<'_, 'n, S> {
     fn const_call(&self, _: Seal, caller: ItemKey, callee: ItemKey) -> Fetch<tc::ConstCallStatus> {
         self.again(|| self.const_call_once(caller, callee))
     }
+    fn same_crate(&self, _: Seal, _: ItemKey, item: ItemKey) -> Fetch<bool> {
+        self.again(|| self.same_crate_once(item))
+    }
     fn impls_of(&self, _: Seal, trait_: ItemKey, shape: Shape) -> Fetch<&[ItemKey]> {
         self.again(|| self.impls_of_once(trait_, shape))
     }
@@ -1323,8 +1326,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             }
         }
     }
-    /// No ADT attribute is read into the store yet (`#[non_exhaustive]`, `#[fundamental]`):
-    /// the open item "attrs" in the README; answered empty as the old front end did.
+    /// Declaration attributes, including `#[non_exhaustive]`, come from the ADT's head row.
     /// An enum's discriminant type ([`super::heads::discr_ty`]: `isize` with no primitive
     /// repr, else the repr's integer), from its made head; a struct or union has none to give.
     /// A `#[repr(simd)]` struct is [`TypeAttrs::SIMD`] (intr-P9b: an `asm!` operand's vector
@@ -1335,9 +1337,6 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
     /// asked for as an ADT (rung x0-drop-11-zst-temporary: "a fn (asked for as an ADT)").
     fn attrs_once(&self, item: ItemKey) -> Fetch<TypeAttrs> {
         if let Some(a) = self.store.adts.get(&item) {
-            // `#[blaze::args]` (rule 83), `#[blaze::capability]`, `#[blaze::handle]`,
-            // `#![blaze::sans_io]`, `#[blaze::coarse_key]`, `#[blaze::pod]`, `#[blaze::zeroable]`,
-            // `#[blaze::immovable]`, `#[blaze::reflect]`, and `#[blaze::soa]` marks.
             let args = if a.args { TypeAttrs::ARGS } else { 0 };
             let capability = if a.capability { TypeAttrs::CAPABILITY } else { 0 };
             let handle = if a.handle { TypeAttrs::HANDLE } else { 0 };
@@ -1348,6 +1347,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
             let immovable = if a.immovable { TypeAttrs::IMMOVABLE } else { 0 };
             let reflect = if a.reflect { TypeAttrs::REFLECT } else { 0 };
             let soa = if a.soa { TypeAttrs::SOA } else { 0 };
+            let non_exhaustive = if a.non_exhaustive { TypeAttrs::NON_EXHAUSTIVE } else { 0 };
             let repr_c = if a.repr.c { TypeAttrs::REPR_C } else { 0 };
             let repr_transparent = if a.repr.transparent { TypeAttrs::REPR_TRANSPARENT } else { 0 };
             let interior_mut = if a.repr.hide_niche { TypeAttrs::INTERIOR_MUT } else { 0 };
@@ -1379,6 +1379,7 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 | immovable
                 | reflect
                 | soa
+                | non_exhaustive
                 | repr_c
                 | repr_transparent
                 | interior_mut
@@ -1472,6 +1473,22 @@ impl<'n, S: NamesSource<'n>> BodyWorld<'_, 'n, S> {
                 },
             },
         }
+    }
+
+    // The body's module identifies the caller's crate even for a method or closure.
+    fn same_crate_once(&self, item: ItemKey) -> Fetch<bool> {
+        // A block item's synthetic key has no names row. Its enclosing module does.
+        let lib = self.store.locals.head(item).map(|local| local.module);
+        let Some(lib) = lib.or_else(|| self.keys.library_in(self.names, item)) else {
+            return self.gap(Gap::Fill(FillError::UnknownKey(item)));
+        };
+        let Some(home) = self.names.crate_of(lib) else {
+            return self.gap(Gap::Fill(FillError::NoDetail(lib)));
+        };
+        let Some(caller) = self.names.crate_of(self.module) else {
+            return self.gap(Gap::Fill(FillError::NoDetail(self.module)));
+        };
+        Ok(home == caller)
     }
 
     fn const_call_once(&self, caller: ItemKey, callee: ItemKey) -> Fetch<tc::ConstCallStatus> {

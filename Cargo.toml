@@ -644,9 +644,9 @@ match_same_arms = "warn"
 # Listed in clippy's table but not implemented by `blaze check`, so turning them on does nothing
 # until they are: string_slice, missing_assert_message, let_underscore_lock, unused_async,
 # unused_self. wildcard_imports and shadow_unrelated are `blaze::glob_import` and
-# `blaze::shadow_changes_meaning` instead (in `internal`; their levels are in `lints-ratchet`). wildcard_enum_match_arm and
-# match_wildcard_for_single_variants are `blaze::wildcard_arm` instead, which checks the
-# workspace's enums only (clippy's also fires on other crates' enums such as
-# `std::io::ErrorKind`).
+# `blaze::shadow_changes_meaning` instead (in `internal`; their levels are in `lints-ratchet`).
+# `blaze::wildcard_enum_match` covers wildcard_enum_match_arm and
+# match_wildcard_for_single_variants. It checks enums except those declared
+# `#[non_exhaustive]` in another crate, such as `std::io::ErrorKind`.
 
 str_to_string = "warn"
