@@ -17,38 +17,33 @@
 //! `mod y { mod z; }` in the included file then looks under that folder's `y/`, as in any file.
 
 use blaze_expand::seen::SeenRoot;
-use blaze_expand::{ReadAnswer, ReadKind, Reads};
 use blaze_own::Alloc;
 use crate::guarded::GuardedString;
 
-/// The absolute path of the file an `include!` written in the file `calling` (absolute, under
-/// the package folder `package`, the reader's path space) names by `written`: the calling
-/// file's folder joined with the written path, `.` and `..` taken lexically
-/// ([`include_target`]). An absolute `written` under the root the crate SEES (`seen`, D96 (4):
-/// `/package/..` for a dependency, `/workspace/<dir>/..` for a member, what
-/// `env!("CARGO_MANIFEST_DIR")` gives) is the package's file at the rest of the path; any other
-/// absolute path names the machine and is outside. `None` when the calling file is not under
-/// the package or the path leaves it (the texts hold the package alone).
+/// The path from [`crate::include_place::include_place`] in the reader's path space.
+/// A relative path starts in the folder of `calling`, even when an earlier include reached
+/// a sibling package. An absolute path must start under the crate's visible manifest directory.
 ///
-/// Decision D111 (amending D60): a workspace member's include may read under the workspace
-/// root, a dependency's only under its package: [`crate::include_place::include_place`], the
-/// one home of the rule; this is its path alone.
+/// [`crate::include_place::served_tree`] anchors paths at the package for registry crates,
+/// the repository for Git dependencies, and the workspace for members. Only members can
+/// climb above that tree with relative paths (#1638). A refused path gives `None`.
 pub fn included_file<'a>(package: &str, seen: Option<SeenRoot<'_>>, calling: &str, written: &str, alloc: Alloc<'a>) -> Option<GuardedString<'a>> {
     crate::include_place::include_place(package, seen, calling, written, alloc).map(|place| place.path)
 }
 
-/// The file one `include!` call read, from the call's own read list: the one file read as text
-/// that was there. It is the current file of every call its text writes (an `include!` in it
-/// reads relative to it: icu_properties_data 2.3.0's `src/lib.rs` includes `data/mod.rs`, which
-/// includes `property_*.rs.data` beside itself), and its folder is where a `mod x;` at its top
-/// is found. `None` when the call read no file that was there (its diagnostic says so), read
-/// more than one (not an `include!` of one path: nothing is guessed), or read a file that is
-/// not under the package (a build script's output: the calling file and module folder stay).
-pub(crate) fn included_read<'a>(package: &str, seen: Option<SeenRoot<'_>>, calling: &str, reads: &Reads<'_>, alloc: Alloc<'a>) -> Option<GuardedString<'a>> {
-    let mut found = reads.list().iter().filter(|read| read.kind == ReadKind::IncludeStr && matches!(read.answer, ReadAnswer::Digest(_)));
-    let read = found.next()?;
-    if found.next().is_some() {
-        return None;
+/// One successful token read. Keep the spelling to distinguish the outer
+/// builtin's input from an eager include in the argument of a virtual file.
+#[derive(Clone, Copy)]
+pub(crate) struct TokenSource<'a> {
+    pub written: &'a str,
+    pub path: &'a str,
+    pub bytes: &'a [u8],
+}
+
+impl TokenSource<'_> {
+    pub fn supplied(&self, reads: &blaze_expand::Reads<'_>) -> bool {
+        reads.list().iter().any(|read| {
+            read.kind == blaze_expand::ReadKind::IncludeStr && reads.subject(read) == self.written
+        })
     }
-    included_file(package, seen, calling, reads.subject(read), alloc)
 }

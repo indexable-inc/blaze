@@ -56,6 +56,11 @@ pub trait BodyNames<'a>: EffectNames<'a> {
     fn body_cut(&self, _body: BodyAt, _text: &'a str, _alloc: Alloc<'_>) -> Option<u32> {
         None
     }
+    /// Textual prefix at a known owner, including an impl or trait that owns a member.
+    /// A missing owner stays unplaced: a same-named free item cannot place a member.
+    fn owner_cut(&self, _module: ItemKey, _owner: ItemKey) -> Option<u32> {
+        None
+    }
     /// Resolve a call in the body, as distinct from a path in an import.
     fn macro_in_body(&self, module: ItemKey, _cut: Option<u32>, kind: PathKind, segments: &[&'a str]) -> Result<Option<ItemKey>, crate::names::PathError> {
         Ok(self.macro_in(module, kind, segments))
@@ -103,6 +108,43 @@ impl BlockScopes {
 pub struct BodyAt {
     pub range: Range,
     pub module: ItemKey,
+}
+
+/// Where a body's module-level textual macro scope ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyPlacement {
+    /// Ask the names to place the body by its range and text.
+    Unplaced,
+    /// Ask for the prefix of the enclosing item by identity.
+    Owner(ItemKey),
+    /// The caller already knows the prefix.
+    Cut(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlacedBodyAt {
+    pub body: BodyAt,
+    pub placement: BodyPlacement,
+}
+
+impl BodyAt {
+    pub fn placed(self) -> PlacedBodyAt {
+        PlacedBodyAt { body: self, placement: BodyPlacement::Unplaced }
+    }
+
+    pub fn with_owner(self, owner: ItemKey) -> PlacedBodyAt {
+        PlacedBodyAt { body: self, placement: BodyPlacement::Owner(owner) }
+    }
+
+    pub fn with_cut(self, cut: u32) -> PlacedBodyAt {
+        PlacedBodyAt { body: self, placement: BodyPlacement::Cut(cut) }
+    }
+}
+
+impl From<BodyAt> for PlacedBodyAt {
+    fn from(body: BodyAt) -> Self {
+        body.placed()
+    }
 }
 
 /// What in a call's input made its body a surface body.
@@ -175,10 +217,25 @@ impl FileSurface<'_> {
 /// The key of a text's surface record (rule 65, from text, before the work): the crate's root,
 /// followed by the bytes and module of each body in order.
 pub fn surface_key(root: ItemKey, text: &str, bodies: &[BodyAt]) -> ContentId {
-    let mut h = Hasher::new("blaze-scope surface record 4");
+    key_for(root, text, bodies.iter().map(|&b| (b, None)), Hasher::new("blaze-scope surface record 4"))
+}
+
+/// The key for [`file_surface_placed`]. Owner identities are inputs, their resolved
+/// prefixes are reads. A supplied cut is itself an input.
+pub fn surface_key_placed(root: ItemKey, text: &str, bodies: &[PlacedBodyAt]) -> ContentId {
+    key_for(root, text, bodies.iter().map(|b| (b.body, Some(b.placement))), Hasher::new("blaze-scope placed surface record 1"))
+}
+
+fn key_for(root: ItemKey, text: &str, bodies: impl ExactSizeIterator<Item = (BodyAt, Option<BodyPlacement>)>, mut h: Hasher) -> ContentId {
     h.update(&root.0.0).update(&(bodies.len() as u64).to_le_bytes());
-    for b in bodies {
+    for (b, placement) in bodies {
         h.update(&b.module.0.0);
+        match placement {
+            None => {}
+            Some(BodyPlacement::Unplaced) => { h.update(&[0]); }
+            Some(BodyPlacement::Owner(owner)) => { h.update(&[1]).update(&owner.0.0); }
+            Some(BodyPlacement::Cut(cut)) => { h.update(&[2]).update(&cut.to_le_bytes()); }
+        }
         if let Some(own) = text.get(b.range.start as usize..b.range.end as usize) {
             h.update(&[1]).update(&(own.len() as u64).to_le_bytes()).update(own.as_bytes());
         } else {
@@ -210,6 +267,15 @@ pub const MAX_USE_DEPTH: u32 = 16;
 /// root module of the text's crate (what a body `macro_rules!`'s `$crate` names). Scratch and
 /// the record are in `alloc`.
 pub fn file_surface<'a, 'o, N: BodyNames<'a>>(names: &N, root: ItemKey, text: &'a str, bodies: &[BodyAt], plant: Plant, alloc: Alloc<'o>) -> FileSurface<'o> {
+    walk_surface(names, root, text, bodies, plant, alloc)
+}
+
+/// Like [`file_surface`], using the caller's owner or textual prefix when available.
+pub fn file_surface_placed<'a, 'o, N: BodyNames<'a>>(names: &N, root: ItemKey, text: &'a str, bodies: &[PlacedBodyAt], plant: Plant, alloc: Alloc<'o>) -> FileSurface<'o> {
+    walk_surface(names, root, text, bodies, plant, alloc)
+}
+
+fn walk_surface<'a, 'o, N: BodyNames<'a>, B: Copy + Into<PlacedBodyAt>>(names: &N, root: ItemKey, text: &'a str, bodies: &[B], plant: Plant, alloc: Alloc<'o>) -> FileSurface<'o> {
     let logged = Logged {
         names,
         reads: RefCell::new(GuardedVec::new_in(alloc)),
@@ -218,7 +284,8 @@ pub fn file_surface<'a, 'o, N: BodyNames<'a>>(names: &N, root: ItemKey, text: &'
     let mut rows: GuardedVec<'o, SurfaceRow> = GuardedVec::new_in(alloc);
     {
         let mut pass = Pass { names: &logged, root, effects: Effects::new_in(alloc), plant, alloc, module: root, cut: None };
-        for (i, b) in bodies.iter().enumerate() {
+        for (i, &input) in bodies.iter().enumerate() {
+            let PlacedBodyAt { body: b, placement } = input.into();
             let body = u32::try_from(i).unwrap_or(u32::MAX);
             let Some(own) = text.get(b.range.start as usize..b.range.end as usize) else {
                 rows.push(SurfaceRow { body, why: SurfaceWhy::NotRead { call: b.range } });
@@ -226,15 +293,12 @@ pub fn file_surface<'a, 'o, N: BodyNames<'a>>(names: &N, root: ItemKey, text: &'
             };
             pass.module = b.module;
             pass.cut = if own.contains('!') {
-                let cut = names.body_cut(*b, own, alloc);
-                // Retain which body used which prefix even when sorting and
-                // deduplicating two identical paths on opposite sides of a rule.
-                let mut h = Hasher::new(SURFACE_READ_DOMAIN);
-                h.update(b"body cut").update(&b.module.0.0).update(&body.to_le_bytes());
-                let mut answer = NONE;
-                answer[..4].copy_from_slice(&cut.unwrap_or(u32::MAX).to_le_bytes());
-                logged.note(&h, answer);
-                cut
+                match placement {
+                    BodyPlacement::Unplaced => logged.note_cut(b.module, None, body, names.body_cut(b, own, alloc)),
+                    BodyPlacement::Owner(owner) => logged.note_cut(b.module, Some(owner), body, names.owner_cut(b.module, owner)),
+                    // The explicit prefix is already part of surface_key_placed.
+                    BodyPlacement::Cut(cut) => Some(cut),
+                }
             } else {
                 None
             };
@@ -311,6 +375,21 @@ fn source_bytes(src: Option<MacroSrc<'_>>) -> [u8; 32] {
 const SURFACE_READ_DOMAIN: &str = "blaze-scope surface read 1";
 
 impl<'o, N> Logged<'_, 'o, N> {
+    /// Keep each body's prefix distinct when sorting and deduplicating reads.
+    fn note_cut(&self, module: ItemKey, owner: Option<ItemKey>, body: u32, cut: Option<u32>) -> Option<u32> {
+        let mut h = Hasher::new(SURFACE_READ_DOMAIN);
+        match owner {
+            None => h.update(b"body cut").update(&module.0.0),
+            Some(owner) => h.update(b"owner cut").update(&module.0.0).update(&owner.0.0),
+        };
+        h.update(&body.to_le_bytes());
+        let mut answer = NONE;
+        answer[..4].copy_from_slice(&cut.unwrap_or(u32::MAX).to_le_bytes());
+        answer[4] = u8::from(cut == Some(u32::MAX));
+        self.note(&h, answer);
+        cut
+    }
+
     fn note(&self, h: &Hasher, answer: [u8; 32]) {
         self.reads.borrow_mut().push(SurfaceRead { question: h.finish().0, answer });
     }
@@ -371,6 +450,9 @@ impl<'a, N: BodyNames<'a>> BodyNames<'a> for Logged<'_, '_, N> {
         let answer = self.names.macro_in_body(module, cut, kind, segments);
         let mut h = Self::path_question(b"body macro", module, kind, segments);
         h.update(&cut.unwrap_or(u32::MAX).to_le_bytes());
+        if cut == Some(u32::MAX) {
+            h.update(&[1]);
+        }
         self.note(&h, match answer {
             Ok(key) => key_bytes(key),
             Err(_) => [0xff; 32],
@@ -877,12 +959,13 @@ enum Binding {
 
 #[cfg(test)]
 mod tests {
+    use core::cell::Cell;
     use std::vec::Vec;
 
     use blaze_id::{ContentId, ItemKey};
     use blaze_surface::{Namespace, PathKind, Range};
 
-    use super::{BodyAt, BodyNames, FileSurface, Plant, SurfaceWhy, file_surface, surface_key};
+    use super::{BodyAt, BodyNames, FileSurface, Plant, SurfaceWhy, file_surface, file_surface_placed, surface_key, surface_key_placed};
     use crate::macro_effect::EffectNames;
     use crate::task::{MacroBody, MacroSrc};
 
@@ -913,6 +996,8 @@ mod tests {
     struct World {
         names: Vec<(ItemKey, Namespace, &'static str, ItemKey)>,
         defs: Vec<(ItemKey, ItemKey, MacroSrc<'static>)>,
+        cut_queries: Cell<u32>,
+        member_cut: Option<u32>,
     }
 
     fn rules(name: &'static str, text: &'static str) -> MacroSrc<'static> {
@@ -941,7 +1026,7 @@ mod tests {
         names.push((user, Namespace::Macros, "binds", key("binds")));
         names.push((user, Namespace::Macros, "emits_impl", key("emits_impl")));
         names.push((user, Namespace::Types, "dep", dep));
-        World { names, defs }
+        World { names, defs, cut_queries: Cell::new(0), member_cut: Some(0) }
     }
 
     impl World {
@@ -976,13 +1061,24 @@ mod tests {
     }
 
     impl<'a> BodyNames<'a> for World {
-        fn body_cut(&self, body: BodyAt, _text: &'a str, _alloc: blaze_own::Alloc<'_>) -> Option<u32> {
+        fn body_cut(&self, body: BodyAt, text: &'a str, _alloc: blaze_own::Alloc<'_>) -> Option<u32> {
+            self.cut_queries.set(self.cut_queries.get() + 1);
+            if text.starts_with("fn member") {
+                return None;
+            }
             Some(u32::from(body.range.start != 0))
+        }
+
+        fn owner_cut(&self, module: ItemKey, owner: ItemKey) -> Option<u32> {
+            self.cut_queries.set(self.cut_queries.get() + 1);
+            assert_eq!(module, key("user"));
+            assert_eq!(owner, key("impl"));
+            self.member_cut
         }
 
         fn macro_in_body(&self, module: ItemKey, cut: Option<u32>, kind: PathKind, segments: &[&'a str]) -> Result<Option<ItemKey>, crate::names::PathError> {
             if kind == PathKind::Plain && segments == ["ordered"] {
-                return Ok(Some(if cut == Some(0) { key("format") } else { key("emits_impl") }));
+                return Ok(cut.map(|n| if n == 0 { key("format") } else { key("emits_impl") }));
             }
             Ok(self.macro_in(module, kind, segments))
         }
@@ -1003,6 +1099,61 @@ mod tests {
 
     fn why(text: &str) -> Option<SurfaceWhy> {
         surface(text, Plant::None).rows.first().map(|r| r.why)
+    }
+
+    #[test]
+    fn member_owner_places_the_call_and_records_its_prefix() {
+        let mut names = world();
+        let alloc = blaze_own::testing::heap().alloc();
+        let text = "impl T { fn member() { ordered!(); } }";
+        let module = key("user");
+        let start = u32::try_from(text.find("fn member").expect("member")).expect("short file");
+        let end = u32::try_from(text.len() - 2).expect("short file");
+        let body = BodyAt { module, range: Range::new(start, end) };
+        let unplaced = file_surface(&names, module, text, &[body], Plant::None, alloc);
+        assert!(unplaced.is_surface(0));
+        let bodies = [body.with_owner(key("impl"))];
+        let early = file_surface_placed(&names, module, text, &bodies, Plant::None, alloc);
+        assert!(!early.is_surface(0));
+        let explicit = file_surface_placed(&names, module, text, &[body.with_cut(0)], Plant::None, alloc);
+        assert_eq!(early.reads.len(), explicit.reads.len() + 1);
+        assert!(explicit.reads.iter().all(|read| early.reads.contains(read)));
+        names.member_cut = Some(1);
+        let late = file_surface_placed(&names, module, text, &bodies, Plant::None, alloc);
+        assert!(late.is_surface(0));
+        assert!(early.reads.iter().any(|a| late.reads.iter().any(|b| a.question == b.question && a.answer != b.answer)));
+        names.member_cut = None;
+        let missing = file_surface_placed(&names, module, text, &bodies, Plant::None, alloc);
+        assert!(missing.is_surface(0));
+        assert_ne!(missing.reads_digest(), unplaced.reads_digest());
+        assert_eq!(names.cut_queries.get(), 4);
+    }
+
+    #[test]
+    fn supplied_cuts_straddle_a_textual_rule_without_placement_queries() {
+        let names = world();
+        let module = key("user");
+        let text = "fn member() { ordered!(); }";
+        let body = BodyAt { module, range: Range::new(0, u32::try_from(text.len()).expect("short body")) };
+        let bodies = [body.with_cut(0), body.with_cut(1)];
+        let record = file_surface_placed(&names, module, text, &bodies, Plant::None, blaze_own::testing::heap().alloc());
+        assert!(!record.is_surface(0));
+        assert!(record.is_surface(1));
+        assert_eq!(names.cut_queries.get(), 0);
+    }
+
+    #[test]
+    fn placement_and_payload_are_part_of_the_surface_key() {
+        let module = key("user");
+        let body = BodyAt { module, range: Range::new(0, 2) };
+        let inputs = [body.placed(), body.with_owner(key("impl")), body.with_owner(key("trait")), body.with_cut(0), body.with_cut(1)];
+        for (i, &input) in inputs.iter().enumerate() {
+            let digest = surface_key_placed(module, "{}", &[input]);
+            assert_ne!(digest, surface_key(module, "{}", &[body]));
+            for &prior in &inputs[..i] {
+                assert_ne!(digest, surface_key_placed(module, "{}", &[prior]));
+            }
+        }
     }
 
     #[test]

@@ -6,14 +6,15 @@
 //! modules are found)". Rust bounds the path nowhere; blaze bounds it by the tree a crate is
 //! built from, so a key is a function of that tree and nothing of the machine (rules 21, 25):
 //! - a WORKSPACE MEMBER (it sees `/workspace/<dir>`, D96) may read any file under the workspace
-//!   root (tempo's `crates/precompiles/src/zone_verifier/attestation.rs` reads
-//!   `../../../nitro-attestation/testdata/..`); the file is named by its path under that root;
-//!   one outside its own package is ALLOWED and REPORTED ([`IncludePlace::outside_package`],
+//!   root and climb above it with relative paths (#1638). Tempo's
+//!   `crates/precompiles/src/zone_verifier/attestation.rs` reads
+//!   `../../../nitro-attestation/testdata/..`. The file is named relative to that root.
+//!   A read outside its own package is ALLOWED and REPORTED ([`IncludePlace::outside_package`],
 //!   [`LeftPackage`]: a finding at the call, a warning, never an error). A member's proc
 //!   macro's read is the same (resolve.rs `Host::run_proc_macro`, from its read list:
 //!   [`SeenRoot::left_package`], the path made by [`served_tree`]);
 //! - a GIT DEPENDENCY (it sees `/repo/<dir>`, D230) may read any file of its fetched
-//!   repository, as Cargo's checkout gives it (`SourceOrigin::GitCheckout`); one outside its
+//!   repository, as Cargo's checkout gives it (`SourceOrigin::GitCheckout`). One outside its
 //!   own package is reported as a member's is;
 //! - a registry DEPENDENCY (it sees `/package`) reads only inside its own package, as does a
 //!   crate whose environment is not known;
@@ -39,8 +40,8 @@ pub struct IncludePlace<'a> {
     pub outside_package: bool,
 }
 
-/// A read of a call that left its own package and stayed inside the workspace (an include, a
-/// member's proc macro), told to the sources (`SourceTexts::left_package`) so the names record
+/// A read outside the crate's package by an include or a proc macro,
+/// told to the sources (`SourceTexts::left_package`) so the names record
 /// files it as a finding at the call (blaze-cli names/include_outside.rs).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct LeftPackage<'p> {
@@ -72,8 +73,8 @@ pub fn served_tree<'p>(package: &'p str, seen: SeenRoot<'_>) -> Option<&'p str> 
     }
 }
 
-/// The file an include written in the file `calling` (in the reader's path space, under the
-/// package's tree) names by `written`, for a crate that sees `seen`: see the module's doc.
+/// Resolve `written` from `calling` in the reader's path space. An included caller can be
+/// anywhere in the served tree, including a sibling of the crate's package.
 ///
 /// For a workspace member (`SeenRoot::Member`), relative paths (and paths under the member's
 /// own seen root) may climb above the workspace root (`../../far/code.rs`, issue #1638 / rule 4
@@ -84,30 +85,26 @@ pub fn served_tree<'p>(package: &'p str, seen: SeenRoot<'_>) -> Option<&'p str> 
 /// repository remain `None` (`Included::Outside`). A member whose package folder does not end
 /// in its `dir` is `None` too (the texts and the environment disagree: nothing is guessed).
 pub fn include_place<'a>(package: &str, seen: Option<SeenRoot<'_>>, calling: &str, written: &str, alloc: Alloc<'a>) -> Option<IncludePlace<'a>> {
-    let package = package.trim_end_matches('/');
-    if let Some(seen @ SeenRoot::Member { dir }) = seen {
-        let base = served_tree(package, seen)?;
-        let (rel_folder, rel_written) = match seen.under(written) {
-            Some(rest) => (dir, rest),
-            None => {
-                if written.starts_with('/') {
-                    return None;
-                }
-                let folder = calling.rsplit_once('/').map_or("", |(d, _)| d);
-                // `calling` may itself lie outside the member's package or above the workspace
-                // root (a nested `include!` inside `/0/../../far/code.rs`): strip `base`, not
-                // `package`.
-                let rel = if folder == base {
-                    ""
-                } else {
-                    folder.strip_prefix(base)?.strip_prefix('/')?
-                };
-                (rel, written)
-            }
+    let tree = seen.unwrap_or(SeenRoot::Package);
+    let base = served_tree(package, tree)?;
+    // Both starting folders are tree-relative. Only an absolute path under the
+    // crate's visible manifest directory starts in the package itself.
+    let (folder, written) = if written.starts_with('/') {
+        (tree.folder(), seen?.under(written)?)
+    } else {
+        let folder = calling.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let relative = if folder == base {
+            ""
+        } else {
+            folder.strip_prefix(base)?.strip_prefix('/')?
         };
-        let mut up: usize = 0;
+        (relative, written)
+    };
+    let mut path = GuardedString::from_str_in(base, alloc);
+    let mut up: usize = 0;
+    if let SeenRoot::Member { .. } = tree {
         let mut segments = guard(Vec::new(), alloc);
-        for segment in rel_folder.split('/').chain(rel_written.split('/')) {
+        for segment in folder.split('/').chain(written.split('/')) {
             match segment {
                 "" | "." => {}
                 ".." => {
@@ -124,21 +121,6 @@ pub fn include_place<'a>(package: &str, seen: Option<SeenRoot<'_>>, calling: &st
         if segments.0.is_empty() {
             return None;
         }
-        let outside_package = if up > 0 {
-            true
-        } else {
-            let mut own = dir.split('/').filter(|segment| !segment.is_empty());
-            let mut ours = segments.0.iter();
-            loop {
-                match (own.next(), ours.next()) {
-                    (None, _) => break false,
-                    (Some(want), Some(have)) if want == *have => {}
-                    _ => break true,
-                }
-            }
-        };
-        let mut path = GuardedString::new_in(alloc);
-        path.push_str(base);
         for _ in 0..up {
             path.push_str("/..");
         }
@@ -146,38 +128,19 @@ pub fn include_place<'a>(package: &str, seen: Option<SeenRoot<'_>>, calling: &st
             path.push('/');
             path.push_str(segment);
         }
-        return Some(IncludePlace { path, outside_package });
-    }
-    let (folder, written) = match seen.and_then(|seen| seen.under(written)) {
-        Some(rest) => ("", rest),
-        None => {
-            let folder = calling.rsplit_once('/').map_or("", |(dir, _)| dir);
-            (folder.strip_prefix(package)?, written)
+    } else {
+        // The caller's folder already includes the package components when inside
+        // the package. Prepending them again would also misplace sibling callers.
+        let origin = if matches!(tree, SeenRoot::Git { .. }) { SourceOrigin::GitCheckout } else { SourceOrigin::Package };
+        let Ok(target) = include_target(ReadRoot { origin, package: "" }, folder, written, alloc) else {
+            return None;
+        };
+        for segment in target.iter() {
+            path.push('/');
+            path.push_str(segment);
         }
-    };
-    // The folder the path is spelled from and the bound it may not leave.
-    let (base, dir, origin) = match seen {
-        Some(SeenRoot::Member { .. }) => unreachable!("handled above"),
-        // A git dependency's tree is its fetched repository (D230), as Cargo's checkout is:
-        // `include!` may leave the package and stays in the repository's bound.
-        Some(seen @ SeenRoot::Git { dir }) => (served_tree(package, seen)?, dir, SourceOrigin::GitCheckout),
-        Some(SeenRoot::Package) | None => (package, "", SourceOrigin::Package),
-    };
-    let target = include_target(ReadRoot { origin, package: dir }, folder, written, alloc).ok()?;
-    let mut own = dir.split('/').filter(|segment| !segment.is_empty());
-    let mut ours = target.iter();
-    let outside_package = loop {
-        match (own.next(), ours.next()) {
-            (None, _) => break false,
-            (Some(want), Some(have)) if want == *have => {}
-            _ => break true,
-        }
-    };
-    let mut path = GuardedString::new_in(alloc);
-    path.push_str(base);
-    for segment in target.iter() {
-        path.push('/');
-        path.push_str(segment);
     }
+    let in_tree = path.strip_prefix(base)?.strip_prefix('/')?;
+    let outside_package = up > 0 || tree.left_package(in_tree);
     Some(IncludePlace { path, outside_package })
 }
