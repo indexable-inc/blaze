@@ -416,7 +416,7 @@ fn ask(payload: &[u8]) -> StdVec<u8> {
     }
     match h.unhook() {
         Some(DcsCommand::XtGetTcap(x)) => bytes(|o| xtgettcap(o, &x)),
-        other => panic!("{other:?}"),
+        other @ (None | Some(DcsCommand::Decrqss(_) | DcsCommand::Tmux(_))) => panic!("{other:?}"),
     }
 }
 
@@ -483,10 +483,10 @@ fn the_table_is_ghosttys_and_sorted() {
     for (name, cap) in &terminfo::GHOSTTY {
         assert!(name.len() <= terminfo::MAX_NAME);
         assert_eq!(terminfo::lookup_hex(&hex(name.as_bytes())).map(|e| e.0), Some(*name));
-        if let Cap::Str(s) = cap
-            && !s.contains('%')
-        {
-            assert!(!s[1..].contains('^'), "{name}");
+        if let Cap::Str(s) = cap {
+            if !s.contains('%') {
+                assert!(!s[1..].contains('^'), "{name}");
+            }
         }
     }
     assert_eq!(terminfo::NAMES[0], "xterm-ghostty");

@@ -417,8 +417,9 @@ impl<'a> LinkTable<'a> {
                     if l.uri.as_slice() == uri
                         && l.explicit.as_ref().is_some_and(|e| e.as_slice() == want)
                     {
+                        let index = u32::try_from(i).map_err(|_| Refused::Ext)?;
                         l.refs += 1;
-                        return Ok(i as u32);
+                        return Ok(index);
                     }
                 }
             }
@@ -443,10 +444,11 @@ impl<'a> LinkTable<'a> {
                 Ok(i)
             }
             None => {
+                let index = u32::try_from(self.links.len()).map_err(|_| Refused::Ext)?;
                 self.free.try_reserve(self.links.len())?;
                 self.links.try_reserve(1)?;
                 self.links.push(Some(link));
-                Ok((self.links.len() - 1) as u32)
+                Ok(index)
             }
         }
     }

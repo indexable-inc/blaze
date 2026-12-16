@@ -37,7 +37,9 @@ fn put_all(h: &mut DcsHandler<'_>, bytes: &[u8]) {
 fn keys(cmd: Option<DcsCommand<'_>>) -> StdVec<StdVec<u8>> {
     match cmd {
         Some(DcsCommand::XtGetTcap(x)) => x.keys().map(<[u8]>::to_vec).collect(),
-        other => panic!("not XTGETTCAP: {other:?}"),
+        other @ (None | Some(DcsCommand::Decrqss(_) | DcsCommand::Tmux(_))) => {
+            panic!("not XTGETTCAP: {other:?}")
+        }
     }
 }
 
@@ -637,7 +639,16 @@ fn any_dcs_bytes_hold_the_cap_and_never_panic() {
                 let held = match n {
                     Note::BlockEnd(d) | Note::BlockErr(d) => d.len(),
                     Note::Output { data, .. } => data.len(),
-                    _ => 0,
+                    Note::Enter
+                    | Note::Exit
+                    | Note::SessionChanged { .. }
+                    | Note::SessionsChanged
+                    | Note::LayoutChange { .. }
+                    | Note::WindowAdd { .. }
+                    | Note::WindowRenamed { .. }
+                    | Note::WindowPaneChanged { .. }
+                    | Note::ClientDetached { .. }
+                    | Note::ClientSessionChanged { .. } => 0,
                 };
                 assert!(held <= max, "a notification larger than the cap");
             }
