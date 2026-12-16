@@ -8159,6 +8159,9 @@ impl LazyBody<'_> {
 
 /// Call only for the entry or an internal symbol discovered by an earlier
 /// request. The loader owns the compiled-address cache and serializes calls.
+/// A returned body is an immutable snapshot. Later calls may grow the world
+/// while emission reads it. Only read its slices and look up positions outside
+/// the resolver lock. Its allocator belongs to the front, so drop it locked.
 pub trait LazyFront<'a> {
     fn lower_one(&mut self, symbol: Symbol) -> Result<LazyBody<'a>, BootstrapError<'a>>;
 }
@@ -8234,7 +8237,8 @@ impl<'s, 'a, R: BodyRunner> LazyFront<'a> for OnDemand<'s, 'a, R> {
         let function = state.functions.pop().ok_or_else(|| BootstrapError::Front(fmt_msg(
             format_args!("JIT function {symbol:?} has no local body"), alloc,
         )))?;
-        let mut items = Buffer::new_in(alloc);
+        let mut items = Buffer::with_capacity_in(state.seen.refs.len() + function.statics.len()
+            + function.thread_locals.len() + function.vtables.len(), alloc);
         let mut functions = Buffer::with_capacity_in(state.seen.refs.len(), alloc);
         for &callee in state.seen.refs.iter() {
             let index = callee as usize;
@@ -8265,11 +8269,24 @@ impl<'s, 'a, R: BodyRunner> LazyFront<'a> for OnDemand<'s, 'a, R> {
         let world = &state.world;
         let storage = state.seen.storage;
         let files = &mut self.files;
+        // Consecutive sites usually share an owner. Walk its expansion chain
+        // once, even when the anchor is missing. Keep bounds checks per site.
+        let mut last_anchor = None;
         let mut record = |key: u128, site: u32| {
             positions.entry((key, site)).or_insert_with(|| {
                 let item = ItemKey(key);
-                let (file, start, fixed) = source_anchor(world.names, &world.locations, &world.items, item)?;
-                let length = if fixed { 0 } else { world.items[&item].text.len() };
+                let (file, start, length) = match last_anchor {
+                    Some((owner, anchor)) if owner == item => anchor,
+                    Some(_) | None => {
+                        let anchor = source_anchor(world.names, &world.locations, &world.items, item)
+                            .map(|(file, start, fixed)| {
+                                let length = if fixed { 0 } else { world.items[&item].text.len() };
+                                (file, start, length)
+                            });
+                        last_anchor = Some((item, anchor));
+                        anchor
+                    }
+                }?;
                 let past = SiteGap::Placement { item, gap: blaze_build::PositionGap::PastText };
                 if site as usize > length {
                     return Err(past);
@@ -8466,14 +8483,18 @@ fn walk<'a>(
     let mut pointer_templates: Map<ItemKey, usize, FixedState, _> =
         Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: None });
     let mut static_records: Buffer<'_, (ItemKey, RecordKey, Symbol)> = Buffer::new_in(work);
+    // A lazy walk processes one function. Allocate optional directories only
+    // if that function needs a numbered name or a static function relocation.
     let mut numbered_names: Map<(&str, u32), &'a str, FixedState, _> = Map::new(MapOpts {
-        hasher: FixedState, alloc: work, capacity: Some(32),
+        hasher: FixedState, alloc: work, capacity: requested.is_none().then_some(32),
     });
     let mut display_names: Map<ItemKey, &'a str, FixedState, _> = Map::new(MapOpts {
         hasher: FixedState, alloc: work, capacity: requested.is_none().then_some(world.fn_sigs.len()),
     });
     let mut built_cursor = 0usize;
-    let mut static_fns = Map::new(MapOpts { hasher: FixedState, alloc: work, capacity: Some(64) });
+    let mut static_fns = Map::new(MapOpts {
+        hasher: FixedState, alloc: work, capacity: requested.is_none().then_some(64),
+    });
     let drop_in_place_fn = world.langs_by_name.get("drop_in_place").copied();
     let clone_fn = world
         .lang_item_raw(LangItem::Clone)
@@ -8945,10 +8966,11 @@ fn walk<'a>(
             // Check body once (cached across all monomorphizations of this generic function).
             world.ensure_body_checked(instance.item, ground_tys, layouts, codes)?;
 
-            let candidate = pointer_candidate(world, instance, &mut pointer_candidates);
+            // Only AOT shares pointer templates. Avoid lexing the definition
+            // for each individually requested monomorphization.
             let mut reusable = false;
-            if let Some(nonnull) = candidate {
-                if requested.is_none() && export_c_name.is_none() && instance != entry_instance {
+            if requested.is_none() && export_c_name.is_none() && instance != entry_instance {
+                if let Some(nonnull) = pointer_candidate(world, instance, &mut pointer_candidates) {
                     reusable = pointer_template_eligible(world, instance.item, nonnull, args_buf[0],
                         ground_tys, layouts, &mut pointer_starts, work, scratch).is_some();
                 }
@@ -8959,7 +8981,9 @@ fn walk<'a>(
                     continue;
                 }
             }
-            let mut pre_eval = Map::new(MapOpts { hasher: FixedState, alloc: scratch, capacity: Some(16) });
+            let mut pre_eval = Map::new(MapOpts {
+                hasher: FixedState, alloc: scratch, capacity: requested.is_none().then_some(16),
+            });
             pre_evaluate_body_consts(
                 world, instance.item, &args_buf, ground_tys, layouts,
                 codes, &mut pre_eval, alloc, scratch,

@@ -52,6 +52,14 @@
 static MbStdRuntimeState mb_std_state;
 #endif
 
+/* The host reads this after an OS call returns. Concurrent cache I/O must
+ * preserve each caller's error even across intervening calls on other threads. */
+#if MB_STD_PARALLEL
+static __thread MbOsErr mb_std_os_err;
+#else
+#define mb_std_os_err mb_std_state.last_os_err
+#endif
+
 static bool mb_is_pow2(size_t n) {
     return n != 0u && (n & (n - 1u)) == 0u;
 }
@@ -120,7 +128,7 @@ void mb_std_panic(const char *msg, const char *file, uint32_t line) {
 }
 
 MbOsErr mb_std_last_os_err(void) {
-    return mb_std_state.last_os_err;
+    return mb_std_os_err;
 }
 
 /* -------------------------------------------------------------------------
@@ -3063,16 +3071,16 @@ bool mb_std_fs_read_to_vec(const char *path, uint8_t **out_buf, size_t *out_len)
     if (out_buf != NULL) { *out_buf = NULL; }
     if (out_len != NULL) { *out_len = 0u; }
     if (path == NULL || out_buf == NULL || out_len == NULL) {
-        mb_std_state.last_os_err = MB_OS_ERR_INVALID;
+        mb_std_os_err = MB_OS_ERR_INVALID;
         return false;
     }
 
     buf = mb_os_buf_empty();
     if (!mb_os_read_file(path, &buf, &err)) {
-        mb_std_state.last_os_err = err;
+        mb_std_os_err = err;
         return false;
     }
-    mb_std_state.last_os_err = MB_OS_OK;
+    mb_std_os_err = MB_OS_OK;
     *out_buf = buf.data;
     *out_len = buf.len;
     return true;
@@ -3087,14 +3095,14 @@ void mb_std_fs_free_buf(uint8_t *buf) {
 bool mb_std_fs_write_all(const char *path, const void *data, size_t len) {
     MbOsErr err = MB_OS_OK;
     bool ok = mb_os_write_file(path, data, len, &err);
-    mb_std_state.last_os_err = err;
+    mb_std_os_err = err;
     return ok;
 }
 
 bool mb_std_fs_create_dir_all(const char *path) {
     MbOsErr err = MB_OS_OK;
     bool ok = mb_os_mkdir_all(path, 0755u, &err);
-    mb_std_state.last_os_err = err;
+    mb_std_os_err = err;
     return ok;
 }
 
@@ -3113,14 +3121,14 @@ bool mb_std_fs_is_file(const char *path) {
 bool mb_std_fs_remove_file(const char *path) {
     MbOsErr err = MB_OS_OK;
     bool ok = mb_os_remove_file(path, &err);
-    mb_std_state.last_os_err = err;
+    mb_std_os_err = err;
     return ok;
 }
 
 bool mb_std_fs_remove_dir(const char *path) {
     MbOsErr err = MB_OS_OK;
     bool ok = mb_os_rmdir(path, &err);
-    mb_std_state.last_os_err = err;
+    mb_std_os_err = err;
     return ok;
 }
 
@@ -3132,12 +3140,12 @@ static bool mb_dir_entries_push(MbDirEntries *list, const char *name, bool is_di
         size_t new_cap = (list->cap == 0u) ? 16u : (list->cap * 2u);
         MbDirEntry *grown;
         if (list->cap > SIZE_MAX / 2u || new_cap > SIZE_MAX / sizeof(MbDirEntry)) {
-            mb_std_state.last_os_err = MB_OS_ERR_NO_MEM;
+            mb_std_os_err = MB_OS_ERR_NO_MEM;
             return false;
         }
         grown = (MbDirEntry *)realloc(list->entries, new_cap * sizeof(MbDirEntry));
         if (grown == NULL) {
-            mb_std_state.last_os_err = MB_OS_ERR_NO_MEM;
+            mb_std_os_err = MB_OS_ERR_NO_MEM;
             return false;
         }
         list->entries = grown;
@@ -3147,7 +3155,7 @@ static bool mb_dir_entries_push(MbDirEntries *list, const char *name, bool is_di
     name_len = strlen(name);
     copy = (char *)malloc(name_len + 1u);
     if (copy == NULL) {
-        mb_std_state.last_os_err = MB_OS_ERR_NO_MEM;
+        mb_std_os_err = MB_OS_ERR_NO_MEM;
         return false;
     }
     memcpy(copy, name, name_len + 1u);
@@ -3189,7 +3197,7 @@ bool mb_std_fs_read_dir(const char *path, MbDirEntries *out_entries) {
         *out_entries = list;
     }
     if (path == NULL || path[0] == '\0' || out_entries == NULL) {
-        mb_std_state.last_os_err = MB_OS_ERR_INVALID;
+        mb_std_os_err = MB_OS_ERR_INVALID;
         return false;
     }
 
@@ -3201,7 +3209,7 @@ bool mb_std_fs_read_dir(const char *path, MbDirEntries *out_entries) {
         errno = 0;
         dir = opendir(path);
         if (dir == NULL) {
-            mb_std_state.last_os_err = mb_os_errno_to_err(errno);
+            mb_std_os_err = mb_os_errno_to_err(errno);
             return false;
         }
 
@@ -3213,7 +3221,7 @@ bool mb_std_fs_read_dir(const char *path, MbDirEntries *out_entries) {
             de = readdir(dir);
             if (de == NULL) {
                 if (errno != 0) {
-                    mb_std_state.last_os_err = mb_os_errno_to_err(errno);
+                    mb_std_os_err = mb_os_errno_to_err(errno);
                     (void)closedir(dir);
                     mb_std_dir_entries_free(&list);
                     return false;
@@ -3244,11 +3252,11 @@ bool mb_std_fs_read_dir(const char *path, MbDirEntries *out_entries) {
         if (h == INVALID_HANDLE_VALUE) {
             DWORD err = GetLastError();
             if (err == ERROR_FILE_NOT_FOUND) {
-                mb_std_state.last_os_err = MB_OS_OK;
+                mb_std_os_err = MB_OS_OK;
                 *out_entries = list;
                 return true;
             }
-            mb_std_state.last_os_err = mb_os_winerr_to_err(err);
+            mb_std_os_err = mb_os_winerr_to_err(err);
             return false;
         }
         do {
@@ -3264,7 +3272,7 @@ bool mb_std_fs_read_dir(const char *path, MbDirEntries *out_entries) {
         (void)FindClose(h);
     }
 #else
-    mb_std_state.last_os_err = MB_OS_ERR_UNSUPPORTED;
+    mb_std_os_err = MB_OS_ERR_UNSUPPORTED;
     return false;
 #endif
 
@@ -3272,7 +3280,7 @@ bool mb_std_fs_read_dir(const char *path, MbDirEntries *out_entries) {
     if (list.len > 1u) {
         qsort(list.entries, list.len, sizeof(MbDirEntry), mb_dir_entry_cmp);
     }
-    mb_std_state.last_os_err = MB_OS_OK;
+    mb_std_os_err = MB_OS_OK;
     *out_entries = list;
     return true;
 }
@@ -3282,11 +3290,11 @@ bool mb_std_fs_remove_dir_all(const char *path) {
     size_t i;
 
     if (path == NULL || path[0] == '\0') {
-        mb_std_state.last_os_err = MB_OS_ERR_INVALID;
+        mb_std_os_err = MB_OS_ERR_INVALID;
         return false;
     }
     if (!mb_std_fs_exists(path)) {
-        mb_std_state.last_os_err = MB_OS_ERR_NOT_FOUND;
+        mb_std_os_err = MB_OS_ERR_NOT_FOUND;
         return false;
     }
     if (!mb_std_fs_is_dir(path)) {
@@ -3528,14 +3536,14 @@ bool mb_std_path_extension(const char *path, MbString *out_ext) {
 bool mb_std_stdout_write(const void *data, size_t len) {
     MbOsErr err = MB_OS_OK;
     bool ok = mb_os_write_stdout(data, len, &err);
-    mb_std_state.last_os_err = err;
+    mb_std_os_err = err;
     return ok;
 }
 
 bool mb_std_stderr_write(const void *data, size_t len) {
     MbOsErr err = MB_OS_OK;
     bool ok = mb_os_write_stderr(data, len, &err);
-    mb_std_state.last_os_err = err;
+    mb_std_os_err = err;
     return ok;
 }
 
@@ -3553,29 +3561,29 @@ bool mb_std_env_var(const char *name, MbString *out_val) {
         *out_val = mb_string_new();
     }
     if (name == NULL || name[0] == '\0' || out_val == NULL) {
-        mb_std_state.last_os_err = MB_OS_ERR_INVALID;
+        mb_std_os_err = MB_OS_ERR_INVALID;
         return false;
     }
     v = mb_os_getenv(name);
     if (v == NULL) {
-        mb_std_state.last_os_err = MB_OS_ERR_NOT_FOUND;
+        mb_std_os_err = MB_OS_ERR_NOT_FOUND;
         return false;
     }
-    mb_std_state.last_os_err = MB_OS_OK;
+    mb_std_os_err = MB_OS_OK;
     return mb_string_push_cstr(out_val, v);
 }
 
 bool mb_std_env_set_var(const char *name, const char *value) {
     MbOsErr err = MB_OS_OK;
     bool ok = mb_os_setenv(name, value, true, &err);
-    mb_std_state.last_os_err = err;
+    mb_std_os_err = err;
     return ok;
 }
 
 bool mb_std_env_remove_var(const char *name) {
     MbOsErr err = MB_OS_OK;
     bool ok = mb_os_unsetenv(name, &err);
-    mb_std_state.last_os_err = err;
+    mb_std_os_err = err;
     return ok;
 }
 

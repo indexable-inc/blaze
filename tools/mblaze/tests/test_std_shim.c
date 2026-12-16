@@ -3,7 +3,8 @@
  * tools/mblaze/runtime/mblaze_std_shim.{h,c}.
  *
  * Verified at both -O2 and -O0 with:
- *   cc -std=c99 -D_POSIX_C_SOURCE=200809L -O2 -Wall -Wextra -Werror -Wpedantic \
+ *   cc -std=c99 -D_POSIX_C_SOURCE=200809L -DMBLAZE_PTHREADS -pthread -O2 \
+ *      -Wall -Wextra -Werror -Wpedantic \
  *      -Wconversion -Wsign-conversion -Wshadow -Wstrict-prototypes \
  *      -fsanitize=address,undefined -Itools/mblaze/runtime \
  *      tools/mblaze/runtime/mblaze_std_shim.c tools/mblaze/tests/test_std_shim.c \
@@ -19,6 +20,9 @@
 
 #if MBLAZE_OS_POSIX
 #include <unistd.h>
+#endif
+#if defined(MBLAZE_PTHREADS) && MBLAZE_OS_POSIX && MBLAZE_ATOMICS_HW
+#include <pthread.h>
 #endif
 
 static uint64_t g_checks = UINT64_C(0);
@@ -998,6 +1002,16 @@ static void test_path_helpers(void) {
     mb_string_free(&out);
 }
 
+#if defined(MBLAZE_PTHREADS) && MBLAZE_OS_POSIX && MBLAZE_ATOMICS_HW
+static void *read_on_worker(void *path) {
+    uint8_t *buf = NULL;
+    size_t len = 0u;
+    bool ok = mb_std_fs_read_to_vec((const char *)path, &buf, &len);
+    mb_std_fs_free_buf(buf);
+    return ok && mb_std_last_os_err() == MB_OS_OK ? path : NULL;
+}
+#endif
+
 static void test_host_cli_env_fs(void) {
     /* CLI args */
     {
@@ -1091,6 +1105,18 @@ static void test_host_cli_env_fs(void) {
         CHECK(!mb_std_fs_read_to_vec("/tmp/mblaze_definitely_does_not_exist_999999",
                                      &read_buf, &read_len));
         CHECK(read_buf == NULL && read_len == 0u);
+#if defined(MBLAZE_PTHREADS) && MBLAZE_OS_POSIX && MBLAZE_ATOMICS_HW
+        /* A successful read between failure and error retrieval must not
+         * clear this thread's error. Join fixes the order without timing. */
+        {
+            pthread_t worker;
+            void *result = NULL;
+            CHECK(pthread_create(&worker, NULL, read_on_worker, f_bin.ptr) == 0);
+            CHECK(pthread_join(worker, &result) == 0);
+            CHECK(result == f_bin.ptr);
+            CHECK(mb_std_last_os_err() == MB_OS_ERR_NOT_FOUND);
+        }
+#endif
 
         /* Create directory entries intentionally out-of-order, verify sorted read_dir */
         f_zeta = mb_std_path_join(mb_string_as_cstr(&root), "zeta.txt");

@@ -17,7 +17,7 @@ use crate::target::TargetSpec;
 
 pub const CACHE_KEY_DOMAIN: &str = "blaze-bootstrap-fn-v1";
 /// Bump whenever emission, optimization, sealing or position patching changes.
-pub const COMPILER_CODEGEN_VERSION: &str = "blaze-bootstrap-codegen-v1";
+pub const COMPILER_CODEGEN_VERSION: &str = "blaze-bootstrap-codegen-v2";
 pub const ENTRY_MAGIC: [u8; 8] = *b"BZFN01\0\0";
 const ENTRY_DOMAIN: &str = "blaze-bootstrap-fn-entry-v1";
 const HEADER: usize = 60;
