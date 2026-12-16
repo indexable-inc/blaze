@@ -54,8 +54,6 @@ pub mod layout;
 pub mod linker_diff;
 pub mod macho;
 mod macho_format;
-#[cfg(not(feature = "native"))]
-mod unwind_info;
 mod synthetic;
 #[cfg(feature = "native")]
 pub mod native_dylib;

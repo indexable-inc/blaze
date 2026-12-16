@@ -1,8 +1,8 @@
 {
   "crate": "blaze-native",
   "status": "clean",
-  "wave": 2,
-  "last_pr": 3933,
+  "wave": 3,
+  "last_pr": 3984,
   "fixed": [
     {
       "pr": 3873,
@@ -61,17 +61,31 @@
         "crates/blaze-native/src/coff.rs",
         "crates/blaze-coff/src/lib.rs"
       ]
+    },
+    {
+      "pr": 3984,
+      "lane": "H126",
+      "severity": "P1",
+      "summary": "Extract Mach-O and ELF unwind indexing into blaze-unwind",
+      "mechanism": "Re-export blaze-unwind as blaze_native::unwind and move the blaze-leb128 dependency to the shared indexer.",
+      "files": [
+        "crates/blaze-native/Cargo.toml",
+        "crates/blaze-native/src/lib.rs",
+        "crates/blaze-native/src/unwind.rs",
+        "crates/blaze-unwind/src/lib.rs"
+      ]
     }
   ],
   "open": [],
   "placement": {
     "optimal": true,
     "split_candidates": [],
-    "notes": "blaze-coff owns COFF objects and Windows import libraries (#3933). Wave-2 P0/P1 de-jank audit and fixes completed in H21 (#3897); zero remaining in-scope P0/P1 issues."
+    "notes": "blaze-coff owns COFF objects and Windows import libraries (#3933). blaze-unwind owns Mach-O and ELF unwind indexing (H126)."
   },
   "conclusions": [
     "Branch/unwind bounds and quadratic COMDAT scans were fixed in H10 (#3873).",
     "Checked arithmetic, exhaustive finite-enum matching, and linear/indexed layout/unwind placement completed across all 12 blaze-native files in H21 (#3897, 42 files across blaze-native + blaze-export).",
-    "H81 (#3933) preserves the blaze_native::coff API through a re-export of the standalone blaze-coff crate."
+    "H81 (#3933) preserves the blaze_native::coff API through a re-export of the standalone blaze-coff crate.",
+    "H126 preserves the blaze_native::unwind path for existing callers."
   ]
 }

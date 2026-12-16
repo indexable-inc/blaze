@@ -57,7 +57,7 @@ crates/blaze-emit	0	crates/blaze-bpg2,crates/blaze-code,crates/blaze-lir,crates/
 crates/blaze-engine	0	crates/blaze-answer,crates/blaze-drive,crates/blaze-hash,crates/blaze-id,crates/blaze-own,crates/blaze-sort
 crates/blaze-env	0	crates/blaze-blake3,crates/blaze-hex,crates/blaze-lex,crates/blaze-own,crates/blaze-sha256,crates/blaze-text
 crates/blaze-expand	0	crates/blaze-format,crates/blaze-id,crates/blaze-ids,crates/blaze-leb128,crates/blaze-mem,crates/blaze-own,crates/blaze-pins,crates/blaze-surface,crates/blaze-tokens,crates/parser,crates/rustc_lexer
-crates/blaze-export	0	crates/blaze-code,crates/blaze-exttsp,crates/blaze-hash,crates/blaze-hex,crates/blaze-ids,crates/blaze-leb128,crates/blaze-native,crates/blaze-own,crates/blaze-sha256,crates/blaze-text,crates/blaze-tier
+crates/blaze-export	0	crates/blaze-code,crates/blaze-exttsp,crates/blaze-hash,crates/blaze-hex,crates/blaze-ids,crates/blaze-leb128,crates/blaze-native,crates/blaze-own,crates/blaze-sha256,crates/blaze-text,crates/blaze-tier,crates/blaze-unwind
 crates/blaze-exttsp	0	crates/blaze-own
 crates/blaze-fact-shim	0	crates/blaze-build-script,crates/blaze-core,crates/blaze-hex,crates/blaze-ids,crates/blaze-own,crates/blaze-sys
 crates/blaze-fetch	0	crates/blaze-bzip2,crates/blaze-data,crates/blaze-deflate,crates/blaze-ed25519,crates/blaze-git-fetch,crates/blaze-hex,crates/blaze-ids,crates/blaze-json,crates/blaze-lex,crates/blaze-machine,crates/blaze-manifest,crates/blaze-own,crates/blaze-pack,crates/blaze-semver,crates/blaze-sha256,crates/blaze-tar,crates/blaze-text,crates/blaze-unicode,crates/blaze-zstd
@@ -98,7 +98,7 @@ crates/blaze-math	0	crates/blaze-own
 crates/blaze-mem	0	crates/blaze-check,crates/blaze-meter,crates/blaze-own,crates/blaze-reclaim,crates/blaze-swiss,crates/blaze-sys
 crates/blaze-memchr	0	crates/blaze-int
 crates/blaze-meter	0	crates/blaze-sys
-crates/blaze-native	0	crates/blaze-code,crates/blaze-coff,crates/blaze-hash,crates/blaze-leb128,crates/blaze-own
+crates/blaze-native	0	crates/blaze-code,crates/blaze-coff,crates/blaze-hash,crates/blaze-own,crates/blaze-unwind
 crates/blaze-own	0	crates/blaze-check,crates/blaze-fixed,crates/blaze-memchr
 crates/blaze-pack	0	crates/blaze-hex,crates/blaze-ids,crates/blaze-manifest,crates/blaze-own,crates/blaze-text,crates/blaze-unicode,crates/blaze-zstd
 crates/blaze-parquet	0	crates/blaze-columns,crates/blaze-int,crates/blaze-kit,crates/blaze-leb128,crates/blaze-own,crates/blaze-zstd
@@ -152,6 +152,7 @@ crates/blaze-typeck	0	crates/blaze-comptime,crates/blaze-flow,crates/blaze-forma
 crates/blaze-unicode	0	-
 crates/blaze-unit-graph	0	crates/blaze-cond,crates/blaze-hex,crates/blaze-ids,crates/blaze-manifest,crates/blaze-own,crates/blaze-pack,crates/blaze-semver,crates/blaze-text,crates/blaze-toml,crates/edition
 crates/blaze-units	0	crates/blaze-own,crates/blaze-text
+crates/blaze-unwind	0	crates/blaze-leb128,crates/blaze-own
 crates/blaze-url	0	crates/blaze-own
 crates/blaze-world	0	crates/blaze-build-script,crates/blaze-core,crates/blaze-fetch,crates/blaze-hex,crates/blaze-id,crates/blaze-lex,crates/blaze-machine,crates/blaze-manifest,crates/blaze-own,crates/blaze-proc-macro,crates/blaze-scope,crates/blaze-surface,crates/blaze-toolchain,crates/blaze-unit-graph
 crates/blaze-zir	0	crates/blaze-blake3,crates/blaze-comptime,crates/blaze-expand,crates/blaze-format,crates/blaze-hash,crates/blaze-ids,crates/blaze-leb128,crates/blaze-lex,crates/blaze-memchr,crates/blaze-own,crates/blaze-surface,crates/blaze-tokens,crates/parser

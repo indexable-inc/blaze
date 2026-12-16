@@ -23,8 +23,8 @@ blaze-hash.workspace = true
 blaze-code.workspace = true
 # COFF objects, Windows import libraries and the shared ar header.
 blaze-coff.workspace = true
-# `unwind`: the CIE's LEB128 fields, read by their one home.
-blaze-leb128.workspace = true
+# Mach-O and ELF unwind indexes shared with blaze-export.
+blaze-unwind.workspace = true
 
 [dev-dependencies]
 # `Alloc::global()`, the handle the older tests hand every function; `testing::heap()`, the

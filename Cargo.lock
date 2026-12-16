@@ -854,6 +854,7 @@ dependencies = [
  "blaze-sim",
  "blaze-text",
  "blaze-tier",
+ "blaze-unwind",
 ]
 
 [[package]]
@@ -1489,8 +1490,8 @@ dependencies = [
  "blaze-code",
  "blaze-coff",
  "blaze-hash",
- "blaze-leb128",
  "blaze-own",
+ "blaze-unwind",
 ]
 
 [[package]]
@@ -2488,6 +2489,14 @@ dependencies = [
  "blaze-own",
  "blaze-sim",
  "blaze-text",
+]
+
+[[package]]
+name = "blaze-unwind"
+version = "0.0.0"
+dependencies = [
+ "blaze-leb128",
+ "blaze-own",
 ]
 
 [[package]]

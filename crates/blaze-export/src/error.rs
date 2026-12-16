@@ -9,8 +9,7 @@ use blaze_code::place::PlaceError;
 use blaze_code::record::{Symbol, Target};
 use blaze_code::unwind::UnwindError;
 use blaze_tier::record::FormError;
-#[cfg(feature = "native")]
-use blaze_native::unwind::UnwindInfoError;
+use blaze_unwind::UnwindInfoError;
 
 use crate::input::Platform;
 #[cfg(feature = "native")]
@@ -59,9 +58,6 @@ pub enum ExportError {
     FunctionOffset { symbol: Symbol, at: u64, what: &'static str, cause: core::num::TryFromIntError },
     /// A placed function has no entry in the sorted slot offsets.
     MissingSlot { symbol: Symbol, at: u64, insertion: usize },
-    /// A Rust Mach-O unwind index exceeds the format or has overlapping rows.
-    #[cfg(not(feature = "native"))]
-    UnwindIndex { what: &'static str, at: u64 },
     /// The chosen output platform cannot represent this input.
     UnsupportedPlatform,
     /// The source line table could not describe the placed code.
@@ -157,8 +153,7 @@ pub enum ExportError {
 #[cfg(feature = "native")]
     Native(MergeError),
     /// The file's one `__unwind_info` (Rust rows and the native image's) was refused by its
-    /// writer (blaze-native unwind.rs).
-#[cfg(feature = "native")]
+    /// writer in `blaze-unwind`.
     NativeUnwind { error: UnwindInfoError },
     /// An exported symbol requested for a dylib (`export_dylib`) is neither a placed function nor
     /// a placed static/vtable.
@@ -439,11 +434,8 @@ impl fmt::Display for ExportError {
                 target.symbol
             ),
             ExportError::UnsupportedPlatform => write!(f, "export: input is unsupported on the output platform"),
-            #[cfg(not(feature = "native"))]
-            ExportError::UnwindIndex { what, at } => write!(f, "export: {what} in the Mach-O unwind index at {at:#x}"),
             #[cfg(feature = "native")]
             ExportError::Native(error) => write!(f, "export: {error} (NATIVE.md 3.9)"),
-#[cfg(feature = "native")]
             ExportError::NativeUnwind { error } => {
                 write!(f, "export: the unwind index over the program's and the native image's rows is refused: {error:?} (NATIVE.md 3.9)")
             }
