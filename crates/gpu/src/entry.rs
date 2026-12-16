@@ -8,7 +8,7 @@
 //! const evaluation, so the two can't number differently.
 
 use crate::vec::{IVec2, IVec3, IVec4, UVec2, UVec3, UVec4, Vec2, Vec3, Vec4};
-use core::cell::UnsafeCell;
+use core::cell::Cell;
 use core::marker::PhantomData;
 use core::ops::Deref;
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -744,16 +744,16 @@ impl Param for Thread {
 /// On the host, construct a slice-backed view via [`RawOut::from_slice`], with zero heap
 /// allocations and borrow-checked lifetime safety.
 #[repr(transparent)]
-pub struct RawOut<T>([UnsafeCell<T>]);
+pub struct RawOut<T>([Cell<T>]);
 
 impl<T: Pod> RawOut<T> {
     /// Views a host mutable slice as a `&RawOut<T>` for CPU kernel execution.
     #[inline]
     pub fn from_slice(slice: &mut [T]) -> &Self {
-        let ptr = (&raw mut *slice) as *const [UnsafeCell<T>] as *const Self;
-        // SAFETY: `RawOut<T>` is `#[repr(transparent)]` over `[UnsafeCell<T>]`, and `UnsafeCell<T>`
-        // is `#[repr(transparent)]` over `T`. Exclusive access to `&mut [T]` guarantees no other
-        // references exist for the returned shared borrow lifetime.
+        let cells = Cell::from_mut(slice).as_slice_of_cells();
+        let ptr = cells as *const [Cell<T>] as *const Self;
+        // SAFETY: RawOut is transparent over [Cell<T>]. The cast preserves the slice
+        // length, alignment and provenance, and the reborrow ends with the input borrow.
         unsafe { &*ptr }
     }
 
@@ -774,11 +774,12 @@ impl<T: Pod> RawOut<T> {
     /// # Safety
     ///
     /// No other thread of this launch writes element `i`.
+    // SAFETY: The caller excludes racing writes on device. On host, Cell prevents
+    // sharing this view across threads and the assertion checks the slice index.
     #[inline]
     pub unsafe fn read(&self, i: usize) -> T {
         assert!(i < self.len(), "RawOut::read past the end");
-        // SAFETY: Caller guarantees no concurrent write to element `i`; bounds checked above.
-        unsafe { self.load(i) }
+        self.load(i)
     }
 
     /// Writes `v` at element `i`. Past the end, the invocation ends.
@@ -786,11 +787,12 @@ impl<T: Pod> RawOut<T> {
     /// # Safety
     ///
     /// No other thread of this launch reads or writes element `i`.
+    // SAFETY: The caller owns the device slot for this launch. Host writes use
+    // a non-Sync Cell within the exclusively borrowed, bounds-checked slice.
     #[inline]
     pub unsafe fn write(&self, i: usize, v: T) {
         assert!(i < self.len(), "RawOut::write past the end");
-        // SAFETY: Caller guarantees exclusive access to element `i`; bounds checked above.
-        unsafe { self.store(i, v) }
+        self.store(i, v)
     }
 
     // The three methods lowered by path on the device backend, backed by the host slice on CPU.
@@ -801,17 +803,13 @@ impl<T: Pod> RawOut<T> {
     }
 
     #[inline(never)]
-    unsafe fn load(&self, i: usize) -> T {
-        let ptr = self.0[i].get();
-        // SAFETY: Caller ensures no concurrent write to `self.0[i]` and `T: Copy`.
-        unsafe { *ptr }
+    fn load(&self, i: usize) -> T {
+        self.0[i].get()
     }
 
     #[inline(never)]
-    unsafe fn store(&self, i: usize, v: T) {
-        let ptr = self.0[i].get();
-        // SAFETY: Caller ensures exclusive access to `self.0[i]`.
-        unsafe { *ptr = v; }
+    fn store(&self, i: usize, v: T) {
+        self.0[i].set(v);
     }
 }
 

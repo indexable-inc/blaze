@@ -150,7 +150,7 @@ pub enum NodeKind {
     StmtEmpty = 55,
 
     // Expressions
-    /// `flags` stores unsigned in bit 0 and LP64 wide integer rank in bit 1.
+    /// `flags` stores unsigned in bit 0 and 64-bit width in bit 1.
     /// `lhs = low 32 bits`, `rhs = high 32 bits`.
     ExprIntLit = 60,
     ExprFloatLit = 61,
@@ -467,9 +467,12 @@ impl Ast {
     /// Flat child node list slice for `range`.
     #[inline]
     pub fn list(&self, range: NodeRange) -> &[NodeId] {
-        let s = range.start as usize;
-        let e = s.saturating_add(range.len as usize);
-        self.node_lists.as_slice().get(s..e).unwrap_or(&[])
+        self.checked_list(range).unwrap_or(&[])
+    }
+
+    fn checked_list(&self, range: NodeRange) -> Option<&[NodeId]> {
+        let end = range.start.checked_add(range.len)?;
+        self.node_lists.as_slice().get(range.start as usize..end as usize)
     }
 
     /// Fetches a node row by [`NodeId`].
@@ -520,6 +523,9 @@ impl Ast {
 
     /// Appends a top-level declaration node to [`Self::roots`].
     pub fn push_root(&mut self, node: NodeId) -> Result<(), AstError> using alloc: Alloc<'_> {
+        if self.get(node).is_none() {
+            return Err(AstError::InvalidNode { id: node });
+        }
         self.roots.try_push(node)?;
         Ok(())
     }
@@ -563,16 +569,25 @@ impl Ast {
     // Typed Builder Helpers
     // -----------------------------------------------------------------------------------------
 
-    /// Pushes a 64-bit integer literal node (packs bits into `lhs`/`rhs`, unsigned in `flags` bit 0).
+    /// Pushes a literal without a suffix, selecting the smallest fitting 32/64-bit width.
     pub fn push_int_lit(
         &mut self,
         value: u64,
         unsigned: bool,
         span: Span,
     ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
-        let lo = value as u32;
-        let hi = (value >> 32) as u32;
-        self.push_node(NodeKind::ExprIntLit, u16::from(unsigned), lo, hi, span)
+        self.push_typed_int_lit(value, unsigned, crate::lex::needs_wide_int(value, unsigned), span)
+    }
+
+    pub(crate) fn push_typed_int_lit(
+        &mut self,
+        value: u64,
+        unsigned: bool,
+        wide: bool,
+        span: Span,
+    ) -> Result<NodeId, AstError> using alloc: Alloc<'_> {
+        let flags = u16::from(unsigned) | (u16::from(wide) << 1);
+        self.push_node(NodeKind::ExprIntLit, flags, value as u32, (value >> 32) as u32, span)
     }
 
     /// Decodes a 64-bit integer literal node back into `(bits, unsigned)`.
@@ -1090,7 +1105,7 @@ impl Ast {
     // Iterative, Depth-Bounded Traversal (Zero Call-Stack Recursion)
     // -----------------------------------------------------------------------------------------
 
-    fn children(&self, row: NodeRow) -> Children<'_> {
+    fn children(&self, row: NodeRow) -> Option<Children<'_>> {
         let mut children = Children { before: [NodeId::NONE; 3], list: &[], after: NodeId::NONE };
         let lhs = NodeId(row.lhs);
         let rhs = NodeId(row.rhs);
@@ -1122,49 +1137,54 @@ impl Ast {
             }
             NodeKind::ExprTernary | NodeKind::StmtIf => {
                 children.before[0] = lhs;
-                if let Some([then_node, else_node]) = self.extra_words(extra) {
-                    children.before[1] = NodeId(then_node);
-                    children.before[2] = NodeId(else_node);
-                }
+                let [then_node, else_node] = self.extra_words(extra)?;
+                children.before[1] = NodeId(then_node);
+                children.before[2] = NodeId(else_node);
             }
             NodeKind::StmtFor => {
                 children.before[0] = lhs;
-                if let Some([cond, step, body]) = self.extra_words(extra) {
-                    children.before[1] = NodeId(cond);
-                    children.before[2] = NodeId(step);
-                    children.after = NodeId(body);
-                }
+                let [cond, step, body] = self.extra_words(extra)?;
+                children.before[1] = NodeId(cond);
+                children.before[2] = NodeId(step);
+                children.after = NodeId(body);
             }
             NodeKind::FnDecl => {
-                if let Some([ret_ty, start, len, body]) = self.extra_words(extra) {
-                    children.before[0] = NodeId(ret_ty);
-                    children.list = self.list(NodeRange { start, len });
-                    children.after = NodeId(body);
-                }
+                let [ret_ty, start, len, body] = self.extra_words(extra)?;
+                children.before[0] = NodeId(ret_ty);
+                children.list = self.checked_list(NodeRange { start, len })?;
+                children.after = NodeId(body);
             }
             NodeKind::TyFunction | NodeKind::ExprCall | NodeKind::RecordDecl => {
                 if row.kind != NodeKind::RecordDecl {
                     children.before[0] = lhs;
                 }
-                if let Some([start, len]) = self.extra_words(extra) {
-                    children.list = self.list(NodeRange { start, len });
-                }
+                let [start, len] = self.extra_words(extra)?;
+                children.list = self.checked_list(NodeRange { start, len })?;
             }
             NodeKind::FieldDecl if row.flags == 0 => {
                 children.before[0] = rhs;
             }
             NodeKind::FieldDecl | NodeKind::VarDecl => {
-                if let Some([ty, expression]) = self.extra_words(extra) {
-                    children.before[0] = NodeId(ty);
-                    children.before[1] = NodeId(expression);
-                }
+                let [ty, expression] = self.extra_words(extra)?;
+                children.before[0] = NodeId(ty);
+                children.before[1] = NodeId(expression);
             }
             NodeKind::StmtCompound | NodeKind::ExprInitList | NodeKind::TranslationUnit => {
-                children.list = self.list(NodeRange { start: row.lhs, len: row.rhs });
+                children.list = self.checked_list(NodeRange { start: row.lhs, len: row.rhs })?;
             }
-            _ => {}
+            NodeKind::EnumDecl | NodeKind::EnumeratorDecl | NodeKind::StaticAssert
+            | NodeKind::AsmDecl | NodeKind::PragmaPack | NodeKind::NamespaceDecl
+            | NodeKind::TyBuiltin | NodeKind::TyNamed | NodeKind::TyEnum | NodeKind::TyTypeof
+            | NodeKind::TyComplex | NodeKind::StmtSwitch | NodeKind::StmtCase
+            | NodeKind::StmtDefault | NodeKind::StmtBreak | NodeKind::StmtContinue
+            | NodeKind::StmtGoto | NodeKind::StmtLabel | NodeKind::StmtAsm | NodeKind::StmtEmpty
+            | NodeKind::ExprIntLit | NodeKind::ExprFloatLit | NodeKind::ExprCharLit
+            | NodeKind::ExprStrLit | NodeKind::ExprBoolLit | NodeKind::ExprNullptr
+            | NodeKind::ExprIdent | NodeKind::ExprCompoundLit | NodeKind::ExprDesignatedInit
+            | NodeKind::ExprAlignofType | NodeKind::ExprOffsetof | NodeKind::ExprGeneric
+            | NodeKind::ExprStmtExpr | NodeKind::ExprVaArg => {}
         }
-        children
+        Some(children)
     }
 
     /// Visits `root` and all descendants in preorder using an explicit work stack,
@@ -1191,11 +1211,11 @@ impl Ast {
             let Some(row) = self.get(id) else {
                 return Err(AstError::InvalidNode { id });
             };
+            let children = self.children(row).ok_or(AstError::InvalidNode { id })?;
+            visited = visited.checked_add(1).ok_or(AstError::TooManyNodes)?;
             visit(row, depth as usize);
-            visited += 1;
 
             let next_depth = depth.saturating_add(1);
-            let children = self.children(row);
             // Reverse the push order so preorder visits children left to right.
             for child in core::iter::once(children.after)
                 .chain(children.list.iter().rev().copied())

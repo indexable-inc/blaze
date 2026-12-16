@@ -7,7 +7,7 @@
 
 #![blaze::sans_io]
 
-use blaze_c::CDialect;
+use blaze_c::{CDialect, IntKind};
 
 /// Source language mode: C (default) or C++ (enables `::`, `->*`, `.*`, `<=>`, and C++ keywords).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -34,6 +34,8 @@ impl TokenFlags {
     pub const HAS_UCN: TokenFlags = TokenFlags(1 << 4);
     /// Numeric literal contains C23 digit separators (`'`).
     pub const HAS_DIGIT_SEP: TokenFlags = TokenFlags(1 << 5);
+    /// An unterminated comment or literal, even in a discarded macro argument.
+    pub(crate) const INCOMPLETE: TokenFlags = TokenFlags(1 << 6);
 
     #[inline]
     pub const fn contains(self, flag: TokenFlags) -> bool {
@@ -555,8 +557,17 @@ impl<'src> Lexer<'src> {
 
     /// Skips horizontal whitespace (` `, `\t`, `\x0B`, `\x0C`) and comments (`//...`, `/*...*/`).
     /// Does NOT consume `\n` (newlines are returned as [`TokenKind::Newline`] for `#` directives).
-    /// Returns `true` if any whitespace or comment was skipped.
-    fn skip_ws_and_comments(&mut self) -> bool {
+    /// An unfinished block comment is an invalid token, never ordinary EOF.
+    fn skip_ws_and_comments(&mut self) -> Result<bool, RawToken> {
+        // SourceMap enforces this bound, but callers can also lex a raw slice.
+        // Use the reserved offset to report the error once, then return EOF.
+        if self.src.len() > crate::source::MAX_SOURCE_BYTES as usize {
+            if self.pos == u32::MAX {
+                return Err(RawToken { start: self.pos, len: 0, kind: TokenKind::Eof, flags: TokenFlags::NONE });
+            }
+            self.pos = u32::MAX;
+            return Err(RawToken { start: 0, len: self.pos, kind: TokenKind::Invalid, flags: TokenFlags::NONE });
+        }
         let mut skipped = false;
         loop {
             match self.peek() {
@@ -575,8 +586,17 @@ impl<'src> Lexer<'src> {
                     skipped = true;
                 }
                 Some(b'/') if self.peek_at(1) == Some(b'*') => {
+                    let start = self.pos;
                     self.pos += 2;
-                    while let Some(b) = self.bump() {
+                    loop {
+                        let Some(b) = self.bump() else {
+                            return Err(RawToken {
+                                start,
+                                len: self.pos - start,
+                                kind: TokenKind::Invalid,
+                                flags: TokenFlags::INCOMPLETE,
+                            });
+                        };
                         if b == b'*' && self.peek() == Some(b'/') {
                             self.pos += 1;
                             break;
@@ -587,7 +607,7 @@ impl<'src> Lexer<'src> {
                 _ => break,
             }
         }
-        skipped
+        Ok(skipped)
     }
 
     /// Lexes a header name (`<...>` or `"..."`) after `#include` / `#include_next` / `__has_include(`.
@@ -595,7 +615,10 @@ impl<'src> Lexer<'src> {
     /// If the next token does not begin with `<` or `"`, falls back to normal [`Self::next_token`]
     /// so computed includes (`#include MACRO_NAME`) can be macro-expanded.
     pub fn next_header_name(&mut self) -> RawToken {
-        let leading_space = self.skip_ws_and_comments();
+        let leading_space = match self.skip_ws_and_comments() {
+            Ok(skipped) => skipped,
+            Err(token) => return token,
+        };
         let mut flags = TokenFlags::NONE;
         if leading_space {
             flags = flags.with(TokenFlags::LEADING_SPACE);
@@ -667,8 +690,10 @@ impl<'src> Lexer<'src> {
     /// Returns the next preprocessing token (emitting [`TokenKind::Newline`] at line endings and
     /// [`TokenKind::Eof`] at the end of input).
     pub fn next_token(&mut self) -> RawToken {
-        let leading_space = self.skip_ws_and_comments();
-        self.next_token_after_ws(leading_space)
+        match self.skip_ws_and_comments() {
+            Ok(skipped) => self.next_token_after_ws(skipped),
+            Err(token) => token,
+        }
     }
 
     fn next_token_after_ws(&mut self, leading_space: bool) -> RawToken {
@@ -699,7 +724,7 @@ impl<'src> Lexer<'src> {
                     self.pos += 2;
                     return self.lex_quoted(start, b'"', TokenKind::U8StrLit, flags);
                 }
-                Some(b'\'') => {
+                Some(b'\'') if self.dialect.is_c23() || self.lang == Lang::Cxx => {
                     self.pos += 2;
                     return self.lex_quoted(start, b'\'', TokenKind::U8CharLit, flags);
                 }
@@ -795,7 +820,7 @@ impl<'src> Lexer<'src> {
                         self.pos += 1;
                     }
                 }
-                b'\'' => {
+                b'\'' if self.dialect.is_c23() || self.lang == Lang::Cxx => {
                     // C23 / C++14 digit separator: `'` followed by a digit or nondigit.
                     if self.peek_at(1).is_some_and(|n| n.is_ascii_alphanumeric() || n == b'_') {
                         self.pos += 2;
@@ -831,7 +856,7 @@ impl<'src> Lexer<'src> {
                     start,
                     len: self.pos - start,
                     kind: TokenKind::Invalid,
-                    flags,
+                    flags: flags.with(TokenFlags::INCOMPLETE),
                 };
             }
             self.pos += 1;
@@ -845,7 +870,7 @@ impl<'src> Lexer<'src> {
                             start,
                             len: self.pos - start,
                             kind: TokenKind::Invalid,
-                            flags,
+                            flags: flags.with(TokenFlags::INCOMPLETE),
                         };
                     }
                     if matches!(esc, b'u' | b'U') {
@@ -857,12 +882,15 @@ impl<'src> Lexer<'src> {
                         start,
                         len: self.pos - start,
                         kind: TokenKind::Invalid,
-                        flags,
+                        flags: flags.with(TokenFlags::INCOMPLETE),
                     };
                 }
             }
         }
-        RawToken { start, len: self.pos - start, kind: TokenKind::Invalid, flags }
+        RawToken {
+            start, len: self.pos - start, kind: TokenKind::Invalid,
+            flags: flags.with(TokenFlags::INCOMPLETE),
+        }
     }
 
     fn lex_punct(&mut self, start: u32, b: u8, flags: TokenFlags) -> RawToken {
@@ -1085,6 +1113,50 @@ impl<'src> Lexer<'src> {
 /// `0` octal, C23 `'` digit separators, and `u`/`U`/`l`/`L`/`ll`/`LL`/`wb`/`WB` suffixes) into
 /// `(value: u64, unsigned: bool)`. Returns `None` for floating-point or invalid integer literals.
 pub fn parse_int_literal(bytes: &[u8]) -> Option<(u64, bool)> {
+    let literal = decode_integer(bytes)?;
+    Some((literal.bits, literal.unsigned))
+}
+
+/// A preprocessing integer uses intmax_t/uintmax_t, even on ILP32. Only the
+/// parser selects a narrower candidate according to the radix and suffix.
+pub(crate) struct IntegerLiteral {
+    pub(crate) bits: u64,
+    pub(crate) unsigned: bool,
+    radix: u32,
+    longs: u8,
+    bit_precise: bool,
+}
+
+pub(crate) fn needs_wide_int(bits: u64, unsigned: bool) -> bool {
+    let max_narrow = if unsigned { u32::MAX as u64 } else { i32::MAX as u64 };
+    bits > max_narrow
+}
+
+impl IntegerLiteral {
+    pub(crate) fn ordinary_type(&self, long_is_64: bool) -> Option<(bool, bool)> {
+        // ExprIntLit represents only the ordinary 32- and 64-bit candidates.
+        if self.bit_precise {
+            return None;
+        }
+        let wide_suffix = self.longs == 2 || (self.longs == 1 && long_is_64);
+        let unsigned = self.unsigned || (!wide_suffix && self.radix != 10
+            && (i32::MAX as u64 + 1..=u32::MAX as u64).contains(&self.bits));
+        Some((unsigned, wide_suffix || needs_wide_int(self.bits, unsigned)))
+    }
+}
+
+pub(crate) fn dialect_integer(bytes: &[u8], dialect: CDialect, lang: Lang) -> Option<IntegerLiteral> {
+    let literal = decode_integer(bytes)?;
+    if literal.bit_precise && (!dialect.is_c23() || lang == Lang::Cxx) {
+        return None;
+    }
+    if literal.radix == 2 && lang == Lang::C && matches!(dialect, CDialect::C11 | CDialect::C17) {
+        return None;
+    }
+    Some(literal)
+}
+
+fn decode_integer(bytes: &[u8]) -> Option<IntegerLiteral> {
     if bytes.is_empty() {
         return None;
     }
@@ -1146,7 +1218,7 @@ pub fn parse_int_literal(bytes: &[u8]) -> Option<(u64, bool)> {
     let suffix = &bytes[i..];
     let mut unsigned = false;
     let mut j = 0;
-    let mut seen_l = false;
+    let mut longs = 0;
     let mut seen_wb = false;
     while j < suffix.len() {
         match suffix[j] {
@@ -1154,17 +1226,18 @@ pub fn parse_int_literal(bytes: &[u8]) -> Option<(u64, bool)> {
                 unsigned = true;
                 j += 1;
             }
-            b'l' | b'L' if !seen_l && !seen_wb => {
-                seen_l = true;
+            b'l' | b'L' if longs == 0 && !seen_wb => {
                 if j + 1 < suffix.len() && suffix[j + 1] == suffix[j] {
+                    longs = 2;
                     j += 2;
                 } else {
+                    longs = 1;
                     j += 1;
                 }
             }
             b'w' | b'W'
                 if !seen_wb
-                    && !seen_l
+                    && longs == 0
                     && j + 1 < suffix.len()
                     && matches!((suffix[j], suffix[j + 1]), (b'w', b'b') | (b'W', b'B')) =>
             {
@@ -1184,18 +1257,19 @@ pub fn parse_int_literal(bytes: &[u8]) -> Option<(u64, bool)> {
         unsigned = true;
     }
 
-    Some((value, unsigned))
+    Some(IntegerLiteral { bits: value, unsigned, radix, longs, bit_precise: seen_wb })
 }
 
 /// Evaluates a C character literal token (e.g. `'a'`, `'\n'`, `'\x41'`, `L'x'`) to its integer value.
 pub fn parse_char_literal(bytes: &[u8]) -> Option<i64> {
-    parse_target_char_literal(bytes, false)
+    parse_target_char_literal(bytes, false, IntKind::UInt)
 }
 
-pub(crate) fn parse_target_char_literal(bytes: &[u8], char_signed: bool) -> Option<i64> {
+pub(crate) fn parse_target_char_literal(bytes: &[u8], char_signed: bool, wchar: IntKind) -> Option<i64> {
     let start_quote = bytes.iter().position(|&b| b == b'\'')?;
     let escape_max = match &bytes[..start_quote] {
         b"" | b"u8" => u8::MAX as u32,
+        b"L" if wchar == IntKind::UShort => u16::MAX as u32,
         b"u" => u16::MAX as u32,
         b"U" | b"L" => u32::MAX,
         _ => return None,
@@ -1312,7 +1386,8 @@ pub(crate) fn parse_target_char_literal(bytes: &[u8], char_signed: bool) -> Opti
         acc = (acc << 8) | ch;
     }
     // An ordinary multicharacter constant has type int, even in #if.
-    Some(if start_quote == 0 { acc as i32 as i64 } else { i64::from(acc) })
+    let signed = start_quote == 0 || (bytes[0] == b'L' && wchar == IntKind::Int);
+    Some(if signed { acc as i32 as i64 } else { i64::from(acc) })
 }
 
 #[test]
@@ -1328,10 +1403,10 @@ fn integer_signed_range_depends_on_radix_and_suffix() {
 
 #[test]
 fn character_escape_width_and_plain_char_promotion() {
-    assert_eq!(parse_target_char_literal(br"'\377'", true), Some(-1));
-    assert_eq!(parse_target_char_literal(br"'\xff'", false), Some(255));
-    assert_eq!(parse_target_char_literal(br"u8'\xff'", true), Some(255));
-    assert_eq!(parse_target_char_literal(br"'a\xff'", true), Some(0x61ff));
+    assert_eq!(parse_target_char_literal(br"'\377'", true, IntKind::Int), Some(-1));
+    assert_eq!(parse_target_char_literal(br"'\xff'", false, IntKind::Int), Some(255));
+    assert_eq!(parse_target_char_literal(br"u8'\xff'", true, IntKind::Int), Some(255));
+    assert_eq!(parse_target_char_literal(br"'a\xff'", true, IntKind::Int), Some(0x61ff));
     assert_eq!(parse_char_literal(br"'\400'"), None);
     assert_eq!(parse_char_literal(br"'\x100'"), None);
     assert_eq!(parse_char_literal(br"u'\x100'"), Some(256));
@@ -1377,7 +1452,7 @@ fn scan_ucn(src: &[u8], pos: usize) -> Option<usize> {
         Some(b'U') => 8usize,
         _ => return None,
     };
-    let end = pos + 2 + need;
+    let end = pos.checked_add(2 + need)?;
     if end > src.len() {
         return None;
     }

@@ -822,6 +822,11 @@ impl ComputeGraph {
             ComputeOp::Reduce { input, axis, .. }
             | ComputeOp::FusedMapReduce { input, axis, .. } => {
                 let ins = self.nodes[input.index()].shape;
+                if matches!(node.op, ComputeOp::FusedMapReduce { map_op: ElemOp::NegInfMask, .. })
+                    && ins.rank != 2
+                {
+                    return Err(ComputeGraphError::InvalidRank { node: id, rank: ins.rank });
+                }
                 let Some(exp) = ins.reduce_axis(axis) else {
                     return Err(ComputeGraphError::InvalidAxis { node: id, axis, rank: ins.rank });
                 };
@@ -1155,12 +1160,10 @@ pub enum LoopletKind {
 }
 
 impl LoopletKind {
-    /// Constructs a [`LoopletKind::Run`] from an `f32`, normalizing `-0.0` to `+0.0`.
+    /// Constructs a constant run preserving all IEEE bits, including the sign of zero.
     #[inline]
     pub const fn run_f32(value: f32) -> Self {
-        let raw = value.to_bits();
-        let bits = if (raw & 0x7fff_ffff) == 0 { 0 } else { raw };
-        Self::Run { value_bits: bits }
+        Self::Run { value_bits: value.to_bits() }
     }
 
     /// Returns the constant `f32` value if this looplet is a [`LoopletKind::Run`].
@@ -1313,11 +1316,11 @@ impl LoopletNode {
 /// Algebraic simplification and co-iteration counters recorded by [`LoopletProgram`].
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct LoopletSimplifyStats {
-    /// Count of zero-annihilator collapses (`Run(0) * x -> Run(0)`, `Scale(0)(x) -> Run(0)`).
+    /// Count of known products folded to signed zero.
     pub zero_collapses: u32,
     /// Count of constant-run folds (`Run(c) + Run(d) -> Run(c + d)`, identical `Sequence`/`Spike` merges).
     pub run_folds: u32,
-    /// Count of algebraic identity eliminations (`Run(0) + x -> x`, `Run(1) * x -> x`).
+    /// Count of identical-branch eliminations.
     pub identity_eliminations: u32,
     /// Count of empty-interval `[lo, lo)` eliminations.
     pub empty_eliminations: u32,
@@ -1451,8 +1454,7 @@ impl LoopletProgram {
         body: LoopletId,
         tail: f32,
     ) -> LoopletId using alloc: Alloc<'_> {
-        let raw = tail.to_bits();
-        let tail_bits = if (raw & 0x7fff_ffff) == 0 { 0 } else { raw };
+        let tail_bits = tail.to_bits();
         self.push(LoopletNode { lo, hi, kind: LoopletKind::Spike { body, tail_bits } })
     }
 
@@ -1581,11 +1583,8 @@ impl LoopletProgram {
     /// Algebraically simplifies `id` using Finch rewrite laws via an explicit bounded worklist
     /// (zero recursion):
     /// - Empty interval `[lo, hi)` (`lo >= hi`) -> `Run(0.0)`
-    /// - Zero-collapse: `Run(0) * x -> Run(0)`, `x * Run(0) -> Run(0)`, `Scale(0)(x) -> Run(0)`
-    /// - Constant folding: `Run(c) + Run(d) -> Run(c + d)`, `Run(c) - Run(d) -> Run(c - d)`,
-    ///   `Run(c) * Run(d) -> Run(c * d)`, `Scale(s)(Run(c)) -> Run(c * s)`
-    /// - Algebraic identities: `Run(0) + x -> x`, `x + Run(0) -> x`, `x - Run(0) -> x`,
-    ///   `Run(1) * x -> x`, `x * Run(1) -> x`, `Scale(1)(x) -> x`
+    /// - Only fold arithmetic on known runs. Unknown inputs may be signed zero, NaN
+    ///   or infinite, and this IR has no fast-math permission.
     /// - Piecewise merges: identical adjacent `Sequence(Run(c), Run(c)) -> Run(c)`,
     ///   degenerate `Spike(Run(c), c) -> Run(c)`, empty-half `Sequence` collapse.
     pub fn simplify(
@@ -1728,10 +1727,8 @@ impl LoopletProgram {
                 Work::FinishSpike { id, node, orig_body, tail_bits } => {
                     let s_body = results.pop().unwrap_or(orig_body);
                     let tail = f32::from_bits(tail_bits);
-                    let out = if let Some(bn) = self.nodes.as_slice().get(s_body.index()).copied()
-                        && let Some(c) = bn.kind.run_value()
-                        && c.to_bits() == tail_bits
-                    {
+                    let body = self.node(s_body).and_then(|n| n.kind.run_value());
+                    let out = if let Some(c) = body.filter(|v| v.to_bits() == tail_bits) {
                         self.stats.run_folds += 1;
                         self.run(node.lo, node.hi, c)
                     } else if s_body != orig_body {
@@ -1744,13 +1741,9 @@ impl LoopletProgram {
                 Work::FinishSequence { id, node, split, orig_first, orig_second } => {
                     let ss = results.pop().unwrap_or(orig_second);
                     let sf = results.pop().unwrap_or(orig_first);
-                    let out = if let (Some(fn_), Some(sn_)) = (
-                        self.nodes.as_slice().get(sf.index()).copied(),
-                        self.nodes.as_slice().get(ss.index()).copied(),
-                    ) && let (Some(cf), Some(cs)) =
-                        (fn_.kind.run_value(), sn_.kind.run_value())
-                        && cf.to_bits() == cs.to_bits()
-                    {
+                    let out = if let Some(cf) = self.node(sf).and_then(|n| n.kind.run_value()).filter(|v| {
+                        self.node(ss).is_some_and(|n| n.kind == LoopletKind::run_f32(*v))
+                    }) {
                         self.stats.run_folds += 1;
                         self.run(node.lo, node.hi, cf)
                     } else if sf != orig_first || ss != orig_second {
@@ -1766,13 +1759,9 @@ impl LoopletProgram {
                     let out = if st == se {
                         self.stats.identity_eliminations += 1;
                         st
-                    } else if let (Some(tn), Some(en)) = (
-                        self.nodes.as_slice().get(st.index()).copied(),
-                        self.nodes.as_slice().get(se.index()).copied(),
-                    ) && let (Some(ct), Some(ce)) =
-                        (tn.kind.run_value(), en.kind.run_value())
-                        && ct.to_bits() == ce.to_bits()
-                    {
+                    } else if let Some(ct) = self.node(st).and_then(|n| n.kind.run_value()).filter(|v| {
+                        self.node(se).is_some_and(|n| n.kind == LoopletKind::run_f32(*v))
+                    }) {
                         self.stats.run_folds += 1;
                         self.run(node.lo, node.hi, ct)
                     } else if st != orig_then || se != orig_else {
@@ -1785,93 +1774,23 @@ impl LoopletProgram {
                 Work::FinishThunk { id, node, expr_op, orig_lhs, orig_rhs } => {
                     let sr = if orig_rhs.is_some() { results.pop() } else { None };
                     let sl = results.pop().unwrap_or(orig_lhs);
-                    let l_node = self.nodes.as_slice().get(sl.index()).copied();
-                    let r_node = sr.and_then(|r| self.nodes.as_slice().get(r.index()).copied());
-
-                    let mut simplified_out = None;
-                    match expr_op {
-                        ElemOp::Mul => {
-                            let r_id = sr.unwrap_or(sl);
-                            let r_kind = r_node.map(|n| n.kind).or_else(|| l_node.map(|n| n.kind));
-                            let l_kind = l_node.map(|n| n.kind);
-                            if l_kind.is_some_and(LoopletKind::is_zero_run)
-                                || r_kind.is_some_and(LoopletKind::is_zero_run)
-                            {
-                                self.stats.zero_collapses += 1;
-                                simplified_out = Some(self.run(node.lo, node.hi, 0.0));
-                            } else if let (Some(lc), Some(rc)) = (
-                                l_kind.and_then(LoopletKind::run_value),
-                                r_kind.and_then(LoopletKind::run_value),
-                            ) {
-                                self.stats.run_folds += 1;
-                                simplified_out = Some(self.run(node.lo, node.hi, lc * rc));
-                            } else if l_kind.is_some_and(LoopletKind::is_one_run) {
-                                self.stats.identity_eliminations += 1;
-                                simplified_out = Some(r_id);
-                            } else if r_kind.is_some_and(LoopletKind::is_one_run) {
-                                self.stats.identity_eliminations += 1;
-                                simplified_out = Some(sl);
-                            }
+                    let lhs = self.node(sl).and_then(|n| n.kind.run_value());
+                    let rhs = self.node(sr.unwrap_or(sl)).and_then(|n| n.kind.run_value());
+                    // An omitted rhs denotes a self-binary operation. Never infer a
+                    // constant from just one operand or erase an untyped cast.
+                    let folded = match expr_op {
+                        ElemOp::Mul => lhs.zip(rhs).map(|(a, b)| a * b),
+                        ElemOp::Add => lhs.zip(rhs).map(|(a, b)| a + b),
+                        ElemOp::Sub => lhs.zip(rhs).map(|(a, b)| a - b),
+                        ElemOp::Scale(bits) => lhs.map(|a| a * f32::from_bits(bits)),
+                        ElemOp::Cast | ElemOp::Exp | ElemOp::NegInfMask => None,
+                    };
+                    let out = if let Some(value) = folded {
+                        self.stats.run_folds += 1;
+                        if value == 0.0 && matches!(expr_op, ElemOp::Mul | ElemOp::Scale(_)) {
+                            self.stats.zero_collapses += 1;
                         }
-                        ElemOp::Add => {
-                            let r_id = sr.unwrap_or(sl);
-                            let l_kind = l_node.map(|n| n.kind);
-                            let r_kind = r_node.map(|n| n.kind).or(l_kind);
-                            if let (Some(lc), Some(rc)) = (
-                                l_kind.and_then(LoopletKind::run_value),
-                                r_kind.and_then(LoopletKind::run_value),
-                            ) {
-                                self.stats.run_folds += 1;
-                                simplified_out = Some(self.run(node.lo, node.hi, lc + rc));
-                            } else if l_kind.is_some_and(LoopletKind::is_zero_run) {
-                                self.stats.identity_eliminations += 1;
-                                simplified_out = Some(r_id);
-                            } else if r_kind.is_some_and(LoopletKind::is_zero_run) {
-                                self.stats.identity_eliminations += 1;
-                                simplified_out = Some(sl);
-                            }
-                        }
-                        ElemOp::Sub => {
-                            let l_kind = l_node.map(|n| n.kind);
-                            let r_kind = r_node.map(|n| n.kind).or(l_kind);
-                            if let (Some(lc), Some(rc)) = (
-                                l_kind.and_then(LoopletKind::run_value),
-                                r_kind.and_then(LoopletKind::run_value),
-                            ) {
-                                self.stats.run_folds += 1;
-                                simplified_out = Some(self.run(node.lo, node.hi, lc - rc));
-                            } else if r_kind.is_some_and(LoopletKind::is_zero_run) {
-                                self.stats.identity_eliminations += 1;
-                                simplified_out = Some(sl);
-                            }
-                        }
-                        ElemOp::Scale(bits) => {
-                            if (bits & 0x7fff_ffff) == 0 {
-                                self.stats.zero_collapses += 1;
-                                simplified_out = Some(self.run(node.lo, node.hi, 0.0));
-                            } else if bits == 0x3f80_0000 {
-                                self.stats.identity_eliminations += 1;
-                                simplified_out = Some(sl);
-                            } else if let Some(lc) = l_node.and_then(|n| n.kind.run_value()) {
-                                self.stats.run_folds += 1;
-                                simplified_out = Some(self.run(
-                                    node.lo,
-                                    node.hi,
-                                    lc * f32::from_bits(bits),
-                                ));
-                            }
-                        }
-                        ElemOp::Cast => {
-                            if let Some(lc) = l_node.and_then(|n| n.kind.run_value()) {
-                                self.stats.run_folds += 1;
-                                simplified_out = Some(self.run(node.lo, node.hi, lc));
-                            }
-                        }
-                        ElemOp::Exp | ElemOp::NegInfMask => {}
-                    }
-
-                    let out = if let Some(v) = simplified_out {
-                        v
+                        self.run(node.lo, node.hi, value)
                     } else if sl != orig_lhs || sr != orig_rhs {
                         self.push(
                             LoopletNode {
@@ -1967,7 +1886,7 @@ impl LoopletProgram {
     /// Finch co-iteration combining two looplets `a` and `b` under `combine_op` (intersection for
     /// [`ElemOp::Mul`], union for [`ElemOp::Add`]/[`ElemOp::Sub`]) via an explicit bounded
     /// worklist (zero recursion):
-    /// - Enforces algebraic zero-collapse (`Run(0) * x -> Run(0)`) and run folding.
+    /// - Delegates run folding to the same IEEE arithmetic as standalone thunks.
     /// - Splits [`LoopletKind::Sequence`] and [`LoopletKind::Spike`] boundaries cleanly.
     /// - **Jumper-Demotion Rule (OOPSLA '25):** when co-iterating two [`LoopletKind::Jumper`]
     ///   looplets, demotes the smaller-stride (denser) `Jumper` to a [`LoopletKind::Stepper`]
@@ -2009,88 +1928,47 @@ impl LoopletProgram {
                         continue;
                     }
 
-                    // Fast algebraic short-circuits before structural splitting.
-                    if combine_op == ElemOp::Mul && (na.kind.is_zero_run() || nb.kind.is_zero_run())
-                    {
-                        self.stats.zero_collapses += 1;
-                        let z = self.run(lo, hi, 0.0);
-                        results.push(z);
-                        continue;
-                    }
-                    if let (Some(ca), Some(cb)) = (na.kind.run_value(), nb.kind.run_value()) {
-                        let folded = match combine_op {
-                            ElemOp::Add => Some(ca + cb),
-                            ElemOp::Sub => Some(ca - cb),
-                            ElemOp::Mul => Some(ca * cb),
-                            ElemOp::Scale(_) | ElemOp::Exp | ElemOp::NegInfMask | ElemOp::Cast => {
-                                None
-                            }
-                        };
-                        if let Some(val) = folded {
-                            self.stats.run_folds += 1;
-                            let r = self.run(lo, hi, val);
-                            results.push(r);
-                            continue;
-                        }
-                    }
-                    if combine_op == ElemOp::Add {
-                        if na.kind.is_zero_run() {
-                            self.stats.identity_eliminations += 1;
-                            let c = self.clamp_interval(sb, lo, hi);
-                            results.push(c);
-                            continue;
-                        }
-                        if nb.kind.is_zero_run() {
-                            self.stats.identity_eliminations += 1;
-                            let c = self.clamp_interval(sa, lo, hi);
-                            results.push(c);
-                            continue;
-                        }
-                    }
-
                     if depth < MAX_LOOPLET_DEPTH {
                         // Split Sequence boundaries to expose per-phase zero-runs and constant folds.
-                        if let LoopletKind::Sequence { split, first, second } = na.kind
-                            && split > lo
-                            && split < hi
-                        {
-                            let b_left = self.clamp_interval(sb, lo, split);
-                            let b_right = self.clamp_interval(sb, split, hi);
-                            work.push(Work::FinishSequence { lo, hi, split });
-                            work.push(
-                                Work::Visit { a: second, b: b_right, depth: depth + 1 },
-                            );
-                            work.push(Work::Visit { a: first, b: b_left, depth: depth + 1 });
-                            continue;
+                        if let LoopletKind::Sequence { split, first, second } = na.kind {
+                            if split > lo && split < hi {
+                                let b_left = self.clamp_interval(sb, lo, split);
+                                let b_right = self.clamp_interval(sb, split, hi);
+                                work.push(Work::FinishSequence { lo, hi, split });
+                                work.push(
+                                    Work::Visit { a: second, b: b_right, depth: depth + 1 },
+                                );
+                                work.push(Work::Visit { a: first, b: b_left, depth: depth + 1 });
+                                continue;
+                            }
                         }
-                        if let LoopletKind::Sequence { split, first, second } = nb.kind
-                            && split > lo
-                            && split < hi
-                        {
-                            let a_left = self.clamp_interval(sa, lo, split);
-                            let a_right = self.clamp_interval(sa, split, hi);
-                            work.push(Work::FinishSequence { lo, hi, split });
-                            work.push(
-                                Work::Visit { a: a_right, b: second, depth: depth + 1 },
-                            );
-                            work.push(Work::Visit { a: a_left, b: first, depth: depth + 1 });
-                            continue;
+                        if let LoopletKind::Sequence { split, first, second } = nb.kind {
+                            if split > lo && split < hi {
+                                let a_left = self.clamp_interval(sa, lo, split);
+                                let a_right = self.clamp_interval(sa, split, hi);
+                                work.push(Work::FinishSequence { lo, hi, split });
+                                work.push(
+                                    Work::Visit { a: a_right, b: second, depth: depth + 1 },
+                                );
+                                work.push(Work::Visit { a: a_left, b: first, depth: depth + 1 });
+                                continue;
+                            }
                         }
 
                         // Split Spike at `hi - 1` so body-vs-body simplifies without a branch in the hot loop.
-                        if let LoopletKind::Spike { body, tail_bits } = na.kind
-                            && hi > lo.saturating_add(1)
-                        {
-                            let split = hi - 1;
-                            let b_body = self.clamp_interval(sb, lo, split);
-                            let b_tail = self.clamp_interval(sb, split, hi);
-                            let a_tail = self.run(split, hi, f32::from_bits(tail_bits));
-                            work.push(Work::FinishSequence { lo, hi, split });
-                            work.push(
-                                Work::Visit { a: a_tail, b: b_tail, depth: depth + 1 },
-                            );
-                            work.push(Work::Visit { a: body, b: b_body, depth: depth + 1 });
-                            continue;
+                        if let LoopletKind::Spike { body, tail_bits } = na.kind {
+                            if hi > lo.saturating_add(1) && hi == na.hi {
+                                let split = hi - 1;
+                                let b_body = self.clamp_interval(sb, lo, split);
+                                let b_tail = self.clamp_interval(sb, split, hi);
+                                let a_tail = self.run(split, hi, f32::from_bits(tail_bits));
+                                work.push(Work::FinishSequence { lo, hi, split });
+                                work.push(
+                                    Work::Visit { a: a_tail, b: b_tail, depth: depth + 1 },
+                                );
+                                work.push(Work::Visit { a: body, b: b_body, depth: depth + 1 });
+                                continue;
+                            }
                         }
                     }
 
@@ -2155,17 +2033,33 @@ impl LoopletProgram {
 
     fn clamp_interval(
         &mut self,
-        id: LoopletId,
+        mut id: LoopletId,
         lo: u32,
         hi: u32,
     ) -> LoopletId using alloc: Alloc<'_> {
-        let Some(node) = self.nodes.as_slice().get(id.index()).copied() else {
-            return id;
-        };
-        if node.lo == lo && node.hi == hi {
-            return id;
+        // Restrict the original piecewise function before changing its bounds.
+        // A clipped spike must not invent a new tail at the end of a prefix.
+        while let Some(node) = self.node(id).copied() {
+            if node.lo == lo && node.hi == hi {
+                return id;
+            }
+            let next = match node.kind {
+                LoopletKind::Spike { body, .. } if hi < node.hi => body,
+                LoopletKind::Sequence { split, first, .. } if hi <= split => first,
+                LoopletKind::Sequence { split, second, .. } if lo >= split => second,
+                LoopletKind::Spike { .. } | LoopletKind::Sequence { .. }
+                | LoopletKind::Lookup { .. } | LoopletKind::Run { .. }
+                | LoopletKind::Switch { .. } | LoopletKind::Thunk { .. }
+                | LoopletKind::Stepper { .. } | LoopletKind::Jumper { .. } => {
+                    return self.push(LoopletNode { lo, hi, kind: node.kind });
+                }
+            };
+            if next.index() >= id.index() {
+                return id;
+            }
+            id = next;
         }
-        self.push(LoopletNode { lo, hi, kind: node.kind })
+        id
     }
 
     /// Returns the number of input buffer pointer slots referenced across all nodes (`max_slot + 1`).

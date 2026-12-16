@@ -168,6 +168,7 @@ const DEC_NON_WRITABLE: u32 = 24;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
 const DEC_OFFSET: u32 = 35;
+const DEC_NO_CONTRACTION: u32 = 42;
 
 const BUILTIN_NUM_WORKGROUPS: u32 = 24;
 const BUILTIN_WORKGROUP_ID: u32 = 26;
@@ -268,10 +269,11 @@ const GLSL_POW: u32 = 26;
 const GLSL_EXP: u32 = 27;
 const GLSL_SQRT: u32 = 31;
 const GLSL_INVERSE_SQRT: u32 = 32;
-const GLSL_FMIN: u32 = 37;
+// NMin/NMax return the numeric operand when exactly one input is NaN.
+const GLSL_NMIN: u32 = 79;
 const GLSL_UMIN: u32 = 38;
 const GLSL_SMIN: u32 = 39;
-const GLSL_FMAX: u32 = 40;
+const GLSL_NMAX: u32 = 80;
 const GLSL_UMAX: u32 = 41;
 const GLSL_SMAX: u32 = 42;
 
@@ -787,6 +789,7 @@ impl<'a> SpvCtx<'a> {
         &mut self,
         kind: NodeKind,
         outs: &[ValId],
+        contract_fma: bool,
     ) -> Result<(), LowerGpuError> using alloc: Alloc<'_> {
         match kind {
             NodeKind::ConstI32(v) => {
@@ -846,7 +849,7 @@ impl<'a> SpvCtx<'a> {
                     self.module.val_ty(lhs).and_then(AirGpuTy::scalar).unwrap_or(ScalarTy::I32);
                 let dst_s = self.module.val_ty(outs[0]).and_then(AirGpuTy::scalar).unwrap_or(lhs_s);
                 let dst_ty = self.ty_scalar(dst_s)?;
-                let res = self.emit_binary_ssa(op, lhs_s, dst_ty, l, r)?;
+                let res = self.emit_binary_ssa(op, lhs_s, dst_ty, l, r, contract_fma)?;
                 self.store_val(outs[0], res);
             }
             NodeKind::Select { cond, if_true, if_false } => {
@@ -971,6 +974,11 @@ impl<'a> SpvCtx<'a> {
         dst_ty: u32,
         a: u32,
     ) -> Result<u32, LowerGpuError> using alloc: Alloc<'_> {
+        if src_s == ScalarTy::F64 && matches!(op, UnaryOp::Exp | UnaryOp::Sin | UnaryOp::Cos) {
+            return Err(LowerGpuError::UnsupportedOperation {
+                what: "SPIR-V: GLSL.std.450 Exp, Sin and Cos do not accept f64",
+            });
+        }
         Ok(match op {
             UnaryOp::Neg => {
                 let res = self.fresh_id();
@@ -1143,6 +1151,7 @@ impl<'a> SpvCtx<'a> {
         dst_ty: u32,
         l: u32,
         r: u32,
+        contract_fma: bool,
     ) -> Result<u32, LowerGpuError> using alloc: Alloc<'_> {
         let res = self.fresh_id();
         if lhs_s == ScalarTy::Bool {
@@ -1162,6 +1171,14 @@ impl<'a> SpvCtx<'a> {
             };
             emit_inst(self.sec_body, opcode, &[dst_ty, res, l, r]);
         } else if lhs_s.is_float() {
+            if lhs_s == ScalarTy::F64 && matches!(op, BinaryOp::Pow | BinaryOp::Atan2) {
+                return Err(LowerGpuError::UnsupportedOperation {
+                    what: "SPIR-V: GLSL.std.450 Pow and Atan2 do not accept f64",
+                });
+            }
+            if !contract_fma && matches!(op, BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul) {
+                emit_inst(self.sec_decor, OP_DECORATE, &[res, DEC_NO_CONTRACTION]);
+            }
             match op {
                 BinaryOp::Add => emit_inst(self.sec_body, OP_F_ADD, &[dst_ty, res, l, r]),
                 BinaryOp::Sub => emit_inst(self.sec_body, OP_F_SUB, &[dst_ty, res, l, r]),
@@ -1171,12 +1188,12 @@ impl<'a> SpvCtx<'a> {
                 BinaryOp::Min => emit_inst(
                     self.sec_body,
                     OP_EXT_INST,
-                    &[dst_ty, res, self.glsl_ext_id, GLSL_FMIN, l, r],
+                    &[dst_ty, res, self.glsl_ext_id, GLSL_NMIN, l, r],
                 ),
                 BinaryOp::Max => emit_inst(
                     self.sec_body,
                     OP_EXT_INST,
-                    &[dst_ty, res, self.glsl_ext_id, GLSL_FMAX, l, r],
+                    &[dst_ty, res, self.glsl_ext_id, GLSL_NMAX, l, r],
                 ),
                 BinaryOp::Pow => emit_inst(
                     self.sec_body,
@@ -1321,7 +1338,24 @@ impl<'a> SpvCtx<'a> {
             MonoidOp::Min => BinaryOp::Min,
             MonoidOp::Max => BinaryOp::Max,
         };
-        self.emit_binary_ssa(bin, scalar, dst_ty, acc, val)
+        if scalar.is_float() && matches!(op, MonoidOp::Min | MonoidOp::Max) {
+            // combine_f32 propagates NaNs and chooses the right operand for equal zeros.
+            // An ordered comparison selects val for unordered inputs, so preserve a NaN
+            // accumulator explicitly as well.
+            let bool_ty = self.ty_bool();
+            let cmp = if op == MonoidOp::Min { OP_F_ORD_LESS_THAN } else { OP_F_ORD_GREATER_THAN };
+            let better = self.fresh_id();
+            let nan = self.fresh_id();
+            let keep = self.fresh_id();
+            let res = self.fresh_id();
+            emit_inst(self.sec_body, cmp, &[bool_ty, better, acc, val]);
+            emit_inst(self.sec_body, OP_F_UNORD_NOT_EQUAL, &[bool_ty, nan, acc, acc]);
+            emit_inst(self.sec_body, OP_LOGICAL_OR, &[bool_ty, keep, better, nan]);
+            emit_inst(self.sec_body, OP_SELECT, &[dst_ty, res, keep, acc, val]);
+            return Ok(res);
+        }
+        // Keep reduction steps separately rounded across fused stages.
+        self.emit_binary_ssa(bin, scalar, dst_ty, acc, val, false)
     }
 
     fn emit_pure_region(
@@ -1331,7 +1365,7 @@ impl<'a> SpvCtx<'a> {
         for &nid in self.module.region_nodes(region) {
             let Some(&kind) = self.module.node_kinds().get(nid.index()) else { continue };
             let outs = self.module.node_outputs(nid);
-            self.emit_simple_node(kind, outs)?;
+            self.emit_simple_node(kind, outs, self.module.node_policies()[nid.index()].contract_fma)?;
         }
         Ok(())
     }
@@ -2103,7 +2137,7 @@ pub fn emit_spirv(
                 | NodeKind::Barrier { .. }
                 | NodeKind::MatMulTile { .. }
                 | NodeKind::AttentionTile { .. } => {
-                    ctx.emit_simple_node(kind, outs)?;
+                    ctx.emit_simple_node(kind, outs, module.node_policies()[nid.index()].contract_fma)?;
                 }
             }
         } else {
@@ -3073,6 +3107,126 @@ mod tests {
     use crate::gpu::{EffectMask, NumericPolicy, RegionKind, SwitchArm, Uniformity};
     use crate::verify_module;
     use blaze_own::{Erased, testing::{Counting, TestHeap}};
+
+    #[test]
+    fn float_extrema_distinguish_binary_and_reduction_nan_rules() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            for (op, reduce_op, ext, cmp) in [
+                (BinaryOp::Min, MonoidOp::Min, 79, OP_F_ORD_LESS_THAN),
+                (BinaryOp::Max, MonoidOp::Max, 80, OP_F_ORD_GREATER_THAN),
+            ] {
+                let mut m = AirGpuModule::new();
+                let u = Uniformity::Uniform;
+                let pure = EffectMask::PURE;
+                let read = EffectMask::READ_MEM;
+                let elem = ScalarTy::F32;
+                let port = (AirGpuTy::F32, u, pure);
+                let buf = AirGpuTy::Ptr { elem, space: AddrSpace::Global };
+                let root = m.create_region(RegionKind::FuncRoot, &[
+                    port, port, (buf, u, pure), (AirGpuTy::State, u, pure),
+                ]);
+                let lhs = m.region_params(root)[0];
+                let rhs = m.region_params(root)[1];
+                let source_buf = m.region_params(root)[2];
+                let state = m.region_params(root)[3];
+                let mul = m.push_node(
+                    NodeKind::Binary { op: BinaryOp::Mul, lhs, rhs },
+                    pure, u, NumericPolicy::STRICT, &[port],
+                );
+                let product = m.node_outputs(mul)[0];
+                let binary = m.push_node(
+                    NodeKind::Binary { op, lhs: product, rhs },
+                    pure, u, NumericPolicy::STRICT, &[port],
+                );
+                let init = m.node_outputs(binary)[0];
+                let pipeline = m.push_node(
+                    NodeKind::FusedPipeline {
+                        source_buf, rhs_buf: None, len: 2, elem, state, stages: RangeU32::EMPTY,
+                        sink: FusedSink::Reduce { op: reduce_op, init },
+                    },
+                    read, u, NumericPolicy::STRICT, &[port, (AirGpuTy::State, u, read)],
+                );
+                m.seal_region(root, &[mul, binary, pipeline], &[m.node_outputs(pipeline)[1]]);
+                m.push_func("extrema", root, true, [1, 1, 1]);
+                let verified = verify_module(&m).expect("verify extrema kernel");
+                let spv = emit_spirv(&m, &verified, 0, GpuEmitOpts::new()).expect("emit extrema");
+                let words = spv.as_words();
+                validate_spirv(words).expect("validate extrema");
+                let mut at = 5;
+                let mut strict = 0;
+                let mut seen = [false; 4];
+                let mut operands = [0, 0];
+                let mut predicates = [0, 0];
+                let mut keep = 0;
+                while at < words.len() {
+                    let len = u32_to_usize(words[at] >> 16);
+                    let inst = &words[at..at + len];
+                    match u32_low_u16(inst[0]) {
+                        OP_DECORATE if inst[2] == 42 => strict = inst[1],
+                        OP_F_MUL => seen[0] = strict == inst[2],
+                        OP_EXT_INST => seen[1] = inst[4] == ext,
+                        opcode if opcode == cmp => {
+                            predicates[0] = inst[2];
+                            operands = [inst[3], inst[4]];
+                        }
+                        OP_F_UNORD_NOT_EQUAL => {
+                            predicates[1] = inst[2];
+                            assert_eq!(&inst[3..], &[operands[0], operands[0]]);
+                        }
+                        OP_LOGICAL_OR => {
+                            seen[2] = inst[3..] == predicates;
+                            keep = inst[2];
+                        }
+                        OP_SELECT => seen[3] = inst[3] == keep && inst[4..] == operands,
+                        _ => {}
+                    }
+                    at += len;
+                }
+                assert_eq!(seen, [true; 4]);
+                spv.free();
+                m.free();
+            }
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn reject_glsl_transcendentals_without_double_precision_overloads() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            for i in 0..5 {
+                let mut m = AirGpuModule::new();
+                let port = (AirGpuTy::F64, Uniformity::Uniform, EffectMask::PURE);
+                let root = m.create_region(RegionKind::FuncRoot, &[port]);
+                let arg = m.region_params(root)[0];
+                let kind = [
+                    NodeKind::Unary { op: UnaryOp::Exp, arg },
+                    NodeKind::Unary { op: UnaryOp::Sin, arg },
+                    NodeKind::Unary { op: UnaryOp::Cos, arg },
+                    NodeKind::Binary { op: BinaryOp::Atan2, lhs: arg, rhs: arg },
+                    NodeKind::Binary { op: BinaryOp::Pow, lhs: arg, rhs: arg },
+                ][i];
+                let node = m.push_node(
+                    kind, EffectMask::PURE, Uniformity::Uniform, NumericPolicy::STRICT, &[port],
+                );
+                m.seal_region(root, &[node], &[]);
+                m.push_func("unsupported", root, true, [1, 1, 1]);
+                let verified = verify_module(&m).expect("verify f64 input");
+                match emit_spirv(&m, &verified, 0, GpuEmitOpts::new()) {
+                    Err(e) => assert!(matches!(e, LowerGpuError::UnsupportedOperation { .. })),
+                    Ok(unexpected) => {
+                        unexpected.free();
+                        panic!("emitted an invalid f64 instruction");
+                    }
+                }
+                m.free();
+            }
+        }
+        counting.assert_empty();
+    }
 
     #[test]
     fn wide_switch_preserves_selector_and_case_bits() {

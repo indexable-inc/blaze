@@ -215,14 +215,14 @@ pub(crate) fn verify_direct_output<'g>(
                 && node.shape.elem_count() <= u64::from(u32::MAX)
         });
     });
-    // The f32 data path represents float casts by identity. Integer and bool casts
-    // require conversion and clamping, including when fused into another operation.
+    // Direct kernels implement Cast as an f32 identity. Neither narrowing and
+    // rounding nor a different output representation survives that lowering.
     if matches!(
         output.op,
         ComputeOp::Map { kind: ElemOp::Cast, .. }
             | ComputeOp::FusedMapReduce { map_op: ElemOp::Cast, .. }
             | ComputeOp::FusedMapStencil { map_op: ElemOp::Cast, .. }
-    ) && !output.ty.is_float() {
+    ) && output.ty != ScalarTy::F32 {
         return Err(fmt::Error);
     }
     if !supported {
@@ -287,14 +287,14 @@ enum ResolvedMsl41Mode {
 
 impl ResolvedMsl41Mode {
     #[inline]
-    const fn resolve(mode: Msl41ElemMode, ty: ScalarTy, policy: NumericPolicy) -> Option<Self> {
-        Some(match mode {
-            Msl41ElemMode::FromGraph => match ty {
+    fn for_output(mode: Msl41ElemMode, node: &ComputeNode) -> Option<Self> {
+        let resolved = match mode {
+            Msl41ElemMode::FromGraph => match node.ty {
                 ScalarTy::F16 => Self::Fp16,
                 ScalarTy::Bf16 => Self::Bf16ToFp32,
                 ScalarTy::Fp8 => Self::Fp8E4M3,
                 ScalarTy::F32 => {
-                    if policy.allows_relaxed_matmul() {
+                    if node.policy.allows_relaxed_matmul() {
                         Self::Fp32Relaxed
                     } else {
                         Self::Fp32Strict
@@ -312,7 +312,16 @@ impl ResolvedMsl41Mode {
             Msl41ElemMode::Bf16ToFp32 => Self::Bf16ToFp32,
             Msl41ElemMode::Fp8E4M3 => Self::Fp8E4M3,
             Msl41ElemMode::Int8ToInt32 => Self::Int8ToInt32,
-        })
+        };
+        // FP32 can use the ordered scalar kernel. Its float root pointers are
+        // incompatible with packed formats, so refuse those instead of changing ABI.
+        if matches!(node.op, ComputeOp::MatMul { .. }) && !allows_matrix_accumulate(node.policy) {
+            match resolved {
+                Self::Fp16 | Self::Bf16ToFp32 | Self::Fp8E4M3 => return None,
+                Self::Fp32Strict | Self::Fp32Relaxed | Self::Int8ToInt32 => {}
+            }
+        }
+        Some(resolved)
     }
 
     /// Element or numeric-format type passed to `tensor<device T, ...>` for inputs.
@@ -384,6 +393,12 @@ impl ResolvedMsl41Mode {
 #[inline]
 pub const fn use_simdgroup_matmul(m: u32, n: u32, k: u32) -> bool {
     m >= 32 && n >= 32 && k >= 8 && m % 32 == 0 && n % 32 == 0 && k % 8 == 0
+}
+
+// Both MMA paths can contract products and change the order of the dot product.
+// Keep launch geometry and code selection on the same arithmetic contract.
+fn allows_matrix_accumulate(policy: NumericPolicy) -> bool {
+    policy.contract_fma && policy.reassociate && !policy.deterministic
 }
 
 /// Returns `true` when `FusedFlashAttention`'s `head_dim` qualifies for the register-resident Q +
@@ -481,11 +496,14 @@ pub fn msl_dispatch_grid_for_target(
     };
 
     if target == MslTarget::Msl41NeuralAccelerator {
-        let Some(resolved) = ResolvedMsl41Mode::resolve(mode, out_node.ty, out_node.policy) else {
+        let Some(resolved) = ResolvedMsl41Mode::for_output(mode, out_node) else {
             return ([0, 0, 0], [1, 1, 1]);
         };
         match out_node.op {
-            ComputeOp::MatMul { m, n, k, .. } if use_msl41_matmul(m, n, k) => {
+            ComputeOp::MatMul { m, n, k, .. }
+                if use_msl41_matmul(m, n, k)
+                    && (resolved == ResolvedMsl41Mode::Int8ToInt32
+                        || allows_matrix_accumulate(out_node.policy)) => {
                 let (bm, bn, nsg, _swizzle_m, _relaxed) = resolved.matmul_tile(m, n);
                 return (
                     [
@@ -519,7 +537,7 @@ pub fn msl_dispatch_grid_for_target(
     let tile = GpuTileConfig::from_graph_and_schedule(out_node.op, schedule);
     match out_node.op {
         ComputeOp::MatMul { m, n, k, .. } => {
-            if use_simdgroup_matmul(m, n, k) {
+            if allows_matrix_accumulate(out_node.policy) && use_simdgroup_matmul(m, n, k) {
                 ([u32_to_usize(n) / 32, u32_to_usize(m) / 32, 1], [128, 1, 1])
             } else {
                 let tm = u32_to_usize(tile.tile_m.min(16));
@@ -606,9 +624,12 @@ pub fn emit_compute_msl_for_target<W: Write>(
     }
     if target == MslTarget::Msl41NeuralAccelerator {
         let resolved =
-            ResolvedMsl41Mode::resolve(mode, out_node.ty, out_node.policy).ok_or(fmt::Error)?;
+            ResolvedMsl41Mode::for_output(mode, out_node).ok_or(fmt::Error)?;
         match out_node.op {
-            ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs } if use_msl41_matmul(m, n, k) => {
+            ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs }
+                if use_msl41_matmul(m, n, k)
+                    && (resolved == ResolvedMsl41Mode::Int8ToInt32
+                        || allows_matrix_accumulate(out_node.policy)) => {
                 return emit_compute_msl41_matmul(
                     graph,
                     out_node,
@@ -1596,6 +1617,9 @@ fn emit_compute_msl24<W: Write>(
     writeln!(out, "#include <metal_stdlib>")?;
     writeln!(out, "#include <metal_simdgroup_matrix>")?;
     writeln!(out, "using namespace metal;")?;
+    if !out_node.policy.contract_fma {
+        writeln!(out, "#pragma clang fp contract(off)")?;
+    }
     writeln!(out)?;
 
     if tile.has_schedule
@@ -1708,7 +1732,7 @@ fn emit_compute_msl24<W: Write>(
             )?;
         }
         ComputeOp::MatMul { lhs, rhs, m, n, k, transpose_rhs } => {
-            if use_simdgroup_matmul(m, n, k) {
+            if allows_matrix_accumulate(out_node.policy) && use_simdgroup_matmul(m, n, k) {
                 emit_msl_matmul_simdgroup(
                     out,
                     input_slot_of(graph, lhs)?,
@@ -2106,18 +2130,16 @@ fn emit_msl_stencil2d<W: Write>(
     )?;
     writeln!(out, "    constexpr uint TILE_X = 16u;")?;
     writeln!(out, "    constexpr uint TILE_Y = 16u;")?;
-    writeln!(out, "    constexpr int R = {r};")?;
+    writeln!(out, "    constexpr uint R = {r}u;")?;
     writeln!(out, "    constexpr uint HALO_W = {halo_w}u;")?;
     writeln!(out, "    constexpr uint HALO_H = {halo_h}u;")?;
     writeln!(out, "    const uint W = {width}u;")?;
     writeln!(out, "    const uint H = {height}u;")?;
     writeln!(out, "    threadgroup float s_tile[{halo_elems}];")?;
     writeln!(out, "    for (uint ly = tid.y; ly < HALO_H; ly += TILE_Y) {{")?;
-    writeln!(out, "        int gy = int(tg_id.y * TILE_Y) + int(ly) - R;")?;
-    emit_msl_boundary_resolve(out, "gy", "H", "sy", boundary)?;
+    emit_boundary_resolve(out, "const auto", "tg_id.y * TILE_Y", "ly", "H", "sy", boundary)?;
     writeln!(out, "        for (uint lx = tid.x; lx < HALO_W; lx += TILE_X) {{")?;
-    writeln!(out, "            int gx = int(tg_id.x * TILE_X) + int(lx) - R;")?;
-    emit_msl_boundary_resolve(out, "gx", "W", "sx", boundary)?;
+    emit_boundary_resolve(out, "const auto", "tg_id.x * TILE_X", "lx", "W", "sx", boundary)?;
     writeln!(out, "            float raw = root->in{in_slot}[sy * W + sx];")?;
     if let Some(op) = fused_map {
         write!(out, "            float val = ")?;
@@ -2144,32 +2166,39 @@ fn emit_msl_stencil2d<W: Write>(
     writeln!(out, "    (void)tpg_size; (void)gid; (void)sg_id; (void)lane_id;")
 }
 
-fn emit_msl_boundary_resolve<W: Write>(
+// Tile origins are in bounds and multiples of 16, with radius <= 4. Detect
+// which edge is crossed before adding the halo offset. Unsigned differences
+// then give the distance beyond that edge even if the sum wraps at 2^32.
+fn emit_boundary_resolve<W: Write>(
     out: &mut W,
-    coord: &str,
+    decl: &str,
+    origin: &str,
+    local: &str,
     extent: &str,
     dst: &str,
     boundary: BoundaryMode,
 ) -> fmt::Result {
+    writeln!(out, "            {decl} {dst}_base = {origin};")?;
+    writeln!(out, "            {decl} {dst}_lo = {dst}_base == 0u && {local} < R;")?;
+    writeln!(out, "            {decl} {dst}_hi = {local} >= R && {local} - R >= {extent} - {dst}_base;")?;
+    writeln!(out, "            {decl} {dst}_pos = {dst}_base + {local} - R;")?;
     match boundary {
         BoundaryMode::Clamp => {
-            writeln!(out, "            uint {dst} = uint(clamp({coord}, 0, int({extent}) - 1));")
+            writeln!(out, "            {decl} {dst}_edge = select(0u, {extent} - 1u, {dst}_hi);")?;
         }
-        BoundaryMode::Wrap => {
-            writeln!(
-                out,
-                "            uint {dst} = uint((({coord} % int({extent})) + int({extent})) % int({extent}));"
-            )
-        }
-        BoundaryMode::Neumann => {
-            writeln!(out, "            int {dst}_p = int({extent}) * 2;")?;
-            writeln!(out, "            int {dst}_m = (({coord} % {dst}_p) + {dst}_p) % {dst}_p;")?;
-            writeln!(
-                out,
-                "            uint {dst} = uint(({dst}_m < int({extent})) ? {dst}_m : ({dst}_p - 1 - {dst}_m));"
-            )
+        BoundaryMode::Wrap | BoundaryMode::Neumann => {
+            writeln!(out, "            {decl} {dst}_d = select({dst}_pos - {extent}, ~{dst}_pos, {dst}_lo);")?;
+            writeln!(out, "            {decl} {dst}_m = {dst}_d % {extent};")?;
+            if boundary == BoundaryMode::Neumann {
+                // Flip on each crossing instead of forming a 2*extent period.
+                writeln!(out, "            {decl} {dst}_flip = {dst}_hi != ((({dst}_d / {extent}) & 1u) != 0u);")?;
+            } else {
+                writeln!(out, "            {decl} {dst}_flip = {dst}_lo;")?;
+            }
+            writeln!(out, "            {decl} {dst}_edge = select({dst}_m, {extent} - 1u - {dst}_m, {dst}_flip);")?;
         }
     }
+    writeln!(out, "            {decl} {dst} = select({dst}_pos, {dst}_edge, {dst}_lo || {dst}_hi);")
 }
 
 fn emit_msl_flash_attention_simd<W: Write>(
@@ -3314,17 +3343,15 @@ fn emit_wgsl_stencil2d<W: Write>(
     )?;
     writeln!(out, "    const TILE_X: u32 = 16u;")?;
     writeln!(out, "    const TILE_Y: u32 = 16u;")?;
-    writeln!(out, "    const R: i32 = {r}i;")?;
+    writeln!(out, "    const R: u32 = {r}u;")?;
     writeln!(out, "    const HALO_W: u32 = {halo_w}u;")?;
     writeln!(out, "    const HALO_H: u32 = {halo_h}u;")?;
     writeln!(out, "    const W: u32 = {width}u;")?;
     writeln!(out, "    const H: u32 = {height}u;")?;
     writeln!(out, "    for (var ly: u32 = lid.y; ly < HALO_H; ly = ly + TILE_Y) {{")?;
-    writeln!(out, "        let gy: i32 = i32(wg_id.y * TILE_Y) + i32(ly) - R;")?;
-    emit_wgsl_boundary_resolve(out, "gy", "H", "sy", boundary)?;
+    emit_boundary_resolve(out, "let", "wg_id.y * TILE_Y", "ly", "H", "sy", boundary)?;
     writeln!(out, "        for (var lx: u32 = lid.x; lx < HALO_W; lx = lx + TILE_X) {{")?;
-    writeln!(out, "            let gx: i32 = i32(wg_id.x * TILE_X) + i32(lx) - R;")?;
-    emit_wgsl_boundary_resolve(out, "gx", "W", "sx", boundary)?;
+    emit_boundary_resolve(out, "let", "wg_id.x * TILE_X", "lx", "W", "sx", boundary)?;
     writeln!(out, "            let raw: f32 = in{in_slot}[sy * W + sx];")?;
     if let Some(op) = fused_map {
         write!(out, "            let val: f32 = ")?;
@@ -3349,40 +3376,6 @@ fn emit_wgsl_stencil2d<W: Write>(
     writeln!(out, "        out0[oy * W + ox] = acc * {};", WgslF32(inv_area))?;
     writeln!(out, "    }}")?;
     writeln!(out, "}}")
-}
-
-fn emit_wgsl_boundary_resolve<W: Write>(
-    out: &mut W,
-    coord: &str,
-    extent: &str,
-    dst: &str,
-    boundary: BoundaryMode,
-) -> fmt::Result {
-    match boundary {
-        BoundaryMode::Clamp => {
-            writeln!(
-                out,
-                "            let {dst}: u32 = u32(clamp({coord}, 0i, i32({extent}) - 1i));"
-            )
-        }
-        BoundaryMode::Wrap => {
-            writeln!(
-                out,
-                "            let {dst}: u32 = u32((({coord} % i32({extent})) + i32({extent})) % i32({extent}));"
-            )
-        }
-        BoundaryMode::Neumann => {
-            writeln!(out, "            let {dst}_p: i32 = i32({extent}) * 2i;")?;
-            writeln!(
-                out,
-                "            let {dst}_m: i32 = (({coord} % {dst}_p) + {dst}_p) % {dst}_p;"
-            )?;
-            writeln!(
-                out,
-                "            let {dst}: u32 = u32(select({dst}_p - 1i - {dst}_m, {dst}_m, {dst}_m < i32({extent})));"
-            )
-        }
-    }
 }
 
 fn emit_wgsl_flash_attention<W: Write>(
@@ -4454,6 +4447,87 @@ mod tests {
     use super::*;
     use crate::tests::Sink;
     use blaze_own::{Erased, cap::String, testing::{Counting, TestHeap}};
+
+    #[test]
+    fn stencil_halos_use_unsigned_edge_distances_even_at_u32_max() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut graph = ComputeGraph::new();
+            let policy = NumericPolicy::STRICT;
+            let input = graph.input(0, Shape::d2(1, u32::MAX), ScalarTy::F32, policy);
+            let mut src = String::new();
+            for mode in [BoundaryMode::Clamp, BoundaryMode::Wrap, BoundaryMode::Neumann] {
+                let stencil = graph.stencil2d(input, 4, mode, policy);
+                graph.set_output(stencil);
+                for metal in [true, false] {
+                    if metal {
+                        emit_compute_msl(&graph, None, "halo", &mut Sink(&mut src, alloc)).unwrap();
+                    } else {
+                        emit_compute_wgsl(&graph, None, "halo", &mut Sink(&mut src, alloc)).unwrap();
+                    }
+                    assert!(src.as_str().contains("lx - R >= W - sx_base"));
+                    assert!(src.as_str().contains("sy_base == 0u && ly < R"));
+                    let edge = match mode {
+                        BoundaryMode::Clamp => "sx_edge = select(0u, W - 1u, sx_hi)",
+                        BoundaryMode::Wrap => "sx_flip = sx_lo;",
+                        BoundaryMode::Neumann => "sx_flip = sx_hi != (((sx_d / W) & 1u) != 0u)",
+                    };
+                    assert!(src.as_str().contains(edge));
+                    src.clear();
+                }
+            }
+            src.free();
+            graph.free();
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn strict_matmul_preserves_dot_order_and_matching_dispatch_on_aligned_shapes() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut graph = ComputeGraph::new();
+            let policy = NumericPolicy::STRICT;
+            let a = graph.input(0, Shape::d2(32, 16), ScalarTy::F32, policy);
+            let b = graph.input(1, Shape::d2(16, 64), ScalarTy::F32, policy);
+            let c = graph.matmul(a, b, false, policy);
+            graph.set_output(c);
+            let mut src = String::new();
+            for (target, mode) in [
+                (MslTarget::Msl24Simdgroup, Msl41ElemMode::FromGraph),
+                (MslTarget::Msl41NeuralAccelerator, Msl41ElemMode::FromGraph),
+                (MslTarget::Msl41NeuralAccelerator, Msl41ElemMode::Fp32Relaxed),
+            ] {
+                emit_compute_msl_for_target(
+                    &graph, None, "strict_mm", target, mode, &mut Sink(&mut src, alloc),
+                ).unwrap();
+                assert!(src.as_str().contains("#pragma clang fp contract(off)"));
+                assert!(src.as_str().contains("acc = acc + (av * bv);"));
+                assert_eq!(
+                    msl_dispatch_grid_for_target(&graph, None, target, mode, 1),
+                    ([4, 2, 1], [16, 16, 1]),
+                );
+                src.clear();
+            }
+            let target = MslTarget::Msl41NeuralAccelerator;
+            let mode = Msl41ElemMode::Fp16;
+            assert!(emit_compute_msl_for_target(
+                &graph, None, "strict_mm", target, mode, &mut Sink(&mut src, alloc),
+            ).is_err());
+            assert!(src.as_str().is_empty());
+            assert_eq!(
+                msl_dispatch_grid_for_target(&graph, None, target, mode, 1),
+                ([0, 0, 0], [1, 1, 1]),
+            );
+            src.free();
+            graph.free();
+        }
+        counting.assert_empty();
+    }
 
     #[test]
     fn strided_reductions_dispatch_every_slice_and_mask_input_coordinates() {

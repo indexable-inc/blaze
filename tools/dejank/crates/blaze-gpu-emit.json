@@ -33,6 +33,36 @@
         "crates/blaze-gpu-emit/src/tests.rs",
         "crates/blaze-gpu-emit/src/verify.rs"
       ]
+    },
+    {
+      "lane": "H120",
+      "severity": "P1",
+      "summary": "Preserve floating-point contracts, prevent stencil and grid wraparound, and account for control flow and tensor storage.",
+      "mechanism": "Separate numeric binary extrema from NaN-propagating reductions with right-hand ties. Keep clipped spike tails at their original positions, refuse fusion without a stream type, preserve signed zero in Looplets, guard folds and fusion, and round f16 and bf16 casts to nearest even. Respect contraction policy in SPIR-V, PTX and Metal matmul, including explicit Metal modes and dispatch geometry. Refuse unsupported SPIR-V f64 builtins and strict PTX exp. Remove PTX exp flushing, lower reciprocal square root with rounded sqrt and division, and zero NaN integer conversions. Widen grid and stencil calculations or resolve unsigned edge distances. Reduce cooperative Metal softmax by row, initialize accumulators, validate operand types and static handoff dimensions, and emit explicit template arguments for the Metal layout query. Verify while-condition reentry, reject non-Pod bool buffers and budget padded ANE reduction intermediates. Replace let-chains for Stage-0 and add regressions.",
+      "files": [
+        "crates/blaze-gpu-emit/src/compute_gpu.rs",
+        "crates/blaze-gpu-emit/src/compute_lir.rs",
+        "crates/blaze-gpu-emit/src/compute_lower.rs",
+        "crates/blaze-gpu-emit/src/compute_ptx.rs",
+        "crates/blaze-gpu-emit/src/diff.rs",
+        "crates/blaze-gpu-emit/src/egraph.rs",
+        "crates/blaze-gpu-emit/src/eval.rs",
+        "crates/blaze-gpu-emit/src/frontend.rs",
+        "crates/blaze-gpu-emit/src/fuse.rs",
+        "crates/blaze-gpu-emit/src/gpu.rs",
+        "crates/blaze-gpu-emit/src/gpu_compute.rs",
+        "crates/blaze-gpu-emit/src/lower_ane.rs",
+        "crates/blaze-gpu-emit/src/lower_gpu.rs",
+        "crates/blaze-gpu-emit/src/lower_lir.rs",
+        "crates/blaze-gpu-emit/src/lower_ptx.rs",
+        "crates/blaze-gpu-emit/src/lower_spirv.rs",
+        "crates/blaze-gpu-emit/src/msl_coop.rs",
+        "crates/blaze-gpu-emit/src/numeric.rs",
+        "crates/blaze-gpu-emit/src/placement.rs",
+        "crates/blaze-gpu-emit/src/sim_dst.rs",
+        "crates/blaze-gpu-emit/src/tests.rs",
+        "crates/blaze-gpu-emit/src/verify.rs"
+      ]
     }
   ],
   "open": [],
@@ -43,6 +73,11 @@
   },
   "conclusions": [
     "H89 source audit — Barrier lowering must cover both shared and storage accesses. Sparse binding numbers cannot be treated as dense declaration indices.",
-    "The hot shader blob key and the Metal pipeline archive path have separate consumers. Only the latter selects a compiled Metal archive and includes the Metal language version."
+    "The hot shader blob key and the Metal pipeline archive path have separate consumers. Only the latter selects a compiled Metal archive and includes the Metal language version.",
+    "H120 source audit — Workgroup AIR barriers order shared and storage accesses between participants. SPIR-V uses acquire-release with both memory classes. PTX bar.sync already orders both. Private tile staging needs only shared-memory visibility.",
+    "AIR provides unsigned 32-bit and 64-bit add and min plus 32-bit CAS. Atomic lowering is relaxed where supported. WGSL AIR rejects these operations and Metal rejects shared 64-bit atomics. ANE emits static FP16 tensor operations without AIR atomics or barriers.",
+    "Map fusion with a reduction or stencil requires matching numeric policies. Direct MSL, WGSL and PTX compute emitters reject non-f32 Cast targets before writing output.",
+    "Barrier convergence checks depend on producer-supplied uniformity annotations. The f32 evaluator approximates Fp8 casts with f32 values.",
+    "SPIR-V and PTX scalar buffer paths do not establish a general aggregate ABI. No unsafe Rust sites in blaze-gpu-emit. No builds, shader execution or tests ran. Device floating-point behavior and relaxed exp error bounds remain unmeasured. Incompatible cooperative tensor layouts exit without writing output."
   ]
 }

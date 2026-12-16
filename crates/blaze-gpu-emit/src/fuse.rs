@@ -646,10 +646,10 @@ pub fn fuse_module_for_target(
     let mut region_tiles = LinearGuard::new(CompactVec::<[u32; 3]>::new(), |v| v.drop_with(alloc));
     region_tiles.resize(r_count, [1, 1, 1]);
     for &kind in out.node_kinds() {
-        if let NodeKind::Tile { tile_m, tile_n, tile_k, body_region, .. } = kind
-            && let Some(slot) = region_tiles.as_mut_slice().get_mut(body_region.index())
-        {
-            *slot = [u32::from(tile_m).max(1), u32::from(tile_n).max(1), u32::from(tile_k).max(1)];
+        if let NodeKind::Tile { tile_m, tile_n, tile_k, body_region, .. } = kind {
+            if let Some(slot) = region_tiles.as_mut_slice().get_mut(body_region.index()) {
+                *slot = [u32::from(tile_m).max(1), u32::from(tile_n).max(1), u32::from(tile_k).max(1)];
+            }
         }
     }
 
@@ -848,11 +848,10 @@ fn chain_crosses_internal_event(module: &AirGpuModule, chain: &FusibleChain) -> 
                 continue;
             }
             for &wait_op in ops {
-                if let EventOp::Wait { event: we, consumer_node, .. } = wait_op
-                    && we == event
-                    && in_chain(consumer_node)
-                {
-                    return true;
+                if let EventOp::Wait { event: we, consumer_node, .. } = wait_op {
+                    if we == event && in_chain(consumer_node) {
+                        return true;
+                    }
                 }
             }
         }
@@ -935,7 +934,17 @@ fn try_match_chain(
         let stream_elem_bytes = match module.val_ty(cur_stream) {
             Some(AirGpuTy::Stream { elem, .. }) => elem.byte_width(),
             Some(AirGpuTy::ZippedStream { lhs, rhs, .. }) => lhs.byte_width() + rhs.byte_width(),
-            _ => 4,
+            Some(
+                AirGpuTy::Unit
+                | AirGpuTy::Scalar(_)
+                | AirGpuTy::VecN { .. }
+                | AirGpuTy::Tensor { .. }
+                | AirGpuTy::State
+                | AirGpuTy::Ptr { .. }
+                | AirGpuTy::Tuple { .. }
+                | AirGpuTy::Tile { .. },
+            )
+            | None => return None,
         };
 
         match prod_kind {

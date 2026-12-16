@@ -201,6 +201,7 @@ fn phase_1_2_line_splicing_and_item_relative_spans() {
             .add_file(Root::Package, RelPath::new("dir/splice.h").expect("path"), raw)
             .expect("add file");
         let sf = sm.get(id).expect("exists");
+        assert_eq!(sf.content_digest(), blaze_c::model::content_digest(raw));
         assert_eq!(sf.spliced_bytes(), b"int a;\nfoo = 1;\nbar");
         assert_eq!(sf.header(), HeaderId(0));
 
@@ -600,6 +601,11 @@ fn active_directives_cannot_silently_discard_input() {
             &b"#line 1U\n"[..],
             &b"#line 2147483648\n"[..],
             &b"#line 9223372036854775808\n"[..],
+            &b"#pragma pack(1, 2)\n"[..],
+            &b"#pragma pack(push 4)\n"[..],
+            &b"#pragma pack(push, tag, 1, 2)\n"[..],
+            &b"#pragma pack(pop,, tag)\n"[..],
+            &b"#pragma pack(pop, tag,)\n"[..],
             &b"#ifdef A || B\n#endif\n"[..],
             &b"#if 0\n#elifndef A B\n#endif\n"[..],
         ] {
@@ -1108,6 +1114,8 @@ fn ast_soa_arena_and_iterative_depth_bound() {
         let lit_b = ast.push_int_lit(7, false, span).expect("lit");
         assert_eq!(ast.int_lit_value(lit_a), Some((0x1234_5678_9ABC_DEF0, true)));
         assert_eq!(ast.int_lit_value(lit_b), Some((7, false)));
+        assert_eq!(ast.get(lit_a).expect("wide unsigned").flags, 3);
+        assert_eq!(ast.get(lit_b).expect("narrow signed").flags, 0);
 
         let add = ast.push_binary(BinaryOp::Add, lit_a, lit_b, span).expect("add");
         let neg = ast.push_unary(UnaryOp::Neg, add, span).expect("neg");
@@ -1447,6 +1455,61 @@ unsigned int narrow = 0x80000000;
     assert_eq!(parse_int_literal(b"0x'1234"), None);
     assert_eq!(parse_int_literal(b"1'U"), None);
     assert_eq!(parse_int_literal(b"1wB"), None);
+}
+
+#[test]
+fn ast_rejects_invalid_roots_and_truncated_payloads() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let mut ast = Ast::new();
+        assert_eq!(ast.push_root(NodeId::NONE), Err(AstError::InvalidNode { id: NodeId::NONE }));
+        assert!(ast.roots().is_empty());
+        for (kind, lhs, rhs) in [
+            (NodeKind::TranslationUnit, u32::MAX, 2),
+            (NodeKind::FnDecl, 0, 0),
+        ] {
+            let id = ast.push_node(kind, 0, lhs, rhs, Span::SYNTHETIC).expect("raw row");
+            assert_eq!(ast.max_depth(id), Err(AstError::InvalidNode { id }));
+        }
+        ast.drop_with(alloc);
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn parser_checks_int128_support_and_retains_each_packed_definition() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let path = RelPath::new("types.c").expect("path");
+        let mut front = AroFrontEnd::new();
+        assert!(matches!(
+            front.preprocess_and_parse(
+                big_endian_32_target(), CDialect::Gnu23, Lang::C, path, b"unsigned __int128 x;",
+            ),
+            Err(FrontParseError::Parse(ParseError::Syntax { span, .. })) if span.at == 9
+        ));
+        assert!(front.ast().is_empty());
+        front.drop_with(alloc);
+
+        let mut front = AroFrontEnd::new();
+        front.preprocess_and_parse(
+            arm64_macos_target(), CDialect::Gnu23, Lang::C, path,
+            b"#pragma pack(1)\nstruct A { __int128 x; };\n#pragma pack(2)\nunion B { int y; };\n",
+        ).expect("packed declarations");
+        let ast = front.ast();
+        assert_eq!(ast.roots().len(), 4);
+        for (index, pack) in [(0, 1), (1, 2)] {
+            let record = ast.get(ast.roots()[index]).expect("record");
+            let marker = ast.get(ast.roots()[index + 2]).expect("marker");
+            assert_eq!(marker.kind, NodeKind::PragmaPack);
+            assert_eq!(marker.lhs, pack);
+            assert_eq!(marker.span, record.span);
+        }
+        front.drop_with(alloc);
+    }
+    counting.assert_empty();
 }
 
 #[test]
@@ -1990,6 +2053,226 @@ fn paste_rejects_multiple_tokens_and_comments() {
             assert!(matches!(pp.step(PpInput::Tick), Err(PpError::OutOfState { state: FrontState::Failed })));
             pp.drop_with(alloc);
         }
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn pending_effect_replaces_search_and_validates_each_file_reply() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let mut pp = Preprocessor::new();
+        let empty = make_request(&[], &[], &[]);
+        assert_eq!(pp.step(PpInput::Begin {
+            request: &empty, target: arm64_macos_target(), dialect: CDialect::Gnu11, lang: Lang::C,
+        }), Err(PpError::NoRootHeader));
+        pp.drop_with(alloc);
+
+        let req = make_request(&["pkg/root.h"], &["inc"], &[]);
+        let mut buf = SearchList::new(alloc);
+        for (file, path, fault) in [
+            (FileNo(0), "inc/foo.h", PpError::UnexpectedFileNumber { expected: FileNo(1), got: FileNo(0) }),
+            (FileNo(1), "pkg/foo.h", PpError::UnexpectedFilePlace { file: FileNo(1) }),
+        ] {
+            let mut pp = Preprocessor::new();
+            pp.step(PpInput::Begin {
+                request: &req, target: arm64_macos_target(), dialect: CDialect::Gnu11, lang: Lang::C,
+            }).expect("begin");
+            let FrontEffect::Read { search, .. } = pp.next_front_effect(&mut buf)
+                .expect("root request").expect("root search");
+            assert_eq!(search.len(), 1);
+            pp.step(PpInput::File {
+                file: FileNo(0),
+                place: Place { root: Root::Package, path: req.headers[0] },
+                text: b"#define foo other\n#if __has_include(<foo.h>)\n#endif\n",
+            }).expect("probe");
+            let pending = pp.pending_read().expect("reading");
+            assert!(pending.is_has_include());
+            let FrontEffect::Read { name, search } = pending.to_front_effect(&mut buf).expect("probe search");
+            assert_eq!(name.as_str(), "foo.h");
+            assert_eq!(search.len(), 2);
+            assert_eq!(search.get(0).expect("inc").path, Some(req.include[0]));
+            assert_eq!(search.get(1).expect("shelf").root, Root::Shelf);
+            let place = Place { root: Root::Package, path: RelPath::new(path).expect("path") };
+            assert_eq!(pp.step(PpInput::File { file, place, text: b"" }), Err(fault));
+            assert_eq!(pp.state(), FrontState::Failed);
+            assert!(pp.pending_read().is_none());
+            pp.drop_with(alloc);
+        }
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn standalone_buffer_finishes_probes_and_refuses_missing_or_absolute_headers() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let path = RelPath::new("root.h").expect("path");
+        let mut pp = Preprocessor::new();
+        pp.preprocess_buffer(arm64_macos_target(), CDialect::Gnu11, Lang::C, path,
+            b"#if __has_include(<missing.h>)\n#error unexpected\n#endif\nAFTER\n").expect("probe");
+        assert_eq!(pp.state(), FrontState::Done);
+        assert_eq!(pp.token_text(pp.tokens()[0]), "AFTER");
+        pp.drop_with(alloc);
+
+        let mut pp = Preprocessor::new();
+        let result = pp.preprocess_buffer(arm64_macos_target(), CDialect::Gnu11, Lang::C, path,
+            b"#include <missing.h>\n");
+        assert!(matches!(result, Err(PpError::IncludeNotFound { .. })));
+        assert_eq!(pp.state(), FrontState::Failed);
+        pp.drop_with(alloc);
+
+        let mut pp = Preprocessor::new();
+        let result = pp.preprocess_buffer(arm64_macos_target(), CDialect::Gnu11, Lang::C, path,
+            b"#include \"./C:/../local.h\"\n");
+        assert_eq!(result, Err(PpError::Path(blaze_c::PlaceError::Absolute)));
+        pp.drop_with(alloc);
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn literal_candidates_and_preprocessing_follow_target_and_dialect() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let path = RelPath::new("literals.h").expect("path");
+        let mut windows = x86_64_linux_target();
+        windows.triple = "x86_64-pc-windows-msvc";
+        windows.abi.long = windows.abi.int;
+        windows.abi.long_double = windows.abi.double;
+        let mut arm = arm64_macos_target();
+        arm.triple = "aarch64-unknown-linux-gnu";
+        for (target, condition, flags) in [
+            (windows, &br"L'\xffff' == 65535"[..], 1u16),
+            (arm, &br"L'\xffffffff' > 0 && !(-1 < L'A')"[..], 2),
+            (arm64_macos_target(), &br"L'\xffffffff' == -1"[..], 2),
+        ] {
+            let mut source = CompactVec::new();
+            source.try_extend_from_slice(b"#if ").expect("prefix");
+            source.try_extend_from_slice(condition).expect("condition");
+            source.try_extend_from_slice(
+                b" && !(-1 < U'A') && (-1 < 0xffffffffL) && 0b1'0 == 2 && 1wb\nint x = 0xffffffffL;\n#endif\n",
+            ).expect("suffix");
+            let mut front = AroFrontEnd::new();
+            front.preprocess_and_parse(target, CDialect::C23, Lang::C, path, source.as_slice())
+                .expect("target literal");
+            let ast = front.ast();
+            assert_eq!(ast.roots().len(), 1);
+            let init = ast.var_decl(ast.roots()[0]).expect("x").init;
+            assert_eq!(ast.get(init).expect("initializer").flags, flags);
+            front.drop_with(alloc);
+            source.drop_with(alloc);
+        }
+        for src in [
+            &b"#if 0b1\n#endif\n"[..],
+            &b"#if 1wb\n#endif\n"[..],
+            &b"#if L'\\x10000'\n#endif\n"[..],
+        ] {
+            let mut pp = Preprocessor::new();
+            let err = pp.preprocess_buffer(windows, CDialect::C17, Lang::C, path, src)
+                .expect_err("invalid constant");
+            assert!(matches!(err, PpError::InvalidExpr { .. }));
+            pp.drop_with(alloc);
+        }
+        for src in [
+            &b"/*"[..],
+            &b"#define UNUSED /* missing"[..],
+            &b"#if 0\n\"missing\n#endif\n"[..],
+            &b"#define UNUSED 'missing\n"[..],
+        ] {
+            let mut pp = Preprocessor::new();
+            let err = pp.preprocess_buffer(windows, CDialect::C17, Lang::C, path, src)
+                .expect_err("missing delimiter");
+            assert!(matches!(err, PpError::UnterminatedToken { .. }));
+            pp.drop_with(alloc);
+        }
+    }
+    counting.assert_empty();
+    let mut lex = Lexer::new(b"u8'a' 1'2'", CDialect::C17, Lang::C);
+    assert_eq!(lex.next_token().kind, TokenKind::Ident);
+    assert_eq!(lex.next_token().kind, TokenKind::CharLit);
+    assert_eq!(lex.next_token().len, 1);
+    assert_eq!(lex.next_token().kind, TokenKind::CharLit);
+}
+
+#[test]
+fn target_models_control_predefines_and_feature_probes() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        let path = RelPath::new("abi.h").expect("path");
+        let mut windows = x86_64_linux_target();
+        windows.triple = "x86_64-pc-windows-msvc";
+        windows.abi.long = windows.abi.int;
+        windows.abi.long_double = windows.abi.double;
+        windows.abi.int128 = None;
+        let source = br#"
+#if !defined(__has_include) || !defined(__has_builtin) || !defined(__STRICT_ANSI__)
+#error feature query
+#endif
+#if defined(__LP64__) + defined(__ILP32__) + defined(__LLP64__) != 1
+#error ambiguous model
+#endif
+#ifdef __LLP64__
+_WIN32 _WIN64
+#elif defined(__ILP32__)
+_ILP32
+#else
+_LP64
+#endif
+#ifdef __SIZEOF_INT128__
+__SIZEOF_INT128__
+#endif
+__SIZE_TYPE__ / __PTRDIFF_TYPE__ / __WCHAR_TYPE__ / __INT64_TYPE__ /
+__INTMAX_TYPE__ / __UINTMAX_TYPE__
+__SIZEOF_SIZE_T__ __SIZEOF_PTRDIFF_T__ __SIZEOF_WCHAR_T__ __SIZEOF_LONG_DOUBLE__
+__POINTER_WIDTH__ __LONG_WIDTH__ __WCHAR_WIDTH__ __BYTE_ORDER__
+"#;
+        for (target, expected) in [
+            (windows, "1 1 unsigned long long / long long / unsigned short / long long / long long / unsigned long long 8 8 2 8 64 32 16 1234"),
+            (big_endian_32_target(), "1 unsigned int / int / int / long long / long long / unsigned long long 4 4 4 8 32 32 32 4321"),
+            (arm64_macos_target(), "1 16 unsigned long / long / int / long long / long / unsigned long 8 8 4 8 64 64 32 1234"),
+            (x86_64_linux_target(), "1 16 unsigned long / long / int / long / long / unsigned long 8 8 4 16 64 64 32 1234"),
+        ] {
+            let mut pp = Preprocessor::new();
+            pp.preprocess_buffer(target, CDialect::C17, Lang::C, path, source).expect("target");
+            let text = render_tokens(&pp);
+            assert_eq!(text.as_str(), expected);
+            text.drop_with(alloc);
+            pp.drop_with(alloc);
+        }
+        let mut bad = windows;
+        bad.abi.int = bad.abi.short;
+        let mut pp = Preprocessor::new();
+        assert_eq!(pp.preprocess_buffer(bad, CDialect::C11, Lang::C, path, source), Err(PpError::UnsupportedAbi));
+        assert_eq!(pp.state(), FrontState::Failed);
+        pp.drop_with(alloc);
+    }
+    counting.assert_empty();
+}
+
+#[test]
+fn request_macros_reject_reserved_or_truncated_input() {
+    let counting = Counting::new(TestHeap);
+    let erased = Erased::new(&counting);
+    with alloc = erased.handle() {
+        for (name, text) in [("defined", "1"), ("bad-name", "1"), ("X", "1\n2"), ("X", "/*")] {
+            let def = Define { name, value: Some(DefineValue { negative: false, text }) };
+            let req = make_request(&["root.h"], &[], &[def]);
+            let mut pp = Preprocessor::new();
+            let result = pp.step(PpInput::Begin {
+                request: &req, target: arm64_macos_target(), dialect: CDialect::C11, lang: Lang::C,
+            });
+            assert!(matches!(result, Err(PpError::MalformedDirective { .. } | PpError::UnterminatedToken { .. })));
+            assert_eq!(pp.state(), FrontState::Failed);
+            pp.drop_with(alloc);
+        }
+        let mut table = MacroTable::new();
+        assert!(table.define(Sym::NONE, Span::SYNTHETIC, false, &[], None, &[]).is_err());
+        table.drop_with(alloc);
     }
     counting.assert_empty();
 }

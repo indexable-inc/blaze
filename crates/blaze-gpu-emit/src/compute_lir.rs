@@ -1065,12 +1065,10 @@ fn emit_reduce<A: Allocator + Clone>(
         Some(map_op) => emit_elem_op(b, raw, None, map_op, Some(c_red), contract_fma, c),
         None => raw,
     };
-    let acc_next = match reduce_op {
-        MonoidOp::Add => b.binary(Op::Fadd, Flags::NONE, acc, val),
-        MonoidOp::Mul => b.binary(Op::Fmul, Flags::NONE, acc, val),
-        MonoidOp::Min => b.binary(Op::FminNum, Flags::NONE, acc, val),
-        MonoidOp::Max => b.binary(Op::FmaxNum, Flags::NONE, acc, val),
-    };
+    // The graph-wide numeric contract is applied after construction.
+    let acc_next = crate::lower_lir::emit_monoid_combine(
+        b, reduce_op, ScalarTy::F32, NumericPolicy::STRICT, acc, val,
+    );
     let r_next = b.binary(Op::Add, Flags::NONE, r, c.i_one);
     b.jump((r_hdr, &[r_next, acc_next]));
 
@@ -1306,15 +1304,14 @@ pub fn lower_looplet_program_to_lir<A: Allocator + Copy>(
             kind: "Looplet nodes",
             max: MAX_LOWER_NODES,
         })?;
-        if let LoopletKind::Thunk { expr_op, lhs, rhs } = node.kind
-            && !is_sparse_coiter_pair(nodes, expr_op, lhs, rhs)
-        {
-            for child_opt in [Some(lhs), rhs] {
-                if let Some(cid) = child_opt
-                    && let Some(cnode) = nodes.get(cid.index())
-                    && let Some(flag) = has_temp.get_mut(cid.index())
-                    && !*flag
-                {
+        if let LoopletKind::Thunk { expr_op, lhs, rhs } = node.kind {
+            if is_sparse_coiter_pair(nodes, expr_op, lhs, rhs) {
+                continue;
+            }
+            for cid in [Some(lhs), rhs].into_iter().flatten() {
+                let child = nodes.get(cid.index());
+                let pending = has_temp.get_mut(cid.index()).filter(|flag| !**flag);
+                if let (Some(cnode), Some(flag)) = (child, pending) {
                     let len = u64::from(cnode.hi.max(node.hi).max(1));
                     let bytes = len.saturating_mul(4);
                     let size_u32 = u32::try_from(bytes).map_err(|_| {
@@ -1615,9 +1612,8 @@ fn emit_looplet_iter<A: Allocator + Copy>(
                     }
 
                     LoopletKind::Thunk { expr_op, lhs, rhs } => {
-                        if is_sparse_coiter_pair(ctx.nodes, expr_op, lhs, rhs)
-                            && let Some(rhs_id) = rhs
-                        {
+                        let sparse = is_sparse_coiter_pair(ctx.nodes, expr_op, lhs, rhs);
+                        if let (true, Some(rhs_id)) = (sparse, rhs) {
                             emit_looplet_sparse_coiter_mul(
                                 b, ctx, lhs, rhs_id, dst_ptr, node.lo, node.hi,
                             );

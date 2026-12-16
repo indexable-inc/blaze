@@ -19,7 +19,7 @@ use core::fmt;
 
 use blaze_c::front::SearchDir;
 use blaze_c::{
-    CAbi, CDialect, CTarget, Dir, Endian, FileNo, FrontEffect, FrontState, HeaderId, NONE, Place,
+    CDataModel, CDialect, CTarget, Dir, Endian, FileNo, FrontEffect, FrontState, HeaderId, IntKind, NONE, Place,
     PlaceError, RelPath, Request, Root, SearchList, path_digest,
 };
 use blaze_hash::fnv1a_64;
@@ -29,7 +29,7 @@ use blaze_own::{Alloc, AllocFailure, DropWith, LinearGuard, Refused};
 
 use crate::ast::BinaryOp;
 use crate::lex::{
-    Keyword, Lang, Lexer, RawToken, TokenFlags, TokenKind, is_ident_continue, parse_int_literal,
+    IntegerLiteral, Keyword, Lang, Lexer, RawToken, TokenFlags, TokenKind, dialect_integer,
     parse_target_char_literal,
 };
 use crate::source::{SourceError, SourceMap, Span};
@@ -175,9 +175,13 @@ impl Interner {
         let start = offset as u32;
         let len = text.len() as u32;
         // Grow hash table at 70% load factor.
-        let need_grow = self.buckets.is_empty() || (self.spans.len() + 1) * 10 >= self.buckets.len() * 7;
+        let need_grow = (symbols as u64 + 1) * 10 >= self.buckets.len() as u64 * 7;
         if need_grow {
-            let new_cap = if self.buckets.is_empty() { 64 } else { self.buckets.len() * 2 };
+            let capacity = self.buckets.len();
+            let new_cap = capacity.checked_mul(2).filter(|&n| n <= NONE as usize)
+                .ok_or(AllocFailure::CapacityOverflow {
+                    what: "Interner bucket count", len: capacity, additional: capacity,
+                })?.max(64);
             self.rehash(new_cap)?;
         }
         self.bytes.try_extend_from_slice(text)?;
@@ -573,6 +577,11 @@ impl MacroTable {
         name: Sym,
         idx: u32,
     ) -> Result<(), AllocFailure> using alloc: Alloc<'_> {
+        if name.is_none() {
+            return Err(AllocFailure::CapacityOverflow {
+                what: "reserved macro symbol", len: NONE as usize, additional: 1,
+            });
+        }
         let target = name.0 as usize;
         if target >= self.by_sym.len() {
             let grow = target + 1 - self.by_sym.len();
@@ -632,13 +641,18 @@ pub enum PpError {
     Source(SourceError),
     Path(PlaceError),
     DirectoryOffset { offset: usize, cause: core::num::TryFromIntError },
+    UnsupportedAbi,
     OutOfState { state: FrontState },
+    NoRootHeader,
+    UnexpectedFileNumber { expected: FileNo, got: FileNo },
+    UnexpectedFilePlace { file: FileNo },
     IncludeNotFound { span: Span },
     IncludeDepthExceeded { span: Span },
     ExpansionLimitExceeded { span: Span },
     CondDepthExceeded { span: Span },
     ExprDepthExceeded { span: Span },
     UnterminatedConditional { span: Span },
+    UnterminatedToken { span: Span },
     UnexpectedDirective { span: Span },
     MalformedDirective { span: Span },
     DivideByZero { span: Span },
@@ -687,13 +701,22 @@ impl fmt::Display for PpError {
             PpError::DirectoryOffset { offset, cause } => {
                 write!(f, "include directory offset {offset} does not fit u32: {cause}")
             }
+            PpError::UnsupportedAbi => write!(f, "invalid scalar layout or unsupported C integer data model"),
             PpError::OutOfState { state } => write!(f, "preprocessor stepped out of state ({state:?})"),
+            PpError::NoRootHeader => write!(f, "request contains no root header"),
+            PpError::UnexpectedFileNumber { expected, got } => {
+                write!(f, "expected file {}, received {}", expected.0, got.0)
+            }
+            PpError::UnexpectedFilePlace { file } => {
+                write!(f, "file {} does not match the pending search", file.0)
+            }
             PpError::IncludeNotFound { span } => write!(f, "included file not found at {:?}", span),
             PpError::IncludeDepthExceeded { span } => write!(f, "include depth limit exceeded at {:?}", span),
             PpError::ExpansionLimitExceeded { span } => write!(f, "macro expansion limit exceeded at {:?}", span),
             PpError::CondDepthExceeded { span } => write!(f, "conditional nesting limit exceeded at {:?}", span),
             PpError::ExprDepthExceeded { span } => write!(f, "#if expression depth exceeded at {:?}", span),
             PpError::UnterminatedConditional { span } => write!(f, "unterminated #if/#ifdef at {:?}", span),
+            PpError::UnterminatedToken { span } => write!(f, "unterminated comment or literal at {:?}", span),
             PpError::UnexpectedDirective { span } => write!(f, "unexpected #else/#elif/#endif at {:?}", span),
             PpError::MalformedDirective { span } => write!(f, "malformed preprocessor directive at {:?}", span),
             PpError::DivideByZero { span } => write!(f, "division by zero in #if at {:?}", span),
@@ -762,25 +785,17 @@ impl<'m> PendingRead<'m> {
 
     /// Returns the `k`-th search directory in order.
     pub fn dir(&self, k: usize) -> Option<Dir<'m>> {
-        let d = self.dirs.get(k)?;
-        let path = if d.start == d.end {
-            None
-        } else {
-            let slice = self.dirs_text.get(d.start as usize..d.end as usize)?;
-            Some(RelPath::new(slice).expect("validated when pushed"))
-        };
-        Some(Dir { root: d.root, path })
+        self.dirs.get(k)?.dir(self.dirs_text)
     }
 
     /// Populates `out` and yields a [`blaze_c::FrontEffect::Read`] borrowing `self` and `out`.
     pub fn to_front_effect<'b>(
-        &'m self,
+        &self,
         out: &'m mut SearchList<'b>,
     ) -> Result<FrontEffect<'m>, PlaceError> {
+        out.clear();
         for k in 0..self.len() {
-            if let Some(dir) = self.dir(k) {
-                out.push(dir)?;
-            }
+            out.push(self.dir(k).expect("in range and validated by push_dir"))?;
         }
         Ok(FrontEffect::Read { name: self.name, search: out.as_search() })
     }
@@ -794,10 +809,11 @@ enum PendingKind {
     HasInclude { key: ContentId, resume_offset: u32 },
 }
 
-/// Pending read buffer stored inside [`Preprocessor`] with zero stored allocators (`64 B`).
+/// Pending read buffer stored inside [`Preprocessor`] with zero stored allocators.
 #[blaze::linear]
 struct PendingInclude {
-    active: bool,
+    /// Counts successful replies across searches, including probes and skipped files.
+    next_file: FileNo,
     kind: PendingKind,
     name: CompactString,
     dirs_text: CompactString,
@@ -807,7 +823,7 @@ struct PendingInclude {
 impl PendingInclude {
     const fn new() -> PendingInclude {
         PendingInclude {
-            active: false,
+            next_file: FileNo(0),
             kind: PendingKind::RootHeader { index: 0 },
             name: CompactString::new(),
             dirs_text: CompactString::new(),
@@ -816,7 +832,6 @@ impl PendingInclude {
     }
 
     fn clear(&mut self) {
-        self.active = false;
         self.name.clear();
         self.dirs_text.clear();
         self.dirs.clear();
@@ -835,39 +850,20 @@ impl PendingInclude {
         Ok(())
     }
 
-    fn as_pending_read(&self) -> Option<PendingRead<'_>> {
-        if !self.active {
-            return None;
-        }
-        let name = RelPath::new(self.name.as_str()).ok()?;
-        Some(PendingRead {
+    fn as_pending_read(&self) -> PendingRead<'_> {
+        let name = RelPath::new(self.name.as_str()).expect("validated before entering Reading");
+        PendingRead {
             name,
             dirs_text: self.dirs_text.as_str(),
             dirs: self.dirs.as_slice(),
             is_has_include: matches!(self.kind, PendingKind::HasInclude { .. }),
-        })
+        }
     }
 
     /// Finds which search directory slot produced `place`.
     fn match_dir_slot(&self, place: Place<'_>) -> Option<usize> {
-        let req_name = self.name.as_str();
-        for (idx, d) in self.dirs.as_slice().iter().enumerate() {
-            if d.root != place.root {
-                continue;
-            }
-            if d.start == d.end {
-                if place.path.as_str() == req_name {
-                    return Some(idx);
-                }
-            } else if let Some(prefix) = self.dirs_text.as_str().get(d.start as usize..d.end as usize)
-            {
-                let rest = place.path.as_str().strip_prefix(prefix);
-                if rest.and_then(|after| after.strip_prefix('/')) == Some(req_name) {
-                    return Some(idx);
-                }
-            }
-        }
-        None
+        let read = self.as_pending_read();
+        (0..read.len()).find(|&i| read.dir(i).is_some_and(|dir| dir.contains(read.name(), place)))
     }
 
     #[blaze::consumes]
@@ -1033,6 +1029,8 @@ pub struct Preprocessor {
     lang: Lang,
     pub(crate) char_signed: bool,
     pub(crate) long_is_64: bool,
+    pub(crate) wchar_kind: IntKind,
+    pub(crate) has_int128: bool,
     counter: u32,
     next_root_header: u32,
     current_pack: Option<u32>,
@@ -1084,7 +1082,9 @@ impl Preprocessor {
             dialect: CDialect::Gnu11,
             lang: Lang::C,
             char_signed: true,
-            long_is_64: true,
+            long_is_64: false,
+            wchar_kind: IntKind::Int,
+            has_int128: false,
             counter: 0,
             next_root_header: 0,
             current_pack: None,
@@ -1153,6 +1153,14 @@ impl Preprocessor {
         Keyword::from_bytes(self.interner.get_bytes(token.sym), self.dialect, self.lang)
     }
 
+    pub(crate) fn integer_literal(&self, token: PpToken) -> Option<IntegerLiteral> {
+        dialect_integer(self.interner.get_bytes(token.sym), self.dialect, self.lang)
+    }
+
+    pub(crate) fn char_literal(&self, token: PpToken) -> Option<i64> {
+        parse_target_char_literal(self.interner.get_bytes(token.sym), self.char_signed, self.wchar_kind)
+    }
+
     /// Recorded `#warning` diagnostics.
     #[inline]
     pub fn warnings(&self) -> &[PpWarning] {
@@ -1193,7 +1201,7 @@ impl Preprocessor {
         if self.state != FrontState::Reading {
             return None;
         }
-        self.pending.as_pending_read()
+        Some(self.pending.as_pending_read())
     }
 
     /// Populates `search_buf` and returns [`blaze_c::FrontEffect::Read`] when [`FrontState::Reading`].
@@ -1201,15 +1209,7 @@ impl Preprocessor {
         &'a self,
         search_buf: &'a mut SearchList<'b>,
     ) -> Option<Result<FrontEffect<'a>, PlaceError>> {
-        let pending = self.pending_read()?;
-        for k in 0..pending.len() {
-            if let Some(dir) = pending.dir(k) {
-                if let Err(e) = search_buf.push(dir) {
-                    return Some(Err(e));
-                }
-            }
-        }
-        Some(Ok(FrontEffect::Read { name: pending.name(), search: search_buf.as_search() }))
+        Some(self.pending_read()?.to_front_effect(search_buf))
     }
 
     /// Convenience entrypoint for preprocessing a single in-memory source buffer with zero includes
@@ -1229,13 +1229,17 @@ impl Preprocessor {
         // be retried, and a directive error must never be resumable via Tick.
         self.state = FrontState::Failed;
         self.init_common(target, dialect, lang)?;
-        self.root_headers.push(filename.as_str())?;
-        self.next_root_header = 1;
         let header = self.sources.add_file(Root::Package, filename, source)?;
         let digest = path_digest(Root::Package, filename);
         self.push_frame(header, digest, Root::Package, filename.parent(), None)?;
         self.state = FrontState::Working;
-        self.step(PpInput::Tick).map(|_| ())
+        // This driver has no external files. Complete probes with false and
+        // report regular includes at the directive instead of returning partial tokens.
+        self.step(PpInput::Tick)?;
+        while self.state == FrontState::Reading {
+            self.step(PpInput::Missing)?;
+        }
+        Ok(())
     }
 
     /// Steps the sans-IO state machine with `input`.
@@ -1257,6 +1261,9 @@ impl Preprocessor {
     ) -> Result<FrontState, PpError> using alloc: Alloc<'_> {
         match (self.state, input) {
             (FrontState::Begin, PpInput::Begin { request, target, dialect, lang }) => {
+                if request.headers.is_empty() {
+                    return Err(PpError::NoRootHeader);
+                }
                 self.init_common(target, dialect, lang)?;
                 // Store root headers and include search dirs in exact request order.
                 for h in request.headers.iter() {
@@ -1272,9 +1279,15 @@ impl Preprocessor {
                 self.run_until_wait()?;
                 Ok(self.state)
             }
-            (FrontState::Reading, PpInput::File { file: _, place, text }) => {
+            (FrontState::Reading, PpInput::File { file, place, text }) => {
                 let kind = self.pending.kind;
-                let matched_slot = self.pending.match_dir_slot(place);
+                let expected = self.pending.next_file;
+                if file != expected {
+                    return Err(PpError::UnexpectedFileNumber { expected, got: file });
+                }
+                let matched_slot = self.pending.match_dir_slot(place)
+                    .ok_or(PpError::UnexpectedFilePlace { file })?;
+                self.pending.next_file = FileNo(file.0.checked_add(1).ok_or(SourceError::TooManyFiles)?);
                 self.pending.clear();
                 match kind {
                     PendingKind::RootHeader { .. } => {
@@ -1362,7 +1375,10 @@ impl Preprocessor {
         lang: Lang,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
         self.char_signed = target.abi.char_signed;
-        self.long_is_64 = target.abi.long.size == 8;
+        let model = target.abi.data_model().ok_or(PpError::UnsupportedAbi)?;
+        self.long_is_64 = model == CDataModel::Lp64;
+        self.wchar_kind = target.wchar_kind();
+        self.has_int128 = target.abi.int128.is_some();
         self.dialect = dialect;
         self.lang = lang;
         self.sym_va_args = self.interner.intern(b"__VA_ARGS__")?;
@@ -1380,12 +1396,13 @@ impl Preprocessor {
         self.sym_pop = self.interner.intern(b"pop")?;
         self.sym_true = self.interner.intern(b"true")?;
 
-        self.install_predefined_macros(target, dialect, lang)
+        self.install_predefined_macros(target, model, dialect, lang)
     }
 
     fn install_predefined_macros(
         &mut self,
         target: CTarget<'_>,
+        model: CDataModel,
         dialect: CDialect,
         lang: Lang,
     ) -> Result<(), PpError> using alloc: Alloc<'_> {
@@ -1412,7 +1429,12 @@ impl Preprocessor {
             CDialect::C17 | CDialect::Gnu17 => "201710L",
             CDialect::C23 | CDialect::Gnu23 => "202311L",
         };
-        self.define_simple_text("__STDC_VERSION__", stdc_ver)?;
+        if lang == Lang::C {
+            self.define_simple_text("__STDC_VERSION__", stdc_ver)?;
+        }
+        if matches!(dialect, CDialect::C11 | CDialect::C17 | CDialect::C23) {
+            self.define_simple_text("__STRICT_ANSI__", "1")?;
+        }
         self.define_simple_text("__GNUC__", "4")?;
         self.define_simple_text("__GNUC_MINOR__", "2")?;
         self.define_simple_text("__GNUC_PATCHLEVEL__", "1")?;
@@ -1423,7 +1445,7 @@ impl Preprocessor {
         }
 
         // Target ABI macros strictly from `target.abi`.
-        let abi: CAbi = target.abi;
+        let abi = target.abi;
         self.define_simple_text("__CHAR_BIT__", "8")?;
         self.define_simple_text("__ORDER_LITTLE_ENDIAN__", "1234")?;
         self.define_simple_text("__ORDER_BIG_ENDIAN__", "4321")?;
@@ -1441,7 +1463,28 @@ impl Preprocessor {
             self.define_simple_text("__CHAR_UNSIGNED__", "1")?;
         }
 
-        self.define_u64("__SIZEOF_POINTER__", abi.pointer.size as u64)?;
+        self.define_u64("__SIZEOF_POINTER__", u64::from(abi.pointer.size))?;
+        self.define_u64("__SIZEOF_BOOL__", u64::from(abi.bool_.size))?;
+        self.define_u64("__POINTER_WIDTH__", u64::from(abi.pointer.size) * 8)?;
+        self.define_u64("__INT_WIDTH__", u64::from(abi.int.size) * 8)?;
+        self.define_u64("__LONG_WIDTH__", u64::from(abi.long.size) * 8)?;
+        self.define_u64("__LONG_LONG_WIDTH__", u64::from(abi.long_long.size) * 8)?;
+        let wchar = abi.integer(self.wchar_kind).ok_or(PpError::UnsupportedAbi)?;
+        self.define_u64("__SIZEOF_WCHAR_T__", u64::from(wchar.size))?;
+        self.define_u64("__WCHAR_WIDTH__", u64::from(wchar.size) * 8)?;
+        let (wtype, wmax) = match self.wchar_kind {
+            IntKind::UShort => ("unsigned short", "65535"),
+            IntKind::UInt => ("unsigned int", "4294967295U"),
+            IntKind::Int => ("int", "2147483647"),
+            IntKind::Char | IntKind::SChar | IntKind::UChar | IntKind::Short | IntKind::Long
+            | IntKind::ULong | IntKind::LongLong | IntKind::ULongLong | IntKind::Int128
+            | IntKind::UInt128 => return Err(PpError::UnsupportedAbi),
+        };
+        self.define_simple_text("__WCHAR_TYPE__", wtype)?;
+        self.define_simple_text("__WCHAR_MAX__", wmax)?;
+        if !self.wchar_kind.is_signed(abi.char_signed) {
+            self.define_simple_text("__WCHAR_UNSIGNED__", "1")?;
+        }
         self.define_u64("__SIZEOF_SHORT__", abi.short.size as u64)?;
         self.define_u64("__SIZEOF_INT__", abi.int.size as u64)?;
         self.define_u64("__SIZEOF_LONG__", abi.long.size as u64)?;
@@ -1451,13 +1494,20 @@ impl Preprocessor {
         self.define_u64("__SIZEOF_LONG_DOUBLE__", abi.long_double.size as u64)?;
         self.define_u64("__SIZEOF_SIZE_T__", abi.pointer.size as u64)?;
         self.define_u64("__SIZEOF_PTRDIFF_T__", abi.pointer.size as u64)?;
-        self.define_u64("__BIGGEST_ALIGNMENT__", abi.max_align as u64)?;
+        self.define_u64("__BIGGEST_ALIGNMENT__", u64::from(abi.biggest_alignment()))?;
         if let Some(i128_s) = abi.int128 {
             self.define_u64("__SIZEOF_INT128__", i128_s.size as u64)?;
         }
-        if abi.pointer.size == 8 && abi.long.size == 8 && abi.int.size == 4 {
-            self.define_simple_text("__LP64__", "1")?;
-            self.define_simple_text("_LP64", "1")?;
+        match model {
+            CDataModel::Lp64 => {
+                self.define_simple_text("__LP64__", "1")?;
+                self.define_simple_text("_LP64", "1")?;
+            }
+            CDataModel::Ilp32 => {
+                self.define_simple_text("__ILP32__", "1")?;
+                self.define_simple_text("_ILP32", "1")?;
+            }
+            CDataModel::Llp64 => self.define_simple_text("__LLP64__", "1")?,
         }
 
         // Exact integer type macros derived from ABI widths.
@@ -1467,40 +1517,31 @@ impl Preprocessor {
         self.define_simple_text("__UINT16_TYPE__", "unsigned short")?;
         self.define_simple_text("__INT32_TYPE__", "int")?;
         self.define_simple_text("__UINT32_TYPE__", "unsigned int")?;
-        if abi.long.size == 8 {
-            self.define_simple_text("__INT64_TYPE__", "long")?;
-            self.define_simple_text("__UINT64_TYPE__", "unsigned long")?;
-            self.define_simple_text("__INTMAX_TYPE__", "long")?;
-            self.define_simple_text("__UINTMAX_TYPE__", "unsigned long")?;
-            self.define_simple_text("__LONG_MAX__", "9223372036854775807L")?;
+        // Darwin's int64_t is long long even when long is 64 bits.
+        let apple = target.is_apple();
+        let (i64_type, u64_type) = if self.long_is_64 && !apple {
+            ("long", "unsigned long")
         } else {
-            self.define_simple_text("__INT64_TYPE__", "long long")?;
-            self.define_simple_text("__UINT64_TYPE__", "unsigned long long")?;
-            self.define_simple_text("__INTMAX_TYPE__", "long long")?;
-            self.define_simple_text("__UINTMAX_TYPE__", "unsigned long long")?;
-            self.define_simple_text("__LONG_MAX__", "2147483647L")?;
-        }
+            ("long long", "unsigned long long")
+        };
+        self.define_simple_text("__INT64_TYPE__", i64_type)?;
+        self.define_simple_text("__UINT64_TYPE__", u64_type)?;
+        // Darwin LP64 uses long for intmax_t even though int64_t is long long.
+        self.define_simple_text("__INTMAX_TYPE__", if self.long_is_64 { "long" } else { i64_type })?;
+        self.define_simple_text("__UINTMAX_TYPE__", if self.long_is_64 { "unsigned long" } else { u64_type })?;
+        self.define_simple_text("__LONG_MAX__", if self.long_is_64 { "9223372036854775807L" } else { "2147483647L" })?;
         self.define_simple_text("__SCHAR_MAX__", "127")?;
         self.define_simple_text("__SHRT_MAX__", "32767")?;
         self.define_simple_text("__INT_MAX__", "2147483647")?;
         self.define_simple_text("__LONG_LONG_MAX__", "9223372036854775807LL")?;
 
-        if abi.pointer.size == 8 {
-            let (stype, ptype) = if abi.long.size == 8 {
-                ("unsigned long", "long")
-            } else {
-                ("unsigned long long", "long long")
-            };
-            self.define_simple_text("__SIZE_TYPE__", stype)?;
-            self.define_simple_text("__PTRDIFF_TYPE__", ptype)?;
-            self.define_simple_text("__INTPTR_TYPE__", ptype)?;
-            self.define_simple_text("__UINTPTR_TYPE__", stype)?;
-        } else {
-            self.define_simple_text("__SIZE_TYPE__", "unsigned int")?;
-            self.define_simple_text("__PTRDIFF_TYPE__", "int")?;
-            self.define_simple_text("__INTPTR_TYPE__", "int")?;
-            self.define_simple_text("__UINTPTR_TYPE__", "unsigned int")?;
-        }
+        let (ptype, stype) = model.pointer_types();
+        self.define_simple_text("__SIZE_TYPE__", stype)?;
+        self.define_simple_text("__PTRDIFF_TYPE__", ptype)?;
+        self.define_simple_text("__INTPTR_TYPE__", ptype)?;
+        self.define_simple_text("__UINTPTR_TYPE__", stype)?;
+        self.define_u64("__SIZE_WIDTH__", u64::from(abi.pointer.size) * 8)?;
+        self.define_u64("__PTRDIFF_WIDTH__", u64::from(abi.pointer.size) * 8)?;
 
         // Architecture and OS macros strictly from `target.triple`.
         let triple = target.triple;
@@ -1525,14 +1566,21 @@ impl Preprocessor {
             self.define_simple_text("__wasm32__", "1")?;
         }
 
-        if triple.contains("apple") || triple.contains("darwin") {
+        if target.is_windows() {
+            self.define_simple_text("_WIN32", "1")?;
+            if abi.pointer.size == 8 {
+                self.define_simple_text("_WIN64", "1")?;
+            }
+        } else if apple {
             self.define_simple_text("__APPLE__", "1")?;
             self.define_simple_text("__MACH__", "1")?;
-            self.define_simple_text("__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__", "140000")?;
+            // The request carries no deployment version. Do not invent one.
         } else if triple.contains("linux") {
             self.define_simple_text("__linux__", "1")?;
             self.define_simple_text("__linux", "1")?;
-            self.define_simple_text("linux", "1")?;
+            if matches!(dialect, CDialect::Gnu11 | CDialect::Gnu17 | CDialect::Gnu23) {
+                self.define_simple_text("linux", "1")?;
+            }
             self.define_simple_text("__unix__", "1")?;
             self.define_simple_text("__unix", "1")?;
             self.define_simple_text("__ELF__", "1")?;
@@ -1549,6 +1597,9 @@ impl Preprocessor {
             move |s: CompactString| s.drop_with(alloc),
         );
         for def in request.defines.iter() {
+            if !is_valid_c_ident(def.name.as_bytes()) || def.name == "defined" {
+                return Err(PpError::MalformedDirective { span: Span::SYNTHETIC });
+            }
             buf.clear();
             match def.value {
                 None => buf.try_push_str("1")?,
@@ -1587,8 +1638,14 @@ impl Preprocessor {
         let mut lex = Lexer::new(body_text.as_bytes(), self.dialect, self.lang);
         loop {
             let rt = lex.next_token();
-            if rt.kind == TokenKind::Eof || rt.kind == TokenKind::Newline {
+            if rt.flags.contains(TokenFlags::INCOMPLETE) {
+                return Err(PpError::UnterminatedToken { span: Span::SYNTHETIC });
+            }
+            if rt.kind == TokenKind::Eof {
                 break;
+            }
+            if rt.kind == TokenKind::Newline {
+                return Err(PpError::MalformedDirective { span: Span::SYNTHETIC });
             }
             let sym = self.intern_raw_token(body_text.as_bytes(), rt)?;
             let flags = rt.flags.without(TokenFlags::START_OF_LINE);
@@ -1684,8 +1741,16 @@ impl Preprocessor {
         self.pending.name.try_push_str(name)?;
         self.pending.push_dir(Dir { root: Root::Package, path: None })?;
         self.pending.kind = PendingKind::RootHeader { index };
-        self.pending.active = true;
         Ok(())
+    }
+
+    /// Feature-test operators have special operand expansion rules but are
+    /// visible to both defined(...) and the conditional directives.
+    fn is_defined(&self, sym: Sym) -> bool {
+        self.macros.is_defined(sym) || [
+            self.sym_has_include, self.sym_has_include_next, self.sym_has_builtin,
+            self.sym_has_attribute, self.sym_has_feature, self.sym_has_extension,
+        ].contains(&sym)
     }
 
     fn is_active_branch(&self) -> bool {
@@ -1744,6 +1809,11 @@ impl Preprocessor {
 
             // If inside an inactive `#if` branch, discard non-directive tokens fast.
             if !self.is_active_branch() {
+                if rt.flags.contains(TokenFlags::INCOMPLETE) {
+                    return Err(PpError::UnterminatedToken {
+                        span: self.sources.map_span(header, rt.start, rt.end()),
+                    });
+                }
                 continue;
             }
 
@@ -1944,7 +2014,7 @@ impl Preprocessor {
                     if tok.kind != TokenKind::Ident {
                         return Err(PpError::MalformedDirective { span: tok.span });
                     }
-                    self.macros.is_defined(tok.sym) == (dir_kind == DirKind::Ifdef)
+                    self.is_defined(tok.sym) == (dir_kind == DirKind::Ifdef)
                 };
                 self.cond_stack.try_push(
                     CondFrame {
@@ -1986,7 +2056,7 @@ impl Preprocessor {
                     if tok.kind != TokenKind::Ident {
                         return Err(PpError::MalformedDirective { span: tok.span });
                     }
-                    self.macros.is_defined(tok.sym) == (dir_kind == DirKind::Elifdef)
+                    self.is_defined(tok.sym) == (dir_kind == DirKind::Elifdef)
                 };
                 if let Some(c) = self.cond_stack.last_mut() {
                     c.active = should_eval && cond_true;
@@ -2069,7 +2139,7 @@ impl Preprocessor {
                 let [name_tok] = rest.as_slice() else {
                     return Err(PpError::MalformedDirective { span: hash_span });
                 };
-                if name_tok.kind != TokenKind::Ident {
+                if name_tok.kind != TokenKind::Ident || name_tok.sym == self.sym_defined {
                     return Err(PpError::MalformedDirective { span: name_tok.span });
                 }
                 self.macros.undef(name_tok.sym);
@@ -2197,7 +2267,7 @@ impl Preprocessor {
         let Some(&name_tok) = line.first() else {
             return Err(PpError::MalformedDirective { span: hash_span });
         };
-        if name_tok.kind != TokenKind::Ident {
+        if name_tok.kind != TokenKind::Ident || name_tok.sym == self.sym_defined {
             return Err(PpError::MalformedDirective { span: name_tok.span });
         }
 
@@ -2463,7 +2533,6 @@ impl Preprocessor {
             self.pending.push_dir(Dir { root: Root::Shelf, path: None })?;
         }
 
-        self.pending.active = true;
         Ok(())
     }
 
@@ -2471,9 +2540,8 @@ impl Preprocessor {
         &self,
         angled: bool,
         is_next: bool,
-        matched_slot: Option<usize>,
+        slot: usize,
     ) -> Option<u32> {
-        let slot = matched_slot?;
         if is_next {
             let cur_slot = self.frames.last().and_then(|f| f.search_slot);
             let start_inc = match cur_slot {
@@ -2667,59 +2735,45 @@ impl Preprocessor {
 
         let first = args[0].tok;
         if first.kind == TokenKind::Number {
+            if args.len() != 1 {
+                return Err(PpError::MalformedDirective { span: args[1].tok.span });
+            }
             let n = self.parse_pack_num(first)?;
             self.set_pack(n)?;
             return Ok(());
         }
 
-        if first.kind == TokenKind::Ident && first.sym == self.sym_push {
+        if first.kind != TokenKind::Ident || (first.sym != self.sym_push && first.sym != self.sym_pop) {
+            return Err(PpError::MalformedDirective { span: first.span });
+        }
+        // Both stack operations take [, id] [, alignment]. Validate the whole
+        // argument list before changing the stack or emitting a pack event.
+        let mut id = Sym::NONE;
+        let mut override_pack = None;
+        let mut rest = args[1..].iter();
+        while let Some(separator) = rest.next() {
+            if separator.tok.kind != TokenKind::Comma {
+                return Err(PpError::MalformedDirective { span: separator.tok.span });
+            }
+            let t = rest.next().ok_or(PpError::MalformedDirective { span: separator.tok.span })?.tok;
+            if t.kind == TokenKind::Ident && id.is_none() && override_pack.is_none() {
+                id = t.sym;
+            } else if t.kind == TokenKind::Number && override_pack.is_none() {
+                override_pack = Some(self.parse_pack_num(t)?);
+            } else {
+                return Err(PpError::MalformedDirective { span: t.span });
+            }
+        }
+
+        if first.sym == self.sym_push {
             if self.pack_stack.len() >= MAX_PACK_STACK {
                 return Err(PpError::PackStackOverflow { span });
             }
-            let mut id = Sym::NONE;
-            let mut new_pack: Option<Option<u32>> = None;
-            let mut i = 1usize;
-            while i < args.len() {
-                if args[i].tok.kind == TokenKind::Comma {
-                    i += 1;
-                    continue;
-                }
-                let t = args[i].tok;
-                if t.kind == TokenKind::Ident && id.is_none() && new_pack.is_none() {
-                    id = t.sym;
-                } else if t.kind == TokenKind::Number {
-                    new_pack = Some(self.parse_pack_num(t)?);
-                } else {
-                    return Err(PpError::MalformedDirective { span: t.span });
-                }
-                i += 1;
-            }
             self.pack_stack.try_push(PackEntry { id, pack: self.current_pack })?;
-            if let Some(p) = new_pack {
+            if let Some(p) = override_pack {
                 self.set_pack(p)?;
             }
-            return Ok(());
-        }
-
-        if first.kind == TokenKind::Ident && first.sym == self.sym_pop {
-            let mut id = Sym::NONE;
-            let mut override_pack: Option<Option<u32>> = None;
-            let mut i = 1usize;
-            while i < args.len() {
-                if args[i].tok.kind == TokenKind::Comma {
-                    i += 1;
-                    continue;
-                }
-                let t = args[i].tok;
-                if t.kind == TokenKind::Ident && id.is_none() && override_pack.is_none() {
-                    id = t.sym;
-                } else if t.kind == TokenKind::Number {
-                    override_pack = Some(self.parse_pack_num(t)?);
-                } else {
-                    return Err(PpError::MalformedDirective { span: t.span });
-                }
-                i += 1;
-            }
+        } else {
             let mut restored = self.current_pack;
             if !id.is_none() {
                 // Pop until matching `id` (if found).
@@ -2734,16 +2788,15 @@ impl Preprocessor {
             }
             let final_pack = override_pack.unwrap_or(restored);
             self.set_pack(final_pack)?;
-            return Ok(());
         }
-
-        Err(PpError::MalformedDirective { span: first.span })
+        Ok(())
     }
 
     fn parse_pack_num(&self, tok: PpToken) -> Result<Option<u32>, PpError> {
-        let Some((v, _)) = parse_int_literal(self.interner.get_bytes(tok.sym)) else {
+        let Some(literal) = self.integer_literal(tok) else {
             return Err(PpError::MalformedDirective { span: tok.span });
         };
+        let v = literal.bits;
         if v == 0 {
             return Ok(None);
         }
@@ -3700,7 +3753,7 @@ impl Preprocessor {
                     return Err(PpError::InvalidExpr { span: t.span });
                 };
                 let val_sym = self.interner.intern(
-                    if self.macros.is_defined(name_sym) { b"1" } else { b"0" },
+                    if self.is_defined(name_sym) { b"1" } else { b"0" },
                 )?;
                 pre.try_push(
                     ExpToken {
@@ -3740,7 +3793,11 @@ impl Preprocessor {
                 for &at in inner {
                     arg_exp.try_push(ExpToken { tok: at, hide: HideSetId::EMPTY })?;
                 }
-                self.expand_token_list(header, &mut arg_exp)?;
+                // A literal <header> is a header name, even if an identifier
+                // inside it also names a macro. Only computed names expand.
+                if inner.first().map(|tok| tok.kind) != Some(TokenKind::Lt) {
+                    self.expand_token_list(header, &mut arg_exp)?;
+                }
                 let mut name_buf = LinearGuard::new(
                     CompactString::new(),
                     move |s: CompactString| s.drop_with(alloc),
@@ -3845,7 +3902,7 @@ impl Preprocessor {
                     return Err(PpError::InvalidExpr { span: t.span });
                 };
                 let val_sym = self.interner.intern(
-                    if self.macros.is_defined(name_sym) { b"1" } else { b"0" },
+                    if self.is_defined(name_sym) { b"1" } else { b"0" },
                 )?;
                 final_toks.try_push(PpToken::new(TokenKind::Number, t.span, val_sym, TokenFlags::NONE))?;
                 k = next_k;
@@ -3879,6 +3936,9 @@ impl Preprocessor {
         rt: RawToken,
     ) -> Result<PpToken, PpError> using alloc: Alloc<'_> {
         let span = self.sources.map_span(header, rt.start, rt.end());
+        if rt.flags.contains(TokenFlags::INCOMPLETE) {
+            return Err(PpError::UnterminatedToken { span });
+        }
         let sym = if rt.kind.punct_str().is_some() {
             Sym::NONE
         } else {
@@ -4122,19 +4182,20 @@ impl<'a> ExprEval<'a> {
                 Ok(val)
             }
             TokenKind::Number => {
-                let bytes = self.pp.interner.get_bytes(t.sym);
-                let Some((bits, unsigned)) = parse_int_literal(bytes) else {
+                let Some(literal) = self.pp.integer_literal(t) else {
                     return Err(PpError::InvalidExpr { span: t.span });
                 };
-                Ok(PpValue { bits, unsigned })
+                Ok(PpValue { bits: literal.bits, unsigned: literal.unsigned })
             }
             TokenKind::CharLit | TokenKind::U8CharLit | TokenKind::U16CharLit
             | TokenKind::U32CharLit | TokenKind::WideCharLit => {
-                let bytes = self.pp.interner.get_bytes(t.sym);
-                let Some(v) = parse_target_char_literal(bytes, self.pp.char_signed) else {
+                let Some(v) = self.pp.char_literal(t) else {
                     return Err(PpError::InvalidExpr { span: t.span });
                 };
-                Ok(PpValue::signed(v))
+                // char32_t and unsigned 32-bit wchar_t do not promote to int.
+                let unsigned = t.kind == TokenKind::U32CharLit
+                    || (t.kind == TokenKind::WideCharLit && self.pp.wchar_kind == IntKind::UInt);
+                Ok(PpValue { bits: v as u64, unsigned })
             }
             TokenKind::Ident => {
                 // C23 / C++ `true` = 1, `false` = 0; any remaining unknown identifier = 0.
@@ -4288,14 +4349,15 @@ fn normalize_include_name(
     raw: &str,
     out: &mut CompactString,
 ) -> Result<(), PpError> using alloc: Alloc<'_> {
-    if raw.is_empty() {
-        return Err(PpError::Path(PlaceError::Empty));
-    }
-    if raw.starts_with('/') {
-        return Err(PpError::Path(PlaceError::Absolute));
-    }
-    if let Some(at) = raw.bytes().position(|b| b == b'\\' || b == 0) {
-        return Err(PpError::Path(PlaceError::Byte { at: at as u32 }));
+    // Validate the original prefix before cancelling components. Otherwise
+    // "C:/../local.h" could silently turn into a package-relative request.
+    match RelPath::new(raw) {
+        Ok(path) => {
+            out.try_push_str(path.as_str())?;
+            return Ok(());
+        }
+        Err(PlaceError::Parent { .. } | PlaceError::NotCanonical { .. }) => {}
+        Err(e) => return Err(PpError::Path(e)),
     }
 
     let mut segs = LinearGuard::new(
@@ -4315,6 +4377,9 @@ fn normalize_include_name(
                 }
             }
             _ => {
+                if segs.is_empty() {
+                    RelPath::new(part)?;
+                }
                 segs.try_push((start, len))?;
             }
         }
@@ -4450,12 +4515,8 @@ fn has_feature_or_extension(name: &[u8]) -> bool {
     )
 }
 
-/// Helper used by tests/callers to check whether `bytes` is a valid C identifier.
+/// Names accepted by the declaration model. The lexer also accepts extended spellings.
 #[inline]
 pub fn is_valid_c_ident(bytes: &[u8]) -> bool {
-    let Some(&first) = bytes.first() else {
-        return false;
-    };
-    (first.is_ascii_alphabetic() || first == b'_' || first == b'$' || first >= 0x80)
-        && bytes[1..].iter().all(|&b| is_ident_continue(b))
+    core::str::from_utf8(bytes).is_ok_and(blaze_c::model::is_c_identifier)
 }

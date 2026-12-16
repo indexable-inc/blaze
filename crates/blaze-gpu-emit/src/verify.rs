@@ -1356,9 +1356,10 @@ fn verify_node(
             }
             verify_region_ports(module, region, node, body_region, inits, outputs)?;
             let cond_u = module.val_uniformity(cond_results[0]).unwrap_or(Uniformity::Divergent);
-            let body_u = ctrl_unif.join(cond_u);
-            push_child(children, child_count, cond_region, ctrl_unif, false)?;
-            push_child(children, child_count, body_region, body_u, false)?;
+            // After the first iteration only lanes that continued re-enter the condition.
+            let loop_u = ctrl_unif.join(cond_u);
+            push_child(children, child_count, cond_region, loop_u, false)?;
+            push_child(children, child_count, body_region, loop_u, false)?;
         }
 
         NodeKind::Source { buf, len, elem, state } => {
@@ -2590,7 +2591,7 @@ pub struct GpuSafetyPolicy {
     pub loop_fuel: u32,
     /// Maximum permitted workgroup-shared memory footprint in bytes.
     pub max_shared_bytes: u32,
-    /// When `true`, enforces portable GPU `Pod` scalar types (rejecting `ScalarTy::F64`).
+    /// Rejects f64 and non-Pod buffer elements while allowing boolean SSA predicates.
     pub require_pod: bool,
 }
 
@@ -2788,9 +2789,9 @@ pub fn verify_safe_gpu_air(
                         .first()
                         .and_then(|&v| module.val_uniformity(v))
                         .unwrap_or(Uniformity::Divergent);
-                    let body_u = ctrl_u.join(cond_u);
-                    push_safe_frame(&mut stack, body_region, body_u, module, policy)?;
-                    push_safe_frame(&mut stack, cond_region, ctrl_u, module, policy)?;
+                    let loop_u = ctrl_u.join(cond_u);
+                    push_safe_frame(&mut stack, body_region, loop_u, module, policy)?;
+                    push_safe_frame(&mut stack, cond_region, loop_u, module, policy)?;
                 }
 
                 NodeKind::Tile { input, tile_m, tile_n, body_region, cute_tile, .. } => {
@@ -3032,6 +3033,11 @@ fn check_val_pod(
     let mut stack = [RangeU32::EMPTY; MAX_REGION_DEPTH];
     let mut depth = 0;
     loop {
+        if let AirGpuTy::Ptr { elem, .. } | AirGpuTy::Tensor { elem, .. } = ty {
+            if !elem.is_pod_gpu() {
+                return Err(GpuAirVerifyError::NonPodGpuType { region, val, ty: elem });
+            }
+        }
         if type_elem(ty) == Some(ScalarTy::F64)
             || matches!(
                 ty,

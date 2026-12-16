@@ -92,6 +92,44 @@ fn archs_are_the_tables_in_order() {
 }
 
 #[test]
+fn multiversion_rejects_mismatched_dispatch_tables_before_resolving_levels() {
+    use crate::multiversion::{Plan, Refusal};
+
+    let empty = TargetFeatureSet::EMPTY;
+    for (triple, arch, level) in [
+        ("wasm32-unknown-unknown", TargetArch::X86, "mvp"),
+        ("x86_64-unknown-linux-gnu", TargetArch::Wasm, "relaxed-simd"),
+        ("nvptx64-nvidia-cuda", TargetArch::X86, "avx2"),
+        ("naga-unknown-unknown", TargetArch::Nvptx, "sm_90"),
+        ("i686-unknown-linux-gnu", TargetArch::Wasm, "relaxed-simd"),
+        ("thumbv7em-none-eabihf", TargetArch::X86, "avx2"),
+        ("riscv64gc-unknown-linux-gnu", TargetArch::X86, "avx2"),
+        ("powerpc64le-unknown-linux-gnu", TargetArch::X86, "avx2"),
+        ("wasm32", TargetArch::X86, "avx2"),
+    ] {
+        let result = Plan::new_in(triple, arch, &empty, &[level], a());
+        assert_eq!(result.unwrap_err(), Refusal::ArchMismatch { triple, arch });
+    }
+    let wasm = Plan::new_in("wasm32-unknown-unknown", TargetArch::Wasm, &empty, &["mvp"], a());
+    assert!(wasm.unwrap().clones().is_empty());
+    let custom = Plan::new_in("custom-host", TargetArch::X86, &empty, &["avx2"], a());
+    assert_eq!(custom.unwrap().clones().len(), 1);
+    let x86 = Plan::new_in("i686-unknown-linux-gnu", TargetArch::X86, &empty, &["avx2"], a());
+    assert_eq!(x86.unwrap().clones().len(), 1);
+}
+
+#[test]
+fn nvptx_closure_keeps_architecture_specific_extensions_separate() {
+    let set = TargetFeatureSet::of(&[TargetFeature::named("sm_100"), TargetFeature::named("ptx87")])
+        .implied_in(TargetArch::Nvptx);
+    for feature in ["sm_100", "sm_90", "sm_70", "ptx87", "ptx70"] {
+        assert!(set.contains(TargetFeature::named(feature)), "{feature}");
+    }
+    assert!(!set.contains(TargetFeature::named("sm_90a")));
+    assert_eq!(set.implied_in(TargetArch::Nvptx), set);
+}
+
+#[test]
 fn names_are_every_table_name_once() {
     assert!(NAMES.windows(2).all(|it| it[0].as_bytes() < it[1].as_bytes()), "sorted, once each");
     let mut tables = BTreeSet::new_in(a());

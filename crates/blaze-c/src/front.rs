@@ -58,6 +58,20 @@ pub struct SearchDir {
     pub end: u32,
 }
 
+impl SearchDir {
+    /// Decode a directory from the search's shared path buffer.
+    pub fn dir(self, text: &str) -> Option<Dir<'_>> {
+        let slice = text.get(at(self.start)..at(self.end))?;
+        let path = if slice.is_empty() {
+            None
+        } else {
+            let Ok(path) = RelPath::new(slice) else { return None };
+            Some(path)
+        };
+        Some(Dir { root: self.root, path })
+    }
+}
+
 impl<'m> Search<'m> {
     pub fn len(&self) -> usize {
         self.dirs.len()
@@ -68,12 +82,7 @@ impl<'m> Search<'m> {
     }
 
     pub fn get(&self, k: usize) -> Option<Dir<'m>> {
-        let d = self.dirs.get(k)?;
-        let path = match d.start == d.end {
-            true => None,
-            false => Some(RelPath::new(&self.text[at(d.start)..at(d.end)]).expect("checked by SearchList::push")),
-        };
-        Some(Dir { root: d.root, path })
+        self.dirs.get(k)?.dir(self.text)
     }
 }
 
@@ -98,13 +107,18 @@ impl<'a> SearchList<'a> {
         SearchList { alloc, text: String::new(), dirs: Vec::new() }
     }
 
+    /// Reuse the storage for a new, independent read effect.
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.dirs.clear();
+    }
+
     pub fn push(&mut self, dir: Dir<'_>) -> Result<(), PlaceError> {
         with alloc = self.alloc {
             let start = narrow(self.text.len()).ok_or(PlaceError::TooLong)?;
-            if let Some(path) = dir.path {
-                self.text.push_str(path.as_str());
-            }
-            let end = narrow(self.text.len()).ok_or(PlaceError::TooLong)?;
+            let path = dir.path.map_or("", RelPath::as_str);
+            let end = self.text.len().checked_add(path.len()).and_then(narrow).ok_or(PlaceError::TooLong)?;
+            self.text.push_str(path);
             self.dirs.push(SearchDir { root: dir.root, start, end });
             Ok(())
         }
@@ -138,6 +152,8 @@ pub enum FrontInput<'e> {
 /// Why a front end stopped.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FrontFault {
+    NoRootHeader,
+    UnexpectedFile { file: FileNo },
     /// An `#include` (or a root header) no folder holds.
     NotFound,
     /// A C error, by the front end's diagnostic code.
@@ -280,6 +296,9 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> CFrontEnd<'
     fn step(&mut self, _now: u64, input: FrontInput<'_>) -> Result<(), FrontError> {
         match (self.state, input) {
             (FrontState::Begin, FrontInput::Begin { request, target, dialect: _ }) => {
+                if request.headers.is_empty() {
+                    return self.fail(self.error(0, FrontFault::NoRootHeader));
+                }
                 if let Err(e) = self.lists(request) {
                     let error = self.error(0, FrontFault::Path(e));
                     return self.fail(error);
@@ -290,7 +309,13 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> CFrontEnd<'
                 self.state = FrontState::Reading;
                 Ok(())
             }
-            (FrontState::Reading, FrontInput::File { .. }) => {
+            (FrontState::Reading, FrontInput::File { file, place, .. }) => {
+                let matches = self.next_effect().is_some_and(|FrontEffect::Read { name, search }| {
+                    (0..search.len()).any(|i| search.get(i).is_some_and(|dir| dir.contains(name, place)))
+                });
+                if at(file.0) != self.next || !matches {
+                    return self.fail(FrontError { file: None, at: 0, fault: FrontFault::UnexpectedFile { file } });
+                }
                 self.next += 1;
                 if self.next == self.total() {
                     let build = self.build.take().expect("built once, on the last answer");
@@ -303,9 +328,9 @@ impl<'a, B: FnOnce(&mut DeclsBuilder<'a>) -> Result<(), ModelError>> CFrontEnd<'
                 Ok(())
             }
             (FrontState::Reading, FrontInput::Missing) => {
-                self.next += 1;
-                let error = self.error(0, FrontFault::NotFound);
-                self.fail(error)
+                // Missing answers have no FileNo. Model includes originate in the first header.
+                let file = (self.next >= self.headers).then_some(FileNo(0));
+                self.fail(FrontError { file, at: 0, fault: FrontFault::NotFound })
             }
             (state, _) => {
                 let error = self.error(0, FrontFault::OutOfState { state });

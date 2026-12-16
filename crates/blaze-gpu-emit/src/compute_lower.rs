@@ -1574,9 +1574,7 @@ fn annotate_cypress_events(
                     if let Some(lp) = lhs_load {
                         edges.push((lp, cons_nid, ProcKind::TmaCopy, ProcKind::Mma));
                     }
-                    if let Some(rp) = rhs_load
-                        && Some(rp) != lhs_load
-                    {
+                    if let Some(rp) = rhs_load.filter(|&p| Some(p) != lhs_load) {
                         edges.push((rp, cons_nid, ProcKind::TmaCopy, ProcKind::Mma));
                     }
                 }
@@ -1604,9 +1602,7 @@ fn annotate_cypress_events(
                     if let Some(lp) = lhs_mma {
                         edges.push((lp, cons_nid, ProcKind::Mma, ProcKind::Compute));
                     }
-                    if let Some(rp) = rhs_mma
-                        && Some(rp) != lhs_mma
-                    {
+                    if let Some(rp) = rhs_mma.filter(|&p| Some(p) != lhs_mma) {
                         edges.push((rp, cons_nid, ProcKind::Mma, ProcKind::Compute));
                     }
                 }
@@ -1619,14 +1615,16 @@ fn annotate_cypress_events(
                         | NodeKind::FusedPipeline { .. } | NodeKind::Scan { .. })) = producer
                     {
                         edges.push((p, cons_nid, ProcKind::Compute, ProcKind::CommPut));
-                    } else if region_kind == Some(RegionKind::TileBody)
-                        && let Some((p, NodeKind::Binary { .. } | NodeKind::Unary { .. })) = producer
+                    } else if let (
+                        Some(RegionKind::TileBody),
+                        Some((p, NodeKind::Binary { .. } | NodeKind::Unary { .. })),
+                    ) = (region_kind, producer)
                     {
                         edges.push((p, cons_nid, ProcKind::Compute, ProcKind::CommPut));
-                    } else if let Some(sp) = same_region_producer(module, &before, state)
-                        && matches!(module.node_kind(sp), Some(NodeKind::For { .. }))
-                    {
-                        edges.push((sp, cons_nid, ProcKind::Mma, ProcKind::CommPut));
+                    } else if let Some(sp) = same_region_producer(module, &before, state) {
+                        if matches!(module.node_kind(sp), Some(NodeKind::For { .. })) {
+                            edges.push((sp, cons_nid, ProcKind::Mma, ProcKind::CommPut));
+                        }
                     }
                 }
                 NodeKind::ConstI32(_) | NodeKind::ConstU32(_) | NodeKind::ConstI64(_)

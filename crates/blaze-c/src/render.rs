@@ -85,6 +85,8 @@ pub enum RenderError {
 /// Why a `macro_fn` is refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MacroFnFault {
+    /// A manually constructed request refers outside its parameter column.
+    InvalidParameters,
     /// The headers have no function-like macro of the name.
     NoSuchMacro,
     /// The macro is one no function has the meaning of ([`Unexpressed::MacroIsFragment`],
@@ -159,10 +161,15 @@ const STRICT: &[&str] = &[
 
 const UNSPELLABLE: &[&str] = &["self", "Self", "super", "crate", "_"];
 
+fn unspellable(name: &str) -> bool {
+    // GNU C permits '$' in names. It can occur in a link_name string, never a Rust identifier.
+    UNSPELLABLE.contains(&name) || name.contains('$')
+}
+
 /// `name` as a Rust identifier into `out`: raw for a keyword, refused for a name no identifier
 /// spells.
 fn ident(out: &mut String, name: &str) -> Result<(), Fail> using alloc: Alloc<'_> {
-    if UNSPELLABLE.contains(&name) {
+    if unspellable(name) {
         return Err(fail(Unexpressed::ReservedName));
     }
     if STRICT.contains(&name) {
@@ -329,6 +336,12 @@ impl<'v, 'r> R<'v, 'r> {
         false
     }
 
+    /// Rust object sizes must fit the target's isize, even on a wider host.
+    fn max_object_size(&self) -> u64 {
+        let bits = u32::from(self.v.abi.pointer_size) * 8;
+        u64::MAX >> 65u32.saturating_sub(bits)
+    }
+
     fn layout(&self, k: u32, depth: u32) -> Layout {
         if depth > MOST_DEPTH {
             return None;
@@ -342,7 +355,7 @@ impl<'v, 'r> R<'v, 'r> {
                 let (size, align, exact) = self.layout(row.a, depth + 1)?;
                 match row.flags & tag::INCOMPLETE {
                     0 => Some((size.checked_mul(join(row.b, row.c))?, align, exact)),
-                    _ => Some((0, align, exact)),
+                    _ => Some((0, align, false)),
                 }
             }
             tag::RECORD => {
@@ -390,7 +403,8 @@ impl<'v, 'r> R<'v, 'r> {
             .enumerate()
             .any(|(k, t)| {
                 named(t.name) && self.typedefs[k] == Status::Keep && !self.alias[k]
-                    && (!by_value || self.layout(t.ty, 0).is_some_and(|(_, _, exact)| exact))
+                    && (!by_value || (self.ty(self.resolve(t.ty)).kind != tag::ARRAY
+                        && self.layout(t.ty, 0).is_some_and(|(_, _, exact)| exact)))
             });
         record || enumeration || typedef
     }
@@ -428,10 +442,20 @@ impl<'v, 'r> R<'v, 'r> {
             }
             tag::REFERENCE => Err(fail(Unexpressed::CppReference)),
             tag::ARRAY => {
+                if call {
+                    // C adjusts array parameters to pointers and never returns arrays.
+                    return Err(fail(Unexpressed::NotAValue));
+                }
+                let len = join(row.b, row.c);
+                if len > self.max_object_size().saturating_mul(2).saturating_add(1)
+                    || !self.layout(k, depth).is_some_and(|(size, _, _)| size <= self.max_object_size())
+                {
+                    return Err(fail(Unexpressed::LayoutNotReproduced));
+                }
                 out.push_str("[");
                 self.type_text(out, row.a, true, call, depth + 1)?;
                 match row.flags & tag::INCOMPLETE {
-                    0 => append(out, core::format_args!("; {}]", join(row.b, row.c))),
+                    0 => append(out, core::format_args!("; {len}]")),
                     _ => out.push_str("; 0]"),
                 }
                 Ok(())
@@ -546,7 +570,7 @@ impl<'v, 'r> R<'v, 'r> {
         }
         let align = u64::from(r.align);
         // Rust limits both repr(align) and repr(packed) to 2^29.
-        if !align.is_power_of_two() || align > (1 << 29) || r.size % align != 0
+        if !align.is_power_of_two() || align > (1 << 29) || r.size % align != 0 || r.size > self.max_object_size()
             || (r.pack != 0 && (!r.pack.is_power_of_two() || r.pack > (1 << 29)))
         {
             return Err(fail(Unexpressed::LayoutNotReproduced));
@@ -613,12 +637,16 @@ impl<'v, 'r> R<'v, 'r> {
                             exact &= field_exact;
                             (size, align)
                         }
-                        (Err(f), Some((size, _, _))) => {
+                        (Err(f), Some((size, _, _))) if size <= r.size => {
                             text.clear();
                             append(&mut text, core::format_args!("[::core::primitive::u8; {size}]"));
                             parts.push(Fail { cause: f.cause, part });
                             exact = false;
                             (size, 1)
+                        }
+                        (Err(_), Some(_)) => {
+                            ok = false;
+                            break;
                         }
                         (Ok(()) | Err(_), None) => {
                             parts.push(Fail { cause: Unexpressed::LayoutNotReproduced, part });
@@ -713,10 +741,8 @@ impl<'v, 'r> R<'v, 'r> {
             };
             let width = u64::from(field.width);
             let start = u64::from(unit.offset) * 8;
-            let Some(within) = field.offset_bits.checked_sub(start).filter(|w| *w <= u64::from(bits) && width <= u64::from(bits) - *w) else {
-                parts.push(Fail { cause: Unexpressed::BitfieldWindow, part });
-                continue;
-            };
+            // DeclsView checked the field lies wholly inside this unit.
+            let within = field.offset_bits - start;
             let shift = match little {
                 true => within,
                 false => u64::from(bits) - within - width,
@@ -728,11 +754,15 @@ impl<'v, 'r> R<'v, 'r> {
             }
             let target = self.ty(self.resolve(field.ty));
             let (signed, conv) = match target.kind {
-                tag::BOOL => (false, Conv2::Bool),
-                tag::INT => (target.flags & tag::SIGNED != 0, Conv2::Int),
+                tag::BOOL if width == 1 => (false, Conv2::Bool),
+                tag::INT if width <= u64::from(target.a) * 8 => (target.flags & tag::SIGNED != 0, Conv2::Int),
                 tag::ENUM => {
                     let e = self.v.enums[at(target.a)];
                     let under = self.ty(self.resolve(e.underlying));
+                    if under.kind != tag::INT || width > u64::from(under.a) * 8 {
+                        parts.push(Fail { cause: Unexpressed::Bitfield, part });
+                        continue;
+                    }
                     let conv = match self.enum_name[at(target.a)] {
                         NONE => Conv2::Int,
                         name => Conv2::Newtype(name),
@@ -1098,7 +1128,11 @@ impl<'v, 'r> R<'v, 'r> {
             _ => return Err(fail(Unexpressed::MacroNotConstant)),
         };
         // An entry is a pointer (C's `void *` tables); the macro casts it.
-        if self.ty(self.resolve(elem)).kind != tag::POINTER {
+        let cast_ty = self.ty(self.resolve(m.ty));
+        if self.ty(self.resolve(elem)).kind != tag::POINTER || cast_ty.kind != tag::POINTER
+            || (table.kind == tag::ARRAY && table.flags & tag::INCOMPLETE == 0 && m.value >= join(table.b, table.c))
+            || m.value >= self.max_object_size() / u64::from(self.v.abi.pointer_size)
+        {
             return Err(fail(Unexpressed::MacroNotConstant));
         }
         let mut load = crate::scoped(String::new());
@@ -1114,7 +1148,7 @@ impl<'v, 'r> R<'v, 'r> {
         }
         let mut cast = crate::scoped(String::new());
         self.type_text(&mut cast, m.ty, true, false, 0)?;
-        let pointee = self.resolve(self.ty(self.resolve(m.ty)).a);
+        let pointee = self.resolve(cast_ty.a);
         let function = self.ty(pointee).kind == tag::FUNCTION;
         let index = m.value;
         let reads = if m.deref == 1 && !function {
@@ -1238,6 +1272,10 @@ impl<'v, 'r> R<'v, 'r> {
                 ));
             }
             value::FLOAT => {
+                if ty.kind != tag::FLOAT {
+                    return Err(fail(Unexpressed::MacroNotConstant));
+                }
+                scalar_name(ty)?;
                 let (prim, hex) = match ty.a {
                     4 => ("f32", m.value & 0xffff_ffff),
                     8 => ("f64", m.value),
@@ -1307,6 +1345,9 @@ fn var_is_local(v: &VarRow) -> bool {
 
 /// `t` as Rust text: its pointers, then a `core::ffi` scalar or the header's type of the name.
 fn macro_type_text(out: &mut String, t: &MacroType<'_>) -> Result<(), Fail> using alloc: Alloc<'_> {
+    if t.depth > crate::MOST_POINTERS || (t.depth == 0 && t.name == "c_void") {
+        return Err(fail(Unexpressed::NotAValue));
+    }
     for j in 0..t.depth {
         out.push_str(if t.muts & (1 << j) != 0 { "*mut " } else { "*const " });
     }
@@ -1329,7 +1370,7 @@ type Names<'v, 'a> = Map<&'v str, (), FixedState, Alloc<'a>>;
 
 /// Claims `name` in one Rust namespace: the first claim in the record's order keeps it.
 fn name_status<'v>(map: &mut Names<'v, '_>, name: &'v str) -> Status {
-    if UNSPELLABLE.contains(&name) {
+    if unspellable(name) {
         return Status::Drop(Unexpressed::ReservedName);
     }
     if map.get(&name).is_some() {
@@ -1378,6 +1419,18 @@ impl<'v> Reach<'v> {
         }
     }
 
+    fn enumeration(&mut self, k: usize) using alloc: Alloc<'_> {
+        if !self.enums[k] {
+            self.enums[k] = true;
+            let under = self.v.enums[k].underlying;
+            if under != NONE {
+                // The first reference may already be at MOST_DEPTH. The view
+                // separately bounded this declaration's integer typedef chain.
+                self.ty(under, 0);
+            }
+        }
+    }
+
     /// Marks what type `k` names. The record's types refer only to earlier types (checked by
     /// open), so the walk ends; records are walked from the work list, once each.
     fn ty(&mut self, k: u32, depth: u32) using alloc: Alloc<'_> {
@@ -1394,13 +1447,7 @@ impl<'v> Reach<'v> {
                 }
             }
             tag::RECORD => self.record(row.a),
-            tag::ENUM => {
-                self.enums[at(row.a)] = true;
-                let under = self.v.enums[at(row.a)].underlying;
-                if under != NONE {
-                    self.ty(under, depth + 1);
-                }
-            }
+            tag::ENUM => self.enumeration(at(row.a)),
             tag::TYPEDEF => {
                 self.typedefs[at(row.a)] = true;
                 self.ty(self.v.typedefs[at(row.a)].ty, depth + 1);
@@ -1616,8 +1663,11 @@ pub fn render<'a>(
     reach.enums.resize(v.enums.len(), false);
     reach.typedefs.resize(v.typedefs.len(), false);
     // The header's types a `macro_fn` names are reached as a function's are.
-    for f in request.macro_fns.iter() {
-        let named = request.params_of(f).iter().map(|p| p.ty).chain(f.result);
+    for (j, f) in request.macro_fns.iter().enumerate() {
+        let params = request.params_of(f).ok_or(RenderError::MacroFn {
+            index: narrow(j).ok_or(RenderError::TooLarge)?, fault: MacroFnFault::InvalidParameters,
+        })?;
+        let named = params.iter().map(|p| p.ty).chain(f.result);
         for t in named.filter(|t| !t.is_scalar()) {
             for (k, row) in v.typedefs.iter().enumerate() {
                 if v.name(row.name) == t.name {
@@ -1632,7 +1682,7 @@ pub fn render<'a>(
             }
             for k in 0..v.enums.len() {
                 if r.enum_name[k] != NONE && v.name(r.enum_name[k]) == t.name {
-                    reach.enums[k] = true;
+                    reach.enumeration(k);
                 }
             }
         }
@@ -1647,7 +1697,7 @@ pub fn render<'a>(
         let name = r.enum_name[k];
         let anonymous_selected = name == NONE && v.consts_of(&v.enums[k]).iter().any(|c| selects(c.name));
         if selects(name) || anonymous_selected {
-            reach.enums[k] = true;
+            reach.enumeration(k);
         }
     }
     for (k, row) in v.typedefs.iter().enumerate() {
@@ -1832,7 +1882,7 @@ pub fn render<'a>(
     for (j, f) in request.macro_fns.iter().enumerate() {
         let index = narrow(j).ok_or(RenderError::TooLarge)?;
         let unknown = |part: u32| RenderError::MacroFn { index, fault: MacroFnFault::UnknownType { part } };
-        let params = request.params_of(f);
+        let params = request.params_of(f).ok_or(RenderError::MacroFn { index, fault: MacroFnFault::InvalidParameters })?;
         let typed = params.iter().map(|p| p.ty).chain(f.result).enumerate();
         for (part, t) in typed {
             let part = match part < params.len() {

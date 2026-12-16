@@ -414,10 +414,11 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                                 .transpose()?
                                 .flatten()
                                 .is_some()
-                                && let Some(&hv) = carried_hdr.get(ci)
                             {
-                                set_val(val_map.as_mut_slice(), p, hv);
-                                ci += 1;
+                                if let Some(&hv) = carried_hdr.get(ci) {
+                                    set_val(val_map.as_mut_slice(), p, hv);
+                                    ci += 1;
+                                }
                             }
                         }
                     }
@@ -481,10 +482,11 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     let mut ci = 0usize;
                     for &p in cp {
                         if module.val_ty(p).map(air_gpu_to_lir_ty).transpose()?.flatten().is_some()
-                            && let Some(&hv) = carried_hdr.get(ci)
                         {
-                            set_val(val_map.as_mut_slice(), p, hv);
-                            ci += 1;
+                            if let Some(&hv) = carried_hdr.get(ci) {
+                                set_val(val_map.as_mut_slice(), p, hv);
+                                ci += 1;
+                            }
                         }
                     }
 
@@ -730,10 +732,11 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     for &ov in module.val_slice(node_outputs) {
                         if module.val_ty(ov).map(air_gpu_to_lir_ty).transpose()?.flatten().is_some()
                             && ci < carried_count
-                            && let Some(&hv) = carried_hdr.get(ci)
                         {
-                            set_val(val_map.as_mut_slice(), ov, hv);
-                            ci += 1;
+                            if let Some(&hv) = carried_hdr.get(ci) {
+                                set_val(val_map.as_mut_slice(), ov, hv);
+                                ci += 1;
+                            }
                         }
                     }
                 }
@@ -756,10 +759,11 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     for &p in bp {
                         if module.val_ty(p).map(air_gpu_to_lir_ty).transpose()?.flatten().is_some()
                             && ci < carried_count
-                            && let Some(&hv) = carried_hdr.get(ci)
                         {
-                            set_val(val_map.as_mut_slice(), p, hv);
-                            ci += 1;
+                            if let Some(&hv) = carried_hdr.get(ci) {
+                                set_val(val_map.as_mut_slice(), p, hv);
+                                ci += 1;
+                            }
                         }
                     }
                     stack.push(
@@ -798,10 +802,11 @@ pub fn lower_func_to_lir<B: Allocator + Copy>(
                     for &ov in module.val_slice(node_outputs) {
                         if module.val_ty(ov).map(air_gpu_to_lir_ty).transpose()?.flatten().is_some()
                             && ci < carried_count
-                            && let Some(&hv) = carried_hdr.get(ci)
                         {
-                            set_val(val_map.as_mut_slice(), ov, hv);
-                            ci += 1;
+                            if let Some(&hv) = carried_hdr.get(ci) {
+                                set_val(val_map.as_mut_slice(), ov, hv);
+                                ci += 1;
+                            }
                         }
                     }
                 }
@@ -1072,7 +1077,7 @@ fn float_flags(policy: NumericPolicy) -> Flags {
     f
 }
 
-fn emit_monoid_combine<A: Allocator + Copy>(
+pub(crate) fn emit_monoid_combine<A: Allocator + Clone>(
     b: &mut Builder<A, Full>,
     op: MonoidOp,
     scalar: ScalarTy,
@@ -1085,8 +1090,21 @@ fn emit_monoid_combine<A: Allocator + Copy>(
         match op {
             MonoidOp::Add => b.binary(Op::Fadd, ff, acc, val),
             MonoidOp::Mul => b.binary(Op::Fmul, ff, acc, val),
-            MonoidOp::Min => b.binary(Op::FminNum, ff, acc, val),
-            MonoidOp::Max => b.binary(Op::FmaxNum, ff, acc, val),
+            MonoidOp::Min | MonoidOp::Max => {
+                // combine_f32 propagates either NaN and chooses the RHS on ties,
+                // including opposite signed zeros. FminNum/FmaxNum lose this distinction.
+                let cmp = if op == MonoidOp::Min { FloatCond::Olt } else { FloatCond::Ogt };
+                let take_acc = b.fcmp(cmp, acc, val);
+                let ordered = b.select(Flags::NONE, take_acc, acc, val);
+                let unordered = b.fcmp(FloatCond::Uno, acc, val);
+                // scalar_to_lir_ty admits only f32 and f64 floating operands.
+                let nan = if scalar == ScalarTy::F64 {
+                    b.fconst(Ty::F64, u128::from(f64::NAN.to_bits()))
+                } else {
+                    b.fconst(Ty::F32, u128::from(f32::NAN.to_bits()))
+                };
+                b.select(Flags::NONE, unordered, nan, ordered)
+            }
         }
     } else {
         match op {
@@ -1170,7 +1188,12 @@ fn lower_simple_node<A: Allocator + Copy>(
                 UnaryOp::Rsqrt => {
                     let one = match src_s {
                         ScalarTy::F64 => b.fconst(Ty::F64, u128::from(1.0_f64.to_bits())),
-                        _ => b.fconst(Ty::F32, u128::from(1.0_f32.to_bits())),
+                        ScalarTy::F32 => b.fconst(Ty::F32, u128::from(1.0_f32.to_bits())),
+                        ScalarTy::Bool | ScalarTy::I8 | ScalarTy::I16 | ScalarTy::I32
+                        | ScalarTy::I64 | ScalarTy::U8 | ScalarTy::U16 | ScalarTy::U32
+                        | ScalarTy::U64 | ScalarTy::Fp8 | ScalarTy::F16 | ScalarTy::Bf16 => {
+                            return Err(LowerLirError::UnsupportedType { ty: AirGpuTy::Scalar(src_s) });
+                        }
                     };
                     let sq = b.unary(Op::Sqrt, ff, av);
                     b.binary(Op::Fdiv, ff, one, sq)

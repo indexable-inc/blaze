@@ -88,6 +88,37 @@ fn round_shift(value: u64, shift: u32) -> u64 {
     high + u64::from(low > half || (low == half && high & 1 != 0))
 }
 
+/// Round once to binary16 or bfloat16 and widen the result exactly for the f32 evaluator.
+pub(crate) fn roundtrip_float16(value: f32, ty: crate::gpu::ScalarTy) -> f32 {
+    let bits = value.to_bits();
+    let sign = bits & 0x8000_0000;
+    let mag = bits & 0x7fff_ffff;
+    let half = ty == crate::gpu::ScalarTy::F16;
+    let shift = if half { 13 } else { 16 };
+    let rounded = if value.is_nan() {
+        // Keep the quiet bit even if the entire payload was in discarded bits.
+        ((mag | 0x0040_0000) >> shift) << shift
+    } else if half && mag >= 0x477f_f000 {
+        // 65520 is the midpoint between the largest half and the next power of two.
+        0x7f80_0000
+    } else if half && mag < 0x3880_0000 {
+        // Below 2^-14, round to an integer number of 2^-24 steps. Exponents
+        // below -25 are strictly below half a step.
+        let exponent = mag >> 23;
+        if exponent < 102 {
+            0
+        } else {
+            let significand = (mag & 0x007f_ffff) | 0x0080_0000;
+            let steps = round_shift(u64::from(significand), 126 - exponent);
+            (u64_to_f32(steps) * f32::from_bits(0x3380_0000)).to_bits()
+        }
+    } else {
+        // bfloat16 shares f32's exponent range, including its subnormal bin.
+        u64_low_u32(round_shift(u64::from(mag), shift)) << shift
+    };
+    f32::from_bits(sign | rounded)
+}
+
 /// Encode a positive integer with the given IEEE fraction width and exponent bias.
 fn unsigned_float_bits(value: u64, fraction_bits: u32, bias: u32) -> u64 {
     if value == 0 {

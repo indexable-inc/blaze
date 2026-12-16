@@ -13,7 +13,7 @@ use crate::ast::{
     Ast, AstError, BinaryOp, BuiltinTyKind, DeclFlags, MOST_DEPTH, NodeId, NodeKind, NodeRange,
     UnaryOp,
 };
-use crate::lex::{Keyword as K, TokenKind as T, parse_int_literal, parse_target_char_literal};
+use crate::lex::{Keyword as K, TokenKind as T};
 use crate::pp::{PpError, PpToken, Preprocessor, Sym};
 use crate::source::Span;
 
@@ -81,8 +81,12 @@ pub fn parse_tokens(
         CompactVec::new(),
         |v: CompactVec<Option<bool>>| v.drop_with(alloc),
     );
+    let mut pack_markers = LinearGuard::new(
+        CompactVec::new(),
+        |v: CompactVec<NodeId>| v.drop_with(alloc),
+    );
     let mut parser = Parser {
-        pp, ast, bindings: &mut bindings, visible: &mut visible, packed_record: None, pos: 0,
+        pp, ast, bindings: &mut bindings, visible: &mut visible, pack_markers: &mut pack_markers, pos: 0,
     };
     let result = parser.translation_unit();
     if result.is_err() {
@@ -104,7 +108,7 @@ struct Parser<'a> {
     // implicit standard typedefs visible, Some(false) shadows them.
     visible: &'a mut CompactVec<Option<bool>>,
     bindings: &'a mut CompactVec<Binding>,
-    packed_record: Option<(u32, Span)>,
+    pack_markers: &'a mut CompactVec<NodeId>,
     pos: usize,
 }
 
@@ -340,7 +344,7 @@ impl Parser<'_> {
         }
         matches!(self.bytes(token), b"int8_t" | b"uint8_t" | b"int16_t" | b"uint16_t"
             | b"int32_t" | b"uint32_t" | b"int64_t" | b"uint64_t" | b"size_t" | b"ssize_t"
-            | b"ptrdiff_t" | b"intptr_t" | b"uintptr_t")
+            | b"ptrdiff_t" | b"intptr_t" | b"uintptr_t" | b"wchar_t" | b"intmax_t" | b"uintmax_t")
     }
 
     fn starts_type(&self, offset: usize) -> bool {
@@ -392,8 +396,7 @@ impl Parser<'_> {
                 self.declaration(&mut declarations, 1)?;
             }
         }
-        if let Some((pack, span)) = self.packed_record {
-            let marker = self.ast.push_node(NodeKind::PragmaPack, 0, pack, NONE, span)?;
+        for &marker in self.pack_markers.iter() {
             declarations.try_push(marker)?;
         }
         let list = self.ast.push_list(declarations.as_slice())?;
@@ -469,6 +472,9 @@ impl Parser<'_> {
                     self.pos += 1;
                 }
                 Some(word) if BuiltinSpec::recognizes(word) && ty.is_none() => {
+                    if word == K::Int128 && !self.pp.has_int128 {
+                        return Err(self.expected("integer type supported by the target"));
+                    }
                     if !builtin.add(word) {
                         return Err(self.expected("valid combination of C type specifiers"));
                     }
@@ -541,8 +547,9 @@ impl Parser<'_> {
             let range = self.ast.push_list(fields.as_slice())?;
             let span = self.through_previous(start);
             decl = self.ast.push_record_decl(is_union, tag, range, span)?;
-            if self.packed_record.is_none() {
-                self.packed_record = self.record_pack(start_pos).map(|pack| (pack, span));
+            if let Some(pack) = self.record_pack(start_pos) {
+                let marker = self.ast.push_node(NodeKind::PragmaPack, 0, pack, NONE, span)?;
+                self.pack_markers.try_push(marker)?;
             }
         } else if tag.is_none() {
             return Err(self.expected("record tag or definition"));
@@ -1152,25 +1159,13 @@ impl Parser<'_> {
             return self.parenthesized_expression(depth + 1);
         }
         let expr = if token.kind == T::Number {
-            let spelling = self.bytes(token);
-            let (bits, unsigned) = parse_int_literal(spelling)
+            let literal = self.pp.integer_literal(token)
                 .ok_or_else(|| self.expected("integer literal"))?;
-            let longs = spelling.iter().filter(|&&b| matches!(b, b'l' | b'L')).count();
-            // A single L still admits unsigned long at 32 bits on ILP32 and LLP64.
-            let wide_suffix = longs == 2 || (longs == 1 && self.pp.long_is_64);
-            let non_decimal = spelling.first() == Some(&b'0');
-            if spelling.iter().any(|b| matches!(b, b'w' | b'W')) {
-                return Err(self.expected("representable C integer literal"));
-            }
-            let unsigned = unsigned || (!wide_suffix && non_decimal
-                && (i32::MAX as u64 + 1..=u32::MAX as u64).contains(&bits));
-            let max_narrow = if unsigned { u32::MAX as u64 } else { i32::MAX as u64 };
-            let wide = wide_suffix || bits > max_narrow;
-            // Bit zero remains the sign flag read by Ast::int_lit_value.
-            let flags = u16::from(unsigned) | (u16::from(wide) << 1);
-            self.ast.push_node(NodeKind::ExprIntLit, flags, bits as u32, (bits >> 32) as u32, span)?
+            let (unsigned, wide) = literal.ordinary_type(self.pp.long_is_64)
+                .ok_or_else(|| self.expected("representable C integer literal"))?;
+            self.ast.push_typed_int_lit(literal.bits, unsigned, wide, span)?
         } else if token.kind.is_char_lit() {
-            let value = parse_target_char_literal(self.bytes(token), self.pp.char_signed)
+            let value = self.pp.char_literal(token)
                 .ok_or_else(|| self.expected("character literal"))?;
             self.ast.push_char_lit(value as u32, span)?
         } else if token.kind == T::Ident {

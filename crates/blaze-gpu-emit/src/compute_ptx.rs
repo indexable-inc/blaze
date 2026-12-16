@@ -180,7 +180,8 @@ fn emit_root_pointer_preamble<W: Write>(out: &mut W, num_inputs: usize) -> fmt::
 /// Produces PTX 8.4 (`sm_80`/`sm_89`) or PTX 8.7 (`sm_90a`/`sm_100a`) with 64-bit addressing,
 /// an Aaltonen single-root-pointer entry signature (`.param .u64 root_ptr`), `cp.async` shared
 /// memory staging, warp butterfly shuffle reductions (`shfl.sync.bfly.b32`), and strict
-/// [`NumericPolicy`] rounding semantics.
+/// [`NumericPolicy`] rounding semantics. An operation requiring correctly
+/// rounded exp is rejected before emission since PTX only offers ex2.approx.
 ///
 /// Launch FlashAttention with one-dimensional blocks of whole 32-thread warps,
 /// one warp per query row. MatMul and stencil use two-dimensional grids with
@@ -196,6 +197,16 @@ pub fn emit_compute_ptx<W: Write>(
     let arch = opts.target.sm_arch();
 
     let out_node = verify_direct_output(graph)?;
+    if out_node.policy.fast_exp_ulp == 0 && matches!(
+        out_node.op,
+        ComputeOp::Map { kind: ElemOp::Exp, .. }
+            | ComputeOp::FusedMapReduce { map_op: ElemOp::Exp, .. }
+            | ComputeOp::FusedMapStencil { map_op: ElemOp::Exp, .. }
+            | ComputeOp::Softmax { .. }
+            | ComputeOp::FusedFlashAttention { .. }
+    ) {
+        return Err(fmt::Error);
+    }
     if matches!(out_node.op, ComputeOp::Fft2d { .. }) {
         return Err(fmt::Error);
     }
@@ -294,14 +305,13 @@ pub fn emit_compute_ptx<W: Write>(
                 shape.dims[1].max(1),
                 map_op,
                 reduce_op,
-                out_node.policy,
             )?;
         }
         ComputeOp::Softmax { input, axis, rows, cols } => {
             let in_slot = input_slot_of(graph, input)?;
             let min_inputs = num_inputs.max(in_slot + 1);
             let columnwise = out_node.shape.rank == 2 && axis == 0;
-            emit_ptx_softmax(out, min_inputs, in_slot, rows, cols, columnwise, out_node.policy)?;
+            emit_ptx_softmax(out, min_inputs, in_slot, rows, cols, columnwise)?;
         }
         ComputeOp::Map { inputs: [a, b], arity, kind, .. } => {
             let a_slot = input_slot_of(graph, a)?;
@@ -309,7 +319,7 @@ pub fn emit_compute_ptx<W: Write>(
             let min_inputs = num_inputs.max(a_slot + 1).max(b_slot.map_or(0, |s| s + 1));
             let elems = out_node.shape.elem_count();
             let cols = if out_node.shape.rank >= 2 { out_node.shape.dims[1].max(1) } else { 1 };
-            emit_ptx_map(out, min_inputs, a_slot, b_slot, elems, cols, kind, out_node.policy)?;
+            emit_ptx_map(out, min_inputs, a_slot, b_slot, elems, cols, kind)?;
         }
         ComputeOp::Input { slot, .. } => {
             let s = usize::from(slot);
@@ -331,7 +341,6 @@ pub fn emit_compute_ptx<W: Write>(
                 radius,
                 boundary,
                 None,
-                out_node.policy,
             )?;
         }
         ComputeOp::FusedMapStencil { input, map_op, width, height, radius, boundary } => {
@@ -345,7 +354,6 @@ pub fn emit_compute_ptx<W: Write>(
                 radius,
                 boundary,
                 Some(map_op),
-                out_node.policy,
             )?;
         }
     }
@@ -372,6 +380,14 @@ fn cap_matmul_tiles(tile: PtxTileConfig) -> (u32, u32, u32) {
         }
     }
     (tm.max(1), tn.max(1), tk.max(1))
+}
+
+// The last CTA may contain lanes above u32::MAX. Convert those lanes
+// to the out-of-bounds sentinel accepted by all direct kernel guards.
+fn emit_grid_coord<W: Write>(out: &mut W, axis: &str, dst: &str) -> fmt::Result {
+    writeln!(out, "    cvt.u64.u32     %rd_off, %r_tid_{axis};")?;
+    writeln!(out, "    mad.wide.u32    %rd_off, %r_ctaid_{axis}, %r_ntid_{axis}, %rd_off;")?;
+    writeln!(out, "    cvt.sat.u32.u64 {dst}, %rd_off;")
 }
 
 fn emit_ptx_matmul<W: Write>(
@@ -421,12 +437,8 @@ fn emit_ptx_matmul<W: Write>(
     writeln!(out, "    mov.u32         %r_ntid_y, %ntid.y;")?;
     writeln!(out, "    mov.u32         %r_tid_x, %tid.x;")?;
     writeln!(out, "    mov.u32         %r_tid_y, %tid.y;")?;
-    // A padded final CTA can extend past u32::MAX. Saturate excess lanes
-    // to a value outside every supported extent before the bounds check.
-    writeln!(out, "    cvt.u64.u32     %rd_off, %r_tid_x;")?;
-    writeln!(out, "    mad.wide.u32    %rd_off, %r_ctaid_x, %r_ntid_x, %rd_off;")?;
-    writeln!(out, "    cvt.sat.u32.u64 %r_col, %rd_off;")?;
-    writeln!(out, "    mad.lo.u32      %r_row, %r_ctaid_y, %r_ntid_y, %r_tid_y;")?;
+    emit_grid_coord(out, "x", "%r_col")?;
+    emit_grid_coord(out, "y", "%r_row")?;
     writeln!(out, "    mov.u64         %rd_smem_a, smem_a;")?;
     writeln!(out, "    mov.u64         %rd_smem_b, smem_b;")?;
     writeln!(out, "    mov.f32         %f_acc, {};", PtxF32::from_bits(ZERO_F32_BITS))?;
@@ -573,8 +585,6 @@ fn emit_ptx_flash_attention<W: Write>(
     let smem_elems = tile_k.saturating_mul(head_dim).max(1);
     let smem_bytes = smem_elems.saturating_mul(4).max(16);
     let use_reg_q = head_dim <= 32;
-    let exp_op =
-        if policy.allows_online_fusion() { "ex2.approx.ftz.f32" } else { "ex2.approx.f32" };
 
     writeln!(
         out,
@@ -758,7 +768,7 @@ fn emit_ptx_flash_attention<W: Write>(
         "    mul.rn.f32      %f_dm_log2, %f_dm, {};",
         PtxF32::from_bits(LOG2_E_F32_BITS)
     )?;
-    writeln!(out, "    {exp_op} %f_alpha, %f_dm_log2;")?;
+    writeln!(out, "    ex2.approx.f32 %f_alpha, %f_dm_log2;")?;
     writeln!(out, "    setp.gt.f32     %p_has_l, %f_l, {};", PtxF32::from_bits(ZERO_F32_BITS))?;
     writeln!(
         out,
@@ -771,7 +781,7 @@ fn emit_ptx_flash_attention<W: Write>(
         "    mul.rn.f32      %f_ds_log2, %f_ds, {};",
         PtxF32::from_bits(LOG2_E_F32_BITS)
     )?;
-    writeln!(out, "    {exp_op} %f_p, %f_ds_log2;")?;
+    writeln!(out, "    ex2.approx.f32 %f_p, %f_ds_log2;")?;
     if policy.contract_fma {
         writeln!(out, "    fma.rn.f32      %f_l, %f_l, %f_alpha, %f_p;")?;
     } else {
@@ -877,7 +887,6 @@ fn emit_ptx_elem_op<W: Write>(
     col_reg: &str,
     tmp_f: &str,
     mask_pred: &str,
-    policy: NumericPolicy,
 ) -> fmt::Result {
     match op {
         ElemOp::Add => writeln!(out, "    add.rn.f32      {dst}, {a}, {b};"),
@@ -887,14 +896,12 @@ fn emit_ptx_elem_op<W: Write>(
             writeln!(out, "    mul.rn.f32      {dst}, {a}, {};", PtxF32::from_bits(bits))
         }
         ElemOp::Exp => {
-            let exp_op =
-                if policy.fast_exp_ulp > 0 { "ex2.approx.ftz.f32" } else { "ex2.approx.f32" };
             writeln!(
                 out,
                 "    mul.rn.f32      {tmp_f}, {a}, {};",
                 PtxF32::from_bits(LOG2_E_F32_BITS)
             )?;
-            writeln!(out, "    {exp_op} {dst}, {tmp_f};")
+            writeln!(out, "    ex2.approx.f32 {dst}, {tmp_f};")
         }
         ElemOp::NegInfMask => {
             writeln!(out, "    setp.gt.u32     {mask_pred}, {col_reg}, {row_reg};")?;
@@ -939,7 +946,6 @@ fn emit_ptx_fused_map_reduce<W: Write>(
     mask_cols: u32,
     map_op: ElemOp,
     reduce_op: MonoidOp,
-    policy: NumericPolicy,
 ) -> fmt::Result {
     writeln!(
         out,
@@ -957,9 +963,7 @@ fn emit_ptx_fused_map_reduce<W: Write>(
     writeln!(out, "    mov.u32         %r_ctaid_x, %ctaid.x;")?;
     writeln!(out, "    mov.u32         %r_ntid_x, %ntid.x;")?;
     writeln!(out, "    mov.u32         %r_tid_x, %tid.x;")?;
-    writeln!(out, "    cvt.u64.u32     %rd_off, %r_tid_x;")?;
-    writeln!(out, "    mad.wide.u32    %rd_off, %r_ctaid_x, %r_ntid_x, %rd_off;")?;
-    writeln!(out, "    cvt.sat.u32.u64 %r_row, %rd_off;")?;
+    emit_grid_coord(out, "x", "%r_row")?;
     writeln!(out, "    setp.ge.u32     %p_oob, %r_row, {rows};")?;
     writeln!(out, "    @%p_oob bra     MR_EXIT;")?;
     if stride != 1 {
@@ -994,7 +998,6 @@ fn emit_ptx_fused_map_reduce<W: Write>(
         "%r_mask_col",
         "%f_tmp",
         "%p_mask",
-        policy,
     )?;
     emit_ptx_monoid_update(out, reduce_op, "%f_acc", "%f_mapped")?;
     writeln!(out, "    add.u32         %r_col, %r_col, 1;")?;
@@ -1014,14 +1017,12 @@ fn emit_ptx_softmax<W: Write>(
     rows: u32,
     cols: u32,
     columnwise: bool,
-    policy: NumericPolicy,
 ) -> fmt::Result {
     let (slice_count, slice_len, outer, inner) = if columnwise {
         (cols, rows, "%r_col", "%r_row")
     } else {
         (rows, cols, "%r_row", "%r_col")
     };
-    let exp_op = if policy.fast_exp_ulp > 0 { "ex2.approx.ftz.f32" } else { "ex2.approx.f32" };
     writeln!(out, "    // Numerically stable Softmax (rows={rows}, cols={cols})")?;
     emit_root_pointer_preamble(out, num_inputs)?;
 
@@ -1034,7 +1035,7 @@ fn emit_ptx_softmax<W: Write>(
     writeln!(out, "    mov.u32         %r_ctaid_x, %ctaid.x;")?;
     writeln!(out, "    mov.u32         %r_ntid_x, %ntid.x;")?;
     writeln!(out, "    mov.u32         %r_tid_x, %tid.x;")?;
-    writeln!(out, "    mad.lo.u32      %r_row, %r_ctaid_x, %r_ntid_x, %r_tid_x;")?;
+    emit_grid_coord(out, "x", "%r_row")?;
     writeln!(out, "    setp.ge.u32     %p_oob, %r_row, {slice_count};")?;
     writeln!(out, "    @%p_oob bra     SM_EXIT;")?;
 
@@ -1066,7 +1067,7 @@ fn emit_ptx_softmax<W: Write>(
     writeln!(out, "    ld.global.f32   %f_x, [%rd_src];")?;
     writeln!(out, "    sub.rn.f32      %f_diff, %f_x, %f_max;")?;
     writeln!(out, "    mul.rn.f32      %f_log2, %f_diff, {};", PtxF32::from_bits(LOG2_E_F32_BITS))?;
-    writeln!(out, "    {exp_op} %f_e, %f_log2;")?;
+    writeln!(out, "    ex2.approx.f32 %f_e, %f_log2;")?;
     writeln!(out, "    st.global.f32   [%rd_dst], %f_e;")?;
     writeln!(out, "    add.rn.f32      %f_sum, %f_sum, %f_e;")?;
     writeln!(out, "    add.u32         %r_col, %r_col, 1;")?;
@@ -1105,7 +1106,6 @@ fn emit_ptx_map<W: Write>(
     elems: u64,
     cols: u32,
     kind: ElemOp,
-    policy: NumericPolicy,
 ) -> fmt::Result {
     writeln!(out, "    // Elementwise Map (elems={elems}, cols={cols})")?;
     emit_root_pointer_preamble(out, num_inputs)?;
@@ -1119,7 +1119,7 @@ fn emit_ptx_map<W: Write>(
     writeln!(out, "    mov.u32         %r_ctaid_x, %ctaid.x;")?;
     writeln!(out, "    mov.u32         %r_ntid_x, %ntid.x;")?;
     writeln!(out, "    mov.u32         %r_tid_x, %tid.x;")?;
-    writeln!(out, "    mad.lo.u32      %r_idx, %r_ctaid_x, %r_ntid_x, %r_tid_x;")?;
+    emit_grid_coord(out, "x", "%r_idx")?;
     writeln!(out, "    cvt.u64.u32     %rd_idx, %r_idx;")?;
     writeln!(out, "    setp.ge.u64     %p_oob, %rd_idx, {elems};")?;
     writeln!(out, "    @%p_oob bra     MAP_EXIT;")?;
@@ -1132,11 +1132,11 @@ fn emit_ptx_map<W: Write>(
         writeln!(out, "    add.u64         %rd_src_b, %rd_in{bs}, %rd_off;")?;
         writeln!(out, "    ld.global.f32   %f_b, [%rd_src_b];")?;
         emit_ptx_elem_op(
-            out, kind, "%f_res", "%f_a", "%f_b", "%r_row", "%r_col", "%f_tmp", "%p_mask", policy,
+            out, kind, "%f_res", "%f_a", "%f_b", "%r_row", "%r_col", "%f_tmp", "%p_mask",
         )?;
     } else {
         emit_ptx_elem_op(
-            out, kind, "%f_res", "%f_a", "%f_a", "%r_row", "%r_col", "%f_tmp", "%p_mask", policy,
+            out, kind, "%f_res", "%f_a", "%f_a", "%r_row", "%r_col", "%f_tmp", "%p_mask",
         )?;
     }
     writeln!(out, "    add.u64         %rd_dst, %rd_out0, %rd_off;")?;
@@ -1158,7 +1158,7 @@ fn emit_ptx_copy<W: Write>(out: &mut W, num_inputs: usize, slot: usize, elems: u
     writeln!(out, "    mov.u32         %r_ctaid_x, %ctaid.x;")?;
     writeln!(out, "    mov.u32         %r_ntid_x, %ntid.x;")?;
     writeln!(out, "    mov.u32         %r_tid_x, %tid.x;")?;
-    writeln!(out, "    mad.lo.u32      %r_idx, %r_ctaid_x, %r_ntid_x, %r_tid_x;")?;
+    emit_grid_coord(out, "x", "%r_idx")?;
     writeln!(out, "    cvt.u64.u32     %rd_idx, %r_idx;")?;
     writeln!(out, "    setp.ge.u64     %p_oob, %rd_idx, {elems};")?;
     writeln!(out, "    @%p_oob bra     COPY_EXIT;")?;
@@ -1180,7 +1180,6 @@ fn emit_ptx_stencil2d<W: Write>(
     radius: u8,
     boundary: BoundaryMode,
     fused_map: Option<ElemOp>,
-    policy: NumericPolicy,
 ) -> fmt::Result {
     let r = u32::from(radius);
     let diam = r * 2 + 1;
@@ -1202,7 +1201,7 @@ fn emit_ptx_stencil2d<W: Write>(
         "    .reg .u32 %r_ctaid_x, %r_ctaid_y, %r_ntid_x, %r_ntid_y, %r_tid_x, %r_tid_y;"
     )?;
     writeln!(out, "    .reg .u32 %r_x, %r_y, %r_dy, %r_dx, %r_sy, %r_sx, %r_idx;")?;
-    writeln!(out, "    .reg .s32 %s_coord, %s_mod;")?;
+    writeln!(out, "    .reg .s64 %s_coord, %s_mod;")?;
     writeln!(out, "    .reg .u64 %rd_off, %rd_src, %rd_dst;")?;
     writeln!(out, "    .reg .f32 %f_acc, %f_raw, %f_val, %f_tmp;")?;
     writeln!(
@@ -1217,8 +1216,8 @@ fn emit_ptx_stencil2d<W: Write>(
     writeln!(out, "    mov.u32         %r_ntid_y, %ntid.y;")?;
     writeln!(out, "    mov.u32         %r_tid_x, %tid.x;")?;
     writeln!(out, "    mov.u32         %r_tid_y, %tid.y;")?;
-    writeln!(out, "    mad.lo.u32      %r_x, %r_ctaid_x, %r_ntid_x, %r_tid_x;")?;
-    writeln!(out, "    mad.lo.u32      %r_y, %r_ctaid_y, %r_ntid_y, %r_tid_y;")?;
+    emit_grid_coord(out, "x", "%r_x")?;
+    emit_grid_coord(out, "y", "%r_y")?;
     writeln!(out, "    setp.lt.u32     %p_in_x, %r_x, {width};")?;
     writeln!(out, "    setp.lt.u32     %p_in_y, %r_y, {height};")?;
     writeln!(out, "    and.pred        %p_ok, %p_in_x, %p_in_y;")?;
@@ -1240,7 +1239,7 @@ fn emit_ptx_stencil2d<W: Write>(
     writeln!(out, "    ld.global.f32   %f_raw, [%rd_src];")?;
     if let Some(op) = fused_map {
         emit_ptx_elem_op(
-            out, op, "%f_val", "%f_raw", "%f_raw", "%r_sy", "%r_sx", "%f_tmp", "%p_mask", policy,
+            out, op, "%f_val", "%f_raw", "%f_raw", "%r_sy", "%r_sx", "%f_tmp", "%p_mask",
         )?;
     } else {
         writeln!(out, "    mov.f32         %f_val, %f_raw;")?;
@@ -1270,32 +1269,34 @@ fn emit_ptx_boundary_coord<W: Write>(
     boundary: BoundaryMode,
     dst_reg: &str,
 ) -> fmt::Result {
-    let ext = extent.max(1);
-    writeln!(out, "    add.u32         {dst_reg}, {base_reg}, {off_reg};")?;
-    writeln!(out, "    sub.s32         %s_coord, {dst_reg}, {radius};")?;
+    let ext = u64::from(extent.max(1));
+    writeln!(out, "    cvt.s64.u32     %s_coord, {base_reg};")?;
+    writeln!(out, "    cvt.s64.u32     %s_mod, {off_reg};")?;
+    writeln!(out, "    add.s64         %s_coord, %s_coord, %s_mod;")?;
+    writeln!(out, "    sub.s64         %s_coord, %s_coord, {radius};")?;
     match boundary {
         BoundaryMode::Clamp => {
-            writeln!(out, "    max.s32         %s_coord, %s_coord, 0;")?;
-            writeln!(out, "    min.s32         %s_coord, %s_coord, {};", ext - 1)?;
-            writeln!(out, "    mov.u32         {dst_reg}, %s_coord;")
+            writeln!(out, "    max.s64         %s_coord, %s_coord, 0;")?;
+            writeln!(out, "    min.s64         %s_coord, %s_coord, {};", ext - 1)?;
+            writeln!(out, "    cvt.u32.s64     {dst_reg}, %s_coord;")
         }
         BoundaryMode::Wrap => {
-            writeln!(out, "    rem.s32         %s_mod, %s_coord, {ext};")?;
-            writeln!(out, "    setp.lt.s32     %p_neg, %s_mod, 0;")?;
-            writeln!(out, "    add.s32         %s_coord, %s_mod, {ext};")?;
-            writeln!(out, "    selp.s32        %s_mod, %s_coord, %s_mod, %p_neg;")?;
-            writeln!(out, "    mov.u32         {dst_reg}, %s_mod;")
+            writeln!(out, "    rem.s64         %s_mod, %s_coord, {ext};")?;
+            writeln!(out, "    setp.lt.s64     %p_neg, %s_mod, 0;")?;
+            writeln!(out, "    add.s64         %s_coord, %s_mod, {ext};")?;
+            writeln!(out, "    selp.s64        %s_mod, %s_coord, %s_mod, %p_neg;")?;
+            writeln!(out, "    cvt.u32.s64     {dst_reg}, %s_mod;")
         }
         BoundaryMode::Neumann => {
-            let period = ext.saturating_mul(2);
-            writeln!(out, "    rem.s32         %s_mod, %s_coord, {period};")?;
-            writeln!(out, "    setp.lt.s32     %p_neg, %s_mod, 0;")?;
-            writeln!(out, "    add.s32         %s_coord, %s_mod, {period};")?;
-            writeln!(out, "    selp.s32        %s_mod, %s_coord, %s_mod, %p_neg;")?;
-            writeln!(out, "    setp.ge.s32     %p_neg, %s_mod, {ext};")?;
-            writeln!(out, "    sub.s32         %s_coord, {}, %s_mod;", period - 1)?;
-            writeln!(out, "    selp.s32        %s_mod, %s_coord, %s_mod, %p_neg;")?;
-            writeln!(out, "    mov.u32         {dst_reg}, %s_mod;")
+            let period = ext * 2;
+            writeln!(out, "    rem.s64         %s_mod, %s_coord, {period};")?;
+            writeln!(out, "    setp.lt.s64     %p_neg, %s_mod, 0;")?;
+            writeln!(out, "    add.s64         %s_coord, %s_mod, {period};")?;
+            writeln!(out, "    selp.s64        %s_mod, %s_coord, %s_mod, %p_neg;")?;
+            writeln!(out, "    setp.ge.s64     %p_neg, %s_mod, {ext};")?;
+            writeln!(out, "    sub.s64         %s_coord, {}, %s_mod;", period - 1)?;
+            writeln!(out, "    selp.s64        %s_mod, %s_coord, %s_mod, %p_neg;")?;
+            writeln!(out, "    cvt.u32.s64     {dst_reg}, %s_mod;")
         }
     }
 }
@@ -1351,6 +1352,72 @@ mod tests {
     }
 
     #[test]
+    fn ptx_softmax_requires_approximation_permission_and_preserves_subnormals() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut graph = ComputeGraph::new();
+            let input = graph.input(0, Shape::d2(2, 3), ScalarTy::F32, NumericPolicy::STRICT);
+            let mut src = String::new();
+            for policy in [NumericPolicy::STRICT, NumericPolicy::RELAXED] {
+                let softmax = graph.softmax(input, 1, policy);
+                graph.set_output(softmax);
+                let result = emit_compute_ptx(
+                    &graph, None, "softmax", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc),
+                );
+                if policy.fast_exp_ulp == 0 {
+                    assert!(result.is_err());
+                    assert!(src.as_str().is_empty());
+                } else {
+                    result.unwrap();
+                    assert!(src.as_str().contains("ex2.approx.f32 %f_e"));
+                    assert!(!src.as_str().contains(".ftz."));
+                }
+            }
+            src.free();
+            graph.free();
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
+    fn ptx_grid_and_reflection_arithmetic_widen_before_overflow() {
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        let alloc = erased.handle();
+        with alloc = alloc {
+            let mut graph = ComputeGraph::new();
+            let policy = NumericPolicy::STRICT;
+            let input = graph.input(0, Shape::d2(1, u32::MAX), ScalarTy::F32, policy);
+            let mapped = graph.map_unary(input, ElemOp::NegInfMask, policy);
+            let softmax = graph.softmax(input, 0, NumericPolicy::RELAXED);
+            let wide = graph.input(1, Shape::d2(1, 1 << 30), ScalarTy::F32, policy);
+            let stencil = graph.stencil2d(wide, 4, BoundaryMode::Neumann, policy);
+            let mut src = String::new();
+            for (node, conversion) in [
+                (input, "cvt.sat.u32.u64 %r_idx"),
+                (mapped, "cvt.sat.u32.u64 %r_idx"),
+                (softmax, "cvt.sat.u32.u64 %r_row"),
+                (stencil, "cvt.sat.u32.u64 %r_x"),
+            ] {
+                graph.set_output(node);
+                src.clear();
+                emit_compute_ptx(
+                    &graph, None, "wide", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc),
+                ).unwrap();
+                assert!(src.as_str().contains("mad.wide.u32    %rd_off, %r_ctaid_x, %r_ntid_x"));
+                assert!(src.as_str().contains(conversion));
+            }
+            assert!(src.as_str().contains("rem.s64         %s_mod, %s_coord, 2147483648;"));
+            assert!(src.as_str().contains("cvt.u32.s64     %r_sx, %s_mod;"));
+            src.free();
+            graph.free();
+        }
+        counting.assert_empty();
+    }
+
+    #[test]
     fn ptx_matmul_accumulates_outside_shared_tile_and_rejects_unrepresentable_graphs() {
         let counting = Counting::new(TestHeap);
         let erased = Erased::new(&counting);
@@ -1365,6 +1432,7 @@ mod tests {
             let mut src = String::new();
             emit_compute_ptx(&graph, None, "mm", ComputePtxOpts::HOPPER, &mut Sink(&mut src, alloc)).unwrap();
             assert!(src.as_str().contains("@%p_out_ok bra  MM_SHARED;"));
+            assert!(src.as_str().contains("cvt.sat.u32.u64 %r_row, %rd_off;"));
             assert_eq!(src.as_str().matches("%p_tk_done, %r_tk, %r_k_len;").count(), 2);
             assert!(src.as_str().contains("ld.global.f32   %f_bv, [%rd_gb];"));
             assert!(src.as_str().contains("%r_kb, %r_kb, %r_k_len;"));
@@ -1382,7 +1450,8 @@ mod tests {
                 ty: ScalarTy::F32,
                 policy: NumericPolicy::FLASH_F32,
             });
-            for output in [cast, huge, attention] {
+            let exp = graph.map_unary(a, ElemOp::Exp, policy);
+            for output in [cast, huge, attention, exp] {
                 graph.set_output(output);
                 graph.verify().unwrap();
                 assert!(emit_compute_ptx(

@@ -115,6 +115,15 @@ pub struct Dir<'t> {
 }
 
 impl<'t> Dir<'t> {
+    /// Compare a read reply with the exact joined name without allocating.
+    pub fn contains(self, name: RelPath<'_>, place: Place<'_>) -> bool {
+        self.root == place.root && match self.path {
+            None => place.path == name,
+            Some(dir) => place.path.as_str().strip_prefix(dir.as_str())
+                .and_then(|suffix| suffix.strip_prefix('/')) == Some(name.as_str()),
+        }
+    }
+
     /// The path of `name` (an `#include`'s text, itself a [`RelPath`]) in this folder, written
     /// into `out`. The caller must check the joined length against [`RelPath::MOST`].
     pub fn join(self, name: RelPath<'_>, out: &mut String) using alloc: Alloc<'_> {

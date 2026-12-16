@@ -321,6 +321,19 @@ pub fn check_npu_eligible(
         }
         let abi = ane_tensor_abi_for(node.shape);
         let dims = abi.dims();
+        if let ComputeOp::Reduce { input, axis, .. }
+        | ComputeOp::FusedMapReduce { input, axis, .. } = node.op
+        {
+            let shape = graph.node(input).ok_or(NpuIneligibleReason::UnverifiedGraph)?.shape;
+            let reduced = mil_reduction_abi(shape, axis);
+            // A keep_dims reduction can occupy many more padded rows than its
+            // reshaped result. Charge the intermediate only when MIL emits both.
+            if reduced.dims() != dims {
+                required_sram = required_sram
+                    .checked_add(reduced.total_bytes)
+                    .ok_or(NpuIneligibleReason::AbiOverflow)?;
+            }
+        }
         if dims.contains(&0) {
             return Err(NpuIneligibleReason::EmptyTensor { node: id });
         }
@@ -713,6 +726,12 @@ impl fmt::Display for SuffixedVar {
     }
 }
 
+fn mil_reduction_abi(mut shape: Shape, axis: u8) -> AneTensorAbi {
+    // Graph verification proves axis < rank <= 4 for both reduction forms.
+    shape.dims[usize::from(axis)] = 1;
+    ane_tensor_abi_for(shape)
+}
+
 fn emit_mil_reduce<W: Write, X: fmt::Display>(
     ty: &'static str,
     in_shape: Shape,
@@ -723,11 +742,8 @@ fn emit_mil_reduce<W: Write, X: fmt::Display>(
     v: u32,
     out: &mut W,
 ) -> Result<(), AneEmitError> {
-    let in_dims = ane_tensor_abi_for(in_shape).dims();
     let mil_axis = mil_axis_4d(in_shape, axis);
-    let dim_idx = if mil_axis < 0 { 3usize } else { usize::try_from(mil_axis).expect("MIL axis is nonnegative") };
-    let mut red_dims = in_dims;
-    red_dims[dim_idx] = 1;
+    let red_dims = mil_reduction_abi(in_shape, axis).dims();
     let reduce_fn = mil_reduce_op(op);
 
     writeln!(

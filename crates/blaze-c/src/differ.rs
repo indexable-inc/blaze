@@ -183,6 +183,7 @@ fn first_difference_inner<'b>(a: &DeclsView<'b>, b: &DeclsView<'b>, plant: impl 
             check_same(part, Column::Width, f.width, g.width)?;
             let unit = |u: u32, start: u32| if u == NONE { NONE } else { u.wrapping_sub(start) };
             check_same(part, Column::Unit, unit(f.unit, x.units_start), unit(g.unit, y.units_start))?;
+            check_same(part, Column::Position, (f.at, f.len), (g.at, g.len))?;
         }
         let (ua, ub) = (a.units_of(x), b.units_of(y));
         check_same(at, Column::Count, ua.len(), ub.len())?;

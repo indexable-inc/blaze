@@ -78,7 +78,7 @@ pub use import::{
     Expansion, Files, Import, ImportEffect, ImportError, ImportEvent, ImportOpts, ImportState, Imported, import,
 };
 pub use key::{
-    CAbi, CDialect, CSafetyMode, CTarget, Endian, ImportKey, KeyInputs, Read, ReadList, ReadsError, ReadsOpenError, ReadsView,
+    CAbi, CDataModel, CDialect, CSafetyMode, CTarget, Endian, ImportKey, KeyInputs, Read, ReadList, ReadsError, ReadsOpenError, ReadsView,
     RenderKey, RequestKey, Scalar, UnitKey, reads_schema,
 };
 pub use model::{

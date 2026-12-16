@@ -422,6 +422,68 @@ struct AlignedPod {
 #[derive(Copy, Clone, Debug, PartialEq, crate::Pod)]
 struct UnitPod;
 
+#[repr(C)]
+#[derive(Copy, Clone, crate::Pod)]
+struct TuplePod([u8; 0], u32, u32);
+
+#[test]
+fn tuple_pod_has_no_bytes_between_words() {
+    use crate::Pod as _;
+    let value = TuplePod([], 7, 11);
+    let bytes = value.as_bytes();
+    assert_eq!(bytes.len(), 8);
+    assert_eq!(&bytes[..4], &7u32.to_ne_bytes());
+    assert_eq!(&bytes[4..], &11u32.to_ne_bytes());
+}
+
+#[test]
+fn output_partitions_exclude_duplicate_rows_and_planes() {
+    let mut data = [3u32];
+    let raw = RawOut::from_slice(&mut data);
+    let out = crate::compute::Out::new(raw);
+    let alias = crate::compute::Out::new(raw);
+    let zero = uvec3(0, 0, 0);
+    let first = Thread::new_for_tests(zero, zero, zero);
+    out.write(&first, 7);
+    assert_eq!(alias.read(&first), 7);
+    for pos in [uvec3(0, 1, 0), uvec3(0, 0, 1)] {
+        let t = Thread::new_for_tests(pos, zero, pos);
+        assert!(!out.try_write(&t, 11));
+        if pos.z != 0 {
+            assert!(!out.write_2d(&t, 1, 1, 13));
+            assert!(!out.write_tile(&t, Tiles::<1, 1>::new(), 0, 0, 1, 1, 17));
+        }
+    }
+    assert_eq!(data, [7]);
+}
+
+#[test]
+#[should_panic(expected = "Out::write outside first row")]
+fn higher_rows_cannot_overwrite_first_row() {
+    let mut data = [0u32];
+    let zero = uvec3(0, 0, 0);
+    let row = Thread::new_for_tests(uvec3(0, 1, 0), zero, zero);
+    crate::compute::Out::from_slice(&mut data).write(&row, 1);
+}
+
+#[test]
+#[should_panic(expected = "Out::read outside first row")]
+fn higher_planes_cannot_read_first_row() {
+    let mut data = [0u32];
+    let zero = uvec3(0, 0, 0);
+    let plane = Thread::new_for_tests(uvec3(0, 0, 1), zero, zero);
+    let _ = crate::compute::Out::from_slice(&mut data).read(&plane);
+}
+
+#[test]
+#[should_panic(expected = "Out::write_chunk outside first row")]
+fn higher_rows_cannot_reuse_first_row_chunks() {
+    let mut data = [0u32];
+    let zero = uvec3(0, 0, 0);
+    let row = Thread::new_for_tests(uvec3(0, 1, 0), zero, zero);
+    crate::compute::Out::from_slice(&mut data).write_chunk(&row, Chunks::<1>::new(), 0, 1);
+}
+
 #[derive(Copy, Clone, Debug, crate::Varyings)]
 struct IntVaryings {
     pos: Position,
@@ -444,7 +506,8 @@ fn tuple_3d_cs(t: Thread, out: &RawOut<UVec3>) {
     let g = t.global();
     let idx = ((g.z * 4 + g.y) * 4 + g.x) as usize;
     if idx < out.len() {
-        // SAFETY: Each 3D thread writes its unique flattened index `idx`.
+        // SAFETY: This test launches a single 4×4×2 group, so the checked
+        // row-major index is unique across all 32 lanes.
         unsafe { out.write(idx, g) };
     }
 }
@@ -952,6 +1015,10 @@ fn cpu_tlas_and_inline_ray_query_triangles_culling_and_procedural() {
         }
     }
     assert!(saw_near);
+    let mut accepted = RayQuery::with_mask(&tlas, ray, RayFlags::NONE, 0x01);
+    assert!(matches!(accepted.proceed(), Some(Candidate::Triangle(_))));
+    accepted.commit();
+    assert_eq!(accepted.committed().expect("accepted near triangle").instance_custom_index, 100);
     let committed = q_alpha.committed().expect("fell through to opaque far_tri");
     assert_eq!(committed.instance_custom_index, 200);
     assert!((committed.t - 4.0).abs() < 1e-5);
@@ -967,7 +1034,10 @@ fn cpu_tlas_and_inline_ray_query_triangles_culling_and_procedural() {
             saw_proc = true;
             assert_eq!((instance_custom_index, primitive_index), (300, 42));
             assert!((tmin - 4.5).abs() < 1e-5 && (tmax - 6.0).abs() < 1e-5);
+            q_proc.commit_at(f32::NAN);
+            assert!(q_proc.committed().is_none());
             q_proc.commit_at(5.25);
+            q_proc.commit_at(5.5);
         }
     }
     assert!(saw_proc);
@@ -1125,7 +1195,7 @@ fn structured_ir_emits_valid_msl24_and_wgsl_matching_entry_desc() {
     );
     assert!(msl_src.contains("device uint2* acc [[buffer(4)]]"));
     assert!(msl_src.contains("constant uint* _gpu_sizes [[buffer(5)]]"));
-    assert!(msl_src.contains("threadgroup_barrier(mem_flags::mem_threadgroup);"));
+    assert!(msl_src.contains("threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"));
     assert!(msl_src.contains("(_gpu_sizes[2] / 8u)"));
 
     // Emit WGSL directly into a zero-heap stack buffer!
@@ -1148,6 +1218,7 @@ fn structured_ir_emits_valid_msl24_and_wgsl_matching_entry_desc() {
     assert!(wgsl_src.contains("@compute @workgroup_size(8, 8, 1)"));
     assert!(wgsl_src.contains("@group(0) @binding(1) var scene: acceleration_structure;"));
     assert!(wgsl_src.contains("workgroupBarrier();"));
+    assert!(wgsl_src.contains("storageBarrier();"));
     assert!(wgsl_src.contains("arrayLength(&acc)"));
 }
 
@@ -1401,6 +1472,7 @@ fn scale_ir_cs(t: Thread, src: &[f32], out: &RawOut<f32>) {
     let idx: u32 = t.global().x;
     if idx < out.len() as u32 {
         let v: f32 = at(src, idx) * 2.0 + 1.0;
+        // SAFETY: The test launches a 1D grid, so each in-bounds global x is unique.
         unsafe {
             out.write(idx as usize, v);
         }
@@ -1409,9 +1481,11 @@ fn scale_ir_cs(t: Thread, src: &[f32], out: &RawOut<f32>) {
 
 #[crate::kernel(ir, threads = (8, 8))]
 fn barrier_ir_cs(t: Thread, group_out: &RawOut<u32>) {
-    let idx: u32 = t.global().x + t.local().y;
+    let idx: u32 = t.global().x * 8u32 + t.local().y;
     crate::workgroup_barrier();
     if idx < group_out.len() as u32 {
+        // SAFETY: The test launches one 8×8 group. Each x owns eight consecutive
+        // elements, one per local y, with the bounds check above.
         unsafe {
             group_out.write(idx as usize, t.group().x);
         }
@@ -1429,6 +1503,10 @@ fn kernel_ir_attribute_emits_compute_ir_body_for_msl_and_wgsl() {
     let raw = RawOut::from_slice(&mut dst);
     crate::cpu::dispatch_compute(grid, |t| scale_ir_cs(t, &src, raw));
     assert_eq!(dst, [3.0, 6.0, -5.0, 9.0, 11.0]);
+    let mut groups = [u32::MAX; 64];
+    let raw_groups = RawOut::from_slice(&mut groups);
+    crate::cpu::dispatch_compute(Grid::cover_2d(8, 8, uvec2(8, 8)), |t| barrier_ir_cs(t, raw_groups));
+    assert_eq!(groups, [0; 64]);
 
     // 2. Verify `IR_BODY` was auto-generated for both `(threads = 64, ir)` and `(ir, threads = (8, 8))`.
     assert!(!scale_ir_cs::IR_BODY.is_empty());
@@ -1461,7 +1539,7 @@ fn kernel_ir_attribute_emits_compute_ir_body_for_msl_and_wgsl() {
     assert!(msl_s.contains("(_gpu_sizes[1] / 4u)"));
     assert!(msl_s.contains("out[idx] = v;"));
     assert!(msl_s.contains("kernel void barrier_ir_cs("));
-    assert!(msl_s.contains("threadgroup_barrier(mem_flags::mem_threadgroup);"));
+    assert!(msl_s.contains("threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"));
     assert!(msl_s.contains("t_local.y"));
     assert!(msl_s.contains("group_out[idx] = t_group.x;"));
 
@@ -1475,6 +1553,7 @@ fn kernel_ir_attribute_emits_compute_ir_body_for_msl_and_wgsl() {
     assert!(wgsl_s.contains("out[idx] = v;"));
     assert!(wgsl_s.contains("@compute @workgroup_size(8, 8, 1)"));
     assert!(wgsl_s.contains("workgroupBarrier();"));
+    assert!(wgsl_s.contains("storageBarrier();"));
     assert!(wgsl_s.contains("group_out[idx] = t_group.x;"));
     assert!(!wgsl_s.contains("_gpu_sizes"), "unused _gpu_sizes omitted in WGSL");
 }
@@ -2304,6 +2383,8 @@ fn fft128_sram_ir_cs(
         workgroup_barrier();
     }
 
+    // SAFETY: This single-group FFT fixture assigns each of the 128 lanes
+    // its own local x in both destinations. RawOut checks both bounds.
     unsafe {
         dst_re.write(tid as usize, s_re[tid as usize]);
         dst_im.write(tid as usize, s_im[tid as usize]);
@@ -2317,6 +2398,8 @@ fn turbofish_shared_ir_cs(t: Thread, out: &RawOut<Vec4>) {
     tile[tid as usize] = vec4(to_f32(tid), 1.0, 2.0, 3.0);
     workgroup_barrier();
     let v: Vec4 = tile[(tid ^ 1u32) as usize];
+    // SAFETY: This fixture uses one 32-lane group. Each lane owns its
+    // local x in the output, with bounds checked by RawOut.
     unsafe {
         out.write(tid as usize, v);
     }
@@ -2420,7 +2503,7 @@ fn threadgroup_shared_memory_and_radix2_fft128_cpu_and_gpu_ir() {
         "MSL missing threadgroup tile: {msl_src}"
     );
     assert!(
-        msl_src.contains("threadgroup_barrier(mem_flags::mem_threadgroup);"),
+        msl_src.contains("threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"),
         "MSL missing threadgroup_barrier: {msl_src}"
     );
     assert!(
@@ -3083,4 +3166,109 @@ fn compound_operators_and_qualified_signed_splat_reach_both_shaders() {
     }
     assert!(msl.as_str().contains("return int3(int(x), int(x), int(x));"));
     assert!(wgsl.as_str().contains("return vec3<i32>(i32(x), i32(x), i32(x));"));
+}
+
+#[test]
+fn shader_writer_appends_whole_utf8_strings_only() {
+    use core::fmt::Write;
+    let mut out = crate::emit::StackWriter::<3>::new();
+    out.write_str("é").unwrap();
+    assert!(out.write_str("é").is_err());
+    assert_eq!(out.as_str(), "é");
+    out.clear();
+    out.write_str("水").unwrap();
+    assert_eq!(out.as_str(), "水");
+}
+
+#[test]
+fn unified_root_requires_a_real_record_and_matching_stage_fields() {
+    use crate::emit::StackWriter;
+    use crate::{RootField, RootFieldTy, UnifiedKernelDesc, UnifiedKernelKind, emit_unified_msl, emit_unified_wgsl};
+    let field = RootField { name: "value", ty: RootFieldTy::F32 };
+    let root = UnifiedKernelDesc {
+        name: "kernel_main",
+        kind: UnifiedKernelKind::Compute { workgroup: [1, 1, 1] },
+        root_struct_name: "Root",
+        root_fields: &[field],
+        raster: None,
+        body: "",
+    };
+    for invalid in [
+        UnifiedKernelDesc { root_fields: &[], ..root },
+        UnifiedKernelDesc { root_fields: &[field, field], ..root },
+        UnifiedKernelDesc { root_fields: &[RootField { name: "", ..field }], ..root },
+        UnifiedKernelDesc { kind: UnifiedKernelKind::ProgrammableVertex { vertex_ptr_field: "value" }, ..root },
+        UnifiedKernelDesc { kind: UnifiedKernelKind::BindlessFragment { tex_base_field: "missing" }, ..root },
+    ] {
+        let mut out = StackWriter::<2048>::new();
+        assert!(emit_unified_msl(&invalid, &mut out).is_err());
+        assert!(emit_unified_wgsl(&invalid, &mut out).is_err());
+        assert!(out.is_empty());
+    }
+}
+
+#[test]
+fn symbolic_shader_preserves_workgroup_storage_visibility() {
+    use crate::emit::{IrExpr, IrFn, IrFnParam, IrStmt, IrTy, StackWriter};
+    let f = IrFn {
+        name: "identity",
+        params: &[IrFnParam { name: "x", ty: IrTy::F32 }],
+        ret: IrTy::F32,
+        body: &[IrStmt::WorkgroupBarrier, IrStmt::Return(Some(IrExpr::Var("x")))],
+    };
+    let mut out = StackWriter::<1024>::new();
+    crate::emit_msl_symbolic_grad(&f, "x", &mut out).unwrap();
+    assert!(out.as_str().contains("threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);"));
+    out.clear();
+    crate::emit_wgsl_symbolic_grad(&f, "x", &mut out).unwrap();
+    assert!(out.as_str().contains("workgroupBarrier();\n    storageBarrier();"));
+}
+
+#[test]
+fn symbolic_primals_keep_ieee_operations_and_special_literal_bits() {
+    use crate::emit::{IrBinOp, IrExpr, IrTy, StackWriter};
+    use crate::{DiffArena, DiffLang};
+    use core::fmt::Write;
+    let mut arena = DiffArena::new();
+    let zero = arena.lit_f32(0.0).unwrap();
+    let neg = arena.neg(zero).unwrap();
+    let pair = arena.construct(IrTy::Vec2, &[zero, neg]).unwrap();
+    let y = arena.field(pair, "y").unwrap();
+    assert_eq!(arena.eval(y, &[]).unwrap().as_f32().unwrap().to_bits(), (-0.0f32).to_bits());
+    let dot = IrExpr::Call("dot", &[
+        IrExpr::Construct(IrTy::Vec2, &[IrExpr::LitF32(0.0), IrExpr::LitF32(0.0)]),
+        IrExpr::Construct(IrTy::Vec2, &[IrExpr::LitF32(f32::INFINITY), IrExpr::LitF32(1.0)]),
+    ]);
+    let product = arena.lower_expr(&dot, &crate::diff::TypeEnv::new()).unwrap();
+    assert!(arena.eval(product, &[]).unwrap().as_f32().unwrap().is_nan());
+    let inf = arena.lit_f32(f32::INFINITY).unwrap();
+    for (op, a, b) in [(IrBinOp::Mul, zero, inf), (IrBinOp::Sub, inf, inf), (IrBinOp::Div, zero, zero)] {
+        let id = arena.binary(op, a, b).unwrap();
+        assert!(arena.eval(id, &[]).unwrap().as_f32().unwrap().is_nan());
+    }
+    let sum = arena.binary(IrBinOp::Add, neg, zero).unwrap();
+    assert_eq!(arena.eval(sum, &[]).unwrap().as_f32().unwrap().to_bits(), 0);
+    let nan = arena.lit_f32(f32::from_bits(0xffc0_1234)).unwrap();
+    let min = arena.lit_i32(i32::MIN).unwrap();
+    let n = arena.lit_i32(-2).unwrap();
+    let neg_n = arena.neg(n).unwrap();
+    for (lang, cast, minimum, negated) in [
+        (DiffLang::Msl, "as_type<float>", "(-2147483647 - 1)", "(- -2)"),
+        (DiffLang::Wgsl, "bitcast<f32>", "(-2147483647i - 1i)", "(- -2i)"),
+    ] {
+        let mut out = StackWriter::<64>::new();
+        for (id, bits) in [(neg, 0x8000_0000u32), (inf, 0x7f80_0000), (nan, 0xffc0_1234)] {
+            out.clear();
+            arena.emit_expr(lang, id, &mut out).unwrap();
+            let mut expected = StackWriter::<64>::new();
+            write!(&mut expected, "{cast}({bits}u)").unwrap();
+            assert_eq!(out.as_str(), expected.as_str());
+        }
+        out.clear();
+        arena.emit_expr(lang, min, &mut out).unwrap();
+        assert_eq!(out.as_str(), minimum);
+        out.clear();
+        arena.emit_expr(lang, neg_n, &mut out).unwrap();
+        assert_eq!(out.as_str(), negated);
+    }
 }

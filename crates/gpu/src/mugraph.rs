@@ -1145,19 +1145,18 @@ fn candidate(
     let mut score_producers = [None; 2];
     // Both the SoftMax and its scores must be private to this product for the
     // score producers to become tile-local.
-    if let Rewrite::Attention { qk, .. } = rewrite
-        && let MuOp::MatMul { lhs, .. } = graph.ops[node.index()]
-        && single_consumer(graph, lhs)
-        && single_consumer(graph, qk)
-    {
-        if !matches!(graph.ops[qk.index()], MuOp::Input { .. }) {
-            score_producers[0] = Some(qk);
-        }
-        if let MuOp::ElemWise { op: ElemOp::Scale { .. }, lhs, .. } = graph.ops[qk.index()]
-            && matches!(graph.ops[lhs.index()], MuOp::MatMul { .. })
-            && single_consumer(graph, lhs)
+    if let Rewrite::Attention { qk, .. } = rewrite {
+        if matches!(graph.ops[node.index()], MuOp::MatMul { lhs, .. } if single_consumer(graph, lhs))
+            && single_consumer(graph, qk)
         {
-            score_producers[1] = Some(lhs);
+            if !matches!(graph.ops[qk.index()], MuOp::Input { .. }) {
+                score_producers[0] = Some(qk);
+            }
+            if let MuOp::ElemWise { op: ElemOp::Scale { .. }, lhs, .. } = graph.ops[qk.index()] {
+                if matches!(graph.ops[lhs.index()], MuOp::MatMul { .. }) && single_consumer(graph, lhs) {
+                    score_producers[1] = Some(lhs);
+                }
+            }
         }
     }
     let old_output = graph.output.ok_or(MuGraphError::ShapeMismatch)?;
@@ -1173,10 +1172,10 @@ fn candidate(
                 None => (MemLevel::Register, policy.register(shape)),
             };
         }
-        if let Rewrite::Place { id: placed, level: next, layout: tile } = rewrite
-            && placed == id
-        {
-            (level, layout) = (next, tile);
+        if let Rewrite::Place { id: placed, level: next, layout: tile } = rewrite {
+            if placed == id {
+                (level, layout) = (next, tile);
+            }
         }
         if matches!(rewrite, Rewrite::StageOperand { src, .. } if src == id) {
             (level, layout) = (MemLevel::Register, policy.register(shape));

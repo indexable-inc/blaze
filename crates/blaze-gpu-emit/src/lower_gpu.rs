@@ -489,9 +489,9 @@ pub fn detect_coop_matmul_chain(
         let in_elem = module.val_ty(input).and_then(extract_elem_scalar)?;
         let out_val = module.first_output(nid)?;
         let out_elem = module.val_ty(out_val).and_then(extract_elem_scalar)?;
-        if !matches!(in_elem, ScalarTy::F32 | ScalarTy::I32)
-            || !matches!(out_elem, ScalarTy::F32 | ScalarTy::I32)
-        {
+        // This AIR path uses the same type for both operands. MPP accepts
+        // i32 as an i8 product destination, never as the next left operand.
+        if in_elem != ScalarTy::F32 || out_elem != ScalarTy::F32 {
             return None;
         }
 
@@ -531,17 +531,6 @@ pub fn detect_coop_matmul_chain(
     Some(CoopMatmulChain { stage_count, stages })
 }
 
-#[inline]
-fn msl_coop_elem_name(ty: ScalarTy) -> Result<&'static str, LowerGpuError> {
-    match ty {
-        ScalarTy::F32 => Ok("float"),
-        ScalarTy::I32 => Ok("int"),
-        other => {
-            Err(LowerGpuError::UnsupportedType { ty: other, target: "MSL 4.1 cooperative_tensor" })
-        }
-    }
-}
-
 /// Emits a live Metal 4.1 (`-std=metal4.1`) direct-chained `cooperative_tensor` kernel from a
 /// verified AIR chained [`NodeKind::Tile`] matmul-bridge-matmul pipeline using
 /// `is_compatible_as_left_input` + `get_left_input_cooperative_tensor` with zero `threadgroup` spills.
@@ -576,18 +565,6 @@ pub fn emit_msl41_coop_chain(
         if n.is_empty() { "air_msl41_coop_chain" } else { n }
     });
     let stages = chain.stages();
-    let Some(&first) = stages.first() else {
-        return Err(LowerGpuError::UnsupportedMslCoopChain {
-            what: "chained AIR Tile matmul pipeline has no stages",
-        });
-    };
-    let Some(&last) = stages.last() else {
-        return Err(LowerGpuError::UnsupportedMslCoopChain {
-            what: "chained AIR Tile matmul pipeline has no stages",
-        });
-    };
-    let first_in_ty = msl_coop_elem_name(first.input_elem)?;
-    let last_out_ty = msl_coop_elem_name(last.output_elem)?;
     let has_softmax =
         stages.iter().any(|st| matches!(st.bridge_after, CoopBridgeOp::ScaleSoftmax { .. }));
 
@@ -604,17 +581,12 @@ pub fn emit_msl41_coop_chain(
     out.push_str("kernel void ");
     out.push_str(entry_name);
     out.push_str("(\n");
-    out.push_str("    tensor<device ");
-    out.push_str(first_in_ty);
-    out.push_str(", dextents<int32_t, 2>> t_lhs [[buffer(0)]],\n");
+    out.push_str("    tensor<device float, dextents<int32_t, 2>> t_lhs [[buffer(0)]],\n");
 
     let mut buf_slot = 1u32;
     let mut rhs_idx_u32 = 0u32;
-    for st in stages.iter() {
-        let rhs_ty = msl_coop_elem_name(st.input_elem)?;
-        out.push_str("    tensor<device ");
-        out.push_str(rhs_ty);
-        out.push_str(", dextents<int32_t, 2>> t_rhs_");
+    for _ in stages.iter() {
+        out.push_str("    tensor<device float, dextents<int32_t, 2>> t_rhs_");
         push_u32(&mut out, rhs_idx_u32);
         out.push_str(" [[buffer(");
         push_u32(&mut out, buf_slot);
@@ -623,9 +595,7 @@ pub fn emit_msl41_coop_chain(
         rhs_idx_u32 += 1;
     }
 
-    out.push_str("    tensor<device ");
-    out.push_str(last_out_ty);
-    out.push_str(", dextents<int32_t, 2>> t_out [[buffer(");
+    out.push_str("    tensor<device float, dextents<int32_t, 2>> t_out [[buffer(");
     push_u32(&mut out, buf_slot);
     out.push_str(")]],\n");
     buf_slot += 1;
@@ -643,7 +613,7 @@ pub fn emit_msl41_coop_chain(
     for (idx, st) in stages.iter().enumerate() {
         let idx_u32 = stage_idx_u32;
         stage_idx_u32 += 1;
-        let acc_ty = msl_coop_elem_name(st.output_elem)?;
+        let acc_ty = "float";
         out.push_str("    constexpr auto _bz_desc_");
         push_u32(&mut out, idx_u32);
         out.push_str(" = mpp::tensor_ops::matmul2d_descriptor(\n        ");
@@ -657,7 +627,7 @@ pub fn emit_msl41_coop_chain(
         );
         out.push_str("    mpp::tensor_ops::matmul2d<_bz_desc_");
         push_u32(&mut out, idx_u32);
-        out.push_str(", mpp::tensor_ops::execution_simdgroup> _bz_mm_");
+        out.push_str(", metal::execution_simdgroup> _bz_mm_");
         push_u32(&mut out, idx_u32);
         out.push_str(";\n");
 
@@ -668,18 +638,18 @@ pub fn emit_msl41_coop_chain(
             out.push_str("    _bz_mm_0.run(t_lhs, t_rhs_0, _bz_ct_0);\n");
         } else {
             let prev_u32 = idx_u32 - 1;
-            out.push_str("    static_assert(_bz_mm_");
+            // MPP's compatibility query is a runtime predicate. The three
+            // operand types cannot be deduced from the producer tensor.
+            out.push_str("    if (!_bz_mm_");
             push_u32(&mut out, idx_u32);
-            out.push_str(".is_compatible_as_left_input(_bz_ct_");
+            out.push_str(".is_compatible_as_left_input<float, float, float>(_bz_ct_");
             push_u32(&mut out, prev_u32);
-            out.push_str(
-                "), \"Metal 4.1 direct cooperative_tensor handoff requires layout compatibility\");\n",
-            );
+            out.push_str(")) { return; }\n");
             out.push_str("    auto _bz_ct_left_");
             push_u32(&mut out, idx_u32);
             out.push_str(" = _bz_mm_");
             push_u32(&mut out, idx_u32);
-            out.push_str(".get_left_input_cooperative_tensor(_bz_ct_");
+            out.push_str(".get_left_input_cooperative_tensor<float, float, float>(_bz_ct_");
             push_u32(&mut out, prev_u32);
             out.push_str(");\n");
             out.push_str("    auto _bz_ct_");
@@ -721,69 +691,9 @@ pub fn emit_msl41_coop_chain(
                     out.push_str("(0));\n    }\n");
                 }
                 CoopBridgeOp::ScaleSoftmax { scale_bits } => {
-                    let scale_f = f32::from_bits(scale_bits);
-                    out.push_str("    float _bz_local_max_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(" = -INFINITY;\n");
-                    out.push_str("    for (int _bz_i = 0; _bz_i < _bz_ct_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(".get_capacity(); ++_bz_i) {\n");
-                    out.push_str("        float _bz_s = float(_bz_ct_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str("[_bz_i]) * (_bz_scale * ");
-                    push_f32_lit(&mut out, scale_f, GpuLang::Msl);
-                    out.push_str(");\n");
-                    out.push_str("        _bz_ct_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str("[_bz_i] = ");
-                    out.push_str(acc_ty);
-                    out.push_str("(_bz_s);\n");
-                    out.push_str("        _bz_local_max_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(" = metal::max(_bz_local_max_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(", _bz_s);\n    }\n");
-                    out.push_str("    float _bz_row_max_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(" = simd_max(_bz_local_max_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(");\n");
-                    out.push_str("    float _bz_local_sum_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(" = 0.0f;\n");
-                    out.push_str("    for (int _bz_i = 0; _bz_i < _bz_ct_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(".get_capacity(); ++_bz_i) {\n");
-                    out.push_str("        float _bz_e = metal::exp(float(_bz_ct_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str("[_bz_i]) - _bz_row_max_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(");\n");
-                    out.push_str("        _bz_ct_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str("[_bz_i] = ");
-                    out.push_str(acc_ty);
-                    out.push_str("(_bz_e);\n");
-                    out.push_str("        _bz_local_sum_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(" += _bz_e;\n    }\n");
-                    out.push_str("    float _bz_inv_sum_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(" = 1.0f / simd_sum(_bz_local_sum_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(");\n");
-                    out.push_str("    for (int _bz_i = 0; _bz_i < _bz_ct_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(".get_capacity(); ++_bz_i) {\n");
-                    out.push_str("        _bz_ct_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str("[_bz_i] = ");
-                    out.push_str(acc_ty);
-                    out.push_str("(float(_bz_ct_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str("[_bz_i]) * _bz_inv_sum_");
-                    push_u32(&mut out, idx_u32);
-                    out.push_str(");\n    }\n");
+                    crate::msl_coop::emit_row_softmax(
+                        &mut out, Some(idx_u32), acc_ty, Some(scale_bits),
+                    );
                 }
             }
         }
@@ -2478,7 +2388,7 @@ fn emit_fused_pipeline(
             push_indent(out, cur_indent);
             push_val(out, acc_val);
             out.push_str(" = ");
-            emit_monoid_expr(out, op, acc_val, nid, current);
+            emit_monoid_expr(out, op, acc_val, nid, current, acc_scalar, lang);
             out.push_str(";\n");
         }
         FusedSink::Scan { op, out_buf, inclusive, .. } => {
@@ -2494,7 +2404,7 @@ fn emit_fused_pipeline(
             push_indent(out, cur_indent);
             push_val(out, acc_val);
             out.push_str(" = ");
-            emit_monoid_expr(out, op, acc_val, nid, current);
+            emit_monoid_expr(out, op, acc_val, nid, current, acc_scalar, lang);
             out.push_str(";\n");
             if inclusive {
                 push_indent(out, cur_indent);
@@ -2571,6 +2481,8 @@ fn emit_monoid_expr(
     acc: ValId,
     nid: NodeId,
     current: Option<ValId>,
+    scalar: ScalarTy,
+    lang: GpuLang,
 ) using alloc: Alloc<'_> {
     match op {
         MonoidOp::Add => {
@@ -2583,15 +2495,34 @@ fn emit_monoid_expr(
             out.push_str(" * ");
             push_fused_value(out, nid, current);
         }
-        MonoidOp::Min => {
-            out.push_str("min(");
-            push_val(out, acc);
-            out.push_str(", ");
+        MonoidOp::Min | MonoidOp::Max if scalar == ScalarTy::F32 => {
+            // MonoidOp::combine_f32 propagates NaNs and takes the right operand
+            // on a tie. Select the bits so the sign of a tied zero survives.
+            let (bits, float) = match lang {
+                GpuLang::Msl => ("as_type<uint>(", "as_type<float>("),
+                GpuLang::Wgsl => ("bitcast<u32>(", "bitcast<f32>("),
+            };
+            out.push_str(float);
+            out.push_str("select(select(");
+            out.push_str(bits);
             push_fused_value(out, nid, current);
-            out.push_str(")");
+            out.push_str("), ");
+            out.push_str(bits);
+            push_val(out, acc);
+            out.push_str("), ");
+            push_val(out, acc);
+            out.push_str(if op == MonoidOp::Min { " < " } else { " > " });
+            push_fused_value(out, nid, current);
+            out.push_str("), 0x7fc00000u, (");
+            out.push_str(bits);
+            push_val(out, acc);
+            out.push_str(") & 0x7fffffffu) > 0x7f800000u || (");
+            out.push_str(bits);
+            push_fused_value(out, nid, current);
+            out.push_str(") & 0x7fffffffu) > 0x7f800000u))");
         }
-        MonoidOp::Max => {
-            out.push_str("max(");
+        MonoidOp::Min | MonoidOp::Max => {
+            out.push_str(if op == MonoidOp::Min { "min(" } else { "max(" });
             push_val(out, acc);
             out.push_str(", ");
             push_fused_value(out, nid, current);
@@ -2849,19 +2780,30 @@ fn emit_simple_stmt(
             push_indent(out, indent);
             emit_decl_prefix(out, lang, ty_s, ov, true);
             match op {
-                BinaryOp::Min => {
-                    out.push_str("min(");
+                BinaryOp::Min | BinaryOp::Max => {
+                    // Unlike reductions, these follow LIR FminNum/FmaxNum.
+                    // Test NaN bits in WGSL before selecting the numeric operand.
+                    let numeric = dst_ty == AirGpuTy::F32;
+                    if numeric {
+                        out.push_str(match lang {
+                            GpuLang::Msl => "f",
+                            GpuLang::Wgsl => "select(select(",
+                        });
+                    }
+                    out.push_str(if op == BinaryOp::Min { "min(" } else { "max(" });
                     push_val(out, lhs);
                     out.push_str(", ");
                     push_val(out, rhs);
                     out.push_str(")");
-                }
-                BinaryOp::Max => {
-                    out.push_str("max(");
-                    push_val(out, lhs);
-                    out.push_str(", ");
-                    push_val(out, rhs);
-                    out.push_str(")");
+                    if numeric && lang == GpuLang::Wgsl {
+                        for (value, other) in [(lhs, rhs), (rhs, lhs)] {
+                            out.push_str(", ");
+                            push_val(out, value);
+                            out.push_str(", (bitcast<u32>(");
+                            push_val(out, other);
+                            out.push_str(") & 0x7fffffffu) > 0x7f800000u)");
+                        }
+                    }
                 }
                 BinaryOp::Rem
                     if lang == GpuLang::Msl
@@ -3986,6 +3928,58 @@ mod tests {
     }
 
     #[test]
+    fn scalar_extrema_choose_the_numeric_operand() {
+        use super::{GpuLang, String, emit_simple_stmt};
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let mut m = AirGpuModule::new();
+            let f = (AirGpuTy::F32, Uniformity::Uniform, EffectMask::PURE);
+            let root = m.create_region(RegionKind::FuncRoot, &[f, f, f]);
+            let params = m.region_params(root);
+            let mut out = String::new();
+            for (op, expected) in [(BinaryOp::Min, "fmin("), (BinaryOp::Max, "fmax(")] {
+                let kind = NodeKind::Binary { op, lhs: params[0], rhs: params[1] };
+                emit_simple_stmt(&m, &mut out, kind, &[params[2]], 0, GpuLang::Msl)
+                    .expect("Metal scalar extrema");
+                assert!(out.as_str().contains(expected));
+                out.clear();
+                emit_simple_stmt(&m, &mut out, kind, &[params[2]], 0, GpuLang::Wgsl)
+                    .expect("WGSL scalar extrema");
+                assert!(out.as_str().contains("select(select("));
+                assert_eq!(out.as_str().matches("& 0x7fffffffu) > 0x7f800000u").count(), 2);
+                out.clear();
+            }
+            out.free();
+            m.free();
+        }
+        assert_eq!(counting.live(), 0);
+    }
+
+    #[test]
+    fn fused_extrema_propagate_nan_and_choose_right_bits_on_ties() {
+        use super::{GpuLang, MonoidOp, NodeId, String, ValId, emit_monoid_expr};
+        let counting = Counting::new(TestHeap);
+        let erased = Erased::new(&counting);
+        with alloc = erased.handle() {
+            let mut out = String::new();
+            for (lang, prefix, input, cmp, op) in [
+                (GpuLang::Wgsl, "bitcast<f32>", None, "v1 < f_cur2", MonoidOp::Min),
+                (GpuLang::Msl, "as_type<float>", Some(ValId(3)), "v1 > v3", MonoidOp::Max),
+            ] {
+                emit_monoid_expr(&mut out, op, ValId(1), NodeId(2), input, ScalarTy::F32, lang);
+                assert!(out.as_str().starts_with(prefix));
+                assert!(out.as_str().contains(cmp));
+                assert!(out.as_str().contains("0x7fc00000u"));
+                assert_eq!(out.as_str().matches("& 0x7fffffffu) > 0x7f800000u").count(), 2);
+                out.clear();
+            }
+            out.free();
+        }
+        assert_eq!(counting.live(), 0);
+    }
+
+    #[test]
     fn barriers_order_shared_and_storage_memory() {
         use super::{BarrierScope, GpuLang, String, ValId, emit_simple_stmt};
         let counting = Counting::new(TestHeap);
@@ -4320,8 +4314,13 @@ mod tests {
                 .expect("emit_msl lowers fused attention chain to MSL 4.1");
             let sa = attn_msl.as_str();
             assert!(braces_balanced(sa), "unbalanced braces in attention MSL 4.1:\n{sa}");
-            assert!(sa.contains("get_left_input_cooperative_tensor"));
-            assert!(sa.contains("simd_max(") && sa.contains("simd_sum("));
+            assert!(sa.contains("metal::execution_simdgroup> _bz_mm_1"));
+            assert!(sa.contains("if (!_bz_mm_1.is_compatible_as_left_input<float, float, float>(_bz_ct_0))"));
+            assert!(sa.contains("get_left_input_cooperative_tensor<float, float, float>(_bz_ct_0)"));
+            assert!(sa.contains("reduce_rows(scores, rows, reduction_operation::max"));
+            assert!(sa.contains("reduce_rows(scores, rows, reduction_operation::sum"));
+            assert!(sa.contains("decltype(t_lhs), decltype(t_rhs_0), Elem>()"));
+            assert_eq!(sa.matches("rows.map_iterator(it)").count(), 2);
             assert!(!sa.contains("threadgroup "));
 
             attn_msl.free();
