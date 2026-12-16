@@ -400,7 +400,7 @@ mod tests {
         let verified = blaze_lir::VerifiedFunc::new(func).unwrap();
         let opts = OptRecordAbiOpts::for_machine_fast(Machine { arch: Arch::X86_64, os: Os::Linux, features: 0 });
         assert_eq!(CanarySource::for_target(Arch::X86_64, false), Some(CanarySource::X86_64FsSegment { offset: 0x28 }));
-        let emitted = emit_opt_record_with_stack_protector(
+        let mut emitted = emit_opt_record_with_stack_protector(
             verified.verified(), &NoNames, &RoutinePlaces::NONE, opts, &[], StackProtectorMode::Strong, alloc,
         ).unwrap().record;
         assert!(emitted.code.windows(13).any(|bytes| bytes == [0x64, 0x4c, 0x8b, 0x1c, 0x25, 0x28, 0, 0, 0, 0x4c, 0x89, 0x5d, 0xf8]));
@@ -411,9 +411,8 @@ mod tests {
         let cold = reloc.at as usize - 2;
         assert_eq!(&emitted.code[cold..], &[0xff, 0x15, 0, 0, 0, 0, 0x0f, 0x0b]);
         assert!(checked_return(&emitted.code, 0xf8, cold));
-        let mut planted = emitted.code;
-        let at = planted.windows(4).position(|bytes| bytes == [0x4c, 0x8b, 0x5d, 0xf8]).unwrap();
-        planted[at + 3] = 0xf0;
-        assert!(!checked_return(&planted, 0xf8, cold));
+        let at = emitted.code.windows(4).position(|bytes| bytes == [0x4c, 0x8b, 0x5d, 0xf8]).unwrap();
+        emitted.code[at + 3] = 0xf0;
+        assert!(!checked_return(&emitted.code, 0xf8, cold));
     }
 }
