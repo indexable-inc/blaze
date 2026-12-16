@@ -54,6 +54,9 @@ pub struct ConstFn {
 pub struct ConstVtable {
     pub key: VtableKey,
     pub vtable: VtableRef,
+    /// The interned Dynamic type proved by the coercion, including its associated
+    /// type equalities and auto traits. The emitted table alone loses those facts.
+    pub object: PTy,
 }
 
 /// What a `TypeId`'s 128 bits stand for, for the `#[rustc_comptime]` reflection intrinsics

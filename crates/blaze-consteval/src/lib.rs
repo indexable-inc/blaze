@@ -368,7 +368,7 @@ pub trait ConstWorld: LayoutFacts {
 /// The bounds of one evaluation (rule 18): each passed is a typed refusal naming the constant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// Work-stack steps: about one per expression evaluated.
+    /// Interpreter instructions, bulk operations and validation work.
     pub steps: u64,
     /// Live bytes of compile-time memory.
     pub memory: u64,
