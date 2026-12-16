@@ -2284,17 +2284,17 @@ fn path_matches_mod_ident(child_path: &str, mod_ident: &str) -> bool {
     module_stem_from_path(child_path).is_some_and(|stem| stem == mod_ident)
 }
 
-/// Primitive type names are legal item names. Keep them in the reachability
-/// graph because a token like `u32` can refer to a method in `reader.u32()`.
+/// Only exclude keywords shared by all editions. Primitive names, contextual
+/// keywords like `union` and 2015 identifiers like `async` can name items.
 #[inline]
-pub(crate) fn is_rust_keyword(ident: &str) -> bool {
+fn is_rust_keyword(ident: &str) -> bool {
     matches!(
         ident,
         "fn" | "let" | "mut" | "if" | "else" | "match" | "for" | "while" | "loop"
             | "return" | "pub" | "crate" | "self" | "super" | "in" | "as" | "where"
-            | "struct" | "enum" | "union" | "impl" | "trait" | "const" | "static"
+            | "struct" | "enum" | "impl" | "trait" | "const" | "static"
             | "type" | "mod" | "use" | "move" | "ref" | "true" | "false" | "unsafe"
-            | "async" | "await" | "break" | "continue" | "extern" | "dyn"
+            | "break" | "continue" | "extern"
     )
 }
 
@@ -2854,6 +2854,21 @@ mod tests {
 
     fn test_frame() -> Frame {
         Frame::new(bstd::mem::Tag::Query).expect("query frame")
+    }
+
+    #[test]
+    fn contextual_names_survive_lazy_head_scans_and_imports() {
+        let frame = test_frame();
+        let mut idents = Vec::new_in(&frame);
+        let mut macros = Vec::new_in(&frame);
+        scan_idents_and_macros_in_slice("union(async, await, dyn);", &mut idents, &mut macros);
+        assert_eq!(idents.as_slice(), &["union", "async", "await", "dyn"]);
+
+        let mut paths = Vec::new_in(&frame);
+        parse_use_paths("use async::dyn::union as await;", &mut paths, &frame);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].segments.as_slice(), &["async", "dyn", "union"]);
+        assert_eq!(paths[0].alias, Some("await"));
     }
 
     fn sig_name(tag: &str) -> Name {

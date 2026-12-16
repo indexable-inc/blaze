@@ -403,6 +403,37 @@ pub(crate) enum StoredBase {
     ScopedNarrow { overlap: usize },
 }
 
+/// Standing rows whose planned keys differ from the stored answer. A new task
+/// has no old key, and a missing producer does not erase a standing row.
+#[derive(Default)]
+pub(crate) struct MovedRows {
+    counts: [usize; blaze_drive::key::KINDS],
+}
+
+impl MovedRows {
+    pub(crate) fn record(&mut self, kind: blaze_drive::Kind) {
+        self.counts[kind.index()] += 1;
+    }
+}
+
+impl core::fmt::Display for MovedRows {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "tools moved ({}): ", crate::producers::producer_inputs_kind())?;
+        let mut separator = "";
+        for kind in blaze_drive::Kind::ALL {
+            let count = self.counts[kind.index()];
+            if count != 0 {
+                write!(f, "{separator}{}={count}", kind.name())?;
+                separator = ", ";
+            }
+        }
+        if separator.is_empty() {
+            f.write_str("no standing planned keys changed")?;
+        }
+        Ok(())
+    }
+}
+
 impl PhasesWhy {
     pub(crate) fn words(self) -> &'static str {
         match self {

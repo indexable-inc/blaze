@@ -551,7 +551,7 @@ pub(crate) mod refusal_tests {
         InstanceRefusal {
             instance: crate::run_fault::Named::Path("lib::callee".into()),
             symbol, site: Some(InstanceSite::Item { item, byte: 15 }),
-            cause: RefusalCause::Build(ParentError::NotChecked { function: item, symbol, why: crate::run_ids::NotRunnable::Checked(crate::run_ids::Checked::Absent(crate::run_ids::Missing::NoRecord)) }),
+            cause: RefusalCause::Build(ParentError::NotChecked { function: item, path: Some("lib::callee".into()), symbol, why: crate::run_ids::NotRunnable::Checked(crate::run_ids::Checked::Absent(crate::run_ids::Missing::NoRecord)) }),
         }
     }
 

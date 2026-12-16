@@ -960,7 +960,7 @@ impl<'h> SuiteCache<'h> {
             How::Waiting => {
                 let proof = ids
                     .runnable(tabled)
-                    .map_err(|why| ParentError::NotChecked { function: tabled, symbol, why })?;
+                    .map_err(|why| ParentError::NotChecked { function: tabled, path: self.shown_of(tabled).and_then(|s| s.path().map(Into::into)), symbol, why })?;
                 let shown = watch.paths().then(|| self.shown_of(tabled)).flatten();
                 let path = shown.as_ref().and_then(|s| s.path());
                 watch.see(Step::Resolving { path: path.as_deref() });

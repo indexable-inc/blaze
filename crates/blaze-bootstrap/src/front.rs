@@ -78,6 +78,7 @@ use crate::consteval::{
     CheckedBodyEntry, ConstStore, MAX_CONST_DEPTH, MAX_CONST_STEPS, decode_scalar_bool,
 };
 use crate::error::{BootstrapError, fmt_msg};
+use crate::graph::ExtraCrateEnvs;
 use crate::lower::{
     CORE_LANG_PATHS, ConstContext, IndexedItem, LowerContext, ParamScope, anon_const_key,
     collect_generic_params, const_path, item_symbol_id, lang_item_attr_name,
@@ -917,6 +918,7 @@ struct BootstrapWorld<'s, 'n> {
     crate_extensions: Buffer<'n, edition::Extensions>,
     // Caller-site rendering must never call the coordinator's SourceTexts on a worker.
     crate_envs: Buffer<'n, Option<&'s CrateEnv<'n>>>,
+    extra_envs: &'s ExtraCrateEnvs<'n>,
     bump: Bump<'n>,
     sources: &'s dyn SourceTexts<'n>,
     prepared: &'n Prepares<'n>,
@@ -1401,6 +1403,7 @@ fn blocking_code_note<'a, 'n>(
 fn crate_code_inputs<'n>(
     c: &blaze_scope::resolve::CrateNames<'n>,
     env: &CrateEnv<'_>,
+    extra_envs: &ExtraCrateEnvs<'n>,
     k: usize,
     sources: &dyn SourceTexts<'n>,
     code: &mut CodeCrate<'_>,
@@ -1431,6 +1434,9 @@ fn crate_code_inputs<'n>(
         inputs.external("proc-macro runner", runner.0);
     }
     let environment = inputs.environment_inventory(env.vars(), env.unknown());
+    for &(name, value) in extra_envs.vars_of(k) {
+        inputs.environment(name, value);
+    }
     for file in c.files.iter() {
         inputs.digested_file(file.package.as_str(), file.id);
     }
@@ -1568,6 +1574,7 @@ fn linked_crates<'a>(
     names: &Names<'a>,
     crates: &UnitCrates<'_>,
     sources: &dyn SourceTexts<'a>,
+    extra_envs: &ExtraCrateEnvs<'a>,
     root: usize,
     alloc: Alloc<'a>,
 ) -> Result<(Buffer<'a, bool>, Buffer<'a, CodeCrate<'a>>), BootstrapError<'a>> {
@@ -1594,7 +1601,8 @@ fn linked_crates<'a>(
             continue;
         }
         visited[k] = true;
-        let mut inputs = sources.crate_env(k).and_then(|env| crate_code_inputs(c, env, k, sources, &mut code[k]));
+        let mut inputs = sources.crate_env(k)
+            .and_then(|env| crate_code_inputs(c, env, extra_envs, k, sources, &mut code[k]));
         // std requests a panic runtime implicitly. Match Adts::panic and
         // include the selected runtime's own dependency closure as well.
         if crates.sysroot.std.is_some_and(|id| id.index() == k) {
@@ -1757,6 +1765,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         crates: &'n UnitCrates<'n>,
         bin_krate: usize,
         sources: &'s dyn SourceTexts<'n>,
+        extra_envs: &'s ExtraCrateEnvs<'n>,
         bump: Bump<'n>,
     ) -> Result<Self, BootstrapError<'n>> {
         let alloc = bump.alloc();
@@ -1771,7 +1780,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
         let mut struct_ctors = Map::new(MapOpts { hasher: FixedState, alloc, capacity: Some(512) });
 
         // Pass 1 includes file and expansion rows from the pinned libraries.
-        let (linked, code_crates) = linked_crates(names, crates, sources, bin_krate, alloc)?;
+        let (linked, code_crates) = linked_crates(names, crates, sources, extra_envs, bin_krate, alloc)?;
         let mut locations = crate::scope::BodyLocations::new(names, &linked);
         let mut crate_extensions = Buffer::with_capacity_in(names.crates().len(), alloc);
         let mut crate_envs = Buffer::with_capacity_in(names.crates().len(), alloc);
@@ -1974,6 +1983,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             code_crates,
             crate_extensions,
             crate_envs,
+            extra_envs,
             bump,
             sources,
             prepared: Prepares::new_in(bump),
@@ -4694,7 +4704,7 @@ impl<'s, 'n> BootstrapWorld<'s, 'n> {
             let location = info.local_location
                 .or_else(|| self.locations.locate(krate, scope_key, text));
             let host = crate::scope::BodyHost::new(
-                self.names, self.sources, krate, module, location, self.alloc,
+                self.names, self.sources, self.extra_envs, krate, module, location, self.alloc,
                 &missing_place,
             );
             let mut expand = ByName::with_names(&scoped, host, self.alloc);
@@ -8107,6 +8117,7 @@ pub fn compile_reachable<'a>(
     names: &'a Names<'a>,
     crates: &'a UnitCrates<'a>,
     sources: &dyn SourceTexts<'a>,
+    extra_envs: &ExtraCrateEnvs<'a>,
     bin_krate: usize,
     persistent: &'a blaze_own::HeapArena,
     check_items: Option<&[CheckItem<'_>]>,
@@ -8117,7 +8128,7 @@ pub fn compile_reachable<'a>(
 ) -> Result<Option<CompiledProgram<'a>>, BootstrapError<'a>> {
     let traversal = blaze_own::HeapArena::new();
     let work = traversal.alloc();
-    let Some(mut state) = prepare_lowering(names, crates, sources, bin_krate, persistent, check_items,
+    let Some(mut state) = prepare_lowering(names, crates, sources, extra_envs, bin_krate, persistent, check_items,
         work, false, progress)? else { return Ok(None) };
     walk(&mut state, crates, persistent, heap, runner, trace, progress, None, work)?;
     let Lowering { world, seen, mut functions, statics, entry_symbol, entry_kind, seen_statics, tables, .. } = state;
@@ -8198,6 +8209,7 @@ pub fn with_lazy_front<'a, T>(
     names: &'a Names<'a>,
     crates: &'a UnitCrates<'a>,
     sources: &dyn SourceTexts<'a>,
+    extra_envs: &ExtraCrateEnvs<'a>,
     bin_krate: usize,
     persistent: &'a blaze_own::HeapArena,
     heap: &'a blaze_own::Heap,
@@ -8206,7 +8218,7 @@ pub fn with_lazy_front<'a, T>(
 ) -> Result<T, BootstrapError<'a>> {
     let traversal = blaze_own::HeapArena::new();
     let work = traversal.alloc();
-    let state = prepare_lowering(names, crates, sources, bin_krate, persistent, None, work, true,
+    let state = prepare_lowering(names, crates, sources, extra_envs, bin_krate, persistent, None, work, true,
         &mut |_| Ok(()))?.expect("only body checks omit the entry");
     let mut front = OnDemand {
         state, crates, persistent, heap, runner,
@@ -8345,6 +8357,7 @@ fn prepare_lowering<'s, 'a>(
     names: &'a Names<'a>,
     crates: &'a UnitCrates<'a>,
     sources: &'s dyn SourceTexts<'a>,
+    extra_envs: &'s ExtraCrateEnvs<'a>,
     bin_krate: usize,
     persistent: &'a blaze_own::HeapArena,
     check_items: Option<&[CheckItem<'_>]>,
@@ -8354,7 +8367,7 @@ fn prepare_lowering<'s, 'a>(
 ) -> Result<Option<Lowering<'s, 'a>>, BootstrapError<'a>> {
     let bump = persistent.bump();
     let alloc = bump.alloc();
-    let mut world = BootstrapWorld::build(names, crates, bin_krate, sources, bump)?;
+    let mut world = BootstrapWorld::build(names, crates, bin_krate, sources, extra_envs, bump)?;
     let (main_item, entry_kind) = world.find_main(bin_krate)?;
 
     let mut ground_tys = PortableTys::new_in(alloc);

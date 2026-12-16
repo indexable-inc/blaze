@@ -19,6 +19,7 @@ use blaze_surface::{PathKind, ScopeError, Site};
 use blaze_unit_graph::UnitId;
 
 use crate::error::{BootstrapError, fmt_msg};
+use crate::graph::ExtraCrateEnvs;
 
 /// Scope files block-local impls and functions in synthetic expansion
 /// fragments. These copy declarations and are not macro invocations.
@@ -146,6 +147,7 @@ impl<'a> BodyLocations<'a> {
 /// Body macros read the same unit environment, source tree and cfg as item expansion.
 pub(crate) struct BodyHost<'s, 'a> {
     sources: &'s dyn SourceTexts<'a>,
+    extra_envs: &'s ExtraCrateEnvs<'a>,
     krate: usize,
     names: &'a CrateNames<'a>,
     module: ItemKey,
@@ -160,6 +162,7 @@ impl<'s, 'a> BodyHost<'s, 'a> {
     pub(crate) fn new(
         names: &'a Names<'a>,
         sources: &'s dyn SourceTexts<'a>,
+        extra_envs: &'s ExtraCrateEnvs<'a>,
         krate: usize,
         module: ItemKey,
         location: Option<(Loc, bool)>,
@@ -168,6 +171,7 @@ impl<'s, 'a> BodyHost<'s, 'a> {
     ) -> Self {
         Self {
             sources,
+            extra_envs,
             krate,
             names: names.krate(krate),
             module,
@@ -217,7 +221,8 @@ fn refused(ask: HostAsk) -> HostError {
 impl ExpandCx for BodyHost<'_, '_> {
     fn env(&self, name: &str) -> Result<Option<&str>, HostError> {
         let env = self.sources.crate_env(self.krate).ok_or(refused(HostAsk::Env))?;
-        let value = env.get(name).map_err(|_| refused(HostAsk::Env))?;
+        let value: Option<&str> = env.get(name).map_err(|_| refused(HostAsk::Env))?
+            .or_else(|| self.extra_envs.lookup(self.krate, name));
         // Pinned std asks for this target fact through its build environment.
         if value.is_none() && name == "STD_ENV_ARCH" && self.names.name == "std" {
             return Ok(self.names.cfg.atoms().iter().find_map(|&(k, v)| {

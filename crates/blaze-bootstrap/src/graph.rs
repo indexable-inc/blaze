@@ -435,3 +435,811 @@ fn unit_kind_label(unit: &Unit<'_>) -> &'static str {
         UnitKind::Bench(_) => "bench",
     }
 }
+
+/// Workspace paths are relative to the root and use forward slashes. Source
+/// bytes are dropped after each hash update. Only manifest text must survive.
+pub trait WorkspaceFs<'a> {
+    type Bytes: core::ops::Deref<Target = [u8]>;
+    fn read_file(&self, path: &str) -> Result<Self::Bytes, BootstrapError<'a>>;
+    fn file_exists(&self, path: &str) -> Result<bool, BootstrapError<'a>>;
+    /// Each entry is a single file name and a directory flag, in any order.
+    fn list_dir(&self, path: &str) -> Result<&'a [(&'a str, bool)], BootstrapError<'a>>;
+}
+
+/// The stage table is shared by all compiled units of the workspace CLI.
+pub struct StageEnvTable<'a> {
+    pub vars: &'a [(&'a str, &'a str)],
+}
+
+pub struct ExtraCrateEnvs<'a> {
+    pub cli_indices: &'a [usize],
+    pub vars: &'a [(&'a str, &'a str)],
+}
+
+impl<'a> ExtraCrateEnvs<'a> {
+    pub fn lookup(&self, krate: usize, name: &str) -> Option<&'a str> {
+        for &(key, value) in self.vars_of(krate) {
+            if key == name {
+                return Some(value);
+            }
+        }
+        None
+    }
+
+    pub fn vars_of(&self, krate: usize) -> &[(&'a str, &'a str)] {
+        if self.cli_indices.contains(&krate) { self.vars } else { &[] }
+    }
+}
+
+// The CLI's dependency-free build script and the offline bootstrap have
+// disjoint dependency graphs. producers.rs checks this table against
+// build_id_graph.rs. Keep the domain tags, roots and driver order identical.
+pub struct StageSpec {
+    pub name: &'static str,
+    pub env_var: &'static str,
+    pub domain_tag: &'static str,
+    pub root_crates: &'static [&'static str],
+    pub cli_driver_files: &'static [&'static str],
+}
+
+const SCRIPT_FILES: &[&str] = &[
+    "crates/blaze-cli/src/build_id_graph.rs",
+    "crates/blaze-cli/src/engine_scripts.rs",
+    "crates/blaze-cli/src/engine_script_reads.rs",
+    "crates/blaze-cli/src/scripts.rs",
+    "crates/blaze-cli/src/script_modules.rs",
+    "crates/blaze-cli/src/macros.rs",
+    "crates/blaze-cli/src/macro_files.rs",
+    "crates/blaze-cli/src/proc_runner.rs",
+    "crates/blaze-cli/src/proc_env.rs",
+    "crates/blaze-cli/src/proc_callers.rs",
+    "crates/blaze-cli/src/probe_checker.rs",
+    "crates/blaze-cli/src/native_module_compile.rs",
+    "crates/blaze-cli/src/sdk.rs",
+];
+
+pub const SPECS: &[StageSpec] = &[
+    StageSpec {
+        name: "units",
+        env_var: "BLAZE_STAGE_UNITS_DIGEST",
+        domain_tag: "blaze-cli stage units",
+        root_crates: &["blaze-manifest", "blaze-unit-graph", "blaze-fetch", "blaze-run", "blaze-drive", "blaze-paths", "blaze-toolchain", "blaze-world"],
+        cli_driver_files: &[
+            "crates/blaze-cli/src/units.rs",
+            "crates/blaze-cli/src/engine_units.rs",
+            "crates/blaze-cli/src/graph.rs",
+            "crates/blaze-cli/src/graph_payload.rs",
+            "crates/blaze-cli/src/fetch.rs",
+            "crates/blaze-cli/src/engine_plan_cfg.rs",
+            "crates/blaze-cli/src/engine_script_reads.rs",
+            "crates/blaze-cli/src/test_args.rs",
+            "crates/blaze-cli/src/test_drive.rs",
+            "crates/blaze-cli/src/test_loop.rs",
+            "crates/blaze-cli/src/test_cache.rs",
+            "crates/blaze-cli/src/test_run.rs",
+            "crates/blaze-cli/src/test_suite_cache.rs",
+        ],
+    },
+    StageSpec {
+        name: "lowering",
+        env_var: "BLAZE_STAGE_LOWERING_DIGEST",
+        domain_tag: "blaze-cli stage lowering",
+        root_crates: &["blaze-zir", "parser", "blaze-lex", "blaze-surface", "edition"],
+        cli_driver_files: &[],
+    },
+    StageSpec {
+        name: "expander",
+        env_var: "BLAZE_STAGE_EXPANDER_DIGEST",
+        domain_tag: "blaze-cli stage expander",
+        root_crates: &["blaze-expand", "blaze-scope", "blaze-drive"],
+        cli_driver_files: &[
+            "crates/blaze-cli/src/macros.rs",
+            "crates/blaze-cli/src/names.rs",
+            "crates/blaze-cli/src/names/scope.rs",
+            "crates/blaze-cli/src/proc_runner.rs",
+            "crates/blaze-cli/src/proc_env.rs",
+            "crates/blaze-cli/src/proc_callers.rs",
+            "crates/blaze-cli/src/macro_files.rs",
+        ],
+    },
+    StageSpec {
+        name: "file-items",
+        env_var: "BLAZE_STAGE_FILE_ITEMS_DIGEST",
+        domain_tag: "blaze-cli stage file-items",
+        root_crates: &["blaze-zir", "blaze-lex", "blaze-surface", "blaze-scope", "blaze-drive", "blaze-lint"],
+        cli_driver_files: &[
+            "crates/blaze-cli/src/front_load.rs",
+            "crates/blaze-cli/src/data_include.rs",
+            "crates/blaze-cli/src/lints.rs",
+            "crates/blaze-cli/src/engine_tasks.rs",
+            "crates/blaze-cli/src/engine_outlines.rs",
+            "crates/blaze-cli/src/sweep.rs",
+            "crates/blaze-cli/src/multi_target.rs",
+        ],
+    },
+    StageSpec {
+        name: "lint",
+        env_var: "BLAZE_STAGE_LINT_DIGEST",
+        domain_tag: "blaze-cli stage lint",
+        root_crates: &["blaze-lint", "blaze-drive"],
+        cli_driver_files: &[
+            "crates/blaze-cli/src/engine_lints.rs",
+            "crates/blaze-cli/src/lints.rs",
+        ],
+    },
+    // The narrow native_links::scope_table root is reflected in producers.rs.
+    StageSpec {
+        name: "names",
+        env_var: "BLAZE_STAGE_NAMES_DIGEST",
+        domain_tag: "blaze-cli stage names",
+        root_crates: &["blaze-scope", "blaze-world", "blaze-expand", "blaze-drive", "blaze-native", "blaze-build-script"],
+        cli_driver_files: &[
+            "crates/blaze-cli/src/names.rs",
+            "crates/blaze-cli/src/names/scope.rs",
+            "crates/blaze-cli/src/names/sections.rs",
+            "crates/blaze-cli/src/names/expansion_texts.rs",
+            "crates/blaze-cli/src/names/failed_call.rs",
+            "crates/blaze-cli/src/names/include_outside.rs",
+            "crates/blaze-cli/src/names/module_missing.rs",
+            "crates/blaze-cli/src/names/test_marks.rs",
+            "crates/blaze-cli/src/engine_names.rs",
+            "crates/blaze-cli/src/engine_scope_reads.rs",
+            "crates/blaze-cli/src/run_names.rs",
+        ],
+    },
+    StageSpec {
+        name: "heads",
+        env_var: "BLAZE_STAGE_HEADS_DIGEST",
+        domain_tag: "blaze-cli stage heads",
+        root_crates: &["blaze-ladder", "blaze-surface", "blaze-impls", "blaze-ty", "blaze-effects", "blaze-drive"],
+        cli_driver_files: &[
+            "crates/blaze-cli/src/engine_heads.rs",
+            "crates/blaze-cli/src/engine_heads_once.rs",
+            "crates/blaze-cli/src/engine_head_consts.rs",
+            "crates/blaze-cli/src/engine_head_notes.rs",
+            "crates/blaze-cli/src/front_load.rs",
+            "crates/blaze-cli/src/signature.rs",
+            "crates/blaze-cli/src/engine_seeds.rs",
+            "crates/blaze-cli/src/engine_check/global.rs",
+            "crates/blaze-cli/src/lazy_demand.rs",
+        ],
+    },
+    StageSpec {
+        name: "body-checker",
+        env_var: "BLAZE_STAGE_BODY_CHECKER_DIGEST",
+        domain_tag: "blaze-cli stage body-checker",
+        root_crates: &["blaze-ladder", "blaze-typeck", "blaze-borrow", "blaze-flow", "blaze-solve", "blaze-consteval", "blaze-effects", "blaze-drive"],
+        cli_driver_files: &[
+            "crates/blaze-cli/src/engine_bodies.rs",
+            "crates/blaze-cli/src/engine_body_plan.rs",
+            "crates/blaze-cli/src/engine_body_facts.rs",
+            "crates/blaze-cli/src/engine_body_record.rs",
+            "crates/blaze-cli/src/engine_ready_check.rs",
+            "crates/blaze-cli/src/front_load.rs",
+            "crates/blaze-cli/src/body_types.rs",
+            "crates/blaze-cli/src/body_types/covered.rs",
+            "crates/blaze-cli/src/job_texts.rs",
+            "crates/blaze-cli/src/engine_shelf_pages.rs",
+            "crates/blaze-cli/src/engine_listing_record.rs",
+            "crates/blaze-cli/src/engine_member_rows.rs",
+            "crates/blaze-cli/src/engine_members_record.rs",
+            "crates/blaze-cli/src/engine_check/demand.rs",
+        ],
+    },
+    StageSpec {
+        name: "code-builder",
+        env_var: "BLAZE_STAGE_CODE_BUILDER_DIGEST",
+        domain_tag: "blaze-cli stage code-builder",
+        root_crates: &["blaze-ladder", "blaze-build", "blaze-lir", "blaze-emit", "blaze-tier", "blaze-code", "blaze-drive"],
+        cli_driver_files: &[
+            "crates/blaze-cli/src/build/mod.rs",
+            "crates/blaze-cli/src/build/jit.rs",
+            "crates/blaze-cli/src/build/lto.rs",
+            "crates/blaze-cli/src/build/walk.rs",
+            "crates/blaze-cli/src/build/walk_cache.rs",
+            "crates/blaze-cli/src/code_pool/mod.rs",
+            "crates/blaze-cli/src/code_pool/worker.rs",
+            "crates/blaze-cli/src/code_pool/sched.rs",
+            "crates/blaze-cli/src/code_pool/body_cache.rs",
+            "crates/blaze-cli/src/code_store.rs",
+            "crates/blaze-cli/src/pgo_store.rs",
+            "crates/blaze-cli/src/program.rs",
+            "crates/blaze-cli/src/code_pool/tile_worker.rs",
+            "crates/blaze-cli/src/code_pool/reachable_wave.rs",
+            "crates/blaze-cli/src/code_pool/procs.rs",
+        ],
+    },
+    StageSpec {
+        name: "native",
+        env_var: "BLAZE_STAGE_NATIVE_DIGEST",
+        domain_tag: "blaze-cli stage native",
+        root_crates: &["blaze-native", "blaze-export", "blaze-build-script", "blaze-apple-sdk", "blaze-drive"],
+        cli_driver_files: &[
+            "crates/blaze-cli/src/engine_native.rs",
+            "crates/blaze-cli/src/native_module_compile.rs",
+            "crates/blaze-cli/src/native_runner_c.rs",
+            "crates/blaze-cli/src/native_cc_cache.rs",
+            "crates/blaze-cli/src/native_image.rs",
+            "crates/blaze-cli/src/native_sysroot.rs",
+            "crates/blaze-cli/src/sdk.rs",
+            "crates/blaze-cli/src/build/link.rs",
+            "crates/blaze-cli/src/build/assemble.rs",
+        ],
+    },
+    StageSpec {
+        name: "scripts",
+        env_var: "BLAZE_STAGE_SCRIPTS_DIGEST",
+        domain_tag: "blaze-cli stage scripts",
+        root_crates: &["blaze-proc-macro", "blaze-build-script", "blaze-apple-sdk", "blaze-drive"],
+        cli_driver_files: SCRIPT_FILES,
+    },
+    StageSpec {
+        name: "pack-file-items",
+        env_var: "BLAZE_STAGE_PACK_FILE_ITEMS_DIGEST",
+        domain_tag: "blaze-cli stage pack-file-items",
+        root_crates: &["blaze-zir", "blaze-lex", "blaze-surface", "blaze-scope", "blaze-drive"],
+        cli_driver_files: &[
+            "crates/blaze-cli/src/front_load.rs",
+            "crates/blaze-cli/src/engine_bodies.rs",
+            "crates/blaze-cli/src/sweep.rs",
+        ],
+    },
+    StageSpec {
+        name: "lto-driver",
+        env_var: "BLAZE_STAGE_LTO_DRIVER_DIGEST",
+        domain_tag: "blaze-cli stage lto-driver",
+        root_crates: &["blaze-ladder", "blaze-build", "blaze-lir", "blaze-emit", "blaze-tier", "blaze-code"],
+        cli_driver_files: &[
+            "crates/blaze-cli/src/build/mod.rs",
+            "crates/blaze-cli/src/build/lto.rs",
+            "crates/blaze-cli/src/build/walk.rs",
+            "crates/blaze-cli/src/build/walk_cache.rs",
+            "crates/blaze-cli/src/code_pool/mod.rs",
+            "crates/blaze-cli/src/code_pool/worker.rs",
+            "crates/blaze-cli/src/code_pool/sched.rs",
+            "crates/blaze-cli/src/code_pool/body_cache.rs",
+            "crates/blaze-cli/src/code_store.rs",
+            "crates/blaze-cli/src/pgo_store.rs",
+        ],
+    },
+    StageSpec {
+        name: "scripts-driver",
+        env_var: "BLAZE_STAGE_SCRIPTS_DRIVER_DIGEST",
+        domain_tag: "blaze-cli stage scripts-driver",
+        root_crates: &["blaze-proc-macro", "blaze-build-script", "blaze-apple-sdk"],
+        cli_driver_files: SCRIPT_FILES,
+    },
+];
+
+type Digest = [u8; 32];
+type StageMap<'a, K, V> = blaze_own::BTreeMap<K, V, Bump<'a>>;
+
+/// Tokenize a logical assignment or header. Preserve quoted keys (especially
+/// target predicates) as single tokens and join multiline tables and arrays.
+/// Return the value offset for assignments, or zero for a header or end of input.
+fn statement<'a>(input: &mut &'a str, tokens: &mut Vec<&'a str, Bump<'a>>) -> Option<usize> {
+    tokens.clear();
+    let mut value_start: usize = 0;
+    let mut depth = 0usize;
+    while !input.is_empty() {
+        let source = *input;
+        let first = source.as_bytes()[0];
+        let len = match first {
+            b'#' => source.find('\n').unwrap_or(source.len()),
+            b'\n' if depth == 0 && !tokens.is_empty() => break,
+            b' ' | b'\r' | b'\t' | b'\n' => 1,
+            b'\'' | b'"' => {
+                let mut end: usize = 1;
+                while *source.as_bytes().get(end)? != first {
+                    if first == b'"' && source.as_bytes()[end] == b'\\' {
+                        end += 1;
+                    }
+                    end += 1;
+                }
+                end + 1
+            }
+            b'[' | b'{' => {
+                depth += 1;
+                1
+            }
+            b']' | b'}' => {
+                depth = depth.checked_sub(1)?;
+                1
+            }
+            b'.' | b'=' | b',' => 1,
+            other => {
+                if other.is_ascii_control() {
+                    return None;
+                }
+                let mut end: usize = 1;
+                while end < source.len() && !b" \r\t\n#[]{}.=,".contains(&source.as_bytes()[end]) {
+                    end += 1;
+                }
+                end
+            }
+        };
+        if first != b'#' && !first.is_ascii_whitespace() {
+            tokens.push(&source[..len]);
+            if first == b'=' && value_start == 0 {
+                value_start = tokens.len();
+            }
+        }
+        *input = &source[len..];
+    }
+    (depth == 0).then_some(value_start)
+}
+
+fn bare(token: &str) -> &str {
+    let mut text = token;
+    while text.starts_with('"') || text.starts_with('\'') {
+        text = &text[1..];
+    }
+    while text.ends_with('"') || text.ends_with('\'') {
+        text = &text[..text.len() - 1];
+    }
+    text
+}
+
+struct Manifest<'a> {
+    name: Option<&'a str>,
+    // Target-specific declarations may reuse an alias for different packages.
+    packages: StageMap<'a, (usize, &'a str), &'a str>,
+    paths: StageMap<'a, (usize, &'a str), &'a str>,
+}
+
+fn manifest<'a>(
+    mut input: &'a str,
+    inherited: &StageMap<'a, &'a str, &'a str>,
+    bump: Bump<'a>,
+) -> Option<Manifest<'a>> {
+    let mut result = Manifest {
+        name: None,
+        packages: StageMap::new_in(bump),
+        paths: StageMap::new_in(bump),
+    };
+    let mut section: Vec<&'a str, Bump<'a>> = Vec::new_in(bump);
+    let mut line: Vec<&'a str, Bump<'a>> = Vec::new_in(bump);
+    let mut table: usize = 0;
+    while !input.is_empty() {
+        let value_start = statement(&mut input, &mut line)?;
+        if line.is_empty() {
+            break;
+        }
+        if line.len() >= 2 && line[0] == "[" && line[line.len() - 1] == "]" {
+            let keys = &line[1..line.len() - 1];
+            table += 1;
+            section.clear();
+            section.extend(keys.iter().map(|&key| bare(key)));
+            continue;
+        }
+        if value_start == 0 {
+            return None;
+        }
+        let key = bare(line[0]);
+        let value = &line[value_start..];
+        let (alias, fields) = match section.as_slice() {
+            ["package"] if key == "name" => {
+                result.name = Some(bare(*value.first()?));
+                continue;
+            }
+            ["dependencies" | "build-dependencies"]
+            | ["target", ".", _, ".", "dependencies" | "build-dependencies"]
+            | ["workspace", ".", "dependencies"] => (key, &line[1..]),
+            ["dependencies" | "build-dependencies", ".", name]
+            | ["target", ".", _, ".", "dependencies" | "build-dependencies", ".", name]
+            | ["workspace", ".", "dependencies", ".", name] => (*name, line.as_slice()),
+            [..] => continue,
+        };
+        let mut explicit_package = None;
+        let mut from_workspace = false;
+        for field in fields.windows(3) {
+            if field[1] == "=" {
+                if bare(field[0]) == "package" {
+                    explicit_package = Some(bare(field[2]));
+                } else if bare(field[0]) == "path" {
+                    result.paths.insert((table, alias), bare(field[2]));
+                } else if bare(field[0]) == "workspace" && field[2] == "true" {
+                    from_workspace = true;
+                }
+            }
+        }
+        let package = result.packages.entry((table, alias)).or_insert(alias);
+        if let Some(real) = explicit_package {
+            *package = real;
+        } else if from_workspace {
+            *package = *inherited.get(alias)?;
+        }
+    }
+    Some(result)
+}
+
+fn invalid_manifest<'a>(path: &str, bump: Bump<'a>) -> BootstrapError<'a> {
+    BootstrapError::Layout(fmt_msg(format_args!("invalid CLI stage manifest {path}"), bump.alloc()))
+}
+
+fn read_manifest<'a>(
+    bytes: &[u8],
+    path: &str,
+    inherited: &StageMap<'a, &'a str, &'a str>,
+    bump: Bump<'a>,
+) -> Result<Manifest<'a>, BootstrapError<'a>> {
+    let text = core::str::from_utf8(bytes).map_err(|_| invalid_manifest(path, bump))?;
+    manifest(bump.alloc_str(text), inherited, bump).ok_or_else(|| invalid_manifest(path, bump))
+}
+
+fn joined<'a>(dir: &str, name: &str, bump: Bump<'a>) -> &'a str {
+    let mut text = blaze_own::String::new_in(bump);
+    text.push_str(dir);
+    if !dir.is_empty() && !dir.ends_with('/') {
+        text.push('/');
+    }
+    text.push_str(name);
+    text.into_bump_str()
+}
+
+// Compare like Path::components, but keep the original spelling for hashing.
+fn stage_components(path: &str) -> impl Iterator<Item = &str> {
+    path.split('/').enumerate().filter_map(|(index, part)| {
+        (!part.is_empty() && (index == 0 || part != ".")).then_some(part)
+    })
+}
+
+fn trim_dir(mut path: &str) -> &str {
+    loop {
+        path = path.trim_end_matches('/');
+        match path.strip_suffix("/.") {
+            Some(prefix) => path = prefix,
+            None => return path,
+        }
+    }
+}
+
+/// Resolve a member-relative path lexically. No path can escape the workspace.
+fn member_dir<'a>(base: &'a str, local: &'a str, bump: Bump<'a>) -> Option<&'a str> {
+    if local.starts_with('/') {
+        return None;
+    }
+    let mut dir = blaze_own::String::from_str_in(base, bump);
+    for part in local.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            let path = trim_dir(dir.as_str());
+            if path.is_empty() {
+                return None;
+            }
+            let end = trim_dir(&path[..path.rfind('/').unwrap_or(0)]).len();
+            dir.truncate(end);
+        } else {
+            if !dir.is_empty() && !dir.ends_with('/') {
+                dir.push('/');
+            }
+            dir.push_str(part);
+        }
+    }
+    Some(dir.into_bump_str())
+}
+
+fn crate_digest<'a>(
+    fs: &impl WorkspaceFs<'a>,
+    name: &str,
+    dir: &str,
+    manifest_bytes: &[u8],
+    bump: Bump<'a>,
+) -> Result<Digest, BootstrapError<'a>> {
+    let mut hash = StageHasher::new();
+    hash.part(b"blaze-cli crate sources").part(name.as_bytes()).part(manifest_bytes);
+    let mut files: Vec<&'a str, Bump<'a>> = Vec::new_in(bump);
+    let mut pending: Vec<&'a str, Bump<'a>> = Vec::new_in(bump);
+    let build = joined(dir, "build.rs", bump);
+    if fs.file_exists(build)? {
+        files.push(build);
+    }
+    pending.push(joined(dir, "src", bump));
+    if name == "blaze-fetch" {
+        files.push(joined(dir, "corrections.json", bump));
+    } else if name == "blaze-toolchain" {
+        files.push(joined(dir, "PINNED", bump));
+    } else if name == "blaze-pins" {
+        files.extend_from_slice(&[
+            "pins/toolchain", "pins/rust.txt", "pins/llvm.json", "pins/clang.json",
+            "pins/answers/clang.json", "pins/base-tools.json", "pins/answers/rustc.json",
+        ]);
+    } else if name == "blaze-proc-macro" {
+        pending.push("library/proc_macro/src/bridge");
+    }
+    while let Some(folder) = pending.pop() {
+        for &(entry, directory) in fs.list_dir(folder)? {
+            let path = joined(folder, entry, bump);
+            if directory {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    // PathBuf compares components: foo/bar sorts before foo.rs.
+    files.sort_unstable_by(|a, b| stage_components(a).cmp(stage_components(b)));
+    files.dedup();
+    for &file in files.iter() {
+        if file.contains('\\') {
+            let mut text = blaze_own::String::new_in(bump);
+            for ch in file.chars() {
+                text.push(if ch == '\\' { '/' } else { ch });
+            }
+            hash.part(text.as_bytes());
+        } else {
+            hash.part(file.as_bytes());
+        }
+        let source = fs.read_file(file)?;
+        hash.part(&source);
+    }
+    Ok(hash.finalize())
+}
+
+struct StageCrate<'a> {
+    dir: &'a str,
+    digest: Digest,
+    edges: &'a [(&'a str, &'a str)],
+}
+
+/// Resolve only the union of the stage closures. Parse and hash every crate
+/// once, including optional, build and target-specific local dependencies.
+fn stage_crates<'a>(
+    fs: &impl WorkspaceFs<'a>,
+    workspace: Manifest<'a>,
+    bump: Bump<'a>,
+) -> Result<StageMap<'a, &'a str, StageCrate<'a>>, BootstrapError<'a>> {
+    let mut indexed: StageMap<'a, &'a str, &'a str> = StageMap::new_in(bump);
+    let mut inherited: StageMap<'a, &'a str, &'a str> = StageMap::new_in(bump);
+    for (key, &local) in workspace.paths.iter() {
+        let name = workspace.packages[key];
+        // Path::join preserves the workspace path verbatim, including a leading "./".
+        if local.starts_with('/') || local.split('/').any(|part| part == "..") {
+            return Err(invalid_manifest("Cargo.toml", bump));
+        }
+        if indexed.insert(name, local)
+            .is_some_and(|other| stage_components(other).ne(stage_components(local)))
+        {
+            return Err(invalid_manifest("Cargo.toml", bump));
+        }
+    }
+    for (&(_, key), &value) in workspace.packages.iter() {
+        inherited.insert(key, value);
+    }
+    let mut pending: Vec<(&'a str, &'a str), Bump<'a>> = Vec::new_in(bump);
+    for spec in SPECS {
+        for &name in spec.root_crates {
+            let &dir = indexed.get(name).ok_or_else(|| BootstrapError::Layout(fmt_msg(
+                format_args!("missing CLI stage crate {name} in Cargo.toml"), bump.alloc(),
+            )))?;
+            pending.push((name, dir));
+        }
+    }
+    let mut crates: StageMap<'a, &'a str, StageCrate<'a>> = StageMap::new_in(bump);
+    while let Some((name, dir)) = pending.pop() {
+        if let Some(previous) = crates.get(name) {
+            if stage_components(previous.dir).ne(stage_components(dir)) {
+                return Err(invalid_manifest(joined(dir, "Cargo.toml", bump), bump));
+            }
+            continue;
+        }
+        let path = joined(dir, "Cargo.toml", bump);
+        let bytes = fs.read_file(path)?;
+        let member = read_manifest(&bytes, path, &inherited, bump)?;
+        if member.name != Some(name) {
+            return Err(invalid_manifest(path, bump));
+        }
+        let mut edges: Vec<(&'a str, &'a str), Bump<'a>> = Vec::new_in(bump);
+        for (key, &dependency) in member.packages.iter() {
+            let next = if let Some(&local) = member.paths.get(key) {
+                member_dir(dir, local, bump).ok_or_else(|| invalid_manifest(path, bump))?
+            } else if let Some(&local) = indexed.get(dependency) {
+                local
+            } else {
+                continue;
+            };
+            edges.push((dependency, next));
+        }
+        pending.extend_from_slice(edges.as_slice());
+        let digest = crate_digest(fs, name, dir, &bytes, bump)?;
+        crates.insert(name, StageCrate { dir, digest, edges: edges.into_bump_slice() });
+    }
+    Ok(crates)
+}
+
+/// Compute the compile-time environment in build-script order. Each section
+/// of the hash is length framed, including nested binary digests.
+pub fn compute_cli_stage_envs<'a>(
+    fs: &impl WorkspaceFs<'a>,
+    bump: Bump<'a>,
+) -> Result<StageEnvTable<'a>, BootstrapError<'a>> {
+    let root = fs.read_file("Cargo.toml")?;
+    let inherited: StageMap<'a, &'a str, &'a str> = StageMap::new_in(bump);
+    let workspace = read_manifest(&root, "Cargo.toml", &inherited, bump)?;
+    let mut manifests = StageHasher::new();
+    let cli = fs.read_file("crates/blaze-cli/Cargo.toml")?;
+    manifests.part(&root).part(&cli);
+    let manifest_digest = manifests.finalize();
+    let crates = stage_crates(fs, workspace, bump)?;
+    let mut drivers: StageMap<'a, &'a str, Digest> = StageMap::new_in(bump);
+    let mut vars: Vec<(&'a str, &'a str), Bump<'a>> = Vec::new_in(bump);
+    vars.push(("BLAZE_STAGE_SCHEMA", "1"));
+    for spec in SPECS {
+        let mut hash = StageHasher::new();
+        hash.part(spec.domain_tag.as_bytes()).part(spec.name.as_bytes()).part(&manifest_digest);
+        let mut closure: StageMap<'a, &'a str, Digest> = StageMap::new_in(bump);
+        let mut pending: Vec<&'a str, Bump<'a>> = Vec::new_in(bump);
+        pending.extend_from_slice(spec.root_crates);
+        while let Some(name) = pending.pop() {
+            let krate = &crates[name];
+            if closure.insert(name, krate.digest).is_none() {
+                for &(edge, _) in krate.edges {
+                    pending.push(edge);
+                }
+            }
+        }
+        for (&name, digest) in closure.iter() {
+            hash.part(b"crate").part(name.as_bytes()).part(digest);
+        }
+        for &file in spec.cli_driver_files {
+            if !drivers.contains_key(file) {
+                let mut driver = StageHasher::new();
+                let source = fs.read_file(file)?;
+                driver.part(b"blaze-cli driver source").part(&source);
+                drivers.insert(file, driver.finalize());
+            }
+            hash.part(b"driver").part(file.as_bytes()).part(&drivers[file]);
+        }
+        let mut hex = [0u8; 64];
+        let value = blaze_hex::encode_into(&hash.finalize(), &mut hex).expect("two digits per byte");
+        vars.push((spec.env_var, bump.alloc_str(value)));
+    }
+    Ok(StageEnvTable { vars: vars.into_bump_slice() })
+}
+
+// FIPS 180-4 SHA-256, identical to the dependency-free build script.
+const H0: [u32; 8] = [
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+];
+
+const RC: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+struct StageHasher {
+    iv: [u32; 8],
+    buf: [u8; 64],
+    used: usize,
+    total_bytes: u64,
+}
+
+fn len_u64(len: usize) -> u64 {
+    let raw = len.to_le_bytes();
+    let mut padded = [0u8; 8];
+    padded[..raw.len()].copy_from_slice(&raw);
+    u64::from_le_bytes(padded)
+}
+
+impl StageHasher {
+    fn new() -> Self {
+        Self { iv: H0, buf: [0u8; 64], used: 0, total_bytes: 0 }
+    }
+
+    fn part(&mut self, bytes: &[u8]) -> &mut Self {
+        let len_prefix = len_u64(bytes.len()).to_be_bytes();
+        self.push_bytes(&len_prefix);
+        self.push_bytes(bytes);
+        self
+    }
+
+    fn push_bytes(&mut self, mut slice: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(len_u64(slice.len()));
+        while !slice.is_empty() {
+            let room = 64 - self.used;
+            let n = room.min(slice.len());
+            self.buf[self.used..self.used + n].copy_from_slice(&slice[..n]);
+            self.used += n;
+            slice = &slice[n..];
+            if self.used == 64 {
+                let block = self.buf;
+                self.absorb_block(&block);
+                self.used = 0;
+            }
+        }
+    }
+
+    fn absorb_block(&mut self, block: &[u8; 64]) {
+        let mut ring = [0u32; 16];
+        let mut idx = 0;
+        while idx < 16 {
+            let base = idx * 4;
+            ring[idx] = u32::from_be_bytes([block[base], block[base + 1], block[base + 2], block[base + 3]]);
+            idx += 1;
+        }
+        let mut v = self.iv;
+        let mut round = 0;
+        while round < 64 {
+            let slot = round & 15;
+            let word = if round < 16 {
+                ring[slot]
+            } else {
+                let a = ring[(round + 1) & 15];
+                let b = ring[(round + 14) & 15];
+                let s0 = a.rotate_right(7) ^ a.rotate_right(18) ^ (a >> 3);
+                let s1 = b.rotate_right(17) ^ b.rotate_right(19) ^ (b >> 10);
+                let next = ring[slot]
+                    .wrapping_add(s0)
+                    .wrapping_add(ring[(round + 9) & 15])
+                    .wrapping_add(s1);
+                ring[slot] = next;
+                next
+            };
+            let sigma1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
+            let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
+            let temp1 = v[7]
+                .wrapping_add(sigma1)
+                .wrapping_add(ch)
+                .wrapping_add(RC[round])
+                .wrapping_add(word);
+            let sigma0 = v[0].rotate_right(2) ^ v[0].rotate_right(13) ^ v[0].rotate_right(22);
+            let maj = (v[0] & v[1]) ^ (v[0] & v[2]) ^ (v[1] & v[2]);
+            let temp2 = sigma0.wrapping_add(maj);
+            v[7] = v[6];
+            v[6] = v[5];
+            v[5] = v[4];
+            v[4] = v[3].wrapping_add(temp1);
+            v[3] = v[2];
+            v[2] = v[1];
+            v[1] = v[0];
+            v[0] = temp1.wrapping_add(temp2);
+            round += 1;
+        }
+        let mut lane = 0;
+        while lane < 8 {
+            self.iv[lane] = self.iv[lane].wrapping_add(v[lane]);
+            lane += 1;
+        }
+    }
+
+    fn finalize(mut self) -> Digest {
+        let bit_len = self.total_bytes.wrapping_mul(8).to_be_bytes();
+        let zero_pad = [0u8; 64];
+        self.push_bytes(&[0x80]);
+        let pad_len = if self.used <= 56 { 56 - self.used } else { 120 - self.used };
+        self.push_bytes(&zero_pad[..pad_len]);
+        self.push_bytes(&bit_len);
+        let mut digest = [0u8; 32];
+        let mut lane = 0;
+        while lane < 8 {
+            let bytes = self.iv[lane].to_be_bytes();
+            let base = lane * 4;
+            digest[base..base + 4].copy_from_slice(&bytes);
+            lane += 1;
+        }
+        digest
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sha256_two_block_padding() {
+    // FIPS 180-4's 448-bit test message, split across updates.
+    let mut hash = StageHasher::new();
+    hash.push_bytes(b"abcdbcdecdefdefgefghfghighij");
+    hash.push_bytes(b"hijkijkljklmklmnlmnomnopnopq");
+    assert_eq!(hash.finalize(), [
+        0x24, 0x8d, 0x6a, 0x61, 0xd2, 0x06, 0x38, 0xb8,
+        0xe5, 0xc0, 0x26, 0x93, 0x0c, 0x3e, 0x60, 0x39,
+        0xa3, 0x3c, 0xe4, 0x59, 0x64, 0xff, 0x21, 0x67,
+        0xf6, 0xec, 0xed, 0xd4, 0x19, 0xdb, 0x06, 0xc1,
+    ]);
+}

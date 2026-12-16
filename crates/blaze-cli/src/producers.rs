@@ -1,7 +1,7 @@
 //! The producers' table, made once at the entry (decision D105; docs/plan/design/producer-id.md).
 //!
 //! Subsystem rows combine reflected implementations, configuration and stage sources.
-//! Bootstrap lacks build-script output and keeps the image-bound driver keys.
+//! Only builds without any stage metadata use image-bound driver keys.
 
 use blaze_ids::Hasher;
 use blaze_ids::producer::{MissingSubsystem, Producers, Row, SubsystemCodeIds};
@@ -87,67 +87,117 @@ fn image_identity() -> Option<[u8; 32]> {
 #[path = "build_id_graph.rs"]
 mod build_id_graph;
 
-const fn parse_hex_32(raw: Option<&str>) -> Option<[u8; 32]> {
-    let Some(text) = raw else { return None };
-    let bytes = text.as_bytes();
-    if bytes.len() != 64 {
-        return None;
-    }
-    let mut out = [0; 32];
-    let mut nonzero = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let digit = bytes[i];
-        let value = match digit {
-            b'0'..=b'9' => digit - b'0',
-            b'a'..=b'f' => digit - b'a' + 10,
-            b'A'..=b'F' => digit - b'A' + 10,
-            _ => return None,
-        };
-        nonzero |= value != 0;
-        out[i / 2] = (out[i / 2] << 4) | value;
-        i += 1;
-    }
-    if nonzero { Some(out) } else { None }
+pub(crate) const STAGE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, PartialEq, Eq)]
+enum ManifestError<'a> {
+    UnsupportedSchema(&'a str),
+    MissingSchema(&'static str),
+    MissingDigest(&'static str),
+    InvalidDigest(&'static str),
 }
 
-#[derive(Copy, Clone)]
-struct StageDigests {
-    rows: [Option<[u8; 32]>; Row::COUNT],
-}
+// Bind each field to its compile-time variable once. Missing schema is valid
+// only when every variable is absent, including the three driver identities.
+macro_rules! stage_manifest {
+    ($($field:ident => $name:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) struct StageManifest {
+            schema: u32,
+            $($field: [u8; 32],)+
+        }
 
-impl StageDigests {
-    const NONE: Self = Self { rows: [None; Row::COUNT] };
-    const COMPILED: Self = {
-        let mut stages = Self::NONE;
-        stages.rows[Row::Units.index()] = parse_hex_32(option_env!("BLAZE_STAGE_UNITS_DIGEST"));
-        stages.rows[Row::Lowering.index()] = parse_hex_32(option_env!("BLAZE_STAGE_LOWERING_DIGEST"));
-        stages.rows[Row::Expander.index()] = parse_hex_32(option_env!("BLAZE_STAGE_EXPANDER_DIGEST"));
-        stages.rows[Row::FileItems.index()] = parse_hex_32(option_env!("BLAZE_STAGE_FILE_ITEMS_DIGEST"));
-        stages.rows[Row::Lint.index()] = parse_hex_32(option_env!("BLAZE_STAGE_LINT_DIGEST"));
-        stages.rows[Row::Names.index()] = parse_hex_32(option_env!("BLAZE_STAGE_NAMES_DIGEST"));
-        stages.rows[Row::Heads.index()] = parse_hex_32(option_env!("BLAZE_STAGE_HEADS_DIGEST"));
-        stages.rows[Row::BodyChecker.index()] = parse_hex_32(option_env!("BLAZE_STAGE_BODY_CHECKER_DIGEST"));
-        stages.rows[Row::CodeBuilder.index()] = parse_hex_32(option_env!("BLAZE_STAGE_CODE_BUILDER_DIGEST"));
-        stages.rows[Row::Native.index()] = parse_hex_32(option_env!("BLAZE_STAGE_NATIVE_DIGEST"));
-        stages.rows[Row::Scripts.index()] = parse_hex_32(option_env!("BLAZE_STAGE_SCRIPTS_DIGEST"));
-        stages
+        impl StageManifest {
+            fn read<'a>(
+                schema: Option<&'a str>,
+                lookup: impl Fn(&'static str) -> Option<&'a str>,
+            ) -> Result<Option<Self>, ManifestError<'a>> {
+                let schema = match schema {
+                    Some("1") => STAGE_SCHEMA_VERSION,
+                    Some(raw) => return Err(ManifestError::UnsupportedSchema(raw)),
+                    None => {
+                        $(if lookup($name).is_some() {
+                            return Err(ManifestError::MissingSchema($name));
+                        })+
+                        return Ok(None);
+                    }
+                };
+                let digest = |name| {
+                    let text = lookup(name).ok_or(ManifestError::MissingDigest(name))?;
+                    blaze_hex::decode_array::<32>(text.as_bytes())
+                        .ok()
+                        .filter(|bytes| *bytes != [0; 32])
+                        .ok_or(ManifestError::InvalidDigest(name))
+                };
+                Ok(Some(Self { schema, $($field: digest($name)?,)+ }))
+            }
+
+            fn compiled() -> Option<&'static Self> {
+                static STAGES: std::sync::OnceLock<Option<StageManifest>> = std::sync::OnceLock::new();
+                STAGES.get_or_init(|| {
+                    let vars = [$(($name, option_env!($name)),)+];
+                    Self::read(option_env!("BLAZE_STAGE_SCHEMA"), |name| {
+                        vars.iter().find(|entry| entry.0 == name).and_then(|entry| entry.1)
+                    }).unwrap_or_else(|error| panic!(
+                        "invalid BLAZE_STAGE_SCHEMA or digests (expected v{STAGE_SCHEMA_VERSION}): {error:?}"
+                    ))
+                }).as_ref()
+            }
+        }
     };
+}
 
-    fn get(&self, row: Row) -> Option<[u8; 32]> {
-        self.rows[row.index()]
-    }
+stage_manifest! {
+    units => "BLAZE_STAGE_UNITS_DIGEST",
+    lowering => "BLAZE_STAGE_LOWERING_DIGEST",
+    expander => "BLAZE_STAGE_EXPANDER_DIGEST",
+    file_items => "BLAZE_STAGE_FILE_ITEMS_DIGEST",
+    lint => "BLAZE_STAGE_LINT_DIGEST",
+    names => "BLAZE_STAGE_NAMES_DIGEST",
+    heads => "BLAZE_STAGE_HEADS_DIGEST",
+    body_checker => "BLAZE_STAGE_BODY_CHECKER_DIGEST",
+    code_builder => "BLAZE_STAGE_CODE_BUILDER_DIGEST",
+    native => "BLAZE_STAGE_NATIVE_DIGEST",
+    scripts => "BLAZE_STAGE_SCRIPTS_DIGEST",
+    pack_file_items => "BLAZE_STAGE_PACK_FILE_ITEMS_DIGEST",
+    lto_driver => "BLAZE_STAGE_LTO_DRIVER_DIGEST",
+    scripts_driver => "BLAZE_STAGE_SCRIPTS_DRIVER_DIGEST",
+}
 
-    #[cfg(test)]
-    fn without(mut self, row: Row) -> Self {
-        self.rows[row.index()] = None;
-        self
+impl StageManifest {
+    fn get(&self, row: Row) -> [u8; 32] {
+        match row {
+            Row::Units => self.units,
+            Row::Lowering => self.lowering,
+            Row::Expander => self.expander,
+            Row::FileItems => self.file_items,
+            Row::Lint => self.lint,
+            Row::Names => self.names,
+            Row::Heads => self.heads,
+            Row::BodyChecker => self.body_checker,
+            Row::CodeBuilder => self.code_builder,
+            Row::Native => self.native,
+            Row::Scripts => self.scripts,
+            Row::Whole => unreachable!("the image has no stage digest"),
+        }
     }
 }
 
-const PACK_FILE_ITEMS: Option<[u8; 32]> = parse_hex_32(option_env!("BLAZE_STAGE_PACK_FILE_ITEMS_DIGEST"));
-const LTO_DRIVER: Option<[u8; 32]> = parse_hex_32(option_env!("BLAZE_STAGE_LTO_DRIVER_DIGEST"));
-const SCRIPTS_DRIVER: Option<[u8; 32]> = parse_hex_32(option_env!("BLAZE_STAGE_SCRIPTS_DRIVER_DIGEST"));
+pub(crate) struct ImageIdentity {
+    pub(crate) build_seed: [u8; 32],
+}
+
+pub(crate) enum ProducerInputs {
+    Complete(StageManifest),
+    BootstrapImage(ImageIdentity),
+}
+
+pub(crate) fn producer_inputs_kind() -> &'static str {
+    match StageManifest::compiled() {
+        Some(_) => "stage-manifest-v1",
+        None => "bootstrap-image",
+    }
+}
 
 /// Derive the default table from the code identities supported by the compiler.
 pub(crate) fn table(build_id: &[u8]) -> Producers {
@@ -160,16 +210,20 @@ pub(crate) fn table_with_reflect_patches(
     build_id: &[u8],
     mode: blaze_proc_macro::hook::ComptimePatch,
 ) -> Producers {
-    table_with_stages(build_id, mode, &StageDigests::COMPILED)
+    table_with_stages(build_id, mode, StageManifest::compiled())
 }
 
 fn table_with_stages(
     build_id: &[u8],
     mode: blaze_proc_macro::hook::ComptimePatch,
-    stages: &StageDigests,
+    stages: Option<&StageManifest>,
 ) -> Producers {
     let (build, cfg) = producer_seeds(build_id, mode);
-    Producers::of_subsystems(&build, &cfg, &compiled_subsystem_code_ids_with(build, stages))
+    let inputs = match stages {
+        Some(manifest) => ProducerInputs::Complete(*manifest),
+        None => ProducerInputs::BootstrapImage(ImageIdentity { build_seed: build }),
+    };
+    Producers::of_subsystems(&build, &cfg, &compiled_subsystem_code_ids_with(&inputs))
         .unwrap_or_else(|MissingSubsystem(row)| panic!("missing compiled code identity for {}", row.name()))
 }
 
@@ -197,7 +251,7 @@ const RESOLVE_CRATE: [u8; 32] = code_id_of(
 
 /// Keep function items uncoerced. The runtime intrinsic builder refuses reflection,
 /// so even the individual calls in a multi-entry row must be constant expressions.
-fn compiled_subsystem_code_ids_with(build: [u8; 32], stages: &StageDigests) -> SubsystemCodeIds {
+fn compiled_subsystem_code_ids_with(inputs: &ProducerInputs) -> SubsystemCodeIds {
     let mut ids = SubsystemCodeIds::new();
     for row in Row::SUBSYSTEMS {
         let digest = match row {
@@ -260,12 +314,10 @@ fn compiled_subsystem_code_ids_with(build: [u8; 32], stages: &StageDigests) -> S
             Row::Whole => unreachable!("the whole producer belongs to the running image"),
         };
         // Lowering has no driver-owned kind. Bootstrap can still use its reflected roots alone.
-        let code = if let Some(stage) = stages.get(row) {
-            roots(row, &[digest, stage])
-        } else if row == Row::Lowering {
-            digest
-        } else {
-            roots(row, &[digest, build])
+        let code = match inputs {
+            ProducerInputs::Complete(stages) => roots(row, &[digest, stages.get(row)]),
+            ProducerInputs::BootstrapImage(_) if row == Row::Lowering => digest,
+            ProducerInputs::BootstrapImage(image) => roots(row, &[digest, image.build_seed]),
         };
         ids = ids.with(row, code);
     }
@@ -299,24 +351,24 @@ fn derive_image_source(domain: &'static str) -> [u8; 32] {
     hasher.finish().0
 }
 
-fn stage_or_image_source(domain: &'static str, stage: Option<[u8; 32]>) -> [u8; 32] {
-    let Some(stage) = stage else { return derive_image_source(domain) };
+fn stage_or_image_source(domain: &'static str, stage: fn(&StageManifest) -> [u8; 32]) -> [u8; 32] {
+    let Some(stages) = StageManifest::compiled() else { return derive_image_source(domain) };
     let mut hash = Hasher::new(domain);
-    hash.part(&stage).part(&build_cfg_digest());
+    hash.part(&stage(stages)).part(&build_cfg_digest());
     hash.finish().0
 }
 
 pub(crate) fn pack_file_items_source() -> [u8; 32] {
-    stage_or_image_source(PACK_FILE_ITEMS_CFG_DOMAIN, PACK_FILE_ITEMS)
+    stage_or_image_source(PACK_FILE_ITEMS_CFG_DOMAIN, |stages| stages.pack_file_items)
 }
 
 pub(crate) fn lto_driver_source() -> [u8; 32] {
-    stage_or_image_source(LTO_DRIVER_CFG_DOMAIN, LTO_DRIVER)
+    stage_or_image_source(LTO_DRIVER_CFG_DOMAIN, |stages| stages.lto_driver)
 }
 
 /// Default scripts producer seed when no explicit table is supplied (tests/probes).
 pub(crate) fn scripts_source() -> [u8; 32] {
-    stage_or_image_source(SCRIPTS_CFG_DOMAIN, SCRIPTS_DRIVER)
+    stage_or_image_source(SCRIPTS_CFG_DOMAIN, |stages| stages.scripts_driver)
 }
 
 /// Canonical 64-hex compiler/producer identity folded into `<store>/proc-macro/modules/<key>`
@@ -357,9 +409,10 @@ mod tests {
     use blaze_ids::producer::{CodeBuilder, MissingSubsystem, Producers, Row, SubsystemCodeIds, Whole};
     use blaze_proc_macro::hook::ComptimePatch;
 
+    use super::build_id_graph::{Inputs, SPECS, WorkspaceGraph, digest_for_spec_with_crate_digests};
     use super::{
         lto_driver_source, pack_file_items_source, producer_seeds, scripts_source, table,
-        table_with_reflect_patches, table_with_stages, StageDigests,
+        table_with_reflect_patches, table_with_stages, StageManifest, ManifestError, ProducerInputs, ImageIdentity,
     };
 
     fn table_from_code_ids(build_id: &[u8], ids: &SubsystemCodeIds) -> Producers {
@@ -458,63 +511,100 @@ mod tests {
         }
     }
 
-    fn complete_stages() -> StageDigests {
-        let mut stages = StageDigests::NONE;
-        for row in Row::SUBSYSTEMS {
-            stages.rows[row.index()] = Some([1; 32]);
-        }
-        stages
+    fn manifest_from(get: impl Fn(&super::build_id_graph::StageSpec) -> [u8; 32]) -> StageManifest {
+        let data: std::collections::BTreeMap<_, _> = super::build_id_graph::SPECS.iter()
+            .map(|spec| (spec.env_var, std::format!("{}", blaze_hex::Hex(&get(spec)))))
+            .collect();
+        StageManifest::read(Some("1"), |name| data.get(name).map(String::as_str)).unwrap().unwrap()
     }
 
     #[test]
-    fn stage_hex_requires_a_complete_nonzero_digest() {
-        assert_eq!(super::parse_hex_32(None), None);
-        for raw in ["a", &"0".repeat(64), &"ff".repeat(33), &"xz".repeat(32)] {
-            assert_eq!(super::parse_hex_32(Some(raw)), None);
+    fn stage_manifest_is_all_or_nothing() {
+        let valid = "Af".repeat(32);
+        assert_eq!(StageManifest::read(None, |_| None), Ok(None));
+        for schema in ["", "01", "2"] {
+            assert_eq!(StageManifest::read(Some(schema), |_| Some(valid.as_str())),
+                       Err(ManifestError::UnsupportedSchema(schema)));
         }
-        assert_eq!(super::parse_hex_32(Some(&"Af".repeat(32))), Some([0xaf; 32]));
+        let complete = StageManifest::read(Some("1"), |_| Some(valid.as_str())).unwrap().unwrap();
+        assert_eq!(complete.schema, super::STAGE_SCHEMA_VERSION);
+        assert_eq!(complete.body_checker, [0xaf; 32]);
+        for spec in super::build_id_graph::SPECS {
+            let key = spec.env_var;
+            let orphan = StageManifest::read(None, |name| (name == key).then_some(valid.as_str()));
+            assert_eq!(orphan, Err(ManifestError::MissingSchema(key)));
+            let partial = StageManifest::read(Some("1"), |name| (name != key).then_some(valid.as_str()));
+            assert_eq!(partial, Err(ManifestError::MissingDigest(key)));
+            for raw in ["a", &"0".repeat(64), &"ff".repeat(33), &"xz".repeat(32)] {
+                let broken = StageManifest::read(Some("1"), |name| {
+                    Some(if name == key { raw } else { valid.as_str() })
+                });
+                assert_eq!(broken, Err(ManifestError::InvalidDigest(key)));
+            }
+        }
     }
 
     #[test]
-    fn build_changes_follow_only_missing_driver_roots() {
+    fn only_image_inputs_bind_driver_roots_to_the_build() {
         assert_eq!(super::mix_build_cfg(super::BUILD_CFG_DOMAIN, b"", &[1; 32]), None);
         assert_eq!(super::mix_build_cfg(super::BUILD_CFG_DOMAIN, &[0; 32], &[1; 32]), None);
-        let none = StageDigests::NONE;
-        assert_eq!(super::compiled_subsystem_code_ids_with([1; 32], &none).validate(), Ok(()));
-        assert_eq!(super::compiled_subsystem_code_ids_with([0; 32], &none).validate(), Err(MissingSubsystem(Row::Expander)));
-        let full = complete_stages();
+        let validate = |build_seed| {
+            let image = ProducerInputs::BootstrapImage(ImageIdentity { build_seed });
+            super::compiled_subsystem_code_ids_with(&image).validate()
+        };
+        assert_eq!(validate([1; 32]), Ok(()));
+        assert_eq!(validate([0; 32]), Err(MissingSubsystem(Row::Expander)));
+        let full = manifest_from(|_| [1; 32]);
         for mode in [ComptimePatch::On, ComptimePatch::Off] {
-            let check = |stages: &StageDigests| {
+            for stages in [None, Some(&full)] {
                 let a = table_with_stages(b"build-a", mode, stages);
                 let b = table_with_stages(b"build-b", mode, stages);
                 for row in Row::ALL {
-                    let bound = row == Row::Whole || Row::SUBSYSTEMS.into_iter().any(|root| {
-                        root != Row::Lowering && stages.get(root).is_none() && row.depends_on(root)
-                    });
+                    let bound = row == Row::Whole || (stages.is_none() && row != Row::Lowering);
                     assert_eq!(a.row(row) != b.row(row), bound, "{row:?}");
                     assert_ne!(a.row(row).0, [0; 32]);
                 }
-            };
-            check(&none);
-            check(&full);
-            for missing in Row::SUBSYSTEMS {
-                check(&full.without(missing));
-                let mut edited = full;
-                edited.rows[missing.index()] = Some([2; 32]);
-                let a = table_with_stages(b"build-a", mode, &full);
-                let b = table_with_stages(b"build-a", mode, &edited);
+            }
+            let a = table_with_stages(b"build-a", mode, Some(&full));
+            for changed in Row::SUBSYSTEMS {
+                let edited = manifest_from(|spec| if spec.name == changed.name() { [2; 32] } else { [1; 32] });
+                let b = table_with_stages(b"build-a", mode, Some(&edited));
                 for row in Row::ALL {
-                    assert_eq!(a.row(row) != b.row(row), row.depends_on(missing), "{missing:?} -> {row:?}");
+                    assert_eq!(a.row(row) != b.row(row), row.depends_on(changed), "{changed:?} -> {row:?}");
                 }
             }
         }
     }
 
     #[test]
-    fn workspace_stages_cover_exact_inputs() {
-        use super::build_id_graph::{Inputs, SPECS, WorkspaceGraph, digest_for_spec_with_crate_digests};
+    fn stage_manifest_matches_workspace_and_bootstrap_specs() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let graph = WorkspaceGraph::load(&root).unwrap();
+        let graph = std::fs::read_to_string(root.join("crates/blaze-bootstrap/src/graph.rs")).unwrap();
+        let cli = include_str!("build_id_graph.rs");
+        let start = cli.find("const SCRIPT_FILES:").unwrap();
+        let specs = &cli[start..cli.find("pub struct WorkspaceGraph").unwrap()];
+        let end = specs.rfind("];").unwrap() + 2;
+        assert!(graph.contains(&specs[..end]), "bootstrap stage specs drifted from the CLI");
+
+        let outputs = super::build_id_graph::compute_all_stage_digests(&root).unwrap();
+        let live = manifest_from(|spec| {
+            outputs.digests.iter().find(|(s, _)| s.env_var == spec.env_var).unwrap().1
+        });
+        for (spec, digest) in outputs.digests {
+            let mapped = match spec.name {
+                "pack-file-items" => live.pack_file_items,
+                "lto-driver" => live.lto_driver,
+                "scripts-driver" => live.scripts_driver,
+                name => live.get(Row::named(name).unwrap()),
+            };
+            assert_eq!(mapped, digest, "{}", spec.env_var);
+        }
+        if let Some(compiled) = StageManifest::compiled() {
+            assert_eq!(compiled, &live);
+        }
+    }
+
+    fn workspace_inputs<'a>(root: &Path, graph: &'a WorkspaceGraph) -> Inputs<'a> {
         let mut inputs = Inputs::default();
         for name in graph.deps.keys() {
             inputs.crates.insert(name.as_str(), [1; 32]);
@@ -525,6 +615,14 @@ mod tests {
                 inputs.drivers.insert(path, [1; 32]);
             }
         }
+        inputs
+    }
+
+    #[test]
+    fn workspace_stages_cover_exact_inputs() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let graph = WorkspaceGraph::load(&root).unwrap();
+        let mut inputs = workspace_inputs(&root, &graph);
         assert_eq!(SPECS.len(), Row::SUBSYSTEMS.len() + 3);
         for row in Row::SUBSYSTEMS {
             assert_eq!(SPECS.iter().filter(|s| s.name == row.name()).count(), 1);
@@ -567,18 +665,22 @@ mod tests {
                 inputs.drivers.insert(driver, [1; 32]);
             }
         }
-        // Exercise both graphs together. In this workspace ladder pulls in the
-        // emitter as well as type checking, so all three edits begin at Heads.
+    }
+
+    #[test]
+    fn program_driver_edits_preserve_body_checker_keys_but_demand_edits_move_them() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let graph = WorkspaceGraph::load(&root).unwrap();
+        let mut inputs = workspace_inputs(&root, &graph);
         let table_for = |inputs: &Inputs<'_>| {
-            let mut stages = StageDigests::NONE;
-            for row in Row::SUBSYSTEMS {
-                let spec = SPECS.iter().find(|s| s.name == row.name()).unwrap();
+            let stages = manifest_from(|spec| {
                 let closure = graph.closure(spec).unwrap();
-                stages.rows[row.index()] = Some(digest_for_spec_with_crate_digests(spec, &closure, inputs).unwrap());
-            }
-            table_with_stages(b"build", ComptimePatch::On, &stages)
+                digest_for_spec_with_crate_digests(spec, &closure, inputs).unwrap()
+            });
+            table_with_stages(b"build", ComptimePatch::On, Some(&stages))
         };
         let baseline = table_for(&inputs);
+        // Ladder pulls in the emitter and type checking, so these edits begin at Heads.
         for name in ["blaze-emit", "blaze-typeck", "blaze-borrow"] {
             inputs.crates.insert(name, [2; 32]);
             let changed = table_for(&inputs);
@@ -587,23 +689,22 @@ mod tests {
             }
             inputs.crates.insert(name, [1; 32]);
         }
-        inputs.drivers.insert("crates/blaze-cli/src/program.rs", [2; 32]);
-        let changed = table_for(&inputs);
-        for row in Row::ALL {
-            assert_eq!(baseline.row(row) != changed.row(row), row.depends_on(Row::CodeBuilder), "{row:?}");
-        }
-        if let Some(schema) = option_env!("BLAZE_STAGE_SCHEMA") {
-            assert_eq!(schema, "1");
-            let outputs = super::build_id_graph::compute_all_stage_digests(&root).unwrap();
-            for (spec, digest) in outputs.digests {
-                let compiled = match spec.name {
-                    "pack-file-items" => super::PACK_FILE_ITEMS,
-                    "lto-driver" => super::LTO_DRIVER,
-                    "scripts-driver" => super::SCRIPTS_DRIVER,
-                    name => StageDigests::COMPILED.get(Row::named(name).unwrap()),
-                };
-                assert_eq!(compiled, Some(digest), "{}", spec.env_var);
+        for (driver, root) in [
+            ("crates/blaze-cli/src/program.rs", Row::CodeBuilder),
+            ("crates/blaze-cli/src/engine_check/demand.rs", Row::BodyChecker),
+            ("crates/blaze-cli/src/lazy_demand.rs", Row::Heads),
+        ] {
+            inputs.drivers.insert(driver, [2; 32]);
+            let changed = table_for(&inputs);
+            assert_eq!(
+                baseline.row(Row::BodyChecker) == changed.row(Row::BodyChecker),
+                root == Row::CodeBuilder,
+                "{driver}"
+            );
+            for row in Row::ALL {
+                assert_eq!(baseline.row(row) != changed.row(row), row.depends_on(root), "{driver} -> {row:?}");
             }
+            inputs.drivers.insert(driver, [1; 32]);
         }
     }
 
@@ -616,10 +717,15 @@ mod tests {
             assert_ne!(t1.row(row), off.row(row), "{row:?}");
         }
         let domain = super::LTO_DRIVER_CFG_DOMAIN;
-        let mut hash = blaze_ids::Hasher::new(domain);
-        hash.part(&[1; 32]).part(&super::build_cfg_digest());
-        assert_eq!(super::stage_or_image_source(domain, Some([1; 32])), hash.finish().0);
-        assert_eq!(super::stage_or_image_source(domain, None), super::derive_image_source(domain));
+        let expected = match StageManifest::compiled() {
+            Some(stages) => {
+                let mut hash = blaze_ids::Hasher::new(domain);
+                hash.part(&stages.lto_driver).part(&super::build_cfg_digest());
+                hash.finish().0
+            }
+            None => super::derive_image_source(domain),
+        };
+        assert_eq!(lto_driver_source(), expected);
 
         let pfi = pack_file_items_source();
         let lto = lto_driver_source();

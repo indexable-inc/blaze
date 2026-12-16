@@ -2407,6 +2407,13 @@ struct BodyRow {
 /// The most workspace crate rows a [`NoRow`] names by prefix (the rest are counted).
 pub(crate) const NO_ROW_CRATES: usize = 8;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum NoRowReason {
+    CrateAbsent,
+    CrateEmpty,
+    BodyAbsentInHeldCrate,
+}
+
 /// What the table holds beside a workspace fn it has no body row for ([`RunIds::no_row`]): the
 /// words of the parent's refusal (rule 19), so a missing row tells its causes apart. The called
 /// crate's rows: if it has none, the program called a unit no check covered. If it has rows but
@@ -2436,6 +2443,17 @@ pub(crate) struct NoRow {
     pub(crate) under_called: u32,
 }
 
+impl NoRow {
+    /// Derive the reason from the manifest so it cannot contradict the counts.
+    pub(crate) fn reason(&self) -> NoRowReason {
+        match (self.called_held, self.under_called) {
+            (false, ..) => NoRowReason::CrateAbsent,
+            (true, 0) => NoRowReason::CrateEmpty,
+            (true, 1..) => NoRowReason::BodyAbsentInHeldCrate,
+        }
+    }
+}
+
 impl fmt::Display for NoRow {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "the table holds {} workspace crate row(s) (", self.workspace)?;
@@ -2449,15 +2467,15 @@ impl fmt::Display for NoRow {
             write!(f, ", and {} more", self.workspace - u32::from(self.named))?;
         }
         write!(f, "); the called prefix {}", Hex(&self.called))?;
-        match (self.called_held, self.under_called) {
-            (false, _) => f.write_str(" is none of them")?,
-            (true, 0) => f.write_str(" is one of them, with no body row: no check covered that unit (no row at this unit's view, D191)")?,
-            (true, n) => write!(
+        match self.reason() {
+            NoRowReason::CrateAbsent => f.write_str(" is none of them (crate absent from the workspace table)"),
+            NoRowReason::CrateEmpty => f.write_str(" belongs to a crate with no body rows (no row at this unit's view)"),
+            NoRowReason::BodyAbsentInHeldCrate => write!(
                 f,
-                " is one of them, with {n} body row(s), none this fn's: no check of that unit lists it in its covers (no row at this unit's view, D191; a row another unit checked is never taken for it)"
-            )?,
+                " belongs to a held crate with {} body row(s), none this fn's (no row at this unit's view)",
+                self.under_called
+            ),
         }
-        Ok(())
     }
 }
 
