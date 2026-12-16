@@ -6687,6 +6687,11 @@ where
             if let Some(frontier) = wave.as_mut().filter(|_| open) {
                 let limit = frontier.limit(jit_config);
                 for _ in 0..jit_config.compile_workers {
+                    // Each parent may spend the last permit. Keep the rest
+                    // queued until demand or confirmed execution earns more.
+                    if !lazy.can_prefetch_wave(limit) {
+                        break;
+                    }
                     let Some((parent, depth)) = frontier.next_parent(limit) else { break };
                     let cached_start = new_cached_ready.len();
                     let front = pool.shared_front();
@@ -6980,7 +6985,9 @@ where
             continue;
         }
         let immediate = woken || recheck_guest || remaining == 0
-            || wave.as_ref().is_some_and(|frontier| frontier.can_refill(jit_config, &sched));
+            || wave.as_ref().is_some_and(|frontier| {
+                frontier.can_refill(jit_config, &sched, lazy.can_prefetch_wave(frontier.limit(jit_config)))
+            });
         recheck_guest = false;
 
         let write_bound = out_flush.write_bound(bounds.write);

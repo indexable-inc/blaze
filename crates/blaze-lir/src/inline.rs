@@ -337,8 +337,19 @@ pub(crate) fn inline_guided_with_base_cache<A: Allocator + Copy>(
 // Use a tighter instruction budget even for repeated Always calls.
 const MAX_CALLER_INSTS: usize = 16_384;
 const MAX_CALLER_BLOCKS: usize = 4096;
-/// Bodies at or below this size are exempt from the discretionary repeat limit.
+/// Ordinary tiny-body limit, also the floor for wrapper simplification.
 pub const TINY_INSTS: usize = 24;
+
+/// Price the whole body, including cold sinks. An explicit hint buys room
+/// for a checked fast path without exempting large helpers from growth limits.
+pub fn tiny_body(body: View<'_>) -> bool {
+    let limit = match crate::func::FnAttrs(body.head.attrs).inline() {
+        Inline::Hint | Inline::Always => 40,
+        Inline::None => TINY_INSTS,
+        Inline::Never => return false,
+    };
+    body.len() <= limit
+}
 
 impl InlinePolicy {
     /// Reject impossible candidates before binding trap columns or summarizing.
@@ -1457,7 +1468,7 @@ fn plan_guided<'v, A: Allocator + Copy>(
         // as much as a tiny body. Keep explicit small-root PGO budgets precise.
         let charge = if cand.always {
             0
-        } else if view.len() >= 1024 && body.len() <= TINY_INSTS {
+        } else if view.len() >= 1024 && tiny_body(body) {
             1
         } else {
             body.len()
@@ -1503,7 +1514,7 @@ fn plan_guided<'v, A: Allocator + Copy>(
         if blocks + added_blocks > MAX_CALLER_BLOCKS {
             continue;
         }
-        if !cand.always && body.len() > TINY_INSTS {
+        if !cand.always && !tiny_body(body) {
             let taken = repeats.entry(cand.callee_id).or_default();
             // Loop depth boosts the score, but only profile heat raises the cap.
             let limit = if cand.site_weight >= policy.hot_weight_threshold { HOT_COPY_LIMIT } else { 2 };
@@ -4100,6 +4111,8 @@ mod tests {
             (Shape::Straight, Inline::None, TINY_INSTS - 1, hot, 1),
             (Shape::Straight, Inline::Always, TINY_INSTS - 1, 1, 0),
             (Shape::Straight, Inline::None, TINY_INSTS - 2, 1, 0),
+            (Shape::Straight, Inline::Hint, 38, 1, 0),
+            (Shape::Straight, Inline::Hint, 39, 1, 3),
             (Shape::LoopBlock, Inline::None, 30, 1, 0),
             (Shape::LoopChain, Inline::None, 30, 1, 0),
             (Shape::LoopWithExits, Inline::None, 30, 1, 3),

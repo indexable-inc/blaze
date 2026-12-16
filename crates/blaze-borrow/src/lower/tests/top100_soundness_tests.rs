@@ -45,6 +45,7 @@ struct Top100World {
     trait_lts: Vec<(ItemKey, u32)>,
     alias_lts: Vec<(ItemKey, Name, u32)>,
     drop_args: Vec<(ItemKey, &'static [bool])>,
+    drop_strict: Vec<(ItemKey, &'static [bool])>,
     from_trait: Option<ItemKey>,
 }
 
@@ -71,6 +72,7 @@ impl Top100World {
                 trait_lts: Vec::new(),
                 alias_lts: Vec::new(),
                 drop_args: Vec::new(),
+                drop_strict: Vec::new(),
                 from_trait: None,
             },
             |world| {
@@ -96,6 +98,7 @@ impl Top100World {
         self.trait_lts.free();
         self.alias_lts.free();
         self.drop_args.free();
+        self.drop_strict.free();
     }
 }
 
@@ -197,6 +200,9 @@ impl Facts for Top100World {
     fn drop_args(&self, adt: ItemKey) -> Option<&[bool]> {
         self.drop_args.iter().find(|&&(k, _)| k == adt).map(|&(_, d)| d)
     }
+    fn drop_strict(&self, adt: ItemKey) -> Option<&[bool]> {
+        self.drop_strict.iter().find(|&&(k, _)| k == adt).map(|&(_, d)| d)
+    }
     fn inst_is_copy(&self, _: PTy) -> Option<InstCopy<'_>> {
         self.inst_copy
     }
@@ -247,6 +253,10 @@ fn context_call_shortens_elements_without_returning_scratch() {
         let mut world = Top100World::guarded();
         with alloc = test_alloc() {
             world.variances.push((collection, variance));
+            // Collection<T> is a structural wrapper with no custom Drop impl.
+            world.copy_args_none.push(collection);
+            world.drop_args.push((collection, &[true]));
+            world.drop_strict.push((collection, &[false]));
         }
         let mut b = Bb::new();
         let cfg = b.param("cfg");

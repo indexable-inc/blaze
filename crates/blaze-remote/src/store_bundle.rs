@@ -96,10 +96,11 @@ pub struct StoreBundleLimits {
 }
 
 impl StoreBundleLimits {
-    /// Default limits for pre-warmed sysroot bundles (`4096` segments, `2 GiB` raw `BLPS`).
+    /// Allow 4096 sysroot segments at the packer's 2 MiB target (8 GiB raw BLPS).
+    /// Individual segments still obey the independent store limit.
     pub const DEFAULT: Self = Self {
         max_segments: SEGMENTS_MOST as u32,
-        max_total_raw_bytes: 2u64 << 30,
+        max_total_raw_bytes: 8u64 << 30,
     };
 }
 
@@ -1447,6 +1448,22 @@ mod tests {
         };
         let mut bundle = OwnVec::new_in(alloc);
         let summary = pack_store_bundle(meta, &[seg1.as_slice(), seg2.as_slice()], &mut bundle, alloc).expect("pack");
+
+        // Exercise the fixed-width probe without allocating multi-GiB payloads.
+        // The full prefix and payload still require authentication afterwards.
+        let mut probe = [0; BUNDLE_HEADER_LEN];
+        probe.copy_from_slice(&bundle.as_slice()[..BUNDLE_HEADER_LEN]);
+        for raw in [2_368_511_376u64, 1 << 32, 8 << 30, (8 << 30) + 1] {
+            probe[STARTUP_AT + 4..STARTUP_AT + 12].copy_from_slice(&raw.to_le_bytes());
+            let header = inspect_store_bundle(&probe).expect("64-bit raw size");
+            assert_eq!(header.total_raw_bytes, raw);
+            let result = validate_bundle_header(&header, None, StoreBundleLimits::DEFAULT);
+            if raw <= 8 << 30 {
+                result.expect("within the sysroot budget");
+            } else {
+                assert!(matches!(result, Err(StoreBundleError::TooLarge { what: "bundle total raw bytes", .. })));
+            }
+        }
 
         // Size limit enforced BEFORE allocation.
         let tight = StoreBundleLimits { max_segments: 2, max_total_raw_bytes: summary.total_raw_bytes - 1 };

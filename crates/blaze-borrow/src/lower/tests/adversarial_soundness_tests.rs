@@ -236,7 +236,13 @@ fn shared_container_view_shortens_elements_only_in_covariant_storage() {
     assert!(check(shorten, &owned).is_empty());
     assert!(has_unproven_outlives(&check(extend, &owned)));
     assert!(has_unproven_outlives(&check(shorten, &cell)));
-    assert!(has_unproven_outlives(&check(shorten, &AdvFacts::default())));
+    // An unknown variance makes the relation coarse. A finding then refuses
+    // the body instead of reporting a definitive lifetime error.
+    let refusal = findings(&fx, &b, shorten, root, &AdvFacts::default(), &decls, Plant::None)
+        .expect_err("missing storage variance cannot prove shortening");
+    assert!(matches!(refusal.form, crate::lower::Form::Unified {
+        why: crate::lower::Unified::VarianceUnknown { adt }
+    } if adt == storage));
 }
 
 #[test]
@@ -1329,7 +1335,7 @@ fn linear_drop_with_requires_the_capability_at_exit_and_generic_calls() {
             panic!("skipped region flow");
         };
         if pin_x && replacement != Some(false) {
-            assert!(fs.is_empty(), "pinned generic borrow: {fs:?}");
+            assert!(fs.is_empty(), "pinned generic borrow: {replacement:?} {fs:?}");
         } else {
             assert!(fs.iter().any(|f| f.kind == LinearKind::GenericSink), "pin_x={pin_x} replacement={replacement:?}: {fs:?}");
         }

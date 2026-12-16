@@ -47,7 +47,7 @@ Required:\n\
 Optional:\n\
   --expected-sha256 <hex>     Additional 64-hex SHA-256 pin over raw wire bytes\n\
   --max-segments <count>      Override maximum segment count (<= default 4096)\n\
-  --max-raw-bytes <bytes>     Override maximum raw BLPS byte total (<= default 2 GiB)\n\
+  --max-raw-bytes <bytes>     Override maximum raw BLPS byte total (<= default 8 GiB)\n\
   -h, --help                  Show this usage text\n";
 
 const _: () = assert!(PAGE_SIZE.is_power_of_two());
@@ -567,7 +567,7 @@ where
                 })?;
                 if parsed == 0 || parsed > StoreBundleLimits::DEFAULT.max_total_raw_bytes {
                     return Err(BootstrapError::BadCliArg {
-                        why: "--max-raw-bytes must be between 1 and default limit (2 GiB)",
+                        why: "--max-raw-bytes must be between 1 and default limit (8 GiB)",
                     });
                 }
                 limits.max_total_raw_bytes = parsed;

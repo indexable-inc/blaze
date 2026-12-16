@@ -390,12 +390,77 @@ fn only_private_direct_calls_share_a_pointer_instance() {
     assert_eq!(names.name(Outside::Func(2)), Some(Named::Symbol(program.functions[8].symbol)));
 }
 
+/// Bind before any rewrite that may prune, reorder or duplicate a sink.
+pub(crate) struct TrapSources<'s, 'a> {
+    origins: Buffer<'s, TrapOrigin>,
+    sources: Buffer<'s, Option<&'a TrapSource>>,
+}
+
+impl<'s, 'a> TrapSources<'s, 'a> {
+    pub(crate) fn new(alloc: Alloc<'s>) -> Self {
+        Self { origins: Buffer::new_in(alloc), sources: Buffer::new_in(alloc) }
+    }
+
+    pub(crate) fn bind<'v>(
+        &mut self, view: View<'_>, traps: &'a [TrapSource], scratch: Bump<'v>,
+    ) -> Result<Option<(&'v [u8], &'v [u32])>, InlineError> {
+        // Plain unsourced sinks can stay Unreachable. Restoration counts
+        // them exactly like newly synthesized sinks.
+        if traps.is_empty() && !view.ops.contains(&Op::Trap.to_byte()) {
+            return Ok(None);
+        }
+        let ops = scratch.alloc_slice_copy(view.ops);
+        let data = scratch.alloc_slice_copy(view.data);
+        let base = self.sources.len();
+        bind_traps(ops, data, |origin| {
+            let key = u32::try_from(self.origins.len()).ok()?;
+            let mapped = match origin {
+                TrapOrigin::Explicit(code) => TrapOrigin::Explicit(code),
+                TrapOrigin::Unreachable(_) => {
+                    let index = u32::try_from(self.sources.len()).ok()?;
+                    self.sources.push(None);
+                    TrapOrigin::Unreachable(index)
+                }
+            };
+            self.origins.push(mapped);
+            Some(key)
+        }).ok_or(InlineError::Refused { inst: 0, what: "too many inline trap identities" })?;
+        // Sparse and unsorted inputs are legal. Match apply_trap_sources'
+        // first-row rule for duplicate ordinals.
+        for source in traps {
+            let slot = self.sources[base..].get_mut(source.ordinal as usize)
+                .ok_or(InlineError::Refused { inst: 0, what: "trap ordinal outside original inline body" })?;
+            if slot.is_none() {
+                *slot = Some(source);
+            }
+        }
+        Ok(Some((ops, data)))
+    }
+
+    pub(crate) fn restore(
+        &self, func: &mut blaze_lir::Func<Alloc<'s>>, alloc: Alloc<'s>,
+    ) -> Result<Buffer<'s, TrapSource>, InlineError> {
+        let mut traps = Buffer::new_in(alloc);
+        if !self.origins.is_empty() {
+            // Walk the actual splice, never the sorted, deduplicated read list.
+            // Unsourced and synthetic sinks still consume a layout ordinal.
+            restore_traps(&mut func.ops, &mut func.data, &self.origins, |_, ordinal, index| {
+                if let Some(index) = index {
+                    if let Some(source) = self.sources[index as usize] {
+                        traps.push(TrapSource { ordinal, ..*source });
+                    }
+                }
+            }).ok_or(InlineError::Refused { inst: 0, what: "unknown inline trap identity or ordinal overflow" })?;
+        }
+        Ok(traps)
+    }
+}
+
 /// One namespace per inline plan. Only the two rewritten columns need to
 /// outlive a lookup. Repeated calls share them, including calls via wrappers.
 struct InlineTraps<'s, 'a> {
     columns: Map<BodyId, (&'s [u8], &'s [u32]), FixedState, Alloc<'s>>,
-    origins: Buffer<'s, TrapOrigin>,
-    sources: Buffer<'s, Option<&'a TrapSource>>,
+    mapping: TrapSources<'s, 'a>,
     error: Option<InlineError>,
 }
 
@@ -414,36 +479,9 @@ impl<'s, 'r, 'p, 'a> InlineBodies<'s, 'r, 'p, 'a> {
         if let Some(&(ops, data)) = state.columns.get(&id) {
             return Ok(View { ops, data, ..view });
         }
-        // Plain unsourced sinks can stay Unreachable. Restoration counts
-        // them exactly like newly synthesized sinks.
-        if f.traps.is_empty() && !view.ops.contains(&Op::Trap.to_byte()) {
+        let Some((ops, data)) = state.mapping.bind(view, f.traps, self.scratch)? else {
             return Ok(view);
-        }
-        let ops = self.scratch.alloc_slice_copy(view.ops);
-        let data = self.scratch.alloc_slice_copy(view.data);
-        let base = state.sources.len();
-        bind_traps(ops, data, |origin| {
-            let key = u32::try_from(state.origins.len()).ok()?;
-            let mapped = match origin {
-                TrapOrigin::Explicit(code) => TrapOrigin::Explicit(code),
-                TrapOrigin::Unreachable(_) => {
-                    let index = u32::try_from(state.sources.len()).ok()?;
-                    state.sources.push(None);
-                    TrapOrigin::Unreachable(index)
-                }
-            };
-            state.origins.push(mapped);
-            Some(key)
-        }).ok_or(InlineError::Refused { inst: 0, what: "too many inline trap identities" })?;
-        // Sparse and unsorted inputs are legal. Match apply_trap_sources'
-        // first-row rule for duplicate ordinals.
-        for source in f.traps {
-            let slot = state.sources[base..].get_mut(source.ordinal as usize)
-                .ok_or(InlineError::Refused { inst: 0, what: "trap ordinal outside original inline body" })?;
-            if slot.is_none() {
-                *slot = Some(source);
-            }
-        }
+        };
         let _ = state.columns.insert(id, (ops, data));
         Ok(View { ops, data, ..view })
     }
@@ -695,8 +733,7 @@ fn inline_mid<'s, 'a>(
         runtime, scratch, policy,
         traps: RefCell::new(InlineTraps {
             columns: Map::new(MapOpts { hasher: FixedState, alloc, capacity: None }),
-            origins: Buffer::new_in(alloc),
-            sources: Buffer::new_in(alloc),
+            mapping: TrapSources::new(alloc),
             error: None,
         }),
     };
@@ -708,18 +745,7 @@ fn inline_mid<'s, 'a>(
     if let Some(error) = state.error {
         return Err(error);
     }
-    let mut traps = Buffer::new_in(alloc);
-    if !state.origins.is_empty() {
-        // Walk the actual splice, never the sorted, deduplicated read list.
-        // Unsourced and synthetic sinks still consume a layout ordinal.
-        restore_traps(&mut result.func.ops, &mut result.func.data, &state.origins, |_, ordinal, index| {
-            if let Some(index) = index {
-                if let Some(source) = state.sources[index as usize] {
-                    traps.push(TrapSource { ordinal, ..*source });
-                }
-            }
-        }).ok_or(InlineError::Refused { inst: 0, what: "unknown inline trap identity or ordinal overflow" })?;
-    }
+    let traps = state.mapping.restore(&mut result.func, alloc)?;
     Ok((result, traps))
 }
 
@@ -754,6 +780,7 @@ fn repeated_wrappers_are_costed_after_slot_elimination() {
     use blaze_lir::func::Inline;
     for hint in [Inline::None, Inline::Hint, Inline::Always] {
         check_midopt_wrapper(false, false, Some(hint));
+        check_midopt_wrapper(false, true, Some(hint));
     }
 }
 
@@ -781,8 +808,8 @@ fn oversized_slot_wrapper_keeps_its_original_body() {
     let output = b.load(Ty::I64, Flags::NONE, addr, 0, MemAttrs::aligned(3));
     b.ret(&[output]);
     let raw = b.finish_verified().unwrap();
-    let prepared = crate::front::prepare_inline_body(
-        raw.verified(), &[], "large", &mut HeapArena::new(), alloc,
+    let (prepared, _) = crate::front::prepare_inline_body(
+        raw.verified(), &[], "large", &mut HeapArena::new(), arena.bump(),
     ).unwrap();
     assert_eq!(prepared.view(), raw.view());
 }
@@ -812,6 +839,8 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
     // Caller -> wrapper -> check_language_ub. In the open case a foreign
     // routine occupies place zero, which in the caller names the wrapper.
     for (i, display_name) in ["caller", "from_raw_parts", "check_language_ub"].into_iter().enumerate() {
+        // Isolate the wrapper's remapped trap in the five-copy case.
+        let sourced = sourced && (repeated.is_none() || i == 1);
         let id = WorldFnId(i as u32);
         let symbol = Symbol([i as u8; 32]);
         let mut b = Builder::<_, Full>::new_in(64, alloc);
@@ -864,11 +893,21 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
                     b.jump((continuation, &[]));
                 }
                 b.begin(continuation);
-                let slot = b.slot(1, 0, SlotKind::Temp);
-                let addr = b.slot_addr(slot);
-                for _ in 0..12 {
-                    b.store(Flags::NONE, result, addr, 0, MemAttrs::aligned(0));
-                    result = b.load(Ty::I8, Flags::NONE, addr, 0, MemAttrs::aligned(0));
+                if sourced && repeated == Some(Inline::Hint) {
+                    // Slot-free. Dead arithmetic pushes the raw body over
+                    // 40, but its live chain alone exceeds the unhinted cap.
+                    let base = result;
+                    for _ in 0..24 {
+                        let _ = b.binary(Op::Sub, Flags::NONE, result, base);
+                        result = b.binary(Op::Add, Flags::NONE, result, base);
+                    }
+                } else {
+                    let slot = b.slot(1, 0, SlotKind::Temp);
+                    let addr = b.slot_addr(slot);
+                    for _ in 0..20 {
+                        b.store(Flags::NONE, result, addr, 0, MemAttrs::aligned(0));
+                        result = b.load(Ty::I8, Flags::NONE, addr, 0, MemAttrs::aligned(0));
+                    }
                 }
             } else if sourced && i == 0 {
                 let middle = b.create_block(BlockKind::Cold);
@@ -905,21 +944,29 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
         }
         b.ret(&[value]);
         let raw = b.finish_verified().unwrap();
-        let func = if repeated.is_some() && i == 1 {
-            assert!(raw.view().len() > blaze_lir::inline::TINY_INSTS);
-            let compact = crate::front::prepare_inline_body(
-                raw.verified(), &[], display_name, &mut HeapArena::new(), alloc,
+        let traps = if sourced { sources[i] } else { &[] };
+        let (func, traps) = if repeated.is_some() && i == 1 {
+            assert!(!blaze_lir::inline::tiny_body(raw.view()));
+            let (compact, remapped) = crate::front::prepare_inline_body(
+                raw.verified(), traps, display_name, &mut HeapArena::new(), arena.bump(),
             ).unwrap();
-            assert!(compact.view().len() <= blaze_lir::inline::TINY_INSTS);
+            assert!(blaze_lir::inline::tiny_body(compact.view()));
             assert_eq!(compact.view().head.attrs, raw.view().head.attrs);
             assert_eq!(compact.view().refs, raw.view().refs);
-            compact
+            if sourced {
+                // The constant branch prunes the first, unsourced sink.
+                assert_eq!(remapped, &[TrapSource { ordinal: 0, ..wrapper }]);
+                if repeated == Some(Inline::Hint) {
+                    assert!(compact.view().len() > blaze_lir::inline::TINY_INSTS);
+                }
+            }
+            (compact, remapped)
         } else {
-            raw
+            (raw, traps)
         };
         functions.push(CompiledFn {
             symbol, display_name, export_c_name: None, func,
-            traps: if sourced { sources[i] } else { &[] }, statics: &[], thread_locals: &[], vtables: &[],
+            traps, statics: &[], thread_locals: &[], vtables: &[],
             foreign: if i == 1 && open { &[(0, "external")] } else { &[] },
         });
         assert!(items.insert(symbol, Definition::Function(id)).is_none());
@@ -947,7 +994,12 @@ fn check_midopt_wrapper(open: bool, sourced: bool, repeated: Option<blaze_lir::f
     let (result, traps) = inline_mid(caller, &runtime, arena.bump()).unwrap();
     assert_eq!(result.read.as_slice(), &[BodyId([1; 32]), BodyId([2; 32])]);
     let body = verify_in(result.func.view(), alloc).unwrap().view();
-    if sourced {
+    if sourced && repeated.is_some() {
+        assert_eq!(traps.len(), 5);
+        for (index, trap) in traps.iter().enumerate() {
+            assert_eq!(*trap, TrapSource { ordinal: index as u32, ..wrapper });
+        }
+    } else if sourced {
         // Each wrapper's unsourced first sink leaves a gap. Its leaf's
         // explicit trap consumes no ordinal, even with a colliding code.
         assert_eq!(traps.as_slice(), &[

@@ -234,14 +234,14 @@ impl CompileTopStats {
 }
 
 struct StackBuf {
-    // Include a full 128-bit owner, count and peak duration in the type_record column.
-    buf: [u8; 160],
+    // Room for seven u64 nanosecond durations rendered in ms, count and labels.
+    buf: [u8; 192],
     len: usize,
 }
 
 impl StackBuf {
     fn new() -> Self {
-        Self { buf: [0u8; 160], len: 0 }
+        Self { buf: [0u8; 192], len: 0 }
     }
 
     fn as_str(&self) -> &str {
@@ -273,7 +273,8 @@ fn write_kb1(out: &mut impl fmt::Write, bytes: u64) -> fmt::Result {
     write!(out, "{}.{}", tenths / 10, tenths % 10)
 }
 
-fn format_time_col(lower_ns: u64, build_ns: u64, emit_ns: u64) -> StackBuf {
+fn format_time_col(entry: &FnCompileStat) -> StackBuf {
+    let (lower_ns, build_ns, emit_ns) = (entry.lower_ns, entry.build_ns, entry.emit_ns);
     let total = lower_ns.saturating_add(build_ns).saturating_add(emit_ns);
     let mut buf = StackBuf::new();
     let _ = write_ms1(&mut buf, total);
@@ -284,6 +285,20 @@ fn format_time_col(lower_ns: u64, build_ns: u64, emit_ns: u64) -> StackBuf {
     let _ = buf.write_str("/");
     let _ = write_ms1(&mut buf, emit_ns);
     let _ = buf.write_str(")");
+    let regular = entry.lower_breakdown.regular;
+    if regular.count != 0 {
+        let _ = write!(buf, " regular(n={}", regular.count);
+        for (label, elapsed) in [
+            ("air", regular.checked_to_air),
+            ("address_scan", regular.address_scan),
+            ("stage_b", regular.stage_b),
+        ] {
+            let _ = write!(buf, " {label}=");
+            let _ = write_ms1(&mut buf, u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX));
+            let _ = buf.write_str("ms");
+        }
+        let _ = buf.write_str(")");
+    }
     buf
 }
 
@@ -341,7 +356,7 @@ pub(crate) fn format_top_fn_tables(out: &mut impl fmt::Write, top: &CompileTopSt
             "#", "total_ms (lower/build/emit)", "lower_top", "insts", "blocks", "frame_est_kb", "fn"
         );
         for (idx, entry) in top.slowest.iter().enumerate() {
-            let time_buf = format_time_col(entry.lower_ns, entry.build_ns, entry.emit_ns);
+            let time_buf = format_time_col(entry);
             let lower_top_buf = format_lower_top_col(&entry.lower_breakdown);
             let mut kb_buf = StackBuf::new();
             let _ = write_kb1(&mut kb_buf, entry.frame_estimate);
@@ -366,7 +381,7 @@ pub(crate) fn format_top_fn_tables(out: &mut impl fmt::Write, top: &CompileTopSt
             "#", "insts", "blocks", "frame_est_kb", "total_ms (lower/build/emit)", "lower_top", "fn"
         );
         for (idx, entry) in top.largest.iter().enumerate() {
-            let time_buf = format_time_col(entry.lower_ns, entry.build_ns, entry.emit_ns);
+            let time_buf = format_time_col(entry);
             let lower_top_buf = format_lower_top_col(&entry.lower_breakdown);
             let mut kb_buf = StackBuf::new();
             let _ = write_kb1(&mut kb_buf, entry.frame_estimate);
@@ -567,6 +582,10 @@ mod tests {
             ns: 5_100_000,
         });
         breakdown.resolve_refs = Duration::from_millis(2);
+        breakdown.regular.count = 2;
+        breakdown.regular.checked_to_air = Duration::from_micros(1_200);
+        breakdown.regular.address_scan = Duration::from_micros(200);
+        breakdown.regular.stage_b = Duration::from_millis(24);
         top.record_key(&FnCompileKey {
             name: "my_crate::big_parser::parse_expr",
             lower_ns: 10_100_000,
@@ -584,6 +603,7 @@ mod tests {
         assert!(rendered.contains("build top-10 slowest compiled fns:"), "{rendered}");
         assert!(rendered.contains("build top-10 largest compiled fns (by LIR insts / frame_estimate):"), "{rendered}");
         assert!(rendered.contains("42.3ms (10.1/25.4/6.8)"), "{rendered}");
+        assert_eq!(rendered.matches("regular(n=2 air=1.2ms address_scan=0.2ms stage_b=24.0ms)").count(), 2);
         assert!(rendered.contains("type_record 7.2ms (n=3 max=Check 5.1ms owner=000000000000000000000000000000ab)"), "{rendered}");
         assert!(rendered.contains("12450"), "{rendered}");
         assert!(rendered.contains("312"), "{rendered}");

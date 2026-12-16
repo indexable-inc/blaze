@@ -1297,6 +1297,10 @@ struct Pass<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> {
     /// [`Pass::find_reach`]), sorted; a lone `(stmt, u32::MAX)`: every local (past
     /// [`MOST_TOUCHED`]).
     touched: Vec<(u32, u32), A>,
+    /// Single-write temporary move provenance: `moved_temp[t] = Some(src)` when
+    /// temporary `t` is written once by `t = move src` from a whole local `src`
+    /// (for example, settling a pinned binding before two-phase borrow activation).
+    moved_temp: Vec<Option<Local>, A>,
     /// Lazily initialized move-init + active-loan + scope-liveness environment for `DropWith<C>`.
     drop_with_env: Option<Option<DropWithFlowEnv<'p, A>>>,
     alloc: A,
@@ -1354,6 +1358,11 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
             unique: Vec::new_in(alloc),
             exact: Vec::new_in(alloc),
             touched: Vec::new_in(alloc),
+            moved_temp: {
+                let mut v = Vec::with_capacity_in(flow.locals as usize, alloc);
+                v.resize(flow.locals as usize, None);
+                v
+            },
             drop_with_env: None,
             alloc,
         };
@@ -1461,24 +1470,6 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 p.edges.push((s, i as u32, EdgeFact::Is { at: on, pat: a, unguarded: false }));
             }
         }
-        // Each `&mut` borrow into a whole local ([`Pass::lends`]). Peel synthetic `Proj::Fields`
-        // partial-borrow views back to the owning struct place so a linear value handed to a
-        // `&mut self.{...}` method conservatively fills the lent struct.
-        for row in flow.stmts.iter() {
-            let StmtKind::Assign { dest, value: Value::Borrow { kind: BorrowKind::Mut | BorrowKind::TwoPhase, place, .. } } = row.kind else {
-                continue;
-            };
-            if flow.places[dest.index()].parent.is_some() {
-                continue;
-            }
-            let mut target = place;
-            while let Some(Proj::Fields(_)) = flow.places[target.index()].proj {
-                let Some(up) = flow.places[target.index()].parent else { break };
-                target = up;
-            }
-            p.lends.push((flow.places[dest.index()].local.index() as u32, target));
-        }
-        p.lends.sort_unstable_by_key(|&(l, q)| (l, q.index()));
         // Each `.await`'s poll switch (coroutine.rs `await_done`: `Switch r -> [Ready, Pending]`,
         // `r` the temporary of role `Result`): on the `Pending` edge `r` holds nothing, so its
         // `StorageDead` there before the `Suspend` drops nothing.
@@ -1551,35 +1542,63 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
         Ok(p)
     }
 
-    /// [`Pass::refs`]: each reference row that, for its local's whole life, refers to one place.
+    /// Resolve shared referents and mutable loans through the same reborrow chain.
     fn find_refs(&mut self) {
         let flow = self.flow;
-        let mut writes: Vec<u32, A> = Vec::new_in(self.alloc);
-        writes.resize(flow.locals as usize, 0);
+        let mut writes: Vec<(u32, Option<Place>), A> = Vec::new_in(self.alloc);
+        writes.resize(flow.locals as usize, (0, None));
         for row in flow.stmts.iter() {
             let (StmtKind::Assign { dest, .. } | StmtKind::Call { dest, .. }) = row.kind else { continue };
-            if let Some(w) = writes.get_mut(flow.places[dest.index()].local.index()) {
+            if let Some((w, _)) = writes.get_mut(flow.places[dest.index()].local.index()) {
                 *w = w.saturating_add(1);
             }
         }
         for row in flow.stmts.iter() {
             let StmtKind::Assign { dest, value } = row.kind else { continue };
             let d = flow.places[dest.index()];
-            if d.parent.is_some() || writes.get(d.local.index()).copied() != Some(1) {
+            if d.parent.is_some() {
                 continue;
             }
+            let single = writes[d.local.index()].0 == 1;
             match value {
-                Value::Borrow { kind: BorrowKind::Shared, place, .. } => {
+                Value::Borrow { kind: kind @ (BorrowKind::Shared | BorrowKind::Mut | BorrowKind::TwoPhase), place, .. } => {
+                    // A partial-borrow view still lends the owning struct.
                     let mut target = place;
                     while let Some(Proj::Fields(_)) = flow.places[target.index()].proj {
                         let Some(up) = flow.places[target.index()].parent else { break };
                         target = up;
                     }
-                    if let Some(slot) = self.direct_ref.get_mut(dest.index()) {
-                        slot.get_or_insert(target);
+                    // coerce_borrowed inserts &*tmp or &mut *tmp. Only a
+                    // single-write borrow temporary proves the original place.
+                    // Collapse each link as it is created, keeping user bindings
+                    // and projected dereferences as independent places.
+                    let row = flow.places[target.index()];
+                    if row.proj == Some(Proj::Deref) && row.parent == Some(flow.local_place(row.local)) {
+                        if let Some(source) = writes[row.local.index()].1 {
+                            target = source;
+                        }
+                    }
+                    if single && matches!(self.lower.identity.get(d.local.index()), Some(Identity::Temp(..))) {
+                        writes[d.local.index()].1 = Some(target);
+                    }
+                    if kind == BorrowKind::Shared {
+                        if single {
+                            self.direct_ref[dest.index()] = Some(target);
+                        }
+                    } else {
+                        self.lends.push((d.local.0, target));
                     }
                 }
+                Value::Use(..) | Value::Aggregate(..) if !single => continue,
                 Value::Use(Operand::Copy(src) | Operand::Move(src)) => {
+                    if matches!(value, Value::Use(Operand::Move(_)))
+                        && matches!(self.lower.identity.get(d.local.index()), Some(Identity::Temp(..)))
+                    {
+                        let srow = flow.places[src.index()];
+                        if srow.parent.is_none() {
+                            self.moved_temp[d.local.index()] = Some(srow.local);
+                        }
+                    }
                     let Some(q) = self.referent(src) else { continue };
                     if let Some(slot) = self.direct_ref.get_mut(dest.index()) {
                         slot.get_or_insert(q);
@@ -1606,10 +1625,11 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                         }
                     }
                 }
-                Value::Borrow { kind: BorrowKind::Mut | BorrowKind::TwoPhase | BorrowKind::Shallow | BorrowKind::Out, .. }
+                Value::Borrow { kind: BorrowKind::Shallow | BorrowKind::Out, .. }
                 | Value::Use(Operand::Const) => {}
             }
         }
+        self.lends.sort_unstable_by_key(|&(l, q)| (l, q.index()));
         self.field_refs.sort_stable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)), self.alloc);
     }
 
@@ -2556,7 +2576,22 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
                 }
             }
         }
-        let pinned_region_pat = source.and_then(|src| match lower.identity.get(src.index())? {
+        // Peel single-write move temporaries (such as a binding settled before
+        // two-phase borrow activation) back to their originating local for
+        // region-pin lookup.
+        let origin = source.map(|mut cur| {
+            let mut steps = 0usize;
+            while steps < self.moved_temp.len() {
+                let Some(next) = self.moved_temp.get(cur.index()).copied().flatten() else { break };
+                if next == cur {
+                    break;
+                }
+                cur = next;
+                steps += 1;
+            }
+            cur
+        });
+        let pinned_region_pat = origin.and_then(|src| match lower.identity.get(src.index())? {
             Identity::Binding(pat) => lower.ck.local_region_owner_of(*pat),
             Identity::Arg(_) => lower.ck.local_region_owners.iter().find_map(|&(pat, owner)| {
                 (binding_local(pat) == Some(src.0)).then_some(owner)
@@ -2567,7 +2602,7 @@ impl<'p, 'b, 'c, 't, 'l, A: Allocator + Copy, F: Facts> Pass<'p, 'b, 'c, 't, 'l,
 
         for l_idx in 1..flow.locals {
             let l = Local(l_idx);
-            if source == Some(l) || pinned.is_some_and(|owner| owner != Some(l_idx)) {
+            if source == Some(l) || origin == Some(l) || pinned.is_some_and(|owner| owner != Some(l_idx)) {
                 continue;
             }
             if l.0 > flow.args {

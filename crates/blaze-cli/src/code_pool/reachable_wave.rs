@@ -393,13 +393,11 @@ impl<'a> ReachableWave<'a> {
         }
     }
 
-    pub(crate) fn can_refill(&self, config: JitConfig, sched: &JitScheduler<'_>) -> bool {
-        self.can_expand(self.limit(config))
+    pub(crate) fn can_refill(&self, config: JitConfig, sched: &JitScheduler<'_>, can_prefetch: bool) -> bool {
+        // Every queued key is reachable, including the tail of a busy owner.
+        (can_prefetch && self.can_expand(self.limit(config)))
             || (config.max_speculative_queued != 0 && self.queued != 0
-                && sched.compile_idle_count() > super::sched::demand_reserve(config)
-                && (!self.staged.is_empty() || self.workers.iter().any(|w| {
-                    !w.local.0.is_empty() || (!w.busy && w.has_tail())
-                })))
+                && sched.compile_idle_count() > super::sched::demand_reserve(config))
     }
 
     fn can_expand(&self, limit: usize) -> bool {
@@ -463,9 +461,21 @@ impl<'a> ReachableWave<'a> {
         loop {
             let local = self.workers.as_mut_slice().get_mut(index)?;
             if !local.has_tail() {
-                let cluster = local.local.0.pop_back().or_else(|| {
+                let Some(cluster) = local.local.0.pop_back().or_else(|| {
                     self.workers.iter_mut().find_map(|peer| peer.local.0.pop_front())
-                })?;
+                }) else {
+                    // No whole clusters left. A long compile can strand its
+                    // siblings, so steal one from the far end and preserve
+                    // the owner's next source neighbour. Demand may have
+                    // already claimed a stale key at the back.
+                    let peer = self.workers.iter_mut().find(|peer| peer.busy && peer.has_tail())?;
+                    peer.active.len -= 1;
+                    let key = peer.active.keys[peer.active.len];
+                    if self.claim(key) {
+                        return Some(key);
+                    }
+                    continue;
+                };
                 self.workers[index].active = cluster;
             }
             let active = &mut self.workers[index].active;
@@ -494,7 +504,7 @@ impl<'a> ReachableWave<'a> {
         if config.max_speculative_queued == 0 {
             return Ok(());
         }
-        // Resume private tails first, then local owners, then thieves. All
+        // Resume active tails first, then local owners, then thieves. All
         // demand effects have been drained, so each affinity names an idle
         // scheduler slot and no speculative ticket enters its waiting queue.
         for pass in 0..3 {
@@ -767,7 +777,7 @@ mod tests {
     }
 
     #[test]
-    fn local_lifo_and_fifo_steals_keep_contiguous_chunks_private() {
+    fn local_lifo_and_fifo_steals_preserve_idle_owners_tails() {
         let mut wave = cold();
         let width = u8::try_from(CLUSTER_ITEMS).expect("small cluster");
         let source = |id: u8| Locality::source(ItemKey(u128::from(id)), "lib::parse::fn", 7, u32::from(id));
@@ -792,6 +802,56 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_prefetch_credit_keeps_the_parent_until_credit_returns() {
+        let mut wave = cold();
+        let config = JitConfig::new(3, 0, Nanos(100));
+        let sched = JitScheduler::new(config, heap().alloc()).expect("scheduler");
+        wave.ready([1; 32], 0);
+        assert!(!wave.can_refill(config, &sched, false));
+        assert!(wave.can_refill(config, &sched, true));
+        let limit = wave.limit(config);
+        assert_eq!(wave.next_parent(limit), Some(([1; 32], 1)));
+        assert!(!wave.can_refill(config, &sched, true));
+    }
+
+    #[test]
+    fn busy_owner_yields_its_tail_after_whole_clusters_run_out() {
+        let mut wave = cold();
+        let run = RunId(0);
+        let config = JitConfig::new(3, 0, Nanos(100));
+        let mut sched = JitScheduler::new(config, heap().alloc()).expect("scheduler");
+        let mut effects = Dispatches::default();
+        for id in 1u8..=5 {
+            assert!(wave.enqueue([id; 32], COLD_SPEC_MAX_DEPTH, location(id)));
+        }
+        // One cluster formed while only one speculative slot was available.
+        wave.partition(3, 1);
+        wave.dispatch(config, &mut sched, run, Nanos(1), &mut effects).expect("dispatch");
+        assert_eq!(effects.order, [1, 5, 0, 0]);
+        assert_eq!(sched.compile_idle_count(), 1);
+        assert!(!wave.can_refill(config, &sched, true));
+        let thief = JitWorkerId(effects.workers[1]);
+        wave.finished(thief, [5; 32], true);
+        sched.step(JitEvent::CompileFinished {
+            worker: thief, run, symbol: Symbol([5; 32]), ok: true, now: Nanos(2),
+        }, &mut effects).expect("thief complete");
+        wave.abandon_queued([4; 32]);
+        assert!(wave.can_refill(config, &sched, false));
+        wave.dispatch(config, &mut sched, run, Nanos(3), &mut effects).expect("refill");
+        assert_eq!(effects.order, [1, 5, 3, 0]);
+        assert_eq!(wave.queued, 1);
+        let owner = JitWorkerId(effects.workers[0]);
+        wave.finished(owner, [1; 32], true);
+        sched.step(JitEvent::CompileFinished {
+            worker: owner, run, symbol: Symbol([1; 32]), ok: true, now: Nanos(4),
+        }, &mut effects).expect("owner complete");
+        wave.dispatch(config, &mut sched, run, Nanos(5), &mut effects).expect("resume");
+        assert_eq!(effects.order, [1, 5, 3, 2]);
+        assert_eq!(effects.workers[3], owner.0);
+        assert_eq!(wave.queued, 0);
+    }
+
+    #[test]
     fn short_startup_batch_shares_one_module_across_idle_workers() {
         let mut wave = cold();
         let config = JitConfig::new(4, 0, Nanos(100));
@@ -804,7 +864,7 @@ mod tests {
         assert_eq!(effects.count, 2);
         assert_ne!(effects.workers[0], effects.workers[1]);
         assert_eq!(sched.compile_idle_count(), 2);
-        assert!(!wave.can_refill(config, &sched));
+        assert!(!wave.can_refill(config, &sched, true));
     }
 
     #[test]
@@ -901,6 +961,6 @@ mod tests {
         assert_eq!(wave.queued, 0);
         assert!(wave.next_parent(1).is_none());
         assert!(!wave.enqueue([101; 32], 1, fresh));
-        assert!(!wave.can_refill(config, &sched));
+        assert!(!wave.can_refill(config, &sched, true));
     }
 }

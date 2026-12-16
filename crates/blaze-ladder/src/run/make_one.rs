@@ -944,7 +944,17 @@ pub struct TypeRecordPeak {
     pub ns: u64,
 }
 
-/// Sub-phase breakdown of [`MakeSizes::lower`] collected when a [`MakeWatch`] clock is attached.
+/// Successful regular bodies in [`MakeSizes::build`]. Generated shims and
+/// dispatch work outside `build_regular_air` contribute only to the total.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct RegularBuild {
+    pub count: u64,
+    pub checked_to_air: core::time::Duration,
+    pub address_scan: core::time::Duration,
+    pub stage_b: core::time::Duration,
+}
+
+/// Lowering and build sub-phases collected when a [`MakeWatch`] clock is attached.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub struct LowerBreakdown {
     pub open_names: core::time::Duration,
@@ -956,6 +966,7 @@ pub struct LowerBreakdown {
     pub consts: core::time::Duration,
     pub coro_lay: core::time::Duration,
     pub resolve_refs: core::time::Duration,
+    pub regular: RegularBuild,
 }
 
 impl LowerBreakdown {
@@ -4957,7 +4968,8 @@ fn build_lir_phase<'f, P: FrontEnd>(
                 build_do_machine_instance(view, done, &program.sig(i), function.text, &mut subst, &adts, g)
             } else {
                 let lowered = build_regular_air(
-                    view, done, &program.sig(i), &mut subst, &adts, stream_cold_air.then_some(work.isa), g,
+                    (view, done), &program.sig(i), &mut subst, &adts, stream_cold_air.then_some(work.isa), g,
+                    work.clock.map(|clock| (clock, &mut work.times.lower_breakdown.regular)),
                 )
                 .map_err(|error| build_refusal(program, name(), checked.map(|(body, _)| body), error))?;
                 if let (Some(c), Some(from)) = (work.clock, built_from) {
@@ -4977,17 +4989,19 @@ fn build_lir_phase<'f, P: FrontEnd>(
 }
 
 fn build_regular_air<'a>(
-    view: &blaze_typeck::BodyView<'_>,
-    checked: &Checked<'_>,
+    (view, checked): (&blaze_typeck::BodyView<'_>, &Checked<'_>),
     sig: &blaze_typeck::FnSig<'_>,
     subst: &mut Subst<'_, '_>,
     adts: &dyn Adts,
     cold_isa: Option<Isa>,
     alloc: Alloc<'a>,
+    timing: Option<(blaze_core::wait::Monotonic, &mut RegularBuild)>,
 ) -> Result<BuiltPhase<'a>, BuildError> {
     use blaze_own::{DropWith, LinearGuard};
 
+    let start = timing.as_ref().map(|(clock, _)| clock.now());
     let air = blaze_build::lower_checked_to_air(view, checked, sig, subst, adts, alloc)?;
+    let lowered = timing.as_ref().map(|(clock, _)| clock.now());
     // Direct selection discards operand uses. Materialize bodies that can
     // generate FuncAddr or assembly symbols so name_ref can see those uses.
     // prepare_air_stage_b_cold already materializes constant data relocations.
@@ -5007,15 +5021,24 @@ fn build_regular_air<'a>(
     } else {
         false
     };
-    if let Some(isa) = cold_isa.filter(|_| !needs_addresses) {
+    let scanned = if cold_isa.is_some() { timing.as_ref().map(|(clock, _)| clock.now()) } else { lowered };
+    let built = if let Some(isa) = cold_isa.filter(|_| !needs_addresses) {
         let selection = crate::code_records::portable_selection(isa);
-        return match blaze_build::prepare_air_stage_b_cold(air, selection, subst, adts, alloc)? {
-            blaze_build::ColdAirStageB::Direct(prepared) => Ok(BuiltPhase::PreparedAir(prepared)),
-            blaze_build::ColdAirStageB::Materialized(lir) => Ok(BuiltPhase::Air(lir)),
-        };
+        match blaze_build::prepare_air_stage_b_cold(air, selection, subst, adts, alloc)? {
+            blaze_build::ColdAirStageB::Direct(prepared) => BuiltPhase::PreparedAir(prepared),
+            blaze_build::ColdAirStageB::Materialized(lir) => BuiltPhase::Air(lir),
+        }
+    } else {
+        let air = LinearGuard::new(air, |air| air.drop_with(alloc));
+        BuiltPhase::Air(blaze_build::build_air_stage_b(&air, subst, adts, None, alloc, alloc)?.into_plain()?)
+    };
+    if let (Some((clock, stats)), Some(from), Some(mid), Some(to)) = (timing, start, lowered, scanned) {
+        stats.count += 1;
+        stats.checked_to_air += mid.saturating_sub(from);
+        stats.address_scan += to.saturating_sub(mid);
+        stats.stage_b += clock.now().saturating_sub(to);
     }
-    let air = LinearGuard::new(air, |air| air.drop_with(alloc));
-    blaze_build::build_air_stage_b(&air, subst, adts, None, alloc, alloc)?.into_plain().map(BuiltPhase::Air)
+    Ok(built)
 }
 
 /// Parses a decimal `u32` literal (allowing `_` separators) with zero allocation.
