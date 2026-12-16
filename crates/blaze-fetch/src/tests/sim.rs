@@ -26,7 +26,7 @@ use std::ptr::NonNull;
 
 use blaze_ids::ContentId;
 use blaze_manifest::lock::LockId;
-use blaze_own::{Alloc, Erased, String as OwnString, Vec as OwnVec};
+use blaze_own::{Alloc, Erased, String as OwnString, Vec as OwnVec, testing::TestHeap};
 use blaze_sim::{Broke, Config, Tape};
 use blaze_git_fetch::{Kind as GitKind, Oid, PackLimits, TreeLimits, oid_of};
 use blaze_tar::{Make, Writer};
@@ -37,25 +37,57 @@ use crate::pack::PackView;
 use crate::plan::Unit;
 use crate::{PLANT, Plant, unpack};
 
-/// An allocator that refuses, and counts, any one allocation past `most` bytes.
-pub(super) struct Bounded {
-    pub(super) most: usize,
-    pub(super) over: Cell<usize>,
+/// Refuse requests past `most` bytes and remember the largest refusal, even after a free.
+struct Bounded {
+    most: usize,
+    over: Cell<usize>,
 }
 
-// SAFETY: every grant is Global's, passed through; a refusal grants nothing.
-unsafe impl Allocator for &Bounded {
-    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+impl Bounded {
+    fn allocator_for(&self, layout: Layout) -> Result<TestHeap, AllocError> {
         if layout.size() > self.most {
             self.over.set(self.over.get().max(layout.size()));
             return Err(AllocError);
         }
-        Global.allocate(layout)
+        Ok(TestHeap)
+    }
+}
+
+// SAFETY: Each handle borrows Erased, which holds the same &Bounded. Copies share
+// one non-Sync Cell and all blocks belong to the process heap via TestHeap. Forwarding
+// exact layouts and pointers preserves provenance and alignment, including for zero-sized
+// blocks. The Cell update cannot panic. Refusal leaves the old block live, and no work
+// after a successful resize can unwind or use the now-invalid old pointer.
+unsafe impl Allocator for &Bounded {
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.allocator_for(layout)?.allocate(layout)
+    }
+
+    fn allocate_zeroed(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        self.allocator_for(layout)?.allocate_zeroed(layout)
     }
 
     unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-        // SAFETY: the caller's contract; every pointer here came from Global.
-        unsafe { Global.deallocate(ptr, layout) }
+        // SAFETY: the caller supplies a live TestHeap block and a fitting layout.
+        unsafe { TestHeap.deallocate(ptr, layout) }
+    }
+
+    unsafe fn grow(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let heap = self.allocator_for(new)?;
+        // SAFETY: old fits the caller's live TestHeap block and new is at least as large.
+        unsafe { heap.grow(ptr, old, new) }
+    }
+
+    unsafe fn grow_zeroed(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let heap = self.allocator_for(new)?;
+        // SAFETY: same preconditions as grow. TestHeap also zeroes the added bytes.
+        unsafe { heap.grow_zeroed(ptr, old, new) }
+    }
+
+    unsafe fn shrink(&self, ptr: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        let heap = self.allocator_for(new)?;
+        // SAFETY: old fits the caller's live TestHeap block and new is no larger.
+        unsafe { heap.shrink(ptr, old, new) }
     }
 }
 

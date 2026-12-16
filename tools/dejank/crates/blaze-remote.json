@@ -65,6 +65,7 @@
     "notes": "Canonical sans-IO shared remote cache (R2/S3 push/pull, signed indices, bundles, remote execution protocol) with thin HTTP/1.1 + HTTP/3 drivers; clean after Wave-2 hardening (#3938 H37) and cross-crate seam audit (#3959 H102)."
   },
   "conclusions": [
+    "H127 static audit found zero unsafe code sites in src, including tests. The crate root now enforces #![forbid(unsafe_code)] in place of #![deny(unsafe_code)].",
     "Wave-2 hardening closed trust rotation, CAS BLAKE3 verification, namespace privacy, authenticated cache identity, XML/wire/bundle framing, and atomic staging across 34 files (#3938).",
     "H102 cross-crate seam audit across (blaze-remote, blaze-fetch, blaze-p2p) verified digest domains, signed statements, namespaces, framing, and CAS contracts with zero P0/P1 mismatches (#3959).",
     "Duplicate response-header rejection on the HTTP/3 transport seam (blaze-http/src/h3/endpoint/requests.rs:661) is tracked as a P2 cross-crate note owned by blaze-http."

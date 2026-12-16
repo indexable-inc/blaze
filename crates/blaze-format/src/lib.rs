@@ -19,6 +19,7 @@
 //! `Writer::on_the_global_heap_until_ported` and `Put` for `std`'s `Vec<u8>`. [`Spans`] holds its spans in the caller's allocator.
 // Tests use std's collections and printing; the crate itself sees `std` only under its feature.
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(not(test), forbid(unsafe_code))]
 #![feature(register_tool, custom_inner_attributes)]
 #![register_tool(blaze)]
 #![blaze::sans_io]

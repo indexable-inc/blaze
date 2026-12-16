@@ -106,7 +106,7 @@
 //! binary's read path (`read`, a folder origin, no `sign`) names no `std` at all.
 
 #![no_std]
-#![deny(unsafe_code)]
+#![forbid(unsafe_code)]
 #![feature(allocator_api, btreemap_alloc, register_tool, custom_inner_attributes)]
 // `#![blaze::sans_io]` in each core module; inert under rustc.
 #![register_tool(blaze)]
