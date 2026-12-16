@@ -314,21 +314,27 @@ impl<'a> ScopedGvn<'a> {
         }
     }
 
+    /// Return the existing class or the first free slot. A full table still
+    /// permits a new class, just without interning it.
     #[inline]
-    fn lookup(&self, key: GvnKey) -> Option<EClassId> {
+    fn probe(&self, key: GvnKey) -> Result<EClassId, Option<usize>> {
         let mut slot = key.hash() & self.mask;
         for _ in 0..=self.mask {
-            let k = self.keys.get(slot).copied().unwrap_or(GvnKey::EMPTY);
+            let k = self.keys[slot];
             if k == GvnKey::EMPTY {
-                return None;
+                return Err(Some(slot));
             }
             if k == key {
-                let v = self.vals.get(slot).copied().unwrap_or(NONE);
-                return (v != NONE).then_some(EClassId(v));
+                return Ok(EClassId(self.vals[slot]));
             }
             slot = (slot + 1) & self.mask;
         }
-        None
+        Err(None)
+    }
+
+    #[inline]
+    fn lookup(&self, key: GvnKey) -> Option<EClassId> {
+        self.probe(key).ok()
     }
 
     fn lookup_color_unary(
@@ -365,24 +371,51 @@ impl<'a> ScopedGvn<'a> {
         None
     }
 
-    /// Inserts `key -> val` if absent.
+    /// Return (class, hit). No mutation of the table is possible between
+    /// probing and filling a vacancy.
+    #[inline]
+    fn intern(&mut self, key: GvnKey, create: impl FnOnce() -> EClassId) -> (EClassId, bool) {
+        assert!(key != GvnKey::EMPTY, "reserved aegraph GVN key");
+        let vacancy = match self.probe(key) {
+            Ok(prev) => return (prev, true),
+            Err(vacancy) => vacancy,
+        };
+        let val = create();
+        assert!(val.0 != NONE, "aegraph class index exhausted");
+        if let Some(slot) = vacancy {
+            self.undo.push(slot);
+            self.keys[slot] = key;
+            self.vals[slot] = val.0;
+        }
+        (val, false)
+    }
+
     #[inline]
     fn insert(&mut self, key: GvnKey, val: EClassId) {
-        assert!(key != GvnKey::EMPTY, "reserved aegraph GVN key");
-        assert!(val.0 != NONE, "aegraph class index exhausted");
-        let mut slot = key.hash() & self.mask;
-        for _ in 0..=self.mask {
-            let k = self.keys[slot];
-            if k == GvnKey::EMPTY {
-                self.undo.push(slot);
-                self.keys[slot] = key;
-                self.vals[slot] = val.0;
-                return;
+        self.intern(key, || val);
+    }
+
+    /// Pointers and scalar constants have no contextual operands or flags.
+    fn intern_leaf(
+        &mut self,
+        key: GvnKey,
+        value: Option<u128>,
+        inst: u32,
+        eg: &mut AeGraph<'a>,
+        stats: &mut AegraphStats,
+    ) -> EClassId {
+        let (class, hit) = self.intern(key, || {
+            let c = eg.make_class(key.ty, inst, ENode::Orig(inst));
+            if let Some(bits) = value {
+                eg.set_const(c, bits);
             }
-            if k == key {
-                return;
-            }
-            slot = (slot + 1) & self.mask;
+            c
+        });
+        if hit {
+            stats.cse_hits = stats.cse_hits.saturating_add(1);
+            eg.find(class)
+        } else {
+            class
         }
     }
 }
@@ -1557,16 +1590,15 @@ fn pure_call_key(
 
 /// Exact iterated-dominance-frontier check for safe cross-block memory forwarding.
 ///
-/// Block `b` may inherit `idom(b)`'s `mem_known` facts iff NO block that may write memory can
-/// reach `b` via a path bypassing `idom(b)` (i.e. `b` is not in the iterated dominance frontier
-/// of any memory-writing block).
-fn compute_can_inherit_idom_mem<'a>(
+/// Blocks at which inherited facts must be discarded. An empty vector means
+/// there are no such blocks in the dominator walk.
+fn memory_frontier<'a>(
     view: &View<'_>,
     dom: &CfgAnalysis<Alloc<'a>>,
     alloc: Alloc<'a>,
 ) -> Vec<bool, Alloc<'a>> {
     let blocks = view.blocks();
-    let mut writes_mem = Vec::from_elem_in(false, blocks, alloc);
+    let mut work = Vec::new_in(alloc);
     for b in 0..blocks {
         if !dom.is_reachable(usize_u32(b)) {
             continue;
@@ -1603,30 +1635,19 @@ fn compute_can_inherit_idom_mem<'a>(
                 _ => false,
             };
             if is_writer {
-                if let Some(slot) = writes_mem.get_mut(b) {
-                    *slot = true;
-                }
+                work.push(usize_u32(b));
                 break;
             }
         }
     }
 
-    let mut in_idf = Vec::from_elem_in(false, blocks, alloc);
-    let mut work: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
-    for b in 0..blocks {
-        if writes_mem.get(b).copied().unwrap_or(false) {
-            work.push(usize_u32(b));
-        }
+    if work.is_empty() {
+        return Vec::new_in(alloc);
     }
-    let mut visited = Vec::from_elem_in(false, blocks, alloc);
+    let mut in_idf = Vec::from_elem_in(false, blocks, alloc);
     let mut dfs_stack: Vec<u32, Alloc<'a>> = Vec::with_capacity_in(blocks, alloc);
     while let Some(w) = work.pop() {
-        visited.fill(false);
-        dfs_stack.clear();
         dfs_stack.push(w);
-        if let Some(slot) = visited.get_mut(u32_ix(w)) {
-            *slot = true;
-        }
         while let Some(u) = dfs_stack.pop() {
             for &succ in dom.succs(u) {
                 let si = u32_ix(succ);
@@ -1637,31 +1658,11 @@ fn compute_can_inherit_idom_mem<'a>(
                     work.push(succ);
                 }
             }
-            for &child in dom.dom_children(u) {
-                let ci = u32_ix(child);
-                if !visited.get(ci).copied().unwrap_or(true) {
-                    if let Some(slot) = visited.get_mut(ci) {
-                        *slot = true;
-                    }
-                    dfs_stack.push(child);
-                }
-            }
+            // The dominator tree has one parent per child, even for cyclic CFGs.
+            dfs_stack.extend_from_slice(dom.dom_children(u));
         }
     }
-
-    let mut can_inherit = Vec::from_elem_in(false, blocks, alloc);
-    for b in 1..blocks {
-        let b_u32 = usize_u32(b);
-        if dom.is_reachable(b_u32)
-            && dom.idom(b_u32) != NONE
-            && !dom.preds(b_u32).is_empty()
-            && !in_idf.get(b).copied().unwrap_or(true)
-            && let Some(slot) = can_inherit.get_mut(b)
-        {
-            *slot = true;
-        }
-    }
-    can_inherit
+    in_idf
 }
 
 /// Runs the single-pass Cranelift-style Acyclic E-Graph optimizer on `view`.
@@ -1710,10 +1711,17 @@ pub fn aegraph_optimize<'a>(
 
     // Dominator-scoped memory forwarding state: `(ptr_cls, off, ty, align, range, val_cls)`.
     const MAX_MEM_FACTS: usize = 32;
+    // Only ordinary loads consume forwarding facts. Stores without loads
+    // still get their original e-class via the general memory barrier arm.
+    let has_loads = view.ops.contains(&Op::Load.to_byte());
     let mut mem_known: Vec<(u32, i32, u16, u8, u32, u32), Alloc<'a>> =
-        Vec::with_capacity_in(MAX_MEM_FACTS, alloc);
+        Vec::with_capacity_in(if has_loads { MAX_MEM_FACTS } else { 0 }, alloc);
     let mut mem_saved: Vec<(u32, i32, u16, u8, u32, u32), Alloc<'a>> = Vec::new_in(alloc);
-    let can_inherit_idom_mem = compute_can_inherit_idom_mem(&view, &dom, alloc);
+    let mem_frontier = if has_loads && blocks > 1 {
+        memory_frontier(&view, &dom, alloc)
+    } else {
+        Vec::new_in(alloc)
+    };
 
     let mut prefixes = OrderSet::new(OrderSetOpts { hasher: FixedState, alloc, capacity: None });
 
@@ -1767,7 +1775,8 @@ pub fn aegraph_optimize<'a>(
                     }
                 }
 
-                if !can_inherit_idom_mem.get(u32_ix(b)).copied().unwrap_or(false) {
+                // Entry starts empty. Every other visited block has a reachable idom.
+                if mem_frontier.get(u32_ix(b)).copied().unwrap_or(false) {
                     mem_known.clear();
                 }
 
@@ -1826,7 +1835,7 @@ pub fn aegraph_optimize<'a>(
                             }
                             continue;
                         }
-                        Op::Store if !flags.contains(Flags::VOLATILE) => {
+                        Op::Store if has_loads && !flags.contains(Flags::VOLATILE) => {
                             let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
                             if let Some(slot) = inst_class.get_mut(inst) {
                                 *slot = c.0;
@@ -1976,19 +1985,9 @@ pub fn aegraph_optimize<'a>(
                             b: 0,
                             c: 0,
                         };
-                        if let Some(prev) = gvn.lookup(key) {
-                            let prev_root = eg.find(prev);
-                            if let Some(slot) = inst_class.get_mut(inst) {
-                                *slot = prev_root.0;
-                            }
-                            stats.cse_hits = stats.cse_hits.saturating_add(1);
-                            continue;
-                        }
-                        let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
-                        gvn.insert(key, c);
-                        if let Some(slot) = inst_class.get_mut(inst) {
-                            *slot = c.0;
-                        }
+                        inst_class[inst] = gvn.intern_leaf(
+                            key, None, inst_u32, &mut eg, &mut stats,
+                        ).0;
                         continue;
                     }
                     if op == Op::SlotAddr
@@ -2003,19 +2002,9 @@ pub fn aegraph_optimize<'a>(
                             b: 0,
                             c: 0,
                         };
-                        if let Some(prev) = gvn.lookup(key) {
-                            let prev_root = eg.find(prev);
-                            if let Some(slot) = inst_class.get_mut(inst) {
-                                *slot = prev_root.0;
-                            }
-                            stats.cse_hits = stats.cse_hits.saturating_add(1);
-                            continue;
-                        }
-                        let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
-                        gvn.insert(key, c);
-                        if let Some(slot) = inst_class.get_mut(inst) {
-                            *slot = c.0;
-                        }
+                        inst_class[inst] = gvn.intern_leaf(
+                            key, None, inst_u32, &mut eg, &mut stats,
+                        ).0;
                         continue;
                     }
 
@@ -2032,20 +2021,9 @@ pub fn aegraph_optimize<'a>(
                                     b: low_u32(val >> 32),
                                     c: 0,
                                 };
-                                if let Some(prev) = gvn.lookup(key) {
-                                    let prev_root = eg.find(prev);
-                                    if let Some(slot) = inst_class.get_mut(inst) {
-                                        *slot = prev_root.0;
-                                    }
-                                    stats.cse_hits = stats.cse_hits.saturating_add(1);
-                                    continue;
-                                }
-                                let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
-                                eg.set_const(c, val);
-                                gvn.insert(key, c);
-                                if let Some(slot) = inst_class.get_mut(inst) {
-                                    *slot = c.0;
-                                }
+                                inst_class[inst] = gvn.intern_leaf(
+                                    key, Some(val), inst_u32, &mut eg, &mut stats,
+                                ).0;
                                 continue;
                             }
                             let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
@@ -2073,20 +2051,9 @@ pub fn aegraph_optimize<'a>(
                                         b: low_u32(val >> 32),
                                         c: 0,
                                     };
-                                    if let Some(prev) = gvn.lookup(key) {
-                                        let prev_root = eg.find(prev);
-                                        if let Some(slot) = inst_class.get_mut(inst) {
-                                            *slot = prev_root.0;
-                                        }
-                                        stats.cse_hits = stats.cse_hits.saturating_add(1);
-                                        continue;
-                                    }
-                                    let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
-                                    eg.set_const(c, val);
-                                    gvn.insert(key, c);
-                                    if let Some(slot) = inst_class.get_mut(inst) {
-                                        *slot = c.0;
-                                    }
+                                    inst_class[inst] = gvn.intern_leaf(
+                                        key, Some(val), inst_u32, &mut eg, &mut stats,
+                                    ).0;
                                     continue;
                                 }
                                 let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
@@ -2101,20 +2068,9 @@ pub fn aegraph_optimize<'a>(
                     if op == Op::Fconst && ty.is_scalar() && ty.is_float() {
                         let bits = view.data.get(inst).copied().unwrap_or(0);
                         let key = GvnKey { op: Op::Fconst.to_byte(), cond: 0, ty: ty.0, a: bits, b: 0, c: 0 };
-                        if let Some(prev) = gvn.lookup(key) {
-                            let prev_root = eg.find(prev);
-                            if let Some(slot) = inst_class.get_mut(inst) {
-                                *slot = prev_root.0;
-                            }
-                            stats.cse_hits = stats.cse_hits.saturating_add(1);
-                            continue;
-                        }
-                        let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
-                        eg.set_const(c, u128::from(bits));
-                        gvn.insert(key, c);
-                        if let Some(slot) = inst_class.get_mut(inst) {
-                            *slot = c.0;
-                        }
+                        inst_class[inst] = gvn.intern_leaf(
+                            key, Some(u128::from(bits)), inst_u32, &mut eg, &mut stats,
+                        ).0;
                         continue;
                     }
                     if op == Op::FconstWide && ty.is_scalar() && ty.is_float() && ty.const_words() == 2 {
@@ -2122,20 +2078,9 @@ pub fn aegraph_optimize<'a>(
                             && let Some((lo, hi)) = extra_pair(&view, u32_ix(at_raw))
                         {
                             let key = GvnKey { op: Op::FconstWide.to_byte(), cond: 0, ty: ty.0, a: lo, b: hi, c: 0 };
-                            if let Some(prev) = gvn.lookup(key) {
-                                let prev_root = eg.find(prev);
-                                if let Some(slot) = inst_class.get_mut(inst) {
-                                    *slot = prev_root.0;
-                                }
-                                stats.cse_hits = stats.cse_hits.saturating_add(1);
-                                continue;
-                            }
-                            let c = eg.make_class(ty.0, inst_u32, ENode::Orig(inst_u32));
-                            eg.set_const(c, u128::from(lo) | (u128::from(hi) << 32));
-                            gvn.insert(key, c);
-                            if let Some(slot) = inst_class.get_mut(inst) {
-                                *slot = c.0;
-                            }
+                            inst_class[inst] = gvn.intern_leaf(
+                                key, Some(u128::from(lo) | (u128::from(hi) << 32)), inst_u32, &mut eg, &mut stats,
+                            ).0;
                             continue;
                         }
                     }
@@ -3557,14 +3502,12 @@ fn register_folded_int<'a>(
             b: low_u32(val >> 32),
             c: 0,
         };
-        if let Some(prev) = gvn.lookup(key) {
-            let prev_root = eg.find(prev);
+        let (class, hit) = gvn.intern(key, || eg.make_int_const(ty, inst_u32, val));
+        if hit {
             stats.cse_hits = stats.cse_hits.saturating_add(1);
-            return prev_root;
+            return eg.find(class);
         }
-        let c = eg.make_int_const(ty, inst_u32, val);
-        gvn.insert(key, c);
-        return c;
+        return class;
     }
     eg.make_int_const(ty, inst_u32, val)
 }
@@ -3597,19 +3540,20 @@ fn register_folded_float<'a>(
         },
         _ => GvnKey::EMPTY,
     };
-    if key != GvnKey::EMPTY
-        && let Some(prev) = gvn.lookup(key)
-    {
-        let prev_root = eg.find(prev);
+    let mut create = || {
+        let c = eg.make_class(ty.0, inst_u32, ENode::FloatConst { ty: ty.0, bits });
+        eg.set_const(c, u128::from(bits));
+        c
+    };
+    if key == GvnKey::EMPTY {
+        return create();
+    }
+    let (class, hit) = gvn.intern(key, create);
+    if hit {
         stats.cse_hits = stats.cse_hits.saturating_add(1);
-        return prev_root;
+        return eg.find(class);
     }
-    let c = eg.make_class(ty.0, inst_u32, ENode::FloatConst { ty: ty.0, bits });
-    eg.set_const(c, u128::from(bits));
-    if key != GvnKey::EMPTY {
-        gvn.insert(key, c);
-    }
-    c
+    class
 }
 
 #[expect(
@@ -5086,8 +5030,16 @@ mod tests {
         let mark = gvn.mark();
         gvn.insert(b, EClassId(8));
         let inner = gvn.mark();
-        gvn.insert(a, EClassId(9));
+        let (class, hit) = gvn.intern(a, || panic!("hit must not construct another class"));
+        assert!(hit);
+        assert_eq!(class, EClassId(7));
         gvn.insert(b, EClassId(10));
+        let third = GvnKey { c: 1, ..a };
+        let (class, hit) = gvn.intern(third, || EClassId(11));
+        assert!(!hit);
+        assert_eq!(class, EClassId(11));
+        assert_eq!(gvn.lookup(third), None);
+        assert_eq!(gvn.mark(), inner);
         gvn.rollback(inner);
         assert_eq!(gvn.lookup(a), Some(EClassId(7)));
         assert_eq!(gvn.lookup(b), Some(EClassId(8)));
@@ -5253,6 +5205,52 @@ mod tests {
     }
 
     #[test]
+    fn aegraph_memory_facts_at_conditional_store_join() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        for (loads, store) in [(false, true), (true, false), (true, true)] {
+            let mut b: Builder<_, Full> = Builder::new_in(64, alloc);
+            let int = Param::of(Ty::I64);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), int], &[int]);
+            b.set_signature(sig);
+            let [entry, arm, join] = [(); 3].map(|_| b.create_block(BlockKind::Normal));
+            b.begin(entry);
+            let p = b.param(Ty::PTR);
+            let x = b.param(Ty::I64);
+            let first = if loads {
+                b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3))
+            } else {
+                x
+            };
+            let zero = b.iconst(Ty::I64, 0);
+            let cond = b.icmp(IntCond::Eq, x, zero);
+            b.br(Flags::NONE, cond, (arm, &[]), (join, &[]));
+            b.begin(arm);
+            if store {
+                b.store(Flags::NONE, x, p, 0, MemAttrs::aligned(3));
+            }
+            b.jump((join, &[]));
+            b.begin(join);
+            let duplicate = b.iconst(Ty::I64, 0);
+            let last = if loads {
+                b.load(Ty::I64, Flags::NONE, p, 0, MemAttrs::aligned(3))
+            } else {
+                duplicate
+            };
+            let result = b.binary(Op::Add, Flags::NONE, first, last);
+            b.ret(&[result]);
+            let func = b.finish_verified().unwrap();
+            let out = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc).unwrap();
+            let v = out.func.view();
+            verify_in(v, alloc).unwrap();
+            let count = |op| (0..v.len()).filter(|&i| v.op(i) == op).count();
+            assert_eq!(count(Op::Store), usize::from(store));
+            assert_eq!(count(Op::Load), usize::from(loads) + usize::from(loads && store));
+            assert!(out.stats.cse_hits >= 1, "duplicate zero should hit scoped GVN");
+        }
+    }
+
+    #[test]
     fn aegraph_magic_udiv_urem_and_store_load_forwarding() {
         let heap = blaze_own::testing::heap();
         let alloc = heap.alloc();
@@ -5292,6 +5290,7 @@ mod tests {
             out.stats.strength_reductions
         );
         let ov = out.func.view();
+        verify_in(ov, alloc).unwrap();
         assert_eq!(
             (0..ov.len()).filter(|&i| matches!(ov.op(i), Op::Udiv | Op::Urem)).count(),
             0,
@@ -5372,6 +5371,7 @@ mod tests {
         let func = build_bench_fn(alloc, 12);
 
         let single_out = aegraph_optimize(func.view(), AegraphOpts::new(true), alloc).unwrap();
+        verify_in(single_out.func.view(), alloc).unwrap();
         assert!(single_out.stats.cse_hits > 0);
         assert!(single_out.stats.strength_reductions > 0);
         assert_eq!(single_out.stats.natural_loops, 1);

@@ -18,11 +18,12 @@ use core::alloc::Allocator;
 use blaze_own::Vec;
 
 use super::{
-    decode::IntMode::ZeroIndex,
+    decode::IntMode::{Fitting, ZeroIndex},
     SimplifyError,
     dce::{
-        Item, NONE, ValFixup, copy_remapped_with_fixups, dead, each, filled,
-        push_bin, push_br, push_icmp, push_icmp_at, push_iconst, push_inst,
+        EmitVal, Item, NONE, ValFixup, apply_val_fixups, clear_code_columns, copy_remapped_with_fixups,
+        dead, each, filled, push_bin, push_br, push_icmp, push_icmp_at, push_iconst, push_inst,
+        push_mapped_extra, push_unary_emit, removable,
     },
     at, idx_or_zero as to_idx, set_at, to_u32,
 };
@@ -103,8 +104,101 @@ enum SlpNode {
     Load { base: u32, off: i32, mem_attr: u32 },
     /// Broadcast a single scalar value across all lanes.
     Splat(u32),
+    /// Original SSA bits, either one i128 or the low and high i64 words.
+    Packed { lo: u32, hi: Option<u32> },
     /// Binary vector ALU op over two child `SlpNode` indices in `nodes`.
     Bin { op: Op, flags: Flags, lhs: usize, rhs: usize },
+}
+
+/// Split a little-endian packed store word. OR, XOR and ADD coincide only
+/// because the two extensions occupy disjoint halves of the result.
+fn packed_halves(view: &View<'_>, word: u32, half: Ty) -> Option<[u32; 2]> {
+    let i = to_idx(word);
+    if !matches!(view.op(i), Op::Or | Op::Xor | Op::Add) {
+        return None;
+    }
+    let bits = half.bits(view.head.ptr_bits);
+    let pair = |v: usize| {
+        let p = to_idx(at(view.data, v));
+        (to_idx(at(view.extra, p)), to_idx(at(view.extra, p + 1)))
+    };
+    let (a, b) = pair(i);
+    let (mut lo, sh) = if view.op(a) == Op::Shl { (b, a) } else { (a, b) };
+    if view.op(sh) != Op::Shl {
+        return None;
+    }
+    let (hi, amount) = pair(sh);
+    if Fitting.const_u64(view, amount) != Some(u64::from(bits)) || !matches!(view.op(hi), Op::Zext | Op::Sext) {
+        return None;
+    }
+    if view.op(lo) == Op::And {
+        let (x, y) = pair(lo);
+        let mask = Some(u64::MAX >> (64 - bits));
+        lo = if Fitting.const_u64(view, x) == mask {
+            y
+        } else if Fitting.const_u64(view, y) == mask {
+            x
+        } else {
+            return None;
+        };
+        if !matches!(view.op(lo), Op::Zext | Op::Sext) {
+            return None;
+        }
+    } else if view.op(lo) != Op::Zext {
+        return None;
+    }
+    let halves = [at(view.data, lo), at(view.data, hi)];
+    halves.iter().all(|&v| Ty(at(view.tys, to_idx(v))) == half).then_some(halves)
+}
+
+/// Recover the input words only for exact, in-order extracts. Reuse their
+/// SSA values even across aliasing writes, never reload their addresses.
+fn packed_input(view: &View<'_>, vals: &[u32], elem_ty: Ty) -> Option<SlpNode> {
+    let extract = |v| {
+        let mut t = to_idx(v);
+        if elem_ty.is_float() {
+            if view.op(t) != Op::Bitcast {
+                return None;
+            }
+            t = to_idx(at(view.data, t));
+        }
+        if view.op(t) != Op::Trunc || !Ty(at(view.tys, t)).is_scalar() {
+            return None;
+        }
+        Some(at(view.data, t))
+    };
+    let lo = extract(*vals.first()?)?;
+    let ty = Ty(at(view.tys, to_idx(lo)));
+    let hi = if ty == Ty::I128 {
+        None
+    } else if ty == Ty::I64 && vals.len() == 4 {
+        let high = extract(vals[2])?;
+        if Ty(at(view.tys, to_idx(high))) != Ty::I64 {
+            return None;
+        }
+        Some(high)
+    } else {
+        return None;
+    };
+    for (k, &v) in vals.iter().enumerate().skip(1) {
+        let (word, lane) = match hi {
+            Some(high) if k >= 2 => (high, k - 2),
+            Some(_) | None => (lo, k),
+        };
+        if lane == 0 {
+            continue;
+        }
+        let i = to_idx(extract(v)?);
+        if !matches!(view.op(i), Op::Lshr | Op::Ashr) {
+            return None;
+        }
+        let p = to_idx(at(view.data, i));
+        let shift = to_u32(lane) * elem_ty.bits(view.head.ptr_bits);
+        if at(view.extra, p) != word || Fitting.const_u64(view, to_idx(at(view.extra, p + 1))) != Some(u64::from(shift)) {
+            return None;
+        }
+    }
+    Some(SlpNode::Packed { lo, hi })
 }
 
 enum SlpFrame {
@@ -167,6 +261,13 @@ fn build_slp_tree<A: Allocator + Copy>(
                     return None;
                 }
 
+                if matches!(op0, Op::Trunc | Op::Bitcast) {
+                    let idx = nodes.len();
+                    nodes.push(packed_input(view, lanes_vals, elem_ty)?);
+                    with alloc = wave_alloc { results.push(idx) };
+                    continue;
+                }
+
                 // 2. Contiguous 128-bit `Op::Load` group (all inside this block before `first_store`, non-volatile).
                 if op0 == Op::Load && !fl0.contains(Flags::VOLATILE) {
                     if !lanes_vals.iter().all(|&v| {
@@ -192,7 +293,12 @@ fn build_slp_tree<A: Allocator + Copy>(
                     nodes.push(SlpNode::Load {
                         base: base0,
                         off: off0_i32,
-                        mem_attr: at(view.attrs, v0_idx),
+                        // Scalar range and initialization facts need not hold for the full vector.
+                        mem_attr: if view.mem_attrs(v0_idx).is_some_and(|a| a.range != 0 || a.bits != 0) {
+                            0
+                        } else {
+                            at(view.attrs, v0_idx)
+                        },
                     });
                     with alloc = wave_alloc { results.push(idx) };
                     continue;
@@ -232,8 +338,7 @@ fn push_jump<A: Allocator>(func: &mut Func<A>, target: u32, args: &[u32]) {
 }
 
 struct SlpPlan<A: Allocator> {
-    store_insts: [usize; 4],
-    lanes: usize,
+    last_store: usize,
     vec_ty: Ty,
     dst_base: u32,
     dst_off: i32,
@@ -260,58 +365,38 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
 
     for b in 0..blocks {
         let range = view.block(Block(to_u32(b)));
-        // Collect consecutive non-volatile scalar stores within pure segments (no intervening
-        // Call/Atomic/Fence/other Store that could alias).
+        // Retain the safe load window for every candidate, including single i128 stores.
         let mut st_list = blaze_own::LinearGuard::new(
             with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-            move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
+            move |v: blaze_own::cap::Vec<(usize, usize)>| with alloc = wave_alloc { v.free() },
         );
         let mut seg_start = range.start;
         for inst in range.start..(range.end - 1) {
             let op = view.op(inst);
             if op == Op::Store && !Flags(at(view.flags, inst)).contains(Flags::VOLATILE) {
-                with alloc = wave_alloc { st_list.push(inst) };
-                continue;
+                with alloc = wave_alloc { st_list.push((inst, seg_start)) };
             }
-            if matches!(
-                op,
-                Op::Call
-                    | Op::CallIndirect
-                    | Op::Invoke
-                    | Op::InvokeIndirect
-                    | Op::AtomicLoad
-                    | Op::AtomicStore
-                    | Op::AtomicRmw
-                    | Op::Cmpxchg
-                    | Op::Fence
-                    | Op::Memcpy
-                    | Op::Memmove
-                    | Op::Memset
-            ) {
-                st_list.clear();
+            if !removable(op) && !(op == Op::Load && !Flags(at(view.flags, inst)).contains(Flags::VOLATILE)) {
                 seg_start = inst + 1;
             }
-        }
-        if st_list.len() < 2 {
-            continue;
         }
 
         // Try matching contiguous groups of `lanes` stores in order!
         let mut i = 0;
         while i < st_list.len() {
-            let s0 = at(&st_list, i);
-            if at(&skip_store, s0) {
-                i += 1;
-                continue;
-            }
+            let (s0, safe_load_start) = at(&st_list, i);
             let at0 = to_idx(at(view.data, s0));
             let v0 = at(view.extra, at0);
-            let elem_ty = Ty(at(view.tys, to_idx(v0)));
-            let Some((vec_ty, lanes, elem_bytes)) = slp_elem_info(elem_ty) else {
+            let store_ty = Ty(at(view.tys, to_idx(v0)));
+            let (stores, stride) = if store_ty == Ty::I128 {
+                (1, 16)
+            } else if let Some((_, count, bytes)) = slp_elem_info(store_ty) {
+                (count, bytes)
+            } else {
                 i += 1;
                 continue;
             };
-            if i + lanes > st_list.len() {
+            if i + stores > st_list.len() {
                 i += 1;
                 continue;
             }
@@ -325,14 +410,19 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
             group[0] = s0;
             vals[0] = v0;
             let mut contiguous = true;
-            for k in 1..lanes {
-                let sk = at(&st_list, i + k);
+            for k in 1..stores {
+                let (sk, _) = at(&st_list, i + k);
+                // Sinking the earlier stores past a load could change what it reads.
+                if !(at(&group, k - 1) + 1..sk).all(|j| removable(view.op(j))) {
+                    contiguous = false;
+                    break;
+                }
                 let atk = to_idx(at(view.data, sk));
                 let vk = at(view.extra, atk);
                 let (bk, ok) =
                     decompose_ptr_off(&view, at(view.extra, atk + 1), at(view.extra, atk + 2).cast_signed());
                 let k_i64 = i64::try_from(k).unwrap_or(0);
-                if Ty(at(view.tys, to_idx(vk))) != elem_ty || bk != base0 || ok != off0 + k_i64 * elem_bytes {
+                if Ty(at(view.tys, to_idx(vk))) != store_ty || bk != base0 || ok != off0 + k_i64 * stride {
                     contiguous = false;
                     break;
                 }
@@ -343,20 +433,48 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                 i += 1;
                 continue;
             }
-            // Verify no other store lies between `seg_start` and `group[0]` that could interfere with loads,
-            // by using `first_store = if i == 0 { s0 } else { st_list[i - 1] + 1 }` as the safe load window!
-            let safe_load_start = if i == 0 { seg_start } else { at(&st_list, i - 1) + 1 };
+            let mut elem_ty = store_ty;
+            if store_ty == Ty::I128 {
+                let Some([lo, hi]) = packed_halves(&view, v0, Ty::I64) else {
+                    i += 1;
+                    continue;
+                };
+                vals = [lo, hi, 0, 0];
+                elem_ty = Ty::I64;
+            }
+            if elem_ty == Ty::I64 {
+                if let (Some([a, b]), Some([c, d])) = (
+                    packed_halves(&view, vals[0], Ty::I32),
+                    packed_halves(&view, vals[1], Ty::I32),
+                ) {
+                    vals = [a, b, c, d];
+                    elem_ty = Ty::I32;
+                }
+                let (count, fp) = if elem_ty == Ty::I32 { (4, Ty::F32) } else { (2, Ty::F64) };
+                let fields = &mut vals[..count];
+                if fields.iter().all(|&v| view.op(to_idx(v)) == Op::Bitcast
+                    && Ty(at(view.tys, to_idx(at(view.data, to_idx(v))))) == fp)
+                {
+                    for v in fields {
+                        *v = at(view.data, to_idx(*v));
+                    }
+                    elem_ty = fp;
+                }
+            }
+            let Some((vec_ty, lanes, elem_bytes)) = slp_elem_info(elem_ty) else {
+                i += 1;
+                continue;
+            };
             let mut nodes = Vec::new_in(alloc);
             if let Some(root) = build_slp_tree(&view, safe_load_start, s0, vals, lanes, elem_ty, elem_bytes, &mut nodes, alloc) {
                 // Only vectorize if the tree actually contains a vector Load or ALU op (not just trivial splat store)!
                 let has_work = nodes.iter().any(|n| !matches!(n, SlpNode::Splat(_)));
                 if has_work {
-                    for &st in group.get(..lanes).unwrap_or(&[]) {
+                    for &st in &group[..stores] {
                         set_at(&mut skip_store, st, true);
                     }
                     with alloc = wave_alloc { plans.push(SlpPlan {
-                        store_insts: group,
-                        lanes,
+                        last_store: at(&group, stores - 1),
                         vec_ty,
                         dst_base: base0,
                         dst_off: off0_i32,
@@ -364,7 +482,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                         nodes,
                         root,
                     }) };
-                    i += lanes;
+                    i += stores;
                     continue;
                 }
             }
@@ -378,23 +496,17 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
 
     let trees_vectorized = to_u32(plans.len());
     let mut func = view.to_func_in(alloc);
-    func.ops.clear();
-    func.flags.clear();
-    func.tys.clear();
-    func.data.clear();
-    func.extra.clear();
-    func.attrs.clear();
-    func.locs.clear();
-    func.block_starts.clear();
-    func.block_kinds.clear();
+    clear_code_columns(&mut func);
 
     let mut val_map = filled(len, NONE, &alloc);
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
+    let mut next_plan = 0;
     for b in 0..blocks {
         func.block_starts.push(to_u32(func.ops.len()));
         func.block_kinds.push(at(view.block_kinds, b));
         for inst in view.block(Block(to_u32(b))) {
-            if let Some(plan) = plans.iter().find(|p| p.store_insts.get(p.lanes.saturating_sub(1)).copied() == Some(inst)) {
+            if let Some(plan) = plans.get(next_plan).filter(|p| p.last_store == inst) {
+                next_plan += 1;
                 // Emit packed 128-bit SIMD tree + single 128-bit vector store!
                 let mut emitted_nodes = blaze_own::LinearGuard::new(
                     with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.nodes.len()) },
@@ -404,21 +516,29 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                     let v = match node {
                         SlpNode::Load { base, off, mem_attr } => {
                             let idx = to_u32(func.extra.len());
-                            let mb = at(&val_map, to_idx(base));
-                            if mb == NONE {
-                                fixups.push(ValFixup::Extra { pos: func.extra.len(), old_val: base });
-                            }
-                            func.extra.push(if mb == NONE { 0 } else { mb });
+                            push_mapped_extra(&mut func, &val_map, base, &mut fixups);
                             func.extra.push(off.cast_unsigned());
                             push_inst(&mut func, Op::Load, Flags::NONE, plan.vec_ty, idx, mem_attr)
                         }
                         SlpNode::Splat(s) => {
-                            let ms = at(&val_map, to_idx(s));
-                            let out_i = func.ops.len();
-                            if ms == NONE {
-                                fixups.push(ValFixup::Data { inst: out_i, old_val: s });
-                            }
-                            push_inst(&mut func, Op::Splat, Flags::NONE, plan.vec_ty, if ms == NONE { 0 } else { ms }, 0)
+                            push_unary_emit(&mut func, Op::Splat, plan.vec_ty, EmitVal::resolve(&val_map, s), &mut fixups)
+                        }
+                        SlpNode::Packed { lo, hi } => {
+                            let src = EmitVal::resolve(&val_map, lo);
+                            let bits = if let Some(hi) = hi {
+                                let pair = Ty::vector(Scalar::I64, 2).ok_or(SimplifyError::Refused {
+                                    inst, what: "cannot represent packed i64 pair",
+                                })?;
+                                let lo = push_unary_emit(&mut func, Op::Splat, pair, src, &mut fixups);
+                                let idx = to_u32(func.extra.len());
+                                func.extra.push(lo);
+                                push_mapped_extra(&mut func, &val_map, hi, &mut fixups);
+                                func.extra.push(1);
+                                EmitVal::New(push_inst(&mut func, Op::Insert, Flags::NONE, pair, idx, 0))
+                            } else {
+                                src
+                            };
+                            push_unary_emit(&mut func, Op::Bitcast, plan.vec_ty, bits, &mut fixups)
                         }
                         SlpNode::Bin { op, flags, lhs, rhs } => {
                             push_bin(&mut func, op, flags, plan.vec_ty, at(&emitted_nodes, lhs), at(&emitted_nodes, rhs))
@@ -428,11 +548,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
                 }
                 let idx = to_u32(func.extra.len());
                 func.extra.push(at(&emitted_nodes, plan.root));
-                let mdst = at(&val_map, to_idx(plan.dst_base));
-                if mdst == NONE {
-                    fixups.push(ValFixup::Extra { pos: func.extra.len(), old_val: plan.dst_base });
-                }
-                func.extra.push(if mdst == NONE { 0 } else { mdst });
+                push_mapped_extra(&mut func, &val_map, plan.dst_base, &mut fixups);
                 func.extra.push(plan.dst_off.cast_unsigned());
                 set_at(&mut val_map, inst, push_inst(&mut func, Op::Store, Flags::NONE, Ty::NONE, idx, plan.dst_attr));
                 continue;
@@ -445,24 +561,7 @@ pub fn slp_vectorize<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sl
         }
     }
 
-    for &fix in &fixups {
-        match fix {
-            ValFixup::Data { inst, old_val } => {
-                let m = at(&val_map, to_idx(old_val));
-                if m == NONE {
-                    return Err(SimplifyError::Refused { inst, what: "unmapped operand in slp_vectorize" });
-                }
-                set_at(&mut func.data, inst, m);
-            }
-            ValFixup::Extra { pos, old_val } => {
-                let m = at(&val_map, to_idx(old_val));
-                if m == NONE {
-                    return Err(SimplifyError::Refused { inst: pos, what: "unmapped operand in slp_vectorize" });
-                }
-                set_at(&mut func.extra, pos, m);
-            }
-        }
-    }
+    apply_val_fixups(&mut func, &val_map, &fixups, "unmapped operand in slp_vectorize")?;
 
     verify::verify_in(func.view(), func.allocator()).map_err(SimplifyError::Verify)?;
     let cleaned = dead(func.view(), alloc)?;
@@ -834,6 +933,81 @@ mod tests {
         b.ret(&[]);
         let func = b.finish_checked().unwrap();
         slp_vectorize(func.view(), TestHeap).unwrap()
+    }
+
+    #[test]
+    fn slp_packed_f32_pair_stores_require_exact_shifts_and_no_intervening_read() {
+        for (shift, read, expected) in [(32, false, 1), (31, false, 0), (32, true, 0)] {
+            let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::F32)], &[]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let ptr = b.param(Ty::PTR);
+            let delta = b.param(Ty::F32);
+            let k = b.iconst(Ty::I64, shift);
+            let mask = b.iconst(Ty::I64, 0xffff_ffff);
+            let words = [0, 8].map(|off| {
+                let word = b.load(Ty::I64, Flags::NONE, ptr, off, MemAttrs::aligned(3));
+                let top = b.binary(Op::Lshr, Flags::NONE, word, k);
+                let [lo, hi] = [word, top].map(|bits| {
+                    let lane = b.convert(Op::Trunc, Flags::NONE, Ty::I32, bits);
+                    let x = b.convert(Op::Bitcast, Flags::NONE, Ty::F32, lane);
+                    let y = b.binary(Op::Fadd, Flags::NONE, x, delta);
+                    let raw = b.convert(Op::Bitcast, Flags::NONE, Ty::I32, y);
+                    b.convert(Op::Sext, Flags::NONE, Ty::I64, raw)
+                });
+                let low = b.binary(Op::And, Flags::NONE, mask, lo);
+                let high = b.binary(Op::Shl, Flags::NONE, hi, k);
+                b.binary(Op::Or, Flags::NONE, high, low)
+            });
+            b.store(Flags::NONE, words[0], ptr, 0, MemAttrs::aligned(3));
+            if read {
+                b.load(Ty::I64, Flags::VOLATILE, ptr, 0, MemAttrs::aligned(3));
+            }
+            b.store(Flags::NONE, words[1], ptr, 8, MemAttrs::aligned(3));
+            b.ret(&[]);
+            let f = b.finish_checked().unwrap();
+            let out = slp_vectorize(f.view(), TestHeap).unwrap();
+            let v = out.func.view();
+            verify::verify_in(v, TestHeap).unwrap();
+            assert_eq!(out.stats.trees_vectorized, expected);
+            let vec_ty = Ty::vector(Scalar::F32, 4).unwrap();
+            assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::Fadd && Ty(v.tys[i]) == vec_ty).count(), to_idx(expected));
+            assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::Store).count(), 2 - to_idx(expected));
+            assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::Load).count(), if read { 3 } else { 2 });
+        }
+    }
+
+    #[test]
+    fn slp_packed_i128_store_combines_two_wrapping_i64_adds() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::I64)], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let ptr = b.param(Ty::PTR);
+        let delta = b.param(Ty::I64);
+        let bits = b.load(Ty::I128, Flags::NONE, ptr, 0, MemAttrs::aligned(3));
+        let k = b.iconst(Ty::I128, 64);
+        let top = b.binary(Op::Ashr, Flags::NONE, bits, k);
+        let [lo, hi] = [bits, top].map(|x| {
+            let lane = b.convert(Op::Trunc, Flags::NONE, Ty::I64, x);
+            let y = b.binary(Op::Add, Flags::NONE, lane, delta);
+            b.convert(Op::Zext, Flags::NONE, Ty::I128, y)
+        });
+        let shifted = b.binary(Op::Shl, Flags::NONE, hi, k);
+        let packed = b.binary(Op::Or, Flags::NONE, lo, shifted);
+        b.store(Flags::NONE, packed, ptr, 0, MemAttrs::aligned(3));
+        b.ret(&[]);
+        let f = b.finish_checked().unwrap();
+        let out = slp_vectorize(f.view(), TestHeap).unwrap();
+        let v = out.func.view();
+        verify::verify_in(v, TestHeap).unwrap();
+        assert_eq!(out.stats.trees_vectorized, 1);
+        let vec_ty = Ty::vector(Scalar::I64, 2).unwrap();
+        assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::Add && Ty(v.tys[i]) == vec_ty).count(), 1);
+        assert!((0..v.len()).all(|i| !matches!(v.op(i), Op::Shl | Op::Ashr | Op::Or | Op::Trunc | Op::Zext)));
     }
 
     #[test]
