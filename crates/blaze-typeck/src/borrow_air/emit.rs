@@ -7,8 +7,9 @@ use blaze_flow::flow::{
 use blaze_own::{Alloc, Vec};
 use core::alloc::Allocator;
 
+use crate::body::RhsEvaluation;
 use crate::{
-    AdjustKind, BinOp, BodyView, CaptureKind, CaptureProj, CheckError, Checked, Def, Expr, ExprId,
+    AdjustKind, BodyView, CaptureKind, CaptureProj, CheckError, Checked, Def, Expr, ExprId,
     List, Mutbl, Needs, Outcome, PNode, PTy, Pat, PatId, Places, Range, Stmt, TypeCtx, UnOp, World,
 };
 
@@ -879,29 +880,30 @@ impl<A: Allocator + Copy, F: Facts> Lower<'_, '_, '_, A, F> {
                     self.builder.aggregate(dest, &ops, span);
                 }
             }
-            Expr::Binary { op: BinOp::And | BinOp::Or, lhs, rhs } => {
-                let Some((on, _)) = self.place(lhs)? else { return Ok(()) };
-                let eval = self.builder.block();
-                let skip = self.builder.block();
-                let join = self.builder.block();
-                let mark = self.cleanup.len();
-                let targets =
-                    if matches!(self.body.exprs[e.ix()], Expr::Binary { op: BinOp::And, .. }) {
+            Expr::Binary { op, lhs, rhs } => match crate::body::rhs_evaluation(op) {
+                RhsEvaluation::Always => self.aggregate(&[lhs, rhs], dest, span)?,
+                when @ (RhsEvaluation::WhenTrue | RhsEvaluation::WhenFalse) => {
+                    let Some((on, _)) = self.place(lhs)? else { return Ok(()) };
+                    let eval = self.builder.block();
+                    let skip = self.builder.block();
+                    let join = self.builder.block();
+                    let mark = self.cleanup.len();
+                    let targets = if when == RhsEvaluation::WhenTrue {
                         [eval, skip]
                     } else {
                         [skip, eval]
                     };
-                self.switch(on, &targets, span);
-                self.start(eval);
-                self.expr(rhs, dest)?;
-                self.leave(mark)?;
-                self.goto(join, span);
-                self.start(skip);
-                self.builder.assign(dest, Operand::Const, span);
-                self.goto(join, span);
-                self.start(join);
-            }
-            Expr::Binary { lhs, rhs, .. } => self.aggregate(&[lhs, rhs], dest, span)?,
+                    self.switch(on, &targets, span);
+                    self.start(eval);
+                    self.expr(rhs, dest)?;
+                    self.leave(mark)?;
+                    self.goto(join, span);
+                    self.start(skip);
+                    self.builder.assign(dest, Operand::Const, span);
+                    self.goto(join, span);
+                    self.start(join);
+                }
+            },
             Expr::Unary { operand, .. }
             | Expr::Cast { operand, .. }
             | Expr::Repeat { elem: operand, .. } => self.aggregate(&[operand], dest, span)?,

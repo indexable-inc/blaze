@@ -18,6 +18,38 @@ use crate::portable::{PTy, PTys};
 
 pub use blaze_zir::body::form::{BinOp, BindAnn, IntSuffix, LoopCost, UnOp};
 
+/// When a binary expression evaluates its right operand after its left operand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RhsEvaluation {
+    Always,
+    WhenTrue,
+    WhenFalse,
+}
+
+#[inline]
+pub const fn rhs_evaluation(op: BinOp) -> RhsEvaluation {
+    match op {
+        BinOp::And => RhsEvaluation::WhenTrue,
+        BinOp::Or => RhsEvaluation::WhenFalse,
+        BinOp::Add
+        | BinOp::Sub
+        | BinOp::Mul
+        | BinOp::Div
+        | BinOp::Rem
+        | BinOp::BitAnd
+        | BinOp::BitOr
+        | BinOp::BitXor
+        | BinOp::Shl
+        | BinOp::Shr
+        | BinOp::Eq
+        | BinOp::Ne
+        | BinOp::Lt
+        | BinOp::Le
+        | BinOp::Gt
+        | BinOp::Ge => RhsEvaluation::Always,
+    }
+}
+
 /// Checks a body with an independent analysis context. The result lives in
 /// `alloc` and stays valid after this worker starts its next body.
 pub fn check_body<'a, W: crate::World>(
