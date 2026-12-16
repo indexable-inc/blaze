@@ -374,7 +374,7 @@ fn extract_expr_key(view: &View<'_>, inst: usize) -> Option<ExprKey> {
                 _ => None,
             }
         }
-        _ => None,
+        Layout::None | Layout::Data(_) => None,
     }
 }
 
@@ -490,7 +490,7 @@ fn collect_block_edges<A: Allocator>(view: &View<'_>, b: u32, out: &mut Vec<RawE
             return;
         }
         Layout::Extra(fields) => fields,
-        _ => return,
+        Layout::None | Layout::Data(_) => return,
     };
 
     let words = view.extra;
@@ -505,9 +505,8 @@ fn collect_block_edges<A: Allocator>(view: &View<'_>, b: u32, out: &mut Vec<RawE
                 cursor = cursor.saturating_add(1);
             }
             Field::Block => {
-                if let Some(&dst) = words.get(cursor)
-                    && to_idx(dst) < view.blocks()
-                {
+                let dst: u32 = at(words, cursor, NONE);
+                if to_idx(dst) < view.blocks() {
                     out.push(RawEdge {
                         src: b,
                         dst,
@@ -620,6 +619,144 @@ fn bit_set(bits: &mut [u64], words_per_node: usize, node: usize, expr: usize) {
     }
 }
 
+/// One spanning forest edge per phi. A live phi always has this input. Once
+/// removed it aliases this input, at which point we can shorten the edge.
+#[derive(Clone, Copy)]
+struct PhiAlias {
+    parent: ExprVal,
+    depth: usize,
+    started: bool,
+    cursor: usize,
+}
+
+impl PhiAlias {
+    const EMPTY: Self = Self {
+        parent: ExprVal::Unresolved,
+        depth: 0,
+        started: false,
+        cursor: 0,
+    };
+}
+
+fn resolve_phi(mut value: ExprVal, live: &[bool], aliases: &mut [PhiAlias]) -> ExprVal {
+    let mut path: ExprVal = value;
+    while let ExprVal::Phi(id) = value {
+        let i: usize = to_idx(id);
+        if live[i] {
+            break;
+        }
+        value = aliases[i].parent;
+    }
+    while path != value {
+        let ExprVal::Phi(id) = path else {
+            break;
+        };
+        let link: &mut ExprVal = &mut aliases[to_idx(id)].parent;
+        path = *link;
+        *link = value;
+    }
+    value
+}
+
+fn phi_depth(value: ExprVal, aliases: &[PhiAlias]) -> usize {
+    match value {
+        ExprVal::Phi(id) => aliases[to_idx(id)].depth,
+        ExprVal::Def(_) | ExprVal::Unresolved => 0,
+    }
+}
+
+/// Each reachable join has a DFS-tree predecessor earlier in RPO. Following
+/// single-predecessor pass-throughs back from that edge reaches a definition
+/// or an earlier join. Pick one such input as a mandatory parent. Thus a
+/// trivial phi can only collapse upwards, never to a descendant or to itself.
+fn collapse_phis<'a, A: Allocator>(
+    order: &[usize],
+    preds: &impl Fn(usize) -> &'a [u32],
+    val_in: &mut [ExprVal],
+    val_out: &mut [ExprVal],
+    live: &mut [bool],
+    aliases: &mut [PhiAlias],
+    work: &mut Vec<usize, A>,
+) -> bool {
+    aliases.fill(PhiAlias::EMPTY);
+    for &n in order {
+        if !live[n] {
+            continue;
+        }
+        for &p in preds(n) {
+            let input: ExprVal = at(val_out, to_idx(p), ExprVal::Unresolved);
+            let depth: usize = phi_depth(input, aliases);
+            match input {
+                ExprVal::Unresolved => return false,
+                ExprVal::Phi(_) if depth == 0 => continue,
+                ExprVal::Phi(_) | ExprVal::Def(_) => {
+                    if aliases[n].depth == 0 {
+                        aliases[n].parent = input;
+                        aliases[n].depth = depth.saturating_add(1);
+                    }
+                }
+            }
+        }
+        if aliases[n].depth == 0 {
+            return false;
+        }
+    }
+
+    // A pending comparison can only become equal by removing its deeper
+    // representative (either one on a tie). This also covers an input that
+    // will become a self edge: it starts strictly deeper than the parent.
+    // Solve that requirement immediately. A cycle of mandatory requirements
+    // has no possible first removal, so the entire pending stack stays live.
+    // Each phi is pushed once. Every comparison advances a cursor, pushes a
+    // new phi or ends the search, even for a join with many incoming edges.
+    work.clear();
+    for &root in order {
+        if !live[root] || aliases[root].started {
+            continue;
+        }
+        aliases[root].started = true;
+        work.push(root);
+        while let Some(&n) = work.last() {
+            let incoming: &[u32] = preds(n);
+            let cursor: usize = aliases[n].cursor;
+            let target: ExprVal = resolve_phi(aliases[n].parent, live, aliases);
+            if cursor == incoming.len() {
+                aliases[n].parent = target;
+                live[n] = false;
+                let _ = work.pop();
+                continue;
+            }
+            let input: ExprVal = resolve_phi(val_out[to_idx(incoming[cursor])], live, aliases);
+            if input == target || input == ExprVal::Phi(u32_of(n)) {
+                aliases[n].cursor = cursor.saturating_add(1);
+                continue;
+            }
+            let required: ExprVal = if phi_depth(input, aliases) >= phi_depth(target, aliases) {
+                input
+            } else {
+                target
+            };
+            match required {
+                ExprVal::Unresolved => return false,
+                ExprVal::Def(_) => work.clear(),
+                ExprVal::Phi(id) => {
+                    let next: usize = to_idx(id);
+                    if aliases[next].started {
+                        work.clear();
+                    } else {
+                        aliases[next].started = true;
+                        work.push(next);
+                    }
+                }
+            }
+        }
+    }
+    for slot in val_in.iter_mut().chain(val_out.iter_mut()) {
+        *slot = resolve_phi(*slot, live, aliases);
+    }
+    true
+}
+
 /// Executes one round of Knoop-Rüthing-Steffen Lazy Code Motion over `view`.
 fn pre_round<A: Allocator + Copy>(
     view: View<'_>,
@@ -633,9 +770,6 @@ fn pre_round<A: Allocator + Copy>(
     }
 
     let cfg = CfgAnalysis::build(&view, alloc);
-    if !cfg.dom_settled {
-        return Ok((view.to_func_in(alloc), PreStats::default(), false));
-    }
 
     // 1. Map every instruction index to its defining block.
     let mut inst_block = filled(view.len(), NONE, &alloc);
@@ -901,9 +1035,10 @@ fn pre_round<A: Allocator + Copy>(
         let b_i = to_idx(b_u32);
         let range = view.block(Block(b_u32));
         for inst in range {
-            if let Some(key) = extract_expr_key(&view, inst)
-                && let Ok(eid) = expr_keys.binary_search(&key)
-            {
+            let Some(key) = extract_expr_key(&view, inst) else {
+                continue;
+            };
+            if let Ok(eid) = expr_keys.binary_search(&key) {
                 set_at(&mut inst_expr, inst, u32_of(eid));
                 let slot = b_i.saturating_mul(num_exprs).saturating_add(eid);
                 if at(&first_in_block, slot, NONE) == NONE {
@@ -1237,6 +1372,8 @@ fn pre_round<A: Allocator + Copy>(
     let mut val_in = filled(num_nodes, ExprVal::Unresolved, &alloc);
     let mut val_out = filled(num_nodes, ExprVal::Unresolved, &alloc);
     let mut phi_live = filled(num_nodes, false, &alloc);
+    // A virtual edge has exactly one predecessor and can never own a phi.
+    let mut phi_alias: Vec<PhiAlias, A> = filled(blocks, PhiAlias::EMPTY, &alloc);
 
     for e in 0..num_exprs {
         let key = expr_keys[e];
@@ -1366,56 +1503,16 @@ fn pre_round<A: Allocator + Copy>(
                 }
             }
 
-            // Step B: eliminate trivial phis to fixpoint.
-            for _ in 0..max_fixpoint_iters {
-                let mut eliminated_any = false;
-                for &n in &fwd_order {
-                    if !at(&phi_live, n, false) {
-                        continue;
-                    }
-                    let self_phi = ExprVal::Phi(u32_of(n));
-                    let mut unique = ExprVal::Unresolved;
-                    let mut multiple = false;
-                    let mut has_unresolved = false;
-                    for &p_u32 in node_preds(n) {
-                        let pv = at(&val_out, to_idx(p_u32), ExprVal::Unresolved);
-                        if pv == self_phi {
-                            continue;
-                        }
-                        if pv == ExprVal::Unresolved {
-                            has_unresolved = true;
-                            break;
-                        }
-                        if unique == ExprVal::Unresolved {
-                            unique = pv;
-                        } else if unique != pv {
-                            multiple = true;
-                        }
-                    }
-                    if has_unresolved {
-                        sound = false;
-                        break;
-                    }
-                    if !multiple && unique != ExprVal::Unresolved {
-                        set_at(&mut phi_live, n, false);
-                        for slot in val_in.iter_mut() {
-                            if *slot == self_phi {
-                                *slot = unique;
-                            }
-                        }
-                        for slot in val_out.iter_mut() {
-                            if *slot == self_phi {
-                                *slot = unique;
-                            }
-                        }
-                        eliminated_any = true;
-                    }
-                }
-                if !sound || !eliminated_any {
-                    break;
-                }
-            }
-            if !sound {
+            // Step B: eliminate trivial phis and resolve all aliases once.
+            if !collapse_phis(
+                &fwd_order,
+                &node_preds,
+                &mut val_in,
+                &mut val_out,
+                &mut phi_live,
+                &mut phi_alias,
+                &mut work,
+            ) {
                 continue;
             }
 
@@ -1563,15 +1660,19 @@ fn pre_round<A: Allocator + Copy>(
     }
 
     // Map `(src_block, target_ordinal) -> (virt_index, new_blk)` for fast terminator retargeting.
-    // Lookup is bounded by `mat_virt_list.len()` (typically tiny!).
+    // Raw edges are collected in block index and then target ordinal order. Both
+    // virtual splitting and materialization filter that sequence without reordering.
     let find_mat_virt = |src: u32, ord: u32| -> Option<(usize, u32)> {
-        for &vi in &mat_virt_list {
-            let ve = virt_edges[vi];
-            if ve.src == src && ve.ordinal == ord {
-                return Some((vi, at(&virt_mat_blk, vi, NONE)));
+        match mat_virt_list.binary_search_by_key(&(src, ord), |&vi| {
+            let ve: VirtualEdge = virt_edges[vi];
+            (ve.src, ve.ordinal)
+        }) {
+            Ok(index) => {
+                let vi: usize = mat_virt_list[index];
+                Some((vi, virt_mat_blk[vi]))
             }
+            Err(_) => None,
         }
-        None
     };
 
     // Map each instruction `inst` to its replacement `(active_idx, ExprVal)` if eliminated!
@@ -1682,7 +1783,7 @@ fn pre_round<A: Allocator + Copy>(
                 }
                 extra_at
             }
-            _ => 0,
+            Layout::None | Layout::Data(_) => 0,
         };
         let idx = u32_of(f.ops.len());
         f.ops.push(key.op_byte);
@@ -1967,7 +2068,7 @@ fn emit_terminator_with_pre<A: Allocator>(
 
     let fields = match op.info().layout {
         Layout::Extra(fields) => fields,
-        _ => {
+        Layout::None | Layout::Data(_) => {
             return copy_remapped_with_fixups(view, term, val_map, None, func, val_fixups);
         }
     };
@@ -2053,7 +2154,21 @@ fn emit_terminator_with_pre<A: Allocator>(
                     emit_target(&mut cursor, &mut ordinal, func, val_fixups, pre_fixups);
                 }
             }
-            _ => {}
+            Field::Imm
+            | Field::Offset
+            | Field::IntCond
+            | Field::FloatCond
+            | Field::Rmw
+            | Field::Ref
+            | Field::Sig
+            | Field::Slot
+            | Field::Intrinsic
+            | Field::Asm
+            | Field::Block
+            | Field::Values
+            | Field::Blocks
+            | Field::Mask
+            | Field::Const => {}
         }
     }
 
@@ -2082,6 +2197,130 @@ mod tests {
 
     fn count_op(view: View<'_>, op: Op) -> usize {
         (0..view.len()).filter(|&i| view.op(i) == op).count()
+    }
+
+    #[test]
+    fn trivial_phi_chain_through_pass_through_and_self_edge() {
+        // Phi i needs phi i+1 to disappear first. The last phi aliases
+        // its predecessor, turning that predecessor's other input into self.
+        const LAST: usize = 2048;
+        const PASS: usize = LAST + 1;
+        let mut order: Vec<usize, TestHeap> = Vec::new_in(TestHeap);
+        let mut edges: Vec<[u32; 2], TestHeap> = filled(PASS + 1, [0, 0], &TestHeap);
+        let mut live: Vec<bool, TestHeap> = filled(PASS + 1, false, &TestHeap);
+        let mut input: Vec<ExprVal, TestHeap> = filled(PASS + 1, ExprVal::Unresolved, &TestHeap);
+        order.push(0);
+        for i in 1..=LAST {
+            order.push(i);
+            live[i] = true;
+            input[i] = ExprVal::Phi(u32_of(i));
+            edges[i] = [0, u32_of(i + 1)];
+        }
+        order.push(PASS);
+        edges[1] = [0, u32_of(PASS)];
+        edges[LAST] = [u32_of(LAST - 1); 2];
+        input[PASS] = ExprVal::Phi(2);
+        let mut output: Vec<ExprVal, TestHeap> = input.clone();
+        output[0] = ExprVal::Def(0);
+        let mut aliases: Vec<PhiAlias, TestHeap> = filled(PASS + 1, PhiAlias::EMPTY, &TestHeap);
+        let mut work: Vec<usize, TestHeap> = Vec::new_in(TestHeap);
+        assert!(collapse_phis(
+            &order,
+            &|n: usize| &edges[n][..],
+            &mut input,
+            &mut output,
+            &mut live,
+            &mut aliases,
+            &mut work,
+        ));
+        assert!(live.iter().all(|&flag| !flag));
+        assert!(output.iter().all(|&v| v == ExprVal::Def(0)));
+        assert!(input[1..].iter().all(|&v| v == ExprVal::Def(0)));
+    }
+
+    #[test]
+    fn mutually_dependent_phis_stay_live_and_unresolved_inputs_fail() {
+        use ExprVal::{Def, Phi, Unresolved};
+        let mut input: [ExprVal; 4] = [Unresolved, Unresolved, Phi(2), Phi(3)];
+        let mut output: [ExprVal; 4] = [Def(0), Def(1), Phi(2), Phi(3)];
+        let mut live: [bool; 4] = [false, false, true, true];
+        let mut aliases: [PhiAlias; 4] = [PhiAlias::EMPTY; 4];
+        let mut work: Vec<usize, TestHeap> = Vec::new_in(TestHeap);
+        let edges: [[u32; 2]; 4] = [[0, 0], [0, 0], [0, 3], [1, 2]];
+        for resolved in [true, false] {
+            if !resolved {
+                output[1] = Unresolved;
+            }
+            let sound: bool = collapse_phis(
+                &[0, 1, 2, 3],
+                &|n: usize| &edges[n][..],
+                &mut input,
+                &mut output,
+                &mut live,
+                &mut aliases,
+                &mut work,
+            );
+            assert_eq!(sound, resolved);
+            assert!(live[2] && live[3]);
+        }
+    }
+
+    #[test]
+    fn switch_materializes_each_critical_edge_with_its_own_arguments() {
+        let mut b: Builder<TestHeap, Full> = Builder::new_in(64, TestHeap);
+        let sig: crate::func::SigId = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I1), Param::of(Ty::I64), Param::of(Ty::I64)],
+            &[Param::of(Ty::I64)],
+        );
+        b.set_signature(sig);
+        let entry: Block = b.create_block(BlockKind::Normal);
+        let direct: Block = b.create_block(BlockKind::Normal);
+        let dispatch: Block = b.create_block(BlockKind::Normal);
+        let exit: Block = b.create_block(BlockKind::Normal);
+        let merge: Block = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let cond: crate::Value = b.param(Ty::I1);
+        let x: crate::Value = b.param(Ty::I64);
+        let y: crate::Value = b.param(Ty::I64);
+        b.br(Flags::NONE, cond, (direct, &[]), (dispatch, &[]));
+        b.begin(direct);
+        let first: crate::Value = b.binary(Op::Mul, Flags::NONE, x, y);
+        b.jump((merge, &[first]));
+        b.begin(dispatch);
+        let mut args: Vec<[crate::Value; 1], TestHeap> = Vec::new_in(TestHeap);
+        for i in 0u128..256 {
+            args.push([b.iconst(Ty::I64, i)]);
+        }
+        let mut cases: Vec<(u128, (Block, &[crate::Value])), TestHeap> = Vec::new_in(TestHeap);
+        for i in 0u32..256 {
+            cases.push((u128::from(i), (merge, &args[to_idx(i)])));
+        }
+        b.switch(x, (exit, &[]), &cases);
+        b.begin(exit);
+        b.ret(&[y]);
+        b.begin(merge);
+        let acc: crate::Value = b.param(Ty::I64);
+        let second: crate::Value = b.binary(Op::Mul, Flags::NONE, x, y);
+        let result: crate::Value = b.binary(Op::Add, Flags::NONE, acc, second);
+        b.ret(&[result]);
+
+        let orig: Func<TestHeap> = b.finish_checked().unwrap();
+        let (opt, stats): (Func<TestHeap>, PreStats) = eliminate_partial_redundancies_with_opts(
+            orig.view(),
+            PreOpts { max_rounds: 1, ..PreOpts::default() },
+            TestHeap,
+        )
+        .unwrap();
+        assert_eq!(stats.critical_edges_split, 256);
+        for i in 0u128..=256 {
+            let values: [Val; 3] = [Val::Int(0), Val::Int(i), Val::Int(17)];
+            assert_eq!(
+                eval::run_in(orig.view(), &values, FUEL, TestHeap).unwrap(),
+                eval::run_in(opt.view(), &values, FUEL, TestHeap).unwrap(),
+            );
+        }
     }
 
     /// Classic Knoop-Rüthing-Steffen partial-redundancy benchmark:

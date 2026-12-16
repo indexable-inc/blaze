@@ -1182,6 +1182,7 @@ mod tests {
                 }
             }
             let mut order = scratch_vec(Vec::with_capacity(f.block_order.len()));
+            let mut returns = scratch_vec(Vec::new());
             let mut point = 0;
             for (ord, &block) in starts.iter().flatten().enumerate() {
                 if point / 2 != to_idx(linear[to_idx(block.0)].0) {
@@ -1213,6 +1214,15 @@ mod tests {
                     visit_op_uses(op, &f.copy_pairs, |r| check(r, point, false));
                     let def = if matches!(op, MOp::Stxr { .. }) { point } else { point + 1 };
                     visit_op_defs(op, &f.copy_pairs, |r| check(r, def, true));
+                    if let MOp::Stxr { status: MReg::P(reg), .. } = *op {
+                        busy[point + 1] |= phys_bit(reg);
+                    }
+                    if let MOp::RawWord { defs_gpr, .. } = *op {
+                        busy[point + 1] |= u64::from(defs_gpr);
+                    }
+                    if matches!(op, MOp::Ret) {
+                        returns.push((point, u64::from(f.ret_live_gprs) & 0xff));
+                    }
                     if f.flags[inst].contains(MInstFlags::CALL) || matches!(op, MOp::Bl | MOp::Blr { .. } | MOp::BExt) {
                         busy[point + 1] |= calls[inst].ok_or("missing clobbers")?.clobbered.0 | (1 << 30);
                     }
@@ -1222,6 +1232,26 @@ mod tests {
             }
             if point != busy.len() {
                 return Err("linear order does not cover the fixture");
+            }
+            // Walk from each ABI use independently of forbidden_phys. An occupied
+            // def point kills the incoming value or marks a path already checked.
+            while let Some((at, mut live)) = returns.pop() {
+                let ord = block_at[at / 2];
+                for inst in (bounds[ord].0 / 2..=at / 2).rev() {
+                    let use_at = inst * 2;
+                    live &= !busy[use_at + 1];
+                    if live == 0 {
+                        break;
+                    }
+                    busy[use_at + 1] |= live;
+                    busy[use_at] |= live;
+                }
+                if live != 0 {
+                    for pred in f.block_preds(order[ord]) {
+                        let end = to_idx(linear[to_idx(pred.0)].1);
+                        returns.push((2 * (end - 1), live));
+                    }
+                }
             }
             let mut live_out = scratch_vec(Vec::from_elem(NONE, f.block_insts.len()));
             let mut slots = scratch_vec(Vec::from_elem(false, 2 * meta.len()));
@@ -1357,6 +1387,29 @@ mod tests {
         f.push_inst(MOp::Ret, MInstFlags::TERMINATOR);
         f.end_block(block);
         f.rebuild_cfg(test_alloc());
+    }
+
+    #[test]
+    fn chordal_preserves_incoming_return_gpr() {
+        crate::opt::mra::tests::check_return_passthrough(|f, opts| {
+            let out = allocate_mfunc_with::<false>(f, opts, test_alloc(), |input, m, r, loc, linear| {
+                assert_eq!(oracle(input, opts, m, r, loc, linear), Ok(0));
+                // Reproduce the original omission in the certificate too. The
+                // oracle must catch the overwrite without relying on the mask.
+                with alloc = test_alloc() {
+                    let mut broken = scratch_vec(Vec::from_elem(m[0], m.len()));
+                    broken.copy_from_slice(m);
+                    broken[0].forbidden_phys.0 &= !1;
+                    let mut assigned = scratch_vec(Vec::from_elem(AllocLoc::Unassigned, loc.len()));
+                    assigned.copy_from_slice(loc);
+                    assigned[0] = AllocLoc::Reg(PReg::Gpr(0));
+                    assert_eq!(oracle(input, opts, &broken, r, &assigned, linear),
+                        Err("overlapping live virtual registers share a physical register"));
+                }
+            }).expect("chordal allocation");
+            assert_eq!(out.stats.chordal.chordal_fns, 1);
+            out
+        });
     }
 
     #[test]
@@ -1627,6 +1680,7 @@ mod tests {
     #[test]
     fn simultaneous_point_definitions_use_distinct_colors_in_each_bank() {
         let mut f = new_ssa();
+        f.ret_live_gprs = 0;
         let b = f.new_block(false);
         f.begin_block(b);
         let a = gpr(&mut f);
@@ -1717,6 +1771,7 @@ mod tests {
     #[test]
     fn full_vectors_cannot_survive_a_call_in_the_preserved_low_halves() {
         let mut f = new_ssa();
+        f.ret_live_gprs = 0;
         let entry = f.new_block(false);
         f.begin_block(entry);
         let value = MReg::V(f.alloc_vreg(VRegClass::Vec128));

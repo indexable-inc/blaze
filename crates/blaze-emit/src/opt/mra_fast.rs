@@ -22,7 +22,7 @@ use blaze_tier::RegSet;
 
 use super::{
     ALL_CALL_ARG_PHYS_MASK, BlockRaFlags, BoundCallClobbers, CopyLoc, LivenessPhase, MRaError,
-    MRaOpts, MRaOut, MRaStats, NONE_U32, NO_REG, RET_VAL_PHYS_MASK, RegBank, RegPools, RegWrites,
+    MRaOpts, MRaOut, MRaStats, NONE_U32, NO_REG, RET_FP_PHYS_MASK, RegBank, RegPools, RegWrites,
     SpillEmitter, SpillSlots, class_spill_size, explicit_phys_masks, is_call_op,
     is_redundant_self_move, preg_bit, preg_mask, remap_op_regs, slice_at, slice_set, subslice,
     swap_remove_fast, to_idx, u32_of, visit_op_defs, visit_op_uses,
@@ -546,11 +546,9 @@ impl<'s> FastBlockState<'s> {
         let is_fp = cls.is_fp_or_vec();
         let avail = self.free_mask & !(self.phys_live | blocked_mask);
 
-        if let Some(hb) = hint_bit
-            && hb < 64
-            && self.pools.is_allocatable_bit(is_fp, hb)
-            && (avail & (1u64 << hb)) != 0
-        {
+        if let Some(hb) = hint_bit.filter(|&hb| {
+            self.pools.is_allocatable_bit(is_fp, hb) && (avail & (1u64 << hb)) != 0
+        }) {
             self.bind_reg(v, hb);
             return Ok(hb);
         }
@@ -1063,9 +1061,9 @@ fn allocate_fast<'a>(
     let mut transitive_call_clobbers = RegSet::EMPTY;
     let mut written_phys: u64 = 0;
 
-    // Keep upward-exposed implicit uses separate until written_phys is complete.
-    // Their storage then becomes the live-out masks. Single blocks need neither.
-    let ret_allowed_mask = (u64::from(func.ret_live_gprs) & 0xff) | (0xffu64 << 32);
+    // A declared GPR result can pass through from entry without a physical def.
+    // Only call arguments and undeclared FP results depend on written_phys.
+    let ret_gpr_live = u64::from(func.ret_live_gprs) & 0xff;
     let mut p_live_in = Vec::new_in(alloc);
     let mut p_live_out = Vec::new_in(alloc);
     let mut p_def = Vec::new_in(alloc);
@@ -1156,7 +1154,8 @@ fn allocate_fast<'a>(
                 implicit |= ALL_CALL_ARG_PHYS_MASK & !defined;
                 defined |= clob.clobbered.0 | (1u64 << 30);
             } else if matches!(*op, MOp::Ret) {
-                implicit |= RET_VAL_PHYS_MASK & ret_allowed_mask & !defined;
+                exposed |= ret_gpr_live & !defined;
+                implicit |= RET_FP_PHYS_MASK & !defined;
             }
             defined |= op_pd;
         }
@@ -1172,7 +1171,7 @@ fn allocate_fast<'a>(
     }
 
     let call_impl_phys_uses = written_phys & ALL_CALL_ARG_PHYS_MASK;
-    let ret_impl_phys_uses = written_phys & RET_VAL_PHYS_MASK & ret_allowed_mask;
+    let ret_impl_phys_uses = ret_gpr_live | (written_phys & RET_FP_PHYS_MASK);
     if multi_block {
         for b in 0..n_blocks {
             p_live_in[b] |= p_live_out[b] & written_phys;
@@ -1505,7 +1504,7 @@ fn allocate_fast<'a>(
                             }
                         }
                     };
-                    if loc.is_some() && let MReg::P(p) = src {
+                    if let (Some(_), MReg::P(p)) = (loc, src) {
                         pc_phys_src_mask |= preg_mask(p);
                     }
                     pc_dst_locs.push(loc);
@@ -1537,17 +1536,11 @@ fn allocate_fast<'a>(
                                 let avail = st.free_mask & !st.phys_live;
                                 let hint = match dst_loc {
                                     CopyLoc::Reg(p) => preg_bit(p),
-                                    _ => None,
+                                    CopyLoc::Spill { .. } | CopyLoc::Remat { .. } => None,
                                 };
-                                let chosen = if let Some(hb) = hint
-                                    && hb < 64
-                                    && st.pools.is_allocatable_bit(is_fp, hb)
-                                    && (avail & (1u64 << hb)) != 0
-                                {
-                                    Some(hb)
-                                } else {
-                                    st.pools.pick_free(is_fp, avail)
-                                };
+                                let chosen = hint.filter(|&hb| {
+                                    st.pools.is_allocatable_bit(is_fp, hb) && (avail & (1u64 << hb)) != 0
+                                }).or_else(|| st.pools.pick_free(is_fp, avail));
                                 if let Some(bit) = chosen {
                                     st.bind_reg(vs.0, bit);
                                     CopyLoc::Reg(preg_from_bit(bit))
@@ -1606,12 +1599,11 @@ fn allocate_fast<'a>(
                 st.evacuate_mask(evac_mask, evac_mask, true, &mut post_evict)?;
                 st.phys_live = (st.phys_live & !(clob | defs)) | call_impl_phys_uses | uses;
 
-                let rewritten = match op {
-                    MOp::Blr { target: MReg::V(v_fn) } => {
-                        let bit = st.alloc_use_reg(v_fn.0, None, 0, 0, evac_mask, &mut post_evict)?;
-                        MOp::Blr { target: MReg::P(preg_from_bit(bit)) }
-                    }
-                    other => other,
+                let rewritten = if let MOp::Blr { target: MReg::V(v_fn) } = op {
+                    let bit = st.alloc_use_reg(v_fn.0, None, 0, 0, evac_mask, &mut post_evict)?;
+                    MOp::Blr { target: MReg::P(preg_from_bit(bit)) }
+                } else {
+                    op
                 };
 
                 post_evict.flush_reversed_into(&mut rev_block);
@@ -1651,14 +1643,12 @@ fn allocate_fast<'a>(
             }
 
             // Detect architectural early-clobber / no-alias constraints checked by `mverify`.
-            let early_clobber_dst = match op {
-                MOp::Stxr { .. } => true,
-                MOp::Ldr { addr: AddrMode::PostIdx { .. } | AddrMode::PreIdx { .. }, size, .. } => {
-                    !size.is_fp_or_vec()
-                }
-                MOp::Ldp { size, .. } => !size.is_fp_or_vec(),
-                _ => false,
-            };
+            let early_clobber_dst = matches!(op, MOp::Stxr { .. })
+                || matches!(
+                    op,
+                    MOp::Ldr { addr: AddrMode::PostIdx { .. } | AddrMode::PreIdx { .. }, size, .. }
+                        | MOp::Ldp { size, .. } if !size.is_fp_or_vec()
+                );
 
             // 2. Collect pure virtual defs & RMW virtual operands via `remap_op_regs` probe.
             let mut pure_defs = [NONE_U32; 2];
@@ -1818,9 +1808,8 @@ fn allocate_fast<'a>(
             let mut use_vregs = [NONE_U32; 4];
             let mut use_vreg_len = 0usize;
             visit_op_uses(&op, &[], |r| {
-                if let MReg::V(v) = r
-                    && v.0 != rmw_vreg
-                {
+                let MReg::V(v) = r else { return };
+                if v.0 != rmw_vreg {
                     let mut dup = false;
                     for &prev in subslice(&use_vregs, 0, use_vreg_len) {
                         if prev == v.0 {
@@ -2111,7 +2100,6 @@ impl ForwardBlock<'_, '_, '_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn allocate_inst(
         &mut self,
         mut row: RevInst,
@@ -2155,7 +2143,8 @@ impl ForwardBlock<'_, '_, '_> {
             // A redefined global's old value participates in the copy through
             // its canonical home. Drop its cache before choosing destinations.
             for &(dst, _) in pairs {
-                if let MReg::V(v) = dst && self.is_global(v.0) {
+                let MReg::V(v) = dst else { continue };
+                if self.is_global(v.0) {
                     let bit = self.regs.vreg_to_reg[to_idx(v.0)];
                     if bit != NO_REG {
                         self.regs.free_reg(bit);
@@ -2197,7 +2186,8 @@ impl ForwardBlock<'_, '_, '_> {
                 out.emit_copy_loc(d, s, live)
             })?;
             for &(_, src) in pairs {
-                if let MReg::V(v) = src && self.read(v.0) {
+                let MReg::V(v) = src else { continue };
+                if self.read(v.0) {
                     self.retire(v.0, true);
                 }
             }
@@ -2529,9 +2519,22 @@ mod tests {
         MFunc::new(MFuncOpts {
             os,
             is_ssa: true,
-            ret_live_gprs: DEFAULT_RET_LIVE_GPRS,
+            ret_live_gprs: (DEFAULT_RET_LIVE_GPRS & !0xff) | 1,
             alloc: test_alloc(),
         })
+    }
+
+    #[test]
+    fn fast_and_tpde_preserve_incoming_return_gpr() {
+        let alloc = test_alloc();
+        super::super::tests::check_return_passthrough(|f, opts| {
+            allocate_mfunc_fast(f, opts, alloc).unwrap()
+        });
+        for free_on_last_use in [false, true] {
+            super::super::tests::check_return_passthrough(|f, opts| {
+                allocate_mfunc_tpde_forward(f, opts, free_on_last_use, alloc).unwrap().0
+            });
+        }
     }
 
     #[test]
@@ -2543,6 +2546,7 @@ mod tests {
         for fast_mode in [false, true] {
             let opts = MRaOpts { fast_mode, verify_ir: true, ..MRaOpts::default() };
             let mut f = new_ssa(Os::MacOs);
+            f.ret_live_gprs &= !0xff;
             assert_eq!(
                 allocate_mfunc(&mut f, opts, alloc).unwrap_err(),
                 MRaError::InputMalformed(MVerifyError::EmptyFunction),
@@ -2567,6 +2571,7 @@ mod tests {
         let alloc = test_alloc();
         for forward in [false, true] {
             let mut f = new_ssa(Os::MacOs);
+            f.ret_live_gprs &= !0xff;
             let block = f.new_block(false);
             f.begin_block(block);
             f.push_inst(
@@ -2766,7 +2771,7 @@ mod tests {
         let mut f = MFunc::new(MFuncOpts {
             os: Os::MacOs,
             is_ssa: false,
-            ret_live_gprs: DEFAULT_RET_LIVE_GPRS,
+            ret_live_gprs: (DEFAULT_RET_LIVE_GPRS & !0xff) | 1,
             alloc,
         });
         let b0 = f.new_block(false);

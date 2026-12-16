@@ -444,8 +444,6 @@ pub fn plan_module_abi<A: Allocator + Copy>(
         stats.pinned_scc_params = compute_scc_pinned_params(
             fns,
             base_convs_n,
-            rev_offsets,
-            &rev_adj,
             fn_scc_n,
             pinned_n,
             alloc,
@@ -1195,98 +1193,76 @@ fn is_pinnable_ptr_param(param: &ParamRec) -> bool {
     ParamKind::from_byte(param.kind) == Some(ParamKind::Value) && Ty(param.ty) == Ty::PTR
 }
 
-/// Checks whether a call site's argument types match `callee_params` (used when `RefRec.place`
-/// does not directly encode the module function index).
-fn call_matches_callee_sig(caller_view: View<'_>, args: &[u32], callee_params: &[ParamRec]) -> bool {
-    if args.len() != callee_params.len() {
-        return false;
-    }
-    for (&arg_word, expected) in args.iter().zip(callee_params.iter()) {
-        let Some(arg_idx) = usize::try_from(arg_word).ok() else {
-            return false;
-        };
-        let Some(&arg_ty) = caller_view.tys.get(arg_idx) else {
-            return false;
-        };
-        if arg_ty != expected.ty {
-            return false;
-        }
-    }
-    true
+/// A caller-local range of arguments that agree across every call to a target.
+/// A missing argument permanently shortens the common prefix. Disagreement at
+/// one position leaves the other positions eligible.
+#[derive(Clone, Copy)]
+struct CommonArgs {
+    start: usize,
+    len: usize,
 }
 
-/// If EVERY direct call site from `caller` to `callee` passes the SAME entry `Op::Param(q)` (of
-/// type `Ty::PTR`) of `caller` as argument `callee_param_idx`, returns `Some(q)`.
-fn find_passthrough_source_param(
-    caller_input: &AbiFnInput<'_>,
-    callee_idx: usize,
-    callee_params: &[ParamRec],
-    callee_param_idx: usize,
-) -> Option<u16> {
-    let caller_view = caller_input.view;
-    let (caller_params, _) = sig_slices(caller_view, caller_view.head.sig);
-    let (ep_start, ep_end) = entry_param_range(caller_view);
-    let callee_place = u32::try_from(callee_idx).ok();
-
-    // First determine whether all direct call sites in `caller_view` use `place` directly as a
-    // module function index present in `caller_input.direct_callees`.
-    let mut saw_any_direct = false;
-    let mut all_places_match_callees = true;
-    for inst in 0..caller_view.ops.len() {
-        let Some(site) = decode_direct_call(caller_view, inst) else {
-            continue;
-        };
-        saw_any_direct = true;
-        let place_in_callees = usize::try_from(site.place)
-            .ok()
-            .is_some_and(|p| caller_input.direct_callees.contains(&p));
-        if !place_in_callees {
-            all_places_match_callees = false;
-            break;
-        }
-    }
-    if !saw_any_direct {
-        return None;
-    }
-
-    let mut matched_sites = 0usize;
-    let mut source_param: Option<u16> = None;
-    for inst in 0..caller_view.ops.len() {
-        let Some(site) = decode_direct_call(caller_view, inst) else {
-            continue;
-        };
-        if all_places_match_callees {
-            if Some(site.place) != callee_place {
-                continue;
-            }
-        } else if !call_matches_callee_sig(caller_view, site.args, callee_params) {
-            continue;
-        }
-        matched_sites += 1;
-        let arg_word = site.args.get(callee_param_idx).copied()?;
-        let arg_idx = usize::try_from(arg_word).ok()?;
-        if arg_idx < ep_start || arg_idx >= ep_end {
-            return None;
-        }
-        let caller_param_idx = arg_idx - ep_start;
-        let caller_param = caller_params.get(caller_param_idx)?;
-        if !is_pinnable_ptr_param(caller_param) {
-            return None;
-        }
-        let caller_param_u16 = u16::try_from(caller_param_idx).ok()?;
-        if let Some(prev) = source_param {
-            if prev != caller_param_u16 {
-                return None;
+impl CommonArgs {
+    fn merge<A: Allocator + Copy>(
+        group: &mut Option<Self>,
+        args: &[u32],
+        words: &mut Vec<Option<u32>, A>,
+    ) {
+        if let Some(range) = group {
+            range.len = range.len.min(args.len());
+            for (word, &arg) in words[range.start..range.start + range.len].iter_mut().zip(args) {
+                if *word != Some(arg) {
+                    *word = None;
+                }
             }
         } else {
-            source_param = Some(caller_param_u16);
+            *group = Some(Self { start: words.len(), len: args.len() });
+            for &arg in args {
+                words.push(Some(arg));
+            }
         }
     }
 
-    if matched_sites > 0 {
-        source_param
-    } else {
-        None
+    fn source(
+        self,
+        words: &[Option<u32>],
+        param: u16,
+        entry: (usize, usize),
+        params: &[ParamRec],
+    ) -> Option<usize> {
+        let args = &words[self.start..self.start + self.len];
+        let word = args.get(usize::from(param)).copied().flatten()?;
+        let arg = usize::try_from(word).ok()?;
+        let idx = arg.checked_sub(entry.0)?;
+        (arg < entry.1 && u16::try_from(idx).is_ok() && is_pinnable_ptr_param(params.get(idx)?))
+            .then_some(idx)
+    }
+}
+
+/// An invalid value index cannot compare equal to any declared parameter type.
+fn call_arg_types<'a>(tys: &'a [u16], args: &'a [u32]) -> impl Iterator<Item = Option<u16>> + 'a {
+    args.iter().map(move |&arg| tys.get(usize::try_from(arg).ok()?).copied())
+}
+
+/// Unknown place numbering makes the entire caller use signature matching.
+/// Collapse equal signatures once, even when many callees share one signature.
+fn group_by_signature<'a, A: Allocator + Copy>(
+    view: View<'a>,
+    sites: &mut [DirectCallSite<'a>],
+    groups: &mut Vec<(&'a [u32], Option<CommonArgs>), A>,
+    words: &mut Vec<Option<u32>, A>,
+) {
+    sites.sort_unstable_by(|a, b| call_arg_types(view.tys, a.args).cmp(call_arg_types(view.tys, b.args)));
+    for site in sites {
+        let same = groups.last().is_some_and(|(args, _)| {
+            call_arg_types(view.tys, args).eq(call_arg_types(view.tys, site.args))
+        });
+        if !same {
+            groups.push((site.args, None));
+        }
+        if let Some((_, group)) = groups.last_mut() {
+            CommonArgs::merge(group, site.args, words);
+        }
     }
 }
 
@@ -1381,8 +1357,6 @@ blaze_own::soa! {
 fn compute_scc_pinned_params<A: Allocator + Copy>(
     fns: &[AbiFnInput<'_>],
     base_convs: &[CallConvKind],
-    rev_offsets: &[usize],
-    rev_adj: &[usize],
     fn_scc: &[usize],
     pinned_per_fn: &mut [Vec<PinnedReg, A>],
     alloc: A,
@@ -1413,18 +1387,6 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
         return 0;
     }
 
-    // Lookup `(fn_idx, param_index)` -> dense node ID.
-    let find_node = |fn_idx: usize, param_index: u16| -> Option<usize> {
-        let start = fn_node_base.get(fn_idx).copied()?;
-        let end = fn_node_base.get(fn_idx + 1).copied()?;
-        for id in start..end {
-            if nodes.get(id).is_some_and(|nd| nd.param_index == param_index) {
-                return Some(id);
-            }
-        }
-        None
-    };
-
     // Single-slab per-node table: union-find parent, normalized root, and 6 packed boolean flags.
     with_brand(|brand| {
     let balloc = BrandedAlloc::new(alloc, brand);
@@ -1441,48 +1403,94 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
         *slot = i;
     }
 
-    // Validate each candidate node: EVERY caller of `fn_idx` must pass a consistent entry
-    // `Op::Param` of type `Ty::PTR` into `param_index`. Collect verified internal edges.
+    // Visit each caller once. Edges remain provisional until both endpoints
+    // have passed validation for *all* callers. Union by minimum node ID
+    // makes the final roots independent of edge discovery order.
     let mut edges: Vec<(usize, usize, bool), A> = Vec::with_capacity_in(node_count * 2, alloc);
+    let mut stamp = Vec::from_elem_in(0usize, n, alloc);
+    let mut by_place: Vec<Option<CommonArgs>, A> = Vec::from_elem_in(None, n, alloc);
+    let mut targets: Vec<usize, A> = Vec::new_in(alloc);
+    let mut external: Vec<usize, A> = Vec::new_in(alloc);
+    let mut sites: Vec<DirectCallSite<'_>, A> = Vec::new_in(alloc);
+    let mut groups: Vec<(&[u32], Option<CommonArgs>), A> = Vec::new_in(alloc);
+    let mut words: Vec<Option<u32>, A> = Vec::new_in(alloc);
+    let mut source_nodes: Vec<usize, A> = Vec::new_in(alloc);
 
-    for node_id in 0..node_count {
-        let Some(node) = nodes.get(node_id).copied() else {
-            break;
-        };
-        let Some(callee_input) = fns.get(node.fn_idx) else {
-            continue;
-        };
-        let (callee_params, _) = sig_slices(callee_input.view, callee_input.view.head.sig);
-        let rev_start = rev_offsets.get(node.fn_idx).copied().unwrap_or(0);
-        let rev_end = rev_offsets.get(node.fn_idx + 1).copied().unwrap_or(rev_start);
-        let callers = rev_adj.get(rev_start..rev_end).unwrap_or(&[]);
-
-        let mut all_callers_ok = true;
-        let edge_mark = edges.len();
-        for &caller_idx in callers {
-            let Some(caller_input) = fns.get(caller_idx) else {
-                all_callers_ok = false;
-                break;
-            };
-            let Some(src_param) = find_passthrough_source_param(
-                caller_input,
-                node.fn_idx,
-                callee_params,
-                usize::from(node.param_index),
-            ) else {
-                all_callers_ok = false;
-                break;
-            };
-            if let Some(src_node) = find_node(caller_idx, src_param) {
-                let same_scc = fn_scc.get(caller_idx) == fn_scc.get(node.fn_idx);
-                edges.push((src_node, node_id, same_scc));
+    for (caller, input) in fns.iter().enumerate() {
+        targets.clear();
+        external.clear();
+        for &callee in input.direct_callees {
+            if callee >= n {
+                // Non-module places still count for the caller-wide membership test.
+                external.push(callee);
+            } else if stamp[callee] != caller + 1 {
+                stamp[callee] = caller + 1;
+                by_place[callee] = None;
+                if fn_node_base[callee] != fn_node_base[callee + 1] {
+                    targets.push(callee);
+                }
             }
         }
+        if targets.is_empty() {
+            continue;
+        }
+        external.sort_unstable();
+        sites.clear();
+        groups.clear();
+        words.clear();
+        let view = input.view;
+        let mut direct = true;
+        for inst in 0..view.ops.len() {
+            if let Some(site) = decode_direct_call(view, inst) {
+                direct &= usize::try_from(site.place).is_ok_and(|p| {
+                    if p < n { stamp[p] == caller + 1 } else { external.binary_search(&p).is_ok() }
+                });
+                sites.push(site);
+            }
+        }
+        if direct {
+            for site in sites.iter() {
+                if let Ok(p) = usize::try_from(site.place) {
+                    if let Some(group) = by_place.get_mut(p) {
+                        CommonArgs::merge(group, site.args, &mut words);
+                    }
+                }
+            }
+        } else {
+            group_by_signature(view, &mut sites, &mut groups, &mut words);
+        }
 
-        if !all_callers_ok {
-            edges.truncate(edge_mark);
-            if let Some(f) = flags.get_mut(node_id) {
-                f.clear(PinFlags::VALID);
+        let entry = entry_param_range(view);
+        let (params, _) = sig_slices(view, view.head.sig);
+        source_nodes.clear();
+        source_nodes.resize(params.len(), node_count);
+        for id in fn_node_base[caller]..fn_node_base[caller + 1] {
+            source_nodes[usize::from(nodes[id].param_index)] = id;
+        }
+        for &callee in targets.iter() {
+            let common = if direct {
+                by_place[callee]
+            } else {
+                let target = fns[callee].view;
+                let (expected, _) = sig_slices(target, target.head.sig);
+                let found = groups.binary_search_by(|(args, _)| {
+                    call_arg_types(view.tys, args).cmp(expected.iter().map(|p| Some(p.ty)))
+                });
+                match found {
+                    Ok(i) => groups[i].1,
+                    Err(_) => None,
+                }
+            };
+            for dst in fn_node_base[callee]..fn_node_base[callee + 1] {
+                let param = nodes[dst].param_index;
+                let Some(src) = common.and_then(|g| g.source(&words, param, entry, params)) else {
+                    flags[dst].clear(PinFlags::VALID);
+                    continue;
+                };
+                let src_node = source_nodes[src];
+                if src_node != node_count {
+                    edges.push((src_node, dst, fn_scc[caller] == fn_scc[callee]));
+                }
             }
         }
     }
@@ -1526,21 +1534,30 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
         }
     }
 
-    // Detect if two distinct parameters of the same function land in the same component.
-    for fn_idx in 0..n {
-        let start = fn_node_base.get(fn_idx).copied().unwrap_or(0);
-        let end = fn_node_base.get(fn_idx + 1).copied().unwrap_or(start);
-        for a in start..end {
-            let ra = comp_roots.get(a).copied().unwrap_or(a);
-            for b in (a + 1)..end {
-                let rb = comp_roots.get(b).copied().unwrap_or(b);
-                if ra != rb {
-                    continue;
-                }
-                if let Some(rf) = flags.get_mut(ra) {
+    // Nodes are grouped by function, so a repeated stamp means two parameters of the
+    // same function share a component. Union-find is finished, freeing its parent column.
+    let seen_fn_for_root = parents;
+    seen_fn_for_root.fill(0);
+    for (&root, node) in comp_roots.iter().zip(nodes.iter()) {
+        if let Some(seen) = seen_fn_for_root.get_mut(root) {
+            let stamp = node.fn_idx + 1;
+            if *seen == stamp {
+                if let Some(rf) = flags.get_mut(root) {
                     rf.set(PinFlags::COMP_CONFLICT);
                 }
             }
+            *seen = stamp;
+        }
+    }
+
+    // Reuse both columns for intrusive lists. Prepending in reverse preserves node order.
+    let comp_head = seen_fn_for_root;
+    comp_head.fill(node_count);
+    let comp_next = comp_roots;
+    for (id, link) in comp_next.iter_mut().enumerate().rev() {
+        if let Some(head) = comp_head.get_mut(*link) {
+            *link = *head;
+            *head = id;
         }
     }
 
@@ -1554,7 +1571,7 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
     let mut total_pinned = 0usize;
     for want_cycle in [true, false] {
         for root in 0..node_count {
-            if comp_roots.get(root).copied() != Some(root) {
+            if comp_head.get(root).copied() != Some(root) {
                 continue;
             }
             let rf = flags.get(root).copied().unwrap_or(PinFlags(0));
@@ -1565,12 +1582,15 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
                 continue;
             }
 
+            // Union always keeps the smallest node as root, hence it heads the list.
+            let members = core::iter::successors(Some(root), |&id| {
+                comp_next.get(id).copied().filter(|&next| next < node_count)
+            })
+            .filter_map(|id| nodes.get(id));
+
             // Union of pinned-slot masks already consumed by any function in this component.
             let mut blocked_mask = 0u8;
-            for (&component, node) in comp_roots.iter().zip(nodes.iter()) {
-                if component != root {
-                    continue;
-                }
+            for node in members.clone() {
                 if let Some(&used) = fn_used_mask.get(node.fn_idx) {
                     blocked_mask |= used;
                 }
@@ -1589,15 +1609,13 @@ fn compute_scc_pinned_params<A: Allocator + Copy>(
                 continue;
             };
 
-            for (&component, node) in comp_roots.iter().zip(nodes.iter()) {
-                if component == root {
-                    if let Some(used) = fn_used_mask.get_mut(node.fn_idx) {
-                        *used |= bit;
-                    }
-                    if let Some(out) = pinned_per_fn.get_mut(node.fn_idx) {
-                        out.push(PinnedReg { param_index: node.param_index, reg });
-                        total_pinned += 1;
-                    }
+            for node in members {
+                if let Some(used) = fn_used_mask.get_mut(node.fn_idx) {
+                    *used |= bit;
+                }
+                if let Some(out) = pinned_per_fn.get_mut(node.fn_idx) {
+                    out.push(PinnedReg { param_index: node.param_index, reg });
+                    total_pinned += 1;
                 }
             }
         }
@@ -2100,41 +2118,139 @@ mod tests {
         assert_eq!(out.stats.avoided_clobber_regs, 6);
     }
 
+    fn pin_input<'a>(f: &'a Func<Alloc<'static>>, direct_callees: &'a [usize]) -> AbiFnInput<'a> {
+        AbiFnInput {
+            view: f.view(),
+            is_exported: false,
+            address_taken: false,
+            is_cold: false,
+            direct_callees,
+            caller_live_pressure_gprs: RegSet::EMPTY,
+            caller_live_pressure_fps: RegSet::EMPTY,
+        }
+    }
+
+    // Each call selects its two arguments from [entry parameter 0, entry parameter 1, null].
+    fn pointer_calls(calls: &[(u32, [usize; 2])]) -> Func<Alloc<'static>> {
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, test_alloc());
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let args = [b.param(Ty::PTR), b.param(Ty::PTR), b.null()];
+        for &(place, [left, right]) in calls {
+            let target = b.reference(RefKind::Func, place);
+            let _call = b.call(Flags::NONE, target, sig, &[args[left], args[right]]);
+        }
+        b.ret(&[]);
+        b.finish_checked().unwrap()
+    }
+
+    #[test]
+    fn cyclic_component_gets_x28_before_lower_numbered_chain() {
+        // The two targets have identical signatures but forward different arguments.
+        let caller = pointer_calls(&[(1, [2, 1]), (2, [0, 2])]);
+        let cycle_entry = pointer_calls(&[(3, [2, 1])]);
+        let cycle_back = pointer_calls(&[(1, [2, 1])]);
+        let leaf = pointer_calls(&[]);
+        let inputs = [
+            pin_input(&caller, &[2, 1]),
+            pin_input(&cycle_entry, &[3]),
+            pin_input(&leaf, &[]),
+            pin_input(&cycle_back, &[1]),
+        ];
+        let out = plan_module_abi(&inputs, ZeroAbiOpts::arm64_export(), test_alloc());
+        let chain_pin = PinnedReg { param_index: 0, reg: 27 };
+        let cycle_pin = PinnedReg { param_index: 1, reg: 28 };
+        assert_eq!(out.stats.pinned_scc_params, 5);
+        assert_eq!(&out.plans[0].pinned_globals[..], &[chain_pin, cycle_pin]);
+        assert_eq!(&out.plans[1].pinned_globals[..], &[cycle_pin]);
+        assert_eq!(&out.plans[2].pinned_globals[..], &[chain_pin]);
+        assert_eq!(&out.plans[3].pinned_globals[..], &[cycle_pin]);
+    }
+
+    #[test]
+    fn passing_one_pointer_twice_conflicts_in_the_callee() {
+        let caller = pointer_calls(&[(1, [0, 0])]);
+        let leaf = pointer_calls(&[]);
+        let inputs = [pin_input(&caller, &[1]), pin_input(&leaf, &[])];
+        let out = plan_module_abi(&inputs, ZeroAbiOpts::arm64_export(), test_alloc());
+        assert_eq!(out.stats.pinned_scc_params, 0);
+        assert!(out.plans.iter().all(|plan| plan.pinned_globals.is_empty()));
+    }
+
+    #[test]
+    fn repeated_calls_require_agreement_per_argument_even_with_signature_fallback() {
+        let leaf = pointer_calls(&[]);
+        // An unmapped second place switches the entire caller to signature matching.
+        for second_place in [1u32, 99] {
+            let caller = pointer_calls(&[(1, [0, 1]), (second_place, [1, 1])]);
+            let inputs = [pin_input(&caller, &[1]), pin_input(&leaf, &[])];
+            let out = plan_module_abi(&inputs, ZeroAbiOpts::arm64_export(), test_alloc());
+            assert_eq!(out.stats.pinned_scc_params, 2);
+            for plan in out.plans.iter() {
+                assert_eq!(&plan.pinned_globals[..], &[PinnedReg { param_index: 1, reg: 28 }]);
+            }
+        }
+    }
+
+    #[test]
+    fn signature_fallback_shares_only_matching_calls_across_targets() {
+        let caller = pointer_calls(&[(99, [0, 1]), (100, [0, 1])]);
+        let leaf = pointer_calls(&[]);
+        let other = build_chain_leaf_fn();
+        let inputs = [
+            pin_input(&caller, &[1, 2, 3]),
+            pin_input(&leaf, &[]),
+            pin_input(&leaf, &[]),
+            pin_input(&other, &[]),
+        ];
+        let out = plan_module_abi(&inputs, ZeroAbiOpts::arm64_export(), test_alloc());
+        assert_eq!(out.stats.pinned_scc_params, 6);
+        for plan in &out.plans[..3] {
+            assert_eq!(
+                &plan.pinned_globals[..],
+                &[PinnedReg { param_index: 0, reg: 28 }, PinnedReg { param_index: 1, reg: 27 }]
+            );
+        }
+        assert!(out.plans[3].pinned_globals.is_empty());
+    }
+
+    #[test]
+    fn independent_pointer_chains_reuse_registers_in_root_order() {
+        const N: usize = 256;
+        let alloc = test_alloc();
+        let leaf = pointer_calls(&[]);
+        let mut callers = Vec::with_capacity_in(N / 2, alloc);
+        for target in (1..N).step_by(2) {
+            callers.push((pointer_calls(&[(u32::try_from(target).unwrap(), [1, 0])]), [target]));
+        }
+        let mut inputs = Vec::with_capacity_in(N, alloc);
+        for (caller, targets) in callers.iter() {
+            inputs.push(pin_input(caller, targets));
+            inputs.push(pin_input(&leaf, &[]));
+        }
+        let out = plan_module_abi(&inputs, ZeroAbiOpts::arm64_export(), alloc);
+        assert_eq!(out.stats.pinned_scc_params, 2 * N);
+        for (idx, plan) in out.plans.iter().enumerate() {
+            let (first, second): (u8, u8) = if idx % 2 == 0 { (28, 27) } else { (27, 28) };
+            assert_eq!(
+                &plan.pinned_globals[..],
+                &[
+                    PinnedReg { param_index: 0, reg: first },
+                    PinnedReg { param_index: 1, reg: second },
+                ]
+            );
+        }
+    }
+
     #[test]
     fn scc_passthrough_pointer_pinning_assigns_x28_across_three_fn_chain() {
         let f0 = build_chain_caller_fn(1);
         let f1 = build_chain_caller_fn(2);
         let f2 = build_chain_leaf_fn();
 
-        let inputs = [
-            AbiFnInput {
-                view: f0.view(),
-                is_exported: false,
-                address_taken: false,
-                is_cold: false,
-                direct_callees: &[1],
-                caller_live_pressure_gprs: RegSet::EMPTY,
-                caller_live_pressure_fps: RegSet::EMPTY,
-            },
-            AbiFnInput {
-                view: f1.view(),
-                is_exported: false,
-                address_taken: false,
-                is_cold: false,
-                direct_callees: &[2],
-                caller_live_pressure_gprs: RegSet::EMPTY,
-                caller_live_pressure_fps: RegSet::EMPTY,
-            },
-            AbiFnInput {
-                view: f2.view(),
-                is_exported: false,
-                address_taken: false,
-                is_cold: false,
-                direct_callees: &[],
-                caller_live_pressure_gprs: RegSet::EMPTY,
-                caller_live_pressure_fps: RegSet::EMPTY,
-            },
-        ];
+        let inputs = [pin_input(&f0, &[1]), pin_input(&f1, &[2]), pin_input(&f2, &[])];
 
         let out = plan_module_abi(&inputs, ZeroAbiOpts::arm64_export(), test_alloc());
         assert_eq!(out.stats.pinned_scc_params, 3);

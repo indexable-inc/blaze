@@ -536,10 +536,10 @@ pub fn emit_tpde_stream_a64<'a>(
             continue;
         }
         let last = range.end - 1;
-        if view.op(range.start) == Op::Unreachable
-            && let Some(value) = trap_discriminant(to_idx(b_u32))
-        {
-            plan.use_count[value.index()] += 1;
+        if view.op(range.start) == Op::Unreachable {
+            if let Some(value) = trap_discriminant(to_idx(b_u32)) {
+                plan.use_count[value.index()] += 1;
+            }
         }
         if view.op(last) == Op::Br {
             let cond_val = view.operands(last).value();
@@ -853,9 +853,7 @@ pub fn emit_tpde_stream_a64<'a>(
                     let sub = matches!(op, Op::UsubOverflow | Op::SsubOverflow);
                     let arith = scalar_add_sub_op(MReg::V(dst), (ar, br), None, wide, sub, true);
                     let vf = emit_scalar_flag_def(&mut sink, &mut dummy_vflag, arith)?;
-                    if let Some((uses, flag)) = overflow_flags.get_mut(inst)
-                        && *uses != 0
-                    {
+                    if let Some((uses, flag)) = overflow_flags.get_mut(inst).filter(|pair| pair.0 != 0) {
                         let cond = if op == Op::UaddOverflow {
                             MCond::Hs
                         } else if op == Op::UsubOverflow {
@@ -1286,12 +1284,12 @@ pub fn emit_tpde_stream_a64<'a>(
                 Op::Unreachable | Op::Trap => {
                     let code = if op == Op::Unreachable {
                         let mut held = Held::Unknown;
-                        if inst == view.block(Block(b_u32)).start
-                            && let Some(value) = trap_discriminant(bi)
-                        {
-                            let src = get_val(&mut sink, value, true)?;
-                            emit_plain(&mut sink, MOp::Mov { dst: MReg::gpr(9), src, wide: true })?;
-                            held = Held::Reg(9);
+                        if inst == view.block(Block(b_u32)).start {
+                            if let Some(value) = trap_discriminant(bi) {
+                                let src = get_val(&mut sink, value, true)?;
+                                emit_plain(&mut sink, MOp::Mov { dst: MReg::gpr(9), src, wide: true })?;
+                                held = Held::Reg(9);
+                            }
                         }
                         let out = sink.emitted_mut();
                         let offset = u32_of(out.code.len())
@@ -1801,7 +1799,7 @@ const fn mverify_inst(err: MVerifyError) -> Option<MInst> {
 pub(super) fn mverify_refusal(stage: VerifyStage, err: MVerifyError, origin: Option<&LirOrigin<'_>>) -> TierError {
     let inst = match (origin, mverify_inst(err)) {
         (Some(origin), Some(m)) => origin.lir_inst_of(m),
-        _ => None,
+        (None, _) | (Some(_), None) => None,
     };
     TierError::Refused { tier: TIER, inst, what: mverify_what(stage, err) }
 }
@@ -1869,7 +1867,12 @@ pub(super) fn map_encode_err(err: MEncodeError) -> TierError {
             inst: Some(word),
             what,
         },
-        _ => TierError::Refused {
+        MEncodeError::StillInSsa
+        | MEncodeError::VerifyFailed(_)
+        | MEncodeError::UnloweredVReg { .. }
+        | MEncodeError::UnloweredParallelCopy { .. }
+        | MEncodeError::IllegalPReg { .. }
+        | MEncodeError::InvalidOperand { .. } => TierError::Refused {
             tier: TIER,
             inst: None,
             what: "misel binary encoding failed",
@@ -2000,7 +2003,7 @@ pub(super) enum SplatKind {
     Int { elem_size: u8 },
     /// Scalar float lane (`F32`/`F64`) -> `VecAluOp::DupElem0`.
     Float { elem_size: u8 },
-    /// Single 128-bit lane (`<1 x i128>`) -> direct `Vec128` alias/copy.
+    /// Single 128-bit lane (`<1 x i128>`) aliases a Q register or packs a scalar pair.
     Identity128,
 }
 
@@ -2263,7 +2266,8 @@ fn plan_variadic_args(
     for p in sig_params {
         let plan = plan_argument(&mut named, view, p, Some(inst))?;
         if !matches!(plan, ArgumentPlan::Sret) {
-            let _ = regs.next(Ty(p.ty));
+            let ty = Ty(p.ty);
+            let _ = regs.next(if is_vec128(ty) { Ty::F128 } else { ty });
         }
     }
     let named_end = named.stack.raw_end();
@@ -2316,7 +2320,7 @@ fn check_sig_c_abi(
     let mut walk = AbiWalk::new(os, internal_fast);
     for p in params {
         let plan = plan_argument(&mut walk, view, p, inst)?;
-        if Ty(p.ty).is_vector() {
+        if Ty(p.ty).is_vector() && !is_vec128(Ty(p.ty)) {
             return Err(refuse(inst, "unsupported parameter type"));
         }
         if site == SigSite::TailCall {
@@ -2342,7 +2346,7 @@ fn check_sig_c_abi(
                 return Err(refuse(inst, "more than 8 GPR return values"));
             }
             gpr_rets += 1;
-        } else if is_scalar_fp(ty) {
+        } else if is_scalar_fp(ty) || is_vec128(ty) {
             if fp_rets >= 8 {
                 return Err(refuse(inst, "more than 8 FP return values"));
             }
@@ -2678,7 +2682,7 @@ pub(crate) fn check_misel_subset(
                 } else {
                     false
                 };
-                if !field_ok || !is_supported_scalar(res_ty) {
+                if !field_ok || !(is_supported_scalar(res_ty) || (is_call && is_vec128(res_ty))) {
                     return Err(refuse(Some(inst), "project of unsupported source or field"));
                 }
             }
@@ -3432,11 +3436,12 @@ fn canonical_icmp(
     constants: &[Option<u64>],
 ) -> (IntCond, Value, Value, Option<u64>) {
     let rhs = at(constants, b.index(), None);
-    if rhs.is_none() && let Some(lhs) = at(constants, a.index(), None) {
-        (cond.swap(), b, a, Some(lhs))
-    } else {
-        (cond, a, b, rhs)
+    if rhs.is_none() {
+        if let Some(lhs) = at(constants, a.index(), None) {
+            return (cond.swap(), b, a, Some(lhs));
+        }
     }
+    (cond, a, b, rhs)
 }
 
 /// For commutative operations, accept exactly one constant on either side.
@@ -5212,7 +5217,8 @@ pub(super) fn emit_i128_unpack_raw(mfunc: &mut MFunc<'_>, (lo, hi): (VReg, VReg)
     }
 }
 
-/// Packs a scalar pair into a Q register for memory and bitcast consumers.
+/// Packs a scalar pair into a Q register. InsGpr is tied by is_rmw, so it
+/// reads the low lane from the same destination written by DupGen.
 pub(super) fn emit_i128_pack_raw(mfunc: &mut MFunc<'_>, dst: VReg, (lo, hi): (MReg, MReg)) {
     mfunc.push_inst(
         MOp::VecAlu { op: VecAluOp::DupGen, dst: MReg::V(dst), rn: lo, rm: None, elem_size: 3 },
@@ -7328,10 +7334,10 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
 
     /// Allocates (or reuses a forward-preallocated) destination `VReg` for LIR instruction `inst`.
     fn alloc_res_vreg(&mut self, inst: usize, ty: Ty) -> VReg {
-        if let Some(&existing) = self.inst_lower.val_vregs().get(inst)
-            && existing != NONE_U32
-        {
-            return VReg(existing);
+        if let Some(&existing) = self.inst_lower.val_vregs().get(inst) {
+            if existing != NONE_U32 {
+                return VReg(existing);
+            }
         }
         self.alloc_new_result(inst, ty)
     }
@@ -7351,19 +7357,19 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
     fn bind_alias_vreg(&mut self, inst: usize, src: MReg, ty: Ty) {
         let dst_cls = vreg_class_for_ty(ty).unwrap_or(VRegClass::Gpr64);
         let existing = self.inst_lower.val_vregs().get(inst).copied().unwrap_or(NONE_U32);
-        if existing == NONE_U32
-            && let MReg::V(sv) = src
-            && self
+        if let (NONE_U32, MReg::V(sv)) = (existing, src) {
+            if self
                 .mfunc
                 .vreg_class
                 .get(to_idx(sv.0))
                 .copied()
                 .is_some_and(|sc| vreg_classes_alias_compat(sc, dst_cls))
-        {
-            if let Some(slot) = self.inst_lower.val_vregs_mut().get_mut(inst) {
-                *slot = sv.0;
+            {
+                if let Some(slot) = self.inst_lower.val_vregs_mut().get_mut(inst) {
+                    *slot = sv.0;
+                }
+                return;
             }
-            return;
         }
         let dst = MReg::V(self.alloc_res_vreg(inst, ty));
         if dst == src {
@@ -7386,11 +7392,10 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
     /// `Op::Project` and `lower_overflow` always share the exact same SSA `VReg`s regardless of
     /// Ext-TSP `layout.order`.
     fn get_or_alloc_ovf_pair(&mut self, ovf_inst: usize) -> (u32, u32) {
-        if let Some(&(v0, v1)) = self.inst_lower.result_pairs().get(ovf_inst)
-            && v0 != NONE_U32
-            && v1 != NONE_U32
-        {
-            return (v0, v1);
+        if let Some(&(v0, v1)) = self.inst_lower.result_pairs().get(ovf_inst) {
+            if v0 != NONE_U32 && v1 != NONE_U32 {
+                return (v0, v1);
+            }
         }
         if ovf_inst >= self.view.len() {
             return (NONE_U32, NONE_U32);
@@ -7696,9 +7701,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
     /// Ensures live flags for LIR condition `cond_val` (reusing `self.live_cmp` across
     /// non-flag-clobbering ops and compatible sibling `Icmp`s, or emitting a fresh `Cmp`/`FpCmp`).
     fn ensure_cond_flags(&mut self, cond_val: Value) -> (u32, MCond) {
-        if let Some(live) = self.live_cmp
-            && live.lir_cmp == cond_val.0
-        {
+        if let Some(live) = self.live_cmp.filter(|live| live.lir_cmp == cond_val.0) {
             return (live.vflag, live.cond);
         }
 
@@ -7712,9 +7715,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         let apply_inv = |mc: MCond| if inverted { mc.invert() } else { mc };
 
         let ci = eff_val.index();
-        if let Some(live) = self.live_cmp
-            && live.lir_cmp == eff_val.0
-        {
+        if let Some(live) = self.live_cmp.filter(|live| live.lir_cmp == eff_val.0) {
             return (live.vflag, apply_inv(live.cond));
         }
 
@@ -7813,13 +7814,13 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
     /// emitting 64-bit `Mov`s into `alloc_i128_pair(inst)` otherwise.
     fn bind_i128_pair(&mut self, inst: usize, lo: MReg, hi: MReg) {
         let existing = at(self.inst_lower.result_pairs(), inst, (NONE_U32, NONE_U32));
-        if existing.0 == NONE_U32
-            && let (MReg::V(lv), MReg::V(hv)) = (lo, hi)
-            && self.mfunc.vreg_class.get(to_idx(lv.0)).copied() == Some(VRegClass::Gpr64)
-            && self.mfunc.vreg_class.get(to_idx(hv.0)).copied() == Some(VRegClass::Gpr64)
-        {
-            set(self.inst_lower.result_pairs_mut(), inst, (lv.0, hv.0));
-            return;
+        if let (NONE_U32, MReg::V(lv), MReg::V(hv)) = (existing.0, lo, hi) {
+            if self.mfunc.vreg_class.get(to_idx(lv.0)).copied() == Some(VRegClass::Gpr64)
+                && self.mfunc.vreg_class.get(to_idx(hv.0)).copied() == Some(VRegClass::Gpr64)
+            {
+                set(self.inst_lower.result_pairs_mut(), inst, (lv.0, hv.0));
+                return;
+            }
         }
         let (dst_lo, dst_hi) = self.alloc_i128_pair(inst);
         if MReg::V(dst_lo) != lo {
@@ -7833,6 +7834,12 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
     #[inline]
     fn i128_has_q128(&self, val: Value) -> bool {
         flag_at(self.inst_sel.flags(), val.index(), SelInstFlags::I128_IS_Q128, false)
+    }
+
+    fn pack_i128_vector(&mut self, inst: usize, res_ty: Ty, a: Value) {
+        let pair = self.get_i128_pair(a, true);
+        let dst = self.alloc_res_vreg(inst, res_ty);
+        emit_i128_pack_raw(&mut self.mfunc, dst, pair);
     }
 
     /// Returns `(lo, hi)` 64-bit GPR operands for a `Ty::I128` LIR value, lazily materializing
@@ -8126,9 +8133,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
 
         // SFI mode: always emit 64-bit `CSEL` (in Lean's verified subset), plus `CSDB` barrier on
         // Spectre v1 SLH clamps (`Flags::UNPREDICTABLE` from `tenant_cert::harden_spectre`).
-        if let Some(sfi) = self.opts.sfi
-            && is_scalar_int_or_ptr(res_ty)
-        {
+        if let Some(sfi) = self.opts.sfi.filter(|_| is_scalar_int_or_ptr(res_ty)) {
             let tr = self.get_val(t_val, true);
             let fr = self.get_val(f_val, true);
             let (vf, mc) = self.ensure_cond_flags(cond_val);
@@ -8157,10 +8162,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
         }
 
         // Identical constant arms: `Select(c, k, k)` -> `MovImm k`!
-        if let (Some(tc), Some(fc)) = (t_const, f_const)
-            && tc == fc
-            && is_scalar_int_or_ptr(res_ty)
-        {
+        if let Some(tc) = t_const.filter(|&tc| Some(tc) == f_const && is_scalar_int_or_ptr(res_ty)) {
             let dst = self.alloc_res_vreg(inst, res_ty);
             self.push_op(
                 MOp::MovImm { dst: MReg::V(dst), imm: tc, wide: int_bits(res_ty) == 64 },
@@ -9160,12 +9162,11 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                 match plan.action {
                     ConversionAction::Bitcast(transfer) => {
                         if src_ty == Ty::I128 && !self.i128_has_q128(a) {
-                            let pair = self.get_i128_pair(a, true);
                             if res_ty == Ty::I128 {
+                                let pair = self.get_i128_pair(a, true);
                                 self.bind_i128_pair(inst, pair.0, pair.1);
                             } else {
-                                let dst = self.alloc_res_vreg(inst, res_ty);
-                                emit_i128_pack_raw(&mut self.mfunc, dst, pair);
+                                self.pack_i128_vector(inst, res_ty, a);
                             }
                         } else {
                             let ar = self.get_val(a, false);
@@ -9229,10 +9230,11 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                     ),
                     SplatKind::Identity128 => {
                         if self.view.ty(a) == Ty::I128 && !self.i128_has_q128(a) {
-                            return Err(refuse(Some(inst), "splat from scalar-pair i128"));
+                            self.pack_i128_vector(inst, res_ty, a);
+                        } else {
+                            let sr = self.get_val(a, false);
+                            self.bind_alias_vreg(inst, sr, res_ty);
                         }
-                        let sr = self.get_val(a, false);
-                        self.bind_alias_vreg(inst, sr, res_ty);
                         return Ok(());
                     }
                 };
@@ -9602,7 +9604,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                         scratch_pairs.push((MReg::gpr(gpr_r), lo));
                         scratch_pairs.push((MReg::gpr(gpr_r + 1), hi));
                         gpr_r += 2;
-                    } else if is_scalar_fp(ty) {
+                    } else if is_scalar_fp(ty) || ty.is_vector() {
                         let sr = self.get_val(rv, false);
                         scratch_pairs.push((MReg::vec(fp_r), sr));
                         fp_r += 1;
@@ -11086,7 +11088,7 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
                     return Err(refuse(Some(inst), "multi-return call vreg allocation failed"));
                 };
                 let dst_v = VReg(dst_id);
-                if is_scalar_fp(ty) {
+                if is_scalar_fp(ty) || is_vec128(ty) {
                     scratch_pairs.push((MReg::V(dst_v), MReg::vec(fp_r)));
                     fp_r += 1;
                 } else {
@@ -11123,6 +11125,8 @@ impl<'a, 'v, 's, 'id> Selector<'a, 'v, 's, 'id> {
             scratch_pairs.push((MReg::V(dst_lo), MReg::gpr(0)));
             scratch_pairs.push((MReg::V(dst_hi), MReg::gpr(1)));
             self.mfunc.push_parallel_copy(scratch_pairs, MInstFlags::NONE);
+        } else if is_vec128(res_ty) {
+            self.bind_alias_vreg(inst, MReg::vec(0), res_ty);
         } else if res_ty != Ty::NONE {
             let dst = self.alloc_res_vreg(inst, res_ty);
             if is_scalar_fp(res_ty) {
@@ -12293,7 +12297,35 @@ fn select_mfunc_ssa<'a>(
         let mut work = Vec::with_capacity_in(n_blocks.min(256), alloc);
         set(&mut reachable_blk, 0, true);
         work.push(Block(0));
-        mark_selection_blocks(view, &mut reachable_blk, &mut work, SelectionWalk::Entry(inst_sel.const_u64s()));
+        let (_, constants, _, flags, _) = inst_sel.columns_mut();
+        // Verified SSA definitions dominate their uses. Every discovery path
+        // passes through the defining block first, and instructions within a
+        // block are in definition order. Block parameters start fresh pairs
+        // even on back edges, so one entry walk suffices in any layout.
+        mark_selection_blocks(view, &mut reachable_blk, &mut work, SelectionWalk::Entry(constants), |blk| {
+            for inst in view.block(blk) {
+                if ty_at(view, inst) != Ty::I128 {
+                    continue;
+                }
+                let op = view.op(inst);
+                let mut o = view.operands(inst);
+                let is_q = if matches!(op, Op::Freeze | Op::Bitcast) {
+                    let src = o.value();
+                    view.ty(src).is_vector() || flag_at(flags, src.index(), SelInstFlags::I128_IS_Q128, false)
+                } else if op == Op::Select {
+                    let _cond = o.value();
+                    let t = o.value();
+                    let f = o.value();
+                    flag_at(flags, t.index(), SelInstFlags::I128_IS_Q128, false)
+                        && flag_at(flags, f.index(), SelInstFlags::I128_IS_Q128, false)
+                } else {
+                    op == Op::Load
+                };
+                if is_q {
+                    set_flag(flags, inst, SelInstFlags::I128_IS_Q128);
+                }
+            }
+        });
     }
 
     let mut reachable_order: Vec<usize, Alloc<'a>> = Vec::with_capacity_in(layout.order.len(), alloc);
@@ -12377,7 +12409,7 @@ fn select_mfunc_ssa<'a>(
             if ty == Ty::I128 {
                 ret_gpr_mask |= (1u32 << u32::from(gr)) | (1u32 << u32::from(gr + 1));
                 gr += 2;
-            } else if is_scalar_fp(ty) {
+            } else if is_scalar_fp(ty) || ty.is_vector() {
                 ret_fp_mask |= 1u32 << u32::from(fr);
                 fr += 1;
             } else {
@@ -12391,7 +12423,7 @@ fn select_mfunc_ssa<'a>(
         MFuncOpts {
             os: opts.machine.os,
             is_ssa: true,
-            ret_live_gprs: DEFAULT_RET_LIVE_GPRS | ret_gpr_mask,
+            ret_live_gprs: (DEFAULT_RET_LIVE_GPRS & !0xff) | ret_gpr_mask,
             alloc,
         },
         n_insts.saturating_mul(2).saturating_add(n_blocks.saturating_mul(2)).saturating_add(32),
@@ -12429,58 +12461,7 @@ fn select_mfunc_ssa<'a>(
                 cleanup_work.push(blk);
             }
         }
-        mark_selection_blocks(view, is_cleanup_block, &mut cleanup_work, SelectionWalk::Cleanup);
-    }
-
-    // Order-independent static classification of `Ty::I128` values that live in `Q128` (`Vec128`)
-    // rather than `(Gpr64, Gpr64)` scalar pairs, so non-RPO Ext-TSP lowering never disagrees across blocks.
-    {
-        let flags = inst_sel.flags_mut();
-        for inst in 0..n_insts {
-            if ty_at(view, inst) != Ty::I128 {
-                continue;
-            }
-            let op = view.op(inst);
-            if op == Op::Load {
-                set_flag(flags, inst, SelInstFlags::I128_IS_Q128);
-            } else if op == Op::Bitcast {
-                let src = view.operands(inst).value();
-                let plan = ConversionPlan::for_misel(op, view.ty(src), Ty::I128)
-                    .map_err(|_| refuse(Some(inst), "unsupported i128 bitcast"))?;
-                if plan.shape == ConversionShape::VectorBits {
-                    set_flag(flags, inst, SelInstFlags::I128_IS_Q128);
-                }
-            }
-        }
-        // Bounded fixed-point propagation through `Freeze`, `Bitcast`, and `Select`.
-        for _ in 0..8 {
-            let mut changed = false;
-            for inst in 0..n_insts {
-                if ty_at(view, inst) != Ty::I128 || flag_at(flags, inst, SelInstFlags::I128_IS_Q128, false) {
-                    continue;
-                }
-                let mut o = view.operands(inst);
-                let op = view.op(inst);
-                let is_q = if matches!(op, Op::Freeze | Op::Bitcast) {
-                    flag_at(flags, o.value().index(), SelInstFlags::I128_IS_Q128, false)
-                } else if op == Op::Select {
-                    let _c = o.value();
-                    let t = o.value();
-                    let f = o.value();
-                    flag_at(flags, t.index(), SelInstFlags::I128_IS_Q128, false)
-                        && flag_at(flags, f.index(), SelInstFlags::I128_IS_Q128, false)
-                } else {
-                    false
-                };
-                if is_q {
-                    set_flag(flags, inst, SelInstFlags::I128_IS_Q128);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
+        mark_selection_blocks(view, is_cleanup_block, &mut cleanup_work, SelectionWalk::Cleanup, |_| {});
     }
 
     // Implicit Tail-Call Optimization (`r = call f(args); return r` -> `b f` / `br x9`):
@@ -12508,9 +12489,7 @@ fn select_mfunc_ssa<'a>(
             if !matches!(view.op(inst), Op::Call | Op::CallIndirect) {
                 continue;
             }
-            if let Some(inst_u32) = u32_of(inst)
-                && opts.internal_fast_calls.binary_search(&inst_u32).is_ok()
-            {
+            if u32_of(inst).is_some_and(|i| opts.internal_fast_calls.binary_search(&i).is_ok()) {
                 continue;
             }
             if inst + 1 < n_insts
@@ -12760,9 +12739,7 @@ fn select_mfunc_ssa<'a>(
             // folds away or empties the landing pad target.
             let lp_range = sel.mfunc.block_inst_range(entry_mblk);
             for mi in lp_range {
-                if let Some(&op) = sel.mfunc.ops.get(mi)
-                    && !matches!(op, MOp::ParallelCopy { .. })
-                {
+                if sel.mfunc.ops.get(mi).is_some_and(|op| !matches!(op, MOp::ParallelCopy { .. })) {
                     if let Some(fl) = sel.mfunc.flags.get_mut(mi) {
                         *fl = fl.union(MInstFlags::PINNED);
                     }
@@ -12865,8 +12842,10 @@ fn mark_selection_blocks(
     marked: &mut [bool],
     work: &mut Vec<Block, Alloc<'_>>,
     walk: SelectionWalk<'_>,
+    mut visit_block: impl FnMut(Block),
 ) {
     while let Some(blk) = work.pop() {
+        visit_block(blk);
         let term = view.terminator(blk);
         let op = view.op(term);
         let mut o = view.operands(term);
@@ -15363,7 +15342,8 @@ mod tests {
                 fn name(&self, of: Outside) -> Option<Named<'_>> {
                     match of {
                         Outside::Func(0) => Some(Named::Symbol(Symbol::of_name("test_sret_callee"))),
-                        _ => None,
+                        Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_) | Outside::Tls(_)
+                        | Outside::TlsDesc | Outside::TlsGetter => None,
                     }
                 }
                 fn routines(&self) -> RoutinePlaces {
@@ -15714,7 +15694,8 @@ mod tests {
                 match of {
                     Outside::Static(0) => Some(Named::Symbol(Symbol::of_name("test_static_0"))),
                     Outside::Func(0) => Some(Named::Symbol(Symbol::of_name("test_func_0"))),
-                    _ => None,
+                    Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_) | Outside::Tls(_)
+                    | Outside::TlsDesc | Outside::TlsGetter => None,
                 }
             }
             fn routines(&self) -> RoutinePlaces {
@@ -16033,6 +16014,59 @@ mod tests {
     }
 
     #[test]
+    fn misel_i128_block_param_and_q128_mixed_select() {
+        let alloc = test_alloc();
+        let vec_ty = Ty::vector(Scalar::I64, 2).expect("<2 x i64>");
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(
+            Conv::C,
+            Variadic::No,
+            &[Param::of(Ty::I64), Param::of(Ty::PTR), Param::of(Ty::PTR)],
+            &[],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let next = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let flag = b.param(Ty::I64);
+        let src = b.param(Ty::PTR);
+        let dst = b.param(Ty::PTR);
+        let vector = b.load(vec_ty, Flags::NONE, src, 0, MemAttrs::aligned(0));
+        let bits = b.convert(Op::Bitcast, Flags::NONE, Ty::I128, vector);
+        b.jump((next, &[bits]));
+
+        b.begin(next);
+        let pair = b.param(Ty::I128);
+        let q = b.load(Ty::I128, Flags::NONE, src, 16, MemAttrs::aligned(0));
+        let zero = b.iconst(Ty::I64, 0);
+        let cond = b.icmp(IntCond::Ne, flag, zero);
+        let picked = b.select(Flags::NONE, cond, pair, q);
+        let result = b.convert(Op::Bitcast, Flags::NONE, vec_ty, picked);
+        b.store(Flags::NONE, result, dst, 0, MemAttrs::aligned(0));
+        b.ret(&[]);
+
+        let func = b.finish_checked().expect("build mixed i128 select");
+        let verified = verify(func.view()).expect("verify mixed i128 select");
+        let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
+            .expect("emit mixed i128 select and pack");
+        assert!(!emitted.code.is_empty());
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("map mixed select");
+            // SAFETY: The C signature matches the LIR. Both loads and the store fit the arrays.
+            let f: extern "C" fn(u64, *const u64, *mut u64) = unsafe { exec.as_fn() };
+            let input: [u64; 4] = [
+                0x0123_4567_89ab_cdef, 0xfedc_ba98_7654_3210, 0x8000_0000_0000_0001, 0x7654_3210_abcd_ef01,
+            ];
+            for (flag, expected) in [(1, [input[0], input[1]]), (0, [input[2], input[3]])] {
+                let mut output = [0u64; 2];
+                f(flag, input.as_ptr(), output.as_mut_ptr());
+                assert_eq!(output, expected, "mixed i128 select with flag {flag}");
+            }
+        }
+    }
+
+    #[test]
     fn misel_i128_q128_load_store_select_and_vec128_splat_on_apple_silicon() {
         let alloc = test_alloc();
         let v16x8 = Ty::vector(Scalar::I8, 16).expect("<16 x i8> valid");
@@ -16227,7 +16261,7 @@ mod tests {
             }
         }
 
-        // 4. `I128` arithmetic and `I128` in function signatures remain cleanly refused.
+        // 4. A Q-register load can feed scalar-pair arithmetic, and the ABI carries i128 in x0:x1.
         {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(32, alloc);
             let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[]);
@@ -16241,13 +16275,9 @@ mod tests {
             b.ret(&[]);
             let func = b.finish_checked().expect("i128 add LIR builds");
             let verified = verify(func.view()).expect("i128 add LIR verifies");
-            assert!(
-                matches!(
-                    emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc),
-                    Err(TierError::Refused { .. })
-                ),
-                "I128 arithmetic must remain refused"
-            );
+            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
+                .expect("emit i128 add after a Q-register load");
+            assert!(!emitted.code.is_empty());
         }
         {
             let mut b = Builder::<Alloc<'static>, Full>::new_in(32, alloc);
@@ -16259,13 +16289,183 @@ mod tests {
             b.ret(&[x]);
             let func = b.finish_checked().expect("i128 sig LIR builds");
             let verified = verify(func.view()).expect("i128 sig LIR verifies");
-            assert!(
-                matches!(
-                    emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc),
-                    Err(TierError::Refused { .. })
-                ),
-                "I128 in function signature must remain refused"
-            );
+            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
+                .expect("emit i128 argument and return");
+            assert!(!emitted.code.is_empty());
+        }
+    }
+
+    #[test]
+    fn misel_i128_pair_bitcast_and_splat_preserve_both_halves() {
+        const K: u128 = 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210;
+        let alloc = test_alloc();
+        let cases: [(Op, Ty); 3] = [
+            (Op::Bitcast, Ty::vector(Scalar::I64, 2).expect("<2 x i64>")),
+            (Op::Bitcast, Ty::vector(Scalar::I8, 16).expect("<16 x i8>")),
+            (Op::Splat, Ty::vector(Scalar::I128, 1).expect("<1 x i128>")),
+        ];
+        for (op, ty) in cases {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I128), Param::of(Ty::PTR)], &[]);
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I128);
+            let dst = b.param(Ty::PTR);
+            let k = b.iconst(Ty::I128, K);
+            let sum = b.binary(Op::Add, Flags::NONE, x, k);
+            for (src, offset) in [(x, 0i32), (sum, 16), (k, 32)] {
+                let vector = b.convert(op, Flags::NONE, ty, src);
+                b.store(Flags::NONE, vector, dst, offset, MemAttrs::aligned(4));
+            }
+            b.ret(&[]);
+            let func = b.finish_checked().expect("build i128 to vector");
+            let verified = verify(func.view()).expect("verify i128 to vector");
+            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
+                .unwrap_or_else(|e| panic!("emit i128 {op:?} to {ty:?}: {e:?}"));
+            assert!(!emitted.code.is_empty());
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            {
+                let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+                // SAFETY: The C signature takes x0:x1 and a pointer in x2 to three aligned stores.
+                let f: extern "C" fn(u128, *mut u128) = unsafe { exec.as_fn() };
+                let input: u128 = 0xaabb_ccdd_1122_3344_ffff_ffff_ffff_ffff;
+                let mut out = [0u128; 3];
+                f(input, out.as_mut_ptr());
+                assert_eq!(out, [input, input.wrapping_add(K), K], "{op:?} to {ty:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn misel_return_masks_preserve_x19_through_sp_and_only_live_results() {
+        let alloc = test_alloc();
+        let vector = Ty::vector(Scalar::I64, 2).expect("<2 x i64>");
+        let cases: [(Option<Ty>, u32, u32); 4] = [
+            (None, 0, 0),
+            (Some(Ty::I64), 1, 0),
+            (Some(Ty::I128), 3, 0),
+            (Some(vector), 0, 1),
+        ];
+        for (ty, gprs, fps) in cases {
+            let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+            let sig = match ty {
+                None => b.sig(Conv::C, Variadic::No, &[], &[]),
+                Some(t) => b.sig(Conv::C, Variadic::No, &[Param::of(t)], &[Param::of(t)]),
+            };
+            b.set_signature(sig);
+            let entry = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            if let Some(t) = ty {
+                let arg = b.param(t);
+                b.ret(&[arg]);
+            } else {
+                b.ret(&[]);
+            }
+            let func = b.finish_checked().expect("build return");
+            let verified = verify(func.view()).expect("verify return");
+            let view = verified.view();
+            let layout = super::compute_block_layout(&view, alloc);
+            let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
+                .expect("select return");
+            assert_eq!((sel.ret_gpr_mask, sel.ret_fp_mask), (gprs, fps), "{ty:?}");
+            assert_eq!(sel.mfunc.ret_live_gprs, 0xfff8_0000u32 | gprs, "{ty:?}");
+            let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
+                .expect("emit return");
+            assert!(!emitted.code.is_empty());
+        }
+    }
+
+    #[test]
+    fn misel_i128_freeze_chain_in_reverse_block_order() {
+        let alloc = test_alloc();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I128)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+        let mut blocks = [entry; 10];
+        for block in &mut blocks {
+            *block = b.create_block(BlockKind::Normal);
+        }
+        b.begin(entry);
+        let src = b.param(Ty::PTR);
+        let ty = Ty::vector(Scalar::I64, 2).expect("<2 x i64>");
+        let vector = b.load(ty, Flags::NONE, src, 0, MemAttrs::aligned(4));
+        let scalar = b.convert(Op::Bitcast, Flags::NONE, Ty::I128, vector);
+        b.jump((blocks[9], &[]));
+
+        // Execution visits blocks 9..=0. Wire the forward references once their
+        // definitions exist so each linear scan can propagate only one more freeze.
+        let mut freezes = [scalar; 10];
+        let mut next = exit;
+        for (i, block) in blocks.into_iter().enumerate() {
+            b.begin(block);
+            freezes[i] = b.unary(Op::Freeze, Flags::NONE, scalar);
+            b.jump((next, &[]));
+            next = block;
+        }
+        b.begin(exit);
+        let one = b.iconst(Ty::I128, 1);
+        let sum = b.binary(Op::Add, Flags::NONE, freezes[0], one);
+        b.ret(&[sum]);
+        let mut func = b.finish_checked().expect("build reverse freeze chain");
+        for pair in freezes.windows(2) {
+            func.data[pair[0].index()] = pair[1].0;
+        }
+        let verified = verify(func.view()).expect("verify reverse freeze chain");
+        let view = verified.view();
+        let mut layout = super::compute_block_layout(&view, alloc);
+        layout.order.sort_unstable();
+        let sel = super::select_mfunc_ssa(&view, &NoNames, &layout, default_opts(), false, alloc)
+            .expect("select freeze uses before their definitions");
+        super::mverify(&sel.mfunc).expect("verify reverse freeze chain machine operands");
+        let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
+            .expect("emit ten reverse-ordered freezes feeding a scalar add");
+        assert!(!emitted.code.is_empty());
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+            // SAFETY: The C signature reads one aligned u128 and returns x0:x1.
+            let f: extern "C" fn(*const u128) -> u128 = unsafe { exec.as_fn() };
+            let input: u128 = 0x1357_9bdf_2468_ace0_ffff_ffff_ffff_ffff;
+            assert_eq!(f(&input), input.wrapping_add(1));
+        }
+    }
+
+    #[test]
+    fn misel_vector_bitcast_to_i128_add_returns_both_halves() {
+        let alloc = test_alloc();
+        let mut b = Builder::<Alloc<'static>, Full>::new_in(64, alloc);
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR)], &[Param::of(Ty::I128)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let src = b.param(Ty::PTR);
+        let ty = Ty::vector(Scalar::I64, 2).expect("<2 x i64>");
+        let vector = b.load(ty, Flags::NONE, src, 0, MemAttrs::aligned(4));
+        let scalar = b.convert(Op::Bitcast, Flags::NONE, Ty::I128, vector);
+        let one = b.iconst(Ty::I128, 1);
+        let sum = b.binary(Op::Add, Flags::NONE, scalar, one);
+        b.ret(&[sum]);
+        let func = b.finish_checked().expect("build vector to i128 add");
+        let verified = verify(func.view()).expect("verify vector to i128 add");
+        let (emitted, _, _) = emit_mfunc_ssa_a64(verified, &NoNames, default_opts(), alloc)
+            .expect("emit vector bitcast to i128 followed by scalar add");
+        assert!(!emitted.code.is_empty());
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        {
+            let exec = blaze_launch_rt::exec::Executable::new(&emitted.code, 0).expect("exec map");
+            // SAFETY: The C signature reads one aligned u128 and returns the pair in x0:x1.
+            let f: extern "C" fn(*const u128) -> u128 = unsafe { exec.as_fn() };
+            let inputs: [u128; 3] = [
+                0xfedc_ba98_7654_3210_0123_4567_89ab_cdef,
+                0x0123_4567_89ab_cdef_ffff_ffff_ffff_ffff,
+                u128::MAX,
+            ];
+            for input in inputs {
+                assert_eq!(f(&input), input.wrapping_add(1));
+            }
         }
     }
 
@@ -16744,7 +16944,8 @@ mod tests {
             fn name(&self, of: Outside) -> Option<Named<'_>> {
                 match of {
                     Outside::Func(0) => Some(Named::Symbol(Symbol::of_name("internal_fast_12_callee"))),
-                    _ => None,
+                    Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_) | Outside::Tls(_)
+                    | Outside::TlsDesc | Outside::TlsGetter => None,
                 }
             }
             fn routines(&self) -> RoutinePlaces {
@@ -16756,7 +16957,8 @@ mod tests {
             fn name(&self, of: Outside) -> Option<Named<'_>> {
                 match of {
                     Outside::Func(0) => Some(Named::C("extern_c_fn")),
-                    _ => None,
+                    Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_) | Outside::Tls(_)
+                    | Outside::TlsDesc | Outside::TlsGetter => None,
                 }
             }
             fn routines(&self) -> RoutinePlaces {
@@ -17383,7 +17585,8 @@ mod tests {
             fn name(&self, of: Outside) -> Option<Named<'_>> {
                 match of {
                     Outside::Func(0) => Some(Named::Symbol(Symbol::of_name("multi_ret_4_callee"))),
-                    _ => None,
+                    Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_) | Outside::Tls(_)
+                    | Outside::TlsDesc | Outside::TlsGetter => None,
                 }
             }
             fn routines(&self) -> RoutinePlaces {
@@ -17635,7 +17838,8 @@ mod tests {
                     Outside::Func(0) => Some(Named::Symbol(Symbol::of_name("may_unwind_callee"))),
                     Outside::Func(1) => Some(Named::Symbol(Symbol::of_name("drop_cleanup_callee"))),
                     Outside::Func(2) => Some(Named::Symbol(Symbol::of_name("normal_post_callee"))),
-                    _ => None,
+                    Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_) | Outside::Tls(_)
+                    | Outside::TlsDesc | Outside::TlsGetter => None,
                 }
             }
             fn routines(&self) -> RoutinePlaces {
@@ -19068,7 +19272,8 @@ mod tests {
                 match of {
                     Outside::Func(0) => Some(Named::Symbol(SYM_CLOB)),
                     Outside::Func(1) => Some(Named::Symbol(SYM_CLEAN)),
-                    _ => None,
+                    Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_) | Outside::Tls(_)
+                    | Outside::TlsDesc | Outside::TlsGetter => None,
                 }
             }
 
@@ -19444,7 +19649,8 @@ mod tests {
             match of {
                 Outside::Func(0) => Some(Named::Symbol(Symbol::of_name("pass_input_pure"))),
                 Outside::Func(1) => Some(Named::Symbol(Symbol::of_name("pass_input_log"))),
-                _ => None,
+                Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_) | Outside::Tls(_)
+                | Outside::TlsDesc | Outside::TlsGetter => None,
             }
         }
 
@@ -19984,7 +20190,8 @@ mod tests {
             fn name(&self, outside: Outside) -> Option<Named<'_>> {
                 match outside {
                     Outside::Func(0) => Some(Named::C("host_emit_token")),
-                    _ => None,
+                    Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_) | Outside::Tls(_)
+                    | Outside::TlsDesc | Outside::TlsGetter => None,
                 }
             }
             fn routines(&self) -> RoutinePlaces {
@@ -20949,7 +21156,8 @@ mod tests {
             fn name(&self, of: Outside) -> Option<Named<'_>> {
                 match of {
                     Outside::Func(0) => Some(Named::C("test_osr_callee")),
-                    _ => None,
+                    Outside::Func(_) | Outside::Static(_) | Outside::Vtable(_) | Outside::Tls(_)
+                    | Outside::TlsDesc | Outside::TlsGetter => None,
                 }
             }
             fn routines(&self) -> RoutinePlaces {
