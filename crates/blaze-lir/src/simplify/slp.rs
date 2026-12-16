@@ -91,7 +91,9 @@ fn is_slp_alu_op(op: Op, elem_ty: Ty) -> bool {
     if elem_ty.is_float() {
         matches!(op, Op::Fadd | Op::Fsub | Op::Fmul)
     } else {
+        // NEON mul .4s and x86 vpmulld both compute the low 32 bits per lane.
         matches!(op, Op::Add | Op::Sub | Op::And | Op::Or | Op::Xor)
+            || (op == Op::Mul && elem_ty == Ty::I32)
     }
 }
 
@@ -509,10 +511,10 @@ pub fn vectorize_memchr_loops<A: Allocator + Copy>(
         each(&view, term, |item| {
             if let Item::Edge(edge) = item {
                 let tb = to_idx(edge.block);
-                if let Some(p) = preds.get_mut(tb)
-                    && p.as_slice().last() != Some(&b_u32)
-                {
-                    p.push(b_u32);
+                if let Some(p) = preds.get_mut(tb) {
+                    if p.as_slice().last() != Some(&b_u32) {
+                        p.push(b_u32);
+                    }
                 }
             }
         });
@@ -812,9 +814,7 @@ mod tests {
         func::Conv,
     };
 
-    #[test]
-    fn slp_packs_straight_line_4x_f32_vector_add_into_single_128b_simd() {
-        // Straight-line `[f32; 4]` add: `for k in 0..4 { dst[k] = a[k] + b[k]; }` (unrolled, no loop!).
+    fn pack_binary<const N: usize>(ty: Ty, op: Op, offsets: [i32; N]) -> SlpOutput<TestHeap> {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::PTR)], &[]);
         b.set_signature(sig);
@@ -823,20 +823,22 @@ mod tests {
         let dst = b.param(Ty::PTR);
         let pa = b.param(Ty::PTR);
         let pb = b.param(Ty::PTR);
-        let mut vals = [crate::Value(0); 4];
-        for k in 0..4usize {
-            let off = (k * 4) as i32;
-            let va = b.load(Ty::F32, Flags::NONE, pa, off, MemAttrs::aligned(4));
-            let vb = b.load(Ty::F32, Flags::NONE, pb, off, MemAttrs::aligned(4));
-            vals[k] = b.binary(Op::Fadd, Flags::NONE, va, vb);
-        }
-        for k in 0..4usize {
-            b.store(Flags::NONE, vals[k], dst, (k * 4) as i32, MemAttrs::aligned(4));
+        let vals = offsets.map(|off| {
+            let va = b.load(ty, Flags::NONE, pa, off, MemAttrs::aligned(4));
+            let vb = b.load(ty, Flags::NONE, pb, off, MemAttrs::aligned(4));
+            b.binary(op, Flags::NONE, va, vb)
+        });
+        for (off, val) in offsets.into_iter().zip(vals) {
+            b.store(Flags::NONE, val, dst, off, MemAttrs::aligned(4));
         }
         b.ret(&[]);
         let func = b.finish_checked().unwrap();
+        slp_vectorize(func.view(), TestHeap).unwrap()
+    }
 
-        let out = slp_vectorize(func.view(), TestHeap).unwrap();
+    #[test]
+    fn slp_packs_straight_line_4x_f32_vector_add_into_single_128b_simd() {
+        let out = pack_binary(Ty::F32, Op::Fadd, [0, 4, 8, 12]);
         assert_eq!(out.stats.trees_vectorized, 1);
         let vloads = (0..out.func.view().len())
             .filter(|&i| out.func.view().op(i) == Op::Load && Ty(out.func.view().tys[i]).is_vector())
@@ -846,6 +848,27 @@ mod tests {
             .filter(|&i| out.func.view().op(i) == Op::Fadd && Ty(out.func.view().tys[i]).is_vector())
             .count();
         assert_eq!(vadds, 1, "expected 1 packed 128-bit vector fadd!");
+    }
+
+    #[test]
+    fn slp_packs_i32x4_mul() {
+        let out = pack_binary(Ty::I32, Op::Mul, [0, 4, 8, 12]);
+        assert_eq!(out.stats.trees_vectorized, 1);
+        let view = out.func.view();
+        let packed = Ty::vector(Scalar::I32, 4).unwrap();
+        let mut muls = (0..view.len()).filter(|&i| view.op(i) == Op::Mul);
+        assert_eq!(Ty(view.tys[muls.next().unwrap()]), packed);
+        assert_eq!(muls.next(), None);
+        assert_eq!((0..view.len()).filter(|&i| view.op(i) == Op::Store).count(), 1);
+    }
+
+    #[test]
+    fn slp_keeps_i64x2_mul_scalar() {
+        let out = pack_binary(Ty::I64, Op::Mul, [0, 8]);
+        assert_eq!(out.stats.trees_vectorized, 0);
+        let view = out.func.view();
+        assert!((0..view.len()).all(|i| !Ty(view.tys[i]).is_vector()));
+        assert_eq!((0..view.len()).filter(|&i| view.op(i) == Op::Mul).count(), 2);
     }
 
     #[test]

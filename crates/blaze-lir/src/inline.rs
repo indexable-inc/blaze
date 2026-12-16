@@ -958,18 +958,30 @@ fn plan_trivial<'v, A: Allocator + Copy>(
     Ok((nodes, children))
 }
 
-/// Computes natural loop depth per block of `view` via iterative DFS back-edge detection.
-/// Fast path: returns all zeroes with zero graph allocation when all edges go forward (`to > from`).
-fn loop_depths<A: Allocator + Copy>(view: View<'_>, alloc: &A) -> Result<OwnVec<u8, A>, InlineError> {
+#[derive(Clone, Copy)]
+struct BlockLoop {
+    depth: u8,
+    /// First block of a chain of unconditional jumps into single-predecessor blocks.
+    run: u32,
+}
+
+/// Compute natural loop depth and co-execution runs on the original CFG. Planning
+/// precedes emission, so splitting a block for a splice cannot split its run.
+fn block_loops<A: Allocator + Copy>(
+    view: View<'_>,
+    inherited: u8,
+    alloc: &A,
+) -> Result<OwnVec<BlockLoop, A>, InlineError> {
     let blocks = view.blocks();
-    let mut depths = own_filled(blocks, 0u8, alloc);
+    let mut loops = own_filled(blocks, BlockLoop { depth: inherited, run: 0 }, alloc);
     if blocks <= 1 {
-        return Ok(depths);
+        return Ok(loops);
     }
     let mut edges: OwnVec<(u32, u32), A> = OwnVec::new_in(*alloc);
     let mut succ_starts = own_filled(blocks + 1, 0usize, alloc);
     let mut any_back = false;
     for b in 0..blocks {
+        loops[b].run = b as u32;
         succ_starts[b] = edges.len();
         let term = view.terminator(Block(b as u32));
         each_successor(view, term, &mut |to| {
@@ -980,8 +992,8 @@ fn loop_depths<A: Allocator + Copy>(view: View<'_>, alloc: &A) -> Result<OwnVec<
         })?;
     }
     succ_starts[blocks] = edges.len();
-    if !any_back {
-        return Ok(depths);
+    if !any_back && inherited == 0 {
+        return Ok(loops);
     }
 
     // Build reverse adjacency (predecessors) in CSR.
@@ -1022,6 +1034,11 @@ fn loop_depths<A: Allocator + Copy>(view: View<'_>, alloc: &A) -> Result<OwnVec<
             }
             match state[t] {
                 0 => {
+                    // A jump target post-dominates its source, and the source is the
+                    // only way into its target. Neither branches nor joins qualify.
+                    if pred_fill[t] == 1 && view.op(view.terminator(Block(top.0))) == Op::Jump {
+                        loops[t].run = loops[b].run;
+                    }
                     state[t] = 1;
                     dfs.push((to, succ_starts[t]));
                 }
@@ -1034,7 +1051,7 @@ fn loop_depths<A: Allocator + Copy>(view: View<'_>, alloc: &A) -> Result<OwnVec<
         }
     }
     if back_edges.is_empty() {
-        return Ok(depths);
+        return Ok(loops);
     }
 
     // Group back-edges by header `h` (sorted deterministically) and mark each natural loop once.
@@ -1047,12 +1064,12 @@ fn loop_depths<A: Allocator + Copy>(view: View<'_>, alloc: &A) -> Result<OwnVec<
         let header = back_edges[i].1;
         stamp += 1;
         seen_stamp[header as usize] = stamp;
-        depths[header as usize] = depths[header as usize].saturating_add(1);
+        loops[header as usize].depth = loops[header as usize].depth.saturating_add(1);
         while i < back_edges.len() && back_edges[i].1 == header {
             let tail = back_edges[i].0;
             if seen_stamp[tail as usize] != stamp {
                 seen_stamp[tail as usize] = stamp;
-                depths[tail as usize] = depths[tail as usize].saturating_add(1);
+                loops[tail as usize].depth = loops[tail as usize].depth.saturating_add(1);
                 work.push(tail);
             }
             i += 1;
@@ -1063,13 +1080,13 @@ fn loop_depths<A: Allocator + Copy>(view: View<'_>, alloc: &A) -> Result<OwnVec<
                 let ps = p as usize;
                 if seen_stamp[ps] != stamp {
                     seen_stamp[ps] = stamp;
-                    depths[ps] = depths[ps].saturating_add(1);
+                    loops[ps].depth = loops[ps].depth.saturating_add(1);
                     work.push(p);
                 }
             }
         }
     }
-    Ok(depths)
+    Ok(loops)
 }
 
 /// Allocator-aware deterministic binary max-heap (zero global-heap allocations).
@@ -1133,6 +1150,7 @@ struct SiteCandidate<'v> {
     root_site: usize,
     depth: u8,
     loop_depth: u8,
+    run: u32,
     site_weight: u64,
     is_invoke: bool,
     invoke_unwind_kind: Option<BlockKind>,
@@ -1202,7 +1220,7 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
         return Ok(());
     }
     let view = caller.view;
-    let depths = loop_depths(view, alloc)?;
+    let loops = block_loops(view, caller.loop_depth, alloc)?;
     let cleanup = cleanup_blocks(view, alloc)?;
     let mut unprojected = None;
     let blocks = view.blocks();
@@ -1213,8 +1231,7 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
         let block = Block(b_u32);
         let block_kind = view.block_kind(block);
         let in_cleanup = cleanup.get(b).copied().unwrap_or(false);
-        let block_loop_depth = depths.get(b).copied().unwrap_or(0);
-        let loop_depth = caller.loop_depth.saturating_add(block_loop_depth);
+        let BlockLoop { depth: loop_depth, run } = loops[b];
         for at in view.block(block) {
             let Some(cs) = call_site(view, at) else {
                 continue;
@@ -1360,6 +1377,7 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
                 root_site,
                 depth: caller.depth.saturating_add(1),
                 loop_depth,
+                run,
                 site_weight,
                 is_invoke,
                 invoke_unwind_kind,
@@ -1373,6 +1391,16 @@ fn enqueue_sites<'v, A: Allocator + Copy>(
         }
     }
     Ok(())
+}
+
+const HOT_COPY_LIMIT: usize = 4;
+
+/// At most four copies can start distinct runs. Later copies must share a
+/// loop run with one of those first four, so the history stays bounded.
+#[derive(Default)]
+struct ExpensiveCopies {
+    count: usize,
+    runs: [(u32, u32); HOT_COPY_LIMIT],
 }
 
 /// Priority-scored planning for [`inline_guided`], canonicalized into DFS preorder for [`emit`].
@@ -1408,6 +1436,7 @@ fn plan_guided<'v, A: Allocator + Copy>(
     enqueue_sites(&raw_nodes, 0, 0, bodies, weights, policy, base, summaries, &mut heap, alloc)?;
 
     let mut remaining = policy.max_growth as usize;
+    let mut repeats: Map<BodyId, ExpensiveCopies, FixedState, A> = new_map(alloc);
     let mut insts = view.len();
     let mut blocks = view.blocks();
     while let Some(cand) = heap.pop() {
@@ -1456,6 +1485,20 @@ fn plan_guided<'v, A: Allocator + Copy>(
         let added_blocks = body.blocks() + 1 + invoke + splits;
         if blocks + added_blocks > MAX_CALLER_BLOCKS {
             continue;
+        }
+        if !cand.always && body.len() > TINY_INSTS {
+            let taken = repeats.entry(cand.callee_id).or_default();
+            // Loop depth boosts the score, but only profile heat raises the cap.
+            let limit = if cand.site_weight >= policy.hot_weight_threshold { HOT_COPY_LIMIT } else { 2 };
+            // Parent distinguishes identical block numbers in different splices.
+            let run = (cand.parent, cand.run);
+            if taken.count >= limit && (cand.loop_depth == 0 || !taken.runs[..taken.count].contains(&run)) {
+                continue;
+            }
+            if taken.count < HOT_COPY_LIMIT {
+                taken.runs[taken.count] = run;
+                taken.count += 1;
+            }
         }
         let child = row(raw_nodes.len(), "inlined bodies")?;
         remaining -= charge;
@@ -3994,6 +4037,112 @@ mod tests {
         }
         b.ret(&[value]);
         b.finish_checked().expect("unary body builds")
+    }
+
+    #[test]
+    fn repeated_copies_respect_profile_heat_and_loop_runs() {
+        struct Weight(u64);
+        impl SiteWeights for Weight {
+            fn weight(&self, _caller: BodyId, _site_inst: u32) -> u64 {
+                self.0
+            }
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Shape {
+            Straight,
+            LoopBlock,
+            LoopChain,
+            LoopWithExits,
+        }
+
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let policy = InlinePolicy::default();
+        let hot = policy.hot_weight_threshold;
+        // Each helper has a parameter and return in addition to its adds.
+        for (shape, inline, adds, weight, expected_calls) in [
+            (Shape::Straight, Inline::None, TINY_INSTS - 1, hot - 1, 3),
+            (Shape::Straight, Inline::None, TINY_INSTS - 1, hot, 1),
+            (Shape::Straight, Inline::Always, TINY_INSTS - 1, 1, 0),
+            (Shape::Straight, Inline::None, TINY_INSTS - 2, 1, 0),
+            (Shape::LoopBlock, Inline::None, 30, 1, 0),
+            (Shape::LoopChain, Inline::None, 30, 1, 0),
+            (Shape::LoopWithExits, Inline::None, 30, 1, 3),
+        ] {
+            let mut b = Builder::<_, Full>::new_in(64, alloc);
+            let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
+            b.set_signature(sig);
+            let target = b.reference(RefKind::Func, 0);
+            let entry = b.create_block(BlockKind::Normal);
+            let head = b.create_block(BlockKind::Normal);
+            let exit = b.create_block(BlockKind::Normal);
+            b.begin(entry);
+            let x = b.param(Ty::I64);
+            let zero = b.iconst(Ty::I64, 0);
+            b.jump((head, &[x]));
+            b.begin(head);
+            let mut value = b.param(Ty::I64);
+            for i in 0..5 {
+                if i > 0 && shape != Shape::LoopBlock {
+                    let next = b.create_block(BlockKind::Normal);
+                    if shape == Shape::LoopWithExits {
+                        let more = b.icmp(IntCond::Ne, value, zero);
+                        b.br(Flags::NONE, more, (next, &[]), (exit, &[value]));
+                    } else {
+                        b.jump((next, &[]));
+                    }
+                    b.begin(next);
+                }
+                value = b.call(Flags::NONE, target, sig, &[value]);
+            }
+            if shape == Shape::Straight {
+                b.jump((exit, &[value]));
+            } else {
+                let again = b.icmp(IntCond::Ne, value, x);
+                b.br(Flags::NONE, again, (head, &[value]), (exit, &[value]));
+            }
+            b.begin(exit);
+            let result = b.param(Ty::I64);
+            b.ret(&[result]);
+            let mut bodies = OwnVec::new_in(alloc);
+            bodies.push((body_id(1), b.finish_checked().expect("repeated caller builds")));
+            bodies.push((body_id(2), unary_body(alloc, inline, adds, &[])));
+            let mut links = OwnVec::new_in(alloc);
+            links.push((body_id(1), target, body_id(2)));
+            let bank = LocalBank { bodies, links };
+            let guided = inline_guided(
+                bank.bodies[0].1.view(), body_id(1), &bank, &Weight(weight), policy, alloc,
+            ).expect("repeated calls inline");
+            let out = guided.func.view();
+            verify::verify_in(out, alloc).expect("repeated caller verifies");
+            assert_eq!(
+                (0..out.len()).filter(|&i| out.op(i) == Op::Call).count(),
+                expected_calls,
+                "{shape:?}, {adds} adds, weight {weight}",
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_copy_budget_is_per_callee() {
+        let heap = blaze_own::testing::heap();
+        let alloc = heap.alloc();
+        let mut bodies = OwnVec::new_in(alloc);
+        bodies.push((body_id(1), unary_body(alloc, Inline::None, 0, &[3, 3])));
+        bodies.push((body_id(2), unary_body(alloc, Inline::None, 30, &[])));
+        bodies.push((body_id(3), unary_body(alloc, Inline::None, 31, &[])));
+        let mut links = OwnVec::new_in(alloc);
+        links.push((body_id(1), RefId(0), body_id(2)));
+        links.push((body_id(1), RefId(1), body_id(3)));
+        let bank = LocalBank { bodies, links };
+        let guided = inline_guided(
+            bank.bodies[0].1.view(), body_id(1), &bank, &NoWeights, InlinePolicy::default(), alloc,
+        ).expect("both callees inline");
+        let out = guided.func.view();
+        verify::verify_in(out, alloc).expect("two-callee output verifies");
+        assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Call).count(), 2);
+        assert_eq!((0..out.len()).filter(|&i| out.op(i) == Op::Add).count(), 2 * (30 + 31));
     }
 
     #[test]

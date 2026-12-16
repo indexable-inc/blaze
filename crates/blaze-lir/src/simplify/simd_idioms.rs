@@ -125,6 +125,7 @@ pub struct SimdIdiomStats {
     pub tbl_loops: u32,
     pub dotprod_loops: u32,
     pub sort_swaps_canonicalized: u32,
+    /// CRC regions lowered, including unrolled bytes (the driver uses this as a change signal).
     pub crc32_loops: u32,
 }
 
@@ -258,8 +259,7 @@ fn ensure_intrinsic<A: Allocator>(
             continue;
         };
         if func.names.get(start..end) == Some(want)
-            && let Some(&sig) = func.sigs.get(to_idx(rec.sig))
-            && sig_matches(sig, &func.sig_params)
+            && func.sigs.get(to_idx(rec.sig)).is_some_and(|&sig| sig_matches(sig, &func.sig_params))
         {
             return IntrinsicId(to_u32(row));
         }
@@ -446,10 +446,7 @@ fn match_counted_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, header: u3
     if view.block_kind(Block(header)) != BlockKind::Normal {
         return None;
     }
-    let (p0, p1) = match cfg.cfg.preds(header) {
-        &[p0, p1] => (p0, p1),
-        _ => return None,
-    };
+    let &[p0, p1] = cfg.cfg.preds(header) else { return None; };
     let (preheader, body) = if cfg.cfg.dominates(header, p1) && !cfg.cfg.dominates(header, p0) {
         (p0, p1)
     } else if cfg.cfg.dominates(header, p0) && !cfg.cfg.dominates(header, p1) {
@@ -584,8 +581,8 @@ fn match_counted_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, header: u3
             } else {
                 None
             };
-            if let Some(bnd) = bound_opt
-                && Ty(at(view.tys, to_idx(bnd))) == Ty::I64
+            let Some(bnd) = bound_opt else { continue; };
+            if Ty(at(view.tys, to_idx(bnd))) == Ty::I64
                 && is_ready_invariant(&cfg.inst_block, &cfg.cfg, bnd, preheader)
             {
                 found_primary = Some((pos, p_inst, p_init, bnd, false));
@@ -609,8 +606,8 @@ fn match_counted_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>, header: u3
             } else {
                 None
             };
-            if let Some(end_ptr) = end_opt
-                && Ty(at(view.tys, to_idx(end_ptr))) == Ty::PTR
+            let Some(end_ptr) = end_opt else { continue; };
+            if Ty(at(view.tys, to_idx(end_ptr))) == Ty::PTR
                 && is_ready_invariant(&cfg.inst_block, &cfg.cfg, end_ptr, preheader)
             {
                 found_primary = Some((pos, p_inst, p_init, end_ptr, true));
@@ -755,14 +752,12 @@ fn match_unit_i8_ptr(
                 if view.op(ci) == Op::PtrAdd {
                     let pat = to_idx(at(view.data, ci));
                     let (base, by) = (at(view.extra, pat), at(view.extra, pat + 1));
-                    if let Some(c) = Narrow.const_u64(view, to_idx(by))
-                        && let Ok(c32) = i32::try_from(c.cast_signed())
-                        && let Some(sum) = total_off.checked_add(c32)
-                    {
-                        cur = base;
-                        total_off = sum;
-                        continue;
-                    }
+                    let Some(c) = Narrow.const_u64(view, to_idx(by)) else { break; };
+                    let Ok(c32) = i32::try_from(c.cast_signed()) else { break; };
+                    let Some(sum) = total_off.checked_add(c32) else { break; };
+                    cur = base;
+                    total_off = sum;
+                    continue;
                 }
                 break;
             }
@@ -979,40 +974,30 @@ fn match_lut_index_expr(
         return None;
     }
 
-    let (src_expr, mode) = match view.op(cur) {
-        Op::And => {
-            let aat = to_idx(at(view.data, cur));
-            let (l, r) = (at(view.extra, aat), at(view.extra, aat + 1));
-            if let Some(c) = Narrow.const_u64(view, to_idx(r)) {
-                let m = match c {
-                    15 => LutIndexMode::Mask16,
-                    63 => LutIndexMode::Mask64,
-                    _ => return None,
-                };
-                (l, m)
-            } else if let Some(c) = Narrow.const_u64(view, to_idx(l)) {
-                let m = match c {
-                    15 => LutIndexMode::Mask16,
-                    63 => LutIndexMode::Mask64,
-                    _ => return None,
-                };
-                (r, m)
-            } else {
-                return None;
-            }
+    let op = view.op(cur);
+    if !matches!(op, Op::And | Op::Lshr) {
+        return None;
+    }
+    let pos = to_idx(at(view.data, cur));
+    let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
+    let (src_expr, mode) = if op == Op::And {
+        let (src, mask) = if let Some(c) = Narrow.const_u64(view, to_idx(r)) {
+            (l, c)
+        } else {
+            (r, Narrow.const_u64(view, to_idx(l))?)
+        };
+        if mask == 15 {
+            (src, LutIndexMode::Mask16)
+        } else if mask == 63 {
+            (src, LutIndexMode::Mask64)
+        } else {
+            return None;
         }
-        Op::Lshr => {
-            if saw_outer_sext {
-                return None;
-            }
-            let sat = to_idx(at(view.data, cur));
-            let (l, r) = (at(view.extra, sat), at(view.extra, sat + 1));
-            if Narrow.const_u64(view, to_idx(r)) != Some(4) {
-                return None;
-            }
-            (l, LutIndexMode::ShiftRight4)
+    } else {
+        if saw_outer_sext || Narrow.const_u64(view, to_idx(r)) != Some(4) {
+            return None;
         }
-        _ => return None,
+        (l, LutIndexMode::ShiftRight4)
     };
 
     // `src_expr` is either the `Ty::I8` load directly, `Zext(Ty::I8 load)`, or (for bitmasks
@@ -1086,10 +1071,12 @@ fn find_lut_plan(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Option<LutPl
             if at(&cfg.inst_block, upd) != lp.body {
                 continue;
             }
-            let sink = match view.op(upd) {
-                Op::Add => LutSink::ReduceAdd,
-                Op::Xor => LutSink::ReduceXor,
-                _ => continue,
+            let sink = if view.op(upd) == Op::Add {
+                LutSink::ReduceAdd
+            } else if view.op(upd) == Op::Xor {
+                LutSink::ReduceXor
+            } else {
+                continue;
             };
             let uat = to_idx(at(view.data, upd));
             let (ul, ur) = (at(view.extra, uat), at(view.extra, uat + 1));
@@ -1297,7 +1284,7 @@ fn apply_lut_plan<A: Allocator + Copy>(
             LoopIvKind::Pointer { sec_ptr_pos: Some(_), sec_ptr_init, .. } => {
                 Some(EmitVal::resolve(&val_map, sec_ptr_init))
             }
-            _ => None,
+            LoopIvKind::Counted | LoopIvKind::Pointer { sec_ptr_pos: None, .. } => None,
         };
         let src_base = EmitVal::resolve(&val_map, plan.src_base);
         let lut_base = EmitVal::resolve(&val_map, plan.lut_base);
@@ -1734,49 +1721,34 @@ fn match_dot_product_term(
     // Form 2 (for `acc_ty` in `I32 | I64`): `Sext(Mul(Sext(a), Sext(b)))` or `Zext(Mul(Zext(a), Zext(b)))`
     // where the inner `Mul` is narrower (`i16` or `i32`, since `i8 * i8` fits in `i16`/`i32` without
     // overflow and `u8 * u8` fits in `u16`/`u32` without overflow!).
-    let (mul_idx, forced_ext) = match view.op(ti) {
-        Op::Mul => (ti, None),
-        Op::Sext if matches!(acc_ty, Ty::I32 | Ty::I64) => {
-            let inner = to_idx(at(view.data, ti));
-            let inner_ty = Ty(at(view.tys, inner));
-            if at(&cfg.inst_block, inner) != body
-                || view.op(inner) != Op::Mul
-                || !matches!(inner_ty, Ty::I16 | Ty::I32)
-                || inner_ty.bits(64) >= acc_ty.bits(64)
-            {
-                return None;
-            }
-            (inner, Some(Op::Sext))
+    let op = view.op(ti);
+    let (mul_idx, forced_ext) = if op == Op::Mul {
+        (ti, None)
+    } else if matches!(op, Op::Sext | Op::Zext) && matches!(acc_ty, Ty::I32 | Ty::I64) {
+        let inner = to_idx(at(view.data, ti));
+        let inner_ty = Ty(at(view.tys, inner));
+        if at(&cfg.inst_block, inner) != body
+            || view.op(inner) != Op::Mul
+            || !matches!(inner_ty, Ty::I16 | Ty::I32)
+            || inner_ty.bits(64) >= acc_ty.bits(64)
+        {
+            return None;
         }
-        Op::Zext if matches!(acc_ty, Ty::I32 | Ty::I64) => {
-            let inner = to_idx(at(view.data, ti));
-            let inner_ty = Ty(at(view.tys, inner));
-            if at(&cfg.inst_block, inner) != body
-                || view.op(inner) != Op::Mul
-                || !matches!(inner_ty, Ty::I16 | Ty::I32)
-                || inner_ty.bits(64) >= acc_ty.bits(64)
-            {
-                return None;
-            }
-            (inner, Some(Op::Zext))
-        }
-        _ => return None,
+        (inner, Some(op))
+    } else {
+        return None;
     };
 
     let mat = to_idx(at(view.data, mul_idx));
     let (ml, mr) = (at(view.extra, mat), at(view.extra, mat + 1));
 
-    if forced_ext != Some(Op::Zext)
-        && let Some(la) = unwrap_i8_ext(view, cfg, ml, body, Op::Sext)
-        && let Some(lb) = unwrap_i8_ext(view, cfg, mr, body, Op::Sext)
-    {
-        return Some((la, lb, DotSignedness::Signed));
-    }
-    if forced_ext != Some(Op::Sext)
-        && let Some(la) = unwrap_i8_ext(view, cfg, ml, body, Op::Zext)
-        && let Some(lb) = unwrap_i8_ext(view, cfg, mr, body, Op::Zext)
-    {
-        return Some((la, lb, DotSignedness::Unsigned));
+    for (ext, signedness) in [(Op::Sext, DotSignedness::Signed), (Op::Zext, DotSignedness::Unsigned)] {
+        if forced_ext.is_some_and(|required| required != ext) {
+            continue;
+        }
+        let Some(la) = unwrap_i8_ext(view, cfg, ml, body, ext) else { continue; };
+        let Some(lb) = unwrap_i8_ext(view, cfg, mr, body, ext) else { continue; };
+        return Some((la, lb, signedness));
     }
     None
 }
@@ -1939,7 +1911,7 @@ fn apply_dotprod_plan<A: Allocator + Copy>(
             LoopIvKind::Pointer { sec_ptr_pos: Some(_), sec_ptr_init, .. } => {
                 Some(EmitVal::resolve(&val_map, sec_ptr_init))
             }
-            _ => None,
+            LoopIvKind::Counted | LoopIvKind::Pointer { sec_ptr_pos: None, .. } => None,
         };
         let acc_init = EmitVal::resolve(&val_map, plan.lp.acc_init);
         let base_a = EmitVal::resolve(&val_map, plan.base_a);
@@ -2178,23 +2150,19 @@ fn decode_order_cond(view: &View<'_>, cond_val: u32) -> Option<OrderCond> {
     let mut flip = false;
 
     // Unwrap a single boolean negation (`Not(c)` or `Xor(c, 1)`).
-    match view.op(cur) {
-        Op::Not => {
-            cur = to_idx(at(view.data, cur));
+    if view.op(cur) == Op::Not {
+        cur = to_idx(at(view.data, cur));
+        flip = true;
+    } else if view.op(cur) == Op::Xor {
+        let xat = to_idx(at(view.data, cur));
+        let (l, r) = (at(view.extra, xat), at(view.extra, xat + 1));
+        if Narrow.const_u64(view, to_idx(r)) == Some(1) {
+            cur = to_idx(l);
+            flip = true;
+        } else if Narrow.const_u64(view, to_idx(l)) == Some(1) {
+            cur = to_idx(r);
             flip = true;
         }
-        Op::Xor => {
-            let xat = to_idx(at(view.data, cur));
-            let (l, r) = (at(view.extra, xat), at(view.extra, xat + 1));
-            if Narrow.const_u64(view, to_idx(r)) == Some(1) {
-                cur = to_idx(l);
-                flip = true;
-            } else if Narrow.const_u64(view, to_idx(l)) == Some(1) {
-                cur = to_idx(r);
-                flip = true;
-            }
-        }
-        _ => {}
     }
 
     if view.op(cur) != Op::Icmp {
@@ -2731,6 +2699,249 @@ const CRC32_IEEE_POLY: u64 = 0xEDB8_8320;
 /// Reflected Castagnoli CRC-32C polynomial (`table[128]` for the Castagnoli 256-entry table).
 const CRC32_CASTAGNOLI_POLY: u64 = 0x82F6_3B78;
 
+fn crc_pair(view: &View<'_>, v: Value, op: Op) -> Option<(Value, Value)> {
+    if view.op(v.index()) != op || view.flags(v.index()) != Flags::NONE {
+        return None;
+    }
+    let mut args = view.operands(v.index());
+    Some((args.value(), args.value()))
+}
+
+fn crc_mask(view: &View<'_>, v: Value, mask: u64) -> Option<Value> {
+    let (a, b) = crc_pair(view, v, Op::And)?;
+    if Narrow.const_u64(view, b.index()) == Some(mask) {
+        Some(a)
+    } else {
+        (Narrow.const_u64(view, a.index()) == Some(mask)).then_some(b)
+    }
+}
+
+/// Return the source of the tested low bit and whether true means the bit is clear.
+fn crc_test(view: &View<'_>, cond: Value) -> Option<(Value, bool)> {
+    let mut args = view.operands(cond.index());
+    if view.op(cond.index()) == Op::Trunc {
+        let v = args.value();
+        return Some((crc_mask(view, v, 1).unwrap_or(v), false));
+    }
+    if view.op(cond.index()) != Op::Icmp {
+        return None;
+    }
+    let cmp = args.int_cond();
+    if !matches!(cmp, IntCond::Eq | IntCond::Ne) {
+        return None;
+    }
+    let (a, b) = (args.value(), args.value());
+    for (bit, k) in [(a, b), (b, a)] {
+        if let Some(n @ 0..=1) = Narrow.const_u64(view, k.index()) {
+            return Some((crc_mask(view, bit, 1)?, (cmp == IntCond::Eq) == (n == 0)));
+        }
+    }
+    None
+}
+
+/// Normalize both select polarities to (bit source, set arm, clear arm).
+fn crc_select(view: &View<'_>, v: Value) -> Option<(Value, Value, Value)> {
+    let mut args = view.operands(v.index());
+    let (src, invert) = crc_test(view, args.value())?;
+    let (t, f) = (args.value(), args.value());
+    Some(if invert { (src, f, t) } else { (src, t, f) })
+}
+
+fn crc_sign_mask(view: &View<'_>, mask: Value) -> Option<Value> {
+    let op = view.op(mask.index());
+    if view.flags(mask.index()) != Flags::NONE {
+        return None;
+    }
+    let mut args = view.operands(mask.index());
+    if op == Op::Neg {
+        return crc_mask(view, args.value(), 1);
+    }
+    if op == Op::Sub && Narrow.const_u64(view, args.value().index()) == Some(0) {
+        return crc_mask(view, args.value(), 1);
+    }
+    if op == Op::Sext {
+        let cond = args.value();
+        if view.ty(cond) == Ty::I1 {
+            let (src, invert) = crc_test(view, cond)?;
+            return (!invert).then_some(src);
+        }
+    }
+    if op == Op::Ashr {
+        let top = u64::from(view.ty(mask).bits(view.head.ptr_bits) - 1);
+        let (src, left) = crc_pair(view, args.value(), Op::Shl)?;
+        if Narrow.const_u64(view, left.index()) == Some(top)
+            && Narrow.const_u64(view, args.value().index()) == Some(top)
+        {
+            return Some(crc_mask(view, src, 1).unwrap_or(src));
+        }
+    }
+    None
+}
+
+/// Recover (shift, bit source, polynomial) from either a selected result or a masked XOR.
+fn crc_feedback(view: &View<'_>, v: Value) -> Option<(Value, Value, u64)> {
+    let constant = |x: Value| Narrow.const_u64(view, x.index());
+    if view.op(v.index()) == Op::Select {
+        let (src, set, clear) = crc_select(view, v)?;
+        let (a, b) = crc_pair(view, set, Op::Xor)?;
+        let poly = if a == clear { b } else if b == clear { a } else { return None };
+        return Some((clear, src, constant(poly)?));
+    }
+    let (a, b) = crc_pair(view, v, Op::Xor)?;
+    let (shift, feedback) = if view.op(a.index()) == Op::Lshr { (a, b) } else { (b, a) };
+    if view.op(feedback.index()) == Op::Select {
+        let (src, set, clear) = crc_select(view, feedback)?;
+        return (constant(clear) == Some(0)).then_some((shift, src, constant(set)?));
+    }
+    let (l, r) = crc_pair(view, feedback, Op::And)?;
+    let (mask, poly) = if let Some(k) = constant(l) { (r, k) } else { (l, constant(r)?) };
+    Some((shift, crc_sign_mask(view, mask)?, poly))
+}
+
+#[derive(Clone, Copy)]
+struct CrcByte {
+    intrinsic: &'static str,
+    acc: Value,
+    byte: Option<Value>,
+}
+
+/// Prove that truncating an i64 input cannot discard bits that would shift into the CRC.
+fn crc_fits(view: &View<'_>, v: Value, bits: u32, replaced: &[u32]) -> bool {
+    let limit = (1u64 << bits) - 1;
+    if view.ty(v).bits(view.head.ptr_bits) <= bits
+        || (bits >= 32 && at(replaced, v.index()) != 0)
+        || crc_mask(view, v, limit).is_some()
+    {
+        return true;
+    }
+    if view.op(v.index()) == Op::Zext {
+        return view.ty(view.operands(v.index()).value()).bits(view.head.ptr_bits) <= bits;
+    }
+    Narrow.const_u64(view, v.index()).is_some_and(|k| k <= limit)
+}
+
+fn match_crc_byte(view: &View<'_>, mut state: Value, replaced: &[u32]) -> Option<CrcByte> {
+    if !matches!(view.ty(state), Ty::I32 | Ty::I64) {
+        return None;
+    }
+    let mut poly = None;
+    let mut required_shift = None;
+    for _ in 0..8 {
+        if at(replaced, state.index()) != 0 {
+            return None;
+        }
+        let (shift, src, k) = crc_feedback(view, state)?;
+        if !matches!(k, CRC32_IEEE_POLY | CRC32_CASTAGNOLI_POLY)
+            || poly.is_some_and(|p| p != k)
+            || required_shift.is_some_and(|s| s != shift)
+        {
+            return None;
+        }
+        let (input, amount) = crc_pair(view, shift, Op::Lshr)?;
+        if Narrow.const_u64(view, amount.index()) != Some(1) {
+            return None;
+        }
+        // Both polynomials are even, so a preceding step's pre-XOR shift has
+        // the same low bit as its result. Require that exact shift on the next visit.
+        required_shift = (src != input).then_some(src);
+        poly = Some(k);
+        state = input;
+    }
+    if required_shift.is_some() {
+        return None;
+    }
+    let intrinsic = if poly? == CRC32_IEEE_POLY { A64_CRC32B_INTRINSIC } else { A64_CRC32CB_INTRINSIC };
+    if at(replaced, state.index()) != 0 {
+        return Some(CrcByte { intrinsic, acc: state, byte: None });
+    }
+    // CRC32B starts with acc ^ zext(byte). Without a proven byte operand the
+    // entire initial state is the accumulator and XOR with zero is the identity.
+    if let Some((a, b)) = crc_pair(view, state, Op::Xor) {
+        for (acc, byte) in [(a, b), (b, a)] {
+            if crc_fits(view, acc, 32, replaced) && crc_fits(view, byte, 8, replaced) {
+                return Some(CrcByte { intrinsic, acc, byte: Some(byte) });
+            }
+        }
+        if crc_fits(view, a, 32, replaced) && crc_fits(view, b, 32, replaced) {
+            return Some(CrcByte { intrinsic, acc: state, byte: None });
+        }
+    }
+    crc_fits(view, state, 32, replaced).then_some(CrcByte { intrinsic, acc: state, byte: None })
+}
+
+/// Fold eight reflected steps on a verified function when FEAT_CRC32 is available.
+/// Only the final definition changes. DCE may remove intermediate values with no other users.
+pub fn lower_crc_unrolled<A: Allocator + Copy>(func: &mut Func<A>) -> bool {
+    let view = func.view();
+    let alloc = *func.allocator();
+    let mut plans = Vec::new_in(alloc);
+    let mut map = Vec::new_in(alloc);
+    for i in 0..view.len() {
+        if !matches!(view.op(i), Op::Xor | Op::Select) {
+            continue;
+        }
+        let Some(plan) = match_crc_byte(&view, Value(to_u32(i)), &map) else {
+            continue;
+        };
+        if map.is_empty() {
+            map = filled(view.len(), 0u32, &alloc);
+        }
+        // Mark the end of each non-overlapping byte. Count the call itself plus
+        // a zero byte or an existing operand. For i64 both arguments require
+        // an instruction (trunc or zero), and the result requires a zext.
+        let count = if view.ty(plan.acc) == Ty::I64 { 4 } else { 1 + u32::from(plan.byte.is_none()) };
+        set_at(&mut map, i, count);
+        plans.push((i, plan));
+    }
+    if plans.is_empty() {
+        return false;
+    }
+    // Number all outputs up front so forward references and escaping intermediates
+    // follow the same remapping as ordinary operands.
+    let mut next = 0u32;
+    for n in map.iter_mut() {
+        let Some(end) = next.checked_add((*n).max(1)) else {
+            return false;
+        };
+        next = end;
+        *n = next - 1;
+    }
+    let mapped = |v: Value| at(&map, v.index());
+    let mut out = view.to_func_in(alloc);
+    clear_func_code(&mut out);
+    let mut plans = plans.iter().copied().peekable();
+    for b in 0..view.blocks() {
+        out.block_starts.push(to_u32(out.ops.len()));
+        out.block_kinds.push(at(view.block_kinds, b));
+        for i in view.block(Block(to_u32(b))) {
+            if let Some((_, plan)) = plans.next_if(|&(idx, _)| idx == i) {
+                let wide = view.ty(plan.acc) == Ty::I64;
+                let mut word = |v| {
+                    if wide { push_unary(&mut out, Op::Trunc, Ty::I32, mapped(v)) } else { mapped(v) }
+                };
+                let acc = word(plan.acc);
+                let byte = plan.byte.map(word).unwrap_or_else(|| push_iconst(&mut out, Ty::I32, 0));
+                let id = ensure_intrinsic(&mut out, plan.intrinsic, &[Ty::I32, Ty::I32], Ty::I32);
+                let crc = push_target_intrinsic(&mut out, id, Ty::I32, &[acc, byte]);
+                if wide {
+                    push_unary(&mut out, Op::Zext, Ty::I64, crc);
+                }
+            } else {
+                let copied = super::dce::copy_remapped_impl::<A, core::convert::Infallible>(
+                    &view, i, &mut out, |v, _, _| Ok(at(&map, to_idx(v))),
+                    |block, _, _| Ok(block), super::dce::EdgeEdit::Keep,
+                );
+                match copied {
+                    Ok(_) => {}
+                    Err(never) => match never {},
+                }
+            }
+        }
+    }
+    *func = out;
+    true
+}
+
 /// Minimum remaining byte count to enter the 256-entry proof + 4x-unrolled `crc32x` fast path.
 const CRC32_MIN_BYTES: u64 = 64;
 
@@ -2819,24 +3030,18 @@ fn match_crc_table_scaled_idx(
     if at(&cfg.inst_block, cur) != body {
         return None;
     }
-    match view.op(cur) {
-        Op::Shl => {
-            let pos = to_idx(at(view.data, cur));
-            let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
-            (Narrow.const_u64(view, to_idx(r)) == Some(2)).then_some(l)
-        }
-        Op::Mul => {
-            let pos = to_idx(at(view.data, cur));
-            let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
-            if Narrow.const_u64(view, to_idx(r)) == Some(4) {
-                Some(l)
-            } else if Narrow.const_u64(view, to_idx(l)) == Some(4) {
-                Some(r)
-            } else {
-                None
-            }
-        }
-        _ => None,
+    let op = view.op(cur);
+    if !matches!(op, Op::Shl | Op::Mul) {
+        return None;
+    }
+    let pos = to_idx(at(view.data, cur));
+    let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
+    if op == Op::Shl {
+        (Narrow.const_u64(view, to_idx(r)) == Some(2)).then_some(l)
+    } else if Narrow.const_u64(view, to_idx(r)) == Some(4) {
+        Some(l)
+    } else {
+        (Narrow.const_u64(view, to_idx(l)) == Some(4)).then_some(r)
     }
 }
 
@@ -2860,32 +3065,20 @@ fn is_crc_low8(
         if at(&cfg.inst_block, ci) != body {
             return false;
         }
-        match view.op(ci) {
-            Op::Zext => cur = at(view.data, ci),
-            Op::Trunc => {
-                let bits = Ty(at(view.tys, ci)).bits(64);
-                if bits < 8 {
-                    return false;
-                }
-                if bits == 8 {
-                    saw_mask8 = true;
-                }
-                cur = at(view.data, ci);
+        if view.op(ci) == Op::Zext {
+            cur = at(view.data, ci);
+        } else if view.op(ci) == Op::Trunc {
+            let bits = Ty(at(view.tys, ci)).bits(64);
+            if bits < 8 {
+                return false;
             }
-            Op::And => {
-                let pos = to_idx(at(view.data, ci));
-                let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
-                if Narrow.const_u64(view, to_idx(r)) == Some(0xff) {
-                    saw_mask8 = true;
-                    cur = l;
-                } else if Narrow.const_u64(view, to_idx(l)) == Some(0xff) {
-                    saw_mask8 = true;
-                    cur = r;
-                } else {
-                    return false;
-                }
-            }
-            _ => return false,
+            saw_mask8 |= bits == 8;
+            cur = at(view.data, ci);
+        } else if let Some(src) = crc_mask(view, Value(cur), 0xff) {
+            saw_mask8 = true;
+            cur = src.0;
+        } else {
+            return false;
         }
     }
     cur == crc_param && saw_mask8
@@ -2903,20 +3096,12 @@ fn match_crc_byte_load_val(
         if at(&cfg.inst_block, cur) != body {
             return None;
         }
-        match view.op(cur) {
-            Op::Zext => cur = to_idx(at(view.data, cur)),
-            Op::And => {
-                let pos = to_idx(at(view.data, cur));
-                let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
-                if Narrow.const_u64(view, to_idx(r)) == Some(0xff) {
-                    cur = to_idx(l);
-                } else if Narrow.const_u64(view, to_idx(l)) == Some(0xff) {
-                    cur = to_idx(r);
-                } else {
-                    return None;
-                }
-            }
-            _ => break,
+        if view.op(cur) == Op::Zext {
+            cur = to_idx(at(view.data, cur));
+        } else if view.op(cur) == Op::And {
+            cur = crc_mask(view, Value(to_u32(cur)), 0xff)?.index();
+        } else {
+            break;
         }
     }
     if at(&cfg.inst_block, cur) == body
@@ -2950,30 +3135,16 @@ fn match_crc_byte_xor_idx(
         if at(&cfg.inst_block, cur) != body {
             return None;
         }
-        match view.op(cur) {
-            Op::Zext => cur = to_idx(at(view.data, cur)),
-            Op::Trunc => {
-                if Ty(at(view.tys, cur)) == Ty::I8 {
-                    masked_outside = true;
-                    cur = to_idx(at(view.data, cur));
-                } else {
-                    break;
-                }
-            }
-            Op::And => {
-                let pos = to_idx(at(view.data, cur));
-                let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
-                if Narrow.const_u64(view, to_idx(r)) == Some(0xff) {
-                    masked_outside = true;
-                    cur = to_idx(l);
-                } else if Narrow.const_u64(view, to_idx(l)) == Some(0xff) {
-                    masked_outside = true;
-                    cur = to_idx(r);
-                } else {
-                    break;
-                }
-            }
-            _ => break,
+        if view.op(cur) == Op::Zext {
+            cur = to_idx(at(view.data, cur));
+        } else if view.op(cur) == Op::Trunc && Ty(at(view.tys, cur)) == Ty::I8 {
+            masked_outside = true;
+            cur = to_idx(at(view.data, cur));
+        } else if let Some(src) = crc_mask(view, Value(to_u32(cur)), 0xff) {
+            masked_outside = true;
+            cur = src.index();
+        } else {
+            break;
         }
     }
     if at(&cfg.inst_block, cur) != body || view.op(cur) != Op::Xor {
@@ -2984,15 +3155,12 @@ fn match_crc_byte_xor_idx(
     }
     let xat = to_idx(at(view.data, cur));
     let (xl, xr) = (at(view.extra, xat), at(view.extra, xat + 1));
-    if is_crc_low8(view, cfg, xl, crc_param, body, masked_outside)
-        && let Some(b_load) = match_crc_byte_load_val(view, cfg, xr, body)
-    {
-        return Some(b_load);
-    }
-    if is_crc_low8(view, cfg, xr, crc_param, body, masked_outside)
-        && let Some(b_load) = match_crc_byte_load_val(view, cfg, xl, body)
-    {
-        return Some(b_load);
+    for (crc, byte) in [(xl, xr), (xr, xl)] {
+        if is_crc_low8(view, cfg, crc, crc_param, body, masked_outside) {
+            if let Some(b_load) = match_crc_byte_load_val(view, cfg, byte, body) {
+                return Some(b_load);
+            }
+        }
     }
     None
 }
@@ -3028,10 +3196,7 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
         if view.block_kind(Block(header)) != BlockKind::Normal {
             continue;
         }
-        let (p0, p1) = match cfg.cfg.preds(header) {
-            &[p0, p1] => (p0, p1),
-            _ => continue,
-        };
+        let &[p0, p1] = cfg.cfg.preds(header) else { continue; };
         let (preheader, body) = if cfg.cfg.dominates(header, p1) && !cfg.cfg.dominates(header, p0) {
             (p0, p1)
         } else if cfg.cfg.dominates(header, p0) && !cfg.cfg.dominates(header, p1) {
@@ -3051,49 +3216,47 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
         // `preheader` may end with either `Jump(header, args)` or `Br(cond, header(args), other)` /
         // `Br(cond, other, header(args))` (the rotated empty-slice guard).
         let pre_term_inst = view.terminator(Block(preheader));
-        let (pre_term, pre_args_at) = match view.op(pre_term_inst) {
-            Op::Jump => {
-                let pat = to_idx(at(view.data, pre_term_inst));
-                if at(view.extra, pat) != header || to_idx(at(view.extra, pat + 1)) != 2 {
-                    continue;
-                }
-                (CrcPreTerm::Jump, pat + 2)
+        let (pre_term, pre_args_at) = if view.op(pre_term_inst) == Op::Jump {
+            let pat = to_idx(at(view.data, pre_term_inst));
+            if at(view.extra, pat) != header || to_idx(at(view.extra, pat + 1)) != 2 {
+                continue;
             }
-            Op::Br => {
-                let bat = to_idx(at(view.data, pre_term_inst));
-                let cond = at(view.extra, bat);
-                let t_blk = at(view.extra, bat + 1);
-                let t_argc = to_idx(at(view.extra, bat + 2));
-                let f_at = bat + 3 + t_argc;
-                let f_blk = at(view.extra, f_at);
-                let f_argc = to_idx(at(view.extra, f_at + 1));
-                if t_blk == header && f_blk != header && t_argc == 2 {
-                    (
-                        CrcPreTerm::Br {
-                            cond,
-                            hdr_on_true: true,
-                            other_blk: f_blk,
-                            other_args_at: f_at + 2,
-                            other_argc: f_argc,
-                        },
-                        bat + 3,
-                    )
-                } else if f_blk == header && t_blk != header && f_argc == 2 {
-                    (
-                        CrcPreTerm::Br {
-                            cond,
-                            hdr_on_true: false,
-                            other_blk: t_blk,
-                            other_args_at: bat + 3,
-                            other_argc: t_argc,
-                        },
-                        f_at + 2,
-                    )
-                } else {
-                    continue;
-                }
+            (CrcPreTerm::Jump, pat + 2)
+        } else if view.op(pre_term_inst) == Op::Br {
+            let bat = to_idx(at(view.data, pre_term_inst));
+            let cond = at(view.extra, bat);
+            let t_blk = at(view.extra, bat + 1);
+            let t_argc = to_idx(at(view.extra, bat + 2));
+            let f_at = bat + 3 + t_argc;
+            let f_blk = at(view.extra, f_at);
+            let f_argc = to_idx(at(view.extra, f_at + 1));
+            if t_blk == header && f_blk != header && t_argc == 2 {
+                (
+                    CrcPreTerm::Br {
+                        cond,
+                        hdr_on_true: true,
+                        other_blk: f_blk,
+                        other_args_at: f_at + 2,
+                        other_argc: f_argc,
+                    },
+                    bat + 3,
+                )
+            } else if f_blk == header && t_blk != header && f_argc == 2 {
+                (
+                    CrcPreTerm::Br {
+                        cond,
+                        hdr_on_true: false,
+                        other_blk: t_blk,
+                        other_args_at: bat + 3,
+                        other_argc: t_argc,
+                    },
+                    f_at + 2,
+                )
+            } else {
+                continue;
             }
-            _ => continue,
+        } else {
+            continue;
         };
 
         let h_range = view.block(Block(header));
@@ -3205,8 +3368,8 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
                 } else {
                     None
                 };
-                if let Some(end_ptr) = end_opt
-                    && Ty(at(view.tys, to_idx(end_ptr))) == Ty::PTR
+                let Some(end_ptr) = end_opt else { continue; };
+                if Ty(at(view.tys, to_idx(end_ptr))) == Ty::PTR
                     && is_ready_invariant(&cfg.inst_block, &cfg.cfg, end_ptr, preheader)
                 {
                     found_iv = Some((pos, p_inst, p_init, p_next, end_ptr, true));
@@ -3228,8 +3391,8 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
                 } else {
                     None
                 };
-                if let Some(bnd) = bound_opt
-                    && Ty(at(view.tys, to_idx(bnd))) == Ty::I64
+                let Some(bnd) = bound_opt else { continue; };
+                if Ty(at(view.tys, to_idx(bnd))) == Ty::I64
                     && is_ready_invariant(&cfg.inst_block, &cfg.cfg, bnd, preheader)
                 {
                     found_iv = Some((pos, p_inst, p_init, p_next, bnd, false));
@@ -3318,14 +3481,12 @@ fn find_crc32_table_loop(view: &View<'_>, cfg: &CfgInfo<impl Allocator>) -> Opti
                 if view.op(ci) == Op::PtrAdd {
                     let pat = to_idx(at(view.data, ci));
                     let (base, by) = (at(view.extra, pat), at(view.extra, pat + 1));
-                    if let Some(c) = Narrow.const_u64(view, to_idx(by))
-                        && let Ok(c32) = i32::try_from(c.cast_signed())
-                        && let Some(sum) = total_off.checked_add(c32)
-                    {
-                        cur = base;
-                        total_off = sum;
-                        continue;
-                    }
+                    let Some(c) = Narrow.const_u64(view, to_idx(by)) else { break; };
+                    let Ok(c32) = i32::try_from(c.cast_signed()) else { break; };
+                    let Some(sum) = total_off.checked_add(c32) else { break; };
+                    cur = base;
+                    total_off = sum;
+                    continue;
                 }
                 break;
             }
@@ -3601,7 +3762,9 @@ fn emit_verify_and_fast_crc_path<A: Allocator>(
             CrcIvKind::Pointer { .. } if ctx.plan.src_off == 0 => {
                 push_icmp_emit(func, IntCond::Ult, EmitVal::New(p_tail), ctx.orig_bound, fixups)
             }
-            _ => push_icmp_emit(func, IntCond::Ult, EmitVal::New(n8), ctx.rem, fixups),
+            CrcIvKind::Counted { .. } | CrcIvKind::Pointer { .. } => {
+                push_icmp_emit(func, IntCond::Ult, EmitVal::New(n8), ctx.rem, fixups)
+            }
         };
         let mut ex_buf = [EmitVal::New(0); 5];
         for k in 0..ctx.plan.single_exit_argc {
@@ -3990,11 +4153,13 @@ pub fn lower_simd_idioms<A: Allocator + Copy>(
             Some(f) => f.view(),
             None => view,
         };
-        let out = lower_crc32_table_loops(cur_view, alloc)?;
-        if out.stats.crc32_loops > 0 {
-            stats.crc32_loops = out.stats.crc32_loops;
-            current = Some(out.func);
+        let mut out = lower_crc32_table_loops(cur_view, alloc)?;
+        stats.crc32_loops = out.stats.crc32_loops;
+        if lower_crc_unrolled(&mut out.func) {
+            stats.crc32_loops = stats.crc32_loops.saturating_add(1);
+            out.func = dead(out.func.view(), alloc)?;
         }
+        current = Some(out.func);
     }
 
     let func = match current {
@@ -4690,6 +4855,167 @@ mod tests {
             v_aliased.block(Block(0)).filter(|&i| v_aliased.op(i) == Op::Umin).count(),
             1
         );
+    }
+
+    #[derive(Clone, Copy)]
+    enum CrcInput {
+        Byte,
+        Combined,
+        WideByte,
+        Masked,
+        Unbounded,
+    }
+
+    fn build_crc_byte(input: CrcInput, poly: u64, steps: usize, shift: u128, escape: bool) -> Func<TestHeap> {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let ty = if matches!(input, CrcInput::Byte | CrcInput::Combined) { Ty::I32 } else { Ty::I64 };
+        let arg = if matches!(input, CrcInput::Masked | CrcInput::Unbounded) { Ty::I64 } else { Ty::I32 };
+        let sig = b.sig(Conv::C, Variadic::No, &[Param::of(arg), Param::of(Ty::I8)], &[Param::of(ty)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let crc = b.param(arg);
+        let byte = b.param(Ty::I8);
+        let mut state = match input {
+            CrcInput::Byte | CrcInput::WideByte => {
+                let acc = if ty == Ty::I64 { b.convert(Op::Zext, Flags::NONE, ty, crc) } else { crc };
+                let ext = b.convert(Op::Zext, Flags::NONE, ty, byte);
+                b.binary(Op::Xor, Flags::NONE, ext, acc)
+            }
+            CrcInput::Masked => {
+                let mask = b.iconst(ty, 0xffff_ffff);
+                b.binary(Op::And, Flags::NONE, crc, mask)
+            }
+            CrcInput::Combined | CrcInput::Unbounded => crc,
+        };
+        let poly = b.iconst(ty, u128::from(poly));
+        let zero = b.iconst(ty, 0);
+        let one = b.iconst(ty, 1);
+        let amount = b.iconst(ty, shift);
+        let top = b.iconst(ty, u128::from(ty.bits(64) - 1));
+        let mut saved = state;
+        for i in 0..steps {
+            let bit = b.binary(Op::And, Flags::NONE, one, state);
+            let shr = b.binary(Op::Lshr, Flags::NONE, state, if i == 3 { amount } else { one });
+            // Exercise both the canonical all-negation chain and a byte with
+            // each equivalent feedback spelling, including selected results.
+            let form = if matches!(input, CrcInput::Byte) { 0 } else { i % 8 };
+            let feedback = match form {
+                0 => {
+                    let mask = b.unary(Op::Neg, Flags::NONE, bit);
+                    b.binary(Op::And, Flags::NONE, poly, mask)
+                }
+                1 => {
+                    let mask = b.binary(Op::Sub, Flags::NONE, zero, bit);
+                    b.binary(Op::And, Flags::NONE, mask, poly)
+                }
+                2 => {
+                    let lsb = b.convert(Op::Trunc, Flags::NONE, Ty::I1, state);
+                    let mask = b.convert(Op::Sext, Flags::NONE, ty, lsb);
+                    b.binary(Op::And, Flags::NONE, poly, mask)
+                }
+                3 => {
+                    let high = b.binary(Op::Shl, Flags::NONE, state, top);
+                    let mask = b.binary(Op::Ashr, Flags::NONE, high, top);
+                    b.binary(Op::And, Flags::NONE, mask, poly)
+                }
+                4 => {
+                    let clear = b.icmp(IntCond::Eq, zero, bit);
+                    b.select(Flags::NONE, clear, zero, poly)
+                }
+                5 => {
+                    let set = b.icmp(IntCond::Ne, bit, zero);
+                    b.select(Flags::NONE, set, poly, zero)
+                }
+                6.. => {
+                    let set = b.icmp(IntCond::Ne, bit, zero);
+                    let toggled = b.binary(Op::Xor, Flags::NONE, poly, shr);
+                    state = b.select(Flags::NONE, set, toggled, shr);
+                    continue;
+                }
+            };
+            state = if i % 2 == 0 {
+                b.binary(Op::Xor, Flags::NONE, feedback, shr)
+            } else {
+                b.binary(Op::Xor, Flags::NONE, shr, feedback)
+            };
+            if i == 2 {
+                saved = state;
+            }
+        }
+        let result = if escape { b.binary(Op::Add, Flags::NONE, state, saved) } else { state };
+        b.ret(&[result]);
+        b.finish_checked().unwrap()
+    }
+
+    #[test]
+    fn unrolled_crc_byte_recovers_both_polynomials_and_byte_inputs() {
+        for (poly, name) in [(CRC32_IEEE_POLY, A64_CRC32B_INTRINSIC), (CRC32_CASTAGNOLI_POLY, A64_CRC32CB_INTRINSIC)] {
+            for input in [CrcInput::Byte, CrcInput::Combined, CrcInput::WideByte, CrcInput::Masked] {
+                let orig = build_crc_byte(input, poly, 8, 1, false);
+                let mut out = lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
+                assert_eq!(out.stats.crc32_loops, 1);
+                let v = out.func.view();
+                verify(v).unwrap();
+                assert_eq!(count_intrinsic_calls(&v, name), 1);
+                assert!(!(0..v.len()).any(|i| v.op(i) == Op::Lshr));
+                let call = (0..v.len()).find(|&i| v.op(i) == Op::TargetIntrinsic).unwrap();
+                let mut args = v.operands(call);
+                assert_eq!(v.intrinsic_name(args.intrinsic()), name.as_bytes());
+                let vals = args.values();
+                if matches!(input, CrcInput::Byte | CrcInput::Combined) {
+                    assert_eq!(vals.get(0), Value(0));
+                }
+                if matches!(input, CrcInput::Byte) {
+                    let ext = vals.get(1).index();
+                    assert_eq!(v.op(ext), Op::Zext);
+                    assert_eq!(v.operands(ext).value(), Value(1));
+                } else if !matches!(input, CrcInput::WideByte) {
+                    assert_eq!(Narrow.const_u64(&v, vals.get(1).index()), Some(0));
+                }
+                let high = if matches!(input, CrcInput::Masked) { 0xdead_beef_0000_0000u128 } else { 0 };
+                for (acc, byte) in [(0, 0), (1, 0xff), (0x8000_0000, 0x80), (high | 0xffff_ffff, 0x23)] {
+                    let args = [Val::Int(acc), Val::Int(byte)];
+                    assert_eq!(
+                        eval::run_in(orig.view(), &args, 10_000, TestHeap).unwrap(),
+                        eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+                    );
+                }
+                assert!(!lower_crc_unrolled(&mut out.func));
+            }
+        }
+    }
+
+    #[test]
+    fn unrolled_crc_preserves_escaping_steps_and_nonoverlapping_bytes() {
+        let orig = build_crc_byte(CrcInput::Byte, CRC32_IEEE_POLY, 16, 1, true);
+        let out = lower_simd_idioms(orig.view(), SimdIdiomOpts::apple_silicon(), TestHeap).unwrap();
+        let v = out.func.view();
+        verify(v).unwrap();
+        assert_eq!(count_intrinsic_calls(&v, A64_CRC32B_INTRINSIC), 2);
+        assert_eq!((0..v.len()).filter(|&i| v.op(i) == Op::Lshr).count(), 3);
+        let args = [Val::Int(0x8765_4321), Val::Int(0xff)];
+        assert_eq!(
+            eval::run_in(orig.view(), &args, 10_000, TestHeap).unwrap(),
+            eval::run_in(v, &args, 10_000, TestHeap).unwrap(),
+        );
+    }
+
+    #[test]
+    fn unrolled_crc_requires_exact_steps_polynomial_and_bounded_input() {
+        let orig = build_crc_byte(CrcInput::Byte, CRC32_IEEE_POLY, 8, 1, false);
+        let opts = SimdIdiomOpts { enable_crc32: false, ..SimdIdiomOpts::apple_silicon() };
+        let disabled = lower_simd_idioms(orig.view(), opts, TestHeap).unwrap();
+        assert_eq!(disabled.func.view(), orig.view());
+        for mut f in [
+            build_crc_byte(CrcInput::Byte, CRC32_IEEE_POLY ^ 2, 8, 1, false),
+            build_crc_byte(CrcInput::Byte, CRC32_IEEE_POLY, 7, 1, false),
+            build_crc_byte(CrcInput::Byte, CRC32_IEEE_POLY, 8, 2, false),
+            build_crc_byte(CrcInput::Unbounded, CRC32_IEEE_POLY, 8, 1, false),
+        ] {
+            assert!(!lower_crc_unrolled(&mut f));
+            assert!(f.intrinsics.is_empty());
+        }
     }
 
     fn make_reflected_crc32_table(poly: u32) -> [u32; 256] {
