@@ -266,13 +266,16 @@ fn anon_huge_kib(addr: usize) -> u64 {
     let mut inside = false;
     for line in smaps.lines() {
         let range = line.split_whitespace().next().and_then(|range| range.split_once('-'));
-        if let Some((start, end)) = range
-            && let (Ok(start), Ok(end)) =
+        if let Some((start, end)) = range {
+            if let (Ok(start), Ok(end)) =
                 (usize::from_str_radix(start, 16), usize::from_str_radix(end, 16))
-        {
-            inside = (start..end).contains(&addr);
-        } else if inside && let Some(kib) = line.strip_prefix("AnonHugePages:") {
-            return kib.trim().trim_end_matches("kB").trim().parse().expect("a size in kB");
+            {
+                inside = (start..end).contains(&addr);
+            }
+        } else if inside {
+            if let Some(kib) = line.strip_prefix("AnonHugePages:") {
+                return kib.trim().trim_end_matches("kB").trim().parse().expect("a size in kB");
+            }
         }
     }
     0

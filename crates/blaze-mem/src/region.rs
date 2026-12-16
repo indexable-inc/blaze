@@ -19,7 +19,7 @@
 use core::{
     ops::Range,
     ptr::NonNull,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU8, AtomicUsize, Ordering},
 };
 // The mutex is `RESERVED_GROWTH`'s (below).
 use std::sync::PoisonError;
@@ -28,6 +28,10 @@ use crate::{MemError, OsError, Tag, huge::Pages, os, tag};
 
 /// The largest single commit: past it a region grows 64 MB per system call.
 const MAX_STEP: usize = 64 << 20;
+
+const UNCLAIMED: u8 = 0;
+const PREFIX: u8 = 1;
+const RANGES: u8 = 2;
 
 /// Held while a region of the reserved pool grows: mapping hugetlb pages over a range replaces
 /// what is there, so unlike `mprotect` two growers must never map the same range. Growth of
@@ -64,6 +68,9 @@ pub struct Region {
     /// Made by [`Region::reserve_sparse`]: every byte readable and writable from the start, and
     /// `committed` the prefix its owner said it uses.
     sparse: bool,
+    /// Chosen once, before publishing a prefix or charging a range. Separate counter
+    /// checks would let both modes win concurrently, or forget the mode on last eviction.
+    sparse_mode: AtomicU8,
     /// Of a sparse region counted by ranges ([`Region::reuse`], [`Region::evict`]), the bytes
     /// made the process's and not given back since: what its tag holds of it besides
     /// `committed`, which such a region leaves at what its reservation counted.
@@ -128,6 +135,7 @@ impl Region {
     pub fn reserve_sparse(bytes: usize, tag: Tag) -> Result<Region, MemError> {
         let granule = os::page_size().max(64 << 10);
         let reserved = crate::align::checked_align_up(bytes.max(1), granule)
+            .filter(|&size| size <= isize::MAX as usize)
             .ok_or(MemError::TooLarge { tag, what: "a reservation", wanted: bytes })?;
         let res = os::reserve_sparse(reserved).map_err(|os| MemError::Reserve {
             tag,
@@ -147,6 +155,7 @@ impl Region {
             pages: Pages::Base,
             node: None,
             sparse: true,
+            sparse_mode: AtomicU8::new(UNCLAIMED),
             held: AtomicUsize::new(0),
             tag,
         };
@@ -164,6 +173,7 @@ impl Region {
         let granule = os::page_size().max(64 << 10);
         let whole = if pages.is_huge() { huge_unit() } else { granule };
         let reserved = crate::align::checked_align_up(bytes.max(1), whole)
+            .filter(|&size| size <= isize::MAX as usize)
             .ok_or(MemError::TooLarge { tag, what: "a reservation", wanted: bytes })?;
         let transparent = pages == Pages::Transparent;
         let res = match node {
@@ -186,6 +196,7 @@ impl Region {
             pages,
             node,
             sparse: false,
+            sparse_mode: AtomicU8::new(PREFIX),
             held: AtomicUsize::new(0),
             tag,
         })
@@ -306,6 +317,12 @@ impl Region {
     /// kernel refuses.
     #[inline]
     pub fn ensure(&self, len: usize) -> Result<(), MemError> {
+        // Windows commits the whole sparse reservation at creation, so even the
+        // first prefix request takes this fast path.
+        #[cfg(windows)]
+        if self.sparse && len != 0 && len <= self.reserved {
+            self.claim_mode(PREFIX, "committing a prefix of");
+        }
         if len <= self.committed.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -345,9 +362,7 @@ impl Region {
             return Ok(());
         }
         if self.sparse {
-            if self.held.load(Ordering::Acquire) != 0 {
-                self.mixed("committing a prefix of");
-            }
+            self.claim_mode(PREFIX, "committing a prefix of");
             // Readable and writable already: only the count moves.
             self.publish(target);
             return Ok(());
@@ -395,7 +410,7 @@ impl Region {
                         MemError::Commit { tag: self.tag, bytes: target - start, os }
                     })?;
                     let unit = huge_unit();
-                    if self.pages == Pages::Transparent && before < unit && target > unit {
+                    if self.pages == Pages::Transparent && before <= unit && target > unit {
                         // SAFETY: `[base, base + unit)` is huge-aligned (the reservation's base is)
                         // and committed (`target > unit`), inside the reservation.
                         unsafe { os::promote_first(self.base, unit) };
@@ -519,7 +534,7 @@ impl Region {
         tag::sub(self.tag, committed - keep);
         tag::decommitted(committed - keep);
         #[cfg(target_os = "linux")]
-        if remapped && let Some(node) = self.node {
+        if let (true, Some(node)) = (remapped, self.node) {
             // SAFETY: the range just mapped afresh, inside this live reservation and holding no
             // page; the new mapping lost the placement, which this puts back.
             unsafe { os::bind(self.at(keep), committed - keep, node) }?;
@@ -569,7 +584,7 @@ impl Region {
         tag::sub(self.tag, committed - keep);
         tag::decommitted(committed - keep);
         #[cfg(target_os = "linux")]
-        if remapped && let Some(node) = self.node {
+        if let (true, Some(node)) = (remapped, self.node) {
             // SAFETY: the range just mapped afresh, inside this live reservation and holding no
             // page; the new mapping lost the placement, which this puts back.
             unsafe { os::bind(self.at(keep), committed - keep, node) }?;
@@ -791,8 +806,10 @@ impl Region {
         if end == from {
             return Ok(());
         }
-        self.by_ranges("reusing");
-        self.held.fetch_add(len, Ordering::AcqRel);
+        self.claim_mode(RANGES, "reusing");
+        self.held.fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            held.checked_add(len).filter(|&sum| sum <= self.reserved)
+        }).expect("reusing more bytes than the sparse reservation holds");
         tag::add(self.tag, len);
         tag::committed(len);
         // SAFETY: `[from, end)` is page-aligned inside this live reservation (checked above),
@@ -840,8 +857,9 @@ impl Region {
     ///
     /// # Safety
     ///
-    /// Nothing holds a reference into the ranges or reads them but through
-    /// [`crate::racy::copy_out`] (the pool's pins are none, its state words `Evicting`), and
+    /// Nothing holds a reference into the ranges. On Windows no reads may race eviction
+    /// or access decommitted pages before reuse. Elsewhere only [`crate::racy::copy_out`]
+    /// may race eviction (the pool's pins are none, its state words `Evicting`), and
     /// each range was made the process's with [`Region::reuse`] and not given back since.
     #[track_caller]
     pub unsafe fn evict(&self, ranges: &[Range<usize>]) -> Result<usize, MemError> {
@@ -852,12 +870,17 @@ impl Region {
                 self.tag, self.reserved,
             );
         }
-        self.by_ranges("evicting");
         let mut asked = 0usize;
         for range in ranges {
             self.checked_range(range.start, range.len(), "evicting");
-            asked += range.len();
+            asked = asked.checked_add(range.len()).expect("sparse eviction length overflow");
         }
+        // An empty batch has no ranges to account for. Like a zero-length reuse,
+        // it must leave an untouched reservation available for prefix growth.
+        if asked == 0 {
+            return Ok(0);
+        }
+        self.claim_mode(RANGES, "evicting");
         let held = self.held.load(Ordering::Acquire);
         assert!(
             asked <= held,
@@ -866,9 +889,6 @@ impl Region {
             self.tag,
             self.reserved,
         );
-        if asked == 0 {
-            return Ok(0);
-        }
         os::check_evict().map_err(|os| MemError::Evict { tag: self.tag, os })?;
         // SAFETY: each range is page-aligned inside this live sparse reservation (checked
         // above), and the caller says nothing references or reads them but atomically.
@@ -892,7 +912,7 @@ impl Region {
         let end = from.checked_add(len).filter(|&end| end <= self.reserved);
         match end {
             Some(end) if from % page == 0 && end % page == 0 => end,
-            _ => panic!(
+            Some(_) | None => panic!(
                 "{doing} bytes {from} to {} of a sparse {:?} region of {} reserved bytes: a range \
                  must be whole pages of {page} bytes inside the reservation",
                 from.saturating_add(len),
@@ -902,13 +922,18 @@ impl Region {
         }
     }
 
-    /// Panics unless this sparse region is counted by ranges: nothing committed past what its
-    /// reservation counted (all of it on Windows, none elsewhere).
+    /// Claim a sparse accounting mode before changing either counter.
     #[track_caller]
-    fn by_ranges(&self, doing: &str) {
-        let initial = if cfg!(windows) { self.reserved } else { 0 };
-        if self.committed() != initial {
-            self.mixed(doing);
+    fn claim_mode(&self, mode: u8, doing: &str) {
+        if self.sparse_mode.load(Ordering::Acquire) == mode {
+            return;
+        }
+        if let Err(chosen) = self.sparse_mode.compare_exchange(
+            UNCLAIMED, mode, Ordering::AcqRel, Ordering::Acquire,
+        ) {
+            if chosen != mode {
+                self.mixed(doing);
+            }
         }
     }
 

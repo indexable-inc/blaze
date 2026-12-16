@@ -1,5 +1,5 @@
-//! Model tests (docs/plan/design/model-checker.md) of the tagged lock-free stack every pool
-//! and the chunk cache move batches through: 2 or 3 threads under every interleaving to the
+//! Model tests (docs/plan/design/model-checker.md) of the stack shared by pools and the
+//! chunk cache. Pops serialize while pushes stay lock-free. We check every interleaving to the
 //! preemption bound and every value C11 lets a load read, against a sequential model (the
 //! multiset of indices on the stack or held).
 

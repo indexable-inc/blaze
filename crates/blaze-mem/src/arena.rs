@@ -344,16 +344,21 @@ impl<'a> ArenaLocal<'a> {
     /// Takes `layout`'s bytes, aligned, for as long as the arena lives.
     #[inline]
     pub fn try_alloc_layout(&self, layout: Layout) -> Result<NonNull<u8>, MemError> {
+        if layout.size() == 0 {
+            return Ok(NonNull::without_provenance(
+                layout.align().try_into().expect("nonzero alignment"),
+            ));
+        }
         if let Some(block) = NonNull::new(self.block.get()) {
-            let base = block.as_ptr() as usize;
-            let at = base + self.used.get();
-            if let Some(aligned) = crate::align::checked_align_up(at, layout.align())
-                && let Some(from) = aligned.checked_sub(base)
-                && let Some(end) = from.checked_add(layout.size())
-                && end <= BLOCK
-            {
-                self.used.set(end);
-                return Ok(offset(block, from));
+            let used = self.used.get();
+            let at = block.as_ptr().wrapping_add(used).addr();
+            let padding = crate::align::padding_for(at, layout.align());
+            if padding <= BLOCK - used {
+                let from = used + padding;
+                if layout.size() <= BLOCK - from {
+                    self.used.set(from + layout.size());
+                    return Ok(offset(block, from));
+                }
             }
         }
         self.refill(layout)
@@ -477,7 +482,8 @@ impl<'a> ArenaLocal<'a> {
     fn is_top(&self, ptr: NonNull<u8>, size: usize) -> bool {
         let block = self.block.get() as usize;
         let at = ptr.as_ptr() as usize;
-        block != 0
+        size != 0
+            && block != 0
             && at >= block
             && (block + self.used.get()).checked_sub(size) == Some(at)
     }
@@ -533,14 +539,12 @@ impl blaze_own::ExtendTop for ArenaLocal<'_> {
             return Ok(None);
         }
         let from = self.offset_in_block(ptr);
-        match from.checked_add(new.size()) {
-            Some(end) if end <= BLOCK => {
-                self.used.set(end);
-                // The local block's pointer, so the block's provenance covers its new bytes.
-                Ok(Some(NonNull::slice_from_raw_parts(offset(block, from), new.size())))
-            }
-            _ => Ok(None),
+        if new.size() > BLOCK - from {
+            return Ok(None);
         }
+        self.used.set(from + new.size());
+        // The local block's pointer, so the block's provenance covers its new bytes.
+        Ok(Some(NonNull::slice_from_raw_parts(offset(block, from), new.size())))
     }
 }
 
@@ -578,13 +582,12 @@ unsafe impl Allocator for ArenaLocal<'_> {
         old: Layout,
         new: Layout,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        if self.is_top(ptr, old.size())
-            && ptr.as_ptr().align_offset(new.align()) == 0
-            && let Some(end) = self.offset_in_block(ptr).checked_add(new.size())
-            && end <= BLOCK
-        {
-            self.used.set(end);
-            return Ok(NonNull::slice_from_raw_parts(ptr, new.size()));
+        if old.size() != 0 && old.align() == new.align() {
+            // SAFETY: grow owns this live allocation and cannot reduce its size. Use the
+            // block's provenance for the new tail, even if ptr came from a narrower borrow.
+            if let Some(block) = unsafe { blaze_own::ExtendTop::extend_top(self, ptr, old, new) }? {
+                return Ok(block);
+            }
         }
         let to = self.try_alloc_layout(new).map_err(|_| AllocError)?;
         // SAFETY: the caller says `ptr` is a live block of `old.size()` bytes; `to` is fresh

@@ -197,7 +197,7 @@ impl<T> Writer<'_, T> {
         let end = len.checked_add(count).filter(|&end| end <= column.max).ok_or_else(|| {
             MemError::Exhausted {
                 tag: column.tag(),
-                reserved: column.region.reserved(),
+                reserved: column.max * AppendVec::<T>::SIZE,
                 wanted: len.saturating_add(count).saturating_mul(AppendVec::<T>::SIZE),
             }
         })?;
@@ -272,18 +272,24 @@ impl<T> Writer<'_, T> {
     }
 
     /// Appends `make(0)`, `make(1)`, ... `make(count - 1)` with one publish; the first one's
-    /// index. If `make` panics, none is published and those made so far are leaked (the next
-    /// append writes over them).
+    /// index. If `make` unwinds, the unpublished prefix is dropped.
     pub fn try_extend_with(
         &mut self,
         count: usize,
         mut make: impl FnMut(usize) -> T,
     ) -> Result<u32, MemError> {
         let len = self.room(count)?;
+        let first = self.slot(len);
+        let mut initialized = mem::DropGuard::new(0usize, |n| {
+            // SAFETY: only this writer can reach these unpublished, initialized slots.
+            unsafe { core::ptr::slice_from_raw_parts_mut(first, n).drop_in_place() };
+        });
         for at in 0..count {
             // SAFETY: as in `try_append`, for each slot of the room `room` committed.
-            unsafe { self.slot(len + at).write(make(at)) };
+            unsafe { first.add(at).write(make(at)) };
+            *initialized += 1;
         }
+        mem::DropGuard::dismiss(initialized);
         self.publish(len + count);
         Ok(len as u32)
     }

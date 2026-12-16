@@ -4,8 +4,7 @@
 //!   pointer, addressing up to **32 GiB** in 8-byte slots (`offset << 3`, one ARM64 `add`
 //!   instruction). Reclaims the entire slab in one `deallocate` on drop.
 //! - [`Ref32<'id, T>`]: **4-byte** typed compressed pointer (`Option<Ref32<'_, T>>` is also
-//!   **4 bytes** via the `NonZeroU32` niche), invariant in `'id` so a reference can never be
-//!   dereferenced against the wrong arena.
+//!   **4 bytes** via the `NonZeroU32` niche), invariant in `'id` and `T`.
 //! - [`ArenaVec<'id, T, I = u16>`]: **8-byte** compressed vector for default `I = u16` (fits in
 //!   one 64-bit register; **12 bytes** for `I = u32`).
 
@@ -26,7 +25,7 @@ use crate::{
     brand::{Brand, DropWith},
     error::{AllocFailure, fail},
     indexed_vec::LenIdx,
-    raw::{is_zst, min_non_zero_cap},
+    raw::{growth_capacity, is_zst},
     spec::CloneSlice,
     vec::Refused,
 };
@@ -49,6 +48,8 @@ pub const MAX_ARENA_BYTES: usize = {
 /// Reserves the first 8 bytes (slot 0) so every real allocation has a non-zero 8-byte slot index
 /// (`NonZeroU32`), decoding in a single shift-add (`base + ((off as usize) << 3)`).
 ///
+/// Use a fresh brand for each slab. A copied brand cannot distinguish two slabs with
+/// overlapping slot ranges, even when their contents have different types.
 /// There is intentionally no `reset(&mut self)` reusing `'id`, because previously handed-out
 /// [`Ref32<'id, T>`] handles would otherwise become dangling or type-confused. To reclaim memory,
 /// drop `ArenaBase` and enter a fresh [`with_brand`](crate::with_brand) scope. Marked
@@ -177,12 +178,13 @@ impl<'id, A: Allocator> ArenaBase<'id, A> {
     ///
     /// # Safety
     ///
-    /// `off` must have been returned by [`ArenaBase::alloc_slot`] on this arena (guaranteed by
-    /// `'id` invariance) with alignment >= `align_of::<T>()` and size >= the accessed `T` range.
+    /// `off` must identify a slot allocated on this arena for `count` values of type `T`.
     #[inline(always)]
-    unsafe fn ptr_from_slot<T>(&self, off: NonZeroU32) -> NonNull<T> {
-        let byte_off = (off.get() as usize) << SLOT_SHIFT;
-        debug_assert!(byte_off >= SLOT_ALIGN && byte_off < self.cap);
+    unsafe fn ptr_from_slot<T>(&self, off: NonZeroU32, count: usize) -> NonNull<T> {
+        let byte_off = (off.get() as usize).checked_mul(SLOT_ALIGN).expect("arena offset overflow");
+        let available = self.top.get().checked_sub(byte_off).expect("slot outside arena");
+        assert!(count <= available / size_of::<T>().max(1), "slot extends past arena");
+        assert!(align_of::<T>() <= SLAB_ALIGN && byte_off % align_of::<T>() == 0, "misaligned arena slot");
         // SAFETY: `byte_off < self.cap`, so `self.base.add(byte_off)` is in-bounds of the slab
         // allocated by `self` and properly aligned for `T`.
         unsafe { self.base.add(byte_off).cast::<T>() }
@@ -205,7 +207,7 @@ impl<'id, A: Allocator> ArenaBase<'id, A> {
         let off = self.alloc_slot(Layout::new::<T>(), type_name::<T>())?;
         // SAFETY: `alloc_slot` returned a fresh, unaliased, `align_of::<T>()`-aligned slot of
         // `size_of::<T>()` bytes within `self`'s slab.
-        unsafe { self.ptr_from_slot::<T>(off).as_ptr().write(val) };
+        unsafe { self.ptr_from_slot::<T>(off, 1).as_ptr().write(val) };
         Ok(Ref32 { off, _brand: self.brand, _marker: PhantomData })
     }
 
@@ -217,15 +219,14 @@ impl<'id, A: Allocator> ArenaBase<'id, A> {
             // SAFETY: any aligned non-null pointer is valid for reading a zero-sized `T`.
             return unsafe { NonNull::<T>::dangling().as_ref() };
         }
-        // SAFETY: `r` carries this arena's invariant `'id`, so `r.off` was initialized by
-        // `self.alloc_ref32::<T>`; `&self` prevents concurrent `get_mut`.
-        unsafe { self.ptr_from_slot::<T>(r.off).as_ref() }
+        // SAFETY: assumes one slab per brand, so alloc_ref32 initialized this T.
+        // The shared borrow excludes get_mut.
+        unsafe { self.ptr_from_slot::<T>(r.off, 1).as_ref() }
     }
 
     /// Dereferences a 4-byte [`Ref32<'id, T>`] to an exclusive mutable reference.
     ///
-    /// Taking `&mut self` guarantees no other `get` or `get_mut` borrow on this arena is active,
-    /// keeping `Ref32: Copy` 100% sound.
+    /// Taking `&mut self` excludes other active borrows of this arena.
     #[blaze::cost(O(1))]
     #[inline(always)]
     pub fn get_mut<T>(&mut self, r: Ref32<'id, T>) -> &mut T {
@@ -234,9 +235,8 @@ impl<'id, A: Allocator> ArenaBase<'id, A> {
             // guarantees exclusive access.
             return unsafe { NonNull::<T>::dangling().as_mut() };
         }
-        // SAFETY: `r` carries this arena's invariant `'id`, so `r.off` was initialized by
-        // `self.alloc_ref32::<T>`; `&mut self` guarantees exclusive access across the arena.
-        unsafe { self.ptr_from_slot::<T>(r.off).as_mut() }
+        // SAFETY: assumes one slab per brand and exclusive access to this arena.
+        unsafe { self.ptr_from_slot::<T>(r.off, 1).as_mut() }
     }
 }
 
@@ -259,7 +259,9 @@ impl<A: Allocator> Drop for ArenaBase<'_, A> {
 pub struct Ref32<'id, T> {
     off: NonZeroU32,
     _brand: Brand<'id>,
-    _marker: PhantomData<T>,
+    // Copies can still read the original T after get_mut writes through another
+    // handle. Never let a copy shorten a reference lifetime inside T.
+    _marker: PhantomData<(T, fn(T) -> T)>,
 }
 
 impl<T> Copy for Ref32<'_, T> {}
@@ -402,9 +404,8 @@ impl<'id, T, I: LenIdx> ArenaVecIdx<'id, T, I> {
         match NonZeroU32::new(self.off) {
             None => NonNull::dangling(),
             Some(slot) => {
-                // SAFETY: `self.off` was allocated by `arena.alloc_slot` for `Layout::array::<T>(cap)`
-                // (guaranteed by `'id` invariance).
-                unsafe { arena.ptr_from_slot::<T>(slot) }
+                // SAFETY: assuming one slab per brand, this vector owns the allocated array.
+                unsafe { arena.ptr_from_slot::<T>(slot, self.capacity()) }
             }
         }
     }
@@ -491,22 +492,12 @@ impl<'id, T, I: LenIdx> ArenaVecIdx<'id, T, I> {
         }
         debug_assert!(!is_zst::<T>() && required > self.capacity());
 
-        let target = if exact {
+        let target_cap = if exact {
             required
         } else {
-            let doubled = self.capacity().saturating_mul(2).min(I::MAX_USIZE);
-            required.max(doubled).max(min_non_zero_cap::<T>()).min(I::MAX_USIZE)
+            growth_capacity::<T>(self.capacity(), required).min(I::MAX_USIZE)
         };
-        let (target_cap, layout) = match Layout::array::<T>(target) {
-            Ok(layout) => (target, layout),
-            Err(_) if !exact && target > required => {
-                let Ok(layout) = Layout::array::<T>(required) else {
-                    return Err(overflow);
-                };
-                (required, layout)
-            }
-            Err(_) => return Err(overflow),
-        };
+        let layout = Layout::array::<T>(target_cap).map_err(|_| overflow)?;
         let target_idx = I::from_usize(target_cap).ok_or(overflow)?;
 
         // Bump-allocate a fresh slice in `arena` and copy existing elements; old slice stays in
@@ -515,7 +506,7 @@ impl<'id, T, I: LenIdx> ArenaVecIdx<'id, T, I> {
         if len > 0 {
             let old_ptr = self.data_ptr(arena).as_ptr();
             // SAFETY: `new_slot` was just allocated by `arena.alloc_slot` with `layout`.
-            let new_ptr = unsafe { arena.ptr_from_slot::<T>(new_slot) }.as_ptr();
+            let new_ptr = unsafe { arena.ptr_from_slot::<T>(new_slot, target_cap) }.as_ptr();
             // SAFETY: `old_ptr` holds `len` initialized `T`s; `new_ptr` is a freshly allocated
             // non-overlapping block with room for `target_cap >= len` elements.
             unsafe { ptr::copy_nonoverlapping(old_ptr, new_ptr, len) };

@@ -6,7 +6,7 @@
 //!
 //! Zero `unsafe` code; all allocation lives inside [`UnmanagedVecIdx`].
 
-use core::{alloc::Allocator, fmt, mem};
+use core::{alloc::Allocator, fmt, mem::DropGuard};
 
 use crate::{
     brand::{BrandedAlloc, DropWith, LinearGuard},
@@ -20,9 +20,9 @@ const LISTS_WHAT: &str = "UnmanagedLists items (row ends are u32: at most u32::M
 
 #[inline]
 fn end_of(len: usize, additional: usize) -> Result<u32, AllocFailure> {
-    len.checked_add(additional)
-        .and_then(|end| u32::try_from(end).ok())
-        .ok_or(AllocFailure::CapacityOverflow { what: LISTS_WHAT, len, additional })
+    let overflow = || AllocFailure::CapacityOverflow { what: LISTS_WHAT, len, additional };
+    let end = len.checked_add(additional).ok_or_else(overflow)?;
+    u32::try_from(end).map_err(|_| overflow())
 }
 
 /// Branded, linear, zero-stored-allocator ragged lists (**32 bytes**, `Option<Self>` = **32 bytes**).
@@ -33,8 +33,8 @@ fn end_of(len: usize, additional: usize) -> Result<u32, AllocFailure> {
 ///
 /// # Invariants
 ///
-/// - `ends` is non-decreasing and its last element equals `items.len()` (or `ends` and `items`
-///   are both empty).
+/// - `ends` is non-decreasing. Only the prefix through the last end is committed, even
+///   if the caller forgets an open row.
 #[blaze::linear]
 pub struct UnmanagedLists<'id, T> {
     items: UnmanagedVecIdx<'id, T, u32>,
@@ -88,19 +88,20 @@ impl<'id, T> UnmanagedLists<'id, T> {
     /// Total number of elements across all rows.
     #[inline]
     pub fn items_len(&self) -> usize {
-        self.items.len()
+        self.start(self.len())
     }
 
     /// All elements concatenated in row order.
     #[inline]
     pub fn items(&self) -> &[T] {
-        self.items.as_slice()
+        &self.items[..self.items_len()]
     }
 
     /// Mutable view of all elements concatenated in row order (row boundaries stay fixed).
     #[inline]
     pub fn items_mut(#[blaze::consumes] &mut self) -> &mut [T] {
-        self.items.as_mut_slice()
+        let len = self.items_len();
+        &mut self.items[..len]
     }
 
     /// Exclusive `u32` end offsets of each row inside [`UnmanagedLists::items`].
@@ -112,6 +113,11 @@ impl<'id, T> UnmanagedLists<'id, T> {
     #[inline]
     fn start(&self, row: usize) -> usize {
         if row == 0 { 0 } else { self.ends[row - 1] as usize }
+    }
+
+    fn discard_unfinished_row(&mut self) {
+        let len = self.items_len();
+        self.items.truncate(len);
     }
 
     /// Row `row`'s elements, or `None` if `row >= self.len()`.
@@ -160,7 +166,7 @@ impl<'id, T> UnmanagedLists<'id, T> {
     }
 
     /// Appends a row cloned from `slice`, returning its row index; leaves `self` unchanged on
-    /// allocation or `u32` end overflow failure.
+    /// allocation failure, `u32` end overflow or a panic during cloning.
     pub fn try_push_slice<A: Allocator>(
         &mut self,
         alloc: &BrandedAlloc<'id, A>,
@@ -169,15 +175,16 @@ impl<'id, T> UnmanagedLists<'id, T> {
     where
         T: Clone,
     {
+        self.discard_unfinished_row();
         let start = self.items.len();
         let end = end_of(start, slice.len())?;
         self.ends.try_reserve(alloc, 1)?;
-        self.items.try_extend_from_slice(alloc, slice)?;
+        // The vector commits each successful clone. Roll back the whole row on unwind.
+        let mut cut = DropGuard::new(&mut self.items, |items| items.truncate(start));
+        cut.try_extend_from_slice(alloc, slice)?;
         let row = self.ends.len();
-        if self.ends.try_push(alloc, end).is_err() {
-            self.items.truncate(start);
-            unreachable!("UnmanagedLists: end room was reserved before pushing slice");
-        }
+        self.ends.try_push(alloc, end).map_err(|refused| refused.why)?;
+        let _ = DropGuard::dismiss(cut);
         Ok(row)
     }
 
@@ -202,15 +209,7 @@ impl<'id, T> UnmanagedLists<'id, T> {
         alloc: &BrandedAlloc<'id, A>,
         items: impl IntoIterator<Item = T>,
     ) -> Result<usize, AllocFailure> {
-        struct Cut<'v, 'id, T> {
-            items: &'v mut UnmanagedVecIdx<'id, T, u32>,
-            start: usize,
-        }
-        impl<T> Drop for Cut<'_, '_, T> {
-            fn drop(&mut self) {
-                self.items.truncate(self.start);
-            }
-        }
+        self.discard_unfinished_row();
         self.ends.try_reserve(alloc, 1)?;
         let iter = items.into_iter();
         let (lower, _) = iter.size_hint();
@@ -220,25 +219,23 @@ impl<'id, T> UnmanagedLists<'id, T> {
             self.items.try_reserve(alloc, lower)?;
         }
         let max_items = u32::MAX as usize;
-        let cut = Cut { items: &mut self.items, start };
+        let mut cut = DropGuard::new(&mut self.items, |items| items.truncate(start));
         for item in iter {
-            if cut.items.len() >= max_items {
+            if cut.len() >= max_items {
                 return Err(AllocFailure::CapacityOverflow {
                     what: LISTS_WHAT,
                     len: start,
-                    additional: cut.items.len().saturating_sub(start).saturating_add(1),
+                    additional: cut.len().saturating_sub(start).saturating_add(1),
                 });
             }
-            if let Err(refused) = cut.items.try_push(alloc, item) {
+            if let Err(refused) = cut.try_push(alloc, item) {
                 return Err(refused.why);
             }
         }
-        let end = end_of(cut.items.len(), 0)?;
-        mem::forget(cut);
+        let end = end_of(cut.len(), 0)?;
         let row = self.ends.len();
-        if self.ends.try_push(alloc, end).is_err() {
-            unreachable!("UnmanagedLists: end room was reserved before pushing row");
-        }
+        self.ends.try_push(alloc, end).map_err(|refused| refused.why)?;
+        let _ = DropGuard::dismiss(cut);
         Ok(row)
     }
 
@@ -264,6 +261,7 @@ impl<'id, T> UnmanagedLists<'id, T> {
         #[blaze::consumes] &'a mut self,
         alloc: &'a BrandedAlloc<'id, A>,
     ) -> Result<UnmanagedOpenRow<'a, 'id, T, A>, AllocFailure> {
+        self.discard_unfinished_row();
         self.ends.try_reserve(alloc, 1)?;
         Ok(UnmanagedOpenRow { lists: self, alloc })
     }
@@ -312,7 +310,7 @@ impl<'id, T> UnmanagedLists<'id, T> {
     /// Iterates over all rows as `&[T]` slices in push order.
     #[inline]
     pub fn iter(&self) -> Iter<'_, T> {
-        Iter::over(self.items.as_slice(), self.ends.as_slice())
+        Iter::over(self.items(), self.ends.as_slice())
     }
 
     /// Consumes the lists, dropping all elements and freeing both backing buffers in `alloc`
@@ -389,7 +387,7 @@ impl<'a, 'id, T, A: Allocator> UnmanagedOpenRow<'a, 'id, T, A> {
 
 impl<T, A: Allocator> Drop for UnmanagedOpenRow<'_, '_, T, A> {
     fn drop(&mut self) {
-        let end = self.lists.items.len() as u32;
+        let end = u32::try_from(self.lists.items.len()).expect("UnmanagedLists length is stored in u32");
         if self.lists.ends.try_push(self.alloc, end).is_err() {
             unreachable!("UnmanagedLists: end room was reserved when opening row");
         }
@@ -423,8 +421,7 @@ impl<T: fmt::Debug> fmt::Debug for UnmanagedLists<'_, T> {
 impl<T: PartialEq> PartialEq<UnmanagedLists<'_, T>> for UnmanagedLists<'_, T> {
     #[inline]
     fn eq(&self, other: &UnmanagedLists<'_, T>) -> bool {
-        self.ends.as_slice() == other.ends.as_slice()
-            && self.items.as_slice() == other.items.as_slice()
+        self.ends.as_slice() == other.ends.as_slice() && self.items() == other.items()
     }
 }
 

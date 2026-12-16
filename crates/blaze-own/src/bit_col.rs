@@ -2,9 +2,8 @@
 //! ([`UnmanagedSmallTagCol`], [`FrameSmallTagCol`]) columns.
 //!
 //! - [`UnmanagedBitCol<'id>`] / [`FrameBitCol<'a>`] pack 1 bit per row into a single
-//!   vector of `u64` words (8x denser than `Vec<bool>`), keeping
-//!   unused high bits in the final partial word zeroed so word-parallel operations (`count_ones`,
-//!   `iter_ones`, `and_with`, `or_with`) process 64 rows per instruction without tail masking.
+//!   vector of `u64` words (8x denser than `Vec<bool>`). Logical reads ignore padding in the
+//!   final word because `BitColViewMut` permits raw word writes.
 //! - [`UnmanagedSmallTagCol<'id, BITS>`] / [`FrameSmallTagCol<'a, BITS>`] pack 1-, 2-, or 4-bit
 //!   tags (64, 32, or 16 tags per `u64` word) for compact enum discriminants and pattern-type
 //!   columns.
@@ -53,12 +52,26 @@ fn bit_set_in(words: &mut [u64], len: usize, i: usize, val: bool, who: &'static 
 }
 
 #[inline]
-fn bit_count_ones_in(words: &[u64]) -> usize {
-    let mut total = 0usize;
-    for &w in words {
-        total += w.count_ones() as usize;
-    }
-    total
+pub(crate) const fn tail_mask(len: usize) -> u64 {
+    let rem = len & 63;
+    if rem == 0 { u64::MAX } else { low_bits_mask(rem) }
+}
+
+#[inline]
+pub(crate) fn masked_words(words: &[u64], len: usize) -> impl Iterator<Item = u64> + '_ {
+    let (full, partial) = words.split_at(len / 64);
+    let tail = (len & 63 != 0).then(|| partial[0] & tail_mask(len));
+    full.iter().copied().chain(tail)
+}
+
+#[inline]
+pub(crate) fn bit_count_ones_in(words: &[u64], len: usize) -> usize {
+    masked_words(words, len).map(|word| word.count_ones() as usize).sum()
+}
+
+#[inline]
+pub(crate) fn bit_eq(a: &[u64], b: &[u64], len: usize) -> bool {
+    masked_words(a, len).eq(masked_words(b, len))
 }
 
 #[track_caller]
@@ -86,6 +99,7 @@ fn bit_or_in(dst: &mut [u64], dst_len: usize, src: &[u64], src_len: usize, who: 
 #[derive(Clone, Debug)]
 pub struct OnesIter<'a> {
     words: &'a [u64],
+    tail_mask: u64,
     next_word: usize,
     current: u64,
 }
@@ -101,6 +115,9 @@ impl Iterator for OnesIter<'_> {
             }
             self.current = self.words[self.next_word];
             self.next_word += 1;
+            if self.next_word == self.words.len() {
+                self.current &= self.tail_mask;
+            }
         }
         let tz = self.current.trailing_zeros() as usize;
         self.current &= self.current - 1;
@@ -124,7 +141,7 @@ impl FusedIterator for OnesIter<'_> {}
 /// Branded, linear, zero-stored-allocator bit-packed `bool` column (**24 bytes**).
 ///
 /// Packs 1 bit per row into a single [`UnmanagedVecIdx<'id, u64, u32>`] (8x smaller than `Vec<bool>`),
-/// keeping unused high bits in the final partial word zeroed. Consume via
+/// ignoring unused high bits in the final partial word. Consume via
 /// [`UnmanagedBitCol::free`] or [`DropWith::drop_with`] with `&BrandedAlloc<'id, A>`.
 #[blaze::linear]
 pub struct UnmanagedBitCol<'id> {
@@ -253,8 +270,9 @@ macro_rules! impl_bit_col {
                 let bit = len & 63;
                 if bit == 0 {
                     self.words.try_push($arg, u64::from(val)).map_err(|r| r.why)?;
-                } else if val {
-                    self.words[len >> 6] |= 1u64 << bit;
+                } else {
+                    let word = &mut self.words[len >> 6];
+                    *word = (*word & low_bits_mask(bit)) | (u64::from(val) << bit);
                 }
                 self.len = next_len;
                 Ok(())
@@ -329,7 +347,7 @@ macro_rules! impl_bit_col {
             #[blaze::cost(O(n), space = O(1))]
             #[inline]
             pub fn count_ones(&self) -> usize {
-                bit_count_ones_in(self.words.as_slice())
+                bit_count_ones_in(self.words.as_slice(), self.len())
             }
 
             #[blaze::cost(O(n), space = O(1))]
@@ -340,7 +358,7 @@ macro_rules! impl_bit_col {
 
             #[inline]
             pub fn iter_ones(&self) -> OnesIter<'_> {
-                OnesIter { words: self.words.as_slice(), next_word: 0, current: 0 }
+                OnesIter { words: self.words.as_slice(), tail_mask: tail_mask(self.len()), next_word: 0, current: 0 }
             }
 
             #[blaze::cost(O(n), space = O(1))]
@@ -373,7 +391,7 @@ macro_rules! impl_bit_col {
         impl PartialEq<$col<'_>> for $col<'_> {
             #[inline]
             fn eq(&self, other: &$col<'_>) -> bool {
-                self.len == other.len && self.words.as_slice() == other.words.as_slice()
+                self.len == other.len && bit_eq(self.words(), other.words(), self.len())
             }
         }
 

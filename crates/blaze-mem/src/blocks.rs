@@ -6,9 +6,9 @@
 //!
 //! A size class reserves its own region the first time a block of it is taken
 //! ([`CLASS_BYTES`] of address space, nothing committed) and carves it in order; a block given
-//! back goes on its class's lock-free stack and is the next one taken there, already backed by
-//! pages. Pages go back to the kernel under a bound, the reservation and the commit kept, so
-//! the fast path stays one compare-and-swap ([`Region::purge`], [`Region::reuse`]):
+//! back goes on its class's stack and is the next one taken there, already backed by
+//! pages. Pages go back to the kernel under a bound while the reservation stays mapped
+//! ([`Region::purge`], [`Region::reuse`]):
 //!
 //! - A block of at least [`AT_ONCE`] gives its pages back as it is given, onto the class's
 //!   cold stack.
@@ -40,9 +40,8 @@
 //! pages; a recycled one holds what its last owner left, and is cleared only for a caller that
 //! asks ([`Fill::Zeroed`]).
 //!
-//! Cost: a warm take or give is one compare-and-swap on the class's stack and a thread-local
-//! count; carving is one `fetch_add`, plus a commit system call every quarter of what the class
-//! has committed; a large block's give is a system call, and a cold take faults its pages in.
+//! Warm takes serialize pops per stack. A warm give pushes with a compare-and-swap.
+//! Carving commits the block and its link before claiming the index by compare-and-swap.
 
 use core::{fmt, marker::PhantomData, mem, ops::Deref, ptr::NonNull};
 // The classes and a class's scratch region are made once for the process (a class is a
@@ -109,7 +108,7 @@ pub const KEEP: usize = 4 << 20;
 /// counts: a class's count is short of the truth by at most this per thread.
 pub const GATHER: usize = 64 << 10;
 
-/// Blocks one step of a trim takes off the warm stack with one compare-and-swap.
+/// Blocks one step of a trim takes off the warm stack in one batch.
 pub const TRIM_STEP: usize = 512;
 
 /// The steps of one trim at most: its bound (`bounded-progress`), 32,768 blocks, whose
@@ -297,7 +296,11 @@ impl Class {
     /// [`CLASS`] (`None` for one of its own), its committed bytes held by no owner counted to
     /// `free`.
     fn new(size: usize, space: usize, slot: Option<usize>, free: Tag) -> Result<Class, MemError> {
-        let max = (space / size).max(1) as u32;
+        let max = u32::try_from((space / size).max(1)).map_err(|_| MemError::TooLarge {
+            tag: free,
+            what: "a block class's slot count",
+            wanted: space / size,
+        })?;
         Ok(Class {
             size,
             free,
@@ -367,19 +370,11 @@ impl Class {
 
     /// A block never handed out, committed, so zero.
     fn carve(&self) -> Result<NonNull<u8>, MemError> {
-        let index = self.carved.0.fetch_add(1, Ordering::Relaxed);
-        if index >= self.max {
-            self.carved.0.fetch_min(self.max, Ordering::Relaxed);
-            return Err(MemError::Exhausted {
-                tag: Tag::Chunks,
-                reserved: self.region.reserved(),
-                wanted: (index as usize).saturating_add(1).saturating_mul(self.size),
-            });
-        }
-        let end = (index as usize + 1) * self.size;
-        self.region.ensure(end)?;
-        // SAFETY: `index` came from the `fetch_add` just now: no other thread has it.
-        unsafe { self.links.init(index) }?;
+        // SAFETY: this is the sole cursor for the class. Class::new reserves max links
+        // and max * size bytes, bounded by space or one nonzero block, whichever is larger.
+        let (index, _) = unsafe {
+            crate::pool::carve_committed(&self.carved.0, 1, self.max, &self.region, self.size, &self.links)
+        }?;
         // Committed (counted to `free` by the region), now its taker's: the taker counts it.
         tag::sub(self.free, self.size);
         Ok(self.region.at(index as usize * self.size))
@@ -866,7 +861,7 @@ pub struct Owned {
 }
 
 // SAFETY: an `Owned` is the one name of its bytes (a block is on its class's free stack or in
-// exactly one `Owned`, never both), and its class is shared through atomics and a lock-free
+// exactly one `Owned`, never both), and its class is shared through atomics and a synchronized
 // stack, so it may move to and be read from any thread.
 unsafe impl Send for Owned {}
 // SAFETY: as for `Send`: `&Owned` hands out only the address and the length.
@@ -1153,12 +1148,16 @@ impl Kept {
             let to = self.class(new).map_err(|_| core::alloc::AllocError)?;
             if core::ptr::eq(from, to) {
                 let size = from.size();
+                // Recover the full class block even when the caller reborrowed only
+                // the bytes of its old layout.
+                let offset = ptr.addr().get() - from.region.base().addr().get();
+                let block = from.region.at(offset);
                 if fill == Fill::Zeroed && size > old.size() {
                     // SAFETY: the caller exclusively owns the entire class block, including
                     // the spare capacity beyond the requested new size.
-                    unsafe { ptr.add(old.size()).write_bytes(0, size - old.size()) };
+                    unsafe { block.add(old.size()).write_bytes(0, size - old.size()) };
                 }
-                return Ok(NonNull::slice_from_raw_parts(ptr, size));
+                return Ok(NonNull::slice_from_raw_parts(block, size));
             }
         }
         let made = self.made(new, fill)?;

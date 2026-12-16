@@ -43,17 +43,19 @@ pub(crate) const fn is_zst<T>() -> bool {
     size_of::<T>() == 0
 }
 
-/// The least capacity a buffer grows to first: std's choice, few reallocations for small
-/// buffers without wasting memory on large elements.
+/// Clamp speculative growth, leaving an oversized request for Layout::array to reject.
+/// Each element's size is a multiple of its alignment, so no extra padding is needed.
 #[inline(always)]
-pub(crate) const fn min_non_zero_cap<T>() -> usize {
-    if size_of::<T>() == 1 {
+pub(crate) fn growth_capacity<T>(cap: usize, required: usize) -> usize {
+    let minimum = if size_of::<T>() == 1 {
         8
     } else if size_of::<T>() <= 1024 {
         4
     } else {
         1
-    }
+    };
+    let limit = (isize::MAX as usize) / size_of::<T>().max(1);
+    cap.saturating_mul(2).max(minimum).min(limit).max(required)
 }
 
 impl<T, A: Allocator> RawBuf<T, A> {
@@ -139,13 +141,13 @@ impl<T, A: Allocator> RawBuf<T, A> {
         Some(unsafe { Layout::array::<T>(self.cap).unwrap_unchecked() })
     }
 
-    /// Whether `additional` more values fit after `len`.
+    /// Whether fitting `additional` more values after `len` requires growth.
     #[inline]
     pub fn needs_to_grow(&self, len: usize, additional: usize) -> bool {
-        additional > self.cap.wrapping_sub(len)
+        len > self.cap || additional > self.cap - len
     }
 
-    /// Room for `additional` more values after `len`, growing to at least twice the capacity,
+    /// Room for `additional` more values after `len`, doubling up to the layout limit,
     /// so pushes cost amortized constant time.
     #[inline]
     pub fn try_reserve(&mut self, len: usize, additional: usize) -> Result<(), AllocFailure> {
@@ -169,7 +171,7 @@ impl<T, A: Allocator> RawBuf<T, A> {
         let cap = if exact {
             required
         } else {
-            required.max(self.cap.saturating_mul(2)).max(min_non_zero_cap::<T>())
+            growth_capacity::<T>(self.cap, required)
         };
         self.grow_to(cap, overflow)
     }

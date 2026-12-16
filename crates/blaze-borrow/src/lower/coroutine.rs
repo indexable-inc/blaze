@@ -53,8 +53,8 @@
 //!   (core/src/future/future.rs:113): its result does not borrow the pin, so the pin is not related
 //!   to `r`. `Self::Output` may hold some of the future's own lifetimes. For an `async fn`'s
 //!   call, `r` is related from its written return type at the call (await_call.rs
-//!   `awaited_shadow`). For an async block of this body, `r` and `fut` are made equal: that is
-//!   the block's own contract, every capture outliving its output (`run_async`). A value with no
+//!   `awaited_shadow`). For an async block of this body, `r` uses the output slots after
+//!   the captures, whose requirements are proved by the maker. A value with no
 //!   position needs nothing. Anything else is refused by name ([`Form::AwaitValueUnrelated`],
 //!   `await_unrelated`). Making `fut` and `r` equal is not what the impl states: an opaque is
 //!   one position holding every capture, so the value took the arguments' borrows. The task
@@ -74,7 +74,7 @@ use blaze_flow::flow::{BorrowKind, Flow, FlowBuilder, Local, Operand, Origin, Pl
 use blaze_typeck::{BodyView, CaptureKind, Checked, ClosureKind, Expr, ExprId, ItemKey, Mutbl, PNode, PTy, PatId, PortableTys, Range};
 
 use crate::lower::identity::{Identity, Role};
-use crate::lower::{At, AwaitUnrelated, BodyOut, External, Facts, Form, Lower, LowerFacts, MOST_POSITIONS, Refusal, Region, Task, TyD, range_of};
+use crate::lower::{At, AwaitUnrelated, BodyOut, External, Facts, Form, Lower, LowerFacts, Refusal, Region, Task, TyD, range_of};
 
 /// An async block's body lowered as its own flow.
 pub struct LoweredAsync<A: Allocator + Copy> {
@@ -137,9 +137,10 @@ fn lower_async_with<A: Allocator + Copy, F: Facts, R: crate::lower::one_call::Ca
     let expr = body.exprs.get(block.ix()).ok_or(malformed)?;
     let (inner, closure_params) = if let Expr::AsyncBlock { body: inner, .. } = expr {
         (*inner, None)
-    } else if let Expr::Closure { is_async: true, params, body: inner, .. } = expr
-        && !R::RELATES
-    {
+    } else if let Expr::Closure { is_async: true, params, body: inner, .. } = expr {
+        if R::RELATES {
+            return Err(malformed);
+        }
         // Async closure witnesses include the call future's parameters as well as its
         // captures so the exact Send/Sync interior only keeps those crossing an await.
         let params = body.pat_lists.get(params.range()).ok_or(malformed)?;
@@ -356,43 +357,33 @@ fn parts_with<A: Allocator + Copy>(
     let range = lowered.range;
     let refuse = |form: Form| Refusal { form, range };
     let flow = &lowered.flow;
-    if lowered.local_ty.len() != flow.locals as usize || lowered.local_wrap.len() != flow.locals as usize {
+    if flow.args >= flow.locals || lowered.local_ty.len() != flow.locals as usize || lowered.local_wrap.len() != flow.locals as usize {
         return Err(refuse(Form::Malformed));
     }
     let saved = blaze_flow::suspend::saved(flow, alloc).map_err(|_| refuse(Form::Bound))?;
     let record = ck.types.view();
     let mut parts: Vec<InteriorPart, A> = Vec::new_in(alloc);
-    // The saved locals; the arguments are the captures, taken below by their kind.
-    for l in flow.args + 1..flow.locals {
-        if !every_local && !saved.is_saved(Local(l)) {
+    // run_async lays the Places captures as arguments with exactly the wrap
+    // dictated by their mode. The unpolled state holds every one of them.
+    for l in 1..flow.locals {
+        if l > flow.args && !every_local && !saved.is_saved(Local(l)) {
             continue;
         }
         let ty = lowered.local_ty[l as usize];
         record.get(ty).ok_or(refuse(Form::Malformed))?;
         parts.push(InteriorPart { ty, wrap: lowered.local_wrap[l as usize] });
     }
-    // The captures: the captured PLACES' types by how each field holds its place (the
-    // Reference, "Async blocks": captures as closures do; RFC 2229), the auto-trait answer
-    // rustc gives. Read under `Places` whatever `ActiveEnv` is: the saved locals above are the
-    // same under either layout (each is a block local; none is a capture argument), so the
-    // interior is the places' before the build lays them (blaze-typeck env_fields.rs). An
-    // owner the place analysis did not decide gives its whole-binding rows.
-    for f in ck.env_fields_by::<blaze_typeck::Places>(block) {
-        let ty = f.place_ty(ck).ok_or(refuse(Form::Malformed))?;
-        record.get(ty).ok_or(refuse(Form::Malformed))?;
-        let wrap = match f.how {
-            CaptureKind::ByValue => None,
-            CaptureKind::ByRef => Some(Mutbl::Not),
-            CaptureKind::ByMutRef => Some(Mutbl::Mut),
-        };
-        parts.push(InteriorPart { ty, wrap });
-    }
-    // A binding the layout still moves whole beside its places (blaze-typeck env_fields.rs
-    // `moved_whole_beside_places`): what the state holds until the stage-2 switch.
-    for p in ck.moved_whole_beside_places(block) {
-        let ty = *ck.local_ty.get(p.ix()).ok_or(refuse(Form::Malformed))?;
-        record.get(ty).ok_or(refuse(Form::Malformed))?;
-        parts.push(InteriorPart { ty, wrap: None });
+    // While the layout still moves whole bindings beside places, include every
+    // by-value binding of this owner. An exact whole place duplicates
+    // the same (ty, None) above, so dedup handles it without a per-binding place scan.
+    if !<blaze_typeck::ActiveEnv as blaze_typeck::EnvRule>::PLACES && !ck.capture_places_of(block).is_empty() {
+        for f in crate::lower::grain::whole_fields(ck, block) {
+            if f.how == CaptureKind::ByValue {
+                let ty = *ck.local_ty.get(f.base.ix()).ok_or(refuse(Form::Malformed))?;
+                record.get(ty).ok_or(refuse(Form::Malformed))?;
+                parts.push(InteriorPart { ty, wrap: None });
+            }
+        }
     }
     parts.sort_unstable();
     parts.dedup();
@@ -414,12 +405,32 @@ fn interior_with<A: Allocator + Copy>(
     if out.view().len() < record.len() {
         return Err(refuse(Form::InteriorTable));
     }
-    let mut tys: Vec<PTy, A> = Vec::with_capacity_in(parts.len(), alloc);
-    for p in parts.iter() {
-        let node = record.get(p.ty).ok_or(refuse(Form::InteriorTable))?;
-        if out.view().get(p.ty) != Some(node) {
+    // Equal root nodes can point at different children (including different list
+    // contents at the same offset). Validate only the reachable DAG, once, before
+    // interning any wrappers that could occupy a missing child index.
+    let target = out.view();
+    let mut todo: Vec<PTy, A> = Vec::new_in(alloc);
+    todo.extend(parts.iter().map(|p| p.ty));
+    let mut seen = blaze_own::BTreeSet::new_in(alloc);
+    let mut children: Vec<PTy, A> = Vec::new_in(alloc);
+    while let Some(ty) = todo.pop() {
+        if !seen.insert(ty) {
+            continue;
+        }
+        let node = record.node(ty).map_err(|_| refuse(Form::InteriorTable))?;
+        if target.get(ty) != Some(&node) {
             return Err(refuse(Form::InteriorTable));
         }
+        let start = todo.len();
+        record.children_of(node, &mut todo).map_err(|_| refuse(Form::InteriorTable))?;
+        children.clear();
+        target.children_of(node, &mut children).map_err(|_| refuse(Form::InteriorTable))?;
+        if todo[start..] != children[..] {
+            return Err(refuse(Form::InteriorTable));
+        }
+    }
+    let mut tys: Vec<PTy, A> = Vec::with_capacity_in(parts.len(), alloc);
+    for p in parts.iter() {
         let t = match p.wrap {
             Some(m) => out.intern(PNode::Ref(m, p.ty)).map_err(|_| refuse(Form::Bound))?,
             None => p.ty,
@@ -460,8 +471,9 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         let ck = self.ck;
         // The block's captures, in environment-field order: argument `1 + k` is field `k`.
         self.env_now.clear();
+        self.captures_index.clear();
         self.field_places.clear();
-        for f in ck.env_fields_by::<blaze_typeck::Places>(block) {
+        for f in crate::lower::grain::capture_fields(ck, block) {
             self.env_now.push(f);
         }
         let is_async_fn_root = block == self.body.root && self.body.coroutine.is_some();
@@ -475,20 +487,19 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         // the order `Lower::npos` of `PNode::Future` counts and `closure_value` lays them in. An
         // async block is polled through `Pin<&mut Self>` and owns its captures, so no capture
         // is reached through a per-call environment reference (closure.rs `External::Env`).
-        let mut value_at = 0u32;
         for k in 0..self.env_now.len() {
             let f = self.env_now[k];
             let kind = f.how;
             let l = Local(1 + k as u32);
-            let first = self.origs.len() as u32;
+            let first = self.origs.len();
             // Polling owns the environment just like an FnOnce call.
             let through = Self::field_through(kind, ClosureKind::FnOnce).0;
             self.bind_upvar(block, k as u32, f, through)?;
-            let made = self.origs.len() as u32;
-            for o in first..made {
-                externals.push((self.origs[o as usize], External::Capture(value_at + (o - first))));
+            // Captures are the first locals laid, so their position is the origin row.
+            for o in first..self.origs.len() {
+                let Ok(slot) = u32::try_from(o) else { return self.refuse(Form::Bound, block) };
+                externals.push((self.origs[o], External::Capture(slot)));
             }
-            value_at += made - first;
             self.vars.push(l);
         }
         // The return place is the block output, with one placeholder per position.
@@ -516,15 +527,10 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         }
         if is_async_fn_root {
             self.async_fn_root(block)?;
-        } else if !owner_slots {
-            if (all - upvar_origins) as u64 * upvar_origins as u64 > u64::from(MOST_POSITIONS) {
-                return self.refuse(Form::Bound, block);
-            }
-            for u in 0..upvar_origins {
-                for o in upvar_origins..all {
-                    self.b.known(self.origs[u], self.origs[o]);
-                }
-            }
+        } else if R::RELATES && !owner_slots {
+            // Only the erased witness uses positions. It consumes no region facts.
+            // A checking rule must carry output slots for the maker to prove.
+            return self.refuse(Form::SigUnaligned, block);
         }
         // Async closure parameters: allocated as locals past `flow.args` so `blaze_flow::saved`
         // tracks whether each parameter crosses a suspension and `parts_with` includes saved
@@ -540,9 +546,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                 let pl = self.place_of(l);
                 self.b.assign(pl, Operand::Const, self.span(block));
                 self.vars.push(l);
-                if let Some(blaze_typeck::Pat::Bind { ann, sub: None, .. }) = self.body.pats.get(p.ix())
-                    && ann.by_ref.is_none()
-                {
+                if matches!(self.body.pats.get(p.ix()), Some(blaze_typeck::Pat::Bind { ann, sub: None, .. }) if ann.by_ref.is_none()) {
                     if !self.set_pat_local(p, l.0) {
                         return self.refuse_pat(Form::Malformed, p);
                     }
@@ -571,11 +575,12 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         }
         // The awaited value's own positions, when the operand is a call related through its
         // written return type (await_call.rs `awaited_shadow`); else why not.
-        let shadow = if let (Some(&(p, w)), At::Place(q)) = (self.awaited.last(), v.at) && p == q {
-            self.awaited.pop();
-            w
-        } else {
-            Err((AwaitUnrelated::NotACall, None))
+        let shadow = match (self.awaited.last().copied(), v.at) {
+            (Some((p, w)), At::Place(q)) if p == q => {
+                self.awaited.pop();
+                w
+            }
+            (None | Some(_), At::Const | At::Place(_)) => Err((AwaitUnrelated::NotACall, None)),
         };
         if self.async_root.is_none() {
             return self.refuse(Form::Await, e);
@@ -678,9 +683,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
     /// type; `operand` is the operand's type; `fp` is the future.
     ///
     /// - An async block of this body awaited as its own future (`PNode::Future`, the identity
-    ///   `IntoFuture`): its value is related to the future's positions, which are exactly the
-    ///   block's captures. That is the block's own contract: `run_async` checked its body with
-    ///   every capture outliving every position of its output.
+    ///   `IntoFuture`): its value is related to the future's trailing output slots.
     /// - A value with no position: nothing to relate.
     /// - Anything else is made equal to the future's positions, a STRICTER relation than
     ///   Rust's (every lifetime of the `Output` is one of the future type's or `'static`, E0207
@@ -690,38 +693,30 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
     ///   took the arguments' borrows (tempo tip20_channel_reserve.rs:229, 1,386 rows at one site
     ///   in c2350wave75): such an artifact is now that refusal, never a finding (rule 3).
     ///
-    /// The witness lowering (one_call.rs `Erased`) relates as before: it reads no region.
+    /// The witness lowering (one_call.rs `Erased`) needs no relation.
     fn await_unrelated(&mut self, why: (AwaitUnrelated, Option<ItemKey>), held: PTy, operand: PTy, fp: Place, rp: Place, e: ExprId) -> Result<(), Refusal> {
         if !R::RELATES {
-            self.unify(&[fp, rp]);
             return Ok(());
         }
-        if held == operand
-            && let PNode::Future(_, out_ty, _) = self.node(held, e)?
-        {
+        if let (true, PNode::Future(_, out_ty, _)) = (held == operand, self.node(held, e)?) {
             let (fi, ri) = (self.info(fp), self.info(rp));
             if <R::Grain as crate::lower::grain::Grain>::SLOTS && fi.exact && ri.exact && ri.len <= fi.len {
                 let nout = ri.len;
                 let out_start = fi.start + (fi.len - nout);
-                if nout > 0 {
-                    self.with_variances(TyD::of(out_ty), e, |this, vs| {
-                        if vs.len() as u32 != nout {
-                            return this.refuse(Form::Malformed, e);
-                        }
-                        this.relate_by(out_start, ri.start, vs);
-                        Ok(())
-                    })?;
+                // A zero-width result must also agree with the declared output.
+                // Otherwise the await would silently drop all output constraints.
+                if nout == 0 {
+                    return if self.npos(out_ty, e)? == 0 { Ok(()) } else { self.refuse(Form::Malformed, e) };
                 }
-                return Ok(());
+                return self.with_variances(TyD::of(out_ty), e, |this, vs| {
+                    if vs.len() != nout as usize {
+                        return this.refuse(Form::Malformed, e);
+                    }
+                    this.relate_by(out_start, ri.start, vs);
+                    Ok(())
+                });
             }
-            // The block's body proved each capture outlives each position of its value; equal
-            // both ways (and the captures to each other) is stricter: noted.
-            let (f, r) = (fi.len, ri.len);
-            if r > 0 && f + r > 2 {
-                self.coarse_step(Form::Unified { why: crate::lower::Unified::AsyncBlockOutput }, e);
-            }
-            self.unify(&[fp, rp]);
-            return Ok(());
+            return self.refuse(Form::SigUnaligned, e);
         }
         if self.info(rp).len == 0 {
             return Ok(());
@@ -746,7 +741,8 @@ impl<'b, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Low
     /// `'static`, the implied bounds of its types). An async block's own rule, every capture
     /// outliving the output, is not this: it let `async fn f(x: &u8) -> &'static u8 { x }`
     /// through. A capture that is not a whole parameter by value, or a signature not read, is
-    /// refused by name; with no lifetime part, a value with no position needs nothing.
+    /// refused by name. A missing signature is immaterial only when neither the
+    /// captures nor the output have positions.
     fn async_fn_root(&mut self, block: ExprId) -> Result<(), Refusal> {
         // The witness lowering (one_call.rs `Erased`) reads no signature: nothing below is
         // anything but regions.
@@ -758,7 +754,7 @@ impl<'b, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Low
         let (out_start, out_n) = self.local_origs[0];
         let sig = match facts.sig(body.owner) {
             Ok(sig) => sig,
-            Err(_) if out_n == 0 => return Ok(()),
+            Err(_) if self.origs.is_empty() => return Ok(()),
             Err(unread) => return self.refuse(Form::RegionsUnread { item: unread.item, why: unread.why }, block),
         };
         // The written return type's column (D148: the head's `written_output`), laid as the
@@ -823,17 +819,17 @@ impl<'b, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Low
             if laid.len() != n as usize {
                 return self.refuse(Form::SigPositionsUnaligned { positions: n as usize, regions: laid.len(), site: crate::lower::SigSite::Count { input } }, block);
             }
-            self.bind_async_regions(start, &laid);
+            self.bind_async_regions(start, &laid, false);
         }
-        self.bind_async_regions(out_start, &written);
+        self.bind_async_regions(out_start, &written, true);
         // The implied bounds of the captures' and the value's types (`&'a T`: `T: 'a`).
         let mut ranges: Vec<(u32, u32), A> = Vec::new_in(self.alloc);
         for l in 0..=self.env_now.len() {
-            let (start, _) = self.local_origs[l];
+            let (start, len) = self.local_origs[l];
             let t = self.local_ty[l];
             self.sig_param_bounds(t, start, block)?;
             self.ref_ranges(t, block, &mut ranges)?;
-            self.signature_record_ref_ranges(start, &ranges, block)?;
+            self.signature_record_ref_ranges(start, len, &mut ranges, |_| false, block)?;
         }
         // The declared bounds (`'a: 'b` and concrete structural `T: 'r` components).
         self.load_declared_bounds(sig, block)
@@ -841,9 +837,21 @@ impl<'b, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Low
 
     /// Lay each signature region over a slot of a capture or the return place.
     /// A hidden position gets a placeholder of its own, as in `Lower::signature`.
-    fn bind_async_regions(&mut self, start: u32, laid: &[Option<Region>]) {
+    fn bind_async_regions(&mut self, start: u32, laid: &[Option<Region>], output: bool) {
+        // As in signature(), a higher-ranked result is universally quantified.
+        // Its bound lifetimes must not share an input's existential with the same index.
+        let mut late = blaze_own::BTreeMap::new_in(self.alloc);
         for (j, &r) in laid.iter().enumerate() {
             let u = match r {
+                Some(r @ Region::Late { .. }) if output && self.facts.fn_binders() => {
+                    if let Some(&o) = late.get(&r) {
+                        o
+                    } else {
+                        let o = self.hidden_placeholder();
+                        late.insert(r, o);
+                        o
+                    }
+                }
                 Some(r) => self.universal(r),
                 None => self.hidden_placeholder(),
             };

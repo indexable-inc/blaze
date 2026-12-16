@@ -5,7 +5,7 @@
 //! A [`Pool<T>`] owns a reserved region of slots that never moves, so a slot's address and its
 //! `u32` index are stable. Each worker allocates and frees through a [`Cache`] of its own: a
 //! plain array of free indices, no atomic. When it runs dry it takes a batch of 64 from the
-//! pool's lock-free stack of full batches (one compare-and-swap), and when it holds 128 it
+//! pool's stack of full batches (one popper at a time), and when it holds 128 it
 //! returns 64 the same way. A [`Pooled`] dropped away from any cache returns its one slot to the
 //! pool's stack of strays, which caches drain before carving new slots. Slots go back to the
 //! pool, never to the kernel: the warm loop makes no system call and no global allocation.
@@ -15,9 +15,9 @@
 //! grace has passed: no box per retirement and no list that grows in the warm loop.
 //!
 //! Cost: an allocation or free through a cache is an array push or pop and a write of the
-//! value; one compare-and-swap per 64 of them on the full stack. The batch's descriptor stays
+//! value; one stack operation per 64 of them on the full stack. The batch's descriptor stays
 //! with the cache that emptied it and fills its next spill; descriptors move between caches
-//! four at a time, so the empty stack costs a quarter of a compare-and-swap per batch.
+//! four at a time.
 
 use core::{
     fmt,
@@ -42,16 +42,16 @@ pub const BATCH: usize = 64;
 
 const CACHE: usize = 2 * BATCH;
 
-/// Empty batch descriptors a cache keeps, so moving a batch costs the one compare-and-swap of
+/// Empty batch descriptors a cache keeps, so moving a batch costs one operation on
 /// the full stack: a refill keeps the descriptor it emptied, a spill fills one it keeps.
 const STASH: usize = 8;
 
 /// Descriptors moved between a cache's stash and the pool's empty stack at once (one
-/// compare-and-swap): half the stash, so a cache that only refills or only spills touches the
+/// stack operation): half the stash, so a cache that only refills or only spills touches the
 /// empty stack once per `MOVE` batches.
 const MOVE: usize = STASH / 2;
 
-/// A batch of free slot indices, one compare-and-swap to move.
+/// A batch of free slot indices, one stack operation to move.
 #[repr(C)]
 struct Batch {
     items: [u32; BATCH],
@@ -84,7 +84,7 @@ pub struct Pool<T> {
     _owns: PhantomData<T>,
 }
 
-// SAFETY: the pool's shared state is atomics and lock-free stacks; a slot is reached only by
+// SAFETY: the pool's shared state is atomics and synchronized stacks; a slot is reached only by
 // the one `Pooled` that owns it, and values move between threads with their `Pooled`, hence
 // `T: Send`.
 unsafe impl<T: Send> Sync for Pool<T> {}
@@ -177,41 +177,27 @@ impl<T> Pool<T> {
 
     /// Up to `BATCH` new slots, committed, their links made; their first index and count.
     fn carve(&self) -> Result<(u32, u32), MemError> {
-        let (start, end) = match claim_range(&self.carved.0, Self::CARVE, self.max) {
-            Ok(range) => range,
-            Err(cur) => {
-                return Err(MemError::Exhausted {
-                    tag: self.tag,
-                    reserved: self.slots.reserved(),
-                    wanted: (cur as usize).saturating_add(1).saturating_mul(Self::SIZE),
-                });
-            }
-        };
-        self.slots.ensure(end as usize * Self::SIZE)?;
-        for index in start..end {
-            // SAFETY: `[start, end)` came from the saturating CAS just now: no other thread has
-            // these indices.
-            unsafe { self.slot_links.init(index) }?;
-        }
+        // SAFETY: this cursor uniquely dispenses slots in these two reservations.
+        // Pool::new checked their capacities and CARVE and SIZE are positive.
+        let (start, end) = unsafe {
+            carve_committed(
+                &self.carved.0, Self::CARVE, self.max, &self.slots, Self::SIZE, &self.slot_links,
+            )
+        }?;
         tag::allocated(self.tag, (end - start) as usize * Self::SIZE);
         Ok((start, end - start))
     }
 
     /// A new batch descriptor of the caller's own, when the empty stack has none.
     fn new_descriptor(&self) -> Result<u32, MemError> {
-        let (index, _) = match claim_range(&self.batches_carved.0, 1, self.max_batches) {
-            Ok(range) => range,
-            Err(cur) => {
-                return Err(MemError::Exhausted {
-                    tag: self.tag,
-                    reserved: self.batches.reserved(),
-                    wanted: (cur as usize).saturating_add(1).saturating_mul(mem::size_of::<Batch>()),
-                });
-            }
-        };
-        self.batches.ensure((index as usize + 1) * mem::size_of::<Batch>())?;
-        // SAFETY: `index` came from the saturating CAS just now: no other thread has it.
-        unsafe { self.batch_links.init(index) }?;
+        // SAFETY: this cursor uniquely dispenses descriptors and their links, with
+        // positive step and stride and capacities checked in Pool::new.
+        let (index, _) = unsafe {
+            carve_committed(
+                &self.batches_carved.0, 1, self.max_batches, &self.batches,
+                mem::size_of::<Batch>(), &self.batch_links,
+            )
+        }?;
         Ok(index)
     }
 
@@ -357,7 +343,7 @@ impl<'p, T> Cache<'p, T> {
     }
 
     /// An empty descriptor of this cache's own: from its stash, refilled with up to [`MOVE`]
-    /// from the pool's empty stack in one compare-and-swap, else a new one.
+    /// from the pool's empty stack in one pop, else a new one.
     fn take_descriptor(&mut self) -> Result<u32, MemError> {
         if self.stashed == 0 {
             let pool = self.pool;
@@ -479,9 +465,9 @@ impl<T> DerefMut for Pooled<'_, T> {
 
 impl<T> Drop for Pooled<'_, T> {
     fn drop(&mut self) {
+        let _return_slot = ReturnToPool { pool: self.pool, index: self.index };
         // SAFETY: the slot holds this value, dropped once; the slot is returned after.
         unsafe { self.ptr.drop_in_place() };
-        self.pool.give_one(self.index);
     }
 }
 
@@ -673,11 +659,11 @@ impl<T> Drop for Shared<'_, T> {
         if self.counted().owners.fetch_sub(1, Ordering::AcqRel) != 1 {
             return;
         }
+        let _return_slot = ReturnToPool { pool: self.pool, index: self.index };
         // SAFETY: the count reached zero here, so this was the last owner, and the acquire half
         // ordered every other owner's reads before it: the value is dropped once, then the
         // slot returned.
         unsafe { self.ptr.drop_in_place() };
-        self.pool.give_one(self.index);
     }
 }
 
@@ -704,8 +690,9 @@ struct Retired {
 pub struct Limbo<'p, T> {
     cache: Cache<'p, T>,
     held: RegionVec<Retired>,
-    /// Entries before it were collected.
+    /// Live entries start at head, wrapping only once the reservation fills.
     head: usize,
+    len: usize,
 }
 
 impl<'p, T> Limbo<'p, T> {
@@ -715,6 +702,7 @@ impl<'p, T> Limbo<'p, T> {
             cache: pool.cache(),
             held: RegionVec::new(pool.max() as usize, pool.tag())?,
             head: 0,
+            len: 0,
         })
     }
 
@@ -724,7 +712,7 @@ impl<'p, T> Limbo<'p, T> {
 
     /// Objects held, not yet collected.
     pub fn len(&self) -> usize {
-        self.held.len() - self.head
+        self.len
     }
 
     pub fn is_empty(&self) -> bool {
@@ -743,36 +731,58 @@ impl<'p, T> Limbo<'p, T> {
     pub fn hold(&mut self, grace: Grace, pooled: Pooled<'p, T>) {
         assert!(core::ptr::eq(pooled.pool, self.cache.pool), "a Pooled of another pool");
         let pooled = mem::ManuallyDrop::new(pooled);
-        let grace = match self.held.last() {
-            Some(last) if self.head < self.held.len() => grace.max(last.grace),
-            _ => grace,
-        };
-        if self.head == self.held.len() {
-            self.held.clear();
-            self.head = 0;
-        } else if self.head > 0
-            && (self.head * 2 >= self.held.len() || self.held.len() == self.held.max_len())
-        {
-            let live = self.held.len() - self.head;
+        // Compact only after at least as many removals as entries moved. Once full,
+        // reuse the drained prefix as a ring so collecting and retiring one object
+        // repeatedly never shifts the entire live queue.
+        if self.held.len() < self.held.max_len() && self.head != 0 && self.head >= self.len {
             self.held.copy_within(self.head.., 0);
-            self.held.truncate(live);
+            self.held.truncate(self.len);
             self.head = 0;
         }
-        // Each entry owns a distinct slot and `pooled` owns one more, so the entries fit in a
-        // column as long as the pool.
-        self.held.push(Retired { grace, index: pooled.index });
+        let grace = if self.len == 0 {
+            grace
+        } else {
+            grace.max(self.held[self.position(self.len - 1)].grace)
+        };
+        let at = self.position(self.len);
+        let entry = Retired { grace, index: pooled.index };
+        if at == self.held.len() {
+            self.held.push(entry);
+        } else {
+            self.held[at] = entry;
+        }
+        self.len += 1;
+    }
+
+    fn position(&self, offset: usize) -> usize {
+        // Both fit the reservation, whose entries are larger than one byte.
+        let at = self.head + offset;
+        if at < self.held.max_len() { at } else { at - self.held.max_len() }
+    }
+
+    fn passed(&self, horizon: Horizon) -> usize {
+        let first = self.len.min(self.held.len() - self.head);
+        let count = self.held[self.head..self.head + first]
+            .partition_point(|entry| horizon.passed(entry.grace));
+        if count < first {
+            return count;
+        }
+        first + self.held[..self.len - first].partition_point(|entry| horizon.passed(entry.grace))
+    }
+
+    fn pop_index(&mut self) -> u32 {
+        let index = self.held[self.head].index;
+        self.head = self.position(1);
+        self.len -= 1;
+        index
     }
 
     /// Drops every object whose grace has passed and keeps its slot for the pool. Returns how
     /// many it freed.
     pub fn collect(&mut self) -> usize {
-        let horizon = Horizon::now();
-        let passed =
-            self.held[self.head..].partition_point(|retired| horizon.passed(retired.grace));
-        let end = self.head + passed;
-        while self.head < end {
-            let index = self.held[self.head].index;
-            self.head += 1;
+        let passed = self.passed(Horizon::now());
+        for _ in 0..passed {
+            let index = self.pop_index();
             let pool = self.cache.pool;
             let _return_slot = ReturnSlot { cache: &mut self.cache, index };
             // SAFETY: the slot holds the value its `Pooled` owned when it was retired (the
@@ -792,15 +802,12 @@ impl<'p, T> Limbo<'p, T> {
     /// passed is the caller's, taken before it locks ([`Horizon::now`]); here it is a binary
     /// search of the held graces. [`Limbo::collect`] is for an owner no other thread waits on.
     pub fn take_passed<const N: usize>(&mut self, horizon: Horizon) -> Passed<'p, T, N> {
-        let passed =
-            self.held[self.head..].partition_point(|retired| horizon.passed(retired.grace)).min(N);
+        let passed = self.passed(horizon).min(N);
         let mut taken = Passed { pool: self.cache.pool, indices: [0; N], len: 0, dropped: 0 };
-        for at in self.head..self.head + passed {
-            taken.indices[taken.len] = self.held[at].index;
+        for _ in 0..passed {
+            taken.indices[taken.len] = self.pop_index();
             taken.len += 1;
         }
-        // The head moves past them: the limbo never drops them, `taken` does.
-        self.head += passed;
         taken
     }
 }
@@ -812,7 +819,7 @@ pub struct Passed<'p, T, const N: usize> {
     pool: &'p Pool<T>,
     indices: [u32; N],
     len: usize,
-    /// Those before it are dropped: a drop that panics leaves the rest held, never dropped twice.
+    /// Slots before this index have already been dropped.
     dropped: usize,
 }
 
@@ -828,15 +835,17 @@ impl<T, const N: usize> Passed<'_, T, N> {
 
 impl<T, const N: usize> Drop for Passed<'_, T, N> {
     fn drop(&mut self) {
-        while self.dropped < self.len {
-            let index = self.indices[self.dropped];
-            self.dropped += 1;
-            // SAFETY: the limbo handed the slot over with the value retired into it, past its
-            // grace (no reader can reach it), and moved its head past it, so only this drops it,
-            // once (`dropped` moved first).
-            unsafe { self.pool.slot(index).drop_in_place() };
-            self.pool.give_one(index);
-        }
+        drain_on_drop(|| {
+            while self.dropped < self.len {
+                let index = self.indices[self.dropped];
+                self.dropped += 1;
+                let _return_slot = ReturnToPool { pool: self.pool, index };
+                // SAFETY: the limbo handed the slot over with the value retired into it, past its
+                // grace (no reader can reach it), and moved its head past it, so only this drops it,
+                // once (`dropped` moved first).
+                unsafe { self.pool.slot(index).drop_in_place() };
+            }
+        });
     }
 }
 
@@ -844,15 +853,43 @@ impl<T> Drop for Limbo<'_, T> {
     fn drop(&mut self) {
         // As `blaze_reclaim::Limbo`: its owner drops it only once no reader can reach what it
         // holds, so everything goes at once.
-        while self.head < self.held.len() {
-            let index = self.held[self.head].index;
-            self.head += 1;
-            let pool = self.cache.pool;
-            let _return_slot = ReturnSlot { cache: &mut self.cache, index };
-            // SAFETY: the slot holds the value retired into it, dropped once: `self.head` moved
-            // past it above, the limbo is going away and its owner says no reader is left.
-            unsafe { pool.slot(index).drop_in_place() };
+        drain_on_drop(|| {
+            while !self.is_empty() {
+                let index = self.pop_index();
+                let pool = self.cache.pool;
+                let _return_slot = ReturnSlot { cache: &mut self.cache, index };
+                // SAFETY: the slot holds the value retired into it, dropped once: `self.head` moved
+                // past it above, the limbo is going away and its owner says no reader is left.
+                unsafe { pool.slot(index).drop_in_place() };
+            }
+        });
+    }
+}
+
+/// Both queues advance before dropping each value. If a destructor panics, resume
+/// at the next slot during unwinding so the rest of the pool's capacity is not lost.
+fn drain_on_drop(mut drain: impl FnMut()) {
+    struct Finish<'a, F: FnMut()>(&'a mut F);
+    impl<F: FnMut()> Drop for Finish<'_, F> {
+        fn drop(&mut self) {
+            (self.0)();
         }
+    }
+
+    let finish = Finish(&mut drain);
+    (finish.0)();
+    mem::forget(finish);
+}
+
+/// Return an uncached slot even when the value's destructor unwinds.
+struct ReturnToPool<'p, T> {
+    pool: &'p Pool<T>,
+    index: u32,
+}
+
+impl<T> Drop for ReturnToPool<'_, T> {
+    fn drop(&mut self) {
+        self.pool.give_one(self.index);
     }
 }
 
@@ -868,15 +905,61 @@ impl<T> Drop for ReturnSlot<'_, '_, T> {
     }
 }
 
-/// Monotonically claims `[start, end)` of up to `step` indices below `max` via saturating CAS,
-/// never wrapping `u32` or exceeding `max`.
+/// Prepare both mappings before advancing the cursor. Failed commits leave the whole
+/// range available for retry. Only the CAS winner may write the new links.
+///
+/// # Safety
+///
+/// This monotone cursor is the sole source of indices into these slots and links.
+/// Both reservations hold at least `max` entries, and step and stride are positive.
+pub(crate) unsafe fn carve_committed(
+    cursor: &AtomicU32,
+    step: u32,
+    max: u32,
+    slots: &Region,
+    stride: usize,
+    links: &LinkTable,
+) -> Result<(u32, u32), MemError> {
+    debug_assert!(step != 0 && (max as usize) <= slots.reserved() / stride);
+    let (start, end) = claim_prepared(
+        cursor, step, max,
+        |end| {
+            // The entire range fits in the reservation by construction.
+            slots.ensure(end as usize * stride)?;
+            links.ensure(end - 1)
+        },
+        |cur| MemError::Exhausted {
+            tag: slots.tag(),
+            reserved: max as usize * stride,
+            wanted: (cur as usize).saturating_add(1).saturating_mul(stride),
+        },
+    )?;
+    for index in start..end {
+        // SAFETY: the CAS exclusively claimed this range after committing all its links.
+        unsafe { links.init_committed(index) };
+    }
+    Ok((start, end))
+}
+
+#[cfg(all(test, not(blaze_check)))]
 pub(crate) fn claim_range(cursor: &AtomicU32, step: u32, max: u32) -> Result<(u32, u32), u32> {
+    claim_prepared(cursor, step, max, |_| Ok(()), |cur| cur)
+}
+
+fn claim_prepared<E>(
+    cursor: &AtomicU32,
+    step: u32,
+    max: u32,
+    prepare: impl Fn(u32) -> Result<(), E>,
+    exhausted: impl Fn(u32) -> E,
+) -> Result<(u32, u32), E> {
     let mut cur = cursor.load(Ordering::Relaxed);
     loop {
         if cur >= max {
-            return Err(cur);
+            return Err(exhausted(cur));
         }
         let next = cur.saturating_add(step).min(max);
+        prepare(next)?;
         match cursor.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
             Ok(start) => return Ok((start, next)),
             Err(actual) => cur = actual,

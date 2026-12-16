@@ -14,11 +14,56 @@
 //!   (`x` when `x.a` and `x.b` are the fields) is refused by name.
 
 use blaze_flow::flow::{Local, Place, Proj};
-use blaze_typeck::env_fields::{Cover, cover, use_path};
-use blaze_typeck::{AdjustKind, CaptureKind, CaptureProj, ClosureKind, EnvField, ExprId, Mutbl, PNode};
+use blaze_own::BTreeMap;
+use blaze_typeck::env_fields::{Cover, Step, UsePath, use_path};
+use blaze_typeck::{AdjustKind, CaptureKind, CaptureProj, ClosureKind, EnvField, ExprId, Mutbl, PNode, PatId};
 use core::alloc::Allocator;
 
 use crate::lower::{Facts, Form, Lower, Refusal, TyD};
+
+// One edge per projected prefix. Leaves keep the original field ordinal.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Edge {
+    Root(PatId),
+    Deref(usize),
+    Field(usize, u32, u32),
+}
+
+#[derive(Clone, Copy)]
+enum Node {
+    Prefix(usize),
+    Leaf(usize),
+}
+
+pub(super) struct CaptureIndex<A: Allocator>(BTreeMap<Edge, Node, A>);
+
+impl<A: Allocator + Copy> CaptureIndex<A> {
+    pub(super) fn new_in(alloc: A) -> Self {
+        Self(BTreeMap::new_in(alloc))
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    pub(super) fn has_root(&self, root: PatId) -> bool {
+        self.0.contains_key(&Edge::Root(root))
+    }
+
+    fn insert(&mut self, ck: &blaze_typeck::Checked<'_>, f: EnvField, k: usize) -> Option<()> {
+        let mut edge = Edge::Root(f.base);
+        for i in 0..f.len {
+            let next = self.0.len();
+            let Node::Prefix(parent) = *self.0.entry(edge).or_insert(Node::Prefix(next)) else { return None };
+            edge = match f.proj(ck, i)?.0 {
+                CaptureProj::Deref => Edge::Deref(parent),
+                CaptureProj::Field { variant, field } => Edge::Field(parent, variant, field),
+                CaptureProj::Index => return None,
+            };
+        }
+        self.0.insert(edge, Node::Leaf(k)).is_none().then_some(())
+    }
+}
 
 impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'_, '_, F, A, R> {
     /// How a closure of `kind` reaches field `how` (closure.rs `run_closure`'s table): owned
@@ -64,6 +109,9 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
 
     /// Projected captures live in the field table, indexed by environment position.
     pub(crate) fn place_upvar(&mut self, closure: ExprId, k: u32, f: EnvField, through: Option<Mutbl>) -> Result<(), Refusal> {
+        if f.start.checked_add(f.len).is_none() || self.captures_index.insert(self.ck, f, k as usize).is_none() {
+            return self.refuse(Form::Malformed, closure);
+        }
         let Some(pt) = f.place_ty(self.ck) else { return self.refuse(Form::Malformed, closure) };
         let place = self.upvar_local(closure, Local(1 + k), TyD { wrap: through, ty: pt })?;
         while self.field_places.len() < k as usize {
@@ -73,6 +121,49 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         }
         self.field_places.push(Some((place, TyD::of(pt), through)));
         Ok(())
+    }
+
+    pub(super) fn capture_cover(&self, path: &UsePath) -> Cover {
+        self.projected_cover(path.root, path.steps().iter().copied())
+    }
+
+    // Mirror env_fields::cover for both body paths and nested captures.
+    // A dereference only recovers the field pointer for a compatible
+    // reference. In particular a Box or raw pointer is not a reference.
+    fn projected_cover(&self, root: PatId, steps: impl Iterator<Item = Step>) -> Cover {
+        let index = &self.captures_index.0;
+        let mut edge = Edge::Root(root);
+        let mut taken = 0;
+        for step in steps {
+            let parent = match index.get(&edge) {
+                Some(&Node::Leaf(j)) => return Cover::Under { j, taken },
+                Some(&Node::Prefix(id)) => id,
+                None => return Cover::NotCaptured,
+            };
+            edge = match step {
+                Step::Field { variant, field } => Edge::Field(parent, variant, field),
+                Step::Deref | Step::OverDeref => Edge::Deref(parent),
+                Step::Index => return Cover::NotCaptured,
+            };
+            taken += 1;
+        }
+        let parent = match index.get(&edge) {
+            Some(&Node::Leaf(j)) => return Cover::Exact(j),
+            Some(&Node::Prefix(id)) => id,
+            None => return Cover::NotCaptured,
+        };
+        if let Some(&Node::Leaf(j)) = index.get(&Edge::Deref(parent)) {
+            let f = self.env_now[j];
+            if let Some(ty) = f.ty_before(self.ck, taken) {
+                if matches!((self.tys.node(ty), f.how),
+                    (Ok(PNode::Ref(Mutbl::Not, _)), CaptureKind::ByRef)
+                    | (Ok(PNode::Ref(Mutbl::Mut, _)), CaptureKind::ByRef | CaptureKind::ByMutRef))
+                {
+                    return Cover::RefOf(j);
+                }
+            }
+        }
+        Cover::Above
     }
 
     /// The closure body's use `e` of a captured place, when its root is held by PROJECTED
@@ -91,7 +182,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             Ok(None) => return Ok(None),
             Err(_) => return self.refuse(Form::Malformed, e),
         };
-        if !self.env_now.iter().any(|f| f.base == path.root && !f.is_whole()) {
+        if !self.captures_index.has_root(path.root) {
             return Ok(None);
         }
         let (lo, hi) = self.adjust_rows(e);
@@ -128,7 +219,7 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                     Err(_) => return self.refuse(Form::Malformed, e),
                 }
             };
-            match cover(self.ck, &self.env_now, &cur_path) {
+            match self.capture_cover(&cur_path) {
                 Cover::Exact(j) => match self.field_places.get(j).copied().flatten() {
                     Some((place, ty, _)) => {
                         self.push_place(place, ty);
@@ -162,43 +253,34 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
     /// owner's own expression would project it (`field_done`, `deref`). What `closure_value`
     /// borrows (by reference) or moves (by value): a by-value field moves THAT place only.
     ///
-    /// Refused by name: a root that is itself held by projected fields of the closure being
-    /// lowered (a nested closure's place of a place-captured variable), a field of an enum
-    /// variant or a union, an index (the analysis truncates at one; a row with one is
-    /// malformed).
+    /// For a nested closure, start at the enclosing capture and project
+    /// only the suffix. Missing projection rows cannot prove a prefix.
     pub(crate) fn capture_source(&mut self, f: EnvField, e: ExprId) -> Result<(Place, TyD), Refusal> {
         let ck = self.ck;
-        let (mut at, mut ty, start_i) = if self.env_now.iter().any(|g| g.base == f.base && !g.is_whole()) {
-            // Inside an outer closure that holds projected fields of `f.base`: find the
-            // enclosing projected field (prefix of `f`) or a `RefOf` field (`&*f`), and
-            // project any remaining steps from it.
-            let mut found = None;
-            for (j, g) in self.env_now.iter().enumerate() {
-                if g.base != f.base || g.is_whole() {
-                    continue;
+        if f.start.checked_add(f.len).is_none() {
+            return self.refuse(Form::Malformed, e);
+        }
+        let (mut at, mut ty, start_i) = if self.captures_index.has_root(f.base) {
+            let steps = (0..f.len).map(|i| match f.proj(ck, i) {
+                Some((CaptureProj::Deref, _)) => Step::Deref,
+                Some((CaptureProj::Field { variant, field }, _)) => Step::Field { variant, field },
+                Some((CaptureProj::Index, _)) | None => Step::Index,
+            });
+            match self.projected_cover(f.base, steps) {
+                Cover::Exact(j) | Cover::Under { j, .. } => {
+                    let Some((place, pty, _)) = self.field_places.get(j).copied().flatten() else {
+                        return self.refuse(Form::Malformed, e);
+                    };
+                    (place, pty, self.env_now[j].len)
                 }
-                let n = g.len as usize;
-                let m = f.len as usize;
-                let common = (0..n.min(m)).take_while(|&i| g.proj(ck, i as u32).map(|(p, _)| p) == f.proj(ck, i as u32).map(|(p, _)| p)).count();
-                if common == n {
-                    if let Some((place, pty, _)) = self.field_places.get(j).copied().flatten() {
-                        found = Some((place, pty, g.len));
-                        break;
-                    }
-                } else if common == m
-                    && n == m + 1
-                    && matches!(g.how, CaptureKind::ByRef | CaptureKind::ByMutRef)
-                    && g.proj(ck, m as u32).is_some_and(|(p, _)| p == CaptureProj::Deref)
-                    && let Some((_, pty, Some(mutbl))) = self.field_places.get(j).copied().flatten()
-                {
-                    let l = Local(1 + j as u32);
-                    found = Some((self.place_of(l), TyD { wrap: Some(mutbl), ty: pty.ty }, f.len));
-                    break;
+                Cover::RefOf(j) => {
+                    let Some((_, pty, Some(mutbl))) = self.field_places.get(j).copied().flatten() else {
+                        return self.refuse(Form::CapturePlace, e);
+                    };
+                    let Ok(k) = u32::try_from(j) else { return self.refuse(Form::Bound, e) };
+                    (self.place_of(Local(1 + k)), TyD { wrap: Some(mutbl), ty: pty.ty }, f.len)
                 }
-            }
-            match found {
-                Some(x) => x,
-                None => return self.refuse(Form::CapturePlace, e),
+                Cover::Above | Cover::NotCaptured => return self.refuse(Form::CapturePlace, e),
             }
         } else {
             let (p, t) = self.binding_place(f.base, e)?;
@@ -215,8 +297,10 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
                         let node = self.node(ty.ty, e)?;
                         if let PNode::Ref(..) | PNode::Ptr(..) = node {
                             self.project(at, ty, Proj::Deref, child, false, e)?
-                        } else if let PNode::Adt(k, _) = node
-                            && self.adt_facts(k, e)?.is_box {
+                        } else if let PNode::Adt(k, _) = node {
+                            if !self.adt_facts(k, e)?.is_box {
+                                return self.refuse(Form::Malformed, e);
+                            }
                             self.project(at, ty, Proj::DerefBox, child, false, e)?
                         } else {
                             return self.refuse(Form::Malformed, e)

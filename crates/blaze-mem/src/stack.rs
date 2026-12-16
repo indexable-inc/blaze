@@ -1,13 +1,12 @@
-//! A lock-free stack of `u32` indices (Treiber's), whose links live in a side table the owner
-//! keeps (`next[index]`). The head packs a 32-bit tag beside the top index and every change
-//! bumps the tag, so a pop that read a top which was popped and pushed again in between fails
-//! its compare-and-swap instead of linking a stale next (the ABA problem); a tag would have to
-//! wrap 2^32 times within one pop for that to slip.
-//!
-//! Push and pop are one compare-and-swap each when uncontended. The pools and the chunk cache
-//! push and pop whole batches through it, so the shared line is written once per 64 objects.
+//! A stack of indices with lock-free pushes and one popper at a time. A removed link can
+//! immediately be reused in a different index space (a chunk's arena chain). Even a failed
+//! compare-and-swap would be too late to protect a batch walk through such a link.
+//! While a popper walks, pushes can only prepend, so no observed link can be reused and the
+//! head cannot return to its old value. No wrapping generation counter is needed.
 
-use crate::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use blaze_own::spin::{SPIN_ROUNDS, SpinMutex, SpinMutexOpts};
+
+use crate::sync::{OsYield, atomic::{AtomicU32, Ordering}};
 
 mod links;
 
@@ -22,74 +21,38 @@ pub(crate) trait Links {
     fn link(&self, index: u32) -> &AtomicU32;
 }
 
-const fn pack(tag: u32, index: u32) -> u64 {
-    ((tag as u64) << 32) | index as u64
-}
-
-const fn index(head: u64) -> u32 {
-    head as u32
-}
-
-const fn tag(head: u64) -> u32 {
-    (head >> 32) as u32
-}
-
-/// 128-byte cache-line padded Treiber stack head so concurrent push/pop traffic on one stack
+/// 128-byte cache-line padded stack head so concurrent push/pop traffic on one stack
 /// never false-shares cache lines with adjacent stacks, counters, or carved cursors (rule 86).
 #[repr(align(128))]
 pub(crate) struct Stack {
-    head: AtomicU64,
+    head: AtomicU32,
+    popper: SpinMutex<(), OsYield>,
 }
 
 const _: () = assert!(core::mem::align_of::<Stack>() == 128);
 
 impl Stack {
     pub(crate) const fn new() -> Stack {
-        Stack { head: AtomicU64::new(pack(0, NONE)) }
+        Stack {
+            head: AtomicU32::new(NONE),
+            popper: SpinMutex::new(SpinMutexOpts {
+                name: "blaze-mem stack pop",
+                value: (),
+                yielder: OsYield,
+                rounds: SPIN_ROUNDS,
+            }),
+        }
     }
 
     /// Pushes `item`, which no one else holds or has on any stack.
     pub(crate) fn push(&self, item: u32, links: &impl Links) {
-        debug_assert_ne!(item, NONE);
-        let link = links.link(item);
-        let mut head = self.head.load(Ordering::Relaxed);
-        loop {
-            link.store(index(head), Ordering::Relaxed);
-            // Release: what the pusher wrote of `item` (a batch's contents) is seen by the
-            // thread that pops it.
-            match self.head.compare_exchange_weak(
-                head,
-                pack(tag(head).wrapping_add(1), item),
-                Ordering::Release,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return,
-                Err(now) => head = now,
-            }
-        }
+        self.push_chain(item, item, links);
     }
 
     /// Pops the top item, which the caller then holds alone.
     pub(crate) fn pop(&self, links: &impl Links) -> Option<u32> {
-        let mut head = self.head.load(Ordering::Acquire);
-        loop {
-            let top = index(head);
-            if top == NONE {
-                return None;
-            }
-            // The link may be stale if `top` was popped since `head` was read; then the tag
-            // moved and the compare-and-swap below fails.
-            let next = links.link(top).load(Ordering::Relaxed);
-            match self.head.compare_exchange_weak(
-                head,
-                pack(tag(head).wrapping_add(1), next),
-                Ordering::Acquire,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(top),
-                Err(now) => head = now,
-            }
-        }
+        let mut out = [NONE];
+        (self.pop_some(links, &mut out) != 0).then_some(out[0])
     }
 
     /// Pushes `items` (none on any stack, held by the caller alone) with one compare-and-swap,
@@ -111,11 +74,11 @@ impl Stack {
         let link = links.link(last);
         let mut head = self.head.load(Ordering::Relaxed);
         loop {
-            link.store(index(head), Ordering::Relaxed);
-            // Release: as for `push`, for every item of the chain.
+            link.store(head, Ordering::Relaxed);
+            // Release publishes the links and payloads of the entire chain.
             match self.head.compare_exchange_weak(
                 head,
-                pack(tag(head).wrapping_add(1), first),
+                first,
                 Ordering::Release,
                 Ordering::Relaxed,
             ) {
@@ -125,24 +88,23 @@ impl Stack {
         }
     }
 
-    /// Pops up to `out.len()` items from the top with one compare-and-swap, top first, which
+    /// Pops up to `out.len()` items from the top under one pop guard, top first, which
     /// the caller then holds alone. How many it popped.
     pub(crate) fn pop_some(&self, links: &impl Links, out: &mut [u32]) -> usize {
         if out.is_empty() {
             return 0;
         }
+        let _popper = self.popper.lock().unwrap_or_else(|stuck| {
+            panic!("{} stalled after {} yields", stuck.name, stuck.rounds)
+        });
         let mut head = self.head.load(Ordering::Acquire);
         loop {
-            let top = index(head);
-            if top == NONE {
+            if head == NONE {
                 return 0;
             }
-            // A link only ever holds `NONE` or an index pushed before, so every one read here
-            // names a live link, stale or not; a stale walk leaves the tag moved, and the
-            // compare-and-swap below fails. `out.len()` bounds a walk through a stale cycle.
-            out[0] = top;
+            out[0] = head;
             let mut taken = 1;
-            let mut next = links.link(top).load(Ordering::Relaxed);
+            let mut next = links.link(head).load(Ordering::Relaxed);
             while taken < out.len() && next != NONE {
                 out[taken] = next;
                 taken += 1;
@@ -150,7 +112,7 @@ impl Stack {
             }
             match self.head.compare_exchange_weak(
                 head,
-                pack(tag(head).wrapping_add(1), next),
+                next,
                 Ordering::Acquire,
                 Ordering::Acquire,
             ) {
@@ -163,9 +125,6 @@ impl Stack {
     /// Empties the stack and returns its top, the rest linked from it through `links` down to
     /// [`NONE`]: with `&mut`, no other thread pushes or pops, so no compare-and-swap.
     pub(crate) fn take_all(&mut self) -> u32 {
-        let head = self.head.get_mut();
-        let top = index(*head);
-        *head = pack(tag(*head).wrapping_add(1), NONE);
-        top
+        core::mem::replace(self.head.get_mut(), NONE)
     }
 }

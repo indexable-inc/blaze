@@ -46,11 +46,17 @@ fn up_matches_the_copies_and_std() {
         let align = power_of_two(tape, 64);
         let checked = checked_align_up_u64(value, align);
         assert_eq!(checked, value.checked_next_multiple_of(align));
-        assert_eq!(checked.map(|it| it as usize), reference::round_up(value as usize, align as usize));
         if let Some(up) = checked {
             assert_eq!(align_up_u64(value, align), up);
             assert_eq!(reference::up(value, align), up);
-            assert_eq!(align_up(value as usize, align as usize), up as usize);
+        }
+        if let Ok(align) = usize::try_from(align) {
+            let value = value as usize;
+            let expected = reference::round_up(value, align);
+            assert_eq!(checked_align_up(value, align), expected);
+            if let Some(up) = expected {
+                assert_eq!(align_up(value, align), up);
+            }
         }
     })
 }
@@ -81,11 +87,10 @@ fn down_and_is_aligned(tape: &Tape) {
     assert!(down <= value && value - down < align);
     assert_eq!(is_aligned_u64(value, align), value.is_multiple_of(align));
     assert!(is_aligned_u64(down, align));
-    assert_eq!(align_down(value as usize, align as usize), down as usize);
-    assert_eq!(
-        is_aligned(value as usize, align as usize),
-        (value as usize).is_multiple_of(align as usize)
-    );
+    if let Ok(align) = usize::try_from(align) {
+        assert_eq!(align_down(value as usize, align), down as usize);
+        assert_eq!(is_aligned(value as usize, align), (value as usize).is_multiple_of(align));
+    }
     if align <= 1 << 31 {
         let (small, small_align) = (value as u32, align as u32);
         assert_eq!(align_down_u32(small, small_align), small - small % small_align);
@@ -107,7 +112,9 @@ fn padding_reaches(tape: &Tape) {
     if let Some(up) = checked_align_up_u64(value, align) {
         assert_eq!(value + padding, up);
     }
-    assert_eq!(padding_for(value as usize, align as usize), padding as usize);
+    if let Ok(align) = usize::try_from(align) {
+        assert_eq!(padding_for(value as usize, align), padding as usize);
+    }
     if align <= 1 << 31 {
         let (small, small_align) = (value as u32, align as u32);
         assert_eq!(
@@ -132,10 +139,11 @@ fn range_covers(tape: &Tape) {
     assert_eq!(covered, range.start & !(align - 1)..range.end.next_multiple_of(align));
     assert!(covered.start <= range.start && covered.end >= range.end);
     assert!(is_aligned_u64(covered.start, align) && is_aligned_u64(covered.end, align));
-    assert_eq!(
-        align_range(start as usize..(start + len) as usize, align as usize),
-        covered.start as usize..covered.end as usize
-    );
+    // Leave room for rounding even on 32-bit targets.
+    let start = start as usize & (usize::MAX >> 2);
+    let end = start + len as usize;
+    let align = align as usize;
+    assert_eq!(align_range(start..end, align), start & !(align - 1)..end.next_multiple_of(align));
 }
 
 #[test]

@@ -223,15 +223,15 @@ impl<'b, 'c, F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule>
                         rest = next_rest;
                         let predicate = self.head_node(pred, e)?;
                         // A subtrait can be the principal. The projection identifies Future::Output.
-                        if let PNode::ExTrait(_, args) = predicate
-                            && (pc != SlotCount::ZERO || !self.head_list(args, e)?.is_empty())
-                        {
-                            return Ok(Err(AwaitUnrelated::NoWrittenReturn));
+                        if let PNode::ExTrait(_, args) = predicate {
+                            if pc != SlotCount::ZERO || !self.head_list(args, e)?.is_empty() {
+                                return Ok(Err(AwaitUnrelated::NoWrittenReturn));
+                            }
                         }
-                        if let PNode::ExProj { trait_, name, args, term } = predicate
-                            && facts.is_future_trait(trait_)
-                            && name == Name::of("Output")
-                        {
+                        if let PNode::ExProj { trait_, name, args, term } = predicate {
+                            if !facts.is_future_trait(trait_) || name != Name::of("Output") {
+                                continue;
+                            }
                             if !self.head_list(args, e)?.is_empty()
                                 || !matches!(heads.own(pred), Ok(SlotCount::ZERO))
                                 || found.is_some()

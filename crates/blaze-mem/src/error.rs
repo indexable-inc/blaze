@@ -193,7 +193,20 @@ impl OsError {
             | OsError::NumaPlace { code, .. }
             | OsError::Hugetlb { code, .. } => raw(code),
             OsError::Kept { code } => code,
-            _ => 0,
+            OsError::Overflow { .. }
+            | OsError::NullAddress { .. }
+            | OsError::WholeRefused { .. }
+            | OsError::NumaPastMask { .. }
+            | OsError::NumaAfterReserve { .. }
+            | OsError::OneNode { .. }
+            | OsError::NoReservedPool
+            | OsError::ReservedUnsupported
+            | OsError::EvictShort { .. }
+            | OsError::EvictKept { .. }
+            | OsError::EvictUnsupported
+            | OsError::HugeSetting { .. }
+            | OsError::SparseDecommit { .. }
+            | OsError::ProtectUnsupported => 0,
         }
     }
 }
@@ -239,10 +252,10 @@ impl fmt::Display for OsError {
             OsError::Call { call, code } => write!(f, "{call}: {}", Code(code)),
             OsError::Kept { code } => {
                 #[cfg(unix)]
-                if let Ok(number) = u16::try_from(code)
-                    && number != 0
-                {
-                    return write!(f, "{}", blaze_sys::Errno::from_raw(number));
+                if let Ok(number) = u16::try_from(code) {
+                    if number != 0 {
+                        return write!(f, "{}", blaze_sys::Errno::from_raw(number));
+                    }
                 }
                 write!(f, "the kernel's error {code}")
             }
@@ -336,14 +349,12 @@ impl core::error::Error for OsError {}
 /// What to do about a refused hugetlb step.
 #[cfg(unix)]
 fn hugetlb_hint(step: HugetlbStep, code: SysCode) -> &'static str {
-    match code {
-        blaze_sys::Errno::Inval if step == HugetlbStep::Populate => {
-            "populating needs Linux 5.14 (`MADV_POPULATE_WRITE`)"
-        }
-        blaze_sys::Errno::NoMem | blaze_sys::Errno::Fault => {
-            "the pool has too few free 2 MiB pages: reserve more (`sysctl vm.nr_hugepages`)"
-        }
-        _ => "unset BLAZE_HUGE_PAGES for transparent huge pages",
+    if code == blaze_sys::Errno::Inval && step == HugetlbStep::Populate {
+        "populating needs Linux 5.14 (`MADV_POPULATE_WRITE`)"
+    } else if code == blaze_sys::Errno::NoMem || code == blaze_sys::Errno::Fault {
+        "the pool has too few free 2 MiB pages: reserve more (`sysctl vm.nr_hugepages`)"
+    } else {
+        "unset BLAZE_HUGE_PAGES for transparent huge pages"
     }
 }
 #[cfg(not(unix))]

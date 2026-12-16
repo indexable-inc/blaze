@@ -277,7 +277,11 @@ fn validate_method_flags(kind: PayloadKind, method: Method, flags: u8) -> Result
             let allowed = match kind {
                 PayloadKind::MonotonicU32 => 0,
                 PayloadKind::MonotonicU64 => FLAG_MONOTONIC_U64,
-                _ => {
+                PayloadKind::SymbolIds
+                | PayloadKind::Aarch64Code
+                | PayloadKind::X86_64Code
+                | PayloadKind::Tags
+                | PayloadKind::RawBytes => {
                     return Err(WireCodecError::Malformed {
                         what: "FastLanesDelta method is only valid for MonotonicU32/MonotonicU64",
                         at: 9,
@@ -479,8 +483,10 @@ pub fn decode_record<A: Allocator + Copy>(
     max_decoded_bytes: u64,
     alloc: A,
 ) -> Result<(WireHeader, AlignedIn<A>), WireCodecError> {
+    // AlignedIn rounds the copy up to whole blocks. The padded layout must fit too.
+    let max_aligned = (isize::MAX as usize / crate::ALIGN) * crate::ALIGN;
     let mut raw: Vec<u8, A> = Vec::new_in(alloc);
-    let header = decode_payload(wire, max_decoded_bytes, &mut raw, alloc)?;
+    let header = decode_payload(wire, max_decoded_bytes.min(max_aligned as u64), &mut raw, alloc)?;
     let aligned = AlignedIn::copy_from(raw.as_slice(), alloc);
     Ok((header, aligned))
 }
@@ -516,6 +522,7 @@ fn decode_payload_inner<A: Allocator + Copy>(
 ) -> Result<WireHeader, WireCodecError> {
     out.clear();
     let header = inspect_header(wire)?;
+    let max_decoded_bytes = max_decoded_bytes.min(isize::MAX as u64);
     if header.uncompressed_len > max_decoded_bytes {
         return Err(WireCodecError::TooLarge {
             what: "declared uncompressed payload",
@@ -543,6 +550,12 @@ fn decode_payload_inner<A: Allocator + Copy>(
                 out.try_extend_from_slice(body)?;
             }
             Method::FastLanesDelta => {
+                // Every block needs at least its base word, even with zero-width deltas.
+                let word = if header.flags & FLAG_MONOTONIC_U64 != 0 { 8 } else { 4 };
+                let blocks = (expected_len / word).div_ceil(FASTLANES_BLOCK);
+                if body.len() < blocks * word + expected_len % word {
+                    return Err(WireCodecError::Malformed { what: "missing FastLanes block bases", at: 0 });
+                }
                 out.try_reserve(expected_len)?;
                 if (header.flags & FLAG_MONOTONIC_U64) != 0 {
                     decode_fastlanes_u64(body, expected_len, out)?;
@@ -551,32 +564,25 @@ fn decode_payload_inner<A: Allocator + Copy>(
                 }
             }
             Method::DictBitPack => {
-                out.try_reserve(expected_len)?;
                 decode_dict_bitpack(body, expected_len, out, alloc)?;
             }
             Method::Rans4 | Method::LzRans4 => {
                 let needs_post = (header.flags & (FLAG_AARCH64_BCJ_TRANSPOSE | FLAG_X86_64_BCJ)) != 0;
+                let mut stage = Vec::new_in(alloc);
+                let dst = if needs_post { &mut stage } else { &mut *out };
+                if header.method == Method::Rans4 {
+                    rans4_decode_into(body, expected_len, dst)?;
+                } else {
+                    // Grow only as validated tokens produce bytes.
+                    lz_rans4_decode(body, expected_len, dst, alloc)?;
+                }
                 if needs_post {
-                    let mut stage: Vec<u8, A> = Vec::try_with_capacity_in(expected_len, alloc)?;
-                    if header.method == Method::Rans4 {
-                        stage.resize(expected_len, 0);
-                        rans4_decode(body, stage.as_mut_slice())?;
-                    } else {
-                        lz_rans4_decode(body, expected_len, &mut stage, alloc)?;
-                    }
                     out.try_reserve(expected_len)?;
                     if (header.flags & FLAG_AARCH64_BCJ_TRANSPOSE) != 0 {
                         transform_aarch64_inverse(stage.as_slice(), out, plant)?;
                     } else {
                         transform_x86_64_inverse(stage.as_slice(), out, plant)?;
                     }
-                } else if header.method == Method::Rans4 {
-                    out.try_reserve(expected_len)?;
-                    out.resize(expected_len, 0);
-                    rans4_decode(body, out.as_mut_slice())?;
-                } else {
-                    out.try_reserve(expected_len)?;
-                    lz_rans4_decode(body, expected_len, out, alloc)?;
                 }
             }
         }
@@ -1194,6 +1200,7 @@ fn decode_dict_bitpack<A: Allocator + Copy>(
         dict.try_push(sym).map_err(|r| r.why)?;
     }
 
+    out.try_reserve(expected_bytes)?;
     if bit_width == 0 {
         let sole = dict.as_slice()[0].to_le_bytes();
         for _ in 0..elem_count {
@@ -1526,7 +1533,30 @@ pub fn rans4_encode_into<A: Allocator>(input: &[u8], out: &mut Vec<u8, A>) -> Re
 
 /// Decode a canonical 4-way interleaved 12-bit rANS stream into an exact-length `output` slice.
 pub fn rans4_decode(input: &[u8], output: &mut [u8]) -> Result<(), WireCodecError> {
-    if output.is_empty() {
+    rans4_decode_with(input, output.len(), move || Ok(output))
+}
+
+fn rans4_decode_into<A: Allocator>(
+    input: &[u8],
+    len: usize,
+    buf: &mut Vec<u8, A>,
+) -> Result<(), WireCodecError> {
+    buf.clear();
+    rans4_decode_with(input, len, move || {
+        let dst = buf;
+        dst.try_reserve(len)?;
+        dst.resize(len, 0);
+        Ok(dst.as_mut_slice())
+    })
+}
+
+// Materialize the destination only after validating the table and initial states.
+fn rans4_decode_with<'a>(
+    input: &[u8],
+    len: usize,
+    output: impl FnOnce() -> Result<&'a mut [u8], WireCodecError>,
+) -> Result<(), WireCodecError> {
+    if len == 0 {
         return if input.is_empty() {
             Ok(())
         } else {
@@ -1541,7 +1571,7 @@ pub fn rans4_decode(input: &[u8], output: &mut [u8]) -> Result<(), WireCodecErro
         if input.len() != 3 {
             return Err(WireCodecError::Malformed { what: "constant rANS stream must be 3 bytes", at: 0 });
         }
-        output.fill(input[2]);
+        output()?.fill(input[2]);
         return Ok(());
     }
     if !(2..=256).contains(&present) {
@@ -1586,7 +1616,7 @@ pub fn rans4_decode(input: &[u8], output: &mut [u8]) -> Result<(), WireCodecErro
         return Err(WireCodecError::Malformed { what: "initial rANS state out of bounds", at: state_base as u64 });
     }
 
-    for group in output.chunks_mut(RANS_LANES) {
+    for group in output()?.chunks_mut(RANS_LANES) {
         let slots = states.map(|state| state & (RANS_TOTAL - 1));
         let decoded = slots.map(|slot| sym_table[slot as usize]);
         let advanced: [u32; RANS_LANES] = core::array::from_fn(|lane| {
@@ -1719,9 +1749,11 @@ fn lz_rans4_encode<A: Allocator + Copy>(
             let mut matched_len = 0usize;
             let mut matched_off = 0usize;
             if prev != u32::MAX {
-                let cand = prev as usize;
-                let dist = pos - cand;
-                if dist >= 1 && dist <= LZ_MAX_OFFSET && input[cand..cand + 4] == input[pos..pos + 4] {
+                // Slots hold low position bits. Recover the distance modulo 2^32 so
+                // the window keeps working beyond 4 GiB. Verify even stale hits.
+                let dist = (pos as u32).wrapping_sub(prev) as usize;
+                let cand = pos.saturating_sub(dist);
+                if dist >= 1 && dist <= pos.min(LZ_MAX_OFFSET) && input[cand..cand + 4] == input[pos..pos + 4] {
                     let mut mlen = 4usize;
                     let max_mlen = input.len() - pos;
                     // Compare 8 bytes per step using little-endian XOR + `trailing_zeros` (SWAR).
@@ -1880,10 +1912,7 @@ fn decode_substream_or_borrow<'a, A: Allocator>(
             Ok(wire)
         }
         1 => {
-            buf.clear();
-            buf.try_reserve(raw_len)?;
-            buf.resize(raw_len, 0);
-            rans4_decode(wire, buf.as_mut_slice())?;
+            rans4_decode_into(wire, raw_len, buf)?;
             Ok(buf.as_slice())
         }
         _ => Err(WireCodecError::Malformed { what: "unknown LZ77 sub-stream mode", at: 0 }),
@@ -1933,7 +1962,9 @@ fn lz_rans4_decode<A: Allocator + Copy>(
 
     // Strict pre-allocation bounds derived from `expected_len` (already checked <= `max_decoded_bytes`).
     let tok_max = expected_len / LZ_MIN_MATCH + 1;
-    let extra_max = expected_len.saturating_add(16);
+    // Each extra length covers at least 15 output bytes. A second varint
+    // byte requires another 128 bytes, and subsequent thresholds only grow.
+    let extra_max = expected_len / 15;
     if raw_lens[0] == 0 || raw_lens[0] > tok_max {
         return Err(WireCodecError::TooLarge {
             what: "LzRans4 tokens stream",

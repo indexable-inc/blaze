@@ -20,11 +20,11 @@ use crate::{
     vec::Refused,
 };
 
-/// An allocator `A` paired with a unique invariant [`Brand<'id>`].
+/// An allocator `A` paired with an invariant [`Brand<'id>`].
 ///
 /// Used with [`UnmanagedVecIdx<'id, T, I>`](crate::UnmanagedVecIdx) and
-/// [`UnmanagedStringIdx<'id, I>`](crate::UnmanagedStringIdx) so every growth, shrink, and
-/// [`DropWith`] teardown is statically tied to the allocator instance that owns the backing block.
+/// [`UnmanagedStringIdx<'id, I>`](crate::UnmanagedStringIdx) to tie growth and [`DropWith`]
+/// teardown to a brand. The brand alone cannot establish allocator identity or liveness.
 /// Marked `#[blaze::capability]` so `#![blaze::sans_io]` ADTs cannot store it as a field and
 /// must accept `&BrandedAlloc<'id, A>` as a method argument instead.
 #[blaze::capability]
@@ -35,7 +35,8 @@ pub struct BrandedAlloc<'id, A> {
 }
 
 impl<'id, A> BrandedAlloc<'id, A> {
-    /// Pairs `alloc` with `brand`.
+    /// Pairs `alloc` with `brand`. Use a fresh brand per allocator and keep the allocator
+    /// alive until all containers using its storage have been torn down.
     #[inline]
     pub const fn new(alloc: A, brand: Brand<'id>) -> Self {
         Self { alloc, brand }
@@ -514,13 +515,17 @@ impl<'a> BrandedBump<'a, Bump<'a>> {
                 None => panic!("blaze_own::Arena::put_iter: the iterator said {len} items and gave {at}"),
             })
         };
+        // Both the final probe and the iterator's destructor can unwind after
+        // fill has relinquished ownership of the initialized slice.
+        let guard = DropGuard::new(placed, |slice| {
+            // SAFETY: all elements are initialized and the slice has no other owner.
+            unsafe { ptr::drop_in_place(slice) };
+        });
         if items.next().is_some() {
-            // The placed items are the caller's no longer: they are dropped here, once.
-            // SAFETY: `placed` holds `len` values, read nowhere after this.
-            unsafe { ptr::drop_in_place(placed) };
             panic!("blaze_own::Arena::put_iter: the iterator said {len} items and gave more");
         }
-        Ok(placed)
+        drop(items);
+        Ok(DropGuard::dismiss(guard))
     }
 
     /// A block for `len` `T`s: fresh from the arena, or a dangling aligned address when that

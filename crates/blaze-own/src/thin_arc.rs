@@ -149,7 +149,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
     /// Allocates a new `ThinArc` containing `header` and the elements yielded by `items` in
     /// `alloc`; panics with [`AllocFailure`] if memory cannot be obtained.
     ///
-    /// Panics if `items` yields fewer elements than its [`ExactSizeIterator::len`].
+    /// Panics if `items` yields fewer or more elements than its [`ExactSizeIterator::len`].
     #[track_caller]
     pub fn new_in<I>(header: H, items: I, alloc: A) -> ThinArc<H, T, A>
     where
@@ -203,6 +203,7 @@ impl<H, T, A: Allocator> ThinArc<H, T, A> {
             unsafe { data_ptr.add(i).write(item) };
             *written = i + 1;
         }
+        assert!(iter.next().is_none(), "blaze_own::ThinArc: ExactSizeIterator yielded more items than len()");
         DropGuard::dismiss(written);
         // SAFETY: `block` is aligned to `ThinArcHeader<H, A>` and uninitialized in its header
         // prefix; `header` and `alloc` move in once.

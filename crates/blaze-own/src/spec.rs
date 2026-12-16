@@ -6,7 +6,6 @@
 //! |---|---|---|---|
 //! | clone a slice's values into room (`extend_from_slice`, `from_slice_in`, `insert_many`, `Clone` of `Vec` and `VecDeque`) | one `clone` and one write each | one `copy_nonoverlapping`, for `T: TrivialClone` | [`CloneSlice`], specialized |
 //! | `Soa` clone and `clone_in` | one row at a time, a clone per field | one `copy_nonoverlapping` per column, when every field is `TrivialClone` | [`CloneSlice::trivial`], read by `CloneColumns::clone_rows` |
-//! | copy into another allocator (`clone_in` of `Vec`, `[T]`, `VecDeque`, so of `Packed`, `Box<[T]>`) | one `try_clone_in` and one write each | one `copy_nonoverlapping`, for `T: Copy` | `CloneIn::try_clone_slice_in`, overridden by the `Copy` blanket impl: no specialization |
 //! | `Vec::extend`, so `from_iter_in` and `collect_in` | a capacity check per value, growing by the lower bound | reserved once, written with no check, for a `TrustedLen` iterator | `vec::SpecExtend`, specialized |
 //! | `Vec::extend` from another vector's `into_iter` | as above | one `copy_nonoverlapping` | `vec::SpecExtend`, specialized |
 //! | `Vec::extend` from `&[T]`'s `iter()` (`Extend<&T>`) | a copy per value | one `copy_nonoverlapping` | `vec::SpecExtendRef`, specialized |
@@ -41,10 +40,9 @@
 //! - None for [`Find`]: its fast impls are for the concrete types `u8`, `i8` and `bool`, always
 //!   applicable.
 //!
-//! The copy into another allocator needs no marker: [`CloneIn`](crate::CloneIn)'s hidden
-//! provided method `try_clone_slice_in` copies one value at a time, and the blanket impl for
-//! `T: Copy`, where `Self::In` is `T` by its own definition, overrides it with one block copy.
-//! Coherence makes that impl the only one for any `Copy` type, so nothing is assumed.
+//! Copies into another allocator use `make::try_clone_slice_in` to count initialized
+//! values locally. A safe [`CloneIn`](crate::CloneIn) implementation cannot be trusted
+//! with the destination length.
 //!
 //! # Already fast, so not specialized here
 //!

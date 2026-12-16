@@ -53,25 +53,37 @@ fn write_dir<'n>(d: u32, parent: &impl Fn(u32) -> u32, name: &impl Fn(u32) -> &'
         depth += 1;
         cur = parent(cur);
     }
-    let mut emitted = 0usize;
-    while emitted < depth {
-        let take = (depth - emitted).min(CHUNK);
-        let skip = depth - emitted - take;
-        let mut cur = d;
-        for _ in 0..skip {
-            cur = parent(cur);
+    // Split each long run in half, visiting ancestors before descendants. Each
+    // level walks at most depth links, and a u32 directory id bounds the depth
+    // of the pending stack to 32. Never restart from d for every chunk.
+    let mut pending = [(0u32, 0usize); 32];
+    let mut count = 0;
+    cur = d;
+    loop {
+        while depth > CHUNK {
+            let suffix = depth / 2;
+            pending[count] = (cur, suffix);
+            count += 1;
+            for _ in 0..suffix {
+                cur = parent(cur);
+            }
+            depth -= suffix;
         }
-        for slot in buf.iter_mut().take(take) {
+        for slot in buf.iter_mut().take(depth) {
             *slot = cur;
             cur = parent(cur);
         }
-        for (i, &id) in buf.iter().take(take).rev().enumerate() {
-            if emitted > 0 || i > 0 {
+        for (i, &id) in buf.iter().take(depth).rev().enumerate() {
+            if cur != 0 || i > 0 {
                 put("/");
             }
             put(name(id));
         }
-        emitted += take;
+        if count == 0 {
+            break;
+        }
+        count -= 1;
+        (cur, depth) = pending[count];
     }
 }
 
@@ -114,9 +126,9 @@ pub struct PathsView<'a> {
 }
 
 /// The run `i` of `ends`: from the end before it (or `first`) to its own.
-fn run(ends: &[u32], i: usize, first: u32) -> Range<usize> {
+fn run(ends: &[u32], i: usize, first: u32) -> Range<u32> {
     let start = if i == 0 { first } else { ends[i - 1] };
-    start as usize..ends[i] as usize
+    start..ends[i]
 }
 
 /// Checks a name column: ends that rise within the bytes, each run UTF-8.
@@ -205,7 +217,8 @@ impl<'a> PathsView<'a> {
     }
 
     pub fn dir_name(&self, d: DirId) -> &'a str {
-        let bytes = &self.cols.dir_name_bytes[run(self.cols.dir_name_ends, d.0 as usize, 0)];
+        let range = run(self.cols.dir_name_ends, d.0 as usize, 0);
+        let bytes = &self.cols.dir_name_bytes[range.start as usize..range.end as usize];
         // SAFETY: `new` checked every name run is UTF-8.
         unsafe { str::from_utf8_unchecked(bytes) }
     }
@@ -215,23 +228,26 @@ impl<'a> PathsView<'a> {
     }
 
     pub fn name(&self, p: PathId) -> &'a str {
-        let bytes = &self.cols.file_name_bytes[run(self.cols.file_name_ends, p.0 as usize, 0)];
+        let range = run(self.cols.file_name_ends, p.0 as usize, 0);
+        let bytes = &self.cols.file_name_bytes[range.start as usize..range.end as usize];
         // SAFETY: as `dir_name`.
         unsafe { str::from_utf8_unchecked(bytes) }
     }
 
     /// Directory `d`'s subdirectories, in name order.
-    pub fn child_dirs(&self, d: DirId) -> impl ExactSizeIterator<Item = DirId> + use<> {
-        run(self.cols.dirs_end, d.0 as usize, 1).map(|c| DirId(c as u32))
+    pub fn child_dirs(&self, d: DirId) -> core::iter::Map<Range<u32>, fn(u32) -> DirId> {
+        let to_dir: fn(u32) -> DirId = DirId;
+        run(self.cols.dirs_end, d.0 as usize, 1).map(to_dir)
     }
 
     /// Directory `d`'s files, in name order.
-    pub fn files_in(&self, d: DirId) -> impl ExactSizeIterator<Item = PathId> + use<> {
-        run(self.cols.files_end, d.0 as usize, 0).map(|f| PathId(f as u32))
+    pub fn files_in(&self, d: DirId) -> core::iter::Map<Range<u32>, fn(u32) -> PathId> {
+        let to_path: fn(u32) -> PathId = PathId;
+        run(self.cols.files_end, d.0 as usize, 0).map(to_path)
     }
 
     /// The index in `range` whose name (by `name`) is `want`: a binary search in a sorted run.
-    fn search(range: Range<usize>, want: &str, name: impl Fn(usize) -> &'a str) -> Option<usize> {
+    fn search(range: Range<u32>, want: &str, name: impl Fn(u32) -> &'a str) -> Option<u32> {
         let (mut low, mut high) = (range.start, range.end);
         while low < high {
             let mid = low + (high - low) / 2;
@@ -246,12 +262,12 @@ impl<'a> PathsView<'a> {
 
     pub fn find_dir(&self, parent: DirId, name: &str) -> Option<DirId> {
         let range = run(self.cols.dirs_end, parent.0 as usize, 1);
-        Self::search(range, name, |c| self.dir_name(DirId(c as u32))).map(|c| DirId(c as u32))
+        Self::search(range, name, |c| self.dir_name(DirId(c))).map(DirId)
     }
 
     pub fn find(&self, dir: DirId, name: &str) -> Option<PathId> {
         let range = run(self.cols.files_end, dir.0 as usize, 0);
-        Self::search(range, name, |f| self.name(PathId(f as u32))).map(|f| PathId(f as u32))
+        Self::search(range, name, |f| self.name(PathId(f))).map(PathId)
     }
 
     pub fn find_path(&self, path: &str) -> Option<PathId> {

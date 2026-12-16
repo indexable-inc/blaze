@@ -34,6 +34,11 @@ pub const fn words_for(bits: usize) -> usize {
     bits.div_ceil(64)
 }
 
+#[inline]
+fn bit_capacity(words: usize) -> usize {
+    words.checked_mul(64).expect("bit set capacity overflow")
+}
+
 /// The word bit `bit` is in, and its mask in that word.
 #[inline]
 pub const fn locate(bit: usize) -> (usize, u64) {
@@ -239,7 +244,7 @@ impl<S: Words, I: BitIndex> Bits<S, I> {
     /// The bits its words hold: one past the largest member it can have.
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.words().len() * 64
+        bit_capacity(self.words().len())
     }
 
     /// Whether `at` is a member; past the capacity it is not.
@@ -285,7 +290,7 @@ impl<S: Words, I: BitIndex> Bits<S, I> {
     pub fn first_in(&self, range: Range<I>) -> Option<I> {
         let words = self.words();
         let start = range.start.to_bit();
-        let end = range.end.to_bit().min(words.len() * 64);
+        let end = range.end.to_bit().min(words.len().saturating_mul(64));
         if start >= end {
             return None;
         }
@@ -311,7 +316,7 @@ impl<S: Words, I: BitIndex> Bits<S, I> {
     pub fn last_in(&self, range: Range<I>) -> Option<I> {
         let words = self.words();
         let start = range.start.to_bit();
-        let end = range.end.to_bit().min(words.len() * 64);
+        let end = range.end.to_bit().min(words.len().saturating_mul(64));
         if start >= end {
             return None;
         }
@@ -338,7 +343,7 @@ impl<S: Words, I: BitIndex> Bits<S, I> {
         self.words()
             .iter()
             .position(|&word| word != !0)
-            .map(|at| I::from_bit(at * 64 + self.words()[at].trailing_ones() as usize))
+            .map(|at| I::from_bit(bit_capacity(at) + self.words()[at].trailing_ones() as usize))
     }
 
     /// Whether every member is one of `other`'s.
@@ -441,16 +446,16 @@ impl<S: WordsMut, I: BitIndex> Bits<S, I> {
     pub fn or_range_at<T: Words>(&mut self, at: usize, from: &Bits<T, I>, range: Range<usize>) {
         let src = from.words();
         assert!(
-            range.start <= range.end && range.end <= src.len() * 64,
-            "bits {range:?} of a set of {} bits",
-            src.len() * 64
+            range.start <= range.end && words_for(range.end) <= src.len(),
+            "bits {range:?} of a set of {} words",
+            src.len()
         );
         let dst = self.words_mut();
         assert!(
-            at + range.len() <= dst.len() * 64,
-            "{} bits at {at} of a set of {} bits",
+            at.checked_add(range.len()).is_some_and(|end| words_for(end) <= dst.len()),
+            "{} bits at {at} of a set of {} words",
             range.len(),
-            dst.len() * 64
+            dst.len()
         );
         let (mut bit, mut to) = (range.start, at);
         while bit < range.end {
@@ -503,7 +508,11 @@ impl<S: GrowWords, I: BitIndex> Bits<S, I> {
     /// Room for the bits below `len`; it never shrinks.
     #[inline]
     pub fn grow(&mut self, len: usize) {
-        let words = words_for(len);
+        self.grow_words(words_for(len));
+    }
+
+    #[inline]
+    fn grow_words(&mut self, words: usize) {
         if words > self.words().len() {
             self.words.resize_words(words);
         }
@@ -512,7 +521,7 @@ impl<S: GrowWords, I: BitIndex> Bits<S, I> {
     /// [`Bits::insert`], growing it to hold `at`.
     #[inline]
     pub fn insert_growing(&mut self, at: I) -> bool {
-        self.grow(at.to_bit() + 1);
+        self.grow_words(at.to_bit() / 64 + 1);
         self.insert(at)
     }
 
@@ -520,13 +529,13 @@ impl<S: GrowWords, I: BitIndex> Bits<S, I> {
     /// position, has the list's words whatever its last bit is.
     #[inline]
     pub fn set_growing(&mut self, at: I, on: bool) {
-        self.grow(at.to_bit() + 1);
+        self.grow_words(at.to_bit() / 64 + 1);
         self.set(at, on);
     }
 
     /// [`Bits::union_with`], growing it to hold `other`'s words.
     pub fn union_growing<T: Words>(&mut self, other: &Bits<T, I>) -> bool {
-        self.grow(other.words().len() * 64);
+        self.grow_words(other.words().len());
         self.union_with(other)
     }
 
@@ -548,10 +557,10 @@ impl<S: GrowWords, I: BitIndex> Bits<S, I> {
         if self.words().len() > words {
             self.words.resize_words(words);
         }
-        if len % 64 != 0
-            && let Some(last) = self.words_mut().get_mut(words - 1)
-        {
-            *last &= below(len);
+        if len % 64 != 0 {
+            if let Some(last) = self.words_mut().get_mut(words - 1) {
+                *last &= below(len);
+            }
         }
     }
 
@@ -568,7 +577,7 @@ impl<const W: usize, I> Bits<[u64; W], I> {
 
     /// The set of every bit below `len`, at most `W * 64`.
     pub const fn all_below(len: usize) -> Self {
-        assert!(len <= W * 64, "a set of more bits than its words hold");
+        assert!(words_for(len) <= W, "a set of more bits than its words hold");
         let mut words = [0; W];
         let mut at = 0;
         while at < len / 64 {
@@ -713,7 +722,7 @@ impl<'a, I> Ones<'a, I> {
         let (front, back, back_at, middle) = match words {
             [] => (0, 0, 0, [].iter()),
             [only] => (*only, 0, 0, [].iter()),
-            [first, middle @ .., last] => (*first, *last, (words.len() - 1) * 64, middle.iter()),
+            [first, middle @ .., last] => (*first, *last, bit_capacity(words.len() - 1), middle.iter()),
         };
         Ones { front, front_at: 0, back, back_at, middle, index: PhantomData }
     }
@@ -749,12 +758,12 @@ impl<I: BitIndex> Iterator for Ones<'_, I> {
 
     fn size_hint(&self) -> (usize, Option<usize>) {
         let ends = (self.front.count_ones() + self.back.count_ones()) as usize;
-        (ends, Some(ends + self.middle.len() * 64))
+        (ends, ends.checked_add(self.middle.len() * 64))
     }
 
     fn count(self) -> usize {
-        (self.front.count_ones() + self.back.count_ones()) as usize
-            + count_words(self.middle.as_slice())
+        let ends = (self.front.count_ones() + self.back.count_ones()) as usize;
+        ends.checked_add(count_words(self.middle.as_slice())).expect("bit count overflow")
     }
 }
 
@@ -794,6 +803,11 @@ fn is_zero(words: &[u64]) -> bool {
 
 #[inline]
 fn count_words(words: &[u64]) -> usize {
+    // The rounded capacity can overflow even when the population fits.
+    if words.len() > usize::MAX / 64 {
+        return words.iter().try_fold(0usize, |sum, word| sum.checked_add(word.count_ones() as usize))
+            .expect("bit count overflow");
+    }
     words.iter().map(|word| word.count_ones() as usize).sum()
 }
 
@@ -848,29 +862,37 @@ pub struct BitMatrix<I = usize, S = Vec<u64>> {
     index: PhantomData<fn(I) -> I>,
 }
 
+fn matrix_words(rows: usize, columns: usize) -> (usize, usize) {
+    let row_words = words_for(columns);
+    let total = rows.checked_mul(row_words).expect("bit matrix size overflow");
+    (row_words, total)
+}
+
 impl<I: BitIndex> BitMatrix<I> {
     pub fn new(rows: usize, columns: usize) -> Self {
-        let row_words = words_for(columns);
+        let (row_words, total) = matrix_words(rows, columns);
         // alloc: one buffer for every row, made once per analysis
-        BitMatrix { rows, row_words, data: vec![0; rows * row_words], index: PhantomData }
+        BitMatrix { rows, row_words, data: vec![0; total], index: PhantomData }
     }
 
     /// Empties it and sizes it for `rows` rows of `columns` bits, keeping its buffer.
     pub fn reset(&mut self, rows: usize, columns: usize) {
+        let (row_words, total) = matrix_words(rows, columns);
+        let retained = total.min(self.data.len());
+        self.data.resize(total, 0); // alloc: grown to the largest analysis, then reused
+        self.data[..retained].fill(0);
         self.rows = rows;
-        self.row_words = words_for(columns);
-        self.data.clear();
-        self.data.resize(rows * self.row_words, 0); // alloc: grown to the largest analysis, then reused
+        self.row_words = row_words;
     }
 }
 
 impl<I: BitIndex, S: Words> BitMatrix<I, S> {
     /// The matrix of `rows` rows of `columns` bits in `data`, which holds exactly their words.
     pub fn from_words(rows: usize, columns: usize, data: S) -> Self {
-        let row_words = words_for(columns);
+        let (row_words, total) = matrix_words(rows, columns);
         assert_eq!(
             data.words().len(),
-            rows * row_words,
+            total,
             "{rows} rows of {columns} bits in {} words",
             data.words().len()
         );
@@ -891,8 +913,16 @@ impl<I: BitIndex, S: Words> BitMatrix<I, S> {
     }
 
     #[inline]
+    fn row_range(&self, row: usize) -> Range<usize> {
+        // Construction checked the product for all rows, including the final end.
+        assert!(row < self.rows, "row {row} of a matrix of {}", self.rows);
+        let start = row * self.row_words;
+        start..start + self.row_words
+    }
+
+    #[inline]
     pub fn row(&self, row: usize) -> BitSlice<'_, I> {
-        Bits::from_words(&self.data.words()[row * self.row_words..(row + 1) * self.row_words])
+        Bits::from_words(&self.data.words()[self.row_range(row)])
     }
 
     #[inline]
@@ -902,8 +932,7 @@ impl<I: BitIndex, S: Words> BitMatrix<I, S> {
 
     /// The members of `row`, ascending.
     pub fn iter_row(&self, row: usize) -> Ones<'_, I> {
-        let words = self.row_words;
-        Ones::new(&self.data.words()[row * words..(row + 1) * words])
+        Ones::new(&self.data.words()[self.row_range(row)])
     }
 
     /// Every row's words, row after row.
@@ -915,8 +944,8 @@ impl<I: BitIndex, S: Words> BitMatrix<I, S> {
 impl<I: BitIndex, S: WordsMut> BitMatrix<I, S> {
     #[inline]
     pub fn row_mut(&mut self, row: usize) -> BitSliceMut<'_, I> {
-        let words = self.row_words;
-        Bits::from_words(&mut self.data.words_mut()[row * words..(row + 1) * words])
+        let range = self.row_range(row);
+        Bits::from_words(&mut self.data.words_mut()[range])
     }
 
     /// Adds `at` to `row`; whether it was not there.
@@ -1057,7 +1086,7 @@ impl Ranked {
                 words.push(0);
             }
             words[len / 64] |= u64::from(bit) << (len % 64);
-            len += 1;
+            len = len.checked_add(1).expect("ranked bit set length overflow");
         }
         Ranked::from_words(words, len).expect("a ranked set of more than u32::MAX members")
     }
@@ -1126,7 +1155,8 @@ impl Ranked {
     pub fn count(&self) -> usize {
         match (self.ranks.last(), self.words.last()) {
             (Some(&rank), Some(word)) => rank as usize + word.count_ones() as usize,
-            _ => 0,
+            (None, None) => 0,
+            (Some(_), None) | (None, Some(_)) => unreachable!("one rank per word"),
         }
     }
 
@@ -1218,7 +1248,7 @@ impl<'a> AtomicBitSlice<'a> {
     /// The bits its words hold.
     #[inline]
     pub fn capacity(&self) -> usize {
-        self.words.len() * 64
+        bit_capacity(self.words.len())
     }
 
     pub fn words(&self) -> &'a [AtomicU64] {

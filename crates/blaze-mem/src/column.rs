@@ -1,7 +1,7 @@
 //! [`Column<T>`]: an append-only column any number of threads push to at once, over a
 //! reserved region (docs/plan/design/end-state.md D179: tables are append-only, values are
 //! immutable once published). The column for interners and shared tables: a push claims an
-//! index with one `fetch_add`, writes the value in place and publishes it with one release
+//! index with a bounded atomic increment, writes the value in place and publishes it with one release
 //! store of its ready byte; a read is a bounds check against the committed length and one
 //! acquire load of the ready byte, and writes nothing.
 //!
@@ -9,7 +9,7 @@
 //! stable `u32` ID. Values are never changed or removed once published, but through
 //! [`Column::get_mut`] by the column's only user.
 //!
-//! Cost per push: one `fetch_add` (once a block through [`Column::claim`]), a store of the
+//! Cost per push: one uncontended CAS (once a block through [`Column::claim`]), a store of the
 //! value and one release store of its byte, no read-modify-write: a byte per value is what
 //! lets two pushers publish neighbours without sharing a word, for 1 byte of reserved address
 //! space per value. A commit system call per quarter of growth. Per read: a bounds check and
@@ -95,7 +95,9 @@ impl<T> Column<T> {
             ready: Region::reserve(max.max(1), tag)?,
             claimed: Padded(AtomicUsize::new(0)),
             max,
-            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            id: NEXT_ID
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                .expect("column IDs exhausted"),
             _owns: PhantomData,
         })
     }
@@ -107,7 +109,7 @@ impl<T> Column<T> {
     /// Indices claimed so far; a pusher between its claim and its publish has one of them, not
     /// yet readable. Indices of claimed blocks count whether filled or not.
     pub fn len(&self) -> usize {
-        self.claimed.0.load(Ordering::Relaxed).min(self.max)
+        self.claimed.0.load(Ordering::Relaxed)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -125,25 +127,36 @@ impl<T> Column<T> {
 
     /// Appends `value`; returns its index, readable by every thread from now on.
     pub fn push(&self, value: T) -> Result<u32, MemError> {
-        let index = self.claimed.0.fetch_add(1, Ordering::Relaxed);
-        if index >= self.max {
-            self.claimed.0.fetch_min(self.max, Ordering::Relaxed);
-            return Err(self.exhausted(index.saturating_add(1)));
-        }
-        self.publish(index, value)
+        let block = self.claim_with(1, |end| self.prepare(end))?;
+        Ok(self.publish(block.next as usize, value))
     }
 
-    /// Claims `count` consecutive indices with one `fetch_add`, for the caller to publish one at
+    /// Claims `count` consecutive indices atomically, for the caller to publish one at
     /// a time with [`Column::fill`]: writers that take indices in blocks share the counter once a
     /// block, not once a value. An index of a block never filled stays unreadable.
     pub fn claim(&self, count: u32) -> Result<Block, MemError> {
-        let count = count as usize;
-        let start = self.claimed.0.fetch_add(count, Ordering::Relaxed);
-        let Some(end) = start.checked_add(count).filter(|&end| end <= self.max) else {
-            self.claimed.0.fetch_min(self.max, Ordering::Relaxed);
-            return Err(self.exhausted(start.saturating_add(count)));
-        };
-        Ok(Block { column: self.id, next: start as u32, end: end as u32 })
+        self.claim_with(count as usize, |_| Ok(()))
+    }
+
+    fn claim_with(
+        &self,
+        count: usize,
+        prepare: impl Fn(usize) -> Result<(), MemError>,
+    ) -> Result<Block, MemError> {
+        let mut start = self.claimed.0.load(Ordering::Relaxed);
+        loop {
+            let end = start.checked_add(count).filter(|&end| end <= self.max)
+                .ok_or_else(|| self.exhausted(start.saturating_add(count)))?;
+            // A single push cannot return a retryable block on commit failure. Prepare
+            // its pages first. Losing the CAS only leaves those pages warm for the winner.
+            prepare(end)?;
+            match self.claimed.0.compare_exchange_weak(
+                start, end, Ordering::Relaxed, Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(Block { column: self.id, next: start as u32, end: end as u32 }),
+                Err(now) => start = now,
+            }
+        }
     }
 
     /// Publishes `value` at `block`'s next index, readable by every thread from now on, and
@@ -153,26 +166,30 @@ impl<T> Column<T> {
         assert!(block.column == self.id, "a block fills only the column that claimed it");
         assert!(!block.is_spent(), "a spent block fills nothing");
         let index = block.next as usize;
+        self.prepare(index + 1)?;
+        let id = self.publish(index, value);
         block.next += 1;
-        self.publish(index, value)
+        Ok(id)
     }
 
     fn exhausted(&self, wanted: usize) -> MemError {
         MemError::Exhausted {
             tag: self.values.tag(),
-            reserved: self.values.reserved(),
+            reserved: self.max * Self::SIZE,
             wanted: wanted.saturating_mul(Self::SIZE),
         }
     }
 
-    /// Writes `value` at `index`, claimed by the caller alone, and sets its ready byte.
-    fn publish(&self, index: usize, value: T) -> Result<u32, MemError> {
-        self.values.ensure((index + 1) * Self::SIZE)?;
-        self.ready.ensure(index + 1)?;
+    fn prepare(&self, end: usize) -> Result<(), MemError> {
+        self.values.ensure(end * Self::SIZE)?;
+        self.ready.ensure(end)
+    }
+
+    /// Writes `value` at the prepared `index` owned by this claim, and sets its ready byte.
+    fn publish(&self, index: usize, value: T) -> u32 {
         let slot = self.values.at(index * Self::SIZE).cast::<T>();
-        // SAFETY: the slot is committed, aligned, and claimed by this thread alone (`push`'s
-        // `fetch_add`, or the block of `fill`, which no other holder has: `Block` is not
-        // `Clone` and names its column); no reader reaches it before its ready byte is set below.
+        // SAFETY: the slot is committed, aligned and owned by one successful atomic claim.
+        // A Block names its column and cannot be cloned. Readers wait for the ready byte.
         unsafe { slot.write(value) };
         let Some(ready) = self.ready(index) else {
             unreachable!("the ready byte was committed above")
@@ -180,7 +197,7 @@ impl<T> Column<T> {
         // Release: the value's bytes are seen by a reader that sees the byte. The byte is this
         // pusher's alone, so a plain store publishes it.
         ready.store(READY, Ordering::Release);
-        Ok(index as u32)
+        index as u32
     }
 
     /// The value at `index` once it is published.
@@ -218,7 +235,8 @@ impl<T> Drop for Column<T> {
         if !mem::needs_drop::<T>() {
             return;
         }
-        for index in 0..self.len() {
+        // Claims are lazy. The untouched tail has no ready bytes and owns no values.
+        for index in 0..self.len().min(self.ready.committed()) {
             if self.get(index as u32).is_some() {
                 let slot = self.values.at(index * Self::SIZE).cast::<T>();
                 // SAFETY: `&mut self`: no reader is left, and a published value is dropped once.

@@ -13,7 +13,7 @@
 //! `Pack::unpack`, a safe function. A `Pack` impl that reads back another length than it
 //! wrote is a bug that stops with an error naming the type, never a read out of bounds.
 
-use core::{alloc::Allocator, any::type_name, fmt, iter::FusedIterator, marker::PhantomData};
+use core::{alloc::Allocator, any::type_name, fmt, iter::FusedIterator, marker::PhantomData, mem::DropGuard};
 
 use crate::{
     error::{AllocFailure, fail},
@@ -115,6 +115,10 @@ impl<T: Pack, A: Allocator, const K: usize> Packed<T, A, K> {
 
     /// `value` at the back, or why there is no room; on a refusal nothing changed.
     pub fn try_push(&mut self, value: &T) -> Result<(), AllocFailure> {
+        // A zero-byte encoding can exhaust the value count without filling the buffer.
+        let next_len = self.len.checked_add(1).ok_or(AllocFailure::CapacityOverflow {
+            what: type_name::<T>(), len: self.len, additional: 1,
+        })?;
         let size = value.packed_len();
         let checkpoint = K > 0 && self.len.is_multiple_of(K);
         // Both reservations before any change, so a refusal leaves it as it was.
@@ -123,13 +127,15 @@ impl<T: Pack, A: Allocator, const K: usize> Packed<T, A, K> {
             self.index.try_reserve(1)?;
         }
         let start = self.bytes.len();
+        // Roll back partially packed bytes if user code unwinds. Publish the checkpoint last.
+        let mut bytes = DropGuard::new(&mut self.bytes, |bytes: &mut Vec<u8, A>| bytes.truncate(start));
+        bytes.resize(start + size, 0);
+        value.pack(&mut bytes.as_mut_slice()[start..]);
         if checkpoint {
             self.index.push(start);
         }
-        // Within the reserved capacity: no allocation.
-        self.bytes.resize(start + size, 0);
-        value.pack(&mut self.bytes.as_mut_slice()[start..]);
-        self.len += 1;
+        let _ = DropGuard::dismiss(bytes);
+        self.len = next_len;
         Ok(())
     }
 

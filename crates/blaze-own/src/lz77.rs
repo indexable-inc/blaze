@@ -506,6 +506,20 @@ unsafe fn lz77_scan_fast_leaf(
     }
 }
 
+fn reserve_scan<A: Allocator>(
+    block_len: usize,
+    literals: &mut Vec<u8, A>,
+    seqs: &mut Vec<SeqOp, A>,
+) -> Result<(), AllocFailure> {
+    // A single literal or match run may span the whole block. Both SeqOp lengths are u32.
+    if u32::try_from(block_len).is_err() {
+        return Err(AllocFailure::CapacityOverflow { what: "SeqOp block bytes", len: 0, additional: block_len });
+    }
+    // block_len is bounded by the input slice's isize::MAX bytes.
+    literals.try_reserve(block_len + 48)?;
+    seqs.try_reserve(block_len / 3 + 32)
+}
+
 /// Fast 10-bit-tagged 7-byte-hash LZ77 block scanner (64 KiB `16K` table, 1 MiB window, 7-byte
 /// minMatch on hash hits and 4-byte on repeats, zero-spill sequential 2-position miss loop with
 /// in-register 2-instruction `tag_matches`, in-loop `rep[0]` check at `pos + 1` & `pos1 + 1` and
@@ -534,8 +548,7 @@ pub fn lz77_scan_fast<A: Allocator>(
         return Ok(());
     }
 
-    literals_out.try_reserve(block_len.saturating_add(48))?;
-    seqs_out.try_reserve(block_len / 3 + 32)?;
+    reserve_scan(block_len, literals_out, seqs_out)?;
 
     let base = input.as_ptr();
     let ht = hash_table.as_mut_ptr();
@@ -1083,8 +1096,7 @@ pub fn lz77_scan_default<A: Allocator>(
         return Ok(());
     }
 
-    literals_out.try_reserve(block_len.saturating_add(48))?;
-    seqs_out.try_reserve(block_len / 3 + 32)?;
+    reserve_scan(block_len, literals_out, seqs_out)?;
 
     let base = input.as_ptr();
     let ht_long = hash_table.as_mut_ptr().cast::<u32>();

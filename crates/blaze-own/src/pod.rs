@@ -421,7 +421,7 @@ pub fn write_zeroes<T: Zeroable>(dst: &mut T) {
 /// Overwrites every element of `dst` with zeroes in place.
 #[inline]
 pub fn fill_zeroed<T: Zeroable>(dst: &mut [T]) {
-    if size_of::<T>() == 0 || dst.is_empty() {
+    if size_of::<T>() == 0 && !core::mem::needs_drop::<T>() {
         return;
     }
     for item in dst.iter_mut() {
@@ -461,7 +461,7 @@ pub fn cast<A: NoUninit, B: AnyBitPattern>(a: A) -> B {
     const {
         assert!(size_of::<A>() == size_of::<B>(), "pod::cast requires size_of::<A>() == size_of::<B>()");
     }
-    try_cast(a).unwrap_or_else(|_| zeroed())
+    try_cast(a).unwrap_or_else(|e| panic!("pod::cast failed: {e}"))
 }
 
 /// Alias for [`cast`] emphasizing the compile-time size proof.

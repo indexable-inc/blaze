@@ -23,7 +23,7 @@ use blaze_swiss::{
     Index,
     sync::{
         Backoff, Once, Spin,
-        atomic::{AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU32, Ordering},
     },
 };
 
@@ -83,7 +83,7 @@ impl ContentId {
     /// two IDs.
     pub fn of(domain: &'static str, bytes: &[u8]) -> ContentId {
         hashed(bytes.len(), 1);
-        ContentId(b3::derive_key_with(context_key(domain), bytes))
+        ContentId(b3::derive_key_with(&context_key(domain), bytes))
     }
 
     /// [`ContentId::of`] for a [`Domain`], its context key read with one acquire load.
@@ -116,8 +116,8 @@ impl ContentId {
         inputs: &[&[u8]],
         alloc: A,
     ) -> blaze_own::Vec<ContentId, A> {
-        hashed(inputs.iter().map(|it| it.len()).sum(), inputs.len());
-        many::of_many_in(context_key(domain), inputs, alloc)
+        hashed_many(inputs);
+        many::of_many_in(&context_key(domain), inputs, alloc)
     }
 
     /// [`ContentId::of_many_in`] into `out` (cleared first), working in the caller's `scratch`:
@@ -129,8 +129,8 @@ impl ContentId {
         out: &mut blaze_own::Vec<ContentId, A>,
         scratch: &mut ManyScratch<B>,
     ) {
-        hashed(inputs.iter().map(|it| it.len()).sum(), inputs.len());
-        many::of_many_into::<b3::Many, A, B>(context_key(domain), inputs, out, scratch)
+        hashed_many(inputs);
+        many::of_many_into::<b3::Many, A, B>(&context_key(domain), inputs, out, scratch)
     }
 
     /// The first 128 bits, as a result's fingerprint.
@@ -218,7 +218,7 @@ impl Domain {
 /// domain in the workspace, and one name at two addresses takes two slots.
 const DOMAIN_SLOTS: usize = 2048;
 
-/// The context key of each domain name hashed so far, open-addressed by the name's address:
+/// Cached context keys, open-addressed by the name's address:
 /// a slot once set never changes, so a lookup is acquire loads and compares.
 static DOMAIN_KEYS: DomainKeys = [const { Once::new() }; DOMAIN_SLOTS];
 
@@ -234,34 +234,36 @@ fn home(name: &str) -> usize {
     (word.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 40) as usize & (DOMAIN_SLOTS - 1)
 }
 
-/// [`b3::context_key`]`(domain)`, derived once per name.
+/// [`b3::context_key`]`(domain)`, memoized while there is space in its probe window.
 #[blaze::pure(
     trusted = "DOMAIN_KEYS memoizes b3::context_key of the domain's text: a slot once set never changes, and a lookup compares the text, so the key is the text's whatever the table holds"
 )]
-fn context_key(domain: &'static str) -> &'static ContextKey {
+fn context_key(domain: &'static str) -> ContextKey {
     context_key_in(&DOMAIN_KEYS, domain)
 }
 
 /// [`context_key`] in the table `slots`, which a model test makes fresh for each execution.
-fn context_key_in<'a>(slots: &'a DomainKeys, domain: &'static str) -> &'a ContextKey {
+fn context_key_in(slots: &DomainKeys, domain: &'static str) -> ContextKey {
     let mut at = home(domain);
-    for _ in 0..DOMAIN_SLOTS {
+    // A saturated process-wide cache must neither scan the whole table on
+    // every miss nor prevent new domains from being hashed.
+    for _ in 0..16 {
         let slot = &slots[at];
         let (name, key) = match slot.get() {
             Some(entry) => entry,
             None => slot.get_or_init(|| (domain, b3::context_key(domain))),
         };
         if core::ptr::eq(*name, domain) || *name == domain {
-            return key;
+            return *key;
         }
         at = (at + 1) & (DOMAIN_SLOTS - 1);
     }
-    panic!("more than {DOMAIN_SLOTS} hash domains: raise blaze-ids' DOMAIN_SLOTS");
+    b3::context_key(domain)
 }
 
 impl Hasher {
     pub fn new(domain: &'static str) -> Hasher {
-        Hasher(b3::Hasher::new_from_context_key(context_key(domain)))
+        Hasher(b3::Hasher::new_from_context_key(&context_key(domain)))
     }
 
     pub fn of(domain: &Domain) -> Hasher {
@@ -319,6 +321,20 @@ impl Hasher {
         hashed(0, 1);
         ContentId(self.0.finalize())
     }
+}
+
+// Repeated slices can total more than usize::MAX. Accumulate with the
+// meter's own wrapping u64 arithmetic, and skip the walk without a meter.
+#[inline]
+fn hashed_many(inputs: &[&[u8]]) {
+    #[cfg(feature = "meter")]
+    {
+        let bytes = inputs.iter().fold(0u64, |n, input| n.wrapping_add(input.len() as u64));
+        blaze_meter::add(blaze_meter::Count::Hashed, bytes);
+        blaze_meter::add(blaze_meter::Count::Digests, inputs.len() as u64);
+    }
+    #[cfg(not(feature = "meter"))]
+    let _ = inputs;
 }
 
 /// The thread's meter (D169): `bytes` fed to BLAKE3 and `digests` made. Two thread-local adds.
@@ -466,7 +482,7 @@ pub trait Interner<T>: Sync {
 pub struct Sharded<T, A: Allocator + Clone> {
     slots: Chunks<T, A>,
     /// The first index no shard has claimed.
-    next: AtomicU64,
+    next: AtomicU32,
     shards: blaze_own::Box<[Shard<A>], A>,
     /// `shards.len() - 1`.
     mask: usize,
@@ -491,8 +507,9 @@ impl Shards {
     /// `workers` (the scheduler's worker count) rounded up to a power of two, times
     /// [`Shards::PER_WORKER`]: at least 4.
     pub const fn for_workers(workers: NonZeroUsize) -> Shards {
+        // 2^31 is the largest power of two representable by a u32.
+        assert!(workers.get() <= (1usize << 31) / Self::PER_WORKER, "a shard count below 2^32");
         let count = workers.get().next_power_of_two() * Self::PER_WORKER;
-        assert!(count <= u32::MAX as usize, "a shard count below 2^32");
         Shards(count as u32)
     }
 
@@ -569,7 +586,7 @@ impl<T: Send + Sync, A: Allocator + Clone> Sharded<T, A> {
         }
         Sharded {
             slots: [const { Once::new() }; CHUNKS],
-            next: AtomicU64::new(0),
+            next: AtomicU32::new(0),
             shards: made.into_boxed_slice(),
             mask: count - 1,
             alloc,
@@ -639,9 +656,10 @@ impl<T: Send + Sync, A: Allocator + Clone + Send + Sync> Interner<T> for Sharded
                 }
             };
             if claimed.next == claimed.end {
-                let start = self.next.fetch_add(BLOCK as u64, Ordering::AcqRel);
-                assert!(start + BLOCK as u64 <= u32::MAX as u64, "an interner of 2^32 values");
-                *claimed = Claimed { next: start as u32, end: start as u32 + BLOCK };
+                let start = self.next
+                    .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |n| n.checked_add(BLOCK))
+                    .expect("interner exhausted its u32 index blocks");
+                *claimed = Claimed { next: start, end: start + BLOCK };
             }
             let raw = claimed.next;
             claimed.next += 1;
@@ -1407,14 +1425,14 @@ mod model {
             let slots: Arc<DomainKeys> = Arc::new([const { Once::new() }; DOMAIN_SLOTS]);
             let other = {
                 let slots = slots.clone();
-                thread::spawn(move || *context_key_in(&slots, second))
+                thread::spawn(move || context_key_in(&slots, second))
             };
-            let one = *context_key_in(&slots, first);
+            let one = context_key_in(&slots, first);
             let two = other.join().unwrap();
             assert_eq!(one, blaze_blake3::context_key(first));
             assert_eq!(two, blaze_blake3::context_key(second));
-            assert_eq!(*context_key_in(&slots, first), one, "found again in its slot");
-            assert_eq!(*context_key_in(&slots, second), two, "found again in its slot");
+            assert_eq!(context_key_in(&slots, first), one, "found again in its slot");
+            assert_eq!(context_key_in(&slots, second), two, "found again in its slot");
         });
     }
 }

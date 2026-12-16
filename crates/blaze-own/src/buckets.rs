@@ -240,12 +240,12 @@ impl<const K: usize> BucketCounts<K> {
         &self.counts
     }
 
-    /// Sum of all bucket counts (`u64` to avoid overflow while inspecting).
+    /// Sum of all bucket counts. Panics if the total exceeds `usize::MAX`.
     #[inline]
     pub fn total(&self) -> usize {
         let mut sum = 0usize;
         for &c in &self.counts {
-            sum += c as usize;
+            sum = sum.checked_add(c as usize).expect("BucketCounts::total overflowed usize");
         }
         sum
     }
@@ -545,7 +545,13 @@ impl<'a, T, const K: usize> BucketBuilder<'a, T, K> {
                 },
             });
         }
-        if let Err(refused) = self.tagged.try_push(arena, (bucket as u32, item)) {
+        let Ok(tag) = u32::try_from(bucket) else {
+            return Err(Refused {
+                value: item,
+                why: AllocFailure::CapacityOverflow { what: "BucketBuilder bucket index", len: 0, additional: bucket },
+            });
+        };
+        if let Err(refused) = self.tagged.try_push(arena, (tag, item)) {
             return Err(Refused { value: refused.value.1, why: refused.why });
         }
         self.counts.inc(bucket);

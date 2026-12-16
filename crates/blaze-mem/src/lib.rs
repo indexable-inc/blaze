@@ -15,7 +15,7 @@
 //! | per-call scratch | [`scratch`]: buffers per worker, grown once to their high-water mark, lent for a closure or until dropped |
 //! | values kept past every request, each dying when its owner drops it (a parsed tree, a file's bytes in the VFS, a query's token tree) | [`Kept`]: an `Allocator` over [`blocks`], counted to the tag it names |
 //! | a whole program or test: the root every handle is borrowed from | [`Root`]: one reservation in size classes with free lists, made at the entry's or the test's top and handed down as `Alloc<'_>`/`SharedAlloc<'_>` (D102: no ambient heap) |
-//! | tables made and dropped whole, grown by a new one twice the last | [`blocks`]:blocks in size classes (four to a doubling) from a region per class, recycled through lock-free stacks; [`blocks::Slice`] is `Box<[T]>` in one |
+//! | tables made and dropped whole, grown by a new one twice the last | [`blocks`] in size classes (four to a doubling) from a region per class, recycled through stacks with lock-free pushes and serialized pops. [`blocks::Slice`] is `Box<[T]>` in one |
 //!
 //! Owned text takes its allocator too ([`text`]): [`String<A>`](String), and on unix
 //! [`OsString<A>`](OsString) and [`PathBuf<A>`](PathBuf), each over a `Vec<u8, A>`, with

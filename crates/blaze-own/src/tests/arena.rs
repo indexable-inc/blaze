@@ -929,7 +929,9 @@ fn frame_flat_case(tape: &Tape) -> Result<(), Broke> {
                             theirs.iter_mut().for_each(|x| *x += 1);
                         }
                         (None, None) => {}
-                        _ => return Err(Broke::Oracle(format!("get_mut {at}: differs from the model"))),
+                        (Some(_), None) | (None, Some(_)) => {
+                            return Err(Broke::Oracle(format!("get_mut {at}: differs from the model")));
+                        }
                     }
                 }
                 _ => {

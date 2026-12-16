@@ -51,7 +51,8 @@ fn exact<A: Allocator + Clone, const N: usize>(
             }
             Ok(bytes)
         }
-        _ => Err(c.expected(Kind::Bytes)),
+        Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_) | Value::Text(_)
+        | Value::Map(_) => Err(c.expected(Kind::Bytes)),
     }
 }
 

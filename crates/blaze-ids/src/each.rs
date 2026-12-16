@@ -15,7 +15,7 @@
 
 use blaze_blake3::CountMismatch;
 
-use crate::{ContentId, Domain, b3::ContextKey, context_key, hashed};
+use crate::{ContentId, Domain, b3::ContextKey, context_key, hashed_many};
 
 /// The inputs [`ContentId::of_each`] hashes in one batch into a stack array of digests before
 /// copying them to the caller's slots: blaze-blake3's batch, 2 KiB of stack. The copy (32
@@ -27,7 +27,7 @@ impl ContentId {
     /// `inputs.map(|it| ContentId::of(domain, it))`, the inputs side by side: for a fixed count
     /// of sibling digests (an item's signature and body, a record's three tables).
     pub fn of_array<const N: usize>(domain: &'static str, inputs: [&[u8]; N]) -> [ContentId; N] {
-        array_under(context_key(domain), inputs)
+        array_under(&context_key(domain), inputs)
     }
 
     /// [`ContentId::of_array`] for a [`Domain`].
@@ -42,7 +42,7 @@ impl ContentId {
         inputs: &[&[u8]],
         out: &mut [ContentId],
     ) -> Result<(), CountMismatch> {
-        each_under(context_key(domain), inputs, out)
+        each_under(&context_key(domain), inputs, out)
     }
 
     /// [`ContentId::of_each`] for a [`Domain`].
@@ -57,7 +57,7 @@ impl ContentId {
 
 /// [`ContentId::of_array`] under the context key `key`.
 fn array_under<const N: usize>(key: &ContextKey, inputs: [&[u8]; N]) -> [ContentId; N] {
-    hashed(inputs.iter().map(|it| it.len()).sum(), N);
+    hashed_many(&inputs);
     let mut digests = [[0u8; 32]; N];
     blaze_blake3::derive_key_many(key, &inputs, &mut digests);
     digests.map(ContentId)
@@ -68,7 +68,7 @@ fn each_under(key: &ContextKey, inputs: &[&[u8]], out: &mut [ContentId]) -> Resu
     if inputs.len() != out.len() {
         return Err(CountMismatch { inputs: inputs.len(), digests: out.len() });
     }
-    hashed(inputs.iter().map(|it| it.len()).sum(), inputs.len());
+    hashed_many(inputs);
     let mut digests = [[0u8; 32]; BATCH];
     for (inputs, out) in inputs.chunks(BATCH).zip(out.chunks_mut(BATCH)) {
         let digests = &mut digests[..inputs.len()];

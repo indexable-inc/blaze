@@ -152,7 +152,7 @@ pub const fn index_of(names: &[&str], name: &str) -> usize {
         }
         i += 1;
     }
-    panic!("soa!: no field of that name");
+    panic!("no field or variant of that name");
 }
 
 /// Where each column starts, in declaration order.
@@ -376,6 +376,15 @@ pub(crate) const fn dangling_for<C: Columns>() -> NonNull<u8> {
 pub(crate) fn layout_for<C: Columns>(cap: usize) -> Option<Layout> {
     let size = C::ROW_SIZE.checked_mul(cap)?;
     Layout::from_size_align(size, C::ALIGN).ok()
+}
+
+/// Clamp speculative growth to the largest layout, keeping oversized requests
+/// intact for `layout_for` to reject. Growing by one near this limit copies every row per push.
+#[inline]
+pub(crate) fn growth_capacity<C: Columns>(cap: usize, needed: usize) -> usize {
+    let max_bytes = (isize::MAX as usize) & !(C::ALIGN - 1);
+    let max_rows = if C::ROW_SIZE == 0 { usize::MAX } else { max_bytes / C::ROW_SIZE };
+    cap.saturating_mul(2).max(4).min(max_rows).max(needed)
 }
 
 /// Start pointer of column `field` inside a slab at `base` of capacity `cap`.
@@ -725,9 +734,7 @@ impl<C: Columns, A: Allocator> Soa<C, A> {
         if needed <= self.cap {
             return Ok(());
         }
-        // `cap <= isize::MAX` (a block's size bounds it), so doubling cannot overflow.
-        let new_cap = needed.max(self.cap * 2).max(4);
-        self.grow_to(new_cap)
+        self.grow_to(growth_capacity::<C>(self.cap, needed))
     }
 
     #[cold]

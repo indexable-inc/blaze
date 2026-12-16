@@ -214,20 +214,13 @@ impl<'id, T> GhostCell<'id, T> {
         cells: [&'a Self; N],
         _token: &'a mut GhostToken<'id>,
     ) -> Option<[&'a mut T; N]> {
-        let size = size_of::<T>();
-        for i in 0..N {
-            let addr_i = (cells[i] as *const Self).addr();
-            for j in (i + 1)..N {
-                let addr_j = (cells[j] as *const Self).addr();
-                let overlaps = if size == 0 {
-                    addr_i == addr_j
-                } else {
-                    addr_i.abs_diff(addr_j) < size
-                };
-                if overlaps {
-                    return None;
-                }
-            }
+        // Equal-width ranges overlap iff a neighbouring pair overlaps in address
+        // order. Sort only the addresses so the returned borrows keep input order.
+        let mut addresses = cells.map(|cell| (cell as *const Self).addr());
+        addresses.sort_unstable();
+        let width = size_of::<T>().max(1);
+        if addresses.windows(2).any(|pair| pair[1] - pair[0] < width) {
+            return None;
         }
 
         // SAFETY:

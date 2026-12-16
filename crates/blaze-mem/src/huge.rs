@@ -26,10 +26,9 @@
 //!
 //! [`HUGE_PAGE`]: crate::HUGE_PAGE
 
-use core::sync::atomic::{AtomicU8, Ordering};
-
 use crate::error::{OsError, SettingText};
 use crate::host::{HostMemory, HugeChoice};
+use crate::sync::{Once, once, once_value};
 
 /// The variable that chooses the pages of every huge region of the process.
 pub const VAR: &str = "BLAZE_HUGE_PAGES";
@@ -54,20 +53,11 @@ impl Pages {
     pub fn is_huge(self) -> bool {
         self != Pages::Base
     }
-
-    fn from_u8(byte: u8) -> Option<Pages> {
-        match byte {
-            1 => Some(Pages::Base),
-            2 => Some(Pages::Transparent),
-            3 => Some(Pages::Reserved),
-            _ => None,
-        }
-    }
 }
 
-/// The pages chosen, once read; 0 before. An error is not kept, so each huge reservation after
-/// one stops with the same error.
-static CHOSEN: AtomicU8 = AtomicU8::new(0);
+/// Only the winning initializer changes the process policy. Publish its outcome
+/// together with the page choice, leaving the cell empty on a configuration error.
+static CHOSEN: Once<(Pages, Thp)> = once("huge page policy");
 
 /// The pages of a region that asks for huge pages in this process: what `BLAZE_HUGE_PAGES`
 /// names, checked against what the system has. An error names the variable, its value and
@@ -75,7 +65,7 @@ static CHOSEN: AtomicU8 = AtomicU8::new(0);
 // to remove: callers pass HostMemory (bstd move): blaze-core reads the variable and the
 // files at boot and calls `chosen_in`; this reads them here.
 pub fn chosen() -> Result<Pages, OsError> {
-    if let Some(pages) = Pages::from_u8(CHOSEN.load(Ordering::Relaxed)) {
+    if let Some(&(pages, _)) = CHOSEN.get() {
         return Ok(pages);
     }
     let huge_pages = choice(std::env::var_os(VAR).as_deref().map(std::ffi::OsStr::as_encoded_bytes))?;
@@ -88,14 +78,10 @@ pub fn chosen() -> Result<Pages, OsError> {
 /// [`Region::reserve_huge`](crate::Region::reserve_huge), takes the choice kept. An error is
 /// not kept.
 pub fn chosen_in(host: &HostMemory) -> Result<Pages, OsError> {
-    if let Some(pages) = Pages::from_u8(CHOSEN.load(Ordering::Relaxed)) {
-        return Ok(pages);
-    }
-    let pages = pages_for(host)?;
-    // Before the choice is published: a reservation that sees it sees the process policy set.
-    // Two threads choosing at once both set the same flag.
-    THP.store(crate::os::opt_out_unadvised(pages) as u8, Ordering::Relaxed);
-    CHOSEN.store(pages as u8, Ordering::Relaxed);
+    let &(pages, _) = once_value(CHOSEN.get_or_try_init(|| {
+        let pages = pages_for(host)?;
+        Ok::<_, OsError>((pages, crate::os::opt_out_unadvised(pages)))
+    }))?;
     Ok(pages)
 }
 
@@ -138,18 +124,6 @@ pub enum Thp {
     NotLinux = 4,
 }
 
-impl Thp {
-    fn from_u8(byte: u8) -> Thp {
-        match byte {
-            1 => Thp::AdvisedOnly,
-            2 => Thp::Off,
-            3 => Thp::Unavailable,
-            4 => Thp::NotLinux,
-            _ => Thp::Unset,
-        }
-    }
-}
-
 impl core::fmt::Display for Thp {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(match self {
@@ -162,12 +136,9 @@ impl core::fmt::Display for Thp {
     }
 }
 
-/// [`Thp`] as set by [`chosen`]; 0 before.
-static THP: AtomicU8 = AtomicU8::new(0);
-
 /// What the process told Linux about transparent huge pages outside our regions.
 pub fn thp() -> Thp {
-    Thp::from_u8(THP.load(Ordering::Relaxed))
+    CHOSEN.get().map_or(Thp::Unset, |&(_, policy)| policy)
 }
 
 /// Keeps `[ptr, ptr + bytes)`, a mapping made outside any [`Region`](crate::Region) (a

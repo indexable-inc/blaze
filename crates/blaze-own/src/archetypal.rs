@@ -125,29 +125,8 @@ impl fmt::Debug for ArchetypeHandle {
 #[inline]
 pub const fn __tag_index(names: &[&str], target: &str) -> u8 {
     assert!(names.len() <= MAX_VARIANTS, "archetypal! supports at most 256 variants");
-    let mut i = 0u8;
-    let mut rest = names;
-    while let Some((&name, next)) = rest.split_first() {
-        let mut a = name.as_bytes();
-        let mut b = target.as_bytes();
-        let mut same = a.len() == b.len();
-        while same {
-            match (a.split_first(), b.split_first()) {
-                (Some((&x, na)), Some((&y, nb))) => {
-                    same = x == y;
-                    a = na;
-                    b = nb;
-                }
-                _ => break,
-            }
-        }
-        if same {
-            return i;
-        }
-        i = i.wrapping_add(1);
-        rest = next;
-    }
-    0
+    // A successful lookup is strictly below MAX_VARIANTS, including tag 255.
+    crate::blaze_int::Cast::<usize, u8>::narrow_or_stop(crate::soa::index_of(names, target))
 }
 
 /// Builds an [`ArchetypeHandle`] for `row` or panics on 24-bit row overflow before mutating storage.
@@ -292,9 +271,9 @@ macro_rules! archetypal {
             #[inline]
             $vis fn len(&self) -> usize {
                 0usize
-                    $($( + (self.$UVariant as usize) )*)?
-                    $($( + self.$TVariant.len() )*)?
-                    $($( + self.$SVariant.len() )*)?
+                    $($( .checked_add(self.$UVariant as usize).expect("archetypal length overflow") )*)?
+                    $($( .checked_add(self.$TVariant.len()).expect("archetypal length overflow") )*)?
+                    $($( .checked_add(self.$SVariant.len()).expect("archetypal length overflow") )*)?
             }
 
             #[inline]

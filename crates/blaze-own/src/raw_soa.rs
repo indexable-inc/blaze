@@ -18,7 +18,7 @@ use crate::{
     error::{AllocFailure, fail_in},
     soa::{
         CloneColumns, Cols, ColumnAt, Columns, DebugColumns, Iter, col_start_in, dangling_for,
-        layout_for, shift, starts_in,
+        growth_capacity, layout_for, shift, starts_in,
     },
     vec::{Refused, out_of_bounds},
     Alloc, Erased, LinearGuard, cap::CompactVec,
@@ -131,18 +131,10 @@ impl<C: Columns> RawSoa<C> {
         let target = if exact {
             needed
         } else {
-            let doubled = (self.cap as usize).saturating_mul(2).min(u32::MAX as usize);
-            needed.max(doubled).max(4).min(u32::MAX as usize)
+            growth_capacity::<C>(self.capacity(), needed).min(u32::MAX as usize)
         };
-        let (final_cap, layout) = match layout_for::<C>(target) {
-            Some(layout) => (target, layout),
-            None if !exact && target > needed => {
-                let layout = layout_for::<C>(needed).ok_or(overflow)?;
-                (needed, layout)
-            }
-            None => return Err(overflow),
-        };
-        let cap_u32 = u32::try_from(final_cap).map_err(|_| overflow)?;
+        let layout = layout_for::<C>(target).ok_or(overflow)?;
+        let cap_u32 = u32::try_from(target).map_err(|_| overflow)?;
         Ok((cap_u32, layout))
     }
 

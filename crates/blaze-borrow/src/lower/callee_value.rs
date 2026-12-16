@@ -29,11 +29,11 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
         // borrow `call_done` made, or a `&c` written), not the closure's own.
         let mut skip = u32::from(c.ty.wrap.is_some());
         let mut t = c.ty.ty;
-        if c.ty.wrap.is_none()
-            && let PNode::Ref(_, inner) = self.node(t, e)?
-        {
-            skip = 1;
-            t = inner;
+        if c.ty.wrap.is_none() {
+            if let PNode::Ref(_, inner) = self.node(t, e)? {
+                skip = 1;
+                t = inner;
+            }
         }
         if !matches!(self.node(t, e)?, PNode::Closure { .. }) {
             return Ok(false);
@@ -51,14 +51,23 @@ impl<F: Facts, A: Allocator + Copy, R: crate::lower::one_call::CallRule> Lower<'
             // More than one position on either side makes the conservative relation
             // stricter than the signature by equating positions on that side.
             let held = ci.len - skip;
-            if held > 0 && di.len > 0 && held + di.len > 2 {
-                self.coarse_step(Form::Unified { why: crate::lower::Unified::ClosureValueCall }, e);
-            }
-            for k in ci.start + skip..ci.start + ci.len {
-                for d in di.start..di.start + di.len {
-                    let (a, b) = (self.origs[k as usize], self.origs[d as usize]);
-                    self.b.subset(a, b);
-                    self.b.subset(b, a);
+            if held > 0 && di.len > 0 {
+                if held > 1 || di.len > 1 {
+                    self.coarse_step(Form::Unified { why: crate::lower::Unified::ClosureValueCall }, e);
+                }
+                let (Some(ce), Some(de)) = (ci.start.checked_add(ci.len), di.start.checked_add(di.len)) else {
+                    return self.refuse(Form::Bound, e);
+                };
+                let (Some(captures), Some(results)) = (
+                    self.origs.get((ce - held) as usize..ce as usize),
+                    self.origs.get(di.start as usize..de as usize),
+                ) else { return self.refuse(Form::Malformed, e) };
+                // Bidirectional subset makes one equivalence class. The first
+                // capture connects all remaining slots at this same point.
+                let Some((&first, rest)) = captures.split_first() else { return self.refuse(Form::Malformed, e) };
+                for &other in rest.iter().chain(results.iter()) {
+                    self.b.subset(first, other);
+                    self.b.subset(other, first);
                 }
             }
         }

@@ -7,7 +7,7 @@
 //!
 //! **Size.** 32 bytes: two arena vectors with `u32` indices.
 
-use core::{mem, str};
+use core::{mem::DropGuard, str};
 
 use crate::{
     brand::Arena,
@@ -267,7 +267,7 @@ impl<'a, T> FrameLists<'a, T> {
     }
 
     /// Appends a row cloned from `slice`, returning its row index; leaves `self` unchanged on
-    /// refusal or `u32` end overflow.
+    /// refusal, `u32` end overflow or a panic during cloning.
     pub fn try_push_slice(&mut self, arena: &Arena<'a>, slice: &[T]) -> Result<usize, AllocFailure>
     where
         T: Clone,
@@ -275,12 +275,13 @@ impl<'a, T> FrameLists<'a, T> {
         let start = self.items.len();
         let end = end_of(LISTS, start, slice.len())?;
         self.ends.try_reserve(arena, 1)?;
-        self.items.try_extend_from_slice(arena, slice)?;
+        let mut cut = DropGuard::new(&mut self.items, |items| items.truncate(start));
+        cut.try_extend_from_slice(arena, slice)?;
         let row = self.ends.len();
         if self.ends.try_push(arena, end).is_err() {
-            self.items.truncate(start);
             unreachable!("FrameLists: the row end's room was reserved before the slice");
         }
+        let _ = DropGuard::dismiss(cut);
         Ok(row)
     }
 
@@ -299,26 +300,16 @@ impl<'a, T> FrameLists<'a, T> {
     /// [`FrameLists::push_row`], or the refusal with the lists as they were (the items the
     /// iterator gave dropped). A panic in `items` also leaves them as they were.
     pub fn try_push_row(&mut self, arena: &Arena<'a>, items: impl IntoIterator<Item = T>) -> Result<usize, AllocFailure> {
-        /// Cuts the items back to the row's start unless the row was closed.
-        struct Cut<'v, 'a, T> {
-            items: &'v mut FrameVecIdx<'a, T, u32>,
-            start: usize,
-        }
-        impl<T> Drop for Cut<'_, '_, T> {
-            fn drop(&mut self) {
-                self.items.truncate(self.start);
-            }
-        }
         self.ends.try_reserve(arena, 1)?;
         let start = self.items.len();
-        let cut = Cut { items: &mut self.items, start };
-        cut.items.try_extend(arena, items)?;
-        let end = end_of(LISTS, start, cut.items.len() - start)?;
-        mem::forget(cut);
+        let mut cut = DropGuard::new(&mut self.items, |items| items.truncate(start));
+        cut.try_extend(arena, items)?;
+        let end = end_of(LISTS, start, cut.len() - start)?;
         let row = self.ends.len();
         if self.ends.try_push(arena, end).is_err() {
             unreachable!("FrameLists: the row end's room was reserved before the items");
         }
+        let _ = DropGuard::dismiss(cut);
         Ok(row)
     }
 

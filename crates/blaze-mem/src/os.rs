@@ -205,32 +205,34 @@ pub(crate) fn reserve_sparse(bytes: usize) -> OsResult<Reservation> {
 /// [`reserve`] with the pages' protection `prot`.
 #[cfg(unix)]
 fn reserve_with(bytes: usize, huge: bool, prot: Prot) -> OsResult<Reservation> {
-    let padded = bytes.checked_add(RESERVE_ALIGN).ok_or(OsError::Overflow { bytes })?;
+    // Every offset into the raw mapping, including its alignment padding, must fit isize.
+    if bytes == 0 || bytes > isize::MAX as usize - RESERVE_ALIGN {
+        return Err(OsError::Overflow { bytes });
+    }
+    let padded = bytes + RESERVE_ALIGN;
     // SAFETY: a fresh anonymous mapping at an address the kernel picks: it overlaps nothing the
     // program holds.
     let raw_base = timed(Kind::Reserve, || unsafe {
         mmap_anonymous(None, padded, prot, MapFlags::NO_RESERVE)
     })
-    .map_err(|code| refused_reservation(padded, prot, code))?;
-    let raw_base = raw_base.cast::<u8>();
-    let head = raw_base.align_offset(RESERVE_ALIGN);
-    // `raw_base` is non-null (blaze-sys's `mmap` says so in its type); `aligned` is inside the
-    // mapping. The untouched head and tail padding stays uncommitted (0 physical pages) and is
-    // unmapped whole with the usable range in one `munmap` when the region drops.
-    let aligned = raw_base.as_ptr().wrapping_add(head);
+    .map_err(|code| refused_reservation(padded, prot, code))?
+    .cast::<u8>();
+    let head = crate::align::padding_for(raw_base.as_ptr().addr(), RESERVE_ALIGN);
+    // SAFETY: head < RESERVE_ALIGN, so the aligned range is inside this padded mapping.
+    let base = unsafe { raw_base.add(head) };
     #[cfg(target_os = "linux")]
     {
-        advise_pages(aligned, bytes, huge);
-        if huge && prot != Prot::NONE && bytes > crate::HUGE_PAGE {
+        let promote = huge && bytes > crate::HUGE_PAGE;
+        advise_pages(base.as_ptr(), bytes, promote);
+        if promote && prot != Prot::NONE {
             // A writable reservation advised huge pages whole would make its first touch a
             // 2 MiB page, so a small huge region would cost a huge page: its first huge page's
             // worth stays base pages until it grows past it ([`promote_first`]).
-            advise_pages(aligned, crate::HUGE_PAGE, false);
+            advise_pages(base.as_ptr(), crate::HUGE_PAGE, false);
         }
     }
     #[cfg(not(target_os = "linux"))]
     let _ = huge;
-    let base = NonNull::new(aligned).ok_or(OsError::NullAddress { call: "mmap" })?;
     Ok(Reservation { base, raw_base, raw_len: padded })
 }
 
@@ -283,23 +285,31 @@ fn overcommit_here() -> crate::host::Overcommit {
         .unwrap_or(crate::host::Overcommit::Unread)
 }
 
-/// The most bytes of a kernel setting file [`read_setting`] reads: each of the three is a
+/// The most bytes of a kernel setting file [`read_setting`] reads: each is a
 /// number or one line of bracketed names (`always [madvise] never`), well under it.
 #[cfg(target_os = "linux")]
-const SETTING_BYTES: usize = 128;
+pub(crate) const SETTING_BYTES: usize = 128;
 
 /// The text of the small kernel file at `path` (procfs, sysfs), read into `buffer` through
-/// blaze-sys in one `read`, nothing allocated; `None` when it cannot be opened or read, or is
-/// not UTF-8, which each caller words as "unread".
+/// blaze-sys. Require EOF before the buffer fills so a partial number or mode list
+/// cannot be mistaken for the complete setting. Unreadable settings return `None`.
 // to remove: callers pass HostMemory (bstd move): blaze-core reads these files through its
 // `Dir` at boot.
 #[cfg(target_os = "linux")]
-fn read_setting<'b>(path: &core::ffi::CStr, buffer: &'b mut [u8; SETTING_BYTES]) -> Option<&'b str> {
+pub(crate) fn read_setting<'b>(path: &core::ffi::CStr, buffer: &'b mut [u8; SETTING_BYTES]) -> Option<&'b str> {
     use blaze_sys::posix::io::{OpenFlags, open, read};
     // The descriptor closes when `file` drops.
     let file = open(blaze_sys::Path::new(path), OpenFlags::READ | OpenFlags::CLOSE_ON_EXEC, 0).ok()?;
-    let len = read(file.fd(), buffer).ok()?;
-    core::str::from_utf8(&buffer[..len]).ok()
+    let mut len = 0;
+    while len < buffer.len() {
+        match read(file.fd(), &mut buffer[len..]) {
+            Ok(0) => return core::str::from_utf8(&buffer[..len]).ok(),
+            Ok(n) => len += n,
+            Err(blaze_sys::Errno::Intr) => {}
+            Err(_) => return None,
+        }
+    }
+    None
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1182,7 +1192,9 @@ pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]
 pub(crate) unsafe fn evict(base: NonNull<u8>, ranges: &[core::ops::Range<usize>]) -> usize {
     use blaze_sys::windows::memory::{MEM_DECOMMIT, VirtualFree};
     let mut given = 0;
-    for range in ranges {
+    // MEM_DECOMMIT with zero bytes at the reservation base decommits the entire
+    // reservation, including pages still owned outside this batch.
+    for range in ranges.iter().filter(|range| !range.is_empty()) {
         let at = base.as_ptr().wrapping_add(range.start);
         // SAFETY: the caller says the range is inside a live reservation of ours that nothing
         // references or reads.
@@ -1367,7 +1379,9 @@ pub(crate) fn system_release() -> &'static str {
 #[cfg(unix)]
 pub(crate) unsafe fn release(res: Reservation) {
     // SAFETY: the caller hands over the whole raw reservation, which nothing uses any more.
-    let _ = timed(Kind::Munmap, || unsafe { munmap(res.raw_base, res.raw_len) });
+    if let Err(code) = timed(Kind::Munmap, || unsafe { munmap(res.raw_base, res.raw_len) }) {
+        panic!("blaze-mem: munmap of {} reserved bytes failed: {code:?}", res.raw_len);
+    }
 }
 
 /// Marks `[ptr, ptr + bytes)` inaccessible (`PROT_NONE` on Unix, `PAGE_NOACCESS` on Windows)
@@ -1449,14 +1463,15 @@ pub(crate) unsafe fn protect_read_write(_ptr: NonNull<u8>, _bytes: usize) -> OsR
 pub(crate) unsafe fn release(res: Reservation) {
     use blaze_sys::windows::memory::{MEM_RELEASE, VirtualFree};
     // SAFETY: the caller hands over the whole reservation, which nothing uses any more.
-    let _ = unsafe { VirtualFree(res.raw_base.as_ptr().cast(), 0, MEM_RELEASE) };
+    if !unsafe { VirtualFree(res.raw_base.as_ptr().cast(), 0, MEM_RELEASE) }.is_true() {
+        panic!("blaze-mem: release of {} reserved bytes failed: {}", res.raw_len, last_error("VirtualFree"));
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
 pub(crate) unsafe fn release(res: Reservation) {
-    if let Ok(layout) = whole(res.raw_len) {
-        // SAFETY: the caller hands over exactly what `reserve` returned for `res.raw_len`, which
-        // `reserve` took from the global allocator with this same layout.
-        unsafe { std::alloc::dealloc(res.raw_base.as_ptr(), layout) };
-    }
+    let layout = whole(res.raw_len).expect("a live reservation has a valid allocation layout");
+    // SAFETY: the caller hands over exactly what `reserve` returned for `res.raw_len`, which
+    // `reserve` took from the global allocator with this same layout.
+    unsafe { std::alloc::dealloc(res.raw_base.as_ptr(), layout) };
 }
