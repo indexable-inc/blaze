@@ -1,0 +1,38 @@
+{
+  "crate": "blaze-tool-codemod",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3948,
+  "fixed": [
+    {
+      "pr": 3924,
+      "lane": "H41",
+      "severity": "P1",
+      "summary": "Eliminate missing-target false successes, incomplete walks, invalid UTF-8 panics, stale rewrite plans, non-atomic writes, and broken help rendering",
+      "mechanism": "Rejected missing explicit targets (including absolute --skip-tests paths), completed recursive walks with error propagation, checked UTF-8 before slicing, invalidated stale rewrite plans, switched writes to atomic publication, and fixed help output in codemod_command.rs.",
+      "files": [
+        "crates/blaze-tool-codemod/src/codemod_command.rs"
+      ]
+    },
+    {
+      "pr": 3948,
+      "lane": "H91",
+      "severity": "P1",
+      "summary": "Fix absolute file/directory target detection and reject directory-only suffixes on file targets",
+      "mechanism": "Aligned absolute path classification with filesystem metadata and rejected trailing directory-only suffixes when resolving file targets in codemod_command.rs.",
+      "files": [
+        "crates/blaze-tool-codemod/src/codemod_command.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Thin CLI driver over blaze-codemod; Wave-3 H91 cross-crate seam audit complete (#3924, #3948)."
+  },
+  "conclusions": [
+    "All H41 P1 target, walk, UTF-8, atomic-write, and help issues fixed (#3924).",
+    "Absolute file/directory detection and trailing-slash file-target rejection closed in H91 (#3948); zero open P0/P1 findings."
+  ]
+}

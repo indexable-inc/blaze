@@ -1,0 +1,38 @@
+{
+  "crate": "blaze-tool-shell",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3948,
+  "fixed": [
+    {
+      "pr": 3924,
+      "lane": "H41",
+      "severity": "P1",
+      "summary": "Harden install paths, shell token and Zsh leading-`=` escaping, inline option prefixes, candidate sanitization, cursor bounds, cache validation, Unicode slicing, dedup, and TOML workspace discovery",
+      "mechanism": "Hardened shell installation paths, token/Zsh escaping, inline option handling, dynamic candidate sanitization, cursor/Unicode bounds, cache validation, deterministic deduplication, and TOML workspace discovery in lib.rs.",
+      "files": [
+        "crates/blaze-tool-shell/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3948,
+      "lane": "H91",
+      "severity": "P1",
+      "summary": "Fix guest passthrough completion and protect dash-prefixed filename/directory completions from flag interpretation",
+      "mechanism": "Preserved guest passthrough completion handling and escaped/protected dash-prefixed file and directory completion candidates from being parsed as flags in lib.rs.",
+      "files": [
+        "crates/blaze-tool-shell/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean shell completion/man-page driver crate; Wave-3 H91 seam audit complete (#3924, #3948)."
+  },
+  "conclusions": [
+    "Shell escaping, cursor/Unicode bounds, cache validation, and TOML discovery hardened in H41 (#3924).",
+    "Guest passthrough completion and dash-prefixed path protection closed in H91 (#3948); zero open P0/P1 findings."
+  ]
+}

@@ -1,0 +1,42 @@
+{
+  "crate": "blaze-tool-repl",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3948,
+  "fixed": [
+    {
+      "pr": 3924,
+      "lane": "H41",
+      "severity": "P0",
+      "summary": "Fix pipe deadlocks, workspace confinement, snapshot durability, session socket races, codegen edge cases, stdout corruption, replay bindings, turn overflow, and exit codes",
+      "mechanism": "Eliminated subprocess pipe deadlocks, confined workspace paths, hardened snapshot persistence and session ownership/socket errors, fixed multiline/trailing-comment codegen, destructor stdout corruption, stale replay bindings, Git filename framing, turn-counter overflow, and false-success exits across host.rs, repl_command.rs, and repl_driver.rs.",
+      "files": [
+        "crates/blaze-tool-repl/src/host.rs",
+        "crates/blaze-tool-repl/src/repl_command.rs",
+        "crates/blaze-tool-repl/src/repl_driver.rs"
+      ]
+    },
+    {
+      "pr": 3948,
+      "lane": "H91",
+      "severity": "P0",
+      "summary": "Migrate BrandedAlloc::new to generative BrandedAlloc::scope, reject truncated workspace catalogs, honor JSON session responses, and fix failed-pipeline turn reporting",
+      "mechanism": "Replaced with_brand + BrandedAlloc::new with sound generative BrandedAlloc::scope in repl_driver.rs, corrected failed-pipeline turn reporting, rejected truncated workspace catalog responses in host.rs, and honored JSON session response encoding in repl_command.rs.",
+      "files": [
+        "crates/blaze-tool-repl/src/host.rs",
+        "crates/blaze-tool-repl/src/repl_command.rs",
+        "crates/blaze-tool-repl/src/repl_driver.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "REPL host/driver crate over sans-IO blaze-repl; Batch-2 BrandedAlloc::scope migration and Wave-3 H91 seam audit complete (#3924, #3948)."
+  },
+  "conclusions": [
+    "Zero BrandedAlloc::new or with_brand callers remain in blaze-tool-repl (#3948).",
+    "Subprocess I/O, workspace confinement, JSON session framing, catalog completeness, and turn accounting verified clean (#3924, #3948)."
+  ]
+}

@@ -1,0 +1,49 @@
+{
+  "crate": "blaze-tool-rt",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3948,
+  "fixed": [
+    {
+      "pr": 3924,
+      "lane": "H41",
+      "severity": "P0",
+      "summary": "Harden endpoint/HTTPS/credential security, path confinement, O(N log N) sibling dedup, home precedence, bounded index/theme reads, UTF-8 slicing, and Unix monitor cleanup",
+      "mechanism": "Enforced endpoint validation, HTTPS, confined credential reads and permissions, scoped auth headers, path-traversal checks, quoted Windows PATH parsing, O(N log N) sibling dedup, home/BLAZE_HOME precedence, bounded pkg-index/theme reads, UTF-8-safe truncation, allocation error handling, and monitor slot cleanup across 11 files.",
+      "files": [
+        "crates/blaze-tool-rt/src/auth.rs",
+        "crates/blaze-tool-rt/src/auth/endpoint.rs",
+        "crates/blaze-tool-rt/src/checkout.rs",
+        "crates/blaze-tool-rt/src/cli_util.rs",
+        "crates/blaze-tool-rt/src/entry.rs",
+        "crates/blaze-tool-rt/src/env_files.rs",
+        "crates/blaze-tool-rt/src/home.rs",
+        "crates/blaze-tool-rt/src/monitor.rs",
+        "crates/blaze-tool-rt/src/pkg_index.rs",
+        "crates/blaze-tool-rt/src/sibling.rs"
+      ]
+    },
+    {
+      "pr": 3948,
+      "lane": "H91",
+      "severity": "P1",
+      "summary": "Harden confined env-file reads, Unix path splitting, synchronized live-slot publication, canonical PID slot naming, and unlock diagnostic budgets",
+      "mechanism": "Confined env-file reads in env_files.rs, fixed Unix path handling in home.rs, synchronized live-slot publication under the live-slot lock, enforced canonical positive PID .slot naming across publishers and readers, and reserved diagnostic space for both operation and unlock failures in monitor.rs.",
+      "files": [
+        "crates/blaze-tool-rt/src/env_files.rs",
+        "crates/blaze-tool-rt/src/home.rs",
+        "crates/blaze-tool-rt/src/monitor.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Shared runtime foundation for all blaze-tool-* crates; Wave-3 H91 cross-crate seam audit complete (#3924, #3948)."
+  },
+  "conclusions": [
+    "Auth/endpoint security, confined I/O, linear sibling discovery, and bounded reads landed in H41 (#3924).",
+    "Env-file confinement, Unix path splitting, and canonical synchronized live-slot publication closed in H91 (#3948); zero open P0/P1 findings."
+  ]
+}

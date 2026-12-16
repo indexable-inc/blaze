@@ -1,0 +1,38 @@
+{
+  "crate": "blaze-tool-prof",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3948,
+  "fixed": [
+    {
+      "pr": 3924,
+      "lane": "H41",
+      "severity": "P1",
+      "summary": "Reject malformed traces, bound RPC replies, validate PIDs, propagate snapshot-save failures, fix exit codes, and deterministically pick latest snapshots",
+      "mechanism": "Hardened trace validation, bounded RPC reads while preserving completed replies, validated PID arguments, propagated snapshot save errors, fixed exit codes, and stabilized latest-snapshot selection in prof.rs.",
+      "files": [
+        "crates/blaze-tool-prof/src/prof.rs"
+      ]
+    },
+    {
+      "pr": 3948,
+      "lane": "H91",
+      "severity": "P1",
+      "summary": "Align RPC framing, home-path resolution, option conflict checks, snapshot-save failure status, and typed error diagnostics",
+      "mechanism": "Aligned RPC framing and home paths with shared blaze-tool-rt helpers, rejected conflicting CLI options, propagated non-zero status on snapshot save failure, and preserved typed errors to avoid diagnostic truncation in prof.rs.",
+      "files": [
+        "crates/blaze-tool-prof/src/prof.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean profiler CLI driver over blaze-profile and blaze-tool-rt; Wave-3 H91 seam audit complete (#3924, #3948)."
+  },
+  "conclusions": [
+    "Trace/PID validation, RPC bounds, and deterministic snapshot selection hardened in H41 (#3924).",
+    "Shared RPC framing, typed error preservation, and flag conflict checks closed in H91 (#3948); zero open P0/P1 findings."
+  ]
+}

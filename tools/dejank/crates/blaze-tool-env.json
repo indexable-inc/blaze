@@ -1,0 +1,38 @@
+{
+  "crate": "blaze-tool-env",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3948,
+  "fixed": [
+    {
+      "pr": 3924,
+      "lane": "H41",
+      "severity": "P0",
+      "summary": "Remove fabricated artifact verification, harden shell hooks, generation locking, ledger parsing, package resolution, dry-run/JSON status, and error propagation",
+      "mechanism": "Eliminated synthetic artifact receipt fabrication, hardened bash/zsh/fish hook escaping and stale export cleanup, prevented control-var injection and generation races, validated malformed ledgers, fixed scoped package/binary/version resolution, and stopped swallowing filesystem errors in lib.rs.",
+      "files": [
+        "crates/blaze-tool-env/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3948,
+      "lane": "H91",
+      "severity": "P0",
+      "summary": "Align blaze-env provenance seams: full-digest store paths, capability/platform binding, bounded artifact reads, stored-byte pin verification, and lock/unlock error preservation",
+      "mechanism": "Bound full-digest store paths and capability/platform fields to blaze-env invariants, bounded local artifact reads, verified stored artifact bytes against recorded pin paths (including legacy short digests) on activation/switch, wired shell hooks cleanly, and preserved both generation and unlock failures within diagnostic bounds in lib.rs.",
+      "files": [
+        "crates/blaze-tool-env/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Thin host driver over sans-IO #![no_std] blaze-env; Wave-3 H91 provenance and seam audit complete (#3924, #3948)."
+  },
+  "conclusions": [
+    "Synthetic artifact receipts were removed in H41 (#3924); H91 closed remaining full-digest store path, capability/platform binding, bounded read, stored-byte verification, and generation/unlock seam gaps (#3948).",
+    "Independent external SLSA cryptographic signature verification remains an upstream trusted-provenance capability outside local artifact digest verification; zero open P0/P1 in-crate defects."
+  ]
+}

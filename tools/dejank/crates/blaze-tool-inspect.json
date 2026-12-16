@@ -1,0 +1,38 @@
+{
+  "crate": "blaze-tool-inspect",
+  "status": "clean",
+  "wave": 3,
+  "last_pr": 3948,
+  "fixed": [
+    {
+      "pr": 3924,
+      "lane": "H41",
+      "severity": "P1",
+      "summary": "Fix swallowed filesystem errors, speculative directory reads, non-advancing read loops, repeated probes, unbounded reads, and invalid UTF-8 handling",
+      "mechanism": "Propagated filesystem errors, removed speculative directory reads, bounded file reads, ensured forward progress in read loops, avoided redundant context probes, and handled non-UTF-8 inputs safely in inspect_command.rs.",
+      "files": [
+        "crates/blaze-tool-inspect/src/inspect_command.rs"
+      ]
+    },
+    {
+      "pr": 3948,
+      "lane": "H91",
+      "severity": "P1",
+      "summary": "Harden selector validation, nested module resolution, and sibling module lookup for standalone targets and build scripts",
+      "mechanism": "Validated inspect selectors before traversal, fixed nested module path resolution, and restored sibling module lookup for standalone targets and build scripts in inspect_command.rs.",
+      "files": [
+        "crates/blaze-tool-inspect/src/inspect_command.rs"
+      ]
+    }
+  ],
+  "open": [],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "Clean inspection CLI crate; Wave-3 H91 seam audit complete (#3924, #3948)."
+  },
+  "conclusions": [
+    "Bounded reads, error propagation, and UTF-8 safety landed in H41 (#3924).",
+    "Selector validation and nested/sibling module resolution fixed in H91 (#3948); zero open P0/P1 findings."
+  ]
+}
