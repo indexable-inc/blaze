@@ -12,9 +12,18 @@
 #![blaze::sans_io]
 
 use blaze_math::{Vec2, Vec3, cos, sin};
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, Vec};
 
-use crate::push;
+use crate::{ClothError, push};
+
+// In-place conformation is a no-op on malformed input. Check the full write set before
+// moving the first vertex, including pin targets and mates on other panels.
+fn can_conform(mesh: &crate::mesh2d::ClothMesh<'_>, patterns: &crate::pattern::PatternSet<'_>) -> bool {
+    mesh.validate_topology(patterns).is_ok()
+        && mesh.pins.iter().all(|pin| (pin.vertex as usize) < mesh.init_pos.len())
+        && mesh.pos.iter().chain(mesh.init_pos.iter()).all(|&p| p.dot(p).is_finite())
+        && mesh.rest_uv_m.iter().all(|&p| p.dot(p).is_finite())
+}
 
 /// One elliptical horizontal cross-section slice `(center_x, center_z, radius_x, radius_z)` at
 /// height `y`.
@@ -25,6 +34,13 @@ pub struct BodySlice {
     pub cz: f64,
     pub rx: f64,
     pub rz: f64,
+}
+
+impl BodySlice {
+    fn usable(self) -> bool {
+        self.rx > 0.0 && self.rz > 0.0
+            && [self.y, self.cx, self.cz, self.rx, self.rz].iter().all(|v| v.abs() <= 1e150)
+    }
 }
 
 /// Measured anatomical profile extracted directly from the rigged body mesh (in either T-pose or
@@ -51,7 +67,11 @@ impl<'a> BodySloper<'a> {
         right_arm_start: Vec3,
         right_arm_end: Vec3,
         alloc: Alloc<'a>,
-    ) -> Result<Self, AllocFailure> {
+    ) -> Result<Self, ClothError> {
+        let arms = [left_arm_start, left_arm_end, right_arm_start, right_arm_end];
+        if body_positions.is_empty() || body_positions.iter().chain(arms.iter()).any(|&p| !(p.dot(p) <= 1e300)) {
+            return Err(ClothError::Invalid("body sloper positions or arm endpoints"));
+        }
         let mut torso_slices = Vec::new_in(alloc);
         const SLICES: usize = 36;
         let y_min = 0.80;
@@ -66,7 +86,7 @@ impl<'a> BodySloper<'a> {
             let mut max_x = f64::NEG_INFINITY;
             let mut min_z = f64::INFINITY;
             let mut max_z = f64::NEG_INFINITY;
-            let mut found = 0u32;
+            let mut found = 0usize;
             for &p in body_positions {
                 if (p.y - y).abs() <= band && p.x.abs() <= x_cap {
                     // Exclude anterior non-structural crotch protrusion below Y = 0.90.
@@ -140,25 +160,24 @@ impl<'a> BodySloper<'a> {
         })
     }
 
-    /// Linearly interpolate the measured torso cross-section at world height `y`.
+    /// Linearly interpolate at world height `y`. Use the hip reference for an undefined
+    /// height and the same nominal section as measurement for missing or corrupt slices.
     pub fn sample_torso(&self, y: f64) -> BodySlice {
+        let y = if y.is_finite() { y } else { 0.80 };
+        let nominal = BodySlice { y, cx: 0.0, cz: 0.01, rx: 0.16, rz: 0.11 };
         let slices = self.torso_slices.as_slice();
-        if slices.is_empty() {
-            return BodySlice { y, cx: 0.0, cz: 0.01, rx: 0.16, rz: 0.11 };
+        let hi = slices.partition_point(|slice| slice.y < y);
+        let Some(&a) = slices.get(hi.saturating_sub(1)) else { return nominal };
+        if !a.usable() {
+            return nominal;
         }
-        if y <= slices[0].y {
-            return BodySlice { y, ..slices[0] };
+        if hi == 0 || hi == slices.len() {
+            return BodySlice { y, ..a };
         }
-        let last = slices.len() - 1;
-        if y >= slices[last].y {
-            return BodySlice { y, ..slices[last] };
+        let b = slices[hi];
+        if !b.usable() || b.y <= a.y {
+            return nominal;
         }
-        let mut lo = 0usize;
-        while lo + 1 < slices.len() && slices[lo + 1].y < y {
-            lo += 1;
-        }
-        let a = slices[lo];
-        let b = slices[lo + 1];
         let t = ((y - a.y) / (b.y - a.y).max(1e-9)).clamp(0.0, 1.0);
         BodySlice {
             y,
@@ -175,6 +194,7 @@ impl<'a> BodySloper<'a> {
     /// Notice: because `rx(y)` and `rz(y)` follow the REAL body from hips -> waist -> chest ->
     /// neck, the neckline and collar automatically hug the true neck radius (`~85 mm`), while the
     /// chest automatically spans the full chest (`~215 mm`), eliminating any violent sewing jump!
+    /// Undefined projection parameters map to the center of the sampled section.
     pub fn wrap_torso_point(
         &self,
         uv: Vec2,
@@ -187,13 +207,18 @@ impl<'a> BodySloper<'a> {
     ) -> Vec3 {
         let y = y_origin + uv.y;
         let sl = self.sample_torso(y);
+        if !y.is_finite() || !uv.x.is_finite()
+            || [angle_center, ease_x, ease_z, half_span_u, angle_half_span].iter().any(|v| !(v.abs() <= 1e150))
+        {
+            return Vec3::new(sl.cx, sl.y, sl.cz);
+        }
         let rx = sl.rx + ease_x;
         let rz = sl.rz + ease_z;
         let frac = (uv.x / half_span_u.max(1e-4)).clamp(-1.35, 1.35);
         let theta = angle_center + frac * angle_half_span;
         let x = sl.cx + rx * sin(theta);
         let z = sl.cz - rz * cos(theta);
-        Vec3::new(x, y, z)
+        if x.is_finite() && z.is_finite() { Vec3::new(x, y, z) } else { Vec3::new(sl.cx, sl.y, sl.cz) }
     }
 
     /// Re-project a [`ClothMesh`](crate::mesh2d::ClothMesh) panel's initial positions conformantly
@@ -203,7 +228,7 @@ impl<'a> BodySloper<'a> {
     ///   shoulder ridge (`z -> cz`) outside the neck opening (`|u| > neck_half_u`), while keeping
     ///   the neck opening cleanly around the measured neck cylinder!
     /// - Result: shoulder and collar initial seam gaps drop from `160 mm` to `< 18 mm`!
-    #[allow(clippy::too_many_arguments)]
+    /// Invalid panel ranges or projection inputs leave the panel unchanged.
     pub fn conform_panel(
         &self,
         mesh: &mut crate::mesh2d::ClothMesh<'_>,
@@ -219,7 +244,17 @@ impl<'a> BodySloper<'a> {
         let Some(pslice) = mesh.panels.iter().find(|p| p.name == panel_name).copied() else {
             return;
         };
+        let inputs = [y_origin, angle_center, ease_x, ease_z, half_span_u, angle_half_span, shoulder_dome_y];
+        if !pslice.valid_grid(mesh.pos.len().min(mesh.init_pos.len()).min(mesh.rest_uv_m.len()))
+            || inputs.iter().any(|v| !(v.abs() <= 1e150))
+            || self.shoulder_top_y.iter().any(|v| !v.is_finite())
+        {
+            return;
+        }
         let end = (pslice.vert_start + pslice.vert_count) as usize;
+        if mesh.rest_uv_m[pslice.vert_start as usize..end].iter().any(|&p| !p.dot(p).is_finite()) {
+            return;
+        }
         for vi in (pslice.vert_start as usize)..end {
             let uv = mesh.rest_uv_m[vi];
             let y = y_origin + uv.y;
@@ -272,7 +307,7 @@ impl<'a> BodySloper<'a> {
         }
         for pin in mesh.pins.iter_mut() {
             let v = pin.vertex;
-            if v >= pslice.vert_start && v < pslice.vert_start + pslice.vert_count {
+            if v >= pslice.vert_start && (v as usize) < end {
                 pin.target = mesh.init_pos[v as usize];
             }
         }
@@ -283,6 +318,7 @@ impl<'a> BodySloper<'a> {
     /// at the base to `cz=-0.044` under the chin!) with proper structured field-jacket throat ease
     /// (`~15 mm` radial clearance) so the neck sits cleanly inside the collar opening with zero
     /// skin-through-collar slicing even under cheek-weld tilts or head turns!
+    /// Invalid topology, positions, pin indices or flare leave the mesh unchanged.
     pub fn conform_collar_to_neckline(
         &self,
         mesh: &mut crate::mesh2d::ClothMesh<'_>,
@@ -293,6 +329,9 @@ impl<'a> BodySloper<'a> {
         let Some(cslice) = mesh.panels.iter().find(|p| p.name == collar_panel).copied() else {
             return;
         };
+        if !can_conform(mesh, patterns) || !(outward_flare_m.abs() <= 1e150) {
+            return;
+        }
         let neck_base = self.sample_torso(1.48);
         let neck_mid = self.sample_torso(1.52);
         let neck_top = self.sample_torso(1.545);
@@ -315,31 +354,22 @@ impl<'a> BodySloper<'a> {
         let rz_back_top = (neck_top.rz + 0.013).clamp(0.072, 0.080) + outward_flare_m * 0.5;
         let rz_front_top = (neck_top.rz + 0.026).clamp(0.084, 0.094) + outward_flare_m;
 
-        let nu = (cslice.nu as usize).min(63);
-        let mut base_pts = [Vec3::ZERO; 64];
+        // Compute one arc point per column, with no fixed-width scratch array.
         let half_arc = 2.94;
-        for i in 0..=nu {
-            let s = (i as f64) / (nu.max(1) as f64); // 0 = front-right throat, 0.5 = back nape, 1 = front-left throat
+        for i in 0..=cslice.nu {
+            let s = (i as f64) / (cslice.nu as f64);
             let theta = core::f64::consts::PI + (s * 2.0 - 1.0) * half_arc;
             let cth = cos(theta); // > 0 in front (-Z), < 0 in back (+Z)
             let rz = if cth > 0.0 { rz_front_base } else { rz_back_base };
             let front_dip = (s * 2.0 - 1.0).abs();
             let y = 1.494 - 0.022 * front_dip * front_dip;
-            let p = Vec3::new(cx_base + rx_base * sin(theta), y, cz_base - rz * cth);
-            base_pts[i] = p;
-        }
-
-        // Place all collar rows extending smoothly upward along the real forward-leaning neck axis!
-        for j in 0..=cslice.nv {
-            let fj = (j as f64) / (cslice.nv.max(1) as f64);
-            for i in 0..=nu {
-                let cv = cslice.grid_vertex(i as u32, j) as usize;
-                let s = (i as f64) / (nu.max(1) as f64);
-                let theta = core::f64::consts::PI + (s * 2.0 - 1.0) * half_arc;
-                let cth = cos(theta);
-                let rz_t = if cth > 0.0 { rz_front_top } else { rz_back_top };
-                let base = base_pts[i];
-                let v_height = mesh.rest_uv_m[cv].y - mesh.rest_uv_m[cslice.grid_vertex(i as u32, 0) as usize].y;
+            let base = Vec3::new(cx_base + rx_base * sin(theta), y, cz_base - rz * cth);
+            let rz_t = if cth > 0.0 { rz_front_top } else { rz_back_top };
+            let bottom = mesh.rest_uv_m[cslice.grid_vertex(i, 0) as usize].y;
+            for j in 0..=cslice.nv {
+                let fj = (j as f64) / (cslice.nv as f64);
+                let cv = cslice.grid_vertex(i, j) as usize;
+                let v_height = mesh.rest_uv_m[cv].y - bottom;
                 let top_target = Vec3::new(
                     cx_top + rx_top * sin(theta),
                     base.y + v_height,
@@ -378,6 +408,7 @@ impl<'a> BodySloper<'a> {
     /// Smoothly snap a sleeve panel's cap edge (`j = 0`) onto its mated conformed torso armscye
     /// seam pairs, decaying exponentially down the sleeve (`j = 0..=nv`) so **ALL armscye seams
     /// start at 0.0 mm gap** instead of `~95 mm`, eliminating shoulder/armpit seam pinching!
+    /// Invalid topology, positions or pin indices leave the mesh unchanged.
     pub fn conform_sleeve_to_armscye(
         &self,
         mesh: &mut crate::mesh2d::ClothMesh<'_>,
@@ -387,41 +418,46 @@ impl<'a> BodySloper<'a> {
         let Some(sslice) = mesh.panels.iter().find(|p| p.name == sleeve_panel).copied() else {
             return;
         };
-        let nu = (sslice.nu as usize).min(63);
-        let mut cap_delta = [Vec3::ZERO; 64];
-        let mut cap_has = [false; 64];
-
-        for pair in mesh.seam_pairs.iter() {
+        if !can_conform(mesh, patterns) {
+            return;
+        }
+        // Stage only mated cap vertices. Unsewn columns may have distinct initial
+        // and draped positions, which must both survive conformation.
+        let cap_start = sslice.vert_start as usize;
+        let cap_end = sslice.grid_vertex(sslice.nu, 0) as usize + 1;
+        let mates = mesh.seam_pairs.iter().filter_map(|pair| {
             let seam = &patterns.seams[pair.seam_idx as usize];
             let (sv, tv) = if seam.panel_a == sleeve_panel && seam.edge_a == "cap" {
                 (pair.a as usize, pair.b as usize)
             } else if seam.panel_b == sleeve_panel && seam.edge_b == "cap" {
                 (pair.b as usize, pair.a as usize)
             } else {
-                continue;
+                return None;
             };
-            let local = sv.saturating_sub(sslice.vert_start as usize);
-            if local <= nu {
-                cap_delta[local] = mesh.pos[tv] - mesh.pos[sv];
-                cap_has[local] = true;
-            }
+            (sv >= cap_start && sv < cap_end).then_some((sv, tv))
+        });
+        for (sv, tv) in mates.clone() {
+            mesh.init_pos[sv] = mesh.pos[tv];
         }
 
         // Smoothly propagate the cap offset down the sleeve with rapid cubic decay over the upper
         // third of the sleeve so the elbow & wrist cuff stay completely aligned to the A-pose arm!
-        for j in 0..=sslice.nv {
-            let fj = (j as f64) / (sslice.nv.max(1) as f64);
-            let w = (1.0 - fj * 2.2).clamp(0.0, 1.0);
-            let decay = w * w * (3.0 - 2.0 * w);
-            if decay <= 1e-6 {
+        for (cap, _) in mates {
+            let delta = mesh.init_pos[cap] - mesh.pos[cap];
+            if delta == Vec3::ZERO {
                 continue;
             }
-            for i in 0..=nu {
-                if !cap_has[i] {
-                    continue;
+            mesh.pos[cap] = mesh.init_pos[cap];
+            let i = (cap - cap_start) as u32;
+            for j in 1..=sslice.nv {
+                let fj = (j as f64) / (sslice.nv as f64);
+                let w = (1.0 - fj * 2.2).clamp(0.0, 1.0);
+                let decay = w * w * (3.0 - 2.0 * w);
+                if decay <= 1e-6 {
+                    break;
                 }
-                let vi = sslice.grid_vertex(i as u32, j) as usize;
-                let p = mesh.pos[vi] + cap_delta[i] * decay;
+                let vi = sslice.grid_vertex(i, j) as usize;
+                let p = mesh.pos[vi] + delta * decay;
                 mesh.pos[vi] = p;
                 mesh.init_pos[vi] = p;
             }

@@ -74,6 +74,7 @@ impl From<EcsError> for ReflectError {
             | EcsError::SlotNotFound { .. }
             | EcsError::ComponentNotToggleable(_)
             | EcsError::DeferDepthUnderflow
+            | EcsError::ReservedEntity(_)
             | EcsError::InvalidSnapshot { .. } => Self::Ecs(err),
         }
     }

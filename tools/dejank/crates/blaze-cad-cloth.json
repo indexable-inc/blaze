@@ -1,0 +1,83 @@
+{
+  "crate": "blaze-cad-cloth",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3916,
+  "fixed": [
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Introduce typed ClothError and validate mesh columns, indices, skeleton cycles, and GLB/pattern/gear/preview bounds before indexing",
+      "mechanism": "Added ClothError to separate malformed geometry from allocation failure; validated pattern edge counts, duplicate names, seam/grid/column/weld/panel/bone/weight/accessor dimensions, skeleton hierarchy cycles, GLB lengths with eightfold decode cap, singular inverses, transformed normals, and Collider immutability behind public accessors.",
+      "files": [
+        "crates/blaze-cad-cloth/src/cad_gear.rs",
+        "crates/blaze-cad-cloth/src/collider.rs",
+        "crates/blaze-cad-cloth/src/detail.rs",
+        "crates/blaze-cad-cloth/src/gltf_io.rs",
+        "crates/blaze-cad-cloth/src/inspect.rs",
+        "crates/blaze-cad-cloth/src/lib.rs",
+        "crates/blaze-cad-cloth/src/mesh2d.rs",
+        "crates/blaze-cad-cloth/src/pattern.rs",
+        "crates/blaze-cad-cloth/src/preview.rs",
+        "crates/blaze-cad-cloth/src/remesh.rs",
+        "crates/blaze-cad-cloth/src/skin.rs",
+        "crates/blaze-cad-cloth/src/sloper.rs",
+        "crates/blaze-cad-cloth/src/subdiv.rs",
+        "crates/blaze-cad-cloth/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Guard XPBD/IPC/PSD/grain numerical singularities and eliminate quadratic seam, UV, skinning, and pose-sweep scans",
+      "mechanism": "Regularized singular IPC barrier math, guarded degenerate contact/ray/barycentric/strain geometry, fixed XPBD weld weighting/pins and missed neighboring-cell contacts, replaced repeated seam/UV/skeleton/host scans with indexed resolution, single-pass bitsets, compact BVHs, and bounded spatial candidate budgets that fail explicitly on exhaustion.",
+      "files": [
+        "crates/blaze-cad-cloth/src/collider.rs",
+        "crates/blaze-cad-cloth/src/grain.rs",
+        "crates/blaze-cad-cloth/src/ipc.rs",
+        "crates/blaze-cad-cloth/src/mesh2d.rs",
+        "crates/blaze-cad-cloth/src/pattern.rs",
+        "crates/blaze-cad-cloth/src/pose_sweep.rs",
+        "crates/blaze-cad-cloth/src/psd.rs",
+        "crates/blaze-cad-cloth/src/skin.rs",
+        "crates/blaze-cad-cloth/src/solver.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Allocation failure during post-edit remesh can require discarding the mesh; dense IPC workloads can hit work budgets after partial projections; GLB import supports first skin and TRS joints only",
+      "files": [
+        "crates/blaze-cad-cloth/src/remesh.rs",
+        "crates/blaze-cad-cloth/src/ipc.rs",
+        "crates/blaze-cad-cloth/src/gltf_io.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P2",
+      "summary": "Example tailor_astra.rs (outside src scope) can leave tri_panel stale during manual triangle compaction, now caught by stricter subdivision validation",
+      "files": [
+        "crates/blaze-cad-cloth/examples/tailor_astra.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [
+      "crates/blaze-cad-cloth/src/gltf_io.rs",
+      "crates/blaze-cad-cloth/src/skin.rs",
+      "crates/blaze-cad-cloth/src/detail.rs"
+    ],
+    "notes": "Garment pattern, simulation, skinning, and tailoring mechanics belong in one crate; GLB IO, skinning, and integrity checks can split internally."
+  },
+  "conclusions": [
+    "All bulk cloth operations validate column lengths and index domains before indexing; skeleton traversal rejects cycles (#3916).",
+    "fabric.rs was audited with zero defects; spatial candidate exhaustion fails explicitly rather than silently dropping contacts (#3916).",
+    "Preserves #![no_std] and workspace caller compatibility; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916)."
+  ]
+}

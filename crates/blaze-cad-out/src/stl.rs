@@ -23,7 +23,7 @@
 #![blaze::sans_io]
 
 use blaze_cad_mesh::Verified;
-use blaze_cad_mesh::geom::{P3, narrow, plus_zeros, tri_normal, unit, wide};
+use blaze_cad_mesh::geom::{P3, dot, narrow, plus_zeros, tri_normal, unit, wide};
 use blaze_cad_mesh::ids::TriId;
 use blaze_own::planted::{NoPlant, Planted};
 use blaze_own::{Alloc, AllocFailure, Vec};
@@ -85,7 +85,8 @@ pub struct StlOpts<'a, 't> {
 pub enum StlError {
     /// Output size exceeds `limits.most_stl_bytes` or the host address space.
     TooLarge { bytes: u64, most: u64 },
-    /// Scaling a vertex coordinate into `unit` overflowed `f32`.
+    /// Scaling exceeded f32 range or precision. Corner 2 closes the facet
+    /// and detects rounding that collapses or reverses its orientation.
     Overflow { triangle: u32, corner: u8 },
     Alloc(AllocFailure),
 }
@@ -167,11 +168,15 @@ pub fn stl_planted<'a>(
             verts[k] = v;
         }
 
-        // Compute outward unit face normal in f64 from the emitted vertices, falling back to
-        // unscaled corners if f32 scaling collapsed an extreme aspect ratio.
+        // The normal must describe the actual rounded facet.
         let mut n = unit(tri_normal(wide(verts[0]), wide(verts[1]), wide(verts[2])))
-            .or_else(|| unit(tri_normal(wide(corners[0]), wide(corners[1]), wide(corners[2]))))
-            .unwrap_or([0.0; 3]);
+            .ok_or(StlError::Overflow { triangle: t, corner: 2 })?;
+        if opts.unit == StlUnit::Millimetres {
+            let original = tri_normal(wide(corners[0]), wide(corners[1]), wide(corners[2]));
+            if dot(n, original) <= 0.0 {
+                return Err(StlError::Overflow { triangle: t, corner: 2 });
+            }
+        }
         if t == 0 && plant.has(StlPlant::FlipNormal) {
             n = [-n[0], -n[1], -n[2]];
         }

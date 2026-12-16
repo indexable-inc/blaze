@@ -27,6 +27,8 @@ pub const COS_32_DEGREES: f32 = 0.848_048_1;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ShadeError {
+    /// The crease threshold must be a finite cosine in [-1, 1].
+    InvalidCrease,
     /// A used vertex whose triangles' area vectors sum to zero: it has no direction.
     NoNormal { vertex: VertexId },
     /// A triangle of zero area: it has no normal to contribute or compare.
@@ -82,6 +84,9 @@ pub struct ShadeOpts<'a, 's> {
 /// came from; a vertex no triangle uses is left out. Deterministic for a fixed input: output
 /// vertices are ordered by the input vertex they came from, then by their group's least corner.
 pub fn shade<'a>(view: &MeshView<'_>, opts: ShadeOpts<'a, '_>) -> Result<Mesh<'a>, ShadeError> {
+    if !(-1.0..=1.0).contains(&opts.cos_crease) {
+        return Err(ShadeError::InvalidCrease);
+    }
     let scratch = opts.scratch;
     let tris = view.triangles();
     let spots = spots(view.positions(), scratch)?;
@@ -116,7 +121,7 @@ pub fn shade<'a>(view: &MeshView<'_>, opts: ShadeOpts<'a, '_>) -> Result<Mesh<'a
         let smooth = marked.binary_search(&(h1.lo, h1.hi)).is_err()
             && view.roles()[t1] == view.roles()[t2]
             && view.parts()[t1] == view.parts()[t2]
-            && dot(unit_face[t1], unit_face[t2]) >= cos;
+            && dot(unit_face[t1], unit_face[t2]).clamp(-1.0, 1.0) >= cos;
         if smooth {
             let (a_lo, a_hi) = corner_pair(h1);
             let (b_lo, b_hi) = corner_pair(h2);

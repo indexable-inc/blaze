@@ -138,6 +138,11 @@ pub fn f64_to_f32(v: f64) -> f32 {
     f64_to_f32_no_cast(v).unwrap_or(0.0)
 }
 
+// Leave room for vector projection, pair differences, squaring and force accumulation.
+pub(super) fn valid_position(v: f32) -> bool {
+    v.is_finite() && v.abs() <= 1.0e12
+}
+
 /// Advance the `World`-backed force-directed layout (or project live `SpatialBody` coordinates)
 /// and pack WebGPU instance buffers directly in WASM memory (zero unchecked indexing).
 #[expect(clippy::too_many_arguments, reason = "flat WASM viewport state avoids wrapper allocation")]
@@ -154,7 +159,12 @@ pub fn step_and_pack(
     light_theme: bool,
     out: &mut GraphBuffers,
 ) using alloc: Alloc<'_> {
-    let dt = if dt_raw > 0.05 {
+    out.nodes.clear();
+    out.edges.clear();
+    out.labels.clear();
+    let dt = if !dt_raw.is_finite() {
+        0.016
+    } else if dt_raw > 0.05 {
         0.05
     } else if dt_raw < 0.001 {
         0.016
@@ -163,18 +173,15 @@ pub fn step_and_pack(
     };
 
     let mut sim = guard(CapVec::<SimNode>::new(), alloc);
-    for e in entries {
-        let gb = world.get::<GraphNode>(e.entity).ok().flatten().copied().unwrap_or(GraphNode {
-            x: 0.0,
-            y: 0.0,
-            vx: 0.0,
-            vy: 0.0,
-            radius: 8.0,
-            pinned: false,
-            is_prefab: false,
-            comp_count: 0,
-        });
-        let _ = sim.0.try_push(SimNode {
+    let mut index = guard(CapVec::<(Entity, usize)>::new(), alloc);
+    for (i, e) in entries.iter().enumerate() {
+        let Ok(Some(gb)) = world.get::<GraphNode>(e.entity) else { return };
+        if ![gb.x, gb.y, gb.vx, gb.vy, gb.radius].iter().all(|&v| valid_position(v))
+            || index.0.try_push((e.entity, i)).is_err()
+        {
+            return;
+        }
+        if sim.0.try_push(SimNode {
             entity: e.entity,
             slot: e.slot,
             x: gb.x,
@@ -190,36 +197,50 @@ pub fn step_and_pack(
             py: gb.y,
             visible: true,
             neighbor: false,
-        });
-    }
-
-    // Collect relational edges straight from `World` via real `ChildOf` and `IsA` pairs.
-    let child_of = world.builtins().child_of;
-    let is_a = world.builtins().is_a;
-    let mut rel_edges = guard(CapVec::<(usize, usize, bool)>::new(), alloc);
-    for (i, a) in entries.iter().enumerate() {
-        for (j, b) in entries.iter().enumerate() {
-            if i == j {
-                continue;
-            }
-            if world.has_pair(a.entity, child_of, b.entity).unwrap_or(false) {
-                let _ = rel_edges.0.try_push((i, j, false));
-            }
-            if world.has_pair(a.entity, is_a, b.entity).unwrap_or(false) {
-                let _ = rel_edges.0.try_push((i, j, true));
-            }
+        }).is_err() {
+            return;
         }
     }
 
+    // Collect relational edges straight from `World` via real `ChildOf` and `IsA` pairs.
+    let mut rel_edges = guard(CapVec::<(usize, usize, bool)>::new(), alloc);
+    index.0.as_mut_slice().sort_unstable();
+    for (j, target) in entries.iter().enumerate() {
+        for (sources, isa) in [
+            (world.children_slice(target.entity), false),
+            (world.isa_dependents_slice(target.entity), true),
+        ] {
+            for source in sources {
+                if let Ok(k) = index.0.as_slice().binary_search_by_key(source, |p| p.0) {
+                    let i = index.0.as_slice()[k].1;
+                    if i != j && rel_edges.0.try_push((i, j, isa)).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    // Reserve full records before publishing any element. Each spatial node adds at
+    // most one velocity edge in addition to the relational edges.
+    let Some(node_words) = entries.len().checked_mul(8) else { return };
+    let Some(edge_words) = rel_edges.0.len().checked_mul(8)
+        .and_then(|n| n.checked_add(node_words)) else { return };
+    if out.nodes.try_reserve(node_words).is_err() || out.edges.try_reserve(edge_words).is_err() {
+        return;
+    }
+
     if mode == GraphMode::Relational && !sim.0.is_empty() {
-        let repel = 22_000.0f32;
+        // Exact for small graphs. Sample evenly spaced pairs for large graphs,
+        // staggering the offset per row and weighting each sampled interaction.
+        let stride = 1 + (sim.0.len() - 1) / 256;
+        let repel = 22_000.0f32 * f32::from(stride.min(65535).truncate_to::<u16>());
         let len = sim.0.len();
         for i in 0..len {
             let (left, right) = sim.0.as_mut_slice().split_at_mut(i + 1);
             let Some(ni) = left.last_mut() else { continue };
             ni.fx -= ni.x * 0.35;
             ni.fy -= ni.y * 0.35;
-            for nj in right.iter_mut() {
+            for nj in right.iter_mut().skip((i / stride) % stride).step_by(stride) {
                 let mut dx = nj.x - ni.x;
                 let mut dy = nj.y - ni.y;
                 let d2 = dx * dx + dy * dy + 24.0;
@@ -251,11 +272,11 @@ pub fn step_and_pack(
             let force = (dist - rest) * k;
             let ux = dx / dist;
             let uy = dy / dist;
-            if let Some(sa) = sim.0.get_mut(a) {
+            if let Some(sa) = sim.0.as_mut_slice().get_mut(a) {
                 sa.fx += ux * force;
                 sa.fy += uy * force;
             }
-            if let Some(sb) = sim.0.get_mut(b) {
+            if let Some(sb) = sim.0.as_mut_slice().get_mut(b) {
                 sb.fx -= ux * force;
                 sb.fy -= uy * force;
             }
@@ -292,7 +313,7 @@ pub fn step_and_pack(
     for s in sim.0.as_mut_slice() {
         if mode == GraphMode::Spatial {
             if let Ok(Some(sb)) = world.get::<SpatialBody>(s.entity) {
-                if sb.has_transform {
+                if sb.has_transform && [sb.x, sb.y, sb.z].iter().all(|&v| valid_position(v)) {
                     s.px = sb.x * 2.4 + sb.z * 0.65;
                     s.py = -sb.y * 2.4 - sb.z * 0.45;
                     s.visible = true;
@@ -310,25 +331,21 @@ pub fn step_and_pack(
     // Highlight hovered node & relational neighbors
     let hover_idx = hovered_slot.and_then(|hs| sim.0.as_slice().iter().position(|s| s.slot == hs));
     if let Some(hi) = hover_idx {
-        if let Some(sh) = sim.0.get_mut(hi) {
+        if let Some(sh) = sim.0.as_mut_slice().get_mut(hi) {
             sh.neighbor = true;
         }
         for &(a, b, _) in rel_edges.0.as_slice() {
             if a == hi {
-                if let Some(sb) = sim.0.get_mut(b) {
+                if let Some(sb) = sim.0.as_mut_slice().get_mut(b) {
                     sb.neighbor = true;
                 }
             } else if b == hi {
-                if let Some(sa) = sim.0.get_mut(a) {
+                if let Some(sa) = sim.0.as_mut_slice().get_mut(a) {
                     sa.neighbor = true;
                 }
             }
         }
     }
-
-    out.nodes.clear();
-    out.edges.clear();
-    out.labels.clear();
 
     // Pack WebGPU edge instances
     if mode == GraphMode::Relational {
@@ -380,7 +397,8 @@ pub fn step_and_pack(
                 continue;
             }
             if let Ok(Some(sb)) = world.get::<SpatialBody>(s.entity) {
-                if sb.has_velocity && (sb.dx * sb.dx + sb.dy * sb.dy + sb.dz * sb.dz) > 0.001 {
+                if sb.has_velocity && [sb.dx, sb.dy, sb.dz].iter().all(|&v| valid_position(v))
+                    && (sb.dx * sb.dx + sb.dy * sb.dy + sb.dz * sb.dz) > 0.001 {
                     let vx_end = s.px + (sb.dx * 2.4 + sb.dz * 0.65) * 1.4;
                     let vy_end = s.py + (-sb.dy * 2.4 - sb.dz * 0.45) * 1.4;
                     push_edge(&mut out.edges, s.px, s.py, vx_end, vy_end, 0.878, 0.275, 0.102, 0.78);
@@ -390,7 +408,19 @@ pub fn step_and_pack(
     }
 
     // Pack WebGPU node instances + JSON labels
-    let _ = out.labels.try_push_str("[");
+    let mut sorted_hits = guard(CapVec::<u32>::new(), alloc);
+    let hits = if find_hits.is_sorted() {
+        find_hits
+    } else {
+        if sorted_hits.0.try_extend_from_slice(find_hits).is_err() {
+            out.edges.clear();
+            return;
+        }
+        sorted_hits.0.as_mut_slice().sort_unstable();
+        sorted_hits.0.as_slice()
+    };
+    let mut lw = CapStringWriter::new(&mut out.labels, alloc);
+    let _ = lw.write_str("[");
     let mut first_label = true;
     for (s, entry) in sim.0.as_slice().iter().zip(entries.iter()) {
         if !s.visible {
@@ -399,7 +429,7 @@ pub fn step_and_pack(
         let is_sel = selected_slot == Some(s.slot);
         let is_hov = hovered_slot == Some(s.slot);
         let is_find_cur = find_cur_slot == Some(s.slot);
-        let is_find_hit = find_hits.iter().any(|&hs| hs == s.slot);
+        let is_find_hit = hits.binary_search(&s.slot).is_ok();
         let dimmed = hover_idx.is_some() && !s.neighbor && !is_sel;
 
         let base_r = if is_sel {
@@ -450,7 +480,7 @@ pub fn step_and_pack(
         let _ = out.nodes.try_push(a);
 
         if !first_label {
-            let _ = out.labels.try_push_str(",");
+            let _ = lw.write_str(",");
         }
         first_label = false;
         let label_flags: u8 = if is_sel {
@@ -462,13 +492,15 @@ pub fn step_and_pack(
         } else {
             0
         };
-        let mut lw = CapStringWriter::new(&mut out.labels, alloc);
         let _ = write!(lw, "[{},{:.2},{:.2},\"", s.slot, s.px, s.py);
         let label = entry_names.get(entry.name_start..entry.name_end).unwrap_or("");
         write_json_escaped(&mut lw, label);
         let _ = write!(lw, "\",{}]", label_flags);
     }
-    let _ = out.labels.try_push_str("]");
+    let _ = lw.write_str("]");
+    if lw.finish().is_err() {
+        out.labels.clear();
+    }
 }
 
 #[expect(clippy::too_many_arguments, reason = "flat 8-float WebGPU edge record")]
@@ -506,10 +538,11 @@ pub fn pick_node(
     for e in entries {
         let (nx, ny, nr) = if mode == GraphMode::Spatial {
             let Ok(Some(sb)) = world.get::<SpatialBody>(e.entity) else { continue };
-            if !sb.has_transform {
+            if !sb.has_transform || ![sb.x, sb.y, sb.z].iter().all(|&v| valid_position(v)) {
                 continue;
             }
-            let r = world.get::<GraphNode>(e.entity).ok().flatten().map_or(8.0, |g| g.radius);
+            let Ok(Some(node)) = world.get::<GraphNode>(e.entity) else { continue };
+            let r = node.radius;
             (sb.x * 2.4 + sb.z * 0.65, -sb.y * 2.4 - sb.z * 0.45, r)
         } else {
             let Ok(Some(gb)) = world.get::<GraphNode>(e.entity) else { continue };
@@ -539,7 +572,7 @@ pub fn fit_bounds(
     for e in entries {
         let (x, y) = if mode == GraphMode::Spatial {
             let Ok(Some(sb)) = world.get::<SpatialBody>(e.entity) else { continue };
-            if !sb.has_transform {
+            if !sb.has_transform || ![sb.x, sb.y, sb.z].iter().all(|&v| valid_position(v)) {
                 continue;
             }
             (sb.x * 2.4 + sb.z * 0.65, -sb.y * 2.4 - sb.z * 0.45)
@@ -547,6 +580,9 @@ pub fn fit_bounds(
             let Ok(Some(gb)) = world.get::<GraphNode>(e.entity) else { continue };
             (gb.x, gb.y)
         };
+        if !valid_position(x * 0.25) || !valid_position(y * 0.25) {
+            continue;
+        }
         any = true;
         if x < min_x {
             min_x = x;
@@ -592,7 +628,9 @@ fn write_json_escaped<W: core::fmt::Write>(out: &mut W, s: &str) {
             c if c >= ' ' => {
                 let _ = out.write_char(c);
             }
-            _ => {}
+            c => {
+                let _ = write!(out, r"\u{:04x}", u32::from(c));
+            }
         }
     }
 }

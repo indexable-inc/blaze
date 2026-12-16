@@ -467,7 +467,9 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
         let (min, max) = match (min, max) {
             (None, None) => continue,
             (Some(min), Some(max)) => (min, max),
-            _ => return Err(Invalid::Field { at: here, why: "min without max or max without min" }),
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(Invalid::Field { at: here, why: "min without max or max without min" });
+            }
         };
         let comps = g.accs[a].comps;
         if min.len() as u64 != comps || max.len() as u64 != comps {
@@ -710,9 +712,7 @@ fn parse(bytes: &[u8]) -> Result<Parsed, Invalid> {
         if let Some(nt) = material.get("normalTexture") {
             let ti = whole(nt, "index", &format!("{here}.normalTexture"))?;
             reference(ti, textures_len, format!("{here}.normalTexture.index"))?;
-            if let Some(sc) = nt.get("scale")
-                && !sc.as_f64().is_some_and(|x| x.is_finite() && x >= 0.0)
-            {
+            if nt.get("scale").is_some_and(|sc| !sc.as_f64().is_some_and(|x| x.is_finite() && x >= 0.0)) {
                 return Err(bad("normalTexture.scale"));
             }
         }
@@ -926,7 +926,7 @@ impl Drawn {
             .iter()
             .map(|p| match p.collider {
                 Some(ColliderPick::Hulls(s)) => vec![views[s]],
-                _ => StdVec::new(),
+                None | Some(ColliderPick::Cuboid | ColliderPick::Ball | ColliderPick::OwnMesh) => StdVec::new(),
             })
             .collect();
         let parts: StdVec<Part<'_>> = self
@@ -1074,9 +1074,7 @@ fn agrees(g: &Parsed, scene: &Scene<'_>, encoding: Encoding, up: Up) -> Result<(
                 }
             }
         }
-        if let Some(m) = part.mass
-            && extras.get("mass").and_then(|x| x.as_f64()) != Some(m.mass)
-        {
+        if part.mass.is_some_and(|m| extras.get("mass").and_then(|x| x.as_f64()) != Some(m.mass)) {
             return Err(wrong(i, "extras mass"));
         }
         let levels = list(extras, "lod");
@@ -1313,11 +1311,11 @@ fn golden_single_triangle() {
     assert!(clean.is_ok(), "the golden triangle: {clean:?}");
     for plant in [GlbPlant::MisalignView, GlbPlant::AccessorPastView, GlbPlant::WrongMinMax] {
         let got = golden_case(plant);
-        let named = match (plant, &got) {
-            (GlbPlant::MisalignView, Err(Broken::Oracle(OutBroken::Invalid { why: Invalid::MisalignedView { .. } })))
-            | (GlbPlant::AccessorPastView, Err(Broken::Oracle(OutBroken::Invalid { why: Invalid::AccessorPastView { .. } })))
-            | (GlbPlant::WrongMinMax, Err(Broken::Oracle(OutBroken::Invalid { why: Invalid::MinMax { .. } }))) => true,
-            _ => false,
+        let named = match plant {
+            GlbPlant::None => got.is_ok(),
+            GlbPlant::MisalignView => matches!(&got, Err(Broken::Oracle(OutBroken::Invalid { why: Invalid::MisalignedView { .. } }))),
+            GlbPlant::AccessorPastView => matches!(&got, Err(Broken::Oracle(OutBroken::Invalid { why: Invalid::AccessorPastView { .. } }))),
+            GlbPlant::WrongMinMax => matches!(&got, Err(Broken::Oracle(OutBroken::Invalid { why: Invalid::MinMax { .. } }))),
         };
         assert!(named, "the planted {plant:?} was not named by the parser on the golden triangle: {got:?}");
     }
@@ -1515,7 +1513,17 @@ fn expected_summary(scene: &Scene<'_>) -> StdVec<String> {
             let mut roles: StdVec<u32> = p.mesh.map(|m| m.roles().iter().map(|r| r.0).collect()).unwrap_or_default();
             roles.sort_unstable();
             roles.dedup();
-            let roles: StdVec<&str> = roles.iter().map(|&r| scene.materials[blaze_int::idx(r)].name).collect();
+            let roles: StdVec<String> = roles.iter().map(|&r| {
+                let Some(material) = scene.materials.get(blaze_int::idx(r)) else {
+                    return format!("#{r}");
+                };
+                let name = material.name;
+                if name.is_empty() || name.starts_with('#') || name.chars().any(|c| c.is_control() || matches!(c, ',' | '"' | '\\')) {
+                    format!("{name:?}")
+                } else {
+                    name.to_string()
+                }
+            }).collect();
             let mass = p.mass.map_or_else(|| "-".to_string(), |m| format!("{}", m.mass));
             format!(
                 "{:?}\tparent={parent}\ttriangles={triangles}\tvertices={vertices}\troles={}\tmass={mass}\tlods={}\n",
@@ -1530,6 +1538,11 @@ fn expected_summary(scene: &Scene<'_>) -> StdVec<String> {
 fn summary_case(tape: &Tape, plant: SummaryPlant) -> Result<(), Broken<OutBroken>> {
     let drawn = Drawn::draw(tape);
     drawn.with_scene(|scene| {
+        let mut roles = materials();
+        roles[0].name = "";
+        roles[1].name = "#1";
+        roles[2].name = "paint,\tglass\n";
+        let scene = &Scene { materials: &roles, ..*scene };
         let text = summary_planted(scene, SummaryOpts { alloc: heap(), scratch: heap() }, plant).map_err(harness)?;
         let text = core::str::from_utf8(&text).map_err(harness)?;
         let got: StdVec<String> = text.split_inclusive('\n').map(String::from).collect();
@@ -1879,9 +1892,8 @@ fn check_xml_balanced(doc: &str) -> Result<(), SvgInvalid> {
         }
         if let Some(rest) = tag.strip_prefix('/') {
             let name = rest.trim();
-            match stack.pop() {
-                Some(open) if open == name => {}
-                _ => return Err(bad("mismatched closing tag")),
+            if stack.pop().as_deref() != Some(name) {
+                return Err(bad("mismatched closing tag"));
             }
         } else {
             let self_closing = tag.ends_with('/');
@@ -1998,7 +2010,7 @@ fn parse_svg(bytes: &[u8]) -> Result<ParsedSvg, SvgInvalid> {
                 Some("grid") => has_grid = true,
                 Some("dimensions") => has_dimensions = true,
                 Some("scale-bar") => has_scale_bar = true,
-                _ => {}
+                None | Some(_) => {}
             }
         } else if tag.starts_with("path ") {
             match attr_of(tag, "id") {
@@ -2011,7 +2023,7 @@ fn parse_svg(bytes: &[u8]) -> Result<ParsedSvg, SvgInvalid> {
                     let d = attr_of(tag, "d").ok_or(bad("open-contours missing d"))?;
                     open_contours = parse_path_d(d)?;
                 }
-                _ => {}
+                None | Some(_) => {}
             }
         }
     }

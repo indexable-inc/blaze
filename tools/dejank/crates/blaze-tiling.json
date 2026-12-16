@@ -1,0 +1,38 @@
+{
+  "crate": "blaze-tiling",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3916,
+  "fixed": [
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Replace recursive BSP tree with iterative dense-slab storage, checked geometry/IDs, O(1) leaf counts, and safe sibling promotion",
+      "mechanism": "Replaced recursive TileNode ownership with dense split storage, parent links, and iterative traversal/teardown (eliminating stack overflow on deep trees), located focused splits first with O(1) leaf counts, repaired parent/child links on dense removal during pane close, enforced finite widened partition arithmetic with proportional nested splitting and clipped divider handles, reduced cycling deltas modulo length, validated tab IDs before signaling window close, and checked u32 ID increments against wraparound.",
+      "files": [
+        "crates/blaze-tiling/src/lib.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P3",
+      "summary": "Exhausting u32 ID space triggers explicit failure under infallible creation APIs; arbitrary pane lookup remains linear",
+      "files": [
+        "crates/blaze-tiling/src/lib.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "BSP tree storage, workspace/tab lifecycle, and tiling geometry form a single compact #![no_std] zero-unsafe sans-IO state machine."
+  },
+  "conclusions": [
+    "Traversal and teardown use O(1) call stack independent of tree depth; dense removal repairs moved split indices (#3916).",
+    "Layout geometry validates finite viewports/gaps/ratios with widened arithmetic and non-overlapping partitions (#3916).",
+    "Zero open P0/P1 issues remain after static audit and clean adversarial diff review (#3916)."
+  ]
+}

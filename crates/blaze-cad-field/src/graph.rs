@@ -455,9 +455,9 @@ fn shape_box(s: &Shape) -> Aabb3 {
         Shape::Sphere { r } => cube(m(r), m(r), m(r)),
         Shape::Box { half, .. } => cube(m(half[0]), m(half[1]), m(half[2])),
         Shape::Cylinder { r, half_h } => cube(m(r), m(r), m(half_h)),
-        Shape::Capsule { r, half_h } => cube(m(r), m(r), m(half_h + r)),
+        Shape::Capsule { r, half_h } => cube(m(r), m(r), m(half_h) + m(r)),
         Shape::Cone { r0, r1, half_h } => cube(m(r0.max(r1)), m(r0.max(r1)), m(half_h)),
-        Shape::Torus { big, small } => cube(m(big + small), m(big + small), m(small)),
+        Shape::Torus { big, small } => cube(m(big) + m(small), m(big) + m(small), m(small)),
         Shape::Ellipsoid { radii } | Shape::Superellipsoid { radii, .. } => cube(m(radii[0]), m(radii[1]), m(radii[2])),
         Shape::Gyroid { .. } => Aabb3::ALL,
     }
@@ -531,7 +531,25 @@ pub(crate) fn deform(node: &Node, inner: &Aabb3) -> Option<(Aabb3, f64)> {
             let l = (1.0 + 2.0 / (smin * smin) + (xx * xx + yy * yy) * k * k / (smin * smin * smin * smin)).sqrt_core();
             Some((c, l))
         }
-        _ => None,
+        Node::Empty
+        | Node::Primitive { .. }
+        | Node::Extrude { .. }
+        | Node::Revolve { .. }
+        | Node::Loft { .. }
+        | Node::GuidedLoft { .. }
+        | Node::Placed { .. }
+        | Node::Scale { .. }
+        | Node::Affine { .. }
+        | Node::MirrorFold { .. }
+        | Node::Repeat { .. }
+        | Node::Boolean { .. }
+        | Node::VariableBoolean { .. }
+        | Node::Grow { .. }
+        | Node::Erode { .. }
+        | Node::VariableOffset { .. }
+        | Node::Shell { .. }
+        | Node::Detail { .. }
+        | Node::Redistance { .. } => None,
     }
 }
 
@@ -547,6 +565,24 @@ impl CoreSqrt for f64 {
     }
     fn hypot_core(self, o: f64) -> f64 {
         blaze_math::hypot(self, o)
+    }
+}
+
+/// Both multiplication and addition round each sample coordinate. Require
+/// spacing greater than their combined worst-case adjacent rounding error.
+pub(crate) fn grid_axis_valid(origin: f64, step: f64, count: f64) -> bool {
+    let extent = (count - 1.0) * step;
+    let end = origin + extent;
+    let scale = origin.abs().max(end.abs()).max(extent.abs());
+    origin.is_finite() && end.is_finite() && end > origin && step.recip().is_finite()
+        && step > 2.0 * f64::EPSILON * scale
+}
+
+/// Every stored range uses u32 for both the start and the exclusive end.
+fn table_start(start: usize, len: usize, what: &'static str) -> Result<u32, CadError> {
+    match start.checked_add(len) {
+        Some(end) if end <= u32::MAX as usize => Ok(start as u32),
+        Some(_) | None => Err(CadError::Full { what, most: u64::from(u32::MAX) }),
     }
 }
 
@@ -739,7 +775,12 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         (id.0 as usize) < self.buffers.nodes.len()
     }
 
-    /// The node.
+    /// Checked lookup for indices that may be outside this graph.
+    pub fn get_node(&self, id: NodeId) -> Option<&Node> {
+        self.buffers.nodes.get(id.0 as usize).map(|r| &r.node)
+    }
+
+    /// The node. The index must belong to this graph.
     pub fn node(&self, id: NodeId) -> &Node {
         &self.rec(id).node
     }
@@ -770,6 +811,10 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
     /// The author's name, if one was given.
     pub fn name(&self, id: NodeId) -> Option<&Name> {
         self.names.get(&id)
+    }
+
+    fn checked_profile(&self, id: ProfileId) -> Result<&ProfileRec, CadError> {
+        self.buffers.profiles.get(id.0 as usize).ok_or(CadError::Foreign { id: id.0 })
     }
 
     pub(crate) fn profile_rec(&self, id: ProfileId) -> &ProfileRec {
@@ -805,6 +850,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
 
     pub(crate) fn grid(&self, id: NodeId) -> Option<(&GridRec, &[f64])> {
         let g = self.grids.get(&id)?;
+        // attach_grid checked the product and cumulative end against u32::MAX.
         let n = g.dims.iter().map(|d| *d as usize).product::<usize>();
         Some((g, &self.buffers.grid_values[g.start as usize..g.start as usize + n]))
     }
@@ -822,7 +868,27 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         match self.rec(id).node {
             Node::Placed { placement, .. } => placement,
             Node::Primitive { frame, .. } if !self.plant.has(CadPlant::FrameKeptInGeometry) => frame,
-            _ => Placement::IDENTITY,
+            Node::Empty
+            | Node::Primitive { .. }
+            | Node::Extrude { .. }
+            | Node::Revolve { .. }
+            | Node::Loft { .. }
+            | Node::GuidedLoft { .. }
+            | Node::Scale { .. }
+            | Node::Affine { .. }
+            | Node::MirrorFold { .. }
+            | Node::Repeat { .. }
+            | Node::Boolean { .. }
+            | Node::VariableBoolean { .. }
+            | Node::Grow { .. }
+            | Node::Erode { .. }
+            | Node::VariableOffset { .. }
+            | Node::Shell { .. }
+            | Node::Twist { .. }
+            | Node::Bend { .. }
+            | Node::Taper { .. }
+            | Node::Detail { .. }
+            | Node::Redistance { .. } => Placement::IDENTITY,
         }
     }
 
@@ -836,7 +902,27 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                 let inner = self.intern(Node::Primitive { shape, frame: Placement::IDENTITY }, level, aabb, None)?;
                 Ok((frame, inner))
             }
-            _ => Ok((Placement::IDENTITY, id)),
+            Node::Empty
+            | Node::Primitive { .. }
+            | Node::Extrude { .. }
+            | Node::Revolve { .. }
+            | Node::Loft { .. }
+            | Node::GuidedLoft { .. }
+            | Node::Scale { .. }
+            | Node::Affine { .. }
+            | Node::MirrorFold { .. }
+            | Node::Repeat { .. }
+            | Node::Boolean { .. }
+            | Node::VariableBoolean { .. }
+            | Node::Grow { .. }
+            | Node::Erode { .. }
+            | Node::VariableOffset { .. }
+            | Node::Shell { .. }
+            | Node::Twist { .. }
+            | Node::Bend { .. }
+            | Node::Taper { .. }
+            | Node::Detail { .. }
+            | Node::Redistance { .. } => Ok((Placement::IDENTITY, id)),
         }
     }
 
@@ -947,10 +1033,12 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                 kid(&mut f, &mut c, b);
             }
             Node::Grow { inner, r } | Node::Erode { inner, r } | Node::Shell { inner, t: r } => {
-                let tag = match node {
-                    Node::Grow { .. } => 11,
-                    Node::Erode { .. } => 12,
-                    _ => 13,
+                let tag = if matches!(node, Node::Grow { .. }) {
+                    11
+                } else if matches!(node, Node::Erode { .. }) {
+                    12
+                } else {
+                    13
                 };
                 both!(u8(tag));
                 both!(i64(r));
@@ -1111,10 +1199,10 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let found = if self.plant.has(CadPlant::NoHashConsing) { None } else { self.by_digest.get(&full) };
         if let Some(id) = found {
             let id = *id;
-            if let Some(n) = name
-                && self.names.get(&id).is_none()
-            {
-                self.names.insert(id, Name::new(n));
+            if let Some(n) = name {
+                if self.names.get(&id).is_none() {
+                    self.names.insert(id, Name::new(n));
+                }
             }
             return Ok(id);
         }
@@ -1136,19 +1224,55 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         if p.is_identity() {
             return Ok(inner);
         }
+        let compose = |frame: &Placement| -> Result<Placement, CadError> {
+            let shift = p.linear().apply(frame.shift_m()).to_array();
+            let key = p.key();
+            for (axis, &v) in shift.iter().enumerate() {
+                if !crate::placement::fits_grid(v * 1e9) || snap_nm(v).checked_add(key[9 + axis]).is_none() {
+                    return Err(CadError::argument(NodeKind::Place, name, "shift", Value::Ratio(v), "a representable composed translation"));
+                }
+            }
+            let q = p.then_after(frame);
+            let inverse = q.linear().transpose().apply(q.shift_m());
+            for &v in inverse.to_array().iter() {
+                if !crate::placement::fits_grid(-v * 1e9) {
+                    return Err(CadError::argument(NodeKind::Place, name, "shift", Value::Ratio(-v), "a representable inverse translation"));
+                }
+            }
+            Ok(q)
+        };
         let r = *self.rec(inner);
         match r.node {
             Node::Empty => Ok(inner),
             Node::Primitive { shape, frame } => {
-                let frame = p.then_after(&frame);
+                let frame = compose(&frame)?;
                 let aabb = place_box(&frame, &shape_box(&shape));
                 self.intern(Node::Primitive { shape, frame }, r.level, aabb, name)
             }
             Node::Placed { inner: i, placement } => {
-                let q = p.then_after(&placement);
+                let q = compose(&placement)?;
                 self.wrap(i, q, name)
             }
-            _ => {
+            Node::Extrude { .. }
+            | Node::Revolve { .. }
+            | Node::Loft { .. }
+            | Node::GuidedLoft { .. }
+            | Node::Scale { .. }
+            | Node::Affine { .. }
+            | Node::MirrorFold { .. }
+            | Node::Repeat { .. }
+            | Node::Boolean { .. }
+            | Node::VariableBoolean { .. }
+            | Node::Grow { .. }
+            | Node::Erode { .. }
+            | Node::VariableOffset { .. }
+            | Node::Shell { .. }
+            | Node::Twist { .. }
+            | Node::Bend { .. }
+            | Node::Taper { .. }
+            | Node::Detail { .. }
+            | Node::Redistance { .. } => {
+                let p = compose(&Placement::IDENTITY)?;
                 let aabb = place_box(&p, &r.aabb);
                 self.intern(Node::Placed { inner, placement: p }, r.level, aabb, name)
             }
@@ -1216,6 +1340,9 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
     pub fn cone(&mut self, o: ConeOpts<'_>) -> Result<Solid<Exact>, CadError> {
         let k = NodeKind::Cone;
         let h = positive(k, o.name, "height", o.height)?;
+        if h < 2 {
+            return Err(CadError::argument(k, o.name, "height", Value::Length(o.height), "at least 2 nm for a nonzero half-height"));
+        }
         let (r0, r1) = (o.bottom.as_nm(), o.top.as_nm());
         if r0 < 0 || r1 < 0 || (r0 == 0 && r1 == 0) {
             let bad = if r0 < 0 || (r0 == 0 && r1 == 0) { o.bottom } else { o.top };
@@ -1281,6 +1408,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             name,
             most,
             |s| {
+                table_start(segs.len() / SEG_WIDTH, 1, "profile segment")?;
                 with alloc = alloc { segs.extend_from_slice(&s.to_row()) };
                 Ok(())
             },
@@ -1308,7 +1436,13 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             return Ok((id, self.profile_rec(id).level));
         }
         let len = self.buffers.segs.len() / SEG_WIDTH - start;
-        let id = ProfileId(self.buffers.profiles.len() as u32);
+        let id = ProfileId(match table_start(self.buffers.profiles.len(), 1, "profile") {
+            Ok(id) => id,
+            Err(e) => {
+                self.buffers.segs.truncate(start * SEG_WIDTH);
+                return Err(e);
+            }
+        });
         with alloc = self.buffers.alloc { self.buffers.profiles.push(ProfileRec { digest, level: red.level, bounds: red.bounds, closed, segs: (start as u32, len as u32) }) };
         self.profile_by_digest.insert(digest, id);
         Ok((id, red.level))
@@ -1332,7 +1466,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
     /// `profile` extruded along `z`, centred: exact for an exact profile.
     pub fn extrude<K: Ex>(&mut self, profile: Prof<K>, o: ExtrudeOpts<'_>) -> Result<Solid<K>, CadError> {
         let h = positive(NodeKind::Extrude, o.name, "height", o.height)?;
-        let p = *self.profile_rec(profile.id);
+        let p = *self.checked_profile(profile.id)?;
         let b = p.bounds;
         let half = m(h / 2);
         let aabb = Aabb3::new(Vec3::new(b[0], b[1], -half), Vec3::new(b[2], b[3], half));
@@ -1340,7 +1474,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
     }
 
     fn revolve_node(&mut self, profile: ProfileId, offset: i64, kind: NodeKind, name: Option<&str>) -> Result<NodeId, CadError> {
-        let p = *self.profile_rec(profile);
+        let p = *self.checked_profile(profile)?;
         let b = p.bounds;
         if b[0] + m(offset) < 0.0 {
             return Err(CadError::argument(kind, name, "profile", Value::Length(Length::nm(snap_nm(b[0]))), "a profile on the positive side of the axis (its least x plus the radius at or above zero)"));
@@ -1395,10 +1529,10 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let r = positive(NodeKind::SweepArc, o.name, "radius", o.radius)?;
         let full = self.revolve_node(profile.id, r, NodeKind::SweepArc, None)?;
         if o.angle.as_microarcsec() == Angle::<Plain>::PER_TURN {
-            if let Some(n) = o.name
-                && self.names.get(&full).is_none()
-            {
-                self.names.insert(full, Name::new(n));
+            if let Some(n) = o.name {
+                if self.names.get(&full).is_none() {
+                    self.names.insert(full, Name::new(n));
+                }
             }
             return Ok(Solid::new(full));
         }
@@ -1418,7 +1552,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         if pts.len() as u64 > u64::from(self.limits.most_copies) {
             return Err(bad("points", Value::Count(pts.len() as u64), "at most Limits::most_copies"));
         }
-        let p = *self.profile_rec(profile.id);
+        let p = *self.checked_profile(profile.id)?;
         let reach = p.bounds.iter().fold(0.0f64, |a, v| a.max(v.abs()));
         let at = |i: usize| Vec3::new(pts[i][0].as_m(), pts[i][1].as_m(), pts[i][2].as_m());
         let mut layer = with alloc = self.buffers.alloc { crate::work_vec::<NodeId>(pts.len() - 1) };
@@ -1433,7 +1567,8 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             let mut cuts: [Option<(Vec3, Vec3)>; 2] = [None, None];
             let (mut ext0, mut ext1) = (0.0, 0.0);
             if i > 0 {
-                let prev = (a - at(i - 1)).normalized().unwrap_or(dir);
+                let prev = (a - at(i - 1)).normalized()
+                    .ok_or_else(|| bad("points", Value::Count(i as u64), "consecutive points apart"))?;
                 if prev.dot(dir) < -1e-12 {
                     return Err(bad("joint", Value::Count(i as u64), "a turn of at most a quarter turn"));
                 }
@@ -1444,7 +1579,8 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                 ext0 = reach;
             }
             if i + 2 < pts.len() {
-                let next = (at(i + 2) - b).normalized().unwrap_or(dir);
+                let next = (at(i + 2) - b).normalized()
+                    .ok_or_else(|| bad("points", Value::Count(i as u64), "consecutive points apart"))?;
                 if next.dot(dir) < -1e-12 {
                     return Err(bad("joint", Value::Count(i as u64 + 1), "a turn of at most a quarter turn"));
                 }
@@ -1460,11 +1596,13 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                 return Err(bad("points", Value::Count(i as u64), "a segment including mitres fitting in a Length"));
             };
             let piece = self.extrude(profile, ExtrudeOpts { height: Length::nm(height), name: None })?;
-            let frame = Placement::along(dir, centre).unwrap_or(Placement::IDENTITY);
+            let frame = Placement::along(dir, centre)
+                .ok_or_else(|| bad("points", Value::Count(i as u64), "a representable segment frame"))?;
             let mut seg = self.wrap(piece.id, frame, None)?;
             for (pt, n) in cuts.into_iter().flatten() {
                 let h = self.intern(Node::Primitive { shape: Shape::HalfSpace, frame: Placement::IDENTITY }, Level::Exact, shape_box(&Shape::HalfSpace), None)?;
-                let frame = Placement::along(n, pt).unwrap_or(Placement::IDENTITY);
+                let frame = Placement::along(n, pt)
+                    .ok_or_else(|| bad("points", Value::Count(i as u64), "a representable segment frame"))?;
                 let h = self.wrap(h, frame, None)?;
                 seg = self.boolean(Boolean::Intersect, Edge::Sharp, seg, h, None)?;
             }
@@ -1488,11 +1626,11 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let mut k: f64 = 0.0;
         let mut b = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
         for (i, s) in st.iter().enumerate() {
-            let pb = self.profile_rec(s.profile.id).bounds;
+            let pb = self.checked_profile(s.profile.id)?.bounds;
             b = [b[0].min(pb[0]), b[1].min(pb[1]), b[2].max(pb[2]), b[3].max(pb[3])];
             if i > 0 {
                 let gap = delta_m(s.z.as_nm(), st[i - 1].z.as_nm());
-                if gap <= 0.0 {
+                if gap <= 0.0 || s.z.as_m() <= st[i - 1].z.as_m() {
                     return Err(bad("station height", Value::Length(s.z), "heights strictly increasing"));
                 }
                 let qb = self.profile_rec(st[i - 1].profile.id).bounds;
@@ -1502,20 +1640,23 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                 k = k.max(diam / gap);
             }
         }
-        let start = self.buffers.stations.len() as u32;
+        let l = blaze_math::sqrt(1.0 + k * k);
+        if !crate::placement::fits_grid(l * 1e6) {
+            return Err(bad("stations", Value::Ratio(l), "a representable Lipschitz bound"));
+        }
+        let start = table_start(self.buffers.stations.len(), st.len(), "loft station")?;
         for s in st {
             with alloc = self.buffers.alloc { self.buffers.stations.push((s.z.as_nm(), s.profile.id)) };
         }
-        let l = blaze_math::sqrt(1.0 + k * k);
         let aabb = Aabb3::new(Vec3::new(b[0], b[1], st[0].z.as_m()), Vec3::new(b[2], b[3], st[st.len() - 1].z.as_m()));
         let node = Node::Loft { start, len: st.len() as u32, lipschitz_ppm: ppm_up(l) };
         let before = self.buffers.nodes.len();
-        let id = self.intern(node, Level::Bound, aabb, o.name)?;
+        let id = self.intern(node, Level::Bound, aabb, o.name);
         if self.buffers.nodes.len() == before {
             // Already present: its stations are the earlier copy's; drop these.
             self.buffers.stations.truncate(start as usize);
         }
-        Ok(Solid::new(id))
+        Ok(Solid::new(id?))
     }
 
     // ---- maps -----------------------------------------------------------------------------
@@ -1542,20 +1683,51 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         }
         let (p, inner) = self.split(id)?;
         let r = *self.rec(inner);
+        let scaled_shift = p.shift_m() * (pp12 as f64 / 1e12);
+        if !scaled_shift.to_array().iter().all(|v| crate::placement::fits_grid(*v * 1e9)) {
+            return Err(CadError::argument(NodeKind::Scale, name, "shift", Value::Ratio(pp12 as f64 / 1e12), "a representable scaled shift"));
+        }
+        let mut base = r.aabb;
+        let mut factor = pp12;
         let node = match r.node {
             Node::Empty => return Ok(inner),
             Node::Scale { inner: i, factor_pp12 } => {
                 let f = (i128::from(factor_pp12) * i128::from(pp12) + 500_000_000_000) / 1_000_000_000_000;
-                let f = i64::try_from(f).unwrap_or(i64::MAX);
+                if f <= 0 || f > i128::from(i64::MAX) {
+                    return Err(CadError::argument(NodeKind::Scale, name, "combined factor", Value::Ratio(f as f64 / 1e12), "a positive scale representable in trillionths"));
+                }
+                let f = f as i64;
+                base = self.rec(i).aabb;
+                factor = f;
                 if f == 1_000_000_000_000 {
                     return self.wrap(i, p.with_shift_scaled(pp12 as f64 / 1e12), name);
                 }
                 Node::Scale { inner: i, factor_pp12: f }
             }
-            _ => Node::Scale { inner, factor_pp12: pp12 },
+            Node::Primitive { .. }
+            | Node::Extrude { .. }
+            | Node::Revolve { .. }
+            | Node::Loft { .. }
+            | Node::GuidedLoft { .. }
+            | Node::Placed { .. }
+            | Node::Affine { .. }
+            | Node::MirrorFold { .. }
+            | Node::Repeat { .. }
+            | Node::Boolean { .. }
+            | Node::VariableBoolean { .. }
+            | Node::Grow { .. }
+            | Node::Erode { .. }
+            | Node::VariableOffset { .. }
+            | Node::Shell { .. }
+            | Node::Twist { .. }
+            | Node::Bend { .. }
+            | Node::Taper { .. }
+            | Node::Detail { .. }
+            | Node::Redistance { .. } => Node::Scale { inner, factor_pp12: pp12 },
         };
         let f = pp12 as f64 / 1e12;
-        let aabb = if finite(&r.aabb) { Aabb3::new(r.aabb.lo * f, r.aabb.hi * f) } else { Aabb3::ALL };
+        let combined = factor as f64 / 1e12;
+        let aabb = if finite(&base) { Aabb3::new(base.lo * combined, base.hi * combined) } else { Aabb3::ALL };
         let id = self.intern(node, r.level, aabb, name)?;
         self.wrap(id, p.with_shift_scaled(f), None)
     }
@@ -1568,7 +1740,11 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let mut rows = [[0.0; 3]; 3];
         for i in 0..3 {
             for j in 0..3 {
-                let g = grid(o.linear.rows[i][j]);
+                let v = o.linear.rows[i][j];
+                if !crate::placement::fits_grid(v / crate::placement::LINEAR_GRID) {
+                    return Err(CadError::argument(NodeKind::Affine, o.name, "linear", Value::Ratio(v), "a finite entry on the linear grid"));
+                }
+                let g = grid(v);
                 key[i * 3 + j] = g;
                 rows[i][j] = g as f64 * crate::placement::LINEAR_GRID;
             }
@@ -1582,7 +1758,11 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         };
         let r = *self.rec(s.id);
         let aabb = if finite(&r.aabb) { a.apply_box(&r.aabb) } else { Aabb3::ALL };
-        let node = Node::Affine { inner: s.id, key, lipschitz_ppm: ppm_up(a.lipschitz_of_inverse().max(1.0)) };
+        let l = a.lipschitz_of_inverse();
+        if !crate::placement::fits_grid(l * 1e6) {
+            return Err(CadError::argument(NodeKind::Affine, o.name, "linear", Value::Ratio(l), "a representable inverse Lipschitz bound"));
+        }
+        let node = Node::Affine { inner: s.id, key, lipschitz_ppm: ppm_up(l.max(1.0)) };
         Ok(Solid::new(self.intern(node, Level::Bound, aabb, o.name)?))
     }
 
@@ -1683,10 +1863,10 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             blaze_own::swap_linear(layer, &mut next);
         }
         let id = layer[0];
-        if let Some(n) = name
-            && self.names.get(&id).is_none()
-        {
-            self.names.insert(id, Name::new(n));
+        if let Some(n) = name {
+            if self.names.get(&id).is_none() {
+                self.names.insert(id, Name::new(n));
+            }
         }
         Ok(id)
     }
@@ -1712,7 +1892,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             Boolean::Union if eb => return Ok(a),
             Boolean::Intersect if ea || eb => return Ok(if ea { a } else { b }),
             Boolean::Difference if ea || eb => return Ok(a),
-            _ => {}
+            Boolean::Union | Boolean::Intersect | Boolean::Difference => {}
         }
         if a == b && op != Boolean::Difference && edge == Edge::Sharp {
             return Ok(a);
@@ -1734,7 +1914,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             (Boolean::Union, Edge::Sharp) => ra.level.union(rb.level),
             (Boolean::Intersect, Edge::Sharp) => ra.level.intersect(rb.level),
             (Boolean::Difference, Edge::Sharp) => ra.level.intersect(rb.level.complement()),
-            _ => Level::Bound,
+            (Boolean::Union | Boolean::Intersect | Boolean::Difference, Edge::Round { .. } | Edge::Chamfer { .. }) => Level::Bound,
         };
         let grow = match edge {
             Edge::Sharp => 0.0,
@@ -1791,15 +1971,26 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             return Err(CadError::argument(kind, name, "by", Value::Length(by), "zero or more (grow and erode are separate)"));
         }
         if r == 0 {
+            self.check(id)?;
             return Ok(id);
         }
         self.hoisted(id, name, |g, inner| {
             let ri = *g.rec(inner);
-            match (ri.node, erode) {
-                (Node::Grow { inner: i, r: r0 }, false) => (Node::Grow { inner: i, r: r0 + r }, Level::Outside, ri.aabb.grow(m(r))),
-                (Node::Erode { inner: i, r: r0 }, true) => (Node::Erode { inner: i, r: r0 + r }, Level::Inside, ri.aabb),
-                (_, false) => (Node::Grow { inner, r }, Level::Outside, ri.aabb.grow(m(r))),
-                (_, true) => (Node::Erode { inner, r }, Level::Inside, ri.aabb),
+            // Fold only representable sums. Larger offsets remain separate nodes.
+            if erode {
+                if let Node::Erode { inner: i, r: r0 } = ri.node {
+                    if let Some(sum) = r0.checked_add(r) {
+                        return (Node::Erode { inner: i, r: sum }, Level::Inside, ri.aabb);
+                    }
+                }
+                (Node::Erode { inner, r }, Level::Inside, ri.aabb)
+            } else {
+                if let Node::Grow { inner: i, r: r0 } = ri.node {
+                    if let Some(sum) = r0.checked_add(r) {
+                        return (Node::Grow { inner: i, r: sum }, Level::Outside, ri.aabb.grow(m(r)));
+                    }
+                }
+                (Node::Grow { inner, r }, Level::Outside, ri.aabb.grow(m(r)))
             }
         })
     }
@@ -1842,21 +2033,29 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         if !matches!(self.rec(inner).node, Node::Redistance { .. }) {
             return Err(bad("node", Value::Count(u64::from(inner.0)), "a redistance node"));
         }
-        let n = o.dims.iter().map(|d| u64::from(*d)).product::<u64>();
+        let n = o.dims.iter().try_fold(1u64, |n, d| n.checked_mul(u64::from(*d)))
+            .ok_or(CadError::Full { what: "grid value", most: u64::from(self.limits.most_grid_values) })?;
         if o.dims.iter().any(|d| *d < 2) || n != o.values.len() as u64 || n > u64::from(self.limits.most_grid_values) {
             return Err(bad("dims", Value::Count(n), "at least 2 a side, as many values as points, within Limits::most_grid_values"));
         }
         let step = positive(NodeKind::Redistance, o.name, "step", o.step)?;
+        if o.band.as_nm() < 0 {
+            return Err(bad("band", Value::Length(o.band), "zero or more"));
+        }
+        let origin = [o.origin[0].as_m(), o.origin[1].as_m(), o.origin[2].as_m()];
+        if !o.dims.iter().enumerate().all(|(a, d)| grid_axis_valid(origin[a], m(step), f64::from(*d))) {
+            return Err(bad("step", Value::Length(o.step), "distinct representable grid coordinates"));
+        }
         if o.values.iter().any(|v| !v.is_finite()) {
             return Err(bad("values", Value::Count(n), "finite values"));
         }
-        let start = self.buffers.grid_values.len() as u32;
+        let start = table_start(self.buffers.grid_values.len(), o.values.len(), "grid value")?;
         with alloc = self.buffers.alloc { self.buffers.grid_values.extend_from_slice(o.values) };
         let g = GridRec {
-            origin: [o.origin[0].as_m(), o.origin[1].as_m(), o.origin[2].as_m()],
+            origin,
             step: m(step),
             dims: o.dims,
-            band: o.band.as_m().max(0.0),
+            band: o.band.as_m(),
             start,
         };
         self.grids.insert(inner, g);
@@ -1874,11 +2073,32 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let Some((c, l)) = deform(&node, &r.aabb) else {
             return Err(CadError::argument(kind, name, "operand's extent", Value::Level(r.level), accepted));
         };
+        if !crate::placement::fits_grid(l * 1e6) {
+            return Err(CadError::argument(kind, name, "operand's extent", Value::Ratio(l), "a representable Lipschitz bound"));
+        }
         let node = match node {
             Node::Twist { inner, rate, .. } => Node::Twist { inner, rate, lipschitz_ppm: ppm_up(l) },
             Node::Bend { inner, radius, .. } => Node::Bend { inner, radius, lipschitz_ppm: ppm_up(l) },
             Node::Taper { inner, top_ppm, z0, z1, .. } => Node::Taper { inner, top_ppm, z0, z1, lipschitz_ppm: ppm_up(l) },
-            n => n,
+            Node::Empty
+            | Node::Primitive { .. }
+            | Node::Extrude { .. }
+            | Node::Revolve { .. }
+            | Node::Loft { .. }
+            | Node::GuidedLoft { .. }
+            | Node::Placed { .. }
+            | Node::Scale { .. }
+            | Node::Affine { .. }
+            | Node::MirrorFold { .. }
+            | Node::Repeat { .. }
+            | Node::Boolean { .. }
+            | Node::VariableBoolean { .. }
+            | Node::Grow { .. }
+            | Node::Erode { .. }
+            | Node::VariableOffset { .. }
+            | Node::Shell { .. }
+            | Node::Detail { .. }
+            | Node::Redistance { .. } => return Err(CadError::argument(kind, name, "node", Value::Level(r.level), accepted)),
         };
         self.intern(node, Level::Bound, c, name)
     }
@@ -1887,6 +2107,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
     pub fn twist<K: Ex>(&mut self, s: Solid<K>, o: TwistOpts<'_>) -> Result<Solid<Bound>, CadError> {
         let node = Node::Twist { inner: s.id, rate: o.per_metre.as_microarcsec(), lipschitz_ppm: 0 };
         if o.per_metre.as_microarcsec() == 0 {
+            self.check(s.id)?;
             return Ok(Solid::new(s.id));
         }
         Ok(Solid::new(self.deformed(NodeKind::Twist, s.id, node, o.name, "a bounded operand")?))
@@ -1913,6 +2134,9 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         }
         let b = self.rec(s.id).aabb;
         let (z0, z1) = (core::f64::math::floor(b.lo.z * 1e9) as i64, core::f64::math::ceil(b.hi.z * 1e9) as i64);
+        if finite(&b) && (m(z0) >= m(z1) || !crate::placement::fits_grid(b.lo.z * 1e9) || !crate::placement::fits_grid(b.hi.z * 1e9)) {
+            return Err(CadError::argument(NodeKind::Taper, o.name, "height", Value::Ratio(b.hi.z - b.lo.z), "distinct representable taper endpoints"));
+        }
         let node = Node::Taper { inner: s.id, top_ppm, z0, z1, lipschitz_ppm: 0 };
         Ok(Solid::new(self.deformed(NodeKind::Taper, s.id, node, o.name, "a bounded operand")?))
     }
@@ -1961,7 +2185,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             if !(s.scale[1] > 0.0 && s.scale[1].is_finite()) {
                 return Err(bad("station scale y", Value::Ratio(s.scale[1]), "a finite scale above zero"));
             }
-            if i > 0 && s.z.as_nm() <= st[i - 1].z.as_nm() {
+            if i > 0 && s.z.as_m() <= st[i - 1].z.as_m() {
                 return Err(bad("station height", Value::Length(s.z), "heights strictly increasing"));
             }
         }
@@ -1972,6 +2196,8 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             return Err(bad("cap_round", Value::Length(o.cap_round), "from zero to half the loft height"));
         }
 
+        let stations_start = table_start(self.buffers.stations.len(), st.len(), "loft station")?;
+        let idx = table_start(self.buffers.guided_lofts.len(), 1, "guided loft")?;
         let p0_bounds = self.profile_rec(st[0].profile.id).bounds;
         let ref_hx = 0.5 * (p0_bounds[2] - p0_bounds[0]);
         let ref_hy = 0.5 * (p0_bounds[3] - p0_bounds[1]);
@@ -1999,16 +2225,16 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             let mut ts = with alloc = alloc { crate::work_vec::<Option<f64>>(pts.len()) };
             for (i, pt) in pts.iter().enumerate() {
                 let zn = pt.z.as_nm();
-                if i > 0 && zn <= zs[i - 1] {
+                if i > 0 && m(zn) <= m(zs[i - 1]) {
                     return Err(bad(arg, Value::Length(pt.z), "rail heights strictly increasing"));
                 }
                 if require_positive && pt.value.as_nm() <= 0 {
                     return Err(bad(arg, Value::Length(pt.value), "rail values above zero"));
                 }
-                if let Some(tg) = pt.tangent
-                    && !tg.is_finite()
-                {
-                    return Err(bad(arg, Value::Ratio(tg), "finite rail tangents"));
+                if let Some(tg) = pt.tangent {
+                    if !tg.is_finite() {
+                        return Err(bad(arg, Value::Ratio(tg), "finite rail tangents"));
+                    }
                 }
                 with alloc = alloc { zs.push(zn) };
                 with alloc = alloc { ys.push(pt.value.as_m() * inv_scale) };
@@ -2164,11 +2390,9 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             (core::f64::math::floor(sy_min * 1e12) as i64).max(1),
         ];
 
-        let stations_start = self.buffers.stations.len() as u32;
         for s in st {
             with alloc = self.buffers.alloc { self.buffers.stations.push((s.z.as_nm(), s.profile.id)) };
         }
-        let idx = self.buffers.guided_lofts.len() as u32;
         let record = GuidedLoftRec {
             stations_start,
             stations_len: st.len() as u32,
@@ -2181,13 +2405,13 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         };
         with alloc = self.buffers.alloc { self.buffers.guided_lofts.push(record) };
         let before = self.buffers.nodes.len();
-        let id = self.intern(Node::GuidedLoft { idx }, Level::Bound, aabb, o.name)?;
+        let id = self.intern(Node::GuidedLoft { idx }, Level::Bound, aabb, o.name);
         if self.buffers.nodes.len() == before {
             self.buffers.stations.truncate(stations_start as usize);
             self.buffers.spline_spans.truncate(spans_start);
             self.buffers.guided_lofts.truncate(idx as usize);
         }
-        Ok(Solid::new(id))
+        Ok(Solid::new(id?))
     }
 
     // ---- selective, variable-radius blends & offsets --------------------------------------
@@ -2200,6 +2424,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         select: EdgeSelect,
     ) -> Result<(u32, i64, usize), CadError> {
         let bad = |arg, value, accepted| CadError::argument(kind, name, arg, value, accepted);
+        let idx = table_start(self.buffers.var_fields.len(), 1, "variable field")?;
         let stops_start = self.buffers.radius_stops.len();
         let (canon_prof, r_max_nm, l_prof) = match profile {
             RadiusProfile::Constant(r) => {
@@ -2245,6 +2470,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                 if stops.len() < 2 || stops.len() as u64 > u64::from(self.limits.most_stations) {
                     return Err(bad("stops", Value::Count(stops.len() as u64), "2 to Limits::most_stations"));
                 }
+                table_start(stops_start, stops.len(), "radius stop")?;
                 let mut r_max_nm = 0i64;
                 let mut l_p = 0.0f64;
                 let origin_nm = [origin[0].as_nm(), origin[1].as_nm(), origin[2].as_nm()];
@@ -2258,7 +2484,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
                     if i > 0 {
                         let prev = stops[i - 1];
                         let gap = delta_m(at_nm, prev.at.as_nm());
-                        if gap <= 0.0 {
+                        if gap <= 0.0 || m(at_nm) <= m(prev.at.as_nm()) {
                             self.buffers.radius_stops.truncate(stops_start);
                             return Err(bad("stop position", Value::Length(s.at), "strictly increasing stop positions"));
                         }
@@ -2341,7 +2567,6 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             self.buffers.radius_stops.truncate(stops_start);
             return Err(bad("profile", Value::Ratio(l_r), "a finite radius gradient"));
         }
-        let idx = self.buffers.var_fields.len() as u32;
         let record = VarFieldRec {
             profile: canon_prof,
             select: canon_sel,
@@ -2371,7 +2596,7 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             Boolean::Union if eb => Some(a_id),
             Boolean::Intersect if ea || eb => Some(if ea { a_id } else { b_id }),
             Boolean::Difference if ea || eb => Some(a_id),
-            _ => None,
+            Boolean::Union | Boolean::Intersect | Boolean::Difference => None,
         };
         if let Some(id) = trivial {
             self.buffers.var_fields.truncate(field as usize);
@@ -2389,12 +2614,12 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             Boolean::Difference => ra.aabb,
         };
         let before = self.buffers.nodes.len();
-        let id = self.intern(Node::VariableBoolean { op, chamfer, a: a_id, b: b_id, field }, Level::Bound, aabb, o.name)?;
+        let id = self.intern(Node::VariableBoolean { op, chamfer, a: a_id, b: b_id, field }, Level::Bound, aabb, o.name);
         if self.buffers.nodes.len() == before {
             self.buffers.var_fields.truncate(field as usize);
             self.buffers.radius_stops.truncate(stops_start);
         }
-        Ok(Solid::new(id))
+        Ok(Solid::new(id?))
     }
 
     fn variable_offset<K: Ex>(&mut self, s: Solid<K>, erode: bool, o: VariableOffsetOpts<'_>) -> Result<Solid<Bound>, CadError> {
@@ -2409,12 +2634,12 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         let r = *self.rec(s.id);
         let aabb = if erode { r.aabb } else { r.aabb.grow(m(r_max_nm)) };
         let before = self.buffers.nodes.len();
-        let id = self.intern(Node::VariableOffset { inner: s.id, erode, field }, Level::Bound, aabb, o.name)?;
+        let id = self.intern(Node::VariableOffset { inner: s.id, erode, field }, Level::Bound, aabb, o.name);
         if self.buffers.nodes.len() == before {
             self.buffers.var_fields.truncate(field as usize);
             self.buffers.radius_stops.truncate(stops_start);
         }
-        Ok(Solid::new(id))
+        Ok(Solid::new(id?))
     }
 
     /// Selective, spatially varying inward offset: `(inner(p) + r(p)) / (1 + L_r)` where
@@ -2515,18 +2740,18 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
         if join_nm < 0 {
             return Err(bad("smooth_join", Value::Length(o.smooth_join), "zero or more"));
         }
-        if let SweepCrossSection::Rectangular { round } = o.section
-            && round.as_nm() < 0
-        {
-            return Err(bad("round", Value::Length(round), "zero or more"));
+        if let SweepCrossSection::Rectangular { round } = o.section {
+            if round.as_nm() < 0 {
+                return Err(bad("round", Value::Length(round), "zero or more"));
+            }
         }
         for (i, fr) in frames.iter().enumerate() {
             let w_nm = positive(kind, o.name, "width", fr.width)?;
             let d_nm = positive(kind, o.name, "depth", fr.depth)?;
-            if let SweepCrossSection::Rectangular { round } = o.section
-                && round.as_nm() > w_nm.min(d_nm) / 2
-            {
-                return Err(bad("round", Value::Length(round), "at most half of min(width, depth) at every frame"));
+            if let SweepCrossSection::Rectangular { round } = o.section {
+                if round.as_nm() > w_nm.min(d_nm) / 2 {
+                    return Err(bad("round", Value::Length(round), "at most half of min(width, depth) at every frame"));
+                }
             }
             if !fr.tangent.iter().all(|v| v.is_finite()) {
                 return Err(bad("tangent", Value::Count(i as u64), "a finite non-zero tangent"));
@@ -2568,19 +2793,16 @@ impl<'a, P: Planted<CadPlant>> Graph<'a, P> {
             if l_nm <= 0 {
                 return Err(bad("frames", Value::Count(i as u64), "consecutive frame points at least 1 nm apart"));
             }
-            let n0 = Vec3::from_array(f0.normal).normalized().unwrap_or(Vec3::new(0.0, 1.0, 0.0));
-            let n1 = Vec3::from_array(f1.normal).normalized().unwrap_or(n0);
-            let n_avg = (n0 + n1).normalized().unwrap_or(n0);
-            let y_raw = n_avg - z_axis * n_avg.dot(z_axis);
+            let frame_error = || bad("normal", Value::Count(i as u64), "a normal defining a transverse segment axis");
+            let n0 = Vec3::from_array(f0.normal).normalized().ok_or_else(frame_error)?;
+            let n1 = Vec3::from_array(f1.normal).normalized().ok_or_else(frame_error)?;
+            let sum = n0 + n1;
+            let y_raw = sum - z_axis * sum.dot(z_axis);
             let y_axis = y_raw
                 .normalized()
                 .or_else(|| (n0 - z_axis * n0.dot(z_axis)).normalized())
-                .or_else(|| {
-                    let up = if z_axis.z.abs() > 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 0.0, 1.0) };
-                    (up - z_axis * up.dot(z_axis)).normalized()
-                })
-                .unwrap_or(Vec3::new(0.0, 1.0, 0.0));
-            let x_axis = y_axis.cross(z_axis).normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
+                .ok_or_else(frame_error)?;
+            let x_axis = y_axis.cross(z_axis).normalized().ok_or_else(frame_error)?;
 
             let (w0, d0) = (f0.width.as_nm(), f0.depth.as_nm());
             let (w1, d1) = (f1.width.as_nm(), f1.depth.as_nm());
@@ -2653,7 +2875,7 @@ fn solve_cubic_spline(
     arg: &'static str,
 ) -> Result<(u32, u32), CadError> using alloc: Alloc<'_> {
     let n = zs_nm.len();
-    let start = out.len() as u32;
+    let start = table_start(out.len(), n - 1, "spline span")?;
     let def_q = quant_pp12(default_val, kind, name, arg)?;
     let y0_q = quant_pp12(ys[0], kind, name, arg)?;
     let mut all_const = true;
@@ -2663,11 +2885,11 @@ fn solve_cubic_spline(
             all_const = false;
             break;
         }
-        if let Some(tg) = t
-            && quant_pp12(tg, kind, name, arg)? != 0
-        {
-            all_const = false;
-            break;
+        if let Some(tg) = t {
+            if quant_pp12(tg, kind, name, arg)? != 0 {
+                all_const = false;
+                break;
+            }
         }
     }
     if all_const {
@@ -2783,11 +3005,14 @@ fn spline_range_on(spans: &[SplineSpan], default_val: f64, lo_z: f64, hi_z: f64)
         let c = span_coeffs(&spans[spans.len() - 1]);
         touch(eval_cubic(&c, 1.0));
     }
-    for sp in spans {
+    // Sorted disjoint spans. Across all adjacent station intervals each
+    // span is visited only for its intersections, including shared ends.
+    let first = spans.partition_point(|sp| m(sp.z1_nm) < lo_z);
+    for sp in &spans[first..] {
         let za = m(sp.z0_nm);
         let zb = m(sp.z1_nm);
-        if zb < lo_z || za > hi_z {
-            continue;
+        if za > hi_z {
+            break;
         }
         let h = zb - za;
         let u0 = ((lo_z.max(za) - za) / h).clamp(0.0, 1.0);

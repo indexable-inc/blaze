@@ -12,7 +12,7 @@
 
 #![blaze::sans_io]
 
-use blaze_math::{Vec2, Vec3, cos, round, sin, sqrt};
+use blaze_math::{Vec2, Vec3, cos, round, sin};
 use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_text::Writes;
 use blaze_units::Length;
@@ -100,7 +100,7 @@ impl Curve2D {
     pub fn arc_length(&self) -> f64 {
         match *self {
             Self::Line { p0, p1 } => (p1 - p0).length(),
-            _ => {
+            Self::Quad { .. } | Self::Cubic { .. } => {
                 const STEPS: usize = 32;
                 let mut total = 0.0;
                 let mut prev = self.start();
@@ -362,7 +362,7 @@ impl<'a> PanelSpec<'a> {
         let edges = self.side_edges(side);
         let mut total = 0u32;
         for e in edges.iter() {
-            total += e.segments;
+            total = total.saturating_add(e.segments);
         }
         total
     }
@@ -384,10 +384,27 @@ impl<'a> PanelSpec<'a> {
                 if e.name == name {
                     return Some((side, offset, e));
                 }
-                offset += e.segments;
+                offset = offset.checked_add(e.segments)?;
             }
         }
         None
+    }
+
+    /// Walk subedges once, recording a shared endpoint only on the preceding edge.
+    pub(crate) fn sample_side<'s>(&self, side: Side, alloc: Alloc<'s>) -> Result<Vec<Vec2, Alloc<'s>>, AllocFailure> {
+        let mut points = Vec::new_in(alloc);
+        let count = self.side_segments(side) as usize;
+        points.try_reserve_exact(count.checked_add(1).ok_or(AllocFailure::CapacityOverflow {
+            what: "panel side", len: count, additional: 1,
+        })?)?;
+        for edge in self.side_edges(side) {
+            let first = if points.is_empty() { 0 } else { 1 };
+            for k in first..=edge.segments {
+                let fraction = k as f64 / edge.segments.max(1) as f64;
+                crate::push(&mut points, edge.curve.eval_arc_fraction(fraction))?;
+            }
+        }
+        Ok(points)
     }
 
     /// Evaluate a point on one of the 4 sides at discrete vertex index `k in 0..=side_segments(side)`.
@@ -395,7 +412,7 @@ impl<'a> PanelSpec<'a> {
         let edges = self.side_edges(side);
         let mut offset = 0u32;
         for (idx, e) in edges.iter().enumerate() {
-            let end = offset + e.segments;
+            let end = offset.saturating_add(e.segments);
             if k <= end || idx + 1 == edges.len() {
                 let local = k.saturating_sub(offset);
                 let frac = if e.segments == 0 { 0.0 } else { (local as f64) / (e.segments as f64) };
@@ -511,27 +528,81 @@ impl<'a> PatternSet<'a> {
 /// Finding reported when [`seam_ease_check`] detects an invalid or mismatched seam.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum SeamEaseFinding {
+    Alloc(AllocFailure),
+    DuplicatePanel { panel: &'static str },
+    InvalidEdge { panel: &'static str, edge: &'static str },
+    InvalidGeometry { seam: &'static str },
     MissingPanel { seam: &'static str, panel: &'static str },
     MissingEdge { seam: &'static str, panel: &'static str, edge: &'static str },
     SegmentCountMismatch { seam: &'static str, segs_a: u32, segs_b: u32 },
     ExcessiveEase { seam: &'static str, len_a: Length, len_b: Length, ease_ratio: f64, limit: f64 },
 }
 
+/// Resolve names once for bulk operations. Panel indices refer to the unfiltered pattern set.
+pub(crate) struct PatternIndex<'a> {
+    panels: Vec<(&'static str, usize), Alloc<'a>>,
+    edges: Vec<((usize, &'static str), Side, u32, &'a SubEdge), Alloc<'a>>,
+}
+
+impl<'a> PatternIndex<'a> {
+    pub(crate) fn new(patterns: &'a PatternSet<'_>, alloc: Alloc<'a>) -> Result<Self, SeamEaseFinding> {
+        let mut index = Self { panels: Vec::new_in(alloc), edges: Vec::new_in(alloc) };
+        for (i, panel) in patterns.panels.iter().enumerate() {
+            crate::push(&mut index.panels, (panel.name, i)).map_err(SeamEaseFinding::Alloc)?;
+            for side in [Side::Bottom, Side::Right, Side::Top, Side::Left] {
+                let mut offset = 0u32;
+                for edge in panel.side_edges(side) {
+                    if edge.segments == 0 {
+                        return Err(SeamEaseFinding::InvalidEdge { panel: panel.name, edge: edge.name });
+                    }
+                    crate::push(&mut index.edges, ((i, edge.name), side, offset, edge)).map_err(SeamEaseFinding::Alloc)?;
+                    offset = offset.checked_add(edge.segments)
+                        .ok_or(SeamEaseFinding::InvalidEdge { panel: panel.name, edge: edge.name })?;
+                }
+            }
+        }
+        index.panels.sort_unstable_by_key(|p| p.0);
+        index.edges.sort_unstable_by_key(|e| e.0);
+        for pair in index.panels.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                return Err(SeamEaseFinding::DuplicatePanel { panel: pair[0].0 });
+            }
+        }
+        for pair in index.edges.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                let (i, edge) = pair[0].0;
+                return Err(SeamEaseFinding::InvalidEdge { panel: patterns.panels[i].name, edge });
+            }
+        }
+        Ok(index)
+    }
+
+    pub(crate) fn panel(&self, name: &str) -> Option<usize> {
+        match self.panels.binary_search_by(|p| p.0.cmp(name)) {
+            Ok(i) => Some(self.panels[i].1),
+            Err(_) => None,
+        }
+    }
+
+    pub(crate) fn edge(&self, panel: usize, name: &str) -> Option<(Side, u32, &'a SubEdge)> {
+        let Ok(i) = self.edges.binary_search_by(|e| e.0.cmp(&(panel, name))) else { return None };
+        let (_, side, offset, edge) = self.edges[i];
+        Some((side, offset, edge))
+    }
+}
+
 /// Blaze-style deterministic check verifying every seam's panel/edge existence, exact 1-to-1
 /// vertex count match, and tailoring ease ratio (`|len_a - len_b| / min(len_a, len_b)`).
 pub fn seam_ease_check(patterns: &PatternSet<'_>) -> Result<(), SeamEaseFinding> {
+    let index = PatternIndex::new(patterns, *patterns.panels.allocator())?;
     for seam in patterns.seams.iter() {
-        let (_, pa) = patterns
-            .find_panel(seam.panel_a)
+        let pa = index.panel(seam.panel_a)
             .ok_or(SeamEaseFinding::MissingPanel { seam: seam.name, panel: seam.panel_a })?;
-        let (_, pb) = patterns
-            .find_panel(seam.panel_b)
+        let pb = index.panel(seam.panel_b)
             .ok_or(SeamEaseFinding::MissingPanel { seam: seam.name, panel: seam.panel_b })?;
-        let (_, _, ea) = pa
-            .find_edge(seam.edge_a)
+        let (_, _, ea) = index.edge(pa, seam.edge_a)
             .ok_or(SeamEaseFinding::MissingEdge { seam: seam.name, panel: seam.panel_a, edge: seam.edge_a })?;
-        let (_, _, eb) = pb
-            .find_edge(seam.edge_b)
+        let (_, _, eb) = index.edge(pb, seam.edge_b)
             .ok_or(SeamEaseFinding::MissingEdge { seam: seam.name, panel: seam.panel_b, edge: seam.edge_b })?;
         if ea.segments != eb.segments {
             return Err(SeamEaseFinding::SegmentCountMismatch {
@@ -542,8 +613,18 @@ pub fn seam_ease_check(patterns: &PatternSet<'_>) -> Result<(), SeamEaseFinding>
         }
         let la = ea.curve.arc_length();
         let lb = eb.curve.arc_length();
-        let denom = la.min(lb).max(1e-6);
+        // Length::m requires the scaled value to be strictly inside its nanometre grid.
+        const GRID_END: f64 = 9.223_372_036_854_775e18;
+        if !la.is_finite() || !lb.is_finite() || la <= 0.0 || lb <= 0.0
+            || la.max(lb) * 1e9 >= GRID_END || !seam.max_ease.is_finite() || seam.max_ease < 0.0
+        {
+            return Err(SeamEaseFinding::InvalidGeometry { seam: seam.name });
+        }
+        let denom = la.min(lb);
         let ease = (la - lb).abs() / denom;
+        if !ease.is_finite() {
+            return Err(SeamEaseFinding::InvalidGeometry { seam: seam.name });
+        }
         if ease > seam.max_ease {
             return Err(SeamEaseFinding::ExcessiveEase {
                 seam: seam.name,
@@ -573,7 +654,7 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
     let cols = 4usize;
     let cell_w = 550.0f64; // mm
     let cell_h = 950.0f64; // mm
-    let rows = (patterns.panels.len() + cols - 1) / cols.max(1);
+    let rows = patterns.panels.len().div_ceil(cols);
     let width = (cols as f64) * cell_w + 80.0;
     let height = (rows.max(1) as f64) * cell_h + 80.0;
 
@@ -598,15 +679,15 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
         let mut max_u = f64::NEG_INFINITY;
         let mut min_v = f64::INFINITY;
         let mut max_v = f64::NEG_INFINITY;
-        for side in [Side::Bottom, Side::Right, Side::Top, Side::Left] {
-            let n = panel.side_segments(side).max(1);
-            for k in 0..=n {
-                let p = panel.eval_side_vertex(side, k);
-                min_u = min_u.min(p.x);
-                max_u = max_u.max(p.x);
-                min_v = min_v.min(p.y);
-                max_v = max_v.max(p.y);
-            }
+        let bottom = panel.sample_side(Side::Bottom, alloc)?;
+        let right = panel.sample_side(Side::Right, alloc)?;
+        let top = panel.sample_side(Side::Top, alloc)?;
+        let left = panel.sample_side(Side::Left, alloc)?;
+        for p in bottom.iter().chain(right.iter()).chain(top.iter()).chain(left.iter()) {
+            min_u = min_u.min(p.x);
+            max_u = max_u.max(p.x);
+            min_v = min_v.min(p.y);
+            max_v = max_v.max(p.y);
         }
         let cu = 0.5 * (min_u + max_u);
         let cv = 0.5 * (min_v + max_v);
@@ -629,21 +710,10 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
             o.push_f64(y);
             o.push_str(" ");
         };
-        let nb = panel.side_segments(Side::Bottom);
-        for k in 0..=nb {
-            emit_pt(panel.eval_side_vertex(Side::Bottom, k), &mut first, &mut out);
-        }
-        let nr = panel.side_segments(Side::Right);
-        for k in 1..=nr {
-            emit_pt(panel.eval_side_vertex(Side::Right, k), &mut first, &mut out);
-        }
-        let nt = panel.side_segments(Side::Top);
-        for k in (0..nt).rev() {
-            emit_pt(panel.eval_side_vertex(Side::Top, k), &mut first, &mut out);
-        }
-        let nl = panel.side_segments(Side::Left);
-        for k in (0..nl).rev() {
-            emit_pt(panel.eval_side_vertex(Side::Left, k), &mut first, &mut out);
+        for &p in bottom.iter().chain(right.iter().skip(1))
+            .chain(top.iter().rev().skip(1)).chain(left.iter().rev().skip(1))
+        {
+            emit_pt(p, &mut first, &mut out);
         }
         out.push_str("Z\" fill=\"rgb(");
         let _ = out.int(r as u64);
@@ -671,7 +741,14 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
         out.push_str("\" y=\"");
         out.push_f64(oy + 4.0);
         out.push_str("\" font-family=\"monospace\" font-size=\"15\" text-anchor=\"middle\" fill=\"#111\">");
-        out.push_str(panel.name);
+        for ch in panel.name.chars() {
+            match ch {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                other => out.push_str(other.encode_utf8(&mut [0; 4])),
+            }
+        }
         out.push_str("</text>\n");
     }
 
@@ -679,6 +756,5 @@ pub fn export_pattern_svg<'a>(patterns: &PatternSet<'_>, alloc: Alloc<'a>) -> Re
     if let Some(err) = out.failed {
         return Err(err);
     }
-    let _ = sqrt(1.0); // keep import active if needed
     Ok(out.buf)
 }

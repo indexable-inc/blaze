@@ -15,6 +15,7 @@
 
 #![blaze::sans_io]
 
+use blaze_int::Int;
 use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_units::{Area, Length, Volume};
 
@@ -210,7 +211,8 @@ pub fn topology(view: &MeshView<'_>, scratch: Alloc<'_>) -> Result<Topology, All
     let genus = if open_edges == 0 && non_manifold_edges == 0 {
         let two_g = 2 * i64::from(comps.count) - euler;
         if two_g >= 0 && two_g % 2 == 0 {
-            u32::try_from(two_g / 2).ok()
+            // E <= 3F, C <= F, so g <= 2F and MeshView bounds F by u32::MAX / 3.
+            Some((two_g / 2).narrow_or_stop::<u32>())
         } else {
             None
         }

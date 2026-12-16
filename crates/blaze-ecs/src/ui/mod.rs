@@ -84,6 +84,8 @@ pub struct ExplorerApp<'a> {
     /// Client-side relational ECS mirroring entities, `ChildOf`/`IsA` pairs, and WebGPU scene state.
     pub world: World<'a>,
     entries: CapVec<NodeEntry>,
+    // Sorted (slot, snapshot row, generation). Keep generations separate from JS's lossy u64.
+    snapshot_index: CapVec<(u32, usize, Option<u32>)>,
     entry_names: CapString,
     snapshot: Option<Value<Alloc<'a>>>,
     selected_slot: Option<u32>,
@@ -117,6 +119,7 @@ impl<'a> ExplorerApp<'a> {
         Ok(Self {
             world: dismiss_in(world),
             entries: CapVec::new(),
+            snapshot_index: CapVec::new(),
             entry_names: CapString::new(),
             snapshot: None,
             selected_slot: None,
@@ -177,11 +180,33 @@ impl<'a> ExplorerApp<'a> {
         let Ok(val) = blaze_json::read_in(bytes, JsonLimits::SHIPPED, alloc) else {
             return false;
         };
-        if !matches!(val, Value::Map(_)) {
+        let Some(entities) = val.as_map().and_then(|m| m.get("entities")).and_then(Value::as_list)
+        else { return false };
+        let mut index = guard(CapVec::<(u32, usize, Option<u32>)>::new(), alloc);
+        for (i, value) in entities.iter().enumerate() {
+            let Some(slot) = value.as_map().and_then(|m| map_u32(m, "slot")) else {
+                return false;
+            };
+            let generation = value.as_map().and_then(|m| map_u32(m, "gen"));
+            if index.0.try_push((slot, i, generation)).is_err() {
+                return false;
+            }
+        }
+        index.0.as_mut_slice().sort_unstable();
+        for pair in index.0.as_slice().windows(2) {
+            if let [a, b] = pair {
+                if a.0 == b.0 {
+                    return false;
+                }
+            }
+        }
+        // The old snapshot and mirror remain live until the entire replacement succeeds.
+        let previous = self.snapshot.replace(val);
+        if self.sync_client_world().is_err() {
+            self.snapshot = previous;
             return false;
         }
-        self.snapshot = Some(val);
-        self.sync_client_world();
+        swap_linear(&mut self.snapshot_index, &mut index.0);
         self.ensure_selection();
         if self.find_open {
             self.recompute_find(true);
@@ -199,6 +224,13 @@ impl<'a> ExplorerApp<'a> {
         match op {
             "select" => {
                 if let Some(slot) = map_u32(map, "slot") {
+                    let Some(entity) = self.entity_map_by_slot(slot) else { return false };
+                    if let Some(generation) = map.get("gen") {
+                        let Some(expected) = val_u32(generation) else { return false };
+                        if map_u32(entity, "gen") != Some(expected) {
+                            return false;
+                        }
+                    }
                     self.selected_slot = Some(slot);
                     if map_bool(map, "openInspector").unwrap_or(false) {
                         self.active_view = ViewKind::Inspector;
@@ -226,7 +258,7 @@ impl<'a> ExplorerApp<'a> {
                     self.graph_mode = GraphMode::Relational;
                     true
                 }
-                _ => false,
+                Some(_) | None => false,
             },
             "toggle_tree" => {
                 if let Some(slot) = map_u32(map, "slot") {
@@ -268,7 +300,11 @@ impl<'a> ExplorerApp<'a> {
             }
             "builtins" => {
                 self.hide_builtins = !self.hide_builtins;
-                self.sync_client_world();
+                if self.sync_client_world().is_err() {
+                    self.hide_builtins = !self.hide_builtins;
+                    return false;
+                }
+                self.ensure_selection();
                 if self.find_open {
                     self.recompute_find(true);
                 }
@@ -308,20 +344,20 @@ impl<'a> ExplorerApp<'a> {
                 true
             }
             "query_result" => {
-                if let Some(w) = map_str(map, "with") {
-                    self.query_with.clear();
-                    let _ = self.query_with.try_push_str(w);
+                let Some(raw) = map_str(map, "raw") else { return false };
+                let Ok(parsed) = blaze_json::read_in(raw.as_bytes(), JsonLimits::SHIPPED, alloc)
+                else { return false };
+                // Keep the filters and their result together on a rejected action.
+                let mut required = guard(CapString::new(), alloc);
+                let mut excluded = guard(CapString::new(), alloc);
+                if required.0.try_push_str(map_str(map, "with").unwrap_or(self.query_with.as_str())).is_err()
+                    || excluded.0.try_push_str(map_str(map, "without").unwrap_or(self.query_without.as_str())).is_err()
+                {
+                    return false;
                 }
-                if let Some(wo) = map_str(map, "without") {
-                    self.query_without.clear();
-                    let _ = self.query_without.try_push_str(wo);
-                }
-                if let Some(raw) = map_str(map, "raw") {
-                    if let Ok(parsed) = blaze_json::read_in(raw.as_bytes(), JsonLimits::SHIPPED, alloc)
-                    {
-                        self.query_result = Some(parsed);
-                    }
-                }
+                swap_linear(&mut self.query_with, &mut required.0);
+                swap_linear(&mut self.query_without, &mut excluded.0);
+                self.query_result = Some(parsed);
                 true
             }
             "patch_local" => {
@@ -381,22 +417,22 @@ impl<'a> ExplorerApp<'a> {
 
     /// Sync the parsed remote JSON snapshot into our real client-side relational [`World`],
     /// preserving existing force-graph positions so live refreshes stay rock-steady.
-    fn sync_client_world(&mut self) using alloc: Alloc<'a> {
-        let mut prev_pos = guard(CapVec::<(u32, f32, f32, f32, f32, bool)>::new(), alloc);
+    fn sync_client_world(&mut self) -> Result<(), crate::EcsError> using alloc: Alloc<'a> {
+        let mut prev_pos = guard(CapVec::<((u32, Option<u32>), GraphNode)>::new(), alloc);
         for e in self.entries.as_slice() {
-            if let Ok(Some(gb)) = self.world.get::<GraphNode>(e.entity) {
-                let _ = prev_pos.0.try_push((e.slot, gb.x, gb.y, gb.vx, gb.vy, gb.pinned));
+            if let Some(gb) = self.world.get::<GraphNode>(e.entity)? {
+                if let Ok(i) = self.snapshot_index.as_slice().binary_search_by_key(&e.slot, |p| p.0) {
+                    let generation = self.snapshot_index.as_slice()[i].2;
+                    prev_pos.0.try_push(((e.slot, generation), *gb)).map_err(|r| r.why)?;
+                }
             }
         }
 
-        let Ok(w_raw) = World::new() else { return };
-        let mut new_world = guard_in(w_raw, alloc);
-        if new_world.0.register_copy::<RemoteSlot>().is_err()
-            || new_world.0.register_copy::<GraphNode>().is_err()
-            || new_world.0.register_copy::<SpatialBody>().is_err()
-        {
-            return;
-        }
+        prev_pos.0.as_mut_slice().sort_unstable_by_key(|p| p.0);
+        let mut new_world = guard_in(World::new()?, alloc);
+        new_world.0.register_copy::<RemoteSlot>()?;
+        new_world.0.register_copy::<GraphNode>()?;
+        new_world.0.register_copy::<SpatialBody>()?;
         let mut new_entries = guard(CapVec::<NodeEntry>::new(), alloc);
         let mut new_entry_names = guard(CapString::new(), alloc);
 
@@ -424,14 +460,14 @@ impl<'a> ExplorerApp<'a> {
                     .and_then(|l| l.first())
                     .and_then(val_u32);
 
-                let Ok(ent) = new_world.0.spawn() else { continue };
+                let ent = new_world.0.spawn()?;
                 let (x, y, vx, vy, pinned) = prev_pos
                     .0
                     .as_slice()
-                    .iter()
-                    .find(|p| p.0 == slot)
-                    .map(|p| (p.1, p.2, p.3, p.4, p.5))
-                    .unwrap_or_else(|| {
+                    .binary_search_by_key(&(slot, map_u32(em, "gen")), |p| p.0)
+                    .map(|i| prev_pos.0.as_slice()[i].1)
+                    .map(|g| (g.x, g.y, g.vx, g.vy, g.pinned))
+                    .unwrap_or_else(|_| {
                         let (sx, sy) = graph::initial_spiral_pos(vis_idx);
                         (sx, sy, 0.0, 0.0, false)
                     });
@@ -442,8 +478,8 @@ impl<'a> ExplorerApp<'a> {
                 } else {
                     6.5 + f32::from(comp_count.min(6)) * 1.15
                 };
-                let _ = new_world.0.set_copy(ent, RemoteSlot(slot));
-                let _ = new_world.0.set_copy(
+                new_world.0.set_copy(ent, RemoteSlot(slot))?;
+                new_world.0.set_copy(
                     ent,
                     GraphNode {
                         x,
@@ -455,39 +491,43 @@ impl<'a> ExplorerApp<'a> {
                         is_prefab,
                         comp_count,
                     },
-                );
+                )?;
                 let spatial = extract_spatial(em);
-                let _ = new_world.0.set_copy(ent, spatial);
+                new_world.0.set_copy(ent, spatial)?;
 
                 let name_start = new_entry_names.0.len();
                 if name_str.is_empty() {
                     let mut nw = CapStringWriter::new(&mut new_entry_names.0, alloc);
                     let _ = write!(nw, "entity_{}", slot);
+                    nw.finish()?;
                 } else {
-                    let _ = new_entry_names.0.try_push_str(name_str);
+                    new_entry_names.0.try_push_str(name_str)?;
                 }
                 let name_end = new_entry_names.0.len();
-                let _ = new_entries.0.try_push(NodeEntry {
+                new_entries.0.try_push(NodeEntry {
                     entity: ent,
                     slot,
                     name_start,
                     name_end,
                     parent_slot,
                     prefab_slot,
-                });
+                }).map_err(|r| r.why)?;
             }
 
+            let mut visible = guard(CapVec::<(u32, crate::Entity)>::new(), alloc);
+            for entry in new_entries.0.as_slice() {
+                visible.0.try_push((entry.slot, entry.entity)).map_err(|r| r.why)?;
+            }
+            visible.0.as_mut_slice().sort_unstable_by_key(|p| p.0);
             let child_of = new_world.0.builtins().child_of;
             let is_a = new_world.0.builtins().is_a;
             for entry in new_entries.0.as_slice() {
-                if let Some(ps) = entry.parent_slot {
-                    if let Some(pe) = new_entries.0.as_slice().iter().find(|x| x.slot == ps) {
-                        let _ = new_world.0.add_pair(entry.entity, child_of, pe.entity);
-                    }
-                }
-                if let Some(is_s) = entry.prefab_slot {
-                    if let Some(pe) = new_entries.0.as_slice().iter().find(|x| x.slot == is_s) {
-                        let _ = new_world.0.add_pair(entry.entity, is_a, pe.entity);
+                for (target, rel) in [(entry.parent_slot, child_of), (entry.prefab_slot, is_a)] {
+                    if let Some(slot) = target {
+                        // A builtin target can be hidden from the client mirror.
+                        if let Ok(i) = visible.0.as_slice().binary_search_by_key(&slot, |p| p.0) {
+                            new_world.0.add_pair(entry.entity, rel, visible.0.as_slice()[i].1)?;
+                        }
                     }
                 }
             }
@@ -496,6 +536,7 @@ impl<'a> ExplorerApp<'a> {
         swap_linear(&mut self.world, &mut new_world.0);
         swap_linear(&mut self.entries, &mut new_entries.0);
         swap_linear(&mut self.entry_names, &mut new_entry_names.0);
+        Ok(())
     }
 
     /// Advance client-side relational ECS physics & pack WebGPU buffers.
@@ -504,13 +545,12 @@ impl<'a> ExplorerApp<'a> {
         let mut cur_slot = None;
         if self.find_open {
             for m in self.find_matches.as_slice() {
-                if !hit_slots.0.as_slice().iter().any(|&s| s == m.slot) {
-                    let _ = hit_slots.0.try_push(m.slot);
-                }
+                let _ = hit_slots.0.try_push(m.slot);
             }
             cur_slot =
                 self.find_cur.and_then(|i| self.find_matches.as_slice().get(i)).map(|m| m.slot);
         }
+        hit_slots.0.as_mut_slice().sort_unstable();
         graph::step_and_pack(
             &mut self.world,
             self.entries.as_slice(),
@@ -536,6 +576,9 @@ impl<'a> ExplorerApp<'a> {
 
     /// Pin/move a node during pointer drag in the WebGPU graph.
     pub fn drag_graph(&mut self, slot: u32, wx: f32, wy: f32, active: bool) {
+        if active && (!graph::valid_position(wx) || !graph::valid_position(wy)) {
+            return;
+        }
         if let Some(e) = self.entries.as_slice().iter().find(|x| x.slot == slot) {
             if let Ok(Some(gb)) = self.world.get_mut::<GraphNode>(e.entity) {
                 gb.pinned = active;
@@ -551,7 +594,10 @@ impl<'a> ExplorerApp<'a> {
 
     /// Set currently hovered WebGPU graph node slot (`< 0` clears hover).
     pub fn hover_graph(&mut self, slot: i32) {
-        self.hovered_slot = if slot < 0 { None } else { slot.narrow::<u32>().ok() };
+        self.hovered_slot = match u32::try_from(slot) {
+            Ok(slot) => Some(slot),
+            Err(_) => None,
+        };
     }
 
     /// Return JSON `[cx, cy, span_w, span_h]` to fit all active WebGPU nodes cleanly.
@@ -561,6 +607,7 @@ impl<'a> ExplorerApp<'a> {
         self.out_buf.clear();
         let mut ow = CapStringWriter::new(&mut self.out_buf, alloc);
         let _ = write!(ow, "[{:.2},{:.2},{:.2},{:.2}]", cx, cy, w, h);
+        if ow.finish().is_err() { self.out_buf.clear(); }
         self.out_buf.as_str()
     }
 
@@ -597,6 +644,7 @@ impl<'a> ExplorerApp<'a> {
             cur_idx,
             !q_empty && n == 0,
         );
+        if ow.finish().is_err() { self.out_buf.clear(); }
         self.out_buf.as_str()
     }
 
@@ -682,8 +730,8 @@ impl<'a> ExplorerApp<'a> {
             let _ = out.write_str(r#"</button><button class="iconbtn sm" id="btnTheme" type="button" title="Toggle light / dark">"#);
             write_icon(&mut out, Icon::Contrast, 13, "");
             let _ = out.write_str(r#"</button></div></div>"#);
+            if out.finish().is_err() { out_buf.0.clear(); }
         }
-
         swap_linear(&mut self.out_buf, &mut out_buf.0);
         self.out_buf.as_str()
     }
@@ -703,12 +751,34 @@ impl<'a> ExplorerApp<'a> {
             return;
         }
 
+        vis_slots.0.as_mut_slice().sort_unstable();
+        let mut seen = guard(CapVec::<u32>::new(), alloc);
+        if seen.0.try_extend_from_slice(vis_slots.0.as_slice()).is_err() {
+            return;
+        }
+        // Per-visible-slot flags keep malformed cyclic child lists from revisiting a subtree.
+        const VISITED: u32 = 1;
+        const COLLAPSED: u32 = 2;
+        const HIT: u32 = 4;
+        seen.0.as_mut_slice().fill(0);
+        for slot in self.collapsed_tree.as_slice() {
+            if let Ok(i) = vis_slots.0.as_slice().binary_search(slot) {
+                seen.0.as_mut_slice()[i] |= COLLAPSED;
+            }
+        }
+        if self.find_open {
+            for m in self.find_matches.as_slice() {
+                if let Ok(i) = vis_slots.0.as_slice().binary_search(&m.slot) {
+                    seen.0.as_mut_slice()[i] |= HIT;
+                }
+            }
+        }
         let mut stack = guard(CapVec::<(u32, bool)>::new(), alloc);
         let mut roots = guard(CapVec::<u32>::new(), alloc);
         for ev in ents {
             let Some(em) = ev.as_map() else { continue };
             let Some(slot) = map_u32(em, "slot") else { continue };
-            if !vis_slots.0.as_slice().iter().any(|&s| s == slot) {
+            if vis_slots.0.as_slice().binary_search(&slot).is_err() {
                 continue;
             }
             let has_vis_parent = em
@@ -717,7 +787,7 @@ impl<'a> ExplorerApp<'a> {
                 .is_some_and(|ps| {
                     ps.iter()
                         .filter_map(val_u32)
-                        .any(|p| vis_slots.0.as_slice().iter().any(|&s| s == p))
+                        .any(|p| vis_slots.0.as_slice().binary_search(&p).is_ok())
                 });
             if !has_vis_parent {
                 let _ = roots.0.try_push(slot);
@@ -733,29 +803,29 @@ impl<'a> ExplorerApp<'a> {
             None
         };
 
-        let mut depth_guard = 0usize;
         while let Some((slot, is_close)) = stack.0.pop() {
             if is_close {
                 let _ = out.write_str("</div>");
                 continue;
             }
-            depth_guard += 1;
-            if depth_guard > 4096 {
-                break;
+            let Ok(i) = vis_slots.0.as_slice().binary_search(&slot) else { continue };
+            let Some(flag) = seen.0.as_mut_slice().get_mut(i) else { continue };
+            if *flag & VISITED != 0 {
+                continue;
             }
+            *flag |= VISITED;
             let Some(em) = self.entity_map_by_slot(slot) else { continue };
             let is_prefab = map_bool(em, "is_prefab").unwrap_or(false);
             let is_sel = self.selected_slot == Some(slot);
-            let is_shut = self.collapsed_tree.as_slice().iter().any(|&s| s == slot);
-            let is_hit =
-                self.find_open && self.find_matches.as_slice().iter().any(|m| m.slot == slot);
+            let is_shut = *flag & COLLAPSED != 0;
+            let is_hit = *flag & HIT != 0;
             let is_cur = cur_match_slot == Some(slot);
 
             let mut kids = guard(CapVec::<u32>::new(), alloc);
             if let Some(cl) = em.get("children").and_then(Value::as_list) {
                 for cv in cl {
                     if let Some(cs) = val_u32(cv) {
-                        if vis_slots.0.as_slice().iter().any(|&s| s == cs) {
+                        if vis_slots.0.as_slice().binary_search(&cs).is_ok() {
                             let _ = kids.0.try_push(cs);
                         }
                     }
@@ -833,6 +903,7 @@ impl<'a> ExplorerApp<'a> {
                 ViewKind::Query => self.write_query(&mut out),
                 ViewKind::Schemas => self.write_schemas(&mut out),
             }
+            if out.finish().is_err() { out_buf.0.clear(); }
         }
         swap_linear(&mut self.out_buf, &mut out_buf.0);
         self.out_buf.as_str()
@@ -1133,7 +1204,7 @@ impl<'a> ExplorerApp<'a> {
                         Value::Bool(_) => "bool",
                         Value::Int(_) => "i64",
                         Value::Float(_) => "f64",
-                        _ => "str",
+                        Value::Null | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => "str",
                     };
                     let _ = fields.0.try_push((fk, ftype, Some(fv)));
                 }
@@ -1418,7 +1489,11 @@ impl<'a> ExplorerApp<'a> {
                 for ev in ents {
                     let Some(em) = ev.as_map() else { continue };
                     let Some(slot) = map_u32(em, "slot") else { continue };
-                    let _ = write!(out, r#"<tr style="cursor:pointer" data-qslot="{}"><td class="strong">"#, slot);
+                    let _ = write!(out, r#"<tr style="cursor:pointer" data-qslot="{}""#, slot);
+                    if let Some(generation) = map_u32(em, "gen") {
+                        let _ = write!(out, r#" data-qgen="{}""#, generation);
+                    }
+                    let _ = out.write_str(r#"><td class="strong">"#);
                     write_entity_label_escaped(out, em, slot);
                     let _ = write!(out, r#" <span class="mono faint">{}</span></td><td><div class="sig-list">"#, slot);
                     if let Some(tags) = em.get("tags").and_then(Value::as_list) {
@@ -1721,11 +1796,10 @@ impl<'a> ExplorerApp<'a> {
     }
 
     fn ensure_selection(&mut self) {
-        if let Some(s) = self.selected_slot {
-            if self.entity_map_by_slot(s).is_some() {
-                return;
-            }
+        if self.entries.as_slice().iter().any(|e| Some(e.slot) == self.selected_slot) {
+            return;
         }
+        self.selected_slot = None;
         if let Some(ents) = self.snapshot_list("entities") {
             for ev in ents {
                 let Some(em) = ev.as_map() else { continue };
@@ -1798,10 +1872,11 @@ impl<'a> ExplorerApp<'a> {
     }
 
     fn entity_map_by_slot(&self, slot: u32) -> Option<&Map<Alloc<'a>>> {
-        self.snapshot_list("entities")?
-            .iter()
-            .filter_map(|value| value.as_map())
-            .find(|m| map_u32(m, "slot") == Some(slot))
+        let Ok(i) = self.snapshot_index.as_slice().binary_search_by_key(&slot, |p| p.0) else {
+            return None;
+        };
+        let row = self.snapshot_index.as_slice().get(i)?.1;
+        self.snapshot_list("entities")?.get(row)?.as_map()
     }
 
     fn component_by_name(&self, name: &str) -> Option<&Map<Alloc<'a>>> {
@@ -1836,7 +1911,7 @@ impl<'a> ExplorerApp<'a> {
                 match fv {
                     Value::Bool(_) => bools += 1,
                     Value::Int(_) | Value::Float(_) => num += 1,
-                    _ => {}
+                    Value::Null | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => {}
                 }
             }
         }
@@ -1851,6 +1926,7 @@ impl<'a, C: crate::guarded::ReleaseIn<'a>> DropWith<C> for ExplorerApp<'a> {
         let Self {
             world,
             entries,
+            snapshot_index,
             entry_names,
             snapshot,
             collapsed_tree,
@@ -1867,6 +1943,7 @@ impl<'a, C: crate::guarded::ReleaseIn<'a>> DropWith<C> for ExplorerApp<'a> {
         } = self;
         world.drop_with(cx);
         cx.buffer(entries);
+        cx.buffer(snapshot_index);
         cx.buffer(entry_names.into_bytes());
         drop(snapshot);
         cx.buffer(collapsed_tree);
@@ -1932,18 +2009,20 @@ fn map_u32<'a>(m: &Map<Alloc<'a>>, key: &str) -> Option<u32> {
 }
 
 fn val_u32<'a>(v: &Value<Alloc<'a>>) -> Option<u32> {
-    u32::try_from(v.as_u64()?).ok()
+    let Ok(slot) = u32::try_from(v.as_u64()?) else { return None };
+    Some(slot)
 }
 
 fn map_f64<'a>(m: &Map<Alloc<'a>>, key: &str) -> Option<f64> {
     match m.get(key)? {
-        Value::Float(f) => Some(*f),
+        Value::Float(f) => f.is_finite().then_some(*f),
         Value::Int(n) => {
             let mut buf = blaze_own::FixedString::<64>::new();
             let _ = write!(buf, "{}", n);
-            buf.as_str().parse::<f64>().ok().filter(|f| f.is_finite())
+            let Ok(value) = buf.as_str().parse::<f64>() else { return None };
+            value.is_finite().then_some(value)
         }
-        _ => None,
+        Value::Bool(_) | Value::Null | Value::Text(_) | Value::Bytes(_) | Value::List(_) | Value::Map(_) => None,
     }
 }
 
@@ -1973,7 +2052,7 @@ fn write_value_inline<'a, W: core::fmt::Write>(out: &mut W, v: &Value<Alloc<'a>>
             let _ = write!(out, "{}", f);
         }
         Value::Text(s) => write_html_escaped(out, s.as_str()),
-        _ => {}
+        Value::Bytes(_) | Value::List(_) | Value::Map(_) => {}
     }
 }
 

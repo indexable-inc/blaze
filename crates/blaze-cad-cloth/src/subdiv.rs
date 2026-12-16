@@ -14,22 +14,49 @@
 #![blaze::sans_io]
 
 use blaze_math::Vec3;
-use blaze_own::{Alloc, AllocFailure, Vec};
+use blaze_own::{Alloc, Vec};
 
 use crate::detail::GarmentMesh;
-use crate::push;
+use crate::{ClothError, push};
 
 /// Apply 1 level of crease-preserving Loop subdivision to cloth layers (`tri_layer <= max_layer`)
 /// of `mesh`, leaving rigid hardware (`tri_layer > max_layer`, e.g. snaps/buckles) untouched!
+/// Faces collapsed by welding have no surface and contribute neither edges nor child faces.
+/// Absent optional rest coordinates and colors denote UVs and neutral material respectively.
 pub fn subdivide_cloth_loop<'a>(
     mesh: &GarmentMesh<'_>,
     max_cloth_layer: u8,
     crease_cos_threshold: f64,
     alloc: Alloc<'a>,
     scratch: Alloc<'_>,
-) -> Result<GarmentMesh<'a>, AllocFailure> {
+) -> Result<GarmentMesh<'a>, ClothError> {
     let n_verts = mesh.positions.len();
     let n_tris = mesh.triangles.len();
+    if !mesh.valid_topology()
+        || mesh.normals.len() != n_verts
+        || mesh.uvs.len() != n_verts
+        || mesh.rigid_anchor.len() != n_verts
+        || (!mesh.rest_pos_m.is_empty() && mesh.rest_pos_m.len() != n_verts)
+        || (!mesh.colors.is_empty() && mesh.colors.len() != n_verts)
+        || mesh.tri_layer.len() != n_tris
+        || mesh.tri_fabric.len() != n_tris
+        || ((!mesh.panels.is_empty() || !mesh.tri_panel.is_empty()) && !mesh.valid_panel_assignments())
+    {
+        return Err(ClothError::Invalid("Loop subdivision mesh topology or attribute counts"));
+    }
+    // Leave headroom for the squared norm of a sum of up to u32::MAX face cross products.
+    if !crease_cos_threshold.is_finite()
+        || mesh.positions.iter().any(|&p| !(p.dot(p) <= 1e140))
+        || mesh.normals.iter().any(|&n| !n.dot(n).is_finite())
+        || mesh.rigid_anchor.iter().flatten().any(|&p| !p.dot(p).is_finite())
+        || mesh.uvs.iter().chain(mesh.rest_pos_m.iter()).any(|&uv| !uv.dot(uv).is_finite())
+    {
+        return Err(ClothError::Invalid("Loop subdivision geometry or crease threshold"));
+    }
+    let collapsed = |[a, b, c]: [u32; 3]| {
+        let (x, y, z) = (mesh.weld_of(a), mesh.weld_of(b), mesh.weld_of(c));
+        x == y || y == z || z == x
+    };
 
     // 1. Precompute face unit normals.
     let mut face_nrm = Vec::new_in(scratch);
@@ -57,19 +84,22 @@ pub fn subdivide_cloth_loop<'a>(
         fab: u16,
     }
     let mut half_edges = Vec::new_in(scratch);
+    let mut out_count = 0u32;
     for ti in 0..n_tris {
         if mesh.tri_layer[ti] > max_cloth_layer {
+            out_count = out_count.checked_add(1).ok_or(ClothError::Invalid("Loop triangle count"))?;
             continue;
         }
+        if collapsed(mesh.triangles[ti]) {
+            continue;
+        }
+        out_count = out_count.checked_add(4).ok_or(ClothError::Invalid("Loop triangle count"))?;
         let [a, b, c] = mesh.triangles[ti];
         let fab = mesh.tri_fabric[ti];
         for (u, v, opp) in [(a, b, c), (b, c, a), (c, a, b)] {
             let ru = mesh.weld_of(u);
             let rv = mesh.weld_of(v);
             let ropp = mesh.weld_of(opp);
-            if ru == rv {
-                continue;
-            }
             let (r_lo, r_hi) = if ru < rv { (ru, rv) } else { (rv, ru) };
             let (raw_lo, raw_hi) = if u < v { (u, v) } else { (v, u) };
             push(&mut half_edges, HalfEdge { r_lo, r_hi, raw_lo, raw_hi, r_opp: ropp, tri: ti as u32, fab })?;
@@ -103,6 +133,7 @@ pub fn subdivide_cloth_loop<'a>(
     }
 
     let mut out = GarmentMesh::new(alloc);
+    out.triangles.try_reserve_exact(out_count as usize)?;
     for &pm in mesh.panels.iter() {
         push(&mut out.panels, pm)?;
     }
@@ -187,6 +218,9 @@ pub fn subdivide_cloth_loop<'a>(
                 ((c_lo[2] as u16 + c_hi[2] as u16) / 2) as u8,
                 ((c_lo[3] as u16 + c_hi[3] as u16) / 2) as u8,
             ];
+            if out.positions.len() >= u32::MAX as usize {
+                return Err(ClothError::Invalid("Loop midpoint vertex count"));
+            }
             let mid_vert = out.positions.len() as u32;
             if canon_mid_vert == u32::MAX {
                 canon_mid_vert = mid_vert;
@@ -225,11 +259,12 @@ pub fn subdivide_cloth_loop<'a>(
     }
 
     // Helper: deterministic binary search for edge midpoint vertex.
-    let find_mid = |u: u32, v: u32| -> u32 {
+    let find_mid = |u: u32, v: u32| -> Result<u32, ClothError> {
         let (lo, hi) = if u < v { (u, v) } else { (v, u) };
         let key = (lo, hi);
-        let pos = edge_table.binary_search_by(|e| (e.lo, e.hi).cmp(&key)).expect("edge midpoint");
-        edge_table[pos].mid_vert
+        let pos = edge_table.binary_search_by(|e| (e.lo, e.hi).cmp(&key))
+            .map_err(|_| ClothError::Invalid("missing Loop edge midpoint"))?;
+        Ok(edge_table[pos].mid_vert)
     };
 
     // 5. Emit 4 subdivided triangles per cloth triangle, and pass hardware triangles straight through.
@@ -240,9 +275,12 @@ pub fn subdivide_cloth_loop<'a>(
         let layer = mesh.tri_layer[ti];
         let pid = if has_tri_panel { Some(mesh.tri_panel[ti]) } else { None };
         if layer <= max_cloth_layer {
-            let mab = find_mid(a, b);
-            let mbc = find_mid(b, c);
-            let mca = find_mid(c, a);
+            if collapsed([a, b, c]) {
+                continue;
+            }
+            let mab = find_mid(a, b)?;
+            let mbc = find_mid(b, c)?;
+            let mca = find_mid(c, a)?;
             for tri in [[a, mab, mca], [mab, b, mbc], [mca, mbc, c], [mab, mbc, mca]] {
                 out.append_triangle(tri, fab, layer, pid)?;
             }

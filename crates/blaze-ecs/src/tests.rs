@@ -3150,6 +3150,14 @@ fn flecs_4_2_group_by_order_by_scene_builder_and_binary_snapshot_roundtrip() {
         let _ = w2.register_copy_codec::<Health>().expect("Health");
         let _ = w2.register_copy_codec::<GameConfig>().expect("GameConfig");
         let _ = w2.register_sparse::<SparseMana>().expect("SparseMana");
+        // The missing sparse codec fails after the dense rows have replayed.
+        let original = w2.spawn_named("Original").expect("existing entity");
+        w2.set(original, Pos { x: 7, y: 9 }).expect("existing position");
+        assert!(w2.restore_snapshot(bytes1.as_slice()).is_err());
+        assert_eq!(w2.entity_by_name("Original"), Some(original));
+        assert_eq!(w2.get::<Pos>(original).expect("unchanged"), Some(&Pos { x: 7, y: 9 }));
+        assert_eq!(w2.entity_by_name("Hero"), None);
+        w2.verify_invariants().expect("failed restore preserved world");
         let _ = w2.register_codec::<SparseMana>().expect("SparseMana codec");
 
         // Corrupted snapshot refused cleanly.
@@ -3159,6 +3167,7 @@ fn flecs_4_2_group_by_order_by_scene_builder_and_binary_snapshot_roundtrip() {
         ));
 
         w2.restore_snapshot(bytes1.as_slice()).expect("restore_snapshot");
+        assert!(!w2.is_alive(original));
         w2.verify_invariants().expect("restored invariants");
 
         let r_hero = w2.entity_by_name("Hero").expect("restored Hero");

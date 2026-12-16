@@ -37,10 +37,11 @@ pub fn length_up(x: f64) -> blaze_units::Length {
         return blaze_units::Length::ZERO;
     }
     let v = x * 1e9;
-    if !(v < 9.2e18) {
+    // The largest f64 below 2^63. Its successor is out of range, but
+    // representable distances above 9.2e9 metres still need their precision.
+    if v >= 9_223_372_036_854_774_784.0 {
         return blaze_units::Length::nm(i64::MAX);
     }
-    // `ceil` of a finite value below 9.2 · 10^18 is a whole number in range: the cast is exact.
     blaze_units::Length::nm(core::f64::math::ceil(next_up(v)) as i64)
 }
 
@@ -192,10 +193,10 @@ impl Aabb {
         if self.is_empty() { [0.0; 3] } else { sub(wide(self.max), wide(self.min)) }
     }
 
-    /// The middle of the box.
+    /// The middle of the box, or the origin for an empty box, as for its zero extent.
     #[inline]
     pub fn centre(&self) -> D3 {
-        scale(add(wide(self.min), wide(self.max)), 0.5)
+        if self.is_empty() { [0.0; 3] } else { scale(add(wide(self.min), wide(self.max)), 0.5) }
     }
 
     /// Whether `p` is inside or on the box.
@@ -219,7 +220,7 @@ pub type M3 = [[f64; 3]; 3];
 /// above `tiny` (the system is singular for the caller's purpose).
 pub fn solve3(a: M3, b: D3, tiny: f64) -> Option<D3> {
     let det = dot(a[0], cross(a[1], a[2]));
-    if !(det.abs() > tiny) || !det.is_finite() {
+    if !(tiny >= 0.0 && det.abs() > tiny) || !det.is_finite() {
         return None;
     }
     let col = |i: usize| -> D3 { [a[0][i], a[1][i], a[2][i]] };

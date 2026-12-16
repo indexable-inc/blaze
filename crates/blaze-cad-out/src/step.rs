@@ -15,7 +15,7 @@
 #![blaze::sans_io]
 
 use blaze_cad_mesh::Verified;
-use blaze_cad_mesh::geom::{D3, add, cross, dot, scale, sub, tri_normal, unit, wide};
+use blaze_cad_mesh::geom::{D3, add, cross, scale, sub, tri_normal, unit, wide};
 use blaze_int::{Int, idx};
 use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_text::{Put, Writes};
@@ -296,6 +296,16 @@ struct StepWriter<'a> {
 }
 
 impl StepWriter<'_> {
+    /// Check actual derived coordinates, including the conversion into file units.
+    fn check_geometry(&self, shape: usize, points: &[D3], radii: &[f64]) -> Result<(), StepError> {
+        if points.iter().any(|&p| !all_finite(scale(p, self.scale)))
+            || radii.iter().any(|&r| !(r * self.scale).is_finite())
+        {
+            return Err(StepError::InvalidPrimitive { shape, why: "coordinate or radius overflows file units" });
+        }
+        Ok(())
+    }
+
     fn alloc_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -449,17 +459,21 @@ fn validate_frame(shape: usize, axis: StepAxis) -> Result<Frame, StepError> {
     let Some(w) = unit(axis.axis) else {
         return Err(StepError::InvalidPrimitive { shape, why: "zero axis vector" });
     };
-    let proj = sub(axis.ref_dir, scale(w, dot(axis.ref_dir, w)));
-    let u = match unit(proj) {
-        Some(u) => u,
+    // Form the transverse axis first. Subtracting an almost equal projection
+    // can otherwise leave a parallel vector that normalizes successfully.
+    let v = match unit(cross(w, axis.ref_dir)) {
+        Some(v) => v,
         None => {
             // Pick a deterministic orthogonal reference vector when `ref_dir` is parallel to `w`.
             let seed = if w[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-            let Some(u) = unit(cross(w, seed)) else {
+            let Some(v) = unit(cross(w, seed)) else {
                 return Err(StepError::InvalidPrimitive { shape, why: "degenerate axis basis" });
             };
-            u
+            v
         }
+    };
+    let Some(u) = unit(cross(v, w)) else {
+        return Err(StepError::InvalidPrimitive { shape, why: "degenerate axis basis" });
     };
     let v = cross(w, u);
     Ok(Frame { o: axis.origin, u, v, w })
@@ -506,6 +520,7 @@ fn emit_box(
         [x1, y1, z1],
         [x0, y1, z1],
     ];
+    w.check_geometry(shape, &corners, &[])?;
     let mut verts = [0u64; 8];
     for i in 0..8 {
         verts[i] = w.emit_vertex(corners[i]);
@@ -561,6 +576,7 @@ fn emit_cylinder(
     let top_origin = add(f.o, scale(f.w, height));
     let p_bot = add(f.o, scale(f.u, radius));
     let p_top = add(top_origin, scale(f.u, radius));
+    w.check_geometry(shape, &[f.o, top_origin, p_bot, p_top], &[radius])?;
 
     let v_bot = w.emit_vertex(p_bot);
     let v_top = w.emit_vertex(p_top);
@@ -575,9 +591,10 @@ fn emit_cylinder(
     )?;
 
     // Lateral CYLINDRICAL_SURFACE.
+    let scaled_radius = radius * w.scale;
     let cyl_surf = w.emit_with(|out| {
         out.str("CYLINDRICAL_SURFACE('',#").int(bot_axis).byte(b',');
-        put_step_real(out, radius * w.scale);
+        put_step_real(out, scaled_radius);
         out.byte(b')');
     });
     let oe_bot = w.emit_oriented_edge(e_bot, true);
@@ -604,15 +621,20 @@ fn emit_sphere(
     if !all_finite(center) || !(radius.is_finite() && radius > 0.0) {
         return Err(StepError::InvalidPrimitive { shape, why: "sphere requires finite center and positive radius" });
     }
+    let p_south = [center[0], center[1], center[2] - radius];
+    let p_north = [center[0], center[1], center[2] + radius];
+    w.check_geometry(shape, &[center, p_south, p_north], &[radius])?;
+    if p_south == p_north {
+        return Err(StepError::InvalidPrimitive { shape, why: "sphere poles coincide" });
+    }
+    let scaled_radius = radius * w.scale;
     let sphere_axis = w.emit_axis2(center, [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
     let surf = w.emit_with(|out| {
         out.str("SPHERICAL_SURFACE('',#").int(sphere_axis).byte(b',');
-        put_step_real(out, radius * w.scale);
+        put_step_real(out, scaled_radius);
         out.byte(b')');
     });
 
-    let p_south = [center[0], center[1], center[2] - radius];
-    let p_north = [center[0], center[1], center[2] + radius];
     let v_s = w.emit_vertex(p_south);
     let v_n = w.emit_vertex(p_north);
 
@@ -657,7 +679,13 @@ fn emit_cone(
     }
     let f = validate_frame(shape, axis)?;
     let semi_angle = atan_pos(dr / height);
+    if !(semi_angle > 0.0 && semi_angle < HALF_PI) {
+        return Err(StepError::InvalidPrimitive { shape, why: "unrepresentable cone angle" });
+    }
     let top_origin = add(f.o, scale(f.w, height));
+    let p_bot = add(f.o, scale(f.u, bottom_radius));
+    let p_top = add(top_origin, scale(f.u, top_radius));
+    w.check_geometry(shape, &[f.o, top_origin, p_bot, p_top], &[bottom_radius, top_radius])?;
 
     // ISO 10303-42 CONICAL_SURFACE expands in its +Z direction with radius(z) = r0 + z * tan(semi_angle).
     let (cone_axis, cone_base_r) = if top_radius > bottom_radius {
@@ -665,16 +693,15 @@ fn emit_cone(
     } else {
         (w.emit_axis2(top_origin, scale(f.w, -1.0), f.u), top_radius)
     };
+    let scaled_radius = cone_base_r * w.scale;
     let cone_surf = w.emit_with(|out| {
         out.str("CONICAL_SURFACE('',#").int(cone_axis).byte(b',');
-        put_step_real(out, cone_base_r * w.scale);
+        put_step_real(out, scaled_radius);
         out.byte(b',');
         put_step_real(out, semi_angle);
         out.byte(b')');
     });
 
-    let p_bot = add(f.o, scale(f.u, bottom_radius));
-    let p_top = add(top_origin, scale(f.u, top_radius));
     let v_bot = w.emit_vertex(p_bot);
     let v_top = w.emit_vertex(p_top);
 
@@ -750,20 +777,24 @@ fn emit_torus(
         });
     }
     let f = validate_frame(shape, axis)?;
+    let outer_radius = major_radius + minor_radius;
+    let p_seam = add(f.o, scale(f.u, outer_radius));
+    let minor_center = add(f.o, scale(f.u, major_radius));
+    w.check_geometry(shape, &[f.o, p_seam, minor_center], &[outer_radius, major_radius, minor_radius])?;
+    let scaled_major = major_radius * w.scale;
+    let scaled_minor = minor_radius * w.scale;
     let torus_axis = w.emit_axis2(f.o, f.w, f.u);
     let surf = w.emit_with(|out| {
         out.str("TOROIDAL_SURFACE('',#").int(torus_axis).byte(b',');
-        put_step_real(out, major_radius * w.scale);
+        put_step_real(out, scaled_major);
         out.byte(b',');
-        put_step_real(out, minor_radius * w.scale);
+        put_step_real(out, scaled_minor);
         out.byte(b')');
     });
 
-    let p_seam = add(f.o, scale(f.u, major_radius + minor_radius));
     let v_seam = w.emit_vertex(p_seam);
 
-    let e_major = w.emit_circle_edge(torus_axis, major_radius + minor_radius, v_seam, v_seam);
-    let minor_center = add(f.o, scale(f.u, major_radius));
+    let e_major = w.emit_circle_edge(torus_axis, outer_radius, v_seam, v_seam);
     let minor_axis = w.emit_axis2(minor_center, scale(f.v, -1.0), f.u);
     let e_minor = w.emit_circle_edge(minor_axis, minor_radius, v_seam, v_seam);
 
@@ -819,7 +850,8 @@ fn emit_verified_mesh(
 
     // 2. Collect and deduplicate undirected mesh edges deterministically via sort.
     let n_tris_usize = idx(n_tris);
-    let mut edges_key: Vec<UndirEdge, Alloc<'_>> = Vec::try_with_capacity_in(n_tris_usize * 3, scratch)?;
+    let edge_count = n_tris_usize.checked_mul(3).ok_or(StepError::CountOverflow)?;
+    let mut edges_key: Vec<UndirEdge, Alloc<'_>> = Vec::try_with_capacity_in(edge_count, scratch)?;
     for t in 0..n_tris {
         let tri = view.triangles()[idx(t)];
         for &(a, b) in &[(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])] {

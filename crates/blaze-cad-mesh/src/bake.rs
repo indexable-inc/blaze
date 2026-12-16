@@ -42,6 +42,15 @@ impl FieldTransform {
         translation: [0.0, 0.0, 0.0],
     };
 
+    fn validate(&self) -> Result<(), BakeError> {
+        let [a, b, c] = self.linear;
+        let det = dot(a, crate::geom::cross(b, c));
+        if !det.is_finite() || det == 0.0 || !self.translation.iter().all(|x| x.is_finite()) {
+            return Err(BakeError::InvalidParameter { arg: "local_to_field" });
+        }
+        Ok(())
+    }
+
     #[inline]
     pub fn point(&self, p: D3) -> Vec3 {
         let m = self.linear;
@@ -53,6 +62,7 @@ impl FieldTransform {
         )
     }
 
+    /// Direction of a vector, with +Z for an undefined direction.
     #[inline]
     pub fn direction(&self, d: D3) -> Vec3 {
         let m = self.linear;
@@ -64,17 +74,32 @@ impl FieldTransform {
         v.normalized().unwrap_or(Vec3::new(0.0, 0.0, 1.0))
     }
 
+    // Transform normals by the inverse transpose. Normalization removes the
+    // determinant magnitude, but a reflection still needs its sign.
+    fn normal_to_field(&self, n: D3) -> Result<Vec3, BakeError> {
+        let [a, b, c] = self.linear;
+        let bc = crate::geom::cross(b, c);
+        let sign = if dot(a, bc) < 0.0 { -1.0 } else { 1.0 };
+        let v = [dot(bc, n), dot(crate::geom::cross(c, a), n), dot(crate::geom::cross(a, b), n)];
+        let u = unit(scale(v, sign)).ok_or(BakeError::InvalidParameter { arg: "field normal" })?;
+        Ok(Vec3::new(u[0], u[1], u[2]))
+    }
+
     /// Transform a unit normal from field space back to local space using `linear^T`
-    /// (exact for rigid / orthogonal placements; inverse-transpose for general uniform scales).
+    /// (+Z for an undefined direction).
     #[inline]
     pub fn normal_to_local(&self, n_field: Vec3) -> D3 {
+        self.local_unit_normal(n_field).unwrap_or([0.0, 0.0, 1.0])
+    }
+
+    fn local_unit_normal(&self, n_field: Vec3) -> Option<D3> {
         let m = self.linear;
         let v = [
             m[0][0] * n_field.x + m[1][0] * n_field.y + m[2][0] * n_field.z,
             m[0][1] * n_field.x + m[1][1] * n_field.y + m[2][1] * n_field.z,
             m[0][2] * n_field.x + m[1][2] * n_field.y + m[2][2] * n_field.z,
         ];
-        unit(v).unwrap_or([0.0, 0.0, 1.0])
+        unit(v)
     }
 }
 
@@ -205,8 +230,8 @@ pub fn bake_sdf_surface_planted<'a>(
 
     for i in 0..n_verts {
         let p_local = wide(positions[i]);
-        let n_local = unit(wide(normals[i])).unwrap_or([0.0, 0.0, 1.0]);
-        let rgba = sample_sdf_surface_rgba(tape, p_local, n_local, span, &opts, &mut field_sc, &plant);
+        let n_local = unit(wide(normals[i])).ok_or(BakeError::InvalidParameter { arg: "vertex normal" })?;
+        let rgba = sample_sdf_surface_rgba(tape, p_local, n_local, span, &opts, &mut field_sc, &plant)?;
         push(&mut out.colours, rgba)?;
     }
 
@@ -236,8 +261,9 @@ pub fn bake_sdf_normal_map_planted<'a>(
     let Some(tangents) = view.tangents() else {
         return Err(BakeError::MissingColumn { column: "tangents" });
     };
-    if opts.width == 0 || opts.height == 0 {
-        return Err(BakeError::InvalidParameter { arg: "dimensions" });
+    opts.local_to_field.validate()?;
+    if opts.snap_steps > 4 {
+        return Err(BakeError::InvalidParameter { arg: "snap_steps" });
     }
     if !(opts.max_snap.as_m().is_finite() && opts.max_snap.as_m() >= 0.0) {
         return Err(BakeError::InvalidParameter { arg: "max_snap" });
@@ -256,10 +282,13 @@ pub fn bake_sdf_normal_map_planted<'a>(
             f64::from(t0[2]) * w0 + f64::from(t1[2]) * w1 + f64::from(t2[2]) * w2,
         ];
         // Gram-Schmidt orthonormalize tangent against interpolated vertex normal.
-        let t_vec = unit(sub(t_raw, scale(n_interp, dot(n_interp, t_raw)))).unwrap_or_else(|| {
+        let t_vec = if let Some(t) = unit(sub(t_raw, scale(n_interp, dot(n_interp, t_raw)))) {
+            t
+        } else {
+            // At a tangent singularity choose a deterministic perpendicular basis.
             let h = if n_interp[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
-            unit(crate::geom::cross(h, n_interp)).unwrap_or([1.0, 0.0, 0.0])
-        });
+            unit(crate::geom::cross(h, n_interp)).ok_or(BakeError::InvalidParameter { arg: "tangent basis" })?
+        };
         let handed = if f64::from(t0[3]) * w0 + f64::from(t1[3]) * w1 + f64::from(t2[3]) * w2 < 0.0 {
             -1.0
         } else {
@@ -270,17 +299,20 @@ pub fn bake_sdf_normal_map_planted<'a>(
         // Snap onto the exact SDF zero-level-set and query its analytic gradient.
         let mut p_field = opts.local_to_field.point(p_local);
         for _ in 0..opts.snap_steps {
-            let (f, g) = eval_grad(tape, p_field, &mut field_sc);
-            let g2 = g.dot(g);
-            if g2 > 1e-18 && f.is_finite() {
-                let step_len = (f / g2).clamp(-max_snap, max_snap);
-                p_field = p_field - g * step_len;
+            let (f, g) = gradient(tape, p_field, &mut field_sc)?;
+            let length = g.length();
+            if length <= 1e-9 {
+                break;
             }
+            // Bound displacement in metres even when the field is not unit-speed.
+            let distance = (f / length).clamp(-max_snap, max_snap);
+            p_field = p_field - g * (distance / length);
         }
-        let (_, g_hi) = eval_grad(tape, p_field, &mut field_sc);
+        let (_, g_hi) = gradient(tape, p_field, &mut field_sc)?;
         let n_hi_local = if let Some(n_f) = g_hi.normalized() {
-            opts.local_to_field.normal_to_local(n_f)
+            opts.local_to_field.local_unit_normal(n_f).ok_or(BakeError::InvalidParameter { arg: "local normal" })?
         } else {
+            // On a medial axis no unique field normal exists. Keep the mesh normal.
             n_interp
         };
 
@@ -288,10 +320,10 @@ pub fn bake_sdf_normal_map_planted<'a>(
             [0.0, 0.0, 1.0]
         } else {
             let raw = [dot(n_hi_local, t_vec), dot(n_hi_local, b_vec), dot(n_hi_local, n_interp)];
-            unit(raw).unwrap_or([0.0, 0.0, 1.0])
+            unit(raw).ok_or(BakeError::InvalidParameter { arg: "tangent-space normal" })?
         };
 
-        [to_u8(tn[0] * 0.5 + 0.5), to_u8(tn[1] * 0.5 + 0.5), to_u8(tn[2] * 0.5 + 0.5), 255]
+        Ok([to_u8(tn[0] * 0.5 + 0.5), to_u8(tn[1] * 0.5 + 0.5), to_u8(tn[2] * 0.5 + 0.5), 255])
     })
 }
 
@@ -315,9 +347,6 @@ pub fn bake_sdf_mask_map_planted<'a>(
     let Some(uvs) = view.uvs() else {
         return Err(BakeError::MissingColumn { column: "uvs" });
     };
-    if opts.width == 0 || opts.height == 0 {
-        return Err(BakeError::InvalidParameter { arg: "dimensions" });
-    }
     bake_mask(
         view,
         tape,
@@ -367,6 +396,11 @@ struct MapTarget<'a, 's> {
 
 impl<'a, 's> MapTarget<'a, 's> {
     fn new(width: u32, height: u32, gutter_px: u32, alloc: Alloc<'a>, scratch: Alloc<'s>) -> Result<Self, BakeError> {
+        if width == 0 || height == 0 {
+            return Err(BakeError::InvalidParameter { arg: "dimensions" });
+        }
+        // The full product of two u32s fits u64. After the cap, even four
+        // bytes per texel fit isize on 32-bit hosts.
         let pixels = u64::from(width) * u64::from(height);
         if pixels > MOST_PIXELS {
             return Err(BakeError::TooLarge { pixels, most: MOST_PIXELS });
@@ -383,7 +417,7 @@ fn rasterize<'a, T: Copy>(
     background: [u8; 4],
     plant: &impl Planted<BakePlant>,
     attributes: impl Fn([usize; 3]) -> T,
-    mut sample: impl FnMut(D3, D3, T, D3) -> [u8; 4],
+    mut sample: impl FnMut(D3, D3, T, D3) -> Result<[u8; 4], BakeError>,
 ) -> Result<BakedImage<'a>, BakeError> {
     let MapTarget { width, height, gutter_px, pixels: n_px, alloc, scratch } = target;
     let mut pixels: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(n_px * 4, alloc)?;
@@ -445,8 +479,8 @@ fn rasterize<'a, T: Copy>(
                     n0[1] * w0 + n1[1] * w1 + n2[1] * w2,
                     n0[2] * w0 + n1[2] * w1 + n2[2] * w2,
                 ])
-                .unwrap_or([0.0, 0.0, 1.0]);
-                let rgba = sample(p_local, n_local, data, [w0, w1, w2]);
+                .ok_or(BakeError::InvalidParameter { arg: "interpolated normal" })?;
+                let rgba = sample(p_local, n_local, data, [w0, w1, w2])?;
                 let idx = (py as usize) * (width as usize) + (px as usize);
                 if mask[idx] == 0 {
                     mask[idx] = 1;
@@ -467,6 +501,30 @@ fn rasterize<'a, T: Copy>(
 
 // ---- Core SDF Sampling -------------------------------------------------------------------
 
+fn field_point(p: Vec3) -> Result<Vec3, BakeError> {
+    if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
+        Ok(p)
+    } else {
+        Err(BakeError::InvalidParameter { arg: "field point" })
+    }
+}
+
+fn gradient(tape: &Tape<'_>, p: Vec3, sc: &mut Scratch<'_>) -> Result<(f64, Vec3), BakeError> {
+    let (f, g) = eval_grad(tape, field_point(p)?, sc);
+    if !f.is_finite() || !g.dot(g).is_finite() {
+        return Err(BakeError::InvalidParameter { arg: "field gradient" });
+    }
+    Ok((f, g))
+}
+
+fn probe(tape: &Tape<'_>, p: Vec3, sc: &mut Scratch<'_>) -> Result<f64, BakeError> {
+    let d = eval_point(tape, field_point(p)?, sc);
+    if !d.is_finite() {
+        return Err(BakeError::InvalidParameter { arg: "field distance" });
+    }
+    Ok(d)
+}
+
 fn sample_sdf_surface_rgba(
     tape: &Tape<'_>,
     local: D3,
@@ -475,19 +533,19 @@ fn sample_sdf_surface_rgba(
     opts: &BakeSurfaceOpts<'_, '_>,
     sc: &mut Scratch<'_>,
     plant: &impl Planted<BakePlant>,
-) -> [u8; 4] {
+) -> Result<[u8; 4], BakeError> {
     let p = opts.local_to_field.point(local);
-    let n = opts.local_to_field.direction(normal);
+    let n = opts.local_to_field.normal_to_field(normal)?;
     let ao_radius = opts.ao_radius.as_m();
     let ao_steps = opts.ao_steps;
     // Build orthonormal tangent basis `(t, b, n)` in field space.
     let helper = if n.z.abs() < 0.9 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
-    let t = helper.cross(n).normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
+    let t = helper.cross(n).normalized().ok_or(BakeError::InvalidParameter { arg: "surface basis" })?;
     let b = n.cross(t);
 
     // 1. Multi-scale SDF Ambient Occlusion (normal axis + 4 tilted hemisphere probes for true
     //    assembly-wide contact occlusion under ledges and beside adjacent parts).
-    let ao = if plant.has(BakePlant::FlatAo) || ao_steps == 0 {
+    let ao = if plant.has(BakePlant::FlatAo) {
         1.0
     } else {
         let mut occ = 0.0f64;
@@ -497,7 +555,7 @@ fn sample_sdf_surface_rgba(
         for i in 1..=ao_steps {
             let frac = f64::from(i) / n_steps;
             let h = ao_radius * frac;
-            let d = eval_point(tape, p + n * h, sc);
+            let d = probe(tape, p + n * h, sc)?;
             let deficit = ((h - d) / h).clamp(0.0, 1.0);
             occ += w * deficit;
             w_sum += w;
@@ -513,10 +571,10 @@ fn sample_sdf_surface_rgba(
         ];
         let mut tilt_occ = 0.0f64;
         for dir in dirs {
-            let d = eval_point(tape, p + dir * h_tilt, sc);
+            let d = probe(tape, p + dir * h_tilt, sc)?;
             tilt_occ += ((h_tilt - d) / h_tilt).clamp(0.0, 1.0);
         }
-        let normal_ao = if w_sum > 0.0 { 1.0 - (1.45 * occ / w_sum).clamp(0.0, 1.0) } else { 1.0 };
+        let normal_ao = 1.0 - (1.45 * occ / w_sum).clamp(0.0, 1.0);
         let tilt_ao = 1.0 - (0.35 * tilt_occ).clamp(0.0, 1.0);
         (0.65 * normal_ao + 0.35 * tilt_ao).clamp(0.0, 1.0)
     };
@@ -529,15 +587,18 @@ fn sample_sdf_surface_rgba(
         0.5
     } else {
         let h = opts.curvature_radius.as_m();
-        let f0 = eval_point(tape, p, sc);
-        let sum = eval_point(tape, p + Vec3::new(h, 0.0, 0.0), sc)
-            + eval_point(tape, p - Vec3::new(h, 0.0, 0.0), sc)
-            + eval_point(tape, p + Vec3::new(0.0, h, 0.0), sc)
-            + eval_point(tape, p - Vec3::new(0.0, h, 0.0), sc)
-            + eval_point(tape, p + Vec3::new(0.0, 0.0, h), sc)
-            + eval_point(tape, p - Vec3::new(0.0, 0.0, h), sc);
+        let f0 = probe(tape, p, sc)?;
+        let sum = probe(tape, p + Vec3::new(h, 0.0, 0.0), sc)?
+            + probe(tape, p - Vec3::new(h, 0.0, 0.0), sc)?
+            + probe(tape, p + Vec3::new(0.0, h, 0.0), sc)?
+            + probe(tape, p - Vec3::new(0.0, h, 0.0), sc)?
+            + probe(tape, p + Vec3::new(0.0, 0.0, h), sc)?
+            + probe(tape, p - Vec3::new(0.0, 0.0, h), sc)?;
         // Dimensionless mean curvature measure `h * H = (avg - f0) / h`.
         let signed = ((sum / 6.0) - f0) / h * 3.0 * opts.curvature_gain;
+        if !signed.is_finite() {
+            return Err(BakeError::InvalidParameter { arg: "curvature" });
+        }
         let mapped = 0.5 + 0.5 * (signed / (1.0 + signed.abs()));
         mapped.clamp(0.0, 1.0)
     };
@@ -545,12 +606,12 @@ fn sample_sdf_surface_rgba(
     // 3. Short-range Cavity mask (1.0 = exposed surface, 0.0 = tight concave groove / seam).
     let cavity = {
         let h = opts.cavity_radius.as_m();
-        let d_n = eval_point(tape, p + n * h, sc);
+        let d_n = probe(tape, p + n * h, sc)?;
         let deficit_n = ((h - d_n) / h).clamp(0.0, 1.0);
-        let d_t0 = eval_point(tape, p + (n * 0.5 + t * 0.8660254) * h, sc);
-        let d_t1 = eval_point(tape, p + (n * 0.5 - t * 0.8660254) * h, sc);
-        let d_b0 = eval_point(tape, p + (n * 0.5 + b * 0.8660254) * h, sc);
-        let d_b1 = eval_point(tape, p + (n * 0.5 - b * 0.8660254) * h, sc);
+        let d_t0 = probe(tape, p + (n * 0.5 + t * 0.8660254) * h, sc)?;
+        let d_t1 = probe(tape, p + (n * 0.5 - t * 0.8660254) * h, sc)?;
+        let d_b0 = probe(tape, p + (n * 0.5 + b * 0.8660254) * h, sc)?;
+        let d_b1 = probe(tape, p + (n * 0.5 - b * 0.8660254) * h, sc)?;
         let ring = (((h - d_t0) / h).clamp(0.0, 1.0)
             + ((h - d_t1) / h).clamp(0.0, 1.0)
             + ((h - d_b0) / h).clamp(0.0, 1.0)
@@ -570,20 +631,24 @@ fn sample_sdf_surface_rgba(
             for i in 1..=4u8 {
                 let h = max_t * (f64::from(i) / 4.0);
                 // Inside solid, `f < 0`; `-f` is distance to nearest boundary from inside.
-                let d_in = -eval_point(tape, p - n * h, sc);
+                let d_in = -probe(tape, p - n * h, sc)?;
                 let fill = (d_in / h).clamp(0.0, 1.0);
                 acc += wt * fill;
                 w_s += wt;
                 wt *= 0.55;
             }
-            if w_s > 0.0 { (acc / w_s).clamp(0.0, 1.0) } else { 1.0 }
+            (acc / w_s).clamp(0.0, 1.0)
         }
     };
 
-    [to_u8(ao), to_u8(curvature), to_u8(cavity), to_u8(alpha)]
+    Ok([to_u8(ao), to_u8(curvature), to_u8(cavity), to_u8(alpha)])
 }
 
 fn validate_surface_params(opts: &BakeSurfaceOpts<'_, '_>) -> Result<(), BakeError> {
+    opts.local_to_field.validate()?;
+    if opts.ao_steps == 0 || opts.ao_steps > 8 {
+        return Err(BakeError::InvalidParameter { arg: "ao_steps" });
+    }
     let BakeSurfaceOpts { ao_radius, curvature_radius, curvature_gain, cavity_radius, alpha_mode, .. } = *opts;
     if !(ao_radius.as_m().is_finite() && ao_radius.as_m() > 0.0) {
         return Err(BakeError::InvalidParameter { arg: "ao_radius" });
@@ -597,10 +662,10 @@ fn validate_surface_params(opts: &BakeSurfaceOpts<'_, '_>) -> Result<(), BakeErr
     if !(cavity_radius.as_m().is_finite() && cavity_radius.as_m() > 0.0) {
         return Err(BakeError::InvalidParameter { arg: "cavity_radius" });
     }
-    if let SurfaceAlphaMode::Thickness { max_thickness } = alpha_mode
-        && !(max_thickness.as_m().is_finite() && max_thickness.as_m() > 0.0)
-    {
-        return Err(BakeError::InvalidParameter { arg: "max_thickness" });
+    if let SurfaceAlphaMode::Thickness { max_thickness } = alpha_mode {
+        if !(max_thickness.as_m().is_finite() && max_thickness.as_m() > 0.0) {
+            return Err(BakeError::InvalidParameter { arg: "max_thickness" });
+        }
     }
     Ok(())
 }
@@ -645,55 +710,61 @@ fn dilate_rgba8(
     }
     let w = width as usize;
     let h = height as usize;
-    let n = w * h;
-    let mut next_mask: V<'_, u8> = filled(n, 0u8, scratch)?;
-    let mut next_px: V<'_, u8> = filled(n * 4, 0u8, scratch)?;
-
-    for _ in 0..passes {
-        next_mask.copy_from_slice(mask);
-        next_px.copy_from_slice(pixels);
-        let mut changed = false;
-        for y in 0..h {
-            for x in 0..w {
-                let idx = y * w + x;
-                if mask[idx] != 0 {
-                    continue;
-                }
-                let mut sum = [0u32; 4];
-                let mut count = 0u32;
-                let y0 = y.saturating_sub(1);
-                let y1 = (y + 1).min(h - 1);
-                let x0 = x.saturating_sub(1);
-                let x1 = (x + 1).min(w - 1);
-                for ny in y0..=y1 {
-                    for nx in x0..=x1 {
-                        let nidx = ny * w + nx;
-                        if mask[nidx] != 0 {
-                            let off = nidx * 4;
-                            sum[0] += u32::from(pixels[off]);
-                            sum[1] += u32::from(pixels[off + 1]);
-                            sum[2] += u32::from(pixels[off + 2]);
-                            sum[3] += u32::from(pixels[off + 3]);
-                            count += 1;
-                        }
+    // 0 = unseen, 1 = available for averaging, 2 = queued. Each texel enters
+    // the queue at most once. The pixel cap keeps every offset in u32.
+    let mut queue: V<'_, u32> = Vec::new_in(scratch);
+    for i in 0..mask.len() {
+        if mask[i] == 0 && neighbours(i, w, h).any(|j| mask[j] == 1) {
+            mask[i] = 2;
+            push(&mut queue, crate::vecs::len32(i))?;
+        }
+    }
+    let mut start = 0;
+    for pass in 0..passes {
+        let end = queue.len();
+        if start == end {
+            break;
+        }
+        // All new pixels read the previous layer. Publish their colours together.
+        for &index in &queue[start..end] {
+            let i = at(index);
+            let mut sum = [0u32; 4];
+            let mut count = 0u32;
+            for j in neighbours(i, w, h) {
+                if mask[j] == 1 {
+                    for c in 0..4 {
+                        sum[c] += u32::from(pixels[4 * j + c]);
                     }
+                    count += 1;
                 }
-                if count > 0 {
-                    let off = idx * 4;
-                    next_px[off] = ((sum[0] + count / 2) / count) as u8;
-                    next_px[off + 1] = ((sum[1] + count / 2) / count) as u8;
-                    next_px[off + 2] = ((sum[2] + count / 2) / count) as u8;
-                    next_px[off + 3] = ((sum[3] + count / 2) / count) as u8;
-                    next_mask[idx] = 1;
-                    changed = true;
+            }
+            // Every queued pixel was discovered beside a published pixel.
+            for c in 0..4 {
+                pixels[4 * i + c] = ((sum[c] + count / 2) / count) as u8;
+            }
+        }
+        if pass + 1 == passes {
+            break;
+        }
+        for slot in start..end {
+            let i = at(queue[slot]);
+            mask[i] = 1;
+            for j in neighbours(i, w, h) {
+                if mask[j] == 0 {
+                    mask[j] = 2;
+                    push(&mut queue, crate::vecs::len32(j))?;
                 }
             }
         }
-        pixels.copy_from_slice(&next_px);
-        mask.copy_from_slice(&next_mask);
-        if !changed {
-            break;
-        }
+        start = end;
     }
     Ok(())
+}
+
+/// MapTarget has positive dimensions with product <= 2^28.
+fn neighbours(i: usize, w: usize, h: usize) -> impl Iterator<Item = usize> {
+    let (x, y) = (i % w, i / w);
+    (y.saturating_sub(1)..=(y + 1).min(h - 1)).flat_map(move |row| {
+        (x.saturating_sub(1)..=(x + 1).min(w - 1)).map(move |col| row * w + col)
+    })
 }

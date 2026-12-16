@@ -17,16 +17,11 @@ pub struct CheckpointId(pub u32);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CheckpointSpan {
+    id: CheckpointId,
     parts_start: u32,
-    parts_len: u32,
+    parts_end: u32,
     features_start: u32,
-    features_len: u32,
-}
-
-fn snapshot<T>(pool: &[T], start: u32, len: u32) -> Option<&[T]> {
-    let start = usize::try_from(start).ok()?;
-    let end = start.checked_add(usize::try_from(len).ok()?)?;
-    pool.get(start..end)
+    features_end: u32,
 }
 
 /// Zero-stored-allocator copy-on-write scene transaction stack over immutable [`Part`] slices.
@@ -42,6 +37,7 @@ pub struct ModelTx {
     features_pool: CompactVec<PartFeature>,
     checkpoints: CompactVec<CheckpointSpan>,
     most_checkpoints: u32,
+    next_id: Option<u32>,
 }
 
 impl ModelTx {
@@ -53,12 +49,14 @@ impl ModelTx {
             features_pool: CompactVec::new(),
             checkpoints: CompactVec::new(),
             most_checkpoints,
+            next_id: Some(0),
         }
     }
 
     /// Number of active checkpoints on the stack.
     pub fn depth(&self) -> u32 {
-        u32::try_from(self.checkpoints.len()).unwrap_or(u32::MAX)
+        // CompactVec stores its length in a u32.
+        self.checkpoints.len() as u32
     }
 
     /// Whether no checkpoints are currently saved.
@@ -69,10 +67,15 @@ impl ModelTx {
     /// Captures an immutable snapshot of `model`'s parts and features onto the transaction stack.
     pub fn checkpoint(&mut self, model: &Model<'_>) -> Result<CheckpointId, ModelError>
     using alloc: Alloc<'_> {
-        let cur_depth = self.depth();
-        if cur_depth >= self.most_checkpoints {
+        if self.depth() >= self.most_checkpoints {
             return Err(ModelError::TooManyParts { most: self.most_checkpoints });
         }
+        // A removed checkpoint id must never refer to a different snapshot after another push.
+        let id = CheckpointId(self.next_id.ok_or(ModelError::Argument {
+            function: "ModelTx::checkpoint",
+            arg: "checkpoint id",
+            accepted: "an unused u32 checkpoint id",
+        })?);
         let parts = model.parts();
         let features = model.features();
 
@@ -84,6 +87,8 @@ impl ModelTx {
             .map_err(|_| ModelError::Alloc { what: "tx features pool" })?;
         let features_len = u32::try_from(features.len())
             .map_err(|_| ModelError::Alloc { what: "tx features snapshot" })?;
+        let parts_end = parts_start.checked_add(parts_len).ok_or(ModelError::Alloc { what: "tx parts pool" })?;
+        let features_end = features_start.checked_add(features_len).ok_or(ModelError::Alloc { what: "tx features pool" })?;
 
         let prev_parts_len = self.parts_pool.len();
         let prev_feat_len = self.features_pool.len();
@@ -97,20 +102,25 @@ impl ModelTx {
             self.features_pool.truncate(prev_feat_len);
             return Err(ModelError::Alloc { what: "tx features snapshot" });
         }
-        let span = CheckpointSpan { parts_start, parts_len, features_start, features_len };
+        let span = CheckpointSpan { id, parts_start, parts_end, features_start, features_end };
         if self.checkpoints.try_push(span).is_err() {
             self.parts_pool.truncate(prev_parts_len);
             self.features_pool.truncate(prev_feat_len);
             return Err(ModelError::Alloc { what: "tx checkpoint stack" });
         }
-        Ok(CheckpointId(cur_depth))
+        self.next_id = id.0.checked_add(1);
+        Ok(id)
     }
 
     /// Returns the immutable `&[Part]` slice captured at `id`, if `id` is still live.
     pub fn snapshot_parts(&self, id: CheckpointId) -> Option<&[Part]> {
-        let idx = usize::try_from(id.0).ok()?;
-        let span = self.checkpoints.as_slice().get(idx)?;
-        snapshot(self.parts_pool.as_slice(), span.parts_start, span.parts_len)
+        let stack = self.checkpoints.as_slice();
+        let idx = match stack.binary_search_by_key(&id, |span| span.id) {
+            Ok(at) => at,
+            Err(_) => return None,
+        };
+        let span = stack.get(idx)?;
+        self.parts_pool.as_slice().get(span.parts_start as usize..span.parts_end as usize)
     }
 
     fn restore(
@@ -121,38 +131,27 @@ impl ModelTx {
         arg: &'static str,
     ) -> Result<(), ModelError> {
         let invalid = || ModelError::Argument { function, arg, accepted: "a valid checkpoint slice" };
-        let parts = snapshot(self.parts_pool.as_slice(), span.parts_start, span.parts_len).ok_or_else(invalid)?;
-        let features = snapshot(self.features_pool.as_slice(), span.features_start, span.features_len).ok_or_else(invalid)?;
+        let parts = self.parts_pool.as_slice().get(span.parts_start as usize..span.parts_end as usize).ok_or_else(invalid)?;
+        let features = self.features_pool.as_slice().get(span.features_start as usize..span.features_end as usize).ok_or_else(invalid)?;
         model.restore_snapshot(parts, features)
     }
 
     /// Restores `model` to checkpoint `id` and discards any checkpoints created after `id`
     /// (keeping `id` on top of the stack so it can be rolled back to again).
     pub fn rollback(&mut self, model: &mut Model<'_>, id: CheckpointId) -> Result<(), ModelError> {
-        let idx = usize::try_from(id.0).map_err(|_| ModelError::Argument {
+        let stack = self.checkpoints.as_slice();
+        let idx = stack.binary_search_by_key(&id, |span| span.id).map_err(|_| ModelError::Argument {
             function: "ModelTx::rollback",
             arg: "id",
             accepted: "a live CheckpointId",
         })?;
-        let Some(&span) = self.checkpoints.as_slice().get(idx) else {
-            return Err(ModelError::Argument {
-                function: "ModelTx::rollback",
-                arg: "id",
-                accepted: "a live CheckpointId",
-            });
-        };
+        let span = stack[idx];
         self.restore(model, span, "ModelTx::rollback", "id")?;
 
         // Truncate strictly newer checkpoints while keeping `id` intact.
-        let keep_parts = usize::try_from(span.parts_start)
-            .unwrap_or(0)
-            .saturating_add(usize::try_from(span.parts_len).unwrap_or(0));
-        let keep_feats = usize::try_from(span.features_start)
-            .unwrap_or(0)
-            .saturating_add(usize::try_from(span.features_len).unwrap_or(0));
         self.checkpoints.truncate(idx + 1);
-        self.parts_pool.truncate(keep_parts);
-        self.features_pool.truncate(keep_feats);
+        self.parts_pool.truncate(span.parts_end as usize);
+        self.features_pool.truncate(span.features_end as usize);
         Ok(())
     }
 
@@ -160,21 +159,14 @@ impl ModelTx {
     ///
     /// Returns `Ok(true)` if a checkpoint was popped and restored, or `Ok(false)` if empty.
     pub fn undo(&mut self, model: &mut Model<'_>) -> Result<bool, ModelError> {
-        let len = self.checkpoints.len();
-        if len == 0 {
-            return Ok(false);
-        }
-        let top_idx = len - 1;
-        let Some(&span) = self.checkpoints.as_slice().get(top_idx) else {
+        let Some(&span) = self.checkpoints.as_slice().last() else {
             return Ok(false);
         };
         self.restore(model, span, "ModelTx::undo", "top")?;
 
-        let prev_parts = usize::try_from(span.parts_start).unwrap_or(0);
-        let prev_feats = usize::try_from(span.features_start).unwrap_or(0);
-        self.checkpoints.truncate(top_idx);
-        self.parts_pool.truncate(prev_parts);
-        self.features_pool.truncate(prev_feats);
+        self.checkpoints.truncate(self.checkpoints.len() - 1);
+        self.parts_pool.truncate(span.parts_start as usize);
+        self.features_pool.truncate(span.features_start as usize);
         Ok(true)
     }
 

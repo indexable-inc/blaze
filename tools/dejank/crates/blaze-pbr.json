@@ -1,0 +1,46 @@
+{
+  "crate": "blaze-pbr",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3916,
+  "fixed": [
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Eliminate NaN/Inf/div-by-zero propagation and framebuffer/texture OOB/overflow across BRDF, IBL, bloom, denoise, texture, tonemap, smart, and cc0",
+      "mechanism": "Added shared material/roughness/anisotropy/Fresnel/dot-product bounds with positive denominators in brdf, normalized environment basis and bounded IBL radiance in env, validated complete pixel/RGBA footprints using checked multiplication and division before allocation or slicing in bloom/denoise/texture/cc0, sanitized nonfinite HDR pixels and guides before filtering, bounded lattice coordinates and scaled normals before normalization, bounded HDR exposure/radiance in tonemap, bounded smart material blend inputs, and ensured exhaustive material variant matching.",
+      "files": [
+        "crates/blaze-pbr/src/bloom.rs",
+        "crates/blaze-pbr/src/brdf.rs",
+        "crates/blaze-pbr/src/cc0.rs",
+        "crates/blaze-pbr/src/denoise.rs",
+        "crates/blaze-pbr/src/env.rs",
+        "crates/blaze-pbr/src/smart.rs",
+        "crates/blaze-pbr/src/texture.rs",
+        "crates/blaze-pbr/src/tonemap.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P3",
+      "summary": "Frame-size mismatches reuse AllocFailure::CapacityOverflow with context; invalid texture views keep documented opaque-white fallback",
+      "files": [
+        "crates/blaze-pbr/src/bloom.rs",
+        "crates/blaze-pbr/src/texture.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "BRDF math, IBL sampling, procedural CC0/smart materials, and HDR post-processing belong together in one reusable #![no_std] rendering crate."
+  },
+  "conclusions": [
+    "Bloom and denoising perform bounded linear work in pixel count; texture reads follow validated RGBA bounds (#3916).",
+    "Procedural material enums are matched exhaustively and CAD-facing public signatures are preserved (#3916).",
+    "Zero open P0/P1 issues remain after static audit and clean adversarial diff review (#3916)."
+  ]
+}

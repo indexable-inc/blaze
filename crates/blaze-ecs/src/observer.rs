@@ -3,7 +3,7 @@
 
 use core::fmt;
 
-use blaze_own::cap::{FlatSet as CapFlatSet, Vec as CapVec};
+use blaze_own::cap::{BTreeSet, Vec as CapVec};
 use blaze_own::{Alloc, Box as OwnBox, DropWith};
 
 use super::error::EcsError;
@@ -14,7 +14,7 @@ use super::query::QueryTerm;
 pub const DEFAULT_OBSERVER_CAP: usize = 4096;
 
 /// Lifecycle event kind observed by an [`Observer`] or [`Monitor`].
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum EventKind {
     /// Fired when a component, tag, or pair is newly added to an entity.
     OnAdd,
@@ -147,7 +147,7 @@ impl<'a, C: crate::guarded::ReleaseIn<'a>> DropWith<C> for Observer<'a> {
 pub(crate) struct Monitor<'a> {
     pub(crate) terms: CapVec<QueryTerm>,
     pub(crate) include_prefabs: bool,
-    pub(crate) matched: CapFlatSet<Entity>,
+    pub(crate) matched: BTreeSet<Entity>,
     pub(crate) max_events: usize,
     pub(crate) dropped_events: usize,
     pub(crate) records: CapVec<Event>,
@@ -165,7 +165,7 @@ impl<'a> Monitor<'a> {
         Self {
             terms,
             include_prefabs,
-            matched: CapFlatSet::new(),
+            matched: BTreeSet::new(),
             max_events,
             dropped_events: 0,
             records: CapVec::new(),
@@ -181,6 +181,10 @@ impl<'a> Monitor<'a> {
     using alloc: Alloc<'_> {
         if self.matched.contains(&entity) == now_matches {
             return Ok(());
+        }
+        // A failed allocation must leave membership unchanged for retries.
+        if self.records.len() < self.max_events {
+            self.records.try_reserve(1)?;
         }
         let kind = if now_matches {
             let _ = self.matched.try_insert(entity).map_err(|r| EcsError::Alloc(r.why))?;
@@ -206,7 +210,7 @@ impl<'a, C: crate::guarded::ReleaseIn<'a>> DropWith<C> for Monitor<'a> {
         let Self { callback, terms, matched, records, .. } = self;
         drop(callback);
         cx.buffer(terms);
-        cx.buffer(matched.into_vec());
+        cx.set(matched);
         cx.buffer(records);
     }
 }

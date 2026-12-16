@@ -69,6 +69,10 @@ impl<'w, P: Put> Json<'w, P> {
         }
         let bit = 1u64 << self.depth;
         if self.written & bit != 0 {
+            if self.depth == 0 {
+                self.fail(JsonFault::Misplaced);
+                return false;
+            }
             self.out.put_byte(b',');
         }
         self.written |= bit;
@@ -217,7 +221,7 @@ impl<'w, P: Put> Json<'w, P> {
         if let Some(fault) = self.fault {
             return Err(fault);
         }
-        if self.depth != 0 || self.after_key {
+        if self.depth != 0 || self.after_key || self.written & 1 == 0 {
             return Err(JsonFault::Unbalanced);
         }
         Ok(())

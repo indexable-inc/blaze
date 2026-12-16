@@ -715,7 +715,9 @@ fn no_interference_assembly_prunes_broad_phase_and_finds_witness_pair() {
             let msg = format!("{}", Shown(&res_bad.verdict));
             assert!(msg.contains("p1 and p3"), "unexpected Show message: {msg}");
         }
-        other => panic!("expected Verdict::Found for pair (1, 3), got {other:?}"),
+        Verdict::Pass | Verdict::Unknown(_) => {
+            panic!("expected Verdict::Found for pair (1, 3), got {:?}", res_bad.verdict);
+        }
     }
 }
 
@@ -747,7 +749,9 @@ fn overhang_check_cube_passes_and_t_overhang_fails() {
             let msg = format!("{}", Shown(&res_tee.verdict));
             assert!(msg.contains("overhang of 90 deg"), "unexpected Show output: {msg}");
         }
-        other => panic!("T-overhang must fail overhang_check, got {other:?}"),
+        Verdict::Pass | Verdict::Unknown(_) => {
+            panic!("T-overhang must fail overhang_check, got {:?}", res_tee.verdict);
+        }
     }
 
     // Translating the part preserves its overhang CheckKey.
@@ -831,7 +835,9 @@ fn draft_angle_check_cone_passes_box_and_undercut_fail() {
             assert!(!f.undercut, "9.46 deg frustum is insufficient draft, not undercut");
             assert!((f.angle.as_degrees() - 9.4623).abs() < 0.5, "unexpected angle {}", f.angle.as_degrees());
         }
-        other => panic!("expected insufficient draft at 15 deg, got {other:?}"),
+        Verdict::Pass | Verdict::Unknown(_) => {
+            panic!("expected insufficient draft at 15 deg, got {:?}", fail_15.verdict);
+        }
     }
 
     // 2) Vertical box (0° draft on side walls): fails at 2°.
@@ -846,7 +852,9 @@ fn draft_angle_check_cone_passes_box_and_undercut_fail() {
             let msg = format!("{}", Shown(&fail_box.verdict));
             assert!(msg.contains("insufficient draft"), "unexpected Show output: {msg}");
         }
-        other => panic!("vertical box must fail draft check, got {other:?}"),
+        Verdict::Pass | Verdict::Unknown(_) => {
+            panic!("vertical box must fail draft check, got {:?}", fail_box.verdict);
+        }
     }
 
     // 3) Inverted cone (bottom 15 mm, top 20 mm, height 30 mm -> ~-9.46° undercut): fails with undercut = true!
@@ -863,7 +871,9 @@ fn draft_angle_check_cone_passes_box_and_undercut_fail() {
             let msg = format!("{}", Shown(&fail_uc.verdict));
             assert!(msg.contains("undercut of"), "unexpected Show output: {msg}");
         }
-        other => panic!("inverted cone must fail draft check as undercut, got {other:?}"),
+        Verdict::Pass | Verdict::Unknown(_) => {
+            panic!("inverted cone must fail draft check as undercut, got {:?}", fail_uc.verdict);
+        }
     }
 }
 

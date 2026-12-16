@@ -1,0 +1,102 @@
+{
+  "crate": "blaze-ecs",
+  "status": "dirty",
+  "wave": 1,
+  "last_pr": 3916,
+  "fixed": [
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P0",
+      "summary": "Make snapshot replay atomic via staged World construction and preflight validation",
+      "mechanism": "Validated snapshot records, codecs, references, hierarchy, counts, flags, payloads, and versioned custom OneOf scopes up front; staged full replay into a fresh World (preserving component codecs, table prefixes, retired handles, with-rules, monitors, observers, and template rules) and swapped atomically only on Ok so mid-replay allocation or codec failure leaves the destination World untouched.",
+      "files": [
+        "crates/blaze-ecs/src/snapshot.rs",
+        "crates/blaze-ecs/src/world.rs",
+        "crates/blaze-ecs/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Prevent entity generation-wrap ABA, reserved-entity despawn corruption, column transition skew, and disabled-component/sparse leaks",
+      "mechanism": "Retired exhausted u32::MAX entity generations instead of wrapping, rejected reserved-entity despawns with exhaustive EcsError handling, reserved parallel column storage before moving source rows with rollback on failure, enforced strictly ordered archetype IDs and checked row access, applied consistent disabled-component masks across dense/sparse queries and chunks, advanced cached query sync progress per completed table, and propagated sparse/reflected change ticks.",
+      "files": [
+        "crates/blaze-ecs/src/column.rs",
+        "crates/blaze-ecs/src/error.rs",
+        "crates/blaze-ecs/src/fetch.rs",
+        "crates/blaze-ecs/src/query.rs",
+        "crates/blaze-ecs/src/query_dsl.rs",
+        "crates/blaze-ecs/src/reflect.rs",
+        "crates/blaze-ecs/src/table.rs",
+        "crates/blaze-ecs/src/world.rs"
+      ]
+    },
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Eliminate quadratic table-transition, cascade-delete, observer, pipeline, and graph-layout cliffs; harden reactive/prefab/UI invariants",
+      "mechanism": "Indexed table transition edges, incoming relationships, observer subscriptions, pipeline reader/writer dependencies, and graph adjacency; added visited sets, batched cleanup, memoized hierarchy depth, iterative implication processing, staged prefab/reactive/mirror updates with rollback, generation-aware Explorer selection, strict browser input decoding, bounded repulsion sampling, and finite-coordinate GPU record guards.",
+      "files": [
+        "crates/blaze-ecs/src/explorer.rs",
+        "crates/blaze-ecs/src/guarded.rs",
+        "crates/blaze-ecs/src/observer.rs",
+        "crates/blaze-ecs/src/pipeline.rs",
+        "crates/blaze-ecs/src/reactive.rs",
+        "crates/blaze-ecs/src/table.rs",
+        "crates/blaze-ecs/src/ui/graph.rs",
+        "crates/blaze-ecs/src/ui/mod.rs",
+        "crates/blaze-ecs/src/world.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Split explorer and UI presentation modules into a separate client crate and modularize query_dsl parser vs executor",
+      "files": [
+        "crates/blaze-ecs/src/explorer.rs",
+        "crates/blaze-ecs/src/ui/mod.rs",
+        "crates/blaze-ecs/src/ui/graph.rs",
+        "crates/blaze-ecs/src/query_dsl.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P2",
+      "summary": "Multi-term monitor scans, target-only wildcard matching, shuffled flat-map mutations, and cached-query schema reuse assumptions",
+      "files": [
+        "crates/blaze-ecs/src/observer.rs",
+        "crates/blaze-ecs/src/query.rs",
+        "crates/blaze-ecs/src/world.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P2",
+      "summary": "External reactive effects may repeat if dependency allocation fails after callback execution; legacy bare-slot explorer requests address current slot occupant",
+      "files": [
+        "crates/blaze-ecs/src/reactive.rs",
+        "crates/blaze-ecs/src/explorer.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": false,
+    "split_candidates": [
+      "crates/blaze-ecs/src/explorer.rs",
+      "crates/blaze-ecs/src/ui/",
+      "crates/blaze-ecs/src/query_dsl.rs"
+    ],
+    "notes": "Zero P0/P1 defects remain after H53 (#3916), but status stays dirty because explorer presentation and graph UI belong in a separate client crate rather than the core ECS crate; query_dsl parser can also split internally."
+  },
+  "conclusions": [
+    "Core retains #![no_std] and #![forbid(unsafe_code)]; typed columns use safe typed storage and checked downcasts preserving alignment, ZST, and drop semantics (#3916).",
+    "Exhausted u32::MAX entity generations are permanently retired against ABA (#3916).",
+    "Snapshot replay is atomic via staged World construction and swap-on-success; v1 remains readable and v2 preserves custom OneOf scopes (#3916).",
+    "Zero open P0/P1 issues remain after static audit and adversarial diff review (#3916); crate stays dirty solely pending placement split of explorer/UI."
+  ]
+}

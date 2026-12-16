@@ -17,9 +17,17 @@ use blaze_math::{Vec2, Vec3, cos, sin};
 use blaze_own::{Alloc, AllocFailure, Vec};
 
 use crate::grain::FabricGrain;
-use crate::mesh2d::{ClothMesh, PanelSlice, recompute_normals, sample_panel_frame};
+use crate::mesh2d::{ClothMesh, Mesh2DError, PanelSlice, recompute_normals, sample_panel_frame};
 use crate::pattern::{HardwareKind, HardwareMount, PatternSet, SurfacePatchSpec};
-use crate::push;
+use crate::{ClothError, push};
+
+pub(crate) fn finite_point(p: Vec3) -> bool {
+    p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
+}
+
+pub(crate) fn finite_uv(p: Vec2) -> bool {
+    p.x.is_finite() && p.y.is_finite()
+}
 
 /// Semantic kind of a named garment panel or tailoring detail inside [`GarmentMesh`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -119,6 +127,25 @@ impl<'a> GarmentMesh<'a> {
         }
     }
 
+    /// Empty weld metadata denotes identity. Otherwise every index resolves in one hop.
+    pub(crate) fn valid_topology(&self) -> bool {
+        let n = self.positions.len();
+        n <= u32::MAX as usize
+            && self.triangles.len() <= u32::MAX as usize
+            && self.positions.iter().all(|&p| finite_point(p))
+            && (self.weld_rep.is_empty() || (self.weld_rep.len() == n
+                && self.weld_rep.iter().enumerate().all(|(i, &r)| {
+                    (r as usize) <= i && self.weld_rep[r as usize] == r
+                })))
+            && self.triangles.iter().all(|tri| tri.iter().all(|&v| (v as usize) < n))
+    }
+
+    pub(crate) fn valid_panel_assignments(&self) -> bool {
+        self.tri_panel.len() == self.triangles.len()
+            && self.panels.iter().enumerate().all(|(i, p)| p.id as usize == i)
+            && self.tri_panel.iter().all(|&id| (id as usize) < self.panels.len())
+    }
+
     pub(crate) fn append_vertex(
         &mut self,
         position: Vec3,
@@ -128,6 +155,19 @@ impl<'a> GarmentMesh<'a> {
         anchor: Option<Vec3>,
         weld: u32,
     ) -> Result<(), AllocFailure> {
+        // u32::MAX is reserved for the unmapped vertex in the rim maps.
+        if self.positions.len() >= u32::MAX as usize {
+            return Err(AllocFailure::CapacityOverflow {
+                what: "garment vertex index", len: self.positions.len(), additional: 1,
+            });
+        }
+        self.positions.try_reserve(1)?;
+        self.normals.try_reserve(1)?;
+        self.uvs.try_reserve(1)?;
+        self.rest_pos_m.try_reserve(1)?;
+        self.colors.try_reserve(1)?;
+        self.rigid_anchor.try_reserve(1)?;
+        self.weld_rep.try_reserve(1)?;
         push(&mut self.positions, position)?;
         push(&mut self.normals, normal)?;
         push(&mut self.uvs, uv)?;
@@ -144,6 +184,17 @@ impl<'a> GarmentMesh<'a> {
         layer: u8,
         panel: Option<u16>,
     ) -> Result<(), AllocFailure> {
+        if self.triangles.len() >= u32::MAX as usize {
+            return Err(AllocFailure::CapacityOverflow {
+                what: "garment triangle index", len: self.triangles.len(), additional: 1,
+            });
+        }
+        self.triangles.try_reserve(1)?;
+        self.tri_fabric.try_reserve(1)?;
+        self.tri_layer.try_reserve(1)?;
+        if panel.is_some() {
+            self.tri_panel.try_reserve(1)?;
+        }
         push(&mut self.triangles, tri)?;
         push(&mut self.tri_fabric, fabric)?;
         push(&mut self.tri_layer, layer)?;
@@ -162,14 +213,8 @@ impl<'a> GarmentMesh<'a> {
         panel: u16,
     ) -> Result<(), AllocFailure> {
         let (first, second) = if flip { ([a, c, b], [a, d, c]) } else { ([a, b, c], [a, c, d]) };
-        push(&mut self.triangles, first)?;
-        push(&mut self.triangles, second)?;
-        push(&mut self.tri_fabric, fabric)?;
-        push(&mut self.tri_fabric, fabric)?;
-        push(&mut self.tri_layer, layer)?;
-        push(&mut self.tri_layer, layer)?;
-        push(&mut self.tri_panel, panel)?;
-        push(&mut self.tri_panel, panel)
+        self.append_triangle(first, fabric, layer, Some(panel))?;
+        self.append_triangle(second, fabric, layer, Some(panel))
     }
 
     /// Register a new named panel in [`GarmentMesh::panels`] and return its assigned panel ID.
@@ -181,7 +226,9 @@ impl<'a> GarmentMesh<'a> {
         fabric_idx: u16,
         host_panel: Option<&'static str>,
     ) -> Result<u16, AllocFailure> {
-        let id = self.panels.len() as u16;
+        let id = u16::try_from(self.panels.len()).map_err(|_| AllocFailure::CapacityOverflow {
+            what: "garment panel index", len: self.panels.len(), additional: 1,
+        })?;
         push(&mut self.panels, PanelMeta { id, name, kind, layer, fabric_idx, host_panel })?;
         Ok(id)
     }
@@ -200,9 +247,96 @@ impl<'a> GarmentMesh<'a> {
         patterns: &PatternSet<'_>,
         solidify_rim_rings: u32,
         scratch: Alloc<'_>,
-    ) -> Result<(), AllocFailure> {
+    ) -> Result<(), Mesh2DError> {
+        cloth.validate_topology(patterns)?;
+        let v = self.positions.len();
+        let t = self.triangles.len();
+        let p = self.panels.len();
+        if !self.valid_topology() || !self.valid_panel_assignments()
+            || self.normals.len() != v || self.uvs.len() != v || self.rest_pos_m.len() != v
+            || self.colors.len() != v || self.rigid_anchor.len() != v || self.weld_rep.len() != v
+            || self.tri_fabric.len() != t || self.tri_layer.len() != t
+        {
+            return Err(Mesh2DError::InvalidTopology);
+        }
+        // An append can fail between any two column writes. Publish a complete layer or
+        // restore every column to its original length, including lazily registered rims.
+        let result = self.emit_layer(cloth, patterns, solidify_rim_rings, scratch).and_then(|()| {
+            if !self.positions[v..].iter().all(|&x| finite_point(x))
+                || !self.normals[v..].iter().all(|&x| finite_point(x))
+                || !self.uvs[v..].iter().all(|&x| finite_uv(x))
+                || !self.rest_pos_m[v..].iter().all(|&x| finite_uv(x))
+                || !self.rigid_anchor[v..].iter().flatten().all(|&x| finite_point(x))
+            {
+                return Err(Mesh2DError::InvalidInput { what: "non-finite draped layer" });
+            }
+            Ok(())
+        });
+        if result.is_err() {
+            self.positions.truncate(v);
+            self.normals.truncate(v);
+            self.uvs.truncate(v);
+            self.rest_pos_m.truncate(v);
+            self.colors.truncate(v);
+            self.rigid_anchor.truncate(v);
+            self.weld_rep.truncate(v);
+            self.triangles.truncate(t);
+            self.tri_fabric.truncate(t);
+            self.tri_layer.truncate(t);
+            self.tri_panel.truncate(t);
+            self.panels.truncate(p);
+        }
+        result
+    }
+
+    fn emit_layer(
+        &mut self,
+        cloth: &ClothMesh<'_>,
+        patterns: &PatternSet<'_>,
+        solidify_rim_rings: u32,
+        scratch: Alloc<'_>,
+    ) -> Result<(), Mesh2DError> {
         let n_src = cloth.pos.len();
-        let base_v = self.positions.len() as u32;
+        let base_v = u32::try_from(self.positions.len()).map_err(|_| Mesh2DError::SizeOverflow)?;
+        let count = u32::try_from(n_src).map_err(|_| Mesh2DError::SizeOverflow)?;
+        base_v.checked_add(count).ok_or(Mesh2DError::SizeOverflow)?;
+        if cloth.weld_rep.iter().enumerate().any(|(i, &r)| r as usize > i)
+            || !cloth.pos.iter().all(|&p| finite_point(p))
+            || !cloth.normals.iter().all(|&p| finite_point(p))
+            || !cloth.rest_uv_m.iter().all(|&p| finite_uv(p))
+            || !cloth.seam_depth_m.iter().all(|d| d.is_finite())
+            || !cloth.inv_mass.iter().all(|w| w.is_finite())
+        {
+            return Err(Mesh2DError::InvalidInput { what: "draped vertex or weld" });
+        }
+        let mut grains = Vec::new_in(scratch);
+        for spec in patterns.panels.iter() {
+            push(&mut grains, (spec.name, spec.grain))?;
+        }
+        grains.sort_unstable_by_key(|&(name, _)| name);
+        for pair in grains.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                return Err(Mesh2DError::DuplicatePanel { panel: pair[0].0 });
+            }
+        }
+        let mut hosts = Vec::new_in(scratch);
+        for (idx, panel) in cloth.panels.iter().enumerate() {
+            push(&mut hosts, (panel.name, idx))?;
+        }
+        hosts.sort_unstable();
+        for pair in hosts.windows(2) {
+            if pair[0].0 == pair[1].0 {
+                return Err(Mesh2DError::DuplicatePanel { panel: pair[0].0 });
+            }
+        }
+        let host = |name: &'static str| -> Result<Option<usize>, Mesh2DError> {
+            match hosts.binary_search_by(|&(key, _)| key.cmp(name)) {
+                Ok(idx) => Ok(Some(hosts[idx].1)),
+                Err(_) if grains.binary_search_by(|&(key, _)| key.cmp(name)).is_ok() => Ok(None),
+                Err(_) => Err(Mesh2DError::MissingPanel { name }),
+            }
+        };
+        let valid_fabric = |idx: usize| idx <= u16::MAX as usize && idx < patterns.fabrics.len();
 
         // Register one PatternPiece PanelMeta per PanelSlice and cache each panel's FabricGrain.
         let mut panel_id_map = Vec::new_in(scratch);
@@ -216,20 +350,30 @@ impl<'a> GarmentMesh<'a> {
                 None,
             )?;
             push(&mut panel_id_map, pid)?;
-            let grain = patterns
-                .find_panel(pslice.name)
-                .map(|(_, spec)| spec.grain)
-                .unwrap_or(FabricGrain::STRAIGHT);
+            let idx = grains.binary_search_by(|&(name, _)| name.cmp(pslice.name))
+                .map_err(|_| Mesh2DError::MissingPanel { name: pslice.name })?;
+            let grain = grains[idx].1;
+            if !grain.grain_angle_rad.is_finite() || !grain.uv_rotation_rad.is_finite()
+                || !grain.uv_scale.iter().chain(grain.uv_offset.iter()).all(|x| x.is_finite())
+            {
+                return Err(Mesh2DError::InvalidInput { what: "panel grain transform" });
+            }
             push(&mut panel_grains, grain)?;
         }
 
         // 1. Copy outer surface vertices with flat-felled seam trench relief + subtle deterministic
         //    seam micro-puckering evaluated strictly on the canonical welded root `r` so UV-split
         //    left/right seam twins stay bit-for-bit coincident (`0.000 mm` gap)!
+        let mut seam_depth = Vec::new_in(scratch);
+        seam_depth.try_extend_from_slice(&cloth.seam_depth_m)?;
+        for (i, &root) in cloth.weld_rep.iter().enumerate() {
+            let r = root as usize;
+            seam_depth[r] = seam_depth[r].max(cloth.seam_depth_m[i]);
+        }
         for i in 0..n_src {
             let r = cloth.weld_rep[i] as usize;
             let nrm = cloth.normals[r];
-            let trench = cloth.seam_depth_m[r].max(cloth.seam_depth_m[i]);
+            let trench = seam_depth[r];
             let uv_m_pt = cloth.rest_uv_m[i];
             let uv_m_rep = cloth.rest_uv_m[r];
             // Evaluate pucker strictly from canonical root `uv_m_rep` so both sides of a sewn seam
@@ -240,12 +384,9 @@ impl<'a> GarmentMesh<'a> {
                 0.0
             };
             let p = cloth.pos[r] - nrm * (trench - pucker);
-            let fab = patterns.fabrics.get(cloth.vert_fabric[i] as usize);
-            let uv_m = fab.map(|f| f.uv_meters.as_m()).unwrap_or(0.25).max(1e-4);
-            let grain = panel_grains
-                .get(cloth.vert_panel[i] as usize)
-                .copied()
-                .unwrap_or(FabricGrain::STRAIGHT);
+            let fab = &patterns.fabrics[cloth.vert_fabric[i] as usize];
+            let uv_m = fab.uv_meters.as_m().max(1e-4);
+            let grain = panel_grains[cloth.vert_panel[i] as usize];
             let uv = grain.to_texture_uv(uv_m_pt, uv_m);
             let rest_grain = grain.to_grain_rest(uv_m_pt);
 
@@ -280,15 +421,27 @@ impl<'a> GarmentMesh<'a> {
 
         // 3. Build 3D pockets, flaps, storm plackets cleanly from the single-sided outer surface.
         for patch in patterns.patches.iter() {
-            if let Some(pslice) = cloth.panels.iter().find(|p| p.name == patch.panel) {
-                self.append_surface_patch(cloth, pslice, patch, patterns)?;
+            // Attachments for other dressing layers are intentionally omitted.
+            if let Some(idx) = host(patch.panel)? {
+                if !valid_fabric(patch.fabric_idx)
+                    || !valid_fabric(patch.flap_fabric_idx.unwrap_or(patch.fabric_idx))
+                    || ![patch.s_min, patch.s_max, patch.t_min, patch.t_max, patch.flap_fraction,
+                        patch.bottom_chamfer].iter().all(|x| (0.0..=1.0).contains(x))
+                    || patch.bottom_chamfer > 0.5 || patch.s_min >= patch.s_max || patch.t_min >= patch.t_max
+                {
+                    return Err(Mesh2DError::InvalidInput { what: "surface patch dimensions or fabric" });
+                }
+                self.append_surface_patch(cloth, &cloth.panels[idx], patch, patterns)?;
             }
         }
 
         // 4. Mount rigid hardware (snaps, zipper pull/rail, belt buckle) in draped (T, B, N) frames.
         for hw in patterns.hardware.iter() {
-            if let Some(pslice) = cloth.panels.iter().find(|p| p.name == hw.panel) {
-                self.append_hardware(cloth, pslice, hw, patterns)?;
+            if let Some(idx) = host(hw.panel)? {
+                if !valid_fabric(hw.fabric_idx) || !hw.s.is_finite() || !hw.t.is_finite() {
+                    return Err(Mesh2DError::InvalidInput { what: "hardware mount or fabric" });
+                }
+                self.append_hardware(cloth, &cloth.panels[idx], hw)?;
             }
         }
 
@@ -306,24 +459,44 @@ impl<'a> GarmentMesh<'a> {
         let n_src = cloth.pos.len();
         // Compute graph distance (in edge hops) from any open border vertex via deterministic BFS.
         let mut border_dist = Vec::new_in(scratch);
+        let mut queue = Vec::new_in(scratch);
+        let mut first = Vec::new_in(scratch);
         for i in 0..n_src {
             let r = cloth.weld_rep[i] as usize;
-            let d = if cloth.is_open_border[i] || cloth.is_open_border[r] { 0u32 } else { u32::MAX };
-            push(&mut border_dist, d)?;
+            let border = cloth.is_open_border[i] || cloth.is_open_border[r];
+            push(&mut border_dist, if border { 0u32 } else { u32::MAX })?;
+            push(&mut first, usize::MAX)?;
+            if border {
+                push(&mut queue, i)?;
+            }
         }
-        // Propagate `rim_rings` steps across triangles.
-        for step in 0..rim_rings {
-            for &[a, b, c] in cloth.triangles.iter() {
-                let da = border_dist[a as usize];
-                let db = border_dist[b as usize];
-                let dc = border_dist[c as usize];
-                let m = da.min(db).min(dc);
-                if m == step {
-                    let next = step + 1;
-                    if border_dist[a as usize] > next { border_dist[a as usize] = next; }
-                    if border_dist[b as usize] > next { border_dist[b as usize] = next; }
-                    if border_dist[c as usize] > next { border_dist[c as usize] = next; }
+        // Each incidence is linked once, and visited at most once. Even a request for
+        // u32::MAX rings terminates when the connected component has been exhausted.
+        let mut next = Vec::new_in(scratch);
+        for tri in cloth.triangles.iter() {
+            for &v in tri {
+                let slot = next.len();
+                push(&mut next, first[v as usize])?;
+                first[v as usize] = slot;
+            }
+        }
+        let mut cursor = 0;
+        while cursor < queue.len() {
+            let v = queue[cursor];
+            cursor += 1;
+            let d = border_dist[v];
+            if d >= rim_rings {
+                break;
+            }
+            let mut slot = first[v];
+            while slot != usize::MAX {
+                for &u in &cloth.triangles[slot / 3] {
+                    if border_dist[u as usize] == u32::MAX {
+                        border_dist[u as usize] = d + 1;
+                        push(&mut queue, u as usize)?;
+                    }
                 }
+                slot = next[slot];
             }
         }
 
@@ -338,21 +511,18 @@ impl<'a> GarmentMesh<'a> {
         }
 
         for i in 0..n_src {
-            if border_dist[i] <= rim_rings {
+            if border_dist[i] != u32::MAX && border_dist[i] <= rim_rings {
                 let r = cloth.weld_rep[i] as usize;
                 let nrm = cloth.normals[r];
-                let fab = patterns.fabrics.get(cloth.vert_fabric[i] as usize);
-                let thick = fab.map(|f| f.thickness.as_m()).unwrap_or(0.0016);
-                let uv_m = fab.map(|f| f.uv_meters.as_m()).unwrap_or(0.25).max(1e-4);
-                let grain = panel_grains
-                    .get(cloth.vert_panel[i] as usize)
-                    .copied()
-                    .unwrap_or(FabricGrain::STRAIGHT);
+                let fab = &patterns.fabrics[cloth.vert_fabric[i] as usize];
+                let thick = fab.thickness.as_m();
+                let uv_m = fab.uv_meters.as_m().max(1e-4);
+                let grain = panel_grains[cloth.vert_panel[i] as usize];
                 let uv = grain.to_texture_uv(cloth.rest_uv_m[i], uv_m);
                 let rest_grain = grain.to_grain_rest(cloth.rest_uv_m[i]);
                 let p_out = cloth.pos[r] - nrm * cloth.seam_depth_m[i];
                 // Taper inner thickness smoothly to 0 at the inner rim edge so there is no step!
-                let taper = 1.0 - (border_dist[i] as f64 / ((rim_rings + 1) as f64)) * 0.35;
+                let taper = 1.0 - (border_dist[i] as f64 / (rim_rings as f64 + 1.0)) * 0.35;
                 let p_in = p_out - nrm * (thick * taper);
 
                 let oi = self.positions.len() as u32;
@@ -368,7 +538,7 @@ impl<'a> GarmentMesh<'a> {
         // Lazily register one RimLining PanelMeta per panel that emits rim-solidified triangles.
         let mut rim_panel_ids = Vec::new_in(scratch);
         for _ in 0..cloth.panels.len() {
-            push(&mut rim_panel_ids, u16::MAX)?;
+            push(&mut rim_panel_ids, None)?;
         }
 
         // Emit reversed inner-facing triangles within `rim_rings` of open borders.
@@ -380,7 +550,9 @@ impl<'a> GarmentMesh<'a> {
                 let p_idx = cloth.tri_panel[ti] as usize;
                 let panel = cloth.panels[p_idx];
                 let inner_fab = panel.lining_fabric_idx.unwrap_or(panel.fabric_idx) as u16;
-                let rim_pid = if rim_panel_ids[p_idx] == u16::MAX {
+                let rim_pid = if let Some(id) = rim_panel_ids[p_idx] {
+                    id
+                } else {
                     let id = self.register_panel(
                         panel.name,
                         PanelKind::RimLining,
@@ -388,10 +560,8 @@ impl<'a> GarmentMesh<'a> {
                         inner_fab,
                         Some(panel.name),
                     )?;
-                    rim_panel_ids[p_idx] = id;
+                    rim_panel_ids[p_idx] = Some(id);
                     id
-                } else {
-                    rim_panel_ids[p_idx]
                 };
                 self.append_triangle([ia, ic, ib], inner_fab, panel.layer, Some(rim_pid))?;
             }
@@ -414,7 +584,9 @@ impl<'a> GarmentMesh<'a> {
                 if ou == u32::MAX || ov == u32::MAX || iu == u32::MAX || iv == u32::MAX {
                     return Ok(());
                 }
-                let rim_pid = if rim_panel_ids[p_idx] == u16::MAX {
+                let rim_pid = if let Some(id) = rim_panel_ids[p_idx] {
+                    id
+                } else {
                     let id = s.register_panel(
                         panel.name,
                         PanelKind::RimLining,
@@ -422,10 +594,8 @@ impl<'a> GarmentMesh<'a> {
                         inner_fab,
                         Some(panel.name),
                     )?;
-                    rim_panel_ids[p_idx] = id;
+                    rim_panel_ids[p_idx] = Some(id);
                     id
-                } else {
-                    rim_panel_ids[p_idx]
                 };
                 let (e0, e1) = if !panel.flip_normal { (u, v) } else { (v, u) };
                 let (oe0, oe1, ie0, ie1) = (outer_map[e0 as usize], outer_map[e1 as usize], inner_map[e0 as usize], inner_map[e1 as usize]);
@@ -456,11 +626,11 @@ impl<'a> GarmentMesh<'a> {
         panel: &PanelSlice,
         spec: &SurfacePatchSpec,
         patterns: &PatternSet<'_>,
-    ) -> Result<(), AllocFailure> {
+    ) -> Result<(), Mesh2DError> {
         let depth_m = spec.depth.as_m();
         let crown_m = spec.crown.as_m();
         let fab_idx = spec.fabric_idx as u16;
-        let uv_m = patterns.fabrics.get(spec.fabric_idx).map(|f| f.uv_meters.as_m()).unwrap_or(0.25).max(1e-4);
+        let uv_m = patterns.fabrics[spec.fabric_idx].uv_meters.as_m().max(1e-4);
         let body_pid = self.register_panel(spec.name, PanelKind::SurfacePatch, 3, fab_idx, Some(panel.name))?;
 
         // Emit crisp architectural pocket body / flat stitched panel (sharp split-normal gusset walls!).
@@ -496,12 +666,7 @@ impl<'a> GarmentMesh<'a> {
             } else {
                 self.register_panel(spec.name, PanelKind::SurfacePatch, 3, flap_fab, Some(panel.name))?
             };
-            let flap_uv_m = patterns
-                .fabrics
-                .get(flap_fab as usize)
-                .map(|f| f.uv_meters.as_m())
-                .unwrap_or(0.25)
-                .max(1e-4);
+            let flap_uv_m = patterns.fabrics[flap_fab as usize].uv_meters.as_m().max(1e-4);
             let flap_t_min = spec.t_max - (spec.t_max - spec.t_min) * spec.flap_fraction;
             let flap_over_s = 0.018 * (spec.s_max - spec.s_min);
             self.emit_tailored_panel(
@@ -526,7 +691,6 @@ impl<'a> GarmentMesh<'a> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_tailored_panel(
         &mut self,
         cloth: &ClothMesh<'_>,
@@ -545,7 +709,7 @@ impl<'a> GarmentMesh<'a> {
         uv_m: f64,
         layer: u8,
         panel_id: u16,
-    ) -> Result<(), AllocFailure> {
+    ) -> Result<(), Mesh2DError> {
         const NU: usize = 12;
         const NV: usize = 12;
         let mut grid_top = [[0u32; NU + 1]; NV + 1];
@@ -569,6 +733,9 @@ impl<'a> GarmentMesh<'a> {
                 let s = (s_min + (s_max - s_min) * su).clamp(0.0, 1.0);
                 let tt = (t_min + (t_max - t_min) * sv).clamp(0.0, 1.0);
                 let (pos, nrm, _, _) = sample_panel_frame(cloth, panel, s, tt);
+                if nrm == Vec3::ZERO {
+                    return Err(Mesh2DError::InvalidInput { what: "surface patch frame" });
+                }
 
                 // Taut architectural canvas face (NOT a rubber balloon!):
                 // - Subtle flat-topped bevel right at the stitched perimeter (5% inset)
@@ -688,9 +855,11 @@ impl<'a> GarmentMesh<'a> {
         cloth: &ClothMesh<'_>,
         panel: &PanelSlice,
         hw: &HardwareMount,
-        _patterns: &PatternSet<'_>,
-    ) -> Result<(), AllocFailure> {
+    ) -> Result<(), Mesh2DError> {
         let (pos, nrm, tu, tv) = sample_panel_frame(cloth, panel, hw.s, hw.t);
+        if nrm == Vec3::ZERO {
+            return Err(Mesh2DError::InvalidInput { what: "hardware frame" });
+        }
         let origin = pos + nrm * hw.normal_offset.as_m();
         let fab = hw.fabric_idx as u16;
         let anchor = Some(pos);
@@ -736,14 +905,9 @@ impl<'a> GarmentMesh<'a> {
                     let t1 = ring_top_start + kn as u32;
                     let b0 = ring_bot_start + k as u32;
                     let b1 = ring_bot_start + kn as u32;
-                    push(&mut self.triangles, [center_top, t0, t1])?;
-                    push(&mut self.triangles, [b0, b1, t1])?;
-                    push(&mut self.triangles, [b0, t1, t0])?;
-                    for _ in 0..3 {
-                        push(&mut self.tri_fabric, fab)?;
-                        push(&mut self.tri_layer, 3)?;
-                        push(&mut self.tri_panel, hw_pid)?;
-                    }
+                    self.append_triangle([center_top, t0, t1], fab, 3, Some(hw_pid))?;
+                    self.append_triangle([b0, b1, t1], fab, 3, Some(hw_pid))?;
+                    self.append_triangle([b0, t1, t0], fab, 3, Some(hw_pid))?;
                 }
             }
             HardwareKind::ZipperPull { width, length, thickness } => {
@@ -792,7 +956,6 @@ impl<'a> GarmentMesh<'a> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn emit_oriented_box(
         &mut self,
         center: Vec3,
@@ -843,8 +1006,18 @@ impl<'a> GarmentMesh<'a> {
 
     /// Recompute smooth area-weighted normals over the assembled garment mesh, unifying welded
     /// UV-seam vertices (`weld_rep`) so normals flow continuously across every sewn seam!
+    /// An invalid topology or short normal buffer leaves the previous normals intact.
     pub fn recompute_smooth_normals(&mut self) {
         let n_verts = self.positions.len();
+        if self.normals.len() != n_verts || !self.valid_topology() {
+            return;
+        }
+        // A common scale preserves area weighting while leaving room for the squared
+        // norm of up to 3 * u32::MAX accumulated cross products.
+        let extent = self.positions.iter().fold(0.0f64, |m, p| {
+            m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
+        });
+        let scale = if extent > 1e70 { 1e70 / extent } else { 1.0 };
         for n in self.normals.iter_mut() {
             *n = Vec3::ZERO;
         }
@@ -852,9 +1025,9 @@ impl<'a> GarmentMesh<'a> {
             let ra = self.weld_of(a) as usize;
             let rb = self.weld_of(b) as usize;
             let rc = self.weld_of(c) as usize;
-            let pa = self.positions[ra];
-            let pb = self.positions[rb];
-            let pc = self.positions[rc];
+            let pa = self.positions[ra] * scale;
+            let pb = self.positions[rb] * scale;
+            let pc = self.positions[rc] * scale;
             let fnrm = (pb - pa).cross(pc - pa);
             self.normals[ra] = self.normals[ra] + fnrm;
             self.normals[rb] = self.normals[rb] + fnrm;
@@ -862,21 +1035,30 @@ impl<'a> GarmentMesh<'a> {
         }
         for i in 0..n_verts {
             let r = self.weld_of(i as u32) as usize;
+            if r != i {
+                self.normals[i] = self.normals[r];
+                continue;
+            }
             let n = self.normals[r];
             let l = n.length();
-            self.normals[i] = if l > 1e-12 { n * (1.0 / l) } else { Vec3::new(0.0, 0.0, -1.0) };
+            self.normals[i] = if l.is_finite() && l > 1e-12 { n * (1.0 / l) } else { Vec3::new(0.0, 0.0, -1.0) };
         }
     }
 
     /// Bake physical fold-ridge wear (`R`) and fold-trough micro-AO (`G`) directly from the draped
     /// mesh's signed mean curvature (`dot(p_i - p_avg, normal_i)`) across welded seam topology!
-    pub fn bake_curvature_wear_and_ao(&mut self, scratch: Alloc<'_>) -> Result<(), AllocFailure> {
+    pub fn bake_curvature_wear_and_ao(&mut self, scratch: Alloc<'_>) -> Result<(), ClothError> {
         let n = self.positions.len();
+        if !self.valid_topology() || self.normals.len() != n || self.colors.len() != n
+            || self.rigid_anchor.len() != n || !self.normals.iter().all(|&p| finite_point(p))
+        {
+            return Err(ClothError::Invalid("garment curvature topology or vertex attributes"));
+        }
         let mut nbr_sum = Vec::new_in(scratch);
         let mut nbr_cnt = Vec::new_in(scratch);
         for _ in 0..n {
             push(&mut nbr_sum, Vec3::ZERO)?;
-            push(&mut nbr_cnt, 0u32)?;
+            push(&mut nbr_cnt, 0u64)?;
         }
         for &[a, b, c] in self.triangles.iter() {
             let ra = self.weld_of(a) as usize;
@@ -892,6 +1074,8 @@ impl<'a> GarmentMesh<'a> {
             nbr_sum[rc] = nbr_sum[rc] + pa + pb;
             nbr_cnt[rc] += 2;
         }
+        let mut colors = Vec::new_in(scratch);
+        colors.try_extend_from_slice(&self.colors)?;
         for i in 0..n {
             let r = self.weld_of(i as u32) as usize;
             if nbr_cnt[r] == 0 || self.rigid_anchor[i].is_some() {
@@ -901,16 +1085,20 @@ impl<'a> GarmentMesh<'a> {
             let lap = self.positions[r] - avg;
             // Positive = convex fold ridge; Negative = concave fold trough!
             let signed_h = lap.dot(self.normals[r]);
+            if !signed_h.is_finite() {
+                return Err(ClothError::Invalid("garment curvature overflow"));
+            }
             let cur = self.colors[i];
             let ridge_wear = ((signed_h * 450.0).clamp(0.0, 1.0) * 180.0) as u8;
             let trough_dark = (((-signed_h) * 520.0).clamp(0.0, 1.0) * 120.0) as u8;
-            self.colors[i] = [
+            colors[i] = [
                 cur[0].saturating_add(ridge_wear).min(240),
                 cur[1].saturating_sub(trough_dark).max(75),
                 cur[2],
                 cur[3],
             ];
         }
+        self.colors.as_mut_slice().copy_from_slice(&colors);
         Ok(())
     }
 }

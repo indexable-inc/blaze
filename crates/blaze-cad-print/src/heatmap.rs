@@ -2,9 +2,9 @@
 //! Z-buffered orthographic renderer, and deterministic PNG encoder (`blaze-cad-out::png`).
 //!
 //! Color legend:
-//! - **Green** (`COLOR_PASS`): clean printable face
+//! - **Green** (`COLOR_PASS`): no detected face issue
 //! - **Amber** (`COLOR_WARN`): moderate overhang or thin wall warning
-//! - **Red** (`COLOR_FAIL`): floating island, unsupported flat ceiling, severe overhang, or out-of-volume / exclusion hit
+//! - **Red** (`COLOR_FAIL`): thin wall failure, floating island, unsupported ceiling, severe overhang, or volume violation
 
 #![blaze::sans_io]
 
@@ -18,15 +18,16 @@ use blaze_text::{Put, Show, Writes};
 
 use crate::dfm::{
     DfmOpts, DfmSeverity, detect_bridges_and_ceilings_faces, detect_floating_islands_faces, effective_layer_height_m,
-    boxes_overlap, measure_face_wall_m, mesh_point, overhang_degrees, validate_opts, with_tri_geom, with_triangle_adjacency,
+    boxes_overlap, measure_face_wall_m, mesh_point, overhang_degrees, validate_opts, validate_rotation, wall_severity,
+    with_tri_geom, with_triangle_adjacency,
 };
 use crate::{PrintError, f64_floor_to_i32, f64_to_u8_clamped, filled, push};
 
-/// Clean printable face: emerald green RGBA8.
+/// No detected face issue: emerald green RGBA8.
 pub const COLOR_PASS: [u8; 4] = [46, 204, 113, 255];
 /// Moderate overhang or thin wall warning: amber RGBA8.
 pub const COLOR_WARN: [u8; 4] = [245, 166, 35, 255];
-/// Floating island, unsupported ceiling, severe overhang, or build-volume violation: crimson red RGBA8.
+/// Thin wall failure, floating island, unsupported ceiling, severe overhang, or volume violation: crimson red RGBA8.
 pub const COLOR_FAIL: [u8; 4] = [231, 76, 60, 255];
 
 /// Primary DFM finding assigned to one mesh triangle.
@@ -96,6 +97,9 @@ pub struct HeatmapOpts {
 }
 
 /// Classify every triangle in `view` with its worst DFM severity and heatmap RGBA8 color.
+/// Wall checks require a sample budget covering the mesh. Set `most_wall_samples` to zero
+/// to explicitly request a heatmap without wall checks. A ray missing an opposing
+/// face supplies no wall finding. The aggregate audit warns if all rays miss.
 pub fn classify_faces<'a>(
     view: MeshView<'_>,
     opts: DfmOpts<'_, '_>,
@@ -115,7 +119,15 @@ pub fn classify_faces_oriented<'a>(
 ) -> Result<Vec<FaceAudit, Alloc<'a>>, PrintError> {
     validate_opts("classify_faces", &view, &opts)?;
 
-    with_tri_geom(&view, rotation, opts.bed_placement, opts.printer, scratch, |geom| {
+    let check_walls = opts.limits.most_wall_samples != 0;
+    if check_walls && view.triangle_count() > opts.limits.most_wall_samples {
+        return Err(PrintError::LimitExceeded {
+            what: "heatmap wall samples",
+            got: u64::from(view.triangle_count()),
+            most: u64::from(opts.limits.most_wall_samples),
+        });
+    }
+    with_tri_geom(&view, rotation, opts.bed_placement, opts.printer, check_walls, scratch, |geom| {
         with_triangle_adjacency(&view, scratch, |adj| {
             let layer_h_m = effective_layer_height_m(&opts);
             let plate_tol_m = opts.plate_tolerance.as_m().max(0.0);
@@ -133,10 +145,9 @@ pub fn classify_faces_oriented<'a>(
                 detect_bridges_and_ceilings_faces(&geom, &adj, opts.material, plate_tol_m, scratch)?;
 
             let bv = opts.printer.build_volume.map(|d| d.as_m());
-            let plate_z = geom.min.z + plate_tol_m;
+            let plate_z = plate_tol_m;
             let max_deg = opts.material.max_overhang.as_degrees();
             let min_wall_m = opts.material.min_wall.as_m();
-            let check_walls = geom.len() <= idx(opts.limits.most_wall_samples);
 
             let mut out: Vec<FaceAudit, Alloc<'a>> = Vec::new_in(alloc);
             out.try_reserve_exact(geom.len())?;
@@ -173,6 +184,7 @@ pub fn classify_faces_oriented<'a>(
                     continue;
                 }
 
+                let mut audit = FaceAudit::new(DfmSeverity::Pass, FaceIssue::Pass);
                 if !opts.material.self_supporting_powder && geom.tri_max_z[t] > plate_z && geom.normals[t].z < 0.0 {
                     let deg = overhang_degrees(geom.normals[t].z);
                     if deg > max_deg + 10.0 {
@@ -180,21 +192,20 @@ pub fn classify_faces_oriented<'a>(
                         continue;
                     }
                     if deg > max_deg + 0.5 {
-                        push(&mut out, FaceAudit::new(DfmSeverity::Warn, FaceIssue::ModerateOverhang))?;
-                        continue;
+                        audit = FaceAudit::new(DfmSeverity::Warn, FaceIssue::ModerateOverhang);
                     }
                 }
 
                 if check_walls {
                     if let Some(wall_m) = measure_face_wall_m(&geom, t) {
-                        if wall_m < min_wall_m * 0.99 {
-                            push(&mut out, FaceAudit::new(DfmSeverity::Warn, FaceIssue::ThinWall))?;
-                            continue;
+                        let severity = wall_severity(wall_m, min_wall_m);
+                        if severity > audit.severity {
+                            audit = FaceAudit::new(severity, FaceIssue::ThinWall);
                         }
                     }
                 }
 
-                push(&mut out, FaceAudit::new(DfmSeverity::Pass, FaceIssue::Pass))?;
+                push(&mut out, audit)?;
             }
 
             Ok(out)
@@ -241,33 +252,40 @@ pub fn render_heatmap_rgba<'a>(
     if audits.len() != tcount {
         return Err(PrintError::FaceAuditLength { want: tcount, got: audits.len() });
     }
-    if opts.width == 0 || opts.height == 0 {
+    if opts.width == 0 || opts.height == 0 || opts.width > 0x7fff_ffff || opts.height > 0x7fff_ffff {
         return Err(PrintError::Argument {
             function: "render_heatmap_rgba",
             arg: "width/height",
-            accepted: "positive non-zero image dimensions",
+            accepted: "positive dimensions fitting signed 32-bit raster coordinates",
         });
     }
     let pixel_count = u64::from(opts.width) * u64::from(opts.height);
-    if pixel_count > opts.most_pixels {
-        return Err(PrintError::LimitExceeded {
-            what: "heatmap pixels",
-            got: pixel_count,
-            most: opts.most_pixels,
-        });
+    // The f64 depth buffer is the larger allocation. Its slice byte bound also
+    // proves that row offsets and every RGBA index through 4 * npix - 1 fit.
+    let most = opts.most_pixels.min((isize::MAX / 8).saturate::<u64>());
+    if pixel_count > most {
+        return Err(PrintError::LimitExceeded { what: "heatmap pixels", got: pixel_count, most });
     }
     let npix = pixel_count.narrow::<usize>().map_err(|_| PrintError::LimitExceeded {
         what: "heatmap pixels",
         got: pixel_count,
-        most: opts.most_pixels,
+        most,
     })?;
 
     // Build orthonormal camera basis from `camera_dir` looking at mesh bounding-box center.
-    let fwd = Vec3::from_array(opts.camera_dir)
-        .normalized()
-        .unwrap_or(Vec3::new(0.577_350_269_189_625_8, -0.577_350_269_189_625_8, 0.577_350_269_189_625_8));
+    validate_rotation(opts.rotation)?;
+    let bad_camera = PrintError::Argument {
+        function: "render_heatmap_rgba",
+        arg: "camera_dir",
+        accepted: "a finite nonzero direction",
+    };
+    let magnitude = Vec3::from_array(opts.camera_dir).abs().max_component();
+    if !magnitude.is_finite() || magnitude <= 0.0 {
+        return Err(bad_camera);
+    }
+    let fwd = Vec3::from_array(opts.camera_dir.map(|x| x / magnitude)).normalized().ok_or(bad_camera)?;
     let world_up = if fwd.z.abs() < 0.95 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(0.0, 1.0, 0.0) };
-    let right = world_up.cross(fwd).normalized().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
+    let right = world_up.cross(fwd).normalized().ok_or(bad_camera)?;
     let up = fwd.cross(right);
 
     // Transform positions once and measure orthographic projection bounds.
@@ -279,6 +297,13 @@ pub fn render_heatmap_rgba<'a>(
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     for &p in view.positions() {
+        if !p.iter().all(|v| v.is_finite()) {
+            return Err(PrintError::Argument {
+                function: "render_heatmap_rgba",
+                arg: "positions",
+                accepted: "finite coordinates",
+            });
+        }
         let wp = opts.rotation.apply(mesh_point(p));
         let cx = wp.dot(right);
         let cy = wp.dot(up);

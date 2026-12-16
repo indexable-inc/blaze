@@ -150,6 +150,10 @@ pub enum MaterialField {
     Clearcoat,
     ClearcoatRoughness,
     NormalScale,
+    Anisotropy,
+    Sheen,
+    Transmission,
+    OcclusionStrength,
 }
 
 /// Which of a part's meshes.
@@ -180,6 +184,8 @@ pub enum GlbError {
     TooManyMaterialTextures { got: usize, materials: usize },
     /// An embedded image slice does not start with the 8-byte PNG signature.
     InvalidPngImage { image: u32 },
+    InvalidJpegImage { image: u32 },
+    EncodePng { image: u32, error: crate::png::PngError },
     /// A material texture index past `textures.png_images`.
     UnknownTexture { material: u32, index: u32, count: usize },
     /// A material `pbr_textures` image id past `scene.images`.
@@ -306,6 +312,7 @@ fn count32(n: usize) -> Result<u32, GlbError> {
 /// The BIN chunk as it is laid out, with the views, accessors, primitives and meshes in it.
 struct Bin<'s, P> {
     bytes: V<'s, u8>,
+    most: u64,
     views: V<'s, ViewRec>,
     accs: V<'s, AccRec>,
     prims: V<'s, PrimRec>,
@@ -318,7 +325,17 @@ struct Bin<'s, P> {
 }
 
 impl<'s, P: Planted<GlbPlant>> Bin<'s, P> {
+    // Container header, JSON and BIN headers, then at least the BIN payload.
+    fn check_space(&self, additional: u64) -> Result<(), GlbError> {
+        let bytes = 28 + self.bytes.len().widen_to::<u64>() + additional;
+        if bytes > self.most {
+            return Err(GlbError::TooLarge { bytes, most: self.most });
+        }
+        Ok(())
+    }
+
     fn put(&mut self, bytes: &[u8]) -> Result<(), GlbError> {
+        self.check_space(bytes.len().widen_to())?;
         self.bytes.try_extend_from_slice(bytes)?;
         Ok(())
     }
@@ -359,7 +376,7 @@ impl<'s, P: Planted<GlbPlant>> Bin<'s, P> {
         use AccType::{Vec2, Vec3, Vec4};
         let (stride, component, kind) = match attr {
             Attribute::Position(Bounds::U16 { .. }) => (8, UNSIGNED_SHORT, Vec3),
-            Attribute::Position(_) | Attribute::Normal(None) => (0, FLOAT, Vec3),
+            Attribute::Position(Bounds::F32 { .. } | Bounds::None) | Attribute::Normal(None) => (0, FLOAT, Vec3),
             Attribute::Normal(Some(NormalBits::Eight)) => (4, BYTE, Vec3),
             Attribute::Normal(Some(NormalBits::Sixteen)) => (8, SHORT, Vec3),
             Attribute::Texcoord => (0, FLOAT, Vec2),
@@ -369,7 +386,7 @@ impl<'s, P: Planted<GlbPlant>> Bin<'s, P> {
         let view = self.end_view(start, stride, Some(ARRAY_BUFFER))?;
         let bounds = match attr {
             Attribute::Position(b) => self.position_bounds(b),
-            _ => Bounds::None,
+            Attribute::Normal(_) | Attribute::Texcoord | Attribute::Tangent | Attribute::Color => Bounds::None,
         };
         let normalized = matches!(attr, Attribute::Normal(Some(_)) | Attribute::Color);
         self.accessor(AccRec { view, component, normalized, count, kind, bounds })
@@ -427,6 +444,14 @@ fn put_mesh<P: Planted<GlbPlant>>(
         return Err(GlbError::EmptyMesh { part, mesh: slot });
     }
     let nv = view.vertex_count();
+    // Reject impossible meshes before allocating scratch columns.
+    let vertex_bytes: u64 = match ctx.encoding {
+        Encoding::Float => 24,
+        Encoding::Quantized { normals: NormalBits::Eight } => 12,
+        Encoding::Quantized { normals: NormalBits::Sixteen } => 16,
+    };
+    let triangle_bytes: u64 = if nv > 65_535 { 12 } else { 6 };
+    bin.check_space(u64::from(nv) * vertex_bytes + u64::from(view.triangle_count()) * triangle_bytes)?;
     let mut positions: V<'_, P3> = Vec::try_with_capacity_in(view.positions().len(), s)?;
     for &p in view.positions() {
         positions.try_push(turn_p3(p, ctx.up)).map_err(|r| r.why)?;
@@ -628,14 +653,9 @@ fn finite3(v: [f64; 3]) -> bool {
     v.iter().all(|x| x.is_finite())
 }
 
-fn check_part(i: u32, part: &Part<'_>) -> Result<(), GlbError> {
+fn check_transform(i: u32, transform: Transform) -> Result<(), GlbError> {
     let bad = |field| GlbError::BadValue { part: i, field };
-    if let Some(p) = part.parent
-        && p >= i
-    {
-        return Err(GlbError::ParentOrder { part: i, parent: p });
-    }
-    match part.transform {
+    match transform {
         Transform::Trs(t) => {
             if !finite3(t.translation) {
                 return Err(bad(Field::Translation));
@@ -662,6 +682,20 @@ fn check_part(i: u32, part: &Part<'_>) -> Result<(), GlbError> {
             }
         }
     }
+    Ok(())
+}
+
+fn check_part(i: u32, part: &Part<'_>) -> Result<(), GlbError> {
+    let bad = |field| GlbError::BadValue { part: i, field };
+    if let Some(p) = part.parent {
+        if p >= i {
+            return Err(GlbError::ParentOrder { part: i, parent: p });
+        }
+    }
+    check_transform(i, part.transform)?;
+    for socket in part.sockets {
+        check_transform(i, socket.transform)?;
+    }
     if let Some(m) = part.mass {
         if !(m.mass.is_finite() && m.mass >= 0.0) {
             return Err(bad(Field::Mass));
@@ -677,10 +711,10 @@ fn check_part(i: u32, part: &Part<'_>) -> Result<(), GlbError> {
         if !finite3(j.axis) {
             return Err(bad(Field::JointAxis));
         }
-        if let Some([lo, hi]) = j.limits
-            && !(lo.is_finite() && hi.is_finite() && lo <= hi)
-        {
-            return Err(bad(Field::JointLimits));
+        if let Some([lo, hi]) = j.limits {
+            if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
+                return Err(bad(Field::JointLimits));
+            }
         }
     }
     match part.collider {
@@ -699,6 +733,9 @@ fn check_part(i: u32, part: &Part<'_>) -> Result<(), GlbError> {
             if !(radius.is_finite() && radius >= 0.0) {
                 return Err(bad(Field::ColliderSize));
             }
+        }
+        Some(Collider::Mesh) if part.mesh.is_none() => {
+            return Err(GlbError::EmptyMesh { part: i, mesh: MeshSlot::Main });
         }
         Some(Collider::Hulls(_) | Collider::Mesh) | None => {}
     }
@@ -728,10 +765,30 @@ fn check_material(i: u32, m: &Material<'_>) -> Result<(), GlbError> {
     if !m.emissive.iter().all(|&x| unit_range(x)) {
         return Err(bad(MaterialField::Emissive));
     }
-    if let Some(e) = m.emissive_strength
-        && !(e.is_finite() && e >= 0.0)
-    {
+    if m.emissive_strength.is_some_and(|e| !(e.is_finite() && e >= 0.0)) {
         return Err(bad(MaterialField::EmissiveStrength));
+    }
+    if m.anisotropy.is_some_and(|a| !unit_range(a.strength) || !a.rotation.is_finite()) {
+        return Err(bad(MaterialField::Anisotropy));
+    }
+    if m.sheen.is_some_and(|s| !unit_range(s.roughness) || !s.colour.iter().copied().all(unit_range)) {
+        return Err(bad(MaterialField::Sheen));
+    }
+    if let Some(t) = m.transmission {
+        if !unit_range(t.factor)
+            || !t.ior.is_finite() || (t.ior != 0.0 && t.ior < 1.0)
+            || !t.thickness.is_finite() || t.thickness < 0.0
+            || !t.attenuation_distance.is_finite() || t.attenuation_distance < 0.0
+            || !t.attenuation_colour.iter().copied().all(unit_range)
+        {
+            return Err(bad(MaterialField::Transmission));
+        }
+    }
+    if m.pbr_textures.normal.is_some_and(|n| !n.scale.is_finite()) {
+        return Err(bad(MaterialField::NormalScale));
+    }
+    if m.pbr_textures.occlusion.is_some_and(|o| !unit_range(o.strength)) {
+        return Err(bad(MaterialField::OcclusionStrength));
     }
     if let Some(c) = m.clearcoat {
         if !unit_range(c.factor) {
@@ -785,10 +842,10 @@ fn check_textures(scene: &Scene<'_>, textures: &TexturePack<'_>) -> Result<(), G
             return Err(GlbError::BadMaterial { material, field: MaterialField::NormalScale });
         }
         for opt in [mt.base_colour, mt.metallic_roughness, mt.normal] {
-            if let Some(index) = opt
-                && idx(index) >= count
-            {
-                return Err(GlbError::UnknownTexture { material, index, count });
+            if let Some(index) = opt {
+                if idx(index) >= count {
+                    return Err(GlbError::UnknownTexture { material, index, count });
+                }
             }
         }
     }
@@ -803,14 +860,30 @@ fn check_textures(scene: &Scene<'_>, textures: &TexturePack<'_>) -> Result<(), G
             pt.occlusion.map(|r| r.image),
             pt.emissive.map(|r| r.image),
         ] {
-            if let Some(image) = opt
-                && idx(image.0) >= img_count
-            {
-                return Err(GlbError::UnknownImage { material, image });
+            if let Some(image) = opt {
+                if idx(image.0) >= img_count {
+                    return Err(GlbError::UnknownImage { material, image });
+                }
             }
         }
     }
     Ok(())
+}
+
+/// Count even refused writes so an oversized JSON chunk never needs to be buffered.
+struct GlbText<'a> {
+    bytes: Bytes<'a>,
+    length: u64,
+    limit: u64,
+}
+
+impl Put for GlbText<'_> {
+    fn put_str(&mut self, text: &str) {
+        self.length = self.length.saturating_add(text.len().widen_to());
+        if self.length <= self.limit {
+            self.bytes.put_str(text);
+        }
+    }
 }
 
 /// [`glb`] with a planted bug, for the tests' controls.
@@ -831,8 +904,22 @@ pub fn glb_textured_planted<'a>(
 ) -> Result<Vec<u8, Alloc<'a>>, GlbError> {
     let s = opts.scratch;
     let parts = scene.parts;
+    let most = u64::from(opts.limits.most_glb_bytes);
     if parts.len() > idx(opts.limits.most_parts) {
         return Err(GlbError::TooManyParts { parts: parts.len(), most: opts.limits.most_parts });
+    }
+    // Even an empty node occupies two JSON bytes. This also bounds node numbering
+    // (at most two nodes per part) below u32::MAX.
+    let minimum = 20 + 2 * parts.len().widen_to::<u64>();
+    if minimum > most {
+        return Err(GlbError::TooLarge { bytes: minimum, most });
+    }
+    // Combined texture indices use a u32 base plus a checked scene image index.
+    let image_count = textures.png_images.len().widen_to::<u64>() + scene.images.len().widen_to::<u64>();
+    // Each image needs at least one byte in its own four-byte-aligned BIN view.
+    let minimum = minimum + 4 * image_count;
+    if minimum > most {
+        return Err(GlbError::TooLarge { bytes: minimum, most });
     }
     for (i, m) in scene.materials.iter().enumerate() {
         check_material(count32(i)?, m)?;
@@ -882,6 +969,7 @@ pub fn glb_textured_planted<'a>(
     // The BIN chunk, part by part: main mesh, levels of detail, hulls.
     let mut bin = Bin {
         bytes: Vec::new_in(s),
+        most,
         views: Vec::new_in(s),
         accs: Vec::new_in(s),
         prims: Vec::new_in(s),
@@ -935,7 +1023,7 @@ pub fn glb_textured_planted<'a>(
         recs.try_push(PartRec { main, lods: (lod_start, hull_start), hulls: (hull_start, hull_end), dequant })
             .map_err(|r| r.why)?;
     }
-    let mut image_views: V<'_, (u32, &'static str)> = Vec::try_with_capacity_in(textures.png_images.len() + scene.images.len(), s)?;
+    let mut image_views: V<'_, (u32, &'static str)> = Vec::try_with_capacity_in(idx(image_count.narrow_or_stop::<u32>()), s)?;
     for &img in textures.png_images {
         let start = bin.begin_view()?;
         bin.put(img)?;
@@ -944,13 +1032,20 @@ pub fn glb_textured_planted<'a>(
     }
     let scene_img_base = count32(textures.png_images.len())?;
     for img in scene.images {
+        let image = count32(image_views.len())?;
         let start = bin.begin_view()?;
         let mime = match img.data {
             ImageData::Png(bytes) => {
+                if !bytes.starts_with(&PNG_SIGNATURE) {
+                    return Err(GlbError::InvalidPngImage { image });
+                }
                 bin.put(bytes)?;
                 "image/png"
             }
             ImageData::Jpeg(bytes) => {
+                if !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+                    return Err(GlbError::InvalidJpegImage { image });
+                }
                 bin.put(bytes)?;
                 "image/jpeg"
             }
@@ -959,7 +1054,7 @@ pub fn glb_textured_planted<'a>(
                     PngImage { width, height, kind: PngKind::Rgba8, pixels },
                     PngOpts { level: blaze_deflate::Level::Fast, alloc: s, scratch: s, limits: opts.limits },
                 )
-                .map_err(|_| GlbError::InvalidPngImage { image: count32(image_views.len()).unwrap_or(0) })?;
+                .map_err(|error| GlbError::EncodePng { image, error })?;
                 bin.put(&encoded)?;
                 "image/png"
             }
@@ -970,7 +1065,9 @@ pub fn glb_textured_planted<'a>(
     bin.pad()?;
 
     // The JSON chunk.
-    let mut text = Bytes::new(s);
+    let bin_len = bin.bytes.len();
+    let fixed = 20 + if bin_len > 0 { 8 + bin_len.widen_to::<u64>() } else { 0 };
+    let mut text = GlbText { bytes: Bytes::new(s), length: 0, limit: most - fixed };
     {
         let doc = Doc {
             scene,
@@ -993,24 +1090,19 @@ pub fn glb_textured_planted<'a>(
         doc.write(&mut j);
         j.finish().map_err(GlbError::Json)?;
     }
-    let text = text.finish()?;
-
-    // The container.
-    let json_padded = text.len() + (4 - text.len() % 4) % 4;
-    let bin_len = bin.bytes.len();
-    let bin_part = if bin_len > 0 { 8 + bin_len } else { 0 };
-    let total: u64 = 12u64 + 8 + json_padded.widen_to::<u64>() + bin_part.widen_to::<u64>();
-    let most = u64::from(opts.limits.most_glb_bytes);
+    let json_padded = text.length.saturating_add((4 - text.length % 4) % 4);
+    let total = fixed.saturating_add(json_padded);
     if total > most {
         return Err(GlbError::TooLarge { bytes: total, most });
     }
+    let text = text.bytes.finish()?;
     // At most `most_glb_bytes`, a `u32`.
     let total32: u32 = total.narrow_or_stop();
     let mut out = Vec::try_with_capacity_in(idx(total32), opts.alloc)?;
     out.try_extend_from_slice(b"glTF")?;
     out.try_extend_from_slice(&2u32.to_le_bytes())?;
     out.try_extend_from_slice(&total32.to_le_bytes())?;
-    out.try_extend_from_slice(&count32(json_padded)?.to_le_bytes())?;
+    out.try_extend_from_slice(&json_padded.narrow_or_stop::<u32>().to_le_bytes())?;
     out.try_extend_from_slice(b"JSON")?;
     out.try_extend_from_slice(&text)?;
     while out.len() % 4 != 0 {
@@ -1247,15 +1339,13 @@ impl Doc<'_> {
                 j.key("matrix").nums(&turned.column_major());
             }
         }
-        if !self.quantized
-            && let Some(m) = rec.main
-        {
+        if let (false, Some(m)) = (self.quantized, rec.main) {
             j.key("mesh").uint(u64::from(m));
         }
         j.key("extras");
         self.extras(j, i, part);
         j.end_map();
-        if mesh_node && let Some(m) = rec.main {
+        if let (true, Some(m)) = (self.quantized, rec.main) {
             j.map();
             j.key("name").str_from(part.name, ".mesh", None);
             if let Some((offset, scale)) = rec.dequant {
@@ -1359,6 +1449,9 @@ impl Doc<'_> {
                     Transform::Trs(t) => {
                         j.key("translation").nums(&turn(t.translation, up));
                         j.key("rotation").nums(&turn_rotation(t.rotation, up));
+                        if t.scale != [1.0; 3] {
+                            j.key("scale").nums(&turn_extent(t.scale, up));
+                        }
                     }
                     Transform::Matrix(m) => {
                         let turned = Matrix { linear: turn_tensor(m.linear, up), translation: turn(m.translation, up) };
@@ -1386,8 +1479,10 @@ fn material_uses_tex_transform(m: &Material<'_>) -> bool {
 fn material<W: Put>(j: &mut Json<'_, W>, m: &Material<'_>, textures: Option<MaterialTextures>, img_base: u32) {
     let texture = |j: &mut Json<'_, W>, key: &str, index: u32, scale: [f64; 2], offset: [f64; 2], factor: Option<(&str, f64)>| {
         j.key(key).map().key("index").uint(u64::from(index));
-        if let Some((name, value)) = factor && value != 1.0 {
-            j.key(name).num(value);
+        if let Some((name, value)) = factor {
+            if value != 1.0 {
+                j.key(name).num(value);
+            }
         }
         if scale != [1.0; 2] || offset != [0.0; 2] {
             j.key("extensions").map().key("KHR_texture_transform").map();

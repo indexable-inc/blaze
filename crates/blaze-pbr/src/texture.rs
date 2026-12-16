@@ -7,6 +7,11 @@
 use blaze_math::{Vec3, cos, sin, sqrt};
 use blaze_own::{Alloc, Vec};
 
+use crate::brdf::unit;
+
+// Multiplicative identity for unavailable images and undefined projections.
+const UNTEXTURED: [f64; 4] = [1.0; 4];
+
 /// Borrowed RGBA8 image view (row-major, top-to-bottom, 4 bytes per pixel).
 #[derive(Clone, Copy, Debug)]
 pub struct TextureView<'a> {
@@ -31,14 +36,16 @@ impl<'a> OwnedTexture<'a> {
 }
 
 /// Wrapping bilinear sample of an RGBA8 texture in normalized `[0, 1]` channels.
+/// Empty or truncated views and undefined coordinates contribute opaque white.
 pub fn sample_bilinear(tex: &TextureView<'_>, uv: [f64; 2]) -> [f64; 4] {
-    if tex.width == 0 || tex.height == 0 || tex.pixels.len() < (tex.width as usize) * (tex.height as usize) * 4 {
-        return [1.0, 1.0, 1.0, 1.0];
-    }
     let w = tex.width as usize;
     let h = tex.height as usize;
-    let u = uv[0].rem_euclid(1.0);
-    let v = (1.0 - uv[1]).rem_euclid(1.0);
+    // Count whole rows without multiplying attacker-controlled dimensions.
+    if w == 0 || h == 0 || h > tex.pixels.len() / 4 / w || !uv[0].is_finite() || !uv[1].is_finite() {
+        return UNTEXTURED;
+    }
+    let u = core::f64::math::rem_euclid(uv[0], 1.0);
+    let v = core::f64::math::rem_euclid(1.0 - uv[1], 1.0);
 
     let fx = u * (w as f64) - 0.5;
     let fy = v * (h as f64) - 0.5;
@@ -74,6 +81,9 @@ pub fn sample_hex_tile(tex: &TextureView<'_>, uv: [f64; 2], scale: f64) -> [f64;
     // Skew matrix: [1, -1/sqrt(3); 0, 2/sqrt(3)]
     let gx = p[0] - p[1] * 0.577350269;
     let gy = p[1] * 1.154700538;
+    if !gx.is_finite() || !gy.is_finite() {
+        return UNTEXTURED;
+    }
 
     let vx = core::f64::math::floor(gx);
     let vy = core::f64::math::floor(gy);
@@ -117,13 +127,18 @@ fn hex_cell_uv(uv: [f64; 2], cell: [f64; 2]) -> [f64; 2] {
 /// World-space triplanar texture sampling (zero UV seams on arbitrary CAD geometry).
 pub fn sample_triplanar(tex: &TextureView<'_>, pos: Vec3, normal: Vec3, tile_size_m: f64, hex_tile: bool) -> [f64; 4] {
     let inv = 1.0 / tile_size_m.max(1e-4);
-    let nx = normal.x.abs();
-    let ny = normal.y.abs();
-    let nz = normal.z.abs();
+    // Common scaling cancels in the normalized fourth-power weights.
+    let peak = normal.x.abs().max(normal.y.abs()).max(normal.z.abs());
+    if peak == 0.0 || !normal.x.is_finite() || !normal.y.is_finite() || !normal.z.is_finite() {
+        return UNTEXTURED;
+    }
+    let nx = normal.x.abs() / peak;
+    let ny = normal.y.abs() / peak;
+    let nz = normal.z.abs() / peak;
     let wx = nx * nx * nx * nx;
     let wy = ny * ny * ny * ny;
     let wz = nz * nz * nz * nz;
-    let inv_w = 1.0 / (wx + wy + wz).max(1e-9);
+    let inv_w = 1.0 / (wx + wy + wz);
     let (wx, wy, wz) = (wx * inv_w, wy * inv_w, wz * inv_w);
 
     let uv_x = [pos.y * inv, pos.z * inv];
@@ -140,10 +155,23 @@ pub fn sample_triplanar(tex: &TextureView<'_>, pos: Vec3, normal: Vec3, tile_siz
 /// Decode an RGBA tangent-space normal sample (`[0, 1]` channels) with normal scale `strength`.
 #[inline]
 pub fn decode_tangent_normal(rgba: [f64; 4], strength: f64) -> [f64; 3] {
-    let x = (rgba[0] * 2.0 - 1.0) * strength;
-    let y = (rgba[1] * 2.0 - 1.0) * strength;
-    let z = (rgba[2] * 2.0 - 1.0).max(1e-4);
-    let inv = 1.0 / sqrt(x * x + y * y + z * z).max(1e-9);
+    if !strength.is_finite() || !rgba[..3].iter().all(|v| v.is_finite()) {
+        return [0.0, 0.0, 1.0];
+    }
+    let x = (unit(rgba[0]) * 2.0 - 1.0) * strength;
+    let y = (unit(rgba[1]) * 2.0 - 1.0) * strength;
+    let z = (unit(rgba[2]) * 2.0 - 1.0).max(1e-4);
+    tangent_direction([x, y, z])
+}
+
+// Scale before squaring. Undefined directions leave the geometric normal unchanged.
+fn tangent_direction(v: [f64; 3]) -> [f64; 3] {
+    let peak = v[0].abs().max(v[1].abs()).max(v[2].abs());
+    if peak == 0.0 || !v.iter().all(|c| c.is_finite()) {
+        return [0.0, 0.0, 1.0];
+    }
+    let [x, y, z] = v.map(|c| c / peak);
+    let inv = 1.0 / sqrt(x * x + y * y + z * z);
     [x * inv, y * inv, z * inv]
 }
 
@@ -157,18 +185,25 @@ pub fn rnm_blend(base: [f64; 3], detail: [f64; 3]) -> [f64; 3] {
     let d = t[0] * u[0] + t[1] * u[1] + t[2] * u[2];
     let inv_tz = 1.0 / t[2].max(1e-6);
     let r = [t[0] * d * inv_tz - u[0], t[1] * d * inv_tz - u[1], t[2] * d * inv_tz - u[2]];
-    let inv = 1.0 / sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).max(1e-9);
-    [r[0] * inv, r[1] * inv, r[2] * inv]
+    tangent_direction(r)
 }
 
 /// Perturb world normal `n` by tangent-space normal `tn` using orthonormal `(t, b, n)`.
 #[inline]
 pub fn perturb_normal(n: Vec3, t: Vec3, b: Vec3, tn: [f64; 3]) -> Vec3 {
-    (t * tn[0] + b * tn[1] + n * tn[2]).normalized().unwrap_or(n)
+    (t * tn[0] + b * tn[1] + n * tn[2]).normalized()
+        .or_else(|| n.normalized())
+        .unwrap_or(Vec3::new(0.0, 0.0, 1.0))
 }
 
 /// Deterministic 3D smooth value noise in `[0, 1]` (zero RNG, identical on all targets).
 pub fn noise3(p: Vec3) -> f64 {
+    // The lattice needs a representable neighbour at +1. Beyond its domain,
+    // contribute the mean, so even overflow in later octaves causes no bias.
+    let in_grid = |x: f64| x >= i64::MIN as f64 && x < i64::MAX as f64;
+    if !in_grid(p.x) || !in_grid(p.y) || !in_grid(p.z) {
+        return 0.5;
+    }
     let ix = core::f64::math::floor(p.x) as i64;
     let iy = core::f64::math::floor(p.y) as i64;
     let iz = core::f64::math::floor(p.z) as i64;

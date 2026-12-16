@@ -68,8 +68,10 @@ pub enum LodError {
     BadRatio { ratio: f64 },
     /// A projection whose focal length or pixel error is not positive and finite.
     BadProjection { projection: Projection },
-    /// More levels than [`MeshLimits::most_lod_levels`] would be made: raise it or the ratio.
+    /// More levels than [`MeshLimits::most_lod_levels`] would be made: raise it or lower the ratio.
     TooManyLevels { most: u32 },
+    /// The required switch distance would saturate the stored length.
+    SwitchDistanceOverflow { level: u32 },
     Decimate { level: u32, error: DecimateError },
     Alloc(AllocFailure),
 }
@@ -85,6 +87,9 @@ pub fn lod_chain<'a>(mesh: &Verified<'_>, opts: LodOpts<'a, '_>) -> Result<LodCh
     if !good(p.focal_pixels) || !good(p.most_error_pixels) {
         return Err(LodError::BadProjection { projection: p });
     }
+    if opts.limits.most_lod_levels == 0 {
+        return Err(LodError::TooManyLevels { most: 0 });
+    }
     let view = mesh.view();
     let mut levels: Vec<LodLevel<'a>, Alloc<'a>> = Vec::new_in(opts.alloc);
     let level0 = Mesh::new(vecs_of(&view, opts.alloc)?).map_err(|e| LodError::Decimate {
@@ -93,7 +98,7 @@ pub fn lod_chain<'a>(mesh: &Verified<'_>, opts: LodOpts<'a, '_>) -> Result<LodCh
     })?;
     push(&mut levels, LodLevel { mesh: level0, error: Length::ZERO, switch_distance: Length::ZERO })?;
     let mut last_count = view.triangle_count();
-    let mut last_distance = 0.0f64;
+    let mut last_distance = Length::ZERO;
     let mut target = f64::from(view.triangle_count());
     loop {
         target *= opts.ratio;
@@ -119,14 +124,26 @@ pub fn lod_chain<'a>(mesh: &Verified<'_>, opts: LodOpts<'a, '_>) -> Result<LodCh
         )
         .map_err(|error| LodError::Decimate { level, error })?;
         let count = out.mesh.view().triangle_count();
-        if count >= last_count {
+        if count >= last_count || count < opts.fewest_triangles {
             break;
         }
-        let distance = (out.error_bound.as_m() * p.focal_pixels / p.most_error_pixels).max(last_distance);
-        last_distance = distance;
+        // Compute the dimensionless ratio first: multiplying by the error before dividing
+        // can overflow even for identical focal length and tolerance. A positive distance
+        // below the f64 range still needs a one-nanometre switch.
+        let projected = if out.error_bound == Length::ZERO {
+            Length::ZERO
+        } else {
+            let d = out.error_bound.as_m() * (p.focal_pixels / p.most_error_pixels);
+            let rounded = length_up(d.max(f64::MIN_POSITIVE));
+            if !d.is_finite() || rounded.as_nm() == i64::MAX {
+                return Err(LodError::SwitchDistanceOverflow { level });
+            }
+            rounded
+        };
+        last_distance = projected.max(last_distance);
         last_count = count;
         let stopped = out.stop == Stop::NoValidCollapse;
-        push(&mut levels, LodLevel { error: out.error_bound, switch_distance: length_up(distance), mesh: out.mesh })?;
+        push(&mut levels, LodLevel { error: out.error_bound, switch_distance: last_distance, mesh: out.mesh })?;
         if stopped {
             break;
         }

@@ -77,7 +77,7 @@ use blaze_own::planted::{NoPlant, Planted, Plants};
 use blaze_own::{Alloc, AllocFailure, Vec};
 use blaze_units::{Angle, Length};
 
-use crate::shade::{RGSS_2X2, ShadeContext, resolve_samples, shade_classic_u8, shade_hit_sample};
+use crate::shade::{RGSS_2X2, ShadeContext, resolve_samples, shade_classic_u8, shade_hit_sample, validate_shading};
 
 /// The least step tolerance, metres: a nanometre, the grid lengths are kept on.
 pub const LEAST_STEP: f64 = 1e-9;
@@ -451,7 +451,11 @@ pub enum PictureError {
     BadFraction { fraction: f64 },
     /// A supersampling factor other than `1` or `2`.
     BadSupersample { supersample: u8 },
-    /// The tape's box is not finite: rays cannot be clipped to it.
+    /// Recursive reflection and refraction would exceed the per-ray bounce limit.
+    BadBounces { bounces: u8 },
+    /// A mesh part references a parent that has not been resolved.
+    BadParent { part: usize, parent: u32 },
+    /// Geometry, framing or lighting falls outside the supported numeric range.
     Unbounded,
     /// The ray of pixel (`x`, `y`) took `most` steps without settling.
     TooManySteps { x: u32, y: u32, most: u32 },
@@ -464,6 +468,19 @@ impl From<AllocFailure> for PictureError {
     fn from(e: AllocFailure) -> PictureError {
         PictureError::Alloc(e)
     }
+}
+
+/// Both the RGBA8 and f64 depth slices must fit, even if the caller lifts its budget.
+fn frame_pixels(width: u32, height: u32, most: u64) -> Result<usize, PictureError> {
+    if width == 0 || height == 0 {
+        return Err(PictureError::Empty { width, height });
+    }
+    let pixels = u64::from(width) * u64::from(height);
+    let most = most.min((isize::MAX as usize / core::mem::size_of::<f64>()) as u64);
+    if pixels > most {
+        return Err(PictureError::TooManyPixels { pixels, most });
+    }
+    Ok(pixels as usize)
 }
 
 /// What a render did, in work units.
@@ -594,8 +611,8 @@ pub(crate) fn slab(b: &Aabb3, o: Vec3, d: Vec3) -> Option<(f64, f64)> {
             }
             continue;
         }
-        let inv = 1.0 / dd[k];
-        let (a, z) = ((lo[k] - oo[k]) * inv, (hi[k] - oo[k]) * inv);
+        // A subnormal direction can overflow its reciprocal even at a slab boundary.
+        let (a, z) = ((lo[k] - oo[k]) / dd[k], (hi[k] - oo[k]) / dd[k]);
         let (a, z) = if a <= z { (a, z) } else { (z, a) };
         t0 = t0.max(a);
         t1 = t1.min(z);
@@ -797,7 +814,6 @@ enum Refine {
 /// intervals proven strictly outside (`safe_step(f(lo))` or `eval_box([lo, mid]).lo() > 0`), so
 /// no thin wall inside `[at, end]` can ever be skipped while converging accurately to the first
 /// surface crossing before `eval_grad`.
-#[allow(clippy::too_many_arguments)]
 fn refine_hit(
     t: &Tape<'_>,
     o: Vec3,
@@ -874,7 +890,6 @@ fn refine_hit(
 }
 
 /// Scalar continuation of ray tracing from `(at, t1)` with `steps` already consumed.
-#[allow(clippy::too_many_arguments)]
 fn trace_from(
     t: &Tape<'_>,
     cam: &Camera,
@@ -898,10 +913,10 @@ fn trace_from(
         if !(at < t1) {
             break None;
         }
-        steps += 1;
-        if steps > most_steps {
-            return Err(steps - 1);
+        if steps >= most_steps {
+            return Err(steps);
         }
+        steps += 1;
 
         if try_sphere {
             stats.points += 1;
@@ -998,7 +1013,6 @@ struct RayJob {
 /// Trace up to [`PACKET`] coherent rays together using `eval_points` (`Lanes::Eight` / `Lanes::Four`)
 /// for bit-exact SIMD distance-bound sphere tracing, handing off grazing or `Bound` rays to
 /// interval-segment marching in [`trace_from`].
-#[allow(clippy::too_many_arguments)]
 fn trace_packet(
     t: &Tape<'_>,
     cam: &Camera,
@@ -1174,7 +1188,6 @@ fn trace_packet(
 }
 
 /// Shade a hit (or miss) for a single-sample pixel.
-#[allow(clippy::too_many_arguments)]
 fn shade_single_pixel(
     full_tape: &Tape<'_>,
     trace_tape: &Tape<'_>,
@@ -1199,11 +1212,15 @@ fn shade_single_pixel(
             let n = g.normalized().unwrap_or(dir * -1.0);
             shade_classic_u8(ctx, o.colour, n)
         }
-        (RenderMode::Depth, _) => {
+        (RenderMode::Depth, Shading::Classic | Shading::Studio(_) | Shading::Pbr(_)) => {
             let sample = shade_hit_sample(full_tape, cam, ctx, o, p, dir, Vec3::new(0.0, 0.0, 1.0), 0.0, sc, stats);
             resolve_samples(sample, 1.0, false)
         }
-        _ => {
+        (RenderMode::Shaded, Shading::Studio(_) | Shading::Pbr(_))
+        | (
+            RenderMode::Normals | RenderMode::Matcap | RenderMode::Zebra(_),
+            Shading::Classic | Shading::Studio(_) | Shading::Pbr(_),
+        ) => {
             stats.grads += 1;
             let (_, g) = eval_grad(trace_tape, p, sc);
             let n = g.normalized().unwrap_or(dir * -1.0);
@@ -1217,7 +1234,6 @@ fn shade_single_pixel(
 
 /// Trace all pixels inside a tile `[x0, x1) × [y0, y1)` using 8-wide coherent ray packets
 /// against `tile_tape`, and `full_tape` for secondary shading queries (AO, soft shadows).
-#[allow(clippy::too_many_arguments)]
 fn render_tile_pixels(
     full_tape: &Tape<'_>,
     tile_tape: &Tape<'_>,
@@ -1361,7 +1377,6 @@ fn render_tile_pixels(
 
 /// Render a single fine tile `[x0, x1) × [y0, y1)`, culling via frustum AABB + `eval_box` and
 /// simplifying `parent_tape` over the tile box when choices are decided.
-#[allow(clippy::too_many_arguments)]
 fn render_fine_tile(
     full_tape: &Tape<'_>,
     parent_tape: &Tape<'_>,
@@ -1427,10 +1442,9 @@ fn render_core<'a>(
     tiled: bool,
 ) -> Result<Picture<'a>, PictureError> {
     let cam = Camera::new(&view)?;
-    let pixels = u64::from(view.width) * u64::from(view.height);
-    if pixels > o.most_pixels {
-        return Err(PictureError::TooManyPixels { pixels, most: o.most_pixels });
-    }
+    let n = frame_pixels(view.width, view.height, o.most_pixels)?;
+    validate_shading(o.mode, o.shading)?;
+    let pixels = n as u64;
     if !(o.pixel_fraction > 0.0 && o.pixel_fraction.is_finite()) {
         return Err(PictureError::BadFraction { fraction: o.pixel_fraction });
     }
@@ -1443,8 +1457,6 @@ fn render_core<'a>(
         return Err(PictureError::Unbounded);
     }
 
-    // Below `most_pixels`, itself below 2^64; a picture that fits in memory fits in `usize`.
-    let n = pixels as usize;
     let mut rgba: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(n * 4, o.alloc)?;
     let mut depth: Vec<f64, Alloc<'a>> = Vec::try_with_capacity_in(n, o.alloc)?;
     for _ in 0..n {
@@ -1477,10 +1489,10 @@ fn render_core<'a>(
     let b_pad = pad_bounds(&b, cam.eye);
     let mut my0 = 0u32;
     while my0 < view.height {
-        let my1 = (my0 + MACRO_TILE).min(view.height);
+        let my1 = my0.saturating_add(MACRO_TILE).min(view.height);
         let mut mx0 = 0u32;
         while mx0 < view.width {
-            let mx1 = (mx0 + MACRO_TILE).min(view.width);
+            let mx1 = mx0.saturating_add(MACRO_TILE).min(view.width);
             let single_fine = (mx1 - mx0) <= TILE && (my1 - my0) <= TILE;
             if single_fine {
                 render_fine_tile(t, t, &b_pad, &b, &b_pad, &cam, &ctx, &o, mx0, my0, mx1, my1, &mut rgba, &mut depth, &mut sc, &mut stats, point_step)?;
@@ -1523,10 +1535,10 @@ fn render_core<'a>(
 
             let mut ty0 = my0;
             while ty0 < my1 {
-                let ty1 = (ty0 + TILE).min(my1);
+                let ty1 = ty0.saturating_add(TILE).min(my1);
                 let mut tx0 = mx0;
                 while tx0 < mx1 {
-                    let tx1 = (tx0 + TILE).min(mx1);
+                    let tx1 = tx0.saturating_add(TILE).min(mx1);
                     render_fine_tile(
                         t,
                         macro_tape,

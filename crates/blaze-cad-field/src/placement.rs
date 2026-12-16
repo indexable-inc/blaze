@@ -60,6 +60,11 @@ fn snap(v: f64) -> i64 {
     core::f64::math::round(v * PER_UNIT) as i64
 }
 
+/// Same strict bound as blaze_units::exact::to_grid, after conversion to grid units.
+pub(crate) fn fits_grid(value: f64) -> bool {
+    value.abs() < 9.223_372_036_854_775e18
+}
+
 pub(crate) fn snap_nm(v: f64) -> i64 {
     core::f64::math::round(v * 1e9) as i64
 }
@@ -90,8 +95,11 @@ impl Placement {
     /// The frame whose local `z` axis points along `dir` and whose origin is `origin` (metres):
     /// local `x` is the component of world `z` (or world `x` when `dir` is vertical) across
     /// `dir`, local `y` completes a right-handed frame. Each entry is snapped to the grid.
-    /// `None` when `dir` has no length.
+    /// `None` when the direction cannot be normalized or the origin exceeds the grid.
     pub fn along(dir: Vec3, origin: Vec3) -> Option<Placement> {
+        if !origin.to_array().iter().all(|v| fits_grid(*v * 1e9)) {
+            return None;
+        }
         let z = dir.normalized()?;
         let up = if z.z.abs() > 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 0.0, 1.0) };
         let x = (up - z * up.dot(z)).normalized()?;
@@ -195,7 +203,7 @@ impl Placement {
                 *v = self.linear[j][i];
             }
         }
-        Placement { linear, shift: [-snap_nm(t.x), -snap_nm(t.y), -snap_nm(t.z)] }
+        Placement { linear, shift: [snap_nm(-t.x), snap_nm(-t.y), snap_nm(-t.z)] }
     }
 
     /// Where the point `p` (metres) goes.

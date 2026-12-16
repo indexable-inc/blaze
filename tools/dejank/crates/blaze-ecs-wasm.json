@@ -1,0 +1,57 @@
+{
+  "crate": "blaze-ecs-wasm",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3916,
+  "fixed": [
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P0",
+      "summary": "Replace raw WASM handle/pointer ABI with generation-checked handle registry, owned input buffers, and exclusive atomic reentrancy guard",
+      "mechanism": "Added a generation-checked opaque handle registry with permanent slot retirement against stale/double-free/forged handles, handle-owned initialized input buffers with validated lengths and exact ownership checks against OOB/unmatched frees, and an exclusive atomic registry access guard preventing overlapping mutable borrows across reentrant ABI calls.",
+      "files": [
+        "crates/blaze-ecs-wasm/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Harden WASM allocator arithmetic, UTF-8/finite input validation, and shader bounds/projection/selection logic",
+      "mechanism": "Used checked allocation size/alignment arithmetic with reusable module storage, explicit UTF-8 and finite graph-argument validation, fallible shader emission, buffer bounds checks, positive viewport denominator guards, and corrected selection operand ordering in shaders.",
+      "files": [
+        "crates/blaze-ecs-wasm/src/lib.rs",
+        "crates/blaze-ecs-wasm/src/shaders.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Raw buffer ABI cannot distinguish a stale address from a reused allocation with identical address and size; hosts must respect buffer lifetimes",
+      "files": [
+        "crates/blaze-ecs-wasm/src/lib.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P3",
+      "summary": "Input-buffer lookup is linear in simultaneously outstanding host allocations",
+      "files": [
+        "crates/blaze-ecs-wasm/src/lib.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [],
+    "notes": "WASM allocator, unsafe C-ABI boundary, and shader integration belong in a dedicated crate separate from the #![forbid(unsafe_code)] ECS core."
+  },
+  "conclusions": [
+    "All foreign handles resolve through a generation-checked registry with permanent slot retirement on exhaustion and an atomic reentrancy guard (#3916).",
+    "Input buffers require handle ownership, checked bounds, and valid UTF-8; shader projection and indexing guard against OOB and nonfinite arithmetic (#3916).",
+    "Crate retains #![no_std]; zero open P0/P1 issues remain after audit and adversarial diff review (#3916)."
+  ]
+}

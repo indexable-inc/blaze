@@ -1,0 +1,79 @@
+{
+  "crate": "blaze-cad",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3916,
+  "fixed": [
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Eliminate quadratic name/feature/spatial/connectivity scans across model, asset, lint, check, fidelity, camera, place, and surface pipelines",
+      "mechanism": "Replaced quadratic name/feature/part searches with ordered indexes, replaced truncated connectivity walks and quadratic spatial/seam/decal scans with complete union-find and shared BVH acceleration, eliminated repeated ancestor walks in camera fidelity, and removed finite-enum wildcards, let-chains, and allow attributes.",
+      "files": [
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/check.rs",
+        "crates/blaze-cad/src/fidelity.rs",
+        "crates/blaze-cad/src/lib.rs",
+        "crates/blaze-cad/src/lint.rs",
+        "crates/blaze-cad/src/place.rs",
+        "crates/blaze-cad/src/surface.rs",
+        "crates/blaze-cad/src/tests.rs"
+      ]
+    },
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Harden checkpointing, geometry/grid/measurement arithmetic, singular transforms, and error propagation across CAD facade",
+      "mechanism": "Added checked snapshot endpoints and monotonic CheckpointId lookup in tx.rs, validated snapshot references before mutation, checked erosion/redistance/section-grid/lattice/image sizing and measurement conversions, stabilized barycentrics and nonfinite probe/projection/transform checks, preserved verified mesh provenance, and ensured exhausted geometric checks cannot silently pass (CHECK_SCHEMA bumped to 4).",
+      "files": [
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/camera_fidelity.rs",
+        "crates/blaze-cad/src/check.rs",
+        "crates/blaze-cad/src/export.rs",
+        "crates/blaze-cad/src/fidelity.rs",
+        "crates/blaze-cad/src/lib.rs",
+        "crates/blaze-cad/src/part.rs",
+        "crates/blaze-cad/src/place.rs",
+        "crates/blaze-cad/src/region.rs",
+        "crates/blaze-cad/src/surface.rs",
+        "crates/blaze-cad/src/tx.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Legacy infallible mass_properties can panic on unrepresentable output (checked_mass_properties added); PublishProof is not bound to asset bytes; direct malformed AttachmentFrame::placement keeps identity fallback",
+      "files": [
+        "crates/blaze-cad/src/part.rs",
+        "crates/blaze-cad/src/asset.rs",
+        "crates/blaze-cad/src/region.rs"
+      ],
+      "blocked_by": null
+    },
+    {
+      "severity": "P3",
+      "summary": "Camera edge adjacency is still sorted separately per view",
+      "files": [
+        "crates/blaze-cad/src/camera_fidelity.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [
+      "crates/blaze-cad/src/surface.rs",
+      "crates/blaze-cad/src/asset.rs"
+    ],
+    "notes": "Top-level CAD facade belongs together; surface rasterization and asset preparation are candidates for internal submodules only."
+  },
+  "conclusions": [
+    "Checked measurement, grid, and transform validation precedes geometry outputs; exhausted checks no longer silently pass (#3916).",
+    "Shared BVH and union-find indexing replaces quadratic spatial and connectivity scans across check, lint, fidelity, place, camera, and surface (#3916).",
+    "Preserves #![no_std] and public function signatures; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916)."
+  ]
+}

@@ -1,0 +1,55 @@
+{
+  "crate": "blaze-tts",
+  "status": "clean",
+  "wave": 1,
+  "last_pr": 3916,
+  "fixed": [
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Replace quadratic inverse DFT with O(N log N) radix-2 iFFT and validate vocoder tensors, kernels, dispatch bindings, and hardware refusal",
+      "mechanism": "Validated tensor descriptors/shapes/offsets/quantized payloads with checked sizes, returned typed errors from all five vocoder kernels on malformed dimensions or short buffers, scaled extreme rows in layer norm against overflow, replaced O(N^2) inverse DFT with bounded radix-2 inverse FFT (sizes 8..=2048) and checked overlap-add geometry, validated complete dispatch bindings/grids/buffers before publication, removed out-of-bounds storage access from diagnostic hardware shaders, and propagated VocoderDispatchFailed on rejected/fuel-exhausted dispatches.",
+      "files": [
+        "crates/blaze-tts/src/gpu_vocoder.rs",
+        "crates/blaze-tts/src/lib.rs"
+      ]
+    },
+    {
+      "pr": 3916,
+      "lane": "H53",
+      "severity": "P1",
+      "summary": "Harden frontend normalization/prosody limits, Klatt synthesizer limiter/RMS, GELU saturation, and WAV checked frame layout",
+      "mechanism": "Routed long words, pauses, word gaps, and trailing silence through shared bounded emission paths, added billion-scale bounded numeric parsing, constrained caller prosody and oscillator controls before interpolation, enforced final +/-0.98 limiter clamp with scaled RMS accumulation, saturated GELU cubic inputs before polynomial evaluation, and unified WAV reader/writer checked frame-layout arithmetic while preserving allocator errors.",
+      "files": [
+        "crates/blaze-tts/src/frontend.rs",
+        "crates/blaze-tts/src/num.rs",
+        "crates/blaze-tts/src/synth.rs",
+        "crates/blaze-tts/src/wav.rs"
+      ]
+    }
+  ],
+  "open": [
+    {
+      "severity": "P2",
+      "summary": "Native hardware GPU vocoder execution remains unsupported (CPU compute backend implements DSP); public weight digest excludes descriptor metadata; English normalizer drops unsupported characters in mixed-language words",
+      "files": [
+        "crates/blaze-tts/src/gpu_vocoder.rs",
+        "crates/blaze-tts/src/frontend.rs"
+      ],
+      "blocked_by": null
+    }
+  ],
+  "placement": {
+    "optimal": true,
+    "split_candidates": [
+      "crates/blaze-tts/src/gpu_vocoder.rs"
+    ],
+    "notes": "Speech frontend, Klatt synth, vocoder DSP, and WAV codec belong together; gpu_vocoder.rs can split internally into tensor validation, DSP kernels, and dispatch submodules."
+  },
+  "conclusions": [
+    "UTF-8 slicing follows ASCII boundaries; phoneme/frame expansion and WAV header/payload arithmetic are checked before allocation (#3916).",
+    "Vocoder inverse FFT is O(N log N) per frame with CPU reference and dispatch backend sharing validated kernels (#3916).",
+    "Preserves #![no_std] and top-level vocoder signatures; zero open P0/P1 issues remain after static audit and adversarial diff review (#3916)."
+  ]
+}

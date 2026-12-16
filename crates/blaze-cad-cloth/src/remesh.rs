@@ -52,6 +52,44 @@ pub struct RemeshReport {
     pub new_tris: u32,
 }
 
+fn validate_remesh(mesh: &ClothMesh<'_>, patterns: &PatternSet<'_>) -> Result<(), Mesh2DError> {
+    mesh.validate_topology(patterns)?;
+    // Bound fourth-order squared cross products, including accumulation at a welded root.
+    if mesh.pos.iter().chain(mesh.init_pos.iter()).any(|&p| !(p.dot(p) <= 1e140))
+        || mesh.normals.iter().any(|&p| !p.dot(p).is_finite())
+        || mesh.rest_uv_m.iter().chain(mesh.panel_st.iter()).any(|&p| !(p.dot(p) <= 1e140))
+        || mesh.seam_depth_m.iter().any(|&d| !d.is_finite())
+        || mesh.inv_mass.iter().any(|&m| !m.is_finite() || m < 0.0)
+    {
+        return Err(Mesh2DError::InvalidInput { what: "remesh geometry or mass" });
+    }
+    for (ti, &[a, b, c]) in mesh.triangles.iter().enumerate() {
+        let uv = mesh.rest_uv_m[a as usize];
+        let det = (mesh.rest_uv_m[b as usize] - uv).cross(mesh.rest_uv_m[c as usize] - uv);
+        let density = patterns.fabrics[mesh.tri_fabric[ti] as usize].density_kg_m2();
+        // Keep the smallest accepted child mass positive and the largest welded sum finite.
+        if det.abs() <= 1e-12 || !(density >= 1e-140 && density <= 1e140) {
+            return Err(Mesh2DError::InvalidInput { what: "remesh rest triangle or fabric density" });
+        }
+    }
+    // Splitting preserves triangle order, so panel ranges can be rebuilt with a prefix sum.
+    let mut cursor = 0usize;
+    for (index, panel) in mesh.panels.iter().enumerate() {
+        if panel.tri_start as usize != cursor {
+            return Err(Mesh2DError::InvalidTopology);
+        }
+        let end = cursor + panel.tri_count as usize;
+        if mesh.tri_panel[cursor..end].iter().any(|&id| id as usize != index) {
+            return Err(Mesh2DError::InvalidTopology);
+        }
+        cursor = end;
+    }
+    if cursor != mesh.triangles.len() {
+        return Err(Mesh2DError::InvalidTopology);
+    }
+    Ok(())
+}
+
 /// Unsigned dihedral bend angle in `[0, pi]` between triangles `(p0, p1, p2)` and `(p1, p0, p3)`.
 #[inline]
 fn dihedral_angle_abs(p0: Vec3, p1: Vec3, p2: Vec3, p3: Vec3) -> f64 {
@@ -124,6 +162,9 @@ fn recompute_rest_mechanics_preserving_pins(
         root_mass[ra] += v_mass;
         root_mass[rb] += v_mass;
         root_mass[rc] += v_mass;
+        if !root_mass[ra].is_finite() || !root_mass[rb].is_finite() || !root_mass[rc].is_finite() {
+            return Err(Mesh2DError::InvalidInput { what: "welded remesh mass" });
+        }
     }
 
     for i in 0..n_verts {
@@ -148,11 +189,13 @@ fn raw_edge_exists(edges: &[HalfEdge], u: u32, v: u32) -> bool {
 /// triangles `(v0, v1, v2)` and `(v1, v0, v3)` when the opposite diagonal `(v2, v3)` aligns better
 /// with the local fold ridge or significantly improves 2D aspect distortion while keeping a
 /// strictly convex 2D `rest_uv_m` quad with positive oriented area.
+/// Discard the mesh on allocation failure during the post-flip mechanics rebuild.
 pub fn flip_fold_edges(
     mesh: &mut ClothMesh<'_>,
     patterns: &PatternSet<'_>,
     scratch: Alloc<'_>,
 ) -> Result<u32, Mesh2DError> {
+    validate_remesh(mesh, patterns)?;
     let n_tris = mesh.triangles.len();
     if n_tris < 2 {
         return Ok(0);
@@ -257,12 +300,17 @@ pub fn flip_fold_edges(
 /// Appends new midpoint vertices after existing panel grid vertices so `PanelSlice::grid_vertex`
 /// and boundary seam topology remain intact, then rebuilds rest mechanics (`tri_dm_inv`,
 /// `tri_rest_area`, pin-preserving lumped `inv_mass`), bending hinges, and smooth normals.
+/// Discard the mesh on allocation failure during the post-split mechanics rebuild.
 pub fn adaptive_refine_cloth(
     mesh: &mut ClothMesh<'_>,
     patterns: &PatternSet<'_>,
     opts: RemeshOpts,
     scratch: Alloc<'_>,
 ) -> Result<RemeshReport, Mesh2DError> {
+    validate_remesh(mesh, patterns)?;
+    if !opts.curvature_rad_threshold.is_finite() || !opts.compression_threshold.is_finite() {
+        return Err(Mesh2DError::InvalidInput { what: "remesh thresholds" });
+    }
     let orig_verts = mesh.pos.len() as u32;
     let orig_tris = mesh.triangles.len() as u32;
 
@@ -345,59 +393,45 @@ pub fn adaptive_refine_cloth(
         candidates.truncate(split_count);
 
         if !candidates.is_empty() {
+            // One midpoint and exactly two additional faces per selected manifold edge.
+            let splits = split_count as u32;
+            orig_verts.checked_add(splits).ok_or(Mesh2DError::SizeOverflow)?;
+            let added = splits.checked_mul(2).ok_or(Mesh2DError::SizeOverflow)?;
+            orig_tris.checked_add(added).ok_or(Mesh2DError::SizeOverflow)?;
+            mesh.pos.try_reserve(split_count)?;
+            mesh.init_pos.try_reserve(split_count)?;
+            mesh.normals.try_reserve(split_count)?;
+            mesh.rest_uv_m.try_reserve(split_count)?;
+            mesh.panel_st.try_reserve(split_count)?;
+            mesh.vert_panel.try_reserve(split_count)?;
+            mesh.inv_mass.try_reserve(split_count)?;
+            mesh.vert_fabric.try_reserve(split_count)?;
+            mesh.weld_rep.try_reserve(split_count)?;
+            mesh.seam_depth_m.try_reserve(split_count)?;
+            mesh.is_open_border.try_reserve(split_count)?;
+            mesh.triangles.try_reserve(added as usize)?;
+            mesh.tri_panel.try_reserve(added as usize)?;
+            mesh.tri_fabric.try_reserve(added as usize)?;
+            mesh.tri_dm_inv.try_reserve(added as usize)?;
+            mesh.tri_rest_area.try_reserve(added as usize)?;
             // Sort selected edges by (lo, hi) for deterministic O(log E) binary lookup.
             candidates.sort_unstable_by(|a, b| (a.lo, a.hi).cmp(&(b.lo, b.hi)));
 
-            #[derive(Clone, Copy)]
-            struct SplitEdge {
-                lo: u32,
-                hi: u32,
-                mid: u32,
-            }
-            let mut split_table: Vec<SplitEdge, Alloc<'_>> = Vec::new_in(scratch);
-
-            // Create midpoint vertices cleanly interpolating all ClothMesh vertex attributes.
-            for cand in candidates.iter() {
-                let lo = cand.lo as usize;
-                let hi = cand.hi as usize;
-                let r_lo = mesh.weld_rep[lo] as usize;
-                let r_hi = mesh.weld_rep[hi] as usize;
-
-                let mid_id = mesh.pos.len() as u32;
-                let p_mid = (mesh.pos[r_lo] + mesh.pos[r_hi]) * 0.5;
-                let init_mid = (mesh.init_pos[lo] + mesh.init_pos[hi]) * 0.5;
-                let n_mid = (mesh.normals[r_lo] + mesh.normals[r_hi])
-                    .normalized()
-                    .unwrap_or(mesh.normals[r_lo]);
-                let uv_mid = (mesh.rest_uv_m[lo] + mesh.rest_uv_m[hi]) * 0.5;
-                let st_mid = (mesh.panel_st[lo] + mesh.panel_st[hi]) * 0.5;
-                let panel = mesh.vert_panel[lo];
-                let fabric = mesh.vert_fabric[lo];
-                let seam_depth = (mesh.seam_depth_m[lo] + mesh.seam_depth_m[hi]) * 0.5;
-                let open_border = mesh.is_open_border[lo] && mesh.is_open_border[hi];
-                let inv_m = if mesh.inv_mass[r_lo] <= 0.0 && mesh.inv_mass[r_hi] <= 0.0 { 0.0 } else { 1.0 };
-
-                push(&mut mesh.pos, p_mid)?;
-                push(&mut mesh.init_pos, init_mid)?;
-                push(&mut mesh.normals, n_mid)?;
-                push(&mut mesh.rest_uv_m, uv_mid)?;
-                push(&mut mesh.panel_st, st_mid)?;
-                push(&mut mesh.vert_panel, panel)?;
-                push(&mut mesh.inv_mass, inv_m)?;
-                push(&mut mesh.vert_fabric, fabric)?;
-                push(&mut mesh.weld_rep, mid_id)?;
-                push(&mut mesh.seam_depth_m, seam_depth)?;
-                push(&mut mesh.is_open_border, open_border)?;
-
-                push(&mut split_table, SplitEdge { lo: cand.lo, hi: cand.hi, mid: mid_id })?;
-            }
-
+            // Plan child faces against virtual midpoints before publishing any vertex.
+            let rest_uv = |id: u32| -> Vec2 {
+                if id < orig_verts {
+                    mesh.rest_uv_m[id as usize]
+                } else {
+                    let edge = candidates[(id - orig_verts) as usize];
+                    (mesh.rest_uv_m[edge.lo as usize] + mesh.rest_uv_m[edge.hi as usize]) * 0.5
+                }
+            };
             let find_mid = |u: u32, v: u32| -> Option<u32> {
                 let key = if u < v { (u, v) } else { (v, u) };
-                split_table
-                    .binary_search_by(|e| (e.lo, e.hi).cmp(&key))
-                    .ok()
-                    .map(|idx| split_table[idx].mid)
+                match candidates.binary_search_by(|e| (e.lo, e.hi).cmp(&key)) {
+                    Ok(idx) => Some(orig_verts + idx as u32),
+                    Err(_) => None,
+                }
             };
 
             // Rebuild triangle arrays conformally (1-to-1, 1-to-2 green, 1-to-3 conformal, or 1-to-4 red).
@@ -406,6 +440,12 @@ pub fn adaptive_refine_cloth(
             let mut out_fabric: Vec<u16, Alloc<'_>> = Vec::new_in(scratch);
 
             let mut emit = |tri: [u32; 3], p: u16, f: u16| -> Result<(), Mesh2DError> {
+                let [a, b, c] = tri;
+                let ua = rest_uv(a);
+                let det = (rest_uv(b) - ua).cross(rest_uv(c) - ua);
+                if det.abs() <= 1e-12 {
+                    return Err(Mesh2DError::InvalidInput { what: "singular refinement child" });
+                }
                 push(&mut out_tris, tri)?;
                 push(&mut out_panel, p)?;
                 push(&mut out_fabric, f)?;
@@ -440,15 +480,15 @@ pub fn adaptive_refine_cloth(
                     // 1-to-3 conformal split (corner triangle + shorter-diagonal split of remaining quad)
                     (Some(m0), Some(m1), None) => {
                         emit([m0, b, m1], p, f)?;
-                        emit_conformal_quad(&mesh.rest_uv_m, a, m0, m1, c, p, f, &mut emit)?;
+                        emit_conformal_quad(&rest_uv, [a, m0, m1, c], p, f, &mut emit)?;
                     }
                     (None, Some(m1), Some(m2)) => {
                         emit([m1, c, m2], p, f)?;
-                        emit_conformal_quad(&mesh.rest_uv_m, a, b, m1, m2, p, f, &mut emit)?;
+                        emit_conformal_quad(&rest_uv, [a, b, m1, m2], p, f, &mut emit)?;
                     }
                     (Some(m0), None, Some(m2)) => {
                         emit([a, m0, m2], p, f)?;
-                        emit_conformal_quad(&mesh.rest_uv_m, m0, b, c, m2, p, f, &mut emit)?;
+                        emit_conformal_quad(&rest_uv, [m0, b, c, m2], p, f, &mut emit)?;
                     }
                     // 1-to-4 red split
                     (Some(m0), Some(m1), Some(m2)) => {
@@ -460,18 +500,61 @@ pub fn adaptive_refine_cloth(
                 }
             }
 
+            // Create midpoint vertices cleanly interpolating all ClothMesh vertex attributes.
+            for cand in candidates.iter() {
+                let lo = cand.lo as usize;
+                let hi = cand.hi as usize;
+                let r_lo = mesh.weld_rep[lo] as usize;
+                let r_hi = mesh.weld_rep[hi] as usize;
+
+                let mid_id = mesh.pos.len() as u32;
+                let p_mid = (mesh.pos[r_lo] + mesh.pos[r_hi]) * 0.5;
+                let init_mid = (mesh.init_pos[lo] + mesh.init_pos[hi]) * 0.5;
+                let n_mid = (mesh.normals[r_lo] + mesh.normals[r_hi])
+                    .normalized()
+                    .unwrap_or(mesh.normals[r_lo]);
+                let uv_mid = (mesh.rest_uv_m[lo] + mesh.rest_uv_m[hi]) * 0.5;
+                let st_mid = (mesh.panel_st[lo] + mesh.panel_st[hi]) * 0.5;
+                let panel = mesh.vert_panel[lo];
+                let fabric = mesh.vert_fabric[lo];
+                let seam_depth = mesh.seam_depth_m[lo] * 0.5 + mesh.seam_depth_m[hi] * 0.5;
+                let open_border = mesh.is_open_border[lo] && mesh.is_open_border[hi];
+                let inv_m = if mesh.inv_mass[r_lo] <= 0.0 && mesh.inv_mass[r_hi] <= 0.0 { 0.0 } else { 1.0 };
+
+                push(&mut mesh.pos, p_mid)?;
+                push(&mut mesh.init_pos, init_mid)?;
+                push(&mut mesh.normals, n_mid)?;
+                push(&mut mesh.rest_uv_m, uv_mid)?;
+                push(&mut mesh.panel_st, st_mid)?;
+                push(&mut mesh.vert_panel, panel)?;
+                push(&mut mesh.inv_mass, inv_m)?;
+                push(&mut mesh.vert_fabric, fabric)?;
+                push(&mut mesh.weld_rep, mid_id)?;
+                push(&mut mesh.seam_depth_m, seam_depth)?;
+                push(&mut mesh.is_open_border, open_border)?;
+            }
+
             mesh.triangles.clear();
             mesh.tri_panel.clear();
             mesh.tri_fabric.clear();
+            for panel in mesh.panels.iter_mut() {
+                panel.tri_count = 0;
+            }
             for idx in 0..out_tris.len() {
                 push(&mut mesh.triangles, out_tris[idx])?;
                 push(&mut mesh.tri_panel, out_panel[idx])?;
                 push(&mut mesh.tri_fabric, out_fabric[idx])?;
+                mesh.panels[out_panel[idx] as usize].tri_count += 1;
+            }
+            let mut start = 0;
+            for panel in mesh.panels.iter_mut() {
+                panel.tri_start = start;
+                start += panel.tri_count;
             }
 
-            edges_split = split_table.len() as u32;
-            new_verts = (mesh.pos.len() as u32).saturating_sub(orig_verts);
-            new_tris = (mesh.triangles.len() as u32).saturating_sub(orig_tris);
+            edges_split = splits;
+            new_verts = splits;
+            new_tris = added;
 
             recompute_rest_mechanics_preserving_pins(mesh, patterns, scratch)?;
             rebuild_bending_hinges(mesh, patterns)?;
@@ -490,13 +573,9 @@ pub fn adaptive_refine_cloth(
 
 /// Split convex quad `(q0, q1, q2, q3)` (CCW order) along the shorter 2D rest-UV diagonal so
 /// 1-to-3 conformal splits never create degenerate slivers.
-#[allow(clippy::too_many_arguments)]
 fn emit_conformal_quad<F>(
-    rest_uv: &[Vec2],
-    q0: u32,
-    q1: u32,
-    q2: u32,
-    q3: u32,
+    rest_uv: &impl Fn(u32) -> Vec2,
+    [q0, q1, q2, q3]: [u32; 4],
     panel: u16,
     fabric: u16,
     emit: &mut F,
@@ -504,8 +583,8 @@ fn emit_conformal_quad<F>(
 where
     F: FnMut([u32; 3], u16, u16) -> Result<(), Mesh2DError>,
 {
-    let d02 = rest_uv[q2 as usize] - rest_uv[q0 as usize];
-    let d13 = rest_uv[q3 as usize] - rest_uv[q1 as usize];
+    let d02 = rest_uv(q2) - rest_uv(q0);
+    let d13 = rest_uv(q3) - rest_uv(q1);
     if d02.dot(d02) <= d13.dot(d13) {
         emit([q0, q1, q2], panel, fabric)?;
         emit([q0, q2, q3], panel, fabric)?;

@@ -1,5 +1,5 @@
 //! Codimensional Incremental Potential Contact (C-IPC, Li et al. 2021) smooth barrier &
-//! Continuous Collision Detection (CCD) module for zero-tunneling multi-layer cloth self-contact.
+//! Continuous Collision Detection (CCD) module for multi-layer cloth self-contact.
 //!
 //! Operates 100% deterministically in `#![no_std]` with explicit `Alloc<'_>` scratch buffers and
 //! zero hash-map iteration:
@@ -14,10 +14,11 @@
 //!   Lumelsky/Ericson analytical clamped Edge-Edge closest points
 //!   ([`closest_points_segment_segment`]).
 //! - Inverse-mass barycentric CCD step clamping (`max_step_fraction`) plus Newton-normalized
-//!   smooth barrier repulsion so cloth layers never tunnel through one another.
+//!   smooth barrier repulsion. This local projection does not certify collision-free trajectories.
 
 #![blaze::sans_io]
 
+use blaze_cad_mesh::{ClosestTrianglePoint, TriangleRegion};
 use blaze_math::{Vec2, Vec3, floor, ln};
 use blaze_own::{Alloc, Vec};
 use blaze_units::Length;
@@ -51,10 +52,11 @@ pub struct IpcStats {
 
 #[inline]
 fn barrier_distance(d: f64, d_hat: f64) -> Option<(f64, f64)> {
-    if d_hat <= 0.0 || d >= d_hat {
+    if !d.is_finite() || !d_hat.is_finite() || d_hat <= 0.0 || d >= d_hat {
         return None;
     }
-    let d_eff = if d > 1e-30 { d } else { (d_hat * 1e-9).max(1e-15) };
+    // Keep the log argument positive and the squared inverse-distance ratio finite.
+    let d_eff = d.max(d_hat * 1e-9).max(f64::MIN_POSITIVE).min(d_hat);
     Some((d_eff, d_eff - d_hat))
 }
 
@@ -63,7 +65,7 @@ fn barrier_distance(d: f64, d_hat: f64) -> Option<(f64, f64)> {
 #[inline]
 pub fn barrier_energy(d: f64, d_hat: f64) -> f64 {
     let Some((d_eff, diff)) = barrier_distance(d, d_hat) else { return 0.0 };
-    -(diff * diff) * ln(d_eff / d_hat)
+    (diff * (diff * -ln(d_eff / d_hat))).min(f64::MAX)
 }
 
 /// First derivative of the smooth $C^2$ IPC barrier energy with respect to distance $d$:
@@ -72,7 +74,7 @@ pub fn barrier_energy(d: f64, d_hat: f64) -> f64 {
 #[inline]
 pub fn barrier_grad(d: f64, d_hat: f64) -> f64 {
     let Some((d_eff, diff)) = barrier_distance(d, d_hat) else { return 0.0 };
-    -(2.0 * diff * ln(d_eff / d_hat) + (diff * diff) / d_eff)
+    -(diff * (2.0 * ln(d_eff / d_hat) + diff / d_eff)).min(f64::MAX)
 }
 
 /// Second derivative (Hessian) of the smooth $C^2$ IPC barrier energy with respect to $d$:
@@ -84,19 +86,72 @@ pub fn barrier_hess(d: f64, d_hat: f64) -> f64 {
     -2.0 * ln(d_eff / d_hat) - 4.0 * ratio + ratio * ratio
 }
 
+// Leave headroom for fourth powers of differences in Voronoi and segment predicates.
+pub(crate) fn contact_point_valid(p: Vec3) -> bool {
+    p.x.abs() <= 1e60 && p.y.abs() <= 1e60 && p.z.abs() <= 1e60
+}
+
+// For a collapsed face project onto all three closed segments, preserving corner indices
+// so the collider uses the correct vertex pseudonormal for an endpoint hit.
+pub(crate) fn triangle_hit(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> ClosestTrianglePoint {
+    let area = (b - a).cross(c - a);
+    if area.dot(area) > 0.0 {
+        // Rescale sub-micrometre faces before evaluating fourth-order products.
+        let scale = if area.dot(area) <= 1e-24 { 1e12 } else { 1.0 };
+        let mut hit = blaze_cad_mesh::closest_point_on_triangle(p * scale, a * scale, b * scale, c * scale);
+        hit.point = hit.point * (1.0 / scale);
+        let [u, v, w] = hit.bary;
+        if contact_point_valid(hit.point) && (u + v + w - 1.0).abs() <= 1e-12 && u >= 0.0 && v >= 0.0 && w >= 0.0 {
+            return hit;
+        }
+    }
+    let mut best = ClosestTrianglePoint { point: a, bary: [1.0, 0.0, 0.0], region: TriangleRegion::VertA };
+    let mut best_d2 = (p - a).dot(p - a);
+    let points = [a, b, c];
+    let vertices = [TriangleRegion::VertA, TriangleRegion::VertB, TriangleRegion::VertC];
+    for (i, j, region) in [
+        (0usize, 1usize, TriangleRegion::EdgeAB),
+        (1, 2, TriangleRegion::EdgeBC),
+        (2, 0, TriangleRegion::EdgeCA),
+    ] {
+        let ab = points[j] - points[i];
+        let length2 = ab.dot(ab);
+        if length2 > 0.0 {
+            let t = (p - points[i]).dot(ab).clamp(0.0, length2) / length2;
+            let point = points[i] + ab * t;
+            let d2 = (p - point).dot(p - point);
+            if d2 < best_d2 {
+                let mut bary = [0.0; 3];
+                bary[i] = 1.0 - t;
+                bary[j] = t;
+                let region = if t == 0.0 { vertices[i] } else if t == 1.0 { vertices[j] } else { region };
+                best = ClosestTrianglePoint { point, bary, region };
+                best_d2 = d2;
+            }
+        }
+    }
+    best
+}
+
 /// Exact Voronoi-region closest point on triangle `(a, b, c)` to query point `p`
 /// (Ericson, *Real-Time Collision Detection*, §5.1.5), returning `(closest_point, [w_a, w_b, w_c])`
-/// with non-negative barycentric weights summing to `1.0`.
+/// with non-negative barycentric weights summing to `1.0`. Invalid inputs return the origin and unit A weight.
 #[inline]
 pub fn closest_point_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> (Vec3, [f64; 3]) {
-    let hit = blaze_cad_mesh::closest_point_on_triangle(p, a, b, c);
+    if ![p, a, b, c].iter().copied().all(contact_point_valid) {
+        return (Vec3::ZERO, [1.0, 0.0, 0.0]);
+    }
+    let hit = triangle_hit(p, a, b, c);
     (hit.point, hit.bary)
 }
 
 /// Exact analytical clamped closest points between 3D line segments `P(s) = p0 + s*(p1 - p0)`
 /// and `Q(t) = q0 + t*(q1 - q0)` (Lumelsky 1985 / Ericson, *Real-Time Collision Detection*,
-/// §5.1.9), returning `(s, t, c1, c2)` with `s, t in [0, 1]`.
+/// §5.1.9), returning `(s, t, c1, c2)` with `s, t in [0, 1]`. Invalid inputs return a zero tuple.
 pub fn closest_points_segment_segment(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) -> (f64, f64, Vec3, Vec3) {
+    if ![p0, p1, q0, q1].iter().copied().all(contact_point_valid) {
+        return (0.0, 0.0, Vec3::ZERO, Vec3::ZERO);
+    }
     let d1 = p1 - p0;
     let d2 = q1 - q0;
     let r = p0 - q0;
@@ -104,29 +159,29 @@ pub fn closest_points_segment_segment(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) ->
     let e = d2.dot(d2);
     let f = d2.dot(r);
 
-    const EPS: f64 = 1e-15;
+    const EPS: f64 = f64::MIN_POSITIVE;
     let (s, t) = if a <= EPS && e <= EPS {
         (0.0, 0.0)
     } else if a <= EPS {
-        (0.0, (f / e).clamp(0.0, 1.0))
+        (0.0, f.clamp(0.0, e) / e)
     } else {
         let c = d1.dot(r);
         if e <= EPS {
-            ((-c / a).clamp(0.0, 1.0), 0.0)
+            ((-c).clamp(0.0, a) / a, 0.0)
         } else {
             let b = d1.dot(d2);
             let denom = a * e - b * b;
-            let mut s = if denom > EPS {
-                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            let mut s = if denom > f64::EPSILON * a * e {
+                (b * f - c * e).clamp(0.0, denom) / denom
             } else {
                 0.0
             };
             let t_nom = b * s + f;
             let t = if t_nom < 0.0 {
-                s = (-c / a).clamp(0.0, 1.0);
+                s = (-c).clamp(0.0, a) / a;
                 0.0
             } else if t_nom > e {
-                s = ((b - c) / a).clamp(0.0, 1.0);
+                s = (b - c).clamp(0.0, a) / a;
                 1.0
             } else {
                 t_nom / e
@@ -142,9 +197,9 @@ pub fn closest_points_segment_segment(p0: Vec3, p1: Vec3, q0: Vec3, q1: Vec3) ->
 
 #[inline]
 pub(crate) fn pack_cell(cx: i64, cy: i64, cz: i64) -> i64 {
-    let bx = (cx + 524_288) & 0xFFFFF;
-    let by = (cy + 524_288) & 0xFFFFF;
-    let bz = (cz + 524_288) & 0xFFFFF;
+    let bx = cx.wrapping_add(524_288) & 0xFFFFF;
+    let by = cy.wrapping_add(524_288) & 0xFFFFF;
+    let bz = cz.wrapping_add(524_288) & 0xFFFFF;
     (bx << 40) | (by << 20) | bz
 }
 
@@ -187,7 +242,7 @@ fn point_tri_dist2_2d(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> f64 {
     let e0 = (b - a).cross(p - a);
     let e1 = (c - b).cross(p - b);
     let e2 = (a - c).cross(p - c);
-    if (e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0) || (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0) {
+    if (b - a).cross(c - a) != 0.0 && ((e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0) || (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0)) {
         return 0.0;
     }
     point_seg_dist2_2d(p, a, b)
@@ -230,15 +285,38 @@ fn dedup_sorted<T: Copy + PartialEq>(v: &mut Vec<T, Alloc<'_>>) {
     v.truncate(write);
 }
 
-#[inline]
-fn clamped_cell_span(lo: i64, hi: i64, max_span: i64) -> (i64, i64) {
-    if hi - lo + 1 <= max_span {
-        (lo, hi)
-    } else {
-        let mid = lo + (hi - lo) / 2;
-        let half = max_span / 2;
-        (mid - half, mid - half + max_span - 1)
+// Cover every swept box without discarding fast motion or long edges.
+fn grid_inverse(mesh: &ClothMesh<'_>, prev: &[Vec3], pad: f64) -> f64 {
+    let mut width = (pad * 2.5).max(0.012);
+    for (i, &p) in mesh.pos.iter().enumerate() {
+        // The solver advances only representatives. A slave's previous position
+        // can still be from sewing and must not inflate the broadphase cells.
+        if mesh.weld_rep[i] as usize != i {
+            continue;
+        }
+        let d = p - prev_at(mesh, prev, i);
+        width = width.max(d.x.abs().max(d.y.abs()).max(d.z.abs()) / 6.0);
     }
+    for tri in mesh.triangles.iter() {
+        let origin = mesh.pos[mesh.weld_rep[tri[0] as usize] as usize];
+        for &id in tri {
+            let v = mesh.weld_rep[id as usize] as usize;
+            for p in [mesh.pos[v], prev_at(mesh, prev, v)] {
+                let d = p - origin;
+                width = width.max((d.x.abs().max(d.y.abs()).max(d.z.abs()) + pad) / 3.0);
+            }
+        }
+    }
+    1.0 / width
+}
+
+fn cell_span(lo: f64, hi: f64, inv: f64) -> Result<(i64, i64), Mesh2DError> {
+    let a = cell_coord(lo, inv);
+    let b = cell_coord(hi, inv);
+    if b.abs_diff(a) > 8 {
+        return Err(Mesh2DError::InvalidInput { what: "IPC grid precision" });
+    }
+    Ok((a, b))
 }
 
 /// Apply smooth $C^2$ Codimensional IPC barriers (Vertex-Triangle and Edge-Edge) with
@@ -255,8 +333,26 @@ pub fn project_ipc_barriers(
     let d_hat = opts.d_hat.as_m();
     let n_verts = mesh.pos.len();
     let n_tris = mesh.triangles.len();
-    if d_hat <= 1e-9 || n_verts == 0 || n_tris == 0 {
+    if d_hat <= 1e-9 || n_tris == 0 {
         return Ok(IpcStats { vt_contacts: 0, ee_contacts: 0, min_dist_m: d_hat.max(0.0) });
+    }
+
+    if n_verts > u32::MAX as usize || n_tris > u32::MAX as usize / 3
+        || mesh.weld_rep.len() != n_verts || mesh.inv_mass.len() != n_verts
+        || mesh.vert_panel.len() != n_verts || mesh.rest_uv_m.len() != n_verts
+        || mesh.tri_panel.len() != n_tris || (!prev_pos.is_empty() && prev_pos.len() != n_verts)
+        || mesh.triangles.iter().any(|tri| tri.iter().any(|&i| i as usize >= n_verts))
+        || mesh.internal_stitches.iter().any(|s| s.host_vert as usize >= n_verts || s.sub_vert as usize >= n_verts)
+        || mesh.weld_rep.iter().any(|&r| r as usize >= n_verts || mesh.weld_rep[r as usize] != r)
+    {
+        return Err(Mesh2DError::InvalidInput { what: "IPC mesh topology" });
+    }
+    if !opts.stiffness.is_finite() || !opts.max_step_fraction.is_finite()
+        || !mesh.pos.iter().chain(prev_pos.iter()).copied().all(contact_point_valid)
+        || !mesh.rest_uv_m.iter().all(|p| p.x.abs() <= 1e60 && p.y.abs() <= 1e60)
+        || !mesh.inv_mass.iter().all(|&w| (0.0..=1e60).contains(&w))
+    {
+        return Err(Mesh2DError::InvalidInput { what: "IPC geometry, mass or tuning" });
     }
 
     let stiffness = opts.stiffness.clamp(0.0, 1.0);
@@ -264,10 +360,9 @@ pub fn project_ipc_barriers(
     let rest_excl = 2.5 * d_hat;
     let rest_excl2 = rest_excl * rest_excl;
     // Spatial cell width balances cell occupancy vs per-primitive cell span.
-    let cell_size = (d_hat * 2.5).max(0.012);
-    let inv_cell = 1.0 / cell_size;
-    const MAX_CELLS_PER_AXIS: i64 = 8;
-    const MAX_BUCKET_ENTRIES: usize = 48;
+    let inv_cell = grid_inverse(mesh, prev_pos, d_hat);
+    // Bound broadphase work linearly. Report exhaustion instead of losing dense contacts.
+    let mut pair_budget = n_verts.saturating_add(n_tris).saturating_mul(1024);
 
     let mut vt_contacts = 0u32;
     let mut ee_contacts = 0u32;
@@ -314,9 +409,9 @@ pub fn project_ipc_barriers(
         let p0 = prev_at(mesh, prev_pos, v);
         let p1 = mesh.pos[v];
         let (lo, hi) = swept_aabb(p0, p1, 0.0);
-        let (x0, x1) = clamped_cell_span(cell_coord(lo.x, inv_cell), cell_coord(hi.x, inv_cell), 4);
-        let (y0, y1) = clamped_cell_span(cell_coord(lo.y, inv_cell), cell_coord(hi.y, inv_cell), 4);
-        let (z0, z1) = clamped_cell_span(cell_coord(lo.z, inv_cell), cell_coord(hi.z, inv_cell), 4);
+        let (x0, x1) = cell_span(lo.x, hi.x, inv_cell)?;
+        let (y0, y1) = cell_span(lo.y, hi.y, inv_cell)?;
+        let (z0, z1) = cell_span(lo.z, hi.z, inv_cell)?;
         for cx in x0..=x1 {
             for cy in y0..=y1 {
                 for cz in z0..=z1 {
@@ -354,9 +449,9 @@ pub fn project_ipc_barriers(
             pa0.y.max(pb0.y).max(pc0.y).max(pa1.y).max(pb1.y).max(pc1.y) + d_hat,
             pa0.z.max(pb0.z).max(pc0.z).max(pa1.z).max(pb1.z).max(pc1.z) + d_hat,
         );
-        let (x0, x1) = clamped_cell_span(cell_coord(lo.x, inv_cell), cell_coord(hi.x, inv_cell), MAX_CELLS_PER_AXIS);
-        let (y0, y1) = clamped_cell_span(cell_coord(lo.y, inv_cell), cell_coord(hi.y, inv_cell), MAX_CELLS_PER_AXIS);
-        let (z0, z1) = clamped_cell_span(cell_coord(lo.z, inv_cell), cell_coord(hi.z, inv_cell), MAX_CELLS_PER_AXIS);
+        let (x0, x1) = cell_span(lo.x, hi.x, inv_cell)?;
+        let (y0, y1) = cell_span(lo.y, hi.y, inv_cell)?;
+        let (z0, z1) = cell_span(lo.z, hi.z, inv_cell)?;
 
         for cx in x0..=x1 {
             for cy in y0..=y1 {
@@ -364,8 +459,9 @@ pub fn project_ipc_barriers(
                     let key = pack_cell(cx, cy, cz);
                     let start = vert_cells.partition_point(|&(k, _)| k < key);
                     let mut idx = start;
-                    let limit = (start + MAX_BUCKET_ENTRIES).min(vert_cells.len());
-                    while idx < limit && vert_cells[idx].0 == key {
+                    while idx < vert_cells.len() && vert_cells[idx].0 == key {
+                        pair_budget = pair_budget.checked_sub(1)
+                            .ok_or(Mesh2DError::InvalidInput { what: "IPC vertex pair budget" })?;
                         let v = vert_cells[idx].1;
                         if v != ra && v != rb && v != rc {
                             push(&mut vt_candidates, (ti as u32, v))?;
@@ -493,11 +589,14 @@ pub fn project_ipc_barriers(
         }
 
         if active {
+            if ![pv, pa, pb, pc].iter().copied().all(contact_point_valid) {
+                return Err(Mesh2DError::InvalidInput { what: "IPC projection overflow" });
+            }
             mesh.pos[v] = pv;
             mesh.pos[ra] = pa;
             mesh.pos[rb] = pb;
             mesh.pos[rc] = pc;
-            vt_contacts += 1;
+            vt_contacts = vt_contacts.checked_add(1).ok_or(Mesh2DError::InvalidInput { what: "IPC contact count" })?;
             let (q_final, _) = closest_point_on_triangle(pv, pa, pb, pc);
             let d_final = (pv - q_final).length();
             if d_final < min_dist {
@@ -548,6 +647,7 @@ pub fn project_ipc_barriers(
         }
     }
 
+    let inv_cell = grid_inverse(mesh, prev_pos, d_hat);
     let half_pad = 0.5 * d_hat;
     let mut edge_cells: Vec<(i64, u32), Alloc<'_>> = Vec::new_in(scratch);
     for (ei, e) in edges.iter().enumerate() {
@@ -567,9 +667,9 @@ pub fn project_ipc_barriers(
             pa0.y.max(pb0.y).max(pa1.y).max(pb1.y) + half_pad,
             pa0.z.max(pb0.z).max(pa1.z).max(pb1.z) + half_pad,
         );
-        let (x0, x1) = clamped_cell_span(cell_coord(lo.x, inv_cell), cell_coord(hi.x, inv_cell), MAX_CELLS_PER_AXIS);
-        let (y0, y1) = clamped_cell_span(cell_coord(lo.y, inv_cell), cell_coord(hi.y, inv_cell), MAX_CELLS_PER_AXIS);
-        let (z0, z1) = clamped_cell_span(cell_coord(lo.z, inv_cell), cell_coord(hi.z, inv_cell), MAX_CELLS_PER_AXIS);
+        let (x0, x1) = cell_span(lo.x, hi.x, inv_cell)?;
+        let (y0, y1) = cell_span(lo.y, hi.y, inv_cell)?;
+        let (z0, z1) = cell_span(lo.z, hi.z, inv_cell)?;
         for cx in x0..=x1 {
             for cy in y0..=y1 {
                 for cz in z0..=z1 {
@@ -589,7 +689,11 @@ pub fn project_ipc_barriers(
         while end < edge_cells.len() && edge_cells[end].0 == key {
             end += 1;
         }
-        let cap = (end - start).min(MAX_BUCKET_ENTRIES);
+        let cap = end - start;
+        let pairs = cap.checked_mul(cap - 1).map(|n| n / 2)
+            .ok_or(Mesh2DError::InvalidInput { what: "IPC edge pair count" })?;
+        pair_budget = pair_budget.checked_sub(pairs)
+            .ok_or(Mesh2DError::InvalidInput { what: "IPC edge pair budget" })?;
         for i in 0..cap {
             let e0 = edge_cells[start + i].1;
             let ed0 = edges[e0 as usize];
@@ -724,11 +828,14 @@ pub fn project_ipc_barriers(
         }
 
         if active {
+            if ![pa0, pb0, pa1, pb1].iter().copied().all(contact_point_valid) {
+                return Err(Mesh2DError::InvalidInput { what: "IPC projection overflow" });
+            }
             mesh.pos[a0] = pa0;
             mesh.pos[b0] = pb0;
             mesh.pos[a1] = pa1;
             mesh.pos[b1] = pb1;
-            ee_contacts += 1;
+            ee_contacts = ee_contacts.checked_add(1).ok_or(Mesh2DError::InvalidInput { what: "IPC contact count" })?;
             let (_, _, c1_f, c2_f) = closest_points_segment_segment(pa0, pb0, pa1, pb1);
             let d_f = (c1_f - c2_f).length();
             if d_f < min_dist {

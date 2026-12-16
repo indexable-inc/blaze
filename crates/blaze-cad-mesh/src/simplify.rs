@@ -109,7 +109,7 @@ use blaze_own::{Alloc, AllocFailure, Heap4, Vec};
 use blaze_units::Length;
 
 use crate::MeshLimits;
-use crate::check::{CheckOpts, Defect, Proof, Verified, check};
+use crate::check::{CheckOpts, Defect, Verified};
 use crate::feature::{FeatureProtect, FeatureZone};
 use crate::geom::{D3, M3, P3, add, cross, distance, dot, length, length_up, narrow, plus_zeros, scale, solve3, sqrt, sub, tri_normal, unit, wide};
 use crate::ids::{MaterialRole, PartId, TriId, VertexId, VertexPair};
@@ -184,7 +184,6 @@ pub struct Decimated<'a> {
     pub stop: Stop,
     /// What the run did, in work units, not time (the module's COST).
     pub stats: DecimateStats,
-    proof: Option<Proof>,
 }
 
 /// Work counts of one simplification (module documentation, COST).
@@ -208,7 +207,7 @@ pub struct DecimateStats {
     /// merge's error over the target).
     pub merged: u64,
     pub not_merged: u64,
-    /// Triangles frozen (more than `FREEZE` pieces after merging).
+    /// Triangles frozen by piece count, corner count or slack after merging.
     pub frozen: u64,
 }
 
@@ -218,7 +217,8 @@ impl Decimated<'_> {
     /// keep every property, and a failure there is reported as [`DecimateError::LostProof`], a
     /// bug in this module, never passed on as a proof.
     pub fn verified(&self) -> Option<Verified<'_>> {
-        self.proof.map(|proof| Verified::with_proof(self.mesh.view(), proof))
+        // A caller may replace the public mesh. Its proof must travel with it.
+        self.mesh.bound_verification()
     }
 }
 
@@ -230,6 +230,8 @@ pub enum DecimateError {
     NotCarried { column: Column },
     /// An error target that is negative.
     BadErrorTarget { error: Length },
+    /// Invalid spatial bounds, normal threshold or heap priority multiplier.
+    BadZone { index: usize },
     /// A triangle with two corners at one position, or of zero area: an open input must be free
     /// of them too.
     Degenerate { tri: TriId },
@@ -244,6 +246,7 @@ pub enum DecimateError {
 
 /// The weight of a feature edge's penalty plane, per squared length of the edge.
 const PENALTY: f64 = 100.0;
+const MAX_LENGTH: Length = Length::nm(i64::MAX);
 const NONE: u32 = u32::MAX;
 /// The least cosine between the vertical map's direction and any normal of region or fan: the
 /// lift onto a fan triangle stretches a projected length by at most `1 / MIN_COS`, so the
@@ -262,6 +265,9 @@ const ALLOWANCE: f64 = 1e-9;
 /// this keeps worst-case map work tightly bounded on high-resolution CAD meshes while giving
 /// noisy curved surfaces ample headroom before freezing.
 const FREEZE: u32 = 192;
+/// Repeated clipping can grow even one polygon without increasing piece count.
+/// Allow an average of sixteen corners per piece before freezing the owner.
+const FREEZE_CORNERS: u32 = FREEZE * 16;
 /// The most triangles a collapse's region may hold (both ends' stars): a larger one is refused. A
 /// vertex of a contoured surface has six neighbours or so, and the prototypes' largest region was
 /// 38; the cap bounds a map's pieces, not the result.
@@ -430,6 +436,7 @@ struct Work<'s, 'v> {
     version: V<'s, u32>,
     head: V<'s, u32>,
     next: V<'s, u32>,
+    prev: V<'s, u32>,
     tri: V<'s, [u32; 3]>,
     alive: V<'s, bool>,
     mark: V<'s, bool>,
@@ -515,6 +522,12 @@ impl Work<'_, '_> {
         out.clear();
         let mut c = self.head[at(s)];
         while c != NONE {
+            // Each incident triangle adds two sides. A larger star alone exceeds
+            // MAX_REGION, so no incident edge can be admitted. Never use a prefix.
+            if out.len() == 2 * MAX_REGION {
+                out.clear();
+                return Ok(());
+            }
             let t = c / 3;
             if self.alive[at(t)] {
                 let k = c % 3;
@@ -619,19 +632,25 @@ pub fn decimate_planted<'a>(
             if error < Length::ZERO {
                 return Err(DecimateError::BadErrorTarget { error });
             }
-            if let Some(ce) = max_error
-                && (ce < Length::ZERO || ce < error)
-            {
-                return Err(DecimateError::BadErrorTarget { error: ce });
+            if let Some(ce) = max_error {
+                if ce < error {
+                    return Err(DecimateError::BadErrorTarget { error: ce });
+                }
             }
         }
-        _ => {}
+        Target::Triangles(_) | Target::Error(_) => {}
     }
-    for z in opts.zones {
-        if let Some(me) = z.max_error
-            && me < Length::ZERO
+    for (index, z) in opts.zones.iter().enumerate() {
+        if let Some(me) = z.max_error {
+            if me < Length::ZERO {
+                return Err(DecimateError::BadErrorTarget { error: me });
+            }
+        }
+        if !z.region.is_valid()
+            || !z.cost_weight.is_finite() || z.cost_weight < 1.0
+            || z.min_cos_sq.is_some_and(|mc| !(0.0..=1.0).contains(&mc))
         {
-            return Err(DecimateError::BadErrorTarget { error: me });
+            return Err(DecimateError::BadZone { index });
         }
     }
     let s = opts.scratch;
@@ -714,9 +733,13 @@ pub fn decimate_planted<'a>(
     }
     let mut head = filled(at(n), NONE, s)?;
     let mut next = filled(at(triangles) * 3, NONE, s)?;
+    let mut prev = filled(at(triangles) * 3, NONE, s)?;
     for c in (0..triangles * 3).rev() {
         let sp = tri[at(c / 3)][at(c % 3)];
         next[at(c)] = head[at(sp)];
+        if head[at(sp)] != NONE {
+            prev[at(head[at(sp)])] = c;
+        }
         head[at(sp)] = c;
     }
     // The map starts as the identity: one piece per triangle, its corners least first. A piece's
@@ -745,36 +768,45 @@ pub fn decimate_planted<'a>(
     }
     let has_zones = !opts.zones.is_empty();
     let (zone_limit, zone_min_cos_sq, zone_weight, zone_pinned) = if has_zones {
-        let mut zl: V<'_, f64> = Vec::try_with_capacity_in(at(n), s)?;
-        let mut zc: V<'_, f64> = Vec::try_with_capacity_in(at(n), s)?;
-        let mut zw: V<'_, f64> = Vec::try_with_capacity_in(at(n), s)?;
-        let mut zp: V<'_, bool> = Vec::try_with_capacity_in(at(n), s)?;
-        for q in pos.iter() {
-            let p3 = Vec3::new(f64::from(q[0]), f64::from(q[1]), f64::from(q[2]));
-            let mut lim = f64::INFINITY;
-            let mut mcs = 0.0f64;
-            let mut wt = 1.0f64;
-            let mut pin = false;
-            for z in opts.zones {
-                if z.region.contains(p3) {
-                    if let Some(me) = z.max_error {
-                        lim = lim.min(me.as_m());
-                    }
-                    if let Some(mc) = z.min_cos_sq {
-                        mcs = mcs.max(mc.clamp(0.0, 0.9999));
-                    }
-                    if z.cost_weight.is_finite() && z.cost_weight > 1.0 {
-                        wt = wt.max(z.cost_weight);
-                    }
-                    if z.protect == FeatureProtect::Pinned {
-                        pin = true;
-                    }
+        let mut zl = filled(at(n), f64::INFINITY, s)?;
+        let mut zc = filled(at(n), 0.0f64, s)?;
+        let mut zw = filled(at(n), 1.0f64, s)?;
+        let mut zp = filled(at(n), false, s)?;
+        // For many zones, index the spots along each axis and visit only the
+        // sparsest slab of each bounding box. Small sets reuse spot x order.
+        let mut axes = [counting(n, s)?, Vec::new_in(s), Vec::new_in(s)];
+        let axis_count = if opts.zones.len() > 8 { 3 } else { 1 };
+        for axis in 1..axis_count {
+            axes[axis] = counting(n, s)?;
+            axes[axis].sort_unstable_by(|&a, &b| pos[at(a)][axis].total_cmp(&pos[at(b)][axis]));
+        }
+        for z in opts.zones {
+            let bounds = z.region.aabb();
+            let lo = [bounds.lo.x, bounds.lo.y, bounds.lo.z];
+            let hi = [bounds.hi.x, bounds.hi.y, bounds.hi.z];
+            let mut candidates = axes[0].as_slice();
+            for axis in 0..axis_count {
+                let order = axes[axis].as_slice();
+                let begin = order.partition_point(|&i| f64::from(pos[at(i)][axis]) < lo[axis]);
+                let end = order.partition_point(|&i| f64::from(pos[at(i)][axis]) <= hi[axis]);
+                if begin <= end && end - begin < candidates.len() {
+                    candidates = &order[begin..end];
                 }
             }
-            push(&mut zl, lim)?;
-            push(&mut zc, mcs)?;
-            push(&mut zw, wt)?;
-            push(&mut zp, pin)?;
+            for &spot_id in candidates {
+                let i = at(spot_id);
+                let [x, y, z_coord] = wide(pos[i]);
+                if z.region.contains(Vec3::new(x, y, z_coord)) {
+                    if let Some(me) = z.max_error {
+                        zl[i] = zl[i].min(me.as_m());
+                    }
+                    if let Some(mc) = z.min_cos_sq {
+                        zc[i] = zc[i].max(mc);
+                    }
+                    zw[i] = zw[i].max(z.cost_weight);
+                    zp[i] |= z.protect == FeatureProtect::Pinned;
+                }
+            }
         }
         (zl, zc, zw, zp)
     } else {
@@ -794,6 +826,7 @@ pub fn decimate_planted<'a>(
         version: filled(at(n), 0u32, s)?,
         head,
         next,
+        prev,
         tri,
         alive: filled(at(triangles), true, s)?,
         mark,
@@ -875,7 +908,7 @@ pub fn decimate_planted<'a>(
         match opts.target {
             Target::Triangles(most) if w.live <= most => break Stop::Reached,
             Target::Budget { max_triangles, .. } if budget_phase2 && w.live <= max_triangles => break Stop::Reached,
-            _ => {}
+            Target::Triangles(_) | Target::Error(_) | Target::Budget { .. } => {}
         }
         let Some(c) = queue.heap.pop() else {
             match opts.target {
@@ -925,7 +958,7 @@ pub fn decimate_planted<'a>(
         let base_min_cos_sq: f64 = match opts.target {
             Target::Error(_) => 0.85,
             Target::Budget { .. } if !budget_phase2 => 0.85,
-            _ => 0.0,
+            Target::Triangles(_) | Target::Budget { .. } => 0.0,
         };
         let min_cos_sq = base_min_cos_sq.max(w.edge_max(plan.keep, plan.gone, &w.zone_min_cos_sq, 0.0));
         if !valid(&w, &mut lists, &plan, min_cos_sq)? {
@@ -943,7 +976,7 @@ pub fn decimate_planted<'a>(
             match opts.target {
                 Target::Error(_) => edge_zlim,
                 Target::Budget { .. } if !budget_phase2 => edge_zlim,
-                _ => {
+                Target::Triangles(_) | Target::Budget { .. } => {
                     if edge_pinned {
                         edge_zlim
                     } else {
@@ -959,9 +992,12 @@ pub fn decimate_planted<'a>(
             continue;
         };
         let err = step + w.allowance;
-        if zone_cap.is_finite() && !(err <= zone_cap) {
+        // A short-circuited map has only partial output. Compare its raw step before
+        // adding the allowance, which can round an overshoot back onto the ceiling.
+        if !err.is_finite() || err >= MAX_LENGTH.as_m() || step > eff_limit || err > zone_cap {
             stats.over_error += 1;
-            if budget_phase2 {
+            // A zone alone can refuse a collapse even without a budget ceiling.
+            if budget_phase2 && active_limit.is_finite() && step > active_limit {
                 over_ceiling += 1;
             }
             continue;
@@ -977,15 +1013,15 @@ pub fn decimate_planted<'a>(
                         stats.over_error += 1;
                         continue;
                     }
-                } else if let Some(ce) = max_error
-                    && !(err <= ce.as_m())
-                {
-                    stats.over_error += 1;
-                    over_ceiling += 1;
-                    continue;
+                } else if let Some(ce) = max_error {
+                    if !(err <= ce.as_m()) {
+                        stats.over_error += 1;
+                        over_ceiling += 1;
+                        continue;
+                    }
                 }
             }
-            _ => {}
+            Target::Triangles(_) | Target::Error(_) => {}
         }
         collapse(&mut w, &mut lists, &plan)?;
         stats.collapses += 1;
@@ -1015,15 +1051,12 @@ pub fn decimate_planted<'a>(
         queue.offer_neighbours(&w, &mut lists, plan.keep, false)?;
     };
     let shaped = output(&w, view.triangle_count(), s)?;
-    let mesh = shade(&shaped.view(), ShadeOpts { cos_crease: opts.cos_crease, alloc: opts.alloc, scratch: s })
+    let mut mesh = shade(&shaped.view(), ShadeOpts { cos_crease: opts.cos_crease, alloc: opts.alloc, scratch: s })
         .map_err(DecimateError::Shade)?;
-    let proof = if was_verified {
-        let verified = check(mesh.view(), CheckOpts { limits: opts.limits, scratch: s }).map_err(DecimateError::LostProof)?;
-        Some(verified.proof())
-    } else {
-        None
-    };
-    Ok(Decimated { mesh, error_bound: length_up(error_bound), stop, stats, proof })
+    if was_verified {
+        mesh.check_and_bind(CheckOpts { limits: opts.limits, scratch: s }).map_err(DecimateError::LostProof)?;
+    }
+    Ok(Decimated { mesh, error_bound: length_up(error_bound), stop, stats })
 }
 
 /// The live triangles as a position-only mesh, vertices in spot order, triangles in canonical
@@ -1160,6 +1193,9 @@ fn evaluate_stars(
     plant: impl Planted<DecimatePlant>,
 ) -> Option<Plan> {
     let (a, b) = edge;
+    if star_a.is_empty() || star_b.is_empty() {
+        return None;
+    }
     let fa = w.facts(star_a, b);
     if fa.edge_tris == 0 {
         return None;
@@ -1206,7 +1242,7 @@ fn evaluate_stars(
         return None;
     }
     let cost = q.eval(wide(p));
-    if cost.is_nan() {
+    if !cost.is_finite() {
         return None;
     }
     let mut cost = if cost > 0.0 { cost } else { 0.0 };
@@ -1216,11 +1252,14 @@ fn evaluate_stars(
             // Bias critical/pinned edges behind equal-cost non-critical edges so flat faces
             // outside marked features collapse before marked keyholes, bevels, or mating surfaces.
             cost = (cost + 1e-18) * weight;
+            if !cost.is_finite() {
+                return None;
+            }
         }
     }
     let (keep, gone) = match place {
         Place::AtB => (b, a),
-        _ => (a, b),
+        Place::Optimum | Place::AtA => (a, b),
     };
     Some(Plan { keep, gone, shared: fa.edge_tris, p, q, cost })
 }
@@ -1296,7 +1335,9 @@ fn valid(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, min_cos_sq: f64) 
             if !(d > 0.0) {
                 return Ok(false);
             }
-            if min_cos_sq > 0.0 && !(d * d >= min_cos_sq * dot(before, before) * area_sq) {
+            // Squaring the dot or multiplying squared areas can overflow or
+            // underflow for finite f32 positions at either end of their range.
+            if min_cos_sq > 0.0 && !(d >= sqrt(min_cos_sq) * length(before) * sqrt(area_sq)) {
                 return Ok(false);
             }
             if moved[0] > moved[1] {
@@ -1373,7 +1414,10 @@ fn remap(
     if limit.is_finite() {
         let np = wide(plan.p);
         let mut border_shift = 0.0f64;
-        for (v, star) in [(plan.keep, &lists.star_a), (plan.gone, &lists.star_b)] {
+        // evaluate loads stars by ordered edge, even when the high endpoint wins.
+        let lo = plan.keep.min(plan.gone);
+        let hi = plan.keep.max(plan.gone);
+        for (v, star) in [(lo, &lists.star_a), (hi, &lists.star_b)] {
             let pv = wide(w.pos[at(v)]);
             let moved = sub(pv, np);
             if dot(moved, moved) == 0.0 {
@@ -1449,12 +1493,12 @@ fn direction(normals: &[D3]) -> Option<D3> {
             }
         }
     }
-    let first = *normals.first()?;
+    normals.first()?;
     let mut sum = [0.0f64; 3];
     for &u in normals {
         sum = add(sum, u);
     }
-    let bisector = add(normals.get(pair.0).copied().unwrap_or(first), normals.get(pair.1).copied().unwrap_or(first));
+    let bisector = add(normals[pair.0], normals[pair.1]);
     let mut best: Option<(f64, D3)> = None;
     for cand in [unit(bisector), unit(sum)].into_iter().flatten() {
         let mut least = f64::INFINITY;
@@ -1470,7 +1514,7 @@ fn direction(normals: &[D3]) -> Option<D3> {
     }
     match best {
         Some((least, n)) if least >= MIN_COS => Some(n),
-        _ => None,
+        Some(_) | None => None,
     }
 }
 
@@ -1490,7 +1534,10 @@ fn area2(t: [[f64; 2]; 3]) -> f64 {
 
 /// The spoke line of link vertex `v`.
 fn spoke(spokes: &[(u32, Line)], v: u32) -> Option<Line> {
-    spokes.binary_search_by_key(&v, |s| s.0).ok().map(|i| spokes[i].1)
+    match spokes.binary_search_by_key(&v, |s| s.0) {
+        Ok(i) => Some(spokes[i].1),
+        Err(_) => None,
+    }
 }
 
 enum CutResult {
@@ -1667,6 +1714,15 @@ fn barycentric(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64)
     Ok(Some(err))
 }
 
+/// Every piece owns at least one corner. Bounding the corner count before
+/// append also bounds the piece count, all u32 offsets and their exclusive ends.
+fn corner_start(len: usize, additional: usize) -> Result<u32, AllocFailure> {
+    if len.checked_add(additional).is_some_and(|end| end <= at(u32::MAX)) {
+        return Ok(len32(len));
+    }
+    Err(AllocFailure::CapacityOverflow { what: "QEM correspondence corner index", len, additional })
+}
+
 /// The vertical map (module documentation): `None` where its conditions do not hold.
 fn vertical(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64) -> Result<Option<f64>, AllocFailure> {
     let (a, b) = (plan.keep, plan.gone);
@@ -1775,6 +1831,9 @@ fn vertical(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64) ->
         hi[0] < b[0][0] - tau || lo[0] > b[1][0] + tau || hi[1] < b[0][1] - tau || lo[1] > b[1][1] + tau
     };
     let mut err = 0.0f64;
+    // fan is a subset of the already bounded region. Require at least one
+    // non-squashed piece on each output face as well as a map for every input.
+    let mut covered = [false; MAX_REGION];
     let mut stack_vals = [0.0; 24];
     let mut stack_a = [Vtx { at: [0.0; 2], orig: [0.0; 3] }; 24];
     let mut stack_b = [Vtx { at: [0.0; 2], orig: [0.0; 3] }; 24];
@@ -1815,8 +1874,10 @@ fn vertical(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64) ->
                 lo[1] = lo[1].min(x.at[1]);
                 hi[1] = hi[1].max(x.at[1]);
             }
+            let before = lists.new_pieces.len();
             for ni in 0..lists.near.len() {
-                let fd = lists.fan_data[at(lists.near[ni])];
+                let fi = at(lists.near[ni]);
+                let fd = lists.fan_data[fi];
                 if apart(lo, hi, fd.bbox) {
                     continue;
                 }
@@ -1899,7 +1960,7 @@ fn vertical(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64) ->
                 let q = fd.q;
                 let a2 = fd.a2;
                 let corners = fd.corners;
-                let start = len32(lists.new_corr.len());
+                let start = corner_start(lists.new_corr.len(), clipped.len())?;
                 lists.new_corr.try_reserve(clipped.len())?;
                 let mut most = 0.0f64;
                 for &x in clipped {
@@ -1923,8 +1984,16 @@ fn vertical(w: &Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan, limit: f64) ->
                 let len = len32(clipped.len());
                 let cut_piece = Piece { first: start, len, squashed: piece.squashed, base: piece.base, src: piece.src };
                 push(&mut lists.new_pieces, (fd.owner, cut_piece, e))?;
+                covered[fi] |= !piece.squashed;
+            }
+            // A piece snapped entirely onto a spoke must still have a map.
+            if lists.new_pieces.len() == before {
+                return Ok(None);
             }
         }
+    }
+    if !covered[..lists.fan.len()].iter().all(|&hit| hit) {
+        return Ok(None);
     }
     Ok(Some(err))
 }
@@ -2023,7 +2092,7 @@ fn place<'s>(
                 }
                 for &(_, _, idx) in run {
                     let (_, piece, e) = lists.new_pieces[at(idx)];
-                    let start = len32(w.corr.len());
+                    let start = corner_start(w.corr.len(), at(piece.len))?;
                     extend(&mut w.corr, &lists.new_corr[at(piece.first)..at(piece.first + piece.len)])?;
                     push(&mut w.pieces, Piece { first: start, ..piece })?;
                     count += 1;
@@ -2043,10 +2112,10 @@ fn place<'s>(
         let low_tol = (w.allowance * 1000.0).max(if freeze_ref.is_finite() { freeze_ref * 0.05 } else { 0.0 });
         let mid_tol = if freeze_ref.is_finite() { freeze_ref * 0.25 } else { 0.0 };
         let flat_freeze = (count >= 12 && most <= low_tol) || (count >= 48 && mid_tol > 0.0 && most <= mid_tol);
-        if count > FREEZE || flat_freeze {
+        if count > FREEZE || corners > FREEZE_CORNERS || flat_freeze {
             w.pieces.truncate(at(first));
             w.corr.truncate(corr_start);
-            let start = len32(w.corr.len());
+            let start = corner_start(w.corr.len(), 3)?;
             for &v in &least_first(w.tri[at(slot)]) {
                 let q = wide(w.pos[at(v)]);
                 push(&mut w.corr, Corr { cur: q, orig: q })?;
@@ -2060,7 +2129,9 @@ fn place<'s>(
         w.live_corr += corners;
         i = end;
     }
-    if w.corr.len() > 2 * at(w.live_corr) + 4096 || w.pieces.len() > 2 * at(w.live_pieces) + 1024 {
+    if w.corr.len() > at(w.live_corr).saturating_mul(2).saturating_add(4096)
+        || w.pieces.len() > at(w.live_pieces).saturating_mul(2).saturating_add(1024)
+    {
         compact(w, s)?;
     }
     Ok(merged_most)
@@ -2070,7 +2141,6 @@ fn place<'s>(
 /// corners in `new_corr`) pushed as one piece (module documentation, MERGING), with its corner
 /// count and error; `None`, nothing pushed, when the hull has no area, the fit fails, or the
 /// merge errs more than `limit`.
-#[allow(clippy::too_many_arguments)]
 fn merge(
     w: &mut Work<'_, '_>,
     frame: OwnerFrame,
@@ -2209,10 +2279,10 @@ fn merge(
         }
         err = worst(err, base + distance(new_corr[at(k)].cur, fx));
     }
-    if !(err <= limit) {
+    if !err.is_finite() || err + w.allowance >= MAX_LENGTH.as_m() || !(err <= limit) {
         return Ok(None);
     }
-    let start = len32(w.corr.len());
+    let start = corner_start(w.corr.len(), hull.len())?;
     w.corr.try_reserve(hull.len())?;
     for (hi, &(x, k)) in hull.iter().enumerate() {
         let orig = if use_fitted { fitted[hi] } else { fit(x) };
@@ -2273,6 +2343,23 @@ fn collapse(w: &mut Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan) -> Result<
     for &c in lists.ring_b.iter() {
         let t = c / 3;
         if w.contains(t, keep) {
+            // The two endpoint rings are rebuilt below. Unlink the third
+            // corner in constant time so a hub never accumulates dead entries.
+            for k in 0..3u32 {
+                let v = w.tri[at(t)][at(k)];
+                if v != keep && v != gone {
+                    let i = at(t * 3 + k);
+                    let (prev, next) = (w.prev[i], w.next[i]);
+                    if prev == NONE {
+                        w.head[at(v)] = next;
+                    } else {
+                        w.next[at(prev)] = next;
+                    }
+                    if next != NONE {
+                        w.prev[at(next)] = prev;
+                    }
+                }
+            }
             w.alive[at(t)] = false;
             w.live -= 1;
         }
@@ -2286,11 +2373,10 @@ fn collapse(w: &mut Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan) -> Result<
     for i in 0..lists.fixes.len() {
         let (n_gone, n_keep, third, m) = lists.fixes[i];
         for o in [n_gone, n_keep] {
-            if o != NONE
-                && w.alive[at(o)]
-                && let Some(c) = w.side(o, keep, third)
-            {
-                w.mark[at(c)] = m;
+            if o != NONE && w.alive[at(o)] {
+                if let Some(c) = w.side(o, keep, third) {
+                    w.mark[at(c)] = m;
+                }
             }
         }
     }
@@ -2299,6 +2385,10 @@ fn collapse(w: &mut Work<'_, '_>, lists: &mut Lists<'_>, plan: &Plan) -> Result<
     for &c in lists.ring_b.iter().rev().chain(lists.ring_a.iter().rev()) {
         if w.alive[at(c / 3)] {
             w.next[at(c)] = h;
+            w.prev[at(c)] = NONE;
+            if h != NONE {
+                w.prev[at(h)] = c;
+            }
             h = c;
         }
     }

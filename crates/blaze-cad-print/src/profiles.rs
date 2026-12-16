@@ -8,6 +8,8 @@ use blaze_math::Vec3;
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Density, Length};
 
+use crate::PrintError;
+
 const fn mm(x_tenths_um: i64) -> Length {
     // Helper taking whole millimetres -> nanometres.
     Length::nm(x_tenths_um * 1_000_000)
@@ -367,6 +369,57 @@ impl MaterialProfile {
     pub fn density(&self) -> Density {
         Density::g_per_cm3(self.density_g_cm3)
     }
+}
+
+/// Public profile fields can be overridden independently of the shipped tables.
+pub(crate) fn validate_profiles(printer: &PrinterProfile, material: &MaterialProfile) -> Result<(), PrintError> {
+    if !printer.build_volume.iter().all(|d| d.is_positive())
+        || !printer.default_nozzle.is_positive()
+        || !printer.default_layer_height.is_positive()
+        || !printer.max_volumetric_flow_mm3_s.is_finite()
+        || printer.max_volumetric_flow_mm3_s <= 0.0
+    {
+        return Err(PrintError::Argument {
+            function: "validate_profiles",
+            arg: "printer",
+            accepted: "positive dimensions and positive finite volumetric flow",
+        });
+    }
+    for zone in printer.exclusion_zones {
+        if (0..3).any(|i| zone.min[i] > zone.max[i]) {
+            return Err(PrintError::Argument {
+                function: "validate_profiles",
+                arg: "exclusion_zones",
+                accepted: "ordered bounds on each axis",
+            });
+        }
+    }
+    if !printer.swap_purge_volume_mm3.is_finite()
+        || printer.swap_purge_volume_mm3 < 0.0
+        || !printer.swap_time_seconds.is_finite()
+        || printer.swap_time_seconds < 0.0
+    {
+        return Err(PrintError::Argument {
+            function: "validate_profiles",
+            arg: "printer swaps",
+            accepted: "finite nonnegative purge volume and time",
+        });
+    }
+    if !material.min_wall.is_positive()
+        || material.max_bridge_span < Length::ZERO
+        || material.recommended_clearance < Length::ZERO
+        || material.max_overhang < Angle::ZERO
+        || material.max_overhang > deg(90)
+        || !material.density_g_cm3.is_finite()
+        || material.density_g_cm3 <= 0.0
+    {
+        return Err(PrintError::Argument {
+            function: "validate_profiles",
+            arg: "material",
+            accepted: "positive wall and finite positive density, nonnegative span and clearance, overhang in 0..=90 degrees",
+        });
+    }
+    Ok(())
 }
 
 impl Show for MaterialProfile {

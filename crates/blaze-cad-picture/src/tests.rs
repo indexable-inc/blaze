@@ -881,9 +881,7 @@ fn zebra_mode_shows_smooth_stripes_on_sphere_and_kink_on_creased_box() {
         min_luma = min_luma.min(l);
         max_luma = max_luma.max(l);
         let bright = l > 128.0;
-        if let Some(pb) = prev_bright
-            && pb != bright
-        {
+        if prev_bright.is_some_and(|pb| pb != bright) {
             transitions += 1;
         }
         prev_bright = Some(bright);

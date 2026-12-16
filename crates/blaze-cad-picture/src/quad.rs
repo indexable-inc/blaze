@@ -126,14 +126,22 @@ pub fn quad_view(bounds: &Aabb3, kind: QuadView, width: u32, height: u32) -> Res
     let ortho_h = (2.0 * max_ry).max((2.0 * max_rx) / aspect).max(1e-5) * pad;
     let eye = center + eye_dir * (2.5 * diag);
 
-    Ok(View {
+    // Length::m asserts a strict nanometre bound. Even finite input corners can
+    // overflow it after framing, especially with a very narrow aspect ratio.
+    let metres = [center.x, center.y, center.z, eye.x, eye.y, eye.z, ortho_h];
+    if !metres.iter().all(|x| (x * 1e9).abs() < 9.223_372_036_854_775e18) {
+        return Err(PictureError::Unbounded);
+    }
+    let view = View {
         eye: [Length::m(eye.x), Length::m(eye.y), Length::m(eye.z)],
         target: [Length::m(center.x), Length::m(center.y), Length::m(center.z)],
         up: up_raw,
         projection: Projection::Orthographic { height: Length::m(ortho_h) },
         width,
         height,
-    })
+    };
+    Camera::new(&view)?;
+    Ok(view)
 }
 
 /// Composites deterministic silhouette (depth-jump / background boundary) and crease

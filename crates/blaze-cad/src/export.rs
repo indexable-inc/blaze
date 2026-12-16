@@ -28,7 +28,7 @@ use blaze_own::planted::Planted;
 use blaze_own::{Alloc, Vec};
 use blaze_units::{Density, Length};
 
-use crate::{MeshPartOpts, ModelError, Part, PartBudget, mass_properties, mesh_part};
+use crate::{MeshPartOpts, ModelError, Part, PartBudget, mesh_part};
 
 /// Camera projection parameters used to compute LOD switch distances (re-export of
 /// `blaze_cad_mesh::Projection`, named to avoid colliding with `blaze_cad_picture::Projection`).
@@ -209,6 +209,9 @@ fn hull_to_mesh<'s>(hull: &Hull<'_>, alloc: Alloc<'s>) -> Result<Mesh<'s>, Model
         accum.try_push([0.0; 3]).map_err(|_| ModelError::Alloc { what: "collider hull normals" })?;
     }
     for tri in hull.triangles.iter() {
+        if tri.iter().any(|&idx| idx as usize >= n_pts) {
+            return Err(ModelError::Argument { function: "hull_to_mesh", arg: "triangle", accepted: "indices within hull points" });
+        }
         let a = hull.points[tri[0] as usize];
         let b = hull.points[tri[1] as usize];
         let c = hull.points[tri[2] as usize];
@@ -235,7 +238,7 @@ fn hull_to_mesh<'s>(hull: &Hull<'_>, alloc: Alloc<'s>) -> Result<Mesh<'s>, Model
         let n = if len > 0.0 && len.is_finite() {
             [(acc[0] / len) as f32, (acc[1] / len) as f32, (acc[2] / len) as f32]
         } else {
-            [0.0, 0.0, 1.0]
+            return Err(ModelError::Argument { function: "hull_to_mesh", arg: "normal", accepted: "a finite, nonzero hull normal" });
         };
         normals.try_push(n).map_err(|_| ModelError::Alloc { what: "collider hull normals" })?;
     }
@@ -305,8 +308,13 @@ pub(super) fn append_lods<'s>(
     Ok(())
 }
 
-// A simplified mesh without a proof still supplies the positions for a single hull.
-// Decomposition requires the verified base, which can be the original mesh.
+// All export decimations start from verified inputs, so losing the proof is a defect.
+pub(super) fn verified_output<'m>(mesh: &'m Decimated<'_>) -> Result<Verified<'m>, ModelError> {
+    mesh.verified().ok_or(ModelError::Argument {
+        function: "decimate", arg: "output", accepted: "a verified mesh for a verified input",
+    })
+}
+
 pub(super) fn append_colliders<'s>(
     hulls: &mut Vec<Mesh<'s>, Alloc<'s>>,
     view: &MeshView<'_>,
@@ -369,12 +377,16 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
     mut cache: Option<&mut PieceCache<'_>>,
 ) -> Result<Exported<'a>, ModelError> {
     let s = o.scratch;
+    if (o.decimate || o.lods.is_some()) && !(-1.0..=1.0).contains(&o.cos_crease) {
+        return Err(ModelError::Argument { function: "export_glb", arg: "cos_crease", accepted: "a cosine in [-1, 1]" });
+    }
     let mut meshes: Vec<Meshed<'_>, Alloc<'_>> = Vec::new_in(s);
     meshes.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "the export's meshes" })?;
     for part in parts {
+        part.budget.validate()?;
         let (part_tol, min_feature) = match part.budget {
             PartBudget::Detailed { tolerance, min_feature, .. } => (tolerance.unwrap_or(o.tolerance), min_feature),
-            _ => (o.tolerance, None),
+            PartBudget::Auto | PartBudget::MaxTriangles(_) => (o.tolerance, None),
         };
         let m = mesh_part(
             g,
@@ -426,7 +438,7 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
         let (base_view, verified_base, written, within) = match simple.get(n) {
             Some(d) => (
                 d.mesh.view(),
-                d.verified().unwrap_or_else(|| m.verified()),
+                verified_output(d)?,
                 d.mesh.view().triangle_count(),
                 d.error_bound,
             ),
@@ -464,14 +476,16 @@ pub fn export_glb<'a, P: Planted<CadPlant>>(
         let view = ready_meshes[n].view();
         let (ls, le) = lod_ranges[n];
         let (hs, he) = hull_ranges[n];
-        let mass = o.density.map(|d| {
-            let mp = mass_properties(&m.verified(), d);
-            MassFacts {
+        let mass = if let Some(d) = o.density {
+            let mp = crate::part::checked_mass_properties(&m.verified(), d)?;
+            Some(MassFacts {
                 mass: mp.mass.as_kg(),
                 centre: [mp.centre[0].as_m(), mp.centre[1].as_m(), mp.centre[2].as_m()],
                 inertia: mp.inertia,
-            }
-        });
+            })
+        } else {
+            None
+        };
         let collider = if hs < he { Some(Collider::Hulls(&hull_views[hs..he])) } else { None };
         let node = blaze_cad_out::Part {
             name: part.name.as_str(),
@@ -532,11 +546,14 @@ pub fn export_stl<'a, K: Ex, P: Planted<CadPlant>>(
     let m = mesh_part(g, part, MeshPartOpts { alloc: s, scratch: s, tolerance: o.tolerance, .. }, cache)?;
     let title = if o.title.is_empty() { part.name.as_str() } else { o.title };
     let (bytes, count) = if o.decimate {
+        if !(-1.0..=1.0).contains(&o.cos_crease) {
+            return Err(ModelError::Argument { function: "export_stl", arg: "cos_crease", accepted: "a cosine in [-1, 1]" });
+        }
         let d = decimate(
             Source::Verified(m.verified()),
             DecimateOpts { target: Target::Error(o.tolerance), cos_crease: o.cos_crease, limits: MeshLimits::SHIPPED, alloc: s, scratch: s, .. },
         )?;
-        let verified = d.verified().unwrap_or_else(|| m.verified());
+        let verified = verified_output(&d)?;
         let bytes = stl(&verified, StlOpts { title, unit: o.unit, limits: o.limits, alloc: o.alloc })?;
         let count = PartCount {
             meshed: m.stats.triangles,
@@ -601,9 +618,7 @@ pub fn export_section_svg<'a, K: Ex, P: Planted<CadPlant>>(
     if o.step <= Length::ZERO {
         return Err(ModelError::Argument { function: "export_section_svg", arg: "step", accepted: "a length above zero" });
     }
-    if let Some(m) = o.margin
-        && m < Length::ZERO
-    {
+    if matches!(o.margin, Some(m) if m < Length::ZERO) {
         return Err(ModelError::Argument { function: "export_section_svg", arg: "margin", accepted: "a length at least zero" });
     }
     let s = o.scratch;
@@ -752,18 +767,27 @@ pub fn picture_exported_scene<'a>(
 ) -> Result<Picture<'a>, ModelError> {
     let mut parts: Vec<MeshScenePart<'_>, Alloc<'_>> = Vec::new_in(o.scratch);
     parts.try_reserve(scene.parts.len()).map_err(|_| ModelError::Alloc { what: "scene preview parts" })?;
-    let mut remapped: Vec<Option<u32>, Alloc<'_>> = Vec::new_in(o.scratch);
-    remapped.try_reserve(scene.parts.len()).map_err(|_| ModelError::Alloc { what: "scene preview parents" })?;
+    // Meshless group nodes still transform descendants. Compose once per node before
+    // omitting those groups from the draw list, retaining the original scene indices.
+    let mut world: Vec<Matrix, Alloc<'_>> = Vec::new_in(o.scratch);
+    world.try_reserve(scene.parts.len()).map_err(|_| ModelError::Alloc { what: "scene preview transforms" })?;
     for p in scene.parts {
+        let local = p.transform.to_matrix();
+        let matrix = match p.parent {
+            None => local,
+            Some(id) => world.get(id as usize).ok_or(ModelError::NoPart { id })?.compose(local),
+        };
+        let det = matrix.det();
+        if !det.is_finite() || det == 0.0 || !matrix.column_major().iter().all(|x| x.is_finite()) {
+            return Err(ModelError::Argument {
+                function: "picture_exported_scene", arg: "transform", accepted: "finite nonsingular world transform",
+            });
+        }
+        world.try_push(matrix).map_err(|_| ModelError::Alloc { what: "scene preview transforms" })?;
         if let Some(mesh) = p.mesh {
-            let parent = p.parent.and_then(|pi| remapped.get(pi as usize).copied().flatten());
-            let idx = parts.len() as u32;
             parts
-                .try_push(MeshScenePart { mesh, parent, transform: p.transform, tint_override: None })
+                .try_push(MeshScenePart { mesh, parent: None, transform: Transform::Matrix(matrix), tint_override: None })
                 .map_err(|_| ModelError::Alloc { what: "scene preview parts" })?;
-            remapped.try_push(Some(idx)).map_err(|_| ModelError::Alloc { what: "scene preview parents" })?;
-        } else {
-            remapped.try_push(None).map_err(|_| ModelError::Alloc { what: "scene preview parents" })?;
         }
     }
     render_mesh_scene(&parts, scene.materials, view, o).map_err(ModelError::Picture)

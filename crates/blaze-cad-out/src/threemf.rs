@@ -191,35 +191,17 @@ fn build_model_xml<'s>(
 ) -> Result<Vec<u8, Alloc<'s>>, ThreeMfError> {
     // 1. Collect deterministic deduplicated palette for `<m:colorgroup id="1">`.
     let mut palette: Vec<[u8; 4], Alloc<'s>> = Vec::new_in(scratch);
-    let mut intern_color = |rgba: [u8; 4]| -> Result<u32, ThreeMfError> {
-        for (i, &existing) in palette.iter().enumerate() {
-            if existing == rgba {
-                return u32::try_from(i).map_err(|_| ThreeMfError::TooLarge {
-                    bytes: i.widen_to::<u64>(),
-                    most: u64::from(u32::MAX),
-                });
-            }
-        }
-        let id = u32::try_from(palette.len()).map_err(|_| ThreeMfError::TooLarge {
-            bytes: palette.len().widen_to::<u64>(),
-            most: u64::from(u32::MAX),
-        })?;
-        palette.try_push(rgba).map_err(|r| r.why)?;
-        Ok(id)
-    };
-
-    // Pre-scan all colors in canonical part & role order so `<m:colorgroup>` can be emitted first.
-    let mut part_color_idx: Vec<Option<u32>, Alloc<'s>> = Vec::try_with_capacity_in(parts.len(), scratch)?;
     for part in parts {
-        let p_idx = match part.color {
-            Some(c) => Some(intern_color(c)?),
-            None => None,
-        };
-        part_color_idx.try_push(p_idx).map_err(|r| r.why)?;
-        for &rc in part.role_colors {
-            let _ = intern_color(rc)?;
+        if let Some(color) = part.color {
+            palette.try_push(color).map_err(|r| r.why)?;
         }
+        palette.try_extend_from_slice(part.role_colors)?;
     }
+    palette.sort_unstable();
+    palette.dedup();
+    // Every query below comes from these same immutable tables. Its lower
+    // bound is its exact index among at most 2^32 distinct RGBA values.
+    let color_index = |rgba: [u8; 4]| palette.partition_point(|c| *c < rgba);
 
     let has_colors = !palette.is_empty();
     let scale = unit.scale_from_metres();
@@ -275,8 +257,8 @@ fn build_model_xml<'s>(
             xml_escape(part.name, &mut out);
             out.byte(b'"');
         }
-        if let Some(cidx) = part_color_idx[pi] {
-            out.str(" pid=\"1\" pindex=\"").int(cidx).byte(b'"');
+        if let Some(color) = part.color {
+            out.str(" pid=\"1\" pindex=\"").int(color_index(color)).byte(b'"');
         }
         out.str(">\n      <mesh>\n        <vertices>\n");
 
@@ -310,9 +292,7 @@ fn build_model_xml<'s>(
                 .byte(b'"');
             let role_idx = idx(roles[ti].0);
             if let Some(&rgba) = part.role_colors.get(role_idx) {
-                if let Some(pidx) = palette.iter().position(|&c| c == rgba) {
-                    out.str(" pid=\"1\" p1=\"").int(pidx).byte(b'"');
-                }
+                out.str(" pid=\"1\" p1=\"").int(color_index(rgba)).byte(b'"');
             }
             out.str("/>\n");
         }
@@ -336,7 +316,11 @@ fn build_model_xml<'s>(
                     return Err(ThreeMfError::NonFinite { part: pi });
                 }
             }
-            if m.det() == 0.0 {
+            let det = m.det();
+            if !det.is_finite() {
+                return Err(ThreeMfError::NonFinite { part: pi });
+            }
+            if det == 0.0 {
                 return Err(ThreeMfError::SingularTransform { part: pi });
             }
             let tx = canon(m.translation[0] * scale);

@@ -11,7 +11,7 @@ use blaze_cad_mesh::{
     BakeSurfaceOpts, COS_32_DEGREES, DecimateOpts, Decimated, FeatureProtect, FeatureRegion, FeatureZone,
     FieldTransform, GridSizing, MaterialRole, Mesh, MeshLimits, MeshOpts, Meshed, PieceCache,
     ProjectUvOpts, Source, Stop, SurfaceAlphaMode, TangentOpts, Target, UvGrainAxis, UvMode, UvOpts, attach_tangents,
-    auto_grid, bake_sdf_surface, decimate, mesh, mesh_cached, project_uvs, topology,
+    bake_sdf_surface, decimate, mesh, mesh_cached, project_uvs, topology,
     unwrap_uvs,
 };
 use blaze_cad_out::{
@@ -24,7 +24,8 @@ use blaze_cad_picture::{
 };
 use blaze_math::Aabb3;
 use blaze_own::planted::{NoPlant, Planted, Plants};
-use blaze_own::{Alloc, Vec};
+use blaze_own::{Alloc, BTreeSet, Vec};
+use crate::NameKey;
 use blaze_text::{Put, Show, Writes};
 use blaze_units::{Angle, Density, Length};
 
@@ -36,7 +37,7 @@ use crate::surface::{
 use crate::{
     ColliderMode, ExportLodOpts, FeatureKind, FeatureReport, FeatureTarget, FidelityChecked, FidelityFinding, FidelityOpts,
     ModelError, Part, PartBudget, PartId, STEEL_ONLY, TriangleBudget, Unsettled, Verdict, check_mesh_fidelity_report,
-    mass_properties, part_tape, transform_of,
+    part_tape, transform_of,
 };
 
 /// Scale-aware tessellation and fidelity preset for [`build_game_asset`].
@@ -105,7 +106,7 @@ impl AssetPreset {
     pub const fn min_feature(self) -> Option<Length> {
         match self {
             AssetPreset::Custom { min_feature, .. } => min_feature,
-            _ => None,
+            AssetPreset::HeroAsset | AssetPreset::GameProp | AssetPreset::Environment => None,
         }
     }
 }
@@ -596,18 +597,14 @@ pub(crate) fn validate_feature_target(part: Name, target: &FeatureTarget) -> Res
             }
         }
     }
-    if let Some(me) = target.max_error
-        && me <= Length::ZERO
-    {
+    if matches!(target.max_error, Some(me) if me <= Length::ZERO) {
         return Err(ModelError::InvalidFeatureTarget {
             part,
             feature: target.name,
             reason: "max_error must be greater than zero",
         });
     }
-    if let Some(mf) = target.min_feature
-        && mf <= Length::ZERO
-    {
+    if matches!(target.min_feature, Some(mf) if mf <= Length::ZERO) {
         return Err(ModelError::InvalidFeatureTarget {
             part,
             feature: target.name,
@@ -676,15 +673,15 @@ impl AssetReport<'_> {
                     });
                 }
             }
-            if let Some(tb) = self.total_budget
-                && self.total_written > u64::from(tb)
-            {
-                return Err(PublishFailure::BudgetExceeded {
-                    part: None,
-                    written: self.total_written,
-                    budget: tb,
-                    status: BudgetStatus::OverNoValidCollapse,
-                });
+            if let Some(tb) = self.total_budget {
+                if self.total_written > u64::from(tb) {
+                    return Err(PublishFailure::BudgetExceeded {
+                        part: None,
+                        written: self.total_written,
+                        budget: tb,
+                        status: BudgetStatus::OverNoValidCollapse,
+                    });
+                }
             }
         }
         if opts.require_all_features {
@@ -712,7 +709,7 @@ impl AssetReport<'_> {
             }
             if !plant.has(PublishPlant::AllowPartialFeatures)
                 && (self.checked_features != self.requested_features
-                    || u32::try_from(self.features.len()).ok() != Some(self.requested_features)
+                    || u32::try_from(self.features.len()) != Ok(self.requested_features)
                     || (!plant.has(PublishPlant::AllowFailedFeature) && self.passed_features != self.requested_features))
             {
                 return Err(PublishFailure::FeatureTargetMismatch {
@@ -901,8 +898,8 @@ pub struct GameAsset<'a> {
     /// Spatial highlight regions for marked features that missed tolerance (drawn automatically by
     /// [`GameAsset::preview`] when `opts.highlights` is empty).
     pub missed_highlights: Vec<MeshHighlight, Alloc<'a>>,
-    /// Spatial highlight regions for all marked features (vivid crimson for missed features,
-    /// subtle cyan outline for passing critical features; drawn by [`GameAsset::preview_fidelity`]).
+    /// [`GameAsset::preview_fidelity`] draws missed features in crimson, passing features
+    /// in cyan and unsettled features in amber.
     pub all_highlights: Vec<MeshHighlight, Alloc<'a>>,
 }
 
@@ -983,7 +980,11 @@ impl GameAsset<'_> {
             }
             for p in self.parts.iter() {
                 if let (Some(baked), Some(role)) = (&p.baked, p.baked_role) {
-                    let want = (role.0 as usize) + 1;
+                    // Each indexed material occupies at least one byte of the GLB JSON.
+                    let want = (role.0 as usize).checked_add(1).filter(|&len| len <= self.glb.len())
+                        .ok_or(ModelError::Argument {
+                            function: "preview", arg: "baked_role", accepted: "a material index within the exported GLB",
+                        })?;
                     while ext_mats.len() < want {
                         ext_mats
                             .try_push(baked_material(p.name.as_str()))
@@ -1015,9 +1016,9 @@ impl GameAsset<'_> {
         render_mesh_scene(&scene_parts, materials, view, eff_opts).map_err(ModelError::Picture)
     }
 
-    /// Render a fidelity inspection preview of the **actual exported meshes**: shows both missed
-    /// critical features (vivid crimson tint + hazard hatch + boundary ring) and passing critical
-    /// features (crisp cyan contour outline), adding a subtle wireframe when `opts.wireframe` is
+    /// Render a fidelity inspection preview of the **actual exported meshes**. Missed features
+    /// have a crimson hatch, passing features a cyan outline and unsettled features an amber
+    /// outline. The preview adds a subtle wireframe when `opts.wireframe` is
     /// [`Wireframe::Off`].
     pub fn preview_fidelity<'p>(
         &self,
@@ -1028,7 +1029,7 @@ impl GameAsset<'_> {
         let scene_parts = self.scene_parts(opts.scratch, false, "asset preview parts")?;
         let wf = match opts.wireframe {
             Wireframe::Off => Wireframe::Overlay { width_px: 0.75, colour: [36, 40, 48] },
-            other => other,
+            Wireframe::Overlay { .. } | Wireframe::Only { .. } => opts.wireframe,
         };
         let eff_opts = MeshPictureOpts {
             wireframe: wf,
@@ -1090,16 +1091,20 @@ impl GameAsset<'_> {
         let mut all_sockets: Vec<Socket<'_>, Alloc<'_>> = Vec::new_in(s);
         let mut sock_ranges: Vec<(usize, usize), Alloc<'_>> = Vec::new_in(s);
         sock_ranges.try_reserve(self.parts.len()).map_err(|_| ModelError::Alloc { what: "flecs socket ranges" })?;
+        let by_part = part_index(sockets, |ps| ps.part, s)?;
         for ep in self.parts.iter() {
             let start = all_sockets.len();
-            for ps in sockets {
-                if ps.part == ep.name {
-                    all_sockets
-                        .try_push(Socket { name: ps.name, transform: transform_of(&ps.placement) })
-                        .map_err(|_| ModelError::Alloc { what: "flecs sockets" })?;
-                }
+            for &(_, j) in for_part(&by_part, ep.name) {
+                let ps = &sockets[j];
+                all_sockets
+                    .try_push(Socket { name: ps.name, transform: transform_of(&ps.placement) })
+                    .map_err(|_| ModelError::Alloc { what: "flecs sockets" })?;
             }
             sock_ranges.try_push((start, all_sockets.len())).map_err(|_| ModelError::Alloc { what: "flecs socket ranges" })?;
+        }
+
+        if all_sockets.len() != sockets.len() {
+            return Err(ModelError::Argument { function: "export_flecs_prefab", arg: "sockets", accepted: "an existing part name" });
         }
 
         let mut nodes: Vec<blaze_cad_out::Part<'_>, Alloc<'_>> = Vec::new_in(s);
@@ -1165,6 +1170,12 @@ pub fn allocate_budgets<'a>(
     alloc: Alloc<'a>,
 ) -> Result<Vec<u32, Alloc<'a>>, ModelError> {
     let n = inputs.len();
+    if n > u32::MAX as usize {
+        return Err(ModelError::TooManyParts { most: u32::MAX });
+    }
+    if inputs.iter().any(|inp| !inp.weight.is_finite() || inp.weight <= 0.0) {
+        return Err(ModelError::Argument { function: "allocate_budgets", arg: "weight", accepted: "finite and positive" });
+    }
     let mut out: Vec<u32, Alloc<'a>> = Vec::new_in(alloc);
     out.try_reserve(n).map_err(|_| ModelError::Alloc { what: "budget allocation" })?;
 
@@ -1214,7 +1225,7 @@ pub fn allocate_budgets<'a>(
         let mut weight_sum = 0.0f64;
         for (i, inp) in inputs.iter().enumerate() {
             if inp.explicit_cap.is_none() && out[i] < inp.natural_triangles {
-                let w = f64::from(if inp.weight.is_finite() && inp.weight > 0.0 { inp.weight } else { 1.0 });
+                let w = f64::from(inp.weight);
                 let score = w * blaze_math::pow(f64::from(inp.natural_triangles.max(1)), 0.75);
                 weight_sum += score;
             }
@@ -1226,7 +1237,7 @@ pub fn allocate_budgets<'a>(
         let pool = surplus as f64;
         for (i, inp) in inputs.iter().enumerate() {
             if inp.explicit_cap.is_none() && out[i] < inp.natural_triangles {
-                let w = f64::from(if inp.weight.is_finite() && inp.weight > 0.0 { inp.weight } else { 1.0 });
+                let w = f64::from(inp.weight);
                 let score = w * blaze_math::pow(f64::from(inp.natural_triangles.max(1)), 0.75);
                 let share = ((pool * (score / weight_sum)) as u64).min(surplus);
                 let room = u64::from(inp.natural_triangles - out[i]);
@@ -1254,6 +1265,27 @@ pub fn allocate_budgets<'a>(
         }
     }
     Ok(out)
+}
+
+// Keep source order within each part, including overlapping decals and region rules.
+fn part_index<'a, T>(
+    items: &[T],
+    name: impl Fn(&T) -> Name,
+    alloc: Alloc<'a>,
+) -> Result<Vec<(NameKey, usize), Alloc<'a>>, ModelError> {
+    let mut index = Vec::new_in(alloc);
+    index.try_reserve(items.len()).map_err(|_| ModelError::Alloc { what: "asset part index" })?;
+    for (i, item) in items.iter().enumerate() {
+        index.try_push((NameKey(name(item)), i)).map_err(|_| ModelError::Alloc { what: "asset part index" })?;
+    }
+    index.sort_unstable_by_key(|&entry| entry);
+    Ok(index)
+}
+
+fn for_part(index: &[(NameKey, usize)], name: Name) -> &[(NameKey, usize)] {
+    let start = index.partition_point(|entry| entry.0 < NameKey(name));
+    let end = index.partition_point(|entry| entry.0 <= NameKey(name));
+    &index[start..end]
 }
 
 /// Build an entire game asset end to end:
@@ -1312,31 +1344,48 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             accepted: "at least one part",
         });
     }
-    for (i, a) in parts.iter().enumerate() {
-        if let Some(rest) = parts.get(i + 1..) {
-            for b in rest {
-                if a.name == b.name {
-                    return Err(ModelError::DuplicateName { name: a.name });
-                }
-            }
+    let s = o.scratch;
+    if parts.len() > u32::MAX as usize {
+        return Err(ModelError::TooManyParts { most: u32::MAX });
+    }
+    let requested_features = u32::try_from(o.features.len()).map_err(|_| ModelError::Argument {
+        function: "build_game_asset", arg: "features", accepted: "a count representable by u32",
+    })?;
+    let names = part_index(parts, |p| p.name, s)?;
+    for pair in names.windows(2) {
+        if pair[0].0 == pair[1].0 {
+            return Err(ModelError::DuplicateName { name: parts[pair[0].1].name });
         }
     }
-    for (fi, pf) in o.features.iter().enumerate() {
-        if !plant.has(PublishPlant::IgnoreUnknownFeaturePart) && !parts.iter().any(|p| p.name == pf.part) {
+    let mut feature_names = BTreeSet::new_in(s);
+    for pf in o.features {
+        if !plant.has(PublishPlant::IgnoreUnknownFeaturePart) && for_part(&names, pf.part).is_empty() {
             return Err(ModelError::UnknownFeaturePart { part: pf.part, feature: pf.target.name });
         }
         validate_feature_target(pf.part, &pf.target)?;
-        if let Some(prevs) = o.features.get(..fi) {
-            for prev in prevs {
-                if prev.part == pf.part && prev.target.name == pf.target.name {
-                    return Err(ModelError::DuplicateFeatureName { part: pf.part, feature: pf.target.name });
-                }
-            }
+        if !feature_names.try_insert((NameKey(pf.part), NameKey(pf.target.name)))
+            .map_err(|_| ModelError::Alloc { what: "asset feature names" })?
+        {
+            return Err(ModelError::DuplicateFeatureName { part: pf.part, feature: pf.target.name });
         }
     }
-
-    let s = o.scratch;
+    let features = part_index(o.features, |f| f.part, s)?;
+    let regions = part_index(o.material_regions, |r| r.part, s)?;
+    let decals = part_index(o.decals, |d| d.part, s)?;
+    let sockets = part_index(o.sockets, |p| p.part, s)?;
+    for (index, arg) in [(regions.as_slice(), "material_regions"), (decals.as_slice(), "decals"), (sockets.as_slice(), "sockets")] {
+        if index.iter().any(|&(key, _)| for_part(&names, key.0).is_empty()) {
+            return Err(ModelError::Argument { function: "build_game_asset", arg, accepted: "an existing part name" });
+        }
+    }
+    let mut finishes = BTreeSet::new_in(s);
+    for fa in o.finishes {
+        finishes.try_insert(fa.role.0).map_err(|_| ModelError::Alloc { what: "asset finish roles" })?;
+    }
     let cos_crease = o.cos_crease.unwrap_or_else(|| o.preset.default_cos_crease());
+    if !(-1.0..=1.0).contains(&cos_crease) {
+        return Err(ModelError::Argument { function: "build_game_asset", arg: "cos_crease", accepted: "a cosine in [-1, 1]" });
+    }
     let default_norm_limit = o
         .fidelity
         .and_then(|fp| fp.max_normal_error)
@@ -1357,6 +1406,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     feat_ranges.try_reserve(parts.len()).map_err(|_| ModelError::Alloc { what: "asset feature ranges" })?;
 
     for part in parts {
+        part.budget.validate()?;
         let tape = part_tape(g, part, Detail::Full, s)?;
         let bounds = tape.aabb();
         let (tol, min_feat, max_err) = match part.budget {
@@ -1365,20 +1415,19 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                 min_feature.or_else(|| o.preset.min_feature()),
                 max_error,
             ),
-            _ => (o.preset.tolerance_for(&bounds), o.preset.min_feature(), None),
+            PartBudget::Auto | PartBudget::MaxTriangles(_) => (o.preset.tolerance_for(&bounds), o.preset.min_feature(), None),
         };
+        let grid = crate::part::checked_grid(&bounds, tol, min_feat)?;
         let f_start = part_feats.len();
-        for pf in o.features {
-            if pf.part == part.name {
-                let zone = pf.target.to_zone(tol, default_norm_limit);
-                part_feats.try_push(pf.target).map_err(|_| ModelError::Alloc { what: "asset part features" })?;
-                part_zones.try_push(zone).map_err(|_| ModelError::Alloc { what: "asset feature zones" })?;
-            }
+        for &(_, j) in for_part(&features, part.name) {
+            let pf = &o.features[j];
+            let zone = pf.target.to_zone(tol, default_norm_limit);
+            part_feats.try_push(pf.target).map_err(|_| ModelError::Alloc { what: "asset part features" })?;
+            part_zones.try_push(zone).map_err(|_| ModelError::Alloc { what: "asset feature zones" })?;
         }
         let f_end = part_feats.len();
         feat_ranges.try_push((f_start, f_end)).map_err(|_| ModelError::Alloc { what: "asset feature ranges" })?;
 
-        let grid = auto_grid(&bounds, tol, min_feat);
         let mopts = MeshOpts {
             alloc: s,
             scratch: s,
@@ -1419,10 +1468,9 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             None => Target::Error(tol),
         };
         reg_buf.clear();
-        for pm in o.material_regions {
-            if pm.part == part.name {
-                reg_buf.try_push(pm.region).map_err(|_| ModelError::Alloc { what: "asset part material regions" })?;
-            }
+        for &(_, j) in for_part(&regions, part.name) {
+            let pm = &o.material_regions[j];
+            reg_buf.try_push(pm.region).map_err(|_| ModelError::Alloc { what: "asset part material regions" })?;
         }
         let has_regs = !reg_buf.is_empty();
         part_has_regions.try_push(has_regs).map_err(|_| ModelError::Alloc { what: "asset region flags" })?;
@@ -1432,12 +1480,8 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
             let checked_assigned = blaze_cad_mesh::check(
                 assigned.view(),
                 blaze_cad_mesh::CheckOpts { limits: MeshLimits::SHIPPED, scratch: s },
-            )
-            .ok();
-            let src = match checked_assigned {
-                Some(v) => Source::Verified(v),
-                None => Source::Open(assigned.view()),
-            };
+            ).map_err(blaze_cad_mesh::MeshError::Verify)?;
+            let src = Source::Verified(checked_assigned);
             decimate(
                 src,
                 DecimateOpts { target, cos_crease, zones: &part_zones[fs..fe], limits: MeshLimits::SHIPPED, alloc: s, scratch: s },
@@ -1481,10 +1525,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                     }
                     stage3_zones.try_push(z3).map_err(|_| ModelError::Alloc { what: "asset stage-3 feature zones" })?;
                 }
-                let src = match decimated[i].verified() {
-                    Some(v) => Source::Verified(v),
-                    None => Source::Open(decimated[i].mesh.view()),
-                };
+                let src = Source::Verified(crate::export::verified_output(&decimated[i])?);
                 let mut d2 = decimate(
                     src,
                     DecimateOpts {
@@ -1496,7 +1537,8 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                         scratch: s,
                     },
                 )?;
-                d2.error_bound = base_err + d2.error_bound;
+                d2.error_bound = Length::nm(base_err.as_nm().checked_add(d2.error_bound.as_nm())
+                    .ok_or(blaze_cad_mesh::MeshError::OutOfRange)?);
                 decimated[i] = d2;
             }
         }
@@ -1528,29 +1570,29 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     let mut all_budgets_ok = true;
     let mut all_fidelity_ok = true;
 
-    let mut next_baked_role: u32 = u32::try_from(o.materials.len()).unwrap_or(0);
+    let too_many_materials = ModelError::Argument {
+        function: "build_game_asset", arg: "materials", accepted: "material and texture counts representable by u32",
+    };
+    let mut next_baked_role = u32::try_from(o.materials.len()).map_err(|_| too_many_materials)?;
     let mut part_decals_buf: Vec<Decal<'_>, Alloc<'_>> = Vec::new_in(s);
 
     for (i, (part, m)) in parts.iter().zip(meshes.iter()).enumerate() {
         let d = &decimated[i];
         let base_view = d.mesh.view();
-        let verified_base = d.verified().unwrap_or_else(|| m.verified());
+        let verified_base = crate::export::verified_output(d)?;
         let written_tris = base_view.triangle_count();
 
         let stamp_role = if part_has_regions[i] { None } else { Some(part.material) };
         part_decals_buf.clear();
-        for pd in o.decals {
-            if pd.part == part.name {
-                part_decals_buf.try_push(pd.decal).map_err(|_| ModelError::Alloc { what: "asset part decals" })?;
-            }
+        for &(_, j) in for_part(&decals, part.name) {
+            let pd = &o.decals[j];
+            part_decals_buf.try_push(pd.decal).map_err(|_| ModelError::Alloc { what: "asset part decals" })?;
         }
-        let has_matching_finish = o.finishes.iter().any(|fa| {
-            if part_has_regions[i] {
-                base_view.roles().contains(&fa.role)
-            } else {
-                fa.role == part.material
-            }
-        });
+        let has_matching_finish = if part_has_regions[i] {
+            base_view.roles().iter().any(|r| finishes.contains(&r.0))
+        } else {
+            finishes.contains(&part.material.0)
+        };
         let should_bake = o.bake.is_some() || !part_decals_buf.is_empty() || has_matching_finish;
 
         let (opt_mesh, baked, baked_role, texels_per_metre) = if should_bake {
@@ -1589,7 +1631,7 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                 },
             )?;
             let brole = MaterialRole(next_baked_role);
-            next_baked_role += 1;
+            next_baked_role = next_baked_role.checked_add(1).ok_or(too_many_materials)?;
             let opt = prepare_gpu_mesh(&unwrapped.mesh.view(), Some(brole), o.optimize_gpu, o.vertex_cache_size, o.alloc, s)?;
             (opt, Some(maps), Some(brole), Some(unwrapped.texels_per_metre))
         } else {
@@ -1698,8 +1740,11 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         let (fs, fe) = feat_ranges[i];
         let (fidelity, holes) = if let Some(fp) = o.fidelity {
             let tol = part_tols[i];
-            let err_budget = d.error_bound + m.vertex_bound;
-            let default_pos_tol = (tol * 2.5).max(err_budget + Length::mm(1.0)).max(Length::mm(2.0));
+            let err_budget = Length::nm(d.error_bound.as_nm().checked_add(m.vertex_bound.as_nm())
+                .ok_or(blaze_cad_mesh::MeshError::OutOfRange)?);
+            let padded = Length::nm(err_budget.as_nm().checked_add(Length::mm(1.0).as_nm())
+                .ok_or(blaze_cad_mesh::MeshError::OutOfRange)?);
+            let default_pos_tol = (tol * 2.5).max(padded).max(Length::mm(2.0));
             let hole_tolerance = fp.hole_tolerance.unwrap_or(default_pos_tol);
             let surface_tolerance = fp.surface_tolerance.unwrap_or(default_pos_tol);
             // Sub-triangle bevel offset probe is at least the mesh's own guaranteed geometric
@@ -1739,23 +1784,16 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
                 feature_reports
                     .try_push(PartFeatureReport { part: part.name, report: *fr })
                     .map_err(|_| ModelError::Alloc { what: "asset feature reports" })?;
+                let style = match fr.verdict {
+                    Verdict::Pass => HighlightStyle::Outline { colour: PASS_OUTLINE_RGB },
+                    Verdict::Unknown(_) => HighlightStyle::Outline { colour: [245, 166, 35] },
+                    Verdict::Found(_) => HighlightStyle::Missed { colour: MISSED_HIGHLIGHT_RGB },
+                };
+                let hl = MeshHighlight { part_index: i as u32, region: fr.region, style };
                 if fr.missed() {
-                    let hl = MeshHighlight {
-                        part_index: i as u32,
-                        region: fr.region,
-                        style: HighlightStyle::Missed { colour: MISSED_HIGHLIGHT_RGB },
-                    };
                     missed_highlights.try_push(hl).map_err(|_| ModelError::Alloc { what: "asset missed highlights" })?;
-                    all_highlights.try_push(hl).map_err(|_| ModelError::Alloc { what: "asset all highlights" })?;
-                } else {
-                    all_highlights
-                        .try_push(MeshHighlight {
-                            part_index: i as u32,
-                            region: fr.region,
-                            style: HighlightStyle::Outline { colour: PASS_OUTLINE_RGB },
-                        })
-                        .map_err(|_| ModelError::Alloc { what: "asset all highlights" })?;
                 }
+                all_highlights.try_push(hl).map_err(|_| ModelError::Alloc { what: "asset all highlights" })?;
             }
             (Some(fc), fc.metrics.holes)
         } else {
@@ -1812,12 +1850,11 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     sock_ranges.try_reserve(exported_parts.len()).map_err(|_| ModelError::Alloc { what: "asset socket ranges" })?;
     for ep in exported_parts.iter() {
         let start = all_sockets.len();
-        for ps in o.sockets {
-            if ps.part == ep.name {
-                all_sockets
-                    .try_push(Socket { name: ps.name, transform: transform_of(&ps.placement) })
-                    .map_err(|_| ModelError::Alloc { what: "asset sockets" })?;
-            }
+        for &(_, j) in for_part(&sockets, ep.name) {
+            let ps = &o.sockets[j];
+            all_sockets
+                .try_push(Socket { name: ps.name, transform: transform_of(&ps.placement) })
+                .map_err(|_| ModelError::Alloc { what: "asset sockets" })?;
         }
         sock_ranges.try_push((start, all_sockets.len())).map_err(|_| ModelError::Alloc { what: "asset socket ranges" })?;
     }
@@ -1828,14 +1865,16 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         let (ls, le) = lod_ranges[i];
         let (hs, he) = hull_ranges[i];
         let (ss, se) = sock_ranges[i];
-        let mass = o.density.map(|d| {
-            let mp = mass_properties(&m.verified(), d);
-            MassFacts {
+        let mass = if let Some(d) = o.density {
+            let mp = crate::part::checked_mass_properties(&m.verified(), d)?;
+            Some(MassFacts {
                 mass: mp.mass.as_kg(),
                 centre: [mp.centre[0].as_m(), mp.centre[1].as_m(), mp.centre[2].as_m()],
                 inertia: mp.inertia,
-            }
-        });
+            })
+        } else {
+            None
+        };
         let collider = if hs < he { Some(Collider::Hulls(&hull_views[hs..he])) } else { None };
         nodes
             .try_push(blaze_cad_out::Part {
@@ -1864,7 +1903,8 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
         }
         for ep in exported_parts.iter() {
             if let Some(ref baked) = ep.baked {
-                let idx_base = u32::try_from(png_images.len()).unwrap_or(0);
+                let idx_base = u32::try_from(png_images.len()).map_err(|_| too_many_materials)?;
+                idx_base.checked_add(3).ok_or(too_many_materials)?;
                 png_images.try_push(&baked.base_colour.png).map_err(|_| ModelError::Alloc { what: "asset pngs" })?;
                 png_images.try_push(&baked.metallic_roughness.png).map_err(|_| ModelError::Alloc { what: "asset pngs" })?;
                 png_images.try_push(&baked.normal.png).map_err(|_| ModelError::Alloc { what: "asset pngs" })?;
@@ -1892,13 +1932,10 @@ pub fn build_game_asset_planted<'a, P: Planted<CadPlant>>(
     };
 
     let total_budget_u32 = o.total_budget.map(|b| b.0);
-    if let Some(tb) = total_budget_u32
-        && total_written > u64::from(tb)
-    {
+    if matches!(total_budget_u32, Some(tb) if total_written > u64::from(tb)) {
         all_budgets_ok = false;
     }
 
-    let requested_features = u32::try_from(o.features.len()).unwrap_or(u32::MAX);
     let checked_features = u32::try_from(feature_reports.len()).unwrap_or(u32::MAX);
     let passed_features = u32::try_from(
         feature_reports

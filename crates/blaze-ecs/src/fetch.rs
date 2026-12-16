@@ -4,6 +4,7 @@
 
 use core::any::TypeId;
 use core::marker::PhantomData;
+use core::ops::Range;
 
 use blaze_own::cap::{BitCol as CapBitCol, Vec as CapVec};
 use blaze_own::Alloc;
@@ -128,10 +129,21 @@ pub trait QueryFetch {
         Self::for_each_with_row_in_table(table, ids, &mut |_, _, item| f(item))
     }
 
-    /// Invoke `f` once with the contiguous SoA column slice(s) of `table` (skipped if empty).
+    /// Invoke `f` once per contiguous run of enabled rows.
     fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
         table: &mut Table<'_>,
         ids: &[ComponentId],
+        f: &mut F,
+    ) -> Result<(), EcsError> {
+        let end = table.len();
+        Self::for_each_chunk_in_table_range(table, ids, 0..end, f)
+    }
+
+    /// Visit only rows in the specified table range, preserving absolute row indices.
+    fn for_each_chunk_in_table_range<F: FnMut(Self::Chunk<'_>)>(
+        table: &mut Table<'_>,
+        ids: &[ComponentId],
+        range: Range<usize>,
         f: &mut F,
     ) -> Result<(), EcsError>;
 
@@ -139,6 +151,17 @@ pub trait QueryFetch {
     fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
         table: &mut Table<'_>,
         ids: &[ComponentId],
+        f: &mut F,
+    ) -> Result<(), EcsError> {
+        let end = table.len();
+        Self::for_each_with_row_in_table_range(table, ids, 0..end, f)
+    }
+
+    /// Visit only rows in the specified table range, preserving absolute row indices.
+    fn for_each_with_row_in_table_range<F: FnMut(usize, Entity, Self::Item<'_>)>(
+        table: &mut Table<'_>,
+        ids: &[ComponentId],
+        range: Range<usize>,
         f: &mut F,
     ) -> Result<(), EcsError>;
 
@@ -159,6 +182,8 @@ pub trait FetchSlot {
     type Value<'r>;
     type Slice<'r>: IntoIterator<Item = Self::Value<'r>>;
     const WRITE: bool;
+
+    fn view<'r, 's: 'r>(slice: &'r mut Self::Slice<'s>, range: Range<usize>) -> Option<Self::Slice<'r>>;
 }
 
 impl<T: 'static> FetchSlot for &T {
@@ -166,6 +191,10 @@ impl<T: 'static> FetchSlot for &T {
     type Value<'r> = &'r T;
     type Slice<'r> = &'r [T];
     const WRITE: bool = false;
+
+    fn view<'r, 's: 'r>(slice: &'r mut Self::Slice<'s>, range: Range<usize>) -> Option<Self::Slice<'r>> {
+        slice.get(range)
+    }
 }
 
 impl<'r, T: 'static> Split<'r, &'r [T], 1> for &T {
@@ -186,6 +215,10 @@ impl<T: 'static> FetchSlot for &mut T {
     type Value<'r> = &'r mut T;
     type Slice<'r> = &'r mut [T];
     const WRITE: bool = true;
+
+    fn view<'r, 's: 'r>(slice: &'r mut Self::Slice<'s>, range: Range<usize>) -> Option<Self::Slice<'r>> {
+        slice.get_mut(range)
+    }
 }
 
 impl<'r, T: 'static> Split<'r, &'r mut [T], 1> for &mut T {
@@ -212,24 +245,36 @@ trait Split<'r, S, const N: usize> {
     ) -> Result<Columns<'r, S, N>, EcsError>;
 }
 
-fn visit_rows<'r, T, const N: usize>(
-    entities: &[Entity],
-    values: impl Iterator<Item = T>,
-    masks: [Option<&'r CapBitCol>; N],
-    mut visit: impl FnMut(usize, Entity, T),
-) {
-    let rows = entities.iter().zip(values).enumerate();
+fn visit_runs<const N: usize>(
+    len: usize,
+    range: Range<usize>,
+    masks: [Option<&CapBitCol>; N],
+    mut visit: impl FnMut(Range<usize>) -> Result<(), EcsError>,
+    table: super::id::TableId,
+) -> Result<(), EcsError> {
+    if range.start > range.end || range.end > len {
+        return Err(EcsError::RowOutOfBounds { table, row: range.start.max(range.end), len });
+    }
+    if range.is_empty() {
+        return Ok(());
+    }
     if masks.iter().all(Option::is_none) {
-        for (row, (&entity, value)) in rows {
-            visit(row, entity, value);
-        }
-    } else {
-        for (row, (&entity, value)) in rows {
-            if masks.iter().all(|mask| bit_enabled(*mask, row)) {
-                visit(row, entity, value);
+        return visit(range);
+    }
+    let mut start = range.start;
+    let end = range.end;
+    for row in range {
+        if !masks.iter().all(|mask| bit_enabled(*mask, row)) {
+            if start < row {
+                visit(start..row)?;
             }
+            start = row + 1;
         }
     }
+    if start < end {
+        visit(start..end)?;
+    }
+    Ok(())
 }
 
 fn register_ids<const N: usize>(
@@ -326,30 +371,42 @@ where
         Some(FetchIds::from_1(world.component_id::<A::Component>()?))
     }
 
-    fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
+    fn for_each_chunk_in_table_range<F: FnMut(Self::Chunk<'_>)>(
         table: &mut Table<'_>,
         ids: &[ComponentId],
+        range: Range<usize>,
         f: &mut F,
     ) -> Result<(), EcsError> {
         let cids = checked_ids(ids, [A::WRITE])?;
-        let (entities, slices, _) = Self::split(table, cids)?;
-        if !entities.is_empty() {
-            f(slices);
-        }
-        Ok(())
+        let tid = table.id();
+        let (entities, mut slices, masks) = Self::split(table, cids)?;
+        visit_runs(entities.len(), range, masks, |run| {
+            let err = EcsError::InvalidTable(tid);
+            let values = A::view(&mut slices, run.clone()).ok_or(err)?;
+            f(values);
+            Ok(())
+        }, tid)
     }
 
-    fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
+    fn for_each_with_row_in_table_range<F: FnMut(usize, Entity, Self::Item<'_>)>(
         table: &mut Table<'_>,
         ids: &[ComponentId],
+        range: Range<usize>,
         f: &mut F,
     ) -> Result<(), EcsError> {
         let cids = checked_ids(ids, [A::WRITE])?;
-        let (entities, slices, masks) = Self::split(table, cids)?;
-        let rows = slices.into_iter();
-        // Bind the projected single-slot value here so the borrow checker sees a concrete callback.
-        visit_rows(entities, rows, masks, |row, entity, value| f(row, entity, value));
-        Ok(())
+        let tid = table.id();
+        let (entities, mut slices, masks) = Self::split(table, cids)?;
+        visit_runs(entities.len(), range, masks, |run| {
+            let err = EcsError::InvalidTable(tid);
+            let values = A::view(&mut slices, run.clone()).ok_or(err)?;
+            let rows = values.into_iter();
+            let selected = entities.get(run.clone()).ok_or(err)?;
+            for (row, (&entity, v0)) in run.zip(selected.iter().zip(rows)) {
+                f(row, entity, v0);
+            }
+            Ok(())
+        }, tid)
     }
 }
 
@@ -396,9 +453,10 @@ where
         ))
     }
 
-    fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
+    fn for_each_chunk_in_table_range<F: FnMut(Self::Chunk<'_>)>(
         table: &mut Table<'_>,
         ids: &[ComponentId],
+        range: Range<usize>,
         f: &mut F,
     ) -> Result<(), EcsError> {
         // Direct two-column chunk access has Table's distinct alias error.
@@ -409,23 +467,41 @@ where
             return Err(EcsError::AliasedComponentAccess(first));
         }
         let cids = [first, second];
-        let (entities, slices, _) = Self::split(table, cids)?;
-        if !entities.is_empty() {
-            f(slices);
-        }
-        Ok(())
+        let tid = table.id();
+        let (entities, mut slices, masks) = Self::split(table, cids)?;
+        visit_runs(entities.len(), range, masks, |run| {
+            let err = EcsError::InvalidTable(tid);
+            let values = (
+                A::view(&mut slices.0, run.clone()).ok_or(err)?,
+                B::view(&mut slices.1, run.clone()).ok_or(err)?,
+            );
+            f(values);
+            Ok(())
+        }, tid)
     }
 
-    fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
+    fn for_each_with_row_in_table_range<F: FnMut(usize, Entity, Self::Item<'_>)>(
         table: &mut Table<'_>,
         ids: &[ComponentId],
+        range: Range<usize>,
         f: &mut F,
     ) -> Result<(), EcsError> {
         let cids = checked_ids(ids, [A::WRITE, B::WRITE])?;
-        let (entities, slices, masks) = Self::split(table, cids)?;
-        let rows = slices.0.into_iter().zip(slices.1);
-        visit_rows(entities, rows, masks, f);
-        Ok(())
+        let tid = table.id();
+        let (entities, mut slices, masks) = Self::split(table, cids)?;
+        visit_runs(entities.len(), range, masks, |run| {
+            let err = EcsError::InvalidTable(tid);
+            let values = (
+                A::view(&mut slices.0, run.clone()).ok_or(err)?,
+                B::view(&mut slices.1, run.clone()).ok_or(err)?,
+            );
+            let rows = values.0.into_iter().zip(values.1);
+            let selected = entities.get(run.clone()).ok_or(err)?;
+            for (row, (&entity, (v0, v1))) in run.zip(selected.iter().zip(rows)) {
+                f(row, entity, (v0, v1));
+            }
+            Ok(())
+        }, tid)
     }
 }
 
@@ -476,31 +552,50 @@ where
         ))
     }
 
-    fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
+    fn for_each_chunk_in_table_range<F: FnMut(Self::Chunk<'_>)>(
         table: &mut Table<'_>,
         ids: &[ComponentId],
+        range: Range<usize>,
         f: &mut F,
     ) -> Result<(), EcsError> {
         let cids = checked_ids(ids, [A::WRITE, B::WRITE, C::WRITE])?;
-        let (entities, slices, _) = Self::split(table, cids)?;
-        if !entities.is_empty() {
-            f(slices);
-        }
-        Ok(())
+        let tid = table.id();
+        let (entities, mut slices, masks) = Self::split(table, cids)?;
+        visit_runs(entities.len(), range, masks, |run| {
+            let err = EcsError::InvalidTable(tid);
+            let values = (
+                A::view(&mut slices.0, run.clone()).ok_or(err)?,
+                B::view(&mut slices.1, run.clone()).ok_or(err)?,
+                C::view(&mut slices.2, run.clone()).ok_or(err)?,
+            );
+            f(values);
+            Ok(())
+        }, tid)
     }
 
-    fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
+    fn for_each_with_row_in_table_range<F: FnMut(usize, Entity, Self::Item<'_>)>(
         table: &mut Table<'_>,
         ids: &[ComponentId],
+        range: Range<usize>,
         f: &mut F,
     ) -> Result<(), EcsError> {
         let cids = checked_ids(ids, [A::WRITE, B::WRITE, C::WRITE])?;
-        let (entities, slices, masks) = Self::split(table, cids)?;
-        let rows = slices.0.into_iter().zip(slices.1).zip(slices.2);
-        visit_rows(entities, rows, masks, |row, entity, ((v0, v1), v2)| {
-            f(row, entity, (v0, v1, v2));
-        });
-        Ok(())
+        let tid = table.id();
+        let (entities, mut slices, masks) = Self::split(table, cids)?;
+        visit_runs(entities.len(), range, masks, |run| {
+            let err = EcsError::InvalidTable(tid);
+            let values = (
+                A::view(&mut slices.0, run.clone()).ok_or(err)?,
+                B::view(&mut slices.1, run.clone()).ok_or(err)?,
+                C::view(&mut slices.2, run.clone()).ok_or(err)?,
+            );
+            let rows = values.0.into_iter().zip(values.1).zip(values.2);
+            let selected = entities.get(run.clone()).ok_or(err)?;
+            for (row, (&entity, ((v0, v1), v2))) in run.zip(selected.iter().zip(rows)) {
+                f(row, entity, (v0, v1, v2));
+            }
+            Ok(())
+        }, tid)
     }
 }
 
@@ -555,31 +650,52 @@ where
         ))
     }
 
-    fn for_each_chunk_in_table<F: FnMut(Self::Chunk<'_>)>(
+    fn for_each_chunk_in_table_range<F: FnMut(Self::Chunk<'_>)>(
         table: &mut Table<'_>,
         ids: &[ComponentId],
+        range: Range<usize>,
         f: &mut F,
     ) -> Result<(), EcsError> {
         let cids = checked_ids(ids, [A::WRITE, B::WRITE, C::WRITE, D::WRITE])?;
-        let (entities, slices, _) = Self::split(table, cids)?;
-        if !entities.is_empty() {
-            f(slices);
-        }
-        Ok(())
+        let tid = table.id();
+        let (entities, mut slices, masks) = Self::split(table, cids)?;
+        visit_runs(entities.len(), range, masks, |run| {
+            let err = EcsError::InvalidTable(tid);
+            let values = (
+                A::view(&mut slices.0, run.clone()).ok_or(err)?,
+                B::view(&mut slices.1, run.clone()).ok_or(err)?,
+                C::view(&mut slices.2, run.clone()).ok_or(err)?,
+                D::view(&mut slices.3, run.clone()).ok_or(err)?,
+            );
+            f(values);
+            Ok(())
+        }, tid)
     }
 
-    fn for_each_with_row_in_table<F: FnMut(usize, Entity, Self::Item<'_>)>(
+    fn for_each_with_row_in_table_range<F: FnMut(usize, Entity, Self::Item<'_>)>(
         table: &mut Table<'_>,
         ids: &[ComponentId],
+        range: Range<usize>,
         f: &mut F,
     ) -> Result<(), EcsError> {
         let cids = checked_ids(ids, [A::WRITE, B::WRITE, C::WRITE, D::WRITE])?;
-        let (entities, slices, masks) = Self::split(table, cids)?;
-        let rows = slices.0.into_iter().zip(slices.1).zip(slices.2).zip(slices.3);
-        visit_rows(entities, rows, masks, |row, entity, (((v0, v1), v2), v3)| {
-            f(row, entity, (v0, v1, v2, v3));
-        });
-        Ok(())
+        let tid = table.id();
+        let (entities, mut slices, masks) = Self::split(table, cids)?;
+        visit_runs(entities.len(), range, masks, |run| {
+            let err = EcsError::InvalidTable(tid);
+            let values = (
+                A::view(&mut slices.0, run.clone()).ok_or(err)?,
+                B::view(&mut slices.1, run.clone()).ok_or(err)?,
+                C::view(&mut slices.2, run.clone()).ok_or(err)?,
+                D::view(&mut slices.3, run.clone()).ok_or(err)?,
+            );
+            let rows = values.0.into_iter().zip(values.1).zip(values.2).zip(values.3);
+            let selected = entities.get(run.clone()).ok_or(err)?;
+            for (row, (&entity, (((v0, v1), v2), v3))) in run.zip(selected.iter().zip(rows)) {
+                f(row, entity, (v0, v1, v2, v3));
+            }
+            Ok(())
+        }, tid)
     }
 }
 

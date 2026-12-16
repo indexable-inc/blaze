@@ -7,7 +7,35 @@
 use blaze_cad_field::{Scratch, Tape, eval_point};
 use blaze_math::{Aabb3, Vec3};
 
-use crate::{Camera, LEAST_STEP, PictureOpts, PictureStats, RenderMode, Shading, StripLight, StudioOpts, ZebraOpts, slab};
+use crate::{Camera, LEAST_STEP, PictureError, PictureOpts, PictureStats, RenderMode, Shading, StripLight, StudioOpts, ZebraOpts, slab};
+
+/// Validate shared shading inputs once before rendering. PBR has its own mesh validator.
+pub(super) fn validate_shading(mode: RenderMode, shading: Shading) -> Result<(), PictureError> {
+    if let RenderMode::Zebra(z) = mode {
+        let cycles = 0.5 * z.stripes.abs() + z.phase.abs();
+        if !(core::f64::consts::TAU * cycles).is_finite() || !z.sharpness.is_finite()
+            || Vec3::new(z.axis[0], z.axis[1], z.axis[2]).normalized().is_none()
+        {
+            return Err(PictureError::Unbounded);
+        }
+    }
+    if let (RenderMode::Shaded, Shading::Studio(s)) = (mode, shading) {
+        if ![s.key, s.fill, s.rim, s.ambient, s.specular, s.shininess,
+            s.ao_strength, s.shadow_strength, s.shadow_softness].iter().all(|v| v.is_finite())
+        {
+            return Err(PictureError::Unbounded);
+        }
+        for light in s.strip_lights.iter().flatten() {
+            if ![light.half_length, light.half_width, light.intensity].iter()
+                .chain(light.direction.iter()).chain(light.tangent.iter()).chain(light.colour.iter())
+                .all(|v| v.is_finite())
+            {
+                return Err(PictureError::Unbounded);
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Deterministic 2×2 rotated-grid supersampling (RGSS) offsets within `[0, 1]²`.
 /// Every coordinate is an exact dyadic fraction (`k / 8`).
@@ -417,9 +445,9 @@ pub(super) fn studio_lighting(cam: &Camera, ctx: &ShadeContext, studio: &StudioO
     // Blinn-Phong specular highlight from key light
     let spec = if specular > 0.0 && ndotl_key > 0.0 {
         let half_v = (ctx.key_dir + v).normalized().unwrap_or(ctx.key_dir);
-        let ndoth = n.dot(half_v).max(0.0);
+        let ndoth = n.dot(half_v).clamp(0.0, 1.0);
         if ndoth > 0.0 {
-            blaze_math::pow(ndoth, shininess) * specular * shadow
+            blaze_math::pow(ndoth, shininess.max(0.0)) * specular * shadow
         } else {
             0.0
         }

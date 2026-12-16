@@ -226,7 +226,7 @@ fn box_soup(soup: &mut SoupBuf, spec: &BoxSpec) {
                         (2, 1, TopRoles::Halves) if 2 * i < n => 1,
                         (2, 1, TopRoles::ThreeBands) if i < 3 => 1,
                         (2, 1, TopRoles::ThreeBands) if i < 5 => 2,
-                        _ => 0,
+                        (_, _, TopRoles::Uniform | TopRoles::Halves | TopRoles::ThreeBands) => 0,
                     };
                     for t in tris {
                         let t = if side == 1 { t } else { [t[0], t[2], t[1]] };
@@ -751,19 +751,6 @@ fn simplify_case(tape: &Tape, plant: impl Planted<DecimatePlant> + Copy) -> Resu
     }
     let output = Built::of(&out.mesh.view());
     let bound = out.error_bound.as_m();
-    // Flat faces collapse: an axis-aligned solid of one part and role, simplified within a
-    // small error (far below any corner's cut, far above rounding), keeps at most four
-    // triangles per plane its faces lie in, however finely it was divided.
-    if let Target::Error(most) = target
-        && (1e-6 * size..=1e-3 * size).contains(&most.as_m())
-        && let Some(planes) = axis_planes(&input)
-    {
-        let got = u64::from(out.mesh.view().triangle_count());
-        let most_tris = 4 * planes;
-        if got > most_tris {
-            return Err(Broken::Oracle(MeshBroken::TooDense { what: "flat faces after simplification", got, bound: most_tris }));
-        }
-    }
     match target {
         Target::Triangles(most) => {
             let got = out.mesh.view().triangle_count();
@@ -772,6 +759,20 @@ fn simplify_case(tape: &Tape, plant: impl Planted<DecimatePlant> + Copy) -> Resu
             }
         }
         Target::Error(most) => {
+            // Flat faces collapse: an axis-aligned solid of one part and role, simplified within a
+            // small error (far below any corner's cut, far above rounding), keeps at most four
+            // triangles per plane its faces lie in, however finely it was divided.
+            if (1e-6 * size..=1e-3 * size).contains(&most.as_m()) {
+                if let Some(planes) = axis_planes(&input) {
+                    let got = u64::from(out.mesh.view().triangle_count());
+                    let most_tris = 4 * planes;
+                    if got > most_tris {
+                        return Err(Broken::Oracle(MeshBroken::TooDense {
+                            what: "flat faces after simplification", got, bound: most_tris,
+                        }));
+                    }
+                }
+            }
             // Both rounded up to the nanometre from f64 metres: the bound may exceed the target
             // by the one nanometre of the target's own rounding.
             if out.error_bound > most + blaze_units::Length::nm(1) {
@@ -783,10 +784,10 @@ fn simplify_case(tape: &Tape, plant: impl Planted<DecimatePlant> + Copy) -> Resu
             if out.stop == Stop::Reached && got > max_triangles {
                 return Err(Broken::Oracle(MeshBroken::OverTarget { got, target: max_triangles }));
             }
-            if let Some(ce) = max_error
-                && out.error_bound > ce + blaze_units::Length::nm(1)
-            {
-                return Err(Broken::Oracle(MeshBroken::OverError { got: bound, target: ce.as_m() }));
+            if let Some(ce) = max_error {
+                if out.error_bound > ce + blaze_units::Length::nm(1) {
+                    return Err(Broken::Oracle(MeshBroken::OverError { got: bound, target: ce.as_m() }));
+                }
             }
         }
     }
@@ -1153,12 +1154,12 @@ fn lod_chain_levels() {
             let view = level.mesh.view();
             verify(view).map_err(|e| Broken::Oracle(MeshBroken::LodWrong { why: format!("level {i}: {e:?}") }))?;
             let count = view.triangle_count();
-            if let Some((c, d)) = last
-                && (count >= c || level.switch_distance < d)
-            {
-                return Err(Broken::Oracle(MeshBroken::LodWrong {
-                    why: format!("level {i}: {count} triangles at {:?} after {c} at {d:?}", level.switch_distance),
-                }));
+            if let Some((c, d)) = last {
+                if count >= c || level.switch_distance < d {
+                    return Err(Broken::Oracle(MeshBroken::LodWrong {
+                        why: format!("level {i}: {count} triangles at {:?} after {c} at {d:?}", level.switch_distance),
+                    }));
+                }
             }
             last = Some((count, level.switch_distance));
         }
@@ -1212,11 +1213,10 @@ fn cluster_case(tape: &Tape, plant: impl Planted<ClusterPlant>) -> Result<(), Br
                 return Err(Broken::Oracle(MeshBroken::NotPartition { why: format!("cluster {i} triangle {local} is {tri:?}") }));
             }
             let [a, b, cc] = corners_of(&mesh, source);
-            if let Some(n) = unit(tri_normal(a, b, cc))
-                && c.cone_cos > -1.0
-                && dot(n, wide(c.cone_axis)) < f64::from(c.cone_cos) - 1e-6
-            {
-                return Err(Broken::Oracle(MeshBroken::BoundsWrong { cluster: i, why: String::from("a normal outside the cone") }));
+            if let Some(n) = unit(tri_normal(a, b, cc)) {
+                if c.cone_cos > -1.0 && dot(n, wide(c.cone_axis)) < f64::from(c.cone_cos) - 1e-6 {
+                    return Err(Broken::Oracle(MeshBroken::BoundsWrong { cluster: i, why: String::from("a normal outside the cone") }));
+                }
             }
         }
         for &v in verts {
@@ -1373,7 +1373,13 @@ fn hull_is_order_free_in_general_position() {
         let opts = || HullOpts { limits: MeshLimits::SHIPPED, alloc: heap(), scratch: heap() };
         let (a, b) = match (convex_hull(&points, opts()), convex_hull(&moved, opts())) {
             (Ok(a), Ok(b)) => (a, b),
-            _ => return Ok(()),
+            (Err(HullError::Degenerate { flat: a }), Err(HullError::Degenerate { flat: b })) if a == b => return Ok(()),
+            (Err(a), Err(b)) => {
+                return Err(Broken::Oracle(MeshBroken::HullWrong { why: format!("original {a:?}, shuffled {b:?}") }));
+            }
+            (Ok(_), Err(e)) | (Err(e), Ok(_)) => {
+                return Err(Broken::Oracle(MeshBroken::HullWrong { why: format!("only one ordering failed: {e:?}") }));
+            }
         };
         // Vertices are in input order, so compare the triangles as sets of position triples.
         let triples = |h: &Hull<'_>| {

@@ -31,6 +31,7 @@ pub struct SummaryOpts<'a, 's> {
 pub enum SummaryError {
     /// A parent that is not an earlier part.
     ParentOrder { part: usize, parent: u32 },
+    NonFiniteMass { part: usize },
     Alloc(AllocFailure),
 }
 
@@ -50,10 +51,10 @@ pub fn summary_planted<'a>(
     let mut out = Bytes::new(opts.alloc);
     let mut roles: Vec<u32, Alloc<'_>> = Vec::new_in(opts.scratch);
     for (i, part) in scene.parts.iter().enumerate() {
-        if let Some(p) = part.parent
-            && idx(p) >= i
-        {
-            return Err(SummaryError::ParentOrder { part: i, parent: p });
+        if let Some(p) = part.parent {
+            if idx(p) >= i {
+                return Err(SummaryError::ParentOrder { part: i, parent: p });
+            }
         }
         if part.mesh.is_none() && plant.has(SummaryPlant::SkipGroups) {
             continue;
@@ -87,7 +88,15 @@ pub fn summary_planted<'a>(
             }
             match scene.materials.get(idx(role)) {
                 Some(m) => {
-                    out.str(m.name);
+                    // Reserve the empty field for no roles and #id for a missing material.
+                    if m.name.is_empty()
+                        || m.name.starts_with('#')
+                        || m.name.chars().any(|c| c.is_control() || matches!(c, ',' | '"' | '\\'))
+                    {
+                        out.escaped(m.name);
+                    } else {
+                        out.str(m.name);
+                    }
                 }
                 None => {
                     out.str("#").int(role);
@@ -97,6 +106,9 @@ pub fn summary_planted<'a>(
         out.str("\tmass=");
         match part.mass {
             Some(m) => {
+                if !m.mass.is_finite() {
+                    return Err(SummaryError::NonFiniteMass { part: i });
+                }
                 out.float(m.mass);
             }
             None => {

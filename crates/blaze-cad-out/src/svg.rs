@@ -256,7 +256,9 @@ pub fn svg_planted<'a>(
     let grid_min_y = grid.origin[1] * MM_PER_M;
     let grid_max_x = (grid.origin[0] + f64::from(grid.nx - 1) * grid.step) * MM_PER_M;
     let grid_max_y = (grid.origin[1] + f64::from(grid.ny - 1) * grid.step) * MM_PER_M;
-    if !(grid_min_x.is_finite() && grid_min_y.is_finite() && grid_max_x.is_finite() && grid_max_y.is_finite()) {
+    if !(grid_max_x > grid_min_x && grid_max_y > grid_min_y
+        && (grid_max_x - grid_min_x).is_finite() && (grid_max_y - grid_min_y).is_finite())
+    {
         return Err(SvgError::BadGrid);
     }
     if !(opts.stroke_width.is_finite() && opts.stroke_width >= 0.0) {
@@ -337,17 +339,19 @@ pub fn svg_planted<'a>(
     // 3. Deterministic polyline chaining via sorted start EdgeKeys (no hashing).
     segs.sort_unstable_by_key(|seg| seg.start);
     let n_segs = segs.len();
-    let mut next_of: Vec<u32, Alloc<'_>> = Vec::try_with_capacity_in(n_segs, s)?;
+    // Use the one-past-end index for an open contour, even when a caller
+    // raises most_svg_cells enough to exceed the u32 index range.
+    let mut next_of: Vec<usize, Alloc<'_>> = Vec::try_with_capacity_in(n_segs, s)?;
     let mut has_pred: Vec<bool, Alloc<'_>> = Vec::try_with_capacity_in(n_segs, s)?;
     let mut visited: Vec<bool, Alloc<'_>> = Vec::try_with_capacity_in(n_segs, s)?;
     for _ in 0..n_segs {
-        next_of.try_push(u32::MAX).map_err(|r| r.why)?;
+        next_of.try_push(n_segs).map_err(|r| r.why)?;
         has_pred.try_push(false).map_err(|r| r.why)?;
         visited.try_push(false).map_err(|r| r.why)?;
     }
     for i in 0..n_segs {
         if let Ok(j) = segs.binary_search_by_key(&segs[i].end, |seg| seg.start) {
-            next_of[i] = j.narrow_or_stop();
+            next_of[i] = j;
             has_pred[j] = true;
         }
     }
@@ -371,10 +375,10 @@ pub fn svg_planted<'a>(
                 pts.try_push(p).map_err(|r| r.why)?;
             }
             let nxt = next_of[cur];
-            if nxt == u32::MAX || visited[idx(nxt)] {
+            if nxt == n_segs || visited[nxt] {
                 break;
             }
-            cur = idx(nxt);
+            cur = nxt;
         }
         let len = pts.len() - start;
         if len >= 2 {
@@ -396,10 +400,10 @@ pub fn svg_planted<'a>(
                 pts.try_push(p).map_err(|r| r.why)?;
             }
             let nxt = next_of[cur];
-            if nxt == u32::MAX || visited[idx(nxt)] {
+            if nxt == n_segs || visited[nxt] {
                 break;
             }
-            cur = idx(nxt);
+            cur = nxt;
         }
         if pts.len() > start + 1 && pts[pts.len() - 1] == pts[start] {
             pts.pop();
@@ -464,6 +468,11 @@ pub fn svg_planted<'a>(
     let vb_y = -(max_y + pad);
     let vb_w = w_mm + 2.0 * pad;
     let vb_h = h_mm + 2.0 * pad;
+    if !(vb_x.is_finite() && vb_y.is_finite() && (vb_x + vb_w).is_finite() && (vb_y + vb_h).is_finite()
+        && (max_x + pad).is_finite() && (min_y - pad).is_finite())
+    {
+        return Err(SvgError::BadGrid);
+    }
     let stroke_w = if opts.stroke_width > 0.0 { opts.stroke_width } else { span * 0.006 };
     let font_size = span * 0.04;
     let thin = span * 0.0025;
@@ -600,7 +609,7 @@ pub fn svg_planted<'a>(
         emit_line(&mut out, min_x - tick, top_y + tick, min_x + tick, top_y - tick);
         emit_line(&mut out, max_x - tick, top_y + tick, max_x + tick, top_y - tick);
         out.str("    <text x=\"");
-        put_num(&mut out, 0.5 * (min_x + max_x));
+        put_num(&mut out, 0.5 * min_x + 0.5 * max_x);
         out.str("\" y=\"");
         put_num(&mut out, top_y - font_size * 0.35);
         out.str("\" text-anchor=\"middle\" stroke=\"none\">");
@@ -613,7 +622,7 @@ pub fn svg_planted<'a>(
         emit_line(&mut out, right_x, -min_y, right_x, -max_y);
         emit_line(&mut out, right_x - tick, -min_y + tick, right_x + tick, -min_y - tick);
         emit_line(&mut out, right_x - tick, -max_y + tick, right_x + tick, -max_y - tick);
-        let mid_y = -0.5 * (min_y + max_y);
+        let mid_y = -0.5 * min_y - 0.5 * max_y;
         let label_x = right_x + font_size * 0.45;
         out.str("    <text x=\"");
         put_num(&mut out, label_x);

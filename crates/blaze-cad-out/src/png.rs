@@ -226,24 +226,25 @@ pub fn png_planted<'a>(
     // The filtered rows: a filter byte, then the row.
     let mut raw: Vec<u8, Alloc<'_>> = Vec::try_with_capacity_in(image.pixels.len() + idx(height), s)?;
     let zeros = zeroed(stride, s)?;
-    let mut trial = zeroed(stride * 5, s)?;
+    // Keep only the winning row and the candidate. Five strides can overflow
+    // usize even when a single complete input row fits on a 32-bit host.
+    let mut trial = zeroed(stride, s)?;
+    let mut winner = zeroed(stride, s)?;
     for y in 0..idx(height) {
         let row = &image.pixels[y * stride..(y + 1) * stride];
         let prior = if y == 0 { &zeros[..] } else { &image.pixels[(y - 1) * stride..y * stride] };
         let rows = Rows { row, prior, bpp, plant };
         let mut best = (u64::MAX, 0u8);
         for kind in 0..5u8 {
-            let at = usize::from(kind) * stride;
-            let out = &mut trial[at..at + stride];
-            rows.filter(kind, out);
-            let c = cost(out);
+            rows.filter(kind, &mut trial);
+            let c = cost(&trial);
             if c < best.0 {
                 best = (c, kind);
+                core::mem::swap(&mut winner, &mut trial);
             }
         }
-        let at = usize::from(best.1) * stride;
         raw.try_extend_from_slice(&[best.1])?;
-        raw.try_extend_from_slice(&trial[at..at + stride])?;
+        raw.try_extend_from_slice(&winner)?;
     }
     let mut compressed: Vec<u8, Alloc<'_>> = Vec::new_in(s);
     zlib(&raw, opts.level, s, &mut compressed).map_err(PngError::Deflate)?;
@@ -388,6 +389,9 @@ pub fn decode_png<'a>(
                 }
                 ended = true;
             }
+            // A transparent colour key changes pixel values. Skipping it as
+            // ancillary would silently turn transparent texels opaque.
+            b"tRNS" => return Err(PngError::UnsupportedChunk { chunk: kind }),
             _ => {
                 let Some((_, _, colour_type)) = ihdr else {
                     return Err(PngError::BadChunkOrder { chunk: kind });

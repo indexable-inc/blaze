@@ -154,7 +154,7 @@ impl Name {
     /// The text.
     pub fn as_str(&self) -> &str {
         // Built from a `str` cut at a character boundary and ASCII dots: always UTF-8.
-        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).unwrap_or("")
+        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("Name::new preserves UTF-8 boundaries")
     }
 }
 
@@ -261,6 +261,10 @@ impl Show for CadError {
 /// Why a compile was refused.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum CompileError {
+    /// A numeric result of lowering is outside the tape's domain.
+    NonFinite,
+    /// A pool or table would exceed the tape's index range.
+    StorageOverflow,
     /// A redistance node with no solved grid attached ([`crate::Graph::attach_grid`]).
     Unsolved { name: Option<Name> },
     /// The tape would pass [`crate::Limits::most_instrs`].
@@ -276,6 +280,12 @@ pub enum CompileError {
 impl Show for CompileError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
+            CompileError::NonFinite => {
+                out.str("field lowering produced a non-finite value");
+            }
+            CompileError::StorageOverflow => {
+                out.str("the tape's pool or table exceeds its index range");
+            }
             CompileError::Unsolved { name } => {
                 out.str("the redistance node");
                 if let Some(n) = name {
@@ -303,6 +313,8 @@ impl Show for CompileError {
 /// the tape is used: the reader trusts nothing but the schema digest it was built with.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DecodeError {
+    /// A disallowed non-finite number begins at byte offset `at`.
+    NonFinite { at: u64 },
     /// The bytes end at `have` where `need` are needed.
     Short { need: u64, have: u64 },
     /// The first four bytes are not `BCFT`.
@@ -333,6 +345,9 @@ impl Show for DecodeError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         out.str("tape bytes refused: ");
         match self {
+            DecodeError::NonFinite { at } => {
+                out.str("a non-finite value is invalid at byte ").int(*at);
+            }
             DecodeError::Short { need, have } => {
                 out.str("they end at byte ").int(*have).str(" where ").int(*need).str(" are needed");
             }
@@ -376,6 +391,8 @@ impl Show for DecodeError {
 /// Why an evaluation was refused.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EvalError {
+    /// A coordinate, value or gradient is non-finite at sample `index`.
+    NonFinite { index: u64 },
     /// The coordinate and output slices differ in length.
     Lengths { x: u64, y: u64, z: u64, out: u64 },
     /// The coordinate, value, and gradient slices differ in length.
@@ -385,6 +402,9 @@ pub enum EvalError {
 impl Show for EvalError {
     fn show<P: Put + ?Sized>(&self, out: &mut P) {
         match self {
+            EvalError::NonFinite { index } => {
+                out.str("field sample ").int(*index).str(" has a non-finite coordinate, value or gradient");
+            }
             EvalError::Lengths { x, y, z, out: o } => {
                 out.str("eval_points: x has ").int(*x).str(" values, y ").int(*y).str(", z ").int(*z).str(" and out ").int(*o);
                 out.str("; all four must be equal");
@@ -411,6 +431,8 @@ pub enum InspectError {
     Argument { arg: &'static str, value: f64, accepted: &'static str },
     /// Building a derived tape (a section) was refused.
     Compile(CompileError),
+    /// A field sample needed for inspection was refused.
+    Eval(EvalError),
 }
 
 impl Show for InspectError {
@@ -429,6 +451,9 @@ impl Show for InspectError {
                 out.str(arg).str(" is ").float(*value).str("; accepted: ").str(accepted);
             }
             InspectError::Compile(e) => {
+                out.show(e);
+            }
+            InspectError::Eval(e) => {
                 out.show(e);
             }
         }

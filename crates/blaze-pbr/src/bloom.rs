@@ -10,7 +10,24 @@
 
 use blaze_own::{Alloc, AllocFailure, Vec};
 
-use crate::tonemap::{ToneMap, apply_tonemap, linear_to_srgb, quantize_u8};
+use crate::tonemap::{ToneMap, apply_tonemap, linear_to_srgb, quantize_u8, radiance};
+
+/// Validate the entire read footprint before allocating scratch or slicing any row.
+pub(crate) fn frame_len(w: usize, h: usize, available: usize) -> Result<usize, AllocFailure> {
+    let n = w.checked_mul(h).ok_or(AllocFailure::CapacityOverflow {
+        what: "HDR width × height",
+        len: 0,
+        additional: usize::MAX,
+    })?;
+    if n > available {
+        return Err(AllocFailure::CapacityOverflow {
+            what: "HDR input too short for width × height",
+            len: available,
+            additional: n - available,
+        });
+    }
+    Ok(n)
+}
 
 /// Optical post-processing settings applied to a linear HDR framebuffer.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -37,7 +54,8 @@ impl PostProcessOpts {
 
 /// Apply deterministic dual-scale HDR bloom, optional subtle lens vignette, exposure, filmic
 /// tone mapping, and sRGB RGBA8 quantization to `hdr` (`width × height` linear RGB pixels),
-/// writing `width * height * 4` bytes into `out_rgba`.
+/// returning `width * height * 4` bytes. A short frame reports `CapacityOverflow`.
+/// Nonfinite samples contribute no light, including to neighboring pixels.
 pub fn post_process_hdr<'a>(
     hdr: &[[f64; 3]],
     width: u32,
@@ -48,7 +66,8 @@ pub fn post_process_hdr<'a>(
 ) -> Result<Vec<u8, Alloc<'a>>, AllocFailure> {
     let w = width as usize;
     let h = height as usize;
-    let n = w * h;
+    let n = frame_len(w, h, hdr.len())?;
+    // n pixels already fit in a slice of 24-byte elements, so n * 4 fits too.
     let mut out: Vec<u8, Alloc<'a>> = Vec::try_with_capacity_in(n * 4, alloc)?;
     if n == 0 {
         return Ok(out);
@@ -56,12 +75,14 @@ pub fn post_process_hdr<'a>(
 
     // Optional dual-radius separable Gaussian bloom on half-res downsampled bright pass (fast + wide halo!).
     let mut bloom_full: Vec<[f64; 3], Alloc<'_>> = Vec::new_in(scratch);
-    if opts.bloom_strength > 1e-4 && w >= 4 && h >= 4 {
+    let strength = radiance(opts.bloom_strength);
+    let vignette = radiance(opts.vignette);
+    if strength > 1e-4 && w >= 4 && h >= 4 {
         let bw = w / 2;
         let bh = h / 2;
         let bn = bw * bh;
         let mut bright: Vec<[f64; 3], Alloc<'_>> = Vec::try_with_capacity_in(bn, scratch)?;
-        let thresh = opts.bloom_threshold.max(0.05);
+        let thresh = opts.bloom_threshold.max(0.05).min(f64::from(f32::MAX));
         let knee = thresh * 0.5;
 
         for row_pair in hdr[..bh * 2 * w].chunks_exact(2 * w) {
@@ -69,7 +90,7 @@ pub fn post_process_hdr<'a>(
             for (top, bot) in core::iter::zip(row0.chunks_exact(2), row1.chunks_exact(2)) {
                 if let (&[c00, c01], &[c10, c11]) = (top, bot) {
                     let avg: [f64; 3] = core::array::from_fn(|c| {
-                        [c00[c], c01[c], c10[c], c11[c]].into_iter().fold(0.0, |acc, v| acc + v * 0.25)
+                        [c00[c], c01[c], c10[c], c11[c]].into_iter().fold(0.0, |acc, v| acc + radiance(v) * 0.25)
                     });
                     let luma = 0.2126 * avg[0] + 0.7152 * avg[1] + 0.0722 * avg[2];
                     // Soft quadratic knee around `thresh` prevents harsh threshold pops.
@@ -127,11 +148,11 @@ pub fn post_process_hdr<'a>(
                 let mut col: [f64; 3] = core::array::from_fn(|c| {
                     let top = b00[c] + (b10[c] - b00[c]) * tx;
                     let bot = b01[c] + (b11[c] - b01[c]) * tx;
-                    src_col[c] + (top + (bot - top) * ty) * opts.bloom_strength
+                    radiance(src_col[c]) + (top + (bot - top) * ty) * strength
                 });
-                if opts.vignette > 0.0 {
+                if vignette > 0.0 {
                     let r2 = (nx * nx + ny * ny) * 0.5;
-                    let vig = (1.0 - opts.vignette * r2).clamp(0.55, 1.0);
+                    let vig = (1.0 - vignette * r2).clamp(0.55, 1.0);
                     col = col.map(|v| v * vig);
                 }
                 let mapped = apply_tonemap(col, opts.exposure, opts.tonemap);
@@ -151,10 +172,10 @@ pub fn post_process_hdr<'a>(
         let ny = (y as f64 + 0.5) * inv_h * 2.0 - 1.0;
         for (x, &src_col) in hdr_row.iter().enumerate() {
             let nx = (x as f64 + 0.5) * inv_w * 2.0 - 1.0;
-            let mut col = src_col;
-            if opts.vignette > 0.0 {
+            let mut col = src_col.map(radiance);
+            if vignette > 0.0 {
                 let r2 = (nx * nx + ny * ny) * 0.5;
-                let vig = (1.0 - opts.vignette * r2).clamp(0.55, 1.0);
+                let vig = (1.0 - vignette * r2).clamp(0.55, 1.0);
                 col = col.map(|v| v * vig);
             }
             let mapped = apply_tonemap(col, opts.exposure, opts.tonemap);

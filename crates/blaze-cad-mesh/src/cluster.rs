@@ -5,9 +5,9 @@
 //! triangle not yet placed; then, while one fits the caps, the cluster takes the unplaced
 //! triangle sharing a vertex with it that adds the FEWEST NEW VERTICES, then is NEAREST the
 //! cluster's centroid (squared distance in `f64` between the triangle's centroid and the mean of
-//! the cluster's triangles' centroids), then has the lowest id. A cluster closes when no
-//! neighbouring triangle fits; the next seed is the next unplaced triangle in order. Work per
-//! added triangle is bounded by the caps times the largest vertex degree.
+//! the cluster's triangles' centroids), then has the lowest id. At a high-degree vertex only the
+//! first 64 live incidences in its packed row compete. A cluster closes when no candidate fits.
+//! Swapping dead entries with the row's tail charges each removal once over the whole mesh.
 //!
 //! BOUNDS. Each cluster's sphere is Ritter's (J. Ritter, "An efficient bounding sphere",
 //! Graphics Gems, 1990: the two far points, then grown for each point outside), with its centre
@@ -82,6 +82,7 @@ pub struct Clusters<'a> {
 pub enum ClusterError {
     /// Caps outside `1..=255` vertices (and at least 3) or `1..=512` triangles.
     BadCaps { caps: ClusterCaps },
+    RadiusOverflow { triangle_offset: u32 },
     Alloc(AllocFailure),
 }
 
@@ -105,7 +106,8 @@ pub fn clusters_planted<'a>(
     let s = opts.scratch;
     let tris = view.triangles();
     let n = view.vertex_count();
-    let adj = adjacency(tris, n, s)?;
+    let mut adj = adjacency(tris, n, s)?;
+    let mut ends = crate::vecs::copied(&adj.start[1..], s)?;
     let mut centroid: V<'_, D3> = Vec::try_with_capacity_in(tris.len(), s)?;
     for t in 0..view.triangle_count() {
         let c = view.corners(TriId(t));
@@ -155,11 +157,23 @@ pub fn clusters_planted<'a>(
             let mean = scale(sum, 1.0 / f64::from(count));
             let mut best: Option<(u32, f64, u32)> = None;
             for &v in &out.vertices[at(vertex_offset)..] {
-                for &cand in adj.of(v) {
+                let mut i = adj.start[at(v)];
+                let end = &mut ends[at(v)];
+                while i < *end && i - adj.start[at(v)] < 64 {
+                    let cand = adj.tris[at(i)];
                     if placed[at(cand)] {
+                        *end -= 1;
+                        adj.tris[at(i)] = adj.tris[at(*end)];
                         continue;
                     }
-                    let new = len32(tris[at(cand)].iter().filter(|&&w| local[at(w)] == NONE).count());
+                    i += 1;
+                    let corners = tris[at(cand)];
+                    let mut new = 0u32;
+                    for (k, &w) in corners.iter().enumerate() {
+                        if local[at(w)] == NONE && !corners[..k].contains(&w) {
+                            new += 1;
+                        }
+                    }
                     if used + new > most_vertices {
                         continue;
                     }
@@ -183,6 +197,9 @@ pub fn clusters_planted<'a>(
             local[at(v)] = NONE;
         }
         let (centre, radius) = sphere(view, vertices);
+        if !radius.is_finite() {
+            return Err(ClusterError::RadiusOverflow { triangle_offset });
+        }
         let (cone_axis, cone_cos) = cone(view, &out.sources[at(triangle_offset)..]);
         let cluster = Cluster {
             vertex_offset,
@@ -250,7 +267,9 @@ fn cone(view: &MeshView<'_>, sources: &[TriId]) -> (P3, f32) {
     let Some(axis) = unit(sum) else {
         return ([0.0; 3], -1.0);
     };
-    let axis32 = narrow(axis);
+    // Rounding the axis outward can make a grazing face appear back-facing. Keep its length
+    // at most one, so both the stored dot product and the culling test are conservative.
+    let axis32 = narrow(scale(axis, 1.0 - 2.0 * f64::from(f32::EPSILON)));
     let mut least = 1.0f64;
     for &t in sources {
         match normal(t) {

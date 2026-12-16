@@ -4,7 +4,7 @@
 use core::fmt::{self, Write as _};
 
 use blaze_own::cap::{
-    BitCol as CapBitCol, FlatMap as CapFlatMap, String as CapString, Vec as CapVec, VecIdx,
+    BTreeMap, BTreeSet, BitCol as CapBitCol, FlatMap as CapFlatMap, String as CapString, Vec as CapVec, VecIdx,
 };
 use blaze_own::{Alloc, AllocFailure, Arena, Bump, DropWith, FixedString, LenIdx, LinearGuard};
 
@@ -225,6 +225,12 @@ pub(crate) trait Release: Copy {
     fn drain<T, I: LenIdx>(self, items: VecIdx<T, I>, release: impl FnMut(T));
 
     #[blaze::consumes]
+    fn tree<K, V>(self, items: BTreeMap<K, V>);
+
+    #[blaze::consumes]
+    fn set<T>(self, items: BTreeSet<T>);
+
+    #[blaze::consumes]
     fn toggles(self, bits: Option<CapBitCol>);
 
     #[blaze::consumes]
@@ -263,6 +269,18 @@ impl Release for Alloc<'_> {
 
     #[inline]
     #[blaze::consumes]
+    fn tree<K, V>(self, items: BTreeMap<K, V>) {
+        items.drop_with(self);
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    fn set<T>(self, items: BTreeSet<T>) {
+        items.drop_with(self);
+    }
+
+    #[inline]
+    #[blaze::consumes]
     fn toggles(self, bits: Option<CapBitCol>) {
         bits.drop_with(self);
     }
@@ -285,6 +303,18 @@ impl Release for Bump<'_> {
 
     #[inline]
     #[blaze::consumes]
+    fn tree<K, V>(self, items: BTreeMap<K, V>) {
+        items.drop_with(self);
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    fn set<T>(self, items: BTreeSet<T>) {
+        items.drop_with(self);
+    }
+
+    #[inline]
+    #[blaze::consumes]
     fn toggles(self, bits: Option<CapBitCol>) {
         bits.drop_with(self);
     }
@@ -303,6 +333,18 @@ impl Release for Arena<'_> {
     #[blaze::consumes]
     fn drain<T, I: LenIdx>(self, items: VecIdx<T, I>, release: impl FnMut(T)) {
         items.drop_in_bump_fn(release);
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    fn tree<K, V>(self, items: BTreeMap<K, V>) {
+        items.drop_with(self);
+    }
+
+    #[inline]
+    #[blaze::consumes]
+    fn set<T>(self, items: BTreeSet<T>) {
+        items.drop_with(self);
     }
 
     #[inline]
@@ -375,8 +417,15 @@ pub(crate) fn f64_to_f32_no_cast(v: f64) -> Option<f32> {
     if !v.is_finite() {
         return None;
     }
-    let mut buf = FixedString::<64>::new();
-    write!(buf, "{v}").ok()?;
-    let parsed = buf.as_str().parse::<f32>().ok()?;
-    if parsed.is_finite() { Some(parsed) } else { None }
+    // Every binary32 midpoint has at most 113 significant decimal digits
+    // (25-bit numerator times at most 5^150). Preserve exact ties, even
+    // for subnormals, and bound output length independently of exponent.
+    let mut buf = FixedString::<128>::new();
+    if write!(buf, "{v:.113e}").is_err() {
+        return None;
+    }
+    match buf.as_str().parse::<f32>() {
+        Ok(parsed) if parsed.is_finite() => Some(parsed),
+        Ok(_) | Err(_) => None,
+    }
 }

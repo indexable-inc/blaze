@@ -77,7 +77,7 @@ pub fn canonical<'a>(view: &MeshView<'_>, opts: CanonOpts<'a, '_>) -> Result<Mes
     let mut tris: V<'_, ([u32; 3], u32, u32)> = Vec::try_with_capacity_in(view.triangles().len(), scratch)?;
     for (t, tri) in view.triangles().iter().enumerate() {
         let v = [new_index[at(tri[0])], new_index[at(tri[1])], new_index[at(tri[2])]];
-        let turned = if v[0] == v[1] || v[1] == v[2] || v[0] == v[2] { v } else { least_first(v) };
+        let turned = least_first(v);
         push(&mut tris, (turned, view.parts()[t].0, view.roles()[t].0))?;
     }
     tris.sort_unstable();
