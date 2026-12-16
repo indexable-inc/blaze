@@ -652,6 +652,7 @@ fn run_parallel_stub_check_walk<'f, 'm, 'i>(
         .map_err(|why| CliError::RunNames(run_names::RunNamesError::Trees { why }))?;
     let names = run_names::names_in(cx, root, crates, procs, seen, impl_shelf, frame)
         .map_err(|why| CliError::RunNames(why.into()))?;
+    super::completeness::audit_jit_runnability(names, found, ids, heap.alloc())?;
 
     watch.see(blaze_screen::Step::Began(blaze_screen::Stage::Roots));
     let native_export_items: &[blaze_id::ItemKey] = native_send.map_or(&[], |s| s.items);
@@ -913,20 +914,6 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
         producer, launcher, merged_profile,
         [reflect, standing.defer_target_bodies, standing.lazy_dep_bodies], candidates,
     );
-    let prior = crate::store::roots::RootName::program(&budget.today.name);
-    if publish_jit(cx, heap, seen.refused(), || {
-        Ok(lent.rely_root(prior.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live())
-    })? {
-        phases.mark_cx(cx, "build_jit_pgo_frontier_reused", frame);
-        let summary = PgoPrewarmSummary { reused_frontier: true, planned: candidates.len(), ..PgoPrewarmSummary::default() };
-        return Ok((summary, budget.committed_via_checkpoint()));
-    }
-    let mut wanted: Set<[u8; 32], FixedState, Alloc<'static>> =
-        Set::new(SetOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(candidates.len()) });
-    for cand in candidates {
-        wanted.insert(cand.symbol);
-    }
-
     let pack_dirs = SyncPackDirs::default();
     let typed = crate::engine_body_record::TypedFrom { cx, lent, records: standing.records(), alloc: heap.alloc() };
     let env = &facts.fetch_env;
@@ -957,6 +944,21 @@ fn run_bounded_pgo_prewarm<'f, 'm, 'i>(
         .map_err(|why| CliError::RunNames(run_names::RunNamesError::Trees { why }))?;
     let names = run_names::names_in(cx, root, crates, procs, seen, impl_shelf, frame)
         .map_err(|why| CliError::RunNames(why.into()))?;
+    super::completeness::audit_jit_runnability(names, found, ids, heap.alloc())?;
+
+    let prior = crate::store::roots::RootName::program(&budget.today.name);
+    if publish_jit(cx, heap, seen.refused(), || {
+        Ok(lent.rely_root(prior.as_str(), blaze_cas::plain::ROOT_LIFE_NS).is_live())
+    })? {
+        phases.mark_cx(cx, "build_jit_pgo_frontier_reused", frame);
+        let summary = PgoPrewarmSummary { reused_frontier: true, planned: candidates.len(), ..PgoPrewarmSummary::default() };
+        return Ok((summary, budget.committed_via_checkpoint()));
+    }
+    let mut wanted: Set<[u8; 32], FixedState, Alloc<'static>> =
+        Set::new(SetOpts { hasher: FixedState, alloc: heap.alloc(), capacity: Some(candidates.len()) });
+    for cand in candidates {
+        wanted.insert(cand.symbol);
+    }
 
     let roots = run_roots(
         names.records,
@@ -1735,6 +1737,36 @@ pub(super) fn build_jit_program<'f>(
                 }
             }
             let ids_ns = phases.since(began_ids);
+            if let Some((ref ids, _)) = matched_ids {
+                let from = crate::run_ids::ReadsFrom::new(standing.rows(), &asked, crate::run_ids::Most::USUAL);
+                let readable = ids.reading::<crate::run_ids::Production>(from)
+                    .map_err(|why| refused_ids(crate::run_ids::RunIdsError::Unread(why)))?;
+                let inputs = RunProcs {
+                    cx,
+                    root,
+                    snapshot: found.snapshot(),
+                    graph: standing.graph,
+                    env: &facts.fetch_env,
+                    sdk: standing.sdk_for_procs(),
+                    probes: standing.probes_for_procs(),
+                    scripts_producer: standing.producers.get::<blaze_ids::producer::Scripts>(),
+                    frame,
+                    names: standing.names,
+                    reflect_patches: standing.reflect_patches,
+                };
+                let maker_procs = crate::job_texts::MadeOnce::new(|| inputs.make());
+                let scope_records = crate::front_load::ScopeRecords::new(
+                    found.snapshot(), blaze_world::crate_list::CrateGraph::len(list), heap,
+                );
+                let pack_dirs = SyncPackDirs::default();
+                let names = run_names::names_of_by_need(
+                    cx, root, &found, owner, &mut *standing.store, &mut facts.bodies, &mut read,
+                    &scope_records, &facts.fetch_env, &pack_dirs, crate::job_texts::Procs::ByNeed(&maker_procs),
+                    &seen, frame, heap,
+                )
+                .map_err(CliError::RunNames)?;
+                super::completeness::audit_jit_runnability(names, &found, readable, heap.alloc())?;
+            }
             let (ids_line, matched_ids_table) = match matched_ids {
                 Some((ids, matched_cert)) => (
                     ids.line(&asked, ids_ns),

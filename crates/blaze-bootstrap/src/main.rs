@@ -31,7 +31,8 @@ use blaze_bootstrap::codegen::emit_and_link;
 use blaze_bootstrap::error::{BootstrapError, fmt_msg};
 use blaze_bootstrap::front::{CompiledProgram, compile_reachable};
 use blaze_bootstrap::graph::{
-    bin_name_of, bootstrap_crates, build_ask, format_closure, format_missing_packages, select_target_bin, topo_sort,
+    ExtraCrateEnvs, StageEnvTable, WorkspaceFs, bin_name_of, bootstrap_crates, build_ask, compute_cli_stage_envs,
+    format_closure, format_missing_packages, select_target_bin, topo_sort,
 };
 use blaze_bootstrap::guarded::Buffer;
 use blaze_bootstrap::scope::{crate_index_of_unit, resolve_workspace, verify_workspace_scopes};
@@ -282,6 +283,7 @@ fn drive<'a>(
 
     let mut places: Vec<(String, SourcePlace<'a>)> = Vec::with_capacity(crates.crates.len());
     let mut envs: Vec<CrateEnv<'a>> = Vec::with_capacity(crates.crates.len());
+    let mut cli_indices: Vec<usize> = Vec::new();
     let mut loaded_packs: BTreeMap<u32, PackView<'a>> = BTreeMap::new();
     for (index, c) in crates.crates.iter().enumerate() {
         let env = crates.env_of(index, graph, bump).map_err(|err| {
@@ -320,7 +322,12 @@ fn drive<'a>(
                 envs.push(env);
                 let pkg = graph.units[u.index()].package;
                 match c.seen {
-                    blaze_expand::seen::SeenRoot::Member { .. } => SourcePlace::Disk(workspace_root.clone()),
+                    blaze_expand::seen::SeenRoot::Member { .. } => {
+                        if graph.units[u.index()].name.as_str() == "blaze-cli" {
+                            cli_indices.push(index);
+                        }
+                        SourcePlace::Disk(workspace_root.clone())
+                    }
                     blaze_expand::seen::SeenRoot::Package | blaze_expand::seen::SeenRoot::Git { .. } => {
                         let (pv, dir) = sources.files(pkg).map_err(|err| {
                             BootstrapError::UnitGraph(fmt_msg(format_args!("{err}"), alloc))
@@ -342,6 +349,21 @@ fn drive<'a>(
         places.push((prefix, place));
     }
 
+    // Supply build-script facts only to workspace units of the CLI package.
+    let workspace = StageWorkspace { root: &workspace_root, bump };
+    let vars: &'a [(&'a str, &'a str)] = if !cli_indices.is_empty()
+        && workspace.file_exists("crates/blaze-cli/Cargo.toml")?
+    {
+        let table: StageEnvTable<'a> = compute_cli_stage_envs(&workspace, bump)?;
+        table.vars
+    } else {
+        &[]
+    };
+    let extra_envs: ExtraCrateEnvs<'a> = ExtraCrateEnvs {
+        cli_indices: bump.alloc_slice_copy(&cli_indices),
+        vars,
+    };
+
     // Stage 4: Offline name resolution + expansion (`blaze-scope`).
     phase("resolve")?;
     let texts = OfflineTexts {
@@ -357,7 +379,7 @@ fn drive<'a>(
     if let Some(run) = guest {
         phase("jit")?;
         let result = blaze_bootstrap::front::with_lazy_front(
-            names, crates, &texts, bin_krate, arena, heap, &runner,
+            names, crates, &texts, &extra_envs, bin_krate, arena, heap, &runner,
             |entry, kind, front| {
                 jit::run(
                     front, entry, kind, bin_name, run.args.as_slice(),
@@ -381,7 +403,7 @@ fn drive<'a>(
         write_err(line).map_err(|err| BootstrapError::Io(fmt_msg(format_args!("stderr: {err}"), alloc)))
     };
     let compiled = compile_reachable(
-        names, crates, &texts, bin_krate, arena, check_items, heap, &runner, trace, &mut progress,
+        names, crates, &texts, &extra_envs, bin_krate, arena, check_items, heap, &runner, trace, &mut progress,
     );
     texts.check_reads()?;
     let Some(compiled) = compiled? else {
@@ -431,6 +453,64 @@ fn drive<'a>(
     ))
     .map_err(|err| BootstrapError::Io(fmt_msg(format_args!("stdout: {err}"), alloc)))?;
     phase("done").map(|()| 0)
+}
+
+struct StageWorkspace<'s, 'a> {
+    root: &'s Path,
+    bump: Bump<'a>,
+}
+
+impl<'a> WorkspaceFs<'a> for StageWorkspace<'_, 'a> {
+    type Bytes = Vec<u8>;
+
+    fn read_file(&self, path: &str) -> Result<Self::Bytes, BootstrapError<'a>> {
+        let full: PathBuf = self.root.join(path);
+        fs::read(&full).map_err(|err| BootstrapError::Io(fmt_msg(
+            format_args!("stage input {}: {err}", full.display()), self.bump.alloc(),
+        )))
+    }
+
+    fn file_exists(&self, path: &str) -> Result<bool, BootstrapError<'a>> {
+        let full: PathBuf = self.root.join(path);
+        present(&full, self.bump.alloc())
+    }
+
+    fn list_dir(&self, path: &str) -> Result<&'a [(&'a str, bool)], BootstrapError<'a>> {
+        let full: PathBuf = self.root.join(path);
+        let listing = fs::read_dir(&full).map_err(|err| BootstrapError::Io(fmt_msg(
+            format_args!("stage directory {}: {err}", full.display()), self.bump.alloc(),
+        )))?;
+        let mut rows: Vec<(&'a str, bool)> = Vec::new();
+        // Stage 0 exposes only the entries returned by the host's directory read.
+        #[cfg(mblaze)]
+        let listing = listing.flatten();
+        for entry in listing {
+            #[cfg(not(mblaze))]
+            let entry = entry.map_err(|err| BootstrapError::Io(fmt_msg(
+                format_args!("stage directory entry in {}: {err}", full.display()), self.bump.alloc(),
+            )))?;
+            let filename = entry.file_name();
+            #[cfg(mblaze)]
+            let name: String = filename.to_string_lossy().into_owned();
+            #[cfg(mblaze)]
+            let name = name.as_str();
+            #[cfg(not(mblaze))]
+            let name = filename.to_str().ok_or_else(|| BootstrapError::Io(fmt_msg(
+                format_args!("non-UTF-8 stage input in {}: {filename:?}", full.display()), self.bump.alloc(),
+            )))?;
+            let kind = entry.file_type().map_err(|err| BootstrapError::Io(fmt_msg(
+                format_args!("stage input {}: {err}", full.join(name).display()), self.bump.alloc(),
+            )))?;
+            #[cfg(not(mblaze))]
+            if !kind.is_dir() && !kind.is_file() {
+                return Err(BootstrapError::Io(fmt_msg(
+                    format_args!("invalid stage input type: {}", full.join(name).display()), self.bump.alloc(),
+                )));
+            }
+            rows.push((self.bump.alloc_str(name), kind.is_dir()));
+        }
+        Ok(self.bump.alloc_slice_copy(&rows))
+    }
 }
 
 fn resolve_manifest_root<'a>(

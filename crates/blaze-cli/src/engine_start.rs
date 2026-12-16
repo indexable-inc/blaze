@@ -4790,15 +4790,10 @@ mod tests {
         );
     }
 
-    /// Rule 23 causal test for `LazyDepCrateTable` + `body_ids` + `closed_crates_digest_of_list`:
-    /// under `check_for_start` (`StartScope::Bin`), `Standing::lazy_dep_bodies` is `true`,
-    /// `body_ids` classifies `app` as `Grain::Workspace` and `dep_lib` as `Grain::Dependency`
-    /// (`Runnable::locked`, non-`None` `dep_typed_key`, zero `NotRunnable::NoRow` failures).
-    /// Editing `dep_lib`'s body (same signature) moves BOTH `dep_typed_key` and
-    /// `closed_crates_digest_of_list` (Rule 21 invalidation), whereas editing `app`'s body leaves
-    /// BOTH invariant!
+    /// A Bin start checks scoped workspace dependencies eagerly. Editing the caller
+    /// leaves the callee row intact, while editing the callee invalidates it.
     #[test]
-    fn lazy_dep_body_ids_classifies_dep_as_dependency_and_invalidates_only_on_dep_edit() {
+    fn bin_start_keeps_workspace_dep_eager_and_invalidates_its_row_only_on_dep_edit() {
         use bstd::fs::{Content, Durable};
         use bstd::io::{Io, Limits, SimWorld};
         use bstd::mem::TASK_FRAME;
@@ -4871,7 +4866,7 @@ mod tests {
                     None,
                     None,
                     |mut standing, phases, _rng| {
-                        let lazy_flag = standing.lazy_dep_bodies;
+                        assert!(!standing.lazy_dep_bodies, "Bin starts must check scoped workspace dependencies eagerly");
                         // This simulated home starts empty. Only the previous start's
                         // post-callback flush can have installed a toolchain base.
                         let base_roots = standing.lent.roots().iter().filter(|(name, _)| name.starts_with("tool-base.")).count();
@@ -4887,46 +4882,37 @@ mod tests {
                         let found = crate::run_names::found_answered(&cx, &answered, crate::run_names::Owner::At(at), &mut *standing.store, &mut facts.bodies, &mut read, heap, frame)
                             .map_err(crate::CliError::RunNames)?;
                         let list = found.list().expect("crate list");
+                        let mut function_key = |pkg: &str, name: &str| {
+                            let idx = (0..list.len()).find(|&i| list.member(i) && list.package(i) == pkg).expect("pkg row");
+                            let key = list.key(idx);
+                            let input = (answered.names)(blaze_drive::key::crate_scope_name(&key)).expect("crate scope");
+                            let records = read.records(&cx, &mut *standing.store, &input, key, heap.alloc()).expect("crate records");
+                            let names = blaze_scope::names_record::NamesRecord::open(records.names_proof);
+                            let root = names.scope(names.root_module()).expect("root scope");
+                            let binding = root.get(blaze_surface::Namespace::Values, name).expect("function binding");
+                            blaze_ladder::front2::keys::checker_of(binding.def.key)
+                        };
+                        let app = function_key("app", "main");
+                        let dep = function_key("dep_lib", "used");
                         let asked = crate::run_ids::Asked::default();
                         let snap = standing.store.snapshot()?;
                         let ids = super::body_ids(&cx, &mut standing, list, &asked, snap.as_deref(), bump)?;
-
-                        let probe_key = |pkg: &str| -> blaze_typeck::ItemKey {
-                            let idx = (0..list.len()).find(|&i| list.member(i) && list.package(i) == pkg).expect("pkg row");
-                            let p = list.key(idx).prefix();
-                            blaze_typeck::ItemKey(u128::from_be_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], 0, 0, 0, 0, 0, 0, 0, 1]))
-                        };
-                        let app_probe = probe_key("app");
-                        let dep_probe = probe_key("dep_lib");
-                        let app_grain = ids.grain(app_probe).expect("app grain");
-                        let dep_grain = ids.grain(dep_probe).expect("dep grain");
-                        // `dep_lib` item must be immediately runnable via locked/CheckoutDep grain (never NoRow!).
-                        let _ = ids.runnable(dep_probe).expect("dep_lib item must be runnable via locked grain");
-                        let (dep_typed, _) = ids.lookup().dep_typed_key(dep_probe).expect("dep_lib item must have CAS dep_typed_key");
-
-                        let isa = crate::graph::TargetTriple::host().and_then(|t| t.emit_isa()).expect("host isa");
-                        let producer = standing.producers.get::<blaze_ids::producer::CodeBuilder>();
-                        let builder = crate::run_parent::builder_for(
-                            "2024",
-                            blaze_ladder::run::OverflowChecks::On,
-                            blaze_ladder::panic_strategy::of_profile(blaze_manifest::layout::panic::ProfilePanic::Unwind),
-                            producer,
-                            isa,
-                        )
-                        .expect("builder");
-                        let closed_digest = crate::test_cache::closed_crates_digest_of_list(&builder, list, &ids, &standing.tools, heap.alloc());
+                        assert_eq!(ids.grain(app), Some(crate::run_ids::Grain::Workspace));
+                        assert_eq!(ids.grain(dep), Some(crate::run_ids::Grain::Workspace));
+                        ids.runnable(dep).expect("dep_lib::used must be runnable");
+                        let dep_key = ids.workspace_body_key(dep).expect("dep_lib::used must have a workspace row");
                         let certificate = crate::start_list::Certificate::of_answer(&standing);
-                        Ok((certificate, standing.bodies_checked, base_roots, (lazy_flag, app_grain, dep_grain, dep_typed, closed_digest)))
+                        Ok((certificate, standing.bodies_checked, base_roots, dep_key))
                     },
                 )
             })
             .expect("check_for_start succeeds")
         };
 
-        let (cold, checked, cold_base, cold_ids) = probe_start();
+        let (cold, checked, cold_base, cold_dep) = probe_start();
         assert_eq!(cold_base, 0, "toolchain publication must wait until start returns");
         assert!(checked > 0, "cold Bin start must check main");
-        let (warm, rechecked, warm_base, warm_ids) = probe_start();
+        let (warm, rechecked, warm_base, warm_dep) = probe_start();
         assert_eq!(warm_base, 3, "the previous start must have published pointer, answer and reach roots");
         {
             let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
@@ -4937,27 +4923,19 @@ mod tests {
         }
         assert_eq!(warm, cold, "unchanged Bin start must retain the standing certificate");
         assert_eq!(rechecked, 0, "warm Bin start must not recheck bodies");
-        assert_eq!(warm_ids, cold_ids, "warm Bin start must recover the same run identities");
-        let (lazy1, app_g1, dep_g1, dep_key1, closed1) = cold_ids;
-        assert!(lazy1, "StartScope::Bin must set Standing::lazy_dep_bodies = true");
-        assert_eq!(app_g1, crate::run_ids::Grain::Workspace, "target package app must stay Grain::Workspace");
-        assert_eq!(dep_g1, crate::run_ids::Grain::Dependency, "non-target dep_lib must become Grain::Dependency");
+        assert_eq!(warm_dep, cold_dep, "warm Bin start must recover the same dep_lib::used row");
 
-        // Edit ONLY `app`'s body -> `dep_typed_key` AND `closed_crates_digest` MUST stay identical!
         let cx = io.cx(BUDGET, TASK_FRAME).expect("cx");
         let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
         write_at("ws/app/src/main.rs", b"fn main() { let x = dep_lib::used(); let _ = x + 1; }\n");
-        let (edited, _, _, (_, _, _, dep_key2, closed2)) = probe_start();
+        let (edited, _, _, after_app_edit) = probe_start();
         assert_ne!(edited, warm, "editing main must invalidate the standing certificate");
-        assert_eq!(dep_key1, dep_key2, "editing app must not invalidate dep_lib dep_typed_key");
-        assert_eq!(closed1, closed2, "editing app must not invalidate closed_crates_digest");
+        assert_eq!(after_app_edit, warm_dep, "editing main must preserve the dep_lib::used row");
 
-        // Edit ONLY `dep_lib::used`'s body (keeping signature identical: 42 -> 99) ->
-        // BOTH `dep_typed_key` AND `closed_crates_digest` MUST change (Rule 21)!
         let _ = io.need_clock().expect("clock").sleep(&cx, core::time::Duration::from_secs(2));
         write_at("ws/dep_lib/src/lib.rs", b"pub fn used() -> u32 { 99 }\npub fn dead_0() -> u32 { 0 }\n");
-        let (_, _, _, (_, _, _, dep_key3, closed3)) = probe_start();
-        assert_ne!(dep_key2, dep_key3, "editing dep_lib body must invalidate dep_lib dep_typed_key (Rule 21)");
-        assert_ne!(closed2, closed3, "editing dep_lib body must invalidate closed_crates_digest (Rule 21)");
+        let (dep_edited, _, _, after_dep_edit) = probe_start();
+        assert_ne!(dep_edited, edited, "editing dep_lib::used must invalidate the standing certificate");
+        assert_ne!(after_dep_edit, after_app_edit, "editing dep_lib::used must invalidate its workspace row");
     }
 }

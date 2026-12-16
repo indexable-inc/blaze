@@ -704,7 +704,7 @@ fn an_absent_workspace_body_is_refused_and_an_unknown_symbol_is_unknown() {
     let (calls, starts) = (Cell::new(0), Cell::new(0));
     let mut lazy = Lazy::new(&cx, ToyFront { calls: &calls, starts: &starts, clean: false, root: MAIN }, &mut folder, &mut store, builder(), alloc);
     match lazy.resolve(&symbol_of(MAIN)) {
-        Err(ParentError::NotChecked { function, symbol, why }) => {
+        Err(ParentError::NotChecked { function, path: None, symbol, why }) => {
             assert_eq!((function, symbol, why), (ItemKey(MAIN), symbol_of(MAIN).0, NotRunnable::Checked(Checked::Absent(Missing::NoRecord))));
         }
         other => panic!("an unchecked body was answered: {other:?}"),

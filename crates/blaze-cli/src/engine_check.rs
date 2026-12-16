@@ -27,7 +27,7 @@ mod groups;
 pub(crate) use groups::record_key as signature_group_key;
 mod publish;
 mod demand;
-use demand::{DeferredReason, DemandPlan, ReachableSourceFile, compute_reachable_body_names};
+use demand::{DemandPolicy, DemandPlan, ReachableSourceFile, compute_reachable_body_names};
 mod schedule;
 pub(crate) use schedule::{BodyEmitScheduler, BodyReadyStream, ReadyBodies, private_heads};
 pub(crate) use publish::frame_key as world_frame_key;
@@ -1856,10 +1856,8 @@ pub(crate) struct Standing<'r, 'm> {
     pub(crate) target: crate::graph::TargetTriple,
     /// True when the checkout came from a remote GitHub repo (`remote_checkout.rs`).
     pub(crate) is_remote: bool,
-    /// True when `check_for_start` skipped eager `Stage::Bodies` on non-target transitive
-    /// workspace dependency crates (`CheckScope::Bin`), so `engine_start::body_ids` classifies
-    /// those non-target workspace deps as `Place::CheckoutDep` (demand-driven via `SharedTyping`
-    /// + CAS-cached `dep_typed_key`).
+    /// Only export defers workspace dependency bodies to the walk. Runnable
+    /// binaries need RunIds rows for the full scoped workspace closure.
     pub(crate) lazy_dep_bodies: bool,
     pub(crate) defer_target_bodies: bool,
     pub(crate) eager_target_bodies_skipped: u32,
@@ -2085,8 +2083,8 @@ pub(crate) const DEFAULT_ENTRY_ITEMS: &[&str] = &["main"];
 pub(crate) enum CheckDemand<'f> {
     /// Thoroughly check every body in the selected workspace/test crates.
     AllWorkspaceBodies,
-    /// Check only bodies transitively reachable from `entry_crate` / `entry_root` and
-    /// `entry_items` (plus soundness roots).
+    /// Predict demand from the entry items and soundness roots. Runnable programs
+    /// retain every scoped body regardless of the prediction.
     ReachableFromEntry {
         entry_crate: &'f str,
         entry_root: &'f str,
@@ -2130,12 +2128,8 @@ impl<'f> CheckDemand<'f> {
     }
 }
 
-/// Whether this check defers eager `Stage::Bodies` on non-target transitive workspace dependency
-/// crates to demand-driven `SharedTyping` during `walk` (`blaze build`/`run`/`export` via
-/// `check_for_start` under `CheckScope::Bin` / `CheckScope::Export`, where `skip_lints == true`).
-///
-/// `blaze check` (`CheckScope::Whole`, `skip_lints == false`) and `blaze test` remain 100% eager
-/// across all checked crates (`CheckDemand::AllWorkspaceBodies`).
+/// Whether this request uses an entry-scoped partial certificate. Runnable
+/// binaries keep workspace dependencies eager even under this certificate.
 #[inline]
 pub(crate) fn is_lazy_dep_bodies(scope: CheckScope<'_>, skip_lints: bool) -> bool {
     CheckDemand::from_scope(scope, CheckLints::from_skip(skip_lints)).is_reachable_only()
@@ -3391,13 +3385,15 @@ fn open_abs_dir(cx: &Cx, fs: &bstd::fs::Fs, abs: &str) -> Result<Dir<ReadWrite>,
     })
 }
 
-/// Only v2 partial answers certify the selected bodies through
-/// replayability while leaving whole-body coverage clear. Tag the scope
-/// before the optional target suffix so scoped bases can still share rows.
+/// Older partial certificates may omit cold workspace bodies.
+const DEMAND_POLICY_VERSION: &str = "v3";
+
+/// Version the scope before the optional target suffix so scoped bases can share rows.
 fn partial_root<'a>(checkout: &str, scope: CheckScope<'_>, program: bool, frame: &'a Frame) -> blaze_own::String<&'a Frame> {
     let mut name = crate::engine_answer::scoped_root_name(checkout, scope, frame);
     if matches!(scope, CheckScope::Bin { .. } | CheckScope::Export { .. }) {
-        name.push_str(if program { "-reachable-v2" } else { "-target-v2" });
+        name.push_str(if program { "-catalog-" } else { "-target-" });
+        name.push_str(DEMAND_POLICY_VERSION);
     }
     name
 }
@@ -3872,7 +3868,7 @@ pub(crate) fn open_pinned_standing<R>(
         impl_shelf: &impl_shelf,
         target: place.target,
         is_remote: false,
-        lazy_dep_bodies: matches!(scope, CheckScope::Bin { .. }),
+        lazy_dep_bodies: false,
         defer_target_bodies: false,
         eager_target_bodies_skipped: 0,
         demand: CheckDemand::from_scope(scope, CheckLints::Skip),
@@ -5174,7 +5170,7 @@ fn check_and_open<R>(
                         impl_shelf: impl_shelf_dyn,
                         target: place.target,
                         is_remote,
-                        lazy_dep_bodies: is_lazy_dep_bodies(check_scope, skip_lints) && !checked.used_whole_root,
+                        lazy_dep_bodies: matches!(check_scope, CheckScope::Export { .. }) && skip_lints && !checked.used_whole_root,
                         defer_target_bodies: matches!(check_scope, CheckScope::Export { .. }) && !checked.used_whole_root,
                         eager_target_bodies_skipped: checked.eager_target_bodies_skipped,
                         demand: if checked.used_whole_root { CheckDemand::AllWorkspaceBodies } else { CheckDemand::from_scope(check_scope, CheckLints::from_skip(skip_lints)) },
@@ -7514,7 +7510,7 @@ fn checking<'f, 's: 'f>(
                     external_files: &skipped.external,
                 },
                 &mut planned, check_scope, unsafe_policy, reach, eager_bodies.as_ref(), frame, heap,
-            )?;
+            );
             if scoped.is_some() && !skipped.files.is_empty() {
                 planned.retain(|one| !(matches!(one.name.kind, Kind::Signature | Kind::Lint) && skipped.files.binary_search(&one.file).is_ok()));
             }
@@ -8051,7 +8047,7 @@ fn checking<'f, 's: 'f>(
                     external_files: &skipped.external,
                 },
                 &mut planned, check_scope, unsafe_policy, reach, eager_bodies.as_ref(), frame, heap,
-            )?;
+            );
             if scoped.is_some() && !skipped.files.is_empty() {
                 planned.retain(|one| !(matches!(one.name.kind, Kind::Signature | Kind::Lint) && skipped.files.binary_search(&one.file).is_ok()));
             }
@@ -8145,6 +8141,7 @@ fn checking<'f, 's: 'f>(
     if let Some(last) = stored.as_ref().filter(|_| ready_woken.is_none()) {
         let mut scope_children = Vec::new_in(heap.alloc());
         let mut producers = Producers::new(heap.shared());
+        let mut moved = (choose_base == StoredBase::ToolsMoved).then(crate::engine_ready_edit::MovedRows::default);
         for task in planned.iter() {
             let name = task.name;
             let unit = name.kind == Kind::ImplBucket && !store.is_toolchain(name);
@@ -8169,6 +8166,15 @@ fn checking<'f, 's: 'f>(
                         })?;
                 }
             }
+            // Before edits, start.row_facts(name) reads exactly this header. Count
+            // changed keys here, even when producer repair also enters the task.
+            let key_moved = row.facts.key != tools.key(name, &task.source);
+            if key_moved {
+                trace.key_moved += 1;
+                if let Some(counts) = &mut moved {
+                    counts.record(name.kind);
+                }
+            }
             if !producers.backed(last, name, row.facts, row.record)? {
                 trace.missing += 1;
                 trace.first_missing.get_or_insert(name);
@@ -8177,8 +8183,7 @@ fn checking<'f, 's: 'f>(
                 start.owed_tasks.insert(name, *task);
                 repair_files.insert(task.file);
                 uncovered.push(name);
-            } else if row.facts.key != tools.key(name, &task.source) {
-                trace.key_moved += 1;
+            } else if key_moved {
                 // Wake already compares the outline and checkout read for each edited file.
                 if scoped_plan && !matches!(name.kind, Kind::FileItems | Kind::Given) {
                     uncovered.push(name);
@@ -8188,6 +8193,7 @@ fn checking<'f, 's: 'f>(
                 trace.overlap += 1;
             }
         }
+        trace.moved_rows = moved;
     }
     // The edit's files, in a frame of their own ([`own_frame`]).
     let (mut files, kept_files, retired_files) = own_frame(|| {
@@ -10369,8 +10375,8 @@ impl<'r> ServeFound<'_, 'r> {
         self.served.get().map_or(self.body_plan, |served| served.body_plan.as_ref())
     }
 
-    fn reachable(&self) -> Option<&[Name]> {
-        self.current_plan().map(|plan| plan.reachable.as_slice())
+    fn priority(&self) -> Option<&[Name]> {
+        self.current_plan().map(|plan| plan.priority.as_slice())
     }
 }
 
@@ -10462,13 +10468,13 @@ fn plan_demand<'a>(
     eager_bodies: Option<&ScopedUnits>,
     frame: &Frame,
     heap: &'static blaze_own::Heap,
-) -> Result<(Option<DemandPlan<'a>>, crate::lazy_demand::LazyDemandCounts), CliError> {
+) -> (Option<DemandPlan<'a>>, crate::lazy_demand::LazyDemandCounts) {
     if unsafe_policy.forbids_non_blessed() {
         for task in planned.iter_mut().filter(|task| task.name.kind == Kind::BodyCheck) {
             task.source = crate::engine_bodies::source_with_unsafe_policy(task.source, unsafe_policy);
         }
     }
-    let plan = plan_start_bodies(ctx, planned, scope, reach, eager_bodies, frame, heap)?;
+    let plan = plan_start_bodies(ctx, planned, scope, reach, eager_bodies, frame, heap);
     // Method selection and vtables can need signatures in modules whose
     // names never occur in the entry file. Keep the program's heads intact.
     let counts = if ctx.program && matches!(scope, CheckScope::Bin { .. }) {
@@ -10476,7 +10482,7 @@ fn plan_demand<'a>(
     } else {
         prune_lazy_demand_heads(ctx, planned)
     };
-    Ok((plan, counts))
+    (plan, counts)
 }
 
 /// Partition the complete production task set before removing any task. A missing plan means
@@ -10489,11 +10495,11 @@ fn plan_start_bodies<'a>(
     eager_bodies: Option<&ScopedUnits>,
     frame: &Frame,
     heap: &'static blaze_own::Heap,
-) -> Result<Option<DemandPlan<'a>>, CliError> {
+) -> Option<DemandPlan<'a>> {
     let CheckDemand::ReachableFromEntry { entry_root, entry_items, .. } = ctx.demand else {
-        return Ok(None);
+        return None;
     };
-    let export = matches!(scope, CheckScope::Export { .. });
+    let policy = DemandPolicy::select(scope, ctx.program);
     let target = if let CheckScope::Export { package, root } = scope {
         ctx.list.and_then(|list| ScopedUnits::of_target_package(
             CheckScope::Bin { package, root }, list, ctx.scoped, heap.alloc(),
@@ -10501,46 +10507,30 @@ fn plan_start_bodies<'a>(
     } else {
         None
     };
-    let units = if ctx.program && !export { ctx.scoped } else { target.as_ref().or(eager_bodies) };
+    let units = policy.eager_units(ctx.scoped, target.as_ref(), eager_bodies);
     let ranks = eager_rank_mask(ctx.list, reach, units, frame);
     // A file can supply many bodies and views. Scan its ranks once by stable
     // file name. Unranked files are neither dependencies nor entry sources.
     let mut eager_files = blaze_own::BTreeMap::new_in(frame);
     if let (Some(reach), Some(ranks)) = (reach, ranks.as_deref()) {
         let body_files = planned.iter().filter(|task| task.name.kind == Kind::BodyCheck).map(|task| task.file);
-        let sources = ctx.outlined.iter().filter(|one| !export && !crate::data_include::is_data(one.edition));
+        let sources = ctx.outlined.iter().filter(|one| policy.predicts_entry() && !crate::data_include::is_data(one.edition));
         for file in sources.map(|one| one.name).chain(body_files) {
             eager_files.entry(file).or_insert_with(|| {
                 (!reach.ranks(file).is_empty()).then(|| file_in_eager_ranks(reach, ranks, file))
             });
         }
     }
-    let entry = match (export, reach, ranks.as_deref()) {
-        (false, Some(reach), Some(_)) => entry_tasks(ctx.cx, ctx.root, reach, &eager_files, ctx.outlined, entry_root, entry_items, frame, heap),
-        _ => None,
+    let entry = if policy.predicts_entry() && ranks.is_some() {
+        reach.and_then(|reach| entry_tasks(ctx.cx, ctx.root, reach, &eager_files, ctx.outlined, entry_root, entry_items, frame, heap))
+    } else {
+        None
     };
-    if ctx.program && !export && entry.is_none() && planned.iter().any(|task| task.name.kind == Kind::BodyCheck) {
-        return Err(CliError::Text {
-            what: "cannot establish binary body demand from the selected crate, entry roots and verified source outlines (engine_check.rs entry_tasks)",
-        });
-    }
-    let plan = DemandPlan::from_tasks(planned, *planned.allocator(), |task| {
-        if eager_files.get(&task.file) == Some(&Some(false)) {
-            return (false, Some(DeferredReason::Dependency));
-        }
-        if export {
-            return (false, Some(DeferredReason::ExportWalk));
-        }
-        // A failed outline/source proof retains every target body. Only positively mapped,
-        // unvisited items can be classified as cold.
-        let Some((roots, cold)) = &entry else { return (false, None) };
-        (roots.binary_search(&task.name).is_ok(), cold.binary_search(&task.name).is_ok().then_some(DeferredReason::ColdTarget))
-    });
-    debug_assert!(plan.roots.iter().all(|name| plan.reachable.binary_search(name).is_ok()));
-    #[cfg(test)]
-    r4_tests::reachability::observe_plan(&plan, planned);
-    planned.retain(|task| task.name.kind != Kind::BodyCheck || plan.reachable.binary_search(&task.name).is_ok());
-    Ok(Some(plan))
+    Some(policy.filter_tasks(
+        planned,
+        entry.as_ref().map(|(roots, cold)| (roots.as_slice(), cold.as_slice())),
+        |file| eager_files.get(&file) == Some(&Some(false)),
+    ))
 }
 
 /// Shared inputs for body and head demand.
@@ -12014,7 +12004,7 @@ where
         let scratch = Frame::new(bstd::mem::Tag::Query)
             .map_err(|_| CliError::Text { what: "the check schedule frame could not be reserved (engine_check.rs)" })?;
         let index = ScopeIndex::build(list, rq.scoped, rq.outlined, rq.planned, rq.handles.found, heap.alloc(), &scratch)?;
-        let schedule = schedule::Schedule::new(&index, list, rq.outlined, rq.planned, rq.serve.reachable(), heap.alloc(), &scratch)?;
+        let schedule = schedule::Schedule::new(&index, list, rq.outlined, rq.planned, rq.serve.priority(), heap.alloc(), &scratch)?;
         stage.set_dispatch_ranks(|name| schedule.name_rank(name));
         *consumers = Some((index, schedule));
     }
@@ -12133,7 +12123,7 @@ where
     let mut reachable = SVec::new_in(at_phase);
     let serve = rq.serve;
     let priority = if phase.stage == Stage::Bodies {
-        serve.reachable()
+        serve.priority()
     } else if phase.stage == Stage::Heads && serve.demand.is_reachable_only()
         && let Some((_, schedule)) = consumers.as_ref()
     {
@@ -12566,7 +12556,7 @@ fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
             external_files: &external_now,
         },
         &mut plan_now, serve.scope, serve.unsafe_policy, reach, serve.eager_bodies, &scratch, rq.heap,
-    )?;
+    );
     serve.lazy_demand.set(Some(served_lazy_demand));
     // A pending candidate may stand or disappear. Only a surviving dirty
     // root guarantees that consider() will actually enter a Bodies batch.
@@ -12639,7 +12629,7 @@ fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
     serve.served.set(Served { body_plan, outlined: merged, planned, places, probes }).map_err(|_| EngineCheckError::Twice { task: first })?;
     let served = serve.served.get().ok_or(EngineCheckError::MissingEntry { task: first, table: Table::FoundServed, key: first })?;
     if let Some(schedule) = schedule.as_deref_mut() {
-        schedule.promote_reachable(serve.reachable())?;
+        schedule.promote_reachable(serve.priority())?;
     }
     // 4. Each affected file in name order: dropped, filed, or planned again.
     let tasks = Tasks { outlined: &served.outlined };
@@ -12665,7 +12655,7 @@ fn serve_found<'d, 'f: 'm, 'r, 's, 'w, 'm>(
             continue;
         }
         if (now != before || upgraded_file) && let Some(schedule) = schedule.as_deref_mut() {
-            schedule.admit_file(file, now, &served.outlined, serve.reachable(), place.map(|p| p.unit), &scratch)?;
+            schedule.admit_file(file, now, &served.outlined, serve.priority(), place.map(|p| p.unit), &scratch)?;
         }
         // A newly found file needs its outline and heads immediately. Its
         // new transitive bodies join the same admission batch as swept files.
@@ -13332,6 +13322,7 @@ struct CheckTrace {
     missing: usize,
     first_missing: Option<Name>,
     key_moved: usize,
+    moved_rows: Option<crate::engine_ready_edit::MovedRows>,
     causes: Option<[usize; 5]>,
 }
 
@@ -13356,6 +13347,9 @@ impl fmt::Display for CheckTrace {
         writeln!(out, "scope: overlap={}/{} units, uncovered={} tasks, missing producers={}", self.overlap, self.units, self.uncovered, self.missing)?;
         if let Some(name) = self.first_missing {
             writeln!(out, "first missing producer: {name:?}")?;
+        }
+        if let Some(rows) = &self.moved_rows {
+            writeln!(out, "{rows}")?;
         }
         let Some([new, key, read, owed, inline]) = self.causes else {
             return writeln!(out, "tasks entered because: finish pending, {} planned keys moved", self.key_moved);
@@ -14400,7 +14394,7 @@ fn ready_pre_heads<'f: 'm, 'r, 'm>(
         }
     }
 
-    // Ready runs heads before Drive exists. Use the same producer edges and all reachable
+    // Ready runs heads before Drive exists. Use the same producer edges and predicted
     // body roots as the phase scheduler. Standing prerequisites need no special handling.
     let schedule = if let Some(plan) = body_plan
         && let Some(list) = names_stage.and_then(|stage| stage.names.as_ref()).map(|world| world.list())
@@ -14408,7 +14402,7 @@ fn ready_pre_heads<'f: 'm, 'r, 'm>(
         let scratch = Frame::new(bstd::mem::Tag::Query)
             .map_err(|_| CliError::Text { what: "could not reserve the Ready head schedule frame" })?;
         let index = ScopeIndex::build(list, scoped, outlined, planned, found_places, heap.alloc(), &scratch)?;
-        Some(schedule::Schedule::new(&index, list, outlined, planned, Some(&plan.reachable), heap.alloc(), &scratch)?)
+        Some(schedule::Schedule::new(&index, list, outlined, planned, Some(&plan.priority), heap.alloc(), &scratch)?)
     } else {
         None
     };
@@ -14771,7 +14765,7 @@ fn ready_drive<'d, 'f: 'm, 'r, 's, 'w, 'm>(
         crate::engine_names::NamesInputs::stood(stage, crate::engine_names::Stood { pages, missing: &names_missing })
     });
     let body_tool = tools.of(Name { kind: Kind::BodyCheck, subject: blaze_ids::ContentId([0; 32]) });
-    let handles = crate::engine_bodies::Handles { root: rq.root, env, graph: rq.graph, names: names_inputs, outlined: rq.outlined, workers: rq.workers, clock: rq.phases.clock(), board: rq.board, tool: body_tool, scoped: rq.scoped, reachable: rq.serve.reachable() };
+    let handles = crate::engine_bodies::Handles { root: rq.root, env, graph: rq.graph, names: names_inputs, outlined: rq.outlined, workers: rq.workers, clock: rq.phases.clock(), board: rq.board, tool: body_tool, scoped: rq.scoped, reachable: rq.serve.priority() };
     // The crates' impl tables, overlaid with any `ImplBucket` entered in `ready_pre_heads`,
     // lazily paging all standing crates in place from CAS mmap.
     let entered_impl_bucket = pre_heads.iter().any(|one| one.done.name.kind == Kind::ImplBucket);
@@ -19629,29 +19623,27 @@ mod r4_tests {
     }
 
     #[test]
-    fn program_demand_crosses_workspace_crates_and_skips_dead_siblings() {
+    fn program_demand_crosses_workspace_crates_and_retains_dead_siblings() {
         let check = |workers| {
             let io = Io::simulated(SimWorld::new(248, Limits::USUAL));
             let toolchain = install_test_shelf(&io);
             seed_binary_dependency(&io, "ws", "\
 pub fn value() -> u32 { leaf() }
 fn leaf() -> u32 { 7 }
-pub fn later() -> u32 { broken() }
-fn broken() -> u32 { true }
-fn unused() -> u32 { false }
+pub fn later() -> u32 { private() }
+fn private() -> u32 { 11 }
+fn unused() -> u32 { 13 }
 ");
             let scope = CheckScope::Bin { package: "app", root: "app/src/main.rs" };
             let (errors, checked) = run_check_mode(&io, "ws", toolchain, scope, true, None, workers, true);
             assert_eq!((errors, checked.failures), (0, 0));
-            assert_eq!((checked.bodies_checked, checked.bodies_skipped_unreachable), (3, 3));
+            assert_eq!((checked.bodies_checked, checked.bodies_skipped_unreachable), (6, 0));
 
-            // Only the caller changes. The previously skipped dependency and its
-            // private callee must now be checked, leaving the second error cold.
+            // The dependency already holds both rows when the caller starts using later.
             io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
             write_file(&io, "app/src/main.rs", "fn main() { dep::value(); dep::later(); }\n");
             let (errors, edited) = run_check_mode(&io, "ws", toolchain, scope, true, None, workers, true);
-            assert!(errors > 0, "the transitive callee in the untouched dependency returns bool");
-            assert_eq!(edited.bodies_skipped_unreachable, 1);
+            assert_eq!((errors, edited.failures, edited.bodies_skipped_unreachable), (0, 0, 0));
             assert!(!edited.certified);
             (errors, edited.records.digest(), edited.stored.expect("edited publication").root)
         };
@@ -19659,26 +19651,19 @@ fn unused() -> u32 { false }
     }
 
     #[test]
-    fn program_demand_reports_a_newly_reachable_borrow_error_in_an_unchanged_module() {
+    fn program_demand_reports_a_borrow_error_in_an_uncalled_module() {
         let check = |workers| {
             let (io, toolchain) = seed_demand_bin("mod helper;\nfn main() {}\n");
             write_file(&io, "src/helper.rs", "\
 pub fn live() -> u32 { conflict() }
 fn conflict() -> u32 { let mut x = 1u32; let r1 = &mut x; let r2 = &mut x; *r1 = 2; *r2 = 3; x }
-fn unused() -> u32 { true }
+fn unused() -> u32 { 7 }
 ");
-            let (errors, cold) = run_check_mode(&io, "ws", toolchain, DEMAND_BIN, true, None, workers, true);
-            assert_eq!((errors, cold.failures, cold.bodies_checked, cold.bodies_skipped_unreachable), (0, 0, 1, 3));
-            io.with_sim(|sim| sim.advance(core::time::Duration::from_secs(2))).expect("advance simulated clock");
-            write_file(&io, "src/main.rs", "mod helper;\nfn main() { helper::live(); }\n");
-            ADMITTED_BODIES.set(0);
-            let phases = Some(crate::engine_ready_edit::Driver::Phases);
-            let (errors, edited) = run_check_mode(&io, "ws", toolchain, DEMAND_BIN, true, phases, workers, true);
-            assert_eq!(ADMITTED_BODIES.get(), 2, "a changed main opens the previously cold module");
+            let (errors, checked) = run_check_mode(&io, "ws", toolchain, DEMAND_BIN, true, None, workers, true);
             assert!(errors > 0, "overlapping mutable loans in helper::conflict must fail");
-            assert_eq!(edited.bodies_skipped_unreachable, 1);
-            assert!(!edited.certified);
-            (errors, edited.records.digest(), edited.stored.expect("edited publication").root)
+            assert_eq!(checked.bodies_skipped_unreachable, 0);
+            assert!(!checked.certified);
+            (errors, checked.records.digest())
         };
         assert_eq!(check(core::num::NonZeroU32::MIN), check(core::num::NonZeroU32::new(4).expect("four workers")));
     }
@@ -20009,22 +19994,25 @@ test = false
         for i in 1..100 {
             writeln!(source, "fn unused_{i}() {{}}").expect("write fixture");
         }
-        let (io, toolchain, partial) = check_cold_binary(&source, core::num::NonZeroU32::MIN);
+        let (io, toolchain) = seed_demand_bin(&source);
+        let workers = core::num::NonZeroU32::MIN;
+        let (errors, partial) = run_check_mode(&io, "ws", toolchain, DEMAND_BIN, true, None, workers, false);
+        assert_eq!((errors, partial.failures), (0, 0));
         assert_eq!((partial.bodies_checked, partial.bodies_skipped_unreachable), (1, 100));
 
         // Hit the partial certificate before widening coverage, without changing a source byte.
-        let (errors, warm) = run_check_mode(&io, "ws", toolchain, DEMAND_BIN, true, None, core::num::NonZeroU32::MIN, true);
+        let (errors, warm) = run_check_mode(&io, "ws", toolchain, DEMAND_BIN, true, None, workers, false);
         assert_eq!((errors, warm.failures, warm.certified), (0, 0, true));
-        let (errors, all) = run_check_mode(&io, "ws", toolchain, CheckScope::Whole, false, None, core::num::NonZeroU32::MIN, true);
+        let (errors, all) = run_check_mode(&io, "ws", toolchain, DEMAND_BIN, true, None, workers, true);
         assert!(!all.certified);
         assert_eq!(all.bodies_skipped_unreachable, 0);
-        assert!(errors > 0, "whole check must diagnose the bool returned from broken");
-        assert!(all.ready_bodies.is_none(), "a failed exhaustive build must discard its staged front");
+        assert!(errors > 0, "runnable binary must diagnose the bool returned from broken");
+        assert!(all.ready_bodies.is_none(), "a failed program build must discard its staged front");
     }
 
     std::thread_local! {
         // Count actual Engine admissions on the coordinator. Final row counts alone
-        // would also pass if all four live functions were planned up front.
+        // would also pass if all retained bodies were planned up front.
         pub(super) static ADMITTED_BODIES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     }
 
@@ -20040,34 +20028,32 @@ fn main() { branches::left(); branches::right(); }
             write_file(&io, "src/branches.rs", "\
 pub fn left() { crate::common::shared(false); }
 pub fn right() { crate::common::shared(true); }
-fn unused() -> u32 { true }
+fn unused() -> u32 { 0 }
 ");
             write_file(&io, "src/common.rs", "pub fn shared(stop: bool) { if !stop { shared(true); } }\n");
-            write_file(&io, "src/cold.rs", "pub fn broken() -> u32 { false }\n");
+            write_file(&io, "src/cold.rs", "pub fn spare() -> u32 { 1 }\n");
 
             ADMITTED_BODIES.set(0);
             let phases = Some(crate::engine_ready_edit::Driver::Phases);
             let (errors, partial) = run_check_mode(&io, "ws", toolchain, DEMAND_BIN, true, phases, workers, true);
             assert_eq!((errors, partial.failures, partial.certified), (0, 0, false));
-            assert_eq!(ADMITTED_BODIES.get(), 3, "left, right and their shared recursive callee");
-            assert_eq!((partial.bodies_checked, partial.bodies_skipped_unreachable), (4, 2));
+            assert_eq!(ADMITTED_BODIES.get(), 5, "three transitive callees plus both cold bodies");
+            assert_eq!((partial.bodies_checked, partial.bodies_skipped_unreachable), (6, 0));
 
             let (errors, warm) = run_check_mode(&io, "ws", toolchain, DEMAND_BIN, true, None, workers, true);
             assert_eq!((errors, warm.failures, warm.certified), (0, 0, true));
             let (errors, all) = run_check_mode(&io, "ws", toolchain, CheckScope::Whole, false, None, workers, true);
             assert!(!all.certified);
             assert_eq!(all.bodies_skipped_unreachable, 0);
-            assert!(errors > 0, "the exhaustive check must expose the cold type errors");
-            assert!(all.early_jit.is_none() && all.ready_bodies.is_none(), "discard failed attempt");
-            assert!(all.stored.is_none(), "never publish a failed JIT frontend answer");
-            assert_eq!(ADMITTED_BODIES.get(), 3, "neither certificate reuse nor exhaustive checking admits callees");
+            assert_eq!((errors, all.failures), (0, 0));
+            assert_eq!(ADMITTED_BODIES.get(), 5, "neither certificate reuse nor exhaustive checking admits callees");
             (partial.records.digest(), partial.stored.expect("partial publication").root)
         };
         assert_eq!(check(core::num::NonZeroU32::MIN), check(core::num::NonZeroU32::new(4).expect("four workers")));
     }
 
     #[test]
-    fn binary_demand_follows_calls_through_trait_method_static_and_const() {
+    fn binary_demand_keeps_trait_method_static_const_and_cold_function() {
         let source = "\
 fn main() { a(); }
 fn a() -> u32 { b() }
@@ -20077,11 +20063,11 @@ trait Read { fn read(&self) -> u32; }
 impl Read for Reader { fn read(&self) -> u32 { VALUE } }
 static VALUE: u32 = INITIAL;
 const INITIAL: u32 = 7;
-fn unused() -> u32 { true }
+fn unused() -> u32 { 0 }
 ";
         for workers in [core::num::NonZeroU32::MIN, core::num::NonZeroU32::new(4).expect("four workers")] {
             let (_, _, checked) = check_cold_binary(source, workers);
-            assert_eq!((checked.bodies_checked, checked.bodies_skipped_unreachable), (6, 1));
+            assert_eq!((checked.bodies_checked, checked.bodies_skipped_unreachable), (7, 0));
         }
     }
 }

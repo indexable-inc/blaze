@@ -376,6 +376,20 @@ fn reached_type_keeps_foreign_callbacks_without_local_calls() {
 }
 
 #[test]
+fn reachability_follows_union_calls_and_grouped_self_aliases() {
+    // Only the alias reaches Bar, and only Bar's foreign impl reaches callback.
+    let text = "
+        mod foo { pub struct Bar; }
+        use foo::Bar::{self as Baz};
+        impl dep::Callback for foo::Bar { fn callback(&self) {} }
+        fn union(x: u32) -> u32 { x }
+        fn unused() {}
+        fn main() { let _: Option<Baz> = None; union(1); }
+    ";
+    assert_outline_demand(text, &["main"], &["union", "callback"], &["unused"]);
+}
+
+#[test]
 fn impl_demand_follows_header_aliases_and_associated_types() {
     let text = "
         mod m { pub struct Live; }
@@ -637,6 +651,8 @@ pub(in crate::engine_check) fn observe_plan(
     plan: &super::super::demand::DemandPlan<'_>,
     planned: &[blaze_engine::Planned],
 ) {
+    use super::super::demand::{BodySlotState, DeferredReason};
+
     if OBSERVE.get() != Some(Observe::Plan) || !planned.iter().any(|p| p.name.kind == blaze_drive::Kind::BodyCheck) {
         return;
     }
@@ -644,26 +660,24 @@ pub(in crate::engine_check) fn observe_plan(
     let chain = chain_names(planned);
     assert_eq!(plan.roots.as_slice(), &[chain[0].0]);
     assert_eq!(plan.reachable.len(), 3);
-    assert_eq!(plan.deferred.len(), 2);
+    let slots = plan.catalog.slots.as_slice();
+    assert_eq!(slots.len(), chain.len());
     assert!(plan.reachable.windows(2).all(|pair| pair[0] < pair[1]));
-    assert!(plan.deferred.windows(2).all(|pair| pair[0].name < pair[1].name));
+    assert!(slots.windows(2).all(|pair| pair[0].name < pair[1].name));
     assert_eq!(planned.iter().filter(|p| p.name.kind == blaze_drive::Kind::BodyCheck).count(), chain.len());
-    let frame = Frame::new(bstd::mem::Tag::Query).expect("plan index");
-    let mut by_name = blaze_own::BTreeMap::new_in(&frame);
-    for task in planned {
-        if task.name.kind == blaze_drive::Kind::BodyCheck {
-            assert!(by_name.insert(task.name, task).is_none());
-        }
-    }
     for (at, (body, _)) in chain.into_iter().enumerate() {
-        assert!(by_name.contains_key(&body));
+        let original = planned.iter().find(|task| task.name == body).expect("planned body");
+        let slot = slots.iter().find(|slot| slot.name == body).expect("catalog body");
+        assert_eq!((slot.file, slot.source), (original.file, original.source));
         assert_eq!(plan.reachable.contains(&body), at < 3);
-        assert_eq!(plan.deferred.iter().any(|d| d.name == body), at >= 3);
-    }
-    for deferred in &plan.deferred {
-        assert_eq!(deferred.reason, super::super::demand::DeferredReason::ColdTarget);
-        let original = by_name.get(&deferred.name).expect("deferred task");
-        assert_eq!((deferred.file, deferred.source), (original.file, original.source));
+        let expected = if at == 0 {
+            BodySlotState::EagerRoot
+        } else if at < 3 {
+            BodySlotState::PredictedReachable
+        } else {
+            BodySlotState::Deferred(DeferredReason::ColdTarget)
+        };
+        assert_eq!(slot.state, expected);
     }
 }
 

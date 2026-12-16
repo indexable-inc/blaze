@@ -1,8 +1,7 @@
 //! Request-local body demand. The outline walk operates on base names. Only production
 //! tasks, with their concrete views and source keys, enter the final partition.
-use super::{Frame, Kind, Name, Planned, SVec, SharedAlloc};
+use super::{CheckScope, Frame, Kind, Name, Planned, SVec, ScopedUnits, SharedAlloc};
 use blaze_ids::ContentId;
-use crate::lazy_demand::is_rust_keyword;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DeferredReason {
@@ -12,60 +11,187 @@ pub(super) enum DeferredReason {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct DeferredBody {
+pub(super) enum DemandPolicy {
+    RunnableProgram,
+    ExportWalk,
+    ScopedCheck,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BodySlotState {
+    EagerRoot,
+    PredictedReachable,
+    ColdRetained,
+    Deferred(DeferredReason),
+}
+
+impl DemandPolicy {
+    pub(super) fn select(scope: CheckScope<'_>, program: bool) -> Self {
+        if matches!(scope, CheckScope::Export { .. }) {
+            Self::ExportWalk
+        } else if program {
+            Self::RunnableProgram
+        } else {
+            Self::ScopedCheck
+        }
+    }
+
+    pub(super) fn eager_units<'a>(
+        self,
+        scoped: Option<&'a ScopedUnits>,
+        target: Option<&'a ScopedUnits>,
+        eager: Option<&'a ScopedUnits>,
+    ) -> Option<&'a ScopedUnits> {
+        match self {
+            Self::RunnableProgram => scoped,
+            Self::ExportWalk => target.or(eager),
+            Self::ScopedCheck => eager,
+        }
+    }
+
+    pub(super) fn predicts_entry(self) -> bool {
+        self != Self::ExportWalk
+    }
+
+    pub(super) fn filter_tasks<'a>(
+        self,
+        planned: &mut SVec<'a, Planned>,
+        prediction: Option<(&[Name], &[Name])>,
+        dependency: impl Fn(Name) -> bool,
+    ) -> DemandPlan<'a> {
+        let plan = DemandPlan::from_tasks(planned, *planned.allocator(), self, prediction, dependency);
+        debug_assert!(plan.roots.iter().all(|name| plan.reachable.binary_search(name).is_ok()));
+        #[cfg(test)]
+        super::r4_tests::reachability::observe_plan(&plan, planned);
+        planned.retain(|task| task.name.kind != Kind::BodyCheck || plan.reachable.binary_search(&task.name).is_ok());
+        plan
+    }
+
+    fn classify(self, name: Name, dependency: bool, prediction: Option<(&[Name], &[Name])>) -> BodySlotState {
+        if dependency {
+            return BodySlotState::Deferred(DeferredReason::Dependency);
+        }
+        let unvisited = match self {
+            Self::RunnableProgram => BodySlotState::ColdRetained,
+            Self::ScopedCheck => BodySlotState::Deferred(DeferredReason::ColdTarget),
+            Self::ExportWalk => return BodySlotState::Deferred(DeferredReason::ExportWalk),
+        };
+        let Some((roots, cold)) = prediction else {
+            return BodySlotState::ColdRetained;
+        };
+        if roots.binary_search(&name).is_ok() {
+            BodySlotState::EagerRoot
+        } else if cold.binary_search(&name).is_err() {
+            BodySlotState::PredictedReachable
+        } else {
+            unvisited
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct BodySlot {
     pub(super) name: Name,
     pub(super) file: Name,
     pub(super) source: ContentId,
-    pub(super) reason: DeferredReason,
+    pub(super) state: BodySlotState,
+}
+
+pub(super) struct BodyCatalog<'a> {
+    pub(super) slots: SVec<'a, BodySlot>,
 }
 
 pub(super) struct DemandPlan<'a> {
-    /// The entry and soundness seeds, before following references.
+    pub(super) catalog: BodyCatalog<'a>,
+    /// Sorted projections of the catalog. Only reachable controls membership.
     pub(super) roots: SVec<'a, Name>,
-    /// Every retained body is a direct scheduler root, including transitive callees.
+    pub(super) priority: SVec<'a, Name>,
     pub(super) reachable: SVec<'a, Name>,
-    pub(super) deferred: SVec<'a, DeferredBody>,
 }
 
 impl<'a> DemandPlan<'a> {
-    pub(super) fn from_tasks(
+    fn from_tasks(
         planned: &[Planned],
         alloc: SharedAlloc<'a>,
-        classify: impl Fn(&Planned) -> (bool, Option<DeferredReason>),
+        policy: DemandPolicy,
+        prediction: Option<(&[Name], &[Name])>,
+        dependency: impl Fn(Name) -> bool,
     ) -> Self {
-        let mut roots = SVec::new_in(alloc);
-        let mut reachable = SVec::new_in(alloc);
-        let mut deferred = SVec::new_in(alloc);
+        let mut slots = SVec::new_in(alloc);
         for task in planned.iter().filter(|task| task.name.kind == Kind::BodyCheck) {
-            let (root, reason) = classify(task);
-            if let Some(reason) = reason {
-                deferred.push(DeferredBody { name: task.name, file: task.file, source: task.source, reason });
-            } else {
-                reachable.push(task.name);
-                if root {
-                    roots.push(task.name);
-                }
-            }
+            slots.push(BodySlot {
+                name: task.name,
+                file: task.file,
+                source: task.source,
+                state: policy.classify(task.name, dependency(task.file), prediction),
+            });
         }
-        roots.sort_unstable();
-        roots.dedup();
-        reachable.sort_unstable();
-        reachable.dedup();
-        deferred.sort_unstable_by_key(|body| body.name);
-        deferred.dedup_by_key(|body| body.name);
-        Self { roots, reachable, deferred }
+        slots.sort_unstable_by_key(|slot| slot.name);
+        slots.dedup_by_key(|slot| slot.name);
+        let mut roots = SVec::new_in(alloc);
+        let mut priority = SVec::new_in(alloc);
+        let mut reachable = SVec::new_in(alloc);
+        for slot in &slots {
+            match slot.state {
+                BodySlotState::EagerRoot => {
+                    roots.push(slot.name);
+                    priority.push(slot.name);
+                }
+                BodySlotState::PredictedReachable => priority.push(slot.name),
+                BodySlotState::ColdRetained => {}
+                BodySlotState::Deferred(_) => continue,
+            }
+            reachable.push(slot.name);
+        }
+        Self { catalog: BodyCatalog { slots }, roots, priority, reachable }
     }
 
     pub(super) fn skipped(&self) -> (u32, u32) {
         let mut deps = 0u32;
         let mut target = 0u32;
-        for body in &self.deferred {
-            match body.reason {
-                DeferredReason::Dependency => deps = deps.saturating_add(1),
-                DeferredReason::ColdTarget | DeferredReason::ExportWalk => target = target.saturating_add(1),
+        for slot in &self.catalog.slots {
+            if let BodySlotState::Deferred(reason) = slot.state {
+                match reason {
+                    DeferredReason::Dependency => deps = deps.saturating_add(1),
+                    DeferredReason::ColdTarget | DeferredReason::ExportWalk => target = target.saturating_add(1),
+                }
             }
         }
         (deps, target)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn runnable_membership_is_independent_of_prediction() {
+    let tasks = [1, 2, 3, 4].map(|byte| Planned {
+        name: Name::new(Kind::BodyCheck, ContentId([byte; 32])),
+        phase: blaze_engine::Phase::new(blaze_engine::Stage::Bodies, 0),
+        file: Name::file(&[byte]),
+        source: ContentId([byte; 32]),
+    });
+    let plan = |prediction: Option<(&[Name], &[Name])>| DemandPlan::from_tasks(
+        &tasks, blaze_own::testing::heap().shared(), DemandPolicy::RunnableProgram,
+        prediction, |file| file == tasks[3].file,
+    );
+    let names = [tasks[0].name, tasks[1].name, tasks[2].name];
+    let full = plan(Some((&names[..1], &[])));
+    assert_eq!(full.reachable.as_slice(), &names);
+    assert_eq!(full.priority.as_slice(), &names);
+    assert_eq!(full.roots.as_slice(), &names[..1]);
+    for empty in [plan(None), plan(Some((&[], &names)))] {
+        assert_eq!(empty.reachable.as_slice(), full.reachable.as_slice());
+        assert!(empty.priority.is_empty());
+        assert_eq!(empty.skipped(), (1, 0));
+        assert_eq!(empty.catalog.slots.len(), tasks.len());
+        for (slot, task) in empty.catalog.slots.iter().zip(tasks) {
+            assert_eq!((slot.name, slot.file, slot.source), (task.name, task.file, task.source));
+            assert_eq!(slot.state, if task.file == tasks[3].file {
+                BodySlotState::Deferred(DeferredReason::Dependency)
+            } else {
+                BodySlotState::ColdRetained
+            });
+        }
     }
 }
 
@@ -203,9 +329,7 @@ fn scan_idents_in_slice<'a>(slice: &'a str, emit: &mut impl FnMut(&'a str)) {
         pos = pos.saturating_add(len);
         match tok.kind {
             TokenKind::Ident => {
-                if let Some(word) = slice.get(start..pos)
-                    && !is_rust_keyword(word)
-                {
+                if let Some(word) = slice.get(start..pos) {
                     emit(word);
                 }
             }
@@ -236,44 +360,47 @@ fn extract_use_aliases<'a>(
     use blaze_lex::{Cpu, FrontmatterAllowed, TokenKind, tokenize};
     let mut pos = 0usize;
     let mut prev_ident: Option<&'a str> = None;
+    let mut prefixes: blaze_own::Vec<Option<&'a str>, &Frame> = blaze_own::Vec::new_in(*aliases.allocator());
     let mut saw_as = false;
     let mut in_path = false;
     for tok in tokenize(use_text, FrontmatterAllowed::No, Cpu::BASELINE) {
         let start = pos;
         let len = usize::try_from(tok.len).unwrap_or(0);
         pos = pos.saturating_add(len);
-        match tok.kind {
-            TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. } => continue,
-            TokenKind::Ident | TokenKind::RawIdent => {
-                let Some(word) = use_text.get(start..pos) else { continue };
-                if !in_path {
-                    in_path = word == "use";
-                    continue;
-                }
-                if !is_rust_keyword(word) {
-                    imported(blaze_scope::task::unraw(word));
-                }
-                if saw_as {
-                    if let Some(orig) = prev_ident.take()
-                        && word != "_"
-                        && !is_rust_keyword(word)
-                        && !is_rust_keyword(orig)
-                    {
-                        // Check keywords before stripping r# so raw names remain valid on either side.
-                        aliases.push((blaze_scope::task::unraw(word), blaze_scope::task::unraw(orig)));
-                    }
-                    saw_as = false;
-                } else if word == "as" {
-                    saw_as = true;
-                } else {
-                    prev_ident = Some(word);
-                }
+        if matches!(tok.kind, TokenKind::Whitespace | TokenKind::LineComment { .. } | TokenKind::BlockComment { .. }) {
+            continue;
+        }
+        if matches!(tok.kind, TokenKind::Ident | TokenKind::RawIdent) {
+            let Some(word) = use_text.get(start..pos) else { continue };
+            if !in_path {
+                in_path = word == "use";
+                continue;
             }
-            _ => {
-                saw_as = false;
-                if matches!(tok.kind, TokenKind::Comma | TokenKind::Semi | TokenKind::OpenBrace | TokenKind::CloseBrace) {
-                    prev_ident = None;
+            let ident = blaze_scope::task::unraw(word);
+            imported(ident);
+            if saw_as {
+                if let Some(orig) = prev_ident.take() && word != "_" {
+                    aliases.push((ident, orig));
                 }
+                saw_as = false;
+            } else if word == "as" {
+                saw_as = true;
+            } else if word == "self" {
+                // Each nested use tree inherits its enclosing path's last segment.
+                prev_ident = prefixes.last().copied().flatten().or(Some(ident));
+            } else {
+                prev_ident = Some(ident);
+            }
+        } else {
+            saw_as = false;
+            if tok.kind == TokenKind::OpenBrace {
+                let prefix = prev_ident.take().or_else(|| prefixes.last().copied().flatten());
+                prefixes.push(prefix);
+            } else if tok.kind == TokenKind::CloseBrace {
+                let _ = prefixes.pop();
+                prev_ident = None;
+            } else if matches!(tok.kind, TokenKind::Comma | TokenKind::Semi) {
+                prev_ident = None;
             }
         }
     }
@@ -425,9 +552,7 @@ pub(super) fn parse_impl_header<'a>(
                     explicit_foreign = !matches!(slice[head_start].1, "crate" | "self" | "super");
                 }
                 (TokenKind::Ident | TokenKind::RawIdent, word) if d == 0 => {
-                    if !is_rust_keyword(word) {
-                        last = Some(blaze_scope::task::unraw(word));
-                    }
+                    last = Some(blaze_scope::task::unraw(word));
                 }
                 _ => {}
             }
@@ -439,8 +564,7 @@ pub(super) fn parse_impl_header<'a>(
             return;
         }
         let ident = blaze_scope::task::unraw(word);
-        if !is_rust_keyword(word)
-            && !generic_params.iter().any(|&p| p == ident)
+        if !generic_params.iter().any(|&p| p == ident)
             && !header_types.iter().any(|&t| t == ident)
         {
             header_types.push(ident);
@@ -946,4 +1070,13 @@ fn raw_keywords_survive_alias_lookup_and_impl_indexing() {
     let mut captures = blaze_own::Vec::new_in(&frame);
     scan_format_captures("{type:match$.loop$}", &mut |name| captures.push(name));
     assert_eq!(captures.as_slice(), &["type", "match", "loop"]);
+}
+
+#[cfg(test)]
+#[test]
+fn self_aliases_follow_nested_use_prefixes() {
+    let frame = Frame::new(bstd::mem::Tag::Query).expect("frame");
+    let mut aliases = blaze_own::Vec::new_in(&frame);
+    extract_use_aliases("use foo::{Bar::{self as Baz, union as call}, self as parent};", &mut aliases, |_| {});
+    assert_eq!(aliases.as_slice(), &[("Baz", "Bar"), ("call", "union"), ("parent", "foo")]);
 }

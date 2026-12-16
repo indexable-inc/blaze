@@ -162,6 +162,7 @@ pub const SPECS: &[StageSpec] = &[
             "crates/blaze-cli/src/signature.rs",
             "crates/blaze-cli/src/engine_seeds.rs",
             "crates/blaze-cli/src/engine_check/global.rs",
+            "crates/blaze-cli/src/lazy_demand.rs",
         ],
     },
     StageSpec {
@@ -183,6 +184,7 @@ pub const SPECS: &[StageSpec] = &[
             "crates/blaze-cli/src/engine_listing_record.rs",
             "crates/blaze-cli/src/engine_member_rows.rs",
             "crates/blaze-cli/src/engine_members_record.rs",
+            "crates/blaze-cli/src/engine_check/demand.rs",
         ],
     },
     StageSpec {

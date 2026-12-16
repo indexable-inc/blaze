@@ -213,7 +213,7 @@ pub enum ParentError {
     /// verdict today, a workspace fn the body ids hold no row for and what they hold beside it,
     /// or a fn of no crate of the list): the call is the gate, so the program stops here, and
     /// the parent never checks or builds it another way.
-    NotChecked { function: ItemKey, symbol: [u8; 32], why: NotRunnable },
+    NotChecked { function: ItemKey, path: Option<Box<str>>, symbol: [u8; 32], why: NotRunnable },
     /// The code record of `symbol` has a row that lands (a cleanup or a catch that unwinding
     /// must run: its unwind entry needs a personality routine) and no crate of the program
     /// declares `#[lang = "eh_personality"]` (blaze-ladder personality.rs: a program that never
@@ -461,11 +461,15 @@ impl fmt::Display for ParentError {
             ParentError::BodyIds { shown } => write!(f, "{rule}: the body ids: {shown}"),
             ParentError::VerifiedCache(why) => write!(f, "{rule}: verified cache failure: {why}"),
             ParentError::Names { shown } => write!(f, "{rule}: the names records: {shown}"),
-            ParentError::NotChecked { function, symbol, why } => {
-                write!(f, "{rule}: the program called fn {:#x} (symbol {}), which may not run: ", function.0, Hex(symbol))?;
+            ParentError::NotChecked { function, path, symbol, why } => {
+                match path {
+                    Some(path) => write!(f, "{rule}: the program called fn `{path}` ({:#x}, symbol {})", function.0, Hex(symbol))?,
+                    None => write!(f, "{rule}: the program called fn {:#x} (symbol {})", function.0, Hex(symbol))?,
+                }
+                f.write_str(", which may not run: ")?;
                 match why {
                     NotRunnable::Checked(verdict) => write!(f, "a workspace body whose check today is {verdict:?}")?,
-                    NotRunnable::NoRow(held) => write!(f, "a workspace body the body ids hold nothing for ({held})")?,
+                    NotRunnable::NoRow(held) => write!(f, "missing workspace body row ({held})")?,
                     NotRunnable::NoGrain { .. } | NotRunnable::Unread(_) => write!(f, "{why}")?,
                 }
                 write!(f, "; the call is the gate (D151): a workspace body is run only when its types were checked whole and it has no error (`Clean`, or `Typed`: its borrow check refused or not run), and the parent never checks or builds one another way")
@@ -2322,7 +2326,7 @@ use cleared::Cleared;
 /// gate, or its symbol found in today's list). A proof of another body cannot be handed to
 /// [`step`]: there is no way to write the pair (rule 76).
 mod cleared {
-    use super::{CodeKey, Gate, ParentError, WalkRow};
+    use super::{CodeKey, Front, Gate, ParentError, WalkRow};
     use crate::run_ids::Runnable;
     use blaze_ladder::body_ids::Walk;
 
@@ -2337,9 +2341,14 @@ mod cleared {
     impl Cleared {
         /// THE GATE for `row`, asked of `ids` now (run_ids.rs `RunIds::runnable`) for the row's
         /// own fn: its proof, or the parent's stop naming the fn and why (rule 19).
-        pub(super) fn gated<G: Gate + ?Sized>(walk: &Walk<'_>, ids: &G, row: usize) -> Result<Cleared, ParentError> {
+        pub(super) fn gated<F: Front>(front: &mut F, walk: &Walk<'_>, ids: &F::Ids, row: usize) -> Result<Cleared, ParentError> {
             let function = walk.tabled(row);
-            let proof = ids.runnable(function).map_err(|why| ParentError::NotChecked { function, symbol: walk.symbol(row).0, why })?;
+            let proof = ids.runnable(function).map_err(|why| ParentError::NotChecked {
+                function,
+                path: front.path_of(function),
+                symbol: walk.symbol(row).0,
+                why,
+            })?;
             Ok(Cleared { row: WalkRow(row), proof, placed_key: None })
         }
 
@@ -2638,7 +2647,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                     let tabled = started.walk.tabled(at);
                     let enclosers = crate::test_drive::suite_cache::local_enclosers_of(&started.walk, at, tabled);
                     let heavy = heavy(front, &mut started.heavy, &started.start)?;
-                    let _cleared = Cleared::gated(&started.walk, &heavy.ids, at)?;
+                    let _cleared = Cleared::gated(front, &started.walk, &heavy.ids, at)?;
                     front.set_local_enclosers(&mut heavy.maker, enclosers);
                     let begun = started.walk.begin(
                         at, &heavy.ids, &mut **store, &builder, &builder.producer,
@@ -3805,7 +3814,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                 }
                 attempted.insert(sym.0);
                 let heavy_ref = heavy(front, &mut started.heavy, &started.start)?;
-                let cleared = match Cleared::gated(&started.walk, &heavy_ref.ids, row) {
+                let cleared = match Cleared::gated(front, &started.walk, &heavy_ref.ids, row) {
                     Ok(cleared) => cleared,
                     Err(why) => {
                         // Never fail speculatively before the child calls `sym`.
@@ -3908,7 +3917,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
                         break;
                     }
                     let heavy_ref = heavy(front, &mut started.heavy, &started.start)?;
-                    let scleared = match Cleared::gated(&started.walk, &heavy_ref.ids, sat) {
+                    let scleared = match Cleared::gated(front, &started.walk, &heavy_ref.ids, sat) {
                         Ok(scleared) => scleared,
                         Err(why) => {
                             with alloc = held_errors.get().1 { held_errors.push((sym.0, why)) };
@@ -4201,7 +4210,7 @@ impl<'r, 'a, F: Front, D: Folder> Lazy<'r, 'a, F, D> {
         let heavy_ref = heavy(&mut self.front, &mut started.heavy, &started.start)?;
         let cleared = match Cleared::placed(&started.walk, self.placed.as_slice(), row) {
             Some(cleared) => cleared,
-            None => Cleared::gated(&started.walk, &heavy_ref.ids, row)?,
+            None => Cleared::gated(&mut self.front, &started.walk, &heavy_ref.ids, row)?,
         };
         let (_, proof) = cleared.into_parts();
         let enclosers = crate::test_drive::suite_cache::local_enclosers_of(&started.walk, row, tabled);
@@ -4311,7 +4320,7 @@ fn step_placed_or_recompute<'a, F: Front>(
             let tabled = started.walk.tabled(row);
             let enclosers = crate::test_drive::suite_cache::local_enclosers_of(&started.walk, row, tabled);
             let heavy_ref = heavy(front, &mut started.heavy, &started.start)?;
-            let cleared = Cleared::gated(&started.walk, &heavy_ref.ids, row)?;
+            let cleared = Cleared::gated(front, &started.walk, &heavy_ref.ids, row)?;
             let (WalkRow(r), proof) = cleared.into_parts();
             front.set_local_enclosers(&mut heavy_ref.maker, enclosers);
             let stepped = crate::code_pool::CodePool::walk_one(
@@ -4387,7 +4396,7 @@ fn heavy<'h, F: Front>(front: &mut F, slot: &'h mut Option<Heavy<F::Ids, F::Make
 /// run, or the parent's stop naming the fn and why (rule 19).
 fn clear<F: Front>(front: &mut F, started: &mut Started<'_, F::Start, F::Ids, F::Maker>, row: usize) -> Result<Cleared, ParentError> {
     let heavy = heavy(front, &mut started.heavy, &started.start)?;
-    Cleared::gated(&started.walk, &heavy.ids, row)
+    Cleared::gated(front, &started.walk, &heavy.ids, row)
 }
 
 /// Records `sizes` into `slot`'s bounded `CompileTopStats` (allocating it on first record from
