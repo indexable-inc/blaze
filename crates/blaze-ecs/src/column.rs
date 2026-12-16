@@ -1320,10 +1320,14 @@ impl ComponentMeta {
     pub(crate) fn create_column<'a>(&self) -> Result<OwnBox<dyn AnyColumn + 'a, Alloc<'a>>, EcsError>
     using alloc: Alloc<'a> {
         let mut col = (self.make_column)(alloc)?;
-        for hook in [self.enable_copy_col, self.enable_reflect_col, self.enable_codec_col] {
-            if let Some(enable) = hook {
-                enable(col.as_mut());
-            }
+        if let Some(enable) = self.enable_copy_col {
+            enable(col.as_mut());
+        }
+        if let Some(enable) = self.enable_reflect_col {
+            enable(col.as_mut());
+        }
+        if let Some(enable) = self.enable_codec_col {
+            enable(col.as_mut());
         }
         if self.can_toggle {
             col.enable_toggle()?;
@@ -1337,10 +1341,14 @@ impl ComponentMeta {
     ) -> Result<OwnBox<dyn AnySparseColumn + 'a, Alloc<'a>>, EcsError>
     using alloc: Alloc<'a> {
         let mut col = (self.make_sparse)(alloc)?;
-        for hook in [self.enable_copy_sparse, self.enable_reflect_sparse, self.enable_codec_sparse] {
-            if let Some(enable) = hook {
-                enable(col.as_mut());
-            }
+        if let Some(enable) = self.enable_copy_sparse {
+            enable(col.as_mut());
+        }
+        if let Some(enable) = self.enable_reflect_sparse {
+            enable(col.as_mut());
+        }
+        if let Some(enable) = self.enable_codec_sparse {
+            enable(col.as_mut());
         }
         if self.can_toggle {
             col.enable_toggle()?;

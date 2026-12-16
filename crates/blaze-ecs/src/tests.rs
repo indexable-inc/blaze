@@ -2642,6 +2642,27 @@ fn flecs_4_2_parent_component_storage_1000_nodes_zero_fragmentation() {
 }
 
 #[test]
+fn resolved_slot_iteration_borrows_names_and_preserves_generations() {
+    let a = alloc();
+    with alloc = a {
+        let root = Entity::from_parts(1, 1);
+        let body = Entity::from_parts(2, 8);
+        let title = Entity::from_parts(3, 17);
+        let mut inst = super::TreeInstance { root, entities: CapVec::new(), slots: CapFlatMap::new() };
+        assert_eq!(inst.slots().len(), 0);
+        inst.entities.push(root);
+        for (key, child) in [("title", title), ("body", body)] {
+            inst.entities.push(child);
+            let name = blaze_own::cap::String::try_from_str(key).expect("name");
+            assert_eq!(super::guarded::insert_linear_key(&mut inst.slots, name, child).expect("slot"), None);
+        }
+        assert_eq!(inst.slots().len(), 2);
+        assert!(inst.slots().eq([("body", body), ("title", title)]));
+        inst.free();
+    }
+}
+
+#[test]
 fn flecs_4_2_prefab_slots_tree_spawner_on_instantiate_and_reactive_templates() {
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     struct ThemeProp {
