@@ -794,7 +794,14 @@ impl IdxExpr {
                 inner_active,
                 offset: o,
             }),
-            _ => Self::Unknown,
+            (Self::Inv(_) | Self::Bounded { .. } | Self::Unknown, Self::Const(_))
+            | (Self::Const(_), Self::Inv(_) | Self::Bounded { .. } | Self::Unknown)
+            | (
+                Self::Linear { .. } | Self::Scaled { .. } | Self::Affine2D { .. }
+                | Self::Inv(_) | Self::Bounded { .. } | Self::Unknown,
+                Self::Linear { .. } | Self::Scaled { .. } | Self::Affine2D { .. }
+                | Self::Inv(_) | Self::Bounded { .. } | Self::Unknown,
+            ) => Self::Unknown,
         }
     }
 
@@ -809,7 +816,20 @@ impl IdxExpr {
             | (Self::Inv(v), Self::Linear { active_idx, offset: 0 }) => {
                 Self::Scaled { active_idx, stride: TermVal::Inv(v), offset: 0 }
             }
-            _ => Self::Unknown,
+            (
+                Self::Scaled { .. } | Self::Affine2D { .. } | Self::Bounded { .. } | Self::Unknown,
+                Self::Const(_) | Self::Inv(_) | Self::Linear { .. } | Self::Scaled { .. }
+                | Self::Affine2D { .. } | Self::Bounded { .. } | Self::Unknown,
+            )
+            | (
+                Self::Const(_) | Self::Inv(_) | Self::Linear { .. },
+                Self::Scaled { .. } | Self::Affine2D { .. } | Self::Bounded { .. } | Self::Unknown,
+            )
+            | (Self::Inv(_), Self::Inv(_) | Self::Const(_))
+            | (Self::Const(_), Self::Inv(_))
+            | (Self::Linear { .. }, Self::Linear { .. })
+            | (Self::Linear { offset: 1.., .. }, Self::Const(_) | Self::Inv(_))
+            | (Self::Const(_) | Self::Inv(_), Self::Linear { offset: 1.., .. }) => Self::Unknown,
         }
     }
 }
@@ -1579,6 +1599,12 @@ fn find_version_plan<A: Allocator + Copy>(
         bb.cmp(&ba).then_with(|| ha.cmp(&hb))
     });
 
+    // Discovery emits at most one loop per header, in ascending block order.
+    let mut loop_at_header = filled(blocks, None, &alloc);
+    for (li, lp) in counted.iter().enumerate() {
+        set_at(&mut loop_at_header, to_idx(lp.header), Some(li));
+    }
+
     'candidates: for &cand_idx in order.iter() {
         let Some(outer) = counted.get(cand_idx) else {
             continue;
@@ -1645,12 +1671,15 @@ fn find_version_plan<A: Allocator + Copy>(
             )) };
         };
         push_active(cand_idx, outer, &mut nested_loops);
-        for (li, lp) in counted.iter().enumerate() {
-            if li == cand_idx {
+        // A natural loop contains every predecessor of each non-header member.
+        // From an inner header that closure includes its latches and body:
+        // the inner header cannot dominate the distinct outer header.
+        for &bb in &outer.loop_blocks {
+            if bb == outer.header {
                 continue;
             }
-            let is_nested = lp.loop_blocks.iter().all(|&bb| at(&outer.in_loop, to_idx(bb)));
-            if is_nested {
+            if let Some(li) = at(&loop_at_header, to_idx(bb)) {
+                let lp = counted.get(li)?;
                 push_active(li, lp, &mut nested_loops);
             }
         }
@@ -1818,7 +1847,9 @@ fn find_version_plan<A: Allocator + Copy>(
                 }
             }
         }
-        // Propagate `slow_only_sinks` forward along single-sink chains (bounded).
+        // Sink membership only grows. Resume each predecessor scan at its
+        // first unmarked block so even a wide join advances at most once per edge.
+        let mut sink_prefix = filled(blocks, 0usize, &alloc);
         let max_sink_rounds = blocks.min(32);
         for _ in 0..max_sink_rounds {
             let mut changed = false;
@@ -1826,25 +1857,25 @@ fn find_version_plan<A: Allocator + Copy>(
                 if !at(&slow_only_sinks, b) {
                     continue;
                 }
-                let term = view.terminator(Block(to_u32(b)));
-                each(view, term, |item| {
-                    if let Item::Edge(edge) = item {
-                        let nb = to_idx(edge.block);
-                        if nb != 0
-                            && !at(&outer.in_loop, nb)
-                            && !at(&slow_only_sinks, nb)
-                            && !at(&fast_reaches_outside, nb)
-                        {
-                            let ps = cfg.graph.preds(edge.block);
-                            let all_preds_sink = !ps.is_empty()
-                                && ps.iter().all(|&p| at(&slow_only_sinks, to_idx(p)));
-                            if all_preds_sink {
-                                set_at(&mut slow_only_sinks, nb, true);
-                                changed = true;
-                            }
+                for &succ in cfg.graph.succs(to_u32(b)) {
+                    let nb = to_idx(succ);
+                    if nb != 0
+                        && !at(&outer.in_loop, nb)
+                        && !at(&slow_only_sinks, nb)
+                        && !at(&fast_reaches_outside, nb)
+                    {
+                        let ps = cfg.graph.preds(succ);
+                        let mut prefix = at(&sink_prefix, nb);
+                        while prefix < ps.len() && at(&slow_only_sinks, to_idx(at(ps, prefix))) {
+                            prefix += 1;
+                        }
+                        set_at(&mut sink_prefix, nb, prefix);
+                        if !ps.is_empty() && prefix == ps.len() {
+                            set_at(&mut slow_only_sinks, nb, true);
+                            changed = true;
                         }
                     }
-                });
+                }
             }
             if !changed {
                 break;

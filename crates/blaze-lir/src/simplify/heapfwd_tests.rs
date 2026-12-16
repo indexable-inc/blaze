@@ -6,7 +6,7 @@ use super::{HeapFwdCallRole, dce::constant_of, forward_readonly_heap_clones};
 use crate::{
     BlockKind, Builder, Flags, Func, IntCond, Op, Ty, Value, View,
     builder::{MemAttrs, Param, Variadic},
-    func::{Conv, RefId, RefKind, SlotKind},
+    func::{Conv, ParamFactsRec, RefId, RefKind, SlotKind},
     verify::verify_in,
 };
 
@@ -19,6 +19,8 @@ enum Case {
     Plain,
     DisjointStore,
     EmptyJoin,
+    NullableEmptyJoin,
+    NullableCompare,
     NullJoin,
     NonemptyBypass,
     NonemptyCompare,
@@ -39,7 +41,11 @@ enum Case {
 fn program(case: Case) -> Func<TestHeap> {
     let mut b = Builder::<TestHeap>::new_in(64, TestHeap);
     let result = if case == Case::EscapeReturn { PTR } else { INT };
-    let sig = b.sig(Conv::C, Variadic::No, &[PTR, PTR, WORD], &[result]);
+    let mut source = PTR;
+    if !matches!(case, Case::NullableEmptyJoin | Case::NullableCompare) {
+        source.facts.bits = ParamFactsRec::NONNULL;
+    }
+    let sig = b.sig(Conv::C, Variadic::No, &[source, PTR, WORD], &[result]);
     b.set_signature(sig);
     let shim = b.reference(RefKind::Func, 0);
     let allocate = b.reference(RefKind::Func, 1);
@@ -61,7 +67,9 @@ fn program(case: Case) -> Func<TestHeap> {
     let zero = b.iconst(Ty::I64, 0);
     let bypass_len = if case == Case::NonemptyBypass { align } else { zero };
     let bypass = b.icmp(IntCond::Eq, len, bypass_len);
-    let join = if matches!(case, Case::EmptyJoin | Case::NullJoin | Case::NonemptyBypass | Case::NonemptyCompare) {
+    let join = if matches!(case, Case::EmptyJoin | Case::NullableEmptyJoin | Case::NullJoin
+        | Case::NonemptyBypass | Case::NonemptyCompare)
+    {
         let copy = b.create_block(BlockKind::Normal);
         let join = b.create_block(BlockKind::Normal);
         let alternate = if case == Case::NullJoin {
@@ -84,6 +92,13 @@ fn program(case: Case) -> Func<TestHeap> {
     let size = if case == Case::DifferentLength { align } else { len };
     let flags = if case == Case::VolatileCopy { Flags::VOLATILE } else { Flags::NONE };
     b.bulk(Op::Memcpy, flags, dst, src, size, MemAttrs::default());
+
+    if case == Case::NullableCompare {
+        // No load or other use that requires a positive allocation size.
+        let cmp = b.call(Flags::NONE, compare, cmp_sig, &[dst, other, len]);
+        b.ret(&[cmp]);
+        return b.finish_checked().unwrap();
+    }
 
     if let Some(join) = join {
         b.jump((join, &[dst]));
@@ -128,7 +143,8 @@ fn program(case: Case) -> Func<TestHeap> {
         Case::OpaqueCall => {
             let _ = b.call(Flags::NONE, opaque, opaque_sig, &[src]);
         }
-        Case::Plain | Case::EmptyJoin | Case::NullJoin | Case::NonemptyBypass | Case::NonemptyCompare
+        Case::Plain | Case::EmptyJoin | Case::NullableEmptyJoin | Case::NullableCompare
+        | Case::NullJoin | Case::NonemptyBypass | Case::NonemptyCompare
         | Case::EscapeCall | Case::EscapeStore
         | Case::EscapeReturn | Case::DifferentLength | Case::VolatileLoad | Case::VolatileCopy | Case::EarlyRead => {}
     }
@@ -198,7 +214,13 @@ fn forwards_load_and_compare_and_drops_destination_alignment() {
 }
 
 #[test]
-fn dangling_empty_copy_is_nonnull_even_if_source_is_null() {
+fn preserves_libc_compare_arguments_when_source_can_be_null_at_zero_length() {
+    rewrite(Case::NullableEmptyJoin, 0);
+    rewrite(Case::NullableCompare, 0);
+}
+
+#[test]
+fn forwards_empty_copy_with_nonnull_source() {
     let out = rewrite(Case::EmptyJoin, 1);
     let view = out.view();
     check_compare(view, &[1, 0, 2]);

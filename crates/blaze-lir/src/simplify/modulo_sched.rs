@@ -45,6 +45,7 @@ use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
     cfg::AllPreds,
     func::BlockKind,
+    op::{ConstKind, MemoryRole},
     verify,
 };
 
@@ -146,7 +147,6 @@ struct PipelinePlan<A: Allocator> {
     iv_ty: Ty,
     iv_init: u32,
     bound: u32,
-    cmp_cond: IntCond,
     pre_args: Vec<u32, A>,
     back_args: Vec<u32, A>,
     exit_args: Vec<u32, A>,
@@ -173,12 +173,10 @@ fn copy_u32_vec<A: Allocator + Copy>(src: &[u32], alloc: A) -> Vec<u32, A> {
 /// Apple M5 intra-iteration latency model (cycles).
 #[inline]
 fn m5_op_latency(op: Op) -> u32 {
-    match op {
-        Op::Load => 4,
-        Op::Mul | Op::Umulhi | Op::Smulhi | Op::Fmul | Op::Fadd | Op::Fsub | Op::Fma | Op::Fmuladd => 3,
-        Op::Udiv | Op::Urem | Op::Fdiv => 6,
-        Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide => 0,
-        _ => 1,
+    if matches!(op, Op::Udiv | Op::Urem | Op::Fdiv) {
+        6
+    } else {
+        op.estimated_latency()
     }
 }
 
@@ -275,59 +273,37 @@ fn parse_mem_addr(
     if at(inst_block, ii) != body_block {
         return None;
     }
-    let iat = to_idx(at(view.data, ii));
-    match view.op(ii) {
-        Op::Shl => {
-            let lhs = at(view.extra, iat);
-            let rhs = at(view.extra, iat + 1);
-            if is_iv(lhs)
-                && let Some(sh) = Narrow.const_u64(view, to_idx(rhs))
-                && sh <= 12
-            {
-                return Some(MemAddrPattern {
-                    base,
-                    stride: 1u64 << sh,
-                    off,
-                    access_bytes,
-                });
-            }
-            None
-        }
-        Op::Mul => {
-            let lhs = at(view.extra, iat);
-            let rhs = at(view.extra, iat + 1);
-            if is_iv(lhs)
-                && let Some(c) = Narrow.const_u64(view, to_idx(rhs))
-                && c > 0
-                && c <= 4096
-            {
-                return Some(MemAddrPattern {
-                    base,
-                    stride: c,
-                    off,
-                    access_bytes,
-                });
-            }
-            if is_iv(rhs)
-                && let Some(c) = Narrow.const_u64(view, to_idx(lhs))
-                && c > 0
-                && c <= 4096
-            {
-                return Some(MemAddrPattern {
-                    base,
-                    stride: c,
-                    off,
-                    access_bytes,
-                });
-            }
-            None
-        }
-        _ => None,
+    let op = view.op(ii);
+    if !matches!(op, Op::Shl | Op::Mul) {
+        return None;
     }
+    let iat = to_idx(at(view.data, ii));
+    let lhs = at(view.extra, iat);
+    let rhs = at(view.extra, iat + 1);
+    let factor = if is_iv(lhs) {
+        rhs
+    } else if op == Op::Mul && is_iv(rhs) {
+        lhs
+    } else {
+        return None;
+    };
+    let c = Narrow.const_u64(view, to_idx(factor))?;
+    let stride = if op == Op::Shl {
+        if c > 12 {
+            return None;
+        }
+        1u64 << c
+    } else {
+        if c == 0 || c > 4096 {
+            return None;
+        }
+        c
+    };
+    Some(MemAddrPattern { base, stride, off, access_bytes })
 }
 
-/// Proves that hoisting iteration `i + 1`'s load before iteration `i`'s store cannot alias.
-fn load_store_cross_iter_disjoint(
+/// Prove independence from every dynamic instance of this store crossed by staging the load.
+fn can_stage_across_store(
     view: &View<'_>,
     inst_block: &[u32],
     body_block: u32,
@@ -363,6 +339,13 @@ fn load_store_cross_iter_disjoint(
         return true;
     }
 
+    // Both shapes have one straight-line body. An earlier store also precedes the
+    // load in its own iteration, including the prologue. Only distinct slots above
+    // prove independence at distance zero. An in-place update must load first.
+    if store_inst < load_inst {
+        return false;
+    }
+
     // Case 2: Same base & stride with identical offset and `stride >= max(load_bytes, store_bytes)`:
     // iteration `i + 1` reads `[base + (i+1)*stride + off]` while iteration `i` writes
     // `[base + i*stride + off]` (in-place elementwise transform), completely disjoint!
@@ -392,7 +375,7 @@ fn estimate_kernel_register_pressure<A: Allocator + Copy>(
     is_stage0_load: &[bool],
     stage1_insts: &[u32],
     back_args: &[u32],
-    is_loop_inst: &[bool],
+    body: core::ops::Range<usize>,
     alloc: A,
 ) -> (u32, u32) {
     let mut inv_gprs = 0u32;
@@ -401,7 +384,7 @@ fn estimate_kernel_register_pressure<A: Allocator + Copy>(
 
     let mut count_inv = |v: u32| {
         let vi = to_idx(v);
-        if at(is_loop_inst, vi) {
+        if header_params.contains(&vi) || body.contains(&vi) {
             return;
         }
         // Small integer constants fold into AArch64 immediates and do not consume a persistent GPR.
@@ -486,7 +469,7 @@ fn estimate_kernel_register_pressure<A: Allocator + Copy>(
         let (mut peak_g, mut peak_f) = (0u32, 0u32);
         for (pos, &inst) in insts.iter().enumerate() {
             let ty = Ty(at(view.tys, to_idx(inst)));
-            if !at(is_stage0_load, to_idx(inst)) && ty != Ty::NONE {
+            if !at(is_stage0_load, to_idx(inst) - body.start) && ty != Ty::NONE {
                 let fp = is_fp_scalar(ty);
                 live_g += u32::from(!fp);
                 live_f += u32::from(fp);
@@ -527,15 +510,28 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
 
     let inst_block = owners(view, &alloc);
     let preds = AllPreds::build(view, alloc);
+    // A definition can have at most one other user block inside either loop
+    // shape. Record the extrema of all nonlocal users, including edge args.
+    // Two distinct user blocks already prove escape, even in non-RPO layout.
+    let mut users = filled(len, (NONE, 0u32), &alloc);
+    for inst in 0..len {
+        let block = at(&inst_block, inst);
+        for_each_use(view, inst, |v| {
+            let vi = to_idx(v);
+            if at(&inst_block, vi) != block {
+                let (lo, hi) = at(&users, vi);
+                set_at(&mut users, vi, (lo.min(block), hi.max(block)));
+            }
+        });
+    }
 
     for h in 1..blocks {
         let header = to_u32(h);
         if view.block_kind(Block(header)) != BlockKind::Normal {
             continue;
         }
-        let (p0, p1) = match preds.get(h) {
-            Some(&[p0, p1]) => (p0, p1),
-            _ => continue,
+        let Some(&[p0, p1]) = preds.get(h) else {
+            continue;
         };
         let (preheader, latch) = if p0 < header && p1 >= header {
             (p0, p1)
@@ -563,53 +559,51 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
 
         // Match preheader edge (`Jump` or single-target `Br` into `header`).
         let pre_term = view.terminator(Block(preheader));
-        let (pre_edge, pre_args) = match view.op(pre_term) {
-            Op::Jump => {
-                let pat = to_idx(at(view.data, pre_term));
-                if at(view.extra, pat) != header {
-                    continue;
-                }
-                let argc = to_idx(at(view.extra, pat + 1));
-                if argc != h_params.len() {
-                    continue;
-                }
-                let mut args = Vec::with_capacity_in(argc, alloc);
-                for k in 0..argc {
-                    args.push(at(view.extra, pat + 2 + k));
-                }
-                (PreheaderEdge::Jump, args)
+        let (pre_edge, pre_args) = if view.op(pre_term) == Op::Jump {
+            let pat = to_idx(at(view.data, pre_term));
+            if at(view.extra, pat) != header {
+                continue;
             }
-            Op::Br => {
-                let pat = to_idx(at(view.data, pre_term));
-                let t_blk = at(view.extra, pat + 1);
-                let t_argc = to_idx(at(view.extra, pat + 2));
-                let e_at = pat + 3 + t_argc;
-                let e_blk = at(view.extra, e_at);
-                let e_argc = to_idx(at(view.extra, e_at + 1));
-                if (t_blk == header) == (e_blk == header) {
+            let argc = to_idx(at(view.extra, pat + 1));
+            if argc != h_params.len() {
+                continue;
+            }
+            let mut args = Vec::with_capacity_in(argc, alloc);
+            for k in 0..argc {
+                args.push(at(view.extra, pat + 2 + k));
+            }
+            (PreheaderEdge::Jump, args)
+        } else if view.op(pre_term) == Op::Br {
+            let pat = to_idx(at(view.data, pre_term));
+            let t_blk = at(view.extra, pat + 1);
+            let t_argc = to_idx(at(view.extra, pat + 2));
+            let e_at = pat + 3 + t_argc;
+            let e_blk = at(view.extra, e_at);
+            let e_argc = to_idx(at(view.extra, e_at + 1));
+            if (t_blk == header) == (e_blk == header) {
+                continue;
+            }
+            if t_blk == header {
+                if t_argc != h_params.len() {
                     continue;
                 }
-                if t_blk == header {
-                    if t_argc != h_params.len() {
-                        continue;
-                    }
-                    let mut args = Vec::with_capacity_in(t_argc, alloc);
-                    for k in 0..t_argc {
-                        args.push(at(view.extra, pat + 3 + k));
-                    }
-                    (PreheaderEdge::BrThen, args)
-                } else {
-                    if e_argc != h_params.len() {
-                        continue;
-                    }
-                    let mut args = Vec::with_capacity_in(e_argc, alloc);
-                    for k in 0..e_argc {
-                        args.push(at(view.extra, e_at + 2 + k));
-                    }
-                    (PreheaderEdge::BrElse, args)
+                let mut args = Vec::with_capacity_in(t_argc, alloc);
+                for k in 0..t_argc {
+                    args.push(at(view.extra, pat + 3 + k));
                 }
+                (PreheaderEdge::BrThen, args)
+            } else {
+                if e_argc != h_params.len() {
+                    continue;
+                }
+                let mut args = Vec::with_capacity_in(e_argc, alloc);
+                for k in 0..e_argc {
+                    args.push(at(view.extra, e_at + 2 + k));
+                }
+                (PreheaderEdge::BrElse, args)
             }
-            _ => continue,
+        } else {
+            continue;
         };
 
         // Match either `SingleBlock` (rotated do-while) or `HeaderBody` (2-block loop).
@@ -691,17 +685,16 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
 
         let is_loop_blk = |b: u32| b == header || b == body_block;
 
-        // Match counted unsigned loop compare (`i < bound` or `i <= bound`).
+        // Only stage strict unsigned comparisons. With i <= MAX, incrementing
+        // wraps and the original loop continues instead of entering an epilogue.
         let ci = to_idx(cond_val);
         if view.op(ci) != Op::Icmp {
             continue;
         }
         let cat = to_idx(at(view.data, ci));
-        let Some(cmp_cond) =
-            IntCond::from_word(at(view.extra, cat)).filter(|c| matches!(c, IntCond::Ult | IntCond::Ule))
-        else {
+        if IntCond::from_word(at(view.extra, cat)) != Some(IntCond::Ult) {
             continue;
-        };
+        }
         let cmp_lhs = at(view.extra, cat + 1);
         let bound = at(view.extra, cat + 2);
         if is_loop_blk(at(&inst_block, to_idx(bound))) || at(&inst_block, to_idx(bound)) >= header {
@@ -774,73 +767,45 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 break;
             }
             let fl = Flags(at(view.flags, inst));
-            match op {
-                Op::Load => {
+            match op.memory_role() {
+                MemoryRole::Load | MemoryRole::Store => {
                     if fl.contains(Flags::VOLATILE) {
                         body_ok = false;
                         break;
                     }
+                    if op == Op::Store {
+                        with alloc = wave_alloc { stores.push(inst) };
+                    }
                 }
-                Op::Store => {
-                    if fl.contains(Flags::VOLATILE) {
+                MemoryRole::None => {
+                    if matches!(op, Op::Udiv | Op::Urem) {
+                        let idx = to_idx(at(view.data, inst));
+                        let rhs = to_idx(at(view.extra, idx + 1));
+                        if Narrow.const_u64(view, rhs).is_none_or(|d| d == 0) {
+                            body_ok = false;
+                            break;
+                        }
+                    } else if op.info().flags.meanings_only(fl).0 != 0
+                        || matches!(
+                            op,
+                            Op::Trap | Op::Unreachable | Op::Assume | Op::Cancelled
+                                | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer
+                                | Op::StackSave | Op::Sdiv | Op::Srem | Op::GpuDiscard
+                                | Op::SubgroupOp | Op::GpuDeriv
+                        )
+                    {
                         body_ok = false;
                         break;
                     }
-                    with alloc = wave_alloc { stores.push(inst) };
                 }
-                Op::Udiv | Op::Urem => {
-                    let idx = to_idx(at(view.data, inst));
-                    let rhs = to_idx(at(view.extra, idx + 1));
-                    if Narrow.const_u64(view, rhs).is_none_or(|d| d == 0) {
-                        body_ok = false;
-                        break;
-                    }
-                }
-                Op::Call
-                | Op::CallIndirect
-                | Op::Invoke
-                | Op::InvokeIndirect
-                | Op::Memcpy
-                | Op::Memmove
-                | Op::Memset
-                | Op::Memcmp
-                | Op::AtomicLoad
-                | Op::AtomicStore
-                | Op::AtomicRmw
-                | Op::Cmpxchg
-                | Op::Fence
-                | Op::Trap
-                | Op::Unreachable
-                | Op::Asm
-                | Op::AsmBr
-                | Op::TargetIntrinsic
-                | Op::TailCall
-                | Op::TailCallIndirect
-                | Op::MaskedLoad
-                | Op::MaskedStore
-                | Op::Gather
-                | Op::Scatter
-                | Op::Assume
-                | Op::Suspend
-                | Op::Cancelled
-                | Op::FrameAddress
-                | Op::ReturnAddress
-                | Op::StackPointer
-                | Op::SlotLive
-                | Op::SlotDead
-                | Op::DynAlloca
-                | Op::StackSave
-                | Op::StackRestore
-                | Op::Sdiv
-                | Op::Srem => {
+                MemoryRole::MaskedLoad | MemoryRole::MaskedStore | MemoryRole::Gather
+                | MemoryRole::Scatter | MemoryRole::Memcpy | MemoryRole::Memmove
+                | MemoryRole::Memset | MemoryRole::Memcmp | MemoryRole::AtomicLoad
+                | MemoryRole::AtomicStore | MemoryRole::AtomicRmw | MemoryRole::Cmpxchg
+                | MemoryRole::Fence | MemoryRole::GpuBarrier | MemoryRole::SlotLifetime
+                | MemoryRole::FrameAlloc | MemoryRole::CallOrOpaque => {
                     body_ok = false;
                     break;
-                }
-                _ => {
-                    if op.info().flags.meanings_only(fl).0 != 0 {
-                        body_ok = false;
-                        break;
-                    }
                 }
             }
             // Verify all loop-invariant operands come from blocks strictly before `header`.
@@ -861,9 +826,10 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         }
 
         // Partition: find Stage-0 loads (non-volatile scalar loads whose address depends ONLY on
-        // `iv_inst`, loop invariants, and pure address ops, and is cross-iteration disjoint from
-        // every store in the loop).
-        let mut is_pure_iv_addr = filled(len, false, &alloc);
+        // `iv_inst`, loop invariants, and pure address ops, and is independent of every
+        // store it crosses in the previous and current iterations).
+        let body = body_start..body_end;
+        let mut is_pure_iv_addr = [false; MAX_BODY_INSTS];
         let mut stage0_loads: Vec<u32, A> = Vec::new_in(alloc);
         for inst in body_start..body_end {
             let op = view.op(inst);
@@ -874,12 +840,12 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 let ptr_ok = if !is_loop_blk(at(&inst_block, pi)) {
                     true
                 } else {
-                    pi == to_idx(iv_inst) || at(&is_pure_iv_addr, pi)
+                    pi == to_idx(iv_inst) || (body.contains(&pi) && at(&is_pure_iv_addr, pi - body_start))
                 };
                 if ptr_ok {
                     let mut disjoint_all = true;
                     for &st in stores.iter() {
-                        if !load_store_cross_iter_disjoint(view, &inst_block, body_block, iv_inst, inst, st) {
+                        if !can_stage_across_store(view, &inst_block, body_block, iv_inst, inst, st) {
                             disjoint_all = false;
                             break;
                         }
@@ -893,12 +859,14 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 // Pattern match on this address op's own inputs (a non-terminator: no edges).
                 for_each_operand_use(view, inst, |v| {
                     let vi = to_idx(v);
-                    if is_loop_blk(at(&inst_block, vi)) && v != iv_inst && !at(&is_pure_iv_addr, vi) {
+                    if is_loop_blk(at(&inst_block, vi)) && v != iv_inst
+                        && !(body.contains(&vi) && at(&is_pure_iv_addr, vi - body_start))
+                    {
                         ok = false;
                     }
                 });
                 if ok {
-                    set_at(&mut is_pure_iv_addr, inst, true);
+                    set_at(&mut is_pure_iv_addr, inst - body_start, true);
                 }
             }
         }
@@ -907,21 +875,21 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         }
 
         // Mark backward slice of `stage0_loads` inside `body_start..body_end` as Stage 0.
-        let mut in_stage0 = filled(len, false, &alloc);
-        let mut is_stage0_load = filled(len, false, &alloc);
+        let mut in_stage0 = [false; MAX_BODY_INSTS];
+        let mut is_stage0_load = [false; MAX_BODY_INSTS];
         for &ld in &stage0_loads {
-            set_at(&mut in_stage0, to_idx(ld), true);
-            set_at(&mut is_stage0_load, to_idx(ld), true);
+            set_at(&mut in_stage0, to_idx(ld) - body_start, true);
+            set_at(&mut is_stage0_load, to_idx(ld) - body_start, true);
         }
         for inst in (body_start..body_end).rev() {
-            if !at(&in_stage0, inst) {
+            if !at(&in_stage0, inst - body_start) {
                 continue;
             }
             // Backward data slice inside the body: `inst` is a non-terminator (no edge args).
             for_each_operand_use(view, inst, |v| {
                 let vi = to_idx(v);
                 if vi >= body_start && vi < body_end {
-                    set_at(&mut in_stage0, vi, true);
+                    set_at(&mut in_stage0, vi - body_start, true);
                 }
             });
         }
@@ -929,58 +897,33 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         // Check external uses of loop-defined values (outside `header` and `body_block`).
         let mut bad_escape = false;
         let mut promoted_header_params: Vec<usize, A> = Vec::new_in(alloc);
-        let mut single_escaped_stage1: Vec<u32, A> = Vec::new_in(alloc);
-        let mut escaped = filled(view.len(), false, &alloc);
-        let exit_sole_pred_is_header = preds.get(to_idx(exit_block)) == Some(&[header]);
-        for b in 0..blocks {
-            let b_u32 = to_u32(b);
-            if is_loop_blk(b_u32) {
+        let mut in_stage1 = [false; MAX_BODY_INSTS];
+        let can_promote = preds.get(to_idx(exit_block)) == Some(&[header]) && exit_block > header;
+        // Visit each definition once. The only non-parameter header value in
+        // HeaderBody is the compare, which cannot escape.
+        let header_end = if header == body_block { h_params.end } else { view.terminator(Block(header)) };
+        for vi in (h_params.start..header_end).chain(body.clone()) {
+            let (lo, hi) = at(&users, vi);
+            if lo == NONE || (lo == hi && is_loop_blk(lo)) {
                 continue;
             }
-            for inst in view.block(Block(b_u32)) {
-                // Whole-use escape question: a loop value passed as a block argument by an
-                // outside block's `jump`/`br`/`switch` escapes too.
-                for_each_use(view, inst, |v| {
-                    let vi = to_idx(v);
-                    if !is_loop_blk(at(&inst_block, vi)) {
-                        return;
-                    }
-                    match shape {
-                        LoopShape::HeaderBody { .. } => {
-                            if vi >= h_params.start
-                                && vi < h_params.end
-                                && exit_sole_pred_is_header
-                                && exit_block > header
-                            {
-                                let pos = vi - h_params.start;
-                                if !at(&escaped, vi) {
-                                    set_at(&mut escaped, vi, true);
-                                    promoted_header_params.push(pos);
-                                }
-                            } else {
-                                bad_escape = true;
-                            }
-                        }
-                        LoopShape::SingleBlock { .. } => {
-                            if exit_sole_pred_is_header && exit_block > header && vi != ci {
-                                if vi >= body_start && vi < body_end && !at(&is_stage0_load, vi) && v != iv_next_inst {
-                                    if !at(&escaped, vi) {
-                                        set_at(&mut escaped, vi, true);
-                                        single_escaped_stage1.push(v);
-                                    }
-                                }
-                            } else {
-                                bad_escape = true;
-                            }
-                        }
-                    }
-                });
-                if bad_escape {
-                    break;
-                }
-            }
-            if bad_escape {
+            if !can_promote || vi == ci {
+                bad_escape = true;
                 break;
+            }
+            match shape {
+                LoopShape::HeaderBody { .. } => {
+                    if !h_params.contains(&vi) {
+                        bad_escape = true;
+                        break;
+                    }
+                    promoted_header_params.push(vi - h_params.start);
+                }
+                LoopShape::SingleBlock { .. } => {
+                    if body.contains(&vi) && !at(&is_stage0_load, vi - body_start) && vi != to_idx(iv_next_inst) {
+                        set_at(&mut in_stage1, vi - body_start, true);
+                    }
+                }
             }
         }
         if bad_escape {
@@ -996,18 +939,17 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         // Mark Stage-1 instructions via backward slice from Stage-1 roots (non-IV back-edge args,
         // stores, and SingleBlock exit args / escapes), stopping at `stage0_loads`, `iv_next`,
         // header params, and loop invariants.
-        let mut in_stage1 = filled(len, false, &alloc);
         for (pos, &bv) in back_args.iter().enumerate() {
             if pos == iv_pos {
                 continue;
             }
             let bi = to_idx(bv);
-            if bi >= body_start && bi < body_end && !at(&is_stage0_load, bi) && bi != to_idx(iv_next_inst) {
-                set_at(&mut in_stage1, bi, true);
+            if bi >= body_start && bi < body_end && !at(&is_stage0_load, bi - body_start) && bi != to_idx(iv_next_inst) {
+                set_at(&mut in_stage1, bi - body_start, true);
             }
         }
         for &st in stores.iter() {
-            set_at(&mut in_stage1, st, true);
+            set_at(&mut in_stage1, st - body_start, true);
         }
         if matches!(shape, LoopShape::SingleBlock { .. }) {
             for &ea in &exit_args {
@@ -1016,27 +958,24 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                     bad_escape = true;
                     break;
                 }
-                if ei >= body_start && ei < body_end && !at(&is_stage0_load, ei) && ei != to_idx(iv_next_inst) {
-                    set_at(&mut in_stage1, ei, true);
+                if ei >= body_start && ei < body_end && !at(&is_stage0_load, ei - body_start) && ei != to_idx(iv_next_inst) {
+                    set_at(&mut in_stage1, ei - body_start, true);
                 }
-            }
-            for &ev in &single_escaped_stage1 {
-                set_at(&mut in_stage1, to_idx(ev), true);
             }
         }
         if bad_escape {
             continue;
         }
         for inst in (body_start..body_end).rev() {
-            if !at(&in_stage1, inst) {
+            if !at(&in_stage1, inst - body_start) {
                 continue;
             }
             // Backward data slice inside the body: `inst` is a non-terminator (no edge args);
             // the back-edge and exit args are the Stage-1 roots seeded above.
             for_each_operand_use(view, inst, |v| {
                 let vi = to_idx(v);
-                if vi >= body_start && vi < body_end && !at(&is_stage0_load, vi) && vi != to_idx(iv_next_inst) {
-                    set_at(&mut in_stage1, vi, true);
+                if vi >= body_start && vi < body_end && !at(&is_stage0_load, vi - body_start) && vi != to_idx(iv_next_inst) {
+                    set_at(&mut in_stage1, vi - body_start, true);
                 }
             });
         }
@@ -1044,10 +983,10 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         let mut stage0_insts: Vec<u32, A> = Vec::new_in(alloc);
         let mut stage1_insts: Vec<u32, A> = Vec::new_in(alloc);
         for inst in body_start..body_end {
-            if at(&in_stage0, inst) {
+            if at(&in_stage0, inst - body_start) {
                 stage0_insts.push(to_u32(inst));
             }
-            if at(&in_stage1, inst) {
+            if at(&in_stage1, inst - body_start) {
                 stage1_insts.push(to_u32(inst));
             }
         }
@@ -1059,9 +998,9 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         // Requiring `load_to_stage1_lat >= opts.min_compute_latency` BOTH ensures real latency
         // hiding AND guarantees idempotence (an already-pipelined kernel's loads feed only the
         // back-edge, so its `load_to_stage1_lat == 0`!).
-        let mut from_load_lat = filled(len, NONE, &alloc);
+        let mut from_load_lat = [NONE; MAX_BODY_INSTS];
         for &ld in &stage0_loads {
-            set_at(&mut from_load_lat, to_idx(ld), 0);
+            set_at(&mut from_load_lat, to_idx(ld) - body_start, 0);
         }
         let mut load_to_stage1_lat = 0u32;
         for &s1 in &stage1_insts {
@@ -1069,7 +1008,11 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             let mut best = NONE;
             // Latency along data operands of a body non-terminator (no edge args).
             for_each_operand_use(view, si, |v| {
-                let d = at(&from_load_lat, to_idx(v));
+                let vi = to_idx(v);
+                if !body.contains(&vi) {
+                    return;
+                }
+                let d = at(&from_load_lat, vi - body_start);
                 if d != NONE {
                     let cand = d.saturating_add(m5_op_latency(view.op(si)));
                     if best == NONE || cand > best {
@@ -1078,7 +1021,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 }
             });
             if best != NONE {
-                set_at(&mut from_load_lat, si, best);
+                set_at(&mut from_load_lat, si - body_start, best);
                 if best > load_to_stage1_lat {
                     load_to_stage1_lat = best;
                 }
@@ -1095,19 +1038,15 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         for inst in body_start..body_end {
             let op = view.op(inst);
             let ty = Ty(at(view.tys, inst));
-            match op {
-                Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide => {}
-                Op::Load | Op::Store => ldst_ops = ldst_ops.saturating_add(1),
-                Op::Fadd | Op::Fsub | Op::Fmul | Op::Fma | Op::Fmuladd | Op::Fdiv | Op::Fneg | Op::Fabs | Op::Fcmp => {
-                    fp_ops = fp_ops.saturating_add(1);
-                }
-                _ => {
-                    if is_fp_scalar(ty) {
-                        fp_ops = fp_ops.saturating_add(1);
-                    } else {
-                        alu_ops = alu_ops.saturating_add(1);
-                    }
-                }
+            if matches!(op.constant_kind(), ConstKind::Int | ConstKind::WideInt | ConstKind::Float | ConstKind::WideFloat) {
+                continue;
+            }
+            if matches!(op.memory_role(), MemoryRole::Load | MemoryRole::Store) {
+                ldst_ops = ldst_ops.saturating_add(1);
+            } else if is_fp_scalar(ty) || op == Op::Fcmp {
+                fp_ops = fp_ops.saturating_add(1);
+            } else {
+                alu_ops = alu_ops.saturating_add(1);
             }
         }
         // Account for the loop-exit compare when it sits in `header` (`HeaderBody`).
@@ -1123,7 +1062,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         // Compute `RecMII`: maximum intra-iteration latency path from each loop-carried param `p`
         // to its back-edge value `back_args[pos]`.
         let mut rec_mii = 1u32;
-        let mut dist = filled(len, NONE, &alloc);
+        let mut dist = [NONE; MAX_BODY_INSTS];
         for pos in 0..h_params.len() {
             let p_idx = h_params.start + pos;
             let p_inst = to_u32(p_idx);
@@ -1133,7 +1072,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                 continue;
             }
             for inst in body_start..body_end {
-                set_at(&mut dist, inst, NONE);
+                set_at(&mut dist, inst - body_start, NONE);
             }
             for inst in body_start..body_end {
                 let mut best = NONE;
@@ -1148,7 +1087,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                     } else {
                         let vi = to_idx(v);
                         if vi >= body_start && vi < body_end {
-                            let prev = at(&dist, vi);
+                            let prev = at(&dist, vi - body_start);
                             if prev != NONE {
                                 let cand = prev.saturating_add(m5_op_latency(view.op(inst)));
                                 if best == NONE || cand > best {
@@ -1158,9 +1097,9 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
                         }
                     }
                 });
-                set_at(&mut dist, inst, best);
+                set_at(&mut dist, inst - body_start, best);
             }
-            let rec_lat = at(&dist, bi);
+            let rec_lat = at(&dist, bi - body_start);
             if rec_lat != NONE && rec_lat > rec_mii {
                 rec_mii = rec_lat;
             }
@@ -1168,13 +1107,6 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
         let _ii = res_mii.max(rec_mii);
 
         // Enforce register-pressure ceiling (zero spills!).
-        let mut is_loop_inst = filled(len, false, &alloc);
-        for p in h_params.start..h_params.end {
-            set_at(&mut is_loop_inst, p, true);
-        }
-        for inst in body_start..body_end {
-            set_at(&mut is_loop_inst, inst, true);
-        }
         let (peak_gprs, peak_fprs) = estimate_kernel_register_pressure(
             view,
             h_params,
@@ -1184,7 +1116,7 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             &is_stage0_load,
             &stage1_insts,
             &back_args,
-            &is_loop_inst,
+            body,
             alloc,
         );
         if peak_gprs > opts.max_gprs || peak_fprs > opts.max_fprs {
@@ -1201,7 +1133,6 @@ fn find_pipelinable_loop<A: Allocator + Copy>(
             iv_ty,
             iv_init,
             bound,
-            cmp_cond,
             pre_args,
             back_args,
             exit_args,
@@ -1347,7 +1278,7 @@ fn pipeline_one_loop<A: Allocator + Copy>(
             if has_guard {
                 func.block_starts.push(to_u32(func.ops.len()));
                 func.block_kinds.push(BlockKind::Normal.to_byte());
-                let has_any = push_icmp_emit(&mut func, plan.cmp_cond, iv_init_emit, bound_emit, &mut fixups);
+                let has_any = push_icmp_emit(&mut func, IntCond::Ult, iv_init_emit, bound_emit, &mut fixups);
                 let mut g_exit_args =
                     Vec::with_capacity_in(plan.exit_args.len() + plan.promoted_header_params.len(), alloc);
                 for &ea in &plan.exit_args {
@@ -1389,16 +1320,11 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                 set_at(&mut pro_map, si, mapped);
             }
             forward_fixups_with_aliases(&mut pro_fixups, &pro_aliases, &mut fixups);
-            let has_two = match (plan.shape, plan.cmp_cond) {
-                (LoopShape::HeaderBody { .. }, IntCond::Ule) => {
-                    push_icmp_emit(&mut func, IntCond::Ult, iv_init_emit, bound_emit, &mut fixups)
-                }
-                _ => {
-                    let k1 = push_iconst(&mut func, plan.iv_ty, 1);
-                    let iv_1 = push_bin_emit(&mut func, Op::Add, Flags::NONE, plan.iv_ty, iv_init_emit, EmitVal::New(k1), &mut fixups);
-                    push_icmp_emit(&mut func, plan.cmp_cond, EmitVal::New(iv_1), bound_emit, &mut fixups)
-                }
-            };
+            let k1 = push_iconst(&mut func, plan.iv_ty, 1);
+            let iv_1 = push_bin_emit(
+                &mut func, Op::Add, Flags::NONE, plan.iv_ty, iv_init_emit, EmitVal::New(k1), &mut fixups,
+            );
+            let has_two = push_icmp_emit(&mut func, IntCond::Ult, EmitVal::New(iv_1), bound_emit, &mut fixups);
             let mut pro_out = blaze_own::LinearGuard::new(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.pre_args.len() + plan.stage0_loads.len()) },
                 move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
@@ -1461,15 +1387,8 @@ fn pipeline_one_loop<A: Allocator + Copy>(
                 set_at(&mut s1_map, si, mapped);
             }
 
-            let keep_kernel = match (plan.shape, plan.cmp_cond) {
-                (LoopShape::HeaderBody { .. }, IntCond::Ule) => {
-                    push_icmp_emit(&mut func, IntCond::Ult, EmitVal::New(i_next), bound_emit, &mut fixups)
-                }
-                _ => {
-                    let i_next2 = push_bin(&mut func, Op::Add, Flags::NONE, plan.iv_ty, i_next, k1);
-                    push_icmp_emit(&mut func, plan.cmp_cond, EmitVal::New(i_next2), bound_emit, &mut fixups)
-                }
-            };
+            let i_next2 = push_bin(&mut func, Op::Add, Flags::NONE, plan.iv_ty, i_next, k1);
+            let keep_kernel = push_icmp_emit(&mut func, IntCond::Ult, EmitVal::New(i_next2), bound_emit, &mut fixups);
             let mut k_out = blaze_own::LinearGuard::new(
                 with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(plan.pre_args.len() + plan.stage0_loads.len()) },
                 move |v: blaze_own::cap::Vec<_>| with alloc = wave_alloc { v.free() },
@@ -1655,7 +1574,7 @@ mod tests {
     /// `acc = rotr((acc ^ load(p[i])) * 0x9e3779b97f4a7c15, 17)`
     /// over `0..n` (so `n == 16` sits at the exact end of the 128-byte slot; any speculative
     /// out-of-bounds read of `p[16]` immediately traps in `eval::run_in`!).
-    fn build_crypto_mix_header_body() -> Func<TestHeap> {
+    fn build_crypto_mix_header_body(cond: IntCond, store_first: bool) -> Func<TestHeap> {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let sig = b.sig(Conv::C, Variadic::No, &[Param::of(Ty::I64)], &[Param::of(Ty::I64)]);
         b.set_signature(sig);
@@ -1680,12 +1599,15 @@ mod tests {
         b.begin(header);
         let i = b.param(Ty::I64);
         let acc = b.param(Ty::I64);
-        let keep = b.icmp(IntCond::Ult, i, n);
+        let keep = b.icmp(cond, i, n);
         b.br(Flags::NONE, keep, (body, &[]), (exit, &[acc]));
 
         b.begin(body);
         let off = b.binary(Op::Shl, Flags::NONE, i, three);
         let addr = b.ptr_add(Flags::NONE, p, off);
+        if store_first {
+            b.store(Flags::NONE, one, addr, 0, MemAttrs::aligned(3));
+        }
         let loaded = b.load(Ty::I64, Flags::NONE, addr, 0, MemAttrs::aligned(3));
         let xored = b.binary(Op::Xor, Flags::NONE, acc, loaded);
         let muled = b.binary(Op::Mul, Flags::NONE, xored, k_mix);
@@ -1743,8 +1665,22 @@ mod tests {
     }
 
     #[test]
+    fn sms_declines_same_iteration_store_before_load() {
+        let func = build_crypto_mix_header_body(IntCond::Ult, true);
+        let out = swing_modulo_schedule(func.view(), ModuloSchedOpts::apple_m5(), TestHeap).unwrap();
+        assert_eq!(out.stats.loads_hoisted, 0);
+    }
+
+    #[test]
+    fn sms_declines_inclusive_bound_that_may_be_max() {
+        let func = build_crypto_mix_header_body(IntCond::Ule, false);
+        let out = swing_modulo_schedule(func.view(), ModuloSchedOpts::apple_m5(), TestHeap).unwrap();
+        assert_eq!(out.stats.loops_pipelined, 0);
+    }
+
+    #[test]
     fn sms_pipelines_crypto_mix_header_body_exact_no_oob() {
-        let func = build_crypto_mix_header_body();
+        let func = build_crypto_mix_header_body(IntCond::Ult, false);
         let out = swing_modulo_schedule(func.view(), ModuloSchedOpts::apple_m5(), TestHeap).unwrap();
         assert!(verify(out.func.view()).is_ok());
         assert_eq!(out.stats.loops_pipelined, 1);
@@ -1794,7 +1730,7 @@ mod tests {
 
     #[test]
     fn sms_respects_register_pressure_ceiling() {
-        let func = build_crypto_mix_header_body();
+        let func = build_crypto_mix_header_body(IntCond::Ult, false);
         let tight = ModuloSchedOpts {
             max_gprs: 3,
             max_fprs: 28,

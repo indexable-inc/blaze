@@ -110,8 +110,9 @@ fn propagate_inner<A: Allocator + Copy>(
     let into = incoming(&view, &reached, &jump, &alloc);
 
     // Single pass over reached blocks: build CSR def-use edges for values that can ever gain a
-    // fact, record each eligible block parameter's block, and seed the worklist.
-    let mut param_block = filled(len, NONE, &alloc);
+    // fact, initialize each eligible block parameter's meet, and seed the worklist.
+    let mut param_index = filled(len, NONE, &alloc);
+    let mut meets = Vec::new_in(alloc);
     let mut use_counts = filled(len + 1, 0u32, &alloc);
     let mut raw_edges = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
@@ -130,7 +131,15 @@ fn propagate_inner<A: Allocator + Copy>(
         if into.targets_only[b] {
             let edges = into.edges_into(b);
             for (k, param) in (params.start..params.end).enumerate() {
-                param_block[param] = b as u32;
+                param_index[param] = to_u32(meets.len());
+                meets.push(ParamMeet {
+                    block: to_u32(b),
+                    matched: 0,
+                    first: NONE,
+                    distinct: false,
+                    #[cfg(test)]
+                    visits: 0,
+                });
                 let p = param as u32;
                 for &args in edges {
                     let arg = view.extra[args as usize + k];
@@ -181,12 +190,13 @@ fn propagate_inner<A: Allocator + Copy>(
     }
     let mut facts = Facts {
         view,
+        rebound: if view.ops.contains(&Op::Suspend.to_byte()) { view.params(Block(0)) } else { 0..0 },
         plant: cfg!(test) && plant == Plant::FoldSubAsAdd,
         aliases,
         known: filled(len, Known::No, &alloc),
     };
     let mut users = Users {
-        param_block, use_start, use_list, queue, in_work,
+        param_index, meets, use_start, use_list, queue, in_work,
         #[cfg(test)]
         wake_work: 0,
     };
@@ -216,6 +226,9 @@ fn propagate_inner<A: Allocator + Copy>(
     #[cfg(test)]
     {
         *work += users.wake_work;
+        for meet in users.meets.iter() {
+            *work += meet.visits;
+        }
     }
     collapse_const_terminators(&view, &reached, &facts, &mut jump, &mut any_jump);
 
@@ -509,6 +522,8 @@ struct Alias {
 /// The facts found so far.
 struct Facts<'v, A: Allocator> {
     view: View<'v>,
+    /// Poll arguments are supplied anew on resume, unlike saved SSA values.
+    rebound: core::ops::Range<usize>,
     /// `Plant::FoldSubAsAdd`, in a test.
     plant: bool,
     aliases: Vec<Alias, A>,
@@ -563,44 +578,52 @@ impl<A: Allocator> Facts<'_, A> {
         }
     }
 
-    /// Block parameter `param`, the `k`th of its block, whose block's edges have their
-    /// arguments at `edges` in `extra`.
-    fn param(&self, param: usize, k: usize, edges: &[u32]) -> Fact {
+    /// Alias classes only merge and constants never change. A matched prefix
+    /// therefore stays matched, even if its representative becomes a self edge.
+    /// Retry only the first conflicting argument on each wake.
+    fn param(&self, param: usize, meet: &mut ParamMeet, into: &Incoming<A>) -> Fact {
+        let block = to_idx(meet.block);
+        let k = param - to_idx(self.view.block_starts[block]);
+        let edges = into.edges_into(block);
         let ty = Ty(self.view.tys[param]);
-        let mut can_const = (ty.is_scalar() && (ty.is_int() || ty.is_float())) || ty == Ty::PTR;
-        let mut same: Option<u32> = None;
-        let mut all_same = true;
-        let mut constant = Known::No;
-        for &args in edges {
-            let arg = self.resolve(self.view.extra[args as usize + k]);
-            if arg == param as u32 {
-                continue;
+        if meet.first != NONE {
+            meet.first = self.resolve(meet.first);
+            if meet.first == to_u32(param) {
+                meet.first = NONE;
             }
-            if let Some(first) = same {
-                all_same &= first == arg;
-                if can_const {
-                    can_const = self.known[to_idx(arg)] == constant;
-                }
-                if !all_same && !can_const {
-                    return Fact::None;
-                }
-            } else {
-                same = Some(arg);
-                if can_const {
-                    constant = self.known[to_idx(arg)];
-                    can_const = match constant {
-                        Known::Int(_) => ty.is_int(),
-                        Known::Float(_) => ty.is_float(),
+        }
+        for &args in &edges[meet.matched..] {
+            #[cfg(test)]
+            {
+                meet.visits += 1;
+            }
+            let arg = self.resolve(self.view.extra[args as usize + k]);
+            if arg != to_u32(param) {
+                if meet.first == NONE {
+                    meet.first = arg;
+                } else if meet.first != arg {
+                    let constant = self.known[to_idx(meet.first)];
+                    let supported = match constant {
+                        Known::Int(_) => ty.is_scalar() && ty.is_int(),
+                        Known::Float(_) => ty.is_scalar() && ty.is_float(),
                         Known::FuncRef(_) => ty == Ty::PTR,
                         Known::No | Known::Pair(..) => false,
                     };
+                    if !supported || self.known[to_idx(arg)] != constant {
+                        return Fact::None;
+                    }
+                    // Distinct definitions of the same immutable constant.
+                    meet.distinct = true;
                 }
             }
+            meet.matched += 1;
         }
-        if all_same {
-            same.map_or(Fact::None, Fact::Stands)
+        if meet.first == NONE {
+            Fact::None
+        } else if meet.distinct {
+            Fact::Known(self.known[to_idx(meet.first)])
         } else {
-            Fact::Known(constant)
+            Fact::Stands(meet.first)
         }
     }
 
@@ -842,8 +865,18 @@ fn at<T: Copy>(slice: &[T], i: usize, default: T) -> T {
     slice.get(i).copied().unwrap_or(default)
 }
 
+struct ParamMeet {
+    block: u32,
+    matched: usize,
+    first: u32,
+    distinct: bool,
+    #[cfg(test)]
+    visits: u64,
+}
+
 struct Users<A: Allocator> {
-    param_block: Vec<u32, A>,
+    param_index: Vec<u32, A>,
+    meets: Vec<ParamMeet, A>,
     use_start: Vec<u32, A>,
     use_list: Vec<u32, A>,
     queue: Queue<A>,
@@ -868,7 +901,7 @@ impl<A: Allocator + Copy> Users<A> {
         } else {
             // A parameter also compares each input to itself. An input in
             // 'from' becomes a self edge, even if 'to' has no explicit uses.
-            if self.param_block[to_idx(other)] != NONE {
+            if self.param_index[to_idx(other)] != NONE {
                 self.queue.push(other, &mut self.in_work);
             }
             (to, from)
@@ -936,10 +969,9 @@ fn drain_worklist<A: Allocator + Copy>(
         if facts.decided(v) {
             continue;
         }
-        let b = users.param_block[v];
-        let fact = if b != NONE {
-            let k = v.saturating_sub(to_idx(at(view.block_starts, to_idx(b), 0)));
-            facts.param(v, k, into.edges_into(to_idx(b)))
+        let index = users.param_index[v];
+        let fact = if index != NONE {
+            facts.param(v, &mut users.meets[to_idx(index)], into)
         } else {
             facts.inst(v)
         };
@@ -947,7 +979,9 @@ fn drain_worklist<A: Allocator + Copy>(
             Fact::None => {}
             Fact::Stands(other) => {
                 let name = facts.resolve(other);
-                if name != v_u32 {
+                // Aliases apply to every use, including saved values read after
+                // suspension. Reject rebound names before any dependent fold.
+                if name != v_u32 && !facts.rebound.contains(&to_idx(name)) {
                     users.alias(facts, v, name);
                     *any_stands = true;
                 }
@@ -1288,6 +1322,71 @@ mod tests {
         builder::{Builder, Full, Param, Variadic},
         func::Conv,
     };
+
+    #[test]
+    fn saved_identities_do_not_read_the_next_polls_arguments() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(
+            Conv::C, Variadic::No,
+            &[Param::of(Ty::PTR), Param::of(Ty::I32), Param::of(Ty::I1)],
+            &[Param::of(Ty::I32), Param::of(Ty::I32)],
+        );
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let resume = b.create_block(BlockKind::Normal);
+        let cancel = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let _state = b.param(Ty::PTR);
+        let x = b.param(Ty::I32);
+        let flag = b.param(Ty::I1);
+        let zero = b.iconst(Ty::I32, 0);
+        let sum = b.binary(Op::Add, Flags::NONE, x, zero);
+        let selected = b.select(Flags::NONE, flag, x, x);
+        b.suspend(0, resume, cancel, &[zero, zero]);
+        b.begin(resume);
+        b.ret(&[sum, selected]);
+        b.begin(cancel);
+        b.cancelled();
+        let input = b.finish_checked().unwrap();
+        let (out, _) = propagate_counted(input.view(), TestHeap).unwrap();
+        let view = out.view();
+        let results = view.operands(view.terminator(resume)).values();
+        assert_eq!(results.get(0), sum);
+        assert_eq!(results.get(1), selected);
+    }
+
+    #[test]
+    fn staggered_constant_arguments_advance_one_prefix() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let sig = b.sig(Conv::C, Variadic::No, &[], &[Param::of(Ty::I32)]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        let merge = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let zero = b.iconst(Ty::I32, 0);
+        let mut args = [[zero]; 256];
+        // Each negation publishes zero one worklist step later.
+        for i in 1..args.len() {
+            args[i][0] = b.unary(Op::Neg, Flags::NONE, args[i - 1][0]);
+        }
+        let mut cases: [(u128, (Block, &[Value])); 255] = [(0, (merge, &[])); 255];
+        for (i, case) in cases.iter_mut().enumerate() {
+            *case = (u128::try_from(i).unwrap(), (merge, &args[i + 1]));
+        }
+        // All edges participate in the meet before terminator folding.
+        b.switch(zero, (merge, &args[0]), &cases);
+        b.begin(merge);
+        let p = b.param(Ty::I32);
+        let doubled = b.binary(Op::Add, Flags::NONE, p, p);
+        b.ret(&[doubled]);
+        let input = b.finish_checked().unwrap();
+        let (out, work) = propagate_counted(input.view(), TestHeap).unwrap();
+        let view = out.view();
+        let result = view.operands(view.terminator(merge)).values().get(0);
+        assert_eq!(view.op(result.index()), Op::Iconst);
+        assert_eq!(view.operands(result.index()).imm(), 0);
+        assert!(work < 256 * 16, "repeated parameter prefix scans: {work}");
+    }
 
     #[test]
     fn bottom_up_aliases_wake_dependent_when_constant_arrives() {

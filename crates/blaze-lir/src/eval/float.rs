@@ -20,7 +20,10 @@
 //! (`frem` of `f128`: at most 32,766); nothing recurses.
 
 use super::EvalError;
-use crate::{FloatCond, Op, Scalar, Ty};
+use crate::{
+    FloatCond, Op, Ty,
+    arith::{FloatBinary, FloatOp, float_op},
+};
 
 /// The `inst` of an error [`float_bin`] makes, which has no instruction: the caller puts its
 /// own in with [`placed`].
@@ -30,7 +33,8 @@ const UNPLACED: usize = usize::MAX;
 pub(crate) fn placed(error: EvalError, inst: usize) -> EvalError {
     match error {
         EvalError::Unsupported { inst: UNPLACED, op, what } => EvalError::Unsupported { inst, op, what },
-        other => other,
+        EvalError::Unsupported { .. } | EvalError::Args { .. } | EvalError::Unset { .. }
+        | EvalError::Depth { .. } => error,
     }
 }
 
@@ -54,19 +58,14 @@ pub(crate) struct Format {
 }
 
 impl Format {
-    /// The format of a scalar float type, or `None` for any other type. Field widths from
-    /// IEEE 754-2008 table 3.5 (binary16: 5 and 10; binary32: 8 and 23; binary64: 11 and 52;
-    /// binary128: 15 and 112).
+    /// The format of a scalar float type, or `None` for any other type.
     pub(crate) const fn of(ty: Ty) -> Option<Format> {
         if !ty.is_scalar() {
             return None;
         }
-        match ty.elem() {
-            Scalar::F16 => Some(Format { exp: 5, frac: 10 }),
-            Scalar::F32 => Some(Format { exp: 8, frac: 23 }),
-            Scalar::F64 => Some(Format { exp: 11, frac: 52 }),
-            Scalar::F128 => Some(Format { exp: 15, frac: 112 }),
-            _ => None,
+        match ty.elem().float_format() {
+            Some(format) => Some(Format { exp: format.exp_bits, frac: format.frac_bits }),
+            None => None,
         }
     }
 
@@ -150,7 +149,7 @@ const fn shr_round(m: u128, s: u32, sticky: bool) -> (u128, bool, bool) {
         0 => (m, false, sticky),
         1..=127 => (m >> s, (m >> (s - 1)) & 1 == 1, sticky || m & low(s - 1) != 0),
         128 => (0, m >> 127 == 1, sticky || m & low(127) != 0),
-        _ => (0, false, sticky || m != 0),
+        129.. => (0, false, sticky || m != 0),
     }
 }
 
@@ -159,7 +158,7 @@ const fn shr_jam(m: u128, s: u32) -> u128 {
     match s {
         0 => m,
         1..=127 => (m >> s) | (m & low(s) != 0) as u128,
-        _ => (m != 0) as u128,
+        128.. => (m != 0) as u128,
     }
 }
 
@@ -356,14 +355,17 @@ pub(crate) fn float_bin(op: Op, ty: Ty, a: u128, b: u128) -> Result<u128, EvalEr
     let sign = format.sign();
     let (a, b) = (a & low(format.width()), b & low(format.width()));
     let nan = |x: u128| matches!(format.unpack(x).1, Class::Nan);
-    Ok(match op {
-        Op::Fadd => add(format, a, b),
-        Op::Fsub => add(format, a, b ^ sign),
-        Op::Fmul => mul(format, a, b),
-        Op::Fdiv => div(format, a, b),
-        Op::Frem => rem(format, a, b),
+    let Some(FloatOp::Binary(binary)) = float_op(op) else {
+        return Err(refuse(op, "this operation as a two-operand float operation"));
+    };
+    Ok(match binary {
+        FloatBinary::Fadd => add(format, a, b),
+        FloatBinary::Fsub => add(format, a, b ^ sign),
+        FloatBinary::Fmul => mul(format, a, b),
+        FloatBinary::Fdiv => div(format, a, b),
+        FloatBinary::Frem => rem(format, a, b),
         // "IEEE 754-2008 `minNum`: a NaN operand gives the other (`f32::min`)."
-        Op::FminNum | Op::FmaxNum => {
+        FloatBinary::FminNum | FloatBinary::FmaxNum => {
             if nan(a) {
                 return Ok(b);
             }
@@ -374,14 +376,14 @@ pub(crate) fn float_bin(op: Op, ty: Ty, a: u128, b: u128) -> Result<u128, EvalEr
             if ka == kb && a != b {
                 return Err(refuse(op, "an `fmin_num` or `fmax_num` of +0 and -0, whose result LIR leaves open"));
             }
-            if (ka < kb) == (op == Op::FminNum) { a } else { b }
+            if (ka < kb) == (binary == FloatBinary::FminNum) { a } else { b }
         }
         // "IEEE 754-2019 `minimum`: a NaN operand gives NaN"; -0 is below +0.
-        Op::Fminimum | Op::Fmaximum => {
+        FloatBinary::Fminimum | FloatBinary::Fmaximum => {
             if nan(a) || nan(b) {
                 return Ok(format.nan());
             }
-            let min = op == Op::Fminimum;
+            let min = binary == FloatBinary::Fminimum;
             let (ka, kb) = (format.key(a), format.key(b));
             if ka == kb {
                 let negative = a & sign != 0;
@@ -390,8 +392,7 @@ pub(crate) fn float_bin(op: Op, ty: Ty, a: u128, b: u128) -> Result<u128, EvalEr
             if (ka < kb) == min { a } else { b }
         }
         // "Non-arithmetic": the magnitude of `a`, the sign of `b`, a NaN's payload kept.
-        Op::Fcopysign => (a & !sign) | (b & sign),
-        _ => return Err(refuse(op, "this operation as a two-operand float operation")),
+        FloatBinary::Fcopysign => (a & !sign) | (b & sign),
     })
 }
 

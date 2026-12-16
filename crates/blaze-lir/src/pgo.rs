@@ -13,6 +13,7 @@ use crate::{
     func::BlockKind,
     inline::SiteWeights,
     lto::ModuleBody,
+    op::CallKind,
     summary::FnSummary,
 };
 
@@ -152,14 +153,14 @@ pub fn cfg_shape_digest_of(view: View<'_>) -> [u8; 32] {
         let mut direct_calls: u32 = 0;
         let mut indirect_calls: u32 = 0;
         for at in range {
-            match view.op(at) {
-                Op::Call | Op::Invoke | Op::TailCall => {
+            match view.op(at).call_kind() {
+                CallKind::DirectCall | CallKind::DirectInvoke | CallKind::DirectTailCall => {
                     direct_calls = direct_calls.saturating_add(1);
                 }
-                Op::CallIndirect | Op::InvokeIndirect | Op::TailCallIndirect => {
+                CallKind::IndirectCall | CallKind::IndirectInvoke | CallKind::IndirectTailCall => {
                     indirect_calls = indirect_calls.saturating_add(1);
                 }
-                _ => {}
+                CallKind::None => {}
             }
         }
         h.update(&direct_calls.to_le_bytes());
@@ -612,9 +613,7 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         let target_cfg = cfg_shape_digest.filter(|&c| c != [0u8; 32]);
 
         // Tier 2a: stale body digest, exact CFG shape match (default 75% decay).
-        if policy.stale_shape_permille > 0
-            && let Some(cfg) = target_cfg
-        {
+        if let Some(cfg) = target_cfg.filter(|_| policy.stale_shape_permille > 0) {
             if let Some(sym) = target_sym {
                 let mut best: Option<(BodyId, u64)> = None;
                 for &id in self.identities.iter() {
@@ -647,14 +646,12 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
 
             if policy.allow_unique_shape_fallback {
                 let mut unique: Option<(BodyId, u64)> = None;
-                let mut count: usize = 0;
                 for &id in self.identities.iter() {
                     if id.cfg_shape_digest != cfg {
                         continue;
                     }
-                    if let Some(sym) = target_sym
-                        && id.item_path_hash != [0u8; 32]
-                        && id.item_path_hash != sym
+                    if id.item_path_hash != [0u8; 32]
+                        && target_sym.is_some_and(|sym| id.item_path_hash != sym)
                     {
                         continue;
                     }
@@ -662,17 +659,13 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
                     if w == 0 {
                         continue;
                     }
-                    count = count.saturating_add(1);
-                    if count == 1 {
-                        unique = Some((id.body, w));
-                    } else {
+                    if unique.is_some() {
                         unique = None;
                         break;
                     }
+                    unique = Some((id.body, w));
                 }
-                if count == 1
-                    && let Some((matched_body, raw_weight)) = unique
-                {
+                if let Some((matched_body, raw_weight)) = unique {
                     stats.record_hit(MatchConfidence::StaleShapeExact);
                     return Some(PgoBodyMatch {
                         matched_body,
@@ -686,9 +679,7 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
         }
 
         // Tier 2b: symbol-only fallback with stronger bounded decay (default 50%).
-        if policy.stale_symbol_permille > 0
-            && let Some(sym) = target_sym
-        {
+        if let Some(sym) = target_sym.filter(|_| policy.stale_symbol_permille > 0) {
             let mut best: Option<(BodyId, u64)> = None;
             for &id in self.identities.iter() {
                 if id.item_path_hash != sym {
@@ -763,9 +754,8 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
             }
             let sym = (cur.item_path_hash != [0u8; 32]).then_some(cur.item_path_hash);
             let cfg = (cur.cfg_shape_digest != [0u8; 32]).then_some(cur.cfg_shape_digest);
-            if let Some(m) = self.match_body(cur.body, sym, cfg, policy, &mut stats)
-                && m.decayed_weight > 0
-            {
+            let hit = self.match_body(cur.body, sym, cfg, policy, &mut stats);
+            if let Some(m) = hit.filter(|m| m.decayed_weight > 0) {
                 raw_bodies.push(BodyWeight { body: cur.body, weight: m.decayed_weight });
                 matched.push((cur.body, m));
                 old_to_new.push((m.matched_body, cur.body));
@@ -796,11 +786,8 @@ impl<A: Allocator + Copy> PgoSiteTable<A> {
             for ind in self.indirect_sites_for(m.matched_body) {
                 if let Some(mut remapped) = ind.decayed(pm, 1_000) {
                     remapped.caller = cur_body;
-                    for slot in &mut remapped.top_targets {
-                        if slot.count > 0
-                            && let Ok(idx) =
-                                old_to_new.binary_search_by_key(&slot.target, |row| row.0)
-                        {
+                    for slot in remapped.top_targets.iter_mut().filter(|s| s.count > 0) {
+                        if let Ok(idx) = old_to_new.binary_search_by_key(&slot.target, |row| row.0) {
                             slot.target = old_to_new[idx].1;
                         }
                     }

@@ -145,31 +145,13 @@ fn is_zero_elem_const(view: &View<'_>, inst: usize, elem_ty: Ty) -> bool {
     if Ty(at(view.tys, inst)) != elem_ty {
         return false;
     }
-    match view.op(inst) {
-        Op::Iconst => elem_ty == Ty::I32 && at(view.data, inst) == 0,
-        Op::Fconst => elem_ty == Ty::F32 && at(view.data, inst) == 0,
-        Op::FconstWide => {
-            if elem_ty != Ty::F64 {
-                return false;
-            }
-            let pos = to_idx(at(view.data, inst));
-            at(view.extra, pos) == 0 && at(view.extra, pos + 1) == 0
-        }
-        _ => false,
+    let op = view.op(inst);
+    if op == Op::FconstWide && elem_ty == Ty::F64 {
+        let pos = to_idx(at(view.data, inst));
+        return at(view.extra, pos) == 0 && at(view.extra, pos + 1) == 0;
     }
-}
-
-#[inline]
-fn strip_int_ext(view: &View<'_>, mut v: u32) -> u32 {
-    for _ in 0..8 {
-        let vi = to_idx(v);
-        if matches!(view.op(vi), Op::Zext | Op::Sext) {
-            v = at(view.data, vi);
-        } else {
-            break;
-        }
-    }
-    v
+    ((op == Op::Iconst && elem_ty == Ty::I32) || (op == Op::Fconst && elem_ty == Ty::F32))
+        && at(view.data, inst) == 0
 }
 
 #[inline]
@@ -181,7 +163,7 @@ fn same_val_or_const(view: &View<'_>, a: u32, b: u32) -> bool {
     let bi = to_idx(b);
     match (Narrow.const_u64(view, ai), Narrow.const_u64(view, bi)) {
         (Some(ca), Some(cb)) => ca == cb,
-        _ => strip_int_ext(view, a) == strip_int_ext(view, b),
+        (None, None) | (None, Some(_)) | (Some(_), None) => false,
     }
 }
 
@@ -369,8 +351,7 @@ fn ensure_sme2_intrinsic_sig<A: Allocator>(
             continue;
         };
         if func.names.get(start..end) == Some(want)
-            && let Some(&sig) = func.sigs.get(to_idx(rec.sig))
-            && sig_matches(sig, &func.sig_params)
+            && func.sigs.get(to_idx(rec.sig)).is_some_and(|&sig| sig_matches(sig, &func.sig_params))
         {
             return IntrinsicId(to_u32(row));
         }
@@ -545,30 +526,28 @@ struct CountedLoop<A: Allocator> {
     exit_args: Vec<u32, A>,
     skip_args: Vec<u32, A>,
     in_loop: Vec<bool, A>,
-    block_count: usize,
+    members: Vec<u32, A>,
 }
 
 #[inline]
 fn is_step_one(view: &View<'_>, inst: u32, iv: u32) -> bool {
     let i = to_idx(inst);
-    let (a, b) = match view.op(i) {
-        Op::Add => {
-            let pos = to_idx(at(view.data, i));
-            (at(view.extra, pos), at(view.extra, pos + 1))
+    let (a, b) = if view.op(i) == Op::Add {
+        let pos = to_idx(at(view.data, i));
+        (at(view.extra, pos), at(view.extra, pos + 1))
+    } else if view.op(i) == Op::Project {
+        let pos = to_idx(at(view.data, i));
+        let pair = at(view.extra, pos);
+        let field = at(view.extra, pos + 1);
+        let pi = to_idx(pair);
+        if field == 0 && pi < view.len() && view.op(pi) == Op::UaddOverflow {
+            let apos = to_idx(at(view.data, pi));
+            (at(view.extra, apos), at(view.extra, apos + 1))
+        } else {
+            return false;
         }
-        Op::Project => {
-            let pos = to_idx(at(view.data, i));
-            let pair = at(view.extra, pos);
-            let field = at(view.extra, pos + 1);
-            let pi = to_idx(pair);
-            if field == 0 && pi < view.len() && view.op(pi) == Op::UaddOverflow {
-                let apos = to_idx(at(view.data, pi));
-                (at(view.extra, apos), at(view.extra, apos + 1))
-            } else {
-                return false;
-            }
-        }
-        _ => return false,
+    } else {
+        return false;
     };
     (a == iv && Narrow.const_u64(view, to_idx(b)) == Some(1))
         || (b == iv && Narrow.const_u64(view, to_idx(a)) == Some(1))
@@ -684,7 +663,6 @@ fn discover_counted_loops<A: Allocator + Copy>(
         let Some((in_loop, members)) = cfg.loop_members(header, &back_latches, alloc) else {
             continue;
         };
-        let block_count = members.len();
 
         let h_params = view.params(Block(header));
         if h_params.is_empty() {
@@ -713,7 +691,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
             // outer loop's header branch after jump-threading collapses forwarding preheaders).
             let skip_args = match pre_br_skip {
                 Some((_, _, skip_blk, sa)) if skip_blk == exit => sa,
-                _ => Vec::new_in(alloc),
+                Some(_) | None => Vec::new_in(alloc),
             };
 
             // Identify primary IV `0..bound` stepping by `+1`.
@@ -734,7 +712,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
                     continue;
                 }
                 if let Some((bound, is_signed)) = parse_lt_cond(view, h_br.cond, p_inst, stay_is_then)
-                    && !at(&in_loop, to_idx(at(&cfg.inst_block, to_idx(bound))))
+                    .filter(|&(bound, _)| !at(&in_loop, to_idx(at(&cfg.inst_block, to_idx(bound)))))
                 {
                     found = Some((pos, p_ty, bound, is_signed));
                     break;
@@ -759,7 +737,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
                 exit_args,
                 skip_args,
                 in_loop,
-                block_count,
+                members,
             });
         } else if let Some(l_br) = read_loop_exit(view, latch, &in_loop, alloc) {
             // Post-tested / rotated loop (single block or multiple blocks with a latch test).
@@ -788,7 +766,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
                     continue;
                 }
                 if let Some((bound, is_signed)) = parse_lt_cond(view, l_br.cond, back_v, stay_is_then)
-                    && !at(&in_loop, to_idx(at(&cfg.inst_block, to_idx(bound))))
+                    .filter(|&(bound, _)| !at(&in_loop, to_idx(at(&cfg.inst_block, to_idx(bound)))))
                 {
                     found = Some((pos, p_ty, bound, is_signed));
                     break;
@@ -831,7 +809,7 @@ fn discover_counted_loops<A: Allocator + Copy>(
                 exit_args,
                 skip_args,
                 in_loop,
-                block_count,
+                members,
             });
         }
     }
@@ -866,8 +844,10 @@ impl StrideTerm {
 
     fn mul_term(self, other: Self) -> Self {
         match (self, other) {
-            (Self::Zero, _) | (_, Self::Zero) => Self::Zero,
-            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::Zero, Self::Zero | Self::Const(_) | Self::Dyn { .. } | Self::Unknown)
+            | (Self::Const(_) | Self::Dyn { .. } | Self::Unknown, Self::Zero) => Self::Zero,
+            (Self::Unknown, Self::Unknown | Self::Const(_) | Self::Dyn { .. })
+            | (Self::Const(_) | Self::Dyn { .. }, Self::Unknown) => Self::Unknown,
             (Self::Const(a), Self::Const(b)) => a.checked_mul(b).map_or(Self::Unknown, Self::Const),
             (Self::Const(c), Self::Dyn { val, scale }) | (Self::Dyn { val, scale }, Self::Const(c)) => {
                 scale.checked_mul(c).map_or(Self::Unknown, |s| Self::Dyn { val, scale: s })
@@ -885,7 +865,10 @@ impl StrideTerm {
             {
                 s1.checked_add(s2).map_or(Self::Unknown, |s| Self::Dyn { val: v1, scale: s })
             }
-            _ => Self::Unknown,
+            (Self::Unknown, Self::Unknown | Self::Const(_) | Self::Dyn { .. })
+            | (Self::Const(_) | Self::Dyn { .. }, Self::Unknown)
+            | (Self::Dyn { .. }, Self::Dyn { .. } | Self::Const(_))
+            | (Self::Const(_), Self::Dyn { .. }) => Self::Unknown,
         }
     }
 
@@ -900,7 +883,7 @@ impl StrideTerm {
                 let q = scale / d;
                 if q == 1 { Some(DimStride::Value(val)) } else { None }
             }
-            _ => None,
+            Self::Const(_) | Self::Dyn { .. } | Self::Unknown => None,
         }
     }
 }
@@ -987,7 +970,7 @@ impl AffineInt {
             0 => [stride, StrideTerm::Zero, StrideTerm::Zero],
             1 => [StrideTerm::Zero, stride, StrideTerm::Zero],
             2 => [StrideTerm::Zero, StrideTerm::Zero, stride],
-            _ => [StrideTerm::Unknown; 3],
+            3.. => [StrideTerm::Unknown; 3],
         };
         Self {
             coeff,
@@ -1123,7 +1106,12 @@ struct NestRef<'a, A: Allocator> {
 }
 
 /// Evaluates an expression outside `L0` as a constant or `val * scale` `StrideTerm`.
-fn eval_outside_stride(view: &View<'_>, mut val: u32, in_outer: &[bool], inst_block: &[u32]) -> StrideTerm {
+fn eval_outside_stride(
+    view: &View<'_>,
+    mut val: u32,
+    in_outer: &[bool],
+    inst_block: &[u32],
+) -> StrideTerm {
     let mut scale = 1u64;
     for _ in 0..16 {
         let vi = to_idx(val);
@@ -1133,42 +1121,42 @@ fn eval_outside_stride(view: &View<'_>, mut val: u32, in_outer: &[bool], inst_bl
         if let Some(c) = Narrow.const_u64(view, vi) {
             return scale.checked_mul(c).map_or(StrideTerm::Unknown, StrideTerm::Const);
         }
-        match view.op(vi) {
-            Op::Zext | Op::Sext => {
-                val = at(view.data, vi);
-            }
-            Op::Shl => {
-                let pos = to_idx(at(view.data, vi));
-                let (a, b) = (at(view.extra, pos), at(view.extra, pos + 1));
-                let Some(sh) = Narrow.const_u64(view, to_idx(b)).filter(|&s| s <= 16) else {
-                    return StrideTerm::Dyn { val, scale };
-                };
-                let Some(next_scale) = scale.checked_shl(trunc_u32(sh)) else {
+        // An outside extension already computes exactly the required stride.
+        // Keep it opaque, along with any narrow arithmetic beneath it.
+        if Ty(at(view.tys, vi)) != Ty::I64 {
+            return StrideTerm::Dyn { val, scale };
+        }
+        if view.op(vi) == Op::Shl {
+            let pos = to_idx(at(view.data, vi));
+            let (a, b) = (at(view.extra, pos), at(view.extra, pos + 1));
+            let Some(sh) = Narrow.const_u64(view, to_idx(b)).filter(|&s| s <= 16) else {
+                return StrideTerm::Dyn { val, scale };
+            };
+            let Some(next_scale) = scale.checked_mul(1u64 << trunc_u32(sh)) else {
+                return StrideTerm::Unknown;
+            };
+            scale = next_scale;
+            val = a;
+        } else if view.op(vi) == Op::Mul {
+            let pos = to_idx(at(view.data, vi));
+            let (a, b) = (at(view.extra, pos), at(view.extra, pos + 1));
+            if let Some(c) = Narrow.const_u64(view, to_idx(b)).filter(|&c| c > 0) {
+                let Some(next_scale) = scale.checked_mul(c) else {
                     return StrideTerm::Unknown;
                 };
                 scale = next_scale;
                 val = a;
+            } else if let Some(c) = Narrow.const_u64(view, to_idx(a)).filter(|&c| c > 0) {
+                let Some(next_scale) = scale.checked_mul(c) else {
+                    return StrideTerm::Unknown;
+                };
+                scale = next_scale;
+                val = b;
+            } else {
+                return StrideTerm::Dyn { val, scale };
             }
-            Op::Mul => {
-                let pos = to_idx(at(view.data, vi));
-                let (a, b) = (at(view.extra, pos), at(view.extra, pos + 1));
-                if let Some(c) = Narrow.const_u64(view, to_idx(b)).filter(|&c| c > 0) {
-                    let Some(next_scale) = scale.checked_mul(c) else {
-                        return StrideTerm::Unknown;
-                    };
-                    scale = next_scale;
-                    val = a;
-                } else if let Some(c) = Narrow.const_u64(view, to_idx(a)).filter(|&c| c > 0) {
-                    let Some(next_scale) = scale.checked_mul(c) else {
-                        return StrideTerm::Unknown;
-                    };
-                    scale = next_scale;
-                    val = b;
-                } else {
-                    return StrideTerm::Dyn { val, scale };
-                }
-            }
-            _ => return StrideTerm::Dyn { val, scale },
+        } else {
+            return StrideTerm::Dyn { val, scale };
         }
     }
     StrideTerm::Unknown
@@ -1206,6 +1194,9 @@ fn match_aux_int_iv<A: Allocator>(view: &View<'_>, val: u32, nest: &NestRef<'_, 
             continue;
         };
         let step = eval_outside_stride(view, step_v, nest.in_outer, nest.inst_block);
+        if Ty(at(view.tys, vi)) != Ty::I64 {
+            return None;
+        }
         if !matches!(step, StrideTerm::Unknown) {
             return Some((axis, step));
         }
@@ -1239,7 +1230,8 @@ fn eval_affine_int<A: Allocator>(view: &View<'_>, root: u32, nest: &NestRef<'_, 
             }
             let vi = to_idx(cur);
             if let Some(c) = Narrow.const_u64(view, vi) {
-                res_opt = Some(i64::try_from(c).map_or(AffineInt::invalid(), AffineInt::from_const));
+                res_opt =
+                    Some(i64::try_from(c).map_or(AffineInt::invalid(), AffineInt::from_const));
                 break;
             }
             if !at(nest.in_outer, to_idx(at(nest.inst_block, vi))) {
@@ -1260,51 +1252,58 @@ fn eval_affine_int<A: Allocator>(view: &View<'_>, root: u32, nest: &NestRef<'_, 
                 res_opt = Some(AffineInt::from_iv(axis, step));
                 break;
             }
-            match view.op(vi) {
-                Op::Zext | Op::Sext => {
-                    cur = at(view.data, vi);
-                    depth += 1;
+            let op = view.op(vi);
+            // The dispatch cap bounds each primary i32 IV below 2^28. Only
+            // that IV may cross a narrow extension without a no-wrap proof.
+            if matches!(op, Op::Zext | Op::Sext) {
+                let src = at(view.data, vi);
+                if Ty(at(view.tys, to_idx(src))) != Ty::I32
+                    || !nest
+                        .loops
+                        .iter()
+                        .any(|lp| view.params(Block(lp.header)).start + lp.iv_pos == to_idx(src))
+                {
+                    return AffineInt::invalid();
                 }
-                Op::Shl => {
-                    let pos = to_idx(at(view.data, vi));
-                    let (a, b) = (at(view.extra, pos), at(view.extra, pos + 1));
-                    if sp >= frames.len() {
-                        res_opt = Some(AffineInt::invalid());
-                        break;
-                    }
-                    set_at(&mut frames, sp, AffFrame::ShlWait { shift_val: b });
-                    sp += 1;
-                    cur = a;
-                    depth += 1;
-                }
-                Op::Add => {
-                    let pos = to_idx(at(view.data, vi));
-                    let (a, b) = (at(view.extra, pos), at(view.extra, pos + 1));
-                    if sp >= frames.len() {
-                        res_opt = Some(AffineInt::invalid());
-                        break;
-                    }
-                    set_at(&mut frames, sp, AffFrame::AddWaitLhs { rhs: b, depth: depth + 1 });
-                    sp += 1;
-                    cur = a;
-                    depth += 1;
-                }
-                Op::Mul => {
-                    let pos = to_idx(at(view.data, vi));
-                    let (a, b) = (at(view.extra, pos), at(view.extra, pos + 1));
-                    if sp >= frames.len() {
-                        res_opt = Some(AffineInt::invalid());
-                        break;
-                    }
-                    set_at(&mut frames, sp, AffFrame::MulWaitLhs { rhs: b, depth: depth + 1 });
-                    sp += 1;
-                    cur = a;
-                    depth += 1;
-                }
-                _ => {
+                cur = src;
+                depth += 1;
+            } else if Ty(at(view.tys, vi)) != Ty::I64 {
+                return AffineInt::invalid();
+            } else if op == Op::Shl {
+                let pos = to_idx(at(view.data, vi));
+                let (a, b) = (at(view.extra, pos), at(view.extra, pos + 1));
+                if sp >= frames.len() {
                     res_opt = Some(AffineInt::invalid());
                     break;
                 }
+                set_at(&mut frames, sp, AffFrame::ShlWait { shift_val: b });
+                sp += 1;
+                cur = a;
+                depth += 1;
+            } else if op == Op::Add {
+                let pos = to_idx(at(view.data, vi));
+                let (a, b) = (at(view.extra, pos), at(view.extra, pos + 1));
+                if sp >= frames.len() {
+                    res_opt = Some(AffineInt::invalid());
+                    break;
+                }
+                set_at(&mut frames, sp, AffFrame::AddWaitLhs { rhs: b, depth: depth + 1 });
+                sp += 1;
+                cur = a;
+                depth += 1;
+            } else if op == Op::Mul {
+                let pos = to_idx(at(view.data, vi));
+                let (a, b) = (at(view.extra, pos), at(view.extra, pos + 1));
+                if sp >= frames.len() {
+                    res_opt = Some(AffineInt::invalid());
+                    break;
+                }
+                set_at(&mut frames, sp, AffFrame::MulWaitLhs { rhs: b, depth: depth + 1 });
+                sp += 1;
+                cur = a;
+                depth += 1;
+            } else {
+                return AffineInt::invalid();
             }
         }
 
@@ -1318,7 +1317,9 @@ fn eval_affine_int<A: Allocator>(view: &View<'_>, root: u32, nest: &NestRef<'_, 
             match frame {
                 AffFrame::Empty => return AffineInt::invalid(),
                 AffFrame::ShlWait { shift_val } => {
-                    res = if let Some(sh) = Narrow.const_u64(view, to_idx(shift_val)).filter(|&s| s <= 16) {
+                    res = if let Some(sh) =
+                        Narrow.const_u64(view, to_idx(shift_val)).filter(|&s| s <= 16)
+                    {
                         res.scale_const(1u64 << sh)
                     } else {
                         AffineInt::invalid()
@@ -1517,13 +1518,6 @@ impl GemmElem {
         matches!(self, Self::F32 | Self::F64 | Self::I32)
     }
 
-    /// Widening 16-bit float products (`bf16*bf16` = 16-bit significand, `f16*f16` = 22-bit
-    /// significand) are exact in `f32` (24-bit significand), so `Fadd(acc, Fmul(a, b))` and
-    /// `Fma(a, b, acc)` are both valid inputs to widening SME2 `BFMOPA`/`FMOPA`.
-    #[inline]
-    const fn is_widening_float(self) -> bool {
-        matches!(self, Self::Bf16ToF32 | Self::F16ToF32)
-    }
 }
 
 struct GemmKernel<A: Allocator> {
@@ -1554,33 +1548,86 @@ struct GemmKernel<A: Allocator> {
     outer_exit: u32,
     outer_pre_args: Vec<u32, A>,
     outer_exit_args: Vec<u32, A>,
-    outer_blocks: Vec<bool, A>,
 }
 
-/// Checks if `sub` is a strict subset of `sup`.
-fn is_strict_subset(sub: &[bool], sup: &[bool]) -> bool {
-    let mut strict = false;
-    for i in 0..sub.len() {
-        let a = at(sub, i);
-        let b = at(sup, i);
-        if a && !b {
-            return false;
-        }
-        if b && !a {
-            strict = true;
-        }
-    }
-    strict
+/// Index headers and cross-block uses once. A counted loop has exactly one
+/// back edge, so a count of one excludes every other natural loop.
+struct LoopIndex<A: Allocator> {
+    descendants: Vec<[Option<usize>; 3], A>,
+    back_edges: Vec<usize, A>,
+    first_use: Vec<Option<usize>, A>,
+    uses: Vec<(u32, Option<usize>), A>,
 }
 
-/// Checks if `a` and `b` have no overlapping blocks.
-fn is_disjoint_sets(a: &[bool], b: &[bool]) -> bool {
-    for i in 0..a.len() {
-        if at(a, i) && at(b, i) {
+impl<A: Allocator + Copy> LoopIndex<A> {
+    fn build(
+        view: &View<'_>,
+        cfg: &CfgInfo<A>,
+        counted: &[CountedLoop<A>],
+        natural: &[(u32, u32)],
+        alloc: A,
+    ) -> Self {
+        let mut headers = filled(view.blocks(), None, &alloc);
+        let mut back_edges = filled(view.blocks(), 0usize, &alloc);
+        for (idx, lp) in counted.iter().enumerate() {
+            set_at(&mut headers, to_idx(lp.header), Some(idx));
+        }
+        for &(h, _) in natural {
+            let count = at(&back_edges, to_idx(h)) + 1;
+            set_at(&mut back_edges, to_idx(h), count);
+        }
+        // Count all natural back edges, but retain only the three possible
+        // nested headers (middle, inner, and optional zeroing sibling).
+        let mut descendants = Vec::new_in(alloc);
+        let mut subtree_edges = filled(view.blocks(), 0usize, &alloc);
+        for lp in counted {
+            let mut nested: [Option<usize>; 3] = [None; 3];
+            let mut edges = 0;
+            for &b in &lp.members {
+                if b != lp.header {
+                    if let Some(child) = at(&headers, to_idx(b)) {
+                        if let Some(slot) = nested.iter_mut().find(|slot| slot.is_none()) {
+                            *slot = Some(child);
+                        }
+                    }
+                }
+                edges += at(&back_edges, to_idx(b));
+            }
+            descendants.push(nested);
+            set_at(&mut subtree_edges, to_idx(lp.header), edges);
+        }
+        let mut first_use = filled(view.blocks(), None, &alloc);
+        let mut uses = Vec::new_in(alloc);
+        for inst in 0..view.len() {
+            let user = at(&cfg.inst_block, inst);
+            for_each_use(view, inst, |v| {
+                let def = to_idx(at(&cfg.inst_block, to_idx(v)));
+                if def != to_idx(user) {
+                    let next = at(&first_use, def);
+                    set_at(&mut first_use, def, Some(uses.len()));
+                    uses.push((user, next));
+                }
+            });
+        }
+        Self { descendants, back_edges: subtree_edges, first_use, uses }
+    }
+
+    fn closed(&self, lp: &CountedLoop<A>, expected_edges: usize) -> bool {
+        if at(&self.back_edges, to_idx(lp.header)) != expected_edges {
             return false;
         }
+        for &b in &lp.members {
+            let mut link = at(&self.first_use, to_idx(b));
+            while let Some(i) = link {
+                let (user, next) = at(&self.uses, i);
+                if !at(&lp.in_loop, to_idx(user)) {
+                    return false;
+                }
+                link = next;
+            }
+        }
+        true
     }
-    true
 }
 
 /// Checks whether two element strides are provably equal in `view`.
@@ -1592,7 +1639,8 @@ fn same_dim_stride(view: &View<'_>, a: DimStride, b: DimStride) -> bool {
         (DimStride::Const(c), DimStride::Value(v)) | (DimStride::Value(v), DimStride::Const(c)) => {
             Narrow.const_u64(view, to_idx(v)) == Some(c)
         }
-        _ => false,
+        (DimStride::Zero, DimStride::Value(_) | DimStride::Const(_))
+        | (DimStride::Value(_) | DimStride::Const(_), DimStride::Zero) => false,
     }
 }
 
@@ -1607,29 +1655,17 @@ fn verify_nest_cfg<A: Allocator + Copy>(
     l1: &CountedLoop<A>,
     l2: &CountedLoop<A>,
     l_zero: Option<&CountedLoop<A>>,
-    all_natural_loops: &[(u32, u32)],
+    index: &LoopIndex<A>,
 ) -> bool {
-    let blocks = view.blocks();
-    // 1. Strict nesting: L2 ⊂ L1 ⊂ L0, and optional sibling `l_zero ⊂ L0` disjoint from `L1`.
-    if !is_strict_subset(&l2.in_loop, &l1.in_loop) || !is_strict_subset(&l1.in_loop, &l0.in_loop) {
-        return false;
-    }
-    if let Some(lz) = l_zero
-        && (!is_strict_subset(&lz.in_loop, &l0.in_loop) || !is_disjoint_sets(&lz.in_loop, &l1.in_loop))
+    // Check exact membership only for selected candidates.
+    if !index.closed(l0, if l_zero.is_some() { 4 } else { 3 })
+        || !l2.members.iter().all(|&b| at(&l1.in_loop, to_idx(b)))
+        || !l1.members.iter().all(|&b| at(&l0.in_loop, to_idx(b)))
+        || l_zero.is_some_and(|lz| lz.members.iter().any(|&b| {
+            !at(&l0.in_loop, to_idx(b)) || at(&l1.in_loop, to_idx(b))
+        }))
     {
         return false;
-    }
-    // 2. No other natural loops inside L0.
-    for &(h, l) in all_natural_loops {
-        if at(&l0.in_loop, to_idx(h)) {
-            let is_known = (h == l0.header && l == l0.latch)
-                || (h == l1.header && l == l1.latch)
-                || (h == l2.header && l == l2.latch)
-                || l_zero.is_some_and(|lz| h == lz.header && l == lz.latch);
-            if !is_known {
-                return false;
-            }
-        }
     }
     // 3. L1 preheader & exit live inside L0 \ (L1 ∪ l_zero); L2 preheader & exit live inside L1 \ L2;
     //    optional `l_zero` preheader & exit live inside L0 \ (l_zero ∪ L1).
@@ -1684,18 +1720,18 @@ fn verify_nest_cfg<A: Allocator + Copy>(
     }
     // 5. Innermost loop L2 (and optional `l_zero`) has exact canonical shape (1 block if rotated, 2 if HeaderBody).
     if l2.is_rotated {
-        if l2.block_count != 1 || l2.header != l2.latch {
+        if l2.members.len() != 1 || l2.header != l2.latch {
             return false;
         }
-    } else if l2.block_count != 2 || l2.body_entry != l2.latch || !view.params(Block(l2.body_entry)).is_empty() {
+    } else if l2.members.len() != 2 || l2.body_entry != l2.latch || !view.params(Block(l2.body_entry)).is_empty() {
         return false;
     }
     if let Some(lz) = l_zero {
         if lz.is_rotated {
-            if lz.block_count != 1 || lz.header != lz.latch {
+            if lz.members.len() != 1 || lz.header != lz.latch {
                 return false;
             }
-        } else if lz.block_count != 2
+        } else if lz.members.len() != 2
             || lz.body_entry != lz.latch
             || !view.params(Block(lz.body_entry)).is_empty()
         {
@@ -1705,11 +1741,7 @@ fn verify_nest_cfg<A: Allocator + Copy>(
 
     // 6. Verify every block inside L0 only uses approved terminators and never jumps outside L0
     //    except to `l0.exit`.
-    for b in 0..blocks {
-        if !at(&l0.in_loop, b) {
-            continue;
-        }
-        let b32 = to_u32(b);
+    for &b32 in &l0.members {
         if view.block_kind(Block(b32)) != BlockKind::Normal {
             return false;
         }
@@ -1739,11 +1771,10 @@ fn verify_nest_cfg<A: Allocator + Copy>(
         // Check every outgoing edge from `b`.
         let mut exit_ok = true;
         each(view, term, |item| {
-            if let Item::Edge(edge) = item
-                && !at(&l0.in_loop, to_idx(edge.block))
-                && edge.block != l0.exit
-            {
-                exit_ok = false;
+            if let Item::Edge(edge) = item {
+                if !at(&l0.in_loop, to_idx(edge.block)) && edge.block != l0.exit {
+                    exit_ok = false;
+                }
             }
         });
         if !exit_ok {
@@ -1758,30 +1789,12 @@ fn verify_nest_cfg<A: Allocator + Copy>(
             return false;
         }
     }
-    for b in 0..blocks {
-        if at(&l0.in_loop, b) {
-            continue;
-        }
-        let b32 = to_u32(b);
-        for inst in view.block(Block(b32)) {
-            let mut bad = false;
-            for_each_use(view, inst, |v| {
-                if at(&l0.in_loop, to_idx(at(&cfg.inst_block, to_idx(v)))) {
-                    bad = true;
-                }
-            });
-            if bad {
-                return false;
-            }
-        }
-    }
-
     true
 }
 
 /// Extracts `(mul_lhs, mul_rhs, acc_in, fma_flags, use_fused_fma)` from a multiply-accumulate
 /// instruction supporting `Op::Fma`, `Op::Fmuladd`, `Op::Fadd(Op::Fmul(a, b), acc)` (with
-/// `use_fused_fma = fl.contains(REASSOC | CONTRACT)` so strict IEEE 754 `fmul + fadd` stays
+/// contraction allowed only when both operations carry CONTRACT, so strict IEEE 754 stays
 /// bit-exact via separate `Fmul` + `Fadd` in 4x16 NEON and never contracts via SME2 `FMOPA`),
 /// and `Op::Add(Op::Mul(a, b), acc)` (for `Ty::I32`).
 fn match_mac(view: &View<'_>, mac: u32, elem_ty: Ty) -> Option<(u32, u32, u32, Flags, bool)> {
@@ -1798,18 +1811,31 @@ fn match_mac(view: &View<'_>, mac: u32, elem_ty: Ty) -> Option<(u32, u32, u32, F
             return Some((a, b, c, fl, true));
         }
         if op == Op::Fadd {
-            let fused = fl.contains(Flags::REASSOC) || fl.contains(Flags::CONTRACT);
             let pos = to_idx(at(view.data, mi));
             let (x, y) = (at(view.extra, pos), at(view.extra, pos + 1));
             let xi = to_idx(x);
             let yi = to_idx(y);
             if view.op(xi) == Op::Fmul {
                 let mp = to_idx(at(view.data, xi));
-                return Some((at(view.extra, mp), at(view.extra, mp + 1), y, fl, fused));
+                let common = Flags(fl.0 & view.flags(xi).0);
+                return Some((
+                    at(view.extra, mp),
+                    at(view.extra, mp + 1),
+                    y,
+                    common,
+                    common.contains(Flags::CONTRACT),
+                ));
             }
             if view.op(yi) == Op::Fmul {
                 let mp = to_idx(at(view.data, yi));
-                return Some((at(view.extra, mp), at(view.extra, mp + 1), x, fl, fused));
+                let common = Flags(fl.0 & view.flags(yi).0);
+                return Some((
+                    at(view.extra, mp),
+                    at(view.extra, mp + 1),
+                    x,
+                    common,
+                    common.contains(Flags::CONTRACT),
+                ));
             }
         }
         None
@@ -1862,13 +1888,12 @@ fn match_gemm_roles(
             && a_k == DimStride::Const(1)
             && b_i == DimStride::Zero
             && b_j == DimStride::Const(1)
-            && let (Some(lda), Some(ldb), Some(ldc)) = (
-                DimVal::from_stride(a_i),
-                DimVal::from_stride(b_k),
-                DimVal::from_stride(c_i),
-            )
         {
-            return Some((i_ax, k_ax, j_ax, lda, ldb, ldc));
+            if let (Some(lda), Some(ldb), Some(ldc)) =
+                (DimVal::from_stride(a_i), DimVal::from_stride(b_k), DimVal::from_stride(c_i))
+            {
+                return Some((i_ax, k_ax, j_ax, lda, ldb, ldc));
+            }
         }
     }
     None
@@ -1953,21 +1978,21 @@ fn extract_f16_load(
     if !at(in_outer, to_idx(at(inst_block, si))) || Ty(at(view.tys, si)) != Ty::F16 {
         return None;
     }
-    match view.op(si) {
-        Op::Load => Some(src_v),
-        Op::Bitcast => {
-            let ld_v = at(view.data, si);
-            let li = to_idx(ld_v);
-            if at(in_outer, to_idx(at(inst_block, li)))
-                && view.op(li) == Op::Load
-                && Ty(at(view.tys, li)) == Ty::I16
-            {
-                Some(ld_v)
-            } else {
-                None
-            }
+    if view.op(si) == Op::Load {
+        Some(src_v)
+    } else if view.op(si) == Op::Bitcast {
+        let ld_v = at(view.data, si);
+        let li = to_idx(ld_v);
+        if at(in_outer, to_idx(at(inst_block, li)))
+            && view.op(li) == Op::Load
+            && Ty(at(view.tys, li)) == Ty::I16
+        {
+            Some(ld_v)
+        } else {
+            None
         }
-        _ => None,
+    } else {
+        None
     }
 }
 
@@ -2002,16 +2027,18 @@ fn extract_gemm_input_loads(
         if let (Some(l_ld), Some(r_ld)) = (
             extract_bf16_load(view, lhs_val, in_outer, inst_block),
             extract_bf16_load(view, rhs_val, in_outer, inst_block),
-        ) && l_ld != r_ld
-        {
-            return Some((GemmElem::Bf16ToF32, l_ld, r_ld));
+        ) {
+            if l_ld != r_ld {
+                return Some((GemmElem::Bf16ToF32, l_ld, r_ld));
+            }
         }
         if let (Some(l_ld), Some(r_ld)) = (
             extract_f16_load(view, lhs_val, in_outer, inst_block),
             extract_f16_load(view, rhs_val, in_outer, inst_block),
-        ) && l_ld != r_ld
-        {
-            return Some((GemmElem::F16ToF32, l_ld, r_ld));
+        ) {
+            if l_ld != r_ld {
+                return Some((GemmElem::F16ToF32, l_ld, r_ld));
+            }
         }
         return None;
     }
@@ -2063,7 +2090,7 @@ fn detect_gemm_nest<A: Allocator + Copy>(
     view: &View<'_>,
     cfg: &CfgInfo<A>,
     counted: &[CountedLoop<A>],
-    all_natural_loops: &[(u32, u32)],
+    index: &LoopIndex<A>,
     outer_idx: usize,
     alloc: A,
 ) -> Option<GemmKernel<A>> {
@@ -2071,58 +2098,42 @@ fn detect_gemm_nest<A: Allocator + Copy>(
     let wave_alloc = wave_allocator.handle();
     let l0 = counted.get(outer_idx)?;
 
-    // 1. Find the unique middle loop `l1` inside `l0` (contains a child counted loop).
-    let mut mid_idx: Option<usize> = None;
-    for (idx, cand) in counted.iter().enumerate() {
-        if idx == outer_idx || !is_strict_subset(&cand.in_loop, &l0.in_loop) {
-            continue;
+    // Natural loops are nested or disjoint. A GEMM outer loop has just
+    // two or three descendant headers. Only the middle has a child.
+    let mut middle = None;
+    let mut leaves = [None; 2];
+    let mut nleaves = 0;
+    if !matches!(at(&index.back_edges, to_idx(l0.header)), 3 | 4) {
+        return None;
+    }
+    for &idx in index.descendants.get(outer_idx)?.iter().flatten() {
+        let cand = counted.get(idx)?;
+        if cand.members.len() >= l0.members.len() {
+            return None;
         }
-        let mut contains_child = false;
-        for (j, other) in counted.iter().enumerate() {
-            if j != idx && is_strict_subset(&other.in_loop, &cand.in_loop) {
-                contains_child = true;
-                break;
-            }
-        }
-        if contains_child {
-            if mid_idx.is_some() {
+        if at(&index.back_edges, to_idx(cand.header)) > 1 {
+            if middle.replace(cand).is_some() {
                 return None;
             }
-            mid_idx = Some(idx);
+        } else {
+            *leaves.get_mut(nleaves)? = Some(cand);
+            nleaves += 1;
         }
     }
-    let mid_i = mid_idx?;
-    let l1 = counted.get(mid_i)?;
-
-    // 2. Partition remaining counted loops strictly inside `l0` into the unique `l2 ⊂ l1` and at
-    //    most one sibling leaf loop `l_zero ⊂ l0` disjoint from `l1`.
-    let mut inner_idx: Option<usize> = None;
-    let mut zero_idx: Option<usize> = None;
-    for (idx, cand) in counted.iter().enumerate() {
-        if idx == outer_idx || idx == mid_i || !is_strict_subset(&cand.in_loop, &l0.in_loop) {
-            continue;
-        }
-        if is_strict_subset(&cand.in_loop, &l1.in_loop) {
-            if inner_idx.is_some() {
+    let l1 = middle?;
+    let mut inner = None;
+    let mut l_zero = None;
+    for &leaf in leaves.iter().flatten() {
+        if at(&l1.in_loop, to_idx(leaf.header)) {
+            if leaf.members.len() >= l1.members.len() || inner.replace(leaf).is_some() {
                 return None;
             }
-            inner_idx = Some(idx);
-        } else if is_disjoint_sets(&cand.in_loop, &l1.in_loop) {
-            if zero_idx.is_some() {
-                return None;
-            }
-            zero_idx = Some(idx);
-        } else {
+        } else if l_zero.replace(leaf).is_some() {
             return None;
         }
     }
-    let l2 = counted.get(inner_idx?)?;
-    let l_zero = match zero_idx {
-        Some(zi) => Some(counted.get(zi)?),
-        None => None,
-    };
-
-    if !verify_nest_cfg(view, cfg, l0, l1, l2, l_zero, all_natural_loops) {
+    let l2 = inner?;
+    if !verify_nest_cfg(view, cfg, l0, l1, l2, l_zero, index) {
         return None;
     }
 
@@ -2149,32 +2160,20 @@ fn detect_gemm_nest<A: Allocator + Copy>(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
     );
-    for b in 0..view.blocks() {
-        if !at(&l0.in_loop, b) {
-            continue;
-        }
-        let b32 = to_u32(b);
+    for &b32 in &l0.members {
         for inst in view.block(Block(b32)) {
             let op = view.op(inst);
-            match op {
-                Op::Param | Op::Jump | Op::Br => {}
-                Op::Load => {
-                    if view.flags(inst).contains(Flags::VOLATILE) {
-                        return None;
-                    }
-                    with alloc = wave_alloc { with alloc = wave_alloc { loads.push(to_u32(inst)) } };
+            if matches!(op, Op::Load | Op::Store) {
+                if view.flags(inst).contains(Flags::VOLATILE) {
+                    return None;
                 }
-                Op::Store => {
-                    if view.flags(inst).contains(Flags::VOLATILE) {
-                        return None;
-                    }
-                    with alloc = wave_alloc { with alloc = wave_alloc { stores.push(to_u32(inst)) } };
+                if op == Op::Load {
+                    with alloc = wave_alloc { loads.push(to_u32(inst)) };
+                } else {
+                    with alloc = wave_alloc { stores.push(to_u32(inst)) };
                 }
-                _ => {
-                    if !is_pure_op(op) {
-                        return None;
-                    }
-                }
+            } else if !matches!(op, Op::Param | Op::Jump | Op::Br) && !is_pure_op(op) {
+                return None;
             }
         }
     }
@@ -2284,11 +2283,11 @@ fn detect_gemm_nest<A: Allocator + Copy>(
 
             let acc_param = to_u32(l2_params.start + acc_pos);
             let acc_init = at(&l2.pre_args, acc_pos);
-            if let Some(sk) = skip_init_opt
-                && !same_val_or_const(view, sk, acc_init)
-                && !(is_zero_elem_const(view, to_idx(sk), acc_ty)
-                    && is_zero_elem_const(view, to_idx(acc_init), acc_ty))
-            {
+            if skip_init_opt.is_some_and(|sk| {
+                !same_val_or_const(view, sk, acc_init)
+                    && !(is_zero_elem_const(view, to_idx(sk), acc_ty)
+                        && is_zero_elem_const(view, to_idx(acc_init), acc_ty))
+            }) {
                 return None;
             }
             let acc_back = at(&l2.back_args, acc_pos);
@@ -2460,7 +2459,6 @@ fn detect_gemm_nest<A: Allocator + Copy>(
         outer_exit: l0.exit,
         outer_pre_args: Vec::from_slice_in(&l0.pre_args, alloc),
         outer_exit_args: Vec::from_slice_in(&l0.exit_args, alloc),
-        outer_blocks: Vec::from_slice_in(&l0.in_loop, alloc),
     })
 }
 
@@ -2718,6 +2716,13 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
     let ok_cap = push_icmp(func, IntCond::Ule, or_all, k_max_safe);
     safe = push_bin(func, Op::And, Flags::NONE, Ty::I1, safe, ok_cap);
 
+    // Overlapping rows change the dependences when the kernel reorders
+    // stores. Require full row widths even for noalias bases.
+    for (stride, width) in [(lda64, k64), (ldb64, n64), (ldc64, n64)] {
+        let fits = push_icmp(func, IntCond::Uge, stride, width);
+        safe = push_bin(func, Op::And, Flags::NONE, Ty::I1, safe, fits);
+    }
+
     if kernel.m_signed {
         let z = push_iconst(func, kernel.m_ty, 0);
         let ok = push_icmp(func, IntCond::Sgt, m_raw, z);
@@ -2749,13 +2754,15 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
         } else {
             push_iconst(func, Ty::I64, u64::from(in_shift))
         };
-        let c_elems = push_bin(func, Op::Mul, Flags::NONE, Ty::I64, m64, ldc64);
+        let span = push_bin(func, Op::Umax, Flags::NONE, Ty::I64, ldc64, n64);
+        let c_elems = push_bin(func, Op::Mul, Flags::NONE, Ty::I64, m64, span);
         let bytes_c = push_bin(func, Op::Shl, Flags::NONE, Ty::I64, c_elems, c_sh_v);
         let c_addr = push_inst(func, Op::PtrAddr, Flags::NONE, Ty::I64, c_base, 0);
 
         let mut alias_ok = NONE;
         if plan.check_ca {
-            let a_elems = push_bin(func, Op::Mul, Flags::NONE, Ty::I64, m64, lda64);
+            let span = push_bin(func, Op::Umax, Flags::NONE, Ty::I64, lda64, k64);
+            let a_elems = push_bin(func, Op::Mul, Flags::NONE, Ty::I64, m64, span);
             let bytes_a = if in_shift == 0 {
                 a_elems
             } else {
@@ -2770,7 +2777,8 @@ fn emit_gemm_lowered<A: Allocator + Copy>(
             alias_ok = push_icmp(func, IntCond::Uge, dist_ca, need_ca);
         }
         if plan.check_cb {
-            let b_elems = push_bin(func, Op::Mul, Flags::NONE, Ty::I64, k64, ldb64);
+            let span = push_bin(func, Op::Umax, Flags::NONE, Ty::I64, ldb64, n64);
+            let b_elems = push_bin(func, Op::Mul, Flags::NONE, Ty::I64, k64, span);
             let bytes_b = if in_shift == 0 {
                 b_elems
             } else {
@@ -3222,7 +3230,6 @@ struct EpilogueKernel<A: Allocator> {
     exit: u32,
     pre_args: Vec<u32, A>,
     exit_args: Vec<u32, A>,
-    in_loop: Vec<bool, A>,
 }
 
 #[derive(Clone, Copy)]
@@ -3244,66 +3251,56 @@ fn match_f32_relu(view: &View<'_>, val: u32) -> Option<u32> {
     if Ty(at(view.tys, vi)) != Ty::F32 {
         return None;
     }
-    match view.op(vi) {
-        Op::FmaxNum | Op::Fmaximum => {
-            let pos = to_idx(at(view.data, vi));
-            let a = at(view.extra, pos);
-            let b = at(view.extra, pos + 1);
-            if is_zero_elem_const(view, to_idx(b), Ty::F32) {
-                Some(a)
-            } else if is_zero_elem_const(view, to_idx(a), Ty::F32) {
-                Some(b)
-            } else {
-                None
-            }
-        }
-        Op::Select => {
-            let pos = to_idx(at(view.data, vi));
-            let cond = at(view.extra, pos);
-            let t_val = at(view.extra, pos + 1);
-            let f_val = at(view.extra, pos + 2);
-            let ci = to_idx(cond);
-            if view.op(ci) != Op::Fcmp {
-                return None;
-            }
-            let cpos = to_idx(at(view.data, ci));
-            let fcond = FloatCond::from_word(at(view.extra, cpos))?;
-            let ca = at(view.extra, cpos + 1);
-            let cb = at(view.extra, cpos + 2);
-            if is_zero_elem_const(view, to_idx(cb), Ty::F32) {
-                let pick_t = matches!(
-                    fcond,
-                    FloatCond::Ogt | FloatCond::Oge | FloatCond::Ugt | FloatCond::Uge
-                );
-                let pick_f = matches!(
-                    fcond,
-                    FloatCond::Olt | FloatCond::Ole | FloatCond::Ult | FloatCond::Ule
-                );
-                if pick_t && t_val == ca && is_zero_elem_const(view, to_idx(f_val), Ty::F32) {
-                    return Some(ca);
-                }
-                if pick_f && f_val == ca && is_zero_elem_const(view, to_idx(t_val), Ty::F32) {
-                    return Some(ca);
-                }
-            } else if is_zero_elem_const(view, to_idx(ca), Ty::F32) {
-                let pick_t = matches!(
-                    fcond,
-                    FloatCond::Olt | FloatCond::Ole | FloatCond::Ult | FloatCond::Ule
-                );
-                let pick_f = matches!(
-                    fcond,
-                    FloatCond::Ogt | FloatCond::Oge | FloatCond::Ugt | FloatCond::Uge
-                );
-                if pick_t && t_val == cb && is_zero_elem_const(view, to_idx(f_val), Ty::F32) {
-                    return Some(cb);
-                }
-                if pick_f && f_val == cb && is_zero_elem_const(view, to_idx(t_val), Ty::F32) {
-                    return Some(cb);
-                }
-            }
+    if matches!(view.op(vi), Op::FmaxNum | Op::Fmaximum) {
+        let pos = to_idx(at(view.data, vi));
+        let a = at(view.extra, pos);
+        let b = at(view.extra, pos + 1);
+        if is_zero_elem_const(view, to_idx(b), Ty::F32) {
+            Some(a)
+        } else if is_zero_elem_const(view, to_idx(a), Ty::F32) {
+            Some(b)
+        } else {
             None
         }
-        _ => None,
+    } else if view.op(vi) == Op::Select {
+        let pos = to_idx(at(view.data, vi));
+        let cond = at(view.extra, pos);
+        let t_val = at(view.extra, pos + 1);
+        let f_val = at(view.extra, pos + 2);
+        let ci = to_idx(cond);
+        if view.op(ci) != Op::Fcmp {
+            return None;
+        }
+        let cpos = to_idx(at(view.data, ci));
+        let fcond = FloatCond::from_word(at(view.extra, cpos))?;
+        let ca = at(view.extra, cpos + 1);
+        let cb = at(view.extra, cpos + 2);
+        if is_zero_elem_const(view, to_idx(cb), Ty::F32) {
+            let pick_t =
+                matches!(fcond, FloatCond::Ogt | FloatCond::Oge | FloatCond::Ugt | FloatCond::Uge);
+            let pick_f =
+                matches!(fcond, FloatCond::Olt | FloatCond::Ole | FloatCond::Ult | FloatCond::Ule);
+            if pick_t && t_val == ca && is_zero_elem_const(view, to_idx(f_val), Ty::F32) {
+                return Some(ca);
+            }
+            if pick_f && f_val == ca && is_zero_elem_const(view, to_idx(t_val), Ty::F32) {
+                return Some(ca);
+            }
+        } else if is_zero_elem_const(view, to_idx(ca), Ty::F32) {
+            let pick_t =
+                matches!(fcond, FloatCond::Olt | FloatCond::Ole | FloatCond::Ult | FloatCond::Ule);
+            let pick_f =
+                matches!(fcond, FloatCond::Ogt | FloatCond::Oge | FloatCond::Ugt | FloatCond::Uge);
+            if pick_t && t_val == cb && is_zero_elem_const(view, to_idx(f_val), Ty::F32) {
+                return Some(cb);
+            }
+            if pick_f && f_val == cb && is_zero_elem_const(view, to_idx(t_val), Ty::F32) {
+                return Some(cb);
+            }
+        }
+        None
+    } else {
+        None
     }
 }
 
@@ -3312,28 +3309,25 @@ fn detect_epilogue_loop<A: Allocator + Copy>(
     view: &View<'_>,
     cfg: &CfgInfo<A>,
     counted: &[CountedLoop<A>],
-    all_natural_loops: &[(u32, u32)],
+    index: &LoopIndex<A>,
     idx: usize,
     alloc: A,
 ) -> Option<EpilogueKernel<A>> {
     let lp = counted.get(idx)?;
-    let blocks = view.blocks();
 
     // 1. Canonical single-level loop shape (1 block if rotated, 2 if HeaderBody), no inner loops.
     if lp.is_rotated {
-        if lp.block_count != 1 || lp.header != lp.latch {
+        if lp.members.len() != 1 || lp.header != lp.latch {
             return None;
         }
-    } else if lp.block_count != 2
+    } else if lp.members.len() != 2
         || lp.body_entry != lp.latch
         || !view.params(Block(lp.body_entry)).is_empty()
     {
         return None;
     }
-    for &(h, l) in all_natural_loops {
-        if at(&lp.in_loop, to_idx(h)) && (h != lp.header || l != lp.latch) {
-            return None;
-        }
+    if !index.closed(lp, 1) {
+        return None;
     }
 
     // 2. Bound & exit args must be defined outside `lp` and dominate `lp.preheader`; no SSA value
@@ -3348,77 +3342,50 @@ fn detect_epilogue_loop<A: Allocator + Copy>(
             return None;
         }
     }
-    for b in 0..blocks {
-        let b32 = to_u32(b);
-        if at(&lp.in_loop, b) {
-            if view.block_kind(Block(b32)) != BlockKind::Normal {
+    for &b32 in &lp.members {
+        if view.block_kind(Block(b32)) != BlockKind::Normal {
+            return None;
+        }
+        let term = view.terminator(Block(b32));
+        let op = view.op(term);
+        let allowed_br = (b32 == lp.header && !lp.is_rotated) || (b32 == lp.latch && lp.is_rotated);
+        if op == Op::Br {
+            if !allowed_br {
                 return None;
             }
-            let term = view.terminator(Block(b32));
-            let op = view.op(term);
-            let allowed_br = (b32 == lp.header && !lp.is_rotated) || (b32 == lp.latch && lp.is_rotated);
-            if op == Op::Br {
-                if !allowed_br {
-                    return None;
-                }
-            } else if op != Op::Jump {
-                return None;
-            }
-            let mut exit_ok = true;
-            each(view, term, |item| {
-                if let Item::Edge(edge) = item
-                    && !at(&lp.in_loop, to_idx(edge.block))
-                    && edge.block != lp.exit
-                {
+        } else if op != Op::Jump {
+            return None;
+        }
+        let mut exit_ok = true;
+        each(view, term, |item| {
+            if let Item::Edge(edge) = item {
+                if !at(&lp.in_loop, to_idx(edge.block)) && edge.block != lp.exit {
                     exit_ok = false;
                 }
-            });
-            if !exit_ok {
-                return None;
             }
-        } else {
-            for inst in view.block(Block(b32)) {
-                let mut bad = false;
-                for_each_use(view, inst, |v| {
-                    if at(&lp.in_loop, to_idx(at(&cfg.inst_block, to_idx(v)))) {
-                        bad = true;
-                    }
-                });
-                if bad {
-                    return None;
-                }
-            }
+        });
+        if !exit_ok {
+            return None;
         }
     }
 
     // 3. Collect all memory ops inside `lp`: require exactly 2 `f32` loads and 1 `f32` store.
     let mut loads: Vec<u32, A> = Vec::new_in(alloc);
     let mut stores: Vec<u32, A> = Vec::new_in(alloc);
-    for b in 0..blocks {
-        if !at(&lp.in_loop, b) {
-            continue;
-        }
-        for inst in view.block(Block(to_u32(b))) {
+    for &b32 in &lp.members {
+        for inst in view.block(Block(b32)) {
             let op = view.op(inst);
-            match op {
-                Op::Param | Op::Jump | Op::Br => {}
-                Op::Load => {
-                    if view.flags(inst).contains(Flags::VOLATILE) {
-                        return None;
-                    }
-                    loads.push(to_u32(inst));
+            if matches!(op, Op::Load | Op::Store) {
+                if view.flags(inst).contains(Flags::VOLATILE) {
+                    return None;
                 }
-                Op::Store => {
-                    if view.flags(inst).contains(Flags::VOLATILE) {
-                        return None;
-                    }
+                if op == Op::Load {
+                    loads.push(to_u32(inst));
+                } else {
                     stores.push(to_u32(inst));
                 }
-                _ => {
-                    if !is_pure_op(op) {
-                        return None;
-                    }
-                }
+            } else if !matches!(op, Op::Param | Op::Jump | Op::Br) && !is_pure_op(op) {
+                return None;
             }
         }
     }
@@ -3438,7 +3405,18 @@ fn detect_epilogue_loop<A: Allocator + Copy>(
 
     // 4. Match `max(0.0f32, src[i] * scale + bias[i])`.
     let affine_val = match_f32_relu(view, store_val)?;
-    let (mul_a, mul_b, add_c, _fl, _fused) = match_mac(view, affine_val, Ty::F32)?;
+    let (mul_a, mul_b, add_c, _, fused) = match_mac(view, affine_val, Ty::F32)?;
+    // SME2 uses FMLA followed by propagating FMAX against +0. Select
+    // carries control hints, so use only floating-point flag classes.
+    let relu = view.op(to_idx(store_val));
+    let relaxed = Flags::NNAN | Flags::NSZ;
+    if !fused
+        || (relu != Op::Fmaximum
+            && !view.flags(to_idx(affine_val)).contains(relaxed)
+            && !(relu == Op::FmaxNum && view.flags(to_idx(store_val)).contains(relaxed)))
+    {
+        return None;
+    }
     let bias_load = add_c;
     let bi = to_idx(bias_load);
     if !at(&lp.in_loop, to_idx(at(&cfg.inst_block, bi)))
@@ -3457,7 +3435,9 @@ fn detect_epilogue_loop<A: Allocator + Copy>(
     let is_inv_f32 = |v: u32| -> bool {
         let vi = to_idx(v);
         let vb = at(&cfg.inst_block, vi);
-        Ty(at(view.tys, vi)) == Ty::F32 && !at(&lp.in_loop, to_idx(vb)) && cfg.dominates(vb, lp.preheader)
+        Ty(at(view.tys, vi)) == Ty::F32
+            && !at(&lp.in_loop, to_idx(vb))
+            && cfg.dominates(vb, lp.preheader)
     };
     let (src_load, scale_val) = if is_loop_f32_load(mul_a) && is_inv_f32(mul_b) {
         (mul_a, mul_b)
@@ -3477,16 +3457,18 @@ fn detect_epilogue_loop<A: Allocator + Copy>(
     }
 
     // 5. Verify unit-stride contiguous `f32` affine addresses for `out[i]`, `src[i]`, `bias[i]`.
-    let ep_nest = NestRef {
-        loops: [lp, lp, lp],
-        in_outer: &lp.in_loop,
-        inst_block: &cfg.inst_block,
-    };
+    let ep_nest =
+        NestRef { loops: [lp, lp, lp], in_outer: &lp.in_loop, inst_block: &cfg.inst_block };
     let out_aff = eval_affine_ptr(view, store_ptr, store_off, &ep_nest)?;
     let eval_ld = |ld: u32| -> Option<AffinePtr> {
         let li = to_idx(ld);
         let lp_pos = to_idx(at(view.data, li));
-        eval_affine_ptr(view, at(view.extra, lp_pos), at(view.extra, lp_pos + 1).cast_signed(), &ep_nest)
+        eval_affine_ptr(
+            view,
+            at(view.extra, lp_pos),
+            at(view.extra, lp_pos + 1).cast_signed(),
+            &ep_nest,
+        )
     };
     let src_aff = eval_ld(src_load)?;
     let bias_aff = eval_ld(bias_load)?;
@@ -3531,7 +3513,6 @@ fn detect_epilogue_loop<A: Allocator + Copy>(
         exit: lp.exit,
         pre_args: Vec::from_slice_in(&lp.pre_args, alloc),
         exit_args: Vec::from_slice_in(&lp.exit_args, alloc),
-        in_loop: Vec::from_slice_in(&lp.in_loop, alloc),
     })
 }
 
@@ -3690,6 +3671,7 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
 
     // Collect up to `MAX_GEMMS_PER_FUNC` disjoint triple-nested GEMM kernels in deterministic order.
     let blocks = view.blocks();
+    let index = LoopIndex::build(&view, &cfg, &counted, &all_natural_loops, alloc);
     let mut claimed_blocks = filled(blocks, false, &alloc);
     let mut claimed_preheaders = filled(blocks, false, &alloc);
     let mut kernels = blaze_own::LinearGuard::new(
@@ -3698,31 +3680,23 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
     );
 
     if counted.len() >= 3 {
-        for outer_idx in 0..counted.len() {
+        for (outer_idx, candidate) in counted.iter().enumerate() {
             if kernels.len() >= MAX_GEMMS_PER_FUNC {
                 break;
             }
-            let Some(k) = detect_gemm_nest(&view, &cfg, &counted, &all_natural_loops, outer_idx, alloc) else {
+            let Some(k) = detect_gemm_nest(&view, &cfg, &counted, &index, outer_idx, alloc) else {
                 continue;
             };
             if at(&claimed_preheaders, to_idx(k.outer_preheader)) {
                 continue;
             }
-            let mut overlaps = false;
-            for b in 0..blocks {
-                if at(&k.outer_blocks, b) && at(&claimed_blocks, b) {
-                    overlaps = true;
-                    break;
-                }
-            }
-            if overlaps {
+            let members = &candidate.members;
+            if members.iter().any(|&b| at(&claimed_blocks, to_idx(b))) {
                 continue;
             }
             set_at(&mut claimed_preheaders, to_idx(k.outer_preheader), true);
-            for b in 0..blocks {
-                if at(&k.outer_blocks, b) {
-                    set_at(&mut claimed_blocks, b, true);
-                }
+            for &b in members {
+                set_at(&mut claimed_blocks, to_idx(b), true);
             }
             with alloc = wave_alloc { kernels.push(k) };
         }
@@ -3734,31 +3708,23 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
         move |v: blaze_own::cap::Vec<EpilogueKernel<A>>| with alloc = wave_alloc { v.free() },
     );
     if opts.enable_sme2 {
-        for idx in 0..counted.len() {
+        for (idx, candidate) in counted.iter().enumerate() {
             if epilogues.len() >= MAX_GEMMS_PER_FUNC {
                 break;
             }
-            let Some(ep) = detect_epilogue_loop(&view, &cfg, &counted, &all_natural_loops, idx, alloc) else {
+            let Some(ep) = detect_epilogue_loop(&view, &cfg, &counted, &index, idx, alloc) else {
                 continue;
             };
             if at(&claimed_preheaders, to_idx(ep.preheader)) {
                 continue;
             }
-            let mut overlaps = false;
-            for b in 0..blocks {
-                if at(&ep.in_loop, b) && at(&claimed_blocks, b) {
-                    overlaps = true;
-                    break;
-                }
-            }
-            if overlaps {
+            let members = &candidate.members;
+            if members.iter().any(|&b| at(&claimed_blocks, to_idx(b))) {
                 continue;
             }
             set_at(&mut claimed_preheaders, to_idx(ep.preheader), true);
-            for b in 0..blocks {
-                if at(&ep.in_loop, b) {
-                    set_at(&mut claimed_blocks, b, true);
-                }
+            for &b in members {
+                set_at(&mut claimed_blocks, to_idx(b), true);
             }
             with alloc = wave_alloc { epilogues.push(ep) };
         }
@@ -3789,8 +3755,7 @@ pub fn optimize_gemm_loops<A: Allocator + Copy>(
         let compact_strides = k.lda.matches_bound(&view, k.k_dim)
             && k.ldb.matches_bound(&view, k.n_dim)
             && k.ldc.matches_bound(&view, k.n_dim);
-        let sme2_rounding_ok =
-            !k.elem.acc_ty().is_float() || k.use_fused_fma || k.elem.is_widening_float();
+        let sme2_rounding_ok = !k.elem.acc_ty().is_float() || k.use_fused_fma;
         let emit_sme2 =
             opts.enable_sme2 && k.elem.sme2_intrinsic().is_some() && compact_strides && sme2_rounding_ok;
         let emit_neon = opts.enable_neon_4x16 && k.elem.supports_neon_4x16();
@@ -3936,7 +3901,10 @@ mod tests {
 
     /// Builds `fn matmul_ikj(c: *mut T, a: *const T, b: *const T, n: u64)` computing
     /// `C[i*n + j] += A[i*n + k] * B[k*n + j]` in `i-k-j` order (matching `matmul_f32`).
-    fn build_ikj_gemm(elem_ty: Ty, use_fma: bool, add_flags: Flags, c_noalias: bool) -> Func<TestHeap> {
+    fn build_ikj_gemm(
+        elem_ty: Ty, use_fma: bool, add_flags: Flags, c_noalias: bool, offset_ext: Option<Op>,
+    ) -> Func<TestHeap> {
+        let index_ty = if offset_ext.is_some() { Ty::I32 } else { Ty::I64 };
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let mut c_param = Param::of(Ty::PTR);
         if c_noalias {
@@ -3948,7 +3916,7 @@ mod tests {
         let sig = b.sig(
             Conv::C,
             Variadic::No,
-            &[c_param, Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(Ty::I64)],
+            &[c_param, Param::of(Ty::PTR), Param::of(Ty::PTR), Param::of(index_ty)],
             &[],
         );
         b.set_signature(sig);
@@ -3962,14 +3930,14 @@ mod tests {
         let pc = b.param(Ty::PTR);
         let pa = b.param(Ty::PTR);
         let pb = b.param(Ty::PTR);
-        let n = b.param(Ty::I64);
-        let zero = b.iconst(Ty::I64, 0);
-        let one = b.iconst(Ty::I64, 1);
-        let sh = b.iconst(Ty::I64, shift);
+        let n = b.param(index_ty);
+        let zero = b.iconst(index_ty, 0);
+        let one = b.iconst(index_ty, 1);
+        let sh = b.iconst(index_ty, shift);
         b.jump((i_hdr, &[zero]));
 
         b.begin(i_hdr);
-        let i = b.param(Ty::I64);
+        let i = b.param(index_ty);
         let keep_i = b.icmp(IntCond::Ult, i, n);
         b.br(Flags::NONE, keep_i, (i_body, &[]), (exit, &[]));
 
@@ -3978,31 +3946,43 @@ mod tests {
         b.jump((k_hdr, &[zero]));
 
         b.begin(k_hdr);
-        let k = b.param(Ty::I64);
+        let k = b.param(index_ty);
         let keep_k = b.icmp(IntCond::Ult, k, n);
         b.br(Flags::NONE, keep_k, (k_body, &[]), (i_latch, &[]));
 
         b.begin(k_body);
         let a_idx = b.binary(Op::Add, Flags::NONE, i_n, k);
         let a_off = b.binary(Op::Shl, Flags::NONE, a_idx, sh);
+        let a_off = match offset_ext {
+            Some(ext) => b.convert(ext, Flags::NONE, Ty::I64, a_off),
+            None => a_off,
+        };
         let a_ptr = b.ptr_add(Flags::NONE, pa, a_off);
         let a_val = b.load(elem_ty, Flags::NONE, a_ptr, 0, MemAttrs::aligned(align));
         let k_n = b.binary(Op::Mul, Flags::NONE, k, n);
         b.jump((j_hdr, &[zero]));
 
         b.begin(j_hdr);
-        let j = b.param(Ty::I64);
+        let j = b.param(index_ty);
         let keep_j = b.icmp(IntCond::Ult, j, n);
         b.br(Flags::NONE, keep_j, (j_body, &[]), (k_latch, &[]));
 
         b.begin(j_body);
         let b_idx = b.binary(Op::Add, Flags::NONE, k_n, j);
         let b_off = b.binary(Op::Shl, Flags::NONE, b_idx, sh);
+        let b_off = match offset_ext {
+            Some(ext) => b.convert(ext, Flags::NONE, Ty::I64, b_off),
+            None => b_off,
+        };
         let b_ptr = b.ptr_add(Flags::NONE, pb, b_off);
         let b_val = b.load(elem_ty, Flags::NONE, b_ptr, 0, MemAttrs::aligned(align));
 
         let c_idx = b.binary(Op::Add, Flags::NONE, i_n, j);
         let c_off = b.binary(Op::Shl, Flags::NONE, c_idx, sh);
+        let c_off = match offset_ext {
+            Some(ext) => b.convert(ext, Flags::NONE, Ty::I64, c_off),
+            None => c_off,
+        };
         let c_ptr = b.ptr_add(Flags::NONE, pc, c_off);
         let c_val = b.load(elem_ty, Flags::NONE, c_ptr, 0, MemAttrs::aligned(align));
 
@@ -4103,8 +4083,8 @@ mod tests {
         let b_off = b.binary(Op::Shl, Flags::NONE, b_idx, two);
         let b_ptr = b.ptr_add(Flags::NONE, pb, b_off);
         let b_val = b.load(Ty::F32, Flags::NONE, b_ptr, 0, MemAttrs::aligned(2));
-        let prod = b.binary(Op::Fmul, Flags::REASSOC, a_val, b_val);
-        let acc2 = b.binary(Op::Fadd, Flags::REASSOC, acc, prod);
+        let prod = b.binary(Op::Fmul, Flags::CONTRACT, a_val, b_val);
+        let acc2 = b.binary(Op::Fadd, Flags::CONTRACT, acc, prod);
         let k2 = b.binary(Op::Add, Flags::NONE, k, one);
         b.jump((k_hdr, &[k2, acc2]));
 
@@ -4155,7 +4135,7 @@ mod tests {
 
     #[test]
     fn ikj_f32_gemm_lowers_to_sme2_and_neon_4x16() {
-        let func = build_ikj_gemm(Ty::F32, true, Flags::NONE, false);
+        let func = build_ikj_gemm(Ty::F32, true, Flags::NONE, false, None);
 
         // Path A: SME2 dispatch (with NEON fallback).
         let sme2_out = optimize_gemm_loops(func.view(), GemmOpts::sme2(), TestHeap).unwrap();
@@ -4224,7 +4204,7 @@ mod tests {
     #[test]
     fn f64_and_i32_gemm_lowering_paths() {
         // f64 GEMM -> SME2 f64 intrinsic + 4x8 (`<2 x f64>`) NEON micro-kernel.
-        let f64_fn = build_ikj_gemm(Ty::F64, true, Flags::NONE, false);
+        let f64_fn = build_ikj_gemm(Ty::F64, true, Flags::NONE, false, None);
         let sme2_f64 = optimize_gemm_loops(f64_fn.view(), GemmOpts::sme2(), TestHeap).unwrap();
         verify(sme2_f64.func.view()).unwrap();
         assert_eq!(sme2_f64.stats.sme2_lowered, 1);
@@ -4236,7 +4216,7 @@ mod tests {
         assert!(max_vec_fmas_in_block(neon_f64.func.view(), v2f64) >= 16);
 
         // i32 GEMM -> even under `GemmOpts::sme2()`, skips SME2 and emits 4x16 `<4 x i32>` NEON!
-        let i32_fn = build_ikj_gemm(Ty::I32, false, Flags::NONE, false);
+        let i32_fn = build_ikj_gemm(Ty::I32, false, Flags::NONE, false, None);
         let i32_out = optimize_gemm_loops(i32_fn.view(), GemmOpts::sme2(), TestHeap).unwrap();
         verify(i32_out.func.view()).unwrap();
         assert_eq!(i32_out.stats.gemms_detected, 1);
@@ -4340,10 +4320,20 @@ mod tests {
     }
 
     #[test]
+    fn reject_wrapping_matrix_offsets() {
+        // At n = 65536 the byte offset wraps before either extension.
+        for ext in [Op::Zext, Op::Sext] {
+            let input = build_ikj_gemm(Ty::F32, true, Flags::NONE, true, Some(ext));
+            let out = optimize_gemm_loops(input.view(), GemmOpts::sme2(), TestHeap).unwrap();
+            assert_eq!(out.stats.gemms_detected, 0);
+        }
+    }
+
+    #[test]
     fn non_gemm_strict_ieee_and_noalias_behavior() {
-        // 1. Strict IEEE `fmul + fadd` WITHOUT `Flags::REASSOC`/`CONTRACT` must NEVER contract into
+        // 1. Strict IEEE `fmul + fadd` without CONTRACT must never contract into
         //    SME2 `FMOPA` or `Op::Fma`, but lowers to bit-exact 4x16 NEON using separate `Fmul`+`Fadd`.
-        let strict_fn = build_ikj_gemm(Ty::F32, false, Flags::NONE, false);
+        let strict_fn = build_ikj_gemm(Ty::F32, false, Flags::NONE, false, None);
         let strict_out = optimize_gemm_loops(strict_fn.view(), GemmOpts::sme2(), TestHeap).unwrap();
         verify(strict_out.func.view()).unwrap();
         assert_eq!(strict_out.stats.gemms_detected, 1);
@@ -4354,7 +4344,7 @@ mod tests {
         assert!(find_intrinsic_call(sv, SME2_GEMM_F32_INTRINSIC).is_none());
 
         // 2. `C` with `ParamFactsRec::NOALIAS` skips runtime `Op::Umin` alias checks.
-        let noalias_fn = build_ikj_gemm(Ty::F32, true, Flags::NONE, true);
+        let noalias_fn = build_ikj_gemm(Ty::F32, true, Flags::NONE, true, None);
         let noalias_out = optimize_gemm_loops(noalias_fn.view(), GemmOpts::sme2(), TestHeap).unwrap();
         verify(noalias_out.func.view()).unwrap();
         assert_eq!(noalias_out.stats.gemms_detected, 1);
@@ -5182,8 +5172,8 @@ mod tests {
         let c_off = b.binary(Op::Shl, Flags::NONE, c_idx, two);
         let c_ptr = b.ptr_add(Flags::NONE, pc, c_off);
         let c_val = b.load(Ty::F32, Flags::NONE, c_ptr, 0, MemAttrs::aligned(2));
-        let prod = b.binary(Op::Fmul, Flags::NONE, a_f32, b_f32);
-        let c_new = b.binary(Op::Fadd, Flags::NONE, c_val, prod);
+        let prod = b.binary(Op::Fmul, Flags::CONTRACT, a_f32, b_f32);
+        let c_new = b.binary(Op::Fadd, Flags::CONTRACT, c_val, prod);
         b.store(Flags::NONE, c_new, c_ptr, 0, MemAttrs::aligned(2));
         let j2 = b.binary(Op::Add, Flags::NONE, j, one);
         b.jump((j_hdr, &[j2]));
@@ -5318,7 +5308,7 @@ mod tests {
 
     /// Builds a 1D `f32` affine+ReLU epilogue loop:
     /// `for i in 0..len { out[i] = max(0.0, src[i] * scale + bias[i]); }`.
-    fn build_f32_epilogue(in_place: bool, use_select_relu: bool, noalias: bool) -> Func<TestHeap> {
+    fn build_f32_epilogue(in_place: bool, relu_op: Op, noalias: bool, flags: Flags) -> Func<TestHeap> {
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let mut out_param = Param::of(Ty::PTR);
         if noalias {
@@ -5379,13 +5369,13 @@ mod tests {
         let out_ptr = if in_place { src_ptr } else { b.ptr_add(Flags::NONE, pout, off) };
         let x = b.load(Ty::F32, Flags::NONE, src_ptr, 0, MemAttrs::aligned(2));
         let bias = b.load(Ty::F32, Flags::NONE, bias_ptr, 0, MemAttrs::aligned(2));
-        let scaled = b.binary(Op::Fmul, Flags::NONE, x, scale);
-        let aff = b.binary(Op::Fadd, Flags::NONE, scaled, bias);
-        let relu = if use_select_relu {
+        let scaled = b.binary(Op::Fmul, flags, x, scale);
+        let aff = b.binary(Op::Fadd, flags, scaled, bias);
+        let relu = if relu_op == Op::Select {
             let gt = b.fcmp(FloatCond::Ogt, aff, zero_f);
             b.select(Flags::NONE, gt, aff, zero_f)
         } else {
-            b.binary(Op::FmaxNum, Flags::NONE, aff, zero_f)
+            b.binary(relu_op, Flags::NONE, aff, zero_f)
         };
         b.store(Flags::NONE, relu, out_ptr, 0, MemAttrs::aligned(2));
         let i2 = b.binary(Op::Add, Flags::NONE, i, one);
@@ -5448,7 +5438,19 @@ mod tests {
     #[test]
     fn f32_scale_bias_relu_epilogue_lowers_to_sme2_epilogue() {
         // 1. In-place `c[i] = max(0.0, c[i] * scale + bias[i])` using `Op::FmaxNum`.
-        let inplace_fmax = build_f32_epilogue(true, false, false);
+        let relaxed = Flags::CONTRACT | Flags::NNAN | Flags::NSZ;
+        for (op, flags) in [
+            (Op::Fmaximum, Flags::NONE),
+            (Op::Fmaximum, Flags::REASSOC),
+            (Op::FmaxNum, Flags::CONTRACT),
+            (Op::Select, Flags::CONTRACT | Flags::NNAN),
+            (Op::Select, Flags::CONTRACT | Flags::NSZ),
+        ] {
+            let strict = build_f32_epilogue(true, op, false, flags);
+            let out = optimize_gemm_loops(strict.view(), GemmOpts::sme2(), TestHeap).unwrap();
+            assert_eq!(out.stats.sme2_lowered, 0);
+        }
+        let inplace_fmax = build_f32_epilogue(true, Op::FmaxNum, false, relaxed);
         let out1 = optimize_gemm_loops(inplace_fmax.view(), GemmOpts::sme2(), TestHeap).unwrap();
         verify(out1.func.view()).unwrap();
         assert_eq!(out1.stats.sme2_lowered, 1);
@@ -5464,7 +5466,7 @@ mod tests {
         );
 
         // 2. Out-of-place `out[i] = if (src[i] * scale + bias[i]) > 0.0 { ... } else { 0.0 }` (`Fcmp + Select`).
-        let oop_select = build_f32_epilogue(false, true, false);
+        let oop_select = build_f32_epilogue(false, Op::Select, false, relaxed);
         let out2 = optimize_gemm_loops(oop_select.view(), GemmOpts::sme2(), TestHeap).unwrap();
         verify(out2.func.view()).unwrap();
         assert_eq!(out2.stats.sme2_lowered, 1);
@@ -5479,7 +5481,7 @@ mod tests {
         );
 
         // 3. NOALIAS out skips runtime alias guards; NEON-only opts leaves epilogue untouched.
-        let noalias_ep = build_f32_epilogue(true, false, true);
+        let noalias_ep = build_f32_epilogue(true, Op::Fmaximum, true, Flags::CONTRACT);
         let out3 = optimize_gemm_loops(noalias_ep.view(), GemmOpts::sme2(), TestHeap).unwrap();
         verify(out3.func.view()).unwrap();
         assert_eq!(out3.stats.sme2_lowered, 1);

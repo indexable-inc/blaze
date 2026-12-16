@@ -32,6 +32,7 @@ use core::alloc::Allocator;
 
 use super::{Body, CoroutineError, Panics, Plant, Shape, Split, View, filled, successors};
 use crate::func::{NONE, SlotId};
+use crate::op::MemoryRole;
 use crate::{Block, Op, Ty};
 
 /// The state as the caller laid it out from types.
@@ -47,6 +48,27 @@ pub struct Region {
     pub size: u32,
     /// The log2 of the state's alignment.
     pub align: u8,
+}
+
+impl Region {
+    /// Named fields are bounded by `end` in `kept_by_name`. Keep the entire tag
+    /// after that interval, including any fields without a corresponding LIR slot.
+    pub(super) fn validate_tag(self, prefix_size: u32, ty: Ty, tag_align: u8, points: u32) -> Result<(), CoroutineError> {
+        let bytes = 1u32 << tag_align;
+        if self.tag_ty != ty
+            || prefix_size > self.start
+            || self.start > self.end
+            || self.end > self.tag_offset
+            || self.tag_offset % bytes != 0
+            || self.tag_offset.checked_add(bytes).is_none_or(|end| end > self.size)
+        {
+            return Err(CoroutineError::RegionTag { points });
+        }
+        if tag_align > self.align {
+            return Err(CoroutineError::RegionAlign { needed: tag_align, align: self.align });
+        }
+        Ok(())
+    }
 }
 
 /// A slot of the body that holds a saved local of the flow (or its drop flag), at `offset`.
@@ -151,11 +173,8 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
             let Some(row) = live_in.get_mut(bi * words..(bi + 1) * words) else {
                 continue;
             };
-            if union_into(row, &unescaped)
-                && let Some(q) = queued.get_mut(bi)
-                && !*q
-            {
-                *q = true;
+            if union_into(row, &unescaped) && !queued[bi] {
+                queued[bi] = true;
                 work.push(b);
             }
         }
@@ -173,74 +192,55 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
             .flatten()
     };
     let mark_read = |out: &mut [bool], cur: &[u64], s: usize| {
-        if bit_get(cur, s)
-            && let Some(slot_out) = out.get_mut(s)
-        {
+        if let Some(slot_out) = out.get_mut(s).filter(|_| bit_get(cur, s)) {
             *slot_out = true;
         }
     };
     while let Some(b) = work.pop() {
         let bi = b.index();
-        if let Some(q) = queued.get_mut(bi) {
-            *q = false;
-        }
+        queued[bi] = false;
         let Some(row) = live_in.get(bi * words..(bi + 1) * words) else {
             continue;
         };
         cur.copy_from_slice(row);
         for at in view.block(b) {
-            match view.op(at) {
-                Op::Load => {
+            let op = view.op(at);
+            match op.memory_role() {
+                MemoryRole::Load => {
                     let mut o = view.operands(at);
                     if let Some(s) = slot_of(o.value()) {
                         mark_read(&mut out, &cur, s);
                     }
                 }
-                Op::Store => {
+                MemoryRole::Store => {
                     let mut o = view.operands(at);
                     let val = o.value();
                     let ptr = o.value();
                     let off = o.imm().cast_signed();
-                    if let Some(s) = slot_of(ptr)
-                        && let Some(size) = slot_size(s)
-                        && let Some(&raw_ty) = view.tys.get(val.index())
-                    {
+                    if let (Some(s), Some(&raw_ty)) = (slot_of(ptr), view.tys.get(val.index())) {
                         let bits = Ty(raw_ty).bits(ptr_bits);
-                        if off == 0 && bits >= 8 && bits / 8 >= size {
+                        if off == 0 && bits >= 8 && slot_size(s).is_some_and(|size| bits / 8 >= size) {
                             bit_clear(&mut cur, s);
                         }
                     }
                 }
-                Op::Memcpy | Op::Memmove => {
+                MemoryRole::Memcpy | MemoryRole::Memmove | MemoryRole::Memset => {
                     let mut o = view.operands(at);
                     let dst = o.value();
-                    let src = o.value();
+                    let src_or_byte = o.value();
                     let len = o.value();
-                    if let Some(s) = slot_of(src) {
-                        mark_read(&mut out, &cur, s);
+                    if op != Op::Memset {
+                        if let Some(s) = slot_of(src_or_byte) {
+                            mark_read(&mut out, &cur, s);
+                        }
                     }
-                    if let Some(s) = slot_of(dst)
-                        && let Some(size) = slot_size(s)
-                        && let Some(n) = iconst_u32(len)
-                        && n >= size
-                    {
-                        bit_clear(&mut cur, s);
+                    if let (Some(s), Some(n)) = (slot_of(dst), iconst_u32(len)) {
+                        if slot_size(s).is_some_and(|size| n >= size) {
+                            bit_clear(&mut cur, s);
+                        }
                     }
                 }
-                Op::Memset => {
-                    let mut o = view.operands(at);
-                    let dst = o.value();
-                    let _byte = o.value();
-                    let len = o.value();
-                    if let Some(s) = slot_of(dst)
-                        && let Some(size) = slot_size(s)
-                        && let Some(n) = iconst_u32(len)
-                        && n >= size
-                    {
-                        bit_clear(&mut cur, s);
-                    }
-                }
-                Op::Memcmp => {
+                MemoryRole::Memcmp => {
                     let mut o = view.operands(at);
                     for p in [o.value(), o.value()] {
                         if let Some(s) = slot_of(p) {
@@ -248,12 +248,24 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
                         }
                     }
                 }
-                Op::SlotDead => {
-                    if let Some(s) = view.data.get(at).copied().and_then(|d| usize::try_from(d).ok()) {
-                        bit_clear(&mut cur, s);
+                MemoryRole::SlotLifetime => {
+                    if op == Op::SlotDead {
+                        bit_clear(&mut cur, view.data[at] as usize);
                     }
                 }
-                _ => {}
+                MemoryRole::None
+                | MemoryRole::MaskedLoad
+                | MemoryRole::MaskedStore
+                | MemoryRole::Gather
+                | MemoryRole::Scatter
+                | MemoryRole::AtomicLoad
+                | MemoryRole::AtomicStore
+                | MemoryRole::AtomicRmw
+                | MemoryRole::Cmpxchg
+                | MemoryRole::Fence
+                | MemoryRole::GpuBarrier
+                | MemoryRole::FrameAlloc
+                | MemoryRole::CallOrOpaque => {}
             }
         }
         let term = view.terminator(b);
@@ -268,11 +280,8 @@ pub(super) fn reached_after<A: Allocator + Copy>(body: &Body<'_, A>, alloc: &A) 
             let Some(row) = live_in.get_mut(ti * words..(ti + 1) * words) else {
                 return;
             };
-            if union_into(row, &cur)
-                && let Some(q) = queued.get_mut(ti)
-                && !*q
-            {
-                *q = true;
+            if union_into(row, &cur) && !queued[ti] {
+                queued[ti] = true;
                 work.push(to);
             }
         });

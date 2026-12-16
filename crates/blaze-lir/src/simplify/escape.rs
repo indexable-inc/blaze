@@ -271,8 +271,13 @@ pub(crate) fn escape_sources<A: Allocator + Copy>(view: View<'_>, alloc: A) -> E
                 param_escapes |= at_u64(&taint, to_idx(at_u32(view.extra, at + 2)));
             }
             Op::Cmpxchg => {
-                // `[addr, expected, new]`: `new` is written to memory and escapes.
+                // [addr, expected, new] compares pointer identity like Icmp even
+                // when the exchange fails. Success also publishes the new value.
                 let at = to_idx(at_u32(view.data, inst));
+                let expected = to_idx(at_u32(view.extra, at + 1));
+                if Ty(at_u16(view.tys, expected)).is_ptr() {
+                    param_escapes |= at_u64(&taint, expected);
+                }
                 param_escapes |= at_u64(&taint, to_idx(at_u32(view.extra, at + 2)));
             }
             Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp => {}
@@ -828,6 +833,7 @@ mod tests {
         BlockKind,
         builder::{Builder, Full, MemAttrs, Param, Variadic},
         eval::{self, Outcome, Val},
+        flags::Ordering,
         func::{Conv, RefKind},
     };
 
@@ -1015,7 +1021,6 @@ mod tests {
 
     #[test]
     fn summarize_escape_distinguishes_readonly_and_escaping_params() {
-        // fn(ro: ptr, ret_p: ptr, stored_p: ptr, cast_p: ptr, called_p: ptr, sink: ptr) -> ptr
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
         let sig = b.sig(
             Conv::C,
@@ -1027,6 +1032,8 @@ mod tests {
                 Param::of(Ty::PTR), // 3: ptr_addr cast -> escapes
                 Param::of(Ty::PTR), // 4: passed to unknown call -> escapes
                 Param::of(Ty::PTR), // 5: store destination address -> does NOT escape
+                Param::of(Ty::PTR), // 6: CAS expected pointer -> identity observed
+                Param::of(Ty::PTR), // 7: CAS replacement -> escapes
             ],
             &[Param::of(Ty::PTR)],
         );
@@ -1042,11 +1049,16 @@ mod tests {
         let cast_p = b.param(Ty::PTR);
         let called_p = b.param(Ty::PTR);
         let sink = b.param(Ty::PTR);
+        let expected = b.param(Ty::PTR);
+        let replacement = b.param(Ty::PTR);
 
         let off = b.iconst(Ty::I64, 8);
         let ro_off = b.ptr_add(Flags::NONE, ro, off);
         let _loaded = b.load(Ty::I64, Flags::NONE, ro_off, 0, MemAttrs::default());
         b.store(Flags::NONE, stored_p, sink, 0, MemAttrs::default());
+        let flags = Flags::NONE.with_ordering(Ordering::SeqCst).with_failure(Ordering::SeqCst);
+        let derived = b.ptr_add(Flags::NONE, expected, off);
+        let _ = b.cmpxchg(flags, sink, derived, replacement, MemAttrs::aligned(3));
         let _addr = b.convert(Op::PtrAddr, Flags::NONE, Ty::I64, cast_p);
         let _ = b.call(Flags::NONE, ext_ref, ext_sig, &[called_p]);
         b.ret(&[ret_p]);
@@ -1059,6 +1071,8 @@ mod tests {
         assert_ne!(summary.param_escapes & (1 << 3), 0, "ptr_addr param 3 must escape");
         assert_ne!(summary.param_escapes & (1 << 4), 0, "call-arg param 4 must escape");
         assert_eq!(summary.param_escapes & (1 << 5), 0, "store-dest param 5 must not escape");
+        assert_ne!(summary.param_escapes & (1 << 6), 0, "CAS observes the expected address");
+        assert_ne!(summary.param_escapes & (1 << 7), 0, "CAS can store the replacement");
         assert!(!summary.returns_fresh_alloc);
     }
 }

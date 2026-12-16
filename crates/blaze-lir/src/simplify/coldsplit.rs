@@ -2,8 +2,8 @@
 //!
 //! Identifies cold basic blocks (traps, unreachables, unwind landing pads, cold/panic callees,
 //! unlikely branch targets, blocks post-dominated by cold paths, and blocks reachable only from
-//! cold paths) and packs all hot blocks contiguously at the start of the function with all cold
-//! blocks sunk contiguously to the tail.
+//! cold paths). Packs hot blocks before cold blocks when compatible with dominance and keeping
+//! all reachable blocks before the unreachable tail.
 //!
 //! Packing hot blocks together maximizes L1 instruction-cache density and branch-predictor
 //! locality, while placing all cold blocks in a single trailing region makes `.text.cold`
@@ -17,15 +17,12 @@ use blaze_own::Vec;
 
 use super::{
     SimplifyError,
-    dce::{Item, NONE, copy_remapped_checked, each, filled, owners},
+    dce::{NONE, copy_remapped_checked, filled},
     set_at, to_idx,
 };
 use crate::{
-    Block, BlockKind, Flags, Func, Head, Op, Ty, View,
-    cfg::CfgAnalysis,
-    func::{CompoundRec, Conv, Ext, FnAttrs, ParamKind, ParamRec, RefId, RefKind, RefRec, SigId, SigRec},
-    ty::Form,
-    verify,
+    Block, BlockKind, Flags, Func, Op, View,
+    cfg::{AllPreds, CfgAnalysis},
 };
 
 /// Telemetry returned by [`partition_cold_blocks`].
@@ -39,8 +36,7 @@ pub struct ColdSplitStats {
 #[derive(Debug)]
 pub struct ColdSplitOutput<A: Allocator> {
     pub func: Func<A>,
-    /// Per block in `func`'s reordered layout: `true` iff the block was partitioned into the cold
-    /// tail region.
+    /// Per block in `func`'s reordered layout: `true` iff the block was classified cold.
     pub is_cold: Vec<bool, A>,
     pub stats: ColdSplitStats,
 }
@@ -64,11 +60,10 @@ fn at<T: Copy>(s: &[T], i: usize, default: T) -> T {
     s.get(i).copied().unwrap_or(default)
 }
 
-/// Deterministically identifies cold basic blocks in `view` and partitions the function layout so
-/// all hot blocks appear contiguously first (entry block `0` always first, preserving relative
-/// order) and all cold blocks are packed contiguously at the tail.
+/// Stably partitions hot blocks before cold blocks when that order respects dominance
+/// and reachability. Otherwise uses hot-first RPO with unreachable blocks at the tail.
 ///
-/// The resulting function is verified with [`verify`] before being returned.
+/// A changed layout is verified with [`crate::verify_in`] before being returned.
 pub fn partition_cold_blocks<A: Allocator + Copy>(
     view: View<'_>,
     is_cold_callee: impl Fn(u32) -> bool,
@@ -84,19 +79,9 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
         });
     }
 
-    // Build canonical flat CSR CFG and count raw incoming edges per block.
+    // Backward propagation also needs edges from unreachable blocks.
     let cfg = CfgAnalysis::build(&view, alloc);
-    let mut in_edges = filled(blocks, 0u32, &alloc);
-    for b in 0..blocks {
-        let term = view.terminator(Block(u32_of(b)));
-        each(&view, term, |item| {
-            if let Item::Edge(edge) = item {
-                if let Some(cnt) = in_edges.get_mut(to_idx(edge.block)) {
-                    *cnt += 1;
-                }
-            }
-        });
-    }
+    let all_preds = AllPreds::from_cfg(&cfg, alloc);
 
     // Step 1: Seed cold blocks (entry block `0` is never cold).
     let mut cold = filled(blocks, false, &alloc);
@@ -128,7 +113,31 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
                         break;
                     }
                 }
-                _ => {}
+                Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst
+                | Op::Null | Op::Uninit | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
+                | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr
+                | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat | Op::SaddSat
+                | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax | Op::UaddOverflow
+                | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow
+                | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev | Op::Icmp
+                | Op::Fcmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc
+                | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast | Op::Fadd | Op::Fsub
+                | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
+                | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
+                | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Freeze | Op::Assume | Op::PtrAdd
+                | Op::PtrAddr | Op::Expose | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr
+                | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Load
+                | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad
+                | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract
+                | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
+                | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin
+                | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
+                | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter
+                | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress | Op::ReturnAddress
+                | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Unreachable
+                | Op::Trap | Op::Resume | Op::AsmBr | Op::Suspend | Op::Cancelled | Op::AddrSpaceCast
+                | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv
+                | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave | Op::StackRestore => {}
             }
         }
         if at(&cold, b, false) {
@@ -136,9 +145,10 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
         }
         // Check unlikely branch hint (`Flags::EXPECT_FALSE` on `then`, `Flags::EXPECT_TRUE` on
         // `otherwise`) when this block has only a single incoming branch edge.
-        if at(&in_edges, b, 0) == 1
-            && let &[pred0] = cfg.preds(u32_of(b))
-        {
+        if !cfg.is_reachable(u32_of(b)) {
+            continue;
+        }
+        if let Some(&[pred0]) = all_preds.get(b) {
             let pred_term = view.terminator(Block(pred0));
             if view.op(pred_term) == Op::Br {
                 let flags = view.flags(pred_term);
@@ -157,26 +167,39 @@ pub fn partition_cold_blocks<A: Allocator + Copy>(
         }
     }
 
-    // Step 2: Fixed-point backward (all successors cold) and forward (all predecessors cold)
-    // propagation. Bounded by `blocks + 1` iterations (deterministic).
-    for _ in 0..=blocks {
-        let mut changed = false;
-        for b in 1..blocks {
-            if at(&cold, b, false) {
-                continue;
-            }
-            let b_u32 = u32_of(b);
-            let s = cfg.succs(b_u32);
-            let all_succs_cold = !s.is_empty() && s.iter().all(|&x| at(&cold, to_idx(x), false));
-            let p = cfg.preds(b_u32);
-            let all_preds_cold = !p.is_empty() && p.iter().all(|&x| at(&cold, to_idx(x), false));
-            if all_succs_cold || all_preds_cold {
-                set_at(&mut cold, b, true);
-                changed = true;
-            }
+    // Step 2: Retire each cold block once. A nonempty row becomes entirely cold
+    // exactly when its last neighbor retires. Forward propagation, like cfg.preds,
+    // counts only reachable predecessors. Backward propagation counts every successor.
+    let mut remaining_preds = filled(blocks, 0usize, &alloc);
+    let mut remaining_succs = filled(blocks, 0usize, &alloc);
+    let mut pending = Vec::with_capacity_in(blocks, alloc);
+    for b in 1..blocks {
+        set_at(&mut remaining_preds, b, cfg.preds(u32_of(b)).len());
+        set_at(&mut remaining_succs, b, cfg.succs(u32_of(b)).len());
+        if at(&cold, b, false) {
+            pending.push(b);
         }
-        if !changed {
-            break;
+    }
+    while let Some(b) = pending.pop() {
+        let mut retire = |neighbor: u32, remaining: &mut [usize]| {
+            let i = to_idx(neighbor);
+            if i != 0 && !at(&cold, i, true) {
+                if let Some(count) = remaining.get_mut(i) {
+                    *count -= 1;
+                    if *count == 0 {
+                        set_at(&mut cold, i, true);
+                        pending.push(i);
+                    }
+                }
+            }
+        };
+        for &pred in all_preds.get(b).unwrap_or(&[]) {
+            retire(pred, &mut remaining_succs);
+        }
+        if cfg.is_reachable(u32_of(b)) {
+            for &succ in cfg.succs(u32_of(b)) {
+                retire(succ, &mut remaining_preds);
+            }
         }
     }
 
@@ -297,25 +320,17 @@ fn is_order_dominator_valid<A: Allocator + Copy>(
     if order.first().copied() != Some(0) || order.len() != blocks {
         return false;
     }
-    let mut pos = filled(blocks, NONE, &alloc);
+    let mut seen = filled(blocks, false, &alloc);
     for (p, &b) in order.iter().enumerate() {
-        set_at(&mut pos, b, u32_of(p));
-    }
-    let mut has_earlier_pred = filled(blocks, false, &alloc);
-    set_at(&mut has_earlier_pred, 0, true);
-    for &b_u32 in cfg.rpo.iter() {
-        let pb = at(&pos, to_idx(b_u32), NONE);
-        for &s in cfg.succs(b_u32) {
-            let si = to_idx(s);
-            if pb < at(&pos, si, 0) {
-                set_at(&mut has_earlier_pred, si, true);
-            }
-        }
-    }
-    for &b_u32 in cfg.rpo.iter().skip(1) {
-        if !at(&has_earlier_pred, to_idx(b_u32), false) {
+        if at(&seen, b, true) || cfg.is_reachable(u32_of(b)) != (p < cfg.rpo.len()) {
             return false;
         }
+        if p != 0 && p < cfg.rpo.len()
+            && !cfg.preds(u32_of(b)).iter().any(|&pred| at(&seen, to_idx(pred), false))
+        {
+            return false;
+        }
+        set_at(&mut seen, b, true);
     }
     true
 }
@@ -340,7 +355,7 @@ fn compute_hot_first_rpo<A: Allocator + Copy>(
     );
     let mut stack = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::with_capacity(blocks) },
-        move |v: blaze_own::cap::Vec<(usize, bool)>| with alloc = wave_alloc { v.free() },
+        move |v: blaze_own::cap::Vec<(usize, usize, bool)>| with alloc = wave_alloc { v.free() },
     );
     let mut rpo: Vec<usize, A> = Vec::with_capacity_in(blocks, alloc);
 
@@ -350,30 +365,23 @@ fn compute_hot_first_rpo<A: Allocator + Copy>(
         }
         post.clear();
         set_at(&mut visited, root, true);
-        with alloc = wave_alloc { stack.push((root, false)) };
-        while let Some((b, done)) = stack.pop() {
-            if done {
+        // Each frame resumes its reverse edge scan after the child finishes.
+        // A pending sibling may itself be reachable through that child.
+        let end = cfg.succs(u32_of(root)).len();
+        with alloc = wave_alloc { stack.push((root, end, true)) };
+        while let Some((b, end, cold_pass)) = stack.pop() {
+            let succs = cfg.succs(u32_of(b));
+            if let Some((&s, rest)) = succs.get(..end).and_then(|row| row.split_last()) {
+                with alloc = wave_alloc { stack.push((b, rest.len(), cold_pass)) };
+                let si = to_idx(s);
+                if !at(&visited, si, true) && at(is_cold, si, false) == cold_pass {
+                    set_at(&mut visited, si, true);
+                    with alloc = wave_alloc { stack.push((si, cfg.succs(s).len(), true)) };
+                }
+            } else if cold_pass {
+                with alloc = wave_alloc { stack.push((b, succs.len(), false)) };
+            } else {
                 with alloc = wave_alloc { post.push(b) };
-                continue;
-            }
-            with alloc = wave_alloc { stack.push((b, true)) };
-            let sb = cfg.succs(u32_of(b));
-            // LIFO stack: items pushed earlier are popped later, finish later in post-order,
-            // and therefore appear EARLIER in RPO. Push hot successors first (in edge order),
-            // then cold successors (in edge order) so cold blocks finish first and sink last.
-            for &s in sb.iter() {
-                let si = to_idx(s);
-                if !at(is_cold, si, false) && !at(&visited, si, true) {
-                    set_at(&mut visited, si, true);
-                    with alloc = wave_alloc { stack.push((si, false)) };
-                }
-            }
-            for &s in sb.iter() {
-                let si = to_idx(s);
-                if at(is_cold, si, false) && !at(&visited, si, true) {
-                    set_at(&mut visited, si, true);
-                    with alloc = wave_alloc { stack.push((si, false)) };
-                }
             }
         }
         for &b in post.iter().rev() {
@@ -465,7 +473,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        IntCond,
+        IntCond, Ty, verify,
         body::{Bodies, BodyId},
         builder::{Builder, Full, Param, Variadic},
         eval::{self, Outcome, Trap, Val},
@@ -690,6 +698,23 @@ mod tests {
         let part_t = eval::run_in(split.func.view(), &[Val::Int(1), Val::Int(1)], 10_000, TestHeap).unwrap();
         assert_eq!(orig_t, part_t);
         assert!(matches!(part_t, Outcome::Trapped(Trap::Code(7))));
+    }
+
+    #[test]
+    fn rpo_descends_through_pending_siblings_and_places_dead_blocks_last() {
+        // Entry has edges to 2 and 3. The edge 3 -> 2 forces 3 before 2 in RPO.
+        let cfg = CfgAnalysis::build_from_edges(4, 0, |b, emit| {
+            if b == 0 {
+                emit(2);
+                emit(3);
+            } else if b == 3 {
+                emit(2);
+            }
+        }, TestHeap);
+        assert!(!is_order_dominator_valid(&cfg, &[0, 1, 2, 3], TestHeap));
+        let order = compute_hot_first_rpo(&cfg, &[false; 4], TestHeap);
+        assert_eq!(order.as_slice(), &[0, 3, 2, 1]);
+        assert!(is_order_dominator_valid(&cfg, &order, TestHeap));
     }
 
     #[test]

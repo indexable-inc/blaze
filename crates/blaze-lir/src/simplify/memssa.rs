@@ -30,6 +30,7 @@
 
 use core::alloc::Allocator;
 
+use blaze_hash::{FixedState, Map, MapOpts};
 use blaze_own::Vec;
 
 use super::{
@@ -43,6 +44,7 @@ use crate::{
     arith::{iconst_value, sext},
     cfg::{CfgAnalysis, LoopAnalysis},
     func::{MemAttrsRec, ParamFactsRec, RefId, RefKind, SlotId},
+    op::{CallKind, ConstKind, MemoryRole, PtrDerivation},
     verify,
 };
 
@@ -101,8 +103,8 @@ pub enum BorrowState {
     /// violate the protector (UB). Moving the first activating write earlier or inserting a
     /// speculative write before activation is STRICTLY FORBIDDEN!
     Reserved,
-    /// Exclusive mutable ownership: a protected `&mut T` parameter AFTER its first activating
-    /// child write (`Reserved -> ActivatedUnique`), or a proven non-escaping local stack slot.
+    /// Exclusive ownership of the queried bytes after a covering child write, or of a
+    /// proven non-escaping local stack slot.
     ActivatedUnique,
     /// Shared immutable borrow (`NOALIAS | READONLY` parameter) or immutable static `DataAddr`.
     /// Reads are freely reorderable; writes are UB.
@@ -119,8 +121,8 @@ pub struct TreeBorrowInfo {
     pub protected: bool,
     /// `true` when no address derived from this root escapes the function.
     pub non_escaping: bool,
-    /// Earliest activating write instruction index in the entry block, or `u32::MAX` (`NONE`)
-    /// if no unconditional entry-block activating write exists.
+    /// Earliest known activating write in the entry block, or `u32::MAX` (`NONE`).
+    /// Only the bytes written by that instruction are known to be active.
     pub first_activating_write: u32,
 }
 
@@ -313,6 +315,18 @@ fn repeated_byte_int(ty: Ty, byte: u8) -> Option<u128> {
     }
 }
 
+// MemorySSA follows bitcasts but cannot carry byte offsets across address spaces.
+#[inline]
+fn alias_derivation(op: Op) -> PtrDerivation {
+    if op == Op::Bitcast {
+        PtrDerivation::Identity
+    } else if op == Op::AddrSpaceCast {
+        PtrDerivation::None
+    } else {
+        op.pointer_derivation()
+    }
+}
+
 #[inline]
 fn ranges_overlap(a_start: i64, a_len: i64, b_start: i64, b_len: i64) -> bool {
     let a_end = a_start.saturating_add(a_len);
@@ -435,6 +449,47 @@ fn param_speculatively_loadable(
         }
     }
     true
+}
+
+// Memory walks share the same split between modeled operations and
+// instructions handled conservatively via the general effect queries.
+enum MemoryAction {
+    Load,
+    Store,
+    Copy,
+    Memset,
+    SlotLifetime,
+    Suspend,
+    Call,
+    TailCall,
+    PureIntrinsic,
+    General,
+}
+
+#[inline]
+fn memory_action(view: &View<'_>, inst: usize, op: Op) -> MemoryAction {
+    match op.memory_role() {
+        MemoryRole::Load => MemoryAction::Load,
+        MemoryRole::Store => MemoryAction::Store,
+        MemoryRole::Memcpy | MemoryRole::Memmove => MemoryAction::Copy,
+        MemoryRole::Memset => MemoryAction::Memset,
+        MemoryRole::SlotLifetime => MemoryAction::SlotLifetime,
+        MemoryRole::CallOrOpaque => match op.call_kind() {
+            CallKind::DirectCall | CallKind::IndirectCall
+            | CallKind::DirectInvoke | CallKind::IndirectInvoke => MemoryAction::Call,
+            CallKind::DirectTailCall | CallKind::IndirectTailCall => MemoryAction::TailCall,
+            CallKind::None if op == Op::Suspend => MemoryAction::Suspend,
+            CallKind::None if op == Op::TargetIntrinsic && view.is_pure_target_intrinsic(inst) => {
+                MemoryAction::PureIntrinsic
+            }
+            CallKind::None => MemoryAction::General,
+        },
+        MemoryRole::None | MemoryRole::MaskedLoad | MemoryRole::MaskedStore
+        | MemoryRole::Gather | MemoryRole::Scatter | MemoryRole::Memcmp
+        | MemoryRole::AtomicLoad | MemoryRole::AtomicStore | MemoryRole::AtomicRmw
+        | MemoryRole::Cmpxchg | MemoryRole::Fence | MemoryRole::GpuBarrier
+        | MemoryRole::FrameAlloc => MemoryAction::General,
+    }
 }
 
 #[inline]
@@ -566,28 +621,26 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
 
         // Seed `Op::SlotAddr` and immutable `Op::DataAddr` (`RefKind::Data | RefKind::Vtable`) definitions.
         for inst in 0..len {
-            match view.op(inst) {
-                Op::SlotAddr => {
+            match view.op(inst).constant_kind() {
+                ConstKind::SlotAddr => {
                     let s = at_u32(view.data, inst);
                     set_at(&mut val_base, inst, BaseObj::Slot(SlotId(s)));
                     set_at(&mut val_slot, inst, s);
                     set_at(&mut val_off, inst, 0);
                     set_at(&mut val_off_known, inst, true);
                 }
-                Op::DataAddr => {
+                ConstKind::DataAddr => {
                     let r = at_u32(view.data, inst);
-                    if let Some(rec) = view.refs.get(to_idx(r))
-                        && matches!(
-                            RefKind::from_word(rec.kind),
-                            Some(RefKind::Data | RefKind::Vtable)
-                        )
-                    {
+                    let kind = view.refs.get(to_idx(r)).and_then(|rec| RefKind::from_word(rec.kind));
+                    if matches!(kind, Some(RefKind::Data | RefKind::Vtable)) {
                         set_at(&mut val_base, inst, BaseObj::DataAddr(RefId(r)));
                         set_at(&mut val_off, inst, 0);
                         set_at(&mut val_off_known, inst, true);
                     }
                 }
-                _ => {}
+                ConstKind::None | ConstKind::Int | ConstKind::WideInt | ConstKind::Float
+                | ConstKind::WideFloat | ConstKind::Vector | ConstKind::Null
+                | ConstKind::Uninit | ConstKind::FuncAddr | ConstKind::TlsAddr => {}
             }
         }
 
@@ -596,8 +649,8 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
         for _ in 0..16 {
             let mut changed = false;
             for inst in 0..len {
-                let (next_base, next_slot, next_off, next_known) = match view.op(inst) {
-                    Op::PtrAdd => {
+                let (next_base, next_slot, next_off, next_known) = match alias_derivation(view.op(inst)) {
+                    PtrDerivation::OffsetAdd => {
                         let at = to_idx(at_u32(view.data, inst));
                         let base = to_idx(at_u32(view.extra, at));
                         let by = to_idx(at_u32(view.extra, at.saturating_add(1)));
@@ -615,7 +668,7 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                         };
                         (base_obj, base_slot, off.unwrap_or(0), off.is_some())
                     }
-                    Op::Freeze | Op::Bitcast => {
+                    PtrDerivation::Identity => {
                         let src = to_idx(at_u32(view.data, inst));
                         let base_obj = val_base.get(src).copied().unwrap_or(BaseObj::Unknown);
                         if base_obj == BaseObj::Unknown {
@@ -628,7 +681,7 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                             at_bool(&val_off_known, src),
                         )
                     }
-                    Op::PtrWithAddr => {
+                    PtrDerivation::WithAddr => {
                         // Preserves provenance base of its first operand (`ptr`), discarding constant offset.
                         let at = to_idx(at_u32(view.data, inst));
                         let ptr_op = to_idx(at_u32(view.extra, at));
@@ -638,7 +691,7 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                         }
                         (base_obj, at_u32(&val_slot, ptr_op), 0, false)
                     }
-                    _ => continue,
+                    PtrDerivation::None | PtrDerivation::Root => continue,
                 };
 
                 let cur_base = val_base.get(inst).copied().unwrap_or(BaseObj::Unknown);
@@ -663,55 +716,33 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
         // conservatively; any dynamic-offset `PtrAdd` or `PtrWithAddr` downgrades `NonEscaping` ->
         // `NonEscapingDynamic`.
         for inst in 0..len {
-            match view.op(inst) {
-                Op::PtrAdd | Op::PtrWithAddr => {
+            let base = match alias_derivation(view.op(inst)) {
+                PtrDerivation::OffsetAdd | PtrDerivation::WithAddr => {
                     let at = to_idx(at_u32(view.data, inst));
-                    let base = to_idx(at_u32(view.extra, at));
                     let rhs = to_idx(at_u32(view.extra, at.saturating_add(1)));
                     let rhs_slot = at_u32(&val_slot, rhs);
                     if rhs_slot != NONE {
                         set_at(&mut slot_escape, to_idx(rhs_slot), SlotEscape::Escaped);
                     }
                     mark_param_escaped(&val_base, &mut param_non_escaping, rhs);
-                    if let Some(base_obj @ BaseObj::Param { index, .. }) =
-                        val_base.get(base).copied()
-                        && val_base.get(inst).copied() != Some(base_obj)
-                    {
-                        set_at(&mut param_non_escaping, to_idx(index), false);
-                    }
-                    let base_slot = at_u32(&val_slot, base);
-                    if base_slot != NONE {
-                        let s_idx = to_idx(base_slot);
-                        if at_u32(&val_slot, inst) != base_slot {
-                            set_at(&mut slot_escape, s_idx, SlotEscape::Escaped);
-                        } else if !at_bool(&val_off_known, inst)
-                            && slot_escape.get(s_idx).copied() == Some(SlotEscape::NonEscaping)
-                        {
-                            set_at(&mut slot_escape, s_idx, SlotEscape::NonEscapingDynamic);
-                        }
-                    }
+                    to_idx(at_u32(view.extra, at))
                 }
-                Op::Freeze | Op::Bitcast => {
-                    let src = to_idx(at_u32(view.data, inst));
-                    if let Some(src_obj @ BaseObj::Param { index, .. }) =
-                        val_base.get(src).copied()
-                        && val_base.get(inst).copied() != Some(src_obj)
-                    {
-                        set_at(&mut param_non_escaping, to_idx(index), false);
-                    }
-                    let src_slot = at_u32(&val_slot, src);
-                    if src_slot != NONE {
-                        let s_idx = to_idx(src_slot);
-                        if at_u32(&val_slot, inst) != src_slot {
-                            set_at(&mut slot_escape, s_idx, SlotEscape::Escaped);
-                        } else if !at_bool(&val_off_known, inst)
-                            && slot_escape.get(s_idx).copied() == Some(SlotEscape::NonEscaping)
-                        {
-                            set_at(&mut slot_escape, s_idx, SlotEscape::NonEscapingDynamic);
-                        }
-                    }
+                PtrDerivation::Identity => to_idx(at_u32(view.data, inst)),
+                PtrDerivation::None | PtrDerivation::Root => continue,
+            };
+            if val_base.get(base) != val_base.get(inst) {
+                mark_param_escaped(&val_base, &mut param_non_escaping, base);
+            }
+            let base_slot = at_u32(&val_slot, base);
+            if base_slot != NONE {
+                let s_idx = to_idx(base_slot);
+                if at_u32(&val_slot, inst) != base_slot {
+                    set_at(&mut slot_escape, s_idx, SlotEscape::Escaped);
+                } else if !at_bool(&val_off_known, inst)
+                    && slot_escape.get(s_idx).copied() == Some(SlotEscape::NonEscaping)
+                {
+                    set_at(&mut slot_escape, s_idx, SlotEscape::NonEscapingDynamic);
                 }
-                _ => {}
             }
         }
 
@@ -722,17 +753,14 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
         // values, atomics, asm, and block arguments escape the slot or parameter.
         for inst in 0..len {
             let op = view.op(inst);
-            match op {
-                Op::Param
-                | Op::SlotAddr
-                | Op::SlotLive
-                | Op::SlotDead
-                | Op::PtrAdd
-                | Op::Freeze
-                | Op::PtrWithAddr
-                | Op::Bitcast
-                | Op::Load => {}
-                Op::Store => {
+            match op.memory_role() {
+                MemoryRole::None if matches!(op, Op::Param | Op::SlotAddr) => {}
+                MemoryRole::None if matches!(
+                    alias_derivation(op),
+                    PtrDerivation::Identity | PtrDerivation::OffsetAdd | PtrDerivation::WithAddr
+                ) => {}
+                MemoryRole::SlotLifetime | MemoryRole::Load => {}
+                MemoryRole::Store => {
                     // Stored VALUE escapes if it holds a slot/param address; pointer operand does not.
                     let at = to_idx(at_u32(view.data, inst));
                     let val = to_idx(at_u32(view.extra, at));
@@ -742,7 +770,7 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                     }
                     mark_param_escaped(&val_base, &mut param_non_escaping, val);
                 }
-                Op::Memset => {
+                MemoryRole::Memset => {
                     let at = to_idx(at_u32(view.data, inst));
                     let byte_val = to_idx(at_u32(view.extra, at.saturating_add(1)));
                     let len_val = to_idx(at_u32(view.extra, at.saturating_add(2)));
@@ -757,7 +785,7 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                     mark_param_escaped(&val_base, &mut param_non_escaping, byte_val);
                     mark_param_escaped(&val_base, &mut param_non_escaping, len_val);
                 }
-                Op::Memcpy | Op::Memmove => {
+                MemoryRole::Memcpy | MemoryRole::Memmove => {
                     let at = to_idx(at_u32(view.data, inst));
                     let len_val = to_idx(at_u32(view.extra, at.saturating_add(2)));
                     let ls = at_u32(&val_slot, len_val);
@@ -766,7 +794,11 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                     }
                     mark_param_escaped(&val_base, &mut param_non_escaping, len_val);
                 }
-                _ => {
+                MemoryRole::None | MemoryRole::MaskedLoad | MemoryRole::MaskedStore
+                | MemoryRole::Gather | MemoryRole::Scatter | MemoryRole::Memcmp
+                | MemoryRole::AtomicLoad | MemoryRole::AtomicStore | MemoryRole::AtomicRmw
+                | MemoryRole::Cmpxchg | MemoryRole::Fence | MemoryRole::GpuBarrier
+                | MemoryRole::FrameAlloc | MemoryRole::CallOrOpaque => {
                     for_each_use(view, inst, |v| {
                         let vi = to_idx(v);
                         let s = at_u32(&val_slot, vi);
@@ -868,8 +900,8 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
         };
         for _ in 0..16 {
             let pi = to_idx(cur);
-            match view.op(pi) {
-                Op::PtrAdd => {
+            match alias_derivation(view.op(pi)) {
+                PtrDerivation::OffsetAdd => {
                     let at = to_idx(at_u32(view.data, pi));
                     let base = at_u32(view.extra, at);
                     let by = at_u32(view.extra, at.saturating_add(1));
@@ -883,11 +915,11 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                     }
                     break;
                 }
-                Op::Freeze | Op::Bitcast => {
+                PtrDerivation::Identity => {
                     cur = at_u32(view.data, pi);
                     continue;
                 }
-                _ => break,
+                PtrDerivation::None | PtrDerivation::Root | PtrDerivation::WithAddr => break,
             }
         }
 
@@ -1019,35 +1051,54 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
         }
     }
 
-    /// Returns `true` if instruction `inst` is a non-volatile child activating write through
-    /// protected parameter `param_idx` (`Reserved -> ActivatedUnique`).
-    fn is_activating_write_to_param(&self, view: &View<'_>, inst: usize, param_idx: u32) -> bool {
-        if Flags(at_u8(view.flags, inst)).contains(Flags::VOLATILE) {
-            return false;
+    fn write_destination(view: &View<'_>, inst: usize) -> Option<u32> {
+        let at = to_idx(*view.data.get(inst)?);
+        let dst = match view.op(inst).memory_role() {
+            MemoryRole::Store => at.checked_add(1)?,
+            MemoryRole::Memset | MemoryRole::Memcpy | MemoryRole::Memmove => at,
+            MemoryRole::None | MemoryRole::Load | MemoryRole::MaskedLoad
+            | MemoryRole::MaskedStore | MemoryRole::Gather | MemoryRole::Scatter
+            | MemoryRole::Memcmp | MemoryRole::AtomicLoad | MemoryRole::AtomicStore
+            | MemoryRole::AtomicRmw | MemoryRole::Cmpxchg | MemoryRole::Fence
+            | MemoryRole::GpuBarrier | MemoryRole::SlotLifetime | MemoryRole::FrameAlloc
+            | MemoryRole::CallOrOpaque => return None,
+        };
+        view.extra.get(dst).copied()
+    }
+
+    /// Exact half-open interval activated by a child write, relative to its parameter.
+    fn activation_range(
+        &self,
+        view: &View<'_>,
+        inst: usize,
+        param_idx: u32,
+    ) -> Option<core::ops::Range<i64>> {
+        let dst = Self::write_destination(view, inst)?;
+        let param = BaseObj::Param { index: param_idx, is_noalias: true };
+        if self.base_of(dst) != param
+            || !at_bool(&self.val_off_known, to_idx(dst))
+            || Flags(at_u8(view.flags, inst)).contains(Flags::VOLATILE)
+        {
+            return None;
         }
-        match view.op(inst) {
-            Op::Store => {
-                let at = to_idx(at_u32(view.data, inst));
-                let val = at_u32(view.extra, at);
-                let ptr = at_u32(view.extra, at.saturating_add(1));
-                view.op(to_idx(val)) != Op::Uninit
-                    && matches!(
-                        self.base_of(ptr),
-                        BaseObj::Param { index, is_noalias: true } if index == param_idx
-                    )
+        let at = to_idx(at_u32(view.data, inst));
+        let third = *view.extra.get(at.checked_add(2)?)?;
+        let base_off = at_i64(&self.val_off, to_idx(dst));
+        let (start, size) = if view.op(inst) == Op::Store {
+            let val = to_idx(*view.extra.get(at)?);
+            if view.op(val) == Op::Uninit {
+                return None;
             }
-            Op::Memset | Op::Memcpy | Op::Memmove => {
-                let at = to_idx(at_u32(view.data, inst));
-                let dst = at_u32(view.extra, at);
-                let len_val = at_u32(view.extra, at.saturating_add(2));
-                Fitting.const_u64(view, to_idx(len_val)).is_some_and(|n| n > 0)
-                    && matches!(
-                        self.base_of(dst),
-                        BaseObj::Param { index, is_noalias: true } if index == param_idx
-                    )
-            }
-            _ => false,
-        }
+            let start = checked_ptr_sum(self.ptr_bits, base_off, i64::from(third.cast_signed()))?;
+            (start, access_bytes(Ty(*view.tys.get(val)?), self.ptr_bits)?)
+        } else {
+            let Ok(len) = i64::try_from(Fitting.const_u64(view, to_idx(third))?) else {
+                return None;
+            };
+            (base_off, len)
+        };
+        let end = checked_ptr_sum(self.ptr_bits, start, size)?;
+        (start < end).then_some(start..end)
     }
 
     /// Returns full Tree Borrows protector/escape metadata for entry parameter `param_idx`.
@@ -1058,7 +1109,7 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
         let mut first_activating_write = NONE;
         if initial_state == Some(BorrowState::Reserved) && view.blocks() > 0 {
             for inst in view.block(Block(0)) {
-                if self.is_activating_write_to_param(view, inst, param_idx) {
+                if self.activation_range(view, inst, param_idx).is_some() {
                     first_activating_write = to_u32(inst);
                     break;
                 }
@@ -1067,9 +1118,8 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
         TreeBorrowInfo { initial_state, protected, non_escaping, first_activating_write }
     }
 
-    /// Computes the Tree Borrows (PLDI '25) state of entry parameter `param_idx` at program point
-    /// `(target_bb, target_inst)`, optionally excluding `exclude_inst` (used when checking whether
-    /// hoisting `exclude_inst` itself would move the first activating write before activation).
+    /// Queries the bytes written by `exclude_inst` before the target point, excluding the
+    /// instruction itself. Without an instruction this reports only the byte at offset zero.
     pub fn param_borrow_state_at(
         &self,
         view: &View<'_>,
@@ -1083,6 +1133,13 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
         if init != BorrowState::Reserved {
             return Some(init);
         }
+        let required = match exclude_inst {
+            Some(inst) => match self.activation_range(view, inst, param_idx) {
+                Some(range) => range,
+                None => return Some(BorrowState::Reserved),
+            },
+            None => 0..1,
+        };
         let blocks = view.blocks();
         for b in 0..blocks {
             let b32 = to_u32(b);
@@ -1095,7 +1152,10 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                 if exclude_inst == Some(i) {
                     continue;
                 }
-                if self.is_activating_write_to_param(view, i, param_idx) {
+                // Require a single dominating write to cover every byte moved.
+                if self.activation_range(view, i, param_idx).is_some_and(|range| {
+                    range.start <= required.start && required.end <= range.end
+                }) {
                     return Some(BorrowState::ActivatedUnique);
                 }
             }
@@ -1161,23 +1221,15 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
         if Flags(at_u8(view.flags, write_inst)).contains(Flags::VOLATILE) {
             return WriteMotionVerdict::RefusedUnprotected("volatile write");
         }
-        let dst_ptr = match view.op(write_inst) {
-            Op::Store => {
-                let at = to_idx(at_u32(view.data, write_inst));
-                at_u32(view.extra, at.saturating_add(1))
-            }
-            Op::Memset | Op::Memcpy | Op::Memmove => {
-                let at = to_idx(at_u32(view.data, write_inst));
-                at_u32(view.extra, at)
-            }
-            _ => return WriteMotionVerdict::RefusedUnprotected("instruction is not a write"),
+        let Some(dst_ptr) = Self::write_destination(view, write_inst) else {
+            return WriteMotionVerdict::RefusedUnprotected("instruction is not a write");
         };
         self.check_write_motion_target(view, cfg, dst_ptr, target_bb, target_inst, Some(write_inst))
     }
 
     /// Tree Borrows (PLDI '25) speculative write-insertion guard:
     /// checks whether inserting a new speculative write to `dst_ptr` at `(target_bb, target_inst)`
-    /// is sound. STRICTLY REFUSES pre-activation writes on `Reserved` `&mut` parameters.
+    /// is sound. No width is supplied, so parameter coverage cannot be established.
     pub fn can_insert_speculative_write(
         &self,
         view: &View<'_>,
@@ -1208,14 +1260,14 @@ impl<A: Allocator + Copy> AliasAnalysis<A> {
                 }
             }
             BaseObj::Param { index, is_noalias: true } => {
-                match self.param_borrow_state_at(
-                    view,
-                    cfg,
-                    index,
-                    target_bb,
-                    target_inst,
-                    exclude_inst,
-                ) {
+                let state = match exclude_inst {
+                    Some(inst) => self.param_borrow_state_at(
+                        view, cfg, index, target_bb, target_inst, Some(inst),
+                    ),
+                    // Insertion has no known width. Never authorize it from a single byte.
+                    None => self.param_initial_borrow_state(index),
+                };
+                match state {
                     Some(BorrowState::Frozen) => WriteMotionVerdict::RefusedFrozen,
                     Some(BorrowState::Reserved) => {
                         WriteMotionVerdict::RefusedPreActivation { param_index: index }
@@ -1277,6 +1329,15 @@ fn resolve_slot_copy_range(view: &View<'_>, ptr: u32, copy_len: u64) -> Option<(
 // Iterative SoA CSR CFG, RPO, Dominators, and Natural Loops (zero recursion)
 // ============================================================================
 
+/// Limit each block's predecessor and instruction scans independently per pass.
+/// Deep nesting cannot consume the budget of an unrelated loop.
+const MAX_LOOP_VISITS: u8 = 8;
+
+enum OpaqueLoop {
+    Irreducible,
+    Limit,
+}
+
 struct CfgInfo<A: Allocator> {
     /// Per instruction: owning block id.
     inst_block: Vec<u32, A>,
@@ -1294,48 +1355,51 @@ impl<A: Allocator + Copy> CfgInfo<A> {
         Self { inst_block, graph, loops }
     }
 
-    /// Collects all blocks in the natural loop of reducible header `header` into `out_body`,
-    /// using scratch flags `in_loop` (cleared on return). Returns `(outside_pred_count, single_preheader)`.
+    /// Only a complete walk yields Some((outside_pred_count, preheader)).
+    /// A non-header yields None. On exhaustion discard the partial body.
     fn collect_natural_loop(
         &self,
         header: u32,
         in_loop: &mut [bool],
         out_body: &mut blaze_own::cap::Vec<u32>,
-        work: &mut blaze_own::cap::Vec<u32>,
-    ) -> (u32, u32) using alloc: blaze_own::Alloc<'_>
-{
+        visits_left: &mut [u8],
+    ) -> Result<Option<(u32, u32)>, OpaqueLoop> using alloc: blaze_own::Alloc<'_>
+    {
         out_body.clear();
-        work.clear();
+        if self.loops.is_irreducible(header) {
+            return Err(OpaqueLoop::Irreducible);
+        }
+        if !self.loops.is_header(header) {
+            return Ok(None);
+        }
         let mut outside_count = 0u32;
         let mut preheader = NONE;
 
         set_at(in_loop, to_idx(header), true);
         out_body.push(header);
 
-        for &p in self.graph.preds(header) {
-            if self.graph.dominates(header, p) {
-                if !at_bool(in_loop, to_idx(p)) {
-                    set_at(in_loop, to_idx(p), true);
-                    out_body.push(p);
-                    work.push(p);
+        // The body doubles as a queue. Charge before expanding a predecessor
+        // row so even failed walks enqueue at most O(blocks + edges) in total.
+        let mut cursor = 0usize;
+        while let Some(&cur) = out_body.get(cursor) {
+            let ci = to_idx(cur);
+            let Some(left) = at_u8(visits_left, ci).checked_sub(1) else {
+                for &bb in out_body.iter() {
+                    set_at(in_loop, to_idx(bb), false);
                 }
-            } else {
-                outside_count = outside_count.saturating_add(1);
-                preheader = p;
-            }
-        }
-
-        let bound = self.graph.blocks.saturating_add(2);
-        for _ in 0..bound {
-            let Some(cur) = work.pop() else {
-                break;
+                out_body.clear();
+                return Err(OpaqueLoop::Limit);
             };
+            set_at(visits_left, ci, left);
+            cursor = cursor.saturating_add(1);
             for &p in self.graph.preds(cur) {
                 let pi = to_idx(p);
-                if !at_bool(in_loop, pi) {
+                if cur == header && !self.graph.dominates(header, p) {
+                    outside_count = outside_count.saturating_add(1);
+                    preheader = p;
+                } else if !at_bool(in_loop, pi) {
                     set_at(in_loop, pi, true);
                     out_body.push(p);
-                    work.push(p);
                 }
             }
         }
@@ -1344,7 +1408,7 @@ impl<A: Allocator + Copy> CfgInfo<A> {
             set_at(in_loop, to_idx(bb), false);
         }
 
-        (outside_count, preheader)
+        Ok(Some((outside_count, preheader)))
     }
 }
 
@@ -1638,13 +1702,9 @@ fn clobber_slot_range(
             && ranges_overlap(w.off, w.len, off, len)
         {
             writes.remove_swap(i);
-            if let WriteValue::MemsetByte(b) = w.value
-                && let Some(w_end) = w.off.checked_add(w.len)
-            {
-                if w.off < off
-                    && let Some(left_len) = off.checked_sub(w.off)
-                    && left_len > 0
-                    && split_count < split_add.len()
+            if let (WriteValue::MemsetByte(b), Some(w_end)) = (w.value, w.off.checked_add(w.len)) {
+                if let Some(left_len) = off.checked_sub(w.off)
+                    .filter(|&n| n > 0 && split_count < split_add.len())
                 {
                     set_at(
                         &mut split_add,
@@ -1662,10 +1722,8 @@ fn clobber_slot_range(
                     );
                     split_count = split_count.saturating_add(1);
                 }
-                if c_end < w_end
-                    && let Some(right_len) = w_end.checked_sub(c_end)
-                    && right_len > 0
-                    && split_count < split_add.len()
+                if let Some(right_len) = w_end.checked_sub(c_end)
+                    .filter(|&n| n > 0 && split_count < split_add.len())
                 {
                     set_at(
                         &mut split_add,
@@ -1814,8 +1872,8 @@ fn scan_loop_modifications<A: Allocator + Copy>(
     for &bb in loop_body {
         for inst in view.block(Block(bb)) {
             let op = view.op(inst);
-            match op {
-                Op::Store => {
+            match memory_action(view, inst, op) {
+                MemoryAction::Store => {
                     let at = to_idx(at_u32(view.data, inst));
                     let val = at_u32(view.extra, at);
                     let ptr = at_u32(view.extra, at.saturating_add(1));
@@ -1838,7 +1896,7 @@ fn scan_loop_modifications<A: Allocator + Copy>(
                         }
                     }
                 }
-                Op::Memset | Op::Memcpy | Op::Memmove => {
+                MemoryAction::Memset | MemoryAction::Copy => {
                     let at = to_idx(at_u32(view.data, inst));
                     let dst = at_u32(view.extra, at);
                     let len_val = at_u32(view.extra, at.saturating_add(2));
@@ -1874,7 +1932,7 @@ fn scan_loop_modifications<A: Allocator + Copy>(
                         }
                     }
                 }
-                Op::SlotLive | Op::SlotDead => {
+                MemoryAction::SlotLifetime => {
                     let s = at_u32(view.data, inst);
                     if alias.is_non_escaping(s) {
                         set_at(mod_slot, to_idx(s), header);
@@ -1884,23 +1942,18 @@ fn scan_loop_modifications<A: Allocator + Copy>(
                         heap_bulk_bases.push(BaseObj::Slot(SlotId(s)));
                     }
                 }
-                Op::Suspend => {
+                MemoryAction::Suspend => {
                     summary.mod_heap = true;
                     summary.hard_opaque_heap = true;
                     summary.suspends = true;
                 }
-                Op::Call
-                | Op::CallIndirect
-                | Op::Invoke
-                | Op::InvokeIndirect
-                | Op::TailCall
-                | Op::TailCallIndirect => {
+                MemoryAction::Call | MemoryAction::TailCall => {
                     summary.mod_heap = true;
                     summary.opaque_call = true;
                 }
-                Op::TargetIntrinsic if view.is_pure_target_intrinsic(inst) => {}
-                other => {
-                    if other.may_clobber_memory() {
+                MemoryAction::PureIntrinsic => {}
+                MemoryAction::Load | MemoryAction::General => {
+                    if op.may_clobber_memory() {
                         summary.mod_heap = true;
                         summary.hard_opaque_heap = true;
                     }
@@ -1994,10 +2047,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
     );
-    let mut loop_work_scratch = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
+    let mut visits_left = filled(blocks, MAX_LOOP_VISITS, &alloc);
     let mut loop_mod_slot = filled(nslots, NONE, &alloc);
     let mut loop_heap_stores = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
@@ -2023,10 +2073,23 @@ fn forward_loads_memssa<A: Allocator + Copy>(
             *v = MemVersion::LIVE_ON_ENTRY;
         }
 
-        if b == 0 || reach_preds.is_empty() {
+        let is_entry = b == 0 || reach_preds.is_empty();
+        let loop_entry = if is_entry {
+            Ok(None)
+        } else {
+            with alloc = wave_alloc {
+                cfg.collect_natural_loop(
+                    b,
+                    &mut loop_in_scratch,
+                    &mut loop_body_scratch,
+                    &mut visits_left,
+                )
+            }
+        };
+        if is_entry {
             // Entry block: starts at `LIVE_ON_ENTRY` with empty active writes.
-        } else if cfg.loops.is_irreducible(b) {
-            // Irreducible loop header: opaque `MemPhi` barrier on mutable partitions;
+        } else if loop_entry.is_err() {
+            // Irreducible or over budget: opaque `MemPhi` barrier on mutable partitions;
             // immutable `DataAddr` loads from `idom[b]` remain valid forever.
             let idom_b = cfg.graph.idom(b);
             if idom_b != NONE && at_bool(&block_done, to_idx(idom_b)) {
@@ -2053,14 +2116,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                 let nv = graph.push_phi(b, &phi_scratch);
                 set_at(&mut cur_slot_ver, ne, nv);
             }
-        } else if cfg.loops.is_header(b) {
-            // Reducible natural loop header: compute loop body & modified partitions.
-            let (outside_count, preheader) = with alloc = wave_alloc { cfg.collect_natural_loop(
-                b,
-                &mut loop_in_scratch,
-                &mut loop_body_scratch,
-                &mut loop_work_scratch,
-            ) };
+        } else if let Ok(Some((outside_count, preheader))) = loop_entry {
             let loop_mod = with alloc = wave_alloc { scan_loop_modifications(
                 &view,
                 alias,
@@ -2309,8 +2365,8 @@ fn forward_loads_memssa<A: Allocator + Copy>(
         // Process instructions in block `b` in program order.
         for inst in view.block(Block(b)) {
             let op = view.op(inst);
-            match op {
-                Op::Store => {
+            match memory_action(&view, inst, op) {
+                MemoryAction::Store => {
                     let at = to_idx(at_u32(view.data, inst));
                     let val = at_u32(view.extra, at);
                     let ptr = at_u32(view.extra, at.saturating_add(1));
@@ -2401,7 +2457,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                         }
                     }
                 }
-                Op::Memset => {
+                MemoryAction::Memset => {
                     let at = to_idx(at_u32(view.data, inst));
                     let dst = at_u32(view.extra, at);
                     let byte_val = at_u32(view.extra, at.saturating_add(1));
@@ -2486,7 +2542,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                         }
                     }
                 }
-                Op::Memcpy | Op::Memmove => {
+                MemoryAction::Copy => {
                     let at = to_idx(at_u32(view.data, inst));
                     let dst = at_u32(view.extra, at);
                     let len_val = at_u32(view.extra, at.saturating_add(2));
@@ -2534,7 +2590,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                         }
                     }
                 }
-                Op::Load => {
+                MemoryAction::Load => {
                     if Flags(at_u8(view.flags, inst)).contains(Flags::VOLATILE) {
                         continue;
                     }
@@ -2606,8 +2662,10 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                             WriteValue::MemsetByte(byte) => {
                                 if loc.off >= w.off
                                     && w.off.checked_add(w.len).is_some_and(|w_end| load_end <= w_end)
-                                    && let Some(val_u128) = repeated_byte_int(load_ty, byte)
                                 {
+                                    let Some(val_u128) = repeated_byte_int(load_ty, byte) else {
+                                        continue;
+                                    };
                                     set_at(
                                         &mut rewrites,
                                         inst,
@@ -2782,7 +2840,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                         }
                     }
                 }
-                Op::SlotLive | Op::SlotDead => {
+                MemoryAction::SlotLifetime => {
                     let s = at_u32(view.data, inst);
                     if alias.is_non_escaping(s) {
                         let ne = at_u32(&slot_to_ne, to_idx(s));
@@ -2797,7 +2855,7 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                         clobber_heap_by_base(&mut cur_writes, alias, BaseObj::Slot(SlotId(s)));
                     }
                 }
-                Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect => {
+                MemoryAction::Call => {
                     // Tree Borrows (PLDI '25): opaque calls advance Escaped/Heap `MemVersion`
                     // and clobber unprotected/escaping heap entries, while preserving proven
                     // non-escaping local stack slots, immutable `DataAddr` loads, AND protected
@@ -2805,8 +2863,8 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                     cur_heap_ver = graph.push_def(to_u32(inst), cur_heap_ver);
                     clobber_heap_across_opaque_call(&mut cur_writes, alias);
                 }
-                Op::TargetIntrinsic if view.is_pure_target_intrinsic(inst) => {}
-                Op::Suspend => {
+                MemoryAction::PureIntrinsic => {}
+                MemoryAction::Suspend => {
                     // Coroutine suspension parks the frame; clobber mutable partitions while
                     // preserving global immutable `DataAddr` loads.
                     cur_heap_ver = graph.push_def(to_u32(inst), cur_heap_ver);
@@ -2825,8 +2883,8 @@ fn forward_loads_memssa<A: Allocator + Copy>(
                         }
                     }
                 }
-                other => {
-                    if other.may_clobber_memory() {
+                MemoryAction::TailCall | MemoryAction::General => {
+                    if op.may_clobber_memory() {
                         cur_heap_ver = graph.push_def(to_u32(inst), cur_heap_ver);
                         clear_partition(&mut cur_writes, Partition::Heap);
                     }
@@ -3036,12 +3094,10 @@ fn slot_interval_fully_covered(killed: &[KilledInterval], slot: u32, lo: i64, le
         }
         let mut best_end = cursor;
         for &k in killed {
-            if k.partition == Partition::NonEscapingSlot(slot)
-                && k.off <= cursor
-                && let Some(k_end) = k.off.checked_add(k.len)
-                && k_end > best_end
-            {
-                best_end = k_end;
+            if k.partition == Partition::NonEscapingSlot(slot) && k.off <= cursor {
+                if let Some(k_end) = k.off.checked_add(k.len) {
+                    best_end = best_end.max(k_end);
+                }
             }
         }
         if best_end <= cursor {
@@ -3096,10 +3152,8 @@ fn expose_slot_read(
         {
             killed.remove_swap(i);
             if let Some(k_hi) = k.off.checked_add(k.len) {
-                if k.off < r_lo
-                    && let Some(l_len) = r_lo.checked_sub(k.off)
-                    && l_len > 0
-                    && extra_n < extras.len()
+                if let Some(l_len) = r_lo.checked_sub(k.off)
+                    .filter(|&n| n > 0 && extra_n < extras.len())
                 {
                     set_at(
                         &mut extras,
@@ -3108,10 +3162,8 @@ fn expose_slot_read(
                     );
                     extra_n = extra_n.saturating_add(1);
                 }
-                if r_hi < k_hi
-                    && let Some(rt_len) = k_hi.checked_sub(r_hi)
-                    && rt_len > 0
-                    && extra_n < extras.len()
+                if let Some(rt_len) = k_hi.checked_sub(r_hi)
+                    .filter(|&n| n > 0 && extra_n < extras.len())
                 {
                     set_at(
                         &mut extras,
@@ -3147,24 +3199,17 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
     // Scan all reads of local stack slots (`Load`, `Memcpy`/`Memmove` `src`).
     let mut slot_read = filled(nslots, false, &alloc);
     for inst in 0..len {
-        match view.op(inst) {
-            Op::Load => {
-                let at = to_idx(at_u32(view.data, inst));
-                let ptr = at_u32(view.extra, at);
-                let s = alias.slot_of_val(ptr);
-                if s != NONE {
-                    set_at(&mut slot_read, to_idx(s), true);
-                }
-            }
-            Op::Memcpy | Op::Memmove => {
-                let at = to_idx(at_u32(view.data, inst));
-                let src = at_u32(view.extra, at.saturating_add(1));
-                let s = alias.slot_of_val(src);
-                if s != NONE {
-                    set_at(&mut slot_read, to_idx(s), true);
-                }
-            }
-            _ => {}
+        let role = view.op(inst).memory_role();
+        let index = if role == MemoryRole::Load {
+            to_idx(at_u32(view.data, inst))
+        } else if matches!(role, MemoryRole::Memcpy | MemoryRole::Memmove) {
+            to_idx(at_u32(view.data, inst)).saturating_add(1)
+        } else {
+            continue;
+        };
+        let s = alias.slot_of_val(at_u32(view.extra, index));
+        if s != NONE {
+            set_at(&mut slot_read, to_idx(s), true);
         }
     }
 
@@ -3195,8 +3240,8 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
 
         for inst in (range.start..range.end).rev() {
             let op = view.op(inst);
-            match op {
-                Op::Store => {
+            match memory_action(&view, inst, op) {
+                MemoryAction::Store => {
                     let at = to_idx(at_u32(view.data, inst));
                     let val_ty = Ty(at_u16(view.tys, to_idx(at_u32(view.extra, at))));
                     let ptr = at_u32(view.extra, at.saturating_add(1));
@@ -3276,7 +3321,7 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                         clear_killed_partition(&mut killed_ivs, Partition::Heap);
                     }
                 }
-                Op::Memset => {
+                MemoryAction::Memset => {
                     let at = to_idx(at_u32(view.data, inst));
                     let dst = at_u32(view.extra, at);
                     let len_val = at_u32(view.extra, at.saturating_add(2));
@@ -3330,7 +3375,7 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                         clear_killed_partition(&mut killed_ivs, Partition::Heap);
                     }
                 }
-                Op::Load => {
+                MemoryAction::Load => {
                     let at = to_idx(at_u32(view.data, inst));
                     let ptr = at_u32(view.extra, at);
                     let off = i64::from(at_u32(view.extra, at.saturating_add(1)).cast_signed());
@@ -3358,7 +3403,7 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                         let mut i = 0;
                         while i < killed_ivs.len() {
                             if let Some(&k) = killed_ivs.get(i)
-                                && k.partition == Partition::Heap
+                                .filter(|k| k.partition == Partition::Heap)
                             {
                                 let k_loc = MemLoc {
                                     base: k.base,
@@ -3379,7 +3424,7 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                         clear_killed_partition(&mut killed_ivs, Partition::Heap);
                     }
                 }
-                Op::Memcpy | Op::Memmove => {
+                MemoryAction::Copy => {
                     let at = to_idx(at_u32(view.data, inst));
                     let dst = at_u32(view.extra, at);
                     let src = at_u32(view.extra, at.saturating_add(1));
@@ -3445,7 +3490,7 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                             let mut i = 0;
                             while i < killed_ivs.len() {
                                 if let Some(&k) = killed_ivs.get(i)
-                                    && k.partition == Partition::Heap
+                                    .filter(|k| k.partition == Partition::Heap)
                                 {
                                     let k_loc = MemLoc {
                                         base: k.base,
@@ -3465,10 +3510,10 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                         } else {
                             let mut i = 0;
                             while i < killed_ivs.len() {
-                                if let Some(&k) = killed_ivs.get(i)
-                                    && k.partition == Partition::Heap
-                                    && alias.may_alias_bases(src_base_obj, k.base_obj)
-                                {
+                                if killed_ivs.get(i).is_some_and(|k| {
+                                    k.partition == Partition::Heap
+                                        && alias.may_alias_bases(src_base_obj, k.base_obj)
+                                }) {
                                     killed_ivs.remove_swap(i);
                                     continue;
                                 }
@@ -3477,7 +3522,7 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                         }
                     }
                 }
-                Op::SlotLive | Op::SlotDead => {
+                MemoryAction::SlotLifetime => {
                     let s = at_u32(view.data, inst);
                     if alias.is_non_escaping(s) {
                         set_at(&mut slot_live_after, to_idx(s), (b32, false));
@@ -3486,13 +3531,13 @@ fn eliminate_dead_stores_memssa<A: Allocator + Copy>(
                         clear_killed_partition(&mut killed_ivs, Partition::Heap);
                     }
                 }
-                Op::Suspend => {
+                MemoryAction::Suspend => {
                     // Suspend terminates the block, so the default is already live.
                     killed_ivs.clear();
                 }
-                Op::TargetIntrinsic if view.is_pure_target_intrinsic(inst) => {}
-                other => {
-                    if other.may_read_memory() || other.may_clobber_memory()
+                MemoryAction::PureIntrinsic => {}
+                MemoryAction::Call | MemoryAction::TailCall | MemoryAction::General => {
+                    if op.may_read_memory() || op.may_clobber_memory()
                         || op_may_trap_or_diverge(&view, inst)
                     {
                         clear_killed_partition(&mut killed_ivs, Partition::Heap);
@@ -3699,9 +3744,9 @@ fn collect_invariant_addr_deps<A: Allocator + Copy>(
         w_len = w_len.saturating_sub(1);
         let cur = at_u32(&work, w_len);
         let ci = to_idx(cur);
-        match view.op(ci) {
-            Op::DataAddr | Op::SlotAddr | Op::Iconst | Op::IconstWide => {}
-            Op::PtrAdd => {
+        match view.op(ci).constant_kind() {
+            ConstKind::DataAddr | ConstKind::SlotAddr | ConstKind::Int | ConstKind::WideInt => {}
+            ConstKind::None if view.op(ci) == Op::PtrAdd => {
                 if Flags(at_u8(view.flags, ci)).contains(Flags::INBOUNDS)
                     && at_u32(&cfg.inst_block, ci) != header
                 {
@@ -3716,7 +3761,9 @@ fn collect_invariant_addr_deps<A: Allocator + Copy>(
                     return None;
                 }
             }
-            _ => return None,
+            ConstKind::None | ConstKind::Float | ConstKind::WideFloat
+            | ConstKind::Vector | ConstKind::Null | ConstKind::Uninit
+            | ConstKind::FuncAddr | ConstKind::TlsAddr => return None,
         }
     }
 
@@ -3747,10 +3794,7 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
     );
-    let mut work = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-        move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
-    );
+    let mut visits_left = filled(blocks, MAX_LOOP_VISITS, &alloc);
     let mut store_locs = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<MemLoc>| with alloc = wave_alloc { v.free() },
@@ -3770,11 +3814,12 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
 
     for h in 1..blocks {
         let header = to_u32(h);
-        if !cfg.loops.is_header(header) || cfg.loops.is_irreducible(header) {
+        let loop_entry = with alloc = wave_alloc {
+            cfg.collect_natural_loop(header, &mut in_loop, &mut body, &mut visits_left)
+        };
+        let Ok(Some((outside_count, preheader))) = loop_entry else {
             continue;
-        }
-        let (outside_count, preheader) =
-            with alloc = wave_alloc { cfg.collect_natural_loop(header, &mut in_loop, &mut body, &mut work) };
+        };
         if outside_count != 1 || preheader == NONE {
             continue;
         }
@@ -3796,12 +3841,12 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
         for &bb in body.iter() {
             for inst in view.block(Block(bb)) {
                 let op = view.op(inst);
-                match op {
-                    Op::Load => {
+                match memory_action(&view, inst, op) {
+                    MemoryAction::Load => {
                         reads_commute &= alias.read_reorder_verdict(&view, inst)
                             == ReadReorderVerdict::Allowed;
                     }
-                    Op::Store => {
+                    MemoryAction::Store => {
                         let at = to_idx(at_u32(view.data, inst));
                         let val_ty = Ty(at_u16(view.tys, to_idx(at_u32(view.extra, at))));
                         let ptr = at_u32(view.extra, at.saturating_add(1));
@@ -3828,7 +3873,7 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                             }
                         }
                     }
-                    Op::Memcpy | Op::Memmove | Op::Memset => {
+                    MemoryAction::Copy | MemoryAction::Memset => {
                         let at = to_idx(at_u32(view.data, inst));
                         let dst = at_u32(view.extra, at);
                         let len_val = at_u32(view.extra, at.saturating_add(2));
@@ -3862,28 +3907,23 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
                             with alloc = wave_alloc { bulk_dst_bases.push(dst_base_obj) };
                         }
                     }
-                    Op::SlotLive | Op::SlotDead => {
+                    MemoryAction::SlotLifetime => {
                         let s = at_u32(view.data, inst);
                         set_at(&mut clobbered_slots, to_idx(s), header);
                         if !alias.is_non_escaping(s) {
                             with alloc = wave_alloc { bulk_dst_bases.push(BaseObj::Slot(SlotId(s))) };
                         }
                     }
-                    Op::Suspend => {
+                    MemoryAction::Suspend => {
                         has_suspend = true;
                         has_hard_opaque_clobber = true;
                     }
-                    Op::Call
-                    | Op::CallIndirect
-                    | Op::Invoke
-                    | Op::InvokeIndirect
-                    | Op::TailCall
-                    | Op::TailCallIndirect => {
+                    MemoryAction::Call | MemoryAction::TailCall => {
                         has_call_clobber = true;
                     }
-                    Op::TargetIntrinsic if view.is_pure_target_intrinsic(inst) => {}
-                    other => {
-                        has_hard_opaque_clobber |= other.may_clobber_memory();
+                    MemoryAction::PureIntrinsic => {}
+                    MemoryAction::General => {
+                        has_hard_opaque_clobber |= op.may_clobber_memory();
                     }
                 }
             }
@@ -3906,7 +3946,7 @@ fn hoist_invariant_loads_ssa<A: Allocator + Copy>(
             });
             index_slot_derefs(&view, alias, preheader, facts, &mut witnesses);
         }
-        body.sort_unstable_by_key(|&bb| (cfg.graph.rpo_num(bb), bb));
+        // Only emitted instructions need dominance order. Sort them once below.
         for &bb in body.iter() {
             for inst in view.block(Block(bb)) {
                 if at_u32(&hoist_to, inst) != NONE || view.op(inst) != Op::Load {
@@ -4177,15 +4217,15 @@ fn resolve_ptr_origin(view: &View<'_>, block_of: &[u32], mut ptr: u32) -> PtrOri
         break;
     }
     let pi = to_idx(ptr);
-    match view.op(pi) {
-        Op::SlotAddr if off.is_some() || all_inbounds => {
-            PtrOrigin::Slot { slot: at_u32(view.data, pi), off }
-        }
-        Op::Param if at_u32(block_of, pi) == 0 && (!hopped || all_inbounds) => {
-            PtrOrigin::EntryParam
-        }
-        Op::DataAddr if !hopped || all_inbounds => PtrOrigin::Data,
-        _ => PtrOrigin::Unknown,
+    let op = view.op(pi);
+    if op == Op::SlotAddr && (off.is_some() || all_inbounds) {
+        PtrOrigin::Slot { slot: at_u32(view.data, pi), off }
+    } else if op == Op::Param && at_u32(block_of, pi) == 0 && (!hopped || all_inbounds) {
+        PtrOrigin::EntryParam
+    } else if op == Op::DataAddr && (!hopped || all_inbounds) {
+        PtrOrigin::Data
+    } else {
+        PtrOrigin::Unknown
     }
 }
 
@@ -4204,14 +4244,10 @@ fn ptrs_provably_disjoint(
                 let a_ok = oa_off.is_none_or(|o| slot_range_in_bounds(view, sa, o, len));
                 let b_ok = ob_off.is_none_or(|o| slot_range_in_bounds(view, sb, o, len));
                 a_ok && b_ok
-            } else if let (Some(off_a), Some(off_b)) = (oa_off, ob_off)
-                && slot_range_in_bounds(view, sa, off_a, len)
-                && slot_range_in_bounds(view, sb, off_b, len)
-                && let Ok(len_i64) = i64::try_from(len)
-                && let (Some(end_a), Some(end_b)) =
-                    (off_a.checked_add(len_i64), off_b.checked_add(len_i64))
-            {
-                end_a <= off_b || end_b <= off_a
+            } else if let (Some(off_a), Some(off_b)) = (oa_off, ob_off) {
+                slot_range_in_bounds(view, sa, off_a, len)
+                    && slot_range_in_bounds(view, sb, off_b, len)
+                    && off_a.abs_diff(off_b) >= len
             } else {
                 false
             }
@@ -4220,57 +4256,108 @@ fn ptrs_provably_disjoint(
         | (PtrOrigin::EntryParam | PtrOrigin::Data, PtrOrigin::Slot { slot, off }) => {
             off.is_none_or(|o| slot_range_in_bounds(view, slot, o, len))
         }
-        _ => false,
+        (PtrOrigin::EntryParam | PtrOrigin::Data, PtrOrigin::EntryParam | PtrOrigin::Data)
+        | (PtrOrigin::Unknown, PtrOrigin::Slot { .. } | PtrOrigin::EntryParam | PtrOrigin::Data)
+        | (PtrOrigin::Slot { .. } | PtrOrigin::EntryParam | PtrOrigin::Data | PtrOrigin::Unknown,
+           PtrOrigin::Unknown) => false,
     }
 }
 
 fn resolve_slot_root_any(view: &View<'_>, mut ptr: u32) -> Option<u32> {
     for _ in 0..8 {
         let pi = to_idx(ptr);
-        match view.op(pi) {
-            Op::SlotAddr => return Some(at_u32(view.data, pi)),
-            Op::PtrAdd => {
-                let at = to_idx(at_u32(view.data, pi));
-                ptr = at_u32(view.extra, at);
-            }
-            _ => return None,
+        let op = view.op(pi);
+        if op == Op::SlotAddr {
+            return Some(at_u32(view.data, pi));
         }
+        if op != Op::PtrAdd {
+            return None;
+        }
+        ptr = at_u32(view.extra, to_idx(at_u32(view.data, pi)));
     }
     None
 }
 
-fn blocks_temp_copy_elision(
+/// Check all open writer-to-reader intervals in one sweep. Readers arrive in
+/// instruction order, before grouping by slot. A position of zero can never
+/// be strictly between a writer and its reader.
+fn reject_blocked_temp_copies<A: Allocator + Copy>(
     view: &View<'_>,
-    inst: usize,
-    temp_slot: u32,
-    src_origin: PtrOrigin,
-) -> bool {
-    let op = view.op(inst);
-    let may_touch_source = |slot: u32| match src_origin {
-        PtrOrigin::Slot { slot: src, .. } => slot == src,
-        PtrOrigin::EntryParam | PtrOrigin::Data => view.slots.get(to_idx(slot))
-            .is_none_or(|rec| rec.kind == crate::func::SlotKind::WorkgroupShared as u8),
-        // A depth-limited walk may have stopped inside the very slot being written.
-        PtrOrigin::Unknown => true,
-    };
-    match op {
-        Op::Store | Op::Memcpy | Op::Memmove | Op::Memset => {
+    block_of: &[u32],
+    writers: &[TempWriterKind],
+    readers: &[TempReader],
+    ineligible: &mut [bool],
+    alloc: A,
+) {
+    let Some(last) = readers.last() else { return };
+    let mut lifetime = filled(writers.len(), 0u32, &alloc);
+    let mut touched = filled(writers.len(), 0u32, &alloc);
+    let mut any_slot = 0u32;
+    let mut shared = 0u32;
+    let mut barrier = 0u32;
+    let mut next = 0usize;
+    for inst in 0..=to_idx(last.inst) {
+        let pos = to_u32(inst);
+        // Each copy instruction can read only one temp. Query before
+        // recording the destination write of this same instruction.
+        if let Some(r) = readers.get(next).filter(|r| r.inst == pos) {
+            next += 1;
+            let s = to_idx(r.slot);
+            let blocked = match writers.get(s).copied().unwrap_or(TempWriterKind::None) {
+                TempWriterKind::None => false,
+                TempWriterKind::Memset { inst: w, .. } => at_u32(&lifetime, s) > w,
+                TempWriterKind::Copy { inst: w, src, .. } => {
+                    let source_touch = match resolve_ptr_origin(view, block_of, src) {
+                        PtrOrigin::Slot { slot, .. } => at_u32(&touched, to_idx(slot)),
+                        PtrOrigin::EntryParam | PtrOrigin::Data => shared,
+                        // A depth-limited walk may have stopped inside any slot.
+                        PtrOrigin::Unknown => any_slot,
+                    };
+                    barrier > w || at_u32(&touched, s) > w || source_touch > w
+                }
+            };
+            if blocked {
+                set_at(ineligible, s, true);
+            }
+        }
+
+        let op = view.op(inst);
+        let slot = if matches!(op, Op::Store | Op::Memcpy | Op::Memmove | Op::Memset) {
             if Flags(at_u8(view.flags, inst)).contains(Flags::VOLATILE) {
-                return true;
+                barrier = pos;
+                continue;
             }
             let at = to_idx(at_u32(view.data, inst));
-            let pos = if op == Op::Store { at.saturating_add(1) } else { at };
-            let dst = at_u32(view.extra, pos);
-            resolve_slot_root_any(view, dst)
-                .is_none_or(|slot| slot == temp_slot || may_touch_source(slot))
-        }
-        Op::TargetIntrinsic => !view.is_pure_target_intrinsic(inst),
-        Op::Load => Flags(at_u8(view.flags, inst)).contains(Flags::VOLATILE),
-        Op::SlotLive | Op::SlotDead => {
+            let dst = if op == Op::Store { at.saturating_add(1) } else { at };
+            let Some(slot) = resolve_slot_root_any(view, at_u32(view.extra, dst)) else {
+                barrier = pos;
+                continue;
+            };
+            slot
+        } else if matches!(op, Op::SlotLive | Op::SlotDead) {
             let slot = at_u32(view.data, inst);
-            slot == temp_slot || may_touch_source(slot)
+            set_at(&mut lifetime, to_idx(slot), pos);
+            slot
+        } else {
+            let blocks = if op == Op::TargetIntrinsic {
+                !view.is_pure_target_intrinsic(inst)
+            } else if op == Op::Load {
+                Flags(at_u8(view.flags, inst)).contains(Flags::VOLATILE)
+            } else {
+                op.may_clobber_memory() || op_may_trap_or_diverge(view, inst)
+            };
+            if blocks {
+                barrier = pos;
+            }
+            continue;
+        };
+        set_at(&mut touched, to_idx(slot), pos);
+        any_slot = pos;
+        if view.slots.get(to_idx(slot))
+            .is_none_or(|rec| rec.kind == crate::func::SlotKind::WorkgroupShared as u8)
+        {
+            shared = pos;
         }
-        other => other.may_clobber_memory() || op_may_trap_or_diverge(view, inst),
     }
 }
 
@@ -4324,8 +4411,8 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
 
     for inst in 0..len {
         let op = view.op(inst);
-        match op {
-            Op::Memset => {
+        match memory_action(&view, inst, op) {
+            MemoryAction::Memset => {
                 let at = to_idx(at_u32(view.data, inst));
                 let dst = at_u32(view.extra, at);
                 let byte_val = at_u32(view.extra, at.saturating_add(1));
@@ -4350,7 +4437,7 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
                         None
                     };
                     if let Some(n) = const_len
-                        && writers.get(s_idx).copied() == Some(TempWriterKind::None)
+                        .filter(|_| writers.get(s_idx).copied() == Some(TempWriterKind::None))
                     {
                         set_at(
                             &mut writers,
@@ -4362,7 +4449,7 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
                     }
                 }
             }
-            Op::Memcpy | Op::Memmove => {
+            MemoryAction::Copy => {
                 let at = to_idx(at_u32(view.data, inst));
                 let dst = at_u32(view.extra, at);
                 let src = at_u32(view.extra, at.saturating_add(1));
@@ -4392,10 +4479,10 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
 
                 if dst_slot != NONE {
                     let s_idx = to_idx(dst_slot);
-                    if let Some(n) = const_len
-                        && slot_range_in_bounds(&view, dst_slot, 0, n)
-                        && writers.get(s_idx).copied() == Some(TempWriterKind::None)
-                    {
+                    if let Some(n) = const_len.filter(|&n| {
+                        slot_range_in_bounds(&view, dst_slot, 0, n)
+                            && writers.get(s_idx).copied() == Some(TempWriterKind::None)
+                    }) {
                         set_at(
                             &mut writers,
                             s_idx,
@@ -4408,9 +4495,7 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
 
                 if src_slot != NONE {
                     let s_idx = to_idx(src_slot);
-                    if let Some(n) = const_len
-                        && slot_range_in_bounds(&view, src_slot, 0, n)
-                    {
+                    if let Some(n) = const_len.filter(|&n| slot_range_in_bounds(&view, src_slot, 0, n)) {
                         readers.push(TempReader {
                             slot: src_slot,
                             inst: to_u32(inst),
@@ -4424,8 +4509,11 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
                     }
                 }
             }
-            Op::SlotAddr | Op::SlotLive | Op::SlotDead => {}
-            _ => {
+            MemoryAction::SlotLifetime => {}
+            MemoryAction::General if op == Op::SlotAddr => {}
+            MemoryAction::Load | MemoryAction::Store | MemoryAction::Suspend
+            | MemoryAction::Call | MemoryAction::TailCall | MemoryAction::PureIntrinsic
+            | MemoryAction::General => {
                 for_each_use(&view, inst, |v| {
                     let s = at_u32(&slot_addr_of, to_idx(v));
                     if s != NONE {
@@ -4436,7 +4524,24 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
         }
     }
 
-    readers.sort_unstable_by_key(|r| (r.slot, r.inst));
+    reject_blocked_temp_copies(&view, &block_of, &writers, &readers, &mut ineligible, alloc);
+    // Preserve instruction order within each slot without sorting the readers
+    // or searching the full reader list for every slot.
+    let mut offsets = filled(nslots.saturating_add(1), 0u32, &alloc);
+    let mut grouped = Vec::new_in(alloc);
+    if let Some(&first) = readers.first() {
+        crate::cfg::build_csr(
+            &mut offsets,
+            &mut grouped,
+            |rows, n| rows.resize(n, first),
+            |emit| {
+                for &reader in readers.iter() {
+                    emit(to_idx(reader.slot), reader);
+                }
+            },
+        );
+    }
+    drop(readers);
 
     let mut rewrites = filled(len, TempCopyRewrite::Keep, &alloc);
     let mut inst_touched = filled(len, false, &alloc);
@@ -4452,11 +4557,9 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
             continue;
         }
 
-        let s32 = to_u32(s);
-        let r_start = readers.partition_point(|r| r.slot < s32);
-        let r_rest = readers.get(r_start..).unwrap_or(&[]);
-        let r_len = r_rest.partition_point(|r| r.slot == s32);
-        let slot_readers = r_rest.get(..r_len).unwrap_or(&[]);
+        let start = to_idx(at_u32(&offsets, s));
+        let end = to_idx(at_u32(&offsets, s + 1));
+        let slot_readers = grouped.get(start..end).unwrap_or(&[]);
         if slot_readers.is_empty() {
             // Dead write-only temp slot (never read, never escapes): delete the write whenever
             // it is provably trap-free (`Memset` to in-bounds local slot, or `Copy` from static
@@ -4517,18 +4620,6 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
                 if !ok {
                     continue;
                 }
-                let max_r_inst = slot_readers.last().map_or(0, |r| to_idx(r.inst));
-                for k in w_inst.saturating_add(1)..max_r_inst {
-                    if matches!(view.op(k), Op::SlotLive | Op::SlotDead)
-                        && at_u32(view.data, k) == s32
-                    {
-                        ok = false;
-                        break;
-                    }
-                }
-                if !ok {
-                    continue;
-                }
 
                 set_at(&mut inst_touched, w_inst, true);
                 set_at(&mut rewrites, w_inst, TempCopyRewrite::Delete);
@@ -4569,18 +4660,6 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
                     || at_bool(&inst_touched, w_inst)
                     || at_bool(&inst_touched, r_inst)
                 {
-                    continue;
-                }
-
-                let src_origin = resolve_ptr_origin(&view, &block_of, w_src);
-                let mut blocked = false;
-                for k in w_inst.saturating_add(1)..r_inst {
-                    if blocks_temp_copy_elision(&view, k, s32, src_origin) {
-                        blocked = true;
-                        break;
-                    }
-                }
-                if blocked {
                     continue;
                 }
 
@@ -4663,6 +4742,7 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
     let memset_op = Op::Memset.to_byte();
     let memcpy_op = Op::Memcpy.to_byte();
     let memmove_op = Op::Memmove.to_byte();
+    let mut attrs = AlignAttrs::new(&func, alloc);
 
     for b in 0..blocks {
         let b32 = to_u32(b);
@@ -4690,7 +4770,7 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
                     let new_dst = at_u32(&val_map, to_idx(dst));
                     let new_byte = at_u32(&val_map, to_idx(byte_val));
                     let new_len = at_u32(&val_map, to_idx(len_val));
-                    let attr = intern_align_attr(&mut func, dst_align);
+                    let attr = attrs.intern(&mut func, dst_align, 0);
                     let extra_at = to_u32(func.extra.len());
                     func.extra.push(new_dst);
                     func.extra.push(new_byte);
@@ -4706,7 +4786,7 @@ fn eliminate_temp_bulk_copies_round<A: Allocator + Copy>(
                     let new_dst = at_u32(&val_map, to_idx(dst));
                     let new_src = at_u32(&val_map, to_idx(src));
                     let new_len = at_u32(&val_map, to_idx(len_val));
-                    let attr = intern_bulk_attr(&mut func, dst_align, src_align);
+                    let attr = attrs.intern(&mut func, dst_align, src_align);
                     let extra_at = to_u32(func.extra.len());
                     func.extra.push(new_dst);
                     func.extra.push(new_src);
@@ -4916,20 +4996,14 @@ struct SlotAccess {
 
 struct SlotFields<A: Allocator> {
     accesses: Vec<SlotAccess, A>,
+    /// Maximum exclusive end through each access, reset at slot boundaries.
+    prefix_ends: Vec<i64, A>,
 }
 
-impl<A: Allocator> SlotFields<A> {
+impl<A: Allocator + Copy> SlotFields<A> {
     #[inline]
     fn empty(alloc: A) -> Self {
-        Self { accesses: Vec::new_in(alloc) }
-    }
-
-    #[inline]
-    fn slice_for(&self, slot: u32) -> &[SlotAccess] {
-        let start = self.accesses.partition_point(|a| a.slot < slot);
-        let rest = self.accesses.get(start..).unwrap_or(&[]);
-        let len = rest.partition_point(|a| a.slot == slot);
-        rest.get(..len).unwrap_or(&[])
+        Self { accesses: Vec::new_in(alloc), prefix_ends: Vec::new_in(alloc) }
     }
 }
 
@@ -4960,20 +5034,7 @@ fn field_copy_ty_bytes(ty: Ty, ptr_bits: u32) -> Option<i64> {
     {
         return Some(16);
     }
-    if !ty.is_scalar() {
-        return None;
-    }
-    match ty {
-        Ty::I8 => Some(1),
-        Ty::I16 => Some(2),
-        Ty::I32 | Ty::F32 => Some(4),
-        Ty::I64 | Ty::F64 => Some(8),
-        Ty::PTR => {
-            let b = ptr_bits / 8;
-            if matches!(b, 4 | 8) { Some(i64::from(b)) } else { None }
-        }
-        _ => None,
-    }
+    ty.small_copy_bytes(ptr_bits)
 }
 
 fn collect_slot_fields<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> SlotFields<A> {
@@ -5026,10 +5087,9 @@ fn collect_slot_fields<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> SlotFi
         let mut write = 0usize;
         while let Some(&first) = accesses.get(read) {
             let mut end = read + 1;
-            while let Some(next) = accesses.get(end)
-                && next.slot == first.slot
-                && next.off == first.off
-            {
+            while accesses.get(end).is_some_and(|next| {
+                next.slot == first.slot && next.off == first.off
+            }) {
                 end += 1;
             }
             let collapse = end - read >= 2
@@ -5046,20 +5106,25 @@ fn collect_slot_fields<A: Allocator + Copy>(view: &View<'_>, alloc: A) -> SlotFi
                     write += 1;
                 }
             } else {
-                for i in read..end {
-                    if let Some(&src) = accesses.get(i)
-                        && let Some(dst) = accesses.get_mut(write)
-                    {
-                        *dst = src;
-                        write += 1;
-                    }
-                }
+                accesses.copy_within(read..end, write);
+                write += end - read;
             }
             read = end;
         }
         accesses.truncate(write);
     }
-    SlotFields { accesses }
+    let mut prefix_ends = Vec::with_capacity_in(accesses.len(), alloc);
+    let mut slot = NONE;
+    let mut max_end = i64::MIN;
+    for acc in accesses.iter() {
+        if acc.slot != slot {
+            slot = acc.slot;
+            max_end = i64::MIN;
+        }
+        max_end = max_end.max(acc.off.saturating_add(acc.size));
+        prefix_ends.push(max_end);
+    }
+    SlotFields { accesses, prefix_ends }
 }
 
 fn match_slot_fields<A: Allocator>(
@@ -5071,8 +5136,13 @@ fn match_slot_fields<A: Allocator>(
     let copy_len_i64 = i64::try_from(copy_len).ok()?;
     let range_start = slot_off;
     let range_end = range_start.checked_add(copy_len_i64)?;
-    let accesses = slot_fields.slice_for(slot);
-    if accesses.is_empty() {
+    // A field starting before the copy may still overlap it, even if
+    // several shorter, later fields do not. Check the whole prefix in O(1).
+    let accesses = &slot_fields.accesses;
+    let start = accesses.partition_point(|a| (a.slot, a.off) < (slot, range_start));
+    if start > 0 && accesses.get(start - 1)?.slot == slot
+        && *slot_fields.prefix_ends.get(start - 1)? > range_start
+    {
         return None;
     }
 
@@ -5080,15 +5150,12 @@ fn match_slot_fields<A: Allocator>(
     let mut count: usize = 0;
     let mut cursor = range_start;
 
-    for &acc in accesses {
-        let acc_end = acc.off.checked_add(acc.size)?;
-        if acc_end <= range_start {
-            continue;
-        }
-        if acc.off >= range_end {
+    for &acc in accesses.get(start..)? {
+        if acc.slot != slot || acc.off >= range_end {
             break;
         }
-        if acc.ty == Ty::NONE || acc.off < range_start || acc_end > range_end {
+        let acc_end = acc.off.checked_add(acc.size)?;
+        if acc.ty == Ty::NONE || acc_end > range_end {
             return None;
         }
         if acc.off != cursor || count >= MAX_SMALL_COPY_CHUNKS {
@@ -5186,18 +5253,18 @@ pub fn scalarize_small_memops<A: Allocator + Copy>(
 
     let mut val_map = filled(len, NONE, &alloc);
     let mut next_idx: usize = 0;
-    let mut any_rewritten = false;
+    let mut plans = Vec::new_in(alloc);
     for inst in 0..len {
         if let Some(plan) = small_memop_plan(&work_view, inst, &slot_fields) {
             let expanded = usize::from(plan.len).saturating_mul(2);
             next_idx = next_idx.saturating_add(expanded);
-            any_rewritten = true;
+            plans.push((inst, plan));
         } else {
             set_at(&mut val_map, inst, to_u32(next_idx));
             next_idx = next_idx.saturating_add(1);
         }
     }
-    if !any_rewritten {
+    if plans.is_empty() {
         return Ok(elided.map(|(f, _)| f));
     }
     if next_idx >= to_idx(NONE) {
@@ -5218,12 +5285,15 @@ pub fn scalarize_small_memops<A: Allocator + Copy>(
     let load_op = Op::Load.to_byte();
     let store_op = Op::Store.to_byte();
     let blocks = work_view.blocks();
+    let mut attrs = AlignAttrs::new(&func, alloc);
+    let mut next_plan = 0usize;
     for b in 0..blocks {
         let b32 = to_u32(b);
         func.block_starts.push(to_u32(func.ops.len()));
         func.block_kinds.push(at_u8(work_view.block_kinds, b));
         for inst in work_view.block(Block(b32)) {
-            if let Some(plan) = small_memop_plan(&work_view, inst, &slot_fields) {
+            if let Some((_, plan)) = plans.get(next_plan).filter(|entry| entry.0 == inst) {
+                next_plan += 1;
                 let at = to_idx(at_u32(work_view.data, inst));
                 let old_dst = at_u32(work_view.extra, at);
                 let old_src = at_u32(work_view.extra, at.saturating_add(1));
@@ -5238,7 +5308,7 @@ pub fn scalarize_small_memops<A: Allocator + Copy>(
                 let chunks = plan.as_slice();
                 let mut load_idxs = [0u32; MAX_SMALL_COPY_CHUNKS];
                 for (i, &chunk) in chunks.iter().enumerate() {
-                    let load_attr = intern_align_attr(&mut func, chunk_align(src_align, chunk.off));
+                    let load_attr = attrs.intern(&mut func, chunk_align(src_align, chunk.off), 0);
                     let load_extra = to_u32(func.extra.len());
                     func.extra.push(new_src);
                     func.extra.push(chunk.off.cast_unsigned());
@@ -5254,8 +5324,7 @@ pub fn scalarize_small_memops<A: Allocator + Copy>(
 
                 for (i, &chunk) in chunks.iter().enumerate() {
                     let load_idx = at_u32(&load_idxs, i);
-                    let store_attr =
-                        intern_align_attr(&mut func, chunk_align(dst_align, chunk.off));
+                    let store_attr = attrs.intern(&mut func, chunk_align(dst_align, chunk.off), 0);
                     let store_extra = to_u32(func.extra.len());
                     func.extra.push(load_idx);
                     func.extra.push(new_dst);
@@ -5361,30 +5430,36 @@ pub fn optimize_memssa<A: Allocator + Copy>(
 // Shared Instruction-Copy & Memory-Attribute Helpers
 // ============================================================================
 
-fn intern_align_attr<A: Allocator>(func: &mut Func<A>, align: u8) -> u32 {
-    if align == 0 {
-        return 0;
-    }
-    let rec = MemAttrsRec { range: 0, align, src_align: 0, pointee_align: 0, bits: 0 };
-    if let Some(pos) = func.mem_attrs.iter().position(|it| *it == rec) {
-        return to_u32(pos).saturating_add(1);
-    }
-    let row = to_u32(func.mem_attrs.len());
-    func.mem_attrs.push(rec);
-    row.saturating_add(1)
+/// Synthesized instructions can reuse records carrying alignment and no other facts.
+struct AlignAttrs<A: Allocator> {
+    words: Map<(u8, u8), u32, FixedState, A>,
 }
 
-fn intern_bulk_attr<A: Allocator>(func: &mut Func<A>, align: u8, src_align: u8) -> u32 {
-    if align == 0 && src_align == 0 {
-        return 0;
+impl<A: Allocator + Copy> AlignAttrs<A> {
+    fn new(func: &Func<A>, alloc: A) -> Self {
+        let mut words = Map::new(MapOpts { hasher: FixedState, alloc, capacity: None });
+        // Reverse insertion preserves the first matching row for duplicate records.
+        for (row, rec) in func.mem_attrs.iter().enumerate().rev() {
+            if rec.range == 0 && rec.pointee_align == 0 && rec.bits == 0 {
+                words.insert((rec.align, rec.src_align), to_u32(row).saturating_add(1));
+            }
+        }
+        Self { words }
     }
-    let rec = MemAttrsRec { range: 0, align, src_align, pointee_align: 0, bits: 0 };
-    if let Some(pos) = func.mem_attrs.iter().position(|it| *it == rec) {
-        return to_u32(pos).saturating_add(1);
+
+    fn intern(&mut self, func: &mut Func<A>, align: u8, src_align: u8) -> u32 {
+        if align == 0 && src_align == 0 {
+            return 0;
+        }
+        let key = (align, src_align);
+        if let Some(&word) = self.words.get(&key) {
+            return word;
+        }
+        func.mem_attrs.push(MemAttrsRec { range: 0, align, src_align, pointee_align: 0, bits: 0 });
+        let word = to_u32(func.mem_attrs.len());
+        self.words.insert(key, word);
+        word
     }
-    let row = to_u32(func.mem_attrs.len());
-    func.mem_attrs.push(rec);
-    row.saturating_add(1)
 }
 
 // ============================================================================
@@ -6691,6 +6766,47 @@ mod tests {
         assert_eq!(
             e_opt.stats.loads_forwarded, 0,
             "escaping NOALIAS param passed to callee must NEVER forward across that call"
+        );
+    }
+
+    #[test]
+    fn tree_borrows_write_motion_requires_full_byte_coverage() {
+        let alloc = blaze_own::testing::heap().alloc();
+        let mut b = Builder::<_, Full>::new_in(64, alloc);
+        let param = Param {
+            facts: Facts { deref: 20, align: 2, bits: ParamFactsRec::NOALIAS, ..Facts::default() },
+            ..Param::of(Ty::PTR)
+        };
+        let sig = b.sig(Conv::C, Variadic::No, &[param], &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        let p = b.param(Ty::PTR);
+        let four = b.iconst(Ty::I64, 4);
+        let p4 = b.ptr_add(Flags::NONE, p, four);
+        let p8 = b.ptr_add(Flags::NONE, p4, four);
+        let narrow = b.iconst(Ty::I32, 1);
+        b.store(Flags::NONE, four, p4, 4, MemAttrs::aligned(2)); // [8, 16)
+        b.store(Flags::NONE, four, p, 0, MemAttrs::aligned(2)); // [0, 8)
+        b.store(Flags::NONE, four, p, 12, MemAttrs::aligned(2)); // [12, 20)
+        b.store(Flags::NONE, narrow, p, 12, MemAttrs::aligned(2)); // [12, 16)
+        b.ret(&[]);
+
+        let func = b.finish_checked().expect("valid parameter stores");
+        let v = func.view();
+        let alias = AliasAnalysis::analyze(&v, alloc);
+        let cfg = CfgAnalysis::build(&v, alloc);
+        let mut stores = v.block(entry).filter(|&i| v.op(i) == Op::Store);
+        let target = stores.next().expect("activating store") + 1;
+        let motion = |i| alias.can_hoist_or_speculate_write(&v, &cfg, i, 0, target);
+        let refused = WriteMotionVerdict::RefusedPreActivation { param_index: 0 };
+        assert_eq!(motion(stores.next().expect("disjoint store")), refused);
+        assert_eq!(motion(stores.next().expect("partial overlap")), refused);
+        assert_eq!(motion(stores.next().expect("contained store")), WriteMotionVerdict::Allowed);
+        assert_eq!(alias.can_insert_speculative_write(&v, &cfg, p8.0, 0, target), refused);
+        assert_eq!(
+            alias.param_borrow_state_at(&v, &cfg, 0, 0, target, None),
+            Some(BorrowState::Reserved)
         );
     }
 

@@ -1960,11 +1960,12 @@ impl<A: Allocator + Clone, S: Sink<A>> Builder<A, S> {
     }
     fn finish_prepare(&mut self) -> Result<(), BuildError> {
         self.check_finish()?;
-        if let Makes::Code = S::MAKES
-            && let Some(block) = (0..self.named.len())
+        if let Makes::Code = S::MAKES {
+            if let Some(block) = (0..self.named.len())
                 .find(|&b| self.named[b] != 0 && self.places[b] == NONE)
-        {
-            return Err(BuildError::Unbegun { block: Block(block as u32) });
+            {
+                return Err(BuildError::Unbegun { block: Block(block as u32) });
+            }
         }
         Ok(())
     }

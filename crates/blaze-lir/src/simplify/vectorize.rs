@@ -35,7 +35,7 @@ use super::{
     decode::{BoolMode, IntMode::ZeroIndex, disjoint_or_const},
     SimplifyError,
     alias::{LoopExtent, LoopMemAccess, provably_noalias_bases, provably_noalias_loop_accesses},
-    bce_hoist::{AssumeRel, collect_dominating_assumes, extract_assume_rels},
+    bce_hoist::{AssumeRel, extract_assume_rels},
     dce::{
         EmitVal, Item, NONE, ValFixup, apply_val_fixups, copy_remapped_with_fixups, each, emit_data_val, filled,
         for_each_operand_use, for_each_use, map_data_val, push_bin_emit, push_br_emit, push_icmp_emit, push_jump_emit,
@@ -48,6 +48,7 @@ use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
     cfg::CfgAnalysis,
     func::BlockKind,
+    op::{ConstKind, IntExtendKind, MemoryRole},
     verify,
 };
 
@@ -178,6 +179,8 @@ struct UnitStrideMem {
 }
 
 struct VecLoopPlan<A: Allocator> {
+    /// Alias facts used when accepting this plan, reused for runtime guard emission.
+    assumes: Vec<AssumeRel, A>,
     preheader: u32,
     pre_term: PreTerm,
     shape: LoopShape,
@@ -288,6 +291,26 @@ fn match_ptr_step_shift(view: &View<'_>, step_v: u32, ptr_iv: u32) -> Option<u32
     }
 }
 
+/// Recognize a pointer displacement, including commuted integer address arithmetic.
+fn ptr_displacement(view: &View<'_>, iv_init: u32, bound: u32) -> Option<u32> {
+    let bi = to_idx(bound);
+    let op = view.op(bi);
+    if !matches!(op, Op::PtrAdd | Op::Add) {
+        return None;
+    }
+    let pos = to_idx(at(view.data, bi));
+    let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
+    if op == Op::PtrAdd {
+        (l == iv_init).then_some(r)
+    } else if view.op(to_idx(l)) == Op::PtrAddr && unwrap_ptr_addr(view, l) == iv_init {
+        Some(r)
+    } else if view.op(to_idx(r)) == Op::PtrAddr && unwrap_ptr_addr(view, r) == iv_init {
+        Some(l)
+    } else {
+        None
+    }
+}
+
 /// Returns `true` when `bound` is statically proven to differ from `iv_init` by a multiple of
 /// `1 << elem_shift` bytes (e.g. `PtrAdd(iv_init, Shl(len, elem_shift))` or `Mul(len, elem_bytes)`),
 /// so a pointer-IV `p != end` loop needs no runtime alignment guard.
@@ -296,51 +319,27 @@ fn is_stride_aligned_end(view: &View<'_>, iv_init: u32, bound: u32, elem_shift: 
         return true;
     }
     let elem_bytes = 1u64 << elem_shift;
-    let bi = to_idx(bound);
-    let off = match view.op(bi) {
-        Op::PtrAdd => {
-            let pos = to_idx(at(view.data, bi));
-            if at(view.extra, pos) == iv_init {
-                Some(at(view.extra, pos + 1))
-            } else {
-                None
-            }
-        }
-        Op::Add => {
-            let pos = to_idx(at(view.data, bi));
-            let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
-            if view.op(to_idx(l)) == Op::PtrAddr && unwrap_ptr_addr(view, l) == iv_init {
-                Some(r)
-            } else if view.op(to_idx(r)) == Op::PtrAddr && unwrap_ptr_addr(view, r) == iv_init {
-                Some(l)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-    let Some(off_v) = off else {
+    let Some(off_v) = ptr_displacement(view, iv_init, bound) else {
         return false;
     };
     let oi = to_idx(off_v);
     if let Some(c) = super::decode::const_i64(view, oi) {
         return (c.cast_unsigned() & (elem_bytes - 1)) == 0;
     }
-    match view.op(oi) {
-        Op::Shl => {
-            let pos = to_idx(at(view.data, oi));
-            let sh = at(view.extra, pos + 1);
-            let width = Ty(at(view.tys, oi)).bits(view.head.ptr_bits);
-            ZeroIndex.const_u64(view, to_idx(sh))
-                .is_some_and(|k| k >= u64::from(elem_shift) && k < u64::from(width))
-        }
-        Op::Mul => {
-            let pos = to_idx(at(view.data, oi));
-            let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
-            ZeroIndex.const_u64(view, to_idx(l)).is_some_and(|c| (c & (elem_bytes - 1)) == 0)
-                || ZeroIndex.const_u64(view, to_idx(r)).is_some_and(|c| (c & (elem_bytes - 1)) == 0)
-        }
-        _ => false,
+    let op = view.op(oi);
+    if op == Op::Shl {
+        let pos = to_idx(at(view.data, oi));
+        let sh = at(view.extra, pos + 1);
+        let width = Ty(at(view.tys, oi)).bits(view.head.ptr_bits);
+        ZeroIndex.const_u64(view, to_idx(sh))
+            .is_some_and(|k| k >= u64::from(elem_shift) && k < u64::from(width))
+    } else if op == Op::Mul {
+        let pos = to_idx(at(view.data, oi));
+        let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
+        ZeroIndex.const_u64(view, to_idx(l)).is_some_and(|c| (c & (elem_bytes - 1)) == 0)
+            || ZeroIndex.const_u64(view, to_idx(r)).is_some_and(|c| (c & (elem_bytes - 1)) == 0)
+    } else {
+        false
     }
 }
 
@@ -387,29 +386,7 @@ const fn vec_unroll_factor(
 /// or `Add(PtrAddr(iv_init), byte_off)` (commuted). Whenever `addr(iv_init) < addr(bound)`
 /// holds unsigned, modular wraparound did not occur and `addr(bound) - addr(iv_init) == byte_off`.
 fn ptr_range_byte_len(view: &View<'_>, iv_init: u32, bound: u32) -> Option<u32> {
-    let bi = to_idx(bound);
-    let off = match view.op(bi) {
-        Op::PtrAdd => {
-            let pos = to_idx(at(view.data, bi));
-            if at(view.extra, pos) == iv_init {
-                Some(at(view.extra, pos + 1))
-            } else {
-                None
-            }
-        }
-        Op::Add => {
-            let pos = to_idx(at(view.data, bi));
-            let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
-            if view.op(to_idx(l)) == Op::PtrAddr && unwrap_ptr_addr(view, l) == iv_init {
-                Some(r)
-            } else if view.op(to_idx(r)) == Op::PtrAddr && unwrap_ptr_addr(view, r) == iv_init {
-                Some(l)
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }?;
+    let off = ptr_displacement(view, iv_init, bound)?;
     if Ty(at(view.tys, to_idx(off))) == Ty::I64 {
         Some(off)
     } else {
@@ -689,75 +666,93 @@ fn match_popcnt_update(
         if ci >= view.len() || at(inst_block, ci) != body_block {
             return None;
         }
-        match view.op(ci) {
-            Op::Popcnt => {
-                // Max popcount of an `elem_bits <= 64` integer is 64 (< 128), so any width >= 8
-                // preserves all bits with sign bit 0 (making Trunc/Zext/Sext exact no-ops).
-                if min_width < 8 || (eff_mask & need_mask) != need_mask {
-                    return None;
-                }
-                let mut src = at(view.data, ci);
-                for _ in 0..2 {
-                    let si = to_idx(src);
-                    if si >= view.len() {
-                        return None;
-                    }
-                    if Ty(at(view.tys, si)) == elem_ty {
-                        break;
-                    }
-                    if at(inst_block, si) == body_block && view.op(si) == Op::Zext {
-                        src = at(view.data, si);
-                    } else {
-                        return None;
-                    }
-                }
-                let fsi = to_idx(src);
-                if fsi < view.len()
-                    && at(inst_block, fsi) == body_block
-                    && Ty(at(view.tys, fsi)) == elem_ty
-                {
-                    return Some(src);
-                }
+        let op = view.op(ci);
+        if op == Op::Popcnt {
+            // Max popcount of an `elem_bits <= 64` integer is 64 (< 128), so any width >= 8
+            // preserves all bits with sign bit 0 (making Trunc/Zext/Sext exact no-ops).
+            if min_width < 8 || (eff_mask & need_mask) != need_mask {
                 return None;
             }
-            Op::Zext | Op::Sext => {
-                let inner = at(view.data, ci);
-                let ii = to_idx(inner);
-                if ii >= view.len() {
+            let mut src = at(view.data, ci);
+            for _ in 0..2 {
+                let si = to_idx(src);
+                if si >= view.len() {
                     return None;
                 }
-                let in_bits = Ty(at(view.tys, ii)).bits(64);
-                if in_bits < 8 {
-                    return None;
+                if Ty(at(view.tys, si)) == elem_ty {
+                    break;
                 }
-                min_width = min_width.min(in_bits);
-                cur = inner;
-            }
-            Op::Trunc => {
-                let cur_bits = Ty(at(view.tys, ci)).bits(64);
-                if cur_bits < 8 {
-                    return None;
-                }
-                min_width = min_width.min(cur_bits);
-                cur = at(view.data, ci);
-            }
-            Op::And => {
-                let aat = to_idx(at(view.data, ci));
-                let (al, ar) = (at(view.extra, aat), at(view.extra, aat + 1));
-                if let Some(m) = ZeroIndex.const_u64(view, to_idx(ar)) {
-                    eff_mask &= m;
-                    cur = al;
-                } else if let Some(m) = ZeroIndex.const_u64(view, to_idx(al)) {
-                    eff_mask &= m;
-                    cur = ar;
+                if at(inst_block, si) == body_block && view.op(si) == Op::Zext {
+                    src = at(view.data, si);
                 } else {
                     return None;
                 }
             }
-            _ => return None,
+            let fsi = to_idx(src);
+            if fsi < view.len()
+                && at(inst_block, fsi) == body_block
+                && Ty(at(view.tys, fsi)) == elem_ty
+            {
+                return Some(src);
+            }
+            return None;
+        } else if op.int_extend_kind() != IntExtendKind::None {
+            let inner = at(view.data, ci);
+            let ii = to_idx(inner);
+            if ii >= view.len() {
+                return None;
+            }
+            let in_bits = Ty(at(view.tys, ii)).bits(64);
+            if in_bits < 8 {
+                return None;
+            }
+            min_width = min_width.min(in_bits);
+            cur = inner;
+        } else if op == Op::Trunc {
+            let cur_bits = Ty(at(view.tys, ci)).bits(64);
+            if cur_bits < 8 {
+                return None;
+            }
+            min_width = min_width.min(cur_bits);
+            cur = at(view.data, ci);
+        } else if op == Op::And {
+            let aat = to_idx(at(view.data, ci));
+            let (al, ar) = (at(view.extra, aat), at(view.extra, aat + 1));
+            if let Some(m) = ZeroIndex.const_u64(view, to_idx(ar)) {
+                eff_mask &= m;
+                cur = al;
+            } else if let Some(m) = ZeroIndex.const_u64(view, to_idx(al)) {
+                eff_mask &= m;
+                cur = ar;
+            } else {
+                return None;
+            }
+        } else {
+            return None;
         }
     }
     None
+}
+
+/// Return the input scaled by exactly `1 << shift` via Shl or either order of Mul.
+fn stride_input(view: &View<'_>, value: u32, shift: u32) -> Option<u32> {
+    let i = to_idx(value);
+    let op = view.op(i);
+    if op != Op::Mul && !(op == Op::Shl && shift != 0) {
+        return None;
+    }
+    let pos = to_idx(at(view.data, i));
+    let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
+    let rhs = ZeroIndex.const_u64(view, to_idx(r));
+    if op == Op::Shl {
+        return (rhs == Some(u64::from(shift))).then_some(l);
+    }
+    let stride = 1u64 << shift;
+    if rhs == Some(stride) {
+        Some(l)
+    } else {
+        (ZeroIndex.const_u64(view, to_idx(l)) == Some(stride)).then_some(r)
+    }
 }
 
 /// Checks whether `ptr_val` is a unit-stride address for a pointer-IV loop (`p + const_off` or
@@ -855,48 +850,10 @@ fn match_unit_stride_addr(
     } else {
         (by, extra_off)
     };
-    let bi = to_idx(by);
-    let elem_bytes = 1u64 << elem_shift;
     let row_off = if elem_shift == 0 {
-        if let Some(ro) = match_iv_plus_inv(by) {
-            Some(ro)
-        } else if view.op(bi) == Op::Mul {
-            let mat = to_idx(at(view.data, bi));
-            let (l, r) = (at(view.extra, mat), at(view.extra, mat + 1));
-            if ZeroIndex.const_u64(view, to_idx(r)) == Some(1) {
-                match_iv_plus_inv(l)
-            } else if ZeroIndex.const_u64(view, to_idx(l)) == Some(1) {
-                match_iv_plus_inv(r)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+        match_iv_plus_inv(by).or_else(|| stride_input(view, by, 0).and_then(match_iv_plus_inv))
     } else {
-        match view.op(bi) {
-            Op::Shl => {
-                let sat = to_idx(at(view.data, bi));
-                let (l, r) = (at(view.extra, sat), at(view.extra, sat + 1));
-                if ZeroIndex.const_u64(view, to_idx(r)) == Some(u64::from(elem_shift)) {
-                    match_iv_plus_inv(l)
-                } else {
-                    None
-                }
-            }
-            Op::Mul => {
-                let mat = to_idx(at(view.data, bi));
-                let (l, r) = (at(view.extra, mat), at(view.extra, mat + 1));
-                if ZeroIndex.const_u64(view, to_idx(r)) == Some(elem_bytes) {
-                    match_iv_plus_inv(l)
-                } else if ZeroIndex.const_u64(view, to_idx(l)) == Some(elem_bytes) {
-                    match_iv_plus_inv(r)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
+        stride_input(view, by, elem_shift).and_then(match_iv_plus_inv)
     };
     row_off.map(|ro| (base, extra_off, ro))
 }
@@ -1297,6 +1254,25 @@ fn recognize_induction<A: Allocator>(
     None
 }
 
+/// One classification for both mask validation and emission.
+enum MaskOp {
+    Not,
+    Binary,
+    Select,
+}
+
+fn mask_op(op: Op) -> Option<MaskOp> {
+    if op == Op::Not {
+        Some(MaskOp::Not)
+    } else if matches!(op, Op::And | Op::Or | Op::Xor) {
+        Some(MaskOp::Binary)
+    } else if op == Op::Select {
+        Some(MaskOp::Select)
+    } else {
+        None
+    }
+}
+
 fn find_vectorizable_loop<'id, A: Allocator + Copy>(
     view: &View<'_>,
     vec_bytes: u32,
@@ -1309,6 +1285,9 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
     let alloc = *balloc.alloc();
     let len = view.len();
     let mut alias_cfg = None;
+    // Rejected candidates share this budget. A bounded dominator depth alone
+    // still permits every preheader to rescan a very large entry block.
+    let mut assume_work = len.saturating_mul(4);
     // Reuse scratch and clear marks only in the candidate blocks.
     let mut body_uses = filled(len, 0u8, &alloc);
     let mut is_reduction_update = filled(len, false, &alloc);
@@ -2129,8 +2108,8 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
             }
             // Boolean `<lanes x i1>` mask combinators (`Not`, `And`, `Or`, `Xor`, `Select`) in 16-byte integer mode.
             if vty == Ty::I1 && allow_mixed {
-                match op {
-                    Op::Not => {
+                match mask_op(op) {
+                    Some(MaskOp::Not) => {
                         let src = at(view.data, vi);
                         let si = to_idx(src);
                         if !is_loop_blk(at(inst_block, si)) || Ty(at(view.tys, si)) != Ty::I1 {
@@ -2141,7 +2120,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                         stack.push(src);
                         continue;
                     }
-                    Op::And | Op::Or | Op::Xor => {
+                    Some(MaskOp::Binary) => {
                         let idx = to_idx(at(view.data, vi));
                         let (l, r) = (at(view.extra, idx), at(view.extra, idx + 1));
                         let (li, ri) = (to_idx(l), to_idx(r));
@@ -2168,7 +2147,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                         expr_bad = true;
                         break;
                     }
-                    Op::Select => {
+                    Some(MaskOp::Select) => {
                         let idx = to_idx(at(view.data, vi));
                         let (cv_u32, tv_u32, fv_u32) = (
                             at(view.extra, idx),
@@ -2195,7 +2174,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                         }
                         continue;
                     }
-                    _ => {
+                    None => {
                         expr_bad = true;
                         break;
                     }
@@ -2336,8 +2315,8 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
         // - Two stores sharing `(base, row_idx_off)` are accepted only when proven disjoint.
         // - Distinct-base pairs not already proven `NoAlias` are guarded at runtime in `vec_pre`
         //   (capped at 16 runtime guard pairs).
+        let mut pre_assumes = None;
         if !stores.is_empty() {
-            let mut pre_assumes: Option<Vec<AssumeRel, A>> = None;
             let loop_extent = extract_loop_extent_parts(view, iv_kind, iv_init, bound);
             let pre_blk = Block(preheader);
             let mut pair_noalias = |a: &UnitStrideMem, b: &UnitStrideMem| -> bool {
@@ -2346,7 +2325,33 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
                 }
                 let assumes = pre_assumes.get_or_insert_with(|| {
                     let cfg = alias_cfg.get_or_insert_with(|| CfgAnalysis::build(view, alloc));
-                    let mut rels = collect_dominating_assumes(view, cfg, preheader, alloc);
+                    let mut rels = Vec::new_in(alloc);
+                    let mut cur = preheader;
+                    for _ in 0..64 {
+                        if to_idx(cur) >= view.blocks() {
+                            break;
+                        }
+                        let block = view.block(Block(cur));
+                        // Exhaustion drops only optional positive proofs. Any
+                        // unproven pair still needs a guard or rejects the loop.
+                        let Some(left) = assume_work.checked_sub(block.len()) else {
+                            break;
+                        };
+                        assume_work = left;
+                        for inst in block {
+                            if view.op(inst) == Op::Assume {
+                                extract_assume_rels(view, at(view.data, inst), true, &mut rels);
+                            }
+                        }
+                        if cur == 0 {
+                            break;
+                        }
+                        let parent = cfg.idom(cur);
+                        if parent == NONE || parent == cur {
+                            break;
+                        }
+                        cur = parent;
+                    }
                     if let PreTerm::Br { cond, header_is_then, .. } = pre_term_kind {
                         extract_assume_rels(view, cond, header_is_then, &mut rels);
                     }
@@ -2444,6 +2449,7 @@ fn find_vectorizable_loop<'id, A: Allocator + Copy>(
         }
 
         return Some(VecLoopPlan {
+            assumes: pre_assumes.unwrap_or_else(|| Vec::new_in(alloc)),
             preheader,
             pre_term: pre_term_kind,
             shape,
@@ -2513,27 +2519,7 @@ fn extract_loop_extent_parts(view: &View<'_>, iv_kind: IvKind, iv_init: u32, bou
                     if ptr_shift == 0 {
                         return Some(byte_off);
                     }
-                    let bi = to_idx(byte_off);
-                    match view.op(bi) {
-                        Op::Shl => {
-                            let pos = to_idx(at(view.data, bi));
-                            let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
-                            (ZeroIndex.const_u64(view, to_idx(r)) == Some(u64::from(ptr_shift))).then_some(l)
-                        }
-                        Op::Mul => {
-                            let pos = to_idx(at(view.data, bi));
-                            let (l, r) = (at(view.extra, pos), at(view.extra, pos + 1));
-                            let stride = 1u64 << ptr_shift;
-                            if ZeroIndex.const_u64(view, to_idx(r)) == Some(stride) {
-                                Some(l)
-                            } else if ZeroIndex.const_u64(view, to_idx(l)) == Some(stride) {
-                                Some(r)
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    }
+                    stride_input(view, byte_off, ptr_shift)
                 })
                 .unwrap_or(NONE);
             LoopExtent {
@@ -2607,42 +2593,30 @@ fn find_prefix_scan_loop<'id, A: Allocator + Copy>(
         for inst in body_start..body_end {
             let op = view.op(inst);
             let flags = Flags(at(view.flags, inst));
-            match op {
-                Op::Load => {
-                    let lt = Ty(at(view.tys, inst));
-                    if flags.contains(Flags::VOLATILE)
-                        || load_inst_opt.is_some()
-                        || !matches!(lt, Ty::I64 | Ty::I32)
-                    {
-                        bad_body = true;
-                        break;
-                    }
-                    load_inst_opt = Some(to_u32(inst));
-                }
-                Op::Store => {
-                    if flags.contains(Flags::VOLATILE) || store_inst_opt.is_some() {
-                        bad_body = true;
-                        break;
-                    }
-                    store_inst_opt = Some(to_u32(inst));
-                }
-                Op::Add
-                | Op::PtrAdd
-                | Op::PtrAddr
-                | Op::Shl
-                | Op::Mul
-                | Op::Zext
-                | Op::Trunc
-                | Op::Icmp
-                | Op::Not
-                | Op::Xor
-                | Op::Select
-                | Op::Iconst
-                | Op::IconstWide => {}
-                _ => {
+            let role = op.memory_role();
+            if role == MemoryRole::Load {
+                let lt = Ty(at(view.tys, inst));
+                if flags.contains(Flags::VOLATILE)
+                    || load_inst_opt.is_some()
+                    || !matches!(lt, Ty::I64 | Ty::I32)
+                {
                     bad_body = true;
                     break;
                 }
+                load_inst_opt = Some(to_u32(inst));
+            } else if role == MemoryRole::Store {
+                if flags.contains(Flags::VOLATILE) || store_inst_opt.is_some() {
+                    bad_body = true;
+                    break;
+                }
+                store_inst_opt = Some(to_u32(inst));
+            } else if !matches!(
+                op,
+                Op::Add | Op::PtrAdd | Op::PtrAddr | Op::Shl | Op::Mul | Op::Zext
+                    | Op::Trunc | Op::Icmp | Op::Not | Op::Xor | Op::Select
+            ) && !matches!(op.constant_kind(), ConstKind::Int | ConstKind::WideInt) {
+                bad_body = true;
+                break;
             }
         }
         let (Some(load_inst), Some(store_inst)) = (load_inst_opt, store_inst_opt) else {
@@ -3636,25 +3610,21 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 let slot_root_of = |mut v: u32| -> Option<u32> {
                     for _ in 0..16 {
                         let vi = to_idx(v);
-                        match view.op(vi) {
-                            Op::SlotAddr => return Some(at(view.data, vi)),
-                            Op::PtrAdd => {
-                                let pos = to_idx(at(view.data, vi));
-                                v = at(view.extra, pos);
-                            }
-                            Op::Freeze | Op::Bitcast => {
-                                v = at(view.data, vi);
-                            }
-                            _ => return None,
+                        let op = view.op(vi);
+                        if op.constant_kind() == ConstKind::SlotAddr {
+                            return Some(at(view.data, vi));
+                        } else if op == Op::PtrAdd {
+                            let pos = to_idx(at(view.data, vi));
+                            v = at(view.extra, pos);
+                        } else if matches!(op, Op::Freeze | Op::Bitcast) {
+                            v = at(view.data, vi);
+                        } else {
+                            return None;
                         }
                     }
                     None
                 };
-
-                // Lazily collect dominating `Op::Assume`s (and any preheader `Br` condition into
-                // the loop header) only when at least one `(store, load)` or `(store, store)` pair
-                // is not already proven disjoint by `provably_noalias_bases`.
-                let mut pre_assumes: Option<Vec<AssumeRel, A>> = None;
+                // Reuse the exact facts that justified the plan.
                 let loop_extent = extract_loop_extent(&view, &plan);
                 let pre_blk = Block(plan.preheader);
                 let mem_to_access = |m: &UnitStrideMem| LoopMemAccess {
@@ -3664,24 +3634,16 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                     elem_bytes: 1u64 << m.mem_shift,
                     inner_inbounds: m.inner_inbounds,
                 };
-                let mut is_pair_noalias = |a: &UnitStrideMem, b: &UnitStrideMem| -> bool {
+                let is_pair_noalias = |a: &UnitStrideMem, b: &UnitStrideMem| -> bool {
                     if provably_noalias_bases(&view, a.base, b.base) {
                         return true;
                     }
-                    let assumes = pre_assumes.get_or_insert_with(|| {
-                        let cfg = CfgAnalysis::build(&view, alloc);
-                        let mut rels = collect_dominating_assumes(&view, &cfg, plan.preheader, alloc);
-                        if let PreTerm::Br { cond, header_is_then, .. } = plan.pre_term {
-                            extract_assume_rels(&view, cond, header_is_then, &mut rels);
-                        }
-                        rels
-                    });
                     provably_noalias_loop_accesses(
                         &view,
                         mem_to_access(a),
                         mem_to_access(b),
                         loop_extent,
-                        assumes.as_slice(),
+                        plan.assumes.as_slice(),
                         (*vi).as_ref(),
                         pre_blk,
                     )
@@ -4294,15 +4256,15 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                         set_at(vm, e, nv);
                     }
                 } else if ety == Ty::I1 {
-                    match op {
-                        Op::Not => {
+                    match mask_op(op) {
+                        Some(MaskOp::Not) => {
                             let src = to_idx(at(view.data, e));
                             for vm in &mut vmaps {
                                 let nv = push_inst(&mut func, Op::Not, fl, mask_ty, at(vm, src), 0);
                                 set_at(vm, e, nv);
                             }
                         }
-                        Op::And | Op::Or | Op::Xor => {
+                        Some(MaskOp::Binary) => {
                             let idx = to_idx(at(view.data, e));
                             let (li, ri) = (to_idx(at(view.extra, idx)), to_idx(at(view.extra, idx + 1)));
                             let lc = ZeroIndex.const_u64(&view, li).filter(|&k| k <= 1);
@@ -4322,44 +4284,44 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                                 set_at(vm, e, nv);
                             }
                         }
-                        Op::Select => {
+                        Some(MaskOp::Select) => {
                             let idx = to_idx(at(view.data, e));
                             let (cv, tv, fv) = (
                                 to_idx(at(view.extra, idx)),
                                 to_idx(at(view.extra, idx + 1)),
                                 to_idx(at(view.extra, idx + 2)),
                             );
-                            let tc = ZeroIndex.const_u64(&view, tv).filter(|&k| k <= 1);
-                            let fc = ZeroIndex.const_u64(&view, fv).filter(|&k| k <= 1);
+                            let tc = ZeroIndex.const_u64(&view, tv).filter(|&k| k <= 1).map(|k| k == 1);
+                            let fc = ZeroIndex.const_u64(&view, fv).filter(|&k| k <= 1).map(|k| k == 1);
                             for vm in &mut vmaps {
                                 let vc = at(vm, cv);
                                 let nv = match (tc, fc) {
-                                    (None, Some(0)) => {
+                                    (None, Some(false)) => {
                                         push_bin(&mut func, Op::And, Flags::NONE, mask_ty, vc, at(vm, tv))
                                     }
-                                    (Some(1), None) => {
+                                    (Some(true), None) => {
                                         push_bin(&mut func, Op::Or, Flags::NONE, mask_ty, vc, at(vm, fv))
                                     }
-                                    (Some(0), Some(1)) => {
+                                    (Some(false), Some(true)) => {
                                         push_inst(&mut func, Op::Not, Flags::NONE, mask_ty, vc, 0)
                                     }
-                                    (Some(1), Some(0)) => vc,
-                                    (Some(0), None) => {
+                                    (Some(true), Some(false)) => vc,
+                                    (Some(false), None) => {
                                         let nc = push_inst(&mut func, Op::Not, Flags::NONE, mask_ty, vc, 0);
                                         push_bin(&mut func, Op::And, Flags::NONE, mask_ty, nc, at(vm, fv))
                                     }
-                                    (None, Some(1)) => {
+                                    (None, Some(true)) => {
                                         let nc = push_inst(&mut func, Op::Not, Flags::NONE, mask_ty, vc, 0);
                                         push_bin(&mut func, Op::Or, Flags::NONE, mask_ty, nc, at(vm, tv))
                                     }
-                                    (Some(0), Some(0)) => {
+                                    (Some(false), Some(false)) => {
                                         push_bin(&mut func, Op::Xor, Flags::NONE, mask_ty, vc, vc)
                                     }
-                                    (Some(1), Some(1)) => {
+                                    (Some(true), Some(true)) => {
                                         let nc = push_inst(&mut func, Op::Not, Flags::NONE, mask_ty, vc, 0);
                                         push_bin(&mut func, Op::Or, Flags::NONE, mask_ty, vc, nc)
                                     }
-                                    _ => {
+                                    (None, None) => {
                                         let dst = to_u32(func.extra.len());
                                         func.extra.push(vc);
                                         func.extra.push(at(vm, tv));
@@ -4370,7 +4332,12 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                                 set_at(vm, e, nv);
                             }
                         }
-                        _ => {}
+                        None => {
+                            return Err(SimplifyError::Refused {
+                                inst: e,
+                                what: "unsupported vector mask op",
+                            });
+                        }
                     }
                 } else if op == Op::Select {
                     let idx = to_idx(at(view.data, e));
@@ -4620,22 +4587,10 @@ pub fn auto_vectorize_loops_with_width<A: Allocator + Copy>(
                 let final_s = if red.op == Op::Fadd {
                     push_bin_emit(&mut func, Op::ReduceFadd, red.flags, plan.elem_ty, init_new, EmitVal::New(comb), &mut fixups)
                 } else {
-                    let red_op = match red.op {
-                        Op::Add => Op::ReduceAdd,
-                        Op::Xor => Op::ReduceXor,
-                        Op::Or => Op::ReduceOr,
-                        Op::And => Op::ReduceAnd,
-                        Op::Smin => Op::ReduceSmin,
-                        Op::Smax => Op::ReduceSmax,
-                        Op::Umin => Op::ReduceUmin,
-                        Op::Umax => Op::ReduceUmax,
-                        _ => {
-                            return Err(SimplifyError::Refused {
-                                inst: to_idx(red.update_inst),
-                                what: "unsupported vector reduction op",
-                            });
-                        }
-                    };
+                    let red_op = red.op.scalar_to_reduction().ok_or(SimplifyError::Refused {
+                        inst: to_idx(red.update_inst),
+                        what: "unsupported vector reduction op",
+                    })?;
                     let r_lane = push_inst(&mut func, red_op, Flags::NONE, plan.elem_ty, comb, 0);
                     let r_wide = if red.acc_ty == plan.elem_ty {
                         r_lane
@@ -5194,18 +5149,17 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                     LaneExpr::Add => {
                         let e_at = to_idx(at(view.data, idx));
                         let (a, bv) = (to_idx(at(view.extra, e_at)), to_idx(at(view.extra, e_at + 1)));
-                        match (bound_of(a, &bounds), bound_of(bv, &bounds)) {
-                            (Some((la, ha)), Some((lb, hb))) if ha.saturating_add(hb) <= u64::from(u32::MAX) => {
-                                set_at(&mut bounds, idx, Some((la + lb, ha + hb)));
-                                if let (Some((da, ka)), Some((db, kb))) = (at(&q_mul, a), at(&q_mul, bv)) {
-                                    if da == db {
-                                        set_at(&mut q_mul, idx, ka.checked_add(kb).map(|k| (da, k)));
-                                    }
-                                }
-                            }
-                            _ => {
-                                ok32 = false;
-                                break;
+                        let Some(((la, ha), (lb, hb))) = bound_of(a, &bounds)
+                            .zip(bound_of(bv, &bounds))
+                            .filter(|&((_, ha), (_, hb))| ha.saturating_add(hb) <= u64::from(u32::MAX))
+                        else {
+                            ok32 = false;
+                            break;
+                        };
+                        set_at(&mut bounds, idx, Some((la + lb, ha + hb)));
+                        if let (Some((da, ka)), Some((db, kb))) = (at(&q_mul, a), at(&q_mul, bv)) {
+                            if da == db {
+                                set_at(&mut q_mul, idx, ka.checked_add(kb).map(|k| (da, k)));
                             }
                         }
                     }
@@ -5228,61 +5182,53 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                     LaneExpr::Shl => {
                         let e_at = to_idx(at(view.data, idx));
                         let (a, bv) = (to_idx(at(view.extra, e_at)), to_idx(at(view.extra, e_at + 1)));
-                        match (bound_of(a, &bounds), ZeroIndex.const_u64(&view, bv)) {
-                            (Some((la, ha)), Some(k)) if k < 32 && (ha << k) <= u64::from(u32::MAX) => {
-                                set_at(&mut bounds, idx, Some((la << k, ha << k)));
-                                if let Some((da, ka)) = at(&q_mul, a) {
-                                    let k32 = u32::try_from(k).unwrap_or(0);
-                                    set_at(&mut q_mul, idx, ka.checked_shl(k32).map(|kk| (da, kk)));
-                                }
-                            }
-                            _ => {
-                                ok32 = false;
-                                break;
-                            }
+                        let Some(((la, ha), k)) = bound_of(a, &bounds)
+                            .zip(ZeroIndex.const_u64(&view, bv))
+                            .filter(|&((_, ha), k)| k < 32 && (ha << k) <= u64::from(u32::MAX))
+                        else {
+                            ok32 = false;
+                            break;
+                        };
+                        set_at(&mut bounds, idx, Some((la << k, ha << k)));
+                        if let Some((da, ka)) = at(&q_mul, a) {
+                            let k32 = u32::try_from(k).unwrap_or(0);
+                            set_at(&mut q_mul, idx, ka.checked_shl(k32).map(|kk| (da, kk)));
                         }
                     }
                     LaneExpr::Lshr => {
                         let e_at = to_idx(at(view.data, idx));
                         let (a, bv) = (to_idx(at(view.extra, e_at)), to_idx(at(view.extra, e_at + 1)));
-                        match (bound_of(a, &bounds), ZeroIndex.const_u64(&view, bv)) {
-                            (Some((la, ha)), Some(k)) if k < 32 => {
-                                set_at(&mut bounds, idx, Some((la >> k, ha >> k)));
-                            }
-                            _ => {
-                                ok32 = false;
-                                break;
-                            }
-                        }
+                        let Some(((la, ha), k)) = bound_of(a, &bounds)
+                            .zip(ZeroIndex.const_u64(&view, bv))
+                            .filter(|&(_, k)| k < 32)
+                        else {
+                            ok32 = false;
+                            break;
+                        };
+                        set_at(&mut bounds, idx, Some((la >> k, ha >> k)));
                     }
                     LaneExpr::And => {
                         let e_at = to_idx(at(view.data, idx));
                         let (a, bv) = (to_idx(at(view.extra, e_at)), to_idx(at(view.extra, e_at + 1)));
-                        match (bound_of(a, &bounds), bound_of(bv, &bounds)) {
-                            (Some((_, ha)), Some((_, hb))) => set_at(&mut bounds, idx, Some((0, ha.min(hb)))),
-                            _ => {
-                                ok32 = false;
-                                break;
-                            }
-                        }
+                        let Some(((_, ha), (_, hb))) = bound_of(a, &bounds).zip(bound_of(bv, &bounds)) else {
+                            ok32 = false;
+                            break;
+                        };
+                        set_at(&mut bounds, idx, Some((0, ha.min(hb))));
                     }
                     LaneExpr::OrXor => {
                         let e_at = to_idx(at(view.data, idx));
                         let (a, bv) = (to_idx(at(view.extra, e_at)), to_idx(at(view.extra, e_at + 1)));
-                        match (bound_of(a, &bounds), bound_of(bv, &bounds)) {
-                            (Some((_, ha)), Some((_, hb))) => {
-                                let hi = next_mask(ha.max(hb));
-                                if hi <= u64::from(u32::MAX) {
-                                    set_at(&mut bounds, idx, Some((0, hi)));
-                                } else {
-                                    ok32 = false;
-                                    break;
-                                }
-                            }
-                            _ => {
-                                ok32 = false;
-                                break;
-                            }
+                        let Some(((_, ha), (_, hb))) = bound_of(a, &bounds).zip(bound_of(bv, &bounds)) else {
+                            ok32 = false;
+                            break;
+                        };
+                        let hi = next_mask(ha.max(hb));
+                        if hi <= u64::from(u32::MAX) {
+                            set_at(&mut bounds, idx, Some((0, hi)));
+                        } else {
+                            ok32 = false;
+                            break;
                         }
                     }
                 }
@@ -5779,18 +5725,10 @@ pub fn vectorize_iv_div_loops<A: Allocator + Copy>(
                     let c01 = push_bin(&mut func, red.op, Flags::NONE, vec_ty, d0, d1);
                     let c23 = push_bin(&mut func, red.op, Flags::NONE, vec_ty, d2, d3);
                     let comb = push_bin(&mut func, red.op, Flags::NONE, vec_ty, c01, c23);
-                    let rop = match red.op {
-                        Op::Add => Op::ReduceAdd,
-                        Op::Xor => Op::ReduceXor,
-                        Op::Or => Op::ReduceOr,
-                        Op::And => Op::ReduceAnd,
-                        _ => {
-                            return Err(SimplifyError::Refused {
-                                inst: to_idx(red.update_inst),
-                                what: "unsupported vector reduction op",
-                            });
-                        }
-                    };
+                    let rop = red.op.scalar_to_reduction().ok_or(SimplifyError::Refused {
+                        inst: to_idx(red.update_inst),
+                        what: "unsupported vector reduction op",
+                    })?;
                     let r_lane = push_inst(&mut func, rop, Flags::NONE, Ty::I64, comb, 0);
                     red_scalars.push(push_bin_emit(
                         &mut func,

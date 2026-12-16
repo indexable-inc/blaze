@@ -145,6 +145,8 @@ pub struct Counterexample<A: Allocator> {
 pub struct ValidationReport<A: Allocator> {
     /// Total concrete input vectors evaluated before completion or first counterexample.
     pub cases_checked: u64,
+    /// Evaluations that exhausted instruction fuel on either side.
+    pub inconclusive_cases: u64,
     /// `true` iff the entire bit-vector domain was checked with no mismatches and no
     /// inconclusive evaluations due to exhausted instruction fuel.
     pub exhaustive: bool,
@@ -153,16 +155,27 @@ pub struct ValidationReport<A: Allocator> {
 }
 
 impl<A: Allocator> ValidationReport<A> {
-    /// `true` iff no counterexample was found.
+    /// At least one case ran and every case established refinement.
     #[inline]
     pub fn is_valid(&self) -> bool {
-        self.counterexample.is_none()
+        self.cases_checked > 0 && self.inconclusive_cases == 0 && self.counterexample.is_none()
     }
 
     /// `true` iff the validator exhaustively proved 100% of the bit-vector input domain equivalent.
     #[inline]
     pub fn is_proven_exhaustive(&self) -> bool {
-        self.exhaustive && self.counterexample.is_none()
+        self.exhaustive && self.is_valid()
+    }
+
+    /// Continue past fuel limits so a later input can still supply a witness.
+    fn record(&mut self, outcome: EvalOutcome<A>) -> bool {
+        self.cases_checked += 1;
+        match outcome {
+            EvalOutcome::Equivalent => {}
+            EvalOutcome::Inconclusive => self.inconclusive_cases += 1,
+            EvalOutcome::Counterexample(ce) => self.counterexample = Some(ce),
+        }
+        self.counterexample.is_some()
     }
 }
 
@@ -282,12 +295,17 @@ fn summarize_outcome<A: Allocator>(
     ret_bits: Option<u32>,
 ) -> OutcomeSummary {
     match res {
-        Ok(Outcome::Returned(vals)) => match (vals.as_slice(), ret_bits) {
-            (&[], None) => OutcomeSummary::ReturnVoid,
-            (&[Val::Int(v)], Some(bits)) if bits <= 64 => {
-                OutcomeSummary::Return(trunc_u64(v) & mask_u64(bits))
+        Ok(Outcome::Returned(vals)) => match ret_bits {
+            None if vals.is_empty() => OutcomeSummary::ReturnVoid,
+            None => OutcomeSummary::Other,
+            Some(bits) => {
+                if let &[Val::Int(v)] = vals.as_slice() {
+                    if bits <= 64 {
+                        return OutcomeSummary::Return(trunc_u64(v) & mask_u64(bits));
+                    }
+                }
+                OutcomeSummary::Other
             }
-            _ => OutcomeSummary::Other,
         },
         Ok(Outcome::Trapped(_)) => OutcomeSummary::Trap,
         Ok(Outcome::OutOfFuel) => OutcomeSummary::StepLimit,
@@ -308,7 +326,11 @@ fn compare_outcomes<A: Allocator>(
     allow_trap_refinement: bool,
 ) -> OutcomeVerdict {
     let (Ok(b), Ok(a)) = (before, after) else {
-        return OutcomeVerdict::Mismatch;
+        return if matches!(after, Ok(Outcome::OutOfFuel)) {
+            OutcomeVerdict::Inconclusive
+        } else {
+            OutcomeVerdict::Mismatch
+        };
     };
     let equivalent = match (b, a) {
         (Outcome::Returned(vb), Outcome::Returned(va)) => {
@@ -321,20 +343,17 @@ fn compare_outcomes<A: Allocator>(
                 vb.as_slice() == va.as_slice()
             }
         }
-        (
-            Outcome::Returned(_),
-            Outcome::Trapped(_) | Outcome::Undefined { .. } | Outcome::OutOfFuel,
-        ) => false,
+        (Outcome::Returned(_), Outcome::Trapped(_) | Outcome::Undefined { .. }) => false,
         (Outcome::Trapped(_), Outcome::Trapped(_)) => true,
         (Outcome::Trapped(_), Outcome::Returned(_)) => allow_trap_refinement,
-        (Outcome::Trapped(_), Outcome::Undefined { .. } | Outcome::OutOfFuel) => false,
+        (Outcome::Trapped(_), Outcome::Undefined { .. }) => false,
         // Any completed target execution refines source UB.
         (
             Outcome::Undefined { .. },
             Outcome::Returned(_) | Outcome::Trapped(_) | Outcome::Undefined { .. },
         ) => true,
         // Exhausting fuel cannot establish equivalence. Introducing UB is still forbidden.
-        (Outcome::Undefined { .. }, Outcome::OutOfFuel)
+        (Outcome::Returned(_) | Outcome::Trapped(_) | Outcome::Undefined { .. }, Outcome::OutOfFuel)
         | (Outcome::OutOfFuel, Outcome::OutOfFuel | Outcome::Returned(_) | Outcome::Trapped(_)) => {
             return OutcomeVerdict::Inconclusive;
         }
@@ -414,6 +433,7 @@ pub fn validate_equivalence<A: Allocator + Copy>(
     let Some(abi) = check_compatible_abi(before, after, alloc) else {
         return ValidationReport {
             cases_checked: 0,
+            inconclusive_cases: 0,
             exhaustive: false,
             counterexample: Some(Counterexample {
                 args: Vec::new_in(alloc),
@@ -440,12 +460,16 @@ pub fn validate_equivalence<A: Allocator + Copy>(
         total_domain = total_domain.and_then(|acc| card.and_then(|c| acc.checked_mul(c)));
     }
 
-    let mut cases_checked: u64 = 0;
+    let mut report = ValidationReport {
+        cases_checked: 0,
+        inconclusive_cases: 0,
+        exhaustive: false,
+        counterexample: None,
+    };
 
     // 1. Exhaustive bit-vector mode: evaluate EVERY SINGLE input bit pattern!
     if let Some(total) = total_domain {
         if total <= u128::from(opts.max_exhaustive_inputs) {
-            let mut all_conclusive = true;
             for idx in 0..total {
                 let mut rem = idx;
                 for i in (0..n_params).rev() {
@@ -457,8 +481,7 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                     set_at(args_vals.as_mut_slice(), i, Val::Int(u128::from(v)));
                     rem >>= bits;
                 }
-                cases_checked += 1;
-                match eval_pair(
+                if report.record(eval_pair(
                     before,
                     after,
                     args_u64.as_slice(),
@@ -466,39 +489,34 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                     abi.ret_bits,
                     opts,
                     alloc,
-                ) {
-                    EvalOutcome::Equivalent => {}
-                    EvalOutcome::Inconclusive => all_conclusive = false,
-                    EvalOutcome::Counterexample(ce) => {
-                        return ValidationReport {
-                            cases_checked,
-                            exhaustive: false,
-                            counterexample: Some(ce),
-                        };
-                    }
+                )) {
+                    return report;
                 }
             }
-            return ValidationReport {
-                cases_checked,
-                exhaustive: all_conclusive,
-                counterexample: None,
-            };
+            report.exhaustive = report.is_valid();
+            return report;
         }
     }
 
     // 2. Structured SMT boundary cartesian suite for wider bit-vector domains.
-    let mut domains: Vec<Vec<u64, A>, A> = Vec::with_capacity_in(n_params, alloc);
-    let mut cart_total: Option<u64> = Some(1u64);
-    for &bits in abi.param_bits.as_slice() {
-        let dom = boundary_values_for_width(bits, alloc);
-        cart_total = cart_total
-            .and_then(|acc| u64::try_from(dom.len()).ok().and_then(|n| acc.checked_mul(n)));
-        domains.push(dom);
-    }
+    {
+        let mut domains: Vec<Vec<u64, A>, A> = Vec::with_capacity_in(n_params, alloc);
+        let mut cart_total = 1u64;
+        for &bits in abi.param_bits.as_slice() {
+            let dom = boundary_values_for_width(bits, alloc);
+            let Ok(size) = u64::try_from(dom.len()) else {
+                return report;
+            };
+            let Some(total) = cart_total.checked_mul(size) else {
+                // An unrepresentable suite is inconclusive, even with no random samples.
+                return report;
+            };
+            cart_total = total;
+            domains.push(dom);
+        }
 
-    if let Some(total) = cart_total {
-        if total <= MAX_BOUNDARY_CASES {
-            for idx in 0..total {
+        if cart_total <= MAX_BOUNDARY_CASES {
+            for idx in 0..cart_total {
                 let mut rem = idx;
                 for i in (0..n_params).rev() {
                     let Some(dom) = domains.get(i) else {
@@ -516,8 +534,7 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                     set_at(args_u64.as_mut_slice(), i, v);
                     set_at(args_vals.as_mut_slice(), i, Val::Int(u128::from(v)));
                 }
-                cases_checked += 1;
-                if let EvalOutcome::Counterexample(ce) = eval_pair(
+                if report.record(eval_pair(
                     before,
                     after,
                     args_u64.as_slice(),
@@ -525,12 +542,8 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                     abi.ret_bits,
                     opts,
                     alloc,
-                ) {
-                    return ValidationReport {
-                        cases_checked,
-                        exhaustive: false,
-                        counterexample: Some(ce),
-                    };
+                )) {
+                    return report;
                 }
             }
         } else {
@@ -561,8 +574,7 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                     set_at(args_vals.as_mut_slice(), i, Val::Int(u128::from(v)));
                 }
                 boundary_run += 1;
-                cases_checked += 1;
-                if let EvalOutcome::Counterexample(ce) = eval_pair(
+                if report.record(eval_pair(
                     before,
                     after,
                     args_u64.as_slice(),
@@ -570,12 +582,8 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                     abi.ret_bits,
                     opts,
                     alloc,
-                ) {
-                    return ValidationReport {
-                        cases_checked,
-                        exhaustive: false,
-                        counterexample: Some(ce),
-                    };
+                )) {
+                    return report;
                 }
             }
 
@@ -604,8 +612,7 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                             set_at(args_vals.as_mut_slice(), i, Val::Int(u128::from(val)));
                         }
                         boundary_run += 1;
-                        cases_checked += 1;
-                        if let EvalOutcome::Counterexample(ce) = eval_pair(
+                        if report.record(eval_pair(
                             before,
                             after,
                             args_u64.as_slice(),
@@ -613,12 +620,8 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                             abi.ret_bits,
                             opts,
                             alloc,
-                        ) {
-                            return ValidationReport {
-                                cases_checked,
-                                exhaustive: false,
-                                counterexample: Some(ce),
-                            };
+                        )) {
+                            return report;
                         }
                     }
                 }
@@ -643,8 +646,7 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                     set_at(args_vals.as_mut_slice(), i, Val::Int(u128::from(v)));
                 }
                 boundary_run += 1;
-                cases_checked += 1;
-                if let EvalOutcome::Counterexample(ce) = eval_pair(
+                if report.record(eval_pair(
                     before,
                     after,
                     args_u64.as_slice(),
@@ -652,12 +654,8 @@ pub fn validate_equivalence<A: Allocator + Copy>(
                     abi.ret_bits,
                     opts,
                     alloc,
-                ) {
-                    return ValidationReport {
-                        cases_checked,
-                        exhaustive: false,
-                        counterexample: Some(ce),
-                    };
+                )) {
+                    return report;
                 }
             }
         }
@@ -693,8 +691,7 @@ pub fn validate_equivalence<A: Allocator + Copy>(
             set_at(args_u64.as_mut_slice(), i, v);
             set_at(args_vals.as_mut_slice(), i, Val::Int(u128::from(v)));
         }
-        cases_checked += 1;
-        if let EvalOutcome::Counterexample(ce) = eval_pair(
+        if report.record(eval_pair(
             before,
             after,
             args_u64.as_slice(),
@@ -702,20 +699,12 @@ pub fn validate_equivalence<A: Allocator + Copy>(
             abi.ret_bits,
             opts,
             alloc,
-        ) {
-            return ValidationReport {
-                cases_checked,
-                exhaustive: false,
-                counterexample: Some(ce),
-            };
+        )) {
+            return report;
         }
     }
 
-    ValidationReport {
-        cases_checked,
-        exhaustive: false,
-        counterexample: None,
-    }
+    report
 }
 
 /// Exhaustively proves bit-for-bit equivalence of any 1-input (`256` states) or 2-input
@@ -749,6 +738,7 @@ pub fn prove_i8_rewrite_exact<A: Allocator + Copy>(
     if valid_i8_params(before).is_none() || valid_i8_params(before) != valid_i8_params(after) {
         return ValidationReport {
             cases_checked: 0,
+            inconclusive_cases: 0,
             exhaustive: false,
             counterexample: Some(Counterexample {
                 args: Vec::new_in(alloc),
@@ -819,6 +809,27 @@ mod tests {
     }
 
     #[test]
+    fn overflowing_boundary_product_cannot_validate_zero_cases() {
+        let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
+        let params = [Param::of(Ty::I64); 16];
+        let sig = b.sig(Conv::C, Variadic::No, &params, &[]);
+        b.set_signature(sig);
+        let entry = b.create_block(BlockKind::Normal);
+        b.begin(entry);
+        for _ in &params {
+            b.param(Ty::I64);
+        }
+        b.ret(&[]);
+        let func = b.finish_checked().unwrap();
+        let opts = ValidationOpts { random_samples: 0, ..ValidationOpts::default_fast() };
+        let report = validate_equivalence(func.view(), func.view(), opts, TestHeap);
+        assert_eq!(report.cases_checked, 0);
+        assert!(report.counterexample.is_none());
+        assert!(!report.is_valid());
+        assert!(!report.is_proven_exhaustive());
+    }
+
+    #[test]
     fn exhausted_fuel_cannot_prove_an_i8_rewrite() {
         let before = build_i8_unary(|b, x| {
             let body = b.create_block(BlockKind::Normal);
@@ -842,6 +853,12 @@ mod tests {
         assert!(!limited.exhaustive);
         assert!(!limited.is_proven_exhaustive());
         assert!(limited.counterexample.is_none());
+        assert!(!limited.is_valid());
+
+        let target_limited = prove_i8_rewrite_exact(after.view(), before.view(), 10, TestHeap);
+        assert_eq!(target_limited.inconclusive_cases, 256);
+        assert!(target_limited.counterexample.is_none());
+        assert!(!target_limited.is_valid());
 
         let full = prove_i8_rewrite_exact(before.view(), after.view(), 10_000, TestHeap);
         let ce = full.counterexample.expect("x + 1 differs from 42 at x = 0");

@@ -25,6 +25,7 @@ use super::{EvalError, Memory, Outcome, Run, Val};
 use crate::{
     Block, Op, View,
     func::{RefId, RefKind},
+    op::CallKind,
 };
 
 /// Moved to [`crate::body`] (one home: the inliner runs in a build, the evaluator only in tests).
@@ -53,9 +54,9 @@ pub(super) struct Frame<'a, A: Allocator> {
     call: usize,
 }
 
-/// Where a run goes when a body's terminator ends it.
+/// Where the run continues after an instruction, or how it ends.
 pub(super) enum Resume<A: Allocator> {
-    /// A caller's instruction: the one after its call.
+    /// The next instruction in the active frame.
     At(usize),
     /// The run is over.
     Done(Outcome<A>),
@@ -160,13 +161,8 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         Ok(first)
     }
 
-    /// The running body ended with `outcome`: a return goes back to the caller waiting, if
-    /// any, with its value; anything else, or the root's return, ends the run.
-    pub(super) fn resume(&mut self, outcome: Outcome<A>) -> Result<Resume<A>, EvalError> {
-        let returned = match outcome {
-            Outcome::Returned(returned) => returned,
-            other => return Ok(Resume::Done(other)),
-        };
+    /// Pass the returned values to the waiting caller, or finish the run at the root.
+    pub(super) fn resume(&mut self, returned: Vec<Val, A>) -> Result<Resume<A>, EvalError> {
         let Some(caller) = self.frames.pop() else { return Ok(Resume::Done(Outcome::Returned(returned))) };
         let Frame { body, view, values, base, call } = caller;
         self.memory.close(self.base);
@@ -177,12 +173,16 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         let op = self.view.op(call);
         let mut o = self.view.operands(call);
         // A direct call's callee is a reference; an indirect call's a value (eval/data.rs).
-        match op {
-            Op::CallIndirect => {
+        match op.call_kind() {
+            CallKind::IndirectCall => {
                 let _callee = o.value();
             }
-            _ => {
+            CallKind::DirectCall => {
                 let _reference = o.reference();
+            }
+            CallKind::None | CallKind::DirectInvoke | CallKind::IndirectInvoke
+            | CallKind::DirectTailCall | CallKind::IndirectTailCall => {
+                return Err(EvalError::Unsupported { inst: call, op, what: "a caller waiting at a non-call instruction" });
             }
         }
         let want = self.view.sig(o.sig()).rets.len();
@@ -196,7 +196,7 @@ impl<'a, A: Allocator + Clone> Run<'a, A> {
         match returned[..] {
             [] => {}
             [value] => self.values[call] = Some(value),
-            _ => {
+            [_, _, ..] => {
                 let Ok(at) = u32::try_from(self.tuples.len()) else {
                     return Err(EvalError::Unsupported { inst: call, op, what: "more call values over one run than it numbers" });
                 };

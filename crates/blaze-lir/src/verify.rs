@@ -719,10 +719,7 @@ pub fn sole_switch_default(view: &View<'_>, block: Block) -> Option<Value> {
             }
         }
     }
-    match reached {
-        1 => scrutinee,
-        _ => None,
-    }
+    if reached == 1 { scrutinee } else { None }
 }
 
 /// The block of each instruction, by layout.
@@ -882,6 +879,10 @@ fn semantics<A: Allocator>(view: &View<'_>, alloc: &A) -> Result {
     Ok(())
 }
 
+const UNIFORM: u8 = 0;
+const SUBGROUP: u8 = 1;
+const VARYING: u8 = 2;
+
 /// Verifies GPU-specific structural/semantic rules and post-dominator convergence for a
 /// `Conv::Gpu*` function (Rule 74: single proof gate inside `verify_in`).
 ///
@@ -897,9 +898,6 @@ pub(crate) fn verify_gpu_function<A: Allocator>(
 ) -> Result {
     let is_fragment = own_conv == Some(Conv::GpuFragment);
     let is_device_helper = own_conv == Some(Conv::GpuDevice);
-    const UNIFORM: u8 = 0;
-    const SUBGROUP: u8 = 1;
-    const VARYING: u8 = 2;
     let mut val_level = Vec::with_capacity_in(view.len(), alloc);
     val_level.resize(view.len(), UNIFORM);
     let mut required = Vec::new_in(alloc);
@@ -985,10 +983,21 @@ pub(crate) fn verify_gpu_function<A: Allocator>(
                     val_level[at] = VARYING;
                 }
             }
+            Op::Call | Op::CallIndirect | Op::TailCall | Op::TailCallIndirect => {
+                // GPU_CONVERGENT belongs to the callee, not the caller. Neither a reference
+                // nor a signature carries its attributes. Without a verified, freely movable
+                // PURE call, assume the helper could contain a workgroup barrier.
+                if !view.flags(at).contains(Flags::PURE) {
+                    required.push((at, UNIFORM));
+                }
+                if matches!(op, Op::Call | Op::CallIndirect) {
+                    val_level[at] = VARYING;
+                }
+            }
             // Uniform operands do not imply uniform observations. Even identical atomic adds
             // to a shared counter can return a different old value in every lane.
             Op::Uninit | Op::Load | Op::MaskedLoad | Op::Gather | Op::Memcmp
-            | Op::AtomicLoad | Op::AtomicRmw | Op::Cmpxchg | Op::Call | Op::CallIndirect
+            | Op::AtomicLoad | Op::AtomicRmw | Op::Cmpxchg
             | Op::TargetIntrinsic | Op::Asm | Op::AsmBr | Op::RayQuery => val_level[at] = VARYING,
             Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst | Op::Null | Op::Add
             | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem
@@ -1010,7 +1019,7 @@ pub(crate) fn verify_gpu_function<A: Allocator>(
             | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax | Op::ReduceFadd
             | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask | Op::MaskedStore
             | Op::Scatter | Op::Project | Op::Jump | Op::Br | Op::Switch | Op::Return
-            | Op::Unreachable | Op::Trap | Op::TailCall | Op::TailCallIndirect | Op::AddrSpaceCast => {}
+            | Op::Unreachable | Op::Trap | Op::AddrSpaceCast => {}
         }
     }
     if skip_convergence_plant || required.is_empty() {
@@ -1018,186 +1027,131 @@ pub(crate) fn verify_gpu_function<A: Allocator>(
     }
     let mut blk_level = Vec::with_capacity_in(view.blocks(), alloc);
     blk_level.resize(view.blocks(), UNIFORM);
-    verify_gpu_convergence(view, cfg, alloc, &mut val_level, &mut blk_level);
+    verify_gpu_convergence(view, cfg, of, alloc, &mut val_level, &mut blk_level);
     for &(at, req) in &required {
         let b = of[at];
         if cfg.is_reachable(b) && blk_level[b as usize] > req {
             return Err(inst(view, at, "a convergent GPU operation inside divergent control flow"));
         }
+        if cfg.is_reachable(b) && matches!(view.op(at), Op::CallIndirect | Op::TailCallIndirect) {
+            let callee = view.operands(at).value();
+            if val_level[callee.index()] > req {
+                return Err(inst(view, at, "a potentially convergent GPU call with a divergent callee"));
+            }
+        }
     }
     Ok(())
 }
 
-/// Post-dominator convergence verification for GPU functions, reusing
-/// [`CfgAnalysis::build_postdom`].
-///
-/// Tracks 3-level uniformity (`0 = Uniform`, `1 = SubgroupUniform`, `2 = Varying`) across SSA
-/// values and control-dependence regions of non-uniform branches.
+/// Next unvisited ancestor on a postdominator path. Path compression lets overlapping
+/// dependence regions share work even when their reconvergence points differ.
+fn unvisited_postdom(next: &mut [u32], mut b: u32) -> u32 {
+    while next[b as usize] != b {
+        let parent = next[b as usize];
+        let grandparent = next[parent as usize];
+        next[b as usize] = grandparent;
+        b = grandparent;
+    }
+    b
+}
+
+/// Solve max-only dependencies strongest first. Once reached, a node already has its final
+/// level, including in loops. A terminator's level represents divergence on its outgoing
+/// edges (an asm_br result is already varying).
 fn verify_gpu_convergence<A: Allocator>(
     view: &View<'_>,
     cfg: &CfgAnalysis<&A>,
+    of: &[u32],
     alloc: &A,
     val_level: &mut [u8],
     blk_level: &mut [u8],
 ) {
-    let n_insts = view.len();
-    let n_blocks = view.blocks();
-    let postdom = CfgAnalysis::build_postdom(view, alloc);
-    let mut propagated = Vec::with_capacity_in(n_blocks, alloc);
-    propagated.resize(n_blocks, 0u8);
-
-    // Bounded monotone RPO fixpoint (Rule 18): each value/block can rise at most twice (0 -> 1 -> 2).
-    let max_rounds = (n_blocks + n_insts).saturating_mul(2).saturating_add(4);
-    let mut work: Vec<u32, &A> = Vec::new_in(alloc);
-    let mut visited: Vec<u32, &A> = Vec::with_capacity_in(n_blocks, alloc);
-    visited.resize(n_blocks, 0u32);
-    let mut stamp = 0u32;
-
-    for _ in 0..max_rounds {
-        let mut changed = false;
-
-        // 1. Propagate value uniformities along SSA defs and CFG edge arguments in RPO order.
-        for &b_u32 in &cfg.rpo {
-            let b = b_u32 as usize;
-            let range = view.block(Block(b_u32));
-            for at in range.start..range.end {
-                let op = view.op(at);
-                if matches!(
-                    op,
-                    Op::Param
-                        | Op::Iconst
-                        | Op::IconstWide
-                        | Op::Fconst
-                        | Op::FconstWide
-                        | Op::Vconst
-                        | Op::Null
-                        | Op::Uninit
-                        | Op::GpuBuiltin
-                ) {
-                    continue;
-                }
-                if op == Op::SubgroupOp {
-                    if let Some(kind) = SubgroupKind::from_word(view.operands(at).imm()) {
-                        match kind {
-                            SubgroupKind::Ballot
-                            | SubgroupKind::ReduceAdd
-                            | SubgroupKind::ReduceMin
-                            | SubgroupKind::ReduceMax
-                            | SubgroupKind::BroadcastFirst => continue,
-                            SubgroupKind::Elect
-                            | SubgroupKind::PrefixAdd
-                            | SubgroupKind::Shuffle
-                            | SubgroupKind::ShuffleXor => {}
-                        }
-                    }
-                }
-                let ty = Ty(view.tys[at]);
-                if ty.is_none() {
-                    continue;
-                }
-                let mut lvl = val_level[at];
-                let info = op.info();
-                match info.layout {
-                    Layout::None => {}
-                    Layout::Data(Field::Value) => {
-                        let v = view.data[at] as usize;
-                        lvl = lvl.max(val_level[v]);
-                    }
-                    Layout::Data(_) => {}
-                    Layout::Extra(fields) => {
-                        let words = &view.extra[view.data[at] as usize..];
-                        let mut visit = |w: Word| -> core::result::Result<(), ()> {
-                            if let Word::Value(v) = w {
-                                lvl = lvl.max(val_level[v as usize]);
-                            }
-                            Ok(())
-                        };
-                        let _ = walk(words, fields, ty, view.tys, &mut visit);
-                    }
-                }
-                if lvl > val_level[at] {
-                    val_level[at] = lvl;
-                    changed = true;
-                }
-            }
-            // Propagate edge argument uniformities into target block parameters.
-            // For `Br` / `Switch`, join with `branch_lvl` (not just `b_lvl`) so direct divergent
-            // branches to merge blocks taint target block parameters.
-            let term = view.terminator(Block(b_u32));
-            let term_op = view.op(term);
-            let b_lvl = blk_level[b];
-            // An asm label can be selected using lane-local state invisible to SSA.
-            let branch_lvl = if term_op == Op::AsmBr {
-                val_level[term]
-            } else if matches!(term_op, Op::Br | Op::Switch) {
-                let mut o = view.operands(term);
-                let cond = o.value();
-                val_level[cond.index()].max(b_lvl)
-            } else {
-                b_lvl
-            };
-            edges(view, term, |edge| {
-                if let EdgeKind::Plain(args) = edge.kind {
-                    let params = view.params(edge.to);
-                    for (arg, param_at) in args.iter().zip(params) {
-                        let next = val_level[arg.index()].max(branch_lvl);
-                        if next > val_level[param_at] {
-                            val_level[param_at] = next;
-                            changed = true;
-                        }
-                    }
-                }
-            });
-            // 2. Propagate control-dependence divergence from non-uniform branches using postdom.
-            // The region is fixed by the CFG. Revisit it only when its source level rises,
-            // at most twice per branch, independently of the number of SSA rounds.
-            if matches!(term_op, Op::Br | Op::Switch | Op::AsmBr) && branch_lvl > propagated[b] {
-                propagated[b] = branch_lvl;
-                // If `b` itself or ANY successor of `b` cannot reach `virtual_exit` (exit-less
-                // loop/SCC), `postdom.idom(b)` ignores the non-terminating arm and would falsely
-                // treat the other branch as post-dominating `b`. Treat reconvergence as `NONE` so
-                // every block reachable from any successor is tainted with `branch_lvl`.
-                let has_non_terminating_succ = !postdom.is_reachable(b_u32)
-                    || cfg.succs(b_u32).iter().any(|&s| !postdom.is_reachable(s));
-                let ipdom = if has_non_terminating_succ { NONE } else { postdom.idom(b_u32) };
-
-                stamp = stamp.wrapping_add(1);
-                if stamp == 0 {
-                    visited.fill(0);
-                    stamp = 1;
-                }
-                work.clear();
-                for &succ in cfg.succs(b_u32) {
-                    if succ != ipdom && (succ as usize) < n_blocks && visited[succ as usize] != stamp {
-                        visited[succ as usize] = stamp;
-                        work.push(succ);
-                    }
-                }
-                while let Some(c) = work.pop() {
-                    if branch_lvl > blk_level[c as usize] {
-                        blk_level[c as usize] = branch_lvl;
-                        changed = true;
-                    }
-                    for &s in cfg.succs(c) {
-                        if s != ipdom && (s as usize) < n_blocks && visited[s as usize] != stamp {
-                            visited[s as usize] = stamp;
-                            work.push(s);
-                        }
-                    }
-                }
-                // Block parameters at the reconvergence merge receive divergent values.
-                if (ipdom as usize) < n_blocks {
-                    for p in view.params(Block(ipdom)) {
-                        if branch_lvl > val_level[p] {
-                            val_level[p] = branch_lvl;
-                            changed = true;
-                        }
-                    }
-                }
+    let mut first = Vec::from_elem_in(usize::MAX, view.len(), alloc);
+    let mut uses = Vec::new_in(alloc);
+    let mut link = |def: usize, user: usize| {
+        uses.push((user, first[def]));
+        first[def] = uses.len() - 1;
+    };
+    for &b in &cfg.rpo {
+        let block = Block(b);
+        let term = view.terminator(block);
+        for at in view.block(block).start..term {
+            // Fixed floors include subgroup reductions/broadcasts: their operands may
+            // vary without making the result vary within the subgroup. Shuffles start
+            // uniform and inherit their operands' levels.
+            if val_level[at] == UNIFORM && !Ty(view.tys[at]).is_none() {
+                view.each_value(at, |def| link(def as usize, at));
             }
         }
-        if !changed {
-            break;
+        if matches!(view.op(term), Op::Br | Op::Switch) {
+            link(view.operands(term).value().index(), term);
+        }
+        // Use actual edges, including parallel edges with different arguments. At a
+        // merge the incoming control selects the parameters even if all args are literals.
+        edges(view, term, |edge| {
+            if let EdgeKind::Plain(args) = edge.kind {
+                let start = view.block(edge.to).start;
+                for (i, arg) in args.iter().enumerate() {
+                    link(arg.index(), start + i);
+                    link(term, start + i);
+                }
+            }
+        });
+    }
+
+    let postdom = CfgAnalysis::build_postdom(view, alloc);
+    let exit = view.blocks() as u32;
+    let mut next = Vec::with_capacity_in(postdom.blocks, alloc);
+    for b in 0..postdom.blocks {
+        next.push(b as u32);
+    }
+    let mut work = Vec::new_in(alloc);
+    for level in [VARYING, SUBGROUP] {
+        for (at, &seed) in val_level.iter().enumerate() {
+            if seed == level && cfg.is_reachable(of[at]) {
+                work.push(at);
+            }
+        }
+        while let Some(at) = work.pop() {
+            let mut edge = first[at];
+            while edge != usize::MAX {
+                let (user, following) = uses[edge];
+                if val_level[user] < level {
+                    val_level[user] = level;
+                    work.push(user);
+                }
+                edge = following;
+            }
+            let b = of[at];
+            if at != view.terminator(Block(b)) {
+                continue;
+            }
+            // Direct control dependence is the path from each successor up to (but
+            // excluding) ipdom(b). The worklist propagates transitive dependence via
+            // the newly marked blocks' terminators. A jump normally has an empty path.
+            // If an arm cannot exit, postdom ignores it: do not assume any reconvergence.
+            // Inside an exitless SCC even jumps must forward divergence to their successor.
+            let succs = cfg.succs(b);
+            let stop = if succs.iter().any(|&s| !postdom.is_reachable(s)) {
+                exit
+            } else {
+                postdom.idom(b)
+            };
+            for &succ in succs {
+                let mut c = unvisited_postdom(&mut next, succ);
+                // Compression can skip the stop itself. Stop at any ancestor of it.
+                while c != exit && !postdom.dominates(c, stop) {
+                    blk_level[c as usize] = level;
+                    let term = view.terminator(Block(c));
+                    if val_level[term] < level {
+                        val_level[term] = level;
+                        work.push(term);
+                    }
+                    let parent = postdom.idom(c);
+                    next[c as usize] = if parent == NONE { exit } else { parent };
+                    c = unvisited_postdom(&mut next, c);
+                }
+            }
         }
     }
 }
@@ -1840,6 +1794,54 @@ mod tests {
         let err = verify_in(f.view(), TestHeap).unwrap_err();
         assert!(matches!(err.at, At::Inst { op: name, .. } if name == op.name()), "{err}");
         err
+    }
+
+    #[test]
+    fn parallel_edges_taint_params_but_reconverge_for_helper_calls() {
+        for flags in [Flags::NONE, Flags::PURE] {
+            let mut b = begin_void(Conv::GpuKernel);
+            let merge = b.create_block(BlockKind::Normal);
+            let guarded = b.create_block(BlockKind::Normal);
+            let exit = b.create_block(BlockKind::Normal);
+            let helper = b.reference(RefKind::Func, 0);
+            let sig = b.sig(Conv::GpuDevice, Variadic::No, &[], &[]);
+            let lane = b.gpu_builtin(Ty::I32, GpuBuiltinKind::SubgroupLane);
+            let zero = b.iconst(Ty::I32, 0);
+            let one = b.iconst(Ty::I32, 1);
+            let cond = b.icmp(IntCond::Eq, lane, zero);
+            b.br(Flags::NONE, cond, (merge, &[one]), (merge, &[zero]));
+            b.begin(merge);
+            let chosen = b.param(Ty::I32);
+            b.call(Flags::NONE, helper, sig, &[]);
+            let guard = b.icmp(IntCond::Eq, chosen, one);
+            b.br(Flags::NONE, guard, (guarded, &[]), (exit, &[]));
+            b.begin(guarded);
+            b.call(flags, helper, sig, &[]);
+            b.jump((exit, &[]));
+            b.begin(exit);
+            b.ret(&[]);
+            if flags.contains(Flags::PURE) {
+                b.finish_checked().unwrap();
+            } else {
+                rejected_at(b, Op::Call);
+            }
+        }
+    }
+
+    #[test]
+    fn exitless_arm_prevents_reconvergence_at_tail_call() {
+        let mut b = begin_void(Conv::GpuKernel);
+        let spin = b.create_block(BlockKind::Normal);
+        let exit = b.create_block(BlockKind::Normal);
+        let helper = b.reference(RefKind::Func, 0);
+        let sig = b.sig(Conv::GpuDevice, Variadic::No, &[], &[]);
+        let cond = b.subgroup_op(Ty::I1, SubgroupKind::Elect, &[]);
+        b.br(Flags::NONE, cond, (spin, &[]), (exit, &[]));
+        b.begin(spin);
+        b.jump((spin, &[]));
+        b.begin(exit);
+        b.tail_call(Flags::NONE, helper, sig, &[]);
+        rejected_at(b, Op::TailCall);
     }
 
     #[test]

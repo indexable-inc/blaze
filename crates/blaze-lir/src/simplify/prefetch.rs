@@ -2,8 +2,8 @@
 //! Builders (`build_swisstable_probe_16b`, `build_fast_utoa_u64`).
 //!
 //! 1. **Software-Pipelined Hardware Prefetcher (`insert_software_prefetch`)**: detects counted
-//!    loops (`for i in init..n`) containing indirect/gather loads (`idx = table[i]; val =
-//!    data[idx * scale]`) or strided loads (`data[i * stride]`), registers the
+//!    loops (`for i in init..n`) containing strided loads (`data[i * stride]`), including
+//!    the index stream of an indirect load (`data[table[i]]`), registers the
 //!    `"blaze.prefetch.r1"` target intrinsic, and inserts clamped lookahead prefetches
 //!    (`i_pf = i + umin(lookahead, n - 1 - i)`) at the top of the loop body. For pointer chains,
 //!    hint the next node as soon as the original link load completes. Skip cold loops.
@@ -67,11 +67,6 @@ fn at_u8(s: &[u8], i: usize) -> u8 {
     s.get(i).copied().unwrap_or(0)
 }
 
-#[inline]
-fn at_bool(s: &[bool], i: usize) -> bool {
-    s.get(i).copied().unwrap_or(false)
-}
-
 /// Linear byte-offset scaling applied to an index value.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum IndexScale {
@@ -83,33 +78,12 @@ enum IndexScale {
     Mul(u64),
 }
 
-/// Optional integer widening between a loaded table index and its byte-offset scaling.
+/// Address of a strided load inside a counted loop body.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum ExtKind {
-    None,
-    Zext,
-    Sext,
-}
-
-/// A strided load `Load(PtrAdd(base, iv * scale), load_off)` inside a counted loop body.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct StridedLoad {
-    load_inst: u32,
     base: u32,
     scale: IndexScale,
     load_off: i32,
-    elem_ty: Ty,
-}
-
-/// An indirect/gather load `Load(PtrAdd(data_base, scale(ext(table[i]))), data_load_off)`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-struct GatherLoad {
-    table_idx: usize,
-    data_base: u32,
-    ext: ExtKind,
-    scale_ty: Ty,
-    data_scale: IndexScale,
-    data_load_off: i32,
 }
 
 /// Prefetch plan attached to a single counted loop body.
@@ -118,7 +92,6 @@ struct LoopPrefetchPlan<A: Allocator> {
     bound: u32,
     lookahead_delta: u64,
     strided: Vec<StridedLoad, A>,
-    gathers: Vec<GatherLoad, A>,
     /// Original loads of loop-carried successor pointers, in body order.
     links: Vec<usize, A>,
 }
@@ -129,98 +102,25 @@ fn decompose_iv_scale(view: &View<'_>, val: u32, iv: u32) -> Option<IndexScale> 
         return Some(IndexScale::Unit);
     }
     let vi = to_idx(val);
-    match view.op(vi) {
-        Op::Shl => {
-            let at = to_idx(at_u32(view.data, vi));
-            let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-            if lhs == iv {
-                let k = Narrow.const_u64(view, to_idx(rhs))?;
-                if k < 64 {
-                    return Some(if k == 0 { IndexScale::Unit } else { IndexScale::Shl(k) });
-                }
-            }
-            None
-        }
-        Op::Mul => {
-            let at = to_idx(at_u32(view.data, vi));
-            let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-            if lhs == iv {
-                let c = Narrow.const_u64(view, to_idx(rhs))?;
-                if c >= 1 {
-                    return Some(if c == 1 { IndexScale::Unit } else { IndexScale::Mul(c) });
-                }
-            } else if rhs == iv {
-                let c = Narrow.const_u64(view, to_idx(lhs))?;
-                if c >= 1 {
-                    return Some(if c == 1 { IndexScale::Unit } else { IndexScale::Mul(c) });
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-/// Checks whether `val` is derived from one of `strided` loads via optional `zext`/`sext` and
-/// optional `shl`/`mul` scaling.
-fn decompose_gather_offset(
-    view: &View<'_>,
-    val: u32,
-    strided: &[StridedLoad],
-) -> Option<(usize, ExtKind, Ty, IndexScale)> {
-    let vi = to_idx(val);
-    let scale_ty = Ty(at_u16(view.tys, vi));
-    if !scale_ty.is_scalar() || !scale_ty.is_int() {
+    let op = view.op(vi);
+    if op != Op::Shl && op != Op::Mul {
         return None;
     }
-
-    // Strip optional outer `shl` or `mul` by constant.
-    let (inner, data_scale) = match view.op(vi) {
-        Op::Shl => {
-            let at = to_idx(at_u32(view.data, vi));
-            let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-            if let Some(k) = Narrow.const_u64(view, to_idx(rhs)).filter(|&k| k < 64) {
-                (lhs, if k == 0 { IndexScale::Unit } else { IndexScale::Shl(k) })
-            } else {
-                (val, IndexScale::Unit)
-            }
-        }
-        Op::Mul => {
-            let at = to_idx(at_u32(view.data, vi));
-            let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-            if let Some(c) = Narrow.const_u64(view, to_idx(rhs)).filter(|&c| c >= 1) {
-                (lhs, if c == 1 { IndexScale::Unit } else { IndexScale::Mul(c) })
-            } else if let Some(c) = Narrow.const_u64(view, to_idx(lhs)).filter(|&c| c >= 1) {
-                (rhs, if c == 1 { IndexScale::Unit } else { IndexScale::Mul(c) })
-            } else {
-                (val, IndexScale::Unit)
-            }
-        }
-        _ => (val, IndexScale::Unit),
-    };
-
-    // Strip optional `zext` / `sext`.
-    let inner_i = to_idx(inner);
-    let (src, ext) = match view.op(inner_i) {
-        Op::Zext => (at_u32(view.data, inner_i), ExtKind::Zext),
-        Op::Sext => (at_u32(view.data, inner_i), ExtKind::Sext),
-        _ => (inner, ExtKind::None),
-    };
-
-    // Strided loads are appended in increasing instruction order.
-    let table_idx = strided.binary_search_by_key(&src, |s| s.load_inst).ok()?;
-    let tbl = strided.get(table_idx)?;
-    if !tbl.elem_ty.is_scalar() || !tbl.elem_ty.is_int() {
+    let at = to_idx(at_u32(view.data, vi));
+    let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+    let factor = if lhs == iv {
+        rhs
+    } else if op == Op::Mul && rhs == iv {
+        lhs
+    } else {
         return None;
+    };
+    let c = Narrow.const_u64(view, to_idx(factor))?;
+    if op == Op::Shl {
+        (c < 64).then_some(if c == 0 { IndexScale::Unit } else { IndexScale::Shl(c) })
+    } else {
+        (c >= 1).then_some(if c == 1 { IndexScale::Unit } else { IndexScale::Mul(c) })
     }
-    Some((table_idx, ext, scale_ty, data_scale))
-}
-
-fn push_load<A: Allocator>(func: &mut Func<A>, ty: Ty, ptr: u32, off: i32) -> u32 {
-    let at = to_u32(func.extra.len());
-    func.extra.push(ptr);
-    func.extra.push(off.cast_unsigned());
-    push_inst(func, Op::Load, Flags::NONE, ty, at, 0)
 }
 
 fn push_prefetch<A: Allocator>(func: &mut Func<A>, intrinsic: IntrinsicId, ptr: u32) -> u32 {
@@ -231,16 +131,16 @@ fn push_prefetch<A: Allocator>(func: &mut Func<A>, intrinsic: IntrinsicId, ptr: 
     push_inst(func, Op::TargetIntrinsic, Flags::NONE, Ty::NONE, at, 0)
 }
 
-fn emit_scaled_offset<A: Allocator>(func: &mut Func<A>, idx: u32, ty: Ty, scale: IndexScale) -> u32 {
+fn emit_scaled_offset<A: Allocator>(func: &mut Func<A>, idx: u32, scale: IndexScale) -> u32 {
     match scale {
         IndexScale::Unit => idx,
         IndexScale::Shl(k) => {
-            let ck = push_iconst(func, ty, k);
-            push_bin(func, Op::Shl, Flags::NONE, ty, idx, ck)
+            let ck = push_iconst(func, Ty::I64, k);
+            push_bin(func, Op::Shl, Flags::NONE, Ty::I64, idx, ck)
         }
         IndexScale::Mul(c) => {
-            let cc = push_iconst(func, ty, c);
-            push_bin(func, Op::Mul, Flags::NONE, ty, idx, cc)
+            let cc = push_iconst(func, Ty::I64, c);
+            push_bin(func, Op::Mul, Flags::NONE, Ty::I64, idx, cc)
         }
     }
 }
@@ -341,8 +241,9 @@ pub(super) fn ensure_prefetch_intrinsic<A: Allocator>(func: &mut Func<A>) -> Int
 }
 
 /// Inserts software-pipelined L1 read prefetches (`"blaze.prefetch.r1"`) into non-cold counted
-/// loops. Strided and gather lookahead is bounded by the remaining index distance. Pointer
-/// chains look one link ahead without speculating a load.
+/// loops. Clamp strided hints to the remaining index distance. A clamp proves neither
+/// initialization nor lifetime, so never load a future gather index. Pointer chains
+/// use the original link load.
 pub fn insert_software_prefetch<A: Allocator + Copy>(
     view: View<'_>,
     lookahead: u64,
@@ -412,12 +313,15 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
             vi >= hparams.start && vi < hparams.end && Ty(at_u16(view.tys, vi)) == Ty::I64
         };
         let (iv, bound, body) = match icond {
-            IntCond::Ult | IntCond::Slt if is_hdr_i64_param(lhs) => (lhs, rhs, t_blk),
-            IntCond::Ugt | IntCond::Sgt if is_hdr_i64_param(rhs) => (rhs, lhs, t_blk),
-            IntCond::Uge | IntCond::Sge if is_hdr_i64_param(lhs) => (lhs, rhs, e_blk),
-            IntCond::Ule | IntCond::Sle if is_hdr_i64_param(rhs) => (rhs, lhs, e_blk),
-            _ => continue,
+            IntCond::Ult | IntCond::Slt => (lhs, rhs, t_blk),
+            IntCond::Ugt | IntCond::Sgt => (rhs, lhs, t_blk),
+            IntCond::Uge | IntCond::Sge => (lhs, rhs, e_blk),
+            IntCond::Ule | IntCond::Sle => (rhs, lhs, e_blk),
+            IntCond::Eq | IntCond::Ne => continue,
         };
+        if !is_hdr_i64_param(iv) {
+            continue;
+        }
 
         let body_i = to_idx(body);
         // The loop can enter on either arm of the branch. Respect even an unlikely edge
@@ -497,12 +401,11 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
             continue;
         }
 
-        // Scan `body` for strided loads `table[i * stride]` and gather loads `data[table[i] * scale]`.
-        let mut strided: Vec<StridedLoad, A> = Vec::new_in(alloc);
-        let mut gathers: Vec<GatherLoad, A> = Vec::new_in(alloc);
-        let mut links = Vec::new_in(alloc);
-        let mut gather_keys: Set<(usize, u32, ExtKind, IndexScale, i32), FixedState, A> =
+        // Deduplicate during planning, preserving the first occurrence in body order.
+        let mut strided = Vec::new_in(alloc);
+        let mut seen: Set<StridedLoad, FixedState, A> =
             Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
+        let mut links = Vec::new_in(alloc);
 
         let is_invariant_base = |base: u32| -> bool {
             let bb = at_u32(&inst_block, to_idx(base));
@@ -535,26 +438,11 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
             }
 
             if let Some(scale) = decompose_iv_scale(&view, off_v, iv) {
-                strided.push(StridedLoad {
-                    load_inst: to_u32(inst),
-                    base,
-                    scale,
-                    load_off,
-                    elem_ty: Ty(at_u16(view.tys, inst)),
-                });
-            } else if step == 1 {
-                if let Some((table_idx, ext, scale_ty, data_scale)) =
-                    decompose_gather_offset(&view, off_v, &strided)
-                {
-                    if gather_keys.insert((table_idx, base, ext, data_scale, load_off)) {
-                        gathers.push(GatherLoad {
-                            table_idx,
-                            data_base: base,
-                            ext,
-                            scale_ty,
-                            data_scale,
-                            data_load_off: load_off,
-                        });
+                let stream = StridedLoad { base, scale, load_off };
+                if seen.insert(stream) {
+                    strided.push(stream);
+                    if strided.len() == MAX_PREFETCHES_PER_LOOP {
+                        break;
                     }
                 }
             }
@@ -570,7 +458,6 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
             bound,
             lookahead_delta: lookahead.saturating_mul(step),
             strided,
-            gathers,
             links,
         }) };
     }
@@ -631,68 +518,11 @@ pub fn insert_software_prefetch<A: Allocator + Copy>(
                 &mut func, Op::Add, Flags::NONE, Ty::I64, iv_new, EmitVal::New(delta), &mut fixups,
             );
 
-            let mut strided_handled = filled(plan.strided.len(), false, &alloc);
-
-            // 1. Prioritize indirect gather prefetches (`&table[i_pf]` + `&data[table[i_pf] * scale]`).
-            for g in plan.gathers.iter() {
-                if inserted_here >= MAX_PREFETCHES_PER_LOOP {
-                    break;
-                }
-                let Some(&tbl) = plan.strided.get(g.table_idx) else {
-                    continue;
-                };
-                let tbl_base = EmitVal::resolve(&val_map, tbl.base);
-                let t_off = emit_scaled_offset(&mut func, i_pf, Ty::I64, tbl.scale);
-                let t_ptr = emit_addr_with_off(&mut func, tbl_base, t_off, tbl.load_off, &mut fixups);
-
-                if !at_bool(&strided_handled, g.table_idx) && inserted_here < MAX_PREFETCHES_PER_LOOP {
-                    push_prefetch(&mut func, prefetch_id, t_ptr);
-                    set_at(&mut strided_handled, g.table_idx, true);
-                    inserted_here += 1;
-                }
-
-                if inserted_here < MAX_PREFETCHES_PER_LOOP {
-                    let idx_pf = push_load(&mut func, tbl.elem_ty, t_ptr, 0);
-                    let idx_ext = match g.ext {
-                        ExtKind::None => idx_pf,
-                        ExtKind::Zext => {
-                            push_inst(&mut func, Op::Zext, Flags::NONE, g.scale_ty, idx_pf, 0)
-                        }
-                        ExtKind::Sext => {
-                            push_inst(&mut func, Op::Sext, Flags::NONE, g.scale_ty, idx_pf, 0)
-                        }
-                    };
-                    let d_off = emit_scaled_offset(&mut func, idx_ext, g.scale_ty, g.data_scale);
-                    let d_base = EmitVal::resolve(&val_map, g.data_base);
-                    let d_ptr = emit_addr_with_off(&mut func, d_base, d_off, g.data_load_off, &mut fixups);
-                    push_prefetch(&mut func, prefetch_id, d_ptr);
-                    inserted_here += 1;
-                }
-            }
-
-            // 2. Emit prefetches for remaining independent strided loads (deduplicated by address).
-            for (si, s) in plan.strided.iter().enumerate() {
-                if inserted_here >= MAX_PREFETCHES_PER_LOOP {
-                    break;
-                }
-                if at_bool(&strided_handled, si) {
-                    continue;
-                }
-                let dup = (0..si).any(|prev| {
-                    at_bool(&strided_handled, prev)
-                        && plan.strided.get(prev).is_some_and(|p| {
-                            p.base == s.base && p.scale == s.scale && p.load_off == s.load_off
-                        })
-                });
-                if dup {
-                    set_at(&mut strided_handled, si, true);
-                    continue;
-                }
+            for s in plan.strided.iter() {
                 let s_base = EmitVal::resolve(&val_map, s.base);
-                let s_off = emit_scaled_offset(&mut func, i_pf, Ty::I64, s.scale);
+                let s_off = emit_scaled_offset(&mut func, i_pf, s.scale);
                 let s_ptr = emit_addr_with_off(&mut func, s_base, s_off, s.load_off, &mut fixups);
                 push_prefetch(&mut func, prefetch_id, s_ptr);
-                set_at(&mut strided_handled, si, true);
                 inserted_here += 1;
             }
         }
@@ -894,7 +724,7 @@ mod tests {
     }
 
     #[test]
-    fn software_prefetch_inserts_guarded_prefetch_in_gather_loop() {
+    fn gather_prefetch_hints_only_the_index_stream_without_speculative_loads() {
         // `fn gather_sum(table: *const u64, data: *const u64, n: u64) -> u64`
         //   for i in 0..n { acc += data[table[i]]; }
         let mut b = Builder::<TestHeap, Full>::new_in(64, TestHeap);
@@ -940,10 +770,7 @@ mod tests {
         let out = insert_software_prefetch(func.view(), 4, TestHeap).unwrap();
         verify(out.func.view()).expect("prefetched gather loop must verify");
         assert_eq!(out.stats.loops_prefetched, 1);
-        assert_eq!(
-            out.stats.prefetches_inserted, 2,
-            "expected prefetches for both &table[i_pf] and &data[table[i_pf]]"
-        );
+        assert_eq!(out.stats.prefetches_inserted, 1);
 
         let v = out.func.view();
         let pf_count = (0..v.len())
@@ -953,7 +780,8 @@ mod tests {
                         == PREFETCH_READ_L1_INTRINSIC.as_bytes()
             })
             .count();
-        assert_eq!(pf_count, 2);
+        assert_eq!(pf_count, 1);
+        assert_eq!((0..v.len()).filter(|&k| v.op(k) == Op::Load).count(), 2);
 
         // Clamp the distance before the addition, even if i + lookahead would wrap.
         for distance in [4, u64::MAX] {

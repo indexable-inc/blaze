@@ -136,12 +136,21 @@ pub const VECTOR_BITS: u32 = 512;
 
 /// Numeric lanes support literal bits. Pointers carry provenance and resource
 /// handles are opaque, even when their storage width matches an integer.
-enum ScalarKind {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ScalarKind {
     None,
     Integer,
     Float,
     Pointer,
     Handle,
+}
+
+/// IEEE binary layout. The fraction excludes the implicit leading bit.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FloatFormat {
+    pub bits: u32,
+    pub exp_bits: u32,
+    pub frac_bits: u32,
 }
 
 impl Scalar {
@@ -208,7 +217,7 @@ impl Scalar {
         }
     }
 
-    const fn kind(self) -> ScalarKind {
+    pub(crate) const fn kind(self) -> ScalarKind {
         match self {
             Scalar::None => ScalarKind::None,
             Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64 | Scalar::I128 => {
@@ -217,6 +226,17 @@ impl Scalar {
             Scalar::F16 | Scalar::F32 | Scalar::F64 | Scalar::F128 => ScalarKind::Float,
             Scalar::Ptr => ScalarKind::Pointer,
             Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => ScalarKind::Handle,
+        }
+    }
+
+    pub(crate) const fn float_format(self) -> Option<FloatFormat> {
+        match self {
+            Scalar::F16 => Some(FloatFormat { bits: 16, exp_bits: 5, frac_bits: 10 }),
+            Scalar::F32 => Some(FloatFormat { bits: 32, exp_bits: 8, frac_bits: 23 }),
+            Scalar::F64 => Some(FloatFormat { bits: 64, exp_bits: 11, frac_bits: 52 }),
+            Scalar::F128 => Some(FloatFormat { bits: 128, exp_bits: 15, frac_bits: 112 }),
+            Scalar::None | Scalar::I1 | Scalar::I8 | Scalar::I16 | Scalar::I32 | Scalar::I64
+            | Scalar::I128 | Scalar::Ptr | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => None,
         }
     }
 
@@ -453,6 +473,25 @@ impl Ty {
         self.elem().bits(ptr_bits) * self.lanes()
     }
 
+    /// Width of a scalar eligible for a small copy, in bytes.
+    pub(crate) const fn small_copy_bytes(self, ptr_bits: u32) -> Option<i64> {
+        match self.form() {
+            Form::Vector | Form::Scalable | Form::Compound => None,
+            Form::Scalar => match self.elem() {
+                Scalar::I8 => Some(1),
+                Scalar::I16 | Scalar::F16 => Some(2),
+                Scalar::I32 | Scalar::F32 => Some(4),
+                Scalar::I64 | Scalar::F64 => Some(8),
+                Scalar::I128 | Scalar::F128 => Some(16),
+                Scalar::Ptr => {
+                    let bytes = ptr_bits / 8;
+                    if bytes == 4 || bytes == 8 { Some(bytes as i64) } else { None }
+                }
+                Scalar::None | Scalar::I1 | Scalar::Tex2d | Scalar::Sampler | Scalar::Tlas => None,
+            },
+        }
+    }
+
     /// How many `u32` words a constant of this type takes in `extra`: a scalar's width or a
     /// fixed vector's, in words, rounded up. 0 for a type that has no constants (a pointer, an
     /// opaque GPU handle, a scalable vector, a compound).
@@ -466,6 +505,22 @@ impl Ty {
         }
     }
 }
+
+// Scalar formats and copy widths must agree with the encoded lane width.
+const _: () = {
+    let mut i = 0;
+    while i < Scalar::ALL.len() {
+        let scalar = Scalar::ALL[i];
+        if let Some(format) = scalar.float_format() {
+            assert!(1 + format.exp_bits + format.frac_bits == format.bits);
+            assert!(format.bits == scalar.bits(64));
+        }
+        if let Some(bytes) = Ty::scalar(scalar).small_copy_bytes(64) {
+            assert!(bytes * 8 == scalar.bits(64) as i64);
+        }
+        i += 1;
+    }
+};
 
 impl fmt::Display for Ty {
     /// `i64`, `ptr`, `ptr(global)`, `tex2d`, `<4 x i32>`, `<vscale x 4 x i32>`, `t3` for row 3

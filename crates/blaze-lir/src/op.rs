@@ -177,6 +177,100 @@ macro_rules! ops {
 
 static INFO: [Info; Op::COUNT] = INFOS;
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CallKind {
+    None,
+    DirectCall,
+    IndirectCall,
+    DirectInvoke,
+    IndirectInvoke,
+    DirectTailCall,
+    IndirectTailCall,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PtrDerivation {
+    None,
+    Root,
+    Identity,
+    OffsetAdd,
+    WithAddr,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ConstKind {
+    None,
+    Int,
+    WideInt,
+    Float,
+    WideFloat,
+    Vector,
+    Null,
+    Uninit,
+    FuncAddr,
+    DataAddr,
+    SlotAddr,
+    TlsAddr,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum IntExtendKind {
+    None,
+    Zero,
+    Sign,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MemoryRole {
+    None,
+    Load,
+    Store,
+    MaskedLoad,
+    MaskedStore,
+    Gather,
+    Scatter,
+    Memcpy,
+    Memmove,
+    Memset,
+    Memcmp,
+    AtomicLoad,
+    AtomicStore,
+    AtomicRmw,
+    Cmpxchg,
+    Fence,
+    GpuBarrier,
+    SlotLifetime,
+    FrameAlloc,
+    CallOrOpaque,
+}
+
+// One exhaustive decision per opcode keeps the independent queries in sync.
+struct Class {
+    call: CallKind,
+    pointer: PtrDerivation,
+    constant: ConstKind,
+    extend: IntExtendKind,
+    scalar: Option<Op>,
+    reduction: Option<Op>,
+    memory: MemoryRole,
+    latency: u32,
+}
+
+impl Class {
+    const fn new(latency: u32) -> Self {
+        Self {
+            call: CallKind::None,
+            pointer: PtrDerivation::None,
+            constant: ConstKind::None,
+            extend: IntExtendKind::None,
+            scalar: None,
+            reduction: None,
+            memory: MemoryRole::None,
+            latency,
+        }
+    }
+}
+
 /// Access to program memory. Clobbers include synchronization and lifetime
 /// changes, even when the instruction itself writes no bytes.
 enum MemoryEffect {
@@ -236,48 +330,207 @@ impl Op {
     /// This classifies memory only. It says nothing about traps, provenance,
     /// convergence, or whether an instruction can be dropped or speculated.
     fn memory_effect(self) -> MemoryEffect {
+        match self.memory_role() {
+            MemoryRole::None => MemoryEffect::None,
+            MemoryRole::Load | MemoryRole::MaskedLoad | MemoryRole::Gather
+            | MemoryRole::Memcmp => MemoryEffect::Read,
+            MemoryRole::Store | MemoryRole::MaskedStore | MemoryRole::Scatter
+            | MemoryRole::Memset | MemoryRole::AtomicStore | MemoryRole::Fence
+            | MemoryRole::GpuBarrier | MemoryRole::SlotLifetime
+            | MemoryRole::FrameAlloc => MemoryEffect::Clobber,
+            MemoryRole::Memcpy | MemoryRole::Memmove | MemoryRole::AtomicLoad
+            | MemoryRole::AtomicRmw | MemoryRole::Cmpxchg => MemoryEffect::ReadAndClobber,
+            MemoryRole::CallOrOpaque => {
+                if self == Op::TexSample || self == Op::RayQuery {
+                    MemoryEffect::Read
+                } else {
+                    MemoryEffect::ReadAndClobber
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn call_kind(self) -> CallKind {
+        self.class().call
+    }
+
+    #[inline]
+    pub(crate) const fn pointer_derivation(self) -> PtrDerivation {
+        self.class().pointer
+    }
+
+    #[inline]
+    pub(crate) const fn constant_kind(self) -> ConstKind {
+        self.class().constant
+    }
+
+    #[inline]
+    pub(crate) const fn int_extend_kind(self) -> IntExtendKind {
+        self.class().extend
+    }
+
+    #[inline]
+    pub(crate) const fn reduction_scalar_op(self) -> Option<Op> {
+        self.class().scalar
+    }
+
+    #[inline]
+    pub(crate) const fn scalar_to_reduction(self) -> Option<Op> {
+        self.class().reduction
+    }
+
+    #[inline]
+    pub(crate) const fn memory_role(self) -> MemoryRole {
+        self.class().memory
+    }
+
+    #[inline]
+    pub(crate) const fn estimated_latency(self) -> u32 {
+        self.class().latency
+    }
+
+    #[inline]
+    const fn class(self) -> Class {
+        let root = Class { pointer: PtrDerivation::Root, ..Class::new(0) };
+        let opaque = Class { memory: MemoryRole::CallOrOpaque, ..Class::new(10) };
         match self {
-            Op::Load | Op::MaskedLoad | Op::Gather | Op::Memcmp
-            | Op::TexSample | Op::RayQuery => MemoryEffect::Read,
-            Op::Store | Op::MaskedStore | Op::Scatter | Op::Memset
-            | Op::AtomicStore | Op::Fence | Op::GpuBarrier
-            | Op::SlotLive | Op::SlotDead | Op::DynAlloca | Op::StackRestore => MemoryEffect::Clobber,
+            Op::Param => root,
+            Op::Iconst => Class { constant: ConstKind::Int, ..Class::new(0) },
+            Op::IconstWide => Class { constant: ConstKind::WideInt, ..Class::new(0) },
+            Op::Fconst => Class { constant: ConstKind::Float, ..Class::new(0) },
+            Op::FconstWide => Class { constant: ConstKind::WideFloat, ..Class::new(0) },
+            Op::Vconst => Class { constant: ConstKind::Vector, ..Class::new(0) },
+            Op::Uninit => Class { constant: ConstKind::Uninit, ..Class::new(0) },
+            Op::Null => Class { constant: ConstKind::Null, ..root },
+            Op::FuncAddr => Class { constant: ConstKind::FuncAddr, ..root },
+            Op::DataAddr => Class { constant: ConstKind::DataAddr, ..root },
+            Op::SlotAddr => Class { constant: ConstKind::SlotAddr, ..root },
             // TlsAddr can call the slow TLS getter on first access.
-            Op::TlsAddr | Op::Memcpy | Op::Memmove | Op::AtomicLoad | Op::AtomicRmw | Op::Cmpxchg
-            | Op::Call | Op::CallIndirect | Op::Invoke | Op::InvokeIndirect
-            | Op::TailCall | Op::TailCallIndirect | Op::TargetIntrinsic
-            | Op::Asm | Op::AsmBr | Op::Suspend => MemoryEffect::ReadAndClobber,
-            Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide
-            | Op::Vconst | Op::Null | Op::Uninit
-            | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem
-            | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr | Op::Ashr
-            | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi
+            Op::TlsAddr => Class {
+                constant: ConstKind::TlsAddr,
+                memory: MemoryRole::CallOrOpaque,
+                ..root
+            },
+            Op::Freeze | Op::AddrSpaceCast => Class {
+                pointer: PtrDerivation::Identity,
+                ..Class::new(1)
+            },
+            Op::PtrAdd => Class { pointer: PtrDerivation::OffsetAdd, ..Class::new(1) },
+            Op::PtrWithAddr => Class { pointer: PtrDerivation::WithAddr, ..Class::new(1) },
+            Op::Zext => Class { extend: IntExtendKind::Zero, ..Class::new(1) },
+            Op::Sext => Class { extend: IntExtendKind::Sign, ..Class::new(1) },
+
+            Op::Add => Class { reduction: Some(Op::ReduceAdd), ..Class::new(1) },
+            Op::ReduceAdd => Class { scalar: Some(Op::Add), ..Class::new(1) },
+            Op::Mul => Class { reduction: Some(Op::ReduceMul), ..Class::new(3) },
+            Op::ReduceMul => Class { scalar: Some(Op::Mul), ..Class::new(3) },
+            Op::And => Class { reduction: Some(Op::ReduceAnd), ..Class::new(1) },
+            Op::ReduceAnd => Class { scalar: Some(Op::And), ..Class::new(1) },
+            Op::Or => Class { reduction: Some(Op::ReduceOr), ..Class::new(1) },
+            Op::ReduceOr => Class { scalar: Some(Op::Or), ..Class::new(1) },
+            Op::Xor => Class { reduction: Some(Op::ReduceXor), ..Class::new(1) },
+            Op::ReduceXor => Class { scalar: Some(Op::Xor), ..Class::new(1) },
+            Op::Umin => Class { reduction: Some(Op::ReduceUmin), ..Class::new(1) },
+            Op::ReduceUmin => Class { scalar: Some(Op::Umin), ..Class::new(1) },
+            Op::Umax => Class { reduction: Some(Op::ReduceUmax), ..Class::new(1) },
+            Op::ReduceUmax => Class { scalar: Some(Op::Umax), ..Class::new(1) },
+            Op::Smin => Class { reduction: Some(Op::ReduceSmin), ..Class::new(1) },
+            Op::ReduceSmin => Class { scalar: Some(Op::Smin), ..Class::new(1) },
+            Op::Smax => Class { reduction: Some(Op::ReduceSmax), ..Class::new(1) },
+            Op::ReduceSmax => Class { scalar: Some(Op::Smax), ..Class::new(1) },
+            Op::Fadd => Class { reduction: Some(Op::ReduceFadd), ..Class::new(3) },
+            Op::ReduceFadd => Class { scalar: Some(Op::Fadd), ..Class::new(3) },
+            Op::Fmul => Class { reduction: Some(Op::ReduceFmul), ..Class::new(3) },
+            Op::ReduceFmul => Class { scalar: Some(Op::Fmul), ..Class::new(3) },
+            Op::FminNum => Class { reduction: Some(Op::ReduceFmin), ..Class::new(3) },
+            Op::ReduceFmin => Class { scalar: Some(Op::FminNum), ..Class::new(3) },
+            Op::FmaxNum => Class { reduction: Some(Op::ReduceFmax), ..Class::new(3) },
+            Op::ReduceFmax => Class { scalar: Some(Op::FmaxNum), ..Class::new(3) },
+
+            Op::Load => Class { memory: MemoryRole::Load, ..Class::new(4) },
+            Op::Store => Class { memory: MemoryRole::Store, ..Class::new(1) },
+            Op::MaskedLoad => Class { memory: MemoryRole::MaskedLoad, ..Class::new(4) },
+            Op::MaskedStore => Class { memory: MemoryRole::MaskedStore, ..Class::new(1) },
+            Op::Gather => Class { memory: MemoryRole::Gather, ..Class::new(4) },
+            Op::Scatter => Class { memory: MemoryRole::Scatter, ..Class::new(1) },
+            Op::Memcpy => Class { memory: MemoryRole::Memcpy, ..Class::new(8) },
+            Op::Memmove => Class { memory: MemoryRole::Memmove, ..Class::new(8) },
+            Op::Memset => Class { memory: MemoryRole::Memset, ..Class::new(8) },
+            Op::Memcmp => Class { memory: MemoryRole::Memcmp, ..Class::new(8) },
+            Op::AtomicLoad => Class { memory: MemoryRole::AtomicLoad, ..Class::new(8) },
+            Op::AtomicStore => Class { memory: MemoryRole::AtomicStore, ..Class::new(8) },
+            Op::AtomicRmw => Class { memory: MemoryRole::AtomicRmw, ..Class::new(8) },
+            Op::Cmpxchg => Class { memory: MemoryRole::Cmpxchg, ..Class::new(8) },
+            Op::Fence => Class { memory: MemoryRole::Fence, ..Class::new(10) },
+            Op::GpuBarrier => Class { memory: MemoryRole::GpuBarrier, ..Class::new(10) },
+            Op::SlotLive | Op::SlotDead => Class {
+                memory: MemoryRole::SlotLifetime,
+                ..Class::new(0)
+            },
+            Op::DynAlloca => Class {
+                pointer: PtrDerivation::Root,
+                memory: MemoryRole::FrameAlloc,
+                ..Class::new(1)
+            },
+            Op::StackRestore => Class { memory: MemoryRole::FrameAlloc, ..Class::new(1) },
+
+            Op::Call => Class { call: CallKind::DirectCall, ..opaque },
+            Op::CallIndirect => Class { call: CallKind::IndirectCall, ..opaque },
+            Op::Invoke => Class { call: CallKind::DirectInvoke, ..opaque },
+            Op::InvokeIndirect => Class { call: CallKind::IndirectInvoke, ..opaque },
+            Op::TailCall => Class { call: CallKind::DirectTailCall, ..opaque },
+            Op::TailCallIndirect => Class { call: CallKind::IndirectTailCall, ..opaque },
+            Op::TargetIntrinsic | Op::Asm | Op::AsmBr | Op::Suspend => opaque,
+            Op::TexSample | Op::RayQuery => Class { latency: 4, ..opaque },
+
+            Op::FrameAddress | Op::ReturnAddress | Op::StackPointer => Class::new(0),
+            Op::Udiv | Op::Sdiv | Op::Urem | Op::Srem
+            | Op::Fdiv | Op::Frem | Op::Sqrt => Class::new(8),
+            Op::Umulhi | Op::Smulhi | Op::UmulOverflow | Op::SmulOverflow
+            | Op::Fsub | Op::Fminimum | Op::Fmaximum | Op::Floor | Op::Ceil
+            | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd => Class::new(3),
+            Op::Sub | Op::Neg | Op::Not | Op::Shl | Op::Lshr | Op::Ashr | Op::Rotl | Op::Rotr
             | Op::UaddSat | Op::SaddSat | Op::UsubSat | Op::SsubSat
-            | Op::Umin | Op::Umax | Op::Smin | Op::Smax
             | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
-            | Op::UmulOverflow | Op::SmulOverflow
             | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap | Op::Bitrev
-            | Op::Icmp | Op::Fcmp | Op::Select
-            | Op::Zext | Op::Sext | Op::Trunc | Op::Fpext | Op::Fptrunc
+            | Op::Icmp | Op::Fcmp | Op::Select | Op::Trunc | Op::Fpext | Op::Fptrunc
             | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp | Op::Bitcast
-            | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem
-            | Op::FminNum | Op::FmaxNum | Op::Fminimum | Op::Fmaximum
-            | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Sqrt | Op::Floor | Op::Ceil
-            | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd
-            | Op::Freeze | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose
-            | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr
-            | Op::SlotAddr
-            | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle
-            | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd | Op::ReduceOr | Op::ReduceXor
-            | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin | Op::ReduceSmax
-            | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax | Op::Bitmask
-            | Op::Project | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer
-            | Op::Jump | Op::Br | Op::Switch | Op::Return | Op::Unreachable | Op::Trap
-            | Op::Resume | Op::Cancelled | Op::AddrSpaceCast | Op::SubgroupOp
-            | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::StackSave => MemoryEffect::None,
+            | Op::Fcopysign | Op::Fneg | Op::Fabs | Op::Assume | Op::PtrAddr | Op::Expose
+            | Op::FromExposed | Op::Splat | Op::Extract | Op::Insert | Op::Shuffle | Op::Swizzle
+            | Op::Bitmask | Op::Project | Op::Jump | Op::Br | Op::Switch | Op::Return
+            | Op::Unreachable | Op::Trap | Op::Resume | Op::Cancelled | Op::SubgroupOp
+            | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::StackSave => Class::new(1),
         }
     }
 }
+
+// Check the bidirectional reduction map and shared cost assumptions at compile time.
+const _: () = {
+    let mut i = 0;
+    while i < Op::COUNT {
+        let op = Op::ALL[i];
+        if let Some(scalar) = op.reduction_scalar_op() {
+            assert!(matches!(scalar.scalar_to_reduction(), Some(r) if r.to_byte() == op.to_byte()));
+        }
+        if let Some(reduction) = op.scalar_to_reduction() {
+            let scalar = reduction.reduction_scalar_op();
+            assert!(matches!(scalar, Some(s) if s.to_byte() == op.to_byte()));
+        }
+        if !matches!(op.call_kind(), CallKind::None) {
+            assert!(op.estimated_latency() == 10);
+        }
+        if !matches!(op.int_extend_kind(), IntExtendKind::None) {
+            assert!(op.estimated_latency() == 1);
+        }
+        if matches!(op.constant_kind(), ConstKind::Null | ConstKind::FuncAddr
+            | ConstKind::DataAddr | ConstKind::SlotAddr | ConstKind::TlsAddr)
+        {
+            assert!(matches!(op.pointer_derivation(), PtrDerivation::Root));
+        }
+        i += 1;
+    }
+};
 
 ops! {
     // Values.

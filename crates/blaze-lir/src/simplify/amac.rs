@@ -44,7 +44,7 @@ use super::{
     dce::{
         EdgeEdit, EmitVal, NONE, ValFixup, apply_val_fixups, copy_recording_fixups,
         copy_remapped_with_edges, filled, for_each_use, push_bin_emit,
-        push_br_emit, push_emit_val, push_icmp_emit, push_jump_emit, push_unary_emit,
+        owners, push_br_emit, push_emit_val, push_icmp_emit, push_jump_emit, push_unary_emit,
         clear_code_columns, push_bin, push_br, push_icmp, push_iconst_full, push_inst,
     },
     prefetch::ensure_prefetch_intrinsic,
@@ -52,7 +52,7 @@ use super::{
 };
 use crate::{
     Block, BlockKind, Flags, Func, IntCond, Op, Ty, View,
-    cfg::CfgAnalysis,
+    cfg::{CfgAnalysis, build_csr},
     func::IntrinsicId,
     verify,
 };
@@ -325,13 +325,30 @@ fn is_pure_speculable_op(view: &View<'_>, inst: usize) -> bool {
         | Op::PtrWithAddr
         | Op::Expose
         | Op::FromExposed => true,
-        // Unsigned division/remainder by a compile-time non-zero constant is 100% trap-free.
+        // Unsigned division/remainder by a compile-time non-zero constant is trap-free.
         Op::Udiv | Op::Urem => {
             let at = to_idx(at_u32(view.data, inst));
             let rhs = at_u32(view.extra, at + 1);
             Narrow.const_u64(view, to_idx(rhs)).is_some_and(|c| c != 0)
         }
-        _ => false,
+        Op::Param | Op::Vconst | Op::Uninit | Op::Sdiv | Op::Srem | Op::UaddOverflow
+        | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow | Op::UmulOverflow
+        | Op::SmulOverflow | Op::Fdiv | Op::Frem | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc
+        | Op::Nearest | Op::Fround | Op::Fma | Op::Fmuladd | Op::Assume | Op::FuncAddr
+        | Op::DataAddr | Op::TlsAddr | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Load
+        | Op::Store | Op::Memcpy | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad
+        | Op::AtomicStore | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract
+        | Op::Insert | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
+        | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin
+        | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
+        | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter | Op::Call
+        | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::Project | Op::FrameAddress
+        | Op::ReturnAddress | Op::StackPointer | Op::Jump | Op::Br | Op::Switch | Op::Return
+        | Op::Unreachable | Op::Trap | Op::Resume | Op::Invoke | Op::InvokeIndirect
+        | Op::TailCall | Op::TailCallIndirect | Op::AsmBr | Op::Suspend | Op::Cancelled
+        | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp | Op::GpuBuiltin | Op::GpuDiscard
+        | Op::GpuDeriv | Op::TexSample | Op::RayQuery | Op::DynAlloca | Op::StackSave
+        | Op::StackRestore => false,
     }
 }
 
@@ -375,19 +392,17 @@ fn is_unit_scaled_iv(view: &View<'_>, off_v: u32, iv: u32) -> bool {
         return true;
     }
     let vi = to_idx(off_v);
-    match view.op(vi) {
-        Op::Shl => {
-            let at = to_idx(at_u32(view.data, vi));
-            let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-            lhs == iv && Narrow.const_u64(view, to_idx(rhs)).is_some_and(|k| k < 64)
-        }
-        Op::Mul => {
-            let at = to_idx(at_u32(view.data, vi));
-            let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-            (lhs == iv && Narrow.const_u64(view, to_idx(rhs)).is_some_and(|c| c >= 1))
-                || (rhs == iv && Narrow.const_u64(view, to_idx(lhs)).is_some_and(|c| c >= 1))
-        }
-        _ => false,
+    let op = view.op(vi);
+    if !matches!(op, Op::Shl | Op::Mul) {
+        return false;
+    }
+    let at = to_idx(at_u32(view.data, vi));
+    let (lhs, rhs) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+    if op == Op::Shl {
+        lhs == iv && Narrow.const_u64(view, to_idx(rhs)).is_some_and(|k| k < 64)
+    } else {
+        (lhs == iv && Narrow.const_u64(view, to_idx(rhs)).is_some_and(|c| c >= 1))
+            || (rhs == iv && Narrow.const_u64(view, to_idx(lhs)).is_some_and(|c| c >= 1))
     }
 }
 
@@ -424,22 +439,24 @@ fn match_int_iv_guard(
     let icond = IntCond::from_word(at_u32(view.extra, iat))?;
     let lhs = at_u32(view.extra, iat + 1);
     let rhs = at_u32(view.extra, iat + 2);
-    if continue_on_then {
-        match icond {
-            IntCond::Ult | IntCond::Ne if lhs == iv_val => Some((rhs, false)),
-            IntCond::Slt if lhs == iv_val => Some((rhs, true)),
-            IntCond::Ugt | IntCond::Ne if rhs == iv_val => Some((lhs, false)),
-            IntCond::Sgt if rhs == iv_val => Some((lhs, true)),
-            _ => None,
-        }
+    match normalized_guard(icond, lhs, rhs, iv_val, continue_on_then)? {
+        (IntCond::Ult | IntCond::Ne, bound) => Some((bound, false)),
+        (IntCond::Slt, bound) => Some((bound, true)),
+        (IntCond::Eq | IntCond::Ule | IntCond::Ugt | IntCond::Uge
+            | IntCond::Sle | IntCond::Sgt | IntCond::Sge, _) => None,
+    }
+}
+
+fn normalized_guard(
+    cond: IntCond, lhs: u32, rhs: u32, iv: u32, continue_on_then: bool,
+) -> Option<(IntCond, u32)> {
+    let cond = if continue_on_then { cond } else { cond.invert() };
+    if lhs == iv {
+        Some((cond, rhs))
+    } else if rhs == iv {
+        Some((cond.swap(), lhs))
     } else {
-        match icond {
-            IntCond::Uge | IntCond::Eq if lhs == iv_val => Some((rhs, false)),
-            IntCond::Sge if lhs == iv_val => Some((rhs, true)),
-            IntCond::Ule | IntCond::Eq if rhs == iv_val => Some((lhs, false)),
-            IntCond::Sle if rhs == iv_val => Some((lhs, true)),
-            _ => None,
-        }
+        None
     }
 }
 
@@ -458,18 +475,11 @@ fn match_ptr_iv_guard(
     let icond = IntCond::from_word(at_u32(view.extra, iat))?;
     let ua = unwrap_ptr_addr(view, at_u32(view.extra, iat + 1));
     let ub = unwrap_ptr_addr(view, at_u32(view.extra, iat + 2));
-    if continue_on_then {
-        match icond {
-            IntCond::Ult | IntCond::Ne if ua == ptr_val => Some(ub),
-            IntCond::Ugt | IntCond::Ne if ub == ptr_val => Some(ua),
-            _ => None,
-        }
-    } else {
-        match icond {
-            IntCond::Uge | IntCond::Eq if ua == ptr_val => Some(ub),
-            IntCond::Ule | IntCond::Eq if ub == ptr_val => Some(ua),
-            _ => None,
-        }
+    let (cond, end) = normalized_guard(icond, ua, ub, ptr_val, continue_on_then)?;
+    match cond {
+        IntCond::Ult | IntCond::Ne => Some(end),
+        IntCond::Eq | IntCond::Ule | IntCond::Ugt | IntCond::Uge
+        | IntCond::Slt | IntCond::Sle | IntCond::Sgt | IntCond::Sge => None,
     }
 }
 
@@ -540,12 +550,7 @@ fn select_group_width(
         if n_uniform_params.saturating_add(cand.saturating_mul(per_lane_regs)) <= max_state_regs {
             return cand;
         }
-        cand = match cand {
-            8 => 6,
-            6 => 4,
-            4 => 2,
-            _ => cand - 1,
-        };
+        cand -= if matches!(cand, 8 | 6 | 4) { 2 } else { 1 };
     }
     0
 }
@@ -740,13 +745,26 @@ fn detect_amac_nest<A: Allocator + Copy>(
         return None;
     }
 
-    let mut inst_block = filled(len, 0u32, &alloc);
-    for b in 0..blocks {
-        let b32 = to_u32(b);
-        for inst in view.block(Block(b32)) {
-            set_at(&mut inst_block, inst, b32);
+    let inst_block = owners(view, &alloc);
+    let mut offsets = filled(len + 1, 0u32, &alloc);
+    let mut users: Vec<u32, A> = Vec::new_in(alloc);
+    build_csr(&mut offsets, &mut users, |v, n| v.resize(n, NONE), |emit| {
+        for (inst, &user) in inst_block.iter().enumerate() {
+            for_each_use(view, inst, |v| {
+                if at_u32(&inst_block, to_idx(v)) != user {
+                    emit(to_idx(v), user);
+                }
+            });
         }
-    }
+    });
+
+    // Scratch is reused across rejected candidates. Only reset rows in this nest.
+    let mut is_ob_inv_val = filled(len, false, &alloc);
+    let mut dep_on_inner_param = filled(len, false, &alloc);
+    let mut inner_inst_uniform = filled(len, true, &alloc);
+    let mut first_use = filled(len, NONE, &alloc);
+    let mut edges: Vec<(usize, u32), A> = Vec::new_in(alloc);
+    let mut varying: Vec<usize, A> = Vec::new_in(alloc);
     let cfg = CfgAnalysis::build(view, alloc);
 
     for oh in 1..blocks {
@@ -756,10 +774,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
         }
         // Require exactly 2 predecessors: one preheader `< outer_hdr` and one latch `> outer_hdr`.
         // (This also guarantees idempotence: our scalar tail loop has 3 predecessors!)
-        let (p0, p1) = match cfg.preds(outer_hdr) {
-            &[p0, p1] => (p0, p1),
-            _ => continue,
-        };
+        let &[p0, p1] = cfg.preds(outer_hdr) else { continue };
         let (preheader, outer_latch) = if p0 < outer_hdr && p1 > outer_hdr {
             (p0, p1)
         } else if p1 < outer_hdr && p0 > outer_hdr {
@@ -777,32 +792,30 @@ fn detect_amac_nest<A: Allocator + Copy>(
         if oh_params.is_empty() || oh_params.len() > MAX_OUTER_REDUCTIONS + 1 {
             continue;
         }
-        let (pre_edge, pre_args_at) = match view.op(pre_term) {
-            Op::Jump => {
-                let jat = to_idx(at_u32(view.data, pre_term));
-                if at_u32(view.extra, jat) != outer_hdr
-                    || to_idx(at_u32(view.extra, jat + 1)) != oh_params.len()
-                {
-                    continue;
-                }
-                (PreheaderEdge::Jump, jat + 2)
+        let (pre_edge, pre_args_at) = if view.op(pre_term) == Op::Jump {
+            let jat = to_idx(at_u32(view.data, pre_term));
+            if at_u32(view.extra, jat) != outer_hdr
+                || to_idx(at_u32(view.extra, jat + 1)) != oh_params.len()
+            {
+                continue;
             }
-            Op::Br => {
-                let bat = to_idx(at_u32(view.data, pre_term));
-                let t_blk = at_u32(view.extra, bat + 1);
-                let t_argc = to_idx(at_u32(view.extra, bat + 2));
-                let e_at = bat + 3 + t_argc;
-                let e_blk = at_u32(view.extra, e_at);
-                let e_argc = to_idx(at_u32(view.extra, e_at + 1));
-                if t_blk == outer_hdr && e_blk != outer_hdr && t_argc == oh_params.len() {
-                    (PreheaderEdge::BrThen, bat + 3)
-                } else if e_blk == outer_hdr && t_blk != outer_hdr && e_argc == oh_params.len() {
-                    (PreheaderEdge::BrElse, e_at + 2)
-                } else {
-                    continue;
-                }
+            (PreheaderEdge::Jump, jat + 2)
+        } else if view.op(pre_term) == Op::Br {
+            let bat = to_idx(at_u32(view.data, pre_term));
+            let t_blk = at_u32(view.extra, bat + 1);
+            let t_argc = to_idx(at_u32(view.extra, bat + 2));
+            let e_at = bat + 3 + t_argc;
+            let e_blk = at_u32(view.extra, e_at);
+            let e_argc = to_idx(at_u32(view.extra, e_at + 1));
+            if t_blk == outer_hdr && e_blk != outer_hdr && t_argc == oh_params.len() {
+                (PreheaderEdge::BrThen, bat + 3)
+            } else if e_blk == outer_hdr && t_blk != outer_hdr && e_argc == oh_params.len() {
+                (PreheaderEdge::BrElse, e_at + 2)
+            } else {
+                continue;
             }
-            _ => continue,
+        } else {
+            continue;
         };
 
         // Determine whether outer loop is `HeaderBody` or `Rotated`.
@@ -941,10 +954,10 @@ fn detect_amac_nest<A: Allocator + Copy>(
                         break;
                     }
                 }
-            } else if p_ty == Ty::PTR
-                && let Some(stride) = match_ptr_step(view, back_v, p_inst)
-                && let Some(end_ptr) = match_ptr_iv_guard(view, outer_cmp_idx, cmp_val, eff_outer_cont)
-            {
+            } else if p_ty == Ty::PTR {
+                let Some(stride) = match_ptr_step(view, back_v, p_inst) else { continue };
+                let Some(end_ptr) = match_ptr_iv_guard(view, outer_cmp_idx, cmp_val, eff_outer_cont)
+                else { continue };
                 let end_b = at_u32(&inst_block, to_idx(end_ptr));
                 if Ty(at_u16(view.tys, to_idx(end_ptr))) == Ty::PTR
                     && end_b < outer_hdr
@@ -976,43 +989,41 @@ fn detect_amac_nest<A: Allocator + Copy>(
         // `Br` where one arm enters `inner_hdr` and the other skips directly to `outer_latch`).
         let ob_term = view.terminator(Block(outer_body));
         let ol_params = view.params(Block(outer_latch));
-        let (inner_hdr, inner_init_args, inner_entry_guard) = match view.op(ob_term) {
-            Op::Jump => {
-                let jat = to_idx(at_u32(view.data, ob_term));
-                let ih = at_u32(view.extra, jat);
-                let argc = to_idx(at_u32(view.extra, jat + 1));
-                let mut init: Vec<u32, A> = Vec::with_capacity_in(argc, alloc);
-                for k in 0..argc {
-                    init.push(at_u32(view.extra, jat + 2 + k));
-                }
-                (ih, init, None)
+        let (inner_hdr, inner_init_args, inner_entry_guard) = if view.op(ob_term) == Op::Jump {
+            let jat = to_idx(at_u32(view.data, ob_term));
+            let ih = at_u32(view.extra, jat);
+            let argc = to_idx(at_u32(view.extra, jat + 1));
+            let mut init: Vec<u32, A> = Vec::with_capacity_in(argc, alloc);
+            for k in 0..argc {
+                init.push(at_u32(view.extra, jat + 2 + k));
             }
-            Op::Br => {
-                let bat = to_idx(at_u32(view.data, ob_term));
-                let gv = at_u32(view.extra, bat);
-                let t_blk = at_u32(view.extra, bat + 1);
-                let t_argc = to_idx(at_u32(view.extra, bat + 2));
-                let e_at = bat + 3 + t_argc;
-                let e_blk = at_u32(view.extra, e_at);
-                let e_argc = to_idx(at_u32(view.extra, e_at + 1));
-                let (ih, i_at, i_argc, s_argc, enter_is_then) =
-                    if e_blk == outer_latch && t_blk != outer_latch {
-                        (t_blk, bat + 3, t_argc, e_argc, true)
-                    } else if t_blk == outer_latch && e_blk != outer_latch {
-                        (e_blk, e_at + 2, e_argc, t_argc, false)
-                    } else {
-                        continue;
-                    };
-                if s_argc != ol_params.len() {
+            (ih, init, None)
+        } else if view.op(ob_term) == Op::Br {
+            let bat = to_idx(at_u32(view.data, ob_term));
+            let gv = at_u32(view.extra, bat);
+            let t_blk = at_u32(view.extra, bat + 1);
+            let t_argc = to_idx(at_u32(view.extra, bat + 2));
+            let e_at = bat + 3 + t_argc;
+            let e_blk = at_u32(view.extra, e_at);
+            let e_argc = to_idx(at_u32(view.extra, e_at + 1));
+            let (ih, i_at, i_argc, s_argc, enter_is_then) =
+                if e_blk == outer_latch && t_blk != outer_latch {
+                    (t_blk, bat + 3, t_argc, e_argc, true)
+                } else if t_blk == outer_latch && e_blk != outer_latch {
+                    (e_blk, e_at + 2, e_argc, t_argc, false)
+                } else {
                     continue;
-                }
-                let mut init: Vec<u32, A> = Vec::with_capacity_in(i_argc, alloc);
-                for k in 0..i_argc {
-                    init.push(at_u32(view.extra, i_at + k));
-                }
-                (ih, init, Some((gv, enter_is_then)))
+                };
+            if s_argc != ol_params.len() {
+                continue;
             }
-            _ => continue,
+            let mut init: Vec<u32, A> = Vec::with_capacity_in(i_argc, alloc);
+            for k in 0..i_argc {
+                init.push(at_u32(view.extra, i_at + k));
+            }
+            (ih, init, Some((gv, enter_is_then)))
+        } else {
+            continue;
         };
 
         if inner_hdr == outer_hdr
@@ -1035,7 +1046,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
             &[a, b, c] if a == outer_body => (b, c),
             &[a, b, c] if b == outer_body => (a, c),
             &[a, b, c] if c == outer_body => (a, b),
-            _ => continue,
+            &[] | &[_] | &[_, _] | &[_, _, _] | &[_, _, _, _, ..] => continue,
         };
 
         // Match `SingleBlock`, `HeaderBody`, or `HeaderBranch` inner loop shape.
@@ -1242,10 +1253,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                     if t_pred == e_pred {
                         cfg.preds(mb) == [t_pred]
                     } else {
-                        match cfg.preds(mb) {
-                            &[a, b] => (a == t_pred && b == e_pred) || (a == e_pred && b == t_pred),
-                            _ => false,
-                        }
+                        cfg.preds(mb) == [t_pred, e_pred] || cfg.preds(mb) == [e_pred, t_pred]
                     }
                 } else if inner_back1 == NONE {
                     t_pred == inner_body && e_pred == inner_body
@@ -1281,10 +1289,8 @@ fn detect_amac_nest<A: Allocator + Copy>(
         // Verify `outer_latch` predecessors are exclusively `{inner_hdr}` (or `{inner_hdr, outer_body}` with guard).
         let ol_preds_ok = match inner_entry_guard {
             None => cfg.preds(outer_latch) == [inner_hdr],
-            Some(_) => match cfg.preds(outer_latch) {
-                &[a, b] => (a == inner_hdr && b == outer_body) || (a == outer_body && b == inner_hdr),
-                _ => false,
-            },
+            Some(_) => cfg.preds(outer_latch) == [inner_hdr, outer_body]
+                || cfg.preds(outer_latch) == [outer_body, inner_hdr],
         };
         if !ol_preds_ok {
             continue;
@@ -1358,33 +1364,21 @@ fn detect_amac_nest<A: Allocator + Copy>(
 
         // Verify no values defined inside the outer loop escape directly outside the outer loop
         // (except `outer_hdr` params in `HeaderBody`, because `orig_outer_hdr` still dominates `outer_exit`!).
-        let mut escapes_ok = true;
-        for b in 0..blocks {
-            let b32 = to_u32(b);
-            if is_outer_blk(b32) {
-                continue;
-            }
-            for inst in view.block(Block(b32)) {
-                for_each_use(view, inst, |v| {
-                    let vb = at_u32(&inst_block, to_idx(v));
-                    if is_outer_blk(vb) {
-                        let allowed_hdr_param = matches!(outer_shape, OuterShape::HeaderBody { .. })
-                            && vb == outer_hdr
-                            && to_idx(v) >= oh_params.start
-                            && to_idx(v) < oh_params.end;
-                        if !allowed_hdr_param {
-                            escapes_ok = false;
-                        }
-                    }
-                });
-                if !escapes_ok {
-                    break;
-                }
-            }
-            if !escapes_ok {
-                break;
-            }
+        let body = (inner_body_blk != inner_hdr).then_some(inner_body_blk);
+        let mut inner_blocks = [Some(inner_hdr), body, None, None, None];
+        if let InnerShape::HeaderBranch(ref br) = inner_shape {
+            inner_blocks = [Some(inner_hdr), Some(inner_body_blk), br.then_arm, br.else_arm, br.merge_blk];
         }
+        let nest = [Some(outer_hdr), Some(outer_body), Some(outer_latch)]
+            .into_iter().chain(inner_blocks).flatten();
+        let escapes_ok = nest.flat_map(|b| view.block(Block(b))).all(|inst| {
+            if matches!(outer_shape, OuterShape::HeaderBody { .. }) && oh_params.contains(&inst) {
+                return true;
+            }
+            let start = to_idx(at_u32(&offsets, inst));
+            let end = to_idx(at_u32(&offsets, inst + 1));
+            (start..end).all(|i| is_outer_blk(at_u32(&users, i)))
+        });
         if !escapes_ok {
             continue;
         }
@@ -1396,7 +1390,9 @@ fn detect_amac_nest<A: Allocator + Copy>(
         }
         let mut outer_body_insts: Vec<u32, A> = Vec::with_capacity_in(ob_term - ob_start, alloc);
         let mut outer_body_inv: Vec<bool, A> = Vec::with_capacity_in(ob_term - ob_start, alloc);
-        let mut is_ob_inv_val = filled(len, false, &alloc);
+        for inst in view.block(Block(outer_body)) {
+            set_at(&mut is_ob_inv_val, inst, false);
+        }
         let mut all_load_ptrs = blaze_own::LinearGuard::new(
             with alloc = wave_alloc { blaze_own::cap::Vec::new() },
             move |v: blaze_own::cap::Vec<u32>| with alloc = wave_alloc { v.free() },
@@ -1424,7 +1420,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 if !is_pre_outer_inv(v) && vb != outer_body && !(vb == outer_hdr && v == iv_inst) {
                     ob_ok = false;
                 }
-                if !(is_pre_outer_inv(v) || at_bool(&is_ob_inv_val, to_idx(v))) {
+                if !(is_pre_outer_inv(v) || (vb == outer_body && at_bool(&is_ob_inv_val, to_idx(v)))) {
                     all_ops_inv = false;
                 }
             });
@@ -1439,13 +1435,32 @@ fn detect_amac_nest<A: Allocator + Copy>(
             continue;
         }
 
+        // Only independent lane seeds are available before the batch reduction.
+        // The body walk above rejects every direct or transitive reduction read.
+        let independent_seed = |v: u32| {
+            is_pre_outer_inv(v) || v == iv_inst
+                || ((ob_start..ob_term).contains(&to_idx(v)) && view.op(to_idx(v)) != Op::Assume)
+        };
+        // Terminator operands bypass the instruction walk. Backedges, exits and
+        // conditions can additionally read values produced by this inner loop.
+        let inner_operand = |v: u32| independent_seed(v) || is_inner_blk(at_u32(&inst_block, to_idx(v)));
+        let inner_cond = inner_shape.inner_cond();
+        if !inner_init_args.iter().all(|&v| independent_seed(v))
+            || !inner_operand(inner_cond)
+            || !inner_next_args.iter().chain(inner_exit_args.iter()).all(|&v| inner_operand(v))
+        {
+            continue;
+        }
+
         // If `inner_entry_guard` is present, its condition MUST be outer-loop-invariant (either
         // defined strictly before `outer_hdr` or computed inside `outer_body` purely from
         // outer-invariant operands) so it can be hoisted and checked once in `b_amac_entry`.
-        if let Some((guard_cond, _)) = inner_entry_guard
-            && !(is_pre_outer_inv(guard_cond) || at_bool(&is_ob_inv_val, to_idx(guard_cond)))
-        {
-            continue;
+        let external_uniform = |v: u32| is_pre_outer_inv(v)
+            || ((ob_start..ob_term).contains(&to_idx(v)) && at_bool(&is_ob_inv_val, to_idx(v)));
+        if let Some((guard_cond, _)) = inner_entry_guard {
+            if !external_uniform(guard_cond) {
+                continue;
+            }
         }
 
         // Validate `inner_hdr`, `inner_body`, and (for `HeaderBranch`) pure branch arms & merge block.
@@ -1475,7 +1490,13 @@ fn detect_amac_nest<A: Allocator + Copy>(
         }
 
         let mut inner_ok = true;
-        let mut dep_on_inner_param = filled(len, false, &alloc);
+        for blk in inner_blocks.into_iter().flatten() {
+            for inst in view.block(Block(blk)) {
+                set_at(&mut dep_on_inner_param, inst, false);
+                set_at(&mut inner_inst_uniform, inst, true);
+                set_at(&mut first_use, inst, NONE);
+            }
+        }
         for p in ih_params.start..ih_params.end {
             let p_ty = Ty(at_u16(view.tys, p));
             if !is_latchable_scalar_ty(p_ty) {
@@ -1506,7 +1527,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 let lat = to_idx(at_u32(view.data, inst));
                 let ptr = at_u32(view.extra, lat);
                 with alloc = wave_alloc { load_ptrs.push(ptr); }
-                if at_bool(dep, to_idx(ptr)) {
+                if is_inner_blk(at_u32(&inst_block, to_idx(ptr))) && at_bool(dep, to_idx(ptr)) {
                     *dep_loads += 1;
                 }
             } else if !is_pure_speculable_op(view, inst) {
@@ -1522,7 +1543,7 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 if !is_pre_outer_inv(v) && vb != outer_body && !is_inner_blk(vb) && v != iv_inst {
                     ok = false;
                 }
-                if at_bool(dep, to_idx(v)) {
+                if is_inner_blk(vb) && at_bool(dep, to_idx(v)) {
                     uses_dep = true;
                 }
             });
@@ -1561,9 +1582,10 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 }
             }
         }
-        if inner_ok
-            && let InnerShape::HeaderBranch(ref br) = inner_shape
-        {
+        if !inner_ok {
+            continue;
+        }
+        if let InnerShape::HeaderBranch(ref br) = inner_shape {
             let check_arm_val = |v: u32, own_blk: Option<u32>| -> bool {
                 if is_red_param(v) {
                     return false;
@@ -1601,10 +1623,10 @@ fn detect_amac_nest<A: Allocator + Copy>(
                 }
                 true
             };
-            if inner_ok && let Some(ta) = br.then_arm && !check_pure_blk(ta) {
+            if inner_ok && br.then_arm.is_some_and(|arm| !check_pure_blk(arm)) {
                 inner_ok = false;
             }
-            if inner_ok && let Some(ea) = br.else_arm && !check_pure_blk(ea) {
+            if inner_ok && br.else_arm.is_some_and(|arm| !check_pure_blk(arm)) {
                 inner_ok = false;
             }
             if inner_ok
@@ -1624,11 +1646,10 @@ fn detect_amac_nest<A: Allocator + Copy>(
                     }
                 }
             }
-            if inner_ok
-                && let Some(mb) = br.merge_blk
-                && (!check_pure_blk(mb) || !inner_next_args.iter().all(|&v| check_arm_val(v, Some(mb))))
-            {
-                inner_ok = false;
+            if let Some(mb) = br.merge_blk {
+                if !check_pure_blk(mb) || !inner_next_args.iter().all(|&v| check_arm_val(v, Some(mb))) {
+                    inner_ok = false;
+                }
             }
         }
         // Require at least one inner-loop-dependent `Op::Load` (pointer-chasing / indexed lookup!).
@@ -1758,100 +1779,76 @@ fn detect_amac_nest<A: Allocator + Copy>(
             continue;
         }
 
-        // Compute lane-uniformity fixpoint for inner loop parameters & instructions!
-        // A value is lane-uniform iff it is guaranteed identical across all `K` lanes on every iteration.
-        let n_ip = ih_params.len();
-        let mut inner_param_uniform = filled(n_ip, true, &alloc);
-        let mut inner_inst_uniform = filled(len, false, &alloc);
-        for i in 0..len {
-            if is_pre_outer_inv(to_u32(i)) || at_bool(&is_ob_inv_val, i) {
-                set_at(&mut inner_inst_uniform, i, true);
-            }
-        }
-        let propagate_uniform = |param_u: &[bool], inst_u: &mut [bool]| {
-            for p in 0..n_ip {
-                set_at(inst_u, ih_params.start + p, at_bool(param_u, p));
-            }
-            let prop_range = |start: usize, end: usize, iu: &mut [bool]| {
-                for inst in start..end {
-                    if view.op(inst) == Op::Assume {
-                        continue;
-                    }
-                    let mut u = view.op(inst) != Op::Load;
-                    for_each_use(view, inst, |v| {
-                        if !at_bool(iu, to_idx(v)) {
-                            u = false;
-                        }
-                    });
-                    set_at(iu, inst, u);
-                }
-            };
-            prop_range(ih_body_start, ih_term, inst_u);
-            if inner_body_blk != inner_hdr {
-                prop_range(ib_range.start, ib_range.end, inst_u);
-            }
-            if let InnerShape::HeaderBranch(ref br) = inner_shape {
-                if let Some(ta) = br.then_arm {
-                    let r = view.block(Block(ta));
-                    prop_range(r.start, r.end.saturating_sub(1), inst_u);
-                }
-                if let Some(ea) = br.else_arm {
-                    let r = view.block(Block(ea));
-                    prop_range(r.start, r.end.saturating_sub(1), inst_u);
-                }
-                if let Some(mb) = br.merge_blk {
-                    let mb_params = view.params(Block(mb));
-                    let bc_u = at_bool(inst_u, to_idx(br.branch_cond));
-                    for k in 0..mb_params.len() {
-                        let ta_v = at_u32(&br.then_join_args, k);
-                        let ea_v = at_u32(&br.else_join_args, k);
-                        let u = if ta_v == ea_v {
-                            at_bool(inst_u, to_idx(ta_v))
-                        } else {
-                            bc_u && at_bool(inst_u, to_idx(ta_v)) && at_bool(inst_u, to_idx(ea_v))
-                        };
-                        set_at(inst_u, mb_params.start + k, u);
-                    }
-                    prop_range(mb_params.end, view.terminator(Block(mb)), inst_u);
-                }
+        // Propagate lane variation once per edge, including loop-carried arguments.
+        // Loads and non-invariant external operands seed the worklist.
+        edges.clear();
+        varying.clear();
+        let mut seed = |inst: usize| {
+            if at_bool(&inner_inst_uniform, inst) {
+                set_at(&mut inner_inst_uniform, inst, false);
+                varying.push(inst);
             }
         };
-        for _ in 0..(n_ip + 2) {
-            propagate_uniform(&inner_param_uniform, &mut inner_inst_uniform);
-            let mut changed = false;
-            for p in 0..n_ip {
-                if !at_bool(&inner_param_uniform, p) {
-                    continue;
+        for blk in inner_blocks.into_iter().flatten() {
+            for inst in view.params(Block(blk)).end..view.terminator(Block(blk)) {
+                if view.op(inst) == Op::Load {
+                    seed(inst);
                 }
-                let init_u = at_bool(&inner_inst_uniform, to_idx(at_u32(&inner_init_args, p)));
-                let next_u = match &inner_shape {
-                    InnerShape::HeaderBranch(br) if br.merge_blk.is_none() => {
-                        let ta_v = at_u32(&br.then_join_args, p);
-                        let ea_v = at_u32(&br.else_join_args, p);
-                        if ta_v == ea_v {
-                            at_bool(&inner_inst_uniform, to_idx(ta_v))
-                        } else {
-                            at_bool(&inner_inst_uniform, to_idx(br.branch_cond))
-                                && at_bool(&inner_inst_uniform, to_idx(ta_v))
-                                && at_bool(&inner_inst_uniform, to_idx(ea_v))
-                        }
-                    }
-                    _ => at_bool(&inner_inst_uniform, to_idx(at_u32(&inner_next_args, p))),
-                };
-                if !(init_u && next_u) {
-                    set_at(&mut inner_param_uniform, p, false);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
             }
         }
-        // Final propagation pass so `inner_inst_uniform` matches final `inner_param_uniform`.
-        propagate_uniform(&inner_param_uniform, &mut inner_inst_uniform);
-
-        let inner_cond = inner_shape.inner_cond();
-        let inner_is_uniform = at_bool(&inner_inst_uniform, to_idx(inner_cond));
+        let mut link = |v: u32, dest: usize| {
+            let src = to_idx(v);
+            if is_inner_blk(at_u32(&inst_block, src)) {
+                let edge = to_u32(edges.len());
+                edges.push((dest, at_u32(&first_use, src)));
+                set_at(&mut first_use, src, edge);
+            } else if !external_uniform(v) {
+                seed(dest);
+            }
+        };
+        for blk in inner_blocks.into_iter().flatten() {
+            for inst in view.params(Block(blk)).end..view.terminator(Block(blk)) {
+                for_each_use(view, inst, |v| link(v, inst));
+            }
+        }
+        let n_ip = ih_params.len();
+        for (p, &init) in inner_init_args.iter().enumerate() {
+            link(init, ih_params.start + p);
+        }
+        for (p, &next) in inner_next_args.iter().enumerate() {
+            link(next, ih_params.start + p);
+        }
+        if let InnerShape::HeaderBranch(ref br) = inner_shape {
+            let params = view.params(Block(br.merge_blk.unwrap_or(inner_hdr)));
+            for (k, dest) in params.enumerate() {
+                let t = at_u32(&br.then_join_args, k);
+                let e = at_u32(&br.else_join_args, k);
+                link(t, dest);
+                if t != e {
+                    link(e, dest);
+                    link(br.branch_cond, dest);
+                }
+            }
+        }
+        while let Some(src) = varying.pop() {
+            let mut edge = at_u32(&first_use, src);
+            while let Some(&(dest, next)) = edges.get(to_idx(edge)) {
+                if at_bool(&inner_inst_uniform, dest) {
+                    set_at(&mut inner_inst_uniform, dest, false);
+                    varying.push(dest);
+                }
+                edge = next;
+            }
+        }
+        let mut inner_param_uniform = Vec::with_capacity_in(n_ip, alloc);
+        for p in ih_params.clone() {
+            inner_param_uniform.push(at_bool(&inner_inst_uniform, p));
+        }
+        let inner_is_uniform = if is_inner_blk(at_u32(&inst_block, to_idx(inner_cond))) {
+            at_bool(&inner_inst_uniform, to_idx(inner_cond))
+        } else {
+            external_uniform(inner_cond)
+        };
 
         // For non-uniform `SingleBlock` inner loops, collect any exit values that need latching.
         let mut extra_latched: Vec<u32, A> = Vec::new_in(alloc);
@@ -2478,7 +2475,6 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
         with alloc = wave_alloc { entry_params_new.push(push_param(&mut func, ty)) };
     }
     let q0 = at_u32(&entry_params_new, plan.iv_pos);
-    let mut ptr_end_minus_k = NONE;
     let mut has_k = match plan.iv_kind {
         OuterIvKind::Counted { ty, signed } => {
             let lt_cond = if signed { IntCond::Slt } else { IntCond::Ult };
@@ -2499,16 +2495,6 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
         }
         OuterIvKind::Pointer { stride } => {
             let k_bytes = u64::from(to_u32(k_width)).saturating_mul(stride);
-            let neg_k_bytes = push_iconst_full(&mut func, Ty::I64, (0u64).wrapping_sub(k_bytes));
-            ptr_end_minus_k = push_bin_emit(
-                &mut func,
-                Op::PtrAdd,
-                Flags::NONE,
-                Ty::PTR,
-                bound_new,
-                EmitVal::New(neg_k_bytes),
-                &mut fixups,
-            );
             if let Some(byte_len_ev) = inbounds_ptr_byte_offset(view, plan.iv_init, plan.bound)
                 .map(|bl| EmitVal::resolve(&val_map, bl))
             {
@@ -2533,9 +2519,8 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
                 );
                 push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, is_lt, ge_k)
             } else {
-                // Opaque-pointer fallback: check `q0 + k_width * stride <= bound_new` without
-                // `Op::PtrAddr` and without ever comparing an out-of-bounds pointer by stepping
-                // at most `k_width` times while `p < bound_new`.
+                // Keep failed steps pinned at p. Every accepted step advances strictly
+                // (no unsigned wrap) and ends at or before bound, including step K.
                 let step_c = push_iconst_full(&mut func, Ty::I64, stride);
                 let mut p = q0;
                 let mut ok = push_iconst_full(&mut func, Ty::I1, 1);
@@ -2549,7 +2534,13 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
                     );
                     ok = push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, ok, lt);
                     let p_step = push_bin(&mut func, Op::PtrAdd, Flags::NONE, Ty::PTR, p, step_c);
-                    p = push_select(&mut func, Ty::PTR, ok, p_step, p);
+                    let next = push_select(&mut func, Ty::PTR, ok, p_step, p);
+                    let advanced = push_icmp(&mut func, IntCond::Ult, p, next);
+                    let within = push_icmp_emit(
+                        &mut func, IntCond::Ule, EmitVal::New(next), bound_new, &mut fixups,
+                    );
+                    ok = push_bin(&mut func, Op::And, Flags::NONE, Ty::I1, advanced, within);
+                    p = push_select(&mut func, Ty::PTR, ok, next, p);
                 }
                 ok
             }
@@ -2661,28 +2652,28 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
             // For pointer-IV outer loops loading directly from `[p + off]`, emit contiguous
             // `[q_cur + off + lane * stride]` loads so ARM64 `isel` pairs them into `ldp`.
             let mut emitted_direct_ptr_loads = false;
-            if let OuterIvKind::Pointer { stride } = plan.iv_kind
-                && view.op(inst) == Op::Load
-            {
-                let lat = to_idx(at_u32(view.data, inst));
-                let orig_ptr = at_u32(view.extra, lat);
-                let orig_off = at_u32(view.extra, lat + 1).cast_signed();
-                if orig_ptr == plan.iv_inst {
-                    let all_fit = (0..k_width).all(|lane| {
-                        let off_bytes = u64::from(to_u32(lane)).saturating_mul(stride);
-                        i32::try_from(off_bytes).ok().and_then(|d| orig_off.checked_add(d)).is_some()
-                    });
-                    if all_fit {
-                        let ty = Ty(at_u16(view.tys, inst));
-                        let attr = at_u32(view.attrs, inst);
-                        for (lane, lm) in lane_maps.iter_mut().enumerate() {
+            if view.op(inst) == Op::Load {
+                if let OuterIvKind::Pointer { stride } = plan.iv_kind {
+                    let lat = to_idx(at_u32(view.data, inst));
+                    let orig_ptr = at_u32(view.extra, lat);
+                    let orig_off = at_u32(view.extra, lat + 1).cast_signed();
+                    if orig_ptr == plan.iv_inst {
+                        let all_fit = (0..k_width).all(|lane| {
                             let off_bytes = u64::from(to_u32(lane)).saturating_mul(stride);
-                            let delta = i32::try_from(off_bytes).unwrap_or(0);
-                            let total_off = orig_off.wrapping_add(delta);
-                            let ld = push_load(&mut func, ty, q_cur, total_off, attr);
-                            set_at(lm, inst, ld);
+                            i32::try_from(off_bytes).ok().and_then(|d| orig_off.checked_add(d)).is_some()
+                        });
+                        if all_fit {
+                            let ty = Ty(at_u16(view.tys, inst));
+                            let attr = at_u32(view.attrs, inst);
+                            for (lane, lm) in lane_maps.iter_mut().enumerate() {
+                                let off_bytes = u64::from(to_u32(lane)).saturating_mul(stride);
+                                let delta = i32::try_from(off_bytes).unwrap_or(0);
+                                let total_off = orig_off.wrapping_add(delta);
+                                let ld = push_load(&mut func, ty, q_cur, total_off, attr);
+                                set_at(lm, inst, ld);
+                            }
+                            emitted_direct_ptr_loads = true;
                         }
-                        emitted_direct_ptr_loads = true;
                     }
                 }
             }
@@ -2747,7 +2738,7 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
             let inner_cond_inverted = *inner_cond_inverted;
             let branch_opt = match &plan.inner_shape {
                 InnerShape::HeaderBranch(br) => Some(br),
-                _ => None,
+                InnerShape::HeaderBody { .. } | InnerShape::SingleBlock { .. } => None,
             };
             // `b_amac_inner_hdr`: ZERO `active` block params!
             let _ = begin_block(&mut func, BlockKind::Normal);
@@ -2911,13 +2902,12 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
                         for k in 0..mb_params.len() {
                             let tv = resolve_lane_val(at_u32(&br.then_join_args, k), lm, &val_map);
                             let ev = resolve_lane_val(at_u32(&br.else_join_args, k), lm, &val_map);
-                            let sel = if let EmitVal::New(v) = tv
-                                && tv == ev
-                            {
-                                v
-                            } else {
-                                let ty = Ty(at_u16(view.tys, mb_params.start + k));
-                                push_select_emit(f, ty, bcond, tv, ev, fxs)
+                            let sel = match tv {
+                                EmitVal::New(v) if tv == ev => v,
+                                EmitVal::New(_) | EmitVal::Pending(_) => {
+                                    let ty = Ty(at_u16(view.tys, mb_params.start + k));
+                                    push_select_emit(f, ty, bcond, tv, ev, fxs)
+                                }
                             };
                             set_at(lm, mb_params.start + k, sel);
                         }
@@ -3328,10 +3318,21 @@ fn rewrite_amac_nest<A: Allocator + Copy>(
             let mk = push_icmp(&mut func, IntCond::Uge, rem, k_c_latch);
             (Some(rem), mk)
         }
-        OuterIvKind::Pointer { .. } => {
+        OuterIvKind::Pointer { stride } => {
             // Since `b_amac_outer_body` is only reached when `bound_new - q0 >= k_bytes`,
             // `ptr_end_minus_k` lies in `[q0, bound_new]` and `q_next <= bound_new`, so this
             // single comparison is both wrap-free and strictly within provenance bounds.
+            let k_bytes = u64::from(to_u32(k_width)) * stride;
+            let neg_k_bytes = push_iconst_full(&mut func, Ty::I64, (0u64).wrapping_sub(k_bytes));
+            let ptr_end_minus_k = push_bin_emit(
+                &mut func,
+                Op::PtrAdd,
+                Flags::NONE,
+                Ty::PTR,
+                bound_new,
+                EmitVal::New(neg_k_bytes),
+                &mut fixups,
+            );
             let mk = push_icmp(&mut func, IntCond::Ule, q_next, ptr_end_minus_k);
             (None, mk)
         }

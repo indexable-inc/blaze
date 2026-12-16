@@ -5,10 +5,10 @@ use core::ops::Range;
 
 use blaze_own::Vec;
 
-use crate::func::{CompoundRec, FnAttrs, Head, LirTablesView, NONE, ParamRec, SigRec, SlotRec};
+use crate::func::{CompoundRec, FnAttrs, Head, LirTablesView, NONE, ParamRec, RefRec, SigRec, SlotRec};
 
 use super::{
-    At, Block, BlockKind, CfgAnalysis, Conv, EdgeKind, Flags, Layout, MemoryFact, Op, Operands,
+    At, Block, BlockKind, CfgAnalysis, Conv, EdgeKind, Field, Flags, Layout, MemoryFact, Op, Operands,
     Result, SigId, Ty, Value, VerifyError, View, WalkError, Word, block, check_memory,
     check_op_result, check_ty, func, index, inline_word, memory_fact, operand_edges, optional,
     structure_debug, structure_tables, types, walk, within,
@@ -41,6 +41,7 @@ pub struct StreamVerifier<A: Allocator + Copy> {
     // Sparse, sorted by emission order. Keep only facts a later memory operation can use.
     memory_facts: Vec<(Value, MemoryFact), A>,
     checked_slots: Vec<SlotRec, A>,
+    checked_refs: Vec<RefRec, A>,
     blocks: Vec<BlockFacts, A>,
     layout: Vec<Block, A>,
     successors: Vec<u32, A>,
@@ -64,6 +65,7 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
             tys: Vec::new_in(alloc),
             memory_facts: Vec::new_in(alloc),
             checked_slots: Vec::new_in(alloc),
+            checked_refs: Vec::new_in(alloc),
             blocks: Vec::new_in(alloc),
             layout: Vec::new_in(alloc),
             successors: Vec::new_in(alloc),
@@ -128,6 +130,9 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         if !tables.slots.starts_with(self.checked_slots.as_slice()) {
             return Err("slot table changed after entry");
         }
+        if !tables.refs.starts_with(self.checked_refs.as_slice()) {
+            return Err("reference table changed after entry");
+        }
         if !tables.sigs.starts_with(self.checked_sigs.as_slice())
             || !tables.sig_params.starts_with(self.checked_sig_params.as_slice())
             || !tables.compounds.starts_with(self.checked_compounds.as_slice())
@@ -145,6 +150,9 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         if tables.slots.len() < self.checked_slots.len() {
             return Err("slot table changed after entry");
         }
+        if tables.refs.len() < self.checked_refs.len() {
+            return Err("reference table changed after entry");
+        }
         if tables.sigs.len() < self.checked_sigs.len()
             || tables.sig_params.len() < self.checked_sig_params.len()
             || tables.compounds.len() < self.checked_compounds.len()
@@ -159,6 +167,8 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         }
         let slots = self.checked_slots.len();
         self.checked_slots.extend_from_slice(&tables.slots[slots..]);
+        let refs = self.checked_refs.len();
+        self.checked_refs.extend_from_slice(&tables.refs[refs..]);
         let sigs = self.checked_sigs.len();
         let params = self.checked_sig_params.len();
         let compounds = self.checked_compounds.len();
@@ -302,6 +312,13 @@ impl<A: Allocator + Copy> StreamVerifier<A> {
         let cross_uses = &mut self.cross_block_uses;
         let mut visit = |word| {
             index(&view, word, self.tys.len(), self.blocks.len())?;
+            // Compare each referenced row at use as well as the whole prefix at finish.
+            // Otherwise a temporary change restored after a call could evade the check.
+            if let Word::Of(Field::Ref, row) = word {
+                if view.refs[row as usize] != self.checked_refs[row as usize] {
+                    return Err("reference table changed after entry");
+                }
+            }
             if let Word::Value(value) = word {
                 if self.tys[value as usize] == Ty::NONE.0 {
                     return Err("a use of an instruction that makes no value");
@@ -531,7 +548,7 @@ mod tests {
     use alloc::alloc::Global;
 
     use crate::flags::{AtomicRmw, Ordering};
-    use crate::func::LirTables;
+    use crate::func::{LirTables, RefKind};
 
     use super::*;
 
@@ -596,6 +613,38 @@ mod tests {
                     assert_eq!(result.unwrap_err().rule, "an atomic access wider than its slot or its alignment");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn stream_rejects_reference_changes_during_and_after_calls() {
+        for temporary in [true, false] {
+            let mut tables = LirTables::new_in(Head { ptr_bits: 64, sig: 0, attrs: 0 }, Global);
+            tables.sigs.push(SigRec { conv: Conv::C as u8, ..SigRec::default() });
+            let mut verifier = StreamVerifier::new(Global);
+            let entry = verifier.create_block(BlockKind::Normal);
+            verifier.begin_block(entry, &tables.view());
+            tables.refs.push(RefRec { place: 0, kind: RefKind::Func as u32 });
+            verifier.push_op(
+                Value(0), Op::Call, Flags::NONE, Ty::NONE, 0, &[0, 0, 0], 0, 0, &tables.view(),
+            );
+            assert!(verifier.is_valid());
+            if temporary {
+                tables.refs[0].place = 1;
+                verifier.push_op(
+                    Value(1), Op::Call, Flags::NONE, Ty::NONE, 0, &[0, 0, 0], 0, 0, &tables.view(),
+                );
+                tables.refs[0].place = 0;
+            }
+            let ret = Value(verifier.value_count());
+            verifier.push_op(ret, Op::Return, Flags::NONE, Ty::NONE, 0, &[0], 0, 0, &tables.view());
+            if !temporary {
+                tables.refs[0].kind = RefKind::Static as u32;
+            }
+            assert_eq!(
+                verifier.finish(&tables.view()).unwrap_err().rule,
+                "reference table changed after entry",
+            );
         }
     }
 

@@ -19,6 +19,7 @@
 
 use core::alloc::Allocator;
 
+use blaze_hash::{FixedState, Set, SetOpts};
 use blaze_own::{BrandedAlloc, LinearGuard, Vec, soa, with_brand};
 
 use super::{
@@ -28,6 +29,7 @@ use super::{
 };
 use crate::{
     Block, Flags, Func, IntCond, Op, Ty, View,
+    op::{IntExtendKind, MemoryRole},
     verify,
 };
 
@@ -100,16 +102,6 @@ fn is_schedulable_pure(op: Op, flags: Flags) -> bool {
     )
 }
 
-#[inline]
-fn op_latency(op: Op) -> u32 {
-    match op {
-        Op::Load => 4,
-        Op::Mul | Op::Umulhi | Op::Smulhi | Op::Fmul | Op::Fadd | Op::Fsub | Op::Fma | Op::Fmuladd => 3,
-        Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Icmp | Op::Fcmp => 0,
-        _ => 1,
-    }
-}
-
 /// High-pressure threshold for intra-segment live values.
 /// Leaves headroom for outer-loop live-through values so total live GPRs stay <= 25 on AArch64.
 const REG_PRESSURE_HIGH: usize = 16;
@@ -136,8 +128,7 @@ const LOAD_HOIST_PRESSURE_LIMIT: usize = 27;
 /// remaining non-exit readers.
 const EXIT_ALU_DEFER_PRESSURE: usize = 14;
 
-/// Bounds on whole-function backward CFG liveness (Rule 18). Above these limits,
-/// `seg_live_through` falls back to `0` (`seg_pressure_high == REG_PRESSURE_HIGH`).
+/// Only schedule with complete CFG liveness within these space and iteration bounds.
 const MAX_LIVENESS_BLOCKS: usize = 512;
 const MAX_LIVENESS_INSTS: usize = 8192;
 const MAX_LIVENESS_WORDS: usize = 32_768;
@@ -270,7 +261,7 @@ fn compute_cfg_liveness<A: Allocator + Copy>(
     }
 
     let total_words = blocks * words;
-    let live_out = with_brand(|_brand| {
+    with_brand(|_brand| {
         let mut sets = LinearGuard::new(
             with alloc = wave_alloc { blaze_own::cap::Soa::<(u64, u64)>::from_elem((0u64, 0u64), total_words) },
             move |s: blaze_own::cap::Soa<_>| with alloc = wave_alloc { s.free() },
@@ -385,14 +376,13 @@ fn compute_cfg_liveness<A: Allocator + Copy>(
                 }
             }
             if !changed {
-                break;
+                // Every successor's live-in was stable throughout this sweep.
+                return Some(CfgLiveness { words, live_out });
             }
         }
 
-        live_out
-    });
-
-    Some(CfgLiveness { words, live_out })
+        None
+    })
 }
 
 #[inline]
@@ -431,9 +421,9 @@ fn is_folded_ptr_add_offset(view: &View<'_>, off: usize) -> bool {
     if off >= view.len() {
         return false;
     }
-    let inner = match view.op(off) {
-        Op::Zext | Op::Sext => to_idx(at_u32(view.data, off)),
-        _ => off,
+    let inner = match view.op(off).int_extend_kind() {
+        IntExtendKind::Zero | IntExtendKind::Sign => to_idx(at_u32(view.data, off)),
+        IntExtendKind::None => off,
     };
     if inner >= view.len() {
         return false;
@@ -722,38 +712,42 @@ impl KillCtx<'_, '_> {
     }
 }
 
-#[inline]
-fn record_replaced_param<A: Allocator>(
-    node: usize,
-    param_vi: usize,
-    rep_head: &mut [usize],
-    rep_edges: &mut Vec<RepEdge, A>,
-) {
-    let mut cur = at_head(rep_head, node);
-    while cur != usize::MAX {
-        let Some(&edge) = rep_edges.get(cur) else {
-            break;
-        };
-        if edge.param == param_vi {
-            return;
-        }
-        cur = edge.next;
-    }
-    let entry = rep_edges.len();
-    rep_edges.push(RepEdge { param: param_vi, next: at_head(rep_head, node) });
-    set_at(rep_head, node, entry);
+/// Index exact pairs while collecting edges. The lists retain deterministic
+/// traversal order without scanning a node's previous replacements on insert.
+struct Replacements<A: Allocator> {
+    seen: Set<(usize, usize), FixedState, A>,
+    edges: Vec<RepEdge, A>,
 }
 
-fn record_rep_with_converts<A: Allocator>(
+impl<A: Allocator + Copy> Replacements<A> {
+    fn new(alloc: A) -> Self {
+        Self {
+            seen: Set::new(SetOpts { hasher: FixedState, alloc, capacity: None }),
+            edges: Vec::new_in(alloc),
+        }
+    }
+
+    fn record(&mut self, node: usize, param: usize, head: &mut [usize]) -> bool {
+        if !self.seen.insert((node, param)) {
+            return false;
+        }
+        let entry = self.edges.len();
+        self.edges.push(RepEdge { param, next: at_head(head, node) });
+        set_at(head, node, entry);
+        true
+    }
+}
+
+fn record_rep_with_converts<A: Allocator + Copy>(
     view: &View<'_>,
     arg_vi: usize,
     param_vi: usize,
     head: &mut [usize],
-    edges: &mut Vec<RepEdge, A>,
+    reps: &mut Replacements<A>,
 ) -> usize {
     let len = view.len();
     let mut cur_vi = arg_vi;
-    record_replaced_param(cur_vi, param_vi, head, edges);
+    reps.record(cur_vi, param_vi, head);
     for _ in 0..MAX_CONVERT_CHAIN {
         if !matches!(
             view.op(cur_vi),
@@ -769,7 +763,7 @@ fn record_rep_with_converts<A: Allocator>(
             break;
         }
         cur_vi = src_vi;
-        record_replaced_param(cur_vi, param_vi, head, edges);
+        reps.record(cur_vi, param_vi, head);
     }
     cur_vi
 }
@@ -843,15 +837,12 @@ fn collect_global_loop_reps<'id, A: Allocator + Copy>(
 
     // Scan all reachable terminators once for CFG back-edges replacing loop-header parameters.
     let (_, _, _, _, _, _, head, _, _, _, _, func_flags) = func_inst.columns_mut();
-    let mut edges: Vec<RepEdge, A> = Vec::new_in(alloc);
+    let mut reps = Replacements::new(alloc);
     let mut pending = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<(usize, usize, u32)>| with alloc = wave_alloc { v.free() },
     );
-    let mut seen_pairs = blaze_own::LinearGuard::new(
-        with alloc = wave_alloc { blaze_own::cap::Vec::new() },
-        move |v: blaze_own::cap::Vec<(usize, usize)>| with alloc = wave_alloc { v.free() },
-    );
+    let mut seen_pairs = Set::new(SetOpts { hasher: FixedState, alloc, capacity: None });
 
     for bb in 0..blocks {
         let bb_rpo = at_u32(rpo_pos, bb);
@@ -886,19 +877,15 @@ fn collect_global_loop_reps<'id, A: Allocator + Copy>(
                     continue;
                 }
                 set_flag8(func_flags, param_vi, FUNC_LOOP_REPLACED_PARAM, true);
-                let root_vi = record_rep_with_converts(view, arg_vi, param_vi, head, &mut edges);
+                let root_vi = record_rep_with_converts(view, arg_vi, param_vi, head, &mut reps);
                 if view.op(root_vi) == Op::Param
                     && (root_vi < target_params.start || root_vi >= target_params.end)
                     && seen_pairs.len() < MAX_PARAM_PAIRS
                 {
                     let root_blk = block_of_inst(view, root_vi);
                     let root_rpo = at_u32(rpo_pos, root_blk);
-                    if root_rpo != NONE && root_rpo > target_rpo {
-                        let pair = (root_vi, param_vi);
-                        if !seen_pairs.iter().any(|&p| p == pair) {
-                            with alloc = wave_alloc { seen_pairs.push(pair) };
-                            with alloc = wave_alloc { pending.push((root_vi, param_vi, target_rpo)) };
-                        }
+                    if root_rpo != NONE && root_rpo > target_rpo && seen_pairs.insert((root_vi, param_vi)) {
+                        with alloc = wave_alloc { pending.push((root_vi, param_vi, target_rpo)) };
                     }
                 }
             }
@@ -961,16 +948,12 @@ fn collect_global_loop_reps<'id, A: Allocator + Copy>(
                             continue;
                         }
                         let root_vi =
-                            record_rep_with_converts(view, arg_vi, loop_param_vi, head, &mut edges);
+                            record_rep_with_converts(view, arg_vi, loop_param_vi, head, &mut reps);
                         if view.op(root_vi) == Op::Param && seen_pairs.len() < MAX_PARAM_PAIRS {
                             let root_blk = block_of_inst(view, root_vi);
                             let root_rpo = at_u32(rpo_pos, root_blk);
-                            if root_rpo != NONE && root_rpo > hdr_rpo {
-                                let pair = (root_vi, loop_param_vi);
-                                if !seen_pairs.iter().any(|&p| p == pair) {
-                                    with alloc = wave_alloc { seen_pairs.push(pair) };
-                                    with alloc = wave_alloc { next_pending.push((root_vi, loop_param_vi, hdr_rpo)) };
-                                }
+                            if root_rpo != NONE && root_rpo > hdr_rpo && seen_pairs.insert((root_vi, loop_param_vi)) {
+                                with alloc = wave_alloc { next_pending.push((root_vi, loop_param_vi, hdr_rpo)) };
                             }
                         }
                     }
@@ -980,7 +963,7 @@ fn collect_global_loop_reps<'id, A: Allocator + Copy>(
         }
     }
 
-    edges
+    reps.edges
 }
 
 /// Schedules pure instruction segments inside every basic block using register-pressure-aware
@@ -997,9 +980,13 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
     let wave_alloc = wave_allocator.handle();
     let blocks = view.blocks();
     let len = view.len();
+    let mut stats = SchedStats { insts_reordered: reordered, ..SchedStats::default() };
     if len < 4 {
-        return Ok(SchedOutput { func: view.to_func_in(alloc), stats: SchedStats::default() });
+        return Ok(SchedOutput { func: view.to_func_in(alloc), stats });
     }
+    let Some(liv) = compute_cfg_liveness(&view, alloc) else {
+        return Ok(SchedOutput { func: view.to_func_in(alloc), stats });
+    };
 
     with_brand(|brand| {
     let balloc = BrandedAlloc::new(alloc, brand);
@@ -1077,10 +1064,6 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
         has_loop = true;
     }
 
-    // Whole-function backward CFG liveness over non-constant scalar GPR values (bounded by Rule 18)
-    // so each segment's pressure threshold accounts for unread live-through GPRs entering the
-    // segment without double-counting operands already tracked in `region_live`.
-    let liveness = compute_cfg_liveness(&view, alloc);
     let mut blk_used = blaze_own::LinearGuard::new(
         with alloc = wave_alloc { blaze_own::cap::Vec::new() },
         move |v: blaze_own::cap::Vec<usize>| with alloc = wave_alloc { v.free() },
@@ -1099,7 +1082,6 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
     func.block_starts.clear();
     func.block_kinds.clear();
 
-    let mut stats = SchedStats { insts_reordered: reordered, ..SchedStats::default() };
     let mut fixups: Vec<ValFixup, A> = Vec::new_in(alloc);
 
     for b in 0..blocks {
@@ -1188,7 +1170,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                     let orig = seg_start + i;
                     let op = view.op(orig);
                     succs.push(Vec::new_in(alloc));
-                    set_at(lats, i, op_latency(op));
+                    set_at(lats, i, op.estimated_latency());
                     let mut fl = 0u16;
                     if op == Op::Load {
                         fl |= SEG_IS_LOAD;
@@ -1269,24 +1251,26 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             // pressure (`+0` on def, `-0` on any kill inside the segment) keeps `region_live`
             // balanced while preventing phantom `+1/+2` spikes from blocking load hoisting.
             let is_addr_only_consumer = |cons_orig: usize, ptr_orig: usize| -> bool {
-                match view.op(cons_orig) {
-                    Op::Load => {
+                match view.op(cons_orig).memory_role() {
+                    MemoryRole::Load => {
                         let cat = to_idx(at_u32(view.data, cons_orig));
                         to_idx(at_u32(view.extra, cat)) == ptr_orig
                     }
-                    Op::Store => {
+                    MemoryRole::Store => {
                         let cat = to_idx(at_u32(view.data, cons_orig));
                         to_idx(at_u32(view.extra, cat)) != ptr_orig
                             && to_idx(at_u32(view.extra, cat + 1)) == ptr_orig
                     }
-                    _ => false,
+                    MemoryRole::None | MemoryRole::MaskedLoad | MemoryRole::MaskedStore
+                    | MemoryRole::Gather | MemoryRole::Scatter | MemoryRole::Memcpy
+                    | MemoryRole::Memmove | MemoryRole::Memset | MemoryRole::Memcmp
+                    | MemoryRole::AtomicLoad | MemoryRole::AtomicStore | MemoryRole::AtomicRmw
+                    | MemoryRole::Cmpxchg | MemoryRole::Fence | MemoryRole::GpuBarrier
+                    | MemoryRole::SlotLifetime | MemoryRole::FrameAlloc | MemoryRole::CallOrOpaque => false,
                 }
             };
             let is_live_out_of_block = |vi: usize| -> bool {
-                match liveness.as_ref() {
-                    Some(liv) => bit_get(&liv.live_out, b * liv.words, vi),
-                    None => true,
-                }
+                bit_get(&liv.live_out, b * liv.words, vi)
             };
             {
                 let (_, _, intra_val_uses, _, _, _, _, seg_flags) = seg.columns_mut();
@@ -1381,7 +1365,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             // before `seg_start`, still live at/after `seg_end` or out of block `b`, and NOT
             // already counted in `region_live` via `seg_stamp == cur_stamp`).
             let mut seg_live_through = 0usize;
-            if let Some(ref liv) = liveness {
+            {
                 let (_, _, _, _, seg_stamp, _, _, _, blk_last_use, blk_stamp, _, _) =
                     func_inst.columns_mut();
                 if !blk_uses_ready {
@@ -1440,7 +1424,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             // updates (`PtrAdd`/`Add`/`Sub` feeding both `Icmp -> Br` and the back-edge) still
             // register in `rep_head` and defer until all earlier readers of the IV parameter run.
             // `SEG_EXIT_LEAF` marks segment-exit-only leaves (`only_feeds_exit && succs[i].is_empty()`).
-            // All ops keep their true `op_latency` height so post-kill loads (`ldrh`) fire
+            // All ops keep their estimated latency height so post-kill loads (`ldrh`) fire
             // immediately with full priority once the dying state is killed!
             let mut term_cond_vi = usize::MAX;
             if view.op(term) == Op::Br {
@@ -1499,7 +1483,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
             // `Load -> Zext`) so replacements wait until the replaced parameter has no other
             // remaining segment readers, then schedule immediately at full priority.
             let is_iv_update_op = |op: Op| matches!(op, Op::Add | Op::Sub | Op::PtrAdd);
-            let mut rep_edges: Vec<RepEdge, A> = Vec::new_in(alloc);
+            let mut reps = Replacements::new(alloc);
             {
                 let (_, _, _, _, _, rep_head, _, seg_flags) = seg.columns_mut();
                 let (_, _, _, _, seg_stamp, rep_param_stamp, global_rep_head, _, _, _, _, _) =
@@ -1532,7 +1516,9 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                                     set_flag16(seg_flags, node, SEG_IV_TERM_UPDATE, true);
                                 }
                                 set_at(rep_param_stamp, param_vi, cur_stamp);
-                                record_replaced_param(node, param_vi, rep_head, &mut rep_edges);
+                                if !reps.record(node, param_vi, rep_head) {
+                                    continue;
+                                }
                                 while matches!(
                                     view.op(seg_start + node),
                                     Op::Zext | Op::Sext | Op::Trunc | Op::Bitcast
@@ -1559,12 +1545,9 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                                                 );
                                             }
                                             node = prev;
-                                            record_replaced_param(
-                                                node,
-                                                param_vi,
-                                                rep_head,
-                                                &mut rep_edges,
-                                            );
+                                            if !reps.record(node, param_vi, rep_head) {
+                                                break;
+                                            }
                                             continue;
                                         }
                                     }
@@ -1713,7 +1696,7 @@ pub fn schedule_dag<A: Allocator + Copy>(view: View<'_>, alloc: A) -> Result<Sch
                         func: &*func_inst,
                         op_starts: &op_starts,
                         inst_ops: &inst_ops,
-                        rep_edges: &rep_edges,
+                        rep_edges: &reps.edges,
                         global_rep_edges: &global_rep_edges,
                     };
                     let fam_match = |n: usize| -> bool {
@@ -2269,10 +2252,11 @@ mod tests {
         let mut last_and_pos = None;
         let mut load_pos = None;
         for inst in loop_range {
-            match sv.op(inst) {
-                Op::And => last_and_pos = Some(inst),
-                Op::Load => load_pos = Some(inst),
-                _ => {}
+            let op = sv.op(inst);
+            if op == Op::And {
+                last_and_pos = Some(inst);
+            } else if op == Op::Load {
+                load_pos = Some(inst);
             }
         }
         let last_and = last_and_pos.unwrap();
@@ -2330,10 +2314,11 @@ mod tests {
         let mut add_pos2 = None;
         let mut load_pos2 = None;
         for inst in sv2.block(Block(0)) {
-            match sv2.op(inst) {
-                Op::Add => add_pos2 = Some(inst),
-                Op::Load => load_pos2 = Some(inst),
-                _ => {}
+            let op = sv2.op(inst);
+            if op == Op::Add {
+                add_pos2 = Some(inst);
+            } else if op == Op::Load {
+                load_pos2 = Some(inst);
             }
         }
         assert!(
@@ -2666,11 +2651,13 @@ mod tests {
         let mut load_pos = None;
         let mut xor_pos = None;
         for inst in sv2.block(Block(1)) {
-            match sv2.op(inst) {
-                Op::And => and_pos = Some(inst),
-                Op::Load => load_pos = Some(inst),
-                Op::Xor => xor_pos = Some(inst),
-                _ => {}
+            let op = sv2.op(inst);
+            if op == Op::And {
+                and_pos = Some(inst);
+            } else if op == Op::Load {
+                load_pos = Some(inst);
+            } else if op == Op::Xor {
+                xor_pos = Some(inst);
             }
         }
         let and_i = and_pos.unwrap();
@@ -2918,10 +2905,11 @@ mod tests {
         let mut and_pos = None;
         let mut load_pos = None;
         for inst in sv2.block(Block(2)) {
-            match sv2.op(inst) {
-                Op::And => and_pos = Some(inst),
-                Op::Load => load_pos = Some(inst),
-                _ => {}
+            let op = sv2.op(inst);
+            if op == Op::And {
+                and_pos = Some(inst);
+            } else if op == Op::Load {
+                load_pos = Some(inst);
             }
         }
         let and_i = and_pos.unwrap();
@@ -3431,28 +3419,27 @@ mod tests {
         let mut and_pos = None;
         let mut not_pos = None;
         for inst in seg_start..term {
-            match sv.op(inst) {
-                Op::Add => {
-                    let mut reads_e_of = false;
-                    // Operand-only: an `add` has no targets.
-                    for_each_operand_use(&sv, inst, |v| {
-                        if to_idx(v) == seg_start {
-                            reads_e_of = true;
-                        }
-                    });
-                    if reads_e_of {
-                        of_val_pos = Some(inst);
+            let op = sv.op(inst);
+            if op == Op::Add {
+                let mut reads_e_of = false;
+                // Operand-only: an `add` has no targets.
+                for_each_operand_use(&sv, inst, |v| {
+                    if to_idx(v) == seg_start {
+                        reads_e_of = true;
                     }
+                });
+                if reads_e_of {
+                    of_val_pos = Some(inst);
                 }
-                Op::Lshr => {
-                    lshr_count += 1;
-                    if first_lshr_pos.is_none() {
-                        first_lshr_pos = Some(inst);
-                    }
+            } else if op == Op::Lshr {
+                lshr_count += 1;
+                if first_lshr_pos.is_none() {
+                    first_lshr_pos = Some(inst);
                 }
-                Op::And => and_pos = Some(inst),
-                Op::Not => not_pos = Some(inst),
-                _ => {}
+            } else if op == Op::And {
+                and_pos = Some(inst);
+            } else if op == Op::Not {
+                not_pos = Some(inst);
             }
         }
         let of_val_i = of_val_pos.unwrap();
@@ -3682,33 +3669,33 @@ mod tests {
         let mut not_pos = None;
         let mut next_of_pos = None;
         for inst in seg_start..term {
-            match sv.op(inst) {
-                Op::Load => load_pos = Some(inst),
-                Op::Add => {
-                    if Ty(at_u16(sv.tys, inst)) == Ty::I32 {
-                        of_val_pos = Some(inst);
-                    } else if let Some(and_i) = and_pos {
-                        let mut reads_and = false;
-                        // Operand-only: an `add` has no targets.
-                        for_each_operand_use(&sv, inst, |v| {
-                            if to_idx(v) == and_i {
-                                reads_and = true;
-                            }
-                        });
-                        if reads_and {
-                            next_of_pos = Some(inst);
+            let op = sv.op(inst);
+            if op == Op::Load {
+                load_pos = Some(inst);
+            } else if op == Op::Add {
+                if Ty(at_u16(sv.tys, inst)) == Ty::I32 {
+                    of_val_pos = Some(inst);
+                } else if let Some(and_i) = and_pos {
+                    let mut reads_and = false;
+                    // Operand-only: an `add` has no targets.
+                    for_each_operand_use(&sv, inst, |v| {
+                        if to_idx(v) == and_i {
+                            reads_and = true;
                         }
+                    });
+                    if reads_and {
+                        next_of_pos = Some(inst);
                     }
                 }
-                Op::Lshr => {
-                    lshr_count += 1;
-                    if first_lshr_pos.is_none() {
-                        first_lshr_pos = Some(inst);
-                    }
+            } else if op == Op::Lshr {
+                lshr_count += 1;
+                if first_lshr_pos.is_none() {
+                    first_lshr_pos = Some(inst);
                 }
-                Op::And => and_pos = Some(inst),
-                Op::Not => not_pos = Some(inst),
-                _ => {}
+            } else if op == Op::And {
+                and_pos = Some(inst);
+            } else if op == Op::Not {
+                not_pos = Some(inst);
             }
         }
         let load_i = load_pos.unwrap();
@@ -3923,13 +3910,12 @@ mod tests {
         let mut last_load_pos = None;
         let mut ptr_add_pos = None;
         for inst in loop_range {
-            match sv.op(inst) {
-                Op::Load => {
-                    load_count += 1;
-                    last_load_pos = Some(inst);
-                }
-                Op::PtrAdd => ptr_add_pos = Some(inst),
-                _ => {}
+            let op = sv.op(inst);
+            if op == Op::Load {
+                load_count += 1;
+                last_load_pos = Some(inst);
+            } else if op == Op::PtrAdd {
+                ptr_add_pos = Some(inst);
             }
         }
         assert_eq!(load_count, 4);
@@ -4158,10 +4144,11 @@ mod tests {
         let mut load_pos_hi = None;
         let mut first_alu_hi = None;
         for inst in sv_hi.block(Block(1)) {
-            match sv_hi.op(inst) {
-                Op::Load => load_pos_hi = Some(inst),
-                Op::And | Op::Or if first_alu_hi.is_none() => first_alu_hi = Some(inst),
-                _ => {}
+            let op = sv_hi.op(inst);
+            if op == Op::Load {
+                load_pos_hi = Some(inst);
+            } else if matches!(op, Op::And | Op::Or) && first_alu_hi.is_none() {
+                first_alu_hi = Some(inst);
             }
         }
         assert_eq!(sv_hi.op(seg_start_hi), Op::Xor);
@@ -4382,12 +4369,15 @@ mod tests {
         let mut load_pos_hi = None;
         let mut first_alu_hi = None;
         for inst in sv_hi.block(Block(1)) {
-            match sv_hi.op(inst) {
-                Op::Shl => shl_pos_hi = Some(inst),
-                Op::PtrAdd => ptr_add_pos_hi = Some(inst),
-                Op::Load => load_pos_hi = Some(inst),
-                Op::And | Op::Or if first_alu_hi.is_none() => first_alu_hi = Some(inst),
-                _ => {}
+            let op = sv_hi.op(inst);
+            if op == Op::Shl {
+                shl_pos_hi = Some(inst);
+            } else if op == Op::PtrAdd {
+                ptr_add_pos_hi = Some(inst);
+            } else if op == Op::Load {
+                load_pos_hi = Some(inst);
+            } else if matches!(op, Op::And | Op::Or) && first_alu_hi.is_none() {
+                first_alu_hi = Some(inst);
             }
         }
         assert_eq!(sv_hi.op(seg_start_hi), Op::Xor);
@@ -4709,11 +4699,13 @@ mod tests {
         let mut second_load_26 = None;
         let mut first_alu_26 = None;
         for inst in sv_26.block(Block(1)) {
-            match sv_26.op(inst) {
-                Op::Load if first_load_26.is_none() => first_load_26 = Some(inst),
-                Op::Load => second_load_26 = Some(inst),
-                Op::And | Op::Or if first_alu_26.is_none() => first_alu_26 = Some(inst),
-                _ => {}
+            let op = sv_26.op(inst);
+            if op == Op::Load && first_load_26.is_none() {
+                first_load_26 = Some(inst);
+            } else if op == Op::Load {
+                second_load_26 = Some(inst);
+            } else if matches!(op, Op::And | Op::Or) && first_alu_26.is_none() {
+                first_alu_26 = Some(inst);
             }
         }
         let l1_26 = first_load_26.unwrap();
@@ -4733,10 +4725,11 @@ mod tests {
         let mut first_load_27 = None;
         let mut first_alu_27 = None;
         for inst in sv_27.block(Block(1)) {
-            match sv_27.op(inst) {
-                Op::Load if first_load_27.is_none() => first_load_27 = Some(inst),
-                Op::And | Op::Or if first_alu_27.is_none() => first_alu_27 = Some(inst),
-                _ => {}
+            let op = sv_27.op(inst);
+            if op == Op::Load && first_load_27.is_none() {
+                first_load_27 = Some(inst);
+            } else if matches!(op, Op::And | Op::Or) && first_alu_27.is_none() {
+                first_alu_27 = Some(inst);
             }
         }
         assert!(
@@ -4883,14 +4876,19 @@ mod tests {
         let mut ext_hi0_pos = None;
         let mut ext_hi1_pos = None;
         for inst in seg_start..term {
-            match sv.op(inst) {
-                Op::Add => next_bits_pos = Some(inst),
-                Op::Not => next_ml_pos = Some(inst),
-                Op::Or => w0_pos = Some(inst),
-                Op::Umax => w2_pos = Some(inst),
-                Op::Mul => ext_hi0_pos = Some(inst),
-                Op::Lshr => ext_hi1_pos = Some(inst),
-                _ => {}
+            let op = sv.op(inst);
+            if op == Op::Add {
+                next_bits_pos = Some(inst);
+            } else if op == Op::Not {
+                next_ml_pos = Some(inst);
+            } else if op == Op::Or {
+                w0_pos = Some(inst);
+            } else if op == Op::Umax {
+                w2_pos = Some(inst);
+            } else if op == Op::Mul {
+                ext_hi0_pos = Some(inst);
+            } else if op == Op::Lshr {
+                ext_hi1_pos = Some(inst);
             }
         }
         let next_bits_i = next_bits_pos.unwrap();

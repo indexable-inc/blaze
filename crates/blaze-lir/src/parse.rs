@@ -102,7 +102,7 @@ fn lex(line: &str, number: usize) -> Result<Vec<Tok<'_>>> {
                             };
                             text.push(char::from((hi * 16 + lo) as u8));
                         }
-                        _ => return Err(error(number, "an escape (\\\\, \\\" or \\xNN)", line)),
+                        Some(_) | None => return Err(error(number, "an escape (\\\\, \\\" or \\xNN)", line)),
                     },
                     c => text.push(c),
                 }

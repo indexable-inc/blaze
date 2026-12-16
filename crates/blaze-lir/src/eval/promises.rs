@@ -22,10 +22,11 @@
 //! `0..=size` (one past the end is in bounds: `vec.as_ptr().offset(vec.len() as isize)` "is
 //! always safe", the same file).
 //!
-//! Refused by name: `ptr_add nuw` (its promise is about the absolute address, which the
-//! evaluator does not hold), and every flag on every other operation.
+//! The evaluator also accepts `pure` on calls, tail calls and direct invokes, and ignores
+//! optimization hints. It refuses all other flags, including `ptr_add nuw` (its promise
+//! is about the absolute address, which the evaluator does not hold).
 
-use crate::{Flags, Op, flags::FlagKind};
+use crate::{Flags, Op, flags::FlagKind, op::CallKind};
 
 /// Why instruction flags `flags` on `op` are outside the modelled core, or `None` when the
 /// evaluator models every one of them.
@@ -36,22 +37,16 @@ pub(super) fn unmodelled(op: Op, flags: Flags) -> Option<&'static str> {
     if flags == Flags::NONE {
         return None;
     }
-    match op {
-        Op::PtrAdd if flags.contains(Flags::NUW) => {
-            Some("`nuw` on a `ptr_add` (its promise is about the absolute address, which a run does not hold)")
-        }
-        Op::PtrAdd if flags.without(Flags::INBOUNDS) == Flags::NONE => None,
-        Op::Call
-        | Op::CallIndirect
-        | Op::Invoke
-        | Op::TailCall
-        | Op::TailCallIndirect
-            if flags.without(Flags::PURE) == Flags::NONE =>
-        {
-            None
-        }
-        _ => Some("an instruction with flags"),
+    if op == Op::PtrAdd && flags.contains(Flags::NUW) {
+        return Some("`nuw` on a `ptr_add` (its promise is about the absolute address, which a run does not hold)");
     }
+    let modelled = match op.call_kind() {
+        CallKind::None if op == Op::PtrAdd => Flags::INBOUNDS,
+        CallKind::DirectCall | CallKind::IndirectCall | CallKind::DirectInvoke
+        | CallKind::DirectTailCall | CallKind::IndirectTailCall => Flags::PURE,
+        CallKind::None | CallKind::IndirectInvoke => Flags::NONE,
+    };
+    (flags.without(modelled) != Flags::NONE).then_some("an instruction with flags")
 }
 
 /// The offset `ptr_add inbounds` of a pointer `offset` bytes into a slot of `size` bytes, live
@@ -68,6 +63,6 @@ pub(super) fn inbounds_step(offset: i128, by: i128, size: i128, live: bool) -> R
     }
     match offset.checked_add(by) {
         Some(result) if (0..=size).contains(&result) => Ok(result),
-        _ => Err("an `inbounds` step past its slot's bounds"),
+        Some(_) | None => Err("an `inbounds` step past its slot's bounds"),
     }
 }

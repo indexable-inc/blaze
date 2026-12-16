@@ -27,7 +27,7 @@ use super::{
     SimplifyError,
     aegraph::{AegraphOpts, aegraph_optimize},
     bce::eliminate_redundant_checks,
-    dce::{Item, coalesce_cfg, dead, each},
+    dce::{Edge, Item, coalesce_cfg, dead, each},
     ifconv::if_convert,
     licm::hoist_loop_invariants,
     loopnest::{fuse_adjacent_loops, interchange_and_tile_loops},
@@ -45,6 +45,7 @@ use crate::{
 
 /// Stack-tracked block limit for zero-allocation exact natural-loop & probability analysis.
 const MAX_TRACKED_BLOCKS: usize = 512;
+const PRED_WORDS: usize = (MAX_TRACKED_BLOCKS + 63) / 64;
 /// Fixed-point unit execution probability (`1.0 == 1024`).
 const BASE_PROB: u32 = 1024;
 /// Fixed-point cost scale (`1 cycle == 100` cost units).
@@ -152,66 +153,92 @@ fn add_prob(prob: &mut [u32], idx: usize, add: u32) {
     }
 }
 
-/// Returns `true` if block `from` has a terminator edge targeting `target`.
-#[inline]
-fn has_edge(view: &View<'_>, from: usize, target: u32) -> bool {
-    let mut found = false;
-    let term = view.terminator(Block(to_u32(from)));
-    each(view, term, |item| {
-        if let Item::Edge(edge) = item {
-            if edge.block == target {
-                found = true;
-            }
-        }
-    });
-    found
+/// One bit per tracked predecessor. The summary skips empty words on sparse
+/// rows, and duplicate switch targets occupy a single bit.
+#[derive(Clone, Copy)]
+struct Predecessors {
+    words: [u64; PRED_WORDS],
+    occupied: u64,
 }
 
-/// Computes the constant induction-variable step `K >= 1` for a natural loop header `h`
-/// (e.g., `K = 4 * lanes` for 4x-unrolled SIMD, `K = 4` for 4x scalar unroll, `K = 16` for
-/// SIMD `memchr`, `K = 1` for a standard scalar loop).
-fn detect_loop_iv_step(view: &View<'_>, header: usize, in_loop: &[bool], n_tracked: usize) -> u32 {
-    let header_u32 = to_u32(header);
-    let h_params = view.params(Block(header_u32));
-    if h_params.is_empty() {
+impl Predecessors {
+    const EMPTY: Self = Self {
+        words: [0; PRED_WORDS],
+        occupied: 0,
+    };
+
+    fn insert(&mut self, block: usize) {
+        let word = block / 64;
+        self.words[word] |= 1u64 << (block % 64);
+        self.occupied |= 1u64 << word;
+    }
+}
+
+impl Iterator for Predecessors {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.occupied == 0 {
+            return None;
+        }
+        let word = to_idx(self.occupied.trailing_zeros());
+        let bits = self.words[word];
+        self.words[word] = bits & (bits - 1);
+        if self.words[word] == 0 {
+            self.occupied &= self.occupied - 1;
+        }
+        Some(word * 64 + to_idx(bits.trailing_zeros()))
+    }
+}
+
+/// Walk backwards from the header, visiting each tracked member once.
+/// Starting at the header includes all latches and handles self-loops.
+fn loop_members(preds: &[Predecessors], header: usize) -> [bool; MAX_TRACKED_BLOCKS] {
+    let mut inside = [false; MAX_TRACKED_BLOCKS];
+    let mut work = [0usize; MAX_TRACKED_BLOCKS];
+    inside[header] = true;
+    work[0] = header;
+    let mut len = 1;
+    while len > 0 {
+        len -= 1;
+        for p in preds[work[len]] {
+            if p >= header && !inside[p] {
+                inside[p] = true;
+                work[len] = p;
+                len += 1;
+            }
+        }
+    }
+    inside
+}
+
+/// Largest constant induction-variable step on this backedge.
+fn backedge_step(view: &View<'_>, edge: Edge) -> u32 {
+    let Some((start, argc)) = edge.args else { return 1 };
+    let params = view.params(Block(edge.block));
+    if argc != params.len() {
         return 1;
     }
     let mut max_step = 1u32;
-    for l in header..n_tracked {
-        if !at_bool(in_loop, l) {
-            continue;
-        }
-        let term = view.terminator(Block(to_u32(l)));
-        each(view, term, |item| {
-            if let Item::Edge(edge) = item {
-                if edge.block == header_u32 {
-                    if let Some((start, argc)) = edge.args {
-                        if argc == h_params.len() {
-                            for pos in 0..argc {
-                                let p_inst = to_u32(h_params.start + pos);
-                                let back_v = to_idx(at_u32(view.extra, start + pos));
-                                if view.op(back_v) == Op::Add {
-                                    let at = to_idx(at_u32(view.data, back_v));
-                                    let (a, b) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
-                                    let step = if a == p_inst {
-                                        Narrow.const_u64(view, to_idx(b))
-                                    } else if b == p_inst {
-                                        Narrow.const_u64(view, to_idx(a))
-                                    } else {
-                                        None
-                                    };
-                                    if let Some(s) = step {
-                                        if (1..=64).contains(&s) {
-                                            max_step = max_step.max(u32::try_from(s).unwrap_or(1));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
+    for pos in 0..argc {
+        let param = to_u32(params.start + pos);
+        let back_v = to_idx(at_u32(view.extra, start + pos));
+        if view.op(back_v) == Op::Add {
+            let at = to_idx(at_u32(view.data, back_v));
+            let (a, b) = (at_u32(view.extra, at), at_u32(view.extra, at + 1));
+            let step = if a == param {
+                Narrow.const_u64(view, to_idx(b))
+            } else if b == param {
+                Narrow.const_u64(view, to_idx(a))
+            } else {
+                None
+            };
+            if let Some(s) = step {
+                if (1..=64).contains(&s) {
+                    max_step = max_step.max(u32::try_from(s).unwrap_or(1));
                 }
             }
-        });
+        }
     }
     max_step
 }
@@ -489,7 +516,10 @@ fn estimate_function_cost(view: View<'_>, model: PortCostModel) -> RegionCost {
     let mut ends_in_cold_trap = [false; MAX_TRACKED_BLOCKS];
     let mut prob = [0u32; MAX_TRACKED_BLOCKS];
 
-    // 1. Identify backedge targets (loop headers) and cold/trap blocks.
+    // 1. Index tracked edges once. Every backedge source belongs to its
+    // target's loop. Inspect each edge's arguments even for duplicate targets.
+    let mut preds = [Predecessors::EMPTY; MAX_TRACKED_BLOCKS];
+    let mut header_step = [1u32; MAX_TRACKED_BLOCKS];
     for b in 0..n_tracked {
         let b32 = to_u32(b);
         let term = view.terminator(Block(b32));
@@ -502,7 +532,11 @@ fn estimate_function_cost(view: View<'_>, model: PortCostModel) -> RegionCost {
         each(&view, term, |item| {
             if let Item::Edge(edge) = item {
                 let tb = to_idx(edge.block);
-                if tb <= b && tb < n_tracked {
+                if tb < n_tracked {
+                    preds[tb].insert(b);
+                }
+                if tb <= b {
+                    header_step[tb] = header_step[tb].max(backedge_step(&view, edge));
                     set_at(&mut has_backedge, tb, true);
                 }
             }
@@ -514,31 +548,8 @@ fn estimate_function_cost(view: View<'_>, model: PortCostModel) -> RegionCost {
         if !at_bool(&has_backedge, h) {
             continue;
         }
-        let h32 = to_u32(h);
-        let mut in_loop = [false; MAX_TRACKED_BLOCKS];
-        let mut work = [0u32; MAX_TRACKED_BLOCKS];
-        let mut work_len = 0usize;
-        set_at(&mut in_loop, h, true);
-        for l in h..n_tracked {
-            if has_edge(&view, l, h32) && !at_bool(&in_loop, l) {
-                set_at(&mut in_loop, l, true);
-                set_at(&mut work, work_len, to_u32(l));
-                work_len += 1;
-            }
-        }
-        while work_len > 0 {
-            work_len -= 1;
-            let cur = at_u32(&work, work_len);
-            for p in h..n_tracked {
-                if !at_bool(&in_loop, p) && has_edge(&view, p, cur) {
-                    set_at(&mut in_loop, p, true);
-                    set_at(&mut work, work_len, to_u32(p));
-                    work_len += 1;
-                }
-            }
-        }
-
-        let step_k = detect_loop_iv_step(&view, h, &in_loop, n_tracked);
+        let in_loop = loop_members(&preds, h);
+        let step_k = header_step[h];
         for b in h..n_tracked {
             if at_bool(&in_loop, b) {
                 let next_d = at_u8(&depth, b).saturating_add(1);
@@ -553,63 +564,23 @@ fn estimate_function_cost(view: View<'_>, model: PortCostModel) -> RegionCost {
     // 3. Detect scalar remainder/epilogue loops immediately following a fast-path step-`K > 1` loop
     //    (e.g., `vec_loop -> vec_reduce -> scalar_tail`, `unroll_loop -> unroll_reduce -> scalar_tail`,
     //    or `memchr_simd -> scalar_tail`).
-    for h2 in 1..n_tracked {
-        if !at_bool(&has_backedge, h2) || at_u32(&loop_step, h2) > 1 {
+    let mut fast_input = [false; MAX_TRACKED_BLOCKS];
+    for h in 1..n_tracked {
+        let mut via_reduction = false;
+        for p in preds[h] {
+            if p < h {
+                fast_input[h] |= loop_step[p] > 1;
+                // Only a forward, non-loop reduction block may bridge the two loops.
+                via_reduction |= depth[p] == 0 && fast_input[p];
+            }
+        }
+        if !has_backedge[h] || loop_step[h] > 1 {
             continue;
         }
-        let h2_u32 = to_u32(h2);
-        let mut fed_by_fast_loop = false;
-        for b in 0..h2 {
-            if at_u32(&loop_step, b) <= 1 {
-                continue;
-            }
-            // Direct edge (1 hop) from fast-path loop to `h2`.
-            if has_edge(&view, b, h2_u32) {
-                fed_by_fast_loop = true;
-                break;
-            }
-            // 2-hop edge (`fast_loop -> reduce_block -> h2`) where intermediate block is outside loops.
-            let term = view.terminator(Block(to_u32(b)));
-            each(&view, term, |item| {
-                if let Item::Edge(edge) = item {
-                    let mid = to_idx(edge.block);
-                    if mid > b && mid < h2 && at_u8(&depth, mid) == 0 && has_edge(&view, mid, h2_u32) {
-                        fed_by_fast_loop = true;
-                    }
-                }
-            });
-            if fed_by_fast_loop {
-                break;
-            }
-        }
-        if fed_by_fast_loop {
-            // Mark every block in `h2`'s natural loop as a scalar tail epilogue.
-            let mut in_tail = [false; MAX_TRACKED_BLOCKS];
-            let mut work = [0u32; MAX_TRACKED_BLOCKS];
-            let mut work_len = 0usize;
-            set_at(&mut in_tail, h2, true);
-            for l in h2..n_tracked {
-                if has_edge(&view, l, h2_u32) && !at_bool(&in_tail, l) {
-                    set_at(&mut in_tail, l, true);
-                    set_at(&mut work, work_len, to_u32(l));
-                    work_len += 1;
-                }
-            }
-            while work_len > 0 {
-                work_len -= 1;
-                let cur = at_u32(&work, work_len);
-                for p in h2..n_tracked {
-                    if !at_bool(&in_tail, p) && has_edge(&view, p, cur) {
-                        set_at(&mut in_tail, p, true);
-                        set_at(&mut work, work_len, to_u32(p));
-                        work_len += 1;
-                    }
-                }
-            }
-            for b in h2..n_tracked {
-                if at_bool(&in_tail, b) {
-                    set_at(&mut is_tail_epilogue, b, true);
-                }
+        if fast_input[h] || via_reduction {
+            let in_tail = loop_members(&preds, h);
+            for b in h..n_tracked {
+                is_tail_epilogue[b] |= in_tail[b];
             }
         }
     }
@@ -667,7 +638,7 @@ fn estimate_function_cost(view: View<'_>, model: PortCostModel) -> RegionCost {
                     }
                 }
             }
-            _ => {
+            Op::Switch | Op::Invoke | Op::InvokeIndirect | Op::AsmBr | Op::Suspend => {
                 let mut fwd_normal = 0u32;
                 each(&view, term, |item| {
                     if let Item::Edge(edge) = item {
@@ -688,6 +659,34 @@ fn estimate_function_cost(view: View<'_>, model: PortCostModel) -> RegionCost {
                     }
                 });
             }
+            // Exits and non-terminating instructions have no successors.
+            Op::Param | Op::Iconst | Op::IconstWide | Op::Fconst | Op::FconstWide | Op::Vconst
+            | Op::Null | Op::Uninit | Op::Add | Op::Sub | Op::Mul | Op::Neg | Op::Udiv | Op::Sdiv
+            | Op::Urem | Op::Srem | Op::And | Op::Or | Op::Xor | Op::Not | Op::Shl | Op::Lshr
+            | Op::Ashr | Op::Rotl | Op::Rotr | Op::Umulhi | Op::Smulhi | Op::UaddSat
+            | Op::SaddSat | Op::UsubSat | Op::SsubSat | Op::Umin | Op::Umax | Op::Smin | Op::Smax
+            | Op::UaddOverflow | Op::SaddOverflow | Op::UsubOverflow | Op::SsubOverflow
+            | Op::UmulOverflow | Op::SmulOverflow | Op::Clz | Op::Ctz | Op::Popcnt | Op::Bswap
+            | Op::Bitrev | Op::Icmp | Op::Fcmp | Op::Select | Op::Zext | Op::Sext | Op::Trunc
+            | Op::Fpext | Op::Fptrunc | Op::FptoUi | Op::FptoSi | Op::UitoFp | Op::SitoFp
+            | Op::Bitcast | Op::Fadd | Op::Fsub | Op::Fmul | Op::Fdiv | Op::Frem | Op::FminNum
+            | Op::FmaxNum | Op::Fminimum | Op::Fmaximum | Op::Fcopysign | Op::Fneg | Op::Fabs
+            | Op::Sqrt | Op::Floor | Op::Ceil | Op::Ftrunc | Op::Nearest | Op::Fround | Op::Fma
+            | Op::Fmuladd | Op::Freeze | Op::Assume | Op::PtrAdd | Op::PtrAddr | Op::Expose
+            | Op::FromExposed | Op::PtrWithAddr | Op::FuncAddr | Op::DataAddr | Op::TlsAddr
+            | Op::SlotAddr | Op::SlotLive | Op::SlotDead | Op::Load | Op::Store | Op::Memcpy
+            | Op::Memmove | Op::Memset | Op::Memcmp | Op::AtomicLoad | Op::AtomicStore
+            | Op::AtomicRmw | Op::Cmpxchg | Op::Fence | Op::Splat | Op::Extract | Op::Insert
+            | Op::Shuffle | Op::Swizzle | Op::ReduceAdd | Op::ReduceMul | Op::ReduceAnd
+            | Op::ReduceOr | Op::ReduceXor | Op::ReduceUmin | Op::ReduceUmax | Op::ReduceSmin
+            | Op::ReduceSmax | Op::ReduceFadd | Op::ReduceFmul | Op::ReduceFmin | Op::ReduceFmax
+            | Op::Bitmask | Op::MaskedLoad | Op::MaskedStore | Op::Gather | Op::Scatter
+            | Op::Call | Op::CallIndirect | Op::TargetIntrinsic | Op::Asm | Op::Project
+            | Op::FrameAddress | Op::ReturnAddress | Op::StackPointer | Op::Return
+            | Op::Unreachable | Op::Trap | Op::Resume | Op::TailCall | Op::TailCallIndirect
+            | Op::Cancelled | Op::AddrSpaceCast | Op::GpuBarrier | Op::SubgroupOp
+            | Op::GpuBuiltin | Op::GpuDiscard | Op::GpuDeriv | Op::TexSample | Op::RayQuery
+            | Op::DynAlloca | Op::StackSave | Op::StackRestore => {}
         }
     }
 

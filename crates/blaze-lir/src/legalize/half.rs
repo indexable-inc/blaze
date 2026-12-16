@@ -14,10 +14,22 @@
 //! routine set ([`super::SoftFloat`]) has none.
 
 use super::{LegalizeError, Out, SoftFloat};
-use crate::{Op, Ty, ty::Scalar};
+use crate::{
+    Op, Ty,
+    arith::{FloatBinary, FloatOp, FloatUnary, float_op},
+    ty::FloatFormat,
+};
 
-/// The sign bit of an `f16` (IEEE 754 binary16: 1 sign, 5 exponent, 10 fraction bits).
-const SIGN: u128 = 0x8000;
+pub(super) enum SignOp {
+    Neg,
+    Abs,
+    CopySign(u32),
+}
+
+pub(super) enum SignWidth {
+    Half,
+    Quad,
+}
 
 impl Out<'_, '_, '_> {
     /// `op` touching `f16` (and not `f128`) done in `f32` or on its bits; `None` for an
@@ -33,65 +45,64 @@ impl Out<'_, '_, '_> {
         src: Ty,
         args: &[u32],
     ) -> Result<Option<u32>, LegalizeError> {
-        let value = match op {
-            Op::Fadd
-            | Op::Fsub
-            | Op::Fmul
-            | Op::Fdiv
-            | Op::Frem
-            | Op::FminNum
-            | Op::FmaxNum
-            | Op::Fminimum
-            | Op::Fmaximum
-            | Op::Sqrt
-            | Op::Floor
-            | Op::Ceil
-            | Op::Ftrunc
-            | Op::Nearest
-            | Op::Fround => self.in_f32(op, flags, args),
+        let Some(kind) = float_op(op) else { return Ok(None) };
+        let value = match kind {
+            FloatOp::Binary(
+                FloatBinary::Fadd | FloatBinary::Fsub | FloatBinary::Fmul | FloatBinary::Fdiv
+                | FloatBinary::Frem | FloatBinary::FminNum | FloatBinary::FmaxNum
+                | FloatBinary::Fminimum | FloatBinary::Fmaximum,
+            )
+            | FloatOp::Unary(
+                FloatUnary::Sqrt | FloatUnary::Floor | FloatUnary::Ceil | FloatUnary::Ftrunc
+                | FloatUnary::Nearest | FloatUnary::Fround,
+            ) => self.in_f32(op, flags, args),
             // "fused or not as the consumer finds faster" (op.rs, `Fmuladd`): not fused, each
             // step rounded to `f16` as the unfused form is.
-            Op::Fmuladd => {
+            FloatOp::Fmuladd => {
                 let product = self.in_f32(Op::Fmul, flags, &args[..2]);
                 self.in_f32(Op::Fadd, flags, &[product, args[2]])
             }
-            Op::Fma => {
+            FloatOp::Fma => {
                 return Err(self.refuse(inst, "an `f16` fused multiply-add (no exact widening and no routine)"));
             }
-            Op::Fneg | Op::Fabs | Op::Fcopysign => self.half_sign(op, args),
-            Op::Fcmp => {
+            FloatOp::Unary(FloatUnary::Fneg) => self.float_sign(SignWidth::Half, SignOp::Neg, args[0]),
+            FloatOp::Unary(FloatUnary::Fabs) => self.float_sign(SignWidth::Half, SignOp::Abs, args[0]),
+            FloatOp::Binary(FloatBinary::Fcopysign) => {
+                self.float_sign(SignWidth::Half, SignOp::CopySign(args[1]), args[0])
+            }
+            FloatOp::Fcmp => {
                 let a = self.widen(args[0]);
                 let b = self.widen(args[1]);
                 self.emit(Op::Fcmp, flags, ty, cond, &[a, b])
             }
-            Op::FptoSi | Op::FptoUi => {
+            FloatOp::FptoSi | FloatOp::FptoUi => {
                 let a = self.widen(args[0]);
                 self.emit(op, flags, ty, 0, &[a])
             }
-            Op::SitoFp | Op::UitoFp => {
+            FloatOp::SitoFp | FloatOp::UitoFp => {
                 let wide = self.emit(op, flags, Ty::F32, 0, args);
                 self.narrow(wide)
             }
-            Op::Fpext => match ty.elem() {
-                Scalar::F32 => return Ok(None),
-                Scalar::F64 => {
+            FloatOp::Fpext => match ty.elem().float_format() {
+                Some(FloatFormat { bits: 32, .. }) => return Ok(None),
+                Some(FloatFormat { bits: 64, .. }) => {
                     let wide = self.widen(args[0]);
                     self.emit(Op::Fpext, flags, Ty::F64, 0, &[wide])
                 }
-                _ => return Err(self.refuse(inst, "an `fpext` of `f16` to a type that is not a wider float")),
+                Some(_) | None => return Err(self.refuse(inst, "an `fpext` of `f16` to a type that is not a wider float")),
             },
-            Op::Fptrunc => match src.elem() {
-                Scalar::F32 => return Ok(None),
+            FloatOp::Fptrunc => match src.elem().float_format() {
+                Some(FloatFormat { bits: 32, .. }) => return Ok(None),
                 // Through `f128`, exact for every `f64`: one rounding, to `f16`. (Through `f32`
                 // it would round twice, and `f32` is not wide enough for that to be
                 // innocuous: 24 < 2 * 53 + 2.)
-                Scalar::F64 => {
+                Some(FloatFormat { bits: 64, .. }) => {
                     let quad = self.routine(inst, SoftFloat::ExtendDfTf2, args)?;
                     self.routine(inst, SoftFloat::TruncTfHf2, &[quad])?
                 }
-                _ => return Err(self.refuse(inst, "an `fptrunc` to `f16` from a type that is not a wider float")),
+                Some(_) | None => return Err(self.refuse(inst, "an `fptrunc` to `f16` from a type that is not a wider float")),
             },
-            _ => return Ok(None),
+            FloatOp::Fconst | FloatOp::FconstWide | FloatOp::Bitcast => return Ok(None),
         };
         self.stats.widened += 1;
         Ok(Some(value))
@@ -117,28 +128,32 @@ impl Out<'_, '_, '_> {
         self.narrow(result)
     }
 
-    /// `fneg`, `fabs` and `fcopysign` of `f16` on its bits (IEEE 754-2019 5.5.1: they change
-    /// "only the sign bit"; through `f32` a signalling NaN's payload would change).
-    fn half_sign(&mut self, op: Op, args: &[u32]) -> u32 {
-        let a = self.emit(Op::Bitcast, 0, Ty::I16, 0, &[args[0]]);
+    /// IEEE 754-2019 5.5.1 changes only the sign bit. Work on integer bits for both
+    /// widths so signalling NaNs retain their payloads.
+    pub(super) fn float_sign(&mut self, width: SignWidth, op: SignOp, arg: u32) -> u32 {
+        let (float, int, mask) = match width {
+            SignWidth::Half => (Ty::F16, Ty::I16, 1u128 << 15),
+            SignWidth::Quad => (Ty::F128, Ty::I128, 1u128 << 127),
+        };
+        let a = self.emit(Op::Bitcast, 0, int, 0, &[arg]);
         let bits = match op {
-            Op::Fneg => {
-                let sign = self.iconst(Ty::I16, SIGN);
-                self.emit(Op::Xor, 0, Ty::I16, 0, &[a, sign])
+            SignOp::Neg => {
+                let sign = self.iconst(int, mask);
+                self.emit(Op::Xor, 0, int, 0, &[a, sign])
             }
-            Op::Fabs => {
-                let magnitude = self.iconst(Ty::I16, !SIGN);
-                self.emit(Op::And, 0, Ty::I16, 0, &[a, magnitude])
+            SignOp::Abs => {
+                let magnitude = self.iconst(int, !mask);
+                self.emit(Op::And, 0, int, 0, &[a, magnitude])
             }
-            _ => {
-                let b = self.emit(Op::Bitcast, 0, Ty::I16, 0, &[args[1]]);
-                let magnitude = self.iconst(Ty::I16, !SIGN);
-                let sign = self.iconst(Ty::I16, SIGN);
-                let kept = self.emit(Op::And, 0, Ty::I16, 0, &[a, magnitude]);
-                let taken = self.emit(Op::And, 0, Ty::I16, 0, &[b, sign]);
-                self.emit(Op::Or, 0, Ty::I16, 0, &[kept, taken])
+            SignOp::CopySign(source) => {
+                let b = self.emit(Op::Bitcast, 0, int, 0, &[source]);
+                let magnitude = self.iconst(int, !mask);
+                let sign = self.iconst(int, mask);
+                let kept = self.emit(Op::And, 0, int, 0, &[a, magnitude]);
+                let taken = self.emit(Op::And, 0, int, 0, &[b, sign]);
+                self.emit(Op::Or, 0, int, 0, &[kept, taken])
             }
         };
-        self.emit(Op::Bitcast, 0, Ty::F16, 0, &[bits])
+        self.emit(Op::Bitcast, 0, float, 0, &[bits])
     }
 }
